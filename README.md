@@ -42,11 +42,11 @@ Native Rust persistent neural memory substrate, controlled retrieval benchmark h
 
 ### Live Edge Hardware (`agent-orange` Orange Pi 6 Plus ARM64 + Zhouyi V3 NPU)
 - **v2 `TNPU0004` + Official `DFlash` (`--drafter-k 3`) + Official `mmproj`:** Auto-packed in `87.15 s` (`74.45 MiB`, `29` graphs, `2,476` steps); Protocol Test A **`pp=98.82 / dec=14.63 tok/s`** (`tau=1.32`, live `<mem_query>`), Vision Test B **`pp=91.33 / dec=19.60 tok/s`** (`tau=1.66`, accurate scene caption), concurrent `tripi-server` footprint **`Pss=5.08 GiB` / `Rss=5.09 GiB` / `Swap=0 kB`** (`22.1 GiB` RAM available of `31.3 GiB`).
-- **Native Rust `mindfall_runtime` (`17 MB` ARM64 release binary, `mongreldb-core 0.70.3`):** Ingested `38` files (`550` chunks) from TriPi docs using pure-Rust `CandleBertEmbeddingProvider` (`Mindfall-P2c-768d`), persisted `<mem_write>` (`id=551`), and retrieved `[mem:551]` rank `#1` (`score=0.0469`) across a fresh process restart with zero Python.
+- **Native Rust `mindfall_runtime 0.1.1` (ARM64 release binary, `mongreldb-core 0.70.3`):** Ingested `38` files (`550` chunks) from TriPi docs using pure-Rust `CandleBertEmbeddingProvider` (`Mindfall-P2c-768d`), persisted `<mem_write>` (`id=551`), retrieved `[mem:551]` rank `#1` (`score=0.0469`) across a fresh process restart, and verified live `tripi-server` (`17.68 s` load, `rss=3,771.9 MiB`) in both direct `--tripi-server` (`events=3`, HTTP 200) and OpenAI-compatible `--serve` proxy mode (`mindfall_memory_ops=2`, `10.93 s`, clean `final_answer`, real server `usage` `822 / 93` tokens) with zero Python.
 
 ## Weights & Release Assets
 
-- **GitHub Releases (`v0.1.1+`):** Attach standalone `mindfall_runtime-linux-x86_64`, `mindfall_runtime-linux-aarch64`, `mindfall-p2c-768d.tar.gz` (`~209 MB`, `model.safetensors` SHA-256 `041b59016ae773f5c6d30d632a0ea182d5ba5b3d410c24eb27a3439ed416771a`), and `SHA256SUMS.txt`.
+- **GitHub Releases (`v0.1.1+`):** Attach standalone `mindfall_runtime-linux-x86_64`, `mindfall_runtime-linux-aarch64`, `mindfall-p2c-768d.tar.gz` (`165 MB` compressed, `model.safetensors` SHA-256 `041b59016ae773f5c6d30d632a0ea182d5ba5b3d410c24eb27a3439ed416771a`), and `SHA256SUMS.txt`.
 - **Approach 1 v2 Model GGUF:** `mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf` (`5.30 GB`, SHA-256 `591ca8c0b57b976567bf8061167938c699b067ad3e54189f58cdd71f5f0891d7`), paired with NVIDIA's official companion files (`Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf` and `Nemotron-3.5-Bolt-E4B-mmproj-BF16.gguf`).
 
 ## Quick Start

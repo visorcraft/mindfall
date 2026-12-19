@@ -344,6 +344,10 @@ impl MindfallStore {
     }
 
     /// Fetch a batch of memory rows visible to the current principal.
+    ///
+    /// Uses per-ID point lookups when the ID span is much larger than `ids.len()`
+    /// so fetching scattered IDs across a 60K+ corpus stays ~1 ms instead of scanning
+    /// the entire `[min_id..max_id]` range.
     pub fn get_memories(&self, ids: &[i64]) -> Result<HashMap<i64, MemoryRecord>> {
         if ids.is_empty() {
             return Ok(HashMap::new());
@@ -351,6 +355,16 @@ impl MindfallStore {
         let wanted: HashSet<i64> = ids.iter().copied().collect();
         let min_id = *wanted.iter().min().unwrap();
         let max_id = *wanted.iter().max().unwrap();
+        let span = max_id.saturating_sub(min_id) as u128;
+        let mut out = HashMap::with_capacity(wanted.len());
+        if span > (wanted.len() as u128).saturating_mul(8).max(64) {
+            for &id in &wanted {
+                if let Some(rec) = self.get_memory(id)? {
+                    out.insert(rec.id, rec);
+                }
+            }
+            return Ok(out);
+        }
         let query = Query {
             conditions: vec![Condition::Range {
                 column_id: mem_col::ID,
@@ -363,7 +377,6 @@ impl MindfallStore {
         let rows = self
             .db
             .query_for_current_principal(MEMORIES_TABLE, &query, None)?;
-        let mut out = HashMap::with_capacity(wanted.len());
         for row in &rows {
             if let Some(rec) = MemoryRecord::from_row(row) {
                 if wanted.contains(&rec.id) {
