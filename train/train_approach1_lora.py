@@ -447,6 +447,8 @@ python3 "${{LLAMA_CPP_DIR}}/convert_hf_to_gguf.py" \\
   "{quant}"
 
 # 3. Multimodal compatibility:
+python3 "$(dirname "$0")/squeeze_gguf_2d.py" "{q_path}" "{q_path.with_name(q_path.stem + '-tripi2d.gguf')}"
+
 # Because vision_tower, audio_tower, and multi_modal_projector stay 100% frozen
 # during LoRA SFT, store NVIDIA's official companion mmproj alongside this GGUF:
 #   Nemotron-3.5-Bolt-E4B-mmproj-BF16.gguf (from nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB)
@@ -866,6 +868,10 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
 
         if cfg.max_steps > 0 and global_step >= cfg.max_steps:
             break
+
+    # Always save the pure SFT checkpoint before optional DPO so SFT-only vs SFT+DPO can be ablated
+    sft_adapter_dir = output_dir / "adapter_sft"
+    save_step_ckpt(sft_adapter_dir, global_step, cfg.epochs)
 
     # Optional post-SFT DPO grounding alignment (zero extra reference-model VRAM via disable_adapter)
     dpo_metrics: Optional[Dict[str, Any]] = None

@@ -93,7 +93,7 @@ def build_approach2_torch_modules():
             if active_mask is None:
                 mask = torch.ones(keys.size(0), dtype=torch.bool)
             else:
-                mask = active_mask.to(torch.bool)
+                mask = torch.as_tensor(active_mask, dtype=torch.bool)
             self.register_buffer("active_mask", mask, persistent=False)
 
         @classmethod
@@ -121,23 +121,39 @@ def build_approach2_torch_modules():
             return cls(keys_t, vals_t, mask_t)
 
         def retrieve(
-            self, query_vecs: torch.Tensor, top_k: int = 8
+            self,
+            query_vecs: torch.Tensor,
+            top_k: int = 8,
+            shuffle_indices: bool = False,
         ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            """Retrieve top-k memory values for normalized query_vecs [B, d_mem].
+            """Retrieve top-k eligible memory values for normalized query_vecs [B, d_mem].
 
-            Only the discrete full-bank top-k index selection runs under no_grad();
-            the gathered top-k similarity scores retain full gradients into query_vecs
-            so MidLayerQueryHead learns end-to-end through cross-attention bias.
-
-            Returns: (retrieved_values [B, K, d_val], top_scores [B, K], top_indices [B, K])
+            Enforces active_mask strictly BEFORE topk and bounds k by eligible count.
+            Returns empty [B, 0, d_val] tensors when zero entries are eligible.
             """
+            bsz = query_vecs.size(0)
             q = F.normalize(query_vecs.float(), p=2, dim=-1)
+            eligible_idx = torch.nonzero(self.active_mask, as_tuple=False).squeeze(-1)
+            n_elig = int(eligible_idx.numel())
+            if n_elig == 0 or top_k <= 0:
+                empty_vals = self.values.new_zeros((bsz, 0, self.values.size(-1)))
+                empty_scores = q.new_zeros((bsz, 0))
+                empty_idx = eligible_idx.new_zeros((bsz, 0))
+                return empty_vals, empty_scores, empty_idx
+
+            k = min(top_k, n_elig)
             with torch.no_grad():
-                scores = torch.matmul(q, self.keys.transpose(0, 1))  # [B, N]
-                if not self.active_mask.all():
-                    scores = scores.masked_fill(~self.active_mask.unsqueeze(0), -1e9)
-                k = min(top_k, self.keys.size(0))
-                _, top_idx = torch.topk(scores, k=k, dim=-1)
+                if shuffle_indices:
+                    perm = torch.randint(0, n_elig, (bsz, k), device=eligible_idx.device)
+                    top_idx = eligible_idx[perm]
+                elif n_elig == self.keys.size(0):
+                    scores = torch.matmul(q, self.keys.transpose(0, 1))  # [B, N]
+                    _, top_idx = torch.topk(scores, k=k, dim=-1)
+                else:
+                    elig_keys = self.keys[eligible_idx]
+                    scores = torch.matmul(q, elig_keys.transpose(0, 1))  # [B, N_elig]
+                    _, rel_idx = torch.topk(scores, k=k, dim=-1)
+                    top_idx = eligible_idx[rel_idx]
             top_keys = self.keys[top_idx]  # [B, K, d_mem]
             top_scores = (q.unsqueeze(1) * top_keys).sum(dim=-1) * 10.0  # [B, K], differentiable
             retrieved = self.values[top_idx]  # [B, K, d_val]
@@ -156,11 +172,15 @@ def build_approach2_torch_modules():
             )
 
         def forward(
-            self, hidden_states: torch.Tensor, attention_mask: Optional[torch.Tensor] = None
+            self,
+            hidden_states: torch.Tensor,
+            attention_mask: Optional[torch.Tensor] = None,
+            query_mask: Optional[torch.Tensor] = None,
         ) -> torch.Tensor:
             h = self.norm(hidden_states.to(self.norm.weight.dtype))
-            if attention_mask is not None and attention_mask.shape[1] == h.shape[1]:
-                mask = attention_mask.unsqueeze(-1).to(h.dtype)
+            active_mask = query_mask if query_mask is not None else attention_mask
+            if active_mask is not None and active_mask.shape[1] == h.shape[1]:
+                mask = active_mask.unsqueeze(-1).to(h.dtype)
                 pooled = (h * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-6)
             else:
                 pooled = h.mean(dim=1)
@@ -266,6 +286,10 @@ def build_approach2_torch_modules():
             )
 
             self._current_attention_mask: Optional[torch.Tensor] = None
+            self._current_query_mask: Optional[torch.Tensor] = None
+            self._in_generate: bool = False
+            self._ablation_mode: str = "learned"
+            self._cached_gen_retrieval: Dict[int, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
             self._last_retrieved_indices: Dict[int, torch.Tensor] = {}
             self._last_query_vecs: Dict[int, torch.Tensor] = {}
             self._hooks: List[Any] = []
@@ -313,7 +337,7 @@ def build_approach2_torch_modules():
             key = str(layer_idx)
 
             def hook(_module, _inputs, output):
-                if self.memory_bank is None:
+                if self.memory_bank is None or self._ablation_mode == "disabled":
                     return output
                 if isinstance(output, tuple):
                     hidden = output[0]
@@ -322,12 +346,31 @@ def build_approach2_torch_modules():
                     hidden = output
                     rest = None
 
-                q_vec = self.query_heads[key](hidden, self._current_attention_mask)
-                self._last_query_vecs[layer_idx] = q_vec
-                mem_vals, top_scores, top_idx = self.memory_bank.retrieve(
-                    q_vec, top_k=self.top_k
-                )
-                self._last_retrieved_indices[layer_idx] = top_idx.detach()
+                if self._in_generate and layer_idx in self._cached_gen_retrieval:
+                    mem_vals, top_scores, top_idx = self._cached_gen_retrieval[layer_idx]
+                else:
+                    q_vec = self.query_heads[key](
+                        hidden,
+                        attention_mask=self._current_attention_mask,
+                        query_mask=self._current_query_mask,
+                    )
+                    self._last_query_vecs[layer_idx] = q_vec
+                    mem_vals, top_scores, top_idx = self.memory_bank.retrieve(
+                        q_vec,
+                        top_k=self.top_k,
+                        shuffle_indices=(self._ablation_mode == "shuffled"),
+                    )
+                    self._last_retrieved_indices[layer_idx] = top_idx.detach()
+                    if self._in_generate:
+                        self._cached_gen_retrieval[layer_idx] = (
+                            mem_vals.detach(),
+                            top_scores.detach(),
+                            top_idx.detach(),
+                        )
+
+                if mem_vals.size(1) == 0:
+                    return output
+
                 fused = self.cross_attn_blocks[key](
                     hidden, mem_vals, memory_scores=top_scores
                 )
@@ -340,10 +383,16 @@ def build_approach2_torch_modules():
 
         def generate(self, *args, **kwargs):
             self._current_attention_mask = kwargs.get("attention_mask")
+            self._current_query_mask = None
+            self._in_generate = True
+            self._cached_gen_retrieval.clear()
             self._last_retrieved_indices.clear()
+            self._last_query_vecs.clear()
             try:
                 return self.base_decoder.generate(*args, **kwargs)
             finally:
+                self._in_generate = False
+                self._cached_gen_retrieval.clear()
                 self._current_attention_mask = None
 
         def forward(
@@ -351,8 +400,10 @@ def build_approach2_torch_modules():
             input_ids: torch.Tensor,
             attention_mask: Optional[torch.Tensor] = None,
             labels: Optional[torch.Tensor] = None,
+            query_mask: Optional[torch.Tensor] = None,
         ):
             self._current_attention_mask = attention_mask
+            self._current_query_mask = query_mask
             self._last_retrieved_indices.clear()
             self._last_query_vecs.clear()
             try:
@@ -363,6 +414,7 @@ def build_approach2_torch_modules():
                 )
             finally:
                 self._current_attention_mask = None
+                self._current_query_mask = None
 
         def compute_aux_query_loss(
             self,
@@ -370,7 +422,7 @@ def build_approach2_torch_modules():
             temperature: float = 0.07,
             num_random_negatives: int = 128,
         ) -> Tuple[Optional[torch.Tensor], float]:
-            """Symmetric InfoNCE loss supervising MidLayerQueryHead against gold bank keys."""
+            """Prompt-to-memory InfoNCE loss supervising MidLayerQueryHead against gold bank keys."""
             if self.memory_bank is None or not self._last_query_vecs:
                 return None, 0.0
             valid_mask = (gold_bank_indices >= 0) & (
@@ -382,13 +434,24 @@ def build_approach2_torch_modules():
             pos_idx = gold_bank_indices[valid_pos]
             pos_keys = self.memory_bank.keys[pos_idx].float()  # [M, D]
 
+            # Exclude all positive indices from sampled random negatives
+            pos_set = set(pos_idx.detach().cpu().tolist())
             n_bank = self.memory_bank.keys.size(0)
-            n_neg = min(num_random_negatives, n_bank)
-            neg_idx = torch.randint(
-                0, n_bank, (n_neg,), device=pos_keys.device
-            )
-            neg_keys = self.memory_bank.keys[neg_idx].float()  # [N_neg, D]
-            cand_keys = torch.cat([pos_keys, neg_keys], dim=0)  # [M + N_neg, D]
+            n_neg = min(num_random_negatives, max(0, n_bank - len(pos_set)))
+            neg_list: List[int] = []
+            if n_neg > 0:
+                raw_neg = torch.randint(0, n_bank, (n_neg * 2 + 16,)).tolist()
+                for cand in raw_neg:
+                    if cand not in pos_set:
+                        neg_list.append(cand)
+                        if len(neg_list) >= n_neg:
+                            break
+            if neg_list:
+                neg_idx = torch.tensor(neg_list, dtype=torch.long, device=pos_keys.device)
+                neg_keys = self.memory_bank.keys[neg_idx].float()
+                cand_keys = torch.cat([pos_keys, neg_keys], dim=0)
+            else:
+                cand_keys = pos_keys
             targets = torch.arange(pos_keys.size(0), device=pos_keys.device)
 
             tap_losses = []
@@ -788,43 +851,60 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
                 break
             batch_recs = records[start : start + args.batch_size]
             texts = []
+            prompt_texts = []
             for r in batch_recs:
-                if r.get("text"):
-                    texts.append(str(r["text"]))
-                elif r.get("messages") and isinstance(r["messages"], list):
+                if r.get("messages") and isinstance(r["messages"], list):
+                    msgs = r["messages"]
+                    prompt_msgs = [m for m in msgs if str(m.get("role", "")).lower() != "assistant"]
                     if hasattr(tokenizer, "apply_chat_template") and getattr(
                         tokenizer, "chat_template", None
                     ):
                         try:
-                            texts.append(
-                                str(
-                                    tokenizer.apply_chat_template(
-                                        r["messages"],
-                                        tokenize=False,
-                                        add_generation_prompt=False,
-                                        enable_thinking=False,
-                                    )
+                            full_s = str(
+                                tokenizer.apply_chat_template(
+                                    msgs,
+                                    tokenize=False,
+                                    add_generation_prompt=False,
+                                    enable_thinking=False,
+                                )
+                            )
+                            prompt_s = str(
+                                tokenizer.apply_chat_template(
+                                    prompt_msgs,
+                                    tokenize=False,
+                                    add_generation_prompt=True,
+                                    enable_thinking=False,
                                 )
                             )
                         except TypeError:
-                            texts.append(
-                                str(
-                                    tokenizer.apply_chat_template(
-                                        r["messages"],
-                                        tokenize=False,
-                                        add_generation_prompt=False,
-                                    )
+                            full_s = str(
+                                tokenizer.apply_chat_template(
+                                    msgs, tokenize=False, add_generation_prompt=False
+                                )
+                            )
+                            prompt_s = str(
+                                tokenizer.apply_chat_template(
+                                    prompt_msgs, tokenize=False, add_generation_prompt=True
                                 )
                             )
                     else:
-                        texts.append(
+                        full_s = "\n".join(
+                            f"{m.get('role', 'user')}: {m.get('content', '')}" for m in msgs
+                        )
+                        prompt_s = (
                             "\n".join(
                                 f"{m.get('role', 'user')}: {m.get('content', '')}"
-                                for m in r["messages"]
+                                for m in prompt_msgs
                             )
+                            + "\nassistant:"
                         )
+                    texts.append(full_s)
+                    prompt_texts.append(prompt_s)
                 else:
-                    texts.append(str(r.get("query_text") or ""))
+                    s = str(r.get("text") or r.get("query_text") or "")
+                    texts.append(s)
+                    prompt_texts.append(s)
+
             enc = tokenizer(
                 texts,
                 padding=True,
@@ -832,16 +912,42 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
                 max_length=args.max_seq_len,
                 return_tensors="pt",
             )
+            p_enc = tokenizer(
+                prompt_texts,
+                padding=False,
+                truncation=True,
+                max_length=args.max_seq_len,
+            )
             input_ids = enc["input_ids"].to(device)
             attention_mask = enc["attention_mask"].to(device)
             labels = input_ids.clone()
             labels[attention_mask == 0] = -100
 
+            # Build strict causal prompt-only query_mask (1 on prompt tokens, 0 on answer/pad)
+            # AND mask prompt tokens to -100 in labels so LM loss supervises answers only.
+            query_mask = torch.zeros_like(attention_mask)
+            for bi, p_ids in enumerate(p_enc["input_ids"]):
+                seq_len_i = int(attention_mask[bi].sum().item())
+                p_len = min(len(p_ids), max(1, seq_len_i - 1))
+                query_mask[bi, :p_len] = 1
+                if p_len < seq_len_i:
+                    labels[bi, :p_len] = -100
+
             if args.bf16 and device == "cuda":
                 with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                    out = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
+                    out = model(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        labels=labels,
+                        query_mask=query_mask,
+                    )
             else:
-                out = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
+                out = model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    labels=labels,
+                    query_mask=query_mask,
+                )
             loss = out.loss
             if loss is None or not torch.isfinite(loss):
                 raise RuntimeError(f"Non-finite Approach 2 loss at step {global_step}")
@@ -1004,6 +1110,7 @@ def run_eval_generate(args: argparse.Namespace) -> Dict[str, Any]:
     adapter_state = load_file(str(Path(args.adapter_path)))
     model.load_adapter_state_dict(adapter_state)
     model.assert_base_decoder_frozen()
+    model._ablation_mode = getattr(args, "eval_ablation", "learned")
     model = model.to(device).eval()
 
     corpus_ids: List[Any] = []
@@ -1146,6 +1253,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--corpus-jsonl", type=str, default=None, help="Corpus JSONL(.gz) for mapping bank indices to chunk IDs")
     p.add_argument("--max-new-tokens", type=int, default=256)
     p.add_argument("--clean-qa", action="store_true", help="Use XML-free clean Q&A prompt during --eval-generate")
+    p.add_argument(
+        "--eval-ablation",
+        choices=["learned", "disabled", "shuffled"],
+        default="learned",
+        help="Memory ablation mode for --eval-generate",
+    )
     p.add_argument("--aux-query-loss-weight", type=float, default=0.5, help="InfoNCE contrastive loss weight on MidLayerQueryHead")
     p.add_argument("--out-preds", type=str, default=None, help="Output predictions JSONL for --eval-generate")
     p.add_argument("--gold-eval", type=str, default=None)

@@ -49,8 +49,8 @@ CITATION_PATTERNS = (
 
 # Memory result item id pattern inside <mem_result> blocks
 RESULT_ID_PATTERNS = (
+    re.compile(r"\[mem:(\d+)(?:\s+[^\]]*)?\]"),
     re.compile(r'id="(\d+)"'),
-    re.compile(r"\[mem:(\d+)\]"),
     re.compile(r"\bid=(\d+)\b"),
 )
 

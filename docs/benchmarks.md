@@ -6,7 +6,7 @@ All retrieval benchmarks below ran 100% in Rust against `mongreldb-core 0.70.2` 
 
 ## 1. P0 Correctness Suite (`tests/p0_correctness.rs`)
 
-**10/10 PASS** (plus 14 unit/integration tests across protocol, retrieval, runtime/`TriPiBackend`, `CutoffBm25Index`, `CandleBertEmbeddingProvider`, and `ingest_repo`/`sync_repo` — **24/24 total Rust tests PASS**):
+**10/10 PASS** (plus 15 unit/integration tests across protocol, retrieval, runtime/`TriPiBackend`, `CutoffBm25Index`, `CandleBertEmbeddingProvider`, `ingest_repo`/`sync_repo`, and 5 Codex security/correctness regression tests — **25/25 total Rust tests PASS**, plus **26/26 Python training/eval unit tests PASS**):
 1. Filtered search excludes `superseded`/`expired` and other-tenant/other-repo rows.
 2. Exact condition filters and `BytesPrefix` consistency.
 3. `LearnedRange` matches exhaustive scan before and after flush/reopen.
@@ -62,8 +62,8 @@ Model: `mindfall-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf` (`5.30 GB`, `n_tensors=6
 
 *Note: Tests A & B ran under default power governor clocks; `toks_per_pass = 1.6667` matches the base reference (`1.69`), proving language-only LoRA preserved both DFlash acceptance and official `mmproj` vision compatibility.*
 
-### 3.3 v2 (2-epoch `r=32` Grounded SFT + 120-step DPO + Live `Mindfall-P2c-768d` Eval)
-- *Training in progress on A100-SXM4-80GB (`14,776` grounded SFT rows with 2 distractors/row + 3× `<mem_supersede>` + `1,600` DPO pairs). Metrics will be added upon completion.*
+### 3.3 v2 (Codex-Audited 1-epoch `r=32` Grounded SFT + 100-step Clean DPO + Live `Mindfall-P2c-768d` Eval)
+- *Training in progress on Blackwell G4 (`NVIDIA RTX PRO 6000 Blackwell Server Edition`, `98 GB` VRAM): `14,776` audited grounded SFT rows (`0` fabricated citations, 2 hard distractors/row, 3× `<mem_supersede>`) + `1,600` evidence-identical DPO pairs. SFT-only vs. SFT+DPO closed-loop metrics and full-stack ARM64 PSS/RSS measurements are pending completion.*
 
 ---
 
@@ -75,5 +75,5 @@ Model: `mindfall-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf` (`5.30 GB`, `n_tensors=6
 - Head-to-head on `eval_locked_120_chat` (unquantized eager PyTorch): Exact-Symbol Fidelity `0.0723` (vs A1 v1 `0.0605`), Answer Token F1 `0.0725` (vs A1 v1 `0.0908`), single-pass latency `p50=5344 ms / p95=5380 ms` (vs A1 multi-hop `p95=10139 ms`).
 - **v1 Diagnosis (addressed in v2):** Without auxiliary contrastive supervision, `MidLayerQueryHead` collapsed to static bank IDs (`memory_recall=0.0000`), and training on Approach 1's XML transcripts caused inline `<mem_result>` hallucinations.
 
-### 4.2 v2 (Clean XML-Free Q&A + InfoNCE Query-Head Supervision + 63.5K Locked Bank)
-- *Queued immediately after Approach 1 v2 on the A100 (`9,234` XML-free Q&A pairs, `--aux-query-loss-weight 0.5`, `400` steps). Head-to-head metrics vs. Approach 1 v2 will be added upon completion.*
+### 4.2 v2 (Causal Prompt-Only Retrieval + InfoNCE Query-Head Supervision + `disabled`/`shuffled`/`learned` Ablations)
+- *Queued immediately after Approach 1 v2 on Blackwell G4 (`9,234` XML-free Q&A pairs, prompt-only `query_mask`, `--aux-query-loss-weight 0.5`, `400` steps). `disabled` / `shuffled` / `learned` ablation results and head-to-head metrics vs. Approach 1 v2 are pending completion.*

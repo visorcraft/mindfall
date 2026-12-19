@@ -371,8 +371,11 @@ class TestEvalApproach1(unittest.TestCase):
                 '<mem_supersede id="102">replaced by 101</mem_supersede>'
             )
 
-        trace, lat_ms, ret_ids = ev1.run_closed_loop_single("Question", bank, mock_gen, max_hops=3)
+        trace, lat_ms, ret_ids, inj_events = ev1.run_closed_loop_single(
+            "Question", bank, mock_gen, max_hops=3
+        )
         self.assertTrue(len(ret_ids) >= 1)
+        self.assertTrue(len(inj_events) >= 1)
         self.assertIn("<mem_result>", trace)
         self.assertIn("[mem:101]", trace)
         self.assertGreaterEqual(lat_ms, 0.0)
@@ -686,6 +689,110 @@ class TestApproach2CrossAttn(unittest.TestCase):
             if p.grad is not None
         )
         self.assertGreater(q_grad, 0.0)
+
+    def test_c1_attribute_bearing_mem_result_header_zero_fabricated_ids(self) -> None:
+        import random
+        import build_v2_grounded_datasets as bv2
+
+        sample = (
+            '<mem_query mode="exact" repo="1">foo</mem_query>\n'
+            '<mem_result>\n'
+            '[mem:1042 repo="1" symbol="foo" valid_from="0" state="active"]\n'
+            'fn foo() -> i32 { 42 }\n'
+            '</mem_result>\n'
+            'Answer citing [mem:1042].\n<mem_noop/>'
+        )
+        pool = [("2001", "distractor alpha text body"), ("2002", "distractor beta text body")]
+        out, gold_id, dist_ids = bv2._augment_result_with_distractors(sample, pool, random.Random(42))
+        self.assertEqual(gold_id, "1042")
+        self.assertEqual(len(dist_ids), 2)
+        cites = set(mp.extract_citations(out))
+        res_ids = set(mp.extract_result_memory_ids(out))
+        self.assertEqual(cites - res_ids, set())
+        self.assertIn("1042", cites)
+
+        # DPO rejected must have 100% identical <mem_result> evidence block
+        rej = bv2._build_dpo_rejected_preserving_evidence(out, gold_id, dist_ids, has_sup=False)
+        self.assertIsNotNone(rej)
+        audit = bv2.audit_v2_artifacts(
+            [{"messages": [{"role": "assistant", "content": out}]}],
+            [{"chosen": out, "rejected": rej}],
+        )
+        self.assertEqual(audit["sft_fabricated_citations"], 0)
+        self.assertEqual(audit["dpo_evidence_mismatches"], 0)
+
+    def test_h1_adversarial_premature_citation_and_substring_symbol(self) -> None:
+        gold = {
+            "id": "adv1",
+            "expected_mode": "exact",
+            "expected_symbols": ["Foo"],
+            "gold_ids": ["1042"],
+        }
+        # Premature citation BEFORE injection AND 'Foo' only inside query for 'FooBar'
+        pred = (
+            "Premature [mem:1042] "
+            '<mem_query mode="exact">FooBar</mem_query>\n'
+            '<mem_result>\n[mem:1042] kind="code" state="active"\nFooBar\n</mem_result>\n'
+            "Final answer mentions FooBar only."
+        )
+        res = ev1.score_single_prediction(gold, pred)
+        self.assertEqual(res["citations_grounded"], 0)
+        self.assertEqual(res["citations_hallucinated"], 1)
+        self.assertEqual(res["symbol_fidelity"], 0.0)
+
+    @unittest.skipUnless(HAS_TORCH, "PyTorch not installed in this Python env")
+    def test_c2_h2_approach2_causal_invariance_and_active_mask_bound(self) -> None:
+        import torch
+
+        (
+            _torch,
+            _nn,
+            _F,
+            FlatF32MemoryBank,
+            _MidLayerQueryHead,
+            _ZeroInitMemoryCrossAttention,
+            MindfallApproach2Model,
+            TinySyntheticDecoderLM,
+        ) = a2.build_approach2_torch_modules()
+
+        torch.manual_seed(7)
+        base = TinySyntheticDecoderLM(vocab_size=128, d_model=32, n_layers=4)
+        # Only 2 of 32 bank entries are active (< top_k=6)
+        mask = [False] * 32
+        mask[3] = True
+        mask[17] = True
+        bank = FlatF32MemoryBank(torch.randn(32, 16), active_mask=mask)
+        model = MindfallApproach2Model(
+            base_decoder=base,
+            decoder_layers=a2.locate_decoder_layers(base),
+            d_model=32,
+            d_mem=16,
+            tap_layers=[1, 3],
+            num_heads=4,
+            top_k=6,
+            memory_bank=bank,
+        )
+        # Same prompt tokens [1..6], completely different answer tokens after pos 6
+        seq_a = torch.tensor([[10, 11, 12, 13, 14, 15, 20, 21, 22, 23]])
+        seq_b = torch.tensor([[10, 11, 12, 13, 14, 15, 90, 91, 92, 93]])
+        q_mask = torch.tensor([[1, 1, 1, 1, 1, 1, 0, 0, 0, 0]])
+        attn = torch.ones_like(seq_a)
+
+        with torch.no_grad():
+            model(input_ids=seq_a, attention_mask=attn, query_mask=q_mask)
+            q_a = {k: v.clone() for k, v in model._last_query_vecs.items()}
+            idx_a = {k: v.clone() for k, v in model._last_retrieved_indices.items()}
+
+            model(input_ids=seq_b, attention_mask=attn, query_mask=q_mask)
+            q_b = {k: v.clone() for k, v in model._last_query_vecs.items()}
+            idx_b = {k: v.clone() for k, v in model._last_retrieved_indices.items()}
+
+        for layer in [1, 3]:
+            self.assertTrue(torch.allclose(q_a[layer], q_b[layer], atol=1e-6))
+            self.assertTrue(torch.equal(idx_a[layer], idx_b[layer]))
+            # H2: strictly bounded to the 2 active entries {3, 17}
+            self.assertEqual(idx_a[layer].shape[1], 2)
+            self.assertEqual(set(idx_a[layer][0].tolist()), {3, 17})
 
 
 if __name__ == "__main__":

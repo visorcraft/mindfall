@@ -63,6 +63,7 @@ fn print_usage() {
     println!("  --drafter-k <N>       TriPi speculative draft block length (default: 3)");
     println!("  --mmproj <GGUF>       Optional multimodal projector GGUF (vision/audio)");
     println!("  --image <PATH>        Optional image input path (requires --mmproj)");
+    println!("  --npu-cache <DIR>     Optional Zhouyi NPU weight cache dir (for --tripi-cli)");
     println!("  --tripi-cli <PATH>    Drive TriPi via tripi-cli binary");
     println!("  --tripi-server <H:P>  Drive TriPi via tripi-server HTTP/1.1 (e.g. 127.0.0.1:8000)");
     println!(
@@ -88,6 +89,7 @@ struct CliArgs {
     tenant_id: i64,
     repo_id: i64,
     now_ns: i64,
+    use_wall_clock: bool,
     ingest_repo: Option<PathBuf>,
     sync_repo: Option<PathBuf>,
     exec_span: Option<String>,
@@ -100,6 +102,7 @@ struct CliArgs {
     drafter_k: Option<u32>,
     mmproj: Option<PathBuf>,
     image: Option<PathBuf>,
+    npu_cache: Option<PathBuf>,
     tripi_cli: Option<PathBuf>,
     tripi_server: Option<String>,
     profile: Option<String>,
@@ -116,6 +119,7 @@ fn parse_args() -> Result<CliArgs, String> {
         tenant_id: 1,
         repo_id: 1,
         now_ns: default_now_ns(),
+        use_wall_clock: true,
         ingest_repo: None,
         sync_repo: None,
         exec_span: None,
@@ -128,6 +132,7 @@ fn parse_args() -> Result<CliArgs, String> {
         drafter_k: None,
         mmproj: None,
         image: None,
+        npu_cache: None,
         tripi_cli: None,
         tripi_server: None,
         profile: None,
@@ -170,6 +175,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--now-ns" => {
                 let v = args.next().ok_or("--now-ns requires an integer")?;
                 cli.now_ns = v.parse().map_err(|_| format!("invalid --now-ns '{v}'"))?;
+                cli.use_wall_clock = false;
             }
             "--ingest-repo" => {
                 let v = args.next().ok_or("--ingest-repo requires a path")?;
@@ -219,6 +225,11 @@ fn parse_args() -> Result<CliArgs, String> {
             "--image" => {
                 cli.image = Some(PathBuf::from(
                     args.next().ok_or("--image requires a file path")?,
+                ));
+            }
+            "--npu-cache" => {
+                cli.npu_cache = Some(PathBuf::from(
+                    args.next().ok_or("--npu-cache requires a directory path")?,
                 ));
             }
             "--tripi-cli" => {
@@ -284,6 +295,7 @@ fn run_repl_loop<B: LlamaBackend>(rt: &mut MindfallRuntime<B>) -> mindfall::Resu
         history.push_str("\nUser: ");
         history.push_str(trimmed);
         history.push_str("\nAssistant:\n");
+        rt.reset_backend()?;
         let out = rt.run_turn(&history)?;
         println!("{}", out.full_transcript);
         history.push_str(&out.full_transcript);
@@ -393,6 +405,14 @@ fn run_http_proxy<B: LlamaBackend>(
             }
             prompt.push_str("\nassistant:\n");
 
+            if let Err(e) = rt.reset_backend() {
+                write_http_json(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    &serde_json::json!({"error": e.to_string()}).to_string(),
+                );
+                continue;
+            }
             match rt.run_turn(&prompt) {
                 Ok(out) => {
                     let resp_json = serde_json::json!({
@@ -577,6 +597,7 @@ fn main() {
         tenant_id: cli.tenant_id,
         default_repo_id: cli.repo_id,
         now_ns: cli.now_ns,
+        use_wall_clock: cli.use_wall_clock,
         ..Default::default()
     };
 
@@ -615,6 +636,7 @@ fn main() {
             drafter_k: cli.drafter_k.or(Some(3)),
             mmproj_path: cli.mmproj.clone(),
             image_path: cli.image.clone(),
+            npu_cache_path: cli.npu_cache.clone(),
             profile: cli.profile.clone(),
             max_tokens_per_step: 512,
             extra_cli_args: Vec::new(),
@@ -644,6 +666,7 @@ fn main() {
             drafter_k,
             mmproj_path: cli.mmproj.clone(),
             image_path: cli.image.clone(),
+            npu_cache_path: cli.npu_cache.clone(),
             profile: cli.profile.clone(),
             max_tokens_per_step: 512,
             extra_cli_args: Vec::new(),

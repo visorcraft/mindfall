@@ -38,7 +38,12 @@ import numpy as np
 
 try:
     from memory_protocol import (
+        CITATION_PATTERNS,
+        MEM_NOOP_RE,
+        MEM_QUERY_FULL_RE,
         MEM_RESULT_FULL_RE,
+        MEM_SUPERSEDE_FULL_RE,
+        MEM_WRITE_FULL_RE,
         detect_abstention,
         extract_citations,
         extract_result_memory_ids,
@@ -51,7 +56,12 @@ try:
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from memory_protocol import (
+        CITATION_PATTERNS,
+        MEM_NOOP_RE,
+        MEM_QUERY_FULL_RE,
         MEM_RESULT_FULL_RE,
+        MEM_SUPERSEDE_FULL_RE,
+        MEM_WRITE_FULL_RE,
         detect_abstention,
         extract_citations,
         extract_result_memory_ids,
@@ -140,7 +150,7 @@ class FlatFileMemoryBank:
         if as_of_ts is not None:
             vf = int(rec.get("valid_from_ts", 0))
             vt = int(rec.get("valid_to_ts", (1 << 63) - 1))
-            if not (vf <= as_of_ts < vt):
+            if not (vf <= as_of_ts <= vt):
                 return False
         else:
             if str(rec.get("state", "active")) != "active":
@@ -175,21 +185,26 @@ class FlatFileMemoryBank:
             qv = query_vec / max(1e-12, float(np.linalg.norm(query_vec)))
             dense_scores = self.norm_embeddings @ qv
 
-        # Try strict filter first; if an LLM-emitted string repo/prefix alias does not
-        # match the corpus schema (e.g. repo="formal-papers-2023" vs repo_id=103),
-        # fall back to the eval record's ProtocolContext (default_repo/default_prefix)
-        # and finally unfiltered active/as_of search so <mem_result> is never spuriously empty.
-        filter_attempts: List[Tuple[Optional[str], Optional[str]]] = [(repo, prefix)]
-        if default_repo is not None or default_prefix is not None:
-            if (default_repo, default_prefix) not in filter_attempts:
+        # Strict scope enforcement: try the model's explicit (repo, prefix) first;
+        # if an explicit string alias does not match the numeric repo_id schema, fall back
+        # ONLY to the eval record's authorized ProtocolContext (default_repo, default_prefix).
+        # Never drop repository/prefix isolation to an unrestricted (None, None) corpus scan.
+        filter_attempts: List[Tuple[Optional[str], Optional[str]]] = []
+        if default_repo is not None:
+            # Always keep authorized repo scope when default_repo is provided
+            eff_repo = repo if (repo == default_repo) else default_repo
+            eff_prefix = prefix if prefix else default_prefix
+            filter_attempts.append((eff_repo, eff_prefix))
+            if eff_prefix is not None and default_prefix is not None and eff_prefix != default_prefix:
                 filter_attempts.append((default_repo, default_prefix))
-            if default_repo is not None and (default_repo, None) not in filter_attempts:
+            elif eff_prefix is not None and default_prefix is None:
                 filter_attempts.append((default_repo, None))
-        if (None, None) not in filter_attempts:
-            filter_attempts.append((None, None))
+        else:
+            filter_attempts.append((repo, prefix))
 
         for cur_repo, cur_prefix in filter_attempts:
             scored: List[Tuple[float, int]] = []
+            q_low = query_text.strip().lower()
             for idx, rec in enumerate(self.records):
                 if not self._is_eligible(
                     rec, repo=cur_repo, as_of_ts=as_of_ts, prefix=cur_prefix
@@ -212,19 +227,17 @@ class FlatFileMemoryBank:
                     )
 
                 if mode == "exact":
-                    exact_bonus = (
-                        5.0
-                        if query_text.lower() in str(rec.get("content", "")).lower()
-                        else 0.0
-                    )
-                    d_term = 3.0 * float(dense_scores[idx]) if dense_scores is not None else 0.0
-                    score = bm25 + exact_bonus + d_term
+                    hay = f"{rec.get('symbol_path', '')} {rec.get('content', '')}".lower()
+                    has_exact = bool(q_low) and (q_low in hay)
+                    if not has_exact and bm25 <= 0.0:
+                        continue
+                    score = (5.0 if has_exact else 0.0) + bm25
                 elif dense_scores is not None:
                     score = 0.5 * bm25 + 6.0 * float(dense_scores[idx])
                 else:
                     score = bm25
 
-                if score > 0.0 or dense_scores is not None:
+                if score > 0.0 or (mode != "exact" and dense_scores is not None):
                     scored.append((score, idx))
 
             if scored:
@@ -259,15 +272,72 @@ def _extract_expected_supersede_ids(gold: Dict[str, Any]) -> Set[str]:
     return ids
 
 
+def _strip_all_control_spans_for_answer(text: str) -> str:
+    """Return strictly the model's answer prose with all control & result spans removed."""
+    s = MEM_RESULT_FULL_RE.sub(" ", text)
+    s = MEM_QUERY_FULL_RE.sub(" ", s)
+    s = MEM_WRITE_FULL_RE.sub(" ", s)
+    s = MEM_SUPERSEDE_FULL_RE.sub(" ", s)
+    s = MEM_NOOP_RE.sub(" ", s)
+    return s
+
+
+def _exact_symbol_present(symbol: str, text: str) -> bool:
+    """Exact code-token boundary check so 'Foo' does NOT match 'FooBar'."""
+    pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(symbol)}(?![A-Za-z0-9_])")
+    return bool(pat.search(text))
+
+
+def _extract_citations_with_offsets(text: str) -> List[Tuple[int, str]]:
+    """Extract (char_offset, cited_id) strictly outside <mem_result> spans."""
+    # Replace <mem_result> spans with same-length spaces so char offsets stay exact!
+    masked = MEM_RESULT_FULL_RE.sub(lambda m: " " * len(m.group(0)), text)
+    found: List[Tuple[int, str]] = []
+    for pat in CITATION_PATTERNS:
+        for m in pat.finditer(masked):
+            found.append((m.start(), m.group(1)))
+    found.sort(key=lambda pair: pair[0])
+    # Deduplicate keeping earliest occurrence per ID
+    seen: Set[str] = set()
+    out: List[Tuple[int, str]] = []
+    for off, cid in found:
+        if cid not in seen:
+            seen.add(cid)
+            out.append((off, cid))
+    return out
+
+
 def score_single_prediction(
     gold: Dict[str, Any],
     prediction_text: str,
+    injection_events: Optional[Sequence[Tuple[int, Sequence[str]]]] = None,
 ) -> Dict[str, Any]:
-    """Score one Approach 1 prediction trajectory against a gold eval record."""
+    """Score one Approach 1 prediction trajectory against a gold eval record.
+
+    Uses chronological event-based citation grounding: a citation at char offset `pos`
+    is grounded ONLY if its ID was injected at an earlier offset `< pos` (rejecting
+    premature citations and LLM-hallucinated <mem_result> blocks in closed-loop mode).
+    """
     queries = parse_mem_queries(prediction_text)
     supersedes = parse_mem_supersedes(prediction_text)
-    cited_ids = extract_citations(prediction_text)
-    injected_ids = set(extract_result_memory_ids(prediction_text))
+    cited_with_offsets = _extract_citations_with_offsets(prediction_text)
+    cited_ids = [cid for _, cid in cited_with_offsets]
+
+    # Build chronological injection events: prefer runtime-recorded events; in offline
+    # mode fall back to <mem_result> block end offsets in the trace.
+    events: List[Tuple[int, Set[str]]] = []
+    if injection_events is not None:
+        for end_off, ids in injection_events:
+            events.append((int(end_off), {str(x) for x in ids}))
+    else:
+        for m in MEM_RESULT_FULL_RE.finditer(prediction_text):
+            events.append((m.end(), set(extract_result_memory_ids(m.group(0)))))
+
+    def _is_grounded_at(pos: int, cid: str) -> bool:
+        for ev_end, ev_ids in events:
+            if ev_end <= pos and cid in ev_ids:
+                return True
+        return False
 
     # 1. <mem_query> syntax validity
     total_q = len(queries)
@@ -310,11 +380,11 @@ def score_single_prediction(
     sup_fp = len(pred_sup_ids - gold_sup_ids)
     sup_fn = len(gold_sup_ids - pred_sup_ids)
 
-    # 5. Citation grounding
+    # 5. Chronological event-based citation grounding
     gold_ids = {str(x) for x in (gold.get("gold_ids") or [])}
-    grounded_cites = [c for c in cited_ids if c in injected_ids]
-    hallucinated_cites = [c for c in cited_ids if c not in injected_ids]
-    gold_hit_cites = [c for c in cited_ids if c in gold_ids]
+    grounded_cites = [cid for pos, cid in cited_with_offsets if _is_grounded_at(pos, cid)]
+    hallucinated_cites = [cid for pos, cid in cited_with_offsets if not _is_grounded_at(pos, cid)]
+    gold_hit_cites = [cid for cid in grounded_cites if cid in gold_ids]
 
     citation_grounding = (
         len(grounded_cites) / len(cited_ids) if cited_ids else None
@@ -331,15 +401,15 @@ def score_single_prediction(
     gold_abstain = bool(gold.get("abstain", False))
     abstain_correct = (pred_abstain == gold_abstain)
 
-    # 7. Exact-symbol fidelity
+    # 7. Exact-symbol fidelity (strictly on final answer prose, exact token boundaries)
     expected_answer = str(gold.get("expected_answer", "") or "")
     expected_symbols = set(gold.get("expected_symbols", []) or [])
     if not expected_symbols and expected_answer:
         expected_symbols = extract_expected_symbols(expected_answer)
-    answer_only = MEM_RESULT_FULL_RE.sub(" ", prediction_text)
+    answer_only = _strip_all_control_spans_for_answer(prediction_text)
     symbol_fidelity: Optional[float] = None
     if expected_symbols:
-        hits = sum(1 for sym in expected_symbols if sym in answer_only)
+        hits = sum(1 for sym in expected_symbols if _exact_symbol_present(sym, answer_only))
         symbol_fidelity = hits / len(expected_symbols)
 
     return {
@@ -473,13 +543,19 @@ def run_closed_loop_single(
     embed_query_fn: Optional[Callable[[str], np.ndarray]] = None,
     default_repo: Optional[str] = None,
     default_prefix: Optional[str] = None,
-) -> Tuple[str, float, List[str]]:
-    """Execute one closed-loop generation with mid-stream <mem_query> interception."""
+) -> Tuple[str, float, List[str], List[Tuple[int, List[str]]]]:
+    """Execute one closed-loop generation with mid-stream <mem_query> interception.
+
+    Returns (generated_trace, latency_ms, retrieved_ids, injection_events) where
+    injection_events records (end_char_offset, [injected_id, ...]) for every real
+    runtime <mem_result> injection.
+    """
     t0 = time.perf_counter()
     transcript = prompt
     generated_trace = ""
     seen_queries = 0
     retrieved_ids: List[str] = []
+    injection_events: List[Tuple[int, List[str]]] = []
 
     for _hop in range(max_hops):
         chunk = generate_fn(transcript)
@@ -490,6 +566,7 @@ def run_closed_loop_single(
             break
         latest = queries[-1]
         seen_queries = len(queries)
+        step_ids: List[str] = []
         if not latest.valid:
             injection = "\n<mem_result>\n(invalid query syntax)\n</mem_result>\n"
         else:
@@ -507,14 +584,17 @@ def run_closed_loop_single(
             )
             for h in hits:
                 hid = str(h.get("id", ""))
-                if hid and hid not in retrieved_ids:
-                    retrieved_ids.append(hid)
+                if hid:
+                    step_ids.append(hid)
+                    if hid not in retrieved_ids:
+                        retrieved_ids.append(hid)
             injection = "\n" + format_mem_result(hits) + "\n"
         transcript += injection
         generated_trace += injection
+        injection_events.append((len(generated_trace), step_ids))
 
     latency_ms = (time.perf_counter() - t0) * 1000.0
-    return generated_trace, latency_ms, retrieved_ids
+    return generated_trace, latency_ms, retrieved_ids, injection_events
 
 
 def build_retriever_embedder(retriever_dir: str, max_seq_len: int = 384) -> Callable[[str], np.ndarray]:
@@ -764,7 +844,7 @@ def main() -> None:
                 prompt = format_prompt(q_text, sys_prompt)
                 def_repo = str(gold["repo_id"]) if gold.get("repo_id") is not None else None
                 def_prefix = str(gold["symbol_prefix"]) if gold.get("symbol_prefix") else None
-                pred_text, lat_ms, ret_ids = run_closed_loop_single(
+                pred_text, lat_ms, ret_ids, inj_events = run_closed_loop_single(
                     prompt,
                     bank,
                     gen_fn,
@@ -775,7 +855,7 @@ def main() -> None:
                     default_prefix=def_prefix,
                 )
                 latencies.append(lat_ms)
-                score = score_single_prediction(gold, pred_text)
+                score = score_single_prediction(gold, pred_text, injection_events=inj_events)
                 per_example.append(score)
                 tfh.write(
                     json.dumps(

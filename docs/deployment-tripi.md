@@ -78,11 +78,14 @@ This produces a standalone ~17 MB static Rust binary linking `mongreldb-core 0.7
   --embedder-dir /path/to/p2_retriever/final \
   --tripi-cli /path/to/tripi/build/tripi-cli \
   --model /path/to/mindfall-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf \
+  --npu-cache /path/to/mindfall-npu-q4t \
   --drafter /path/to/Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf \
   --drafter-k 3 \
   --mmproj /path/to/Nemotron-3.5-Bolt-E4B-mmproj-BF16.gguf \
   --repl
 ```
+
+> **Note on Memory Footprint:** Full concurrent process-tree PSS/RSS and swap measurements across `mindfall_runtime` + `Mindfall-P2c-768d` + `tripi-server`/`tripi-cli` (`TNPU0004` + DFlash + `mmproj`) are pending full-stack Approach 1 v2 verification on Orange Pi 6 Plus.
 
 ### OpenAI-Compatible HTTP Proxy (`--serve`)
 ```bash

@@ -128,6 +128,7 @@ fn tripi_backend_cli_args_and_server_mid_stream_memory_loop() {
         )),
     );
     cfg.image_path = Some(PathBuf::from("/tmp/arch.png"));
+    cfg.npu_cache_path = Some(PathBuf::from("/tmp/npu_cache"));
     let args = cfg.build_cli_args("Hello").unwrap();
     assert_eq!(cfg.profile.as_deref(), Some("nemotron-bolt-e4b-accel-spec"));
     assert!(args
@@ -143,6 +144,9 @@ fn tripi_backend_cli_args_and_server_mid_stream_memory_loop() {
         .windows(2)
         .any(|w| w == ["--mmproj", "/models/Nemotron-3.5-Bolt-E4B-mmproj-BF16.gguf"]));
     assert!(args.windows(2).any(|w| w == ["--image", "/tmp/arch.png"]));
+    assert!(args
+        .windows(2)
+        .any(|w| w == ["--npu-cache", "/tmp/npu_cache"]));
 
     // 2. End-to-end TriPiBackend Server mode test with a local HTTP/1.1 mock tripi-server.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -196,6 +200,7 @@ fn tripi_backend_cli_args_and_server_mid_stream_memory_loop() {
         drafter_k: Some(3),
         mmproj_path: None,
         image_path: None,
+        npu_cache_path: None,
         profile: Some("nemotron-bolt-e4b-accel-spec".into()),
         max_tokens_per_step: 128,
         extra_cli_args: Vec::new(),

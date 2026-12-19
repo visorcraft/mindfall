@@ -65,14 +65,15 @@ fn is_probably_text(bytes: &[u8]) -> bool {
 }
 
 fn list_repo_files(repo_root: &Path) -> Result<Vec<PathBuf>> {
-    // Prefer `git ls-files` for clean git repos; fall back to recursive directory walk.
+    // Prefer `git ls-files` for git repos. Treat a successful empty `git ls-files`
+    // as an empty tracked set rather than silently falling back to untracked files.
     let git_out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
         .args(["ls-files", "-z"])
         .output();
     if let Ok(out) = git_out {
-        if out.status.success() && !out.stdout.is_empty() {
+        if out.status.success() {
             let mut paths = Vec::new();
             for slice in out.stdout.split(|b| *b == 0) {
                 if slice.is_empty() {
@@ -262,11 +263,17 @@ pub fn sync_repo(
     let rel_files = list_repo_files(repo_root)?;
     let mut current_chunks: BTreeMap<String, FileChunk> = BTreeMap::new();
     let mut files_scanned = 0usize;
+    let mut incomplete_scan = false;
 
     for rel in &rel_files {
         let full = repo_root.join(rel);
-        let Ok(bytes) = fs::read(&full) else {
-            continue;
+        let bytes = match fs::read(&full) {
+            Ok(b) => b,
+            Err(_) => {
+                // Distinguish unreadable files from confirmed deletions
+                incomplete_scan = true;
+                continue;
+            }
         };
         if !is_probably_text(&bytes) {
             continue;
@@ -299,9 +306,11 @@ pub fn sync_repo(
     }
 
     let mut to_delete: Vec<MemoryRecord> = Vec::new();
-    for (sym, old) in &existing {
-        if !current_chunks.contains_key(sym) && old.memory_kind == "code" {
-            to_delete.push(old.clone());
+    if !incomplete_scan {
+        for (sym, old) in &existing {
+            if !current_chunks.contains_key(sym) && old.memory_kind == "code" {
+                to_delete.push(old.clone());
+            }
         }
     }
 
@@ -371,30 +380,7 @@ pub fn sync_repo(
 
     let mut chunks_deleted = 0usize;
     for old in &to_delete {
-        let retire_id = store.next_memory_id();
-        let content = format!("deleted: {}", old.symbol_path);
-        let sparse = encode_sparse_terms(&content);
-        let replacement = MemoryInput {
-            id: retire_id,
-            tenant_id,
-            repo_id,
-            state: "superseded".to_string(),
-            memory_kind: "tombstone".to_string(),
-            origin_lineage_id: old.origin_lineage_id,
-            symbol_path: old.symbol_path.clone(),
-            content,
-            dense_vec: None,
-            sparse_terms: if sparse.is_empty() {
-                vec![(0, 1e-6)]
-            } else {
-                sparse
-            },
-            valid_from_ts: now_ns,
-            valid_to_ts: now_ns,
-            ingested_at: now_ns,
-            superseded_by: None,
-        };
-        store.supersede_memory(old.id, &replacement, now_ns)?;
+        store.retire_memory(old.id, now_ns)?;
         chunks_deleted += 1;
     }
 

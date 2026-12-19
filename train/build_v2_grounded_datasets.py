@@ -3,6 +3,9 @@
 
 Runs strictly offline on flat JSONL(.gz) + safetensors files (zero MongrelDB imports).
 Preserves all anti-leakage boundaries from p2_approach1_sft_v1 and p2_locked_eval_v1.
+Enforces mandatory post-build audits:
+  - Zero fabricated citations (every [mem:<id>] outside <mem_result> must exist inside <mem_result>)
+  - 100% identical <mem_result> evidence blocks across chosen/rejected DPO preference pairs
 """
 
 from __future__ import annotations
@@ -50,8 +53,6 @@ CLEAN_QA_SYSTEM_PROMPT = (
     "file paths, and facts."
 )
 
-RESULT_HEADER_RE = re.compile(r"\[mem:(\d+)[^\]]*\]")
-
 
 def _extract_first_result_body(assistant_text: str) -> Tuple[Optional[str], str]:
     m = MEM_RESULT_FULL_RE.search(assistant_text)
@@ -79,26 +80,35 @@ def _augment_result_with_distractors(
     distractor_pool: List[Tuple[str, str]],
     rng: random.Random,
 ) -> Tuple[str, Optional[str], List[str]]:
-    """Canonicalize <mem_result>, inject 2 hard distractors (masked to -100), and ensure grounded [mem:<id>]."""
+    """Inject 2 distinct train-only distractors (masked to -100) and ensure grounded [mem:<gold_id>].
+
+    FAILS CLOSED if a <mem_result> block has no extractable memory ID (never fabricates random IDs).
+    """
     m = MEM_RESULT_FULL_RE.search(assistant_text)
     if not m:
         return assistant_text, None, []
 
     body = (m.group("body") or "").strip()
     ids = extract_result_memory_ids(m.group(0))
-    gold_id = ids[0] if ids else str(rng.randint(1000, 99999))
+    if not ids:
+        raise ValueError(
+            f"Malformed <mem_result> without extractable memory ID: {m.group(0)[:160]!r}"
+        )
+    gold_id = ids[0]
+    existing_res_ids = set(ids)
 
-    # Build 2 distractors with distinct IDs
+    # Pick 2 distractors with distinct IDs not already present in <mem_result>
     dist_blocks: List[str] = []
     dist_ids: List[str] = []
     if distractor_pool:
-        for _ in range(2):
+        attempts = 0
+        while len(dist_blocks) < 2 and attempts < 20:
+            attempts += 1
             d_id, d_txt = rng.choice(distractor_pool)
-            if d_id != gold_id and d_id not in dist_ids:
+            if d_id not in existing_res_ids and d_id not in dist_ids:
                 dist_ids.append(d_id)
                 dist_blocks.append(f'[mem:{d_id}] kind="note" state="active"\n{d_txt[:320]}')
 
-    # Interleave gold + distractors in random rank order so model learns to pick the right [mem:<id>]
     entries = [body] + dist_blocks
     rng.shuffle(entries)
     new_result = "<mem_result>\n" + "\n\n".join(entries) + "\n</mem_result>"
@@ -109,7 +119,6 @@ def _augment_result_with_distractors(
     # Guarantee grounded [mem:<gold_id>] citation in the answer outside <mem_result>
     existing_cites = extract_citations(after)
     if gold_id not in existing_cites:
-        # Insert before trailing <mem_write>/<mem_supersede>/<mem_noop/> if present
         tag_m = re.search(r"<mem_(?:write|supersede|noop)", after)
         cite_tag = f" [mem:{gold_id}]"
         if tag_m:
@@ -120,6 +129,79 @@ def _augment_result_with_distractors(
             after = after.rstrip() + cite_tag
 
     return before + new_result + after, gold_id, dist_ids
+
+
+def _build_dpo_rejected_preserving_evidence(
+    chosen_text: str,
+    gold_id: str,
+    dist_ids: List[str],
+    has_sup: bool,
+) -> Optional[str]:
+    """Mutate ONLY assistant-authored answer/actions after </mem_result>; keep <mem_result> 100% identical."""
+    matches = list(MEM_RESULT_FULL_RE.finditer(chosen_text))
+    if not matches:
+        return None
+    last_res = matches[-1]
+    prefix_with_evidence = chosen_text[: last_res.end()]
+    tail = chosen_text[last_res.end() :]
+
+    if has_sup:
+        bad_tail = MEM_SUPERSEDE_FULL_RE.sub("<mem_noop/>", tail)
+        bad_tail = re.sub(r"\[mem:\d+\]", "[mem:999999]", bad_tail)
+    else:
+        bad_id = dist_ids[0] if dist_ids else "999999"
+        bad_tail = re.sub(rf"\[mem:{re.escape(gold_id)}\]", f"[mem:{bad_id}]", tail)
+        if bad_tail == tail:
+            bad_tail = tail.rstrip() + " [mem:999999]"
+
+    rejected = prefix_with_evidence + bad_tail
+    if rejected == chosen_text:
+        return None
+    return rejected
+
+
+def audit_v2_artifacts(
+    sft_rows: List[Dict[str, Any]],
+    dpo_rows: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Mandatory post-build audit: 0 fabricated citations, 100% identical DPO evidence."""
+    with_res = 0
+    with_distractors = 0
+    fabricated = 0
+    for rec in sft_rows:
+        asst = next((m["content"] for m in rec.get("messages", []) if m.get("role") == "assistant"), "")
+        res_matches = list(MEM_RESULT_FULL_RE.finditer(asst))
+        if not res_matches:
+            continue
+        with_res += 1
+        res_ids = set(extract_result_memory_ids(asst))
+        if len(res_ids) >= 2:
+            with_distractors += 1
+        cites = set(extract_citations(asst))
+        if cites - res_ids:
+            fabricated += 1
+
+    dpo_evidence_mismatches = 0
+    for pair in dpo_rows:
+        c_blocks = [m.group(0) for m in MEM_RESULT_FULL_RE.finditer(str(pair["chosen"]))]
+        r_blocks = [m.group(0) for m in MEM_RESULT_FULL_RE.finditer(str(pair["rejected"]))]
+        if c_blocks != r_blocks:
+            dpo_evidence_mismatches += 1
+
+    if fabricated > 0:
+        raise RuntimeError(
+            f"AUDIT FAILED: found {fabricated} SFT v2 rows with fabricated citations!"
+        )
+    if dpo_evidence_mismatches > 0:
+        raise RuntimeError(
+            f"AUDIT FAILED: found {dpo_evidence_mismatches} DPO pairs with mismatched <mem_result> evidence!"
+        )
+    return {
+        "sft_with_mem_result": with_res,
+        "sft_with_distractors": with_distractors,
+        "sft_fabricated_citations": fabricated,
+        "dpo_evidence_mismatches": dpo_evidence_mismatches,
+    }
 
 
 def encode_texts_p2c(
@@ -157,7 +239,9 @@ def encode_texts_p2c(
             cleaned[k] = v
         incompatible = enc.load_state_dict(cleaned, strict=False)
         if len(incompatible.missing_keys) > 5:
-            raise RuntimeError(f"Retriever weight load mismatch: missing={incompatible.missing_keys[:5]}")
+            raise RuntimeError(
+                f"Retriever weight load mismatch: missing={incompatible.missing_keys[:5]}"
+            )
     enc = enc.to(device).eval()
 
     out_chunks: List[np.ndarray] = []
@@ -187,7 +271,9 @@ def encode_texts_p2c(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Build Mindfall v2 grounded SFT, DPO, Clean A2, and Locked 768d embeddings")
+    p = argparse.ArgumentParser(
+        description="Build audited Mindfall v2 grounded SFT, DPO, Clean A2, and Locked 768d embeddings"
+    )
     p.add_argument("--sft-v1-train", type=Path, required=True)
     p.add_argument("--sft-v1-dev", type=Path, required=True)
     p.add_argument("--locked-corpus", type=Path, required=True)
@@ -200,17 +286,23 @@ def main() -> None:
     rng = random.Random(args.seed)
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Encode locked eval corpus (63,508 chunks) with Mindfall-P2c-768d
+    # 1. Encode locked eval corpus (63,508 chunks) with Mindfall-P2c-768d (skip if already present)
+    locked_emb_path = args.out_dir / "locked_corpus_emb_mindfall_768.f32"
     locked_texts: List[str] = []
     for rec in iter_jsonl(args.locked_corpus):
         sym = str(rec.get("symbol_path", ""))
         content = str(rec.get("content", ""))
         locked_texts.append(f"{sym}\n{content}".strip())
-    print(f"[build_v2] Encoding {len(locked_texts)} locked corpus chunks with Mindfall-P2c-768d...", flush=True)
-    locked_emb = encode_texts_p2c(locked_texts, args.retriever_dir)
-    locked_emb_path = args.out_dir / "locked_corpus_emb_mindfall_768.f32"
-    write_f32_matrix(locked_emb_path, locked_emb)
-    print(f"[build_v2] Wrote {locked_emb_path} shape={locked_emb.shape}", flush=True)
+    if not locked_emb_path.exists():
+        print(
+            f"[build_v2] Encoding {len(locked_texts)} locked corpus chunks with Mindfall-P2c-768d...",
+            flush=True,
+        )
+        locked_emb = encode_texts_p2c(locked_texts, args.retriever_dir)
+        write_f32_matrix(locked_emb_path, locked_emb)
+        print(f"[build_v2] Wrote {locked_emb_path} shape={locked_emb.shape}", flush=True)
+    else:
+        print(f"[build_v2] Reusing existing {locked_emb_path}", flush=True)
 
     # 2. Load v1 SFT train + dev
     train_v1 = list(iter_jsonl(args.sft_v1_train))
@@ -222,14 +314,17 @@ def main() -> None:
         asst = next((m["content"] for m in rec.get("messages", []) if m.get("role") == "assistant"), "")
         gid, body = _extract_first_result_body(asst)
         if gid and body:
-            # Strip header line from distractor snippet
             lines = body.splitlines()
             snippet = "\n".join(lines[1:]) if len(lines) > 1 else body
             if len(snippet.strip()) > 30:
                 distractor_pool.append((gid, snippet.strip()))
 
-    # 3. Build Approach 1 v2 SFT (grounded citations + distractors + 3x supersede upsampling)
-    #    + DPO preference pairs + Approach 2 v2 clean Q&A + gold bank texts
+    if len(distractor_pool) < 100:
+        raise RuntimeError(
+            f"Distractor pool unexpectedly tiny ({len(distractor_pool)}); check RESULT_ID_PATTERNS!"
+        )
+
+    # 3. Build Approach 1 v2 SFT + DPO + Approach 2 v2 clean Q&A
     sft_v2_train: List[Dict[str, Any]] = []
     dpo_pairs: List[Dict[str, Any]] = []
     a2_clean_train: List[Dict[str, Any]] = []
@@ -255,21 +350,14 @@ def main() -> None:
         has_sup = "<mem_supersede" in new_asst
         if has_sup:
             supersede_count += 1
-            # Upsample <mem_supersede> 3x total (2 extra copies) so supersede recall is strong
             sft_v2_train.append(new_rec)
             sft_v2_train.append(new_rec)
 
-        # Build DPO pair contrasting grounded citation/supersede vs hallucinated/ungrounded
         if gold_id and len(dpo_pairs) < args.dpo_max_pairs * 2:
-            if has_sup:
-                rejected = MEM_SUPERSEDE_FULL_RE.sub("<mem_noop/>", new_asst)
-                rejected = re.sub(r"\[mem:\d+\]", "[mem:999999]", rejected)
-            else:
-                bad_id = dist_ids[0] if dist_ids else "999999"
-                rejected = re.sub(rf"\[mem:{re.escape(gold_id)}\]", f"[mem:{bad_id}]", new_asst)
-                if rejected == new_asst:
-                    rejected = new_asst + " [mem:999999]"
-            if rejected != new_asst:
+            rejected = _build_dpo_rejected_preserving_evidence(
+                new_asst, gold_id, dist_ids, has_sup
+            )
+            if rejected is not None:
                 dpo_pairs.append(
                     {
                         "id": rec.get("id"),
@@ -281,7 +369,6 @@ def main() -> None:
                     }
                 )
 
-        # Build Approach 2 v2 clean Q&A (zero XML tags) + gold evidence bank entry
         _, gold_body = _extract_first_result_body(orig_asst)
         clean_ans = _strip_all_memory_tags(orig_asst)
         if gold_body and len(clean_ans) >= 12 and len(user_msg.strip()) >= 8:
@@ -304,19 +391,20 @@ def main() -> None:
     rng.shuffle(dpo_pairs)
     dpo_pairs = dpo_pairs[: args.dpo_max_pairs]
 
-    # Write SFT v2 train
+    # Mandatory fail-closed audit before writing!
+    audit = audit_v2_artifacts(sft_v2_train, dpo_pairs)
+    print(f"[build_v2] AUDIT PASSED: {json.dumps(audit)}", flush=True)
+
     sft_v2_train_path = args.out_dir / "p2_approach1_sft_v2_train.jsonl.gz"
     with gzip.open(sft_v2_train_path, "wt", encoding="utf-8") as fh:
         for r in sft_v2_train:
             fh.write(json.dumps(r) + "\n")
 
-    # Write DPO v2 pairs
     dpo_path = args.out_dir / "p2_approach1_dpo_v2.jsonl"
     with open(dpo_path, "w", encoding="utf-8") as fh:
         for r in dpo_pairs:
             fh.write(json.dumps(r) + "\n")
 
-    # Encode Approach 2 v2 train gold bank with Mindfall-P2c-768d
     print(f"[build_v2] Encoding {len(a2_bank_texts)} Approach 2 v2 train bank entries...", flush=True)
     a2_bank_emb = encode_texts_p2c(a2_bank_texts, args.retriever_dir)
     a2_bank_path = args.out_dir / "a2_train_bank_768.f32"
@@ -330,6 +418,7 @@ def main() -> None:
     summary = {
         "status": "ok",
         "locked_corpus_chunks": len(locked_texts),
+        "distractor_pool_size": len(distractor_pool),
         "sft_v1_train": len(train_v1),
         "sft_v2_train": len(sft_v2_train),
         "sft_v2_supersede_orig": supersede_count,
@@ -337,6 +426,7 @@ def main() -> None:
         "a2_clean_v2_train": len(a2_clean_train),
         "a2_bank_shape": list(a2_bank_emb.shape),
         "dev_v1_count": len(dev_v1),
+        "audit": audit,
     }
     (args.out_dir / "build_v2_summary.json").write_text(
         json.dumps(summary, indent=2), encoding="utf-8"

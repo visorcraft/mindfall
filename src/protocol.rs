@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -640,11 +640,14 @@ fn xml_unescape(s: &str) -> Result<String> {
 }
 
 /// Execution context binding a `ProtocolExecutor` to a specific tenant,
-/// default repository, clock timestamp, and repo name resolution table.
+/// default repository, allowed repository scope, clock timestamp, and repo name resolution table.
 #[derive(Debug, Clone)]
 pub struct ProtocolContext {
     pub tenant_id: i64,
     pub default_repo_id: i64,
+    /// Explicitly authorized repository IDs. When `None`, defaults strictly to
+    /// `{default_repo_id}` so omitted or cross-repo requests fail closed.
+    pub allowed_repos: Option<HashSet<i64>>,
     pub now_ns: i64,
     pub repo_map: BTreeMap<String, i64>,
     pub default_limit: usize,
@@ -657,6 +660,7 @@ impl Default for ProtocolContext {
         Self {
             tenant_id: 1,
             default_repo_id: 1,
+            allowed_repos: None,
             now_ns: 1_000,
             repo_map: BTreeMap::new(),
             default_limit: 5,
@@ -667,16 +671,32 @@ impl Default for ProtocolContext {
 }
 
 impl ProtocolContext {
-    pub fn resolve_repo(&self, raw: Option<&str>) -> Result<Option<i64>> {
-        let Some(r) = raw else {
-            return Ok(None);
-        };
-        if let Some(&id) = self.repo_map.get(r) {
-            return Ok(Some(id));
+    pub fn is_repo_authorized(&self, repo_id: i64) -> bool {
+        match &self.allowed_repos {
+            Some(set) => set.contains(&repo_id),
+            None => repo_id == self.default_repo_id,
         }
-        r.parse::<i64>()
-            .map(Some)
-            .map_err(|_| MindfallError::Protocol(format!("unknown repository identifier '{r}'")))
+    }
+
+    pub fn resolve_repo(&self, raw: Option<&str>) -> Result<Option<i64>> {
+        let resolved = match raw {
+            None => self.default_repo_id,
+            Some(r) => {
+                if let Some(&id) = self.repo_map.get(r) {
+                    id
+                } else {
+                    r.parse::<i64>().map_err(|_| {
+                        MindfallError::Protocol(format!("unknown repository identifier '{r}'"))
+                    })?
+                }
+            }
+        };
+        if !self.is_repo_authorized(resolved) {
+            return Err(MindfallError::Authorization(format!(
+                "repository {resolved} is not authorized in this context"
+            )));
+        }
+        Ok(Some(resolved))
     }
 }
 
@@ -877,11 +897,17 @@ impl<'a> ProtocolExecutor<'a> {
             .get_memory(s.target_id)?
             .ok_or(MindfallError::NotFound(s.target_id))?;
 
-        // Fail closed on cross-tenant supersession.
+        // Fail closed on cross-tenant or unauthorized-repository supersession.
         if existing.tenant_id != self.ctx.tenant_id {
             return Err(MindfallError::Authorization(format!(
                 "tenant {} cannot supersede memory {} owned by tenant {}",
                 self.ctx.tenant_id, s.target_id, existing.tenant_id
+            )));
+        }
+        if !self.ctx.is_repo_authorized(existing.repo_id) {
+            return Err(MindfallError::Authorization(format!(
+                "repository {} is not authorized to supersede memory {}",
+                existing.repo_id, s.target_id
             )));
         }
 

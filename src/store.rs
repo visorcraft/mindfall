@@ -434,14 +434,37 @@ impl MindfallStore {
         }
     }
 
-    /// Atomically mark `old_id` as `superseded` (`valid_to_ts = ts_ns`,
+    /// Atomically mark `old_id` as `superseded` (`valid_to_ts = effective_ts - 1`,
     /// `superseded_by = new_input.id`) and insert `new_input` as the new
-    /// active revision (`valid_from_ts = ts_ns`, `valid_to_ts = i64::MAX`).
+    /// active revision (`valid_from_ts = effective_ts`, `valid_to_ts = i64::MAX`).
+    ///
+    /// Enforces two hard invariants:
+    /// 1. `old_id` MUST currently have `state == "active"` (rejects superseding an obsolete head).
+    /// 2. Non-overlapping inclusive intervals: `old.valid_to_ts == effective_ts - 1` and
+    ///    `new.valid_from_ts == effective_ts` so at every nanosecond boundary exactly one
+    ///    revision is valid.
     pub fn supersede_memory(&self, old_id: i64, new_input: &MemoryInput, ts_ns: i64) -> Result<()> {
+        let existing = self
+            .get_memory(old_id)?
+            .ok_or(MindfallError::NotFound(old_id))?;
+        if existing.state != "active" {
+            return Err(MindfallError::Validation(format!(
+                "cannot supersede non-active memory {old_id} (state='{}')",
+                existing.state
+            )));
+        }
+        let min_next_ts = existing.valid_from_ts.checked_add(1).ok_or_else(|| {
+            MindfallError::Validation(format!("timestamp overflow superseding memory {old_id}"))
+        })?;
+        let effective_ts = ts_ns.max(min_next_ts);
+        let old_valid_to = effective_ts.checked_sub(1).ok_or_else(|| {
+            MindfallError::Validation(format!("timestamp underflow superseding memory {old_id}"))
+        })?;
+
         let old_row_id = self.find_memory_row_id(old_id)?;
         let mut active_new = new_input.clone();
         active_new.state = "active".into();
-        active_new.valid_from_ts = ts_ns;
+        active_new.valid_from_ts = effective_ts;
         active_new.valid_to_ts = VALID_OPEN_END;
         active_new.superseded_by = None;
 
@@ -464,7 +487,7 @@ impl MindfallStore {
                 old_row_id,
                 vec![
                     (mem_col::STATE, Value::Bytes(b"superseded".to_vec())),
-                    (mem_col::VALID_TO_TS, Value::Int64(ts_ns)),
+                    (mem_col::VALID_TO_TS, Value::Int64(old_valid_to)),
                     (mem_col::SUPERSEDED_BY, Value::Int64(active_new.id)),
                 ],
             )],
@@ -473,6 +496,43 @@ impl MindfallStore {
         txn.put(MEMORY_STATS_TABLE, new_stats_cells)?;
         txn.commit()?;
         self.bump_next_id(active_new.id);
+        Ok(())
+    }
+
+    /// Atomically retire an active memory (`state = "superseded"`, `valid_to_ts = effective_ts - 1`)
+    /// without inserting any active replacement or open-ended tombstone row.
+    pub fn retire_memory(&self, old_id: i64, ts_ns: i64) -> Result<()> {
+        let existing = self
+            .get_memory(old_id)?
+            .ok_or(MindfallError::NotFound(old_id))?;
+        if existing.state != "active" {
+            return Err(MindfallError::Validation(format!(
+                "cannot retire non-active memory {old_id} (state='{}')",
+                existing.state
+            )));
+        }
+        let min_next_ts = existing.valid_from_ts.checked_add(1).ok_or_else(|| {
+            MindfallError::Validation(format!("timestamp overflow retiring memory {old_id}"))
+        })?;
+        let effective_ts = ts_ns.max(min_next_ts);
+        let old_valid_to = effective_ts.checked_sub(1).ok_or_else(|| {
+            MindfallError::Validation(format!("timestamp underflow retiring memory {old_id}"))
+        })?;
+
+        let old_row_id = self.find_memory_row_id(old_id)?;
+        let mut txn = self.db.begin();
+        txn.update_many(
+            MEMORIES_TABLE,
+            vec![(
+                old_row_id,
+                vec![
+                    (mem_col::STATE, Value::Bytes(b"superseded".to_vec())),
+                    (mem_col::VALID_TO_TS, Value::Int64(old_valid_to)),
+                    (mem_col::SUPERSEDED_BY, Value::Null),
+                ],
+            )],
+        )?;
+        txn.commit()?;
         Ok(())
     }
 
