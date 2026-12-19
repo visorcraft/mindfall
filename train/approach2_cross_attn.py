@@ -276,13 +276,22 @@ def build_approach2_torch_modules():
         (exact identity preservation for the frozen base decoder).
         """
 
-        def __init__(self, d_model: int, d_mem: int, num_heads: int = 8) -> None:
+        def __init__(
+            self,
+            d_model: int,
+            d_mem: int,
+            num_heads: int = 8,
+            per_channel_gate: bool = False,
+            rms_match_residual: bool = False,
+        ) -> None:
             super().__init__()
             if d_model % num_heads != 0:
                 raise ValueError(f"d_model ({d_model}) must be divisible by num_heads ({num_heads})")
             self.d_model = d_model
             self.num_heads = num_heads
             self.head_dim = d_model // num_heads
+            self.per_channel_gate = bool(per_channel_gate)
+            self.rms_match_residual = bool(rms_match_residual)
 
             self.q_norm = nn.LayerNorm(d_model)
             self.mem_norm = nn.LayerNorm(d_mem)
@@ -290,8 +299,8 @@ def build_approach2_torch_modules():
             self.k_proj = nn.Linear(d_mem, d_model, bias=False)
             self.v_proj = nn.Linear(d_mem, d_model, bias=False)
             self.o_proj = nn.Linear(d_model, d_model, bias=False)
-            # Zero-initialized scalar gate -> step-0 identity preservation
-            self.gate = nn.Parameter(torch.zeros(1))
+            # Zero-initialized gate (scalar in v1-v3, per-channel in v4) -> exact step-0 identity
+            self.gate = nn.Parameter(torch.zeros(d_model if self.per_channel_gate else 1))
 
         def forward(
             self,
@@ -345,7 +354,23 @@ def build_approach2_torch_modules():
                 attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.d_model)
             )
             delta = self.o_proj(attn_out)
-            fused = hidden_states + (torch.tanh(self.gate).to(delta.dtype) * delta).to(
+            if self.rms_match_residual:
+                delta_unit = delta * torch.rsqrt(
+                    delta.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6
+                ).to(delta.dtype)
+                res_rms = (
+                    hidden_states.detach()
+                    .float()
+                    .pow(2)
+                    .mean(dim=-1, keepdim=True)
+                    .sqrt()
+                    .clamp(min=1.0)
+                    .to(delta.dtype)
+                )
+                scaled_delta = delta_unit * res_rms
+            else:
+                scaled_delta = delta
+            fused = hidden_states + (torch.tanh(self.gate).to(scaled_delta.dtype) * scaled_delta).to(
                 hidden_states.dtype
             )
             if return_attn_logits:
@@ -368,6 +393,8 @@ def build_approach2_torch_modules():
             num_slots: int = 1,
             slot_raw_dim: Optional[int] = None,
             slot_kv_dim: Optional[int] = None,
+            per_channel_gate: bool = False,
+            rms_match_residual: bool = False,
         ) -> None:
             super().__init__()
             self.base_decoder = base_decoder
@@ -378,6 +405,8 @@ def build_approach2_torch_modules():
             self.num_slots = max(1, int(num_slots))
             self.slot_raw_dim = int(slot_raw_dim) if slot_raw_dim is not None else d_mem
             self.slot_kv_dim = int(slot_kv_dim) if slot_kv_dim is not None else d_mem
+            self.per_channel_gate = bool(per_channel_gate)
+            self.rms_match_residual = bool(rms_match_residual)
 
             # Freeze ALL parameters of the base decoder
             for p in self.base_decoder.parameters():
@@ -408,7 +437,13 @@ def build_approach2_torch_modules():
             )
             self.cross_attn_blocks = nn.ModuleDict(
                 {
-                    str(i): ZeroInitMemoryCrossAttention(d_model, cross_mem_dim, num_heads=num_heads)
+                    str(i): ZeroInitMemoryCrossAttention(
+                        d_model,
+                        cross_mem_dim,
+                        num_heads=num_heads,
+                        per_channel_gate=self.per_channel_gate,
+                        rms_match_residual=self.rms_match_residual,
+                    )
                     for i in self.tap_layers
                 }
             )
@@ -1002,6 +1037,53 @@ def format_comparison_markdown(report: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def load_adapter_metadata(adapter_path: Path) -> Dict[str, str]:
+    """Read safetensors string metadata (returns {} for legacy v1-v3 checkpoints)."""
+    from safetensors import safe_open
+
+    with safe_open(str(adapter_path), framework="pt") as f:
+        return dict(f.metadata() or {})
+
+
+def find_counterfactual_divergence_position(
+    full_ids: Sequence[int],
+    stale_ids: Sequence[int],
+    prompt_len: int,
+) -> Optional[Tuple[int, int]]:
+    """Locate the first divergent answer token between target and stale responses.
+
+    Returns `(pred_pos, stale_token_id)` where `pred_pos = div_idx - 1` indexes
+    `logits[:, pred_pos, :]` predicting token `div_idx`, or `None` if identical/out of bounds.
+    """
+    start = max(1, int(prompt_len))
+    max_cmp = min(len(full_ids), len(stale_ids))
+    for idx in range(start, max_cmp):
+        if int(full_ids[idx]) != int(stale_ids[idx]):
+            return (idx - 1, int(stale_ids[idx]))
+    return None
+
+
+def _build_adamw_optimizer(torch: Any, model: Any, args: argparse.Namespace) -> Any:
+    gate_lr_mult = float(getattr(args, "gate_lr_mult", 1.0))
+    if gate_lr_mult < 0.0:
+        raise ValueError(f"--gate-lr-mult must be >= 0.0, got {gate_lr_mult}")
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    if gate_lr_mult != 1.0:
+        gate_params = [
+            p for n, p in model.named_parameters() if p.requires_grad and n.endswith(".gate")
+        ]
+        other_params = [
+            p for n, p in model.named_parameters() if p.requires_grad and not n.endswith(".gate")
+        ]
+        return torch.optim.AdamW(
+            [
+                {"params": gate_params, "lr": args.lr * gate_lr_mult, "weight_decay": 0.0},
+                {"params": other_params, "lr": args.lr, "weight_decay": args.weight_decay},
+            ]
+        )
+    return torch.optim.AdamW(trainable, lr=args.lr, weight_decay=args.weight_decay)
+
+
 def run_train(args: argparse.Namespace) -> Dict[str, Any]:
     (
         torch,
@@ -1035,6 +1117,8 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
             num_heads=4,
             top_k=4,
             memory_bank=bank,
+            per_channel_gate=bool(getattr(args, "per_channel_gate", False)),
+            rms_match_residual=bool(getattr(args, "rms_match_residual", False)),
         ).to(device)
         model.assert_base_decoder_frozen()
 
@@ -1058,14 +1142,15 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
         }
 
         trainable = [p for p in model.parameters() if p.requires_grad]
-        opt = torch.optim.AdamW(trainable, lr=args.lr)
+        opt = _build_adamw_optimizer(torch, model, args)
+        ans_w_smoke = float(getattr(args, "answer_loss_weight", 1.0))
         losses = []
         q_grad_nonzero = False
         c_grad_nonzero = False
         for _step in range(max(3, args.max_steps if args.max_steps > 0 else 3)):
             opt.zero_grad(set_to_none=True)
             out = model(dummy_ids, labels=dummy_ids)
-            loss = out.loss
+            loss = out.loss * ans_w_smoke
             assert torch.isfinite(loss), "Non-finite Approach 2 loss"
             loss.backward()
             if any(
@@ -1196,6 +1281,8 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
         num_slots=num_slots,
         slot_raw_dim=slot_raw_dim,
         slot_kv_dim=slot_kv_dim,
+        per_channel_gate=bool(getattr(args, "per_channel_gate", False)),
+        rms_match_residual=bool(getattr(args, "rms_match_residual", False)),
     ).to(device)
     model.assert_base_decoder_frozen()
 
@@ -1220,7 +1307,11 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
         for k, v in model.cross_attn_blocks.named_parameters()
     }
     trainable = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=args.weight_decay)
+    optimizer = _build_adamw_optimizer(torch, model, args)
+    adapter_meta = {
+        "per_channel_gate": "1" if model.per_channel_gate else "0",
+        "rms_match_residual": "1" if model.rms_match_residual else "0",
+    }
 
     global_step = 0
     losses: List[float] = []
@@ -1379,6 +1470,64 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
             loss = out.loss
             if loss is None or not torch.isfinite(loss):
                 raise RuntimeError(f"Non-finite Approach 2 loss at step {global_step}")
+            ans_w = float(getattr(args, "answer_loss_weight", 1.0))
+            if ans_w != 1.0:
+                loss = loss * ans_w
+            cf_ul_w = float(getattr(args, "cf_unlikelihood_weight", 0.0))
+            cf_ul_val = 0.0
+            if cf_ul_w > 0.0 and getattr(out, "logits", None) is not None:
+                ul_terms = []
+                for bi, r in enumerate(batch_recs):
+                    stale_txt = str(
+                        r.get("stale_answer")
+                        or r.get("old_answer")
+                        or r.get("forbidden_value")
+                        or ""
+                    ).strip()
+                    if not stale_txt:
+                        continue
+                    exp_txt = str(r.get("expected_value") or "").strip()
+                    seq_len_i = int(attention_mask[bi].sum().item())
+                    full_ids_i = input_ids[bi, :seq_len_i].detach().cpu().tolist()
+                    p_len_i = int(query_mask[bi].sum().item())
+
+                    pred_pos: Optional[int] = None
+                    stale_tok_id: Optional[int] = None
+                    if exp_txt and exp_txt != stale_txt and exp_txt in texts[bi]:
+                        stale_full_s = texts[bi].replace(exp_txt, stale_txt, 1)
+                        stale_full_ids = tokenizer.encode(
+                            stale_full_s,
+                            add_special_tokens=False,
+                            truncation=True,
+                            max_length=args.max_seq_len,
+                        )
+                        div = find_counterfactual_divergence_position(
+                            full_ids_i, stale_full_ids, p_len_i
+                        )
+                        if div is not None:
+                            pred_pos, stale_tok_id = div
+                    if pred_pos is None or stale_tok_id is None:
+                        stale_ids = tokenizer.encode(stale_txt, add_special_tokens=False)
+                        ans_positions = (labels[bi, 1:] != -100).nonzero(as_tuple=False)
+                        if stale_ids and ans_positions.numel() > 0:
+                            fp = int(ans_positions[0].item())
+                            if int(stale_ids[0]) != int(labels[bi, fp + 1].item()):
+                                pred_pos = fp
+                                stale_tok_id = int(stale_ids[0])
+                    if (
+                        pred_pos is not None
+                        and stale_tok_id is not None
+                        and 0 <= pred_pos < out.logits.size(1)
+                        and 0 <= stale_tok_id < out.logits.size(-1)
+                    ):
+                        probs_bi = F.softmax(out.logits[bi, pred_pos].float(), dim=-1)
+                        ul_terms.append(
+                            -torch.log((1.0 - probs_bi[stale_tok_id]).clamp(min=1e-6))
+                        )
+                if ul_terms:
+                    cf_ul_loss = torch.stack(ul_terms).mean()
+                    cf_ul_val = float(cf_ul_loss.item())
+                    loss = loss + cf_ul_w * cf_ul_loss
             aux_val = 0.0
             aux_acc = 0.0
             if args.aux_query_loss_weight > 0.0:
@@ -1428,9 +1577,17 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
                                 "attn_e2e_acc": round(attn_e2e_acc, 4),
                                 "first_tok_attn_acc": round(first_tok_acc, 4),
                                 "gates": {
-                                    k: round(float(b.gate.item()), 6)
+                                    k: round(
+                                        float(
+                                            b.gate.item()
+                                            if b.gate.numel() == 1
+                                            else b.gate.detach().abs().mean().item()
+                                        ),
+                                        6,
+                                    )
                                     for k, b in model.cross_attn_blocks.items()
                                 },
+                                "cf_ul_loss": round(cf_ul_val, 6),
                                 "elapsed_s": round(time.time() - t0, 2),
                             }
                         ),
@@ -1442,6 +1599,7 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
                     save_file(
                         model.trainable_adapter_state_dict(),
                         str(ckpt_dir / "approach2_adapter.safetensors"),
+                        metadata=adapter_meta,
                     )
                     if drive_dir is not None:
                         drive_dir.mkdir(parents=True, exist_ok=True)
@@ -1461,6 +1619,7 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
     save_file(
         model.trainable_adapter_state_dict(),
         str(final_dir / "approach2_adapter.safetensors"),
+        metadata=adapter_meta,
     )
     q_delta_norm = float(
         sum(
@@ -1489,8 +1648,18 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
         "aux_attn_loss_weight": getattr(args, "aux_attn_loss_weight", 0.0),
         "phase1_warmup_steps": getattr(args, "phase1_warmup_steps", 0),
         "gates": {
-            k: round(float(b.gate.item()), 6) for k, b in model.cross_attn_blocks.items()
+            k: round(
+                float(
+                    b.gate.item()
+                    if b.gate.numel() == 1
+                    else b.gate.detach().abs().mean().item()
+                ),
+                6,
+            )
+            for k, b in model.cross_attn_blocks.items()
         },
+        "per_channel_gate": model.per_channel_gate,
+        "rms_match_residual": model.rms_match_residual,
         "query_heads_delta_norm": round(q_delta_norm, 6),
         "cross_attn_delta_norm": round(c_delta_norm, 6),
         "trainable_params": sum(p.numel() for p in trainable),
@@ -1589,6 +1758,14 @@ def run_eval_generate(args: argparse.Namespace) -> Dict[str, Any]:
         slot_raw_dim = slot_raw_dim or bank.value_dim
         slot_kv_dim = slot_kv_dim or 384
 
+    adapter_file = Path(args.adapter_path)
+    adapter_state = load_file(str(adapter_file))
+    adapter_meta = load_adapter_metadata(adapter_file)
+    detected_per_channel = (
+        adapter_meta.get("per_channel_gate") == "1"
+        or any(k.endswith(".gate") and v.numel() > 1 for k, v in adapter_state.items())
+    )
+    detected_rms_match = adapter_meta.get("rms_match_residual") == "1"
     model = MindfallApproach2Model(
         base_decoder=base,
         decoder_layers=layers,
@@ -1601,8 +1778,9 @@ def run_eval_generate(args: argparse.Namespace) -> Dict[str, Any]:
         num_slots=num_slots,
         slot_raw_dim=slot_raw_dim,
         slot_kv_dim=slot_kv_dim,
+        per_channel_gate=bool(getattr(args, "per_channel_gate", False)) or detected_per_channel,
+        rms_match_residual=bool(getattr(args, "rms_match_residual", False)) or detected_rms_match,
     )
-    adapter_state = load_file(str(Path(args.adapter_path)))
     model.load_adapter_state_dict(adapter_state)
     model.assert_base_decoder_frozen()
     model._ablation_mode = getattr(args, "eval_ablation", "learned")
@@ -2023,6 +2201,14 @@ def run_eval_counterfactual(args: argparse.Namespace) -> Dict[str, Any]:
     slot_raw_dim = getattr(args, "slot_raw_dim", None) or (bank.value_dim if bank.num_slots > 1 else None)
     slot_kv_dim = getattr(args, "slot_kv_dim", None) or (384 if bank.num_slots > 1 else None)
 
+    adapter_file_cf = Path(args.adapter_path)
+    adapter_state_cf = load_file(str(adapter_file_cf))
+    adapter_meta_cf = load_adapter_metadata(adapter_file_cf)
+    detected_per_channel_cf = (
+        adapter_meta_cf.get("per_channel_gate") == "1"
+        or any(k.endswith(".gate") and v.numel() > 1 for k, v in adapter_state_cf.items())
+    )
+    detected_rms_match_cf = adapter_meta_cf.get("rms_match_residual") == "1"
     model = MindfallApproach2Model(
         base_decoder=base,
         decoder_layers=layers,
@@ -2035,8 +2221,10 @@ def run_eval_counterfactual(args: argparse.Namespace) -> Dict[str, Any]:
         num_slots=num_slots,
         slot_raw_dim=slot_raw_dim,
         slot_kv_dim=slot_kv_dim,
+        per_channel_gate=bool(getattr(args, "per_channel_gate", False)) or detected_per_channel_cf,
+        rms_match_residual=bool(getattr(args, "rms_match_residual", False)) or detected_rms_match_cf,
     )
-    model.load_adapter_state_dict(load_file(str(Path(args.adapter_path))))
+    model.load_adapter_state_dict(adapter_state_cf)
     model.assert_base_decoder_frozen()
     model = model.to(device).eval()
 
@@ -2234,6 +2422,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--aux-query-loss-weight", type=float, default=0.5, help="Query-to-key InfoNCE contrastive loss weight on MidLayerQueryHead")
     p.add_argument("--aux-attn-loss-weight", type=float, default=0.25, help="Per-position cross-attention gold-slot supervision weight on retrieval layers")
     p.add_argument("--phase1-warmup-steps", type=int, default=100, help="Phase-1 steps with eligible gold-slot inclusion before Phase-2 free retrieval")
+    p.add_argument("--per-channel-gate", action="store_true", help="Use zero-initialized per-channel gate [d_model] instead of scalar gate")
+    p.add_argument("--rms-match-residual", action="store_true", help="Normalize cross-attention delta to unit RMS and scale by detached residual stream RMS")
+    p.add_argument("--gate-lr-mult", type=float, default=1.0, help="Learning rate multiplier for gate parameters (weight_decay=0.0)")
+    p.add_argument("--answer-loss-weight", type=float, default=1.0, help="Multiplier on LM cross-entropy answer loss")
+    p.add_argument("--cf-unlikelihood-weight", type=float, default=0.0, help="Counterfactual unlikelihood penalty weight on stale/old answer first token")
     p.add_argument("--out-preds", type=str, default=None, help="Output predictions JSONL for --eval-generate")
     p.add_argument("--gold-eval", type=str, default=None)
     p.add_argument("--approach1-preds", type=str, default=None)

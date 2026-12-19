@@ -1220,6 +1220,78 @@ class TestApproach1V3ExactCopyAndRPO(unittest.TestCase):
             if lbl == -100:
                 self.assertEqual(w, 1.0)
 
+    @unittest.skipUnless(HAS_TORCH, "PyTorch not installed in this Python env")
+    def test_approach2_v4_per_channel_rms_gate_identity_and_grad_leverage(self) -> None:
+        (
+            torch,
+            _nn,
+            _F,
+            FlatF32MemoryBank,
+            _MidLayerQueryHead,
+            ZeroInitMemoryCrossAttention,
+            MindfallApproach2Model,
+            TinySyntheticDecoderLM,
+        ) = a2.build_approach2_torch_modules()
+
+        torch.manual_seed(0)
+        d_model, d_mem = 64, 32
+        base = TinySyntheticDecoderLM(vocab_size=128, d_model=d_model, n_layers=6)
+        keys = torch.randn(16, d_mem)
+        bank = FlatF32MemoryBank(keys=keys, values=keys)
+        model = MindfallApproach2Model(
+            base_decoder=base,
+            decoder_layers=base.layers,
+            d_model=d_model,
+            d_mem=d_mem,
+            tap_layers=[1, 3, 5],
+            num_heads=4,
+            top_k=4,
+            memory_bank=bank,
+            per_channel_gate=True,
+            rms_match_residual=True,
+        )
+        model.assert_base_decoder_frozen()
+        # 1. Exact step-0 identity (max_diff == 0.0)
+        x_ids = torch.randint(1, 127, (2, 12))
+        with torch.no_grad():
+            model._ablation_mode = "disabled"
+            ref = model(x_ids).logits
+            model._ablation_mode = "learned"
+            got = model(x_ids).logits
+        self.assertEqual(float((ref - got).abs().max().item()), 0.0)
+        for blk in model.cross_attn_blocks.values():
+            self.assertEqual(tuple(blk.gate.shape), (d_model,))
+
+        # 2. High-RMS residual stream (RMS=50): RMS-matched per-channel gate gets >10x stronger grad norm
+        torch.manual_seed(7)
+        h_big = torch.randn(2, 8, d_model) * 50.0
+        mem_v = torch.randn(2, 4, d_mem)
+        target = torch.randn(2, 8, d_model)
+
+        b_v3 = ZeroInitMemoryCrossAttention(d_model, d_mem, num_heads=4, per_channel_gate=False, rms_match_residual=False)
+        b_v4 = ZeroInitMemoryCrossAttention(d_model, d_mem, num_heads=4, per_channel_gate=True, rms_match_residual=True)
+        b_v4.q_proj.weight.data.copy_(b_v3.q_proj.weight.data)
+        b_v4.k_proj.weight.data.copy_(b_v3.k_proj.weight.data)
+        b_v4.v_proj.weight.data.copy_(b_v3.v_proj.weight.data)
+        b_v4.o_proj.weight.data.copy_(b_v3.o_proj.weight.data)
+
+        ((b_v3(h_big, mem_v) - target).pow(2).mean()).backward()
+        ((b_v4(h_big, mem_v) - target).pow(2).mean()).backward()
+        g_v3 = float(b_v3.gate.grad.norm().item())
+        g_v4 = float(b_v4.gate.grad.norm().item())
+        self.assertGreater(g_v4, g_v3 * 10.0, f"expected v4 RMS-matched gate grad ({g_v4}) > 10x v3 ({g_v3})")
+
+        # 3. Divergent-token unlikelihood position targeting (skips shared prose prefix)
+        div = a2.find_counterfactual_divergence_position(
+            full_ids=[10, 11, 20, 21, 99, 30],
+            stale_ids=[10, 11, 20, 21, 77, 30],
+            prompt_len=2,
+        )
+        self.assertEqual(div, (3, 77))
+        self.assertIsNone(
+            a2.find_counterfactual_divergence_position([10, 11, 20], [10, 11, 20], prompt_len=2)
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
