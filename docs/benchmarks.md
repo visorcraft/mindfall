@@ -90,10 +90,10 @@ Trained on Blackwell G4 (`NVIDIA RTX PRO 6000 Blackwell Server Edition`, `98 GB`
 | **Exact-symbol fidelity (answer-only boundary)** | `0.0605` | **`0.2408`** `[0.1461, 0.3379]` (**4.0× lift**) | n/a |
 
 - **Exported GGUF:** `mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf` (`5,302,275,936 B`, `666/666` tensors auto-squeezed to 2D via `train/squeeze_gguf_2d.py`, `sha256: 591ca8c0b57b976567bf8061167938c699b067ad3e54189f58cdd71f5f0891d7`).
-- **DPO Ablation Finding:** Post-SFT DPO (`100` steps) using `model.disable_adapter()` (untrained base model) as the reference pushed the preference margin to `30.13` and collapsed `<mem_query>` syntax into repetition (`dev_120` micro syntax `0.0435`); therefore clean pre-DPO `adapter_sft` is shipped as Approach 1 v2 (`v0.1.0`), and future DPO runs must use a frozen post-SFT reference.
+- **DPO Ablation Finding:** Post-SFT DPO (`100` steps) using `model.disable_adapter()` (untrained base model) as the reference pushed the preference margin to `30.13` and collapsed `<mem_query>` syntax into repetition (`dev_120` micro syntax `0.0435`); therefore clean pre-DPO `adapter_sft` is shipped as Approach 1 v2 (`v0.1.0` / `v0.1.1`), and future DPO runs must use a frozen post-SFT reference.
 
 ### 3.4 Live ARM64 v2 Rollout (Orange Pi 6 Plus + `mongreldb-core 0.70.3` + `TNPU0004` + DFlash + `mmproj`)
-Model: `mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf` (`5.30 GB`) packed directly by `tripi-pack-npu --mode gemma4-q4t --gsq-clip` in **`87.15 s`** (zero manual tensor squeezing) into **`TNPU0004`** (`74.45 MiB`, `29` graphs, `2,476` steps):
+Model: `mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf` (`5.30 GB`) packed directly by `tripi-pack-npu --mode gemma4-q4t --gsq-clip` in **`87.15 s`** (pre-squeezed via `train/squeeze_gguf_2d.py` during export, requiring no manual squeezing on-device) into **`TNPU0004`** (`74.45 MiB`, `29` graphs, `2,476` steps):
 
 | Test | Configuration | Throughput | Footprint / Verification | Result |
 |---|---|---|---|---|
