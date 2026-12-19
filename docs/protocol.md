@@ -21,6 +21,7 @@ How does MindfallStore handle bi-temporal supersession?
 | `repo` | No | Integer `repo_id` or registered alias | Defaults to `ProtocolContext.default_repo_id`; unknown aliases fail closed in strict mode |
 | `as_of` | Required when `mode="as_of"` | `i64` nanoseconds (`TimestampNanos`) | Filters `valid_from_ts <= as_of AND valid_to_ts >= as_of` |
 | `prefix` | No | UTF-8 symbol/path prefix | Applied as hard filter on `symbol_path` |
+| `symbols` *(upcoming `v0.2.0`, `feat/v0.2-reranker-and-v3`)* | No | Non-empty comma-separated exact identifiers | Triggers exact-symbol sidecar boost and opt-in Stage-2 reranking (`src/reranker.rs`); empty values fail closed |
 | `limit` | No | Positive integer `1..=64` (out-of-range values rejected fail-closed) | Number of `<mem_result>` records returned |
 
 Malformed attributes, duplicate keys, unknown attributes, missing `mode`, empty query bodies, or unclosed `<mem_query>` tags are rejected fail-closed (`MindfallError::Protocol`).
@@ -37,6 +38,9 @@ pub fn supersede_memory(&self, old_id: i64, replacement: &MemoryInput, now_ns: i
 </mem_result>
 ```
 
+**2-Hop Low-Confidence Refinement Signal (upcoming `v0.2.0`, `feat/v0.2-reranker-and-v3`):**
+When remaining memory-op budget permits (`remaining_memory_ops >= 1`) and a query returns zero hits, low Stage-2 confidence, or misses explicitly requested `symbols="..."`, the engine emits `low_confidence="true" hint="refine query with exact symbols"` on `<mem_result op="query" ...>` so the model can issue one targeted refinement hop.
+
 **Mandatory SFT Masking Contract (`-100`):**
 During Approach 1 SFT (`train/memory_protocol.py::mask_labels_for_char_spans`), **every token overlapping any `<mem_result>...</mem_result>` span** — including paired blocks, self-closing `<mem_result .../>`, and truncated trailing `<mem_result...` — is masked to `ignore_index = -100`. The LLM is never trained to predict or memorize raw database payloads.
 
@@ -52,6 +56,7 @@ ExactVector rerank scales cosine scores by 1 / (constant + 1.0) so sparse-only r
 - Required attribute: `kind` (`code`, `symbol`, `diff`, `theorem`, `adr`, `bug`, `test`, `note`, `summary`).
 - Optional attributes: `symbol`, `repo`, `lineage`.
 - Empty bodies are rejected fail-closed.
+- **Write-time deduplication & idle consolidation (upcoming `v0.2.0`, `feat/v0.2-reranker-and-v3`):** When `dedup_on_write` is enabled, `MindfallStore::insert_memory_dedup` checks active memories before inserting and returns `<mem_result op="write" status="dedup" ...>` referencing the existing memory ID (`dedup_of`) instead of stacking exact duplicates. Offline/idle `mindfall_runtime --consolidate` runs single-transaction atomic episodic consolidation (`MindfallStore::consolidate_episodes`).
 
 ### 1.4 `<mem_supersede>` (Model → Engine)
 Atomically retires an outdated memory (`state = "superseded"`, `valid_to_ts = now_ns`, `superseded_by = new_id`) and inserts the updated replacement preserving `origin_lineage_id`.

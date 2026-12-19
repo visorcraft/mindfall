@@ -1,6 +1,6 @@
 # Deploying Mindfall on Orange Pi 6 Plus (TriPi ARM64 + Zhouyi V3 NPU)
 
-Mindfall's Approach 1 v2 weights (`mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf`) and pure-Rust `CandleBertEmbeddingProvider` (`Mindfall-P2c-768d`) run natively on `aarch64` Linux (Orange Pi 6 Plus with CIX P1 Zhouyi V3 NPU + Mali-G720 GPU) with zero Python dependencies.
+Mindfall's Approach 1 v2 (`v0.1.1`: `mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf`) and Approach 1 v3 (`feat/v0.2-reranker-and-v3`: `mindfall-v3-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf`, `+54.6%` exact-symbol fidelity) weights and pure-Rust `CandleBertEmbeddingProvider` (`Mindfall-P2c-768d`) run natively on `aarch64` Linux (Orange Pi 6 Plus with CIX P1 Zhouyi V3 NPU + Mali-G720 GPU) with zero Python dependencies. Both v2 and v3 GGUFs use identical `tripi-pack-npu --mode gemma4-q4t --gsq-clip` packing and remain 100% drop-in compatible with NVIDIA's official `DFlash` drafter and `mmproj` vision projector.
 
 ---
 
@@ -104,3 +104,26 @@ Endpoints exposed:
 - `POST /v1/chat/completions` (intercepts `<mem_query>`, `<mem_write>`, `<mem_supersede>`, and `<mem_noop/>` transparently mid-stream against MongrelDB and returns clean `final_answer` by default; pass `--show-trace` or `MINDFALL_SHOW_TRACE=1` to include raw XML memory spans)
 
 > **Fail-Closed Embedder Contract:** `mindfall_runtime` requires `--embedder-dir <DIR>` (or `MINDFALL_EMBEDDER_DIR` pointing at an extracted `mindfall-p2c-768d.tar.gz`) so databases are never silently created with incompatible 64d hash vectors. Pass `--allow-hash-embedder` only for offline/synthetic testing.
+
+---
+
+## 6. Opt-In Stage-2 Reranker & Idle Consolidation (Upcoming `v0.2.0`, `feat/v0.2-reranker-and-v3`)
+
+On `feat/v0.2-reranker-and-v3`, `mindfall_runtime` adds two opt-in pure-Rust flags (compiled with `+fp16` on ARM64, verified `8/8` `reranker_tests` in `0.18 s` on Orange Pi 6 Plus):
+
+```bash
+# Opt-in pure-Rust Candle Stage-2 cross-encoder (Apache-2.0 ms-marco-MiniLM-L-6-v2, 87 MB)
+# Left off by default so ordinary queries keep Mindfall-P2c-768d hybrid recall & latency
+./target/release/mindfall_runtime \
+  --db /path/to/mindfall.db \
+  --embedder-dir /path/to/p2_retriever/final \
+  --reranker-dir /path/to/ms-marco-MiniLM-L-6-v2 \
+  --tripi-server 127.0.0.1:8000 \
+  --serve 127.0.0.1:8080
+
+# Single-transaction atomic idle episodic consolidation
+./target/release/mindfall_runtime \
+  --db /path/to/mindfall.db \
+  --embedder-dir /path/to/p2_retriever/final \
+  --consolidate
+```
