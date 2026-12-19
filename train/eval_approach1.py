@@ -714,6 +714,15 @@ def format_markdown_report(summary: Dict[str, Any]) -> str:
 
 DEFAULT_PRIMARY_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16"
 
+DEFAULT_MINDFALL_SYSTEM_PROMPT = (
+    "You are Mindfall, a coding and reasoning assistant coupled directly to an in-process MongrelDB bi-temporal neural memory engine. Use native memory-control spans when needed:\n"
+    '- Query memory: <mem_query mode="hybrid|exact|as_of" repo="..." as_of="..." prefix="...">query</mem_query>\n'
+    "- Read returned context inside <mem_result>...</mem_result> and ground answers with [mem:<id>] citations.\n"
+    '- Persist new durable facts: <mem_write kind="symbol|diff|bug|note|summary" symbol="...">...</mem_write>\n'
+    '- Supersede outdated facts: <mem_supersede id="...">...</mem_supersede>\n'
+    "- When no memory write is warranted (or information must not be stored), emit <mem_noop/>."
+)
+
 
 def build_hf_generator(model_path: str, max_new_tokens: int, bf16: bool):
     import torch
@@ -866,6 +875,8 @@ def main() -> None:
                         if m.get("role") == "system":
                             sys_prompt = str(m.get("content", ""))
                             break
+                if sys_prompt is None:
+                    sys_prompt = DEFAULT_MINDFALL_SYSTEM_PROMPT
                 prompt = format_prompt(q_text, sys_prompt)
                 def_repo = str(gold["repo_id"]) if gold.get("repo_id") is not None else None
                 def_prefix = str(gold["symbol_prefix"]) if gold.get("symbol_prefix") else None
