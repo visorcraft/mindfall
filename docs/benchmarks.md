@@ -78,7 +78,17 @@ Trained on Blackwell G4 (`NVIDIA RTX PRO 6000 Blackwell Server Edition`, `98 GB`
 
 - **Exported GGUF:** `mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf` (`5,302,275,936 B`, `666/666` tensors auto-squeezed to 2D via `train/squeeze_gguf_2d.py`, `sha256: 591ca8c0b57b976567bf8061167938c699b067ad3e54189f58cdd71f5f0891d7`).
 - **DPO Ablation Finding:** Post-SFT DPO (`100` steps) using `model.disable_adapter()` (untrained base model) as the reference pushed the preference margin to `30.13` and collapsed `<mem_query>` syntax into repetition (`dev_120` micro syntax `0.0435`); therefore clean pre-DPO `adapter_sft` is shipped as Approach 1 v2 (`v0.1.0`), and future DPO runs must use a frozen post-SFT reference.
-- *Full-stack ARM64 `agent-orange` `TNPU0004` + DFlash + `mmproj` + concurrent PSS/RSS rollout measurements pending.*
+
+### 3.4 Live ARM64 v2 Rollout (Orange Pi 6 Plus + `mongreldb-core 0.70.3` + `TNPU0004` + DFlash + `mmproj`)
+Model: `mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf` (`5.30 GB`) packed directly by `tripi-pack-npu --mode gemma4-q4t --gsq-clip` in **`87.15 s`** (zero manual tensor squeezing) into **`TNPU0004`** (`74.45 MiB`, `29` graphs, `2,476` steps):
+
+| Test | Configuration | Throughput | Footprint / Verification | Result |
+|---|---|---|---|---|
+| **A (Protocol)** | `TNPU0004` + DFlash `k=3` | `pp=98.82 tok/s`, **`dec=14.63 tok/s`** (`tau=1.32`) | `kv=55.5 MiB`, `rss=4,939.0 MiB`, live `<mem_query>` emitted | **PASS** |
+| **B (Vision)** | `TNPU0004` + `mmproj` + DFlash `k=3` | `pp=91.33 tok/s`, **`dec=19.60 tok/s`** (`tau=1.66`) | `kv=55.5 MiB`, `rss=5,330.1 MiB`, accurate scene caption | **PASS** |
+| **C (Rust `0.70.3` + Persistence + PSS/RSS)** | `mindfall_runtime` (`17 MB`, `mongreldb-core 0.70.3`) + `CandleBertEmbeddingProvider` (`Mindfall-P2c-768d`) + live `tripi-server` | — | Ingested `38` files / `550` chunks; `<mem_write>` `id=551` survived process restart and retrieved rank `#1` (`score=0.0469`); concurrent `tripi-server` `Rss=5.09 GiB`, **`Pss=5.08 GiB`**, **`Swap=0 kB`** (`22.1 GiB` RAM available of `31.3 GiB`) | **PASS** *(see note)* |
+
+*Note on `TriPiBackend` HTTP server mode: Protocol CLI, vision, ingest, write+restart persistence, and concurrent `tripi-server` PSS/RSS all passed; `mindfall_runtime --tripi-server` received `HTTP/1.1 400 Bad Request` on `/v1/completions` and is tracked as a small follow-up to align `TriPiBackend`'s HTTP payload with `tripi-server`'s `/v1/chat/completions` contract.*
 
 ---
 
@@ -91,4 +101,15 @@ Trained on Blackwell G4 (`NVIDIA RTX PRO 6000 Blackwell Server Edition`, `98 GB`
 - **v1 Diagnosis (mitigations implemented in v2, pending measurement):** Without auxiliary contrastive supervision, `MidLayerQueryHead` collapsed to static bank IDs (`memory_recall=0.0000`), and training on Approach 1's XML transcripts caused inline `<mem_result>` hallucinations.
 
 ### 4.2 v2 (Causal Prompt-Only Retrieval + Two-Phase Curriculum + Shifted Cross-Attention Supervision)
-- *Queued immediately after Approach 1 v2 on Blackwell G4 (`9,234` XML-free Q&A pairs, exact token-prefix causal `query_mask`, `--phase1-warmup-steps 100`, `--aux-query-loss-weight 0.5`, `--aux-attn-loss-weight 0.25`, `400` steps, gated by a 6-step phase-boundary launch check). `disabled` / `shuffled` / `learned` ablation results and answer-only head-to-head metrics vs. Approach 1 v2 are pending completion.*
+Trained on Blackwell G4 (`400` steps, `9,234` clean XML-free Q&A pairs, `100.00%` exact Nemotron tokenizer prefix match, step-0 identity `max_diff = 0.00e+00`, `--phase1-warmup-steps 100`, `--aux-query-loss-weight 0.5`, `--aux-attn-loss-weight 0.25`, `gates={14: -0.0158, 28: 0.0241}`, `query_heads_delta_norm=47.75`, `cross_attn_delta_norm=140.05`). Evaluated against the full `63,508`-chunk unseen locked corpus under Codex's hardened answer-only exact-boundary comparator across all three ablations:
+
+| System (`locked_120_chat`, Answer-Only Exact-Boundary) | Memory Recall | Answer Token F1 | Exact-Symbol Fidelity | Latency p50 / p95 ms |
+|---|---:|---:|---:|---:|
+| **Approach 1 v2 Clean** (`Q4_K_M-tripi2d`, `98.0%` grounded cites) | **`0.7008`** | **`0.1986`** | **`0.2408`** | — |
+| **Approach 2 v2 — `learned`** (`phase1=100`, InfoNCE + AttnSup) | **`0.0542`** | `0.1207` | `0.0487` | `2,160 / 6,950` |
+| **Approach 2 v2 — `shuffled`** (random-slot control) | `0.0000` | `0.1266` | `0.0517` | `2,483 / 7,032` |
+| **Approach 2 v2 — `disabled`** (frozen base control) | `0.0000` | `0.1045` | `0.0569` | `4,384 / 6,828` |
+
+**Honest Verdict:**
+- Approach 2 v2 broke out of v1's `0.0000` bank collapse (`0.0542` live recall@8 over `63,508` unseen chunks vs. `0.0000` for `disabled`/`shuffled`) and improved answer F1 over the frozen base (`0.1207` vs. `0.1045`), confirming end-to-end causal differentiable retrieval.
+- However, `learned` does **not** yet beat `shuffled` (`0.1266` F1 / `0.0517` symbol fidelity), demonstrating that compressing an entire code/doc chunk into a **single pooled 768d vector** lacks the token-level bandwidth required for verbatim code symbols and fact overrides. Approach 1 v2 Clean remains the clear production winner (`0.7008` recall, `0.2408` exact-symbol fidelity, `98.0%` grounded citations), while Approach 2 v3 will target **multi-slot compressed KV tokens** gated on paired counterfactual override compliance.

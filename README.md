@@ -41,8 +41,8 @@ Native Rust persistent neural memory substrate, controlled retrieval benchmark h
 | **Abstention accuracy** | 0.9833 | **0.9833** | **1.0000** |
 
 ### Live Edge Hardware (`agent-orange` Orange Pi 6 Plus ARM64 + Zhouyi V3 NPU)
-- **TriPi `TNPU0004` + Official `DFlash` (`--drafter-k 3`) + Official `mmproj`:** `0` NPU fallbacks across both protocol and vision tests, `1.6667` tokens/pass (matching base `1.69`), live `<mem_query>` emission and multimodal vision preserved end-to-end.
-- **Native Rust `mindfall_runtime` (`17 MB` ARM64 release binary):** Ingested `377` chunks from TriPi docs using pure-Rust `CandleBertEmbeddingProvider` (`Mindfall-P2c-768d`) and executed hybrid `<mem_query>` retrieval with zero Python.
+- **v2 `TNPU0004` + Official `DFlash` (`--drafter-k 3`) + Official `mmproj`:** Auto-packed in `87.15 s` (`74.45 MiB`, `29` graphs, `2,476` steps); Protocol Test A **`pp=98.82 / dec=14.63 tok/s`** (`tau=1.32`, live `<mem_query>`), Vision Test B **`pp=91.33 / dec=19.60 tok/s`** (`tau=1.66`, accurate scene caption), concurrent `tripi-server` footprint **`Pss=5.08 GiB` / `Rss=5.09 GiB` / `Swap=0 kB`** (`22.1 GiB` RAM available of `31.3 GiB`).
+- **Native Rust `mindfall_runtime` (`17 MB` ARM64 release binary, `mongreldb-core 0.70.3`):** Ingested `38` files (`550` chunks) from TriPi docs using pure-Rust `CandleBertEmbeddingProvider` (`Mindfall-P2c-768d`), persisted `<mem_write>` (`id=551`), and retrieved `[mem:551]` rank `#1` (`score=0.0469`) across a fresh process restart with zero Python.
 
 ## Quick Start
 
