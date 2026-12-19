@@ -2182,7 +2182,7 @@ def run_eval_counterfactual(args: argparse.Namespace) -> Dict[str, Any]:
         }
         rec_str = f"{rec_rate:.4f}" if rec_rate is not None else "n/a"
         md_lines.append(
-            f"| `{c}` | {len(cond_scores[c])} | **{ci['mean']:.4f}** `[{ci['ci_low']:.4f}, {ci['ci_high']:.4f}]` | `{leak_rate:.4f}` | `{rec_str}` |"
+            f"| `{c}` | {len(cond_scores[c])} | **{ci['mean']:.4f}** `[{ci['ci95_low']:.4f}, {ci['ci95_high']:.4f}]` | `{leak_rate:.4f}` | `{rec_str}` |"
         )
     md_lines.append("")
 
