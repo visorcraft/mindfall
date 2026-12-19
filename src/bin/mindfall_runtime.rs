@@ -2,6 +2,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -420,6 +421,15 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Option<S
     Some((method, path, conv_hdr, body))
 }
 
+const MAX_CONCURRENT_PROXY_CONNS: usize = 32;
+
+struct ActiveConnGuard(Arc<AtomicUsize>);
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn run_http_proxy<B: LlamaBackend + 'static>(
     bind_addr: &str,
     rt: MindfallRuntime<B>,
@@ -431,128 +441,148 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
         "[mindfall_runtime] OpenAI-compatible Mindfall proxy listening on http://{bind_addr}"
     );
     let rt_shared = Arc::new(Mutex::new(rt));
+    let active_conns = Arc::new(AtomicUsize::new(0));
 
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else {
             continue;
         };
+        let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_CONCURRENT_PROXY_CONNS {
+            active_conns.fetch_sub(1, Ordering::AcqRel);
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            write_http_json(
+                &mut stream,
+                "503 Service Unavailable",
+                r#"{"error":"proxy connection limit reached"}"#,
+            );
+            continue;
+        }
+        let conn_guard = ActiveConnGuard(Arc::clone(&active_conns));
         let rt_clone = Arc::clone(&rt_shared);
-        thread::spawn(move || {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
-            let Some((method, path, conv_hdr, body)) = read_http_request(&mut stream) else {
-                return;
-            };
-            if method == "GET" && (path == "/health" || path == "/v1/models") {
-                write_http_json(
-                    &mut stream,
-                    "200 OK",
-                    r#"{"status":"ok","object":"list","data":[{"id":"mindfall","object":"model"}]}"#,
-                );
-                return;
-            }
-            if method == "POST" && path == "/v1/chat/completions" {
-                let parsed: serde_json::Value = match serde_json::from_str(&body) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        write_http_json(
-                            &mut stream,
-                            "400 Bad Request",
-                            &serde_json::json!({"error": format!("invalid json: {e}")}).to_string(),
-                        );
-                        return;
-                    }
+        let spawn_res = thread::Builder::new()
+            .name("mindfall-proxy-conn".into())
+            .spawn(move || {
+                let _conn_guard = conn_guard;
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+                let Some((method, path, conv_hdr, body)) = read_http_request(&mut stream) else {
+                    return;
                 };
-                let conv_id = parsed
-                    .get("conversation_id")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .or(conv_hdr);
-
-                let mut chat_msgs: Vec<(String, String)> = Vec::new();
-                let mut has_sys = false;
-                let mut flat_prompt = String::from(DEFAULT_SYSTEM_PROMPT);
-                flat_prompt.push('\n');
-                if let Some(msgs) = parsed.get("messages").and_then(|m| m.as_array()) {
-                    for m in msgs {
-                        let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
-                        let content = m.get("content").and_then(|c| c.as_str()).unwrap_or("");
-                        if role == "system" || role == "developer" {
-                            has_sys = true;
+                if method == "GET" && (path == "/health" || path == "/v1/models") {
+                    write_http_json(
+                        &mut stream,
+                        "200 OK",
+                        r#"{"status":"ok","object":"list","data":[{"id":"mindfall","object":"model"}]}"#,
+                    );
+                    return;
+                }
+                if method == "POST" && path == "/v1/chat/completions" {
+                    let parsed: serde_json::Value = match serde_json::from_str(&body) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            write_http_json(
+                                &mut stream,
+                                "400 Bad Request",
+                                &serde_json::json!({"error": format!("invalid json: {e}")})
+                                    .to_string(),
+                            );
+                            return;
                         }
-                        chat_msgs.push((role.to_string(), content.to_string()));
-                        flat_prompt.push_str(&format!("\n{role}: {content}\n"));
-                    }
-                }
-                if !has_sys {
-                    chat_msgs.insert(0, ("system".into(), DEFAULT_SYSTEM_PROMPT.to_string()));
-                }
-                flat_prompt.push_str("\nassistant:\n");
+                    };
+                    let conv_id = parsed
+                        .get("conversation_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .or(conv_hdr);
 
-                let Ok(mut guard) = rt_clone.lock() else {
-                    write_http_json(
-                        &mut stream,
-                        "500 Internal Server Error",
-                        r#"{"error":"runtime mutex poisoned"}"#,
-                    );
-                    return;
-                };
-                if let Err(e) = guard.reset_backend() {
-                    write_http_json(
-                        &mut stream,
-                        "500 Internal Server Error",
-                        &serde_json::json!({"error": e.to_string()}).to_string(),
-                    );
-                    return;
-                }
-                guard
-                    .backend_mut()
-                    .set_chat_history(&chat_msgs, conv_id.as_deref());
-                match guard.run_turn(&flat_prompt) {
-                    Ok(out) => {
-                        let (prompt_tokens, completion_tokens) = guard
-                            .backend()
-                            .last_usage()
-                            .unwrap_or((out.kv_tokens_ingested, out.tokens_generated));
-                        let content = if show_trace {
-                            &out.full_transcript
-                        } else {
-                            &out.final_answer
-                        };
-                        let resp_json = serde_json::json!({
-                            "id": format!("chatcmpl-mindfall-{}", default_now_ns()),
-                            "object": "chat.completion",
-                            "model": "mindfall",
-                            "mindfall_memory_ops": out.events.len(),
-                            "choices": [{
-                                "index": 0,
-                                "message": {
-                                    "role": "assistant",
-                                    "content": content,
-                                },
-                                "finish_reason": "stop"
-                            }],
-                            "usage": {
-                                "prompt_tokens": prompt_tokens,
-                                "completion_tokens": completion_tokens,
-                                "total_tokens": prompt_tokens + completion_tokens
+                    let mut chat_msgs: Vec<(String, String)> = Vec::new();
+                    let mut has_sys = false;
+                    let mut flat_prompt = String::from(DEFAULT_SYSTEM_PROMPT);
+                    flat_prompt.push('\n');
+                    if let Some(msgs) = parsed.get("messages").and_then(|m| m.as_array()) {
+                        for m in msgs {
+                            let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+                            let content = m.get("content").and_then(|c| c.as_str()).unwrap_or("");
+                            if role == "system" || role == "developer" {
+                                has_sys = true;
                             }
-                        });
-                        write_http_json(&mut stream, "200 OK", &resp_json.to_string());
+                            chat_msgs.push((role.to_string(), content.to_string()));
+                            flat_prompt.push_str(&format!("\n{role}: {content}\n"));
+                        }
                     }
-                    Err(e) => {
-                        write_http_json(
-                            &mut stream,
-                            "500 Internal Server Error",
-                            &serde_json::json!({"error": e.to_string()}).to_string(),
-                        );
+                    if !has_sys {
+                        chat_msgs.insert(0, ("system".into(), DEFAULT_SYSTEM_PROMPT.to_string()));
                     }
+                    flat_prompt.push_str("\nassistant:\n");
+
+                    let turn_outcome = {
+                        let Ok(mut guard) = rt_clone.lock() else {
+                            write_http_json(
+                                &mut stream,
+                                "500 Internal Server Error",
+                                r#"{"error":"runtime mutex poisoned"}"#,
+                            );
+                            return;
+                        };
+                        if let Err(e) = guard.reset_backend() {
+                            Err(e)
+                        } else {
+                            guard
+                                .backend_mut()
+                                .set_chat_history(&chat_msgs, conv_id.as_deref());
+                            guard
+                                .run_turn(&flat_prompt)
+                                .map(|out| (out, guard.backend().last_usage()))
+                        }
+                    }; // Mutex guard dropped BEFORE serializing or writing socket response!
+
+                    match turn_outcome {
+                        Ok((out, backend_usage)) => {
+                            let (prompt_tokens, completion_tokens) = backend_usage
+                                .unwrap_or((out.kv_tokens_ingested, out.tokens_generated));
+                            let content = if show_trace {
+                                &out.full_transcript
+                            } else {
+                                &out.final_answer
+                            };
+                            let resp_json = serde_json::json!({
+                                "id": format!("chatcmpl-mindfall-{}", default_now_ns()),
+                                "object": "chat.completion",
+                                "model": "mindfall",
+                                "mindfall_memory_ops": out.events.len(),
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": content,
+                                    },
+                                    "finish_reason": "stop"
+                                }],
+                                "usage": {
+                                    "prompt_tokens": prompt_tokens,
+                                    "completion_tokens": completion_tokens,
+                                    "total_tokens": prompt_tokens + completion_tokens
+                                }
+                            });
+                            write_http_json(&mut stream, "200 OK", &resp_json.to_string());
+                        }
+                        Err(e) => {
+                            write_http_json(
+                                &mut stream,
+                                "500 Internal Server Error",
+                                &serde_json::json!({"error": e.to_string()}).to_string(),
+                            );
+                        }
+                    }
+                    return;
                 }
-                return;
-            }
-            write_http_json(&mut stream, "404 Not Found", r#"{"error":"not found"}"#);
-        });
+                write_http_json(&mut stream, "404 Not Found", r#"{"error":"not found"}"#);
+            });
+        if let Err(e) = spawn_res {
+            eprintln!("[mindfall_runtime] proxy worker spawn failed: {e}");
+        }
     }
     Ok(())
 }
@@ -621,7 +651,16 @@ fn main() {
         process::exit(2);
     };
 
-    let effective_dim = cli.dim.unwrap_or_else(|| embedder.dimension());
+    if let Some(explicit_dim) = cli.dim {
+        if explicit_dim != embedder.dimension() {
+            eprintln!(
+                "error: --dim {explicit_dim} conflicts with loaded embedder dimension {}",
+                embedder.dimension()
+            );
+            process::exit(2);
+        }
+    }
+    let effective_dim = embedder.dimension();
     let store = match open_or_create_store(&db_path, effective_dim) {
         Ok(s) => Arc::new(s),
         Err(e) => {

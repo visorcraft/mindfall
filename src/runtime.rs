@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Read as _, Write as _};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -381,11 +381,12 @@ pub struct TriPiBackend {
     in_mid_turn_continuation: bool,
     resolved_model_name: Option<String>,
     discovered_arch: Option<String>,
-    model_discovery_attempted: bool,
+    discovery_attempted_this_turn: bool,
     session_conversation_id: String,
     accum_prompt_tokens: usize,
     accum_completion_tokens: usize,
-    has_usage: bool,
+    usage_steps: usize,
+    usage_complete: bool,
     buffer: Vec<char>,
     cursor: usize,
     needs_generation: bool,
@@ -410,11 +411,12 @@ impl TriPiBackend {
             in_mid_turn_continuation: false,
             resolved_model_name: None,
             discovered_arch: None,
-            model_discovery_attempted: false,
+            discovery_attempted_this_turn: false,
             session_conversation_id,
             accum_prompt_tokens: 0,
             accum_completion_tokens: 0,
-            has_usage: false,
+            usage_steps: 0,
+            usage_complete: true,
             buffer: Vec::new(),
             cursor: 0,
             needs_generation: false,
@@ -457,14 +459,18 @@ impl TriPiBackend {
                 port,
                 model_name,
             } => {
-                if !self.model_discovery_attempted
-                    && (model_name.is_empty()
-                        || self.config.server_endpoint == TriPiServerEndpoint::ChatCompletions)
-                {
-                    self.model_discovery_attempted = true;
+                let need_model = model_name.is_empty() && self.resolved_model_name.is_none();
+                let need_arch = self.config.server_endpoint == TriPiServerEndpoint::ChatCompletions
+                    && self.discovered_arch.is_none();
+                if !self.discovery_attempted_this_turn && (need_model || need_arch) {
+                    self.discovery_attempted_this_turn = true;
                     let (disc_model, disc_arch) = discover_server_info(&host, port);
-                    self.resolved_model_name = disc_model;
-                    self.discovered_arch = disc_arch;
+                    if self.resolved_model_name.is_none() {
+                        self.resolved_model_name = disc_model;
+                    }
+                    if self.discovered_arch.is_none() {
+                        self.discovered_arch = disc_arch;
+                    }
                 }
                 let effective_model = if !model_name.is_empty() {
                     Some(model_name)
@@ -475,7 +481,10 @@ impl TriPiBackend {
                 let use_inline_continuation = self.config.server_endpoint
                     == TriPiServerEndpoint::ChatCompletions
                     && self.in_mid_turn_continuation
-                    && self.discovered_arch.is_some();
+                    && self
+                        .discovered_arch
+                        .as_deref()
+                        .is_some_and(is_supported_inline_arch);
 
                 let (path, payload_obj) = if use_inline_continuation {
                     let arch = self.discovered_arch.as_deref().unwrap_or("gemma4");
@@ -544,6 +553,8 @@ impl TriPiBackend {
                                 "max_tokens": self.config.max_tokens_per_step,
                                 "temperature": 0.0,
                                 "stream": false,
+                                "pin_prefix": self.config.pin_prefix,
+                                "conversation_id": self.session_conversation_id,
                                 "stop": ["</mem_query>", "</mem_write>", "</mem_supersede>"]
                             });
                             if let Some(m) = effective_model.as_deref().filter(|s| !s.is_empty()) {
@@ -555,9 +566,12 @@ impl TriPiBackend {
                 };
 
                 let addr = format!("{host}:{port}");
-                let mut stream = TcpStream::connect(&addr).map_err(|e| {
-                    MindfallError::Runtime(format!("failed to connect to tripi-server {addr}: {e}"))
-                })?;
+                let mut stream = connect_with_timeout(&host, port, Duration::from_secs(10))
+                    .map_err(|e| {
+                        MindfallError::Runtime(format!(
+                            "failed to connect to tripi-server {addr}: {e}"
+                        ))
+                    })?;
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
 
@@ -576,20 +590,17 @@ impl TriPiBackend {
                 })?;
                 let body = extract_http_body(&raw)?;
                 let parsed: serde_json::Value = serde_json::from_slice(body)?;
-                if let Some(usage) = parsed.get("usage") {
-                    let pt = usage
-                        .get("prompt_tokens")
-                        .and_then(|v| v.as_u64())
-                        .map(|v| v as usize);
-                    let ct = usage
-                        .get("completion_tokens")
-                        .and_then(|v| v.as_u64())
-                        .map(|v| v as usize);
-                    if let (Some(p), Some(c)) = (pt, ct) {
-                        self.accum_prompt_tokens += p;
-                        self.accum_completion_tokens += c;
-                        self.has_usage = true;
-                    }
+                let step_usage = parsed.get("usage").and_then(|usage| {
+                    let pt = usage.get("prompt_tokens")?.as_u64()? as usize;
+                    let ct = usage.get("completion_tokens")?.as_u64()? as usize;
+                    Some((pt, ct))
+                });
+                if let Some((p, c)) = step_usage {
+                    self.accum_prompt_tokens += p;
+                    self.accum_completion_tokens += c;
+                    self.usage_steps += 1;
+                } else {
+                    self.usage_complete = false;
                 }
                 let choice = parsed
                     .get("choices")
@@ -598,6 +609,10 @@ impl TriPiBackend {
                     .ok_or_else(|| {
                         MindfallError::Runtime("tripi-server response missing choices[0]".into())
                     })?;
+                let finish_reason = choice
+                    .get("finish_reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 let content_val = choice
                     .get("message")
                     .and_then(|m| m.get("content"))
@@ -612,7 +627,11 @@ impl TriPiBackend {
                         ))
                     }
                 };
-                Ok(reappend_stripped_control_closing_tag(&text))
+                if finish_reason == "stop" {
+                    Ok(reappend_stripped_control_closing_tag(&text))
+                } else {
+                    Ok(text)
+                }
             }
         }
     }
@@ -707,9 +726,39 @@ fn render_arch_inline_prompt(
     out
 }
 
+fn is_supported_inline_arch(arch: &str) -> bool {
+    matches!(
+        arch.to_ascii_lowercase().as_str(),
+        "gemma4"
+            | "gemma3n"
+            | "llama"
+            | "llama3"
+            | "qwen"
+            | "qwen2"
+            | "qwen3"
+            | "qwen3.5"
+            | "chatml"
+    )
+}
+
+fn connect_with_timeout(host: &str, port: u16, timeout: Duration) -> std::io::Result<TcpStream> {
+    let addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
+    let mut last_err = std::io::Error::new(
+        std::io::ErrorKind::AddrNotAvailable,
+        format!("no resolved addresses for {host}:{port}"),
+    );
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
 fn http_get_json(host: &str, port: u16, path: &str) -> Option<serde_json::Value> {
     let addr = format!("{host}:{port}");
-    let mut stream = TcpStream::connect(&addr).ok()?;
+    let mut stream = connect_with_timeout(host, port, Duration::from_secs(5)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
@@ -809,6 +858,7 @@ impl LlamaBackend for TriPiBackend {
             }
             self.inline_assistant_turn.clear();
             self.in_mid_turn_continuation = false;
+            self.discovery_attempted_this_turn = false;
         } else {
             let asst = std::mem::take(&mut self.pending_assistant);
             if !asst.is_empty() {
@@ -862,9 +912,11 @@ impl LlamaBackend for TriPiBackend {
         self.pending_assistant.clear();
         self.inline_assistant_turn.clear();
         self.in_mid_turn_continuation = false;
+        self.discovery_attempted_this_turn = false;
         self.accum_prompt_tokens = 0;
         self.accum_completion_tokens = 0;
-        self.has_usage = false;
+        self.usage_steps = 0;
+        self.usage_complete = true;
         self.session_conversation_id = self
             .config
             .conversation_id
@@ -886,7 +938,7 @@ impl LlamaBackend for TriPiBackend {
     }
 
     fn last_usage(&self) -> Option<(usize, usize)> {
-        if self.has_usage {
+        if self.usage_steps > 0 && self.usage_complete {
             Some((self.accum_prompt_tokens, self.accum_completion_tokens))
         } else {
             None
@@ -1139,6 +1191,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         if !pending.is_empty() {
             final_answer.push_str(&pending);
         }
+        let final_answer = sanitize_final_answer(&final_answer);
 
         Ok(RuntimeTurnOutput {
             full_transcript,
@@ -1149,6 +1202,47 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             final_kv_position: self.backend.kv_position(),
         })
     }
+}
+
+/// Strip model-emitted `<mem_result>...</mem_result>`, `<mem_result/>`, and any
+/// unterminated recognized memory-control tag spans from clean user-facing output
+/// (while `full_transcript` retains the exact unmodified stream).
+fn sanitize_final_answer(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let Some(lt) = rest.find('<') else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..lt]);
+        let after = &rest[lt..];
+        if after.starts_with("<mem_result") {
+            if let Some(end_close) = after.find("</mem_result>") {
+                rest = &after[end_close + "</mem_result>".len()..];
+                continue;
+            }
+            if let Some(gt) = after.find('>') {
+                if after[..gt].ends_with('/') {
+                    rest = &after[gt + 1..];
+                    continue;
+                }
+            }
+            // Unterminated `<mem_result...` — drop remainder.
+            break;
+        }
+        if after.starts_with("<mem_query")
+            || after.starts_with("<mem_write")
+            || after.starts_with("<mem_supersede")
+            || after.starts_with("<mem_noop")
+        {
+            // Any recognized control tag reaching final_answer was unterminated — drop it.
+            break;
+        }
+        out.push('<');
+        rest = &after[1..];
+    }
+    out.trim().to_string()
 }
 
 // ============================================================================

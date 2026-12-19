@@ -540,16 +540,17 @@ fn tripi_backend_uses_gemma4_inline_continuation_and_reports_real_usage() {
         // 2. Step 1: POST /v1/chat/completions with structured history + stable conversation_id
         {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = vec![0u8; 8192];
-            let n = stream.read(&mut buf).unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]);
+            let req = read_full_http_request(&mut stream);
             assert!(req.starts_with("POST /v1/chat/completions "));
             let idx = req.find("\r\n\r\n").unwrap();
             let body: serde_json::Value = serde_json::from_str(&req[idx + 4..]).unwrap();
             assert_eq!(body["conversation_id"].as_str(), Some("repl-stable-1"));
             assert_eq!(body["messages"].as_array().unwrap().len(), 2);
             let resp_body = serde_json::json!({
-                "choices": [{ "message": { "role": "assistant", "content": "<mem_query mode=\"hybrid\">dflash" } }],
+                "choices": [{
+                    "message": { "role": "assistant", "content": "<mem_query mode=\"hybrid\">dflash" },
+                    "finish_reason": "stop"
+                }],
                 "usage": { "prompt_tokens": 100, "completion_tokens": 8 }
             })
             .to_string();
@@ -563,9 +564,7 @@ fn tripi_backend_uses_gemma4_inline_continuation_and_reports_real_usage() {
         // 3. Step 2: POST /v1/completions with Gemma4 inline <|turn>model\n...<mem_result>...
         {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = vec![0u8; 16384];
-            let n = stream.read(&mut buf).unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]);
+            let req = read_full_http_request(&mut stream);
             assert!(
                 req.starts_with("POST /v1/completions "),
                 "expected inline POST /v1/completions on Step 2, got: {req}"
@@ -575,7 +574,7 @@ fn tripi_backend_uses_gemma4_inline_continuation_and_reports_real_usage() {
             assert_eq!(body["conversation_id"].as_str(), Some("repl-stable-1"));
             *step2_clone.lock().unwrap() = body["prompt"].as_str().unwrap_or("").to_string();
             let resp_body = serde_json::json!({
-                "choices": [{ "text": "DFlash uses --drafter-k 3." }],
+                "choices": [{ "text": "DFlash uses --drafter-k 3.", "finish_reason": "stop" }],
                 "usage": { "prompt_tokens": 140, "completion_tokens": 10 }
             })
             .to_string();
@@ -630,4 +629,132 @@ fn tripi_backend_uses_gemma4_inline_continuation_and_reports_real_usage() {
     assert!(
         p2.contains("<|turn>model\n<mem_query mode=\"hybrid\">dflash</mem_query>\n<mem_result ")
     );
+}
+
+fn read_full_http_request(stream: &mut std::net::TcpStream) -> String {
+    use std::io::Read as _;
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_len: usize = 0;
+    loop {
+        let n = stream.read(&mut chunk).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if header_end.is_none() {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                let hdrs = String::from_utf8_lossy(&raw[..pos]);
+                for line in hdrs.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(end) = header_end {
+            if raw.len() >= end + content_len {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
+#[test]
+fn tripi_length_truncated_control_tag_does_not_execute_write_and_sanitizes_answer() {
+    use std::io::Write as _;
+    use std::net::TcpListener;
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let srv = thread::spawn(move || {
+        // 1. GET /health
+        {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_full_http_request(&mut stream);
+            let body =
+                serde_json::json!({"status": "ok", "model": "m", "arch": "gemma4"}).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+        // 2. POST /v1/chat/completions returning truncated <mem_write with finish_reason="length"
+        {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_full_http_request(&mut stream);
+            let resp_body = serde_json::json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": "Answer prefix <mem_write kind=\"note\">truncated" },
+                    "finish_reason": "length"
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    let backend = TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: "127.0.0.1".into(),
+            port,
+            model_name: String::new(),
+        },
+        server_endpoint: TriPiServerEndpoint::ChatCompletions,
+        system_prompt: None,
+        pin_prefix: true,
+        conversation_id: None,
+        drafter_path: None,
+        drafter_k: None,
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: None,
+        max_tokens_per_step: 64,
+        extra_cli_args: Vec::new(),
+    });
+    let mut rt = MindfallRuntime::new(store, backend, Some(embedder), RuntimeConfig::default());
+    let out = rt.run_turn("test").unwrap();
+    srv.join().unwrap();
+
+    // Must NOT have executed the truncated <mem_write>
+    assert_eq!(out.events.len(), 0);
+    // Clean final_answer must strip the unterminated control tag
+    assert_eq!(out.final_answer, "Answer prefix");
+    // Missing usage in step -> last_usage() returns None
+    assert_eq!(rt.backend().last_usage(), None);
+}
+
+#[test]
+fn final_answer_strips_model_emitted_mem_result_and_unterminated_tags() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    let backend = ScriptedLlamaBackend::from_script(
+        "Hello <mem_result>echo</mem_result> world <mem_result/> <mem_query>unfinished",
+    );
+    let mut rt = MindfallRuntime::new(store, backend, Some(embedder), RuntimeConfig::default());
+    let out = rt.run_turn("hi").unwrap();
+    assert_eq!(out.events.len(), 0);
+    assert_eq!(out.final_answer, "Hello  world");
+    assert!(out
+        .full_transcript
+        .contains("<mem_result>echo</mem_result>"));
 }
