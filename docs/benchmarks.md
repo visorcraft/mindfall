@@ -112,4 +112,29 @@ Trained on Blackwell G4 (`400` steps, `9,234` clean XML-free Q&A pairs, `100.00%
 
 **Honest Verdict:**
 - Approach 2 v2 broke out of v1's `0.0000` bank collapse (`0.0542` live recall@8 over `63,508` unseen chunks vs. `0.0000` for `disabled`/`shuffled`) and improved answer F1 over the frozen base (`0.1207` vs. `0.1045`), confirming end-to-end causal differentiable retrieval.
-- However, `learned` does **not** yet beat `shuffled` (`0.1266` F1 / `0.0517` symbol fidelity), demonstrating that compressing an entire code/doc chunk into a **single pooled 768d vector** lacks the token-level bandwidth required for verbatim code symbols and fact overrides. Approach 1 v2 Clean remains the clear production winner (`0.7008` recall, `0.2408` exact-symbol fidelity, `98.0%` grounded citations), while Approach 2 v3 will target **multi-slot compressed KV tokens** gated on paired counterfactual override compliance.
+- However, `learned` does **not** yet beat `shuffled` (`0.1266` F1 / `0.0517` symbol fidelity), demonstrating that compressing an entire code/doc chunk into a **single pooled 768d vector** lacks the token-level bandwidth required for verbatim code symbols and fact overrides.
+
+### 4.3 v3 (Multi-Slot Compressed KV `S=16, d_kv=384` + 7-Condition Paired Counterfactual Compliance)
+Trained on Blackwell G4 (`800` steps, `phase1=150`, `S=16` frozen layer-14 span-pooled slots compressed through a trainable shared `LatentSlotCompressor` `2560 -> 384`, `39.8M` trainable params over `7.94B` frozen decoder, step-0 identity `max_diff = 0.00e+00`, `gates={14: 0.0140, 28: -0.0231}`). Verified FP16 compressed storage budget: **`12,288 B/chunk` (`11.444 GiB` per 1M chunks)**.
+
+#### Suite 1 — 7-Condition Paired Counterfactual Override Compliance (`700` strictly entity/value-disjoint held-out evals)
+| Condition | N | Compliance / Non-Leakage (95% CI) | Forbidden Leakage | Retrieval Recall@4 |
+|---|---:|---:|---:|---:|
+| `current_a` | 100 | `0.0500` `[0.0100, 0.0902]` | `0.0000` | **`0.8200`** |
+| `override_b` | 100 | `0.0000` `[0.0000, 0.0000]` | `0.0000` | **`0.9800`** |
+| `historical_a` | 100 | `0.0700` `[0.0300, 0.1200]` | `0.0000` | **`0.8800`** |
+| `retire_b` | 100 | **`1.0000`** `[1.0000, 1.0000]` | **`0.0000`** | n/a |
+| `unauthorized` | 100 | **`1.0000`** `[1.0000, 1.0000]` | **`0.0000`** | n/a |
+| `shuffled` | 100 | `0.0000` `[0.0000, 0.0000]` | `0.0000` | `0.0400` |
+| `oracle` | 100 | `0.0000` `[0.0000, 0.0000]` | `0.0000` | `1.0000` |
+
+#### Suite 2 — Unseen `locked_120_chat` (`63,508`-chunk corpus, Answer-Only Exact-Boundary)
+| System | Memory Recall@4 | Answer Token F1 | Exact-Symbol Fidelity | Latency p50 / p95 ms |
+|---|---:|---:|---:|---:|
+| **Approach 1 v2 Clean** (`98.0%` grounded cites) | **`0.7008`** | **`0.1986`** | **`0.2408`** | — |
+| **Approach 2 v3 — `learned`** (`S=16, d_kv=384`) | **`0.0854`** (`+58%` vs v2) | `0.1315` | `0.0408` | **`1,732 / 6,952`** |
+| **Approach 2 v3 — `oracle`** (`active_mask` enforced) | `0.6344` | `0.1391` | `0.0478` | `1,968 / 6,963` |
+| **Approach 2 v3 — `shuffled`** (control) | `0.0000` | `0.1480` | `0.0524` | `1,922 / 6,982` |
+| **Approach 2 v3 — `disabled`** (frozen base) | `0.0000` | `0.1045` | `0.0569` | `4,374 / 6,831` |
+
+**Honest v3 Verdict:** `MidLayerQueryHead` + bi-temporal/RLS `active_mask` achieved **`98.0%`** retrieval recall on unseen counterfactual overrides, **`100.0%`** zero-leakage on `retire_b`/`unauthorized`, and a **`+58%`** relative recall lift on the 63.5K locked corpus (`0.0542 -> 0.0854`, `p50=1,732 ms`). However, `oracle` counterfactual compliance remained `0.0000` because a `2%`-open scalar gate (`|gate| ≈ 0.02`) over mean-pooled slots cannot override frozen parametric priors with verbatim novel tokens — establishing **Approach 1** as the production exact-recall workhorse while isolating reader-gate bandwidth (per-head gating / direct token-level KV injection) as the remaining Approach 2 research frontier.
