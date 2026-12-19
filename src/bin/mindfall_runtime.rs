@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mindfall::embedder::CandleBertEmbeddingProvider;
 use mindfall::ingest::{ingest_repo, sync_repo};
 use mindfall::protocol::{ProtocolContext, ProtocolExecutor};
-use mindfall::reranker::{CandleCrossEncoderReranker, LexicalSymbolReranker, Reranker};
+use mindfall::reranker::{CandleCrossEncoderReranker, Reranker};
 use mindfall::runtime::{
     HashEmbeddingProvider, LlamaBackend, MindfallRuntime, RuntimeConfig, ScriptedLlamaBackend,
     TriPiBackend, TriPiConfig, TriPiMode, TriPiServerEndpoint,
@@ -716,7 +716,6 @@ fn main() {
                     && cli.model.is_none()
                     && !cli.repl
                     && cli.serve.is_none()
-                    && !cli.consolidate
                 {
                     return;
                 }
@@ -749,7 +748,6 @@ fn main() {
                     && cli.model.is_none()
                     && !cli.repl
                     && cli.serve.is_none()
-                    && !cli.consolidate
                 {
                     return;
                 }
@@ -775,7 +773,6 @@ fn main() {
                     && cli.model.is_none()
                     && !cli.repl
                     && cli.serve.is_none()
-                    && !cli.consolidate
                 {
                     return;
                 }
@@ -787,16 +784,16 @@ fn main() {
         }
     }
 
-    let reranker: Arc<dyn Reranker> = if let Some(ref rr_dir) = cli.reranker_dir {
+    let reranker: Option<Arc<dyn Reranker>> = if let Some(ref rr_dir) = cli.reranker_dir {
         match CandleCrossEncoderReranker::from_dir(rr_dir) {
-            Ok(r) => Arc::new(r),
+            Ok(r) => Some(Arc::new(r)),
             Err(e) => {
                 eprintln!("failed to load CandleCrossEncoderReranker: {e}");
                 process::exit(1);
             }
         }
     } else {
-        Arc::new(LexicalSymbolReranker::default())
+        None
     };
 
     if let Some(ref span) = cli.exec_span {
@@ -807,8 +804,8 @@ fn main() {
             expand_parent_window: cli.parent_window,
             ..Default::default()
         };
-        let exec = ProtocolExecutor::new(&store, Some(embedder), ctx)
-            .with_reranker(Some(Arc::clone(&reranker)));
+        let exec =
+            ProtocolExecutor::new(&store, Some(embedder), ctx).with_reranker(reranker.clone());
         match exec.execute_span(span) {
             Ok(outcome) => {
                 println!("{}", outcome.to_xml());
@@ -832,8 +829,7 @@ fn main() {
 
     if let Some(ref script) = cli.scripted {
         let backend = ScriptedLlamaBackend::from_script(script);
-        let rt =
-            MindfallRuntime::new(store, backend, Some(embedder), cfg).with_reranker(Some(reranker));
+        let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg).with_reranker(reranker);
         if let Err(e) = dispatch_backend(&cli, rt) {
             eprintln!("runtime error: {e}");
             process::exit(1);
@@ -880,8 +876,7 @@ fn main() {
             max_tokens_per_step: 512,
             extra_cli_args: Vec::new(),
         });
-        let rt =
-            MindfallRuntime::new(store, backend, Some(embedder), cfg).with_reranker(Some(reranker));
+        let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg).with_reranker(reranker);
         if let Err(e) = dispatch_backend(&cli, rt) {
             eprintln!("tripi-server runtime error: {e}");
             process::exit(1);
@@ -915,8 +910,7 @@ fn main() {
             max_tokens_per_step: 512,
             extra_cli_args: Vec::new(),
         });
-        let rt =
-            MindfallRuntime::new(store, backend, Some(embedder), cfg).with_reranker(Some(reranker));
+        let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg).with_reranker(reranker);
         if let Err(e) = dispatch_backend(&cli, rt) {
             eprintln!("tripi-cli runtime error: {e}");
             process::exit(1);
@@ -942,8 +936,8 @@ fn main() {
                     process::exit(1);
                 }
             };
-            let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
-                .with_reranker(Some(reranker));
+            let rt =
+                MindfallRuntime::new(store, backend, Some(embedder), cfg).with_reranker(reranker);
             if let Err(e) = dispatch_backend(&cli, rt) {
                 eprintln!("llama-ffi runtime error: {e}");
                 process::exit(1);
