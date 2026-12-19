@@ -4,7 +4,7 @@
 
 **Mindfall** (`mindfall`) is a native Rust persistent neural memory substrate,
 controlled retrieval benchmark harness, and offline GPU training suite for
-coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.2`).
+coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.3`).
 
 ## Layout
 
@@ -53,7 +53,7 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.2`).
   on flat JSONL/JSONL.GZ/f32/safetensors/GGUF/ONNX files and must NEVER import
   or connect to MongrelDB.
 - **Standalone `mongreldb-core` dependency:** `Cargo.toml` pins crates.io
-  `mongreldb-core = "0.70.2"` (do not reintroduce local relative path overrides).
+  `mongreldb-core = "0.70.3"` (do not reintroduce local relative path overrides).
 - **Bi-temporal & fail-closed boundaries:** Active reads filter strictly to
   `tenant_id`, `repo_id`, and `state == "active"`; `as_of` reads filter to
   `valid_from_ts <= ts AND valid_to_ts >= ts` using non-null `i64::MAX` open

@@ -47,7 +47,7 @@ Place NVIDIA's official companion files alongside the model:
 cargo build --release --bin mindfall_runtime
 ```
 
-This produces a standalone ~17 MB static Rust binary linking `mongreldb-core 0.70.2`, `candle-transformers` (for `Mindfall-P2c-768d`), and `TriPiBackend` (no Python, no `libonnxruntime.so`).
+This produces a standalone ~17 MB static Rust binary linking `mongreldb-core 0.70.3`, `candle-transformers` (for `Mindfall-P2c-768d`), and `TriPiBackend` (no Python, no `libonnxruntime.so`).
 
 ---
 
