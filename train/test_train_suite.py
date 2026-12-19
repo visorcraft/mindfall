@@ -794,6 +794,92 @@ class TestApproach2CrossAttn(unittest.TestCase):
             self.assertEqual(idx_a[layer].shape[1], 2)
             self.assertEqual(set(idx_a[layer][0].tolist()), {3, 17})
 
+    @unittest.skipUnless(HAS_TORCH, "PyTorch not installed in this Python env")
+    def test_approach2_two_phase_curriculum_and_aux_attn_supervision(self) -> None:
+        import torch
+
+        (
+            _torch,
+            _nn,
+            _F,
+            FlatF32MemoryBank,
+            _MidLayerQueryHead,
+            _ZeroInitMemoryCrossAttention,
+            MindfallApproach2Model,
+            TinySyntheticDecoderLM,
+        ) = a2.build_approach2_torch_modules()
+
+        torch.manual_seed(11)
+        base = TinySyntheticDecoderLM(vocab_size=128, d_model=32, n_layers=4)
+        bank = FlatF32MemoryBank(torch.randn(24, 16))
+        model = MindfallApproach2Model(
+            base_decoder=base,
+            decoder_layers=a2.locate_decoder_layers(base),
+            d_model=32,
+            d_mem=16,
+            tap_layers=[1, 3],
+            num_heads=4,
+            top_k=4,
+            memory_bank=bank,
+        )
+        seq = torch.tensor([[10, 11, 12, 13, 20, 21, 22, 23]])
+        attn = torch.ones_like(seq)
+        q_mask = torch.tensor([[1, 1, 1, 1, 0, 0, 0, 0]])
+        a_mask = torch.tensor([[0, 0, 0, 0, 1, 1, 1, 1]])
+        gold_idx = torch.tensor([19], dtype=torch.long)
+
+        # 1. Step-0 identity preservation holds even with return_attn_logits path
+        model.train()
+        with torch.no_grad():
+            base_out = base(input_ids=seq, attention_mask=attn).logits
+        out = model(
+            input_ids=seq,
+            attention_mask=attn,
+            query_mask=q_mask,
+            answer_mask=a_mask,
+            gold_bank_indices=gold_idx,
+            include_gold_in_topk=True,
+        )
+        self.assertTrue(torch.allclose(out.logits, base_out, atol=1e-5))
+        for layer in [1, 3]:
+            self.assertIn(19, model._last_retrieved_indices[layer][0].tolist())
+
+        # 2. Aux attention supervision produces finite loss and non-zero grads on q_proj & k_proj
+        # EVEN while gate == 0.0 (where LM loss grad into q_proj/k_proj is identically zero)
+        aux_attn_loss, _acc = model.compute_aux_attn_loss(gold_idx)
+        self.assertIsNotNone(aux_attn_loss)
+        self.assertTrue(torch.isfinite(aux_attn_loss))
+        aux_attn_loss.backward()
+        for layer in [1, 3]:
+            blk = model.cross_attn_blocks[str(layer)]
+            self.assertEqual(float(blk.gate.item()), 0.0)
+            self.assertIsNotNone(blk.q_proj.weight.grad)
+            self.assertGreater(float(blk.q_proj.weight.grad.abs().sum().item()), 0.0)
+            self.assertIsNotNone(blk.k_proj.weight.grad)
+            self.assertGreater(float(blk.k_proj.weight.grad.abs().sum().item()), 0.0)
+
+        # 3. Eval mode NEVER injects gold slot even if include_gold_in_topk=True is passed
+        model.eval()
+        with torch.no_grad():
+            model(
+                input_ids=seq,
+                attention_mask=attn,
+                query_mask=q_mask,
+                gold_bank_indices=torch.tensor([19], dtype=torch.long),
+                include_gold_in_topk=False,
+            )
+            eval_plain = {k: v.clone() for k, v in model._last_retrieved_indices.items()}
+            model(
+                input_ids=seq,
+                attention_mask=attn,
+                query_mask=q_mask,
+                gold_bank_indices=torch.tensor([19], dtype=torch.long),
+                include_gold_in_topk=True,
+            )
+            eval_flag = {k: v.clone() for k, v in model._last_retrieved_indices.items()}
+        for layer in [1, 3]:
+            self.assertTrue(torch.equal(eval_plain[layer], eval_flag[layer]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
