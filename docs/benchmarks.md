@@ -62,8 +62,23 @@ Model: `mindfall-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf` (`5.30 GB`, `n_tensors=6
 
 *Note: Tests A & B ran under default power governor clocks; `toks_per_pass = 1.6667` matches the base reference (`1.69`), proving language-only LoRA preserved both DFlash acceptance and official `mmproj` vision compatibility.*
 
-### 3.3 v2 (Codex-Audited 1-epoch `r=32` Grounded SFT + 100-step Clean DPO + Live `Mindfall-P2c-768d` Eval)
-- *Training in progress on Blackwell G4 (`NVIDIA RTX PRO 6000 Blackwell Server Edition`, `98 GB` VRAM): `14,776` audited grounded SFT rows (`0` fabricated citations, 2 hard distractors/row, 3× `<mem_supersede>`) + `1,600` evidence-identical DPO pairs. SFT-only vs. SFT+DPO closed-loop metrics and full-stack ARM64 PSS/RSS measurements are pending completion.*
+### 3.3 v2 Clean (`adapter_sft`, Codex-Audited 1-epoch `r=32` Grounded SFT + Live `Mindfall-P2c-768d` Eval)
+Trained on Blackwell G4 (`NVIDIA RTX PRO 6000 Blackwell Server Edition`, `98 GB` VRAM, `14,776` audited grounded trajectories with `0` fabricated citations, `0` premature citations, 2 shuffled hard distractors/row, 3× `<mem_supersede>`, `461` steps, `final_loss=0.1753`), evaluated closed-loop with live `Mindfall-P2c-768d` dense+BM25 retrieval under the hardened Codex R2 scorer (exact integer `as_of`, chronological event-based citation grounding, strict answer-only word-boundary exact-symbol fidelity):
+
+| Metric | Approach 1 v1 (`locked_120_chat`) | **Approach 1 v2 Clean (`locked_120_chat`)** | **Approach 1 v2 Clean (`dev_120`)** |
+|---|---:|---:|---:|
+| **`<mem_query>` syntax validity (example)** | `0.9417` | **`0.9917`** `[0.9750, 1.0000]` | **`1.0000`** `[1.0000, 1.0000]` |
+| **`<mem_query>` syntax validity (micro)** | `0.9417` | **`0.9916`** | **`1.0000`** |
+| **Mode routing accuracy** | `0.7000` | **`0.7833`** `[0.7083, 0.8500]` (`+8.33 pts`) | **`1.0000`** `[1.0000, 1.0000]` |
+| **Temporal `as_of` exact-ns routing** | — | — | **`1.0000`** `[1.0000, 1.0000]` |
+| **Citation grounding rate (micro, chronological)** | `0.0000` | **`0.9800`** (`+98.00 pts`) | — *(dev queries use locked bank)* |
+| **Hallucinated citation rate** | `1.0000` | **`0.0200`** (`-98.00 pts`) | — |
+| **Abstention accuracy** | `0.9833` | **`0.9833`** `[0.9583, 1.0000]` | **`1.0000`** `[1.0000, 1.0000]` |
+| **Exact-symbol fidelity (answer-only boundary)** | `0.0605` | **`0.2408`** `[0.1461, 0.3379]` (**4.0× lift**) | n/a |
+
+- **Exported GGUF:** `mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf` (`5,302,275,936 B`, `666/666` tensors auto-squeezed to 2D via `train/squeeze_gguf_2d.py`, `sha256: 591ca8c0b57b976567bf8061167938c699b067ad3e54189f58cdd71f5f0891d7`).
+- **DPO Ablation Finding:** Post-SFT DPO (`100` steps) using `model.disable_adapter()` (untrained base model) as the reference pushed the preference margin to `30.13` and collapsed `<mem_query>` syntax into repetition (`dev_120` micro syntax `0.0435`); therefore clean pre-DPO `adapter_sft` is shipped as Approach 1 v2 (`v0.1.0`), and future DPO runs must use a frozen post-SFT reference.
+- *Full-stack ARM64 `agent-orange` `TNPU0004` + DFlash + `mmproj` + concurrent PSS/RSS rollout measurements pending.*
 
 ---
 

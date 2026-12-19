@@ -30,6 +30,16 @@ Native Rust persistent neural memory substrate, controlled retrieval benchmark h
 | **R7** (Dense + Sparse RRF) | 0.476 | **0.529** (`+0.053`) | 0.825 | 0.615 | **0.000** | 4.17 / 69.42 |
 | **R1** (Normalized Hybrid + Recency) | 0.482 | **0.544** (`+0.062`) | **0.874** | **0.659** | **0.000** | 4.17 / 69.42 |
 
+### Approach 1 v2 Clean (`NVIDIA-Nemotron-3.5-Bolt-E4B-BF16` → `Q4_K_M-tripi2d.gguf`, Closed-Loop Eval)
+
+| Metric | v1 (`locked_120_chat`) | **v2 Clean (`locked_120_chat`)** | **v2 Clean (`dev_120`)** |
+|---|---:|---:|---:|
+| **`<mem_query>` syntax validity** | 0.9417 | **0.9917** `[0.9750, 1.0000]` | **1.0000** |
+| **Mode routing accuracy** | 0.7000 | **0.7833** `[0.7083, 0.8500]` | **1.0000** |
+| **Citation grounding rate (chronological)** | 0.0000 | **0.9800** (`0.0200` hallucinated) | — |
+| **Exact-symbol fidelity (answer-only)** | 0.0605 | **0.2408** (`4.0×` lift) | n/a |
+| **Abstention accuracy** | 0.9833 | **0.9833** | **1.0000** |
+
 ### Live Edge Hardware (`agent-orange` Orange Pi 6 Plus ARM64 + Zhouyi V3 NPU)
 - **TriPi `TNPU0004` + Official `DFlash` (`--drafter-k 3`) + Official `mmproj`:** `0` NPU fallbacks across both protocol and vision tests, `1.6667` tokens/pass (matching base `1.69`), live `<mem_query>` emission and multimodal vision preserved end-to-end.
 - **Native Rust `mindfall_runtime` (`17 MB` ARM64 release binary):** Ingested `377` chunks from TriPi docs using pure-Rust `CandleBertEmbeddingProvider` (`Mindfall-P2c-768d`) and executed hybrid `<mem_query>` retrieval with zero Python.
