@@ -1,34 +1,62 @@
+use std::io::{self, BufRead, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use mindfall::embedder::CandleBertEmbeddingProvider;
+use mindfall::ingest::{ingest_repo, sync_repo};
 use mindfall::protocol::{ProtocolContext, ProtocolExecutor};
 use mindfall::runtime::{
-    HashEmbeddingProvider, MindfallRuntime, RuntimeConfig, ScriptedLlamaBackend, TriPiBackend,
-    TriPiConfig, TriPiMode,
+    HashEmbeddingProvider, LlamaBackend, MindfallRuntime, RuntimeConfig, ScriptedLlamaBackend,
+    TriPiBackend, TriPiConfig, TriPiMode,
 };
 use mindfall::store::MindfallStore;
+use mongreldb_core::EmbeddingProvider;
+
+const DEFAULT_SYSTEM_PROMPT: &str = "You are Mindfall, a coding and reasoning assistant coupled directly to an in-process MongrelDB bi-temporal neural memory engine. Use native memory-control spans when needed:\n\
+- Query memory: <mem_query mode=\"hybrid|exact|as_of\" repo=\"...\" as_of=\"...\" prefix=\"...\">query</mem_query>\n\
+- Read returned context inside <mem_result>...</mem_result> and ground answers with [mem:<id>] citations.\n\
+- Persist new durable facts: <mem_write kind=\"symbol|diff|bug|note|summary\" symbol=\"...\">...</mem_write>\n\
+- Supersede outdated facts: <mem_supersede id=\"...\">...</mem_supersede>\n\
+- When no memory write is warranted (or information must not be stored), emit <mem_noop/>.";
 
 fn print_usage() {
     println!("mindfall_runtime {}", env!("CARGO_PKG_VERSION"));
-    println!("Unified native Rust runtime linking mongreldb-core + optional llama.cpp FFI.");
+    println!(
+        "Unified native Rust runtime linking mongreldb-core + Candle BERT embedder + TriPi / llama.cpp."
+    );
     println!();
     println!("USAGE:");
     println!("  mindfall_runtime --db <PATH> [OPTIONS]");
     println!();
     println!("OPTIONS:");
-    println!("  --db <PATH>         Path to Mindfall MongrelDB store (created if absent)");
+    println!("  --db <PATH>           Path to Mindfall MongrelDB store (created if absent)");
     println!(
-        "  --dim <N>           Embedding dimension for local HashEmbeddingProvider (default: 64)"
+        "  --embedder-dir <DIR>  Load Mindfall-P2c-768d Candle BERT embedder (model.safetensors + tokenizer.json)"
     );
-    println!("  --tenant <ID>       Tenant ID (default: 1)");
-    println!("  --repo <ID>         Default repository ID (default: 1)");
-    println!("  --now-ns <TS>       Logical clock timestamp in nanoseconds (default: 1000)");
     println!(
-        "  --exec-span <XML>   Execute a single Approach 1 control span and print <mem_result>"
+        "  --dim <N>             Embedding dimension when using HashEmbeddingProvider (default: 64)"
     );
-    println!("  --scripted <TEXT>   Run mid-stream interception loop with ScriptedLlamaBackend");
-    println!("  --prompt <TEXT>     Initial prompt text (default: \"Mindfall session\")");
+    println!("  --tenant <ID>         Tenant ID (default: 1)");
+    println!("  --repo <ID>           Default repository ID (default: 1)");
+    println!(
+        "  --now-ns <TS>         Logical clock timestamp in nanoseconds (default: wall clock)"
+    );
+    println!("  --ingest-repo <PATH>  Bulk ingest a git repo or directory into MindfallStore");
+    println!(
+        "  --sync-repo <PATH>    Incrementally sync a repo with bi-temporal supersession on edits"
+    );
+    println!(
+        "  --exec-span <XML>     Execute a single Approach 1 control span and print <mem_result>"
+    );
+    println!("  --scripted <TEXT>     Run mid-stream interception loop with ScriptedLlamaBackend");
+    println!("  --prompt <TEXT>       Single-turn prompt text (default: \"Mindfall session\")");
+    println!("  --repl                Run interactive multi-turn REPL over stdin/stdout");
+    println!(
+        "  --serve <HOST:PORT>   Run OpenAI-compatible HTTP/1.1 /v1/chat/completions proxy server"
+    );
     println!("  --model <GGUF>        GGUF model path (for llama-ffi or --tripi-cli)");
     println!("  --draft-model <GGUF>  Optional speculative draft GGUF (alias: --drafter)");
     println!("  --drafter <GGUF>      Optional TriPi DSpark/DFlash drafter GGUF/dir");
@@ -41,20 +69,32 @@ fn print_usage() {
         "  --profile <NAME>      Optional TriPi profile label (e.g. nemotron-bolt-e4b-accel-spec)"
     );
     println!("  --n-ctx <N>           Context window size for llama-ffi (default: 4096)");
-    println!("  --n-gpu-layers <N>  GPU offload layers for llama-ffi (default: 0)");
-    println!("  -V, --version       Print version");
-    println!("  -h, --help          Print help");
+    println!("  --n-gpu-layers <N>    GPU offload layers for llama-ffi (default: 0)");
+    println!("  -V, --version         Print version");
+    println!("  -h, --help            Print help");
+}
+
+fn default_now_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(1_000)
 }
 
 struct CliArgs {
     db: Option<PathBuf>,
-    dim: u32,
+    embedder_dir: Option<PathBuf>,
+    dim: Option<u32>,
     tenant_id: i64,
     repo_id: i64,
     now_ns: i64,
+    ingest_repo: Option<PathBuf>,
+    sync_repo: Option<PathBuf>,
     exec_span: Option<String>,
     scripted: Option<String>,
     prompt: String,
+    repl: bool,
+    serve: Option<String>,
     model: Option<PathBuf>,
     draft_model: Option<PathBuf>,
     drafter_k: Option<u32>,
@@ -71,13 +111,18 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut args = std::env::args().skip(1);
     let mut cli = CliArgs {
         db: None,
-        dim: 64,
+        embedder_dir: None,
+        dim: None,
         tenant_id: 1,
         repo_id: 1,
-        now_ns: 1_000,
+        now_ns: default_now_ns(),
+        ingest_repo: None,
+        sync_repo: None,
         exec_span: None,
         scripted: None,
         prompt: "Mindfall session".into(),
+        repl: false,
+        serve: None,
         model: None,
         draft_model: None,
         drafter_k: None,
@@ -104,9 +149,15 @@ fn parse_args() -> Result<CliArgs, String> {
                 let v = args.next().ok_or("--db requires a path")?;
                 cli.db = Some(PathBuf::from(v));
             }
+            "--embedder-dir" => {
+                let v = args
+                    .next()
+                    .ok_or("--embedder-dir requires a directory path")?;
+                cli.embedder_dir = Some(PathBuf::from(v));
+            }
             "--dim" => {
                 let v = args.next().ok_or("--dim requires an integer")?;
-                cli.dim = v.parse().map_err(|_| format!("invalid --dim '{v}'"))?;
+                cli.dim = Some(v.parse().map_err(|_| format!("invalid --dim '{v}'"))?);
             }
             "--tenant" => {
                 let v = args.next().ok_or("--tenant requires an integer")?;
@@ -120,8 +171,16 @@ fn parse_args() -> Result<CliArgs, String> {
                 let v = args.next().ok_or("--now-ns requires an integer")?;
                 cli.now_ns = v.parse().map_err(|_| format!("invalid --now-ns '{v}'"))?;
             }
+            "--ingest-repo" => {
+                let v = args.next().ok_or("--ingest-repo requires a path")?;
+                cli.ingest_repo = Some(PathBuf::from(v));
+            }
+            "--sync-repo" => {
+                let v = args.next().ok_or("--sync-repo requires a path")?;
+                cli.sync_repo = Some(PathBuf::from(v));
+            }
             "--exec-span" => {
-                cli.exec_span = Some(args.next().ok_or("--exec-span requires an XML span")?);
+                cli.exec_span = Some(args.next().ok_or("--exec-span requires XML")?);
             }
             "--scripted" => {
                 cli.scripted = Some(args.next().ok_or("--scripted requires text")?);
@@ -129,13 +188,21 @@ fn parse_args() -> Result<CliArgs, String> {
             "--prompt" => {
                 cli.prompt = args.next().ok_or("--prompt requires text")?;
             }
+            "--repl" => {
+                cli.repl = true;
+            }
+            "--serve" => {
+                cli.serve = Some(args.next().ok_or("--serve requires HOST:PORT")?);
+            }
             "--model" => {
-                let v = args.next().ok_or("--model requires a GGUF path")?;
-                cli.model = Some(PathBuf::from(v));
+                cli.model = Some(PathBuf::from(
+                    args.next().ok_or("--model requires a GGUF path")?,
+                ));
             }
             "--draft-model" | "--drafter" => {
-                let v = args.next().ok_or("--drafter requires a GGUF/dir path")?;
-                cli.draft_model = Some(PathBuf::from(v));
+                cli.draft_model = Some(PathBuf::from(
+                    args.next().ok_or("--drafter requires a GGUF path")?,
+                ));
             }
             "--drafter-k" => {
                 let v = args.next().ok_or("--drafter-k requires an integer")?;
@@ -145,24 +212,25 @@ fn parse_args() -> Result<CliArgs, String> {
                 );
             }
             "--mmproj" => {
-                let v = args.next().ok_or("--mmproj requires a GGUF path")?;
-                cli.mmproj = Some(PathBuf::from(v));
+                cli.mmproj = Some(PathBuf::from(
+                    args.next().ok_or("--mmproj requires a GGUF path")?,
+                ));
             }
             "--image" => {
-                let v = args.next().ok_or("--image requires a file path")?;
-                cli.image = Some(PathBuf::from(v));
+                cli.image = Some(PathBuf::from(
+                    args.next().ok_or("--image requires a file path")?,
+                ));
             }
             "--tripi-cli" => {
-                let v = args.next().ok_or("--tripi-cli requires a binary path")?;
-                cli.tripi_cli = Some(PathBuf::from(v));
+                cli.tripi_cli = Some(PathBuf::from(
+                    args.next().ok_or("--tripi-cli requires a binary path")?,
+                ));
             }
             "--tripi-server" => {
-                let v = args.next().ok_or("--tripi-server requires host:port")?;
-                cli.tripi_server = Some(v);
+                cli.tripi_server = Some(args.next().ok_or("--tripi-server requires HOST:PORT")?);
             }
             "--profile" => {
-                let v = args.next().ok_or("--profile requires a profile name")?;
-                cli.profile = Some(v);
+                cli.profile = Some(args.next().ok_or("--profile requires a profile name")?);
             }
             "--n-ctx" => {
                 let v = args.next().ok_or("--n-ctx requires an integer")?;
@@ -174,19 +242,214 @@ fn parse_args() -> Result<CliArgs, String> {
                     .parse()
                     .map_err(|_| format!("invalid --n-gpu-layers '{v}'"))?;
             }
-            other => return Err(format!("unknown argument '{other}'")),
+            other => return Err(format!("unknown argument: {other}")),
         }
     }
-
     Ok(cli)
 }
 
 fn open_or_create_store(path: &PathBuf, dim: u32) -> mindfall::Result<MindfallStore> {
-    if path.join("_meta").exists() {
+    if path.exists() && path.join("_meta").exists() {
         MindfallStore::open(path)
     } else {
         MindfallStore::create(path, dim)
     }
+}
+
+fn run_repl_loop<B: LlamaBackend>(rt: &mut MindfallRuntime<B>) -> mindfall::Result<()> {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    let mut history = String::from(DEFAULT_SYSTEM_PROMPT);
+    history.push('\n');
+
+    eprintln!("[mindfall_runtime] Interactive REPL ready. Type /quit to exit.");
+    loop {
+        print!("mindfall> ");
+        let _ = stdout.flush();
+        let mut line = String::new();
+        let n = stdin
+            .lock()
+            .read_line(&mut line)
+            .map_err(|e| mindfall::MindfallError::Runtime(format!("stdin read: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches!(trimmed, "/quit" | "/exit" | "quit" | "exit") {
+            break;
+        }
+        history.push_str("\nUser: ");
+        history.push_str(trimmed);
+        history.push_str("\nAssistant:\n");
+        let out = rt.run_turn(&history)?;
+        println!("{}", out.full_transcript);
+        history.push_str(&out.full_transcript);
+        history.push('\n');
+    }
+    Ok(())
+}
+
+fn write_http_json(stream: &mut TcpStream, status: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_len = 0usize;
+    loop {
+        let n = stream.read(&mut tmp).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if header_end.is_none() {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                for line in hdr_str.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(he) = header_end {
+            if buf.len() >= he + content_len {
+                break;
+            }
+        }
+        if buf.len() > 4 * 1024 * 1024 {
+            return None;
+        }
+    }
+    let he = header_end?;
+    let hdr_str = String::from_utf8_lossy(&buf[..he]);
+    let mut lines = hdr_str.lines();
+    let req_line = lines.next()?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+    let body = String::from_utf8_lossy(&buf[he..buf.len().min(he + content_len)]).into_owned();
+    Some((method, path, body))
+}
+
+fn run_http_proxy<B: LlamaBackend>(
+    bind_addr: &str,
+    rt: &mut MindfallRuntime<B>,
+) -> mindfall::Result<()> {
+    let listener = TcpListener::bind(bind_addr)
+        .map_err(|e| mindfall::MindfallError::Runtime(format!("bind {bind_addr} failed: {e}")))?;
+    eprintln!(
+        "[mindfall_runtime] OpenAI-compatible Mindfall proxy listening on http://{bind_addr}"
+    );
+
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else {
+            continue;
+        };
+        let Some((method, path, body)) = read_http_request(&mut stream) else {
+            continue;
+        };
+        if method == "GET" && (path == "/health" || path == "/v1/models") {
+            write_http_json(
+                &mut stream,
+                "200 OK",
+                r#"{"status":"ok","object":"list","data":[{"id":"mindfall","object":"model"}]}"#,
+            );
+            continue;
+        }
+        if method == "POST" && path == "/v1/chat/completions" {
+            let parsed: serde_json::Value = match serde_json::from_str(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_http_json(
+                        &mut stream,
+                        "400 Bad Request",
+                        &serde_json::json!({"error": format!("invalid json: {e}")}).to_string(),
+                    );
+                    continue;
+                }
+            };
+            let mut prompt = String::from(DEFAULT_SYSTEM_PROMPT);
+            prompt.push('\n');
+            if let Some(msgs) = parsed.get("messages").and_then(|m| m.as_array()) {
+                for m in msgs {
+                    let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+                    let content = m.get("content").and_then(|c| c.as_str()).unwrap_or("");
+                    prompt.push_str(&format!("\n{role}: {content}\n"));
+                }
+            }
+            prompt.push_str("\nassistant:\n");
+
+            match rt.run_turn(&prompt) {
+                Ok(out) => {
+                    let resp_json = serde_json::json!({
+                        "id": format!("chatcmpl-mindfall-{}", default_now_ns()),
+                        "object": "chat.completion",
+                        "model": "mindfall",
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": out.full_transcript,
+                            },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {
+                            "prompt_tokens": out.kv_tokens_ingested,
+                            "completion_tokens": out.tokens_generated,
+                            "total_tokens": out.kv_tokens_ingested + out.tokens_generated
+                        }
+                    });
+                    write_http_json(&mut stream, "200 OK", &resp_json.to_string());
+                }
+                Err(e) => {
+                    write_http_json(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        &serde_json::json!({"error": e.to_string()}).to_string(),
+                    );
+                }
+            }
+            continue;
+        }
+        write_http_json(&mut stream, "404 Not Found", r#"{"error":"not found"}"#);
+    }
+    Ok(())
+}
+
+fn dispatch_backend<B: LlamaBackend>(
+    cli: &CliArgs,
+    mut rt: MindfallRuntime<B>,
+) -> mindfall::Result<()> {
+    if let Some(ref bind_addr) = cli.serve {
+        return run_http_proxy(bind_addr, &mut rt);
+    }
+    if cli.repl {
+        return run_repl_loop(&mut rt);
+    }
+    let out = rt.run_turn(&cli.prompt)?;
+    println!("{}", out.full_transcript);
+    eprintln!(
+        "[mindfall_runtime] events={} tokens_generated={} kv_ingested={} kv_pos={}",
+        out.events.len(),
+        out.tokens_generated,
+        out.kv_tokens_ingested,
+        out.final_kv_position
+    );
+    Ok(())
 }
 
 fn main() {
@@ -199,22 +462,98 @@ fn main() {
         }
     };
 
-    let Some(db_path) = cli.db else {
+    let Some(db_path) = cli.db.clone() else {
         eprintln!("error: --db <PATH> is required");
         print_usage();
         process::exit(2);
     };
 
-    let store = match open_or_create_store(&db_path, cli.dim) {
+    let embedder: Arc<dyn EmbeddingProvider> = if let Some(ref emb_dir) = cli.embedder_dir {
+        match CandleBertEmbeddingProvider::from_dir(emb_dir) {
+            Ok(p) => Arc::new(p),
+            Err(e) => {
+                eprintln!("failed to load CandleBertEmbeddingProvider: {e}");
+                process::exit(1);
+            }
+        }
+    } else {
+        Arc::new(HashEmbeddingProvider::new(cli.dim.unwrap_or(64)))
+    };
+
+    let effective_dim = cli.dim.unwrap_or_else(|| embedder.dimension());
+    let store = match open_or_create_store(&db_path, effective_dim) {
         Ok(s) => Arc::new(s),
         Err(e) => {
             eprintln!("failed to open/create MindfallStore: {e}");
             process::exit(1);
         }
     };
-    let embedder = Arc::new(HashEmbeddingProvider::new(cli.dim));
 
-    if let Some(span) = cli.exec_span {
+    if let Some(ref repo_path) = cli.ingest_repo {
+        match ingest_repo(
+            &store,
+            embedder.as_ref(),
+            repo_path,
+            cli.tenant_id,
+            cli.repo_id,
+            cli.now_ns,
+        ) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+                if cli.exec_span.is_none()
+                    && cli.scripted.is_none()
+                    && cli.tripi_cli.is_none()
+                    && cli.tripi_server.is_none()
+                    && cli.model.is_none()
+                    && !cli.repl
+                    && cli.serve.is_none()
+                {
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("ingest-repo error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
+    if let Some(ref repo_path) = cli.sync_repo {
+        match sync_repo(
+            &store,
+            embedder.as_ref(),
+            repo_path,
+            cli.tenant_id,
+            cli.repo_id,
+            cli.now_ns,
+        ) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+                if cli.exec_span.is_none()
+                    && cli.scripted.is_none()
+                    && cli.tripi_cli.is_none()
+                    && cli.tripi_server.is_none()
+                    && cli.model.is_none()
+                    && !cli.repl
+                    && cli.serve.is_none()
+                {
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("sync-repo error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
+    if let Some(ref span) = cli.exec_span {
         let ctx = ProtocolContext {
             tenant_id: cli.tenant_id,
             default_repo_id: cli.repo_id,
@@ -222,7 +561,7 @@ fn main() {
             ..Default::default()
         };
         let exec = ProtocolExecutor::new(&store, Some(embedder), ctx);
-        match exec.execute_span(&span) {
+        match exec.execute_span(span) {
             Ok(outcome) => {
                 println!("{}", outcome.to_xml());
                 return;
@@ -241,29 +580,17 @@ fn main() {
         ..Default::default()
     };
 
-    if let Some(script) = cli.scripted {
-        let backend = ScriptedLlamaBackend::from_script(&script);
-        let mut rt = MindfallRuntime::new(store, backend, Some(embedder), cfg);
-        match rt.run_turn(&cli.prompt) {
-            Ok(out) => {
-                println!("{}", out.full_transcript);
-                eprintln!(
-                    "[mindfall_runtime] events={} tokens_generated={} kv_ingested={} kv_pos={}",
-                    out.events.len(),
-                    out.tokens_generated,
-                    out.kv_tokens_ingested,
-                    out.final_kv_position
-                );
-                return;
-            }
-            Err(e) => {
-                eprintln!("runtime error: {e}");
-                process::exit(1);
-            }
+    if let Some(ref script) = cli.scripted {
+        let backend = ScriptedLlamaBackend::from_script(script);
+        let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg);
+        if let Err(e) = dispatch_backend(&cli, rt) {
+            eprintln!("runtime error: {e}");
+            process::exit(1);
         }
+        return;
     }
 
-    if let Some(addr) = cli.tripi_server {
+    if let Some(ref addr) = cli.tripi_server {
         let (host, port_str) = addr.rsplit_once(':').unwrap_or((addr.as_str(), "8000"));
         let port: u16 = match port_str.parse() {
             Ok(p) => p,
@@ -284,29 +611,24 @@ fn main() {
                 port,
                 model_name,
             },
-            drafter_path: cli.draft_model,
+            drafter_path: cli.draft_model.clone(),
             drafter_k: cli.drafter_k.or(Some(3)),
-            mmproj_path: cli.mmproj,
-            image_path: cli.image,
-            profile: cli.profile,
+            mmproj_path: cli.mmproj.clone(),
+            image_path: cli.image.clone(),
+            profile: cli.profile.clone(),
             max_tokens_per_step: 512,
             extra_cli_args: Vec::new(),
         });
-        let mut rt = MindfallRuntime::new(store, backend, Some(embedder), cfg);
-        match rt.run_turn(&cli.prompt) {
-            Ok(out) => {
-                println!("{}", out.full_transcript);
-                return;
-            }
-            Err(e) => {
-                eprintln!("tripi-server runtime error: {e}");
-                process::exit(1);
-            }
+        let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg);
+        if let Err(e) = dispatch_backend(&cli, rt) {
+            eprintln!("tripi-server runtime error: {e}");
+            process::exit(1);
         }
+        return;
     }
 
-    if let Some(tripi_bin) = cli.tripi_cli {
-        let Some(model_path) = cli.model else {
+    if let Some(ref tripi_bin) = cli.tripi_cli {
+        let Some(ref model_path) = cli.model else {
             eprintln!("error: --tripi-cli requires --model <GGUF>");
             process::exit(2);
         };
@@ -315,38 +637,33 @@ fn main() {
             .or_else(|| cli.draft_model.as_ref().map(|_| 3));
         let backend = TriPiBackend::new(TriPiConfig {
             mode: TriPiMode::Cli {
-                binary: tripi_bin,
-                model_path,
+                binary: tripi_bin.clone(),
+                model_path: model_path.clone(),
             },
-            drafter_path: cli.draft_model,
+            drafter_path: cli.draft_model.clone(),
             drafter_k,
-            mmproj_path: cli.mmproj,
-            image_path: cli.image,
-            profile: cli.profile,
+            mmproj_path: cli.mmproj.clone(),
+            image_path: cli.image.clone(),
+            profile: cli.profile.clone(),
             max_tokens_per_step: 512,
             extra_cli_args: Vec::new(),
         });
-        let mut rt = MindfallRuntime::new(store, backend, Some(embedder), cfg);
-        match rt.run_turn(&cli.prompt) {
-            Ok(out) => {
-                println!("{}", out.full_transcript);
-                return;
-            }
-            Err(e) => {
-                eprintln!("tripi-cli runtime error: {e}");
-                process::exit(1);
-            }
+        let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg);
+        if let Err(e) = dispatch_backend(&cli, rt) {
+            eprintln!("tripi-cli runtime error: {e}");
+            process::exit(1);
         }
+        return;
     }
 
-    if let Some(model_path) = cli.model {
+    if let Some(ref model_path) = cli.model {
         #[cfg(feature = "llama-ffi")]
         {
             let backend = match mindfall::runtime::llama_ffi::LlamaCppBackend::load_with_options(
                 mindfall::runtime::llama_ffi::LlamaLoadOptions {
-                    model_path,
-                    draft_model_path: cli.draft_model,
-                    mmproj_path: cli.mmproj,
+                    model_path: model_path.clone(),
+                    draft_model_path: cli.draft_model.clone(),
+                    mmproj_path: cli.mmproj.clone(),
                     n_ctx: cli.n_ctx,
                     n_gpu_layers: cli.n_gpu_layers,
                 },
@@ -357,35 +674,26 @@ fn main() {
                     process::exit(1);
                 }
             };
-            let mut rt = MindfallRuntime::new(store, backend, Some(embedder), cfg);
-            match rt.run_turn(&cli.prompt) {
-                Ok(out) => {
-                    println!("{}", out.full_transcript);
-                    return;
-                }
-                Err(e) => {
-                    eprintln!("llama-ffi runtime error: {e}");
-                    process::exit(1);
-                }
+            let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg);
+            if let Err(e) = dispatch_backend(&cli, rt) {
+                eprintln!("llama-ffi runtime error: {e}");
+                process::exit(1);
             }
+            return;
         }
         #[cfg(not(feature = "llama-ffi"))]
         {
-            let _ = (
-                model_path,
-                cli.draft_model,
-                cli.mmproj,
-                cli.n_ctx,
-                cli.n_gpu_layers,
-            );
+            let _ = (model_path, cli.n_ctx, cli.n_gpu_layers);
             eprintln!(
-                "error: --model requires compiling with `--features llama-ffi` (and linking libllama)"
+                "error: --model requires --tripi-cli, --tripi-server, or compiling with `--features llama-ffi`"
             );
             process::exit(2);
         }
     }
 
-    eprintln!("error: specify one of --exec-span, --scripted, or --model");
+    eprintln!(
+        "error: specify one of --ingest-repo, --sync-repo, --exec-span, --scripted, --tripi-cli, --tripi-server, or --model"
+    );
     print_usage();
     process::exit(2);
 }

@@ -1,0 +1,112 @@
+# Mindfall Agent Guide
+
+## Project
+
+**Mindfall** (`mindfall`) is a native Rust persistent neural memory substrate,
+controlled retrieval benchmark harness, and offline GPU training suite for
+coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.2`).
+
+## Layout
+
+- `src/schema.rs`: 3-table bi-temporal schema (`memories`, `memory_stats`,
+  `recall_telemetry`) + gated `memory_edges`.
+- `src/store.rs`: `MindfallStore` batched ingest, atomic bi-temporal
+  supersession, fail-closed single-table `SearchRequest` translation, and
+  serialized `memory_stats` updates.
+- `src/embedder.rs`: pure-Rust `CandleBertEmbeddingProvider` (`candle-core` /
+  `candle-nn` / `candle-transformers` / `tokenizers`) loading
+  `Mindfall-P2c-768d` (`model.safetensors` + `tokenizer.json`, auto-detecting
+  `backbone.` / `bert.` / `encoder.` prefixes, CLS pooling + L2 norm).
+- `src/ingest.rs`: `ingest_repo` and `sync_repo` (git-tracked file enumeration,
+  line-numbered chunking, content-hash skip, atomic bi-temporal supersession on
+  edits, tombstoned retirement on deletes).
+- `src/tokenizer.rs`: code-aware tokenizer preserving scoped identifiers and
+  `O(log N)` lazy-compiled `CutoffBm25Index`.
+- `src/protocol.rs`: `<mem_query>`, `<mem_result>`, `<mem_write>`,
+  `<mem_supersede>`, `<mem_noop/>` parser, `[mem:<id>]` formatter, and
+  fail-closed `ProtocolExecutor`.
+- `src/retrieval.rs`: gated P2 retrieval modules (authorized 1-hop / bounded
+  PPR graph expansion, RaBitQ quantizer prototype, chronological episodic
+  utility EMA).
+- `src/runtime.rs`, `src/bin/mindfall_runtime.rs`: unified native Rust runtime
+  supporting `TriPiBackend` (CLI + HTTP/1.1 with `--drafter --drafter-k 3` and
+  `--mmproj`), feature-gated `llama-ffi` (`llama.h`), `--embedder-dir`,
+  `--ingest-repo`, `--sync-repo`, `--repl`, and OpenAI-compatible `--serve`.
+- `src/bin/p1_ladder.rs`: controlled `R0 -> R9` (+ `R7m` MinHash ablation)
+  retrieval benchmark harness with paired bootstrap 95% CIs.
+- `tests/`: 10-test P0 correctness suite (`p0_correctness.rs`), plus protocol,
+  retrieval, runtime, and embedder/ingest integration tests.
+- `train/`: strictly offline GPU training, dataset preparation, evaluation, and
+  GGUF export scripts (`train_retriever_150m.py`, `train_approach1_lora.py`,
+  `eval_approach1.py`, `approach2_cross_attn.py`, `build_v2_grounded_datasets.py`,
+  `squeeze_gguf_2d.py`, `memory_protocol.py`, `test_train_suite.py`).
+- `data_scripts/`: commercial-clean, anti-leakage dataset builders and auditor.
+- `docs/`: architecture, protocol specification, verified benchmarks, and TriPi
+  ARM64/NPU deployment guide.
+
+## Invariants
+
+- **Zero Python on MongrelDB:** All database schema, writes, supersessions,
+  searches, and runtime execution stay 100% Rust (+ C/C++ via TriPi or
+  `llama.cpp`). Python in `train/` and `data_scripts/` operates strictly offline
+  on flat JSONL/JSONL.GZ/f32/safetensors/GGUF/ONNX files and must NEVER import
+  or connect to MongrelDB.
+- **Standalone `mongreldb-core` dependency:** `Cargo.toml` pins crates.io
+  `mongreldb-core = "0.70.2"` (do not reintroduce local relative path overrides).
+- **Bi-temporal & fail-closed boundaries:** Active reads filter strictly to
+  `tenant_id`, `repo_id`, and `state == "active"`; `as_of` reads filter to
+  `valid_from_ts <= ts AND valid_to_ts >= ts` using non-null `i64::MAX` open
+  ends. Timestamps are always `TimestampNanos` (`i64` nanoseconds). Never mix
+  milliseconds and nanoseconds.
+- **Zero-re-embed separation:** High-frequency access/utility updates go to
+  `memory_stats` only (never rewriting `memories` or re-embedding unchanged
+  chunks).
+- **Approach 1 multimodal & masking contract:** Primary backbone is
+  `nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16` (`enable_thinking=False`). LoRA
+  must target language-model layers only, keeping `vision_tower`, `audio_tower`,
+  and `multi_modal_projector` 100% frozen so merged GGUFs remain drop-in
+  compatible with NVIDIA's official `mmproj` and `DFlash` drafter. Every
+  `<mem_result>...</mem_result>` span (paired, self-closing, or truncated tail)
+  must be masked to `-100` during SFT.
+- **TriPi GGUF 2D tensor descriptor requirement:** `llama-quantize` pads tensor
+  dims to 4D; always run `train/squeeze_gguf_2d.py` before `tripi-pack-npu`.
+- **`Mindfall-P2c-768d` safetensors prefix:** Fine-tuned retriever weights store
+  tensors under `backbone.*`; both Rust (`CandleBertEmbeddingProvider`) and
+  Python loaders must detect/strip `backbone.` cleanly.
+- **Approach 2 invariants:** Base decoder stays 100% frozen, cross-attention
+  gates initialize to exact `0.0` (step-0 identity `max_diff <= 1e-6`),
+  `MidLayerQueryHead` guards `attention_mask.shape[1] == h.shape[1]` for
+  1-token KV-cached decode, and training uses differentiable top-k `log_softmax`
+  attention bias + auxiliary InfoNCE query-head supervision.
+- **Commercial-clean & anti-leakage hygiene:** Never mix NC/ShareAlike sources
+  into commercial training artifacts; never leak `has_answer` labels, locked
+  test IDs, or future git/IDF state into training or chronological replay.
+- **Naming & clean-room rule:** Use Mindfall / MongrelDB-native names and
+  standard academic/mathematical terminology only — never third-party memory
+  product or project names. Preserve upstream dataset/model license notices.
+
+## Work Rules
+
+1. Plan first. Code second.
+2. Never commit, tag, push, or release without explicit approval.
+3. Preserve unrelated changes and archived model directories (never overwrite
+   `approach1/` when running `approach1_v2/` or `approach2/`).
+4. Match existing Rust style and use typed `thiserror` errors (`MindfallError`).
+5. Add focused tests beside affected code.
+6. Verify all Rust and Python gates before claiming completion.
+7. Keep `README.md` and `docs/` current.
+8. Never add AI attribution, co-author trailers, or generated-by metadata.
+
+## Verification
+
+```bash
+# Rust gates
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo clippy --lib --features llama-ffi -- -D warnings
+cargo test
+
+# Offline Python training/eval gates
+python3 -m py_compile train/*.py data_scripts/*.py
+python3 -m unittest discover -s train -p 'test_*.py'
+```

@@ -371,7 +371,8 @@ class TestEvalApproach1(unittest.TestCase):
                 '<mem_supersede id="102">replaced by 101</mem_supersede>'
             )
 
-        trace, lat_ms = ev1.run_closed_loop_single("Question", bank, mock_gen, max_hops=3)
+        trace, lat_ms, ret_ids = ev1.run_closed_loop_single("Question", bank, mock_gen, max_hops=3)
+        self.assertTrue(len(ret_ids) >= 1)
         self.assertIn("<mem_result>", trace)
         self.assertIn("[mem:101]", trace)
         self.assertGreaterEqual(lat_ms, 0.0)
@@ -587,6 +588,104 @@ class TestApproach2CrossAttn(unittest.TestCase):
         self.assertEqual(tuple(out.logits.shape), (2, 1, 128))
         self.assertTrue(torch.isfinite(out.logits).all())
         self.assertEqual(set(model._last_retrieved_indices.keys()), {1, 3})
+
+    def test_squeeze_gguf_2d_header_rewrite(self) -> None:
+        import struct
+        import squeeze_gguf_2d
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "in.gguf"
+            dst = Path(td) / "out.gguf"
+            # Build minimal valid GGUF v3 with 1 tensor of shape [8, 4, 1, 1] and 32-byte payload
+            hdr = bytearray()
+            hdr.extend(b"GGUF")
+            hdr.extend(struct.pack("<I", 3))  # version 3
+            hdr.extend(struct.pack("<Q", 1))  # n_tensors = 1
+            hdr.extend(struct.pack("<Q", 0))  # n_kv = 0
+            name = b"blk.0.ffn.weight"
+            hdr.extend(struct.pack("<Q", len(name)))
+            hdr.extend(name)
+            hdr.extend(struct.pack("<I", 4))  # 4 dims
+            for d in (8, 4, 1, 1):
+                hdr.extend(struct.pack("<Q", d))
+            hdr.extend(struct.pack("<I", 0))  # ggml_type = F32
+            hdr.extend(struct.pack("<Q", 0))  # offset = 0
+            while len(hdr) % 32 != 0:
+                hdr.append(0)
+            payload = bytes(range(32))
+            src.write_bytes(bytes(hdr) + payload)
+
+            res = squeeze_gguf_2d.squeeze_gguf_file(src, dst)
+            self.assertEqual(res["squeezed_tensors"], 1)
+            self.assertEqual(res["payload_bytes"], 32)
+            out_bytes = dst.read_bytes()
+            self.assertEqual(out_bytes[-32:], payload)
+
+    def test_eval_approach1_repo_alias_fallback(self) -> None:
+        corpus = [
+            {
+                "id": 42,
+                "repo_id": 103,
+                "domain": "formal_papers_2023_locked_eval",
+                "symbol_path": "formal/markov.lean",
+                "content": "Theorem 1.1: OnlineControlledMarkov finite state space",
+                "state": "active",
+            }
+        ]
+        bank = ev1.FlatFileMemoryBank(corpus)
+        # Model emits string repo="formal-papers-2023" which does not match repo_id=103
+        hits = bank.search(
+            query_text="OnlineControlledMarkov finite state",
+            mode="hybrid",
+            repo="formal-papers-2023",
+            default_repo="103",
+            top_k=3,
+        )
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["id"], 42)
+
+    @unittest.skipUnless(HAS_TORCH, "PyTorch not installed in this Python env")
+    def test_approach2_aux_infonce_query_loss(self) -> None:
+        import torch
+
+        (
+            _torch,
+            _nn,
+            _F,
+            FlatF32MemoryBank,
+            _MidLayerQueryHead,
+            _ZeroInitMemoryCrossAttention,
+            MindfallApproach2Model,
+            TinySyntheticDecoderLM,
+        ) = a2.build_approach2_torch_modules()
+
+        torch.manual_seed(11)
+        base = TinySyntheticDecoderLM(vocab_size=128, d_model=32, n_layers=4)
+        bank = FlatF32MemoryBank(torch.randn(64, 16))
+        model = MindfallApproach2Model(
+            base_decoder=base,
+            decoder_layers=a2.locate_decoder_layers(base),
+            d_model=32,
+            d_mem=16,
+            tap_layers=[1, 3],
+            num_heads=4,
+            top_k=4,
+            memory_bank=bank,
+        )
+        ids = torch.randint(1, 127, (2, 10))
+        out = model(input_ids=ids, labels=ids)
+        gold_idx = torch.tensor([5, 19], dtype=torch.long)
+        aux_loss, acc = model.compute_aux_query_loss(gold_idx)
+        self.assertIsNotNone(aux_loss)
+        self.assertTrue(torch.isfinite(aux_loss).item())
+        self.assertGreaterEqual(acc, 0.0)
+        (out.loss + 0.5 * aux_loss).backward()
+        q_grad = sum(
+            float(p.grad.abs().sum().item())
+            for p in model.query_heads.parameters()
+            if p.grad is not None
+        )
+        self.assertGreater(q_grad, 0.0)
 
 
 if __name__ == "__main__":

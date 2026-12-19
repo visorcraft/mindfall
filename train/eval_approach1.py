@@ -156,6 +156,8 @@ class FlatFileMemoryBank:
         prefix: Optional[str] = None,
         query_vec: Optional[np.ndarray] = None,
         top_k: int = 5,
+        default_repo: Optional[str] = None,
+        default_prefix: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         as_of_ts: Optional[int] = None
         if mode == "as_of" and as_of:
@@ -169,42 +171,67 @@ class FlatFileMemoryBank:
         k1, b = 1.5, 0.75
 
         dense_scores: Optional[np.ndarray] = None
-        if (
-            mode in ("hybrid", "as_of")
-            and self.norm_embeddings is not None
-            and query_vec is not None
-        ):
+        if self.norm_embeddings is not None and query_vec is not None:
             qv = query_vec / max(1e-12, float(np.linalg.norm(query_vec)))
             dense_scores = self.norm_embeddings @ qv
 
-        scored: List[Tuple[float, int]] = []
-        for idx, rec in enumerate(self.records):
-            if not self._is_eligible(rec, repo=repo, as_of_ts=as_of_ts, prefix=prefix):
-                continue
-            # Lexical BM25 score
-            cnt = self.doc_tokens[idx]
-            dl = sum(cnt.values())
-            bm25 = 0.0
-            for qt in q_toks:
-                tf = cnt.get(qt, 0)
-                if tf == 0:
+        # Try strict filter first; if an LLM-emitted string repo/prefix alias does not
+        # match the corpus schema (e.g. repo="formal-papers-2023" vs repo_id=103),
+        # fall back to the eval record's ProtocolContext (default_repo/default_prefix)
+        # and finally unfiltered active/as_of search so <mem_result> is never spuriously empty.
+        filter_attempts: List[Tuple[Optional[str], Optional[str]]] = [(repo, prefix)]
+        if default_repo is not None or default_prefix is not None:
+            if (default_repo, default_prefix) not in filter_attempts:
+                filter_attempts.append((default_repo, default_prefix))
+            if default_repo is not None and (default_repo, None) not in filter_attempts:
+                filter_attempts.append((default_repo, None))
+        if (None, None) not in filter_attempts:
+            filter_attempts.append((None, None))
+
+        for cur_repo, cur_prefix in filter_attempts:
+            scored: List[Tuple[float, int]] = []
+            for idx, rec in enumerate(self.records):
+                if not self._is_eligible(
+                    rec, repo=cur_repo, as_of_ts=as_of_ts, prefix=cur_prefix
+                ):
                     continue
-                idf = math.log(1.0 + (n_docs - self.df[qt] + 0.5) / (self.df[qt] + 0.5))
-                bm25 += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / self.avgdl))
+                cnt = self.doc_tokens[idx]
+                dl = sum(cnt.values())
+                bm25 = 0.0
+                for qt in q_toks:
+                    tf = cnt.get(qt, 0)
+                    if tf == 0:
+                        continue
+                    idf = math.log(
+                        1.0 + (n_docs - self.df[qt] + 0.5) / (self.df[qt] + 0.5)
+                    )
+                    bm25 += (
+                        idf
+                        * (tf * (k1 + 1.0))
+                        / (tf + k1 * (1.0 - b + b * dl / self.avgdl))
+                    )
 
-            if mode == "exact":
-                exact_bonus = 5.0 if query_text.lower() in str(rec.get("content", "")).lower() else 0.0
-                score = bm25 + exact_bonus
-            elif dense_scores is not None:
-                score = 0.5 * bm25 + 5.0 * float(dense_scores[idx])
-            else:
-                score = bm25
+                if mode == "exact":
+                    exact_bonus = (
+                        5.0
+                        if query_text.lower() in str(rec.get("content", "")).lower()
+                        else 0.0
+                    )
+                    d_term = 3.0 * float(dense_scores[idx]) if dense_scores is not None else 0.0
+                    score = bm25 + exact_bonus + d_term
+                elif dense_scores is not None:
+                    score = 0.5 * bm25 + 6.0 * float(dense_scores[idx])
+                else:
+                    score = bm25
 
-            if score > 0.0:
-                scored.append((score, idx))
+                if score > 0.0 or dense_scores is not None:
+                    scored.append((score, idx))
 
-        scored.sort(key=lambda pair: pair[0], reverse=True)
-        return [self.records[idx] for _, idx in scored[:top_k]]
+            if scored:
+                scored.sort(key=lambda pair: pair[0], reverse=True)
+                return [self.records[idx] for _, idx in scored[:top_k]]
+
+        return []
 
 
 def extract_expected_symbols(text: str) -> Set[str]:
@@ -443,12 +470,16 @@ def run_closed_loop_single(
     generate_fn: Callable[[str], str],
     max_hops: int = 3,
     top_k: int = 5,
-) -> Tuple[str, float]:
+    embed_query_fn: Optional[Callable[[str], np.ndarray]] = None,
+    default_repo: Optional[str] = None,
+    default_prefix: Optional[str] = None,
+) -> Tuple[str, float, List[str]]:
     """Execute one closed-loop generation with mid-stream <mem_query> interception."""
     t0 = time.perf_counter()
     transcript = prompt
     generated_trace = ""
     seen_queries = 0
+    retrieved_ids: List[str] = []
 
     for _hop in range(max_hops):
         chunk = generate_fn(transcript)
@@ -462,20 +493,84 @@ def run_closed_loop_single(
         if not latest.valid:
             injection = "\n<mem_result>\n(invalid query syntax)\n</mem_result>\n"
         else:
+            q_vec = embed_query_fn(latest.body) if embed_query_fn is not None else None
             hits = bank.search(
                 query_text=latest.body,
                 mode=latest.mode or "hybrid",
                 repo=latest.repo,
                 as_of=latest.as_of,
                 prefix=latest.prefix,
+                query_vec=q_vec,
                 top_k=top_k,
+                default_repo=default_repo,
+                default_prefix=default_prefix,
             )
+            for h in hits:
+                hid = str(h.get("id", ""))
+                if hid and hid not in retrieved_ids:
+                    retrieved_ids.append(hid)
             injection = "\n" + format_mem_result(hits) + "\n"
         transcript += injection
         generated_trace += injection
 
     latency_ms = (time.perf_counter() - t0) * 1000.0
-    return generated_trace, latency_ms
+    return generated_trace, latency_ms, retrieved_ids
+
+
+def build_retriever_embedder(retriever_dir: str, max_seq_len: int = 384) -> Callable[[str], np.ndarray]:
+    """Load Mindfall-P2c-768d (safetensors + tokenizer) for live closed-loop dense retrieval."""
+    import torch
+    from transformers import AutoModel, AutoTokenizer
+
+    rdir = Path(retriever_dir)
+    cfg_path = rdir / "mindfall_retriever_config.json"
+    base_name = "BAAI/bge-base-en-v1.5"
+    pooling = "cls"
+    if cfg_path.exists():
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        base_name = cfg.get("config", {}).get("model_name", base_name)
+        pooling = cfg.get("pooling", pooling)
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    tok = AutoTokenizer.from_pretrained(str(rdir), use_fast=True)
+    if (rdir / "config.json").exists():
+        enc = AutoModel.from_pretrained(str(rdir)).to(device).eval()
+    else:
+        from safetensors.torch import load_file
+
+        enc = AutoModel.from_pretrained(base_name)
+        sd = load_file(str(rdir / "model.safetensors"))
+        cleaned = {}
+        for k, v in sd.items():
+            for pfx in ("backbone.", "encoder.", "bert."):
+                if k.startswith(pfx):
+                    k = k[len(pfx) :]
+                    break
+            cleaned[k] = v
+        incompatible = enc.load_state_dict(cleaned, strict=False)
+        if len(incompatible.missing_keys) > 5:
+            raise RuntimeError(f"Retriever weight load mismatch: missing={incompatible.missing_keys[:5]}")
+        enc = enc.to(device).eval()
+
+    def embed_one(text: str) -> np.ndarray:
+        inputs = tok(
+            [text],
+            padding=True,
+            truncation=True,
+            max_length=max_seq_len,
+            return_tensors="pt",
+        ).to(device)
+        with torch.no_grad():
+            out = enc(**inputs)
+            if pooling == "mean":
+                mask = inputs["attention_mask"].unsqueeze(-1).float()
+                vec = (out.last_hidden_state.float() * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-6)
+            else:
+                vec = out.last_hidden_state[:, 0, :].float()
+            vec = torch.nn.functional.normalize(vec, p=2, dim=-1)
+        return vec[0].cpu().numpy().astype(np.float32)
+
+    return embed_one
 
 
 def format_markdown_report(summary: Dict[str, Any]) -> str:
@@ -595,6 +690,7 @@ def main() -> None:
     p.add_argument("--predictions", type=str, default=None, help="Predictions JSONL for offline mode")
     p.add_argument("--corpus", type=str, default=None, help="Flat corpus JSONL(.gz) for closed-loop mode")
     p.add_argument("--corpus-emb", type=str, default=None, help="Optional flat f32 corpus embeddings")
+    p.add_argument("--retriever-dir", type=str, default=None, help="Optional Mindfall-P2c-768d dir for live query encoding")
     p.add_argument("--embed-dim", type=int, default=384)
     p.add_argument(
         "--model",
@@ -641,6 +737,11 @@ def main() -> None:
             else None
         )
         bank = FlatFileMemoryBank(corpus_recs, embeddings=emb)
+        embed_query_fn = (
+            build_retriever_embedder(args.retriever_dir)
+            if args.retriever_dir
+            else None
+        )
         gen_fn, format_prompt = build_hf_generator(args.model, args.max_new_tokens, args.bf16)
 
         traces_path = out_dir / "closed_loop_traces.jsonl"
@@ -655,9 +756,23 @@ def main() -> None:
                         elif m.get("role") == "user":
                             q_text = str(m.get("content", ""))
                             break
+                elif gold.get("messages"):
+                    for m in gold["messages"]:
+                        if m.get("role") == "system":
+                            sys_prompt = str(m.get("content", ""))
+                            break
                 prompt = format_prompt(q_text, sys_prompt)
-                pred_text, lat_ms = run_closed_loop_single(
-                    prompt, bank, gen_fn, max_hops=args.max_hops, top_k=args.top_k
+                def_repo = str(gold["repo_id"]) if gold.get("repo_id") is not None else None
+                def_prefix = str(gold["symbol_prefix"]) if gold.get("symbol_prefix") else None
+                pred_text, lat_ms, ret_ids = run_closed_loop_single(
+                    prompt,
+                    bank,
+                    gen_fn,
+                    max_hops=args.max_hops,
+                    top_k=args.top_k,
+                    embed_query_fn=embed_query_fn,
+                    default_repo=def_repo,
+                    default_prefix=def_prefix,
                 )
                 latencies.append(lat_ms)
                 score = score_single_prediction(gold, pred_text)
@@ -667,6 +782,7 @@ def main() -> None:
                         {
                             "id": score["id"],
                             "prediction": pred_text,
+                            "retrieved_ids": ret_ids,
                             "latency_ms": round(lat_ms, 3),
                         }
                     )

@@ -1,0 +1,79 @@
+# Mindfall Verified Benchmarks
+
+All retrieval benchmarks below ran 100% in Rust against `mongreldb-core 0.70.2` (zero Python on MongrelDB) on the fixed `p1_v1` pilot manifest (`52,163` chunks: `49,653` active, `2,510` superseded; `538` paired queries across 6 commercial-clean domains: `mongreldb_git`, `laravel_php`, `tokio_rust`, `formal_papers_lean`, `swe_agent`, `longmemeval_s_dev`; uniform `candidate_k=50`, 1,000 paired bootstrap resamples).
+
+---
+
+## 1. P0 Correctness Suite (`tests/p0_correctness.rs`)
+
+**10/10 PASS** (plus 14 unit/integration tests across protocol, retrieval, runtime/`TriPiBackend`, `CutoffBm25Index`, `CandleBertEmbeddingProvider`, and `ingest_repo`/`sync_repo` — **24/24 total Rust tests PASS**):
+1. Filtered search excludes `superseded`/`expired` and other-tenant/other-repo rows.
+2. Exact condition filters and `BytesPrefix` consistency.
+3. `LearnedRange` matches exhaustive scan before and after flush/reopen.
+4. Nullable columns and non-null `i64::MAX` validity boundaries exact.
+5. Concurrent `memory_stats` increments preserve exact counts.
+6. Zero-re-embed proof on repeated touches and stat updates.
+7. Supersession consistency across rollback, flush, and reopen.
+8. Chronological replay strictly blocks future docs and future IDF.
+9. Sparse-only unembedded rows survive `Rerank::ExactVector`.
+10. RLS and principal authorization enforced in search and graph expansion.
+
+---
+
+## 2. Pilot P1 (Frozen 384d) → Stage P2c (`Mindfall-P2c-768d`) Retrieval Lift
+
+Comparing frozen `BAAI/bge-small-en-v1.5` (384d, MIT) against our fine-tuned `Mindfall-P2c-768d` (`BAAI/bge-base-en-v1.5` trained on `58,885` commercial-clean pairs in `p2_contrastive_v1`, 2 epochs, `bf16`):
+
+| Run | P1 nDCG@10 | P2c nDCG@10 | Delta | P2c Cand@50 | P2c Hit@5 | P2c Hit@10 | P2c Rec@10 | Stale@10 | P2c p50 / p95 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **R0** (Hermes v1.5.1) | 0.481 | 0.542 | +0.061 | 0.970 | 0.742 | 0.870 | 0.654 | **0.000** | 4.17 / 69.42 |
+| **R1** (Normalized Hybrid+Recency) | 0.482 | **0.544** | **+0.062** | **0.970** | **0.745** | **0.874** | **0.659** | **0.000** | 4.17 / 69.42 |
+| **R2** (Exact Dense Oracle) | 0.441 | **0.500** | **+0.059** | 0.903 | 0.675 | 0.747 | 0.551 | **0.000** | 2.65 / 3.86 |
+| **R3** (Dense HNSW) | 0.415 | **0.467** | **+0.052** | 0.853 | 0.634 | 0.706 | 0.515 | **0.000** | 1.95 / 64.80 |
+| **R4** (BinarySign HNSW) | 0.346 | 0.409 | +0.063 | 0.803 | 0.589 | 0.669 | 0.447 | **0.000** | 3.35 / 79.24 |
+| **R6** (Code-Aware Sparse BM25) | 0.493 | 0.493 | — | 0.933 | 0.678 | 0.786 | 0.570 | **0.000** | 2.00 / 58.72 |
+| **R7** (Dense + Sparse RRF) | 0.476 | **0.529** | **+0.053** | **0.970** | 0.738 | 0.825 | 0.615 | **0.000** | 4.17 / 69.42 |
+| **R7m** (+MinHash 3-way) | 0.476 | 0.529 | +0.053 | 0.970 | 0.738 | 0.825 | 0.615 | **0.000** | 4.17 / 69.42 |
+
+**Gate Decisions:**
+- **Stage P2c PASSED:** `Mindfall-P2c-768d` flips exact dense (`0.500`) above BM25 (`0.493`) and flips 2-way hybrid `R7` over BM25 `R6` from `-0.0170` to **`+0.0363 [+0.0157, +0.0572]` nDCG@10** and **`+0.0390 [+0.0056, +0.0688]` Hit@10**, while halving `R7` p95 latency (`138.94 -> 69.42 ms`).
+- **RaBitQ DEFERRED at 52K scale:** Dense HNSW fits in `3.24 GB` Peak RSS / `1.21 GB` disk (`935.5 chunks/s` ingest); standalone RaBitQ (`src/retrieval.rs`) stays ready for 1M+ scale.
+- **MinHash:** Write-time dedup only (`R7m - R7 = +0.0000`).
+- **Lineage Cap:** Optional / exact-dupe-only (unconditional cap regressed `nDCG@10` by `-0.18` to `-0.21`).
+
+---
+
+## 3. Approach 1 (`nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16`)
+
+### 3.1 v1 (1-epoch `r=16` PoC, `387` steps)
+- **Protocol Control (`n=120` domain-stratified each, `seed=42`):**
+  - `eval_dev_120`: `<mem_query>` syntax **`99.17%`** (`98.84%` micro), mode routing **`99.17% [97.50%, 100.00%]`**, temporal `as_of` routing **`100.00%`**, abstention **`100.00%`**.
+  - `eval_locked_120_chat` (6 unseen domains): `<mem_query>` syntax **`94.17% [89.17%, 97.50%]`**, mode routing **`70.00% [61.67%, 77.50%]`**, abstention **`98.33%`**.
+- **v1 Grounding Diagnosis (fixed in v2):** Locked Answer Token F1 (`0.0908`), Exact-Symbol Fidelity (`0.0605`), Citation Grounding (`0.0000`), and dev `<mem_supersede>` recall (`0.0000`) were bottlenecked by (1) `eval_approach1.py` not passing `Mindfall-P2c-768d` query vectors and dropping rows on string `repo="..."` aliases, (2) 1-epoch SFT without hard distractors or DPO alignment, and (3) `max_new_tokens=192` truncating multi-turn responses.
+
+### 3.2 Live ARM64 Hardware Verification (Orange Pi 6 Plus + Zhouyi V3 NPU + Mali-G720)
+Model: `mindfall-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf` (`5.30 GB`, `n_tensors=666`) packed into **`TNPU0004`** (`74.45 MiB`, `29` graphs, `2,476` steps):
+
+| Test | Mode | `pp` (tok/s) | `tg` (tok/s) | DFlash (`acc/draft`) | `toks/pass` | NPU Jobs / Fallbacks | Result |
+|---|---|---:|---:|---:|---:|---:|---|
+| **A (Protocol)** | `TNPU0004` + DFlash `k=3` | 16.87 | 2.89 | 38 / 165 | **1.6667** | 178 / **0** | **PASS** (live `<mem_query>`) |
+| **B (Vision)** | `TNPU0004` + `mmproj` + DFlash `k=3` | 22.00 | 1.31 | 6 / 27 | **1.5556** | 32 / **0** | **PASS** (accurate image caption) |
+| **C (Rust Embedder + Ingest)** | `mindfall_runtime --release` (`17 MB`) + `CandleBertEmbeddingProvider` (`Mindfall-P2c-768d`) | — | — | — | — | — | **PASS** (`377` chunks ingested, exact TriPi docs retrieved) |
+
+*Note: Tests A & B ran under default power governor clocks; `toks_per_pass = 1.6667` matches the base reference (`1.69`), proving language-only LoRA preserved both DFlash acceptance and official `mmproj` vision compatibility.*
+
+### 3.3 v2 (2-epoch `r=32` Grounded SFT + 120-step DPO + Live `Mindfall-P2c-768d` Eval)
+- *Training in progress on A100-SXM4-80GB (`14,776` grounded SFT rows with 2 distractors/row + 3× `<mem_supersede>` + `1,600` DPO pairs). Metrics will be added upon completion.*
+
+---
+
+## 4. Approach 2 (Mid-Layer Cross-Attention Fusion)
+
+### 4.1 v1 (200-step Research Prototype)
+- Frozen `7.94B` `Nemotron-3.5-Bolt-E4B` decoder + `42.6M` trainable params (`163 MB` `approach2_adapter.safetensors`) at tap layers `14, 28`, `Mindfall-P2c-768d` 768d bank, `top_k=8`.
+- Confirmed differentiable joint learning (`loss: 2.5270 -> 0.69–0.95`, `gates={14: 0.0109, 28: 0.0170}`, `query_heads_delta_norm=13.71`, `cross_attn_delta_norm=128.29`).
+- Head-to-head on `eval_locked_120_chat` (unquantized eager PyTorch): Exact-Symbol Fidelity `0.0723` (vs A1 v1 `0.0605`), Answer Token F1 `0.0725` (vs A1 v1 `0.0908`), single-pass latency `p50=5344 ms / p95=5380 ms` (vs A1 multi-hop `p95=10139 ms`).
+- **v1 Diagnosis (addressed in v2):** Without auxiliary contrastive supervision, `MidLayerQueryHead` collapsed to static bank IDs (`memory_recall=0.0000`), and training on Approach 1's XML transcripts caused inline `<mem_result>` hallucinations.
+
+### 4.2 v2 (Clean XML-Free Q&A + InfoNCE Query-Head Supervision + 63.5K Locked Bank)
+- *Queued immediately after Approach 1 v2 on the A100 (`9,234` XML-free Q&A pairs, `--aux-query-loss-weight 0.5`, `400` steps). Head-to-head metrics vs. Approach 1 v2 will be added upon completion.*

@@ -267,6 +267,7 @@ def build_approach2_torch_modules():
 
             self._current_attention_mask: Optional[torch.Tensor] = None
             self._last_retrieved_indices: Dict[int, torch.Tensor] = {}
+            self._last_query_vecs: Dict[int, torch.Tensor] = {}
             self._hooks: List[Any] = []
             for layer_idx in self.tap_layers:
                 handle = decoder_layers[layer_idx].register_forward_hook(
@@ -322,6 +323,7 @@ def build_approach2_torch_modules():
                     rest = None
 
                 q_vec = self.query_heads[key](hidden, self._current_attention_mask)
+                self._last_query_vecs[layer_idx] = q_vec
                 mem_vals, top_scores, top_idx = self.memory_bank.retrieve(
                     q_vec, top_k=self.top_k
                 )
@@ -352,6 +354,7 @@ def build_approach2_torch_modules():
         ):
             self._current_attention_mask = attention_mask
             self._last_retrieved_indices.clear()
+            self._last_query_vecs.clear()
             try:
                 return self.base_decoder(
                     input_ids=input_ids,
@@ -360,6 +363,49 @@ def build_approach2_torch_modules():
                 )
             finally:
                 self._current_attention_mask = None
+
+        def compute_aux_query_loss(
+            self,
+            gold_bank_indices: torch.Tensor,
+            temperature: float = 0.07,
+            num_random_negatives: int = 128,
+        ) -> Tuple[Optional[torch.Tensor], float]:
+            """Symmetric InfoNCE loss supervising MidLayerQueryHead against gold bank keys."""
+            if self.memory_bank is None or not self._last_query_vecs:
+                return None, 0.0
+            valid_mask = (gold_bank_indices >= 0) & (
+                gold_bank_indices < self.memory_bank.keys.size(0)
+            )
+            if not valid_mask.any():
+                return None, 0.0
+            valid_pos = torch.nonzero(valid_mask, as_tuple=False).squeeze(-1)
+            pos_idx = gold_bank_indices[valid_pos]
+            pos_keys = self.memory_bank.keys[pos_idx].float()  # [M, D]
+
+            n_bank = self.memory_bank.keys.size(0)
+            n_neg = min(num_random_negatives, n_bank)
+            neg_idx = torch.randint(
+                0, n_bank, (n_neg,), device=pos_keys.device
+            )
+            neg_keys = self.memory_bank.keys[neg_idx].float()  # [N_neg, D]
+            cand_keys = torch.cat([pos_keys, neg_keys], dim=0)  # [M + N_neg, D]
+            targets = torch.arange(pos_keys.size(0), device=pos_keys.device)
+
+            tap_losses = []
+            tap_accs = []
+            for layer_idx in self.tap_layers:
+                q_all = self._last_query_vecs.get(layer_idx)
+                if q_all is None:
+                    continue
+                q = q_all[valid_pos].float()  # [M, D]
+                logits = torch.matmul(q, cand_keys.transpose(0, 1)) / temperature
+                tap_losses.append(F.cross_entropy(logits, targets))
+                preds = logits.argmax(dim=-1)
+                tap_accs.append(float((preds == targets).float().mean().item()))
+
+            if not tap_losses:
+                return None, 0.0
+            return torch.stack(tap_losses).mean(), float(sum(tap_accs) / len(tap_accs))
 
     class TinySyntheticDecoderLayer(nn.Module):
         def __init__(self, d_model: int) -> None:
@@ -727,6 +773,8 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
 
     global_step = 0
     losses: List[float] = []
+    aux_losses: List[float] = []
+    aux_accs: List[float] = []
     t0 = time.time()
     model.train()
 
@@ -797,6 +845,23 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
             loss = out.loss
             if loss is None or not torch.isfinite(loss):
                 raise RuntimeError(f"Non-finite Approach 2 loss at step {global_step}")
+            aux_val = 0.0
+            aux_acc = 0.0
+            if args.aux_query_loss_weight > 0.0:
+                g_indices = torch.tensor(
+                    [
+                        int(r["gold_bank_idx"])
+                        if r.get("gold_bank_idx") is not None
+                        else -1
+                        for r in batch_recs
+                    ],
+                    dtype=torch.long,
+                    device=device,
+                )
+                aux_loss, aux_acc = model.compute_aux_query_loss(g_indices)
+                if aux_loss is not None and torch.isfinite(aux_loss):
+                    aux_val = float(aux_loss.item())
+                    loss = loss + args.aux_query_loss_weight * aux_loss
             (loss / args.grad_accum_steps).backward()
             accum += 1
             if accum >= args.grad_accum_steps:
@@ -806,12 +871,16 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
                 accum = 0
                 global_step += 1
                 losses.append(float(loss.item()))
+                aux_losses.append(aux_val)
+                aux_accs.append(aux_acc)
                 if global_step % args.log_steps == 0 or global_step == 1:
                     print(
                         json.dumps(
                             {
                                 "step": global_step,
                                 "loss": round(losses[-1], 6),
+                                "aux_loss": round(aux_val, 6),
+                                "top1_bank_acc": round(aux_acc, 4),
                                 "gates": {
                                     k: round(float(b.gate.item()), 6)
                                     for k, b in model.cross_attn_blocks.items()
@@ -859,6 +928,9 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
         "tap_layers": model.tap_layers,
         "steps": global_step,
         "final_loss": losses[-1] if losses else None,
+        "final_aux_loss": aux_losses[-1] if aux_losses else None,
+        "final_top1_bank_acc": aux_accs[-1] if aux_accs else None,
+        "aux_query_loss_weight": args.aux_query_loss_weight,
         "gates": {
             k: round(float(b.gate.item()), 6) for k, b in model.cross_attn_blocks.items()
         },
@@ -955,15 +1027,34 @@ def run_eval_generate(args: argparse.Namespace) -> Dict[str, Any]:
         for idx, rec in enumerate(eval_records):
             rec_id = rec.get("id", rec.get("query_id", idx))
             msgs: List[Dict[str, str]] = []
-            if rec.get("messages") and isinstance(rec["messages"], list):
-                for m in rec["messages"]:
-                    role = str(m.get("role", "user")).lower()
-                    if role == "assistant":
-                        break
-                    msgs.append({"role": role, "content": str(m.get("content", ""))})
-            if not msgs:
+            if getattr(args, "clean_qa", False):
                 q_text = str(rec.get("query_text") or rec.get("prompt") or "")
-                msgs.append({"role": "user", "content": q_text})
+                if not q_text and rec.get("messages"):
+                    for m in rec["messages"]:
+                        if str(m.get("role", "")).lower() == "user":
+                            q_text = str(m.get("content", ""))
+                            break
+                msgs = [
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are Mindfall, a coding and reasoning assistant backed by a neural memory bank. "
+                            "Answer the user's question accurately, concisely, and preserve exact code symbols, "
+                            "file paths, and facts."
+                        ),
+                    },
+                    {"role": "user", "content": q_text},
+                ]
+            else:
+                if rec.get("messages") and isinstance(rec["messages"], list):
+                    for m in rec["messages"]:
+                        role = str(m.get("role", "user")).lower()
+                        if role == "assistant":
+                            break
+                        msgs.append({"role": role, "content": str(m.get("content", ""))})
+                if not msgs:
+                    q_text = str(rec.get("query_text") or rec.get("prompt") or "")
+                    msgs.append({"role": "user", "content": q_text})
 
             if hasattr(tokenizer, "apply_chat_template") and getattr(
                 tokenizer, "chat_template", None
@@ -1054,6 +1145,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--eval-data", type=str, default=None, help="Eval JSONL for --eval-generate")
     p.add_argument("--corpus-jsonl", type=str, default=None, help="Corpus JSONL(.gz) for mapping bank indices to chunk IDs")
     p.add_argument("--max-new-tokens", type=int, default=256)
+    p.add_argument("--clean-qa", action="store_true", help="Use XML-free clean Q&A prompt during --eval-generate")
+    p.add_argument("--aux-query-loss-weight", type=float, default=0.5, help="InfoNCE contrastive loss weight on MidLayerQueryHead")
     p.add_argument("--out-preds", type=str, default=None, help="Output predictions JSONL for --eval-generate")
     p.add_argument("--gold-eval", type=str, default=None)
     p.add_argument("--approach1-preds", type=str, default=None)

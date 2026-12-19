@@ -1,4 +1,6 @@
+pub mod embedder;
 pub mod error;
+pub mod ingest;
 pub mod protocol;
 pub mod retrieval;
 pub mod runtime;
@@ -6,7 +8,9 @@ pub mod schema;
 pub mod store;
 pub mod tokenizer;
 
+pub use embedder::CandleBertEmbeddingProvider;
 pub use error::{MindfallError, Result};
+pub use ingest::{ingest_repo, sync_repo, IngestReport};
 pub use protocol::{
     MemoryControlOp, ProtocolContext, ProtocolExecutor, ProtocolOutcome, QueryMode,
 };

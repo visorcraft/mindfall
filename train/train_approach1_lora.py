@@ -657,7 +657,12 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                 attn_implementation="sdpa",
             )
         if cfg.grad_checkpointing and hasattr(base_model, "gradient_checkpointing_enable"):
-            base_model.gradient_checkpointing_enable()
+            try:
+                base_model.gradient_checkpointing_enable(
+                    gradient_checkpointing_kwargs={"use_reentrant": False}
+                )
+            except TypeError:
+                base_model.gradient_checkpointing_enable()
             base_model.config.use_cache = False
 
         # Freeze vision_tower, audio_tower, and multimodal projectors before LoRA wrapping
@@ -862,6 +867,119 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         if cfg.max_steps > 0 and global_step >= cfg.max_steps:
             break
 
+    # Optional post-SFT DPO grounding alignment (zero extra reference-model VRAM via disable_adapter)
+    dpo_metrics: Optional[Dict[str, Any]] = None
+    if getattr(args, "dpo_data", None) and not args.synthetic_smoke:
+        dpo_records = list(iter_jsonl(Path(args.dpo_data)))
+        if dpo_records:
+            print(
+                f"[dpo] Starting DPO alignment on {len(dpo_records)} pairs "
+                f"(beta={args.dpo_beta}, lr={args.dpo_lr}, max_steps={args.dpo_steps})",
+                flush=True,
+            )
+            dpo_opt = torch.optim.AdamW(
+                trainable_params, lr=args.dpo_lr, weight_decay=cfg.weight_decay
+            )
+            dpo_opt.zero_grad(set_to_none=True)
+            dpo_step = 0
+            dpo_losses: List[float] = []
+            dpo_margins: List[float] = []
+            rng_dpo = random.Random(cfg.seed + 999)
+            rng_dpo.shuffle(dpo_records)
+            dpo_accum = 0
+            dpo_ga = max(1, args.dpo_grad_accum)
+
+            def _seq_logp(m_obj: Any, text: str, prompt_end_char: int) -> torch.Tensor:
+                item, _ = tokenize_and_mask_example(
+                    text=text,
+                    prompt_end_char=prompt_end_char,
+                    tokenizer=tokenizer,
+                    max_seq_len=cfg.max_seq_len,
+                )
+                ids = torch.tensor([item["input_ids"]], dtype=torch.long, device=device)
+                mask = torch.tensor([item["attention_mask"]], dtype=torch.long, device=device)
+                lbl = torch.tensor([item["labels"]], dtype=torch.long, device=device)
+                if cfg.bf16 and device == "cuda":
+                    with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                        logits = m_obj(input_ids=ids, attention_mask=mask).logits
+                else:
+                    logits = m_obj(input_ids=ids, attention_mask=mask).logits
+                shift_logits = logits[:, :-1, :].float()
+                shift_labels = lbl[:, 1:]
+                valid = shift_labels != -100
+                safe_labels = shift_labels.clamp(min=0)
+                lp = F.log_softmax(shift_logits, dim=-1).gather(
+                    -1, safe_labels.unsqueeze(-1)
+                ).squeeze(-1)
+                denom = valid.float().sum().clamp(min=1.0)
+                return (lp * valid.float()).sum() / denom
+
+            model.train()
+            for rec in dpo_records:
+                if args.dpo_steps > 0 and dpo_step >= args.dpo_steps:
+                    break
+                sys_p = str(rec.get("system") or DEFAULT_SYSTEM_PROMPT)
+                user_p = str(rec.get("prompt") or "")
+                chosen_rec = {
+                    "messages": [
+                        {"role": "system", "content": sys_p},
+                        {"role": "user", "content": user_p},
+                        {"role": "assistant", "content": str(rec["chosen"])},
+                    ]
+                }
+                rejected_rec = {
+                    "messages": [
+                        {"role": "system", "content": sys_p},
+                        {"role": "user", "content": user_p},
+                        {"role": "assistant", "content": str(rec["rejected"])},
+                    ]
+                }
+                c_text, c_pe = render_sft_example(
+                    chosen_rec, tokenizer=tokenizer, enable_thinking=cfg.enable_thinking
+                )
+                r_text, r_pe = render_sft_example(
+                    rejected_rec, tokenizer=tokenizer, enable_thinking=cfg.enable_thinking
+                )
+                pi_c = _seq_logp(model, c_text, c_pe)
+                pi_r = _seq_logp(model, r_text, r_pe)
+                with torch.no_grad():
+                    with model.disable_adapter():
+                        ref_c = _seq_logp(model, c_text, c_pe)
+                        ref_r = _seq_logp(model, r_text, r_pe)
+                margin = (pi_c - ref_c) - (pi_r - ref_r)
+                dpo_loss = -F.logsigmoid(args.dpo_beta * margin)
+                if not torch.isfinite(dpo_loss):
+                    continue
+                (dpo_loss / dpo_ga).backward()
+                dpo_accum += 1
+                if dpo_accum >= dpo_ga:
+                    torch.nn.utils.clip_grad_norm_(trainable_params, cfg.grad_clip)
+                    dpo_opt.step()
+                    dpo_opt.zero_grad(set_to_none=True)
+                    dpo_accum = 0
+                    dpo_step += 1
+                    dpo_losses.append(float(dpo_loss.item()))
+                    dpo_margins.append(float(margin.item()))
+                    if dpo_step % 10 == 0 or dpo_step == 1:
+                        print(
+                            json.dumps(
+                                {
+                                    "event": "dpo_step",
+                                    "step": dpo_step,
+                                    "loss": round(dpo_losses[-1], 6),
+                                    "margin": round(dpo_margins[-1], 6),
+                                }
+                            ),
+                            flush=True,
+                        )
+            dpo_metrics = {
+                "steps": dpo_step,
+                "final_loss": dpo_losses[-1] if dpo_losses else None,
+                "mean_margin": round(sum(dpo_margins) / max(1, len(dpo_margins)), 6)
+                if dpo_margins
+                else None,
+            }
+
     adapter_dir = output_dir / "adapter_final"
     save_step_ckpt(adapter_dir, global_step, cfg.epochs)
 
@@ -890,6 +1008,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         "model_name": cfg.model_name,
         "steps": global_step,
         "final_loss": losses[-1] if losses else None,
+        "dpo_metrics": dpo_metrics,
         "masking_stats": asdict(agg_stats),
         "adapter_dir": str(adapter_dir),
         "merged_dir": str(merged_dir) if args.merge_lora else None,
@@ -947,6 +1066,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--resume", type=str, default=None, help="'latest' or checkpoint path")
     p.add_argument("--merge-lora", action="store_true", help="Merge LoRA weights after training")
     p.add_argument("--gguf-quant", type=str, default="Q4_K_M")
+    p.add_argument("--dpo-data", type=str, default=None, help="Optional DPO preference JSONL for post-SFT alignment")
+    p.add_argument("--dpo-steps", type=int, default=120)
+    p.add_argument("--dpo-beta", type=float, default=0.1)
+    p.add_argument("--dpo-lr", type=float, default=5e-6)
+    p.add_argument("--dpo-grad-accum", type=int, default=8)
     p.add_argument("--synthetic-smoke", action="store_true")
     return p
 
