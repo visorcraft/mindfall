@@ -9,9 +9,13 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
+use std::sync::Arc;
 use std::time::Instant;
 
 use mindfall::embedder::CandleBertEmbeddingProvider;
+use mindfall::protocol::{
+    EvidenceFormat, MemQueryOp, ProtocolContext, ProtocolExecutor, ProtocolOutcome, QueryMode,
+};
 use mindfall::reranker::{
     CandleCrossEncoderReranker, LexicalSymbolReranker, RerankCandidate, Reranker,
 };
@@ -19,7 +23,7 @@ use mindfall::schema::{mem_col, VALID_OPEN_END};
 use mindfall::store::{MemoryInput, MindfallSearch, MindfallStore};
 use mindfall::tokenizer::{encode_boosted_sparse_terms, term_id, tokenize_code};
 use mongreldb_core::query::VectorMetric;
-use mongreldb_core::{EmbeddingProvider, EmbeddingRequest, ExecutionControl, Value};
+use mongreldb_core::{EmbeddingProvider, EmbeddingRequest, ExecutionControl, RowId, Value};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
@@ -393,6 +397,10 @@ fn main() {
     let mut embedder_dir: Option<PathBuf> = None;
     let mut reranker_dir: Option<PathBuf> = None;
     let mut work_dir = PathBuf::from("/tmp/mindfall_bench_work");
+    let mut replay_protocol = false;
+    let mut bench_get_memories = false;
+    let mut parent_window = false;
+    let mut compact_tokens: Option<usize> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -421,6 +429,19 @@ fn main() {
                 i += 1;
                 work_dir = PathBuf::from(&args[i]);
             }
+            "--replay-protocol" => {
+                replay_protocol = true;
+            }
+            "--bench-get-memories" => {
+                bench_get_memories = true;
+            }
+            "--parent-window" => {
+                parent_window = true;
+            }
+            "--compact-tokens" => {
+                i += 1;
+                compact_tokens = Some(args[i].parse().expect("invalid --compact-tokens"));
+            }
             other => {
                 eprintln!("unknown arg: {other}");
                 process::exit(2);
@@ -445,7 +466,8 @@ fn main() {
         t_start.elapsed().as_secs_f64()
     );
 
-    let embedder = CandleBertEmbeddingProvider::from_dir(&embedder_dir).expect("load embedder");
+    let embedder =
+        Arc::new(CandleBertEmbeddingProvider::from_dir(&embedder_dir).expect("load embedder"));
     let dim = embedder.dimension() as usize;
     let embs = load_f32_matrix(&embs_f32_path, corpus.len(), dim);
 
@@ -498,23 +520,319 @@ fn main() {
     );
 
     let mut results = vec![m_v1, m_v2_lex];
+    let mut ce_rr_arc: Option<Arc<dyn Reranker>> = None;
     if let Some(rr_dir) = reranker_dir {
         eprintln!(
             "[bench] Loading CandleCrossEncoderReranker from {}...",
             rr_dir.display()
         );
-        let ce_rr = CandleCrossEncoderReranker::from_dir(&rr_dir).expect("load cross-encoder");
+        let ce_rr =
+            Arc::new(CandleCrossEncoderReranker::from_dir(&rr_dir).expect("load cross-encoder"));
         let m_v2_ce = eval_mode(
             "v0.2.0_symbol_boost_plus_minilm_cross_encoder",
             &store_v2,
             &queries,
             &query_vecs,
             true,
-            Some(&ce_rr),
+            Some(ce_rr.as_ref()),
             30,
         );
         results.push(m_v2_ce);
+        ce_rr_arc = Some(ce_rr);
+    }
+
+    if replay_protocol {
+        let ev_fmt = match compact_tokens {
+            Some(n) => EvidenceFormat::MatchCentered { max_tokens: n },
+            None => EvidenceFormat::Full,
+        };
+        let replay_default = eval_protocol_replay(
+            "protocol_replay_default_opt_in_off",
+            &store_v2,
+            Arc::clone(&embedder),
+            None,
+            &queries,
+            parent_window,
+            ev_fmt,
+        );
+        eprintln!(
+            "[bench] protocol_replay default: {}",
+            serde_json::to_string(&replay_default).unwrap()
+        );
+        if let Some(rr) = ce_rr_arc {
+            let replay_rr = eval_protocol_replay(
+                "protocol_replay_with_cross_encoder",
+                &store_v2,
+                Arc::clone(&embedder),
+                Some(rr),
+                &queries,
+                parent_window,
+                ev_fmt,
+            );
+            eprintln!(
+                "[bench] protocol_replay reranked: {}",
+                serde_json::to_string(&replay_rr).unwrap()
+            );
+        }
+    }
+
+    if bench_get_memories {
+        let gm = bench_fresh_reads(&store_v2, &corpus);
+        eprintln!(
+            "[bench] get_memories micro-bench: {}",
+            serde_json::to_string_pretty(&gm).unwrap()
+        );
     }
 
     println!("{}", serde_json::to_string_pretty(&results).unwrap());
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ProtocolReplayMetrics {
+    mode: String,
+    queries: usize,
+    recall_at_3: f64,
+    recall_at_5: f64,
+    hit_at_10: f64,
+    ndcg_at_10: f64,
+    mrr_at_10: f64,
+    stale_at_10: f64,
+    stage2_invocations: usize,
+    mean_embed_ms: f64,
+    mean_search_ms: f64,
+    mean_row_fetch_ms: f64,
+    mean_rerank_ms: f64,
+    mean_parent_window_ms: f64,
+    mean_stats_ms: f64,
+    mean_format_ms: f64,
+    total_p50_ms: f64,
+    total_p95_ms: f64,
+}
+
+fn eval_protocol_replay(
+    mode: &str,
+    store: &MindfallStore,
+    embedder: Arc<CandleBertEmbeddingProvider>,
+    reranker: Option<Arc<dyn Reranker>>,
+    queries: &[EvalQuery],
+    expand_parent_window: bool,
+    evidence_format: EvidenceFormat,
+) -> ProtocolReplayMetrics {
+    let mut r3_sum = 0.0;
+    let mut r5_sum = 0.0;
+    let mut hit10_sum = 0.0;
+    let mut ndcg10_sum = 0.0;
+    let mut mrr10_sum = 0.0;
+    let mut stale10_sum = 0.0;
+    let mut stage2_invocations = 0usize;
+    let mut embed_sum = 0.0;
+    let mut search_sum = 0.0;
+    let mut fetch_sum = 0.0;
+    let mut rerank_sum = 0.0;
+    let mut pw_sum = 0.0;
+    let mut stats_sum = 0.0;
+    let mut fmt_sum = 0.0;
+    let mut totals = Vec::with_capacity(queries.len());
+
+    let emb_dyn: Arc<dyn EmbeddingProvider> = embedder;
+    for q in queries {
+        let mut allowed = HashSet::new();
+        allowed.insert(1);
+        if let Some(r) = q.repo_id {
+            allowed.insert(r);
+        }
+        let ctx = ProtocolContext {
+            tenant_id: 1,
+            default_repo_id: q.repo_id.unwrap_or(1),
+            allowed_repos: Some(allowed),
+            now_ns: q.as_of_ts.unwrap_or(1_000_000),
+            default_limit: 10,
+            candidate_k: 50,
+            touch_stats_on_query: false,
+            expand_parent_window,
+            evidence_format,
+            ..Default::default()
+        };
+        let exec = ProtocolExecutor::new(store, Some(Arc::clone(&emb_dyn)), ctx)
+            .with_reranker(reranker.clone());
+        let op = MemQueryOp {
+            mode: if q.as_of_ts.is_some() {
+                QueryMode::AsOf
+            } else {
+                QueryMode::Hybrid
+            },
+            repo: q.repo_id.map(|r| r.to_string()),
+            as_of: q.as_of_ts,
+            prefix: None,
+            symbols: Vec::new(),
+            limit: Some(10),
+            query: q.query_text.clone(),
+        };
+        let t0 = Instant::now();
+        let (outcome, trace) = exec
+            .execute_query_with_prefetched_row_ids_traced(&op, &[])
+            .expect("replay execute_query");
+        totals.push(t0.elapsed().as_secs_f64() * 1000.0);
+        if trace.stage2_used {
+            stage2_invocations += 1;
+        }
+        embed_sum += trace.embed_ms;
+        search_sum += trace.search_ms;
+        fetch_sum += trace.row_fetch_ms;
+        rerank_sum += trace.rerank_ms;
+        pw_sum += trace.parent_window_ms;
+        stats_sum += trace.stats_ms;
+        let t_xml = Instant::now();
+        let _xml = outcome.to_xml();
+        fmt_sum += trace.format_ms + t_xml.elapsed().as_secs_f64() * 1000.0;
+
+        let ids: Vec<i64> = match outcome {
+            ProtocolOutcome::Query { hits, .. } => hits.into_iter().map(|h| h.id).collect(),
+            _ => Vec::new(),
+        };
+        let gold: HashSet<i64> = q.gold_ids.iter().copied().collect();
+        let stale: HashSet<i64> = q.stale_ids.iter().copied().collect();
+        if !gold.is_empty() {
+            let g_len = gold.len() as f64;
+            let h3 = ids.iter().take(3).filter(|id| gold.contains(id)).count() as f64;
+            let h5 = ids.iter().take(5).filter(|id| gold.contains(id)).count() as f64;
+            r3_sum += h3 / g_len;
+            r5_sum += h5 / g_len;
+            if ids.iter().take(10).any(|id| gold.contains(id)) {
+                hit10_sum += 1.0;
+            }
+            let mut dcg = 0.0;
+            let mut mrr = 0.0;
+            for (rank, id) in ids.iter().take(10).enumerate() {
+                if gold.contains(id) {
+                    dcg += 1.0 / ((rank as f64) + 2.0).log2();
+                    if mrr == 0.0 {
+                        mrr = 1.0 / ((rank as f64) + 1.0);
+                    }
+                }
+            }
+            let mut idcg = 0.0;
+            for rank in 0..gold.len().min(10) {
+                idcg += 1.0 / ((rank as f64) + 2.0).log2();
+            }
+            ndcg10_sum += if idcg > 0.0 { dcg / idcg } else { 0.0 };
+            mrr10_sum += mrr;
+        }
+        if ids.iter().take(10).any(|id| stale.contains(id)) {
+            stale10_sum += 1.0;
+        }
+    }
+
+    totals.sort_by(|a, b| a.total_cmp(b));
+    let n = queries.len().max(1) as f64;
+    let p50 = totals[(totals.len() / 2).min(totals.len().saturating_sub(1))];
+    let p95 = totals[((totals.len() * 95) / 100).min(totals.len().saturating_sub(1))];
+    ProtocolReplayMetrics {
+        mode: mode.to_string(),
+        queries: queries.len(),
+        recall_at_3: r3_sum / n,
+        recall_at_5: r5_sum / n,
+        hit_at_10: hit10_sum / n,
+        ndcg_at_10: ndcg10_sum / n,
+        mrr_at_10: mrr10_sum / n,
+        stale_at_10: stale10_sum / n,
+        stage2_invocations,
+        mean_embed_ms: embed_sum / n,
+        mean_search_ms: search_sum / n,
+        mean_row_fetch_ms: fetch_sum / n,
+        mean_rerank_ms: rerank_sum / n,
+        mean_parent_window_ms: pw_sum / n,
+        mean_stats_ms: stats_sum / n,
+        mean_format_ms: fmt_sum / n,
+        total_p50_ms: p50,
+        total_p95_ms: p95,
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FreshReadBenchRow {
+    pattern: String,
+    batch_size: usize,
+    get_memories_cold_ms: f64,
+    get_memories_warm_p50_ms: f64,
+    by_row_ids_cold_ms: f64,
+    by_row_ids_warm_p50_ms: f64,
+    bytes_materialized: usize,
+    missing_ids: usize,
+    parity_ok: bool,
+}
+
+fn bench_fresh_reads(store: &MindfallStore, corpus: &[CorpusRow]) -> Vec<FreshReadBenchRow> {
+    let mut id_to_rid: std::collections::HashMap<i64, RowId> = std::collections::HashMap::new();
+    if let Ok(rows) = store.db().rows_for(mindfall::schema::MEMORIES_TABLE, None) {
+        for r in rows {
+            if let Some(Value::Int64(id)) = r.columns.get(&mem_col::ID) {
+                id_to_rid.insert(*id, r.row_id);
+            }
+        }
+    }
+    let all_ids: Vec<i64> = corpus.iter().map(|c| c.id).collect();
+    let mut out = Vec::new();
+    for &k in &[1usize, 4, 10, 16, 30] {
+        for pattern in ["contiguous", "scattered"] {
+            let ids: Vec<i64> = if pattern == "contiguous" {
+                all_ids.iter().copied().take(k).collect()
+            } else {
+                let step = (all_ids.len() / k.max(1)).max(1);
+                (0..k)
+                    .filter_map(|idx| all_ids.get(idx * step).copied())
+                    .collect()
+            };
+            let rids: Vec<RowId> = ids
+                .iter()
+                .filter_map(|id| id_to_rid.get(id).copied())
+                .collect();
+
+            let t0 = Instant::now();
+            let cold_gm = store.get_memories(&ids).expect("cold get_memories");
+            let gm_cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let mut gm_warm = Vec::new();
+            for _ in 0..5 {
+                let t = Instant::now();
+                let _ = store.get_memories(&ids).expect("warm get_memories");
+                gm_warm.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            gm_warm.sort_by(|a, b| a.total_cmp(b));
+
+            let t1 = Instant::now();
+            let cold_rid = store
+                .get_memories_by_row_ids(&rids)
+                .expect("cold get_memories_by_row_ids");
+            let rid_cold_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+            let mut rid_warm = Vec::new();
+            for _ in 0..5 {
+                let t = Instant::now();
+                let _ = store
+                    .get_memories_by_row_ids(&rids)
+                    .expect("warm get_memories_by_row_ids");
+                rid_warm.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            rid_warm.sort_by(|a, b| a.total_cmp(b));
+
+            let bytes: usize = cold_rid
+                .values()
+                .map(|r| r.content.len() + r.symbol_path.len())
+                .sum();
+            let parity_ok = cold_gm == cold_rid;
+            out.push(FreshReadBenchRow {
+                pattern: pattern.to_string(),
+                batch_size: ids.len(),
+                get_memories_cold_ms: gm_cold_ms,
+                get_memories_warm_p50_ms: gm_warm[gm_warm.len() / 2],
+                by_row_ids_cold_ms: rid_cold_ms,
+                by_row_ids_warm_p50_ms: rid_warm[rid_warm.len() / 2],
+                bytes_materialized: bytes,
+                missing_ids: ids.len().saturating_sub(cold_rid.len()),
+                parity_ok,
+            });
+        }
+    }
+    out
 }

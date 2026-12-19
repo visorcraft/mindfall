@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::time::Instant;
 
 use mongreldb_core::query::VectorMetric;
-use mongreldb_core::{EmbeddingProvider, EmbeddingRequest, ExecutionControl, Value};
+use mongreldb_core::{EmbeddingProvider, EmbeddingRequest, ExecutionControl, RowId};
 
 use crate::error::{MindfallError, Result};
 use crate::reranker::{LexicalSymbolReranker, RerankCandidate, Reranker};
-use crate::schema::{mem_col, VALID_OPEN_END};
+use crate::schema::VALID_OPEN_END;
 use crate::store::{MemoryInput, MemoryRecord, MindfallSearch, MindfallStore};
 use crate::tokenizer::encode_boosted_sparse_terms;
 
@@ -91,6 +92,41 @@ pub struct SpanMatch {
     pub op: MemoryControlOp,
 }
 
+/// Evidence formatting mode for `<mem_result>` hit bodies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EvidenceFormat {
+    /// Inject complete hit bodies (default control).
+    #[default]
+    Full,
+    /// Inject a deterministic match-centered excerpt bounded to `max_tokens` tokens,
+    /// preserving complete UTF-8 boundaries, identifiers, and leading `file:` headers.
+    MatchCentered { max_tokens: usize },
+}
+
+/// Adjacent `#chunk(K-1)` / `#chunk(K+1)` neighbor span retaining its own true source ID
+/// so citations never attribute neighbor content to the center hit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeighborSpan {
+    pub id: i64,
+    pub symbol_path: String,
+    pub content: String,
+}
+
+/// Per-stage wall-clock timing and decision telemetry for `<mem_query>` execution.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct QueryTraceMetrics {
+    pub embed_ms: f64,
+    pub search_ms: f64,
+    pub row_fetch_ms: f64,
+    pub rerank_ms: f64,
+    pub parent_window_ms: f64,
+    pub stats_ms: f64,
+    pub format_ms: f64,
+    pub stage1_candidates: usize,
+    pub prefetch_merged: usize,
+    pub stage2_used: bool,
+}
+
 /// Single retrieved memory hit with deterministic citation metadata.
 #[derive(Debug, Clone)]
 pub struct CitedHit {
@@ -102,6 +138,8 @@ pub struct CitedHit {
     pub valid_to_ts: i64,
     pub score: f64,
     pub content: String,
+    /// Optional adjacent chunk context spans, each carrying its own true memory ID.
+    pub neighbors: Vec<NeighborSpan>,
 }
 
 /// Result of executing a `MemoryControlOp` against `MindfallStore`.
@@ -165,6 +203,18 @@ impl ProtocolOutcome {
                     );
                     let _ = writeln!(out, "{}", hit.content);
                     let _ = writeln!(out, "[/mem:{}]", hit.id);
+                    for nb in &hit.neighbors {
+                        let _ = writeln!(
+                            out,
+                            "[mem:{} kind=\"context\" symbol=\"{}\" repo=\"{}\" parent_of=\"{}\"]",
+                            nb.id,
+                            xml_escape_attr(&nb.symbol_path),
+                            hit.repo_id,
+                            hit.id
+                        );
+                        let _ = writeln!(out, "{}", nb.content);
+                        let _ = writeln!(out, "[/mem:{}]", nb.id);
+                    }
                 }
                 out.push_str("</mem_result>");
             }
@@ -700,8 +750,11 @@ pub struct ProtocolContext {
     pub default_limit: usize,
     pub candidate_k: usize,
     pub touch_stats_on_query: bool,
-    /// When `true`, expand retrieved `#chunkK` hits with adjacent sibling chunks (`#chunkK-1`/`#chunkK+1`).
+    /// When `true`, expand retrieved `#chunkK` hits with adjacent sibling chunks (`#chunkK-1`/`#chunkK+1`)
+    /// as separate source-attributed neighbor spans.
     pub expand_parent_window: bool,
+    /// Evidence body formatting mode (`Full` by default; `MatchCentered` for compact-evidence experiments).
+    pub evidence_format: EvidenceFormat,
     /// When `true`, check active memories before inserting `<mem_write>` to deduplicate exact repeats
     /// and attach a `collision_hint` when overwriting an active symbol with different content.
     pub dedup_on_write: bool,
@@ -722,6 +775,7 @@ impl Default for ProtocolContext {
             candidate_k: 64,
             touch_stats_on_query: true,
             expand_parent_window: false,
+            evidence_format: EvidenceFormat::Full,
             dedup_on_write: true,
             remaining_memory_ops: 0,
         }
@@ -830,20 +884,55 @@ impl<'a> ProtocolExecutor<'a> {
     }
 
     fn exec_query(&self, q: &MemQueryOp) -> Result<ProtocolOutcome> {
-        self.execute_query_with_prefetched_ids(q, &[])
+        self.execute_query_with_prefetched_row_ids(q, &[])
     }
 
-    /// Execute `<mem_query>` with optional speculatively prefetched record IDs
-    /// reloaded from current store state and validated against tenant/repo/state/as_of/prefix.
+    /// Execute `<mem_query>` with optional speculatively prefetched logical memory IDs.
+    ///
+    /// Stage 2 is strictly opt-in (`self.reranker.is_some() || !q.symbols.is_empty()`).
+    /// Ordinary queries ignore `prefetched_ids` so results are invariant to prefetch timing,
+    /// and `QueryMode::Exact` never merges prefetched candidates.
     pub fn execute_query_with_prefetched_ids(
         &self,
         q: &MemQueryOp,
         prefetched_ids: &[i64],
     ) -> Result<ProtocolOutcome> {
+        let (outcome, _) = self.execute_query_traced_inner(q, prefetched_ids, &[])?;
+        Ok(outcome)
+    }
+
+    /// Execute `<mem_query>` with optional speculatively prefetched storage `RowId`s
+    /// reloaded freshly via `get_memories_by_row_ids` when Stage 2 is active.
+    pub fn execute_query_with_prefetched_row_ids(
+        &self,
+        q: &MemQueryOp,
+        prefetched_row_ids: &[RowId],
+    ) -> Result<ProtocolOutcome> {
+        let (outcome, _) = self.execute_query_traced_inner(q, &[], prefetched_row_ids)?;
+        Ok(outcome)
+    }
+
+    /// Execute `<mem_query>` and return both the `ProtocolOutcome` and per-stage wall-clock
+    /// timing/decision metrics (`QueryTraceMetrics`).
+    pub fn execute_query_with_prefetched_row_ids_traced(
+        &self,
+        q: &MemQueryOp,
+        prefetched_row_ids: &[RowId],
+    ) -> Result<(ProtocolOutcome, QueryTraceMetrics)> {
+        self.execute_query_traced_inner(q, &[], prefetched_row_ids)
+    }
+
+    fn execute_query_traced_inner(
+        &self,
+        q: &MemQueryOp,
+        prefetched_ids: &[i64],
+        prefetched_row_ids: &[RowId],
+    ) -> Result<(ProtocolOutcome, QueryTraceMetrics)> {
+        let mut trace = QueryTraceMetrics::default();
         let repo_id = self.ctx.resolve_repo(q.repo.as_deref())?;
         let limit = q.limit.unwrap_or(self.ctx.default_limit);
-        let use_stage2 =
-            self.reranker.is_some() || !q.symbols.is_empty() || !prefetched_ids.is_empty();
+        let use_stage2 = self.reranker.is_some() || !q.symbols.is_empty();
+        trace.stage2_used = use_stage2;
         let stage1_limit = if use_stage2 {
             limit.saturating_mul(6).clamp(20, 40).max(limit)
         } else {
@@ -857,6 +946,7 @@ impl<'a> ProtocolExecutor<'a> {
         };
         let sparse_query = Self::sparse_terms_for(&sparse_text);
 
+        let t_embed = Instant::now();
         let (dense_query, content_contains, as_of_ts, rerank_exact) = match q.mode {
             QueryMode::Hybrid => {
                 let dense = self.embed_text(&q.query)?;
@@ -870,6 +960,7 @@ impl<'a> ProtocolExecutor<'a> {
                 (dense, None, q.as_of, rerank)
             }
         };
+        trace.embed_ms = t_embed.elapsed().as_secs_f64() * 1000.0;
 
         let search_req = MindfallSearch {
             tenant_id: self.ctx.tenant_id,
@@ -889,35 +980,10 @@ impl<'a> ProtocolExecutor<'a> {
             candidate_k: self.ctx.candidate_k.max(stage1_limit),
         };
 
-        let raw_hits = self.store.search(&search_req)?;
-        let hit_pairs: Vec<(i64, f64)> = raw_hits
-            .iter()
-            .filter_map(|h| {
-                let id = h.cells.iter().find_map(|(cid, val)| {
-                    if *cid == mem_col::ID {
-                        match val {
-                            Value::Int64(id) => Some(*id),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                })?;
-                Some((id, h.final_score))
-            })
-            .collect();
-
-        let mut all_ids: Vec<i64> = hit_pairs.iter().map(|(id, _)| *id).collect();
-        if !prefetched_ids.is_empty() && q.mode != QueryMode::Exact {
-            for &pid in prefetched_ids {
-                if !all_ids.contains(&pid) {
-                    all_ids.push(pid);
-                }
-            }
-        }
-        // Reload EVERY candidate (including prefetched IDs) from current store state
-        // so superseded/retired/unauthorized records can NEVER be resurrected.
-        let records = self.store.get_memories(&all_ids)?;
+        let t_search = Instant::now();
+        let primary_hits = self.store.search_with_records(&search_req)?;
+        trace.search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
+        trace.stage1_candidates = primary_hits.len();
 
         let is_eligible = |rec: &MemoryRecord| -> bool {
             if rec.tenant_id != self.ctx.tenant_id {
@@ -943,33 +1009,78 @@ impl<'a> ProtocolExecutor<'a> {
             true
         };
 
-        let mut seen_ids: HashSet<i64> = HashSet::new();
-        let mut pool: Vec<(MemoryRecord, f64)> = Vec::new();
-        for (id, score) in hit_pairs {
-            if let Some(rec) = records.get(&id) {
-                if is_eligible(rec) && seen_ids.insert(id) {
-                    pool.push((rec.clone(), score));
-                }
+        let mut seen_ids: HashSet<i64> = HashSet::with_capacity(primary_hits.len());
+        let mut primary_rids: Vec<(RowId, f64)> = Vec::with_capacity(primary_hits.len());
+        let mut seen_row_ids: HashSet<RowId> = HashSet::with_capacity(primary_hits.len());
+        let mut pool: Vec<(MemoryRecord, f64)> = Vec::with_capacity(primary_hits.len());
+        for (rec, row_id, score) in primary_hits {
+            seen_row_ids.insert(row_id);
+            primary_rids.push((row_id, score));
+            if is_eligible(&rec) && seen_ids.insert(rec.id) {
+                pool.push((rec, score));
             }
         }
 
-        // Merge authorized prefetched candidates validated against FRESH store records
-        if !prefetched_ids.is_empty() && q.mode != QueryMode::Exact {
-            for &pid in prefetched_ids {
-                if seen_ids.contains(&pid) {
-                    continue;
+        // Only merge speculatively prefetched candidates when Stage 2 is explicitly active
+        // and the query is not `mode="exact"`. When extra prefetched candidates are merged,
+        // revalidate the combined pool from fresh store state so concurrent supersessions
+        // cannot produce mixed-snapshot duplicates or stale rows.
+        let has_extra_prefetch = use_stage2
+            && q.mode != QueryMode::Exact
+            && (prefetched_row_ids
+                .iter()
+                .any(|rid| !seen_row_ids.contains(rid))
+                || prefetched_ids.iter().any(|id| !seen_ids.contains(id)));
+        if has_extra_prefetch {
+            let t_fetch = Instant::now();
+            let mut combined_rids: Vec<RowId> = primary_rids.iter().map(|(r, _)| *r).collect();
+            for &rid in prefetched_row_ids {
+                if !seen_row_ids.contains(&rid) {
+                    combined_rids.push(rid);
                 }
-                let Some(rec) = records.get(&pid) else {
-                    continue;
-                };
-                if !is_eligible(rec) {
-                    continue;
-                }
-                seen_ids.insert(rec.id);
-                pool.push((rec.clone(), 0.0));
             }
+            let fresh_by_rid = self.store.get_memories_by_row_ids(&combined_rids)?;
+            let extra_ids: Vec<i64> = prefetched_ids
+                .iter()
+                .copied()
+                .filter(|id| !fresh_by_rid.contains_key(id))
+                .collect();
+            let fresh_by_id = if !extra_ids.is_empty() {
+                self.store.get_memories(&extra_ids)?
+            } else {
+                std::collections::HashMap::new()
+            };
+
+            let mut primary_scores: std::collections::HashMap<i64, f64> =
+                std::collections::HashMap::with_capacity(pool.len());
+            for (rec, score) in &pool {
+                primary_scores.insert(rec.id, *score);
+            }
+            let prev_primary_ids: HashSet<i64> = primary_scores.keys().copied().collect();
+
+            pool.clear();
+            seen_ids.clear();
+            for (_, rec) in fresh_by_rid {
+                if is_eligible(&rec) && seen_ids.insert(rec.id) {
+                    let score = primary_scores.get(&rec.id).copied().unwrap_or(0.0);
+                    if !prev_primary_ids.contains(&rec.id) {
+                        trace.prefetch_merged += 1;
+                    }
+                    pool.push((rec, score));
+                }
+            }
+            for pid in extra_ids {
+                if let Some(rec) = fresh_by_id.get(&pid) {
+                    if is_eligible(rec) && seen_ids.insert(rec.id) {
+                        trace.prefetch_merged += 1;
+                        pool.push((rec.clone(), 0.0));
+                    }
+                }
+            }
+            trace.row_fetch_ms = t_fetch.elapsed().as_secs_f64() * 1000.0;
         }
 
+        let t_rerank = Instant::now();
         let mut cited: Vec<CitedHit> = if use_stage2 && !pool.is_empty() {
             let candidates: Vec<RerankCandidate> = pool
                 .iter()
@@ -995,6 +1106,9 @@ impl<'a> ProtocolExecutor<'a> {
                 .map(|(rec, score)| cited_from_record(&rec, score))
                 .collect()
         };
+        if use_stage2 {
+            trace.rerank_ms = t_rerank.elapsed().as_secs_f64() * 1000.0;
+        }
 
         // Deterministic ordering: descending score, ascending id; then trim to tight top-`limit`.
         cited.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
@@ -1025,71 +1139,147 @@ impl<'a> ProtocolExecutor<'a> {
         };
 
         if self.ctx.expand_parent_window {
+            let t_pw = Instant::now();
+            let mut emitted_ids: HashSet<i64> = cited.iter().map(|h| h.id).collect();
             for hit in &mut cited {
-                if let Some(expanded) = self.expand_chunk_window(hit, as_of_ts) {
-                    hit.content = expanded;
+                let neighbors =
+                    self.expand_chunk_window(hit, as_of_ts, q.prefix.as_deref(), &mut emitted_ids);
+                hit.neighbors = neighbors;
+            }
+            trace.parent_window_ms = t_pw.elapsed().as_secs_f64() * 1000.0;
+        }
+
+        if let EvidenceFormat::MatchCentered { max_tokens } = self.ctx.evidence_format {
+            let t_fmt = Instant::now();
+            for hit in &mut cited {
+                hit.content =
+                    format_match_centered_excerpt(&hit.content, &q.query, &q.symbols, max_tokens);
+                for nb in &mut hit.neighbors {
+                    nb.content = format_match_centered_excerpt(
+                        &nb.content,
+                        &q.query,
+                        &q.symbols,
+                        (max_tokens / 2).max(32),
+                    );
                 }
             }
+            trace.format_ms = t_fmt.elapsed().as_secs_f64() * 1000.0;
         }
 
         if self.ctx.touch_stats_on_query {
+            let t_stats = Instant::now();
             for hit in &cited {
                 self.store
                     .touch_memory_stats(hit.id, self.ctx.now_ns, None)?;
             }
+            trace.stats_ms = t_stats.elapsed().as_secs_f64() * 1000.0;
         }
 
-        Ok(ProtocolOutcome::Query {
-            mode: q.mode,
-            hits: cited,
-            low_confidence,
-        })
+        Ok((
+            ProtocolOutcome::Query {
+                mode: q.mode,
+                hits: cited,
+                low_confidence,
+            },
+            trace,
+        ))
     }
 
-    /// Expand a `#chunkK` hit by prepending `#chunk(K-1)` and/or appending `#chunk(K+1)`
-    /// via exact scoped symbol lookup respecting `as_of_ts` historical validity.
-    fn expand_chunk_window(&self, hit: &CitedHit, as_of_ts: Option<i64>) -> Option<String> {
-        let (file_prefix, idx_str) = hit.symbol_path.rsplit_once("#chunk")?;
-        let chunk_idx: usize = idx_str.parse().ok()?;
+    /// Expand a `#chunkK` hit by locating `#chunk(K-1)` and `#chunk(K+1)` via exact scoped
+    /// symbol lookup respecting `(tenant_id, repo_id, as_of_ts, prefix)`, deduplicating only
+    /// actual overlapping boundary lines, and returning each neighbor with its own true source ID.
+    fn expand_chunk_window(
+        &self,
+        hit: &CitedHit,
+        as_of_ts: Option<i64>,
+        prefix: Option<&str>,
+        emitted_ids: &mut HashSet<i64>,
+    ) -> Vec<NeighborSpan> {
+        let Some((file_prefix, idx_str)) = hit.symbol_path.rsplit_once("#chunk") else {
+            return Vec::new();
+        };
+        let Ok(chunk_idx) = idx_str.parse::<usize>() else {
+            return Vec::new();
+        };
+        let center_body: Vec<&str> = hit
+            .content
+            .lines()
+            .skip_while(|l| l.starts_with("file:"))
+            .collect();
 
-        let mut prev_body: Option<String> = None;
+        let mut neighbors = Vec::new();
+        let mut candidates: Vec<(usize, bool)> = Vec::new();
         if let Some(prev_idx) = chunk_idx.checked_sub(1) {
-            let prev_sym = format!("{file_prefix}#chunk{prev_idx}");
-            if let Ok(recs) =
-                self.store
-                    .find_by_symbol_path(self.ctx.tenant_id, hit.repo_id, &prev_sym, as_of_ts)
-            {
-                if let Some(rec) = recs.into_iter().last() {
-                    prev_body = Some(rec.content);
-                }
-            }
+            candidates.push((prev_idx, true));
         }
-
-        let mut next_body: Option<String> = None;
         if let Some(next_idx) = chunk_idx.checked_add(1) {
-            let next_sym = format!("{file_prefix}#chunk{next_idx}");
-            if let Ok(recs) =
-                self.store
-                    .find_by_symbol_path(self.ctx.tenant_id, hit.repo_id, &next_sym, as_of_ts)
-            {
-                if let Some(rec) = recs.into_iter().last() {
-                    next_body = Some(rec.content);
-                }
-            }
+            candidates.push((next_idx, false));
         }
 
-        if prev_body.is_none() && next_body.is_none() {
-            return None;
+        for (nb_idx, is_prev) in candidates {
+            let nb_sym = format!("{file_prefix}#chunk{nb_idx}");
+            if let Some(pfx) = prefix {
+                if !nb_sym.starts_with(pfx) {
+                    continue;
+                }
+            }
+            let Ok(recs) =
+                self.store
+                    .find_by_symbol_path(self.ctx.tenant_id, hit.repo_id, &nb_sym, as_of_ts)
+            else {
+                continue;
+            };
+            let Some(rec) = recs.into_iter().last() else {
+                continue;
+            };
+            if !emitted_ids.insert(rec.id) {
+                continue;
+            }
+            let nb_lines: Vec<&str> = rec.content.lines().collect();
+            let trimmed_lines: &[&str] = if is_prev {
+                // Trim matching trailing boundary overlap against leading center lines.
+                let max_ov = nb_lines.len().min(center_body.len());
+                let mut overlap = 0usize;
+                for k in (1..=max_ov).rev() {
+                    if nb_lines[nb_lines.len() - k..]
+                        .iter()
+                        .zip(&center_body[..k])
+                        .all(|(a, b)| a.trim() == b.trim())
+                    {
+                        overlap = k;
+                        break;
+                    }
+                }
+                &nb_lines[..nb_lines.len() - overlap]
+            } else {
+                // Trim matching leading boundary overlap (after optional `file:` header) against trailing center lines.
+                let body_start =
+                    usize::from(nb_lines.first().is_some_and(|l| l.starts_with("file:")));
+                let nb_body = &nb_lines[body_start..];
+                let max_ov = nb_body.len().min(center_body.len());
+                let mut overlap = 0usize;
+                for k in (1..=max_ov).rev() {
+                    if nb_body[..k]
+                        .iter()
+                        .zip(&center_body[center_body.len() - k..])
+                        .all(|(a, b)| a.trim() == b.trim())
+                    {
+                        overlap = k;
+                        break;
+                    }
+                }
+                &nb_lines[body_start + overlap..]
+            };
+            let body = trimmed_lines.join("\n").trim().to_string();
+            if !body.is_empty() {
+                neighbors.push(NeighborSpan {
+                    id: rec.id,
+                    symbol_path: rec.symbol_path,
+                    content: body,
+                });
+            }
         }
-        let mut parts = Vec::new();
-        if let Some(p) = prev_body {
-            parts.push(p);
-        }
-        parts.push(hit.content.clone());
-        if let Some(n) = next_body {
-            parts.push(n);
-        }
-        Some(parts.join("\n"))
+        neighbors
     }
 
     fn exec_write(&self, w: &MemWriteOp) -> Result<ProtocolOutcome> {
@@ -1212,5 +1402,146 @@ fn cited_from_record(rec: &MemoryRecord, score: f64) -> CitedHit {
         valid_to_ts: rec.valid_to_ts,
         score,
         content: rec.content.clone(),
+        neighbors: Vec::new(),
     }
+}
+
+/// Extract a deterministic match-centered excerpt bounded to `max_tokens` whitespace tokens,
+/// preserving complete UTF-8 boundaries, complete identifiers, and any leading `file:` header.
+/// Falls back to a deterministic leading excerpt when no query/symbol term matches.
+pub fn format_match_centered_excerpt(
+    content: &str,
+    query: &str,
+    symbols: &[String],
+    max_tokens: usize,
+) -> String {
+    if max_tokens == 0 || content.is_empty() {
+        return String::new();
+    }
+
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+
+    let mut header_line: Option<&str> = None;
+    let body_start_idx = if lines[0].starts_with("file:") {
+        header_line = Some(lines[0]);
+        1
+    } else {
+        0
+    };
+
+    let body_lines = &lines[body_start_idx..];
+    let header_tokens = header_line
+        .map(|h| h.split_whitespace().count())
+        .unwrap_or(0);
+    let body_budget = max_tokens.saturating_sub(header_tokens).max(1);
+
+    // Token counts per body line.
+    let line_tok_counts: Vec<usize> = body_lines
+        .iter()
+        .map(|l| l.split_whitespace().count().max(1))
+        .collect();
+    let total_body_toks: usize = line_tok_counts.iter().sum();
+    if total_body_toks <= body_budget {
+        return content.to_string();
+    }
+
+    // Collect lowercase query + explicit symbol terms for line scoring.
+    let (_, mut needles) = crate::reranker::extract_boundary_tokens(query);
+    for s in symbols {
+        needles.insert(s.to_ascii_lowercase());
+    }
+    needles.retain(|t| t.len() >= 2);
+
+    // Find best matching line (deterministic tie-break: earliest line).
+    let mut best_line_idx: Option<usize> = None;
+    let mut best_hits = 0usize;
+    for (idx, line) in body_lines.iter().enumerate() {
+        let (_, line_toks) = crate::reranker::extract_boundary_tokens(line);
+        let hits = needles.iter().filter(|n| line_toks.contains(*n)).count();
+        if hits > best_hits {
+            best_hits = hits;
+            best_line_idx = Some(idx);
+        }
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    if let Some(h) = header_line {
+        out_lines.push(h.to_string());
+    }
+
+    let (start_line, end_line) = if let Some(center) = best_line_idx {
+        let mut lo = center;
+        let mut hi = center;
+        let mut used = line_tok_counts[center];
+        while used < body_budget {
+            let can_left = lo > 0 && used + line_tok_counts[lo - 1] <= body_budget;
+            let can_right =
+                hi + 1 < body_lines.len() && used + line_tok_counts[hi + 1] <= body_budget;
+            if !can_left && !can_right {
+                break;
+            }
+            if can_left {
+                lo -= 1;
+                used += line_tok_counts[lo];
+            }
+            if can_right && used + line_tok_counts[hi + 1] <= body_budget {
+                hi += 1;
+                used += line_tok_counts[hi];
+            }
+        }
+        (lo, hi)
+    } else {
+        // Deterministic leading excerpt fallback when no term matches.
+        let mut hi = 0usize;
+        let mut used = 0usize;
+        for (idx, &cnt) in line_tok_counts.iter().enumerate() {
+            if idx > 0 && used + cnt > body_budget {
+                break;
+            }
+            used += cnt;
+            hi = idx;
+        }
+        (0, hi)
+    };
+
+    if start_line > 0 {
+        out_lines.push("...".to_string());
+    }
+    let mut remaining = body_budget;
+    for line in &body_lines[start_line..=end_line] {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.len() <= remaining {
+            out_lines.push((*line).to_string());
+            remaining = remaining.saturating_sub(words.len().max(1));
+        } else {
+            // Center oversized line around the first matched needle so target identifiers survive.
+            let take = remaining.max(1).min(words.len());
+            let match_idx = words.iter().position(|w| {
+                let (_, toks) = crate::reranker::extract_boundary_tokens(w);
+                needles.iter().any(|n| toks.contains(n))
+            });
+            let start_w = match match_idx {
+                Some(idx) => idx
+                    .saturating_sub(take / 2)
+                    .min(words.len().saturating_sub(take)),
+                None => 0,
+            };
+            let end_w = (start_w + take).min(words.len());
+            let prefix = if start_w > 0 { "... " } else { "" };
+            let suffix = if end_w < words.len() { " ..." } else { "" };
+            out_lines.push(format!(
+                "{prefix}{}{suffix}",
+                words[start_w..end_w].join(" ")
+            ));
+            break;
+        }
+    }
+    if end_line + 1 < body_lines.len() {
+        out_lines.push("...".to_string());
+    }
+
+    out_lines.join("\n")
 }

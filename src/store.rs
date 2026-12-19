@@ -102,6 +102,68 @@ impl MemoryRecord {
             superseded_by,
         })
     }
+
+    /// Construct a `MemoryRecord` from a projected cell slice (e.g. `SearchHit.cells`).
+    ///
+    /// Fails closed (returns `None`) if any authorization or temporal eligibility field
+    /// (`id`, `tenant_id`, `repo_id`, `state`, `valid_from_ts`, `valid_to_ts`) is missing
+    /// or masked so callers can never accept defaulted scope/validity values.
+    pub fn from_cells(cells: &[(u16, Value)]) -> Option<Self> {
+        let mut id = None;
+        let mut tenant_id = None;
+        let mut repo_id = None;
+        let mut state = None;
+        let mut memory_kind = String::new();
+        let mut origin_lineage_id = None;
+        let mut symbol_path = String::new();
+        let mut content = String::new();
+        let mut valid_from_ts = None;
+        let mut valid_to_ts = None;
+        let mut ingested_at = 0i64;
+        let mut superseded_by = None;
+
+        for (cid, val) in cells {
+            match (*cid, val) {
+                (mem_col::ID, Value::Int64(v)) => id = Some(*v),
+                (mem_col::TENANT_ID, Value::Int64(v)) => tenant_id = Some(*v),
+                (mem_col::REPO_ID, Value::Int64(v)) => repo_id = Some(*v),
+                (mem_col::STATE, Value::Bytes(b)) => {
+                    state = Some(String::from_utf8_lossy(b).into_owned());
+                }
+                (mem_col::MEMORY_KIND, Value::Bytes(b)) => {
+                    memory_kind = String::from_utf8_lossy(b).into_owned();
+                }
+                (mem_col::ORIGIN_LINEAGE_ID, Value::Int64(v)) => origin_lineage_id = Some(*v),
+                (mem_col::SYMBOL_PATH, Value::Bytes(b)) => {
+                    symbol_path = String::from_utf8_lossy(b).into_owned();
+                }
+                (mem_col::CONTENT, Value::Bytes(b)) => {
+                    content = String::from_utf8_lossy(b).into_owned();
+                }
+                (mem_col::VALID_FROM_TS, Value::Int64(v)) => valid_from_ts = Some(*v),
+                (mem_col::VALID_TO_TS, Value::Int64(v)) => valid_to_ts = Some(*v),
+                (mem_col::INGESTED_AT, Value::Int64(v)) => ingested_at = *v,
+                (mem_col::SUPERSEDED_BY, Value::Int64(v)) => superseded_by = Some(*v),
+                _ => {}
+            }
+        }
+
+        let id = id?;
+        Some(Self {
+            id,
+            tenant_id: tenant_id?,
+            repo_id: repo_id?,
+            state: state?,
+            memory_kind,
+            origin_lineage_id: origin_lineage_id.unwrap_or(id),
+            symbol_path,
+            content,
+            valid_from_ts: valid_from_ts?,
+            valid_to_ts: valid_to_ts?,
+            ingested_at,
+            superseded_by,
+        })
+    }
 }
 
 /// Input payload for inserting a memory into Mindfall.
@@ -399,6 +461,30 @@ impl MindfallStore {
         for row in &rows {
             if let Some(rec) = MemoryRecord::from_row(row) {
                 if wanted.contains(&rec.id) {
+                    out.insert(rec.id, rec);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetch a batch of memory rows by storage `RowId` visible to the current principal.
+    ///
+    /// Uses `Database::get_for_current_principal` (`O(log N)` point lookup per row) so
+    /// fresh authorized reads take microseconds without scanning `mem_col::ID`, while
+    /// enforcing RLS, column grants, and masks on a fresh snapshot.
+    pub fn get_memories_by_row_ids(&self, row_ids: &[RowId]) -> Result<HashMap<i64, MemoryRecord>> {
+        if row_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut seen: HashSet<RowId> = HashSet::with_capacity(row_ids.len());
+        let mut out = HashMap::with_capacity(row_ids.len());
+        for &row_id in row_ids {
+            if !seen.insert(row_id) {
+                continue;
+            }
+            if let Some(row) = self.db.get_for_current_principal(MEMORIES_TABLE, row_id)? {
+                if let Some(rec) = MemoryRecord::from_row(&row) {
                     out.insert(rec.id, rec);
                 }
             }
@@ -983,6 +1069,26 @@ impl MindfallStore {
             .search_for_current_principal(MEMORIES_TABLE, &search_req)?)
     }
 
+    /// Execute an authorized hybrid search against `memories`, projecting all
+    /// `MemoryRecord` fields (excluding heavy vector/sparse/shingle blobs) directly
+    /// on the same principal-scoped read snapshot with zero extra DB round-trips.
+    pub fn search_with_records(
+        &self,
+        req: &MindfallSearch,
+    ) -> Result<Vec<(MemoryRecord, RowId, f64)>> {
+        let search_req = build_search_request_with_content(req)?;
+        let hits = self
+            .db
+            .search_for_current_principal(MEMORIES_TABLE, &search_req)?;
+        let mut out = Vec::with_capacity(hits.len());
+        for hit in hits {
+            if let Some(rec) = MemoryRecord::from_cells(&hit.cells) {
+                out.push((rec, hit.row_id, hit.final_score));
+            }
+        }
+        Ok(out)
+    }
+
     pub fn flush_all(&self) -> Result<()> {
         self.db.table(MEMORIES_TABLE)?.lock().flush()?;
         self.db.table(MEMORY_STATS_TABLE)?.lock().flush()?;
@@ -1200,4 +1306,26 @@ pub fn build_search_request(req: &MindfallSearch) -> Result<SearchRequest> {
             mem_col::VALID_TO_TS,
         ]),
     })
+}
+
+/// Build a `SearchRequest` projecting all `MemoryRecord` columns (including `CONTENT`
+/// and metadata, omitting heavy `DENSE_VEC`, `SPARSE_TERMS`, and `SHINGLES`) so
+/// authorized callers avoid follow-up `get_memories` round-trips.
+pub fn build_search_request_with_content(req: &MindfallSearch) -> Result<SearchRequest> {
+    let mut search_req = build_search_request(req)?;
+    search_req.projection = Some(vec![
+        mem_col::ID,
+        mem_col::TENANT_ID,
+        mem_col::REPO_ID,
+        mem_col::STATE,
+        mem_col::MEMORY_KIND,
+        mem_col::ORIGIN_LINEAGE_ID,
+        mem_col::SYMBOL_PATH,
+        mem_col::CONTENT,
+        mem_col::VALID_FROM_TS,
+        mem_col::VALID_TO_TS,
+        mem_col::INGESTED_AT,
+        mem_col::SUPERSEDED_BY,
+    ]);
+    Ok(search_req)
 }

@@ -130,15 +130,18 @@ fn mem_query_symbols_attr_stage2_rerank_and_parent_window_expansion() {
             "<mem_query mode=\"hybrid\" symbols=\"retrieve_filtered_with_ctx,ExactVector\" limit=\"1\">rerank</mem_query>",
         )
         .unwrap();
+    let xml = out.to_xml();
     let ProtocolOutcome::Query { hits, .. } = out else {
         panic!("expected Query outcome");
     };
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].id, 2);
-    // Parent window expanded chunk1 with chunk0 + chunk2!
-    assert!(hits[0].content.contains("line 1: header setup"));
+    // Parent window attaches chunk0 + chunk2 as source-attributed neighbors!
     assert!(hits[0].content.contains("retrieve_filtered_with_ctx"));
-    assert!(hits[0].content.contains("line 3: footer post-processing"));
+    assert_eq!(hits[0].neighbors.len(), 2);
+    assert!(xml.contains("line 1: header setup"));
+    assert!(xml.contains("line 3: footer post-processing"));
+    assert!(xml.contains("parent_of=\"2\""));
 }
 
 #[test]
@@ -417,4 +420,288 @@ fn candle_cross_encoder_scores_real_minilm_checkpoint_when_present() {
         scores[1] > scores[0],
         "real MiniLM cross-encoder must rank relevant passage above distractor: scores={scores:?}"
     );
+}
+
+#[test]
+fn sprint1_opt_in_stage2_prefetch_invariance_and_exact_mode() {
+    use mindfall::protocol::{MemQueryOp, QueryMode};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingReranker {
+        calls: Arc<AtomicUsize>,
+    }
+    impl Reranker for CountingReranker {
+        fn name(&self) -> &str {
+            "counting-mock"
+        }
+        fn score(
+            &self,
+            _query: &str,
+            _symbols: &[String],
+            candidates: &[mindfall::reranker::RerankCandidate],
+        ) -> mindfall::error::Result<Vec<f64>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(candidates.iter().map(|c| c.base_score + 0.5).collect())
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let store = MindfallStore::create(tmp.path(), 32).unwrap();
+    let emb = Arc::new(HashEmbeddingProvider::new(32));
+    for (id, tenant, sym, body) in [
+        (1, 1, "src/alpha.rs", "alpha_token shared context primary"),
+        (2, 1, "src/beta.rs", "beta_token shared context secondary"),
+        (3, 1, "src/stale.rs", "stale_token prefetched superseded"),
+        (4, 2, "src/secret.rs", "cross_tenant_token secret tenant 2"),
+    ] {
+        store
+            .insert_memory(&MemoryInput {
+                id,
+                tenant_id: tenant,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "code".into(),
+                origin_lineage_id: id,
+                symbol_path: sym.into(),
+                content: body.into(),
+                dense_vec: Some(emb.embed_one(body)),
+                sparse_terms: encode_boosted_sparse_terms(body, 2.5),
+                valid_from_ts: 100,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 100,
+                superseded_by: None,
+            })
+            .unwrap();
+    }
+    // Retire id=3 so it is stale
+    store.retire_memory(3, 200).unwrap();
+
+    // Collect RowIds for ids 2, 3 (stale), and 4 (tenant 2)
+    let mut rids = Vec::new();
+    for row in store
+        .db()
+        .rows_for(mindfall::schema::MEMORIES_TABLE, None)
+        .unwrap()
+    {
+        if let Some(mongreldb_core::Value::Int64(id)) =
+            row.columns.get(&mindfall::schema::mem_col::ID)
+        {
+            if matches!(id, 2..=4) {
+                rids.push(row.row_id);
+            }
+        }
+    }
+
+    // 1. Ordinary query: absent vs ready prefetch produce IDENTICAL hits, stage2_used=false, prefetch_merged=0
+    let exec_plain = ProtocolExecutor::new(
+        &store,
+        Some(emb.clone() as Arc<dyn mongreldb_core::EmbeddingProvider>),
+        ProtocolContext::default(),
+    );
+    let q_ordinary = MemQueryOp {
+        mode: QueryMode::Hybrid,
+        repo: None,
+        as_of: None,
+        prefix: None,
+        symbols: Vec::new(),
+        limit: Some(5),
+        query: "alpha_token shared context".into(),
+    };
+    let (out_absent, tr_absent) = exec_plain
+        .execute_query_with_prefetched_row_ids_traced(&q_ordinary, &[])
+        .unwrap();
+    let (out_ready, tr_ready) = exec_plain
+        .execute_query_with_prefetched_row_ids_traced(&q_ordinary, &rids)
+        .unwrap();
+    assert!(!tr_absent.stage2_used);
+    assert!(!tr_ready.stage2_used);
+    assert_eq!(tr_ready.prefetch_merged, 0);
+    assert_eq!(out_absent.to_xml(), out_ready.to_xml());
+
+    // 2. Explicit symbols activate Stage 2, reject stale (3) & cross-tenant (4) prefetched RowIds
+    let q_sym = MemQueryOp {
+        mode: QueryMode::Hybrid,
+        repo: None,
+        as_of: None,
+        prefix: None,
+        symbols: vec!["beta_token".into()],
+        limit: Some(5),
+        query: "shared context".into(),
+    };
+    let (out_sym, tr_sym) = exec_plain
+        .execute_query_with_prefetched_row_ids_traced(&q_sym, &rids)
+        .unwrap();
+    assert!(tr_sym.stage2_used);
+    let sym_xml = out_sym.to_xml();
+    assert!(!sym_xml.contains("[mem:3 "), "stale prefetched row leaked");
+    assert!(
+        !sym_xml.contains("[mem:4 "),
+        "cross-tenant prefetched row leaked"
+    );
+
+    // 3. Configured Reranker invokes scorer once; Exact mode never merges prefetched RowIds
+    let calls = Arc::new(AtomicUsize::new(0));
+    let exec_rr = ProtocolExecutor::new(
+        &store,
+        Some(emb.clone() as Arc<dyn mongreldb_core::EmbeddingProvider>),
+        ProtocolContext::default(),
+    )
+    .with_reranker(Some(Arc::new(CountingReranker {
+        calls: Arc::clone(&calls),
+    })));
+    let (_out_rr, tr_rr) = exec_rr
+        .execute_query_with_prefetched_row_ids_traced(&q_ordinary, &rids)
+        .unwrap();
+    assert!(tr_rr.stage2_used);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let q_exact = MemQueryOp {
+        mode: QueryMode::Exact,
+        repo: None,
+        as_of: None,
+        prefix: None,
+        symbols: Vec::new(),
+        limit: Some(5),
+        query: "alpha_token".into(),
+    };
+    let (_out_ex, tr_ex) = exec_rr
+        .execute_query_with_prefetched_row_ids_traced(&q_exact, &rids)
+        .unwrap();
+    assert_eq!(
+        tr_ex.prefetch_merged, 0,
+        "exact mode must never merge prefetched candidates"
+    );
+}
+
+#[test]
+fn sprint1_fresh_read_parity_source_attributed_parent_window_and_compact_evidence() {
+    use mindfall::protocol::{format_match_centered_excerpt, EvidenceFormat};
+
+    let tmp = tempdir().unwrap();
+    let store = MindfallStore::create(tmp.path(), 32).unwrap();
+    let emb = Arc::new(HashEmbeddingProvider::new(32));
+
+    // Insert 3 adjacent chunks of the same file with an overlapping line, plus an out-of-window chunk
+    for (id, sym, body, vf, vt) in [
+        (
+            10,
+            "src/mod.rs#chunk0",
+            "file: src/mod.rs (lines 1-3)\nfn helper_before() {}\nshared_boundary_line();",
+            100,
+            VALID_OPEN_END,
+        ),
+        (
+            11,
+            "src/mod.rs#chunk1",
+            "file: src/mod.rs (lines 3-5)\nshared_boundary_line();\nfn target_exact_symbol_xyz() -> i64 { 42 }",
+            100,
+            VALID_OPEN_END,
+        ),
+        (
+            12,
+            "src/mod.rs#chunk2",
+            "file: src/mod.rs (lines 5-7)\nfn target_exact_symbol_xyz() -> i64 { 42 }\nfn helper_after() {}",
+            100,
+            VALID_OPEN_END,
+        ),
+    ] {
+        store
+            .insert_memory(&MemoryInput {
+                id,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "code".into(),
+                origin_lineage_id: id,
+                symbol_path: sym.into(),
+                content: body.into(),
+                dense_vec: Some(emb.embed_one(body)),
+                sparse_terms: encode_boosted_sparse_terms(body, 2.5),
+                valid_from_ts: vf,
+                valid_to_ts: vt,
+                ingested_at: vf,
+                superseded_by: None,
+            })
+            .unwrap();
+    }
+
+    // Fresh read parity: get_memories vs get_memories_by_row_ids + search_with_records
+    let rows = store
+        .db()
+        .rows_for(mindfall::schema::MEMORIES_TABLE, None)
+        .unwrap();
+    let rids: Vec<mongreldb_core::RowId> = rows.iter().map(|r| r.row_id).collect();
+    let by_id = store.get_memories(&[10, 11, 12, 999]).unwrap();
+    let by_rid = store.get_memories_by_row_ids(&rids).unwrap();
+    assert_eq!(by_id, by_rid);
+    assert_eq!(by_id.len(), 3);
+
+    // Source-attributed parent window: neighbors carry their own [mem:10] / [mem:12] IDs and dedup overlapping lines
+    let exec_pw = ProtocolExecutor::new(
+        &store,
+        Some(emb.clone() as Arc<dyn mongreldb_core::EmbeddingProvider>),
+        ProtocolContext {
+            expand_parent_window: true,
+            ..Default::default()
+        },
+    );
+    let pw_out = exec_pw
+        .execute_span("<mem_query mode=\"exact\" limit=\"1\">target_exact_symbol_xyz</mem_query>")
+        .unwrap();
+    let pw_xml = pw_out.to_xml();
+    assert!(pw_xml.contains("[mem:11 "), "center hit missing: {pw_xml}");
+    assert!(
+        pw_xml.contains(
+            "[mem:10 kind=\"context\" symbol=\"src/mod.rs#chunk0\" repo=\"1\" parent_of=\"11\"]"
+        ),
+        "prev neighbor must keep its own source ID: {pw_xml}"
+    );
+    assert!(
+        pw_xml.contains(
+            "[mem:12 kind=\"context\" symbol=\"src/mod.rs#chunk2\" repo=\"1\" parent_of=\"11\"]"
+        ),
+        "next neighbor must keep its own source ID: {pw_xml}"
+    );
+    // Overlapping shared_boundary_line should appear only once (in center chunk 11, deduplicated from chunk 10)
+    assert_eq!(pw_xml.matches("shared_boundary_line();").count(), 1);
+
+    // Match-centered compact evidence preserves file header, UTF-8, and target symbol
+    let long_doc = format!(
+        "file: src/big.rs (lines 1-100)\n{}\nfn target_exact_symbol_xyz() {{ /* café */ }}\n{}",
+        (0..40)
+            .map(|i| format!("let filler_before_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        (0..40)
+            .map(|i| format!("let filler_after_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let compact = format_match_centered_excerpt(
+        &long_doc,
+        "where is target_exact_symbol_xyz defined",
+        &["target_exact_symbol_xyz".into()],
+        40,
+    );
+    assert!(compact.starts_with("file: src/big.rs (lines 1-100)"));
+    assert!(compact.contains("target_exact_symbol_xyz"));
+    assert!(compact.len() < long_doc.len() / 2);
+
+    // Unmatched query falls back deterministically to leading excerpt
+    let fallback = format_match_centered_excerpt(&long_doc, "unrelated_zzz", &[], 30);
+    assert!(fallback.contains("filler_before_0"));
+
+    // Verify EvidenceFormat::MatchCentered wires cleanly through ProtocolContext
+    let exec_compact = ProtocolExecutor::new(
+        &store,
+        Some(emb as Arc<dyn mongreldb_core::EmbeddingProvider>),
+        ProtocolContext {
+            evidence_format: EvidenceFormat::MatchCentered { max_tokens: 120 },
+            ..Default::default()
+        },
+    );
+    let c_out = exec_compact
+        .execute_span("<mem_query mode=\"exact\" limit=\"1\">target_exact_symbol_xyz</mem_query>")
+        .unwrap();
+    assert!(c_out.to_xml().contains("target_exact_symbol_xyz"));
 }

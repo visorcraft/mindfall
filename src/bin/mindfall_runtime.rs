@@ -104,6 +104,7 @@ struct CliArgs {
     embedder_dir: Option<PathBuf>,
     reranker_dir: Option<PathBuf>,
     parent_window: bool,
+    compact_tokens: Option<usize>,
     consolidate: bool,
     allow_hash_embedder: bool,
     dim: Option<u32>,
@@ -144,6 +145,7 @@ fn parse_args() -> Result<CliArgs, String> {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from),
         parent_window: false,
+        compact_tokens: None,
         consolidate: false,
         allow_hash_embedder: false,
         dim: None,
@@ -204,6 +206,18 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--parent-window" => {
                 cli.parent_window = true;
+            }
+            "--compact-tokens" => {
+                let v = args
+                    .next()
+                    .ok_or("--compact-tokens requires a positive integer")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --compact-tokens '{v}'"))?;
+                if n == 0 {
+                    return Err("--compact-tokens must be > 0".into());
+                }
+                cli.compact_tokens = Some(n);
             }
             "--consolidate" => {
                 cli.consolidate = true;
@@ -796,12 +810,18 @@ fn main() {
         None
     };
 
+    let evidence_format = match cli.compact_tokens {
+        Some(max_tokens) => mindfall::protocol::EvidenceFormat::MatchCentered { max_tokens },
+        None => mindfall::protocol::EvidenceFormat::Full,
+    };
+
     if let Some(ref span) = cli.exec_span {
         let ctx = ProtocolContext {
             tenant_id: cli.tenant_id,
             default_repo_id: cli.repo_id,
             now_ns: cli.now_ns,
             expand_parent_window: cli.parent_window,
+            evidence_format,
             ..Default::default()
         };
         let exec =
@@ -823,7 +843,9 @@ fn main() {
         default_repo_id: cli.repo_id,
         now_ns: cli.now_ns,
         use_wall_clock: cli.use_wall_clock,
+        speculative_prefetch: cli.reranker_dir.is_some(),
         expand_parent_window: cli.parent_window,
+        evidence_format,
         ..Default::default()
     };
 

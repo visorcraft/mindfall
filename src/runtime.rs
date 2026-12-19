@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mongreldb_core::query::VectorMetric;
 use mongreldb_core::{
     EmbeddingError, EmbeddingNormalization, EmbeddingProvider, EmbeddingRequest, EmbeddingResponse,
-    ExecutionControl, Value,
+    ExecutionControl,
 };
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -22,7 +22,6 @@ use crate::protocol::{
     ProtocolContext, ProtocolExecutor, ProtocolOutcome, QueryMode,
 };
 use crate::reranker::Reranker;
-use crate::schema::mem_col;
 use crate::store::{MindfallSearch, MindfallStore};
 use crate::tokenizer::{encode_boosted_sparse_terms, tokenize_code};
 
@@ -973,12 +972,17 @@ pub struct RuntimeConfig {
     /// `<mem_result op="error" .../>` and injected into the KV cache so the LLM
     /// can recover; when `false`, errors abort the turn.
     pub inject_errors_into_kv: bool,
-    /// When `true`, launch a background read-only MongrelDB hybrid lookup on the
-    /// user prompt while LLM prefill/first decode runs, fusing those candidates
-    /// into the Stage-2 reranker when `<mem_query>` lands.
+    /// When `true` (opt-in, e.g. when a Stage-2 reranker is configured), launch a
+    /// background read-only MongrelDB hybrid lookup on the user prompt while LLM
+    /// prefill/first decode runs, fusing those `RowId`s into the Stage-2 reranker
+    /// when `<mem_query>` lands. Disabled by default so ordinary queries skip
+    /// unused speculation.
     pub speculative_prefetch: bool,
-    /// When `true`, expand `#chunkK` hits with adjacent `#chunk(K-1)`/`#chunk(K+1)` siblings.
+    /// When `true`, expand `#chunkK` hits with adjacent `#chunk(K-1)`/`#chunk(K+1)` siblings
+    /// as separate source-attributed neighbor spans.
     pub expand_parent_window: bool,
+    /// Evidence body formatting mode (`Full` by default; `MatchCentered` for compact-evidence experiments).
+    pub evidence_format: crate::protocol::EvidenceFormat,
     /// When `true`, deduplicate exact `<mem_write>` repeats and emit collision hints.
     pub dedup_on_write: bool,
 }
@@ -997,8 +1001,9 @@ impl Default for RuntimeConfig {
             default_query_limit: 5,
             candidate_k: 64,
             inject_errors_into_kv: true,
-            speculative_prefetch: true,
+            speculative_prefetch: false,
             expand_parent_window: false,
+            evidence_format: crate::protocol::EvidenceFormat::Full,
             dedup_on_write: true,
         }
     }
@@ -1118,7 +1123,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         }
         let prefetch_cancel = Arc::new(AtomicBool::new(false));
         let _cancel_guard = PrefetchCancelGuard(Some(Arc::clone(&prefetch_cancel)));
-        let mut prefetch_rx: Option<mpsc::Receiver<Vec<i64>>> =
+        let mut prefetch_rx: Option<mpsc::Receiver<Vec<mongreldb_core::RowId>>> =
             if self.config.speculative_prefetch && !prompt.trim().is_empty() {
                 let (tx, rx) = mpsc::channel();
                 let store_bg = Arc::clone(&self.store);
@@ -1171,22 +1176,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                         if cancel_bg.load(Ordering::Acquire) {
                             return;
                         }
-                        let ids: Vec<i64> = hits
-                            .iter()
-                            .filter_map(|h| {
-                                h.cells.iter().find_map(|(cid, val)| {
-                                    if *cid == mem_col::ID {
-                                        match val {
-                                            Value::Int64(id) => Some(*id),
-                                            _ => None,
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                })
-                            })
-                            .collect();
-                        let _ = tx.send(ids);
+                        let row_ids: Vec<mongreldb_core::RowId> =
+                            hits.iter().map(|h| h.row_id).collect();
+                        let _ = tx.send(row_ids);
                     })
                     .is_ok()
                 {
@@ -1247,6 +1239,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             candidate_k: self.config.candidate_k,
                             touch_stats_on_query: true,
                             expand_parent_window: self.config.expand_parent_window,
+                            evidence_format: self.config.evidence_format,
                             dedup_on_write: self.config.dedup_on_write,
                             remaining_memory_ops,
                         },
@@ -1255,9 +1248,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
 
                     let exec_res = match &span.op {
                         MemoryControlOp::Query(q) if q.mode != QueryMode::Exact => {
-                            let prefetched_ids = match prefetch_rx.take() {
+                            let prefetched_rids = match prefetch_rx.take() {
                                 Some(rx) => match rx.recv_timeout(Duration::from_millis(50)) {
-                                    Ok(ids) => ids,
+                                    Ok(rids) => rids,
                                     Err(_) => {
                                         prefetch_cancel.store(true, Ordering::Release);
                                         Vec::new()
@@ -1265,7 +1258,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                 },
                                 None => Vec::new(),
                             };
-                            executor.execute_query_with_prefetched_ids(q, &prefetched_ids)
+                            executor.execute_query_with_prefetched_row_ids(q, &prefetched_rids)
                         }
                         _ => executor.execute(&span.op),
                     };
