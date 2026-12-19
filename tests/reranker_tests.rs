@@ -178,44 +178,69 @@ fn write_time_dedup_and_collision_hint_work_fail_closed() {
     let xml3 = o3.to_xml();
     assert!(xml3.contains("status=\"ok\""), "xml3={xml3}");
     assert!(
-        xml3.contains("collision_hint=\"existing_id=1"),
-        "expected collision_hint in {xml3}"
+        xml3.contains(
+            "collision_hint=\"existing_id=1; consider &lt;mem_supersede id=&quot;1&quot;&gt;\""
+        ),
+        "expected properly XML-escaped collision_hint in {xml3}"
     );
 }
 
 #[test]
-fn speculative_prefetch_fuses_candidates_into_first_mem_query() {
+fn speculative_prefetch_fuses_candidates_and_never_resurrects_superseded_memories() {
     let dir = tempdir().unwrap();
     let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
     let emb = Arc::new(HashEmbeddingProvider::new(32));
 
-    let body = "The canonical DFlash block length for Nemotron-3.5-Bolt-E4B is --drafter-k 3.";
-    store
-        .insert_memory(&MemoryInput {
-            id: 1,
-            tenant_id: 1,
-            repo_id: 1,
-            state: "active".into(),
-            memory_kind: "note".into(),
-            origin_lineage_id: 1,
-            symbol_path: "docs/tripi.md#chunk0".into(),
-            content: body.into(),
-            dense_vec: Some(emb.embed_one(body)),
-            sparse_terms: encode_boosted_sparse_terms(body, 2.5),
-            valid_from_ts: 100,
-            valid_to_ts: VALID_OPEN_END,
-            ingested_at: 100,
-            superseded_by: None,
-        })
-        .unwrap();
+    let target = "The canonical DFlash block length for Nemotron-3.5-Bolt-E4B is --drafter-k 3.";
+    let distractor = "speculative decoding general overview without model parameters";
+    for (id, sym, body) in [
+        (1, "docs/tripi.md#chunk0", target),
+        (2, "docs/overview.md#chunk0", distractor),
+    ] {
+        store
+            .insert_memory(&MemoryInput {
+                id,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "note".into(),
+                origin_lineage_id: id,
+                symbol_path: sym.into(),
+                content: body.into(),
+                dense_vec: Some(emb.embed_one(body)),
+                sparse_terms: encode_boosted_sparse_terms(body, 2.5),
+                valid_from_ts: 100,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 100,
+                superseded_by: None,
+            })
+            .unwrap();
+    }
 
-    // Model issues a broad query while prompt carries the specific symbol ("DFlash --drafter-k 3")
-    let script =
-        "<mem_query mode=\"hybrid\" limit=\"1\">speculative decoding</mem_query> Done [mem:1].";
-    let backend = ScriptedLlamaBackend::from_script(script);
-    let mut rt = MindfallRuntime::new(
+    // 1. With prefetch disabled and a broad foreground query, distractor id=2 wins limit=1
+    let script_q =
+        "<mem_query mode=\"hybrid\" limit=\"1\">speculative decoding overview</mem_query> Done.";
+    let mut rt_no_pf = MindfallRuntime::new(
         Arc::clone(&store),
-        backend,
+        ScriptedLlamaBackend::from_script(script_q),
+        Some(emb.clone() as Arc<dyn mongreldb_core::EmbeddingProvider>),
+        RuntimeConfig {
+            speculative_prefetch: false,
+            ..Default::default()
+        },
+    )
+    .with_reranker(Some(Arc::new(LexicalSymbolReranker::default())));
+    let out_no_pf = rt_no_pf
+        .run_turn("What is the DFlash --drafter-k 3 setting for Nemotron-3.5-Bolt-E4B?")
+        .unwrap();
+    assert!(out_no_pf.events[0].injected_xml.contains("[mem:2 "));
+
+    // 2. Regression: supersede id=1 BEFORE querying in the same turn with prefetch enabled;
+    //    superseded id=1 MUST NOT be resurrected!
+    let script_sup = "<mem_supersede id=\"1\">Updated DFlash block length is --drafter-k 4.</mem_supersede><mem_query mode=\"hybrid\" limit=\"5\">DFlash drafter</mem_query> Done.";
+    let mut rt_sup = MindfallRuntime::new(
+        Arc::clone(&store),
+        ScriptedLlamaBackend::from_script(script_sup),
         Some(emb),
         RuntimeConfig {
             speculative_prefetch: true,
@@ -223,11 +248,173 @@ fn speculative_prefetch_fuses_candidates_into_first_mem_query() {
         },
     )
     .with_reranker(Some(Arc::new(LexicalSymbolReranker::default())));
-
-    let out = rt
-        .run_turn("What is the DFlash --drafter-k 3 setting for Nemotron-3.5-Bolt-E4B?")
+    let out_sup = rt_sup
+        .run_turn("DFlash --drafter-k 3 Nemotron-3.5-Bolt-E4B")
         .unwrap();
-    assert_eq!(out.events.len(), 1);
-    assert!(out.events[0].injected_xml.contains("[mem:1 "));
-    assert!(out.events[0].injected_xml.contains("--drafter-k 3"));
+    assert_eq!(out_sup.events.len(), 2);
+    let q_xml = &out_sup.events[1].injected_xml;
+    assert!(
+        !q_xml.contains("[mem:1 "),
+        "superseded id=1 must NEVER be resurrected by speculative prefetch: {q_xml}"
+    );
+    assert!(
+        q_xml.contains("--drafter-k 4"),
+        "expected updated record in {q_xml}"
+    );
+}
+
+#[test]
+fn lexical_reranker_enforces_exact_symbol_boundaries_and_trailing_punct() {
+    use mindfall::reranker::RerankCandidate;
+    use mindfall::tokenizer::extract_exact_symbols;
+
+    let syms = extract_exact_symbols("Check ExactVector. and foo_bar: and --port.");
+    assert!(syms.contains(&"ExactVector".to_string()), "syms={syms:?}");
+    assert!(syms.contains(&"foo_bar".to_string()), "syms={syms:?}");
+    assert!(syms.contains(&"--port".to_string()), "syms={syms:?}");
+
+    let rr = LexicalSymbolReranker::default();
+    let cands = vec![
+        RerankCandidate {
+            id: 1,
+            symbol_path: "src/a.rs".into(),
+            content: "FooBarBackup uses --portfolio on port 1404".into(),
+            base_score: 0.9,
+        },
+        RerankCandidate {
+            id: 2,
+            symbol_path: "src/b.rs".into(),
+            content: "FooBar uses --port 404".into(),
+            base_score: 0.5,
+        },
+    ];
+    let scores = rr
+        .score(
+            "FooBar --port 404",
+            &["FooBar".into(), "--port".into(), "404".into()],
+            &cands,
+        )
+        .unwrap();
+    assert!(
+        scores[1] > scores[0] + 0.25,
+        "exact boundary match must beat substring match: scores={scores:?}"
+    );
+}
+
+#[test]
+fn two_hop_low_confidence_hint_and_idle_consolidation_preserve_provenance() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let emb = Arc::new(HashEmbeddingProvider::new(32));
+
+    // Write 2 near-duplicate episodic notes + 1 distinct note
+    for (id, sym, body) in [
+        (
+            1,
+            "ops/cache",
+            "TriPi NPU cache requires tripi-pack with TNPU0004 format",
+        ),
+        (
+            2,
+            "ops/cache",
+            "TriPi NPU cache requires tripi-pack with TNPU0004 format and --npu-cache flag",
+        ),
+        (
+            3,
+            "ops/auth",
+            "Argon2id password hashing is enforced for daemon principals",
+        ),
+    ] {
+        store
+            .insert_memory(&MemoryInput {
+                id,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "note".into(),
+                origin_lineage_id: id,
+                symbol_path: sym.into(),
+                content: body.into(),
+                dense_vec: Some(emb.embed_one(body)),
+                sparse_terms: encode_boosted_sparse_terms(body, 2.5),
+                valid_from_ts: 100 + id,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 100 + id,
+                superseded_by: None,
+            })
+            .unwrap();
+    }
+
+    // 2-hop low_confidence hint emitted when explicit symbol is absent and remaining_memory_ops >= 1
+    let exec = ProtocolExecutor::new(
+        &store,
+        Some(emb.clone() as Arc<dyn mongreldb_core::EmbeddingProvider>),
+        ProtocolContext {
+            remaining_memory_ops: 2,
+            ..Default::default()
+        },
+    );
+    let q_out = exec
+        .execute_span(
+            "<mem_query mode=\"hybrid\" symbols=\"NonExistentSymbol99\">cache</mem_query>",
+        )
+        .unwrap();
+    let q_xml = q_out.to_xml();
+    assert!(
+        q_xml.contains("low_confidence=\"true\""),
+        "expected 2-hop low_confidence hint in {q_xml}"
+    );
+
+    // Idle consolidation clusters episodes 1 & 2 into one canonical summary, leaving episode 3 active
+    let rep1 = store.consolidate_episodes(1, 1, 0.55, 2, 500).unwrap();
+    assert_eq!(rep1.clusters_consolidated, 1);
+    assert_eq!(rep1.episodes_superseded, 2);
+    assert_eq!(rep1.canonical_ids.len(), 1);
+    let canonical = store.get_memory(rep1.canonical_ids[0]).unwrap().unwrap();
+    assert_eq!(canonical.memory_kind, "summary");
+    assert!(canonical.content.starts_with("[consolidated_from:1,2]"));
+    assert_eq!(store.get_memory(1).unwrap().unwrap().state, "superseded");
+    assert_eq!(store.get_memory(2).unwrap().unwrap().state, "superseded");
+    assert_eq!(store.get_memory(3).unwrap().unwrap().state, "active");
+
+    // Re-running consolidation is idempotent
+    let rep2 = store.consolidate_episodes(1, 1, 0.55, 2, 600).unwrap();
+    assert_eq!(rep2.clusters_consolidated, 0);
+}
+
+#[test]
+fn candle_cross_encoder_scores_real_minilm_checkpoint_when_present() {
+    use mindfall::reranker::{CandleCrossEncoderReranker, RerankCandidate};
+    let dir = std::path::Path::new("/tmp/mindfall_reranker/ms-marco-MiniLM-L-6-v2");
+    if !dir.join("model.safetensors").is_file() {
+        return;
+    }
+    let rr = CandleCrossEncoderReranker::from_dir(dir).expect("load real ms-marco-MiniLM-L-6-v2");
+    let cands = vec![
+        RerankCandidate {
+            id: 1,
+            symbol_path: "docs/unrelated.md".into(),
+            content: "Banana bread baking recipe with cinnamon and walnuts at 350F.".into(),
+            base_score: 0.9,
+        },
+        RerankCandidate {
+            id: 2,
+            symbol_path: "docs/tripi.md".into(),
+            content:
+                "Enable DFlash speculative decoding on Nemotron-3.5-Bolt-E4B with --drafter-k 3."
+                    .into(),
+            base_score: 0.4,
+        },
+    ];
+    let scores = rr
+        .score(
+            "What flag enables DFlash speculative decoding?",
+            &["--drafter-k".into()],
+            &cands,
+        )
+        .unwrap();
+    assert!(
+        scores[1] > scores[0],
+        "real MiniLM cross-encoder must rank relevant passage above distractor: scores={scores:?}"
+    );
 }

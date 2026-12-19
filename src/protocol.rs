@@ -110,6 +110,7 @@ pub enum ProtocolOutcome {
     Query {
         mode: QueryMode,
         hits: Vec<CitedHit>,
+        low_confidence: bool,
     },
     Write {
         id: i64,
@@ -131,13 +132,26 @@ impl ProtocolOutcome {
     pub fn to_xml(&self) -> String {
         let mut out = String::new();
         match self {
-            Self::Query { mode, hits } => {
-                let _ = writeln!(
-                    out,
-                    "<mem_result op=\"query\" mode=\"{}\" count=\"{}\">",
-                    mode.as_str(),
-                    hits.len()
-                );
+            Self::Query {
+                mode,
+                hits,
+                low_confidence,
+            } => {
+                if *low_confidence {
+                    let _ = writeln!(
+                        out,
+                        "<mem_result op=\"query\" mode=\"{}\" count=\"{}\" low_confidence=\"true\" hint=\"refine query with exact symbols\">",
+                        mode.as_str(),
+                        hits.len()
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "<mem_result op=\"query\" mode=\"{}\" count=\"{}\">",
+                        mode.as_str(),
+                        hits.len()
+                    );
+                }
                 for hit in hits {
                     let _ = writeln!(
                         out,
@@ -170,10 +184,10 @@ impl ProtocolOutcome {
                     xml_escape_attr(symbol)
                 );
                 if let Some(existing_id) = collision_hint {
-                    let _ = write!(
-                        out,
-                        " collision_hint=\"existing_id={existing_id}; consider <mem_supersede id=&quot;{existing_id}&quot;>\""
+                    let hint = format!(
+                        "existing_id={existing_id}; consider <mem_supersede id=\"{existing_id}\">"
                     );
+                    let _ = write!(out, " collision_hint=\"{}\"", xml_escape_attr(&hint));
                 }
                 out.push_str("/>");
             }
@@ -691,6 +705,9 @@ pub struct ProtocolContext {
     /// When `true`, check active memories before inserting `<mem_write>` to deduplicate exact repeats
     /// and attach a `collision_hint` when overwriting an active symbol with different content.
     pub dedup_on_write: bool,
+    /// Number of remaining memory ops allowed in the current turn after this op.
+    /// Used to decide whether to emit a 2-hop `low_confidence="true"` refinement hint.
+    pub remaining_memory_ops: usize,
 }
 
 impl Default for ProtocolContext {
@@ -706,6 +723,7 @@ impl Default for ProtocolContext {
             touch_stats_on_query: true,
             expand_parent_window: false,
             dedup_on_write: true,
+            remaining_memory_ops: 0,
         }
     }
 }
@@ -812,21 +830,22 @@ impl<'a> ProtocolExecutor<'a> {
     }
 
     fn exec_query(&self, q: &MemQueryOp) -> Result<ProtocolOutcome> {
-        self.execute_query_with_prefetched(q, &[])
+        self.execute_query_with_prefetched_ids(q, &[])
     }
 
-    /// Execute `<mem_query>` with optional speculatively prefetched records merged
-    /// into the Stage-2 reranking pool (strictly enforcing tenant/repo/bi-temporal eligibility).
-    pub fn execute_query_with_prefetched(
+    /// Execute `<mem_query>` with optional speculatively prefetched record IDs
+    /// reloaded from current store state and validated against tenant/repo/state/as_of/prefix.
+    pub fn execute_query_with_prefetched_ids(
         &self,
         q: &MemQueryOp,
-        prefetched: &[MemoryRecord],
+        prefetched_ids: &[i64],
     ) -> Result<ProtocolOutcome> {
         let repo_id = self.ctx.resolve_repo(q.repo.as_deref())?;
         let limit = q.limit.unwrap_or(self.ctx.default_limit);
-        let use_stage2 = self.reranker.is_some() || !q.symbols.is_empty() || !prefetched.is_empty();
+        let use_stage2 =
+            self.reranker.is_some() || !q.symbols.is_empty() || !prefetched_ids.is_empty();
         let stage1_limit = if use_stage2 {
-            (limit * 6).clamp(20, 40)
+            limit.saturating_mul(6).clamp(20, 40).max(limit)
         } else {
             limit
         };
@@ -888,44 +907,63 @@ impl<'a> ProtocolExecutor<'a> {
             })
             .collect();
 
-        let ids: Vec<i64> = hit_pairs.iter().map(|(id, _)| *id).collect();
-        let records = self.store.get_memories(&ids)?;
+        let mut all_ids: Vec<i64> = hit_pairs.iter().map(|(id, _)| *id).collect();
+        if !prefetched_ids.is_empty() && q.mode != QueryMode::Exact {
+            for &pid in prefetched_ids {
+                if !all_ids.contains(&pid) {
+                    all_ids.push(pid);
+                }
+            }
+        }
+        // Reload EVERY candidate (including prefetched IDs) from current store state
+        // so superseded/retired/unauthorized records can NEVER be resurrected.
+        let records = self.store.get_memories(&all_ids)?;
+
+        let is_eligible = |rec: &MemoryRecord| -> bool {
+            if rec.tenant_id != self.ctx.tenant_id {
+                return false;
+            }
+            if let Some(rid) = repo_id {
+                if rec.repo_id != rid {
+                    return false;
+                }
+            }
+            if let Some(ts) = as_of_ts {
+                if rec.valid_from_ts > ts || rec.valid_to_ts < ts {
+                    return false;
+                }
+            } else if rec.state != "active" {
+                return false;
+            }
+            if let Some(ref pfx) = q.prefix {
+                if !rec.symbol_path.starts_with(pfx.as_str()) {
+                    return false;
+                }
+            }
+            true
+        };
 
         let mut seen_ids: HashSet<i64> = HashSet::new();
         let mut pool: Vec<(MemoryRecord, f64)> = Vec::new();
         for (id, score) in hit_pairs {
             if let Some(rec) = records.get(&id) {
-                if seen_ids.insert(id) {
+                if is_eligible(rec) && seen_ids.insert(id) {
                     pool.push((rec.clone(), score));
                 }
             }
         }
 
-        // Merge authorized prefetched candidates (never violating tenant/repo/state/as_of/prefix)
-        if !prefetched.is_empty() && q.mode != QueryMode::Exact {
-            for rec in prefetched {
-                if seen_ids.contains(&rec.id) {
+        // Merge authorized prefetched candidates validated against FRESH store records
+        if !prefetched_ids.is_empty() && q.mode != QueryMode::Exact {
+            for &pid in prefetched_ids {
+                if seen_ids.contains(&pid) {
                     continue;
                 }
-                if rec.tenant_id != self.ctx.tenant_id {
+                let Some(rec) = records.get(&pid) else {
                     continue;
-                }
-                if let Some(rid) = repo_id {
-                    if rec.repo_id != rid {
-                        continue;
-                    }
-                }
-                if let Some(ts) = as_of_ts {
-                    if rec.valid_from_ts > ts || rec.valid_to_ts < ts {
-                        continue;
-                    }
-                } else if rec.state != "active" {
+                };
+                if !is_eligible(rec) {
                     continue;
-                }
-                if let Some(ref pfx) = q.prefix {
-                    if !rec.symbol_path.starts_with(pfx.as_str()) {
-                        continue;
-                    }
                 }
                 seen_ids.insert(rec.id);
                 pool.push((rec.clone(), 0.0));
@@ -962,9 +1000,33 @@ impl<'a> ProtocolExecutor<'a> {
         cited.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
         cited.truncate(limit);
 
+        // Compute 2-hop refinement signal when remaining_memory_ops >= 1 and either
+        // no hits were returned, top-1 score is very low, or requested exact symbols are absent.
+        let low_confidence = if self.ctx.remaining_memory_ops >= 1 {
+            if cited.is_empty() {
+                true
+            } else {
+                let top_score = cited[0].score;
+                let missing_explicit_symbols = !q.symbols.is_empty()
+                    && !q.symbols.iter().any(|sym| {
+                        let sym_l = sym.to_ascii_lowercase();
+                        cited.iter().any(|h| {
+                            let (_, lower_toks) = crate::reranker::extract_boundary_tokens(
+                                &format!("{} {}", h.symbol_path, h.content),
+                            );
+                            lower_toks.contains(&sym_l)
+                        })
+                    });
+                let low_stage2_score = use_stage2 && top_score <= 0.25 + 1e-9;
+                missing_explicit_symbols || low_stage2_score
+            }
+        } else {
+            false
+        };
+
         if self.ctx.expand_parent_window {
             for hit in &mut cited {
-                if let Some(expanded) = self.expand_chunk_window(hit) {
+                if let Some(expanded) = self.expand_chunk_window(hit, as_of_ts) {
                     hit.content = expanded;
                 }
             }
@@ -980,70 +1042,42 @@ impl<'a> ProtocolExecutor<'a> {
         Ok(ProtocolOutcome::Query {
             mode: q.mode,
             hits: cited,
+            low_confidence,
         })
     }
 
     /// Expand a `#chunkK` hit by prepending `#chunk(K-1)` and/or appending `#chunk(K+1)`
-    /// from the same tenant/repo/file when available in `MindfallStore`.
-    fn expand_chunk_window(&self, hit: &CitedHit) -> Option<String> {
+    /// via exact scoped symbol lookup respecting `as_of_ts` historical validity.
+    fn expand_chunk_window(&self, hit: &CitedHit, as_of_ts: Option<i64>) -> Option<String> {
         let (file_prefix, idx_str) = hit.symbol_path.rsplit_once("#chunk")?;
         let chunk_idx: usize = idx_str.parse().ok()?;
-        let mut neighbors = Vec::new();
-        if chunk_idx > 0 {
-            neighbors.push(format!("{file_prefix}#chunk{}", chunk_idx - 1));
-        }
-        neighbors.push(format!("{file_prefix}#chunk{}", chunk_idx + 1));
 
-        let req = MindfallSearch {
-            tenant_id: self.ctx.tenant_id,
-            repo_id: Some(hit.repo_id),
-            as_of_ts: None,
-            symbol_prefix: Some(format!("{file_prefix}#chunk")),
-            use_fm_for_symbol_prefix: false,
-            content_contains: None,
-            dense_query: None,
-            sparse_query: Some(Self::sparse_terms_for(file_prefix)),
-            minhash_members: None,
-            rerank_exact_vector: false,
-            rerank_metric: VectorMetric::Cosine,
-            rerank_weight: 0.0,
-            fusion_constant: 60,
-            limit: 16,
-            candidate_k: 32,
-        };
-        let raw = self.store.search(&req).ok()?;
-        let ids: Vec<i64> = raw
-            .iter()
-            .filter_map(|h| {
-                h.cells.iter().find_map(|(cid, v)| {
-                    if *cid == mem_col::ID {
-                        match v {
-                            Value::Int64(id) => Some(*id),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                })
-            })
-            .collect();
-        let recs = self.store.get_memories(&ids).ok()?;
         let mut prev_body: Option<String> = None;
-        let mut next_body: Option<String> = None;
-        let prev_sym = chunk_idx
-            .checked_sub(1)
-            .map(|p| format!("{file_prefix}#chunk{p}"));
-        let next_sym = format!("{file_prefix}#chunk{}", chunk_idx + 1);
-        for rec in recs.values() {
-            if rec.state != "active" {
-                continue;
-            }
-            if prev_sym.as_deref() == Some(rec.symbol_path.as_str()) {
-                prev_body = Some(rec.content.clone());
-            } else if rec.symbol_path == next_sym {
-                next_body = Some(rec.content.clone());
+        if let Some(prev_idx) = chunk_idx.checked_sub(1) {
+            let prev_sym = format!("{file_prefix}#chunk{prev_idx}");
+            if let Ok(recs) =
+                self.store
+                    .find_by_symbol_path(self.ctx.tenant_id, hit.repo_id, &prev_sym, as_of_ts)
+            {
+                if let Some(rec) = recs.into_iter().last() {
+                    prev_body = Some(rec.content);
+                }
             }
         }
+
+        let mut next_body: Option<String> = None;
+        if let Some(next_idx) = chunk_idx.checked_add(1) {
+            let next_sym = format!("{file_prefix}#chunk{next_idx}");
+            if let Ok(recs) =
+                self.store
+                    .find_by_symbol_path(self.ctx.tenant_id, hit.repo_id, &next_sym, as_of_ts)
+            {
+                if let Some(rec) = recs.into_iter().last() {
+                    next_body = Some(rec.content);
+                }
+            }
+        }
+
         if prev_body.is_none() && next_body.is_none() {
             return None;
         }
@@ -1066,77 +1100,6 @@ impl<'a> ProtocolExecutor<'a> {
         let dense_vec = self.embed_text(&w.content)?;
         let sparse_terms = Self::sparse_terms_for(&format!("{} {}", w.symbol, w.content));
 
-        // Write-time dedup & collision check against active memories in the same tenant/repo
-        let mut collision_hint: Option<i64> = None;
-        if self.ctx.dedup_on_write {
-            let probe = MindfallSearch {
-                tenant_id: self.ctx.tenant_id,
-                repo_id: Some(repo_id),
-                as_of_ts: None,
-                symbol_prefix: if w.symbol.is_empty() {
-                    None
-                } else {
-                    Some(w.symbol.clone())
-                },
-                use_fm_for_symbol_prefix: false,
-                content_contains: None,
-                dense_query: dense_vec.clone(),
-                sparse_query: Some(sparse_terms.clone()),
-                minhash_members: None,
-                rerank_exact_vector: dense_vec.is_some(),
-                rerank_metric: VectorMetric::Cosine,
-                rerank_weight: 1.0,
-                fusion_constant: 60,
-                limit: 3,
-                candidate_k: 16,
-            };
-            if let Ok(hits) = self.store.search(&probe) {
-                let ids: Vec<i64> = hits
-                    .iter()
-                    .filter_map(|h| {
-                        h.cells.iter().find_map(|(cid, val)| {
-                            if *cid == mem_col::ID {
-                                match val {
-                                    Value::Int64(id) => Some(*id),
-                                    _ => None,
-                                }
-                            } else {
-                                None
-                            }
-                        })
-                    })
-                    .collect();
-                if let Ok(recs) = self.store.get_memories(&ids) {
-                    for id in ids {
-                        if let Some(existing) = recs.get(&id) {
-                            if existing.state != "active" {
-                                continue;
-                            }
-                            if existing.memory_kind == w.kind
-                                && existing.symbol_path == w.symbol
-                                && existing.content == w.content
-                            {
-                                return Ok(ProtocolOutcome::Write {
-                                    id: existing.id,
-                                    kind: existing.memory_kind.clone(),
-                                    symbol: existing.symbol_path.clone(),
-                                    dedup_of: Some(existing.id),
-                                    collision_hint: None,
-                                });
-                            }
-                            if collision_hint.is_none()
-                                && !w.symbol.is_empty()
-                                && existing.symbol_path == w.symbol
-                                && existing.memory_kind == w.kind
-                            {
-                                collision_hint = Some(existing.id);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         let id = self.store.next_memory_id();
         let input = MemoryInput {
             id,
@@ -1154,6 +1117,28 @@ impl<'a> ProtocolExecutor<'a> {
             ingested_at: self.ctx.now_ns,
             superseded_by: None,
         };
+        if self.ctx.dedup_on_write {
+            match self.store.insert_memory_dedup(&input)? {
+                crate::store::DedupWriteOutcome::Duplicate(existing) => {
+                    return Ok(ProtocolOutcome::Write {
+                        id: existing.id,
+                        kind: existing.memory_kind,
+                        symbol: existing.symbol_path,
+                        dedup_of: Some(existing.id),
+                        collision_hint: None,
+                    });
+                }
+                crate::store::DedupWriteOutcome::Inserted { id, collision_id } => {
+                    return Ok(ProtocolOutcome::Write {
+                        id,
+                        kind: w.kind.clone(),
+                        symbol: w.symbol.clone(),
+                        dedup_of: None,
+                        collision_hint: collision_id,
+                    });
+                }
+            }
+        }
         self.store.insert_memory(&input)?;
 
         Ok(ProtocolOutcome::Write {
@@ -1161,7 +1146,7 @@ impl<'a> ProtocolExecutor<'a> {
             kind: w.kind.clone(),
             symbol: w.symbol.clone(),
             dedup_of: None,
-            collision_hint,
+            collision_hint: None,
         })
     }
 

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use mongreldb_core::query::{Condition, Query};
-use mongreldb_core::{EmbeddingProvider, EmbeddingRequest, ExecutionControl};
+use mongreldb_core::{EmbeddingProvider, EmbeddingRequest, ExecutionControl, Value};
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -13,8 +13,16 @@ use crate::schema::{mem_col, MEMORIES_TABLE, VALID_OPEN_END};
 use crate::store::{MemoryInput, MemoryRecord, MindfallStore};
 use crate::tokenizer::encode_boosted_sparse_terms;
 
+/// Sentinel sparse term ID marking v2 full-width `term_id()` + exact-symbol-boosted
+/// encodings so `sync_repo` can upgrade legacy 24-bit sparse indexes once without re-embedding.
+const SPARSE_V2_SENTINEL: u32 = u32::MAX;
+
 fn encode_sparse_terms(text: &str) -> Vec<(u32, f32)> {
-    encode_boosted_sparse_terms(text, 2.5)
+    let mut terms = encode_boosted_sparse_terms(text, 2.5);
+    if !terms.iter().any(|(tid, _)| *tid == SPARSE_V2_SENTINEL) {
+        terms.push((SPARSE_V2_SENTINEL, 1.0));
+    }
+    terms
 }
 
 const MAX_FILE_BYTES: usize = 512 * 1024;
@@ -181,11 +189,17 @@ fn chunk_text_file(rel_path: &str, text: &str) -> Vec<FileChunk> {
     chunks
 }
 
+struct ActiveRepoRecord {
+    rec: MemoryRecord,
+    dense_vec: Option<Vec<f32>>,
+    has_v2_sparse: bool,
+}
+
 fn load_active_repo_records(
     store: &MindfallStore,
     tenant_id: i64,
     repo_id: i64,
-) -> Result<HashMap<String, MemoryRecord>> {
+) -> Result<HashMap<String, ActiveRepoRecord>> {
     let query = Query {
         conditions: vec![
             Condition::BitmapEq {
@@ -211,7 +225,24 @@ fn load_active_repo_records(
     for row in &rows {
         if let Some(rec) = MemoryRecord::from_row(row) {
             if rec.memory_kind == "code" {
-                map.insert(rec.symbol_path.clone(), rec);
+                let dense_vec = match row.columns.get(&mem_col::DENSE_VEC) {
+                    Some(Value::Embedding(v)) => Some(v.clone()),
+                    _ => None,
+                };
+                let has_v2_sparse = match row.columns.get(&mem_col::SPARSE_TERMS) {
+                    Some(Value::Bytes(b)) => bincode::deserialize::<Vec<(u32, f32)>>(b)
+                        .map(|sv| sv.iter().any(|(tid, _)| *tid == SPARSE_V2_SENTINEL))
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                map.insert(
+                    rec.symbol_path.clone(),
+                    ActiveRepoRecord {
+                        rec,
+                        dense_vec,
+                        has_v2_sparse,
+                    },
+                );
             }
         }
     }
@@ -297,14 +328,23 @@ pub fn sync_repo(
     let existing = load_active_repo_records(store, tenant_id, repo_id)?;
     let mut to_insert: Vec<FileChunk> = Vec::new();
     let mut to_supersede: Vec<(MemoryRecord, FileChunk)> = Vec::new();
+    let mut to_upgrade_sparse: Vec<(MemoryRecord, Option<Vec<f32>>, FileChunk)> = Vec::new();
     let mut chunks_unchanged = 0usize;
 
     for (sym, chunk) in &current_chunks {
         match existing.get(sym) {
-            Some(old) => {
+            Some(ActiveRepoRecord {
+                rec: old,
+                dense_vec: old_dense,
+                has_v2_sparse,
+            }) => {
                 let old_hash = xxh3_64(old.content.as_bytes());
                 if old_hash == chunk.content_hash {
-                    chunks_unchanged += 1;
+                    if *has_v2_sparse {
+                        chunks_unchanged += 1;
+                    } else {
+                        to_upgrade_sparse.push((old.clone(), old_dense.clone(), chunk.clone()));
+                    }
                 } else {
                     to_supersede.push((old.clone(), chunk.clone()));
                 }
@@ -315,9 +355,9 @@ pub fn sync_repo(
 
     let mut to_delete: Vec<MemoryRecord> = Vec::new();
     if !incomplete_scan {
-        for (sym, old) in &existing {
-            if !current_chunks.contains_key(sym) && old.memory_kind == "code" {
-                to_delete.push(old.clone());
+        for (sym, entry) in &existing {
+            if !current_chunks.contains_key(sym) && entry.rec.memory_kind == "code" {
+                to_delete.push(entry.rec.clone());
             }
         }
     }
@@ -376,6 +416,29 @@ pub fn sync_repo(
             symbol_path: chunk.symbol_path.clone(),
             content: chunk.content.clone(),
             dense_vec: Some(dense),
+            sparse_terms: sparse,
+            valid_from_ts: now_ns,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: now_ns,
+            superseded_by: None,
+        };
+        store.supersede_memory(old.id, &replacement, now_ns)?;
+        chunks_superseded += 1;
+    }
+
+    for (old, old_dense, chunk) in &to_upgrade_sparse {
+        let new_id = store.next_memory_id();
+        let sparse = encode_sparse_terms(&chunk.content);
+        let replacement = MemoryInput {
+            id: new_id,
+            tenant_id,
+            repo_id,
+            state: "active".to_string(),
+            memory_kind: "code".to_string(),
+            origin_lineage_id: old.origin_lineage_id,
+            symbol_path: chunk.symbol_path.clone(),
+            content: chunk.content.clone(),
+            dense_vec: old_dense.clone(),
             sparse_terms: sparse,
             valid_from_ts: now_ns,
             valid_to_ts: VALID_OPEN_END,

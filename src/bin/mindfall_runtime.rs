@@ -43,6 +43,7 @@ fn print_usage() {
         "  --reranker-dir <DIR>  Optional Stage-2 Candle cross-encoder reranker dir (or MINDFALL_RERANKER_DIR)"
     );
     println!("  --parent-window       Expand retrieved #chunkK hits with adjacent sibling chunks");
+    println!("  --consolidate         Run idle episodic consolidation on (tenant, repo) and print JSON report");
     println!(
         "  --allow-hash-embedder Explicitly opt into non-semantic HashEmbeddingProvider for offline tests"
     );
@@ -103,6 +104,7 @@ struct CliArgs {
     embedder_dir: Option<PathBuf>,
     reranker_dir: Option<PathBuf>,
     parent_window: bool,
+    consolidate: bool,
     allow_hash_embedder: bool,
     dim: Option<u32>,
     tenant_id: i64,
@@ -142,6 +144,7 @@ fn parse_args() -> Result<CliArgs, String> {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from),
         parent_window: false,
+        consolidate: false,
         allow_hash_embedder: false,
         dim: None,
         tenant_id: 1,
@@ -201,6 +204,9 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--parent-window" => {
                 cli.parent_window = true;
+            }
+            "--consolidate" => {
+                cli.consolidate = true;
             }
             "--allow-hash-embedder" => {
                 cli.allow_hash_embedder = true;
@@ -710,6 +716,7 @@ fn main() {
                     && cli.model.is_none()
                     && !cli.repl
                     && cli.serve.is_none()
+                    && !cli.consolidate
                 {
                     return;
                 }
@@ -742,12 +749,39 @@ fn main() {
                     && cli.model.is_none()
                     && !cli.repl
                     && cli.serve.is_none()
+                    && !cli.consolidate
                 {
                     return;
                 }
             }
             Err(e) => {
                 eprintln!("sync-repo error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
+    if cli.consolidate {
+        match store.consolidate_episodes(cli.tenant_id, cli.repo_id, 0.55, 2, cli.now_ns) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+                if cli.exec_span.is_none()
+                    && cli.scripted.is_none()
+                    && cli.tripi_cli.is_none()
+                    && cli.tripi_server.is_none()
+                    && cli.model.is_none()
+                    && !cli.repl
+                    && cli.serve.is_none()
+                    && !cli.consolidate
+                {
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("consolidate_episodes failed: {e}");
                 process::exit(1);
             }
         }
@@ -908,7 +942,8 @@ fn main() {
                     process::exit(1);
                 }
             };
-            let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg);
+            let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
+                .with_reranker(Some(reranker));
             if let Err(e) = dispatch_backend(&cli, rt) {
                 eprintln!("llama-ffi runtime error: {e}");
                 process::exit(1);

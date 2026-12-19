@@ -48,10 +48,37 @@ impl Default for LexicalSymbolReranker {
     fn default() -> Self {
         Self {
             symbol_weight: 0.55,
-            lexical_weight: 0.20,
-            base_weight: 0.25,
+            lexical_weight: 0.15,
+            base_weight: 0.30,
         }
     }
+}
+
+pub(crate) fn extract_boundary_tokens(text: &str) -> (HashSet<String>, HashSet<String>) {
+    let mut exact: HashSet<String> = extract_exact_symbols(text).into_iter().collect();
+    for raw in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '"' | '\'' | '<' | '>' | '`' | '='
+            )
+    }) {
+        let tok = raw
+            .trim_matches(|c: char| {
+                !c.is_alphanumeric() && c != '_' && c != ':' && c != '.' && c != '/' && c != '-'
+            })
+            .trim_end_matches(['.', '?', '!']);
+        if tok.len() >= 2 {
+            exact.insert(tok.to_string());
+            for part in tok.split(['/', '#', ':']) {
+                if part.len() >= 2 {
+                    exact.insert(part.to_string());
+                }
+            }
+        }
+    }
+    let lower: HashSet<String> = exact.iter().map(|s| s.to_ascii_lowercase()).collect();
+    (exact, lower)
 }
 
 impl LexicalSymbolReranker {
@@ -69,22 +96,23 @@ impl LexicalSymbolReranker {
             let mut exact_hits = 0usize;
             let mut ci_hits = 0usize;
             let combined = format!("{} {}", cand.symbol_path, cand.content);
-            let combined_lower = combined.to_ascii_lowercase();
+            let (cand_exact, cand_lower) = extract_boundary_tokens(&combined);
             for sym in query_syms_exact {
-                if combined.contains(sym.as_str()) {
+                if cand_exact.contains(sym.as_str()) {
                     exact_hits += 1;
-                } else if combined_lower.contains(&sym.to_ascii_lowercase()) {
+                } else if cand_lower.contains(&sym.to_ascii_lowercase()) {
                     ci_hits += 1;
                 }
             }
             let total = query_syms_exact.len() as f64;
             let exact_ratio = (exact_hits as f64) / total;
             let ci_ratio = (ci_hits as f64) / total;
-            // Bonus when candidate's symbol_path itself matches a queried symbol
+            // Bonus when candidate's symbol_path itself boundary-matches a queried symbol
+            let (_, path_lower) = extract_boundary_tokens(&cand.symbol_path);
             let path_bonus = if !cand.symbol_path.is_empty()
                 && query_syms_lower
                     .iter()
-                    .any(|s| cand.symbol_path.to_ascii_lowercase().contains(s.as_str()))
+                    .any(|s| path_lower.contains(s.as_str()))
             {
                 0.15
             } else {
@@ -103,6 +131,11 @@ impl LexicalSymbolReranker {
             let hits = query_toks.iter().filter(|t| cand_toks.contains(*t)).count();
             (hits as f64) / (query_toks.len() as f64)
         };
+
+        if query_syms_exact.is_empty() {
+            // Preserve Stage-1 neural+BM25 ranking when the query has no code symbols/flags/paths.
+            return norm_base;
+        }
 
         self.symbol_weight * sym_score
             + self.lexical_weight * lex_score
@@ -169,16 +202,27 @@ fn detect_cross_encoder_prefix(safetensors_path: &Path) -> Result<(Option<String
             safetensors_path.display()
         )));
     }
-    let header_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
-    if bytes.len() < 8 + header_len {
-        return Err(MindfallError::Runtime(format!(
+    let header_len_u64 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let header_len = usize::try_from(header_len_u64).map_err(|_| {
+        MindfallError::Runtime(format!(
+            "corrupt safetensors header length in {}",
+            safetensors_path.display()
+        ))
+    })?;
+    let header_end = header_len.checked_add(8).ok_or_else(|| {
+        MindfallError::Runtime(format!(
+            "overflowing safetensors header length in {}",
+            safetensors_path.display()
+        ))
+    })?;
+    let header_slice = bytes.get(8..header_end).ok_or_else(|| {
+        MindfallError::Runtime(format!(
             "corrupt safetensors header in {}",
             safetensors_path.display()
-        )));
-    }
-    let header: HashMap<String, serde_json::Value> =
-        serde_json::from_slice(&bytes[8..8 + header_len])
-            .map_err(|e| MindfallError::Runtime(format!("invalid safetensors JSON header: {e}")))?;
+        ))
+    })?;
+    let header: HashMap<String, serde_json::Value> = serde_json::from_slice(header_slice)
+        .map_err(|e| MindfallError::Runtime(format!("invalid safetensors JSON header: {e}")))?;
 
     let mut prefix = None;
     for cand in ["bert", "backbone", "encoder"] {
@@ -323,7 +367,7 @@ impl CandleCrossEncoderReranker {
             tokenizer,
             device,
             lexical: LexicalSymbolReranker::default(),
-            cross_weight: 0.75,
+            cross_weight: 0.30,
             model_dir: dir,
         })
     }
@@ -427,6 +471,7 @@ impl Reranker for CandleCrossEncoderReranker {
             .collect();
         let cross_scores = self.score_pairs_batch(query, &passages)?;
         let lex_scores = self.lexical.score(query, query_symbols, candidates)?;
+        // Fuse neural Stage-1 + exact-symbol lexical score with calibrated cross-encoder probability
         Ok(cross_scores
             .into_iter()
             .zip(lex_scores)

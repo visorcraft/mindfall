@@ -3,6 +3,8 @@ use std::io::{Read as _, Write as _};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,11 +19,11 @@ use xxhash_rust::xxh3::xxh3_64;
 use crate::error::{MindfallError, Result};
 use crate::protocol::{
     extract_next_control_span, format_error_result, has_partial_control_tag, MemoryControlOp,
-    ProtocolContext, ProtocolExecutor, ProtocolOutcome,
+    ProtocolContext, ProtocolExecutor, ProtocolOutcome, QueryMode,
 };
 use crate::reranker::Reranker;
 use crate::schema::mem_col;
-use crate::store::{MemoryRecord, MindfallSearch, MindfallStore};
+use crate::store::{MindfallSearch, MindfallStore};
 use crate::tokenizer::{encode_boosted_sparse_terms, tokenize_code};
 
 /// Token identifier compatible with `llama.cpp`'s `llama_token` (`int32_t`).
@@ -1104,69 +1106,94 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
     /// injecting deterministic `<mem_result>` tokens straight into the active
     /// `LlamaBackend` KV cache.
     pub fn run_turn(&mut self, prompt: &str) -> Result<RuntimeTurnOutput> {
-        // Launch speculative read-only prompt prefetch in parallel with LLM prefill/first decode.
-        let mut prefetch_handle: Option<thread::JoinHandle<Vec<MemoryRecord>>> =
+        // Launch speculative read-only prompt prefetch (IDs only) with cooperative cancellation
+        // on turn exit and non-blocking result consumption.
+        struct PrefetchCancelGuard(Option<Arc<AtomicBool>>);
+        impl Drop for PrefetchCancelGuard {
+            fn drop(&mut self) {
+                if let Some(flag) = self.0.as_ref() {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+        }
+        let prefetch_cancel = Arc::new(AtomicBool::new(false));
+        let _cancel_guard = PrefetchCancelGuard(Some(Arc::clone(&prefetch_cancel)));
+        let mut prefetch_rx: Option<mpsc::Receiver<Vec<i64>>> =
             if self.config.speculative_prefetch && !prompt.trim().is_empty() {
+                let (tx, rx) = mpsc::channel();
                 let store_bg = Arc::clone(&self.store);
                 let emb_bg = self.embedder.clone();
+                let cancel_bg = Arc::clone(&prefetch_cancel);
                 let tenant_id = self.config.tenant_id;
                 let repo_id = self.config.default_repo_id;
                 let candidate_k = self.config.candidate_k.max(32);
                 let prompt_bg = prompt.to_string();
-                Some(thread::spawn(move || {
-                    let dense = emb_bg.as_ref().and_then(|p| {
-                        let ctrl = ExecutionControl::new(None);
-                        p.embed(EmbeddingRequest {
-                            texts: &[prompt_bg.as_str()],
-                            control: &ctrl,
-                            trace_id: "mindfall-speculative-prefetch",
-                        })
-                        .ok()
-                        .and_then(|r| r.vectors.into_iter().next())
-                    });
-                    let sparse = encode_boosted_sparse_terms(&prompt_bg, 2.5);
-                    let req = MindfallSearch {
-                        tenant_id,
-                        repo_id: Some(repo_id),
-                        as_of_ts: None,
-                        symbol_prefix: None,
-                        use_fm_for_symbol_prefix: false,
-                        content_contains: None,
-                        dense_query: dense.clone(),
-                        sparse_query: Some(sparse),
-                        minhash_members: None,
-                        rerank_exact_vector: dense.is_some(),
-                        rerank_metric: VectorMetric::Cosine,
-                        rerank_weight: 1.0,
-                        fusion_constant: 60,
-                        limit: 15,
-                        candidate_k,
-                    };
-                    let Ok(hits) = store_bg.search(&req) else {
-                        return Vec::new();
-                    };
-                    let ids: Vec<i64> = hits
-                        .iter()
-                        .filter_map(|h| {
-                            h.cells.iter().find_map(|(cid, val)| {
-                                if *cid == mem_col::ID {
-                                    match val {
-                                        Value::Int64(id) => Some(*id),
-                                        _ => None,
-                                    }
-                                } else {
-                                    None
-                                }
+                if thread::Builder::new()
+                    .name("mindfall-prefetch".into())
+                    .spawn(move || {
+                        if cancel_bg.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let dense = emb_bg.as_ref().and_then(|p| {
+                            let ctrl = ExecutionControl::new(None);
+                            p.embed(EmbeddingRequest {
+                                texts: &[prompt_bg.as_str()],
+                                control: &ctrl,
+                                trace_id: "mindfall-speculative-prefetch",
                             })
-                        })
-                        .collect();
-                    let Ok(recs) = store_bg.get_memories(&ids) else {
-                        return Vec::new();
-                    };
-                    ids.into_iter()
-                        .filter_map(|id| recs.get(&id).cloned())
-                        .collect()
-                }))
+                            .ok()
+                            .and_then(|r| r.vectors.into_iter().next())
+                        });
+                        if cancel_bg.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let sparse = encode_boosted_sparse_terms(&prompt_bg, 2.5);
+                        let req = MindfallSearch {
+                            tenant_id,
+                            repo_id: Some(repo_id),
+                            as_of_ts: None,
+                            symbol_prefix: None,
+                            use_fm_for_symbol_prefix: false,
+                            content_contains: None,
+                            dense_query: dense.clone(),
+                            sparse_query: Some(sparse),
+                            minhash_members: None,
+                            rerank_exact_vector: dense.is_some(),
+                            rerank_metric: VectorMetric::Cosine,
+                            rerank_weight: 1.0,
+                            fusion_constant: 60,
+                            limit: 15,
+                            candidate_k,
+                        };
+                        let Ok(hits) = store_bg.search(&req) else {
+                            return;
+                        };
+                        if cancel_bg.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let ids: Vec<i64> = hits
+                            .iter()
+                            .filter_map(|h| {
+                                h.cells.iter().find_map(|(cid, val)| {
+                                    if *cid == mem_col::ID {
+                                        match val {
+                                            Value::Int64(id) => Some(*id),
+                                            _ => None,
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                })
+                            })
+                            .collect();
+                        let _ = tx.send(ids);
+                    })
+                    .is_ok()
+                {
+                    Some(rx)
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -1204,6 +1231,8 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     let trailing = pending[span.end..].to_string();
                     pending = trailing;
 
+                    let remaining_memory_ops =
+                        self.config.max_memory_ops.saturating_sub(events.len() + 1);
                     let op_ts = self.next_op_ts();
                     let executor = ProtocolExecutor::new(
                         &self.store,
@@ -1219,17 +1248,24 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             touch_stats_on_query: true,
                             expand_parent_window: self.config.expand_parent_window,
                             dedup_on_write: self.config.dedup_on_write,
+                            remaining_memory_ops,
                         },
                     )
                     .with_reranker(self.reranker.clone());
 
                     let exec_res = match &span.op {
-                        MemoryControlOp::Query(q) => {
-                            let prefetched = prefetch_handle
-                                .take()
-                                .and_then(|h| h.join().ok())
-                                .unwrap_or_default();
-                            executor.execute_query_with_prefetched(q, &prefetched)
+                        MemoryControlOp::Query(q) if q.mode != QueryMode::Exact => {
+                            let prefetched_ids = match prefetch_rx.take() {
+                                Some(rx) => match rx.recv_timeout(Duration::from_millis(50)) {
+                                    Ok(ids) => ids,
+                                    Err(_) => {
+                                        prefetch_cancel.store(true, Ordering::Release);
+                                        Vec::new()
+                                    }
+                                },
+                                None => Vec::new(),
+                            };
+                            executor.execute_query_with_prefetched_ids(q, &prefetched_ids)
                         }
                         _ => executor.execute(&span.op),
                     };

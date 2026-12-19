@@ -88,9 +88,24 @@ pub fn extract_exact_symbols(text: &str) -> Vec<String> {
                 '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '"' | '\'' | '<' | '>' | '`' | '='
             )
     }) {
-        let tok = raw.trim_matches(|c: char| {
+        let mut tok = raw.trim_matches(|c: char| {
             !c.is_alphanumeric() && c != '_' && c != ':' && c != '.' && c != '/' && c != '-'
         });
+        // Strip terminal sentence punctuation and standalone trailing colons while
+        // preserving internal dots (e.g. `foo.bar`) and Rust `::` paths.
+        loop {
+            let trimmed = if tok.ends_with('.') || tok.ends_with('?') || tok.ends_with('!') {
+                tok.trim_end_matches(['.', '?', '!'])
+            } else if tok.ends_with(':') && !tok.ends_with("::") {
+                tok.trim_end_matches(':')
+            } else {
+                tok
+            };
+            if trimmed.len() == tok.len() {
+                break;
+            }
+            tok = trimmed;
+        }
         if tok.len() < 2 {
             continue;
         }
@@ -150,20 +165,38 @@ pub fn encode_boosted_sparse_terms(text: &str, symbol_boost: f32) -> Vec<(u32, f
     for tok in tokens {
         *raw_counts.entry(term_id(&tok)).or_insert(0) += 1;
     }
-    for (tid, cnt) in raw_counts {
-        tf.insert(tid, 1.0 + (cnt as f32).ln());
+    for (tid, cnt) in &raw_counts {
+        tf.insert(*tid, 1.0 + (*cnt as f32).ln());
     }
     let boost = symbol_boost.max(1.0);
+    // Count exact-case occurrences of each extracted symbol in raw text
+    let mut exact_sym_counts: BTreeMap<String, u32> = BTreeMap::new();
+    for raw in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '"' | '\'' | '<' | '>' | '`' | '='
+            )
+    }) {
+        for sym in extract_exact_symbols(raw) {
+            *exact_sym_counts.entry(sym).or_insert(0) += 1;
+        }
+    }
+    let mut boosted_lower_tids: HashSet<u32> = HashSet::new();
     for sym in symbols {
-        // Index both exact-case and lowercased symbol term IDs with elevated weight
+        let sym_cnt = exact_sym_counts.get(&sym).copied().unwrap_or(1).max(1);
+        let sym_tf = 1.0 + (sym_cnt as f32).ln();
+        // Exact-case sidecar weight derived from its frequency * symbol_boost
         let exact_tid = term_id(&format!("sym:{sym}"));
         tf.entry(exact_tid)
-            .and_modify(|w| *w = w.max(boost))
-            .or_insert(boost);
+            .and_modify(|w| *w = w.max(sym_tf * boost))
+            .or_insert(sym_tf * boost);
+        // Multiply canonical lowercased term's log-TF weight by symbol_boost once per distinct ID
         let lower_tid = term_id(&sym.to_ascii_lowercase());
-        tf.entry(lower_tid)
-            .and_modify(|w| *w += boost * 0.5)
-            .or_insert(boost);
+        if boosted_lower_tids.insert(lower_tid) {
+            let base_w = tf.get(&lower_tid).copied().unwrap_or(sym_tf);
+            tf.insert(lower_tid, base_w * boost);
+        }
     }
     tf.into_iter().collect()
 }
