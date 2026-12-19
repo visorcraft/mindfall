@@ -177,6 +177,7 @@ impl Default for MindfallSearch {
 pub struct MindfallStore {
     db: Database,
     stats_lock: Mutex<()>,
+    mutation_lock: Mutex<()>,
     next_id: AtomicI64,
     has_generated_embeddings: bool,
 }
@@ -197,6 +198,7 @@ impl MindfallStore {
         Ok(Self {
             db,
             stats_lock: Mutex::new(()),
+            mutation_lock: Mutex::new(()),
             next_id: AtomicI64::new(1),
             has_generated_embeddings: false,
         })
@@ -214,6 +216,7 @@ impl MindfallStore {
         Ok(Self {
             db,
             stats_lock: Mutex::new(()),
+            mutation_lock: Mutex::new(()),
             next_id: AtomicI64::new(1),
             has_generated_embeddings: false,
         })
@@ -233,6 +236,7 @@ impl MindfallStore {
         Ok(Self {
             db,
             stats_lock: Mutex::new(()),
+            mutation_lock: Mutex::new(()),
             next_id: AtomicI64::new(1),
             has_generated_embeddings: true,
         })
@@ -250,6 +254,7 @@ impl MindfallStore {
         Ok(Self {
             db,
             stats_lock: Mutex::new(()),
+            mutation_lock: Mutex::new(()),
             next_id: AtomicI64::new(1),
             has_generated_embeddings: false,
         })
@@ -262,6 +267,7 @@ impl MindfallStore {
         Ok(Self {
             db,
             stats_lock: Mutex::new(()),
+            mutation_lock: Mutex::new(()),
             next_id: AtomicI64::new(max_id.saturating_add(1)),
             has_generated_embeddings: false,
         })
@@ -278,6 +284,7 @@ impl MindfallStore {
         Ok(Self {
             db,
             stats_lock: Mutex::new(()),
+            mutation_lock: Mutex::new(()),
             next_id: AtomicI64::new(max_id.saturating_add(1)),
             has_generated_embeddings: false,
         })
@@ -444,6 +451,7 @@ impl MindfallStore {
     ///    `new.valid_from_ts == effective_ts` so at every nanosecond boundary exactly one
     ///    revision is valid.
     pub fn supersede_memory(&self, old_id: i64, new_input: &MemoryInput, ts_ns: i64) -> Result<()> {
+        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
         let existing = self
             .get_memory(old_id)?
             .ok_or(MindfallError::NotFound(old_id))?;
@@ -451,6 +459,20 @@ impl MindfallStore {
             return Err(MindfallError::Validation(format!(
                 "cannot supersede non-active memory {old_id} (state='{}')",
                 existing.state
+            )));
+        }
+        if new_input.tenant_id != existing.tenant_id
+            || new_input.repo_id != existing.repo_id
+            || new_input.origin_lineage_id != existing.origin_lineage_id
+        {
+            return Err(MindfallError::Validation(format!(
+                "supersede_memory scope/lineage mismatch for old_id={old_id} (tenant {}!={}, repo {}!={}, lineage {}!={})",
+                new_input.tenant_id,
+                existing.tenant_id,
+                new_input.repo_id,
+                existing.repo_id,
+                new_input.origin_lineage_id,
+                existing.origin_lineage_id
             )));
         }
         let min_next_ts = existing.valid_from_ts.checked_add(1).ok_or_else(|| {
@@ -502,6 +524,7 @@ impl MindfallStore {
     /// Atomically retire an active memory (`state = "superseded"`, `valid_to_ts = effective_ts - 1`)
     /// without inserting any active replacement or open-ended tombstone row.
     pub fn retire_memory(&self, old_id: i64, ts_ns: i64) -> Result<()> {
+        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
         let existing = self
             .get_memory(old_id)?
             .ok_or(MindfallError::NotFound(old_id))?;

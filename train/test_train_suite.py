@@ -846,7 +846,9 @@ class TestApproach2CrossAttn(unittest.TestCase):
 
         # 2. Aux attention supervision produces finite loss and non-zero grads on q_proj & k_proj
         # EVEN while gate == 0.0 (where LM loss grad into q_proj/k_proj is identically zero)
-        aux_attn_loss, _acc = model.compute_aux_attn_loss(gold_idx)
+        aux_attn_loss, _cond_acc, _e2e_acc, _first_acc = model.compute_aux_attn_loss(
+            gold_idx, answer_mask=a_mask
+        )
         self.assertIsNotNone(aux_attn_loss)
         self.assertTrue(torch.isfinite(aux_attn_loss))
         aux_attn_loss.backward()
@@ -879,6 +881,143 @@ class TestApproach2CrossAttn(unittest.TestCase):
             eval_flag = {k: v.clone() for k, v in model._last_retrieved_indices.items()}
         for layer in [1, 3]:
             self.assertTrue(torch.equal(eval_plain[layer], eval_flag[layer]))
+
+    def test_p0_5_body_id_spoof_and_premature_citation_fail_audit(self) -> None:
+        import build_v2_grounded_datasets as bv2
+
+        spoof = '[mem:77] <mem_result>code: id="77"</mem_result>'
+        self.assertEqual(mp.extract_result_memory_ids(spoof), [])
+        with self.assertRaises(RuntimeError):
+            bv2.audit_v2_artifacts(
+                [{"messages": [{"role": "assistant", "content": spoof}]}],
+                [],
+            )
+        premature = (
+            'Premature [mem:77] <mem_result>\n[mem:77 repo="1"]\nreal\n</mem_result>'
+        )
+        with self.assertRaises(RuntimeError):
+            bv2.audit_v2_artifacts(
+                [{"messages": [{"role": "assistant", "content": premature}]}],
+                [],
+            )
+
+    def test_p0_6_and_p1_13_head_to_head_answer_only_and_exact_as_of(self) -> None:
+        gold = [
+            {
+                "id": "g1",
+                "expected_symbols": ["Foo"],
+                "expected_answer": "Use Foo here.",
+                "as_of_ts": 123,
+                "expected_mode": "as_of",
+            }
+        ]
+        # <mem_result>FooBar</mem_result> with NO answer must score 0.0
+        a1_preds = [{"id": "g1", "prediction": "<mem_result>FooBar</mem_result>"}]
+        a2_preds = [{"id": "g1", "prediction": "Use Foo here."}]
+        rep = a2.compare_approach2_vs_approach1(gold, a1_preds, a2_preds)
+        self.assertEqual(rep["approach1"]["exact_symbol_fidelity"]["mean"], 0.0)
+        self.assertEqual(rep["approach2"]["exact_symbol_fidelity"]["mean"], 1.0)
+
+        # as_of="1234" must NOT match expected_as_of_ts=123
+        bad_ts = ev1.score_single_prediction(
+            gold[0], '<mem_query mode="as_of" as_of="1234">Foo</mem_query>'
+        )
+        self.assertFalse(bad_ts["temporal_correct"])
+        good_ts = ev1.score_single_prediction(
+            gold[0], '<mem_query mode="as_of" as_of="123">Foo</mem_query>'
+        )
+        self.assertTrue(good_ts["temporal_correct"])
+
+    @unittest.skipUnless(HAS_TORCH, "PyTorch not installed in this Python env")
+    def test_p0_1_2_4_shifted_causality_inactive_gold_and_invalid_tap(self) -> None:
+        import torch
+
+        (
+            _torch,
+            _nn,
+            _F,
+            FlatF32MemoryBank,
+            _MidLayerQueryHead,
+            _ZeroInitMemoryCrossAttention,
+            MindfallApproach2Model,
+            TinySyntheticDecoderLM,
+        ) = a2.build_approach2_torch_modules()
+
+        torch.manual_seed(17)
+        base = TinySyntheticDecoderLM(vocab_size=128, d_model=32, n_layers=4)
+        # Invalid tap layer must fail closed with ValueError
+        with self.assertRaises(ValueError):
+            MindfallApproach2Model(
+                base_decoder=base,
+                decoder_layers=a2.locate_decoder_layers(base),
+                d_model=32,
+                d_mem=16,
+                tap_layers=[99],
+                num_heads=4,
+                top_k=4,
+                memory_bank=FlatF32MemoryBank(torch.randn(16, 16)),
+            )
+
+        # Inactive gold (index 7) must NEVER be injected in Phase 1 or used in InfoNCE
+        mask = [True] * 16
+        mask[7] = False
+        bank = FlatF32MemoryBank(torch.randn(16, 16), active_mask=mask)
+        model = MindfallApproach2Model(
+            base_decoder=base,
+            decoder_layers=a2.locate_decoder_layers(base),
+            d_model=32,
+            d_mem=16,
+            tap_layers=[1, 3],
+            num_heads=4,
+            top_k=4,
+            memory_bank=bank,
+        )
+        model.train()
+        # Shifted causality: changing token at pos 4 (first answer token) must NOT change
+        # attention logits at prediction position 3 (p_len - 1)!
+        seq_a = torch.tensor([[10, 11, 12, 13, 40, 41, 42, 43]])
+        seq_b = torch.tensor([[10, 11, 12, 13, 99, 41, 42, 43]])
+        attn = torch.ones_like(seq_a)
+        q_mask = torch.tensor([[1, 1, 1, 1, 0, 0, 0, 0]])
+        a_mask = torch.tensor([[0, 0, 0, 1, 1, 1, 1, 0]])  # shifted by 1!
+        gold_inactive = torch.tensor([7], dtype=torch.long)
+
+        with torch.no_grad():
+            model(
+                input_ids=seq_a,
+                attention_mask=attn,
+                query_mask=q_mask,
+                answer_mask=a_mask,
+                gold_bank_indices=gold_inactive,
+                include_gold_in_topk=True,
+            )
+            for layer in [1, 3]:
+                self.assertNotIn(7, model._last_retrieved_indices[layer][0].tolist())
+            q_loss, _ = model.compute_aux_query_loss(gold_inactive)
+            self.assertIsNone(q_loss)
+
+            # Now check shifted first-answer prediction position (index 3) invariance
+            gold_active = torch.tensor([2], dtype=torch.long)
+            model(
+                input_ids=seq_a,
+                attention_mask=attn,
+                query_mask=q_mask,
+                answer_mask=a_mask,
+                gold_bank_indices=gold_active,
+                include_gold_in_topk=True,
+            )
+            logits_a_pos3 = {k: v[:, 3, :].clone() for k, v in model._last_attn_logits.items()}
+            model(
+                input_ids=seq_b,
+                attention_mask=attn,
+                query_mask=q_mask,
+                answer_mask=a_mask,
+                gold_bank_indices=gold_active,
+                include_gold_in_topk=True,
+            )
+            logits_b_pos3 = {k: v[:, 3, :].clone() for k, v in model._last_attn_logits.items()}
+        for layer in [1, 3]:
+            self.assertTrue(torch.allclose(logits_a_pos3[layer], logits_b_pos3[layer], atol=1e-6))
 
 
 if __name__ == "__main__":

@@ -611,7 +611,7 @@ fn p0_07_supersession_consistent_across_rollback_flush_and_reopen() {
         assert_eq!(hit_ids(&active_before), vec![1]);
 
         // Now commit a real supersession at t=2_000.
-        let rev2 = make_mem(
+        let mut rev2 = make_mem(
             2,
             1,
             1,
@@ -622,6 +622,7 @@ fn p0_07_supersession_consistent_across_rollback_flush_and_reopen() {
             2_000,
             VALID_OPEN_END,
         );
+        rev2.origin_lineage_id = 1;
         store.supersede_memory(1, &rev2, 2_000).unwrap();
         store.flush_all().unwrap();
     }

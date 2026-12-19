@@ -164,22 +164,41 @@ def audit_v2_artifacts(
     sft_rows: List[Dict[str, Any]],
     dpo_rows: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """Mandatory post-build audit: 0 fabricated citations, 100% identical DPO evidence."""
+    """Mandatory post-build audit: 0 fabricated/premature citations, 100% identical DPO evidence."""
     with_res = 0
     with_distractors = 0
     fabricated = 0
+    premature = 0
     for rec in sft_rows:
         asst = next((m["content"] for m in rec.get("messages", []) if m.get("role") == "assistant"), "")
         res_matches = list(MEM_RESULT_FULL_RE.finditer(asst))
         if not res_matches:
             continue
         with_res += 1
-        res_ids = set(extract_result_memory_ids(asst))
-        if len(res_ids) >= 2:
+        events = [
+            (m.end(), set(extract_result_memory_ids(m.group(0))))
+            for m in res_matches
+        ]
+        all_res_ids = set().union(*(ids for _, ids in events)) if events else set()
+        if len(all_res_ids) >= 3:
             with_distractors += 1
-        cites = set(extract_citations(asst))
-        if cites - res_ids:
+
+        # Chronological citation check outside <mem_result> spans
+        masked = MEM_RESULT_FULL_RE.sub(lambda m: " " * len(m.group(0)), asst)
+        row_bad = False
+        row_premature = False
+        for m in re.finditer(r"\[mem:(\d+)\]", masked):
+            cid = m.group(1)
+            pos = m.start()
+            grounded_before = any(ev_end <= pos and cid in ev_ids for ev_end, ev_ids in events)
+            if not grounded_before:
+                row_bad = True
+                if cid in all_res_ids:
+                    row_premature = True
+        if row_bad:
             fabricated += 1
+        if row_premature:
+            premature += 1
 
     dpo_evidence_mismatches = 0
     for pair in dpo_rows:
@@ -190,7 +209,7 @@ def audit_v2_artifacts(
 
     if fabricated > 0:
         raise RuntimeError(
-            f"AUDIT FAILED: found {fabricated} SFT v2 rows with fabricated citations!"
+            f"AUDIT FAILED: found {fabricated} SFT v2 rows with fabricated/premature citations ({premature} premature)!"
         )
     if dpo_evidence_mismatches > 0:
         raise RuntimeError(
@@ -200,7 +219,40 @@ def audit_v2_artifacts(
         "sft_with_mem_result": with_res,
         "sft_with_distractors": with_distractors,
         "sft_fabricated_citations": fabricated,
+        "sft_premature_citations": premature,
         "dpo_evidence_mismatches": dpo_evidence_mismatches,
+    }
+
+
+def audit_a2_artifacts(
+    a2_rows: List[Dict[str, Any]],
+    bank_size: int,
+) -> Dict[str, Any]:
+    """Audit Approach 2 clean Q&A records against bank bounds and XML-free contract."""
+    out_of_range = 0
+    xml_leak = 0
+    empty_qa = 0
+    for rec in a2_rows:
+        g_idx = rec.get("gold_bank_idx")
+        if g_idx is None or not (0 <= int(g_idx) < bank_size):
+            out_of_range += 1
+        msgs = rec.get("messages", [])
+        user_txt = next((str(m.get("content", "")) for m in msgs if m.get("role") == "user"), "").strip()
+        asst_txt = next((str(m.get("content", "")) for m in msgs if m.get("role") == "assistant"), "").strip()
+        if not user_txt or not asst_txt:
+            empty_qa += 1
+        if "<mem_result" in asst_txt or "<mem_query" in asst_txt:
+            xml_leak += 1
+    if out_of_range > 0 or xml_leak > 0 or empty_qa > 0:
+        raise RuntimeError(
+            f"A2 AUDIT FAILED: out_of_range={out_of_range}, xml_leak={xml_leak}, empty_qa={empty_qa}"
+        )
+    return {
+        "a2_rows": len(a2_rows),
+        "a2_bank_size": bank_size,
+        "a2_out_of_range": out_of_range,
+        "a2_xml_leak": xml_leak,
+        "a2_empty_qa": empty_qa,
     }
 
 

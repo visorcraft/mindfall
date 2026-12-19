@@ -47,11 +47,11 @@ CITATION_PATTERNS = (
     re.compile(r'<cite\s+id="(\d+)"\s*/>'),
 )
 
-# Memory result item id pattern inside <mem_result> blocks
+# Structured memory result header id pattern inside <mem_result> blocks ONLY.
+# Intentionally excludes loose body patterns like `id="77"` or `id=77` so ordinary
+# source code/HTML inside a result body cannot spoof a memory identifier.
 RESULT_ID_PATTERNS = (
     re.compile(r"\[mem:(\d+)(?:\s+[^\]]*)?\]"),
-    re.compile(r'id="(\d+)"'),
-    re.compile(r"\bid=(\d+)\b"),
 )
 
 # Common abstention markers

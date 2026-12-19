@@ -21,7 +21,7 @@ How does MindfallStore handle bi-temporal supersession?
 | `repo` | No | Integer `repo_id` or registered alias | Defaults to `ProtocolContext.default_repo_id`; unknown aliases fail closed in strict mode |
 | `as_of` | Required when `mode="as_of"` | `i64` nanoseconds (`TimestampNanos`) | Filters `valid_from_ts <= as_of AND valid_to_ts >= as_of` |
 | `prefix` | No | UTF-8 symbol/path prefix | Applied as hard filter on `symbol_path` |
-| `limit` | No | Positive integer (clamped to runtime max) | Number of `<mem_result>` records returned |
+| `limit` | No | Positive integer `1..=64` (out-of-range values rejected fail-closed) | Number of `<mem_result>` records returned |
 
 Malformed attributes, duplicate keys, unknown attributes, missing `mode`, empty query bodies, or unclosed `<mem_query>` tags are rejected fail-closed (`MindfallError::Protocol`).
 

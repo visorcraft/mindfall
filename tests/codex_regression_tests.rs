@@ -161,21 +161,17 @@ fn temporal_boundary_is_single_revision_and_rejects_obsolete_head_supersede() {
         .unwrap();
 
     let v2_id = store.next_memory_id();
-    store
-        .supersede_memory(
-            v1_id,
-            &make_input(
-                v2_id,
-                1,
-                1,
-                "src/net.rs::RETRY_BUDGET",
-                "retry_budget is 9",
-                embedder.embed_one("retry_budget is 9"),
-                2_000,
-            ),
-            2_000,
-        )
-        .unwrap();
+    let mut v2_inp = make_input(
+        v2_id,
+        1,
+        1,
+        "src/net.rs::RETRY_BUDGET",
+        "retry_budget is 9",
+        embedder.embed_one("retry_budget is 9"),
+        2_000,
+    );
+    v2_inp.origin_lineage_id = v1_id;
+    store.supersede_memory(v1_id, &v2_inp, 2_000).unwrap();
 
     // Non-overlapping inclusive intervals: v1 valid [1000, 1999], v2 valid [2000, i64::MAX].
     let v1 = store.get_memory(v1_id).unwrap().unwrap();
@@ -445,4 +441,120 @@ fn multibyte_utf8_round_trips_through_tripi_and_scripted_backends() {
     }
     srv.join().unwrap();
     assert_eq!(out_text, format!("Answer: {unicode_msg}"));
+}
+
+#[test]
+fn concurrent_supersede_race_allows_exactly_one_winner_and_preserves_single_head() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 16).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(16));
+
+    let head_id = store.next_memory_id();
+    store
+        .insert_memory(&make_input(
+            head_id,
+            1,
+            1,
+            "src/race.rs::VAL",
+            "val is 0",
+            embedder.embed_one("val is 0"),
+            1_000,
+        ))
+        .unwrap();
+
+    let s1 = Arc::clone(&store);
+    let e1 = Arc::clone(&embedder);
+    let t1 = thread::spawn(move || {
+        let mut inp = make_input(
+            s1.next_memory_id(),
+            1,
+            1,
+            "src/race.rs::VAL",
+            "val is 1",
+            e1.embed_one("val is 1"),
+            2_000,
+        );
+        inp.origin_lineage_id = head_id;
+        s1.supersede_memory(head_id, &inp, 2_000)
+    });
+
+    let s2 = Arc::clone(&store);
+    let e2 = Arc::clone(&embedder);
+    let t2 = thread::spawn(move || {
+        let mut inp = make_input(
+            s2.next_memory_id(),
+            1,
+            1,
+            "src/race.rs::VAL",
+            "val is 2",
+            e2.embed_one("val is 2"),
+            2_000,
+        );
+        inp.origin_lineage_id = head_id;
+        s2.supersede_memory(head_id, &inp, 2_000)
+    });
+
+    let r1 = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
+    let successes = [r1.is_ok(), r2.is_ok()].into_iter().filter(|b| *b).count();
+    assert_eq!(
+        successes, 1,
+        "exactly one concurrent supersede must win: r1={r1:?}, r2={r2:?}"
+    );
+
+    // Cross-repo or mismatched-lineage supersede must also fail closed.
+    let active_winner = store
+        .get_memory(head_id)
+        .unwrap()
+        .unwrap()
+        .superseded_by
+        .unwrap();
+    let mut bad_scope = make_input(
+        store.next_memory_id(),
+        1,
+        99, // wrong repo
+        "src/race.rs::VAL",
+        "hijack",
+        embedder.embed_one("hijack"),
+        3_000,
+    );
+    bad_scope.origin_lineage_id = head_id;
+    let err = store
+        .supersede_memory(active_winner, &bad_scope, 3_000)
+        .unwrap_err();
+    assert!(matches!(err, MindfallError::Validation(_)));
+}
+
+#[test]
+fn sync_repo_preserves_manually_authored_non_code_memories() {
+    let repo_dir = tempdir().unwrap();
+    let db_dir = tempdir().unwrap();
+    let file_path = repo_dir.path().join("lib.rs");
+    fs::write(&file_path, "pub fn demo() -> i32 { 1 }\n").unwrap();
+
+    let store = MindfallStore::create(db_dir.path(), 16).unwrap();
+    let embedder = HashEmbeddingProvider::new(16);
+
+    // Insert a manual note whose symbol_path could collide or be absent from git files.
+    let note_id = store.next_memory_id();
+    let mut note = make_input(
+        note_id,
+        1,
+        1,
+        "lib.rs#chunk0",
+        "Manual architecture note: keep demo() pure.",
+        embedder.embed_one("Manual architecture note"),
+        500,
+    );
+    note.memory_kind = "note".into();
+    store.insert_memory(&note).unwrap();
+
+    ingest_repo(&store, &embedder, repo_dir.path(), 1, 1, 1_000).unwrap();
+    fs::remove_file(&file_path).unwrap();
+    sync_repo(&store, &embedder, repo_dir.path(), 1, 1, 2_000).unwrap();
+
+    // The manual note MUST remain active and unmodified!
+    let after = store.get_memory(note_id).unwrap().unwrap();
+    assert_eq!(after.state, "active");
+    assert_eq!(after.content, "Manual architecture note: keep demo() pure.");
 }

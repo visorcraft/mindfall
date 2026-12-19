@@ -32,11 +32,21 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 try:
-    from eval_approach1 import bootstrap_ci, extract_expected_symbols
+    from eval_approach1 import (
+        _symbol_present_exact,
+        bootstrap_ci,
+        extract_expected_symbols,
+        extract_final_answer_text,
+    )
     from memory_protocol import iter_jsonl, read_f32_matrix
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from eval_approach1 import bootstrap_ci, extract_expected_symbols
+    from eval_approach1 import (
+        _symbol_present_exact,
+        bootstrap_ci,
+        extract_expected_symbols,
+        extract_final_answer_text,
+    )
     from memory_protocol import iter_jsonl, read_f32_matrix
 
 
@@ -46,8 +56,8 @@ DEFAULT_PRIMARY_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16"
 @dataclass
 class Approach2Config:
     model_name: str = DEFAULT_PRIMARY_MODEL
-    mem_dim: int = 384
-    tap_layers: Tuple[int, ...] = (12, 24)
+    mem_dim: int = 768
+    tap_layers: Tuple[int, ...] = (14, 28)
     num_heads: int = 8
     top_k: int = 8
     max_seq_len: int = 2048
@@ -287,10 +297,14 @@ def build_approach2_torch_modules():
                 p.requires_grad = False
 
             n_layers = len(decoder_layers)
-            valid_taps = sorted({idx for idx in tap_layers if 0 <= idx < n_layers})
-            if not valid_taps:
-                valid_taps = [max(0, n_layers // 2)]
-            self.tap_layers = valid_taps
+            if not tap_layers:
+                raise ValueError("tap_layers must be non-empty")
+            invalid_taps = [idx for idx in tap_layers if not (0 <= idx < n_layers)]
+            if invalid_taps:
+                raise ValueError(
+                    f"Requested tap_layers {invalid_taps} out of bounds for decoder with {n_layers} layers"
+                )
+            self.tap_layers = sorted(set(tap_layers))
 
             self.query_heads = nn.ModuleDict(
                 {str(i): MidLayerQueryHead(d_model, d_mem) for i in self.tap_layers}
@@ -311,6 +325,7 @@ def build_approach2_torch_modules():
             self._ablation_mode: str = "learned"
             self._cached_gen_retrieval: Dict[int, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
             self._last_retrieved_indices: Dict[int, torch.Tensor] = {}
+            self._last_free_retrieved_indices: Dict[int, torch.Tensor] = {}
             self._last_query_vecs: Dict[int, torch.Tensor] = {}
             self._last_attn_logits: Dict[int, torch.Tensor] = {}
             self._hooks: List[Any] = []
@@ -381,8 +396,9 @@ def build_approach2_torch_modules():
                         top_k=self.top_k,
                         shuffle_indices=(self._ablation_mode == "shuffled"),
                     )
-                    # Phase-1 retrieval warmup: include gold slot in top-k during training ONLY
-                    # (never during eval() or generate()).
+                    self._last_free_retrieved_indices[layer_idx] = top_idx.detach()
+                    # Phase-1 retrieval warmup: include ELIGIBLE gold slot in top-k during
+                    # training ONLY (never during eval(), generate(), or for inactive rows).
                     if (
                         self.training
                         and not self._in_generate
@@ -395,7 +411,11 @@ def build_approach2_torch_modules():
                         changed = False
                         for bi in range(patched_idx.size(0)):
                             g_id = int(self._current_gold_bank_indices[bi].item())
-                            if 0 <= g_id < n_bank and not (patched_idx[bi] == g_id).any():
+                            if (
+                                0 <= g_id < n_bank
+                                and bool(self.memory_bank.active_mask[g_id].item())
+                                and not (patched_idx[bi] == g_id).any()
+                            ):
                                 patched_idx[bi, -1] = g_id
                                 changed = True
                         if changed:
@@ -424,17 +444,9 @@ def build_approach2_torch_modules():
                     fused, attn_logits = self.cross_attn_blocks[key](
                         hidden, mem_vals, memory_scores=top_scores, return_attn_logits=True
                     )
-                    # Pool over heads [B, H, T, K] -> [B, T, K], then over answer tokens -> [B, K]
-                    head_mean = attn_logits.float().mean(dim=1)
-                    tok_mask = self._current_answer_mask
-                    if tok_mask is None or tok_mask.shape[1] != head_mean.shape[1]:
-                        tok_mask = self._current_attention_mask
-                    if tok_mask is not None and tok_mask.shape[1] == head_mean.shape[1]:
-                        w = tok_mask.unsqueeze(-1).float()
-                        pooled_logits = (head_mean * w).sum(dim=1) / w.sum(dim=1).clamp(min=1e-6)
-                    else:
-                        pooled_logits = head_mean.mean(dim=1)
-                    self._last_attn_logits[layer_idx] = pooled_logits
+                    # Keep full per-position head-averaged logits [B, T, K] so compute_aux_attn_loss
+                    # supervises every shifted answer-prediction position causally!
+                    self._last_attn_logits[layer_idx] = attn_logits.float().mean(dim=1)
                 else:
                     fused = self.cross_attn_blocks[key](
                         hidden, mem_vals, memory_scores=top_scores
@@ -455,6 +467,7 @@ def build_approach2_torch_modules():
             self._in_generate = True
             self._cached_gen_retrieval.clear()
             self._last_retrieved_indices.clear()
+            self._last_free_retrieved_indices.clear()
             self._last_query_vecs.clear()
             self._last_attn_logits.clear()
             try:
@@ -480,6 +493,7 @@ def build_approach2_torch_modules():
             self._current_gold_bank_indices = gold_bank_indices
             self._include_gold_in_topk = include_gold_in_topk
             self._last_retrieved_indices.clear()
+            self._last_free_retrieved_indices.clear()
             self._last_query_vecs.clear()
             self._last_attn_logits.clear()
             try:
@@ -501,26 +515,41 @@ def build_approach2_torch_modules():
             temperature: float = 0.07,
             num_random_negatives: int = 128,
         ) -> Tuple[Optional[torch.Tensor], float]:
-            """Prompt-to-memory InfoNCE loss supervising MidLayerQueryHead against gold bank keys."""
+            """Query-to-key InfoNCE loss over strictly eligible (active_mask) bank entries."""
             if self.memory_bank is None or not self._last_query_vecs:
                 return None, 0.0
-            valid_mask = (gold_bank_indices >= 0) & (
-                gold_bank_indices < self.memory_bank.keys.size(0)
-            )
+            n_bank = self.memory_bank.keys.size(0)
+            in_bounds = (gold_bank_indices >= 0) & (gold_bank_indices < n_bank)
+            clamped = gold_bank_indices.clamp(0, max(0, n_bank - 1))
+            active_ok = self.memory_bank.active_mask[clamped]
+            valid_mask = in_bounds & active_ok
             if not valid_mask.any():
                 return None, 0.0
             valid_pos = torch.nonzero(valid_mask, as_tuple=False).squeeze(-1)
             pos_idx = gold_bank_indices[valid_pos]
-            pos_keys = self.memory_bank.keys[pos_idx].float()  # [M, D]
 
-            # Exclude all positive indices from sampled random negatives
-            pos_set = set(pos_idx.detach().cpu().tolist())
-            n_bank = self.memory_bank.keys.size(0)
-            n_neg = min(num_random_negatives, max(0, n_bank - len(pos_set)))
+            # Deduplicate positive bank IDs so identical gold rows never act as false in-batch negatives
+            unique_pos_list: List[int] = []
+            pos_to_cand: Dict[int, int] = {}
+            target_list: List[int] = []
+            for gid in pos_idx.detach().cpu().tolist():
+                if gid not in pos_to_cand:
+                    pos_to_cand[gid] = len(unique_pos_list)
+                    unique_pos_list.append(gid)
+                target_list.append(pos_to_cand[gid])
+
+            unique_pos_t = torch.tensor(unique_pos_list, dtype=torch.long, device=pos_idx.device)
+            pos_keys = self.memory_bank.keys[unique_pos_t].float()  # [U, D]
+
+            # Sample random negatives STRICTLY from active_mask eligible indices, excluding positives
+            pos_set = set(unique_pos_list)
+            elig_indices = torch.nonzero(self.memory_bank.active_mask, as_tuple=False).squeeze(-1)
+            n_elig = int(elig_indices.numel())
+            n_neg = min(num_random_negatives, max(0, n_elig - len(pos_set)))
             neg_list: List[int] = []
-            if n_neg > 0:
-                raw_neg = torch.randint(0, n_bank, (n_neg * 2 + 16,)).tolist()
-                for cand in raw_neg:
+            if n_neg > 0 and n_elig > 0:
+                raw_rel = torch.randint(0, n_elig, (n_neg * 2 + 16,), device=elig_indices.device)
+                for cand in elig_indices[raw_rel].detach().cpu().tolist():
                     if cand not in pos_set:
                         neg_list.append(cand)
                         if len(neg_list) >= n_neg:
@@ -531,7 +560,7 @@ def build_approach2_torch_modules():
                 cand_keys = torch.cat([pos_keys, neg_keys], dim=0)
             else:
                 cand_keys = pos_keys
-            targets = torch.arange(pos_keys.size(0), device=pos_keys.device)
+            targets = torch.tensor(target_list, dtype=torch.long, device=pos_keys.device)
 
             tap_losses = []
             tap_accs = []
@@ -552,37 +581,85 @@ def build_approach2_torch_modules():
         def compute_aux_attn_loss(
             self,
             gold_bank_indices: torch.Tensor,
-        ) -> Tuple[Optional[torch.Tensor], float]:
-            """Supervise retrieval-layer cross-attention logits toward the gold memory slot.
+            answer_mask: Optional[torch.Tensor] = None,
+        ) -> Tuple[Optional[torch.Tensor], float, float, float]:
+            """Per-prediction-position cross-attention supervision over shifted answer_mask.
 
-            Provides immediate gradient to q_proj and k_proj even when tanh(gate) == 0.0.
+            Returns (loss, cond_acc, e2e_acc, first_tok_acc):
+            - cond_acc: slot accuracy conditioned on gold being in top-k
+            - e2e_acc: slot accuracy across all eligible gold rows (misses count as 0)
+            - first_tok_acc: slot accuracy at the first answer-prediction position (prompt-only!)
             """
             if not self._last_attn_logits or not self._last_retrieved_indices:
-                return None, 0.0
-            slot_losses = []
-            slot_correct = 0
-            slot_total = 0
+                return None, 0.0, 0.0, 0.0
+            n_bank = self.memory_bank.keys.size(0) if self.memory_bank is not None else 0
+            pos_losses = []
+            cond_correct = 0
+            cond_total = 0
+            e2e_total = 0
+            first_correct = 0
+            first_total = 0
             for layer_idx in self.tap_layers:
-                logits_b = self._last_attn_logits.get(layer_idx)
+                logits_btk = self._last_attn_logits.get(layer_idx)
                 top_idx_b = self._last_retrieved_indices.get(layer_idx)
-                if logits_b is None or top_idx_b is None:
+                if logits_btk is None or top_idx_b is None:
                     continue
-                for bi in range(logits_b.size(0)):
+                bsz, seq_len, _k_len = logits_btk.shape
+                for bi in range(bsz):
                     g_id = int(gold_bank_indices[bi].item())
-                    if g_id < 0:
+                    if g_id < 0 or (self.memory_bank is not None and (g_id >= n_bank or not bool(self.memory_bank.active_mask[g_id].item()))):
                         continue
+                    e2e_total += 1
                     matches = torch.nonzero(top_idx_b[bi] == g_id, as_tuple=False).squeeze(-1)
                     if matches.numel() == 0:
                         continue
-                    target_slot = matches[0].view(1)
-                    slot_losses.append(F.cross_entropy(logits_b[bi].unsqueeze(0), target_slot))
-                    pred_slot = int(logits_b[bi].argmax(dim=-1).item())
-                    slot_total += 1
-                    if pred_slot == int(target_slot.item()):
-                        slot_correct += 1
-            if not slot_losses:
-                return None, 0.0
-            return torch.stack(slot_losses).mean(), float(slot_correct / max(1, slot_total))
+                    target_slot = int(matches[0].item())
+                    if answer_mask is not None and answer_mask.shape[1] == seq_len:
+                        pos_idx = torch.nonzero(answer_mask[bi] > 0, as_tuple=False).squeeze(-1)
+                    else:
+                        pos_idx = torch.arange(seq_len, device=logits_btk.device)
+                    if pos_idx.numel() == 0:
+                        continue
+                    sel_logits = logits_btk[bi, pos_idx, :]  # [P, K]
+                    targets = torch.full(
+                        (sel_logits.size(0),),
+                        target_slot,
+                        dtype=torch.long,
+                        device=sel_logits.device,
+                    )
+                    pos_losses.append(F.cross_entropy(sel_logits, targets))
+                    preds = sel_logits.argmax(dim=-1)
+                    cond_correct += int((preds == target_slot).sum().item())
+                    cond_total += int(preds.numel())
+                    first_total += 1
+                    if int(preds[0].item()) == target_slot:
+                        first_correct += 1
+            if not pos_losses:
+                return None, 0.0, 0.0, 0.0
+            cond_acc = float(cond_correct / max(1, cond_total))
+            e2e_acc = float(cond_correct / max(1, cond_total)) * float(first_total / max(1, e2e_total))
+            first_acc = float(first_correct / max(1, first_total))
+            return torch.stack(pos_losses).mean(), cond_acc, e2e_acc, first_acc
+
+        def compute_free_retrieval_hit_rate(self, gold_bank_indices: torch.Tensor) -> float:
+            """Fraction of eligible gold rows retrieved in live top-k BEFORE Phase-1 patching."""
+            if not self._last_free_retrieved_indices:
+                return 0.0
+            hits = 0
+            total = 0
+            n_bank = self.memory_bank.keys.size(0) if self.memory_bank is not None else 0
+            for layer_idx in self.tap_layers:
+                top_idx_b = self._last_free_retrieved_indices.get(layer_idx)
+                if top_idx_b is None:
+                    continue
+                for bi in range(top_idx_b.size(0)):
+                    g_id = int(gold_bank_indices[bi].item())
+                    if g_id < 0 or (self.memory_bank is not None and (g_id >= n_bank or not bool(self.memory_bank.active_mask[g_id].item()))):
+                        continue
+                    total += 1
+                    if bool((top_idx_b[bi] == g_id).any().item()):
+                        hits += 1
+            return float(hits / max(1, total))
 
     class TinySyntheticDecoderLayer(nn.Module):
         def __init__(self, d_model: int) -> None:
@@ -699,19 +776,24 @@ def compare_approach2_vs_approach1(
         for i, gold in enumerate(gold_records):
             key = str(gold.get("id", gold.get("query_id", i)))
             pred = pred_map.get(key, {})
-            pred_text = str(pred.get("prediction") or pred.get("output") or "")
+            raw_pred_text = str(pred.get("prediction") or pred.get("output") or "")
+            # Answer-only extraction (strips <mem_result>, <mem_query>, etc.) so injected
+            # evidence never inflates Approach 1 symbol fidelity or answer token F1!
+            answer_only = extract_final_answer_text(raw_pred_text)
             expected_ans = str(gold.get("expected_answer", "") or "")
 
-            # Exact-symbol fidelity
+            # Exact-symbol fidelity (strict word-boundary match on answer prose only)
             syms = set(gold.get("expected_symbols", []) or [])
             if not syms and expected_ans:
                 syms = extract_expected_symbols(expected_ans)
             if syms:
-                sym_scores.append(sum(1 for s in syms if s in pred_text) / len(syms))
+                sym_scores.append(
+                    sum(1 for s in syms if _symbol_present_exact(s, answer_only)) / len(syms)
+                )
 
-            # Answer F1
+            # Answer F1 (on answer prose only)
             if expected_ans:
-                f1_scores.append(_token_f1(pred_text, expected_ans))
+                f1_scores.append(_token_f1(answer_only, expected_ans))
 
             # Memory recall@K if retrieved_ids & gold_ids are provided
             gold_ids = {str(x) for x in (gold.get("gold_ids") or [])}
@@ -819,10 +901,12 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
         ).to(device)
         model.assert_base_decoder_frozen()
 
-        # Verify step-0 identity preservation (zero-init gate)
+        # Verify step-0 identity preservation against genuinely disabled baseline
         dummy_ids = torch.randint(1, 255, (2, 16), device=device)
         with torch.no_grad():
-            base_logits = base(dummy_ids).logits
+            model._ablation_mode = "disabled"
+            base_logits = model(dummy_ids).logits
+            model._ablation_mode = "learned"
             grafted_logits = model(dummy_ids).logits
             max_diff = float((base_logits - grafted_logits).abs().max().item())
         if max_diff > 1e-6:
@@ -894,11 +978,36 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
         (output_dir / "train_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         return summary
 
+    # Fail-closed bank & training-data integrity checks BEFORE allocating 8B decoder!
+    if not args.memory_bank_f32:
+        raise ValueError("--memory-bank-f32 is required for Approach 2 training")
+    bank_path = Path(args.memory_bank_f32)
+    bank_bytes = bank_path.stat().st_size
+    if bank_bytes == 0 or bank_bytes % (args.mem_dim * 4) != 0:
+        raise ValueError(
+            f"Memory bank {bank_path} size ({bank_bytes} bytes) is not a non-zero multiple of mem_dim*4 ({args.mem_dim * 4})"
+        )
+    bank = FlatF32MemoryBank.from_f32_file(bank_path, dim=args.mem_dim)
+    n_bank = bank.keys.size(0)
+    records = [rec for p in args.train_data for rec in iter_jsonl(Path(p))]
+    if args.max_samples:
+        records = records[: args.max_samples]
+    bad_gold = [
+        r.get("gold_bank_idx")
+        for r in records
+        if r.get("gold_bank_idx") is not None and not (0 <= int(r["gold_bank_idx"]) < n_bank)
+    ]
+    if bad_gold:
+        raise ValueError(
+            f"Found {len(bad_gold)} training records with gold_bank_idx out of bounds for bank size {n_bank}: sample={bad_gold[:5]}"
+        )
+
     # Real HF training path (Nemotron-3.5-Bolt-E4B / Qwen3-4B / Gemma-4-E2B on Blackwell g4)
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
     model_id = args.model
     tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=True)
+    tokenizer.padding_side = "right"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
     hf_cfg = AutoConfig.from_pretrained(model_id)
@@ -920,7 +1029,6 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
         )
     layers = locate_decoder_layers(base)
     d_model = resolve_decoder_hidden_size(base.config)
-    bank = FlatF32MemoryBank.from_f32_file(Path(args.memory_bank_f32), dim=args.mem_dim)
     tap_layers = [int(x) for x in args.tap_layers.split(",") if x.strip()]
 
     model = MindfallApproach2Model(
@@ -935,9 +1043,19 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
     ).to(device)
     model.assert_base_decoder_frozen()
 
-    records = [rec for p in args.train_data for rec in iter_jsonl(Path(p))]
-    if args.max_samples:
-        records = records[: args.max_samples]
+    # Step-0 identity gate on production decoder (disabled vs learned at gate=0.0)
+    with torch.no_grad():
+        sample_ids = tokenizer("Mindfall identity gate.", return_tensors="pt")["input_ids"].to(device)
+        model.eval()
+        model._ablation_mode = "disabled"
+        ref_logits = model(sample_ids).logits.float()
+        model._ablation_mode = "learned"
+        got_logits = model(sample_ids).logits.float()
+        step0_diff = float((ref_logits - got_logits).abs().max().item())
+        if step0_diff > 1e-6:
+            raise AssertionError(f"Production step-0 identity check failed: max_diff={step0_diff}")
+        print(f"[approach2] step-0 identity verified: max_diff={step0_diff:.2e}", flush=True)
+
     init_q_params = {
         k: v.detach().cpu().float().clone() for k, v in model.query_heads.named_parameters()
     }
@@ -969,7 +1087,13 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
             for r in batch_recs:
                 if r.get("messages") and isinstance(r["messages"], list):
                     msgs = r["messages"]
-                    prompt_msgs = [m for m in msgs if str(m.get("role", "")).lower() != "assistant"]
+                    # Keep ALL preceding turns and strip ONLY the final supervised assistant response
+                    last_asst = None
+                    for mi in range(len(msgs) - 1, -1, -1):
+                        if str(msgs[mi].get("role", "")).lower() == "assistant":
+                            last_asst = mi
+                            break
+                    prompt_msgs = msgs[:last_asst] if last_asst is not None else msgs
                     if hasattr(tokenizer, "apply_chat_template") and getattr(
                         tokenizer, "chat_template", None
                     ):
@@ -1037,19 +1161,29 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
             labels = input_ids.clone()
             labels[attention_mask == 0] = -100
 
-            # Build strict causal prompt-only query_mask (1 on prompt tokens, 0 on answer/pad)
-            # AND mask prompt tokens to -100 in labels so LM loss supervises answers only.
+            # Build strict causal prompt-only query_mask via exact token-prefix verification,
+            # mask prompt tokens to -100 in labels (rejecting truncated empty-answer rows),
+            # and shift answer_mask by 1 token to align with causal LM prediction positions!
             query_mask = torch.zeros_like(attention_mask)
-            answer_mask = torch.zeros_like(attention_mask)
             for bi, p_ids in enumerate(p_enc["input_ids"]):
                 seq_len_i = int(attention_mask[bi].sum().item())
-                p_len = min(len(p_ids), max(1, seq_len_i - 1))
+                full_ids_i = input_ids[bi, :seq_len_i].detach().cpu().tolist()
+                # Exact longest common token prefix between prompt and full sequence
+                lcp = 0
+                max_cmp = min(len(p_ids), seq_len_i)
+                while lcp < max_cmp and full_ids_i[lcp] == p_ids[lcp]:
+                    lcp += 1
+                p_len = lcp if lcp > 0 else min(len(p_ids), seq_len_i)
                 query_mask[bi, :p_len] = 1
                 if p_len < seq_len_i:
                     labels[bi, :p_len] = -100
-                    answer_mask[bi, p_len:seq_len_i] = 1
                 else:
-                    answer_mask[bi, :seq_len_i] = 1
+                    # Truncation removed the entire answer — mask out completely!
+                    labels[bi, :] = -100
+            if not (labels != -100).any():
+                continue
+            answer_mask = torch.zeros_like(attention_mask)
+            answer_mask[:, :-1] = (labels[:, 1:] != -100).long()
 
             g_indices = torch.tensor(
                 [
@@ -1093,16 +1227,25 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
             aux_acc = 0.0
             if args.aux_query_loss_weight > 0.0:
                 aux_loss, aux_acc = model.compute_aux_query_loss(g_indices)
-                if aux_loss is not None and torch.isfinite(aux_loss):
+                if aux_loss is not None:
+                    if not torch.isfinite(aux_loss):
+                        raise RuntimeError(f"Non-finite aux_query_loss at step {global_step}")
                     aux_val = float(aux_loss.item())
                     loss = loss + args.aux_query_loss_weight * aux_loss
             aux_attn_val = 0.0
-            attn_gold_acc = 0.0
+            attn_cond_acc = 0.0
+            attn_e2e_acc = 0.0
+            first_tok_acc = 0.0
             if aux_attn_w > 0.0:
-                aux_attn_loss, attn_gold_acc = model.compute_aux_attn_loss(g_indices)
-                if aux_attn_loss is not None and torch.isfinite(aux_attn_loss):
+                aux_attn_loss, attn_cond_acc, attn_e2e_acc, first_tok_acc = (
+                    model.compute_aux_attn_loss(g_indices, answer_mask=answer_mask)
+                )
+                if aux_attn_loss is not None:
+                    if not torch.isfinite(aux_attn_loss):
+                        raise RuntimeError(f"Non-finite aux_attn_loss at step {global_step}")
                     aux_attn_val = float(aux_attn_loss.item())
                     loss = loss + aux_attn_w * aux_attn_loss
+            free_hit = model.compute_free_retrieval_hit_rate(g_indices)
             (loss / args.grad_accum_steps).backward()
             accum += 1
             if accum >= args.grad_accum_steps:
@@ -1123,8 +1266,11 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
                                 "loss": round(losses[-1], 6),
                                 "aux_loss": round(aux_val, 6),
                                 "top1_bank_acc": round(aux_acc, 4),
+                                "free_hit_rate": round(free_hit, 4),
                                 "aux_attn_loss": round(aux_attn_val, 6),
-                                "attn_gold_acc": round(attn_gold_acc, 4),
+                                "attn_cond_acc": round(attn_cond_acc, 4),
+                                "attn_e2e_acc": round(attn_e2e_acc, 4),
+                                "first_tok_attn_acc": round(first_tok_acc, 4),
                                 "gates": {
                                     k: round(float(b.gate.item()), 6)
                                     for k, b in model.cross_attn_blocks.items()
@@ -1147,6 +1293,12 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
                         if dst.exists():
                             shutil.rmtree(dst)
                         shutil.copytree(ckpt_dir, dst)
+        if accum > 0 and (args.max_steps <= 0 or global_step < args.max_steps):
+            torch.nn.utils.clip_grad_norm_(trainable, args.grad_clip)
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            accum = 0
+            global_step += 1
 
     final_dir = output_dir / "final"
     final_dir.mkdir(parents=True, exist_ok=True)
@@ -1209,9 +1361,29 @@ def run_eval_generate(args: argparse.Namespace) -> Dict[str, Any]:
             "--eval-generate requires --adapter-path, --eval-data, and --memory-bank-f32"
         )
 
+    corpus_ids: List[Any] = []
+    active_mask_list: Optional[List[bool]] = None
+    if args.corpus_jsonl:
+        active_mask_list = []
+        for idx, rec in enumerate(iter_jsonl(Path(args.corpus_jsonl))):
+            corpus_ids.append(rec.get("id", rec.get("chunk_id", idx)))
+            active_mask_list.append(str(rec.get("state", "active")) == "active")
+
+    bank_path = Path(args.memory_bank_f32)
+    bank_bytes = bank_path.stat().st_size
+    if bank_bytes == 0 or bank_bytes % (args.mem_dim * 4) != 0:
+        raise ValueError(
+            f"Memory bank {bank_path} size ({bank_bytes} bytes) is not a multiple of mem_dim*4 ({args.mem_dim * 4})"
+        )
+    if active_mask_list is not None and len(active_mask_list) != (bank_bytes // (args.mem_dim * 4)):
+        raise ValueError(
+            f"Corpus length ({len(active_mask_list)}) != memory bank rows ({bank_bytes // (args.mem_dim * 4)})"
+        )
+
     device = "cuda" if torch.cuda.is_available() and not args.cpu else "cpu"
     model_id = args.model
     tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=True)
+    tokenizer.padding_side = "right"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
     hf_cfg = AutoConfig.from_pretrained(model_id)
@@ -1234,7 +1406,9 @@ def run_eval_generate(args: argparse.Namespace) -> Dict[str, Any]:
 
     layers = locate_decoder_layers(base)
     d_model = resolve_decoder_hidden_size(base.config)
-    bank = FlatF32MemoryBank.from_f32_file(Path(args.memory_bank_f32), dim=args.mem_dim)
+    bank = FlatF32MemoryBank.from_f32_file(
+        bank_path, dim=args.mem_dim, active_mask=active_mask_list
+    )
     tap_layers = [int(x) for x in args.tap_layers.split(",") if x.strip()]
 
     model = MindfallApproach2Model(
@@ -1252,11 +1426,6 @@ def run_eval_generate(args: argparse.Namespace) -> Dict[str, Any]:
     model.assert_base_decoder_frozen()
     model._ablation_mode = getattr(args, "eval_ablation", "learned")
     model = model.to(device).eval()
-
-    corpus_ids: List[Any] = []
-    if args.corpus_jsonl:
-        for idx, rec in enumerate(iter_jsonl(Path(args.corpus_jsonl))):
-            corpus_ids.append(rec.get("id", rec.get("chunk_id", idx)))
 
     eval_records = list(iter_jsonl(Path(args.eval_data)))
     if args.max_samples:
@@ -1399,9 +1568,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="learned",
         help="Memory ablation mode for --eval-generate",
     )
-    p.add_argument("--aux-query-loss-weight", type=float, default=0.5, help="InfoNCE contrastive loss weight on MidLayerQueryHead")
-    p.add_argument("--aux-attn-loss-weight", type=float, default=0.0, help="Cross-attention gold-slot supervision weight on retrieval layers")
-    p.add_argument("--phase1-warmup-steps", type=int, default=0, help="Phase-1 steps with gold-slot inclusion before Phase-2 free retrieval")
+    p.add_argument("--aux-query-loss-weight", type=float, default=0.5, help="Query-to-key InfoNCE contrastive loss weight on MidLayerQueryHead")
+    p.add_argument("--aux-attn-loss-weight", type=float, default=0.25, help="Per-position cross-attention gold-slot supervision weight on retrieval layers")
+    p.add_argument("--phase1-warmup-steps", type=int, default=100, help="Phase-1 steps with eligible gold-slot inclusion before Phase-2 free retrieval")
     p.add_argument("--out-preds", type=str, default=None, help="Output predictions JSONL for --eval-generate")
     p.add_argument("--gold-eval", type=str, default=None)
     p.add_argument("--approach1-preds", type=str, default=None)
@@ -1418,8 +1587,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_PRIMARY_MODEL,
         help="HF model ID (default: nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16)",
     )
-    p.add_argument("--mem-dim", type=int, default=384)
-    p.add_argument("--tap-layers", type=str, default="12,24")
+    p.add_argument("--mem-dim", type=int, default=768)
+    p.add_argument("--tap-layers", type=str, default="14,28")
     p.add_argument("--num-heads", type=int, default=8)
     p.add_argument("--top-k", type=int, default=8)
     p.add_argument("--max-seq-len", type=int, default=2048)

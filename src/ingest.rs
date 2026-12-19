@@ -64,7 +64,7 @@ fn is_probably_text(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok()
 }
 
-fn list_repo_files(repo_root: &Path) -> Result<Vec<PathBuf>> {
+fn list_repo_files(repo_root: &Path) -> Result<(Vec<PathBuf>, bool)> {
     // Prefer `git ls-files` for git repos. Treat a successful empty `git ls-files`
     // as an empty tracked set rather than silently falling back to untracked files.
     let git_out = Command::new("git")
@@ -75,34 +75,49 @@ fn list_repo_files(repo_root: &Path) -> Result<Vec<PathBuf>> {
     if let Ok(out) = git_out {
         if out.status.success() {
             let mut paths = Vec::new();
+            let mut incomplete = false;
             for slice in out.stdout.split(|b| *b == 0) {
                 if slice.is_empty() {
                     continue;
                 }
-                if let Ok(rel) = std::str::from_utf8(slice) {
-                    let full = repo_root.join(rel);
-                    if full.is_file() {
-                        paths.push(PathBuf::from(rel));
+                match std::str::from_utf8(slice) {
+                    Ok(rel) => {
+                        let full = repo_root.join(rel);
+                        if full.is_file() {
+                            paths.push(PathBuf::from(rel));
+                        }
                     }
+                    Err(_) => incomplete = true,
                 }
             }
             paths.sort();
-            return Ok(paths);
+            return Ok((paths, incomplete));
         }
     }
 
     let mut out = Vec::new();
-    walk_dir_recursive(repo_root, repo_root, &mut out)?;
+    let mut incomplete = false;
+    walk_dir_recursive(repo_root, repo_root, &mut out, &mut incomplete);
     out.sort();
-    Ok(out)
+    Ok((out, incomplete))
 }
 
-fn walk_dir_recursive(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    let entries = fs::read_dir(dir)
-        .map_err(|e| MindfallError::Runtime(format!("read_dir {}: {e}", dir.display())))?;
+fn walk_dir_recursive(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, incomplete: &mut bool) {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => {
+            *incomplete = true;
+            return;
+        }
+    };
     for entry in entries {
-        let entry = entry
-            .map_err(|e| MindfallError::Runtime(format!("dir entry {}: {e}", dir.display())))?;
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => {
+                *incomplete = true;
+                continue;
+            }
+        };
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
@@ -114,15 +129,21 @@ fn walk_dir_recursive(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result
         {
             continue;
         }
-        if path.is_dir() {
-            walk_dir_recursive(root, &path, out)?;
-        } else if path.is_file() {
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => {
+                *incomplete = true;
+                continue;
+            }
+        };
+        if meta.is_dir() {
+            walk_dir_recursive(root, &path, out, incomplete);
+        } else if meta.is_file() {
             if let Ok(rel) = path.strip_prefix(root) {
                 out.push(rel.to_path_buf());
             }
         }
     }
-    Ok(())
 }
 
 fn chunk_text_file(rel_path: &str, text: &str) -> Vec<FileChunk> {
@@ -203,7 +224,9 @@ fn load_active_repo_records(
     let mut map = HashMap::new();
     for row in &rows {
         if let Some(rec) = MemoryRecord::from_row(row) {
-            map.insert(rec.symbol_path.clone(), rec);
+            if rec.memory_kind == "code" {
+                map.insert(rec.symbol_path.clone(), rec);
+            }
         }
     }
     Ok(map)
@@ -260,10 +283,9 @@ pub fn sync_repo(
         )));
     }
 
-    let rel_files = list_repo_files(repo_root)?;
+    let (rel_files, mut incomplete_scan) = list_repo_files(repo_root)?;
     let mut current_chunks: BTreeMap<String, FileChunk> = BTreeMap::new();
     let mut files_scanned = 0usize;
-    let mut incomplete_scan = false;
 
     for rel in &rel_files {
         let full = repo_root.join(rel);

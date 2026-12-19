@@ -18,8 +18,9 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.2`).
   `Mindfall-P2c-768d` (`model.safetensors` + `tokenizer.json`, auto-detecting
   `backbone.` / `bert.` / `encoder.` prefixes, CLS pooling + L2 norm).
 - `src/ingest.rs`: `ingest_repo` and `sync_repo` (git-tracked file enumeration,
-  line-numbered chunking, content-hash skip, atomic bi-temporal supersession on
-  edits, tombstoned retirement on deletes).
+  line-numbered chunking, content-hash skip, atomic valid-time supersession on
+  edits, active-head retirement on deletes without inserting a tombstone row,
+  preserving manually authored non-code memories).
 - `src/tokenizer.rs`: code-aware tokenizer preserving scoped identifiers and
   `O(log N)` lazy-compiled `CutoffBm25Index`.
 - `src/protocol.rs`: `<mem_query>`, `<mem_result>`, `<mem_write>`,

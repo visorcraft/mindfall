@@ -6,7 +6,7 @@ All retrieval benchmarks below ran 100% in Rust against `mongreldb-core 0.70.2` 
 
 ## 1. P0 Correctness Suite (`tests/p0_correctness.rs`)
 
-**10/10 PASS** (plus 15 unit/integration tests across protocol, retrieval, runtime/`TriPiBackend`, `CutoffBm25Index`, `CandleBertEmbeddingProvider`, `ingest_repo`/`sync_repo`, and 5 Codex security/correctness regression tests — **25/25 total Rust tests PASS**, plus **26/26 Python training/eval unit tests PASS**):
+**10/10 PASS** (plus 17 unit/integration tests across protocol, retrieval, runtime/`TriPiBackend`, `CutoffBm25Index`, `CandleBertEmbeddingProvider`, `ingest_repo`/`sync_repo`, and 7 Codex concurrency/security/correctness regression tests — **27/27 total Rust tests PASS**, plus **30/30 Python training/eval unit tests PASS**):
 1. Filtered search excludes `superseded`/`expired` and other-tenant/other-repo rows.
 2. Exact condition filters and `BytesPrefix` consistency.
 3. `LearnedRange` matches exhaustive scan before and after flush/reopen.
@@ -72,8 +72,8 @@ Model: `mindfall-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf` (`5.30 GB`, `n_tensors=6
 ### 4.1 v1 (200-step Research Prototype)
 - Frozen `7.94B` `Nemotron-3.5-Bolt-E4B` decoder + `42.6M` trainable params (`163 MB` `approach2_adapter.safetensors`) at tap layers `14, 28`, `Mindfall-P2c-768d` 768d bank, `top_k=8`.
 - Confirmed differentiable joint learning (`loss: 2.5270 -> 0.69–0.95`, `gates={14: 0.0109, 28: 0.0170}`, `query_heads_delta_norm=13.71`, `cross_attn_delta_norm=128.29`).
-- Head-to-head on `eval_locked_120_chat` (unquantized eager PyTorch): Exact-Symbol Fidelity `0.0723` (vs A1 v1 `0.0605`), Answer Token F1 `0.0725` (vs A1 v1 `0.0908`), single-pass latency `p50=5344 ms / p95=5380 ms` (vs A1 multi-hop `p95=10139 ms`).
-- **v1 Diagnosis (addressed in v2):** Without auxiliary contrastive supervision, `MidLayerQueryHead` collapsed to static bank IDs (`memory_recall=0.0000`), and training on Approach 1's XML transcripts caused inline `<mem_result>` hallucinations.
+- Head-to-head on `eval_locked_120_chat` (unquantized eager PyTorch, **provisional** pending rescoring with the hardened answer-only exact-boundary comparator): Exact-Symbol Fidelity `0.0723` (vs A1 v1 `0.0605`), Answer Token F1 `0.0725` (vs A1 v1 `0.0908`), single-pass latency `p50=5344 ms / p95=5380 ms` (vs A1 multi-hop `p95=10139 ms`).
+- **v1 Diagnosis (mitigations implemented in v2, pending measurement):** Without auxiliary contrastive supervision, `MidLayerQueryHead` collapsed to static bank IDs (`memory_recall=0.0000`), and training on Approach 1's XML transcripts caused inline `<mem_result>` hallucinations.
 
-### 4.2 v2 (Causal Prompt-Only Retrieval + InfoNCE Query-Head Supervision + `disabled`/`shuffled`/`learned` Ablations)
-- *Queued immediately after Approach 1 v2 on Blackwell G4 (`9,234` XML-free Q&A pairs, prompt-only `query_mask`, `--aux-query-loss-weight 0.5`, `400` steps). `disabled` / `shuffled` / `learned` ablation results and head-to-head metrics vs. Approach 1 v2 are pending completion.*
+### 4.2 v2 (Causal Prompt-Only Retrieval + Two-Phase Curriculum + Shifted Cross-Attention Supervision)
+- *Queued immediately after Approach 1 v2 on Blackwell G4 (`9,234` XML-free Q&A pairs, exact token-prefix causal `query_mask`, `--phase1-warmup-steps 100`, `--aux-query-loss-weight 0.5`, `--aux-attn-loss-weight 0.25`, `400` steps, gated by a 6-step phase-boundary launch check). `disabled` / `shuffled` / `learned` ablation results and answer-only head-to-head metrics vs. Approach 1 v2 are pending completion.*

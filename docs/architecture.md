@@ -75,14 +75,30 @@ Because `mongreldb-core`'s `SearchRequest` filters a single table, all hard retr
 ### 3.2 Approach 2 — Mid-Layer Cross-Attention Fusion (Research Follow-On)
 - **Architecture (`train/approach2_cross_attn.py`):** Grafts learned `MidLayerQueryHead` (`d_model -> 768`) and `ZeroInitMemoryCrossAttention` (`tanh(gate)` initialized to exact `0.0` for step-0 identity preservation, with a dedicated cross-attention softmax separate from self-attention so updated external facts are not drowned out by parametric priors) onto a 100% frozen `7.94B` `Nemotron-3.5-Bolt-E4B` decoder at tap layers `14, 28` (`42.6M` trainable params), querying a flat `f32` `Mindfall-P2c-768d` memory bank via differentiable top-k `log_softmax` attention bias.
 - **v2 upgrades:**
-  - Prompt-only causal retrieval (`query_mask` preventing answer leakage during training and prefill-only KV-cache retrieval reuse during `generate()`).
-  - `9,234` clean XML-free `(question -> answer)` pairs with explicit symmetric InfoNCE contrastive supervision (`--aux-query-loss-weight 0.5`) and positive-excluded negatives.
-  - **Two-phase retrieval curriculum** (`--phase1-warmup-steps 100`: Phase-1 gold-slot inclusion alongside hard distractors while the query head aligns, followed by Phase-2 100% free live retrieval matching inference) and **retrieval-layer cross-attention supervision** (`--aux-attn-loss-weight 0.25`: supervises `q_proj`/`k_proj` toward the gold slot from step 1 even while `tanh(gate) == 0.0`).
-  - Mandatory `disabled` / `shuffled` / `learned` ablations against the full `63,508`-chunk locked eval bank.
+  - Prompt-only causal retrieval (`query_mask` verified via exact token-prefix equality, preventing answer leakage during training and reusing prefill-only KV-cache retrievals during `generate()`).
+  - `9,234` clean XML-free `(question -> answer)` pairs with explicit query-to-key InfoNCE contrastive supervision (`--aux-query-loss-weight 0.5`), deduplicated in-batch positives, and `active_mask`-scoped negatives.
+  - **Two-phase retrieval curriculum** (`--phase1-warmup-steps 100`: Phase-1 eligible gold-slot inclusion alongside hard distractors while the query head aligns, followed by Phase-2 100% free live retrieval matching inference) and **shifted per-position retrieval-layer cross-attention supervision** (`--aux-attn-loss-weight 0.25`: supervises `q_proj`/`k_proj` at causal prediction positions `labels[:, 1:] != -100` from step 1 even while `tanh(gate) == 0.0`).
+  - Mandatory `disabled` / `shuffled` / `learned` ablations against the full `63,508`-chunk locked eval bank with shared answer-only exact-boundary scoring.
 - **v3 frontier roadmap ("bounded per-query memory attention over an expandable persistent corpus"):**
-  1. Store **multi-slot compressed KV tensors** (`[K=8 chunks × 16 slots = 128 memory tokens]`) alongside each 768d search key (`~24.58–49.15 GB / million chunks` in FP16 across 2 tap layers) so mid-layer cross-attention attends over an expandable persistent corpus at fixed per-query attention cost, paired with an exact-text code-symbol fallback for verbatim identifiers.
-  2. Add a native C++/NPU mid-layer cross-attention hook in TriPi calling `mongreldb-ffi`, enabling a hybrid Approach 1 + 2 runtime (fixed-cost ambient reads + auditable `<mem_write>` / `<mem_supersede>` mutations).
-- **2025–2026 architecture context:** Mindfall Approach 2 sits alongside dedicated cross-attention / KV-injection systems (such as TokenMem's separate cross-attention softmax and two-phase curriculum for counterfactual compliance, SR-KI's retrieval-layer attention supervision and structured KV encoding, M+'s co-trained latent memory pool, and DB-backed KV stores) while differentiating by coupling learned mid-layer cross-attention directly to a live, bi-temporal, RLS-scoped Rust database (`mongreldb-core`), a hybrid code-aware retriever (`Mindfall-P2c-768d`), and a frozen multimodal + DFlash edge backbone.
+  1. **Counterfactual override compliance gate (before v3 scaling):** Demonstrate paired override compliance (`Current A -> B override -> Historical A -> Retire B -> Unauthorized -> Shuffled -> Oracle`) proving latent memory overrides frozen parametric priors before committing to v3 multi-slot storage.
+  2. **Multi-slot compressed KV storage budget:** For 2 tap layers, `16` slots/chunk, separate K/V, and FP16 storage ($B_{\text{chunk}} = 2 \times 16 \times 2 \times d_{kv} \times 2$):
+
+     | Bottleneck KV width ($d_{kv}$) | Storage per 1M chunks (FP16) |
+     |---:|---:|
+     | `192` | `24.58 GB` |
+     | `384` | `49.15 GB` |
+     | `768` | `98.30 GB` |
+     | `2,560` (full decoder width) | `327.68 GB` |
+
+     Use a shared compressed latent bottleneck projected into tap-specific K/V after retrieval (benchmarking 4, 8, and 16 slots), keeping original text authoritative for exact identifier recovery.
+  3. **Snapshot-consistent native coupling (TriPi + `mongreldb-ffi`):** Use a single authorized read snapshot per generation segment, cache retrieved tensors by scope/snapshot/layer/revision (invalidating on mutation), keep authorization and transaction execution strictly in Rust, and commit speculative-decode mutations only after target-model acceptance.
+
+```text
+Frozen Decoder (Nemotron-3.5-Bolt-E4B + DFlash + mmproj)
+    ├── Tap 14 -> scoped snapshot retrieval -> compressed memory cross-attention
+    ├── Tap 28 -> scoped snapshot retrieval -> compressed memory cross-attention
+    └── Generated <mem_write> / <mem_supersede> -> Rust ProtocolExecutor -> MongrelDB
+```
 
 ---
 

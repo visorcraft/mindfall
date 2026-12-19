@@ -185,19 +185,24 @@ class FlatFileMemoryBank:
             qv = query_vec / max(1e-12, float(np.linalg.norm(query_vec)))
             dense_scores = self.norm_embeddings @ qv
 
-        # Strict scope enforcement: try the model's explicit (repo, prefix) first;
-        # if an explicit string alias does not match the numeric repo_id schema, fall back
-        # ONLY to the eval record's authorized ProtocolContext (default_repo, default_prefix).
-        # Never drop repository/prefix isolation to an unrestricted (None, None) corpus scan.
+        # Strict scope enforcement: never widen an unauthorized explicit repo filter.
+        # Only fall back to default_repo when repo is omitted OR when repo is a string alias
+        # matching a known domain/repo label while default_repo is the numeric repo_id.
         filter_attempts: List[Tuple[Optional[str], Optional[str]]] = []
         if default_repo is not None:
-            # Always keep authorized repo scope when default_repo is provided
-            eff_repo = repo if (repo == default_repo) else default_repo
+            if repo is None or repo == "" or repo == default_repo:
+                eff_repo: Optional[str] = default_repo
+            elif not repo.isdigit():
+                # Non-numeric string alias (e.g. "mongreldb") mapped to authorized default_repo
+                eff_repo = default_repo
+            else:
+                # Explicit numeric repo mismatch: keep explicit repo so unauthorized access returns []
+                eff_repo = repo
             eff_prefix = prefix if prefix else default_prefix
             filter_attempts.append((eff_repo, eff_prefix))
-            if eff_prefix is not None and default_prefix is not None and eff_prefix != default_prefix:
+            if eff_repo == default_repo and eff_prefix is not None and default_prefix is not None and eff_prefix != default_prefix:
                 filter_attempts.append((default_repo, default_prefix))
-            elif eff_prefix is not None and default_prefix is None:
+            elif eff_repo == default_repo and eff_prefix is not None and default_prefix is None:
                 filter_attempts.append((default_repo, None))
         else:
             filter_attempts.append((repo, prefix))
@@ -272,7 +277,7 @@ def _extract_expected_supersede_ids(gold: Dict[str, Any]) -> Set[str]:
     return ids
 
 
-def _strip_all_control_spans_for_answer(text: str) -> str:
+def extract_final_answer_text(text: str) -> str:
     """Return strictly the model's answer prose with all control & result spans removed."""
     s = MEM_RESULT_FULL_RE.sub(" ", text)
     s = MEM_QUERY_FULL_RE.sub(" ", s)
@@ -282,10 +287,16 @@ def _strip_all_control_spans_for_answer(text: str) -> str:
     return s
 
 
-def _exact_symbol_present(symbol: str, text: str) -> bool:
+_strip_all_control_spans_for_answer = extract_final_answer_text
+
+
+def _symbol_present_exact(symbol: str, text: str) -> bool:
     """Exact code-token boundary check so 'Foo' does NOT match 'FooBar'."""
     pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(symbol)}(?![A-Za-z0-9_])")
     return bool(pat.search(text))
+
+
+_exact_symbol_present = _symbol_present_exact
 
 
 def _extract_citations_with_offsets(text: str) -> List[Tuple[int, str]]:
@@ -360,17 +371,23 @@ def score_single_prediction(
     else:
         mode_correct = any(q.valid and q.mode == expected_mode for q in queries)
 
-    # 3. Temporal routing accuracy (evaluated only on temporal examples)
+    # 3. Temporal routing accuracy (exact integer nanosecond equality — never substring!)
     is_temporal = expected_mode == "as_of" or gold.get("as_of_ts") is not None
     temporal_correct: Optional[bool] = None
     if is_temporal:
         expected_as_of = gold.get("as_of_ts")
         matched = False
         for q in queries:
-            if q.valid and q.mode == "as_of" and q.as_of:
-                if expected_as_of is None or str(expected_as_of) in str(q.as_of):
+            if q.valid and q.mode == "as_of" and q.as_of is not None:
+                if expected_as_of is None:
                     matched = True
                     break
+                try:
+                    if int(str(q.as_of).strip()) == int(str(expected_as_of).strip()):
+                        matched = True
+                        break
+                except ValueError:
+                    pass
         temporal_correct = matched
 
     # 4. <mem_supersede> precision / recall
@@ -744,16 +761,24 @@ def build_hf_generator(model_path: str, max_new_tokens: int, bf16: bool):
 
     def generate(prompt_text: str) -> str:
         inputs = tokenizer(prompt_text, return_tensors="pt").to(device)
+        gen_kwargs: Dict[str, Any] = {
+            "max_new_tokens": max_new_tokens,
+            "do_sample": False,
+            "pad_token_id": tokenizer.eos_token_id,
+        }
         with torch.no_grad():
-            out = model.generate(
-                **inputs,
-                max_new_tokens=max_new_tokens,
-                do_sample=False,
-                pad_token_id=tokenizer.eos_token_id,
-            )
+            try:
+                # Stop immediately when </mem_query> closes so closed-loop latency isn't inflated
+                out = model.generate(
+                    **inputs,
+                    stop_strings=["</mem_query>"],
+                    tokenizer=tokenizer,
+                    **gen_kwargs,
+                )
+            except TypeError:
+                out = model.generate(**inputs, **gen_kwargs)
         new_tokens = out[0, inputs["input_ids"].shape[1] :]
         text = tokenizer.decode(new_tokens, skip_special_tokens=False)
-        # Truncate immediately after </mem_query> so the runtime injects <mem_result>
         end_tag = "</mem_query>"
         idx = text.find(end_tag)
         if idx != -1:
