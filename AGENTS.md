@@ -29,21 +29,30 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.3`).
 - `src/retrieval.rs`: gated P2 retrieval modules (authorized 1-hop / bounded
   PPR graph expansion, RaBitQ quantizer prototype, chronological episodic
   utility EMA).
+- `src/reranker.rs` (`feat/v0.2-reranker-and-v3`): opt-in pure-Rust Stage-2
+  reranker (`CandleCrossEncoderReranker` for `ms-marco-MiniLM-L-6-v2` +
+  `LexicalSymbolReranker` exact-symbol sidecar scorer).
 - `src/runtime.rs`, `src/bin/mindfall_runtime.rs`: unified native Rust runtime
-  supporting `TriPiBackend` (CLI + HTTP/1.1 `POST /v1/chat/completions` with
-  `GET /v1/models` auto-discovery, `enable_thinking: false`, and opt-in
-  `/v1/completions`; `--drafter --drafter-k 3` and `--mmproj`), feature-gated
-  `llama-ffi` (`llama.h`), `--embedder-dir`, `--ingest-repo`, `--sync-repo`,
-  `--repl`, and OpenAI-compatible `--serve`.
+  supporting `TriPiBackend` (CLI + HTTP/1.1 `POST /v1/chat/completions` + Step
+  2+ Gemma4 inline `/v1/completions` continuation with `GET /v1/models`
+  auto-discovery, stop-sequence tag recovery, KV prefix pinning,
+  `enable_thinking: false`, `--drafter --drafter-k 3`, and `--mmproj`),
+  feature-gated `llama-ffi` (`llama.h`), `--embedder-dir`, `--ingest-repo`,
+  `--sync-repo`, `--repl`, and OpenAI-compatible `--serve`. On
+  `feat/v0.2-reranker-and-v3`, also supports opt-in `--reranker-dir` and
+  `--consolidate` (single-txn atomic idle episodic consolidation).
 - `src/bin/p1_ladder.rs`: controlled `R0 -> R9` (+ `R7m` MinHash ablation)
   retrieval benchmark harness with paired bootstrap 95% CIs.
+- `src/bin/mindfall_bench_retrieval.rs` (`feat/v0.2-reranker-and-v3`): 63.5K
+  locked-corpus pure-Rust retrieval & Stage-2 reranker benchmark harness.
 - `tests/`: 10-test P0 correctness suite (`p0_correctness.rs`), plus protocol,
-  retrieval, runtime, and embedder/ingest integration tests.
+  retrieval, runtime, embedder/ingest, and (`feat/v0.2-reranker-and-v3`)
+  `reranker_tests.rs` integration suites.
 - `train/`: strictly offline GPU training, dataset preparation, evaluation, and
   GGUF export scripts (`train_retriever_150m.py`, `train_approach1_lora.py`,
   `eval_approach1.py`, `approach2_cross_attn.py`, `build_v2_grounded_datasets.py`,
-  `build_v3_counterfactual_dataset.py`, `squeeze_gguf_2d.py`,
-  `memory_protocol.py`, `test_train_suite.py`).
+  `build_v3_approach1_datasets.py`, `build_v3_counterfactual_dataset.py`,
+  `squeeze_gguf_2d.py`, `memory_protocol.py`, `test_train_suite.py`).
 - `data_scripts/`: commercial-clean, anti-leakage dataset builders and auditor.
 - `docs/`: architecture, protocol specification, verified benchmarks, and TriPi
   ARM64/NPU deployment guide.
@@ -65,23 +74,34 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.3`).
 - **Zero-re-embed separation:** High-frequency access/utility updates go to
   `memory_stats` only (never rewriting `memories` or re-embedding unchanged
   chunks).
-- **Approach 1 multimodal & masking contract:** Primary backbone is
+- **Approach 1 multimodal, weighting & masking contract:** Primary backbone is
   `nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16` (`enable_thinking=False`). LoRA
   must target language-model layers only, keeping `vision_tower`, `audio_tower`,
   and `multi_modal_projector` 100% frozen so merged GGUFs remain drop-in
   compatible with NVIDIA's official `mmproj` and `DFlash` drafter. Every
   `<mem_result>...</mem_result>` span (paired, self-closing, or truncated tail)
-  must be masked to `-100` during SFT.
+  must be masked to `-100` during SFT. Exact-copy weighting
+  (`--symbol-loss-weight 2.5`) is the v3 winner (`+54.6%` exact-symbol fidelity);
+  any future RPO pass must use a frozen post-SFT reference **and** online
+  live-retrieved citation IDs (offline static-ID pairs drift live grounding).
+- **Stage-2 reranker opt-in default (`feat/v0.2-reranker-and-v3`):** Keep Stage-2
+  reranking opt-in (`--reranker-dir` or explicit `<mem_query symbols="...">`) so
+  ordinary queries preserve `Mindfall-P2c-768d` hybrid recall and latency.
 - **TriPi GGUF 2D tensor descriptor requirement:** `llama-quantize` pads tensor
   dims to 4D; always run `train/squeeze_gguf_2d.py` before `tripi-pack-npu`.
 - **`Mindfall-P2c-768d` safetensors prefix:** Fine-tuned retriever weights store
   tensors under `backbone.*`; both Rust (`CandleBertEmbeddingProvider`) and
   Python loaders must detect/strip `backbone.` cleanly.
-- **Approach 2 invariants:** Base decoder stays 100% frozen, cross-attention
-  gates initialize to exact `0.0` (step-0 identity `max_diff <= 1e-6`),
-  `MidLayerQueryHead` guards `attention_mask.shape[1] == h.shape[1]` for
-  1-token KV-cached decode, and training uses differentiable top-k `log_softmax`
-  attention bias + auxiliary InfoNCE query-head supervision.
+- **Approach 2 invariants (v3 / v4):** Base decoder stays 100% frozen,
+  cross-attention gates (scalar in v1–v3, residual-RMS-matched per-channel
+  `[d_model]` in v4 via `--per-channel-gate --rms-match-residual`) initialize to
+  exact `0.0` (step-0 identity `max_diff <= 1e-6`), safetensors checkpoints
+  persist `per_channel_gate` / `rms_match_residual` metadata, `MidLayerQueryHead`
+  guards `attention_mask.shape[1] == h.shape[1]` for 1-token KV-cached decode,
+  v3/v4 use multi-slot compressed KV (`S=16, d_kv=384`), and training combines
+  differentiable top-k `log_softmax` attention bias, auxiliary InfoNCE +
+  cross-attention supervision, and (v4) exact divergent-token counterfactual
+  unlikelihood loss (`--cf-unlikelihood-weight`).
 - **Commercial-clean & anti-leakage hygiene:** Never mix NC/ShareAlike sources
   into commercial training artifacts; never leak `has_answer` labels, locked
   test IDs, or future git/IDF state into training or chronological replay.

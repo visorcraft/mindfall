@@ -6,7 +6,7 @@ All retrieval ladder benchmarks below ran 100% in Rust against `mongreldb-core 0
 
 ## 1. P0 Correctness Suite (`tests/p0_correctness.rs`)
 
-**10/10 PASS** (plus 20 unit/integration tests across protocol, retrieval, runtime/`TriPiBackend` CLI + `/v1/chat/completions` auto-discovery + fail-closed CLI UX, `CutoffBm25Index`, `CandleBertEmbeddingProvider`, `ingest_repo`/`sync_repo`, and 7 Codex concurrency/security/correctness regression tests — **30/30 total Rust tests PASS**, plus **32/32 Python training/eval unit tests PASS**):
+**10/10 PASS** (plus 31 unit/integration tests across protocol, retrieval, runtime/`TriPiBackend` CLI + `/v1/chat/completions` auto-discovery + fail-closed CLI UX, `CutoffBm25Index`, `CandleBertEmbeddingProvider`, `ingest_repo`/`sync_repo`, Stage-2 reranker / exact-symbol sidecar / write-time dedup / atomic consolidation, and Codex concurrency/security/correctness regressions — **`41/41` x86_64 Rust tests PASS** on `feat/v0.2-reranker-and-v3`, **`33/33` x86_64 Rust tests PASS** on `v0.1.1` `master`, **`8/8` ARM64 release `reranker_tests` PASS in `0.18 s`** on Orange Pi 6 Plus with `+fp16` including real `ms-marco-MiniLM-L-6-v2` scoring, plus **`34/34` Python training/eval unit tests PASS**):
 1. Filtered search excludes `superseded`/`expired` and other-tenant/other-repo rows.
 2. Exact condition filters and `BytesPrefix` consistency.
 3. `LearnedRange` matches exhaustive scan before and after flush/reopen.
@@ -40,6 +40,19 @@ Comparing frozen `BAAI/bge-small-en-v1.5` (384d, MIT) against our fine-tuned `Mi
 - **RaBitQ DEFERRED at 52K scale:** Dense HNSW fits in `3.24 GB` Peak RSS / `1.21 GB` disk (`935.5 chunks/s` ingest); standalone RaBitQ (`src/retrieval.rs`) stays ready for 1M+ scale.
 - **MinHash:** Write-time dedup only (`R7m - R7 = +0.0000`).
 - **Lineage Cap:** Optional / exact-dupe-only (unconditional cap regressed `nDCG@10` by `-0.18` to `-0.21`).
+
+### 2.1 `v0.2.0` Pure-Rust Retrieval Benchmark (`63,508`-Chunk Locked Corpus, `feat/v0.2-reranker-and-v3`)
+
+Measured 100% in Rust (`src/bin/mindfall_bench_retrieval.rs`, `mongreldb-core 0.70.3`, `Mindfall-P2c-768d`) across `120` stratified queries over the full `63,508`-chunk unseen locked corpus, after adding the `MindfallStore::get_memories` per-ID point-lookup fast path (cutting scattered 30-ID fetch latency `~10×` from `11.36 s` to `1.19 s`):
+
+| Mode (`120` stratified queries, `63,508` chunks) | Recall@3 | Recall@5 | Hit@10 | nDCG@10 | MRR@10 | Stale@10 | p50 / p95 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`v0.1.1` Hybrid Baseline** (`Mindfall-P2c-768d` + BM25 RRF) | **`0.4130`** | **`0.4788`** | **`0.5917`** | **`0.4243`** | **`0.4183`** | **`0.0000`** | **`109.8 / 301.1`** |
+| **`v0.2.0` 2.5× Symbol Boost + `LexicalSymbolReranker`** | `0.3607` | `0.3977` | `0.5500` | `0.3644` | `0.3545` | `0.0000` | `1,188.7 / 5,436.9` |
+| **`v0.2.0` 2.5× Symbol Boost + `ms-marco-MiniLM-L-6-v2` (Candle)** | `0.3336` | `0.3820` | `0.5500` | `0.3716` | `0.3698` | `0.0000` | `6,946.9 / 11,142.6` |
+
+- **Data-Driven Gate Decision (`c398d3e`):** Unconditional lexical or MS-MARCO reranking degraded non-code domains relative to our domain-tuned `Mindfall-P2c-768d` hybrid retriever while adding `1–7 s` latency. Stage-2 reranking is therefore **opt-in by default** (active when `--reranker-dir` is explicitly configured or when `<mem_query symbols="...">` requests exact-symbol refinement), keeping ordinary queries on the fast `v0.1.1` hybrid path (`p50 = 109.8 ms`).
+- **ARM64 Verification:** Pure-Rust Candle `ms-marco-MiniLM-L-6-v2` (`87 MB`, Apache-2.0) passed **`8/8` release `reranker_tests` in `0.18 s`** on `agent-orange` (`aarch64` `+fp16`).
 
 ---
 
@@ -90,6 +103,26 @@ Model: `mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf` (`5.30 GB`) packed di
 
 *Resolved in `v0.1.1`: The `v0.1.0` `HTTP 400` in `--tripi-server` mode is fixed via `GET /health` + `GET /v1/models` auto-discovery, `/v1/chat/completions` + Step 2+ Gemma4 inline `/v1/completions` continuation, stop-sequence tag recovery (gated strictly on `finish_reason == "stop"`), KV prefix pinning (`pin_prefix: true`, `conversation_id`), bounded multi-threaded `--serve` concurrency, and clean `final_answer` sanitization.*
 
+### 3.5 v3 (`adapter_sft` Winner: Exact-Copy Weighted SFT `--symbol-loss-weight 2.5` + Frozen-SFT-Ref RPO Ablation)
+Trained on Blackwell G4 (`NVIDIA RTX PRO 6000 Blackwell Server Edition`, `14,774` audited trajectories via `train/build_v3_approach1_datasets.py`, `461` SFT steps with `--symbol-loss-weight 2.5`, `final_loss=0.3907`, `26,392` `<mem_result>` spans / `10,444,481` tokens masked strictly to `-100`, `5,265,713` supervised tokens out of `21,112,410` total tokens), plus a `120`-step Frozen-SFT-Ref RPO ablation (`ref_mode="frozen_sft"`, `rpo_alpha=0.1`, `final_loss=0.6507`, `mean_margin=1.0014`). Evaluated closed-loop on `dev_120` and unseen `locked_120_chat` (`63,508` chunks) under the hardened answer-only exact-boundary comparator:
+
+| Metric (`locked_120_chat` unless noted) | v1 (`r=16`) | v2 Clean (`adapter_sft`) | **v3 Winner (`adapter_sft`, `w_sym=2.5`)** | v3 Ablation (`adapter_rpo`) |
+|---|---:|---:|---:|---:|
+| **Exact-symbol fidelity (answer-only, `n=56`)** | `0.0605` | `0.2408` `[0.1461, 0.3379]` | **`0.3723`** `[0.2652, 0.4883]` (**`+54.6%`** vs v2, **`6.15×`** vs v1) | `0.3188` `[0.2084, 0.4313]` |
+| **Answer Token F1** | `0.0908` | `0.1986` | **`0.2246`** (**`+13.1%`** vs v2, **`2.47×`** vs v1) | `0.2097` |
+| **Mode routing accuracy** | `0.7000` | `0.7833` `[0.7083, 0.8500]` | **`0.8583`** `[0.8000, 0.9167]` (**`+7.50 pts`** vs v2) | `0.7083` `[0.6250, 0.7917]` |
+| **Citation grounding rate (micro, chronological)** | `0.0000` | **`0.9800`** (`0.0200` hall.) | **`0.9652`** (`111/115` grounded, `0.0348` hall., `gold_cite_rec=0.3167`) | `0.1290` (`0.8710` hall.) |
+| **Memory recall (live 63.5K bank)** | — | **`0.7008`** | **`0.6921`** | `0.5837` |
+| **`<mem_query>` syntax validity (example)** | `0.9417` | **`0.9917`** `[0.9750, 1.0000]` | **`0.9583`** `[0.9167, 0.9917]` | `0.9333` `[0.8833, 0.9750]` |
+| **Abstention accuracy** | `0.9833` | **`0.9833`** | **`0.9833`** `[0.9583, 1.0000]` | `0.9833` `[0.9583, 1.0000]` |
+| **`dev_120` syntax / mode / `as_of` / abstain** | `0.99 / 0.99 / 1.00 / 1.00` | **`1.00 / 1.00 / 1.00 / 1.00`** | **`1.00 / 1.00 / 1.00 / 1.00`** | `0.9917 / 0.9917 / 1.00 / 1.00` |
+| **Eval latency p50 / p95 ms (G4 eager)** | — | — | `4,873.7 / 13,948.9` | `7,527.0 / 14,018.7` |
+
+- **Key Findings:**
+  1. **Winner `adapter_sft`:** Up-weighting exact symbol/path/date/number tokens (`--symbol-loss-weight 2.5`) delivered a **`+54.6%`** relative jump in answer-only exact-symbol fidelity (`0.2408 -> 0.3723`), **`+13.1%`** in Answer Token F1 (`0.1986 -> 0.2246`), and **`+7.50 pts`** in unseen mode routing (`0.7833 -> 0.8583`) while preserving `96.52%` live citation grounding and `1.0000` `dev_120` control scores.
+  2. **RPO Ablation Finding:** Freezing the post-SFT reference with `rpo_alpha=0.1` completely eliminated v2 DPO's syntax collapse (`dev_120` micro syntax `0.9885` vs. v2's `0.0435`), but training on offline static-ID preference pairs caused live citation-ID drift (`0.1290` grounding) — proving future RPO must sample online live-retrieved citation IDs.
+- **Exported GGUF:** `mindfall-v3-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf` (`5,302,275,936 B`, `666/666` tensors auto-squeezed to 2D via `train/squeeze_gguf_2d.py`, `sha256: b37bd040effa8551cb23847b74415be6687a3ac7c304d5934c4418fc9fb1e284`). Live `agent-orange` `TNPU0004` + `tripi-server` verification will be appended after download and dual-NAS archival finish.
+
 ---
 
 ## 4. Approach 2 (Mid-Layer Cross-Attention Fusion)
@@ -137,4 +170,17 @@ Trained on Blackwell G4 (`800` steps, `phase1=150`, `S=16` frozen layer-14 span-
 | **Approach 2 v3 — `shuffled`** (control) | `0.0000` | `0.1480` | `0.0524` | `1,922 / 6,982` |
 | **Approach 2 v3 — `disabled`** (frozen base) | `0.0000` | `0.1045` | `0.0569` | `4,374 / 6,831` |
 
-**Honest v3 Verdict:** `MidLayerQueryHead` + bi-temporal/RLS `active_mask` achieved **`98.0%`** retrieval recall on unseen counterfactual overrides, **`100.0%`** zero-leakage on `retire_b`/`unauthorized`, and a **`+58%`** relative recall lift on the 63.5K locked corpus (`0.0542 -> 0.0854`, `p50=1,732 ms`). However, `oracle` counterfactual compliance remained `0.0000` because a `2%`-open scalar gate (`|gate| ≈ 0.02`) over mean-pooled slots cannot override frozen parametric priors with verbatim novel tokens — establishing **Approach 1** as the production exact-recall workhorse while isolating reader-gate bandwidth (per-head gating / direct token-level KV injection) as the remaining Approach 2 research frontier.
+**Honest v3 Verdict:** `MidLayerQueryHead` + bi-temporal/RLS `active_mask` achieved **`98.0%`** retrieval recall on unseen counterfactual overrides, **`100.0%`** zero-leakage on `retire_b`/`unauthorized`, and a **`+58%`** relative recall lift on the 63.5K locked corpus (`0.0542 -> 0.0854`, `p50=1,732 ms`). However, `oracle` counterfactual compliance remained `0.0000` because a `2%`-open scalar gate (`|gate| ≈ 0.02`) over mean-pooled slots cannot override frozen parametric priors with verbatim novel tokens — establishing **Approach 1** as the production exact-recall workhorse while isolating reader-gate bandwidth (per-channel RMS-matched gating + divergent-token counterfactual unlikelihood) as the Approach 2 v4 target.
+
+### 4.4 v4 (In Progress on Blackwell G4 — Targeting the Counterfactual Override Barrier)
+Implemented in `dca459e` (`feat/v0.2-reranker-and-v3`, `34/34` unit tests passing locally and on Blackwell G4) and actively training on Blackwell G4 (`1,000` steps, `phase1=200`, `bf16`):
+
+- **Targeted v3 → v4 Architecture Upgrades:**
+  1. **Earlier token-preserving slots (`--slot-encoder-layer 8`, `S=16`, `d_kv=384`):** Extracts shallower layer-8 frozen representations to retain richer lexical/verbatim token identity before deep semantic pooling.
+  2. **3 mid-to-late tap layers (`--tap-layers 14,26,38`):** Adds a late-layer tap (`38`) close to the LM head so retrieved verbatim overrides can directly steer output logits.
+  3. **Residual-RMS-matched per-channel zero-init gate (`--per-channel-gate --rms-match-residual`, `[d_model]`):** Scales cross-attention output to match the residual stream's RMS before gating with a per-channel `tanh(gate)` initialized to exact `0.0` (verified step-0 identity `max_diff = 0.00e+00`), paired with a dedicated **`10×` gate LR / `weight_decay=0.0`** optimizer parameter group (`--gate-lr-mult 10.0`) and safetensors metadata persistence (`per_channel_gate`, `rms_match_residual`).
+  4. **Answer-weighted CE + exact divergent-token counterfactual unlikelihood (`--answer-loss-weight 4.0`, `--cf-unlikelihood-weight 1.0`):** Up-weights answer tokens `4×` and applies unlikelihood suppression directly at the exact divergent token position (`find_counterfactual_divergence_position`) where stale parametric priors compete with the counterfactual override.
+- **Live Training Telemetry Checkpoint (Blackwell RTX PRO 6000, step `420 / 1,000`, `92%` GPU util):**
+  - Step-0 identity verified: `max_diff = 0.00e+00`.
+  - Per-channel gates opened to `|gate| ≈ 0.0910` (layer 14), `0.1608` (layer 26), and `0.1222` (layer 38) — already **`5×`–`8×` wider** than v3's final step-800 scalar gates (`0.0140` / `-0.0231`), with `cf_ul_loss` actively firing and Phase-2 `top1_bank_acc` reaching `0.50`.
+  - Final Suite 1 (`700` paired 7-condition counterfactual evals) and Suite 2 (`locked_120_chat` `disabled`/`shuffled`/`learned`/`oracle`) numbers will be added here upon completion.
