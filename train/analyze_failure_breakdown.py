@@ -24,6 +24,13 @@ from typing import Any, Dict, List, Set
 MEM_RESULT_RE = re.compile(r"<mem_result\b[^>]*>(.*?)</mem_result>", re.DOTALL)
 MEM_HEADER_ID_RE = re.compile(r"\[mem:(\d+)\b")
 MEM_QUERY_RE = re.compile(r"<mem_query\b[^>]*>.*?</mem_query>", re.DOTALL)
+CITE_ID_RE = re.compile(r"(?:\[mem:(\d+)\]|\[id=(\d+)\]|<cite\s+id=\"(\d+)\"\s*/>)")
+SYMBOL_TOKEN_RE = re.compile(
+    r"\b(?:[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+|"
+    r"[a-z]+[A-Z][A-Za-z0-9_]*|"
+    r"[A-Za-z_][A-Za-z0-9_]*_[A-Za-z0-9_]+|"
+    r"[0-9a-f]{7,40})\b"
+)
 CONTROL_SPAN_RE = re.compile(
     r"<mem_(?:query|result|write|supersede)\b[^>]*>.*?</mem_(?:query|result|write|supersede)>"
     r"|<mem_(?:result|noop)\b[^>]*/\s*>",
@@ -33,6 +40,36 @@ CONTROL_SPAN_RE = re.compile(
 
 def extract_answer_only(transcript: str) -> str:
     return CONTROL_SPAN_RE.sub("", transcript or "").strip()
+
+
+def extract_cited_ids(text: str) -> Set[int]:
+    out: Set[int] = set()
+    for m in CITE_ID_RE.finditer(text or ""):
+        for g in m.groups():
+            if g is not None:
+                out.add(int(g))
+    return out
+
+
+def extract_expected_symbols(gold_row: Dict[str, Any], tr: Dict[str, Any]) -> List[str]:
+    explicit = tr.get("expected_symbols") or gold_row.get("expected_symbols")
+    if explicit:
+        return [str(s) for s in explicit if str(s).strip()]
+    gold_ans = str(
+        gold_row.get("expected_answer")
+        or gold_row.get("gold_answer")
+        or gold_row.get("answer")
+        or ""
+    )
+    if not gold_ans:
+        return []
+    seen: Set[str] = set()
+    syms: List[str] = []
+    for s in SYMBOL_TOKEN_RE.findall(gold_ans):
+        if s not in seen:
+            seen.add(s)
+            syms.append(s)
+    return syms
 
 
 def extract_retrieved_blocks(trace_text: str) -> List[str]:
@@ -88,6 +125,8 @@ def analyze_eval_dir(eval_dir: Path, gold_eval_path: Path | None = None) -> Dict
             "gold_recall_sum": 0.0,
             "gold_cite_given_hit_num": 0,
             "gold_cite_given_hit_den": 0,
+            "gold_ids_retrieved_total": 0,
+            "gold_ids_cited_among_retrieved": 0,
             "citations_total": 0,
             "citations_grounded": 0,
             "hops_sum": 0,
@@ -128,15 +167,8 @@ def analyze_eval_dir(eval_dir: Path, gold_eval_path: Path | None = None) -> Dict
                 or []
             )
         )
-        expected_symbols = [
-            str(s)
-            for s in (
-                tr.get("expected_symbols")
-                or gold_row.get("expected_symbols")
-                or []
-            )
-            if str(s).strip()
-        ]
+        expected_symbols = extract_expected_symbols(gold_row, tr)
+        cited_ids = extract_cited_ids(answer)
         hops = int(ex.get("total_queries", len(MEM_QUERY_RE.findall(transcript))))
 
         for bucket in (overall, by_domain[domain]):
@@ -151,6 +183,8 @@ def analyze_eval_dir(eval_dir: Path, gold_eval_path: Path | None = None) -> Dict
                 if overlap:
                     bucket["any_gold_hit"] += 1
                     bucket["gold_cite_given_hit_den"] += 1
+                    bucket["gold_ids_retrieved_total"] += len(overlap)
+                    bucket["gold_ids_cited_among_retrieved"] += len(overlap & cited_ids)
                     if float(ex.get("gold_citation_recall") or 0.0) > 0.0:
                         bucket["gold_cite_given_hit_num"] += 1
                 else:
@@ -188,6 +222,15 @@ def analyze_eval_dir(eval_dir: Path, gold_eval_path: Path | None = None) -> Dict
             "mean_gold_recall": round(b["gold_recall_sum"] / ng, 4) if ng else None,
             "gold_citation_rate_given_retrieved_gold": (
                 round(b["gold_cite_given_hit_num"] / nhit, 4) if nhit else None
+            ),
+            "gold_ids_retrieved_total": b["gold_ids_retrieved_total"],
+            "gold_ids_cited_among_retrieved": b["gold_ids_cited_among_retrieved"],
+            "gold_id_citation_conversion_rate": (
+                round(
+                    b["gold_ids_cited_among_retrieved"] / b["gold_ids_retrieved_total"], 4
+                )
+                if b["gold_ids_retrieved_total"]
+                else None
             ),
             "grounded_citation_rate": round(b["citations_grounded"] / nc, 4) if nc else None,
             "citations_grounded": b["citations_grounded"],

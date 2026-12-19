@@ -577,7 +577,8 @@ fn main() {
     }
 
     if bench_get_memories {
-        let gm = bench_fresh_reads(&store_v2, &corpus);
+        drop(store_v2);
+        let gm = bench_fresh_reads(&work_dir.join("db_v020"), &corpus);
         eprintln!(
             "[bench] get_memories micro-bench: {}",
             serde_json::to_string_pretty(&gm).unwrap()
@@ -753,6 +754,8 @@ fn eval_protocol_replay(
 struct FreshReadBenchRow {
     pattern: String,
     batch_size: usize,
+    get_memories_db_calls: usize,
+    by_row_ids_db_calls: usize,
     get_memories_cold_ms: f64,
     get_memories_warm_p50_ms: f64,
     by_row_ids_cold_ms: f64,
@@ -762,12 +765,18 @@ struct FreshReadBenchRow {
     parity_ok: bool,
 }
 
-fn bench_fresh_reads(store: &MindfallStore, corpus: &[CorpusRow]) -> Vec<FreshReadBenchRow> {
+fn bench_fresh_reads(db_path: &Path, corpus: &[CorpusRow]) -> Vec<FreshReadBenchRow> {
     let mut id_to_rid: std::collections::HashMap<i64, RowId> = std::collections::HashMap::new();
-    if let Ok(rows) = store.db().rows_for(mindfall::schema::MEMORIES_TABLE, None) {
-        for r in rows {
-            if let Some(Value::Int64(id)) = r.columns.get(&mem_col::ID) {
-                id_to_rid.insert(*id, r.row_id);
+    {
+        let store_map = MindfallStore::open(db_path).expect("open db for row_id map");
+        if let Ok(rows) = store_map
+            .db()
+            .rows_for(mindfall::schema::MEMORIES_TABLE, None)
+        {
+            for r in rows {
+                if let Some(Value::Int64(id)) = r.columns.get(&mem_col::ID) {
+                    id_to_rid.insert(*id, r.row_id);
+                }
             }
         }
     }
@@ -788,34 +797,47 @@ fn bench_fresh_reads(store: &MindfallStore, corpus: &[CorpusRow]) -> Vec<FreshRe
                 .filter_map(|id| id_to_rid.get(id).copied())
                 .collect();
 
-            let t0 = Instant::now();
-            let cold_gm = store.get_memories(&ids).expect("cold get_memories");
-            let gm_cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            // Isolated cold get_memories on a fresh DB open
+            let (cold_gm, gm_cold_ms, gm_warm_p50) = {
+                let store_a = MindfallStore::open(db_path).expect("cold open get_memories");
+                let t0 = Instant::now();
+                let res = store_a.get_memories(&ids).expect("cold get_memories");
+                let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let mut warm = Vec::new();
+                for _ in 0..5 {
+                    let t = Instant::now();
+                    let _ = store_a.get_memories(&ids).expect("warm get_memories");
+                    warm.push(t.elapsed().as_secs_f64() * 1000.0);
+                }
+                warm.sort_by(|a, b| a.total_cmp(b));
+                (res, cold_ms, warm[warm.len() / 2])
+            };
 
-            let mut gm_warm = Vec::new();
-            for _ in 0..5 {
-                let t = Instant::now();
-                let _ = store.get_memories(&ids).expect("warm get_memories");
-                gm_warm.push(t.elapsed().as_secs_f64() * 1000.0);
-            }
-            gm_warm.sort_by(|a, b| a.total_cmp(b));
-
-            let t1 = Instant::now();
-            let cold_rid = store
-                .get_memories_by_row_ids(&rids)
-                .expect("cold get_memories_by_row_ids");
-            let rid_cold_ms = t1.elapsed().as_secs_f64() * 1000.0;
-
-            let mut rid_warm = Vec::new();
-            for _ in 0..5 {
-                let t = Instant::now();
-                let _ = store
+            // Isolated cold get_memories_by_row_ids on a fresh DB open
+            let (cold_rid, rid_cold_ms, rid_warm_p50) = {
+                let store_b = MindfallStore::open(db_path).expect("cold open by_row_ids");
+                let t1 = Instant::now();
+                let res = store_b
                     .get_memories_by_row_ids(&rids)
-                    .expect("warm get_memories_by_row_ids");
-                rid_warm.push(t.elapsed().as_secs_f64() * 1000.0);
-            }
-            rid_warm.sort_by(|a, b| a.total_cmp(b));
+                    .expect("cold get_memories_by_row_ids");
+                let cold_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                let mut warm = Vec::new();
+                for _ in 0..5 {
+                    let t = Instant::now();
+                    let _ = store_b
+                        .get_memories_by_row_ids(&rids)
+                        .expect("warm get_memories_by_row_ids");
+                    warm.push(t.elapsed().as_secs_f64() * 1000.0);
+                }
+                warm.sort_by(|a, b| a.total_cmp(b));
+                (res, cold_ms, warm[warm.len() / 2])
+            };
 
+            let gm_calls = if pattern == "scattered" && ids.len() > 1 {
+                ids.len()
+            } else {
+                1
+            };
             let bytes: usize = cold_rid
                 .values()
                 .map(|r| r.content.len() + r.symbol_path.len())
@@ -824,10 +846,12 @@ fn bench_fresh_reads(store: &MindfallStore, corpus: &[CorpusRow]) -> Vec<FreshRe
             out.push(FreshReadBenchRow {
                 pattern: pattern.to_string(),
                 batch_size: ids.len(),
+                get_memories_db_calls: gm_calls,
+                by_row_ids_db_calls: rids.len(),
                 get_memories_cold_ms: gm_cold_ms,
-                get_memories_warm_p50_ms: gm_warm[gm_warm.len() / 2],
+                get_memories_warm_p50_ms: gm_warm_p50,
                 by_row_ids_cold_ms: rid_cold_ms,
-                by_row_ids_warm_p50_ms: rid_warm[rid_warm.len() / 2],
+                by_row_ids_warm_p50_ms: rid_warm_p50,
                 bytes_materialized: bytes,
                 missing_ids: ids.len().saturating_sub(cold_rid.len()),
                 parity_ok,

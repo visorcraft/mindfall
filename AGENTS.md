@@ -29,8 +29,8 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.3`).
 - `src/retrieval.rs`: gated P2 retrieval modules (authorized 1-hop / bounded
   PPR graph expansion, RaBitQ quantizer prototype, chronological episodic
   utility EMA).
-- `src/reranker.rs` (`feat/v0.2-reranker-and-v3`): opt-in pure-Rust Stage-2
-  reranker (`CandleCrossEncoderReranker` for `ms-marco-MiniLM-L-6-v2` +
+- `src/reranker.rs`: opt-in pure-Rust Stage-2 reranker
+  (`CandleCrossEncoderReranker` for `ms-marco-MiniLM-L-6-v2` +
   `LexicalSymbolReranker` exact-symbol sidecar scorer).
 - `src/runtime.rs`, `src/bin/mindfall_runtime.rs`: unified native Rust runtime
   supporting `TriPiBackend` (CLI + HTTP/1.1 `POST /v1/chat/completions` + Step
@@ -38,19 +38,21 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.3`).
   auto-discovery, stop-sequence tag recovery, KV prefix pinning,
   `enable_thinking: false`, `--drafter --drafter-k 3`, and `--mmproj`),
   feature-gated `llama-ffi` (`llama.h`), `--embedder-dir`, `--ingest-repo`,
-  `--sync-repo`, `--repl`, and OpenAI-compatible `--serve`. On
-  `feat/v0.2-reranker-and-v3`, also supports opt-in `--reranker-dir` and
+  `--sync-repo`, `--repl`, OpenAI-compatible `--serve`, opt-in `--reranker-dir`,
+  source-attributed `--parent-window`, opt-in `--compact-tokens <N>`, and
   `--consolidate` (single-txn atomic idle episodic consolidation).
 - `src/bin/p1_ladder.rs`: controlled `R0 -> R9` (+ `R7m` MinHash ablation)
   retrieval benchmark harness with paired bootstrap 95% CIs.
-- `src/bin/mindfall_bench_retrieval.rs` (`feat/v0.2-reranker-and-v3`): 63.5K
-  locked-corpus pure-Rust retrieval & Stage-2 reranker benchmark harness.
+- `src/bin/mindfall_bench_retrieval.rs`: 63.5K locked-corpus pure-Rust
+  retrieval, Stage-2 reranker, `--replay-protocol`, and isolated cold/warm
+  `--bench-get-memories` benchmark harness.
 - `tests/`: 10-test P0 correctness suite (`p0_correctness.rs`), plus protocol,
-  retrieval, runtime, embedder/ingest, and (`feat/v0.2-reranker-and-v3`)
-  `reranker_tests.rs` integration suites.
-- `train/`: strictly offline GPU training, dataset preparation, evaluation, and
-  GGUF export scripts (`train_retriever_150m.py`, `train_approach1_lora.py`,
-  `eval_approach1.py`, `approach2_cross_attn.py`, `build_v2_grounded_datasets.py`,
+  retrieval, runtime, embedder/ingest, Codex regression, and
+  `reranker_tests.rs` integration suites (`48/48` Rust tests).
+- `train/`: strictly offline GPU training, dataset preparation, evaluation,
+  failure attribution, and GGUF export scripts (`train_retriever_150m.py`,
+  `train_approach1_lora.py`, `eval_approach1.py`, `analyze_failure_breakdown.py`,
+  `approach2_cross_attn.py`, `build_v2_grounded_datasets.py`,
   `build_v3_approach1_datasets.py`, `build_v3_counterfactual_dataset.py`,
   `squeeze_gguf_2d.py`, `memory_protocol.py`, `test_train_suite.py`).
 - `data_scripts/`: commercial-clean, anti-leakage dataset builders and auditor.
@@ -84,9 +86,12 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.3`).
   (`--symbol-loss-weight 2.5`) is the v3 winner (`+54.6%` exact-symbol fidelity);
   any future RPO pass must use a frozen post-SFT reference **and** online
   live-retrieved citation IDs (offline static-ID pairs drift live grounding).
-- **Stage-2 reranker opt-in default (`feat/v0.2-reranker-and-v3`):** Keep Stage-2
-  reranking opt-in (`--reranker-dir` or explicit `<mem_query symbols="...">`) so
-  ordinary queries preserve `Mindfall-P2c-768d` hybrid recall and latency.
+- **Stage-2 reranker opt-in & fast fresh reads (`v0.2.0`):** Keep Stage-2
+  reranking strictly opt-in (`self.reranker.is_some() || !q.symbols.is_empty()` —
+  never triggered by speculative prefetch alone), default
+  `speculative_prefetch = false` unless `--reranker-dir` is configured, and use
+  `search_with_records` + `get_memories_by_row_ids` (with fail-closed
+  `MemoryRecord::from_cells` on scope/temporal fields) for authorized fresh reads.
 - **TriPi GGUF 2D tensor descriptor requirement:** `llama-quantize` pads tensor
   dims to 4D; always run `train/squeeze_gguf_2d.py` before `tripi-pack-npu`.
 - **`Mindfall-P2c-768d` safetensors prefix:** Fine-tuned retriever weights store

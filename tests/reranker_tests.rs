@@ -705,3 +705,182 @@ fn sprint1_fresh_read_parity_source_attributed_parent_window_and_compact_evidenc
         .unwrap();
     assert!(c_out.to_xml().contains("target_exact_symbol_xyz"));
 }
+
+#[test]
+fn sprint1_regression_matrix_candidate_limits_from_cells_fail_closed_and_as_of_reopen() {
+    use mindfall::protocol::{MemQueryOp, QueryMode};
+    use mindfall::schema::mem_col;
+    use mindfall::store::MemoryRecord;
+    use mongreldb_core::Value;
+
+    // 1. MemoryRecord::from_cells fails closed when any scope/temporal field is masked/omitted
+    let incomplete_cells = vec![
+        (mem_col::ID, Value::Int64(1)),
+        (mem_col::TENANT_ID, Value::Int64(1)),
+        (mem_col::REPO_ID, Value::Int64(1)),
+        (mem_col::STATE, Value::Bytes(b"active".to_vec())),
+        // missing VALID_FROM_TS and VALID_TO_TS
+    ];
+    assert!(
+        MemoryRecord::from_cells(&incomplete_cells).is_none(),
+        "from_cells must fail closed when temporal fields are missing"
+    );
+
+    let tmp = tempdir().unwrap();
+    let emb = Arc::new(HashEmbeddingProvider::new(32));
+    {
+        let store = MindfallStore::create(tmp.path(), 32).unwrap();
+        for id in 1..=8 {
+            let body = format!("shared_matrix_term item_{id}");
+            store
+                .insert_memory(&MemoryInput {
+                    id,
+                    tenant_id: 1,
+                    repo_id: 1,
+                    state: "active".into(),
+                    memory_kind: "code".into(),
+                    origin_lineage_id: id,
+                    symbol_path: format!("src/f.rs#chunk{id}"),
+                    content: body.clone(),
+                    dense_vec: Some(emb.embed_one(&body)),
+                    sparse_terms: encode_boosted_sparse_terms(&body, 2.5),
+                    valid_from_ts: 1_000,
+                    valid_to_ts: VALID_OPEN_END,
+                    ingested_at: 1_000,
+                    superseded_by: None,
+                })
+                .unwrap();
+        }
+        // Supersede id=1 at ts=2_000 so old revision covers [1_000, 1_999] and new id=100 covers [2_000, i64::MAX]
+        let new_body = "shared_matrix_term item_1_revised";
+        store
+            .supersede_memory(
+                1,
+                &MemoryInput {
+                    id: 100,
+                    tenant_id: 1,
+                    repo_id: 1,
+                    state: "active".into(),
+                    memory_kind: "code".into(),
+                    origin_lineage_id: 1,
+                    symbol_path: "src/f.rs#chunk1".into(),
+                    content: new_body.into(),
+                    dense_vec: Some(emb.embed_one(new_body)),
+                    sparse_terms: encode_boosted_sparse_terms(new_body, 2.5),
+                    valid_from_ts: 2_000,
+                    valid_to_ts: VALID_OPEN_END,
+                    ingested_at: 2_000,
+                    superseded_by: None,
+                },
+                2_000,
+            )
+            .unwrap();
+        store.flush_all().unwrap();
+    }
+
+    // 2. Reopen DB and verify candidate limits, prefix-scoped parent window, and inclusive as_of boundaries
+    let store = Arc::new(MindfallStore::open(tmp.path()).unwrap());
+    let exec = ProtocolExecutor::new(
+        &store,
+        Some(emb.clone() as Arc<dyn mongreldb_core::EmbeddingProvider>),
+        ProtocolContext {
+            expand_parent_window: true,
+            ..Default::default()
+        },
+    );
+
+    // Ordinary query with limit=2: stage1_candidates <= 2 and stage2_used == false
+    let q_ord = MemQueryOp {
+        mode: QueryMode::Hybrid,
+        repo: None,
+        as_of: None,
+        prefix: None,
+        symbols: Vec::new(),
+        limit: Some(2),
+        query: "shared_matrix_term".into(),
+    };
+    let (_out_ord, tr_ord) = exec
+        .execute_query_with_prefetched_row_ids_traced(&q_ord, &[])
+        .unwrap();
+    assert!(!tr_ord.stage2_used);
+    assert!(tr_ord.stage1_candidates <= 2);
+
+    // Stage 2 active (explicit symbol): stage1_candidates expands beyond limit=2
+    let q_s2 = MemQueryOp {
+        mode: QueryMode::Hybrid,
+        repo: None,
+        as_of: None,
+        prefix: None,
+        symbols: vec!["item_1_revised".into()],
+        limit: Some(2),
+        query: "shared_matrix_term".into(),
+    };
+    let (_out_s2, tr_s2) = exec
+        .execute_query_with_prefetched_row_ids_traced(&q_s2, &[])
+        .unwrap();
+    assert!(tr_s2.stage2_used);
+    assert!(tr_s2.stage1_candidates > 2);
+
+    // Prefix-scoped parent window: prefix="src/f.rs#chunk3" must NOT pull #chunk2 or #chunk4
+    let q_pfx = MemQueryOp {
+        mode: QueryMode::Exact,
+        repo: None,
+        as_of: None,
+        prefix: Some("src/f.rs#chunk3".into()),
+        symbols: Vec::new(),
+        limit: Some(1),
+        query: "item_3".into(),
+    };
+    let (out_pfx, _) = exec
+        .execute_query_with_prefetched_row_ids_traced(&q_pfx, &[])
+        .unwrap();
+    let ProtocolOutcome::Query { hits, .. } = out_pfx else {
+        panic!("expected query");
+    };
+    assert_eq!(hits.len(), 1);
+    assert!(
+        hits[0].neighbors.is_empty(),
+        "prefix-scoped parent window must exclude out-of-prefix siblings"
+    );
+
+    // Inclusive as_of nanosecond boundary: ts=1_999 sees id=1 (not 100); ts=2_000 sees id=100 (not 1)
+    let q_old = exec
+        .execute_span("<mem_query mode=\"as_of\" as_of=\"1999\" limit=\"5\">item_1</mem_query>")
+        .unwrap()
+        .to_xml();
+    assert!(q_old.contains("[mem:1 "));
+    assert!(!q_old.contains("[mem:100 "));
+
+    let q_new = exec
+        .execute_span(
+            "<mem_query mode=\"as_of\" as_of=\"2000\" limit=\"5\">item_1_revised</mem_query>",
+        )
+        .unwrap()
+        .to_xml();
+    assert!(q_new.contains("[mem:100 "));
+    assert!(!q_new.contains("[mem:1 "));
+
+    // Runtime-level prefetch invariance on ordinary query: speculative_prefetch=true vs false -> identical output
+    let script = "<mem_query mode=\"hybrid\" limit=\"2\">shared_matrix_term</mem_query>Done.";
+    let mut rt_off = MindfallRuntime::new(
+        Arc::clone(&store),
+        ScriptedLlamaBackend::from_script(script),
+        Some(emb.clone() as Arc<dyn mongreldb_core::EmbeddingProvider>),
+        RuntimeConfig {
+            speculative_prefetch: false,
+            ..Default::default()
+        },
+    );
+    let mut rt_on = MindfallRuntime::new(
+        Arc::clone(&store),
+        ScriptedLlamaBackend::from_script(script),
+        Some(emb as Arc<dyn mongreldb_core::EmbeddingProvider>),
+        RuntimeConfig {
+            speculative_prefetch: true,
+            ..Default::default()
+        },
+    );
+    let o_off = rt_off.run_turn("shared_matrix_term").unwrap();
+    let o_on = rt_on.run_turn("shared_matrix_term").unwrap();
+    assert_eq!(o_off.events[0].injected_xml, o_on.events[0].injected_xml);
+}

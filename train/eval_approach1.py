@@ -560,6 +560,7 @@ def run_closed_loop_single(
     embed_query_fn: Optional[Callable[[str], np.ndarray]] = None,
     default_repo: Optional[str] = None,
     default_prefix: Optional[str] = None,
+    compact_tokens: int = 0,
 ) -> Tuple[str, float, List[str], List[Tuple[int, List[str]]]]:
     """Execute one closed-loop generation with mid-stream <mem_query> interception.
 
@@ -605,7 +606,11 @@ def run_closed_loop_single(
                     step_ids.append(hid)
                     if hid not in retrieved_ids:
                         retrieved_ids.append(hid)
-            injection = "\n" + format_mem_result(hits) + "\n"
+            injection = (
+                "\n"
+                + format_mem_result(hits, query=latest.body, compact_tokens=compact_tokens)
+                + "\n"
+            )
         transcript += injection
         generated_trace += injection
         injection_events.append((len(generated_trace), step_ids))
@@ -817,6 +822,12 @@ def main() -> None:
     p.add_argument("--max-new-tokens", type=int, default=256)
     p.add_argument("--max-hops", type=int, default=3)
     p.add_argument("--top-k", type=int, default=5)
+    p.add_argument(
+        "--compact-tokens",
+        type=int,
+        default=0,
+        help="Optional match-centered excerpt token budget per hit (0 = Full default)",
+    )
     p.add_argument("--bf16", action="store_true", default=True)
     p.add_argument("--out-dir", type=str, required=True)
     args = p.parse_args()
@@ -889,6 +900,7 @@ def main() -> None:
                     embed_query_fn=embed_query_fn,
                     default_repo=def_repo,
                     default_prefix=def_prefix,
+                    compact_tokens=args.compact_tokens,
                 )
                 latencies.append(lat_ms)
                 score = score_single_prediction(gold, pred_text, injection_events=inj_events)

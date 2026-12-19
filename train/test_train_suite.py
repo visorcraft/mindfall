@@ -1293,5 +1293,80 @@ class TestApproach1V3ExactCopyAndRPO(unittest.TestCase):
         )
 
 
+    def test_sprint1_compact_evidence_and_failure_attribution(self) -> None:
+        import analyze_failure_breakdown as afb
+
+        long_doc = (
+            "file: src/mod.rs (lines 1-80)\n"
+            + "\n".join(f"let pad_a_{i} = {i};" for i in range(30))
+            + "\nfn exact_target_sym_42() -> i64 { 42 }\n"
+            + "\n".join(f"let pad_b_{i} = {i};" for i in range(30))
+        )
+        ex = mp.format_match_centered_excerpt(
+            long_doc, query="where is exact_target_sym_42", symbols=["exact_target_sym_42"], max_tokens=30
+        )
+        self.assertTrue(ex.startswith("file: src/mod.rs (lines 1-80)"))
+        self.assertIn("exact_target_sym_42", ex)
+        self.assertLess(len(ex), len(long_doc) // 2)
+
+        fb = mp.format_match_centered_excerpt(long_doc, query="no_match_zzz", max_tokens=20)
+        self.assertIn("pad_a_0", fb)
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "eval_approach1_results.json").write_text(
+                json.dumps(
+                    {
+                        "per_example": [
+                            {
+                                "id": "1",
+                                "domain": "swe",
+                                "total_queries": 1,
+                                "citations_total": 1,
+                                "citations_grounded": 1,
+                                "gold_citation_recall": 1.0,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (d / "closed_loop_traces.jsonl").write_text(
+                json.dumps(
+                    {
+                        "id": "1",
+                        "retrieved_ids": [10],
+                        "prediction": (
+                            '<mem_query mode="hybrid">sym</mem_query>\n'
+                            '<mem_result>[mem:10] fn exact_target_sym_42()</mem_result>\n'
+                            "Use exact_target_sym_42 [mem:10]."
+                        ),
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            gold_p = d / "gold.jsonl"
+            gold_p.write_text(
+                json.dumps(
+                    {
+                        "query_id": 1,
+                        "domain": "swe",
+                        "gold_ids": [10],
+                        "expected_answer": "Call exact_target_sym_42.",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rep = afb.analyze_eval_dir(d, gold_eval_path=gold_p)
+            ov = rep["overall"]
+            self.assertEqual(ov["any_gold_hit_rate"], 1.0)
+            self.assertEqual(ov["expected_symbols_total"], 1)
+            self.assertEqual(ov["expected_symbols_visible"], 1)
+            self.assertEqual(ov["symbol_copy_rate_given_visible"], 1.0)
+            self.assertEqual(ov["gold_id_citation_conversion_rate"], 1.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
