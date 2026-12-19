@@ -2,8 +2,9 @@ use std::io::{self, BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mindfall::embedder::CandleBertEmbeddingProvider;
 use mindfall::ingest::{ingest_repo, sync_repo};
@@ -315,8 +316,11 @@ fn run_repl_loop<B: LlamaBackend>(
 ) -> mindfall::Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
-    let mut history = String::from(DEFAULT_SYSTEM_PROMPT);
-    history.push('\n');
+    let repl_conv_id = format!("mindfall-repl-{}", default_now_ns());
+    let mut chat_history: Vec<(String, String)> =
+        vec![("system".into(), DEFAULT_SYSTEM_PROMPT.to_string())];
+    let mut flat_history = String::from(DEFAULT_SYSTEM_PROMPT);
+    flat_history.push('\n');
 
     eprintln!("[mindfall_runtime] Interactive REPL ready. Type /quit to exit.");
     loop {
@@ -337,18 +341,22 @@ fn run_repl_loop<B: LlamaBackend>(
         if matches!(trimmed, "/quit" | "/exit" | "quit" | "exit") {
             break;
         }
-        history.push_str("\nUser: ");
-        history.push_str(trimmed);
-        history.push_str("\nAssistant:\n");
+        chat_history.push(("user".into(), trimmed.to_string()));
+        flat_history.push_str("\nUser: ");
+        flat_history.push_str(trimmed);
+        flat_history.push_str("\nAssistant:\n");
         rt.reset_backend()?;
-        let out = rt.run_turn(&history)?;
+        rt.backend_mut()
+            .set_chat_history(&chat_history, Some(&repl_conv_id));
+        let out = rt.run_turn(&flat_history)?;
         if show_trace {
             println!("{}", out.full_transcript);
         } else {
             println!("{}", out.final_answer);
         }
-        history.push_str(&out.final_answer);
-        history.push('\n');
+        chat_history.push(("assistant".into(), out.final_answer.clone()));
+        flat_history.push_str(&out.final_answer);
+        flat_history.push('\n');
     }
     Ok(())
 }
@@ -362,11 +370,12 @@ fn write_http_json(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.flush();
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Option<String>, String)> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let mut header_end = None;
     let mut content_len = 0usize;
+    let mut conv_hdr: Option<String> = None;
     loop {
         let n = stream.read(&mut tmp).ok()?;
         if n == 0 {
@@ -381,6 +390,11 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)>
                     if let Some((k, v)) = line.split_once(':') {
                         if k.trim().eq_ignore_ascii_case("content-length") {
                             content_len = v.trim().parse().unwrap_or(0);
+                        } else if k.trim().eq_ignore_ascii_case("x-conversation-id") {
+                            let cid = v.trim();
+                            if !cid.is_empty() {
+                                conv_hdr = Some(cid.to_string());
+                            }
                         }
                     }
                 }
@@ -403,12 +417,12 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)>
     let method = parts.next()?.to_string();
     let path = parts.next()?.to_string();
     let body = String::from_utf8_lossy(&buf[he..buf.len().min(he + content_len)]).into_owned();
-    Some((method, path, body))
+    Some((method, path, conv_hdr, body))
 }
 
-fn run_http_proxy<B: LlamaBackend>(
+fn run_http_proxy<B: LlamaBackend + 'static>(
     bind_addr: &str,
-    rt: &mut MindfallRuntime<B>,
+    rt: MindfallRuntime<B>,
     show_trace: bool,
 ) -> mindfall::Result<()> {
     let listener = TcpListener::bind(bind_addr)
@@ -416,102 +430,139 @@ fn run_http_proxy<B: LlamaBackend>(
     eprintln!(
         "[mindfall_runtime] OpenAI-compatible Mindfall proxy listening on http://{bind_addr}"
     );
+    let rt_shared = Arc::new(Mutex::new(rt));
 
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else {
             continue;
         };
-        let Some((method, path, body)) = read_http_request(&mut stream) else {
-            continue;
-        };
-        if method == "GET" && (path == "/health" || path == "/v1/models") {
-            write_http_json(
-                &mut stream,
-                "200 OK",
-                r#"{"status":"ok","object":"list","data":[{"id":"mindfall","object":"model"}]}"#,
-            );
-            continue;
-        }
-        if method == "POST" && path == "/v1/chat/completions" {
-            let parsed: serde_json::Value = match serde_json::from_str(&body) {
-                Ok(v) => v,
-                Err(e) => {
-                    write_http_json(
-                        &mut stream,
-                        "400 Bad Request",
-                        &serde_json::json!({"error": format!("invalid json: {e}")}).to_string(),
-                    );
-                    continue;
-                }
+        let rt_clone = Arc::clone(&rt_shared);
+        thread::spawn(move || {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+            let Some((method, path, conv_hdr, body)) = read_http_request(&mut stream) else {
+                return;
             };
-            let mut prompt = String::from(DEFAULT_SYSTEM_PROMPT);
-            prompt.push('\n');
-            if let Some(msgs) = parsed.get("messages").and_then(|m| m.as_array()) {
-                for m in msgs {
-                    let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
-                    let content = m.get("content").and_then(|c| c.as_str()).unwrap_or("");
-                    prompt.push_str(&format!("\n{role}: {content}\n"));
-                }
-            }
-            prompt.push_str("\nassistant:\n");
-
-            if let Err(e) = rt.reset_backend() {
+            if method == "GET" && (path == "/health" || path == "/v1/models") {
                 write_http_json(
                     &mut stream,
-                    "500 Internal Server Error",
-                    &serde_json::json!({"error": e.to_string()}).to_string(),
+                    "200 OK",
+                    r#"{"status":"ok","object":"list","data":[{"id":"mindfall","object":"model"}]}"#,
                 );
-                continue;
+                return;
             }
-            match rt.run_turn(&prompt) {
-                Ok(out) => {
-                    let content = if show_trace {
-                        &out.full_transcript
-                    } else {
-                        &out.final_answer
-                    };
-                    let resp_json = serde_json::json!({
-                        "id": format!("chatcmpl-mindfall-{}", default_now_ns()),
-                        "object": "chat.completion",
-                        "model": "mindfall",
-                        "mindfall_memory_ops": out.events.len(),
-                        "choices": [{
-                            "index": 0,
-                            "message": {
-                                "role": "assistant",
-                                "content": content,
-                            },
-                            "finish_reason": "stop"
-                        }],
-                        "usage": {
-                            "prompt_tokens": out.kv_tokens_ingested,
-                            "completion_tokens": out.tokens_generated,
-                            "total_tokens": out.kv_tokens_ingested + out.tokens_generated
+            if method == "POST" && path == "/v1/chat/completions" {
+                let parsed: serde_json::Value = match serde_json::from_str(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        write_http_json(
+                            &mut stream,
+                            "400 Bad Request",
+                            &serde_json::json!({"error": format!("invalid json: {e}")}).to_string(),
+                        );
+                        return;
+                    }
+                };
+                let conv_id = parsed
+                    .get("conversation_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or(conv_hdr);
+
+                let mut chat_msgs: Vec<(String, String)> = Vec::new();
+                let mut has_sys = false;
+                let mut flat_prompt = String::from(DEFAULT_SYSTEM_PROMPT);
+                flat_prompt.push('\n');
+                if let Some(msgs) = parsed.get("messages").and_then(|m| m.as_array()) {
+                    for m in msgs {
+                        let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+                        let content = m.get("content").and_then(|c| c.as_str()).unwrap_or("");
+                        if role == "system" || role == "developer" {
+                            has_sys = true;
                         }
-                    });
-                    write_http_json(&mut stream, "200 OK", &resp_json.to_string());
+                        chat_msgs.push((role.to_string(), content.to_string()));
+                        flat_prompt.push_str(&format!("\n{role}: {content}\n"));
+                    }
                 }
-                Err(e) => {
+                if !has_sys {
+                    chat_msgs.insert(0, ("system".into(), DEFAULT_SYSTEM_PROMPT.to_string()));
+                }
+                flat_prompt.push_str("\nassistant:\n");
+
+                let Ok(mut guard) = rt_clone.lock() else {
+                    write_http_json(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        r#"{"error":"runtime mutex poisoned"}"#,
+                    );
+                    return;
+                };
+                if let Err(e) = guard.reset_backend() {
                     write_http_json(
                         &mut stream,
                         "500 Internal Server Error",
                         &serde_json::json!({"error": e.to_string()}).to_string(),
                     );
+                    return;
                 }
+                guard
+                    .backend_mut()
+                    .set_chat_history(&chat_msgs, conv_id.as_deref());
+                match guard.run_turn(&flat_prompt) {
+                    Ok(out) => {
+                        let (prompt_tokens, completion_tokens) = guard
+                            .backend()
+                            .last_usage()
+                            .unwrap_or((out.kv_tokens_ingested, out.tokens_generated));
+                        let content = if show_trace {
+                            &out.full_transcript
+                        } else {
+                            &out.final_answer
+                        };
+                        let resp_json = serde_json::json!({
+                            "id": format!("chatcmpl-mindfall-{}", default_now_ns()),
+                            "object": "chat.completion",
+                            "model": "mindfall",
+                            "mindfall_memory_ops": out.events.len(),
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": content,
+                                },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {
+                                "prompt_tokens": prompt_tokens,
+                                "completion_tokens": completion_tokens,
+                                "total_tokens": prompt_tokens + completion_tokens
+                            }
+                        });
+                        write_http_json(&mut stream, "200 OK", &resp_json.to_string());
+                    }
+                    Err(e) => {
+                        write_http_json(
+                            &mut stream,
+                            "500 Internal Server Error",
+                            &serde_json::json!({"error": e.to_string()}).to_string(),
+                        );
+                    }
+                }
+                return;
             }
-            continue;
-        }
-        write_http_json(&mut stream, "404 Not Found", r#"{"error":"not found"}"#);
+            write_http_json(&mut stream, "404 Not Found", r#"{"error":"not found"}"#);
+        });
     }
     Ok(())
 }
 
-fn dispatch_backend<B: LlamaBackend>(
+fn dispatch_backend<B: LlamaBackend + 'static>(
     cli: &CliArgs,
     mut rt: MindfallRuntime<B>,
 ) -> mindfall::Result<()> {
     if let Some(ref bind_addr) = cli.serve {
-        return run_http_proxy(bind_addr, &mut rt, cli.show_trace);
+        return run_http_proxy(bind_addr, rt, cli.show_trace);
     }
     if cli.repl {
         return run_repl_loop(&mut rt, cli.show_trace);

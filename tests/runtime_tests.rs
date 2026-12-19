@@ -6,8 +6,8 @@ use std::thread;
 
 use mindfall::protocol::MemoryControlOp;
 use mindfall::runtime::{
-    HashEmbeddingProvider, MindfallRuntime, RuntimeConfig, ScriptedLlamaBackend, TriPiBackend,
-    TriPiConfig, TriPiMode, TriPiServerEndpoint,
+    HashEmbeddingProvider, LlamaBackend, MindfallRuntime, RuntimeConfig, ScriptedLlamaBackend,
+    TriPiBackend, TriPiConfig, TriPiMode, TriPiServerEndpoint,
 };
 use mindfall::store::MindfallStore;
 use tempfile::tempdir;
@@ -235,7 +235,19 @@ fn tripi_backend_chat_completions_auto_discovers_model_and_injects_mem_results()
     let bodies_srv = Arc::clone(&received_bodies);
 
     let srv = thread::spawn(move || {
-        // 1. Handle GET /v1/models discovery request
+        // 1. Handle GET /health (returns 404 on generic OpenAI server) then GET /v1/models
+        {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.starts_with("GET /health "),
+                "expected GET /health, got: {req}"
+            );
+            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
         {
             let (mut stream, _) = listener.accept().unwrap();
             let mut buf = vec![0u8; 4096];
@@ -258,10 +270,10 @@ fn tripi_backend_chat_completions_auto_discovers_model_and_injects_mem_results()
             stream.write_all(resp.as_bytes()).unwrap();
         }
 
-        // 2. Handle 3 POST /v1/chat/completions steps
+        // 2. Handle 3 POST /v1/chat/completions steps (Step 1 & 2 simulate server stripping stop tag!)
         let replies = [
-            "Saving <mem_write kind=\"note\" symbol=\"tripi.rs\">TriPi chat alignment works</mem_write> UNUSED_TAIL",
-            " Looking up <mem_query mode=\"hybrid\">chat alignment</mem_query> UNUSED_TAIL_2",
+            "Saving <mem_write kind=\"note\" symbol=\"tripi.rs\">TriPi chat alignment works",
+            " Looking up <mem_query mode=\"hybrid\">chat alignment",
             " Grounded answer [mem:1]: TriPi chat alignment works.",
         ];
         for reply in replies {
@@ -280,6 +292,11 @@ fn tripi_backend_chat_completions_auto_discovers_model_and_injects_mem_results()
                 Some("mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf")
             );
             assert_eq!(body["enable_thinking"].as_bool(), Some(false));
+            assert!(
+                body["stop"].as_array().is_some_and(|a| a.len() >= 3),
+                "expected stop array, got: {:?}",
+                body["stop"]
+            );
             bodies_srv.lock().unwrap().push(body);
 
             let resp_body = serde_json::json!({
@@ -287,7 +304,8 @@ fn tripi_backend_chat_completions_auto_discovers_model_and_injects_mem_results()
                     "index": 0,
                     "message": { "role": "assistant", "content": reply },
                     "finish_reason": "stop"
-                }]
+                }],
+                "usage": { "prompt_tokens": 50, "completion_tokens": 12 }
             })
             .to_string();
             let resp = format!(
@@ -368,6 +386,13 @@ fn tripi_backend_surfaces_http_error_body_detail() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let srv = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
         let (mut stream, _) = listener.accept().unwrap();
         let mut buf = vec![0u8; 4096];
         let _ = stream.read(&mut buf);
@@ -482,4 +507,127 @@ fn mindfall_runtime_cli_fails_closed_without_embedder_and_strips_xml_by_default(
     let trace_stdout = String::from_utf8_lossy(&trace_out.stdout);
     assert!(trace_stdout.contains("<mem_write"));
     assert!(trace_stdout.contains("<mem_result"));
+}
+
+#[test]
+fn tripi_backend_uses_gemma4_inline_continuation_and_reports_real_usage() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let step2_prompt: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let step2_clone = Arc::clone(&step2_prompt);
+
+    let srv = thread::spawn(move || {
+        // 1. GET /health returns tripi-server model + arch="gemma4"
+        {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("GET /health "));
+            let body = serde_json::json!({
+                "status": "ok",
+                "model": "mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf",
+                "arch": "gemma4"
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+        // 2. Step 1: POST /v1/chat/completions with structured history + stable conversation_id
+        {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("POST /v1/chat/completions "));
+            let idx = req.find("\r\n\r\n").unwrap();
+            let body: serde_json::Value = serde_json::from_str(&req[idx + 4..]).unwrap();
+            assert_eq!(body["conversation_id"].as_str(), Some("repl-stable-1"));
+            assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+            let resp_body = serde_json::json!({
+                "choices": [{ "message": { "role": "assistant", "content": "<mem_query mode=\"hybrid\">dflash" } }],
+                "usage": { "prompt_tokens": 100, "completion_tokens": 8 }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+        // 3. Step 2: POST /v1/completions with Gemma4 inline <|turn>model\n...<mem_result>...
+        {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 16384];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.starts_with("POST /v1/completions "),
+                "expected inline POST /v1/completions on Step 2, got: {req}"
+            );
+            let idx = req.find("\r\n\r\n").unwrap();
+            let body: serde_json::Value = serde_json::from_str(&req[idx + 4..]).unwrap();
+            assert_eq!(body["conversation_id"].as_str(), Some("repl-stable-1"));
+            *step2_clone.lock().unwrap() = body["prompt"].as_str().unwrap_or("").to_string();
+            let resp_body = serde_json::json!({
+                "choices": [{ "text": "DFlash uses --drafter-k 3." }],
+                "usage": { "prompt_tokens": 140, "completion_tokens": 10 }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    let mut backend = TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: "127.0.0.1".into(),
+            port,
+            model_name: String::new(),
+        },
+        server_endpoint: TriPiServerEndpoint::ChatCompletions,
+        system_prompt: None,
+        pin_prefix: true,
+        conversation_id: None,
+        drafter_path: None,
+        drafter_k: Some(3),
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: None,
+        max_tokens_per_step: 128,
+        extra_cli_args: Vec::new(),
+    });
+    backend.set_chat_history(
+        &[
+            ("system".into(), "You are Mindfall.".into()),
+            ("user".into(), "Check DFlash".into()),
+        ],
+        Some("repl-stable-1"),
+    );
+
+    let mut rt = MindfallRuntime::new(store, backend, Some(embedder), RuntimeConfig::default());
+    let out = rt.run_turn("ignored fallback").unwrap();
+    srv.join().unwrap();
+
+    assert_eq!(out.events.len(), 1);
+    assert!(out.final_answer.contains("DFlash uses --drafter-k 3."));
+    assert_eq!(rt.backend().last_usage(), Some((240, 18)));
+    let p2 = step2_prompt.lock().unwrap();
+    assert!(p2.contains("<|turn>system\nYou are Mindfall.<turn|>\n"));
+    assert!(
+        p2.contains("<|turn>model\n<mem_query mode=\"hybrid\">dflash</mem_query>\n<mem_result ")
+    );
 }

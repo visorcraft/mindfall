@@ -125,6 +125,15 @@ pub trait LlamaBackend: Send {
     fn kv_position(&self) -> usize;
     /// Clear the KV cache for a fresh session.
     fn reset_kv(&mut self) -> Result<()>;
+    /// Optional structured chat history & conversation ID hint for chat-capable
+    /// backends (e.g. `TriPiBackend` talking to `tripi-server`).
+    fn set_chat_history(&mut self, _messages: &[(String, String)], _conversation_id: Option<&str>) {
+    }
+    /// Optional real `(prompt_tokens, completion_tokens)` reported by a remote
+    /// inference server across all generation steps in the current turn.
+    fn last_usage(&self) -> Option<(usize, usize)> {
+        None
+    }
 }
 
 fn current_wall_clock_ns() -> i64 {
@@ -364,11 +373,19 @@ impl TriPiConfig {
 pub struct TriPiBackend {
     config: TriPiConfig,
     context: String,
+    base_chat_messages: Vec<(String, String)>,
     chat_messages: Vec<(String, String)>,
+    preset_history: Option<Vec<(String, String)>>,
     pending_assistant: String,
+    inline_assistant_turn: String,
+    in_mid_turn_continuation: bool,
     resolved_model_name: Option<String>,
+    discovered_arch: Option<String>,
     model_discovery_attempted: bool,
     session_conversation_id: String,
+    accum_prompt_tokens: usize,
+    accum_completion_tokens: usize,
+    has_usage: bool,
     buffer: Vec<char>,
     cursor: usize,
     needs_generation: bool,
@@ -385,11 +402,19 @@ impl TriPiBackend {
         Self {
             config,
             context: String::new(),
+            base_chat_messages: Vec::new(),
             chat_messages: Vec::new(),
+            preset_history: None,
             pending_assistant: String::new(),
+            inline_assistant_turn: String::new(),
+            in_mid_turn_continuation: false,
             resolved_model_name: None,
+            discovered_arch: None,
             model_discovery_attempted: false,
             session_conversation_id,
+            accum_prompt_tokens: 0,
+            accum_completion_tokens: 0,
+            has_usage: false,
             buffer: Vec::new(),
             cursor: 0,
             needs_generation: false,
@@ -432,59 +457,100 @@ impl TriPiBackend {
                 port,
                 model_name,
             } => {
+                if !self.model_discovery_attempted
+                    && (model_name.is_empty()
+                        || self.config.server_endpoint == TriPiServerEndpoint::ChatCompletions)
+                {
+                    self.model_discovery_attempted = true;
+                    let (disc_model, disc_arch) = discover_server_info(&host, port);
+                    self.resolved_model_name = disc_model;
+                    self.discovered_arch = disc_arch;
+                }
                 let effective_model = if !model_name.is_empty() {
                     Some(model_name)
                 } else {
-                    if !self.model_discovery_attempted {
-                        self.model_discovery_attempted = true;
-                        self.resolved_model_name = discover_server_model(&host, port);
-                    }
                     self.resolved_model_name.clone()
                 };
 
-                let (path, payload_obj) = match self.config.server_endpoint {
-                    TriPiServerEndpoint::ChatCompletions => {
-                        let msgs: Vec<serde_json::Value> = if !self.chat_messages.is_empty() {
-                            self.chat_messages
-                                .iter()
-                                .map(|(role, content)| {
-                                    serde_json::json!({
-                                        "role": role,
-                                        "content": content
-                                    })
-                                })
-                                .collect()
-                        } else {
-                            vec![serde_json::json!({
-                                "role": "user",
-                                "content": self.context
-                            })]
-                        };
-                        let mut obj = serde_json::json!({
-                            "messages": msgs,
-                            "max_tokens": self.config.max_tokens_per_step,
-                            "temperature": 0.0,
-                            "stream": false,
-                            "enable_thinking": false,
-                            "pin_prefix": self.config.pin_prefix,
-                            "conversation_id": self.session_conversation_id
-                        });
-                        if let Some(m) = effective_model.as_deref().filter(|s| !s.is_empty()) {
-                            obj["model"] = serde_json::Value::String(m.to_string());
-                        }
-                        ("/v1/chat/completions", obj)
+                let use_inline_continuation = self.config.server_endpoint
+                    == TriPiServerEndpoint::ChatCompletions
+                    && self.in_mid_turn_continuation
+                    && self.discovered_arch.is_some();
+
+                let (path, payload_obj) = if use_inline_continuation {
+                    let arch = self.discovered_arch.as_deref().unwrap_or("gemma4");
+                    let inline_prompt = render_arch_inline_prompt(
+                        arch,
+                        &self.base_chat_messages,
+                        &self.inline_assistant_turn,
+                    );
+                    let mut obj = serde_json::json!({
+                        "prompt": inline_prompt,
+                        "max_tokens": self.config.max_tokens_per_step,
+                        "temperature": 0.0,
+                        "stream": false,
+                        "pin_prefix": self.config.pin_prefix,
+                        "conversation_id": self.session_conversation_id,
+                        "stop": [
+                            "</mem_query>",
+                            "</mem_write>",
+                            "</mem_supersede>",
+                            "<turn|>",
+                            "<eos>",
+                            "<|im_end|>"
+                        ]
+                    });
+                    if let Some(m) = effective_model.as_deref().filter(|s| !s.is_empty()) {
+                        obj["model"] = serde_json::Value::String(m.to_string());
                     }
-                    TriPiServerEndpoint::Completions => {
-                        let mut obj = serde_json::json!({
-                            "prompt": self.context,
-                            "max_tokens": self.config.max_tokens_per_step,
-                            "temperature": 0.0,
-                            "stream": false
-                        });
-                        if let Some(m) = effective_model.as_deref().filter(|s| !s.is_empty()) {
-                            obj["model"] = serde_json::Value::String(m.to_string());
+                    ("/v1/completions", obj)
+                } else {
+                    match self.config.server_endpoint {
+                        TriPiServerEndpoint::ChatCompletions => {
+                            let msgs: Vec<serde_json::Value> = if !self.chat_messages.is_empty() {
+                                self.chat_messages
+                                    .iter()
+                                    .map(|(role, content)| {
+                                        serde_json::json!({
+                                            "role": role,
+                                            "content": content
+                                        })
+                                    })
+                                    .collect()
+                            } else {
+                                vec![serde_json::json!({
+                                    "role": "user",
+                                    "content": self.context
+                                })]
+                            };
+                            let mut obj = serde_json::json!({
+                                "messages": msgs,
+                                "max_tokens": self.config.max_tokens_per_step,
+                                "temperature": 0.0,
+                                "stream": false,
+                                "enable_thinking": false,
+                                "pin_prefix": self.config.pin_prefix,
+                                "conversation_id": self.session_conversation_id,
+                                "stop": ["</mem_query>", "</mem_write>", "</mem_supersede>"]
+                            });
+                            if let Some(m) = effective_model.as_deref().filter(|s| !s.is_empty()) {
+                                obj["model"] = serde_json::Value::String(m.to_string());
+                            }
+                            ("/v1/chat/completions", obj)
                         }
-                        ("/v1/completions", obj)
+                        TriPiServerEndpoint::Completions => {
+                            let mut obj = serde_json::json!({
+                                "prompt": self.context,
+                                "max_tokens": self.config.max_tokens_per_step,
+                                "temperature": 0.0,
+                                "stream": false,
+                                "stop": ["</mem_query>", "</mem_write>", "</mem_supersede>"]
+                            });
+                            if let Some(m) = effective_model.as_deref().filter(|s| !s.is_empty()) {
+                                obj["model"] = serde_json::Value::String(m.to_string());
+                            }
+                            ("/v1/completions", obj)
+                        }
                     }
                 };
 
@@ -510,6 +576,21 @@ impl TriPiBackend {
                 })?;
                 let body = extract_http_body(&raw)?;
                 let parsed: serde_json::Value = serde_json::from_slice(body)?;
+                if let Some(usage) = parsed.get("usage") {
+                    let pt = usage
+                        .get("prompt_tokens")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize);
+                    let ct = usage
+                        .get("completion_tokens")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize);
+                    if let (Some(p), Some(c)) = (pt, ct) {
+                        self.accum_prompt_tokens += p;
+                        self.accum_completion_tokens += c;
+                        self.has_usage = true;
+                    }
+                }
                 let choice = parsed
                     .get("choices")
                     .and_then(|c| c.as_array())
@@ -521,17 +602,109 @@ impl TriPiBackend {
                     .get("message")
                     .and_then(|m| m.get("content"))
                     .or_else(|| choice.get("text"));
-                match content_val {
-                    Some(serde_json::Value::String(s)) => Ok(s.clone()),
-                    Some(serde_json::Value::Null) => Ok(String::new()),
-                    _ => Err(MindfallError::Runtime(
-                        "tripi-server response missing choices[0].message.content / choices[0].text"
-                            .into(),
-                    )),
+                let text = match content_val {
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    Some(serde_json::Value::Null) => String::new(),
+                    _ => {
+                        return Err(MindfallError::Runtime(
+                            "tripi-server response missing choices[0].message.content / choices[0].text"
+                                .into(),
+                        ))
+                    }
+                };
+                Ok(reappend_stripped_control_closing_tag(&text))
+            }
+        }
+    }
+}
+
+/// If the inference server stopped on `</mem_query>`, `</mem_write>`, or `</mem_supersede>`
+/// and stripped the matched stop sequence from its response, deterministically re-append
+/// the matching closing tag so `MindfallRuntime` intercepts immediately.
+fn reappend_stripped_control_closing_tag(text: &str) -> String {
+    let mut best: Option<(usize, &'static str)> = None;
+    for (open_prefix, close_tag) in [
+        ("<mem_query", "</mem_query>"),
+        ("<mem_write", "</mem_write>"),
+        ("<mem_supersede", "</mem_supersede>"),
+    ] {
+        if let Some(open_pos) = text.rfind(open_prefix) {
+            let after_open = &text[open_pos..];
+            let has_close = after_open.contains(close_tag);
+            let has_tag_end = after_open.contains('>');
+            if has_tag_end && !has_close {
+                match best {
+                    None => best = Some((open_pos, close_tag)),
+                    Some((prev_pos, _)) if open_pos > prev_pos => {
+                        best = Some((open_pos, close_tag))
+                    }
+                    _ => {}
                 }
             }
         }
     }
+    if let Some((_, close_tag)) = best {
+        let mut out = String::with_capacity(text.len() + close_tag.len());
+        out.push_str(text);
+        out.push_str(close_tag);
+        out
+    } else {
+        text.to_string()
+    }
+}
+
+/// Render an arch-exact inline assistant continuation prompt matching `tripi_chat_render`
+/// so mid-turn `<mem_result>` injections stay inside the same assistant turn as Approach 1 SFT.
+fn render_arch_inline_prompt(
+    arch: &str,
+    base_messages: &[(String, String)],
+    inline_assistant_turn: &str,
+) -> String {
+    let mut out = String::new();
+    match arch {
+        "gemma4" | "gemma3n" => {
+            for (role, content) in base_messages {
+                let mapped = match role.as_str() {
+                    "developer" => "system",
+                    "assistant" => "model",
+                    other => other,
+                };
+                out.push_str("<|turn>");
+                out.push_str(mapped);
+                out.push('\n');
+                out.push_str(content);
+                out.push_str("<turn|>\n");
+            }
+            out.push_str("<|turn>model\n");
+            out.push_str(inline_assistant_turn);
+        }
+        "llama" | "llama3" => {
+            out.push_str("<|begin_of_text|>");
+            for (role, content) in base_messages {
+                out.push_str("<|start_header_id|>");
+                out.push_str(role);
+                out.push_str("<|end_header_id|>\n\n");
+                out.push_str(content);
+                out.push_str("<|eot_id|>");
+            }
+            out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+            out.push_str(inline_assistant_turn);
+        }
+        _ => {
+            // Default ChatML / Qwen3.5 format
+            for (role, content) in base_messages {
+                let mapped = if role == "developer" { "system" } else { role };
+                out.push_str("<|im_start|>");
+                out.push_str(mapped);
+                out.push('\n');
+                out.push_str(content);
+                out.push_str("<|im_end|>\n");
+            }
+            out.push_str("<|im_start|>assistant\n");
+            out.push_str(inline_assistant_turn);
+        }
+    }
+    out
 }
 
 fn http_get_json(host: &str, port: u16, path: &str) -> Option<serde_json::Value> {
@@ -547,29 +720,34 @@ fn http_get_json(host: &str, port: u16, path: &str) -> Option<serde_json::Value>
     serde_json::from_slice(body).ok()
 }
 
-fn discover_server_model(host: &str, port: u16) -> Option<String> {
-    if let Some(models) = http_get_json(host, port, "/v1/models") {
-        if let Some(id) = models
-            .get("data")
-            .and_then(|d| d.as_array())
-            .and_then(|a| a.first())
-            .and_then(|m| m.get("id"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            return Some(id.to_string());
-        }
-    }
+fn discover_server_info(host: &str, port: u16) -> (Option<String>, Option<String>) {
+    let mut model_id: Option<String> = None;
+    let mut arch: Option<String> = None;
     if let Some(health) = http_get_json(host, port, "/health") {
-        if let Some(id) = health
+        model_id = health
             .get("model")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-        {
-            return Some(id.to_string());
+            .map(ToString::to_string);
+        arch = health
+            .get("arch")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+    }
+    if model_id.is_none() {
+        if let Some(models) = http_get_json(host, port, "/v1/models") {
+            model_id = models
+                .get("data")
+                .and_then(|d| d.as_array())
+                .and_then(|a| a.first())
+                .and_then(|m| m.get("id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
         }
     }
-    None
+    (model_id, arch)
 }
 
 fn extract_http_body(raw: &[u8]) -> Result<&[u8]> {
@@ -614,21 +792,37 @@ impl LlamaBackend for TriPiBackend {
         }
         self.context.push_str(&segment);
         if self.chat_messages.is_empty() {
-            if let Some(sys) = self
-                .config
-                .system_prompt
-                .as_deref()
-                .filter(|s| !s.is_empty())
-            {
-                self.chat_messages.push(("system".into(), sys.to_string()));
+            if let Some(hist) = self.preset_history.take() {
+                self.base_chat_messages = hist.clone();
+                self.chat_messages = hist;
+            } else {
+                if let Some(sys) = self
+                    .config
+                    .system_prompt
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                {
+                    self.chat_messages.push(("system".into(), sys.to_string()));
+                }
+                self.chat_messages.push(("user".into(), segment));
+                self.base_chat_messages = self.chat_messages.clone();
             }
-            self.chat_messages.push(("user".into(), segment));
+            self.inline_assistant_turn.clear();
+            self.in_mid_turn_continuation = false;
         } else {
             let asst = std::mem::take(&mut self.pending_assistant);
             if !asst.is_empty() {
-                self.chat_messages.push(("assistant".into(), asst));
+                self.chat_messages.push(("assistant".into(), asst.clone()));
+                self.inline_assistant_turn.push_str(&asst);
             }
+            if !self.inline_assistant_turn.ends_with('\n') && !self.inline_assistant_turn.is_empty()
+            {
+                self.inline_assistant_turn.push('\n');
+            }
+            self.inline_assistant_turn.push_str(&segment);
+            self.inline_assistant_turn.push('\n');
             self.chat_messages.push(("user".into(), segment));
+            self.in_mid_turn_continuation = true;
         }
         // Discard any pre-result buffered lookahead so the next decode step is
         // strictly conditioned on the newly injected `<mem_result>`.
@@ -662,8 +856,15 @@ impl LlamaBackend for TriPiBackend {
 
     fn reset_kv(&mut self) -> Result<()> {
         self.context.clear();
+        self.base_chat_messages.clear();
         self.chat_messages.clear();
+        self.preset_history = None;
         self.pending_assistant.clear();
+        self.inline_assistant_turn.clear();
+        self.in_mid_turn_continuation = false;
+        self.accum_prompt_tokens = 0;
+        self.accum_completion_tokens = 0;
+        self.has_usage = false;
         self.session_conversation_id = self
             .config
             .conversation_id
@@ -675,6 +876,21 @@ impl LlamaBackend for TriPiBackend {
         self.kv_pos = 0;
         self.step_count = 0;
         Ok(())
+    }
+
+    fn set_chat_history(&mut self, messages: &[(String, String)], conversation_id: Option<&str>) {
+        self.preset_history = Some(messages.to_vec());
+        if let Some(cid) = conversation_id.filter(|s| !s.is_empty()) {
+            self.session_conversation_id = cid.to_string();
+        }
+    }
+
+    fn last_usage(&self) -> Option<(usize, usize)> {
+        if self.has_usage {
+            Some((self.accum_prompt_tokens, self.accum_completion_tokens))
+        } else {
+            None
+        }
     }
 }
 
@@ -709,7 +925,7 @@ impl Default for RuntimeConfig {
             now_ns: 1_000,
             use_wall_clock: false,
             repo_map: BTreeMap::new(),
-            max_tokens: 4096,
+            max_tokens: 16_384,
             max_memory_ops: 32,
             default_query_limit: 5,
             candidate_k: 64,
