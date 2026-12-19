@@ -6,7 +6,9 @@ Mindfall's Approach 1 v2 (`v0.1.1`: `mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2
 
 ## 1. Preparing the GGUF for TriPi (`squeeze_gguf_2d.py`)
 
-`llama-quantize` pads tensor descriptors to 4D (e.g. `[2560, 10240, 1, 1]`), whereas `tripi-pack-npu` strictly expects squeezed 2D/1D descriptors (`[2560, 10240]`). Before packing for NPU, run:
+`llama-quantize` pads tensor descriptors to 4D (e.g. `[2560, 10240, 1, 1]`), whereas `tripi-pack-npu` strictly expects squeezed 2D/1D descriptors (`[2560, 10240]`).
+
+> **Pre-squeezed exports:** Mindfall's exported `*-tripi2d.gguf` artifacts (both Approach 1 v2 and v3) are **already pre-squeezed during export** and can be passed directly to `tripi-pack-npu` in Section 2. Only run `train/squeeze_gguf_2d.py` below if you are converting a freshly quantized raw `llama-quantize` GGUF yourself:
 
 ```bash
 python3 train/squeeze_gguf_2d.py \

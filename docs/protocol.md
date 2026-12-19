@@ -53,7 +53,7 @@ ExactVector rerank scales cosine scores by 1 / (constant + 1.0) so sparse-only r
 </mem_write>
 ```
 
-- Required attribute: `kind` (`code`, `symbol`, `diff`, `theorem`, `adr`, `bug`, `test`, `note`, `summary`).
+- Required attribute: `kind` — canonical kinds are `code`, `symbol`, `diff`, `theorem`, `adr`, `bug`, `test`, `note`, `summary` (`src/protocol.rs` accepts any non-empty ASCII `[A-Za-z0-9_-]+` string).
 - Optional attributes: `symbol`, `repo`, `lineage`.
 - Empty bodies are rejected fail-closed.
 - **Write-time deduplication & idle consolidation (upcoming `v0.2.0`, `feat/v0.2-reranker-and-v3`):** When `dedup_on_write` is enabled, `MindfallStore::insert_memory_dedup` checks active memories before inserting and returns `<mem_result op="write" status="dedup" ...>` referencing the existing memory ID (`dedup_of`) instead of stacking exact duplicates. Offline/idle `mindfall_runtime --consolidate` runs single-transaction atomic episodic consolidation (`MindfallStore::consolidate_episodes`).

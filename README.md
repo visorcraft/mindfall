@@ -8,14 +8,14 @@ Native Rust persistent neural memory substrate, controlled retrieval benchmark h
 - **Pure-Rust Neural Embedder (`src/embedder.rs`):** `CandleBertEmbeddingProvider` loads our fine-tuned `Mindfall-P2c-768d` (`model.safetensors` + `tokenizer.json`) statically via `candle-transformers` on both `x86_64` and `aarch64` (Orange Pi 6 Plus) with zero external shared libraries.
 - **Incremental Git Repository Sync (`src/ingest.rs`):** `ingest_repo` and `sync_repo` chunk tracked files, skip unchanged chunks (zero re-embedding), atomically `<mem_supersede>` edited chunks, and retire deleted files with zero stale active hits.
 - **Unified Runtime (`mindfall_runtime`):** Supports `--embedder-dir` (or `MINDFALL_EMBEDDER_DIR`, failing closed unless `--allow-hash-embedder` is explicitly passed), `--ingest-repo`, `--sync-repo`, `--exec-span`, interactive multi-turn `--repl`, OpenAI-compatible HTTP/1.1 `--serve` (returning clean `final_answer` by default, with `--show-trace` opt-in), `TriPiBackend` (`tripi-cli` & `tripi-server` `/v1/chat/completions` + Step 2+ Gemma4 inline `/v1/completions` continuation with `GET /v1/models` auto-discovery, stop-sequence tag recovery, KV prefix pinning, `DFlash` `--drafter-k 3`, and `--mmproj`), and feature-gated `llama-ffi` (`llama.h`). On `feat/v0.2-reranker-and-v3` (upcoming `v0.2.0`), adds opt-in pure-Rust Stage-2 reranking (`--reranker-dir` with Candle `ms-marco-MiniLM-L-6-v2` or lexical exact-symbol reranking), exact-symbol sidecar boosting (`<mem_query symbols="...">`), write-time deduplication, 2-hop `low_confidence` refinement hints, cooperative prefetch, and atomic idle episodic consolidation (`--consolidate`).
-- **Offline GPU Training Suite (`train/`, `data_scripts/`):** Contrastive 768d retriever training (`train_retriever_150m.py`), Approach 1 language-only LoRA SFT + exact-copy symbol weighting (`--symbol-loss-weight`) + Frozen-SFT-Ref RPO ablation (`train_approach1_lora.py`, keeping vision/audio/mmproj 100% frozen), automatic GGUF 4D→2D squeezing for TriPi (`squeeze_gguf_2d.py`), grounded v2/v3 dataset builders (`build_v2_grounded_datasets.py`, `build_v3_approach1_datasets.py`, `build_v3_counterfactual_dataset.py`), live-retriever closed-loop eval (`eval_approach1.py`), and Approach 2 mid-layer cross-attention fusion (`approach2_cross_attn.py` v1 → v4).
+- **Offline GPU Training Suite (`train/`, `data_scripts/`):** Contrastive 768d retriever training (`train_retriever_150m.py`), Approach 1 language-only LoRA SFT + exact-copy symbol weighting (`--symbol-loss-weight`) + Frozen-SFT-Ref RPO ablation (`train_approach1_lora.py`, keeping vision/audio/mmproj 100% frozen), automatic GGUF 4D→2D squeezing for TriPi (`squeeze_gguf_2d.py`), grounded dataset builders (`build_v2_grounded_datasets.py` on `master`; `build_v3_approach1_datasets.py` and `build_v3_counterfactual_dataset.py` on `feat/v0.2-reranker-and-v3`), live-retriever closed-loop eval (`eval_approach1.py`), and Approach 2 mid-layer cross-attention fusion (`approach2_cross_attn.py` v1 → v4).
 
 > **Branch Status:** Latest tagged production release on `master` is **`v0.1.1`** (Approach 1 v2 Clean + live ARM64 `tripi-server`/`--serve`). The `v0.2.0` pure-Rust retrieval stack, Approach 1 v3, Approach 2 v3, and Approach 2 v4 (currently training on Blackwell G4) live on `feat/v0.2-reranker-and-v3`.
 
 ## Documentation
 
 - [AGENTS.md](AGENTS.md) — Repository layout, invariants, and verification gates.
-- [docs/architecture.md](docs/architecture.md) — End-to-end architecture, 3-table bi-temporal schema, Approach 1 & Approach 2 design, and v3 roadmap.
+- [docs/architecture.md](docs/architecture.md) — End-to-end architecture, 3-table bi-temporal schema, and Approach 1 v3 / Approach 2 v3–v4 design.
 - [docs/protocol.md](docs/protocol.md) — Native `<mem_query>` / `<mem_result>` / `<mem_write>` / `<mem_supersede>` / `<mem_noop/>` protocol and `-100` SFT masking specification.
 - [docs/benchmarks.md](docs/benchmarks.md) — Verified P0, P1 → P2c retrieval ladder, `v0.2.0` 63.5K retrieval benchmark, Approach 1 v1/v2/v3, live Orange Pi 6 Plus TriPi hardware results, and Approach 2 v1–v4 comparisons.
 - [docs/deployment-tripi.md](docs/deployment-tripi.md) — Packing `TNPU0004` and running `mindfall_runtime` + TriPi (`DFlash` + `mmproj`) natively on ARM64 / Zhouyi V3 NPU.
@@ -34,15 +34,17 @@ Native Rust persistent neural memory substrate, controlled retrieval benchmark h
 
 ### Approach 1 (`NVIDIA-Nemotron-3.5-Bolt-E4B-BF16` → `Q4_K_M-tripi2d.gguf`, Closed-Loop Eval on `63,508` Unseen Chunks)
 
-| Metric (`locked_120_chat` unless noted) | v1 (`r=16`) | v2 Clean (`v0.1.1`) | **v3 (`adapter_sft`, `w_sym=2.5`)** | v3 `dev_120` |
-|---|---:|---:|---:|---:|
-| **Exact-symbol fidelity (answer-only)** | 0.0605 | 0.2408 (`4.0×`) | **`0.3723`** (**`+54.6%`** vs v2, **`6.15×`** vs v1) | n/a |
-| **Answer Token F1** | 0.0908 | 0.1986 | **`0.2246`** (**`+13.1%`** vs v2) | n/a |
-| **Mode routing accuracy** | 0.7000 | 0.7833 | **`0.8583`** (`+7.50 pts` vs v2) | **1.0000** |
-| **Citation grounding rate (chronological)** | 0.0000 | **0.9800** (`0.0200` hall.) | **`0.9652`** (`0.0348` hall.) | — |
-| **Memory recall (live 63.5K bank)** | — | **0.7008** | **0.6921** | — |
-| **`<mem_query>` syntax validity** | 0.9417 | **0.9917** | **0.9583** | **1.0000** |
-| **Abstention accuracy** | 0.9833 | **0.9833** | **0.9833** | **1.0000** |
+| Metric (`locked_120_chat` unless noted) | v1 (`r=16`) | v2 Clean (`v0.1.1`) | **v3 (`adapter_sft`, `w_sym=2.5`)** | v2 Clean `dev_120` | v3 `dev_120` |
+|---|---:|---:|---:|---:|---:|
+| **Exact-symbol fidelity (answer-only)** | 0.0605 | 0.2408 (`4.0×`) | **`0.3723`** (**`+54.6%`** vs v2, **`6.15×`** vs v1) | n/a | n/a |
+| **Answer Token F1** | 0.0908 | 0.1986 | **`0.2246`** (**`+13.1%`** vs v2) | n/a | n/a |
+| **Mode routing accuracy** | 0.7000 | 0.7833 | **`0.8583`** (`+7.50 pts` vs v2) | **1.0000** | **1.0000** |
+| **Citation grounding rate (chronological)** | 0.0000 | **0.9800** (`0.0200` hall.) | `0.9652` (`-1.48 pts` vs v2; `0.0348` hall.) | — | — |
+| **Memory recall (live 63.5K bank)** | — | **0.7008** | `0.6921` (`-0.87 pts` vs v2) | — | — |
+| **`<mem_query>` syntax validity** | 0.9417 | **0.9917** | `0.9583` (`-3.34 pts` vs v2) | **1.0000** | **1.0000** |
+| **Abstention accuracy** | 0.9833 | **0.9833** | **0.9833** | **1.0000** | **1.0000** |
+
+*v3 trade-off note: Exact-copy symbol weighting (`--symbol-loss-weight 2.5`) delivers large gains on exact-symbol fidelity (`+54.6%`), Answer F1 (`+13.1%`), and unseen mode routing (`+7.50 pts`), with small dips relative to v2 Clean on citation grounding (`0.9800 -> 0.9652`), query syntax (`0.9917 -> 0.9583`), and memory recall (`0.7008 -> 0.6921`).*
 
 ### Approach 2 (Mid-Layer Cross-Attention Fusion over Frozen `7.94B` Decoder)
 - **v2 (Single 768d CLS vector):** Broke out of v1 bank collapse (`0.0542` live recall@8 on 63.5K unseen chunks, `0.1207` F1 vs `0.1045` frozen base), but `learned` did not beat `shuffled` (`0.1266` F1).
