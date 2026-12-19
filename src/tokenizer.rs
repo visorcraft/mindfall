@@ -1,0 +1,278 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
+use xxhash_rust::xxh3::xxh3_64;
+
+/// Code-aware tokenizer that preserves both full qualified symbols
+/// (e.g. `Database::apply_staged_txn_writes`, `foo.bar_baz`) and split
+/// snake_case / camelCase / path sub-tokens.
+pub fn tokenize_code(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '"' | '\'' | '<' | '>'
+            )
+    }) {
+        let trimmed = raw.trim_matches(|c: char| {
+            !c.is_alphanumeric() && c != '_' && c != ':' && c != '.' && c != '/' && c != '-'
+        });
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Preserve full qualified symbol token (lowercased for case-insensitive recall,
+        // plus exact-case if mixed/qualified).
+        if trimmed.contains("::")
+            || trimmed.contains('.')
+            || trimmed.contains('/')
+            || trimmed.contains('_')
+        {
+            out.push(trimmed.to_ascii_lowercase());
+        }
+        // Split on separators and camelCase boundaries.
+        for seg in trimmed.split(|c: char| !c.is_alphanumeric()) {
+            if seg.is_empty() {
+                continue;
+            }
+            let lower = seg.to_ascii_lowercase();
+            out.push(lower);
+            for sub in split_camel(seg) {
+                if sub.len() >= 2 {
+                    let sub_lower = sub.to_ascii_lowercase();
+                    if sub_lower != seg.to_ascii_lowercase() {
+                        out.push(sub_lower);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn split_camel(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    for i in 1..bytes.len() {
+        let prev = bytes[i - 1] as char;
+        let curr = bytes[i] as char;
+        if (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
+            || (prev.is_ascii_alphabetic() && curr.is_ascii_digit())
+            || (prev.is_ascii_digit() && curr.is_ascii_alphabetic())
+        {
+            parts.push(&s[start..i]);
+            start = i;
+        }
+    }
+    if start < bytes.len() {
+        parts.push(&s[start..]);
+    }
+    parts
+}
+
+/// Deterministic 32-bit term ID for MongrelDB's `Sparse` index.
+pub fn term_id(token: &str) -> u32 {
+    (xxh3_64(token.as_bytes()) as u32).max(1)
+}
+
+/// Build deduplicated 3-token shingles for MongrelDB's `MinHash` index.
+pub fn shingle_members(text: &str) -> Vec<String> {
+    let tokens = tokenize_code(text);
+    if tokens.is_empty() {
+        return vec!["__empty__".into()];
+    }
+    let mut set = HashSet::new();
+    let mut out = Vec::new();
+    if tokens.len() < 3 {
+        let joined = tokens.join(" ");
+        out.push(joined);
+        return out;
+    }
+    for win in tokens.windows(3) {
+        let shingle = format!("{} {} {}", win[0], win[1], win[2]);
+        if set.insert(shingle.clone()) {
+            out.push(shingle);
+        }
+    }
+    out
+}
+
+/// Compiled sorted prefix-sum & per-term timestamp index for O(log N)
+/// chronological cutoff queries.
+#[derive(Debug, Clone)]
+struct CompiledCutoffStats {
+    sorted_ts: Vec<i64>,
+    prefix_len: Vec<usize>,
+    sorted_term_ts: HashMap<u32, Vec<i64>>,
+}
+
+/// Cutoff-aware BM25 statistics tracker for chronological replay.
+///
+/// Tracks `(timestamp_ns, doc_len)` and per-term sorted timestamps so both
+/// `(n_docs, avg_dl)` and per-term `df` at any `as_of_ts` run in `O(log N)`
+/// while strictly excluding all documents with `timestamp_ns > as_of_ts`.
+#[derive(Debug, Default, Clone)]
+pub struct CutoffBm25Index {
+    docs: Vec<(i64, usize)>,
+    term_docs: HashMap<u32, Vec<i64>>,
+    compiled: OnceLock<CompiledCutoffStats>,
+}
+
+impl CutoffBm25Index {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_document(&mut self, ts_ns: i64, text: &str) {
+        let tokens = tokenize_code(text);
+        let len = tokens.len();
+        let mut uniq: Vec<u32> = tokens.iter().map(|t| term_id(t)).collect();
+        uniq.sort_unstable();
+        uniq.dedup();
+        self.docs.push((ts_ns, len));
+        for tid in uniq {
+            self.term_docs.entry(tid).or_default().push(ts_ns);
+        }
+        // Invalidate compiled cache on mutation.
+        self.compiled = OnceLock::new();
+    }
+
+    fn compiled(&self) -> &CompiledCutoffStats {
+        self.compiled.get_or_init(|| {
+            let mut sorted_docs = self.docs.clone();
+            sorted_docs.sort_unstable_by_key(|&(ts, _)| ts);
+
+            let mut sorted_ts = Vec::with_capacity(sorted_docs.len());
+            let mut prefix_len = Vec::with_capacity(sorted_docs.len());
+            let mut running = 0usize;
+            for (ts, len) in sorted_docs {
+                running += len;
+                sorted_ts.push(ts);
+                prefix_len.push(running);
+            }
+
+            let mut sorted_term_ts = HashMap::with_capacity(self.term_docs.len());
+            for (&tid, ts_list) in &self.term_docs {
+                let mut sorted = ts_list.clone();
+                sorted.sort_unstable();
+                sorted_term_ts.insert(tid, sorted);
+            }
+
+            CompiledCutoffStats {
+                sorted_ts,
+                prefix_len,
+                sorted_term_ts,
+            }
+        })
+    }
+
+    fn doc_stats_at(&self, cutoff_ts_ns: i64) -> (usize, f32) {
+        let c = self.compiled();
+        let n_docs = c.sorted_ts.partition_point(|&t| t <= cutoff_ts_ns);
+        let avg_dl = if n_docs > 0 {
+            c.prefix_len[n_docs - 1] as f32 / n_docs as f32
+        } else {
+            0.0
+        };
+        (n_docs, avg_dl)
+    }
+
+    /// Encode a document's BM25 term-frequency vector using strictly documents
+    /// with `ts_ns <= cutoff_ts_ns` in `O(log N + |tokens|)`.
+    pub fn encode_doc_at(&self, text: &str, cutoff_ts_ns: i64) -> Vec<(u32, f32)> {
+        let (n_docs, avg_dl) = self.doc_stats_at(cutoff_ts_ns);
+        let tokens = tokenize_code(text);
+        if tokens.is_empty() {
+            return vec![(1, 1.0)];
+        }
+        let dl = tokens.len() as f32;
+        let avg_dl = if n_docs > 0 && avg_dl > 0.0 {
+            avg_dl
+        } else {
+            dl.max(1.0)
+        };
+        let mut tf: BTreeMap<u32, u32> = BTreeMap::new();
+        for tok in &tokens {
+            *tf.entry(term_id(tok)).or_insert(0) += 1;
+        }
+        let k1 = 1.5_f32;
+        let b = 0.75_f32;
+        tf.into_iter()
+            .map(|(tid, count)| {
+                let f = count as f32;
+                let w = (f * (k1 + 1.0)) / (f + k1 * (1.0 - b + b * (dl / avg_dl)));
+                (tid, w)
+            })
+            .collect()
+    }
+
+    /// Encode a query's IDF-weighted sparse vector using strictly documents
+    /// with `ts_ns <= cutoff_ts_ns` in `O(|query_terms| * log N)`. Terms unseen
+    /// at or before `cutoff_ts_ns` receive zero IDF contribution from future documents.
+    pub fn encode_query_at(&self, query: &str, cutoff_ts_ns: i64) -> Vec<(u32, f32)> {
+        let c = self.compiled();
+        let n_docs = c.sorted_ts.partition_point(|&t| t <= cutoff_ts_ns);
+        let tokens = tokenize_code(query);
+        let mut qtf: BTreeMap<u32, u32> = BTreeMap::new();
+        for tok in &tokens {
+            *qtf.entry(term_id(tok)).or_insert(0) += 1;
+        }
+        let n = (n_docs.max(1)) as f32;
+        let mut out = Vec::with_capacity(qtf.len());
+        for (tid, count) in qtf {
+            let df = c
+                .sorted_term_ts
+                .get(&tid)
+                .map_or(0, |ts| ts.partition_point(|&t| t <= cutoff_ts_ns))
+                as f32;
+            if n_docs > 0 && df == 0.0 {
+                // Strictly unseen at cutoff: do not fabricate future IDF.
+                continue;
+            }
+            let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.01);
+            out.push((tid, idf * (count as f32)));
+        }
+        out
+    }
+
+    pub fn doc_freq_at(&self, token: &str, cutoff_ts_ns: i64) -> usize {
+        let tid = term_id(token);
+        let c = self.compiled();
+        c.sorted_term_ts
+            .get(&tid)
+            .map_or(0, |ts| ts.partition_point(|&t| t <= cutoff_ts_ns))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cutoff_bm25_out_of_order_insertions_and_fast_prefix_lookups() {
+        let mut idx = CutoffBm25Index::new();
+        // Insert out-of-order timestamps.
+        idx.add_document(3_000, "gamma_unique shared_tok");
+        idx.add_document(1_000, "alpha_unique shared_tok");
+        idx.add_document(2_000, "beta_unique shared_tok extra_word");
+
+        assert_eq!(idx.doc_freq_at("alpha_unique", 1_000), 1);
+        assert_eq!(idx.doc_freq_at("beta_unique", 1_000), 0);
+        assert_eq!(idx.doc_freq_at("gamma_unique", 2_000), 0);
+        assert_eq!(idx.doc_freq_at("shared_tok", 2_000), 2);
+        assert_eq!(idx.doc_freq_at("shared_tok", 3_000), 3);
+
+        // Unseen future term produces empty query vector at cutoff 1_500.
+        assert!(idx.encode_query_at("gamma_flux", 1_500).is_empty());
+        assert!(!idx.encode_query_at("alpha_unique", 1_500).is_empty());
+
+        // Document encoding at cutoff 1_000 succeeds without building full df map.
+        let doc_vec = idx.encode_doc_at("alpha_unique shared_tok", 1_000);
+        assert!(!doc_vec.is_empty());
+
+        // Mutating after read invalidates compiled cache cleanly.
+        idx.add_document(1_500, "late_arrival_tok");
+        assert_eq!(idx.doc_freq_at("late_arrival_tok", 1_500), 1);
+        assert_eq!(idx.doc_freq_at("late_arrival_tok", 1_499), 0);
+    }
+}

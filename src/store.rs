@@ -1,0 +1,781 @@
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use mongreldb_core::query::{
+    Condition, Fusion, NamedRetriever, Query, Rerank, Retriever, SearchHit, SearchRequest,
+    SetMember, VectorMetric,
+};
+use mongreldb_core::schema::AnnQuantization;
+use mongreldb_core::{
+    Database, EmbeddingProvider, GeneratedEmbeddingSpec, Row, RowId, UpsertAction, Value,
+};
+
+use crate::error::{MindfallError, Result};
+use crate::schema::{
+    mem_col, memories_schema, memories_schema_with_options, memory_edges_schema,
+    memory_stats_schema, recall_telemetry_schema, stats_col, MEMORIES_TABLE, MEMORY_EDGES_TABLE,
+    MEMORY_STATS_TABLE, RECALL_TELEMETRY_TABLE, VALID_OPEN_END,
+};
+use crate::tokenizer::shingle_members;
+
+/// Materialized memory row read from the `memories` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryRecord {
+    pub id: i64,
+    pub tenant_id: i64,
+    pub repo_id: i64,
+    pub state: String,
+    pub memory_kind: String,
+    pub origin_lineage_id: i64,
+    pub symbol_path: String,
+    pub content: String,
+    pub valid_from_ts: i64,
+    pub valid_to_ts: i64,
+    pub ingested_at: i64,
+    pub superseded_by: Option<i64>,
+}
+
+impl MemoryRecord {
+    pub fn from_row(row: &Row) -> Option<Self> {
+        let id = match row.columns.get(&mem_col::ID)? {
+            Value::Int64(v) => *v,
+            _ => return None,
+        };
+        let tenant_id = match row.columns.get(&mem_col::TENANT_ID) {
+            Some(Value::Int64(v)) => *v,
+            _ => 0,
+        };
+        let repo_id = match row.columns.get(&mem_col::REPO_ID) {
+            Some(Value::Int64(v)) => *v,
+            _ => 0,
+        };
+        let state = match row.columns.get(&mem_col::STATE) {
+            Some(Value::Bytes(b)) => String::from_utf8_lossy(b).into_owned(),
+            _ => String::new(),
+        };
+        let memory_kind = match row.columns.get(&mem_col::MEMORY_KIND) {
+            Some(Value::Bytes(b)) => String::from_utf8_lossy(b).into_owned(),
+            _ => String::new(),
+        };
+        let origin_lineage_id = match row.columns.get(&mem_col::ORIGIN_LINEAGE_ID) {
+            Some(Value::Int64(v)) => *v,
+            _ => id,
+        };
+        let symbol_path = match row.columns.get(&mem_col::SYMBOL_PATH) {
+            Some(Value::Bytes(b)) => String::from_utf8_lossy(b).into_owned(),
+            _ => String::new(),
+        };
+        let content = match row.columns.get(&mem_col::CONTENT) {
+            Some(Value::Bytes(b)) => String::from_utf8_lossy(b).into_owned(),
+            _ => String::new(),
+        };
+        let valid_from_ts = match row.columns.get(&mem_col::VALID_FROM_TS) {
+            Some(Value::Int64(v)) => *v,
+            _ => 0,
+        };
+        let valid_to_ts = match row.columns.get(&mem_col::VALID_TO_TS) {
+            Some(Value::Int64(v)) => *v,
+            _ => VALID_OPEN_END,
+        };
+        let ingested_at = match row.columns.get(&mem_col::INGESTED_AT) {
+            Some(Value::Int64(v)) => *v,
+            _ => 0,
+        };
+        let superseded_by = match row.columns.get(&mem_col::SUPERSEDED_BY) {
+            Some(Value::Int64(v)) => Some(*v),
+            _ => None,
+        };
+        Some(Self {
+            id,
+            tenant_id,
+            repo_id,
+            state,
+            memory_kind,
+            origin_lineage_id,
+            symbol_path,
+            content,
+            valid_from_ts,
+            valid_to_ts,
+            ingested_at,
+            superseded_by,
+        })
+    }
+}
+
+/// Input payload for inserting a memory into Mindfall.
+#[derive(Debug, Clone)]
+pub struct MemoryInput {
+    pub id: i64,
+    pub tenant_id: i64,
+    pub repo_id: i64,
+    pub state: String,
+    pub memory_kind: String,
+    pub origin_lineage_id: i64,
+    pub symbol_path: String,
+    pub content: String,
+    /// `None` for sparse-only rows (or when a `GeneratedColumnSpec` provider
+    /// populates `dense_vec` automatically).
+    pub dense_vec: Option<Vec<f32>>,
+    pub sparse_terms: Vec<(u32, f32)>,
+    pub valid_from_ts: i64,
+    pub valid_to_ts: i64,
+    pub ingested_at: i64,
+    pub superseded_by: Option<i64>,
+}
+
+/// High-level search request translated into fail-closed single-table
+/// MongrelDB `SearchRequest` hard filters + weighted retrievers.
+#[derive(Debug, Clone)]
+pub struct MindfallSearch {
+    pub tenant_id: i64,
+    pub repo_id: Option<i64>,
+    /// When `None`, filters strictly to `state == "active"`.
+    /// When `Some(ts)`, filters strictly to `valid_from_ts <= ts AND valid_to_ts >= ts`.
+    pub as_of_ts: Option<i64>,
+    pub symbol_prefix: Option<String>,
+    /// When true, `symbol_prefix` uses `FmContains` on `symbol_path` (avoiding
+    /// a high-cardinality Bitmap index on unique symbol paths during benchmarks).
+    pub use_fm_for_symbol_prefix: bool,
+    pub content_contains: Option<String>,
+    pub dense_query: Option<Vec<f32>>,
+    pub sparse_query: Option<Vec<(u32, f32)>>,
+    pub minhash_members: Option<Vec<String>>,
+    pub rerank_exact_vector: bool,
+    pub rerank_metric: VectorMetric,
+    pub rerank_weight: f64,
+    pub fusion_constant: u32,
+    pub limit: usize,
+    pub candidate_k: usize,
+}
+
+impl Default for MindfallSearch {
+    fn default() -> Self {
+        Self {
+            tenant_id: 1,
+            repo_id: None,
+            as_of_ts: None,
+            symbol_prefix: None,
+            use_fm_for_symbol_prefix: false,
+            content_contains: None,
+            dense_query: None,
+            sparse_query: None,
+            minhash_members: None,
+            rerank_exact_vector: false,
+            rerank_metric: VectorMetric::Cosine,
+            rerank_weight: 1.0,
+            fusion_constant: 60,
+            limit: 10,
+            candidate_k: 64,
+        }
+    }
+}
+
+/// Native Rust handle owning the 3-table Mindfall MongrelDB store
+/// (plus the gated `memory_edges` table when enabled).
+pub struct MindfallStore {
+    db: Database,
+    stats_lock: Mutex<()>,
+    next_id: AtomicI64,
+    has_generated_embeddings: bool,
+}
+
+impl MindfallStore {
+    /// Create a new Mindfall store with caller-supplied embeddings (nullable).
+    pub fn create(root: impl AsRef<Path>, dim: u32) -> Result<Self> {
+        Self::create_with_quantization(root, dim, AnnQuantization::Dense)
+    }
+
+    pub fn create_with_quantization(
+        root: impl AsRef<Path>,
+        dim: u32,
+        quantization: AnnQuantization,
+    ) -> Result<Self> {
+        let db = Database::create(root)?;
+        Self::init_tables(&db, dim, None, quantization, true)?;
+        Ok(Self {
+            db,
+            stats_lock: Mutex::new(()),
+            next_id: AtomicI64::new(1),
+            has_generated_embeddings: false,
+        })
+    }
+
+    /// Create a benchmark store omitting the high-cardinality `Bitmap` index on
+    /// `symbol_path` (retaining `FmIndex` on `symbol_path` and `content`).
+    pub fn create_for_bench(
+        root: impl AsRef<Path>,
+        dim: u32,
+        quantization: AnnQuantization,
+    ) -> Result<Self> {
+        let db = Database::create(root)?;
+        Self::init_tables(&db, dim, None, quantization, false)?;
+        Ok(Self {
+            db,
+            stats_lock: Mutex::new(()),
+            next_id: AtomicI64::new(1),
+            has_generated_embeddings: false,
+        })
+    }
+
+    /// Create a new Mindfall store backed by an `EmbeddingProvider` +
+    /// `GeneratedColumnSpec` on `memories.dense_vec`.
+    pub fn create_with_generated_provider(
+        root: impl AsRef<Path>,
+        provider: Arc<dyn EmbeddingProvider>,
+        spec: GeneratedEmbeddingSpec,
+    ) -> Result<Self> {
+        let dim = spec.dimension;
+        let db = Database::create(root)?;
+        db.embedding_providers().register_new(provider)?;
+        Self::init_tables(&db, dim, Some(spec), AnnQuantization::Dense, true)?;
+        Ok(Self {
+            db,
+            stats_lock: Mutex::new(()),
+            next_id: AtomicI64::new(1),
+            has_generated_embeddings: true,
+        })
+    }
+
+    /// Create a new Mindfall store with credentials enabled (for RLS/auth tests).
+    pub fn create_with_credentials(
+        root: impl AsRef<Path>,
+        dim: u32,
+        username: &str,
+        password: &str,
+    ) -> Result<Self> {
+        let db = Database::create_with_credentials(root, username, password)?;
+        Self::init_tables(&db, dim, None, AnnQuantization::Dense, true)?;
+        Ok(Self {
+            db,
+            stats_lock: Mutex::new(()),
+            next_id: AtomicI64::new(1),
+            has_generated_embeddings: false,
+        })
+    }
+
+    /// Open an existing Mindfall store.
+    pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        let db = Database::open(root)?;
+        let max_id = Self::scan_max_id(&db);
+        Ok(Self {
+            db,
+            stats_lock: Mutex::new(()),
+            next_id: AtomicI64::new(max_id.saturating_add(1)),
+            has_generated_embeddings: false,
+        })
+    }
+
+    /// Open an existing Mindfall store authenticated as a specific principal.
+    pub fn open_with_credentials(
+        root: impl AsRef<Path>,
+        username: &str,
+        password: &str,
+    ) -> Result<Self> {
+        let db = Database::open_with_credentials(root, username, password)?;
+        let max_id = Self::scan_max_id(&db);
+        Ok(Self {
+            db,
+            stats_lock: Mutex::new(()),
+            next_id: AtomicI64::new(max_id.saturating_add(1)),
+            has_generated_embeddings: false,
+        })
+    }
+
+    fn scan_max_id(db: &Database) -> i64 {
+        let query = Query {
+            conditions: vec![],
+            limit: None,
+            offset: 0,
+        };
+        db.query_for_current_principal(MEMORIES_TABLE, &query, Some(&[mem_col::ID]))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|r| match r.columns.get(&mem_col::ID) {
+                Some(Value::Int64(v)) => Some(*v),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Allocate the next monotonic memory ID.
+    pub fn next_memory_id(&self) -> i64 {
+        self.next_id.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// Idempotently create the gated P2 `memory_edges` table.
+    pub fn enable_edges_table(&self) -> Result<()> {
+        if self.db.table(MEMORY_EDGES_TABLE).is_err() {
+            self.db
+                .create_table(MEMORY_EDGES_TABLE, memory_edges_schema())?;
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if the gated P2 `memory_edges` table has been created.
+    pub fn has_edges_table(&self) -> bool {
+        self.db.table(MEMORY_EDGES_TABLE).is_ok()
+    }
+
+    /// Fetch a single memory row visible to the current principal.
+    pub fn get_memory(&self, id: i64) -> Result<Option<MemoryRecord>> {
+        let query = Query {
+            conditions: vec![Condition::Range {
+                column_id: mem_col::ID,
+                lo: id,
+                hi: id,
+            }],
+            limit: Some(1),
+            offset: 0,
+        };
+        let rows = self
+            .db
+            .query_for_current_principal(MEMORIES_TABLE, &query, None)?;
+        Ok(rows.first().and_then(MemoryRecord::from_row))
+    }
+
+    /// Fetch a batch of memory rows visible to the current principal.
+    pub fn get_memories(&self, ids: &[i64]) -> Result<HashMap<i64, MemoryRecord>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let wanted: HashSet<i64> = ids.iter().copied().collect();
+        let min_id = *wanted.iter().min().unwrap();
+        let max_id = *wanted.iter().max().unwrap();
+        let query = Query {
+            conditions: vec![Condition::Range {
+                column_id: mem_col::ID,
+                lo: min_id,
+                hi: max_id,
+            }],
+            limit: None,
+            offset: 0,
+        };
+        let rows = self
+            .db
+            .query_for_current_principal(MEMORIES_TABLE, &query, None)?;
+        let mut out = HashMap::with_capacity(wanted.len());
+        for row in &rows {
+            if let Some(rec) = MemoryRecord::from_row(row) {
+                if wanted.contains(&rec.id) {
+                    out.insert(rec.id, rec);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn db(&self) -> &Database {
+        &self.db
+    }
+
+    fn init_tables(
+        db: &Database,
+        dim: u32,
+        generated_spec: Option<GeneratedEmbeddingSpec>,
+        quantization: AnnQuantization,
+        index_symbol_bitmap: bool,
+    ) -> Result<()> {
+        let mem_schema = if index_symbol_bitmap {
+            memories_schema(dim, generated_spec, quantization)
+        } else {
+            memories_schema_with_options(dim, generated_spec, quantization, false)
+        };
+        db.create_table(MEMORIES_TABLE, mem_schema)?;
+        db.create_table(MEMORY_STATS_TABLE, memory_stats_schema())?;
+        db.create_table(RECALL_TELEMETRY_TABLE, recall_telemetry_schema())?;
+        Ok(())
+    }
+
+    /// Insert a new memory and its companion `memory_stats` row atomically.
+    pub fn insert_memory(&self, input: &MemoryInput) -> Result<()> {
+        self.insert_memory_batch(std::slice::from_ref(input))
+    }
+
+    /// Insert a batch of memories and their companion `memory_stats` rows in a
+    /// single transaction for high-throughput bulk ingest.
+    pub fn insert_memory_batch(&self, inputs: &[MemoryInput]) -> Result<()> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let mut txn = self.db.begin();
+        for input in inputs {
+            let mem_cells = self.build_memory_cells(input)?;
+            let stats_cells = vec![
+                (stats_col::MEMORY_ID, Value::Int64(input.id)),
+                (stats_col::ACCESS_COUNT, Value::Int64(0)),
+                (stats_col::LAST_ACCESSED_AT, Value::Int64(input.ingested_at)),
+                (stats_col::EPISODIC_UTILITY, Value::Float64(0.0)),
+                (stats_col::FEEDBACK_COUNT, Value::Int64(0)),
+            ];
+            txn.put(MEMORIES_TABLE, mem_cells)?;
+            txn.put(MEMORY_STATS_TABLE, stats_cells)?;
+        }
+        txn.commit()?;
+        for input in inputs {
+            self.bump_next_id(input.id);
+        }
+        Ok(())
+    }
+
+    fn bump_next_id(&self, seen_id: i64) {
+        let target = seen_id.saturating_add(1);
+        let mut cur = self.next_id.load(Ordering::SeqCst);
+        while cur < target {
+            match self
+                .next_id
+                .compare_exchange(cur, target, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Atomically mark `old_id` as `superseded` (`valid_to_ts = ts_ns`,
+    /// `superseded_by = new_input.id`) and insert `new_input` as the new
+    /// active revision (`valid_from_ts = ts_ns`, `valid_to_ts = i64::MAX`).
+    pub fn supersede_memory(&self, old_id: i64, new_input: &MemoryInput, ts_ns: i64) -> Result<()> {
+        let old_row_id = self.find_memory_row_id(old_id)?;
+        let mut active_new = new_input.clone();
+        active_new.state = "active".into();
+        active_new.valid_from_ts = ts_ns;
+        active_new.valid_to_ts = VALID_OPEN_END;
+        active_new.superseded_by = None;
+
+        let new_mem_cells = self.build_memory_cells(&active_new)?;
+        let new_stats_cells = vec![
+            (stats_col::MEMORY_ID, Value::Int64(active_new.id)),
+            (stats_col::ACCESS_COUNT, Value::Int64(0)),
+            (
+                stats_col::LAST_ACCESSED_AT,
+                Value::Int64(active_new.ingested_at),
+            ),
+            (stats_col::EPISODIC_UTILITY, Value::Float64(0.0)),
+            (stats_col::FEEDBACK_COUNT, Value::Int64(0)),
+        ];
+
+        let mut txn = self.db.begin();
+        txn.update_many(
+            MEMORIES_TABLE,
+            vec![(
+                old_row_id,
+                vec![
+                    (mem_col::STATE, Value::Bytes(b"superseded".to_vec())),
+                    (mem_col::VALID_TO_TS, Value::Int64(ts_ns)),
+                    (mem_col::SUPERSEDED_BY, Value::Int64(active_new.id)),
+                ],
+            )],
+        )?;
+        txn.put(MEMORIES_TABLE, new_mem_cells)?;
+        txn.put(MEMORY_STATS_TABLE, new_stats_cells)?;
+        txn.commit()?;
+        self.bump_next_id(active_new.id);
+        Ok(())
+    }
+
+    /// Increment `memory_stats` ONLY (never touches `memories` — zero re-embedding).
+    /// Serialized via `stats_lock` so concurrent callers never lose RMW increments.
+    pub fn touch_memory_stats(
+        &self,
+        memory_id: i64,
+        now_ns: i64,
+        utility_observation: Option<f64>,
+    ) -> Result<()> {
+        let _guard = self.stats_lock.lock().expect("stats lock poisoned");
+        let existing = self.read_stats_row(memory_id)?;
+        let (next_count, next_utility, next_feedback) = match existing {
+            Some((count, utility, feedback)) => {
+                if let Some(obs) = utility_observation {
+                    let alpha = 0.2;
+                    (count + 1, utility + alpha * (obs - utility), feedback + 1)
+                } else {
+                    (count + 1, utility, feedback)
+                }
+            }
+            None => {
+                if let Some(obs) = utility_observation {
+                    (1, obs, 1)
+                } else {
+                    (1, 0.0, 0)
+                }
+            }
+        };
+
+        let insert_cells = vec![
+            (stats_col::MEMORY_ID, Value::Int64(memory_id)),
+            (stats_col::ACCESS_COUNT, Value::Int64(next_count)),
+            (stats_col::LAST_ACCESSED_AT, Value::Int64(now_ns)),
+            (stats_col::EPISODIC_UTILITY, Value::Float64(next_utility)),
+            (stats_col::FEEDBACK_COUNT, Value::Int64(next_feedback)),
+        ];
+        let update_cells = vec![
+            (stats_col::ACCESS_COUNT, Value::Int64(next_count)),
+            (stats_col::LAST_ACCESSED_AT, Value::Int64(now_ns)),
+            (stats_col::EPISODIC_UTILITY, Value::Float64(next_utility)),
+            (stats_col::FEEDBACK_COUNT, Value::Int64(next_feedback)),
+        ];
+
+        let mut txn = self.db.begin();
+        txn.upsert(
+            MEMORY_STATS_TABLE,
+            insert_cells,
+            UpsertAction::DoUpdate(update_cells),
+        )?;
+        txn.commit()?;
+        Ok(())
+    }
+
+    pub fn read_stats(&self, memory_id: i64) -> Result<Option<(i64, i64, f64, i64)>> {
+        for row in self.db.rows_for(MEMORY_STATS_TABLE, None)? {
+            if row.columns.get(&stats_col::MEMORY_ID) == Some(&Value::Int64(memory_id)) {
+                let count = match row.columns.get(&stats_col::ACCESS_COUNT) {
+                    Some(Value::Int64(v)) => *v,
+                    _ => 0,
+                };
+                let last = match row.columns.get(&stats_col::LAST_ACCESSED_AT) {
+                    Some(Value::Int64(v)) => *v,
+                    _ => 0,
+                };
+                let util = match row.columns.get(&stats_col::EPISODIC_UTILITY) {
+                    Some(Value::Float64(v)) => *v,
+                    _ => 0.0,
+                };
+                let fb = match row.columns.get(&stats_col::FEEDBACK_COUNT) {
+                    Some(Value::Int64(v)) => *v,
+                    _ => 0,
+                };
+                return Ok(Some((count, last, util, fb)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Execute an authorized hybrid search against `memories`.
+    pub fn search(&self, req: &MindfallSearch) -> Result<Vec<SearchHit>> {
+        let search_req = build_search_request(req)?;
+        Ok(self
+            .db
+            .search_for_current_principal(MEMORIES_TABLE, &search_req)?)
+    }
+
+    pub fn flush_all(&self) -> Result<()> {
+        self.db.table(MEMORIES_TABLE)?.lock().flush()?;
+        self.db.table(MEMORY_STATS_TABLE)?.lock().flush()?;
+        self.db.table(RECALL_TELEMETRY_TABLE)?.lock().flush()?;
+        if let Ok(edges) = self.db.table(MEMORY_EDGES_TABLE) {
+            edges.lock().flush()?;
+        }
+        Ok(())
+    }
+
+    fn read_stats_row(&self, memory_id: i64) -> Result<Option<(i64, f64, i64)>> {
+        Ok(self
+            .read_stats(memory_id)?
+            .map(|(count, _last, util, fb)| (count, util, fb)))
+    }
+
+    fn find_memory_row_id(&self, id: i64) -> Result<RowId> {
+        for row in self.db.rows_for(MEMORIES_TABLE, None)? {
+            if row.columns.get(&mem_col::ID) == Some(&Value::Int64(id)) {
+                return Ok(row.row_id);
+            }
+        }
+        Err(MindfallError::NotFound(id))
+    }
+
+    fn build_memory_cells(&self, input: &MemoryInput) -> Result<Vec<(u16, Value)>> {
+        let sparse_bytes = bincode::serialize(&input.sparse_terms)?;
+        let shingles = shingle_members(&input.content);
+        let shingles_bytes = serde_json::to_vec(&shingles)?;
+
+        let mut cells = vec![
+            (mem_col::ID, Value::Int64(input.id)),
+            (mem_col::TENANT_ID, Value::Int64(input.tenant_id)),
+            (mem_col::REPO_ID, Value::Int64(input.repo_id)),
+            (
+                mem_col::STATE,
+                Value::Bytes(input.state.as_bytes().to_vec()),
+            ),
+            (
+                mem_col::MEMORY_KIND,
+                Value::Bytes(input.memory_kind.as_bytes().to_vec()),
+            ),
+            (
+                mem_col::ORIGIN_LINEAGE_ID,
+                Value::Int64(input.origin_lineage_id),
+            ),
+            (
+                mem_col::SYMBOL_PATH,
+                Value::Bytes(input.symbol_path.as_bytes().to_vec()),
+            ),
+            (
+                mem_col::CONTENT,
+                Value::Bytes(input.content.as_bytes().to_vec()),
+            ),
+            (mem_col::SPARSE_TERMS, Value::Bytes(sparse_bytes)),
+            (mem_col::SHINGLES, Value::Bytes(shingles_bytes)),
+            (mem_col::VALID_FROM_TS, Value::Int64(input.valid_from_ts)),
+            (mem_col::VALID_TO_TS, Value::Int64(input.valid_to_ts)),
+            (mem_col::INGESTED_AT, Value::Int64(input.ingested_at)),
+            (
+                mem_col::SUPERSEDED_BY,
+                match input.superseded_by {
+                    Some(v) => Value::Int64(v),
+                    None => Value::Null,
+                },
+            ),
+        ];
+
+        if !self.has_generated_embeddings {
+            let dense_val = match &input.dense_vec {
+                Some(v) => Value::Embedding(v.clone()),
+                None => Value::Null,
+            };
+            cells.push((mem_col::DENSE_VEC, dense_val));
+        }
+
+        Ok(cells)
+    }
+}
+
+/// Build the raw `mongreldb_core::query::SearchRequest` for a `MindfallSearch`.
+pub fn build_search_request(req: &MindfallSearch) -> Result<SearchRequest> {
+    let mut must = vec![Condition::BitmapEq {
+        column_id: mem_col::TENANT_ID,
+        value: req.tenant_id.to_be_bytes().to_vec(),
+    }];
+
+    if let Some(repo_id) = req.repo_id {
+        must.push(Condition::BitmapEq {
+            column_id: mem_col::REPO_ID,
+            value: repo_id.to_be_bytes().to_vec(),
+        });
+    }
+
+    match req.as_of_ts {
+        Some(ts) => {
+            must.push(Condition::Range {
+                column_id: mem_col::VALID_FROM_TS,
+                lo: i64::MIN,
+                hi: ts,
+            });
+            must.push(Condition::Range {
+                column_id: mem_col::VALID_TO_TS,
+                lo: ts,
+                hi: i64::MAX,
+            });
+        }
+        None => {
+            must.push(Condition::BitmapEq {
+                column_id: mem_col::STATE,
+                value: b"active".to_vec(),
+            });
+        }
+    }
+
+    if let Some(prefix) = &req.symbol_prefix {
+        if req.use_fm_for_symbol_prefix {
+            must.push(Condition::FmContains {
+                column_id: mem_col::SYMBOL_PATH,
+                pattern: prefix.as_bytes().to_vec(),
+            });
+        } else {
+            must.push(Condition::BytesPrefix {
+                column_id: mem_col::SYMBOL_PATH,
+                prefix: prefix.as_bytes().to_vec(),
+            });
+        }
+    }
+
+    if let Some(needle) = &req.content_contains {
+        must.push(Condition::FmContains {
+            column_id: mem_col::CONTENT,
+            pattern: needle.as_bytes().to_vec(),
+        });
+    }
+
+    let mut retrievers = Vec::new();
+    if let Some(query) = &req.dense_query {
+        retrievers.push(NamedRetriever {
+            name: "dense".into(),
+            weight: 1.0,
+            retriever: Retriever::Ann {
+                column_id: mem_col::DENSE_VEC,
+                query: query.clone(),
+                k: req.candidate_k,
+            },
+        });
+    }
+    if let Some(query) = &req.sparse_query {
+        if !query.is_empty() {
+            retrievers.push(NamedRetriever {
+                name: "sparse".into(),
+                weight: 1.0,
+                retriever: Retriever::Sparse {
+                    column_id: mem_col::SPARSE_TERMS,
+                    query: query.clone(),
+                    k: req.candidate_k,
+                },
+            });
+        }
+    }
+    if let Some(members) = &req.minhash_members {
+        if !members.is_empty() {
+            retrievers.push(NamedRetriever {
+                name: "minhash".into(),
+                weight: 1.0,
+                retriever: Retriever::MinHash {
+                    column_id: mem_col::SHINGLES,
+                    members: members
+                        .iter()
+                        .map(|m| SetMember::String(m.clone()))
+                        .collect(),
+                    k: req.candidate_k,
+                },
+            });
+        }
+    }
+
+    if retrievers.is_empty() {
+        return Err(MindfallError::Validation(
+            "at least one retriever (dense, sparse, or minhash) is required".into(),
+        ));
+    }
+
+    let rerank = if req.rerank_exact_vector {
+        let query = req.dense_query.clone().ok_or_else(|| {
+            MindfallError::Validation("rerank_exact_vector requires dense_query".into())
+        })?;
+        Some(Rerank::ExactVector {
+            embedding_column: mem_col::DENSE_VEC,
+            query,
+            metric: req.rerank_metric,
+            candidate_limit: req.candidate_k,
+            weight: req.rerank_weight,
+        })
+    } else {
+        None
+    };
+
+    Ok(SearchRequest {
+        must,
+        retrievers,
+        fusion: Fusion::ReciprocalRank {
+            constant: req.fusion_constant,
+        },
+        rerank,
+        limit: req.limit,
+        projection: Some(vec![
+            mem_col::ID,
+            mem_col::TENANT_ID,
+            mem_col::REPO_ID,
+            mem_col::STATE,
+            mem_col::SYMBOL_PATH,
+            mem_col::VALID_FROM_TS,
+            mem_col::VALID_TO_TS,
+        ]),
+    })
+}

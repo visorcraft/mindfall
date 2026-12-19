@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+"""Local CPU unit & synthetic smoke test suite for Mindfall training/eval scripts."""
+
+from __future__ import annotations
+
+import gzip
+import importlib.util
+import json
+import py_compile
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+TRAIN_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(TRAIN_DIR))
+
+import approach2_cross_attn as a2
+import eval_approach1 as ev1
+import memory_protocol as mp
+import train_approach1_lora as t1
+import train_retriever_150m as tr
+
+HAS_TORCH = importlib.util.find_spec("torch") is not None
+HAS_SAFETENSORS = importlib.util.find_spec("safetensors") is not None
+
+
+class TestCompileAndContracts(unittest.TestCase):
+    def test_py_compile_all_scripts(self) -> None:
+        py_files = sorted(TRAIN_DIR.glob("*.py"))
+        self.assertGreaterEqual(len(py_files), 5)
+        for path in py_files:
+            py_compile.compile(str(path), doraise=True)
+
+    def test_zero_python_on_mongreldb_contract(self) -> None:
+        forbidden = ("import mongreldb", "from mongreldb", "mongreldb_kit_python", "pyo3")
+        for path in sorted(TRAIN_DIR.glob("*.py")):
+            if path.name == Path(__file__).name:
+                continue
+            src = path.read_text(encoding="utf-8").lower()
+            for token in forbidden:
+                self.assertNotIn(token, src, f"Forbidden token {token!r} found in {path.name}")
+
+
+class TestMemoryProtocol(unittest.TestCase):
+    def test_parse_mem_queries(self) -> None:
+        text = (
+            '<mem_query mode="hybrid" repo="mindfall">MindfallStore search</mem_query>\n'
+            '<mem_query mode="as_of" as_of="1700000000000000000">old schema</mem_query>\n'
+            '<mem_query mode="as_of">missing timestamp</mem_query>\n'
+            '<mem_query mode="bogus">bad mode</mem_query>\n'
+            '<mem_query mode="exact">unclosed'
+        )
+        qs = mp.parse_mem_queries(text)
+        self.assertEqual(len(qs), 5)
+        self.assertTrue(qs[0].valid)
+        self.assertEqual(qs[0].mode, "hybrid")
+        self.assertEqual(qs[0].repo, "mindfall")
+        self.assertTrue(qs[1].valid)
+        self.assertEqual(qs[1].mode, "as_of")
+        self.assertFalse(qs[2].valid)
+        self.assertFalse(qs[3].valid)
+        self.assertFalse(qs[4].valid)
+
+    def test_parse_mem_supersedes_and_writes(self) -> None:
+        text = (
+            '<mem_supersede id="42">replaced by new API</mem_supersede>\n'
+            '<mem_supersede id="99"/>\n'
+            '<mem_supersede>no id</mem_supersede>\n'
+            '<mem_write kind="symbol" symbol="MindfallStore::open">opens store</mem_write>'
+        )
+        sups = mp.parse_mem_supersedes(text)
+        self.assertEqual(len(sups), 3)
+        self.assertTrue(sups[0].valid and sups[0].target_id == "42")
+        self.assertTrue(sups[1].valid and sups[1].target_id == "99")
+        self.assertFalse(sups[2].valid)
+
+        writes = mp.parse_mem_writes(text)
+        self.assertEqual(len(writes), 1)
+        self.assertTrue(writes[0].valid)
+
+    def test_f32_matrix_roundtrip_and_finiteness(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "emb.f32"
+            arr = np.arange(24, dtype=np.float32).reshape(4, 6)
+            mp.write_f32_matrix(p, arr)
+            loaded = mp.read_f32_matrix(p, dim=6, expected_rows=4)
+            np.testing.assert_array_equal(arr, loaded)
+
+            bad = arr.copy()
+            bad[1, 2] = np.nan
+            with self.assertRaises(ValueError):
+                mp.write_f32_matrix(Path(tmp) / "bad.f32", bad)
+
+
+class TestRetriever150M(unittest.TestCase):
+    def test_load_contrastive_jsonl_gz_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gz_path = Path(tmp) / "train.jsonl.gz"
+            rec = {
+                "id": "pair-1",
+                "domain": "code",
+                "source": "mongreldb",
+                "license": "Apache-2.0",
+                "query": "How does LearnedRange handle i64::MAX?",
+                "positive": "valid_to_ts uses non-null i64::MAX sentinel.",
+                "negatives": ["recall_telemetry logs latency."],
+                "metadata": {"repo": "mindfall"},
+            }
+            with gzip.open(gz_path, "wt", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec) + "\n")
+            loaded = tr.load_contrastive_records([gz_path])
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]["query"], rec["query"])
+            self.assertEqual(loaded[0]["hard_negatives"], rec["negatives"])
+
+    def test_infonce_loss_numpy_ordering(self) -> None:
+        q = np.eye(4, dtype=np.float32)
+        p_aligned = np.eye(4, dtype=np.float32)
+        p_shifted = np.roll(p_aligned, 1, axis=0)
+        loss_good = tr.compute_infonce_loss_numpy(q, p_aligned, temperature=0.1)
+        loss_bad = tr.compute_infonce_loss_numpy(q, p_shifted, temperature=0.1)
+        self.assertLess(loss_good, loss_bad)
+
+    @unittest.skipUnless(HAS_TORCH and HAS_SAFETENSORS, "torch/safetensors not installed locally")
+    def test_retriever_synthetic_smoke_cpu(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            drive_dir = Path(tmp) / "drive"
+            corpus_path = Path(tmp) / "corpus.jsonl"
+            corpus_path.write_text(
+                json.dumps({"id": 1, "content": "MindfallStore hybrid search"}) + "\n"
+                + json.dumps({"id": 2, "content": "LearnedRange valid_to_ts"}) + "\n",
+                encoding="utf-8",
+            )
+            args = tr.build_arg_parser().parse_args(
+                [
+                    "--output-dir", str(out_dir),
+                    "--drive-dir", str(drive_dir),
+                    "--synthetic-smoke",
+                    "--cpu",
+                    "--no-bf16",
+                    "--embed-dim", "32",
+                    "--batch-size", "4",
+                    "--grad-accum-steps", "1",
+                    "--max-steps", "2",
+                    "--save-steps", "2",
+                    "--reencode-corpus", str(corpus_path),
+                ]
+            )
+            summary = tr.train(args)
+            self.assertEqual(summary["status"], "ok")
+            self.assertTrue((out_dir / "final" / "model.safetensors").exists())
+            self.assertTrue((drive_dir / "final" / "model.safetensors").exists())
+            reenc = mp.read_f32_matrix(out_dir / "final" / "corpus_emb_32.f32", dim=32, expected_rows=2)
+            self.assertEqual(reenc.shape, (2, 32))
+
+
+class TestApproach1LoRAMasking(unittest.TestCase):
+    def test_mem_result_strict_masking_and_assertion(self) -> None:
+        tok = t1.CharOffsetSmokeTokenizer()
+        example = t1.build_synthetic_sft_examples(n=1)[0]
+        text, prompt_end = t1.render_sft_example(example)
+        item, stats = t1.tokenize_and_mask_example(text, prompt_end, tok, max_seq_len=512)
+
+        self.assertGreater(stats.mem_result_spans, 0)
+        self.assertGreater(stats.mem_result_tokens_masked, 0)
+        self.assertGreater(stats.prompt_tokens_masked, 0)
+        self.assertGreater(stats.supervised_tokens, 0)
+
+        # Verify that corrupting ANY masked <mem_result> label triggers AssertionError
+        enc = tok(text, truncation=True, max_length=512, return_offsets_mapping=True)
+        offsets = enc["offset_mapping"]
+        spans = mp.find_mem_result_char_spans(text)
+        s0, e0 = spans[0]
+        corrupted = list(item["labels"])
+        found_idx = None
+        for idx, (ts, te) in enumerate(offsets):
+            if ts < e0 and te > s0:
+                found_idx = idx
+                break
+        self.assertIsNotNone(found_idx)
+        corrupted[found_idx] = 77
+        with self.assertRaises(AssertionError):
+            t1.verify_mem_result_masking(text, corrupted, offsets)
+
+    def test_truncated_trailing_mem_result_is_masked(self) -> None:
+        tok = t1.CharOffsetSmokeTokenizer()
+        text = (
+            '<mem_query mode="hybrid">foo</mem_query>\n'
+            '<mem_result>\n[mem:1] truncated payload without closing tag'
+        )
+        item, stats = t1.tokenize_and_mask_example(text, 0, tok, max_seq_len=512)
+        self.assertEqual(stats.mem_result_spans, 1)
+        self.assertGreater(stats.mem_result_tokens_masked, 0)
+        # Ensure tail tokens are all -100
+        self.assertEqual(item["labels"][-1], -100)
+
+    def test_gguf_script_generation(self) -> None:
+        script = t1.generate_gguf_export_instructions(
+            Path("/tmp/merged"),
+            Path("/tmp/gguf"),
+            quant="Q4_K_M",
+            model_tag="mindfall-nemotron-bolt-e4b",
+        )
+        self.assertIn("convert_hf_to_gguf.py", script)
+        self.assertIn("llama-quantize", script)
+        self.assertIn("Q4_K_M", script)
+        self.assertIn("Nemotron-3.5-Bolt-E4B-mmproj-BF16.gguf", script)
+
+    def test_self_closing_mem_result_is_masked_without_swallowing_assistant_text(self) -> None:
+        tok = t1.CharOffsetSmokeTokenizer()
+        text = (
+            '<mem_write kind="symbol" symbol="src/lib.rs">new fact</mem_write>\n'
+            '<mem_result op="write" id="7" symbol="src/lib.rs"/>\n'
+            'Recorded the update [mem:7].'
+        )
+        spans = mp.find_mem_result_char_spans(text)
+        self.assertEqual(len(spans), 1)
+        self.assertEqual(
+            text[spans[0][0] : spans[0][1]],
+            '<mem_result op="write" id="7" symbol="src/lib.rs"/>',
+        )
+        item, stats = t1.tokenize_and_mask_example(text, 0, tok, max_seq_len=512)
+        self.assertEqual(stats.mem_result_spans, 1)
+        self.assertGreater(stats.mem_result_tokens_masked, 0)
+        self.assertGreater(stats.supervised_tokens, 0)
+        # Trailing assistant text ("Recorded the update [mem:7].") must stay supervised
+        self.assertNotEqual(item["labels"][-1], -100)
+
+    def test_primary_backbone_defaults_and_multimodal_freezing(self) -> None:
+        a1_default = t1.build_arg_parser().parse_args(["--output-dir", "/tmp/o"])
+        self.assertEqual(t1.resolve_model_name(a1_default), "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16")
+        self.assertEqual(a1_default.gguf_quant, "Q4_K_M")
+
+        a1_qwen = t1.build_arg_parser().parse_args(
+            ["--output-dir", "/tmp/o", "--model-preset", "qwen3-4b"]
+        )
+        self.assertEqual(t1.resolve_model_name(a1_qwen), "Qwen/Qwen3-4B-Instruct-2507")
+
+        a1_override = t1.build_arg_parser().parse_args(
+            ["--output-dir", "/tmp/o", "--model-preset", "qwen3-4b", "--model", "google/gemma-4-E2B-it"]
+        )
+        self.assertEqual(t1.resolve_model_name(a1_override), "google/gemma-4-E2B-it")
+
+        a2_args = a2.build_arg_parser().parse_args(["--output-dir", "/tmp/o"])
+        self.assertEqual(a2_args.model, "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16")
+
+        # Dummy multimodal model object checking freeze_multimodal_towers & LoRA regex scoping
+        class FakeParam:
+            def __init__(self, requires_grad: bool = True) -> None:
+                self.requires_grad = requires_grad
+
+        class FakeMultimodalModel:
+            def __init__(self) -> None:
+                self._params = {
+                    "model.vision_tower.encoder.layers.0.q_proj.weight": FakeParam(True),
+                    "model.audio_tower.layers.0.k_proj.weight": FakeParam(True),
+                    "model.multi_modal_projector.linear.weight": FakeParam(True),
+                    "model.embed_vision.weight": FakeParam(True),
+                    "model.embed_audio.weight": FakeParam(True),
+                    "model.language_model.layers.0.self_attn.q_proj.weight": FakeParam(True),
+                }
+
+            def named_parameters(self):
+                return self._params.items()
+
+        mm = FakeMultimodalModel()
+        with self.assertRaises(AssertionError):
+            t1.assert_multimodal_towers_frozen(mm)
+
+        frozen = t1.freeze_multimodal_towers(mm)
+        self.assertEqual(frozen, 5)
+        t1.assert_multimodal_towers_frozen(mm)
+        self.assertTrue(mm._params["model.language_model.layers.0.self_attn.q_proj.weight"].requires_grad)
+
+        target_regex = t1.resolve_lora_target_modules(mm, t1.MODEL_PRESETS["nemotron-bolt-e4b"])
+        self.assertIsInstance(target_regex, str)
+        self.assertIn("language_model", target_regex)
+
+    def test_chat_template_passes_enable_thinking_false(self) -> None:
+        calls = []
+
+        class RecordingTokenizer:
+            chat_template = "dummy"
+
+            def apply_chat_template(
+                self,
+                messages,
+                tokenize=False,
+                add_generation_prompt=False,
+                enable_thinking=True,
+            ):
+                calls.append(enable_thinking)
+                return "\n".join(f"{m['role']}: {m['content']}" for m in messages)
+
+        rec = t1.build_synthetic_sft_examples(n=1)[0]
+        full_text, prompt_end = t1.render_sft_example(
+            rec, tokenizer=RecordingTokenizer(), enable_thinking=False
+        )
+        self.assertTrue(len(full_text) > prompt_end > 0)
+        self.assertEqual(calls, [False, False])
+
+    @unittest.skipUnless(HAS_TORCH, "torch not installed locally")
+    def test_approach1_lora_synthetic_smoke_cpu(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            args = t1.build_arg_parser().parse_args(
+                [
+                    "--output-dir", str(out_dir),
+                    "--synthetic-smoke",
+                    "--cpu",
+                    "--no-bf16",
+                    "--batch-size", "2",
+                    "--grad-accum-steps", "1",
+                    "--max-steps", "2",
+                    "--save-steps", "2",
+                ]
+            )
+            summary = t1.train(args)
+            self.assertEqual(summary["status"], "ok")
+            self.assertTrue((out_dir / "export_gguf.sh").exists())
+
+
+class TestEvalApproach1(unittest.TestCase):
+    def test_closed_loop_and_metrics(self) -> None:
+        corpus = [
+            {
+                "id": 101,
+                "repo_id": 1,
+                "domain": "mindfall",
+                "state": "active",
+                "memory_kind": "symbol",
+                "symbol_path": "MindfallStore::search",
+                "content": "fn search() runs hybrid RRF retrieval.",
+                "valid_from_ts": 100,
+                "valid_to_ts": 1000,
+            },
+            {
+                "id": 102,
+                "repo_id": 1,
+                "domain": "mindfall",
+                "state": "superseded",
+                "memory_kind": "symbol",
+                "symbol_path": "MindfallStore::old_search",
+                "content": "fn old_search() deprecated.",
+                "valid_from_ts": 10,
+                "valid_to_ts": 100,
+            },
+        ]
+        bank = ev1.FlatFileMemoryBank(corpus)
+        # Active query must exclude superseded row 102
+        hits = bank.search("search", mode="hybrid", repo="mindfall")
+        self.assertEqual([h["id"] for h in hits], [101])
+        # as_of=50 must return historical row 102 and exclude future row 101
+        hist_hits = bank.search("search", mode="as_of", repo="mindfall", as_of="50")
+        self.assertEqual([h["id"] for h in hist_hits], [102])
+
+        # Closed-loop interception test
+        calls = {"n": 0}
+
+        def mock_gen(prompt: str) -> str:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return '<mem_query mode="hybrid" repo="mindfall">MindfallStore::search</mem_query>'
+            return (
+                "The function `MindfallStore::search` runs hybrid RRF retrieval [mem:101].\n"
+                '<mem_supersede id="102">replaced by 101</mem_supersede>'
+            )
+
+        trace, lat_ms = ev1.run_closed_loop_single("Question", bank, mock_gen, max_hops=3)
+        self.assertIn("<mem_result>", trace)
+        self.assertIn("[mem:101]", trace)
+        self.assertGreaterEqual(lat_ms, 0.0)
+
+        gold = {
+            "id": "q1",
+            "domain": "mindfall",
+            "expected_mode": "hybrid",
+            "gold_ids": [101],
+            "expected_supersede_ids": ["102"],
+            "expected_answer": "MindfallStore::search handles hybrid retrieval.",
+            "abstain": False,
+        }
+        scored = ev1.score_single_prediction(gold, trace)
+        self.assertTrue(scored["query_syntax_valid"])
+        self.assertTrue(scored["mode_correct"])
+        self.assertEqual(scored["sup_tp"], 1)
+        self.assertEqual(scored["citations_grounded"], 1)
+        self.assertEqual(scored["citations_hallucinated"], 0)
+        self.assertEqual(scored["symbol_fidelity"], 1.0)
+        self.assertTrue(scored["abstain_correct"])
+
+    def test_offline_cli_smoke(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eval_p = Path(tmp) / "eval.jsonl"
+            pred_p = Path(tmp) / "preds.jsonl"
+            out_dir = Path(tmp) / "out"
+            eval_p.write_text(
+                json.dumps(
+                    {
+                        "id": "e1",
+                        "domain": "code",
+                        "expected_mode": "as_of",
+                        "as_of_ts": 500,
+                        "gold_ids": [7],
+                        "expected_answer": "Database::apply_staged_txn_writes",
+                        "abstain": False,
+                    }
+                )
+                + "\n"
+                + json.dumps(
+                    {
+                        "id": "e2",
+                        "domain": "memory",
+                        "expected_mode": "hybrid",
+                        "gold_ids": [],
+                        "abstain": True,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            pred_p.write_text(
+                json.dumps(
+                    {
+                        "id": "e1",
+                        "prediction": (
+                            '<mem_query mode="as_of" as_of="500">apply_staged_txn_writes</mem_query>\n'
+                            "<mem_result>\n[mem:7] Database::apply_staged_txn_writes\n</mem_result>\n"
+                            "Uses `Database::apply_staged_txn_writes` [mem:7]."
+                        ),
+                    }
+                )
+                + "\n"
+                + json.dumps(
+                    {
+                        "id": "e2",
+                        "prediction": (
+                            '<mem_query mode="hybrid">unknown fact</mem_query>\n'
+                            "<mem_result>\n(no matching memories)\n</mem_result>\n"
+                            "I cannot determine this because no relevant memory found."
+                        ),
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(TRAIN_DIR / "eval_approach1.py"),
+                    "--mode", "offline",
+                    "--eval-data", str(eval_p),
+                    "--predictions", str(pred_p),
+                    "--out-dir", str(out_dir),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn('"status": "ok"', res.stdout)
+            report = json.loads((out_dir / "eval_approach1_results.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["metrics"]["temporal_routing_accuracy"]["mean"], 1.0)
+            self.assertEqual(report["metrics"]["abstention"]["abstention_accuracy"]["mean"], 1.0)
+            self.assertTrue((out_dir / "eval_approach1_report.md").exists())
+
+
+class TestApproach2CrossAttn(unittest.TestCase):
+    def test_head_to_head_comparison_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gold_p = Path(tmp) / "gold.jsonl"
+            a1_p = Path(tmp) / "a1.jsonl"
+            a2_p = Path(tmp) / "a2.jsonl"
+            out_dir = Path(tmp) / "out"
+
+            gold_p.write_text(
+                json.dumps(
+                    {
+                        "id": "c1",
+                        "gold_ids": [10, 11],
+                        "expected_answer": "Commit b53da9f fixes Rerank::ExactVector.",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            a1_p.write_text(
+                json.dumps(
+                    {
+                        "id": "c1",
+                        "prediction": "Commit b53da9f fixes Rerank::ExactVector [mem:10].",
+                        "retrieved_ids": [10, 11],
+                        "latency_ms": 42.5,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            a2_p.write_text(
+                json.dumps(
+                    {
+                        "id": "c1",
+                        "prediction": "A commit fixes exact vector reranking.",
+                        "retrieved_ids": [10],
+                        "latency_ms": 18.0,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(TRAIN_DIR / "approach2_cross_attn.py"),
+                    "--eval-compare",
+                    "--gold-eval", str(gold_p),
+                    "--approach1-preds", str(a1_p),
+                    "--approach2-preds", str(a2_p),
+                    "--output-dir", str(out_dir),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            rep = json.loads((out_dir / "approach2_vs_approach1_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["approach1"]["exact_symbol_fidelity"]["mean"], 1.0)
+            self.assertEqual(rep["approach2"]["exact_symbol_fidelity"]["mean"], 0.0)
+            self.assertTrue((out_dir / "approach2_vs_approach1_report.md").exists())
+
+    @unittest.skipUnless(HAS_TORCH and HAS_SAFETENSORS, "torch/safetensors not installed locally")
+    def test_approach2_synthetic_smoke_cpu(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "a2_out"
+            args = a2.build_arg_parser().parse_args(
+                [
+                    "--output-dir", str(out_dir),
+                    "--synthetic-smoke",
+                    "--cpu",
+                    "--no-bf16",
+                    "--mem-dim", "32",
+                    "--max-steps", "3",
+                ]
+            )
+            summary = a2.run_train(args)
+            self.assertEqual(summary["status"], "ok")
+            self.assertLessEqual(summary["step0_identity_max_diff"], 1e-6)
+            self.assertTrue(summary["query_heads_grad_nonzero"])
+            self.assertTrue(summary["cross_attn_grad_nonzero"])
+            self.assertGreater(summary["query_heads_delta_norm"], 0.0)
+            self.assertGreater(summary["cross_attn_delta_norm"], 0.0)
+            self.assertTrue((out_dir / "final" / "approach2_adapter.safetensors").exists())
+
+    @unittest.skipUnless(HAS_TORCH, "torch not installed locally")
+    def test_approach2_kv_cache_1token_decode_shape(self) -> None:
+        (
+            torch,
+            _nn,
+            _F,
+            FlatF32MemoryBank,
+            _MidLayerQueryHead,
+            _ZeroInitMemoryCrossAttention,
+            MindfallApproach2Model,
+            TinySyntheticDecoderLM,
+        ) = a2.build_approach2_torch_modules()
+        base = TinySyntheticDecoderLM(vocab_size=128, d_model=32, n_layers=4)
+        bank = FlatF32MemoryBank(torch.randn(16, 24))
+        model = MindfallApproach2Model(
+            base_decoder=base,
+            decoder_layers=a2.locate_decoder_layers(base),
+            d_model=32,
+            d_mem=24,
+            tap_layers=[1, 3],
+            num_heads=4,
+            top_k=4,
+            memory_bank=bank,
+        )
+        model.assert_base_decoder_frozen()
+        # Simulate KV-cached 1-token decode step where attention_mask spans full cache len=16
+        step_input_ids = torch.randint(1, 127, (2, 1))
+        full_kv_attn_mask = torch.ones((2, 16), dtype=torch.long)
+        with torch.no_grad():
+            out = model(input_ids=step_input_ids, attention_mask=full_kv_attn_mask)
+        self.assertEqual(tuple(out.logits.shape), (2, 1, 128))
+        self.assertTrue(torch.isfinite(out.logits).all())
+        self.assertEqual(set(model._last_retrieved_indices.keys()), {1, 3})
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

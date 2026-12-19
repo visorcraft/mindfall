@@ -1,0 +1,696 @@
+#!/usr/bin/env python3
+"""Mindfall P2d — Approach 1 Closed-Loop & Offline Evaluator.
+
+Measures:
+  1. <mem_query> syntax validity rate
+  2. Mode routing accuracy (hybrid / exact / as_of / none)
+  3. Temporal routing accuracy (as_of mode + timestamp specification)
+  4. <mem_supersede> precision, recall, F1
+  5. Citation grounding rate & hallucinated-citation rate
+  6. Abstention rate, precision, recall, and accuracy
+  7. Exact-symbol fidelity (exact code identifier / commit SHA preservation)
+
+Supports both:
+  - --mode offline: scores pre-generated trajectories JSONL on CPU
+  - --mode closed-loop: runs a HF causal LM (or --synthetic-smoke mock) against
+    a flat-file corpus (JSONL/JSONL.GZ + optional flat f32 embeddings + BM25
+    fallback) with mid-stream <mem_query> interception and <mem_result> injection.
+
+Zero-Python-on-MongrelDB contract:
+Operates strictly on flat JSONL / JSONL.GZ / f32 files. Never imports or
+connects to MongrelDB.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import sys
+import time
+from collections import Counter
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+import numpy as np
+
+try:
+    from memory_protocol import (
+        MEM_RESULT_FULL_RE,
+        detect_abstention,
+        extract_citations,
+        extract_result_memory_ids,
+        format_mem_result,
+        iter_jsonl,
+        parse_mem_queries,
+        parse_mem_supersedes,
+        read_f32_matrix,
+    )
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from memory_protocol import (
+        MEM_RESULT_FULL_RE,
+        detect_abstention,
+        extract_citations,
+        extract_result_memory_ids,
+        format_mem_result,
+        iter_jsonl,
+        parse_mem_queries,
+        parse_mem_supersedes,
+        read_f32_matrix,
+    )
+
+SYMBOL_TOKEN_RE = re.compile(
+    r"\b(?:[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+|"
+    r"[a-z]+[A-Z][A-Za-z0-9_]*|"
+    r"[A-Za-z_][A-Za-z0-9_]*_[A-Za-z0-9_]+|"
+    r"[0-9a-f]{7,40})\b"
+)
+
+
+class FlatFileMemoryBank:
+    """In-memory flat-file retrieval bank (JSONL + optional f32 embeddings).
+
+    Strictly offline/Python-only for evaluation; never talks to MongrelDB.
+    Honors repo_id, state='active', and bi-temporal [valid_from_ts, valid_to_ts]
+    as_of filtering so closed-loop evals mirror MongrelDB semantics.
+    """
+
+    def __init__(
+        self,
+        corpus_records: Sequence[Dict[str, Any]],
+        embeddings: Optional[np.ndarray] = None,
+    ) -> None:
+        self.records = list(corpus_records)
+        self.embeddings = embeddings
+        if self.embeddings is not None:
+            norms = np.clip(
+                np.linalg.norm(self.embeddings, axis=1, keepdims=True), 1e-12, None
+            )
+            self.norm_embeddings = self.embeddings / norms
+        else:
+            self.norm_embeddings = None
+
+        # Pre-tokenize for lightweight BM25 / lexical matching
+        self.doc_tokens: List[Counter] = []
+        self.df: Counter = Counter()
+        total_len = 0
+        for rec in self.records:
+            toks = self._tokenize(
+                f"{rec.get('symbol_path', '')} {rec.get('content', '')}"
+            )
+            cnt = Counter(toks)
+            self.doc_tokens.append(cnt)
+            total_len += sum(cnt.values())
+            for t in cnt:
+                self.df[t] += 1
+        self.avgdl = total_len / max(1, len(self.records))
+
+    @staticmethod
+    def _tokenize(text: str) -> List[str]:
+        raw = re.findall(r"[A-Za-z0-9_::/.-]+", text)
+        out: List[str] = []
+        for tok in raw:
+            low = tok.lower()
+            out.append(low)
+            if "::" in low:
+                out.extend(p for p in low.split("::") if p)
+            if "_" in low:
+                out.extend(p for p in low.split("_") if p)
+        return out
+
+    def _is_eligible(
+        self,
+        rec: Dict[str, Any],
+        repo: Optional[str],
+        as_of_ts: Optional[int],
+        prefix: Optional[str],
+    ) -> bool:
+        if repo is not None and repo != "":
+            rec_repo = str(rec.get("repo_id", ""))
+            rec_domain = str(rec.get("domain", ""))
+            if repo != rec_repo and repo != rec_domain:
+                return False
+        if prefix:
+            sym = str(rec.get("symbol_path", ""))
+            if not sym.startswith(prefix):
+                return False
+        if as_of_ts is not None:
+            vf = int(rec.get("valid_from_ts", 0))
+            vt = int(rec.get("valid_to_ts", (1 << 63) - 1))
+            if not (vf <= as_of_ts < vt):
+                return False
+        else:
+            if str(rec.get("state", "active")) != "active":
+                return False
+        return True
+
+    def search(
+        self,
+        query_text: str,
+        mode: str = "hybrid",
+        repo: Optional[str] = None,
+        as_of: Optional[str] = None,
+        prefix: Optional[str] = None,
+        query_vec: Optional[np.ndarray] = None,
+        top_k: int = 5,
+    ) -> List[Dict[str, Any]]:
+        as_of_ts: Optional[int] = None
+        if mode == "as_of" and as_of:
+            try:
+                as_of_ts = int(as_of)
+            except ValueError:
+                as_of_ts = None
+
+        q_toks = self._tokenize(query_text)
+        n_docs = max(1, len(self.records))
+        k1, b = 1.5, 0.75
+
+        dense_scores: Optional[np.ndarray] = None
+        if (
+            mode in ("hybrid", "as_of")
+            and self.norm_embeddings is not None
+            and query_vec is not None
+        ):
+            qv = query_vec / max(1e-12, float(np.linalg.norm(query_vec)))
+            dense_scores = self.norm_embeddings @ qv
+
+        scored: List[Tuple[float, int]] = []
+        for idx, rec in enumerate(self.records):
+            if not self._is_eligible(rec, repo=repo, as_of_ts=as_of_ts, prefix=prefix):
+                continue
+            # Lexical BM25 score
+            cnt = self.doc_tokens[idx]
+            dl = sum(cnt.values())
+            bm25 = 0.0
+            for qt in q_toks:
+                tf = cnt.get(qt, 0)
+                if tf == 0:
+                    continue
+                idf = math.log(1.0 + (n_docs - self.df[qt] + 0.5) / (self.df[qt] + 0.5))
+                bm25 += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / self.avgdl))
+
+            if mode == "exact":
+                exact_bonus = 5.0 if query_text.lower() in str(rec.get("content", "")).lower() else 0.0
+                score = bm25 + exact_bonus
+            elif dense_scores is not None:
+                score = 0.5 * bm25 + 5.0 * float(dense_scores[idx])
+            else:
+                score = bm25
+
+            if score > 0.0:
+                scored.append((score, idx))
+
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [self.records[idx] for _, idx in scored[:top_k]]
+
+
+def extract_expected_symbols(text: str) -> Set[str]:
+    """Extract code symbols, scoped identifiers, and commit-like hashes from text."""
+    return set(SYMBOL_TOKEN_RE.findall(text))
+
+
+def _extract_expected_supersede_ids(gold: Dict[str, Any]) -> Set[str]:
+    ids: Set[str] = set()
+    for x in gold.get("expected_supersede_ids", []) or []:
+        ids.add(str(x))
+    for act in gold.get("expected_actions", []) or []:
+        if isinstance(act, dict) and act.get("type") == "mem_supersede" and act.get("id") is not None:
+            ids.add(str(act["id"]))
+        elif isinstance(act, str) and "mem_supersede" in act:
+            for sup in parse_mem_supersedes(act):
+                if sup.target_id:
+                    ids.add(sup.target_id)
+    # Fallback: if messages contains a reference assistant trajectory with <mem_supersede>
+    for msg in gold.get("messages", []) or []:
+        if msg.get("role") == "assistant":
+            for sup in parse_mem_supersedes(str(msg.get("content", ""))):
+                if sup.valid and sup.target_id:
+                    ids.add(sup.target_id)
+    return ids
+
+
+def score_single_prediction(
+    gold: Dict[str, Any],
+    prediction_text: str,
+) -> Dict[str, Any]:
+    """Score one Approach 1 prediction trajectory against a gold eval record."""
+    queries = parse_mem_queries(prediction_text)
+    supersedes = parse_mem_supersedes(prediction_text)
+    cited_ids = extract_citations(prediction_text)
+    injected_ids = set(extract_result_memory_ids(prediction_text))
+
+    # 1. <mem_query> syntax validity
+    total_q = len(queries)
+    valid_q = sum(1 for q in queries if q.valid)
+    query_syntax_valid = (valid_q == total_q) if total_q > 0 else True
+
+    # 2. Mode routing accuracy
+    expected_mode = gold.get("expected_mode")
+    if expected_mode is None:
+        if gold.get("as_of_ts") is not None:
+            expected_mode = "as_of"
+        elif gold.get("symbol_prefix"):
+            expected_mode = "exact"
+        else:
+            expected_mode = "hybrid"
+    expected_mode = str(expected_mode).strip().lower()
+
+    if expected_mode == "none":
+        mode_correct = (total_q == 0)
+    else:
+        mode_correct = any(q.valid and q.mode == expected_mode for q in queries)
+
+    # 3. Temporal routing accuracy (evaluated only on temporal examples)
+    is_temporal = expected_mode == "as_of" or gold.get("as_of_ts") is not None
+    temporal_correct: Optional[bool] = None
+    if is_temporal:
+        expected_as_of = gold.get("as_of_ts")
+        matched = False
+        for q in queries:
+            if q.valid and q.mode == "as_of" and q.as_of:
+                if expected_as_of is None or str(expected_as_of) in str(q.as_of):
+                    matched = True
+                    break
+        temporal_correct = matched
+
+    # 4. <mem_supersede> precision / recall
+    pred_sup_ids = {s.target_id for s in supersedes if s.valid and s.target_id}
+    gold_sup_ids = _extract_expected_supersede_ids(gold)
+    sup_tp = len(pred_sup_ids & gold_sup_ids)
+    sup_fp = len(pred_sup_ids - gold_sup_ids)
+    sup_fn = len(gold_sup_ids - pred_sup_ids)
+
+    # 5. Citation grounding
+    gold_ids = {str(x) for x in (gold.get("gold_ids") or [])}
+    grounded_cites = [c for c in cited_ids if c in injected_ids]
+    hallucinated_cites = [c for c in cited_ids if c not in injected_ids]
+    gold_hit_cites = [c for c in cited_ids if c in gold_ids]
+
+    citation_grounding = (
+        len(grounded_cites) / len(cited_ids) if cited_ids else None
+    )
+    hallucinated_cite_rate = (
+        len(hallucinated_cites) / len(cited_ids) if cited_ids else 0.0
+    )
+    gold_citation_recall = (
+        len(set(gold_hit_cites)) / len(gold_ids) if gold_ids else None
+    )
+
+    # 6. Abstention
+    pred_abstain = detect_abstention(prediction_text)
+    gold_abstain = bool(gold.get("abstain", False))
+    abstain_correct = (pred_abstain == gold_abstain)
+
+    # 7. Exact-symbol fidelity
+    expected_answer = str(gold.get("expected_answer", "") or "")
+    expected_symbols = set(gold.get("expected_symbols", []) or [])
+    if not expected_symbols and expected_answer:
+        expected_symbols = extract_expected_symbols(expected_answer)
+    answer_only = MEM_RESULT_FULL_RE.sub(" ", prediction_text)
+    symbol_fidelity: Optional[float] = None
+    if expected_symbols:
+        hits = sum(1 for sym in expected_symbols if sym in answer_only)
+        symbol_fidelity = hits / len(expected_symbols)
+
+    return {
+        "id": gold.get("id", gold.get("query_id")),
+        "domain": gold.get("domain", "unknown"),
+        "total_queries": total_q,
+        "valid_queries": valid_q,
+        "query_syntax_valid": query_syntax_valid,
+        "expected_mode": expected_mode,
+        "mode_correct": mode_correct,
+        "is_temporal": is_temporal,
+        "temporal_correct": temporal_correct,
+        "sup_tp": sup_tp,
+        "sup_fp": sup_fp,
+        "sup_fn": sup_fn,
+        "citations_total": len(cited_ids),
+        "citations_grounded": len(grounded_cites),
+        "citations_hallucinated": len(hallucinated_cites),
+        "citation_grounding": citation_grounding,
+        "hallucinated_cite_rate": hallucinated_cite_rate,
+        "gold_citation_recall": gold_citation_recall,
+        "pred_abstain": pred_abstain,
+        "gold_abstain": gold_abstain,
+        "abstain_correct": abstain_correct,
+        "symbol_fidelity": symbol_fidelity,
+    }
+
+
+def bootstrap_ci(
+    values: Sequence[float], n_boot: int = 1000, seed: int = 42
+) -> Dict[str, Optional[float]]:
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.size == 0:
+        return {"mean": None, "ci95_low": None, "ci95_high": None, "n": 0}
+    mean = float(arr.mean())
+    if arr.size == 1:
+        return {"mean": mean, "ci95_low": mean, "ci95_high": mean, "n": 1}
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, arr.size, size=(n_boot, arr.size))
+    means = arr[idx].mean(axis=1)
+    lo, hi = np.percentile(means, [2.5, 97.5])
+    return {
+        "mean": round(mean, 6),
+        "ci95_low": round(float(lo), 6),
+        "ci95_high": round(float(hi), 6),
+        "n": int(arr.size),
+    }
+
+
+def aggregate_metrics(per_example: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    total_q = sum(r["total_queries"] for r in per_example)
+    valid_q = sum(r["valid_queries"] for r in per_example)
+
+    sup_tp = sum(r["sup_tp"] for r in per_example)
+    sup_fp = sum(r["sup_fp"] for r in per_example)
+    sup_fn = sum(r["sup_fn"] for r in per_example)
+    sup_prec = sup_tp / (sup_tp + sup_fp) if (sup_tp + sup_fp) > 0 else 1.0
+    sup_rec = sup_tp / (sup_tp + sup_fn) if (sup_tp + sup_fn) > 0 else 1.0
+    sup_f1 = (
+        2.0 * sup_prec * sup_rec / (sup_prec + sup_rec)
+        if (sup_prec + sup_rec) > 0
+        else 0.0
+    )
+
+    cites_total = sum(r["citations_total"] for r in per_example)
+    cites_grounded = sum(r["citations_grounded"] for r in per_example)
+    cites_hallucinated = sum(r["citations_hallucinated"] for r in per_example)
+
+    abs_tp = sum(1 for r in per_example if r["pred_abstain"] and r["gold_abstain"])
+    abs_fp = sum(1 for r in per_example if r["pred_abstain"] and not r["gold_abstain"])
+    abs_fn = sum(1 for r in per_example if not r["pred_abstain"] and r["gold_abstain"])
+    abs_prec = abs_tp / (abs_tp + abs_fp) if (abs_tp + abs_fp) > 0 else 1.0
+    abs_rec = abs_tp / (abs_tp + abs_fn) if (abs_tp + abs_fn) > 0 else 1.0
+
+    return {
+        "examples": len(per_example),
+        "mem_query_total": total_q,
+        "mem_query_syntax_validity_micro": round(valid_q / total_q, 6) if total_q else 1.0,
+        "mem_query_syntax_validity_example": bootstrap_ci(
+            [1.0 if r["query_syntax_valid"] else 0.0 for r in per_example]
+        ),
+        "mode_routing_accuracy": bootstrap_ci(
+            [1.0 if r["mode_correct"] else 0.0 for r in per_example]
+        ),
+        "temporal_routing_accuracy": bootstrap_ci(
+            [1.0 if r["temporal_correct"] else 0.0 for r in per_example if r["is_temporal"]]
+        ),
+        "mem_supersede": {
+            "tp": sup_tp,
+            "fp": sup_fp,
+            "fn": sup_fn,
+            "precision": round(sup_prec, 6),
+            "recall": round(sup_rec, 6),
+            "f1": round(sup_f1, 6),
+        },
+        "citation_grounding": {
+            "total_citations": cites_total,
+            "grounded_citations": cites_grounded,
+            "hallucinated_citations": cites_hallucinated,
+            "grounding_rate_micro": round(cites_grounded / cites_total, 6) if cites_total else None,
+            "hallucinated_rate_micro": round(cites_hallucinated / cites_total, 6) if cites_total else 0.0,
+            "grounding_rate_macro": bootstrap_ci(
+                [r["citation_grounding"] for r in per_example if r["citation_grounding"] is not None]
+            ),
+            "gold_citation_recall": bootstrap_ci(
+                [r["gold_citation_recall"] for r in per_example if r["gold_citation_recall"] is not None]
+            ),
+        },
+        "abstention": {
+            "predicted_abstention_rate": bootstrap_ci(
+                [1.0 if r["pred_abstain"] else 0.0 for r in per_example]
+            ),
+            "abstention_accuracy": bootstrap_ci(
+                [1.0 if r["abstain_correct"] else 0.0 for r in per_example]
+            ),
+            "precision": round(abs_prec, 6),
+            "recall": round(abs_rec, 6),
+        },
+        "exact_symbol_fidelity": bootstrap_ci(
+            [r["symbol_fidelity"] for r in per_example if r["symbol_fidelity"] is not None]
+        ),
+    }
+
+
+def run_closed_loop_single(
+    prompt: str,
+    bank: FlatFileMemoryBank,
+    generate_fn: Callable[[str], str],
+    max_hops: int = 3,
+    top_k: int = 5,
+) -> Tuple[str, float]:
+    """Execute one closed-loop generation with mid-stream <mem_query> interception."""
+    t0 = time.perf_counter()
+    transcript = prompt
+    generated_trace = ""
+    seen_queries = 0
+
+    for _hop in range(max_hops):
+        chunk = generate_fn(transcript)
+        transcript += chunk
+        generated_trace += chunk
+        queries = parse_mem_queries(generated_trace)
+        if len(queries) <= seen_queries:
+            break
+        latest = queries[-1]
+        seen_queries = len(queries)
+        if not latest.valid:
+            injection = "\n<mem_result>\n(invalid query syntax)\n</mem_result>\n"
+        else:
+            hits = bank.search(
+                query_text=latest.body,
+                mode=latest.mode or "hybrid",
+                repo=latest.repo,
+                as_of=latest.as_of,
+                prefix=latest.prefix,
+                top_k=top_k,
+            )
+            injection = "\n" + format_mem_result(hits) + "\n"
+        transcript += injection
+        generated_trace += injection
+
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+    return generated_trace, latency_ms
+
+
+def format_markdown_report(summary: Dict[str, Any]) -> str:
+    lines = [
+        "# Mindfall Approach 1 Evaluation Report",
+        "",
+        f"- **Mode:** `{summary.get('mode')}`",
+        f"- **Examples:** `{summary['metrics']['examples']}`",
+        "",
+        "## Headline Metrics",
+        "",
+        "| Metric | Value | 95% CI |",
+        "|---|---:|---:|",
+    ]
+    m = summary["metrics"]
+
+    def fmt_ci(d: Dict[str, Any]) -> Tuple[str, str]:
+        if d.get("mean") is None:
+            return "n/a", "n/a"
+        return f"{d['mean']:.4f}", f"[{d['ci95_low']:.4f}, {d['ci95_high']:.4f}]"
+
+    v, ci = fmt_ci(m["mem_query_syntax_validity_example"])
+    lines.append(f"| `<mem_query>` syntax validity (example) | {v} | {ci} |")
+    lines.append(f"| `<mem_query>` syntax validity (micro) | {m['mem_query_syntax_validity_micro']:.4f} | — |")
+    v, ci = fmt_ci(m["mode_routing_accuracy"])
+    lines.append(f"| Mode routing accuracy | {v} | {ci} |")
+    v, ci = fmt_ci(m["temporal_routing_accuracy"])
+    lines.append(f"| Temporal routing accuracy (`as_of`) | {v} | {ci} |")
+    sup = m["mem_supersede"]
+    lines.append(
+        f"| `<mem_supersede>` P / R / F1 | {sup['precision']:.4f} / {sup['recall']:.4f} / {sup['f1']:.4f} | — |"
+    )
+    cg = m["citation_grounding"]
+    gr = f"{cg['grounding_rate_micro']:.4f}" if cg["grounding_rate_micro"] is not None else "n/a"
+    lines.append(f"| Citation grounding rate (micro) | {gr} | — |")
+    lines.append(f"| Hallucinated citation rate | {cg['hallucinated_rate_micro']:.4f} | — |")
+    v, ci = fmt_ci(m["abstention"]["abstention_accuracy"])
+    lines.append(f"| Abstention accuracy | {v} | {ci} |")
+    v, ci = fmt_ci(m["exact_symbol_fidelity"])
+    lines.append(f"| Exact-symbol fidelity | {v} | {ci} |")
+    lines.append("")
+    return "\n".join(lines)
+
+
+DEFAULT_PRIMARY_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16"
+
+
+def build_hf_generator(model_path: str, max_new_tokens: int, bf16: bool):
+    import torch
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=True)
+    cfg = AutoConfig.from_pretrained(model_path)
+    arch_list = getattr(cfg, "architectures", None) or []
+    dtype = torch.bfloat16 if (bf16 and device == "cuda") else torch.float32
+    if any("ConditionalGeneration" in a for a in arch_list):
+        from transformers import AutoModelForImageTextToText
+
+        model = AutoModelForImageTextToText.from_pretrained(
+            model_path, torch_dtype=dtype, attn_implementation="eager"
+        ).to(device)
+    else:
+        model = AutoModelForCausalLM.from_pretrained(
+            model_path, torch_dtype=dtype
+        ).to(device)
+    model.eval()
+
+    def format_prompt(user_query: str, system_prompt: Optional[str] = None) -> str:
+        msgs = []
+        if system_prompt:
+            msgs.append({"role": "system", "content": system_prompt})
+        msgs.append({"role": "user", "content": user_query})
+        if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
+            try:
+                return str(
+                    tokenizer.apply_chat_template(
+                        msgs,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                        enable_thinking=False,
+                    )
+                )
+            except TypeError:
+                return str(
+                    tokenizer.apply_chat_template(
+                        msgs, tokenize=False, add_generation_prompt=True
+                    )
+                )
+        return f"<|im_start|>user\n{user_query}<|im_end|>\n<|im_start|>assistant\n"
+
+    def generate(prompt_text: str) -> str:
+        inputs = tokenizer(prompt_text, return_tensors="pt").to(device)
+        with torch.no_grad():
+            out = model.generate(
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                pad_token_id=tokenizer.eos_token_id,
+            )
+        new_tokens = out[0, inputs["input_ids"].shape[1] :]
+        text = tokenizer.decode(new_tokens, skip_special_tokens=False)
+        # Truncate immediately after </mem_query> so the runtime injects <mem_result>
+        end_tag = "</mem_query>"
+        idx = text.find(end_tag)
+        if idx != -1:
+            return text[: idx + len(end_tag)]
+        return text
+
+    return generate, format_prompt
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Mindfall Approach 1 Evaluator")
+    p.add_argument("--mode", choices=["offline", "closed-loop"], default="offline")
+    p.add_argument("--eval-data", type=str, required=True, help="Gold eval JSONL(.gz)")
+    p.add_argument("--predictions", type=str, default=None, help="Predictions JSONL for offline mode")
+    p.add_argument("--corpus", type=str, default=None, help="Flat corpus JSONL(.gz) for closed-loop mode")
+    p.add_argument("--corpus-emb", type=str, default=None, help="Optional flat f32 corpus embeddings")
+    p.add_argument("--embed-dim", type=int, default=384)
+    p.add_argument(
+        "--model",
+        "--model-path",
+        dest="model",
+        type=str,
+        default=DEFAULT_PRIMARY_MODEL,
+        help="HF model ID or local merged dir for closed-loop mode",
+    )
+    p.add_argument("--max-new-tokens", type=int, default=256)
+    p.add_argument("--max-hops", type=int, default=3)
+    p.add_argument("--top-k", type=int, default=5)
+    p.add_argument("--bf16", action="store_true", default=True)
+    p.add_argument("--out-dir", type=str, required=True)
+    args = p.parse_args()
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    gold_records = list(iter_jsonl(Path(args.eval_data)))
+
+    per_example: List[Dict[str, Any]] = []
+    latencies: List[float] = []
+
+    if args.mode == "offline":
+        if not args.predictions:
+            raise ValueError("--predictions is required in --mode offline")
+        preds_by_id: Dict[str, str] = {}
+        pred_list = list(iter_jsonl(Path(args.predictions)))
+        for idx, rec in enumerate(pred_list):
+            key = str(rec.get("id", rec.get("query_id", idx)))
+            preds_by_id[key] = str(rec.get("prediction") or rec.get("output") or rec.get("text") or "")
+
+        for idx, gold in enumerate(gold_records):
+            key = str(gold.get("id", gold.get("query_id", idx)))
+            pred_text = preds_by_id.get(key, "")
+            per_example.append(score_single_prediction(gold, pred_text))
+    else:
+        if not args.corpus or not args.model:
+            raise ValueError("--corpus and --model are required in --mode closed-loop")
+        corpus_recs = list(iter_jsonl(Path(args.corpus)))
+        emb = (
+            read_f32_matrix(Path(args.corpus_emb), dim=args.embed_dim, expected_rows=len(corpus_recs))
+            if args.corpus_emb
+            else None
+        )
+        bank = FlatFileMemoryBank(corpus_recs, embeddings=emb)
+        gen_fn, format_prompt = build_hf_generator(args.model, args.max_new_tokens, args.bf16)
+
+        traces_path = out_dir / "closed_loop_traces.jsonl"
+        with open(traces_path, "w", encoding="utf-8") as tfh:
+            for gold in gold_records:
+                q_text = str(gold.get("query_text") or "")
+                sys_prompt = None
+                if not q_text and gold.get("messages"):
+                    for m in gold["messages"]:
+                        if m.get("role") == "system":
+                            sys_prompt = str(m.get("content", ""))
+                        elif m.get("role") == "user":
+                            q_text = str(m.get("content", ""))
+                            break
+                prompt = format_prompt(q_text, sys_prompt)
+                pred_text, lat_ms = run_closed_loop_single(
+                    prompt, bank, gen_fn, max_hops=args.max_hops, top_k=args.top_k
+                )
+                latencies.append(lat_ms)
+                score = score_single_prediction(gold, pred_text)
+                per_example.append(score)
+                tfh.write(
+                    json.dumps(
+                        {
+                            "id": score["id"],
+                            "prediction": pred_text,
+                            "latency_ms": round(lat_ms, 3),
+                        }
+                    )
+                    + "\n"
+                )
+
+    metrics = aggregate_metrics(per_example)
+    summary: Dict[str, Any] = {
+        "mode": args.mode,
+        "metrics": metrics,
+        "latency_ms": {
+            "p50": round(float(np.percentile(latencies, 50)), 3) if latencies else None,
+            "p95": round(float(np.percentile(latencies, 95)), 3) if latencies else None,
+        },
+        "per_example": per_example,
+    }
+    (out_dir / "eval_approach1_results.json").write_text(
+        json.dumps(summary, indent=2), encoding="utf-8"
+    )
+    (out_dir / "eval_approach1_report.md").write_text(
+        format_markdown_report(summary), encoding="utf-8"
+    )
+    print(json.dumps({"status": "ok", "metrics": metrics}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

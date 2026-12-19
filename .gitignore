@@ -1,0 +1,13 @@
+/target
+**/__pycache__/
+*.pyc
+*.pyo
+*.gguf
+*.safetensors
+*.onnx
+*.onnx.data
+*.f32
+*.jsonl.gz
+.DS_Store
+scratch/
+runs/

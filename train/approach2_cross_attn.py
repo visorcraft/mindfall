@@ -1,0 +1,1129 @@
+#!/usr/bin/env python3
+"""Mindfall P3 — Approach 2: Layer-Level Cross-Attention Memory Fusion.
+
+Research follow-on architecture that grafts onto a strictly FROZEN base decoder
+(Qwen/Qwen3-4B-Instruct-2507 or google/gemma-4-E2B-it):
+  1. Learned mid-layer hidden-state query projection heads (d_model -> d_mem)
+  2. Flat f32 memory bank queried inside the forward pass (exact cosine top-k)
+  3. Zero-initialized gated cross-attention memory blocks (tanh(gate) with
+     gate initialized to exact 0.0, guaranteeing step-0 identity preservation)
+
+Also includes a head-to-head evaluation mode (--eval-compare) comparing
+Approach 2 vs. Approach 1 on exact-symbol fidelity, recall, and latency.
+
+Zero-Python-on-MongrelDB contract:
+Queries flat little-endian f32 memory banks and JSONL metadata only.
+Never imports or connects to MongrelDB.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+import shutil
+import sys
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+try:
+    from eval_approach1 import bootstrap_ci, extract_expected_symbols
+    from memory_protocol import iter_jsonl, read_f32_matrix
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from eval_approach1 import bootstrap_ci, extract_expected_symbols
+    from memory_protocol import iter_jsonl, read_f32_matrix
+
+
+DEFAULT_PRIMARY_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16"
+
+
+@dataclass
+class Approach2Config:
+    model_name: str = DEFAULT_PRIMARY_MODEL
+    mem_dim: int = 384
+    tap_layers: Tuple[int, ...] = (12, 24)
+    num_heads: int = 8
+    top_k: int = 8
+    max_seq_len: int = 2048
+    batch_size: int = 4
+    grad_accum_steps: int = 4
+    lr: float = 3e-4
+    weight_decay: float = 0.01
+    epochs: int = 2
+    max_steps: int = -1
+    save_steps: int = 200
+    log_steps: int = 10
+    bf16: bool = True
+    grad_clip: float = 1.0
+    seed: int = 42
+
+
+def build_approach2_torch_modules():
+    """Lazily define PyTorch Approach 2 modules so non-torch tools can import comparison helpers."""
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    class FlatF32MemoryBank(nn.Module):
+        """Non-trainable flat f32 memory bank queried via exact cosine top-k."""
+
+        def __init__(
+            self,
+            keys: torch.Tensor,
+            values: Optional[torch.Tensor] = None,
+            active_mask: Optional[torch.Tensor] = None,
+        ) -> None:
+            super().__init__()
+            if keys.ndim != 2:
+                raise ValueError(f"Expected 2D keys [N, D], got {tuple(keys.shape)}")
+            if not torch.isfinite(keys).all():
+                raise ValueError("Non-finite values in memory bank keys")
+            norm_keys = F.normalize(keys.float(), p=2, dim=-1)
+            self.register_buffer("keys", norm_keys, persistent=False)
+            vals = values.float() if values is not None else norm_keys
+            if not torch.isfinite(vals).all():
+                raise ValueError("Non-finite values in memory bank values")
+            self.register_buffer("values", vals, persistent=False)
+            if active_mask is None:
+                mask = torch.ones(keys.size(0), dtype=torch.bool)
+            else:
+                mask = active_mask.to(torch.bool)
+            self.register_buffer("active_mask", mask, persistent=False)
+
+        @classmethod
+        def from_f32_file(
+            cls,
+            keys_path: Path,
+            dim: int,
+            values_path: Optional[Path] = None,
+            val_dim: Optional[int] = None,
+            active_mask: Optional[Sequence[bool]] = None,
+        ) -> "FlatF32MemoryBank":
+            keys_np = read_f32_matrix(keys_path, dim=dim)
+            keys_t = torch.from_numpy(keys_np.copy())
+            vals_t = None
+            if values_path is not None:
+                v_np = read_f32_matrix(
+                    values_path, dim=val_dim or dim, expected_rows=keys_np.shape[0]
+                )
+                vals_t = torch.from_numpy(v_np.copy())
+            mask_t = (
+                torch.tensor(list(active_mask), dtype=torch.bool)
+                if active_mask is not None
+                else None
+            )
+            return cls(keys_t, vals_t, mask_t)
+
+        def retrieve(
+            self, query_vecs: torch.Tensor, top_k: int = 8
+        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            """Retrieve top-k memory values for normalized query_vecs [B, d_mem].
+
+            Only the discrete full-bank top-k index selection runs under no_grad();
+            the gathered top-k similarity scores retain full gradients into query_vecs
+            so MidLayerQueryHead learns end-to-end through cross-attention bias.
+
+            Returns: (retrieved_values [B, K, d_val], top_scores [B, K], top_indices [B, K])
+            """
+            q = F.normalize(query_vecs.float(), p=2, dim=-1)
+            with torch.no_grad():
+                scores = torch.matmul(q, self.keys.transpose(0, 1))  # [B, N]
+                if not self.active_mask.all():
+                    scores = scores.masked_fill(~self.active_mask.unsqueeze(0), -1e9)
+                k = min(top_k, self.keys.size(0))
+                _, top_idx = torch.topk(scores, k=k, dim=-1)
+            top_keys = self.keys[top_idx]  # [B, K, d_mem]
+            top_scores = (q.unsqueeze(1) * top_keys).sum(dim=-1) * 10.0  # [B, K], differentiable
+            retrieved = self.values[top_idx]  # [B, K, d_val]
+            return retrieved, top_scores, top_idx
+
+    class MidLayerQueryHead(nn.Module):
+        """Projects mid-layer decoder hidden state [B, T, d_model] -> normalized query [B, d_mem]."""
+
+        def __init__(self, d_model: int, d_mem: int) -> None:
+            super().__init__()
+            self.norm = nn.LayerNorm(d_model)
+            self.proj = nn.Sequential(
+                nn.Linear(d_model, d_model // 2),
+                nn.GELU(),
+                nn.Linear(d_model // 2, d_mem, bias=False),
+            )
+
+        def forward(
+            self, hidden_states: torch.Tensor, attention_mask: Optional[torch.Tensor] = None
+        ) -> torch.Tensor:
+            h = self.norm(hidden_states.to(self.norm.weight.dtype))
+            if attention_mask is not None and attention_mask.shape[1] == h.shape[1]:
+                mask = attention_mask.unsqueeze(-1).to(h.dtype)
+                pooled = (h * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-6)
+            else:
+                pooled = h.mean(dim=1)
+            q = self.proj(pooled)
+            return F.normalize(q.float(), p=2, dim=-1)
+
+    class ZeroInitMemoryCrossAttention(nn.Module):
+        """Gated cross-attention memory block with exact zero-initialized gate.
+
+        At initialization: gate == 0.0 -> tanh(gate) == 0.0 -> output == hidden_states
+        (exact identity preservation for the frozen base decoder).
+        """
+
+        def __init__(self, d_model: int, d_mem: int, num_heads: int = 8) -> None:
+            super().__init__()
+            if d_model % num_heads != 0:
+                raise ValueError(f"d_model ({d_model}) must be divisible by num_heads ({num_heads})")
+            self.d_model = d_model
+            self.num_heads = num_heads
+            self.head_dim = d_model // num_heads
+
+            self.q_norm = nn.LayerNorm(d_model)
+            self.mem_norm = nn.LayerNorm(d_mem)
+            self.q_proj = nn.Linear(d_model, d_model, bias=False)
+            self.k_proj = nn.Linear(d_mem, d_model, bias=False)
+            self.v_proj = nn.Linear(d_mem, d_model, bias=False)
+            self.o_proj = nn.Linear(d_model, d_model, bias=False)
+            # Zero-initialized scalar gate -> step-0 identity preservation
+            self.gate = nn.Parameter(torch.zeros(1))
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            memory_values: torch.Tensor,
+            memory_scores: Optional[torch.Tensor] = None,
+        ) -> torch.Tensor:
+            bsz, seq_len, _ = hidden_states.shape
+            k_len = memory_values.size(1)
+            w_dtype = self.q_norm.weight.dtype
+            hidden_w = hidden_states.to(w_dtype)
+            mem = memory_values.to(self.mem_norm.weight.dtype)
+
+            q = self.q_proj(self.q_norm(hidden_w))
+            k = self.k_proj(self.mem_norm(mem))
+            v = self.v_proj(self.mem_norm(mem))
+
+            q = q.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+            k = k.view(bsz, k_len, self.num_heads, self.head_dim).transpose(1, 2)
+            v = v.view(bsz, k_len, self.num_heads, self.head_dim).transpose(1, 2)
+
+            if memory_scores is not None:
+                attn_bias = F.log_softmax(memory_scores, dim=-1)[:, None, None, :].to(q.dtype)
+                attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias)
+            else:
+                attn_out = F.scaled_dot_product_attention(q, k, v)
+            attn_out = (
+                attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.d_model)
+            )
+            delta = self.o_proj(attn_out)
+            return hidden_states + (torch.tanh(self.gate).to(delta.dtype) * delta).to(
+                hidden_states.dtype
+            )
+
+    class MindfallApproach2Model(nn.Module):
+        """Frozen decoder grafted with mid-layer query heads + zero-init cross-attention."""
+
+        def __init__(
+            self,
+            base_decoder: nn.Module,
+            decoder_layers: nn.ModuleList,
+            d_model: int,
+            d_mem: int,
+            tap_layers: Sequence[int],
+            num_heads: int = 8,
+            top_k: int = 8,
+            memory_bank: Optional[FlatF32MemoryBank] = None,
+        ) -> None:
+            super().__init__()
+            self.base_decoder = base_decoder
+            self.d_model = d_model
+            self.d_mem = d_mem
+            self.top_k = top_k
+            self.memory_bank = memory_bank
+
+            # Freeze ALL parameters of the base decoder
+            for p in self.base_decoder.parameters():
+                p.requires_grad = False
+
+            n_layers = len(decoder_layers)
+            valid_taps = sorted({idx for idx in tap_layers if 0 <= idx < n_layers})
+            if not valid_taps:
+                valid_taps = [max(0, n_layers // 2)]
+            self.tap_layers = valid_taps
+
+            self.query_heads = nn.ModuleDict(
+                {str(i): MidLayerQueryHead(d_model, d_mem) for i in self.tap_layers}
+            )
+            self.cross_attn_blocks = nn.ModuleDict(
+                {
+                    str(i): ZeroInitMemoryCrossAttention(d_model, d_mem, num_heads=num_heads)
+                    for i in self.tap_layers
+                }
+            )
+
+            self._current_attention_mask: Optional[torch.Tensor] = None
+            self._last_retrieved_indices: Dict[int, torch.Tensor] = {}
+            self._hooks: List[Any] = []
+            for layer_idx in self.tap_layers:
+                handle = decoder_layers[layer_idx].register_forward_hook(
+                    self._make_layer_hook(layer_idx)
+                )
+                self._hooks.append(handle)
+
+        def assert_base_decoder_frozen(self) -> None:
+            unfrozen = [
+                n for n, p in self.base_decoder.named_parameters() if p.requires_grad
+            ]
+            if unfrozen:
+                raise AssertionError(
+                    f"Base decoder parameters must stay frozen, found trainable: {unfrozen[:5]}"
+                )
+
+        def set_memory_bank(self, bank: FlatF32MemoryBank) -> None:
+            self.memory_bank = bank
+
+        def trainable_adapter_state_dict(self) -> Dict[str, torch.Tensor]:
+            state: Dict[str, torch.Tensor] = {}
+            for k, v in self.query_heads.state_dict().items():
+                state[f"query_heads.{k}"] = v.detach().cpu().contiguous()
+            for k, v in self.cross_attn_blocks.state_dict().items():
+                state[f"cross_attn_blocks.{k}"] = v.detach().cpu().contiguous()
+            return state
+
+        def load_adapter_state_dict(self, state: Dict[str, torch.Tensor]) -> None:
+            q_state = {
+                k[len("query_heads.") :]: v
+                for k, v in state.items()
+                if k.startswith("query_heads.")
+            }
+            c_state = {
+                k[len("cross_attn_blocks.") :]: v
+                for k, v in state.items()
+                if k.startswith("cross_attn_blocks.")
+            }
+            self.query_heads.load_state_dict(q_state, strict=True)
+            self.cross_attn_blocks.load_state_dict(c_state, strict=True)
+
+        def _make_layer_hook(self, layer_idx: int):
+            key = str(layer_idx)
+
+            def hook(_module, _inputs, output):
+                if self.memory_bank is None:
+                    return output
+                if isinstance(output, tuple):
+                    hidden = output[0]
+                    rest = output[1:]
+                else:
+                    hidden = output
+                    rest = None
+
+                q_vec = self.query_heads[key](hidden, self._current_attention_mask)
+                mem_vals, top_scores, top_idx = self.memory_bank.retrieve(
+                    q_vec, top_k=self.top_k
+                )
+                self._last_retrieved_indices[layer_idx] = top_idx.detach()
+                fused = self.cross_attn_blocks[key](
+                    hidden, mem_vals, memory_scores=top_scores
+                )
+
+                if rest is not None:
+                    return (fused,) + rest
+                return fused
+
+            return hook
+
+        def generate(self, *args, **kwargs):
+            self._current_attention_mask = kwargs.get("attention_mask")
+            self._last_retrieved_indices.clear()
+            try:
+                return self.base_decoder.generate(*args, **kwargs)
+            finally:
+                self._current_attention_mask = None
+
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            attention_mask: Optional[torch.Tensor] = None,
+            labels: Optional[torch.Tensor] = None,
+        ):
+            self._current_attention_mask = attention_mask
+            self._last_retrieved_indices.clear()
+            try:
+                return self.base_decoder(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    labels=labels,
+                )
+            finally:
+                self._current_attention_mask = None
+
+    class TinySyntheticDecoderLayer(nn.Module):
+        def __init__(self, d_model: int) -> None:
+            super().__init__()
+            self.norm = nn.LayerNorm(d_model)
+            self.ffn = nn.Sequential(
+                nn.Linear(d_model, d_model * 2),
+                nn.GELU(),
+                nn.Linear(d_model * 2, d_model),
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.ffn(self.norm(x))
+
+    class TinySyntheticDecoderLM(nn.Module):
+        def __init__(self, vocab_size: int = 256, d_model: int = 64, n_layers: int = 4) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(vocab_size, d_model)
+            self.layers = nn.ModuleList(
+                [TinySyntheticDecoderLayer(d_model) for _ in range(n_layers)]
+            )
+            self.lm_head = nn.Linear(d_model, vocab_size)
+            self.config = type(
+                "Cfg", (), {"hidden_size": d_model, "num_hidden_layers": n_layers}
+            )()
+
+        def forward(self, input_ids, attention_mask=None, labels=None):
+            h = self.embed(input_ids)
+            for layer in self.layers:
+                h = layer(h)
+            logits = self.lm_head(h)
+            loss = None
+            if labels is not None:
+                shift_logits = logits[:, :-1, :].contiguous()
+                shift_labels = labels[:, 1:].contiguous()
+                loss = F.cross_entropy(
+                    shift_logits.view(-1, shift_logits.size(-1)),
+                    shift_labels.view(-1),
+                    ignore_index=-100,
+                )
+            return type("LMOut", (), {"loss": loss, "logits": logits})()
+
+    return (
+        torch,
+        nn,
+        F,
+        FlatF32MemoryBank,
+        MidLayerQueryHead,
+        ZeroInitMemoryCrossAttention,
+        MindfallApproach2Model,
+        TinySyntheticDecoderLM,
+    )
+
+
+def locate_decoder_layers(base_model: Any) -> Any:
+    """Locate transformer decoder layers across Nemotron-Bolt/Gemma-4, Qwen3, and synthetic backbones."""
+    if hasattr(base_model, "layers"):
+        return base_model.layers
+    if hasattr(base_model, "model"):
+        if hasattr(base_model.model, "language_model") and hasattr(
+            base_model.model.language_model, "layers"
+        ):
+            return base_model.model.language_model.layers
+        if hasattr(base_model.model, "layers"):
+            return base_model.model.layers
+    if hasattr(base_model, "language_model"):
+        lm = base_model.language_model
+        if hasattr(lm, "layers"):
+            return lm.layers
+        if hasattr(lm, "model") and hasattr(lm.model, "layers"):
+            return lm.model.layers
+    raise AttributeError(
+        f"Cannot locate decoder layers on model type {type(base_model).__name__}"
+    )
+
+
+def resolve_decoder_hidden_size(config: Any) -> int:
+    """Resolve language-model hidden_size across text-only and multimodal HF configs."""
+    if hasattr(config, "text_config") and hasattr(config.text_config, "hidden_size"):
+        return int(config.text_config.hidden_size)
+    if hasattr(config, "hidden_size"):
+        return int(config.hidden_size)
+    raise AttributeError(f"Cannot resolve hidden_size from config {type(config).__name__}")
+
+
+def _token_f1(pred: str, gold: str) -> float:
+    p_toks = pred.lower().split()
+    g_toks = gold.lower().split()
+    if not p_toks or not g_toks:
+        return 1.0 if p_toks == g_toks else 0.0
+    common = sum(min(p_toks.count(w), g_toks.count(w)) for w in set(p_toks) & set(g_toks))
+    if common == 0:
+        return 0.0
+    prec = common / len(p_toks)
+    rec = common / len(g_toks)
+    return 2.0 * prec * rec / (prec + rec)
+
+
+def compare_approach2_vs_approach1(
+    gold_records: Sequence[Dict[str, Any]],
+    approach1_preds: Sequence[Dict[str, Any]],
+    approach2_preds: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Head-to-head comparison of Approach 2 vs. Approach 1 on symbol fidelity, recall, and latency."""
+    a1_map = {str(r.get("id", r.get("query_id", i))): r for i, r in enumerate(approach1_preds)}
+    a2_map = {str(r.get("id", r.get("query_id", i))): r for i, r in enumerate(approach2_preds)}
+
+    def eval_system(pred_map: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+        sym_scores: List[float] = []
+        f1_scores: List[float] = []
+        recall_scores: List[float] = []
+        latencies: List[float] = []
+
+        for i, gold in enumerate(gold_records):
+            key = str(gold.get("id", gold.get("query_id", i)))
+            pred = pred_map.get(key, {})
+            pred_text = str(pred.get("prediction") or pred.get("output") or "")
+            expected_ans = str(gold.get("expected_answer", "") or "")
+
+            # Exact-symbol fidelity
+            syms = set(gold.get("expected_symbols", []) or [])
+            if not syms and expected_ans:
+                syms = extract_expected_symbols(expected_ans)
+            if syms:
+                sym_scores.append(sum(1 for s in syms if s in pred_text) / len(syms))
+
+            # Answer F1
+            if expected_ans:
+                f1_scores.append(_token_f1(pred_text, expected_ans))
+
+            # Memory recall@K if retrieved_ids & gold_ids are provided
+            gold_ids = {str(x) for x in (gold.get("gold_ids") or [])}
+            ret_ids = {str(x) for x in (pred.get("retrieved_ids") or [])}
+            if gold_ids:
+                recall_scores.append(len(gold_ids & ret_ids) / len(gold_ids))
+
+            if pred.get("latency_ms") is not None:
+                latencies.append(float(pred["latency_ms"]))
+
+        return {
+            "exact_symbol_fidelity": bootstrap_ci(sym_scores),
+            "answer_token_f1": bootstrap_ci(f1_scores),
+            "memory_recall": bootstrap_ci(recall_scores),
+            "latency_p50_ms": round(float(np.percentile(latencies, 50)), 3) if latencies else None,
+            "latency_p95_ms": round(float(np.percentile(latencies, 95)), 3) if latencies else None,
+        }
+
+    m1 = eval_system(a1_map)
+    m2 = eval_system(a2_map)
+
+    sym1 = m1["exact_symbol_fidelity"]["mean"]
+    sym2 = m2["exact_symbol_fidelity"]["mean"]
+    rec1 = m1["memory_recall"]["mean"]
+    rec2 = m2["memory_recall"]["mean"]
+
+    delta_sym = round(sym2 - sym1, 6) if (sym1 is not None and sym2 is not None) else None
+    delta_rec = round(rec2 - rec1, 6) if (rec1 is not None and rec2 is not None) else None
+
+    return {
+        "examples": len(gold_records),
+        "approach1": m1,
+        "approach2": m2,
+        "delta_approach2_minus_approach1": {
+            "exact_symbol_fidelity": delta_sym,
+            "memory_recall": delta_rec,
+        },
+        "runtime_note": (
+            "Approach 1 deploys via standard GGUF + llama.cpp (in-process llama.h) "
+            "with lossless exact-symbol preservation. Approach 2 requires a custom "
+            "PyTorch/Rust runtime for mid-layer cross-attention memory injection."
+        ),
+    }
+
+
+def format_comparison_markdown(report: Dict[str, Any]) -> str:
+    a1 = report["approach1"]
+    a2 = report["approach2"]
+
+    def fmt(v: Any) -> str:
+        return "n/a" if v is None else f"{v:.4f}"
+
+    lines = [
+        "# Mindfall P3 — Approach 2 vs. Approach 1 Head-to-Head Comparison",
+        "",
+        f"- **Examples:** `{report['examples']}`",
+        "",
+        "| Metric | Approach 1 (Native Memory-Loop) | Approach 2 (Cross-Attn Fusion) | Delta (A2 - A1) |",
+        "|---|---:|---:|---:|",
+        f"| Exact-symbol fidelity | {fmt(a1['exact_symbol_fidelity']['mean'])} | {fmt(a2['exact_symbol_fidelity']['mean'])} | {fmt(report['delta_approach2_minus_approach1']['exact_symbol_fidelity'])} |",
+        f"| Memory recall | {fmt(a1['memory_recall']['mean'])} | {fmt(a2['memory_recall']['mean'])} | {fmt(report['delta_approach2_minus_approach1']['memory_recall'])} |",
+        f"| Answer token F1 | {fmt(a1['answer_token_f1']['mean'])} | {fmt(a2['answer_token_f1']['mean'])} | — |",
+        f"| Latency p50 (ms) | {fmt(a1['latency_p50_ms'])} | {fmt(a2['latency_p50_ms'])} | — |",
+        f"| Latency p95 (ms) | {fmt(a1['latency_p95_ms'])} | {fmt(a2['latency_p95_ms'])} | — |",
+        "",
+        f"> {report['runtime_note']}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def run_train(args: argparse.Namespace) -> Dict[str, Any]:
+    (
+        torch,
+        nn,
+        F,
+        FlatF32MemoryBank,
+        _MidLayerQueryHead,
+        _ZeroInitMemoryCrossAttention,
+        MindfallApproach2Model,
+        TinySyntheticDecoderLM,
+    ) = build_approach2_torch_modules()
+    from safetensors.torch import save_file
+
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    device = "cuda" if torch.cuda.is_available() and not args.cpu else "cpu"
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    drive_dir = Path(args.drive_dir) if args.drive_dir else None
+
+    if args.synthetic_smoke:
+        base = TinySyntheticDecoderLM(vocab_size=256, d_model=64, n_layers=4)
+        layers = locate_decoder_layers(base)
+        bank = FlatF32MemoryBank(torch.randn(32, args.mem_dim))
+        model = MindfallApproach2Model(
+            base_decoder=base,
+            decoder_layers=layers,
+            d_model=64,
+            d_mem=args.mem_dim,
+            tap_layers=[1, 3],
+            num_heads=4,
+            top_k=4,
+            memory_bank=bank,
+        ).to(device)
+        model.assert_base_decoder_frozen()
+
+        # Verify step-0 identity preservation (zero-init gate)
+        dummy_ids = torch.randint(1, 255, (2, 16), device=device)
+        with torch.no_grad():
+            base_logits = base(dummy_ids).logits
+            grafted_logits = model(dummy_ids).logits
+            max_diff = float((base_logits - grafted_logits).abs().max().item())
+        if max_diff > 1e-6:
+            raise AssertionError(f"Zero-init identity check failed: max_diff={max_diff}")
+
+        # Snapshot initial adapter weights to verify non-zero parameter updates
+        init_q_params = {
+            k: v.detach().clone() for k, v in model.query_heads.named_parameters()
+        }
+        init_c_params = {
+            k: v.detach().clone() for k, v in model.cross_attn_blocks.named_parameters()
+        }
+
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        opt = torch.optim.AdamW(trainable, lr=args.lr)
+        losses = []
+        q_grad_nonzero = False
+        c_grad_nonzero = False
+        for _step in range(max(3, args.max_steps if args.max_steps > 0 else 3)):
+            opt.zero_grad(set_to_none=True)
+            out = model(dummy_ids, labels=dummy_ids)
+            loss = out.loss
+            assert torch.isfinite(loss), "Non-finite Approach 2 loss"
+            loss.backward()
+            if any(
+                p.grad is not None and float(p.grad.abs().max().item()) > 0.0
+                for p in model.query_heads.parameters()
+            ):
+                q_grad_nonzero = True
+            if any(
+                p.grad is not None and float(p.grad.abs().max().item()) > 0.0
+                for p in model.cross_attn_blocks.parameters()
+            ):
+                c_grad_nonzero = True
+            torch.nn.utils.clip_grad_norm_(trainable, args.grad_clip)
+            opt.step()
+            losses.append(float(loss.item()))
+
+        q_delta_norm = float(
+            sum(
+                float((v.detach() - init_q_params[k]).norm().item())
+                for k, v in model.query_heads.named_parameters()
+            )
+        )
+        c_delta_norm = float(
+            sum(
+                float((v.detach() - init_c_params[k]).norm().item())
+                for k, v in model.cross_attn_blocks.named_parameters()
+            )
+        )
+
+        model.assert_base_decoder_frozen()
+        final_dir = output_dir / "final"
+        final_dir.mkdir(parents=True, exist_ok=True)
+        save_file(model.trainable_adapter_state_dict(), str(final_dir / "approach2_adapter.safetensors"))
+        summary = {
+            "status": "ok",
+            "mode": "synthetic_smoke",
+            "step0_identity_max_diff": max_diff,
+            "steps": len(losses),
+            "final_loss": losses[-1],
+            "query_heads_grad_nonzero": q_grad_nonzero,
+            "cross_attn_grad_nonzero": c_grad_nonzero,
+            "query_heads_delta_norm": q_delta_norm,
+            "cross_attn_delta_norm": c_delta_norm,
+            "trainable_params": sum(p.numel() for p in trainable),
+            "frozen_base_params": sum(p.numel() for p in base.parameters()),
+        }
+        (output_dir / "train_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        return summary
+
+    # Real HF training path (Nemotron-3.5-Bolt-E4B / Qwen3-4B / Gemma-4-E2B on Blackwell g4)
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+    model_id = args.model
+    tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=True)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    hf_cfg = AutoConfig.from_pretrained(model_id)
+    arch_list = getattr(hf_cfg, "architectures", None) or []
+    dtype = torch.bfloat16 if (args.bf16 and device == "cuda") else torch.float32
+    if any("ConditionalGeneration" in a for a in arch_list):
+        from transformers import AutoModelForImageTextToText
+
+        base = AutoModelForImageTextToText.from_pretrained(
+            model_id,
+            torch_dtype=dtype,
+            attn_implementation="eager",
+        )
+    else:
+        base = AutoModelForCausalLM.from_pretrained(
+            model_id,
+            torch_dtype=dtype,
+            attn_implementation="sdpa",
+        )
+    layers = locate_decoder_layers(base)
+    d_model = resolve_decoder_hidden_size(base.config)
+    bank = FlatF32MemoryBank.from_f32_file(Path(args.memory_bank_f32), dim=args.mem_dim)
+    tap_layers = [int(x) for x in args.tap_layers.split(",") if x.strip()]
+
+    model = MindfallApproach2Model(
+        base_decoder=base,
+        decoder_layers=layers,
+        d_model=d_model,
+        d_mem=args.mem_dim,
+        tap_layers=tap_layers,
+        num_heads=args.num_heads,
+        top_k=args.top_k,
+        memory_bank=bank,
+    ).to(device)
+    model.assert_base_decoder_frozen()
+
+    records = [rec for p in args.train_data for rec in iter_jsonl(Path(p))]
+    if args.max_samples:
+        records = records[: args.max_samples]
+    init_q_params = {
+        k: v.detach().cpu().float().clone() for k, v in model.query_heads.named_parameters()
+    }
+    init_c_params = {
+        k: v.detach().cpu().float().clone()
+        for k, v in model.cross_attn_blocks.named_parameters()
+    }
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=args.weight_decay)
+
+    global_step = 0
+    losses: List[float] = []
+    t0 = time.time()
+    model.train()
+
+    for epoch in range(args.epochs):
+        rng = random.Random(args.seed + epoch)
+        rng.shuffle(records)
+        optimizer.zero_grad(set_to_none=True)
+        accum = 0
+        for start in range(0, len(records), args.batch_size):
+            if args.max_steps > 0 and global_step >= args.max_steps:
+                break
+            batch_recs = records[start : start + args.batch_size]
+            texts = []
+            for r in batch_recs:
+                if r.get("text"):
+                    texts.append(str(r["text"]))
+                elif r.get("messages") and isinstance(r["messages"], list):
+                    if hasattr(tokenizer, "apply_chat_template") and getattr(
+                        tokenizer, "chat_template", None
+                    ):
+                        try:
+                            texts.append(
+                                str(
+                                    tokenizer.apply_chat_template(
+                                        r["messages"],
+                                        tokenize=False,
+                                        add_generation_prompt=False,
+                                        enable_thinking=False,
+                                    )
+                                )
+                            )
+                        except TypeError:
+                            texts.append(
+                                str(
+                                    tokenizer.apply_chat_template(
+                                        r["messages"],
+                                        tokenize=False,
+                                        add_generation_prompt=False,
+                                    )
+                                )
+                            )
+                    else:
+                        texts.append(
+                            "\n".join(
+                                f"{m.get('role', 'user')}: {m.get('content', '')}"
+                                for m in r["messages"]
+                            )
+                        )
+                else:
+                    texts.append(str(r.get("query_text") or ""))
+            enc = tokenizer(
+                texts,
+                padding=True,
+                truncation=True,
+                max_length=args.max_seq_len,
+                return_tensors="pt",
+            )
+            input_ids = enc["input_ids"].to(device)
+            attention_mask = enc["attention_mask"].to(device)
+            labels = input_ids.clone()
+            labels[attention_mask == 0] = -100
+
+            if args.bf16 and device == "cuda":
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    out = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
+            else:
+                out = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
+            loss = out.loss
+            if loss is None or not torch.isfinite(loss):
+                raise RuntimeError(f"Non-finite Approach 2 loss at step {global_step}")
+            (loss / args.grad_accum_steps).backward()
+            accum += 1
+            if accum >= args.grad_accum_steps:
+                torch.nn.utils.clip_grad_norm_(trainable, args.grad_clip)
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+                accum = 0
+                global_step += 1
+                losses.append(float(loss.item()))
+                if global_step % args.log_steps == 0 or global_step == 1:
+                    print(
+                        json.dumps(
+                            {
+                                "step": global_step,
+                                "loss": round(losses[-1], 6),
+                                "gates": {
+                                    k: round(float(b.gate.item()), 6)
+                                    for k, b in model.cross_attn_blocks.items()
+                                },
+                                "elapsed_s": round(time.time() - t0, 2),
+                            }
+                        ),
+                        flush=True,
+                    )
+                if args.save_steps > 0 and global_step % args.save_steps == 0:
+                    ckpt_dir = output_dir / f"checkpoint-{global_step}"
+                    ckpt_dir.mkdir(parents=True, exist_ok=True)
+                    save_file(
+                        model.trainable_adapter_state_dict(),
+                        str(ckpt_dir / "approach2_adapter.safetensors"),
+                    )
+                    if drive_dir is not None:
+                        drive_dir.mkdir(parents=True, exist_ok=True)
+                        dst = drive_dir / ckpt_dir.name
+                        if dst.exists():
+                            shutil.rmtree(dst)
+                        shutil.copytree(ckpt_dir, dst)
+
+    final_dir = output_dir / "final"
+    final_dir.mkdir(parents=True, exist_ok=True)
+    save_file(
+        model.trainable_adapter_state_dict(),
+        str(final_dir / "approach2_adapter.safetensors"),
+    )
+    q_delta_norm = float(
+        sum(
+            float((v.detach().cpu().float() - init_q_params[k]).norm().item())
+            for k, v in model.query_heads.named_parameters()
+        )
+    )
+    c_delta_norm = float(
+        sum(
+            float((v.detach().cpu().float() - init_c_params[k]).norm().item())
+            for k, v in model.cross_attn_blocks.named_parameters()
+        )
+    )
+    summary = {
+        "status": "ok",
+        "model_name": model_id,
+        "tap_layers": model.tap_layers,
+        "steps": global_step,
+        "final_loss": losses[-1] if losses else None,
+        "gates": {
+            k: round(float(b.gate.item()), 6) for k, b in model.cross_attn_blocks.items()
+        },
+        "query_heads_delta_norm": round(q_delta_norm, 6),
+        "cross_attn_delta_norm": round(c_delta_norm, 6),
+        "trainable_params": sum(p.numel() for p in trainable),
+        "frozen_base_params": sum(p.numel() for p in base.parameters()),
+    }
+    (output_dir / "train_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
+def run_eval_generate(args: argparse.Namespace) -> Dict[str, Any]:
+    """Load Approach 2 adapter onto frozen base + flat f32 memory bank and run greedy generation."""
+    (
+        torch,
+        _nn,
+        _F,
+        FlatF32MemoryBank,
+        _MidLayerQueryHead,
+        _ZeroInitMemoryCrossAttention,
+        MindfallApproach2Model,
+        _TinySyntheticDecoderLM,
+    ) = build_approach2_torch_modules()
+    from safetensors.torch import load_file
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+    if not (args.adapter_path and args.eval_data and args.memory_bank_f32):
+        raise ValueError(
+            "--eval-generate requires --adapter-path, --eval-data, and --memory-bank-f32"
+        )
+
+    device = "cuda" if torch.cuda.is_available() and not args.cpu else "cpu"
+    model_id = args.model
+    tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=True)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    hf_cfg = AutoConfig.from_pretrained(model_id)
+    arch_list = getattr(hf_cfg, "architectures", None) or []
+    dtype = torch.bfloat16 if (args.bf16 and device == "cuda") else torch.float32
+    if any("ConditionalGeneration" in a for a in arch_list):
+        from transformers import AutoModelForImageTextToText
+
+        base = AutoModelForImageTextToText.from_pretrained(
+            model_id,
+            torch_dtype=dtype,
+            attn_implementation="eager",
+        )
+    else:
+        base = AutoModelForCausalLM.from_pretrained(
+            model_id,
+            torch_dtype=dtype,
+            attn_implementation="sdpa",
+        )
+
+    layers = locate_decoder_layers(base)
+    d_model = resolve_decoder_hidden_size(base.config)
+    bank = FlatF32MemoryBank.from_f32_file(Path(args.memory_bank_f32), dim=args.mem_dim)
+    tap_layers = [int(x) for x in args.tap_layers.split(",") if x.strip()]
+
+    model = MindfallApproach2Model(
+        base_decoder=base,
+        decoder_layers=layers,
+        d_model=d_model,
+        d_mem=args.mem_dim,
+        tap_layers=tap_layers,
+        num_heads=args.num_heads,
+        top_k=args.top_k,
+        memory_bank=bank,
+    )
+    adapter_state = load_file(str(Path(args.adapter_path)))
+    model.load_adapter_state_dict(adapter_state)
+    model.assert_base_decoder_frozen()
+    model = model.to(device).eval()
+
+    corpus_ids: List[Any] = []
+    if args.corpus_jsonl:
+        for idx, rec in enumerate(iter_jsonl(Path(args.corpus_jsonl))):
+            corpus_ids.append(rec.get("id", rec.get("chunk_id", idx)))
+
+    eval_records = list(iter_jsonl(Path(args.eval_data)))
+    if args.max_samples:
+        eval_records = eval_records[: args.max_samples]
+
+    out_preds_path = (
+        Path(args.out_preds)
+        if args.out_preds
+        else Path(args.output_dir) / "approach2_preds.jsonl"
+    )
+    out_preds_path.parent.mkdir(parents=True, exist_ok=True)
+
+    latencies: List[float] = []
+    with open(out_preds_path, "w", encoding="utf-8") as out_fh:
+        for idx, rec in enumerate(eval_records):
+            rec_id = rec.get("id", rec.get("query_id", idx))
+            msgs: List[Dict[str, str]] = []
+            if rec.get("messages") and isinstance(rec["messages"], list):
+                for m in rec["messages"]:
+                    role = str(m.get("role", "user")).lower()
+                    if role == "assistant":
+                        break
+                    msgs.append({"role": role, "content": str(m.get("content", ""))})
+            if not msgs:
+                q_text = str(rec.get("query_text") or rec.get("prompt") or "")
+                msgs.append({"role": "user", "content": q_text})
+
+            if hasattr(tokenizer, "apply_chat_template") and getattr(
+                tokenizer, "chat_template", None
+            ):
+                try:
+                    prompt = str(
+                        tokenizer.apply_chat_template(
+                            msgs,
+                            tokenize=False,
+                            add_generation_prompt=True,
+                            enable_thinking=False,
+                        )
+                    )
+                except TypeError:
+                    prompt = str(
+                        tokenizer.apply_chat_template(
+                            msgs, tokenize=False, add_generation_prompt=True
+                        )
+                    )
+            else:
+                prompt = "\n".join(f"{m['role']}: {m['content']}" for m in msgs) + "\nassistant: "
+
+            enc = tokenizer(
+                prompt,
+                truncation=True,
+                max_length=args.max_seq_len,
+                return_tensors="pt",
+            ).to(device)
+            t0 = time.perf_counter()
+            with torch.no_grad():
+                out_ids = model.generate(
+                    **enc,
+                    max_new_tokens=args.max_new_tokens,
+                    do_sample=False,
+                    pad_token_id=tokenizer.eos_token_id,
+                )
+            lat_ms = (time.perf_counter() - t0) * 1000.0
+            latencies.append(lat_ms)
+
+            new_tokens = out_ids[0, enc["input_ids"].shape[1] :]
+            pred_text = tokenizer.decode(new_tokens, skip_special_tokens=True)
+
+            # Map retrieved bank row indices across tap layers to corpus chunk IDs
+            seen_ids: List[Any] = []
+            seen_set = set()
+            for layer_idx in sorted(model._last_retrieved_indices.keys()):
+                idx_tensor = model._last_retrieved_indices[layer_idx]
+                for row_idx in idx_tensor[0].tolist():
+                    mapped = (
+                        corpus_ids[row_idx]
+                        if corpus_ids and 0 <= row_idx < len(corpus_ids)
+                        else row_idx
+                    )
+                    if mapped not in seen_set:
+                        seen_set.add(mapped)
+                        seen_ids.append(mapped)
+
+            out_fh.write(
+                json.dumps(
+                    {
+                        "id": rec_id,
+                        "prediction": pred_text,
+                        "retrieved_ids": seen_ids,
+                        "latency_ms": round(lat_ms, 3),
+                    }
+                )
+                + "\n"
+            )
+
+    summary = {
+        "status": "ok",
+        "mode": "eval_generate",
+        "examples": len(eval_records),
+        "out_preds": str(out_preds_path),
+        "latency_p50_ms": round(float(np.percentile(latencies, 50)), 3) if latencies else None,
+        "latency_p95_ms": round(float(np.percentile(latencies, 95)), 3) if latencies else None,
+    }
+    return summary
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Mindfall P3 Approach 2 Cross-Attention Fusion Trainer & Head-to-Head Evaluator"
+    )
+    p.add_argument("--eval-compare", action="store_true", help="Run head-to-head comparison vs Approach 1")
+    p.add_argument("--eval-generate", action="store_true", help="Run greedy generation with Approach 2 adapter")
+    p.add_argument("--adapter-path", type=str, default=None, help="Path to approach2_adapter.safetensors")
+    p.add_argument("--eval-data", type=str, default=None, help="Eval JSONL for --eval-generate")
+    p.add_argument("--corpus-jsonl", type=str, default=None, help="Corpus JSONL(.gz) for mapping bank indices to chunk IDs")
+    p.add_argument("--max-new-tokens", type=int, default=256)
+    p.add_argument("--out-preds", type=str, default=None, help="Output predictions JSONL for --eval-generate")
+    p.add_argument("--gold-eval", type=str, default=None)
+    p.add_argument("--approach1-preds", type=str, default=None)
+    p.add_argument("--approach2-preds", type=str, default=None)
+    p.add_argument("--train-data", nargs="+", default=[])
+    p.add_argument("--memory-bank-f32", type=str, default=None)
+    p.add_argument("--output-dir", type=str, required=True)
+    p.add_argument("--drive-dir", type=str, default=None)
+    p.add_argument(
+        "--model",
+        "--model-name",
+        dest="model",
+        type=str,
+        default=DEFAULT_PRIMARY_MODEL,
+        help="HF model ID (default: nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16)",
+    )
+    p.add_argument("--mem-dim", type=int, default=384)
+    p.add_argument("--tap-layers", type=str, default="12,24")
+    p.add_argument("--num-heads", type=int, default=8)
+    p.add_argument("--top-k", type=int, default=8)
+    p.add_argument("--max-seq-len", type=int, default=2048)
+    p.add_argument("--batch-size", type=int, default=4)
+    p.add_argument("--grad-accum-steps", type=int, default=4)
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--weight-decay", type=float, default=0.01)
+    p.add_argument("--epochs", type=int, default=2)
+    p.add_argument("--max-steps", type=int, default=-1)
+    p.add_argument("--max-samples", type=int, default=None)
+    p.add_argument("--save-steps", type=int, default=200)
+    p.add_argument("--log-steps", type=int, default=10)
+    p.add_argument("--grad-clip", type=float, default=1.0)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--bf16", action="store_true", default=True)
+    p.add_argument("--no-bf16", dest="bf16", action="store_false")
+    p.add_argument("--cpu", action="store_true")
+    p.add_argument("--synthetic-smoke", action="store_true")
+    return p
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.eval_compare:
+        if not (args.gold_eval and args.approach1_preds and args.approach2_preds):
+            raise ValueError(
+                "--eval-compare requires --gold-eval, --approach1-preds, and --approach2-preds"
+            )
+        gold = list(iter_jsonl(Path(args.gold_eval)))
+        a1 = list(iter_jsonl(Path(args.approach1_preds)))
+        a2 = list(iter_jsonl(Path(args.approach2_preds)))
+        report = compare_approach2_vs_approach1(gold, a1, a2)
+        (out_dir / "approach2_vs_approach1_report.json").write_text(
+            json.dumps(report, indent=2), encoding="utf-8"
+        )
+        (out_dir / "approach2_vs_approach1_report.md").write_text(
+            format_comparison_markdown(report), encoding="utf-8"
+        )
+        print(json.dumps(report, indent=2))
+        return
+
+    if args.eval_generate:
+        summary = run_eval_generate(args)
+        print(json.dumps(summary, indent=2))
+        return
+
+    summary = run_train(args)
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()

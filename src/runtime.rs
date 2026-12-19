@@ -1,0 +1,1146 @@
+use std::collections::BTreeMap;
+use std::io::{Read as _, Write as _};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+
+use mongreldb_core::{
+    EmbeddingError, EmbeddingNormalization, EmbeddingProvider, EmbeddingRequest, EmbeddingResponse,
+};
+use xxhash_rust::xxh3::xxh3_64;
+
+use crate::error::{MindfallError, Result};
+use crate::protocol::{
+    extract_next_control_span, format_error_result, has_partial_control_tag, MemoryControlOp,
+    ProtocolContext, ProtocolExecutor, ProtocolOutcome,
+};
+use crate::store::MindfallStore;
+use crate::tokenizer::tokenize_code;
+
+/// Token identifier compatible with `llama.cpp`'s `llama_token` (`int32_t`).
+pub type LlamaToken = i32;
+
+/// Pluggable deterministic local Rust `EmbeddingProvider` using L2-normalized
+/// signed feature hashing over code-aware tokens and bigrams.
+///
+/// Serves as a zero-dependency local embedder for offline testing and CLI smoke
+/// runs while allowing any Rust `EmbeddingProvider` (e.g., an ONNX or tensor
+/// 150M retriever) to be plugged into `MindfallRuntime`.
+#[derive(Debug, Clone)]
+pub struct HashEmbeddingProvider {
+    dim: u32,
+    model_id: String,
+}
+
+impl HashEmbeddingProvider {
+    pub fn new(dim: u32) -> Self {
+        Self {
+            dim: dim.max(1),
+            model_id: format!("mindfall-hash-{}d", dim.max(1)),
+        }
+    }
+
+    pub fn embed_one(&self, text: &str) -> Vec<f32> {
+        let dim = self.dim as usize;
+        let mut vec = vec![0.0f32; dim];
+        let tokens = tokenize_code(text);
+        if tokens.is_empty() {
+            vec[0] = 1.0;
+            return vec;
+        }
+        for tok in &tokens {
+            let h = xxh3_64(tok.as_bytes());
+            let idx = (h as usize) % dim;
+            let sign = if (h >> 63) == 0 { 1.0f32 } else { -1.0f32 };
+            vec[idx] += sign;
+        }
+        for win in tokens.windows(2) {
+            let mut bigram = String::with_capacity(win[0].len() + win[1].len() + 1);
+            bigram.push_str(&win[0]);
+            bigram.push('\x1f');
+            bigram.push_str(&win[1]);
+            let h = xxh3_64(bigram.as_bytes());
+            let idx = (h as usize) % dim;
+            let sign = if (h >> 63) == 0 { 0.5f32 } else { -0.5f32 };
+            vec[idx] += sign;
+        }
+        let norm: f32 = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if norm > 1e-12 {
+            for v in &mut vec {
+                *v /= norm;
+            }
+        } else {
+            vec[0] = 1.0;
+        }
+        vec
+    }
+}
+
+impl EmbeddingProvider for HashEmbeddingProvider {
+    fn provider_id(&self) -> &str {
+        "mindfall-hash"
+    }
+
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn model_version(&self) -> &str {
+        "1"
+    }
+
+    fn dimension(&self) -> u32 {
+        self.dim
+    }
+
+    fn normalization(&self) -> EmbeddingNormalization {
+        EmbeddingNormalization::L2
+    }
+
+    fn preprocessing_version(&self) -> &str {
+        "code-tok-v1"
+    }
+
+    fn embed(
+        &self,
+        request: EmbeddingRequest<'_>,
+    ) -> std::result::Result<EmbeddingResponse, EmbeddingError> {
+        let vectors = request.texts.iter().map(|t| self.embed_one(t)).collect();
+        Ok(EmbeddingResponse { vectors })
+    }
+}
+
+/// Abstract in-process LLM decoding backend supporting mid-stream KV cache
+/// injection of `<mem_result>` tokens.
+pub trait LlamaBackend: Send {
+    fn tokenize(&self, text: &str, add_special: bool) -> Result<Vec<LlamaToken>>;
+    fn detokenize(&self, token: LlamaToken) -> Result<String>;
+    /// Feed prompt or injected `<mem_result>` tokens directly into the active KV cache.
+    fn ingest_tokens(&mut self, tokens: &[LlamaToken]) -> Result<()>;
+    /// Sample the next token from the active KV cache. Returns `Ok(None)` on EOS.
+    fn sample_next_token(&mut self) -> Result<Option<LlamaToken>>;
+    /// Current token position inside the active KV cache.
+    fn kv_position(&self) -> usize;
+    /// Clear the KV cache for a fresh session.
+    fn reset_kv(&mut self) -> Result<()>;
+}
+
+/// Deterministic zero-dependency `LlamaBackend` for unit/integration tests and
+/// offline CLI smoke runs without `libllama.so`.
+///
+/// Emits a scripted UTF-8 stream token-by-token (using a lossless 1-byte-per-token
+/// vocabulary) and records every `<mem_result>` injected into the active KV cache.
+#[derive(Debug, Clone)]
+pub struct ScriptedLlamaBackend {
+    script_tokens: Vec<LlamaToken>,
+    cursor: usize,
+    kv_pos: usize,
+    ingested_texts: Vec<String>,
+}
+
+impl ScriptedLlamaBackend {
+    pub fn from_script(script: &str) -> Self {
+        let script_tokens = script.bytes().map(|b| (b as i32) + 1).collect();
+        Self {
+            script_tokens,
+            cursor: 0,
+            kv_pos: 0,
+            ingested_texts: Vec::new(),
+        }
+    }
+
+    /// All text segments ingested into the KV cache (initial prompt + every
+    /// mid-stream `<mem_result>` block).
+    pub fn ingested_texts(&self) -> &[String] {
+        &self.ingested_texts
+    }
+}
+
+impl LlamaBackend for ScriptedLlamaBackend {
+    fn tokenize(&self, text: &str, _add_special: bool) -> Result<Vec<LlamaToken>> {
+        Ok(text.bytes().map(|b| (b as i32) + 1).collect())
+    }
+
+    fn detokenize(&self, token: LlamaToken) -> Result<String> {
+        if !(1..=256).contains(&token) {
+            return Err(MindfallError::Runtime(format!(
+                "scripted backend token {token} out of byte range 1..=256"
+            )));
+        }
+        let b = (token - 1) as u8;
+        Ok((b as char).to_string())
+    }
+
+    fn ingest_tokens(&mut self, tokens: &[LlamaToken]) -> Result<()> {
+        let mut bytes = Vec::with_capacity(tokens.len());
+        for &tok in tokens {
+            if !(1..=256).contains(&tok) {
+                return Err(MindfallError::Runtime(format!(
+                    "scripted backend token {tok} out of byte range 1..=256"
+                )));
+            }
+            bytes.push((tok - 1) as u8);
+        }
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        self.ingested_texts.push(text);
+        self.kv_pos += tokens.len();
+        Ok(())
+    }
+
+    fn sample_next_token(&mut self) -> Result<Option<LlamaToken>> {
+        if self.cursor >= self.script_tokens.len() {
+            return Ok(None);
+        }
+        let tok = self.script_tokens[self.cursor];
+        self.cursor += 1;
+        self.kv_pos += 1;
+        Ok(Some(tok))
+    }
+
+    fn kv_position(&self) -> usize {
+        self.kv_pos
+    }
+
+    fn reset_kv(&mut self) -> Result<()> {
+        self.cursor = 0;
+        self.kv_pos = 0;
+        self.ingested_texts.clear();
+        Ok(())
+    }
+}
+
+/// Transport mode for `TriPiBackend`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriPiMode {
+    /// Invoke the `tripi-cli` binary directly.
+    Cli {
+        binary: PathBuf,
+        model_path: PathBuf,
+    },
+    /// Talk HTTP/1.1 `POST /v1/completions` to a running `tripi-server`
+    /// (leveraging split-prefix KV cache reuse across `<mem_result>` injections).
+    Server {
+        host: String,
+        port: u16,
+        model_name: String,
+    },
+}
+
+/// Configuration for `TriPiBackend` (targeting TriPi on Orange Pi / ARM64 or x86-64).
+#[derive(Debug, Clone)]
+pub struct TriPiConfig {
+    pub mode: TriPiMode,
+    /// Optional DSpark / DFlash / DFlash2 drafter GGUF or directory (`--drafter`).
+    pub drafter_path: Option<PathBuf>,
+    /// Speculative draft block length (`--drafter-k`, e.g. `3` for `nemotron-bolt-e4b-accel-spec`).
+    pub drafter_k: Option<u32>,
+    /// Optional multimodal projector GGUF (`--mmproj`).
+    pub mmproj_path: Option<PathBuf>,
+    /// Optional image attachment path (`--image`, requires `--mmproj`).
+    pub image_path: Option<PathBuf>,
+    /// Optional profile label (e.g. `nemotron-bolt-e4b-accel-spec`).
+    pub profile: Option<String>,
+    /// Max tokens requested per TriPi generation step.
+    pub max_tokens_per_step: usize,
+    /// Extra raw CLI arguments forwarded to `tripi-cli`.
+    pub extra_cli_args: Vec<String>,
+}
+
+impl TriPiConfig {
+    /// Preset matching TriPi's `nemotron-bolt-e4b-accel-spec` profile
+    /// (`NVIDIA-Nemotron-3.5-Bolt-E4B` Q4_K_M + DFlash drafter `k=3` + optional `mmproj`).
+    pub fn nemotron_bolt_e4b_accel_spec(
+        tripi_cli: impl Into<PathBuf>,
+        model_path: impl Into<PathBuf>,
+        drafter_path: impl Into<PathBuf>,
+        mmproj_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            mode: TriPiMode::Cli {
+                binary: tripi_cli.into(),
+                model_path: model_path.into(),
+            },
+            drafter_path: Some(drafter_path.into()),
+            drafter_k: Some(3),
+            mmproj_path,
+            image_path: None,
+            profile: Some("nemotron-bolt-e4b-accel-spec".into()),
+            max_tokens_per_step: 512,
+            extra_cli_args: Vec::new(),
+        }
+    }
+
+    /// Build the exact `tripi-cli` argument vector for a given prompt string.
+    pub fn build_cli_args(&self, prompt: &str) -> Result<Vec<String>> {
+        let TriPiMode::Cli { model_path, .. } = &self.mode else {
+            return Err(MindfallError::Runtime(
+                "build_cli_args called on non-CLI TriPiMode".into(),
+            ));
+        };
+        let mut args = vec![
+            "-m".into(),
+            model_path.to_string_lossy().into_owned(),
+            "--prompt".into(),
+            prompt.to_string(),
+            "-n".into(),
+            self.max_tokens_per_step.to_string(),
+        ];
+        if let Some(ref drafter) = self.drafter_path {
+            args.push("--drafter".into());
+            args.push(drafter.to_string_lossy().into_owned());
+        }
+        if let Some(k) = self.drafter_k {
+            args.push("--drafter-k".into());
+            args.push(k.to_string());
+        }
+        if let Some(ref mmproj) = self.mmproj_path {
+            args.push("--mmproj".into());
+            args.push(mmproj.to_string_lossy().into_owned());
+        }
+        if let Some(ref img) = self.image_path {
+            args.push("--image".into());
+            args.push(img.to_string_lossy().into_owned());
+        }
+        args.extend(self.extra_cli_args.iter().cloned());
+        Ok(args)
+    }
+}
+
+/// Zero-Python Rust `LlamaBackend` driving TriPi (`tripi-cli` or `tripi-server`).
+///
+/// Streams generated bytes into `MindfallRuntime` and, whenever a `<mem_*>`
+/// control span closes mid-stream, discards any pre-result lookahead bytes,
+/// appends `<mem_result>` to the accumulated context, and resumes generation
+/// conditioned on the new memory result (reusing `tripi-server`'s split-prefix
+/// KV cache in server mode).
+#[derive(Debug, Clone)]
+pub struct TriPiBackend {
+    config: TriPiConfig,
+    context: String,
+    buffer: Vec<u8>,
+    cursor: usize,
+    needs_generation: bool,
+    kv_pos: usize,
+    step_count: usize,
+}
+
+impl TriPiBackend {
+    pub fn new(config: TriPiConfig) -> Self {
+        Self {
+            config,
+            context: String::new(),
+            buffer: Vec::new(),
+            cursor: 0,
+            needs_generation: false,
+            kv_pos: 0,
+            step_count: 0,
+        }
+    }
+
+    pub fn config(&self) -> &TriPiConfig {
+        &self.config
+    }
+
+    pub fn step_count(&self) -> usize {
+        self.step_count
+    }
+
+    fn fetch_next_chunk(&mut self) -> Result<Vec<u8>> {
+        self.step_count += 1;
+        match &self.config.mode {
+            TriPiMode::Cli { binary, .. } => {
+                let args = self.config.build_cli_args(&self.context)?;
+                let output = Command::new(binary).args(&args).output().map_err(|e| {
+                    MindfallError::Runtime(format!(
+                        "failed to spawn tripi-cli '{}': {e}",
+                        binary.display()
+                    ))
+                })?;
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    return Err(MindfallError::Runtime(format!(
+                        "tripi-cli exited with {}: {}",
+                        output.status,
+                        stderr.trim()
+                    )));
+                }
+                Ok(output.stdout)
+            }
+            TriPiMode::Server {
+                host,
+                port,
+                model_name,
+            } => {
+                let addr = format!("{host}:{port}");
+                let mut stream = TcpStream::connect(&addr).map_err(|e| {
+                    MindfallError::Runtime(format!("failed to connect to tripi-server {addr}: {e}"))
+                })?;
+                let payload = serde_json::json!({
+                    "model": model_name,
+                    "prompt": self.context,
+                    "max_tokens": self.config.max_tokens_per_step,
+                    "temperature": 0.0,
+                    "stream": false
+                })
+                .to_string();
+                let req = format!(
+                    "POST /v1/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                stream.write_all(req.as_bytes()).map_err(|e| {
+                    MindfallError::Runtime(format!("tripi-server write failed: {e}"))
+                })?;
+                let mut raw = Vec::new();
+                stream.read_to_end(&mut raw).map_err(|e| {
+                    MindfallError::Runtime(format!("tripi-server read failed: {e}"))
+                })?;
+                let body = extract_http_body(&raw)?;
+                let parsed: serde_json::Value = serde_json::from_slice(body)?;
+                let text = parsed
+                    .get("choices")
+                    .and_then(|c| c.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|c| {
+                        c.get("text")
+                            .or_else(|| c.get("message").and_then(|m| m.get("content")))
+                    })
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        MindfallError::Runtime(
+                            "tripi-server response missing choices[0].text".into(),
+                        )
+                    })?;
+                Ok(text.as_bytes().to_vec())
+            }
+        }
+    }
+}
+
+fn extract_http_body(raw: &[u8]) -> Result<&[u8]> {
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| {
+            MindfallError::Runtime("malformed HTTP response from tripi-server".into())
+        })?;
+    let headers = std::str::from_utf8(&raw[..sep])
+        .map_err(|_| MindfallError::Runtime("non-UTF-8 HTTP headers from tripi-server".into()))?;
+    let status_line = headers.lines().next().unwrap_or("");
+    if !status_line.contains(" 200 ") && !status_line.ends_with(" 200") {
+        return Err(MindfallError::Runtime(format!(
+            "tripi-server returned HTTP error: {status_line}"
+        )));
+    }
+    Ok(&raw[sep + 4..])
+}
+
+impl LlamaBackend for TriPiBackend {
+    fn tokenize(&self, text: &str, _add_special: bool) -> Result<Vec<LlamaToken>> {
+        Ok(text.bytes().map(|b| (b as i32) + 1).collect())
+    }
+
+    fn detokenize(&self, token: LlamaToken) -> Result<String> {
+        if !(1..=256).contains(&token) {
+            return Err(MindfallError::Runtime(format!(
+                "TriPiBackend token {token} out of byte range 1..=256"
+            )));
+        }
+        Ok(((token - 1) as u8 as char).to_string())
+    }
+
+    fn ingest_tokens(&mut self, tokens: &[LlamaToken]) -> Result<()> {
+        let mut bytes = Vec::with_capacity(tokens.len());
+        for &tok in tokens {
+            if !(1..=256).contains(&tok) {
+                return Err(MindfallError::Runtime(format!(
+                    "TriPiBackend token {tok} out of byte range 1..=256"
+                )));
+            }
+            bytes.push((tok - 1) as u8);
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        self.context.push_str(&text);
+        // Discard any pre-result buffered lookahead so the next decode step is
+        // strictly conditioned on the newly injected `<mem_result>`.
+        self.buffer.clear();
+        self.cursor = 0;
+        self.needs_generation = true;
+        self.kv_pos += tokens.len();
+        Ok(())
+    }
+
+    fn sample_next_token(&mut self) -> Result<Option<LlamaToken>> {
+        if self.needs_generation {
+            self.needs_generation = false;
+            self.buffer = self.fetch_next_chunk()?;
+            self.cursor = 0;
+        }
+        if self.cursor >= self.buffer.len() {
+            return Ok(None);
+        }
+        let b = self.buffer[self.cursor];
+        self.cursor += 1;
+        self.context.push(b as char);
+        self.kv_pos += 1;
+        Ok(Some((b as i32) + 1))
+    }
+
+    fn kv_position(&self) -> usize {
+        self.kv_pos
+    }
+
+    fn reset_kv(&mut self) -> Result<()> {
+        self.context.clear();
+        self.buffer.clear();
+        self.cursor = 0;
+        self.needs_generation = false;
+        self.kv_pos = 0;
+        self.step_count = 0;
+        Ok(())
+    }
+}
+
+/// Configuration for `MindfallRuntime`.
+#[derive(Debug, Clone)]
+pub struct RuntimeConfig {
+    pub tenant_id: i64,
+    pub default_repo_id: i64,
+    pub now_ns: i64,
+    pub repo_map: BTreeMap<String, i64>,
+    pub max_tokens: usize,
+    pub max_memory_ops: usize,
+    pub default_query_limit: usize,
+    pub candidate_k: usize,
+    /// When `true`, protocol/execution errors are formatted as
+    /// `<mem_result op="error" .../>` and injected into the KV cache so the LLM
+    /// can recover; when `false`, errors abort the turn.
+    pub inject_errors_into_kv: bool,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 1_000,
+            repo_map: BTreeMap::new(),
+            max_tokens: 4096,
+            max_memory_ops: 32,
+            default_query_limit: 5,
+            candidate_k: 64,
+            inject_errors_into_kv: true,
+        }
+    }
+}
+
+/// Record of a single intercepted mid-stream memory operation.
+#[derive(Debug, Clone)]
+pub struct MemoryLoopEvent {
+    pub op: MemoryControlOp,
+    pub outcome: Option<ProtocolOutcome>,
+    pub injected_xml: String,
+    pub injected_tokens: usize,
+    pub kv_position_after: usize,
+}
+
+/// Output of a single `MindfallRuntime::run_turn` execution.
+#[derive(Debug, Clone)]
+pub struct RuntimeTurnOutput {
+    /// Complete interleaved transcript including control spans and injected `<mem_result>` blocks.
+    pub full_transcript: String,
+    /// User-visible assistant text outside `<mem_*>` control spans.
+    pub final_answer: String,
+    /// Ordered list of every memory operation executed mid-stream.
+    pub events: Vec<MemoryLoopEvent>,
+    pub tokens_generated: usize,
+    pub kv_tokens_ingested: usize,
+    pub final_kv_position: usize,
+}
+
+/// Unified single-binary native runtime linking `mongreldb-core` in-process,
+/// a pluggable Rust `EmbeddingProvider`, and a `LlamaBackend`.
+pub struct MindfallRuntime<B: LlamaBackend> {
+    store: Arc<MindfallStore>,
+    backend: B,
+    embedder: Option<Arc<dyn EmbeddingProvider>>,
+    config: RuntimeConfig,
+}
+
+impl<B: LlamaBackend> MindfallRuntime<B> {
+    pub fn new(
+        store: Arc<MindfallStore>,
+        backend: B,
+        embedder: Option<Arc<dyn EmbeddingProvider>>,
+        config: RuntimeConfig,
+    ) -> Self {
+        Self {
+            store,
+            backend,
+            embedder,
+            config,
+        }
+    }
+
+    pub fn store(&self) -> &MindfallStore {
+        &self.store
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    pub fn config(&self) -> &RuntimeConfig {
+        &self.config
+    }
+
+    pub fn config_mut(&mut self) -> &mut RuntimeConfig {
+        &mut self.config
+    }
+
+    /// Execute one full decoding turn with live mid-stream interception of
+    /// `<mem_query>`, `<mem_write>`, `<mem_supersede>`, and `<mem_noop/>` spans,
+    /// injecting deterministic `<mem_result>` tokens straight into the active
+    /// `LlamaBackend` KV cache.
+    pub fn run_turn(&mut self, prompt: &str) -> Result<RuntimeTurnOutput> {
+        let prompt_tokens = self.backend.tokenize(prompt, true)?;
+        let mut kv_tokens_ingested = prompt_tokens.len();
+        self.backend.ingest_tokens(&prompt_tokens)?;
+
+        let executor = ProtocolExecutor::new(
+            &self.store,
+            self.embedder.clone(),
+            ProtocolContext {
+                tenant_id: self.config.tenant_id,
+                default_repo_id: self.config.default_repo_id,
+                now_ns: self.config.now_ns,
+                repo_map: self.config.repo_map.clone(),
+                default_limit: self.config.default_query_limit,
+                candidate_k: self.config.candidate_k,
+                touch_stats_on_query: true,
+            },
+        );
+
+        let mut full_transcript = String::new();
+        let mut final_answer = String::new();
+        let mut pending = String::new();
+        let mut events = Vec::new();
+        let mut tokens_generated = 0usize;
+
+        while tokens_generated < self.config.max_tokens {
+            let Some(tok) = self.backend.sample_next_token()? else {
+                break;
+            };
+            tokens_generated += 1;
+            let piece = self.backend.detokenize(tok)?;
+            full_transcript.push_str(&piece);
+            pending.push_str(&piece);
+
+            match extract_next_control_span(&pending) {
+                Ok(Some(span)) => {
+                    if events.len() >= self.config.max_memory_ops {
+                        return Err(MindfallError::Runtime(format!(
+                            "exceeded max_memory_ops ({})",
+                            self.config.max_memory_ops
+                        )));
+                    }
+                    if span.start > 0 {
+                        final_answer.push_str(&pending[..span.start]);
+                    }
+                    let trailing = pending[span.end..].to_string();
+                    pending = trailing;
+
+                    let (outcome, injected_xml) = match executor.execute(&span.op) {
+                        Ok(out) => {
+                            let xml = out.to_xml();
+                            (Some(out), xml)
+                        }
+                        Err(err) if self.config.inject_errors_into_kv => {
+                            let code = match &err {
+                                MindfallError::Authorization(_) => "unauthorized",
+                                MindfallError::NotFound(_) => "not_found",
+                                MindfallError::Protocol(_) => "protocol_error",
+                                _ => "execution_error",
+                            };
+                            (None, format_error_result(code, &err.to_string()))
+                        }
+                        Err(err) => return Err(err),
+                    };
+
+                    // Inject `<mem_result>` tokens straight into the active KV cache.
+                    let result_tokens = self.backend.tokenize(&injected_xml, false)?;
+                    let injected_count = result_tokens.len();
+                    self.backend.ingest_tokens(&result_tokens)?;
+                    kv_tokens_ingested += injected_count;
+
+                    full_transcript.push_str(&injected_xml);
+                    events.push(MemoryLoopEvent {
+                        op: span.op,
+                        outcome,
+                        injected_xml,
+                        injected_tokens: injected_count,
+                        kv_position_after: self.backend.kv_position(),
+                    });
+                }
+                Ok(None) => {
+                    if !has_partial_control_tag(&pending) && !pending.is_empty() {
+                        final_answer.push_str(&pending);
+                        pending.clear();
+                    }
+                }
+                Err(err) if self.config.inject_errors_into_kv => {
+                    let injected_xml = format_error_result("protocol_error", &err.to_string());
+                    let result_tokens = self.backend.tokenize(&injected_xml, false)?;
+                    let injected_count = result_tokens.len();
+                    self.backend.ingest_tokens(&result_tokens)?;
+                    kv_tokens_ingested += injected_count;
+                    full_transcript.push_str(&injected_xml);
+                    pending.clear();
+                    events.push(MemoryLoopEvent {
+                        op: MemoryControlOp::Noop,
+                        outcome: None,
+                        injected_xml,
+                        injected_tokens: injected_count,
+                        kv_position_after: self.backend.kv_position(),
+                    });
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        if !pending.is_empty() {
+            final_answer.push_str(&pending);
+        }
+
+        Ok(RuntimeTurnOutput {
+            full_transcript,
+            final_answer,
+            events,
+            tokens_generated,
+            kv_tokens_ingested,
+            final_kv_position: self.backend.kv_position(),
+        })
+    }
+}
+
+// ============================================================================
+// Feature-gated in-process `llama.cpp` C API (`llama.h`) FFI backend
+// ============================================================================
+
+#[cfg(feature = "llama-ffi")]
+pub mod llama_ffi {
+    use std::ffi::{c_char, c_float, c_int, c_void, CString};
+    use std::path::Path;
+    use std::ptr;
+
+    use crate::error::{MindfallError, Result};
+    use crate::runtime::{LlamaBackend, LlamaToken};
+
+    #[repr(C)]
+    struct LlamaModel {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    struct LlamaContext {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    struct LlamaVocab {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    struct LlamaMemory {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    struct LlamaBatch {
+        n_tokens: i32,
+        token: *mut LlamaToken,
+        embd: *mut c_float,
+        pos: *mut i32,
+        n_seq_id: *mut i32,
+        seq_id: *mut *mut i32,
+        logits: *mut i8,
+    }
+
+    /// Opaque C ABI parameter buffers populated by `llama_model_default_params`
+    /// and `llama_context_default_params`. Exact field overrides can be extended
+    /// to match the pinned `llama.h` header when building with `--features llama-ffi`.
+    #[repr(C)]
+    struct LlamaModelParams {
+        devices: *mut c_void,
+        tensor_buft_overrides: *const c_void,
+        n_gpu_layers: i32,
+        split_mode: i32,
+        main_gpu: i32,
+        tensor_split: *const c_float,
+        progress_callback: Option<extern "C" fn(c_float, *mut c_void) -> bool>,
+        progress_callback_user_data: *mut c_void,
+        kv_overrides: *const c_void,
+        vocab_only: bool,
+        use_mmap: bool,
+        use_mlock: bool,
+        check_tensors: bool,
+    }
+
+    #[repr(C)]
+    struct LlamaContextParams {
+        n_ctx: u32,
+        n_batch: u32,
+        n_ubatch: u32,
+        n_seq_max: u32,
+        n_threads: i32,
+        n_threads_batch: i32,
+        rope_scaling_type: i32,
+        pooling_type: i32,
+        attention_type: i32,
+        rope_freq_base: c_float,
+        rope_freq_scale: c_float,
+        yarn_ext_factor: c_float,
+        yarn_attn_factor: c_float,
+        yarn_beta_fast: c_float,
+        yarn_beta_slow: c_float,
+        yarn_orig_ctx: u32,
+        defrag_thold: c_float,
+        cb_eval: *const c_void,
+        cb_eval_user_data: *mut c_void,
+        type_k: i32,
+        type_v: i32,
+        abort_callback: *const c_void,
+        abort_callback_data: *mut c_void,
+        embeddings: bool,
+        offload_kqv: bool,
+        flash_attn: bool,
+        no_perf: bool,
+    }
+
+    extern "C" {
+        fn llama_backend_init();
+        fn llama_model_default_params() -> LlamaModelParams;
+        fn llama_model_load_from_file(
+            path_model: *const c_char,
+            params: LlamaModelParams,
+        ) -> *mut LlamaModel;
+        fn llama_model_free(model: *mut LlamaModel);
+        fn llama_model_get_vocab(model: *const LlamaModel) -> *const LlamaVocab;
+
+        fn llama_context_default_params() -> LlamaContextParams;
+        fn llama_init_from_model(
+            model: *mut LlamaModel,
+            params: LlamaContextParams,
+        ) -> *mut LlamaContext;
+        fn llama_free(ctx: *mut LlamaContext);
+        fn llama_get_memory(ctx: *const LlamaContext) -> *mut LlamaMemory;
+        fn llama_memory_clear(mem: *mut LlamaMemory, data: bool);
+
+        fn llama_vocab_n_tokens(vocab: *const LlamaVocab) -> i32;
+        fn llama_vocab_eos(vocab: *const LlamaVocab) -> LlamaToken;
+        fn llama_tokenize(
+            vocab: *const LlamaVocab,
+            text: *const c_char,
+            text_len: i32,
+            tokens: *mut LlamaToken,
+            n_tokens_max: i32,
+            add_special: bool,
+            parse_special: bool,
+        ) -> i32;
+        fn llama_token_to_piece(
+            vocab: *const LlamaVocab,
+            token: LlamaToken,
+            buf: *mut c_char,
+            length: i32,
+            lstrip: i32,
+            special: bool,
+        ) -> i32;
+
+        fn llama_batch_get_one(tokens: *mut LlamaToken, n_tokens: i32) -> LlamaBatch;
+        fn llama_decode(ctx: *mut LlamaContext, batch: LlamaBatch) -> c_int;
+        fn llama_get_logits_ith(ctx: *mut LlamaContext, i: i32) -> *const c_float;
+    }
+
+    /// Load options for `LlamaCppBackend`, including optional companion
+    /// speculative draft model (`--draft-model`) and multimodal projector
+    /// (`--mmproj`) GGUF paths.
+    #[derive(Debug, Clone)]
+    pub struct LlamaLoadOptions {
+        pub model_path: std::path::PathBuf,
+        pub draft_model_path: Option<std::path::PathBuf>,
+        pub mmproj_path: Option<std::path::PathBuf>,
+        pub n_ctx: u32,
+        pub n_gpu_layers: i32,
+    }
+
+    /// In-process `llama.cpp` C API (`llama.h`) backend implementing `LlamaBackend`.
+    pub struct LlamaCppBackend {
+        model: *mut LlamaModel,
+        draft_model: *mut LlamaModel,
+        ctx: *mut LlamaContext,
+        vocab: *const LlamaVocab,
+        mmproj_path: Option<std::path::PathBuf>,
+        kv_pos: usize,
+        last_batch_len: i32,
+    }
+
+    // SAFETY: `LlamaCppBackend` owns its `llama_model` and `llama_context`
+    // exclusively and is accessed via `&mut self` for all mutations.
+    unsafe impl Send for LlamaCppBackend {}
+
+    impl LlamaCppBackend {
+        pub fn load(model_path: impl AsRef<Path>, n_ctx: u32, n_gpu_layers: i32) -> Result<Self> {
+            Self::load_with_options(LlamaLoadOptions {
+                model_path: model_path.as_ref().to_path_buf(),
+                draft_model_path: None,
+                mmproj_path: None,
+                n_ctx,
+                n_gpu_layers,
+            })
+        }
+
+        pub fn load_with_options(opts: LlamaLoadOptions) -> Result<Self> {
+            let path_str = opts
+                .model_path
+                .to_str()
+                .ok_or_else(|| MindfallError::Runtime("model path must be valid UTF-8".into()))?;
+            let c_path = CString::new(path_str)
+                .map_err(|_| MindfallError::Runtime("model path contains NUL byte".into()))?;
+
+            if let Some(ref mm) = opts.mmproj_path {
+                if !mm.exists() {
+                    return Err(MindfallError::Runtime(format!(
+                        "mmproj path does not exist: '{}'",
+                        mm.display()
+                    )));
+                }
+            }
+
+            unsafe {
+                llama_backend_init();
+                let mut mparams = llama_model_default_params();
+                mparams.n_gpu_layers = opts.n_gpu_layers;
+                let model = llama_model_load_from_file(c_path.as_ptr(), mparams);
+                if model.is_null() {
+                    return Err(MindfallError::Runtime(format!(
+                        "llama_model_load_from_file failed for '{path_str}'"
+                    )));
+                }
+
+                let draft_model = if let Some(ref dp) = opts.draft_model_path {
+                    let dp_str = dp.to_str().ok_or_else(|| {
+                        llama_model_free(model);
+                        MindfallError::Runtime("draft model path must be valid UTF-8".into())
+                    })?;
+                    let c_dp = CString::new(dp_str).map_err(|_| {
+                        llama_model_free(model);
+                        MindfallError::Runtime("draft model path contains NUL byte".into())
+                    })?;
+                    let mut dparams = llama_model_default_params();
+                    dparams.n_gpu_layers = opts.n_gpu_layers;
+                    let dm = llama_model_load_from_file(c_dp.as_ptr(), dparams);
+                    if dm.is_null() {
+                        llama_model_free(model);
+                        return Err(MindfallError::Runtime(format!(
+                            "llama_model_load_from_file failed for draft model '{dp_str}'"
+                        )));
+                    }
+                    dm
+                } else {
+                    ptr::null_mut()
+                };
+
+                let mut cparams = llama_context_default_params();
+                cparams.n_ctx = opts.n_ctx;
+                let ctx = llama_init_from_model(model, cparams);
+                if ctx.is_null() {
+                    if !draft_model.is_null() {
+                        llama_model_free(draft_model);
+                    }
+                    llama_model_free(model);
+                    return Err(MindfallError::Runtime(
+                        "llama_init_from_model returned null".into(),
+                    ));
+                }
+                let vocab = llama_model_get_vocab(model);
+                Ok(Self {
+                    model,
+                    draft_model,
+                    ctx,
+                    vocab,
+                    mmproj_path: opts.mmproj_path,
+                    kv_pos: 0,
+                    last_batch_len: 0,
+                })
+            }
+        }
+
+        pub fn has_draft_model(&self) -> bool {
+            !self.draft_model.is_null()
+        }
+
+        pub fn mmproj_path(&self) -> Option<&Path> {
+            self.mmproj_path.as_deref()
+        }
+    }
+
+    impl Drop for LlamaCppBackend {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.ctx.is_null() {
+                    llama_free(self.ctx);
+                    self.ctx = ptr::null_mut();
+                }
+                if !self.draft_model.is_null() {
+                    llama_model_free(self.draft_model);
+                    self.draft_model = ptr::null_mut();
+                }
+                if !self.model.is_null() {
+                    llama_model_free(self.model);
+                    self.model = ptr::null_mut();
+                }
+            }
+        }
+    }
+
+    impl LlamaBackend for LlamaCppBackend {
+        fn tokenize(&self, text: &str, add_special: bool) -> Result<Vec<LlamaToken>> {
+            let bytes = text.as_bytes();
+            let text_len = i32::try_from(bytes.len())
+                .map_err(|_| MindfallError::Runtime("text exceeds i32 length".into()))?;
+            let mut cap = bytes.len().saturating_add(16).max(32);
+            loop {
+                let mut buf = vec![0 as LlamaToken; cap];
+                let n = unsafe {
+                    llama_tokenize(
+                        self.vocab,
+                        bytes.as_ptr().cast::<c_char>(),
+                        text_len,
+                        buf.as_mut_ptr(),
+                        cap as i32,
+                        add_special,
+                        true,
+                    )
+                };
+                if n >= 0 {
+                    buf.truncate(n as usize);
+                    return Ok(buf);
+                }
+                cap = (-n) as usize + 8;
+            }
+        }
+
+        fn detokenize(&self, token: LlamaToken) -> Result<String> {
+            let mut buf = vec![0u8; 128];
+            let n = unsafe {
+                llama_token_to_piece(
+                    self.vocab,
+                    token,
+                    buf.as_mut_ptr().cast::<c_char>(),
+                    buf.len() as i32,
+                    0,
+                    true,
+                )
+            };
+            if n < 0 {
+                let need = (-n) as usize;
+                buf.resize(need, 0);
+                let n2 = unsafe {
+                    llama_token_to_piece(
+                        self.vocab,
+                        token,
+                        buf.as_mut_ptr().cast::<c_char>(),
+                        buf.len() as i32,
+                        0,
+                        true,
+                    )
+                };
+                if n2 < 0 {
+                    return Err(MindfallError::Runtime(format!(
+                        "llama_token_to_piece failed for token {token}"
+                    )));
+                }
+                buf.truncate(n2 as usize);
+            } else {
+                buf.truncate(n as usize);
+            }
+            Ok(String::from_utf8_lossy(&buf).into_owned())
+        }
+
+        fn ingest_tokens(&mut self, tokens: &[LlamaToken]) -> Result<()> {
+            if tokens.is_empty() {
+                return Ok(());
+            }
+            let mut owned = tokens.to_vec();
+            let n = i32::try_from(owned.len())
+                .map_err(|_| MindfallError::Runtime("batch exceeds i32 length".into()))?;
+            let rc = unsafe {
+                let batch = llama_batch_get_one(owned.as_mut_ptr(), n);
+                llama_decode(self.ctx, batch)
+            };
+            if rc != 0 {
+                return Err(MindfallError::Runtime(format!(
+                    "llama_decode failed during KV injection with rc={rc}"
+                )));
+            }
+            self.kv_pos += owned.len();
+            self.last_batch_len = n;
+            Ok(())
+        }
+
+        fn sample_next_token(&mut self) -> Result<Option<LlamaToken>> {
+            if self.last_batch_len <= 0 {
+                return Err(MindfallError::Runtime(
+                    "sample_next_token called before ingest_tokens".into(),
+                ));
+            }
+            let next_tok = unsafe {
+                let n_vocab = llama_vocab_n_tokens(self.vocab) as usize;
+                let logits_ptr = llama_get_logits_ith(self.ctx, self.last_batch_len - 1);
+                if logits_ptr.is_null() || n_vocab == 0 {
+                    return Err(MindfallError::Runtime("null logits from llama.cpp".into()));
+                }
+                let logits = std::slice::from_raw_parts(logits_ptr, n_vocab);
+                let mut best_id = 0usize;
+                let mut best_val = f32::NEG_INFINITY;
+                for (id, &val) in logits.iter().enumerate() {
+                    if val > best_val {
+                        best_val = val;
+                        best_id = id;
+                    }
+                }
+                let tok = best_id as LlamaToken;
+                if tok == llama_vocab_eos(self.vocab) {
+                    return Ok(None);
+                }
+                tok
+            };
+
+            // Feed the sampled token back into the active KV cache for next step.
+            self.ingest_tokens(&[next_tok])?;
+            Ok(Some(next_tok))
+        }
+
+        fn kv_position(&self) -> usize {
+            self.kv_pos
+        }
+
+        fn reset_kv(&mut self) -> Result<()> {
+            unsafe {
+                let mem = llama_get_memory(self.ctx);
+                if !mem.is_null() {
+                    llama_memory_clear(mem, true);
+                }
+            }
+            self.kv_pos = 0;
+            self.last_batch_len = 0;
+            Ok(())
+        }
+    }
+}

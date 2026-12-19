@@ -1,0 +1,267 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use mindfall::error::MindfallError;
+use mindfall::protocol::{
+    extract_next_control_span, has_partial_control_tag, parse_control_span, MemoryControlOp,
+    ProtocolContext, ProtocolExecutor, ProtocolOutcome, QueryMode,
+};
+use mindfall::runtime::HashEmbeddingProvider;
+use mindfall::store::MindfallStore;
+use tempfile::tempdir;
+
+#[test]
+fn protocol_parse_all_valid_control_spans() {
+    let q = parse_control_span(
+        r#"<mem_query mode="hybrid" repo="mongreldb" prefix="crates/core/" limit="7">Database::apply_staged_txn_writes</mem_query>"#,
+    )
+    .unwrap();
+    match q {
+        MemoryControlOp::Query(op) => {
+            assert_eq!(op.mode, QueryMode::Hybrid);
+            assert_eq!(op.repo.as_deref(), Some("mongreldb"));
+            assert_eq!(op.prefix.as_deref(), Some("crates/core/"));
+            assert_eq!(op.limit, Some(7));
+            assert_eq!(op.as_of, None);
+            assert_eq!(op.query, "Database::apply_staged_txn_writes");
+        }
+        other => panic!("unexpected op: {other:?}"),
+    }
+
+    let as_of = parse_control_span(
+        r#"<mem_query mode="as_of" as_of="1500">timeout &amp; retry</mem_query>"#,
+    )
+    .unwrap();
+    match as_of {
+        MemoryControlOp::Query(op) => {
+            assert_eq!(op.mode, QueryMode::AsOf);
+            assert_eq!(op.as_of, Some(1500));
+            assert_eq!(op.query, "timeout & retry");
+        }
+        other => panic!("unexpected op: {other:?}"),
+    }
+
+    let w = parse_control_span(
+        r#"<mem_write kind="adr" symbol="docs/adr/0004.md">Raft commit log owns order.</mem_write>"#,
+    )
+    .unwrap();
+    match w {
+        MemoryControlOp::Write(op) => {
+            assert_eq!(op.kind, "adr");
+            assert_eq!(op.symbol, "docs/adr/0004.md");
+            assert_eq!(op.content, "Raft commit log owns order.");
+        }
+        other => panic!("unexpected op: {other:?}"),
+    }
+
+    let s = parse_control_span(
+        r#"<mem_supersede id="42" symbol="src/cfg.rs::TIMEOUT">timeout is now 60s</mem_supersede>"#,
+    )
+    .unwrap();
+    match s {
+        MemoryControlOp::Supersede(op) => {
+            assert_eq!(op.target_id, 42);
+            assert_eq!(op.symbol.as_deref(), Some("src/cfg.rs::TIMEOUT"));
+            assert_eq!(op.content, "timeout is now 60s");
+        }
+        other => panic!("unexpected op: {other:?}"),
+    }
+
+    assert_eq!(
+        parse_control_span("<mem_noop/>").unwrap(),
+        MemoryControlOp::Noop
+    );
+    assert_eq!(
+        parse_control_span("<mem_noop />").unwrap(),
+        MemoryControlOp::Noop
+    );
+}
+
+#[test]
+fn protocol_rejects_malformed_spans_fail_closed() {
+    let bad_cases = [
+        "",
+        "plain text",
+        "<unknown_tag>x</unknown_tag>",
+        r#"<mem_query mode="bogus">hi</mem_query>"#,
+        r#"<mem_query mode="as_of">missing timestamp</mem_query>"#,
+        r#"<mem_query unknown="1">hi</mem_query>"#,
+        r#"<mem_query mode="hybrid" mode="exact">dup attr</mem_query>"#,
+        r#"<mem_query mode=hybrid>unquoted</mem_query>"#,
+        r#"<mem_query mode="hybrid">   </mem_query>"#,
+        r#"<mem_write symbol="a.rs">missing kind</mem_write>"#,
+        r#"<mem_supersede id="abc">bad id</mem_supersede>"#,
+        r#"<mem_noop attr="1"/>"#,
+        r#"<mem_noop></mem_noop>"#,
+        r#"<mem_query mode="hybrid">unclosed"#,
+    ];
+
+    for case in bad_cases {
+        let err = parse_control_span(case).expect_err(&format!("should reject: {case}"));
+        assert!(
+            matches!(err, MindfallError::Protocol(_)),
+            "expected Protocol error for {case}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn protocol_streaming_extraction_and_partial_tag_detection() {
+    assert!(has_partial_control_tag("thinking <mem_q"));
+    assert!(has_partial_control_tag(
+        "thinking <mem_query mode=\"hybrid\">abc"
+    ));
+    assert!(!has_partial_control_tag("normal text without tags"));
+
+    // Incomplete tag returns Ok(None).
+    assert_eq!(
+        extract_next_control_span("prefix <mem_query mode=\"exact\">foo").unwrap(),
+        None
+    );
+
+    // Complete tag mid-stream extracts exact byte boundaries.
+    let stream = "Let me check <mem_query mode=\"exact\">apply_staged_txn_writes</mem_query> now.";
+    let m = extract_next_control_span(stream).unwrap().unwrap();
+    assert_eq!(&stream[..m.start], "Let me check ");
+    assert_eq!(&stream[m.end..], " now.");
+    assert!(matches!(m.op, MemoryControlOp::Query(_)));
+}
+
+#[test]
+fn protocol_executes_write_query_supersede_as_of_and_enforces_tenant_isolation() {
+    let dir = tempdir().unwrap();
+    let store = MindfallStore::create(dir.path(), 32).unwrap();
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+
+    let mut repo_map = BTreeMap::new();
+    repo_map.insert("mongreldb".into(), 10);
+
+    let mut exec = ProtocolExecutor::new(
+        &store,
+        Some(embedder.clone()),
+        ProtocolContext {
+            tenant_id: 1,
+            default_repo_id: 10,
+            now_ns: 1_000,
+            repo_map: repo_map.clone(),
+            ..Default::default()
+        },
+    );
+
+    // 1. Write v1 at t=1000.
+    let w1 = exec
+        .execute_span(
+            r#"<mem_write kind="symbol" symbol="src/cfg.rs::TIMEOUT" repo="mongreldb">default timeout is 30s</mem_write>"#,
+        )
+        .unwrap();
+    let id1 = match &w1 {
+        ProtocolOutcome::Write { id, kind, symbol } => {
+            assert_eq!(kind, "symbol");
+            assert_eq!(symbol, "src/cfg.rs::TIMEOUT");
+            *id
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    };
+    assert!(w1.to_xml().contains(&format!("id=\"{id1}\"")));
+
+    // 2. Hybrid query finds v1 and formats deterministic citation-tagged <mem_result>.
+    let q_hybrid = exec
+        .execute_span(
+            r#"<mem_query mode="hybrid" repo="mongreldb" prefix="src/cfg.rs">default timeout</mem_query>"#,
+        )
+        .unwrap();
+    let xml = q_hybrid.to_xml();
+    assert!(xml.starts_with("<mem_result op=\"query\" mode=\"hybrid\" count=\"1\">"));
+    assert!(xml.contains(&format!("[mem:{id1} kind=\"symbol\"")));
+    assert!(xml.contains("default timeout is 30s"));
+    assert!(xml.contains(&format!("[/mem:{id1}]")));
+    assert!(xml.ends_with("</mem_result>"));
+
+    // Verify stats were touched without re-embedding memories.
+    let (count, _, _, _) = store.read_stats(id1).unwrap().unwrap();
+    assert_eq!(count, 1);
+
+    // 3. Exact query matches exact substring.
+    let q_exact = exec
+        .execute_span(r#"<mem_query mode="exact" repo="mongreldb">timeout is 30s</mem_query>"#)
+        .unwrap();
+    match q_exact {
+        ProtocolOutcome::Query { mode, hits } => {
+            assert_eq!(mode, QueryMode::Exact);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, id1);
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+
+    // 4. Cross-tenant supersede MUST fail closed with Authorization error.
+    let other_tenant_exec = ProtocolExecutor::new(
+        &store,
+        Some(embedder.clone()),
+        ProtocolContext {
+            tenant_id: 999,
+            default_repo_id: 10,
+            now_ns: 2_000,
+            repo_map,
+            ..Default::default()
+        },
+    );
+    let err = other_tenant_exec
+        .execute_span(&format!(
+            r#"<mem_supersede id="{id1}">hijacked</mem_supersede>"#
+        ))
+        .unwrap_err();
+    assert!(matches!(err, MindfallError::Authorization(_)));
+
+    // 5. Same-tenant supersede at t=2000 succeeds atomically.
+    exec.context_mut().now_ns = 2_000;
+    let sup = exec
+        .execute_span(&format!(
+            r#"<mem_supersede id="{id1}">default timeout is 60s</mem_supersede>"#
+        ))
+        .unwrap();
+    let id2 = match &sup {
+        ProtocolOutcome::Supersede { old_id, new_id } => {
+            assert_eq!(*old_id, id1);
+            assert_ne!(*new_id, id1);
+            *new_id
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    };
+    assert_eq!(
+        sup.to_xml(),
+        format!("<mem_result op=\"supersede\" status=\"ok\" old_id=\"{id1}\" new_id=\"{id2}\"/>")
+    );
+
+    // 6. Active hybrid query returns ONLY id2; as_of=1500 returns ONLY id1.
+    let q_active = exec
+        .execute_span(r#"<mem_query mode="hybrid" repo="mongreldb">default timeout</mem_query>"#)
+        .unwrap();
+    match q_active {
+        ProtocolOutcome::Query { hits, .. } => {
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, id2);
+            assert_eq!(hits[0].content, "default timeout is 60s");
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+
+    let q_as_of = exec
+        .execute_span(
+            r#"<mem_query mode="as_of" repo="mongreldb" as_of="1500">default timeout</mem_query>"#,
+        )
+        .unwrap();
+    match q_as_of {
+        ProtocolOutcome::Query { mode, hits } => {
+            assert_eq!(mode, QueryMode::AsOf);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, id1);
+            assert_eq!(hits[0].content, "default timeout is 30s");
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+
+    // 7. Noop returns deterministic noop result.
+    let noop = exec.execute_span("<mem_noop/>").unwrap();
+    assert_eq!(noop.to_xml(), "<mem_result op=\"noop\" status=\"ok\"/>");
+}
