@@ -2,6 +2,7 @@ pub mod embedder;
 pub mod error;
 pub mod ingest;
 pub mod protocol;
+pub mod reranker;
 pub mod retrieval;
 pub mod runtime;
 pub mod schema;
@@ -14,6 +15,7 @@ pub use ingest::{ingest_repo, sync_repo, IngestReport};
 pub use protocol::{
     MemoryControlOp, ProtocolContext, ProtocolExecutor, ProtocolOutcome, QueryMode,
 };
+pub use reranker::{CandleCrossEncoderReranker, LexicalSymbolReranker, RerankCandidate, Reranker};
 pub use retrieval::{
     compare_quantizers, evaluate_utility_replay, expand_bounded_ppr, expand_one_hop, EdgeInput,
     GraphAuthFilter, GraphHit, PprParams, RaBitQIndex, ReplayEvent, UtilityPolicy,

@@ -370,7 +370,112 @@ def detect_abstention(text: str) -> bool:
     return bool(ABSTENTION_RE.search(cleaned))
 
 
-def format_mem_result(items: Sequence[Dict[str, Any]]) -> str:
+def format_match_centered_excerpt(
+    content: str,
+    query: str,
+    symbols: Sequence[str] = (),
+    max_tokens: int = 120,
+) -> str:
+    """Deterministic match-centered excerpt matching Rust `format_match_centered_excerpt`.
+
+    Preserves any leading `file:` header, complete UTF-8/identifier boundaries,
+    centers on the highest-density query/symbol line (centering oversized lines
+    around the matched token), and falls back to a deterministic leading excerpt
+    when no term matches.
+    """
+    if max_tokens <= 0 or not content:
+        return ""
+    lines = content.splitlines()
+    if not lines:
+        return ""
+    header_line = lines[0] if lines[0].startswith("file:") else None
+    body_lines = lines[1:] if header_line is not None else lines
+    header_toks = len(header_line.split()) if header_line else 0
+    body_budget = max(1, max_tokens - header_toks)
+    line_counts = [max(1, len(l.split())) for l in body_lines]
+    if sum(line_counts) <= body_budget:
+        return content
+
+    tok_re = re.compile(r"[A-Za-z0-9_.:/-]+")
+    needles = {t.lower() for t in tok_re.findall(query or "") if len(t) >= 2}
+    for s in symbols:
+        if s:
+            needles.add(str(s).lower())
+
+    best_idx: Optional[int] = None
+    best_hits = 0
+    for idx, line in enumerate(body_lines):
+        ltoks = {t.lower() for t in tok_re.findall(line)}
+        hits = sum(1 for n in needles if n in ltoks)
+        if hits > best_hits:
+            best_hits = hits
+            best_idx = idx
+
+    out_lines: List[str] = [header_line] if header_line is not None else []
+    if best_idx is not None:
+        lo = hi = best_idx
+        used = line_counts[best_idx]
+        while used < body_budget:
+            can_l = lo > 0 and used + line_counts[lo - 1] <= body_budget
+            can_r = hi + 1 < len(body_lines) and used + line_counts[hi + 1] <= body_budget
+            if not can_l and not can_r:
+                break
+            if can_l:
+                lo -= 1
+                used += line_counts[lo]
+            if can_r and used + line_counts[hi + 1] <= body_budget:
+                hi += 1
+                used += line_counts[hi]
+        start_l, end_l = lo, hi
+    else:
+        hi = 0
+        used = 0
+        for idx, cnt in enumerate(line_counts):
+            if idx > 0 and used + cnt > body_budget:
+                break
+            used += cnt
+            hi = idx
+        start_l, end_l = 0, hi
+
+    if start_l > 0:
+        out_lines.append("...")
+    remaining = body_budget
+    for line in body_lines[start_l : end_l + 1]:
+        words = line.split()
+        if len(words) <= remaining:
+            out_lines.append(line)
+            remaining = max(0, remaining - max(1, len(words)))
+        else:
+            take = min(len(words), max(1, remaining))
+            match_w = next(
+                (
+                    i
+                    for i, w in enumerate(words)
+                    if any(n in {t.lower() for t in tok_re.findall(w)} for n in needles)
+                ),
+                None,
+            )
+            if match_w is not None:
+                sw = min(max(0, match_w - take // 2), max(0, len(words) - take))
+            else:
+                sw = 0
+            ew = min(len(words), sw + take)
+            pfx = "... " if sw > 0 else ""
+            sfx = " ..." if ew < len(words) else ""
+            out_lines.append(f"{pfx}{' '.join(words[sw:ew])}{sfx}")
+            break
+    if end_l + 1 < len(body_lines):
+        out_lines.append("...")
+    return "\n".join(out_lines)
+
+
+def format_mem_result(
+    items: Sequence[Dict[str, Any]],
+    *,
+    query: str = "",
+    symbols: Sequence[str] = (),
+    compact_tokens: int = 0,
+) -> str:
     """Format retrieved memory items into a deterministic <mem_result> block."""
     if not items:
         return "<mem_result>\n(no matching memories)\n</mem_result>"
@@ -381,6 +486,10 @@ def format_mem_result(items: Sequence[Dict[str, Any]]) -> str:
         kind = item.get("memory_kind", "")
         state = item.get("state", "active")
         content = str(item.get("content", "")).strip()
+        if compact_tokens > 0:
+            content = format_match_centered_excerpt(
+                content, query=query, symbols=symbols, max_tokens=compact_tokens
+            )
         header = f'[mem:{mid}] kind="{kind}" state="{state}"'
         if symbol:
             header += f' symbol="{symbol}"'

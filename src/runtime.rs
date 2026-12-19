@@ -3,21 +3,27 @@ use std::io::{Read as _, Write as _};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use mongreldb_core::query::VectorMetric;
 use mongreldb_core::{
     EmbeddingError, EmbeddingNormalization, EmbeddingProvider, EmbeddingRequest, EmbeddingResponse,
+    ExecutionControl,
 };
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::error::{MindfallError, Result};
 use crate::protocol::{
     extract_next_control_span, format_error_result, has_partial_control_tag, MemoryControlOp,
-    ProtocolContext, ProtocolExecutor, ProtocolOutcome,
+    ProtocolContext, ProtocolExecutor, ProtocolOutcome, QueryMode,
 };
-use crate::store::MindfallStore;
-use crate::tokenizer::tokenize_code;
+use crate::reranker::Reranker;
+use crate::store::{MindfallSearch, MindfallStore};
+use crate::tokenizer::{encode_boosted_sparse_terms, tokenize_code};
 
 /// Token identifier compatible with `llama.cpp`'s `llama_token` (`int32_t`).
 pub type LlamaToken = i32;
@@ -966,6 +972,19 @@ pub struct RuntimeConfig {
     /// `<mem_result op="error" .../>` and injected into the KV cache so the LLM
     /// can recover; when `false`, errors abort the turn.
     pub inject_errors_into_kv: bool,
+    /// When `true` (opt-in, e.g. when a Stage-2 reranker is configured), launch a
+    /// background read-only MongrelDB hybrid lookup on the user prompt while LLM
+    /// prefill/first decode runs, fusing those `RowId`s into the Stage-2 reranker
+    /// when `<mem_query>` lands. Disabled by default so ordinary queries skip
+    /// unused speculation.
+    pub speculative_prefetch: bool,
+    /// When `true`, expand `#chunkK` hits with adjacent `#chunk(K-1)`/`#chunk(K+1)` siblings
+    /// as separate source-attributed neighbor spans.
+    pub expand_parent_window: bool,
+    /// Evidence body formatting mode (`Full` by default; `MatchCentered` for compact-evidence experiments).
+    pub evidence_format: crate::protocol::EvidenceFormat,
+    /// When `true`, deduplicate exact `<mem_write>` repeats and emit collision hints.
+    pub dedup_on_write: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -982,6 +1001,10 @@ impl Default for RuntimeConfig {
             default_query_limit: 5,
             candidate_k: 64,
             inject_errors_into_kv: true,
+            speculative_prefetch: false,
+            expand_parent_window: false,
+            evidence_format: crate::protocol::EvidenceFormat::Full,
+            dedup_on_write: true,
         }
     }
 }
@@ -1016,6 +1039,7 @@ pub struct MindfallRuntime<B: LlamaBackend> {
     store: Arc<MindfallStore>,
     backend: B,
     embedder: Option<Arc<dyn EmbeddingProvider>>,
+    reranker: Option<Arc<dyn Reranker>>,
     config: RuntimeConfig,
 }
 
@@ -1030,8 +1054,14 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             store,
             backend,
             embedder,
+            reranker: None,
             config,
         }
+    }
+
+    pub fn with_reranker(mut self, reranker: Option<Arc<dyn Reranker>>) -> Self {
+        self.reranker = reranker;
+        self
     }
 
     pub fn store(&self) -> &MindfallStore {
@@ -1081,6 +1111,85 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
     /// injecting deterministic `<mem_result>` tokens straight into the active
     /// `LlamaBackend` KV cache.
     pub fn run_turn(&mut self, prompt: &str) -> Result<RuntimeTurnOutput> {
+        // Launch speculative read-only prompt prefetch (IDs only) with cooperative cancellation
+        // on turn exit and non-blocking result consumption.
+        struct PrefetchCancelGuard(Option<Arc<AtomicBool>>);
+        impl Drop for PrefetchCancelGuard {
+            fn drop(&mut self) {
+                if let Some(flag) = self.0.as_ref() {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+        }
+        let prefetch_cancel = Arc::new(AtomicBool::new(false));
+        let _cancel_guard = PrefetchCancelGuard(Some(Arc::clone(&prefetch_cancel)));
+        let mut prefetch_rx: Option<mpsc::Receiver<Vec<mongreldb_core::RowId>>> =
+            if self.config.speculative_prefetch && !prompt.trim().is_empty() {
+                let (tx, rx) = mpsc::channel();
+                let store_bg = Arc::clone(&self.store);
+                let emb_bg = self.embedder.clone();
+                let cancel_bg = Arc::clone(&prefetch_cancel);
+                let tenant_id = self.config.tenant_id;
+                let repo_id = self.config.default_repo_id;
+                let candidate_k = self.config.candidate_k.max(32);
+                let prompt_bg = prompt.to_string();
+                if thread::Builder::new()
+                    .name("mindfall-prefetch".into())
+                    .spawn(move || {
+                        if cancel_bg.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let dense = emb_bg.as_ref().and_then(|p| {
+                            let ctrl = ExecutionControl::new(None);
+                            p.embed(EmbeddingRequest {
+                                texts: &[prompt_bg.as_str()],
+                                control: &ctrl,
+                                trace_id: "mindfall-speculative-prefetch",
+                            })
+                            .ok()
+                            .and_then(|r| r.vectors.into_iter().next())
+                        });
+                        if cancel_bg.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let sparse = encode_boosted_sparse_terms(&prompt_bg, 2.5);
+                        let req = MindfallSearch {
+                            tenant_id,
+                            repo_id: Some(repo_id),
+                            as_of_ts: None,
+                            symbol_prefix: None,
+                            use_fm_for_symbol_prefix: false,
+                            content_contains: None,
+                            dense_query: dense.clone(),
+                            sparse_query: Some(sparse),
+                            minhash_members: None,
+                            rerank_exact_vector: dense.is_some(),
+                            rerank_metric: VectorMetric::Cosine,
+                            rerank_weight: 1.0,
+                            fusion_constant: 60,
+                            limit: 15,
+                            candidate_k,
+                        };
+                        let Ok(hits) = store_bg.search(&req) else {
+                            return;
+                        };
+                        if cancel_bg.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let row_ids: Vec<mongreldb_core::RowId> =
+                            hits.iter().map(|h| h.row_id).collect();
+                        let _ = tx.send(row_ids);
+                    })
+                    .is_ok()
+                {
+                    Some(rx)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
         let prompt_tokens = self.backend.tokenize(prompt, true)?;
         let mut kv_tokens_ingested = prompt_tokens.len();
         self.backend.ingest_tokens(&prompt_tokens)?;
@@ -1114,6 +1223,8 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     let trailing = pending[span.end..].to_string();
                     pending = trailing;
 
+                    let remaining_memory_ops =
+                        self.config.max_memory_ops.saturating_sub(events.len() + 1);
                     let op_ts = self.next_op_ts();
                     let executor = ProtocolExecutor::new(
                         &self.store,
@@ -1127,10 +1238,32 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             default_limit: self.config.default_query_limit,
                             candidate_k: self.config.candidate_k,
                             touch_stats_on_query: true,
+                            expand_parent_window: self.config.expand_parent_window,
+                            evidence_format: self.config.evidence_format,
+                            dedup_on_write: self.config.dedup_on_write,
+                            remaining_memory_ops,
                         },
-                    );
+                    )
+                    .with_reranker(self.reranker.clone());
 
-                    let (outcome, injected_xml) = match executor.execute(&span.op) {
+                    let exec_res = match &span.op {
+                        MemoryControlOp::Query(q) if q.mode != QueryMode::Exact => {
+                            let prefetched_rids = match prefetch_rx.take() {
+                                Some(rx) => match rx.recv_timeout(Duration::from_millis(50)) {
+                                    Ok(rids) => rids,
+                                    Err(_) => {
+                                        prefetch_cancel.store(true, Ordering::Release);
+                                        Vec::new()
+                                    }
+                                },
+                                None => Vec::new(),
+                            };
+                            executor.execute_query_with_prefetched_row_ids(q, &prefetched_rids)
+                        }
+                        _ => executor.execute(&span.op),
+                    };
+
+                    let (outcome, injected_xml) = match exec_res {
                         Ok(out) => {
                             let xml = out.to_xml();
                             (Some(out), xml)

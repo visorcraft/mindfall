@@ -336,13 +336,50 @@ def verify_mem_result_masking(
                 )
 
 
+def _compute_symbol_token_weights(
+    text: str,
+    labels: Sequence[int],
+    offsets: Sequence[Tuple[int, int]],
+    copied_symbols: Sequence[str],
+    symbol_loss_weight: float,
+    ignore_index: int = -100,
+) -> List[float]:
+    """Up-weight supervised answer tokens overlapping exact copied symbols (never unmasking -100)."""
+    weights = [1.0] * len(labels)
+    if symbol_loss_weight <= 1.0 or not copied_symbols:
+        return weights
+    sym_char_spans: List[Tuple[int, int]] = []
+    for sym in copied_symbols:
+        if not sym or len(sym) < 2:
+            continue
+        start = 0
+        while True:
+            pos = text.find(sym, start)
+            if pos < 0:
+                break
+            sym_char_spans.append((pos, pos + len(sym)))
+            start = pos + len(sym)
+    if not sym_char_spans:
+        return weights
+    for idx, (t_start, t_end) in enumerate(offsets):
+        if labels[idx] == ignore_index:
+            continue
+        for s_start, s_end in sym_char_spans:
+            if t_start < s_end and t_end > s_start:
+                weights[idx] = float(symbol_loss_weight)
+                break
+    return weights
+
+
 def tokenize_and_mask_example(
     text: str,
     prompt_end_char: int,
     tokenizer: Any,
     max_seq_len: int,
     ignore_index: int = -100,
-) -> Tuple[Dict[str, List[int]], MaskingStats]:
+    copied_symbols: Sequence[str] = (),
+    symbol_loss_weight: float = 1.0,
+) -> Tuple[Dict[str, Any], MaskingStats]:
     """Tokenize a rendered example and mask prompt + all <mem_result>...</mem_result> tokens."""
     mem_spans = find_mem_result_char_spans(text)
 
@@ -374,12 +411,21 @@ def tokenize_and_mask_example(
         ignore_index=ignore_index,
     )
     verify_mem_result_masking(text, labels, offsets, ignore_index=ignore_index)
+    token_weights = _compute_symbol_token_weights(
+        text=text,
+        labels=labels,
+        offsets=offsets,
+        copied_symbols=copied_symbols,
+        symbol_loss_weight=symbol_loss_weight,
+        ignore_index=ignore_index,
+    )
 
     return (
         {
             "input_ids": input_ids,
             "attention_mask": attention_mask,
             "labels": labels,
+            "token_weights": token_weights,
         },
         stats,
     )
@@ -707,7 +753,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             raise ValueError(f"No training records found in {args.train_data}")
 
     # Pre-tokenize and verify <mem_result> masking on every example
-    tokenized: List[Dict[str, List[int]]] = []
+    sym_w = float(getattr(args, "symbol_loss_weight", 1.0))
+    tokenized: List[Dict[str, Any]] = []
     agg_stats = MaskingStats()
     for rec in raw_records:
         text, prompt_end = render_sft_example(
@@ -718,6 +765,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             prompt_end_char=prompt_end,
             tokenizer=tokenizer,
             max_seq_len=cfg.max_seq_len,
+            copied_symbols=rec.get("copied_symbols") or (),
+            symbol_loss_weight=sym_w,
         )
         if st.supervised_tokens == 0:
             continue
@@ -783,18 +832,20 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     t0 = time.time()
     model.train()
 
-    def collate(batch_items: List[Dict[str, List[int]]]) -> Dict[str, Any]:
+    def collate(batch_items: List[Dict[str, Any]]) -> Dict[str, Any]:
         max_len = max(len(x["input_ids"]) for x in batch_items)
-        b_ids, b_mask, b_lbl = [], [], []
+        b_ids, b_mask, b_lbl, b_w = [], [], [], []
         for x in batch_items:
             pad = max_len - len(x["input_ids"])
             b_ids.append(x["input_ids"] + [pad_id] * pad)
             b_mask.append(x["attention_mask"] + [0] * pad)
             b_lbl.append(x["labels"] + [-100] * pad)
+            b_w.append(list(x.get("token_weights") or [1.0] * len(x["input_ids"])) + [0.0] * pad)
         return {
             "input_ids": torch.tensor(b_ids, dtype=torch.long, device=device),
             "attention_mask": torch.tensor(b_mask, dtype=torch.long, device=device),
             "labels": torch.tensor(b_lbl, dtype=torch.long, device=device),
+            "token_weights": torch.tensor(b_w, dtype=torch.float32, device=device),
         }
 
     def save_step_ckpt(ckpt_dir: Path, step: int, epoch: int) -> None:
@@ -826,12 +877,39 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             if cfg.max_steps > 0 and global_step >= cfg.max_steps:
                 break
             batch = collate([tokenized[i] for i in order[start : start + cfg.batch_size]])
+            token_weights = batch.pop("token_weights")
             if cfg.bf16 and device == "cuda":
                 with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                    out = model(**batch)
+                    if sym_w > 1.0:
+                        logits = model(
+                            input_ids=batch["input_ids"],
+                            attention_mask=batch["attention_mask"],
+                        ).logits
+                    else:
+                        out = model(**batch)
             else:
-                out = model(**batch)
-            loss = out.loss
+                if sym_w > 1.0:
+                    logits = model(
+                        input_ids=batch["input_ids"],
+                        attention_mask=batch["attention_mask"],
+                    ).logits
+                else:
+                    out = model(**batch)
+            if sym_w > 1.0:
+                shift_logits = logits[:, :-1, :].float()
+                shift_labels = batch["labels"][:, 1:]
+                shift_w = token_weights[:, 1:]
+                valid = (shift_labels != -100).float()
+                per_tok = F.cross_entropy(
+                    shift_logits.reshape(-1, shift_logits.size(-1)),
+                    shift_labels.reshape(-1),
+                    ignore_index=-100,
+                    reduction="none",
+                ).view_as(shift_labels)
+                eff_w = shift_w * valid
+                loss = (per_tok * eff_w).sum() / eff_w.sum().clamp(min=1.0)
+            else:
+                loss = out.loss
             if loss is None or not torch.isfinite(loss):
                 raise RuntimeError(f"Non-finite SFT loss at step {global_step}: {loss}")
             (loss / cfg.grad_accum_steps).backward()
@@ -873,14 +951,29 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     sft_adapter_dir = output_dir / "adapter_sft"
     save_step_ckpt(sft_adapter_dir, global_step, cfg.epochs)
 
-    # Optional post-SFT DPO grounding alignment (zero extra reference-model VRAM via disable_adapter)
+    # Optional post-SFT RPO/DPO alignment (default: frozen post-SFT reference adapter + NLL anchor)
     dpo_metrics: Optional[Dict[str, Any]] = None
     if getattr(args, "dpo_data", None) and not args.synthetic_smoke:
         dpo_records = list(iter_jsonl(Path(args.dpo_data)))
         if dpo_records:
+            ref_mode = getattr(args, "dpo_ref_mode", "frozen_sft")
+            rpo_alpha = float(getattr(args, "rpo_alpha", 0.1))
+            use_frozen_sft_ref = False
+            if ref_mode == "frozen_sft" and hasattr(model, "load_adapter") and hasattr(model, "set_adapter"):
+                model.load_adapter(str(sft_adapter_dir), adapter_name="ref_sft", is_trainable=False)
+                for n, p in model.named_parameters():
+                    if ".ref_sft." in n:
+                        p.requires_grad = False
+                model.set_adapter("default")
+                use_frozen_sft_ref = True
+                print(
+                    f"[rpo] Loaded frozen post-SFT reference adapter 'ref_sft' from {sft_adapter_dir}",
+                    flush=True,
+                )
             print(
-                f"[dpo] Starting DPO alignment on {len(dpo_records)} pairs "
-                f"(beta={args.dpo_beta}, lr={args.dpo_lr}, max_steps={args.dpo_steps})",
+                f"[rpo] Starting RPO/DPO alignment on {len(dpo_records)} pairs "
+                f"(ref_mode={'frozen_sft' if use_frozen_sft_ref else 'disable_adapter'}, "
+                f"beta={args.dpo_beta}, rpo_alpha={rpo_alpha}, lr={args.dpo_lr}, max_steps={args.dpo_steps})",
                 flush=True,
             )
             dpo_opt = torch.optim.AdamW(
@@ -949,11 +1042,18 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                 pi_c = _seq_logp(model, c_text, c_pe)
                 pi_r = _seq_logp(model, r_text, r_pe)
                 with torch.no_grad():
-                    with model.disable_adapter():
+                    if use_frozen_sft_ref:
+                        model.set_adapter("ref_sft")
                         ref_c = _seq_logp(model, c_text, c_pe)
                         ref_r = _seq_logp(model, r_text, r_pe)
+                        model.set_adapter("default")
+                    else:
+                        with model.disable_adapter():
+                            ref_c = _seq_logp(model, c_text, c_pe)
+                            ref_r = _seq_logp(model, r_text, r_pe)
                 margin = (pi_c - ref_c) - (pi_r - ref_r)
-                dpo_loss = -F.logsigmoid(args.dpo_beta * margin)
+                # RPO loss: DPO preference loss + rpo_alpha * chosen NLL anchor
+                dpo_loss = -F.logsigmoid(args.dpo_beta * margin) + rpo_alpha * (-pi_c)
                 if not torch.isfinite(dpo_loss):
                     continue
                 (dpo_loss / dpo_ga).backward()
@@ -970,7 +1070,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                         print(
                             json.dumps(
                                 {
-                                    "event": "dpo_step",
+                                    "event": "rpo_step",
                                     "step": dpo_step,
                                     "loss": round(dpo_losses[-1], 6),
                                     "margin": round(dpo_margins[-1], 6),
@@ -978,13 +1078,20 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                             ),
                             flush=True,
                         )
+            if use_frozen_sft_ref and hasattr(model, "delete_adapter"):
+                model.set_adapter("default")
+                model.delete_adapter("ref_sft")
             dpo_metrics = {
+                "ref_mode": "frozen_sft" if use_frozen_sft_ref else "disable_adapter",
+                "rpo_alpha": rpo_alpha,
                 "steps": dpo_step,
                 "final_loss": dpo_losses[-1] if dpo_losses else None,
                 "mean_margin": round(sum(dpo_margins) / max(1, len(dpo_margins)), 6)
                 if dpo_margins
                 else None,
             }
+            rpo_adapter_dir = output_dir / "adapter_rpo"
+            save_step_ckpt(rpo_adapter_dir, global_step, cfg.epochs)
 
     adapter_dir = output_dir / "adapter_final"
     save_step_ckpt(adapter_dir, global_step, cfg.epochs)
@@ -1072,7 +1179,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--resume", type=str, default=None, help="'latest' or checkpoint path")
     p.add_argument("--merge-lora", action="store_true", help="Merge LoRA weights after training")
     p.add_argument("--gguf-quant", type=str, default="Q4_K_M")
-    p.add_argument("--dpo-data", type=str, default=None, help="Optional DPO preference JSONL for post-SFT alignment")
+    p.add_argument("--symbol-loss-weight", type=float, default=1.0, help="Exact-copy symbol token loss multiplier during SFT (e.g. 2.5 for v3)")
+    p.add_argument("--dpo-data", type=str, default=None, help="Optional RPO/DPO preference JSONL for post-SFT alignment")
+    p.add_argument("--dpo-ref-mode", choices=["frozen_sft", "disable_adapter"], default="frozen_sft", help="Reference policy for post-SFT RPO/DPO")
+    p.add_argument("--rpo-alpha", type=float, default=0.1, help="SFT NLL anchor weight added to DPO loss (RPO)")
     p.add_argument("--dpo-steps", type=int, default=120)
     p.add_argument("--dpo-beta", type=float, default=0.1)
     p.add_argument("--dpo-lr", type=float, default=5e-6)

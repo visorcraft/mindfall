@@ -102,6 +102,68 @@ impl MemoryRecord {
             superseded_by,
         })
     }
+
+    /// Construct a `MemoryRecord` from a projected cell slice (e.g. `SearchHit.cells`).
+    ///
+    /// Fails closed (returns `None`) if any authorization or temporal eligibility field
+    /// (`id`, `tenant_id`, `repo_id`, `state`, `valid_from_ts`, `valid_to_ts`) is missing
+    /// or masked so callers can never accept defaulted scope/validity values.
+    pub fn from_cells(cells: &[(u16, Value)]) -> Option<Self> {
+        let mut id = None;
+        let mut tenant_id = None;
+        let mut repo_id = None;
+        let mut state = None;
+        let mut memory_kind = String::new();
+        let mut origin_lineage_id = None;
+        let mut symbol_path = String::new();
+        let mut content = String::new();
+        let mut valid_from_ts = None;
+        let mut valid_to_ts = None;
+        let mut ingested_at = 0i64;
+        let mut superseded_by = None;
+
+        for (cid, val) in cells {
+            match (*cid, val) {
+                (mem_col::ID, Value::Int64(v)) => id = Some(*v),
+                (mem_col::TENANT_ID, Value::Int64(v)) => tenant_id = Some(*v),
+                (mem_col::REPO_ID, Value::Int64(v)) => repo_id = Some(*v),
+                (mem_col::STATE, Value::Bytes(b)) => {
+                    state = Some(String::from_utf8_lossy(b).into_owned());
+                }
+                (mem_col::MEMORY_KIND, Value::Bytes(b)) => {
+                    memory_kind = String::from_utf8_lossy(b).into_owned();
+                }
+                (mem_col::ORIGIN_LINEAGE_ID, Value::Int64(v)) => origin_lineage_id = Some(*v),
+                (mem_col::SYMBOL_PATH, Value::Bytes(b)) => {
+                    symbol_path = String::from_utf8_lossy(b).into_owned();
+                }
+                (mem_col::CONTENT, Value::Bytes(b)) => {
+                    content = String::from_utf8_lossy(b).into_owned();
+                }
+                (mem_col::VALID_FROM_TS, Value::Int64(v)) => valid_from_ts = Some(*v),
+                (mem_col::VALID_TO_TS, Value::Int64(v)) => valid_to_ts = Some(*v),
+                (mem_col::INGESTED_AT, Value::Int64(v)) => ingested_at = *v,
+                (mem_col::SUPERSEDED_BY, Value::Int64(v)) => superseded_by = Some(*v),
+                _ => {}
+            }
+        }
+
+        let id = id?;
+        Some(Self {
+            id,
+            tenant_id: tenant_id?,
+            repo_id: repo_id?,
+            state: state?,
+            memory_kind,
+            origin_lineage_id: origin_lineage_id.unwrap_or(id),
+            symbol_path,
+            content,
+            valid_from_ts: valid_from_ts?,
+            valid_to_ts: valid_to_ts?,
+            ingested_at,
+            superseded_by,
+        })
+    }
 }
 
 /// Input payload for inserting a memory into Mindfall.
@@ -180,6 +242,25 @@ pub struct MindfallStore {
     mutation_lock: Mutex<()>,
     next_id: AtomicI64,
     has_generated_embeddings: bool,
+}
+
+/// Outcome of an atomic write-time deduplication check + insert.
+#[derive(Debug, Clone)]
+pub enum DedupWriteOutcome {
+    /// Exact `(memory_kind, symbol_path, content)` already active; returns existing record.
+    Duplicate(MemoryRecord),
+    /// Inserted new record; `collision_id` is set when another active record shares
+    /// `(memory_kind, symbol_path)` with different content.
+    Inserted { id: i64, collision_id: Option<i64> },
+}
+
+/// Summary report returned by `MindfallStore::consolidate_episodes`.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct ConsolidationReport {
+    pub active_episodes_scanned: usize,
+    pub clusters_consolidated: usize,
+    pub episodes_superseded: usize,
+    pub canonical_ids: Vec<i64>,
 }
 
 impl MindfallStore {
@@ -387,8 +468,339 @@ impl MindfallStore {
         Ok(out)
     }
 
+    /// Fetch a batch of memory rows by storage `RowId` visible to the current principal.
+    ///
+    /// Uses `Database::get_for_current_principal` (`O(log N)` point lookup per row) so
+    /// fresh authorized reads take microseconds without scanning `mem_col::ID`, while
+    /// enforcing RLS, column grants, and masks on a fresh snapshot.
+    pub fn get_memories_by_row_ids(&self, row_ids: &[RowId]) -> Result<HashMap<i64, MemoryRecord>> {
+        if row_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut seen: HashSet<RowId> = HashSet::with_capacity(row_ids.len());
+        let mut out = HashMap::with_capacity(row_ids.len());
+        for &row_id in row_ids {
+            if !seen.insert(row_id) {
+                continue;
+            }
+            if let Some(row) = self.db.get_for_current_principal(MEMORIES_TABLE, row_id)? {
+                if let Some(rec) = MemoryRecord::from_row(&row) {
+                    out.insert(rec.id, rec);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn db(&self) -> &Database {
         &self.db
+    }
+
+    /// Exact scoped lookup of memories matching `(tenant_id, repo_id, symbol_path)`
+    /// respecting either active state (`as_of_ts == None`) or inclusive historical validity.
+    pub fn find_by_symbol_path(
+        &self,
+        tenant_id: i64,
+        repo_id: i64,
+        symbol_path: &str,
+        as_of_ts: Option<i64>,
+    ) -> Result<Vec<MemoryRecord>> {
+        let mut conditions = vec![
+            Condition::BitmapEq {
+                column_id: mem_col::TENANT_ID,
+                value: tenant_id.to_be_bytes().to_vec(),
+            },
+            Condition::BitmapEq {
+                column_id: mem_col::REPO_ID,
+                value: repo_id.to_be_bytes().to_vec(),
+            },
+        ];
+        match as_of_ts {
+            Some(ts) => {
+                conditions.push(Condition::Range {
+                    column_id: mem_col::VALID_FROM_TS,
+                    lo: i64::MIN,
+                    hi: ts,
+                });
+                conditions.push(Condition::Range {
+                    column_id: mem_col::VALID_TO_TS,
+                    lo: ts,
+                    hi: i64::MAX,
+                });
+            }
+            None => {
+                conditions.push(Condition::BitmapEq {
+                    column_id: mem_col::STATE,
+                    value: b"active".to_vec(),
+                });
+            }
+        }
+        if !symbol_path.is_empty() {
+            conditions.push(Condition::BytesPrefix {
+                column_id: mem_col::SYMBOL_PATH,
+                prefix: symbol_path.as_bytes().to_vec(),
+            });
+        }
+        let query = Query {
+            conditions,
+            limit: None,
+            offset: 0,
+        };
+        let rows = self
+            .db
+            .query_for_current_principal(MEMORIES_TABLE, &query, None)?;
+        let mut out = Vec::new();
+        for row in &rows {
+            if let Some(rec) = MemoryRecord::from_row(row) {
+                if rec.symbol_path == symbol_path {
+                    out.push(rec);
+                }
+            }
+        }
+        out.sort_by_key(|r| r.id);
+        Ok(out)
+    }
+
+    /// Atomically check active scoped duplicates/collisions under `mutation_lock` and
+    /// insert `input` if no exact duplicate exists. Propagates lookup errors fail-closed.
+    pub fn insert_memory_dedup(&self, input: &MemoryInput) -> Result<DedupWriteOutcome> {
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .map_err(|_| MindfallError::Runtime("mutation_lock poisoned".into()))?;
+
+        let existing =
+            self.find_by_symbol_path(input.tenant_id, input.repo_id, &input.symbol_path, None)?;
+        let mut collision_id: Option<i64> = None;
+        for rec in existing {
+            if rec.memory_kind == input.memory_kind
+                && rec.symbol_path == input.symbol_path
+                && rec.content == input.content
+            {
+                return Ok(DedupWriteOutcome::Duplicate(rec));
+            }
+            if collision_id.is_none()
+                && !input.symbol_path.is_empty()
+                && rec.memory_kind == input.memory_kind
+                && rec.symbol_path == input.symbol_path
+            {
+                collision_id = Some(rec.id);
+            }
+        }
+        self.insert_memory(input)?;
+        Ok(DedupWriteOutcome::Inserted {
+            id: input.id,
+            collision_id,
+        })
+    }
+
+    /// Idle pure-Rust episodic consolidation: scans active episodic (`note`, `bug`)
+    /// records in `(tenant_id, repo_id)`, clusters near-duplicates with token Jaccard
+    /// similarity >= `similarity_threshold` (size >= `min_group_size`), writes a canonical
+    /// `summary` record retaining `source_episode_ids` provenance, and bi-temporally
+    /// retires/supersedes the redundant raw episodes. Idempotent on re-run.
+    pub fn consolidate_episodes(
+        &self,
+        tenant_id: i64,
+        repo_id: i64,
+        similarity_threshold: f64,
+        min_group_size: usize,
+        now_ns: i64,
+    ) -> Result<ConsolidationReport> {
+        use crate::tokenizer::{encode_boosted_sparse_terms, tokenize_code};
+
+        let min_group = min_group_size.max(2);
+        let thresh = similarity_threshold.clamp(0.1, 1.0);
+        let query = Query {
+            conditions: vec![
+                Condition::BitmapEq {
+                    column_id: mem_col::TENANT_ID,
+                    value: tenant_id.to_be_bytes().to_vec(),
+                },
+                Condition::BitmapEq {
+                    column_id: mem_col::REPO_ID,
+                    value: repo_id.to_be_bytes().to_vec(),
+                },
+                Condition::BitmapEq {
+                    column_id: mem_col::STATE,
+                    value: b"active".to_vec(),
+                },
+            ],
+            limit: None,
+            offset: 0,
+        };
+        let rows = self
+            .db
+            .query_for_current_principal(MEMORIES_TABLE, &query, None)?;
+        let mut episodes: Vec<(MemoryRecord, Option<Vec<f32>>)> = rows
+            .iter()
+            .filter_map(|row| {
+                let rec = MemoryRecord::from_row(row)?;
+                if (rec.memory_kind == "note" || rec.memory_kind == "bug")
+                    && !rec.content.starts_with("[consolidated_from:")
+                {
+                    let dense = match row.columns.get(&mem_col::DENSE_VEC) {
+                        Some(Value::Embedding(v)) => Some(v.clone()),
+                        _ => None,
+                    };
+                    Some((rec, dense))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        episodes.sort_by_key(|(r, _)| r.id);
+
+        let mut report = ConsolidationReport {
+            active_episodes_scanned: episodes.len(),
+            ..Default::default()
+        };
+        if episodes.len() < min_group {
+            return Ok(report);
+        }
+
+        let token_sets: Vec<HashSet<String>> = episodes
+            .iter()
+            .map(|(r, _)| {
+                tokenize_code(&format!("{} {}", r.symbol_path, r.content))
+                    .into_iter()
+                    .collect()
+            })
+            .collect();
+        let mut assigned = vec![false; episodes.len()];
+
+        for i in 0..episodes.len() {
+            if assigned[i] {
+                continue;
+            }
+            let mut cluster_indices = vec![i];
+            for j in (i + 1)..episodes.len() {
+                if assigned[j] {
+                    continue;
+                }
+                if episodes[i].0.memory_kind != episodes[j].0.memory_kind
+                    || episodes[i].0.symbol_path != episodes[j].0.symbol_path
+                {
+                    continue;
+                }
+                let a = &token_sets[i];
+                let b = &token_sets[j];
+                let inter = a.intersection(b).count() as f64;
+                let union = a.union(b).count() as f64;
+                let jaccard = if union > 0.0 { inter / union } else { 0.0 };
+                if jaccard >= thresh {
+                    cluster_indices.push(j);
+                }
+            }
+            if cluster_indices.len() < min_group {
+                continue;
+            }
+            for &idx in &cluster_indices {
+                assigned[idx] = true;
+            }
+
+            let source_ids: Vec<i64> = cluster_indices
+                .iter()
+                .map(|&idx| episodes[idx].0.id)
+                .collect();
+            let max_source_valid_from = cluster_indices
+                .iter()
+                .map(|&idx| episodes[idx].0.valid_from_ts)
+                .max()
+                .unwrap_or(now_ns);
+            let effective_ts = now_ns.max(
+                max_source_valid_from
+                    .checked_add(1)
+                    .ok_or_else(|| MindfallError::Runtime("timestamp overflow".into()))?,
+            );
+            let old_valid_to = effective_ts
+                .checked_sub(1)
+                .ok_or_else(|| MindfallError::Runtime("timestamp underflow".into()))?;
+
+            let source_ids_str = source_ids
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            // Keep the newest/most detailed episode as the canonical body, retaining all IDs
+            let best_idx = *cluster_indices
+                .iter()
+                .max_by_key(|&&idx| (episodes[idx].0.content.len(), episodes[idx].0.id))
+                .unwrap();
+            let canonical_symbol = episodes[best_idx].0.symbol_path.clone();
+            let canonical_content = format!(
+                "[consolidated_from:{}] {}",
+                source_ids_str, episodes[best_idx].0.content
+            );
+            let canonical_id = self.next_memory_id();
+            let sparse_terms = encode_boosted_sparse_terms(
+                &format!("{} {}", canonical_symbol, canonical_content),
+                2.5,
+            );
+            let canonical_input = MemoryInput {
+                id: canonical_id,
+                tenant_id,
+                repo_id,
+                state: "active".into(),
+                memory_kind: "summary".into(),
+                origin_lineage_id: episodes[cluster_indices[0]].0.origin_lineage_id,
+                symbol_path: canonical_symbol,
+                content: canonical_content,
+                dense_vec: episodes[best_idx].1.clone(),
+                sparse_terms,
+                valid_from_ts: effective_ts,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: effective_ts,
+                superseded_by: None,
+            };
+
+            // Atomically revalidate all source episodes and commit retirements + canonical summary in ONE txn
+            let _guard = self
+                .mutation_lock
+                .lock()
+                .map_err(|_| MindfallError::Runtime("mutation_lock poisoned".into()))?;
+            let fresh = self.get_memories(&source_ids)?;
+            if source_ids
+                .iter()
+                .any(|sid| fresh.get(sid).is_none_or(|r| r.state != "active"))
+            {
+                continue;
+            }
+            let mut retire_updates: Vec<(RowId, Vec<(u16, Value)>)> =
+                Vec::with_capacity(source_ids.len());
+            for &sid in &source_ids {
+                let row_id = self.find_memory_row_id(sid)?;
+                retire_updates.push((
+                    row_id,
+                    vec![
+                        (mem_col::STATE, Value::Bytes(b"superseded".to_vec())),
+                        (mem_col::VALID_TO_TS, Value::Int64(old_valid_to)),
+                        (mem_col::SUPERSEDED_BY, Value::Int64(canonical_id)),
+                    ],
+                ));
+            }
+            let mut txn = self.db.begin();
+            let canonical_cells = self.build_memory_cells(&canonical_input)?;
+            txn.update_many(MEMORIES_TABLE, retire_updates)?;
+            txn.put(MEMORIES_TABLE, canonical_cells)?;
+            txn.put(
+                MEMORY_STATS_TABLE,
+                vec![
+                    (stats_col::MEMORY_ID, Value::Int64(canonical_id)),
+                    (stats_col::ACCESS_COUNT, Value::Int64(0)),
+                    (stats_col::LAST_ACCESSED_AT, Value::Int64(effective_ts)),
+                    (stats_col::EPISODIC_UTILITY, Value::Float64(0.0)),
+                    (stats_col::FEEDBACK_COUNT, Value::Int64(0)),
+                ],
+            )?;
+            txn.commit()?;
+            self.bump_next_id(canonical_id);
+
+            report.clusters_consolidated += 1;
+            report.episodes_superseded += source_ids.len();
+            report.canonical_ids.push(canonical_id);
+        }
+        Ok(report)
     }
 
     fn init_tables(
@@ -657,6 +1069,26 @@ impl MindfallStore {
             .search_for_current_principal(MEMORIES_TABLE, &search_req)?)
     }
 
+    /// Execute an authorized hybrid search against `memories`, projecting all
+    /// `MemoryRecord` fields (excluding heavy vector/sparse/shingle blobs) directly
+    /// on the same principal-scoped read snapshot with zero extra DB round-trips.
+    pub fn search_with_records(
+        &self,
+        req: &MindfallSearch,
+    ) -> Result<Vec<(MemoryRecord, RowId, f64)>> {
+        let search_req = build_search_request_with_content(req)?;
+        let hits = self
+            .db
+            .search_for_current_principal(MEMORIES_TABLE, &search_req)?;
+        let mut out = Vec::with_capacity(hits.len());
+        for hit in hits {
+            if let Some(rec) = MemoryRecord::from_cells(&hit.cells) {
+                out.push((rec, hit.row_id, hit.final_score));
+            }
+        }
+        Ok(out)
+    }
+
     pub fn flush_all(&self) -> Result<()> {
         self.db.table(MEMORIES_TABLE)?.lock().flush()?;
         self.db.table(MEMORY_STATS_TABLE)?.lock().flush()?;
@@ -874,4 +1306,26 @@ pub fn build_search_request(req: &MindfallSearch) -> Result<SearchRequest> {
             mem_col::VALID_TO_TS,
         ]),
     })
+}
+
+/// Build a `SearchRequest` projecting all `MemoryRecord` columns (including `CONTENT`
+/// and metadata, omitting heavy `DENSE_VEC`, `SPARSE_TERMS`, and `SHINGLES`) so
+/// authorized callers avoid follow-up `get_memories` round-trips.
+pub fn build_search_request_with_content(req: &MindfallSearch) -> Result<SearchRequest> {
+    let mut search_req = build_search_request(req)?;
+    search_req.projection = Some(vec![
+        mem_col::ID,
+        mem_col::TENANT_ID,
+        mem_col::REPO_ID,
+        mem_col::STATE,
+        mem_col::MEMORY_KIND,
+        mem_col::ORIGIN_LINEAGE_ID,
+        mem_col::SYMBOL_PATH,
+        mem_col::CONTENT,
+        mem_col::VALID_FROM_TS,
+        mem_col::VALID_TO_TS,
+        mem_col::INGESTED_AT,
+        mem_col::SUPERSEDED_BY,
+    ]);
+    Ok(search_req)
 }

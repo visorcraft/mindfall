@@ -1020,5 +1020,353 @@ class TestApproach2CrossAttn(unittest.TestCase):
             self.assertTrue(torch.allclose(logits_a_pos3[layer], logits_b_pos3[layer], atol=1e-6))
 
 
+class TestApproach2V3MultiSlotAndCounterfactual(unittest.TestCase):
+    def test_v3_counterfactual_builder_disjoint_and_7_conditions(self) -> None:
+        import build_v3_counterfactual_dataset as cf
+
+        built = cf.build_counterfactual_datasets(
+            num_train_scenarios=60,
+            num_eval_scenarios=20,
+            num_eval_distractors=30,
+            seed=42,
+        )
+        audit = built["audit"]
+        self.assertEqual(audit["status"], "ok")
+        self.assertEqual(audit["entity_overlap"], 0)
+        self.assertEqual(audit["value_overlap"], 0)
+        self.assertEqual(audit["eval_rows"], 20 * 7)
+        expected_conds = {
+            "current_a",
+            "override_b",
+            "historical_a",
+            "retire_b",
+            "unauthorized",
+            "shuffled",
+            "oracle",
+        }
+        self.assertEqual(set(audit["eval_condition_counts"].keys()), expected_conds)
+        for c in expected_conds:
+            self.assertEqual(audit["eval_condition_counts"][c], 20)
+
+    @unittest.skipUnless(HAS_TORCH, "PyTorch required for multi-slot Approach 2 v3 unit test")
+    def test_multislot_step0_identity_gradients_logsumexp_and_oracle_mask(self) -> None:
+        (
+            torch,
+            _nn,
+            _F,
+            FlatF32MemoryBank,
+            _MidLayerQueryHead,
+            _ZeroInitMemoryCrossAttention,
+            MindfallApproach2Model,
+            TinySyntheticDecoderLM,
+        ) = a2.build_approach2_torch_modules()
+
+        torch.manual_seed(7)
+        base = TinySyntheticDecoderLM(vocab_size=128, d_model=32, n_layers=4)
+        layers = a2.locate_decoder_layers(base)
+        n_rows, num_slots, d_key, d_raw, d_kv = 16, 4, 16, 32, 24
+        keys = torch.randn(n_rows, d_key)
+        slots = torch.randn(n_rows, num_slots, d_raw)
+        mask = torch.ones(n_rows, dtype=torch.bool)
+        mask[5] = False  # inactive slot
+        bank = FlatF32MemoryBank(keys, values=slots, active_mask=mask)
+        self.assertEqual(bank.num_slots, num_slots)
+        self.assertEqual(bank.value_dim, d_raw)
+
+        model = MindfallApproach2Model(
+            base_decoder=base,
+            decoder_layers=layers,
+            d_model=32,
+            d_mem=d_key,
+            tap_layers=[1, 3],
+            num_heads=4,
+            top_k=4,
+            memory_bank=bank,
+            num_slots=num_slots,
+            slot_raw_dim=d_raw,
+            slot_kv_dim=d_kv,
+        )
+        model.assert_base_decoder_frozen()
+        self.assertIsNotNone(model.slot_compressor)
+
+        # 1. Step-0 exact identity (disabled vs learned at gate=0.0)
+        x = torch.randint(1, 120, (2, 8))
+        attn = torch.ones_like(x)
+        q_mask = torch.tensor([[1, 1, 1, 1, 0, 0, 0, 0], [1, 1, 1, 1, 0, 0, 0, 0]])
+        a_mask = torch.tensor([[0, 0, 0, 1, 1, 1, 1, 0], [0, 0, 0, 1, 1, 1, 1, 0]])
+        with torch.no_grad():
+            model.eval()
+            model._ablation_mode = "disabled"
+            ref = model(x, attention_mask=attn).logits
+            model._ablation_mode = "learned"
+            got = model(x, attention_mask=attn, query_mask=q_mask).logits
+            self.assertLessEqual(float((ref - got).abs().max().item()), 1e-6)
+
+        # 2. Training step: chunk-level logsumexp aux_attn_loss flows into slot_compressor + query_heads + cross_attn
+        model.train()
+        gold = torch.tensor([2, 6], dtype=torch.long)
+        out = model(
+            input_ids=x,
+            attention_mask=attn,
+            labels=x,
+            query_mask=q_mask,
+            answer_mask=a_mask,
+            gold_bank_indices=gold,
+            include_gold_in_topk=True,
+        )
+        # Check aggregated chunk-level logits shape is [B, T, K] (not K*S)
+        for layer in [1, 3]:
+            self.assertEqual(tuple(model._last_attn_logits[layer].shape), (2, 8, 4))
+        q_loss, _ = model.compute_aux_query_loss(gold)
+        attn_loss, _, _, _ = model.compute_aux_attn_loss(gold, answer_mask=a_mask)
+        self.assertIsNotNone(q_loss)
+        self.assertIsNotNone(attn_loss)
+        total = out.loss + 0.5 * q_loss + 0.25 * attn_loss
+        total.backward()
+        self.assertTrue(
+            any(
+                p.grad is not None and float(p.grad.abs().max().item()) > 0.0
+                for p in model.slot_compressor.parameters()
+            )
+        )
+        self.assertTrue(
+            any(
+                p.grad is not None and float(p.grad.abs().max().item()) > 0.0
+                for p in model.query_heads.parameters()
+            )
+        )
+        self.assertTrue(
+            any(
+                p.grad is not None and float(p.grad.abs().max().item()) > 0.0
+                for p in model.cross_attn_blocks.parameters()
+            )
+        )
+
+        # 3. Oracle ablation strictly respects active_mask (inactive idx=5 NEVER injected!)
+        model.eval()
+        model._ablation_mode = "oracle"
+        with torch.no_grad():
+            model(
+                input_ids=x[:1],
+                attention_mask=attn[:1],
+                gold_bank_indices=torch.tensor([5], dtype=torch.long),
+            )
+            for layer in [1, 3]:
+                self.assertNotIn(5, model._last_retrieved_indices[layer][0].tolist())
+            model(
+                input_ids=x[:1],
+                attention_mask=attn[:1],
+                gold_bank_indices=torch.tensor([3], dtype=torch.long),
+            )
+            for layer in [1, 3]:
+                self.assertIn(3, model._last_retrieved_indices[layer][0].tolist())
+
+
+class TestApproach1V3ExactCopyAndRPO(unittest.TestCase):
+    def test_v3_approach1_builder_audit_and_near_miss_distractors(self) -> None:
+        import build_v3_approach1_datasets as a1v3
+
+        sample_rows = [
+            {
+                "id": f"ex_{i}",
+                "domain": "code",
+                "messages": [
+                    {"role": "system", "content": t1.DEFAULT_SYSTEM_PROMPT},
+                    {"role": "user", "content": f"How does fn_{i} work?"},
+                    {
+                        "role": "assistant",
+                        "content": (
+                            f'<mem_query mode="hybrid">MindfallStore::fn_{i}</mem_query>\n'
+                            f'<mem_result>\n[mem:{100 + i}] kind="code" state="active"\n'
+                            f"fn MindfallStore::fn_{i}() uses port 4917{i % 9}.\n"
+                            f"</mem_result>\n"
+                            f"The function `MindfallStore::fn_{i}` listens on port 4917{i % 9} [mem:{100 + i}].\n"
+                            + (
+                                f'<mem_supersede id="{100 + i}">Updated fn_{i}</mem_supersede>'
+                                if i % 2 == 0
+                                else "<mem_noop/>"
+                            )
+                        ),
+                    },
+                ],
+            }
+            for i in range(12)
+        ]
+
+        sft_rows, rpo_pairs, audit = a1v3.build_v3_approach1_datasets(
+            sample_rows, max_rpo_pairs=20, seed=42
+        )
+        self.assertGreater(len(sft_rows), len(sample_rows))  # 3x supersede upsampling
+        self.assertEqual(audit["sft_fabricated_citations"], 0)
+        self.assertEqual(audit["sft_premature_citations"], 0)
+        self.assertEqual(audit["dpo_evidence_mismatches"], 0)
+        self.assertGreater(audit["sft_with_copied_symbols"], 0)
+        self.assertGreater(len(rpo_pairs), 0)
+        # Verify exact-symbol token weights keep <mem_result> masked to -100 while up-weighting copied symbols
+        tok = t1.CharOffsetSmokeTokenizer()
+        rec = next(r for r in sft_rows if r.get("copied_symbols"))
+        text, prompt_end = t1.render_sft_example(rec, tokenizer=tok, enable_thinking=False)
+        item, _st = t1.tokenize_and_mask_example(
+            text=text,
+            prompt_end_char=prompt_end,
+            tokenizer=tok,
+            max_seq_len=512,
+            copied_symbols=rec["copied_symbols"],
+            symbol_loss_weight=2.5,
+        )
+        self.assertIn(2.5, item["token_weights"])
+        # No masked (-100) token should ever be up-weighted
+        for lbl, w in zip(item["labels"], item["token_weights"]):
+            if lbl == -100:
+                self.assertEqual(w, 1.0)
+
+    @unittest.skipUnless(HAS_TORCH, "PyTorch not installed in this Python env")
+    def test_approach2_v4_per_channel_rms_gate_identity_and_grad_leverage(self) -> None:
+        (
+            torch,
+            _nn,
+            _F,
+            FlatF32MemoryBank,
+            _MidLayerQueryHead,
+            ZeroInitMemoryCrossAttention,
+            MindfallApproach2Model,
+            TinySyntheticDecoderLM,
+        ) = a2.build_approach2_torch_modules()
+
+        torch.manual_seed(0)
+        d_model, d_mem = 64, 32
+        base = TinySyntheticDecoderLM(vocab_size=128, d_model=d_model, n_layers=6)
+        keys = torch.randn(16, d_mem)
+        bank = FlatF32MemoryBank(keys=keys, values=keys)
+        model = MindfallApproach2Model(
+            base_decoder=base,
+            decoder_layers=base.layers,
+            d_model=d_model,
+            d_mem=d_mem,
+            tap_layers=[1, 3, 5],
+            num_heads=4,
+            top_k=4,
+            memory_bank=bank,
+            per_channel_gate=True,
+            rms_match_residual=True,
+        )
+        model.assert_base_decoder_frozen()
+        # 1. Exact step-0 identity (max_diff == 0.0)
+        x_ids = torch.randint(1, 127, (2, 12))
+        with torch.no_grad():
+            model._ablation_mode = "disabled"
+            ref = model(x_ids).logits
+            model._ablation_mode = "learned"
+            got = model(x_ids).logits
+        self.assertEqual(float((ref - got).abs().max().item()), 0.0)
+        for blk in model.cross_attn_blocks.values():
+            self.assertEqual(tuple(blk.gate.shape), (d_model,))
+
+        # 2. High-RMS residual stream (RMS=50): RMS-matched per-channel gate gets >10x stronger grad norm
+        torch.manual_seed(7)
+        h_big = torch.randn(2, 8, d_model) * 50.0
+        mem_v = torch.randn(2, 4, d_mem)
+        target = torch.randn(2, 8, d_model)
+
+        b_v3 = ZeroInitMemoryCrossAttention(d_model, d_mem, num_heads=4, per_channel_gate=False, rms_match_residual=False)
+        b_v4 = ZeroInitMemoryCrossAttention(d_model, d_mem, num_heads=4, per_channel_gate=True, rms_match_residual=True)
+        b_v4.q_proj.weight.data.copy_(b_v3.q_proj.weight.data)
+        b_v4.k_proj.weight.data.copy_(b_v3.k_proj.weight.data)
+        b_v4.v_proj.weight.data.copy_(b_v3.v_proj.weight.data)
+        b_v4.o_proj.weight.data.copy_(b_v3.o_proj.weight.data)
+
+        ((b_v3(h_big, mem_v) - target).pow(2).mean()).backward()
+        ((b_v4(h_big, mem_v) - target).pow(2).mean()).backward()
+        g_v3 = float(b_v3.gate.grad.norm().item())
+        g_v4 = float(b_v4.gate.grad.norm().item())
+        self.assertGreater(g_v4, g_v3 * 10.0, f"expected v4 RMS-matched gate grad ({g_v4}) > 10x v3 ({g_v3})")
+
+        # 3. Divergent-token unlikelihood position targeting (skips shared prose prefix)
+        div = a2.find_counterfactual_divergence_position(
+            full_ids=[10, 11, 20, 21, 99, 30],
+            stale_ids=[10, 11, 20, 21, 77, 30],
+            prompt_len=2,
+        )
+        self.assertEqual(div, (3, 77))
+        self.assertIsNone(
+            a2.find_counterfactual_divergence_position([10, 11, 20], [10, 11, 20], prompt_len=2)
+        )
+
+
+    def test_sprint1_compact_evidence_and_failure_attribution(self) -> None:
+        import analyze_failure_breakdown as afb
+
+        long_doc = (
+            "file: src/mod.rs (lines 1-80)\n"
+            + "\n".join(f"let pad_a_{i} = {i};" for i in range(30))
+            + "\nfn exact_target_sym_42() -> i64 { 42 }\n"
+            + "\n".join(f"let pad_b_{i} = {i};" for i in range(30))
+        )
+        ex = mp.format_match_centered_excerpt(
+            long_doc, query="where is exact_target_sym_42", symbols=["exact_target_sym_42"], max_tokens=30
+        )
+        self.assertTrue(ex.startswith("file: src/mod.rs (lines 1-80)"))
+        self.assertIn("exact_target_sym_42", ex)
+        self.assertLess(len(ex), len(long_doc) // 2)
+
+        fb = mp.format_match_centered_excerpt(long_doc, query="no_match_zzz", max_tokens=20)
+        self.assertIn("pad_a_0", fb)
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "eval_approach1_results.json").write_text(
+                json.dumps(
+                    {
+                        "per_example": [
+                            {
+                                "id": "1",
+                                "domain": "swe",
+                                "total_queries": 1,
+                                "citations_total": 1,
+                                "citations_grounded": 1,
+                                "gold_citation_recall": 1.0,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (d / "closed_loop_traces.jsonl").write_text(
+                json.dumps(
+                    {
+                        "id": "1",
+                        "retrieved_ids": [10],
+                        "prediction": (
+                            '<mem_query mode="hybrid">sym</mem_query>\n'
+                            '<mem_result>[mem:10] fn exact_target_sym_42()</mem_result>\n'
+                            "Use exact_target_sym_42 [mem:10]."
+                        ),
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            gold_p = d / "gold.jsonl"
+            gold_p.write_text(
+                json.dumps(
+                    {
+                        "query_id": 1,
+                        "domain": "swe",
+                        "gold_ids": [10],
+                        "expected_answer": "Call exact_target_sym_42.",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rep = afb.analyze_eval_dir(d, gold_eval_path=gold_p)
+            ov = rep["overall"]
+            self.assertEqual(ov["any_gold_hit_rate"], 1.0)
+            self.assertEqual(ov["expected_symbols_total"], 1)
+            self.assertEqual(ov["expected_symbols_visible"], 1)
+            self.assertEqual(ov["symbol_copy_rate_given_visible"], 1.0)
+            self.assertEqual(ov["gold_id_citation_conversion_rate"], 1.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mindfall::embedder::CandleBertEmbeddingProvider;
 use mindfall::ingest::{ingest_repo, sync_repo};
 use mindfall::protocol::{ProtocolContext, ProtocolExecutor};
+use mindfall::reranker::{CandleCrossEncoderReranker, Reranker};
 use mindfall::runtime::{
     HashEmbeddingProvider, LlamaBackend, MindfallRuntime, RuntimeConfig, ScriptedLlamaBackend,
     TriPiBackend, TriPiConfig, TriPiMode, TriPiServerEndpoint,
@@ -38,6 +39,11 @@ fn print_usage() {
     println!(
         "  --embedder-dir <DIR>  Load Mindfall-P2c-768d Candle BERT embedder (or set MINDFALL_EMBEDDER_DIR)"
     );
+    println!(
+        "  --reranker-dir <DIR>  Optional Stage-2 Candle cross-encoder reranker dir (or MINDFALL_RERANKER_DIR)"
+    );
+    println!("  --parent-window       Expand retrieved #chunkK hits with adjacent sibling chunks");
+    println!("  --consolidate         Run idle episodic consolidation on (tenant, repo) and print JSON report");
     println!(
         "  --allow-hash-embedder Explicitly opt into non-semantic HashEmbeddingProvider for offline tests"
     );
@@ -96,6 +102,10 @@ fn default_now_ns() -> i64 {
 struct CliArgs {
     db: Option<PathBuf>,
     embedder_dir: Option<PathBuf>,
+    reranker_dir: Option<PathBuf>,
+    parent_window: bool,
+    compact_tokens: Option<usize>,
+    consolidate: bool,
     allow_hash_embedder: bool,
     dim: Option<u32>,
     tenant_id: i64,
@@ -131,6 +141,12 @@ fn parse_args() -> Result<CliArgs, String> {
         embedder_dir: std::env::var_os("MINDFALL_EMBEDDER_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from),
+        reranker_dir: std::env::var_os("MINDFALL_RERANKER_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        parent_window: false,
+        compact_tokens: None,
+        consolidate: false,
         allow_hash_embedder: false,
         dim: None,
         tenant_id: 1,
@@ -181,6 +197,30 @@ fn parse_args() -> Result<CliArgs, String> {
                     .next()
                     .ok_or("--embedder-dir requires a directory path")?;
                 cli.embedder_dir = Some(PathBuf::from(v));
+            }
+            "--reranker-dir" => {
+                let v = args
+                    .next()
+                    .ok_or("--reranker-dir requires a directory path")?;
+                cli.reranker_dir = Some(PathBuf::from(v));
+            }
+            "--parent-window" => {
+                cli.parent_window = true;
+            }
+            "--compact-tokens" => {
+                let v = args
+                    .next()
+                    .ok_or("--compact-tokens requires a positive integer")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --compact-tokens '{v}'"))?;
+                if n == 0 {
+                    return Err("--compact-tokens must be > 0".into());
+                }
+                cli.compact_tokens = Some(n);
+            }
+            "--consolidate" => {
+                cli.consolidate = true;
             }
             "--allow-hash-embedder" => {
                 cli.allow_hash_embedder = true;
@@ -733,14 +773,59 @@ fn main() {
         }
     }
 
+    if cli.consolidate {
+        match store.consolidate_episodes(cli.tenant_id, cli.repo_id, 0.55, 2, cli.now_ns) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+                if cli.exec_span.is_none()
+                    && cli.scripted.is_none()
+                    && cli.tripi_cli.is_none()
+                    && cli.tripi_server.is_none()
+                    && cli.model.is_none()
+                    && !cli.repl
+                    && cli.serve.is_none()
+                {
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("consolidate_episodes failed: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
+    let reranker: Option<Arc<dyn Reranker>> = if let Some(ref rr_dir) = cli.reranker_dir {
+        match CandleCrossEncoderReranker::from_dir(rr_dir) {
+            Ok(r) => Some(Arc::new(r)),
+            Err(e) => {
+                eprintln!("failed to load CandleCrossEncoderReranker: {e}");
+                process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
+    let evidence_format = match cli.compact_tokens {
+        Some(max_tokens) => mindfall::protocol::EvidenceFormat::MatchCentered { max_tokens },
+        None => mindfall::protocol::EvidenceFormat::Full,
+    };
+
     if let Some(ref span) = cli.exec_span {
         let ctx = ProtocolContext {
             tenant_id: cli.tenant_id,
             default_repo_id: cli.repo_id,
             now_ns: cli.now_ns,
+            expand_parent_window: cli.parent_window,
+            evidence_format,
             ..Default::default()
         };
-        let exec = ProtocolExecutor::new(&store, Some(embedder), ctx);
+        let exec =
+            ProtocolExecutor::new(&store, Some(embedder), ctx).with_reranker(reranker.clone());
         match exec.execute_span(span) {
             Ok(outcome) => {
                 println!("{}", outcome.to_xml());
@@ -758,12 +843,15 @@ fn main() {
         default_repo_id: cli.repo_id,
         now_ns: cli.now_ns,
         use_wall_clock: cli.use_wall_clock,
+        speculative_prefetch: cli.reranker_dir.is_some(),
+        expand_parent_window: cli.parent_window,
+        evidence_format,
         ..Default::default()
     };
 
     if let Some(ref script) = cli.scripted {
         let backend = ScriptedLlamaBackend::from_script(script);
-        let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg);
+        let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg).with_reranker(reranker);
         if let Err(e) = dispatch_backend(&cli, rt) {
             eprintln!("runtime error: {e}");
             process::exit(1);
@@ -810,7 +898,7 @@ fn main() {
             max_tokens_per_step: 512,
             extra_cli_args: Vec::new(),
         });
-        let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg);
+        let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg).with_reranker(reranker);
         if let Err(e) = dispatch_backend(&cli, rt) {
             eprintln!("tripi-server runtime error: {e}");
             process::exit(1);
@@ -844,7 +932,7 @@ fn main() {
             max_tokens_per_step: 512,
             extra_cli_args: Vec::new(),
         });
-        let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg);
+        let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg).with_reranker(reranker);
         if let Err(e) = dispatch_backend(&cli, rt) {
             eprintln!("tripi-cli runtime error: {e}");
             process::exit(1);
@@ -870,7 +958,8 @@ fn main() {
                     process::exit(1);
                 }
             };
-            let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg);
+            let rt =
+                MindfallRuntime::new(store, backend, Some(embedder), cfg).with_reranker(reranker);
             if let Err(e) = dispatch_backend(&cli, rt) {
                 eprintln!("llama-ffi runtime error: {e}");
                 process::exit(1);

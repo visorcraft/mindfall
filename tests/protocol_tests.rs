@@ -155,7 +155,9 @@ fn protocol_executes_write_query_supersede_as_of_and_enforces_tenant_isolation()
         )
         .unwrap();
     let id1 = match &w1 {
-        ProtocolOutcome::Write { id, kind, symbol } => {
+        ProtocolOutcome::Write {
+            id, kind, symbol, ..
+        } => {
             assert_eq!(kind, "symbol");
             assert_eq!(symbol, "src/cfg.rs::TIMEOUT");
             *id
@@ -186,7 +188,7 @@ fn protocol_executes_write_query_supersede_as_of_and_enforces_tenant_isolation()
         .execute_span(r#"<mem_query mode="exact" repo="mongreldb">timeout is 30s</mem_query>"#)
         .unwrap();
     match q_exact {
-        ProtocolOutcome::Query { mode, hits } => {
+        ProtocolOutcome::Query { mode, hits, .. } => {
             assert_eq!(mode, QueryMode::Exact);
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].id, id1);
@@ -252,7 +254,7 @@ fn protocol_executes_write_query_supersede_as_of_and_enforces_tenant_isolation()
         )
         .unwrap();
     match q_as_of {
-        ProtocolOutcome::Query { mode, hits } => {
+        ProtocolOutcome::Query { mode, hits, .. } => {
             assert_eq!(mode, QueryMode::AsOf);
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].id, id1);
