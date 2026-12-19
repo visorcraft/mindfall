@@ -7,7 +7,7 @@ Native Rust persistent neural memory substrate, controlled retrieval benchmark h
 - **100% Rust on MongrelDB (Zero Python / Zero PyO3):** Schema, bi-temporal writes/supersessions, `O(log N)` cutoff-aware BM25 sparse encoding, hybrid Dense + Sparse + Recency retrieval, native `<mem_query>` / `<mem_write>` / `<mem_supersede>` / `<mem_noop/>` protocol execution, and runtime inference orchestration all link directly in-process against crates.io `mongreldb-core = "0.70.3"`.
 - **Pure-Rust Neural Embedder (`src/embedder.rs`):** `CandleBertEmbeddingProvider` loads our fine-tuned `Mindfall-P2c-768d` (`model.safetensors` + `tokenizer.json`) statically via `candle-transformers` on both `x86_64` and `aarch64` (Orange Pi 6 Plus) with zero external shared libraries.
 - **Incremental Git Repository Sync (`src/ingest.rs`):** `ingest_repo` and `sync_repo` chunk tracked files, skip unchanged chunks (zero re-embedding), atomically `<mem_supersede>` edited chunks, and retire deleted files with zero stale active hits.
-- **Unified Runtime (`mindfall_runtime`):** Supports `--embedder-dir`, `--ingest-repo`, `--sync-repo`, `--exec-span`, interactive multi-turn `--repl`, OpenAI-compatible HTTP/1.1 `--serve`, `TriPiBackend` (`tripi-cli` & `tripi-server` with `DFlash` `--drafter-k 3` and `--mmproj`), and feature-gated `llama-ffi` (`llama.h`).
+- **Unified Runtime (`mindfall_runtime`):** Supports `--embedder-dir` (or `MINDFALL_EMBEDDER_DIR`, failing closed unless `--allow-hash-embedder` is explicitly passed), `--ingest-repo`, `--sync-repo`, `--exec-span`, interactive multi-turn `--repl`, OpenAI-compatible HTTP/1.1 `--serve` (returning clean `final_answer` by default, with `--show-trace` opt-in), `TriPiBackend` (`tripi-cli` & `tripi-server` `/v1/chat/completions` with `GET /v1/models` auto-discovery, `DFlash` `--drafter-k 3`, and `--mmproj`), and feature-gated `llama-ffi` (`llama.h`).
 - **Offline GPU Training Suite (`train/`, `data_scripts/`):** Contrastive 768d retriever training (`train_retriever_150m.py`), Approach 1 language-only LoRA SFT + DPO alignment (`train_approach1_lora.py`, keeping vision/audio/mmproj 100% frozen), automatic GGUF 4D→2D squeezing for TriPi (`squeeze_gguf_2d.py`), grounded v2 dataset construction (`build_v2_grounded_datasets.py`), live-retriever closed-loop eval (`eval_approach1.py`), and Approach 2 mid-layer cross-attention fusion (`approach2_cross_attn.py`).
 
 ## Documentation
@@ -44,6 +44,11 @@ Native Rust persistent neural memory substrate, controlled retrieval benchmark h
 - **v2 `TNPU0004` + Official `DFlash` (`--drafter-k 3`) + Official `mmproj`:** Auto-packed in `87.15 s` (`74.45 MiB`, `29` graphs, `2,476` steps); Protocol Test A **`pp=98.82 / dec=14.63 tok/s`** (`tau=1.32`, live `<mem_query>`), Vision Test B **`pp=91.33 / dec=19.60 tok/s`** (`tau=1.66`, accurate scene caption), concurrent `tripi-server` footprint **`Pss=5.08 GiB` / `Rss=5.09 GiB` / `Swap=0 kB`** (`22.1 GiB` RAM available of `31.3 GiB`).
 - **Native Rust `mindfall_runtime` (`17 MB` ARM64 release binary, `mongreldb-core 0.70.3`):** Ingested `38` files (`550` chunks) from TriPi docs using pure-Rust `CandleBertEmbeddingProvider` (`Mindfall-P2c-768d`), persisted `<mem_write>` (`id=551`), and retrieved `[mem:551]` rank `#1` (`score=0.0469`) across a fresh process restart with zero Python.
 
+## Weights & Release Assets
+
+- **GitHub Releases (`v0.1.1+`):** Attach standalone `mindfall_runtime-linux-x86_64`, `mindfall_runtime-linux-aarch64`, `mindfall-p2c-768d.tar.gz` (`~209 MB`, `model.safetensors` SHA-256 `041b59016ae773f5c6d30d632a0ea182d5ba5b3d410c24eb27a3439ed416771a`), and `SHA256SUMS.txt`.
+- **Approach 1 v2 Model GGUF:** `mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf` (`5.30 GB`, SHA-256 `591ca8c0b57b976567bf8061167938c699b067ad3e54189f58cdd71f5f0891d7`), paired with NVIDIA's official companion files (`Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf` and `Nemotron-3.5-Bolt-E4B-mmproj-BF16.gguf`).
+
 ## Quick Start
 
 ```bash
@@ -68,9 +73,16 @@ cargo run --release --bin mindfall_runtime -- \
   --db /path/to/mindfall.db \
   --embedder-dir /path/to/p2_retriever/final \
   --tripi-cli /path/to/tripi-cli \
-  --model /path/to/mindfall-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf \
+  --model /path/to/mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf \
   --drafter /path/to/Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf \
   --drafter-k 3 \
   --mmproj /path/to/Nemotron-3.5-Bolt-E4B-mmproj-BF16.gguf \
   --repl
+
+# Or drive a running tripi-server directly (auto-discovers served model via GET /v1/models)
+cargo run --release --bin mindfall_runtime -- \
+  --db /path/to/mindfall.db \
+  --embedder-dir /path/to/p2_retriever/final \
+  --tripi-server 127.0.0.1:8000 \
+  --prompt "Query your memory for DFlash settings and cite [mem:<id>]."
 ```

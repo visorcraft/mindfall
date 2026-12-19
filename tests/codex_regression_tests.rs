@@ -10,7 +10,7 @@ use mindfall::ingest::{ingest_repo, sync_repo};
 use mindfall::protocol::{ProtocolContext, ProtocolExecutor, ProtocolOutcome};
 use mindfall::runtime::{
     HashEmbeddingProvider, LlamaBackend, MindfallRuntime, RuntimeConfig, ScriptedLlamaBackend,
-    TriPiBackend, TriPiConfig, TriPiMode,
+    TriPiBackend, TriPiConfig, TriPiMode, TriPiServerEndpoint,
 };
 use mindfall::schema::VALID_OPEN_END;
 use mindfall::store::{MemoryInput, MindfallSearch, MindfallStore};
@@ -424,6 +424,10 @@ fn multibyte_utf8_round_trips_through_tripi_and_scripted_backends() {
             port,
             model_name: "nemotron-bolt-e4b".into(),
         },
+        server_endpoint: TriPiServerEndpoint::Completions,
+        system_prompt: None,
+        pin_prefix: true,
+        conversation_id: None,
         drafter_path: None,
         drafter_k: None,
         mmproj_path: None,

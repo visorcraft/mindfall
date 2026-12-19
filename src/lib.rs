@@ -22,5 +22,6 @@ pub use retrieval::{
 pub use runtime::{
     HashEmbeddingProvider, LlamaBackend, LlamaToken, MindfallRuntime, RuntimeConfig,
     RuntimeTurnOutput, ScriptedLlamaBackend, TriPiBackend, TriPiConfig, TriPiMode,
+    TriPiServerEndpoint,
 };
 pub use store::{MemoryInput, MemoryRecord, MindfallSearch, MindfallStore};

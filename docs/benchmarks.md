@@ -1,12 +1,12 @@
 # Mindfall Verified Benchmarks
 
-All retrieval benchmarks below ran 100% in Rust against `mongreldb-core 0.70.2` (zero Python on MongrelDB) on the fixed `p1_v1` pilot manifest (`52,163` chunks: `49,653` active, `2,510` superseded; `538` paired queries across 6 commercial-clean domains: `mongreldb_git`, `laravel_php`, `tokio_rust`, `formal_papers_lean`, `swe_agent`, `longmemeval_s_dev`; uniform `candidate_k=50`, 1,000 paired bootstrap resamples).
+All retrieval ladder benchmarks below ran 100% in Rust against `mongreldb-core 0.70.2` (zero Python on MongrelDB) on the fixed `p1_v1` pilot manifest (`52,163` chunks: `49,653` active, `2,510` superseded; `538` paired queries across 6 commercial-clean domains: `mongreldb_git`, `laravel_php`, `tokio_rust`, `formal_papers_lean`, `swe_agent`, `longmemeval_s_dev`; uniform `candidate_k=50`, 1,000 paired bootstrap resamples). The `v0.1.0` / `v0.1.1` runtime, test suite, and live ARM64 rollout run against crates.io `mongreldb-core 0.70.3`.
 
 ---
 
 ## 1. P0 Correctness Suite (`tests/p0_correctness.rs`)
 
-**10/10 PASS** (plus 17 unit/integration tests across protocol, retrieval, runtime/`TriPiBackend`, `CutoffBm25Index`, `CandleBertEmbeddingProvider`, `ingest_repo`/`sync_repo`, and 7 Codex concurrency/security/correctness regression tests — **27/27 total Rust tests PASS**, plus **30/30 Python training/eval unit tests PASS**):
+**10/10 PASS** (plus 20 unit/integration tests across protocol, retrieval, runtime/`TriPiBackend` CLI + `/v1/chat/completions` auto-discovery + fail-closed CLI UX, `CutoffBm25Index`, `CandleBertEmbeddingProvider`, `ingest_repo`/`sync_repo`, and 7 Codex concurrency/security/correctness regression tests — **30/30 total Rust tests PASS**, plus **32/32 Python training/eval unit tests PASS**):
 1. Filtered search excludes `superseded`/`expired` and other-tenant/other-repo rows.
 2. Exact condition filters and `BytesPrefix` consistency.
 3. `LearnedRange` matches exhaustive scan before and after flush/reopen.

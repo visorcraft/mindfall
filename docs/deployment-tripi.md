@@ -1,6 +1,6 @@
 # Deploying Mindfall on Orange Pi 6 Plus (TriPi ARM64 + Zhouyi V3 NPU)
 
-Mindfall's Approach 1 weights (`mindfall-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf`) and pure-Rust `CandleBertEmbeddingProvider` (`Mindfall-P2c-768d`) run natively on `aarch64` Linux (Orange Pi 6 Plus with CIX P1 Zhouyi V3 NPU + Mali-G720 GPU) with zero Python dependencies.
+Mindfall's Approach 1 v2 weights (`mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf`) and pure-Rust `CandleBertEmbeddingProvider` (`Mindfall-P2c-768d`) run natively on `aarch64` Linux (Orange Pi 6 Plus with CIX P1 Zhouyi V3 NPU + Mali-G720 GPU) with zero Python dependencies.
 
 ---
 
@@ -10,8 +10,8 @@ Mindfall's Approach 1 weights (`mindfall-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf`)
 
 ```bash
 python3 train/squeeze_gguf_2d.py \
-  mindfall-nemotron-bolt-e4b-Q4_K_M.gguf \
-  mindfall-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf
+  mindfall-v2-nemotron-bolt-e4b-Q4_K_M.gguf \
+  mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf
 ```
 
 This rewrites only the GGUF v3 header metadata while preserving every tensor payload byte-for-bit.
@@ -23,16 +23,16 @@ This rewrites only the GGUF v3 header metadata while preserving every tensor pay
 Using your TriPi build (`nemotron-bolt-e4b-accel-spec` profile):
 
 ```bash
-# Pack Q4T NPU weights (~99s on Orange Pi 6 Plus)
+# Pack Q4T NPU weights (~87s on Orange Pi 6 Plus)
 /path/to/tripi/build/tripi-pack-npu \
   --mode gemma4-q4t --gsq-clip \
-  -m /path/to/mindfall-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf \
-  -o /path/to/mindfall-npu-q4t
+  -m /path/to/mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf \
+  -o /path/to/mindfall-v2-npu-q4t
 
 # Build and validate TNPU0004 graph bundle (74.45 MiB, 29 graphs, 2,476 steps)
 /path/to/tripi/build/tripi-build-tnpu \
   --mode gemma4 --split \
-  -d /path/to/mindfall-npu-q4t
+  --cache /path/to/mindfall-v2-npu-q4t
 ```
 
 Place NVIDIA's official companion files alongside the model:
@@ -77,17 +77,19 @@ This produces a standalone ~17 MB static Rust binary linking `mongreldb-core 0.7
   --db /path/to/mindfall.db \
   --embedder-dir /path/to/p2_retriever/final \
   --tripi-cli /path/to/tripi/build/tripi-cli \
-  --model /path/to/mindfall-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf \
-  --npu-cache /path/to/mindfall-npu-q4t \
+  --model /path/to/mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf \
+  --npu-cache /path/to/mindfall-v2-npu-q4t \
   --drafter /path/to/Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf \
   --drafter-k 3 \
   --mmproj /path/to/Nemotron-3.5-Bolt-E4B-mmproj-BF16.gguf \
   --repl
 ```
 
-> **Note on Memory Footprint:** Full concurrent process-tree PSS/RSS and swap measurements across `mindfall_runtime` + `Mindfall-P2c-768d` + `tripi-server`/`tripi-cli` (`TNPU0004` + DFlash + `mmproj`) are pending full-stack Approach 1 v2 verification on Orange Pi 6 Plus.
+> **Verified Live Memory Footprint (Orange Pi 6 Plus, 31.3 GiB RAM):** Concurrent `tripi-server` (`TNPU0004` + `DFlash k=3` + `mmproj`) + `mindfall_runtime` (`mongreldb-core 0.70.3` + `Mindfall-P2c-768d`): `tripi-server` **`Pss=5.08 GiB` / `Rss=5.09 GiB` / `Swap=0 kB`** (`22.1 GiB` RAM available), `14.63 tok/s` protocol decode (`pp=98.82 tok/s`), `19.60 tok/s` vision decode (`pp=91.33 tok/s`).
 
-### OpenAI-Compatible HTTP Proxy (`--serve`)
+### OpenAI-Compatible HTTP Proxy (`--serve`) & `tripi-server` Integration
+`TriPiBackend` defaults to `POST /v1/chat/completions` (`enable_thinking: false`, auto-discovering the served model ID from `GET /v1/models` when `--model` is omitted, and leveraging `tripi-server`'s split-prefix KV checkpointing across mid-stream `<mem_result>` injections). Pass `--tripi-endpoint completions` only if targeting a raw `/v1/completions` server.
+
 ```bash
 # Start tripi-server on 127.0.0.1:8000 with --npu-cache, --drafter, and --mmproj, then:
 ./target/release/mindfall_runtime \
@@ -99,4 +101,6 @@ This produces a standalone ~17 MB static Rust binary linking `mongreldb-core 0.7
 
 Endpoints exposed:
 - `GET /health` & `GET /v1/models`
-- `POST /v1/chat/completions` (intercepts `<mem_query>`, `<mem_write>`, `<mem_supersede>`, and `<mem_noop/>` transparently mid-stream against MongrelDB)
+- `POST /v1/chat/completions` (intercepts `<mem_query>`, `<mem_write>`, `<mem_supersede>`, and `<mem_noop/>` transparently mid-stream against MongrelDB and returns clean `final_answer` by default; pass `--show-trace` or `MINDFALL_SHOW_TRACE=1` to include raw XML memory spans)
+
+> **Fail-Closed Embedder Contract:** `mindfall_runtime` requires `--embedder-dir <DIR>` (or `MINDFALL_EMBEDDER_DIR` pointing at an extracted `mindfall-p2c-768d.tar.gz`) so databases are never silently created with incompatible 64d hash vectors. Pass `--allow-hash-embedder` only for offline/synthetic testing.

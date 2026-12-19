@@ -7,7 +7,7 @@ use std::thread;
 use mindfall::protocol::MemoryControlOp;
 use mindfall::runtime::{
     HashEmbeddingProvider, MindfallRuntime, RuntimeConfig, ScriptedLlamaBackend, TriPiBackend,
-    TriPiConfig, TriPiMode,
+    TriPiConfig, TriPiMode, TriPiServerEndpoint,
 };
 use mindfall::store::MindfallStore;
 use tempfile::tempdir;
@@ -196,6 +196,10 @@ fn tripi_backend_cli_args_and_server_mid_stream_memory_loop() {
             port,
             model_name: "nemotron-bolt-e4b".into(),
         },
+        server_endpoint: TriPiServerEndpoint::Completions,
+        system_prompt: None,
+        pin_prefix: true,
+        conversation_id: None,
         drafter_path: None,
         drafter_k: Some(3),
         mmproj_path: None,
@@ -221,4 +225,261 @@ fn tripi_backend_cli_args_and_server_mid_stream_memory_loop() {
     assert!(!prompts[1].contains("UNUSED_TAIL"));
     assert!(prompts[2].contains("<mem_result op=\"query\" mode=\"hybrid\" count=\"1\">"));
     assert!(prompts[2].contains("TriPi DFlash k=3 works"));
+}
+
+#[test]
+fn tripi_backend_chat_completions_auto_discovers_model_and_injects_mem_results() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received_bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let bodies_srv = Arc::clone(&received_bodies);
+
+    let srv = thread::spawn(move || {
+        // 1. Handle GET /v1/models discovery request
+        {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.starts_with("GET /v1/models "),
+                "expected GET /v1/models, got: {req}"
+            );
+            let resp_body = serde_json::json!({
+                "object": "list",
+                "data": [{ "id": "mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf", "object": "model" }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+
+        // 2. Handle 3 POST /v1/chat/completions steps
+        let replies = [
+            "Saving <mem_write kind=\"note\" symbol=\"tripi.rs\">TriPi chat alignment works</mem_write> UNUSED_TAIL",
+            " Looking up <mem_query mode=\"hybrid\">chat alignment</mem_query> UNUSED_TAIL_2",
+            " Grounded answer [mem:1]: TriPi chat alignment works.",
+        ];
+        for reply in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 16384];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.starts_with("POST /v1/chat/completions "),
+                "expected POST /v1/chat/completions, got: {req}"
+            );
+            let idx = req.find("\r\n\r\n").unwrap();
+            let body: serde_json::Value = serde_json::from_str(&req[idx + 4..]).unwrap();
+            assert_eq!(
+                body["model"].as_str(),
+                Some("mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf")
+            );
+            assert_eq!(body["enable_thinking"].as_bool(), Some(false));
+            bodies_srv.lock().unwrap().push(body);
+
+            let resp_body = serde_json::json!({
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": reply },
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    let backend = TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: "127.0.0.1".into(),
+            port,
+            model_name: String::new(), // triggers GET /v1/models auto-discovery
+        },
+        server_endpoint: TriPiServerEndpoint::ChatCompletions,
+        system_prompt: Some("You are Mindfall.".into()),
+        pin_prefix: true,
+        conversation_id: None,
+        drafter_path: None,
+        drafter_k: Some(3),
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: Some("nemotron-bolt-e4b-accel-spec".into()),
+        max_tokens_per_step: 128,
+        extra_cli_args: Vec::new(),
+    });
+
+    let mut rt = MindfallRuntime::new(store, backend, Some(embedder), RuntimeConfig::default());
+    let out = rt.run_turn("Verify chat completions loop.").unwrap();
+    srv.join().unwrap();
+
+    assert_eq!(out.events.len(), 2);
+    assert_eq!(rt.backend().step_count(), 3);
+    assert!(out.final_answer.contains("Grounded answer [mem:1]"));
+    assert!(!out.final_answer.contains("UNUSED_TAIL"));
+
+    let bodies = received_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 3);
+    let conv_id = bodies[0]["conversation_id"].as_str().unwrap_or("");
+    assert!(!conv_id.is_empty(), "expected non-empty conversation_id");
+    for b in bodies.iter() {
+        assert_eq!(b["pin_prefix"].as_bool(), Some(true));
+        assert_eq!(b["conversation_id"].as_str(), Some(conv_id));
+    }
+    // Step 1: [system, user]
+    let m0 = bodies[0]["messages"].as_array().unwrap();
+    assert_eq!(m0.len(), 2);
+    assert_eq!(m0[0]["role"], "system");
+    assert_eq!(m0[1]["role"], "user");
+    // Step 2: [system, user, assistant(<mem_write>), user(<mem_result>)]
+    let m1 = bodies[1]["messages"].as_array().unwrap();
+    assert_eq!(m1.len(), 4);
+    assert_eq!(m1[2]["role"], "assistant");
+    assert!(!m1[2]["content"].as_str().unwrap().contains("UNUSED_TAIL"));
+    assert_eq!(m1[3]["role"], "user");
+    assert!(m1[3]["content"]
+        .as_str()
+        .unwrap()
+        .contains("<mem_result op=\"write\" status=\"ok\" id=\"1\""));
+    // Step 3: [..., assistant(<mem_query>), user(<mem_result op="query">)]
+    let m2 = bodies[2]["messages"].as_array().unwrap();
+    assert_eq!(m2.len(), 6);
+    assert!(m2[5]["content"]
+        .as_str()
+        .unwrap()
+        .contains("TriPi chat alignment works"));
+}
+
+#[test]
+fn tripi_backend_surfaces_http_error_body_detail() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = vec![0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let err_body = r#"{"error":{"message":"requested model does not match served model","code":"model_not_found"}}"#;
+        let resp = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 16).unwrap());
+    let backend = TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: "127.0.0.1".into(),
+            port,
+            model_name: "wrong-model".into(),
+        },
+        server_endpoint: TriPiServerEndpoint::ChatCompletions,
+        system_prompt: None,
+        pin_prefix: true,
+        conversation_id: None,
+        drafter_path: None,
+        drafter_k: None,
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: None,
+        max_tokens_per_step: 64,
+        extra_cli_args: Vec::new(),
+    });
+    let mut rt = MindfallRuntime::new(store, backend, None, RuntimeConfig::default());
+    let err = rt.run_turn("hello").unwrap_err().to_string();
+    srv.join().unwrap();
+    assert!(err.contains("400 Bad Request"), "unexpected err: {err}");
+    assert!(
+        err.contains("model_not_found"),
+        "expected error body detail, got: {err}"
+    );
+}
+
+#[test]
+fn mindfall_runtime_cli_fails_closed_without_embedder_and_strips_xml_by_default() {
+    let bin = env!("CARGO_BIN_EXE_mindfall_runtime");
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("cli_test.db");
+
+    // 1. Without --embedder-dir or --allow-hash-embedder, CLI must fail closed (exit 2).
+    let fail_out = std::process::Command::new(bin)
+        .env_remove("MINDFALL_EMBEDDER_DIR")
+        .env_remove("MINDFALL_SHOW_TRACE")
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--scripted",
+            "Hello world",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !fail_out.status.success(),
+        "expected non-zero exit when embedder is omitted"
+    );
+    let fail_stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(
+        fail_stderr.contains("--embedder-dir") && fail_stderr.contains("--allow-hash-embedder"),
+        "unexpected stderr: {fail_stderr}"
+    );
+
+    // 2. With --allow-hash-embedder, stdout returns clean final_answer (no XML control spans).
+    let script = "Storing note. <mem_write kind=\"note\" symbol=\"ux.rs\">clean output</mem_write> Final clean answer.";
+    let ok_out = std::process::Command::new(bin)
+        .env_remove("MINDFALL_EMBEDDER_DIR")
+        .env_remove("MINDFALL_SHOW_TRACE")
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--scripted",
+            script,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "expected success with --allow-hash-embedder, stderr={}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let clean_stdout = String::from_utf8_lossy(&ok_out.stdout);
+    assert!(clean_stdout.contains("Final clean answer."));
+    assert!(
+        !clean_stdout.contains("<mem_write") && !clean_stdout.contains("<mem_result"),
+        "stdout should strip raw XML by default, got: {clean_stdout}"
+    );
+
+    // 3. With --show-trace, stdout includes full XML transcript.
+    let trace_out = std::process::Command::new(bin)
+        .env_remove("MINDFALL_EMBEDDER_DIR")
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--show-trace",
+            "--scripted",
+            script,
+        ])
+        .output()
+        .unwrap();
+    assert!(trace_out.status.success());
+    let trace_stdout = String::from_utf8_lossy(&trace_out.stdout);
+    assert!(trace_stdout.contains("<mem_write"));
+    assert!(trace_stdout.contains("<mem_result"));
 }

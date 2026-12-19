@@ -30,9 +30,11 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.3`).
   PPR graph expansion, RaBitQ quantizer prototype, chronological episodic
   utility EMA).
 - `src/runtime.rs`, `src/bin/mindfall_runtime.rs`: unified native Rust runtime
-  supporting `TriPiBackend` (CLI + HTTP/1.1 with `--drafter --drafter-k 3` and
-  `--mmproj`), feature-gated `llama-ffi` (`llama.h`), `--embedder-dir`,
-  `--ingest-repo`, `--sync-repo`, `--repl`, and OpenAI-compatible `--serve`.
+  supporting `TriPiBackend` (CLI + HTTP/1.1 `POST /v1/chat/completions` with
+  `GET /v1/models` auto-discovery, `enable_thinking: false`, and opt-in
+  `/v1/completions`; `--drafter --drafter-k 3` and `--mmproj`), feature-gated
+  `llama-ffi` (`llama.h`), `--embedder-dir`, `--ingest-repo`, `--sync-repo`,
+  `--repl`, and OpenAI-compatible `--serve`.
 - `src/bin/p1_ladder.rs`: controlled `R0 -> R9` (+ `R7m` MinHash ablation)
   retrieval benchmark harness with paired bootstrap 95% CIs.
 - `tests/`: 10-test P0 correctness suite (`p0_correctness.rs`), plus protocol,
@@ -40,7 +42,8 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.3`).
 - `train/`: strictly offline GPU training, dataset preparation, evaluation, and
   GGUF export scripts (`train_retriever_150m.py`, `train_approach1_lora.py`,
   `eval_approach1.py`, `approach2_cross_attn.py`, `build_v2_grounded_datasets.py`,
-  `squeeze_gguf_2d.py`, `memory_protocol.py`, `test_train_suite.py`).
+  `build_v3_counterfactual_dataset.py`, `squeeze_gguf_2d.py`,
+  `memory_protocol.py`, `test_train_suite.py`).
 - `data_scripts/`: commercial-clean, anti-leakage dataset builders and auditor.
 - `docs/`: architecture, protocol specification, verified benchmarks, and TriPi
   ARM64/NPU deployment guide.

@@ -10,7 +10,7 @@ use mindfall::ingest::{ingest_repo, sync_repo};
 use mindfall::protocol::{ProtocolContext, ProtocolExecutor};
 use mindfall::runtime::{
     HashEmbeddingProvider, LlamaBackend, MindfallRuntime, RuntimeConfig, ScriptedLlamaBackend,
-    TriPiBackend, TriPiConfig, TriPiMode,
+    TriPiBackend, TriPiConfig, TriPiMode, TriPiServerEndpoint,
 };
 use mindfall::store::MindfallStore;
 use mongreldb_core::EmbeddingProvider;
@@ -34,10 +34,13 @@ fn print_usage() {
     println!("OPTIONS:");
     println!("  --db <PATH>           Path to Mindfall MongrelDB store (created if absent)");
     println!(
-        "  --embedder-dir <DIR>  Load Mindfall-P2c-768d Candle BERT embedder (model.safetensors + tokenizer.json)"
+        "  --embedder-dir <DIR>  Load Mindfall-P2c-768d Candle BERT embedder (or set MINDFALL_EMBEDDER_DIR)"
     );
     println!(
-        "  --dim <N>             Embedding dimension when using HashEmbeddingProvider (default: 64)"
+        "  --allow-hash-embedder Explicitly opt into non-semantic HashEmbeddingProvider for offline tests"
+    );
+    println!(
+        "  --dim <N>             Embedding dimension when using --allow-hash-embedder (default: 64)"
     );
     println!("  --tenant <ID>         Tenant ID (default: 1)");
     println!("  --repo <ID>           Default repository ID (default: 1)");
@@ -57,6 +60,9 @@ fn print_usage() {
     println!(
         "  --serve <HOST:PORT>   Run OpenAI-compatible HTTP/1.1 /v1/chat/completions proxy server"
     );
+    println!(
+        "  --show-trace          Include raw <mem_*>/<mem_result> XML spans in output (or MINDFALL_SHOW_TRACE=1)"
+    );
     println!("  --model <GGUF>        GGUF model path (for llama-ffi or --tripi-cli)");
     println!("  --draft-model <GGUF>  Optional speculative draft GGUF (alias: --drafter)");
     println!("  --drafter <GGUF>      Optional TriPi DSpark/DFlash drafter GGUF/dir");
@@ -66,6 +72,9 @@ fn print_usage() {
     println!("  --npu-cache <DIR>     Optional Zhouyi NPU weight cache dir (for --tripi-cli)");
     println!("  --tripi-cli <PATH>    Drive TriPi via tripi-cli binary");
     println!("  --tripi-server <H:P>  Drive TriPi via tripi-server HTTP/1.1 (e.g. 127.0.0.1:8000)");
+    println!(
+        "  --tripi-endpoint <E>  TriPi server endpoint: chat (/v1/chat/completions, default) or completions"
+    );
     println!(
         "  --profile <NAME>      Optional TriPi profile label (e.g. nemotron-bolt-e4b-accel-spec)"
     );
@@ -85,6 +94,7 @@ fn default_now_ns() -> i64 {
 struct CliArgs {
     db: Option<PathBuf>,
     embedder_dir: Option<PathBuf>,
+    allow_hash_embedder: bool,
     dim: Option<u32>,
     tenant_id: i64,
     repo_id: i64,
@@ -97,6 +107,7 @@ struct CliArgs {
     prompt: String,
     repl: bool,
     serve: Option<String>,
+    show_trace: bool,
     model: Option<PathBuf>,
     draft_model: Option<PathBuf>,
     drafter_k: Option<u32>,
@@ -105,6 +116,7 @@ struct CliArgs {
     npu_cache: Option<PathBuf>,
     tripi_cli: Option<PathBuf>,
     tripi_server: Option<String>,
+    tripi_endpoint: TriPiServerEndpoint,
     profile: Option<String>,
     n_ctx: u32,
     n_gpu_layers: i32,
@@ -114,7 +126,10 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut args = std::env::args().skip(1);
     let mut cli = CliArgs {
         db: None,
-        embedder_dir: None,
+        embedder_dir: std::env::var_os("MINDFALL_EMBEDDER_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        allow_hash_embedder: false,
         dim: None,
         tenant_id: 1,
         repo_id: 1,
@@ -127,6 +142,10 @@ fn parse_args() -> Result<CliArgs, String> {
         prompt: "Mindfall session".into(),
         repl: false,
         serve: None,
+        show_trace: matches!(
+            std::env::var("MINDFALL_SHOW_TRACE").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE")
+        ),
         model: None,
         draft_model: None,
         drafter_k: None,
@@ -135,6 +154,7 @@ fn parse_args() -> Result<CliArgs, String> {
         npu_cache: None,
         tripi_cli: None,
         tripi_server: None,
+        tripi_endpoint: TriPiServerEndpoint::ChatCompletions,
         profile: None,
         n_ctx: 4096,
         n_gpu_layers: 0,
@@ -159,6 +179,9 @@ fn parse_args() -> Result<CliArgs, String> {
                     .next()
                     .ok_or("--embedder-dir requires a directory path")?;
                 cli.embedder_dir = Some(PathBuf::from(v));
+            }
+            "--allow-hash-embedder" => {
+                cli.allow_hash_embedder = true;
             }
             "--dim" => {
                 let v = args.next().ok_or("--dim requires an integer")?;
@@ -200,6 +223,9 @@ fn parse_args() -> Result<CliArgs, String> {
             "--serve" => {
                 cli.serve = Some(args.next().ok_or("--serve requires HOST:PORT")?);
             }
+            "--show-trace" => {
+                cli.show_trace = true;
+            }
             "--model" => {
                 cli.model = Some(PathBuf::from(
                     args.next().ok_or("--model requires a GGUF path")?,
@@ -240,6 +266,22 @@ fn parse_args() -> Result<CliArgs, String> {
             "--tripi-server" => {
                 cli.tripi_server = Some(args.next().ok_or("--tripi-server requires HOST:PORT")?);
             }
+            "--tripi-endpoint" => {
+                let v = args
+                    .next()
+                    .ok_or("--tripi-endpoint requires 'chat' or 'completions'")?;
+                cli.tripi_endpoint = match v.as_str() {
+                    "chat" | "chat_completions" | "/v1/chat/completions" => {
+                        TriPiServerEndpoint::ChatCompletions
+                    }
+                    "completions" | "text" | "/v1/completions" => TriPiServerEndpoint::Completions,
+                    _ => {
+                        return Err(format!(
+                            "invalid --tripi-endpoint '{v}' (expected 'chat' or 'completions')"
+                        ))
+                    }
+                };
+            }
             "--profile" => {
                 cli.profile = Some(args.next().ok_or("--profile requires a profile name")?);
             }
@@ -267,7 +309,10 @@ fn open_or_create_store(path: &PathBuf, dim: u32) -> mindfall::Result<MindfallSt
     }
 }
 
-fn run_repl_loop<B: LlamaBackend>(rt: &mut MindfallRuntime<B>) -> mindfall::Result<()> {
+fn run_repl_loop<B: LlamaBackend>(
+    rt: &mut MindfallRuntime<B>,
+    show_trace: bool,
+) -> mindfall::Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut history = String::from(DEFAULT_SYSTEM_PROMPT);
@@ -297,8 +342,12 @@ fn run_repl_loop<B: LlamaBackend>(rt: &mut MindfallRuntime<B>) -> mindfall::Resu
         history.push_str("\nAssistant:\n");
         rt.reset_backend()?;
         let out = rt.run_turn(&history)?;
-        println!("{}", out.full_transcript);
-        history.push_str(&out.full_transcript);
+        if show_trace {
+            println!("{}", out.full_transcript);
+        } else {
+            println!("{}", out.final_answer);
+        }
+        history.push_str(&out.final_answer);
         history.push('\n');
     }
     Ok(())
@@ -360,6 +409,7 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)>
 fn run_http_proxy<B: LlamaBackend>(
     bind_addr: &str,
     rt: &mut MindfallRuntime<B>,
+    show_trace: bool,
 ) -> mindfall::Result<()> {
     let listener = TcpListener::bind(bind_addr)
         .map_err(|e| mindfall::MindfallError::Runtime(format!("bind {bind_addr} failed: {e}")))?;
@@ -415,15 +465,21 @@ fn run_http_proxy<B: LlamaBackend>(
             }
             match rt.run_turn(&prompt) {
                 Ok(out) => {
+                    let content = if show_trace {
+                        &out.full_transcript
+                    } else {
+                        &out.final_answer
+                    };
                     let resp_json = serde_json::json!({
                         "id": format!("chatcmpl-mindfall-{}", default_now_ns()),
                         "object": "chat.completion",
                         "model": "mindfall",
+                        "mindfall_memory_ops": out.events.len(),
                         "choices": [{
                             "index": 0,
                             "message": {
                                 "role": "assistant",
-                                "content": out.full_transcript,
+                                "content": content,
                             },
                             "finish_reason": "stop"
                         }],
@@ -455,13 +511,17 @@ fn dispatch_backend<B: LlamaBackend>(
     mut rt: MindfallRuntime<B>,
 ) -> mindfall::Result<()> {
     if let Some(ref bind_addr) = cli.serve {
-        return run_http_proxy(bind_addr, &mut rt);
+        return run_http_proxy(bind_addr, &mut rt, cli.show_trace);
     }
     if cli.repl {
-        return run_repl_loop(&mut rt);
+        return run_repl_loop(&mut rt, cli.show_trace);
     }
     let out = rt.run_turn(&cli.prompt)?;
-    println!("{}", out.full_transcript);
+    if cli.show_trace {
+        println!("{}", out.full_transcript);
+    } else {
+        println!("{}", out.final_answer);
+    }
     eprintln!(
         "[mindfall_runtime] events={} tokens_generated={} kv_ingested={} kv_pos={}",
         out.events.len(),
@@ -496,8 +556,18 @@ fn main() {
                 process::exit(1);
             }
         }
+    } else if cli.allow_hash_embedder {
+        let dim = cli.dim.unwrap_or(64);
+        eprintln!(
+            "[mindfall_runtime] WARNING: using non-semantic HashEmbeddingProvider (dim={dim}); pass --embedder-dir for Mindfall-P2c-768d"
+        );
+        Arc::new(HashEmbeddingProvider::new(dim))
     } else {
-        Arc::new(HashEmbeddingProvider::new(cli.dim.unwrap_or(64)))
+        eprintln!(
+            "error: --embedder-dir <DIR> (or MINDFALL_EMBEDDER_DIR) is required so databases are not silently created with incompatible 64d hash vectors.\n\
+             Pass --embedder-dir /path/to/mindfall-p2c-768d (or pass --allow-hash-embedder explicitly for offline testing)."
+        );
+        process::exit(2);
     };
 
     let effective_dim = cli.dim.unwrap_or_else(|| embedder.dimension());
@@ -625,13 +695,22 @@ fn main() {
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "nemotron-bolt-e4b".into());
+            .unwrap_or_default();
+        let system_prompt = if !cli.repl && cli.serve.is_none() {
+            Some(DEFAULT_SYSTEM_PROMPT.to_string())
+        } else {
+            None
+        };
         let backend = TriPiBackend::new(TriPiConfig {
             mode: TriPiMode::Server {
                 host: host.to_string(),
                 port,
                 model_name,
             },
+            server_endpoint: cli.tripi_endpoint,
+            system_prompt,
+            pin_prefix: true,
+            conversation_id: None,
             drafter_path: cli.draft_model.clone(),
             drafter_k: cli.drafter_k.or(Some(3)),
             mmproj_path: cli.mmproj.clone(),
@@ -662,6 +741,10 @@ fn main() {
                 binary: tripi_bin.clone(),
                 model_path: model_path.clone(),
             },
+            server_endpoint: TriPiServerEndpoint::ChatCompletions,
+            system_prompt: None,
+            pin_prefix: true,
+            conversation_id: None,
             drafter_path: cli.draft_model.clone(),
             drafter_k,
             mmproj_path: cli.mmproj.clone(),

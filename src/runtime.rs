@@ -4,7 +4,7 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mongreldb_core::{
     EmbeddingError, EmbeddingNormalization, EmbeddingProvider, EmbeddingRequest, EmbeddingResponse,
@@ -223,6 +223,17 @@ impl LlamaBackend for ScriptedLlamaBackend {
     }
 }
 
+/// HTTP endpoint style for `TriPiMode::Server`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TriPiServerEndpoint {
+    /// OpenAI chat completions (`POST /v1/chat/completions`), using `tripi-server`'s
+    /// native chat template rendering, stop strings, and split-prefix KV checkpoints.
+    #[default]
+    ChatCompletions,
+    /// Raw text completions (`POST /v1/completions`).
+    Completions,
+}
+
 /// Transport mode for `TriPiBackend`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TriPiMode {
@@ -231,8 +242,10 @@ pub enum TriPiMode {
         binary: PathBuf,
         model_path: PathBuf,
     },
-    /// Talk HTTP/1.1 `POST /v1/completions` to a running `tripi-server`
-    /// (leveraging split-prefix KV cache reuse across `<mem_result>` injections).
+    /// Talk HTTP/1.1 (`POST /v1/chat/completions` or `POST /v1/completions`) to a
+    /// running `tripi-server` (leveraging split-prefix KV cache reuse across
+    /// `<mem_result>` injections). When `model_name` is empty, `TriPiBackend`
+    /// auto-discovers the served model ID from `GET /v1/models` (or `GET /health`).
     Server {
         host: String,
         port: u16,
@@ -244,6 +257,15 @@ pub enum TriPiMode {
 #[derive(Debug, Clone)]
 pub struct TriPiConfig {
     pub mode: TriPiMode,
+    /// Server HTTP endpoint mode (`ChatCompletions` by default).
+    pub server_endpoint: TriPiServerEndpoint,
+    /// Optional system prompt sent as the initial `system` message in `ChatCompletions` mode.
+    pub system_prompt: Option<String>,
+    /// Pin split-prefix KV checkpoints on `tripi-server` across `<mem_query>` / `<mem_result>` hops.
+    pub pin_prefix: bool,
+    /// Optional explicit conversation ID for `tripi-server` prefix checkpoint scoping
+    /// (auto-generated per session when `None`).
+    pub conversation_id: Option<String>,
     /// Optional DSpark / DFlash / DFlash2 drafter GGUF or directory (`--drafter`).
     pub drafter_path: Option<PathBuf>,
     /// Speculative draft block length (`--drafter-k`, e.g. `3` for `nemotron-bolt-e4b-accel-spec`).
@@ -276,6 +298,10 @@ impl TriPiConfig {
                 binary: tripi_cli.into(),
                 model_path: model_path.into(),
             },
+            server_endpoint: TriPiServerEndpoint::ChatCompletions,
+            system_prompt: None,
+            pin_prefix: true,
+            conversation_id: None,
             drafter_path: Some(drafter_path.into()),
             drafter_k: Some(3),
             mmproj_path,
@@ -338,6 +364,11 @@ impl TriPiConfig {
 pub struct TriPiBackend {
     config: TriPiConfig,
     context: String,
+    chat_messages: Vec<(String, String)>,
+    pending_assistant: String,
+    resolved_model_name: Option<String>,
+    model_discovery_attempted: bool,
+    session_conversation_id: String,
     buffer: Vec<char>,
     cursor: usize,
     needs_generation: bool,
@@ -347,9 +378,18 @@ pub struct TriPiBackend {
 
 impl TriPiBackend {
     pub fn new(config: TriPiConfig) -> Self {
+        let session_conversation_id = config
+            .conversation_id
+            .clone()
+            .unwrap_or_else(|| format!("mindfall-{}", current_wall_clock_ns()));
         Self {
             config,
             context: String::new(),
+            chat_messages: Vec::new(),
+            pending_assistant: String::new(),
+            resolved_model_name: None,
+            model_discovery_attempted: false,
+            session_conversation_id,
             buffer: Vec::new(),
             cursor: 0,
             needs_generation: false,
@@ -368,10 +408,10 @@ impl TriPiBackend {
 
     fn fetch_next_chunk(&mut self) -> Result<String> {
         self.step_count += 1;
-        match &self.config.mode {
+        match self.config.mode.clone() {
             TriPiMode::Cli { binary, .. } => {
                 let args = self.config.build_cli_args(&self.context)?;
-                let output = Command::new(binary).args(&args).output().map_err(|e| {
+                let output = Command::new(&binary).args(&args).output().map_err(|e| {
                     MindfallError::Runtime(format!(
                         "failed to spawn tripi-cli '{}': {e}",
                         binary.display()
@@ -392,20 +432,72 @@ impl TriPiBackend {
                 port,
                 model_name,
             } => {
+                let effective_model = if !model_name.is_empty() {
+                    Some(model_name)
+                } else {
+                    if !self.model_discovery_attempted {
+                        self.model_discovery_attempted = true;
+                        self.resolved_model_name = discover_server_model(&host, port);
+                    }
+                    self.resolved_model_name.clone()
+                };
+
+                let (path, payload_obj) = match self.config.server_endpoint {
+                    TriPiServerEndpoint::ChatCompletions => {
+                        let msgs: Vec<serde_json::Value> = if !self.chat_messages.is_empty() {
+                            self.chat_messages
+                                .iter()
+                                .map(|(role, content)| {
+                                    serde_json::json!({
+                                        "role": role,
+                                        "content": content
+                                    })
+                                })
+                                .collect()
+                        } else {
+                            vec![serde_json::json!({
+                                "role": "user",
+                                "content": self.context
+                            })]
+                        };
+                        let mut obj = serde_json::json!({
+                            "messages": msgs,
+                            "max_tokens": self.config.max_tokens_per_step,
+                            "temperature": 0.0,
+                            "stream": false,
+                            "enable_thinking": false,
+                            "pin_prefix": self.config.pin_prefix,
+                            "conversation_id": self.session_conversation_id
+                        });
+                        if let Some(m) = effective_model.as_deref().filter(|s| !s.is_empty()) {
+                            obj["model"] = serde_json::Value::String(m.to_string());
+                        }
+                        ("/v1/chat/completions", obj)
+                    }
+                    TriPiServerEndpoint::Completions => {
+                        let mut obj = serde_json::json!({
+                            "prompt": self.context,
+                            "max_tokens": self.config.max_tokens_per_step,
+                            "temperature": 0.0,
+                            "stream": false
+                        });
+                        if let Some(m) = effective_model.as_deref().filter(|s| !s.is_empty()) {
+                            obj["model"] = serde_json::Value::String(m.to_string());
+                        }
+                        ("/v1/completions", obj)
+                    }
+                };
+
                 let addr = format!("{host}:{port}");
                 let mut stream = TcpStream::connect(&addr).map_err(|e| {
                     MindfallError::Runtime(format!("failed to connect to tripi-server {addr}: {e}"))
                 })?;
-                let payload = serde_json::json!({
-                    "model": model_name,
-                    "prompt": self.context,
-                    "max_tokens": self.config.max_tokens_per_step,
-                    "temperature": 0.0,
-                    "stream": false
-                })
-                .to_string();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
+
+                let payload = payload_obj.to_string();
                 let req = format!(
-                    "POST /v1/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     payload.len(),
                     payload
                 );
@@ -418,24 +510,66 @@ impl TriPiBackend {
                 })?;
                 let body = extract_http_body(&raw)?;
                 let parsed: serde_json::Value = serde_json::from_slice(body)?;
-                let text = parsed
+                let choice = parsed
                     .get("choices")
                     .and_then(|c| c.as_array())
                     .and_then(|a| a.first())
-                    .and_then(|c| {
-                        c.get("text")
-                            .or_else(|| c.get("message").and_then(|m| m.get("content")))
-                    })
-                    .and_then(|v| v.as_str())
                     .ok_or_else(|| {
-                        MindfallError::Runtime(
-                            "tripi-server response missing choices[0].text".into(),
-                        )
+                        MindfallError::Runtime("tripi-server response missing choices[0]".into())
                     })?;
-                Ok(text.to_string())
+                let content_val = choice
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .or_else(|| choice.get("text"));
+                match content_val {
+                    Some(serde_json::Value::String(s)) => Ok(s.clone()),
+                    Some(serde_json::Value::Null) => Ok(String::new()),
+                    _ => Err(MindfallError::Runtime(
+                        "tripi-server response missing choices[0].message.content / choices[0].text"
+                            .into(),
+                    )),
+                }
             }
         }
     }
+}
+
+fn http_get_json(host: &str, port: u16, path: &str) -> Option<serde_json::Value> {
+    let addr = format!("{host}:{port}");
+    let mut stream = TcpStream::connect(&addr).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).ok()?;
+    let body = extract_http_body(&raw).ok()?;
+    serde_json::from_slice(body).ok()
+}
+
+fn discover_server_model(host: &str, port: u16) -> Option<String> {
+    if let Some(models) = http_get_json(host, port, "/v1/models") {
+        if let Some(id) = models
+            .get("data")
+            .and_then(|d| d.as_array())
+            .and_then(|a| a.first())
+            .and_then(|m| m.get("id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(id.to_string());
+        }
+    }
+    if let Some(health) = http_get_json(host, port, "/health") {
+        if let Some(id) = health
+            .get("model")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(id.to_string());
+        }
+    }
+    None
 }
 
 fn extract_http_body(raw: &[u8]) -> Result<&[u8]> {
@@ -448,12 +582,20 @@ fn extract_http_body(raw: &[u8]) -> Result<&[u8]> {
     let headers = std::str::from_utf8(&raw[..sep])
         .map_err(|_| MindfallError::Runtime("non-UTF-8 HTTP headers from tripi-server".into()))?;
     let status_line = headers.lines().next().unwrap_or("");
+    let body = &raw[sep + 4..];
     if !status_line.contains(" 200 ") && !status_line.ends_with(" 200") {
+        let snippet_raw = String::from_utf8_lossy(body);
+        let snippet: String = snippet_raw.trim().chars().take(512).collect();
+        if snippet.is_empty() {
+            return Err(MindfallError::Runtime(format!(
+                "tripi-server returned HTTP error: {status_line}"
+            )));
+        }
         return Err(MindfallError::Runtime(format!(
-            "tripi-server returned HTTP error: {status_line}"
+            "tripi-server returned HTTP error: {status_line}: {snippet}"
         )));
     }
-    Ok(&raw[sep + 4..])
+    Ok(body)
 }
 
 impl LlamaBackend for TriPiBackend {
@@ -466,8 +608,27 @@ impl LlamaBackend for TriPiBackend {
     }
 
     fn ingest_tokens(&mut self, tokens: &[LlamaToken]) -> Result<()> {
+        let mut segment = String::with_capacity(tokens.len());
         for &tok in tokens {
-            self.context.push(decode_char_token(tok, "TriPiBackend")?);
+            segment.push(decode_char_token(tok, "TriPiBackend")?);
+        }
+        self.context.push_str(&segment);
+        if self.chat_messages.is_empty() {
+            if let Some(sys) = self
+                .config
+                .system_prompt
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                self.chat_messages.push(("system".into(), sys.to_string()));
+            }
+            self.chat_messages.push(("user".into(), segment));
+        } else {
+            let asst = std::mem::take(&mut self.pending_assistant);
+            if !asst.is_empty() {
+                self.chat_messages.push(("assistant".into(), asst));
+            }
+            self.chat_messages.push(("user".into(), segment));
         }
         // Discard any pre-result buffered lookahead so the next decode step is
         // strictly conditioned on the newly injected `<mem_result>`.
@@ -490,6 +651,7 @@ impl LlamaBackend for TriPiBackend {
         let c = self.buffer[self.cursor];
         self.cursor += 1;
         self.context.push(c);
+        self.pending_assistant.push(c);
         self.kv_pos += 1;
         Ok(Some((c as i32) + 1))
     }
@@ -500,6 +662,13 @@ impl LlamaBackend for TriPiBackend {
 
     fn reset_kv(&mut self) -> Result<()> {
         self.context.clear();
+        self.chat_messages.clear();
+        self.pending_assistant.clear();
+        self.session_conversation_id = self
+            .config
+            .conversation_id
+            .clone()
+            .unwrap_or_else(|| format!("mindfall-{}", current_wall_clock_ns()));
         self.buffer.clear();
         self.cursor = 0;
         self.needs_generation = false;
