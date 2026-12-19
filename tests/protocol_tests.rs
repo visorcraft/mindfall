@@ -155,7 +155,9 @@ fn protocol_executes_write_query_supersede_as_of_and_enforces_tenant_isolation()
         )
         .unwrap();
     let id1 = match &w1 {
-        ProtocolOutcome::Write { id, kind, symbol } => {
+        ProtocolOutcome::Write {
+            id, kind, symbol, ..
+        } => {
             assert_eq!(kind, "symbol");
             assert_eq!(symbol, "src/cfg.rs::TIMEOUT");
             *id

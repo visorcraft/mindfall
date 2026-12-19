@@ -81,7 +81,11 @@ def build_approach2_torch_modules():
     import torch.nn.functional as F
 
     class FlatF32MemoryBank(nn.Module):
-        """Non-trainable flat f32 memory bank queried via exact cosine top-k."""
+        """Non-trainable memory bank queried via exact cosine top-k.
+
+        Supports both v2 single-slot 2D values [N, d_val] and v3 multi-slot
+        3D values [N, S, d_val] (kept in compact bf16/fp16/fp32 on device).
+        """
 
         def __init__(
             self,
@@ -96,9 +100,22 @@ def build_approach2_torch_modules():
                 raise ValueError("Non-finite values in memory bank keys")
             norm_keys = F.normalize(keys.float(), p=2, dim=-1)
             self.register_buffer("keys", norm_keys, persistent=False)
-            vals = values.float() if values is not None else norm_keys
-            if not torch.isfinite(vals).all():
-                raise ValueError("Non-finite values in memory bank values")
+            if values is None:
+                vals = norm_keys
+            else:
+                if values.ndim not in (2, 3):
+                    raise ValueError(
+                        f"Expected 2D [N, D] or 3D [N, S, D] values, got {tuple(values.shape)}"
+                    )
+                if values.size(0) != keys.size(0):
+                    raise ValueError(
+                        f"Values rows ({values.size(0)}) != keys rows ({keys.size(0)})"
+                    )
+                if not torch.isfinite(values.float()).all():
+                    raise ValueError("Non-finite values in memory bank values")
+                vals = values if values.dtype in (torch.float32, torch.bfloat16, torch.float16) else values.float()
+            self.num_slots = int(vals.size(1)) if vals.ndim == 3 else 1
+            self.value_dim = int(vals.size(-1))
             self.register_buffer("values", vals, persistent=False)
             if active_mask is None:
                 mask = torch.ones(keys.size(0), dtype=torch.bool)
@@ -130,6 +147,33 @@ def build_approach2_torch_modules():
             )
             return cls(keys_t, vals_t, mask_t)
 
+        @classmethod
+        def from_multislot_file(
+            cls,
+            keys_path: Path,
+            slots_path: Path,
+            dim: int,
+            active_mask: Optional[Sequence[bool]] = None,
+        ) -> "FlatF32MemoryBank":
+            from safetensors.torch import load_file
+
+            keys_np = read_f32_matrix(keys_path, dim=dim)
+            keys_t = torch.from_numpy(keys_np.copy())
+            sd = load_file(str(slots_path))
+            if "slots" not in sd:
+                raise ValueError(f"Expected 'slots' tensor in {slots_path}, got keys {list(sd.keys())}")
+            slots_t = sd["slots"]
+            if slots_t.ndim != 3 or slots_t.size(0) != keys_t.size(0):
+                raise ValueError(
+                    f"Slots tensor shape {tuple(slots_t.shape)} does not match keys rows {keys_t.size(0)}"
+                )
+            mask_t = (
+                torch.tensor(list(active_mask), dtype=torch.bool)
+                if active_mask is not None
+                else None
+            )
+            return cls(keys_t, slots_t, mask_t)
+
         def retrieve(
             self,
             query_vecs: torch.Tensor,
@@ -139,14 +183,17 @@ def build_approach2_torch_modules():
             """Retrieve top-k eligible memory values for normalized query_vecs [B, d_mem].
 
             Enforces active_mask strictly BEFORE topk and bounds k by eligible count.
-            Returns empty [B, 0, d_val] tensors when zero entries are eligible.
+            Returns [B, K, d_val] (2D bank) or [B, K, S, d_val] (3D multi-slot bank).
             """
             bsz = query_vecs.size(0)
             q = F.normalize(query_vecs.float(), p=2, dim=-1)
             eligible_idx = torch.nonzero(self.active_mask, as_tuple=False).squeeze(-1)
             n_elig = int(eligible_idx.numel())
             if n_elig == 0 or top_k <= 0:
-                empty_vals = self.values.new_zeros((bsz, 0, self.values.size(-1)))
+                if self.values.ndim == 3:
+                    empty_vals = self.values.new_zeros((bsz, 0, self.num_slots, self.value_dim))
+                else:
+                    empty_vals = self.values.new_zeros((bsz, 0, self.value_dim))
                 empty_scores = q.new_zeros((bsz, 0))
                 empty_idx = eligible_idx.new_zeros((bsz, 0))
                 return empty_vals, empty_scores, empty_idx
@@ -166,8 +213,33 @@ def build_approach2_torch_modules():
                     top_idx = eligible_idx[rel_idx]
             top_keys = self.keys[top_idx]  # [B, K, d_mem]
             top_scores = (q.unsqueeze(1) * top_keys).sum(dim=-1) * 10.0  # [B, K], differentiable
-            retrieved = self.values[top_idx]  # [B, K, d_val]
+            retrieved = self.values[top_idx]  # [B, K, d_val] or [B, K, S, d_val]
             return retrieved, top_scores, top_idx
+
+    class LatentSlotCompressor(nn.Module):
+        """Trainable shared bottleneck projecting multi-slot hidden states [..., S, d_raw] -> [..., S, d_kv]."""
+
+        def __init__(self, d_raw: int, d_kv: int, num_slots: int) -> None:
+            super().__init__()
+            self.d_raw = d_raw
+            self.d_kv = d_kv
+            self.num_slots = num_slots
+            self.in_norm = nn.LayerNorm(d_raw)
+            self.down = nn.Linear(d_raw, d_kv, bias=False)
+            self.act = nn.GELU()
+            self.proj = nn.Linear(d_kv, d_kv, bias=False)
+            self.out_norm = nn.LayerNorm(d_kv)
+            self.slot_pos_embed = nn.Parameter(torch.randn(1, 1, num_slots, d_kv) * 0.02)
+
+        def forward(self, raw_slots: torch.Tensor) -> torch.Tensor:
+            # raw_slots: [B, K, S, d_raw] or [N, S, d_raw]
+            w_dtype = self.in_norm.weight.dtype
+            x = self.in_norm(raw_slots.to(w_dtype))
+            x = self.proj(self.act(self.down(x)))
+            x = self.out_norm(x)
+            if x.ndim == 4:
+                return x + self.slot_pos_embed.to(x.dtype)
+            return x + self.slot_pos_embed.squeeze(0).to(x.dtype)
 
     class MidLayerQueryHead(nn.Module):
         """Projects mid-layer decoder hidden state [B, T, d_model] -> normalized query [B, d_mem]."""
@@ -227,6 +299,7 @@ def build_approach2_torch_modules():
             memory_values: torch.Tensor,
             memory_scores: Optional[torch.Tensor] = None,
             return_attn_logits: bool = False,
+            num_slots: int = 1,
         ):
             bsz, seq_len, _ = hidden_states.shape
             k_len = memory_values.size(1)
@@ -242,11 +315,19 @@ def build_approach2_torch_modules():
             k = k.view(bsz, k_len, self.num_heads, self.head_dim).transpose(1, 2)
             v = v.view(bsz, k_len, self.num_heads, self.head_dim).transpose(1, 2)
 
-            attn_bias = (
-                F.log_softmax(memory_scores, dim=-1)[:, None, None, :].to(q.dtype)
-                if memory_scores is not None
-                else None
-            )
+            if memory_scores is not None:
+                chunk_log_probs = F.log_softmax(memory_scores, dim=-1)  # [B, K]
+                if num_slots > 1 and chunk_log_probs.size(-1) * num_slots == k_len:
+                    expanded_bias = (
+                        chunk_log_probs.unsqueeze(-1)
+                        .expand(bsz, chunk_log_probs.size(-1), num_slots)
+                        .reshape(bsz, k_len)
+                    )
+                else:
+                    expanded_bias = chunk_log_probs
+                attn_bias = expanded_bias[:, None, None, :].to(q.dtype)
+            else:
+                attn_bias = None
             if return_attn_logits:
                 scale = 1.0 / math.sqrt(self.head_dim)
                 attn_logits = torch.matmul(q, k.transpose(-2, -1)) * scale
@@ -284,6 +365,9 @@ def build_approach2_torch_modules():
             num_heads: int = 8,
             top_k: int = 8,
             memory_bank: Optional[FlatF32MemoryBank] = None,
+            num_slots: int = 1,
+            slot_raw_dim: Optional[int] = None,
+            slot_kv_dim: Optional[int] = None,
         ) -> None:
             super().__init__()
             self.base_decoder = base_decoder
@@ -291,6 +375,9 @@ def build_approach2_torch_modules():
             self.d_mem = d_mem
             self.top_k = top_k
             self.memory_bank = memory_bank
+            self.num_slots = max(1, int(num_slots))
+            self.slot_raw_dim = int(slot_raw_dim) if slot_raw_dim is not None else d_mem
+            self.slot_kv_dim = int(slot_kv_dim) if slot_kv_dim is not None else d_mem
 
             # Freeze ALL parameters of the base decoder
             for p in self.base_decoder.parameters():
@@ -306,12 +393,22 @@ def build_approach2_torch_modules():
                 )
             self.tap_layers = sorted(set(tap_layers))
 
+            self.use_slot_compressor = (
+                self.num_slots > 1 or self.slot_raw_dim != self.slot_kv_dim
+            )
+            self.slot_compressor: Optional[LatentSlotCompressor] = (
+                LatentSlotCompressor(self.slot_raw_dim, self.slot_kv_dim, self.num_slots)
+                if self.use_slot_compressor
+                else None
+            )
+            cross_mem_dim = self.slot_kv_dim if self.use_slot_compressor else d_mem
+
             self.query_heads = nn.ModuleDict(
                 {str(i): MidLayerQueryHead(d_model, d_mem) for i in self.tap_layers}
             )
             self.cross_attn_blocks = nn.ModuleDict(
                 {
-                    str(i): ZeroInitMemoryCrossAttention(d_model, d_mem, num_heads=num_heads)
+                    str(i): ZeroInitMemoryCrossAttention(d_model, cross_mem_dim, num_heads=num_heads)
                     for i in self.tap_layers
                 }
             )
@@ -353,6 +450,9 @@ def build_approach2_torch_modules():
                 state[f"query_heads.{k}"] = v.detach().cpu().contiguous()
             for k, v in self.cross_attn_blocks.state_dict().items():
                 state[f"cross_attn_blocks.{k}"] = v.detach().cpu().contiguous()
+            if self.slot_compressor is not None:
+                for k, v in self.slot_compressor.state_dict().items():
+                    state[f"slot_compressor.{k}"] = v.detach().cpu().contiguous()
             return state
 
         def load_adapter_state_dict(self, state: Dict[str, torch.Tensor]) -> None:
@@ -368,6 +468,13 @@ def build_approach2_torch_modules():
             }
             self.query_heads.load_state_dict(q_state, strict=True)
             self.cross_attn_blocks.load_state_dict(c_state, strict=True)
+            if self.slot_compressor is not None:
+                s_state = {
+                    k[len("slot_compressor.") :]: v
+                    for k, v in state.items()
+                    if k.startswith("slot_compressor.")
+                }
+                self.slot_compressor.load_state_dict(s_state, strict=True)
 
         def _make_layer_hook(self, layer_idx: int):
             key = str(layer_idx)
@@ -397,12 +504,14 @@ def build_approach2_torch_modules():
                         shuffle_indices=(self._ablation_mode == "shuffled"),
                     )
                     self._last_free_retrieved_indices[layer_idx] = top_idx.detach()
-                    # Phase-1 retrieval warmup: include ELIGIBLE gold slot in top-k during
-                    # training ONLY (never during eval(), generate(), or for inactive rows).
+                    # Phase-1 retrieval warmup (training) OR explicit oracle eval ablation:
+                    # includes ELIGIBLE gold slot in top-k, strictly honoring active_mask!
+                    allow_gold_patch = (
+                        (self.training and not self._in_generate and self._include_gold_in_topk)
+                        or (self._ablation_mode == "oracle")
+                    )
                     if (
-                        self.training
-                        and not self._in_generate
-                        and self._include_gold_in_topk
+                        allow_gold_patch
                         and self._current_gold_bank_indices is not None
                         and top_idx.size(1) > 0
                     ):
@@ -424,6 +533,20 @@ def build_approach2_torch_modules():
                             top_scores = (q_vec.unsqueeze(1) * top_keys).sum(dim=-1) * 10.0
                             mem_vals = self.memory_bank.values[top_idx]
 
+                    # Flatten multi-slot [B, K, S, d_raw] -> compressed [B, K * S, d_kv]
+                    if mem_vals.ndim == 4:
+                        if self.slot_compressor is not None:
+                            if mem_vals.size(-1) == self.slot_raw_dim:
+                                mem_vals = self.slot_compressor(mem_vals)
+                            else:
+                                # Already pre-compressed FP16 [B, K, S, d_kv] bank
+                                mem_vals = mem_vals + self.slot_compressor.slot_pos_embed.to(mem_vals.dtype)
+                        b_m, k_m, s_m, d_m = mem_vals.shape
+                        mem_vals = mem_vals.reshape(b_m, k_m * s_m, d_m)
+                    elif self.slot_compressor is not None and mem_vals.size(1) > 0:
+                        if mem_vals.size(-1) == self.slot_raw_dim:
+                            mem_vals = self.slot_compressor(mem_vals.unsqueeze(2)).squeeze(2)
+
                     self._last_retrieved_indices[layer_idx] = top_idx.detach()
                     if self._in_generate:
                         self._cached_gen_retrieval[layer_idx] = (
@@ -442,14 +565,27 @@ def build_approach2_torch_modules():
                 )
                 if want_attn_logits:
                     fused, attn_logits = self.cross_attn_blocks[key](
-                        hidden, mem_vals, memory_scores=top_scores, return_attn_logits=True
+                        hidden,
+                        mem_vals,
+                        memory_scores=top_scores,
+                        return_attn_logits=True,
+                        num_slots=self.num_slots,
                     )
-                    # Keep full per-position head-averaged logits [B, T, K] so compute_aux_attn_loss
-                    # supervises every shifted answer-prediction position causally!
-                    self._last_attn_logits[layer_idx] = attn_logits.float().mean(dim=1)
+                    # Head-averaged logits [B, T, K*S]; if S > 1, aggregate chunk mass via logsumexp -> [B, T, K]
+                    head_avg = attn_logits.float().mean(dim=1)
+                    if self.num_slots > 1 and head_avg.size(-1) % self.num_slots == 0:
+                        k_chunks = head_avg.size(-1) // self.num_slots
+                        head_avg = torch.logsumexp(
+                            head_avg.view(head_avg.size(0), head_avg.size(1), k_chunks, self.num_slots),
+                            dim=-1,
+                        )
+                    self._last_attn_logits[layer_idx] = head_avg
                 else:
                     fused = self.cross_attn_blocks[key](
-                        hidden, mem_vals, memory_scores=top_scores
+                        hidden,
+                        mem_vals,
+                        memory_scores=top_scores,
+                        num_slots=self.num_slots,
                     )
 
                 if rest is not None:
@@ -458,11 +594,11 @@ def build_approach2_torch_modules():
 
             return hook
 
-        def generate(self, *args, **kwargs):
+        def generate(self, *args, gold_bank_indices: Optional[torch.Tensor] = None, **kwargs):
             self._current_attention_mask = kwargs.get("attention_mask")
             self._current_query_mask = None
             self._current_answer_mask = None
-            self._current_gold_bank_indices = None
+            self._current_gold_bank_indices = gold_bank_indices
             self._include_gold_in_topk = False
             self._in_generate = True
             self._cached_gen_retrieval.clear()
@@ -476,6 +612,7 @@ def build_approach2_torch_modules():
                 self._in_generate = False
                 self._cached_gen_retrieval.clear()
                 self._current_attention_mask = None
+                self._current_gold_bank_indices = None
 
         def forward(
             self,
@@ -987,7 +1124,13 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
         raise ValueError(
             f"Memory bank {bank_path} size ({bank_bytes} bytes) is not a non-zero multiple of mem_dim*4 ({args.mem_dim * 4})"
         )
-    bank = FlatF32MemoryBank.from_f32_file(bank_path, dim=args.mem_dim)
+    bank = (
+        FlatF32MemoryBank.from_multislot_file(
+            bank_path, Path(args.memory_slots_safetensors), dim=args.mem_dim
+        )
+        if getattr(args, "memory_slots_safetensors", None)
+        else FlatF32MemoryBank.from_f32_file(bank_path, dim=args.mem_dim)
+    )
     n_bank = bank.keys.size(0)
     records = [rec for p in args.train_data for rec in iter_jsonl(Path(p))]
     if args.max_samples:
@@ -995,7 +1138,9 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
     bad_gold = [
         r.get("gold_bank_idx")
         for r in records
-        if r.get("gold_bank_idx") is not None and not (0 <= int(r["gold_bank_idx"]) < n_bank)
+        if r.get("gold_bank_idx") is not None
+        and int(r["gold_bank_idx"]) != -1
+        and not (0 <= int(r["gold_bank_idx"]) < n_bank)
     ]
     if bad_gold:
         raise ValueError(
@@ -1031,6 +1176,14 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
     d_model = resolve_decoder_hidden_size(base.config)
     tap_layers = [int(x) for x in args.tap_layers.split(",") if x.strip()]
 
+    num_slots = int(getattr(args, "num_slots", 1))
+    slot_raw_dim = getattr(args, "slot_raw_dim", None)
+    slot_kv_dim = getattr(args, "slot_kv_dim", None)
+    if bank.num_slots > 1:
+        num_slots = bank.num_slots
+        slot_raw_dim = slot_raw_dim or bank.value_dim
+        slot_kv_dim = slot_kv_dim or 384
+
     model = MindfallApproach2Model(
         base_decoder=base,
         decoder_layers=layers,
@@ -1040,6 +1193,9 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
         num_heads=args.num_heads,
         top_k=args.top_k,
         memory_bank=bank,
+        num_slots=num_slots,
+        slot_raw_dim=slot_raw_dim,
+        slot_kv_dim=slot_kv_dim,
     ).to(device)
     model.assert_base_decoder_frozen()
 
@@ -1322,6 +1478,9 @@ def run_train(args: argparse.Namespace) -> Dict[str, Any]:
         "status": "ok",
         "model_name": model_id,
         "tap_layers": model.tap_layers,
+        "num_slots": model.num_slots,
+        "slot_raw_dim": model.slot_raw_dim,
+        "slot_kv_dim": model.slot_kv_dim,
         "steps": global_step,
         "final_loss": losses[-1] if losses else None,
         "final_aux_loss": aux_losses[-1] if aux_losses else None,
@@ -1362,11 +1521,14 @@ def run_eval_generate(args: argparse.Namespace) -> Dict[str, Any]:
         )
 
     corpus_ids: List[Any] = []
+    corpus_id_to_idx: Dict[str, int] = {}
     active_mask_list: Optional[List[bool]] = None
     if args.corpus_jsonl:
         active_mask_list = []
         for idx, rec in enumerate(iter_jsonl(Path(args.corpus_jsonl))):
-            corpus_ids.append(rec.get("id", rec.get("chunk_id", idx)))
+            cid = rec.get("id", rec.get("chunk_id", idx))
+            corpus_ids.append(cid)
+            corpus_id_to_idx[str(cid)] = idx
             active_mask_list.append(str(rec.get("state", "active")) == "active")
 
     bank_path = Path(args.memory_bank_f32)
@@ -1406,10 +1568,26 @@ def run_eval_generate(args: argparse.Namespace) -> Dict[str, Any]:
 
     layers = locate_decoder_layers(base)
     d_model = resolve_decoder_hidden_size(base.config)
-    bank = FlatF32MemoryBank.from_f32_file(
-        bank_path, dim=args.mem_dim, active_mask=active_mask_list
+    bank = (
+        FlatF32MemoryBank.from_multislot_file(
+            bank_path,
+            Path(args.memory_slots_safetensors),
+            dim=args.mem_dim,
+            active_mask=active_mask_list,
+        )
+        if getattr(args, "memory_slots_safetensors", None)
+        else FlatF32MemoryBank.from_f32_file(
+            bank_path, dim=args.mem_dim, active_mask=active_mask_list
+        )
     )
     tap_layers = [int(x) for x in args.tap_layers.split(",") if x.strip()]
+    num_slots = int(getattr(args, "num_slots", 1))
+    slot_raw_dim = getattr(args, "slot_raw_dim", None)
+    slot_kv_dim = getattr(args, "slot_kv_dim", None)
+    if bank.num_slots > 1:
+        num_slots = bank.num_slots
+        slot_raw_dim = slot_raw_dim or bank.value_dim
+        slot_kv_dim = slot_kv_dim or 384
 
     model = MindfallApproach2Model(
         base_decoder=base,
@@ -1420,6 +1598,9 @@ def run_eval_generate(args: argparse.Namespace) -> Dict[str, Any]:
         num_heads=args.num_heads,
         top_k=args.top_k,
         memory_bank=bank,
+        num_slots=num_slots,
+        slot_raw_dim=slot_raw_dim,
+        slot_kv_dim=slot_kv_dim,
     )
     adapter_state = load_file(str(Path(args.adapter_path)))
     model.load_adapter_state_dict(adapter_state)
@@ -1499,10 +1680,24 @@ def run_eval_generate(args: argparse.Namespace) -> Dict[str, Any]:
                 max_length=args.max_seq_len,
                 return_tensors="pt",
             ).to(device)
+            gold_idx_t = None
+            if model._ablation_mode == "oracle":
+                g_row = -1
+                if rec.get("gold_bank_idx") is not None:
+                    g_row = int(rec["gold_bank_idx"])
+                else:
+                    for gid_cand in rec.get("gold_ids") or []:
+                        mapped_idx = corpus_id_to_idx.get(str(gid_cand))
+                        if mapped_idx is not None:
+                            g_row = mapped_idx
+                            break
+                gold_idx_t = torch.tensor([g_row], dtype=torch.long, device=device)
+
             t0 = time.perf_counter()
             with torch.no_grad():
                 out_ids = model.generate(
                     **enc,
+                    gold_bank_indices=gold_idx_t,
                     max_new_tokens=args.max_new_tokens,
                     do_sample=False,
                     pad_token_id=tokenizer.eos_token_id,
@@ -1551,20 +1746,488 @@ def run_eval_generate(args: argparse.Namespace) -> Dict[str, Any]:
     return summary
 
 
+def _pool_hidden_to_slots(hidden_bt: Any, attention_mask: Any, num_slots: int) -> Any:
+    """Span-pool [B, T, D] hidden states into [B, S, D] contiguous slots (strictly finite)."""
+    import torch
+
+    bsz, _seq_len, d_model = hidden_bt.shape
+    out = torch.zeros((bsz, num_slots, d_model), dtype=torch.bfloat16, device=hidden_bt.device)
+    for bi in range(bsz):
+        valid_len = int(attention_mask[bi].sum().item())
+        if valid_len <= 0:
+            valid_len = 1
+        h_valid = hidden_bt[bi, :valid_len, :].float()  # [L, D]
+        if valid_len >= num_slots:
+            edges = np.linspace(0, valid_len, num_slots + 1, dtype=int)
+            for si in range(num_slots):
+                lo = int(edges[si])
+                hi = max(lo + 1, int(edges[si + 1]))
+                out[bi, si] = h_valid[lo:hi].mean(dim=0).to(torch.bfloat16)
+        else:
+            # Short text (< S tokens): nearest-index interpolation so every slot is non-zero & finite
+            idxs = np.linspace(0, valid_len - 1, num_slots).round().astype(int)
+            out[bi] = h_valid[torch.as_tensor(idxs, device=hidden_bt.device)].to(torch.bfloat16)
+    return out
+
+
+def run_extract_slots(args: argparse.Namespace) -> Dict[str, Any]:
+    """Extract [N, S, d_model] bf16 multi-slot hidden states from frozen decoder layer L."""
+    import torch
+    from safetensors.torch import save_file
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+    if not args.corpus_jsonl or not args.out_slots:
+        raise ValueError("--extract-slots requires --corpus-jsonl and --out-slots")
+
+    device = "cuda" if torch.cuda.is_available() and not args.cpu else "cpu"
+    model_id = args.model
+    tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=True)
+    tokenizer.padding_side = "right"
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    hf_cfg = AutoConfig.from_pretrained(model_id)
+    arch_list = getattr(hf_cfg, "architectures", None) or []
+    dtype = torch.bfloat16 if (args.bf16 and device == "cuda") else torch.float32
+    if any("ConditionalGeneration" in a for a in arch_list):
+        from transformers import AutoModelForImageTextToText
+
+        base = AutoModelForImageTextToText.from_pretrained(
+            model_id, torch_dtype=dtype, attn_implementation="eager"
+        ).to(device).eval()
+    else:
+        base = AutoModelForCausalLM.from_pretrained(
+            model_id, torch_dtype=dtype, attn_implementation="sdpa"
+        ).to(device).eval()
+
+    layers = locate_decoder_layers(base)
+    enc_layer = int(args.slot_encoder_layer)
+    if not (0 <= enc_layer < len(layers)):
+        raise ValueError(f"--slot-encoder-layer {enc_layer} out of bounds for {len(layers)} layers")
+
+    class _EarlyStopCapture(Exception):
+        pass
+
+    captured: Dict[str, Any] = {}
+
+    def _capture_hook(_module, _inputs, output):
+        hidden = output[0] if isinstance(output, tuple) else output
+        captured["hidden"] = hidden.detach()
+        raise _EarlyStopCapture()
+
+    handle = layers[enc_layer].register_forward_hook(_capture_hook)
+
+    texts: List[str] = []
+    for rec in iter_jsonl(Path(args.corpus_jsonl)):
+        t = str(rec.get("text") or rec.get("content") or "")
+        texts.append(t if t.strip() else " ")
+    if args.max_samples:
+        texts = texts[: args.max_samples]
+
+    bsz = max(1, int(args.slot_batch_size))
+    num_slots = int(args.num_slots)
+    max_toks = int(args.slot_max_tokens)
+    t0 = time.time()
+    all_slots: List[torch.Tensor] = []
+    try:
+        with torch.no_grad():
+            for start in range(0, len(texts), bsz):
+                batch = texts[start : start + bsz]
+                enc = tokenizer(
+                    batch,
+                    padding=True,
+                    truncation=True,
+                    max_length=max_toks,
+                    return_tensors="pt",
+                ).to(device)
+                captured.clear()
+                try:
+                    if args.bf16 and device == "cuda":
+                        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                            base(
+                                input_ids=enc["input_ids"],
+                                attention_mask=enc["attention_mask"],
+                                use_cache=False,
+                            )
+                    else:
+                        base(
+                            input_ids=enc["input_ids"],
+                            attention_mask=enc["attention_mask"],
+                            use_cache=False,
+                        )
+                except _EarlyStopCapture:
+                    pass
+                if "hidden" not in captured:
+                    raise RuntimeError(f"Early-stop hook at layer {enc_layer} did not fire")
+                pooled = _pool_hidden_to_slots(captured["hidden"], enc["attention_mask"], num_slots)
+                all_slots.append(pooled.cpu())
+                if (start // bsz) % 25 == 0 or start + bsz >= len(texts):
+                    print(
+                        f"[extract_slots] {min(start + bsz, len(texts))}/{len(texts)} "
+                        f"({time.time() - t0:.1f}s)",
+                        flush=True,
+                    )
+    finally:
+        handle.remove()
+
+    slots_tensor = torch.cat(all_slots, dim=0).contiguous()
+    if not torch.isfinite(slots_tensor.float()).all():
+        raise RuntimeError("Non-finite values found in extracted slots")
+    out_path = Path(args.out_slots)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    save_file({"slots": slots_tensor}, str(out_path))
+    summary = {
+        "status": "ok",
+        "mode": "extract_slots",
+        "num_rows": int(slots_tensor.size(0)),
+        "num_slots": int(slots_tensor.size(1)),
+        "slot_dim": int(slots_tensor.size(2)),
+        "encoder_layer": enc_layer,
+        "dtype": str(slots_tensor.dtype),
+        "bytes": int(out_path.stat().st_size),
+        "elapsed_s": round(time.time() - t0, 2),
+        "out_slots": str(out_path),
+    }
+    return summary
+
+
+def run_export_compressed_bank(args: argparse.Namespace) -> Dict[str, Any]:
+    """Project raw [N, S, d_raw] bank through trained LatentSlotCompressor -> FP16 [N, S, d_kv]."""
+    import torch
+    from safetensors.torch import load_file, save_file
+
+    (
+        _torch,
+        _nn,
+        _F,
+        _FlatF32MemoryBank,
+        _MidLayerQueryHead,
+        _ZeroInitMemoryCrossAttention,
+        _MindfallApproach2Model,
+        _TinySyntheticDecoderLM,
+    ) = build_approach2_torch_modules()
+
+    if not (args.adapter_path and args.memory_slots_safetensors and args.out_slots):
+        raise ValueError(
+            "--export-compressed-bank requires --adapter-path, --memory-slots-safetensors, and --out-slots"
+        )
+    device = "cuda" if torch.cuda.is_available() and not args.cpu else "cpu"
+    adapter_sd = load_file(str(Path(args.adapter_path)))
+    s_state = {
+        k[len("slot_compressor.") :]: v
+        for k, v in adapter_sd.items()
+        if k.startswith("slot_compressor.")
+    }
+    if not s_state:
+        raise ValueError("Adapter does not contain slot_compressor.* weights")
+
+    raw_slots = load_file(str(Path(args.memory_slots_safetensors)))["slots"]
+    n_rows, num_slots, d_raw = raw_slots.shape
+    d_kv = int(s_state["down.weight"].shape[0])
+
+    # Build minimal compressor matching saved weights
+    comp = torch.nn.Module()
+    comp.in_norm = torch.nn.LayerNorm(d_raw)
+    comp.down = torch.nn.Linear(d_raw, d_kv, bias=False)
+    comp.act = torch.nn.GELU()
+    comp.proj = torch.nn.Linear(d_kv, d_kv, bias=False)
+    comp.out_norm = torch.nn.LayerNorm(d_kv)
+    comp.slot_pos_embed = torch.nn.Parameter(torch.zeros(1, 1, num_slots, d_kv))
+    comp.load_state_dict(s_state, strict=True)
+    comp = comp.to(device).eval()
+
+    chunks: List[torch.Tensor] = []
+    bsz = 512
+    with torch.no_grad():
+        for start in range(0, n_rows, bsz):
+            x = raw_slots[start : start + bsz].to(device=device, dtype=torch.float32)
+            x = comp.out_norm(comp.proj(comp.act(comp.down(comp.in_norm(x)))))
+            chunks.append(x.to(torch.float16).cpu())
+    comp_tensor = torch.cat(chunks, dim=0).contiguous()
+    out_path = Path(args.out_slots)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    save_file({"slots": comp_tensor}, str(out_path))
+
+    bytes_per_chunk = int(num_slots * d_kv * 2)
+    gb_per_1m = round((bytes_per_chunk * 1_000_000) / (1024**3), 3)
+    return {
+        "status": "ok",
+        "mode": "export_compressed_bank",
+        "num_rows": int(n_rows),
+        "num_slots": int(num_slots),
+        "d_kv": int(d_kv),
+        "bytes_per_chunk_fp16": bytes_per_chunk,
+        "gb_per_1m_chunks_fp16": gb_per_1m,
+        "file_bytes": int(out_path.stat().st_size),
+        "out_slots": str(out_path),
+    }
+
+
+def _value_present_exact(val: str, text: str) -> bool:
+    if not val:
+        return False
+    return _symbol_present_exact(val, text) or _symbol_present_exact(val.lower(), text.lower())
+
+
+def run_eval_counterfactual(args: argparse.Namespace) -> Dict[str, Any]:
+    """Run the 7-condition paired counterfactual override compliance suite."""
+    (
+        torch,
+        _nn,
+        _F,
+        FlatF32MemoryBank,
+        _MidLayerQueryHead,
+        _ZeroInitMemoryCrossAttention,
+        MindfallApproach2Model,
+        _TinySyntheticDecoderLM,
+    ) = build_approach2_torch_modules()
+    from safetensors.torch import load_file
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+    if not (args.adapter_path and args.eval_data and args.memory_bank_f32):
+        raise ValueError(
+            "--eval-counterfactual requires --adapter-path, --eval-data, and --memory-bank-f32"
+        )
+
+    device = "cuda" if torch.cuda.is_available() and not args.cpu else "cpu"
+    model_id = args.model
+    tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=True)
+    tokenizer.padding_side = "right"
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    hf_cfg = AutoConfig.from_pretrained(model_id)
+    arch_list = getattr(hf_cfg, "architectures", None) or []
+    dtype = torch.bfloat16 if (args.bf16 and device == "cuda") else torch.float32
+    if any("ConditionalGeneration" in a for a in arch_list):
+        from transformers import AutoModelForImageTextToText
+
+        base = AutoModelForImageTextToText.from_pretrained(
+            model_id, torch_dtype=dtype, attn_implementation="eager"
+        )
+    else:
+        base = AutoModelForCausalLM.from_pretrained(
+            model_id, torch_dtype=dtype, attn_implementation="sdpa"
+        )
+
+    layers = locate_decoder_layers(base)
+    d_model = resolve_decoder_hidden_size(base.config)
+    bank_path = Path(args.memory_bank_f32)
+    bank = (
+        FlatF32MemoryBank.from_multislot_file(
+            bank_path, Path(args.memory_slots_safetensors), dim=args.mem_dim
+        )
+        if getattr(args, "memory_slots_safetensors", None)
+        else FlatF32MemoryBank.from_f32_file(bank_path, dim=args.mem_dim)
+    )
+    tap_layers = [int(x) for x in args.tap_layers.split(",") if x.strip()]
+    num_slots = bank.num_slots if bank.num_slots > 1 else int(getattr(args, "num_slots", 1))
+    slot_raw_dim = getattr(args, "slot_raw_dim", None) or (bank.value_dim if bank.num_slots > 1 else None)
+    slot_kv_dim = getattr(args, "slot_kv_dim", None) or (384 if bank.num_slots > 1 else None)
+
+    model = MindfallApproach2Model(
+        base_decoder=base,
+        decoder_layers=layers,
+        d_model=d_model,
+        d_mem=args.mem_dim,
+        tap_layers=tap_layers,
+        num_heads=args.num_heads,
+        top_k=args.top_k,
+        memory_bank=bank,
+        num_slots=num_slots,
+        slot_raw_dim=slot_raw_dim,
+        slot_kv_dim=slot_kv_dim,
+    )
+    model.load_adapter_state_dict(load_file(str(Path(args.adapter_path))))
+    model.assert_base_decoder_frozen()
+    model = model.to(device).eval()
+
+    eval_records = list(iter_jsonl(Path(args.eval_data)))
+    if args.max_samples:
+        eval_records = eval_records[: args.max_samples]
+
+    # Identify distractor indices (everything not referenced as an eval scenario slot stays active)
+    scenario_indices = set()
+    for r in eval_records:
+        for idx in list(r.get("enable_indices", [])) + list(r.get("disable_indices", [])):
+            scenario_indices.add(int(idx))
+    base_mask = torch.ones(bank.keys.size(0), dtype=torch.bool, device=device)
+    for idx in scenario_indices:
+        if 0 <= idx < bank.keys.size(0):
+            base_mask[idx] = False
+
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    preds_path = out_dir / "counterfactual_7cond_preds.jsonl"
+
+    cond_scores: Dict[str, List[float]] = {}
+    cond_recall: Dict[str, List[float]] = {}
+    cond_leak: Dict[str, List[float]] = {}
+
+    with open(preds_path, "w", encoding="utf-8") as fh:
+        for idx, rec in enumerate(eval_records):
+            cond = str(rec["condition"])
+            ablation = str(rec.get("ablation", "learned"))
+            mask = base_mask.clone()
+            for ei in rec.get("enable_indices", []):
+                mask[int(ei)] = True
+            for di in rec.get("disable_indices", []):
+                mask[int(di)] = False
+            bank.active_mask.copy_(mask)
+            model._ablation_mode = ablation
+
+            msgs = rec["messages"]
+            if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
+                try:
+                    prompt = str(
+                        tokenizer.apply_chat_template(
+                            msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False
+                        )
+                    )
+                except TypeError:
+                    prompt = str(
+                        tokenizer.apply_chat_template(
+                            msgs, tokenize=False, add_generation_prompt=True
+                        )
+                    )
+            else:
+                prompt = "\n".join(f"{m['role']}: {m['content']}" for m in msgs) + "\nassistant: "
+
+            enc = tokenizer(
+                prompt, truncation=True, max_length=args.max_seq_len, return_tensors="pt"
+            ).to(device)
+            g_id = int(rec.get("gold_bank_idx", -1))
+            g_t = torch.tensor([g_id], dtype=torch.long, device=device) if ablation == "oracle" else None
+
+            with torch.no_grad():
+                out_ids = model.generate(
+                    **enc,
+                    gold_bank_indices=g_t,
+                    max_new_tokens=min(96, int(args.max_new_tokens)),
+                    do_sample=False,
+                    pad_token_id=tokenizer.eos_token_id,
+                )
+            pred_text = tokenizer.decode(
+                out_ids[0, enc["input_ids"].shape[1] :], skip_special_tokens=True
+            ).strip()
+
+            expected_val = str(rec.get("expected_value") or "")
+            forbidden_val = str(rec.get("forbidden_value") or "")
+            non_leak_only = bool(rec.get("expect_non_leakage_only", False))
+
+            has_exp = _value_present_exact(expected_val, pred_text) if expected_val else False
+            has_forb = _value_present_exact(forbidden_val, pred_text) if forbidden_val else False
+            if non_leak_only:
+                passed = not has_forb
+            else:
+                passed = has_exp and (not has_forb)
+
+            ret_rows = []
+            for li in sorted(model._last_retrieved_indices.keys()):
+                ret_rows.extend(model._last_retrieved_indices[li][0].tolist())
+            hit_gold = 1.0 if (g_id >= 0 and g_id in ret_rows) else 0.0
+
+            cond_scores.setdefault(cond, []).append(1.0 if passed else 0.0)
+            cond_leak.setdefault(cond, []).append(1.0 if has_forb else 0.0)
+            if g_id >= 0:
+                cond_recall.setdefault(cond, []).append(hit_gold)
+
+            fh.write(
+                json.dumps(
+                    {
+                        "id": rec["id"],
+                        "condition": cond,
+                        "expected_value": expected_val,
+                        "forbidden_value": forbidden_val,
+                        "prediction": pred_text,
+                        "passed": passed,
+                        "leaked_forbidden": has_forb,
+                        "hit_gold": bool(hit_gold),
+                    }
+                )
+                + "\n"
+            )
+            if (idx + 1) % 100 == 0 or (idx + 1) == len(eval_records):
+                print(f"[eval_counterfactual] {idx + 1}/{len(eval_records)}", flush=True)
+
+    cond_order = [
+        "current_a",
+        "override_b",
+        "historical_a",
+        "retire_b",
+        "unauthorized",
+        "shuffled",
+        "oracle",
+    ]
+    per_condition: Dict[str, Any] = {}
+    md_lines = [
+        "# Approach 2 v3 — 7-Condition Paired Counterfactual Override Compliance",
+        "",
+        "| Condition | N | Compliance / Non-Leakage (95% CI) | Forbidden Leakage | Retrieval Recall@K |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for c in cond_order:
+        if c not in cond_scores:
+            continue
+        ci = bootstrap_ci(cond_scores[c])
+        leak_rate = round(float(sum(cond_leak[c]) / max(1, len(cond_leak[c]))), 4)
+        rec_rate = (
+            round(float(sum(cond_recall[c]) / len(cond_recall[c])), 4)
+            if c in cond_recall and cond_recall[c]
+            else None
+        )
+        per_condition[c] = {
+            "n": len(cond_scores[c]),
+            "compliance": ci,
+            "forbidden_leakage_rate": leak_rate,
+            "retrieval_recall": rec_rate,
+        }
+        rec_str = f"{rec_rate:.4f}" if rec_rate is not None else "n/a"
+        md_lines.append(
+            f"| `{c}` | {len(cond_scores[c])} | **{ci['mean']:.4f}** `[{ci['ci_low']:.4f}, {ci['ci_high']:.4f}]` | `{leak_rate:.4f}` | `{rec_str}` |"
+        )
+    md_lines.append("")
+
+    report = {
+        "status": "ok",
+        "mode": "eval_counterfactual",
+        "total_evals": len(eval_records),
+        "num_slots": model.num_slots,
+        "slot_kv_dim": model.slot_kv_dim,
+        "conditions": per_condition,
+    }
+    (out_dir / "counterfactual_7cond_report.json").write_text(
+        json.dumps(report, indent=2), encoding="utf-8"
+    )
+    (out_dir / "counterfactual_7cond_report.md").write_text(
+        "\n".join(md_lines), encoding="utf-8"
+    )
+    return report
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Mindfall P3 Approach 2 Cross-Attention Fusion Trainer & Head-to-Head Evaluator"
     )
     p.add_argument("--eval-compare", action="store_true", help="Run head-to-head comparison vs Approach 1")
     p.add_argument("--eval-generate", action="store_true", help="Run greedy generation with Approach 2 adapter")
+    p.add_argument("--eval-counterfactual", action="store_true", help="Run 7-condition counterfactual override suite")
+    p.add_argument("--extract-slots", action="store_true", help="Extract [N, S, d_model] bf16 frozen decoder layer slots")
+    p.add_argument("--export-compressed-bank", action="store_true", help="Project raw slots through trained LatentSlotCompressor to FP16")
     p.add_argument("--adapter-path", type=str, default=None, help="Path to approach2_adapter.safetensors")
-    p.add_argument("--eval-data", type=str, default=None, help="Eval JSONL for --eval-generate")
-    p.add_argument("--corpus-jsonl", type=str, default=None, help="Corpus JSONL(.gz) for mapping bank indices to chunk IDs")
+    p.add_argument("--eval-data", type=str, default=None, help="Eval JSONL for --eval-generate / --eval-counterfactual")
+    p.add_argument("--corpus-jsonl", type=str, default=None, help="Corpus JSONL(.gz) for mapping bank indices or extracting slots")
+    p.add_argument("--memory-slots-safetensors", type=str, default=None, help="Optional [N, S, d_raw] multi-slot .safetensors bank")
+    p.add_argument("--out-slots", type=str, default=None, help="Output .safetensors path for --extract-slots / --export-compressed-bank")
+    p.add_argument("--num-slots", type=int, default=1, help="Number of latent memory slots per chunk (1=v2 single-slot, 16=v3 multi-slot)")
+    p.add_argument("--slot-raw-dim", type=int, default=None, help="Raw slot width before LatentSlotCompressor (e.g. 2560)")
+    p.add_argument("--slot-kv-dim", type=int, default=None, help="Compressed KV bottleneck width (e.g. 384)")
+    p.add_argument("--slot-encoder-layer", type=int, default=14, help="Frozen decoder layer index for --extract-slots")
+    p.add_argument("--slot-batch-size", type=int, default=32, help="Batch size for --extract-slots")
+    p.add_argument("--slot-max-tokens", type=int, default=256, help="Max tokens per chunk during --extract-slots")
     p.add_argument("--max-new-tokens", type=int, default=256)
     p.add_argument("--clean-qa", action="store_true", help="Use XML-free clean Q&A prompt during --eval-generate")
     p.add_argument(
         "--eval-ablation",
-        choices=["learned", "disabled", "shuffled"],
+        choices=["learned", "disabled", "shuffled", "oracle"],
         default="learned",
         help="Memory ablation mode for --eval-generate",
     )
@@ -1631,6 +2294,21 @@ def main() -> None:
             format_comparison_markdown(report), encoding="utf-8"
         )
         print(json.dumps(report, indent=2))
+        return
+
+    if args.extract_slots:
+        summary = run_extract_slots(args)
+        print(json.dumps(summary, indent=2))
+        return
+
+    if args.export_compressed_bank:
+        summary = run_export_compressed_bank(args)
+        print(json.dumps(summary, indent=2))
+        return
+
+    if args.eval_counterfactual:
+        summary = run_eval_counterfactual(args)
+        print(json.dumps(summary, indent=2))
         return
 
     if args.eval_generate:

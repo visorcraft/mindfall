@@ -75,6 +75,99 @@ pub fn term_id(token: &str) -> u32 {
     (xxh3_64(token.as_bytes()) as u32).max(1)
 }
 
+/// Extract exact high-signal code symbols, scoped paths, CLI flags, error codes,
+/// hex hashes, and non-trivial numeric/version literals for exact-symbol sidecar
+/// boosting and Stage-2 reranking.
+pub fn extract_exact_symbols(text: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '"' | '\'' | '<' | '>' | '`' | '='
+            )
+    }) {
+        let tok = raw.trim_matches(|c: char| {
+            !c.is_alphanumeric() && c != '_' && c != ':' && c != '.' && c != '/' && c != '-'
+        });
+        if tok.len() < 2 {
+            continue;
+        }
+        let is_cli_flag = tok.starts_with("--") && tok.len() >= 4;
+        let is_scoped = tok.contains("::") || tok.contains('/') || tok.contains('_');
+        let is_dotted_code = tok.contains('.')
+            && tok.len() >= 4
+            && !tok.starts_with('.')
+            && !tok.ends_with('.')
+            && tok.chars().any(|c| c.is_alphanumeric());
+        let is_camel = tok.len() >= 4
+            && tok.chars().any(|c| c.is_ascii_lowercase())
+            && tok.chars().any(|c| c.is_ascii_uppercase())
+            && tok.chars().all(|c| c.is_alphanumeric());
+        let is_err_or_const = tok.len() >= 3
+            && tok
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            && tok.chars().any(|c| c.is_ascii_uppercase())
+            && (tok.contains('_') || tok.chars().any(|c| c.is_ascii_digit()));
+        let is_hex_hash = tok.len() >= 7
+            && tok.len() <= 64
+            && tok.chars().all(|c| c.is_ascii_hexdigit())
+            && tok.chars().any(|c| c.is_ascii_digit())
+            && tok.chars().any(|c| c.is_ascii_alphabetic());
+        let is_num_literal = tok.len() >= 2
+            && tok.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && tok.chars().any(|c| c.is_ascii_digit());
+
+        if is_cli_flag
+            || is_scoped
+            || is_dotted_code
+            || is_camel
+            || is_err_or_const
+            || is_hex_hash
+            || is_num_literal
+        {
+            let norm = tok.to_string();
+            if seen.insert(norm.clone()) {
+                out.push(norm);
+            }
+        }
+    }
+    out
+}
+
+/// Encode text into canonical `term_id`-keyed sparse terms with an explicit
+/// boost weight on extracted exact symbols, paths, flags, and constants.
+pub fn encode_boosted_sparse_terms(text: &str, symbol_boost: f32) -> Vec<(u32, f32)> {
+    let tokens = tokenize_code(text);
+    let symbols = extract_exact_symbols(text);
+    if tokens.is_empty() && symbols.is_empty() {
+        return vec![(1, 1.0)];
+    }
+    let mut tf: BTreeMap<u32, f32> = BTreeMap::new();
+    let mut raw_counts: BTreeMap<u32, u32> = BTreeMap::new();
+    for tok in tokens {
+        *raw_counts.entry(term_id(&tok)).or_insert(0) += 1;
+    }
+    for (tid, cnt) in raw_counts {
+        tf.insert(tid, 1.0 + (cnt as f32).ln());
+    }
+    let boost = symbol_boost.max(1.0);
+    for sym in symbols {
+        // Index both exact-case and lowercased symbol term IDs with elevated weight
+        let exact_tid = term_id(&format!("sym:{sym}"));
+        tf.entry(exact_tid)
+            .and_modify(|w| *w = w.max(boost))
+            .or_insert(boost);
+        let lower_tid = term_id(&sym.to_ascii_lowercase());
+        tf.entry(lower_tid)
+            .and_modify(|w| *w += boost * 0.5)
+            .or_insert(boost);
+    }
+    tf.into_iter().collect()
+}
+
 /// Build deduplicated 3-token shingles for MongrelDB's `MinHash` index.
 pub fn shingle_members(text: &str) -> Vec<String> {
     let tokens = tokenize_code(text);

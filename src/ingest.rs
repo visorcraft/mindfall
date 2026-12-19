@@ -11,24 +11,10 @@ use xxhash_rust::xxh3::xxh3_64;
 use crate::error::{MindfallError, Result};
 use crate::schema::{mem_col, MEMORIES_TABLE, VALID_OPEN_END};
 use crate::store::{MemoryInput, MemoryRecord, MindfallStore};
-use crate::tokenizer::tokenize_code;
+use crate::tokenizer::encode_boosted_sparse_terms;
 
 fn encode_sparse_terms(text: &str) -> Vec<(u32, f32)> {
-    let tokens = tokenize_code(text);
-    if tokens.is_empty() {
-        return Vec::new();
-    }
-    let mut tf: HashMap<u32, u32> = HashMap::new();
-    for tok in tokens {
-        let tid = (xxh3_64(tok.as_bytes()) as u32) & 0x00ff_ffff;
-        *tf.entry(tid).or_insert(0) += 1;
-    }
-    let mut terms: Vec<(u32, f32)> = tf
-        .into_iter()
-        .map(|(tid, cnt)| (tid, 1.0 + (cnt as f32).ln()))
-        .collect();
-    terms.sort_by_key(|(tid, _)| *tid);
-    terms
+    encode_boosted_sparse_terms(text, 2.5)
 }
 
 const MAX_FILE_BYTES: usize = 512 * 1024;

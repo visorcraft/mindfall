@@ -1,0 +1,233 @@
+use std::sync::Arc;
+
+use mindfall::protocol::{
+    parse_control_span, MemoryControlOp, ProtocolContext, ProtocolExecutor, ProtocolOutcome,
+};
+use mindfall::reranker::{LexicalSymbolReranker, RerankCandidate, Reranker};
+use mindfall::runtime::{
+    HashEmbeddingProvider, MindfallRuntime, RuntimeConfig, ScriptedLlamaBackend,
+};
+use mindfall::schema::VALID_OPEN_END;
+use mindfall::store::{MemoryInput, MindfallStore};
+use mindfall::tokenizer::{encode_boosted_sparse_terms, extract_exact_symbols};
+use tempfile::tempdir;
+
+#[test]
+fn extract_exact_symbols_captures_code_flags_paths_errors_and_versions() {
+    let text = "In src/store.rs, MindfallStore::supersede_memory failed with ERR_LOCK_CONFLICT \
+                under --drafter-k 3 on mongreldb-core 0.70.3 (commit 8fae1db9a).";
+    let syms = extract_exact_symbols(text);
+    assert!(syms.iter().any(|s| s == "src/store.rs"), "syms={syms:?}");
+    assert!(
+        syms.iter().any(|s| s == "MindfallStore::supersede_memory"),
+        "syms={syms:?}"
+    );
+    assert!(
+        syms.iter().any(|s| s == "ERR_LOCK_CONFLICT"),
+        "syms={syms:?}"
+    );
+    assert!(syms.iter().any(|s| s == "--drafter-k"), "syms={syms:?}");
+    assert!(syms.iter().any(|s| s == "0.70.3"), "syms={syms:?}");
+    assert!(syms.iter().any(|s| s == "8fae1db9a"), "syms={syms:?}");
+}
+
+#[test]
+fn lexical_symbol_reranker_promotes_exact_symbol_over_semantic_distractor() {
+    let rr = LexicalSymbolReranker::default();
+    let cands = vec![
+        RerankCandidate {
+            id: 1,
+            symbol_path: "src/other.rs#chunk0".into(),
+            content: "General retrieval discussion about filtering and vectors.".into(),
+            base_score: 0.95,
+        },
+        RerankCandidate {
+            id: 2,
+            symbol_path: "src/engine.rs#chunk4".into(),
+            content: "fn retrieve_filtered_with_ctx uses ExactVector rerank.".into(),
+            base_score: 0.50,
+        },
+    ];
+    let scores = rr
+        .score(
+            "Where is retrieve_filtered_with_ctx implemented?",
+            &["retrieve_filtered_with_ctx".into(), "ExactVector".into()],
+            &cands,
+        )
+        .unwrap();
+    assert_eq!(scores.len(), 2);
+    assert!(
+        scores[1] > scores[0],
+        "expected exact-symbol hit ({}) > distractor ({})",
+        scores[1],
+        scores[0]
+    );
+}
+
+#[test]
+fn mem_query_symbols_attr_stage2_rerank_and_parent_window_expansion() {
+    let op = parse_control_span(
+        "<mem_query mode=\"hybrid\" symbols=\"ExactVector,retrieve_filtered_with_ctx\" limit=\"2\">vector rerank</mem_query>",
+    )
+    .unwrap();
+    let MemoryControlOp::Query(q) = op else {
+        panic!("expected Query op");
+    };
+    assert_eq!(q.symbols, vec!["ExactVector", "retrieve_filtered_with_ctx"]);
+
+    // Reject empty symbols attribute fail-closed.
+    assert!(
+        parse_control_span("<mem_query mode=\"hybrid\" symbols=\"  , \">test</mem_query>").is_err()
+    );
+
+    let dir = tempdir().unwrap();
+    let store = MindfallStore::create(dir.path(), 32).unwrap();
+    let emb = Arc::new(HashEmbeddingProvider::new(32));
+
+    // Insert 3 sibling chunks of the same file so parent-window expansion can stitch chunk0+chunk1+chunk2
+    for (idx, body) in [
+        "line 1: header setup for engine.rs",
+        "line 2: fn retrieve_filtered_with_ctx handles ExactVector fusion",
+        "line 3: footer post-processing after rerank",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = (idx + 1) as i64;
+        let sym = format!("src/engine.rs#chunk{idx}");
+        store
+            .insert_memory(&MemoryInput {
+                id,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "code".into(),
+                origin_lineage_id: id,
+                symbol_path: sym.clone(),
+                content: (*body).to_string(),
+                dense_vec: Some(emb.embed_one(body)),
+                sparse_terms: encode_boosted_sparse_terms(&format!("{sym} {body}"), 2.5),
+                valid_from_ts: 100,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 100,
+                superseded_by: None,
+            })
+            .unwrap();
+    }
+
+    let exec = ProtocolExecutor::new(
+        &store,
+        Some(emb),
+        ProtocolContext {
+            expand_parent_window: true,
+            ..Default::default()
+        },
+    )
+    .with_reranker(Some(Arc::new(LexicalSymbolReranker::default())));
+
+    let out = exec
+        .execute_span(
+            "<mem_query mode=\"hybrid\" symbols=\"retrieve_filtered_with_ctx,ExactVector\" limit=\"1\">rerank</mem_query>",
+        )
+        .unwrap();
+    let ProtocolOutcome::Query { hits, .. } = out else {
+        panic!("expected Query outcome");
+    };
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, 2);
+    // Parent window expanded chunk1 with chunk0 + chunk2!
+    assert!(hits[0].content.contains("line 1: header setup"));
+    assert!(hits[0].content.contains("retrieve_filtered_with_ctx"));
+    assert!(hits[0].content.contains("line 3: footer post-processing"));
+}
+
+#[test]
+fn write_time_dedup_and_collision_hint_work_fail_closed() {
+    let dir = tempdir().unwrap();
+    let store = MindfallStore::create(dir.path(), 32).unwrap();
+    let emb = Arc::new(HashEmbeddingProvider::new(32));
+    let exec = ProtocolExecutor::new(&store, Some(emb), ProtocolContext::default());
+
+    // 1. First write succeeds with status="ok"
+    let o1 = exec
+        .execute_span(
+            "<mem_write kind=\"note\" symbol=\"cfg::port\">listen_port is 8080</mem_write>",
+        )
+        .unwrap();
+    let xml1 = o1.to_xml();
+    assert!(xml1.contains("status=\"ok\""), "xml1={xml1}");
+    assert!(!xml1.contains("collision_hint"), "xml1={xml1}");
+
+    // 2. Identical repeat write deduplicates without inserting a duplicate row
+    let o2 = exec
+        .execute_span(
+            "<mem_write kind=\"note\" symbol=\"cfg::port\">listen_port is 8080</mem_write>",
+        )
+        .unwrap();
+    let xml2 = o2.to_xml();
+    assert!(xml2.contains("status=\"dedup\""), "xml2={xml2}");
+    assert!(xml2.contains("id=\"1\""), "xml2={xml2}");
+    assert!(store.get_memory(2).unwrap().is_none());
+
+    // 3. Conflicting content on same symbol emits collision_hint pointing to id=1
+    let o3 = exec
+        .execute_span(
+            "<mem_write kind=\"note\" symbol=\"cfg::port\">listen_port is 49173</mem_write>",
+        )
+        .unwrap();
+    let xml3 = o3.to_xml();
+    assert!(xml3.contains("status=\"ok\""), "xml3={xml3}");
+    assert!(
+        xml3.contains("collision_hint=\"existing_id=1"),
+        "expected collision_hint in {xml3}"
+    );
+}
+
+#[test]
+fn speculative_prefetch_fuses_candidates_into_first_mem_query() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let emb = Arc::new(HashEmbeddingProvider::new(32));
+
+    let body = "The canonical DFlash block length for Nemotron-3.5-Bolt-E4B is --drafter-k 3.";
+    store
+        .insert_memory(&MemoryInput {
+            id: 1,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "note".into(),
+            origin_lineage_id: 1,
+            symbol_path: "docs/tripi.md#chunk0".into(),
+            content: body.into(),
+            dense_vec: Some(emb.embed_one(body)),
+            sparse_terms: encode_boosted_sparse_terms(body, 2.5),
+            valid_from_ts: 100,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 100,
+            superseded_by: None,
+        })
+        .unwrap();
+
+    // Model issues a broad query while prompt carries the specific symbol ("DFlash --drafter-k 3")
+    let script =
+        "<mem_query mode=\"hybrid\" limit=\"1\">speculative decoding</mem_query> Done [mem:1].";
+    let backend = ScriptedLlamaBackend::from_script(script);
+    let mut rt = MindfallRuntime::new(
+        Arc::clone(&store),
+        backend,
+        Some(emb),
+        RuntimeConfig {
+            speculative_prefetch: true,
+            ..Default::default()
+        },
+    )
+    .with_reranker(Some(Arc::new(LexicalSymbolReranker::default())));
+
+    let out = rt
+        .run_turn("What is the DFlash --drafter-k 3 setting for Nemotron-3.5-Bolt-E4B?")
+        .unwrap();
+    assert_eq!(out.events.len(), 1);
+    assert!(out.events[0].injected_xml.contains("[mem:1 "));
+    assert!(out.events[0].injected_xml.contains("--drafter-k 3"));
+}

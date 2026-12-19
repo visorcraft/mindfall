@@ -4,10 +4,13 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use mongreldb_core::query::VectorMetric;
 use mongreldb_core::{
     EmbeddingError, EmbeddingNormalization, EmbeddingProvider, EmbeddingRequest, EmbeddingResponse,
+    ExecutionControl, Value,
 };
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -16,8 +19,10 @@ use crate::protocol::{
     extract_next_control_span, format_error_result, has_partial_control_tag, MemoryControlOp,
     ProtocolContext, ProtocolExecutor, ProtocolOutcome,
 };
-use crate::store::MindfallStore;
-use crate::tokenizer::tokenize_code;
+use crate::reranker::Reranker;
+use crate::schema::mem_col;
+use crate::store::{MemoryRecord, MindfallSearch, MindfallStore};
+use crate::tokenizer::{encode_boosted_sparse_terms, tokenize_code};
 
 /// Token identifier compatible with `llama.cpp`'s `llama_token` (`int32_t`).
 pub type LlamaToken = i32;
@@ -966,6 +971,14 @@ pub struct RuntimeConfig {
     /// `<mem_result op="error" .../>` and injected into the KV cache so the LLM
     /// can recover; when `false`, errors abort the turn.
     pub inject_errors_into_kv: bool,
+    /// When `true`, launch a background read-only MongrelDB hybrid lookup on the
+    /// user prompt while LLM prefill/first decode runs, fusing those candidates
+    /// into the Stage-2 reranker when `<mem_query>` lands.
+    pub speculative_prefetch: bool,
+    /// When `true`, expand `#chunkK` hits with adjacent `#chunk(K-1)`/`#chunk(K+1)` siblings.
+    pub expand_parent_window: bool,
+    /// When `true`, deduplicate exact `<mem_write>` repeats and emit collision hints.
+    pub dedup_on_write: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -982,6 +995,9 @@ impl Default for RuntimeConfig {
             default_query_limit: 5,
             candidate_k: 64,
             inject_errors_into_kv: true,
+            speculative_prefetch: true,
+            expand_parent_window: false,
+            dedup_on_write: true,
         }
     }
 }
@@ -1016,6 +1032,7 @@ pub struct MindfallRuntime<B: LlamaBackend> {
     store: Arc<MindfallStore>,
     backend: B,
     embedder: Option<Arc<dyn EmbeddingProvider>>,
+    reranker: Option<Arc<dyn Reranker>>,
     config: RuntimeConfig,
 }
 
@@ -1030,8 +1047,14 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             store,
             backend,
             embedder,
+            reranker: None,
             config,
         }
+    }
+
+    pub fn with_reranker(mut self, reranker: Option<Arc<dyn Reranker>>) -> Self {
+        self.reranker = reranker;
+        self
     }
 
     pub fn store(&self) -> &MindfallStore {
@@ -1081,6 +1104,73 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
     /// injecting deterministic `<mem_result>` tokens straight into the active
     /// `LlamaBackend` KV cache.
     pub fn run_turn(&mut self, prompt: &str) -> Result<RuntimeTurnOutput> {
+        // Launch speculative read-only prompt prefetch in parallel with LLM prefill/first decode.
+        let mut prefetch_handle: Option<thread::JoinHandle<Vec<MemoryRecord>>> =
+            if self.config.speculative_prefetch && !prompt.trim().is_empty() {
+                let store_bg = Arc::clone(&self.store);
+                let emb_bg = self.embedder.clone();
+                let tenant_id = self.config.tenant_id;
+                let repo_id = self.config.default_repo_id;
+                let candidate_k = self.config.candidate_k.max(32);
+                let prompt_bg = prompt.to_string();
+                Some(thread::spawn(move || {
+                    let dense = emb_bg.as_ref().and_then(|p| {
+                        let ctrl = ExecutionControl::new(None);
+                        p.embed(EmbeddingRequest {
+                            texts: &[prompt_bg.as_str()],
+                            control: &ctrl,
+                            trace_id: "mindfall-speculative-prefetch",
+                        })
+                        .ok()
+                        .and_then(|r| r.vectors.into_iter().next())
+                    });
+                    let sparse = encode_boosted_sparse_terms(&prompt_bg, 2.5);
+                    let req = MindfallSearch {
+                        tenant_id,
+                        repo_id: Some(repo_id),
+                        as_of_ts: None,
+                        symbol_prefix: None,
+                        use_fm_for_symbol_prefix: false,
+                        content_contains: None,
+                        dense_query: dense.clone(),
+                        sparse_query: Some(sparse),
+                        minhash_members: None,
+                        rerank_exact_vector: dense.is_some(),
+                        rerank_metric: VectorMetric::Cosine,
+                        rerank_weight: 1.0,
+                        fusion_constant: 60,
+                        limit: 15,
+                        candidate_k,
+                    };
+                    let Ok(hits) = store_bg.search(&req) else {
+                        return Vec::new();
+                    };
+                    let ids: Vec<i64> = hits
+                        .iter()
+                        .filter_map(|h| {
+                            h.cells.iter().find_map(|(cid, val)| {
+                                if *cid == mem_col::ID {
+                                    match val {
+                                        Value::Int64(id) => Some(*id),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .collect();
+                    let Ok(recs) = store_bg.get_memories(&ids) else {
+                        return Vec::new();
+                    };
+                    ids.into_iter()
+                        .filter_map(|id| recs.get(&id).cloned())
+                        .collect()
+                }))
+            } else {
+                None
+            };
+
         let prompt_tokens = self.backend.tokenize(prompt, true)?;
         let mut kv_tokens_ingested = prompt_tokens.len();
         self.backend.ingest_tokens(&prompt_tokens)?;
@@ -1127,10 +1217,24 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             default_limit: self.config.default_query_limit,
                             candidate_k: self.config.candidate_k,
                             touch_stats_on_query: true,
+                            expand_parent_window: self.config.expand_parent_window,
+                            dedup_on_write: self.config.dedup_on_write,
                         },
-                    );
+                    )
+                    .with_reranker(self.reranker.clone());
 
-                    let (outcome, injected_xml) = match executor.execute(&span.op) {
+                    let exec_res = match &span.op {
+                        MemoryControlOp::Query(q) => {
+                            let prefetched = prefetch_handle
+                                .take()
+                                .and_then(|h| h.join().ok())
+                                .unwrap_or_default();
+                            executor.execute_query_with_prefetched(q, &prefetched)
+                        }
+                        _ => executor.execute(&span.op),
+                    };
+
+                    let (outcome, injected_xml) = match exec_res {
                         Ok(out) => {
                             let xml = out.to_xml();
                             (Some(out), xml)

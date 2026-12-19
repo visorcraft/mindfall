@@ -1,0 +1,440 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use candle_core::{DType, Device, Module, Tensor};
+use candle_nn::{linear, Linear, VarBuilder};
+use candle_transformers::models::bert::{BertModel, Config as BertConfig, HiddenAct};
+use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
+
+use crate::error::{MindfallError, Result};
+use crate::tokenizer::{extract_exact_symbols, tokenize_code};
+
+/// Candidate record passed from Stage-1 MongrelDB hybrid retrieval into a Stage-2 reranker.
+#[derive(Debug, Clone)]
+pub struct RerankCandidate {
+    pub id: i64,
+    pub symbol_path: String,
+    pub content: String,
+    pub base_score: f64,
+}
+
+/// Pluggable pure-Rust Stage-2 reranker operating over Stage-1 candidates.
+pub trait Reranker: Send + Sync {
+    /// Score each candidate for `(query, query_symbols)`, returning one finite score per candidate.
+    fn score(
+        &self,
+        query: &str,
+        query_symbols: &[String],
+        candidates: &[RerankCandidate],
+    ) -> Result<Vec<f64>>;
+
+    fn name(&self) -> &str;
+}
+
+/// Zero-dependency pure-Rust Stage-2 exact-symbol and lexical reranker (<1 ms).
+///
+/// Extracts exact code identifiers, file paths, CLI flags, error codes, and numeric
+/// literals from the query and explicit `<mem_query symbols="...">` hints, then fuses
+/// exact-symbol match fidelity with normalized Stage-1 hybrid score.
+#[derive(Debug, Clone)]
+pub struct LexicalSymbolReranker {
+    pub symbol_weight: f64,
+    pub lexical_weight: f64,
+    pub base_weight: f64,
+}
+
+impl Default for LexicalSymbolReranker {
+    fn default() -> Self {
+        Self {
+            symbol_weight: 0.55,
+            lexical_weight: 0.20,
+            base_weight: 0.25,
+        }
+    }
+}
+
+impl LexicalSymbolReranker {
+    pub fn score_candidate(
+        &self,
+        query_syms_exact: &HashSet<String>,
+        query_syms_lower: &HashSet<String>,
+        query_toks: &HashSet<String>,
+        cand: &RerankCandidate,
+        norm_base: f64,
+    ) -> f64 {
+        let sym_score = if query_syms_exact.is_empty() {
+            0.0
+        } else {
+            let mut exact_hits = 0usize;
+            let mut ci_hits = 0usize;
+            let combined = format!("{} {}", cand.symbol_path, cand.content);
+            let combined_lower = combined.to_ascii_lowercase();
+            for sym in query_syms_exact {
+                if combined.contains(sym.as_str()) {
+                    exact_hits += 1;
+                } else if combined_lower.contains(&sym.to_ascii_lowercase()) {
+                    ci_hits += 1;
+                }
+            }
+            let total = query_syms_exact.len() as f64;
+            let exact_ratio = (exact_hits as f64) / total;
+            let ci_ratio = (ci_hits as f64) / total;
+            // Bonus when candidate's symbol_path itself matches a queried symbol
+            let path_bonus = if !cand.symbol_path.is_empty()
+                && query_syms_lower
+                    .iter()
+                    .any(|s| cand.symbol_path.to_ascii_lowercase().contains(s.as_str()))
+            {
+                0.15
+            } else {
+                0.0
+            };
+            (exact_ratio + 0.65 * ci_ratio + path_bonus).min(1.0)
+        };
+
+        let lex_score = if query_toks.is_empty() {
+            0.0
+        } else {
+            let cand_toks: HashSet<String> =
+                tokenize_code(&format!("{} {}", cand.symbol_path, cand.content))
+                    .into_iter()
+                    .collect();
+            let hits = query_toks.iter().filter(|t| cand_toks.contains(*t)).count();
+            (hits as f64) / (query_toks.len() as f64)
+        };
+
+        self.symbol_weight * sym_score
+            + self.lexical_weight * lex_score
+            + self.base_weight * norm_base
+    }
+}
+
+impl Reranker for LexicalSymbolReranker {
+    fn score(
+        &self,
+        query: &str,
+        query_symbols: &[String],
+        candidates: &[RerankCandidate],
+    ) -> Result<Vec<f64>> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut syms_exact: HashSet<String> = extract_exact_symbols(query).into_iter().collect();
+        for s in query_symbols {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                syms_exact.insert(trimmed.to_string());
+            }
+        }
+        let syms_lower: HashSet<String> =
+            syms_exact.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let query_toks: HashSet<String> = tokenize_code(query).into_iter().collect();
+
+        let max_base = candidates
+            .iter()
+            .map(|c| c.base_score)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let min_base = candidates
+            .iter()
+            .map(|c| c.base_score)
+            .fold(f64::INFINITY, f64::min);
+        let span = (max_base - min_base).max(1e-9);
+
+        Ok(candidates
+            .iter()
+            .map(|c| {
+                let norm_base = if (max_base - min_base).abs() < 1e-12 {
+                    1.0
+                } else {
+                    ((c.base_score - min_base) / span).clamp(0.0, 1.0)
+                };
+                self.score_candidate(&syms_exact, &syms_lower, &query_toks, c, norm_base)
+            })
+            .collect())
+    }
+
+    fn name(&self) -> &str {
+        "mindfall-lexical-symbol"
+    }
+}
+
+/// Detect safetensors key prefix (`bert`, `backbone`, `encoder`, or none) for cross-encoder weights.
+fn detect_cross_encoder_prefix(safetensors_path: &Path) -> Result<(Option<String>, bool)> {
+    let bytes = fs::read(safetensors_path)
+        .map_err(|e| MindfallError::Runtime(format!("read {}: {e}", safetensors_path.display())))?;
+    if bytes.len() < 8 {
+        return Err(MindfallError::Runtime(format!(
+            "safetensors file too short: {}",
+            safetensors_path.display()
+        )));
+    }
+    let header_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
+    if bytes.len() < 8 + header_len {
+        return Err(MindfallError::Runtime(format!(
+            "corrupt safetensors header in {}",
+            safetensors_path.display()
+        )));
+    }
+    let header: HashMap<String, serde_json::Value> =
+        serde_json::from_slice(&bytes[8..8 + header_len])
+            .map_err(|e| MindfallError::Runtime(format!("invalid safetensors JSON header: {e}")))?;
+
+    let mut prefix = None;
+    for cand in ["bert", "backbone", "encoder"] {
+        let probe = format!("{cand}.embeddings.word_embeddings.weight");
+        if header.contains_key(&probe) {
+            prefix = Some(cand.to_string());
+            break;
+        }
+    }
+    let pooler_probe = match prefix.as_deref() {
+        Some(p) => format!("{p}.pooler.dense.weight"),
+        None => "pooler.dense.weight".to_string(),
+    };
+    let has_pooler = header.contains_key(&pooler_probe);
+    Ok((prefix, has_pooler))
+}
+
+/// Pure-Rust `candle-transformers` BERT Cross-Encoder Stage-2 Reranker.
+///
+/// Supports standard HuggingFace BERT sequence-classification rerankers such as
+/// `cross-encoder/ms-marco-MiniLM-L-6-v2` (22M) and `BAAI/bge-reranker-base` (110M)
+/// using `model.safetensors` + `config.json` + `tokenizer.json`, blended with
+/// `LexicalSymbolReranker` exact-symbol overlap.
+pub struct CandleCrossEncoderReranker {
+    model: BertModel,
+    pooler: Option<Linear>,
+    classifier: Linear,
+    tokenizer: Tokenizer,
+    device: Device,
+    lexical: LexicalSymbolReranker,
+    cross_weight: f64,
+    model_dir: PathBuf,
+}
+
+impl std::fmt::Debug for CandleCrossEncoderReranker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CandleCrossEncoderReranker")
+            .field("cross_weight", &self.cross_weight)
+            .field("model_dir", &self.model_dir)
+            .finish()
+    }
+}
+
+impl CandleCrossEncoderReranker {
+    pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        let weights_path = dir.join("model.safetensors");
+        let tokenizer_path = dir.join("tokenizer.json");
+        let cfg_path = dir.join("config.json");
+        if !weights_path.exists() {
+            return Err(MindfallError::Runtime(format!(
+                "missing reranker weights: {}",
+                weights_path.display()
+            )));
+        }
+        if !tokenizer_path.exists() {
+            return Err(MindfallError::Runtime(format!(
+                "missing reranker tokenizer: {}",
+                tokenizer_path.display()
+            )));
+        }
+
+        let bert_cfg: BertConfig = if cfg_path.exists() {
+            let raw = fs::read_to_string(&cfg_path)
+                .map_err(|e| MindfallError::Runtime(format!("read {}: {e}", cfg_path.display())))?;
+            serde_json::from_str(&raw)
+                .map_err(|e| MindfallError::Runtime(format!("parse {}: {e}", cfg_path.display())))?
+        } else {
+            BertConfig {
+                vocab_size: 30522,
+                hidden_size: 384,
+                num_hidden_layers: 6,
+                num_attention_heads: 12,
+                intermediate_size: 1536,
+                hidden_act: HiddenAct::Gelu,
+                hidden_dropout_prob: 0.1,
+                max_position_embeddings: 512,
+                type_vocab_size: 2,
+                initializer_range: 0.02,
+                layer_norm_eps: 1e-12,
+                pad_token_id: 0,
+                position_embedding_type: Default::default(),
+                use_cache: false,
+                classifier_dropout: None,
+                model_type: Some("bert".to_string()),
+            }
+        };
+
+        let max_len = bert_cfg.max_position_embeddings.min(512);
+        let mut tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(|e| {
+            MindfallError::Runtime(format!("load tokenizer {}: {e}", tokenizer_path.display()))
+        })?;
+        tokenizer
+            .with_truncation(Some(TruncationParams {
+                max_length: max_len,
+                ..Default::default()
+            }))
+            .map_err(|e| MindfallError::Runtime(format!("reranker truncation: {e}")))?;
+        tokenizer.with_padding(Some(PaddingParams {
+            strategy: PaddingStrategy::BatchLongest,
+            ..Default::default()
+        }));
+
+        let device = Device::Cpu;
+        let (prefix, has_pooler) = detect_cross_encoder_prefix(&weights_path)?;
+        // SAFETY: weights_path is a read-only immutable safetensors checkpoint.
+        let vb_root = unsafe {
+            VarBuilder::from_mmaped_safetensors(
+                std::slice::from_ref(&weights_path),
+                DType::F32,
+                &device,
+            )
+            .map_err(|e| {
+                MindfallError::Runtime(format!("load safetensors {}: {e}", weights_path.display()))
+            })?
+        };
+        let vb_bert = match prefix.as_deref() {
+            Some(p) => vb_root.pp(p),
+            None => vb_root.clone(),
+        };
+        let model = BertModel::load(vb_bert.clone(), &bert_cfg)
+            .map_err(|e| MindfallError::Runtime(format!("load cross-encoder BertModel: {e}")))?;
+        let pooler = if has_pooler {
+            Some(
+                linear(
+                    bert_cfg.hidden_size,
+                    bert_cfg.hidden_size,
+                    vb_bert.pp("pooler.dense"),
+                )
+                .map_err(|e| MindfallError::Runtime(format!("load cross-encoder pooler: {e}")))?,
+            )
+        } else {
+            None
+        };
+        let classifier = linear(bert_cfg.hidden_size, 1, vb_root.pp("classifier"))
+            .map_err(|e| MindfallError::Runtime(format!("load cross-encoder classifier: {e}")))?;
+
+        Ok(Self {
+            model,
+            pooler,
+            classifier,
+            tokenizer,
+            device,
+            lexical: LexicalSymbolReranker::default(),
+            cross_weight: 0.75,
+            model_dir: dir,
+        })
+    }
+
+    fn score_pairs_batch(&self, query: &str, passages: &[String]) -> Result<Vec<f64>> {
+        if passages.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pairs: Vec<(&str, &str)> = passages.iter().map(|p| (query, p.as_str())).collect();
+        let encodings = self
+            .tokenizer
+            .encode_batch(pairs, true)
+            .map_err(|e| MindfallError::Runtime(format!("reranker tokenize failed: {e}")))?;
+        let batch_size = encodings.len();
+        let seq_len = encodings
+            .iter()
+            .map(|e| e.get_ids().len())
+            .max()
+            .unwrap_or(0);
+        if seq_len == 0 {
+            return Ok(vec![0.0; batch_size]);
+        }
+
+        let mut input_ids_flat = Vec::with_capacity(batch_size * seq_len);
+        let mut type_ids_flat = Vec::with_capacity(batch_size * seq_len);
+        let mut mask_flat = Vec::with_capacity(batch_size * seq_len);
+        for enc in &encodings {
+            let ids = enc.get_ids();
+            let tids = enc.get_type_ids();
+            let mask = enc.get_attention_mask();
+            for i in 0..seq_len {
+                input_ids_flat.push(*ids.get(i).unwrap_or(&0));
+                type_ids_flat.push(*tids.get(i).unwrap_or(&0));
+                mask_flat.push(*mask.get(i).unwrap_or(&0));
+            }
+        }
+
+        let input_ids = Tensor::from_vec(input_ids_flat, (batch_size, seq_len), &self.device)
+            .map_err(|e| MindfallError::Runtime(format!("reranker input_ids tensor: {e}")))?;
+        let token_type_ids = Tensor::from_vec(type_ids_flat, (batch_size, seq_len), &self.device)
+            .map_err(|e| {
+            MindfallError::Runtime(format!("reranker token_type_ids tensor: {e}"))
+        })?;
+        let attention_mask = Tensor::from_vec(mask_flat, (batch_size, seq_len), &self.device)
+            .map_err(|e| MindfallError::Runtime(format!("reranker mask tensor: {e}")))?;
+
+        let hidden = self
+            .model
+            .forward(&input_ids, &token_type_ids, Some(&attention_mask))
+            .map_err(|e| MindfallError::Runtime(format!("reranker forward failed: {e}")))?;
+        let cls = hidden
+            .narrow(1, 0, 1)
+            .and_then(|t| t.squeeze(1))
+            .map_err(|e| MindfallError::Runtime(format!("reranker CLS slice: {e}")))?;
+        let pooled = if let Some(ref pooler) = self.pooler {
+            pooler
+                .forward(&cls)
+                .and_then(|t| t.tanh())
+                .map_err(|e| MindfallError::Runtime(format!("reranker pooler forward: {e}")))?
+        } else {
+            cls
+        };
+        let logits = self
+            .classifier
+            .forward(&pooled)
+            .and_then(|t| t.squeeze(1))
+            .map_err(|e| MindfallError::Runtime(format!("reranker classifier forward: {e}")))?;
+        let raw_logits: Vec<f32> = logits
+            .to_vec1()
+            .map_err(|e| MindfallError::Runtime(format!("reranker logits to_vec1: {e}")))?;
+
+        Ok(raw_logits
+            .into_iter()
+            .map(|l| {
+                let x = (l as f64).clamp(-30.0, 30.0);
+                1.0 / (1.0 + (-x).exp())
+            })
+            .collect())
+    }
+}
+
+impl Reranker for CandleCrossEncoderReranker {
+    fn score(
+        &self,
+        query: &str,
+        query_symbols: &[String],
+        candidates: &[RerankCandidate],
+    ) -> Result<Vec<f64>> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let passages: Vec<String> = candidates
+            .iter()
+            .map(|c| {
+                if c.symbol_path.is_empty() {
+                    c.content.clone()
+                } else {
+                    format!("{} | {}", c.symbol_path, c.content)
+                }
+            })
+            .collect();
+        let cross_scores = self.score_pairs_batch(query, &passages)?;
+        let lex_scores = self.lexical.score(query, query_symbols, candidates)?;
+        Ok(cross_scores
+            .into_iter()
+            .zip(lex_scores)
+            .map(|(cs, ls)| self.cross_weight * cs + (1.0 - self.cross_weight) * ls)
+            .collect())
+    }
+
+    fn name(&self) -> &str {
+        "mindfall-candle-cross-encoder"
+    }
+}
