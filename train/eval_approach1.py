@@ -149,20 +149,21 @@ class FlatFileMemoryBank:
         else:
             self.norm_embeddings = None
 
-        # Pre-tokenize for lightweight BM25 / lexical matching
+        # Pre-tokenize docs only; BM25 df/avgdl are computed strictly per eligible
+        # (repo, tenant, as_of, prefix) scope to prevent future-revision IDF leakage.
         self.doc_tokens: List[Counter] = []
-        self.df: Counter = Counter()
-        total_len = 0
+        self.doc_lengths: List[int] = []
+        self._scope_stats_cache: Dict[
+            Tuple[Optional[str], Optional[str], Optional[int], Optional[str]],
+            Tuple[List[int], Counter, float],
+        ] = {}
         for rec in self.records:
             toks = self._tokenize(
                 f"{rec.get('symbol_path', '')} {rec.get('content', '')}"
             )
             cnt = Counter(toks)
             self.doc_tokens.append(cnt)
-            total_len += sum(cnt.values())
-            for t in cnt:
-                self.df[t] += 1
-        self.avgdl = total_len / max(1, len(self.records))
+            self.doc_lengths.append(sum(cnt.values()))
 
     @staticmethod
     def _tokenize(text: str) -> List[str]:
@@ -181,9 +182,13 @@ class FlatFileMemoryBank:
         self,
         rec: Dict[str, Any],
         repo: Optional[str],
+        tenant_id: Optional[str],
         as_of_ts: Optional[int],
         prefix: Optional[str],
     ) -> bool:
+        if tenant_id is not None and tenant_id != "":
+            if str(rec.get("tenant_id", "")) != str(tenant_id):
+                return False
         if repo is not None and repo != "":
             rec_repo = str(rec.get("repo_id", ""))
             if str(repo) != rec_repo:
@@ -202,6 +207,39 @@ class FlatFileMemoryBank:
                 return False
         return True
 
+    def _scope_bm25_stats(
+        self,
+        repo: Optional[str],
+        tenant_id: Optional[str],
+        as_of_ts: Optional[int],
+        prefix: Optional[str],
+    ) -> Tuple[List[int], Counter, float]:
+        key = (repo, tenant_id, as_of_ts, prefix)
+        cached = self._scope_stats_cache.get(key)
+        if cached is not None:
+            return cached
+        elig_idxs: List[int] = []
+        df: Counter = Counter()
+        total_len = 0
+        for idx, rec in enumerate(self.records):
+            if not self._is_eligible(
+                rec,
+                repo=repo,
+                tenant_id=tenant_id,
+                as_of_ts=as_of_ts,
+                prefix=prefix,
+            ):
+                continue
+            elig_idxs.append(idx)
+            cnt = self.doc_tokens[idx]
+            total_len += self.doc_lengths[idx]
+            for t in cnt:
+                df[t] += 1
+        avgdl = total_len / max(1, len(elig_idxs))
+        res = (elig_idxs, df, avgdl)
+        self._scope_stats_cache[key] = res
+        return res
+
     def search(
         self,
         query_text: str,
@@ -214,13 +252,18 @@ class FlatFileMemoryBank:
         default_repo: Optional[str] = None,
         repo_map: Optional[Dict[str, str]] = None,
         allowed_repos: Optional[Set[str]] = None,
+        tenant_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         as_of_ts: Optional[int] = None
-        if mode == "as_of" and as_of:
+        if mode == "as_of":
+            if as_of is None or str(as_of).strip() == "":
+                raise RepoScopeError("protocol_error", "mode='as_of' requires integer as_of timestamp")
             try:
-                as_of_ts = int(as_of)
-            except ValueError:
-                as_of_ts = None
+                as_of_ts = int(str(as_of).strip())
+            except ValueError as exc:
+                raise RepoScopeError(
+                    "protocol_error", f"invalid non-integer as_of timestamp '{as_of}'"
+                ) from exc
 
         resolved_repo = resolve_repo(
             repo,
@@ -228,9 +271,13 @@ class FlatFileMemoryBank:
             repo_map=repo_map,
             allowed_repos=allowed_repos,
         )
+        tenant_s = str(tenant_id) if tenant_id is not None else None
+        elig_idxs, scope_df, scope_avgdl = self._scope_bm25_stats(
+            resolved_repo, tenant_s, as_of_ts, prefix
+        )
 
         q_toks = self._tokenize(query_text)
-        n_docs = max(1, len(self.records))
+        n_docs = max(1, len(elig_idxs))
         k1, b = 1.5, 0.75
 
         dense_scores: Optional[np.ndarray] = None
@@ -238,29 +285,24 @@ class FlatFileMemoryBank:
             qv = query_vec / max(1e-12, float(np.linalg.norm(query_vec)))
             dense_scores = self.norm_embeddings @ qv
 
-        # Single strict filter pass: honor ONLY the emitted prefix and resolved_repo.
-        # Never substitute a gold prefix or widen a failing explicit prefix.
+        # Single strict filter pass over the authorized, temporally eligible subset.
         scored: List[Tuple[float, Optional[float], int]] = []
         q_low = query_text.strip().lower()
-        for idx, rec in enumerate(self.records):
-            if not self._is_eligible(
-                rec, repo=resolved_repo, as_of_ts=as_of_ts, prefix=prefix
-            ):
-                continue
+        for idx in elig_idxs:
+            rec = self.records[idx]
             cnt = self.doc_tokens[idx]
-            dl = sum(cnt.values())
+            dl = self.doc_lengths[idx]
             bm25 = 0.0
             for qt in q_toks:
                 tf = cnt.get(qt, 0)
                 if tf == 0:
                     continue
-                idf = math.log(
-                    1.0 + (n_docs - self.df[qt] + 0.5) / (self.df[qt] + 0.5)
-                )
+                df_val = scope_df[qt]
+                idf = math.log(1.0 + (n_docs - df_val + 0.5) / (df_val + 0.5))
                 bm25 += (
                     idf
                     * (tf * (k1 + 1.0))
-                    / (tf + k1 * (1.0 - b + b * dl / self.avgdl))
+                    / (tf + k1 * (1.0 - b + b * dl / max(1e-9, scope_avgdl)))
                 )
 
             d_score = float(dense_scores[idx]) if dense_scores is not None else None
@@ -751,6 +793,7 @@ def run_closed_loop_single_detailed(
             injection = "\n" + format_error_result("protocol_error", "invalid query syntax") + "\n"
         else:
             q_vec = embed_query_fn(latest.body) if embed_query_fn is not None else None
+            eff_top_k = max(1, min(50, latest.limit)) if latest.limit is not None else top_k
             try:
                 hits = bank.search(
                     query_text=latest.body,
@@ -759,7 +802,7 @@ def run_closed_loop_single_detailed(
                     as_of=latest.as_of,
                     prefix=latest.prefix,
                     query_vec=q_vec,
-                    top_k=top_k,
+                    top_k=eff_top_k,
                     default_repo=default_repo,
                     repo_map=repo_map,
                     allowed_repos=allowed_repos,
@@ -774,7 +817,7 @@ def run_closed_loop_single_detailed(
                         step_ids.append(hid)
                         if hid not in retrieved_ids:
                             retrieved_ids.append(hid)
-                q_syms = sorted(extract_expected_symbols(latest.body))
+                q_syms = sorted(extract_expected_symbols(latest.body) | set(latest.symbols))
                 remaining_hops = max_hops - (hop + 1)
                 low_conf = _compute_low_confidence(
                     hits,

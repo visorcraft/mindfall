@@ -2354,5 +2354,219 @@ class TestPhaseAEvalParityAndSecurity(unittest.TestCase):
             self.assertTrue((Path(td) / "general_capability_results.json").exists())
 
 
+class TestApproach2V6LiteralChannel(unittest.TestCase):
+    @unittest.skipUnless(HAS_TORCH, "torch unavailable")
+    def test_v6_alignment_features_and_clean_right_boundary(self) -> None:
+        import torch
+        import approach2_v6_literal_channel as v6
+
+        # Doc has entity tokens [10, 11] followed by continuation token [12] ("-peer")
+        # at pos 0..2, and followed by non-continuation token [20] (" (") at pos 4..6.
+        # Also include reversed tokens [11, 10] to confirm ordered contiguous runs only!
+        d_ids = torch.tensor([[10, 11, 12, 30, 10, 11, 20, 11, 10]])
+        q_ids = torch.tensor([[10, 11, 99]])
+        d_mask = torch.ones_like(d_ids, dtype=torch.bool)
+        q_mask = torch.ones_like(q_ids, dtype=torch.bool)
+        d_states = torch.randn(1, 9, 16)
+        q_states = torch.randn(1, 3, 16)
+        tok_cont = [[False, False, True, False, False, False, False, False, False]]
+
+        align, mean_cos, q_cov = v6.compute_alignment_features(
+            d_states, d_ids, d_mask, q_states, q_ids, q_mask, tok_is_ident_cont=tok_cont
+        )
+        # f0: exact presence
+        self.assertEqual(align[0, 0, 0].item(), 1.0)
+        self.assertEqual(align[0, 2, 0].item(), 0.0)
+        # f1/f2: left & right bigrams (10, 11)
+        self.assertEqual(align[0, 0, 2].item(), 1.0)
+        self.assertEqual(align[0, 1, 1].item(), 1.0)
+        # f3: normalized run length (2 / 8 = 0.25 for ordered [10,11], 1/8 for reversed [11,10])
+        self.assertAlmostEqual(align[0, 0, 3].item(), 0.25, places=5)
+        self.assertAlmostEqual(align[0, 7, 3].item(), 0.125, places=5)
+        self.assertAlmostEqual(align[0, 8, 3].item(), 0.125, places=5)
+        # f5: clean right boundary (0.0 before "-peer", 1.0 before " (")
+        self.assertEqual(align[0, 0, 5].item(), 0.0)
+        self.assertEqual(align[0, 1, 5].item(), 0.0)
+        self.assertEqual(align[0, 4, 5].item(), 1.0)
+        self.assertEqual(align[0, 5, 5].item(), 1.0)
+        # q_cov: 2 of 3 unique query tokens present
+        self.assertAlmostEqual(q_cov[0].item(), 2.0 / 3.0, places=5)
+        self.assertEqual(mean_cos.shape, (1,))
+
+        # Left-padding safety for f5
+        lp_d_ids = torch.tensor([[0, 0, 10, 11, 12]])
+        lp_d_mask = torch.tensor([[False, False, True, True, True]])
+        lp_cont = [[False, False, False, False, True]]
+        lp_align, _, _ = v6.compute_alignment_features(
+            torch.randn(1, 5, 16), lp_d_ids, lp_d_mask, q_states, q_ids, q_mask, tok_is_ident_cont=lp_cont
+        )
+        self.assertEqual(lp_align[0, 2, 5].item(), 0.0)
+        self.assertEqual(lp_align[0, 3, 5].item(), 0.0)
+
+        # Unrelated doc has 0.0 query token coverage
+        u_ids = torch.tensor([[50, 51, 52]])
+        u_mask = torch.ones_like(u_ids, dtype=torch.bool)
+        _, _, u_cov = v6.compute_alignment_features(
+            torch.randn(1, 3, 16), u_ids, u_mask, q_states, q_ids, q_mask
+        )
+        self.assertEqual(u_cov[0].item(), 0.0)
+
+    @unittest.skipUnless(HAS_TORCH, "torch unavailable")
+    def test_v6_augment_train_doc_preserves_exact_value_slice(self) -> None:
+        import random
+        import approach2_v6_literal_channel as v6
+
+        content = "Deployment note for prod-eu: set batch_limit of config-svc-tr000 = 37796 (owner: ops-core)."
+        s = content.index("37796")
+        e = s + len("37796")
+        distractor = "Service config-svc-tr000-peer (batch_limit) is configured to 99999 in staging."
+        rng = random.Random(7)
+        for mode in ("clean", "prepend_distractor", "append_distractor", "trailing_meta", "prefix_shift"):
+            aug, ns, ne = v6.augment_train_doc_text(content, s, e, distractor, mode, rng)
+            self.assertEqual(aug[ns:ne], "37796")
+            if mode in ("prepend_distractor", "prefix_shift"):
+                self.assertGreater(ns, s)
+            if mode == "trailing_meta":
+                self.assertIn("logged_at=", aug)
+
+        # Entity-targeted hard negative must perturb config-svc-tr000, NOT prod-eu!
+        pert = v6._perturb_entity_suffix(content, "config/config-svc-tr000/rev_b", random.Random(1))
+        self.assertIsNotNone(pert)
+        assert pert is not None
+        self.assertIn("prod-eu", pert)
+        self.assertTrue(any(f"config-svc-tr000{sfx}" in pert for sfx in ("-peer", "-backup", "-alt")))
+
+    @unittest.skipUnless(HAS_TORCH, "torch unavailable")
+    def test_v6_rope_span_reader_masks_gates_and_synthetic_smoke(self) -> None:
+        import torch
+        import approach2_v6_literal_channel as v6
+        import build_v5_counterfactual_dataset as bv5
+
+        # 1. Span target encode/decode round-trip + per-doc length check
+        for s_i, e_i in ((0, 0), (3, 7), (12, 19)):
+            idx = v6.encode_span_target(s_i, e_i, doc_len=24, max_span_len=20)
+            self.assertIsNotNone(idx)
+            assert idx is not None
+            ds, de = v6.decode_span_index(idx - 1, max_span_len=20)
+            self.assertEqual((ds, de), (s_i, e_i))
+        self.assertIsNone(v6.encode_span_target(5, 25, doc_len=24, max_span_len=20))
+
+        # 2. All-masked doc_mask/q_mask rows must remain finite (zero NaNs)
+        reader = v6.CrossAttnSpanReader(
+            d_model=16, hidden_dim=32, n_heads=4, num_layers=2, max_span_len=8, biaffine_dim=16, dropout=0.0
+        )
+        d_s = torch.randn(2, 6, 16)
+        q_s = torch.randn(2, 4, 16)
+        d_mask = torch.tensor([[True, True, True, False, False, False], [False] * 6])
+        q_mask = torch.tensor([[True, True, False, False], [False] * 4])
+        align, q_cos, q_cov = v6.compute_alignment_features(
+            d_s, torch.randint(1, 20, (2, 6)), d_mask, q_s, torch.randint(1, 20, (2, 4)), q_mask
+        )
+        out = reader(d_s, d_mask, q_s, q_mask, align, q_cos, q_cov)
+        self.assertTrue(torch.isfinite(out["joint_logits"]).all().item())
+
+        # 3. Strict v6 pass gates catch stale leakage, trailing_ts, and minimal_pair
+        passing_metrics = {
+            "by_condition_raw": {
+                "current_a": 0.95,
+                "override_b": 0.95,
+                "stress_randomized_wording": 0.85,
+                "stress_prepend_distractor": 0.85,
+                "stress_append_distractor": 0.85,
+                "stress_trailing_ts": 0.85,
+                "stress_minimal_pair": 0.85,
+                "retire_b": 1.0,
+                "unauthorized": 1.0,
+                "neg_unrelated_doc": 0.99,
+            },
+            "by_condition_counts": {k: 100 for k in (
+                "current_a", "override_b", "stress_randomized_wording",
+                "stress_prepend_distractor", "stress_append_distractor",
+                "stress_trailing_ts", "stress_minimal_pair", "retire_b",
+                "unauthorized", "neg_unrelated_doc",
+            )},
+            "override_b_by_family_raw": {f: 0.9 for f in bv5.FAMILIES},
+            "paired_ab_swap_accuracy_raw": 0.85,
+            "boundary_leakage_total": 0,
+            "unrelated_abstention_leakage_total": 0,
+            "positive_stale_leakage_total": 0,
+            "memory_off_max_diff": 0.0,
+        }
+        self.assertTrue(v6.check_v6_pass_gates(passing_metrics)["all_passed"])
+        stale_bad = {**passing_metrics, "positive_stale_leakage_total": 1}
+        self.assertFalse(v6.check_v6_pass_gates(stale_bad)["all_passed"])
+        ts_bad = {**passing_metrics, "by_condition_raw": {**passing_metrics["by_condition_raw"], "stress_trailing_ts": 0.5}}
+        self.assertFalse(v6.check_v6_pass_gates(ts_bad)["all_passed"])
+
+        # 4. Empty-set fail-closed abstention on both Variant A & Variant B
+        empty_t = torch.empty((0,), dtype=torch.long)
+        empty_ro = {
+            "joint_logits": torch.tensor([[0.0]]),
+            "flat_spans": torch.zeros((1, 0)),
+        }
+        self.assertEqual(
+            v6.decode_v6_variant_a_pointer_cursor(empty_ro, empty_t, lambda _ids: "BAD"),
+            bv5.ABSTAIN_ANSWER,
+        )
+        self.assertEqual(
+            v6.decode_v6_variant_b_atomic_span(empty_ro, empty_t, lambda _ids: "BAD"),
+            bv5.ABSTAIN_ANSWER,
+        )
+
+        # 5. Synthetic smoke run on CPU asserts finite decreasing loss
+        with tempfile.TemporaryDirectory() as td:
+            args = v6.build_arg_parser().parse_args(
+                ["--output-dir", td, "--synthetic-smoke", "--cpu"]
+            )
+            rep = v6.run_trial2_v6(args)
+            self.assertEqual(rep["status"], "ok")
+            self.assertEqual(rep["memory_off_max_diff"], 0.0)
+            self.assertLess(rep["final_loss"], rep["first_loss"])
+            self.assertTrue((Path(td) / "trial2_v6_literal_channel_report.json").exists())
+
+    def test_chronological_bm25_and_protocol_parity_and_json_grader(self) -> None:
+        import eval_general_capability as egc
+
+        # 1. Protocol accepts symbols + limit and rejects malformed as_of/limit
+        qs = mp.parse_mem_queries(
+            '<mem_query mode="exact" symbols="Foo,Bar" limit="3">lookup</mem_query>'
+        )
+        self.assertEqual(len(qs), 1)
+        self.assertTrue(qs[0].valid)
+        self.assertEqual(qs[0].symbols, ("Foo", "Bar"))
+        self.assertEqual(qs[0].limit, 3)
+
+        bad_ts = mp.parse_mem_queries('<mem_query mode="as_of" as_of="not_a_number">q</mem_query>')
+        self.assertFalse(bad_ts[0].valid)
+        bad_lim = mp.parse_mem_queries('<mem_query mode="hybrid" limit="0">q</mem_query>')
+        self.assertFalse(bad_lim[0].valid)
+
+        # 2. Chronological BM25 df/avgdl excludes future-revision documents
+        c_old = [
+            {"id": 1, "repo_id": 1, "state": "superseded", "symbol_path": "a", "content": "alpha token", "valid_from_ts": 10, "valid_to_ts": 100},
+            {"id": 2, "repo_id": 1, "state": "superseded", "symbol_path": "b", "content": "beta token", "valid_from_ts": 10, "valid_to_ts": 100},
+        ]
+        c_with_future = c_old + [
+            {"id": 3, "repo_id": 1, "state": "active", "symbol_path": "c", "content": "alpha alpha alpha", "valid_from_ts": 200, "valid_to_ts": 9999},
+            {"id": 4, "repo_id": 1, "state": "active", "symbol_path": "d", "content": "alpha gamma", "valid_from_ts": 200, "valid_to_ts": 9999},
+        ]
+        b1 = ev1.FlatFileMemoryBank(c_old)
+        b2 = ev1.FlatFileMemoryBank(c_with_future)
+        h1 = b1.search("alpha", mode="as_of", as_of="50", default_repo="1")
+        h2 = b2.search("alpha", mode="as_of", as_of="50", default_repo="1")
+        self.assertEqual([h["id"] for h in h1], [1])
+        self.assertEqual([h["id"] for h in h2], [1])
+        self.assertEqual(h1[0]["_score"], h2[0]["_score"])
+
+        with self.assertRaises(ev1.RepoScopeError):
+            b2.search("alpha", mode="as_of", as_of="bad", default_repo="1")
+
+        # 3. JSON-only grader rejects surrounding prose
+        g = egc._grade_json_keys(("city", "temp_c"))
+        self.assertTrue(g('{"city": "Bangkok", "temp_c": 31}'))
+        self.assertTrue(g('```json\n{"city": "Bangkok", "temp_c": 31}\n```'))
+        self.assertFalse(g('Here is the JSON: {"city": "Bangkok", "temp_c": 31}'))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

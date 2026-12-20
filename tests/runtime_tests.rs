@@ -1129,3 +1129,50 @@ fn test_tripi_continuation_mode_inline_vs_fallback() {
         assert_eq!(rt.backend().continuation_mode(), expected_mode);
     }
 }
+
+#[test]
+fn test_read_only_mode_rejects_write_and_supersede() {
+    use mindfall::store::MemoryInput;
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    store
+        .insert_memory(&MemoryInput {
+            id: 1,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "note".into(),
+            origin_lineage_id: 1,
+            symbol_path: "orig".into(),
+            content: "safe fact".into(),
+            dense_vec: Some(vec![0.1; 32]),
+            sparse_terms: vec![(1, 1.0)],
+            valid_from_ts: 1,
+            valid_to_ts: i64::MAX,
+            ingested_at: 1,
+            superseded_by: None,
+        })
+        .unwrap();
+
+    let backend = ScriptedLlamaBackend::from_script(
+        "<mem_query mode=\"hybrid\">safe fact</mem_query><mem_write kind=\"note\" symbol=\"x\">bad</mem_write><mem_supersede id=\"1\">bad</mem_supersede><mem_noop/>",
+    );
+    let cfg = RuntimeConfig {
+        allow_mutations: false,
+        inject_errors_into_kv: true,
+        ..Default::default()
+    };
+    let mut rt = MindfallRuntime::new(store.clone(), backend, Some(embedder), cfg);
+    let out = rt.run_turn("check").unwrap();
+    assert_eq!(out.events.len(), 4);
+    assert!(out.events[0].outcome.is_some());
+    assert!(out.events[1].injected_xml.contains("op=\"error\""));
+    assert!(out.events[1].injected_xml.contains("unauthorized"));
+    assert!(out.events[2].injected_xml.contains("op=\"error\""));
+    assert!(out.events[2].injected_xml.contains("unauthorized"));
+    assert!(out.events[3].outcome.is_some());
+    assert!(store.get_memory(2).unwrap().is_none());
+    assert_eq!(store.get_memory(1).unwrap().unwrap().state, "active");
+}

@@ -96,6 +96,24 @@ class ParsedMemQuery:
     def prefix(self) -> Optional[str]:
         return self.attrs.get("prefix")
 
+    @property
+    def symbols(self) -> Tuple[str, ...]:
+        raw = self.attrs.get("symbols", "").strip()
+        if not raw:
+            return ()
+        return tuple(s.strip() for s in raw.split(",") if s.strip())
+
+    @property
+    def limit(self) -> Optional[int]:
+        raw = self.attrs.get("limit", "").strip()
+        if not raw:
+            return None
+        try:
+            val = int(raw)
+        except ValueError:
+            return None
+        return val if val > 0 else None
+
 
 @dataclass(frozen=True)
 class ParsedMemSupersede:
@@ -170,7 +188,19 @@ def parse_mem_queries(text: str) -> List[ParsedMemQuery]:
             as_of = attrs.get("as_of", "").strip()
             if not as_of:
                 errors.append("mode='as_of' requires non-empty as_of attribute")
-        allowed_keys = {"mode", "repo", "as_of", "prefix", "limit", "kind"}
+            else:
+                try:
+                    int(as_of)
+                except ValueError:
+                    errors.append(f"mode='as_of' requires integer as_of, got {as_of!r}")
+        if "limit" in attrs:
+            lim_raw = attrs["limit"].strip()
+            try:
+                if int(lim_raw) <= 0:
+                    errors.append(f"limit must be positive integer, got {lim_raw!r}")
+            except ValueError:
+                errors.append(f"invalid limit attribute: {lim_raw!r}")
+        allowed_keys = {"mode", "repo", "as_of", "prefix", "limit", "symbols", "kind"}
         for k in attrs:
             if k not in allowed_keys:
                 errors.append(f"unknown attribute: {k}")

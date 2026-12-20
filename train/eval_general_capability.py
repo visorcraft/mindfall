@@ -65,11 +65,12 @@ def _grade_keywords(required_all: Tuple[str, ...]) -> Callable[[str], bool]:
 
 def _grade_json_keys(keys: Tuple[str, ...]) -> Callable[[str], bool]:
     def _fn(out: str) -> bool:
-        m = re.search(r"\{[^{}]*\}", out, flags=re.DOTALL)
-        if not m:
-            return False
+        s = out.strip()
+        fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", s, flags=re.DOTALL | re.IGNORECASE)
+        if fence:
+            s = fence.group(1).strip()
         try:
-            obj = json.loads(m.group(0))
+            obj = json.loads(s)
         except json.JSONDecodeError:
             return False
         return isinstance(obj, dict) and set(obj.keys()) == set(keys)

@@ -1047,6 +1047,9 @@ pub struct RuntimeConfig {
     pub evidence_format: crate::protocol::EvidenceFormat,
     /// When `true`, deduplicate exact `<mem_write>` repeats and emit collision hints.
     pub dedup_on_write: bool,
+    /// When `false`, model-emitted `<mem_write>` and `<mem_supersede>` ops fail
+    /// closed with `authorization_error` while `<mem_query>` and `<mem_noop/>` continue.
+    pub allow_mutations: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -1067,6 +1070,7 @@ impl Default for RuntimeConfig {
             expand_parent_window: false,
             evidence_format: crate::protocol::EvidenceFormat::Full,
             dedup_on_write: true,
+            allow_mutations: true,
         }
     }
 }
@@ -1309,6 +1313,13 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     .with_reranker(self.reranker.clone());
 
                     let exec_res = match &span.op {
+                        MemoryControlOp::Write(_) | MemoryControlOp::Supersede(_)
+                            if !self.config.allow_mutations =>
+                        {
+                            Err(MindfallError::Authorization(
+                                "memory mutations are disabled in read-only mode".into(),
+                            ))
+                        }
                         MemoryControlOp::Query(q) if q.mode != QueryMode::Exact => {
                             let prefetched_rids = match prefetch_rx.take() {
                                 Some(rx) => match rx.recv_timeout(Duration::from_millis(50)) {

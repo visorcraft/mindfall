@@ -72,6 +72,9 @@ fn print_usage() {
         "  --api-key <SECRET>    Bearer API key for --serve (or MINDFALL_API_KEY; required on non-loopback binds)"
     );
     println!(
+        "  --allow-writes        Allow model-emitted <mem_write>/<mem_supersede> in --serve (default: read-only)"
+    );
+    println!(
         "  --show-trace          Include raw <mem_*>/<mem_result> XML spans in output (or MINDFALL_SHOW_TRACE=1)"
     );
     println!("  --model <GGUF>        GGUF model path (for llama-ffi or --tripi-cli)");
@@ -123,6 +126,7 @@ struct CliArgs {
     repl: bool,
     serve: Option<String>,
     api_key: Option<String>,
+    allow_writes: bool,
     show_trace: bool,
     model: Option<PathBuf>,
     draft_model: Option<PathBuf>,
@@ -167,6 +171,7 @@ fn parse_args() -> Result<CliArgs, String> {
         api_key: std::env::var("MINDFALL_API_KEY")
             .ok()
             .filter(|v| !v.is_empty()),
+        allow_writes: false,
         show_trace: matches!(
             std::env::var("MINDFALL_SHOW_TRACE").as_deref(),
             Ok("1") | Ok("true") | Ok("TRUE")
@@ -278,6 +283,9 @@ fn parse_args() -> Result<CliArgs, String> {
                     return Err("--api-key cannot be empty".into());
                 }
                 cli.api_key = Some(v);
+            }
+            "--allow-writes" => {
+                cli.allow_writes = true;
             }
             "--show-trace" => {
                 cli.show_trace = true;
@@ -959,6 +967,11 @@ fn main() {
         speculative_prefetch: cli.reranker_dir.is_some(),
         expand_parent_window: cli.parent_window,
         evidence_format,
+        allow_mutations: if cli.serve.is_some() {
+            cli.allow_writes
+        } else {
+            true
+        },
         ..Default::default()
     };
 
