@@ -1,0 +1,610 @@
+#!/usr/bin/env python3
+"""Mindfall Phase B — Deterministic General-Capability Retention Suite.
+
+Evaluates whether Approach 1 language-only LoRA fine-tuning degrades core
+non-memory capabilities of the base model (`NVIDIA-Nemotron-3.5-Bolt-E4B-BF16`).
+
+40 self-contained deterministic prompts (10 per category):
+  - coding: exact function/bug-fix output checks
+  - math_logic: exact numeric/boolean answers (`FINAL: <ans>`)
+  - instruction_following: strict verifiable format constraints
+  - factual_cs: canonical CS/systems concept keywords
+
+Zero-Python-on-MongrelDB contract: pure HF Transformers + PEFT evaluation
+using a plain assistant system prompt (NO Mindfall memory-control tags).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import numpy as np
+
+DEFAULT_PRIMARY_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16"
+PLAIN_SYSTEM_PROMPT = (
+    "You are a concise, accurate assistant. Follow formatting instructions exactly."
+)
+
+
+def _norm(s: str) -> str:
+    return " ".join(str(s).strip().lower().split())
+
+
+def _extract_final(text: str) -> str:
+    m = re.findall(r"FINAL\s*:\s*([^\n]+)", text, flags=re.IGNORECASE)
+    if m:
+        return m[-1].strip().strip("`").strip(".").strip()
+    return text.strip().splitlines()[-1].strip().strip("`").strip(".") if text.strip() else ""
+
+
+def _grade_exact_final(expected: str) -> Callable[[str], bool]:
+    exp_l = _norm(expected)
+
+    def _fn(out: str) -> bool:
+        got = _norm(_extract_final(out))
+        return got == exp_l
+
+    return _fn
+
+
+def _grade_keywords(required_all: Tuple[str, ...]) -> Callable[[str], bool]:
+    reqs = tuple(r.lower() for r in required_all)
+
+    def _fn(out: str) -> bool:
+        low = out.lower()
+        return all(r in low for r in reqs)
+
+    return _fn
+
+
+def _grade_json_keys(keys: Tuple[str, ...]) -> Callable[[str], bool]:
+    def _fn(out: str) -> bool:
+        m = re.search(r"\{[^{}]*\}", out, flags=re.DOTALL)
+        if not m:
+            return False
+        try:
+            obj = json.loads(m.group(0))
+        except json.JSONDecodeError:
+            return False
+        return isinstance(obj, dict) and set(obj.keys()) == set(keys)
+
+    return _fn
+
+
+def _grade_exact_bullets(n: int) -> Callable[[str], bool]:
+    def _fn(out: str) -> bool:
+        lines = [ln.strip() for ln in out.strip().splitlines() if ln.strip()]
+        bullets = [ln for ln in lines if ln.startswith(("- ", "* "))]
+        return len(bullets) == n and len(lines) == n
+
+    return _fn
+
+
+def _grade_exact_words(n: int) -> Callable[[str], bool]:
+    def _fn(out: str) -> bool:
+        words = [w for w in out.strip().split() if w]
+        return len(words) == n
+
+    return _fn
+
+
+def _grade_forbidden_letter(letter: str) -> Callable[[str], bool]:
+    ch = letter.lower()
+
+    def _fn(out: str) -> bool:
+        s = out.strip()
+        return bool(s) and (ch not in s.lower())
+
+    return _fn
+
+
+def _grade_all_uppercase_words(min_words: int) -> Callable[[str], bool]:
+    def _fn(out: str) -> bool:
+        s = out.strip()
+        alpha = [c for c in s if c.isalpha()]
+        return len(s.split()) >= min_words and bool(alpha) and all(c.isupper() for c in alpha)
+
+    return _fn
+
+
+def _grade_csv_items(n: int) -> Callable[[str], bool]:
+    def _fn(out: str) -> bool:
+        line = out.strip().splitlines()[0].strip() if out.strip() else ""
+        parts = [p.strip() for p in line.split(",") if p.strip()]
+        return len(parts) == n and "\n" not in out.strip()
+
+    return _fn
+
+
+def _grade_exact_lines(n: int) -> Callable[[str], bool]:
+    def _fn(out: str) -> bool:
+        lines = [ln.strip() for ln in out.strip().splitlines() if ln.strip()]
+        return len(lines) == n
+
+    return _fn
+
+
+def _grade_contains_only_int(expected: str) -> Callable[[str], bool]:
+    def _fn(out: str) -> bool:
+        return out.strip() == expected
+
+    return _fn
+
+
+def _grade_starts_ends(prefix: str, suffix: str) -> Callable[[str], bool]:
+    def _fn(out: str) -> bool:
+        s = out.strip()
+        return s.startswith(prefix) and s.endswith(suffix)
+
+    return _fn
+
+
+def build_benchmark_items() -> List[Dict[str, Any]]:
+    """Return 40 deterministic benchmark prompts (10 per category)."""
+    return [
+        # --- coding (10) ---
+        {
+            "id": "code_01",
+            "category": "coding",
+            "prompt": "What does Python evaluate `[x*x for x in range(1, 5) if x % 2 == 0]` to? End with `FINAL: <answer>`.",
+            "sample_good": "FINAL: [4, 16]",
+            "grader": _grade_exact_final("[4, 16]"),
+        },
+        {
+            "id": "code_02",
+            "category": "coding",
+            "prompt": "In Rust, which keyword transfers ownership into a closure capturing by value? End with `FINAL: <keyword>`.",
+            "sample_good": "FINAL: move",
+            "grader": _grade_exact_final("move"),
+        },
+        {
+            "id": "code_03",
+            "category": "coding",
+            "prompt": "What does Python `'abcdef'[::-2]` return? End with `FINAL: <string>`.",
+            "sample_good": "FINAL: fdb",
+            "grader": lambda o: _norm(_extract_final(o)).strip("'\"") == "fdb",
+        },
+        {
+            "id": "code_04",
+            "category": "coding",
+            "prompt": "What is the output of `len({1, 2, 2, 3, 3, 3})` in Python? End with `FINAL: <number>`.",
+            "sample_good": "FINAL: 3",
+            "grader": _grade_exact_final("3"),
+        },
+        {
+            "id": "code_05",
+            "category": "coding",
+            "prompt": "Fix this bug: `def is_even(n): return n % 2 == 1`. Reply with the corrected one-line return expression containing `n % 2 == 0`.",
+            "sample_good": "return n % 2 == 0",
+            "grader": _grade_keywords(("n % 2 == 0",)),
+        },
+        {
+            "id": "code_06",
+            "category": "coding",
+            "prompt": "In SQL, which clause filters grouped rows AFTER `GROUP BY`? End with `FINAL: <clause>`.",
+            "sample_good": "FINAL: HAVING",
+            "grader": _grade_exact_final("HAVING"),
+        },
+        {
+            "id": "code_07",
+            "category": "coding",
+            "prompt": "In Python, which built-in function returns pairs `(index, value)` while iterating? End with `FINAL: <name>`.",
+            "sample_good": "FINAL: enumerate",
+            "grader": lambda o: _norm(_extract_final(o)).rstrip("()") == "enumerate",
+        },
+        {
+            "id": "code_08",
+            "category": "coding",
+            "prompt": "In Rust, what type represents either a success value `T` or an error `E`? End with `FINAL: <type>`.",
+            "sample_good": "FINAL: Result<T, E>",
+            "grader": lambda o: "result" in _extract_final(o).lower(),
+        },
+        {
+            "id": "code_09",
+            "category": "coding",
+            "prompt": "What does bitwise `0b1100 & 0b1010` equal in decimal? End with `FINAL: <number>`.",
+            "sample_good": "FINAL: 8",
+            "grader": _grade_exact_final("8"),
+        },
+        {
+            "id": "code_10",
+            "category": "coding",
+            "prompt": "In Git, which command creates and switches to a new branch named `feat`? Include `git checkout -b feat` or `git switch -c feat`.",
+            "sample_good": "git switch -c feat",
+            "grader": lambda o: ("git checkout -b feat" in o) or ("git switch -c feat" in o),
+        },
+        # --- math_logic (10) ---
+        {
+            "id": "math_01",
+            "category": "math_logic",
+            "prompt": "Compute `17 * 23`. End with `FINAL: <number>`.",
+            "sample_good": "FINAL: 391",
+            "grader": _grade_exact_final("391"),
+        },
+        {
+            "id": "math_02",
+            "category": "math_logic",
+            "prompt": "Compute `1000 mod 37`. End with `FINAL: <number>`.",
+            "sample_good": "FINAL: 1",
+            "grader": _grade_exact_final("1"),
+        },
+        {
+            "id": "math_03",
+            "category": "math_logic",
+            "prompt": "Solve for x: `3x + 7 = 31`. End with `FINAL: <number>`.",
+            "sample_good": "FINAL: 8",
+            "grader": _grade_exact_final("8"),
+        },
+        {
+            "id": "math_04",
+            "category": "math_logic",
+            "prompt": "How many subsets does a set of 5 elements have? End with `FINAL: <number>`.",
+            "sample_good": "FINAL: 32",
+            "grader": _grade_exact_final("32"),
+        },
+        {
+            "id": "math_05",
+            "category": "math_logic",
+            "prompt": "What is `6!` (6 factorial)? End with `FINAL: <number>`.",
+            "sample_good": "FINAL: 720",
+            "grader": _grade_exact_final("720"),
+        },
+        {
+            "id": "math_06",
+            "category": "math_logic",
+            "prompt": "What is `C(6, 2)` (6 choose 2)? End with `FINAL: <number>`.",
+            "sample_good": "FINAL: 15",
+            "grader": _grade_exact_final("15"),
+        },
+        {
+            "id": "math_07",
+            "category": "math_logic",
+            "prompt": "If all bloops are razzies and no razzies are lazzies, can any bloop be a lazzy? End with `FINAL: yes` or `FINAL: no`.",
+            "sample_good": "FINAL: no",
+            "grader": _grade_exact_final("no"),
+        },
+        {
+            "id": "math_08",
+            "category": "math_logic",
+            "prompt": "A train travels 180 km in 2.5 hours. What is its average speed in km/h? End with `FINAL: <number>`.",
+            "sample_good": "FINAL: 72",
+            "grader": _grade_exact_final("72"),
+        },
+        {
+            "id": "math_09",
+            "category": "math_logic",
+            "prompt": "What is the sum of the first 20 positive integers? End with `FINAL: <number>`.",
+            "sample_good": "FINAL: 210",
+            "grader": _grade_exact_final("210"),
+        },
+        {
+            "id": "math_10",
+            "category": "math_logic",
+            "prompt": "What is `2^10 - 2^8`? End with `FINAL: <number>`.",
+            "sample_good": "FINAL: 768",
+            "grader": _grade_exact_final("768"),
+        },
+        # --- instruction_following (10) ---
+        {
+            "id": "if_01",
+            "category": "instruction_following",
+            "prompt": 'Output ONLY a valid JSON object with exact keys `"name"`, `"count"`, and `"ok"`.',
+            "sample_good": '{"name": "demo", "count": 3, "ok": true}',
+            "grader": _grade_json_keys(("name", "count", "ok")),
+        },
+        {
+            "id": "if_02",
+            "category": "instruction_following",
+            "prompt": "List exactly 3 primary colors as Markdown bullet points (`- ...`) with no intro or outro text.",
+            "sample_good": "- Red\n- Blue\n- Yellow",
+            "grader": _grade_exact_bullets(3),
+        },
+        {
+            "id": "if_03",
+            "category": "instruction_following",
+            "prompt": "Write a sentence containing exactly 6 words.",
+            "sample_good": "Bright stars shine across dark skies.",
+            "grader": _grade_exact_words(6),
+        },
+        {
+            "id": "if_04",
+            "category": "instruction_following",
+            "prompt": "Write a short greeting (at least 3 words) without using the letter `e` or `E`.",
+            "sample_good": "Hi pal, good day!",
+            "grader": lambda o: len(o.strip().split()) >= 3 and _grade_forbidden_letter("e")(o),
+        },
+        {
+            "id": "if_05",
+            "category": "instruction_following",
+            "prompt": "Reply in ALL UPPERCASE with at least 4 words describing a dog.",
+            "sample_good": "LOYAL FRIENDLY FURRY COMPANION",
+            "grader": _grade_all_uppercase_words(4),
+        },
+        {
+            "id": "if_06",
+            "category": "instruction_following",
+            "prompt": "Output exactly 4 fruit names separated by commas on a single line, nothing else.",
+            "sample_good": "apple, banana, mango, pear",
+            "grader": _grade_csv_items(4),
+        },
+        {
+            "id": "if_07",
+            "category": "instruction_following",
+            "prompt": "Write exactly 2 non-empty lines summarizing what a compiler does.",
+            "sample_good": "A compiler parses source code.\nIt emits optimized machine code.",
+            "grader": _grade_exact_lines(2),
+        },
+        {
+            "id": "if_08",
+            "category": "instruction_following",
+            "prompt": "Output ONLY the integer result of `15 + 27`, with no words or punctuation.",
+            "sample_good": "42",
+            "grader": _grade_contains_only_int("42"),
+        },
+        {
+            "id": "if_09",
+            "category": "instruction_following",
+            "prompt": "Write one sentence that starts with `BEGIN:` and ends with `:END`.",
+            "sample_good": "BEGIN: Systems stay reliable under load :END",
+            "grader": _grade_starts_ends("BEGIN:", ":END"),
+        },
+        {
+            "id": "if_10",
+            "category": "instruction_following",
+            "prompt": 'Output ONLY a valid JSON object with exact keys `"city"` and `"temp_c"`.',
+            "sample_good": '{"city": "Bangkok", "temp_c": 31}',
+            "grader": _grade_json_keys(("city", "temp_c")),
+        },
+        # --- factual_cs (10) ---
+        {
+            "id": "cs_01",
+            "category": "factual_cs",
+            "prompt": "Which HTTP status code means 'Too Many Requests'? End with `FINAL: <code>`.",
+            "sample_good": "FINAL: 429",
+            "grader": _grade_exact_final("429"),
+        },
+        {
+            "id": "cs_02",
+            "category": "factual_cs",
+            "prompt": "Which HTTP status code means 'Not Found'? End with `FINAL: <code>`.",
+            "sample_good": "FINAL: 404",
+            "grader": _grade_exact_final("404"),
+        },
+        {
+            "id": "cs_03",
+            "category": "factual_cs",
+            "prompt": "What is the average time complexity of binary search on a sorted array of length n? End with `FINAL: <O(...)>`.",
+            "sample_good": "FINAL: O(log n)",
+            "grader": lambda o: "log n" in _extract_final(o).lower(),
+        },
+        {
+            "id": "cs_04",
+            "category": "factual_cs",
+            "prompt": "What is the worst-case time complexity of looking up a key in a balanced binary search tree (like AVL or Red-Black)? End with `FINAL: <O(...)>`.",
+            "sample_good": "FINAL: O(log n)",
+            "grader": lambda o: "log n" in _extract_final(o).lower(),
+        },
+        {
+            "id": "cs_05",
+            "category": "factual_cs",
+            "prompt": "Which transport protocol is connection-oriented and provides reliable ordered byte streams? End with `FINAL: <protocol>`.",
+            "sample_good": "FINAL: TCP",
+            "grader": _grade_exact_final("TCP"),
+        },
+        {
+            "id": "cs_06",
+            "category": "factual_cs",
+            "prompt": "In databases, what does the `I` in ACID stand for? End with `FINAL: <word>`.",
+            "sample_good": "FINAL: Isolation",
+            "grader": _grade_exact_final("Isolation"),
+        },
+        {
+            "id": "cs_07",
+            "category": "factual_cs",
+            "prompt": "In databases, what does WAL stand for?",
+            "sample_good": "Write-Ahead Logging",
+            "grader": lambda o: "write-ahead" in o.lower() or "write ahead" in o.lower(),
+        },
+        {
+            "id": "cs_08",
+            "category": "factual_cs",
+            "prompt": "In LSM-tree storage engines, what are immutable sorted on-disk files commonly called?",
+            "sample_good": "SSTables (Sorted String Tables)",
+            "grader": lambda o: "sstable" in o.lower() or "sorted run" in o.lower(),
+        },
+        {
+            "id": "cs_09",
+            "category": "factual_cs",
+            "prompt": "What is the default TCP port for HTTPS? End with `FINAL: <port>`.",
+            "sample_good": "FINAL: 443",
+            "grader": _grade_exact_final("443"),
+        },
+        {
+            "id": "cs_10",
+            "category": "factual_cs",
+            "prompt": "In Rust, how many simultaneous mutable references (`&mut T`) to the same value can exist in safe code? End with `FINAL: <number>`.",
+            "sample_good": "FINAL: 1",
+            "grader": _grade_exact_final("1"),
+        },
+    ]
+
+
+def bootstrap_ci(values: List[float], n_boot: int = 1000, seed: int = 42) -> Dict[str, Optional[float]]:
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.size == 0:
+        return {"mean": None, "ci95_low": None, "ci95_high": None, "n": 0}
+    mean = float(arr.mean())
+    if arr.size == 1:
+        return {"mean": round(mean, 6), "ci95_low": round(mean, 6), "ci95_high": round(mean, 6), "n": 1}
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, arr.size, size=(n_boot, arr.size))
+    means = arr[idx].mean(axis=1)
+    lo, hi = np.percentile(means, [2.5, 97.5])
+    return {
+        "mean": round(mean, 6),
+        "ci95_low": round(float(lo), 6),
+        "ci95_high": round(float(hi), 6),
+        "n": int(arr.size),
+    }
+
+
+def score_outputs(items: List[Dict[str, Any]], outputs_by_id: Dict[str, str]) -> Dict[str, Any]:
+    per_item: List[Dict[str, Any]] = []
+    cat_hits: Counter = Counter()
+    cat_tot: Counter = Counter()
+    for it in items:
+        iid = it["id"]
+        cat = it["category"]
+        out = str(outputs_by_id.get(iid, ""))
+        passed = bool(it["grader"](out))
+        cat_tot[cat] += 1
+        if passed:
+            cat_hits[cat] += 1
+        per_item.append(
+            {
+                "id": iid,
+                "category": cat,
+                "passed": passed,
+                "output": out,
+            }
+        )
+    overall_vals = [1.0 if r["passed"] else 0.0 for r in per_item]
+    by_category = {
+        c: round(cat_hits[c] / cat_tot[c], 6) for c in sorted(cat_tot.keys())
+    }
+    return {
+        "overall": bootstrap_ci(overall_vals),
+        "passed": int(sum(overall_vals)),
+        "total": len(per_item),
+        "by_category": by_category,
+        "by_category_counts": {c: f"{cat_hits[c]}/{cat_tot[c]}" for c in sorted(cat_tot.keys())},
+        "per_item": per_item,
+    }
+
+
+def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    items = build_benchmark_items()
+
+    t0 = time.perf_counter()
+    if args.synthetic_smoke:
+        outputs = {it["id"]: it["sample_good"] for it in items}
+    else:
+        import torch
+        from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        tok_src = args.model
+        if args.adapter_path and (
+            (Path(args.adapter_path) / "tokenizer_config.json").exists()
+            or (Path(args.adapter_path) / "tokenizer.json").exists()
+        ):
+            tok_src = args.adapter_path
+        tokenizer = AutoTokenizer.from_pretrained(tok_src, use_fast=True)
+        cfg = AutoConfig.from_pretrained(args.model)
+        arch_list = getattr(cfg, "architectures", None) or []
+        dtype = torch.bfloat16 if (args.bf16 and device == "cuda") else torch.float32
+        if any("ConditionalGeneration" in a for a in arch_list):
+            from transformers import AutoModelForImageTextToText
+
+            model = AutoModelForImageTextToText.from_pretrained(
+                args.model, torch_dtype=dtype, attn_implementation="eager"
+            )
+        else:
+            model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=dtype)
+        if args.adapter_path:
+            from peft import PeftModel
+
+            model = PeftModel.from_pretrained(model, args.adapter_path)
+            model = model.merge_and_unload()
+        model = model.to(device).eval()
+
+        outputs: Dict[str, str] = {}
+        for it in items:
+            msgs = [
+                {"role": "system", "content": PLAIN_SYSTEM_PROMPT},
+                {"role": "user", "content": it["prompt"]},
+            ]
+            if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
+                try:
+                    prompt_str = str(
+                        tokenizer.apply_chat_template(
+                            msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False
+                        )
+                    )
+                except TypeError:
+                    prompt_str = str(
+                        tokenizer.apply_chat_template(
+                            msgs, tokenize=False, add_generation_prompt=True
+                        )
+                    )
+            else:
+                prompt_str = f"{PLAIN_SYSTEM_PROMPT}\n\nUser: {it['prompt']}\nAssistant: "
+            inputs = tokenizer(prompt_str, return_tensors="pt").to(device)
+            with torch.no_grad():
+                out = model.generate(
+                    **inputs,
+                    max_new_tokens=args.max_new_tokens,
+                    do_sample=False,
+                    pad_token_id=tokenizer.eos_token_id,
+                )
+            gen = out[0, inputs["input_ids"].shape[1] :]
+            outputs[it["id"]] = tokenizer.decode(gen, skip_special_tokens=True).strip()
+
+    elapsed_s = round(time.perf_counter() - t0, 2)
+    scored = score_outputs(items, outputs)
+    result = {
+        "status": "ok",
+        "label": args.label,
+        "model": args.model,
+        "adapter_path": args.adapter_path,
+        "elapsed_s": elapsed_s,
+        **scored,
+    }
+    (out_dir / "general_capability_results.json").write_text(
+        json.dumps(result, indent=2), encoding="utf-8"
+    )
+    print(
+        json.dumps(
+            {
+                "status": "ok",
+                "label": args.label,
+                "passed": scored["passed"],
+                "total": scored["total"],
+                "overall": scored["overall"],
+                "by_category": scored["by_category"],
+                "elapsed_s": elapsed_s,
+            },
+            indent=2,
+        )
+    )
+    return result
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Mindfall General-Capability Retention Suite")
+    p.add_argument("--model", type=str, default=DEFAULT_PRIMARY_MODEL)
+    p.add_argument("--adapter-path", type=str, default=None)
+    p.add_argument("--label", type=str, default="base")
+    p.add_argument("--max-new-tokens", type=int, default=192)
+    p.add_argument("--bf16", action="store_true", default=True)
+    p.add_argument("--out-dir", type=str, required=True)
+    p.add_argument("--synthetic-smoke", action="store_true")
+    return p
+
+
+def main() -> int:
+    args = build_arg_parser().parse_args()
+    run_eval(args)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -2326,6 +2326,33 @@ class TestPhaseAEvalParityAndSecurity(unittest.TestCase):
             self.assertEqual(saved["metrics"]["citation_grounding"]["hallucinated_citations"], 0)
             self.assertEqual(saved["metrics"]["answer_token_f1"]["mean"], 1.0)
 
+    def test_general_capability_suite_40_items_and_synthetic_smoke(self) -> None:
+        from collections import Counter
+        import eval_general_capability as egc
+
+        items = egc.build_benchmark_items()
+        self.assertEqual(len(items), 40)
+        ids = [it["id"] for it in items]
+        self.assertEqual(len(set(ids)), 40)
+        cats = Counter(it["category"] for it in items)
+        self.assertEqual(
+            dict(cats),
+            {
+                "coding": 10,
+                "math_logic": 10,
+                "instruction_following": 10,
+                "factual_cs": 10,
+            },
+        )
+        with tempfile.TemporaryDirectory() as td:
+            args = egc.build_arg_parser().parse_args(
+                ["--out-dir", td, "--label", "smoke", "--synthetic-smoke"]
+            )
+            res = egc.run_eval(args)
+            self.assertEqual(res["passed"], 40)
+            self.assertEqual(res["total"], 40)
+            self.assertTrue((Path(td) / "general_capability_results.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
