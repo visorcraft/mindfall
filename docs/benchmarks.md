@@ -6,7 +6,7 @@ All retrieval ladder benchmarks below ran 100% in Rust against `mongreldb-core 0
 
 ## 1. P0 Correctness Suite (`tests/p0_correctness.rs`)
 
-**10/10 PASS** (plus unit/integration tests across protocol, retrieval, runtime/`TriPiBackend` CLI + `/v1/chat/completions` auto-discovery + fail-closed CLI UX, `CutoffBm25Index`, `CandleBertEmbeddingProvider`, `ingest_repo`/`sync_repo`, Stage-2 reranker / exact-symbol sidecar / prefetch invariance / fast authorized fresh reads / source-attributed `--parent-window` / `--compact-tokens` / write-time dedup / atomic consolidation, and Codex concurrency/security/correctness regressions — **`48/48` x86_64 Rust tests PASS**, **`8/8` ARM64 release `reranker_tests` PASS in `0.18 s`** on Orange Pi 6 Plus with `+fp16` including real `ms-marco-MiniLM-L-6-v2` scoring, and **`35/35` Python training/eval unit tests PASS** on `v0.2.0`; prior `v0.1.1` tag passed `37/37` Rust and `30/30` Python):
+**10/10 PASS** (plus unit/integration tests across protocol, retrieval, runtime/`TriPiBackend` CLI + `/v1/chat/completions` auto-discovery + fail-closed CLI UX, `CutoffBm25Index`, `CandleBertEmbeddingProvider`, `ingest_repo`/`sync_repo`, Stage-2 reranker / exact-symbol sidecar / prefetch invariance / fast authorized fresh reads / source-attributed `--parent-window` / `--compact-tokens` / write-time dedup / atomic consolidation, and Codex concurrency/security/correctness regressions — **`48/48` x86_64 Rust tests PASS**, **`8/8` ARM64 release `reranker_tests` PASS in `0.18 s`** on Orange Pi 6 Plus with `+fp16` including real `ms-marco-MiniLM-L-6-v2` scoring, and **`35/35` Python training/eval unit tests PASS** on `v0.2.0`; **`46/46` Python training/eval unit tests PASS** on `feat/v0.3-approach1-v4`; prior `v0.1.1` tag passed `37/37` Rust and `30/30` Python):
 1. Filtered search excludes `superseded`/`expired` and other-tenant/other-repo rows.
 2. Exact condition filters and `BytesPrefix` consistency.
 3. `LearnedRange` matches exhaustive scan before and after flush/reopen.
@@ -137,6 +137,26 @@ Model: `mindfall-v3-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf` (`5.30 GB`) packed di
 | **B (Vision)** | `TNPU0004` + `mmproj` + DFlash `k=3` (`tripi-mascot.png`) | `pp=113.64 tok/s`, **`dec=16.81 tok/s`** (`tau=1.89`) | `kv=55.5 MiB`, `rss=5,361.3 MiB`, accurate mascot caption, `0` NPU fallbacks | **PASS** |
 | **C0 (Rust `0.70.3` + Candle Reranker + Consolidate)** | `mindfall_runtime 0.2.0` (`+fp16`) + `Mindfall-P2c-768d` + `ms-marco-MiniLM-L-6-v2` | Pure-Rust ingest `39` files / `583` chunks; `<mem_write>` `id=584` persisted | Fresh-process `<mem_query symbols="...">` with `--reranker-dir` retrieved `[mem:584]` rank `#1` (`score=0.8587` vs `#2 0.2437`); `--compact-tokens 120` preserved header & truncated cleanly; atomic `--consolidate` OK | **PASS** |
 | **C1 / C2 (`tripi-server 1.7.3` + `--serve`)** | `tripi-server 1.7.3` (`15.66 s` load, `Pss=5.00 GiB / Swap=0 kB`, `22 GiB` free) | Direct `/v1/chat/completions` **`227 ms`**, `/v1/completions` `280 / 412 ms` (`pin_prefix: true`, `cached_tokens=0` on 16-tok prompt); `--serve` HTTP 200 in **`8.54 s`** (`mindfall_memory_ops=1`, `503 / 79` real server tokens) | Verified fail-closed rejection of unknown training alias `repo="memoryagent"` + write-time `status="dedup"` under error loops (tracked for Approach 1 v4 SFT) | **PASS** |
+
+### 3.7 v4 (`adapter_sft` Interim Stage 3 — Stage 4 Online RPO In Progress)
+Built via `train/build_v4_approach1_datasets.py` (`14,673` audited SFT rows, `0` fabricated/premature citations, `0` unprompted memorized `repo`/`prefix`, `max_query_words=28`, `0` lazy pointer answers, `5,796` rows with `copied_symbols`; `9,234` train-only bank chunks; `990` stratified RPO prompts). Trained on Blackwell G4 (`r=32, alpha=64, bs=4, ga=8, lr=1e-4, epochs=2, max_seq_len=2048, symbol_loss_weight=2.5`) for `910` steps (`15,164.38 s`, `final_loss=0.3331`), masking `26,353` `<mem_result>` spans (`8,751,003` tokens) strictly to `-100` (`4,586,487` supervised / `19,251,699` total tokens).
+
+| Metric (`locked_120_chat` unless noted) | v2 Clean (`adapter_sft`) | v3 Winner (`adapter_sft`) | **v4 `adapter_sft` (Interim)** | **v4 `dev_120`** |
+|---|---:|---:|---:|---:|
+| **Exact-symbol fidelity (answer-only, `n=56`)** | `0.2408` | `0.3723` | **`0.4280`** `[0.3184, 0.5399]` (`+15.0%` vs v3, `+77.7%` vs v2, `7.07×` vs v1) | n/a |
+| **Answer Token F1 (`n=120`)** | `0.1986` | `0.2246` | **`0.3299`** (`+46.9%` vs v3, `+66.1%` vs v2, `3.63×` vs v1) | — |
+| **Citation grounding rate (micro, chronological)** | `0.9800` | `0.9652` | **`1.0000`** (`110/110` grounded, `0` hallucinated, `gold_cite_rec=0.4105`) | **`1.0000`** (`45/45`) |
+| **`<mem_query>` syntax validity (example / micro)** | `0.9917 / 0.9916` | `0.9583` ex | **`1.0000 / 1.0000`** `[1.0000, 1.0000]` (`120/120`) | **`1.0000 / 1.0000`** |
+| **Temporal `as_of` exact-ns routing** | — | `0/13` | **`1.0000`** `[1.0000, 1.0000]` (`13/13`) | **`1.0000`** (`8/8`) |
+| **Mode routing accuracy** | `0.7833` | `0.8583` | `0.8333` `[0.7667, 0.8917]` | **`1.0000`** `[1.0000, 1.0000]` |
+| **Abstention accuracy** | `0.9833` | `0.9833` | `0.9083` `[0.8581, 0.9583]` | `0.9583` `[0.9167, 0.9917]` |
+| **`<mem_supersede>` FP / FN** | — | `19` FP | `10` FP / `0` FN | `5` FP / `14` FN |
+| **Memory recall (live 63.5K bank)** | `0.7008` | `0.6921` | `0.6775` | — |
+
+- **Failure-Attribution Breakdown (`failure_breakdown.json`, `n=120`, `56` symbol examples, `289` expected symbols):**
+  - Overall: `any_gold_hit_rate=0.8167`, `zero_gold_hit_rate=0.1833`, `gold_id_citation_conversion_rate=0.4241` (`67/158`, up from `0.3750` in v3), `gold_citation_rate_given_retrieved_gold=0.6837`, `expected_symbol_visibility_rate=0.8824` (`255/289`), `symbol_copy_rate_given_visible=0.5098` (up from `0.4569` in v3), `symbol_copy_rate_given_invisible=0.0000`.
+  - Per-domain highlights: `formal_papers` (`hit=0.95`, `ground=1.0000 20/20`, `copy_given_vis=0.4038` vs `0.1845` in v3), `git_evolution` (`hit=0.95`, `ground=1.0000 22/22`, `copy_given_vis=0.3922`), `swe` (`hit=0.95`, `recall=0.8125`, `ground=1.0000 19/19`, `copy_given_vis=0.6800`), `longmemeval_s` (`hit=0.95`, `recall=0.3474`, `ground=1.0000 12/12`), `personamem` (`hit=0.65`, `ground=1.0000 20/20`), `memoryagentbench` (`hit=0.45` up from `0.35`, `recall=0.3550`, **`ground=1.0000 17/17` with `0` hallucinated vs `4/4` in v3**).
+- **Interim Status:** Stage 4 Online Live-Retriever RPO (`run_online_rpo.py`, `500` prompts, frozen `ref_sft`, `rpo_alpha=0.15`, `231` pairs built at `250/500` / `92.4%` yield) is currently in flight targeting the remaining `10` `<mem_supersede>` FPs and `0.9083` abstention accuracy; final `adapter_rpo`, promotion-gate, compact-evidence `120/200` A/B, and live ARM64 `agent-orange` v4 numbers will supersede this interim snapshot for `v0.3.0`.
 
 ---
 

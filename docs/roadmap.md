@@ -15,6 +15,8 @@ This roadmap tracks Mindfall's evidence-driven milestones for recall, grounding,
 ---
 
 ## Milestone 2 — `v0.3.0` (In Flight on Blackwell G4: Approach 1 v4 SFT + Online Live-Retriever RPO)
+*Interim Stage 3 `adapter_sft` verified (`locked_120_chat`): `1.0000` syntax, `1.0000` citation grounding (`110/110`, `0` hallucinated), `1.0000` temporal `as_of` (`13/13`), `0.4280` exact-symbol fidelity, `0.3299` Answer Token F1, `0.5098` visible-symbol copy rate (Stage 4 Online RPO currently running on Blackwell G4).*
+
 Driven directly by the Sprint 1.1.4 trace-level attribution (`92.39%` of expected symbols are already visible in `<mem_result>` and `90%–95%` any-gold hit on `swe`/`git`/`longmemeval`/`formal_papers`, while `memoryagentbench`'s `13/23` misses and all `4/4` hallucinated citations traced to memorized `repo`/`prefix` attributes and long-excerpt query truncation):
 1. **Six Trace-Verified Fixes in Approach 1 v4 SFT (`train/build_v4_approach1_datasets.py`, `14,673` audited rows, `0` defects):**
    - **Strip unprompted `repo`/`prefix` memorization:** Zero memorized `repo="memoryagentbench_dev"`, `repo="personamem_dev"`, `prefix="mab/..."`, `prefix="persona/..."`, or file-path prefixes unless explicitly present in the user prompt.
