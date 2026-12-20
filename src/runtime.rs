@@ -1495,17 +1495,20 @@ fn sanitize_final_answer(raw: &str) -> String {
         out.push_str(&rest[..lt]);
         let after = &rest[lt..];
         if after.starts_with("<mem_result") && has_tag_boundary(after, "<mem_result".len()) {
-            if let Some(end_close) = after.find("</mem_result>") {
-                rest = &after[end_close + "</mem_result>".len()..];
+            let Some(gt) = find_tag_close_gt(after) else {
+                // Unterminated `<mem_result...` opening tag — drop remainder.
+                break;
+            };
+            if after[..gt].trim_end().ends_with('/') {
+                // Self-closing `<mem_result .../>` — skip tag and preserve subsequent prose.
+                rest = &after[gt + 1..];
                 continue;
             }
-            if let Some(gt) = after.find('>') {
-                if after[..gt].ends_with('/') {
-                    rest = &after[gt + 1..];
-                    continue;
-                }
+            if let Some(rel_close) = after[gt + 1..].find("</mem_result>") {
+                rest = &after[gt + 1 + rel_close + "</mem_result>".len()..];
+                continue;
             }
-            // Unterminated `<mem_result...` — drop remainder.
+            // Unterminated `<mem_result>...</mem_result>` — drop remainder.
             break;
         }
         const CONTROL_PREFIXES: [&str; 5] = [

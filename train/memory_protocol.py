@@ -18,6 +18,10 @@ import numpy as np
 
 # Valid routing modes for <mem_query mode="...">
 VALID_QUERY_MODES = frozenset({"hybrid", "exact", "as_of"})
+MAX_QUERY_LIMIT = 50
+_I64_MIN = -(1 << 63)
+_I64_MAX = (1 << 63) - 1
+_UNCLOSED_MEM_RESULT_RE = re.compile(r"<mem_result(?=[\s/>]|$)", re.DOTALL)
 
 # Special memory-control tags used by Approach 1
 MEM_QUERY_OPEN_RE = re.compile(
@@ -172,6 +176,24 @@ class MaskingStats:
     prompt_tokens_masked: int = 0
 
 
+_XML_ENTITY_MAP = {
+    "amp": "&",
+    "lt": "<",
+    "gt": ">",
+    "quot": '"',
+    "apos": "'",
+    "#10": "\n",
+    "#13": "\r",
+}
+_XML_ENTITY_RE = re.compile(r"&(amp|lt|gt|quot|apos|#10|#13);")
+
+
+def _xml_unescape_attr(val: str) -> str:
+    if "&" not in val:
+        return val
+    return _XML_ENTITY_RE.sub(lambda m: _XML_ENTITY_MAP[m.group(1)], val)
+
+
 def parse_xml_attrs(attr_str: str) -> Tuple[Dict[str, str], List[str]]:
     """Parse strict double-quoted XML-style attributes and flag malformed leftovers."""
     attrs: Dict[str, str] = {}
@@ -184,7 +206,7 @@ def parse_xml_attrs(attr_str: str) -> Tuple[Dict[str, str], List[str]]:
         gap = s[pos : match.start()].strip()
         if gap:
             errors.append(f"malformed attribute fragment: {gap!r}")
-        key, val = match.group(1), match.group(2)
+        key, val = match.group(1), _xml_unescape_attr(match.group(2))
         if key in attrs:
             errors.append(f"duplicate attribute: {key}")
         attrs[key] = val
@@ -215,19 +237,36 @@ def parse_mem_queries(text: str) -> List[ParsedMemQuery]:
                 errors.append("mode='as_of' requires non-empty as_of attribute")
             else:
                 try:
-                    int(as_of)
+                    ts_val = int(as_of)
+                    if not (_I64_MIN <= ts_val <= _I64_MAX):
+                        errors.append(f"as_of timestamp out of i64 range: {as_of!r}")
                 except ValueError:
                     errors.append(f"mode='as_of' requires integer as_of, got {as_of!r}")
+        elif "as_of" in attrs:
+            as_of = attrs["as_of"].strip()
+            try:
+                ts_val = int(as_of)
+                if not (_I64_MIN <= ts_val <= _I64_MAX):
+                    errors.append(f"as_of timestamp out of i64 range: {as_of!r}")
+            except ValueError:
+                errors.append(f"invalid as_of timestamp: {as_of!r}")
         if "repo" in attrs and not attrs["repo"].strip():
             errors.append("repo attribute must not be empty")
         if "limit" in attrs:
             lim_raw = attrs["limit"].strip()
             try:
-                if int(lim_raw) <= 0:
-                    errors.append(f"limit must be positive integer, got {lim_raw!r}")
+                lim_val = int(lim_raw)
+                if lim_val <= 0 or lim_val > MAX_QUERY_LIMIT:
+                    errors.append(
+                        f"limit {lim_val} out of range 1..={MAX_QUERY_LIMIT}"
+                    )
             except ValueError:
                 errors.append(f"invalid limit attribute: {lim_raw!r}")
-        allowed_keys = {"mode", "repo", "as_of", "prefix", "limit", "symbols", "kind"}
+        if "symbols" in attrs:
+            sym_items = [s.strip() for s in attrs["symbols"].split(",") if s.strip()]
+            if not sym_items:
+                errors.append("mem_query symbols attribute must not be empty")
+        allowed_keys = {"mode", "repo", "as_of", "prefix", "limit", "symbols"}
         for k in attrs:
             if k not in allowed_keys:
                 errors.append(f"unknown attribute: {k}")
@@ -276,7 +315,9 @@ def parse_mem_supersedes(text: str) -> List[ParsedMemSupersede]:
             if k not in allowed_keys:
                 errors.append(f"unknown attribute: {k}")
         body = (m.group("body") or "").strip()
-        if not body and not m.group(0).rstrip().endswith("/>"):
+        if m.group(0).rstrip().endswith("/>"):
+            errors.append("<mem_supersede> must not be self-closing")
+        elif not body:
             errors.append("empty <mem_supersede> body")
         target_id = attrs.get("id")
         if not target_id or not target_id.strip():
@@ -422,12 +463,34 @@ def find_mem_result_char_spans(text: str) -> List[Tuple[int, int]]:
         spans.append((m.start(), m.end()))
         last_end = m.end()
 
-    # Guard against truncated trailing <mem_result> without closing tag
-    open_idx = text.find("<mem_result", last_end)
-    if open_idx != -1:
-        spans.append((open_idx, len(text)))
+    # Guard against truncated trailing <mem_result...> without closing tag (with tag boundary)
+    open_m = _UNCLOSED_MEM_RESULT_RE.search(text, last_end)
+    if open_m is not None:
+        spans.append((open_m.start(), len(text)))
 
     return spans
+
+
+def mask_mem_result_spans_preserve_offsets(text: str) -> str:
+    """Replace complete, self-closing, and unclosed `<mem_result` spans with spaces.
+
+    Preserves exact string length and character offsets so downstream citation
+    offset checks remain exact while preventing any smuggled control tag or
+    citation inside truncated fabricated `<mem_result` blocks from being parsed.
+    """
+    spans = find_mem_result_char_spans(text)
+    if not spans:
+        return text
+    parts: List[str] = []
+    cursor = 0
+    for s, e in spans:
+        if s > cursor:
+            parts.append(text[cursor:s])
+        parts.append(" " * (e - s))
+        cursor = e
+    if cursor < len(text):
+        parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def mask_labels_for_char_spans(
@@ -485,7 +548,7 @@ def mask_labels_for_char_spans(
 
 def extract_citations(text: str) -> List[str]:
     """Extract cited memory IDs from model output outside <mem_result> blocks."""
-    cleaned = MEM_RESULT_FULL_RE.sub(" ", text)
+    cleaned = mask_mem_result_spans_preserve_offsets(text)
     found: List[str] = []
     seen = set()
     for pat in CITATION_PATTERNS:
@@ -514,7 +577,7 @@ def extract_result_memory_ids(text: str) -> List[str]:
 
 def detect_abstention(text: str) -> bool:
     """Detect whether the final answer (outside memory tags) expresses abstention."""
-    cleaned = MEM_RESULT_FULL_RE.sub(" ", text)
+    cleaned = mask_mem_result_spans_preserve_offsets(text)
     cleaned = MEM_QUERY_FULL_RE.sub(" ", cleaned)
     cleaned = MEM_WRITE_FULL_RE.sub(" ", cleaned)
     cleaned = MEM_SUPERSEDE_FULL_RE.sub(" ", cleaned)

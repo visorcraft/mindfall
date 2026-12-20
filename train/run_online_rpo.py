@@ -57,8 +57,10 @@ try:
         MEM_WRITE_FULL_RE,
         detect_abstention,
         extract_result_memory_ids,
+        find_mem_result_char_spans,
         format_mem_result,
         iter_jsonl,
+        mask_mem_result_spans_preserve_offsets,
         parse_mem_queries,
         parse_mem_supersedes,
         parse_mem_writes,
@@ -103,8 +105,10 @@ except ImportError:
         MEM_WRITE_FULL_RE,
         detect_abstention,
         extract_result_memory_ids,
+        find_mem_result_char_spans,
         format_mem_result,
         iter_jsonl,
+        mask_mem_result_spans_preserve_offsets,
         parse_mem_queries,
         parse_mem_supersedes,
         parse_mem_writes,
@@ -164,16 +168,17 @@ def score_online_rollout(
     reward = 0.0
     details: Dict[str, Any] = {}
 
-    # Penalize model-fabricated <mem_result> blocks when authoritative injection_events are tracked
+    # Penalize model-fabricated <mem_result> blocks (including truncated openings)
+    # when authoritative injection_events are tracked.
     if injection_events is not None:
-        raw_res_count = len(list(MEM_RESULT_FULL_RE.finditer(trace_text)))
+        raw_res_count = len(find_mem_result_char_spans(trace_text))
         if raw_res_count > len(injection_events):
             reward -= 3.0
             details["fabricated_mem_result"] = True
 
     # Parse actions, queries, and abstention strictly from model-generated spans
-    # (never from injected <mem_result> bodies).
-    model_only = MEM_RESULT_FULL_RE.sub(" ", trace_text)
+    # (never from complete, self-closing, or unclosed <mem_result> blocks).
+    model_only = mask_mem_result_spans_preserve_offsets(trace_text)
 
     # 1. Query quality (syntax, conciseness, no memorized repo/prefix, mode & temporal as_of)
     queries = parse_mem_queries(model_only)
@@ -393,6 +398,12 @@ def select_best_pair_from_candidates(
     worst_r, worst_txt, worst_det = scored[-1]
     if best_r - worst_r < min_margin:
         return None
+    if strict_numeric_repo and (
+        best_det.get("leaked_scope")
+        or best_det.get("invalid_query")
+        or best_det.get("fabricated_mem_result")
+    ):
+        return None
 
     if require_identical_evidence:
         c_blocks = [m.group(0) for m in MEM_RESULT_FULL_RE.finditer(best_txt)]
@@ -493,18 +504,17 @@ def validate_rpo_pairs_integrity(
             raise RuntimeError(
                 f"Invalid RPO pair {pid}: chosen_reward ({cr}) must exceed rejected_reward ({rr})"
             )
-        chosen_model_only = MEM_RESULT_FULL_RE.sub(" ", str(p.get("chosen", "")))
+        chosen_model_only = mask_mem_result_spans_preserve_offsets(str(p.get("chosen", "")))
         prompt_text = str(p.get("prompt", ""))
         for q in parse_mem_queries(chosen_model_only):
             if "repo" in q.attrs and not q.attrs["repo"].strip():
                 raise RuntimeError(f"Invalid RPO pair {pid}: chosen has empty repo attribute")
             if strict_numeric_repo and q.repo:
-                ok_repo = (
-                    is_grounded_numeric_repo(q.repo, prompt_text)
-                    if prompt_text.strip()
-                    else bool(re.fullmatch(r"[0-9]+", q.repo))
-                )
-                if not ok_repo:
+                if not prompt_text.strip():
+                    raise RuntimeError(
+                        f"Invalid RPO pair {pid}: missing prompt grounding for repo={q.repo!r} under --strict-numeric-repo"
+                    )
+                if not is_grounded_numeric_repo(q.repo, prompt_text):
                     raise RuntimeError(
                         f"Invalid RPO pair {pid}: chosen has non-numeric or ungrounded repo={q.repo!r} under --strict-numeric-repo"
                     )
@@ -705,6 +715,7 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
             user_q = str(rec.get("query_text") or "")
             chat_prompt = _format_prompt(user_q)
             def_repo = str(rec["default_repo"]) if rec.get("default_repo") else None
+            rec_tenant = str(rec["tenant_id"]) if rec.get("tenant_id") is not None else None
 
             greedy_trace, _, ret_ids, inj_events = run_closed_loop_single(
                 chat_prompt,
@@ -714,6 +725,7 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
                 top_k=args.top_k,
                 embed_query_fn=embed_query_fn,
                 default_repo=def_repo,
+                tenant_id=rec_tenant,
             )
             ret_recs = [bank_by_id[rid] for rid in ret_ids if rid in bank_by_id]
             ret_texts = [str(r.get("content", "")) for r in ret_recs]
@@ -783,6 +795,7 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
                             query_vec=embed_query_fn(q_list[0].body) if embed_query_fn else None,
                             top_k=args.top_k,
                             default_repo=def_repo,
+                            tenant_id=rec_tenant,
                         )
                         if q_list and q_list[0].valid
                         else []
@@ -832,6 +845,9 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
                     flush=True,
                 )
 
+        validate_rpo_pairs_integrity(
+            online_pairs, strict_numeric_repo=bool(args.strict_numeric_repo)
+        )
         pairs_path = out_dir / "online_rpo_pairs.jsonl"
         with open(pairs_path, "w", encoding="utf-8") as fh:
             for p in online_pairs:

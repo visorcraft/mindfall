@@ -1,6 +1,6 @@
 # Mindfall Native Memory-Control Protocol
 
-Mindfall couples the language model to MongrelDB through five structured XML-style control spans emitted directly inside the model's token stream and parsed fail-closed by `src/protocol.rs` and `train/memory_protocol.py`.
+Mindfall couples the language model to MongrelDB through six structured XML-style control spans emitted directly inside the model's token stream and parsed fail-closed by `src/protocol.rs` and `train/memory_protocol.py`.
 
 ---
 
@@ -17,14 +17,14 @@ How does MindfallStore handle bi-temporal supersession?
 
 | Attribute | Required | Allowed Values | Behavior |
 |---|---|---|---|
-| `mode` | **Yes** | `hybrid`, `exact`, `as_of` | `hybrid`: Dense HNSW + code-aware BM25 RRF; `exact`: symbol/substring + BM25; `as_of`: bi-temporal point-in-time range filter |
-| `repo` | No | Integer `repo_id` or registered alias | Defaults to `ProtocolContext.default_repo_id`; unknown aliases fail closed in strict mode |
-| `as_of` | Required when `mode="as_of"` | `i64` nanoseconds (`TimestampNanos`) | Filters `valid_from_ts <= as_of AND valid_to_ts >= as_of` |
+| `mode` | Python: **Yes** / Rust: No (defaults to `hybrid`) | `hybrid`, `exact`, `as_of` | `hybrid`: Dense HNSW + code-aware BM25 RRF; `exact`: symbol/substring + BM25; `as_of`: bi-temporal point-in-time range filter |
+| `repo` | No | Integer `repo_id` or registered alias | Defaults to `ProtocolContext.default_repo_id`; empty `repo=""` and unknown aliases fail closed |
+| `as_of` | Required when `mode="as_of"` | `i64` nanoseconds (`TimestampNanos`) | Filters `valid_from_ts <= as_of AND valid_to_ts >= as_of` (out-of-range `i64` values rejected) |
 | `prefix` | No | UTF-8 symbol/path prefix | Applied as hard filter on `symbol_path` |
-| `symbols` (`v0.2.0+`) | No | Non-empty comma-separated exact identifiers | Triggers exact-symbol sidecar boost and opt-in Stage-2 reranking (`src/reranker.rs`); empty values fail closed |
-| `limit` | No | Positive integer `1..=64` (out-of-range values rejected fail-closed) | Number of `<mem_result>` records returned |
+| `symbols` (`v0.2.0+`) | No | Non-empty comma-separated exact identifiers | Triggers exact-symbol sidecar boost and opt-in Stage-2 reranking (`src/reranker.rs`); empty values (including `","`) fail closed |
+| `limit` | No | Positive integer `1..=50` (out-of-range values rejected fail-closed) | Number of `<mem_result>` records returned |
 
-Malformed attributes, duplicate keys, unknown attributes, missing `mode`, empty query bodies, or unclosed `<mem_query>` tags are rejected fail-closed (`MindfallError::Protocol`).
+Malformed attributes, duplicate keys, unknown attributes, empty query bodies, or unclosed `<mem_query>` tags are rejected fail-closed (`MindfallError::Protocol`). Python additionally enforces strict explicit `mode` on `<mem_query>`, matching Rust's tag-boundary checks, `i64` bounds, `1..=50` limit cap, XML entity unescaping, and rejection of self-closing `<mem_supersede/>`.
 
 ### 1.2 `<mem_result>` (Engine → Model)
 Injected into the active generation stream / KV cache immediately after a `<mem_query>`, `<mem_write>`, or `<mem_supersede>` closes.
@@ -43,6 +43,9 @@ When remaining memory-op budget permits (`remaining_memory_ops >= 1`) and a quer
 
 **Source-Attributed `--parent-window` & Opt-In `--compact-tokens` (`v0.2.0+`):**
 When `--parent-window` is enabled, adjacent `#chunk(K-1)`/`#chunk(K+1)` neighbors within the same `(tenant_id, repo_id, as_of_ts, prefix)` scope are boundary-deduplicated and emitted as separate `[mem:<neighbor_id> kind="context" symbol="..." repo="..." parent_of="<hit_id>"]...[/mem:<neighbor_id>]` blocks so citations never credit the wrong chunk. When `--compact-tokens <N>` is passed, hit bodies use deterministic match-centered excerpts preserving `file:` headers and complete identifiers (`Full` remains default).
+
+**Evidence-Body Sanitization & Opaque `<mem_result>` Handling:**
+`sanitize_evidence_body` neutralizes reserved `<mem_*>` / `</mem_*>` tags and `[mem:` / `[/mem:` / `[turn_provenance` headers inside untrusted memory bodies before injection. Complete, self-closing, and truncated/unclosed `<mem_result` blocks are treated as opaque during control-span extraction, citation extraction, and abstention detection in both Rust (`src/protocol.rs`, `src/runtime.rs`) and Python (`train/memory_protocol.py::mask_mem_result_spans_preserve_offsets`) so smuggled control tags or fabricated results cannot execute or earn grounding credit.
 
 **Mandatory SFT Masking Contract (`-100`):**
 During Approach 1 SFT (`train/memory_protocol.py::mask_labels_for_char_spans`), **every token overlapping any `<mem_result>...</mem_result>` span** — including paired blocks, self-closing `<mem_result .../>`, and truncated trailing `<mem_result...` — is masked to `ignore_index = -100`. The LLM is never trained to predict or memorize raw database payloads.
@@ -73,8 +76,21 @@ Updated supersede_memory to validate tenant ownership before retiring old_id.
 - Required attribute: `id` (target `i64` memory ID).
 - Authorization invariant: `ProtocolExecutor` verifies the target memory belongs to the caller's `tenant_id` (and principal RLS policy) before allowing supersession; cross-tenant supersession fails closed with `MindfallError::Authorization`.
 
-### 1.5 `<mem_noop/>` (Model → Engine)
+### 1.5 `<mem_retire>` (Model → Engine, Fail-Closed)
+Retires an obsolete active memory (`state="superseded"`, `valid_to_ts = now_ns`, `superseded_by = None`) without creating a replacement.
+
+```xml
+<mem_retire id="1042" reason="user requested deletion"/>
+```
+
+- Required attributes/body: positive integer `id` and non-empty `reason` (explicit empty `reason=""` fails closed). Supports both self-closing `<mem_retire .../>` and paired `<mem_retire id="...">reason</mem_retire>`.
+- **Fail-closed defaults:** Disabled unless explicitly enabled (`--allow-retire`, which in `--serve` also requires `--allow-writes`), enforced directly inside `ProtocolExecutor::execute`, cross-tenant/unauthorized-repo fail-closed, and capped at `2` retirements per turn (`max_retires_per_turn`).
+
+### 1.6 `<mem_noop/>` (Model → Engine)
 Explicit no-op signal emitted when no durable memory write or supersession is warranted (or when sensitive/ephemeral information must not be persisted).
+
+### 1.7 Multi-Turn Provenance Trailer (`[turn_provenance ...]`)
+In interactive `--repl` and `run_multi_turn_session`, prior assistant turns append a compact grounded trailer (`[turn_provenance written=... superseded=... retired=... cited=...]`, capped at 16 entries with **mutations budgeted before citations** and deduplicated writes excluded) rather than replaying bloated raw `<mem_result>` XML across turns.
 
 ---
 

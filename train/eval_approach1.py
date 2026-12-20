@@ -52,6 +52,7 @@ try:
         format_error_result,
         format_mem_result,
         iter_jsonl,
+        mask_mem_result_spans_preserve_offsets,
         parse_mem_queries,
         parse_mem_supersedes,
         read_f32_matrix,
@@ -72,6 +73,7 @@ except ImportError:
         format_error_result,
         format_mem_result,
         iter_jsonl,
+        mask_mem_result_spans_preserve_offsets,
         parse_mem_queries,
         parse_mem_supersedes,
         read_f32_matrix,
@@ -154,6 +156,11 @@ class FlatFileMemoryBank:
         repo_aliases: Optional[Dict[str, str]] = None,
     ) -> None:
         self.records = list(corpus_records)
+        self._distinct_tenants: Set[str] = {
+            str(r.get("tenant_id"))
+            for r in self.records
+            if r.get("tenant_id") is not None and str(r.get("tenant_id")) != ""
+        }
         self.embeddings = embeddings
         self.repo_aliases: Dict[str, str] = (
             {str(k).strip().lower(): str(v).strip() for k, v in repo_aliases.items()}
@@ -292,6 +299,11 @@ class FlatFileMemoryBank:
             repo_aliases=self.repo_aliases,
         )
         tenant_s = str(tenant_id) if tenant_id is not None else None
+        if tenant_s is None and len(self._distinct_tenants) > 1:
+            raise RepoScopeError(
+                "authorization_error",
+                "ambiguous multi-tenant bank requires explicit tenant_id",
+            )
         elig_idxs, scope_df, scope_avgdl = self._scope_bm25_stats(
             resolved_repo, tenant_s, as_of_ts, prefix
         )
@@ -377,9 +389,8 @@ def _extract_expected_supersede_ids(gold: Dict[str, Any]) -> Set[str]:
 
 
 def _strip_mem_result_opaque(text: str) -> str:
-    """Strip complete AND unclosed trailing `<mem_result` spans before control extraction."""
-    s = MEM_RESULT_FULL_RE.sub(" ", text)
-    return re.sub(r"<mem_result(?=[\s/>]|$).*", " ", s, flags=re.DOTALL)
+    """Strip complete, self-closing, AND unclosed trailing `<mem_result` spans."""
+    return mask_mem_result_spans_preserve_offsets(text)
 
 
 def extract_final_answer_text(text: str) -> str:
@@ -406,9 +417,8 @@ _exact_symbol_present = _symbol_present_exact
 
 
 def _extract_citations_with_offsets(text: str) -> List[Tuple[int, str]]:
-    """Extract (char_offset, cited_id) strictly outside <mem_result> spans."""
-    # Replace <mem_result> spans with same-length spaces so char offsets stay exact!
-    masked = MEM_RESULT_FULL_RE.sub(lambda m: " " * len(m.group(0)), text)
+    """Extract (char_offset, cited_id) strictly outside complete and truncated <mem_result> spans."""
+    masked = mask_mem_result_spans_preserve_offsets(text)
     found: List[Tuple[int, str]] = []
     for pat in CITATION_PATTERNS:
         for m in pat.finditer(masked):
@@ -473,7 +483,7 @@ def score_single_prediction(
     model_only = (
         model_generated_text
         if model_generated_text is not None
-        else MEM_RESULT_FULL_RE.sub(" ", prediction_text)
+        else mask_mem_result_spans_preserve_offsets(prediction_text)
     )
     queries = parse_mem_queries(model_only)
     supersedes = parse_mem_supersedes(model_only)
@@ -785,6 +795,7 @@ def run_closed_loop_single_detailed(
     repo_map: Optional[Dict[str, str]] = None,
     allowed_repos: Optional[Set[str]] = None,
     compact_tokens: int = 0,
+    tenant_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute one closed-loop generation with strict generated-vs-injected separation.
 
@@ -808,8 +819,9 @@ def run_closed_loop_single_detailed(
         transcript += chunk
         generated_trace += chunk
         model_generated_parts.append(chunk)
-        # Scan STRICTLY the model-generated chunk (never injected <mem_result> bodies!).
-        chunk_queries = parse_mem_queries(chunk)
+        # Scan STRICTLY model-generated text outside complete, self-closing, and truncated <mem_result> blocks!
+        chunk_model_only = mask_mem_result_spans_preserve_offsets(chunk)
+        chunk_queries = parse_mem_queries(chunk_model_only)
         if not chunk_queries:
             ended_after_injection = False
             break
@@ -833,6 +845,7 @@ def run_closed_loop_single_detailed(
                     default_repo=default_repo,
                     repo_map=repo_map,
                     allowed_repos=allowed_repos,
+                    tenant_id=tenant_id,
                 )
             except RepoScopeError as err:
                 repo_scope_errors += 1
@@ -903,6 +916,7 @@ def run_closed_loop_single(
     repo_map: Optional[Dict[str, str]] = None,
     allowed_repos: Optional[Set[str]] = None,
     compact_tokens: int = 0,
+    tenant_id: Optional[str] = None,
 ) -> Tuple[str, float, List[str], List[Tuple[int, List[str]]]]:
     """Backward-compatible wrapper returning (generated_trace, latency_ms, retrieved_ids, injection_events)."""
     res = run_closed_loop_single_detailed(
@@ -916,6 +930,7 @@ def run_closed_loop_single(
         repo_map=repo_map,
         allowed_repos=allowed_repos,
         compact_tokens=compact_tokens,
+        tenant_id=tenant_id,
     )
     return (
         res["generated_trace"],
@@ -935,6 +950,7 @@ def run_external_rag_single(
     embed_query_fn: Optional[Callable[[str], np.ndarray]] = None,
     default_repo: Optional[str] = None,
     compact_tokens: int = 0,
+    tenant_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Non-Mindfall baseline: external top-k RAG using the exact same frozen bank."""
     t0 = time.perf_counter()
@@ -945,6 +961,7 @@ def run_external_rag_single(
         query_vec=q_vec,
         top_k=top_k,
         default_repo=default_repo,
+        tenant_id=tenant_id,
     )
     ret_ids = [str(h.get("id", "")) for h in hits if h.get("id") is not None]
     evidence = format_mem_result(
@@ -1335,6 +1352,7 @@ def main() -> None:
                         embed_query_fn=embed_query_fn,
                         default_repo=def_repo,
                         compact_tokens=args.compact_tokens,
+                        tenant_id=(str(gold["tenant_id"]) if gold.get("tenant_id") is not None else None),
                     )
                 else:
                     res = run_no_memory_single(q_text, gen_fn, format_prompt)
@@ -1416,6 +1434,7 @@ def main() -> None:
                     embed_query_fn=embed_query_fn,
                     default_repo=def_repo,
                     compact_tokens=args.compact_tokens,
+                    tenant_id=(str(gold["tenant_id"]) if gold.get("tenant_id") is not None else None),
                 )
                 latencies.append(res["latency_ms"])
                 score = score_single_prediction(
@@ -1494,7 +1513,17 @@ def run_multi_turn_session(
     ) + 1
     history_parts: List[str] = []
     turn_results: List[Dict[str, Any]] = []
-    now_ns = 1_000
+    now_ns = (
+        max(
+            (
+                int(r.get("valid_from_ts", 0))
+                for r in bank.records
+                if re.fullmatch(r"-?[0-9]+", str(r.get("valid_from_ts", "")))
+            ),
+            default=1_000,
+        )
+        + 100
+    )
 
     for t_idx, turn in enumerate(turns):
         now_ns += 100
@@ -1558,6 +1587,7 @@ def run_multi_turn_session(
                         errors.append(err_xml)
                         hop_feedback.append(err_xml)
                         continue
+                    now_ns += 1
                     rec_id = next_id
                     next_id += 1
                     repo_val = (
@@ -1577,6 +1607,7 @@ def run_multi_turn_session(
                         "valid_to_ts": (1 << 63) - 1,
                     }
                     bank.records.append(new_rec)
+                    bank._distinct_tenants.add(str(tenant_id))
                     bank.norm_embeddings = None
                     toks = bank._tokenize(f"{new_rec['symbol_path']} {new_rec['content']}")
                     cnt = Counter(toks)
@@ -1606,6 +1637,7 @@ def run_multi_turn_session(
                         errors.append(err_xml)
                         hop_feedback.append(err_xml)
                         continue
+                    now_ns += 1
                     old_rec["state"] = "superseded"
                     old_rec["valid_to_ts"] = now_ns - 1
                     rec_id = next_id
@@ -1623,6 +1655,7 @@ def run_multi_turn_session(
                         "valid_to_ts": (1 << 63) - 1,
                     }
                     bank.records.append(new_rec)
+                    bank._distinct_tenants.add(str(new_rec["tenant_id"]))
                     bank.norm_embeddings = None
                     toks = bank._tokenize(f"{new_rec['symbol_path']} {new_rec['content']}")
                     cnt = Counter(toks)
@@ -1657,6 +1690,7 @@ def run_multi_turn_session(
                         errors.append(err_xml)
                         hop_feedback.append(err_xml)
                         continue
+                    now_ns += 1
                     old_rec["state"] = "superseded"
                     old_rec["valid_to_ts"] = now_ns - 1
                     bank._scope_stats_cache.clear()

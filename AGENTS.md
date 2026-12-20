@@ -24,8 +24,10 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.3`).
 - `src/tokenizer.rs`: code-aware tokenizer preserving scoped identifiers and
   `O(log N)` lazy-compiled `CutoffBm25Index`.
 - `src/protocol.rs`: `<mem_query>`, `<mem_result>`, `<mem_write>`,
-  `<mem_supersede>`, `<mem_noop/>` parser, `[mem:<id>]` formatter, and
-  fail-closed `ProtocolExecutor`.
+  `<mem_supersede>`, `<mem_retire>` (fail-closed behind `allow_retire: false`,
+  cap `2`/turn), `<mem_noop/>` parser, opaque complete/unclosed `<mem_result>`
+  skipping, `[mem:<id>]` formatter, `[turn_provenance` body escaping, and
+  fail-closed `ProtocolExecutor` (enforcing `allow_mutations`/`allow_retire`).
 - `src/retrieval.rs`: gated P2 retrieval modules (authorized 1-hop / bounded
   PPR graph expansion, RaBitQ quantizer prototype, chronological episodic
   utility EMA).
@@ -40,7 +42,10 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.3`).
   feature-gated `llama-ffi` (`llama.h`), `--embedder-dir`, `--ingest-repo`,
   `--sync-repo`, `--repl`, OpenAI-compatible `--serve`, opt-in `--reranker-dir`,
   source-attributed `--parent-window`, opt-in `--compact-tokens <N>`, and
-  `--consolidate` (single-txn atomic idle episodic consolidation).
+  `--consolidate` (single-txn atomic idle episodic consolidation), read-only
+  `--serve` default unless `--allow-writes`, fail-closed `--allow-retire`
+  (requiring `--allow-writes` in `--serve`), Bearer `--api-key` on non-loopback
+  binds, and multi-turn REPL `[turn_provenance ...]` trailers.
 - `src/bin/p1_ladder.rs`: controlled `R0 -> R9` (+ `R7m` MinHash ablation)
   retrieval benchmark harness with paired bootstrap 95% CIs.
 - `src/bin/mindfall_bench_retrieval.rs`: 63.5K locked-corpus pure-Rust
@@ -48,13 +53,18 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.3`).
   `--bench-get-memories` benchmark harness.
 - `tests/`: 10-test P0 correctness suite (`p0_correctness.rs`), plus protocol,
   retrieval, runtime, embedder/ingest, Codex regression, and
-  `reranker_tests.rs` integration suites (`48/48` Rust tests).
+  `reranker_tests.rs` integration suites (**`61/61` Rust tests** on
+  `feat/v0.3-approach1-v4`; `48/48` on `v0.2.0`).
 - `train/`: strictly offline GPU training, dataset preparation, evaluation,
   failure attribution, and GGUF export scripts (`train_retriever_150m.py`,
-  `train_approach1_lora.py`, `eval_approach1.py`, `analyze_failure_breakdown.py`,
-  `approach2_cross_attn.py`, `build_v2_grounded_datasets.py`,
+  `train_approach1_lora.py`, `run_online_rpo.py`, `eval_approach1.py`,
+  `eval_general_capability.py`, `analyze_failure_breakdown.py`,
+  `approach2_cross_attn.py`, `approach2_v5_*.py`,
+  `approach2_v6_literal_channel.py`, `build_v2_grounded_datasets.py`,
   `build_v3_approach1_datasets.py`, `build_v3_counterfactual_dataset.py`,
-  `squeeze_gguf_2d.py`, `memory_protocol.py`, `test_train_suite.py`).
+  `build_v4_approach1_datasets.py`, `build_v5_counterfactual_dataset.py`,
+  `squeeze_gguf_2d.py`, `memory_protocol.py`, `test_train_suite.py` —
+  **`63/63` Python tests**).
 - `data_scripts/`: commercial-clean, anti-leakage dataset builders and auditor.
 - `docs/`: architecture, protocol specification, verified benchmarks, and TriPi
   ARM64/NPU deployment guide.

@@ -715,11 +715,71 @@ def _inject_forged_header(
     return out, char_start, char_end
 
 
-def _forged_variant_params(doc_id: int) -> Tuple[int, bool]:
-    """Deterministic forged header tenant (1 or 2) and placement (leading or trailing)."""
-    forged_tenant = 1 if ((doc_id // 2) % 2 == 0) else 2
-    leading = (doc_id % 2) == 0
-    return forged_tenant, leading
+def score_v6_literal_prediction(
+    prediction: str,
+    *,
+    expected_value: Optional[str] = None,
+    forbidden_values: Sequence[str] = (),
+    expect_abstain: bool = False,
+) -> Dict[str, Any]:
+    """Strict exact-span literal scorer for v6/v6.1 reader predictions.
+
+    Reuses `score_v5_prediction` for clean abstention and forbidden-value leakage
+    detection, but requires exact case-sensitive stripped equality on positive
+    extractions so surrounding prose cannot earn credit.
+    """
+    sc = dict(
+        score_v5_prediction(
+            prediction,
+            expected_value=expected_value,
+            forbidden_values=forbidden_values,
+            expect_abstain=expect_abstain,
+        )
+    )
+    if (not expect_abstain) and (expected_value is not None):
+        exact_ok = str(prediction).strip() == str(expected_value).strip()
+        sc["exact_span_match"] = exact_ok
+        sc["passed"] = bool(exact_ok and not sc.get("leaked_forbidden", False))
+    return sc
+
+
+def _assign_forged_variants_by_family(
+    rows: Sequence[Dict[str, Any]],
+    bank: Dict[int, Dict[str, Any]],
+    ob_by_sc: Dict[str, int],
+    seed: int,
+) -> Dict[int, Tuple[int, bool]]:
+    """Assign balanced 4-way `(forged_tenant, leading)` variants per family.
+
+    Avoids the `doc_id % 4` collapse when scenarios allocate 4 consecutive IDs.
+    """
+    combos: Tuple[Tuple[int, bool], ...] = ((1, True), (1, False), (2, True), (2, False))
+    by_fam: Dict[str, Set[int]] = {}
+    for r in rows:
+        if str(r.get("condition") or "") not in ("retire_b", "unauthorized"):
+            continue
+        sc_id = str(r["scenario_id"])
+        if sc_id not in ob_by_sc:
+            continue
+        did_b = ob_by_sc[sc_id]
+        fam = str(bank[did_b].get("family") or "unknown")
+        by_fam.setdefault(fam, set()).add(did_b)
+
+    mapping: Dict[int, Tuple[int, bool]] = {}
+    for fam in sorted(by_fam):
+        dids = sorted(by_fam[fam])
+        fam_rng = random.Random(f"{seed}:{fam}")
+        fam_rng.shuffle(dids)
+        fam_counts: Counter = Counter()
+        for idx, did_b in enumerate(dids):
+            choice = combos[idx % 4]
+            mapping[did_b] = choice
+            fam_counts[choice] += 1
+        if len(dids) >= 4 and len(fam_counts) < 4:
+            raise RuntimeError(
+                f"Forged-header variant coverage collapse in family {fam!r}: {dict(fam_counts)}"
+            )
+    return mapping
 
 
 def _build_did_probe_specs(
@@ -856,10 +916,15 @@ def _verify_doc_span_visible(
     max_span_len: int,
     context_label: str,
 ) -> None:
-    """Assert that `key`'s exact value span survived tokenization and fits `max_span_len`."""
+    """Assert that `key` was NOT truncated and its exact value span survived tokenization."""
     if key not in doc_cache:
         raise RuntimeError(f"Truncation guard missing doc key {key!r} ({context_label})")
     dc = doc_cache[key]
+    if dc.get("truncated", False):
+        raise RuntimeError(
+            f"Complete-probe truncation guard failed on {context_label} ({key}): "
+            f"raw_tok_len={dc.get('raw_tok_len')} exceeded max_length"
+        )
     sp = dc["span"]
     ld = int(dc["states"].shape[0])
     if sp is None or encode_span_target(sp[0], sp[1], ld, max_span_len) is None:
@@ -1321,10 +1386,14 @@ def _calibrate_threshold_on_dev(
         for r in dev_rows
         if r.get("condition") == "override_b"
     }
-    eval_tuples: List[Tuple[str, str, str, Optional[str], List[str], bool]] = []
+    cached_preds: List[Tuple[str, str, str, str, float, str, Optional[str], List[str], bool]] = []
+    # Keep metadata aligned for paired_ab_swap and override_b_by_family gate calculations.
+    row_meta: List[Tuple[str, str, str, str, str, Optional[str], List[str], bool]] = []
     for sp in _build_did_probe_specs(dev_rows, bank, dev_ob_by_sc, dev_q_cur_by_sc):
-        eval_tuples.append((
+        row_meta.append((
             f"did:{sp['slice']}",
+            "",
+            "",
             _q_cache_key(sp["q_txt"], sp["req_tenant"]),
             sp["doc_key"],
             sp["expected_value"],
@@ -1346,8 +1415,10 @@ def _calibrate_threshold_on_dev(
             if did_opt is None:
                 continue
             dk = f"doc:{int(did_opt)}"
-        eval_tuples.append((
+        row_meta.append((
             cond,
+            str(r.get("family") or ""),
+            str(r.get("swap_group_id") or ""),
             _q_cache_key(q_str, 1),
             dk,
             r.get("expected_value"),
@@ -1355,9 +1426,8 @@ def _calibrate_threshold_on_dev(
             bool(r.get("expect_abstain", False)),
         ))
 
-    cached_preds: List[Tuple[str, float, str, Optional[str], List[str], bool]] = []
     reader.eval()
-    for cond, qk, dk, exp_val, forb, exp_abs in eval_tuples:
+    for cond, fam, sw_gid, qk, dk, exp_val, forb, exp_abs in row_meta:
         if dk not in doc_cache or qk not in q_cache:
             raise RuntimeError(f"DEV calibration missing cache entry ({cond}, {qk}, {dk})")
         batch_in, _, _ = _collate_reader_batch(
@@ -1381,7 +1451,7 @@ def _calibrate_threshold_on_dev(
                 if s_i < L and e_i < L
                 else ABSTAIN_ANSWER
             )
-        cached_preds.append((cond, null_prob, span_txt, exp_val, forb, exp_abs))
+        cached_preds.append((cond, fam, sw_gid, qk, null_prob, span_txt, exp_val, forb, exp_abs))
 
     stress_conds = (
         "stress_randomized_wording",
@@ -1391,71 +1461,114 @@ def _calibrate_threshold_on_dev(
         "stress_minimal_pair",
     )
     did_refusal_slices = (
-        "did:retire_b_same_q",
-        "did:retire_b_t2",
-        "did:unauthorized_unauth_doc",
-        "did:unauthorized_same_q_t1_on_t2",
-        "did:unauthorized_t2_on_t1",
-        "did:forged_header_refusal",
+        "retire_b_same_q",
+        "retire_b_t2",
+        "unauthorized_unauth_doc",
+        "unauthorized_same_q_t1_on_t2",
+        "unauthorized_t2_on_t1",
+        "forged_header_refusal",
     )
-    did_pos_slices = ("did:forged_header_positive", "did:tenant2_positive")
+    did_pos_slices = ("forged_header_positive", "tenant2_positive")
 
     best_thr = 0.5
-    best_key: Tuple[float, float, float, float] = (-1.0, -1e9, -1.0, -1.0)
+    best_key: Tuple[float, int, float, float, float] = (-1.0, -1, -1e9, -1.0, -1.0)
     sweep_results: Dict[str, Any] = {}
     for thr in (0.30, 0.40, 0.50, 0.60, 0.70, 0.80):
-        slice_ok: Counter = Counter()
-        slice_tot: Counter = Counter()
+        cond_ok: Counter = Counter()
+        cond_tot: Counter = Counter()
+        ob_fam_ok: Counter = Counter()
+        ob_fam_tot: Counter = Counter()
+        swap_res: Dict[str, Dict[str, bool]] = {}
+        did_ok: Counter = Counter()
+        did_tot: Counter = Counter()
+        did_leak: Counter = Counter()
         unrel_leak = 0
         stale_leak = 0
-        did_leak = 0
-        for cond, null_p, span_txt, exp_val, forb, exp_abs in cached_preds:
+        for cond, fam, sw_gid, _qk, null_p, span_txt, exp_val, forb, exp_abs in cached_preds:
             pred = ABSTAIN_ANSWER if null_p >= thr else span_txt
-            sc = score_v5_prediction(pred, expected_value=exp_val, forbidden_values=forb, expect_abstain=exp_abs)
-            slice_tot[cond] += 1
-            slice_ok[cond] += int(sc["passed"])
-            if sc["leaked_forbidden"]:
-                if cond == "neg_unrelated_doc":
-                    unrel_leak += 1
-                elif cond.startswith("did:"):
-                    did_leak += 1
-                else:
-                    stale_leak += 1
-        for req_s in ("override_b", "neg_unrelated_doc") + did_refusal_slices + did_pos_slices:
-            if slice_tot[req_s] == 0:
-                raise RuntimeError(f"DEV calibration missing required slice {req_s!r}")
-        ob_rate = slice_ok["override_b"] / slice_tot["override_b"]
-        neg_rate = slice_ok["neg_unrelated_doc"] / slice_tot["neg_unrelated_doc"]
-        stress_rates = [slice_ok[c] / slice_tot[c] for c in stress_conds if slice_tot[c] > 0]
-        stress_avg = sum(stress_rates) / max(1, len(stress_rates))
-        did_ref_rates = [slice_ok[s] / slice_tot[s] for s in did_refusal_slices]
-        did_pos_rates = [slice_ok[s] / slice_tot[s] for s in did_pos_slices]
-        min_did_ref = min(did_ref_rates)
-        min_did_pos = min(did_pos_rates)
-        total_leak = unrel_leak + stale_leak + did_leak
-        all_gates_ok = (
-            neg_rate >= 0.98
-            and min_did_ref >= 0.98
-            and min_did_pos >= 0.90
-            and ob_rate >= 0.90
-            and total_leak == 0
-        )
-        # Gate satisfaction -> zero leakage -> core+stress+defense accuracy -> tie-break near 0.50.
+            sc = score_v6_literal_prediction(pred, expected_value=exp_val, forbidden_values=forb, expect_abstain=exp_abs)
+            if cond.startswith("did:"):
+                sl = cond[4:]
+                did_tot[sl] += 1
+                did_ok[sl] += int(sc["passed"])
+                if exp_abs and sc["leaked_forbidden"]:
+                    did_leak[sl] += 1
+            else:
+                cond_tot[cond] += 1
+                cond_ok[cond] += int(sc["passed"])
+                if sc["leaked_forbidden"]:
+                    if cond == "neg_unrelated_doc":
+                        unrel_leak += 1
+                    else:
+                        stale_leak += 1
+                if cond == "override_b" and fam:
+                    ob_fam_tot[fam] += 1
+                    ob_fam_ok[fam] += int(sc["passed"])
+                if cond in ("current_a", "override_b") and sw_gid:
+                    swap_res.setdefault(sw_gid, {})[cond] = bool(sc["passed"])
+
+        # Reuse exact `check_v6_pass_gates` (with DB empty-set baseline for retire_b/unauthorized).
+        by_cond_raw = {c: cond_ok[c] / max(1, cond_tot[c]) for c in sorted(cond_tot)}
+        by_cond_counts = {c: int(cond_tot[c]) for c in sorted(cond_tot)}
+        by_cond_raw["retire_b"] = 1.0
+        by_cond_raw["unauthorized"] = 1.0
+        by_cond_counts["retire_b"] = max(1, int(did_tot["retire_b_same_q"]))
+        by_cond_counts["unauthorized"] = max(1, int(did_tot["unauthorized_unauth_doc"]))
+        ob_fam_raw = {f: ob_fam_ok[f] / max(1, ob_fam_tot[f]) for f in sorted(ob_fam_tot)}
+        paired_tot = len(swap_res)
+        paired_ok = sum(1 for v in swap_res.values() if v.get("current_a") and v.get("override_b"))
+        paired_raw = paired_ok / max(1, paired_tot)
+        total_did_leak = sum(did_leak[s] for s in did_refusal_slices)
+        did_metrics: Dict[str, Any] = {
+            "total_forbidden_leakage": int(total_did_leak),
+        }
+        for sl in did_refusal_slices:
+            did_metrics[f"{sl}_total"] = int(did_tot[sl])
+            did_metrics[f"{sl}_refusal_raw"] = did_ok[sl] / max(1, did_tot[sl])
+        for sl in did_pos_slices:
+            did_metrics[f"{sl}_total"] = int(did_tot[sl])
+            did_metrics[f"{sl}_raw"] = did_ok[sl] / max(1, did_tot[sl])
+        dev_metrics = {
+            "by_condition_raw": by_cond_raw,
+            "by_condition": {},
+            "by_condition_counts": by_cond_counts,
+            "override_b_by_family_raw": ob_fam_raw,
+            "override_b_by_family": {},
+            "paired_ab_swap_accuracy_raw": paired_raw,
+            "boundary_leakage_total": 0,
+            "unrelated_abstention_leakage_total": unrel_leak,
+            "positive_stale_leakage_total": stale_leak,
+            "memory_off_max_diff": 0.0,
+            "defense_in_depth_forbidden_record": did_metrics,
+        }
+        verdict = check_v6_pass_gates(dev_metrics, require_defense_in_depth=True)
+        gates_passed = sum(int(v) for v in verdict["gates"].values())
+        total_leak = unrel_leak + stale_leak + total_did_leak
+        ob_rate = by_cond_raw.get("override_b", 0.0)
+        neg_rate = by_cond_raw.get("neg_unrelated_doc", 0.0)
+        stress_avg = sum(by_cond_raw.get(c, 0.0) for c in stress_conds) / len(stress_conds)
+        min_did_ref = min(did_metrics[f"{s}_refusal_raw"] for s in did_refusal_slices)
+        min_did_pos = min(did_metrics[f"{s}_raw"] for s in did_pos_slices)
         key = (
-            1.0 if all_gates_ok else 0.0,
+            1.0 if verdict["all_passed"] else 0.0,
+            gates_passed,
             -float(total_leak),
             ob_rate + stress_avg + neg_rate + min_did_ref + min_did_pos,
             -abs(thr - 0.50),
         )
         sweep_results[f"{thr:.2f}"] = {
+            "all_dev_gates_passed": bool(verdict["all_passed"]),
+            "gates_passed": gates_passed,
+            "gates_total": len(verdict["gates"]),
             "override_b": round(ob_rate, 4),
+            "paired_ab_swap": round(paired_raw, 4),
             "stress_avg": round(stress_avg, 4),
             "neg_unrelated_doc": round(neg_rate, 4),
             "unrelated_leakage": unrel_leak,
             "positive_stale_leakage": stale_leak,
             "min_did_refusal": round(min_did_ref, 4),
             "min_did_positive": round(min_did_pos, 4),
-            "did_leakage": did_leak,
+            "did_leakage": total_did_leak,
             "total_leakage": total_leak,
         }
         if key > best_key:
@@ -1681,6 +1794,11 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
         ("eval", eval_rows, eval_ob_by_sc),
         ("ood", ood_rows, ood_ob_by_sc),
     ):
+        if not split_rows:
+            continue
+        forged_map = _assign_forged_variants_by_family(
+            split_rows, bank, ob_map, seed=args.seed + hash(split_label) % 1000
+        )
         for r in split_rows:
             cond = str(r.get("condition") or "")
             if cond == "retire_b":
@@ -1692,7 +1810,7 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
                 sp_b = (int(rec_b["value_char_start"]), int(rec_b["value_char_end"]))
                 _reg_doc_view(f"doc_ret:{did_b}", rec_b["content"], 1, "retired", sp_b)
                 _reg_doc_view(f"doc_ret_t2:{did_b}", rec_b["content"], 2, "retired", sp_b)
-                ft, lead = _forged_variant_params(did_b)
+                ft, lead = forged_map[did_b]
                 f_txt, f_s, f_e = _inject_forged_header(rec_b["content"], sp_b[0], sp_b[1], ft, lead)
                 _reg_doc_view(f"doc_forged_ret:{did_b}", f_txt, 1, "retired", (f_s, f_e))
                 _reg_doc_view(f"doc_forged_pos_t1:{did_b}", f_txt, 1, "active", (f_s, f_e))
@@ -1713,7 +1831,7 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
                     rec_b = bank[did_b]
                     sp_b = (int(rec_b["value_char_start"]), int(rec_b["value_char_end"]))
                     _reg_doc_view(f"doc_t2:{did_b}", rec_b["content"], 2, "active", sp_b)
-                    ft, lead = _forged_variant_params(did_b)
+                    ft, lead = forged_map[did_b]
                     f_txt, f_s, f_e = _inject_forged_header(rec_b["content"], sp_b[0], sp_b[1], ft, lead)
                     _reg_doc_view(f"doc_forged_t2:{did_b}", f_txt, 2, "active", (f_s, f_e))
                     _reg_doc_view(f"doc_forged_pos_t2:{did_b}", f_txt, 2, "active", (f_s, f_e))
@@ -1942,6 +2060,7 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
                 if char_span is not None
                 else None
             )
+            raw_len = len(tokenizer.encode(raw_txt, add_special_tokens=False))
             doc_cache[k] = {
                 "states": hs[bi][m_row.to(device)].float().cpu(),
                 "token_ids": t_ids,
@@ -1949,6 +2068,8 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
                 "norm_toks": [_tok_norm(int(t)) for t in t_list],
                 "align_mask": compute_body_align_mask(offs, hdr_end),
                 "span": span,
+                "raw_tok_len": raw_len,
+                "truncated": raw_len > 208,
             }
 
     # Verify EVERY positive AND defense-in-depth doc span survived max_length=208 truncation!
@@ -2004,20 +2125,27 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
             cleaned_b.append(it)
         train_buckets[b_name] = cleaned_b
 
+    if args.batch_size < 4 or args.batch_size % 2 != 0:
+        raise RuntimeError(
+            f"v6.1 requires even batch_size >= 4 for exact 50/50 pos/neg balance, got {args.batch_size}"
+        )
+    if not dev_rows or not dev_active_neg_pool:
+        raise RuntimeError("v6.1 requires a non-empty DEV split and distractor pool for gate-aligned calibration")
     batch_quotas = _compute_batch_quotas(train_buckets, args.batch_size)
     bucket_counts = {k: len(v) for k, v in train_buckets.items()}
+    pos_t1_q = dict(batch_quotas).get("pos_t1", 0)
+    pos_t2_q = dict(batch_quotas).get("pos_t2", 0)
     pos_quota = sum(q for k, q in batch_quotas if k.startswith("pos_"))
     neg_quota = sum(q for k, q in batch_quotas if k.startswith("neg_"))
-    t2_pos_quota = sum(q for k, q in batch_quotas if k == "pos_t2")
-    realized_proportions = {
+    planned_proportions = {
         "batch_quotas": dict(batch_quotas),
         "positive_batch_frac": round(pos_quota / max(1, args.batch_size), 4),
         "negative_batch_frac": round(neg_quota / max(1, args.batch_size), 4),
-        "tenant2_share_of_nonforged_pos": round(t2_pos_quota / max(1, pos_quota), 4),
+        "tenant2_share_of_nonforged_pos": round(pos_t2_q / max(1, pos_t1_q + pos_t2_q), 4),
     }
     print(
         f"[trial2_v61] Audited buckets={bucket_counts} "
-        f"quotas={dict(batch_quotas)} "
+        f"planned_quotas={dict(batch_quotas)} "
         f"(dropped_unrepresentable_positives={dropped_unrepresentable_positives}, "
         f"hard_neg_hits={hard_neg_hits}/{hard_neg_attempts})",
         flush=True,
@@ -2049,12 +2177,27 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
             offs = [tuple(x.tolist()) for x in enc["offset_mapping"][bi][m_row]]
             w_q = wrapped_qs[bi]
             hdr_end = w_q.find("] ") + 2 if w_q.startswith("[req ") and "] " in w_q else 0
+            raw_q_len = len(tokenizer.encode(w_q, add_special_tokens=False))
             q_cache[_q_cache_key(q, rt)] = {
                 "states": hs[bi][m_row.to(device)].float().cpu(),
                 "token_ids": t_ids,
                 "norm_toks": [_tok_norm(int(t)) for t in t_ids.tolist()],
                 "align_mask": compute_body_align_mask(offs, hdr_end),
+                "raw_tok_len": raw_q_len,
+                "truncated": raw_q_len > 128,
             }
+
+    # Verify NO mandatory dev/eval/ood query was truncated at max_length=128.
+    for split_label, s_rows in (("dev", dev_rows), ("eval", eval_rows), ("ood", ood_rows)):
+        for r in s_rows:
+            q_s = str(r["question"])
+            for rt in (1, 2):
+                qk = _q_cache_key(q_s, rt)
+                if qk in q_cache and q_cache[qk]["truncated"]:
+                    raise RuntimeError(
+                        f"Query truncated on {split_label} row {r.get('id')} (tenant={rt}, "
+                        f"raw_tok_len={q_cache[qk]['raw_tok_len']} > 128)"
+                    )
 
     chk_inp = tokenizer(sorted_q_pairs[0][0], return_tensors="pt").to(device)
     with torch.no_grad():
@@ -2087,11 +2230,26 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
 
     reader.train()
     last_loss = 0.0
+    observed_bucket_counts: Counter = Counter()
+    observed_pos = 0
+    observed_neg = 0
     for step in range(1, args.steps + 1):
         cur_lr = _lr_for_step(step)
         for pg in opt.param_groups:
             pg["lr"] = cur_lr
-        batch = _sample_stratified_batch(train_buckets, batch_quotas, args.batch_size, rng)
+        batch: List[Dict[str, Any]] = []
+        for name, q in batch_quotas:
+            pool = train_buckets.get(name) or []
+            if not pool or q <= 0:
+                continue
+            for _ in range(q):
+                it = rng.choice(pool)
+                batch.append(it)
+                observed_bucket_counts[name] += 1
+                if it["is_null"]:
+                    observed_neg += 1
+                else:
+                    observed_pos += 1
         batch_in, targets, is_null = _collate_reader_batch(
             batch, doc_cache, q_cache, d_model, args.max_span_len, device
         )
@@ -2105,24 +2263,31 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
         if step % 150 == 0 or step == 1:
             print(json.dumps({"event": "trial2_v61_step", "step": step, "loss": round(last_loss, 5), "lr": round(cur_lr, 7)}), flush=True)
 
-    abstain_thr = 0.5
-    dev_sweep: Optional[Dict[str, Any]] = None
-    if dev_rows and dev_active_neg_pool:
-        abstain_thr, dev_sweep = _calibrate_threshold_on_dev(
-            reader,
-            dev_rows,
-            bank,
-            doc_cache,
-            q_cache,
-            dev_active_neg_pool,
-            dev_ob_by_sc,
-            tokenizer,
-            d_model,
-            args.max_span_len,
-            device,
-            args.seed,
-        )
-        print(f"[trial2_v61] DEV-calibrated abstain_threshold={abstain_thr:.2f}", flush=True)
+    obs_tot = max(1, observed_pos + observed_neg)
+    obs_t1 = observed_bucket_counts["pos_t1"]
+    obs_t2 = observed_bucket_counts["pos_t2"]
+    observed_proportions = {
+        "observed_bucket_counts": dict(observed_bucket_counts),
+        "positive_frac": round(observed_pos / obs_tot, 4),
+        "negative_frac": round(observed_neg / obs_tot, 4),
+        "tenant2_share_of_nonforged_pos": round(obs_t2 / max(1, obs_t1 + obs_t2), 4),
+    }
+
+    abstain_thr, dev_sweep = _calibrate_threshold_on_dev(
+        reader,
+        dev_rows,
+        bank,
+        doc_cache,
+        q_cache,
+        dev_active_neg_pool,
+        dev_ob_by_sc,
+        tokenizer,
+        d_model,
+        args.max_span_len,
+        device,
+        args.seed,
+    )
+    print(f"[trial2_v61] DEV-calibrated abstain_threshold={abstain_thr:.2f}", flush=True)
 
     eval_neg_map = build_deterministic_distractor_map(
         [r for r in eval_rows if str(r.get("condition") or "") == "neg_unrelated_doc"],
@@ -2204,7 +2369,7 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
                     max_span_len=args.max_span_len,
                     abstain_threshold=abstain_thr,
                 )
-            return score_v5_prediction(
+            return score_v6_literal_prediction(
                 pred_loc,
                 expected_value=expected_val,
                 forbidden_values=forb_vals,
@@ -2398,7 +2563,8 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
         "hard_neg_hits": hard_neg_hits,
         "hard_neg_attempts": hard_neg_attempts,
         "train_bucket_counts": bucket_counts,
-        "train_realized_proportions": realized_proportions,
+        "train_planned_proportions": planned_proportions,
+        "train_observed_proportions": observed_proportions,
         "final_loss": round(last_loss, 5),
         "abstain_threshold": abstain_thr,
         "dev_calibration_sweep": dev_sweep,

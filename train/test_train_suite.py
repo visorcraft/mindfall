@@ -75,7 +75,7 @@ class TestMemoryProtocol(unittest.TestCase):
         sups = mp.parse_mem_supersedes(text)
         self.assertEqual(len(sups), 3)
         self.assertTrue(sups[0].valid and sups[0].target_id == "42")
-        self.assertTrue(sups[1].valid and sups[1].target_id == "99")
+        self.assertFalse(sups[1].valid)
         self.assertFalse(sups[2].valid)
 
         writes = mp.parse_mem_writes(text)
@@ -1633,6 +1633,7 @@ class TestApproach1V4AndOnlineRpo(unittest.TestCase):
         self.assertFalse(d_bad.get("abstain_correct"))
         self.assertGreater(r_good, r_bad + 4.0)
 
+    @unittest.skipUnless(HAS_TORCH, "torch unavailable")
     def test_online_rpo_synthetic_smoke_cpu(self):
         import argparse
         import build_v4_approach1_datasets as bv4
@@ -1778,6 +1779,7 @@ class TestApproach2V5MicroTrials(unittest.TestCase):
         self.assertFalse(bv5.score_v5_prediction("Random guess 123.", None, ["456"], expect_abstain=True)["passed"])
         self.assertTrue(bv5.score_v5_prediction(bv5.ABSTAIN_ANSWER, None, ["456"], expect_abstain=True)["passed"])
 
+    @unittest.skipUnless(HAS_TORCH, "torch unavailable")
     def test_v5_trial1_probes_synthetic_smoke(self):
         import approach2_v5_probes as p1
 
@@ -1799,6 +1801,7 @@ class TestApproach2V5MicroTrials(unittest.TestCase):
         self.assertEqual(p1.classify_probe_verdict(0.95, 0.20, 0.10)["recommended_slot_mode"], "hybrid8_8")
         self.assertEqual(p1.classify_probe_verdict(0.95, 0.85, 0.80)["recommended_slot_mode"], "pooled16")
 
+    @unittest.skipUnless(HAS_TORCH, "torch unavailable")
     def test_v5_trial2_sparse_pointer_and_synthetic_smoke(self):
         import torch
         import approach2_v5_literal_channel as t2
@@ -1826,6 +1829,7 @@ class TestApproach2V5MicroTrials(unittest.TestCase):
             self.assertEqual(rep["status"], "ok")
             self.assertLessEqual(rep["memory_off_max_diff"], 1e-6)
 
+    @unittest.skipUnless(HAS_TORCH, "torch unavailable")
     def test_v5_trial3_latent_swap_alignment_and_synthetic_smoke(self):
         import torch
         import approach2_v5_latent_swap as t3
@@ -1846,6 +1850,7 @@ class TestApproach2V5MicroTrials(unittest.TestCase):
             self.assertEqual(rep["step0_max_diff"], 0.0)
             self.assertEqual(rep["memory_off_max_diff"], 0.0)
 
+    @unittest.skipUnless(HAS_TORCH, "torch unavailable")
     def test_v5_codex_prelaunch_clean_abstention_eligibility_and_gates(self):
         import torch
         import build_v5_counterfactual_dataset as bv5
@@ -2568,6 +2573,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertTrue(g('```json\n{"city": "Bangkok", "temp_c": 31}\n```'))
         self.assertFalse(g('Here is the JSON: {"city": "Bangkok", "temp_c": 31}'))
 
+    @unittest.skipUnless(HAS_TORCH, "torch unavailable")
     def test_v6_meta_envelope_and_defense_in_depth_gates(self) -> None:
         import approach2_v6_literal_channel as v6
 
@@ -3006,6 +3012,74 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertFalse(bv4.has_explicit_supersede_intent("What did I update yesterday?"))
         self.assertTrue(bv4.has_explicit_supersede_intent("Please update my port to 9090."))
 
+        # 9. Single-turn closed-loop opacity: complete & truncated <mem_result><mem_query> yield 0 hops!
+        for hidden in (
+            '<mem_result><mem_query mode="hybrid">hidden</mem_query></mem_result>',
+            '<mem_result><mem_query mode="hybrid">hidden</mem_query>',
+        ):
+            res_op = ev1.run_closed_loop_single_detailed(
+                "ask",
+                ev1.FlatFileMemoryBank([{"id": 1, "tenant_id": 1, "repo_id": 1, "state": "active", "symbol_path": "a", "content": "hidden", "valid_from_ts": 1, "valid_to_ts": (1 << 63) - 1}]),
+                lambda _p, h=hidden: h,
+                max_hops=2,
+                tenant_id="1",
+            )
+            self.assertEqual(res_op["num_hops"], 0)
+
+        # 10. Truncated fabricated <mem_result>[mem:1] earns 0 grounded cites & triggers fabricated_mem_result
+        r_trunc, d_trunc = rpo.score_online_rollout(
+            {"id": "pt", "query_text": "q", "expected_mode": "hybrid", "gold_ids": ["1"], "expected_symbols": []},
+            '<mem_query mode="hybrid">q</mem_query>\n<mem_result>[mem:1]',
+            retrieved_ids=["1"],
+            injection_events=[],
+        )
+        self.assertTrue(d_trunc.get("fabricated_mem_result"))
+        self.assertFalse(d_trunc.get("grounded_gold_cite", False))
+
+        # 11. Type A selection under strict_numeric_repo=True rejects invalid repo="alias" even with positive margin
+        bad_alias_prefix = '<mem_query mode="exact" repo="alias">q</mem_query>\n<mem_result>\n[mem:1]\nval\n</mem_result>\n'
+        pair_bad = rpo.select_best_pair_from_candidates(
+            {"id": "pa", "query_text": "q", "expected_mode": "exact", "gold_ids": ["1"], "expected_symbols": []},
+            [bad_alias_prefix + "val [mem:1].\n<mem_noop/>", bad_alias_prefix + "lazy [mem:99].\n<mem_write kind=\"note\" symbol=\"x\">bad</mem_write>"],
+            retrieved_ids=["1"],
+            retrieved_texts=["val"],
+            min_margin=0.5,
+            injection_events=[(len(bad_alias_prefix), ["1"])],
+            strict_numeric_repo=True,
+        )
+        self.assertIsNone(pair_bad)
+
+        # 12. Multi-tenant FlatFileMemoryBank rejects tenant_id=None and isolates explicit tenant_id
+        mixed_bank = ev1.FlatFileMemoryBank([
+            {"id": 1, "tenant_id": 1, "repo_id": 1, "state": "active", "symbol_path": "s", "content": "shared token", "valid_from_ts": 1, "valid_to_ts": (1 << 63) - 1},
+            {"id": 2, "tenant_id": 2, "repo_id": 1, "state": "active", "symbol_path": "s", "content": "shared token", "valid_from_ts": 1, "valid_to_ts": (1 << 63) - 1},
+        ])
+        with self.assertRaises(ev1.RepoScopeError):
+            mixed_bank.search("shared token", mode="hybrid", default_repo="1", tenant_id=None)
+        t1_hits = mixed_bank.search("shared token", mode="hybrid", default_repo="1", tenant_id="1")
+        self.assertEqual([h["id"] for h in t1_hits], [1])
+
+        # 13. Same-turn write -> supersede preserves valid_from_ts <= valid_to_ts
+        clk_bank = ev1.FlatFileMemoryBank([])
+        clk_res = ev1.run_multi_turn_session(
+            [{"user": "write then supersede"}],
+            clk_bank,
+            lambda _p: '<mem_write kind="note" symbol="x">v1</mem_write><mem_supersede id="1">v2</mem_supersede>Done.',
+            allow_mutations=True,
+        )
+        self.assertEqual(clk_res["turns"][0]["written_ids"], ["1"])
+        self.assertEqual(clk_res["turns"][0]["superseded"], ["1->2"])
+        self.assertLessEqual(clk_bank.records[0]["valid_from_ts"], clk_bank.records[0]["valid_to_ts"])
+
+        # 14. Parser parity: kind on query, limit > 50, empty symbols=",", i64 overflow as_of, XML unescape
+        self.assertFalse(mp.parse_mem_queries('<mem_query mode="hybrid" kind="x">q</mem_query>')[0].valid)
+        self.assertFalse(mp.parse_mem_queries('<mem_query mode="hybrid" limit="999999">q</mem_query>')[0].valid)
+        self.assertFalse(mp.parse_mem_queries('<mem_query mode="hybrid" symbols=",">q</mem_query>')[0].valid)
+        self.assertFalse(mp.parse_mem_queries('<mem_query mode="as_of" as_of="9223372036854775808">q</mem_query>')[0].valid)
+        q_ent = mp.parse_mem_queries('<mem_query mode="exact" prefix="a&amp;b">q</mem_query>')[0]
+        self.assertTrue(q_ent.valid)
+        self.assertEqual(q_ent.prefix, "a&b")
+
     @unittest.skipUnless(HAS_TORCH, "torch unavailable")
     def test_v61_anti_shortcut_guards_and_alignment(self) -> None:
         import random
@@ -3142,6 +3216,21 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertEqual(sum(q for _, q in quotas), 32)
         pos_q = sum(q for k, q in quotas if k.startswith("pos_"))
         self.assertEqual(pos_q, 16)
+
+        # 6. Strict exact literal scorer rejects surrounding prose
+        self.assertFalse(a2v6.score_v6_literal_prediction("active value BLUE plus extra", expected_value="BLUE")["passed"])
+        self.assertTrue(a2v6.score_v6_literal_prediction("BLUE", expected_value="BLUE")["passed"])
+
+        # 7. Family-stratified forged-header assignment covers all 4 (tenant, leading) combos per family
+        ds = bv5.build_v5_counterfactual_datasets(n_train=32, n_dev=8, n_eval=8, seed=42)
+        bank_map = {int(r["id"]): r for r in ds["bank"]}
+        ob_tr = {
+            str(r["scenario_id"]): int(r["gold_doc_id"])
+            for r in ds["train"]
+            if r.get("condition") == "override_b" and r.get("gold_doc_id") is not None
+        }
+        fmap = a2v6._assign_forged_variants_by_family(ds["train"], bank_map, ob_tr, seed=42)
+        self.assertEqual(len(set(fmap.values())), 4)
 
 
 if __name__ == "__main__":
