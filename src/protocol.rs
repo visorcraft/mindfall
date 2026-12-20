@@ -201,7 +201,7 @@ impl ProtocolOutcome {
                         hit.valid_from_ts,
                         hit.score
                     );
-                    let _ = writeln!(out, "{}", hit.content);
+                    let _ = writeln!(out, "{}", sanitize_evidence_body(&hit.content));
                     let _ = writeln!(out, "[/mem:{}]", hit.id);
                     for nb in &hit.neighbors {
                         let _ = writeln!(
@@ -212,7 +212,7 @@ impl ProtocolOutcome {
                             hit.repo_id,
                             hit.id
                         );
-                        let _ = writeln!(out, "{}", nb.content);
+                        let _ = writeln!(out, "{}", sanitize_evidence_body(&nb.content));
                         let _ = writeln!(out, "[/mem:{}]", nb.id);
                     }
                 }
@@ -253,6 +253,63 @@ impl ProtocolOutcome {
         }
         out
     }
+}
+
+/// Neutralize reserved Mindfall protocol tags and `[mem:` / `[/mem:` headers
+/// inside untrusted retrieved memory bodies while leaving ordinary syntax
+/// (`Vec<T>`, `a < b`, `arr[0]`, UTF-8) untouched.
+pub fn sanitize_evidence_body(text: &str) -> String {
+    const RESERVED_TAGS: [&str; 5] = [
+        "mem_query",
+        "mem_write",
+        "mem_supersede",
+        "mem_result",
+        "mem_noop",
+    ];
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => {
+                let mut rest = &bytes[i + 1..];
+                if rest.starts_with(b"/") {
+                    rest = &rest[1..];
+                }
+                let is_reserved = RESERVED_TAGS.iter().any(|tag| {
+                    rest.len() >= tag.len()
+                        && rest[..tag.len()].eq_ignore_ascii_case(tag.as_bytes())
+                });
+                if is_reserved {
+                    out.push_str(&text[last..i]);
+                    out.push_str("&lt;");
+                    i += 1;
+                    last = i;
+                    continue;
+                }
+            }
+            b'[' => {
+                let rest = &bytes[i + 1..];
+                let is_header = (rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(b"mem:"))
+                    || (rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"/mem:"));
+                if is_header {
+                    out.push_str(&text[last..i]);
+                    out.push_str("&#91;");
+                    i += 1;
+                    last = i;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if last == 0 {
+        return text.to_string();
+    }
+    out.push_str(&text[last..]);
+    out
 }
 
 /// Format an execution or parse error as a deterministic `<mem_result>` block.

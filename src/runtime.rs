@@ -375,6 +375,21 @@ impl TriPiConfig {
 /// appends `<mem_result>` to the accumulated context, and resumes generation
 /// conditioned on the new memory result (reusing `tripi-server`'s split-prefix
 /// KV cache in server mode).
+/// Continuation transport mode used by `TriPiBackend` across CLI and server modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriPiContinuationMode {
+    /// Subprocess `tripi-cli` mode (no persistent HTTP continuation).
+    Cli,
+    /// Server `/v1/chat/completions` mode before `/health` architecture discovery completes.
+    PendingDiscovery,
+    /// Arch-exact inline assistant turn via `/v1/completions` (matches Approach 1 SFT).
+    InlineCompletions,
+    /// Fallback `/v1/chat/completions` injecting `<mem_result>` as a `role: "user"` message.
+    ChatUserFallback,
+    /// Direct raw prompt `/v1/completions` endpoint.
+    RawCompletions,
+}
+
 #[derive(Debug, Clone)]
 pub struct TriPiBackend {
     config: TriPiConfig,
@@ -388,6 +403,7 @@ pub struct TriPiBackend {
     resolved_model_name: Option<String>,
     discovered_arch: Option<String>,
     discovery_attempted_this_turn: bool,
+    warned_chat_fallback: bool,
     session_conversation_id: String,
     accum_prompt_tokens: usize,
     accum_completion_tokens: usize,
@@ -418,6 +434,7 @@ impl TriPiBackend {
             resolved_model_name: None,
             discovered_arch: None,
             discovery_attempted_this_turn: false,
+            warned_chat_fallback: false,
             session_conversation_id,
             accum_prompt_tokens: 0,
             accum_completion_tokens: 0,
@@ -437,6 +454,32 @@ impl TriPiBackend {
 
     pub fn step_count(&self) -> usize {
         self.step_count
+    }
+
+    pub fn discovered_arch(&self) -> Option<&str> {
+        self.discovered_arch.as_deref()
+    }
+
+    pub fn continuation_mode(&self) -> TriPiContinuationMode {
+        if matches!(self.config.mode, TriPiMode::Cli { .. }) {
+            return TriPiContinuationMode::Cli;
+        }
+        match self.config.server_endpoint {
+            TriPiServerEndpoint::Completions => TriPiContinuationMode::RawCompletions,
+            TriPiServerEndpoint::ChatCompletions => {
+                if !self.discovery_attempted_this_turn && self.discovered_arch.is_none() {
+                    TriPiContinuationMode::PendingDiscovery
+                } else if self
+                    .discovered_arch
+                    .as_deref()
+                    .is_some_and(is_supported_inline_arch)
+                {
+                    TriPiContinuationMode::InlineCompletions
+                } else {
+                    TriPiContinuationMode::ChatUserFallback
+                }
+            }
+        }
     }
 
     fn fetch_next_chunk(&mut self) -> Result<String> {
@@ -491,6 +534,17 @@ impl TriPiBackend {
                         .discovered_arch
                         .as_deref()
                         .is_some_and(is_supported_inline_arch);
+                if self.config.server_endpoint == TriPiServerEndpoint::ChatCompletions
+                    && self.in_mid_turn_continuation
+                    && !use_inline_continuation
+                    && !self.warned_chat_fallback
+                {
+                    self.warned_chat_fallback = true;
+                    eprintln!(
+                        "[mindfall_runtime] WARNING: /health did not advertise a supported inline arch (discovered_arch={:?}); falling back to role=\"user\" <mem_result> injection",
+                        self.discovered_arch
+                    );
+                }
 
                 let (path, payload_obj) = if use_inline_continuation {
                     let arch = self.discovered_arch.as_deref().unwrap_or("gemma4");
@@ -508,8 +562,6 @@ impl TriPiBackend {
                         "conversation_id": self.session_conversation_id,
                         "stop": [
                             "</mem_query>",
-                            "</mem_write>",
-                            "</mem_supersede>",
                             "<turn|>",
                             "<eos>",
                             "<|im_end|>"
@@ -546,7 +598,7 @@ impl TriPiBackend {
                                 "enable_thinking": false,
                                 "pin_prefix": self.config.pin_prefix,
                                 "conversation_id": self.session_conversation_id,
-                                "stop": ["</mem_query>", "</mem_write>", "</mem_supersede>"]
+                                "stop": ["</mem_query>"]
                             });
                             if let Some(m) = effective_model.as_deref().filter(|s| !s.is_empty()) {
                                 obj["model"] = serde_json::Value::String(m.to_string());
@@ -561,7 +613,7 @@ impl TriPiBackend {
                                 "stream": false,
                                 "pin_prefix": self.config.pin_prefix,
                                 "conversation_id": self.session_conversation_id,
-                                "stop": ["</mem_query>", "</mem_write>", "</mem_supersede>"]
+                                "stop": ["</mem_query>"]
                             });
                             if let Some(m) = effective_model.as_deref().filter(|s| !s.is_empty()) {
                                 obj["model"] = serde_json::Value::String(m.to_string());
@@ -633,8 +685,12 @@ impl TriPiBackend {
                         ))
                     }
                 };
+                let matched_stop = choice
+                    .get("matched_stop")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| choice.get("stop_reason").and_then(|v| v.as_str()));
                 if finish_reason == "stop" {
-                    Ok(reappend_stripped_control_closing_tag(&text))
+                    Ok(reappend_stripped_control_closing_tag(&text, matched_stop))
                 } else {
                     Ok(text)
                 }
@@ -643,39 +699,45 @@ impl TriPiBackend {
     }
 }
 
-/// If the inference server stopped on `</mem_query>`, `</mem_write>`, or `</mem_supersede>`
-/// and stripped the matched stop sequence from its response, deterministically re-append
-/// the matching closing tag so `MindfallRuntime` intercepts immediately.
-fn reappend_stripped_control_closing_tag(text: &str) -> String {
-    let mut best: Option<(usize, &'static str)> = None;
-    for (open_prefix, close_tag) in [
-        ("<mem_query", "</mem_query>"),
-        ("<mem_write", "</mem_write>"),
-        ("<mem_supersede", "</mem_supersede>"),
-    ] {
+/// If the inference server stopped on a control closing tag and stripped the
+/// matched stop sequence from its response, re-append the closing tag safely:
+/// - When `matched_stop` is explicitly provided by the server, honor it strictly
+///   (and never re-append on unrelated stops like `<turn|>`, `<eos>`, `<|im_end|>`).
+/// - When `matched_stop` is absent (OpenAI-strict servers like `tripi-server`),
+///   ONLY re-append read-only `</mem_query>` when an unclosed `<mem_query ...>`
+///   has non-empty body content. NEVER auto-close `<mem_write>` or `<mem_supersede>`.
+fn reappend_stripped_control_closing_tag(text: &str, matched_stop: Option<&str>) -> String {
+    if let Some(stop_tag) = matched_stop {
+        let open_prefix = match stop_tag {
+            "</mem_query>" => "<mem_query",
+            "</mem_write>" => "<mem_write",
+            "</mem_supersede>" => "<mem_supersede",
+            _ => return text.to_string(),
+        };
         if let Some(open_pos) = text.rfind(open_prefix) {
             let after_open = &text[open_pos..];
-            let has_close = after_open.contains(close_tag);
-            let has_tag_end = after_open.contains('>');
-            if has_tag_end && !has_close {
-                match best {
-                    None => best = Some((open_pos, close_tag)),
-                    Some((prev_pos, _)) if open_pos > prev_pos => {
-                        best = Some((open_pos, close_tag))
-                    }
-                    _ => {}
-                }
+            if after_open.contains('>') && !after_open.contains(stop_tag) {
+                let mut out = String::with_capacity(text.len() + stop_tag.len());
+                out.push_str(text);
+                out.push_str(stop_tag);
+                return out;
+            }
+        }
+        return text.to_string();
+    }
+
+    if let Some(open_pos) = text.rfind("<mem_query") {
+        let after_open = &text[open_pos..];
+        if let Some(rel_gt) = after_open.find('>') {
+            if !after_open.contains("</mem_query>") && !after_open[rel_gt + 1..].trim().is_empty() {
+                let mut out = String::with_capacity(text.len() + "</mem_query>".len());
+                out.push_str(text);
+                out.push_str("</mem_query>");
+                return out;
             }
         }
     }
-    if let Some((_, close_tag)) = best {
-        let mut out = String::with_capacity(text.len() + close_tag.len());
-        out.push_str(text);
-        out.push_str(close_tag);
-        out
-    } else {
-        text.to_string()
-    }
+    text.to_string()
 }
 
 /// Render an arch-exact inline assistant continuation prompt matching `tripi_chat_render`

@@ -42,6 +42,7 @@ try:
         DEFAULT_MINDFALL_SYSTEM_PROMPT,
         DEFAULT_PRIMARY_MODEL,
         FlatFileMemoryBank,
+        RepoScopeError,
         _exact_symbol_present,
         _extract_citations_with_offsets,
         build_retriever_embedder,
@@ -55,6 +56,7 @@ try:
         MEM_WRITE_FULL_RE,
         detect_abstention,
         extract_result_memory_ids,
+        format_mem_result,
         iter_jsonl,
         parse_mem_queries,
         parse_mem_supersedes,
@@ -85,6 +87,7 @@ except ImportError:
         DEFAULT_MINDFALL_SYSTEM_PROMPT,
         DEFAULT_PRIMARY_MODEL,
         FlatFileMemoryBank,
+        RepoScopeError,
         _exact_symbol_present,
         _extract_citations_with_offsets,
         build_retriever_embedder,
@@ -98,6 +101,7 @@ except ImportError:
         MEM_WRITE_FULL_RE,
         detect_abstention,
         extract_result_memory_ids,
+        format_mem_result,
         iter_jsonl,
         parse_mem_queries,
         parse_mem_supersedes,
@@ -163,8 +167,12 @@ def score_online_rollout(
             reward -= 3.0
             details["fabricated_mem_result"] = True
 
+    # Parse actions, queries, and abstention strictly from model-generated spans
+    # (never from injected <mem_result> bodies).
+    model_only = MEM_RESULT_FULL_RE.sub(" ", trace_text)
+
     # 1. Query quality (syntax, conciseness, no memorized repo/prefix, mode & temporal as_of)
-    queries = parse_mem_queries(trace_text)
+    queries = parse_mem_queries(model_only)
     if exp_mode == "none":
         if not queries:
             reward += 1.0
@@ -226,9 +234,10 @@ def score_online_rollout(
         details["hallucinated_cites"] = hallucinated_cites
 
     gold_retrieved = bool(gold_ids & all_injected_ids)
-    effective_abstain = should_abstain or (bool(gold_ids) and not gold_retrieved)
+    retrieval_miss = (not should_abstain) and bool(gold_ids) and (not gold_retrieved)
+    details["retrieval_miss"] = retrieval_miss
 
-    if not effective_abstain:
+    if not should_abstain and not retrieval_miss:
         if grounded_cites and not hallucinated_cites:
             if not gold_ids or any(c in gold_ids for c in grounded_cites):
                 reward += 1.5
@@ -237,12 +246,12 @@ def score_online_rollout(
                 reward += 0.3
 
     # 3. Answer extraction: exact-symbol copy & lazy-pointer check
-    answer_prose = extract_final_answer_text(trace_text).strip()
+    answer_prose = extract_final_answer_text(model_only).strip()
     if LAZY_POINTER_RE.search(answer_prose):
         reward -= 2.0
         details["lazy_pointer"] = True
 
-    if not effective_abstain and exp_symbols:
+    if not should_abstain and not retrieval_miss and exp_symbols:
         visible_syms = {s for s in exp_symbols if _exact_symbol_present(s, joined_evidence)}
         if visible_syms:
             copied = sum(1 for s in visible_syms if _exact_symbol_present(s, answer_prose))
@@ -250,23 +259,29 @@ def score_online_rollout(
             reward += 2.0 * copy_rec
             details["visible_symbol_copy_recall"] = round(copy_rec, 4)
 
-    # 4. Abstention calibration
-    pred_abstain = detect_abstention(trace_text)
-    if effective_abstain:
+    # 4. Abstention calibration: ONLY reward abstention on genuine gold abstains.
+    # On answerable retrieval misses, reward 2-hop refinement instead of abstention.
+    pred_abstain = detect_abstention(model_only)
+    if should_abstain:
         if pred_abstain and not hallucinated_cites:
             reward += 1.5
             details["abstain_correct"] = True
         else:
             reward -= 2.0
             details["abstain_correct"] = False
+    elif retrieval_miss:
+        distinct_valid_bodies = {q.body.strip().lower() for q in queries if q.valid and q.body.strip()}
+        if len(distinct_valid_bodies) >= 2:
+            reward += 0.5
+            details["refinement_hop"] = True
     else:
         if pred_abstain:
             reward -= 1.5
             details["false_abstention"] = True
 
     # 5. Action discipline (<mem_write> and <mem_supersede>)
-    writes = parse_mem_writes(trace_text)
-    supersedes = parse_mem_supersedes(trace_text)
+    writes = parse_mem_writes(model_only)
+    supersedes = parse_mem_supersedes(model_only)
     if writes and not allow_write:
         reward -= 2.5
         details["unsolicited_write"] = True
@@ -284,7 +299,7 @@ def score_online_rollout(
             details["valid_supersede"] = True
         else:
             reward -= 1.0
-    elif exp_sup_ids and not effective_abstain:
+    elif exp_sup_ids and not should_abstain and not retrieval_miss:
         reward -= 1.0
         details["missed_supersede"] = True
 
@@ -295,21 +310,28 @@ def build_grounded_reference_tail(
     prompt_rec: Dict[str, Any],
     evidence_block: str,
     retrieved_records: Sequence[Dict[str, Any]],
-) -> str:
-    """Build a deterministic grounded post-`<mem_result>` reference continuation."""
+) -> Optional[str]:
+    """Build a deterministic grounded post-`<mem_result>` reference continuation.
+
+    Returns `None` on answerable retrieval misses (never synthesizing a fake
+    abstention template when gold evidence simply wasn't retrieved).
+    """
     gold_ids = {str(x) for x in (prompt_rec.get("gold_ids") or [])}
     should_abstain = bool(prompt_rec.get("abstain", False))
     exp_sup_ids = {str(x) for x in (prompt_rec.get("expected_supersede_ids") or [])}
+
+    if should_abstain:
+        return (
+            "I cannot determine the answer from the retrieved memories because no matching evidence was found.\n"
+            "<mem_noop/>"
+        )
 
     matching_rec = next(
         (r for r in retrieved_records if str(r.get("id", "")) in gold_ids),
         None,
     )
-    if should_abstain or matching_rec is None:
-        return (
-            "I cannot determine the answer from the retrieved memories because no matching evidence was found.\n"
-            "<mem_noop/>"
-        )
+    if matching_rec is None:
+        return None
 
     gid = str(matching_rec["id"])
     sym_path = str(matching_rec.get("symbol_path") or "")
@@ -529,12 +551,11 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
             hits = bank.search(rec.get("query_text", ""), top_k=3)
             hit_ids = [str(h.get("id", "")) for h in hits]
             hit_texts = [str(h.get("content", "")) for h in hits]
-            res_lines = ["<mem_result>"]
-            for h in hits:
-                res_lines.append(f'[mem:{h["id"]} kind="note" state="active"]\n{h.get("content","")[:200]}\n[/mem:{h["id"]}]')
-            res_lines.append("</mem_result>")
-            prefix = f"{ref_q}\n" + "\n".join(res_lines) + "\n"
-            good = prefix + build_grounded_reference_tail(rec, prefix, hits)
+            prefix = f"{ref_q}\n" + format_mem_result(hits, mode="hybrid", query=rec.get("query_text", "")) + "\n"
+            ref_tail = build_grounded_reference_tail(rec, prefix, hits)
+            if ref_tail is None:
+                continue
+            good = prefix + ref_tail
             bad = prefix + "The answer is shown in the retrieved snippet [mem:999999].\n<mem_write kind=\"note\" symbol=\"x\">bad</mem_write>"
             pair = select_best_pair_from_candidates(rec, [good, bad], hit_ids, hit_texts, min_margin=1.0, require_identical_evidence=True)
             if pair is not None:
@@ -627,6 +648,7 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
     online_pairs: List[Dict[str, Any]] = []
     type_a_count = 0
     type_b_count = 0
+    skipped_retrieval_miss_type_a = 0
 
     if args.pairs_jsonl:
         pairs_path = Path(args.pairs_jsonl)
@@ -658,29 +680,41 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
             ret_recs = [bank_by_id[rid] for rid in ret_ids if rid in bank_by_id]
             ret_texts = [str(r.get("content", "")) for r in ret_recs]
 
-            # Type A: Answer/action extraction candidates sharing 100% byte-identical <mem_result> prefix
+            # Type A: Answer/action extraction candidates sharing 100% byte-identical <mem_result> prefix.
+            # Exclude answerable retrieval misses so RPO never trains over-abstention on bank misses.
             res_matches = list(MEM_RESULT_FULL_RE.finditer(greedy_trace))
+            rec_gold_ids = {str(x) for x in (rec.get("gold_ids") or [])}
+            rec_should_abstain = bool(rec.get("abstain", False))
+            is_answerable_miss = (
+                (not rec_should_abstain)
+                and bool(rec_gold_ids)
+                and not (set(ret_ids) & rec_gold_ids)
+            )
             if res_matches and inj_events:
-                last_res = res_matches[-1]
-                prefix = greedy_trace[: last_res.end()] + "\n"
-                cands = [greedy_trace]
-                for _ in range(args.num_answer_samples):
-                    tail = _generate_chunk(chat_prompt + prefix, do_sample=True, max_new=200, stop_on_query=False)
-                    cands.append(prefix + tail)
-                ref_tail = build_grounded_reference_tail(rec, last_res.group(0), ret_recs)
-                cands.append(prefix + ref_tail)
-                pair_a = select_best_pair_from_candidates(
-                    rec,
-                    cands,
-                    ret_ids,
-                    ret_texts,
-                    min_margin=args.min_margin,
-                    require_identical_evidence=True,
-                    injection_events=inj_events,
-                )
-                if pair_a is not None:
-                    online_pairs.append(pair_a)
-                    type_a_count += 1
+                if is_answerable_miss:
+                    skipped_retrieval_miss_type_a += 1
+                else:
+                    last_res = res_matches[-1]
+                    prefix = greedy_trace[: last_res.end()] + "\n"
+                    cands = [greedy_trace]
+                    for _ in range(args.num_answer_samples):
+                        tail = _generate_chunk(chat_prompt + prefix, do_sample=True, max_new=200, stop_on_query=False)
+                        cands.append(prefix + tail)
+                    ref_tail = build_grounded_reference_tail(rec, last_res.group(0), ret_recs)
+                    if ref_tail is not None:
+                        cands.append(prefix + ref_tail)
+                    pair_a = select_best_pair_from_candidates(
+                        rec,
+                        cands,
+                        ret_ids,
+                        ret_texts,
+                        min_margin=args.min_margin,
+                        require_identical_evidence=True,
+                        injection_events=inj_events,
+                    )
+                    if pair_a is not None:
+                        online_pairs.append(pair_a)
+                        type_a_count += 1
 
             # Type B: Query routing & conciseness pair if greedy query had a defect
             greedy_r, greedy_det = score_online_rollout(
@@ -696,44 +730,46 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
                 ref_q = _build_reference_query_tag(rec)
                 # Execute reference query on live train-only bank
                 q_list = parse_mem_queries(ref_q)
-                ref_hits = (
-                    bank.search(
-                        query_text=q_list[0].body,
-                        mode=q_list[0].mode or "hybrid",
-                        as_of=q_list[0].as_of,
-                        query_vec=embed_query_fn(q_list[0].body) if embed_query_fn else None,
-                        top_k=args.top_k,
-                        default_repo=def_repo,
+                try:
+                    ref_hits = (
+                        bank.search(
+                            query_text=q_list[0].body,
+                            mode=q_list[0].mode or "hybrid",
+                            as_of=q_list[0].as_of,
+                            query_vec=embed_query_fn(q_list[0].body) if embed_query_fn else None,
+                            top_k=args.top_k,
+                            default_repo=def_repo,
+                        )
+                        if q_list and q_list[0].valid
+                        else []
                     )
-                    if q_list and q_list[0].valid
-                    else []
-                )
-                res_lines = ["<mem_result>"]
-                for h in ref_hits:
-                    res_lines.append(
-                        f'[mem:{h["id"]} kind="{h.get("memory_kind","note")}" symbol="{h.get("symbol_path","")}" state="active"]\n'
-                        f'{h.get("content","")}\n[/mem:{h["id"]}]'
-                    )
-                if not ref_hits:
-                    res_lines.append("(no matching memories)")
-                res_lines.append("</mem_result>")
-                ref_res_xml = "\n".join(res_lines)
-                ref_tail = build_grounded_reference_tail(rec, ref_res_xml, ref_hits)
-                ref_prefix = f"{ref_q}\n{ref_res_xml}\n"
-                ref_full = f"{ref_prefix}{ref_tail}"
-                pair_b = build_type_b_routing_pair(
-                    rec,
-                    ref_full,
+                except RepoScopeError:
+                    ref_hits = []
+                ref_mode = q_list[0].mode if q_list and q_list[0].mode else "hybrid"
+                ref_q_body = q_list[0].body if q_list else ""
+                ref_res_xml = format_mem_result(
                     ref_hits,
-                    len(ref_prefix),
-                    greedy_trace,
-                    greedy_r,
-                    greedy_det,
-                    min_margin=args.min_margin,
+                    mode=ref_mode,
+                    query=ref_q_body,
+                    low_confidence=False,
                 )
-                if pair_b is not None:
-                    online_pairs.append(pair_b)
-                    type_b_count += 1
+                ref_tail = build_grounded_reference_tail(rec, ref_res_xml, ref_hits)
+                if ref_tail is not None:
+                    ref_prefix = f"{ref_q}\n{ref_res_xml}\n"
+                    ref_full = f"{ref_prefix}{ref_tail}"
+                    pair_b = build_type_b_routing_pair(
+                        rec,
+                        ref_full,
+                        ref_hits,
+                        len(ref_prefix),
+                        greedy_trace,
+                        greedy_r,
+                        greedy_det,
+                        min_margin=args.min_margin,
+                    )
+                    if pair_b is not None:
+                        online_pairs.append(pair_b)
+                        type_b_count += 1
 
             if (p_idx + 1) % 50 == 0 or (p_idx + 1) == len(prompts):
                 print(
@@ -766,11 +802,15 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
     optimizer = torch.optim.AdamW(trainable_params, lr=args.rpo_lr, weight_decay=0.01)
     optimizer.zero_grad(set_to_none=True)
 
-    def _seq_logp_from_item(item: Dict[str, Any]) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Return (sum_logp, mean_logp) computed strictly over supervised (!= -100) positions."""
+    def _seq_logp_from_item(
+        item: Dict[str, Any], min_label_pos: int = 0
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return (sum_logp, mean_logp) computed strictly over supervised (!= -100) positions >= min_label_pos."""
         ids = torch.tensor([item["input_ids"]], dtype=torch.long, device=device)
         mask = torch.tensor([item["attention_mask"]], dtype=torch.long, device=device)
         lbl = torch.tensor([item["labels"]], dtype=torch.long, device=device)
+        if min_label_pos > 0:
+            lbl[:, :min_label_pos] = -100
         if args.bf16 and device == "cuda":
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
                 logits = model(input_ids=ids, attention_mask=mask).logits
@@ -840,21 +880,39 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
             skipped_truncated += 1
             continue
 
+        # Compute first diverging label index so length-normalized margins cancel any
+        # shared supervised prefix (e.g. identical <mem_query> + <mem_result>) exactly.
+        c_lbls = c_item["labels"]
+        r_lbls = r_item["labels"]
+        div_pos = 0
+        for a_tok, b_tok in zip(c_lbls, r_lbls):
+            if a_tok != b_tok:
+                break
+            div_pos += 1
+        has_div_sup = any(t != -100 for t in c_lbls[div_pos:]) and any(
+            t != -100 for t in r_lbls[div_pos:]
+        )
+        margin_start = div_pos if (args.length_normalize_margin and has_div_sup) else 0
+
         # 1. Compute deterministic frozen reference log-probs FIRST in eval() mode (zero graph!)
         model.eval()
         model.set_adapter("ref_sft")
         with torch.no_grad():
-            ref_c_sum, _ = _seq_logp_from_item(c_item)
-            ref_r_sum, _ = _seq_logp_from_item(r_item)
+            ref_c_sum, ref_c_mean = _seq_logp_from_item(c_item, min_label_pos=margin_start)
+            ref_r_sum, ref_r_mean = _seq_logp_from_item(r_item, min_label_pos=margin_start)
 
         # 2. Compute policy log-probs in train() mode on active "default" adapter
         model.train()
         model.set_adapter("default")
-        pi_c_sum, pi_c_mean = _seq_logp_from_item(c_item)
-        pi_r_sum, _ = _seq_logp_from_item(r_item)
+        pi_c_sum, pi_c_mean = _seq_logp_from_item(c_item, min_label_pos=margin_start)
+        pi_r_sum, pi_r_mean = _seq_logp_from_item(r_item, min_label_pos=margin_start)
 
-        # Standard summed DPO preference margin + mean chosen NLL RPO anchor
-        margin = (pi_c_sum - ref_c_sum) - (pi_r_sum - ref_r_sum)
+        # Length-normalized DPO preference margin (default) avoids favoring short abstentions;
+        # summed margin remains available via --no-length-normalize-margin.
+        if args.length_normalize_margin:
+            margin = (pi_c_mean - ref_c_mean) - (pi_r_mean - ref_r_mean)
+        else:
+            margin = (pi_c_sum - ref_c_sum) - (pi_r_sum - ref_r_sum)
         loss = -F.logsigmoid(args.rpo_beta * margin) + args.rpo_alpha * (-pi_c_mean)
         if not torch.isfinite(loss):
             continue
@@ -901,6 +959,20 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
     model.save_pretrained(rpo_adapter_dir)
     tokenizer.save_pretrained(rpo_adapter_dir)
 
+    type_a_pairs = [p for p in online_pairs if p.get("pair_type") == "answer_extraction"]
+    type_a_chosen_abs = sum(
+        1 for p in type_a_pairs if detect_abstention(MEM_RESULT_FULL_RE.sub(" ", str(p.get("chosen", ""))))
+    )
+    type_a_mean_c_chars = (
+        round(sum(len(str(p.get("chosen", ""))) for p in type_a_pairs) / len(type_a_pairs), 1)
+        if type_a_pairs
+        else None
+    )
+    type_a_mean_r_chars = (
+        round(sum(len(str(p.get("rejected", ""))) for p in type_a_pairs) / len(type_a_pairs), 1)
+        if type_a_pairs
+        else None
+    )
     summary = {
         "status": "ok",
         "prompts_evaluated": len(prompts) if not args.pairs_jsonl else len({str(p.get("id")) for p in online_pairs}),
@@ -908,6 +980,12 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
         "pairs_built": len(online_pairs),
         "type_a_pairs": type_a_count,
         "type_b_pairs": type_b_count,
+        "skipped_retrieval_miss_type_a": skipped_retrieval_miss_type_a,
+        "type_a_chosen_abstention_count": type_a_chosen_abs,
+        "type_a_chosen_abstention_rate": round(type_a_chosen_abs / len(type_a_pairs), 4) if type_a_pairs else None,
+        "type_a_mean_chosen_chars": type_a_mean_c_chars,
+        "type_a_mean_rejected_chars": type_a_mean_r_chars,
+        "length_normalize_margin": bool(args.length_normalize_margin),
         "rpo_steps": rpo_step,
         "rpo_beta": args.rpo_beta,
         "rpo_alpha": args.rpo_alpha,
@@ -944,6 +1022,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--rpo-grad-accum", type=int, default=8)
     p.add_argument("--bf16", action="store_true", default=True)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument(
+        "--length-normalize-margin",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use mean per-token log-prob margins in DPO/RPO (default: True) to avoid favoring short abstentions",
+    )
     p.add_argument("--pairs-jsonl", type=str, default=None, help="Reload pre-built/filtered online_rpo_pairs.jsonl and skip Phase A")
     p.add_argument("--synthetic-smoke", action="store_true")
     return p

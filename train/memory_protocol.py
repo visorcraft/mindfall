@@ -469,31 +469,75 @@ def format_match_centered_excerpt(
     return "\n".join(out_lines)
 
 
+_HOSTILE_TAG_RE = re.compile(
+    r"<(/?mem_(?:query|write|supersede|result|noop))", re.IGNORECASE
+)
+_HOSTILE_CITE_HDR_RE = re.compile(r"\[(/?mem:)", re.IGNORECASE)
+
+
+def xml_escape_attr(value: Any) -> str:
+    """Escape XML attribute value matching Rust protocol::xml_escape_attr."""
+    return (
+        str(value)
+        .replace("&", "&amp;")
+        .replace('"', "&quot;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def sanitize_evidence_body(text: str) -> str:
+    """Neutralize reserved protocol tags and [mem:/[/mem: headers inside memory bodies."""
+    out = _HOSTILE_TAG_RE.sub(r"&lt;\1", str(text))
+    return _HOSTILE_CITE_HDR_RE.sub(r"&#91;\1", out)
+
+
+def format_error_result(code: str, message: str) -> str:
+    """Format an execution or scope error as a deterministic <mem_result> block."""
+    return (
+        f'<mem_result op="error" code="{xml_escape_attr(code)}" '
+        f'message="{xml_escape_attr(message)}"/>'
+    )
+
+
 def format_mem_result(
     items: Sequence[Dict[str, Any]],
     *,
+    mode: str = "hybrid",
     query: str = "",
     symbols: Sequence[str] = (),
     compact_tokens: int = 0,
+    low_confidence: bool = False,
 ) -> str:
-    """Format retrieved memory items into a deterministic <mem_result> block."""
-    if not items:
-        return "<mem_result>\n(no matching memories)\n</mem_result>"
-    lines = ["<mem_result>"]
+    """Format retrieved memory items into a deterministic <mem_result> block matching Rust to_xml()."""
+    if low_confidence:
+        open_tag = (
+            f'<mem_result op="query" mode="{xml_escape_attr(mode)}" count="{len(items)}" '
+            'low_confidence="true" hint="refine query with exact symbols">'
+        )
+    else:
+        open_tag = (
+            f'<mem_result op="query" mode="{xml_escape_attr(mode)}" count="{len(items)}">'
+        )
+    lines = [open_tag]
     for item in items:
         mid = item.get("id", "")
-        symbol = item.get("symbol_path", "")
-        kind = item.get("memory_kind", "")
-        state = item.get("state", "active")
+        symbol = xml_escape_attr(item.get("symbol_path", ""))
+        kind = xml_escape_attr(item.get("memory_kind", ""))
+        repo = xml_escape_attr(item.get("repo_id", ""))
+        valid_from = xml_escape_attr(item.get("valid_from_ts", 0))
+        score = float(item.get("_score", item.get("score", 0.0)))
         content = str(item.get("content", "")).strip()
         if compact_tokens > 0:
             content = format_match_centered_excerpt(
                 content, query=query, symbols=symbols, max_tokens=compact_tokens
             )
-        header = f'[mem:{mid}] kind="{kind}" state="{state}"'
-        if symbol:
-            header += f' symbol="{symbol}"'
-        lines.append(f"{header}\n{content}")
+        content = sanitize_evidence_body(content)
+        header = (
+            f'[mem:{mid} kind="{kind}" symbol="{symbol}" '
+            f'repo="{repo}" valid_from="{valid_from}" score="{score:.4f}"]'
+        )
+        lines.append(f"{header}\n{content}\n[/mem:{mid}]")
     lines.append("</mem_result>")
     return "\n".join(lines)
 

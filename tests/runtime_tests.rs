@@ -270,9 +270,11 @@ fn tripi_backend_chat_completions_auto_discovers_model_and_injects_mem_results()
             stream.write_all(resp.as_bytes()).unwrap();
         }
 
-        // 2. Handle 3 POST /v1/chat/completions steps (Step 1 & 2 simulate server stripping stop tag!)
+        // 2. Handle 3 POST /v1/chat/completions steps:
+        //    Step 1 emits full </mem_write> (never stopped on mutation close tags),
+        //    Step 2 simulates server stripping read-only </mem_query> stop tag.
         let replies = [
-            "Saving <mem_write kind=\"note\" symbol=\"tripi.rs\">TriPi chat alignment works",
+            "Saving <mem_write kind=\"note\" symbol=\"tripi.rs\">TriPi chat alignment works</mem_write>",
             " Looking up <mem_query mode=\"hybrid\">chat alignment",
             " Grounded answer [mem:1]: TriPi chat alignment works.",
         ];
@@ -292,10 +294,18 @@ fn tripi_backend_chat_completions_auto_discovers_model_and_injects_mem_results()
                 Some("mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf")
             );
             assert_eq!(body["enable_thinking"].as_bool(), Some(false));
+            let stops = body["stop"].as_array().expect("expected stop array");
             assert!(
-                body["stop"].as_array().is_some_and(|a| a.len() >= 3),
-                "expected stop array, got: {:?}",
-                body["stop"]
+                stops.iter().any(|v| v.as_str() == Some("</mem_query>")),
+                "expected </mem_query> in stop array, got: {stops:?}"
+            );
+            assert!(
+                !stops.iter().any(|v| v.as_str() == Some("</mem_write>")),
+                "must NOT stop on </mem_write>, got: {stops:?}"
+            );
+            assert!(
+                !stops.iter().any(|v| v.as_str() == Some("</mem_supersede>")),
+                "must NOT stop on </mem_supersede>, got: {stops:?}"
             );
             bodies_srv.lock().unwrap().push(body);
 
@@ -757,4 +767,365 @@ fn final_answer_strips_model_emitted_mem_result_and_unterminated_tags() {
     assert!(out
         .full_transcript
         .contains("<mem_result>echo</mem_result>"));
+}
+
+#[test]
+fn test_tripi_truncated_write_and_supersede_never_auto_close_at_eos() {
+    use mindfall::store::MemoryInput;
+
+    let make_mock = |resp_json: serde_json::Value| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            // /health
+            {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = read_full_http_request(&mut s);
+                let body = r#"{"status":"ok"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                s.write_all(resp.as_bytes()).unwrap();
+            }
+            // /v1/models
+            {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = read_full_http_request(&mut s);
+                let body = r#"{"data":[{"id":"mock-model"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                s.write_all(resp.as_bytes()).unwrap();
+            }
+            // First completion
+            {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = read_full_http_request(&mut s);
+                let body = resp_json.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                s.write_all(resp.as_bytes()).unwrap();
+            }
+            // Optional second completion if a control span unexpectedly fired
+            let _ = listener.set_nonblocking(true);
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = read_full_http_request(&mut s);
+                let body = r#"{"choices":[{"message":{"role":"assistant","content":"Done."},"finish_reason":"stop"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        (port, handle)
+    };
+
+    let make_backend = |port: u16| {
+        TriPiBackend::new(TriPiConfig {
+            mode: TriPiMode::Server {
+                host: "127.0.0.1".into(),
+                port,
+                model_name: String::new(),
+            },
+            server_endpoint: TriPiServerEndpoint::ChatCompletions,
+            system_prompt: None,
+            pin_prefix: true,
+            conversation_id: None,
+            drafter_path: None,
+            drafter_k: None,
+            mmproj_path: None,
+            image_path: None,
+            npu_cache_path: None,
+            profile: None,
+            max_tokens_per_step: 64,
+            extra_cli_args: Vec::new(),
+        })
+    };
+
+    // 1. Ambiguous EOS on truncated <mem_write> must NOT auto-close or mutate DB.
+    let (p1, h1) = make_mock(serde_json::json!({
+        "choices": [{
+            "message": { "role": "assistant", "content": "Saving <mem_write kind=\"note\" symbol=\"x\">partial" },
+            "finish_reason": "stop"
+        }]
+    }));
+    let d1 = tempdir().unwrap();
+    let s1 = Arc::new(MindfallStore::create(d1.path(), 32).unwrap());
+    let e1 = Arc::new(HashEmbeddingProvider::new(32));
+    let mut rt1 = MindfallRuntime::new(
+        s1.clone(),
+        make_backend(p1),
+        Some(e1),
+        RuntimeConfig::default(),
+    );
+    let out1 = rt1.run_turn("test").unwrap();
+    h1.join().unwrap();
+    assert!(out1.events.is_empty());
+    assert!(s1.get_memory(1).unwrap().is_none());
+
+    // 2. Ambiguous EOS on truncated <mem_supersede> must NOT supersede record 1.
+    let (p2, h2) = make_mock(serde_json::json!({
+        "choices": [{
+            "message": { "role": "assistant", "content": "Updating <mem_supersede id=\"1\">partial" },
+            "finish_reason": "stop"
+        }]
+    }));
+    let d2 = tempdir().unwrap();
+    let s2 = Arc::new(MindfallStore::create(d2.path(), 32).unwrap());
+    let e2 = Arc::new(HashEmbeddingProvider::new(32));
+    s2.insert_memory(&MemoryInput {
+        id: 1,
+        tenant_id: 1,
+        repo_id: 1,
+        state: "active".into(),
+        memory_kind: "note".into(),
+        origin_lineage_id: 1,
+        symbol_path: "orig".into(),
+        content: "original".into(),
+        dense_vec: Some(vec![0.1; 32]),
+        sparse_terms: vec![(1, 1.0)],
+        valid_from_ts: 1,
+        valid_to_ts: i64::MAX,
+        ingested_at: 1,
+        superseded_by: None,
+    })
+    .unwrap();
+    let mut rt2 = MindfallRuntime::new(
+        s2.clone(),
+        make_backend(p2),
+        Some(e2),
+        RuntimeConfig::default(),
+    );
+    let out2 = rt2.run_turn("test").unwrap();
+    h2.join().unwrap();
+    assert!(out2.events.is_empty());
+    assert_eq!(s2.get_memory(1).unwrap().unwrap().state, "active");
+
+    // 3. Explicit matched_stop="</mem_write>" safely re-appends and executes.
+    let listener3 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let p3 = listener3.local_addr().unwrap().port();
+    let h3 = thread::spawn(move || {
+        for (i, body) in [
+            r#"{"status":"ok"}"#.to_string(),
+            r#"{"data":[{"id":"mock-model"}]}"#.to_string(),
+            serde_json::json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": "Saving <mem_write kind=\"note\" symbol=\"ok\">confirmed" },
+                    "finish_reason": "stop",
+                    "matched_stop": "</mem_write>"
+                }]
+            }).to_string(),
+            serde_json::json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": " Saved [mem:1]." },
+                    "finish_reason": "stop"
+                }]
+            }).to_string(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (mut s, _) = listener3.accept().unwrap();
+            let _ = read_full_http_request(&mut s);
+            let _ = i;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+    let d3 = tempdir().unwrap();
+    let s3 = Arc::new(MindfallStore::create(d3.path(), 32).unwrap());
+    let e3 = Arc::new(HashEmbeddingProvider::new(32));
+    let mut rt3 = MindfallRuntime::new(
+        s3.clone(),
+        make_backend(p3),
+        Some(e3),
+        RuntimeConfig::default(),
+    );
+    let out3 = rt3.run_turn("test").unwrap();
+    h3.join().unwrap();
+    assert_eq!(out3.events.len(), 1);
+    assert_eq!(s3.get_memory(1).unwrap().unwrap().content, "confirmed");
+
+    // 4. Explicit matched_stop="<turn|>" on truncated <mem_query> must NOT auto-close.
+    let (p4, h4) = make_mock(serde_json::json!({
+        "choices": [{
+            "message": { "role": "assistant", "content": "Lookup <mem_query mode=\"hybrid\">partial" },
+            "finish_reason": "stop",
+            "matched_stop": "<turn|>"
+        }]
+    }));
+    let d4 = tempdir().unwrap();
+    let s4 = Arc::new(MindfallStore::create(d4.path(), 32).unwrap());
+    let e4 = Arc::new(HashEmbeddingProvider::new(32));
+    let mut rt4 = MindfallRuntime::new(s4, make_backend(p4), Some(e4), RuntimeConfig::default());
+    let out4 = rt4.run_turn("test").unwrap();
+    h4.join().unwrap();
+    assert!(out4.events.is_empty());
+
+    // 5. JSON-null matched_stop must fall back to stop_reason="</mem_write>" and execute.
+    let listener5 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let p5 = listener5.local_addr().unwrap().port();
+    let h5 = thread::spawn(move || {
+        for body in [
+            r#"{"status":"ok"}"#.to_string(),
+            r#"{"data":[{"id":"mock-model"}]}"#.to_string(),
+            serde_json::json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": "Saving <mem_write kind=\"note\" symbol=\"sr\">via_stop_reason" },
+                    "finish_reason": "stop",
+                    "matched_stop": serde_json::Value::Null,
+                    "stop_reason": "</mem_write>"
+                }]
+            }).to_string(),
+            serde_json::json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": " Done [mem:1]." },
+                    "finish_reason": "stop"
+                }]
+            }).to_string(),
+        ] {
+            let (mut s, _) = listener5.accept().unwrap();
+            let _ = read_full_http_request(&mut s);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+    let d5 = tempdir().unwrap();
+    let s5 = Arc::new(MindfallStore::create(d5.path(), 32).unwrap());
+    let e5 = Arc::new(HashEmbeddingProvider::new(32));
+    let mut rt5 = MindfallRuntime::new(
+        s5.clone(),
+        make_backend(p5),
+        Some(e5),
+        RuntimeConfig::default(),
+    );
+    let out5 = rt5.run_turn("test").unwrap();
+    h5.join().unwrap();
+    assert_eq!(out5.events.len(), 1);
+    assert_eq!(
+        s5.get_memory(1).unwrap().unwrap().content,
+        "via_stop_reason"
+    );
+}
+
+#[test]
+fn test_tripi_continuation_mode_inline_vs_fallback() {
+    use mindfall::TriPiContinuationMode;
+
+    // CLI backend reports Cli; fresh server backend reports PendingDiscovery before /health.
+    let cli_backend = TriPiBackend::new(TriPiConfig::nemotron_bolt_e4b_accel_spec(
+        "tripi-cli",
+        "model.gguf",
+        "drafter.gguf",
+        None,
+    ));
+    assert_eq!(cli_backend.continuation_mode(), TriPiContinuationMode::Cli);
+
+    let pending_backend = TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: "127.0.0.1".into(),
+            port: 1,
+            model_name: String::new(),
+        },
+        server_endpoint: TriPiServerEndpoint::ChatCompletions,
+        system_prompt: None,
+        pin_prefix: true,
+        conversation_id: None,
+        drafter_path: None,
+        drafter_k: None,
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: None,
+        max_tokens_per_step: 64,
+        extra_cli_args: Vec::new(),
+    });
+    assert_eq!(
+        pending_backend.continuation_mode(),
+        TriPiContinuationMode::PendingDiscovery
+    );
+
+    for (health_body, expected_mode) in [
+        (
+            r#"{"status":"ok","arch":"gemma4"}"#,
+            TriPiContinuationMode::InlineCompletions,
+        ),
+        (
+            r#"{"status":"ok"}"#,
+            TriPiContinuationMode::ChatUserFallback,
+        ),
+        (
+            r#"{"status":"ok","arch":"unknown_arch"}"#,
+            TriPiContinuationMode::ChatUserFallback,
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hb = health_body.to_string();
+        let h = thread::spawn(move || {
+            for body in [
+                hb,
+                r#"{"data":[{"id":"mock-model"}]}"#.to_string(),
+                serde_json::json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "Ok." },
+                        "finish_reason": "stop"
+                    }]
+                })
+                .to_string(),
+            ] {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = read_full_http_request(&mut s);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                s.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        let dir = tempdir().unwrap();
+        let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+        let embedder = Arc::new(HashEmbeddingProvider::new(32));
+        let backend = TriPiBackend::new(TriPiConfig {
+            mode: TriPiMode::Server {
+                host: "127.0.0.1".into(),
+                port,
+                model_name: String::new(),
+            },
+            server_endpoint: TriPiServerEndpoint::ChatCompletions,
+            system_prompt: None,
+            pin_prefix: true,
+            conversation_id: None,
+            drafter_path: None,
+            drafter_k: None,
+            mmproj_path: None,
+            image_path: None,
+            npu_cache_path: None,
+            profile: None,
+            max_tokens_per_step: 64,
+            extra_cli_args: Vec::new(),
+        });
+        let mut rt = MindfallRuntime::new(store, backend, Some(embedder), RuntimeConfig::default());
+        let _ = rt.run_turn("hi").unwrap();
+        h.join().unwrap();
+        assert_eq!(rt.backend().continuation_mode(), expected_mode);
+    }
 }

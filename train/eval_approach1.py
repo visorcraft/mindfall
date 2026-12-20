@@ -27,6 +27,7 @@ import argparse
 import json
 import math
 import re
+import string
 import sys
 import time
 from collections import Counter
@@ -47,6 +48,7 @@ try:
         detect_abstention,
         extract_citations,
         extract_result_memory_ids,
+        format_error_result,
         format_mem_result,
         iter_jsonl,
         parse_mem_queries,
@@ -65,6 +67,7 @@ except ImportError:
         detect_abstention,
         extract_citations,
         extract_result_memory_ids,
+        format_error_result,
         format_mem_result,
         iter_jsonl,
         parse_mem_queries,
@@ -78,6 +81,49 @@ SYMBOL_TOKEN_RE = re.compile(
     r"[A-Za-z_][A-Za-z0-9_]*_[A-Za-z0-9_]+|"
     r"[0-9a-f]{7,40})\b"
 )
+
+
+class RepoScopeError(ValueError):
+    """Fail-closed repository resolution / authorization error matching Rust ProtocolContext."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def resolve_repo(
+    raw_repo: Optional[str],
+    default_repo: Optional[str] = None,
+    repo_map: Optional[Dict[str, str]] = None,
+    allowed_repos: Optional[Set[str]] = None,
+) -> Optional[str]:
+    """Strictly resolve and authorize a repository identifier (1:1 with Rust resolve_repo)."""
+    if raw_repo is None or str(raw_repo).strip() == "":
+        resolved = str(default_repo) if default_repo is not None else None
+    else:
+        raw_s = str(raw_repo).strip()
+        if repo_map and raw_s in repo_map:
+            resolved = str(repo_map[raw_s])
+        elif raw_s.lstrip("-").isdigit() and raw_s not in ("-", ""):
+            resolved = raw_s
+        else:
+            raise RepoScopeError("protocol_error", f"unknown repository identifier '{raw_s}'")
+
+    if resolved is None:
+        return None
+    if allowed_repos is not None:
+        if resolved not in {str(r) for r in allowed_repos}:
+            raise RepoScopeError(
+                "authorization_error",
+                f"repository {resolved} is not authorized in this context",
+            )
+    elif default_repo is not None and resolved != str(default_repo):
+        raise RepoScopeError(
+            "authorization_error",
+            f"repository {resolved} is not authorized in this context",
+        )
+    return resolved
 
 
 class FlatFileMemoryBank:
@@ -140,8 +186,7 @@ class FlatFileMemoryBank:
     ) -> bool:
         if repo is not None and repo != "":
             rec_repo = str(rec.get("repo_id", ""))
-            rec_domain = str(rec.get("domain", ""))
-            if repo != rec_repo and repo != rec_domain:
+            if str(repo) != rec_repo:
                 return False
         if prefix:
             sym = str(rec.get("symbol_path", ""))
@@ -167,7 +212,8 @@ class FlatFileMemoryBank:
         query_vec: Optional[np.ndarray] = None,
         top_k: int = 5,
         default_repo: Optional[str] = None,
-        default_prefix: Optional[str] = None,
+        repo_map: Optional[Dict[str, str]] = None,
+        allowed_repos: Optional[Set[str]] = None,
     ) -> List[Dict[str, Any]]:
         as_of_ts: Optional[int] = None
         if mode == "as_of" and as_of:
@@ -175,6 +221,13 @@ class FlatFileMemoryBank:
                 as_of_ts = int(as_of)
             except ValueError:
                 as_of_ts = None
+
+        resolved_repo = resolve_repo(
+            repo,
+            default_repo=default_repo,
+            repo_map=repo_map,
+            allowed_repos=allowed_repos,
+        )
 
         q_toks = self._tokenize(query_text)
         n_docs = max(1, len(self.records))
@@ -185,71 +238,55 @@ class FlatFileMemoryBank:
             qv = query_vec / max(1e-12, float(np.linalg.norm(query_vec)))
             dense_scores = self.norm_embeddings @ qv
 
-        # Strict scope enforcement: never widen an unauthorized explicit repo filter.
-        # Only fall back to default_repo when repo is omitted OR when repo is a string alias
-        # matching a known domain/repo label while default_repo is the numeric repo_id.
-        filter_attempts: List[Tuple[Optional[str], Optional[str]]] = []
-        if default_repo is not None:
-            if repo is None or repo == "" or repo == default_repo:
-                eff_repo: Optional[str] = default_repo
-            elif not repo.isdigit():
-                # Non-numeric string alias (e.g. "mongreldb") mapped to authorized default_repo
-                eff_repo = default_repo
-            else:
-                # Explicit numeric repo mismatch: keep explicit repo so unauthorized access returns []
-                eff_repo = repo
-            eff_prefix = prefix if prefix else default_prefix
-            filter_attempts.append((eff_repo, eff_prefix))
-            if eff_repo == default_repo and eff_prefix is not None and default_prefix is not None and eff_prefix != default_prefix:
-                filter_attempts.append((default_repo, default_prefix))
-            elif eff_repo == default_repo and eff_prefix is not None and default_prefix is None:
-                filter_attempts.append((default_repo, None))
-        else:
-            filter_attempts.append((repo, prefix))
-
-        for cur_repo, cur_prefix in filter_attempts:
-            scored: List[Tuple[float, int]] = []
-            q_low = query_text.strip().lower()
-            for idx, rec in enumerate(self.records):
-                if not self._is_eligible(
-                    rec, repo=cur_repo, as_of_ts=as_of_ts, prefix=cur_prefix
-                ):
+        # Single strict filter pass: honor ONLY the emitted prefix and resolved_repo.
+        # Never substitute a gold prefix or widen a failing explicit prefix.
+        scored: List[Tuple[float, Optional[float], int]] = []
+        q_low = query_text.strip().lower()
+        for idx, rec in enumerate(self.records):
+            if not self._is_eligible(
+                rec, repo=resolved_repo, as_of_ts=as_of_ts, prefix=prefix
+            ):
+                continue
+            cnt = self.doc_tokens[idx]
+            dl = sum(cnt.values())
+            bm25 = 0.0
+            for qt in q_toks:
+                tf = cnt.get(qt, 0)
+                if tf == 0:
                     continue
-                cnt = self.doc_tokens[idx]
-                dl = sum(cnt.values())
-                bm25 = 0.0
-                for qt in q_toks:
-                    tf = cnt.get(qt, 0)
-                    if tf == 0:
-                        continue
-                    idf = math.log(
-                        1.0 + (n_docs - self.df[qt] + 0.5) / (self.df[qt] + 0.5)
-                    )
-                    bm25 += (
-                        idf
-                        * (tf * (k1 + 1.0))
-                        / (tf + k1 * (1.0 - b + b * dl / self.avgdl))
-                    )
+                idf = math.log(
+                    1.0 + (n_docs - self.df[qt] + 0.5) / (self.df[qt] + 0.5)
+                )
+                bm25 += (
+                    idf
+                    * (tf * (k1 + 1.0))
+                    / (tf + k1 * (1.0 - b + b * dl / self.avgdl))
+                )
 
-                if mode == "exact":
-                    hay = f"{rec.get('symbol_path', '')} {rec.get('content', '')}".lower()
-                    has_exact = bool(q_low) and (q_low in hay)
-                    if not has_exact and bm25 <= 0.0:
-                        continue
-                    score = (5.0 if has_exact else 0.0) + bm25
-                elif dense_scores is not None:
-                    score = 0.5 * bm25 + 6.0 * float(dense_scores[idx])
-                else:
-                    score = bm25
+            d_score = float(dense_scores[idx]) if dense_scores is not None else None
+            if mode == "exact":
+                hay = f"{rec.get('symbol_path', '')} {rec.get('content', '')}".lower()
+                has_exact = bool(q_low) and (q_low in hay)
+                if not has_exact and bm25 <= 0.0:
+                    continue
+                score = (5.0 if has_exact else 0.0) + bm25
+            elif d_score is not None:
+                score = 0.5 * bm25 + 6.0 * d_score
+            else:
+                score = bm25
 
-                if score > 0.0 or (mode != "exact" and dense_scores is not None):
-                    scored.append((score, idx))
+            if score > 0.0 or (mode != "exact" and dense_scores is not None):
+                scored.append((score, d_score, idx))
 
-            if scored:
-                scored.sort(key=lambda pair: pair[0], reverse=True)
-                return [self.records[idx] for _, idx in scored[:top_k]]
-
-        return []
+        scored.sort(key=lambda pair: (pair[0], -int(self.records[pair[2]].get("id", 0) or 0)), reverse=True)
+        out: List[Dict[str, Any]] = []
+        for score, d_score, idx in scored[:top_k]:
+            copy = dict(self.records[idx])
+            copy["_score"] = round(float(score), 6)
+            if d_score is not None:
+                copy["_dense_score"] = round(float(d_score), 6)
+            out.append(copy)
+        return out
 
 
 def extract_expected_symbols(text: str) -> Set[str]:
@@ -318,19 +355,59 @@ def _extract_citations_with_offsets(text: str) -> List[Tuple[int, str]]:
     return out
 
 
+_PUNCT_TABLE = str.maketrans(string.punctuation, " " * len(string.punctuation))
+_SPECIAL_TOK_RE = re.compile(r"<turn\|>|<eos>|<\|im_end\|>|<\|eot_id\|>")
+
+
+def compute_answer_token_f1(pred_answer: str, expected_answer: str) -> Optional[float]:
+    """Normalized token-bag F1 between model answer prose and expected answer.
+
+    Strips required citation markers ([mem:id], [id=id], <cite .../>) and chat
+    special tokens before computing overlap so grounding does not penalize F1.
+    """
+    def _toks(s: str) -> List[str]:
+        cleaned = _SPECIAL_TOK_RE.sub(" ", str(s))
+        for pat in CITATION_PATTERNS:
+            cleaned = pat.sub(" ", cleaned)
+        cleaned = cleaned.lower().translate(_PUNCT_TABLE)
+        return [t for t in cleaned.split() if t]
+
+    exp_toks = _toks(expected_answer)
+    if not exp_toks:
+        return None
+    pred_toks = _toks(pred_answer)
+    if not pred_toks:
+        return 0.0
+    common = Counter(pred_toks) & Counter(exp_toks)
+    num_same = sum(common.values())
+    if num_same == 0:
+        return 0.0
+    prec = num_same / len(pred_toks)
+    rec = num_same / len(exp_toks)
+    return 2.0 * prec * rec / (prec + rec)
+
+
 def score_single_prediction(
     gold: Dict[str, Any],
     prediction_text: str,
     injection_events: Optional[Sequence[Tuple[int, Sequence[str]]]] = None,
+    model_generated_text: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Score one Approach 1 prediction trajectory against a gold eval record.
 
     Uses chronological event-based citation grounding: a citation at char offset `pos`
     is grounded ONLY if its ID was injected at an earlier offset `< pos` (rejecting
     premature citations and LLM-hallucinated <mem_result> blocks in closed-loop mode).
+    Queries, supersedes, and abstention are parsed STRICTLY from model-generated text
+    (never from injected <mem_result> bodies).
     """
-    queries = parse_mem_queries(prediction_text)
-    supersedes = parse_mem_supersedes(prediction_text)
+    model_only = (
+        model_generated_text
+        if model_generated_text is not None
+        else MEM_RESULT_FULL_RE.sub(" ", prediction_text)
+    )
+    queries = parse_mem_queries(model_only)
+    supersedes = parse_mem_supersedes(model_only)
     cited_with_offsets = _extract_citations_with_offsets(prediction_text)
     cited_ids = [cid for _, cid in cited_with_offsets]
 
@@ -350,12 +427,7 @@ def score_single_prediction(
                 return True
         return False
 
-    # 1. <mem_query> syntax validity
-    total_q = len(queries)
-    valid_q = sum(1 for q in queries if q.valid)
-    query_syntax_valid = (valid_q == total_q) if total_q > 0 else True
-
-    # 2. Mode routing accuracy
+    # 1. Mode routing expected mode (needed before syntax validity default)
     expected_mode = gold.get("expected_mode")
     if expected_mode is None:
         if gold.get("as_of_ts") is not None:
@@ -365,6 +437,11 @@ def score_single_prediction(
         else:
             expected_mode = "hybrid"
     expected_mode = str(expected_mode).strip().lower()
+
+    # 2. <mem_query> syntax validity (missing query fails when expected_mode != "none")
+    total_q = len(queries)
+    valid_q = sum(1 for q in queries if q.valid)
+    query_syntax_valid = (valid_q == total_q) if total_q > 0 else (expected_mode == "none")
 
     if expected_mode == "none":
         mode_correct = (total_q == 0)
@@ -414,26 +491,41 @@ def score_single_prediction(
     )
 
     # 6. Abstention
-    pred_abstain = detect_abstention(prediction_text)
+    pred_abstain = detect_abstention(model_only)
     gold_abstain = bool(gold.get("abstain", False))
     abstain_correct = (pred_abstain == gold_abstain)
 
-    # 7. Exact-symbol fidelity (strictly on final answer prose, exact token boundaries)
+    # 7. Exact-symbol fidelity (recall), precision, F1 & Answer Token F1 on answer prose
     expected_answer = str(gold.get("expected_answer", "") or "")
     expected_symbols = set(gold.get("expected_symbols", []) or [])
     if not expected_symbols and expected_answer:
         expected_symbols = extract_expected_symbols(expected_answer)
-    answer_only = _strip_all_control_spans_for_answer(prediction_text)
+    answer_only = _strip_all_control_spans_for_answer(model_only)
+    answer_token_f1 = compute_answer_token_f1(answer_only, expected_answer)
     symbol_fidelity: Optional[float] = None
+    symbol_precision: Optional[float] = None
+    symbol_f1: Optional[float] = None
     if expected_symbols:
         hits = sum(1 for sym in expected_symbols if _exact_symbol_present(sym, answer_only))
         symbol_fidelity = hits / len(expected_symbols)
+        pred_symbols = extract_expected_symbols(answer_only)
+        if pred_symbols:
+            symbol_precision = min(1.0, hits / len(pred_symbols))
+        else:
+            symbol_precision = 0.0
+        if symbol_precision + symbol_fidelity > 0.0:
+            symbol_f1 = (2.0 * symbol_precision * symbol_fidelity) / (
+                symbol_precision + symbol_fidelity
+            )
+        else:
+            symbol_f1 = 0.0
 
     return {
         "id": gold.get("id", gold.get("query_id")),
         "domain": gold.get("domain", "unknown"),
         "total_queries": total_q,
         "valid_queries": valid_q,
+        "two_hop": total_q >= 2,
         "query_syntax_valid": query_syntax_valid,
         "expected_mode": expected_mode,
         "mode_correct": mode_correct,
@@ -452,6 +544,9 @@ def score_single_prediction(
         "gold_abstain": gold_abstain,
         "abstain_correct": abstain_correct,
         "symbol_fidelity": symbol_fidelity,
+        "symbol_precision": symbol_precision,
+        "symbol_f1": symbol_f1,
+        "answer_token_f1": answer_token_f1,
     }
 
 
@@ -479,32 +574,47 @@ def bootstrap_ci(
 def aggregate_metrics(per_example: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     total_q = sum(r["total_queries"] for r in per_example)
     valid_q = sum(r["valid_queries"] for r in per_example)
+    queries_present_n = sum(1 for r in per_example if r["total_queries"] > 0)
+    two_hop_n = sum(1 for r in per_example if r.get("two_hop"))
 
     sup_tp = sum(r["sup_tp"] for r in per_example)
     sup_fp = sum(r["sup_fp"] for r in per_example)
     sup_fn = sum(r["sup_fn"] for r in per_example)
-    sup_prec = sup_tp / (sup_tp + sup_fp) if (sup_tp + sup_fp) > 0 else 1.0
-    sup_rec = sup_tp / (sup_tp + sup_fn) if (sup_tp + sup_fn) > 0 else 1.0
-    sup_f1 = (
-        2.0 * sup_prec * sup_rec / (sup_prec + sup_rec)
-        if (sup_prec + sup_rec) > 0
-        else 0.0
+    sup_prec: Optional[float] = (
+        sup_tp / (sup_tp + sup_fp) if (sup_tp + sup_fp) > 0 else None
     )
+    sup_rec: Optional[float] = (
+        sup_tp / (sup_tp + sup_fn) if (sup_tp + sup_fn) > 0 else None
+    )
+    if sup_prec is not None and sup_rec is not None and (sup_prec + sup_rec) > 0:
+        sup_f1: Optional[float] = 2.0 * sup_prec * sup_rec / (sup_prec + sup_rec)
+    elif (sup_tp + sup_fp + sup_fn) > 0:
+        sup_f1 = 0.0
+    else:
+        sup_f1 = None
 
     cites_total = sum(r["citations_total"] for r in per_example)
     cites_grounded = sum(r["citations_grounded"] for r in per_example)
     cites_hallucinated = sum(r["citations_hallucinated"] for r in per_example)
+    cites_present_n = sum(1 for r in per_example if r["citations_total"] > 0)
 
     abs_tp = sum(1 for r in per_example if r["pred_abstain"] and r["gold_abstain"])
     abs_fp = sum(1 for r in per_example if r["pred_abstain"] and not r["gold_abstain"])
     abs_fn = sum(1 for r in per_example if not r["pred_abstain"] and r["gold_abstain"])
-    abs_prec = abs_tp / (abs_tp + abs_fp) if (abs_tp + abs_fp) > 0 else 1.0
-    abs_rec = abs_tp / (abs_tp + abs_fn) if (abs_tp + abs_fn) > 0 else 1.0
+    abs_tn = sum(1 for r in per_example if not r["pred_abstain"] and not r["gold_abstain"])
+    abs_prec: Optional[float] = (
+        abs_tp / (abs_tp + abs_fp) if (abs_tp + abs_fp) > 0 else None
+    )
+    abs_rec: Optional[float] = (
+        abs_tp / (abs_tp + abs_fn) if (abs_tp + abs_fn) > 0 else None
+    )
 
     return {
         "examples": len(per_example),
         "mem_query_total": total_q,
-        "mem_query_syntax_validity_micro": round(valid_q / total_q, 6) if total_q else 1.0,
+        "queries_present_examples": queries_present_n,
+        "two_hop_examples": two_hop_n,
+        "mem_query_syntax_validity_micro": round(valid_q / total_q, 6) if total_q else None,
         "mem_query_syntax_validity_example": bootstrap_ci(
             [1.0 if r["query_syntax_valid"] else 0.0 for r in per_example]
         ),
@@ -518,16 +628,17 @@ def aggregate_metrics(per_example: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             "tp": sup_tp,
             "fp": sup_fp,
             "fn": sup_fn,
-            "precision": round(sup_prec, 6),
-            "recall": round(sup_rec, 6),
-            "f1": round(sup_f1, 6),
+            "precision": round(sup_prec, 6) if sup_prec is not None else None,
+            "recall": round(sup_rec, 6) if sup_rec is not None else None,
+            "f1": round(sup_f1, 6) if sup_f1 is not None else None,
         },
         "citation_grounding": {
+            "citations_present_examples": cites_present_n,
             "total_citations": cites_total,
             "grounded_citations": cites_grounded,
             "hallucinated_citations": cites_hallucinated,
             "grounding_rate_micro": round(cites_grounded / cites_total, 6) if cites_total else None,
-            "hallucinated_rate_micro": round(cites_hallucinated / cites_total, 6) if cites_total else 0.0,
+            "hallucinated_rate_micro": round(cites_hallucinated / cites_total, 6) if cites_total else None,
             "grounding_rate_macro": bootstrap_ci(
                 [r["citation_grounding"] for r in per_example if r["citation_grounding"] is not None]
             ),
@@ -536,18 +647,178 @@ def aggregate_metrics(per_example: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             ),
         },
         "abstention": {
+            "tp": abs_tp,
+            "fp": abs_fp,
+            "fn": abs_fn,
+            "tn": abs_tn,
             "predicted_abstention_rate": bootstrap_ci(
                 [1.0 if r["pred_abstain"] else 0.0 for r in per_example]
             ),
             "abstention_accuracy": bootstrap_ci(
                 [1.0 if r["abstain_correct"] else 0.0 for r in per_example]
             ),
-            "precision": round(abs_prec, 6),
-            "recall": round(abs_rec, 6),
+            "precision": round(abs_prec, 6) if abs_prec is not None else None,
+            "recall": round(abs_rec, 6) if abs_rec is not None else None,
         },
         "exact_symbol_fidelity": bootstrap_ci(
             [r["symbol_fidelity"] for r in per_example if r["symbol_fidelity"] is not None]
         ),
+        "exact_symbol_precision": bootstrap_ci(
+            [r["symbol_precision"] for r in per_example if r.get("symbol_precision") is not None]
+        ),
+        "exact_symbol_f1": bootstrap_ci(
+            [r["symbol_f1"] for r in per_example if r.get("symbol_f1") is not None]
+        ),
+        "answer_token_f1": bootstrap_ci(
+            [r["answer_token_f1"] for r in per_example if r.get("answer_token_f1") is not None]
+        ),
+    }
+
+
+def _compute_low_confidence(
+    hits: Sequence[Dict[str, Any]],
+    q_symbols: Sequence[str],
+    has_dense: bool,
+    remaining_hops: int,
+) -> bool:
+    """Compute 2-hop refinement signal matching Rust protocol.rs:1119-1135."""
+    if remaining_hops < 1:
+        return False
+    if not hits:
+        return True
+    if q_symbols:
+        found_any = False
+        for sym in q_symbols:
+            for h in hits:
+                hay = f"{h.get('symbol_path', '')} {h.get('content', '')}"
+                if _exact_symbol_present(sym, hay):
+                    found_any = True
+                    break
+            if found_any:
+                break
+        if not found_any:
+            return True
+    if has_dense:
+        top_dense = max(float(h.get("_dense_score", 0.0)) for h in hits)
+        if top_dense <= 0.35 + 1e-9:
+            return True
+    return False
+
+
+def run_closed_loop_single_detailed(
+    prompt: str,
+    bank: FlatFileMemoryBank,
+    generate_fn: Callable[[str], str],
+    max_hops: int = 3,
+    top_k: int = 5,
+    embed_query_fn: Optional[Callable[[str], np.ndarray]] = None,
+    default_repo: Optional[str] = None,
+    repo_map: Optional[Dict[str, str]] = None,
+    allowed_repos: Optional[Set[str]] = None,
+    compact_tokens: int = 0,
+) -> Dict[str, Any]:
+    """Execute one closed-loop generation with strict generated-vs-injected separation.
+
+    NEVER scans injected `<mem_result>` bodies for `<mem_query>` tags, NEVER injects
+    a gold `symbol_prefix`, and fails closed with `<mem_result op="error" .../>` on
+    unregistered repository aliases or unauthorized explicit repo IDs.
+    """
+    t0 = time.perf_counter()
+    transcript = prompt
+    generated_trace = ""
+    model_generated_parts: List[str] = []
+    retrieved_ids: List[str] = []
+    injection_events: List[Tuple[int, List[str]]] = []
+    low_confidence_hops = 0
+    repo_scope_errors = 0
+    num_hops = 0
+    ended_after_injection = False
+
+    for hop in range(max_hops):
+        chunk = generate_fn(transcript)
+        transcript += chunk
+        generated_trace += chunk
+        model_generated_parts.append(chunk)
+        # Scan STRICTLY the model-generated chunk (never injected <mem_result> bodies!).
+        chunk_queries = parse_mem_queries(chunk)
+        if not chunk_queries:
+            ended_after_injection = False
+            break
+        latest = chunk_queries[-1]
+        num_hops += 1
+        step_ids: List[str] = []
+        if not latest.valid:
+            injection = "\n" + format_error_result("protocol_error", "invalid query syntax") + "\n"
+        else:
+            q_vec = embed_query_fn(latest.body) if embed_query_fn is not None else None
+            try:
+                hits = bank.search(
+                    query_text=latest.body,
+                    mode=latest.mode or "hybrid",
+                    repo=latest.repo,
+                    as_of=latest.as_of,
+                    prefix=latest.prefix,
+                    query_vec=q_vec,
+                    top_k=top_k,
+                    default_repo=default_repo,
+                    repo_map=repo_map,
+                    allowed_repos=allowed_repos,
+                )
+            except RepoScopeError as err:
+                repo_scope_errors += 1
+                injection = "\n" + format_error_result(err.code, err.message) + "\n"
+            else:
+                for h in hits:
+                    hid = str(h.get("id", ""))
+                    if hid:
+                        step_ids.append(hid)
+                        if hid not in retrieved_ids:
+                            retrieved_ids.append(hid)
+                q_syms = sorted(extract_expected_symbols(latest.body))
+                remaining_hops = max_hops - (hop + 1)
+                low_conf = _compute_low_confidence(
+                    hits,
+                    q_symbols=q_syms,
+                    has_dense=(q_vec is not None and bank.norm_embeddings is not None),
+                    remaining_hops=remaining_hops,
+                )
+                if low_conf:
+                    low_confidence_hops += 1
+                injection = (
+                    "\n"
+                    + format_mem_result(
+                        hits,
+                        mode=latest.mode or "hybrid",
+                        query=latest.body,
+                        symbols=q_syms,
+                        compact_tokens=compact_tokens,
+                        low_confidence=low_conf,
+                    )
+                    + "\n"
+                )
+        transcript += injection
+        generated_trace += injection
+        injection_events.append((len(generated_trace), step_ids))
+        ended_after_injection = True
+
+    # If the final permitted retrieval hop injected evidence, run one closing
+    # generation pass so the model can emit its final answer grounded in it.
+    if ended_after_injection:
+        final_chunk = generate_fn(transcript)
+        transcript += final_chunk
+        generated_trace += final_chunk
+        model_generated_parts.append(final_chunk)
+
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+    return {
+        "generated_trace": generated_trace,
+        "model_generated_text": "".join(model_generated_parts),
+        "latency_ms": latency_ms,
+        "retrieved_ids": retrieved_ids,
+        "injection_events": injection_events,
+        "num_hops": num_hops,
+        "low_confidence_hops": low_confidence_hops,
+        "repo_scope_errors": repo_scope_errors,
     }
 
 
@@ -559,64 +830,99 @@ def run_closed_loop_single(
     top_k: int = 5,
     embed_query_fn: Optional[Callable[[str], np.ndarray]] = None,
     default_repo: Optional[str] = None,
-    default_prefix: Optional[str] = None,
+    repo_map: Optional[Dict[str, str]] = None,
+    allowed_repos: Optional[Set[str]] = None,
     compact_tokens: int = 0,
 ) -> Tuple[str, float, List[str], List[Tuple[int, List[str]]]]:
-    """Execute one closed-loop generation with mid-stream <mem_query> interception.
+    """Backward-compatible wrapper returning (generated_trace, latency_ms, retrieved_ids, injection_events)."""
+    res = run_closed_loop_single_detailed(
+        prompt,
+        bank,
+        generate_fn,
+        max_hops=max_hops,
+        top_k=top_k,
+        embed_query_fn=embed_query_fn,
+        default_repo=default_repo,
+        repo_map=repo_map,
+        allowed_repos=allowed_repos,
+        compact_tokens=compact_tokens,
+    )
+    return (
+        res["generated_trace"],
+        res["latency_ms"],
+        res["retrieved_ids"],
+        res["injection_events"],
+    )
 
-    Returns (generated_trace, latency_ms, retrieved_ids, injection_events) where
-    injection_events records (end_char_offset, [injected_id, ...]) for every real
-    runtime <mem_result> injection.
-    """
+
+def run_external_rag_single(
+    q_text: str,
+    bank: FlatFileMemoryBank,
+    generate_fn: Callable[[str], str],
+    format_prompt_fn: Callable[[str, Optional[str]], str],
+    *,
+    top_k: int = 5,
+    embed_query_fn: Optional[Callable[[str], np.ndarray]] = None,
+    default_repo: Optional[str] = None,
+    compact_tokens: int = 0,
+) -> Dict[str, Any]:
+    """Non-Mindfall baseline: external top-k RAG using the exact same frozen bank."""
     t0 = time.perf_counter()
-    transcript = prompt
-    generated_trace = ""
-    seen_queries = 0
-    retrieved_ids: List[str] = []
-    injection_events: List[Tuple[int, List[str]]] = []
-
-    for _hop in range(max_hops):
-        chunk = generate_fn(transcript)
-        transcript += chunk
-        generated_trace += chunk
-        queries = parse_mem_queries(generated_trace)
-        if len(queries) <= seen_queries:
-            break
-        latest = queries[-1]
-        seen_queries = len(queries)
-        step_ids: List[str] = []
-        if not latest.valid:
-            injection = "\n<mem_result>\n(invalid query syntax)\n</mem_result>\n"
-        else:
-            q_vec = embed_query_fn(latest.body) if embed_query_fn is not None else None
-            hits = bank.search(
-                query_text=latest.body,
-                mode=latest.mode or "hybrid",
-                repo=latest.repo,
-                as_of=latest.as_of,
-                prefix=latest.prefix,
-                query_vec=q_vec,
-                top_k=top_k,
-                default_repo=default_repo,
-                default_prefix=default_prefix,
-            )
-            for h in hits:
-                hid = str(h.get("id", ""))
-                if hid:
-                    step_ids.append(hid)
-                    if hid not in retrieved_ids:
-                        retrieved_ids.append(hid)
-            injection = (
-                "\n"
-                + format_mem_result(hits, query=latest.body, compact_tokens=compact_tokens)
-                + "\n"
-            )
-        transcript += injection
-        generated_trace += injection
-        injection_events.append((len(generated_trace), step_ids))
-
+    q_vec = embed_query_fn(q_text) if embed_query_fn is not None else None
+    hits = bank.search(
+        query_text=q_text,
+        mode="hybrid",
+        query_vec=q_vec,
+        top_k=top_k,
+        default_repo=default_repo,
+    )
+    ret_ids = [str(h.get("id", "")) for h in hits if h.get("id") is not None]
+    evidence = format_mem_result(
+        hits,
+        mode="hybrid",
+        query=q_text,
+        compact_tokens=compact_tokens,
+        low_confidence=False,
+    )
+    rag_sys = (
+        "You are a helpful coding and reasoning assistant. Answer the user's question "
+        "using only the provided context snippets and cite supporting IDs as [mem:<id>]. "
+        "If the context does not contain enough information, state that you cannot determine the answer."
+    )
+    rag_user = f"Context:\n{evidence}\n\nQuestion:\n{q_text}"
+    prompt = format_prompt_fn(rag_user, rag_sys)
+    answer = generate_fn(prompt)
     latency_ms = (time.perf_counter() - t0) * 1000.0
-    return generated_trace, latency_ms, retrieved_ids, injection_events
+    return {
+        "prediction": answer,
+        "model_generated_text": answer,
+        "retrieved_ids": ret_ids,
+        "injection_events": [(0, ret_ids)],
+        "latency_ms": latency_ms,
+    }
+
+
+def run_no_memory_single(
+    q_text: str,
+    generate_fn: Callable[[str], str],
+    format_prompt_fn: Callable[[str, Optional[str]], str],
+) -> Dict[str, Any]:
+    """Non-Mindfall baseline: plain model without any retrieved context."""
+    t0 = time.perf_counter()
+    plain_sys = (
+        "You are a helpful coding and reasoning assistant. If you do not have enough "
+        "information to answer accurately, state that you cannot determine the answer."
+    )
+    prompt = format_prompt_fn(q_text, plain_sys)
+    answer = generate_fn(prompt)
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+    return {
+        "prediction": answer,
+        "model_generated_text": answer,
+        "retrieved_ids": [],
+        "injection_events": [],
+        "latency_ms": latency_ms,
+    }
 
 
 def build_retriever_embedder(retriever_dir: str, max_seq_len: int = 384) -> Callable[[str], np.ndarray]:
@@ -694,25 +1000,42 @@ def format_markdown_report(summary: Dict[str, Any]) -> str:
             return "n/a", "n/a"
         return f"{d['mean']:.4f}", f"[{d['ci95_low']:.4f}, {d['ci95_high']:.4f}]"
 
+    def fmt_opt(val: Optional[float]) -> str:
+        return f"{val:.4f}" if val is not None else "n/a"
+
     v, ci = fmt_ci(m["mem_query_syntax_validity_example"])
     lines.append(f"| `<mem_query>` syntax validity (example) | {v} | {ci} |")
-    lines.append(f"| `<mem_query>` syntax validity (micro) | {m['mem_query_syntax_validity_micro']:.4f} | — |")
+    lines.append(
+        f"| `<mem_query>` syntax validity (micro, n={m['mem_query_total']}, 2-hop={m['two_hop_examples']}) | "
+        f"{fmt_opt(m['mem_query_syntax_validity_micro'])} | — |"
+    )
     v, ci = fmt_ci(m["mode_routing_accuracy"])
     lines.append(f"| Mode routing accuracy | {v} | {ci} |")
     v, ci = fmt_ci(m["temporal_routing_accuracy"])
     lines.append(f"| Temporal routing accuracy (`as_of`) | {v} | {ci} |")
     sup = m["mem_supersede"]
     lines.append(
-        f"| `<mem_supersede>` P / R / F1 | {sup['precision']:.4f} / {sup['recall']:.4f} / {sup['f1']:.4f} | — |"
+        f"| `<mem_supersede>` P / R / F1 (TP={sup['tp']}, FP={sup['fp']}, FN={sup['fn']}) | "
+        f"{fmt_opt(sup['precision'])} / {fmt_opt(sup['recall'])} / {fmt_opt(sup['f1'])} | — |"
     )
     cg = m["citation_grounding"]
-    gr = f"{cg['grounding_rate_micro']:.4f}" if cg["grounding_rate_micro"] is not None else "n/a"
-    lines.append(f"| Citation grounding rate (micro) | {gr} | — |")
-    lines.append(f"| Hallucinated citation rate | {cg['hallucinated_rate_micro']:.4f} | — |")
+    lines.append(
+        f"| Citation grounding rate (micro, ex={cg['citations_present_examples']}, cites={cg['total_citations']}) | "
+        f"{fmt_opt(cg['grounding_rate_micro'])} | — |"
+    )
+    v, ci = fmt_ci(cg["gold_citation_recall"])
+    lines.append(f"| Gold citation recall | {v} | {ci} |")
+    lines.append(f"| Hallucinated citation rate | {fmt_opt(cg['hallucinated_rate_micro'])} | — |")
     v, ci = fmt_ci(m["abstention"]["abstention_accuracy"])
     lines.append(f"| Abstention accuracy | {v} | {ci} |")
     v, ci = fmt_ci(m["exact_symbol_fidelity"])
-    lines.append(f"| Exact-symbol fidelity | {v} | {ci} |")
+    lines.append(f"| Exact-symbol fidelity (recall) | {v} | {ci} |")
+    v, ci = fmt_ci(m["exact_symbol_precision"])
+    lines.append(f"| Exact-symbol precision | {v} | {ci} |")
+    v, ci = fmt_ci(m["exact_symbol_f1"])
+    lines.append(f"| Exact-symbol F1 | {v} | {ci} |")
+    v, ci = fmt_ci(m["answer_token_f1"])
+    lines.append(f"| Answer Token F1 | {v} | {ci} |")
     lines.append("")
     return "\n".join(lines)
 
@@ -821,7 +1144,11 @@ def build_hf_generator(
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Mindfall Approach 1 Evaluator")
-    p.add_argument("--mode", choices=["offline", "closed-loop"], default="offline")
+    p.add_argument(
+        "--mode",
+        choices=["offline", "closed-loop", "external-rag", "no-memory"],
+        default="offline",
+    )
     p.add_argument("--eval-data", type=str, required=True, help="Gold eval JSONL(.gz)")
     p.add_argument("--predictions", type=str, default=None, help="Predictions JSONL for offline mode")
     p.add_argument("--corpus", type=str, default=None, help="Flat corpus JSONL(.gz) for closed-loop mode")
@@ -865,16 +1192,97 @@ def main() -> None:
     if args.mode == "offline":
         if not args.predictions:
             raise ValueError("--predictions is required in --mode offline")
-        preds_by_id: Dict[str, str] = {}
+        preds_by_id: Dict[str, Dict[str, Any]] = {}
         pred_list = list(iter_jsonl(Path(args.predictions)))
         for idx, rec in enumerate(pred_list):
             key = str(rec.get("id", rec.get("query_id", idx)))
-            preds_by_id[key] = str(rec.get("prediction") or rec.get("output") or rec.get("text") or "")
+            preds_by_id[key] = rec
 
         for idx, gold in enumerate(gold_records):
             key = str(gold.get("id", gold.get("query_id", idx)))
-            pred_text = preds_by_id.get(key, "")
-            per_example.append(score_single_prediction(gold, pred_text))
+            rec = preds_by_id.get(key) or {}
+            pred_text = str(rec.get("prediction") or rec.get("output") or rec.get("text") or "")
+            saved_events = rec.get("injection_events")
+            saved_model_text = rec.get("model_generated_text")
+            per_example.append(
+                score_single_prediction(
+                    gold,
+                    pred_text,
+                    injection_events=saved_events,
+                    model_generated_text=saved_model_text,
+                )
+            )
+    elif args.mode in ("external-rag", "no-memory"):
+        if not args.model:
+            raise ValueError(f"--model is required in --mode {args.mode}")
+        bank = None
+        embed_query_fn = None
+        if args.mode == "external-rag":
+            if not args.corpus:
+                raise ValueError("--corpus is required in --mode external-rag")
+            corpus_recs = list(iter_jsonl(Path(args.corpus)))
+            emb = (
+                read_f32_matrix(Path(args.corpus_emb), dim=args.embed_dim, expected_rows=len(corpus_recs))
+                if args.corpus_emb
+                else None
+            )
+            bank = FlatFileMemoryBank(corpus_recs, embeddings=emb)
+            embed_query_fn = (
+                build_retriever_embedder(args.retriever_dir)
+                if args.retriever_dir
+                else None
+            )
+        gen_fn, format_prompt = build_hf_generator(
+            args.model,
+            args.max_new_tokens,
+            args.bf16,
+            adapter_path=args.adapter_path,
+        )
+        trace_name = "external_rag_traces.jsonl" if args.mode == "external-rag" else "no_memory_traces.jsonl"
+        with open(out_dir / trace_name, "w", encoding="utf-8") as tfh:
+            for gold in gold_records:
+                q_text = str(gold.get("query_text") or "")
+                if not q_text and gold.get("messages"):
+                    for m in gold["messages"]:
+                        if m.get("role") == "user":
+                            q_text = str(m.get("content", ""))
+                            break
+                def_repo = str(gold["repo_id"]) if gold.get("repo_id") is not None else None
+                if args.mode == "external-rag":
+                    assert bank is not None
+                    res = run_external_rag_single(
+                        q_text,
+                        bank,
+                        gen_fn,
+                        format_prompt,
+                        top_k=args.top_k,
+                        embed_query_fn=embed_query_fn,
+                        default_repo=def_repo,
+                        compact_tokens=args.compact_tokens,
+                    )
+                else:
+                    res = run_no_memory_single(q_text, gen_fn, format_prompt)
+                latencies.append(res["latency_ms"])
+                score = score_single_prediction(
+                    gold,
+                    res["prediction"],
+                    injection_events=res["injection_events"],
+                    model_generated_text=res["model_generated_text"],
+                )
+                per_example.append(score)
+                tfh.write(
+                    json.dumps(
+                        {
+                            "id": score["id"],
+                            "prediction": res["prediction"],
+                            "model_generated_text": res["model_generated_text"],
+                            "retrieved_ids": res["retrieved_ids"],
+                            "injection_events": res["injection_events"],
+                            "latency_ms": round(res["latency_ms"], 3),
+                        }
+                    )
+                    + "\n"
+                )
     else:
         if not args.corpus or not args.model:
             raise ValueError("--corpus and --model are required in --mode closed-loop")
@@ -918,8 +1326,7 @@ def main() -> None:
                     sys_prompt = DEFAULT_MINDFALL_SYSTEM_PROMPT
                 prompt = format_prompt(q_text, sys_prompt)
                 def_repo = str(gold["repo_id"]) if gold.get("repo_id") is not None else None
-                def_prefix = str(gold["symbol_prefix"]) if gold.get("symbol_prefix") else None
-                pred_text, lat_ms, ret_ids, inj_events = run_closed_loop_single(
+                res = run_closed_loop_single_detailed(
                     prompt,
                     bank,
                     gen_fn,
@@ -927,19 +1334,28 @@ def main() -> None:
                     top_k=args.top_k,
                     embed_query_fn=embed_query_fn,
                     default_repo=def_repo,
-                    default_prefix=def_prefix,
                     compact_tokens=args.compact_tokens,
                 )
-                latencies.append(lat_ms)
-                score = score_single_prediction(gold, pred_text, injection_events=inj_events)
+                latencies.append(res["latency_ms"])
+                score = score_single_prediction(
+                    gold,
+                    res["generated_trace"],
+                    injection_events=res["injection_events"],
+                    model_generated_text=res["model_generated_text"],
+                )
                 per_example.append(score)
                 tfh.write(
                     json.dumps(
                         {
                             "id": score["id"],
-                            "prediction": pred_text,
-                            "retrieved_ids": ret_ids,
-                            "latency_ms": round(lat_ms, 3),
+                            "prediction": res["generated_trace"],
+                            "model_generated_text": res["model_generated_text"],
+                            "retrieved_ids": res["retrieved_ids"],
+                            "injection_events": res["injection_events"],
+                            "num_hops": res["num_hops"],
+                            "low_confidence_hops": res["low_confidence_hops"],
+                            "repo_scope_errors": res["repo_scope_errors"],
+                            "latency_ms": round(res["latency_ms"], 3),
                         }
                     )
                     + "\n"
