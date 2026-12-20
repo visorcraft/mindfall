@@ -75,6 +75,9 @@ fn print_usage() {
         "  --allow-writes        Allow model-emitted <mem_write>/<mem_supersede> in --serve (default: read-only)"
     );
     println!(
+        "  --allow-retire        Allow model-emitted <mem_retire> (default: disabled; in --serve requires --allow-writes too)"
+    );
+    println!(
         "  --show-trace          Include raw <mem_*>/<mem_result> XML spans in output (or MINDFALL_SHOW_TRACE=1)"
     );
     println!("  --model <GGUF>        GGUF model path (for llama-ffi or --tripi-cli)");
@@ -127,6 +130,7 @@ struct CliArgs {
     serve: Option<String>,
     api_key: Option<String>,
     allow_writes: bool,
+    allow_retire: bool,
     show_trace: bool,
     model: Option<PathBuf>,
     draft_model: Option<PathBuf>,
@@ -172,6 +176,7 @@ fn parse_args() -> Result<CliArgs, String> {
             .ok()
             .filter(|v| !v.is_empty()),
         allow_writes: false,
+        allow_retire: false,
         show_trace: matches!(
             std::env::var("MINDFALL_SHOW_TRACE").as_deref(),
             Ok("1") | Ok("true") | Ok("TRUE")
@@ -286,6 +291,9 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--allow-writes" => {
                 cli.allow_writes = true;
+            }
+            "--allow-retire" => {
+                cli.allow_retire = true;
             }
             "--show-trace" => {
                 cli.show_trace = true;
@@ -417,8 +425,12 @@ fn run_repl_loop<B: LlamaBackend>(
         } else {
             println!("{}", out.final_answer);
         }
-        chat_history.push(("assistant".into(), out.final_answer.clone()));
-        flat_history.push_str(&out.final_answer);
+        let hist_entry = match mindfall::format_turn_provenance(&out) {
+            Some(p) => format!("{}\n{p}", out.final_answer),
+            None => out.final_answer.clone(),
+        };
+        chat_history.push(("assistant".into(), hist_entry.clone()));
+        flat_history.push_str(&hist_entry);
         flat_history.push('\n');
     }
     Ok(())
@@ -972,6 +984,8 @@ fn main() {
         } else {
             true
         },
+        allow_retire: cli.allow_retire,
+        max_retires_per_turn: 2,
         ..Default::default()
     };
 

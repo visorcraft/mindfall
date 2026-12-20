@@ -13,7 +13,7 @@ pub use embedder::CandleBertEmbeddingProvider;
 pub use error::{MindfallError, Result};
 pub use ingest::{ingest_repo, sync_repo, IngestReport};
 pub use protocol::{
-    MemoryControlOp, ProtocolContext, ProtocolExecutor, ProtocolOutcome, QueryMode,
+    MemRetireOp, MemoryControlOp, ProtocolContext, ProtocolExecutor, ProtocolOutcome, QueryMode,
 };
 pub use reranker::{CandleCrossEncoderReranker, LexicalSymbolReranker, RerankCandidate, Reranker};
 pub use retrieval::{
@@ -22,8 +22,8 @@ pub use retrieval::{
     UtilityReplayReport,
 };
 pub use runtime::{
-    HashEmbeddingProvider, LlamaBackend, LlamaToken, MindfallRuntime, RuntimeConfig,
-    RuntimeTurnOutput, ScriptedLlamaBackend, TriPiBackend, TriPiConfig, TriPiContinuationMode,
-    TriPiMode, TriPiServerEndpoint,
+    format_turn_provenance, HashEmbeddingProvider, LlamaBackend, LlamaToken, MindfallRuntime,
+    RuntimeConfig, RuntimeTurnOutput, ScriptedLlamaBackend, TriPiBackend, TriPiConfig,
+    TriPiContinuationMode, TriPiMode, TriPiServerEndpoint,
 };
 pub use store::{MemoryInput, MemoryRecord, MindfallSearch, MindfallStore};

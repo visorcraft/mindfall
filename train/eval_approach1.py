@@ -97,14 +97,18 @@ def resolve_repo(
     default_repo: Optional[str] = None,
     repo_map: Optional[Dict[str, str]] = None,
     allowed_repos: Optional[Set[str]] = None,
+    repo_aliases: Optional[Dict[str, str]] = None,
 ) -> Optional[str]:
     """Strictly resolve and authorize a repository identifier (1:1 with Rust resolve_repo)."""
     if raw_repo is None or str(raw_repo).strip() == "":
         resolved = str(default_repo) if default_repo is not None else None
     else:
         raw_s = str(raw_repo).strip()
+        raw_low = raw_s.lower()
         if repo_map and raw_s in repo_map:
             resolved = str(repo_map[raw_s])
+        elif repo_aliases and raw_low in repo_aliases:
+            resolved = str(repo_aliases[raw_low])
         elif raw_s.lstrip("-").isdigit() and raw_s not in ("-", ""):
             resolved = raw_s
         else:
@@ -138,9 +142,15 @@ class FlatFileMemoryBank:
         self,
         corpus_records: Sequence[Dict[str, Any]],
         embeddings: Optional[np.ndarray] = None,
+        repo_aliases: Optional[Dict[str, str]] = None,
     ) -> None:
         self.records = list(corpus_records)
         self.embeddings = embeddings
+        self.repo_aliases: Dict[str, str] = (
+            {str(k).strip().lower(): str(v).strip() for k, v in repo_aliases.items()}
+            if repo_aliases
+            else {}
+        )
         if self.embeddings is not None:
             norms = np.clip(
                 np.linalg.norm(self.embeddings, axis=1, keepdims=True), 1e-12, None
@@ -270,6 +280,7 @@ class FlatFileMemoryBank:
             default_repo=default_repo,
             repo_map=repo_map,
             allowed_repos=allowed_repos,
+            repo_aliases=self.repo_aliases,
         )
         tenant_s = str(tenant_id) if tenant_id is not None else None
         elig_idxs, scope_df, scope_avgdl = self._scope_bm25_stats(
@@ -1221,6 +1232,12 @@ def main() -> None:
         default=0,
         help="Optional match-centered excerpt token budget per hit (0 = Full default)",
     )
+    p.add_argument(
+        "--repo-aliases-json",
+        type=str,
+        default=None,
+        help="Optional JSON dict mapping registered lowercase repo alias names -> integer repo_id",
+    )
     p.add_argument("--bf16", action="store_true", default=True)
     p.add_argument("--out-dir", type=str, required=True)
     args = p.parse_args()
@@ -1335,7 +1352,12 @@ def main() -> None:
             if args.corpus_emb
             else None
         )
-        bank = FlatFileMemoryBank(corpus_recs, embeddings=emb)
+        repo_aliases = (
+            json.loads(Path(args.repo_aliases_json).read_text(encoding="utf-8"))
+            if args.repo_aliases_json
+            else None
+        )
+        bank = FlatFileMemoryBank(corpus_recs, embeddings=emb, repo_aliases=repo_aliases)
         embed_query_fn = (
             build_retriever_embedder(args.retriever_dir)
             if args.retriever_dir
@@ -1421,6 +1443,213 @@ def main() -> None:
         format_markdown_report(summary), encoding="utf-8"
     )
     print(json.dumps({"status": "ok", "metrics": metrics}, indent=2))
+
+
+def run_multi_turn_session(
+    turns: Sequence[Dict[str, Any]],
+    bank: FlatFileMemoryBank,
+    generate_fn: Callable[[str], str],
+    *,
+    allow_mutations: bool = True,
+    allow_retire: bool = False,
+    max_retires_per_turn: int = 2,
+    default_repo: str = "1",
+    tenant_id: str = "1",
+    top_k: int = 5,
+    max_hops: int = 3,
+) -> Dict[str, Any]:
+    """Stateful multi-turn closed-loop evaluation harness mirroring Rust REPL provenance.
+
+    Supports `<mem_query>`, `<mem_write>`, `<mem_supersede>`, `<mem_retire>`, and `<mem_noop/>`
+    with strict evidence sanitization, fail-closed `allow_retire`, per-turn cap, and compact
+    `[turn_provenance ...]` trailers across turns (without replaying bloated raw `<mem_result>` XML).
+    """
+    from memory_protocol import (
+        MEM_RESULT_FULL_RE,
+        format_error_result,
+        parse_mem_retires,
+        parse_mem_supersedes,
+        parse_mem_writes,
+    )
+
+    next_id = max(
+        (int(r["id"]) for r in bank.records if str(r.get("id", "")).isdigit()),
+        default=0,
+    ) + 1
+    history_parts: List[str] = []
+    turn_results: List[Dict[str, Any]] = []
+    now_ns = 1_000
+
+    for t_idx, turn in enumerate(turns):
+        now_ns += 100
+        user_msg = str(turn.get("user") or "")
+        history_parts.append(f"User: {user_msg}")
+        prompt = "\n".join(history_parts) + "\nAssistant:\n"
+
+        # 1. Run query hops (scanning strictly model-generated text)
+        retrieved_ids: List[str] = []
+        written_ids: List[str] = []
+        superseded_pairs: List[str] = []
+        retired_ids: List[str] = []
+        errors: List[str] = []
+        retires_this_turn = 0
+        running_prompt = prompt
+        model_gen_parts: List[str] = []
+        raw_out = ""
+
+        for _hop in range(max_hops):
+            raw_out = str(generate_fn(running_prompt))
+            model_gen_parts.append(raw_out)
+            qs = parse_mem_queries(raw_out)
+            if not qs:
+                break
+            q = qs[-1]
+            if not q.valid:
+                err_xml = format_error_result("protocol_error", "; ".join(q.errors))
+                errors.append(err_xml)
+                running_prompt = running_prompt + raw_out + "\n" + err_xml + "\n"
+                continue
+            try:
+                hits = bank.search(
+                    query_text=q.body,
+                    mode=q.mode or "hybrid",
+                    repo=q.repo,
+                    as_of=q.as_of,
+                    prefix=q.prefix,
+                    top_k=q.limit or top_k,
+                    default_repo=default_repo,
+                    tenant_id=tenant_id,
+                )
+            except RepoScopeError as exc:
+                err_xml = format_error_result(exc.code, exc.message)
+                errors.append(err_xml)
+                running_prompt = running_prompt + raw_out + "\n" + err_xml + "\n"
+                continue
+            for h in hits:
+                hid = str(h.get("id", ""))
+                if hid not in retrieved_ids:
+                    retrieved_ids.append(hid)
+            res_xml = format_mem_result(hits, mode=q.mode or "hybrid", query=q.body, symbols=q.symbols)
+            running_prompt = running_prompt + raw_out + "\n" + res_xml + "\n"
+
+        model_text = "\n".join(model_gen_parts)
+        # 2. Execute mutation ops strictly from model-generated text (never injected XML)
+        for w in parse_mem_writes(model_text):
+            if not allow_mutations:
+                errors.append(format_error_result("unauthorized", "read-only mode"))
+                continue
+            if not w.valid:
+                errors.append(format_error_result("protocol_error", "; ".join(w.errors)))
+                continue
+            rec_id = next_id
+            next_id += 1
+            new_rec = {
+                "id": rec_id,
+                "tenant_id": int(tenant_id) if str(tenant_id).isdigit() else tenant_id,
+                "repo_id": int(default_repo) if str(default_repo).isdigit() else default_repo,
+                "state": "active",
+                "memory_kind": w.attrs.get("kind", "note"),
+                "symbol_path": w.attrs.get("symbol", ""),
+                "content": w.body,
+                "valid_from_ts": now_ns,
+                "valid_to_ts": (1 << 63) - 1,
+            }
+            bank.records.append(new_rec)
+            toks = bank._tokenize(f"{new_rec['symbol_path']} {new_rec['content']}")
+            cnt = Counter(toks)
+            bank.doc_tokens.append(cnt)
+            bank.doc_lengths.append(sum(cnt.values()))
+            bank._scope_stats_cache.clear()
+            written_ids.append(str(rec_id))
+
+        for s in parse_mem_supersedes(model_text):
+            if not allow_mutations:
+                errors.append(format_error_result("unauthorized", "read-only mode"))
+                continue
+            if not s.valid or not s.target_id:
+                errors.append(format_error_result("protocol_error", "; ".join(s.errors)))
+                continue
+            old_rec = next((r for r in bank.records if str(r.get("id")) == str(s.target_id)), None)
+            if old_rec is None or str(old_rec.get("state", "active")) != "active":
+                errors.append(format_error_result("not_found", f"active memory {s.target_id} not found"))
+                continue
+            if str(old_rec.get("tenant_id", "")) != str(tenant_id) or str(old_rec.get("repo_id", "")) != str(default_repo):
+                errors.append(format_error_result("unauthorized", "cross-tenant/repo supersede denied"))
+                continue
+            old_rec["state"] = "superseded"
+            old_rec["valid_to_ts"] = now_ns - 1
+            rec_id = next_id
+            next_id += 1
+            old_rec["superseded_by"] = rec_id
+            new_rec = {
+                "id": rec_id,
+                "tenant_id": old_rec["tenant_id"],
+                "repo_id": old_rec["repo_id"],
+                "state": "active",
+                "memory_kind": s.attrs.get("kind", old_rec.get("memory_kind", "note")),
+                "symbol_path": s.attrs.get("symbol", old_rec.get("symbol_path", "")),
+                "content": s.body,
+                "valid_from_ts": now_ns,
+                "valid_to_ts": (1 << 63) - 1,
+            }
+            bank.records.append(new_rec)
+            toks = bank._tokenize(f"{new_rec['symbol_path']} {new_rec['content']}")
+            cnt = Counter(toks)
+            bank.doc_tokens.append(cnt)
+            bank.doc_lengths.append(sum(cnt.values()))
+            bank._scope_stats_cache.clear()
+            superseded_pairs.append(f"{s.target_id}->{rec_id}")
+
+        for rt_op in parse_mem_retires(model_text):
+            if not allow_mutations or not allow_retire:
+                errors.append(format_error_result("unauthorized", "memory retirement is disabled"))
+                continue
+            if retires_this_turn >= max_retires_per_turn:
+                errors.append(format_error_result("unauthorized", "exceeded max_retires_per_turn"))
+                continue
+            if not rt_op.valid or not rt_op.target_id:
+                errors.append(format_error_result("protocol_error", "; ".join(rt_op.errors)))
+                continue
+            old_rec = next((r for r in bank.records if str(r.get("id")) == str(rt_op.target_id)), None)
+            if old_rec is None or str(old_rec.get("state", "active")) != "active":
+                errors.append(format_error_result("not_found", f"active memory {rt_op.target_id} not found"))
+                continue
+            if str(old_rec.get("tenant_id", "")) != str(tenant_id) or str(old_rec.get("repo_id", "")) != str(default_repo):
+                errors.append(format_error_result("unauthorized", "cross-tenant/repo retire denied"))
+                continue
+            old_rec["state"] = "superseded"
+            old_rec["valid_to_ts"] = now_ns - 1
+            bank._scope_stats_cache.clear()
+            retired_ids.append(str(rt_op.target_id))
+            retires_this_turn += 1
+
+        clean_answer = extract_final_answer_text(MEM_RESULT_FULL_RE.sub(" ", raw_out)).strip()
+        cited = [c for c in extract_citations(clean_answer) if c in retrieved_ids]
+        prov_parts: List[str] = []
+        if cited:
+            prov_parts.append(f"cited={','.join(cited[:16])}")
+        if written_ids:
+            prov_parts.append(f"written={','.join(written_ids[:16])}")
+        if superseded_pairs:
+            prov_parts.append(f"superseded={','.join(superseded_pairs[:16])}")
+        if retired_ids:
+            prov_parts.append(f"retired={','.join(retired_ids[:16])}")
+        prov_line = f"[turn_provenance {' '.join(prov_parts)}]" if prov_parts else ""
+        history_parts.append(f"Assistant: {clean_answer}" + (f"\n{prov_line}" if prov_line else ""))
+        turn_results.append(
+            {
+                "turn": t_idx,
+                "final_answer": clean_answer,
+                "provenance": prov_line,
+                "retrieved_ids": retrieved_ids,
+                "cited_ids": cited,
+                "written_ids": written_ids,
+                "superseded": superseded_pairs,
+                "retired_ids": retired_ids,
+                "errors": errors,
+            }
+        )
+    return {"turns": turn_results, "history": "\n".join(history_parts)}
 
 
 if __name__ == "__main__":

@@ -123,6 +123,8 @@ def score_online_rollout(
     retrieved_ids: Optional[Sequence[str]] = None,
     retrieved_texts: Optional[Sequence[str]] = None,
     injection_events: Optional[Sequence[Tuple[int, Sequence[str]]]] = None,
+    *,
+    strict_numeric_repo: bool = False,
 ) -> Tuple[float, Dict[str, Any]]:
     """Deterministic verifiable reward for an Approach 1 online rollout."""
     user_q = str(prompt_rec.get("query_text") or "")
@@ -194,7 +196,11 @@ def score_online_rollout(
                 details["overlong_query"] = True
             leaked_scope = False
             for q in queries:
-                if q.repo and (q.repo.lower() in FORBIDDEN_REPO_NAMES or q.repo.lower() not in user_low):
+                if q.repo and (
+                    q.repo.lower() in FORBIDDEN_REPO_NAMES
+                    or q.repo.lower() not in user_low
+                    or (strict_numeric_repo and not q.repo.isdigit())
+                ):
                     leaked_scope = True
                 if q.prefix and (
                     any(q.prefix.lower().startswith(h) for h in FORBIDDEN_PREFIX_HEADS)
@@ -355,6 +361,8 @@ def select_best_pair_from_candidates(
     min_margin: float = 1.0,
     require_identical_evidence: bool = True,
     injection_events: Optional[Sequence[Tuple[int, Sequence[str]]]] = None,
+    *,
+    strict_numeric_repo: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Select the highest-margin (chosen, rejected) pair from scored rollout candidates."""
     scored: List[Tuple[float, str, Dict[str, Any]]] = []
@@ -370,6 +378,7 @@ def select_best_pair_from_candidates(
             retrieved_ids=retrieved_ids,
             retrieved_texts=retrieved_texts,
             injection_events=injection_events,
+            strict_numeric_repo=strict_numeric_repo,
         )
         scored.append((r, c, det))
     if len(scored) < 2:
@@ -411,6 +420,8 @@ def build_type_b_routing_pair(
     greedy_r: float,
     greedy_det: Dict[str, Any],
     min_margin: float = 1.0,
+    *,
+    strict_numeric_repo: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Build a strictly non-inverted Type B query-routing preference pair.
 
@@ -431,7 +442,10 @@ def build_type_b_routing_pair(
         retrieved_ids=ref_ids,
         retrieved_texts=ref_texts,
         injection_events=[(ref_end, ref_ids)],
+        strict_numeric_repo=strict_numeric_repo,
     )
+    if strict_numeric_repo and ref_det.get("leaked_scope"):
+        return None
     if not (ref_r > greedy_r and (ref_r - greedy_r) >= min_margin):
         return None
 
@@ -711,6 +725,7 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
                         min_margin=args.min_margin,
                         require_identical_evidence=True,
                         injection_events=inj_events,
+                        strict_numeric_repo=bool(args.strict_numeric_repo),
                     )
                     if pair_a is not None:
                         online_pairs.append(pair_a)
@@ -718,7 +733,12 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
 
             # Type B: Query routing & conciseness pair if greedy query had a defect
             greedy_r, greedy_det = score_online_rollout(
-                rec, greedy_trace, retrieved_ids=ret_ids, retrieved_texts=ret_texts, injection_events=inj_events
+                rec,
+                greedy_trace,
+                retrieved_ids=ret_ids,
+                retrieved_texts=ret_texts,
+                injection_events=inj_events,
+                strict_numeric_repo=bool(args.strict_numeric_repo),
             )
             has_q_defect = bool(
                 greedy_det.get("invalid_query")
@@ -766,6 +786,7 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
                         greedy_r,
                         greedy_det,
                         min_margin=args.min_margin,
+                        strict_numeric_repo=bool(args.strict_numeric_repo),
                     )
                     if pair_b is not None:
                         online_pairs.append(pair_b)
@@ -1029,6 +1050,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Use mean per-token log-prob margins in DPO/RPO (default: True) to avoid favoring short abstentions",
     )
     p.add_argument("--pairs-jsonl", type=str, default=None, help="Reload pre-built/filtered online_rpo_pairs.jsonl and skip Phase A")
+    p.add_argument(
+        "--strict-numeric-repo",
+        action="store_true",
+        default=False,
+        help="Penalize any non-numeric repo=\"...\" attribute in query scoring (Approach 1 v4.1)",
+    )
     p.add_argument("--synthetic-smoke", action="store_true")
     return p
 

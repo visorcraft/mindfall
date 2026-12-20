@@ -129,8 +129,18 @@ def _extract_symbol_and_kind_from_body(body: str) -> Tuple[str, str]:
     return (sym_m.group(1) if sym_m else ""), (kind_m.group(1) if kind_m else "note")
 
 
-def sanitize_mem_query_attrs(attrs: Dict[str, str], user_prompt: str) -> Dict[str, str]:
-    """Keep `repo` and `prefix` ONLY when explicitly grounded in user_prompt and non-synthetic."""
+def sanitize_mem_query_attrs(
+    attrs: Dict[str, str],
+    user_prompt: str,
+    *,
+    numeric_repo_only: bool = False,
+) -> Dict[str, str]:
+    """Keep `repo` and `prefix` ONLY when explicitly grounded in user_prompt and non-synthetic.
+
+    When `numeric_repo_only=True` (Approach 1 v4.1), keep `repo="..."` ONLY when it is a
+    strictly numeric repository ID mentioned in `user_prompt`, preventing string repo-alias
+    failures against numeric-only or unaliased `mongreldb-core` stores.
+    """
     user_low = user_prompt.lower()
     out: Dict[str, str] = {}
     if "mode" in attrs:
@@ -138,7 +148,8 @@ def sanitize_mem_query_attrs(attrs: Dict[str, str], user_prompt: str) -> Dict[st
 
     repo = (attrs.get("repo") or "").strip()
     if repo and repo.lower() not in FORBIDDEN_REPO_NAMES and repo.lower() in user_low:
-        out["repo"] = repo
+        if not numeric_repo_only or repo.isdigit():
+            out["repo"] = repo
 
     if attrs.get("mode") == "as_of" and attrs.get("as_of"):
         out["as_of"] = attrs["as_of"].strip()
@@ -240,12 +251,19 @@ def _format_query_tag(attrs: Dict[str, str], body: str) -> str:
     return f"<mem_query {' '.join(parts)}>{body}</mem_query>"
 
 
-def rewrite_mem_queries(assistant_text: str, user_prompt: str) -> str:
+def rewrite_mem_queries(
+    assistant_text: str,
+    user_prompt: str,
+    *,
+    numeric_repo_only: bool = False,
+) -> str:
     """Sanitize attributes and distill bodies of every `<mem_query>` in assistant_text."""
 
     def _repl(match: re.Match[str]) -> str:
         attrs, _ = parse_xml_attrs(match.group("attrs"))
-        clean_attrs = sanitize_mem_query_attrs(attrs, user_prompt)
+        clean_attrs = sanitize_mem_query_attrs(
+            attrs, user_prompt, numeric_repo_only=numeric_repo_only
+        )
         if "mode" not in clean_attrs:
             clean_attrs["mode"] = "hybrid"
         clean_body = distill_query_body(match.group("body"), user_prompt, max_words=MAX_QUERY_WORDS)
@@ -455,6 +473,8 @@ def _synthesize_exact_copy_lookup_rows(
     distractor_pool: Sequence[Tuple[str, str, str]],
     count: int,
     rng: random.Random,
+    *,
+    numeric_repo_only: bool = False,
 ) -> List[Dict[str, Any]]:
     """Synthesize diverse exact-mode code/formalization lookup rows with verbatim symbol extraction."""
     if not code_bank:
@@ -479,11 +499,17 @@ def _synthesize_exact_copy_lookup_rows(
         tmpl = rng.choice(templates)
         user_msg = tmpl.format(sym=target_sym, file=file_path, repo=repo or "the repository")
 
-        # Only include repo attr if repo appears verbatim in user_msg
+        # Only include repo attr if repo appears verbatim in user_msg (and is numeric in v4.1)
         q_attrs: Dict[str, str] = {"mode": "exact"}
-        if repo and repo.lower() not in FORBIDDEN_REPO_NAMES and repo.lower() in user_msg.lower():
+        if (
+            repo
+            and repo.lower() not in FORBIDDEN_REPO_NAMES
+            and repo.lower() in user_msg.lower()
+            and (not numeric_repo_only or repo.isdigit())
+        ):
             q_attrs["repo"] = repo
-        q_body = distill_query_body(f"{target_sym} {file_path}", user_msg)
+        body_seed = f"{target_sym} {file_path}" + (f" {repo}" if (numeric_repo_only and repo) else "")
+        q_body = distill_query_body(body_seed, user_msg)
         q_tag = _format_query_tag(q_attrs, q_body)
 
         gold_block = (
@@ -518,6 +544,8 @@ def _synthesize_temporal_as_of_rows(
     distractor_pool: Sequence[Tuple[str, str, str]],
     count: int,
     rng: random.Random,
+    *,
+    numeric_repo_only: bool = False,
 ) -> List[Dict[str, Any]]:
     """Synthesize read-only temporal `as_of` rows with diverse phrasings & borrow-crossing `T - 60s`."""
     if not code_bank:
@@ -559,9 +587,18 @@ def _synthesize_temporal_as_of_rows(
         user_msg = tmpl.format(repo=repo, file=file_path, sym=target_sym, t_ns=t_ns)
 
         q_attrs: Dict[str, str] = {"mode": "as_of", "as_of": str(as_of_ns)}
-        if repo and repo.lower() not in FORBIDDEN_REPO_NAMES and repo.lower() in user_msg.lower() and " " not in repo:
+        if (
+            repo
+            and repo.lower() not in FORBIDDEN_REPO_NAMES
+            and repo.lower() in user_msg.lower()
+            and " " not in repo
+            and (not numeric_repo_only or repo.isdigit())
+        ):
             q_attrs["repo"] = repo
-        q_body = distill_query_body(f"{file_path} {target_sym}", user_msg)
+        body_seed = f"{file_path} {target_sym}" + (
+            f" {repo}" if (numeric_repo_only and repo and repo != "the repository") else ""
+        )
+        q_body = distill_query_body(body_seed, user_msg)
         q_tag = _format_query_tag(q_attrs, q_body)
 
         gold_block = (
@@ -599,6 +636,8 @@ def _synthesize_error_and_empty_rows(
     base_rows: Sequence[Dict[str, Any]],
     count: int,
     rng: random.Random,
+    *,
+    error_retry_prob: float = 0.50,
 ) -> List[Dict[str, Any]]:
     """Synthesize error-recovery (`op="error"`) and empty-result abstention rows (ZERO writes!)."""
     candidates = [
@@ -620,9 +659,9 @@ def _synthesize_error_and_empty_rows(
             continue
         q_tag = q_m.group(0)
         if idx < half:
-            # Error result -> either clean abstention (50%) or 1 clean retry without repo/prefix (50%)
+            # Error result -> clean retry without repo/prefix (error_retry_prob) or clean abstention
             err_xml = '<mem_result op="error" code="protocol_error" message="invalid or unauthorized scope filter"/>'
-            if idx % 2 == 0:
+            if rng.random() >= error_retry_prob:
                 asst = (
                     f"{q_tag}\n{err_xml}\n"
                     "I cannot determine the answer because the memory query returned an error and no evidence was retrieved.\n"
@@ -673,6 +712,8 @@ def _synthesize_irrelevant_abstention_rows(
     distractor_pool: Sequence[Tuple[str, str, str]],
     count: int,
     rng: random.Random,
+    *,
+    max_token_overlap: int = 2,
 ) -> List[Dict[str, Any]]:
     """Synthesize irrelevant-distractor-only abstention rows (3-5 unrelated records -> abstain)."""
     candidates = [
@@ -709,7 +750,7 @@ def _synthesize_irrelevant_abstention_rows(
             if d_id in picked_ids:
                 continue
             d_words = {w.lower() for w in re.findall(r"[A-Za-z0-9_]{4,}", d_txt)}
-            if len(q_words & d_words) > 2:
+            if len(q_words & d_words) > max_token_overlap:
                 continue
             picked_ids.add(d_id)
             clean_d = _strip_mem_header_footer(d_txt)[:280]
@@ -812,11 +853,71 @@ def _synthesize_two_hop_rows(
     return out
 
 
-def audit_v4_artifacts(sft_rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """Fail-closed post-build audit for Approach 1 v4 SFT dataset."""
+def _synthesize_hybrid_unscoped_rows(
+    base_rows: Sequence[Dict[str, Any]],
+    count: int,
+    rng: random.Random,
+) -> List[Dict[str, Any]]:
+    """Synthesize concise, discriminative unscoped `mode="hybrid"` rows for multi-session recall."""
+    candidates = [
+        r
+        for r in base_rows
+        if r.get("domain") in {"longmemeval_dev", "personamem_dev", "memoryagentbench_dev"}
+        and "<mem_result>" in next((m["content"] for m in r["messages"] if m["role"] == "assistant"), "")
+    ]
+    if not candidates:
+        candidates = [
+            r
+            for r in base_rows
+            if "<mem_result>" in next((m["content"] for m in r["messages"] if m["role"] == "assistant"), "")
+        ]
+    if not candidates:
+        return []
+    out: List[Dict[str, Any]] = []
+    for idx in range(count):
+        src = rng.choice(candidates)
+        user_msg = next((m["content"] for m in src["messages"] if m["role"] == "user"), "")
+        asst_msg = next((m["content"] for m in src["messages"] if m["role"] == "assistant"), "")
+        res_m = MEM_RESULT_FULL_RE.search(asst_msg)
+        if not res_m:
+            continue
+        q_body = distill_query_body(user_msg, user_msg, max_words=22)
+        q_tag = _format_query_tag({"mode": "hybrid"}, q_body)
+        tail = asst_msg[res_m.end() :]
+        new_asst = f"{q_tag}\n{res_m.group(0)}{tail}"
+        out.append(
+            {
+                "id": f"v41_hybrid_{idx}",
+                "domain": "v41_hybrid_unscoped",
+                "gold_id": src.get("gold_id"),
+                "copied_symbols": list(src.get("copied_symbols") or []),
+                "messages": [
+                    {"role": "system", "content": DEFAULT_MINDFALL_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_msg},
+                    {"role": "assistant", "content": new_asst},
+                ],
+            }
+        )
+    return out
+
+
+EXPLICIT_SUPERSEDE_INTENT_RE = re.compile(
+    r"\b(?:update|updated|replace|replaced|change|changed|correct|corrected|"
+    r"supersede|superseded|moved\s+to|switched\s+to|renamed|now\s+(?:is|uses|runs|lives|prefers))\b",
+    re.IGNORECASE,
+)
+
+
+def audit_v4_artifacts(
+    sft_rows: Sequence[Dict[str, Any]],
+    *,
+    numeric_repo_only: bool = False,
+) -> Dict[str, Any]:
+    """Fail-closed post-build audit for Approach 1 v4/v4.1 SFT dataset."""
     base_audit = audit_v2_artifacts(list(sft_rows), [])
 
     unprompted_mem_repo = 0
+    non_numeric_repo = 0
     unprompted_mem_prefix = 0
     unclosed_queries = 0
     max_q_words = 0
@@ -840,6 +941,8 @@ def audit_v4_artifacts(sft_rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
                 overlong_queries += 1
             if q.repo and (q.repo.lower() in FORBIDDEN_REPO_NAMES or q.repo.lower() not in user_low):
                 unprompted_mem_repo += 1
+            if numeric_repo_only and q.repo and not q.repo.isdigit():
+                non_numeric_repo += 1
             if q.prefix and (
                 any(q.prefix.lower().startswith(h) for h in FORBIDDEN_PREFIX_HEADS)
                 or FILE_EXT_SLASH_RE.search(q.prefix)
@@ -864,6 +967,8 @@ def audit_v4_artifacts(sft_rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     errors: List[str] = []
     if unprompted_mem_repo > 0:
         errors.append(f"unprompted_memorized_repo={unprompted_mem_repo}")
+    if numeric_repo_only and non_numeric_repo > 0:
+        errors.append(f"non_numeric_repo={non_numeric_repo}")
     if unprompted_mem_prefix > 0:
         errors.append(f"unprompted_memorized_prefix={unprompted_mem_prefix}")
     if unclosed_queries > 0:
@@ -879,6 +984,7 @@ def audit_v4_artifacts(sft_rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         **base_audit,
         "sft_v4_total": len(sft_rows),
         "unprompted_memorized_repo": unprompted_mem_repo,
+        "non_numeric_repo": non_numeric_repo,
         "unprompted_memorized_prefix": unprompted_mem_prefix,
         "unclosed_or_invalid_queries": unclosed_queries,
         "max_query_words": max_q_words,
@@ -898,8 +1004,18 @@ def build_v4_approach1_datasets(
     n_irrelevant_abstain: int = 400,
     n_two_hop: int = 250,
     max_rpo_prompts: int = 1000,
+    profile: str = "v4",
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
-    """Build v4 SFT rows, train-only retrieval bank, and Online-RPO prompt set."""
+    """Build v4/v4.1 SFT rows, train-only retrieval bank, and Online-RPO prompt set."""
+    if profile not in {"v4", "v4.1"}:
+        raise ValueError(f"Unknown dataset profile: {profile!r} (expected 'v4' or 'v4.1')")
+    is_v41 = profile == "v4.1"
+    numeric_repo_only = is_v41
+    if is_v41:
+        n_exact_lookup = min(n_exact_lookup, 260) if n_exact_lookup != 400 else 260
+        n_temporal_as_of = min(n_temporal_as_of, 320) if n_temporal_as_of != 450 else 320
+        n_error_empty = min(n_error_empty, 180) if n_error_empty != 350 else 180
+        n_irrelevant_abstain = min(n_irrelevant_abstain, 150) if n_irrelevant_abstain != 400 else 150
     rng = random.Random(seed)
 
     # Fail-closed split validation: reject any explicitly marked non-train records
@@ -974,7 +1090,7 @@ def build_v4_approach1_datasets(
             continue
 
         # Fix 1 & 2: sanitize repo/prefix & distill query bodies
-        asst_msg = rewrite_mem_queries(asst_msg, user_msg)
+        asst_msg = rewrite_mem_queries(asst_msg, user_msg, numeric_repo_only=numeric_repo_only)
 
         res_m = MEM_RESULT_FULL_RE.search(asst_msg)
         copied_syms: List[str] = []
@@ -1045,13 +1161,58 @@ def build_v4_approach1_datasets(
             }
         )
 
-    # 3. Synthesize targeted train-only v4 augmentations
+    # 3. Synthesize targeted train-only v4/v4.1 augmentations
     long_rows = _synthesize_long_prompt_rows(base_v4_rows, passage_pool, n_long_prompt, rng)
-    exact_rows = _synthesize_exact_copy_lookup_rows(code_bank, distractor_pool, n_exact_lookup, rng)
-    asof_rows = _synthesize_temporal_as_of_rows(code_bank, distractor_pool, n_temporal_as_of, rng)
-    err_rows = _synthesize_error_and_empty_rows(base_v4_rows, n_error_empty, rng)
-    abstain_rows = _synthesize_irrelevant_abstention_rows(base_v4_rows, distractor_pool, n_irrelevant_abstain, rng)
+    if numeric_repo_only:
+        for lr in long_rows:
+            u = lr["messages"][1]["content"]
+            lr["messages"][2]["content"] = rewrite_mem_queries(
+                lr["messages"][2]["content"], u, numeric_repo_only=True
+            )
+    exact_rows = _synthesize_exact_copy_lookup_rows(
+        code_bank, distractor_pool, n_exact_lookup, rng, numeric_repo_only=numeric_repo_only
+    )
+    asof_rows = _synthesize_temporal_as_of_rows(
+        code_bank, distractor_pool, n_temporal_as_of, rng, numeric_repo_only=numeric_repo_only
+    )
+    err_rows = _synthesize_error_and_empty_rows(
+        base_v4_rows, n_error_empty, rng, error_retry_prob=(0.75 if is_v41 else 0.50)
+    )
+    abstain_rows = _synthesize_irrelevant_abstention_rows(
+        base_v4_rows, distractor_pool, n_irrelevant_abstain, rng, max_token_overlap=(0 if is_v41 else 2)
+    )
+    if is_v41 and not abstain_rows and n_irrelevant_abstain > 0:
+        abstain_rows = _synthesize_irrelevant_abstention_rows(
+            base_v4_rows, distractor_pool, n_irrelevant_abstain, rng, max_token_overlap=1
+        )
     two_hop_rows = _synthesize_two_hop_rows(base_v4_rows, distractor_pool, n_two_hop, rng)
+    hybrid_unscoped_rows: List[Dict[str, Any]] = []
+    supersede_upsample_rows: List[Dict[str, Any]] = []
+    contrast_noop_rows: List[Dict[str, Any]] = []
+    if is_v41:
+        hybrid_unscoped_rows = _synthesize_hybrid_unscoped_rows(base_v4_rows, 200, rng)
+        sup_domains: Set[str] = set()
+        for r in base_v4_rows:
+            u = r["messages"][1]["content"]
+            a = r["messages"][2]["content"]
+            if "<mem_supersede" in a and EXPLICIT_SUPERSEDE_INTENT_RE.search(u):
+                sup_domains.add(str(r.get("domain") or ""))
+                dup = dict(r)
+                dup["id"] = f"{r['id']}_supdup"
+                supersede_upsample_rows.append(dup)
+        noop_cands = [
+            r
+            for r in base_v4_rows
+            if "<mem_noop/>" in r["messages"][2]["content"]
+            and "<mem_supersede" not in r["messages"][2]["content"]
+            and (not sup_domains or str(r.get("domain") or "") in sup_domains)
+        ]
+        if noop_cands:
+            rng.shuffle(noop_cands)
+            for idx_n, nr in enumerate(noop_cands[:120]):
+                nc = dict(nr)
+                nc["id"] = f"{nr['id']}_noopctr_{idx_n}"
+                contrast_noop_rows.append(nc)
 
     # Also add synthesized temporal, exact-copy, long-prompt, and truly unanswerable abstention prompts to RPO pool
     for r in exact_rows[:150]:
@@ -1163,6 +1324,9 @@ def build_v4_approach1_datasets(
         + err_rows
         + abstain_rows
         + two_hop_rows
+        + hybrid_unscoped_rows
+        + supersede_upsample_rows
+        + contrast_noop_rows
     )
     rng.shuffle(sft_v4_rows)
 
@@ -1183,7 +1347,8 @@ def build_v4_approach1_datasets(
     train_bank_records = list(train_bank_by_id.values())
 
     # Mandatory fail-closed audit before returning!
-    audit = audit_v4_artifacts(sft_v4_rows)
+    audit = audit_v4_artifacts(sft_v4_rows, numeric_repo_only=numeric_repo_only)
+    audit["profile"] = profile
     audit["base_v4_rows"] = len(base_v4_rows)
     audit["sft_with_copied_symbols"] = with_copied_syms + len(exact_rows) + len(asof_rows)
     audit["augmented_counts"] = {
@@ -1193,6 +1358,9 @@ def build_v4_approach1_datasets(
         "error_and_empty": len(err_rows),
         "irrelevant_abstain": len(abstain_rows),
         "two_hop_refinement": len(two_hop_rows),
+        "hybrid_unscoped": len(hybrid_unscoped_rows),
+        "supersede_upsample": len(supersede_upsample_rows),
+        "contrast_noop": len(contrast_noop_rows),
     }
     audit["train_bank_records"] = len(train_bank_records)
     audit["rpo_prompts_total"] = len(rpo_prompts)
@@ -1207,12 +1375,13 @@ def main() -> int:
     p.add_argument("--output-dir", type=Path, required=True)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--max-rpo-prompts", type=int, default=1000)
+    p.add_argument("--profile", choices=["v4", "v4.1"], default="v4")
     args = p.parse_args()
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     raw_rows = list(iter_jsonl(args.sft_v1_train))
     sft_rows, bank_records, rpo_prompts, audit = build_v4_approach1_datasets(
-        raw_rows, seed=args.seed, max_rpo_prompts=args.max_rpo_prompts
+        raw_rows, seed=args.seed, max_rpo_prompts=args.max_rpo_prompts, profile=args.profile
     )
 
     sft_path = args.output_dir / "p4_approach1_sft_v4_train.jsonl.gz"

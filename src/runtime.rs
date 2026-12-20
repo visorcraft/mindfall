@@ -712,6 +712,7 @@ fn reappend_stripped_control_closing_tag(text: &str, matched_stop: Option<&str>)
             "</mem_query>" => "<mem_query",
             "</mem_write>" => "<mem_write",
             "</mem_supersede>" => "<mem_supersede",
+            "</mem_retire>" => "<mem_retire",
             _ => return text.to_string(),
         };
         if let Some(open_pos) = text.rfind(open_prefix) {
@@ -1050,6 +1051,11 @@ pub struct RuntimeConfig {
     /// When `false`, model-emitted `<mem_write>` and `<mem_supersede>` ops fail
     /// closed with `authorization_error` while `<mem_query>` and `<mem_noop/>` continue.
     pub allow_mutations: bool,
+    /// When `false` (default everywhere), model-emitted `<mem_retire>` ops fail
+    /// closed with `authorization_error`. Requires `allow_mutations == true` as well.
+    pub allow_retire: bool,
+    /// Per-turn cap on model-emitted `<mem_retire>` operations to prevent mass deletion.
+    pub max_retires_per_turn: usize,
 }
 
 impl Default for RuntimeConfig {
@@ -1071,6 +1077,8 @@ impl Default for RuntimeConfig {
             evidence_format: crate::protocol::EvidenceFormat::Full,
             dedup_on_write: true,
             allow_mutations: true,
+            allow_retire: false,
+            max_retires_per_turn: 2,
         }
     }
 }
@@ -1265,6 +1273,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let mut pending = String::new();
         let mut events = Vec::new();
         let mut tokens_generated = 0usize;
+        let mut retires_this_turn = 0usize;
 
         while tokens_generated < self.config.max_tokens {
             let Some(tok) = self.backend.sample_next_token()? else {
@@ -1320,6 +1329,21 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                 "memory mutations are disabled in read-only mode".into(),
                             ))
                         }
+                        MemoryControlOp::Retire(_)
+                            if !self.config.allow_mutations || !self.config.allow_retire =>
+                        {
+                            Err(MindfallError::Authorization(
+                                "memory retirement is disabled in this runtime".into(),
+                            ))
+                        }
+                        MemoryControlOp::Retire(_)
+                            if retires_this_turn >= self.config.max_retires_per_turn =>
+                        {
+                            Err(MindfallError::Authorization(format!(
+                                "exceeded max_retires_per_turn ({})",
+                                self.config.max_retires_per_turn
+                            )))
+                        }
                         MemoryControlOp::Query(q) if q.mode != QueryMode::Exact => {
                             let prefetched_rids = match prefetch_rx.take() {
                                 Some(rx) => match rx.recv_timeout(Duration::from_millis(50)) {
@@ -1338,6 +1362,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
 
                     let (outcome, injected_xml) = match exec_res {
                         Ok(out) => {
+                            if matches!(out, ProtocolOutcome::Retire { .. }) {
+                                retires_this_turn += 1;
+                            }
                             let xml = out.to_xml();
                             (Some(out), xml)
                         }
@@ -1440,6 +1467,7 @@ fn sanitize_final_answer(raw: &str) -> String {
         if after.starts_with("<mem_query")
             || after.starts_with("<mem_write")
             || after.starts_with("<mem_supersede")
+            || after.starts_with("<mem_retire")
             || after.starts_with("<mem_noop")
         {
             // Any recognized control tag reaching final_answer was unterminated — drop it.
@@ -1449,6 +1477,99 @@ fn sanitize_final_answer(raw: &str) -> String {
         rest = &after[1..];
     }
     out.trim().to_string()
+}
+
+/// Build a compact (~15 token) grounded provenance trailer summarizing IDs retrieved/cited,
+/// written, superseded, or retired during a turn so multi-turn REPL history preserves
+/// memory provenance without replaying bloated `<mem_result>` XML or breaking KV prefix pinning.
+pub fn format_turn_provenance(out: &RuntimeTurnOutput) -> Option<String> {
+    let mut retrieved_ids: HashSet<i64> = HashSet::new();
+    let mut written: Vec<i64> = Vec::new();
+    let mut superseded: Vec<String> = Vec::new();
+    let mut retired: Vec<i64> = Vec::new();
+
+    for ev in &out.events {
+        let Some(outcome) = &ev.outcome else {
+            continue;
+        };
+        match outcome {
+            ProtocolOutcome::Query { hits, .. } => {
+                for h in hits {
+                    retrieved_ids.insert(h.id);
+                    for nb in &h.neighbors {
+                        retrieved_ids.insert(nb.id);
+                    }
+                }
+            }
+            ProtocolOutcome::Write { id, .. } => {
+                if !written.contains(id) {
+                    written.push(*id);
+                }
+            }
+            ProtocolOutcome::Supersede { old_id, new_id } => {
+                let entry = format!("{old_id}->{new_id}");
+                if !superseded.contains(&entry) {
+                    superseded.push(entry);
+                }
+            }
+            ProtocolOutcome::Retire { retired_id, .. } => {
+                if !retired.contains(retired_id) {
+                    retired.push(*retired_id);
+                }
+            }
+            ProtocolOutcome::Noop => {}
+        }
+    }
+
+    let mut cited: Vec<i64> = Vec::new();
+    let mut rest = out.final_answer.as_str();
+    while let Some(idx) = rest.find("[mem:") {
+        let after = &rest[idx + 5..];
+        let num_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if num_len > 0 && after.as_bytes().get(num_len) == Some(&b']') {
+            if let Ok(cid) = after[..num_len].parse::<i64>() {
+                if retrieved_ids.contains(&cid) && !cited.contains(&cid) {
+                    cited.push(cid);
+                }
+            }
+            rest = &after[num_len + 1..];
+        } else {
+            rest = after;
+        }
+    }
+
+    const MAX_ENTRIES: usize = 16;
+    let mut budget = MAX_ENTRIES;
+    let take_slice = |len: usize, b: &mut usize| -> usize {
+        let n = len.min(*b);
+        *b = b.saturating_sub(n);
+        n
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let n_c = take_slice(cited.len(), &mut budget);
+    if n_c > 0 {
+        let s: Vec<String> = cited[..n_c].iter().map(ToString::to_string).collect();
+        parts.push(format!("cited={}", s.join(",")));
+    }
+    let n_w = take_slice(written.len(), &mut budget);
+    if n_w > 0 {
+        let s: Vec<String> = written[..n_w].iter().map(ToString::to_string).collect();
+        parts.push(format!("written={}", s.join(",")));
+    }
+    let n_s = take_slice(superseded.len(), &mut budget);
+    if n_s > 0 {
+        parts.push(format!("superseded={}", superseded[..n_s].join(",")));
+    }
+    let n_r = take_slice(retired.len(), &mut budget);
+    if n_r > 0 {
+        let s: Vec<String> = retired[..n_r].iter().map(ToString::to_string).collect();
+        parts.push(format!("retired={}", s.join(",")));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("[turn_provenance {}]", parts.join(" ")))
+    }
 }
 
 // ============================================================================

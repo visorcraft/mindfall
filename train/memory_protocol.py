@@ -35,6 +35,10 @@ MEM_SUPERSEDE_FULL_RE = re.compile(
     r"<mem_supersede(?P<attrs>[^>/]*)(?:/>|>(?P<body>.*?)</mem_supersede>)",
     re.DOTALL,
 )
+MEM_RETIRE_FULL_RE = re.compile(
+    r"<mem_retire(?P<attrs>[^>/]*)(?:/>|>(?P<body>.*?)</mem_retire>)",
+    re.DOTALL,
+)
 MEM_NOOP_RE = re.compile(r"<mem_noop\s*/>")
 
 # Attribute parser: key="value" (strict double-quoted attributes)
@@ -123,6 +127,18 @@ class ParsedMemSupersede:
     attrs: Dict[str, str]
     body: str
     target_id: Optional[str]
+    valid: bool
+    errors: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ParsedMemRetire:
+    raw: str
+    start: int
+    end: int
+    attrs: Dict[str, str]
+    target_id: Optional[str]
+    reason: str
     valid: bool
     errors: Tuple[str, ...] = ()
 
@@ -259,6 +275,46 @@ def parse_mem_supersedes(text: str) -> List[ParsedMemSupersede]:
                 attrs=attrs,
                 body=body,
                 target_id=target_id,
+                valid=(len(errors) == 0),
+                errors=tuple(errors),
+            )
+        )
+    return results
+
+
+def parse_mem_retires(text: str) -> List[ParsedMemRetire]:
+    """Extract and validate <mem_retire id="..." reason="..."/> or paired <mem_retire> spans."""
+    results: List[ParsedMemRetire] = []
+    for m in MEM_RETIRE_FULL_RE.finditer(text):
+        attrs, errors = parse_xml_attrs(m.group("attrs"))
+        for k in attrs:
+            if k not in {"id", "reason"}:
+                errors.append(f"unknown attribute: {k}")
+        raw_id = (attrs.get("id") or "").strip()
+        target_id: Optional[str] = None
+        if not raw_id:
+            errors.append("missing required attribute: id")
+        else:
+            try:
+                iv = int(raw_id)
+                if iv <= 0:
+                    errors.append(f"id must be positive integer, got {raw_id!r}")
+                else:
+                    target_id = str(iv)
+            except ValueError:
+                errors.append(f"invalid id attribute: {raw_id!r}")
+        body = (m.group("body") or "").strip()
+        reason = (attrs.get("reason") or "").strip() or body
+        if not reason:
+            errors.append("missing non-empty reason attribute or body")
+        results.append(
+            ParsedMemRetire(
+                raw=m.group(0),
+                start=m.start(),
+                end=m.end(),
+                attrs=attrs,
+                target_id=target_id,
+                reason=reason,
                 valid=(len(errors) == 0),
                 errors=tuple(errors),
             )
@@ -500,7 +556,7 @@ def format_match_centered_excerpt(
 
 
 _HOSTILE_TAG_RE = re.compile(
-    r"<(/?mem_(?:query|write|supersede|result|noop))", re.IGNORECASE
+    r"<(/?mem_(?:query|write|supersede|retire|result|noop))", re.IGNORECASE
 )
 _HOSTILE_CITE_HDR_RE = re.compile(r"\[(/?mem:)", re.IGNORECASE)
 

@@ -13,7 +13,13 @@ use crate::store::{MemoryInput, MemoryRecord, MindfallSearch, MindfallStore};
 use crate::tokenizer::encode_boosted_sparse_terms;
 
 const MAX_QUERY_LIMIT: usize = 50;
-const CONTROL_TAG_PREFIXES: [&str; 4] = ["<mem_query", "<mem_write", "<mem_supersede", "<mem_noop"];
+const CONTROL_TAG_PREFIXES: [&str; 5] = [
+    "<mem_query",
+    "<mem_write",
+    "<mem_supersede",
+    "<mem_retire",
+    "<mem_noop",
+];
 
 /// Query execution mode for `<mem_query mode="...">`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,12 +81,20 @@ pub struct MemSupersedeOp {
     pub content: String,
 }
 
+/// Parsed `<mem_retire id="..." reason="..."/>` or paired `<mem_retire id="...">reason</mem_retire>` operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemRetireOp {
+    pub target_id: i64,
+    pub reason: String,
+}
+
 /// Approach 1 native memory-control operations emitted by the LLM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryControlOp {
     Query(MemQueryOp),
     Write(MemWriteOp),
     Supersede(MemSupersedeOp),
+    Retire(MemRetireOp),
     Noop,
 }
 
@@ -160,6 +174,10 @@ pub enum ProtocolOutcome {
     Supersede {
         old_id: i64,
         new_id: i64,
+    },
+    Retire {
+        retired_id: i64,
+        reason: String,
     },
     Noop,
 }
@@ -247,6 +265,13 @@ impl ProtocolOutcome {
                     "<mem_result op=\"supersede\" status=\"ok\" old_id=\"{old_id}\" new_id=\"{new_id}\"/>"
                 );
             }
+            Self::Retire { retired_id, reason } => {
+                let _ = write!(
+                    out,
+                    "<mem_result op=\"retire\" status=\"retired\" id=\"{retired_id}\" reason=\"{}\"/>",
+                    xml_escape_attr(reason)
+                );
+            }
             Self::Noop => {
                 out.push_str("<mem_result op=\"noop\" status=\"ok\"/>");
             }
@@ -259,10 +284,11 @@ impl ProtocolOutcome {
 /// inside untrusted retrieved memory bodies while leaving ordinary syntax
 /// (`Vec<T>`, `a < b`, `arr[0]`, UTF-8) untouched.
 pub fn sanitize_evidence_body(text: &str) -> String {
-    const RESERVED_TAGS: [&str; 5] = [
+    const RESERVED_TAGS: [&str; 6] = [
         "mem_query",
         "mem_write",
         "mem_supersede",
+        "mem_retire",
         "mem_result",
         "mem_noop",
     ];
@@ -364,6 +390,32 @@ pub fn parse_control_span(raw: &str) -> Result<MemoryControlOp> {
         return Ok(MemoryControlOp::Noop);
     }
 
+    if tag_name == "mem_retire" {
+        if self_closing {
+            if tag_end + 1 != trimmed.len() {
+                return Err(MindfallError::Protocol(
+                    "unexpected trailing content after <mem_retire/>".into(),
+                ));
+            }
+            return parse_mem_retire(attrs, String::new());
+        }
+        let closing_tag = "</mem_retire>";
+        if !trimmed.ends_with(closing_tag) {
+            return Err(MindfallError::Protocol(
+                "<mem_retire> missing closing tag </mem_retire>".into(),
+            ));
+        }
+        let body_start = tag_end + 1;
+        let body_end = trimmed.len() - closing_tag.len();
+        if body_end < body_start {
+            return Err(MindfallError::Protocol(
+                "malformed <mem_retire> span".into(),
+            ));
+        }
+        let body = xml_unescape(trimmed[body_start..body_end].trim())?;
+        return parse_mem_retire(attrs, body);
+    }
+
     if self_closing {
         return Err(MindfallError::Protocol(format!(
             "<{tag_name}> cannot be self-closing"
@@ -415,6 +467,17 @@ pub fn extract_next_control_span(stream: &str) -> Result<Option<SpanMatch>> {
         return Ok(Some(SpanMatch { start, end, op }));
     }
 
+    if tag_name == "mem_retire" {
+        let Some(rel_end) = find_tag_end_opt(tail) else {
+            return Ok(None);
+        };
+        if tail[..rel_end].ends_with('/') {
+            let end = start + rel_end + 1;
+            let op = parse_control_span(&stream[start..end])?;
+            return Ok(Some(SpanMatch { start, end, op }));
+        }
+    }
+
     let closing = format!("</{tag_name}>");
     let Some(rel_close) = tail.find(&closing) else {
         return Ok(None);
@@ -447,6 +510,7 @@ fn find_earliest_control_tag(stream: &str) -> Option<(usize, &'static str)> {
         ("<mem_query", "mem_query"),
         ("<mem_write", "mem_write"),
         ("<mem_supersede", "mem_supersede"),
+        ("<mem_retire", "mem_retire"),
         ("<mem_noop", "mem_noop"),
     ];
     let mut best: Option<(usize, &'static str)> = None;
@@ -664,6 +728,57 @@ fn parse_mem_supersede(attrs: BTreeMap<String, String>, body: String) -> Result<
         symbol,
         content: body,
     }))
+}
+
+fn parse_mem_retire(attrs: BTreeMap<String, String>, body: String) -> Result<MemoryControlOp> {
+    let mut target_id = None;
+    let mut attr_reason: Option<String> = None;
+
+    for (k, v) in attrs {
+        match k.as_str() {
+            "id" => {
+                let id = v
+                    .parse::<i64>()
+                    .map_err(|_| MindfallError::Protocol(format!("invalid mem_retire id '{v}'")))?;
+                if id <= 0 {
+                    return Err(MindfallError::Protocol(format!(
+                        "mem_retire id must be positive, got {id}"
+                    )));
+                }
+                target_id = Some(id);
+            }
+            "reason" => {
+                let r = v.trim().to_string();
+                if !r.is_empty() {
+                    attr_reason = Some(r);
+                }
+            }
+            other => {
+                return Err(MindfallError::Protocol(format!(
+                    "unknown attribute '{other}' on <mem_retire>"
+                )));
+            }
+        }
+    }
+
+    let target_id = target_id
+        .ok_or_else(|| MindfallError::Protocol("<mem_retire> requires an id attribute".into()))?;
+    let reason = attr_reason
+        .or_else(|| {
+            let b = body.trim();
+            if b.is_empty() {
+                None
+            } else {
+                Some(b.to_string())
+            }
+        })
+        .ok_or_else(|| {
+            MindfallError::Protocol(
+                "<mem_retire> requires a non-empty reason attribute or body".into(),
+            )
+        })?;
+
+    Ok(MemoryControlOp::Retire(MemRetireOp { target_id, reason }))
 }
 
 fn find_tag_end(s: &str) -> Result<usize> {
@@ -915,6 +1030,7 @@ impl<'a> ProtocolExecutor<'a> {
             MemoryControlOp::Query(q) => self.exec_query(q),
             MemoryControlOp::Write(w) => self.exec_write(w),
             MemoryControlOp::Supersede(s) => self.exec_supersede(s),
+            MemoryControlOp::Retire(r) => self.exec_retire(r),
             MemoryControlOp::Noop => Ok(ProtocolOutcome::Noop),
         }
     }
@@ -1445,6 +1561,34 @@ impl<'a> ProtocolExecutor<'a> {
         Ok(ProtocolOutcome::Supersede {
             old_id: s.target_id,
             new_id,
+        })
+    }
+
+    fn exec_retire(&self, r: &MemRetireOp) -> Result<ProtocolOutcome> {
+        let existing = self
+            .store
+            .get_memory(r.target_id)?
+            .ok_or(MindfallError::NotFound(r.target_id))?;
+
+        // Fail closed on cross-tenant or unauthorized-repository retirement.
+        if existing.tenant_id != self.ctx.tenant_id {
+            return Err(MindfallError::Authorization(format!(
+                "tenant {} cannot retire memory {} owned by tenant {}",
+                self.ctx.tenant_id, r.target_id, existing.tenant_id
+            )));
+        }
+        if !self.ctx.is_repo_authorized(existing.repo_id) {
+            return Err(MindfallError::Authorization(format!(
+                "repository {} is not authorized to retire memory {}",
+                existing.repo_id, r.target_id
+            )));
+        }
+
+        self.store.retire_memory(r.target_id, self.ctx.now_ns)?;
+
+        Ok(ProtocolOutcome::Retire {
+            retired_id: r.target_id,
+            reason: r.reason.clone(),
         })
     }
 }
