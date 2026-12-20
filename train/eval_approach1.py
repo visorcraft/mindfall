@@ -52,8 +52,10 @@ try:
         format_error_result,
         format_mem_result,
         iter_jsonl,
+        mask_control_and_result_spans_preserve_offsets,
         mask_mem_result_spans_preserve_offsets,
         parse_mem_queries,
+        parse_mem_retires,
         parse_mem_supersedes,
         read_f32_matrix,
     )
@@ -73,8 +75,10 @@ except ImportError:
         format_error_result,
         format_mem_result,
         iter_jsonl,
+        mask_control_and_result_spans_preserve_offsets,
         mask_mem_result_spans_preserve_offsets,
         parse_mem_queries,
+        parse_mem_retires,
         parse_mem_supersedes,
         read_f32_matrix,
     )
@@ -417,8 +421,8 @@ _exact_symbol_present = _symbol_present_exact
 
 
 def _extract_citations_with_offsets(text: str) -> List[Tuple[int, str]]:
-    """Extract (char_offset, cited_id) strictly outside complete and truncated <mem_result> spans."""
-    masked = mask_mem_result_spans_preserve_offsets(text)
+    """Extract (char_offset, cited_id) strictly from answer prose outside all result & control spans."""
+    masked = mask_control_and_result_spans_preserve_offsets(text)
     found: List[Tuple[int, str]] = []
     for pat in CITATION_PATTERNS:
         for m in pat.finditer(masked):
@@ -436,6 +440,50 @@ def _extract_citations_with_offsets(text: str) -> List[Tuple[int, str]]:
 
 _PUNCT_TABLE = str.maketrans(string.punctuation, " " * len(string.punctuation))
 _SPECIAL_TOK_RE = re.compile(r"<turn\|>|<eos>|<\|im_end\|>|<\|eot_id\|>")
+
+
+def compute_exact_symbol_metrics(
+    expected_symbols: Set[str], answer_only: str
+) -> Tuple[float, float, float]:
+    """Compute consistent (recall, precision, f1) over a unified symbol universe.
+
+    Both matched expected symbols (via exact boundary matcher, covering PascalCase
+    and constants) and unmatched predicted code tokens (via `SYMBOL_TOKEN_RE`)
+    contribute to `pred_symbols`, eliminating the numerator/denominator universe
+    mismatch where adding a wrong token could raise precision from 0.0 to 1.0.
+    """
+    cleaned = _SPECIAL_TOK_RE.sub(" ", str(answer_only))
+    for pat in CITATION_PATTERNS:
+        cleaned = pat.sub(" ", cleaned)
+
+    matched_expected: Set[str] = set()
+    matched_spans: List[Tuple[int, int]] = []
+    for sym in expected_symbols:
+        pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(sym)}(?![A-Za-z0-9_])")
+        found_any = False
+        for m in pat.finditer(cleaned):
+            matched_spans.append((m.start(), m.end()))
+            found_any = True
+        if found_any:
+            matched_expected.add(sym)
+
+    unmatched_pred: Set[str] = set()
+    for m in SYMBOL_TOKEN_RE.finditer(cleaned):
+        ptok = m.group(0)
+        if ptok in matched_expected:
+            continue
+        ps, pe = m.start(), m.end()
+        if any(not (pe <= ms or ps >= me) for ms, me in matched_spans):
+            if ptok in expected_symbols:
+                unmatched_pred.add(ptok)
+            continue
+        unmatched_pred.add(ptok)
+
+    pred_symbols = matched_expected | unmatched_pred
+    recall = len(matched_expected) / len(expected_symbols)
+    precision = (len(matched_expected) / len(pred_symbols)) if pred_symbols else 0.0
+    f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0.0 else 0.0
+    return recall, precision, f1
 
 
 def compute_answer_token_f1(pred_answer: str, expected_answer: str) -> Optional[float]:
@@ -546,12 +594,15 @@ def score_single_prediction(
                     pass
         temporal_correct = matched
 
-    # 4. <mem_supersede> precision / recall
+    # 4. <mem_supersede> precision / recall + <mem_retire> visibility
     pred_sup_ids = {s.target_id for s in supersedes if s.valid and s.target_id}
     gold_sup_ids = _extract_expected_supersede_ids(gold)
     sup_tp = len(pred_sup_ids & gold_sup_ids)
     sup_fp = len(pred_sup_ids - gold_sup_ids)
     sup_fn = len(gold_sup_ids - pred_sup_ids)
+    retires = parse_mem_retires(model_only)
+    retire_total = len(retires)
+    retire_valid = sum(1 for r in retires if r.valid)
 
     # 5. Chronological event-based citation grounding
     gold_ids = {str(x) for x in (gold.get("gold_ids") or [])}
@@ -585,19 +636,9 @@ def score_single_prediction(
     symbol_precision: Optional[float] = None
     symbol_f1: Optional[float] = None
     if expected_symbols:
-        hits = sum(1 for sym in expected_symbols if _exact_symbol_present(sym, answer_only))
-        symbol_fidelity = hits / len(expected_symbols)
-        pred_symbols = extract_expected_symbols(answer_only)
-        if pred_symbols:
-            symbol_precision = min(1.0, hits / len(pred_symbols))
-        else:
-            symbol_precision = 0.0
-        if symbol_precision + symbol_fidelity > 0.0:
-            symbol_f1 = (2.0 * symbol_precision * symbol_fidelity) / (
-                symbol_precision + symbol_fidelity
-            )
-        else:
-            symbol_f1 = 0.0
+        symbol_fidelity, symbol_precision, symbol_f1 = compute_exact_symbol_metrics(
+            expected_symbols, answer_only
+        )
 
     return {
         "id": gold.get("id", gold.get("query_id")),
@@ -613,6 +654,8 @@ def score_single_prediction(
         "sup_tp": sup_tp,
         "sup_fp": sup_fp,
         "sup_fn": sup_fn,
+        "retire_total": retire_total,
+        "retire_valid": retire_valid,
         "citations_total": len(cited_ids),
         "citations_grounded": len(grounded_cites),
         "citations_hallucinated": len(hallucinated_cites),
@@ -689,10 +732,13 @@ def aggregate_metrics(per_example: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     )
 
     return {
+        "scorer_version": "v2_consistent_symbols_and_answer_cites",
         "examples": len(per_example),
         "mem_query_total": total_q,
         "queries_present_examples": queries_present_n,
         "two_hop_examples": two_hop_n,
+        "mem_retire_total": sum(r.get("retire_total", 0) for r in per_example),
+        "mem_retire_valid": sum(r.get("retire_valid", 0) for r in per_example),
         "mem_query_syntax_validity_micro": round(valid_q / total_q, 6) if total_q else None,
         "mem_query_syntax_validity_example": bootstrap_ci(
             [1.0 if r["query_syntax_valid"] else 0.0 for r in per_example]
@@ -1271,6 +1317,12 @@ def main() -> None:
         default=None,
         help="Optional JSON dict mapping registered lowercase repo alias names -> integer repo_id",
     )
+    p.add_argument(
+        "--allow-incomplete-predictions",
+        action="store_true",
+        default=False,
+        help="Offline mode only: allow duplicate or missing prediction IDs instead of failing closed",
+    )
     p.add_argument("--bf16", action="store_true", default=True)
     p.add_argument("--out-dir", type=str, required=True)
     args = p.parse_args()
@@ -1286,10 +1338,27 @@ def main() -> None:
         if not args.predictions:
             raise ValueError("--predictions is required in --mode offline")
         preds_by_id: Dict[str, Dict[str, Any]] = {}
+        dup_ids: List[str] = []
         pred_list = list(iter_jsonl(Path(args.predictions)))
         for idx, rec in enumerate(pred_list):
             key = str(rec.get("id", rec.get("query_id", idx)))
+            if key in preds_by_id:
+                dup_ids.append(key)
             preds_by_id[key] = rec
+        if dup_ids and not args.allow_incomplete_predictions:
+            raise ValueError(
+                f"Duplicate prediction IDs in offline eval ({len(dup_ids)}): {dup_ids[:10]}"
+            )
+
+        missing_ids: List[str] = []
+        for idx, gold in enumerate(gold_records):
+            key = str(gold.get("id", gold.get("query_id", idx)))
+            if key not in preds_by_id:
+                missing_ids.append(key)
+        if missing_ids and not args.allow_incomplete_predictions:
+            raise ValueError(
+                f"Missing prediction IDs in offline eval ({len(missing_ids)}/{len(gold_records)}): {missing_ids[:10]}"
+            )
 
         for idx, gold in enumerate(gold_records):
             key = str(gold.get("id", gold.get("query_id", idx)))

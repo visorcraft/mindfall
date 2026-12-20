@@ -52,6 +52,7 @@ try:
         extract_result_memory_ids,
         iter_jsonl,
         parse_mem_queries,
+        parse_mem_supersedes,
         parse_xml_attrs,
     )
 except ImportError:
@@ -69,6 +70,7 @@ except ImportError:
         extract_result_memory_ids,
         iter_jsonl,
         parse_mem_queries,
+        parse_mem_supersedes,
         parse_xml_attrs,
     )
 
@@ -1052,11 +1054,14 @@ def build_v4_approach1_datasets(
         n_irrelevant_abstain = 150 if n_irrelevant_abstain == 400 else n_irrelevant_abstain
     rng = random.Random(seed)
 
-    # Fail-closed split validation: reject any explicitly marked non-train records
-    FORBIDDEN_SPLITS = {"dev", "val", "valid", "validation", "test", "locked", "eval"}
+    # Fail-closed split validation: reject any explicitly marked non-train or composite non-train split
+    _FORBIDDEN_SPLIT_RE = re.compile(
+        r"(?:^|[_\-/.\s])(?:dev|val|valid|validation|test|locked|eval)(?:$|[_\-/.\s])",
+        re.IGNORECASE,
+    )
     for idx_chk, rec in enumerate(sft_v1_rows):
-        sp = str(rec.get("split") or "").strip().lower()
-        if sp in FORBIDDEN_SPLITS:
+        sp = str(rec.get("split") or "").strip()
+        if sp and _FORBIDDEN_SPLIT_RE.search(sp):
             raise ValueError(
                 f"LEAKAGE GUARD: refusing non-train split={sp!r} at row {idx_chk} (id={rec.get('id')})"
             )
@@ -1162,7 +1167,9 @@ def build_v4_approach1_datasets(
             q_list = parse_mem_queries(before)
             exp_mode = q_list[0].mode if q_list and q_list[0].valid else "hybrid"
             exp_as_of = int(q_list[0].as_of) if q_list and q_list[0].as_of and q_list[0].as_of.isdigit() else None
-            has_sup = "<mem_supersede" in after
+            parsed_sups = [s for s in parse_mem_supersedes(after) if s.valid and s.target_id]
+            exp_sup_ids = sorted({s.target_id for s in parsed_sups if s.target_id})
+            exp_sup_body = parsed_sups[0].body if parsed_sups and parsed_sups[0].body else None
             has_write = "<mem_write" in after
             rpo_prompt_candidates.append(
                 {
@@ -1176,7 +1183,8 @@ def build_v4_approach1_datasets(
                     "expected_symbols": copied_syms,
                     "abstain": False,
                     "allow_write": has_write,
-                    "expected_supersede_ids": [gold_id] if has_sup else [],
+                    "expected_supersede_ids": exp_sup_ids,
+                    "expected_supersede_body": exp_sup_body,
                     "default_repo": train_bank_by_id[gold_id]["repo_id"] if gold_id in train_bank_by_id else None,
                 }
             )

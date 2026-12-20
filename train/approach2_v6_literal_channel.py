@@ -452,9 +452,11 @@ class CrossAttnSpanReader(nn.Module):
         align_feats: torch.Tensor,
         mean_q_max_cos: torch.Tensor,
         q_tok_coverage: torch.Tensor,
+        span_mask: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         B, L, _ = doc_states.shape
         device = doc_states.device
+        sm = doc_mask if span_mask is None else (doc_mask & span_mask)
         d_in = torch.cat([doc_states.float(), align_feats.float()], dim=-1)
         d_h = self.doc_proj(d_in) * doc_mask.unsqueeze(-1).float()
         q_h = self.q_proj(q_states.float()) * q_mask.unsqueeze(-1).float()
@@ -483,13 +485,13 @@ class CrossAttnSpanReader(nn.Module):
                     + e_b[:, delta : delta + valid_len]
                     + self.len_bias[delta]
                 )
-                pair_valid = doc_mask[:, :valid_len] & doc_mask[:, delta : delta + valid_len]
+                pair_valid = sm[:, :valid_len] & sm[:, delta : delta + valid_len]
                 span_logits[:, :valid_len, delta] = pair_score.masked_fill(~pair_valid, -1e4)
 
         flat_spans = span_logits.reshape(B, L * self.max_span_len)
         if L > 0:
             raw_max = flat_spans.max(dim=-1).values
-            has_doc = doc_mask.any(dim=-1)
+            has_doc = sm.any(dim=-1)
             max_span = torch.where(has_doc, raw_max, torch.zeros_like(raw_max))
         else:
             max_span = torch.zeros((B,), dtype=d_h.dtype, device=device)
@@ -566,6 +568,8 @@ def decode_v6_variant_a_pointer_cursor(
 
     L = int(src_token_ids.shape[0])
     flat = reader_out["flat_spans"][0, : L * max_span_len]
+    if flat.numel() == 0 or float(flat.max().item()) <= -5e3:
+        return ABSTAIN_ANSWER
     best_flat = int(flat.argmax().item())
     s_idx, e_idx = decode_span_index(best_flat, max_span_len)
     if s_idx >= L or e_idx >= L:
@@ -607,6 +611,8 @@ def decode_v6_variant_b_atomic_span(
 
     L = int(src_token_ids.shape[0])
     flat = reader_out["flat_spans"][0, : L * max_span_len]
+    if flat.numel() == 0 or float(flat.max().item()) <= -5e3:
+        return ABSTAIN_ANSWER
     best_flat = int(flat.argmax().item())
     s_idx, e_idx = decode_span_index(best_flat, max_span_len)
     if s_idx >= L or e_idx >= L:
@@ -626,6 +632,7 @@ def check_v6_pass_gates(
     required_conds = (
         "current_a",
         "override_b",
+        "historical_a",
         "stress_randomized_wording",
         "stress_prepend_distractor",
         "stress_append_distractor",
@@ -649,6 +656,7 @@ def check_v6_pass_gates(
     gates = {
         "all_required_conditions_present": all_present,
         "strict_oracle_b_ge_0.90": "override_b" in conds and conds["override_b"] >= 0.90,
+        "historical_a_ge_0.90": "historical_a" in conds and conds["historical_a"] >= 0.90,
         "randomized_format_ge_0.75": (
             "stress_randomized_wording" in conds and conds["stress_randomized_wording"] >= 0.75
         ),
@@ -1356,6 +1364,7 @@ def _collate_reader_batch(
         "align_feats": align,
         "mean_q_max_cos": mean_q_cos,
         "q_tok_coverage": q_cov,
+        "span_mask": d_amask,
     }
     return inputs, targets, is_null
 
@@ -1577,6 +1586,39 @@ def _calibrate_threshold_on_dev(
     return best_thr, sweep_results
 
 
+SPLIT_SEED_OFFSETS: Dict[str, int] = {
+    "train": 0,
+    "dev": 101,
+    "eval": 202,
+    "ood": 303,
+}
+
+
+def select_safe_augmentation_distractor(
+    train_active_neg_pool: Sequence[int],
+    bank: Dict[int, Dict[str, Any]],
+    exclude_scenario_ids: Set[str],
+    forbidden_values: Set[str],
+    rng: random.Random,
+) -> Optional[str]:
+    """Select an augmentation distractor excluding target scenarios and forbidden values."""
+    cands = [
+        d
+        for d in train_active_neg_pool
+        if str(bank[d].get("scenario_id") or "") not in exclude_scenario_ids
+        and str(bank[d].get("value")) not in forbidden_values
+    ]
+    if not cands:
+        return None
+    return str(bank[rng.choice(cands)]["content"])
+
+
+def _write_report_atomic(path: Path, report: Dict[str, Any]) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
 def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
     t0 = time.time()
     out_dir = Path(args.output_dir)
@@ -1641,6 +1683,9 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
             "status": "ok",
             "synthetic_smoke": True,
             "memory_off_max_diff": mem_off_max_diff,
+            "pointer_mix_identity_max_diff": mem_off_max_diff,
+            "identity_verification_scope": "pointer_mix_primitive_only",
+            "atomic_span_runtime_identity_verified": False,
             "first_loss": round(first_loss or 0.0, 5),
             "final_loss": round(last_loss, 5),
         }
@@ -1797,7 +1842,7 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
         if not split_rows:
             continue
         forged_map = _assign_forged_variants_by_family(
-            split_rows, bank, ob_map, seed=args.seed + hash(split_label) % 1000
+            split_rows, bank, ob_map, seed=args.seed + SPLIT_SEED_OFFSETS[split_label]
         )
         for r in split_rows:
             cond = str(r.get("condition") or "")
@@ -1836,13 +1881,27 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
                     _reg_doc_view(f"doc_forged_t2:{did_b}", f_txt, 2, "active", (f_s, f_e))
                     _reg_doc_view(f"doc_forged_pos_t2:{did_b}", f_txt, 2, "active", (f_s, f_e))
 
-    def _maybe_aug_train_doc(rec: Dict[str, Any], tag: str) -> Tuple[str, int, int, str]:
+    def _maybe_aug_train_doc(
+        rec: Dict[str, Any],
+        tag: str,
+        *,
+        exclude_scenario_ids: Optional[Set[str]] = None,
+        forbidden_values: Optional[Set[str]] = None,
+    ) -> Tuple[str, int, int, str]:
         mode = _sample_aug_mode(aug_rng)
+        dist_txt = ""
         if mode in ("prepend_distractor", "append_distractor", "reword_with_distractor"):
-            other_cands = [d for d in train_active_neg_pool if bank[d].get("scenario_id") != rec.get("scenario_id")]
-            dist_txt = bank[aug_rng.choice(other_cands)]["content"] if other_cands else rec["content"]
-        else:
-            dist_txt = ""
+            excl_sc: Set[str] = {str(rec.get("scenario_id") or "")}
+            if exclude_scenario_ids:
+                excl_sc.update(str(s) for s in exclude_scenario_ids if s is not None)
+            forb_v: Set[str] = {str(v) for v in forbidden_values} if forbidden_values else set()
+            picked = select_safe_augmentation_distractor(
+                train_active_neg_pool, bank, excl_sc, forb_v, aug_rng
+            )
+            if picked is None:
+                mode = "clean"
+            else:
+                dist_txt = picked
         fields = _extract_doc_fields(rec)
         aug_txt, ns, ne = augment_train_doc_text(
             rec["content"],
@@ -1941,7 +2000,12 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
                 if ni == 0:
                     dk_neg = f"doc:{dist_did}"
                 else:
-                    ad_txt, nsd, ned, _ = _maybe_aug_train_doc(d_rec, f"unrel_{r['id']}_{ni}")
+                    ad_txt, nsd, ned, _ = _maybe_aug_train_doc(
+                        d_rec,
+                        f"unrel_{r['id']}_{ni}",
+                        exclude_scenario_ids={sc_id, str(d_rec.get("scenario_id") or "")},
+                        forbidden_values=forbidden,
+                    )
                     dk_neg = f"aug_unrel:{r['id']}:{ni}"
                     _reg_doc_view(dk_neg, ad_txt, int(d_rec.get("tenant_id", 1)), "active", (nsd, ned))
                 train_buckets["neg_unrelated"].append({"q": q_str, "q_key": _q_cache_key(q_str, 1), "doc_key": dk_neg, "is_null": True})
@@ -2208,6 +2272,7 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
         alpha=torch.tensor([0.5, 0.5], device=device),
         softcap=0.0,
     )
+    t_cache_end = time.time()
 
     reader = CrossAttnSpanReader(
         d_model=d_model,
@@ -2273,6 +2338,7 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
         "tenant2_share_of_nonforged_pos": round(obs_t2 / max(1, obs_t1 + obs_t2), 4),
     }
 
+    t_train_end = time.time()
     abstain_thr, dev_sweep = _calibrate_threshold_on_dev(
         reader,
         dev_rows,
@@ -2287,6 +2353,7 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
         device,
         args.seed,
     )
+    t_cal_end = time.time()
     print(f"[trial2_v61] DEV-calibrated abstain_threshold={abstain_thr:.2f}", flush=True)
 
     eval_neg_map = build_deterministic_distractor_map(
@@ -2499,6 +2566,7 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
             "variant": variant_name,
             "eval_scope": "oracle_document_extraction",
             "boundary_enforcement_mode": "db_empty_eligible_set_decoder_guard",
+            "historical_a_metadata_mode": "active_wrapped_oracle_doc_not_superseded_status",
             "abstain_threshold": abstain_thr,
             "by_condition_raw": by_cond_raw,
             "by_condition": {c: round(v, 4) for c, v in by_cond_raw.items()},
@@ -2513,6 +2581,9 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
             "positive_stale_leakage_total": positive_stale_leakage_total,
             "forbidden_leakage_total": boundary_leakage_total + unrelated_abstention_leakage_total + positive_stale_leakage_total,
             "memory_off_max_diff": mem_off_max_diff,
+            "pointer_mix_identity_max_diff": mem_off_max_diff,
+            "identity_verification_scope": "pointer_mix_primitive_only",
+            "atomic_span_runtime_identity_verified": False,
             "defense_in_depth_forbidden_record": {
                 "mode": "anti_shortcut_8probe_metadata_envelope_simulated_db_bypass",
                 "retire_b_same_q_total": int(did_tot["retire_b_same_q"]),
@@ -2551,11 +2622,17 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
         res_metrics["gate_verdict"] = check_v6_pass_gates(res_metrics, require_defense_in_depth=True)
         return res_metrics
 
+    report_path = out_dir / "trial2_v6_literal_channel_report.json"
     torch.save(reader.state_dict(), out_dir / "span_reader_v61.pt")
     report: Dict[str, Any] = {
-        "status": "ok",
+        "status": "trained_eval_in_progress",
         "version": "v6.1",
-        "elapsed_s": round(time.time() - t0, 1),
+        "cache_elapsed_s": round(t_cache_end - t0, 1),
+        "train_elapsed_s": round(t_train_end - t_cache_end, 1),
+        "calibration_elapsed_s": round(t_cal_end - t_train_end, 1),
+        "eval_elapsed_s": 0.0,
+        "total_elapsed_s": round(t_cal_end - t0, 1),
+        "elapsed_s": round(t_cal_end - t0, 1),
         "steps": args.steps,
         "batch_size": args.batch_size,
         "max_span_len": args.max_span_len,
@@ -2568,14 +2645,26 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
         "final_loss": round(last_loss, 5),
         "abstain_threshold": abstain_thr,
         "dev_calibration_sweep": dev_sweep,
-        "variant_b_atomic_span": _eval_variant(
-            "variant_b_atomic_span", eval_rows, eval_neg_map, eval_ob_by_sc, eval_q_cur_by_sc
-        ),
+        "pointer_mix_identity_max_diff": mem_off_max_diff,
+        "identity_verification_scope": "pointer_mix_primitive_only",
+        "atomic_span_runtime_identity_verified": False,
     }
-    if not args.skip_variant_a:
-        report["variant_a_pointer_cursor"] = _eval_variant(
-            "variant_a_pointer_cursor", eval_rows, eval_neg_map, eval_ob_by_sc, eval_q_cur_by_sc
-        )
+    _write_report_atomic(report_path, report)
+
+    def _refresh_elapsed() -> None:
+        now = time.time()
+        report["eval_elapsed_s"] = round(now - t_cal_end, 1)
+        report["total_elapsed_s"] = round(now - t0, 1)
+        report["elapsed_s"] = report["total_elapsed_s"]
+
+    # Run Variant B on BOTH splits FIRST and persist incrementally after every split/variant.
+    report["variant_b_atomic_span"] = _eval_variant(
+        "variant_b_atomic_span", eval_rows, eval_neg_map, eval_ob_by_sc, eval_q_cur_by_sc
+    )
+    _refresh_elapsed()
+    _write_report_atomic(report_path, report)
+
+    ood_neg_map: Optional[Dict[str, int]] = None
     if ood_rows:
         ood_neg_map = build_deterministic_distractor_map(
             [r for r in ood_rows if str(r.get("condition") or "") == "neg_unrelated_doc"],
@@ -2588,16 +2677,30 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
                 "variant_b_atomic_span", ood_rows, ood_neg_map, ood_ob_by_sc, ood_q_cur_by_sc
             ),
         }
-        if not args.skip_variant_a:
-            ood_report["variant_a_pointer_cursor"] = _eval_variant(
-                "variant_a_pointer_cursor", ood_rows, ood_neg_map, ood_ob_by_sc, ood_q_cur_by_sc
-            )
         report["ood_format"] = ood_report
         report["both_splits_variant_b_passed"] = bool(
             report["variant_b_atomic_span"]["gate_verdict"]["all_passed"]
             and ood_report["variant_b_atomic_span"]["gate_verdict"]["all_passed"]
         )
-    (out_dir / "trial2_v6_literal_channel_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        _refresh_elapsed()
+        _write_report_atomic(report_path, report)
+
+    if not args.skip_variant_a:
+        report["variant_a_pointer_cursor"] = _eval_variant(
+            "variant_a_pointer_cursor", eval_rows, eval_neg_map, eval_ob_by_sc, eval_q_cur_by_sc
+        )
+        _refresh_elapsed()
+        _write_report_atomic(report_path, report)
+        if ood_rows and ood_neg_map is not None:
+            report["ood_format"]["variant_a_pointer_cursor"] = _eval_variant(
+                "variant_a_pointer_cursor", ood_rows, ood_neg_map, ood_ob_by_sc, ood_q_cur_by_sc
+            )
+            _refresh_elapsed()
+            _write_report_atomic(report_path, report)
+
+    report["status"] = "ok"
+    _refresh_elapsed()
+    _write_report_atomic(report_path, report)
     print(json.dumps(report, indent=2), flush=True)
     return report
 

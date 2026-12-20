@@ -15,6 +15,7 @@ safetensors files built from `p2_approach1_sft_v1/train.jsonl.gz` ONLY.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import random
@@ -62,6 +63,7 @@ try:
         iter_jsonl,
         mask_mem_result_spans_preserve_offsets,
         parse_mem_queries,
+        parse_mem_retires,
         parse_mem_supersedes,
         parse_mem_writes,
         read_f32_matrix,
@@ -110,6 +112,7 @@ except ImportError:
         iter_jsonl,
         mask_mem_result_spans_preserve_offsets,
         parse_mem_queries,
+        parse_mem_retires,
         parse_mem_supersedes,
         parse_mem_writes,
         read_f32_matrix,
@@ -223,6 +226,8 @@ def score_online_rollout(
                 details["leaked_scope"] = True
             if any(q.valid and q.mode == exp_mode for q in queries):
                 reward += 0.5
+            else:
+                details["wrong_mode"] = True
             if exp_as_of is not None:
                 matched_as_of = any(
                     q.valid and q.mode == "as_of" and q.as_of and q.as_of.strip() == str(exp_as_of)
@@ -295,12 +300,17 @@ def score_online_rollout(
             reward -= 1.5
             details["false_abstention"] = True
 
-    # 5. Action discipline (<mem_write> and <mem_supersede>)
+    # 5. Action discipline (<mem_write>, <mem_supersede>, and <mem_retire>)
     writes = parse_mem_writes(model_only)
     supersedes = parse_mem_supersedes(model_only)
+    retires = parse_mem_retires(model_only)
+    allow_retire = bool(prompt_rec.get("allow_retire", False))
     if writes and not allow_write:
         reward -= 2.5
         details["unsolicited_write"] = True
+    if retires and not allow_retire:
+        reward -= 2.5
+        details["unsolicited_retire"] = True
     if supersedes:
         valid_sup_ids = {s.target_id for s in supersedes if s.valid and s.target_id}
         extra_sup_ids = valid_sup_ids - exp_sup_ids
@@ -357,7 +367,10 @@ def build_grounded_reference_tail(
     excerpt = _extract_verbatim_excerpt(content, target_symbol=target_sym, max_chars=500)
     loc = f" (`{sym_path}`)" if sym_path else ""
     if exp_sup_ids and gid in exp_sup_ids:
-        op = f'<mem_supersede id="{gid}">Updated entry superseding [mem:{gid}]</mem_supersede>'
+        sup_body = str(prompt_rec.get("expected_supersede_body") or "").strip()
+        if not sup_body:
+            return None
+        op = f'<mem_supersede id="{gid}">{sup_body}</mem_supersede>'
     else:
         op = "<mem_noop/>"
     return f"From [mem:{gid}]{loc}:\n```\n{excerpt}\n```\n{op}"
@@ -378,19 +391,19 @@ def select_best_pair_from_candidates(
     scored: List[Tuple[float, str, Dict[str, Any]]] = []
     seen: Set[str] = set()
     for cand in candidates:
-        c = cand.strip()
-        if not c or c in seen:
+        dedup_key = cand.strip()
+        if not dedup_key or dedup_key in seen:
             continue
-        seen.add(c)
+        seen.add(dedup_key)
         r, det = score_online_rollout(
             prompt_rec,
-            c,
+            cand,
             retrieved_ids=retrieved_ids,
             retrieved_texts=retrieved_texts,
             injection_events=injection_events,
             strict_numeric_repo=strict_numeric_repo,
         )
-        scored.append((r, c, det))
+        scored.append((r, dedup_key, det))
     if len(scored) < 2:
         return None
     scored.sort(key=lambda x: x[0], reverse=True)
@@ -521,22 +534,40 @@ def validate_rpo_pairs_integrity(
         if p.get("pair_type") == "query_routing":
             c_det = p.get("chosen_details") or {}
             r_det = p.get("rejected_details") or {}
-            c_has_defect = (
-                bool(c_det.get("invalid_query"))
-                or bool(c_det.get("overlong_query"))
-                or bool(c_det.get("leaked_scope"))
-                or (c_det.get("as_of_exact") is False)
-            )
-            r_has_defect = (
-                bool(r_det.get("invalid_query"))
-                or bool(r_det.get("overlong_query"))
-                or bool(r_det.get("leaked_scope"))
-                or (r_det.get("as_of_exact") is False)
-            )
-            if c_has_defect:
+            if _has_query_routing_defect(c_det):
                 raise RuntimeError(f"Inverted Type B RPO pair {pid}: chosen has query defect {c_det}")
-            if not r_has_defect:
+            if not _has_query_routing_defect(r_det):
                 raise RuntimeError(f"Invalid Type B RPO pair {pid}: rejected lacks query defect {r_det}")
+
+
+def _has_query_routing_defect(details: Dict[str, Any]) -> bool:
+    """Shared predicate for Type B query-routing defects (construction & integrity check)."""
+    return bool(
+        details.get("invalid_query")
+        or details.get("overlong_query")
+        or details.get("leaked_scope")
+        or (details.get("as_of_exact") is False)
+        or details.get("missing_query")
+        or details.get("wrong_mode")
+    )
+
+
+def _bank_embedding_fingerprint(
+    bank_records: Sequence[Dict[str, Any]], retriever_dir: str
+) -> Dict[str, Any]:
+    h = hashlib.sha256()
+    for r in bank_records:
+        h.update(str(r.get("id", "")).encode("utf-8"))
+        h.update(b"\x00")
+        h.update(str(r.get("symbol_path", "")).encode("utf-8"))
+        h.update(b"\x00")
+        h.update(str(r.get("content", "")).encode("utf-8"))
+        h.update(b"\n")
+    return {
+        "rows": len(bank_records),
+        "retriever_dir": str(Path(retriever_dir).resolve()),
+        "bank_sha256": h.hexdigest(),
+    }
 
 
 def _build_reference_query_tag(prompt_rec: Dict[str, Any]) -> str:
@@ -570,8 +601,17 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
         bank_records = list(iter_jsonl(Path(args.train_bank)))
         bank_by_id = {str(r.get("id", "")): r for r in bank_records}
         emb_cache = out_dir / "p4_train_bank_emb_768.f32"
+        emb_meta = out_dir / "p4_train_bank_emb_768.f32.meta.json"
         if args.retriever_dir and not args.synthetic_smoke:
-            if emb_cache.exists():
+            expected_fp = _bank_embedding_fingerprint(bank_records, str(args.retriever_dir))
+            cache_ok = False
+            if emb_cache.exists() and emb_meta.exists():
+                try:
+                    cached_fp = json.loads(emb_meta.read_text(encoding="utf-8"))
+                    cache_ok = cached_fp == expected_fp
+                except (OSError, ValueError):
+                    cache_ok = False
+            if cache_ok:
                 bank_emb = read_f32_matrix(emb_cache, dim=768, expected_rows=len(bank_records))
             else:
                 texts = [
@@ -581,6 +621,7 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
                 print(f"[online_rpo] Encoding {len(texts)} train-only bank chunks...", flush=True)
                 bank_emb = encode_texts_p2c(texts, Path(args.retriever_dir))
                 write_f32_matrix(emb_cache, bank_emb)
+                emb_meta.write_text(json.dumps(expected_fp, indent=2), encoding="utf-8")
             embed_query_fn = build_retriever_embedder(args.retriever_dir)
         else:
             bank_emb = None
@@ -776,12 +817,7 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
                 injection_events=inj_events,
                 strict_numeric_repo=bool(args.strict_numeric_repo),
             )
-            has_q_defect = bool(
-                greedy_det.get("invalid_query")
-                or greedy_det.get("overlong_query")
-                or greedy_det.get("leaked_scope")
-                or greedy_det.get("as_of_exact") is False
-            )
+            has_q_defect = _has_query_routing_defect(greedy_det)
             if has_q_defect:
                 ref_q = _build_reference_query_tag(rec)
                 # Execute reference query on live train-only bank

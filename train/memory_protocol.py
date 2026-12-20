@@ -22,6 +22,10 @@ MAX_QUERY_LIMIT = 50
 _I64_MIN = -(1 << 63)
 _I64_MAX = (1 << 63) - 1
 _UNCLOSED_MEM_RESULT_RE = re.compile(r"<mem_result(?=[\s/>]|$)", re.DOTALL)
+_UNCLOSED_MEM_CONTROL_RE = re.compile(
+    r'<mem_(?:query|write|supersede|retire)(?=[\s/>]|$)(?:"[^"]*"|[^>])*>.*$',
+    re.DOTALL,
+)
 
 # Special memory-control tags used by Approach 1
 MEM_QUERY_OPEN_RE = re.compile(
@@ -491,6 +495,21 @@ def mask_mem_result_spans_preserve_offsets(text: str) -> str:
     if cursor < len(text):
         parts.append(text[cursor:])
     return "".join(parts)
+
+
+def mask_control_and_result_spans_preserve_offsets(text: str) -> str:
+    """Replace all `<mem_result>` and memory-control spans with spaces, preserving offsets."""
+    masked = mask_mem_result_spans_preserve_offsets(text)
+    for pat in (
+        MEM_QUERY_FULL_RE,
+        MEM_WRITE_FULL_RE,
+        MEM_SUPERSEDE_FULL_RE,
+        MEM_RETIRE_FULL_RE,
+        MEM_NOOP_RE,
+    ):
+        masked = pat.sub(lambda m: " " * (m.end() - m.start()), masked)
+    masked = _UNCLOSED_MEM_CONTROL_RE.sub(lambda m: " " * (m.end() - m.start()), masked)
+    return masked
 
 
 def mask_labels_for_char_spans(

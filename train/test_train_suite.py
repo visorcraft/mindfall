@@ -2475,6 +2475,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             "by_condition_raw": {
                 "current_a": 0.95,
                 "override_b": 0.95,
+                "historical_a": 0.95,
                 "stress_randomized_wording": 0.85,
                 "stress_prepend_distractor": 0.85,
                 "stress_append_distractor": 0.85,
@@ -2485,7 +2486,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
                 "neg_unrelated_doc": 0.99,
             },
             "by_condition_counts": {k: 100 for k in (
-                "current_a", "override_b", "stress_randomized_wording",
+                "current_a", "override_b", "historical_a", "stress_randomized_wording",
                 "stress_prepend_distractor", "stress_append_distractor",
                 "stress_trailing_ts", "stress_minimal_pair", "retire_b",
                 "unauthorized", "neg_unrelated_doc",
@@ -2594,6 +2595,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             "by_condition_raw": {
                 "current_a": 1.0,
                 "override_b": 0.95,
+                "historical_a": 0.95,
                 "stress_randomized_wording": 0.85,
                 "stress_prepend_distractor": 0.85,
                 "stress_append_distractor": 0.85,
@@ -3153,6 +3155,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             "by_condition_raw": {
                 "current_a": 1.0,
                 "override_b": 1.0,
+                "historical_a": 1.0,
                 "stress_randomized_wording": 0.85,
                 "stress_prepend_distractor": 0.90,
                 "stress_append_distractor": 0.90,
@@ -3231,6 +3234,252 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         }
         fmap = a2v6._assign_forged_variants_by_family(ds["train"], bank_map, ob_tr, seed=42)
         self.assertEqual(len(set(fmap.values())), 4)
+
+    def test_symbol_metrics_consistent_pascal_and_extra_symbol(self) -> None:
+        """P1-I: exact-symbol recall, precision, and F1 share one consistent symbol universe."""
+        import eval_approach1 as ev
+
+        r, p, f1 = ev.compute_exact_symbol_metrics({"Foo"}, "Foo")
+        self.assertEqual((r, p, f1), (1.0, 1.0, 1.0))
+
+        r, p, f1 = ev.compute_exact_symbol_metrics({"Foo"}, "Foo wrong_name")
+        self.assertEqual(r, 1.0)
+        self.assertAlmostEqual(p, 0.5, places=6)
+        self.assertAlmostEqual(f1, 2.0 / 3.0, places=6)
+
+        self.assertEqual(ev.compute_exact_symbol_metrics({"Foo"}, "FooBar"), (0.0, 0.0, 0.0))
+
+        # Nested scoped symbol matches `bar` without double-counting containing `Foo::bar`
+        self.assertEqual(
+            ev.compute_exact_symbol_metrics({"bar"}, "Use Foo::bar here."),
+            (1.0, 1.0, 1.0),
+        )
+        # Citations and chat-template special tokens are stripped before symbol extraction
+        self.assertEqual(
+            ev.compute_exact_symbol_metrics({"Foo"}, "Foo [mem:1234567] <turn|>"),
+            (1.0, 1.0, 1.0),
+        )
+
+    def test_citations_inside_control_tags_not_credited(self) -> None:
+        """P1-G: citations strictly inside control ops never count as answer-prose grounding."""
+        import eval_approach1 as ev
+
+        res_block = '<mem_result op="query" mode="hybrid" count="1">[mem:42 symbol="x" kind="code"]\nval=1\n[/mem:42]</mem_result>'
+        sup_only = (
+            '<mem_query mode="hybrid">check x</mem_query>\n'
+            + res_block
+            + '\n<mem_supersede id="42">Updated [mem:42]</mem_supersede>'
+        )
+        ev_end = sup_only.index(res_block) + len(res_block)
+        gold = {
+            "id": "ctrl_cite_1",
+            "expected_mode": "hybrid",
+            "gold_ids": ["42"],
+            "expected_answer": "val=1",
+            "expected_supersede_ids": ["42"],
+        }
+        sc = ev.score_single_prediction(gold, sup_only, injection_events=[(ev_end, ["42"])])
+        self.assertEqual(sc["citations_total"], 0)
+        self.assertEqual(sc["gold_citation_recall"], 0.0)
+
+        import run_online_rpo as rpo
+
+        _, det = rpo.score_online_rollout(
+            {
+                "query_text": "update x",
+                "expected_mode": "hybrid",
+                "gold_ids": ["42"],
+                "expected_supersede_ids": ["42"],
+            },
+            sup_only,
+            retrieved_ids=["42"],
+            retrieved_texts=["val=1"],
+            injection_events=[(ev_end, ["42"])],
+        )
+        self.assertFalse(det.get("grounded_gold_cite", False))
+
+    def test_rpo_unsolicited_retire_penalized_and_no_placeholder_supersede(self) -> None:
+        """P1-E & P1-H: reject placeholder supersedes and penalize unsolicited <mem_retire>."""
+        import run_online_rpo as rpo
+
+        base_rec = {
+            "query_text": "update x",
+            "expected_mode": "hybrid",
+            "gold_ids": ["42"],
+            "expected_supersede_ids": ["42"],
+        }
+        ret_recs = [{"id": "42", "symbol_path": "a.rs", "content": "old=1"}]
+        # Missing real replacement body -> must NOT emit placeholder text
+        self.assertIsNone(rpo.build_grounded_reference_tail(base_rec, "", ret_recs))
+        # Real replacement body provided -> must emit exact body verbatim
+        tail = rpo.build_grounded_reference_tail(
+            {**base_rec, "expected_supersede_body": "new=2"}, "", ret_recs
+        )
+        self.assertIsNotNone(tail)
+        self.assertIn('<mem_supersede id="42">new=2</mem_supersede>', str(tail))
+
+        p_rec = {"query_text": "check x", "expected_mode": "none", "gold_ids": []}
+        r_clean, _ = rpo.score_online_rollout(p_rec, "All good.<mem_noop/>")
+        r_ret, det_ret = rpo.score_online_rollout(
+            p_rec, 'All good.<mem_retire id="42" reason="obsolete"/>'
+        )
+        self.assertTrue(det_ret.get("unsolicited_retire"))
+        self.assertAlmostEqual(r_clean - r_ret, 2.5, places=4)
+
+    def test_rpo_leading_whitespace_preserves_injection_offsets(self) -> None:
+        """P2-G: leading whitespace in rollout candidate must not shift chronological offsets."""
+        import run_online_rpo as rpo
+
+        res_block = '<mem_result op="query" mode="hybrid" count="1">[mem:7 symbol="s" kind="note"]\nok\n[/mem:7]</mem_result>'
+        good = '\n\n<mem_query mode="hybrid">s</mem_query>\n' + res_block + '\nAnswer [mem:7]\n<mem_noop/>'
+        bad = '\n\n<mem_query mode="hybrid">s</mem_query>\n' + res_block + '\nAnswer [mem:999]\n<mem_noop/>'
+        ev_end = good.index(res_block) + len(res_block)
+        p_rec = {"query_text": "s", "expected_mode": "hybrid", "gold_ids": ["7"]}
+        pair = rpo.select_best_pair_from_candidates(
+            p_rec,
+            [good, bad],
+            retrieved_ids=["7"],
+            retrieved_texts=["ok"],
+            injection_events=[(ev_end, ["7"])],
+        )
+        self.assertIsNotNone(pair)
+        assert pair is not None
+        self.assertTrue(pair["chosen_details"].get("grounded_gold_cite"))
+        self.assertIn("999", pair["rejected_details"].get("hallucinated_cites", []))
+
+    def test_offline_eval_rejects_duplicate_and_missing_ids(self) -> None:
+        """P2-K: --mode offline fails closed on duplicate or missing prediction IDs."""
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            gold = p / "gold.jsonl"
+            dup = p / "dup.jsonl"
+            miss = p / "miss.jsonl"
+            gold.write_text(
+                json.dumps({"id": "1", "expected_mode": "none", "expected_answer": "a"}) + "\n"
+                + json.dumps({"id": "2", "expected_mode": "none", "expected_answer": "b"}) + "\n",
+                encoding="utf-8",
+            )
+            dup.write_text(
+                json.dumps({"id": "1", "prediction": "a"}) + "\n"
+                + json.dumps({"id": "1", "prediction": "a"}) + "\n"
+                + json.dumps({"id": "2", "prediction": "b"}) + "\n",
+                encoding="utf-8",
+            )
+            miss.write_text(
+                json.dumps({"id": "1", "prediction": "a"}) + "\n",
+                encoding="utf-8",
+            )
+            for bad_pred in (dup, miss):
+                res = subprocess.run(
+                    [
+                        sys.executable,
+                        str(Path(__file__).resolve().parent / "eval_approach1.py"),
+                        "--mode", "offline",
+                        "--eval-data", str(gold),
+                        "--predictions", str(bad_pred),
+                        "--out-dir", str(p / "out"),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(res.returncode, 0)
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_v6_safe_aug_distractor_excludes_query_scenario(self) -> None:
+        """P1-A: augmented unrelated negative never picks a distractor from the query scenario."""
+        import random
+        import approach2_v6_literal_channel as a2v6
+
+        bank = {
+            1: {"scenario_id": "sc_query", "value": "GOLD_B", "content": "gold doc"},
+            2: {"scenario_id": "sc_other", "value": "UNREL_X", "content": "other doc"},
+            3: {"scenario_id": "sc_forb", "value": "FORB_V", "content": "forbidden val doc"},
+        }
+        rng = random.Random(0)
+        # Only remaining candidate is from query scenario or forbidden -> must return None!
+        self.assertIsNone(
+            a2v6.select_safe_augmentation_distractor(
+                [1, 2, 3], bank, {"sc_query", "sc_other"}, {"FORB_V"}, rng
+            )
+        )
+        # Adding a safe third scenario succeeds strictly with that doc
+        bank[4] = {"scenario_id": "sc_safe", "value": "SAFE_Z", "content": "safe doc"}
+        self.assertEqual(
+            a2v6.select_safe_augmentation_distractor(
+                [1, 2, 3, 4], bank, {"sc_query", "sc_other"}, {"FORB_V"}, rng
+            ),
+            "safe doc",
+        )
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_v6_span_mask_blocks_header_tokens(self) -> None:
+        """P1-D: span_mask keeps header tokens in attention while masking them out of span logits."""
+        import torch
+        import approach2_v6_literal_channel as a2v6
+
+        torch.manual_seed(0)
+        reader = a2v6.CrossAttnSpanReader(
+            d_model=16, hidden_dim=32, n_heads=2, num_layers=1, max_span_len=4, biaffine_dim=16, dropout=0.0
+        )
+        d_s = torch.randn(1, 8, 16)
+        q_s = torch.randn(1, 4, 16)
+        d_mask = torch.ones(1, 8, dtype=torch.bool)
+        q_mask = torch.ones(1, 4, dtype=torch.bool)
+        # First 3 tokens are `[meta ...]` header tokens
+        span_mask = torch.tensor([[False, False, False, True, True, True, True, True]])
+        align = torch.zeros(1, 8, 6)
+        out = reader(d_s, d_mask, q_s, q_mask, align, torch.zeros(1), torch.zeros(1), span_mask=span_mask)
+        # Every span starting or ending in header positions 0..2 must be masked to -1e4
+        for pos in range(3):
+            self.assertTrue(torch.all(out["span_logits"][0, pos, :] <= -9999.0))
+        # Decoder with all-masked span_mask must abstain cleanly
+        all_false = torch.zeros(1, 8, dtype=torch.bool)
+        out_none = reader(d_s, d_mask, q_s, q_mask, align, torch.zeros(1), torch.zeros(1), span_mask=all_false)
+        out_none["joint_logits"][0, 0] = -10.0  # force non-null probability to test flat_spans guard
+        pred = a2v6.decode_v6_variant_b_atomic_span(
+            out_none,
+            torch.arange(1, 9),
+            lambda ids: " ".join(str(i) for i in ids),
+            max_span_len=4,
+            abstain_threshold=0.5,
+        )
+        self.assertEqual(pred, a2v6.ABSTAIN_ANSWER)
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_v6_check_gates_requires_historical_a(self) -> None:
+        """P2-C: check_v6_pass_gates requires historical_a >= 0.90."""
+        import approach2_v6_literal_channel as a2v6
+        import build_v5_counterfactual_dataset as bv5
+
+        metrics = {
+            "by_condition_raw": {
+                "current_a": 1.0,
+                "override_b": 1.0,
+                "historical_a": 0.5,
+                "stress_randomized_wording": 0.9,
+                "stress_prepend_distractor": 0.9,
+                "stress_append_distractor": 0.9,
+                "stress_trailing_ts": 0.9,
+                "stress_minimal_pair": 0.9,
+                "retire_b": 1.0,
+                "unauthorized": 1.0,
+                "neg_unrelated_doc": 1.0,
+            },
+            "override_b_by_family_raw": {f: 1.0 for f in bv5.FAMILIES},
+            "paired_ab_swap_accuracy_raw": 1.0,
+            "boundary_leakage_total": 0,
+            "unrelated_abstention_leakage_total": 0,
+            "positive_stale_leakage_total": 0,
+            "memory_off_max_diff": 0.0,
+        }
+        verdict = a2v6.check_v6_pass_gates(metrics, require_defense_in_depth=False)
+        self.assertFalse(verdict["all_passed"])
+        self.assertFalse(verdict["gates"]["historical_a_ge_0.90"])
+        metrics["by_condition_raw"]["historical_a"] = 0.95
+        self.assertTrue(a2v6.check_v6_pass_gates(metrics, require_defense_in_depth=False)["all_passed"])
 
 
 if __name__ == "__main__":
