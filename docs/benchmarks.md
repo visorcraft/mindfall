@@ -211,5 +211,47 @@ Trained on Blackwell G4 (`1,000` steps, `phase1=200`, `bf16`, `59,186,432` train
 | **Approach 2 v4 — `disabled`** (frozen base) | `0.0000` | `0.1045` `[0.0783, 0.1330]` | `0.0569` `[0.0298, 0.0894]` | `4,372 / 6,816` |
 
 **Codex Audit Verdict (`PASS WITH NOTES` as a research milestone; `FAIL` as a replacement for Approach 1):**
-- Achieved the first-ever monotonic Suite 2 point-estimate F1 ordering (`disabled 0.1045 < shuffled 0.1324 < learned 0.1423 < oracle 0.1486`), lifted `historical_a` compliance `3.6×` (`0.07 -> 0.25`) with `0.0000` forbidden leakage across all `200` retired/unauthorized cases, and raised union recall to `0.1167` (noting 3-tap `<= 12` union IDs vs v3's 2-tap `<= 8` union `0.0854`).
-- However, `override_b` and `oracle` compliance stayed `0.0000` and exact-symbol fidelity (`0.0295` learned / `0.0472` oracle) remained far below Approach 1 v3 (`0.3723`) — confirming **Approach 1** as the production exact-recall workhorse and keeping Approach 2 strictly on the gated research track.
+- Achieved the first-ever monotonic Suite 2 point-estimate F1 ordering (`disabled 0.1045 < shuffled 0.1324 < learned 0.1423 < oracle 0.1486`) and raised union recall to `0.1167` (noting 3-tap `<= 12` union IDs vs v3's 2-tap `<= 8` union `0.0854`).
+- **Forensic Suite 1 Breakdown (verified against `counterfactual_7cond_preds.jsonl`):** All `25/100` passing `historical_a` outputs were the 3 pretrained factual default ports (`5672` ×9 RabbitMQ, `8086` ×8 InfluxDB, `1883` ×8 MQTT) with **`0/75`** synthetic literals recovered; furthermore, `retire_b` and `unauthorized` shared identical prompts/masks in the v3/v4 counterfactual builder (fixed in v5).
+- `override_b` and `oracle` compliance stayed `0.0000` and exact-symbol fidelity (`0.0295` learned / `0.0472` oracle vs. `0.0569` disabled) remained far below Approach 1 v3 (`0.3723`) — confirming **Approach 1** as the production exact-recall workhorse and motivating the **Approach 2 v5** zero-prompt-token dual-channel literal + memory-swap micro-trial plan in [roadmap.md](roadmap.md).
+
+---
+
+## 5. Sprint 1 Runtime Latency Benchmarks (x86_64 63.5K Replay & ARM64 Edge)
+
+### 5.1 x86_64 63.5K Locked-Corpus Protocol Replay & Fresh-Read Micro-Bench (`mongreldb-core 0.70.3`)
+Measured with `mindfall_bench_retrieval --replay-protocol --bench-get-memories` over the full `63,508`-chunk locked corpus (`120` queries):
+
+| Replay Mode | `Hit@10` | `nDCG@10` | `MRR@10` | `Stale@10` | Stage-2 Calls | Mean Embed / Search / Fetch / Rerank / Format (ms) | Total p50 / p95 ms |
+|---|---:|---:|---:|---:|---:|---|---:|
+| **`protocol_replay_default_opt_in_off`** | `0.5500` | `0.3624` | `0.3573` | **`0.0000`** | `0` | `193.84` / `172.33` / **`0.000`** / `0.00` / **`0.030`** | **`271.77 / 732.40`** |
+| **`protocol_replay_with_cross_encoder`** (`ms-marco-MiniLM-L-6-v2`) | `0.5500` | **`0.3724`** | **`0.3734`** | **`0.0000`** | `120` | `176.81` / `178.31` / **`0.000`** / `7,783.00` / **`0.023`** | `8,463.21 / 11,259.33` |
+
+- `search_with_records` eliminated 100% of secondary row fetches (`mean_row_fetch_ms = 0.000 ms`) while preserving `stale_at_10 = 0.0000`.
+- **Fresh-Read Micro-Bench (`get_memories` vs. `get_memories_by_row_ids`, `10/10 parity_ok`, `0` missing IDs):** `get_memories_by_row_ids` outperformed `get_memories` at every batch size tested (`k = 1, 4, 10, 16, 30`, contiguous and scattered):
+  - Scattered `k=1`: `103.95 ms -> 62.80 ms` warm p50 (**`1.65×`** faster)
+  - Scattered `k=30`: `2,239.36 ms -> 1,809.17 ms` warm p50 (**`1.24×`** faster)
+  - Contiguous `k=1`: `81.00 ms -> 64.61 ms` warm p50 (**`1.25×`** faster)
+  - Contiguous `k=30`: `1,664.77 ms -> 1,621.96 ms` warm p50 (**`1.03×`** faster)
+
+### 5.2 ARM64 `agent-orange` Stage-2 Reranker Latency (`+fp16` CPU build, ~85-token passages)
+
+| Reranker | `k=10` p50 | `k=16` p50 | `k=30` p50 | Load |
+|---|---:|---:|---:|---:|
+| **`ms-marco-MiniLM-L-6-v2` (Candle CPU F32)** | `2,486.95 ms` | `4,018.96 ms` | `7,426.70 ms` | `66.09 ms` |
+| **`LexicalSymbolReranker` (pure Rust)** | **`0.504 ms`** | **`0.793 ms`** | **`1.705 ms`** | `0 ms` |
+
+- Confirms linear ~248 ms/candidate scaling on ARM64 CPU (~4,350× slower than `LexicalSymbolReranker` at `k=30`), validating the opt-in `--reranker-dir` default with `k=10` as the practical edge interactive ceiling without quantization/NPU offload.
+
+### 5.3 ARM64 `agent-orange` NPU `--compact-tokens 120` Prefill + Decode A/B
+Measured against live `tripi-server 1.7.3` (`mindfall-v3-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf`, `TNPU0004` + `DFlash k=3` + `mmproj`, `Pss=4.96 GiB`, `Rss=4.96 GiB`, `Swap=0 kB`, `kv_mib=55.50`) with uncached fresh `conversation_id`, identical prompt, and `max_tokens=64`:
+
+| Mode | XML Bytes / Words | Prompt Tokens | Completion Tokens | Mean Latency (Runs) | vs. Matching Full |
+|---|---:|---:|---:|---:|---:|
+| **`--compact-tokens 120`** | `3,759 B` / `520 w` | **`1,856`** | `61` | **`16.03 s`** (`16.02 / 16.03`) | **`-25.3%` (`-5.43 s`)** |
+| **`Full`** | `6,223 B` / `861 w` | `2,784` | `64` | `21.46 s` (`21.57 / 21.35`) | baseline |
+| **`--compact-tokens 120 --parent-window`** | `7,759 B` / `1,033 w` | **`3,517`** | `62` | **`27.10 s`** (`27.01 / 27.18`) | **`-38.0%` (`-16.60 s`)** |
+| **`Full --parent-window`** | `14,372 B` / `2,050 w` | `6,220` | `64` | `43.70 s` (`44.60 / 42.80`) | baseline |
+
+- On the cold live `--serve` probe (`Use repo="1" to look up symbol_loss_weight in memory.`), Approach 1 v3 emitted `<mem_read ... prefix="user/123/">` (`0` memory ops, `512` tokens in `~39.3 s`), providing a direct on-device reproduction of the memorized-`prefix`/tag-drift bug eliminated in Approach 1 v4.
+- Cutting **`16.60 s`** (`-38.0%`) per query by trimming `6,220 -> 3,517` prompt tokens also quantifies the real-world edge payoff of **zero-prompt-token Approach 2 v5**.

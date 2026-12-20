@@ -729,12 +729,23 @@ DEFAULT_MINDFALL_SYSTEM_PROMPT = (
 )
 
 
-def build_hf_generator(model_path: str, max_new_tokens: int, bf16: bool):
+def build_hf_generator(
+    model_path: str,
+    max_new_tokens: int,
+    bf16: bool,
+    adapter_path: Optional[str] = None,
+):
     import torch
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=True)
+    tok_src = model_path
+    if adapter_path and (
+        (Path(adapter_path) / "tokenizer_config.json").exists()
+        or (Path(adapter_path) / "tokenizer.json").exists()
+    ):
+        tok_src = adapter_path
+    tokenizer = AutoTokenizer.from_pretrained(tok_src, use_fast=True)
     cfg = AutoConfig.from_pretrained(model_path)
     arch_list = getattr(cfg, "architectures", None) or []
     dtype = torch.bfloat16 if (bf16 and device == "cuda") else torch.float32
@@ -743,11 +754,17 @@ def build_hf_generator(model_path: str, max_new_tokens: int, bf16: bool):
 
         model = AutoModelForImageTextToText.from_pretrained(
             model_path, torch_dtype=dtype, attn_implementation="eager"
-        ).to(device)
+        )
     else:
         model = AutoModelForCausalLM.from_pretrained(
             model_path, torch_dtype=dtype
-        ).to(device)
+        )
+    if adapter_path:
+        from peft import PeftModel
+
+        model = PeftModel.from_pretrained(model, adapter_path)
+        model = model.merge_and_unload()
+    model = model.to(device)
     model.eval()
 
     def format_prompt(user_query: str, system_prompt: Optional[str] = None) -> str:
@@ -819,6 +836,12 @@ def main() -> None:
         default=DEFAULT_PRIMARY_MODEL,
         help="HF model ID or local merged dir for closed-loop mode",
     )
+    p.add_argument(
+        "--adapter-path",
+        type=str,
+        default=None,
+        help="Optional PEFT LoRA adapter dir to merge in-RAM on top of --model",
+    )
     p.add_argument("--max-new-tokens", type=int, default=256)
     p.add_argument("--max-hops", type=int, default=3)
     p.add_argument("--top-k", type=int, default=5)
@@ -867,7 +890,12 @@ def main() -> None:
             if args.retriever_dir
             else None
         )
-        gen_fn, format_prompt = build_hf_generator(args.model, args.max_new_tokens, args.bf16)
+        gen_fn, format_prompt = build_hf_generator(
+            args.model,
+            args.max_new_tokens,
+            args.bf16,
+            adapter_path=args.adapter_path,
+        )
 
         traces_path = out_dir / "closed_loop_traces.jsonl"
         with open(traces_path, "w", encoding="utf-8") as tfh:

@@ -14,29 +14,46 @@ This roadmap tracks Mindfall's evidence-driven milestones for recall, grounding,
 
 ---
 
-## Milestone 2 — `v0.3.0` (Next Priority on GPU: Approach 1 v4 SFT + Online Rust-Retrieved RPO)
+## Milestone 2 — `v0.3.0` (In Flight on Blackwell G4: Approach 1 v4 SFT + Online Live-Retriever RPO)
 Driven directly by the Sprint 1.1.4 trace-level attribution (`92.39%` of expected symbols are already visible in `<mem_result>` and `90%–95%` any-gold hit on `swe`/`git`/`longmemeval`/`formal_papers`, while `memoryagentbench`'s `13/23` misses and all `4/4` hallucinated citations traced to memorized `repo`/`prefix` attributes and long-excerpt query truncation):
-1. **Fix Root Causes in Approach 1 v4 SFT:**
-   - **Strip unprompted `repo`/`prefix` memorization:** Never train the model to emit `repo="memoryagentbench_dev"` or `prefix="persona/101/"` unless explicitly supplied in the prompt/context; default to omitting `repo` or using the active repo ID.
-   - **Concise `<mem_query>` distillation:** Cap/distill `<mem_query>` bodies to concise `10–30`-word search queries so long prompts never hit `max_new_tokens=256` before `</mem_query>`.
-   - **Close the `formal_papers` & `git` visible-symbol copy gap (`18.45%` / `40.82%` -> `> 0.50` overall exact-symbol fidelity):** Up-weight exact symbol/theorem/identifier tokens (`--symbol-loss-weight 2.5`) with targeted `formal_papers` and `git` copy-from-`<mem_result>` trajectories.
-   - **Fix Codex v3 blockers & calibrated 2-hop `low_confidence`:** Fix locked temporal `as_of` routing (`0/13` in v3), eliminate unprompted `<mem_write>` / `<mem_supersede>` loops after protocol errors (`19` FP in v3), train calibrated 1-hop refinement with `remaining_memory_ops = 1`, and enforce explicit abstention on empty/invalid retrievals (`0/2` recall in v3).
-   - Keep language-only LoRA, frozen `vision_tower` / `audio_tower` / `multi_modal_projector`, `enable_thinking=False`, and strict `-100` masking on paired, self-closing, and truncated `<mem_result>` spans.
-2. **Strictly Gated Online Live-Retriever RPO:**
-   - Run ONLY after replay is verified: frozen post-SFT reference, `rpo_alpha=0.1`, fresh Rust-owned retrieval rollouts exported to flat JSONL files for offline Python updates (**zero Python on MongrelDB**, never reusing static citation IDs).
-   - Score citations strictly against earlier `<mem_result>` blocks from the same rollout, reward relevant evidence + exact answer symbols, penalize unsupported citations, symbol stuffing, and needless hops.
-   - Promote RPO ONLY if it pushes exact-symbol fidelity past `0.50+` and locks citation grounding above `0.98` without regressing syntax, routing, abstention, or temporal correctness; otherwise ship v4 SFT.
-3. **Edge Verification & Dual-NAS Archival:** Export 2D-squeezed GGUF, verify on Orange Pi 6 Plus (`TNPU0004` + `DFlash k=3` + `mmproj` + `tripi-server` + `--serve`), dual-archive to Blue Ridge & Hua Hin NAS, and cut `v0.3.0`.
+1. **Six Trace-Verified Fixes in Approach 1 v4 SFT (`train/build_v4_approach1_datasets.py`, `14,673` audited rows, `0` defects):**
+   - **Strip unprompted `repo`/`prefix` memorization:** Zero memorized `repo="memoryagentbench_dev"`, `repo="personamem_dev"`, `prefix="mab/..."`, `prefix="persona/..."`, or file-path prefixes unless explicitly present in the user prompt.
+   - **Concise `<mem_query>` distillation (`<= 28` words):** Distill verbose/SWE/narrative queries + `450` long-prompt → concise-query SFT rows so queries always close cleanly well under `max_new_tokens=256`.
+   - **Close the `formal_papers` & `git` visible-symbol copy gap (`18.45%` / `40.82%` -> `> 0.50` target):** Rewrite all lazy `"as shown in the retrieved snippet"` answers into verbatim symbol-rich excerpts + `383` diverse `mode="exact"` lookup rows + `--symbol-loss-weight 2.5`.
+   - **Fix locked temporal `as_of` (`0/13` -> `~1.0`):** Add `450` read-only `as_of` rows with diverse phrasings and non-borrow + borrow-crossing `T - 60_000_000_000` arithmetic ending in `<mem_noop/>`.
+   - **Action discipline, error recovery, abstention & calibrated 2-hop:** Remove 3× `<mem_supersede>` upsampling, convert generic read-only `personamem_dev` writes to `<mem_noop/>`, add `350` error/empty abstention rows, `400` irrelevant-distractor abstention rows, and `250` calibrated 2-hop `low_confidence="true"` refinement rows.
+   - Keep language-only LoRA, frozen `vision_tower` / `audio_tower` / `multi_modal_projector`, `enable_thinking=False`, and strict `-100` masking on paired, self-closing, and truncated `<mem_result>` spans (`26,353` spans / `8.75M` tokens masked).
+2. **Strictly Gated Online Live-Retriever RPO (`train/run_online_rpo.py`):**
+   - Offline flat-bank live rollouts (`9,234` train-only chunks encoded with `Mindfall-P2c-768d`, **zero Python on MongrelDB**, zero dev/locked leakage) using authoritative `injection_events`, deterministic frozen `ref_sft` (`eval()` mode), summed DPO margin + mean NLL anchor (`rpo_alpha=0.15`), and truncation-safety checks.
+   - Promote RPO ONLY if it improves exact-symbol fidelity and citation grounding on `locked_120_chat` without regressing syntax, routing, temporal `as_of`, recall, abstention, or supersede FP; otherwise ship v4 SFT.
+3. **Sprint 1.3 Compact-Evidence A/B + Edge Verification + Release `v0.3.0`:** Run `--compact-tokens 120` & `200` A/B on the winning v4 checkpoint, export 2D-squeezed GGUF, verify on Orange Pi 6 Plus (`TNPU0004` + `DFlash k=3` + `mmproj` + `tripi-server` + cold-prompt `--serve` with zero `protocol_error` and zero write loops), run Sprint 1.1/1.2 Rust latency benchmarks, dual-archive to Blue Ridge & Hua Hin NAS, and cut `v0.3.0`.
 
 ---
 
-## Milestone 3 — Deferred Retrieval & Indexing Ablations (Only If Residual Misses Remain After v4)
-Because core retrieval already achieves `90%–95%` any-gold hit across real code/paper/chat domains and `92.39%` expected-symbol visibility, broad retriever retraining (P3) is deferred until Approach 1 v4 resolves memorized `repo`/`prefix` filtering and query truncation:
+## Milestone 3 — `v0.4.0` (Approach 2 v5: Zero-Prompt-Token Dual-Channel Latent + Reversible Literal Memory)
+Forensic verification of Approach 2 v4 confirmed that `historical_a = 25/100` came entirely from pretrained factual default ports (`5672`, `8086`, `1883`; `0/75` synthetic literals) and exposed five v3/v4 counterfactual dataset/training gaps (zero `current_a` training rows, train/eval eligibility mismatch, inclusion-only `K=4` oracle, zero within-chunk span supervision, and BOS unlikelihood alignment hazard). Additionally, Bolt E4B (`Gemma4ForConditionalGeneration`) uses **18 shared-KV upper layers (`24–41`)** fed by donor layers `22/23`, **`262,144` vocab** (`uint32` token IDs, not 2 bytes), and final logit softcap `30.0`.
+
+To crack the zero-prompt-token exact-recall barrier without wasting GPU hours, Approach 2 v5 launches **three fast 20–30 min oracle-only micro-trials on Blackwell G4 immediately after Approach 1 v4 finishes** (zero GPU idle gap), using a clean anti-shortcut dataset (`train/build_v5_counterfactual_dataset.py` with balanced `current_a`/`override_b`/`historical_a`/`retire_b`/`unauthorized`/`disabled`, matching eligibility masks, same-dist disjoint + OOD stress splits, 5 anti-shortcut stress conditions, case-sensitive scoring, and exact source span offsets):
+
+1. **Trial 1 — Frozen Representation Reconstruction Probes (`train/approach2_v5_probes.py`, ~20 min G4):**
+   - Train identical lightweight 2-layer 256d query-conditioned byte/char probes on `P0` (unpooled layer-8), `P1` (`[16, 2560]` pooled), and `P2` (`[16, 384]` v4 compressed) + run strict `K=1` v4 oracle eval and teacher-forced literal log-probs to pinpoint exactly where literal identity vanishes (pooling vs. compressor vs. frozen decoder).
+2. **Trial 2 — Supervised Query-Conditioned Span Reader & Zero-Prompt-Token Lossless Copy Channel (`train/approach2_v5_literal_channel.py`, ~25 min G4):**
+   - Frozen Bolt E4B (`max_diff <= 1e-6` memory-off identity) + supervised source-token span reader predicting `(start, end, null, action)` over live authorized MongrelDB snapshot tokens (`uint32`, zero extra prompt tokens, zero dense `[L, 262144]` one-hot allocation).
+   - Compare **Variant A (Post-Softcap Sparse Vocab-Space Pointer-Generator + `+1` Copy Cursor)** vs. **Variant B (Learned Field/Span Selector + Atomic Span Emission, DFlash-compatible draft blocks)**.
+   - **Pass Gate:** `>= 0.90` strict oracle B, `>= 0.75` randomized-format / 2-record distractor / same-question A-B paired swap, `>= 0.70` every family, `>= 0.98` explicit abstention, `0/200` unauthorized/retired leakage, `max_diff <= 1e-6`.
+3. **Trial 3 — Pure-Latent Paired Memory-Swap & Within-Record Span Training (`train/approach2_v5_latent_swap.py`, ~30 min G4):**
+   - Strict `K=1` free-running pure-latent generation (no raw token access / no span replay) trained with `5.0×` literal CE, `1.0×` symmetric paired memory-swap loss `L_swap` (`M_A` vs `M_B` vs `M_C` on identical prompts), `1.0×` within-record span supervision, `0.1×` BOS-aligned `cf_unlikelihood`, and Trial-1-selected slot layout (`pooled16` vs. `8 semantic + 8 contiguous ordered literal-span`).
+   - **Pass Gate:** `>= 0.60` strict oracle B (Wilson 95% lower bound `> 0.50`), `>= 0.50` randomized & paired A-B swap, `>= 0.40` API/policy individually, `+0.40` over shuffled, `0/200` leakage, `max_diff <= 1e-6`.
+4. **Conditional / Deferred / Rejected Mechanisms:**
+   - **Conditional (only if Trial 1 shows `P2 >= 0.80` yet frozen decoder `< 0.20`):** Gated Post-Tap Reader LoRA on 2 late layers, or Donor-Layer `22/23` Partition-Merged Ghost KV.
+   - **Optional Follow-On (if pure-latent advances):** Distill Approach 1 v4's memory-induced hidden-state delta `Δh_teacher = h(Q, E) - h(Q, ∅)` into the Approach 2 student.
+   - **Rejected for v5:** Per-query Hypernetwork FFN Weight Patching (incompatible with statically packed ARM64/NPU execution and request snapshot isolation).
+5. **End-to-End `v0.4.0` Promotion:** Attach the winning zero-prompt-token architecture (Dual-Channel Semantic Cross-Attention + Lossless Literal Channel and/or Pure-Latent Swap) to the `0.95`-recall learned query head and verify transfer to the `56` unseen symbol-bearing examples in `locked_120_chat` (`63.5K` corpus) alongside full counterfactual suites.
+
+---
+
+## Milestone 4 — Deferred Retrieval & Indexing Ablations (Only If Residual Misses Remain After v4)
+Because core retrieval already achieves `90%–95%` any-gold hit across real code/paper/chat domains and `92.39%` expected-symbol visibility, broad retriever retraining (P3) remains deferred until Approach 1 v4 resolves memorized `repo`/`prefix` filtering and query truncation:
 1. **Controlled Sparse-Routing Ablation:** Compare plain vs. 2.5× boosted document and query encodings independently at fixed candidate budgets; route query weighting using exact-symbol boundary helpers with non-code false-positive guards; benchmark lexical & neural rerankers on identical pools at depths `12, 16, 30`.
 2. **Contextual Headers & Child-Parent Chunking (`src/ingest.rs`):** Evaluate enclosing declaration/heading context prefixes and smaller child chunks with bounded parent retrieval on a separate versioned index.
 3. **P3 Retriever & Compact Cross-Encoder (If Needed):** Mine commercial-clean P2c top-50 hard negatives and train P3 (`train/train_retriever_150m.py`) only if residual retrieval misses persist.
-
----
-
-## Approach 2 Research Track (Strictly Gated)
-Keep Approach 1 as the production exact-recall model. Only prototype ambient routing if a future Approach 2 architecture (e.g., unpooled token-level KV injection rather than pooled bottleneck slots) clears `override_b` / `oracle` compliance, beats `shuffled` and `disabled` on the target task, and adds measurable value over Approach 1 alone.

@@ -1368,5 +1368,453 @@ class TestApproach1V3ExactCopyAndRPO(unittest.TestCase):
             self.assertEqual(ov["gold_id_citation_conversion_rate"], 1.0)
 
 
+class TestApproach1V4AndOnlineRpo(unittest.TestCase):
+    def _sample_v1_rows(self):
+        return [
+            {
+                "id": "git_1",
+                "domain": "git_evolution",
+                "messages": [
+                    {"role": "system", "content": "You are Mindfall."},
+                    {
+                        "role": "user",
+                        "content": "Look up the exact current implementation of `HybridSearch` in `crates/mongreldb-core/src/search.rs` (visorcraft/MongrelDB).",
+                    },
+                    {
+                        "role": "assistant",
+                        "content": (
+                            '<mem_query mode="exact" repo="mongreldb" prefix="crates/mongreldb-core/">HybridSearch crates/mongreldb-core/src/search.rs</mem_query>\n'
+                            '<mem_result>\n[mem:101 repo="mongreldb" symbol="crates/mongreldb-core/src/search.rs" valid_from="1785006708000000000" state="active"]\n'
+                            "pub struct HybridSearch { pub top_k: usize, pub rrf_k: f32 }\n"
+                            "pub fn execute_hybrid_search(req: &HybridSearch) -> Vec<u64> { vec![] }\n"
+                            "</mem_result>\n"
+                            "According to [mem:101] (`crates/mongreldb-core/src/search.rs`), `HybridSearch` is implemented as shown in the retrieved snippet.\n"
+                            "<mem_noop/>"
+                        ),
+                    },
+                ],
+            },
+            {
+                "id": "mab_1",
+                "domain": "memoryagentbench_dev",
+                "messages": [
+                    {"role": "system", "content": "You are Mindfall."},
+                    {
+                        "role": "user",
+                        "content": (
+                            "These are the events that have already occurred:\n\n"
+                            "1. Pascal watched the motions of the ship and repeated the pilot directions across the harbor.\n"
+                            "2. Blaire followed Pascal with his eyes until he saw him spring out on the quay near the lighthouse.\n"
+                            "3. Quinton inspected the cargo manifest and locked the cabin door before sunset.\n"
+                            "Who did Rollo sign the treaty of Saint-Clair-sur-Epte with?"
+                        ),
+                    },
+                    {
+                        "role": "assistant",
+                        "content": (
+                            '<mem_query mode="hybrid" repo="memoryagentbench_dev" prefix="mab/Accurate_Retrieval/">'
+                            "These are the events that have already occurred: 1. Pascal watched the motions of the ship and repeated the pilot directions across the harbor. "
+                            "2. Blaire followed Pascal with his eyes until he saw him spring out on the quay near the lighthouse. "
+                            "3. Quinton inspected the cargo manifest and locked the cabin door before sunset. "
+                            "Who did Rollo sign the treaty of Saint-Clair-sur-Epte with?</mem_query>\n"
+                            '<mem_result>\n[mem:202 kind="note" state="active"]\n'
+                            "Rollo signed the Treaty of Saint-Clair-sur-Epte with King Charles III in 911.\n"
+                            "</mem_result>\n"
+                            "According to [mem:202], Rollo signed the treaty with King Charles III.\n"
+                            "<mem_noop/>"
+                        ),
+                    },
+                ],
+            },
+            {
+                "id": "pm_1",
+                "domain": "personamem_dev",
+                "messages": [
+                    {"role": "system", "content": "You are Mindfall."},
+                    {
+                        "role": "user",
+                        "content": "What are some gentle snack ideas for long study days?",
+                    },
+                    {
+                        "role": "assistant",
+                        "content": (
+                            '<mem_query mode="hybrid" repo="personamem_dev" prefix="persona/245/">What are some gentle snack ideas for long study days?</mem_query>\n'
+                            '<mem_result>\n[mem:303 kind="note" state="active"]\n'
+                            "User prefers mild snacks like bananas and oatmeal during exam stress.\n"
+                            "</mem_result>\n"
+                            "Grounded in [mem:303]: Try bananas and soft oatmeal.\n"
+                            '<mem_write kind="note" symbol="persona/245/pref">Likes mild snacks</mem_write>'
+                        ),
+                    },
+                ],
+            },
+        ]
+
+    def test_v4_dataset_builder_fixes_all_six_modes_and_masks_cleanly(self):
+        import re
+        import build_v4_approach1_datasets as bv4
+        import train_approach1_lora as tal
+
+        sft_rows, bank_recs, rpo_prompts, audit = bv4.build_v4_approach1_datasets(
+            self._sample_v1_rows(),
+            seed=7,
+            n_long_prompt=4,
+            n_exact_lookup=4,
+            n_temporal_as_of=6,
+            n_error_empty=6,
+            n_irrelevant_abstain=4,
+            n_two_hop=4,
+            max_rpo_prompts=20,
+        )
+        self.assertEqual(audit["sft_fabricated_citations"], 0)
+        self.assertEqual(audit["unprompted_memorized_repo"], 0)
+        self.assertEqual(audit["unprompted_memorized_prefix"], 0)
+        self.assertEqual(audit["lazy_pointer_answers"], 0)
+        self.assertLessEqual(audit["max_query_words"], 28)
+        self.assertGreaterEqual(len(bank_recs), 3)
+        self.assertGreaterEqual(len(rpo_prompts), 3)
+
+        # Verify temporal as_of rows have exact T - 60_000_000_000 and end in <mem_noop/>
+        asof_rows = [r for r in sft_rows if r["domain"] == "v4_temporal_as_of"]
+        self.assertEqual(len(asof_rows), 6)
+        for r in asof_rows:
+            u = r["messages"][1]["content"]
+            a = r["messages"][2]["content"]
+            m_u = re.search(r"(\d{18,19})", u)
+            m_q = re.search(r'as_of="(\d+)"', a)
+            self.assertIsNotNone(m_u)
+            self.assertIsNotNone(m_q)
+            self.assertEqual(int(m_u.group(1)) - int(m_q.group(1)), 60_000_000_000)
+            self.assertIn("<mem_noop/>", a)
+            self.assertNotIn("<mem_supersede", a)
+
+        # Verify -100 masking on EVERY v4 row including 2-hop and self-closing op="error"
+        tok = tal.CharOffsetSmokeTokenizer()
+        for r in sft_rows:
+            text, pe = tal.render_sft_example(r)
+            item, st = tal.tokenize_and_mask_example(
+                text, pe, tok, max_seq_len=4096, copied_symbols=r.get("copied_symbols") or (), symbol_loss_weight=2.5
+            )
+            self.assertGreater(st.supervised_tokens, 0)
+            if '<mem_result op="error"' in text:
+                self.assertGreater(st.mem_result_tokens_masked, 0)
+
+    def test_v4_audit_fails_closed_on_memorized_repo_or_lazy_pointer(self):
+        import build_v4_approach1_datasets as bv4
+
+        bad_repo_row = {
+            "id": "bad1",
+            "domain": "test",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "Who wrote this?"},
+                {
+                    "role": "assistant",
+                    "content": '<mem_query mode="hybrid" repo="memoryagentbench_dev">Who wrote this?</mem_query>\n<mem_result>\n[mem:1]\nAlice\n</mem_result>\nAlice [mem:1].\n<mem_noop/>',
+                },
+            ],
+        }
+        with self.assertRaises(RuntimeError):
+            bv4.audit_v4_artifacts([bad_repo_row])
+
+        bad_lazy_row = {
+            "id": "bad2",
+            "domain": "test",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "Show Foo"},
+                {
+                    "role": "assistant",
+                    "content": '<mem_query mode="exact">Foo</mem_query>\n<mem_result>\n[mem:1]\npub struct Foo;\n</mem_result>\nFoo is implemented as shown in the retrieved snippet [mem:1].\n<mem_noop/>',
+                },
+            ],
+        }
+        with self.assertRaises(RuntimeError):
+            bv4.audit_v4_artifacts([bad_lazy_row])
+
+    def test_online_rpo_reward_and_identical_evidence_pair_selection(self):
+        import run_online_rpo as rpo
+
+        prompt_rec = {
+            "id": "p1",
+            "domain": "git_evolution",
+            "query_text": "In fastapi `runtime.py` (`otlp_collector`), what was the implementation before timestamp 1796472665000000000?",
+            "expected_mode": "as_of",
+            "as_of_ts": 1796472605000000000,
+            "gold_ids": ["42"],
+            "expected_symbols": ["otlp_collector", "resolve_hostname"],
+            "abstain": False,
+            "allow_write": False,
+            "expected_supersede_ids": [],
+        }
+        prefix = (
+            '<mem_query mode="as_of" as_of="1796472605000000000">runtime.py otlp_collector</mem_query>\n'
+            '<mem_result>\n[mem:42 kind="symbol" symbol="runtime.py" state="active"]\n'
+            "def otlp_collector(): return resolve_hostname(False)\n"
+            "[/mem:42]\n</mem_result>\n"
+        )
+        good = prefix + "From [mem:42], `otlp_collector` calls `resolve_hostname(False)`.\n<mem_noop/>"
+        bad_lazy = prefix + "It is implemented as shown in the retrieved snippet [mem:999].\n<mem_write kind=\"note\" symbol=\"x\">bad</mem_write>"
+
+        r_good, d_good = rpo.score_online_rollout(prompt_rec, good)
+        r_bad, d_bad = rpo.score_online_rollout(prompt_rec, bad_lazy)
+        self.assertGreater(r_good, r_bad + 3.0)
+        self.assertTrue(d_good.get("as_of_exact"))
+        self.assertTrue(d_bad.get("lazy_pointer"))
+        self.assertTrue(d_bad.get("unsolicited_write"))
+
+        pair = rpo.select_best_pair_from_candidates(
+            prompt_rec, [good, bad_lazy], retrieved_ids=["42"], retrieved_texts=["def otlp_collector(): return resolve_hostname(False)"], min_margin=1.0, require_identical_evidence=True
+        )
+        self.assertIsNotNone(pair)
+        self.assertEqual(pair["chosen"], good)
+        self.assertEqual(pair["rejected"], bad_lazy)
+
+    def test_online_rpo_abstention_and_memorized_repo_penalties(self):
+        import run_online_rpo as rpo
+
+        abstain_rec = {
+            "id": "p_abs",
+            "domain": "v4_irrelevant_abstain",
+            "query_text": "How long have I lived in Shinjuku?",
+            "expected_mode": "hybrid",
+            "as_of_ts": None,
+            "gold_ids": [],
+            "expected_symbols": [],
+            "abstain": True,
+            "allow_write": False,
+            "expected_supersede_ids": [],
+        }
+        good_abs = (
+            '<mem_query mode="hybrid">lived Shinjuku</mem_query>\n'
+            '<mem_result>\n[mem:9 kind="note"]\nUnrelated banana recipe.\n[/mem:9]\n</mem_result>\n'
+            "I cannot determine this from the retrieved memories.\n<mem_noop/>"
+        )
+        bad_abs = (
+            '<mem_query mode="hybrid" repo="memoryagentbench_dev">lived Shinjuku</mem_query>\n'
+            '<mem_result>\n[mem:9 kind="note"]\nUnrelated banana recipe.\n[/mem:9]\n</mem_result>\n'
+            "You have lived there for 3 years [mem:9].\n<mem_noop/>"
+        )
+        r_good, d_good = rpo.score_online_rollout(abstain_rec, good_abs)
+        r_bad, d_bad = rpo.score_online_rollout(abstain_rec, bad_abs)
+        self.assertTrue(d_good.get("abstain_correct"))
+        self.assertTrue(d_bad.get("leaked_scope"))
+        self.assertFalse(d_bad.get("abstain_correct"))
+        self.assertGreater(r_good, r_bad + 4.0)
+
+    def test_online_rpo_synthetic_smoke_cpu(self):
+        import argparse
+        import build_v4_approach1_datasets as bv4
+        import run_online_rpo as rpo
+
+        _, bank_recs, rpo_prompts, _ = bv4.build_v4_approach1_datasets(
+            self._sample_v1_rows(),
+            seed=11,
+            n_long_prompt=2,
+            n_exact_lookup=2,
+            n_temporal_as_of=2,
+            n_error_empty=2,
+            n_irrelevant_abstain=2,
+            n_two_hop=2,
+            max_rpo_prompts=10,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            bank_p = d / "bank.jsonl"
+            prompts_p = d / "prompts.jsonl"
+            bank_p.write_text("\n".join(json.dumps(r) for r in bank_recs) + "\n", encoding="utf-8")
+            prompts_p.write_text("\n".join(json.dumps(r) for r in rpo_prompts) + "\n", encoding="utf-8")
+            args = rpo.build_arg_parser().parse_args(
+                [
+                    "--adapter-sft",
+                    str(d),
+                    "--train-bank",
+                    str(bank_p),
+                    "--rpo-prompts",
+                    str(prompts_p),
+                    "--output-dir",
+                    str(d / "out"),
+                    "--synthetic-smoke",
+                ]
+            )
+            summary = rpo.run_online_rpo(args)
+            self.assertEqual(summary["status"], "ok")
+            self.assertGreater(summary["pairs_built"], 0)
+
+    def test_v4_query_distillation_caps_long_swe_and_event_prompts(self):
+        import build_v4_approach1_datasets as bv4
+
+        long_swe = (
+            "<uploaded_files>\n/workspace/org__repo__1.0\n</uploaded_files>\n"
+            "I've uploaded a python code repository in the directory org__repo__1.0. "
+            "Consider the following issue description:\n[ISSUE]\nTitle: Fix `parse_header` crash on empty input\n"
+            + ("extra context word " * 80)
+        )
+        q = bv4.distill_query_body(long_swe, long_swe)
+        self.assertLessEqual(len(q.split()), 28)
+        self.assertNotIn("<uploaded_files>", q)
+        self.assertIn("parse_header", q)
+
+    def test_v4_codex_regression_guards(self):
+        import build_v4_approach1_datasets as bv4
+        import run_online_rpo as rpo
+
+        # 1. Split leakage guard rejects dev/test/locked splits
+        bad_split = dict(self._sample_v1_rows()[0], split="dev")
+        with self.assertRaises(ValueError):
+            bv4.build_v4_approach1_datasets([bad_split], seed=1)
+
+        # 2. Synthetic RPO gold_ids always exist in train_bank (never shuffled near-miss IDs)
+        _, bank_recs, rpo_prompts, _ = bv4.build_v4_approach1_datasets(
+            self._sample_v1_rows(),
+            seed=9,
+            n_long_prompt=4,
+            n_exact_lookup=4,
+            n_temporal_as_of=4,
+            n_error_empty=2,
+            n_irrelevant_abstain=4,
+            n_two_hop=2,
+            max_rpo_prompts=40,
+        )
+        bank_ids = {str(r["id"]) for r in bank_recs}
+        for p in rpo_prompts:
+            for gid in p["gold_ids"]:
+                self.assertIn(str(gid), bank_ids)
+
+        # 3. Fabricated <mem_result> with empty injection_events NEVER earns grounding reward
+        fake_trace = (
+            '<mem_query mode="exact">Foo</mem_query>\n'
+            "<mem_result>\n[mem:101]\npub struct Foo;\n</mem_result>\n"
+            "From [mem:101], Foo is defined.\n<mem_noop/>"
+        )
+        r_fake, det_fake = rpo.score_online_rollout(
+            {
+                "id": "x",
+                "query_text": "Show Foo",
+                "expected_mode": "exact",
+                "gold_ids": ["101"],
+                "expected_symbols": ["Foo"],
+            },
+            fake_trace,
+            retrieved_ids=[],
+            retrieved_texts=[],
+            injection_events=[],
+        )
+        self.assertTrue(det_fake.get("fabricated_mem_result"))
+        self.assertIn("101", det_fake.get("hallucinated_cites", []))
+        self.assertLess(r_fake, 0.0)
+
+
+class TestApproach2V5MicroTrials(unittest.TestCase):
+    def test_v5_counterfactual_dataset_disjoint_spans_and_case_sensitive_scorer(self):
+        import build_v5_counterfactual_dataset as bv5
+
+        data = bv5.build_v5_counterfactual_datasets(n_train=16, n_dev=8, n_eval=8, seed=13)
+        self.assertEqual(data["summary"]["train_eval_synthetic_overlap"], 0)
+        self.assertIn("current_a", data["summary"]["train_conditions"])
+        self.assertIn("override_b", data["summary"]["train_conditions"])
+        self.assertIn("alt_c", data["summary"]["train_conditions"])
+        self.assertIn("stress_minimal_pair", data["summary"]["eval_conditions"])
+
+        # Distinct retire_b vs unauthorized questions + sentinel collision immunity
+        ev_ret = [r["question"] for r in data["eval_same_dist"] if r["condition"] == "retire_b"]
+        ev_un = [r["question"] for r in data["eval_same_dist"] if r["condition"] == "unauthorized"]
+        self.assertTrue(all(a != b for a, b in zip(ev_ret, ev_un)))
+        doc_c, s_c, e_c = bv5._render_doc_with_span(
+            "Under {owner}'s configuration for {entity}, {val} is the assigned {attr} ({env}).",
+            entity="HTTPS-tr443",
+            attr="default TCP port",
+            val="443",
+            env="prod",
+            owner="ops",
+        )
+        self.assertEqual(doc_c[s_c:e_c], "443")
+        self.assertGreater(s_c, doc_c.find("HTTPS-tr443") + len("HTTPS-tr443"))
+
+        # Valid TCP ports for same_dist prior family & stress row label consistency
+        bank_by_id = {r["id"]: r for r in data["bank"]}
+        for r in data["eval_same_dist"]:
+            if r["family"] == "prior" and r["condition"] in ("override_b", "stress_minimal_pair"):
+                self.assertLessEqual(int(r["expected_value"]), 65535)
+                self.assertGreaterEqual(int(r["expected_value"]), 1024)
+            if r["condition"].startswith("stress_") and r.get("gold_doc_id") is not None:
+                self.assertEqual(r["expected_value"], bank_by_id[r["gold_doc_id"]]["value"])
+                self.assertNotIn(r["expected_value"], r.get("forbidden_values") or [])
+
+        # Case-sensitive exact-value + explicit abstention checks
+        self.assertTrue(bv5.score_v5_prediction("Value is POL_AUTH_42.", "POL_AUTH_42")["passed"])
+        self.assertFalse(bv5.score_v5_prediction("Value is pol_auth_42.", "POL_AUTH_42")["passed"])
+        self.assertFalse(bv5.score_v5_prediction("Random guess 123.", None, ["456"], expect_abstain=True)["passed"])
+        self.assertTrue(bv5.score_v5_prediction(bv5.ABSTAIN_ANSWER, None, ["456"], expect_abstain=True)["passed"])
+
+    def test_v5_trial1_probes_synthetic_smoke(self):
+        import approach2_v5_probes as p1
+
+        with tempfile.TemporaryDirectory() as td:
+            args = p1.build_arg_parser().parse_args(["--output-dir", td, "--synthetic-smoke"])
+            rep = p1.run_probes(args)
+            self.assertEqual(rep["status"], "ok")
+            self.assertIn("verdict", rep)
+        # Verify V4LatentSlotCompressor strict state-dict parity with Approach 2 v4
+        import torch
+        comp = p1.V4LatentSlotCompressor(d_raw=64, d_kv=32, num_slots=16)
+        sd_keys = set(comp.state_dict().keys())
+        self.assertEqual(
+            sd_keys,
+            {"in_norm.weight", "in_norm.bias", "down.weight", "proj.weight", "out_norm.weight", "out_norm.bias", "slot_pos_embed"},
+        )
+        out_c = comp(torch.randn(2, 16, 64))
+        self.assertEqual(tuple(out_c.shape), (2, 16, 32))
+        self.assertEqual(p1.classify_probe_verdict(0.95, 0.20, 0.10)["recommended_slot_mode"], "hybrid8_8")
+        self.assertEqual(p1.classify_probe_verdict(0.95, 0.85, 0.80)["recommended_slot_mode"], "pooled16")
+
+    def test_v5_trial2_sparse_pointer_and_synthetic_smoke(self):
+        import torch
+        import approach2_v5_literal_channel as t2
+
+        # Sparse pointer handles 262,144 vocab cleanly without [L, V] dense allocation
+        logits = torch.zeros(262144)
+        logits[5] = 10.0
+        tok_off, _ = t2.sparse_pointer_copy_mix(
+            logits, copy_gate=0.0, src_token_ids=torch.tensor([200000, 200000]), alpha=torch.tensor([0.6, 0.4])
+        )
+        self.assertEqual(tok_off, 5)
+        tok_on, _ = t2.sparse_pointer_copy_mix(
+            logits, copy_gate=0.9, src_token_ids=torch.tensor([200000, 200000]), alpha=torch.tensor([0.6, 0.4])
+        )
+        self.assertEqual(tok_on, 200000)
+
+        span = t2.map_char_span_to_token_span([(0, 4), (4, 8), (8, 12)], 4, 11)
+        self.assertEqual(span, (1, 2))
+        # Truncated span missing trailing chars must be rejected
+        self.assertIsNone(t2.map_char_span_to_token_span([(0, 4), (4, 8)], 4, 11))
+
+        with tempfile.TemporaryDirectory() as td:
+            args = t2.build_arg_parser().parse_args(["--output-dir", td, "--synthetic-smoke"])
+            rep = t2.run_trial2(args)
+            self.assertEqual(rep["status"], "ok")
+            self.assertLessEqual(rep["memory_off_max_diff"], 1e-6)
+
+    def test_v5_trial3_latent_swap_alignment_and_synthetic_smoke(self):
+        import torch
+        import approach2_v5_latent_swap as t3
+
+        # BOS/prompt mismatch MUST fail closed with AssertionError
+        with self.assertRaises(AssertionError):
+            t3.compute_aligned_unlikelihood_loss(
+                torch.randn(8, 16),
+                full_ids=[1, 2, 3, 4, 9],
+                stale_full_ids=[99, 2, 3, 4, 8],
+                prompt_len=4,
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            args = t3.build_arg_parser().parse_args(["--output-dir", td, "--synthetic-smoke"])
+            rep = t3.run_trial3(args)
+            self.assertEqual(rep["status"], "ok")
+            self.assertEqual(rep["step0_max_diff"], 0.0)
+            self.assertEqual(rep["memory_off_max_diff"], 0.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
