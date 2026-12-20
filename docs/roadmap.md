@@ -14,8 +14,8 @@ This roadmap tracks Mindfall's evidence-driven milestones for recall, grounding,
 
 ---
 
-## Milestone 2 — `v0.3.0` (In Flight on Blackwell G4: Approach 1 v4 SFT + Online Live-Retriever RPO)
-*Interim Stage 3 `adapter_sft` verified (`locked_120_chat`): `1.0000` syntax, `1.0000` citation grounding (`110/110`, `0` hallucinated, `gold_cite_rec=0.4105`), `1.0000` temporal `as_of` (`13/13`), `0.4280` exact-symbol fidelity (`[0.3184, 0.5399]`), `0.3299` Answer Token F1, `0.5098` visible-symbol copy rate; regressions vs v3 to verify after Stage 4 Online RPO: `mode_routing` `0.8583 -> 0.8333`, `abstention` `0.9833 -> 0.9083`, `memory_recall` `0.6921 -> 0.6775`, and `dev_120` `<mem_supersede>` `0 TP / 14 FN`.*
+## Milestone 2 — `v0.3.0` (Stages 1–7 Complete, Stage 8 GGUF Export In Flight on Blackwell G4)
+*Stages 1–7 complete: Stage 6 strict gate rejected `adapter_rpo` (`0.7083` abstention / `0.4004` exact-symbol) and retained **`adapter_sft`**. Under `--compact-tokens 200` (`locked_120_chat`), `adapter_sft` reached new all-time highs: **`0.4430`** exact-symbol fidelity `[0.3360, 0.5472]`, **`0.3351`** Answer Token F1, **`0.9250`** abstention, **`0.7000`** `swe` visible-symbol copy, **`1.0000`** syntax / citation grounding / temporal `as_of` (`13/13`). Remaining v3 release watch items: `mode_routing 0.8583 -> 0.8333`, `abstention 0.9833 -> 0.9250` (`0.9083` Full), `memory_recall 0.6921 -> 0.6775`, and `dev_120` `<mem_supersede>` `0 TP / 14 FN`. Stage 8 GGUF export is running; Option A download-first handoff to Approach 2 v5 Trials 1–3 (`ac06a37`, `47/47` Python tests PASS) is queued.*
 
 Driven directly by the Sprint 1.1.4 trace-level attribution (`92.39%` of expected symbols are already visible in `<mem_result>` and `90%–95%` any-gold hit on `swe`/`git`/`longmemeval`/`formal_papers`, while `memoryagentbench`'s `13/23` misses and all `4/4` hallucinated citations traced to memorized `repo`/`prefix` attributes and long-excerpt query truncation):
 1. **Six Trace-Verified Fixes in Approach 1 v4 SFT (`train/build_v4_approach1_datasets.py`, `14,673` audited rows, `0` defects):**
