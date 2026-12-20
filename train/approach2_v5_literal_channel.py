@@ -90,7 +90,8 @@ def sparse_pointer_copy_mix(
     src_token_ids: torch.Tensor,
     alpha: torch.Tensor,
     softcap: float = 0.0,
-) -> Tuple[int, float]:
+    return_probs: bool = False,
+):
     """Sparse vocab-space pointer-generator mixture (zero `[L, V]` dense tensor!).
 
     Computes:
@@ -105,6 +106,8 @@ def sparse_pointer_copy_mix(
         # Exact unmodified LM distribution (zero distortion when memory is disabled!)
         p_raw = F.softmax(lm_logits.float(), dim=-1)
         best_val, best_idx = p_raw.max(dim=-1)
+        if return_probs:
+            return int(best_idx.item()), float(best_val.item()), p_raw
         return int(best_idx.item()), float(best_val.item())
 
     capped = softcap * torch.tanh(lm_logits.float() / softcap) if softcap > 0 else lm_logits.float()
@@ -125,6 +128,10 @@ def sparse_pointer_copy_mix(
     if float(c_val.item()) > best_prob:
         best_tok = int(uniq_ids[int(c_idx.item())].item())
         best_prob = float(c_val.item())
+    if return_probs:
+        p_out = (1.0 - g) * p_lm
+        p_out[uniq_ids] = cand_probs
+        return best_tok, best_prob, p_out
     return best_tok, best_prob
 
 
@@ -134,20 +141,17 @@ def verify_memory_off_full_distribution(
     alpha: torch.Tensor,
     softcap: float = 0.0,
 ) -> float:
-    """Verify full-vocab distribution identity when `copy_gate == 0.0`."""
+    """Verify full-vocab distribution identity through the production `sparse_pointer_copy_mix` path."""
     p_raw = F.softmax(lm_logits.float(), dim=-1)
-    g = 0.0
-    p_mix = (1.0 - g) * p_raw
-    if g > 0.0 and src_token_ids.numel() > 0:
-        uniq_ids, inv = torch.unique(src_token_ids.long(), return_inverse=True)
-        copy_probs = torch.zeros(uniq_ids.shape[0], dtype=torch.float32, device=p_raw.device)
-        copy_probs.scatter_add_(0, inv, alpha.float().to(p_raw.device))
-        p_mix = p_mix.clone()
-        p_mix[uniq_ids] = p_mix[uniq_ids] + g * copy_probs
-    full_max_diff = float((p_mix - p_raw).abs().max().item())
-    tok_off, prob_off = sparse_pointer_copy_mix(
-        lm_logits, copy_gate=0.0, src_token_ids=src_token_ids, alpha=alpha, softcap=softcap
+    tok_off, prob_off, p_off = sparse_pointer_copy_mix(
+        lm_logits,
+        copy_gate=0.0,
+        src_token_ids=src_token_ids,
+        alpha=alpha,
+        softcap=softcap,
+        return_probs=True,
     )
+    full_max_diff = float((p_off - p_raw).abs().max().item())
     arg_diff = abs(prob_off - float(p_raw.max().item())) + (0.0 if tok_off == int(p_raw.argmax().item()) else 1.0)
     return max(full_max_diff, arg_diff)
 
@@ -551,6 +555,7 @@ def run_trial2(args: argparse.Namespace) -> Dict[str, Any]:
         swap_results: Dict[str, Dict[str, bool]] = {}
         boundary_leakage_total = 0
         unrelated_abstention_leakage_total = 0
+        positive_stale_leakage_total = 0
 
         for r in eval_rows:
             cond = str(r["condition"])
@@ -645,10 +650,12 @@ def run_trial2(args: argparse.Namespace) -> Dict[str, Any]:
             if sc["passed"]:
                 cond_ok[cond] += 1
             if sc["leaked_forbidden"]:
-                if cond == "neg_unrelated_doc":
+                if cond in ("retire_b", "unauthorized"):
+                    boundary_leakage_total += 1
+                elif cond == "neg_unrelated_doc":
                     unrelated_abstention_leakage_total += 1
                 else:
-                    boundary_leakage_total += 1
+                    positive_stale_leakage_total += 1
             if cond == "override_b":
                 fam = str(r["family"])
                 ob_fam_tot[fam] += 1
@@ -667,6 +674,7 @@ def run_trial2(args: argparse.Namespace) -> Dict[str, Any]:
             "paired_ab_swap_accuracy": round(paired_ok / max(1, paired_tot), 4),
             "boundary_leakage_total": boundary_leakage_total,
             "unrelated_abstention_leakage_total": unrelated_abstention_leakage_total,
+            "positive_stale_leakage_total": positive_stale_leakage_total,
             "forbidden_leakage_total": boundary_leakage_total + unrelated_abstention_leakage_total,
             "memory_off_max_diff": mem_off_max_diff,
         }

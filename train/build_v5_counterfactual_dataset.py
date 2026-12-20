@@ -203,7 +203,7 @@ def _render_doc_with_span(
 
 
 _CLEAN_ABSTAIN_LITERAL_RE = re.compile(
-    r"\b(?:[A-Z]{2,}_[A-Z0-9_]+|[a-z]+_[a-z0-9_]+_\d+|\d{3,}|0x[0-9a-fA-F]+)\b"
+    r"\b(?:[A-Z]{2,}_[A-Z0-9_]+|[a-z]+_[a-z0-9_]+_\d+|\d{2,}|0x[0-9a-fA-F]+)\b"
 )
 
 
@@ -283,6 +283,12 @@ def validate_v5_row_eligibility(
                 raise RuntimeError(
                     f"gold_doc_id {did} split {bank[did].get('split')!r} != {expected_split!r} for row {rid}"
                 )
+            if cond not in ("current_a", "historical_a", "disabled"):
+                if bank[did].get("state") != "active" or bank[did].get("revision") == "rev_a":
+                    raise RuntimeError(
+                        f"Active condition {cond!r} row {rid} references inactive/superseded doc {did} "
+                        f"(state={bank[did].get('state')!r}, revision={bank[did].get('revision')!r})"
+                    )
 
 
 def select_active_distractor_pool(

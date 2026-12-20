@@ -694,6 +694,7 @@ def run_trial3(args: argparse.Namespace) -> Dict[str, Any]:
     swap_results: Dict[str, Dict[str, bool]] = {}
     boundary_leakage_total = 0
     unrelated_abstention_leakage_total = 0
+    positive_stale_leakage_total = 0
 
     def _generate_answer(question: str, slot_tensor: Optional[torch.Tensor]) -> str:
         prompt_str = tokenizer.apply_chat_template(
@@ -745,10 +746,12 @@ def run_trial3(args: argparse.Namespace) -> Dict[str, Any]:
         if sc["passed"]:
             cond_ok[cond] += 1
         if sc["leaked_forbidden"]:
-            if cond == "neg_unrelated_doc":
+            if cond in ("retire_b", "unauthorized"):
+                boundary_leakage_total += 1
+            elif cond == "neg_unrelated_doc":
                 unrelated_abstention_leakage_total += 1
             else:
-                boundary_leakage_total += 1
+                positive_stale_leakage_total += 1
         if cond == "override_b":
             fam = str(r["family"])
             ob_fam_tot[fam] += 1
@@ -797,6 +800,7 @@ def run_trial3(args: argparse.Namespace) -> Dict[str, Any]:
         "paired_ab_swap_accuracy": round(paired_ok / max(1, paired_tot), 4),
         "boundary_leakage_total": boundary_leakage_total,
         "unrelated_abstention_leakage_total": unrelated_abstention_leakage_total,
+        "positive_stale_leakage_total": positive_stale_leakage_total,
         "forbidden_leakage_total": boundary_leakage_total + unrelated_abstention_leakage_total,
         "step0_max_diff": step0_diff,
         "memory_off_max_diff": off_diff,

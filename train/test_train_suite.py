@@ -1828,6 +1828,11 @@ class TestApproach2V5MicroTrials(unittest.TestCase):
         )
         self.assertFalse(bad_abs["passed"])
         self.assertFalse(bad_abs["clean_abstention"])
+        bad_abs_port = bv5.score_v5_prediction(
+            f"{bv5.ABSTAIN_ANSWER} Maybe port 22.", None, ["456"], expect_abstain=True
+        )
+        self.assertFalse(bad_abs_port["passed"])
+        self.assertFalse(bad_abs_port["clean_abstention"])
         good_abs = bv5.score_v5_prediction(bv5.ABSTAIN_ANSWER, None, ["456"], expect_abstain=True)
         self.assertTrue(good_abs["passed"])
         self.assertTrue(good_abs["clean_abstention"])
@@ -1858,6 +1863,16 @@ class TestApproach2V5MicroTrials(unittest.TestCase):
         bad_unauth["eligible_ids"] = [bad_unauth["unauthorized_doc_id"]]
         with self.assertRaises(RuntimeError):
             bv5.validate_v5_row_eligibility([bad_unauth], bank_by_id)
+
+        # Reject superseded rev_a doc substituted into active override_b row
+        bad_ob = dict(next(r for r in data["eval_same_dist"] if r["condition"] == "override_b"))
+        rev_a_doc = next(
+            d for d in data["bank"] if d["scenario_id"] == bad_ob["scenario_id"] and d["revision"] == "rev_a"
+        )
+        bad_ob["gold_doc_id"] = rev_a_doc["id"]
+        bad_ob["eligible_ids"] = [rev_a_doc["id"]]
+        with self.assertRaises(RuntimeError):
+            bv5.validate_v5_row_eligibility([bad_ob], bank_by_id)
 
         # 3. Trial 2 & 3 pass gates MUST fail closed when abstention conditions are missing
         t2_missing = {
@@ -1903,12 +1918,17 @@ class TestApproach2V5MicroTrials(unittest.TestCase):
         t3_missing["by_condition"]["neg_unrelated_doc"] = 0.95
         self.assertTrue(t3.check_trial3_pass_gates(t3_missing)["all_passed"])
 
-        # 4. Full-distribution memory-off check == 0.0 and no double-softcap when softcap=0.0
+        # 4. Production full-distribution memory-off check == 0.0 and no double-softcap when softcap=0.0
         lm = torch.tensor([0.0, 29.0, 28.0])
         diff = t2.verify_memory_off_full_distribution(
             lm, src_token_ids=torch.tensor([0, 2]), alpha=torch.tensor([0.5, 0.5]), softcap=0.0
         )
         self.assertEqual(diff, 0.0)
+        _, _, p_on = t2.sparse_pointer_copy_mix(
+            lm, copy_gate=0.5, src_token_ids=torch.tensor([0]), alpha=torch.tensor([1.0]), softcap=0.0, return_probs=True
+        )
+        self.assertAlmostEqual(float(p_on.sum().item()), 1.0, places=5)
+        self.assertGreater(float(p_on[0].item()), 0.49)
         tok_nosoft, p_nosoft = t2.sparse_pointer_copy_mix(
             lm, copy_gate=0.1, src_token_ids=torch.tensor([0]), alpha=torch.tensor([1.0]), softcap=0.0
         )
