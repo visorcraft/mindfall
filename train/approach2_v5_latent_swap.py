@@ -12,7 +12,7 @@ on strict `K=1` oracle retrieval (NO raw token access / NO span replay at eval t
       1. `5.0 * L_literal_ce` (up-weighted on exact answer literal tokens)
       2. `1.0 * L_swap` (symmetric paired same-question memory-swap margin
          `[m - s(B, M_B) + s(B, M_A)]_+ + [m - s(A, M_A) + s(A, M_B)]_+`)
-      3. `1.0 * L_within_span` (within-record slot reconstruction / attention)
+      3. `0.5 * L_within_span` (within-record slot reconstruction / attention)
       4. `0.1 * L_cf_unlikelihood` with mandatory `assert full_ids[:prompt_len] == stale_full_ids[:prompt_len]`
          and consistent `add_special_tokens=False`.
 

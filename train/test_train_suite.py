@@ -1962,6 +1962,25 @@ class TestApproach2V5MicroTrials(unittest.TestCase):
         self.assertEqual(pair_b["rejected"], bad_greedy.strip())
         self.assertEqual(pair_b["pair_type"], "query_routing")
 
+        # 6. Trial 2 empty-set production decoder fail-closed path & --pairs-jsonl validator
+        empty_t = torch.empty((0,), dtype=torch.long)
+        empty_ro = {
+            "start_logits": torch.zeros((1, 1)),
+            "end_logits": torch.zeros((1, 1)),
+            "null_logit": torch.zeros((1,)),
+            "action_logits": torch.tensor([[0.0, 5.0, 0.0]]),  # forces ACTION_EMIT_SPAN
+        }
+        self.assertEqual(t2.decode_variant_a_pointer_cursor(empty_ro, empty_t, lambda ids: "BAD"), bv5.ABSTAIN_ANSWER)
+        self.assertEqual(t2.decode_variant_b_atomic_span(empty_ro, empty_t, lambda ids: "BAD"), bv5.ABSTAIN_ANSWER)
+
+        rpo.validate_rpo_pairs_integrity([pair_b])
+        with self.assertRaises(RuntimeError):
+            rpo.validate_rpo_pairs_integrity([{**pair_b, "chosen_reward": -5.0, "rejected_reward": -2.0}])
+        with self.assertRaises(RuntimeError):
+            rpo.validate_rpo_pairs_integrity([{**pair_b, "chosen_details": {"overlong_query": True}}])
+        with self.assertRaises(RuntimeError):
+            rpo.validate_rpo_pairs_integrity([{**pair_b, "rejected_details": {}}])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

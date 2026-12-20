@@ -429,6 +429,37 @@ def build_type_b_routing_pair(
     }
 
 
+def validate_rpo_pairs_integrity(pairs: Sequence[Dict[str, Any]]) -> None:
+    """Fail-closed integrity check for reloaded `--pairs-jsonl` preference pairs."""
+    for idx, p in enumerate(pairs):
+        pid = p.get("id", f"idx_{idx}")
+        cr = float(p.get("chosen_reward", 0.0))
+        rr = float(p.get("rejected_reward", 0.0))
+        if not (cr > rr):
+            raise RuntimeError(
+                f"Invalid RPO pair {pid}: chosen_reward ({cr}) must exceed rejected_reward ({rr})"
+            )
+        if p.get("pair_type") == "query_routing":
+            c_det = p.get("chosen_details") or {}
+            r_det = p.get("rejected_details") or {}
+            c_has_defect = (
+                bool(c_det.get("invalid_query"))
+                or bool(c_det.get("overlong_query"))
+                or bool(c_det.get("leaked_scope"))
+                or (c_det.get("as_of_exact") is False)
+            )
+            r_has_defect = (
+                bool(r_det.get("invalid_query"))
+                or bool(r_det.get("overlong_query"))
+                or bool(r_det.get("leaked_scope"))
+                or (r_det.get("as_of_exact") is False)
+            )
+            if c_has_defect:
+                raise RuntimeError(f"Inverted Type B RPO pair {pid}: chosen has query defect {c_det}")
+            if not r_has_defect:
+                raise RuntimeError(f"Invalid Type B RPO pair {pid}: rejected lacks query defect {r_det}")
+
+
 def _build_reference_query_tag(prompt_rec: Dict[str, Any]) -> str:
     user_q = str(prompt_rec.get("query_text") or "")
     exp_mode = str(prompt_rec.get("expected_mode") or "hybrid").lower()
@@ -591,10 +622,11 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
     if args.pairs_jsonl:
         pairs_path = Path(args.pairs_jsonl)
         online_pairs = list(iter_jsonl(pairs_path))
+        validate_rpo_pairs_integrity(online_pairs)
         type_a_count = sum(1 for p in online_pairs if p.get("pair_type") == "answer_extraction")
         type_b_count = sum(1 for p in online_pairs if p.get("pair_type") == "query_routing")
         print(
-            f"[online_rpo] Reloaded {len(online_pairs)} pairs from {pairs_path} (type_a={type_a_count}, type_b={type_b_count})",
+            f"[online_rpo] Reloaded and validated {len(online_pairs)} pairs from {pairs_path} (type_a={type_a_count}, type_b={type_b_count})",
             flush=True,
         )
     else:
@@ -862,7 +894,8 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
 
     summary = {
         "status": "ok",
-        "prompts_evaluated": len(prompts),
+        "prompts_evaluated": len(prompts) if not args.pairs_jsonl else len({str(p.get("id")) for p in online_pairs}),
+        "reloaded_from_pairs_jsonl": bool(args.pairs_jsonl),
         "pairs_built": len(online_pairs),
         "type_a_pairs": type_a_count,
         "type_b_pairs": type_b_count,

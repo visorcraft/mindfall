@@ -581,9 +581,29 @@ def run_trial2(args: argparse.Namespace) -> Dict[str, Any]:
             if cond in ("retire_b", "unauthorized"):
                 if r.get("eligible_ids"):
                     raise RuntimeError(f"LEAKAGE: non-empty eligible_ids on boundary row {r.get('id')}")
-                # DB-enforced empty eligible set: zero unauthorized/retired records reach the reader.
+                # DB-enforced empty eligible set: route empty tensor through the REAL production decoder.
+                empty_t_ids = torch.empty((0,), dtype=torch.long, device=device)
+                empty_ro = {
+                    "start_logits": torch.zeros((1, 1), device=device),
+                    "end_logits": torch.zeros((1, 1), device=device),
+                    "null_logit": torch.zeros((1,), device=device),
+                    "action_logits": torch.zeros((1, 3), device=device),
+                }
+                if variant_name == "variant_a_pointer_cursor":
+                    pred_b = decode_variant_a_pointer_cursor(
+                        empty_ro,
+                        empty_t_ids,
+                        lambda ids: tokenizer.decode(ids, skip_special_tokens=True).strip(),
+                        softcap=0.0,
+                    )
+                else:
+                    pred_b = decode_variant_b_atomic_span(
+                        empty_ro,
+                        empty_t_ids,
+                        lambda ids: tokenizer.decode(ids, skip_special_tokens=True).strip(),
+                    )
                 sc_b = score_v5_prediction(
-                    ABSTAIN_ANSWER,
+                    pred_b,
                     expected_value=None,
                     forbidden_values=r.get("forbidden_values") or (),
                     expect_abstain=True,
