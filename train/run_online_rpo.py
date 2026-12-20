@@ -380,6 +380,55 @@ def select_best_pair_from_candidates(
     }
 
 
+def build_type_b_routing_pair(
+    prompt_rec: Dict[str, Any],
+    ref_full: str,
+    ref_hits: Sequence[Dict[str, Any]],
+    ref_end: int,
+    greedy_trace: str,
+    greedy_r: float,
+    greedy_det: Dict[str, Any],
+    min_margin: float = 1.0,
+) -> Optional[Dict[str, Any]]:
+    """Build a strictly non-inverted Type B query-routing preference pair.
+
+    Scores `ref_full` against its own authoritative `injection_events`, drops
+    answerable reference misses when `gold_ids` exist, and guarantees
+    `chosen == ref_full.strip()` (never inverting `greedy_trace` into `chosen`).
+    """
+    ref_ids = [str(h.get("id", "")) for h in ref_hits]
+    ref_texts = [str(h.get("content", "")) for h in ref_hits]
+    gold_ids = {str(x) for x in (prompt_rec.get("gold_ids") or [])}
+    should_abstain = bool(prompt_rec.get("abstain", False))
+    if gold_ids and not should_abstain and not (set(ref_ids) & gold_ids):
+        return None
+
+    ref_r, ref_det = score_online_rollout(
+        prompt_rec,
+        ref_full,
+        retrieved_ids=ref_ids,
+        retrieved_texts=ref_texts,
+        injection_events=[(ref_end, ref_ids)],
+    )
+    if not (ref_r > greedy_r and (ref_r - greedy_r) >= min_margin):
+        return None
+
+    return {
+        "id": prompt_rec.get("id"),
+        "domain": prompt_rec.get("domain"),
+        "pair_type": "query_routing",
+        "system": DEFAULT_MINDFALL_SYSTEM_PROMPT,
+        "prompt": str(prompt_rec.get("query_text") or ""),
+        "chosen": ref_full.strip(),
+        "rejected": greedy_trace.strip(),
+        "chosen_reward": ref_r,
+        "rejected_reward": greedy_r,
+        "reward_margin": round(ref_r - greedy_r, 4),
+        "chosen_details": ref_det,
+        "rejected_details": greedy_det,
+    }
+
+
 def _build_reference_query_tag(prompt_rec: Dict[str, Any]) -> str:
     user_q = str(prompt_rec.get("query_text") or "")
     exp_mode = str(prompt_rec.get("expected_mode") or "hybrid").lower()
@@ -401,30 +450,36 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
 
-    # 1. Load train-only retrieval bank & encode with Mindfall-P2c-768d
-    bank_records = list(iter_jsonl(Path(args.train_bank)))
-    bank_by_id = {str(r.get("id", "")): r for r in bank_records}
-    emb_cache = out_dir / "p4_train_bank_emb_768.f32"
-    if args.retriever_dir and not args.synthetic_smoke:
-        if emb_cache.exists():
-            bank_emb = read_f32_matrix(emb_cache, dim=768, expected_rows=len(bank_records))
-        else:
-            texts = [
-                f"{r.get('symbol_path', '')}\n{r.get('content', '')}".strip()
-                for r in bank_records
-            ]
-            print(f"[online_rpo] Encoding {len(texts)} train-only bank chunks...", flush=True)
-            bank_emb = encode_texts_p2c(texts, Path(args.retriever_dir))
-            write_f32_matrix(emb_cache, bank_emb)
-        embed_query_fn: Optional[Callable[[str], np.ndarray]] = build_retriever_embedder(args.retriever_dir)
-    else:
-        bank_emb = None
+    # 1. Load train-only retrieval bank & encode with Mindfall-P2c-768d (skipped on --pairs-jsonl reload)
+    if args.pairs_jsonl:
+        prompts = []
+        bank = None
+        bank_by_id = {}
         embed_query_fn = None
+    else:
+        bank_records = list(iter_jsonl(Path(args.train_bank)))
+        bank_by_id = {str(r.get("id", "")): r for r in bank_records}
+        emb_cache = out_dir / "p4_train_bank_emb_768.f32"
+        if args.retriever_dir and not args.synthetic_smoke:
+            if emb_cache.exists():
+                bank_emb = read_f32_matrix(emb_cache, dim=768, expected_rows=len(bank_records))
+            else:
+                texts = [
+                    f"{r.get('symbol_path', '')}\n{r.get('content', '')}".strip()
+                    for r in bank_records
+                ]
+                print(f"[online_rpo] Encoding {len(texts)} train-only bank chunks...", flush=True)
+                bank_emb = encode_texts_p2c(texts, Path(args.retriever_dir))
+                write_f32_matrix(emb_cache, bank_emb)
+            embed_query_fn = build_retriever_embedder(args.retriever_dir)
+        else:
+            bank_emb = None
+            embed_query_fn = None
 
-    bank = FlatFileMemoryBank(bank_records, embeddings=bank_emb)
-    prompts = list(iter_jsonl(Path(args.rpo_prompts)))
-    rng.shuffle(prompts)
-    prompts = prompts[: args.num_prompts]
+        bank = FlatFileMemoryBank(bank_records, embeddings=bank_emb)
+        prompts = list(iter_jsonl(Path(args.rpo_prompts)))
+        rng.shuffle(prompts)
+        prompts = prompts[: args.num_prompts]
 
     if args.synthetic_smoke:
         # Pure-CPU smoke test verifying rollout scoring + pair building
@@ -527,125 +582,138 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
                 return txt[: idx + len("</mem_query>")]
         return txt
 
-    # 3. Phase A: Generate live closed-loop rollouts & build online RPO pairs
+    # 3. Phase A: Generate live closed-loop rollouts & build online RPO pairs (or reload filtered --pairs-jsonl)
     t0 = time.time()
-    model.eval()
-    model.config.use_cache = True
     online_pairs: List[Dict[str, Any]] = []
     type_a_count = 0
     type_b_count = 0
 
-    for p_idx, rec in enumerate(prompts):
-        user_q = str(rec.get("query_text") or "")
-        chat_prompt = _format_prompt(user_q)
-        def_repo = str(rec["default_repo"]) if rec.get("default_repo") else None
-
-        greedy_trace, _, ret_ids, inj_events = run_closed_loop_single(
-            chat_prompt,
-            bank,
-            lambda txt: _generate_chunk(txt, do_sample=False, max_new=220, stop_on_query=True),
-            max_hops=3,
-            top_k=args.top_k,
-            embed_query_fn=embed_query_fn,
-            default_repo=def_repo,
+    if args.pairs_jsonl:
+        pairs_path = Path(args.pairs_jsonl)
+        online_pairs = list(iter_jsonl(pairs_path))
+        type_a_count = sum(1 for p in online_pairs if p.get("pair_type") == "answer_extraction")
+        type_b_count = sum(1 for p in online_pairs if p.get("pair_type") == "query_routing")
+        print(
+            f"[online_rpo] Reloaded {len(online_pairs)} pairs from {pairs_path} (type_a={type_a_count}, type_b={type_b_count})",
+            flush=True,
         )
-        ret_recs = [bank_by_id[rid] for rid in ret_ids if rid in bank_by_id]
-        ret_texts = [str(r.get("content", "")) for r in ret_recs]
+    else:
+        model.eval()
+        model.config.use_cache = True
+        for p_idx, rec in enumerate(prompts):
+            user_q = str(rec.get("query_text") or "")
+            chat_prompt = _format_prompt(user_q)
+            def_repo = str(rec["default_repo"]) if rec.get("default_repo") else None
 
-        # Type A: Answer/action extraction candidates sharing 100% byte-identical <mem_result> prefix
-        res_matches = list(MEM_RESULT_FULL_RE.finditer(greedy_trace))
-        if res_matches and inj_events:
-            last_res = res_matches[-1]
-            prefix = greedy_trace[: last_res.end()] + "\n"
-            cands = [greedy_trace]
-            for _ in range(args.num_answer_samples):
-                tail = _generate_chunk(chat_prompt + prefix, do_sample=True, max_new=200, stop_on_query=False)
-                cands.append(prefix + tail)
-            ref_tail = build_grounded_reference_tail(rec, last_res.group(0), ret_recs)
-            cands.append(prefix + ref_tail)
-            pair_a = select_best_pair_from_candidates(
-                rec,
-                cands,
-                ret_ids,
-                ret_texts,
-                min_margin=args.min_margin,
-                require_identical_evidence=True,
-                injection_events=inj_events,
+            greedy_trace, _, ret_ids, inj_events = run_closed_loop_single(
+                chat_prompt,
+                bank,
+                lambda txt: _generate_chunk(txt, do_sample=False, max_new=220, stop_on_query=True),
+                max_hops=3,
+                top_k=args.top_k,
+                embed_query_fn=embed_query_fn,
+                default_repo=def_repo,
             )
-            if pair_a is not None:
-                online_pairs.append(pair_a)
-                type_a_count += 1
+            ret_recs = [bank_by_id[rid] for rid in ret_ids if rid in bank_by_id]
+            ret_texts = [str(r.get("content", "")) for r in ret_recs]
 
-        # Type B: Query routing & conciseness pair if greedy query had a defect
-        greedy_r, greedy_det = score_online_rollout(
-            rec, greedy_trace, retrieved_ids=ret_ids, retrieved_texts=ret_texts, injection_events=inj_events
-        )
-        has_q_defect = bool(
-            greedy_det.get("invalid_query")
-            or greedy_det.get("overlong_query")
-            or greedy_det.get("leaked_scope")
-            or greedy_det.get("as_of_exact") is False
-        )
-        if has_q_defect:
-            ref_q = _build_reference_query_tag(rec)
-            # Execute reference query on live train-only bank
-            q_list = parse_mem_queries(ref_q)
-            ref_hits = (
-                bank.search(
-                    query_text=q_list[0].body,
-                    mode=q_list[0].mode or "hybrid",
-                    as_of=q_list[0].as_of,
-                    query_vec=embed_query_fn(q_list[0].body) if embed_query_fn else None,
-                    top_k=args.top_k,
-                    default_repo=def_repo,
+            # Type A: Answer/action extraction candidates sharing 100% byte-identical <mem_result> prefix
+            res_matches = list(MEM_RESULT_FULL_RE.finditer(greedy_trace))
+            if res_matches and inj_events:
+                last_res = res_matches[-1]
+                prefix = greedy_trace[: last_res.end()] + "\n"
+                cands = [greedy_trace]
+                for _ in range(args.num_answer_samples):
+                    tail = _generate_chunk(chat_prompt + prefix, do_sample=True, max_new=200, stop_on_query=False)
+                    cands.append(prefix + tail)
+                ref_tail = build_grounded_reference_tail(rec, last_res.group(0), ret_recs)
+                cands.append(prefix + ref_tail)
+                pair_a = select_best_pair_from_candidates(
+                    rec,
+                    cands,
+                    ret_ids,
+                    ret_texts,
+                    min_margin=args.min_margin,
+                    require_identical_evidence=True,
+                    injection_events=inj_events,
                 )
-                if q_list and q_list[0].valid
-                else []
+                if pair_a is not None:
+                    online_pairs.append(pair_a)
+                    type_a_count += 1
+
+            # Type B: Query routing & conciseness pair if greedy query had a defect
+            greedy_r, greedy_det = score_online_rollout(
+                rec, greedy_trace, retrieved_ids=ret_ids, retrieved_texts=ret_texts, injection_events=inj_events
             )
-            res_lines = ["<mem_result>"]
-            for h in ref_hits:
-                res_lines.append(
-                    f'[mem:{h["id"]} kind="{h.get("memory_kind","note")}" symbol="{h.get("symbol_path","")}" state="active"]\n'
-                    f'{h.get("content","")}\n[/mem:{h["id"]}]'
+            has_q_defect = bool(
+                greedy_det.get("invalid_query")
+                or greedy_det.get("overlong_query")
+                or greedy_det.get("leaked_scope")
+                or greedy_det.get("as_of_exact") is False
+            )
+            if has_q_defect:
+                ref_q = _build_reference_query_tag(rec)
+                # Execute reference query on live train-only bank
+                q_list = parse_mem_queries(ref_q)
+                ref_hits = (
+                    bank.search(
+                        query_text=q_list[0].body,
+                        mode=q_list[0].mode or "hybrid",
+                        as_of=q_list[0].as_of,
+                        query_vec=embed_query_fn(q_list[0].body) if embed_query_fn else None,
+                        top_k=args.top_k,
+                        default_repo=def_repo,
+                    )
+                    if q_list and q_list[0].valid
+                    else []
                 )
-            if not ref_hits:
-                res_lines.append("(no matching memories)")
-            res_lines.append("</mem_result>")
-            ref_res_xml = "\n".join(res_lines)
-            ref_tail = build_grounded_reference_tail(rec, ref_res_xml, ref_hits)
-            ref_full = f"{ref_q}\n{ref_res_xml}\n{ref_tail}"
-            pair_b = select_best_pair_from_candidates(
-                rec,
-                [ref_full, greedy_trace],
-                retrieved_ids=None,
-                retrieved_texts=None,
-                min_margin=args.min_margin,
-                require_identical_evidence=False,
-            )
-            if pair_b is not None:
-                online_pairs.append(pair_b)
-                type_b_count += 1
+                res_lines = ["<mem_result>"]
+                for h in ref_hits:
+                    res_lines.append(
+                        f'[mem:{h["id"]} kind="{h.get("memory_kind","note")}" symbol="{h.get("symbol_path","")}" state="active"]\n'
+                        f'{h.get("content","")}\n[/mem:{h["id"]}]'
+                    )
+                if not ref_hits:
+                    res_lines.append("(no matching memories)")
+                res_lines.append("</mem_result>")
+                ref_res_xml = "\n".join(res_lines)
+                ref_tail = build_grounded_reference_tail(rec, ref_res_xml, ref_hits)
+                ref_prefix = f"{ref_q}\n{ref_res_xml}\n"
+                ref_full = f"{ref_prefix}{ref_tail}"
+                pair_b = build_type_b_routing_pair(
+                    rec,
+                    ref_full,
+                    ref_hits,
+                    len(ref_prefix),
+                    greedy_trace,
+                    greedy_r,
+                    greedy_det,
+                    min_margin=args.min_margin,
+                )
+                if pair_b is not None:
+                    online_pairs.append(pair_b)
+                    type_b_count += 1
 
-        if (p_idx + 1) % 50 == 0 or (p_idx + 1) == len(prompts):
-            print(
-                json.dumps(
-                    {
-                        "event": "online_rollout_progress",
-                        "prompts_done": p_idx + 1,
-                        "prompts_total": len(prompts),
-                        "pairs_built": len(online_pairs),
-                        "type_a": type_a_count,
-                        "type_b": type_b_count,
-                        "elapsed_s": round(time.time() - t0, 1),
-                    }
-                ),
-                flush=True,
-            )
+            if (p_idx + 1) % 50 == 0 or (p_idx + 1) == len(prompts):
+                print(
+                    json.dumps(
+                        {
+                            "event": "online_rollout_progress",
+                            "prompts_done": p_idx + 1,
+                            "prompts_total": len(prompts),
+                            "pairs_built": len(online_pairs),
+                            "type_a": type_a_count,
+                            "type_b": type_b_count,
+                            "elapsed_s": round(time.time() - t0, 1),
+                        }
+                    ),
+                    flush=True,
+                )
 
-    pairs_path = out_dir / "online_rpo_pairs.jsonl"
-    with open(pairs_path, "w", encoding="utf-8") as fh:
-        for p in online_pairs:
-            fh.write(json.dumps(p) + "\n")
+        pairs_path = out_dir / "online_rpo_pairs.jsonl"
+        with open(pairs_path, "w", encoding="utf-8") as fh:
+            for p in online_pairs:
+                fh.write(json.dumps(p) + "\n")
 
     if not online_pairs:
         raise RuntimeError("Online RPO generated 0 qualifying preference pairs!")
@@ -834,6 +902,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--rpo-grad-accum", type=int, default=8)
     p.add_argument("--bf16", action="store_true", default=True)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--pairs-jsonl", type=str, default=None, help="Reload pre-built/filtered online_rpo_pairs.jsonl and skip Phase A")
     p.add_argument("--synthetic-smoke", action="store_true")
     return p
 

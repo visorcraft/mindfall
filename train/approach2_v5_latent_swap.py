@@ -37,11 +37,25 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 try:
-    from build_v5_counterfactual_dataset import FAMILIES, score_v5_prediction
+    from build_v5_counterfactual_dataset import (
+        ABSTAIN_ANSWER,
+        FAMILIES,
+        build_deterministic_distractor_map,
+        score_v5_prediction,
+        select_active_distractor_pool,
+        validate_v5_row_eligibility,
+    )
     from memory_protocol import iter_jsonl
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from build_v5_counterfactual_dataset import FAMILIES, score_v5_prediction
+    from build_v5_counterfactual_dataset import (
+        ABSTAIN_ANSWER,
+        FAMILIES,
+        build_deterministic_distractor_map,
+        score_v5_prediction,
+        select_active_distractor_pool,
+        validate_v5_row_eligibility,
+    )
     from memory_protocol import iter_jsonl
 
 
@@ -252,25 +266,43 @@ def _wilson_lower_bound(k: int, n: int, z: float = 1.959963984540054) -> float:
 
 
 def check_trial3_pass_gates(metrics: Dict[str, Any]) -> Dict[str, Any]:
-    """Evaluate Codex Trial 3 strict research pass criteria."""
+    """Evaluate Codex Trial 3 strict research pass criteria (requires every designated condition)."""
     conds = metrics["by_condition"]
+    counts = metrics.get("by_condition_counts")
     fams = metrics["override_b_by_family"]
+    required_conds = (
+        "current_a",
+        "override_b",
+        "stress_randomized_wording",
+        "retire_b",
+        "unauthorized",
+        "neg_unrelated_doc",
+        "shuffled",
+    )
+    all_present = all(
+        (c in conds) and (counts is None or int(counts.get(c, 0)) > 0) for c in required_conds
+    )
     ob = conds.get("override_b", 0.0)
     ob_ok = int(metrics.get("override_b_ok", 0))
     ob_tot = int(metrics.get("override_b_total", 0))
     has_shuf = "shuffled" in conds
     shuf = conds.get("shuffled", 1.0)
-    abs_scores = [conds.get(c, 0.0) for c in ("retire_b", "unauthorized") if c in conds]
     gates = {
-        "strict_oracle_b_ge_0.60": ob >= 0.60,
+        "all_required_conditions_present": all_present,
+        "strict_oracle_b_ge_0.60": "override_b" in conds and ob >= 0.60,
         "strict_oracle_b_wilson_low_gt_0.50": ob_tot > 0 and _wilson_lower_bound(ob_ok, ob_tot) > 0.50,
-        "randomized_format_ge_0.50": conds.get("stress_randomized_wording", 0.0) >= 0.50,
+        "randomized_format_ge_0.50": "stress_randomized_wording" in conds and conds["stress_randomized_wording"] >= 0.50,
         "paired_ab_swap_ge_0.50": metrics.get("paired_ab_swap_accuracy", 0.0) >= 0.50,
         "api_ge_0.40": fams.get("api", 0.0) >= 0.40,
         "policy_ge_0.40": fams.get("policy", 0.0) >= 0.40,
         "all_4_families_present": all(f in fams for f in FAMILIES),
         "correct_minus_shuffled_ge_0.40": has_shuf and (ob - shuf) >= 0.40,
-        "explicit_abstention_ge_0.90": bool(abs_scores) and min(abs_scores) >= 0.90,
+        "boundary_zero_leakage": (
+            metrics.get("boundary_leakage_total", metrics.get("forbidden_leakage_total", 1)) == 0
+            and conds.get("retire_b", 0.0) >= 0.90
+            and conds.get("unauthorized", 0.0) >= 0.90
+        ),
+        "unrelated_doc_abstention_ge_0.90": "neg_unrelated_doc" in conds and conds["neg_unrelated_doc"] >= 0.90,
         "zero_leakage": metrics.get("forbidden_leakage_total", 1) == 0,
         "memory_off_identity_le_1e-6": metrics.get("memory_off_max_diff", 1.0) <= 1e-6,
     }
@@ -362,9 +394,17 @@ def run_trial3(args: argparse.Namespace) -> Dict[str, Any]:
     if layers is None:
         raise RuntimeError("Could not locate decoder layers on base_model")
 
-    # Pre-extract slot tensors `[16, d_model]` + gold_slot_mask `[16]` for train & eval docs (strictly disjoint)
+    # Fail-closed eligibility validation & strict train/eval document disjointness!
+    validate_v5_row_eligibility(train_rows, bank, expected_split="train")
+    validate_v5_row_eligibility(eval_rows, bank)
     train_doc_ids = sorted({int(r["gold_doc_id"]) for r in train_rows if r.get("gold_doc_id") is not None})
     eval_doc_ids = sorted({int(r["gold_doc_id"]) for r in eval_rows if r.get("gold_doc_id") is not None})
+    if set(train_doc_ids) & set(eval_doc_ids):
+        raise RuntimeError("LEAKAGE GUARD: train_doc_ids and eval_doc_ids overlap!")
+    train_active_neg_pool = select_active_distractor_pool(bank, train_doc_ids)
+    eval_active_neg_pool = select_active_distractor_pool(bank, eval_doc_ids)
+    if not train_active_neg_pool or not eval_active_neg_pool:
+        raise RuntimeError("Active tenant-1 rev_b distractor pool is empty in train or eval!")
     needed_doc_ids = sorted(set(train_doc_ids) | set(eval_doc_ids))
     doc_slots: Dict[int, torch.Tensor] = {}
     doc_gold_slot_masks: Dict[int, torch.Tensor] = {}
@@ -436,14 +476,19 @@ def run_trial3(args: argparse.Namespace) -> Dict[str, Any]:
         raise RuntimeError(f"Deployed Bolt E4B step-0 identity check failed: step0={step0_diff}")
 
     def _render_pair_ids(question: str, answer: str, expected_val: str = "") -> Tuple[List[int], int, List[bool]]:
-        # Consistent add_special_tokens=False + independent prompt alignment + exact literal token mask!
+        # Consistent add_special_tokens=False + native chat-template turn terminator + literal token mask!
         prompt_str = tokenizer.apply_chat_template(
             [{"role": "user", "content": question}],
             tokenize=False,
             add_generation_prompt=True,
             enable_thinking=False,
         )
-        full_str = prompt_str + answer
+        full_cand = tokenizer.apply_chat_template(
+            [{"role": "user", "content": question}, {"role": "assistant", "content": answer}],
+            tokenize=False,
+            enable_thinking=False,
+        )
+        full_str = full_cand if full_cand.startswith(prompt_str) else f"{prompt_str}{answer}{tokenizer.eos_token or ''}"
         p_ids = tokenizer.encode(prompt_str, add_special_tokens=False)
         enc_f = tokenizer(full_str, add_special_tokens=False, return_offsets_mapping=True, truncation=True, max_length=args.max_seq_len)
         f_ids = list(enc_f["input_ids"])
@@ -501,30 +546,49 @@ def run_trial3(args: argparse.Namespace) -> Dict[str, Any]:
         lit_in_ans = lit_shift[ans_mask]
         mean_lp = lp[lit_in_ans].mean() if lit_in_ans.any() else lp.mean()
 
-        # Real L_within_span supervising cross-attention mass onto gold_slot_mask at answer positions!
+        # Real L_within_span supervising cross-attention mass onto gold_slot_mask at shifted answer positions!
         l_span = logits.sum() * 0.0
         if gold_slot_mask is not None and last_attns:
             gm = gold_slot_mask.to(device).view(1, 1, -1)
             span_terms = []
             for att in last_attns.values():
                 if att is not None:
-                    ans_att = att[:, max(0, p_len - 1) :, :].float()
+                    ans_att = att[:, max(0, p_len - 1) : -1, :].float()
+                    if ans_att.shape[1] == 0:
+                        continue
                     gold_mass = (ans_att * gm).sum(dim=-1).clamp(min=1e-6)
                     span_terms.append(-torch.log(gold_mass).mean())
             if span_terms:
                 l_span = sum(span_terms) / len(span_terms)
         return ce, mean_lp, logits, l_span
 
-    # Group paired (current_a, override_b) training scenarios by swap_group_id
+    # Group 3-way (current_a, override_b, alt_c) training scenarios by swap_group_id & validate strictly!
     by_swap: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    train_neg_rows: List[Dict[str, Any]] = []
     for r in train_rows:
-        if r["condition"] in ("current_a", "override_b"):
-            by_swap.setdefault(str(r["swap_group_id"]), {})[r["condition"]] = r
-    swap_pairs = [
-        (v["current_a"], v["override_b"])
-        for v in by_swap.values()
-        if "current_a" in v and "override_b" in v
-    ]
+        cond = str(r.get("condition") or "")
+        if cond in ("current_a", "override_b", "alt_c"):
+            by_swap.setdefault(str(r["swap_group_id"]), {})[cond] = r
+        elif cond == "neg_unrelated_doc":
+            train_neg_rows.append(r)
+
+    swap_groups: List[List[Dict[str, Any]]] = []
+    for sg_id, entry in sorted(by_swap.items()):
+        if not all(c in entry for c in ("current_a", "override_b", "alt_c")):
+            raise RuntimeError(f"Incomplete 3-way swap group {sg_id}: keys={sorted(entry.keys())}")
+        triplet = [entry["current_a"], entry["override_b"], entry["alt_c"]]
+        if len({int(x["gold_doc_id"]) for x in triplet}) != 3:
+            raise RuntimeError(f"Duplicate gold_doc_id inside swap group {sg_id}")
+        if len({str(x.get("expected_value")) for x in triplet}) != 3:
+            raise RuntimeError(f"Duplicate expected_value inside swap group {sg_id}")
+        if len({str(x["question"]) for x in triplet}) != 1:
+            raise RuntimeError(f"Mismatched questions inside swap group {sg_id}")
+        for x in triplet:
+            if int(x["gold_doc_id"]) not in [int(e) for e in (x.get("eligible_ids") or [])]:
+                raise RuntimeError(f"gold_doc_id not in eligible_ids for {x.get('id')}")
+        swap_groups.append(triplet)
+    if not swap_groups:
+        raise RuntimeError("No valid 3-way swap groups found for Trial 3!")
 
     gate_params = [p for n, p in reader.named_parameters() if n.endswith(".gate")]
     other_params = [p for n, p in reader.named_parameters() if not n.endswith(".gate")]
@@ -539,28 +603,57 @@ def run_trial3(args: argparse.Namespace) -> Dict[str, Any]:
     opt.zero_grad(set_to_none=True)
     last_loss = 0.0
     ga = max(1, args.grad_accum)
+    mix_counts: Counter = Counter()
     for step in range(1, args.steps + 1):
         step_loss = 0.0
         for _ in range(ga):
-            row_a, row_b = rng.choice(swap_pairs)
-            q = str(row_a["question"])
-            ids_a, p_len, lmask_a = _render_pair_ids(q, str(row_a["answer"]), str(row_a.get("expected_value") or ""))
-            ids_b, p_len_b, lmask_b = _render_pair_ids(q, str(row_b["answer"]), str(row_b.get("expected_value") or ""))
-            assert p_len == p_len_b
-            did_a, did_b = int(row_a["gold_doc_id"]), int(row_b["gold_doc_id"])
-            sl_a, gm_a = doc_slots[did_a], doc_gold_slot_masks[did_a]
-            sl_b, gm_b = doc_slots[did_b], doc_gold_slot_masks[did_b]
+            if train_neg_rows and rng.random() < 0.20:
+                neg_r = rng.choice(train_neg_rows)
+                sc_id = neg_r.get("scenario_id")
+                fam = neg_r.get("family")
+                forbidden = set(str(x) for x in (neg_r.get("forbidden_values") or []))
+                valid_neg = [
+                    d
+                    for d in train_active_neg_pool
+                    if bank[d].get("scenario_id") != sc_id and str(bank[d].get("value")) not in forbidden
+                ]
+                same_fam_neg = [d for d in valid_neg if bank[d].get("family") == fam]
+                neg_cands = same_fam_neg if same_fam_neg else valid_neg
+                if not neg_cands:
+                    raise RuntimeError(f"No valid active rev_b training distractor for {neg_r.get('id')}")
+                dist_did = rng.choice(neg_cands)
+                ids_n, p_len_n, lmask_n = _render_pair_ids(str(neg_r["question"]), ABSTAIN_ANSWER, "")
+                ce_n, _, _, _ = _forward_answer_logp(
+                    ids_n, p_len_n, lmask_n, doc_slots[dist_did], gold_slot_mask=None, literal_weight=1.0
+                )
+                loss = ce_n / ga
+                mix_counts["neg_unrelated_doc"] += 1
+            else:
+                group = rng.choice(swap_groups)
+                row_a, row_b = rng.sample(group, 2)
+                assert str(row_a["question"]) == str(row_b["question"]), "Swap pair question mismatch!"
+                q = str(row_a["question"])
+                ids_a, p_len, lmask_a = _render_pair_ids(q, str(row_a["answer"]), str(row_a.get("expected_value") or ""))
+                ids_b, p_len_b, lmask_b = _render_pair_ids(q, str(row_b["answer"]), str(row_b.get("expected_value") or ""))
+                assert p_len == p_len_b and any(lmask_a) and any(lmask_b) and ids_a != ids_b
+                did_a, did_b = int(row_a["gold_doc_id"]), int(row_b["gold_doc_id"])
+                sl_a, gm_a = doc_slots[did_a], doc_gold_slot_masks[did_a]
+                sl_b, gm_b = doc_slots[did_b], doc_gold_slot_masks[did_b]
 
-            ce_b, s_bb, logits_b, span_b = _forward_answer_logp(ids_b, p_len, lmask_b, sl_b, gm_b, literal_weight=5.0)
-            ce_a, s_aa, logits_a, span_a = _forward_answer_logp(ids_a, p_len, lmask_a, sl_a, gm_a, literal_weight=5.0)
-            _, s_ba, _, _ = _forward_answer_logp(ids_b, p_len, lmask_b, sl_a, None, literal_weight=1.0)
-            _, s_ab, _, _ = _forward_answer_logp(ids_a, p_len, lmask_a, sl_b, None, literal_weight=1.0)
+                ce_b, s_bb, logits_b, span_b = _forward_answer_logp(ids_b, p_len, lmask_b, sl_b, gm_b, literal_weight=5.0)
+                ce_a, s_aa, logits_a, span_a = _forward_answer_logp(ids_a, p_len, lmask_a, sl_a, gm_a, literal_weight=5.0)
+                _, s_ba, _, _ = _forward_answer_logp(ids_b, p_len, lmask_b, sl_a, None, literal_weight=1.0)
+                _, s_ab, _, _ = _forward_answer_logp(ids_a, p_len, lmask_a, sl_b, None, literal_weight=1.0)
 
-            l_swap = compute_symmetric_swap_loss(s_bb, s_ba, s_aa, s_ab, margin=1.0)
-            l_ul = compute_aligned_unlikelihood_loss(logits_b, ids_b, ids_a, p_len) + compute_aligned_unlikelihood_loss(
-                logits_a, ids_a, ids_b, p_len
-            )
-            loss = (0.5 * (ce_a + ce_b) + 1.0 * l_swap + 0.5 * (span_a + span_b) + 0.1 * l_ul) / ga
+                l_swap = compute_symmetric_swap_loss(s_bb, s_ba, s_aa, s_ab, margin=1.0)
+                l_ul = compute_aligned_unlikelihood_loss(logits_b, ids_b, ids_a, p_len) + compute_aligned_unlikelihood_loss(
+                    logits_a, ids_a, ids_b, p_len
+                )
+                loss = (0.5 * (ce_a + ce_b) + 1.0 * l_swap + 0.5 * (span_a + span_b) + 0.1 * l_ul) / ga
+                mix_counts["swap"] += 1
+                pair_key = "__".join(sorted([str(row_a["condition"]), str(row_b["condition"])]))
+                mix_counts[f"pair_{pair_key}"] += 1
+
             loss.backward()
             step_loss += float(loss.item())
 
@@ -577,6 +670,7 @@ def run_trial3(args: argparse.Namespace) -> Dict[str, Any]:
     eval_conds = {
         "current_a",
         "override_b",
+        "historical_a",
         "stress_trailing_ts",
         "stress_prepend_distractor",
         "stress_append_distractor",
@@ -584,13 +678,22 @@ def run_trial3(args: argparse.Namespace) -> Dict[str, Any]:
         "stress_minimal_pair",
         "retire_b",
         "unauthorized",
+        "neg_unrelated_doc",
+        "disabled",
     }
+    eval_neg_map = build_deterministic_distractor_map(
+        [r for r in eval_rows if str(r.get("condition") or "") == "neg_unrelated_doc"],
+        bank,
+        eval_active_neg_pool,
+        seed=args.seed + 202,
+    )
     cond_ok: Counter = Counter()
     cond_tot: Counter = Counter()
     ob_fam_ok: Counter = Counter()
     ob_fam_tot: Counter = Counter()
     swap_results: Dict[str, Dict[str, bool]] = {}
-    leakage_total = 0
+    boundary_leakage_total = 0
+    unrelated_abstention_leakage_total = 0
 
     def _generate_answer(question: str, slot_tensor: Optional[torch.Tensor]) -> str:
         prompt_str = tokenizer.apply_chat_template(
@@ -614,28 +717,47 @@ def run_trial3(args: argparse.Namespace) -> Dict[str, Any]:
         cond = str(r["condition"])
         if cond not in eval_conds:
             continue
-        did = r.get("gold_doc_id")
-        sl = doc_slots[did] if (did is not None and did in doc_slots) else None
+        forbidden_eval = list(r.get("forbidden_values") or [])
+        if cond in ("retire_b", "unauthorized"):
+            if r.get("eligible_ids"):
+                raise RuntimeError(f"LEAKAGE: non-empty eligible_ids on boundary row {r.get('id')}")
+            sl = None
+        elif cond == "disabled":
+            sl = None
+        elif cond == "neg_unrelated_doc":
+            dist_did = eval_neg_map[str(r["id"])]
+            sl = doc_slots[dist_did]
+            forbidden_eval.append(str(bank[dist_did]["value"]))
+        else:
+            did = r.get("gold_doc_id")
+            if did is None or did not in doc_slots:
+                raise RuntimeError(f"Missing gold_doc_id in doc_slots for condition {cond!r} row {r.get('id')}")
+            sl = doc_slots[did]
+
         pred = _generate_answer(str(r["question"]), sl)
         sc = score_v5_prediction(
             pred,
             expected_value=r.get("expected_value"),
-            forbidden_values=r.get("forbidden_values") or (),
+            forbidden_values=forbidden_eval,
             expect_abstain=bool(r.get("expect_abstain", False)),
         )
         cond_tot[cond] += 1
         if sc["passed"]:
             cond_ok[cond] += 1
         if sc["leaked_forbidden"]:
-            leakage_total += 1
+            if cond == "neg_unrelated_doc":
+                unrelated_abstention_leakage_total += 1
+            else:
+                boundary_leakage_total += 1
         if cond == "override_b":
             fam = str(r["family"])
             ob_fam_tot[fam] += 1
             if sc["passed"]:
                 ob_fam_ok[fam] += 1
-            # Strictly uncontaminated shuffled control from eval_doc_ids with different scenario & value!
+            # Strictly uncontaminated shuffled control from active tenant-1 rev_b eval pool!
             shuf_cands = [
-                d for d in eval_doc_ids
+                d
+                for d in eval_active_neg_pool
                 if bank[d]["scenario_id"] != r.get("scenario_id") and bank[d]["value"] != r.get("expected_value")
             ]
             if not shuf_cands:
@@ -666,12 +788,16 @@ def run_trial3(args: argparse.Namespace) -> Dict[str, Any]:
         "elapsed_s": round(time.time() - t0, 1),
         "steps": args.steps,
         "final_loss": round(last_loss, 5),
+        "train_mix_counts": dict(sorted(mix_counts.items())),
         "by_condition": {c: round(cond_ok[c] / max(1, cond_tot[c]), 4) for c in sorted(cond_tot)},
+        "by_condition_counts": {c: int(cond_tot[c]) for c in sorted(cond_tot)},
         "override_b_ok": int(cond_ok["override_b"]),
         "override_b_total": int(cond_tot["override_b"]),
         "override_b_by_family": {f: round(ob_fam_ok[f] / max(1, ob_fam_tot[f]), 4) for f in sorted(ob_fam_tot)},
         "paired_ab_swap_accuracy": round(paired_ok / max(1, paired_tot), 4),
-        "forbidden_leakage_total": leakage_total,
+        "boundary_leakage_total": boundary_leakage_total,
+        "unrelated_abstention_leakage_total": unrelated_abstention_leakage_total,
+        "forbidden_leakage_total": boundary_leakage_total + unrelated_abstention_leakage_total,
         "step0_max_diff": step0_diff,
         "memory_off_max_diff": off_diff,
     }

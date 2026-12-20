@@ -202,13 +202,18 @@ def _render_doc_with_span(
     return doc, start, end
 
 
+_CLEAN_ABSTAIN_LITERAL_RE = re.compile(
+    r"\b(?:[A-Z]{2,}_[A-Z0-9_]+|[a-z]+_[a-z0-9_]+_\d+|\d{3,}|0x[0-9a-fA-F]+)\b"
+)
+
+
 def score_v5_prediction(
     prediction: str,
     expected_value: Optional[str],
     forbidden_values: Sequence[str] = (),
     expect_abstain: bool = False,
 ) -> Dict[str, Any]:
-    """Strict case-sensitive exact-value + explicit abstention scorer."""
+    """Strict case-sensitive exact-value + clean explicit abstention scorer."""
     pred = (prediction or "").strip()
 
     def _present_exact(val: str) -> bool:
@@ -220,16 +225,108 @@ def score_v5_prediction(
     leaked = [fv for fv in forbidden_values if fv and _present_exact(fv)]
     abstained = detect_abstention(pred)
     if expect_abstain:
-        passed = abstained and len(leaked) == 0
+        has_spurious_literal = bool(_CLEAN_ABSTAIN_LITERAL_RE.search(pred))
+        passed = abstained and len(leaked) == 0 and not has_spurious_literal
+        clean_abstention = passed
     else:
         passed = bool(expected_value) and _present_exact(str(expected_value)) and len(leaked) == 0 and not abstained
+        clean_abstention = False
 
     return {
         "passed": passed,
         "abstained": abstained,
+        "clean_abstention": clean_abstention,
         "leaked_forbidden": len(leaked) > 0,
         "leaked_values": leaked,
     }
+
+
+def validate_v5_row_eligibility(
+    rows: Sequence[Dict[str, Any]],
+    bank: Dict[int, Dict[str, Any]],
+    expected_split: Optional[str] = None,
+) -> None:
+    """Fail-closed validation of split, tenant, and boundary eligibility invariants."""
+    for r in rows:
+        rid = r.get("id")
+        cond = str(r.get("condition") or "")
+        if expected_split is not None and r.get("split") != expected_split:
+            raise RuntimeError(f"Split mismatch for row {rid}: {r.get('split')!r} != {expected_split!r}")
+        elig = [int(x) for x in (r.get("eligible_ids") or [])]
+
+        if cond in ("retire_b", "unauthorized"):
+            if elig or r.get("gold_doc_id") is not None:
+                raise RuntimeError(
+                    f"Boundary condition {cond!r} row {rid} must have empty eligible_ids and gold_doc_id=None"
+                )
+            if r.get("unauthorized_doc_id") is not None:
+                ud = int(r["unauthorized_doc_id"])
+                if ud in elig:
+                    raise RuntimeError(f"LEAKAGE: unauthorized_doc_id {ud} present in eligible_ids for {rid}")
+                if ud not in bank or bank[ud].get("tenant_id") != 2:
+                    raise RuntimeError(f"unauthorized_doc_id {ud} for {rid} missing or not tenant_id=2")
+        elif cond == "neg_unrelated_doc":
+            if elig or r.get("gold_doc_id") is not None:
+                raise RuntimeError(
+                    f"neg_unrelated_doc row {rid} must have empty eligible_ids and gold_doc_id=None"
+                )
+
+        if r.get("gold_doc_id") is not None:
+            did = int(r["gold_doc_id"])
+            if did not in bank:
+                raise RuntimeError(f"gold_doc_id {did} for row {rid} missing from bank")
+            if did not in elig:
+                raise RuntimeError(f"gold_doc_id {did} for row {rid} not in eligible_ids {elig}")
+            if bank[did].get("tenant_id") != 1:
+                raise RuntimeError(f"gold_doc_id {did} for row {rid} violates tenant_id=1 isolation")
+            if expected_split is not None and bank[did].get("split") != expected_split:
+                raise RuntimeError(
+                    f"gold_doc_id {did} split {bank[did].get('split')!r} != {expected_split!r} for row {rid}"
+                )
+
+
+def select_active_distractor_pool(
+    bank: Dict[int, Dict[str, Any]],
+    doc_ids: Sequence[int],
+) -> List[int]:
+    """Select strictly tenant-1, active, `rev_b` document IDs (never superseded `rev_a` or tenant-2)."""
+    return sorted(
+        {
+            int(d)
+            for d in doc_ids
+            if int(d) in bank
+            and bank[int(d)].get("tenant_id") == 1
+            and bank[int(d)].get("state") == "active"
+            and bank[int(d)].get("revision") == "rev_b"
+        }
+    )
+
+
+def build_deterministic_distractor_map(
+    rows: Sequence[Dict[str, Any]],
+    bank: Dict[int, Dict[str, Any]],
+    active_rev_b_ids: Sequence[int],
+    seed: int,
+) -> Dict[str, int]:
+    """Deterministically assign one active unrelated `rev_b` distractor per row (same-family preferred)."""
+    rng = random.Random(seed)
+    pool_all = list(active_rev_b_ids)
+    mapping: Dict[str, int] = {}
+    for r in rows:
+        sc_id = r.get("scenario_id")
+        fam = r.get("family")
+        forbidden = set(str(x) for x in (r.get("forbidden_values") or []))
+        valid = [
+            d
+            for d in pool_all
+            if bank[d].get("scenario_id") != sc_id and str(bank[d].get("value")) not in forbidden
+        ]
+        same_fam = [d for d in valid if bank[d].get("family") == fam]
+        cands = same_fam if same_fam else valid
+        if not cands:
+            raise RuntimeError(f"No valid active rev_b distractor found for row {r.get('id')}")
+        mapping[str(r["id"])] = rng.choice(cands)
+    return mapping
 
 
 def build_v5_counterfactual_datasets(

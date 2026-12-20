@@ -1815,6 +1815,133 @@ class TestApproach2V5MicroTrials(unittest.TestCase):
             self.assertEqual(rep["step0_max_diff"], 0.0)
             self.assertEqual(rep["memory_off_max_diff"], 0.0)
 
+    def test_v5_codex_prelaunch_clean_abstention_eligibility_and_gates(self):
+        import torch
+        import build_v5_counterfactual_dataset as bv5
+        import approach2_v5_literal_channel as t2
+        import approach2_v5_latent_swap as t3
+        import run_online_rpo as rpo
+
+        # 1. Clean abstention MUST reject trailing copied literals even if not in forbidden_values
+        bad_abs = bv5.score_v5_prediction(
+            f"{bv5.ABSTAIN_ANSWER} Perhaps POL_LEAK_99.", None, ["456"], expect_abstain=True
+        )
+        self.assertFalse(bad_abs["passed"])
+        self.assertFalse(bad_abs["clean_abstention"])
+        good_abs = bv5.score_v5_prediction(bv5.ABSTAIN_ANSWER, None, ["456"], expect_abstain=True)
+        self.assertTrue(good_abs["passed"])
+        self.assertTrue(good_abs["clean_abstention"])
+
+        # 2. Eligibility validator + active tenant-1 rev_b distractor pool + deterministic mapping
+        data = bv5.build_v5_counterfactual_datasets(n_train=8, n_dev=4, n_eval=4, seed=7)
+        bank_by_id = {int(r["id"]): r for r in data["bank"]}
+        bv5.validate_v5_row_eligibility(data["train"], bank_by_id, expected_split="train")
+        bv5.validate_v5_row_eligibility(data["eval_same_dist"], bank_by_id)
+        eval_doc_ids = sorted({int(r["gold_doc_id"]) for r in data["eval_same_dist"] if r.get("gold_doc_id") is not None})
+        pool = bv5.select_active_distractor_pool(bank_by_id, eval_doc_ids)
+        self.assertTrue(pool)
+        for d in pool:
+            self.assertEqual(bank_by_id[d]["tenant_id"], 1)
+            self.assertEqual(bank_by_id[d]["state"], "active")
+            self.assertEqual(bank_by_id[d]["revision"], "rev_b")
+        neg_rows = [r for r in data["eval_same_dist"] if r["condition"] == "neg_unrelated_doc"]
+        m1 = bv5.build_deterministic_distractor_map(neg_rows, bank_by_id, pool, seed=244)
+        m2 = bv5.build_deterministic_distractor_map(neg_rows, bank_by_id, pool, seed=244)
+        self.assertEqual(m1, m2)
+        for nr in neg_rows:
+            chosen = bank_by_id[m1[str(nr["id"])]]
+            self.assertNotEqual(chosen["scenario_id"], nr["scenario_id"])
+            self.assertNotIn(str(chosen["value"]), set(str(x) for x in (nr.get("forbidden_values") or [])))
+
+        # Reject unauthorized doc sneaking into eligible_ids
+        bad_unauth = dict(next(r for r in data["eval_same_dist"] if r["condition"] == "unauthorized"))
+        bad_unauth["eligible_ids"] = [bad_unauth["unauthorized_doc_id"]]
+        with self.assertRaises(RuntimeError):
+            bv5.validate_v5_row_eligibility([bad_unauth], bank_by_id)
+
+        # 3. Trial 2 & 3 pass gates MUST fail closed when abstention conditions are missing
+        t2_missing = {
+            "by_condition": {
+                "current_a": 1.0,
+                "override_b": 1.0,
+                "stress_randomized_wording": 1.0,
+                "stress_prepend_distractor": 1.0,
+                "stress_append_distractor": 1.0,
+                "retire_b": 1.0,
+                "unauthorized": 1.0,
+                # missing neg_unrelated_doc!
+            },
+            "override_b_by_family": {f: 1.0 for f in bv5.FAMILIES},
+            "paired_ab_swap_accuracy": 1.0,
+            "boundary_leakage_total": 0,
+            "forbidden_leakage_total": 0,
+            "memory_off_max_diff": 0.0,
+        }
+        self.assertFalse(t2.check_trial2_pass_gates(t2_missing)["all_passed"])
+        t2_missing["by_condition"]["neg_unrelated_doc"] = 1.0
+        self.assertTrue(t2.check_trial2_pass_gates(t2_missing)["all_passed"])
+
+        t3_missing = {
+            "by_condition": {
+                "current_a": 0.8,
+                "override_b": 0.8,
+                "stress_randomized_wording": 0.7,
+                "retire_b": 1.0,
+                "unauthorized": 1.0,
+                "shuffled": 0.0,
+                # missing neg_unrelated_doc!
+            },
+            "override_b_ok": 80,
+            "override_b_total": 100,
+            "override_b_by_family": {f: 0.8 for f in bv5.FAMILIES},
+            "paired_ab_swap_accuracy": 0.7,
+            "boundary_leakage_total": 0,
+            "forbidden_leakage_total": 0,
+            "memory_off_max_diff": 0.0,
+        }
+        self.assertFalse(t3.check_trial3_pass_gates(t3_missing)["all_passed"])
+        t3_missing["by_condition"]["neg_unrelated_doc"] = 0.95
+        self.assertTrue(t3.check_trial3_pass_gates(t3_missing)["all_passed"])
+
+        # 4. Full-distribution memory-off check == 0.0 and no double-softcap when softcap=0.0
+        lm = torch.tensor([0.0, 29.0, 28.0])
+        diff = t2.verify_memory_off_full_distribution(
+            lm, src_token_ids=torch.tensor([0, 2]), alpha=torch.tensor([0.5, 0.5]), softcap=0.0
+        )
+        self.assertEqual(diff, 0.0)
+        tok_nosoft, p_nosoft = t2.sparse_pointer_copy_mix(
+            lm, copy_gate=0.1, src_token_ids=torch.tensor([0]), alpha=torch.tensor([1.0]), softcap=0.0
+        )
+        tok_soft, p_soft = t2.sparse_pointer_copy_mix(
+            lm, copy_gate=0.1, src_token_ids=torch.tensor([0]), alpha=torch.tensor([1.0]), softcap=30.0
+        )
+        self.assertEqual((tok_nosoft, tok_soft), (1, 1))
+        self.assertGreater(p_nosoft, p_soft)  # softcap=30 would compress 29 vs 28 logit gap!
+
+        # 5. Online RPO Type B non-inversion & answerable reference-miss rejection
+        rec_b = {"id": "rb1", "domain": "swe", "query_text": "Where is foo?", "gold_ids": ["10"], "expected_symbols": ["foo"]}
+        ref_q = '<mem_query mode="hybrid">foo</mem_query>'
+        ref_res = '<mem_result>\n[mem:10 kind="code" symbol="foo" state="active"]\nfn foo() {}\n[/mem:10]\n</mem_result>'
+        ref_prefix = f"{ref_q}\n{ref_res}\n"
+        ref_full = ref_prefix + "From [mem:10]: `fn foo() {}`\n<mem_noop/>"
+        bad_greedy = '<mem_query mode="hybrid" repo="memoryagentbench_dev">foo</mem_query>\n<mem_noop/>'
+        # Reference miss on answerable prompt -> MUST be dropped
+        self.assertIsNone(
+            rpo.build_type_b_routing_pair(rec_b, ref_full, [{"id": "999", "content": "miss"}], len(ref_prefix), bad_greedy, -2.0, {})
+        )
+        # Higher greedy score -> MUST NOT invert greedy into chosen
+        self.assertIsNone(
+            rpo.build_type_b_routing_pair(rec_b, ref_full, [{"id": "10", "content": "fn foo() {}"}], len(ref_prefix), bad_greedy, 99.0, {})
+        )
+        # Valid superior reference -> chosen MUST be ref_full
+        pair_b = rpo.build_type_b_routing_pair(
+            rec_b, ref_full, [{"id": "10", "content": "fn foo() {}"}], len(ref_prefix), bad_greedy, -2.0, {"leaked_scope": True}
+        )
+        self.assertIsNotNone(pair_b)
+        self.assertEqual(pair_b["chosen"], ref_full.strip())
+        self.assertEqual(pair_b["rejected"], bad_greedy.strip())
+        self.assertEqual(pair_b["pair_type"], "query_routing")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
