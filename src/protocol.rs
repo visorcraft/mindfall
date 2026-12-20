@@ -13,7 +13,8 @@ use crate::store::{MemoryInput, MemoryRecord, MindfallSearch, MindfallStore};
 use crate::tokenizer::encode_boosted_sparse_terms;
 
 const MAX_QUERY_LIMIT: usize = 50;
-const CONTROL_TAG_PREFIXES: [&str; 5] = [
+const CONTROL_TAG_PREFIXES: [&str; 6] = [
+    "<mem_result",
     "<mem_query",
     "<mem_write",
     "<mem_supersede",
@@ -318,7 +319,8 @@ pub fn sanitize_evidence_body(text: &str) -> String {
             b'[' => {
                 let rest = &bytes[i + 1..];
                 let is_header = (rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(b"mem:"))
-                    || (rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"/mem:"));
+                    || (rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"/mem:"))
+                    || (rest.len() >= 15 && rest[..15].eq_ignore_ascii_case(b"turn_provenance"));
                 if is_header {
                     out.push_str(&text[last..i]);
                     out.push_str("&#91;");
@@ -453,8 +455,9 @@ pub fn parse_control_span(raw: &str) -> Result<MemoryControlOp> {
 /// Returns `Ok(None)` if no complete control span is present yet (including
 /// when an opening tag has started but its closing tag has not arrived yet).
 pub fn extract_next_control_span(stream: &str) -> Result<Option<SpanMatch>> {
-    let Some((start, tag_name)) = find_earliest_control_tag(stream) else {
-        return Ok(None);
+    let (start, tag_name) = match scan_next_control_tag(stream) {
+        ControlScan::Control(s, n) => (s, n),
+        ControlScan::UnclosedResult | ControlScan::None => return Ok(None),
     };
     let tail = &stream[start..];
 
@@ -487,10 +490,14 @@ pub fn extract_next_control_span(stream: &str) -> Result<Option<SpanMatch>> {
     Ok(Some(SpanMatch { start, end, op }))
 }
 
-/// Returns `true` if `stream` contains an unclosed control tag or ends with
-/// a partial prefix of a control tag opening (e.g. `<mem_q`).
+/// Returns `true` if `stream` contains an unclosed control tag, an unclosed
+/// `<mem_result>` block, or ends with a partial prefix of a control tag opening
+/// (e.g. `<mem_q`).
 pub fn has_partial_control_tag(stream: &str) -> bool {
-    if find_earliest_control_tag(stream).is_some() {
+    if matches!(
+        scan_next_control_tag(stream),
+        ControlScan::Control(..) | ControlScan::UnclosedResult
+    ) {
         return true;
     }
     if let Some(lt) = stream.rfind('<') {
@@ -505,34 +512,64 @@ pub fn has_partial_control_tag(stream: &str) -> bool {
     false
 }
 
-fn find_earliest_control_tag(stream: &str) -> Option<(usize, &'static str)> {
+enum ControlScan {
+    Control(usize, &'static str),
+    UnclosedResult,
+    None,
+}
+
+fn scan_next_control_tag(stream: &str) -> ControlScan {
     let tags = [
+        ("<mem_result", "mem_result"),
         ("<mem_query", "mem_query"),
         ("<mem_write", "mem_write"),
         ("<mem_supersede", "mem_supersede"),
         ("<mem_retire", "mem_retire"),
         ("<mem_noop", "mem_noop"),
     ];
-    let mut best: Option<(usize, &'static str)> = None;
-    for (needle, name) in tags {
-        let mut search_from = 0;
-        while let Some(rel) = stream[search_from..].find(needle) {
-            let pos = search_from + rel;
-            let after = pos + needle.len();
-            let valid_boundary = stream
-                .as_bytes()
-                .get(after)
-                .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/'));
-            if valid_boundary {
-                if best.is_none_or(|(bpos, _)| pos < bpos) {
-                    best = Some((pos, name));
+    let mut cursor = 0usize;
+    while cursor < stream.len() {
+        let mut best: Option<(usize, &'static str)> = None;
+        for (needle, name) in tags {
+            let mut search_from = cursor;
+            while let Some(rel) = stream[search_from..].find(needle) {
+                let pos = search_from + rel;
+                let after = pos + needle.len();
+                let valid_boundary = stream
+                    .as_bytes()
+                    .get(after)
+                    .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/'));
+                if valid_boundary {
+                    if best.is_none_or(|(bpos, _)| pos < bpos) {
+                        best = Some((pos, name));
+                    }
+                    break;
                 }
-                break;
+                search_from = after;
             }
-            search_from = after;
         }
+        let Some((start, name)) = best else {
+            return ControlScan::None;
+        };
+        if name == "mem_result" {
+            let tail = &stream[start..];
+            let Some(rel_end) = find_tag_end_opt(tail) else {
+                return ControlScan::UnclosedResult;
+            };
+            if tail[..rel_end].trim_end().ends_with('/') {
+                cursor = start + rel_end + 1;
+                continue;
+            }
+            let after_open = &tail[rel_end + 1..];
+            let Some(rel_close) = after_open.find("</mem_result>") else {
+                return ControlScan::UnclosedResult;
+            };
+            cursor = start + rel_end + 1 + rel_close + "</mem_result>".len();
+            continue;
+        }
+        return ControlScan::Control(start, name);
     }
-    best
+    ControlScan::None
 }
 
 fn parse_mem_query(attrs: BTreeMap<String, String>, body: String) -> Result<MemoryControlOp> {
@@ -749,9 +786,12 @@ fn parse_mem_retire(attrs: BTreeMap<String, String>, body: String) -> Result<Mem
             }
             "reason" => {
                 let r = v.trim().to_string();
-                if !r.is_empty() {
-                    attr_reason = Some(r);
+                if r.is_empty() {
+                    return Err(MindfallError::Protocol(
+                        "mem_retire reason attribute must not be empty".into(),
+                    ));
                 }
+                attr_reason = Some(r);
             }
             other => {
                 return Err(MindfallError::Protocol(format!(
@@ -933,6 +973,10 @@ pub struct ProtocolContext {
     /// Number of remaining memory ops allowed in the current turn after this op.
     /// Used to decide whether to emit a 2-hop `low_confidence="true"` refinement hint.
     pub remaining_memory_ops: usize,
+    /// When `false`, `<mem_write>`, `<mem_supersede>`, and `<mem_retire>` fail closed with `Authorization`.
+    pub allow_mutations: bool,
+    /// When `false` (default), `<mem_retire>` fails closed with `Authorization` even if `allow_mutations` is `true`.
+    pub allow_retire: bool,
 }
 
 impl Default for ProtocolContext {
@@ -950,6 +994,8 @@ impl Default for ProtocolContext {
             evidence_format: EvidenceFormat::Full,
             dedup_on_write: true,
             remaining_memory_ops: 0,
+            allow_mutations: true,
+            allow_retire: false,
         }
     }
 }
@@ -1028,6 +1074,18 @@ impl<'a> ProtocolExecutor<'a> {
     pub fn execute(&self, op: &MemoryControlOp) -> Result<ProtocolOutcome> {
         match op {
             MemoryControlOp::Query(q) => self.exec_query(q),
+            MemoryControlOp::Write(_) | MemoryControlOp::Supersede(_)
+                if !self.ctx.allow_mutations =>
+            {
+                Err(MindfallError::Authorization(
+                    "memory mutations are disabled in this context".into(),
+                ))
+            }
+            MemoryControlOp::Retire(_) if !self.ctx.allow_mutations || !self.ctx.allow_retire => {
+                Err(MindfallError::Authorization(
+                    "memory retirement is disabled in this context".into(),
+                ))
+            }
             MemoryControlOp::Write(w) => self.exec_write(w),
             MemoryControlOp::Supersede(s) => self.exec_supersede(s),
             MemoryControlOp::Retire(r) => self.exec_retire(r),

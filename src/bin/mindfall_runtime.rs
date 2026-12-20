@@ -796,6 +796,11 @@ fn main() {
         }
     };
 
+    if cli.serve.is_some() && cli.allow_retire && !cli.allow_writes {
+        eprintln!("error: --allow-retire in --serve requires --allow-writes");
+        process::exit(2);
+    }
+
     let Some(db_path) = cli.db.clone() else {
         eprintln!("error: --db <PATH> is required");
         print_usage();
@@ -955,6 +960,8 @@ fn main() {
             now_ns: cli.now_ns,
             expand_parent_window: cli.parent_window,
             evidence_format,
+            allow_mutations: true,
+            allow_retire: cli.allow_retire,
             ..Default::default()
         };
         let exec =

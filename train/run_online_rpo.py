@@ -37,6 +37,7 @@ try:
         _extract_verbatim_excerpt,
         _format_query_tag,
         distill_query_body,
+        is_grounded_numeric_repo,
     )
     from eval_approach1 import (
         DEFAULT_MINDFALL_SYSTEM_PROMPT,
@@ -82,6 +83,7 @@ except ImportError:
         _extract_verbatim_excerpt,
         _format_query_tag,
         distill_query_body,
+        is_grounded_numeric_repo,
     )
     from eval_approach1 import (
         DEFAULT_MINDFALL_SYSTEM_PROMPT,
@@ -196,10 +198,13 @@ def score_online_rollout(
                 details["overlong_query"] = True
             leaked_scope = False
             for q in queries:
+                if "repo" in q.attrs and not q.attrs["repo"].strip():
+                    reward -= 2.0
+                    details["invalid_query"] = True
                 if q.repo and (
                     q.repo.lower() in FORBIDDEN_REPO_NAMES
                     or q.repo.lower() not in user_low
-                    or (strict_numeric_repo and not q.repo.isdigit())
+                    or (strict_numeric_repo and not is_grounded_numeric_repo(q.repo, user_q))
                 ):
                     leaked_scope = True
                 if q.prefix and (
@@ -465,7 +470,11 @@ def build_type_b_routing_pair(
     }
 
 
-def validate_rpo_pairs_integrity(pairs: Sequence[Dict[str, Any]]) -> None:
+def validate_rpo_pairs_integrity(
+    pairs: Sequence[Dict[str, Any]],
+    *,
+    strict_numeric_repo: bool = False,
+) -> None:
     """Fail-closed integrity check for reloaded `--pairs-jsonl` preference pairs."""
     for idx, p in enumerate(pairs):
         pid = p.get("id", f"idx_{idx}")
@@ -484,6 +493,21 @@ def validate_rpo_pairs_integrity(pairs: Sequence[Dict[str, Any]]) -> None:
             raise RuntimeError(
                 f"Invalid RPO pair {pid}: chosen_reward ({cr}) must exceed rejected_reward ({rr})"
             )
+        chosen_model_only = MEM_RESULT_FULL_RE.sub(" ", str(p.get("chosen", "")))
+        prompt_text = str(p.get("prompt", ""))
+        for q in parse_mem_queries(chosen_model_only):
+            if "repo" in q.attrs and not q.attrs["repo"].strip():
+                raise RuntimeError(f"Invalid RPO pair {pid}: chosen has empty repo attribute")
+            if strict_numeric_repo and q.repo:
+                ok_repo = (
+                    is_grounded_numeric_repo(q.repo, prompt_text)
+                    if prompt_text.strip()
+                    else bool(re.fullmatch(r"[0-9]+", q.repo))
+                )
+                if not ok_repo:
+                    raise RuntimeError(
+                        f"Invalid RPO pair {pid}: chosen has non-numeric or ungrounded repo={q.repo!r} under --strict-numeric-repo"
+                    )
         if p.get("pair_type") == "query_routing":
             c_det = p.get("chosen_details") or {}
             r_det = p.get("rejected_details") or {}
@@ -667,7 +691,7 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
     if args.pairs_jsonl:
         pairs_path = Path(args.pairs_jsonl)
         online_pairs = list(iter_jsonl(pairs_path))
-        validate_rpo_pairs_integrity(online_pairs)
+        validate_rpo_pairs_integrity(online_pairs, strict_numeric_repo=bool(args.strict_numeric_repo))
         type_a_count = sum(1 for p in online_pairs if p.get("pair_type") == "answer_extraction")
         type_b_count = sum(1 for p in online_pairs if p.get("pair_type") == "query_routing")
         print(

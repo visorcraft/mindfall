@@ -20,26 +20,35 @@ import numpy as np
 VALID_QUERY_MODES = frozenset({"hybrid", "exact", "as_of"})
 
 # Special memory-control tags used by Approach 1
-MEM_QUERY_OPEN_RE = re.compile(r"<mem_query(?P<attrs>[^>]*)>", re.DOTALL)
+MEM_QUERY_OPEN_RE = re.compile(
+    r'<mem_query(?=\s|/?>)(?P<attrs>(?:"[^"]*"|[^>])*)>', re.DOTALL
+)
 MEM_QUERY_FULL_RE = re.compile(
-    r"<mem_query(?P<attrs>[^>]*)>(?P<body>.*?)</mem_query>", re.DOTALL
+    r'<mem_query(?=\s|/?>)(?P<attrs>(?:"[^"]*"|[^>])*)>(?P<body>.*?)</mem_query>',
+    re.DOTALL,
 )
 MEM_RESULT_FULL_RE = re.compile(
-    r'<mem_result(?P<attrs>(?:"[^"]*"|[^>])*?)(?:/>|>(?P<body>.*?)</mem_result>)',
+    r'<mem_result(?=\s|/?>)(?P<attrs>(?:"[^"]*"|[^>])*?)(?:/>|>(?P<body>.*?)</mem_result>)',
     re.DOTALL,
 )
 MEM_WRITE_FULL_RE = re.compile(
-    r"<mem_write(?P<attrs>[^>]*)>(?P<body>.*?)</mem_write>", re.DOTALL
+    r'<mem_write(?=\s|/?>)(?P<attrs>(?:"[^"]*"|[^>])*)>(?P<body>.*?)</mem_write>',
+    re.DOTALL,
 )
 MEM_SUPERSEDE_FULL_RE = re.compile(
-    r"<mem_supersede(?P<attrs>[^>/]*)(?:/>|>(?P<body>.*?)</mem_supersede>)",
+    r'<mem_supersede(?=\s|/?>)(?P<attrs>(?:"[^"]*"|[^>])*?)(?:/>|>(?P<body>.*?)</mem_supersede>)',
     re.DOTALL,
 )
 MEM_RETIRE_FULL_RE = re.compile(
-    r"<mem_retire(?P<attrs>[^>/]*)(?:/>|>(?P<body>.*?)</mem_retire>)",
+    r'<mem_retire(?=\s|/?>)(?P<attrs>(?:"[^"]*"|[^>])*?)(?:/>|>(?P<body>.*?)</mem_retire>)',
+    re.DOTALL,
+)
+MEM_RETIRE_OPEN_RE = re.compile(
+    r'<mem_retire(?=\s|/?>)(?P<attrs>(?:"[^"]*"|[^>])*)>',
     re.DOTALL,
 )
 MEM_NOOP_RE = re.compile(r"<mem_noop\s*/>")
+_VALID_KIND_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 # Attribute parser: key="value" (strict double-quoted attributes)
 ATTR_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*"([^"]*)"')
@@ -209,6 +218,8 @@ def parse_mem_queries(text: str) -> List[ParsedMemQuery]:
                     int(as_of)
                 except ValueError:
                     errors.append(f"mode='as_of' requires integer as_of, got {as_of!r}")
+        if "repo" in attrs and not attrs["repo"].strip():
+            errors.append("repo attribute must not be empty")
         if "limit" in attrs:
             lim_raw = attrs["limit"].strip()
             try:
@@ -256,17 +267,31 @@ def parse_mem_queries(text: str) -> List[ParsedMemQuery]:
 
 
 def parse_mem_supersedes(text: str) -> List[ParsedMemSupersede]:
-    """Extract and validate <mem_supersede id="...">...</mem_supersede> spans."""
+    """Extract and validate <mem_supersede id="...">...</mem_supersede> spans (1:1 with Rust)."""
     results: List[ParsedMemSupersede] = []
+    allowed_keys = {"id", "kind", "symbol"}
     for m in MEM_SUPERSEDE_FULL_RE.finditer(text):
         attrs, errors = parse_xml_attrs(m.group("attrs"))
+        for k in attrs:
+            if k not in allowed_keys:
+                errors.append(f"unknown attribute: {k}")
         body = (m.group("body") or "").strip()
+        if not body and not m.group(0).rstrip().endswith("/>"):
+            errors.append("empty <mem_supersede> body")
         target_id = attrs.get("id")
         if not target_id or not target_id.strip():
             errors.append("missing required attribute: id")
             target_id = None
         else:
-            target_id = target_id.strip()
+            raw_id = target_id.strip()
+            try:
+                int(raw_id)
+                target_id = raw_id
+            except ValueError:
+                errors.append(f"invalid id attribute: {raw_id!r}")
+                target_id = None
+        if "kind" in attrs and not _VALID_KIND_RE.match(attrs["kind"].strip()):
+            errors.append(f"invalid mem_supersede kind: {attrs['kind']!r}")
         results.append(
             ParsedMemSupersede(
                 raw=m.group(0),
@@ -285,7 +310,9 @@ def parse_mem_supersedes(text: str) -> List[ParsedMemSupersede]:
 def parse_mem_retires(text: str) -> List[ParsedMemRetire]:
     """Extract and validate <mem_retire id="..." reason="..."/> or paired <mem_retire> spans."""
     results: List[ParsedMemRetire] = []
+    matched_starts = set()
     for m in MEM_RETIRE_FULL_RE.finditer(text):
+        matched_starts.add(m.start())
         attrs, errors = parse_xml_attrs(m.group("attrs"))
         for k in attrs:
             if k not in {"id", "reason"}:
@@ -304,9 +331,13 @@ def parse_mem_retires(text: str) -> List[ParsedMemRetire]:
             except ValueError:
                 errors.append(f"invalid id attribute: {raw_id!r}")
         body = (m.group("body") or "").strip()
-        reason = (attrs.get("reason") or "").strip() or body
-        if not reason:
-            errors.append("missing non-empty reason attribute or body")
+        if "reason" in attrs and not attrs["reason"].strip():
+            errors.append("reason attribute must not be empty")
+            reason = ""
+        else:
+            reason = (attrs.get("reason") or "").strip() or body
+            if not reason:
+                errors.append("missing non-empty reason attribute or body")
         results.append(
             ParsedMemRetire(
                 raw=m.group(0),
@@ -319,14 +350,49 @@ def parse_mem_retires(text: str) -> List[ParsedMemRetire]:
                 errors=tuple(errors),
             )
         )
+
+    for m in MEM_RETIRE_OPEN_RE.finditer(text):
+        if m.start() not in matched_starts:
+            attrs, errors = parse_xml_attrs(m.group("attrs"))
+            errors.append("unclosed <mem_retire> tag")
+            results.append(
+                ParsedMemRetire(
+                    raw=m.group(0),
+                    start=m.start(),
+                    end=m.end(),
+                    attrs=attrs,
+                    target_id=attrs.get("id"),
+                    reason=(attrs.get("reason") or "").strip(),
+                    valid=False,
+                    errors=tuple(errors),
+                )
+            )
+    results.sort(key=lambda r: r.start)
     return results
 
 
 def parse_mem_writes(text: str) -> List[ParsedMemWrite]:
-    """Extract and validate <mem_write kind="..." symbol="...">...</mem_write> spans."""
+    """Extract and validate <mem_write kind="..." symbol="...">...</mem_write> spans (1:1 with Rust)."""
     results: List[ParsedMemWrite] = []
+    allowed_keys = {"kind", "symbol", "repo", "lineage"}
     for m in MEM_WRITE_FULL_RE.finditer(text):
         attrs, errors = parse_xml_attrs(m.group("attrs"))
+        for k in attrs:
+            if k not in allowed_keys:
+                errors.append(f"unknown attribute: {k}")
+        kind = (attrs.get("kind") or "").strip()
+        if not kind:
+            errors.append("missing required attribute: kind")
+        elif not _VALID_KIND_RE.match(kind):
+            errors.append(f"invalid mem_write kind: {kind!r}")
+        if "repo" in attrs and not attrs["repo"].strip():
+            errors.append("repo attribute must not be empty")
+        if "lineage" in attrs:
+            raw_lin = attrs["lineage"].strip()
+            try:
+                int(raw_lin)
+            except ValueError:
+                errors.append(f"invalid lineage attribute: {raw_lin!r}")
         body = m.group("body").strip()
         if not body:
             errors.append("empty <mem_write> body")
@@ -452,6 +518,7 @@ def detect_abstention(text: str) -> bool:
     cleaned = MEM_QUERY_FULL_RE.sub(" ", cleaned)
     cleaned = MEM_WRITE_FULL_RE.sub(" ", cleaned)
     cleaned = MEM_SUPERSEDE_FULL_RE.sub(" ", cleaned)
+    cleaned = MEM_RETIRE_FULL_RE.sub(" ", cleaned)
     cleaned = MEM_NOOP_RE.sub(" ", cleaned)
     return bool(ABSTENTION_RE.search(cleaned))
 
@@ -558,7 +625,7 @@ def format_match_centered_excerpt(
 _HOSTILE_TAG_RE = re.compile(
     r"<(/?mem_(?:query|write|supersede|retire|result|noop))", re.IGNORECASE
 )
-_HOSTILE_CITE_HDR_RE = re.compile(r"\[(/?mem:)", re.IGNORECASE)
+_HOSTILE_CITE_HDR_RE = re.compile(r"\[(/?mem:|turn_provenance)", re.IGNORECASE)
 
 
 def xml_escape_attr(value: Any) -> str:
@@ -567,13 +634,16 @@ def xml_escape_attr(value: Any) -> str:
         str(value)
         .replace("&", "&amp;")
         .replace('"', "&quot;")
+        .replace("'", "&apos;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
+        .replace("\n", "&#10;")
+        .replace("\r", "&#13;")
     )
 
 
 def sanitize_evidence_body(text: str) -> str:
-    """Neutralize reserved protocol tags and [mem:/[/mem: headers inside memory bodies."""
+    """Neutralize reserved protocol tags and [mem:/[/mem:/[turn_provenance headers inside memory bodies."""
     out = _HOSTILE_TAG_RE.sub(r"&lt;\1", str(text))
     return _HOSTILE_CITE_HDR_RE.sub(r"&#91;\1", out)
 

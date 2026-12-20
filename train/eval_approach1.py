@@ -43,6 +43,7 @@ try:
         MEM_NOOP_RE,
         MEM_QUERY_FULL_RE,
         MEM_RESULT_FULL_RE,
+        MEM_RETIRE_FULL_RE,
         MEM_SUPERSEDE_FULL_RE,
         MEM_WRITE_FULL_RE,
         detect_abstention,
@@ -62,6 +63,7 @@ except ImportError:
         MEM_NOOP_RE,
         MEM_QUERY_FULL_RE,
         MEM_RESULT_FULL_RE,
+        MEM_RETIRE_FULL_RE,
         MEM_SUPERSEDE_FULL_RE,
         MEM_WRITE_FULL_RE,
         detect_abstention,
@@ -100,16 +102,23 @@ def resolve_repo(
     repo_aliases: Optional[Dict[str, str]] = None,
 ) -> Optional[str]:
     """Strictly resolve and authorize a repository identifier (1:1 with Rust resolve_repo)."""
-    if raw_repo is None or str(raw_repo).strip() == "":
+    if raw_repo is None:
         resolved = str(default_repo) if default_repo is not None else None
+    elif str(raw_repo).strip() == "":
+        raise RepoScopeError("protocol_error", "repo attribute must not be empty")
     else:
         raw_s = str(raw_repo).strip()
         raw_low = raw_s.lower()
+        aliases_low = (
+            {str(k).strip().lower(): str(v).strip() for k, v in repo_aliases.items()}
+            if repo_aliases
+            else {}
+        )
         if repo_map and raw_s in repo_map:
             resolved = str(repo_map[raw_s])
-        elif repo_aliases and raw_low in repo_aliases:
-            resolved = str(repo_aliases[raw_low])
-        elif raw_s.lstrip("-").isdigit() and raw_s not in ("-", ""):
+        elif aliases_low and raw_low in aliases_low:
+            resolved = str(aliases_low[raw_low])
+        elif bool(re.fullmatch(r"-?[0-9]+", raw_s)):
             resolved = raw_s
         else:
             raise RepoScopeError("protocol_error", f"unknown repository identifier '{raw_s}'")
@@ -367,12 +376,19 @@ def _extract_expected_supersede_ids(gold: Dict[str, Any]) -> Set[str]:
     return ids
 
 
+def _strip_mem_result_opaque(text: str) -> str:
+    """Strip complete AND unclosed trailing `<mem_result` spans before control extraction."""
+    s = MEM_RESULT_FULL_RE.sub(" ", text)
+    return re.sub(r"<mem_result(?=[\s/>]|$).*", " ", s, flags=re.DOTALL)
+
+
 def extract_final_answer_text(text: str) -> str:
     """Return strictly the model's answer prose with all control & result spans removed."""
-    s = MEM_RESULT_FULL_RE.sub(" ", text)
+    s = _strip_mem_result_opaque(text)
     s = MEM_QUERY_FULL_RE.sub(" ", s)
     s = MEM_WRITE_FULL_RE.sub(" ", s)
     s = MEM_SUPERSEDE_FULL_RE.sub(" ", s)
+    s = MEM_RETIRE_FULL_RE.sub(" ", s)
     s = MEM_NOOP_RE.sub(" ", s)
     return s
 
@@ -1499,131 +1515,189 @@ def run_multi_turn_session(
 
         for _hop in range(max_hops):
             raw_out = str(generate_fn(running_prompt))
-            model_gen_parts.append(raw_out)
-            qs = parse_mem_queries(raw_out)
-            if not qs:
+            clean_hop = _strip_mem_result_opaque(raw_out)
+            model_gen_parts.append(clean_hop)
+
+            qs = parse_mem_queries(clean_hop)
+            ws = parse_mem_writes(clean_hop)
+            sups = parse_mem_supersedes(clean_hop)
+            rets = parse_mem_retires(clean_hop)
+            hop_ops: List[Tuple[int, str, Any]] = []
+            for q_op in qs:
+                hop_ops.append((q_op.start, "query", q_op))
+            for w_op in ws:
+                hop_ops.append((w_op.start, "write", w_op))
+            for s_op in sups:
+                hop_ops.append((s_op.start, "supersede", s_op))
+            for r_op in rets:
+                hop_ops.append((r_op.start, "retire", r_op))
+            hop_ops.sort(key=lambda item: item[0])
+
+            hop_feedback: List[str] = []
+            saw_query = False
+            for _, kind, op in hop_ops:
+                if kind == "write":
+                    if not allow_mutations:
+                        err_xml = format_error_result("unauthorized", "read-only mode")
+                        errors.append(err_xml)
+                        hop_feedback.append(err_xml)
+                        continue
+                    if not op.valid:
+                        err_xml = format_error_result("protocol_error", "; ".join(op.errors))
+                        errors.append(err_xml)
+                        hop_feedback.append(err_xml)
+                        continue
+                    try:
+                        resolved_repo = resolve_repo(
+                            op.attrs.get("repo"),
+                            default_repo=default_repo,
+                            repo_aliases=bank.repo_aliases,
+                        )
+                    except RepoScopeError as exc:
+                        err_xml = format_error_result(exc.code, exc.message)
+                        errors.append(err_xml)
+                        hop_feedback.append(err_xml)
+                        continue
+                    rec_id = next_id
+                    next_id += 1
+                    repo_val = (
+                        int(resolved_repo)
+                        if resolved_repo is not None and re.fullmatch(r"-?[0-9]+", str(resolved_repo))
+                        else resolved_repo
+                    )
+                    new_rec = {
+                        "id": rec_id,
+                        "tenant_id": int(tenant_id) if re.fullmatch(r"-?[0-9]+", str(tenant_id)) else tenant_id,
+                        "repo_id": repo_val,
+                        "state": "active",
+                        "memory_kind": op.attrs.get("kind", "note"),
+                        "symbol_path": op.attrs.get("symbol", ""),
+                        "content": op.body,
+                        "valid_from_ts": now_ns,
+                        "valid_to_ts": (1 << 63) - 1,
+                    }
+                    bank.records.append(new_rec)
+                    bank.norm_embeddings = None
+                    toks = bank._tokenize(f"{new_rec['symbol_path']} {new_rec['content']}")
+                    cnt = Counter(toks)
+                    bank.doc_tokens.append(cnt)
+                    bank.doc_lengths.append(sum(cnt.values()))
+                    bank._scope_stats_cache.clear()
+                    written_ids.append(str(rec_id))
+                elif kind == "supersede":
+                    if not allow_mutations:
+                        err_xml = format_error_result("unauthorized", "read-only mode")
+                        errors.append(err_xml)
+                        hop_feedback.append(err_xml)
+                        continue
+                    if not op.valid or not op.target_id:
+                        err_xml = format_error_result("protocol_error", "; ".join(op.errors))
+                        errors.append(err_xml)
+                        hop_feedback.append(err_xml)
+                        continue
+                    old_rec = next((r for r in bank.records if str(r.get("id")) == str(op.target_id)), None)
+                    if old_rec is None or str(old_rec.get("state", "active")) != "active":
+                        err_xml = format_error_result("not_found", f"active memory {op.target_id} not found")
+                        errors.append(err_xml)
+                        hop_feedback.append(err_xml)
+                        continue
+                    if str(old_rec.get("tenant_id", "")) != str(tenant_id) or str(old_rec.get("repo_id", "")) != str(default_repo):
+                        err_xml = format_error_result("unauthorized", "cross-tenant/repo supersede denied")
+                        errors.append(err_xml)
+                        hop_feedback.append(err_xml)
+                        continue
+                    old_rec["state"] = "superseded"
+                    old_rec["valid_to_ts"] = now_ns - 1
+                    rec_id = next_id
+                    next_id += 1
+                    old_rec["superseded_by"] = rec_id
+                    new_rec = {
+                        "id": rec_id,
+                        "tenant_id": old_rec["tenant_id"],
+                        "repo_id": old_rec["repo_id"],
+                        "state": "active",
+                        "memory_kind": op.attrs.get("kind", old_rec.get("memory_kind", "note")),
+                        "symbol_path": op.attrs.get("symbol", old_rec.get("symbol_path", "")),
+                        "content": op.body,
+                        "valid_from_ts": now_ns,
+                        "valid_to_ts": (1 << 63) - 1,
+                    }
+                    bank.records.append(new_rec)
+                    bank.norm_embeddings = None
+                    toks = bank._tokenize(f"{new_rec['symbol_path']} {new_rec['content']}")
+                    cnt = Counter(toks)
+                    bank.doc_tokens.append(cnt)
+                    bank.doc_lengths.append(sum(cnt.values()))
+                    bank._scope_stats_cache.clear()
+                    superseded_pairs.append(f"{op.target_id}->{rec_id}")
+                elif kind == "retire":
+                    if not allow_mutations or not allow_retire:
+                        err_xml = format_error_result("unauthorized", "memory retirement is disabled")
+                        errors.append(err_xml)
+                        hop_feedback.append(err_xml)
+                        continue
+                    if retires_this_turn >= max_retires_per_turn:
+                        err_xml = format_error_result("unauthorized", "exceeded max_retires_per_turn")
+                        errors.append(err_xml)
+                        hop_feedback.append(err_xml)
+                        continue
+                    if not op.valid or not op.target_id:
+                        err_xml = format_error_result("protocol_error", "; ".join(op.errors))
+                        errors.append(err_xml)
+                        hop_feedback.append(err_xml)
+                        continue
+                    old_rec = next((r for r in bank.records if str(r.get("id")) == str(op.target_id)), None)
+                    if old_rec is None or str(old_rec.get("state", "active")) != "active":
+                        err_xml = format_error_result("not_found", f"active memory {op.target_id} not found")
+                        errors.append(err_xml)
+                        hop_feedback.append(err_xml)
+                        continue
+                    if str(old_rec.get("tenant_id", "")) != str(tenant_id) or str(old_rec.get("repo_id", "")) != str(default_repo):
+                        err_xml = format_error_result("unauthorized", "cross-tenant/repo retire denied")
+                        errors.append(err_xml)
+                        hop_feedback.append(err_xml)
+                        continue
+                    old_rec["state"] = "superseded"
+                    old_rec["valid_to_ts"] = now_ns - 1
+                    bank._scope_stats_cache.clear()
+                    retired_ids.append(str(op.target_id))
+                    retires_this_turn += 1
+                elif kind == "query":
+                    saw_query = True
+                    if not op.valid:
+                        err_xml = format_error_result("protocol_error", "; ".join(op.errors))
+                        errors.append(err_xml)
+                        hop_feedback.append(err_xml)
+                        continue
+                    try:
+                        hits = bank.search(
+                            query_text=op.body,
+                            mode=op.mode or "hybrid",
+                            repo=op.repo,
+                            as_of=op.as_of,
+                            prefix=op.prefix,
+                            top_k=op.limit or top_k,
+                            default_repo=default_repo,
+                            tenant_id=tenant_id,
+                        )
+                    except RepoScopeError as exc:
+                        err_xml = format_error_result(exc.code, exc.message)
+                        errors.append(err_xml)
+                        hop_feedback.append(err_xml)
+                        continue
+                    for h in hits:
+                        hid = str(h.get("id", ""))
+                        if hid not in retrieved_ids:
+                            retrieved_ids.append(hid)
+                    res_xml = format_mem_result(hits, mode=op.mode or "hybrid", query=op.body, symbols=op.symbols)
+                    hop_feedback.append(res_xml)
+
+            if not saw_query:
                 break
-            q = qs[-1]
-            if not q.valid:
-                err_xml = format_error_result("protocol_error", "; ".join(q.errors))
-                errors.append(err_xml)
-                running_prompt = running_prompt + raw_out + "\n" + err_xml + "\n"
-                continue
-            try:
-                hits = bank.search(
-                    query_text=q.body,
-                    mode=q.mode or "hybrid",
-                    repo=q.repo,
-                    as_of=q.as_of,
-                    prefix=q.prefix,
-                    top_k=q.limit or top_k,
-                    default_repo=default_repo,
-                    tenant_id=tenant_id,
-                )
-            except RepoScopeError as exc:
-                err_xml = format_error_result(exc.code, exc.message)
-                errors.append(err_xml)
-                running_prompt = running_prompt + raw_out + "\n" + err_xml + "\n"
-                continue
-            for h in hits:
-                hid = str(h.get("id", ""))
-                if hid not in retrieved_ids:
-                    retrieved_ids.append(hid)
-            res_xml = format_mem_result(hits, mode=q.mode or "hybrid", query=q.body, symbols=q.symbols)
-            running_prompt = running_prompt + raw_out + "\n" + res_xml + "\n"
+            running_prompt = running_prompt + clean_hop + "\n" + "\n".join(hop_feedback) + "\n"
 
         model_text = "\n".join(model_gen_parts)
-        # 2. Execute mutation ops strictly from model-generated text (never injected XML)
-        for w in parse_mem_writes(model_text):
-            if not allow_mutations:
-                errors.append(format_error_result("unauthorized", "read-only mode"))
-                continue
-            if not w.valid:
-                errors.append(format_error_result("protocol_error", "; ".join(w.errors)))
-                continue
-            rec_id = next_id
-            next_id += 1
-            new_rec = {
-                "id": rec_id,
-                "tenant_id": int(tenant_id) if str(tenant_id).isdigit() else tenant_id,
-                "repo_id": int(default_repo) if str(default_repo).isdigit() else default_repo,
-                "state": "active",
-                "memory_kind": w.attrs.get("kind", "note"),
-                "symbol_path": w.attrs.get("symbol", ""),
-                "content": w.body,
-                "valid_from_ts": now_ns,
-                "valid_to_ts": (1 << 63) - 1,
-            }
-            bank.records.append(new_rec)
-            toks = bank._tokenize(f"{new_rec['symbol_path']} {new_rec['content']}")
-            cnt = Counter(toks)
-            bank.doc_tokens.append(cnt)
-            bank.doc_lengths.append(sum(cnt.values()))
-            bank._scope_stats_cache.clear()
-            written_ids.append(str(rec_id))
-
-        for s in parse_mem_supersedes(model_text):
-            if not allow_mutations:
-                errors.append(format_error_result("unauthorized", "read-only mode"))
-                continue
-            if not s.valid or not s.target_id:
-                errors.append(format_error_result("protocol_error", "; ".join(s.errors)))
-                continue
-            old_rec = next((r for r in bank.records if str(r.get("id")) == str(s.target_id)), None)
-            if old_rec is None or str(old_rec.get("state", "active")) != "active":
-                errors.append(format_error_result("not_found", f"active memory {s.target_id} not found"))
-                continue
-            if str(old_rec.get("tenant_id", "")) != str(tenant_id) or str(old_rec.get("repo_id", "")) != str(default_repo):
-                errors.append(format_error_result("unauthorized", "cross-tenant/repo supersede denied"))
-                continue
-            old_rec["state"] = "superseded"
-            old_rec["valid_to_ts"] = now_ns - 1
-            rec_id = next_id
-            next_id += 1
-            old_rec["superseded_by"] = rec_id
-            new_rec = {
-                "id": rec_id,
-                "tenant_id": old_rec["tenant_id"],
-                "repo_id": old_rec["repo_id"],
-                "state": "active",
-                "memory_kind": s.attrs.get("kind", old_rec.get("memory_kind", "note")),
-                "symbol_path": s.attrs.get("symbol", old_rec.get("symbol_path", "")),
-                "content": s.body,
-                "valid_from_ts": now_ns,
-                "valid_to_ts": (1 << 63) - 1,
-            }
-            bank.records.append(new_rec)
-            toks = bank._tokenize(f"{new_rec['symbol_path']} {new_rec['content']}")
-            cnt = Counter(toks)
-            bank.doc_tokens.append(cnt)
-            bank.doc_lengths.append(sum(cnt.values()))
-            bank._scope_stats_cache.clear()
-            superseded_pairs.append(f"{s.target_id}->{rec_id}")
-
-        for rt_op in parse_mem_retires(model_text):
-            if not allow_mutations or not allow_retire:
-                errors.append(format_error_result("unauthorized", "memory retirement is disabled"))
-                continue
-            if retires_this_turn >= max_retires_per_turn:
-                errors.append(format_error_result("unauthorized", "exceeded max_retires_per_turn"))
-                continue
-            if not rt_op.valid or not rt_op.target_id:
-                errors.append(format_error_result("protocol_error", "; ".join(rt_op.errors)))
-                continue
-            old_rec = next((r for r in bank.records if str(r.get("id")) == str(rt_op.target_id)), None)
-            if old_rec is None or str(old_rec.get("state", "active")) != "active":
-                errors.append(format_error_result("not_found", f"active memory {rt_op.target_id} not found"))
-                continue
-            if str(old_rec.get("tenant_id", "")) != str(tenant_id) or str(old_rec.get("repo_id", "")) != str(default_repo):
-                errors.append(format_error_result("unauthorized", "cross-tenant/repo retire denied"))
-                continue
-            old_rec["state"] = "superseded"
-            old_rec["valid_to_ts"] = now_ns - 1
-            bank._scope_stats_cache.clear()
-            retired_ids.append(str(rt_op.target_id))
-            retires_this_turn += 1
-
-        clean_answer = extract_final_answer_text(MEM_RESULT_FULL_RE.sub(" ", raw_out)).strip()
+        clean_answer = extract_final_answer_text(_strip_mem_result_opaque(model_text)).strip()
         cited = [c for c in extract_citations(clean_answer) if c in retrieved_ids]
         prov_parts: List[str] = []
         if cited:

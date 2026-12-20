@@ -129,6 +129,16 @@ def _extract_symbol_and_kind_from_body(body: str) -> Tuple[str, str]:
     return (sym_m.group(1) if sym_m else ""), (kind_m.group(1) if kind_m else "note")
 
 
+def is_grounded_numeric_repo(repo: str, user_text: str) -> bool:
+    """Return True iff `repo` is ASCII digits appearing as a standalone token in `user_text`."""
+    repo_s = str(repo).strip()
+    if not re.fullmatch(r"[0-9]+", repo_s):
+        return False
+    return bool(
+        re.search(rf"(?<![a-z0-9_]){re.escape(repo_s)}(?![a-z0-9_])", str(user_text).lower())
+    )
+
+
 def sanitize_mem_query_attrs(
     attrs: Dict[str, str],
     user_prompt: str,
@@ -148,7 +158,7 @@ def sanitize_mem_query_attrs(
 
     repo = (attrs.get("repo") or "").strip()
     if repo and repo.lower() not in FORBIDDEN_REPO_NAMES and repo.lower() in user_low:
-        if not numeric_repo_only or repo.isdigit():
+        if not numeric_repo_only or is_grounded_numeric_repo(repo, user_low):
             out["repo"] = repo
 
     if attrs.get("mode") == "as_of" and attrs.get("as_of"):
@@ -738,7 +748,10 @@ def _synthesize_irrelevant_abstention_rows(
         if not q_m:
             continue
         q_tag = q_m.group(0)
-        q_words = {w.lower() for w in re.findall(r"[A-Za-z0-9_]{4,}", user_msg)}
+        q_words = {
+            t.lower()
+            for t in re.findall(r"\b[A-Z]{2,3}\b|[A-Za-z0-9_]{4,}", user_msg)
+        }
 
         # Pick 3-4 distractors with minimal lexical overlap with user_msg
         picked: List[str] = []
@@ -749,7 +762,10 @@ def _synthesize_irrelevant_abstention_rows(
             d_id, d_sym, d_txt = rng.choice(distractor_pool)
             if d_id in picked_ids:
                 continue
-            d_words = {w.lower() for w in re.findall(r"[A-Za-z0-9_]{4,}", d_txt)}
+            d_words = {
+                t.lower()
+                for t in re.findall(r"\b[A-Z]{2,3}\b|[A-Za-z0-9_]{4,}", d_txt)
+            }
             if len(q_words & d_words) > max_token_overlap:
                 continue
             picked_ids.add(d_id)
@@ -859,18 +875,21 @@ def _synthesize_hybrid_unscoped_rows(
     rng: random.Random,
 ) -> List[Dict[str, Any]]:
     """Synthesize concise, discriminative unscoped `mode="hybrid"` rows for multi-session recall."""
+    def _is_hybrid_eligible(rec: Dict[str, Any]) -> bool:
+        asst = next((m["content"] for m in rec["messages"] if m["role"] == "assistant"), "")
+        if "<mem_result>" not in asst:
+            return False
+        qs = parse_mem_queries(asst)
+        return bool(qs) and qs[0].valid and qs[0].mode == "hybrid" and qs[0].as_of is None
+
     candidates = [
         r
         for r in base_rows
         if r.get("domain") in {"longmemeval_dev", "personamem_dev", "memoryagentbench_dev"}
-        and "<mem_result>" in next((m["content"] for m in r["messages"] if m["role"] == "assistant"), "")
+        and _is_hybrid_eligible(r)
     ]
     if not candidates:
-        candidates = [
-            r
-            for r in base_rows
-            if "<mem_result>" in next((m["content"] for m in r["messages"] if m["role"] == "assistant"), "")
-        ]
+        candidates = [r for r in base_rows if _is_hybrid_eligible(r)]
     if not candidates:
         return []
     out: List[Dict[str, Any]] = []
@@ -879,9 +898,10 @@ def _synthesize_hybrid_unscoped_rows(
         user_msg = next((m["content"] for m in src["messages"] if m["role"] == "user"), "")
         asst_msg = next((m["content"] for m in src["messages"] if m["role"] == "assistant"), "")
         res_m = MEM_RESULT_FULL_RE.search(asst_msg)
-        if not res_m:
+        qs = parse_mem_queries(asst_msg)
+        if not res_m or not qs:
             continue
-        q_body = distill_query_body(user_msg, user_msg, max_words=22)
+        q_body = distill_query_body(qs[0].body, qs[0].body, max_words=22)
         q_tag = _format_query_tag({"mode": "hybrid"}, q_body)
         tail = asst_msg[res_m.end() :]
         new_asst = f"{q_tag}\n{res_m.group(0)}{tail}"
@@ -901,11 +921,25 @@ def _synthesize_hybrid_unscoped_rows(
     return out
 
 
-EXPLICIT_SUPERSEDE_INTENT_RE = re.compile(
-    r"\b(?:update|updated|replace|replaced|change|changed|correct|corrected|"
-    r"supersede|superseded|moved\s+to|switched\s+to|renamed|now\s+(?:is|uses|runs|lives|prefers))\b",
+_READ_ONLY_Q_PREFIX_RE = re.compile(
+    r"^\s*(?:what|how|why|when|where|which|who|show|describe|explain)\b",
     re.IGNORECASE,
 )
+
+EXPLICIT_SUPERSEDE_INTENT_RE = re.compile(
+    r"\b(?:update|updated|replace|replaced|change|changed|correct|corrected|"
+    r"supersede|superseded|moved\s+to|switched\s+to|renamed|overwrite|deprecate|"
+    r"no\s+longer|actually\s+it'?s|i\s+now\s+(?:use|prefer|run|live|work)|"
+    r"now\s+(?:is|uses|runs|lives|prefers)|set\s+\S+\s+to)\b",
+    re.IGNORECASE,
+)
+
+
+def has_explicit_supersede_intent(text: str) -> bool:
+    """Return True iff text states an explicit mutation intent (excluding read-only questions)."""
+    return not _READ_ONLY_Q_PREFIX_RE.match(text) and bool(
+        EXPLICIT_SUPERSEDE_INTENT_RE.search(text)
+    )
 
 
 def audit_v4_artifacts(
@@ -941,7 +975,7 @@ def audit_v4_artifacts(
                 overlong_queries += 1
             if q.repo and (q.repo.lower() in FORBIDDEN_REPO_NAMES or q.repo.lower() not in user_low):
                 unprompted_mem_repo += 1
-            if numeric_repo_only and q.repo and not q.repo.isdigit():
+            if numeric_repo_only and q.repo and not is_grounded_numeric_repo(q.repo, user_low):
                 non_numeric_repo += 1
             if q.prefix and (
                 any(q.prefix.lower().startswith(h) for h in FORBIDDEN_PREFIX_HEADS)
@@ -1012,10 +1046,10 @@ def build_v4_approach1_datasets(
     is_v41 = profile == "v4.1"
     numeric_repo_only = is_v41
     if is_v41:
-        n_exact_lookup = min(n_exact_lookup, 260) if n_exact_lookup != 400 else 260
-        n_temporal_as_of = min(n_temporal_as_of, 320) if n_temporal_as_of != 450 else 320
-        n_error_empty = min(n_error_empty, 180) if n_error_empty != 350 else 180
-        n_irrelevant_abstain = min(n_irrelevant_abstain, 150) if n_irrelevant_abstain != 400 else 150
+        n_exact_lookup = 260 if n_exact_lookup == 400 else n_exact_lookup
+        n_temporal_as_of = 320 if n_temporal_as_of == 450 else n_temporal_as_of
+        n_error_empty = 180 if n_error_empty == 350 else n_error_empty
+        n_irrelevant_abstain = 150 if n_irrelevant_abstain == 400 else n_irrelevant_abstain
     rng = random.Random(seed)
 
     # Fail-closed split validation: reject any explicitly marked non-train records
@@ -1181,10 +1215,14 @@ def build_v4_approach1_datasets(
     abstain_rows = _synthesize_irrelevant_abstention_rows(
         base_v4_rows, distractor_pool, n_irrelevant_abstain, rng, max_token_overlap=(0 if is_v41 else 2)
     )
-    if is_v41 and not abstain_rows and n_irrelevant_abstain > 0:
-        abstain_rows = _synthesize_irrelevant_abstention_rows(
-            base_v4_rows, distractor_pool, n_irrelevant_abstain, rng, max_token_overlap=1
+    if is_v41 and len(abstain_rows) < n_irrelevant_abstain:
+        need = n_irrelevant_abstain - len(abstain_rows)
+        top_up = _synthesize_irrelevant_abstention_rows(
+            base_v4_rows, distractor_pool, need, rng, max_token_overlap=1
         )
+        for ti, tr in enumerate(top_up):
+            tr["id"] = f"{tr['id']}_topup_{ti}"
+        abstain_rows.extend(top_up)
     two_hop_rows = _synthesize_two_hop_rows(base_v4_rows, distractor_pool, n_two_hop, rng)
     hybrid_unscoped_rows: List[Dict[str, Any]] = []
     supersede_upsample_rows: List[Dict[str, Any]] = []
@@ -1195,7 +1233,7 @@ def build_v4_approach1_datasets(
         for r in base_v4_rows:
             u = r["messages"][1]["content"]
             a = r["messages"][2]["content"]
-            if "<mem_supersede" in a and EXPLICIT_SUPERSEDE_INTENT_RE.search(u):
+            if "<mem_supersede" in a and has_explicit_supersede_intent(u):
                 sup_domains.add(str(r.get("domain") or ""))
                 dup = dict(r)
                 dup["id"] = f"{r['id']}_supdup"
@@ -1330,10 +1368,11 @@ def build_v4_approach1_datasets(
     )
     rng.shuffle(sft_v4_rows)
 
-    # Stratify Online-RPO prompts across domains
+    # Stratify Online-RPO prompts across domains, with a dedicated supersede bucket.
     by_dom: Dict[str, List[Dict[str, Any]]] = {}
     for p in rpo_prompt_candidates:
-        by_dom.setdefault(str(p["domain"]), []).append(p)
+        bucket_key = "supersede" if p.get("expected_supersede_ids") else str(p["domain"])
+        by_dom.setdefault(bucket_key, []).append(p)
     rpo_prompts: List[Dict[str, Any]] = []
     if by_dom:
         per_dom = max(1, max_rpo_prompts // len(by_dom))

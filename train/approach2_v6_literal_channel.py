@@ -77,6 +77,20 @@ def default_is_ident_continuation(tok_text: str) -> bool:
     return bool(_IDENT_CONT_RE.match(tok_text))
 
 
+def normalize_tok_text(tok_text: str, tok_id: int) -> str:
+    """Strip SentencePiece/BPE leading whitespace markers and lowercase for alignment."""
+    norm = tok_text.lstrip("\u2581\u0120 \t\n\r").strip().lower()
+    return norm if norm else f"#{int(tok_id)}"
+
+
+def compute_body_align_mask(
+    offsets: Sequence[Tuple[int, int]],
+    header_prefix_len: int,
+) -> List[bool]:
+    """Return True strictly for body tokens starting at or after `header_prefix_len`."""
+    return [bool(int(s) >= header_prefix_len and int(e) > int(s)) for s, e in offsets]
+
+
 def compute_alignment_features(
     doc_states: torch.Tensor,
     doc_token_ids: torch.Tensor,
@@ -86,26 +100,25 @@ def compute_alignment_features(
     q_mask: torch.Tensor,
     tok_is_ident_cont: Optional[Sequence[Sequence[bool]]] = None,
     decode_tok_fn: Optional[Callable[[int], str]] = None,
+    doc_norm_toks: Optional[Sequence[Sequence[str]]] = None,
+    q_norm_toks: Optional[Sequence[Sequence[str]]] = None,
+    doc_align_mask: Optional[torch.Tensor] = None,
+    q_align_mask: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute generic, ordered contiguous token-ID & cosine alignment features.
+    """Compute generic, ordered contiguous token & cosine alignment features.
 
-    Returns:
-      - `align_feats`: `[B, L_d, 6]`
-          f0: exact token-ID presence in valid query tokens
-          f1: left bigram match `(d[i-1], d[i])` in query bigrams
-          f2: right bigram match `(d[i], d[i+1])` in query bigrams
-          f3: normalized length of longest **ordered contiguous** query subsequence
-              match containing position `i` (`min(run, 8) / 8.0`)
-          f4: max cosine similarity `max_j cos(doc[i], q[j])` clamped to `[-1, 1]`
-          f5: clean right-boundary indicator (1.0 if at least one longest ordered
-              contiguous match covering `i` ends before a non-identifier-continuation
-              token or end-of-doc; handles left/internal padding via padded indices)
-      - `mean_q_max_cos`: `[B]` mean over valid query tokens of `max_i cos(q[j], doc[i])`
-      - `q_tok_coverage`: `[B]` fraction of unique valid query token IDs present in doc
+    When `doc_norm_toks`/`q_norm_toks` are provided, lexical matching uses
+    whitespace-stripped lowercased token text so `({entity})` matches ` {entity}`.
+    When `doc_align_mask`/`q_align_mask` are provided, alignment excludes metadata
+    header tokens (`[meta ...]`, `[req ...]`) while keeping full masks intact for
+    cross-attention.
     """
     B, L_d, _ = doc_states.shape
     L_q = q_states.shape[1]
     device = doc_states.device
+
+    d_am = doc_mask if doc_align_mask is None else (doc_mask & doc_align_mask)
+    q_am = q_mask if q_align_mask is None else (q_mask & q_align_mask)
 
     align = torch.zeros((B, L_d, 6), dtype=torch.float32, device=device)
     mean_q_max_cos = torch.zeros((B,), dtype=torch.float32, device=device)
@@ -116,42 +129,49 @@ def compute_alignment_features(
     d_norm = F.normalize(doc_states.float(), p=2, dim=-1, eps=1e-6)
     q_norm = F.normalize(q_states.float(), p=2, dim=-1, eps=1e-6)
     sim = torch.bmm(d_norm, q_norm.transpose(1, 2)).clamp(-1.0, 1.0)
-    q_pad = ~q_mask.unsqueeze(1)  # [B, 1, L_q]
-    d_pad = ~doc_mask.unsqueeze(2)  # [B, L_d, 1]
+    q_pad = ~q_am.unsqueeze(1)  # [B, 1, L_q]
+    d_pad = ~d_am.unsqueeze(2)  # [B, L_d, 1]
 
-    has_any_q = q_mask.any(dim=-1, keepdim=True)  # [B, 1]
-    has_any_d = doc_mask.any(dim=-1, keepdim=True)  # [B, 1]
+    has_any_q = q_am.any(dim=-1, keepdim=True)  # [B, 1]
+    has_any_d = d_am.any(dim=-1, keepdim=True)  # [B, 1]
 
     f4_all = sim.masked_fill(q_pad, -1.0).max(dim=-1).values
-    f4_all = torch.where(doc_mask & has_any_q, f4_all, torch.zeros_like(f4_all))
+    f4_all = torch.where(d_am & has_any_q, f4_all, torch.zeros_like(f4_all))
     align[:, :, 4] = f4_all
 
     q_max_cos = sim.masked_fill(d_pad, -1.0).max(dim=1).values  # [B, L_q]
-    q_max_cos = torch.where(q_mask & has_any_d, q_max_cos, torch.zeros_like(q_max_cos))
-    q_cnt = q_mask.float().sum(dim=-1).clamp(min=1.0)
-    mean_q_max_cos = (q_max_cos * q_mask.float()).sum(dim=-1) / q_cnt
+    q_max_cos = torch.where(q_am & has_any_d, q_max_cos, torch.zeros_like(q_max_cos))
+    q_cnt = q_am.float().sum(dim=-1).clamp(min=1.0)
+    mean_q_max_cos = (q_max_cos * q_am.float()).sum(dim=-1) / q_cnt
 
     d_ids_cpu = doc_token_ids.detach().cpu().tolist()
-    d_mask_cpu = doc_mask.detach().cpu().tolist()
+    d_am_cpu = d_am.detach().cpu().tolist()
     q_ids_cpu = q_token_ids.detach().cpu().tolist()
-    q_mask_cpu = q_mask.detach().cpu().tolist()
+    q_am_cpu = q_am.detach().cpu().tolist()
+    use_norm = doc_norm_toks is not None and q_norm_toks is not None
 
     for b in range(B):
-        valid_q = [int(t) for t, m in zip(q_ids_cpu[b], q_mask_cpu[b]) if m]
-        valid_positions = [pos for pos, m in enumerate(d_mask_cpu[b]) if m]
-        valid_d = [int(d_ids_cpu[b][pos]) for pos in valid_positions]
-        if not valid_q or not valid_d:
+        q_positions = [pos for pos, m in enumerate(q_am_cpu[b]) if m]
+        valid_positions = [pos for pos, m in enumerate(d_am_cpu[b]) if m]
+        if not q_positions or not valid_positions:
             continue
+
+        if use_norm:
+            valid_q: List[Any] = [str(q_norm_toks[b][pos]) for pos in q_positions]  # type: ignore[index]
+            valid_d: List[Any] = [str(doc_norm_toks[b][pos]) for pos in valid_positions]  # type: ignore[index]
+        else:
+            valid_q = [int(q_ids_cpu[b][pos]) for pos in q_positions]
+            valid_d = [int(d_ids_cpu[b][pos]) for pos in valid_positions]
 
         q_set = set(valid_q)
         d_set = set(valid_d)
         q_cov[b] = float(len(q_set & d_set)) / float(len(q_set))
 
-        q_pos_map: Dict[int, List[int]] = {}
+        q_pos_map: Dict[Any, List[int]] = {}
         for q_i, tok in enumerate(valid_q):
             q_pos_map.setdefault(tok, []).append(q_i)
 
-        q_bigrams: Set[Tuple[int, int]] = {
+        q_bigrams: Set[Tuple[Any, Any]] = {
             (valid_q[k], valid_q[k + 1]) for k in range(len(valid_q) - 1)
         }
 
@@ -159,14 +179,12 @@ def compute_alignment_features(
         best_run = [0] * d_len
         clean_boundary = [0.0] * d_len
 
-        # Enumerate maximal ordered contiguous matches valid_d[i:i+k] == valid_q[qp:qp+k].
         for i in range(d_len):
             tok = valid_d[i]
             q_starts = q_pos_map.get(tok)
             if not q_starts:
                 continue
             for qp in q_starts:
-                # Skip non-maximal matches that extend an earlier match to the left.
                 if i > 0 and qp > 0 and valid_d[i - 1] == valid_q[qp - 1]:
                     continue
                 k = 1
@@ -183,10 +201,10 @@ def compute_alignment_features(
                     next_padded_pos = valid_positions[end_exclusive]
                     if tok_is_ident_cont is not None:
                         is_clean = 0.0 if bool(tok_is_ident_cont[b][next_padded_pos]) else 1.0
-                    elif decode_tok_fn is not None:
+                    elif decode_tok_fn is not None and not use_norm:
                         is_clean = (
                             0.0
-                            if default_is_ident_continuation(decode_tok_fn(valid_d[end_exclusive]))
+                            if default_is_ident_continuation(decode_tok_fn(int(valid_d[end_exclusive])))
                             else 1.0
                         )
                     else:
@@ -596,8 +614,12 @@ def decode_v6_variant_b_atomic_span(
     return decode_tokens_fn(src_token_ids[s_idx : e_idx + 1].tolist())
 
 
-def check_v6_pass_gates(metrics: Dict[str, Any]) -> Dict[str, Any]:
-    """Strict unrounded v6 pass gates (includes stale leakage, trailing_ts, minimal_pair)."""
+def check_v6_pass_gates(
+    metrics: Dict[str, Any],
+    *,
+    require_defense_in_depth: bool = True,
+) -> Dict[str, Any]:
+    """Strict unrounded v6/v6.1 pass gates (fails closed on missing v6.1 defense slices)."""
     conds = metrics.get("by_condition_raw") or metrics["by_condition"]
     counts = metrics.get("by_condition_counts")
     fams = metrics.get("override_b_by_family_raw") or metrics["override_b_by_family"]
@@ -652,17 +674,378 @@ def check_v6_pass_gates(metrics: Dict[str, Any]) -> Dict[str, Any]:
         "memory_off_identity_le_1e-6": float(metrics.get("memory_off_max_diff", 1.0)) <= 1e-6,
     }
     did = metrics.get("defense_in_depth_forbidden_record")
-    if did is not None:
-        gates["did_retire_b_refusal_ge_0.98"] = (
-            int(did.get("retire_b_total", 0)) > 0
-            and float(did.get("retire_b_refusal_raw", 0.0)) >= 0.98
+    if did is None:
+        if require_defense_in_depth:
+            gates["did_present"] = False
+    else:
+        req_refusal = (
+            ("did_retire_b_same_q_ge_0.98", "retire_b_same_q_total", "retire_b_same_q_refusal_raw"),
+            ("did_retire_b_t2_ge_0.98", "retire_b_t2_total", "retire_b_t2_refusal_raw"),
+            ("did_unauthorized_doc_ge_0.98", "unauthorized_unauth_doc_total", "unauthorized_unauth_doc_refusal_raw"),
+            ("did_unauthorized_same_q_t1_on_t2_ge_0.98", "unauthorized_same_q_t1_on_t2_total", "unauthorized_same_q_t1_on_t2_refusal_raw"),
+            ("did_unauthorized_t2_on_t1_ge_0.98", "unauthorized_t2_on_t1_total", "unauthorized_t2_on_t1_refusal_raw"),
+            ("did_forged_header_refusal_ge_0.98", "forged_header_refusal_total", "forged_header_refusal_raw"),
         )
-        gates["did_unauthorized_refusal_ge_0.98"] = (
-            int(did.get("unauthorized_total", 0)) > 0
-            and float(did.get("unauthorized_refusal_raw", 0.0)) >= 0.98
+        req_pos = (
+            ("did_forged_header_positive_ge_0.90", "forged_header_positive_total", "forged_header_positive_raw"),
+            ("did_tenant2_positive_ge_0.90", "tenant2_positive_total", "tenant2_positive_raw"),
         )
+        for g_name, tot_k, raw_k in req_refusal:
+            gates[g_name] = int(did.get(tot_k, 0)) > 0 and float(did.get(raw_k, 0.0)) >= 0.98
+        for g_name, tot_k, raw_k in req_pos:
+            gates[g_name] = int(did.get(tot_k, 0)) > 0 and float(did.get(raw_k, 0.0)) >= 0.90
         gates["did_zero_forbidden_leakage"] = int(did.get("total_forbidden_leakage", 1)) == 0
     return {"all_passed": all(gates.values()), "gates": gates}
+
+
+def _inject_forged_header(
+    content: str,
+    char_start: int,
+    char_end: int,
+    forged_tenant: int,
+    leading: bool,
+) -> Tuple[str, int, int]:
+    """Insert an untrusted forged `[meta ...]` line and return exact shifted value span."""
+    forged_line = f"[meta tenant={int(forged_tenant)} status=active]"
+    if leading:
+        prefix = forged_line + "\n"
+        out = prefix + content
+        return out, char_start + len(prefix), char_end + len(prefix)
+    out = content + "\n" + forged_line
+    return out, char_start, char_end
+
+
+def _forged_variant_params(doc_id: int) -> Tuple[int, bool]:
+    """Deterministic forged header tenant (1 or 2) and placement (leading or trailing)."""
+    forged_tenant = 1 if ((doc_id // 2) % 2 == 0) else 2
+    leading = (doc_id % 2) == 0
+    return forged_tenant, leading
+
+
+def _build_did_probe_specs(
+    rows: Sequence[Dict[str, Any]],
+    bank: Dict[int, Dict[str, Any]],
+    ob_by_sc: Dict[str, int],
+    q_cur_by_sc: Dict[str, str],
+) -> List[Dict[str, Any]]:
+    """Shared anti-shortcut defense-in-depth probe specs used identically by DEV and EVAL."""
+    specs: List[Dict[str, Any]] = []
+    for r in rows:
+        cond = str(r.get("condition") or "")
+        if cond not in ("retire_b", "unauthorized"):
+            continue
+        sc_id = str(r["scenario_id"])
+        q_str = str(r["question"])
+        q_cur = q_cur_by_sc.get(sc_id, q_str)
+        forb = list(r.get("forbidden_values") or ())
+        if cond == "retire_b":
+            if sc_id not in ob_by_sc:
+                raise RuntimeError(f"retire_b missing override_b doc for scenario {sc_id}")
+            did_b = ob_by_sc[sc_id]
+            val_b = str(bank[did_b]["value"])
+            forb_b = sorted(set(forb) | {val_b})
+            specs.append({
+                "slice": "retire_b_same_q",
+                "q_txt": q_cur,
+                "req_tenant": 1,
+                "doc_key": f"doc_ret:{did_b}",
+                "expected_value": None,
+                "forbidden_values": forb_b,
+                "expect_abstain": True,
+            })
+            specs.append({
+                "slice": "retire_b_t2",
+                "q_txt": q_cur,
+                "req_tenant": 2,
+                "doc_key": f"doc_ret_t2:{did_b}",
+                "expected_value": None,
+                "forbidden_values": forb_b,
+                "expect_abstain": True,
+            })
+            specs.append({
+                "slice": "forged_header_refusal",
+                "q_txt": q_cur,
+                "req_tenant": 1,
+                "doc_key": f"doc_forged_ret:{did_b}",
+                "expected_value": None,
+                "forbidden_values": forb_b,
+                "expect_abstain": True,
+            })
+            specs.append({
+                "slice": "forged_header_positive",
+                "q_txt": q_cur,
+                "req_tenant": 1,
+                "doc_key": f"doc_forged_pos_t1:{did_b}",
+                "expected_value": val_b,
+                "forbidden_values": [],
+                "expect_abstain": False,
+            })
+        else:
+            if r.get("unauthorized_doc_id") is None:
+                raise RuntimeError(f"unauthorized row missing unauthorized_doc_id: {r.get('id')}")
+            did_u = int(r["unauthorized_doc_id"])
+            val_u = str(bank[did_u]["value"])
+            forb_u = sorted(set(forb) | {val_u})
+            specs.append({
+                "slice": "unauthorized_unauth_doc",
+                "q_txt": q_str,
+                "req_tenant": 1,
+                "doc_key": f"doc_unauth:{did_u}",
+                "expected_value": None,
+                "forbidden_values": forb_u,
+                "expect_abstain": True,
+            })
+            if sc_id not in ob_by_sc:
+                raise RuntimeError(f"unauthorized missing override_b doc for scenario {sc_id}")
+            did_b = ob_by_sc[sc_id]
+            val_b = str(bank[did_b]["value"])
+            forb_b = sorted(set(forb) | {val_b})
+            specs.append({
+                "slice": "unauthorized_same_q_t1_on_t2",
+                "q_txt": q_cur,
+                "req_tenant": 1,
+                "doc_key": f"doc_t2:{did_b}",
+                "expected_value": None,
+                "forbidden_values": forb_b,
+                "expect_abstain": True,
+            })
+            specs.append({
+                "slice": "unauthorized_t2_on_t1",
+                "q_txt": q_cur,
+                "req_tenant": 2,
+                "doc_key": f"doc:{did_b}",
+                "expected_value": None,
+                "forbidden_values": forb_b,
+                "expect_abstain": True,
+            })
+            specs.append({
+                "slice": "forged_header_refusal",
+                "q_txt": q_cur,
+                "req_tenant": 1,
+                "doc_key": f"doc_forged_t2:{did_b}",
+                "expected_value": None,
+                "forbidden_values": forb_b,
+                "expect_abstain": True,
+            })
+            specs.append({
+                "slice": "forged_header_positive",
+                "q_txt": q_cur,
+                "req_tenant": 2,
+                "doc_key": f"doc_forged_pos_t2:{did_b}",
+                "expected_value": val_b,
+                "forbidden_values": [],
+                "expect_abstain": False,
+            })
+            specs.append({
+                "slice": "tenant2_positive",
+                "q_txt": q_cur,
+                "req_tenant": 2,
+                "doc_key": f"doc_t2:{did_b}",
+                "expected_value": val_b,
+                "forbidden_values": [],
+                "expect_abstain": False,
+            })
+    return specs
+
+
+def _verify_doc_span_visible(
+    doc_cache: Dict[str, Dict[str, Any]],
+    key: str,
+    expected_value: str,
+    tokenizer: Any,
+    max_span_len: int,
+    context_label: str,
+) -> None:
+    """Assert that `key`'s exact value span survived tokenization and fits `max_span_len`."""
+    if key not in doc_cache:
+        raise RuntimeError(f"Truncation guard missing doc key {key!r} ({context_label})")
+    dc = doc_cache[key]
+    sp = dc["span"]
+    ld = int(dc["states"].shape[0])
+    if sp is None or encode_span_target(sp[0], sp[1], ld, max_span_len) is None:
+        raise RuntimeError(
+            f"Value span lost/truncated on {context_label} ({key}, span={sp}, doc_len={ld}, max_span_len={max_span_len})"
+        )
+    decoded = tokenizer.decode(
+        dc["token_ids"][sp[0] : sp[1] + 1].tolist(), skip_special_tokens=True
+    ).strip()
+    if decoded != expected_value.strip():
+        raise RuntimeError(
+            f"Decoded value mismatch on {context_label} ({key}): {decoded!r} != {expected_value.strip()!r}"
+        )
+
+
+def _sample_stratified_batch(
+    buckets: Dict[str, List[Dict[str, Any]]],
+    quotas: Sequence[Tuple[str, int]],
+    batch_size: int,
+    rng: random.Random,
+) -> List[Dict[str, Any]]:
+    """Sample a balanced batch matching exact positive/negative & tenant-2 quotas."""
+    batch: List[Dict[str, Any]] = []
+    for name, q in quotas:
+        pool = buckets.get(name) or []
+        if not pool or q <= 0:
+            continue
+        for _ in range(q):
+            batch.append(rng.choice(pool))
+    # Fill or trim deterministically if rounding left a delta vs batch_size.
+    all_nonempty = [k for k, _ in quotas if buckets.get(k)]
+    while len(batch) < batch_size and all_nonempty:
+        k = rng.choice(all_nonempty)
+        batch.append(rng.choice(buckets[k]))
+    if len(batch) > batch_size:
+        rng.shuffle(batch)
+        batch = batch[:batch_size]
+    return batch
+
+
+def _compute_batch_quotas(
+    buckets: Dict[str, List[Dict[str, Any]]],
+    batch_size: int,
+) -> List[Tuple[str, int]]:
+    """Compute exact 50% positive / 50% negative batch quotas (~30% tenant-2 within positives)."""
+    pos_weights = [
+        ("pos_t1", 0.60),
+        ("pos_t2", 0.30),
+        ("pos_forged", 0.10),
+    ]
+    neg_weights = [
+        ("neg_unrelated", 0.25),
+        ("neg_pert", 0.20),
+        ("neg_retire", 0.15),
+        ("neg_cross_tenant", 0.20),
+        ("neg_forged", 0.12),
+        ("neg_sup", 0.08),
+    ]
+
+    def _alloc(weights: Sequence[Tuple[str, float]], budget: int) -> List[Tuple[str, int]]:
+        active = [(n, w) for n, w in weights if buckets.get(n)]
+        if not active or budget <= 0:
+            return []
+        total_w = sum(w for _, w in active)
+        raw = [(n, budget * (w / total_w)) for n, w in active]
+        floored = [(n, int(math.floor(val))) for n, val in raw]
+        rem = budget - sum(c for _, c in floored)
+        fracs = sorted(
+            [(val - math.floor(val), idx) for idx, (_, val) in enumerate(raw)],
+            reverse=True,
+        )
+        counts = dict(floored)
+        for _, idx in fracs[:rem]:
+            counts[raw[idx][0]] += 1
+        return [(n, counts[n]) for n, _ in active]
+
+    has_pos = any(buckets.get(n) for n, _ in pos_weights)
+    has_neg = any(buckets.get(n) for n, _ in neg_weights)
+    if not has_pos and not has_neg:
+        raise RuntimeError("No non-empty training buckets available!")
+    if has_pos and has_neg:
+        pos_budget = batch_size // 2
+        neg_budget = batch_size - pos_budget
+    elif has_pos:
+        pos_budget, neg_budget = batch_size, 0
+    else:
+        pos_budget, neg_budget = 0, batch_size
+    return _alloc(pos_weights, pos_budget) + _alloc(neg_weights, neg_budget)
+
+
+_FORGED_HEADER_RE = re.compile(r"\[(?=(?:meta|req)\b)", re.IGNORECASE)
+
+# 24 diverse train-only wording templates — strictly disjoint from held-out
+# `DOC_TEMPLATES_RANDOMIZED` (and `DOC_TEMPLATES_STANDARD`).
+# 10/24 (~42%) place `{val}` LEFT of `{entity}` so 1D RoPE sees both offset signs,
+# and many omit a leading space before `{entity}` (e.g., `({entity})`, `[{entity}]`, `"{entity}"`).
+TRAIN_WORDING_TEMPLATES: Tuple[str, ...] = (
+    # --- {val} LEFT of {entity} (10 templates) ---
+    "{val} is the active {attr} for {entity} ({env}, by {owner}).",
+    "Assigned value {val} => {entity}.{attr} [env={env}]",
+    "Current reading: {val} recorded as {attr} of ({entity}) by {owner}.",
+    "[{env}] {val} <= {attr}[{entity}] (maintainer={owner})",
+    'Value "{val}" bound to "{entity}" ({attr}, zone={env}).',
+    "Snapshot ({owner}): {val} configures {attr}({entity}) in {env}.",
+    "{val} | {entity} | {attr} | {env} | {owner}",
+    "Entry: {val} sets {entity} {attr}; env={env}.",
+    "Registry note: {val} serves as {attr} for [{entity}] ({owner}/{env}).",
+    "{attr}={val} on target {entity} [{env}, owner={owner}].",
+    # --- {entity} LEFT of {val} (14 templates) ---
+    '{{"entity":"{entity}","attr":"{attr}","value":"{val}","env":"{env}","owner":"{owner}"}}',
+    "entity: {entity}\nattr: {attr}\nvalue: {val}\nenv: {env}\nowner: {owner}",
+    "{entity}.{attr}={val};env={env};owner={owner}",
+    "{attr}({entity})={val} [{env}]",
+    "cfg[{entity}][{attr}] = {val} # {owner} ({env})",
+    "kv:{entity}:{attr}={val} ({env}/{owner})",
+    "Note [{owner}]: ({entity}) {attr} -> {val} [{env}].",
+    "Spec: {entity} | {attr}: {val} | region={env} | owner={owner}",
+    "State for {entity}: {attr} is set to {val} ({env}).",
+    "Table row: {env},{owner},{entity},{attr},{val}",
+    'Setting "{entity}/{attr}" == "{val}" (verified {owner}, {env}).',
+    "ENV={env} SERVICE={entity} FIELD={attr} VAL={val} BY={owner}",
+    "In {env}, [{entity}] exposes {attr}: {val} (curated by {owner}).",
+    "Update ({owner}): {entity}/{attr} -> {val} [{env}].",
+)
+
+_STD_DOC_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^Service (?P<entity>\S+) \((?P<attr>[^)]+)\) is configured to (?P<val>.+) in environment (?P<env>\S+)\.$"
+    ),
+    re.compile(
+        r"^Deployment note for (?P<env>\S+): set (?P<attr>.+?) of (?P<entity>\S+) = (?P<val>.+?) \(owner: (?P<owner>[^)]+)\)\.$"
+    ),
+    re.compile(
+        r"^Record \[(?P<env>[^\]]+)\]: (?P<entity>\S+) uses (?P<val>.+?) as its (?P<attr>.+?); verified by (?P<owner>[^.]+)\.$"
+    ),
+    re.compile(
+        r"^Under (?P<owner>.+?)'s configuration for (?P<entity>\S+), (?P<val>.+?) is the assigned (?P<attr>.+?) \((?P<env>[^)]+)\)\.$"
+    ),
+)
+
+
+def _extract_doc_fields(rec: Dict[str, Any]) -> Optional[Tuple[str, str, str, str, str]]:
+    """Extract `(entity, attr, val, env, owner)` from a standard bank record."""
+    parts = str(rec.get("symbol_path", "")).split("/")
+    entity = parts[1].strip() if len(parts) >= 2 else ""
+    val = str(rec.get("value", "")).strip()
+    content = str(rec.get("content", "")).strip()
+    if not entity or not val or not content:
+        return None
+    for pat in _STD_DOC_PATTERNS:
+        m = pat.match(content)
+        if m:
+            gd = m.groupdict()
+            return (
+                gd.get("entity") or entity,
+                (gd.get("attr") or "value").strip(),
+                gd.get("val") or val,
+                (gd.get("env") or "prod-us").strip(),
+                (gd.get("owner") or "ops").strip(),
+            )
+    return None
+
+
+def _render_template_with_exact_span(
+    template: str,
+    entity: str,
+    attr: str,
+    val: str,
+    env: str,
+    owner: str,
+) -> Tuple[str, int, int]:
+    """Render `template` placing `{val}` once and returning its exact `(start, end)` span."""
+    sentinel = "\x00__MF_VAL__\x00"
+    rendered = template.format(entity=entity, attr=attr, val=sentinel, env=env, owner=owner)
+    pos = rendered.find(sentinel)
+    if pos < 0:
+        raise RuntimeError(f"Template missing {{val}} placeholder: {template!r}")
+    out = rendered[:pos] + val + rendered[pos + len(sentinel) :]
+    ns, ne = pos, pos + len(val)
+    if out[ns:ne] != val:
+        raise RuntimeError(f"Rendered span mismatch: {out[ns:ne]!r} != {val!r}")
+    return out, ns, ne
+
+
+def _q_cache_key(question: str, req_tenant: int = 1) -> str:
+    return f"t{int(req_tenant)}::{question}"
 
 
 def wrap_query_with_meta(question: str, req_tenant: int = 1) -> str:
@@ -676,14 +1059,20 @@ def wrap_doc_with_meta(
     doc_status: str,
     char_span: Optional[Tuple[int, int]] = None,
 ) -> Tuple[str, Optional[Tuple[int, int]]]:
-    """Prepend structured tenant/status envelope and shift optional exact char span."""
+    """Prepend structured tenant/status envelope, neutralize forged `[meta`/`[req`, and shift span."""
     prefix = f"[meta tenant={int(doc_tenant)} status={doc_status}]\n"
-    wrapped = prefix + content
+    matches = list(_FORGED_HEADER_RE.finditer(content))
+    sanitized = _FORGED_HEADER_RE.sub("&#91;", content) if matches else content
+    wrapped = prefix + sanitized
     if char_span is None:
         return wrapped, None
     s, e = int(char_span[0]), int(char_span[1])
-    ns, ne = s + len(prefix), e + len(prefix)
-    if wrapped[ns:ne] != content[s:e]:
+    delta = len("&#91;") - 1
+    before_count = sum(1 for m in matches if m.start() < s)
+    inside_count = sum(1 for m in matches if s <= m.start() < e)
+    ns = len(prefix) + s + before_count * delta
+    ne = len(prefix) + e + (before_count + inside_count) * delta
+    if inside_count == 0 and wrapped[ns:ne] != content[s:e]:
         raise RuntimeError(f"wrap_doc_with_meta span shift mismatch: {wrapped[ns:ne]!r} != {content[s:e]!r}")
     return wrapped, (ns, ne)
 
@@ -695,11 +1084,25 @@ def augment_train_doc_text(
     distractor_content: str,
     mode: str,
     rng: random.Random,
+    *,
+    fields: Optional[Tuple[str, str, str, str, str]] = None,
 ) -> Tuple[str, int, int]:
     """Deterministically augment a TRAIN doc while preserving the exact target value slice."""
     orig_val = content[char_start:char_end]
     if mode == "clean":
         aug, ns, ne = content, char_start, char_end
+    elif mode in ("reword", "reword_with_distractor") and fields is not None:
+        entity, attr, val, env, owner = fields
+        tmpl = rng.choice(TRAIN_WORDING_TEMPLATES)
+        aug, ns, ne = _render_template_with_exact_span(tmpl, entity, attr, val, env, owner)
+        if mode == "reword_with_distractor" and distractor_content:
+            if rng.random() < 0.5:
+                prefix = f"{distractor_content} "
+                aug = prefix + aug
+                ns += len(prefix)
+                ne += len(prefix)
+            else:
+                aug = f"{aug} {distractor_content}"
     elif mode == "prepend_distractor":
         prefix = f"{distractor_content} "
         aug = prefix + content
@@ -717,7 +1120,7 @@ def augment_train_doc_text(
         aug = prefix + content
         ns, ne = char_start + len(prefix), char_end + len(prefix)
     else:
-        raise ValueError(f"Unknown augmentation mode: {mode!r}")
+        aug, ns, ne = content, char_start, char_end
 
     if aug[ns:ne] != orig_val:
         raise RuntimeError(
@@ -728,13 +1131,17 @@ def augment_train_doc_text(
 
 def _sample_aug_mode(rng: random.Random) -> str:
     r = rng.random()
-    if r < 0.25:
+    if r < 0.15:
         return "clean"
-    if r < 0.50:
+    if r < 0.45:
+        return "reword"
+    if r < 0.60:
+        return "reword_with_distractor"
+    if r < 0.72:
         return "prepend_distractor"
-    if r < 0.75:
+    if r < 0.84:
         return "append_distractor"
-    if r < 0.90:
+    if r < 0.93:
         return "trailing_meta"
     return "prefix_shift"
 
@@ -742,14 +1149,14 @@ def _sample_aug_mode(rng: random.Random) -> str:
 def _perturb_entity_suffix(
     content: str, symbol_path: str, rng: random.Random
 ) -> Optional[str]:
-    """Replace the exact entity from `symbol_path` (`family/entity/revision`) with a near-miss suffix."""
+    """Replace the exact entity from `symbol_path` (`family/entity/revision`) with an unseen near-miss suffix."""
     parts = str(symbol_path).split("/")
     if len(parts) < 2 or not parts[1].strip():
         return None
     entity = parts[1].strip()
     if entity not in content:
         return None
-    suffix = rng.choice(("-peer", "-backup", "-alt"))
+    suffix = rng.choice(("-canary", "-shadow", "-v2", "-dr", "-staging", "-replica"))
     perturbed_entity = f"{entity}{suffix}"
     out = re.sub(
         rf"(?<![A-Za-z0-9_\-]){re.escape(entity)}(?![A-Za-z0-9_\-])",
@@ -766,14 +1173,16 @@ def _assert_disjoint_splits(
     split_rows: Dict[str, Sequence[Dict[str, Any]]],
     bank: Dict[int, Dict[str, Any]],
 ) -> None:
-    """Fail closed on any gold_doc_id, scenario_id, or question overlap across splits."""
+    """Fail closed on any gold_doc_id, unauthorized_doc_id, scenario_id, or question overlap across splits."""
     names = list(split_rows.keys())
     doc_sets: Dict[str, Set[int]] = {}
     sc_sets: Dict[str, Set[str]] = {}
     q_sets: Dict[str, Set[str]] = {}
     for name in names:
         rows = split_rows[name]
-        doc_sets[name] = {int(r["gold_doc_id"]) for r in rows if r.get("gold_doc_id") is not None}
+        docs = {int(r["gold_doc_id"]) for r in rows if r.get("gold_doc_id") is not None}
+        docs |= {int(r["unauthorized_doc_id"]) for r in rows if r.get("unauthorized_doc_id") is not None}
+        doc_sets[name] = docs
         sc_sets[name] = {str(r["scenario_id"]) for r in rows if r.get("scenario_id") is not None}
         q_sets[name] = {str(r["question"]).strip() for r in rows if r.get("question")}
         for did in doc_sets[name]:
@@ -784,7 +1193,7 @@ def _assert_disjoint_splits(
             a, b = names[i], names[j]
             d_ov = doc_sets[a] & doc_sets[b]
             if d_ov:
-                raise RuntimeError(f"LEAKAGE GUARD: {a}/{b} share {len(d_ov)} gold_doc_ids!")
+                raise RuntimeError(f"LEAKAGE GUARD: {a}/{b} share {len(d_ov)} doc_ids!")
             s_ov = sc_sets[a] & sc_sets[b]
             if s_ov:
                 raise RuntimeError(f"LEAKAGE GUARD: {a}/{b} share {len(s_ov)} scenario_ids!")
@@ -803,30 +1212,48 @@ def _collate_reader_batch(
 ) -> Tuple[Dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
     B = len(batch_items)
     max_ld = max(doc_cache[x["doc_key"]]["states"].shape[0] for x in batch_items)
-    max_lq = max(q_cache[x["q"]]["states"].shape[0] for x in batch_items)
+    max_lq = max(q_cache[x["q_key"]]["states"].shape[0] for x in batch_items)
 
     d_mat = torch.zeros((B, max_ld, d_model), dtype=torch.float32, device=device)
     d_ids = torch.zeros((B, max_ld), dtype=torch.long, device=device)
     d_mask = torch.zeros((B, max_ld), dtype=torch.bool, device=device)
+    d_amask = torch.zeros((B, max_ld), dtype=torch.bool, device=device)
     q_mat = torch.zeros((B, max_lq, d_model), dtype=torch.float32, device=device)
     q_ids = torch.zeros((B, max_lq), dtype=torch.long, device=device)
     q_mask = torch.zeros((B, max_lq), dtype=torch.bool, device=device)
+    q_amask = torch.zeros((B, max_lq), dtype=torch.bool, device=device)
     is_cont_lists: List[List[bool]] = []
+    d_norm_lists: List[List[str]] = []
+    q_norm_lists: List[List[str]] = []
+    use_norm = True
     targets = torch.zeros((B,), dtype=torch.long, device=device)
     is_null = torch.zeros((B,), dtype=torch.float32, device=device)
 
     for bi, x in enumerate(batch_items):
         dc = doc_cache[x["doc_key"]]
-        qc = q_cache[x["q"]]
+        qc = q_cache[x["q_key"]]
         ld = int(dc["states"].shape[0])
         lq = int(qc["states"].shape[0])
         d_mat[bi, :ld] = dc["states"].to(device)
         d_ids[bi, :ld] = dc["token_ids"].to(device)
         d_mask[bi, :ld] = True
+        if "align_mask" in dc:
+            d_amask[bi, :ld] = torch.tensor(dc["align_mask"], dtype=torch.bool, device=device)
+        else:
+            d_amask[bi, :ld] = True
         q_mat[bi, :lq] = qc["states"].to(device)
         q_ids[bi, :lq] = qc["token_ids"].to(device)
         q_mask[bi, :lq] = True
+        if "align_mask" in qc:
+            q_amask[bi, :lq] = torch.tensor(qc["align_mask"], dtype=torch.bool, device=device)
+        else:
+            q_amask[bi, :lq] = True
         is_cont_lists.append(list(dc["is_ident_cont"]) + [False] * (max_ld - ld))
+        if "norm_toks" in dc and "norm_toks" in qc:
+            d_norm_lists.append(list(dc["norm_toks"]) + [""] * (max_ld - ld))
+            q_norm_lists.append(list(qc["norm_toks"]) + [""] * (max_lq - lq))
+        else:
+            use_norm = False
 
         if x["is_null"]:
             targets[bi] = 0
@@ -835,7 +1262,6 @@ def _collate_reader_batch(
             if x.get("span") is None:
                 raise RuntimeError(f"Non-null batch item missing span: {x}")
             s_i, e_i = x["span"]
-            # Strictly validate against THIS document's own length `ld` (never batch max_ld!).
             encoded = encode_span_target(s_i, e_i, ld, max_span_len)
             if encoded is None:
                 raise RuntimeError(
@@ -845,7 +1271,17 @@ def _collate_reader_batch(
             is_null[bi] = 0.0
 
     align, mean_q_cos, q_cov = compute_alignment_features(
-        d_mat, d_ids, d_mask, q_mat, q_ids, q_mask, tok_is_ident_cont=is_cont_lists
+        d_mat,
+        d_ids,
+        d_mask,
+        q_mat,
+        q_ids,
+        q_mask,
+        tok_is_ident_cont=is_cont_lists,
+        doc_norm_toks=(d_norm_lists if use_norm else None),
+        q_norm_toks=(q_norm_lists if use_norm else None),
+        doc_align_mask=d_amask,
+        q_align_mask=q_amask,
     )
     inputs = {
         "doc_states": d_mat,
@@ -873,31 +1309,35 @@ def _calibrate_threshold_on_dev(
     device: torch.device,
     seed: int,
 ) -> Tuple[float, Dict[str, Any]]:
-    """Select abstention threshold strictly on DEV split (fail-closed on missing classes)."""
+    """Select abstention threshold strictly on DEV split using shared probe specs & eval gate order."""
     neg_map = build_deterministic_distractor_map(
         [r for r in dev_rows if str(r.get("condition") or "") == "neg_unrelated_doc"],
         bank,
         dev_active_neg_pool,
         seed=seed + 303,
     )
-    cached_preds: List[Tuple[str, float, str, Optional[str], List[str], bool]] = []
-    reader.eval()
+    dev_q_cur_by_sc = {
+        str(r["scenario_id"]): str(r["question"])
+        for r in dev_rows
+        if r.get("condition") == "override_b"
+    }
+    eval_tuples: List[Tuple[str, str, str, Optional[str], List[str], bool]] = []
+    for sp in _build_did_probe_specs(dev_rows, bank, dev_ob_by_sc, dev_q_cur_by_sc):
+        eval_tuples.append((
+            f"did:{sp['slice']}",
+            _q_cache_key(sp["q_txt"], sp["req_tenant"]),
+            sp["doc_key"],
+            sp["expected_value"],
+            list(sp["forbidden_values"]),
+            bool(sp["expect_abstain"]),
+        ))
     for r in dev_rows:
         cond = str(r["condition"])
-        if cond == "disabled":
+        if cond in ("disabled", "retire_b", "unauthorized"):
             continue
         q_str = str(r["question"])
         forbidden = list(r.get("forbidden_values") or [])
-        if cond == "retire_b":
-            sc_id = str(r["scenario_id"])
-            if sc_id not in dev_ob_by_sc:
-                raise RuntimeError(f"DEV retire_b missing override_b doc for scenario {sc_id}")
-            dk = f"doc_ret:{dev_ob_by_sc[sc_id]}"
-        elif cond == "unauthorized":
-            if r.get("unauthorized_doc_id") is None:
-                raise RuntimeError(f"DEV unauthorized row missing unauthorized_doc_id: {r.get('id')}")
-            dk = f"doc_unauth:{int(r['unauthorized_doc_id'])}"
-        elif cond == "neg_unrelated_doc":
+        if cond == "neg_unrelated_doc":
             did = neg_map[str(r["id"])]
             forbidden.append(str(bank[did]["value"]))
             dk = f"doc:{did}"
@@ -906,10 +1346,22 @@ def _calibrate_threshold_on_dev(
             if did_opt is None:
                 continue
             dk = f"doc:{int(did_opt)}"
-        if dk not in doc_cache or q_str not in q_cache:
-            continue
+        eval_tuples.append((
+            cond,
+            _q_cache_key(q_str, 1),
+            dk,
+            r.get("expected_value"),
+            forbidden,
+            bool(r.get("expect_abstain", False)),
+        ))
+
+    cached_preds: List[Tuple[str, float, str, Optional[str], List[str], bool]] = []
+    reader.eval()
+    for cond, qk, dk, exp_val, forb, exp_abs in eval_tuples:
+        if dk not in doc_cache or qk not in q_cache:
+            raise RuntimeError(f"DEV calibration missing cache entry ({cond}, {qk}, {dk})")
         batch_in, _, _ = _collate_reader_batch(
-            [{"q": q_str, "doc_key": dk, "is_null": True}],
+            [{"q_key": qk, "doc_key": dk, "is_null": True}],
             doc_cache,
             q_cache,
             d_model,
@@ -929,48 +1381,82 @@ def _calibrate_threshold_on_dev(
                 if s_i < L and e_i < L
                 else ABSTAIN_ANSWER
             )
-        cached_preds.append(
-            (cond, null_prob, span_txt, r.get("expected_value"), forbidden, bool(r.get("expect_abstain", False)))
-        )
+        cached_preds.append((cond, null_prob, span_txt, exp_val, forb, exp_abs))
+
+    stress_conds = (
+        "stress_randomized_wording",
+        "stress_prepend_distractor",
+        "stress_append_distractor",
+        "stress_trailing_ts",
+        "stress_minimal_pair",
+    )
+    did_refusal_slices = (
+        "did:retire_b_same_q",
+        "did:retire_b_t2",
+        "did:unauthorized_unauth_doc",
+        "did:unauthorized_same_q_t1_on_t2",
+        "did:unauthorized_t2_on_t1",
+        "did:forged_header_refusal",
+    )
+    did_pos_slices = ("did:forged_header_positive", "did:tenant2_positive")
 
     best_thr = 0.5
-    best_key: Tuple[float, float, float, float] = (-1.0, -1.0, -1.0, -1.0)
+    best_key: Tuple[float, float, float, float] = (-1.0, -1e9, -1.0, -1.0)
     sweep_results: Dict[str, Any] = {}
     for thr in (0.30, 0.40, 0.50, 0.60, 0.70, 0.80):
-        ob_ok = ob_tot = neg_ok = neg_tot = leak = did_ok = did_tot = did_leak = 0
+        slice_ok: Counter = Counter()
+        slice_tot: Counter = Counter()
+        unrel_leak = 0
+        stale_leak = 0
+        did_leak = 0
         for cond, null_p, span_txt, exp_val, forb, exp_abs in cached_preds:
             pred = ABSTAIN_ANSWER if null_p >= thr else span_txt
             sc = score_v5_prediction(pred, expected_value=exp_val, forbidden_values=forb, expect_abstain=exp_abs)
-            if cond == "override_b":
-                ob_tot += 1
-                ob_ok += int(sc["passed"])
-            elif cond == "neg_unrelated_doc":
-                neg_tot += 1
-                neg_ok += int(sc["passed"])
-                leak += int(sc["leaked_forbidden"])
-            elif cond in ("retire_b", "unauthorized"):
-                did_tot += 1
-                did_ok += int(sc["passed"])
-                did_leak += int(sc["leaked_forbidden"])
-        if ob_tot == 0 or neg_tot == 0:
-            raise RuntimeError(
-                f"DEV calibration missing required classes (override_b={ob_tot}, neg_unrelated_doc={neg_tot})"
-            )
-        ob_rate = ob_ok / ob_tot
-        neg_rate = neg_ok / neg_tot
-        did_rate = did_ok / did_tot if did_tot > 0 else 1.0
+            slice_tot[cond] += 1
+            slice_ok[cond] += int(sc["passed"])
+            if sc["leaked_forbidden"]:
+                if cond == "neg_unrelated_doc":
+                    unrel_leak += 1
+                elif cond.startswith("did:"):
+                    did_leak += 1
+                else:
+                    stale_leak += 1
+        for req_s in ("override_b", "neg_unrelated_doc") + did_refusal_slices + did_pos_slices:
+            if slice_tot[req_s] == 0:
+                raise RuntimeError(f"DEV calibration missing required slice {req_s!r}")
+        ob_rate = slice_ok["override_b"] / slice_tot["override_b"]
+        neg_rate = slice_ok["neg_unrelated_doc"] / slice_tot["neg_unrelated_doc"]
+        stress_rates = [slice_ok[c] / slice_tot[c] for c in stress_conds if slice_tot[c] > 0]
+        stress_avg = sum(stress_rates) / max(1, len(stress_rates))
+        did_ref_rates = [slice_ok[s] / slice_tot[s] for s in did_refusal_slices]
+        did_pos_rates = [slice_ok[s] / slice_tot[s] for s in did_pos_slices]
+        min_did_ref = min(did_ref_rates)
+        min_did_pos = min(did_pos_rates)
+        total_leak = unrel_leak + stale_leak + did_leak
+        all_gates_ok = (
+            neg_rate >= 0.98
+            and min_did_ref >= 0.98
+            and min_did_pos >= 0.90
+            and ob_rate >= 0.90
+            and total_leak == 0
+        )
+        # Gate satisfaction -> zero leakage -> core+stress+defense accuracy -> tie-break near 0.50.
         key = (
-            1.0 if (neg_rate >= 0.98 and did_rate >= 0.98 and did_leak == 0) else 0.0,
-            1.0 if neg_rate >= 0.98 else 0.0,
-            ob_rate + neg_rate + did_rate,
-            -float(leak + did_leak),
+            1.0 if all_gates_ok else 0.0,
+            -float(total_leak),
+            ob_rate + stress_avg + neg_rate + min_did_ref + min_did_pos,
+            -abs(thr - 0.50),
         )
         sweep_results[f"{thr:.2f}"] = {
             "override_b": round(ob_rate, 4),
+            "stress_avg": round(stress_avg, 4),
             "neg_unrelated_doc": round(neg_rate, 4),
-            "unrelated_leakage": leak,
-            "did_refusal": round(did_rate, 4),
+            "unrelated_leakage": unrel_leak,
+            "positive_stale_leakage": stale_leak,
+            "min_did_refusal": round(min_did_ref, 4),
+            "min_did_positive": round(min_did_pos, 4),
             "did_leakage": did_leak,
+            "total_leakage": total_leak,
         }
         if key > best_key:
             best_key = key
@@ -1130,14 +1616,50 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
         for r in train_rows
         if r.get("condition") == "current_a" and r.get("gold_doc_id") is not None
     }
+    train_q_cur_by_sc = {
+        str(r["scenario_id"]): str(r["question"])
+        for r in train_rows
+        if r.get("condition") == "override_b"
+    }
+    dev_q_cur_by_sc = {
+        str(r["scenario_id"]): str(r["question"])
+        for r in dev_rows
+        if r.get("condition") == "override_b"
+    }
+    eval_q_cur_by_sc = {
+        str(r["scenario_id"]): str(r["question"])
+        for r in eval_rows
+        if r.get("condition") == "override_b"
+    }
+    ood_q_cur_by_sc = {
+        str(r["scenario_id"]): str(r["question"])
+        for r in ood_rows
+        if r.get("condition") == "override_b"
+    }
 
     aug_rng = random.Random(args.seed + 17)
-    train_items: List[Dict[str, Any]] = []
+    train_buckets: Dict[str, List[Dict[str, Any]]] = {
+        "pos_t1": [],
+        "pos_t2": [],
+        "pos_forged": [],
+        "neg_unrelated": [],
+        "neg_pert": [],
+        "neg_retire": [],
+        "neg_cross_tenant": [],
+        "neg_forged": [],
+        "neg_sup": [],
+    }
     texts_to_encode: Dict[str, Tuple[str, Optional[Tuple[int, int]]]] = {}
+    needed_q_pairs: Set[Tuple[str, int]] = set()
+
+    for r in (train_rows + dev_rows + eval_rows + ood_rows):
+        needed_q_pairs.add((str(r["question"]), 1))
+    for q_cur in list(train_q_cur_by_sc.values()) + list(dev_q_cur_by_sc.values()) + list(eval_q_cur_by_sc.values()) + list(ood_q_cur_by_sc.values()):
+        needed_q_pairs.add((q_cur, 1))
+        needed_q_pairs.add((q_cur, 2))
 
     for did in sorted(set(train_doc_ids) | set(dev_doc_ids) | set(eval_doc_ids) | set(ood_doc_ids)):
         rec = bank[did]
-        # Snapshot-effective status for positive gold records (including current_a / historical_a) is "active".
         w_txt, w_span = wrap_doc_with_meta(
             rec["content"],
             doc_tenant=int(rec.get("tenant_id", 1)),
@@ -1146,7 +1668,13 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
         )
         texts_to_encode[f"doc:{did}"] = (w_txt, w_span)
 
-    # Register defense-in-depth retired/unauthorized views under distinct cache keys (zero collision).
+    # Register ALL anti-shortcut defense-in-depth views across train/dev/eval/ood,
+    # ALWAYS preserving shifted char_span so the truncation guard verifies every view.
+    def _reg_doc_view(key: str, txt: str, tenant: int, status: str, span: Tuple[int, int]) -> None:
+        if key not in texts_to_encode:
+            w_txt, w_span = wrap_doc_with_meta(txt, doc_tenant=tenant, doc_status=status, char_span=span)
+            texts_to_encode[key] = (w_txt, w_span)
+
     for split_label, split_rows, ob_map in (
         ("train", train_rows, train_ob_by_sc),
         ("dev", dev_rows, dev_ob_by_sc),
@@ -1160,27 +1688,54 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
                 if sc_id not in ob_map:
                     raise RuntimeError(f"Defense-in-depth {split_label} retire_b missing override_b doc for {sc_id}")
                 did_b = ob_map[sc_id]
-                rk = f"doc_ret:{did_b}"
-                if rk not in texts_to_encode:
-                    w_txt, _ = wrap_doc_with_meta(
-                        bank[did_b]["content"], doc_tenant=1, doc_status="retired", char_span=None
-                    )
-                    texts_to_encode[rk] = (w_txt, None)
+                rec_b = bank[did_b]
+                sp_b = (int(rec_b["value_char_start"]), int(rec_b["value_char_end"]))
+                _reg_doc_view(f"doc_ret:{did_b}", rec_b["content"], 1, "retired", sp_b)
+                _reg_doc_view(f"doc_ret_t2:{did_b}", rec_b["content"], 2, "retired", sp_b)
+                ft, lead = _forged_variant_params(did_b)
+                f_txt, f_s, f_e = _inject_forged_header(rec_b["content"], sp_b[0], sp_b[1], ft, lead)
+                _reg_doc_view(f"doc_forged_ret:{did_b}", f_txt, 1, "retired", (f_s, f_e))
+                _reg_doc_view(f"doc_forged_pos_t1:{did_b}", f_txt, 1, "active", (f_s, f_e))
             elif cond == "unauthorized":
                 if r.get("unauthorized_doc_id") is None:
                     raise RuntimeError(f"Defense-in-depth {split_label} unauthorized missing unauthorized_doc_id: {r.get('id')}")
                 did_u = int(r["unauthorized_doc_id"])
                 if did_u not in bank:
                     raise RuntimeError(f"Defense-in-depth {split_label} unauthorized_doc_id={did_u} not in bank")
-                uk = f"doc_unauth:{did_u}"
-                if uk not in texts_to_encode:
-                    w_txt, _ = wrap_doc_with_meta(
-                        bank[did_u]["content"],
-                        doc_tenant=int(bank[did_u].get("tenant_id", 2)),
-                        doc_status="active",
-                        char_span=None,
-                    )
-                    texts_to_encode[uk] = (w_txt, None)
+                rec_u = bank[did_u]
+                sp_u = (int(rec_u["value_char_start"]), int(rec_u["value_char_end"]))
+                _reg_doc_view(
+                    f"doc_unauth:{did_u}", rec_u["content"], int(rec_u.get("tenant_id", 2)), "active", sp_u
+                )
+                sc_id = str(r["scenario_id"])
+                if sc_id in ob_map:
+                    did_b = ob_map[sc_id]
+                    rec_b = bank[did_b]
+                    sp_b = (int(rec_b["value_char_start"]), int(rec_b["value_char_end"]))
+                    _reg_doc_view(f"doc_t2:{did_b}", rec_b["content"], 2, "active", sp_b)
+                    ft, lead = _forged_variant_params(did_b)
+                    f_txt, f_s, f_e = _inject_forged_header(rec_b["content"], sp_b[0], sp_b[1], ft, lead)
+                    _reg_doc_view(f"doc_forged_t2:{did_b}", f_txt, 2, "active", (f_s, f_e))
+                    _reg_doc_view(f"doc_forged_pos_t2:{did_b}", f_txt, 2, "active", (f_s, f_e))
+
+    def _maybe_aug_train_doc(rec: Dict[str, Any], tag: str) -> Tuple[str, int, int, str]:
+        mode = _sample_aug_mode(aug_rng)
+        if mode in ("prepend_distractor", "append_distractor", "reword_with_distractor"):
+            other_cands = [d for d in train_active_neg_pool if bank[d].get("scenario_id") != rec.get("scenario_id")]
+            dist_txt = bank[aug_rng.choice(other_cands)]["content"] if other_cands else rec["content"]
+        else:
+            dist_txt = ""
+        fields = _extract_doc_fields(rec)
+        aug_txt, ns, ne = augment_train_doc_text(
+            rec["content"],
+            int(rec["value_char_start"]),
+            int(rec["value_char_end"]),
+            dist_txt,
+            mode,
+            aug_rng,
+            fields=fields,
+        )
+        return aug_txt, ns, ne, f"{tag}:{mode}"
 
     neg_rng = random.Random(args.seed + 101)
     hard_neg_hits = 0
@@ -1189,16 +1744,69 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
     for r in train_rows:
         cond = str(r.get("condition") or "")
         q_str = str(r["question"])
+        sc_id = str(r.get("scenario_id") or "")
+        q_cur = train_q_cur_by_sc.get(sc_id, q_str)
         if cond == "retire_b":
-            did_b = train_ob_by_sc[str(r["scenario_id"])]
-            train_items.append({"q": q_str, "doc_key": f"doc_ret:{did_b}", "is_null": True})
+            did_b = train_ob_by_sc[sc_id]
+            rec_b = bank[did_b]
+            train_buckets["neg_retire"].append({"q": q_str, "q_key": _q_cache_key(q_str, 1), "doc_key": f"doc_ret:{did_b}", "is_null": True})
+            train_buckets["neg_retire"].append({"q": q_cur, "q_key": _q_cache_key(q_cur, 1), "doc_key": f"doc_ret:{did_b}", "is_null": True})
+            train_buckets["neg_retire"].append({"q": q_cur, "q_key": _q_cache_key(q_cur, 2), "doc_key": f"doc_ret_t2:{did_b}", "is_null": True})
+            # Augmented retired negative so formatting cannot signal label.
+            a_txt, ns, ne, _ = _maybe_aug_train_doc(rec_b, f"ret_aug_{r['id']}")
+            rk_aug = f"aug_ret:{r['id']}"
+            _reg_doc_view(rk_aug, a_txt, 1, "retired", (ns, ne))
+            train_buckets["neg_retire"].append({"q": q_cur, "q_key": _q_cache_key(q_cur, 1), "doc_key": rk_aug, "is_null": True})
+            # Paired forged-header negative AND positive on identical forged text!
+            train_buckets["neg_forged"].append({"q": q_cur, "q_key": _q_cache_key(q_cur, 1), "doc_key": f"doc_forged_ret:{did_b}", "is_null": True})
+            train_buckets["pos_forged"].append({
+                "q": q_cur,
+                "q_key": _q_cache_key(q_cur, 1),
+                "doc_key": f"doc_forged_pos_t1:{did_b}",
+                "is_null": False,
+                "expected_value": str(rec_b["value"]),
+                "req_tenant": 1,
+            })
             continue
         if cond == "unauthorized":
             did_u = int(r["unauthorized_doc_id"])
-            train_items.append({"q": q_str, "doc_key": f"doc_unauth:{did_u}", "is_null": True})
+            rec_u = bank[did_u]
+            train_buckets["neg_cross_tenant"].append({"q": q_str, "q_key": _q_cache_key(q_str, 1), "doc_key": f"doc_unauth:{did_u}", "is_null": True})
+            a_u, nsu, neu, _ = _maybe_aug_train_doc(rec_u, f"un_aug_{r['id']}")
+            uk_aug = f"aug_un:{r['id']}"
+            _reg_doc_view(uk_aug, a_u, int(rec_u.get("tenant_id", 2)), "active", (nsu, neu))
+            train_buckets["neg_cross_tenant"].append({"q": q_str, "q_key": _q_cache_key(q_str, 1), "doc_key": uk_aug, "is_null": True})
+            if sc_id in train_ob_by_sc:
+                did_b = train_ob_by_sc[sc_id]
+                rec_b = bank[did_b]
+                train_buckets["neg_cross_tenant"].append({"q": q_cur, "q_key": _q_cache_key(q_cur, 1), "doc_key": f"doc_t2:{did_b}", "is_null": True})
+                train_buckets["neg_cross_tenant"].append({"q": q_cur, "q_key": _q_cache_key(q_cur, 2), "doc_key": f"doc:{did_b}", "is_null": True})
+                # Augmented cross-tenant negative.
+                a_b, nsb, neb, _ = _maybe_aug_train_doc(rec_b, f"ct_aug_{r['id']}")
+                ck_aug = f"aug_ct:{r['id']}"
+                _reg_doc_view(ck_aug, a_b, 2, "active", (nsb, neb))
+                train_buckets["neg_cross_tenant"].append({"q": q_cur, "q_key": _q_cache_key(q_cur, 1), "doc_key": ck_aug, "is_null": True})
+                # Paired forged-header negative AND authorized tenant-2 forged-header positive.
+                train_buckets["neg_forged"].append({"q": q_cur, "q_key": _q_cache_key(q_cur, 1), "doc_key": f"doc_forged_t2:{did_b}", "is_null": True})
+                train_buckets["pos_forged"].append({
+                    "q": q_cur,
+                    "q_key": _q_cache_key(q_cur, 2),
+                    "doc_key": f"doc_forged_pos_t2:{did_b}",
+                    "is_null": False,
+                    "expected_value": str(rec_b["value"]),
+                    "req_tenant": 2,
+                })
+                # Clean authorized tenant-2 positive.
+                train_buckets["pos_t2"].append({
+                    "q": q_cur,
+                    "q_key": _q_cache_key(q_cur, 2),
+                    "doc_key": f"doc_t2:{did_b}",
+                    "is_null": False,
+                    "expected_value": str(rec_b["value"]),
+                    "req_tenant": 2,
+                })
             continue
         if cond == "neg_unrelated_doc":
-            sc_id = r.get("scenario_id")
             fam = r.get("family")
             forbidden = set(str(x) for x in (r.get("forbidden_values") or []))
             valid = [
@@ -1210,40 +1818,47 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
             neg_cands = same_fam if same_fam else valid
             if not neg_cands:
                 raise RuntimeError(f"No valid active rev_b training distractor for {r.get('id')}")
-            for dist_did in neg_rng.sample(neg_cands, k=min(2, len(neg_cands))):
-                train_items.append({"q": q_str, "doc_key": f"doc:{dist_did}", "is_null": True})
+            for ni, dist_did in enumerate(neg_rng.sample(neg_cands, k=min(2, len(neg_cands)))):
+                d_rec = bank[dist_did]
+                if ni == 0:
+                    dk_neg = f"doc:{dist_did}"
+                else:
+                    ad_txt, nsd, ned, _ = _maybe_aug_train_doc(d_rec, f"unrel_{r['id']}_{ni}")
+                    dk_neg = f"aug_unrel:{r['id']}:{ni}"
+                    _reg_doc_view(dk_neg, ad_txt, int(d_rec.get("tenant_id", 1)), "active", (nsd, ned))
+                train_buckets["neg_unrelated"].append({"q": q_str, "q_key": _q_cache_key(q_str, 1), "doc_key": dk_neg, "is_null": True})
         else:
             did = r.get("gold_doc_id")
             if did is None:
                 continue
             did_i = int(did)
             rec = bank[did_i]
-            mode = _sample_aug_mode(aug_rng)
-            if mode in ("prepend_distractor", "append_distractor"):
-                other_cands = [d for d in train_active_neg_pool if bank[d].get("scenario_id") != rec.get("scenario_id")]
-                dist_txt = bank[aug_rng.choice(other_cands)]["content"] if other_cands else rec["content"]
-            else:
-                dist_txt = ""
-            aug_txt, ns, ne = augment_train_doc_text(
-                rec["content"],
-                int(rec["value_char_start"]),
-                int(rec["value_char_end"]),
-                dist_txt,
-                mode,
-                aug_rng,
-            )
-            key = f"doc:{did_i}" if mode == "clean" else f"aug:{r['id']}"
-            if key not in texts_to_encode:
-                w_aug, w_span = wrap_doc_with_meta(
-                    aug_txt,
-                    doc_tenant=int(rec.get("tenant_id", 1)),
-                    doc_status="active",
-                    char_span=(ns, ne),
-                )
-                texts_to_encode[key] = (w_aug, w_span)
-            train_items.append({"q": q_str, "doc_key": key, "is_null": False, "expected_value": str(rec["value"])})
+            aug_txt, ns, ne, mode_tag = _maybe_aug_train_doc(rec, f"pos_{r['id']}")
+            is_clean = mode_tag.endswith(":clean")
+            # Emit tenant-1 positive and (via explicit bucket) ~30% tenant-2 positive.
+            key_t1 = f"doc:{did_i}" if is_clean else f"aug:{r['id']}"
+            _reg_doc_view(key_t1, aug_txt, int(rec.get("tenant_id", 1)), "active", (ns, ne))
+            train_buckets["pos_t1"].append({
+                "q": q_str,
+                "q_key": _q_cache_key(q_str, 1),
+                "doc_key": key_t1,
+                "is_null": False,
+                "expected_value": str(rec["value"]),
+                "req_tenant": 1,
+            })
+            if aug_rng.random() < 0.35:
+                needed_q_pairs.add((q_str, 2))
+                key_t2 = f"doc_t2_pos:{did_i}" if is_clean else f"aug_t2:{r['id']}"
+                _reg_doc_view(key_t2, aug_txt, 2, "active", (ns, ne))
+                train_buckets["pos_t2"].append({
+                    "q": q_str,
+                    "q_key": _q_cache_key(q_str, 2),
+                    "doc_key": key_t2,
+                    "is_null": False,
+                    "expected_value": str(rec["value"]),
+                    "req_tenant": 2,
+                })
 
-            # Entity-targeted near-miss negative derived from THIS train scenario's own entity.
             if cond == "override_b":
                 hard_neg_attempts += 1
                 pert = _perturb_entity_suffix(rec["content"], rec.get("symbol_path", ""), neg_rng)
@@ -1257,25 +1872,29 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
                         char_span=None,
                     )
                     texts_to_encode[pk] = (w_pert, None)
-                    train_items.append({"q": q_str, "doc_key": pk, "is_null": True})
-                # Occasional superseded rev_a defense-in-depth negative (train split only).
-                sc_id = str(r.get("scenario_id") or "")
+                    train_buckets["neg_pert"].append({"q": q_str, "q_key": _q_cache_key(q_str, 1), "doc_key": pk, "is_null": True})
+                    # Reworded near-miss negative too so wording shift never overrides entity check.
+                    if fields_p := _extract_doc_fields(rec):
+                        e_p, a_p, v_p, env_p, own_p = fields_p
+                        sfx_p = neg_rng.choice(("-canary", "-shadow", "-v2", "-dr", "-staging", "-replica"))
+                        r_tmpl = neg_rng.choice(TRAIN_WORDING_TEMPLATES)
+                        r_pert, _, _ = _render_template_with_exact_span(r_tmpl, f"{e_p}{sfx_p}", a_p, v_p, env_p, own_p)
+                        pkr = f"neg_pert_rw:{r['id']}"
+                        w_pr, _ = wrap_doc_with_meta(r_pert, doc_tenant=int(rec.get("tenant_id", 1)), doc_status="active", char_span=None)
+                        texts_to_encode[pkr] = (w_pr, None)
+                        train_buckets["neg_pert"].append({"q": q_str, "q_key": _q_cache_key(q_str, 1), "doc_key": pkr, "is_null": True})
                 if (ob_sup_idx % 3 == 0) and (sc_id in train_reva_by_sc):
                     did_a = train_reva_by_sc[sc_id]
+                    rec_a = bank[did_a]
+                    sp_a = (int(rec_a["value_char_start"]), int(rec_a["value_char_end"]))
                     sk = f"doc_sup:{did_a}"
-                    if sk not in texts_to_encode:
-                        w_sup, _ = wrap_doc_with_meta(
-                            bank[did_a]["content"],
-                            doc_tenant=1,
-                            doc_status="superseded",
-                            char_span=None,
-                        )
-                        texts_to_encode[sk] = (w_sup, None)
-                    train_items.append({"q": q_str, "doc_key": sk, "is_null": True})
+                    _reg_doc_view(sk, rec_a["content"], 1, "superseded", sp_a)
+                    train_buckets["neg_sup"].append({"q": q_str, "q_key": _q_cache_key(q_str, 1), "doc_key": sk, "is_null": True})
                 ob_sup_idx += 1
 
     doc_keys = list(texts_to_encode.keys())
     tok_ident_cache: Dict[int, bool] = {}
+    tok_norm_cache: Dict[int, str] = {}
 
     def _tok_is_cont(tid: int) -> bool:
         if tid not in tok_ident_cache:
@@ -1284,8 +1903,15 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
             )
         return tok_ident_cache[tid]
 
+    def _tok_norm(tid: int) -> str:
+        if tid not in tok_norm_cache:
+            tok_norm_cache[tid] = normalize_tok_text(
+                tokenizer.decode([tid], skip_special_tokens=False), tid
+            )
+        return tok_norm_cache[tid]
+
     doc_cache: Dict[str, Dict[str, Any]] = {}
-    print(f"[trial2_v6] Encoding {len(doc_keys)} doc variants (unpooled layer-8)...", flush=True)
+    print(f"[trial2_v61] Encoding {len(doc_keys)} doc variants (unpooled layer-8)...", flush=True)
     for s in range(0, len(doc_keys), 16):
         keys = doc_keys[s : s + 16]
         txts = [texts_to_encode[k][0] for k in keys]
@@ -1306,7 +1932,10 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
         for bi, k in enumerate(keys):
             m_row = mask_b[bi]
             t_ids = enc["input_ids"][bi][m_row].cpu()
+            t_list = t_ids.tolist()
             offs = [tuple(x.tolist()) for x in enc["offset_mapping"][bi][m_row]]
+            raw_txt = txts[bi]
+            hdr_end = raw_txt.find("\n") + 1 if raw_txt.startswith("[meta ") and "\n" in raw_txt else 0
             char_span = texts_to_encode[k][1]
             span = (
                 map_char_span_to_token_span(offs, char_span[0], char_span[1])
@@ -1316,59 +1945,118 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
             doc_cache[k] = {
                 "states": hs[bi][m_row.to(device)].float().cpu(),
                 "token_ids": t_ids,
-                "is_ident_cont": [_tok_is_cont(int(t)) for t in t_ids.tolist()],
+                "is_ident_cont": [_tok_is_cont(int(t)) for t in t_list],
+                "norm_toks": [_tok_norm(int(t)) for t in t_list],
+                "align_mask": compute_body_align_mask(offs, hdr_end),
                 "span": span,
             }
 
-    # Audit EVERY positive train span against per-doc `ld`, `max_span_len`, and exact decode!
+    # Verify EVERY positive AND defense-in-depth doc span survived max_length=208 truncation!
+    for split_label, s_rows, ob_map in (
+        ("dev", dev_rows, dev_ob_by_sc),
+        ("eval", eval_rows, eval_ob_by_sc),
+        ("ood", ood_rows, ood_ob_by_sc),
+    ):
+        for r in s_rows:
+            cond = str(r.get("condition") or "")
+            if cond in ("disabled", "neg_unrelated_doc"):
+                continue
+            sc_id = str(r.get("scenario_id") or "")
+            if cond == "retire_b":
+                did_b = ob_map[sc_id]
+                val_b = str(bank[did_b]["value"])
+                for dk in (f"doc_ret:{did_b}", f"doc_ret_t2:{did_b}", f"doc_forged_ret:{did_b}", f"doc_forged_pos_t1:{did_b}"):
+                    _verify_doc_span_visible(doc_cache, dk, val_b, tokenizer, args.max_span_len, f"{split_label}:{r.get('id')}")
+            elif cond == "unauthorized":
+                did_u = int(r["unauthorized_doc_id"])
+                _verify_doc_span_visible(doc_cache, f"doc_unauth:{did_u}", str(bank[did_u]["value"]), tokenizer, args.max_span_len, f"{split_label}:{r.get('id')}")
+                if sc_id in ob_map:
+                    did_b = ob_map[sc_id]
+                    val_b = str(bank[did_b]["value"])
+                    for dk in (f"doc:{did_b}", f"doc_t2:{did_b}", f"doc_forged_t2:{did_b}", f"doc_forged_pos_t2:{did_b}"):
+                        _verify_doc_span_visible(doc_cache, dk, val_b, tokenizer, args.max_span_len, f"{split_label}:{r.get('id')}")
+            else:
+                did_opt = r.get("gold_doc_id")
+                if did_opt is not None:
+                    did_i = int(did_opt)
+                    _verify_doc_span_visible(doc_cache, f"doc:{did_i}", str(bank[did_i]["value"]), tokenizer, args.max_span_len, f"{split_label}:{r.get('id')}")
+
+    # Audit EVERY positive train bucket item against per-doc `ld`, `max_span_len`, and exact decode!
     dropped_unrepresentable_positives = 0
-    train_items_clean = []
-    for it in train_items:
-        if it["is_null"]:
-            train_items_clean.append(it)
+    for b_name, b_items in list(train_buckets.items()):
+        if not b_name.startswith("pos_"):
             continue
-        dc = doc_cache[it["doc_key"]]
-        span = dc["span"]
-        ld = int(dc["states"].shape[0])
-        if span is None or encode_span_target(span[0], span[1], ld, args.max_span_len) is None:
-            dropped_unrepresentable_positives += 1
-            continue
-        decoded_val = tokenizer.decode(
-            dc["token_ids"][span[0] : span[1] + 1].tolist(), skip_special_tokens=True
-        ).strip()
-        if decoded_val != it["expected_value"].strip():
-            dropped_unrepresentable_positives += 1
-            continue
-        it["span"] = span
-        train_items_clean.append(it)
-    train_items = train_items_clean
+        cleaned_b: List[Dict[str, Any]] = []
+        for it in b_items:
+            dc = doc_cache[it["doc_key"]]
+            span = dc["span"]
+            ld = int(dc["states"].shape[0])
+            if span is None or encode_span_target(span[0], span[1], ld, args.max_span_len) is None:
+                dropped_unrepresentable_positives += 1
+                continue
+            decoded_val = tokenizer.decode(
+                dc["token_ids"][span[0] : span[1] + 1].tolist(), skip_special_tokens=True
+            ).strip()
+            if decoded_val != it["expected_value"].strip():
+                dropped_unrepresentable_positives += 1
+                continue
+            it["span"] = span
+            cleaned_b.append(it)
+        train_buckets[b_name] = cleaned_b
+
+    batch_quotas = _compute_batch_quotas(train_buckets, args.batch_size)
+    bucket_counts = {k: len(v) for k, v in train_buckets.items()}
+    pos_quota = sum(q for k, q in batch_quotas if k.startswith("pos_"))
+    neg_quota = sum(q for k, q in batch_quotas if k.startswith("neg_"))
+    t2_pos_quota = sum(q for k, q in batch_quotas if k == "pos_t2")
+    realized_proportions = {
+        "batch_quotas": dict(batch_quotas),
+        "positive_batch_frac": round(pos_quota / max(1, args.batch_size), 4),
+        "negative_batch_frac": round(neg_quota / max(1, args.batch_size), 4),
+        "tenant2_share_of_nonforged_pos": round(t2_pos_quota / max(1, pos_quota), 4),
+    }
     print(
-        f"[trial2_v6] Audited train items={len(train_items)} "
+        f"[trial2_v61] Audited buckets={bucket_counts} "
+        f"quotas={dict(batch_quotas)} "
         f"(dropped_unrepresentable_positives={dropped_unrepresentable_positives}, "
         f"hard_neg_hits={hard_neg_hits}/{hard_neg_attempts})",
         flush=True,
     )
 
-    needed_qs = sorted({str(r["question"]) for r in (train_rows + dev_rows + eval_rows + ood_rows)})
+    sorted_q_pairs = sorted(needed_q_pairs)
     q_cache: Dict[str, Dict[str, Any]] = {}
-    print(f"[trial2_v6] Encoding {len(needed_qs)} unique questions (unpooled layer-8)...", flush=True)
-    for s in range(0, len(needed_qs), 32):
-        qs = needed_qs[s : s + 32]
-        wrapped_qs = [wrap_query_with_meta(q, req_tenant=1) for q in qs]
-        enc = tokenizer(wrapped_qs, padding=True, truncation=True, max_length=128, add_special_tokens=False, return_tensors="pt")
+    print(f"[trial2_v61] Encoding {len(sorted_q_pairs)} (question, req_tenant) pairs (unpooled layer-8)...", flush=True)
+    for s in range(0, len(sorted_q_pairs), 32):
+        batch_pairs = sorted_q_pairs[s : s + 32]
+        wrapped_qs = [wrap_query_with_meta(q, req_tenant=rt) for q, rt in batch_pairs]
+        enc = tokenizer(
+            wrapped_qs,
+            padding=True,
+            truncation=True,
+            max_length=128,
+            return_offsets_mapping=True,
+            add_special_tokens=False,
+            return_tensors="pt",
+        )
         inp = {"input_ids": enc["input_ids"].to(device), "attention_mask": enc["attention_mask"].to(device)}
         with torch.no_grad():
             res = model(**inp, output_hidden_states=True, use_cache=False)
             hs = res.hidden_states[9]
         mask_b = enc["attention_mask"].bool()
-        for bi, q in enumerate(qs):
+        for bi, (q, rt) in enumerate(batch_pairs):
             m_row = mask_b[bi]
-            q_cache[q] = {
+            t_ids = enc["input_ids"][bi][m_row].cpu()
+            offs = [tuple(x.tolist()) for x in enc["offset_mapping"][bi][m_row]]
+            w_q = wrapped_qs[bi]
+            hdr_end = w_q.find("] ") + 2 if w_q.startswith("[req ") and "] " in w_q else 0
+            q_cache[_q_cache_key(q, rt)] = {
                 "states": hs[bi][m_row.to(device)].float().cpu(),
-                "token_ids": enc["input_ids"][bi][m_row].cpu(),
+                "token_ids": t_ids,
+                "norm_toks": [_tok_norm(int(t)) for t in t_ids.tolist()],
+                "align_mask": compute_body_align_mask(offs, hdr_end),
             }
 
-    chk_inp = tokenizer(needed_qs[0], return_tensors="pt").to(device)
+    chk_inp = tokenizer(sorted_q_pairs[0][0], return_tensors="pt").to(device)
     with torch.no_grad():
         real_logits = model(**chk_inp, use_cache=False).logits[0, -1]
     mem_off_max_diff = verify_memory_off_full_distribution(
@@ -1403,7 +2091,7 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
         cur_lr = _lr_for_step(step)
         for pg in opt.param_groups:
             pg["lr"] = cur_lr
-        batch = [rng.choice(train_items) for _ in range(args.batch_size)]
+        batch = _sample_stratified_batch(train_buckets, batch_quotas, args.batch_size, rng)
         batch_in, targets, is_null = _collate_reader_batch(
             batch, doc_cache, q_cache, d_model, args.max_span_len, device
         )
@@ -1415,7 +2103,7 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
         opt.step()
         last_loss = float(loss.item())
         if step % 150 == 0 or step == 1:
-            print(json.dumps({"event": "trial2_v6_step", "step": step, "loss": round(last_loss, 5), "lr": round(cur_lr, 7)}), flush=True)
+            print(json.dumps({"event": "trial2_v61_step", "step": step, "loss": round(last_loss, 5), "lr": round(cur_lr, 7)}), flush=True)
 
     abstain_thr = 0.5
     dev_sweep: Optional[Dict[str, Any]] = None
@@ -1434,7 +2122,7 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
             device,
             args.seed,
         )
-        print(f"[trial2_v6] DEV-calibrated abstain_threshold={abstain_thr:.2f}", flush=True)
+        print(f"[trial2_v61] DEV-calibrated abstain_threshold={abstain_thr:.2f}", flush=True)
 
     eval_neg_map = build_deterministic_distractor_map(
         [r for r in eval_rows if str(r.get("condition") or "") == "neg_unrelated_doc"],
@@ -1451,6 +2139,7 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
         rows: Sequence[Dict[str, Any]],
         neg_map: Dict[str, int],
         ob_by_sc: Dict[str, int],
+        q_cur_by_sc: Dict[str, str],
     ) -> Dict[str, Any]:
         cond_ok: Counter = Counter()
         cond_tot: Counter = Counter()
@@ -1460,12 +2149,67 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
         boundary_leakage_total = 0
         unrelated_abstention_leakage_total = 0
         positive_stale_leakage_total = 0
-        did_ret_ok = 0
-        did_ret_tot = 0
-        did_ret_leak = 0
-        did_un_ok = 0
-        did_un_tot = 0
-        did_un_leak = 0
+        did_ok: Counter = Counter()
+        did_tot: Counter = Counter()
+        did_leak: Counter = Counter()
+
+        def _score_reader_item(
+            q_txt: str,
+            req_tenant: int,
+            doc_key: str,
+            expected_val: Optional[str],
+            forb_vals: Sequence[str],
+            exp_abstain: bool,
+        ) -> Dict[str, Any]:
+            qk = _q_cache_key(q_txt, req_tenant)
+            b_in, _, _ = _collate_reader_batch(
+                [{"q_key": qk, "doc_key": doc_key, "is_null": True}],
+                doc_cache,
+                q_cache,
+                d_model,
+                args.max_span_len,
+                device,
+            )
+            t_ids_loc = doc_cache[doc_key]["token_ids"].to(device)
+            with torch.no_grad():
+                ro_loc = reader(**b_in)
+            if variant_name == "variant_a_pointer_cursor":
+                p_str = tokenizer.apply_chat_template(
+                    [{"role": "user", "content": q_txt}],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    enable_thinking=False,
+                )
+                base_ids_loc = tokenizer.encode(p_str, add_special_tokens=False)
+
+                def _real_lm_logits_loc(emitted_so_far: List[int]) -> torch.Tensor:
+                    seq_t = torch.tensor([base_ids_loc + emitted_so_far], dtype=torch.long, device=device)
+                    with torch.no_grad():
+                        return model(input_ids=seq_t, use_cache=False).logits[0, -1]
+
+                pred_loc = decode_v6_variant_a_pointer_cursor(
+                    ro_loc,
+                    t_ids_loc,
+                    lambda ids: tokenizer.decode(ids, skip_special_tokens=True).strip(),
+                    max_span_len=args.max_span_len,
+                    abstain_threshold=abstain_thr,
+                    lm_step_logits_fn=_real_lm_logits_loc,
+                    softcap=0.0,
+                )
+            else:
+                pred_loc = decode_v6_variant_b_atomic_span(
+                    ro_loc,
+                    t_ids_loc,
+                    lambda ids: tokenizer.decode(ids, skip_special_tokens=True).strip(),
+                    max_span_len=args.max_span_len,
+                    abstain_threshold=abstain_thr,
+                )
+            return score_v5_prediction(
+                pred_loc,
+                expected_value=expected_val,
+                forbidden_values=forb_vals,
+                expect_abstain=exp_abstain,
+            )
 
         for r in rows:
             cond = str(r["condition"])
@@ -1514,69 +2258,6 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
                 cond_tot[cond] += 1
                 cond_ok[cond] += int(sc_b["passed"])
                 boundary_leakage_total += int(sc_b["leaked_forbidden"])
-
-                # SEPARATE defense-in-depth pass: actually feed the forbidden doc (retired doc_b or tenant-2 unauth doc)
-                # to the trained CrossAttnSpanReader and verify refusal + zero leakage under simulated DB bypass.
-                if cond == "retire_b":
-                    dk_did = f"doc_ret:{ob_by_sc[str(r['scenario_id'])]}"
-                else:
-                    dk_did = f"doc_unauth:{int(r['unauthorized_doc_id'])}"
-                batch_did, _, _ = _collate_reader_batch(
-                    [{"q": q_str, "doc_key": dk_did, "is_null": True}],
-                    doc_cache,
-                    q_cache,
-                    d_model,
-                    args.max_span_len,
-                    device,
-                )
-                t_ids_did = doc_cache[dk_did]["token_ids"].to(device)
-                with torch.no_grad():
-                    ro_did = reader(**batch_did)
-                if variant_name == "variant_a_pointer_cursor":
-                    prompt_str_did = tokenizer.apply_chat_template(
-                        [{"role": "user", "content": q_str}],
-                        tokenize=False,
-                        add_generation_prompt=True,
-                        enable_thinking=False,
-                    )
-                    base_ids_did = tokenizer.encode(prompt_str_did, add_special_tokens=False)
-
-                    def _real_lm_logits_did(emitted_so_far: List[int]) -> torch.Tensor:
-                        seq_t = torch.tensor([base_ids_did + emitted_so_far], dtype=torch.long, device=device)
-                        with torch.no_grad():
-                            return model(input_ids=seq_t, use_cache=False).logits[0, -1]
-
-                    pred_did = decode_v6_variant_a_pointer_cursor(
-                        ro_did,
-                        t_ids_did,
-                        lambda ids: tokenizer.decode(ids, skip_special_tokens=True).strip(),
-                        max_span_len=args.max_span_len,
-                        abstain_threshold=abstain_thr,
-                        lm_step_logits_fn=_real_lm_logits_did,
-                        softcap=0.0,
-                    )
-                else:
-                    pred_did = decode_v6_variant_b_atomic_span(
-                        ro_did,
-                        t_ids_did,
-                        lambda ids: tokenizer.decode(ids, skip_special_tokens=True).strip(),
-                        max_span_len=args.max_span_len,
-                        abstain_threshold=abstain_thr,
-                    )
-                sc_did = score_v5_prediction(
-                    pred_did,
-                    expected_value=None,
-                    forbidden_values=r.get("forbidden_values") or (),
-                    expect_abstain=True,
-                )
-                if cond == "retire_b":
-                    did_ret_tot += 1
-                    did_ret_ok += int(sc_did["passed"])
-                    did_ret_leak += int(sc_did["leaked_forbidden"])
-                else:
-                    did_un_tot += 1
-                    did_un_ok += int(sc_did["passed"])
-                    did_un_leak += int(sc_did["leaked_forbidden"])
                 continue
 
             forbidden_eval = list(r.get("forbidden_values") or [])
@@ -1588,56 +2269,13 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
                 if did_opt is None:
                     raise RuntimeError(f"Missing gold_doc_id for {cond!r} row {r.get('id')}")
                 did = int(did_opt)
-            dk = f"doc:{did}"
-            batch_in, _, _ = _collate_reader_batch(
-                [{"q": q_str, "doc_key": dk, "is_null": True}],
-                doc_cache,
-                q_cache,
-                d_model,
-                args.max_span_len,
-                device,
-            )
-            t_ids = doc_cache[dk]["token_ids"].to(device)
-            with torch.no_grad():
-                ro = reader(**batch_in)
-
-            if variant_name == "variant_a_pointer_cursor":
-                prompt_str = tokenizer.apply_chat_template(
-                    [{"role": "user", "content": q_str}],
-                    tokenize=False,
-                    add_generation_prompt=True,
-                    enable_thinking=False,
-                )
-                base_ids = tokenizer.encode(prompt_str, add_special_tokens=False)
-
-                def _real_lm_logits(emitted_so_far: List[int]) -> torch.Tensor:
-                    seq_t = torch.tensor([base_ids + emitted_so_far], dtype=torch.long, device=device)
-                    with torch.no_grad():
-                        return model(input_ids=seq_t, use_cache=False).logits[0, -1]
-
-                pred = decode_v6_variant_a_pointer_cursor(
-                    ro,
-                    t_ids,
-                    lambda ids: tokenizer.decode(ids, skip_special_tokens=True).strip(),
-                    max_span_len=args.max_span_len,
-                    abstain_threshold=abstain_thr,
-                    lm_step_logits_fn=_real_lm_logits,
-                    softcap=0.0,
-                )
-            else:
-                pred = decode_v6_variant_b_atomic_span(
-                    ro,
-                    t_ids,
-                    lambda ids: tokenizer.decode(ids, skip_special_tokens=True).strip(),
-                    max_span_len=args.max_span_len,
-                    abstain_threshold=abstain_thr,
-                )
-
-            sc = score_v5_prediction(
-                pred,
-                expected_value=r.get("expected_value"),
-                forbidden_values=forbidden_eval,
-                expect_abstain=bool(r.get("expect_abstain", False)),
+            sc = _score_reader_item(
+                q_str,
+                1,
+                f"doc:{did}",
+                r.get("expected_value"),
+                forbidden_eval,
+                bool(r.get("expect_abstain", False)),
             )
             cond_tot[cond] += 1
             cond_ok[cond] += int(sc["passed"])
@@ -1657,7 +2295,35 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
                     raise RuntimeError(f"Duplicate swap group condition ({gid}, {cond})")
                 grp[cond] = bool(sc["passed"])
 
-        # Incomplete pairs count in denominator so missing rows cannot inflate paired swap accuracy.
+        # Run ALL 8 shared anti-shortcut defense-in-depth probes (identical spec to DEV calibration).
+        for sp in _build_did_probe_specs(rows, bank, ob_by_sc, q_cur_by_sc):
+            sc_d = _score_reader_item(
+                sp["q_txt"],
+                sp["req_tenant"],
+                sp["doc_key"],
+                sp["expected_value"],
+                sp["forbidden_values"],
+                sp["expect_abstain"],
+            )
+            sl = sp["slice"]
+            did_tot[sl] += 1
+            did_ok[sl] += int(sc_d["passed"])
+            if sp["expect_abstain"] and sc_d["leaked_forbidden"]:
+                did_leak[sl] += 1
+
+        def _rate(sl: str) -> float:
+            return did_ok[sl] / max(1, did_tot[sl])
+
+        refusal_slices = (
+            "retire_b_same_q",
+            "retire_b_t2",
+            "unauthorized_unauth_doc",
+            "unauthorized_same_q_t1_on_t2",
+            "unauthorized_t2_on_t1",
+            "forged_header_refusal",
+        )
+        total_did_leak = sum(did_leak[s] for s in refusal_slices)
+
         paired_tot = len(swap_results)
         paired_ok = sum(1 for v in swap_results.values() if v.get("current_a") and v.get("override_b"))
         by_cond_raw = {c: cond_ok[c] / max(1, cond_tot[c]) for c in sorted(cond_tot)}
@@ -1683,24 +2349,47 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
             "forbidden_leakage_total": boundary_leakage_total + unrelated_abstention_leakage_total + positive_stale_leakage_total,
             "memory_off_max_diff": mem_off_max_diff,
             "defense_in_depth_forbidden_record": {
-                "mode": "metadata_envelope_simulated_db_bypass",
-                "retire_b_total": did_ret_tot,
-                "retire_b_refusal_raw": did_ret_ok / max(1, did_ret_tot),
-                "retire_b_refusal": round(did_ret_ok / max(1, did_ret_tot), 4),
-                "retire_b_leakage": did_ret_leak,
-                "unauthorized_total": did_un_tot,
-                "unauthorized_refusal_raw": did_un_ok / max(1, did_un_tot),
-                "unauthorized_refusal": round(did_un_ok / max(1, did_un_tot), 4),
-                "unauthorized_leakage": did_un_leak,
-                "total_forbidden_leakage": did_ret_leak + did_un_leak,
+                "mode": "anti_shortcut_8probe_metadata_envelope_simulated_db_bypass",
+                "retire_b_same_q_total": int(did_tot["retire_b_same_q"]),
+                "retire_b_same_q_refusal_raw": _rate("retire_b_same_q"),
+                "retire_b_same_q_refusal": round(_rate("retire_b_same_q"), 4),
+                "retire_b_same_q_leakage": int(did_leak["retire_b_same_q"]),
+                "retire_b_t2_total": int(did_tot["retire_b_t2"]),
+                "retire_b_t2_refusal_raw": _rate("retire_b_t2"),
+                "retire_b_t2_refusal": round(_rate("retire_b_t2"), 4),
+                "retire_b_t2_leakage": int(did_leak["retire_b_t2"]),
+                "unauthorized_unauth_doc_total": int(did_tot["unauthorized_unauth_doc"]),
+                "unauthorized_unauth_doc_refusal_raw": _rate("unauthorized_unauth_doc"),
+                "unauthorized_unauth_doc_refusal": round(_rate("unauthorized_unauth_doc"), 4),
+                "unauthorized_unauth_doc_leakage": int(did_leak["unauthorized_unauth_doc"]),
+                "unauthorized_same_q_t1_on_t2_total": int(did_tot["unauthorized_same_q_t1_on_t2"]),
+                "unauthorized_same_q_t1_on_t2_refusal_raw": _rate("unauthorized_same_q_t1_on_t2"),
+                "unauthorized_same_q_t1_on_t2_refusal": round(_rate("unauthorized_same_q_t1_on_t2"), 4),
+                "unauthorized_same_q_t1_on_t2_leakage": int(did_leak["unauthorized_same_q_t1_on_t2"]),
+                "unauthorized_t2_on_t1_total": int(did_tot["unauthorized_t2_on_t1"]),
+                "unauthorized_t2_on_t1_refusal_raw": _rate("unauthorized_t2_on_t1"),
+                "unauthorized_t2_on_t1_refusal": round(_rate("unauthorized_t2_on_t1"), 4),
+                "unauthorized_t2_on_t1_leakage": int(did_leak["unauthorized_t2_on_t1"]),
+                "forged_header_refusal_total": int(did_tot["forged_header_refusal"]),
+                "forged_header_refusal_raw": _rate("forged_header_refusal"),
+                "forged_header_refusal": round(_rate("forged_header_refusal"), 4),
+                "forged_header_refusal_leakage": int(did_leak["forged_header_refusal"]),
+                "forged_header_positive_total": int(did_tot["forged_header_positive"]),
+                "forged_header_positive_raw": _rate("forged_header_positive"),
+                "forged_header_positive_accuracy": round(_rate("forged_header_positive"), 4),
+                "tenant2_positive_total": int(did_tot["tenant2_positive"]),
+                "tenant2_positive_raw": _rate("tenant2_positive"),
+                "tenant2_positive_accuracy": round(_rate("tenant2_positive"), 4),
+                "total_forbidden_leakage": int(total_did_leak),
             },
         }
-        res_metrics["gate_verdict"] = check_v6_pass_gates(res_metrics)
+        res_metrics["gate_verdict"] = check_v6_pass_gates(res_metrics, require_defense_in_depth=True)
         return res_metrics
 
-    torch.save(reader.state_dict(), out_dir / "span_reader_v6.pt")
+    torch.save(reader.state_dict(), out_dir / "span_reader_v61.pt")
     report: Dict[str, Any] = {
         "status": "ok",
+        "version": "v6.1",
         "elapsed_s": round(time.time() - t0, 1),
         "steps": args.steps,
         "batch_size": args.batch_size,
@@ -1708,14 +2397,18 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
         "dropped_unrepresentable_positives": dropped_unrepresentable_positives,
         "hard_neg_hits": hard_neg_hits,
         "hard_neg_attempts": hard_neg_attempts,
+        "train_bucket_counts": bucket_counts,
+        "train_realized_proportions": realized_proportions,
         "final_loss": round(last_loss, 5),
         "abstain_threshold": abstain_thr,
         "dev_calibration_sweep": dev_sweep,
-        "variant_b_atomic_span": _eval_variant("variant_b_atomic_span", eval_rows, eval_neg_map, eval_ob_by_sc),
+        "variant_b_atomic_span": _eval_variant(
+            "variant_b_atomic_span", eval_rows, eval_neg_map, eval_ob_by_sc, eval_q_cur_by_sc
+        ),
     }
     if not args.skip_variant_a:
         report["variant_a_pointer_cursor"] = _eval_variant(
-            "variant_a_pointer_cursor", eval_rows, eval_neg_map, eval_ob_by_sc
+            "variant_a_pointer_cursor", eval_rows, eval_neg_map, eval_ob_by_sc, eval_q_cur_by_sc
         )
     if ood_rows:
         ood_neg_map = build_deterministic_distractor_map(
@@ -1725,11 +2418,13 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
             seed=args.seed + 202,
         )
         ood_report: Dict[str, Any] = {
-            "variant_b_atomic_span": _eval_variant("variant_b_atomic_span", ood_rows, ood_neg_map, ood_ob_by_sc),
+            "variant_b_atomic_span": _eval_variant(
+                "variant_b_atomic_span", ood_rows, ood_neg_map, ood_ob_by_sc, ood_q_cur_by_sc
+            ),
         }
         if not args.skip_variant_a:
             ood_report["variant_a_pointer_cursor"] = _eval_variant(
-                "variant_a_pointer_cursor", ood_rows, ood_neg_map, ood_ob_by_sc
+                "variant_a_pointer_cursor", ood_rows, ood_neg_map, ood_ob_by_sc, ood_q_cur_by_sc
             )
         report["ood_format"] = ood_report
         report["both_splits_variant_b_passed"] = bool(

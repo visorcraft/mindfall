@@ -706,6 +706,41 @@ impl TriPiBackend {
 /// - When `matched_stop` is absent (OpenAI-strict servers like `tripi-server`),
 ///   ONLY re-append read-only `</mem_query>` when an unclosed `<mem_query ...>`
 ///   has non-empty body content. NEVER auto-close `<mem_write>` or `<mem_supersede>`.
+fn has_tag_boundary(s: &str, prefix_len: usize) -> bool {
+    matches!(
+        s.as_bytes().get(prefix_len),
+        None | Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/')
+    )
+}
+
+fn find_tag_close_gt(s: &str) -> Option<usize> {
+    let mut in_quote: Option<u8> = None;
+    for (idx, b) in s.bytes().enumerate() {
+        match in_quote {
+            Some(q) if b == q => in_quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => in_quote = Some(b),
+            None if b == b'>' => return Some(idx),
+            None => {}
+        }
+    }
+    None
+}
+
+fn rfind_tag_with_boundary(text: &str, prefix: &str) -> Option<usize> {
+    let mut end = text.len();
+    while let Some(pos) = text[..end].rfind(prefix) {
+        if has_tag_boundary(&text[pos..], prefix.len()) {
+            return Some(pos);
+        }
+        if pos == 0 {
+            break;
+        }
+        end = pos;
+    }
+    None
+}
+
 fn reappend_stripped_control_closing_tag(text: &str, matched_stop: Option<&str>) -> String {
     if let Some(stop_tag) = matched_stop {
         let open_prefix = match stop_tag {
@@ -715,22 +750,29 @@ fn reappend_stripped_control_closing_tag(text: &str, matched_stop: Option<&str>)
             "</mem_retire>" => "<mem_retire",
             _ => return text.to_string(),
         };
-        if let Some(open_pos) = text.rfind(open_prefix) {
+        if let Some(open_pos) = rfind_tag_with_boundary(text, open_prefix) {
             let after_open = &text[open_pos..];
-            if after_open.contains('>') && !after_open.contains(stop_tag) {
-                let mut out = String::with_capacity(text.len() + stop_tag.len());
-                out.push_str(text);
-                out.push_str(stop_tag);
-                return out;
+            if let Some(rel_gt) = find_tag_close_gt(after_open) {
+                let is_self_closing = after_open[..rel_gt].trim_end().ends_with('/');
+                if !is_self_closing && !after_open.contains(stop_tag) {
+                    let mut out = String::with_capacity(text.len() + stop_tag.len());
+                    out.push_str(text);
+                    out.push_str(stop_tag);
+                    return out;
+                }
             }
         }
         return text.to_string();
     }
 
-    if let Some(open_pos) = text.rfind("<mem_query") {
+    if let Some(open_pos) = rfind_tag_with_boundary(text, "<mem_query") {
         let after_open = &text[open_pos..];
-        if let Some(rel_gt) = after_open.find('>') {
-            if !after_open.contains("</mem_query>") && !after_open[rel_gt + 1..].trim().is_empty() {
+        if let Some(rel_gt) = find_tag_close_gt(after_open) {
+            let is_self_closing = after_open[..rel_gt].trim_end().ends_with('/');
+            if !is_self_closing
+                && !after_open.contains("</mem_query>")
+                && !after_open[rel_gt + 1..].trim().is_empty()
+            {
                 let mut out = String::with_capacity(text.len() + "</mem_query>".len());
                 out.push_str(text);
                 out.push_str("</mem_query>");
@@ -1317,6 +1359,8 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             evidence_format: self.config.evidence_format,
                             dedup_on_write: self.config.dedup_on_write,
                             remaining_memory_ops,
+                            allow_mutations: self.config.allow_mutations,
+                            allow_retire: self.config.allow_retire,
                         },
                     )
                     .with_reranker(self.reranker.clone());
@@ -1450,7 +1494,7 @@ fn sanitize_final_answer(raw: &str) -> String {
         };
         out.push_str(&rest[..lt]);
         let after = &rest[lt..];
-        if after.starts_with("<mem_result") {
+        if after.starts_with("<mem_result") && has_tag_boundary(after, "<mem_result".len()) {
             if let Some(end_close) = after.find("</mem_result>") {
                 rest = &after[end_close + "</mem_result>".len()..];
                 continue;
@@ -1464,11 +1508,16 @@ fn sanitize_final_answer(raw: &str) -> String {
             // Unterminated `<mem_result...` — drop remainder.
             break;
         }
-        if after.starts_with("<mem_query")
-            || after.starts_with("<mem_write")
-            || after.starts_with("<mem_supersede")
-            || after.starts_with("<mem_retire")
-            || after.starts_with("<mem_noop")
+        const CONTROL_PREFIXES: [&str; 5] = [
+            "<mem_query",
+            "<mem_write",
+            "<mem_supersede",
+            "<mem_retire",
+            "<mem_noop",
+        ];
+        if CONTROL_PREFIXES
+            .iter()
+            .any(|p| after.starts_with(p) && has_tag_boundary(after, p.len()))
         {
             // Any recognized control tag reaching final_answer was unterminated — drop it.
             break;
@@ -1501,8 +1550,8 @@ pub fn format_turn_provenance(out: &RuntimeTurnOutput) -> Option<String> {
                     }
                 }
             }
-            ProtocolOutcome::Write { id, .. } => {
-                if !written.contains(id) {
+            ProtocolOutcome::Write { id, dedup_of, .. } => {
+                if dedup_of.is_none() && !written.contains(id) {
                     written.push(*id);
                 }
             }
@@ -1546,21 +1595,22 @@ pub fn format_turn_provenance(out: &RuntimeTurnOutput) -> Option<String> {
         n
     };
     let mut parts: Vec<String> = Vec::new();
+    // Budget mutations first so 16+ citations can never starve mutation provenance.
+    let n_w = take_slice(written.len(), &mut budget);
+    let n_s = take_slice(superseded.len(), &mut budget);
+    let n_r = take_slice(retired.len(), &mut budget);
     let n_c = take_slice(cited.len(), &mut budget);
     if n_c > 0 {
         let s: Vec<String> = cited[..n_c].iter().map(ToString::to_string).collect();
         parts.push(format!("cited={}", s.join(",")));
     }
-    let n_w = take_slice(written.len(), &mut budget);
     if n_w > 0 {
         let s: Vec<String> = written[..n_w].iter().map(ToString::to_string).collect();
         parts.push(format!("written={}", s.join(",")));
     }
-    let n_s = take_slice(superseded.len(), &mut budget);
     if n_s > 0 {
         parts.push(format!("superseded={}", superseded[..n_s].join(",")));
     }
-    let n_r = take_slice(retired.len(), &mut budget);
     if n_r > 0 {
         let s: Vec<String> = retired[..n_r].iter().map(ToString::to_string).collect();
         parts.push(format!("retired={}", s.join(",")));
