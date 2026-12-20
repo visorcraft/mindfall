@@ -159,7 +159,35 @@ Built via `train/build_v4_approach1_datasets.py` (`14,673` audited SFT rows, `0`
 - **Stage 4–8 Status, Phase A Caveat & Safety Backups:**
   - Stage 4 Online Live-Retriever RPO completed (`458` pairs = `441` Type A + `17` Type B, `0/17` inverted, `29` steps, `final_loss=0.0579`, `mean_margin=41.3039`, `11,590.6 s`). The Stage 6 strict gate **rejected `adapter_rpo`** due to over-abstention (`0.7083` locked / `0.7333` dev) and lower symbol fidelity (`0.4004`), retaining **`adapter_sft`** for Stage 8 GGUF export (`mindfall-v4-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf`, `5,302,275,936 B`, `sha256: 2f97df0943621f233b614223373b9d0b761f6996ed0d346d3102cb676b2689e2`).
   - **Triple-verified off-G4 archives (Local + Hua Hin NAS + Blue Ridge NAS, all `sha256sum -c` `OK`):** full v4 GGUF (`5.0G`) + `approach1_v4_meta.tar.gz` (`1.3M`), `approach1_v4_sft_backup.tar.gz` (`739M`), `approach1_v4_rpo_backup.tar.gz` (`254M`), and `mindfall_a2_v5_data.tar.gz` (`649K`).
-  - **Pre-Phase-A eval caveat (`v0.3.0` held):** The v3/v4 closed-loop numbers above ran before Phase A (`617b571`) stripped `default_prefix` leakage and silent repository-alias fallback in `train/eval_approach1.py`. Phase B Stage 1 (strict un-leaked head-to-head + non-Mindfall `no-memory`/`external-rag`/native-protocol base controls + 40-item `train/eval_general_capability.py` retention check `2b13d9a`) is actively running on the fresh 24h Blackwell G4 (`gpu-g4-s-use1d0-2teb5y80guwuu`). Early strict results already proved why strict parity matters: `v3_sft_locked_full`/`c200` collapsed to `0.0406` Exact-Sym F1 / `0.0000` grounding (`1.0000` hall.) from memorized `personamem_dev`/`memoryagentbench_dev`/`formal-papers-2023` repo aliases, while `v4_sft_locked_full` hit `1.0000` grounding (`0` hall.) and `1.0000` temporal `as_of` with `0` memorized dataset leaks — its `47` `repo_scope_errors` were prompt-mentioned repo names (`formal-papers-2023`, `vite`, `fastapi`, etc.) against an alias-less bank (`0.0510` Exact-Sym recall / `0.1436` Answer F1). **Approach 1 v4.1** (`--profile v4.1`: numeric-only `repo="..."`, targeted `2×` explicit-intent `<mem_supersede>` + contrasting noops, strict-zero-overlap abstention + `75%` error retry, `200` unscoped hybrid rows) + **Fixed Phase A Online RPO** (`--length-normalize-margin --strict-numeric-repo`) is queued on G4 right behind Approach 2 v6 and the uniform-BM25 rerun. `v0.3.0` remains held pending Phase B Stage 1, Approach 1 v4.1, a fresh untouched confirmation split, and live ARM64 `agent-orange` v4 verification.
+  - **Pre-Phase-A eval caveat (`v0.3.0` held):** The v3/v4 closed-loop numbers above ran before Phase A (`617b571`) stripped `default_prefix` leakage and silent repository-alias fallback in `train/eval_approach1.py`. See Section 3.7 below for the completed strict un-leaked Phase B Stage 1 table and general-capability retention results.
+
+### 3.7 Phase B Stage 1 — Strict Un-Leaked Head-to-Head, Non-Mindfall Controls & General Capability (Complete & Triple-Verified)
+Completed on fresh Blackwell G4 (`gpu-g4-s-use1d0-2teb5y80guwuu`) and archived in `phase_b_stage1_results.tar.gz` (`704K`, `sha256: 94bef811b99c29e311fef844acd751a891eb6223ce5afd579208f96ebe9a3c06`), verified `OK` locally and on both Hua Hin (`/volume2/ai_models/runs/mindfall/phase_b_stage1/`) and Blue Ridge (`/volume1/thomas/ai_models/runs/mindfall/phase_b_stage1/`) NAS.
+
+| Run (`locked_120_chat` unless noted) | Exact-Sym Recall | Exact-Sym Prec | Exact-Sym F1 | Answer F1 | Mode | Syntax Ex | Grounding / Halluc. | Gold Cite Rec | Abstention Acc | Temporal | Supersede (TP/FP/FN) | p50 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| **`base_no_memory`** | `0.1022` | `0.1241` | `0.0957` | `0.1259` | `0.0000` | `0.0000` | `n/a` | `0.0000` | `0.8667` | `0.0000` | `0/0/0` | `7,092.8` |
+| **`base_external_rag_full`**\* | `0.1650` | `0.2234` | `0.1565` | **`0.1783`** | `0.0000` | `0.0000` | **`1.0000 / 0.0000`** | **`0.2624`** | `0.4750` | `0.0000` | `0/0/0` | `3,236.3` |
+| **`base_external_rag_c200`** | **`0.1694`** | **`0.2559`** | **`0.1682`** | `0.1762` | `0.0000` | `0.0000` | `0.9940 / 0.0060` | `0.2460` | `0.5000` | `0.0000` | `0/0/0` | `3,161.8` |
+| **`base_closed_loop_full`** | `0.0197` | `0.0446` | `0.0251` | `0.0975` | `0.5750` | `0.6167` | `n/a` | `0.0000` | `0.9833` | `0.0000` | `0/0/0` | `6,460.5` |
+| **`v3_sft_locked_full`** (strict) | `0.0325` | `0.0899` | `0.0406` | `0.1344` | `0.8333` | `0.9333` | **`0.0000 / 1.0000`** | `0.0000` | `0.9583` | **`0.0000`** | `0/9/0` | `3,941.5` |
+| **`v3_sft_locked_c200`** (strict) | `0.0325` | `0.0899` | `0.0406` | `0.1344` | `0.8333` | `0.9333` | **`0.0000 / 1.0000`** | `0.0000` | `0.9583` | **`0.0000`** | `0/9/0` | `3,905.7` |
+| **`v3_sft_dev_full`** (strict) | `n/a` | `n/a` | `n/a` | `n/a` | `1.0000` | `1.0000` | **`0.0000 / 1.0000`** | `n/a` | `1.0000` | `1.0000` | `0/10/14` | `4,517.7` |
+| **`v4_sft_locked_full`** (strict) | `0.0510` | `0.0427` | `0.0458` | `0.1436` | `0.8333` | **`0.9667`** | **`1.0000 / 0.0000`** | `0.0690` | `0.5167` | **`1.0000`** | `0/11/0` | **`3,050.0`** |
+| **`v4_sft_locked_c200`** (strict) | `0.0510` | `0.0427` | `0.0458` | `0.1473` | `0.8333` | **`0.9667`** | **`1.0000 / 0.0000`** | `0.0690` | `0.5083` | **`1.0000`** | `0/17/0` | **`3,034.7`** |
+| **`v4_sft_dev_full`** (strict) | `n/a` | `n/a` | `n/a` | `n/a` | `1.0000` | `1.0000` | **`1.0000 / 0.0000`** | `n/a` | `0.6500` | `1.0000` | `0/4/14` | `3,028.0` |
+
+*\*`base_external_rag_full` began 4 minutes prior to the eligible-only BM25 hot-swap; a uniform-BM25 parity rerun (`base_external_rag_full_uniform_bm25`) is queued immediately after Approach 2 v6.*
+
+- **40-Item General-Capability Retention (`train/eval_general_capability.py`, zero catastrophic forgetting):**
+
+  | Model | Passed / Total | Overall (95% CI) | Coding | Factual CS | Instruction Following | Math / Logic |
+  |---|---:|---:|---:|---:|---:|---:|
+  | **Untuned Bolt E4B (`gencap_base`)** | `34 / 40` | `0.8500` `[0.725, 0.950]` | `0.80` | **`0.90`** | `0.80` | `0.90` |
+  | **Approach 1 v3 (`gencap_v3_sft`)** | `35 / 40` | `0.8750` `[0.775, 0.975]` | `0.80` | `0.80` | `0.90` | **`1.00`** |
+  | **Approach 1 v4 (`gencap_v4_sft`)** | **`36 / 40`** | **`0.9000`** `[0.800, 0.975]` | **`0.90`** | `0.80` | **`1.00`** | `0.90` |
+
+- **Root-Cause Takeaway (`v0.3.0` held pending Approach 1 v4.1):** Strict fail-closed evaluation proved `v3` collapsed from memorized dataset aliases (`personamem_dev`, `memoryagentbench_dev`, `formal-papers-2023`, `0.0000` grounding), while `v4` eliminated all memorized dataset leaks (`1.0000` grounding, `0` hallucinations, `1.0000` temporal `as_of`, `36/40` general capability). All `47` `v4` `repo_scope_errors` came from copying legitimate prompt-mentioned repo strings (`formal-papers-2023`, `vite`, `fastapi`, `pandas`, etc.) against an alias-less `FlatFileMemoryBank`. **Approach 1 v4.1** (`--profile v4.1` numeric-only `repo="..."`, `2×` explicit-intent supersede upsampling, zero-overlap abstention, `200` unscoped hybrid rows) + **Fixed Phase A Online RPO** (`--length-normalize-margin --strict-numeric-repo`) is queued on G4 right behind Approach 2 v6 and the uniform-BM25 rerun.
 
 ---
 
