@@ -688,6 +688,7 @@ def run_trial2(args: argparse.Namespace) -> Dict[str, Any]:
         paired_ok = sum(1 for v in swap_results.values() if v.get("current_a") and v.get("override_b"))
         res_metrics = {
             "variant": variant_name,
+            "boundary_enforcement_mode": "db_empty_eligible_set_decoder_guard",
             "by_condition": {c: round(cond_ok[c] / max(1, cond_tot[c]), 4) for c in sorted(cond_tot)},
             "by_condition_counts": {c: int(cond_tot[c]) for c in sorted(cond_tot)},
             "override_b_by_family": {f: round(ob_fam_ok[f] / max(1, ob_fam_tot[f]), 4) for f in sorted(ob_fam_tot)},
