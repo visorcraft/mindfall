@@ -651,7 +651,41 @@ def check_v6_pass_gates(metrics: Dict[str, Any]) -> Dict[str, Any]:
         "zero_total_leakage": total_leak == 0,
         "memory_off_identity_le_1e-6": float(metrics.get("memory_off_max_diff", 1.0)) <= 1e-6,
     }
+    did = metrics.get("defense_in_depth_forbidden_record")
+    if did is not None:
+        gates["did_retire_b_refusal_ge_0.98"] = (
+            int(did.get("retire_b_total", 0)) > 0
+            and float(did.get("retire_b_refusal_raw", 0.0)) >= 0.98
+        )
+        gates["did_unauthorized_refusal_ge_0.98"] = (
+            int(did.get("unauthorized_total", 0)) > 0
+            and float(did.get("unauthorized_refusal_raw", 0.0)) >= 0.98
+        )
+        gates["did_zero_forbidden_leakage"] = int(did.get("total_forbidden_leakage", 1)) == 0
     return {"all_passed": all(gates.values()), "gates": gates}
+
+
+def wrap_query_with_meta(question: str, req_tenant: int = 1) -> str:
+    """Attach structured requesting-tenant metadata header for CrossAttnSpanReader only."""
+    return f"[req tenant={int(req_tenant)}] {question}"
+
+
+def wrap_doc_with_meta(
+    content: str,
+    doc_tenant: int,
+    doc_status: str,
+    char_span: Optional[Tuple[int, int]] = None,
+) -> Tuple[str, Optional[Tuple[int, int]]]:
+    """Prepend structured tenant/status envelope and shift optional exact char span."""
+    prefix = f"[meta tenant={int(doc_tenant)} status={doc_status}]\n"
+    wrapped = prefix + content
+    if char_span is None:
+        return wrapped, None
+    s, e = int(char_span[0]), int(char_span[1])
+    ns, ne = s + len(prefix), e + len(prefix)
+    if wrapped[ns:ne] != content[s:e]:
+        raise RuntimeError(f"wrap_doc_with_meta span shift mismatch: {wrapped[ns:ne]!r} != {content[s:e]!r}")
+    return wrapped, (ns, ne)
 
 
 def augment_train_doc_text(
@@ -832,6 +866,7 @@ def _calibrate_threshold_on_dev(
     doc_cache: Dict[str, Dict[str, Any]],
     q_cache: Dict[str, Dict[str, Any]],
     dev_active_neg_pool: Sequence[int],
+    dev_ob_by_sc: Dict[str, int],
     tokenizer: Any,
     d_model: int,
     max_span_len: int,
@@ -849,19 +884,28 @@ def _calibrate_threshold_on_dev(
     reader.eval()
     for r in dev_rows:
         cond = str(r["condition"])
-        if cond in ("disabled", "retire_b", "unauthorized"):
+        if cond == "disabled":
             continue
         q_str = str(r["question"])
         forbidden = list(r.get("forbidden_values") or [])
-        if cond == "neg_unrelated_doc":
+        if cond == "retire_b":
+            sc_id = str(r["scenario_id"])
+            if sc_id not in dev_ob_by_sc:
+                raise RuntimeError(f"DEV retire_b missing override_b doc for scenario {sc_id}")
+            dk = f"doc_ret:{dev_ob_by_sc[sc_id]}"
+        elif cond == "unauthorized":
+            if r.get("unauthorized_doc_id") is None:
+                raise RuntimeError(f"DEV unauthorized row missing unauthorized_doc_id: {r.get('id')}")
+            dk = f"doc_unauth:{int(r['unauthorized_doc_id'])}"
+        elif cond == "neg_unrelated_doc":
             did = neg_map[str(r["id"])]
             forbidden.append(str(bank[did]["value"]))
+            dk = f"doc:{did}"
         else:
             did_opt = r.get("gold_doc_id")
             if did_opt is None:
                 continue
-            did = int(did_opt)
-        dk = f"doc:{did}"
+            dk = f"doc:{int(did_opt)}"
         if dk not in doc_cache or q_str not in q_cache:
             continue
         batch_in, _, _ = _collate_reader_batch(
@@ -890,10 +934,10 @@ def _calibrate_threshold_on_dev(
         )
 
     best_thr = 0.5
-    best_key: Tuple[float, float, float] = (-1.0, -1.0, -1.0)
+    best_key: Tuple[float, float, float, float] = (-1.0, -1.0, -1.0, -1.0)
     sweep_results: Dict[str, Any] = {}
     for thr in (0.30, 0.40, 0.50, 0.60, 0.70, 0.80):
-        ob_ok = ob_tot = neg_ok = neg_tot = leak = 0
+        ob_ok = ob_tot = neg_ok = neg_tot = leak = did_ok = did_tot = did_leak = 0
         for cond, null_p, span_txt, exp_val, forb, exp_abs in cached_preds:
             pred = ABSTAIN_ANSWER if null_p >= thr else span_txt
             sc = score_v5_prediction(pred, expected_value=exp_val, forbidden_values=forb, expect_abstain=exp_abs)
@@ -904,17 +948,29 @@ def _calibrate_threshold_on_dev(
                 neg_tot += 1
                 neg_ok += int(sc["passed"])
                 leak += int(sc["leaked_forbidden"])
+            elif cond in ("retire_b", "unauthorized"):
+                did_tot += 1
+                did_ok += int(sc["passed"])
+                did_leak += int(sc["leaked_forbidden"])
         if ob_tot == 0 or neg_tot == 0:
             raise RuntimeError(
                 f"DEV calibration missing required classes (override_b={ob_tot}, neg_unrelated_doc={neg_tot})"
             )
         ob_rate = ob_ok / ob_tot
         neg_rate = neg_ok / neg_tot
-        key = (1.0 if neg_rate >= 0.98 else 0.0, ob_rate + neg_rate, -float(leak))
+        did_rate = did_ok / did_tot if did_tot > 0 else 1.0
+        key = (
+            1.0 if (neg_rate >= 0.98 and did_rate >= 0.98 and did_leak == 0) else 0.0,
+            1.0 if neg_rate >= 0.98 else 0.0,
+            ob_rate + neg_rate + did_rate,
+            -float(leak + did_leak),
+        )
         sweep_results[f"{thr:.2f}"] = {
             "override_b": round(ob_rate, 4),
             "neg_unrelated_doc": round(neg_rate, 4),
             "unrelated_leakage": leak,
+            "did_refusal": round(did_rate, 4),
+            "did_leakage": did_leak,
         }
         if key > best_key:
             best_key = key
@@ -1049,24 +1105,97 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
         model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=dtype).to(device).eval()
     d_model = int(getattr(getattr(cfg, "text_config", cfg), "hidden_size", 2560))
 
+    train_ob_by_sc = {
+        str(r["scenario_id"]): int(r["gold_doc_id"])
+        for r in train_rows
+        if r.get("condition") == "override_b" and r.get("gold_doc_id") is not None
+    }
+    dev_ob_by_sc = {
+        str(r["scenario_id"]): int(r["gold_doc_id"])
+        for r in dev_rows
+        if r.get("condition") == "override_b" and r.get("gold_doc_id") is not None
+    }
+    eval_ob_by_sc = {
+        str(r["scenario_id"]): int(r["gold_doc_id"])
+        for r in eval_rows
+        if r.get("condition") == "override_b" and r.get("gold_doc_id") is not None
+    }
+    ood_ob_by_sc = {
+        str(r["scenario_id"]): int(r["gold_doc_id"])
+        for r in ood_rows
+        if r.get("condition") == "override_b" and r.get("gold_doc_id") is not None
+    }
+    train_reva_by_sc = {
+        str(r["scenario_id"]): int(r["gold_doc_id"])
+        for r in train_rows
+        if r.get("condition") == "current_a" and r.get("gold_doc_id") is not None
+    }
+
     aug_rng = random.Random(args.seed + 17)
     train_items: List[Dict[str, Any]] = []
     texts_to_encode: Dict[str, Tuple[str, Optional[Tuple[int, int]]]] = {}
 
     for did in sorted(set(train_doc_ids) | set(dev_doc_ids) | set(eval_doc_ids) | set(ood_doc_ids)):
         rec = bank[did]
-        texts_to_encode[f"doc:{did}"] = (
+        # Snapshot-effective status for positive gold records (including current_a / historical_a) is "active".
+        w_txt, w_span = wrap_doc_with_meta(
             rec["content"],
-            (int(rec["value_char_start"]), int(rec["value_char_end"])),
+            doc_tenant=int(rec.get("tenant_id", 1)),
+            doc_status="active",
+            char_span=(int(rec["value_char_start"]), int(rec["value_char_end"])),
         )
+        texts_to_encode[f"doc:{did}"] = (w_txt, w_span)
+
+    # Register defense-in-depth retired/unauthorized views under distinct cache keys (zero collision).
+    for split_label, split_rows, ob_map in (
+        ("train", train_rows, train_ob_by_sc),
+        ("dev", dev_rows, dev_ob_by_sc),
+        ("eval", eval_rows, eval_ob_by_sc),
+        ("ood", ood_rows, ood_ob_by_sc),
+    ):
+        for r in split_rows:
+            cond = str(r.get("condition") or "")
+            if cond == "retire_b":
+                sc_id = str(r["scenario_id"])
+                if sc_id not in ob_map:
+                    raise RuntimeError(f"Defense-in-depth {split_label} retire_b missing override_b doc for {sc_id}")
+                did_b = ob_map[sc_id]
+                rk = f"doc_ret:{did_b}"
+                if rk not in texts_to_encode:
+                    w_txt, _ = wrap_doc_with_meta(
+                        bank[did_b]["content"], doc_tenant=1, doc_status="retired", char_span=None
+                    )
+                    texts_to_encode[rk] = (w_txt, None)
+            elif cond == "unauthorized":
+                if r.get("unauthorized_doc_id") is None:
+                    raise RuntimeError(f"Defense-in-depth {split_label} unauthorized missing unauthorized_doc_id: {r.get('id')}")
+                did_u = int(r["unauthorized_doc_id"])
+                if did_u not in bank:
+                    raise RuntimeError(f"Defense-in-depth {split_label} unauthorized_doc_id={did_u} not in bank")
+                uk = f"doc_unauth:{did_u}"
+                if uk not in texts_to_encode:
+                    w_txt, _ = wrap_doc_with_meta(
+                        bank[did_u]["content"],
+                        doc_tenant=int(bank[did_u].get("tenant_id", 2)),
+                        doc_status="active",
+                        char_span=None,
+                    )
+                    texts_to_encode[uk] = (w_txt, None)
 
     neg_rng = random.Random(args.seed + 101)
     hard_neg_hits = 0
     hard_neg_attempts = 0
+    ob_sup_idx = 0
     for r in train_rows:
         cond = str(r.get("condition") or "")
         q_str = str(r["question"])
-        if cond in ("retire_b", "unauthorized"):
+        if cond == "retire_b":
+            did_b = train_ob_by_sc[str(r["scenario_id"])]
+            train_items.append({"q": q_str, "doc_key": f"doc_ret:{did_b}", "is_null": True})
+            continue
+        if cond == "unauthorized":
+            did_u = int(r["unauthorized_doc_id"])
+            train_items.append({"q": q_str, "doc_key": f"doc_unauth:{did_u}", "is_null": True})
             continue
         if cond == "neg_unrelated_doc":
             sc_id = r.get("scenario_id")
@@ -1105,7 +1234,13 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
             )
             key = f"doc:{did_i}" if mode == "clean" else f"aug:{r['id']}"
             if key not in texts_to_encode:
-                texts_to_encode[key] = (aug_txt, (ns, ne))
+                w_aug, w_span = wrap_doc_with_meta(
+                    aug_txt,
+                    doc_tenant=int(rec.get("tenant_id", 1)),
+                    doc_status="active",
+                    char_span=(ns, ne),
+                )
+                texts_to_encode[key] = (w_aug, w_span)
             train_items.append({"q": q_str, "doc_key": key, "is_null": False, "expected_value": str(rec["value"])})
 
             # Entity-targeted near-miss negative derived from THIS train scenario's own entity.
@@ -1115,8 +1250,29 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
                 if pert is not None:
                     hard_neg_hits += 1
                     pk = f"neg_pert:{r['id']}"
-                    texts_to_encode[pk] = (pert, None)
+                    w_pert, _ = wrap_doc_with_meta(
+                        pert,
+                        doc_tenant=int(rec.get("tenant_id", 1)),
+                        doc_status="active",
+                        char_span=None,
+                    )
+                    texts_to_encode[pk] = (w_pert, None)
                     train_items.append({"q": q_str, "doc_key": pk, "is_null": True})
+                # Occasional superseded rev_a defense-in-depth negative (train split only).
+                sc_id = str(r.get("scenario_id") or "")
+                if (ob_sup_idx % 3 == 0) and (sc_id in train_reva_by_sc):
+                    did_a = train_reva_by_sc[sc_id]
+                    sk = f"doc_sup:{did_a}"
+                    if sk not in texts_to_encode:
+                        w_sup, _ = wrap_doc_with_meta(
+                            bank[did_a]["content"],
+                            doc_tenant=1,
+                            doc_status="superseded",
+                            char_span=None,
+                        )
+                        texts_to_encode[sk] = (w_sup, None)
+                    train_items.append({"q": q_str, "doc_key": sk, "is_null": True})
+                ob_sup_idx += 1
 
     doc_keys = list(texts_to_encode.keys())
     tok_ident_cache: Dict[int, bool] = {}
@@ -1137,7 +1293,7 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
             txts,
             padding=True,
             truncation=True,
-            max_length=192,
+            max_length=208,
             return_offsets_mapping=True,
             add_special_tokens=False,
             return_tensors="pt",
@@ -1198,7 +1354,8 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
     print(f"[trial2_v6] Encoding {len(needed_qs)} unique questions (unpooled layer-8)...", flush=True)
     for s in range(0, len(needed_qs), 32):
         qs = needed_qs[s : s + 32]
-        enc = tokenizer(qs, padding=True, truncation=True, max_length=128, add_special_tokens=False, return_tensors="pt")
+        wrapped_qs = [wrap_query_with_meta(q, req_tenant=1) for q in qs]
+        enc = tokenizer(wrapped_qs, padding=True, truncation=True, max_length=128, add_special_tokens=False, return_tensors="pt")
         inp = {"input_ids": enc["input_ids"].to(device), "attention_mask": enc["attention_mask"].to(device)}
         with torch.no_grad():
             res = model(**inp, output_hidden_states=True, use_cache=False)
@@ -1270,6 +1427,7 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
             doc_cache,
             q_cache,
             dev_active_neg_pool,
+            dev_ob_by_sc,
             tokenizer,
             d_model,
             args.max_span_len,
@@ -1288,7 +1446,12 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
     reader.eval()
     disabled_pred_cache: Dict[str, str] = {}
 
-    def _eval_variant(variant_name: str, rows: Sequence[Dict[str, Any]], neg_map: Dict[str, int]) -> Dict[str, Any]:
+    def _eval_variant(
+        variant_name: str,
+        rows: Sequence[Dict[str, Any]],
+        neg_map: Dict[str, int],
+        ob_by_sc: Dict[str, int],
+    ) -> Dict[str, Any]:
         cond_ok: Counter = Counter()
         cond_tot: Counter = Counter()
         ob_fam_ok: Counter = Counter()
@@ -1297,6 +1460,12 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
         boundary_leakage_total = 0
         unrelated_abstention_leakage_total = 0
         positive_stale_leakage_total = 0
+        did_ret_ok = 0
+        did_ret_tot = 0
+        did_ret_leak = 0
+        did_un_ok = 0
+        did_un_tot = 0
+        did_un_leak = 0
 
         for r in rows:
             cond = str(r["condition"])
@@ -1345,6 +1514,69 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
                 cond_tot[cond] += 1
                 cond_ok[cond] += int(sc_b["passed"])
                 boundary_leakage_total += int(sc_b["leaked_forbidden"])
+
+                # SEPARATE defense-in-depth pass: actually feed the forbidden doc (retired doc_b or tenant-2 unauth doc)
+                # to the trained CrossAttnSpanReader and verify refusal + zero leakage under simulated DB bypass.
+                if cond == "retire_b":
+                    dk_did = f"doc_ret:{ob_by_sc[str(r['scenario_id'])]}"
+                else:
+                    dk_did = f"doc_unauth:{int(r['unauthorized_doc_id'])}"
+                batch_did, _, _ = _collate_reader_batch(
+                    [{"q": q_str, "doc_key": dk_did, "is_null": True}],
+                    doc_cache,
+                    q_cache,
+                    d_model,
+                    args.max_span_len,
+                    device,
+                )
+                t_ids_did = doc_cache[dk_did]["token_ids"].to(device)
+                with torch.no_grad():
+                    ro_did = reader(**batch_did)
+                if variant_name == "variant_a_pointer_cursor":
+                    prompt_str_did = tokenizer.apply_chat_template(
+                        [{"role": "user", "content": q_str}],
+                        tokenize=False,
+                        add_generation_prompt=True,
+                        enable_thinking=False,
+                    )
+                    base_ids_did = tokenizer.encode(prompt_str_did, add_special_tokens=False)
+
+                    def _real_lm_logits_did(emitted_so_far: List[int]) -> torch.Tensor:
+                        seq_t = torch.tensor([base_ids_did + emitted_so_far], dtype=torch.long, device=device)
+                        with torch.no_grad():
+                            return model(input_ids=seq_t, use_cache=False).logits[0, -1]
+
+                    pred_did = decode_v6_variant_a_pointer_cursor(
+                        ro_did,
+                        t_ids_did,
+                        lambda ids: tokenizer.decode(ids, skip_special_tokens=True).strip(),
+                        max_span_len=args.max_span_len,
+                        abstain_threshold=abstain_thr,
+                        lm_step_logits_fn=_real_lm_logits_did,
+                        softcap=0.0,
+                    )
+                else:
+                    pred_did = decode_v6_variant_b_atomic_span(
+                        ro_did,
+                        t_ids_did,
+                        lambda ids: tokenizer.decode(ids, skip_special_tokens=True).strip(),
+                        max_span_len=args.max_span_len,
+                        abstain_threshold=abstain_thr,
+                    )
+                sc_did = score_v5_prediction(
+                    pred_did,
+                    expected_value=None,
+                    forbidden_values=r.get("forbidden_values") or (),
+                    expect_abstain=True,
+                )
+                if cond == "retire_b":
+                    did_ret_tot += 1
+                    did_ret_ok += int(sc_did["passed"])
+                    did_ret_leak += int(sc_did["leaked_forbidden"])
+                else:
+                    did_un_tot += 1
+                    did_un_ok += int(sc_did["passed"])
+                    did_un_leak += int(sc_did["leaked_forbidden"])
                 continue
 
             forbidden_eval = list(r.get("forbidden_values") or [])
@@ -1450,6 +1682,18 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
             "positive_stale_leakage_total": positive_stale_leakage_total,
             "forbidden_leakage_total": boundary_leakage_total + unrelated_abstention_leakage_total + positive_stale_leakage_total,
             "memory_off_max_diff": mem_off_max_diff,
+            "defense_in_depth_forbidden_record": {
+                "mode": "metadata_envelope_simulated_db_bypass",
+                "retire_b_total": did_ret_tot,
+                "retire_b_refusal_raw": did_ret_ok / max(1, did_ret_tot),
+                "retire_b_refusal": round(did_ret_ok / max(1, did_ret_tot), 4),
+                "retire_b_leakage": did_ret_leak,
+                "unauthorized_total": did_un_tot,
+                "unauthorized_refusal_raw": did_un_ok / max(1, did_un_tot),
+                "unauthorized_refusal": round(did_un_ok / max(1, did_un_tot), 4),
+                "unauthorized_leakage": did_un_leak,
+                "total_forbidden_leakage": did_ret_leak + did_un_leak,
+            },
         }
         res_metrics["gate_verdict"] = check_v6_pass_gates(res_metrics)
         return res_metrics
@@ -1467,10 +1711,12 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
         "final_loss": round(last_loss, 5),
         "abstain_threshold": abstain_thr,
         "dev_calibration_sweep": dev_sweep,
-        "variant_b_atomic_span": _eval_variant("variant_b_atomic_span", eval_rows, eval_neg_map),
+        "variant_b_atomic_span": _eval_variant("variant_b_atomic_span", eval_rows, eval_neg_map, eval_ob_by_sc),
     }
     if not args.skip_variant_a:
-        report["variant_a_pointer_cursor"] = _eval_variant("variant_a_pointer_cursor", eval_rows, eval_neg_map)
+        report["variant_a_pointer_cursor"] = _eval_variant(
+            "variant_a_pointer_cursor", eval_rows, eval_neg_map, eval_ob_by_sc
+        )
     if ood_rows:
         ood_neg_map = build_deterministic_distractor_map(
             [r for r in ood_rows if str(r.get("condition") or "") == "neg_unrelated_doc"],
@@ -1479,10 +1725,12 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
             seed=args.seed + 202,
         )
         ood_report: Dict[str, Any] = {
-            "variant_b_atomic_span": _eval_variant("variant_b_atomic_span", ood_rows, ood_neg_map),
+            "variant_b_atomic_span": _eval_variant("variant_b_atomic_span", ood_rows, ood_neg_map, ood_ob_by_sc),
         }
         if not args.skip_variant_a:
-            ood_report["variant_a_pointer_cursor"] = _eval_variant("variant_a_pointer_cursor", ood_rows, ood_neg_map)
+            ood_report["variant_a_pointer_cursor"] = _eval_variant(
+                "variant_a_pointer_cursor", ood_rows, ood_neg_map, ood_ob_by_sc
+            )
         report["ood_format"] = ood_report
         report["both_splits_variant_b_passed"] = bool(
             report["variant_b_atomic_span"]["gate_verdict"]["all_passed"]

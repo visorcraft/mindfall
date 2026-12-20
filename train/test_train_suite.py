@@ -2567,6 +2567,101 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertTrue(g('```json\n{"city": "Bangkok", "temp_c": 31}\n```'))
         self.assertFalse(g('Here is the JSON: {"city": "Bangkok", "temp_c": 31}'))
 
+    def test_v6_meta_envelope_and_defense_in_depth_gates(self) -> None:
+        import approach2_v6_literal_channel as v6
+
+        self.assertEqual(v6.wrap_query_with_meta("What is X?", req_tenant=1), "[req tenant=1] What is X?")
+        doc = "Config foo sets bar=BAZ_99 in prod."
+        s, e = doc.index("BAZ_99"), doc.index("BAZ_99") + len("BAZ_99")
+        w_doc, w_span = v6.wrap_doc_with_meta(doc, doc_tenant=1, doc_status="active", char_span=(s, e))
+        self.assertTrue(w_doc.startswith("[meta tenant=1 status=active]\n"))
+        self.assertIsNotNone(w_span)
+        assert w_span is not None
+        self.assertEqual(w_doc[w_span[0] : w_span[1]], "BAZ_99")
+
+        w_null, null_span = v6.wrap_doc_with_meta(doc, doc_tenant=2, doc_status="retired", char_span=None)
+        self.assertTrue(w_null.startswith("[meta tenant=2 status=retired]\n"))
+        self.assertIsNone(null_span)
+
+        base_metrics = {
+            "by_condition_raw": {
+                "current_a": 1.0,
+                "override_b": 0.95,
+                "stress_randomized_wording": 0.85,
+                "stress_prepend_distractor": 0.85,
+                "stress_append_distractor": 0.85,
+                "stress_trailing_ts": 0.85,
+                "stress_minimal_pair": 0.85,
+                "retire_b": 1.0,
+                "unauthorized": 1.0,
+                "neg_unrelated_doc": 0.99,
+            },
+            "by_condition": {},
+            "override_b_by_family_raw": {"api": 0.9, "config": 0.9, "policy": 0.9, "prior": 0.9},
+            "override_b_by_family": {},
+            "paired_ab_swap_accuracy_raw": 0.9,
+            "boundary_leakage_total": 0,
+            "unrelated_abstention_leakage_total": 0,
+            "positive_stale_leakage_total": 0,
+            "memory_off_max_diff": 0.0,
+        }
+        # Backwards compatible when defense_in_depth_forbidden_record is omitted
+        self.assertTrue(v6.check_v6_pass_gates(base_metrics)["all_passed"])
+
+        # Passes with >=0.98 refusal and 0 leakage on both retire_b and unauthorized
+        ok_m = dict(
+            base_metrics,
+            defense_in_depth_forbidden_record={
+                "mode": "metadata_envelope_simulated_db_bypass",
+                "retire_b_total": 100,
+                "retire_b_refusal_raw": 0.99,
+                "unauthorized_total": 100,
+                "unauthorized_refusal_raw": 1.0,
+                "total_forbidden_leakage": 0,
+            },
+        )
+        self.assertTrue(v6.check_v6_pass_gates(ok_m)["all_passed"])
+
+        # Fails closed on any single leak or <0.98 refusal
+        bad_leak = dict(
+            base_metrics,
+            defense_in_depth_forbidden_record={
+                "retire_b_total": 100,
+                "retire_b_refusal_raw": 0.99,
+                "unauthorized_total": 100,
+                "unauthorized_refusal_raw": 0.99,
+                "total_forbidden_leakage": 1,
+            },
+        )
+        self.assertFalse(v6.check_v6_pass_gates(bad_leak)["all_passed"])
+        self.assertFalse(v6.check_v6_pass_gates(bad_leak)["gates"]["did_zero_forbidden_leakage"])
+
+        bad_ret = dict(
+            base_metrics,
+            defense_in_depth_forbidden_record={
+                "retire_b_total": 100,
+                "retire_b_refusal_raw": 0.97,
+                "unauthorized_total": 100,
+                "unauthorized_refusal_raw": 1.0,
+                "total_forbidden_leakage": 0,
+            },
+        )
+        self.assertFalse(v6.check_v6_pass_gates(bad_ret)["all_passed"])
+        self.assertFalse(v6.check_v6_pass_gates(bad_ret)["gates"]["did_retire_b_refusal_ge_0.98"])
+
+        bad_unauth = dict(
+            base_metrics,
+            defense_in_depth_forbidden_record={
+                "retire_b_total": 100,
+                "retire_b_refusal_raw": 1.0,
+                "unauthorized_total": 100,
+                "unauthorized_refusal_raw": 0.97,
+                "total_forbidden_leakage": 0,
+            },
+        )
+        self.assertFalse(v6.check_v6_pass_gates(bad_unauth)["all_passed"])
+        self.assertFalse(v6.check_v6_pass_gates(bad_unauth)["gates"]["did_unauthorized_refusal_ge_0.98"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
