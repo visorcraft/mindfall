@@ -167,7 +167,8 @@ Completed on fresh Blackwell G4 (`gpu-g4-s-use1d0-2teb5y80guwuu`) and archived i
 | Run (`locked_120_chat` unless noted) | Exact-Sym Recall | Exact-Sym Prec | Exact-Sym F1 | Answer F1 | Mode | Syntax Ex | Grounding / Halluc. | Gold Cite Rec | Abstention Acc | Temporal | Supersede (TP/FP/FN) | p50 ms |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | **`base_no_memory`** | `0.1022` | `0.1241` | `0.0957` | `0.1259` | `0.0000` | `0.0000` | `n/a` | `0.0000` | `0.8667` | `0.0000` | `0/0/0` | `7,092.8` |
-| **`base_external_rag_full`**\* | `0.1650` | `0.2234` | `0.1565` | **`0.1783`** | `0.0000` | `0.0000` | **`1.0000 / 0.0000`** | **`0.2624`** | `0.4750` | `0.0000` | `0/0/0` | `3,236.3` |
+| **`base_external_rag_full`**\* | `0.1650` | `0.2234` | `0.1565` | `0.1783` | `0.0000` | `0.0000` | **`1.0000 / 0.0000`** | `0.2624` | `0.4750` | `0.0000` | `0/0/0` | `3,236.3` |
+| **`base_external_rag_full_uniform_bm25`** | `0.1516` | `0.2528` | `0.1639` | **`0.1850`** | `0.0000` | `0.0000` | **`1.0000 / 0.0000`** | **`0.2686`** | `0.5000` | `0.0000` | `0/0/0` | **`3,086.2`** |
 | **`base_external_rag_c200`** | **`0.1694`** | **`0.2559`** | **`0.1682`** | `0.1762` | `0.0000` | `0.0000` | `0.9940 / 0.0060` | `0.2460` | `0.5000` | `0.0000` | `0/0/0` | `3,161.8` |
 | **`base_closed_loop_full`** | `0.0197` | `0.0446` | `0.0251` | `0.0975` | `0.5750` | `0.6167` | `n/a` | `0.0000` | `0.9833` | `0.0000` | `0/0/0` | `6,460.5` |
 | **`v3_sft_locked_full`** (strict) | `0.0325` | `0.0899` | `0.0406` | `0.1344` | `0.8333` | `0.9333` | **`0.0000 / 1.0000`** | `0.0000` | `0.9583` | **`0.0000`** | `0/9/0` | `3,941.5` |
@@ -177,7 +178,7 @@ Completed on fresh Blackwell G4 (`gpu-g4-s-use1d0-2teb5y80guwuu`) and archived i
 | **`v4_sft_locked_c200`** (strict) | `0.0510` | `0.0427` | `0.0458` | `0.1473` | `0.8333` | **`0.9667`** | **`1.0000 / 0.0000`** | `0.0690` | `0.5083` | **`1.0000`** | `0/17/0` | **`3,034.7`** |
 | **`v4_sft_dev_full`** (strict) | `n/a` | `n/a` | `n/a` | `n/a` | `1.0000` | `1.0000` | **`1.0000 / 0.0000`** | `n/a` | `0.6500` | `1.0000` | `0/4/14` | `3,028.0` |
 
-*\*`base_external_rag_full` began 4 minutes prior to the eligible-only BM25 hot-swap; a uniform-BM25 parity rerun (`base_external_rag_full_uniform_bm25`) is queued immediately after Approach 2 v6.*
+*\*`base_external_rag_full` began 4 minutes prior to the eligible-only BM25 hot-swap; `base_external_rag_full_uniform_bm25` (`base_external_rag_full_uniform_bm25.tar.gz`, `26K`, `sha256: 9191f0678dce55e020601bd842d9de21c10bc9000eeeffad6f680577889ee4bb`, verified `OK` local + Hua Hin + Blue Ridge NAS) completes 100% uniform eligible-only BM25 parity across the entire table.*
 
 - **40-Item General-Capability Retention (`train/eval_general_capability.py`, zero catastrophic forgetting):**
 
@@ -187,7 +188,7 @@ Completed on fresh Blackwell G4 (`gpu-g4-s-use1d0-2teb5y80guwuu`) and archived i
   | **Approach 1 v3 (`gencap_v3_sft`)** | `35 / 40` | `0.8750` `[0.775, 0.975]` | `0.80` | `0.80` | `0.90` | **`1.00`** |
   | **Approach 1 v4 (`gencap_v4_sft`)** | **`36 / 40`** | **`0.9000`** `[0.800, 0.975]` | **`0.90`** | `0.80` | **`1.00`** | `0.90` |
 
-- **Root-Cause Takeaway (`v0.3.0` held pending Approach 1 v4.1):** Strict fail-closed evaluation proved `v3` collapsed from memorized dataset aliases (`personamem_dev`, `memoryagentbench_dev`, `formal-papers-2023`, `0.0000` grounding), while `v4` eliminated all memorized dataset leaks (`1.0000` grounding, `0` hallucinations, `1.0000` temporal `as_of`, `36/40` general capability). All `47` `v4` `repo_scope_errors` came from copying legitimate prompt-mentioned repo strings (`formal-papers-2023`, `vite`, `fastapi`, `pandas`, etc.) against an alias-less `FlatFileMemoryBank`. **Approach 1 v4.1** (`--profile v4.1` numeric-only `repo="..."`, `2×` explicit-intent supersede upsampling, zero-overlap abstention, `200` unscoped hybrid rows) + **Fixed Phase A Online RPO** (`--length-normalize-margin --strict-numeric-repo`) is queued on G4 right behind Approach 2 v6 and the uniform-BM25 rerun.
+- **Root-Cause Takeaway (`v0.3.0` held pending Approach 1 v4.1):** Strict fail-closed evaluation proved `v3` collapsed from memorized dataset aliases (`personamem_dev`, `memoryagentbench_dev`, `formal-papers-2023`, `0.0000` grounding), while `v4` eliminated all memorized dataset leaks (`1.0000` grounding, `0` hallucinations, `1.0000` temporal `as_of`, `36/40` general capability). All `47` `v4` `repo_scope_errors` came from copying legitimate prompt-mentioned repo strings (`formal-papers-2023`, `vite`, `fastapi`, `pandas`, etc.) against an alias-less `FlatFileMemoryBank`. **Approach 1 v4.1** (`--profile v4.1`, `14,702` audited rows / `26,572` `<mem_result>` spans masked, numeric-only `repo="..."`, `2×` explicit-intent supersede upsampling, zero-overlap abstention, `200` unscoped hybrid rows) is actively training on Blackwell G4, followed immediately by **Fixed Phase A Online RPO** (`--length-normalize-margin --strict-numeric-repo`) and strict eval.
 
 ---
 
@@ -294,7 +295,28 @@ All three v5 micro-trials completed cleanly on Blackwell G4 and are archived in 
   - `override_b = 0.00` (`0/100`), `current_a = 0.00`, `paired_ab_swap = 0.00`, `historical_a = 0.06`, `neg_unrelated_doc = 0.82`, `retire_b = 0.00`, `unauthorized = 0.00`, `disabled = 0.00`, `shuffled = 0.00`, all 5 stress conditions `0.00`.
   - Leakage: `boundary_leakage_total = 11`, `unrelated_abstention_leakage_total = 0`, `positive_stale_leakage_total = 1`.
 
-- **Honest v5 Verdict:** Trial 1 proved unpooled layer-8 token states retain `94%` of synthetic literals while v4's `LatentSlotCompressor` wipes out `100%`. Trial 3 decisively showed that additive cross-attention into a 100% frozen decoder stays at `0/100` on `override_b` even with `hybrid8_8` high-salience unpooled slots and 3-way paired swap loss. Trial 2 is the **first zero-prompt-token architecture ever to break off `0.00` on `override_b`** (`0.39` same/OOD, `0.96` OOD `policy`). **Approach 2 v6** (`train/approach2_v6_literal_channel.py` — unpooled layer-8 Q+D, ordered contiguous token-alignment features, 1D RoPE + 3-layer bidirectional `Doc <-> Query` cross-attention, joint biaffine span-or-null head, entity-targeted hard negatives, DEV-calibrated abstention, strict unrounded gates including `positive_stale_leakage_total == 0`, `stress_trailing_ts >= 0.75`, `stress_minimal_pair >= 0.75`, and a separate `defense_in_depth_forbidden_record` pass `metadata_envelope_simulated_db_bypass` feeding retired `doc_b` + tenant-2 `unauthorized_doc_id` alongside the DB empty-set guard) is implemented, Codex-audited, and queued on G4 directly behind Phase B Stage 1 (evaluating both `same_dist` and `ood_format` on the same checkpoint, followed immediately by a uniform-BM25 parity rerun of `base_external_rag_full`).
+- **Honest v5 Verdict:** Trial 1 proved unpooled layer-8 token states retain `94%` of synthetic literals while v4's `LatentSlotCompressor` wipes out `100%`. Trial 3 decisively showed that additive cross-attention into a 100% frozen decoder stays at `0/100` on `override_b` even with `hybrid8_8` high-salience unpooled slots and 3-way paired swap loss. Trial 2 is the **first zero-prompt-token architecture ever to break off `0.00` on `override_b`** (`0.39` same/OOD, `0.96` OOD `policy`), motivating Approach 2 v6 below.
+
+### 4.6 v6 — RoPE Bidirectional Cross-Attention Literal Channel + Defense-in-Depth (Completed & Triple-Verified — `15/16` Gates `99%–100%`)
+Trained and evaluated on fresh Blackwell G4 (`train/approach2_v6_literal_channel.py`, `1,500` steps, `batch_size=32`, `max_span_len=20`, `lr=3e-4`, `bf16`, `elapsed_s=154.3 s`, `11,200` audited train items, `0` dropped unrepresentable positives, `1,200/1,200` entity-targeted hard negatives, `loss: 6.42876 -> 0.00000`, DEV-calibrated `abstain_threshold=0.30` where every sweep threshold `0.30..0.80` scored `1.0` on DEV `override_b`/`neg_unrelated_doc`/`did_refusal`). Archived in `approach2_v6_results.tar.gz` (`50M`, `sha256: ea615323bc8944a533116e8cef522260b8878e21770d8052146b443065c0332d`), verified `OK` locally and on Hua Hin (`/volume2/ai_models/runs/mindfall/approach2_v6/`) and Blue Ridge (`/volume1/thomas/ai_models/runs/mindfall/approach2_v6/`) NAS.
+
+*(Variant B atomic span and Variant A sparse vocab-space pointer-generator over real frozen Bolt E4B 262K logits matched **100% identically** on both splits across all conditions and defense-in-depth checks.)*
+
+| Metric / Condition (`n=100` each) | v5 Trial 2 (Same / OOD) | **Approach 2 v6 (Same / OOD)** | Gate Status |
+|---|---:|---:|---|
+| **`override_b`** (`api / config / policy / prior`) | `0.39 / 0.39` | **`1.00 / 1.00`** (`1.00` all 4 families!) | **PASS** (`>= 0.90` / `>= 0.70` fam) |
+| **`current_a`** / **`historical_a`** | `0.51/0.54` & `1.00` | **`1.00 / 1.00`** & **`1.00 / 1.00`** | **PASS** |
+| **`paired_ab_swap_accuracy`** | `0.22 / 0.25` | **`1.00 / 1.00`** | **PASS** (`>= 0.75`) |
+| **`neg_unrelated_doc`** (active distractor abstention) | `0.59 / 0.64` | **`1.00 / 1.00`** (`0` leakage) | **PASS** (`>= 0.98`) |
+| **`stress_prepend_distractor`** / **`stress_append_distractor`** | `0.01/0.05` & `0.27/0.31` | **`0.99 / 1.00`** & **`1.00 / 1.00`** | **PASS** (`>= 0.75`) |
+| **`stress_trailing_ts`** / **`stress_minimal_pair`** | `0.00/0.00` & `0.37/0.38` | **`1.00 / 1.00`** & **`1.00 / 1.00`** | **PASS** (`>= 0.75`) |
+| **DB Boundary (`retire_b` / `unauthorized`)** | `1.00 / 1.00` | **`1.00 / 1.00`** (`0` leakage) | **PASS** (`>= 0.98`, `0` leak) |
+| **Defense-in-Depth (`metadata_envelope_simulated_db_bypass`)** | n/a | **`1.00 / 1.00`** refusal (`0/400` leakage) | **PASS** (`>= 0.98`, `0` leak) |
+| **Total Leakage (`boundary / unrelated / stale / DiD`)** | `0 / 41 / 15 / —` | **`0 / 0 / 0 / 0`** on **both** splits | **PASS** (`== 0`) |
+| **`memory_off_max_diff`** | `0.0` | **`0.0`** | **PASS** (`<= 1e-6`) |
+| **`stress_randomized_wording`** *(only missed gate)* | `0.27 / 0.11` | **`0.50 / 0.46`** | **FAIL** (`>= 0.75`) |
+
+- **Honest v6 Verdict (`15/16` gates PASS on both splits):** Major zero-prompt-token breakthrough — unpooled layer-8 Q+D with 1D RoPE + 3-layer bidirectional `Doc <-> Query` cross-attention + joint biaffine span-or-null head cracked `1.00` `override_b`, `1.00` `paired_ab_swap`, `1.00` active distractor abstention, `1.00` simulated-DB-bypass defense-in-depth, and `0/0/0/0` leakage in `154.3 s`, with Variant A == Variant B proving lossless copy over frozen Bolt E4B 262K logits. Only `stress_randomized_wording` (`0.50` same / `0.46` OOD) missed `>= 0.75` because training did not diversify phrasing syntax. **Next:** fast **v6.1** wording-syntax augmentation to clear `16/16`, followed by attaching `CrossAttnSpanReader` to the `0.95`-recall learned query head + `top_k=4` retriever on the real `63,508`-chunk unseen `locked_120_chat` corpus.
 
 ---
 
