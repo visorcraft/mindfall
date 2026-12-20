@@ -6,7 +6,7 @@ All retrieval ladder benchmarks below ran 100% in Rust against `mongreldb-core 0
 
 ## 1. P0 Correctness Suite (`tests/p0_correctness.rs`)
 
-**10/10 PASS** (plus unit/integration tests across protocol, retrieval, runtime/`TriPiBackend` CLI + `/v1/chat/completions` auto-discovery + fail-closed CLI UX, `CutoffBm25Index`, `CandleBertEmbeddingProvider`, `ingest_repo`/`sync_repo`, Stage-2 reranker / exact-symbol sidecar / prefetch invariance / fast authorized fresh reads / source-attributed `--parent-window` / `--compact-tokens` / write-time dedup / atomic consolidation, and Codex concurrency/security/correctness regressions — **`48/48` x86_64 Rust tests PASS**, **`8/8` ARM64 release `reranker_tests` PASS in `0.18 s`** on Orange Pi 6 Plus with `+fp16` including real `ms-marco-MiniLM-L-6-v2` scoring, and **`35/35` Python training/eval unit tests PASS** on `v0.2.0`; **`47/47` Python training/eval unit tests PASS** on `feat/v0.3-approach1-v4`; prior `v0.1.1` tag passed `37/37` Rust and `30/30` Python):
+**10/10 PASS** (plus unit/integration tests across protocol, retrieval, runtime/`TriPiBackend` CLI + `/v1/chat/completions` auto-discovery + fail-closed CLI UX, `CutoffBm25Index`, `CandleBertEmbeddingProvider`, `ingest_repo`/`sync_repo`, Stage-2 reranker / exact-symbol sidecar / prefetch invariance / fast authorized fresh reads / source-attributed `--parent-window` / `--compact-tokens` / write-time dedup / atomic consolidation, and Codex concurrency/security/correctness regressions — **`48/48` x86_64 Rust tests PASS**, **`8/8` ARM64 release `reranker_tests` PASS in `0.18 s`** on Orange Pi 6 Plus with `+fp16` including real `ms-marco-MiniLM-L-6-v2` scoring, and **`35/35` Python training/eval unit tests PASS** on `v0.2.0`; **`54/54` x86_64 Rust tests PASS** and **`54/54` Python training/eval unit tests PASS** on `feat/v0.3-approach1-v4` after Phase A hardening + 40-item general-capability suite; prior `v0.1.1` tag passed `37/37` Rust and `30/30` Python):
 1. Filtered search excludes `superseded`/`expired` and other-tenant/other-repo rows.
 2. Exact condition filters and `BytesPrefix` consistency.
 3. `LearnedRange` matches exhaustive scan before and after flush/reopen.
@@ -156,10 +156,10 @@ Built via `train/build_v4_approach1_datasets.py` (`14,673` audited SFT rows, `0`
 - **Failure-Attribution Breakdown (`failure_breakdown.json`, `n=120`, `56` symbol examples, `289` expected symbols):**
   - Overall (Full): `any_gold_hit_rate=0.8167`, `zero_gold_hit_rate=0.1833`, `gold_id_citation_conversion_rate=0.4241` (`67/158`, up from `0.3750` in v3), `gold_citation_rate_given_retrieved_gold=0.6837`, `expected_symbol_visibility_rate=0.8824` (`255/289`), `symbol_copy_rate_given_visible=0.5098` (up from `0.4569` in v3), `symbol_copy_rate_given_invisible=0.0000`.
   - Per-domain highlights: `formal_papers` (`hit=0.95`, `ground=1.0000 20/20`, `copy_given_vis=0.4038` vs `0.1845` in v3), `git_evolution` (`hit=0.95`, `ground=1.0000 22/22`, `copy_given_vis=0.3922`), `swe` (`hit=0.95`, `recall=0.8125`, `ground=1.0000 19/19`, `copy_given_vis=0.6800` Full → **`0.7000`** under `--compact-tokens 200`), `longmemeval_s` (`hit=0.95`, `recall=0.3474`, `ground=1.0000 12/12`), `personamem` (`hit=0.65`, `ground=1.0000 20/20`), `memoryagentbench` (`hit=0.45` up from `0.35`, `recall=0.3550`, **`ground=1.0000 17/17` with `0` hallucinated vs `4/4` in v3**).
-- **Stage 4–8 Status & Safety Backups:**
-  - Stage 4 Online Live-Retriever RPO completed (`458` pairs = `441` Type A + `17` Type B, `0/17` inverted, `29` steps, `final_loss=0.0579`, `mean_margin=41.3039`, `11,590.6 s`). The Stage 6 strict gate **rejected `adapter_rpo`** due to over-abstention (`0.7083` locked / `0.7333` dev) and lower symbol fidelity (`0.4004`), retaining **`adapter_sft`** for Stage 8 GGUF export (`merge -> BF16 -> Q4_K_M -> tripi2d`, currently running).
-  - Checksum-verified off-G4 backups already archived locally + on both Blue Ridge & Hua Hin NAS: `approach1_v4_sft_backup.tar.gz` (`739M`), `approach1_v4_rpo_backup.tar.gz` (`254M`), and `mindfall_a2_v5_data.tar.gz` (`649K`).
-  - Remaining `v0.3.0` release gates: paired bootstrap on the 56 symbol examples, McNemar transitions on abstention/routing, classification of all `14` `dev_120` `<mem_supersede>` FNs, and live ARM64 `agent-orange` v4 verification (watch items vs. v3: `mode_routing 0.8583 -> 0.8333`, `abstention 0.9833 -> 0.9250/0.9083`, `memory_recall 0.6921 -> 0.6775`, `dev_120` `<mem_supersede>` `0 TP / 14 FN`).
+- **Stage 4–8 Status, Phase A Caveat & Safety Backups:**
+  - Stage 4 Online Live-Retriever RPO completed (`458` pairs = `441` Type A + `17` Type B, `0/17` inverted, `29` steps, `final_loss=0.0579`, `mean_margin=41.3039`, `11,590.6 s`). The Stage 6 strict gate **rejected `adapter_rpo`** due to over-abstention (`0.7083` locked / `0.7333` dev) and lower symbol fidelity (`0.4004`), retaining **`adapter_sft`** for Stage 8 GGUF export (`mindfall-v4-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf`, `5,302,275,936 B`, `sha256: 2f97df0943621f233b614223373b9d0b761f6996ed0d346d3102cb676b2689e2`).
+  - **Triple-verified off-G4 archives (Local + Hua Hin NAS + Blue Ridge NAS, all `sha256sum -c` `OK`):** full v4 GGUF (`5.0G`) + `approach1_v4_meta.tar.gz` (`1.3M`), `approach1_v4_sft_backup.tar.gz` (`739M`), `approach1_v4_rpo_backup.tar.gz` (`254M`), and `mindfall_a2_v5_data.tar.gz` (`649K`).
+  - **Pre-Phase-A eval caveat (`v0.3.0` held):** The v3/v4 closed-loop numbers above ran before Phase A (`617b571`) stripped `default_prefix` leakage and silent repository-alias fallback in `train/eval_approach1.py`. `v0.3.0` remains held pending the Phase B strict un-leaked head-to-head eval on a fresh 24h Blackwell G4 (including non-Mindfall `no-memory`, `external-rag`, and native-protocol base controls + 40-item `train/eval_general_capability.py` retention check `2b13d9a`) plus live ARM64 `agent-orange` v4 verification (watch items vs. v3: `mode_routing 0.8583 -> 0.8333`, `abstention 0.9833 -> 0.9250/0.9083`, `memory_recall 0.6921 -> 0.6775`, `dev_120` `<mem_supersede>` `0 TP / 14 FN`).
 
 ---
 
@@ -236,7 +236,37 @@ Trained on Blackwell G4 (`1,000` steps, `phase1=200`, `bf16`, `59,186,432` train
 **Codex Audit Verdict (`PASS WITH NOTES` as a research milestone; `FAIL` as a replacement for Approach 1):**
 - Achieved the first-ever monotonic Suite 2 point-estimate F1 ordering (`disabled 0.1045 < shuffled 0.1324 < learned 0.1423 < oracle 0.1486`) and raised union recall to `0.1167` (noting 3-tap `<= 12` union IDs vs v3's 2-tap `<= 8` union `0.0854`).
 - **Forensic Suite 1 Breakdown (verified against `counterfactual_7cond_preds.jsonl`):** All `25/100` passing `historical_a` outputs were the 3 pretrained factual default ports (`5672` ×9 RabbitMQ, `8086` ×8 InfluxDB, `1883` ×8 MQTT) with **`0/75`** synthetic literals recovered; furthermore, `retire_b` and `unauthorized` shared identical prompts/masks in the v3/v4 counterfactual builder (fixed in v5).
-- `override_b` and `oracle` compliance stayed `0.0000` and exact-symbol fidelity (`0.0295` learned / `0.0472` oracle vs. `0.0569` disabled) remained far below Approach 1 v3 (`0.3723`) — confirming **Approach 1** as the production exact-recall workhorse and motivating the **Approach 2 v5** zero-prompt-token dual-channel literal + memory-swap micro-trial plan in [roadmap.md](roadmap.md).
+- `override_b` and `oracle` compliance stayed `0.0000` and exact-symbol fidelity (`0.0295` learned / `0.0472` oracle vs. `0.0569` disabled) remained far below Approach 1 v3 (`0.3723`) — confirming **Approach 1** as the production exact-recall workhorse and motivating the **Approach 2 v5** zero-prompt-token dual-channel literal + memory-swap micro-trials below.
+
+### 4.5 v5 Micro-Trials (Completed & Triple-Verified: Probes + Literal Channel + Pure-Latent Swap)
+All three v5 micro-trials completed cleanly on Blackwell G4 and are archived in `approach2_v5_trials.tar.gz` (`68M`, `sha256: ca8261a3e04def8d02d380c50ffb16b7b977776ef26b0b02231871c6028427f1`), verified `OK` locally and on both Hua Hin (`/volume2/ai_models/runs/mindfall/approach2_v5/`) and Blue Ridge (`/volume1/thomas/ai_models/runs/mindfall/approach2_v5/`) NAS.
+
+- **Trial 1 — Frozen Representation Reconstruction Probes (`loaded_v4_compressor=true`, `45.8 s`, `1,000` steps each, `n_train=2,000`, `n_eval=100`):**
+  - `P0_unpooled_layer8`: **`0.94`** exact (`api 0.92`, `config 1.00`, `policy 0.92`, `prior 0.92`, `final_loss=0.02881`)
+  - `P1_pooled16_2560`: **`0.60`** exact (`api 0.64`, `config 0.68`, `policy 0.76`, `prior 0.32`, `final_loss=0.02812`)
+  - `P2_compressed16_384`: **`0.00`** exact (`0/100` across all 4 families, `final_loss=0.16905`)
+  - Verdict: **`compressor_destroys_literals`** (`recommended_slot_mode = hybrid8_8`).
+
+- **Trial 2 — Supervised Span Reader & Zero-Prompt-Token Literal Channel (`span_reader.pt`, `600` steps, `final_loss=0.93855`, `boundary_enforcement_mode=db_empty_eligible_set_decoder_guard`, `memory_off_max_diff=0.0`):**
+  *(Note: `variant_a_pointer_cursor` and `variant_b_atomic_span` reported identical metrics on both splits; `all_passed=false`.)*
+
+  | Metric / Condition (`n=100` each) | Same-Dist | OOD |
+  |---|---:|---:|
+  | `current_a` / `override_b` | `0.51` / **`0.39`** | `0.54` / **`0.39`** |
+  | `override_b` by family (`api / config / policy / prior`) | `0.36 / 0.20 / 0.80 / 0.20` | `0.56 / 0.04 / 0.96 / 0.00` |
+  | `paired_ab_swap_accuracy` | `0.22` | `0.25` |
+  | `historical_a` / `disabled` | `1.00` / `0.00` | `1.00` / `0.00` |
+  | `neg_unrelated_doc` | `0.59` | `0.64` |
+  | `retire_b` / `unauthorized` (DB empty-set + decoder guard) | `1.00` / `1.00` | `1.00` / `1.00` |
+  | `stress_minimal_pair` / `stress_append_distractor` / `stress_randomized_wording` | `0.37 / 0.27 / 0.27` | `0.38 / 0.31 / 0.11` |
+  | `stress_prepend_distractor` / `stress_trailing_ts` | `0.01 / 0.00` | `0.05 / 0.00` |
+  | Leakage (`boundary` / `unrelated_abstention` / `positive_stale`) | `0 / 41 / 15` | `0 / 36 / 25` |
+
+- **Trial 3 — Pure-Latent Paired Memory-Swap + Within-Span (`hybrid8_8`, `300` steps, `1,488.3 s`, `final_loss=1.3959`, gates `{14: 0.0355, 26: 0.0485, 38: 0.0628}`, `step0_max_diff=0.0`, `memory_off_max_diff=0.0`, `all_passed=false`):**
+  - `override_b = 0.00` (`0/100`), `current_a = 0.00`, `paired_ab_swap = 0.00`, `historical_a = 0.06`, `neg_unrelated_doc = 0.82`, `retire_b = 0.00`, `unauthorized = 0.00`, `disabled = 0.00`, `shuffled = 0.00`, all 5 stress conditions `0.00`.
+  - Leakage: `boundary_leakage_total = 11`, `unrelated_abstention_leakage_total = 0`, `positive_stale_leakage_total = 1`.
+
+- **Honest v5 Verdict:** Trial 1 proved unpooled layer-8 token states retain `94%` of synthetic literals while v4's `LatentSlotCompressor` wipes out `100%`. Trial 3 decisively showed that additive cross-attention into a 100% frozen decoder stays at `0/100` on `override_b` even with `hybrid8_8` high-salience unpooled slots and 3-way paired swap loss. Trial 2 is the **first zero-prompt-token architecture ever to break off `0.00` on `override_b`** (`0.39` same/OOD, `0.96` OOD `policy`), establishing an upgraded literal/span-extraction channel (targeting `config`/`prior` tagging, distractor/trailing-timestamp robustness, and unrelated-doc abstention calibration) as the **Approach 2 v6** focus.
 
 ---
 
