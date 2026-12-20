@@ -586,8 +586,8 @@ def run_trial2(args: argparse.Namespace) -> Dict[str, Any]:
                 empty_ro = {
                     "start_logits": torch.zeros((1, 1), device=device),
                     "end_logits": torch.zeros((1, 1), device=device),
-                    "null_logit": torch.zeros((1,), device=device),
-                    "action_logits": torch.zeros((1, 3), device=device),
+                    "null_logit": torch.full((1,), -5.0, device=device),
+                    "action_logits": torch.tensor([[0.0, 5.0, 0.0]], device=device),
                 }
                 if variant_name == "variant_a_pointer_cursor":
                     pred_b = decode_variant_a_pointer_cursor(

@@ -1967,13 +1967,17 @@ class TestApproach2V5MicroTrials(unittest.TestCase):
         empty_ro = {
             "start_logits": torch.zeros((1, 1)),
             "end_logits": torch.zeros((1, 1)),
-            "null_logit": torch.zeros((1,)),
+            "null_logit": torch.full((1,), -5.0),
             "action_logits": torch.tensor([[0.0, 5.0, 0.0]]),  # forces ACTION_EMIT_SPAN
         }
         self.assertEqual(t2.decode_variant_a_pointer_cursor(empty_ro, empty_t, lambda ids: "BAD"), bv5.ABSTAIN_ANSWER)
         self.assertEqual(t2.decode_variant_b_atomic_span(empty_ro, empty_t, lambda ids: "BAD"), bv5.ABSTAIN_ANSWER)
 
         rpo.validate_rpo_pairs_integrity([pair_b])
+        with self.assertRaises(RuntimeError):
+            rpo.validate_rpo_pairs_integrity([{k: v for k, v in pair_b.items() if k != "chosen_reward"}])
+        with self.assertRaises(RuntimeError):
+            rpo.validate_rpo_pairs_integrity([{k: v for k, v in pair_b.items() if k != "rejected_reward"}])
         with self.assertRaises(RuntimeError):
             rpo.validate_rpo_pairs_integrity([{**pair_b, "chosen_reward": -5.0, "rejected_reward": -2.0}])
         with self.assertRaises(RuntimeError):

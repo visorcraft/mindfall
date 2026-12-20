@@ -433,8 +433,17 @@ def validate_rpo_pairs_integrity(pairs: Sequence[Dict[str, Any]]) -> None:
     """Fail-closed integrity check for reloaded `--pairs-jsonl` preference pairs."""
     for idx, p in enumerate(pairs):
         pid = p.get("id", f"idx_{idx}")
-        cr = float(p.get("chosen_reward", 0.0))
-        rr = float(p.get("rejected_reward", 0.0))
+        if "chosen_reward" not in p or p["chosen_reward"] is None:
+            raise RuntimeError(f"Invalid RPO pair {pid}: missing chosen_reward")
+        if "rejected_reward" not in p or p["rejected_reward"] is None:
+            raise RuntimeError(f"Invalid RPO pair {pid}: missing rejected_reward")
+        try:
+            cr = float(p["chosen_reward"])
+            rr = float(p["rejected_reward"])
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(f"Invalid RPO pair {pid}: non-numeric reward ({exc})") from exc
+        if not (math.isfinite(cr) and math.isfinite(rr)):
+            raise RuntimeError(f"Invalid RPO pair {pid}: non-finite reward (chosen={cr}, rejected={rr})")
         if not (cr > rr):
             raise RuntimeError(
                 f"Invalid RPO pair {pid}: chosen_reward ({cr}) must exceed rejected_reward ({rr})"
