@@ -150,7 +150,7 @@ Built via `train/build_v4_approach1_datasets.py` (`14,673` audited SFT rows, `0`
 | **Temporal `as_of` exact-ns (`n=13`)** | — | `0/13` | **`1.0000`** (`13/13`; `dev`: `8/8`) | **`1.0000`** | **`1.0000`** | **`1.0000`** |
 | **Mode routing accuracy** | `0.7833` | **`0.8583`** | `0.8333` (`dev`: `1.0000`) | `0.8333` | `0.8333` | `0.8333` (`dev`: `1.0000`) |
 | **Abstention accuracy** | **`0.9833`** | **`0.9833`** | `0.9083` (`dev`: `0.9583`) | `0.8917` | **`0.9250`** `[0.8750, 0.9667]` | `0.7083` (`dev`: `0.7333`) |
-| **`<mem_supersede>` FP / FN** | — | `19` FP | `10` FP / `0` FN (`dev`: `5` FP / `14` FN) | `0.00 / 1.00 / 0.00` | `0.00 / 1.00 / 0.00` | `7` FP / `0` FN (`dev`: `0` TP) |
+| **`<mem_supersede>` FP / FN** | — | `19` FP | `10` FP / `0` FN (`dev`: `5` FP / `14` FN) | `18` FP / `0` FN | `10` FP / `0` FN | `7` FP / `0` FN (`dev`: `3` FP / `14` FN) |
 | **Memory recall (63.5K bank)** | **`0.7008`** | `0.6921` | `0.6775` | `0.6775` | `0.6775` | `0.6775` |
 
 - **Failure-Attribution Breakdown (`failure_breakdown.json`, `n=120`, `56` symbol examples, `289` expected symbols):**
