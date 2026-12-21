@@ -452,6 +452,7 @@ pub struct NeighborSpan {
     pub id: i64,
     pub symbol_path: String,
     pub content: String,
+    pub valid_from_ts: i64,
 }
 
 /// Per-stage wall-clock timing and decision telemetry for `<mem_query>` execution.
@@ -1440,6 +1441,12 @@ pub struct ProtocolContext {
     /// When `true`, expand retrieved `#chunkK` hits with adjacent sibling chunks (`#chunkK-1`/`#chunkK+1`)
     /// as separate source-attributed neighbor spans.
     pub expand_parent_window: bool,
+    /// When `true`, expand non-exact queries with up to 4 authorized 1-hop `memory_edges`
+    /// neighbor spans attached to the top primary hit (P2.2).
+    pub expand_graph_neighbors: bool,
+    /// When `true`, execute `<mem_supersede>` via conflict-checked `commit_guarded_supersede`
+    /// instead of unconditional `supersede_memory` (P2.8).
+    pub guarded_supersede: bool,
     /// Evidence body formatting mode (`Full` by default; `MatchCentered` for compact-evidence experiments).
     pub evidence_format: EvidenceFormat,
     /// When `true`, check active memories before inserting `<mem_write>` to deduplicate exact repeats
@@ -1468,6 +1475,8 @@ impl Default for ProtocolContext {
             candidate_k: 64,
             touch_stats_on_query: true,
             expand_parent_window: false,
+            expand_graph_neighbors: false,
+            guarded_supersede: false,
             evidence_format: EvidenceFormat::Full,
             dedup_on_write: true,
             remaining_memory_ops: 0,
@@ -1518,6 +1527,8 @@ pub struct ProtocolExecutor<'a> {
     turn_ledger: Option<Arc<Mutex<TurnLedger>>>,
     turn_id: String,
     op_ordinal: Arc<AtomicU32>,
+    committed_mutations: Arc<AtomicU32>,
+    committed_retires: Arc<AtomicU32>,
 }
 
 impl<'a> ProtocolExecutor<'a> {
@@ -1535,11 +1546,26 @@ impl<'a> ProtocolExecutor<'a> {
             turn_ledger: None,
             turn_id,
             op_ordinal: Arc::new(AtomicU32::new(0)),
+            committed_mutations: Arc::new(AtomicU32::new(0)),
+            committed_retires: Arc::new(AtomicU32::new(0)),
         }
     }
 
     pub fn with_reranker(mut self, reranker: Option<Arc<dyn Reranker>>) -> Self {
         self.reranker = reranker;
+        self
+    }
+
+    /// Attach atomic counters incremented immediately after a DB mutation/retire
+    /// commits — before optional ledger persistence — so callers enforce retire caps
+    /// and refresh snapshots even if ledger recording subsequently fails (Codex R7 P1-01).
+    pub fn with_commit_counters(
+        mut self,
+        committed_mutations: Arc<AtomicU32>,
+        committed_retires: Arc<AtomicU32>,
+    ) -> Self {
+        self.committed_mutations = committed_mutations;
+        self.committed_retires = committed_retires;
         self
     }
 
@@ -2193,15 +2219,72 @@ impl<'a> ProtocolExecutor<'a> {
             false
         };
 
+        let mut emitted_ids: HashSet<i64> = cited.iter().map(|h| h.id).collect();
         if self.ctx.expand_parent_window {
             let t_pw = Instant::now();
-            let mut emitted_ids: HashSet<i64> = cited.iter().map(|h| h.id).collect();
             for hit in &mut cited {
                 let neighbors =
                     self.expand_chunk_window(hit, as_of_ts, q.prefix.as_deref(), &mut emitted_ids);
+                for nb in &neighbors {
+                    emitted_ids.insert(nb.id);
+                }
                 hit.neighbors = neighbors;
             }
             trace.parent_window_ms = t_pw.elapsed().as_secs_f64() * 1000.0;
+        }
+
+        if self.ctx.expand_graph_neighbors
+            && q.mode != QueryMode::Exact
+            && self.store.has_edges_table()
+            && !cited.is_empty()
+        {
+            let seeds: Vec<(i64, f64)> = cited
+                .iter()
+                .map(|h| {
+                    (
+                        h.id,
+                        if h.score.is_finite() {
+                            h.score.max(1e-6)
+                        } else {
+                            1e-6
+                        },
+                    )
+                })
+                .collect();
+            let graph_filter = crate::retrieval::GraphAuthFilter::new(
+                self.ctx.tenant_id,
+                repo_id,
+                self.ctx.now_ns,
+                as_of_ts,
+            )
+            .with_read_snapshot(self.ctx.read_snapshot);
+            let graph_hits =
+                crate::retrieval::expand_one_hop(self.store, &seeds, &graph_filter, 4)?;
+            let mut attached = 0usize;
+            for gh in graph_hits {
+                if attached >= 4 {
+                    break;
+                }
+                let Some(rec) = self
+                    .store
+                    .get_memory_at(gh.memory_id, self.ctx.read_snapshot)?
+                else {
+                    continue;
+                };
+                if !is_eligible(&rec) || !self.ctx.is_repo_authorized(rec.repo_id) {
+                    continue;
+                }
+                if !emitted_ids.insert(rec.id) {
+                    continue;
+                }
+                cited[0].neighbors.push(NeighborSpan {
+                    id: rec.id,
+                    symbol_path: rec.symbol_path,
+                    content: rec.content,
+                    valid_from_ts: rec.valid_from_ts,
+                });
+                attached += 1;
+            }
         }
 
         if let EvidenceFormat::MatchCentered { max_tokens } = self.ctx.evidence_format {
@@ -2334,6 +2417,7 @@ impl<'a> ProtocolExecutor<'a> {
                     id: rec.id,
                     symbol_path: rec.symbol_path,
                     content: body,
+                    valid_from_ts: rec.valid_from_ts,
                 });
             }
         }
@@ -2377,6 +2461,7 @@ impl<'a> ProtocolExecutor<'a> {
                     });
                 }
                 crate::store::DedupWriteOutcome::Inserted { id, collision_id } => {
+                    self.committed_mutations.fetch_add(1, Ordering::Relaxed);
                     let outcome = ProtocolOutcome::Write {
                         id,
                         kind: w.kind.clone(),
@@ -2401,6 +2486,7 @@ impl<'a> ProtocolExecutor<'a> {
             }
         }
         self.store.insert_memory(&input)?;
+        self.committed_mutations.fetch_add(1, Ordering::Relaxed);
 
         let outcome = ProtocolOutcome::Write {
             id,
@@ -2466,8 +2552,14 @@ impl<'a> ProtocolExecutor<'a> {
             ingested_at: self.ctx.now_ns,
             superseded_by: None,
         };
-        self.store
-            .supersede_memory(s.target_id, &replacement, self.ctx.now_ns)?;
+        if self.ctx.guarded_supersede {
+            self.store
+                .commit_guarded_supersede(s.target_id, &replacement, self.ctx.now_ns)?;
+        } else {
+            self.store
+                .supersede_memory(s.target_id, &replacement, self.ctx.now_ns)?;
+        }
+        self.committed_mutations.fetch_add(1, Ordering::Relaxed);
 
         let outcome = ProtocolOutcome::Supersede {
             old_id: s.target_id,
@@ -2508,6 +2600,8 @@ impl<'a> ProtocolExecutor<'a> {
         }
 
         self.store.retire_memory(r.target_id, self.ctx.now_ns)?;
+        self.committed_mutations.fetch_add(1, Ordering::Relaxed);
+        self.committed_retires.fetch_add(1, Ordering::Relaxed);
 
         let outcome = ProtocolOutcome::Retire {
             retired_id: r.target_id,

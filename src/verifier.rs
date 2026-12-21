@@ -73,6 +73,29 @@ impl TurnEvidenceMap {
                 },
             );
         }
+        // Register presented neighbor spans after all primary hits so primary
+        // ordinal alias ordering (1..=N) stays stable.
+        for hit in hits {
+            for nb in &hit.neighbors {
+                if self.id_to_alias.contains_key(&nb.id) {
+                    continue;
+                }
+                let alias = self.next_alias;
+                self.next_alias = self.next_alias.saturating_add(1);
+                self.id_to_alias.insert(nb.id, alias);
+                self.entries_by_alias.insert(
+                    alias,
+                    EvidenceEntry {
+                        alias,
+                        memory_id: nb.id,
+                        revision_ts: nb.valid_from_ts,
+                        repo_id: hit.repo_id,
+                        symbol_path: nb.symbol_path.clone(),
+                        content: nb.content.clone(),
+                    },
+                );
+            }
+        }
     }
 
     pub fn lookup_alias(&self, alias: u32) -> Option<&EvidenceEntry> {

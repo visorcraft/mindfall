@@ -973,7 +973,7 @@ impl MindfallStore {
                 collision_id = Some(rec.id);
             }
         }
-        self.insert_memory(input)?;
+        self.insert_memory_batch_locked(std::slice::from_ref(input))?;
         Ok(DedupWriteOutcome::Inserted {
             id: input.id,
             collision_id,
@@ -1219,6 +1219,14 @@ impl MindfallStore {
         if inputs.is_empty() {
             return Ok(());
         }
+        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
+        self.insert_memory_batch_locked(inputs)
+    }
+
+    fn insert_memory_batch_locked(&self, inputs: &[MemoryInput]) -> Result<()> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
         for input in inputs {
             if input.id <= 0 {
                 return Err(MindfallError::Validation(format!(
@@ -1321,28 +1329,30 @@ impl MindfallStore {
                 Some(_) => {}
             }
         }
-        let active = self.find_by_symbol_path(tenant_id, repo_id, symbol_path, None)?;
-        let prop_trimmed = proposed_content.trim();
-        for rec in active {
-            if expected_base_id == Some(rec.id) {
-                continue;
-            }
-            if rec.content.trim() == prop_trimmed {
-                conflicts.push(MutationConflict {
-                    kind: ConflictKind::DuplicateActiveSymbol,
-                    existing_id: rec.id,
-                    symbol_path: rec.symbol_path,
-                    detail: "identical active memory already exists for this symbol_path"
-                        .to_string(),
-                });
-            } else {
-                conflicts.push(MutationConflict {
-                    kind: ConflictKind::ContentContradiction,
-                    existing_id: rec.id,
-                    symbol_path: rec.symbol_path,
-                    detail: "another active memory shares symbol_path with different content"
-                        .to_string(),
-                });
+        if !symbol_path.trim().is_empty() {
+            let active = self.find_by_symbol_path(tenant_id, repo_id, symbol_path, None)?;
+            let prop_trimmed = proposed_content.trim();
+            for rec in active {
+                if expected_base_id == Some(rec.id) {
+                    continue;
+                }
+                if rec.content.trim() == prop_trimmed {
+                    conflicts.push(MutationConflict {
+                        kind: ConflictKind::DuplicateActiveSymbol,
+                        existing_id: rec.id,
+                        symbol_path: rec.symbol_path,
+                        detail: "identical active memory already exists for this symbol_path"
+                            .to_string(),
+                    });
+                } else {
+                    conflicts.push(MutationConflict {
+                        kind: ConflictKind::ContentContradiction,
+                        existing_id: rec.id,
+                        symbol_path: rec.symbol_path,
+                        detail: "another active memory shares symbol_path with different content"
+                            .to_string(),
+                    });
+                }
             }
         }
         Ok(conflicts)
@@ -1358,13 +1368,28 @@ impl MindfallStore {
         ts_ns: i64,
     ) -> Result<()> {
         let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
-        let conflicts = self.detect_active_conflicts(
+        let existing_sym = self
+            .get_memory(expected_base_id)?
+            .map(|r| r.symbol_path)
+            .unwrap_or_default();
+        let mut conflicts = self.detect_active_conflicts(
             new_input.tenant_id,
             new_input.repo_id,
             &new_input.symbol_path,
             &new_input.content,
             Some(expected_base_id),
         )?;
+        // Also check the base revision's original symbol_path so renaming or
+        // clearing symbol_path cannot bypass competing-head detection.
+        if !existing_sym.trim().is_empty() && existing_sym != new_input.symbol_path {
+            conflicts.extend(self.detect_active_conflicts(
+                new_input.tenant_id,
+                new_input.repo_id,
+                &existing_sym,
+                &new_input.content,
+                Some(expected_base_id),
+            )?);
+        }
         if let Some(first) = conflicts.first() {
             return Err(MindfallError::Validation(format!(
                 "guarded supersede conflict ({:?}) on id={}: {}",

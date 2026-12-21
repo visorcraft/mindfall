@@ -614,3 +614,397 @@ fn p213_tool_output_archive_redaction_truncation_and_scoped_queries() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn p22_protocol_graph_expand_authorized_and_snapshot_pinned() {
+    use mindfall::protocol::{ProtocolContext, ProtocolExecutor, ProtocolOutcome};
+    use mindfall::retrieval::{insert_edge_batch, EdgeInput};
+    use mindfall::verifier::{verify_answer, TurnEvidenceMap, VerificationOutcome, VerifierPolicy};
+
+    let dir = tempdir().unwrap();
+    let emb = HashEmbeddingProvider::new(64);
+    let store = MindfallStore::create(dir.path(), 64).unwrap();
+
+    // Primary hit + authorized 1-hop neighbor + cross-tenant forbidden + retired forbidden.
+    store
+        .insert_memory(&make_input(
+            1,
+            1,
+            1,
+            "src/alpha.rs::entry",
+            "pub fn entry() { call_helper_target(); }",
+            &emb,
+        ))
+        .unwrap();
+    store
+        .insert_memory(&make_input(
+            2,
+            1,
+            1,
+            "src/beta.rs::helper_target",
+            "pub fn helper_target() -> &'static str { \"graph_neighbor_token\" }",
+            &emb,
+        ))
+        .unwrap();
+    store
+        .insert_memory(&make_input(
+            3,
+            2,
+            1,
+            "src/secret.rs::other_tenant",
+            "tenant_two_secret_value",
+            &emb,
+        ))
+        .unwrap();
+    store
+        .insert_memory(&make_input(
+            4,
+            1,
+            1,
+            "src/old.rs::retired_target",
+            "retired_neighbor_value",
+            &emb,
+        ))
+        .unwrap();
+    store.retire_memory(4, 200).unwrap();
+
+    insert_edge_batch(
+        &store,
+        &[
+            EdgeInput {
+                edge_id: 1,
+                tenant_id: 1,
+                repo_id: 1,
+                src_memory_id: 1,
+                dst_memory_id: 2,
+                edge_kind: "calls".into(),
+                weight: 1.0,
+                valid_from_ts: 100,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 100,
+            },
+            EdgeInput {
+                edge_id: 2,
+                tenant_id: 1,
+                repo_id: 1,
+                src_memory_id: 1,
+                dst_memory_id: 3,
+                edge_kind: "calls".into(),
+                weight: 5.0,
+                valid_from_ts: 100,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 100,
+            },
+            EdgeInput {
+                edge_id: 3,
+                tenant_id: 1,
+                repo_id: 1,
+                src_memory_id: 1,
+                dst_memory_id: 4,
+                edge_kind: "calls".into(),
+                weight: 5.0,
+                valid_from_ts: 100,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 100,
+            },
+        ],
+    )
+    .unwrap();
+
+    // Pre-existing active node 6 used to test edge-only post-snapshot isolation.
+    store
+        .insert_memory(&make_input(
+            6,
+            1,
+            1,
+            "src/existing.rs::edge_only_target",
+            "edge_only_post_snapshot_target",
+            &emb,
+        ))
+        .unwrap();
+
+    // Capture MVCC snapshot BEFORE adding post-snapshot node 5 + edges 4 and 5.
+    let snap = store.begin_turn_snapshot();
+    store
+        .insert_memory(&make_input(
+            5,
+            1,
+            1,
+            "src/future.rs::post_snap",
+            "post_snapshot_neighbor",
+            &emb,
+        ))
+        .unwrap();
+    insert_edge_batch(
+        &store,
+        &[
+            EdgeInput {
+                edge_id: 4,
+                tenant_id: 1,
+                repo_id: 1,
+                src_memory_id: 1,
+                dst_memory_id: 5,
+                edge_kind: "calls".into(),
+                weight: 9.0,
+                valid_from_ts: 100,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 100,
+            },
+            EdgeInput {
+                edge_id: 5,
+                tenant_id: 1,
+                repo_id: 1,
+                src_memory_id: 1,
+                dst_memory_id: 6,
+                edge_kind: "calls".into(),
+                weight: 10.0,
+                valid_from_ts: 100,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 100,
+            },
+        ],
+    )
+    .unwrap();
+
+    let ctx = ProtocolContext {
+        tenant_id: 1,
+        default_repo_id: 1,
+        now_ns: 300,
+        default_limit: 1,
+        expand_graph_neighbors: true,
+        touch_stats_on_query: false,
+        read_snapshot: Some(snap.snapshot()),
+        ..Default::default()
+    };
+    let exec = ProtocolExecutor::new(&store, Some(std::sync::Arc::new(emb.clone())), ctx.clone());
+    let out = exec
+        .execute_span(r#"<mem_query mode="hybrid" limit="1">call_helper_target</mem_query>"#)
+        .unwrap();
+    let ProtocolOutcome::Query { hits, .. } = out else {
+        panic!("expected query outcome");
+    };
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, 1);
+    let nb_ids: Vec<i64> = hits[0].neighbors.iter().map(|n| n.id).collect();
+    assert_eq!(
+        nb_ids,
+        vec![2],
+        "only authorized active pre-snapshot neighbor 2 may be attached"
+    );
+
+    // TurnEvidenceMap must keep primary alias 1=hit[0] and verify citations to neighbor 2.
+    let mut ev_map = TurnEvidenceMap::new();
+    ev_map.register_hits(&hits);
+    assert_eq!(ev_map.lookup_alias(1).unwrap().memory_id, 1);
+    assert_eq!(ev_map.lookup_alias(2).unwrap().memory_id, 2);
+    let rep = verify_answer(
+        "Found `graph_neighbor_token` in [mem:2].",
+        &ev_map,
+        &VerifierPolicy::default(),
+    );
+    assert_eq!(rep.outcome, VerificationOutcome::Verified);
+
+    // mode="exact" must NEVER attach un-matched graph neighbors.
+    let exact_out = exec
+        .execute_span(r#"<mem_query mode="exact" limit="1">call_helper_target</mem_query>"#)
+        .unwrap();
+    let ProtocolOutcome::Query {
+        hits: exact_hits, ..
+    } = exact_out
+    else {
+        panic!("expected exact query outcome");
+    };
+    assert_eq!(exact_hits.len(), 1);
+    assert!(exact_hits[0].neighbors.is_empty());
+}
+
+#[test]
+fn p28_protocol_guarded_supersede_rejects_competing_active_head() {
+    use mindfall::protocol::{ProtocolContext, ProtocolExecutor, ProtocolOutcome};
+
+    let dir = tempdir().unwrap();
+    let emb = HashEmbeddingProvider::new(64);
+    let store = MindfallStore::create(dir.path(), 64).unwrap();
+    let id1 = store.next_memory_id();
+    let id2 = store.next_memory_id();
+    let id3 = store.next_memory_id();
+    let id4 = store.next_memory_id();
+
+    store
+        .insert_memory(&make_input(id1, 1, 1, "cfg/port.toml", "port = 8080", &emb))
+        .unwrap();
+    store
+        .insert_memory(&make_input(id2, 1, 1, "cfg/port.toml", "port = 9090", &emb))
+        .unwrap();
+    store
+        .insert_memory(&make_input(id3, 1, 1, "", "note alpha", &emb))
+        .unwrap();
+    store
+        .insert_memory(&make_input(id4, 1, 1, "", "note beta", &emb))
+        .unwrap();
+
+    let ctx = ProtocolContext {
+        tenant_id: 1,
+        default_repo_id: 1,
+        now_ns: 500,
+        allow_mutations: true,
+        guarded_supersede: true,
+        ..Default::default()
+    };
+    let exec = ProtocolExecutor::new(&store, Some(std::sync::Arc::new(emb)), ctx);
+
+    // Competing active record with the same non-empty symbol_path must be rejected,
+    // even if the replacement tries to rename or clear symbol_path (Codex R7 P1-02).
+    for attempt in [
+        format!(r#"<mem_supersede id="{id1}">port = 7070</mem_supersede>"#),
+        format!(r#"<mem_supersede id="{id1}" symbol="">port = 7070</mem_supersede>"#),
+        format!(
+            r#"<mem_supersede id="{id1}" symbol="cfg/renamed.toml">port = 7070</mem_supersede>"#
+        ),
+    ] {
+        let err = exec.execute_span(&attempt).unwrap_err();
+        assert!(
+            err.to_string().contains("guarded supersede conflict"),
+            "unexpected error for {attempt}: {err}"
+        );
+    }
+
+    // Empty-symbol notes must NOT falsely collide under guarded_supersede.
+    let ok_note = exec
+        .execute_span(&format!(
+            r#"<mem_supersede id="{id3}">note alpha v2</mem_supersede>"#
+        ))
+        .unwrap();
+    assert!(matches!(ok_note, ProtocolOutcome::Supersede { old_id, .. } if old_id == id3));
+
+    // Uncontested named symbol supersedes cleanly once the competing head is retired.
+    store.retire_memory(id2, 600).unwrap();
+    let exec2 = ProtocolExecutor::new(
+        &store,
+        None,
+        ProtocolContext {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 700,
+            allow_mutations: true,
+            guarded_supersede: true,
+            ..Default::default()
+        },
+    );
+    let ok_named = exec2
+        .execute_span(&format!(
+            r#"<mem_supersede id="{id1}">port = 7070</mem_supersede>"#
+        ))
+        .unwrap();
+    assert!(matches!(ok_named, ProtocolOutcome::Supersede { old_id, .. } if old_id == id1));
+}
+
+#[test]
+fn p213_cli_archive_tool_json_and_verifier_flags() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("tool_db");
+    let tool_json = dir.path().join("tool_inv.json");
+    std::fs::write(
+        &tool_json,
+        serde_json::json!({
+            "tool_name": "cargo_test",
+            "invocation_id": "inv-cli-1",
+            "env_summary": "API_KEY=sk-meta-secret-999999999999",
+            "exit_code": 101,
+            "source_revision": "abc123",
+            "raw_output": "token=sk-test-secret-1234567890abcdef failed error[E0599] unique_tool_marker"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_mindfall_runtime");
+
+    // Reject conflicting --archive-tool-json + --serve.
+    let bad = std::process::Command::new(bin)
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--archive-tool-json",
+            tool_json.to_str().unwrap(),
+            "--serve",
+            "127.0.0.1:0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+
+    // Archive tool output with secret redaction.
+    let arch = std::process::Command::new(bin)
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--now-ns",
+            "1000",
+            "--archive-tool-json",
+            tool_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        arch.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&arch.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&arch.stdout).unwrap();
+    assert!(receipt["redactions_applied"].as_u64().unwrap() >= 1);
+    assert_eq!(receipt["chunks_stored"].as_u64().unwrap(), 1);
+
+    // Persisted tool_output is retrievable via --exec-span and secret is absent.
+    let q = std::process::Command::new(bin)
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--now-ns",
+            "2000",
+            "--exec-span",
+            r#"<mem_query mode="exact">unique_tool_marker</mem_query>"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        q.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&q.stderr)
+    );
+    let q_out = String::from_utf8_lossy(&q.stdout);
+    assert!(q_out.contains("unique_tool_marker"));
+    assert!(!q_out.contains("sk-test-secret-1234567890abcdef"));
+    assert!(!q_out.contains("sk-meta-secret-999999999999"));
+    assert!(q_out.contains("trust_level=external_untrusted"));
+
+    // Verify --verify-answer, --ordinal-aliases, and --record-utility flags run cleanly.
+    let scr = std::process::Command::new(bin)
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--now-ns",
+            "3000",
+            "--verify-answer",
+            "--ordinal-aliases",
+            "--record-utility",
+            "--scripted",
+            r#"<mem_query mode="exact">unique_tool_marker</mem_query> Saw `unique_tool_marker` [mem:1]."#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        scr.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&scr.stderr)
+    );
+    let err_out = String::from_utf8_lossy(&scr.stderr);
+    assert!(
+        err_out.contains("verify=verified"),
+        "expected verify=verified in stderr, got: {err_out}"
+    );
+}

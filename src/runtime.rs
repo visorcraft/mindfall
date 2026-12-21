@@ -1341,6 +1341,12 @@ pub struct RuntimeConfig {
     /// When `true`, expand `#chunkK` hits with adjacent `#chunk(K-1)`/`#chunk(K+1)` siblings
     /// as separate source-attributed neighbor spans.
     pub expand_parent_window: bool,
+    /// When `true`, expand non-exact queries with up to 4 authorized 1-hop `memory_edges`
+    /// neighbor spans attached to the top primary hit (P2.2).
+    pub expand_graph_neighbors: bool,
+    /// When `true`, execute `<mem_supersede>` through conflict-checked
+    /// `commit_guarded_supersede` instead of unconditional `supersede_memory` (P2.8).
+    pub guarded_supersede: bool,
     /// Evidence body formatting mode (`Full` by default; `MatchCentered` for compact-evidence experiments).
     pub evidence_format: crate::protocol::EvidenceFormat,
     /// When `true`, deduplicate exact `<mem_write>` repeats and emit collision hints.
@@ -1379,6 +1385,8 @@ impl Default for RuntimeConfig {
             inject_errors_into_kv: true,
             speculative_prefetch: false,
             expand_parent_window: false,
+            expand_graph_neighbors: false,
+            guarded_supersede: false,
             evidence_format: crate::protocol::EvidenceFormat::Full,
             dedup_on_write: true,
             allow_mutations: true,
@@ -1628,7 +1636,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
 
         // P1.2: Pin one consistent MVCC read snapshot and frozen read clock at turn admission.
         let mut turn_snapshot = self.store.begin_turn_snapshot();
-        let frozen_read_ts = self.next_op_ts();
+        let mut frozen_read_ts = self.next_op_ts();
         let turn_seq = self.turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let turn_id = format!("rt-{}-{}-{}", std::process::id(), turn_seq, frozen_read_ts);
         let turn_op_ordinal = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -1675,6 +1683,8 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     } else {
                         self.next_op_ts()
                     };
+                    let op_muts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+                    let op_rets = Arc::new(std::sync::atomic::AtomicU32::new(0));
                     let executor = ProtocolExecutor::new(
                         &self.store,
                         self.embedder.clone(),
@@ -1688,6 +1698,8 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             candidate_k: self.config.candidate_k,
                             touch_stats_on_query: true,
                             expand_parent_window: self.config.expand_parent_window,
+                            expand_graph_neighbors: self.config.expand_graph_neighbors,
+                            guarded_supersede: self.config.guarded_supersede,
                             evidence_format: self.config.evidence_format,
                             dedup_on_write: self.config.dedup_on_write,
                             remaining_memory_ops,
@@ -1701,6 +1713,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                         },
                     )
                     .with_reranker(self.reranker.clone())
+                    .with_commit_counters(Arc::clone(&op_muts), Arc::clone(&op_rets))
                     .with_turn_ledger(
                         if self.config.allow_mutations {
                             self.turn_ledger.clone()
@@ -1750,20 +1763,19 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                         _ => executor.execute(&span.op),
                     };
 
+                    // Always account for DB-committed mutations/retires even if post-commit
+                    // ledger recording returned Err (Codex R7 P1-01).
+                    let committed_rets = op_rets.load(Ordering::Relaxed) as usize;
+                    if committed_rets > 0 {
+                        retires_this_turn = retires_this_turn.saturating_add(committed_rets);
+                    }
+                    if op_muts.load(Ordering::Relaxed) > 0 {
+                        turn_snapshot = self.store.begin_turn_snapshot();
+                        frozen_read_ts = frozen_read_ts.max(op_ts);
+                    }
+
                     let (outcome, injected_xml) = match exec_res {
                         Ok(mut out) => {
-                            if matches!(out, ProtocolOutcome::Retire { .. }) {
-                                retires_this_turn += 1;
-                            }
-                            if matches!(
-                                out,
-                                ProtocolOutcome::Write { .. }
-                                    | ProtocolOutcome::Supersede { .. }
-                                    | ProtocolOutcome::Retire { .. }
-                            ) {
-                                // Explicit read-your-committed-write after an in-turn mutation.
-                                turn_snapshot = self.store.begin_turn_snapshot();
-                            }
                             if let (
                                 ProtocolOutcome::Query { ref mut hits, .. },
                                 MemoryControlOp::Query(ref q),
@@ -1868,10 +1880,15 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             let report = verification.clone().unwrap_or_else(|| {
                 verify_answer(&final_answer, &evidence_map, &VerifierPolicy::default())
             });
-            for cid in &report.resolved_citations {
-                let _ = self
-                    .store
-                    .record_citation_feedback(*cid, frozen_read_ts, 1.0);
+            if !matches!(
+                report.outcome,
+                crate::verifier::VerificationOutcome::Unsupported { .. }
+            ) {
+                for cid in &report.resolved_citations {
+                    let _ = self
+                        .store
+                        .record_citation_feedback(*cid, frozen_read_ts, 1.0);
+                }
             }
         }
         let alias_map = if self.config.enable_ordinal_aliases {

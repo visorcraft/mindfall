@@ -287,6 +287,23 @@ def rewrite_mem_queries(
     return MEM_QUERY_FULL_RE.sub(_repl, assistant_text)
 
 
+def rewrite_supersede_as_of_to_active_head(assistant_text: str) -> str:
+    """Rewrite `<mem_query mode=\"as_of\" ...>` to active-head `mode=\"hybrid\"` on supersede turns."""
+    prose_only = MEM_RESULT_FULL_RE.sub(" ", assistant_text)
+    if not parse_mem_supersedes(prose_only):
+        return assistant_text
+
+    def _repl(match: re.Match[str]) -> str:
+        attrs, _ = parse_xml_attrs(match.group("attrs"))
+        if str(attrs.get("mode") or "").lower() != "as_of":
+            return match.group(0)
+        attrs["mode"] = "hybrid"
+        attrs.pop("as_of", None)
+        return _format_query_tag(attrs, match.group("body"))
+
+    return MEM_QUERY_FULL_RE.sub(_repl, assistant_text)
+
+
 def _extract_verbatim_excerpt(raw_body: str, target_symbol: str = "", max_chars: int = 520) -> str:
     """Extract clean complete lines from a gold memory snippet around target_symbol."""
     code = _strip_mem_header_footer(raw_body)
@@ -968,8 +985,9 @@ def audit_v4_artifacts(
     *,
     numeric_repo_only: bool = False,
     strict_supersede: bool = False,
+    strict_supersede_active_head: bool = False,
 ) -> Dict[str, Any]:
-    """Fail-closed post-build audit for Approach 1 v4/v4.1/v4.2 SFT dataset."""
+    """Fail-closed post-build audit for Approach 1 v4/v4.1/v4.2/v4.3 SFT dataset."""
     base_audit = audit_v2_artifacts(list(sft_rows), [])
 
     unprompted_mem_repo = 0
@@ -980,6 +998,7 @@ def audit_v4_artifacts(
     overlong_queries = 0
     lazy_answers = 0
     read_only_supersedes = 0
+    supersede_with_as_of_query = 0
     action_counts: Counter = Counter()
 
     for rec in sft_rows:
@@ -988,10 +1007,26 @@ def audit_v4_artifacts(
         asst_msg = next((str(m.get("content", "")) for m in msgs if m.get("role") == "assistant"), "")
         user_low = user_msg.lower()
         prose_only = MEM_RESULT_FULL_RE.sub(" ", asst_msg)
+        has_valid_supersede = any(s.valid for s in parse_mem_supersedes(prose_only))
         if strict_supersede and parse_mem_supersedes(prose_only) and not has_explicit_supersede_intent(user_msg):
             read_only_supersedes += 1
+        row_queries = parse_mem_queries(asst_msg)
+        row_sups = [s for s in parse_mem_supersedes(prose_only) if s.valid]
+        if has_valid_supersede and any((q.mode or "").lower() == "as_of" for q in row_queries):
+            supersede_with_as_of_query += 1
+        if strict_supersede_active_head and row_sups:
+            for s_op in row_sups:
+                if not s_op.target_id:
+                    continue
+                hdr_m = re.search(
+                    rf"\[mem:{re.escape(str(s_op.target_id))}\b[^\]]*state=\"([^\"]+)\"",
+                    asst_msg,
+                )
+                if hdr_m and hdr_m.group(1).strip().lower() != "active":
+                    supersede_with_as_of_query += 1
+                    break
 
-        for q in parse_mem_queries(asst_msg):
+        for q in row_queries:
             if not q.valid:
                 unclosed_queries += 1
             w = len(q.body.split())
@@ -1038,6 +1073,8 @@ def audit_v4_artifacts(
         errors.append(f"lazy_pointer_answers={lazy_answers}")
     if strict_supersede and read_only_supersedes > 0:
         errors.append(f"read_only_supersedes={read_only_supersedes}")
+    if strict_supersede_active_head and supersede_with_as_of_query > 0:
+        errors.append(f"supersede_with_as_of_query={supersede_with_as_of_query}")
     if errors:
         raise RuntimeError("V4 AUDIT FAILED: " + ", ".join(errors))
 
@@ -1052,6 +1089,7 @@ def audit_v4_artifacts(
         "overlong_queries": overlong_queries,
         "lazy_pointer_answers": lazy_answers,
         "read_only_supersedes": read_only_supersedes,
+        "supersede_with_as_of_query": supersede_with_as_of_query,
         "action_counts": dict(action_counts),
     }
 
@@ -1068,11 +1106,14 @@ def build_v4_approach1_datasets(
     max_rpo_prompts: int = 1000,
     profile: str = "v4",
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
-    """Build v4/v4.1/v4.2 SFT rows, train-only retrieval bank, and Online-RPO prompt set."""
-    if profile not in {"v4", "v4.1", "v4.2"}:
-        raise ValueError(f"Unknown dataset profile: {profile!r} (expected 'v4', 'v4.1', or 'v4.2')")
-    is_v41 = profile in {"v4.1", "v4.2"}
-    is_v42 = profile == "v4.2"
+    """Build v4/v4.1/v4.2/v4.3 SFT rows, train-only retrieval bank, and Online-RPO prompt set."""
+    if profile not in {"v4", "v4.1", "v4.2", "v4.3"}:
+        raise ValueError(
+            f"Unknown dataset profile: {profile!r} (expected 'v4', 'v4.1', 'v4.2', or 'v4.3')"
+        )
+    is_v41 = profile in {"v4.1", "v4.2", "v4.3"}
+    is_v42 = profile in {"v4.2", "v4.3"}
+    is_v43 = profile == "v4.3"
     numeric_repo_only = is_v41
     if is_v41:
         n_exact_lookup = 260 if n_exact_lookup == 400 else n_exact_lookup
@@ -1191,9 +1232,11 @@ def build_v4_approach1_datasets(
                 gold_id, gold_body, copied_syms, distractor_pool, rng, n_near_miss=1, total_distractors=3
             )
             asst_msg = before + new_res_xml + after
+            if is_v43:
+                asst_msg = rewrite_supersede_as_of_to_active_head(asst_msg)
 
             # Collect candidate for train-only Online RPO prompt pool
-            q_list = parse_mem_queries(before)
+            q_list = parse_mem_queries(asst_msg[: asst_msg.find("<mem_result")] if "<mem_result" in asst_msg else before)
             exp_mode = q_list[0].mode if q_list and q_list[0].valid else "hybrid"
             exp_as_of = int(q_list[0].as_of) if q_list and q_list[0].as_of and q_list[0].as_of.isdigit() else None
             parsed_sups = [s for s in parse_mem_supersedes(after) if s.valid and s.target_id]
@@ -1248,6 +1291,8 @@ def build_v4_approach1_datasets(
             )
             if is_v42 and "<mem_supersede" in a_rew and not has_explicit_supersede_intent(u):
                 a_rew = MEM_SUPERSEDE_FULL_RE.sub("<mem_noop/>", a_rew)
+            if is_v43:
+                a_rew = rewrite_supersede_as_of_to_active_head(a_rew)
             lr["messages"][2]["content"] = a_rew
     exact_rows = _synthesize_exact_copy_lookup_rows(
         code_bank, distractor_pool, n_exact_lookup, rng, numeric_repo_only=numeric_repo_only
@@ -1289,6 +1334,8 @@ def build_v4_approach1_datasets(
                 )
                 if "<mem_supersede" in a_h and not has_explicit_supersede_intent(u):
                     a_h = MEM_SUPERSEDE_FULL_RE.sub("<mem_noop/>", a_h)
+                if is_v43:
+                    a_h = rewrite_supersede_as_of_to_active_head(a_h)
                 hr["messages"][2]["content"] = a_h
         sup_domains: Set[str] = set()
         for r in base_v4_rows:
@@ -1455,7 +1502,10 @@ def build_v4_approach1_datasets(
 
     # Mandatory fail-closed audit before returning!
     audit = audit_v4_artifacts(
-        sft_v4_rows, numeric_repo_only=numeric_repo_only, strict_supersede=is_v42
+        sft_v4_rows,
+        numeric_repo_only=numeric_repo_only,
+        strict_supersede=is_v42,
+        strict_supersede_active_head=is_v43,
     )
     audit["profile"] = profile
     audit["base_v4_rows"] = len(base_v4_rows)
@@ -1484,7 +1534,7 @@ def main() -> int:
     p.add_argument("--output-dir", type=Path, required=True)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--max-rpo-prompts", type=int, default=1000)
-    p.add_argument("--profile", choices=["v4", "v4.1", "v4.2"], default="v4")
+    p.add_argument("--profile", choices=["v4", "v4.1", "v4.2", "v4.3"], default="v4")
     args = p.parse_args()
 
     args.output_dir.mkdir(parents=True, exist_ok=True)

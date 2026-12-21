@@ -4846,7 +4846,9 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
                 ]
             if ds_name == "nvidia/OpenCodeInstruct":
                 return [
-                    {"license": "", "input": "missing license code prompt"},
+                    {"input": "absent license key code prompt"},
+                    {"license": None, "input": "null license code prompt"},
+                    {"license": "", "input": "empty license code prompt"},
                     {"license": "CC-BY-NC-4.0", "input": "nc code prompt"},
                     *[{"license": "CC-BY-4.0", "input": f"clean code prompt {i}"} for i in range(6000)],
                 ]
@@ -4858,8 +4860,150 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertEqual(meta["qasper"]["count"], 4000)
         self.assertEqual(meta["qasper"]["skipped_non_ccby4_rows"], 1)
         self.assertEqual(meta["pubmedqa"]["skipped_non_ccby4_rows"], 1)
-        self.assertEqual(meta["opencodeinstruct"]["skipped_non_ccby4_rows"], 2)
-        self.assertFalse(any("nc forbidden" in q or "bad pubmed" in q or "missing license" in q for q in qs))
+        self.assertEqual(meta["opencodeinstruct"]["skipped_non_ccby4_rows"], 4)
+        self.assertFalse(
+            any(
+                "nc forbidden" in q
+                or "bad pubmed" in q
+                or "absent license" in q
+                or "null license" in q
+                or "empty license" in q
+                for q in qs
+            )
+        )
+
+    def test_v43_rewrites_supersede_as_of_to_active_head_and_audits(self) -> None:
+        import build_v4_approach1_datasets as bv4
+
+        sup_turn = (
+            '<mem_query mode="as_of" repo="1" as_of="1700000000000000000">Cargo.toml version</mem_query>\n'
+            '<mem_result>\n[mem:12 kind="code" repo="1" valid_from="1690000000000000000" state="active"]\n'
+            'version = "0.69.0"\n</mem_result>\n'
+            'Updated Cargo.toml [mem:12].\n'
+            '<mem_supersede id="12">version = "0.70.4"</mem_supersede>'
+        )
+        rewritten = bv4.rewrite_supersede_as_of_to_active_head(sup_turn)
+        self.assertIn('<mem_query mode="hybrid" repo="1">Cargo.toml version</mem_query>', rewritten)
+        self.assertNotIn('as_of="1700000000000000000"', rewritten)
+
+        # Read-only historical as_of turn must be preserved untouched.
+        hist_turn = (
+            '<mem_query mode="as_of" repo="1" as_of="1700000000000000000">Cargo.toml version</mem_query>\n'
+            '<mem_result>\n[mem:12 kind="code" repo="1" valid_from="1690000000000000000" state="active"]\n'
+            'version = "0.69.0"\n</mem_result>\n'
+            'It was version = "0.69.0" [mem:12].\n<mem_noop/>'
+        )
+        self.assertEqual(bv4.rewrite_supersede_as_of_to_active_head(hist_turn), hist_turn)
+
+        bad_rows = [
+            {
+                "id": "bad_sup_asof",
+                "domain": "git_evolution",
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": "Update repo 1 Cargo.toml version to 0.70.4."},
+                    {"role": "assistant", "content": sup_turn},
+                ],
+            }
+        ]
+        with self.assertRaises(RuntimeError) as ctx:
+            bv4.audit_v4_artifacts(
+                bad_rows,
+                numeric_repo_only=True,
+                strict_supersede=True,
+                strict_supersede_active_head=True,
+            )
+        self.assertIn("supersede_with_as_of_query=1", str(ctx.exception))
+
+        good_rows = [
+            {
+                "id": "good_sup_hybrid",
+                "domain": "git_evolution",
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": "Update repo 1 Cargo.toml version to 0.70.4."},
+                    {"role": "assistant", "content": rewritten},
+                ],
+            },
+            {
+                "id": "good_hist_asof",
+                "domain": "v4_temporal_as_of",
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": "What was repo 1 Cargo.toml version previously?"},
+                    {"role": "assistant", "content": hist_turn},
+                ],
+            },
+        ]
+        audit = bv4.audit_v4_artifacts(
+            good_rows,
+            numeric_repo_only=True,
+            strict_supersede=True,
+            strict_supersede_active_head=True,
+        )
+        self.assertEqual(audit["supersede_with_as_of_query"], 0)
+
+        # Obsolete state="superseded" target header must fail strict v4.3 audit even with mode="hybrid".
+        obsolete_rows = [
+            {
+                "id": "obsolete_sup_target",
+                "domain": "git_evolution",
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": "Update repo 1 Cargo.toml version to 0.70.4."},
+                    {
+                        "role": "assistant",
+                        "content": (
+                            '<mem_query mode="hybrid" repo="1">Cargo.toml version</mem_query>\n'
+                            '<mem_result>\n[mem:12 kind="code" repo="1" valid_from="99" state="superseded"]\n'
+                            'version = "0.69.0"\n</mem_result>\n'
+                            'Updated Cargo.toml [mem:12].\n'
+                            '<mem_supersede id="12">version = "0.70.4"</mem_supersede>'
+                        ),
+                    },
+                ],
+            }
+        ]
+        with self.assertRaises(RuntimeError) as obs_ctx:
+            bv4.audit_v4_artifacts(
+                obsolete_rows,
+                numeric_repo_only=True,
+                strict_supersede=True,
+                strict_supersede_active_head=True,
+            )
+        self.assertIn("supersede_with_as_of_query=1", str(obs_ctx.exception))
+
+    def test_eval_blank_tenant_rejected_on_multitenant_bank(self) -> None:
+        import eval_approach1 as ea1
+
+        records = [
+            {
+                "id": 1,
+                "tenant_id": 1,
+                "repo_id": 1,
+                "state": "active",
+                "symbol_path": "a.rs",
+                "content": "shared alpha marker",
+                "valid_from_ts": 100,
+                "valid_to_ts": 999999,
+            },
+            {
+                "id": 2,
+                "tenant_id": 2,
+                "repo_id": 1,
+                "state": "active",
+                "symbol_path": "b.rs",
+                "content": "shared alpha marker",
+                "valid_from_ts": 100,
+                "valid_to_ts": 999999,
+            },
+        ]
+        bank = ea1.FlatFileMemoryBank(records)
+        for bad_tenant in (None, "", "   "):
+            with self.assertRaises(ea1.RepoScopeError):
+                bank.search("shared alpha marker", repo="1", tenant_id=bad_tenant)
+        hits = bank.search("shared alpha marker", repo="1", tenant_id="1")
+        self.assertEqual([h["tenant_id"] for h in hits], [1])
 
 
 if __name__ == "__main__":

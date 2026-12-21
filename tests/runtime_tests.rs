@@ -2097,6 +2097,7 @@ fn mindfall_runtime_budgets_aggregate_code_evidence_before_register_and_ingest()
                 id: (100 + i) as i64,
                 symbol_path: format!("src/mod_{i}.rs#chunk1"),
                 content: rust_chunk.clone(),
+                valid_from_ts: 1,
             }],
         })
         .collect();

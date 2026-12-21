@@ -771,6 +771,18 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             model = PeftModel.from_pretrained(base_model, str(resume_ckpt), is_trainable=True)
         elif init_adapter is not None:
             print(f"[init-adapter] Warm-starting trainable LoRA adapter from {init_adapter}", flush=True)
+            warmstart_overfit_risk_warning = bool(
+                (cfg.max_steps <= 0 and args.epochs >= 1 and args.lr > 2e-5)
+                or (cfg.max_steps > 120 and args.lr > 2e-5)
+            )
+            if warmstart_overfit_risk_warning:
+                print(
+                    f"[WARN] Warm-starting --init-adapter for epochs={args.epochs} (max_steps={cfg.max_steps}) at lr={args.lr}: "
+                    "v4.2 showed full-epoch warm-start at lr=5e-5 overfits converged LoRA (loss 0.2979 -> 0.0692) "
+                    "and regresses abstention/gencap. Prefer fresh 1-epoch SFT or a short --max-steps run at lr<=1e-5.",
+                    file=sys.stderr,
+                    flush=True,
+                )
             model = PeftModel.from_pretrained(base_model, str(init_adapter), is_trainable=True)
         else:
             target_modules = resolve_lora_target_modules(base_model, preset)
@@ -1178,6 +1190,13 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         "masking_stats": asdict(agg_stats),
         "init_adapter": str(init_adapter) if init_adapter is not None else None,
         "init_adapter_sha256": init_adapter_sha256,
+        "warmstart_overfit_risk_warning": bool(
+            init_adapter is not None
+            and (
+                (cfg.max_steps <= 0 and args.epochs >= 1 and args.lr > 2e-5)
+                or (cfg.max_steps > 120 and args.lr > 2e-5)
+            )
+        ),
         "adapter_dir": str(adapter_dir),
         "merged_dir": str(merged_dir) if args.merge_lora else None,
         "gguf_script": str(gguf_script_path),

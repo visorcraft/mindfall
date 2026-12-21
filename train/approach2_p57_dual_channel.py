@@ -193,17 +193,25 @@ def build_paired_chat_token_ids(
         enc = tokenizer(rendered, add_special_tokens=False, return_offsets_mapping=True)
         full_ids = [int(x) for x in enc["input_ids"]]
         offsets = list(enc["offset_mapping"])
-        # Reject unusable / all-zero offset mappings (e.g. non-char-aligned backends)
-        # and fall back to slow-tokenizer prefix verification.
+        # Reject unusable, out-of-range, non-monotonic, or interior zero-offset mappings.
+        rendered_len = len(rendered)
         usable_offsets = len(offsets) == len(full_ids) and any(
             int(en) > int(st) for st, en in offsets
         )
         prev_end = -1
+        saw_nonzero = False
+        saw_trailing_zero = False
         for st, en in offsets:
             st_i, en_i = int(st), int(en)
             if st_i == 0 and en_i == 0:
+                if saw_nonzero:
+                    saw_trailing_zero = True
                 continue
-            if en_i < st_i or en_i < prev_end:
+            if saw_trailing_zero:
+                usable_offsets = False
+                break
+            saw_nonzero = True
+            if st_i < 0 or en_i > rendered_len or en_i < st_i or en_i < prev_end:
                 usable_offsets = False
                 break
             prev_end = en_i
@@ -213,8 +221,11 @@ def build_paired_chat_token_ids(
         for i, (st, en) in enumerate(offsets):
             st_i, en_i = int(st), int(en)
             if st_i == 0 and en_i == 0:
-                split_idx = i + 1
-            elif en_i <= split_char:
+                if i == 0 or offsets[i - 1] == (0, 0) or list(offsets[i - 1]) == [0, 0]:
+                    split_idx = i + 1
+                    continue
+                break
+            if en_i <= split_char:
                 split_idx = i + 1
             else:
                 break
@@ -230,7 +241,7 @@ def build_paired_chat_token_ids(
             split_idx += 1
         while split_idx > 0:
             dec = tokenizer.decode(full_ids[:split_idx], skip_special_tokens=False)
-            if len(dec) <= split_char:
+            if len(dec) <= split_char and "Question:\n" not in dec:
                 break
             split_idx -= 1
         d_ids, q_ids = full_ids[:split_idx], full_ids[split_idx:]
@@ -249,7 +260,9 @@ def validate_hit_authorization(
     as_of_ts: Optional[str],
 ) -> bool:
     """Fail-closed deterministic authorization check over a single retrieved hit."""
-    if req_tenant is not None and str(req_tenant).strip() != "":
+    if req_tenant is not None:
+        if str(req_tenant).strip() == "":
+            return False
         hit_tenant = hit.get("tenant_id")
         if hit_tenant is None or str(hit_tenant).strip() == "" or str(hit_tenant) != str(req_tenant):
             return False
@@ -1170,6 +1183,7 @@ def _run_locked_120_suite(
                     )
                     if not g_res["gate_authorized"]:
                         pred, ch = ABSTAIN_ANSWER, "gated_abstain"
+                        kv_ms = 0.0
                         gen_ms = float(g_res["gate_latency_ms"])
                     elif g_res["literal_confident"] and g_res["literal_span"]:
                         pred, ch = g_res["literal_span"], "literal_span"

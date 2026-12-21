@@ -129,8 +129,17 @@ pub fn archive_tool_output(
     }
     let args_sha256 = sha256_hex(&input.args_json);
     let redaction = redact_secrets(&input.raw_output);
+    let tool_name_red = redact_secrets(&input.tool_name);
+    let inv_id_red = redact_secrets(&input.invocation_id);
+    let env_red = redact_secrets(&input.env_summary);
+    let rev_red = redact_secrets(&input.source_revision);
+    let total_redactions = redaction.redactions_applied
+        + tool_name_red.redactions_applied
+        + inv_id_red.redactions_applied
+        + env_red.redactions_applied
+        + rev_red.redactions_applied;
     let total_bytes = redaction.redacted_text.len();
-    let limit_bytes = input.max_indexed_bytes.max(16);
+    let limit_bytes = input.max_indexed_bytes.max(1);
     let indexed_end = floor_char_boundary(&redaction.redacted_text, limit_bytes);
     let truncated = indexed_end < total_bytes;
     let indexed_slice = &redaction.redacted_text[..indexed_end];
@@ -142,13 +151,13 @@ pub fn archive_tool_output(
     for (idx, (b_start, b_end, body)) in chunks.iter().enumerate() {
         let header = format!(
             "tool={} invocation_id={} args_sha256={} exit_code={} source_revision={} finished_at_ns={} env={} trust_level={} truncated={} byte_range={}-{}",
-            input.tool_name,
-            input.invocation_id,
+            tool_name_red.redacted_text,
+            inv_id_red.redacted_text,
             args_sha256,
             input.exit_code,
-            input.source_revision,
+            rev_red.redacted_text,
             input.finished_at_ns,
-            input.env_summary,
+            env_red.redacted_text,
             input.trust_level.as_str(),
             truncated,
             b_start,
@@ -157,7 +166,7 @@ pub fn archive_tool_output(
         let content = format!("{header}\n{body}");
         let sym = format!(
             "tool/{}/{}#chunk{idx}",
-            input.tool_name, input.invocation_id
+            tool_name_red.redacted_text, inv_id_red.redacted_text
         );
         formatted.push((sym, content));
     }
@@ -178,6 +187,7 @@ pub fn archive_tool_output(
         )));
     }
 
+    let mut batch = Vec::with_capacity(formatted.len());
     for ((sym, content), vec) in formatted.into_iter().zip(vecs) {
         let id = store.try_next_memory_id()?;
         let rec = MemoryInput {
@@ -196,19 +206,20 @@ pub fn archive_tool_output(
             ingested_at: input.finished_at_ns,
             superseded_by: None,
         };
-        store.insert_memory(&rec)?;
         memory_ids.push(id);
+        batch.push(rec);
     }
+    store.insert_memory_batch(&batch)?;
 
     Ok(ToolArchiveReceipt {
-        invocation_id: input.invocation_id.clone(),
+        invocation_id: inv_id_red.redacted_text,
         args_sha256,
         chunks_stored: memory_ids.len(),
         memory_ids,
         total_bytes,
         indexed_bytes: indexed_end,
         truncated,
-        redactions_applied: redaction.redactions_applied,
+        redactions_applied: total_redactions,
         exit_code: input.exit_code,
     })
 }

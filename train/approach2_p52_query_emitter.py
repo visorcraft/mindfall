@@ -1598,7 +1598,7 @@ def _load_commercial_clean_external_questions(
                     else:
                         rejected_length += 1
                 elif key == "opencodeinstruct":
-                    if "license" in row and not is_allowed_row_license(row.get("license"), required=True):
+                    if not is_allowed_row_license(row.get("license"), required=True):
                         skipped_row_lic += 1
                         continue
                     qs = str(row.get("input") or row.get("question") or row.get("prompt") or "").strip()

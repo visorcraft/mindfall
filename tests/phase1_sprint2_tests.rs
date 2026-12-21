@@ -1317,7 +1317,9 @@ fn p13_live_ledger_rejection_and_mutation_matrix() {
     let dir = tempdir().unwrap();
     let store = MindfallStore::create(dir.path(), 16).unwrap();
     let emb = Arc::new(HashEmbeddingProvider::new(16));
-    let ledger = Arc::new(Mutex::new(TurnLedger::open(dir.path(), None).unwrap()));
+    let ledger = Arc::new(Mutex::new(
+        mindfall::ledger::TurnLedger::open(dir.path(), None).unwrap(),
+    ));
     let ord = Arc::new(AtomicU32::new(0));
 
     let rejected_spans = [
@@ -1418,4 +1420,92 @@ fn p13_live_ledger_rejection_and_mutation_matrix() {
     let (rep, head_ok) = TurnLedger::verify_existing_dir(dir.path(), None).unwrap();
     assert!(head_ok);
     assert_eq!(rep.entries_verified, 3);
+}
+
+#[test]
+fn p13_ledger_failure_after_commit_still_enforces_retire_cap_and_refreshes_snapshot() {
+    use mindfall::runtime::{MindfallRuntime, RuntimeConfig, ScriptedLlamaBackend};
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempdir().unwrap();
+    let emb = Arc::new(HashEmbeddingProvider::new(64));
+    let store = Arc::new(MindfallStore::create(dir.path(), 64).unwrap());
+
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        let id = store.next_memory_id();
+        store
+            .insert_memory(&MemoryInput {
+                id,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "note".into(),
+                origin_lineage_id: id,
+                symbol_path: format!("notes/n{i}.md"),
+                content: format!("retire target {i}"),
+                dense_vec: Some(emb.embed_one(&format!("retire target {i}"))),
+                sparse_terms: encode_boosted_sparse_terms(&format!("retire target {i}"), 2.5),
+                valid_from_ts: 100,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 100,
+                superseded_by: None,
+            })
+            .unwrap();
+        ids.push(id);
+    }
+
+    // Open a valid ledger, then corrupt the lock path with a directory so post-commit
+    // ledger recording fails deterministically while DB retire commits succeed.
+    let ledger = Arc::new(Mutex::new(
+        mindfall::ledger::TurnLedger::open(dir.path(), None).unwrap(),
+    ));
+    let lock_path = dir.path().join(mindfall::ledger::TURN_LEDGER_LOCK_FILENAME);
+    let _ = std::fs::remove_file(&lock_path);
+    std::fs::create_dir(&lock_path).unwrap();
+
+    let script = format!(
+        r#"<mem_retire id="{}">r0</mem_retire><mem_retire id="{}">r1</mem_retire><mem_retire id="{}">r2</mem_retire>done"#,
+        ids[0], ids[1], ids[2]
+    );
+    let mut rt = MindfallRuntime::new(
+        Arc::clone(&store),
+        ScriptedLlamaBackend::from_script(&script),
+        Some(emb),
+        RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 200,
+            allow_mutations: true,
+            allow_retire: true,
+            max_retires_per_turn: 2,
+            inject_errors_into_kv: true,
+            ..Default::default()
+        },
+    )
+    .with_turn_ledger(Some(ledger));
+
+    let out = rt.run_turn("retire all three").unwrap();
+    assert_eq!(out.events.len(), 3);
+    assert!(
+        out.events[2].injected_xml.contains("max_retires_per_turn"),
+        "expected 3rd retire to hit cap even after post-commit ledger errors, got: {}",
+        out.events[2].injected_xml
+    );
+
+    assert_eq!(
+        store.get_memory(ids[0]).unwrap().unwrap().state,
+        "superseded"
+    );
+    assert_eq!(
+        store.get_memory(ids[1]).unwrap().unwrap().state,
+        "superseded"
+    );
+    assert_eq!(
+        store.get_memory(ids[2]).unwrap().unwrap().state,
+        "active",
+        "3rd record must remain active because cap=2 still holds"
+    );
+
+    let _ = std::fs::remove_dir(&lock_path);
 }

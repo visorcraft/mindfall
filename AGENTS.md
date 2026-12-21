@@ -44,8 +44,16 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   `--repeat-penalty`, `--context-window`, `--drafter --drafter-k 3`, and
   `--mmproj`), feature-gated `llama-ffi` (`llama.h`), `--embedder-dir`,
   `--ingest-repo`, `--sync-repo` (with `--structural` for declaration-aware
-  chunking + `memory_edges`), `--canary` / `--canary-file`, `--verify-ledger`
-  (plus `--ledger-hmac-key-env <VAR>`),
+  chunking + `memory_edges`), `--graph-expand` (up to 4 authorized
+  snapshot-pinned 1-hop `memory_edges` neighbors on non-exact queries),
+  `--guarded-supersede` (conflict-checked `commit_guarded_supersede` across
+  both base and replacement symbols under `mutation_lock`), `--verify-answer`
+  (P1.5 post-generation verifier), `--ordinal-aliases` (P1.6 turn-local `[1]`,
+  `[2]` aliases), `--record-utility` (P1.10 EMA citation feedback only on
+  non-`Unsupported` verdicts), `--archive-tool-json <PATH>` (P2.13 atomic
+  secret-redacted `tool_output` archival across body + metadata, defaulting
+  missing `trust_level` to `external_untrusted`), `--canary` / `--canary-file`,
+  `--verify-ledger` (plus `--ledger-hmac-key-env <VAR>`),
   `--repl`, OpenAI-compatible `--serve`, opt-in `--reranker-dir`,
   source-attributed `--parent-window`, opt-in `--compact-tokens <N>`, and
   `--consolidate` (single-txn atomic idle episodic consolidation), read-only
@@ -60,7 +68,7 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
 - `tests/`: 10-test P0 correctness suite (`p0_correctness.rs`), plus protocol,
   retrieval, runtime, embedder/ingest, Codex regression, `reranker_tests.rs`,
   and Phase 0–6 contract/sprint suites (`phase0_contract_tests.rs` through
-  `phase5_6_sprint2_tests.rs` — **`120/120` Rust tests** across `23` harnesses).
+  `phase5_6_sprint2_tests.rs` — **`127/127` Rust tests** across `22` test targets).
 - `train/`: strictly offline GPU training, dataset preparation, evaluation,
   failure attribution, and GGUF export scripts (`train_retriever_150m.py`,
   `train_approach1_lora.py`, `run_online_rpo.py`, `eval_approach1.py`,
@@ -72,7 +80,7 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   `build_v3_approach1_datasets.py`, `build_v3_counterfactual_dataset.py`,
   `build_v4_approach1_datasets.py`, `build_v5_counterfactual_dataset.py`,
   `squeeze_gguf_2d.py`, `memory_protocol.py`, `test_train_suite.py` —
-  **`97/97` Python tests**; bare `python3` without Torch: `0` errors / `42`
+  **`99/99` Python tests**; bare `python3` without Torch: `0` errors / `42`
   skipped).
 - `data_scripts/`: commercial-clean, anti-leakage dataset builders and auditor.
 - `docs/`: architecture, protocol specification, verified benchmarks, and TriPi
@@ -140,9 +148,15 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   `override_b`-matching fake INT4; `same_dist` `current_a`/`swap` below oracle). Raw MongrelKV leaks `31–44/50` DiD probes when
   forbidden docs are injected directly — DB pre-filter auth and the
   `CrossDocSpanReader` (`0/600` `forbidden_slot_copy`) remain mandatory front
-  gates. For Approach 1 `v4.2`, use `--profile v4.2` (fail-closed
-  `read_only_supersedes == 0`) and `--init-adapter` warm-start from `v4.1`
-  `adapter_sft` (keeping multimodal towers 100% frozen).
+  gates. For Approach 1 `v4.2`/`v4.3`, use `--profile v4.2` (fail-closed
+  `read_only_supersedes == 0`) or `--profile v4.3` (also rewrites recognized
+  `mode="as_of"` queries on supersede turns to active-head `mode="hybrid"` and
+  rejects non-active target headers in `audit_v4_artifacts`). Full-epoch
+  warm-start at `lr > 2e-5` triggers an overfit-risk warning in
+  `train_approach1_lora.py` (prefer fresh 1-epoch SFT or a short `--max-steps`
+  run at `lr <= 1e-5`). On `agent-orange`, the current `tripi-server` binary is
+  `/home/thomas/tripi/build/tripi-server` (`v1.12.0` live-verified via
+  `GET /health`, not `/home/thomas/projects/tripi/build/tripi-server` `1.9.0`).
 - **Commercial-clean & anti-leakage hygiene:** Never mix NC/ShareAlike sources
   into commercial training artifacts; never leak `has_answer` labels, locked
   test IDs, or future git/IDF state into training or chronological replay.

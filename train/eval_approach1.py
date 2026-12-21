@@ -487,7 +487,9 @@ class FlatFileMemoryBank:
             allowed_repos=allowed_repos,
             repo_aliases=self.repo_aliases,
         )
-        tenant_s = str(tenant_id) if tenant_id is not None else None
+        tenant_s = str(tenant_id).strip() if tenant_id is not None else None
+        if tenant_s == "":
+            tenant_s = None
         if tenant_s is None and len(self._distinct_tenants) > 1:
             raise RepoScopeError(
                 "authorization_error",

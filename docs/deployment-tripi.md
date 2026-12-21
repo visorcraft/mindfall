@@ -153,4 +153,26 @@ In `v0.2.0+`, `mindfall_runtime` provides opt-in pure-Rust flags (compiled with 
 ./target/release/mindfall_runtime \
   --db /path/to/mindfall.db \
   --verify-ledger
+
+# Optional runtime safety, attribution, graph, and tool-evidence flags (v0.3.0+)
+# On agent-orange, verify /home/thomas/tripi/build/tripi-server reports version >= 1.11.3
+# (live-verified at 1.12.0), effective_context_window=8192, has_fused_topk=true, and
+# supports_assistant_prefill=true via GET /health.
+./target/release/mindfall_runtime \
+  --db /path/to/mindfall.db \
+  --embedder-dir /path/to/p2_retriever/final \
+  --graph-expand \
+  --guarded-supersede \
+  --verify-answer \
+  --ordinal-aliases \
+  --record-utility \
+  --tripi-server 127.0.0.1:8000 \
+  --serve 127.0.0.1:8080
+
+# Archive a tool invocation JSON with secret redaction across body + metadata (P2.13)
+# Defaults missing/null trust_level to external_untrusted and inserts all chunks atomically.
+./target/release/mindfall_runtime \
+  --db /path/to/mindfall.db \
+  --embedder-dir /path/to/p2_retriever/final \
+  --archive-tool-json /path/to/tool_invocation.json
 ```

@@ -200,19 +200,33 @@ impl TurnLedger {
 
     fn acquire_shared_lock_if_exists(dir: &Path) -> Result<Option<File>> {
         let lp = dir.join(TURN_LEDGER_LOCK_FILENAME);
-        match File::open(&lp) {
-            Ok(f) => {
-                f.lock_shared().map_err(|e| {
-                    MindfallError::Runtime(format!("lock_shared {}: {e}", lp.display()))
-                })?;
-                Ok(Some(f))
+        for attempt in 0..2 {
+            match File::open(&lp) {
+                Ok(f) => {
+                    f.lock_shared().map_err(|e| {
+                        MindfallError::Runtime(format!("lock_shared {}: {e}", lp.display()))
+                    })?;
+                    return Ok(Some(f));
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    // Retry once if the first writer created the lock/ledger concurrently.
+                    if attempt == 0
+                        && (dir.join(TURN_LEDGER_FILENAME).exists()
+                            || dir.join(TURN_LEDGER_HEAD_FILENAME).exists())
+                    {
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                Err(e) => {
+                    return Err(MindfallError::Runtime(format!(
+                        "open {}: {e}",
+                        lp.display()
+                    )));
+                }
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(MindfallError::Runtime(format!(
-                "open {}: {e}",
-                lp.display()
-            ))),
         }
+        Ok(None)
     }
 
     /// Verify the full on-disk chain and optional HMAC head anchor fail-closed.

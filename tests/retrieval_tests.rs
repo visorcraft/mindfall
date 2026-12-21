@@ -173,6 +173,7 @@ fn graph_expansion_1hop_and_bounded_ppr_enforce_tenant_repo_validity_pre_travers
         as_of_ts: None,
         cutoff_ts: 2_000,
         allowed_kinds: Some(vec!["calls".into()]),
+        read_snapshot: None,
     };
 
     // 1-hop expansion MUST return ONLY node 2 (nodes 4, 5, 6, 7 strictly excluded).
@@ -336,6 +337,7 @@ fn graph_expansion_enforces_rls_principal_policy() {
         as_of_ts: None,
         cutoff_ts: 2_000,
         allowed_kinds: None,
+        read_snapshot: None,
     };
 
     // Even though edge 2 points 1 -> 3 with weight 10.0, node 3 is RLS-hidden from alice.

@@ -207,6 +207,7 @@ fn p21_p22_structural_sync_zero_reembed_rename_lineage_and_edges() {
             as_of_ts: None,
             cutoff_ts: 2_000,
             allowed_kinds: Some(vec!["imports".to_string()]),
+            read_snapshot: None,
         },
         10,
     )
@@ -224,6 +225,7 @@ fn p21_p22_structural_sync_zero_reembed_rename_lineage_and_edges() {
             as_of_ts: None,
             cutoff_ts: 2_000,
             allowed_kinds: Some(vec!["imports".to_string()]),
+            read_snapshot: None,
         },
         10,
     )
@@ -330,6 +332,7 @@ fn p21_p22_structural_sync_zero_reembed_rename_lineage_and_edges() {
             as_of_ts: Some(2_500),
             cutoff_ts: 3_000,
             allowed_kinds: Some(vec!["supersedes".to_string()]),
+            read_snapshot: None,
         },
         10,
     )

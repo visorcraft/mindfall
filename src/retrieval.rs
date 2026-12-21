@@ -146,6 +146,31 @@ pub struct GraphAuthFilter {
     pub cutoff_ts: i64,
     /// Optional whitelist of edge kinds to traverse.
     pub allowed_kinds: Option<Vec<String>>,
+    /// Optional MVCC snapshot pinning both node and edge scans to one view (P1.2/P2.2).
+    pub read_snapshot: Option<mongreldb_core::Snapshot>,
+}
+
+impl GraphAuthFilter {
+    pub fn new(
+        tenant_id: i64,
+        repo_id: Option<i64>,
+        cutoff_ts: i64,
+        as_of_ts: Option<i64>,
+    ) -> Self {
+        Self {
+            tenant_id,
+            repo_id,
+            as_of_ts,
+            cutoff_ts,
+            allowed_kinds: None,
+            read_snapshot: None,
+        }
+    }
+
+    pub fn with_read_snapshot(mut self, snapshot: Option<mongreldb_core::Snapshot>) -> Self {
+        self.read_snapshot = snapshot;
+        self
+    }
 }
 
 /// Parameters for bounded Personalized PageRank (PPR) traversal.
@@ -230,10 +255,12 @@ fn load_authorized_node_set(
         limit: None,
         offset: 0,
     };
-    let rows =
-        store
-            .db()
-            .query_for_current_principal(MEMORIES_TABLE, &query, Some(&[mem_col::ID]))?;
+    let rows = store.query_for_current_principal_at(
+        MEMORIES_TABLE,
+        &query,
+        Some(&[mem_col::ID]),
+        filter.read_snapshot,
+    )?;
     let mut allowed = HashSet::with_capacity(rows.len());
     for row in rows {
         if let Some(Value::Int64(id)) = row.columns.get(&mem_col::ID) {
@@ -282,9 +309,12 @@ fn load_authorized_adjacency(
         limit: None,
         offset: 0,
     };
-    let rows = store
-        .db()
-        .query_for_current_principal(MEMORY_EDGES_TABLE, &query, None)?;
+    let rows = store.query_for_current_principal_at(
+        MEMORY_EDGES_TABLE,
+        &query,
+        None,
+        filter.read_snapshot,
+    )?;
 
     let kind_filter: Option<HashSet<&str>> = filter
         .allowed_kinds

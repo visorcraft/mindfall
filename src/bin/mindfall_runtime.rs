@@ -49,6 +49,24 @@ fn print_usage() {
         "  --reranker-dir <DIR>  Optional Stage-2 Candle cross-encoder reranker dir (or MINDFALL_RERANKER_DIR)"
     );
     println!("  --parent-window       Expand retrieved #chunkK hits with adjacent sibling chunks");
+    println!(
+        "  --graph-expand        Expand non-exact queries with up to 4 authorized 1-hop memory_edges neighbors"
+    );
+    println!(
+        "  --guarded-supersede   Enforce conflict-checked commit_guarded_supersede on <mem_supersede>"
+    );
+    println!(
+        "  --verify-answer       Run deterministic post-generation citation/span verifier (P1.5)"
+    );
+    println!(
+        "  --ordinal-aliases     Assign monotonic turn-local ordinal citation aliases [1], [2], ... (P1.6)"
+    );
+    println!(
+        "  --record-utility      Record citation utility feedback via EMA without double-counting access (P1.10)"
+    );
+    println!(
+        "  --archive-tool-json <PATH>  Redact, chunk, and persist a ToolInvocationInput JSON as tool_output evidence (P2.13)"
+    );
     println!("  --consolidate         Run idle episodic consolidation on (tenant, repo) and print JSON report");
     println!(
         "  --allow-hash-embedder Explicitly opt into non-semantic HashEmbeddingProvider for offline tests"
@@ -140,6 +158,12 @@ struct CliArgs {
     embedder_dir: Option<PathBuf>,
     reranker_dir: Option<PathBuf>,
     parent_window: bool,
+    graph_expand: bool,
+    guarded_supersede: bool,
+    verify_answer: bool,
+    ordinal_aliases: bool,
+    record_utility: bool,
+    archive_tool_json: Option<PathBuf>,
     compact_tokens: Option<usize>,
     consolidate: bool,
     allow_hash_embedder: bool,
@@ -193,6 +217,12 @@ fn parse_args() -> Result<CliArgs, String> {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from),
         parent_window: false,
+        graph_expand: false,
+        guarded_supersede: false,
+        verify_answer: false,
+        ordinal_aliases: false,
+        record_utility: false,
+        archive_tool_json: None,
         compact_tokens: None,
         consolidate: false,
         allow_hash_embedder: false,
@@ -268,6 +298,27 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--parent-window" => {
                 cli.parent_window = true;
+            }
+            "--graph-expand" => {
+                cli.graph_expand = true;
+            }
+            "--guarded-supersede" => {
+                cli.guarded_supersede = true;
+            }
+            "--verify-answer" => {
+                cli.verify_answer = true;
+            }
+            "--ordinal-aliases" => {
+                cli.ordinal_aliases = true;
+            }
+            "--record-utility" => {
+                cli.record_utility = true;
+            }
+            "--archive-tool-json" => {
+                let v = args
+                    .next()
+                    .ok_or("--archive-tool-json requires a JSON file path")?;
+                cli.archive_tool_json = Some(PathBuf::from(v));
             }
             "--compact-tokens" => {
                 let v = args
@@ -957,7 +1008,7 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
                             } else {
                                 &out.final_answer
                             };
-                            let resp_json = serde_json::json!({
+                            let mut resp_json = serde_json::json!({
                                 "id": format!("chatcmpl-mindfall-{}", default_now_ns()),
                                 "object": "chat.completion",
                                 "model": "mindfall",
@@ -978,6 +1029,16 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
                                     "total_tokens": prompt_tokens + completion_tokens
                                 }
                             });
+                            if let Some(ref verification) = out.verification {
+                                resp_json["mindfall_verification"] =
+                                    serde_json::to_value(verification)
+                                        .unwrap_or(serde_json::Value::Null);
+                            }
+                            if !out.alias_map.is_empty() {
+                                resp_json["mindfall_alias_map"] =
+                                    serde_json::to_value(&out.alias_map)
+                                        .unwrap_or(serde_json::Value::Null);
+                            }
                             write_http_json(&mut stream, "200 OK", &resp_json.to_string());
                         }
                         Err(e) => {
@@ -999,6 +1060,119 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
     Ok(())
 }
 
+fn parse_tool_invocation_json(
+    raw: &str,
+    default_tenant_id: i64,
+    default_repo_id: i64,
+    default_now_ns: i64,
+) -> Result<mindfall::tool_archive::ToolInvocationInput, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid tool invocation JSON: {e}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "tool invocation JSON must be an object".to_string())?;
+    let tenant_id = match obj.get("tenant_id") {
+        Some(v) if !v.is_null() => {
+            let tid = v
+                .as_i64()
+                .ok_or_else(|| "tenant_id must be an integer".to_string())?;
+            if tid != default_tenant_id {
+                return Err(format!(
+                    "tenant_id mismatch: JSON has {tid}, CLI --tenant is {default_tenant_id}"
+                ));
+            }
+            tid
+        }
+        _ => default_tenant_id,
+    };
+    let repo_id = match obj.get("repo_id") {
+        Some(v) if !v.is_null() => {
+            let rid = v
+                .as_i64()
+                .ok_or_else(|| "repo_id must be an integer".to_string())?;
+            if rid != default_repo_id {
+                return Err(format!(
+                    "repo_id mismatch: JSON has {rid}, CLI --repo is {default_repo_id}"
+                ));
+            }
+            rid
+        }
+        _ => default_repo_id,
+    };
+    let req_str = |k: &str| -> Result<String, String> {
+        obj.get(k)
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+            .ok_or_else(|| format!("missing or non-string required field '{k}'"))
+    };
+    let opt_str = |k: &str, def: &str| -> Result<String, String> {
+        match obj.get(k) {
+            None | Some(serde_json::Value::Null) => Ok(def.to_string()),
+            Some(v) => v
+                .as_str()
+                .map(ToString::to_string)
+                .ok_or_else(|| format!("field '{k}' must be a string")),
+        }
+    };
+    let opt_i64 = |k: &str, def: i64| -> Result<i64, String> {
+        match obj.get(k) {
+            None | Some(serde_json::Value::Null) => Ok(def),
+            Some(v) => v
+                .as_i64()
+                .ok_or_else(|| format!("field '{k}' must be an integer")),
+        }
+    };
+    let opt_usize = |k: &str, def: usize| -> Result<usize, String> {
+        match obj.get(k) {
+            None | Some(serde_json::Value::Null) => Ok(def),
+            Some(v) => v
+                .as_u64()
+                .map(|n| n as usize)
+                .ok_or_else(|| format!("field '{k}' must be a non-negative integer")),
+        }
+    };
+    let trust_level = match obj.get("trust_level") {
+        None | Some(serde_json::Value::Null) => {
+            mindfall::tool_archive::ToolTrustLevel::ExternalUntrusted
+        }
+        Some(v) => {
+            serde_json::from_value(v.clone()).map_err(|e| format!("invalid trust_level: {e}"))?
+        }
+    };
+    let exit_code = match obj.get("exit_code") {
+        Some(v) => {
+            let n = v
+                .as_i64()
+                .ok_or_else(|| "exit_code must be an integer".to_string())?;
+            i32::try_from(n).map_err(|_| format!("exit_code out of i32 range: {n}"))?
+        }
+        None => 0,
+    };
+    let max_indexed_bytes = opt_usize("max_indexed_bytes", 65_536)?;
+    let chunk_max_bytes = opt_usize("chunk_max_bytes", 2_048)?;
+    if max_indexed_bytes == 0 || chunk_max_bytes == 0 {
+        return Err("max_indexed_bytes and chunk_max_bytes must be > 0".into());
+    }
+    let started_at_ns = opt_i64("started_at_ns", default_now_ns)?;
+    let finished_at_ns = opt_i64("finished_at_ns", started_at_ns)?;
+    Ok(mindfall::tool_archive::ToolInvocationInput {
+        tenant_id,
+        repo_id,
+        tool_name: req_str("tool_name")?,
+        args_json: opt_str("args_json", "{}")?,
+        invocation_id: req_str("invocation_id")?,
+        env_summary: opt_str("env_summary", "")?,
+        exit_code,
+        source_revision: opt_str("source_revision", "")?,
+        started_at_ns,
+        finished_at_ns,
+        trust_level,
+        raw_output: req_str("raw_output")?,
+        max_indexed_bytes,
+        chunk_max_bytes,
+    })
+}
+
 fn dispatch_backend<B: LlamaBackend + 'static>(
     cli: &CliArgs,
     mut rt: MindfallRuntime<B>,
@@ -1015,9 +1189,18 @@ fn dispatch_backend<B: LlamaBackend + 'static>(
     } else {
         println!("{}", out.final_answer);
     }
+    let verify_suffix = out
+        .verification
+        .as_ref()
+        .map(|v| match &v.outcome {
+            mindfall::verifier::VerificationOutcome::Verified => " verify=verified",
+            mindfall::verifier::VerificationOutcome::Repairable { .. } => " verify=repairable",
+            mindfall::verifier::VerificationOutcome::Unsupported { .. } => " verify=unsupported",
+        })
+        .unwrap_or("");
     if let Some((prompt_tokens, completion_tokens)) = rt.backend().last_usage() {
         eprintln!(
-            "[mindfall_runtime] events={} prompt_tokens={} completion_tokens={} stream_chars={} kv_ingested={} kv_pos={}",
+            "[mindfall_runtime] events={} prompt_tokens={} completion_tokens={} stream_chars={} kv_ingested={} kv_pos={}{verify_suffix}",
             out.events.len(),
             prompt_tokens,
             completion_tokens,
@@ -1027,7 +1210,7 @@ fn dispatch_backend<B: LlamaBackend + 'static>(
         );
     } else {
         eprintln!(
-            "[mindfall_runtime] events={} stream_chars={} kv_ingested={} kv_pos={}",
+            "[mindfall_runtime] events={} stream_chars={} kv_ingested={} kv_pos={}{verify_suffix}",
             out.events.len(),
             out.tokens_generated,
             out.kv_tokens_ingested,
@@ -1062,6 +1245,15 @@ fn main() {
         process::exit(2);
     }
 
+    if cli.archive_tool_json.is_some()
+        && (cli.serve.is_some() || cli.exec_span.is_some() || cli.batch_exec_jsonl)
+    {
+        eprintln!(
+            "error: --archive-tool-json cannot be combined with --serve, --exec-span, or --batch-exec-jsonl"
+        );
+        process::exit(2);
+    }
+
     if cli.structural && cli.sync_repo.is_none() && cli.ingest_repo.is_none() {
         eprintln!("error: --structural requires --sync-repo or --ingest-repo");
         process::exit(2);
@@ -1074,6 +1266,7 @@ fn main() {
     };
 
     let has_backend_action = cli.exec_span.is_some()
+        || cli.archive_tool_json.is_some()
         || cli.batch_exec_jsonl
         || cli.scripted.is_some()
         || cli.tripi_cli.is_some()
@@ -1433,6 +1626,39 @@ fn main() {
         }
     }
 
+    if let Some(ref tool_json_path) = cli.archive_tool_json {
+        let raw = match std::fs::read_to_string(tool_json_path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "archive-tool-json read error ({}): {e}",
+                    tool_json_path.display()
+                );
+                process::exit(1);
+            }
+        };
+        let input = match parse_tool_invocation_json(&raw, cli.tenant_id, cli.repo_id, cli.now_ns) {
+            Ok(inp) => inp,
+            Err(msg) => {
+                eprintln!("archive-tool-json error: {msg}");
+                process::exit(2);
+            }
+        };
+        match mindfall::tool_archive::archive_tool_output(&store, embedder.as_ref(), &input) {
+            Ok(receipt) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&receipt).unwrap_or_default()
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("archive-tool-json error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
     if let Some(ref span) = cli.exec_span {
         let anchor_key = match parse_ledger_hmac_key() {
             Ok(k) => k,
@@ -1453,6 +1679,8 @@ fn main() {
             default_repo_id: cli.repo_id,
             now_ns: cli.now_ns,
             expand_parent_window: cli.parent_window,
+            expand_graph_neighbors: cli.graph_expand,
+            guarded_supersede: cli.guarded_supersede,
             evidence_format,
             allow_mutations: true,
             allow_retire: cli.allow_retire,
@@ -1484,6 +1712,8 @@ fn main() {
         use_wall_clock: cli.use_wall_clock,
         speculative_prefetch: cli.reranker_dir.is_some(),
         expand_parent_window: cli.parent_window,
+        expand_graph_neighbors: cli.graph_expand,
+        guarded_supersede: cli.guarded_supersede,
         evidence_format,
         allow_mutations: if cli.serve.is_some() {
             cli.allow_writes
@@ -1492,6 +1722,9 @@ fn main() {
         },
         allow_retire: cli.allow_retire,
         max_retires_per_turn: 2,
+        enable_ordinal_aliases: cli.ordinal_aliases,
+        verify_post_generation: cli.verify_answer,
+        record_utility_feedback: cli.record_utility,
         ..Default::default()
     };
 
@@ -1653,7 +1886,7 @@ fn main() {
     }
 
     eprintln!(
-        "error: specify one of --ingest-repo, --sync-repo, --consolidate, --canary, --verify-ledger, --exec-span, --scripted, --tripi-cli, --tripi-server, or --model"
+        "error: specify one of --ingest-repo, --sync-repo, --consolidate, --canary, --verify-ledger, --archive-tool-json, --exec-span, --scripted, --tripi-cli, --tripi-server, or --model"
     );
     print_usage();
     process::exit(2);
