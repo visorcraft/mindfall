@@ -15,8 +15,10 @@ use mindfall::runtime::{
     HashEmbeddingProvider, LlamaBackend, MindfallRuntime, RuntimeConfig, ScriptedLlamaBackend,
     TriPiBackend, TriPiConfig, TriPiMode, TriPiServerEndpoint,
 };
+use mindfall::session::{ReuseDecision, SessionKey, SessionStore};
 use mindfall::store::MindfallStore;
 use mongreldb_core::EmbeddingProvider;
+use sha2::{Digest, Sha256};
 
 const DEFAULT_SYSTEM_PROMPT: &str = "You are Mindfall, a coding and reasoning assistant coupled directly to an in-process MongrelDB bi-temporal neural memory engine. Use native memory-control spans when needed:\n\
 - Query memory: <mem_query mode=\"hybrid|exact|as_of\" repo=\"...\" as_of=\"...\" prefix=\"...\">query</mem_query>\n\
@@ -62,6 +64,7 @@ fn print_usage() {
     println!(
         "  --exec-span <XML>     Execute a single Approach 1 control span and print <mem_result>"
     );
+    println!("  --batch-exec-jsonl    Run persistent JSONL replay worker over stdin/stdout (P3.1)");
     println!("  --scripted <TEXT>     Run mid-stream interception loop with ScriptedLlamaBackend");
     println!("  --prompt <TEXT>       Single-turn prompt text (default: \"Mindfall session\")");
     println!("  --repl                Run interactive multi-turn REPL over stdin/stdout");
@@ -124,6 +127,7 @@ struct CliArgs {
     ingest_repo: Option<PathBuf>,
     sync_repo: Option<PathBuf>,
     exec_span: Option<String>,
+    batch_exec_jsonl: bool,
     scripted: Option<String>,
     prompt: String,
     repl: bool,
@@ -168,6 +172,7 @@ fn parse_args() -> Result<CliArgs, String> {
         ingest_repo: None,
         sync_repo: None,
         exec_span: None,
+        batch_exec_jsonl: false,
         scripted: None,
         prompt: "Mindfall session".into(),
         repl: false,
@@ -269,6 +274,9 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--exec-span" => {
                 cli.exec_span = Some(args.next().ok_or("--exec-span requires XML")?);
+            }
+            "--batch-exec-jsonl" => {
+                cli.batch_exec_jsonl = true;
             }
             "--scripted" => {
                 cli.scripted = Some(args.next().ok_or("--scripted requires text")?);
@@ -583,6 +591,26 @@ fn build_proxy_chat_messages(msgs: &[serde_json::Value]) -> (Vec<(String, String
 }
 
 const MAX_CONCURRENT_PROXY_CONNS: usize = 32;
+const PROXY_MAX_SESSIONS: usize = 64;
+const PROXY_SESSION_TTL_NS: i64 = 30 * 60 * 1_000_000_000;
+
+struct ProxyState<B: LlamaBackend> {
+    rt: MindfallRuntime<B>,
+    sessions: SessionStore,
+    last_active_session: Option<SessionKey>,
+}
+
+fn principal_id_from_auth(auth_header: Option<&str>) -> String {
+    let Some(hdr) = auth_header else {
+        return "loopback".to_string();
+    };
+    let digest = Sha256::digest(hdr.as_bytes());
+    let mut out = String::with_capacity(16);
+    for b in &digest[..8] {
+        out.push_str(&format!("{b:02x}"));
+    }
+    format!("bearer-{out}")
+}
 
 struct ActiveConnGuard(Arc<AtomicUsize>);
 impl Drop for ActiveConnGuard {
@@ -612,7 +640,11 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
             "loopback-only"
         }
     );
-    let rt_shared = Arc::new(Mutex::new(rt));
+    let rt_shared = Arc::new(Mutex::new(ProxyState {
+        rt,
+        sessions: SessionStore::new(PROXY_MAX_SESSIONS, PROXY_SESSION_TTL_NS),
+        last_active_session: None,
+    }));
     let active_conns = Arc::new(AtomicUsize::new(0));
     let expected_key = Arc::new(api_key);
 
@@ -690,8 +722,10 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
                         .unwrap_or(&[]);
                     let (chat_msgs, flat_prompt) = build_proxy_chat_messages(msgs_slice);
 
+                    let principal_id = principal_id_from_auth(req.auth_hdr.as_deref());
+                    let now_ns = default_now_ns();
                     let turn_outcome = {
-                        let Ok(mut guard) = rt_clone.lock() else {
+                        let Ok(mut state) = rt_clone.lock() else {
                             write_http_json(
                                 &mut stream,
                                 "500 Internal Server Error",
@@ -699,20 +733,80 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
                             );
                             return;
                         };
-                        if let Err(e) = guard.reset_backend() {
+                        let session_key = conv_id.as_ref().map(|cid| SessionKey {
+                            principal: principal_id.clone(),
+                            conversation_id: cid.clone(),
+                        });
+                        let (is_warm, session_turn) = if let Some(ref sk) = session_key {
+                            let decision = state.sessions.prepare_turn(
+                                sk,
+                                &chat_msgs,
+                                "mindfall-proxy",
+                                1,
+                                now_ns,
+                            );
+                            match decision {
+                                ReuseDecision::WarmHit { turn_number, .. }
+                                    if state.last_active_session.as_ref() == Some(sk) =>
+                                {
+                                    (true, turn_number)
+                                }
+                                ReuseDecision::WarmHit { turn_number, .. } => (false, turn_number),
+                                ReuseDecision::ColdMiss { .. } => (false, 1),
+                            }
+                        } else {
+                            (false, 1)
+                        };
+                        let reset_res = if is_warm {
+                            Ok(())
+                        } else {
+                            state.rt.reset_backend()
+                        };
+                        let res = if let Err(e) = reset_res {
                             Err(e)
                         } else {
-                            guard
+                            state
+                                .rt
                                 .backend_mut()
                                 .set_chat_history(&chat_msgs, conv_id.as_deref());
-                            guard
+                            state
+                                .rt
                                 .run_turn(&flat_prompt)
-                                .map(|out| (out, guard.backend().last_usage()))
+                                .map(|out| (out, state.rt.backend().last_usage()))
+                        };
+                        if let Ok((ref out, _)) = res {
+                            if let Some(sk) = session_key {
+                                let ev_revs: Vec<(i64, i64)> = out
+                                    .events
+                                    .iter()
+                                    .filter_map(|e| match &e.outcome {
+                                        Some(mindfall::protocol::ProtocolOutcome::Query {
+                                            hits,
+                                            ..
+                                        }) => Some(hits.iter().map(|h| (h.id, h.valid_from_ts))),
+                                        _ => None,
+                                    })
+                                    .flatten()
+                                    .collect();
+                                state.sessions.record_turn_completion(
+                                    sk.clone(),
+                                    &chat_msgs,
+                                    ev_revs,
+                                    "mindfall-proxy".to_string(),
+                                    1,
+                                    out.kv_tokens_ingested,
+                                    now_ns,
+                                );
+                                state.last_active_session = Some(sk);
+                            } else {
+                                state.last_active_session = None;
+                            }
                         }
+                        res.map(|(out, usage)| (out, usage, is_warm, session_turn))
                     }; // Mutex guard dropped BEFORE serializing or writing socket response!
 
                     match turn_outcome {
-                        Ok((out, backend_usage)) => {
+                        Ok((out, backend_usage, is_warm, session_turn)) => {
                             let (prompt_tokens, completion_tokens) = backend_usage
                                 .unwrap_or((out.kv_tokens_ingested, out.tokens_generated));
                             let content = if show_trace {
@@ -725,6 +819,8 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
                                 "object": "chat.completion",
                                 "model": "mindfall",
                                 "mindfall_memory_ops": out.events.len(),
+                                "mindfall_session_warm": is_warm,
+                                "mindfall_session_turn": session_turn,
                                 "choices": [{
                                     "index": 0,
                                     "message": {
@@ -862,6 +958,7 @@ fn main() {
                     serde_json::to_string_pretty(&report).unwrap_or_default()
                 );
                 if cli.exec_span.is_none()
+                    && !cli.batch_exec_jsonl
                     && cli.scripted.is_none()
                     && cli.tripi_cli.is_none()
                     && cli.tripi_server.is_none()
@@ -894,6 +991,7 @@ fn main() {
                     serde_json::to_string_pretty(&report).unwrap_or_default()
                 );
                 if cli.exec_span.is_none()
+                    && !cli.batch_exec_jsonl
                     && cli.scripted.is_none()
                     && cli.tripi_cli.is_none()
                     && cli.tripi_server.is_none()
@@ -919,6 +1017,7 @@ fn main() {
                     serde_json::to_string_pretty(&report).unwrap_or_default()
                 );
                 if cli.exec_span.is_none()
+                    && !cli.batch_exec_jsonl
                     && cli.scripted.is_none()
                     && cli.tripi_cli.is_none()
                     && cli.tripi_server.is_none()
@@ -952,6 +1051,29 @@ fn main() {
         Some(max_tokens) => mindfall::protocol::EvidenceFormat::MatchCentered { max_tokens },
         None => mindfall::protocol::EvidenceFormat::Full,
     };
+
+    if cli.batch_exec_jsonl {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        match mindfall::batch_replay::run_batch_exec_jsonl(
+            stdin.lock(),
+            stdout.lock(),
+            &store,
+            Some(embedder),
+            reranker.clone(),
+            cli.tenant_id,
+            cli.repo_id,
+            cli.now_ns,
+            evidence_format,
+            cli.parent_window,
+        ) {
+            Ok(_) => return,
+            Err(e) => {
+                eprintln!("batch-exec-jsonl error: {e}");
+                process::exit(1);
+            }
+        }
+    }
 
     if let Some(ref span) = cli.exec_span {
         let ctx = ProtocolContext {

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Instant;
@@ -13,14 +13,263 @@ use crate::store::{MemoryInput, MemoryRecord, MindfallSearch, MindfallStore};
 use crate::tokenizer::encode_boosted_sparse_terms;
 
 const MAX_QUERY_LIMIT: usize = 50;
-const CONTROL_TAG_PREFIXES: [&str; 6] = [
+const MAX_COUNT_GROUPS: usize = 64;
+const CONTROL_TAG_PREFIXES: [&str; 7] = [
     "<mem_result",
     "<mem_query",
+    "<mem_count",
     "<mem_write",
     "<mem_supersede",
     "<mem_retire",
     "<mem_noop",
 ];
+
+/// Kind of strict exact-match atom extracted from a `mode="exact"` query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExactQueryKind {
+    QuotedLiteral,
+    QualifiedIdent,
+    Path,
+    Identifier,
+    HexHash,
+    RawPhrase,
+}
+
+/// Extracted case-sensitive exact-match atom used by both Rust runtime and Python evaluator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExactAtom {
+    pub kind: ExactQueryKind,
+    pub text: String,
+}
+
+fn is_ascii_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_quote_left_boundary(bytes: &[u8], idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    let b = bytes[idx - 1];
+    b.is_ascii_whitespace() || matches!(b, b'(' | b'[' | b':' | b',' | b'=')
+}
+
+fn is_quote_right_boundary(bytes: &[u8], idx: usize) -> bool {
+    if idx >= bytes.len() {
+        return true;
+    }
+    let b = bytes[idx];
+    b.is_ascii_whitespace() || matches!(b, b')' | b']' | b',' | b';' | b'.' | b':' | b'!' | b'?')
+}
+
+fn is_camel_or_pascal_ident(tok: &str) -> bool {
+    if tok.len() < 2 {
+        return false;
+    }
+    let bytes = tok.as_bytes();
+    if !bytes[0].is_ascii_alphabetic() || !bytes.iter().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let has_lower_to_upper = bytes
+        .windows(2)
+        .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase());
+    let has_upper_run_to_lower = bytes.windows(3).any(|w| {
+        w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase() && w[2].is_ascii_lowercase()
+    });
+    has_lower_to_upper || has_upper_run_to_lower
+}
+
+fn is_hex_hash_token(tok: &str) -> bool {
+    let n = tok.len();
+    if !(7..=40).contains(&n) {
+        return false;
+    }
+    if !tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    n >= 16 || tok.bytes().any(|b| b.is_ascii_digit())
+}
+
+fn is_snake_or_underscore_ident(tok: &str) -> bool {
+    if !tok.contains('_') {
+        return false;
+    }
+    let parts: Vec<&str> = tok.split('_').collect();
+    parts.iter().filter(|p| !p.is_empty()).count() >= 2 && tok.bytes().all(is_ascii_word_byte)
+}
+
+fn is_dotted_ident_or_file(tok: &str) -> bool {
+    if !tok.contains('.') {
+        return false;
+    }
+    let parts: Vec<&str> = tok.split('.').collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    if !parts
+        .iter()
+        .all(|p| !p.is_empty() && p.bytes().all(is_ascii_word_byte))
+    {
+        return false;
+    }
+    parts.len() >= 3 || parts.last().map(|p| p.len()).unwrap_or(0) >= 2
+}
+
+fn classify_unquoted_token(raw: &str) -> Option<ExactQueryKind> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.contains("::") {
+        let parts: Vec<&str> = raw.split("::").collect();
+        if parts.len() >= 2 && parts.iter().all(|p| !p.is_empty()) {
+            return Some(ExactQueryKind::QualifiedIdent);
+        }
+    }
+    if raw.contains('/') && !raw.contains("://") {
+        let trimmed = raw.trim_start_matches("./");
+        let path_shape = trimmed.contains('/')
+            || (raw.starts_with("./") && !trimmed.is_empty())
+            || (raw.starts_with('/') && !trimmed.is_empty() && raw.len() >= 2);
+        if path_shape
+            && (raw.split('/').filter(|p| !p.is_empty()).count() >= 2 || raw.starts_with("./"))
+        {
+            return Some(ExactQueryKind::Path);
+        }
+    }
+    if is_snake_or_underscore_ident(raw) {
+        return Some(ExactQueryKind::Identifier);
+    }
+    if is_dotted_ident_or_file(raw) {
+        return Some(ExactQueryKind::Path);
+    }
+    if is_hex_hash_token(raw) {
+        return Some(ExactQueryKind::HexHash);
+    }
+    if is_camel_or_pascal_ident(raw) {
+        return Some(ExactQueryKind::Identifier);
+    }
+    None
+}
+
+/// Extract deterministic, case-sensitive exact-match atoms from `query` and explicit `symbols`.
+///
+/// Mirrors `extract_exact_atoms` in `train/eval_approach1.py` 1:1.
+pub fn extract_exact_atoms(query: &str, symbols: &[String]) -> Vec<ExactAtom> {
+    let mut atoms: Vec<ExactAtom> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_atom = |kind: ExactQueryKind, text: String| {
+        if !text.is_empty() && seen.insert(text.clone()) {
+            atoms.push(ExactAtom { kind, text });
+        }
+    };
+
+    let bytes = query.as_bytes();
+    let mut masked = query.as_bytes().to_vec();
+    let mut i = 0;
+    while i < bytes.len() {
+        let qch = bytes[i];
+        let is_delim =
+            qch == b'"' || qch == b'`' || (qch == b'\'' && is_quote_left_boundary(bytes, i));
+        if is_delim {
+            let mut j = i + 1;
+            let mut found_end = None;
+            while j < bytes.len() {
+                if bytes[j] == b'\n' && qch == b'\'' {
+                    break;
+                }
+                if bytes[j] == qch && (qch != b'\'' || is_quote_right_boundary(bytes, j + 1)) {
+                    found_end = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = found_end {
+                if end > i + 1 {
+                    let inner = &query[i + 1..end];
+                    push_atom(ExactQueryKind::QuotedLiteral, inner.to_string());
+                    for slot in &mut masked[i..=end] {
+                        *slot = b' ';
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let unquoted = String::from_utf8_lossy(&masked);
+    for ws_tok in unquoted.split_whitespace() {
+        let trimmed = ws_tok
+            .trim_start_matches(['(', '[', '{', '<'])
+            .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '>']);
+        if let Some(kind) = classify_unquoted_token(trimmed) {
+            push_atom(kind, trimmed.to_string());
+        }
+    }
+
+    for sym in symbols {
+        let s = sym.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let kind = classify_unquoted_token(s).unwrap_or(ExactQueryKind::Identifier);
+        push_atom(kind, s.to_string());
+    }
+
+    if atoms.is_empty() {
+        let raw = query.trim();
+        if !raw.is_empty() {
+            atoms.push(ExactAtom {
+                kind: ExactQueryKind::RawPhrase,
+                text: raw.to_string(),
+            });
+        }
+    }
+
+    atoms
+}
+
+/// Count exact, case-sensitive occurrences of `atom` in `haystack`.
+///
+/// Identifiers, qualified identifiers, paths, and hex hashes require ASCII word boundaries
+/// (`[A-Za-z0-9_]`) around the match. Quoted literals and raw phrases match exact bytes.
+pub fn count_exact_atom_matches(atom: &ExactAtom, haystack: &str) -> usize {
+    if atom.text.is_empty() {
+        return 0;
+    }
+    let needle = atom.text.as_bytes();
+    let hay = haystack.as_bytes();
+    if needle.len() > hay.len() {
+        return 0;
+    }
+    let check_boundary = !matches!(
+        atom.kind,
+        ExactQueryKind::QuotedLiteral | ExactQueryKind::RawPhrase
+    );
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    while pos + needle.len() <= hay.len() {
+        if &hay[pos..pos + needle.len()] == needle {
+            let left_ok = !check_boundary || pos == 0 || !is_ascii_word_byte(hay[pos - 1]);
+            let right_idx = pos + needle.len();
+            let right_ok =
+                !check_boundary || right_idx == hay.len() || !is_ascii_word_byte(hay[right_idx]);
+            if left_ok && right_ok {
+                count += 1;
+                pos += needle.len();
+                continue;
+            }
+        }
+        pos += 1;
+    }
+    count
+}
+
+/// Returns `true` iff `atom` matches `haystack` at least once under strict exact semantics.
+pub fn exact_atom_matches_bytes(atom: &ExactAtom, haystack: &str) -> bool {
+    count_exact_atom_matches(atom, haystack) > 0
+}
 
 /// Query execution mode for `<mem_query mode="...">`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,10 +338,86 @@ pub struct MemRetireOp {
     pub reason: String,
 }
 
+/// Aggregation unit for `<mem_count unit="...">` (P1.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountUnit {
+    Memories,
+    Revisions,
+    Chunks,
+    Files,
+    Entities,
+}
+
+impl CountUnit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Memories => "memories",
+            Self::Revisions => "revisions",
+            Self::Chunks => "chunks",
+            Self::Files => "files",
+            Self::Entities => "entities",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "memories" => Ok(Self::Memories),
+            "revisions" => Ok(Self::Revisions),
+            "chunks" => Ok(Self::Chunks),
+            "files" => Ok(Self::Files),
+            "entities" => Ok(Self::Entities),
+            other => Err(MindfallError::Protocol(format!(
+                "invalid mem_count unit '{other}': expected memories, revisions, chunks, files, or entities"
+            ))),
+        }
+    }
+}
+
+/// Optional grouping axis for `<mem_count group_by="...">` (P1.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountGroupBy {
+    Repo,
+    Kind,
+    File,
+}
+
+impl CountGroupBy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Repo => "repo",
+            Self::Kind => "kind",
+            Self::File => "file",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "repo" => Ok(Self::Repo),
+            "kind" => Ok(Self::Kind),
+            "file" => Ok(Self::File),
+            other => Err(MindfallError::Protocol(format!(
+                "invalid mem_count group_by '{other}': expected repo, kind, or file"
+            ))),
+        }
+    }
+}
+
+/// Parsed `<mem_count .../>` typed aggregation operation (P1.9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemCountOp {
+    pub unit: CountUnit,
+    pub repo: Option<String>,
+    pub kind: Option<String>,
+    pub prefix: Option<String>,
+    pub as_of: Option<i64>,
+    pub group_by: Option<CountGroupBy>,
+}
+
 /// Approach 1 native memory-control operations emitted by the LLM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryControlOp {
     Query(MemQueryOp),
+    Count(MemCountOp),
     Write(MemWriteOp),
     Supersede(MemSupersedeOp),
     Retire(MemRetireOp),
@@ -180,6 +505,14 @@ pub enum ProtocolOutcome {
         retired_id: i64,
         reason: String,
     },
+    Count {
+        unit: CountUnit,
+        total: usize,
+        groups: BTreeMap<String, usize>,
+        groups_truncated: bool,
+        exact: bool,
+        as_of_ts: Option<i64>,
+    },
     Noop,
 }
 
@@ -187,6 +520,12 @@ impl ProtocolOutcome {
     /// Format a deterministic, citation-tagged `<mem_result>` block suitable
     /// for direct injection into the active LLM KV cache.
     pub fn to_xml(&self) -> String {
+        self.to_xml_with_aliases(&HashMap::new())
+    }
+
+    /// Format a deterministic `<mem_result>` block optionally prefixing hits
+    /// with monotonic turn-local ordinal aliases `[N]` (P1.6).
+    pub fn to_xml_with_aliases(&self, id_to_alias: &HashMap<i64, u32>) -> String {
         let mut out = String::new();
         match self {
             Self::Query {
@@ -210,6 +549,9 @@ impl ProtocolOutcome {
                     );
                 }
                 for hit in hits {
+                    if let Some(&alias) = id_to_alias.get(&hit.id) {
+                        let _ = write!(out, "[{alias}] ");
+                    }
                     let _ = writeln!(
                         out,
                         "[mem:{} kind=\"{}\" symbol=\"{}\" repo=\"{}\" valid_from=\"{}\" score=\"{:.4}\"]",
@@ -273,6 +615,35 @@ impl ProtocolOutcome {
                     xml_escape_attr(reason)
                 );
             }
+            Self::Count {
+                unit,
+                total,
+                groups,
+                groups_truncated,
+                exact,
+                as_of_ts,
+            } => {
+                let _ = write!(
+                    out,
+                    "<mem_result op=\"count\" unit=\"{}\" total=\"{total}\" exact=\"{exact}\"",
+                    unit.as_str()
+                );
+                if let Some(ts) = as_of_ts {
+                    let _ = write!(out, " as_of=\"{ts}\"");
+                }
+                if *groups_truncated {
+                    out.push_str(" groups_truncated=\"true\"");
+                }
+                if groups.is_empty() {
+                    out.push_str("/>");
+                } else {
+                    out.push_str(">\n");
+                    for (k, v) in groups {
+                        let _ = writeln!(out, "{}={v}", xml_escape_attr(k));
+                    }
+                    out.push_str("</mem_result>");
+                }
+            }
             Self::Noop => {
                 out.push_str("<mem_result op=\"noop\" status=\"ok\"/>");
             }
@@ -285,8 +656,9 @@ impl ProtocolOutcome {
 /// inside untrusted retrieved memory bodies while leaving ordinary syntax
 /// (`Vec<T>`, `a < b`, `arr[0]`, UTF-8) untouched.
 pub fn sanitize_evidence_body(text: &str) -> String {
-    const RESERVED_TAGS: [&str; 6] = [
+    const RESERVED_TAGS: [&str; 7] = [
         "mem_query",
+        "mem_count",
         "mem_write",
         "mem_supersede",
         "mem_retire",
@@ -392,6 +764,30 @@ pub fn parse_control_span(raw: &str) -> Result<MemoryControlOp> {
         return Ok(MemoryControlOp::Noop);
     }
 
+    if tag_name == "mem_count" {
+        if self_closing {
+            if tag_end + 1 != trimmed.len() {
+                return Err(MindfallError::Protocol(
+                    "unexpected trailing content after <mem_count/>".into(),
+                ));
+            }
+            return parse_mem_count(attrs, String::new());
+        }
+        let closing_tag = "</mem_count>";
+        if !trimmed.ends_with(closing_tag) {
+            return Err(MindfallError::Protocol(
+                "<mem_count> missing closing tag </mem_count>".into(),
+            ));
+        }
+        let body_start = tag_end + 1;
+        let body_end = trimmed.len() - closing_tag.len();
+        if body_end < body_start {
+            return Err(MindfallError::Protocol("malformed <mem_count> span".into()));
+        }
+        let body = xml_unescape(trimmed[body_start..body_end].trim())?;
+        return parse_mem_count(attrs, body);
+    }
+
     if tag_name == "mem_retire" {
         if self_closing {
             if tag_end + 1 != trimmed.len() {
@@ -470,6 +866,17 @@ pub fn extract_next_control_span(stream: &str) -> Result<Option<SpanMatch>> {
         return Ok(Some(SpanMatch { start, end, op }));
     }
 
+    if tag_name == "mem_count" {
+        let Some(rel_end) = find_tag_end_opt(tail) else {
+            return Ok(None);
+        };
+        if tail[..rel_end].ends_with('/') {
+            let end = start + rel_end + 1;
+            let op = parse_control_span(&stream[start..end])?;
+            return Ok(Some(SpanMatch { start, end, op }));
+        }
+    }
+
     if tag_name == "mem_retire" {
         let Some(rel_end) = find_tag_end_opt(tail) else {
             return Ok(None);
@@ -522,6 +929,7 @@ fn scan_next_control_tag(stream: &str) -> ControlScan {
     let tags = [
         ("<mem_result", "mem_result"),
         ("<mem_query", "mem_query"),
+        ("<mem_count", "mem_count"),
         ("<mem_write", "mem_write"),
         ("<mem_supersede", "mem_supersede"),
         ("<mem_retire", "mem_retire"),
@@ -821,6 +1229,71 @@ fn parse_mem_retire(attrs: BTreeMap<String, String>, body: String) -> Result<Mem
     Ok(MemoryControlOp::Retire(MemRetireOp { target_id, reason }))
 }
 
+fn parse_mem_count(attrs: BTreeMap<String, String>, _body: String) -> Result<MemoryControlOp> {
+    let mut unit = CountUnit::Memories;
+    let mut repo = None;
+    let mut kind = None;
+    let mut prefix = None;
+    let mut as_of = None;
+    let mut group_by = None;
+
+    for (k, v) in attrs {
+        match k.as_str() {
+            "unit" => unit = CountUnit::parse(&v)?,
+            "repo" => repo = Some(v),
+            "kind" => {
+                if v.is_empty()
+                    || !v
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    return Err(MindfallError::Protocol(format!(
+                        "invalid mem_count kind '{v}'"
+                    )));
+                }
+                kind = Some(v);
+            }
+            "prefix" => prefix = Some(v),
+            "as_of" => {
+                let raw = v.trim();
+                let is_int = raw
+                    .strip_prefix('-')
+                    .unwrap_or(raw)
+                    .bytes()
+                    .all(|b| b.is_ascii_digit());
+                if !is_int
+                    && (raw.eq_ignore_ascii_case("now")
+                        || raw.starts_with('+')
+                        || raw.starts_with('-'))
+                {
+                    return Err(MindfallError::Protocol(format!(
+                        "mem_count as_of requires explicit integer or ISO timestamp, got '{v}'"
+                    )));
+                }
+                let ts = crate::temporal::parse_temporal_expr(&v, 0).map_err(|_| {
+                    MindfallError::Protocol(format!("invalid mem_count as_of timestamp '{v}'"))
+                })?;
+                as_of = Some(ts);
+            }
+            "group_by" => group_by = Some(CountGroupBy::parse(&v)?),
+            other => {
+                return Err(MindfallError::Protocol(format!(
+                    "unknown attribute '{other}' on <mem_count>"
+                )));
+            }
+        }
+    }
+
+    Ok(MemoryControlOp::Count(MemCountOp {
+        unit,
+        repo,
+        kind,
+        prefix,
+        as_of,
+        group_by,
+    }))
+}
+
 fn find_tag_end(s: &str) -> Result<usize> {
     find_tag_end_opt(s)
         .ok_or_else(|| MindfallError::Protocol("unclosed opening tag (missing '>')".into()))
@@ -977,6 +1450,8 @@ pub struct ProtocolContext {
     pub allow_mutations: bool,
     /// When `false` (default), `<mem_retire>` fails closed with `Authorization` even if `allow_mutations` is `true`.
     pub allow_retire: bool,
+    /// Optional MVCC snapshot pinning all reads within a turn to one consistent view (P1.2).
+    pub read_snapshot: Option<mongreldb_core::Snapshot>,
 }
 
 impl Default for ProtocolContext {
@@ -996,6 +1471,7 @@ impl Default for ProtocolContext {
             remaining_memory_ops: 0,
             allow_mutations: true,
             allow_retire: false,
+            read_snapshot: None,
         }
     }
 }
@@ -1074,6 +1550,7 @@ impl<'a> ProtocolExecutor<'a> {
     pub fn execute(&self, op: &MemoryControlOp) -> Result<ProtocolOutcome> {
         match op {
             MemoryControlOp::Query(q) => self.exec_query(q),
+            MemoryControlOp::Count(c) => self.exec_count(c),
             MemoryControlOp::Write(_) | MemoryControlOp::Supersede(_)
                 if !self.ctx.allow_mutations =>
             {
@@ -1116,6 +1593,175 @@ impl<'a> ProtocolExecutor<'a> {
 
     fn exec_query(&self, q: &MemQueryOp) -> Result<ProtocolOutcome> {
         self.execute_query_with_prefetched_row_ids(q, &[])
+    }
+
+    fn base_file_path(symbol_path: &str) -> &str {
+        let without_chunk = symbol_path
+            .rsplit_once("#chunk")
+            .map(|(p, _)| p)
+            .unwrap_or(symbol_path);
+        without_chunk
+            .split_once("::")
+            .map(|(p, _)| p)
+            .unwrap_or(without_chunk)
+    }
+
+    /// Execute typed `<mem_count>` strictly enforcing tenant, repo, valid-time,
+    /// kind, and prefix filters BEFORE accumulation (P1.9).
+    fn exec_count(&self, c: &MemCountOp) -> Result<ProtocolOutcome> {
+        use mongreldb_core::query::{Condition, Query};
+        let repo_id = if c.repo.is_none()
+            && c.group_by == Some(CountGroupBy::Repo)
+            && self.ctx.allowed_repos.is_some()
+        {
+            None
+        } else {
+            self.ctx.resolve_repo(c.repo.as_deref())?
+        };
+        let mut conditions = vec![Condition::BitmapEq {
+            column_id: crate::schema::mem_col::TENANT_ID,
+            value: self.ctx.tenant_id.to_be_bytes().to_vec(),
+        }];
+        if let Some(rid) = repo_id {
+            conditions.push(Condition::BitmapEq {
+                column_id: crate::schema::mem_col::REPO_ID,
+                value: rid.to_be_bytes().to_vec(),
+            });
+        }
+        match c.as_of {
+            Some(ts) => {
+                conditions.push(Condition::Range {
+                    column_id: crate::schema::mem_col::VALID_FROM_TS,
+                    lo: i64::MIN,
+                    hi: ts,
+                });
+                conditions.push(Condition::Range {
+                    column_id: crate::schema::mem_col::VALID_TO_TS,
+                    lo: ts,
+                    hi: i64::MAX,
+                });
+            }
+            None if c.unit != CountUnit::Revisions => {
+                conditions.push(Condition::BitmapEq {
+                    column_id: crate::schema::mem_col::STATE,
+                    value: b"active".to_vec(),
+                });
+            }
+            None => {}
+        }
+        if let Some(ref k) = c.kind {
+            conditions.push(Condition::BitmapEq {
+                column_id: crate::schema::mem_col::MEMORY_KIND,
+                value: k.as_bytes().to_vec(),
+            });
+        }
+        if let Some(ref pfx) = c.prefix {
+            conditions.push(Condition::BytesPrefix {
+                column_id: crate::schema::mem_col::SYMBOL_PATH,
+                prefix: pfx.as_bytes().to_vec(),
+            });
+        }
+
+        let rows = self.store.query_for_current_principal_at(
+            crate::schema::MEMORIES_TABLE,
+            &Query {
+                conditions,
+                limit: None,
+                offset: 0,
+            },
+            None,
+            self.ctx.read_snapshot,
+        )?;
+
+        let mut eligible: Vec<MemoryRecord> = Vec::new();
+        for row in &rows {
+            let Some(rec) = MemoryRecord::from_row(row) else {
+                continue;
+            };
+            if rec.tenant_id != self.ctx.tenant_id {
+                continue;
+            }
+            if !self.ctx.is_repo_authorized(rec.repo_id) {
+                continue;
+            }
+            if let Some(rid) = repo_id {
+                if rec.repo_id != rid {
+                    continue;
+                }
+            }
+            if let Some(ts) = c.as_of {
+                if rec.valid_from_ts > ts || rec.valid_to_ts < ts {
+                    continue;
+                }
+            } else if c.unit != CountUnit::Revisions && rec.state != "active" {
+                continue;
+            }
+            if let Some(ref k) = c.kind {
+                if rec.memory_kind != *k {
+                    continue;
+                }
+            }
+            if let Some(ref pfx) = c.prefix {
+                if !rec.symbol_path.starts_with(pfx.as_str()) {
+                    continue;
+                }
+            }
+            eligible.push(rec);
+        }
+
+        let count_slice = |recs: &[&MemoryRecord]| -> usize {
+            match c.unit {
+                CountUnit::Memories => recs
+                    .iter()
+                    .map(|r| r.origin_lineage_id)
+                    .collect::<HashSet<_>>()
+                    .len(),
+                CountUnit::Revisions | CountUnit::Chunks => recs.len(),
+                CountUnit::Files => recs
+                    .iter()
+                    .map(|r| Self::base_file_path(&r.symbol_path))
+                    .filter(|p| !p.is_empty())
+                    .collect::<HashSet<_>>()
+                    .len(),
+                CountUnit::Entities => recs
+                    .iter()
+                    .map(|r| r.symbol_path.as_str())
+                    .filter(|s| !s.is_empty())
+                    .collect::<HashSet<_>>()
+                    .len(),
+            }
+        };
+
+        let all_refs: Vec<&MemoryRecord> = eligible.iter().collect();
+        let total = count_slice(&all_refs);
+        let mut groups = BTreeMap::new();
+        let mut groups_truncated = false;
+        if let Some(gb) = c.group_by {
+            let mut buckets: BTreeMap<String, Vec<&MemoryRecord>> = BTreeMap::new();
+            for rec in &eligible {
+                let key = match gb {
+                    CountGroupBy::Repo => rec.repo_id.to_string(),
+                    CountGroupBy::Kind => rec.memory_kind.clone(),
+                    CountGroupBy::File => Self::base_file_path(&rec.symbol_path).to_string(),
+                };
+                buckets.entry(key).or_default().push(rec);
+            }
+            if buckets.len() > MAX_COUNT_GROUPS {
+                groups_truncated = true;
+            }
+            for (k, v) in buckets.into_iter().take(MAX_COUNT_GROUPS) {
+                groups.insert(k, count_slice(&v));
+            }
+        }
+
+        Ok(ProtocolOutcome::Count {
+            unit: c.unit,
+            total,
+            groups,
+            groups_truncated,
+            exact: true,
+            as_of_ts: c.as_of,
+        })
     }
 
     /// Execute `<mem_query>` with optional speculatively prefetched logical memory IDs.
@@ -1177,44 +1823,11 @@ impl<'a> ProtocolExecutor<'a> {
         };
         let sparse_query = Self::sparse_terms_for(&sparse_text);
 
-        let t_embed = Instant::now();
-        let (dense_query, content_contains, as_of_ts, rerank_exact) = match q.mode {
-            QueryMode::Hybrid => {
-                let dense = self.embed_text(&q.query)?;
-                let rerank = dense.is_some();
-                (dense, None, None, rerank)
-            }
-            QueryMode::Exact => (None, Some(q.query.clone()), None, false),
-            QueryMode::AsOf => {
-                let dense = self.embed_text(&q.query)?;
-                let rerank = dense.is_some();
-                (dense, None, q.as_of, rerank)
-            }
+        let as_of_ts = if q.mode == QueryMode::AsOf {
+            q.as_of
+        } else {
+            None
         };
-        trace.embed_ms = t_embed.elapsed().as_secs_f64() * 1000.0;
-
-        let search_req = MindfallSearch {
-            tenant_id: self.ctx.tenant_id,
-            repo_id,
-            as_of_ts,
-            symbol_prefix: q.prefix.clone(),
-            use_fm_for_symbol_prefix: false,
-            content_contains,
-            dense_query,
-            sparse_query: Some(sparse_query),
-            minhash_members: None,
-            rerank_exact_vector: rerank_exact,
-            rerank_metric: VectorMetric::Cosine,
-            rerank_weight: 1.0,
-            fusion_constant: 60,
-            limit: stage1_limit,
-            candidate_k: self.ctx.candidate_k.max(stage1_limit),
-        };
-
-        let t_search = Instant::now();
-        let primary_hits = self.store.search_with_records(&search_req)?;
-        trace.search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
-        trace.stage1_candidates = primary_hits.len();
 
         let is_eligible = |rec: &MemoryRecord| -> bool {
             if rec.tenant_id != self.ctx.tenant_id {
@@ -1239,6 +1852,156 @@ impl<'a> ProtocolExecutor<'a> {
             }
             true
         };
+
+        // Strict `mode="exact"` path (P0.4): bypass dense/sparse fusion, Stage 2 reranking,
+        // and speculative prefetches; discover via FmContains on the longest exact atom,
+        // verify ALL extracted atoms strictly against original bytes with word boundaries,
+        // and rank deterministically by `(symbol_atom_hits, total_exact_occurrences, asc id)`.
+        if q.mode == QueryMode::Exact {
+            let atoms = extract_exact_atoms(&q.query, &q.symbols);
+            let mut cited: Vec<CitedHit> = Vec::new();
+            if !atoms.is_empty() {
+                let primary = atoms
+                    .iter()
+                    .max_by_key(|a| a.text.len())
+                    .map(|a| a.text.as_str())
+                    .unwrap_or("");
+                let t_search = Instant::now();
+                let candidates = self.store.find_exact_fm_candidates_at(
+                    self.ctx.tenant_id,
+                    repo_id,
+                    None,
+                    q.prefix.as_deref(),
+                    primary,
+                    self.ctx.read_snapshot,
+                )?;
+                trace.search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
+                trace.stage1_candidates = candidates.len();
+                let mut ranked: Vec<(usize, usize, i64, MemoryRecord)> = Vec::new();
+                for rec in candidates {
+                    if !is_eligible(&rec) {
+                        continue;
+                    }
+                    let hay = format!("{}\n{}", rec.symbol_path, rec.content);
+                    if !atoms.iter().all(|a| exact_atom_matches_bytes(a, &hay)) {
+                        continue;
+                    }
+                    let sym_hits = atoms
+                        .iter()
+                        .filter(|a| exact_atom_matches_bytes(a, &rec.symbol_path))
+                        .count();
+                    let total_occ: usize = atoms
+                        .iter()
+                        .map(|a| count_exact_atom_matches(a, &hay))
+                        .sum();
+                    ranked.push((sym_hits, total_occ, rec.id, rec));
+                }
+                ranked.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| b.1.cmp(&a.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                });
+                ranked.truncate(limit);
+                cited = ranked
+                    .into_iter()
+                    .map(|(sym_hits, total_occ, _, rec)| {
+                        let score = (sym_hits as f64) * 10.0 + (total_occ as f64);
+                        cited_from_record(&rec, score)
+                    })
+                    .collect();
+            }
+            trace.stage2_used = false;
+            trace.prefetch_merged = 0;
+
+            let low_confidence = self.ctx.remaining_memory_ops >= 1 && cited.is_empty();
+            if self.ctx.expand_parent_window {
+                let t_pw = Instant::now();
+                let mut emitted_ids: HashSet<i64> = cited.iter().map(|h| h.id).collect();
+                for hit in &mut cited {
+                    let neighbors =
+                        self.expand_chunk_window(hit, None, q.prefix.as_deref(), &mut emitted_ids);
+                    hit.neighbors = neighbors;
+                }
+                trace.parent_window_ms = t_pw.elapsed().as_secs_f64() * 1000.0;
+            }
+            if let EvidenceFormat::MatchCentered { max_tokens } = self.ctx.evidence_format {
+                let t_fmt = Instant::now();
+                for hit in &mut cited {
+                    hit.content = format_match_centered_excerpt(
+                        &hit.content,
+                        &q.query,
+                        &q.symbols,
+                        max_tokens,
+                    );
+                    for nb in &mut hit.neighbors {
+                        nb.content = format_match_centered_excerpt(
+                            &nb.content,
+                            &q.query,
+                            &q.symbols,
+                            (max_tokens / 2).max(32),
+                        );
+                    }
+                }
+                trace.format_ms = t_fmt.elapsed().as_secs_f64() * 1000.0;
+            }
+            if self.ctx.touch_stats_on_query {
+                let t_stats = Instant::now();
+                for hit in &cited {
+                    self.store
+                        .touch_memory_stats(hit.id, self.ctx.now_ns, None)?;
+                }
+                trace.stats_ms = t_stats.elapsed().as_secs_f64() * 1000.0;
+            }
+            return Ok((
+                ProtocolOutcome::Query {
+                    mode: q.mode,
+                    hits: cited,
+                    low_confidence,
+                },
+                trace,
+            ));
+        }
+
+        let t_embed = Instant::now();
+        let (dense_query, content_contains, rerank_exact) = match q.mode {
+            QueryMode::Hybrid => {
+                let dense = self.embed_text(&q.query)?;
+                let rerank = dense.is_some();
+                (dense, None, rerank)
+            }
+            QueryMode::Exact => unreachable!("handled above"),
+            QueryMode::AsOf => {
+                let dense = self.embed_text(&q.query)?;
+                let rerank = dense.is_some();
+                (dense, None, rerank)
+            }
+        };
+        trace.embed_ms = t_embed.elapsed().as_secs_f64() * 1000.0;
+
+        let search_req = MindfallSearch {
+            tenant_id: self.ctx.tenant_id,
+            repo_id,
+            as_of_ts,
+            symbol_prefix: q.prefix.clone(),
+            use_fm_for_symbol_prefix: false,
+            content_contains,
+            dense_query,
+            sparse_query: Some(sparse_query),
+            minhash_members: None,
+            rerank_exact_vector: rerank_exact,
+            rerank_metric: VectorMetric::Cosine,
+            rerank_weight: 1.0,
+            fusion_constant: 60,
+            limit: stage1_limit,
+            candidate_k: self.ctx.candidate_k.max(stage1_limit),
+        };
+
+        let t_search = Instant::now();
+        let primary_hits = self
+            .store
+            .search_with_records_at(&search_req, self.ctx.read_snapshot)?;
+        trace.search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
+        trace.stage1_candidates = primary_hits.len();
 
         let mut seen_ids: HashSet<i64> = HashSet::with_capacity(primary_hits.len());
         let mut primary_rids: Vec<(RowId, f64)> = Vec::with_capacity(primary_hits.len());
@@ -1270,14 +2033,17 @@ impl<'a> ProtocolExecutor<'a> {
                     combined_rids.push(rid);
                 }
             }
-            let fresh_by_rid = self.store.get_memories_by_row_ids(&combined_rids)?;
+            let fresh_by_rid = self
+                .store
+                .get_memories_by_row_ids_at(&combined_rids, self.ctx.read_snapshot)?;
             let extra_ids: Vec<i64> = prefetched_ids
                 .iter()
                 .copied()
                 .filter(|id| !fresh_by_rid.contains_key(id))
                 .collect();
             let fresh_by_id = if !extra_ids.is_empty() {
-                self.store.get_memories(&extra_ids)?
+                self.store
+                    .get_memories_at(&extra_ids, self.ctx.read_snapshot)?
             } else {
                 std::collections::HashMap::new()
             };
@@ -1454,10 +2220,13 @@ impl<'a> ProtocolExecutor<'a> {
                     continue;
                 }
             }
-            let Ok(recs) =
-                self.store
-                    .find_by_symbol_path(self.ctx.tenant_id, hit.repo_id, &nb_sym, as_of_ts)
-            else {
+            let Ok(recs) = self.store.find_by_symbol_path_at(
+                self.ctx.tenant_id,
+                hit.repo_id,
+                &nb_sym,
+                as_of_ts,
+                self.ctx.read_snapshot,
+            ) else {
                 continue;
             };
             let Some(rec) = recs.into_iter().last() else {

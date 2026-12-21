@@ -52,19 +52,23 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.3`).
   retrieval, Stage-2 reranker, `--replay-protocol`, and isolated cold/warm
   `--bench-get-memories` benchmark harness.
 - `tests/`: 10-test P0 correctness suite (`p0_correctness.rs`), plus protocol,
-  retrieval, runtime, embedder/ingest, Codex regression, and
-  `reranker_tests.rs` integration suites (**`61/61` Rust tests** on
-  `feat/v0.3-approach1-v4`; `48/48` on `v0.2.0`).
+  retrieval, runtime, embedder/ingest, Codex regression, `reranker_tests.rs`,
+  and Phase 0–6 contract/sprint suites (`phase0_contract_tests.rs` through
+  `phase5_6_sprint2_tests.rs` — **`106/106` Rust tests** across `23` harnesses
+  on `v0.3.0`).
 - `train/`: strictly offline GPU training, dataset preparation, evaluation,
   failure attribution, and GGUF export scripts (`train_retriever_150m.py`,
   `train_approach1_lora.py`, `run_online_rpo.py`, `eval_approach1.py`,
   `eval_general_capability.py`, `analyze_failure_breakdown.py`,
   `approach2_cross_attn.py`, `approach2_v5_*.py`,
-  `approach2_v6_literal_channel.py`, `build_v2_grounded_datasets.py`,
+  `approach2_v6_literal_channel.py`, `approach2_v63_set_reader.py`,
+  `approach2_p52_query_emitter.py`, `approach2_p53_pocket_emulator.py`,
+  `approach2_p53b_combined_eval.py`, `build_v2_grounded_datasets.py`,
   `build_v3_approach1_datasets.py`, `build_v3_counterfactual_dataset.py`,
   `build_v4_approach1_datasets.py`, `build_v5_counterfactual_dataset.py`,
   `squeeze_gguf_2d.py`, `memory_protocol.py`, `test_train_suite.py` —
-  **`71/71` Python tests**).
+  **`82/82` Python tests**; bare `python3` without Torch: `0` errors / `31`
+  skipped).
 - `data_scripts/`: commercial-clean, anti-leakage dataset builders and auditor.
 - `docs/`: architecture, protocol specification, verified benchmarks, and TriPi
   ARM64/NPU deployment guide.

@@ -1,0 +1,254 @@
+{
+  "schema_version": 1,
+  "description": "Shared cross-language P0.4 mode='exact' fixtures verified identically by Rust ProtocolExecutor and Python FlatFileMemoryBank.",
+  "corpus": [
+    {
+      "id": 1,
+      "tenant_id": 1,
+      "repo_id": 1,
+      "state": "active",
+      "symbol_path": "src/protocol.rs::apply_staged_txn_writes",
+      "content": "fn apply_staged_txn_writes(batch: &Batch) -> Result<()>",
+      "valid_from_ts": 100,
+      "valid_to_ts": 9223372036854775807
+    },
+    {
+      "id": 2,
+      "tenant_id": 1,
+      "repo_id": 1,
+      "state": "active",
+      "symbol_path": "src/other.rs::wrapper",
+      "content": "calls apply_staged_txn_writes_v2 helper instead",
+      "valid_from_ts": 100,
+      "valid_to_ts": 9223372036854775807
+    },
+    {
+      "id": 3,
+      "tenant_id": 1,
+      "repo_id": 1,
+      "state": "active",
+      "symbol_path": "src/search.rs::HybridSearch",
+      "content": "struct HybridSearch handles retrieval for timeout is 30s default",
+      "valid_from_ts": 100,
+      "valid_to_ts": 9223372036854775807
+    },
+    {
+      "id": 4,
+      "tenant_id": 1,
+      "repo_id": 1,
+      "state": "active",
+      "symbol_path": "src/search.rs::hybridsearch_lower",
+      "content": "lowercase hybridsearch does not match CamelCase",
+      "valid_from_ts": 100,
+      "valid_to_ts": 9223372036854775807
+    },
+    {
+      "id": 5,
+      "tenant_id": 1,
+      "repo_id": 1,
+      "state": "active",
+      "symbol_path": "src/cfg.rs::TIMEOUT",
+      "content": "default timeout is 30s; formula a+b=c; commit deadbeef0123",
+      "valid_from_ts": 100,
+      "valid_to_ts": 9223372036854775807
+    },
+    {
+      "id": 6,
+      "tenant_id": 1,
+      "repo_id": 1,
+      "state": "active",
+      "symbol_path": "src/i18n.rs::greeting",
+      "content": "literal greeting is \"café_token\" for French locale",
+      "valid_from_ts": 100,
+      "valid_to_ts": 9223372036854775807
+    },
+    {
+      "id": 7,
+      "tenant_id": 1,
+      "repo_id": 1,
+      "state": "superseded",
+      "symbol_path": "src/protocol.rs::apply_staged_txn_writes",
+      "content": "old revision of apply_staged_txn_writes before v2",
+      "valid_from_ts": 10,
+      "valid_to_ts": 99
+    },
+    {
+      "id": 8,
+      "tenant_id": 2,
+      "repo_id": 1,
+      "state": "active",
+      "symbol_path": "src/protocol.rs::apply_staged_txn_writes",
+      "content": "other tenant copy of apply_staged_txn_writes",
+      "valid_from_ts": 100,
+      "valid_to_ts": 9223372036854775807
+    },
+    {
+      "id": 9,
+      "tenant_id": 1,
+      "repo_id": 2,
+      "state": "active",
+      "symbol_path": "crates/app/main.rs::boot",
+      "content": "repo 2 invokes apply_staged_txn_writes inside boot()",
+      "valid_from_ts": 100,
+      "valid_to_ts": 9223372036854775807
+    },
+    {
+      "id": 10,
+      "tenant_id": 1,
+      "repo_id": 1,
+      "state": "active",
+      "symbol_path": "src/dup.rs::dup_marker",
+      "content": "dup_marker appears once here",
+      "valid_from_ts": 100,
+      "valid_to_ts": 9223372036854775807
+    },
+    {
+      "id": 11,
+      "tenant_id": 1,
+      "repo_id": 1,
+      "state": "active",
+      "symbol_path": "src/dup.rs::dup_marker_more",
+      "content": "dup_marker and dup_marker and dup_marker appear three times",
+      "valid_from_ts": 100,
+      "valid_to_ts": 9223372036854775807
+    },
+    {
+      "id": 12,
+      "tenant_id": 1,
+      "repo_id": 1,
+      "state": "active",
+      "symbol_path": "src/cfg.rs::SECOND",
+      "content": "mentions src/cfg.rs and deadbeef0123999 extra suffix",
+      "valid_from_ts": 100,
+      "valid_to_ts": 9223372036854775807
+    }
+  ],
+  "cases": [
+    {
+      "name": "nl_sentence_with_snake_and_path",
+      "query": "Where is apply_staged_txn_writes defined in src/protocol.rs?",
+      "tenant_id": 1,
+      "repo_id": 1,
+      "prefix": null,
+      "expected_atoms": ["apply_staged_txn_writes", "src/protocol.rs"],
+      "expected_ids": [1]
+    },
+    {
+      "name": "snake_boundary_rejects_suffix_v2",
+      "query": "apply_staged_txn_writes",
+      "tenant_id": 1,
+      "repo_id": 1,
+      "prefix": null,
+      "expected_atoms": ["apply_staged_txn_writes"],
+      "expected_ids": [1]
+    },
+    {
+      "name": "camelcase_case_sensitive",
+      "query": "Find HybridSearch implementation",
+      "tenant_id": 1,
+      "repo_id": 1,
+      "prefix": null,
+      "expected_atoms": ["HybridSearch"],
+      "expected_ids": [3]
+    },
+    {
+      "name": "quoted_phrase_preserves_spaces",
+      "query": "find \"timeout is 30s\" in notes",
+      "tenant_id": 1,
+      "repo_id": 1,
+      "prefix": null,
+      "expected_atoms": ["timeout is 30s"],
+      "expected_ids": [3, 5]
+    },
+    {
+      "name": "raw_phrase_fallback",
+      "query": "timeout is 30s",
+      "tenant_id": 1,
+      "repo_id": 1,
+      "prefix": null,
+      "expected_atoms": ["timeout is 30s"],
+      "expected_ids": [3, 5]
+    },
+    {
+      "name": "quoted_punctuation_literal",
+      "query": "check \"a+b=c\" equation",
+      "tenant_id": 1,
+      "repo_id": 1,
+      "prefix": null,
+      "expected_atoms": ["a+b=c"],
+      "expected_ids": [5]
+    },
+    {
+      "name": "unicode_quoted_literal",
+      "query": "locate \"café_token\" entry",
+      "tenant_id": 1,
+      "repo_id": 1,
+      "prefix": null,
+      "expected_atoms": ["café_token"],
+      "expected_ids": [6]
+    },
+    {
+      "name": "hex_hash_boundary",
+      "query": "commit deadbeef0123 details",
+      "tenant_id": 1,
+      "repo_id": 1,
+      "prefix": null,
+      "expected_atoms": ["deadbeef0123"],
+      "expected_ids": [5]
+    },
+    {
+      "name": "qualified_identifier_in_symbol_path",
+      "query": "src/cfg.rs::TIMEOUT",
+      "tenant_id": 1,
+      "repo_id": 1,
+      "prefix": null,
+      "expected_atoms": ["src/cfg.rs::TIMEOUT"],
+      "expected_ids": [5]
+    },
+    {
+      "name": "conjunction_requires_all_atoms",
+      "query": "HybridSearch and apply_staged_txn_writes",
+      "tenant_id": 1,
+      "repo_id": 1,
+      "prefix": null,
+      "expected_atoms": ["HybridSearch", "apply_staged_txn_writes"],
+      "expected_ids": []
+    },
+    {
+      "name": "empty_query_returns_empty",
+      "query": "   ",
+      "tenant_id": 1,
+      "repo_id": 1,
+      "prefix": null,
+      "expected_atoms": [],
+      "expected_ids": []
+    },
+    {
+      "name": "repo_scope_isolation",
+      "query": "apply_staged_txn_writes",
+      "tenant_id": 1,
+      "repo_id": 2,
+      "prefix": null,
+      "expected_atoms": ["apply_staged_txn_writes"],
+      "expected_ids": [9]
+    },
+    {
+      "name": "prefix_scope_filter",
+      "query": "apply_staged_txn_writes",
+      "tenant_id": 1,
+      "repo_id": 1,
+      "prefix": "src/wrong/",
+      "expected_atoms": ["apply_staged_txn_writes"],
+      "expected_ids": []
+    },
+    {
+      "name": "deterministic_rank_symbol_hit_then_occurrences",
+      "query": "dup_marker",
+      "tenant_id": 1,
+      "repo_id": 1,
+      "prefix": null,
+      "expected_atoms": ["dup_marker"],
+      "expected_ids": [10, 11]
+    }
+  ]
+}

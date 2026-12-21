@@ -483,3 +483,213 @@ impl Reranker for CandleCrossEncoderReranker {
         "mindfall-candle-cross-encoder"
     }
 }
+
+/// Deterministic query domain class used to gate Stage-2 reranking (P2.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QueryDomain {
+    CodeSymbol,
+    Prose,
+    Temporal,
+    Mixed,
+}
+
+/// Configuration for domain-safe, margin-adaptive Stage-2 reranking (P2.5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DomainSafeRerankerConfig {
+    pub max_candidates: usize,
+    pub min_candidates: usize,
+    pub margin_skip_threshold: f64,
+    pub enable_symbol_coverage_gate: bool,
+    pub min_symbol_coverage_ratio: f64,
+}
+
+impl Default for DomainSafeRerankerConfig {
+    fn default() -> Self {
+        Self {
+            max_candidates: 32,
+            min_candidates: 4,
+            margin_skip_threshold: 0.35,
+            enable_symbol_coverage_gate: true,
+            min_symbol_coverage_ratio: 0.5,
+        }
+    }
+}
+
+fn has_iso_date(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 10 {
+        return false;
+    }
+    for i in 0..=bytes.len() - 10 {
+        let s = &bytes[i..i + 10];
+        if s[0..4].iter().all(u8::is_ascii_digit)
+            && s[4] == b'-'
+            && s[5..7].iter().all(u8::is_ascii_digit)
+            && s[7] == b'-'
+            && s[8..10].iter().all(u8::is_ascii_digit)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_iso_date_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn is_title_case_word(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_uppercase() => {
+            let rest: Vec<char> = chars.collect();
+            !rest.is_empty() && rest.iter().all(|c| c.is_ascii_lowercase())
+        }
+        _ => false,
+    }
+}
+
+/// Deterministically route a query into `CodeSymbol`, `Temporal`, `Mixed`, or `Prose` (P2.5).
+pub fn classify_query_domain(query: &str, query_symbols: &[String]) -> QueryDomain {
+    let lower = query.to_ascii_lowercase();
+    let has_symbol = !query_symbols.is_empty()
+        || extract_exact_symbols(query)
+            .into_iter()
+            .any(|s| !is_iso_date_str(&s) && !is_title_case_word(&s));
+    let non_ident_lower = lower
+        .split_whitespace()
+        .filter(|tok| !tok.contains('_') && !tok.contains("::") && !tok.contains('/'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let has_temporal = non_ident_lower.contains("as of")
+        || non_ident_lower.contains("before ")
+        || non_ident_lower.contains("after ")
+        || non_ident_lower.contains("supersede")
+        || non_ident_lower.contains("previous version")
+        || non_ident_lower.contains("history")
+        || non_ident_lower.contains("when did")
+        || has_iso_date(&lower);
+
+    match (has_symbol, has_temporal) {
+        (true, true) => QueryDomain::Mixed,
+        (true, false) => QueryDomain::CodeSymbol,
+        (false, true) => QueryDomain::Temporal,
+        (false, false) => QueryDomain::Prose,
+    }
+}
+
+/// Choose a dynamic Stage-2 candidate pool size based on Stage-1 top-1/top-2 margin (P2.5).
+///
+/// Returns `0` (skip rerank) when the top-1 lead over top-2 strictly exceeds
+/// `cfg.margin_skip_threshold`.
+pub fn select_dynamic_rerank_pool(
+    candidates: &[RerankCandidate],
+    cfg: &DomainSafeRerankerConfig,
+) -> usize {
+    if candidates.len() <= 1 || cfg.max_candidates == 0 {
+        return 0;
+    }
+    let s0 = candidates[0].base_score;
+    let s1 = candidates[1].base_score;
+    if s0.is_finite()
+        && s1.is_finite()
+        && cfg.margin_skip_threshold.is_finite()
+        && (s0 - s1) > cfg.margin_skip_threshold
+    {
+        return 0;
+    }
+    let min_c = cfg.min_candidates.min(cfg.max_candidates);
+    let desired = if s0.is_finite() && s1.is_finite() && (s0 - s1).abs() < 0.05 {
+        cfg.max_candidates
+    } else {
+        min_c.max(cfg.max_candidates / 2)
+    };
+    desired.min(candidates.len())
+}
+
+fn symbol_coverage_ratio(cand: &RerankCandidate, query_syms: &[String]) -> f64 {
+    if query_syms.is_empty() {
+        return 1.0;
+    }
+    let combined = format!("{} {}", cand.symbol_path, cand.content);
+    let (exact, lower) = extract_boundary_tokens(&combined);
+    let mut hits = 0usize;
+    for sym in query_syms {
+        if exact.contains(sym.as_str()) || lower.contains(&sym.to_ascii_lowercase()) {
+            hits += 1;
+        }
+    }
+    hits as f64 / query_syms.len() as f64
+}
+
+/// Run Stage-2 reranking only on domains where it has validated value (`CodeSymbol`/`Mixed`),
+/// preserving exact Stage-1 baseline ordering on `Prose` and `Temporal` queries (P2.5).
+pub fn rerank_domain_safe(
+    query: &str,
+    query_symbols: &[String],
+    candidates: &[RerankCandidate],
+    reranker: &dyn Reranker,
+    cfg: &DomainSafeRerankerConfig,
+) -> Result<(QueryDomain, Vec<RerankCandidate>)> {
+    let domain = classify_query_domain(query, query_symbols);
+    if matches!(domain, QueryDomain::Prose | QueryDomain::Temporal) {
+        return Ok((domain, candidates.to_vec()));
+    }
+    let pool_len = select_dynamic_rerank_pool(candidates, cfg);
+    if pool_len == 0 {
+        return Ok((domain, candidates.to_vec()));
+    }
+
+    let prefix = &candidates[..pool_len];
+    let scores = reranker.score(query, query_symbols, prefix)?;
+    if scores.len() != prefix.len() {
+        return Err(MindfallError::Runtime(format!(
+            "reranker '{}' returned {} scores for {} candidates",
+            reranker.name(),
+            scores.len(),
+            prefix.len()
+        )));
+    }
+
+    let mut effective_syms: Vec<String> = query_symbols.to_vec();
+    if effective_syms.is_empty() {
+        effective_syms = extract_exact_symbols(query);
+    }
+
+    let mut entries: Vec<(usize, bool, f64, RerankCandidate)> = prefix
+        .iter()
+        .cloned()
+        .zip(scores)
+        .enumerate()
+        .map(|(orig_idx, (cand, raw_score))| {
+            let finite_score = if raw_score.is_finite() {
+                raw_score
+            } else {
+                0.0
+            };
+            let eligible = if cfg.enable_symbol_coverage_gate && !effective_syms.is_empty() {
+                symbol_coverage_ratio(&cand, &effective_syms) >= cfg.min_symbol_coverage_ratio
+            } else {
+                true
+            };
+            (orig_idx, eligible, finite_score, cand)
+        })
+        .collect();
+
+    // Eligible candidates meeting symbol-coverage gate always rank ahead of ineligible ones.
+    entries.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut out: Vec<RerankCandidate> = entries.into_iter().map(|(_, _, _, c)| c).collect();
+    out.extend_from_slice(&candidates[pool_len..]);
+    Ok((domain, out))
+}

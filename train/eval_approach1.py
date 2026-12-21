@@ -145,6 +145,191 @@ def resolve_repo(
     return resolved
 
 
+def _is_ascii_word_byte(b: int) -> bool:
+    return (48 <= b <= 57) or (65 <= b <= 90) or (97 <= b <= 122) or b == 95
+
+
+def _is_quote_left_boundary(data: bytes, idx: int) -> bool:
+    if idx == 0:
+        return True
+    b = data[idx - 1]
+    return b in (9, 10, 11, 12, 13, 32, 40, 91, 58, 44, 61)
+
+
+def _is_quote_right_boundary(data: bytes, idx: int) -> bool:
+    if idx >= len(data):
+        return True
+    b = data[idx]
+    return b in (9, 10, 11, 12, 13, 32, 41, 93, 44, 59, 46, 58, 33, 63)
+
+
+def _is_camel_or_pascal_ident(tok: str) -> bool:
+    if len(tok) < 2:
+        return False
+    b = tok.encode("utf-8")
+    if not ((65 <= b[0] <= 90) or (97 <= b[0] <= 122)):
+        return False
+    if not all((48 <= c <= 57) or (65 <= c <= 90) or (97 <= c <= 122) for c in b):
+        return False
+    has_l2u = any(97 <= b[i] <= 122 and 65 <= b[i + 1] <= 90 for i in range(len(b) - 1))
+    has_u2l = any(
+        65 <= b[i] <= 90 and 65 <= b[i + 1] <= 90 and 97 <= b[i + 2] <= 122
+        for i in range(len(b) - 2)
+    )
+    return has_l2u or has_u2l
+
+
+def _is_hex_hash_token(tok: str) -> bool:
+    n = len(tok)
+    if not (7 <= n <= 40):
+        return False
+    b = tok.encode("utf-8")
+    if not all((48 <= c <= 57) or (65 <= c <= 70) or (97 <= c <= 102) for c in b):
+        return False
+    return n >= 16 or any(48 <= c <= 57 for c in b)
+
+
+def _is_snake_or_underscore_ident(tok: str) -> bool:
+    if "_" not in tok:
+        return False
+    parts = tok.split("_")
+    b = tok.encode("utf-8")
+    return sum(1 for p in parts if p) >= 2 and all(_is_ascii_word_byte(c) for c in b)
+
+
+def _is_dotted_ident_or_file(tok: str) -> bool:
+    if "." not in tok:
+        return False
+    parts = tok.split(".")
+    if len(parts) < 2:
+        return False
+    for p in parts:
+        if not p or not all(_is_ascii_word_byte(c) for c in p.encode("utf-8")):
+            return False
+    return len(parts) >= 3 or len(parts[-1]) >= 2
+
+
+def _classify_unquoted_token(raw: str) -> Optional[str]:
+    if not raw:
+        return None
+    if "::" in raw:
+        parts = raw.split("::")
+        if len(parts) >= 2 and all(parts):
+            return "qualified_ident"
+    if "/" in raw and "://" not in raw:
+        trimmed = raw.lstrip("./")
+        if (
+            "/" in trimmed
+            or (raw.startswith("./") and bool(trimmed))
+            or (raw.startswith("/") and len(trimmed) >= 1 and len(raw) >= 2)
+        ):
+            if sum(1 for p in raw.split("/") if p) >= 2 or raw.startswith("./"):
+                return "path"
+    if _is_snake_or_underscore_ident(raw):
+        return "identifier"
+    if _is_dotted_ident_or_file(raw):
+        return "path"
+    if _is_hex_hash_token(raw):
+        return "hex_hash"
+    if _is_camel_or_pascal_ident(raw):
+        return "identifier"
+    return None
+
+
+def extract_exact_atoms(
+    query: str, symbols: Optional[Sequence[str]] = None
+) -> List[Tuple[str, str]]:
+    """Mirror of Rust `mindfall::protocol::extract_exact_atoms` (P0.4)."""
+    atoms: List[Tuple[str, str]] = []
+    seen: Set[str] = set()
+
+    def _push(kind: str, text: str) -> None:
+        if text and text not in seen:
+            seen.add(text)
+            atoms.append((kind, text))
+
+    data = query.encode("utf-8")
+    masked = bytearray(data)
+    i = 0
+    while i < len(data):
+        qch = data[i]
+        is_delim = qch in (34, 96) or (qch == 39 and _is_quote_left_boundary(data, i))
+        if is_delim:
+            j = i + 1
+            found_end = None
+            while j < len(data):
+                if data[j] == 10 and qch == 39:
+                    break
+                if data[j] == qch:
+                    if qch != 39 or _is_quote_right_boundary(data, j + 1):
+                        found_end = j
+                        break
+                j += 1
+            if found_end is not None and found_end > i + 1:
+                inner = data[i + 1 : found_end].decode("utf-8", errors="ignore")
+                _push("quoted_literal", inner)
+                for slot in range(i, found_end + 1):
+                    masked[slot] = 32
+                i = found_end + 1
+                continue
+        i += 1
+
+    unquoted = bytes(masked).decode("utf-8", errors="replace")
+    for ws_tok in unquoted.split():
+        trimmed = ws_tok.lstrip("([<{").rstrip(".,;:!?)]}>")
+        kind = _classify_unquoted_token(trimmed)
+        if kind is not None:
+            _push(kind, trimmed)
+
+    for sym in symbols or ():
+        s = str(sym).strip()
+        if not s:
+            continue
+        kind = _classify_unquoted_token(s) or "identifier"
+        _push(kind, s)
+
+    if not atoms:
+        raw = query.strip()
+        if raw:
+            _push("raw_phrase", raw)
+    return atoms
+
+
+def count_exact_atom_matches(atom: Tuple[str, str], haystack: str) -> int:
+    """Mirror of Rust `mindfall::protocol::count_exact_atom_matches` (P0.4)."""
+    kind, text = atom
+    if not text:
+        return 0
+    needle = text.encode("utf-8")
+    hay = haystack.encode("utf-8")
+    nlen = len(needle)
+    if nlen > len(hay):
+        return 0
+    check_boundary = kind not in ("quoted_literal", "raw_phrase")
+    count = 0
+    pos = 0
+    limit = len(hay) - nlen
+    while pos <= limit:
+        if hay[pos : pos + nlen] == needle:
+            left_ok = (not check_boundary) or pos == 0 or not _is_ascii_word_byte(hay[pos - 1])
+            right_idx = pos + nlen
+            right_ok = (
+                (not check_boundary)
+                or right_idx == len(hay)
+                or not _is_ascii_word_byte(hay[right_idx])
+            )
+            if left_ok and right_ok:
+                count += 1
+                pos += nlen
+                continue
+        pos += 1
+    return count
+
+
+def exact_atom_matches(atom: Tuple[str, str], haystack: str) -> bool:
+    return count_exact_atom_matches(atom, haystack) > 0
+
+
 class FlatFileMemoryBank:
     """In-memory flat-file retrieval bank (JSONL + optional f32 embeddings).
 
@@ -321,9 +506,32 @@ class FlatFileMemoryBank:
             qv = query_vec / max(1e-12, float(np.linalg.norm(query_vec)))
             dense_scores = self.norm_embeddings @ qv
 
+        if mode == "exact":
+            atoms = extract_exact_atoms(query_text)
+            if not atoms:
+                return []
+            exact_ranked: List[Tuple[int, int, int, int]] = []
+            for idx in elig_idxs:
+                rec = self.records[idx]
+                sym_path = str(rec.get("symbol_path", ""))
+                content = str(rec.get("content", ""))
+                hay = f"{sym_path}\n{content}"
+                if not all(exact_atom_matches(a, hay) for a in atoms):
+                    continue
+                sym_hits = sum(1 for a in atoms if exact_atom_matches(a, sym_path))
+                total_occ = sum(count_exact_atom_matches(a, hay) for a in atoms)
+                rec_id = int(rec.get("id", 0) or 0)
+                exact_ranked.append((sym_hits, total_occ, -rec_id, idx))
+            exact_ranked.sort(reverse=True)
+            out: List[Dict[str, Any]] = []
+            for sym_hits, total_occ, _, idx in exact_ranked[:top_k]:
+                copy = dict(self.records[idx])
+                copy["_score"] = round(float(sym_hits * 10 + total_occ), 6)
+                out.append(copy)
+            return out
+
         # Single strict filter pass over the authorized, temporally eligible subset.
         scored: List[Tuple[float, Optional[float], int]] = []
-        q_low = query_text.strip().lower()
         for idx in elig_idxs:
             rec = self.records[idx]
             cnt = self.doc_tokens[idx]
@@ -342,18 +550,12 @@ class FlatFileMemoryBank:
                 )
 
             d_score = float(dense_scores[idx]) if dense_scores is not None else None
-            if mode == "exact":
-                hay = f"{rec.get('symbol_path', '')} {rec.get('content', '')}".lower()
-                has_exact = bool(q_low) and (q_low in hay)
-                if not has_exact and bm25 <= 0.0:
-                    continue
-                score = (5.0 if has_exact else 0.0) + bm25
-            elif d_score is not None:
+            if d_score is not None:
                 score = 0.5 * bm25 + 6.0 * d_score
             else:
                 score = bm25
 
-            if score > 0.0 or (mode != "exact" and dense_scores is not None):
+            if score > 0.0 or dense_scores is not None:
                 scored.append((score, d_score, idx))
 
         scored.sort(key=lambda pair: (pair[0], -int(self.records[pair[2]].get("id", 0) or 0)), reverse=True)

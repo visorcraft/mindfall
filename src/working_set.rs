@@ -1,0 +1,271 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{MindfallError, Result};
+
+/// Bounded-session working-set memory budget (P4.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkingSetBudget {
+    pub max_bytes: usize,
+    pub max_entries: usize,
+}
+
+impl Default for WorkingSetBudget {
+    fn default() -> Self {
+        Self {
+            max_bytes: 64 * 1024 * 1024,
+            max_entries: 256,
+        }
+    }
+}
+
+/// Resident page/item tracked by the bounded-session working-set controller (P4.8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkingSetEntry {
+    pub key: String,
+    pub size_bytes: usize,
+    pub pin_count: u32,
+    pub hotness_score: u64,
+    pub last_access_seq: u64,
+    pub tenant_id: u64,
+}
+
+/// Deterministic audit record emitted whenever an entry is evicted (P4.8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkingSetEvictionEvent {
+    pub evicted_key: String,
+    pub freed_bytes: usize,
+    pub reason: String,
+    pub trigger_key: String,
+    pub seq: u64,
+}
+
+/// Pin-aware bounded working-set controller with deterministic eviction audit log (P4.8).
+#[derive(Debug, Clone)]
+pub struct WorkingSetController {
+    budget: WorkingSetBudget,
+    entries: BTreeMap<String, WorkingSetEntry>,
+    used_bytes: usize,
+    seq: u64,
+    eviction_log: Vec<WorkingSetEvictionEvent>,
+}
+
+impl WorkingSetController {
+    pub fn new(budget: WorkingSetBudget) -> Self {
+        Self {
+            budget,
+            entries: BTreeMap::new(),
+            used_bytes: 0,
+            seq: 0,
+            eviction_log: Vec::new(),
+        }
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get(&self, key: &str) -> Option<&WorkingSetEntry> {
+        self.entries.get(key)
+    }
+
+    pub fn eviction_log(&self) -> &[WorkingSetEvictionEvent] {
+        &self.eviction_log
+    }
+
+    /// Increment active pin count for a resident entry.
+    pub fn pin(&mut self, key: &str) -> Result<u32> {
+        let entry = self
+            .entries
+            .get_mut(key)
+            .ok_or_else(|| MindfallError::Protocol(format!("working set key not found: {key}")))?;
+        entry.pin_count = entry.pin_count.saturating_add(1);
+        self.seq = self.seq.saturating_add(1);
+        entry.last_access_seq = self.seq;
+        Ok(entry.pin_count)
+    }
+
+    /// Decrement active pin count for a resident entry (fails closed on underflow).
+    pub fn unpin(&mut self, key: &str) -> Result<u32> {
+        let entry = self
+            .entries
+            .get_mut(key)
+            .ok_or_else(|| MindfallError::Protocol(format!("working set key not found: {key}")))?;
+        if entry.pin_count == 0 {
+            return Err(MindfallError::Protocol(format!(
+                "cannot unpin entry with pin_count=0: {key}"
+            )));
+        }
+        entry.pin_count -= 1;
+        Ok(entry.pin_count)
+    }
+
+    /// Record a read/hit on an existing resident entry.
+    pub fn touch(&mut self, key: &str, hotness_boost: u64) -> bool {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return false;
+        };
+        self.seq = self.seq.saturating_add(1);
+        entry.last_access_seq = self.seq;
+        entry.hotness_score = entry.hotness_score.saturating_add(hotness_boost.max(1));
+        true
+    }
+
+    /// Admit or refresh an entry, deterministically evicting unpinned lowest-hotness /
+    /// oldest entries until both byte and entry budgets hold. Fails closed if pinned
+    /// entries prevent meeting the budget without mutating state.
+    pub fn admit(
+        &mut self,
+        key: impl Into<String>,
+        size_bytes: usize,
+        tenant_id: u64,
+        initial_hotness: u64,
+        pinned: bool,
+    ) -> Result<Vec<WorkingSetEvictionEvent>> {
+        let key = key.into();
+        if size_bytes > self.budget.max_bytes || self.budget.max_entries == 0 {
+            return Err(MindfallError::Protocol(format!(
+                "entry '{key}' ({size_bytes} B) exceeds working-set budget ({} B, max_entries={})",
+                self.budget.max_bytes, self.budget.max_entries
+            )));
+        }
+
+        let prev_size = self.entries.get(&key).map(|e| e.size_bytes).unwrap_or(0);
+        let prev_entries = if self.entries.contains_key(&key) {
+            self.entries.len()
+        } else {
+            self.entries.len() + 1
+        };
+        let target_bytes = self
+            .used_bytes
+            .saturating_sub(prev_size)
+            .checked_add(size_bytes)
+            .ok_or_else(|| {
+                MindfallError::Protocol("working-set byte accounting overflow".into())
+            })?;
+
+        // Build deterministic eviction candidate order over unpinned, non-target keys:
+        // lowest hotness -> oldest access seq -> lexicographic key.
+        let mut candidates: Vec<(u64, u64, String, usize)> = self
+            .entries
+            .values()
+            .filter(|e| e.key != key && e.pin_count == 0)
+            .map(|e| {
+                (
+                    e.hotness_score,
+                    e.last_access_seq,
+                    e.key.clone(),
+                    e.size_bytes,
+                )
+            })
+            .collect();
+        candidates.sort();
+
+        let mut projected_bytes = target_bytes;
+        let mut projected_entries = prev_entries;
+        let mut to_evict: Vec<(String, usize, String)> = Vec::new();
+        for (_, _, ck, csize) in candidates {
+            if projected_bytes <= self.budget.max_bytes
+                && projected_entries <= self.budget.max_entries
+            {
+                break;
+            }
+            let reason = if projected_bytes > self.budget.max_bytes {
+                "byte_budget".to_string()
+            } else {
+                "entry_budget".to_string()
+            };
+            projected_bytes = projected_bytes.saturating_sub(csize);
+            projected_entries = projected_entries.saturating_sub(1);
+            to_evict.push((ck, csize, reason));
+        }
+
+        if projected_bytes > self.budget.max_bytes || projected_entries > self.budget.max_entries {
+            return Err(MindfallError::Protocol(format!(
+                "cannot admit '{key}': pinned entries block budget (need {projected_bytes} B / {projected_entries} entries)"
+            )));
+        }
+
+        // Apply evictions atomically after feasibility check succeeds.
+        self.seq = self.seq.saturating_add(1);
+        let op_seq = self.seq;
+        let mut emitted = Vec::with_capacity(to_evict.len());
+        for (ek, freed, reason) in to_evict {
+            self.entries.remove(&ek);
+            self.used_bytes = self.used_bytes.saturating_sub(freed);
+            let ev = WorkingSetEvictionEvent {
+                evicted_key: ek,
+                freed_bytes: freed,
+                reason,
+                trigger_key: key.clone(),
+                seq: op_seq,
+            };
+            self.eviction_log.push(ev.clone());
+            emitted.push(ev);
+        }
+
+        let prev_pin = self.entries.get(&key).map(|e| e.pin_count).unwrap_or(0);
+        let new_pin = if pinned {
+            prev_pin.saturating_add(1)
+        } else {
+            prev_pin
+        };
+        self.used_bytes = self.used_bytes.saturating_sub(prev_size) + size_bytes;
+        self.entries.insert(
+            key.clone(),
+            WorkingSetEntry {
+                key,
+                size_bytes,
+                pin_count: new_pin,
+                hotness_score: initial_hotness,
+                last_access_seq: op_seq,
+                tenant_id,
+            },
+        );
+        Ok(emitted)
+    }
+
+    /// Purge all entries owned by a tenant (fails closed if any remain pinned).
+    pub fn purge_tenant(&mut self, tenant_id: u64) -> Result<usize> {
+        let pinned = self
+            .entries
+            .values()
+            .filter(|e| e.tenant_id == tenant_id && e.pin_count > 0)
+            .count();
+        if pinned > 0 {
+            return Err(MindfallError::Protocol(format!(
+                "cannot purge tenant {tenant_id}: {pinned} pinned working-set entries active"
+            )));
+        }
+        let keys: Vec<String> = self
+            .entries
+            .values()
+            .filter(|e| e.tenant_id == tenant_id)
+            .map(|e| e.key.clone())
+            .collect();
+        self.seq = self.seq.saturating_add(1);
+        let op_seq = self.seq;
+        for k in &keys {
+            if let Some(removed) = self.entries.remove(k) {
+                self.used_bytes = self.used_bytes.saturating_sub(removed.size_bytes);
+                self.eviction_log.push(WorkingSetEvictionEvent {
+                    evicted_key: k.clone(),
+                    freed_bytes: removed.size_bytes,
+                    reason: "tenant_purge".to_string(),
+                    trigger_key: format!("tenant:{tenant_id}"),
+                    seq: op_seq,
+                });
+            }
+        }
+        Ok(keys.len())
+    }
+}

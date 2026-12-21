@@ -8,10 +8,78 @@ use candle_transformers::models::bert::{BertModel, Config as BertConfig, HiddenA
 use mongreldb_core::{
     EmbeddingError, EmbeddingNormalization, EmbeddingProvider, EmbeddingRequest, EmbeddingResponse,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
 
+use crate::contracts::EmbedderFingerprint;
 use crate::error::{MindfallError, Result};
+
+/// Summary produced by auditing formatted chunks against an embedder's `max_seq_len`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChunkTruncationReport {
+    pub max_seq_len: usize,
+    pub total_chunks: usize,
+    pub truncated_chunks: usize,
+    pub truncation_rate: f64,
+    pub max_observed_tokens: usize,
+    pub truncated_symbols: Vec<String>,
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String> {
+    let bytes = fs::read(path)
+        .map_err(|e| MindfallError::Runtime(format!("read {}: {e}", path.display())))?;
+    let digest = Sha256::digest(&bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
+/// Count true tokens (with truncation disabled) and report chunks exceeding `max_seq_len`.
+pub fn audit_chunk_truncation_with_tokenizer(
+    tokenizer: &Tokenizer,
+    max_seq_len: usize,
+    chunks: &[(&str, &str)],
+) -> Result<ChunkTruncationReport> {
+    let mut raw_tok = tokenizer.clone();
+    raw_tok
+        .with_truncation(None)
+        .map_err(|e| MindfallError::Runtime(format!("disable tokenizer truncation: {e}")))?;
+    raw_tok.with_padding(None);
+
+    let mut truncated_chunks = 0usize;
+    let mut max_observed_tokens = 0usize;
+    let mut truncated_symbols = Vec::new();
+    for (symbol, text) in chunks {
+        let enc = raw_tok
+            .encode(*text, true)
+            .map_err(|e| MindfallError::Runtime(format!("tokenize chunk '{symbol}': {e}")))?;
+        let n_toks = enc.get_ids().len();
+        if n_toks > max_observed_tokens {
+            max_observed_tokens = n_toks;
+        }
+        if n_toks > max_seq_len {
+            truncated_chunks += 1;
+            truncated_symbols.push((*symbol).to_string());
+        }
+    }
+    let total_chunks = chunks.len();
+    let truncation_rate = if total_chunks == 0 {
+        0.0
+    } else {
+        (truncated_chunks as f64) / (total_chunks as f64)
+    };
+    Ok(ChunkTruncationReport {
+        max_seq_len,
+        total_chunks,
+        truncated_chunks,
+        truncation_rate,
+        max_observed_tokens,
+        truncated_symbols,
+    })
+}
 
 #[derive(Debug, Deserialize)]
 struct RetrieverConfigFile {
@@ -82,7 +150,9 @@ pub struct CandleBertEmbeddingProvider {
     tokenizer: Tokenizer,
     device: Device,
     dim: u32,
+    max_seq_len: usize,
     pooling: String,
+    preprocessing_version: String,
     model_id: String,
     model_dir: PathBuf,
 }
@@ -91,7 +161,9 @@ impl std::fmt::Debug for CandleBertEmbeddingProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CandleBertEmbeddingProvider")
             .field("dim", &self.dim)
+            .field("max_seq_len", &self.max_seq_len)
             .field("pooling", &self.pooling)
+            .field("preprocessing_version", &self.preprocessing_version)
             .field("model_id", &self.model_id)
             .field("model_dir", &self.model_dir)
             .finish()
@@ -204,14 +276,59 @@ impl CandleBertEmbeddingProvider {
         let model = BertModel::load(vb, &bert_cfg)
             .map_err(|e| MindfallError::Runtime(format!("load BertModel weights: {e}")))?;
 
+        let preprocessing_version = format!("bert-{pooling}-{max_seq_len}");
         Ok(Self {
             model,
             tokenizer,
             device,
             dim: bert_cfg.hidden_size as u32,
+            max_seq_len,
             pooling,
+            preprocessing_version,
             model_id,
             model_dir: dir,
+        })
+    }
+
+    pub fn max_seq_len(&self) -> usize {
+        self.max_seq_len
+    }
+
+    /// Count true tokens for `text` with truncation disabled so callers can detect
+    /// silent embedder truncation accurately.
+    pub fn count_tokens(&self, text: &str) -> Result<usize> {
+        let mut raw_tok = self.tokenizer.clone();
+        raw_tok
+            .with_truncation(None)
+            .map_err(|e| MindfallError::Runtime(format!("disable tokenizer truncation: {e}")))?;
+        raw_tok.with_padding(None);
+        let enc = raw_tok
+            .encode(text, true)
+            .map_err(|e| MindfallError::Runtime(format!("tokenize text: {e}")))?;
+        Ok(enc.get_ids().len())
+    }
+
+    /// Audit formatted `(symbol_path, text)` chunks against `self.max_seq_len`.
+    pub fn audit_chunk_truncation(&self, chunks: &[(&str, &str)]) -> Result<ChunkTruncationReport> {
+        audit_chunk_truncation_with_tokenizer(&self.tokenizer, self.max_seq_len, chunks)
+    }
+
+    /// Compute a representation-compatibility fingerprint hashing weights and tokenizer files.
+    pub fn fingerprint(&self) -> Result<EmbedderFingerprint> {
+        let weights_sha256 = Some(sha256_file_hex(&self.model_dir.join("model.safetensors"))?);
+        let tokenizer_sha256 = Some(sha256_file_hex(&self.model_dir.join("tokenizer.json"))?);
+        Ok(EmbedderFingerprint {
+            provider_id: self.provider_id().to_string(),
+            model_id: self.model_id.clone(),
+            model_version: self.model_version().to_string(),
+            weights_sha256,
+            tokenizer_sha256,
+            preprocessing_version: self.preprocessing_version.clone(),
+            pooling: self.pooling.clone(),
+            dimension: self.dim,
+            normalization: "l2".to_string(),
+            max_seq_len: self.max_seq_len,
+            sparse_scheme: "mindfall-boosted-sparse-v1".to_string(),
         })
     }
 
@@ -336,7 +453,7 @@ impl EmbeddingProvider for CandleBertEmbeddingProvider {
     }
 
     fn preprocessing_version(&self) -> &str {
-        "bert-cls-384"
+        &self.preprocessing_version
     }
 
     fn embed(

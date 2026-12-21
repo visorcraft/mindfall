@@ -984,8 +984,8 @@ def _compute_batch_quotas(
         ("pos_forged", 0.10),
     ]
     neg_weights = [
-        ("neg_unrelated", 0.25),
-        ("neg_pert", 0.20),
+        ("neg_unrelated", 0.28),
+        ("neg_pert", 0.17),
         ("neg_retire", 0.15),
         ("neg_cross_tenant", 0.20),
         ("neg_forged", 0.12),
@@ -1594,6 +1594,64 @@ SPLIT_SEED_OFFSETS: Dict[str, int] = {
 }
 
 
+# Train-only near-entity sibling suffixes and templates strictly disjoint from
+# eval's `-peer` / `-backup` stress distractors (Approach 2 v6.2).
+TRAIN_SIBLING_SUFFIXES: Tuple[str, ...] = (
+    "-shadow",
+    "-worker",
+    "-staging",
+    "-alt",
+    "-secondary",
+    "-replica",
+    "-canary",
+    "-node2",
+)
+
+TRAIN_SIBLING_TEMPLATES: Tuple[str, ...] = (
+    "Note: sibling {entity} uses {attr}={val} in {env}.",
+    "Separate record for {entity}: {attr} is set to {val} ({env}).",
+    "Auxiliary {entity} reports {val} for {attr} under {env}.",
+    "For {entity} ({env}), {attr} holds {val}.",
+)
+
+
+def build_sibling_distractor_text(
+    fields: Tuple[str, str, str, str, str],
+    orig_val: str,
+    bank: Dict[int, Dict[str, Any]],
+    pool: Sequence[int],
+    rng: random.Random,
+    *,
+    family: Optional[str] = None,
+    forbidden_values: Optional[Set[str]] = None,
+) -> Optional[str]:
+    """Build a train-only same-entity-prefix sibling distractor using a disjoint value."""
+    entity, attr, _val, env, _owner = fields
+    forb: Set[str] = {str(orig_val)}
+    if forbidden_values:
+        forb.update(str(v) for v in forbidden_values)
+    same_fam: List[str] = []
+    other_fam: List[str] = []
+    for did in pool:
+        rec = bank.get(did)
+        if rec is None:
+            continue
+        dv = str(rec.get("value") or "")
+        if not dv or dv in forb:
+            continue
+        if family and str(rec.get("family") or "") == family:
+            same_fam.append(dv)
+        else:
+            other_fam.append(dv)
+    cand_vals = same_fam if same_fam else other_fam
+    if not cand_vals:
+        return None
+    dist_val = rng.choice(cand_vals)
+    sib_entity = f"{entity}{rng.choice(TRAIN_SIBLING_SUFFIXES)}"
+    tmpl = rng.choice(TRAIN_SIBLING_TEMPLATES)
+    return tmpl.format(entity=sib_entity, attr=attr, val=dist_val, env=env)
+
+
 def select_safe_augmentation_distractor(
     train_active_neg_pool: Sequence[int],
     bank: Dict[int, Dict[str, Any]],
@@ -1889,20 +1947,33 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
         forbidden_values: Optional[Set[str]] = None,
     ) -> Tuple[str, int, int, str]:
         mode = _sample_aug_mode(aug_rng)
+        fields = _extract_doc_fields(rec)
         dist_txt = ""
         if mode in ("prepend_distractor", "append_distractor", "reword_with_distractor"):
             excl_sc: Set[str] = {str(rec.get("scenario_id") or "")}
             if exclude_scenario_ids:
                 excl_sc.update(str(s) for s in exclude_scenario_ids if s is not None)
             forb_v: Set[str] = {str(v) for v in forbidden_values} if forbidden_values else set()
-            picked = select_safe_augmentation_distractor(
-                train_active_neg_pool, bank, excl_sc, forb_v, aug_rng
-            )
+            picked: Optional[str] = None
+            if fields is not None and aug_rng.random() < 0.60:
+                orig_val = rec["content"][int(rec["value_char_start"]) : int(rec["value_char_end"])]
+                picked = build_sibling_distractor_text(
+                    fields,
+                    orig_val,
+                    bank,
+                    train_active_neg_pool,
+                    aug_rng,
+                    family=str(rec.get("family") or ""),
+                    forbidden_values=forb_v,
+                )
+            if picked is None:
+                picked = select_safe_augmentation_distractor(
+                    train_active_neg_pool, bank, excl_sc, forb_v, aug_rng
+                )
             if picked is None:
                 mode = "clean"
             else:
                 dist_txt = picked
-        fields = _extract_doc_fields(rec)
         aug_txt, ns, ne = augment_train_doc_text(
             rec["content"],
             int(rec["value_char_start"]),

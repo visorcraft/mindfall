@@ -1,0 +1,458 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+use crate::protocol::CitedHit;
+
+/// Presented evidence record stored in a turn-local evidence map (P1.5/P1.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceEntry {
+    pub alias: u32,
+    pub memory_id: i64,
+    pub revision_ts: i64,
+    pub repo_id: i64,
+    pub symbol_path: String,
+    pub content: String,
+}
+
+/// Monotonic 1-based ordinal alias allocator and bidirectional evidence map (P1.6).
+/// Never recycles aliases during a turn.
+#[derive(Debug, Clone, Default)]
+pub struct TurnEvidenceMap {
+    next_alias: u32,
+    entries_by_alias: BTreeMap<u32, EvidenceEntry>,
+    id_to_alias: HashMap<i64, u32>,
+}
+
+impl TurnEvidenceMap {
+    pub fn new() -> Self {
+        Self {
+            next_alias: 1,
+            entries_by_alias: BTreeMap::new(),
+            id_to_alias: HashMap::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries_by_alias.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries_by_alias.len()
+    }
+
+    pub fn id_to_alias(&self) -> &HashMap<i64, u32> {
+        &self.id_to_alias
+    }
+
+    pub fn alias_to_id_map(&self) -> BTreeMap<u32, i64> {
+        self.entries_by_alias
+            .iter()
+            .map(|(&a, e)| (a, e.memory_id))
+            .collect()
+    }
+
+    pub fn register_hits(&mut self, hits: &[CitedHit]) {
+        for hit in hits {
+            if self.id_to_alias.contains_key(&hit.id) {
+                continue;
+            }
+            let alias = self.next_alias;
+            self.next_alias = self.next_alias.saturating_add(1);
+            self.id_to_alias.insert(hit.id, alias);
+            self.entries_by_alias.insert(
+                alias,
+                EvidenceEntry {
+                    alias,
+                    memory_id: hit.id,
+                    revision_ts: hit.valid_from_ts,
+                    repo_id: hit.repo_id,
+                    symbol_path: hit.symbol_path.clone(),
+                    content: hit.content.clone(),
+                },
+            );
+        }
+    }
+
+    pub fn lookup_alias(&self, alias: u32) -> Option<&EvidenceEntry> {
+        self.entries_by_alias.get(&alias)
+    }
+
+    pub fn lookup_memory_id(&self, memory_id: i64) -> Option<&EvidenceEntry> {
+        let alias = self.id_to_alias.get(&memory_id)?;
+        self.entries_by_alias.get(alias)
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = &EvidenceEntry> {
+        self.entries_by_alias.values()
+    }
+
+    /// Resolve ordinal aliases `[N]` matching registered aliases into canonical `[mem:ID]`.
+    pub fn resolve_aliases_in_text(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'[' {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > i + 1 && j < bytes.len() && bytes[j] == b']' {
+                    if let Ok(alias) = text[i + 1..j].parse::<u32>() {
+                        if let Some(entry) = self.entries_by_alias.get(&alias) {
+                            out.push_str(&format!("[mem:{}]", entry.memory_id));
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+}
+
+/// Configuration policy for deterministic post-generation verification (P1.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifierPolicy {
+    pub allow_auto_repair: bool,
+    pub max_edit_distance: usize,
+    pub require_citation_when_grounded: bool,
+}
+
+impl Default for VerifierPolicy {
+    fn default() -> Self {
+        Self {
+            allow_auto_repair: true,
+            max_edit_distance: 2,
+            require_citation_when_grounded: true,
+        }
+    }
+}
+
+/// Audit record for an unambiguous, policy-allowed typographical repair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpanRepair {
+    pub original: String,
+    pub replacement: String,
+    pub memory_id: i64,
+    pub edit_distance: usize,
+}
+
+/// Structured issue emitted when verification fails closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationIssue {
+    pub kind: String,
+    pub detail: String,
+}
+
+/// Tri-state result of deterministic post-generation evidence verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VerificationOutcome {
+    Verified,
+    Repairable {
+        repairs: Vec<SpanRepair>,
+        repaired_text: String,
+    },
+    Unsupported {
+        issues: Vec<VerificationIssue>,
+    },
+}
+
+/// Complete verification report with resolved logical IDs and CPU latency.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationReport {
+    pub outcome: VerificationOutcome,
+    pub resolved_citations: Vec<i64>,
+    pub elapsed_us: u64,
+}
+
+fn is_abstention_text(answer: &str) -> bool {
+    let low = answer.to_ascii_lowercase();
+    answer.contains("[mem:none]")
+        || low.contains("cannot determine")
+        || low.contains("not found in memory")
+        || low.contains("insufficient evidence")
+        || low.contains("no relevant memory")
+        || low.contains("unable to confirm")
+}
+
+fn contains_with_boundary(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let check_left = nb[0].is_ascii_alphanumeric() || nb[0] == b'_';
+    let check_right = nb[nb.len() - 1].is_ascii_alphanumeric() || nb[nb.len() - 1] == b'_';
+    let mut pos = 0usize;
+    while pos + nb.len() <= hb.len() {
+        if &hb[pos..pos + nb.len()] == nb {
+            let left_ok = !check_left
+                || pos == 0
+                || !(hb[pos - 1].is_ascii_alphanumeric() || hb[pos - 1] == b'_');
+            let end = pos + nb.len();
+            let right_ok = !check_right
+                || end == hb.len()
+                || !(hb[end].is_ascii_alphanumeric() || hb[end] == b'_');
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        pos += 1;
+    }
+    false
+}
+
+fn is_repairable_identifier(tok: &str) -> bool {
+    if tok.len() < 6 {
+        return false;
+    }
+    // Reject pure numeric values, ports, versions, and hex hashes.
+    if tok
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b':'))
+    {
+        return false;
+    }
+    if tok.len() >= 7 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    // Reject tokens looking like secret/key assignments or containing digits only mixed with hex.
+    let low = tok.to_ascii_lowercase();
+    if low.starts_with("sk-")
+        || low.starts_with("pk_")
+        || low.contains("secret")
+        || low.contains("token=")
+    {
+        return false;
+    }
+    let has_alpha = tok.bytes().any(|b| b.is_ascii_alphabetic());
+    let has_struct = tok.contains('_')
+        || tok.bytes().any(|b| b.is_ascii_uppercase())
+        || tok.bytes().all(|b| b.is_ascii_alphabetic());
+    has_alpha && has_struct && tok.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let ab: Vec<char> = a.chars().collect();
+    let bb: Vec<char> = b.chars().collect();
+    if ab.is_empty() {
+        return bb.len();
+    }
+    if bb.is_empty() {
+        return ab.len();
+    }
+    let mut prev: Vec<usize> = (0..=bb.len()).collect();
+    let mut curr = vec![0usize; bb.len() + 1];
+    for (i, &ac) in ab.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in bb.iter().enumerate() {
+            let cost = if ac == bc { 0 } else { 1 };
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[bb.len()]
+}
+
+fn extract_backticked_claims(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('`') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('`') else {
+            break;
+        };
+        let claim = after[..end].trim();
+        if !claim.is_empty() {
+            out.push(claim.to_string());
+        }
+        rest = &after[end + 1..];
+    }
+    out
+}
+
+fn collect_evidence_identifiers(evidence: &TurnEvidenceMap) -> Vec<(String, i64)> {
+    let mut seen: BTreeSet<(String, i64)> = BTreeSet::new();
+    for entry in evidence.entries() {
+        let hay = format!("{} {}", entry.symbol_path, entry.content);
+        let mut cur = String::new();
+        for ch in hay.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                cur.push(ch);
+            } else {
+                if cur.len() >= 6 && cur.bytes().any(|b| b.is_ascii_alphabetic()) {
+                    seen.insert((cur.clone(), entry.memory_id));
+                }
+                cur.clear();
+            }
+        }
+        if cur.len() >= 6 && cur.bytes().any(|b| b.is_ascii_alphabetic()) {
+            seen.insert((cur, entry.memory_id));
+        }
+    }
+    seen.into_iter().collect()
+}
+
+fn extract_citations(text: &str) -> (Vec<i64>, Vec<u32>) {
+    let mut mem_ids = Vec::new();
+    let mut aliases = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            if text[i..].starts_with("[mem:") {
+                let start = i + 5;
+                let mut j = start;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > start && j < bytes.len() && bytes[j] == b']' {
+                    if let Ok(id) = text[start..j].parse::<i64>() {
+                        mem_ids.push(id);
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            } else {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > i + 1 && j < bytes.len() && bytes[j] == b']' {
+                    if let Ok(alias) = text[i + 1..j].parse::<u32>() {
+                        aliases.push(alias);
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    (mem_ids, aliases)
+}
+
+/// Deterministically verify citations, citation-or-abstain discipline, and exact
+/// backticked claims against the turn's presented evidence (P1.5/P1.6).
+pub fn verify_answer(
+    answer: &str,
+    evidence: &TurnEvidenceMap,
+    policy: &VerifierPolicy,
+) -> VerificationReport {
+    let t0 = Instant::now();
+    let mut issues: Vec<VerificationIssue> = Vec::new();
+    let mut repairs: Vec<SpanRepair> = Vec::new();
+    let mut resolved_set: BTreeSet<i64> = BTreeSet::new();
+    let mut repaired_text = answer.to_string();
+
+    let (mem_ids, aliases) = extract_citations(answer);
+    for id in mem_ids {
+        if evidence.lookup_memory_id(id).is_some() {
+            resolved_set.insert(id);
+        } else {
+            issues.push(VerificationIssue {
+                kind: "hallucinated_citation".to_string(),
+                detail: format!("[mem:{id}] was not presented in this turn"),
+            });
+        }
+    }
+    for alias in aliases {
+        if let Some(entry) = evidence.lookup_alias(alias) {
+            resolved_set.insert(entry.memory_id);
+        } else {
+            issues.push(VerificationIssue {
+                kind: "invalid_alias".to_string(),
+                detail: format!("[{alias}] does not map to any presented evidence"),
+            });
+        }
+    }
+
+    let abstained = is_abstention_text(answer);
+    if policy.require_citation_when_grounded
+        && !evidence.is_empty()
+        && resolved_set.is_empty()
+        && !abstained
+    {
+        issues.push(VerificationIssue {
+            kind: "missing_citation".to_string(),
+            detail: "evidence was presented but answer has neither a valid citation nor [mem:none]"
+                .to_string(),
+        });
+    }
+
+    let combined_hay: String = evidence
+        .entries()
+        .map(|e| format!("{}\n{}", e.symbol_path, e.content))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let evidence_idents = collect_evidence_identifiers(evidence);
+
+    for claim in extract_backticked_claims(answer) {
+        if contains_with_boundary(&combined_hay, &claim) {
+            continue;
+        }
+        if policy.allow_auto_repair && is_repairable_identifier(&claim) {
+            let mut best_dist = usize::MAX;
+            let mut matches: Vec<(&str, i64)> = Vec::new();
+            let mut seen_toks: BTreeSet<&str> = BTreeSet::new();
+            for (cand, mid) in &evidence_idents {
+                let d = levenshtein(&claim, cand);
+                if d == 0 || d > policy.max_edit_distance {
+                    continue;
+                }
+                if d < best_dist {
+                    best_dist = d;
+                    matches.clear();
+                    seen_toks.clear();
+                    seen_toks.insert(cand.as_str());
+                    matches.push((cand.as_str(), *mid));
+                } else if d == best_dist && seen_toks.insert(cand.as_str()) {
+                    matches.push((cand.as_str(), *mid));
+                }
+            }
+            if matches.len() == 1 {
+                let (replacement, memory_id) = matches[0];
+                repaired_text = repaired_text.replace(&claim, replacement);
+                repairs.push(SpanRepair {
+                    original: claim,
+                    replacement: replacement.to_string(),
+                    memory_id,
+                    edit_distance: best_dist,
+                });
+                continue;
+            }
+        }
+        issues.push(VerificationIssue {
+            kind: "unsupported_claim".to_string(),
+            detail: format!("exact claim `{claim}` not found in presented evidence"),
+        });
+    }
+
+    let outcome = if !issues.is_empty() {
+        VerificationOutcome::Unsupported { issues }
+    } else if !repairs.is_empty() {
+        VerificationOutcome::Repairable {
+            repairs,
+            repaired_text,
+        }
+    } else {
+        VerificationOutcome::Verified
+    };
+
+    VerificationReport {
+        outcome,
+        resolved_citations: resolved_set.into_iter().collect(),
+        elapsed_us: t0.elapsed().as_micros() as u64,
+    }
+}

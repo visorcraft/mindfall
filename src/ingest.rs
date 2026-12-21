@@ -6,12 +6,51 @@ use std::process::Command;
 use mongreldb_core::query::{Condition, Query};
 use mongreldb_core::{EmbeddingProvider, EmbeddingRequest, ExecutionControl, Value};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::error::{MindfallError, Result};
+use crate::retrieval::{insert_edge_batch, EdgeInput};
 use crate::schema::{mem_col, MEMORIES_TABLE, VALID_OPEN_END};
 use crate::store::{MemoryInput, MemoryRecord, MindfallStore};
 use crate::tokenizer::encode_boosted_sparse_terms;
+
+/// Compute lowercase hex SHA-256 content digest for content-addressed ingest (P2.1).
+pub fn content_sha256_hex(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Declaration-aware chunk preserving symbol identity, parent scope, and line span (P2.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuralChunk {
+    pub symbol_path: String,
+    pub symbol_name: Option<String>,
+    pub parent_symbol: Option<String>,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub content: String,
+    pub content_sha256: String,
+}
+
+/// Summary returned by `sync_repo_structural_with_edges` (P2.1/P2.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuralSyncReport {
+    pub repo_root: String,
+    pub files_scanned: usize,
+    pub incomplete_scan: bool,
+    pub chunks_inserted: usize,
+    pub chunks_unchanged: usize,
+    pub chunks_superseded: usize,
+    pub chunks_renamed: usize,
+    pub chunks_deleted: usize,
+    pub embeddings_computed: usize,
+    pub edges_inserted: usize,
+}
 
 /// Sentinel sparse term ID marking v2 full-width `term_id()` + exact-symbol-boosted
 /// encodings so `sync_repo` can upgrade legacy 24-bit sparse indexes once without re-embedding.
@@ -462,5 +501,528 @@ pub fn sync_repo(
         chunks_superseded,
         chunks_unchanged,
         chunks_deleted,
+    })
+}
+
+fn extract_ident_after(line: &str, keyword: &str) -> Option<String> {
+    let rest = line.strip_prefix(keyword)?;
+    let ident: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if ident.is_empty() {
+        None
+    } else {
+        Some(ident)
+    }
+}
+
+fn detect_declaration_name(rel_path: &str, raw_line: &str) -> Option<String> {
+    let line = raw_line.trim();
+    if rel_path.ends_with(".rs") {
+        let stripped = line
+            .strip_prefix("pub(crate) ")
+            .or_else(|| line.strip_prefix("pub(super) "))
+            .or_else(|| line.strip_prefix("pub "))
+            .unwrap_or(line);
+        let stripped = stripped
+            .strip_prefix("async ")
+            .or_else(|| stripped.strip_prefix("unsafe "))
+            .unwrap_or(stripped);
+        for kw in ["fn ", "struct ", "enum ", "trait ", "mod "] {
+            if let Some(id) = extract_ident_after(stripped, kw) {
+                return Some(id);
+            }
+        }
+        if let Some(rest) = stripped.strip_prefix("impl ") {
+            let after_gen = if let Some(lt) = rest.strip_prefix('<') {
+                lt.split_once('>').map(|(_, r)| r.trim()).unwrap_or(rest)
+            } else {
+                rest
+            };
+            let target = after_gen
+                .split_once(" for ")
+                .map(|(_, r)| r.trim())
+                .unwrap_or(after_gen);
+            let name: String = target
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                return Some(format!("impl_{name}"));
+            }
+        }
+    } else if rel_path.ends_with(".py") {
+        let stripped = line.strip_prefix("async ").unwrap_or(line);
+        for kw in ["def ", "class "] {
+            if let Some(id) = extract_ident_after(stripped, kw) {
+                return Some(id);
+            }
+        }
+    } else if rel_path.ends_with(".ts")
+        || rel_path.ends_with(".tsx")
+        || rel_path.ends_with(".js")
+        || rel_path.ends_with(".jsx")
+    {
+        let stripped = line
+            .strip_prefix("export default ")
+            .or_else(|| line.strip_prefix("export "))
+            .unwrap_or(line);
+        let stripped = stripped.strip_prefix("async ").unwrap_or(stripped);
+        for kw in ["function ", "class ", "interface ", "type "] {
+            if let Some(id) = extract_ident_after(stripped, kw) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+/// Extract lightweight import targets for populating `imports` edges (P2.2).
+pub fn extract_file_imports(rel_path: &str, source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in source.lines() {
+        let line = raw_line.trim();
+        if rel_path.ends_with(".rs") {
+            if let Some(rest) = line.strip_prefix("use ") {
+                if let Some((path_part, _)) = rest.split_once(';') {
+                    let target = path_part.trim();
+                    if !target.is_empty() && !out.contains(&target.to_string()) {
+                        out.push(target.to_string());
+                    }
+                }
+            }
+        } else if rel_path.ends_with(".py") {
+            if let Some(rest) = line.strip_prefix("import ") {
+                let target = rest.split([' ', ',']).next().unwrap_or("").trim();
+                if !target.is_empty() && !out.contains(&target.to_string()) {
+                    out.push(target.to_string());
+                }
+            } else if let Some(rest) = line.strip_prefix("from ") {
+                let target = rest.split_whitespace().next().unwrap_or("").trim();
+                if !target.is_empty() && !out.contains(&target.to_string()) {
+                    out.push(target.to_string());
+                }
+            }
+        } else if (rel_path.ends_with(".ts")
+            || rel_path.ends_with(".tsx")
+            || rel_path.ends_with(".js")
+            || rel_path.ends_with(".jsx"))
+            && line.starts_with("import ")
+        {
+            if let Some((_, after_from)) = line.split_once(" from ") {
+                let target = after_from
+                    .trim()
+                    .trim_end_matches(';')
+                    .trim_matches(['"', '\'']);
+                if !target.is_empty() && !out.contains(&target.to_string()) {
+                    out.push(target.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Split source text along declaration boundaries while keeping declarations `<= max_lines`
+/// intact and splitting oversized declarations into bounded line windows (P2.1).
+pub fn chunk_source_declaration_aware(
+    rel_path: &str,
+    source: &str,
+    max_lines: usize,
+) -> Vec<StructuralChunk> {
+    let cap = max_lines.max(4);
+    let lines: Vec<&str> = source.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+
+    // Identify start line indices of top-level declarations (indent <= 4 for methods inside impl/class? keep top-level = indent 0).
+    let mut starts: Vec<(usize, Option<String>)> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let indent = line
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count();
+        if indent == 0 {
+            if let Some(name) = detect_declaration_name(rel_path, line) {
+                starts.push((idx, Some(name)));
+            }
+        }
+    }
+
+    let mut sections: Vec<(usize, usize, Option<String>)> = Vec::new();
+    if starts.is_empty() {
+        sections.push((0, lines.len(), None));
+    } else {
+        if starts[0].0 > 0 {
+            sections.push((0, starts[0].0, None));
+        }
+        for (k, (st, name)) in starts.iter().enumerate() {
+            let end = starts.get(k + 1).map(|(ns, _)| *ns).unwrap_or(lines.len());
+            if end > *st {
+                sections.push((*st, end, name.clone()));
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (st, end, decl_name) in sections {
+        let mut cursor = st;
+        let mut part = 0usize;
+        while cursor < end {
+            let win_end = (cursor + cap).min(end);
+            let body = lines[cursor..win_end].join("\n");
+            let header = format!("file: {rel_path} (lines {}-{})", cursor + 1, win_end);
+            let content = format!("{header}\n{body}");
+            let sha = content_sha256_hex(&content);
+            let symbol_path = match (&decl_name, end - st > cap) {
+                (Some(n), false) => format!("{rel_path}::{n}"),
+                (Some(n), true) => format!("{rel_path}::{n}#part{part}"),
+                (None, _) => format!("{rel_path}#chunk{part}"),
+            };
+            let parent_symbol = if decl_name.is_some() {
+                Some(rel_path.to_string())
+            } else {
+                None
+            };
+            out.push(StructuralChunk {
+                symbol_path,
+                symbol_name: decl_name.clone(),
+                parent_symbol,
+                start_line: cursor + 1,
+                end_line: win_end,
+                content,
+                content_sha256: sha,
+            });
+            cursor = win_end;
+            part += 1;
+        }
+    }
+    out
+}
+
+/// Content-addressed, declaration-aware incremental repository sync populating
+/// typed structural edges (`parent_of`, `defines`, `imports`, `supersedes`) (P2.1/P2.2).
+///
+/// Unchanged content is never re-embedded, renames preserve `origin_lineage_id`,
+/// and partial/unreadable scans never trigger deletions.
+pub fn sync_repo_structural_with_edges(
+    store: &MindfallStore,
+    embedder: &dyn EmbeddingProvider,
+    repo_root: impl AsRef<Path>,
+    tenant_id: i64,
+    repo_id: i64,
+    now_ns: i64,
+) -> Result<StructuralSyncReport> {
+    let repo_root = repo_root.as_ref();
+    let (rel_paths, mut incomplete_scan) = list_repo_files(repo_root)?;
+    store.enable_edges_table()?;
+
+    // Load active scoped records.
+    let existing_rows = store.db().query_for_current_principal(
+        MEMORIES_TABLE,
+        &Query {
+            conditions: vec![
+                Condition::BitmapEq {
+                    column_id: mem_col::TENANT_ID,
+                    value: tenant_id.to_be_bytes().to_vec(),
+                },
+                Condition::BitmapEq {
+                    column_id: mem_col::REPO_ID,
+                    value: repo_id.to_be_bytes().to_vec(),
+                },
+                Condition::BitmapEq {
+                    column_id: mem_col::STATE,
+                    value: b"active".to_vec(),
+                },
+            ],
+            limit: None,
+            offset: 0,
+        },
+        None,
+    )?;
+
+    let mut active_by_sym: BTreeMap<String, MemoryRecord> = BTreeMap::new();
+    let mut active_by_body_sha: HashMap<String, MemoryRecord> = HashMap::new();
+    for row in &existing_rows {
+        if let Some(rec) = MemoryRecord::from_row(row) {
+            if rec.memory_kind == "code" || rec.memory_kind == "file" {
+                let body = rec
+                    .content
+                    .split_once('\n')
+                    .map(|(_, b)| b)
+                    .unwrap_or(&rec.content);
+                active_by_body_sha.insert(content_sha256_hex(body), rec.clone());
+                active_by_sym.insert(rec.symbol_path.clone(), rec);
+            }
+        }
+    }
+
+    let mut files_scanned = 0usize;
+    let mut desired_chunks: Vec<(String, StructuralChunk)> = Vec::new();
+    let mut file_imports: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut file_node_ids: HashMap<String, i64> = HashMap::new();
+    let mut sym_to_id: HashMap<String, i64> = HashMap::new();
+
+    for rel in &rel_paths {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let full = repo_root.join(rel);
+        let bytes = match fs::read(&full) {
+            Ok(b) => b,
+            Err(_) => {
+                incomplete_scan = true;
+                continue;
+            }
+        };
+        if !is_probably_text(&bytes) {
+            continue;
+        }
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(s) => s,
+            Err(_) => {
+                incomplete_scan = true;
+                continue;
+            }
+        };
+        files_scanned += 1;
+        let imports = extract_file_imports(&rel_str, text);
+        if !imports.is_empty() {
+            file_imports.insert(rel_str.clone(), imports);
+        }
+        for chunk in chunk_source_declaration_aware(&rel_str, text, 60) {
+            desired_chunks.push((rel_str.clone(), chunk));
+        }
+    }
+
+    let mut desired_syms: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (_, ch) in &desired_chunks {
+        desired_syms.insert(ch.symbol_path.clone());
+    }
+
+    let mut chunks_unchanged = 0usize;
+    let mut chunks_inserted = 0usize;
+    let mut chunks_superseded = 0usize;
+    let mut chunks_renamed = 0usize;
+    let mut embeddings_computed = 0usize;
+    let mut edges: Vec<EdgeInput> = Vec::new();
+    let mut push_edge = |src: i64, dst: i64, kind: &str| {
+        edges.push(EdgeInput {
+            edge_id: 0,
+            tenant_id,
+            repo_id,
+            src_memory_id: src,
+            dst_memory_id: dst,
+            edge_kind: kind.to_string(),
+            weight: 1.0,
+            valid_from_ts: now_ns,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: now_ns,
+        });
+    };
+
+    let control = ExecutionControl::new(None);
+    let mut embed_texts_batch: Vec<(String, StructuralChunk, Option<MemoryRecord>, bool)> =
+        Vec::new();
+
+    // Ensure one active file-level node per scanned file for structural edges.
+    for rel in &rel_paths {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if !desired_chunks.iter().any(|(r, _)| r == &rel_str) {
+            continue;
+        }
+        if let Some(existing_file) = active_by_sym.get(&rel_str) {
+            file_node_ids.insert(rel_str.clone(), existing_file.id);
+        } else {
+            let fid = store.next_memory_id();
+            let content = format!("file: {rel_str}");
+            let emb = embedder
+                .embed(EmbeddingRequest {
+                    texts: &[content.as_str()],
+                    control: &control,
+                    trace_id: "mindfall-structural-file",
+                })?
+                .vectors
+                .into_iter()
+                .next();
+            embeddings_computed += usize::from(emb.is_some());
+            store.insert_memory(&MemoryInput {
+                id: fid,
+                tenant_id,
+                repo_id,
+                state: "active".into(),
+                memory_kind: "file".into(),
+                origin_lineage_id: fid,
+                symbol_path: rel_str.clone(),
+                content: content.clone(),
+                dense_vec: emb,
+                sparse_terms: encode_sparse_terms(&content),
+                valid_from_ts: now_ns,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: now_ns,
+                superseded_by: None,
+            })?;
+            file_node_ids.insert(rel_str, fid);
+        }
+    }
+
+    for (rel_str, ch) in desired_chunks {
+        let body = ch
+            .content
+            .split_once('\n')
+            .map(|(_, b)| b)
+            .unwrap_or(&ch.content);
+        let body_sha = content_sha256_hex(body);
+
+        if let Some(existing) = active_by_sym.get(&ch.symbol_path) {
+            if content_sha256_hex(&existing.content) == ch.content_sha256 {
+                chunks_unchanged += 1;
+                sym_to_id.insert(ch.symbol_path.clone(), existing.id);
+                continue;
+            }
+            embed_texts_batch.push((rel_str, ch, Some(existing.clone()), false));
+            continue;
+        }
+        // Check rename continuity via matching body SHA-256 on a disappeared symbol.
+        if let Some(prev) = active_by_body_sha.get(&body_sha) {
+            if !desired_syms.contains(&prev.symbol_path) {
+                embed_texts_batch.push((rel_str, ch, Some(prev.clone()), true));
+                continue;
+            }
+        }
+        embed_texts_batch.push((rel_str, ch, None, false));
+    }
+
+    // Batch embed strictly changed/new/renamed chunks (zero re-embedding for unchanged!).
+    for batch in embed_texts_batch.chunks(EMBED_BATCH_SIZE) {
+        let texts: Vec<&str> = batch
+            .iter()
+            .map(|(_, ch, _, _)| ch.content.as_str())
+            .collect();
+        let vecs = embedder
+            .embed(EmbeddingRequest {
+                texts: &texts,
+                control: &control,
+                trace_id: "mindfall-structural-sync",
+            })?
+            .vectors;
+        if vecs.len() != batch.len() {
+            return Err(MindfallError::Runtime(format!(
+                "embedding provider returned {} vectors for {} chunks",
+                vecs.len(),
+                batch.len()
+            )));
+        }
+        embeddings_computed += vecs.len();
+        for ((rel_str, ch, prev_opt, is_rename), dense) in batch.iter().zip(vecs) {
+            let new_id = store.next_memory_id();
+            let lineage = prev_opt
+                .as_ref()
+                .map(|p| p.origin_lineage_id)
+                .unwrap_or(new_id);
+            let input = MemoryInput {
+                id: new_id,
+                tenant_id,
+                repo_id,
+                state: "active".into(),
+                memory_kind: "code".into(),
+                origin_lineage_id: lineage,
+                symbol_path: ch.symbol_path.clone(),
+                content: ch.content.clone(),
+                dense_vec: Some(dense),
+                sparse_terms: encode_sparse_terms(&ch.content),
+                valid_from_ts: now_ns,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: now_ns,
+                superseded_by: None,
+            };
+            if let Some(prev) = prev_opt {
+                store.supersede_memory(prev.id, &input, now_ns)?;
+                push_edge(new_id, prev.id, "supersedes");
+                if *is_rename {
+                    chunks_renamed += 1;
+                } else {
+                    chunks_superseded += 1;
+                }
+            } else {
+                store.insert_memory(&input)?;
+                chunks_inserted += 1;
+            }
+            sym_to_id.insert(ch.symbol_path.clone(), new_id);
+            if let Some(&fid) = file_node_ids.get(rel_str) {
+                push_edge(fid, new_id, "defines");
+                push_edge(new_id, fid, "parent_of");
+            }
+        }
+    }
+
+    // Populate `imports` edges between scanned files when target matches a path stem.
+    for (src_rel, imps) in &file_imports {
+        let Some(&src_id) = file_node_ids.get(src_rel) else {
+            continue;
+        };
+        for imp in imps {
+            let needle = imp
+                .rsplit("::")
+                .next()
+                .unwrap_or(imp)
+                .trim_start_matches("./");
+            for (dst_rel, &dst_id) in &file_node_ids {
+                if dst_rel == src_rel {
+                    continue;
+                }
+                let stem = Path::new(dst_rel)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                if !needle.is_empty() && stem == needle {
+                    push_edge(src_id, dst_id, "imports");
+                }
+            }
+        }
+    }
+
+    let mut chunks_deleted = 0usize;
+    if !incomplete_scan {
+        let renamed_old_ids: std::collections::HashSet<i64> = embed_texts_batch
+            .iter()
+            .filter_map(|(_, _, prev, is_rename)| {
+                if *is_rename {
+                    prev.as_ref().map(|p| p.id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (sym, old) in &active_by_sym {
+            if old.memory_kind == "file" {
+                continue;
+            }
+            if !desired_syms.contains(sym) && !renamed_old_ids.contains(&old.id) {
+                store.retire_memory(old.id, now_ns)?;
+                chunks_deleted += 1;
+            }
+        }
+    }
+
+    let edges_inserted = edges.len();
+    if !edges.is_empty() {
+        for edge in &mut edges {
+            edge.edge_id = store.try_next_memory_id()?;
+        }
+        insert_edge_batch(store, &edges)?;
+    }
+
+    Ok(StructuralSyncReport {
+        repo_root: repo_root.display().to_string(),
+        files_scanned,
+        incomplete_scan,
+        chunks_inserted,
+        chunks_unchanged,
+        chunks_superseded,
+        chunks_renamed,
+        chunks_deleted,
+        embeddings_computed,
+        edges_inserted,
     })
 }

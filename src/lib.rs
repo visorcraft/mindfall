@@ -1,23 +1,158 @@
+pub mod adaptation_gate;
+pub mod adaptive_router;
+pub mod attribution;
+pub mod batch_replay;
+pub mod canary;
+pub mod capability;
+pub mod cartridge;
+pub mod contracts;
+pub mod decode_txn;
 pub mod embedder;
 pub mod error;
+pub mod evidence_compress;
+pub mod evidence_ir;
+pub mod hierarchical_route;
 pub mod ingest;
+pub mod kv_economics;
+pub mod ledger;
+pub mod literal_handoff;
+pub mod literal_vm;
+pub mod memo_retrieval;
+pub mod memory_os;
+pub mod memory_page;
+pub mod multi_vec;
+pub mod multimodal_evidence;
+pub mod page_lifecycle;
+pub mod pipeline_scheduler;
 pub mod protocol;
+pub mod recall_bridge;
 pub mod reranker;
 pub mod retrieval;
 pub mod runtime;
 pub mod schema;
+pub mod segmented_kv;
+pub mod session;
+pub mod sovereign;
 pub mod store;
+pub mod structural;
+pub mod temporal;
+pub mod time_travel;
 pub mod tokenizer;
+pub mod tool_archive;
+pub mod verifier;
+pub mod working_set;
 
-pub use embedder::CandleBertEmbeddingProvider;
-pub use error::{MindfallError, Result};
-pub use ingest::{ingest_repo, sync_repo, IngestReport};
-pub use protocol::{
-    MemRetireOp, MemoryControlOp, ProtocolContext, ProtocolExecutor, ProtocolOutcome, QueryMode,
+pub use adaptation_gate::{
+    evaluate_release_scorecard, evaluate_shadow_adaptation, AdaptationDecision, AdaptationSnapshot,
+    Approach1Metrics, Approach2Metrics, ReleaseGateOutcome, ReleaseGateScorecard,
 };
-pub use reranker::{CandleCrossEncoderReranker, LexicalSymbolReranker, RerankCandidate, Reranker};
+
+pub use adaptive_router::{
+    choose_execution_route, AdaptiveRoutingPolicy, ExecutionRoute, RoutingSignals,
+};
+pub use attribution::{
+    export_span_attributions, verify_attribution_grounding, AttributionAuditReport,
+    RawAttributionWeight, SpanAttribution,
+};
+pub use batch_replay::{
+    execute_batch_replay_request, run_batch_exec_jsonl, BatchReplayRequest, BatchReplayResponse,
+    SimulatedMutationOutcome,
+};
+pub use canary::{
+    default_canary_20_questions, run_canary_suite, AnswerCache, AnswerCacheKey, CachedAnswer,
+    CanaryQuestion, CanaryReport, CanaryResult,
+};
+pub use capability::{
+    check_row_eligibility, close_interval_end, CapabilityIssuer, CapabilityKey, MemoryCapability,
+    MintRequest, PermittedOps, TurnAuthContext,
+};
+pub use cartridge::{
+    pack_hot_cartridge, unpack_and_verify_cartridge, CartridgeEntry, CartridgeHeader,
+    HotMemoryCartridge, CARTRIDGE_FORMAT_VERSION,
+};
+pub use contracts::{
+    BoltTopologyContract, CapabilityManifest, EmbedderFingerprint, ObservedRuntimeSpec,
+    RepoRevisions,
+};
+pub use decode_txn::{
+    BranchKind, CommittedEvent, DecodeCheckpoint, DecodeState, DecodeTransactionManager, RingEntry,
+    RingSlotUndo,
+};
+pub use embedder::{
+    audit_chunk_truncation_with_tokenizer, CandleBertEmbeddingProvider, ChunkTruncationReport,
+};
+pub use error::{MindfallError, Result};
+pub use evidence_compress::{
+    compress_evidence_hits, CompressedEvidenceItem, CompressionReport, CompressionStrategy,
+    EvidenceSourceHit,
+};
+pub use evidence_ir::{EvidenceIr, EvidenceSpan, EvidenceTrie, TrieCheckpoint};
+pub use hierarchical_route::{
+    route_authorized_shards, HierarchicalRoutePlan, NamespaceShard, ShardRouteQuery,
+};
+pub use ingest::{
+    chunk_source_declaration_aware, content_sha256_hex, extract_file_imports, ingest_repo,
+    sync_repo, sync_repo_structural_with_edges, IngestReport, StructuralChunk,
+    StructuralSyncReport,
+};
+pub use kv_economics::{
+    estimate_kv_storage, rebase_partial_rope_key, BoltKvGeometry, KvParitySummary,
+    KvStorageEstimate,
+};
+pub use ledger::{
+    ChainVerificationReport, LedgerDecision, LedgerEntry, LedgerHead, LedgerRecordInput,
+    OpIdentity, TurnLedger, TURN_LEDGER_FILENAME, TURN_LEDGER_HEAD_FILENAME,
+};
+pub use literal_handoff::{
+    decide_multi_hop_refresh, execute_literal_handoff, verify_post_handoff_prefix,
+    LiteralHandoffPlan, LiteralHandoffState, RefreshDecision, RefreshPolicy, RefreshSignals,
+};
+pub use literal_vm::{
+    execute_literal_vm, extract_write_side_literals, AuthorizedLiteralSource, ExtractedLiteral,
+    LiteralSlotKind, LiteralVmOp, LiteralVmOutput,
+};
+pub use memo_retrieval::{
+    should_admit_speculative_branch, BranchAdmissionParams, CanonicalRetrievalKey,
+    MemoizedRetrievalResult, RetrievalMemoCache,
+};
+pub use memory_os::{
+    estimate_residency_value, plan_sleep_maintenance, ArtifactTier, ResidencyEntry,
+    ResidencyWeights, SleepBudget, SleepPlan,
+};
+pub use memory_page::{
+    sha256_bytes_hex, MemoryPageManifest, MemoryPageStore, PagePayload, PageTransport,
+};
+pub use multi_vec::{
+    compare_single_vs_multi_vector, l2_normalize, maxsim_score, rank_multi_vector_pool,
+    LabeledVector, MultiVectorDoc, MultiVectorEvalSummary, MultiVectorQuery, VectorViewKind,
+};
+pub use multimodal_evidence::{
+    archive_multimodal_evidence, query_multimodal_evidence, MediaModality, MultimodalEvidenceInput,
+    MultimodalEvidenceRecord,
+};
+pub use page_lifecycle::{
+    validate_header_before_map, ManagedMemoryPage, PageLeaseHandle, PageSecurityHeader, PageState,
+};
+pub use pipeline_scheduler::{
+    OverlapTelemetry, PipelineScheduler, PrefetchTaskSpec, PrefetchTaskState,
+};
+pub use protocol::{
+    count_exact_atom_matches, exact_atom_matches_bytes, extract_exact_atoms, CountGroupBy,
+    CountUnit, ExactAtom, ExactQueryKind, MemCountOp, MemRetireOp, MemoryControlOp,
+    ProtocolContext, ProtocolExecutor, ProtocolOutcome, QueryMode,
+};
+pub use recall_bridge::{
+    execute_recall_bridge, DerivedReplicaWatermark, RecallBridgeHit, RecallBridgeRequest,
+    RecallBridgeResponse,
+};
+pub use reranker::{
+    classify_query_domain, rerank_domain_safe, select_dynamic_rerank_pool,
+    CandleCrossEncoderReranker, DomainSafeRerankerConfig, LexicalSymbolReranker, QueryDomain,
+    RerankCandidate, Reranker,
+};
 pub use retrieval::{
-    compare_quantizers, evaluate_utility_replay, expand_bounded_ppr, expand_one_hop, EdgeInput,
+    compare_quantizers, evaluate_utility_replay, expand_bounded_ppr, expand_one_hop, rrf_fuse,
+    select_coverage_under_budget, CodeBm25Index, CoverageCandidate, CoverageParams, EdgeInput,
     GraphAuthFilter, GraphHit, PprParams, RaBitQIndex, ReplayEvent, UtilityPolicy,
     UtilityReplayReport,
 };
@@ -26,4 +161,42 @@ pub use runtime::{
     RuntimeConfig, RuntimeTurnOutput, ScriptedLlamaBackend, TriPiBackend, TriPiConfig,
     TriPiContinuationMode, TriPiMode, TriPiServerEndpoint,
 };
-pub use store::{MemoryInput, MemoryRecord, MindfallSearch, MindfallStore};
+pub use segmented_kv::{
+    build_segmented_attention_mask, can_attend, validate_segmented_layout, KvSegmentKind,
+    KvSegmentSpan,
+};
+pub use session::{PrefixCheckpoint, ReuseDecision, SessionEntry, SessionKey, SessionStore};
+pub use sovereign::{
+    evaluate_cdc_catchup, reconcile_offline_journals, redact_secrets, resolve_git_timestamp,
+    CdcCatchupDecision, ChangeConsumerWatermark, GitCommitRecord, GitTimeResolution,
+    OfflineJournalEntry, ReconcileConflict, ReconcileReport, RedactionReport,
+};
+pub use store::{
+    ConflictKind, MemoryInput, MemoryRecord, MindfallSearch, MindfallStore, MutationConflict,
+    TurnSnapshot, EMBEDDER_FP_FILENAME, ID_SEQ_FILENAME,
+};
+pub use structural::{
+    certify_exact_atom_coverage, plan_selectivity_order, score_structural_candidates,
+    CoverageCertificate, SelectivityStep, StructuralCandidate, StructuralMetadata,
+    StructuralQueryConstraints,
+};
+pub use temporal::{
+    build_authorized_inventory, expand_code_query_terms, parse_temporal_expr,
+    suggest_symbols_after_miss, AuthorizedInventory, SymbolSuggestion,
+};
+pub use time_travel::{
+    compare_revisions_at_timestamps, explain_temporal_selection, RevisionDiff,
+    TemporalCandidateView, TimeTravelDecision,
+};
+pub use tool_archive::{
+    archive_tool_output, find_first_failing_tool_run, find_last_successful_tool_run,
+    search_tool_diagnostics, ToolArchiveReceipt, ToolInvocationInput, ToolOutputMatch,
+    ToolTrustLevel,
+};
+pub use verifier::{
+    verify_answer, EvidenceEntry, SpanRepair, TurnEvidenceMap, VerificationIssue,
+    VerificationOutcome, VerificationReport, VerifierPolicy,
+};
+pub use working_set::{
+    WorkingSetBudget, WorkingSetController, WorkingSetEntry, WorkingSetEvictionEvent,
+};

@@ -23,36 +23,36 @@ _I64_MIN = -(1 << 63)
 _I64_MAX = (1 << 63) - 1
 _UNCLOSED_MEM_RESULT_RE = re.compile(r"<mem_result(?=[\s/>]|$)", re.DOTALL)
 _UNCLOSED_MEM_CONTROL_RE = re.compile(
-    r'<mem_(?:query|write|supersede|retire)(?=[\s/>]|$)(?:"[^"]*"|[^>])*>.*$',
+    r'<mem_(?:query|write|supersede|retire)(?=[\s/>]|$)(?:"[^"]*"|[^">])*>.*$',
     re.DOTALL,
 )
 
 # Special memory-control tags used by Approach 1
 MEM_QUERY_OPEN_RE = re.compile(
-    r'<mem_query(?=\s|/?>)(?P<attrs>(?:"[^"]*"|[^>])*)>', re.DOTALL
+    r'<mem_query(?=\s|/?>)(?P<attrs>(?:"[^"]*"|[^">])*)>', re.DOTALL
 )
 MEM_QUERY_FULL_RE = re.compile(
-    r'<mem_query(?=\s|/?>)(?P<attrs>(?:"[^"]*"|[^>])*)>(?P<body>.*?)</mem_query>',
+    r'<mem_query(?=\s|/?>)(?P<attrs>(?:"[^"]*"|[^">])*)>(?P<body>.*?)</mem_query>',
     re.DOTALL,
 )
 MEM_RESULT_FULL_RE = re.compile(
-    r'<mem_result(?=\s|/?>)(?P<attrs>(?:"[^"]*"|[^>])*?)(?:/>|>(?P<body>.*?)</mem_result>)',
+    r'<mem_result(?=\s|/?>)(?P<attrs>(?:"[^"]*"|[^">])*?)(?:/>|>(?P<body>.*?)</mem_result>)',
     re.DOTALL,
 )
 MEM_WRITE_FULL_RE = re.compile(
-    r'<mem_write(?=\s|/?>)(?P<attrs>(?:"[^"]*"|[^>])*)>(?P<body>.*?)</mem_write>',
+    r'<mem_write(?=\s|/?>)(?P<attrs>(?:"[^"]*"|[^">])*)>(?P<body>.*?)</mem_write>',
     re.DOTALL,
 )
 MEM_SUPERSEDE_FULL_RE = re.compile(
-    r'<mem_supersede(?=\s|/?>)(?P<attrs>(?:"[^"]*"|[^>])*?)(?:/>|>(?P<body>.*?)</mem_supersede>)',
+    r'<mem_supersede(?=\s|/?>)(?P<attrs>(?:"[^"]*"|[^">])*?)(?:/>|>(?P<body>.*?)</mem_supersede>)',
     re.DOTALL,
 )
 MEM_RETIRE_FULL_RE = re.compile(
-    r'<mem_retire(?=\s|/?>)(?P<attrs>(?:"[^"]*"|[^>])*?)(?:/>|>(?P<body>.*?)</mem_retire>)',
+    r'<mem_retire(?=\s|/?>)(?P<attrs>(?:"[^"]*"|[^">])*?)(?:/>|>(?P<body>.*?)</mem_retire>)',
     re.DOTALL,
 )
 MEM_RETIRE_OPEN_RE = re.compile(
-    r'<mem_retire(?=\s|/?>)(?P<attrs>(?:"[^"]*"|[^>])*)>',
+    r'<mem_retire(?=\s|/?>)(?P<attrs>(?:"[^"]*"|[^">])*)>',
     re.DOTALL,
 )
 MEM_NOOP_RE = re.compile(r"<mem_noop\s*/>")

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use mongreldb_core::query::{Condition, Query, VectorMetric};
 use mongreldb_core::{Row, Value};
@@ -1208,4 +1208,209 @@ fn run_single_policy_replay(
 
     let n = events.len() as f64;
     Ok((sum_mrr / n, sum_recall / n, sum_ndcg / n))
+}
+
+// ============================================================================
+// (d) P1.8 Deterministic code-aware BM25, RRF fusion & budgeted coverage
+// ============================================================================
+
+/// Deterministic code-aware BM25 index (`k1 = 1.5`, `b = 0.75`) with
+/// query-side IDF and `(desc score, asc id)` tie-breaking (P1.8).
+#[derive(Debug, Clone)]
+pub struct CodeBm25Index {
+    k1: f64,
+    b: f64,
+    docs: Vec<(i64, HashMap<String, usize>, usize)>,
+    df: HashMap<String, usize>,
+    avgdl: f64,
+}
+
+impl CodeBm25Index {
+    pub fn build(records: &[(i64, &str)]) -> Self {
+        Self::build_with_params(records, 1.5, 0.75)
+    }
+
+    pub fn build_with_params(records: &[(i64, &str)], k1: f64, b: f64) -> Self {
+        let mut docs = Vec::with_capacity(records.len());
+        let mut df: HashMap<String, usize> = HashMap::new();
+        let mut total_len = 0usize;
+        for &(id, text) in records {
+            let toks = crate::tokenizer::tokenize_code(text);
+            let dl = toks.len();
+            total_len += dl;
+            let mut tf: HashMap<String, usize> = HashMap::new();
+            for t in toks {
+                *tf.entry(t).or_insert(0) += 1;
+            }
+            for term in tf.keys() {
+                *df.entry(term.clone()).or_insert(0) += 1;
+            }
+            docs.push((id, tf, dl));
+        }
+        let avgdl = (total_len as f64) / (records.len().max(1) as f64);
+        Self {
+            k1,
+            b,
+            docs,
+            df,
+            avgdl: avgdl.max(1e-9),
+        }
+    }
+
+    pub fn search(&self, query: &str, top_k: usize) -> Vec<(i64, f64)> {
+        if self.docs.is_empty() || top_k == 0 {
+            return Vec::new();
+        }
+        let q_toks = crate::tokenizer::tokenize_code(query);
+        let n_docs = self.docs.len() as f64;
+        let mut scored: Vec<(i64, f64)> = Vec::new();
+        for (id, tf_map, dl) in &self.docs {
+            let mut score = 0.0;
+            for qt in &q_toks {
+                let Some(&tf) = tf_map.get(qt) else {
+                    continue;
+                };
+                let df_val = self.df.get(qt).copied().unwrap_or(0) as f64;
+                let idf = (1.0 + (n_docs - df_val + 0.5) / (df_val + 0.5)).ln();
+                let tf_f = tf as f64;
+                let denom = tf_f + self.k1 * (1.0 - self.b + self.b * (*dl as f64) / self.avgdl);
+                score += idf * (tf_f * (self.k1 + 1.0)) / denom;
+            }
+            if score > 0.0 {
+                scored.push((*id, score));
+            }
+        }
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        scored.truncate(top_k);
+        scored
+    }
+}
+
+/// Reciprocal Rank Fusion: `RRF(d) = sum_j w_j / (k + rank_j(d))` with 1-based ranks
+/// and deterministic `(desc score, asc id)` tie-breaking (P1.8).
+pub fn rrf_fuse(ranked_lists: &[(&[(i64, f64)], f64)], k: f64) -> Vec<(i64, f64)> {
+    let mut scores: HashMap<i64, f64> = HashMap::new();
+    for &(list, weight) in ranked_lists {
+        if weight == 0.0 {
+            continue;
+        }
+        for (idx, &(id, _)) in list.iter().enumerate() {
+            let rank = (idx + 1) as f64;
+            *scores.entry(id).or_insert(0.0) += weight / (k + rank);
+        }
+    }
+    let mut out: Vec<(i64, f64)> = scores.into_iter().collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+/// Candidate item for budgeted submodular coverage selection (P1.8).
+#[derive(Debug, Clone)]
+pub struct CoverageCandidate {
+    pub id: i64,
+    pub lineage_id: i64,
+    pub relevance: f64,
+    pub covered_atoms: BTreeSet<String>,
+    pub token_cost: usize,
+    pub content_terms: BTreeSet<String>,
+}
+
+/// Parameters controlling coverage, lineage diversity, relevance, redundancy, and token budget.
+#[derive(Debug, Clone, Copy)]
+pub struct CoverageParams {
+    pub lambda_lineage: f64,
+    pub mu_relevance: f64,
+    pub gamma_redundancy: f64,
+    pub token_budget: usize,
+}
+
+impl Default for CoverageParams {
+    fn default() -> Self {
+        Self {
+            lambda_lineage: 0.5,
+            mu_relevance: 0.25,
+            gamma_redundancy: 0.35,
+            token_budget: 200,
+        }
+    }
+}
+
+fn jaccard_overlap(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count() as f64;
+    let union = a.union(b).count() as f64;
+    if union == 0.0 {
+        0.0
+    } else {
+        inter / union
+    }
+}
+
+/// Greedy budgeted submodular selection maximizing marginal gain per formatted token
+/// with deterministic ascending-ID tie-breaking (P1.8).
+pub fn select_coverage_under_budget(
+    candidates: &[CoverageCandidate],
+    atom_weights: &HashMap<String, f64>,
+    params: &CoverageParams,
+) -> Vec<i64> {
+    let mut selected_ids: Vec<i64> = Vec::new();
+    let mut selected_idxs: HashSet<usize> = HashSet::new();
+    let mut covered_atoms: HashSet<&str> = HashSet::new();
+    let mut covered_lineages: HashSet<i64> = HashSet::new();
+    let mut used_tokens = 0usize;
+
+    loop {
+        let mut best: Option<(usize, f64, i64)> = None;
+        for (idx, cand) in candidates.iter().enumerate() {
+            if selected_idxs.contains(&idx) {
+                continue;
+            }
+            let cost = cand.token_cost.max(1);
+            if used_tokens.saturating_add(cost) > params.token_budget {
+                continue;
+            }
+            let atom_gain: f64 = cand
+                .covered_atoms
+                .iter()
+                .filter(|a| !covered_atoms.contains(a.as_str()))
+                .map(|a| atom_weights.get(a).copied().unwrap_or(1.0))
+                .sum();
+            let lineage_gain = if covered_lineages.contains(&cand.lineage_id) {
+                0.0
+            } else {
+                params.lambda_lineage
+            };
+            let max_redundancy = selected_idxs
+                .iter()
+                .map(|&sidx| jaccard_overlap(&cand.content_terms, &candidates[sidx].content_terms))
+                .fold(0.0f64, f64::max);
+            let marginal = atom_gain + lineage_gain + params.mu_relevance * cand.relevance
+                - params.gamma_redundancy * max_redundancy;
+            let density = marginal / (cost as f64);
+            match best {
+                None => best = Some((idx, density, cand.id)),
+                Some((_, best_d, best_id)) => {
+                    if density > best_d + 1e-12
+                        || ((density - best_d).abs() <= 1e-12 && cand.id < best_id)
+                    {
+                        best = Some((idx, density, cand.id));
+                    }
+                }
+            }
+        }
+        let Some((pick_idx, _pick_d, pick_id)) = best else {
+            break;
+        };
+        let pick = &candidates[pick_idx];
+        selected_idxs.insert(pick_idx);
+        selected_ids.push(pick_id);
+        used_tokens = used_tokens.saturating_add(pick.token_cost.max(1));
+        for a in &pick.covered_atoms {
+            covered_atoms.insert(a.as_str());
+        }
+        covered_lineages.insert(pick.lineage_id);
+    }
+    selected_ids
 }

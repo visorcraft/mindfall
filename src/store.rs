@@ -1,18 +1,56 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use mongreldb_core::auth::ColumnOperation;
+use mongreldb_core::database::ReadAuthorization;
 use mongreldb_core::query::{
-    Condition, Fusion, NamedRetriever, Query, Rerank, Retriever, SearchHit, SearchRequest,
-    SetMember, VectorMetric,
+    condition_columns, AiExecutionContext, Condition, Fusion, NamedRetriever, Query, Rerank,
+    Retriever, SearchHit, SearchRequest, SetMember, VectorMetric, MAX_FUSED_CANDIDATES,
 };
+use mongreldb_core::retention::OwnedSnapshotGuard;
 use mongreldb_core::schema::AnnQuantization;
 use mongreldb_core::{
-    Database, EmbeddingProvider, GeneratedEmbeddingSpec, Row, RowId, UpsertAction, Value,
+    Database, EmbeddingProvider, ExecutionControl, GeneratedEmbeddingSpec, Row, RowId, Snapshot,
+    UpsertAction, Value,
 };
+use serde::{Deserialize, Serialize};
 
+use crate::contracts::EmbedderFingerprint;
 use crate::error::{MindfallError, Result};
+
+/// Filename inside the store root storing the persisted `EmbedderFingerprint` (P0.5).
+pub const EMBEDDER_FP_FILENAME: &str = "_mindfall_embedder_fp.json";
+
+/// Filename inside the store root storing the durable memory ID high-water lease (P1.1).
+pub const ID_SEQ_FILENAME: &str = "_mindfall_id_seq.json";
+
+const ID_LEASE_STRIDE: i64 = 64;
+const DEFAULT_HISTORY_RETENTION_EPOCHS: u64 = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct IdSequenceState {
+    next_id: i64,
+    allocated_until: i64,
+}
+
+/// Owned MVCC read snapshot pinned for the duration of a turn (P1.2).
+pub struct TurnSnapshot {
+    snapshot: Snapshot,
+    _guard: OwnedSnapshotGuard,
+}
+
+impl TurnSnapshot {
+    pub fn snapshot(&self) -> Snapshot {
+        self.snapshot
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.snapshot.epoch.0
+    }
+}
 use crate::schema::{
     mem_col, memories_schema, memories_schema_with_options, memory_edges_schema,
     memory_stats_schema, recall_telemetry_schema, stats_col, MEMORIES_TABLE, MEMORY_EDGES_TABLE,
@@ -237,10 +275,16 @@ impl Default for MindfallSearch {
 /// Native Rust handle owning the 3-table Mindfall MongrelDB store
 /// (plus the gated `memory_edges` table when enabled).
 pub struct MindfallStore {
+    root: PathBuf,
     db: Database,
     stats_lock: Mutex<()>,
     mutation_lock: Mutex<()>,
+    id_lease_lock: Mutex<()>,
     next_id: AtomicI64,
+    allocated_until: AtomicI64,
+    id_to_rowid: Mutex<HashMap<i64, RowId>>,
+    rowid_cache_hits: AtomicU64,
+    rowid_fallback_scans: AtomicU64,
     has_generated_embeddings: bool,
 }
 
@@ -252,6 +296,23 @@ pub enum DedupWriteOutcome {
     /// Inserted new record; `collision_id` is set when another active record shares
     /// `(memory_kind, symbol_path)` with different content.
     Inserted { id: i64, collision_id: Option<i64> },
+}
+
+/// Conflict category detected prior to committing a memory mutation (P2.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictKind {
+    StaleBaseRevision,
+    DuplicateActiveSymbol,
+    ContentContradiction,
+}
+
+/// Structured conflict descriptor returned by `MindfallStore::detect_active_conflicts` (P2.8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationConflict {
+    pub kind: ConflictKind,
+    pub existing_id: i64,
+    pub symbol_path: String,
+    pub detail: String,
 }
 
 /// Summary report returned by `MindfallStore::consolidate_episodes`.
@@ -269,20 +330,104 @@ impl MindfallStore {
         Self::create_with_quantization(root, dim, AnnQuantization::Dense)
     }
 
+    fn new_store(root_buf: PathBuf, db: Database, has_generated_embeddings: bool) -> Result<Self> {
+        let initial_seq = IdSequenceState {
+            next_id: 1,
+            allocated_until: ID_LEASE_STRIDE,
+        };
+        Self::persist_id_seq(&root_buf, &initial_seq)?;
+        Ok(Self {
+            root: root_buf,
+            db,
+            stats_lock: Mutex::new(()),
+            mutation_lock: Mutex::new(()),
+            id_lease_lock: Mutex::new(()),
+            next_id: AtomicI64::new(initial_seq.next_id),
+            allocated_until: AtomicI64::new(initial_seq.allocated_until),
+            id_to_rowid: Mutex::new(HashMap::new()),
+            rowid_cache_hits: AtomicU64::new(0),
+            rowid_fallback_scans: AtomicU64::new(0),
+            has_generated_embeddings,
+        })
+    }
+
+    fn open_store(root_buf: PathBuf, db: Database) -> Result<Self> {
+        let _ = db.set_history_retention_epochs(DEFAULT_HISTORY_RETENTION_EPOCHS);
+        let seq = Self::load_or_init_id_seq(&root_buf, &db)?;
+        let start_id = seq.allocated_until.max(seq.next_id);
+        let next_until = start_id.checked_add(ID_LEASE_STRIDE).ok_or_else(|| {
+            MindfallError::Validation("memory ID sequence overflow on open".to_string())
+        })?;
+        let persisted = IdSequenceState {
+            next_id: start_id,
+            allocated_until: next_until,
+        };
+        Self::persist_id_seq(&root_buf, &persisted)?;
+        Ok(Self {
+            root: root_buf,
+            db,
+            stats_lock: Mutex::new(()),
+            mutation_lock: Mutex::new(()),
+            id_lease_lock: Mutex::new(()),
+            next_id: AtomicI64::new(start_id),
+            allocated_until: AtomicI64::new(next_until),
+            id_to_rowid: Mutex::new(HashMap::new()),
+            rowid_cache_hits: AtomicU64::new(0),
+            rowid_fallback_scans: AtomicU64::new(0),
+            has_generated_embeddings: false,
+        })
+    }
+
+    fn persist_id_seq(root: &Path, seq: &IdSequenceState) -> Result<()> {
+        let path = root.join(ID_SEQ_FILENAME);
+        let tmp = root.join(format!("{ID_SEQ_FILENAME}.tmp"));
+        let body = serde_json::to_string_pretty(seq)?;
+        fs::write(&tmp, format!("{body}\n"))
+            .map_err(|e| MindfallError::Runtime(format!("write {}: {e}", tmp.display())))?;
+        fs::rename(&tmp, &path)
+            .map_err(|e| MindfallError::Runtime(format!("rename {}: {e}", path.display())))?;
+        Ok(())
+    }
+
+    fn load_or_init_id_seq(root: &Path, db: &Database) -> Result<IdSequenceState> {
+        let path = root.join(ID_SEQ_FILENAME);
+        if path.exists() {
+            let raw = fs::read_to_string(&path)
+                .map_err(|e| MindfallError::Runtime(format!("read {}: {e}", path.display())))?;
+            let seq: IdSequenceState = serde_json::from_str(&raw)?;
+            if seq.next_id <= 0 || seq.allocated_until < seq.next_id {
+                return Err(MindfallError::Validation(format!(
+                    "invalid id sequence state in {}: next_id={}, allocated_until={}",
+                    path.display(),
+                    seq.next_id,
+                    seq.allocated_until
+                )));
+            }
+            return Ok(seq);
+        }
+        // Legacy store without sequence sidecar: fallible scan + fail-closed overflow check.
+        let max_id = Self::scan_max_id(db)?;
+        let next_id = max_id.checked_add(1).ok_or_else(|| {
+            MindfallError::Validation("memory ID sequence overflow during legacy open".to_string())
+        })?;
+        let allocated_until = next_id.saturating_add(ID_LEASE_STRIDE);
+        let seq = IdSequenceState {
+            next_id,
+            allocated_until,
+        };
+        Self::persist_id_seq(root, &seq)?;
+        Ok(seq)
+    }
+
     pub fn create_with_quantization(
         root: impl AsRef<Path>,
         dim: u32,
         quantization: AnnQuantization,
     ) -> Result<Self> {
-        let db = Database::create(root)?;
+        let root_buf = root.as_ref().to_path_buf();
+        let db = Database::create(&root_buf)?;
         Self::init_tables(&db, dim, None, quantization, true)?;
-        Ok(Self {
-            db,
-            stats_lock: Mutex::new(()),
-            mutation_lock: Mutex::new(()),
-            next_id: AtomicI64::new(1),
-            has_generated_embeddings: false,
-        })
+        Self::new_store(root_buf, db, false)
     }
 
     /// Create a benchmark store omitting the high-cardinality `Bitmap` index on
@@ -292,15 +437,10 @@ impl MindfallStore {
         dim: u32,
         quantization: AnnQuantization,
     ) -> Result<Self> {
-        let db = Database::create(root)?;
+        let root_buf = root.as_ref().to_path_buf();
+        let db = Database::create(&root_buf)?;
         Self::init_tables(&db, dim, None, quantization, false)?;
-        Ok(Self {
-            db,
-            stats_lock: Mutex::new(()),
-            mutation_lock: Mutex::new(()),
-            next_id: AtomicI64::new(1),
-            has_generated_embeddings: false,
-        })
+        Self::new_store(root_buf, db, false)
     }
 
     /// Create a new Mindfall store backed by an `EmbeddingProvider` +
@@ -311,16 +451,11 @@ impl MindfallStore {
         spec: GeneratedEmbeddingSpec,
     ) -> Result<Self> {
         let dim = spec.dimension;
-        let db = Database::create(root)?;
+        let root_buf = root.as_ref().to_path_buf();
+        let db = Database::create(&root_buf)?;
         db.embedding_providers().register_new(provider)?;
         Self::init_tables(&db, dim, Some(spec), AnnQuantization::Dense, true)?;
-        Ok(Self {
-            db,
-            stats_lock: Mutex::new(()),
-            mutation_lock: Mutex::new(()),
-            next_id: AtomicI64::new(1),
-            has_generated_embeddings: true,
-        })
+        Self::new_store(root_buf, db, true)
     }
 
     /// Create a new Mindfall store with credentials enabled (for RLS/auth tests).
@@ -330,28 +465,17 @@ impl MindfallStore {
         username: &str,
         password: &str,
     ) -> Result<Self> {
-        let db = Database::create_with_credentials(root, username, password)?;
+        let root_buf = root.as_ref().to_path_buf();
+        let db = Database::create_with_credentials(&root_buf, username, password)?;
         Self::init_tables(&db, dim, None, AnnQuantization::Dense, true)?;
-        Ok(Self {
-            db,
-            stats_lock: Mutex::new(()),
-            mutation_lock: Mutex::new(()),
-            next_id: AtomicI64::new(1),
-            has_generated_embeddings: false,
-        })
+        Self::new_store(root_buf, db, false)
     }
 
     /// Open an existing Mindfall store.
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
-        let db = Database::open(root)?;
-        let max_id = Self::scan_max_id(&db);
-        Ok(Self {
-            db,
-            stats_lock: Mutex::new(()),
-            mutation_lock: Mutex::new(()),
-            next_id: AtomicI64::new(max_id.saturating_add(1)),
-            has_generated_embeddings: false,
-        })
+        let root_buf = root.as_ref().to_path_buf();
+        let db = Database::open(&root_buf)?;
+        Self::open_store(root_buf, db)
     }
 
     /// Open an existing Mindfall store authenticated as a specific principal.
@@ -360,37 +484,186 @@ impl MindfallStore {
         username: &str,
         password: &str,
     ) -> Result<Self> {
-        let db = Database::open_with_credentials(root, username, password)?;
-        let max_id = Self::scan_max_id(&db);
-        Ok(Self {
-            db,
-            stats_lock: Mutex::new(()),
-            mutation_lock: Mutex::new(()),
-            next_id: AtomicI64::new(max_id.saturating_add(1)),
-            has_generated_embeddings: false,
-        })
+        let root_buf = root.as_ref().to_path_buf();
+        let db = Database::open_with_credentials(&root_buf, username, password)?;
+        Self::open_store(root_buf, db)
     }
 
-    fn scan_max_id(db: &Database) -> i64 {
+    /// Create a fresh AES-256-GCM encrypted Mindfall store using a passphrase (P2.12).
+    pub fn create_encrypted(root: impl AsRef<Path>, dim: u32, passphrase: &str) -> Result<Self> {
+        let root_buf = root.as_ref().to_path_buf();
+        let db = Database::create_encrypted(&root_buf, passphrase)?;
+        Self::init_tables(&db, dim, None, AnnQuantization::Dense, true)?;
+        Self::new_store(root_buf, db, false)
+    }
+
+    /// Open an existing AES-256-GCM encrypted Mindfall store using a passphrase (P2.12).
+    pub fn open_encrypted(root: impl AsRef<Path>, passphrase: &str) -> Result<Self> {
+        let root_buf = root.as_ref().to_path_buf();
+        let db = Database::open_encrypted(&root_buf, passphrase)?;
+        Self::open_store(root_buf, db)
+    }
+
+    /// Create a fresh AES-256-GCM encrypted Mindfall store using a raw 32-byte key (P2.12).
+    pub fn create_with_key(root: impl AsRef<Path>, dim: u32, key: &[u8]) -> Result<Self> {
+        let root_buf = root.as_ref().to_path_buf();
+        let db = Database::create_with_key(&root_buf, key)?;
+        Self::init_tables(&db, dim, None, AnnQuantization::Dense, true)?;
+        Self::new_store(root_buf, db, false)
+    }
+
+    /// Open an existing AES-256-GCM encrypted Mindfall store using a raw 32-byte key (P2.12).
+    pub fn open_with_key(root: impl AsRef<Path>, key: &[u8]) -> Result<Self> {
+        let root_buf = root.as_ref().to_path_buf();
+        let db = Database::open_with_key(&root_buf, key)?;
+        Self::open_store(root_buf, db)
+    }
+
+    /// Create a consistent hot backup of the database plus Mindfall sidecar files (P2.12).
+    pub fn hot_backup(
+        &self,
+        destination: impl AsRef<Path>,
+    ) -> Result<mongreldb_core::BackupReport> {
+        let dest = destination.as_ref();
+        let report = self.db.hot_backup(dest)?;
+        for sidecar in [
+            ID_SEQ_FILENAME,
+            EMBEDDER_FP_FILENAME,
+            crate::ledger::TURN_LEDGER_FILENAME,
+            crate::ledger::TURN_LEDGER_HEAD_FILENAME,
+        ] {
+            let src = self.root.join(sidecar);
+            if src.exists() {
+                fs::copy(&src, dest.join(sidecar)).map_err(|e| {
+                    MindfallError::Runtime(format!("copy backup sidecar {sidecar}: {e}"))
+                })?;
+            }
+        }
+        Ok(report)
+    }
+
+    /// Verify or persist `_mindfall_embedder_fp.json` inside the store root (P0.5).
+    ///
+    /// Returns `Ok(true)` if the fingerprint file was newly written or updated via
+    /// `allow_migrate = true`, and `Ok(false)` if an existing file matched identically.
+    /// Fails closed with `MindfallError::Validation` on any mismatch when `!allow_migrate`.
+    pub fn check_or_persist_embedder_fingerprint(
+        &self,
+        fp: &EmbedderFingerprint,
+        allow_migrate: bool,
+    ) -> Result<bool> {
+        let path = self.root.join(EMBEDDER_FP_FILENAME);
+        if path.exists() {
+            let raw = fs::read_to_string(&path)
+                .map_err(|e| MindfallError::Runtime(format!("read {}: {e}", path.display())))?;
+            let existing: EmbedderFingerprint = serde_json::from_str(&raw)?;
+            match existing.validate_compatible(fp) {
+                Ok(()) => return Ok(false),
+                Err(err) if !allow_migrate => return Err(err),
+                Err(_) => {}
+            }
+        }
+        let body = serde_json::to_string_pretty(fp)?;
+        let tmp = self.root.join(format!("{EMBEDDER_FP_FILENAME}.tmp"));
+        fs::write(&tmp, format!("{body}\n"))
+            .map_err(|e| MindfallError::Runtime(format!("write {}: {e}", tmp.display())))?;
+        fs::rename(&tmp, &path)
+            .map_err(|e| MindfallError::Runtime(format!("rename {}: {e}", path.display())))?;
+        Ok(true)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Pin an owned MVCC read snapshot for the duration of a turn (P1.2).
+    pub fn begin_turn_snapshot(&self) -> TurnSnapshot {
+        let (snapshot, guard) = self.db.snapshot_owned();
+        TurnSnapshot {
+            snapshot,
+            _guard: guard,
+        }
+    }
+
+    /// Return `(cache_hits, fallback_scans)` for the in-process `memory_id -> RowId` map (P1.1).
+    pub fn row_id_cache_stats(&self) -> (u64, u64) {
+        (
+            self.rowid_cache_hits.load(Ordering::Relaxed),
+            self.rowid_fallback_scans.load(Ordering::Relaxed),
+        )
+    }
+
+    fn record_row_id_mapping(&self, id: i64, row_id: RowId) {
+        if let Ok(mut cache) = self.id_to_rowid.lock() {
+            cache.insert(id, row_id);
+        }
+    }
+
+    fn invalidate_row_id_mapping(&self, id: i64) {
+        if let Ok(mut cache) = self.id_to_rowid.lock() {
+            cache.remove(&id);
+        }
+    }
+
+    fn scan_max_id(db: &Database) -> Result<i64> {
         let query = Query {
             conditions: vec![],
             limit: None,
             offset: 0,
         };
-        db.query_for_current_principal(MEMORIES_TABLE, &query, Some(&[mem_col::ID]))
-            .unwrap_or_default()
+        let rows = db.query_for_current_principal(MEMORIES_TABLE, &query, Some(&[mem_col::ID]))?;
+        Ok(rows
             .into_iter()
             .filter_map(|r| match r.columns.get(&mem_col::ID) {
                 Some(Value::Int64(v)) => Some(*v),
                 _ => None,
             })
             .max()
-            .unwrap_or(0)
+            .unwrap_or(0))
+    }
+
+    /// Fallible durable memory ID allocator extending the persisted high-water lease
+    /// in strides of 64 (P1.1). Fails closed on `i64::MAX` overflow or I/O error.
+    pub fn try_next_memory_id(&self) -> Result<i64> {
+        loop {
+            let cur = self.next_id.load(Ordering::SeqCst);
+            let next = cur.checked_add(1).ok_or_else(|| {
+                MindfallError::Validation("memory ID sequence exhausted (i64::MAX)".to_string())
+            })?;
+            let until = self.allocated_until.load(Ordering::SeqCst);
+            if cur >= until {
+                let _lease = self.id_lease_lock.lock().expect("id lease lock poisoned");
+                let cur_locked = self.next_id.load(Ordering::SeqCst);
+                let until_locked = self.allocated_until.load(Ordering::SeqCst);
+                if cur_locked >= until_locked {
+                    let new_until = cur_locked.checked_add(ID_LEASE_STRIDE).ok_or_else(|| {
+                        MindfallError::Validation("memory ID lease overflow".to_string())
+                    })?;
+                    Self::persist_id_seq(
+                        &self.root,
+                        &IdSequenceState {
+                            next_id: cur_locked,
+                            allocated_until: new_until,
+                        },
+                    )?;
+                    self.allocated_until.store(new_until, Ordering::SeqCst);
+                }
+                continue;
+            }
+            if self
+                .next_id
+                .compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return Ok(cur);
+            }
+        }
     }
 
     /// Allocate the next monotonic memory ID.
     pub fn next_memory_id(&self) -> i64 {
-        self.next_id.fetch_add(1, Ordering::SeqCst)
+        self.try_next_memory_id()
+            .expect("memory ID allocation failed")
     }
 
     /// Idempotently create the gated P2 `memory_edges` table.
@@ -407,8 +680,93 @@ impl MindfallStore {
         self.db.table(MEMORY_EDGES_TABLE).is_ok()
     }
 
+    /// Execute a principal-authorized query optionally pinned to an explicit MVCC `Snapshot` (P1.2).
+    pub fn query_for_current_principal_at(
+        &self,
+        table_name: &str,
+        query: &Query,
+        projection: Option<&[u16]>,
+        snapshot: Option<Snapshot>,
+    ) -> Result<Vec<Row>> {
+        let Some(snap) = snapshot else {
+            return Ok(self
+                .db
+                .query_for_current_principal(table_name, query, projection)?);
+        };
+        let principal = self.db.principal_snapshot();
+        let catalog_bound = principal.as_ref().is_some_and(|p| p.user_id != 0);
+        let control = ExecutionControl::new(None);
+        let ctx =
+            AiExecutionContext::with_control(control.clone(), usize::MAX, MAX_FUSED_CANDIDATES);
+        let mut columns = condition_columns(&query.conditions);
+        if let Some(p) = projection {
+            columns.extend_from_slice(p);
+        }
+        columns.sort_unstable();
+        columns.dedup();
+        let auth = ReadAuthorization {
+            operation: ColumnOperation::Select,
+            columns,
+            permissions: Vec::new(),
+        };
+        Ok(self.db.with_authorized_read_context(
+            table_name,
+            principal.as_ref(),
+            catalog_bound,
+            Some(&auth),
+            Some(&ctx),
+            Some(snap),
+            |table, s, allowed, eff_p| {
+                let allowed_cols = self.db.select_column_ids_for(table_name, eff_p)?;
+                let mut rows = table.query_at_with_allowed_projected_controlled(
+                    query, s, allowed, projection, &control,
+                )?;
+                self.db.mask_rows_for(table_name, &mut rows, eff_p)?;
+                if allowed_cols.len() < table.schema().columns.len() || projection.is_some() {
+                    let proj_set: Option<HashSet<u16>> =
+                        projection.map(|ps| ps.iter().copied().collect());
+                    for row in &mut rows {
+                        row.columns.retain(|cid, _| {
+                            allowed_cols.contains(cid)
+                                && proj_set.as_ref().is_none_or(|ps| ps.contains(cid))
+                        });
+                    }
+                }
+                Ok(rows)
+            },
+        )?)
+    }
+
     /// Fetch a single memory row visible to the current principal.
     pub fn get_memory(&self, id: i64) -> Result<Option<MemoryRecord>> {
+        self.get_memory_at(id, None)
+    }
+
+    /// Fetch a single memory row visible to the current principal, optionally pinned to `snapshot`.
+    pub fn get_memory_at(
+        &self,
+        id: i64,
+        snapshot: Option<Snapshot>,
+    ) -> Result<Option<MemoryRecord>> {
+        if snapshot.is_none() {
+            let cached_rid = self
+                .id_to_rowid
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&id).copied());
+            if let Some(rid) = cached_rid {
+                if let Some(row) = self.db.get_for_current_principal(MEMORIES_TABLE, rid)? {
+                    if let Some(rec) = MemoryRecord::from_row(&row) {
+                        if rec.id == id {
+                            self.rowid_cache_hits.fetch_add(1, Ordering::Relaxed);
+                            return Ok(Some(rec));
+                        }
+                    }
+                }
+                self.invalidate_row_id_mapping(id);
+            }
+        }
+        self.rowid_fallback_scans.fetch_add(1, Ordering::Relaxed);
         let query = Query {
             conditions: vec![Condition::Range {
                 column_id: mem_col::ID,
@@ -418,18 +776,29 @@ impl MindfallStore {
             limit: Some(1),
             offset: 0,
         };
-        let rows = self
-            .db
-            .query_for_current_principal(MEMORIES_TABLE, &query, None)?;
-        Ok(rows.first().and_then(MemoryRecord::from_row))
+        let rows = self.query_for_current_principal_at(MEMORIES_TABLE, &query, None, snapshot)?;
+        if let Some(row) = rows.first() {
+            if let Some(rec) = MemoryRecord::from_row(row) {
+                if snapshot.is_none() {
+                    self.record_row_id_mapping(rec.id, row.row_id);
+                }
+                return Ok(Some(rec));
+            }
+        }
+        Ok(None)
     }
 
     /// Fetch a batch of memory rows visible to the current principal.
-    ///
-    /// Uses per-ID point lookups when the ID span is much larger than `ids.len()`
-    /// so fetching scattered IDs across a 60K+ corpus stays ~1 ms instead of scanning
-    /// the entire `[min_id..max_id]` range.
     pub fn get_memories(&self, ids: &[i64]) -> Result<HashMap<i64, MemoryRecord>> {
+        self.get_memories_at(ids, None)
+    }
+
+    /// Fetch a batch of memory rows visible to the current principal, optionally pinned to `snapshot`.
+    pub fn get_memories_at(
+        &self,
+        ids: &[i64],
+        snapshot: Option<Snapshot>,
+    ) -> Result<HashMap<i64, MemoryRecord>> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -440,7 +809,7 @@ impl MindfallStore {
         let mut out = HashMap::with_capacity(wanted.len());
         if span > (wanted.len() as u128).saturating_mul(8).max(64) {
             for &id in &wanted {
-                if let Some(rec) = self.get_memory(id)? {
+                if let Some(rec) = self.get_memory_at(id, snapshot)? {
                     out.insert(rec.id, rec);
                 }
             }
@@ -455,11 +824,12 @@ impl MindfallStore {
             limit: None,
             offset: 0,
         };
-        let rows = self
-            .db
-            .query_for_current_principal(MEMORIES_TABLE, &query, None)?;
+        let rows = self.query_for_current_principal_at(MEMORIES_TABLE, &query, None, snapshot)?;
         for row in &rows {
             if let Some(rec) = MemoryRecord::from_row(row) {
+                if snapshot.is_none() {
+                    self.record_row_id_mapping(rec.id, row.row_id);
+                }
                 if wanted.contains(&rec.id) {
                     out.insert(rec.id, rec);
                 }
@@ -469,13 +839,52 @@ impl MindfallStore {
     }
 
     /// Fetch a batch of memory rows by storage `RowId` visible to the current principal.
-    ///
-    /// Uses `Database::get_for_current_principal` (`O(log N)` point lookup per row) so
-    /// fresh authorized reads take microseconds without scanning `mem_col::ID`, while
-    /// enforcing RLS, column grants, and masks on a fresh snapshot.
     pub fn get_memories_by_row_ids(&self, row_ids: &[RowId]) -> Result<HashMap<i64, MemoryRecord>> {
+        self.get_memories_by_row_ids_at(row_ids, None)
+    }
+
+    /// Snapshot-pinned variant of `get_memories_by_row_ids` (P1.2).
+    pub fn get_memories_by_row_ids_at(
+        &self,
+        row_ids: &[RowId],
+        snapshot: Option<Snapshot>,
+    ) -> Result<HashMap<i64, MemoryRecord>> {
         if row_ids.is_empty() {
             return Ok(HashMap::new());
+        }
+        if let Some(snap) = snapshot {
+            let wanted: HashSet<RowId> = row_ids.iter().copied().collect();
+            let principal = self.db.principal_snapshot();
+            let catalog_bound = principal.as_ref().is_some_and(|p| p.user_id != 0);
+            let control = ExecutionControl::new(None);
+            let query = Query {
+                conditions: vec![],
+                limit: None,
+                offset: 0,
+            };
+            let rows = self.db.with_authorized_read_context(
+                MEMORIES_TABLE,
+                principal.as_ref(),
+                catalog_bound,
+                None,
+                None,
+                Some(snap),
+                |table, s, allowed, eff_p| {
+                    let mut rows = table.query_at_with_allowed_projected_controlled(
+                        &query, s, allowed, None, &control,
+                    )?;
+                    rows.retain(|r| wanted.contains(&r.row_id));
+                    self.db.mask_rows_for(MEMORIES_TABLE, &mut rows, eff_p)?;
+                    Ok(rows)
+                },
+            )?;
+            let mut out = HashMap::with_capacity(rows.len());
+            for row in &rows {
+                if let Some(rec) = MemoryRecord::from_row(row) {
+                    out.insert(rec.id, rec);
+                }
+            }
+            return Ok(out);
         }
         let mut seen: HashSet<RowId> = HashSet::with_capacity(row_ids.len());
         let mut out = HashMap::with_capacity(row_ids.len());
@@ -485,6 +894,7 @@ impl MindfallStore {
             }
             if let Some(row) = self.db.get_for_current_principal(MEMORIES_TABLE, row_id)? {
                 if let Some(rec) = MemoryRecord::from_row(&row) {
+                    self.record_row_id_mapping(rec.id, row.row_id);
                     out.insert(rec.id, rec);
                 }
             }
@@ -504,6 +914,18 @@ impl MindfallStore {
         repo_id: i64,
         symbol_path: &str,
         as_of_ts: Option<i64>,
+    ) -> Result<Vec<MemoryRecord>> {
+        self.find_by_symbol_path_at(tenant_id, repo_id, symbol_path, as_of_ts, None)
+    }
+
+    /// Snapshot-pinned variant of `find_by_symbol_path` (P1.2).
+    pub fn find_by_symbol_path_at(
+        &self,
+        tenant_id: i64,
+        repo_id: i64,
+        symbol_path: &str,
+        as_of_ts: Option<i64>,
+        snapshot: Option<Snapshot>,
     ) -> Result<Vec<MemoryRecord>> {
         let mut conditions = vec![
             Condition::BitmapEq {
@@ -546,9 +968,7 @@ impl MindfallStore {
             limit: None,
             offset: 0,
         };
-        let rows = self
-            .db
-            .query_for_current_principal(MEMORIES_TABLE, &query, None)?;
+        let rows = self.query_for_current_principal_at(MEMORIES_TABLE, &query, None, snapshot)?;
         let mut out = Vec::new();
         for row in &rows {
             if let Some(rec) = MemoryRecord::from_row(row) {
@@ -794,7 +1214,7 @@ impl MindfallStore {
                 ],
             )?;
             txn.commit()?;
-            self.bump_next_id(canonical_id);
+            self.bump_next_id(canonical_id)?;
 
             report.clusters_consolidated += 1;
             report.episodes_superseded += source_ids.len();
@@ -818,6 +1238,7 @@ impl MindfallStore {
         db.create_table(MEMORIES_TABLE, mem_schema)?;
         db.create_table(MEMORY_STATS_TABLE, memory_stats_schema())?;
         db.create_table(RECALL_TELEMETRY_TABLE, recall_telemetry_schema())?;
+        db.set_history_retention_epochs(DEFAULT_HISTORY_RETENTION_EPOCHS)?;
         Ok(())
     }
 
@@ -831,6 +1252,14 @@ impl MindfallStore {
     pub fn insert_memory_batch(&self, inputs: &[MemoryInput]) -> Result<()> {
         if inputs.is_empty() {
             return Ok(());
+        }
+        for input in inputs {
+            if input.id <= 0 {
+                return Err(MindfallError::Validation(format!(
+                    "memory id must be positive, got {}",
+                    input.id
+                )));
+            }
         }
         let mut txn = self.db.begin();
         for input in inputs {
@@ -847,13 +1276,15 @@ impl MindfallStore {
         }
         txn.commit()?;
         for input in inputs {
-            self.bump_next_id(input.id);
+            self.bump_next_id(input.id)?;
         }
         Ok(())
     }
 
-    fn bump_next_id(&self, seen_id: i64) {
-        let target = seen_id.saturating_add(1);
+    fn bump_next_id(&self, seen_id: i64) -> Result<()> {
+        let target = seen_id.checked_add(1).ok_or_else(|| {
+            MindfallError::Validation(format!("memory ID overflow after id={seen_id}"))
+        })?;
         let mut cur = self.next_id.load(Ordering::SeqCst);
         while cur < target {
             match self
@@ -864,6 +1295,117 @@ impl MindfallStore {
                 Err(actual) => cur = actual,
             }
         }
+        if target >= self.allocated_until.load(Ordering::SeqCst) {
+            let _lease = self.id_lease_lock.lock().expect("id lease lock poisoned");
+            let cur_next = self.next_id.load(Ordering::SeqCst);
+            let cur_until = self.allocated_until.load(Ordering::SeqCst);
+            if cur_next >= cur_until {
+                let new_until = cur_next.checked_add(ID_LEASE_STRIDE).ok_or_else(|| {
+                    MindfallError::Validation("memory ID lease overflow".to_string())
+                })?;
+                Self::persist_id_seq(
+                    &self.root,
+                    &IdSequenceState {
+                        next_id: cur_next,
+                        allocated_until: new_until,
+                    },
+                )?;
+                self.allocated_until.store(new_until, Ordering::SeqCst);
+            }
+        }
+        Ok(())
+    }
+
+    /// Inspect active scoped memories to detect stale base revisions, duplicate active
+    /// symbols, or content contradictions before committing a mutation (P2.8).
+    pub fn detect_active_conflicts(
+        &self,
+        tenant_id: i64,
+        repo_id: i64,
+        symbol_path: &str,
+        proposed_content: &str,
+        expected_base_id: Option<i64>,
+    ) -> Result<Vec<MutationConflict>> {
+        let mut conflicts = Vec::new();
+        if let Some(base_id) = expected_base_id {
+            match self.get_memory(base_id)? {
+                None => conflicts.push(MutationConflict {
+                    kind: ConflictKind::StaleBaseRevision,
+                    existing_id: base_id,
+                    symbol_path: symbol_path.to_string(),
+                    detail: format!("expected base memory {base_id} does not exist"),
+                }),
+                Some(rec) if rec.state != "active" => conflicts.push(MutationConflict {
+                    kind: ConflictKind::StaleBaseRevision,
+                    existing_id: base_id,
+                    symbol_path: rec.symbol_path,
+                    detail: format!(
+                        "expected base memory {base_id} is no longer active (state='{}', superseded_by={:?})",
+                        rec.state, rec.superseded_by
+                    ),
+                }),
+                Some(rec) if rec.tenant_id != tenant_id || rec.repo_id != repo_id => {
+                    conflicts.push(MutationConflict {
+                        kind: ConflictKind::StaleBaseRevision,
+                        existing_id: base_id,
+                        symbol_path: rec.symbol_path,
+                        detail: "expected base memory belongs to a different tenant/repo".to_string(),
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+        let active = self.find_by_symbol_path(tenant_id, repo_id, symbol_path, None)?;
+        let prop_trimmed = proposed_content.trim();
+        for rec in active {
+            if expected_base_id == Some(rec.id) {
+                continue;
+            }
+            if rec.content.trim() == prop_trimmed {
+                conflicts.push(MutationConflict {
+                    kind: ConflictKind::DuplicateActiveSymbol,
+                    existing_id: rec.id,
+                    symbol_path: rec.symbol_path,
+                    detail: "identical active memory already exists for this symbol_path"
+                        .to_string(),
+                });
+            } else {
+                conflicts.push(MutationConflict {
+                    kind: ConflictKind::ContentContradiction,
+                    existing_id: rec.id,
+                    symbol_path: rec.symbol_path,
+                    detail: "another active memory shares symbol_path with different content"
+                        .to_string(),
+                });
+            }
+        }
+        Ok(conflicts)
+    }
+
+    /// Execute a guarded supersede that verifies `expected_base_id` is still the active
+    /// head with matching tenant/repo/lineage and zero competing active conflicts under
+    /// `mutation_lock` (P2.8). Fails closed on any conflict.
+    pub fn commit_guarded_supersede(
+        &self,
+        expected_base_id: i64,
+        new_input: &MemoryInput,
+        ts_ns: i64,
+    ) -> Result<()> {
+        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
+        let conflicts = self.detect_active_conflicts(
+            new_input.tenant_id,
+            new_input.repo_id,
+            &new_input.symbol_path,
+            &new_input.content,
+            Some(expected_base_id),
+        )?;
+        if let Some(first) = conflicts.first() {
+            return Err(MindfallError::Validation(format!(
+                "guarded supersede conflict ({:?}) on id={}: {}",
+                first.kind, first.existing_id, first.detail
+            )));
+        }
+        self.supersede_memory_locked(expected_base_id, new_input, ts_ns)
     }
 
     /// Atomically mark `old_id` as `superseded` (`valid_to_ts = effective_ts - 1`,
@@ -877,6 +1419,15 @@ impl MindfallStore {
     ///    revision is valid.
     pub fn supersede_memory(&self, old_id: i64, new_input: &MemoryInput, ts_ns: i64) -> Result<()> {
         let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
+        self.supersede_memory_locked(old_id, new_input, ts_ns)
+    }
+
+    fn supersede_memory_locked(
+        &self,
+        old_id: i64,
+        new_input: &MemoryInput,
+        ts_ns: i64,
+    ) -> Result<()> {
         let existing = self
             .get_memory(old_id)?
             .ok_or(MindfallError::NotFound(old_id))?;
@@ -942,7 +1493,8 @@ impl MindfallStore {
         txn.put(MEMORIES_TABLE, new_mem_cells)?;
         txn.put(MEMORY_STATS_TABLE, new_stats_cells)?;
         txn.commit()?;
-        self.bump_next_id(active_new.id);
+        self.invalidate_row_id_mapping(old_id);
+        self.bump_next_id(active_new.id)?;
         Ok(())
     }
 
@@ -981,6 +1533,7 @@ impl MindfallStore {
             )],
         )?;
         txn.commit()?;
+        self.invalidate_row_id_mapping(old_id);
         Ok(())
     }
 
@@ -1036,6 +1589,53 @@ impl MindfallStore {
         Ok(())
     }
 
+    /// Record citation/verification utility feedback via bounded EMA (`alpha = 0.2`)
+    /// WITHOUT incrementing `access_count` (P1.10). Updates `memory_stats` only
+    /// (zero re-embedding).
+    pub fn record_citation_feedback(
+        &self,
+        memory_id: i64,
+        now_ns: i64,
+        utility_observation: f64,
+    ) -> Result<()> {
+        let _guard = self.stats_lock.lock().expect("stats lock poisoned");
+        let obs = utility_observation.clamp(-1.0, 1.0);
+        let existing = self.read_stats_row(memory_id)?;
+        let (access_count, next_utility, next_feedback) = match existing {
+            Some((count, utility, feedback)) => {
+                let next_u = if feedback == 0 {
+                    obs
+                } else {
+                    let alpha = 0.2;
+                    ((1.0 - alpha) * utility + alpha * obs).clamp(-1.0, 1.0)
+                };
+                (count, next_u, feedback + 1)
+            }
+            None => (0, obs, 1),
+        };
+        let insert_cells = vec![
+            (stats_col::MEMORY_ID, Value::Int64(memory_id)),
+            (stats_col::ACCESS_COUNT, Value::Int64(access_count)),
+            (stats_col::LAST_ACCESSED_AT, Value::Int64(now_ns)),
+            (stats_col::EPISODIC_UTILITY, Value::Float64(next_utility)),
+            (stats_col::FEEDBACK_COUNT, Value::Int64(next_feedback)),
+        ];
+        let update_cells = vec![
+            (stats_col::ACCESS_COUNT, Value::Int64(access_count)),
+            (stats_col::LAST_ACCESSED_AT, Value::Int64(now_ns)),
+            (stats_col::EPISODIC_UTILITY, Value::Float64(next_utility)),
+            (stats_col::FEEDBACK_COUNT, Value::Int64(next_feedback)),
+        ];
+        let mut txn = self.db.begin();
+        txn.upsert(
+            MEMORY_STATS_TABLE,
+            insert_cells,
+            UpsertAction::DoUpdate(update_cells),
+        )?;
+        txn.commit()?;
+        Ok(())
+    }
+
     pub fn read_stats(&self, memory_id: i64) -> Result<Option<(i64, i64, f64, i64)>> {
         for row in self.db.rows_for(MEMORY_STATS_TABLE, None)? {
             if row.columns.get(&stats_col::MEMORY_ID) == Some(&Value::Int64(memory_id)) {
@@ -1069,6 +1669,143 @@ impl MindfallStore {
             .search_for_current_principal(MEMORIES_TABLE, &search_req)?)
     }
 
+    /// Discover authorized exact-match candidates using `FmContains` on `CONTENT`
+    /// and `SYMBOL_PATH` without requiring a dense/sparse retriever or merging
+    /// prefetched rows. Callers must still verify full atom conjunction and boundaries.
+    pub fn find_exact_fm_candidates(
+        &self,
+        tenant_id: i64,
+        repo_id: Option<i64>,
+        as_of_ts: Option<i64>,
+        symbol_prefix: Option<&str>,
+        primary_atom: &str,
+    ) -> Result<Vec<MemoryRecord>> {
+        self.find_exact_fm_candidates_at(
+            tenant_id,
+            repo_id,
+            as_of_ts,
+            symbol_prefix,
+            primary_atom,
+            None,
+        )
+    }
+
+    /// Snapshot-pinned variant of `find_exact_fm_candidates` (P1.2).
+    pub fn find_exact_fm_candidates_at(
+        &self,
+        tenant_id: i64,
+        repo_id: Option<i64>,
+        as_of_ts: Option<i64>,
+        symbol_prefix: Option<&str>,
+        primary_atom: &str,
+        snapshot: Option<Snapshot>,
+    ) -> Result<Vec<MemoryRecord>> {
+        if primary_atom.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut base_conditions = vec![Condition::BitmapEq {
+            column_id: mem_col::TENANT_ID,
+            value: tenant_id.to_be_bytes().to_vec(),
+        }];
+        if let Some(rid) = repo_id {
+            base_conditions.push(Condition::BitmapEq {
+                column_id: mem_col::REPO_ID,
+                value: rid.to_be_bytes().to_vec(),
+            });
+        }
+        match as_of_ts {
+            Some(ts) => {
+                base_conditions.push(Condition::Range {
+                    column_id: mem_col::VALID_FROM_TS,
+                    lo: i64::MIN,
+                    hi: ts,
+                });
+                base_conditions.push(Condition::Range {
+                    column_id: mem_col::VALID_TO_TS,
+                    lo: ts,
+                    hi: i64::MAX,
+                });
+            }
+            None => {
+                base_conditions.push(Condition::BitmapEq {
+                    column_id: mem_col::STATE,
+                    value: b"active".to_vec(),
+                });
+            }
+        }
+
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+
+        // Pass 1: FmContains on CONTENT (preserving optional symbol_prefix BytesPrefix filter).
+        let mut content_conds = base_conditions.clone();
+        if let Some(pfx) = symbol_prefix {
+            content_conds.push(Condition::BytesPrefix {
+                column_id: mem_col::SYMBOL_PATH,
+                prefix: pfx.as_bytes().to_vec(),
+            });
+        }
+        content_conds.push(Condition::FmContains {
+            column_id: mem_col::CONTENT,
+            pattern: primary_atom.as_bytes().to_vec(),
+        });
+        let content_rows = self.query_for_current_principal_at(
+            MEMORIES_TABLE,
+            &Query {
+                conditions: content_conds,
+                limit: None,
+                offset: 0,
+            },
+            None,
+            snapshot,
+        )?;
+        for row in &content_rows {
+            if let Some(rec) = MemoryRecord::from_row(row) {
+                if snapshot.is_none() {
+                    self.record_row_id_mapping(rec.id, row.row_id);
+                }
+                if seen.insert(rec.id) {
+                    out.push(rec);
+                }
+            }
+        }
+
+        // Pass 2: FmContains on SYMBOL_PATH (still enforcing optional symbol_prefix).
+        let mut sym_conds = base_conditions;
+        sym_conds.push(Condition::FmContains {
+            column_id: mem_col::SYMBOL_PATH,
+            pattern: primary_atom.as_bytes().to_vec(),
+        });
+        let sym_rows = self.query_for_current_principal_at(
+            MEMORIES_TABLE,
+            &Query {
+                conditions: sym_conds,
+                limit: None,
+                offset: 0,
+            },
+            None,
+            snapshot,
+        )?;
+        for row in &sym_rows {
+            if let Some(rec) = MemoryRecord::from_row(row) {
+                if let Some(pfx) = symbol_prefix {
+                    if !rec.symbol_path.starts_with(pfx) {
+                        continue;
+                    }
+                }
+                if snapshot.is_none() {
+                    self.record_row_id_mapping(rec.id, row.row_id);
+                }
+                if seen.insert(rec.id) {
+                    out.push(rec);
+                }
+            }
+        }
+
+        out.sort_by_key(|r| r.id);
+        Ok(out)
+    }
+
     /// Execute an authorized hybrid search against `memories`, projecting all
     /// `MemoryRecord` fields (excluding heavy vector/sparse/shingle blobs) directly
     /// on the same principal-scoped read snapshot with zero extra DB round-trips.
@@ -1076,13 +1813,76 @@ impl MindfallStore {
         &self,
         req: &MindfallSearch,
     ) -> Result<Vec<(MemoryRecord, RowId, f64)>> {
+        self.search_with_records_at(req, None)
+    }
+
+    /// Snapshot-pinned variant of `search_with_records` (P1.2).
+    pub fn search_with_records_at(
+        &self,
+        req: &MindfallSearch,
+        snapshot: Option<Snapshot>,
+    ) -> Result<Vec<(MemoryRecord, RowId, f64)>> {
         let search_req = build_search_request_with_content(req)?;
-        let hits = self
-            .db
-            .search_for_current_principal(MEMORIES_TABLE, &search_req)?;
+        let hits = match snapshot {
+            None => self
+                .db
+                .search_for_current_principal(MEMORIES_TABLE, &search_req)?,
+            Some(snap) => {
+                let mut columns = condition_columns(&search_req.must);
+                for named in &search_req.retrievers {
+                    columns.push(named.retriever.column_id());
+                }
+                if let Some(Rerank::ExactVector {
+                    embedding_column, ..
+                }) = &search_req.rerank
+                {
+                    columns.push(*embedding_column);
+                }
+                if let Some(proj) = &search_req.projection {
+                    columns.extend(proj);
+                }
+                columns.sort_unstable();
+                columns.dedup();
+                let principal = self.db.principal_snapshot();
+                let catalog_bound = principal.as_ref().is_some_and(|p| p.user_id != 0);
+                let auth = ReadAuthorization {
+                    operation: ColumnOperation::Select,
+                    columns,
+                    permissions: Vec::new(),
+                };
+                self.db.with_authorized_scored_read_context_at(
+                    MEMORIES_TABLE,
+                    principal.as_ref(),
+                    catalog_bound,
+                    Some(&auth),
+                    None,
+                    Some(snap),
+                    |table, s, cand_auth, eff_p| {
+                        let mut hits = table.search_at_with_candidate_authorization_on_generation(
+                            &search_req,
+                            s,
+                            cand_auth,
+                            None,
+                        )?;
+                        let allowed_cols = self.db.select_column_ids_for(MEMORIES_TABLE, eff_p)?;
+                        if allowed_cols.len() < table.schema().columns.len() {
+                            for hit in &mut hits {
+                                hit.cells.retain(|(col, _)| allowed_cols.contains(col));
+                            }
+                        }
+                        self.db
+                            .mask_search_hits_for(MEMORIES_TABLE, &mut hits, eff_p)?;
+                        Ok(hits)
+                    },
+                )?
+            }
+        };
         let mut out = Vec::with_capacity(hits.len());
         for hit in hits {
             if let Some(rec) = MemoryRecord::from_cells(&hit.cells) {
+                if snapshot.is_none() {
+                    self.record_row_id_mapping(rec.id, hit.row_id);
+                }
                 out.push((rec, hit.row_id, hit.final_score));
             }
         }
@@ -1106,8 +1906,24 @@ impl MindfallStore {
     }
 
     fn find_memory_row_id(&self, id: i64) -> Result<RowId> {
+        let cached_rid = self
+            .id_to_rowid
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&id).copied());
+        if let Some(rid) = cached_rid {
+            if let Some(row) = self.db.get_for_current_principal(MEMORIES_TABLE, rid)? {
+                if row.columns.get(&mem_col::ID) == Some(&Value::Int64(id)) {
+                    self.rowid_cache_hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(row.row_id);
+                }
+            }
+            self.invalidate_row_id_mapping(id);
+        }
+        self.rowid_fallback_scans.fetch_add(1, Ordering::Relaxed);
         for row in self.db.rows_for(MEMORIES_TABLE, None)? {
             if row.columns.get(&mem_col::ID) == Some(&Value::Int64(id)) {
+                self.record_row_id_mapping(id, row.row_id);
                 return Ok(row.row_id);
             }
         }

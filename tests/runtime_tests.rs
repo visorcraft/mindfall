@@ -1639,6 +1639,8 @@ fn test_audit_sanitize_final_answer_tag_boundary_and_provenance_budget() {
         tokens_generated: 0,
         kv_tokens_ingested: 0,
         final_kv_position: 0,
+        verification: None,
+        alias_map: std::collections::BTreeMap::new(),
     };
     let prov = format_turn_provenance(&fake_out).expect("provenance");
     assert!(!prov.contains("100"), "dedup write must be skipped: {prov}");

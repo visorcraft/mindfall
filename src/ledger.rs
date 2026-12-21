@@ -1,0 +1,367 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::capability::CapabilityKey;
+use crate::error::{MindfallError, Result};
+
+/// Append-only JSONL ledger filename persisted inside the store directory (P1.3).
+pub const TURN_LEDGER_FILENAME: &str = "_mindfall_turn_ledger.jsonl";
+
+/// Signed/anchored chain-head summary filename (P1.3).
+pub const TURN_LEDGER_HEAD_FILENAME: &str = "_mindfall_turn_ledger.head.json";
+
+const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Stable idempotency identity for a single operation within a turn.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct OpIdentity {
+    pub principal: String,
+    pub turn_id: String,
+    pub op_ordinal: u32,
+}
+
+/// Input submitted to `TurnLedger::record_or_replay`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerRecordInput {
+    pub identity: OpIdentity,
+    pub op_kind: String,
+    pub canonical_payload: Vec<u8>,
+    pub model_version: String,
+    pub policy_generation: u64,
+    pub evidence_revisions: Vec<(i64, i64)>,
+    pub outcome_json: String,
+    pub recorded_at_ns: i64,
+}
+
+/// Durable hash-chained entry written to `_mindfall_turn_ledger.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerEntry {
+    pub seq: u64,
+    pub identity: OpIdentity,
+    pub payload_sha256: String,
+    pub op_kind: String,
+    pub model_version: String,
+    pub policy_generation: u64,
+    pub evidence_revisions: Vec<(i64, i64)>,
+    pub outcome_json: String,
+    pub recorded_at_ns: i64,
+    pub prev_hash: String,
+    pub entry_hash: String,
+}
+
+/// Result of submitting an operation to `TurnLedger`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LedgerDecision {
+    Recorded(LedgerEntry),
+    Replayed(LedgerEntry),
+}
+
+/// Persisted chain head with optional HMAC-SHA256 anchor tag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerHead {
+    pub last_seq: u64,
+    pub head_hash: String,
+    pub anchor_tag_hex: Option<String>,
+}
+
+/// Verification summary returned by `TurnLedger::verify_chain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainVerificationReport {
+    pub entries_verified: usize,
+    pub head_hash: String,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+    const BLOCK_SIZE: usize = 64;
+    let mut k_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let out = outer.finalize();
+    let mut s = String::with_capacity(64);
+    for b in out {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn compute_entry_hash(prev_hash: &str, entry: &LedgerEntry) -> Result<String> {
+    let mut unsigned = entry.clone();
+    unsigned.entry_hash.clear();
+    let canonical = serde_json::to_vec(&unsigned)?;
+    let mut hasher = Sha256::new();
+    hasher.update(prev_hash.as_bytes());
+    hasher.update(&canonical);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
+/// Atomic, retry-safe turn ledger with canonical SHA-256 hash chaining (P1.3).
+pub struct TurnLedger {
+    dir: PathBuf,
+    anchor_key: Option<CapabilityKey>,
+    last_seq: u64,
+    head_hash: String,
+    index: HashMap<OpIdentity, LedgerEntry>,
+}
+
+impl TurnLedger {
+    /// Open (or create) a ledger inside `dir`, verifying the existing hash chain
+    /// and optional HMAC head anchor fail-closed.
+    pub fn open(dir: impl AsRef<Path>, anchor_key: Option<CapabilityKey>) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)
+            .map_err(|e| MindfallError::Runtime(format!("create {}: {e}", dir.display())))?;
+        let mut ledger = Self {
+            dir,
+            anchor_key,
+            last_seq: 0,
+            head_hash: GENESIS_HASH.to_string(),
+            index: HashMap::new(),
+        };
+        let (entries, head_hash, last_seq) = ledger.read_and_verify_disk()?;
+        ledger.head_hash = head_hash;
+        ledger.last_seq = last_seq;
+        for entry in entries {
+            ledger.index.insert(entry.identity.clone(), entry);
+        }
+        Ok(ledger)
+    }
+
+    pub fn last_seq(&self) -> u64 {
+        self.last_seq
+    }
+
+    pub fn head_hash(&self) -> &str {
+        &self.head_hash
+    }
+
+    pub fn ledger_path(&self) -> PathBuf {
+        self.dir.join(TURN_LEDGER_FILENAME)
+    }
+
+    pub fn head_path(&self) -> PathBuf {
+        self.dir.join(TURN_LEDGER_HEAD_FILENAME)
+    }
+
+    /// Verify the full on-disk chain and optional HMAC head anchor fail-closed.
+    pub fn verify_chain(&self) -> Result<ChainVerificationReport> {
+        let (entries, head_hash, _last_seq) = self.read_and_verify_disk()?;
+        Ok(ChainVerificationReport {
+            entries_verified: entries.len(),
+            head_hash,
+        })
+    }
+
+    fn head_anchor_tag(&self, last_seq: u64, head_hash: &str) -> Option<String> {
+        self.anchor_key.as_ref().map(|key| {
+            let msg = format!("{last_seq}:{head_hash}");
+            hmac_sha256_hex(key.as_bytes(), msg.as_bytes())
+        })
+    }
+
+    fn persist_head(&self, last_seq: u64, head_hash: &str) -> Result<()> {
+        let head = LedgerHead {
+            last_seq,
+            head_hash: head_hash.to_string(),
+            anchor_tag_hex: self.head_anchor_tag(last_seq, head_hash),
+        };
+        let body = serde_json::to_string_pretty(&head)?;
+        let tmp = self.dir.join(format!("{TURN_LEDGER_HEAD_FILENAME}.tmp"));
+        let dst = self.head_path();
+        fs::write(&tmp, format!("{body}\n"))
+            .map_err(|e| MindfallError::Runtime(format!("write {}: {e}", tmp.display())))?;
+        fs::rename(&tmp, &dst)
+            .map_err(|e| MindfallError::Runtime(format!("rename {}: {e}", dst.display())))?;
+        Ok(())
+    }
+
+    fn read_and_verify_disk(&self) -> Result<(Vec<LedgerEntry>, String, u64)> {
+        let path = self.ledger_path();
+        let mut entries = Vec::new();
+        let mut prev_hash = GENESIS_HASH.to_string();
+        let mut expected_seq = 1u64;
+        let mut seen_ids: BTreeMap<OpIdentity, String> = BTreeMap::new();
+
+        if path.exists() {
+            let file = File::open(&path)
+                .map_err(|e| MindfallError::Runtime(format!("open {}: {e}", path.display())))?;
+            for (line_no, line_res) in BufReader::new(file).lines().enumerate() {
+                let line = line_res.map_err(|e| {
+                    MindfallError::Runtime(format!(
+                        "read {} line {}: {e}",
+                        path.display(),
+                        line_no + 1
+                    ))
+                })?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let entry: LedgerEntry = serde_json::from_str(&line).map_err(|e| {
+                    MindfallError::Validation(format!(
+                        "corrupt ledger JSON at line {}: {e}",
+                        line_no + 1
+                    ))
+                })?;
+                if entry.seq != expected_seq {
+                    return Err(MindfallError::Validation(format!(
+                        "ledger sequence break at line {}: expected {expected_seq}, got {}",
+                        line_no + 1,
+                        entry.seq
+                    )));
+                }
+                if entry.prev_hash != prev_hash {
+                    return Err(MindfallError::Validation(format!(
+                        "ledger prev_hash mismatch at seq {}",
+                        entry.seq
+                    )));
+                }
+                let recomputed = compute_entry_hash(&prev_hash, &entry)?;
+                if !constant_time_eq(recomputed.as_bytes(), entry.entry_hash.as_bytes()) {
+                    return Err(MindfallError::Validation(format!(
+                        "ledger hash tamper detected at seq {}",
+                        entry.seq
+                    )));
+                }
+                if let Some(existing_fp) = seen_ids.get(&entry.identity) {
+                    return Err(MindfallError::Validation(format!(
+                        "duplicate ledger identity {:?} (prev fp={existing_fp})",
+                        entry.identity
+                    )));
+                }
+                seen_ids.insert(entry.identity.clone(), entry.payload_sha256.clone());
+                prev_hash = entry.entry_hash.clone();
+                expected_seq += 1;
+                entries.push(entry);
+            }
+        }
+
+        let last_seq = entries.len() as u64;
+        let head_path = self.head_path();
+        if head_path.exists() {
+            let raw = fs::read_to_string(&head_path).map_err(|e| {
+                MindfallError::Runtime(format!("read {}: {e}", head_path.display()))
+            })?;
+            let head: LedgerHead = serde_json::from_str(&raw)?;
+            if head.last_seq != last_seq || head.head_hash != prev_hash {
+                return Err(MindfallError::Validation(format!(
+                    "ledger head mismatch (truncation/rollback detected): head seq={} hash={}, log seq={} hash={}",
+                    head.last_seq, head.head_hash, last_seq, prev_hash
+                )));
+            }
+            if let Some(expected_tag) = self.head_anchor_tag(last_seq, &prev_hash) {
+                match head.anchor_tag_hex {
+                    Some(ref got) if constant_time_eq(expected_tag.as_bytes(), got.as_bytes()) => {}
+                    _ => {
+                        return Err(MindfallError::Validation(
+                            "ledger head HMAC anchor verification failed".to_string(),
+                        ));
+                    }
+                }
+            }
+        } else if last_seq > 0 && self.anchor_key.is_some() {
+            return Err(MindfallError::Validation(
+                "missing anchored ledger head file for non-empty ledger".to_string(),
+            ));
+        }
+
+        Ok((entries, prev_hash, last_seq))
+    }
+
+    /// Record a new operation atomically or replay an identical retry.
+    /// Rejects conflicting payloads under the same `(principal, turn_id, op_ordinal)`.
+    pub fn record_or_replay(&mut self, input: LedgerRecordInput) -> Result<LedgerDecision> {
+        let payload_sha256 = sha256_hex(&input.canonical_payload);
+        if let Some(existing) = self.index.get(&input.identity) {
+            if existing.payload_sha256 == payload_sha256 {
+                return Ok(LedgerDecision::Replayed(existing.clone()));
+            }
+            return Err(MindfallError::Validation(format!(
+                "idempotency conflict for ({}, {}, {}): payload digest mismatch",
+                input.identity.principal, input.identity.turn_id, input.identity.op_ordinal
+            )));
+        }
+
+        let seq = self
+            .last_seq
+            .checked_add(1)
+            .ok_or_else(|| MindfallError::Validation("ledger sequence overflow".to_string()))?;
+        let mut entry = LedgerEntry {
+            seq,
+            identity: input.identity,
+            payload_sha256,
+            op_kind: input.op_kind,
+            model_version: input.model_version,
+            policy_generation: input.policy_generation,
+            evidence_revisions: input.evidence_revisions,
+            outcome_json: input.outcome_json,
+            recorded_at_ns: input.recorded_at_ns,
+            prev_hash: self.head_hash.clone(),
+            entry_hash: String::new(),
+        };
+        entry.entry_hash = compute_entry_hash(&self.head_hash, &entry)?;
+
+        let line = serde_json::to_string(&entry)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.ledger_path())
+            .map_err(|e| MindfallError::Runtime(format!("open ledger for append: {e}")))?;
+        writeln!(file, "{line}")
+            .map_err(|e| MindfallError::Runtime(format!("append ledger: {e}")))?;
+        file.sync_all()
+            .map_err(|e| MindfallError::Runtime(format!("sync ledger: {e}")))?;
+
+        self.persist_head(seq, &entry.entry_hash)?;
+        self.last_seq = seq;
+        self.head_hash = entry.entry_hash.clone();
+        self.index.insert(entry.identity.clone(), entry.clone());
+        Ok(LedgerDecision::Recorded(entry))
+    }
+}

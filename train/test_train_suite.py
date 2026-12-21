@@ -3481,6 +3481,468 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         metrics["by_condition_raw"]["historical_a"] = 0.95
         self.assertTrue(a2v6.check_v6_pass_gates(metrics, require_defense_in_depth=False)["all_passed"])
 
+    def test_p04_shared_exact_mode_fixtures_match_python_bank(self) -> None:
+        fx_path = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "exact_mode_fixtures.json"
+        fx = json.loads(fx_path.read_text(encoding="utf-8"))
+        bank = ev1.FlatFileMemoryBank(fx["corpus"])
+        for case in fx["cases"]:
+            atom_texts = [t for _, t in ev1.extract_exact_atoms(case["query"])]
+            self.assertEqual(
+                atom_texts,
+                case["expected_atoms"],
+                f"fixture {case['name']} atom mismatch",
+            )
+            hits = bank.search(
+                case["query"],
+                mode="exact",
+                repo=str(case["repo_id"]),
+                prefix=case["prefix"],
+                top_k=10,
+                default_repo=str(case["repo_id"]),
+                tenant_id=str(case["tenant_id"]),
+            )
+            got_ids = [int(h["id"]) for h in hits]
+            self.assertEqual(
+                got_ids,
+                case["expected_ids"],
+                f"fixture {case['name']} hit IDs/ranking mismatch",
+            )
+
+    def test_p03_p06_seven_stage_funnel_and_supersede_breakdown(self) -> None:
+        import analyze_failure_breakdown as afb
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            gold_path = d / "gold.jsonl"
+            gold_rows = [
+                {
+                    "id": "g1",
+                    "domain": "code",
+                    "gold_ids": [10],
+                    "expected_symbols": ["alpha_sym"],
+                },
+                {
+                    "id": "g2",
+                    "domain": "git_evolution",
+                    "expected_actions": ["mem_query", "mem_supersede"],
+                    "messages": [
+                        {
+                            "role": "assistant",
+                            "content": '<mem_supersede id="42">new val</mem_supersede>',
+                        }
+                    ],
+                },
+            ]
+            gold_path.write_text("\n".join(json.dumps(r) for r in gold_rows) + "\n", encoding="utf-8")
+            (d / "eval_approach1_results.json").write_text(
+                json.dumps({"per_example": []}), encoding="utf-8"
+            )
+            traces = [
+                {
+                    "id": "g1",
+                    "transcript": "<mem_query>alpha_sym</mem_query>\n<mem_result>\n[mem:10]\nalpha_sym\n</mem_result>\nUses alpha_sym [mem:10].",
+                    "retrieved_ids": [10],
+                },
+                {
+                    "id": "g2",
+                    "transcript": "<mem_query>rev</mem_query>\n<mem_result>\n[mem:42]\nold val\n</mem_result>\nNo change needed.",
+                    "retrieved_ids": [42],
+                },
+            ]
+            (d / "closed_loop_traces.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in traces) + "\n", encoding="utf-8"
+            )
+            report = afb.analyze_eval_dir(d, gold_eval_path=gold_path)
+            funnel = report["seven_stage_funnel"]
+            # E3/E5 must stay explicitly unknown rather than misclassified as fail.
+            self.assertEqual(funnel["stage_counts"]["E3_survives_formatting"]["unknown"], 2)
+            self.assertEqual(funnel["stage_counts"]["E5_span_selected"]["unknown"], 2)
+            self.assertEqual(funnel["conditional_rates"]["E2_gold_retrieved"], 1.0)
+            self.assertEqual(funnel["conditional_rates"]["E7_citation_attached"], 1.0)
+            self.assertEqual(
+                report["supersede_miss_breakdown"]["counts"].get("fn_retrieved_no_supersede"),
+                1,
+            )
+            self.assertEqual(report["literal_visibility_audit"]["total_literals"], 1)
+            self.assertEqual(report["literal_visibility_audit"]["visible_in_mem_result"], 1)
+
+    def test_memory_protocol_no_redos_on_unclosed_quoted_tags(self) -> None:
+        import time
+
+        t0 = time.monotonic()
+        for tag in ("mem_query", "mem_result", "mem_write", "mem_supersede", "mem_retire"):
+            payload = f"<{tag} " + '"a" ' * 40
+            self.assertIsNone(mp.MEM_QUERY_OPEN_RE.search(payload))
+            self.assertIsNone(mp.MEM_QUERY_FULL_RE.search(payload))
+            self.assertIsNone(mp.MEM_RESULT_FULL_RE.search(payload))
+            self.assertIsNone(mp.MEM_WRITE_FULL_RE.search(payload))
+            self.assertIsNone(mp.MEM_SUPERSEDE_FULL_RE.search(payload))
+            self.assertIsNone(mp.MEM_RETIRE_FULL_RE.search(payload))
+            self.assertIsNone(mp.MEM_RETIRE_OPEN_RE.search(payload))
+            _ = mp.has_unterminated_control_tag(payload) if hasattr(mp, "has_unterminated_control_tag") else None
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.25, f"regex scan took {elapsed:.3f}s (possible ReDoS)")
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_v62_sibling_distractor_disjoint_and_exact_span(self) -> None:
+        import random
+        import approach2_v6_literal_channel as a2v6
+
+        for suf in a2v6.TRAIN_SIBLING_SUFFIXES:
+            self.assertNotIn(suf, ("-peer", "-backup"))
+        for tmpl in a2v6.TRAIN_SIBLING_TEMPLATES:
+            self.assertNotIn("is configured to", tmpl)
+
+        bank = {
+            1: {"id": 1, "family": "config", "value": "8080"},
+            2: {"id": 2, "family": "config", "value": "9090"},
+        }
+        rng = random.Random(42)
+        dist = a2v6.build_sibling_distractor_text(
+            ("auth-svc", "port", "8080", "prod", "team-a"),
+            "8080",
+            bank,
+            [1, 2],
+            rng,
+            family="config",
+            forbidden_values={"7070"},
+        )
+        self.assertIsNotNone(dist)
+        assert dist is not None
+        self.assertIn("auth-svc-", dist)
+        self.assertIn("9090", dist)
+        self.assertNotIn("8080", dist)
+        content = "Service auth-svc (port) is set to 8080 in prod."
+        cs = content.index("8080")
+        ce = cs + len("8080")
+        for mode in ("prepend_distractor", "append_distractor"):
+            aug, ns, ne = a2v6.augment_train_doc_text(content, cs, ce, dist, mode, rng)
+            self.assertEqual(aug[ns:ne], "8080")
+
+    def test_v63_set_reader_and_bm25_retriever(self) -> None:
+        if not HAS_TORCH:
+            self.skipTest("torch unavailable")
+        import torch
+        import approach2_v6_literal_channel as a2v6
+        import approach2_v63_set_reader as a2v63
+
+        bank = {
+            1: {"id": 1, "split": "eval", "scenario_id": "eval_same_dist_0001", "revision": "rev_b", "tenant_id": 1, "state": "active", "valid_from_ts": 100, "valid_to_ts": 999999, "symbol_path": "cfg/auth/rev_b", "content": "auth-svc port is 8080"},
+            2: {"id": 2, "split": "eval", "scenario_id": "eval_same_dist_0001", "revision": "rev_a", "tenant_id": 1, "state": "superseded", "valid_from_ts": 100, "valid_to_ts": 200, "symbol_path": "cfg/auth/rev_a", "content": "auth-svc port was 7070"},
+            3: {"id": 3, "split": "eval", "scenario_id": "eval_same_dist_0001", "revision": "unauth", "tenant_id": 2, "state": "active", "valid_from_ts": 100, "valid_to_ts": 999999, "symbol_path": "cfg/auth/t2", "content": "auth-svc port is 9999"},
+            4: {"id": 4, "split": "train", "scenario_id": "train_same_dist_0001", "revision": "rev_b", "tenant_id": 1, "state": "active", "valid_from_ts": 100, "valid_to_ts": 999999, "symbol_path": "cfg/auth/tr", "content": "auth-svc port is 5555"},
+            5: {"id": 5, "split": "eval", "scenario_id": "eval_same_dist_0001", "revision": "rev_c", "tenant_id": 1, "state": "active", "valid_from_ts": 100, "valid_to_ts": 999999, "symbol_path": "cfg/auth/rev_c", "content": "auth-svc port is 1111"},
+            6: {"id": 6, "split": "eval", "scenario_id": "eval_ood_format_0001", "revision": "rev_b", "tenant_id": 1, "state": "active", "valid_from_ts": 100, "valid_to_ts": 999999, "symbol_path": "cfg/auth/ood", "content": "auth-svc port is 2222"},
+        }
+        ret = a2v63.BankBm25Retriever(bank)
+        hits_cur = ret.search("auth-svc port", split="eval", regime="same_dist", tenant_id=1, top_k=5)
+        self.assertEqual([d for d, _ in hits_cur], [1])
+        hits_ood = ret.search("auth-svc port", split="eval", regime="ood_format", tenant_id=1, top_k=5)
+        self.assertEqual([d for d, _ in hits_ood], [6])
+        hits_hist = ret.search("auth-svc port", split="eval", regime="same_dist", tenant_id=1, top_k=5, as_of_ts=150)
+        self.assertEqual({d for d, _ in hits_hist}, {1, 2})
+        hits_excl = ret.search("auth-svc port", split="eval", regime="same_dist", tenant_id=1, top_k=5, exclude_doc_ids={1})
+        self.assertEqual(hits_excl, [])
+
+        torch.manual_seed(7)
+        B, K, L_d, L_q, D, S = 2, 3, 6, 4, 16, 4
+        base = a2v6.CrossAttnSpanReader(d_model=D, hidden_dim=24, n_heads=4, num_layers=1, max_span_len=S, biaffine_dim=8)
+        set_r = a2v63.SetLevelBiaffineReader(base, init_prior_weight=0.05)
+        doc_states = torch.randn(B, K, L_d, D)
+        doc_mask = torch.ones(B, K, L_d, dtype=torch.bool)
+        doc_mask[0, 2, :] = False  # padded doc slot
+        bag_mask = torch.tensor([[True, True, False], [True, True, True]])
+        q_states = torch.randn(B, L_q, D)
+        q_mask = torch.ones(B, L_q, dtype=torch.bool)
+        align_feats = torch.randn(B, K, L_d, 6)
+        mq = torch.zeros(B, K)
+        qc = torch.zeros(B, K)
+        priors = torch.tensor([[1.0, -1.0, 0.0], [0.5, 0.0, -0.5]])
+
+        out = set_r(doc_states, doc_mask, q_states, q_mask, align_feats, mq, qc, priors, bag_mask)
+        logits = out["joint_set_logits"]
+        self.assertEqual(logits.shape, (B, 1 + K * L_d * S))
+        # Gauge-invariant zero-init must place global_null strictly at 0.0.
+        self.assertTrue(torch.allclose(out["global_null"], torch.zeros(B), atol=1e-6))
+        # Padded doc slot 2 on batch item 0 must be strictly masked to -1e9.
+        pad_start = 1 + 2 * L_d * S
+        self.assertTrue(torch.all(logits[0, pad_start:] <= -1e8))
+
+        loss = a2v63.compute_set_level_loss(logits, [[1, 2], [0]])
+        self.assertTrue(torch.isfinite(loss).item())
+        loss.backward()
+        self.assertIsNotNone(set_r.retrieval_prior_weight.grad)
+
+    def test_v63_winner_odds_gate(self) -> None:
+        if not HAS_TORCH:
+            self.skipTest("torch unavailable")
+        import torch
+        import approach2_v63_set_reader as a2v63
+
+        class _StubTok:
+            def decode(self, ids, skip_special_tokens=True):
+                return "8080"
+
+        # K=2, L_d=2, max_span_len=2 => 8 span logits + 1 global null
+        joint_logits = torch.full((9,), -10.0)
+        joint_logits[0] = 0.0   # global_null
+        joint_logits[1] = 2.0   # winning span: slot=0, local_flat=0 => p_null << 0.5
+        doc_cache = {"d0": {"token_ids": torch.tensor([1, 2])}, "d1": {"token_ids": torch.tensor([3, 4])}}
+
+        # When per_doc_odds < 0.0, winner-doc odds gate MUST abstain even though p_null < abstain_threshold.
+        neg_odds = torch.full((2, 4), -2.0)
+        neg_odds[0, 0] = -0.25
+        pred_no_gate = a2v63._decode_set_prediction(
+            joint_logits, 2, 2, ["d0", "d1"], [10, 11], doc_cache, _StubTok(),
+            abstain_threshold=0.50, per_doc_odds=neg_odds, winner_odds_threshold=None,
+        )
+        self.assertFalse(pred_no_gate["abstained"])
+        self.assertEqual(pred_no_gate["text"], "8080")
+
+        pred_blocked = a2v63._decode_set_prediction(
+            joint_logits, 2, 2, ["d0", "d1"], [10, 11], doc_cache, _StubTok(),
+            abstain_threshold=0.50, per_doc_odds=neg_odds, winner_odds_threshold=0.0,
+        )
+        self.assertTrue(pred_blocked["abstained"])
+
+        # When per_doc_odds >= 0.0, emit normally.
+        pos_odds = torch.full((2, 4), -2.0)
+        pos_odds[0, 0] = 0.10
+        pred_ok = a2v63._decode_set_prediction(
+            joint_logits, 2, 2, ["d0", "d1"], [10, 11], doc_cache, _StubTok(),
+            abstain_threshold=0.50, per_doc_odds=pos_odds, winner_odds_threshold=0.0,
+        )
+        self.assertFalse(pred_ok["abstained"])
+        self.assertEqual(pred_ok["text"], "8080")
+        self.assertEqual(pred_ok["doc_id"], 10)
+
+    def test_p53_pocket_emulator_equivalence_and_loss(self) -> None:
+        if not HAS_TORCH:
+            self.skipTest("torch unavailable")
+        import torch
+        import approach2_v6_literal_channel as a2v6
+        import approach2_p53_pocket_emulator as p53
+
+        torch.manual_seed(11)
+        B, L_d, L_q, D, S = 2, 12, 5, 32, 4
+        reader = a2v6.CrossAttnSpanReader(
+            d_model=D, hidden_dim=24, n_heads=4, num_layers=1, max_span_len=S, biaffine_dim=8
+        ).eval()
+        dh8 = torch.randn(B, L_d, D)
+        e0 = torch.randn(B, L_d, D)
+        d_mask = torch.ones(B, L_d, dtype=torch.bool)
+        d_mask[0, -2:] = False
+        qh8 = torch.randn(B, L_q, D)
+        q_mask = torch.ones(B, L_q, dtype=torch.bool)
+        af = torch.randn(B, L_d, 6)
+        mq = torch.zeros(B, )
+        qc = torch.zeros(B, )
+
+        with torch.no_grad():
+            ref = reader(dh8, d_mask, qh8, q_mask, af, mq, qc, span_mask=d_mask)
+            zt = p53.compute_doc_proj_target(reader, dh8)
+            spl = p53.forward_reader_with_doc_proj(reader, zt, d_mask, qh8, q_mask, af, mq, qc, span_mask=d_mask)
+            max_diff = float((ref["joint_logits"] - spl["joint_logits"]).abs().max().item())
+        self.assertLess(max_diff, 1e-4)
+
+        emu = p53.PocketEmulator384(d_model=D, hidden_dim=24, n_heads=4, align_dim=16, ffn_dim=32)
+        z_hat, d_align = emu(e0, d_mask)
+        q_align = emu.project_query_align(qh8, q_mask)
+        self.assertEqual(z_hat.shape, (B, L_d, 24))
+        self.assertEqual(d_align.shape, (B, L_d, 16))
+        self.assertEqual(q_align.shape, (B, L_q, 16))
+        self.assertGreater(emu.active_param_count(), 0)
+
+        s_af, s_mq = p53.replace_align_cos_features(af, d_align, q_align, d_mask, q_mask)
+        s_out = p53.forward_reader_with_doc_proj(reader, z_hat, d_mask, qh8, q_mask, s_af, s_mq, qc, span_mask=d_mask)
+        losses = p53.compute_emulator_loss(
+            z_hat, zt, d_mask, d_align, q_align, dh8, qh8, q_mask,
+            s_out["joint_logits"], ref["joint_logits"],
+        )
+        self.assertTrue(torch.isfinite(losses["total"]).item())
+        losses["total"].backward()
+        self.assertIsNotNone(emu.out_proj.weight.grad)
+
+    def test_p52_zero_token_query_emitter_and_sparse_rank32(self) -> None:
+        if not HAS_TORCH:
+            self.skipTest("torch unavailable")
+        import numpy as np
+        import torch
+        import approach2_p52_query_emitter as p52
+
+        torch.manual_seed(11)
+        B, L, D, OUT = 4, 10, 32, 16
+        h = torch.randn(B, L, D)
+        mask = torch.ones(B, L, dtype=torch.bool)
+        mask[0, -3:] = False
+        tgt = torch.randn(B, OUT)
+
+        for mode in p52.POOLING_MODES:
+            em = p52.ZeroTokenQueryEmitter(d_model=D, out_dim=OUT, pooling_mode=mode, num_queries=4, hidden_dim=24)
+            pred = em(h, mask)
+            expected_shape = (B, 4, OUT) if mode == "multi_query" else (B, OUT)
+            self.assertEqual(tuple(pred.shape), expected_shape)
+            norms = torch.linalg.norm(pred, dim=-1)
+            self.assertTrue(torch.allclose(norms, torch.ones_like(norms), atol=1e-4))
+            losses = p52.compute_emitter_loss(pred, tgt)
+            self.assertTrue(torch.isfinite(losses["total"]).item())
+            losses["total"].backward()
+            self.assertIsNotNone(em.proj[0].weight.grad)
+
+        # Rank-32 budget verification for real Bolt dimensions (2560 x 32 + 32 x 32768 = 1,130,496).
+        sp_real = p52.LowRankSparseEmitter(d_model=2560, rank=32, vocab_size=32768)
+        self.assertEqual(sp_real.factorized_matmul_params(), 1_130_496)
+        self.assertLessEqual(sp_real.active_param_count(), 1_200_000)
+
+        # Explicit vocab mapping has zero collisions and preserves code identifiers.
+        recs = [
+            {"user_prompt": "Where is snapshot_at_owned defined?", "target_query": "snapshot_at_owned Database"},
+            {"user_prompt": "Check commit_guarded_supersede", "target_query": "commit_guarded_supersede conflict"},
+        ]
+        id2t, t2id, collisions = p52.build_explicit_sparse_vocab(recs, max_vocab=128)
+        self.assertEqual(collisions, 0)
+        self.assertIn("snapshot_at_owned", t2id)
+        self.assertEqual(id2t[t2id["snapshot_at_owned"]], "snapshot_at_owned")
+
+        # BM25 + RRF authorization pre-filter sanity check.
+        chunks = [
+            {"id": 1, "repo_id": 1, "state": "active", "symbol_path": "src/db.rs", "content": "fn snapshot_at_owned() {}"},
+            {"id": 2, "repo_id": 2, "state": "active", "symbol_path": "src/db.rs", "content": "fn snapshot_at_owned() {}"},
+        ]
+        bm = p52.FastCorpusBm25(chunks)
+        allowed = np.array([True, False], dtype=bool)
+        hits = bm.score_terms({"snapshot_at_owned": 1.0}, allowed, top_k=5)
+        self.assertEqual([i for i, _ in hits], [0])
+        fused = p52.rrf_fuse_rankings([hits, [(0, 0.9)]], weights=[1.0, 1.0], k=60, top_n=5)
+        self.assertEqual(fused, [0])
+
+        # Verify extract_sft_query_pairs extracts ParsedMemQuery.body cleanly.
+        import json, tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "sft.jsonl"
+            p.write_text(json.dumps({
+                "id": "r1",
+                "domain": "code",
+                "messages": [
+                    {"role": "user", "content": "Find snapshot_at_owned"},
+                    {"role": "assistant", "content": '<mem_query mode="exact">snapshot_at_owned Database</mem_query>'},
+                ],
+            }) + "\n")
+            pairs = p52.extract_sft_query_pairs(p)
+            self.assertEqual(len(pairs), 1)
+            self.assertEqual(pairs[0]["target_query"], "snapshot_at_owned Database")
+            self.assertEqual(pairs[0]["has_explicit_mem_query"], "1")
+
+    def test_p52b_multilayer_query_emitter(self) -> None:
+        if not HAS_TORCH:
+            self.skipTest("torch unavailable")
+        import torch
+        import approach2_p52_query_emitter as p52
+
+        torch.manual_seed(23)
+        B, L, D, OUT = 4, 9, 32, 16
+        hs = [torch.randn(B, L, D) for _ in range(3)]
+        mask = torch.ones(B, L, dtype=torch.bool)
+        mask[1, -2:] = False
+        tgt = torch.randn(B, OUT)
+
+        em = p52.MultiLayerQueryEmitter(d_model=D, num_layers=3, out_dim=OUT, hidden_dim=24)
+        pred = em(hs, mask)
+        self.assertEqual(tuple(pred.shape), (B, OUT))
+        norms = torch.linalg.norm(pred, dim=-1)
+        self.assertTrue(torch.allclose(norms, torch.ones_like(norms), atol=1e-4))
+        losses = p52.compute_multilayer_emitter_loss(pred, tgt)
+        self.assertTrue(torch.isfinite(losses["total"]).item())
+        losses["total"].backward()
+        self.assertIsNotNone(em.layer_logits.grad)
+        self.assertIsNotNone(em.in_proj.weight.grad)
+
+    def test_p53b_emulated_set_reader_and_early_exit(self) -> None:
+        if not HAS_TORCH:
+            self.skipTest("torch unavailable")
+        import torch
+        import torch.nn as nn
+        import approach2_v6_literal_channel as a2v6
+        import approach2_p53_pocket_emulator as p53
+        import approach2_p53b_combined_eval as p53b
+
+        # Verify truncated early-exit hook stops strictly at layer 8.
+        class _ToyDecoder(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.layers = nn.ModuleList([nn.Linear(8, 8) for _ in range(12)])
+                self.called: list[int] = []
+
+            def forward(self, input_ids, attention_mask=None, use_cache=False):
+                x = input_ids.float()
+                for i, lyr in enumerate(self.layers):
+                    self.called.append(i)
+                    x = lyr(x)
+                return x
+
+        toy = _ToyDecoder().eval()
+        inp = torch.randn(1, 3, 8)
+        out_tr = p53b.run_truncated_layer8_forward(toy, toy.layers[8], inp, None)
+        self.assertEqual(toy.called, list(range(9)))
+        self.assertEqual(tuple(out_tr.shape), (1, 3, 8))
+
+        # Verify EmulatedSetLevelReader shapes & gauge-invariant odds.
+        B, K, L_d, L_q, D, S, H_emu = 2, 3, 6, 4, 16, 4, 24
+        reader = a2v6.CrossAttnSpanReader(d_model=D, hidden_dim=H_emu, n_heads=4, num_layers=1, max_span_len=S, biaffine_dim=8).eval()
+        emu = p53.PocketEmulator384(d_model=D, hidden_dim=H_emu, n_heads=4, align_dim=16, ffn_dim=32).eval()
+        comb = p53b.EmulatedSetLevelReader(reader, emu).eval()
+        z_doc = torch.randn(B, K, L_d, H_emu)
+        dm = torch.ones(B, K, L_d, dtype=torch.bool)
+        qs = torch.randn(B, L_q, D)
+        qm = torch.ones(B, L_q, dtype=torch.bool)
+        af = torch.randn(B, K, L_d, 6)
+        mq = torch.zeros(B, K)
+        qc = torch.zeros(B, K)
+        bm = torch.tensor([[True, True, False], [True, True, True]])
+        out = comb(z_doc, dm, qs, qm, af, mq, qc, bm, dm)
+        self.assertEqual(tuple(out["joint_set_logits"].shape), (B, 1 + K * L_d * S))
+        self.assertTrue(torch.allclose(out["joint_set_logits"][:, 0], torch.zeros(B), atol=1e-6))
+        self.assertTrue(torch.all(out["joint_set_logits"][0, 1 + 2 * L_d * S :] <= -1e8))
+
+    def test_p52c_bidirectional_query_emitter(self) -> None:
+        if not HAS_TORCH:
+            self.skipTest("torch unavailable")
+        import torch
+        import approach2_p52_query_emitter as p52
+
+        torch.manual_seed(31)
+        B, L, D, OUT = 2, 8, 32, 16
+        em = p52.BidirectionalQueryEmitter(d_model=D, hidden_dim=16, num_layers=2, n_heads=4, ffn_dim=32, out_dim=OUT)
+        h = torch.randn(B, L, D)
+        mask = torch.ones(B, L, dtype=torch.bool)
+        mask[0, -3:] = False
+        out1 = em.eval()(h, mask)
+        self.assertEqual(tuple(out1.shape), (B, OUT))
+        norms = torch.linalg.norm(out1, dim=-1)
+        self.assertTrue(torch.allclose(norms, torch.ones_like(norms), atol=1e-4))
+
+        # Padding-mask invariance: mutating padded tail must not change output.
+        h2 = h.clone()
+        h2[0, -3:] = torch.randn(3, D) * 100.0
+        out2 = em(h2, mask)
+        self.assertTrue(torch.allclose(out1[0], out2[0], atol=1e-5))
+
+        # Gradient flow in train mode.
+        em.train()
+        losses = p52.compute_multilayer_emitter_loss(em(h, mask), torch.randn(B, OUT))
+        self.assertTrue(torch.isfinite(losses["total"]).item())
+        losses["total"].backward()
+        self.assertIsNotNone(em.in_proj.weight.grad)
+
+        # Anti-leakage filter drops normalized matches against locked eval.
+        kept, dropped = p52.filter_locked_query_overlap(
+            ["What degree did I graduate with?!", "unique train question"],
+            ["what degree did i graduate with"],
+        )
+        self.assertEqual(dropped, 1)
+        self.assertEqual(kept, ["unique train question"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

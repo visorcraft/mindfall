@@ -1,0 +1,679 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+use mindfall::canary::{
+    default_canary_20_questions, run_canary_suite, AnswerCache, AnswerCacheKey, CanaryQuestion,
+};
+use mindfall::protocol::{CountUnit, ProtocolContext, ProtocolExecutor, ProtocolOutcome};
+use mindfall::retrieval::{
+    rrf_fuse, select_coverage_under_budget, CodeBm25Index, CoverageCandidate, CoverageParams,
+};
+use mindfall::runtime::{
+    HashEmbeddingProvider, MindfallRuntime, RuntimeConfig, ScriptedLlamaBackend,
+};
+use mindfall::schema::VALID_OPEN_END;
+use mindfall::store::{MemoryInput, MindfallStore};
+use mindfall::temporal::{
+    build_authorized_inventory, expand_code_query_terms, parse_temporal_expr,
+    suggest_symbols_after_miss,
+};
+use mindfall::tokenizer::encode_boosted_sparse_terms;
+use tempfile::tempdir;
+
+#[allow(clippy::too_many_arguments)]
+fn insert_mem(
+    store: &MindfallStore,
+    emb: &HashEmbeddingProvider,
+    id: i64,
+    tenant_id: i64,
+    repo_id: i64,
+    state: &str,
+    kind: &str,
+    lineage: i64,
+    sym: &str,
+    content: &str,
+    vf: i64,
+    vt: i64,
+) {
+    store
+        .insert_memory(&MemoryInput {
+            id,
+            tenant_id,
+            repo_id,
+            state: state.into(),
+            memory_kind: kind.into(),
+            origin_lineage_id: lineage,
+            symbol_path: sym.into(),
+            content: content.into(),
+            dense_vec: Some(emb.embed_one(content)),
+            sparse_terms: encode_boosted_sparse_terms(content, 2.5),
+            valid_from_ts: vf,
+            valid_to_ts: vt,
+            ingested_at: vf,
+            superseded_by: None,
+        })
+        .unwrap();
+}
+
+#[test]
+fn p17_temporal_inventory_expansion_and_suggestions() {
+    let now = 1_700_000_000_000_000_000i64;
+    assert_eq!(parse_temporal_expr("now", now).unwrap(), now);
+    assert_eq!(parse_temporal_expr("12345", now).unwrap(), 12345);
+    assert_eq!(
+        parse_temporal_expr("-30s", now).unwrap(),
+        now - 30_000_000_000
+    );
+    assert_eq!(
+        parse_temporal_expr("-24h", now).unwrap(),
+        now - 24 * 3600 * 1_000_000_000
+    );
+    assert_eq!(
+        parse_temporal_expr("-7d", now).unwrap(),
+        now - 7 * 86_400 * 1_000_000_000
+    );
+    assert_eq!(
+        parse_temporal_expr("+1h", now).unwrap(),
+        now + 3600 * 1_000_000_000
+    );
+    // Exact Unix epoch & timezone offset parity
+    assert_eq!(parse_temporal_expr("1970-01-01T00:00:00Z", now).unwrap(), 0);
+    assert_eq!(
+        parse_temporal_expr("1970-01-01T01:00:00+01:00", now).unwrap(),
+        0
+    );
+    assert_eq!(
+        parse_temporal_expr("2024-02-29", now).unwrap(),
+        parse_temporal_expr("2024-02-29T00:00:00Z", now).unwrap()
+    );
+    // Invalid calendar dates, units, overflow fail closed
+    assert!(parse_temporal_expr("2025-02-29", now).is_err());
+    assert!(parse_temporal_expr("2025-13-01", now).is_err());
+    assert!(parse_temporal_expr("-5w", now).is_err());
+    assert!(parse_temporal_expr("99999999999999999999999", now).is_err());
+    assert!(parse_temporal_expr("-1d", i64::MIN).is_err());
+
+    let terms = expand_code_query_terms(
+        "Where is HybridSearch::apply_staged_txn_writes in src/protocol.rs?",
+    );
+    assert!(terms.contains(&"hybrid".to_string()));
+    assert!(terms.contains(&"search".to_string()));
+    assert!(terms.contains(&"staged".to_string()));
+    assert!(!terms.contains(&"where".to_string()));
+
+    let dir = tempdir().unwrap();
+    let store = MindfallStore::create(dir.path(), 16).unwrap();
+    let emb = HashEmbeddingProvider::new(16);
+    insert_mem(
+        &store,
+        &emb,
+        1,
+        1,
+        1,
+        "active",
+        "code",
+        1,
+        "src/lib.rs::apply_staged_txn",
+        "fn",
+        100,
+        VALID_OPEN_END,
+    );
+    insert_mem(
+        &store,
+        &emb,
+        2,
+        1,
+        2,
+        "active",
+        "note",
+        2,
+        "other_repo::apply_staged_txn",
+        "other",
+        200,
+        VALID_OPEN_END,
+    );
+    insert_mem(
+        &store,
+        &emb,
+        3,
+        2,
+        1,
+        "active",
+        "code",
+        3,
+        "secret::apply_staged_txm",
+        "secret",
+        300,
+        VALID_OPEN_END,
+    );
+
+    let allowed: HashSet<i64> = [1].into_iter().collect();
+    let inv = build_authorized_inventory(&store, 1, &allowed, 999, None).unwrap();
+    assert_eq!(inv.repos, vec![1]);
+    assert_eq!(inv.active_count, 1);
+    assert_eq!(inv.memory_kinds.get("code"), Some(&1));
+    assert_eq!(inv.min_valid_from_ts, Some(100));
+    assert_eq!(inv.max_valid_from_ts, Some(100));
+
+    let sugg =
+        suggest_symbols_after_miss(&store, 1, &allowed, "apply_staged_txm", 2, 5, None).unwrap();
+    assert_eq!(sugg.len(), 1);
+    assert_eq!(sugg[0].symbol_path, "src/lib.rs::apply_staged_txn");
+    assert!(!sugg[0].is_exact);
+}
+
+#[test]
+fn p18_bm25_rrf_and_budgeted_coverage_selection() {
+    let idx = CodeBm25Index::build(&[
+        (1, "HybridSearch applies staged writes in protocol.rs"),
+        (2, "unrelated networking socket timeout logic"),
+        (3, "apply_staged_txn_writes commits batch atomically"),
+    ]);
+    let hits = idx.search("apply_staged_txn_writes", 3);
+    assert_eq!(hits[0].0, 3);
+
+    let l1 = [(10i64, 10.0), (20, 5.0)];
+    let l2 = [(20i64, 9.0), (30, 1.0)];
+    let fused = rrf_fuse(&[(&l1, 1.0), (&l2, 1.0)], 60.0);
+    assert_eq!(fused[0].0, 20);
+
+    // Submodular coverage picks complementary small items covering BOTH atoms over a huge single-atom item.
+    let cands = vec![
+        CoverageCandidate {
+            id: 1,
+            lineage_id: 1,
+            relevance: 1.0,
+            covered_atoms: ["atom_a".into()].into_iter().collect(),
+            token_cost: 90,
+            content_terms: ["a".into(), "x".into()].into_iter().collect(),
+        },
+        CoverageCandidate {
+            id: 2,
+            lineage_id: 2,
+            relevance: 0.7,
+            covered_atoms: ["atom_a".into()].into_iter().collect(),
+            token_cost: 50,
+            content_terms: ["a".into(), "y".into()].into_iter().collect(),
+        },
+        CoverageCandidate {
+            id: 3,
+            lineage_id: 3,
+            relevance: 0.7,
+            covered_atoms: ["atom_b".into()].into_iter().collect(),
+            token_cost: 50,
+            content_terms: ["b".into(), "z".into()].into_iter().collect(),
+        },
+    ];
+    let weights: HashMap<String, f64> = [("atom_a".into(), 2.0), ("atom_b".into(), 2.0)]
+        .into_iter()
+        .collect();
+    let picked: BTreeSet<i64> = select_coverage_under_budget(
+        &cands,
+        &weights,
+        &CoverageParams {
+            token_budget: 100,
+            ..Default::default()
+        },
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(picked, [2, 3].into_iter().collect());
+}
+
+#[test]
+fn p19_mem_count_30_case_oracle_matrix() {
+    let dir = tempdir().unwrap();
+    let store = MindfallStore::create(dir.path(), 16).unwrap();
+    let emb = HashEmbeddingProvider::new(16);
+
+    // Tenant 1, repo 1: 2 files, 3 active chunks (2 in a.rs sharing lineage 10 + 1 in b.rs lineage 20), 1 superseded revision of a.rs (lineage 10)
+    insert_mem(
+        &store,
+        &emb,
+        1,
+        1,
+        1,
+        "superseded",
+        "code",
+        10,
+        "src/a.rs#chunk0",
+        "old a0",
+        10,
+        99,
+    );
+    insert_mem(
+        &store,
+        &emb,
+        2,
+        1,
+        1,
+        "active",
+        "code",
+        10,
+        "src/a.rs#chunk0",
+        "new a0",
+        100,
+        VALID_OPEN_END,
+    );
+    insert_mem(
+        &store,
+        &emb,
+        3,
+        1,
+        1,
+        "active",
+        "code",
+        10,
+        "src/a.rs#chunk1",
+        "new a1",
+        100,
+        VALID_OPEN_END,
+    );
+    insert_mem(
+        &store,
+        &emb,
+        4,
+        1,
+        1,
+        "active",
+        "note",
+        20,
+        "src/b.rs::helper",
+        "note b",
+        100,
+        VALID_OPEN_END,
+    );
+    // Tenant 1, repo 2: 1 active note (unauthorized when only repo 1 allowed)
+    insert_mem(
+        &store,
+        &emb,
+        5,
+        1,
+        2,
+        "active",
+        "note",
+        30,
+        "other/c.rs::x",
+        "c",
+        100,
+        VALID_OPEN_END,
+    );
+    // Tenant 2, repo 1: 1 active code (must never leak!)
+    insert_mem(
+        &store,
+        &emb,
+        6,
+        2,
+        1,
+        "active",
+        "code",
+        40,
+        "src/a.rs#chunk9",
+        "t2",
+        100,
+        VALID_OPEN_END,
+    );
+
+    let exec_r1 = ProtocolExecutor::new(&store, None, ProtocolContext::default());
+    let mut allowed_both = HashSet::new();
+    allowed_both.insert(1);
+    allowed_both.insert(2);
+    let exec_all = ProtocolExecutor::new(
+        &store,
+        None,
+        ProtocolContext {
+            allowed_repos: Some(allowed_both),
+            ..Default::default()
+        },
+    );
+
+    // 30 representative (span, use_all_repos, expected_total, expected_unit) checks
+    let cases: Vec<(&str, bool, usize, CountUnit)> = vec![
+        (
+            r#"<mem_count unit="memories"/>"#,
+            false,
+            2,
+            CountUnit::Memories,
+        ),
+        (
+            r#"<mem_count unit="revisions"/>"#,
+            false,
+            4,
+            CountUnit::Revisions,
+        ),
+        (r#"<mem_count unit="chunks"/>"#, false, 3, CountUnit::Chunks),
+        (r#"<mem_count unit="files"/>"#, false, 2, CountUnit::Files),
+        (
+            r#"<mem_count unit="entities"/>"#,
+            false,
+            3,
+            CountUnit::Entities,
+        ),
+        (
+            r#"<mem_count unit="memories" kind="code"/>"#,
+            false,
+            1,
+            CountUnit::Memories,
+        ),
+        (
+            r#"<mem_count unit="chunks" kind="code"/>"#,
+            false,
+            2,
+            CountUnit::Chunks,
+        ),
+        (
+            r#"<mem_count unit="files" kind="code"/>"#,
+            false,
+            1,
+            CountUnit::Files,
+        ),
+        (
+            r#"<mem_count unit="memories" kind="note"/>"#,
+            false,
+            1,
+            CountUnit::Memories,
+        ),
+        (
+            r#"<mem_count unit="chunks" kind="note"/>"#,
+            false,
+            1,
+            CountUnit::Chunks,
+        ),
+        (
+            r#"<mem_count unit="files" kind="note"/>"#,
+            false,
+            1,
+            CountUnit::Files,
+        ),
+        (
+            r#"<mem_count unit="chunks" prefix="src/a.rs"/>"#,
+            false,
+            2,
+            CountUnit::Chunks,
+        ),
+        (
+            r#"<mem_count unit="files" prefix="src/a.rs"/>"#,
+            false,
+            1,
+            CountUnit::Files,
+        ),
+        (
+            r#"<mem_count unit="entities" prefix="src/a.rs"/>"#,
+            false,
+            2,
+            CountUnit::Entities,
+        ),
+        (
+            r#"<mem_count unit="memories" prefix="src/a.rs"/>"#,
+            false,
+            1,
+            CountUnit::Memories,
+        ),
+        (
+            r#"<mem_count unit="chunks" prefix="src/b.rs"/>"#,
+            false,
+            1,
+            CountUnit::Chunks,
+        ),
+        (
+            r#"<mem_count unit="chunks" prefix="missing/"/>"#,
+            false,
+            0,
+            CountUnit::Chunks,
+        ),
+        (
+            r#"<mem_count unit="revisions" as_of="50"/>"#,
+            false,
+            1,
+            CountUnit::Revisions,
+        ),
+        (
+            r#"<mem_count unit="chunks" as_of="50"/>"#,
+            false,
+            1,
+            CountUnit::Chunks,
+        ),
+        (
+            r#"<mem_count unit="files" as_of="50"/>"#,
+            false,
+            1,
+            CountUnit::Files,
+        ),
+        (
+            r#"<mem_count unit="chunks" as_of="5"/>"#,
+            false,
+            0,
+            CountUnit::Chunks,
+        ),
+        (
+            r#"<mem_count unit="chunks" as_of="150"/>"#,
+            false,
+            3,
+            CountUnit::Chunks,
+        ),
+        (
+            r#"<mem_count unit="chunks" repo="1"/>"#,
+            false,
+            3,
+            CountUnit::Chunks,
+        ),
+        (
+            r#"<mem_count unit="chunks" group_by="kind"/>"#,
+            false,
+            3,
+            CountUnit::Chunks,
+        ),
+        (
+            r#"<mem_count unit="chunks" group_by="file"/>"#,
+            false,
+            3,
+            CountUnit::Chunks,
+        ),
+        (
+            r#"<mem_count unit="memories" repo="2"/>"#,
+            true,
+            1,
+            CountUnit::Memories,
+        ),
+        (
+            r#"<mem_count unit="chunks" group_by="repo"/>"#,
+            true,
+            4,
+            CountUnit::Chunks,
+        ),
+        (
+            r#"<mem_count unit="files" group_by="repo"/>"#,
+            true,
+            3,
+            CountUnit::Files,
+        ),
+        (
+            r#"<mem_count unit="revisions" prefix="src/a.rs"/>"#,
+            false,
+            3,
+            CountUnit::Revisions,
+        ),
+        (
+            r#"<mem_count unit="memories" as_of="150" kind="note" group_by="repo"/>"#,
+            true,
+            2,
+            CountUnit::Memories,
+        ),
+    ];
+    assert_eq!(cases.len(), 30);
+
+    for (span, use_all, exp_total, exp_unit) in cases {
+        let ex = if use_all { &exec_all } else { &exec_r1 };
+        match ex.execute_span(span).unwrap() {
+            ProtocolOutcome::Count {
+                unit, total, exact, ..
+            } => {
+                assert!(exact);
+                assert_eq!(unit, exp_unit, "unit mismatch for {span}");
+                assert_eq!(total, exp_total, "total mismatch for {span}");
+            }
+            other => panic!("expected Count for {span}, got {other:?}"),
+        }
+    }
+
+    // Cross-repo unauthorized count fails closed.
+    assert!(exec_r1
+        .execute_span(r#"<mem_count unit="chunks" repo="2"/>"#)
+        .is_err());
+    // Invalid unit / unknown attribute fail closed.
+    assert!(exec_r1
+        .execute_span(r#"<mem_count unit="bogus"/>"#)
+        .is_err());
+    assert!(exec_r1
+        .execute_span(r#"<mem_count unit="files" bad="x"/>"#)
+        .is_err());
+}
+
+#[test]
+fn p110_feedback_loop_updates_ema_without_double_counting_access() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 16).unwrap());
+    let emb = Arc::new(HashEmbeddingProvider::new(16));
+    let id1 = store.next_memory_id();
+    insert_mem(
+        &store,
+        &emb,
+        id1,
+        1,
+        1,
+        "active",
+        "code",
+        id1,
+        "src/fb.rs",
+        "feedback_target_sym",
+        100,
+        VALID_OPEN_END,
+    );
+
+    // One query access -> access_count=1, feedback_count=0.
+    store.touch_memory_stats(id1, 1_000, None).unwrap();
+    let (c0, _, u0, f0) = store.read_stats(id1).unwrap().unwrap();
+    assert_eq!((c0, f0), (1, 0));
+    assert!((u0 - 0.0).abs() < 1e-9);
+
+    // Citation feedback MUST keep access_count=1 while updating utility + feedback_count!
+    store.record_citation_feedback(id1, 1_001, 1.0).unwrap();
+    let (c1, _, u1, f1) = store.read_stats(id1).unwrap().unwrap();
+    assert_eq!((c1, f1), (1, 1));
+    assert!((u1 - 1.0).abs() < 1e-9);
+
+    store.record_citation_feedback(id1, 1_002, 0.0).unwrap();
+    let (c2, _, u2, f2) = store.read_stats(id1).unwrap().unwrap();
+    assert_eq!((c2, f2), (1, 2));
+    assert!((u2 - 0.8).abs() < 1e-9);
+
+    // Runtime opt-in integration: cited hit gets feedback once, access_count only incremented by query!
+    let id2 = store.next_memory_id();
+    insert_mem(
+        &store,
+        &emb,
+        id2,
+        1,
+        1,
+        "active",
+        "code",
+        id2,
+        "src/rt.rs",
+        "rt_fb_sym",
+        100,
+        VALID_OPEN_END,
+    );
+    let script =
+        format!(r#"<mem_query mode="exact">rt_fb_sym</mem_query>Found `rt_fb_sym` [mem:{id2}]."#);
+    let mut rt = MindfallRuntime::new(
+        Arc::clone(&store),
+        ScriptedLlamaBackend::from_script(&script),
+        Some(emb as Arc<dyn mongreldb_core::EmbeddingProvider>),
+        RuntimeConfig {
+            record_utility_feedback: true,
+            ..Default::default()
+        },
+    );
+    rt.run_turn("check rt_fb_sym").unwrap();
+    let (rc, _, ru, rf) = store.read_stats(id2).unwrap().unwrap();
+    assert_eq!((rc, rf), (1, 1));
+    assert!((ru - 1.0).abs() < 1e-9);
+}
+
+#[test]
+fn p111_canary_20_quarantine_and_answer_cache_invalidation() {
+    let dir = tempdir().unwrap();
+    let store = MindfallStore::create(dir.path(), 16).unwrap();
+    let emb = HashEmbeddingProvider::new(16);
+    for i in (0..20).step_by(4) {
+        insert_mem(
+            &store,
+            &emb,
+            (i + 1) as i64,
+            1,
+            1,
+            "active",
+            "code",
+            (i + 1) as i64,
+            &format!("src/c{i}.rs"),
+            &format!("canary_sym_{i} canary topic {}", i + 1),
+            100,
+            VALID_OPEN_END,
+        );
+    }
+    let qs = default_canary_20_questions();
+    assert_eq!(qs.len(), 20);
+    let rep = run_canary_suite(&store, ProtocolContext::default(), &qs);
+    assert_eq!(rep.total, 20);
+    assert!(!rep.quarantined);
+    assert_eq!(rep.stale_incidents, 0);
+    assert_eq!(rep.unauthorized_incidents, 0);
+    assert_eq!(rep.passed, 20);
+
+    // Inject forbidden/stale ID check -> suite must quarantine immediately.
+    let bad_q = CanaryQuestion {
+        id: "stale_probe".into(),
+        query: "canary_sym_0".into(),
+        mode: "exact".into(),
+        repo: None,
+        expected_substring: None,
+        expect_empty: false,
+        forbidden_ids: vec![1],
+        forbidden_tenant_id: None,
+    };
+    let bad_rep = run_canary_suite(&store, ProtocolContext::default(), &[bad_q]);
+    assert!(bad_rep.quarantined);
+    assert_eq!(bad_rep.stale_incidents, 1);
+
+    // AnswerCache strict key + corpus/policy/tokenizer invalidation.
+    let mut cache = AnswerCache::new(2, 10_000, 1, 1);
+    let k1 = AnswerCacheKey {
+        principal: "alice".into(),
+        tenant_id: 1,
+        repo_scope: vec![1],
+        canonical_query: "timeout?".into(),
+        valid_time_ns: None,
+        model_fingerprint: "bolt-e4b".into(),
+        tokenizer_fingerprint: "tok-v1".into(),
+        policy_generation: 1,
+        corpus_generation: 1,
+    };
+    cache.insert(k1.clone(), "30s".into(), vec![1], 100);
+    assert_eq!(cache.get(&k1, 200).unwrap().answer, "30s");
+
+    // Different tokenizer misses.
+    let mut k_tok = k1.clone();
+    k_tok.tokenizer_fingerprint = "tok-v2".into();
+    assert!(cache.get(&k_tok, 200).is_none());
+
+    // Corpus generation bump invalidates cached answer (including negative answers).
+    cache.bump_corpus_generation();
+    assert!(cache.get(&k1, 200).is_none());
+
+    // Policy generation bump invalidates mismatched entries.
+    let mut k2 = k1.clone();
+    k2.corpus_generation = cache.corpus_generation();
+    cache.insert(k2.clone(), "30s".into(), vec![1], 300);
+    cache.invalidate_policy(2);
+    assert!(cache.is_empty());
+}

@@ -24,6 +24,7 @@ use crate::protocol::{
 use crate::reranker::Reranker;
 use crate::store::{MindfallSearch, MindfallStore};
 use crate::tokenizer::{encode_boosted_sparse_terms, tokenize_code};
+use crate::verifier::{verify_answer, TurnEvidenceMap, VerificationReport, VerifierPolicy};
 
 /// Token identifier compatible with `llama.cpp`'s `llama_token` (`int32_t`).
 pub type LlamaToken = i32;
@@ -1098,6 +1099,12 @@ pub struct RuntimeConfig {
     pub allow_retire: bool,
     /// Per-turn cap on model-emitted `<mem_retire>` operations to prevent mass deletion.
     pub max_retires_per_turn: usize,
+    /// When `true`, assign monotonic turn-local ordinal citation aliases `[1]`, `[2]`, ... (P1.6).
+    pub enable_ordinal_aliases: bool,
+    /// When `true`, run deterministic post-generation evidence verification (P1.5).
+    pub verify_post_generation: bool,
+    /// When `true`, record citation utility feedback via EMA without double-counting `access_count` (P1.10).
+    pub record_utility_feedback: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -1121,6 +1128,9 @@ impl Default for RuntimeConfig {
             allow_mutations: true,
             allow_retire: false,
             max_retires_per_turn: 2,
+            enable_ordinal_aliases: false,
+            verify_post_generation: false,
+            record_utility_feedback: false,
         }
     }
 }
@@ -1147,6 +1157,10 @@ pub struct RuntimeTurnOutput {
     pub tokens_generated: usize,
     pub kv_tokens_ingested: usize,
     pub final_kv_position: usize,
+    /// Optional deterministic post-generation verification report (P1.5).
+    pub verification: Option<VerificationReport>,
+    /// Turn-local ordinal alias mapping (`alias -> memory_id`) when populated (P1.6).
+    pub alias_map: BTreeMap<u32, i64>,
 }
 
 /// Unified single-binary native runtime linking `mongreldb-core` in-process,
@@ -1310,6 +1324,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let mut kv_tokens_ingested = prompt_tokens.len();
         self.backend.ingest_tokens(&prompt_tokens)?;
 
+        // P1.2: Pin one consistent MVCC read snapshot and frozen read clock at turn admission.
+        let mut turn_snapshot = self.store.begin_turn_snapshot();
+        let frozen_read_ts = self.next_op_ts();
+        let mut evidence_map = TurnEvidenceMap::new();
+
         let mut full_transcript = String::new();
         let mut final_answer = String::new();
         let mut pending = String::new();
@@ -1342,7 +1361,15 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
 
                     let remaining_memory_ops =
                         self.config.max_memory_ops.saturating_sub(events.len() + 1);
-                    let op_ts = self.next_op_ts();
+                    let is_query = matches!(
+                        &span.op,
+                        MemoryControlOp::Query(_) | MemoryControlOp::Count(_)
+                    );
+                    let op_ts = if is_query {
+                        frozen_read_ts
+                    } else {
+                        self.next_op_ts()
+                    };
                     let executor = ProtocolExecutor::new(
                         &self.store,
                         self.embedder.clone(),
@@ -1361,6 +1388,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             remaining_memory_ops,
                             allow_mutations: self.config.allow_mutations,
                             allow_retire: self.config.allow_retire,
+                            read_snapshot: if is_query {
+                                Some(turn_snapshot.snapshot())
+                            } else {
+                                None
+                            },
                         },
                     )
                     .with_reranker(self.reranker.clone());
@@ -1409,7 +1441,23 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             if matches!(out, ProtocolOutcome::Retire { .. }) {
                                 retires_this_turn += 1;
                             }
-                            let xml = out.to_xml();
+                            if matches!(
+                                out,
+                                ProtocolOutcome::Write { .. }
+                                    | ProtocolOutcome::Supersede { .. }
+                                    | ProtocolOutcome::Retire { .. }
+                            ) {
+                                // Explicit read-your-committed-write after an in-turn mutation.
+                                turn_snapshot = self.store.begin_turn_snapshot();
+                            }
+                            if let ProtocolOutcome::Query { ref hits, .. } = out {
+                                evidence_map.register_hits(hits);
+                            }
+                            let xml = if self.config.enable_ordinal_aliases {
+                                out.to_xml_with_aliases(evidence_map.id_to_alias())
+                            } else {
+                                out.to_xml()
+                            };
                             (Some(out), xml)
                         }
                         Err(err) if self.config.inject_errors_into_kv => {
@@ -1469,6 +1517,30 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             final_answer.push_str(&pending);
         }
         let final_answer = sanitize_final_answer(&final_answer);
+        let verification = if self.config.verify_post_generation {
+            Some(verify_answer(
+                &final_answer,
+                &evidence_map,
+                &VerifierPolicy::default(),
+            ))
+        } else {
+            None
+        };
+        if self.config.record_utility_feedback && !evidence_map.is_empty() {
+            let report = verification.clone().unwrap_or_else(|| {
+                verify_answer(&final_answer, &evidence_map, &VerifierPolicy::default())
+            });
+            for cid in &report.resolved_citations {
+                let _ = self
+                    .store
+                    .record_citation_feedback(*cid, frozen_read_ts, 1.0);
+            }
+        }
+        let alias_map = if self.config.enable_ordinal_aliases {
+            evidence_map.alias_to_id_map()
+        } else {
+            BTreeMap::new()
+        };
 
         Ok(RuntimeTurnOutput {
             full_transcript,
@@ -1477,6 +1549,8 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             tokens_generated,
             kv_tokens_ingested,
             final_kv_position: self.backend.kv_position(),
+            verification,
+            alias_map,
         })
     }
 }
@@ -1511,8 +1585,9 @@ fn sanitize_final_answer(raw: &str) -> String {
             // Unterminated `<mem_result>...</mem_result>` — drop remainder.
             break;
         }
-        const CONTROL_PREFIXES: [&str; 5] = [
+        const CONTROL_PREFIXES: [&str; 6] = [
             "<mem_query",
+            "<mem_count",
             "<mem_write",
             "<mem_supersede",
             "<mem_retire",
@@ -1569,7 +1644,7 @@ pub fn format_turn_provenance(out: &RuntimeTurnOutput) -> Option<String> {
                     retired.push(*retired_id);
                 }
             }
-            ProtocolOutcome::Noop => {}
+            ProtocolOutcome::Count { .. } | ProtocolOutcome::Noop => {}
         }
     }
 

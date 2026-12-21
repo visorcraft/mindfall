@@ -24,7 +24,88 @@ from typing import Any, Dict, List, Set
 MEM_RESULT_RE = re.compile(r"<mem_result\b[^>]*>(.*?)</mem_result>", re.DOTALL)
 MEM_HEADER_ID_RE = re.compile(r"\[mem:(\d+)\b")
 MEM_QUERY_RE = re.compile(r"<mem_query\b[^>]*>.*?</mem_query>", re.DOTALL)
+MEM_SUPERSEDE_RE = re.compile(
+    r"<mem_supersede\b([^>]*)>(.*?)</mem_supersede>", re.DOTALL
+)
+MEM_WRITE_RE = re.compile(r"<mem_write\b[^>]*>.*?</mem_write>", re.DOTALL)
+MEM_RETIRE_RE = re.compile(r"<mem_retire\b[^>]*(?:/>|>.*?</mem_retire>)", re.DOTALL)
+ATTR_ID_RE = re.compile(r'\bid\s*=\s*"([^"]*)"')
 CITE_ID_RE = re.compile(r"(?:\[mem:(\d+)\]|\[id=(\d+)\]|<cite\s+id=\"(\d+)\"\s*/>)")
+APPROX_SUBWORD_RE = re.compile(r"[A-Za-z]+|[0-9]+|[^\sA-Za-z0-9]")
+ABSTAIN_HINT_RE = re.compile(
+    r"\b(?:cannot determine|not found in memory|no relevant memory|insufficient evidence|unable to confirm|do not have|don't have)\b",
+    re.IGNORECASE,
+)
+
+FUNNEL_STAGES = (
+    "E1_gold_exists",
+    "E2_gold_retrieved",
+    "E3_survives_formatting",
+    "E4_literal_visible",
+    "E5_span_selected",
+    "E6_span_emitted",
+    "E7_citation_attached",
+)
+
+
+def estimate_literal_tokens(text: str) -> int:
+    """Conservative code-aware subword proxy (never claimed as Bolt tokenizer exact)."""
+    if not text:
+        return 0
+    count = 0
+    for tok in APPROX_SUBWORD_RE.findall(text):
+        # Split long ASCII identifiers into ~4-char chunks as a conservative subword estimate.
+        if tok.isascii() and tok.isalpha() and len(tok) > 6:
+            count += (len(tok) + 3) // 4
+        else:
+            count += 1
+    return max(1, count)
+
+
+def _extract_gold_supersede_ids(gold_row: Dict[str, Any], tr: Dict[str, Any]) -> Set[int]:
+    ids: Set[int] = set()
+    for src in (gold_row, tr):
+        for x in src.get("expected_supersede_ids", []) or []:
+            s = str(x).strip()
+            if s.isdigit():
+                ids.add(int(s))
+        for act in src.get("expected_actions", []) or []:
+            if isinstance(act, dict) and act.get("type") == "mem_supersede":
+                raw = str(act.get("id", "")).strip()
+                if raw.isdigit():
+                    ids.add(int(raw))
+            elif isinstance(act, str) and "mem_supersede" in act and "<mem_supersede" in act:
+                ids.update(_extract_emitted_supersede_ids(act))
+    # Fallback matching eval_approach1._extract_expected_supersede_ids: scan reference assistant messages.
+    if not ids:
+        for msg in gold_row.get("messages", []) or []:
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                ids.update(_extract_emitted_supersede_ids(str(msg.get("content", ""))))
+    return ids
+
+
+def _extract_emitted_supersede_ids(text: str) -> Set[int]:
+    ids: Set[int] = set()
+    for m in MEM_SUPERSEDE_RE.finditer(text or ""):
+        attrs = m.group(1) or ""
+        am = ATTR_ID_RE.search(attrs)
+        if am and am.group(1).strip().isdigit():
+            ids.add(int(am.group(1).strip()))
+    return ids
+
+
+def _bucket_token_len(n: int) -> str:
+    if n <= 5:
+        return "1_5"
+    if n <= 10:
+        return "6_10"
+    if n <= 20:
+        return "11_20"
+    if n <= 50:
+        return "21_50"
+    if n <= 208:
+        return "51_208"
+    return "gt_208"
 SYMBOL_TOKEN_RE = re.compile(
     r"\b(?:[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+|"
     r"[a-z]+[A-Z][A-Za-z0-9_]*|"
@@ -141,6 +222,34 @@ def analyze_eval_dir(eval_dir: Path, gold_eval_path: Path | None = None) -> Dict
     overall = new_bucket()
     by_domain: Dict[str, Dict[str, Any]] = defaultdict(new_bucket)
 
+    # Track nested per-example conditional probabilities P(E_i | E_{i-1} pass & E_i observed).
+    cond_num: Dict[str, int] = {s: 0 for s in FUNNEL_STAGES}
+    cond_den: Dict[str, int] = {s: 0 for s in FUNNEL_STAGES}
+    # Track supersede misses (e.g., dev_120 0/5/14).
+    funnel_stage_counts: Dict[str, Dict[str, int]] = {
+        s: {"pass": 0, "fail": 0, "unknown": 0} for s in FUNNEL_STAGES
+    }
+    first_failure_counts: Dict[str, int] = defaultdict(int)
+    supersede_diag_counts: Dict[str, int] = defaultdict(int)
+    supersede_diag_examples: List[Dict[str, Any]] = []
+    lit_vis = {
+        "length_unit": "approx_subword_tokens",
+        "total_literals": 0,
+        "gt_20_tokens": 0,
+        "gt_208_tokens": 0,
+        "max_estimated_tokens": 0,
+        "visible_in_mem_result": 0,
+        "invisible_in_mem_result": 0,
+        "len_buckets": {
+            "1_5": 0,
+            "6_10": 0,
+            "11_20": 0,
+            "21_50": 0,
+            "51_208": 0,
+            "gt_208": 0,
+        },
+    }
+
     for tr in traces:
         ex_id = str(tr.get("id", tr.get("example_id", "")))
         ex = per_ex.get(ex_id, {})
@@ -149,6 +258,7 @@ def analyze_eval_dir(eval_dir: Path, gold_eval_path: Path | None = None) -> Dict
         transcript = str(
             tr.get("transcript")
             or tr.get("full_transcript")
+            or tr.get("generated_trace")
             or tr.get("prediction")
             or tr.get("generated")
             or ""
@@ -157,6 +267,10 @@ def analyze_eval_dir(eval_dir: Path, gold_eval_path: Path | None = None) -> Dict
         blocks = extract_retrieved_blocks(transcript)
         visible_text = "\n".join(blocks)
         retrieved_ids = set(int(x) for x in tr.get("retrieved_ids", [])) or extract_retrieved_ids(transcript)
+        raw_retrieved_raw = tr.get("raw_retrieved_ids")
+        raw_retrieved_ids = (
+            {int(x) for x in raw_retrieved_raw} if isinstance(raw_retrieved_raw, list) else None
+        )
         gold_ids = set(
             int(x)
             for x in (
@@ -170,6 +284,113 @@ def analyze_eval_dir(eval_dir: Path, gold_eval_path: Path | None = None) -> Dict
         expected_symbols = extract_expected_symbols(gold_row, tr)
         cited_ids = extract_cited_ids(answer)
         hops = int(ex.get("total_queries", len(MEM_QUERY_RE.findall(transcript))))
+
+        # Evaluate P0.3 seven-stage nested funnel per example.
+        e1 = "pass" if (gold_ids or expected_symbols) else "fail"
+        if gold_ids:
+            e2 = "pass" if bool(gold_ids & retrieved_ids) else "fail"
+        else:
+            e2 = "unknown"
+        if gold_ids and raw_retrieved_ids is not None:
+            e3 = "pass" if bool(gold_ids & retrieved_ids) else (
+                "fail" if bool(gold_ids & raw_retrieved_ids) else "unknown"
+            )
+        else:
+            e3 = "unknown"
+        if expected_symbols:
+            vis_flags = [symbol_present_with_boundary(sym, visible_text) for sym in expected_symbols]
+            copy_flags = [symbol_present_with_boundary(sym, answer) for sym in expected_symbols]
+            e4 = "pass" if all(vis_flags) else "fail"
+            e6 = "pass" if all(copy_flags) else "fail"
+        else:
+            e4 = "unknown"
+            e6 = "unknown"
+        if "span_selected" in tr:
+            e5 = "pass" if bool(tr["span_selected"]) else "fail"
+        else:
+            e5 = "unknown"
+        if gold_ids:
+            e7 = "pass" if bool(gold_ids & cited_ids) else "fail"
+        else:
+            e7 = "unknown"
+
+        stage_map = {
+            "E1_gold_exists": e1,
+            "E2_gold_retrieved": e2,
+            "E3_survives_formatting": e3,
+            "E4_literal_visible": e4,
+            "E5_span_selected": e5,
+            "E6_span_emitted": e6,
+            "E7_citation_attached": e7,
+        }
+        first_fail: str | None = None
+        last_observed_pass: bool | None = None
+        for st_name in FUNNEL_STAGES:
+            status = stage_map[st_name]
+            funnel_stage_counts[st_name][status] += 1
+            if status != "unknown":
+                if last_observed_pass is None or last_observed_pass is True:
+                    cond_den[st_name] += 1
+                    if status == "pass":
+                        cond_num[st_name] += 1
+                last_observed_pass = status == "pass"
+            if first_fail is None and status == "fail":
+                first_fail = st_name
+        if first_fail is not None:
+            first_failure_counts[first_fail] += 1
+        elif any(stage_map[s] == "unknown" for s in FUNNEL_STAGES):
+            first_failure_counts["all_observed_pass_some_unknown"] += 1
+        else:
+            first_failure_counts["all_pass"] += 1
+
+        # Classify supersede misses (e.g., dev_120 0/5/14).
+        gold_sup_ids = _extract_gold_supersede_ids(gold_row, tr)
+        if gold_sup_ids:
+            emitted_sup_ids = _extract_emitted_supersede_ids(transcript)
+            has_write = bool(MEM_WRITE_RE.search(transcript))
+            has_retire = bool(MEM_RETIRE_RE.search(transcript))
+            is_abstain = bool(ABSTAIN_HINT_RE.search(answer))
+            for gid in sorted(gold_sup_ids):
+                if gid in emitted_sup_ids:
+                    cat = "tp"
+                elif emitted_sup_ids:
+                    cat = "fn_wrong_target"
+                elif gid not in retrieved_ids:
+                    cat = "fn_no_query_or_retrieval_miss"
+                elif has_write:
+                    cat = "fn_emitted_write_instead"
+                elif has_retire:
+                    cat = "fn_emitted_retire_instead"
+                elif is_abstain:
+                    cat = "fn_abstained"
+                else:
+                    cat = "fn_retrieved_no_supersede"
+                supersede_diag_counts[cat] += 1
+                supersede_diag_examples.append(
+                    {
+                        "id": ex_id,
+                        "gold_supersede_id": gid,
+                        "classification": cat,
+                        "target_retrieved": gid in retrieved_ids,
+                        "emitted_supersede_ids": sorted(emitted_sup_ids),
+                    }
+                )
+
+        # P0.6 literal length & visibility histogram.
+        for sym in expected_symbols:
+            est_len = estimate_literal_tokens(sym)
+            lit_vis["total_literals"] += 1
+            if est_len > 20:
+                lit_vis["gt_20_tokens"] += 1
+            if est_len > 208:
+                lit_vis["gt_208_tokens"] += 1
+            if est_len > lit_vis["max_estimated_tokens"]:
+                lit_vis["max_estimated_tokens"] = est_len
+            lit_vis["len_buckets"][_bucket_token_len(est_len)] += 1
+            if symbol_present_with_boundary(sym, visible_text):
+                lit_vis["visible_in_mem_result"] += 1
+            else:
+                lit_vis["invisible_in_mem_result"] += 1
 
         for bucket in (overall, by_domain[domain]):
             bucket["n_examples"] += 1
@@ -248,10 +469,28 @@ def analyze_eval_dir(eval_dir: Path, gold_eval_path: Path | None = None) -> Dict
             ),
         }
 
+    conditional_rates: Dict[str, float | None] = {
+        st_name: (round(cond_num[st_name] / cond_den[st_name], 4) if cond_den[st_name] else None)
+        for st_name in FUNNEL_STAGES
+    }
+
     return {
         "eval_dir": str(eval_dir),
         "overall": finalize(overall),
         "by_domain": {k: finalize(v) for k, v in sorted(by_domain.items())},
+        "seven_stage_funnel": {
+            "stages": list(FUNNEL_STAGES),
+            "stage_counts": funnel_stage_counts,
+            "conditional_rates": conditional_rates,
+            "conditional_numerators": cond_num,
+            "conditional_denominators": cond_den,
+            "first_failure_stage_counts": dict(sorted(first_failure_counts.items())),
+        },
+        "supersede_miss_breakdown": {
+            "counts": dict(sorted(supersede_diag_counts.items())),
+            "examples": supersede_diag_examples,
+        },
+        "literal_visibility_audit": lit_vis,
     }
 
 
