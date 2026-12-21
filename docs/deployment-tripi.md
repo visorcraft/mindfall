@@ -1,6 +1,6 @@
 # Deploying Mindfall on Orange Pi 6 Plus (TriPi ARM64 + Zhouyi V3 NPU)
 
-Mindfall's Approach 1 v2 (`v0.1.1`: `mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf`) and Approach 1 v3 (`v0.2.0`: `mindfall-v3-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf`, `+54.6%` exact-symbol fidelity) weights and pure-Rust `CandleBertEmbeddingProvider` (`Mindfall-P2c-768d`) run natively on `aarch64` Linux (Orange Pi 6 Plus with CIX P1 Zhouyi V3 NPU + Mali-G720 GPU) with zero Python dependencies. Both v2 and v3 GGUFs use identical `tripi-pack-npu --mode gemma4-q4t --gsq-clip` packing (`68.14 s` for v3) and remain 100% drop-in compatible with NVIDIA's official `DFlash` drafter and `mmproj` vision projector.
+Mindfall's Approach 1 v2 (`v0.1.1`: `mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf`), v3 (`v0.2.0`: `mindfall-v3-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf`, `+54.6%` exact-symbol fidelity), and v4.1 (`v0.3.0`: `mindfall-nemotron-bolt-e4b-v41-Q4_K_M-tripi2d.gguf`) weights and pure-Rust `CandleBertEmbeddingProvider` (`Mindfall-P2c-768d`) run natively on `aarch64` Linux (Orange Pi 6 Plus with CIX P1 Zhouyi V3 NPU + Mali-G720 GPU) with zero Python dependencies. All exported GGUFs use identical `tripi-pack-npu --mode gemma4-q4t --gsq-clip` packing (`--global-win 8192` recommended for uncompacted code retrieval) and remain 100% drop-in compatible with NVIDIA's official `DFlash` drafter and `mmproj` vision projector on **TriPi `v1.11.3`** and **MongrelDB `0.70.4`**.
 
 ---
 
@@ -32,8 +32,9 @@ Using your TriPi build (`nemotron-bolt-e4b-accel-spec` profile):
   -o /path/to/mindfall-v2-npu-q4t
 
 # Build and validate TNPU0004 graph bundle (74.45 MiB, 29 graphs, 2,476 steps)
+# Pass --global-win 8192 (ring=8256 with 64 sinks) for uncompacted code retrieval
 /path/to/tripi/build/tripi-build-tnpu \
-  --mode gemma4 --split \
+  --mode gemma4 --split --global-win 8192 \
   --cache /path/to/mindfall-v2-npu-q4t
 ```
 
@@ -49,7 +50,7 @@ Place NVIDIA's official companion files alongside the model:
 cargo build --release --bin mindfall_runtime
 ```
 
-This produces a standalone ~17 MB static Rust binary linking `mongreldb-core 0.70.3`, `candle-transformers` (for `Mindfall-P2c-768d`), and `TriPiBackend` (no Python, no `libonnxruntime.so`).
+This produces a standalone ~18 MB static Rust binary linking `mongreldb-core 0.70.4`, `candle-transformers` (for `Mindfall-P2c-768d`), and `TriPiBackend` (no Python, no `libonnxruntime.so`). Compile with `RUSTFLAGS="-C target-feature=+fp16"` on ARM64 Orange Pi 6 Plus for optimal CPU embedder/reranker throughput.
 
 ---
 
@@ -67,6 +68,13 @@ This produces a standalone ~17 MB static Rust binary linking `mongreldb-core 0.7
   --db /path/to/mindfall.db \
   --embedder-dir /path/to/p2_retriever/final \
   --sync-repo /path/to/your/repo
+
+# Optional declaration-aware structural chunking + memory_edges (P2.1)
+./target/release/mindfall_runtime \
+  --db /path/to/mindfall.db \
+  --embedder-dir /path/to/p2_retriever/final \
+  --sync-repo /path/to/your/repo \
+  --structural
 ```
 
 ---
@@ -89,15 +97,19 @@ This produces a standalone ~17 MB static Rust binary linking `mongreldb-core 0.7
 
 > **Verified Live Memory Footprint (Orange Pi 6 Plus, 31.3 GiB RAM):** Concurrent `tripi-server` (`TNPU0004` + `DFlash k=3` + `mmproj`) + `mindfall_runtime` (`mongreldb-core 0.70.3` + `Mindfall-P2c-768d`): `tripi-server` **`Pss=5.08 GiB` / `Rss=5.09 GiB` / `Swap=0 kB`** (`22.1 GiB` RAM available), `14.63 tok/s` protocol decode (`pp=98.82 tok/s`), `19.60 tok/s` vision decode (`pp=91.33 tok/s`).
 
-### OpenAI-Compatible HTTP Proxy (`--serve`) & `tripi-server` Integration
-`TriPiBackend` defaults to `POST /v1/chat/completions` (`enable_thinking: false`, auto-discovering the served model ID from `GET /v1/models` when `--model` is omitted, and leveraging `tripi-server`'s split-prefix KV checkpointing across mid-stream `<mem_result>` injections). Pass `--tripi-endpoint completions` only if targeting a raw `/v1/completions` server.
+### OpenAI-Compatible HTTP Proxy (`--serve`) & `tripi-server` Integration (`v1.11.3+`)
+`TriPiBackend` defaults to `POST /v1/chat/completions` (`enable_thinking: false`), auto-discovers served model IDs and capabilities via `GET /v1/models` and `GET /health` (`effective_context_window`, `has_fused_topk`, `supports_assistant_prefill`), uses official `assistant_prefill` continuation on `/v1/chat/completions` (`WARM == COLD` exact parity; falls back to `/v1/completions` only on older servers), and resets per-turn prompt/continuation state cleanly via `set_chat_history` on warm multi-turn sessions.
+
+> **Quantized embedding & `repeat_penalty` note:** `Q4_K_M` GGUFs quantize `token_embd.weight` as **`Q6_K` (`ggml_type = 14`)**, not `Q4_K`. TriPi `v1.11.3+` provides NEON direct GGUF fused FP32 logits & top-k for `Q8_0 (8)`, `Q4_K (12)`, and `Q6_K (14)` (`8.57 tok/s` at `rp=1.08`, **`12.2×`** faster than non-fused `0.7 tok/s`, and `23.33 tok/s` greedy DFlash). Penalized `M=4` DFlash verify stays opt-in (`TRIPI_G4_PEN_SPEC=1`) because `M=1` fused NEON `Q6_K` top-k is faster with lower TTFT and avoids FP16 near-tie drift.
 
 ```bash
-# Start tripi-server on 127.0.0.1:8000 with --npu-cache, --drafter, and --mmproj, then:
+# Start tripi-server v1.11.3 on 127.0.0.1:8000 with --npu-cache, --global-win 8192, --drafter, and --mmproj, then:
 ./target/release/mindfall_runtime \
   --db /path/to/mindfall.db \
   --embedder-dir /path/to/p2_retriever/final \
   --tripi-server 127.0.0.1:8000 \
+  --context-window 8192 \
+  --repeat-penalty 1.08 \
   --serve 127.0.0.1:8080
 ```
 
@@ -129,4 +141,15 @@ In `v0.2.0+`, `mindfall_runtime` provides opt-in pure-Rust flags (compiled with 
   --db /path/to/mindfall.db \
   --embedder-dir /path/to/p2_retriever/final \
   --consolidate
+
+# Run health/isolation canary probes (P1.11; exits non-zero on failure or quarantine)
+./target/release/mindfall_runtime \
+  --db /path/to/mindfall.db \
+  --embedder-dir /path/to/p2_retriever/final \
+  --canary-file /path/to/canary_questions.json
+
+# Verify hash-chained turn ledger integrity standalone (P1.3; no embedder required)
+./target/release/mindfall_runtime \
+  --db /path/to/mindfall.db \
+  --verify-ledger
 ```

@@ -59,8 +59,8 @@ pub use batch_replay::{
     SimulatedMutationOutcome,
 };
 pub use canary::{
-    default_canary_20_questions, run_canary_suite, AnswerCache, AnswerCacheKey, CachedAnswer,
-    CanaryQuestion, CanaryReport, CanaryResult,
+    default_canary_20_questions, run_canary_suite, run_canary_suite_with_embedder, AnswerCache,
+    AnswerCacheKey, CachedAnswer, CanaryQuestion, CanaryReport, CanaryResult,
 };
 pub use capability::{
     check_row_eligibility, close_interval_end, CapabilityIssuer, CapabilityKey, MemoryCapability,

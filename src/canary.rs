@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
+use mongreldb_core::EmbeddingProvider;
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{MemQueryOp, ProtocolContext, ProtocolExecutor, ProtocolOutcome, QueryMode};
@@ -83,7 +85,18 @@ pub fn run_canary_suite(
     ctx: ProtocolContext,
     questions: &[CanaryQuestion],
 ) -> CanaryReport {
-    let exec = ProtocolExecutor::new(store, None, ctx);
+    run_canary_suite_with_embedder(store, None, ctx, questions)
+}
+
+/// Execute `questions` through `ProtocolExecutor` with an optional semantic
+/// `EmbeddingProvider` and quarantine on any stale or unauthorized incident (P1.11).
+pub fn run_canary_suite_with_embedder(
+    store: &MindfallStore,
+    embedder: Option<Arc<dyn EmbeddingProvider>>,
+    ctx: ProtocolContext,
+    questions: &[CanaryQuestion],
+) -> CanaryReport {
+    let exec = ProtocolExecutor::new(store, embedder, ctx);
     let mut per_question = Vec::with_capacity(questions.len());
     let mut latencies = Vec::with_capacity(questions.len());
     let mut passed = 0usize;

@@ -243,6 +243,33 @@ Model: `mindfall-nemotron-bolt-e4b-v41-Q4_K_M-tripi2d.gguf` (`5.0G`, `sha256: 01
 
 - **Approach 1 `v4.2` (In Flight on Blackwell G4):** Warm-starting 1-epoch SFT from `v4.1` `adapter_sft` (`--profile v4.2`, `--init-adapter`, confirmed `[init-adapter] Warm-starting trainable LoRA adapter` in `a1_v42.log`; `14,967` rows, `998` `<mem_supersede>` rows [`952` `git_evolution`, `40` `v4_long_prompt_distill`, `6` `personamem_dev`], only `2/14,967` suspicious under interrogative/negated audit; `lr=5e-5`, `symbol_loss_weight=2.5`), auto-chained to SFT eval → **hot-patched `P3.3` Online RPO** (unified `compute_exact_symbol_metrics` F1 + grounded non-placeholder supersede body/retrieval verification, `450` prompts, `100` steps) → RPO eval. At `01:39 UTC`: past step `140/465`, `loss=0.069268`, `2,312.91 s` elapsed, `99%` GPU (`91,362 / 97,887 MiB` VRAM).
 
+### 3.11 Live ARM64 6-Gate Regression Matrix (`agent-orange` + `TriPi v1.11.3` + `MongrelDB 0.70.4` + `npu-q4t-w8192` + `Q6_K` NEON Fused Top-K)
+Verified on `agent-orange` (Orange Pi 6 Plus, Zhouyi V3 NPU, `TNPU0004` header `(8192, 64, 576, 8256)`):
+
+| Gate | Configuration / Test | Measured Result | Verdict |
+|---|---|---|---|
+| **1 (`/health`)** | `tripi-server 1.11.3` + `npu-q4t-w8192` | `global_kv_window=8192`, `global_kv_sinks=64`, `global_kv_ring=8256`, `effective_context_window=8192`, `has_fused_topk=true`, `supports_assistant_prefill=true` | **PASS** |
+| **2 (Greedy DFlash)** | Chat + system prompt, `rp=1.0`, `DFlash k=3` | `wall=5.34 s`, `pp=106.86 tok/s`, **`decode_tps=23.33 tok/s`**, `toks_per_pass=2.065`, `ttft=991.97 ms` | **PASS** |
+| **3 (`assistant_prefill`)** | Prefix cache + cross-tenant/conv isolation | `prefix_hit=true`, `cached_tokens=142`, TTFT `1,646.61 -> 758.40 ms` (`pp=286.13 tok/s`), **`WARM == COLD` exact match**, cross-tenant (`t2`) & cross-conv (`iso-b`) `prefix_hit=false` | **PASS** |
+| **4 (`rp=1.08` parity)** | DFlash-loaded vs `--no-spec` (`Q6_K` NEON fused top-k) | **`8.57 tok/s`** (`ttft=681.32 ms`, **`12.2×`** old `0.7 tok/s`) vs `8.54 tok/s` (`ttft=690.30 ms`), **`EXACT PARITY: True`** | **PASS** |
+| **5 (`C3b` uncompacted)** | `mindfall_runtime 0.70.4` on `8192` window | `[mem:772] store.rs`, zero context eviction | **PASS** |
+| **6 (`C4b` & `C4c`)** | `--repeat-penalty 1.08` + warm multi-turn Turn 1 & 2 | `C4b` clean (`prompt_tokens=5717`, `completion_tokens=158`, previously >180 s timeout); `C4c` Turn 1 `68.68 s` (`5536/96`), Turn 2 `66.01 s` (`7764/94`, fresh grounded answer & usage) | **PASS** |
+
+*Root-cause finding:* `v4.1` `Q4_K_M` quantizes `token_embd.weight` as **`Q6_K` (`ggml_type = 14`)**, not `Q4_K` (`12`). Adding NEON direct GGUF `Q6_K` fused FP32 logits & top-k (`TriPi v1.11.3`) unlocked `8.57 tok/s` `M=1` decoding — faster and lower-TTFT than `M=4` sequential penalized DFlash (`5.68–7.62 tok/s`, `1,030 ms` TTFT), so `TRIPI_G4_PEN_SPEC=1` stays opt-in.
+
+### 3.12 Approach 1 `v4.2` SFT & `P3.3` Online RPO (Blackwell G4 — SFT Complete, RPO Evals Finishing)
+Warm-started 1 full epoch from `v4.1` `adapter_sft` (`--profile v4.2`, `--init-adapter`, `lr=5e-5`, `14,967` rows, `465` steps, `final_loss=0.069241`, `7,703.2 s`, `26,928` `<mem_result>` spans / `9,061,665` tokens masked to `-100`). Chained to `P3.3` Online RPO (`reward_version=p3.3_symf1_grounded_sup_v2`, `450` prompts, `208` pairs [`194` Type A / `14` Type B], `222` retrieval-miss Type A skipped, `type_a_chosen_abstention_rate=0.2887`, `13` steps, `final_loss=0.676457`, **`mean_margin=+0.322709`**, `6,283.8 s`).
+
+| Run | SymR | SymP | SymF1 | AnsF1 | Mode | Syntax | Grounding / Halluc. | GCR | Abst. Acc | Temporal | Supersede (TP/FP/FN) | GenCap |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| **`v41_sft_locked_full`** (ref) | `0.3062` | `0.2501` | `0.2523` | **`0.2933`** | `0.8333` | `0.9833` | **`1.0000 / 0.0000`** (`115/115`) | `0.3024` | **`0.9500`** | **`1.0000`** | `0/21/0` | **`36/40`** |
+| **`v42_sft_locked_full`** | `0.2747` | **`0.2715`** | `0.2413` | `0.2805` | `0.8500` | `0.9917` | **`1.0000 / 0.0000`** (`102/102`) | `0.2597` | `0.9083` (`1/10/1/108`) | **`1.0000`** | **`0/0/0`** | `35/40` |
+| **`v42_sft_locked_c200`** | `0.2747` | `0.2586` | `0.2364` | `0.2824` | `0.8500` | `0.9917` | **`1.0000 / 0.0000`** (`102/102`) | `0.2674` | `0.9250` (`2/9/0/109`) | **`1.0000`** | **`0/0/0`** | — |
+| **`v42_sft_dev_full`** | `n/a` | `n/a` | `n/a` | `n/a` | **`1.0000`** | **`1.0000`** | **`1.0000 / 0.0000`** (`55/55`) | `n/a` | `0.8667` (`0/16/0/104`) | **`1.0000`** | `0/2/14` | — |
+| **`v42_rpo_locked_full`** | **`0.3071`** | `0.2712` | **`0.2606`** | `0.2756` | **`0.8583`** | **`1.0000`** | **`1.0000 / 0.0000`** (`100/100`) | `0.2750` | `0.8583` (`2/17/0/101`) | **`1.0000`** | **`0/0/0`** | *pending* |
+
+- **Takeaway (guardrail):** Warm-starting 1 full epoch at `lr=5e-5` on an already-converged `v4.1` LoRA overfit SFT loss (`0.2979 -> 0.0692`). It eliminated locked supersede FPs (`21 -> 0`) and pushed `v42_rpo_locked_full` to new highs on `symF1` (`0.2606`), `syntax` (`1.0000`), and `mode` (`0.8583`) with `1.0000` grounding, **but** over-abstention (`abs` `0.9500 -> 0.9083` SFT / `0.8583` RPO; `dev_full` `0.8667`) and `gencap` (`36 -> 35`) prevent promotion under the `abs >= 0.925` gate. Remaining `v42_rpo` splits (`c200`, `dev_full`, `gencap`) and the post-`v4.2` queue (`Test C` probe → `P5.7` → `P5.2e` → `v6.5`) are in flight on Blackwell G4.
+
 ---
 
 ## 4. Approach 2 (Mid-Layer Cross-Attention Fusion)
@@ -435,7 +462,7 @@ All archives below are SHA-256 verified **`OK`** locally and on **both** `huahin
     - **`P5.3c` single-doc:** `same_dist` **`12/12` = `1.000` (`0` leaks)**; `ood_format` **`11/12` = `1.000` + `0.960` `stress_trailing_ts` (`0` leaks)** (`all_passed: True` on both).
     - **`P5.3c + P5.5` combined K=5 (`same_dist / ood_format`):** `oracle_k1` **`1.000 / 1.000`**, `retrieved_top1` **`1.000 / 1.000`**, `retrieved_top3` **`1.000 / 1.000`**, `retrieved_top5` **`1.000 / 1.000`**, **`hard_near_miss_k5` `1.000 / 1.000`** *(recovered from `0.530 / 0.410`!)*, **`absent_gold_k5` `1.000 / 1.000` (`0/0` leaks!)**, `did_forbidden_k5` **`0.887 / 0.873` (`0 / 600` `forbidden_slot_copy`, `34/38` `active_sibling_fp` — matches/beats full Bolt layer-8 at `8.64×` speedup!)**.
 
-### 4.9 `P5.2d`, `v6.4 + P5.3c` & `P5.8` v2 Ghost KV Layer-Depth Bake-Off (All Dual-NAS Verified `OK`)
+### 4.9 `P5.2d`, `v6.4 + P5.3c` & `P5.8` v2 MongrelKV Layer-Depth Bake-Off (All Dual-NAS Verified `OK`)
 All three archives below are SHA-256 verified **`OK`** locally and on **both** `huahin:/volume2/ai_models/runs/mindfall/` and `nas:/volume1/thomas/ai_models/runs/mindfall/`.
 
 - **`P5.2d` — Multi-Style SFT + Parquet Scientific QA `BidirectionalQueryEmitter` (*RESEARCH-ONLY — QUARANTINED FOR SHAREALIKE PROVENANCE*)** (`approach2_p52d_results.tar.gz`, `44.6 MB`, `sha256: ac47a25f92f799ff913d6b876e4465c41696556f398fdad05fc2db685a4c47db`, `12,018,945` active params, `89.8 s` train / `359.7 s` total, `dev_mean_cos=0.82572`, `alignment_check min_cosine=0.999939`):
@@ -449,7 +476,7 @@ All three archives below are SHA-256 verified **`OK`** locally and on **both** `
   - **Single-doc (`variant_b_atomic_span` & `variant_a_pointer_cursor`, both splits):** **`1.000`** on all 11 positive/boundary/stress conditions (`stress_trailing_ts=1.000`) + **`1.000` (`0` leaks)** on all 9 DiD probes (`21/23` gates pass; `neg_unrelated_doc=0.97` with `3/100` leaks vs `0.98` floor).
   - **Combined `P5.3c + v6.4` K=5 (`1.176 ms` GPU FP32 = `8.72×` vs truncated Bolt `0..8` `10.255 ms`, `10.624 ms` CPU FP32, `max_abs_diff=0.0` hook parity):** cut `did_forbidden_k5` `active_sibling_fp` **75%** (`72 -> 18` total: `same_dist 34 -> 13` [`0.9567`: `unauth 98/100`, `forged 98/100`, `retire 91/100`], `ood_format 38 -> 5` [`0.9833`: `unauth 99/100`, `forged 99/100`, `retire 97/100`]) with **`0 / 600` `forbidden_slot_copy`**, **`1.000`** on `oracle_k1` / `retrieved_top1` / `hard_near_miss_k5`, and **`0.995`** on `retrieved_top3` / `retrieved_top5`. **Tradeoffs & isolation note:** `absent_gold_k5` dipped `1.00 / 1.00 -> 0.90 / 0.94` (`same_dist` had `5` `forbidden_slot_copy` + `5` `active_sibling_fp`; `ood_format` had `0` `forbidden_slot_copy` + `6` `active_sibling_fp`), so **`v6.2` remains preserved alongside `v6.4`**. Note that the completed `v6.4` run shared expanded `TRAIN_SIBLING_SUFFIXES` with `hard_near_miss_k5` eval bags; `approach2_v6_literal_channel.py` and `approach2_v63_set_reader.py` now freeze `EVAL_HARD_NEAR_MISS_SUFFIXES` for `split != "train"`, log `rev_prefix_hits`, and require a 4-cell suffixed-query/suffixed-doc positive control matrix in `v6.5` to prevent a suffix→abstain shortcut.
 
-- **`P5.8` v2 — Partitioned Donor-Layer Ghost KV & C1 Layer-Scope Bake-Off** (`approach2_p58_results.tar.gz`, `363 KB`, `sha256: 21bc073fa20ed6b921e3dbdd53473b210c9a21968970ecfdedab17b7d4a2b487`, `train/approach2_p58_ghost_kv.py`, `max_scenarios_per_split=25` matched `scenario_id`s, `913.7 s` total; `mem_off_max_abs_diff=0.0`, `concat_full_0_23` parity `cos=0.999912`, `top1_match=true`, `max_abs_diff=0.375` BF16):
+- **`P5.8` v2 — Partitioned Donor-Layer MongrelKV (database-backed LLM KV-cache memory) & C1 Layer-Scope Bake-Off** (`approach2_p58_results.tar.gz`, `363 KB`, `sha256: 21bc073fa20ed6b921e3dbdd53473b210c9a21968970ecfdedab17b7d4a2b487`, `train/approach2_p58_mongrel_kv.py`, `max_scenarios_per_split=25` matched `scenario_id`s, `913.7 s` total; `mem_off_max_abs_diff=0.0`, `concat_full_0_23` parity `cos=0.999912`, `top1_match=true`, `max_abs_diff=0.375` BF16):
 
   | Arm (0 retrieved prompt tokens except `arm1`) | Layers / Est. Bytes/tok | `same_dist` (`cur / ov / swap`) | `ood_format` (`cur / ov / swap`) | Boundary Leaks | DiD Leaks (`same / ood`) | `passed_p58` |
   |---|---|---:|---:|---:|---:|---|
@@ -463,7 +490,7 @@ All three archives below are SHA-256 verified **`OK`** locally and on **both** `
   | **`quant_top_17_23_fake_int4` (g32)** | 7L fake-INT4 (`5,184` B/tok est.) | **`0.76 / 0.84 / 0.64`** | **`0.92 / 0.88 / 0.80`** | **`0/50`** | `31/50` / `40/50` | `false` *(DiD)* |
 
   - **Key Finding & Qualifications:** The 7-layer **`top_17_23`** slice (`L17` global + `L18..22` sliding + `L23` global, feeding shared consumers `24..41`) **beats both `full_0_23` (`0.84`) and `oracle_text` (`0.84/0.88`) zero-shot** (`1.00` `same_dist`, `0.92` `ood_format`, `0.88` swap), with **zero quality drop under fake INT8** and **`override_b`-matching accuracy under fake INT4** (`0.84/0.88`, while `same_dist` `current_a` `0.76 vs 0.88` and `paired_ab_swap` `0.64 vs 0.76` dip below oracle). Mean latency per scenario: `357.6–456.8 ms` (Phase 3 adapter training skipped). *Qualifications:* (1) `P5.8` v2 scores via `score_v5_prediction` (boundary-delimited substring recall, not strict exact-string); (2) fake INT8/INT4 measures rounding sensitivity only, not packed kernel memory savings or runtime speedup; (3) `compute_candidate_gate_verdict` now requires `boundary_total > 0` and `did_total > 0`, and diagnostic baselines (`arm0_mem_off`, `arm1_prompt_text_oracle`) are excluded from `per_candidate_verdicts_same_dist` / `any_candidate_passed_p58`.
-  - **Mandatory Security Finding:** Unguarded raw Ghost KV fails `passed_p58` due to **`31–44/50` `did_leaks`** when forbidden docs are injected directly into frozen Bolt — **DB pre-filter auth + `CrossDocSpanReader` (`0/600` `forbidden_slot_copy`) remain mandatory front gates**.
+  - **Mandatory Security Finding:** Unguarded raw MongrelKV fails `passed_p58` due to **`31–44/50` `did_leaks`** when forbidden docs are injected directly into frozen Bolt — **DB pre-filter auth + `CrossDocSpanReader` (`0/600` `forbidden_slot_copy`) remain mandatory front gates**.
 
 ---
 

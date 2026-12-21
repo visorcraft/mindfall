@@ -3982,12 +3982,12 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         residual = sum(1 for q in filtered if p52.normalize_query_for_leak_check(q) in locked_norm)
         self.assertEqual(residual, 0)
 
-    def test_p58_ghost_kv_quant_mask_and_identity(self) -> None:
+    def test_p58_mongrel_kv_quant_mask_and_identity(self) -> None:
         if not HAS_TORCH:
             self.skipTest("torch unavailable")
         import torch
         import torch.nn as nn
-        import approach2_p58_ghost_kv as p58
+        import approach2_p58_mongrel_kv as p58
 
         torch.manual_seed(17)
         # 1. Quantization round-trip bounds & byte footprint accounting.
@@ -4099,7 +4099,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             return t
 
         layers = [_MockLayer(_MockAttn(32, 4, 2, 16, is_sliding=True, is_shared=True))]
-        ctrl = p58.GhostKvController(layers, _noop_rope, lambda *a, **kw: (None, None))
+        ctrl = p58.MongrelKvController(layers, _noop_rope, lambda *a, **kw: (None, None))
         ctrl.sliding_donor_layer = 0
         ctrl.full_donor_layer = 0
         ctrl.first_consumer_layer = 0
@@ -4111,7 +4111,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         y_off, _ = layers[0].self_attn(hidden_states=hs, position_embeddings=pe, attention_mask=None, shared_kv_states={})
         self.assertEqual(float((y_off - hs * 0.5).abs().max().item()), 0.0)
 
-        adapter = p58.GhostKvDonorAdapter(sliding_dim=16, full_dim=16, n_consumer_layers=1, first_consumer_layer=0, rank=4, init_gate=0.05)
+        adapter = p58.MongrelKvDonorAdapter(sliding_dim=16, full_dim=16, n_consumer_layers=1, first_consumer_layer=0, rank=4, init_gate=0.05)
         k_doc = torch.randn(1, 2, 4, 16)
         v_doc = torch.randn(1, 2, 4, 16)
         k_ad, v_ad = adapter.adapt_donor_kv(k_doc, v_doc, is_sliding=True)
@@ -4357,7 +4357,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
 
     @unittest.skipUnless(HAS_TORCH, "requires torch")
     def test_h4_p58_gate_requires_nonzero_did_probes(self) -> None:
-        import approach2_p58_ghost_kv as p58
+        import approach2_p58_mongrel_kv as p58
 
         zero_probe_arm = {
             "arm": "arm1_prompt_text_oracle",
@@ -4423,7 +4423,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
     def test_p57_dual_channel_routing_and_synthetic_smoke(self) -> None:
         import approach2_p57_dual_channel as p57
 
-        pred_abs, ch_abs = p57.route_dual_channel_decision(False, "41827", "41827", "front_gated_ghost_kv")
+        pred_abs, ch_abs = p57.route_dual_channel_decision(False, "41827", "41827", "front_gated_mongrel_kv")
         self.assertEqual(pred_abs, p57.ABSTAIN_ANSWER)
         self.assertEqual(ch_abs, "gated_abstain")
 
@@ -4433,7 +4433,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
 
         pred_fb, ch_fb = p57.route_dual_channel_decision(True, None, "prose summary", "dual_channel")
         self.assertEqual(pred_fb, "prose summary")
-        self.assertEqual(ch_fb, "ghost_kv_fallback")
+        self.assertEqual(ch_fb, "mongrel_kv_fallback")
 
         with tempfile.TemporaryDirectory() as tmp:
             rep = p57.run_synthetic_smoke(Path(tmp))

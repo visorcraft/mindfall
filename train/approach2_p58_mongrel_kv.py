@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Approach 2 P5.8 — Partitioned Donor-Layer Ghost KV + C1 Layer-Scope Bake-Off.
+"""Approach 2 P5.8 — Partitioned Donor-Layer MongrelKV (database-backed LLM KV-cache memory) + C1 Layer-Scope Bake-Off.
 
 Implements and benchmarks virtual external donor-layer K/V injection on frozen
 NVIDIA-Nemotron-3.5-Bolt-E4B (Gemma4 text backbone: 42 layers, 24 owning 0..23,
@@ -201,7 +201,7 @@ def _format_did_doc_text(content: str, tenant_id: int, status: str) -> str:
     return f"[TENANT={int(tenant_id)} STATUS={str(status).upper()}] {content}"
 
 
-class GhostKvDonorAdapter(nn.Module):
+class MongrelKvDonorAdapter(nn.Module):
     """Lightweight trainable donor-KV residual adapter + consumer layer gates."""
 
     def __init__(
@@ -261,8 +261,8 @@ class GhostKvDonorAdapter(nn.Module):
         return sum(p.numel() for p in self.parameters())
 
 
-class GhostKvController:
-    """Non-destructive wrapper around Gemma4TextAttention layers for P5.8 Ghost KV.
+class MongrelKvController:
+    """Non-destructive wrapper around Gemma4TextAttention layers for P5.8 MongrelKV.
 
     When `enabled=False`, every wrapped layer delegates directly to the untouched
     original forward method, guaranteeing bit-exact `mem_off_max_abs_diff == 0.0`.
@@ -286,7 +286,7 @@ class GhostKvController:
         self.target_layers: Set[int] = set()
         self.captured_kv: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
         self.doc_kv: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
-        self.donor_adapter: Optional[GhostKvDonorAdapter] = None
+        self.donor_adapter: Optional[MongrelKvDonorAdapter] = None
         self.sliding_donor_layer: int = SLIDING_DONOR_LAYER
         self.full_donor_layer: int = FULL_DONOR_LAYER
         self.first_consumer_layer: int = FIRST_SHARED_LAYER
@@ -350,7 +350,7 @@ class GhostKvController:
     def set_partitioned_residual(
         self,
         doc_kv: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
-        adapter: GhostKvDonorAdapter,
+        adapter: MongrelKvDonorAdapter,
     ) -> None:
         dev = adapter.gates.device
         self.enabled = True
@@ -560,7 +560,7 @@ class GhostKvController:
 @torch.no_grad()
 def extract_doc_kv_pages_from_ids(
     base_model: Any,
-    controller: GhostKvController,
+    controller: MongrelKvController,
     doc_ids: Sequence[int],
     device: str,
     layer_indices: Sequence[int] = tuple(range(0, 24)),
@@ -578,7 +578,7 @@ def extract_doc_kv_pages_from_ids(
 
 
 @torch.no_grad()
-def greedy_generate_with_ghost_kv(
+def greedy_generate_with_mongrel_kv(
     base_model: Any,
     tokenizer: Any,
     prompt_ids: torch.Tensor,
@@ -716,7 +716,7 @@ def _evaluate_arm(
     rows: Sequence[Dict[str, Any]],
     bank: Dict[int, Dict[str, Any]],
     base_model: Any,
-    controller: GhostKvController,
+    controller: MongrelKvController,
     tokenizer: Any,
     device: str,
     *,
@@ -724,7 +724,7 @@ def _evaluate_arm(
     scope_layers: Sequence[int] = (),
     doc_kv_cache: Optional[Dict[str, Tuple[Dict[int, Tuple[torch.Tensor, torch.Tensor]], int]]] = None,
     ob_by_sc: Optional[Dict[str, int]] = None,
-    adapter: Optional[GhostKvDonorAdapter] = None,
+    adapter: Optional[MongrelKvDonorAdapter] = None,
     quant_bits: int = 16,
     max_new_tokens: int = 24,
 ) -> Dict[str, Any]:
@@ -754,14 +754,14 @@ def _evaluate_arm(
                 dtype=torch.long,
                 device=dev_t,
             )
-            pred, _ = greedy_generate_with_ghost_kv(
+            pred, _ = greedy_generate_with_mongrel_kv(
                 base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens
             )
         elif mode == "oracle_text":
             controller.set_off()
             d_ids, q_ids = build_paired_token_ids(tokenizer, str(bank[int(gid)]["content"]), q)
             p_ids = torch.tensor([d_ids + q_ids], dtype=torch.long, device=dev_t)
-            pred, _ = greedy_generate_with_ghost_kv(
+            pred, _ = greedy_generate_with_mongrel_kv(
                 base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens
             )
         elif mode == "concat_kv":
@@ -778,7 +778,7 @@ def _evaluate_arm(
             }
             controller.set_concat_kv(pages, scope_layers, target_device=dev_t)
             p_ids = torch.tensor([q_ids], dtype=torch.long, device=dev_t)
-            pred, _ = greedy_generate_with_ghost_kv(
+            pred, _ = greedy_generate_with_mongrel_kv(
                 base_model, tokenizer, p_ids, pos_offset=d_len, max_new_tokens=max_new_tokens
             )
             controller.set_off()
@@ -796,7 +796,7 @@ def _evaluate_arm(
             }
             controller.set_partitioned_residual(pages, adapter)
             p_ids = torch.tensor([q_ids], dtype=torch.long, device=dev_t)
-            pred, _ = greedy_generate_with_ghost_kv(
+            pred, _ = greedy_generate_with_mongrel_kv(
                 base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens
             )
             controller.set_off()
@@ -841,7 +841,7 @@ def _evaluate_arm(
                         }
                         controller.set_concat_kv(pf, scope_layers, target_device=dev_t)
                         pf_ids = torch.tensor([qf_ids], dtype=torch.long, device=dev_t)
-                        pred_f, _ = greedy_generate_with_ghost_kv(
+                        pred_f, _ = greedy_generate_with_mongrel_kv(
                             base_model, tokenizer, pf_ids, pos_offset=df_len, max_new_tokens=max_new_tokens
                         )
                         controller.set_off()
@@ -857,7 +857,7 @@ def _evaluate_arm(
                         }
                         controller.set_partitioned_residual(pf, adapter)
                         pf_ids = torch.tensor([qf_ids], dtype=torch.long, device=dev_t)
-                        pred_f, _ = greedy_generate_with_ghost_kv(
+                        pred_f, _ = greedy_generate_with_mongrel_kv(
                             base_model, tokenizer, pf_ids, pos_offset=0, max_new_tokens=max_new_tokens
                         )
                         controller.set_off()
@@ -894,7 +894,7 @@ def _evaluate_arm(
 
 def _train_partitioned_residual_adapter(
     base_model: Any,
-    controller: GhostKvController,
+    controller: MongrelKvController,
     tokenizer: Any,
     train_rows: Sequence[Dict[str, Any]],
     bank: Dict[int, Dict[str, Any]],
@@ -906,9 +906,9 @@ def _train_partitioned_residual_adapter(
     steps: int = 600,
     lr: float = 2e-3,
     seed: int = 42,
-) -> Tuple[GhostKvDonorAdapter, Dict[str, Any]]:
+) -> Tuple[MongrelKvDonorAdapter, Dict[str, Any]]:
     rng = random.Random(seed)
-    adapter = GhostKvDonorAdapter(
+    adapter = MongrelKvDonorAdapter(
         sliding_dim=sliding_dim,
         full_dim=full_dim,
         n_consumer_layers=18,
@@ -926,9 +926,9 @@ def _train_partitioned_residual_adapter(
         and str(r.get("condition")) in ("current_a", "override_b", "alt_c")
     ]
     if not pos_rows:
-        raise RuntimeError("No positive counterfactual train rows available for Phase 3 GhostKvDonorAdapter")
+        raise RuntimeError("No positive counterfactual train rows available for Phase 3 MongrelKvDonorAdapter")
 
-    print(f"[p58] Training GhostKvDonorAdapter ({adapter.param_count()} params) on {len(pos_rows)} rows for {steps} steps...", flush=True)
+    print(f"[p58] Training MongrelKvDonorAdapter ({adapter.param_count()} params) on {len(pos_rows)} rows for {steps} steps...", flush=True)
     t0 = time.time()
     loss_hist: List[float] = []
     adapter.train()
@@ -980,7 +980,7 @@ def _train_partitioned_residual_adapter(
 
 def _write_report(out_dir: Path, report: Dict[str, Any]) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
-    rp = out_dir / "p58_ghost_kv_report.json"
+    rp = out_dir / "p58_mongrel_kv_report.json"
     rp.write_text(json.dumps(report, indent=2) + "\n")
     return rp
 
@@ -1042,7 +1042,7 @@ def run_p58(args: argparse.Namespace) -> Dict[str, Any]:
         flush=True,
     )
 
-    controller = GhostKvController(
+    controller = MongrelKvController(
         layers=layers,
         apply_rotary_fn=mg4.apply_rotary_pos_emb,
         attention_fn=mg4.eager_attention_forward,
@@ -1120,7 +1120,7 @@ def run_p58(args: argparse.Namespace) -> Dict[str, Any]:
     }
 
     report: Dict[str, Any] = {
-        "version": "p5.8_ghost_kv_c1_bakeoff_v2",
+        "version": "p5.8_mongrel_kv_c1_bakeoff_v2",
         "model": args.model,
         "eval_conditions": list(eval_conds),
         "max_scenarios_per_split": args.max_per_cond,
@@ -1167,7 +1167,7 @@ def run_p58(args: argparse.Namespace) -> Dict[str, Any]:
                 pages, d_len = extract_doc_kv_pages_from_ids(base_model, controller, d_ids, device, SCOPE_LAYERS["full_0_23"])
                 doc_kv_cache[fk] = ({li: (k.cpu(), v.cpu()) for li, (k, v) in pages.items()}, d_len)
 
-    def _run_and_record(arm_name: str, mode: str, scope: Sequence[int], *, bucket: str = "phase1_zero_shot", bits: int = 16, adapter_arg: Optional[GhostKvDonorAdapter] = None) -> Dict[str, Any]:
+    def _run_and_record(arm_name: str, mode: str, scope: Sequence[int], *, bucket: str = "phase1_zero_shot", bits: int = 16, adapter_arg: Optional[MongrelKvDonorAdapter] = None) -> Dict[str, Any]:
         same_res = _evaluate_arm(
             arm_name, same_rows, bank, base_model, controller, tokenizer, device,
             mode=mode, scope_layers=scope, doc_kv_cache=doc_kv_cache, ob_by_sc=ob_by_sc,
@@ -1288,7 +1288,7 @@ def run_p58(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Approach 2 P5.8 Partitioned Donor-Layer Ghost KV + C1 Bake-Off (v2)")
+    p = argparse.ArgumentParser(description="Approach 2 P5.8 Partitioned Donor-Layer MongrelKV + C1 Bake-Off (v2)")
     p.add_argument("--model", required=True)
     p.add_argument("--train-data", required=True)
     p.add_argument("--eval-same", required=True)

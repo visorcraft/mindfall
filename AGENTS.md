@@ -4,7 +4,7 @@
 
 **Mindfall** (`mindfall`) is a native Rust persistent neural memory substrate,
 controlled retrieval benchmark harness, and offline GPU training suite for
-coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.3`).
+coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
 
 ## Layout
 
@@ -35,12 +35,17 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.3`).
   (`CandleCrossEncoderReranker` for `ms-marco-MiniLM-L-6-v2` +
   `LexicalSymbolReranker` exact-symbol sidecar scorer).
 - `src/runtime.rs`, `src/bin/mindfall_runtime.rs`: unified native Rust runtime
-  supporting `TriPiBackend` (CLI + HTTP/1.1 `POST /v1/chat/completions` + Step
-  2+ Gemma4 inline `/v1/completions` continuation with `GET /v1/models`
-  auto-discovery, stop-sequence tag recovery, KV prefix pinning,
-  `enable_thinking: false`, `--drafter --drafter-k 3`, and `--mmproj`),
-  feature-gated `llama-ffi` (`llama.h`), `--embedder-dir`, `--ingest-repo`,
-  `--sync-repo`, `--repl`, OpenAI-compatible `--serve`, opt-in `--reranker-dir`,
+  supporting `TriPiBackend` (CLI + HTTP/1.1 `POST /v1/chat/completions` +
+  official `assistant_prefill` continuation with `/v1/completions` fallback,
+  `GET /v1/models` & `GET /health` capability discovery for
+  `effective_context_window` / `has_fused_topk` / `supports_assistant_prefill`,
+  warm multi-turn `set_chat_history` reset, code-aware `budget_query_hits`,
+  stop-sequence tag recovery, KV prefix pinning, `enable_thinking: false`,
+  `--repeat-penalty`, `--context-window`, `--drafter --drafter-k 3`, and
+  `--mmproj`), feature-gated `llama-ffi` (`llama.h`), `--embedder-dir`,
+  `--ingest-repo`, `--sync-repo` (with `--structural` for declaration-aware
+  chunking + `memory_edges`), `--canary` / `--canary-file`, `--verify-ledger`,
+  `--repl`, OpenAI-compatible `--serve`, opt-in `--reranker-dir`,
   source-attributed `--parent-window`, opt-in `--compact-tokens <N>`, and
   `--consolidate` (single-txn atomic idle episodic consolidation), read-only
   `--serve` default unless `--allow-writes`, fail-closed `--allow-retire`
@@ -54,20 +59,19 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.3`).
 - `tests/`: 10-test P0 correctness suite (`p0_correctness.rs`), plus protocol,
   retrieval, runtime, embedder/ingest, Codex regression, `reranker_tests.rs`,
   and Phase 0–6 contract/sprint suites (`phase0_contract_tests.rs` through
-  `phase5_6_sprint2_tests.rs` — **`106/106` Rust tests** across `23` harnesses
-  on `v0.3.0`).
+  `phase5_6_sprint2_tests.rs` — **`117/117` Rust tests** across `23` harnesses).
 - `train/`: strictly offline GPU training, dataset preparation, evaluation,
   failure attribution, and GGUF export scripts (`train_retriever_150m.py`,
   `train_approach1_lora.py`, `run_online_rpo.py`, `eval_approach1.py`,
   `eval_general_capability.py`, `analyze_failure_breakdown.py`,
   `approach2_cross_attn.py`, `approach2_v5_*.py`,
-  `approach2_p58_ghost_kv.py`, `approach2_v6_literal_channel.py`, `approach2_v63_set_reader.py`,
+  `approach2_p58_mongrel_kv.py`, `approach2_v6_literal_channel.py`, `approach2_v63_set_reader.py`,
   `approach2_p52_query_emitter.py`, `approach2_p53_pocket_emulator.py`,
   `approach2_p53b_combined_eval.py`, `build_v2_grounded_datasets.py`,
   `build_v3_approach1_datasets.py`, `build_v3_counterfactual_dataset.py`,
   `build_v4_approach1_datasets.py`, `build_v5_counterfactual_dataset.py`,
   `squeeze_gguf_2d.py`, `memory_protocol.py`, `test_train_suite.py` —
-  **`91/91` Python tests**; bare `python3` without Torch: `0` errors / `37`
+  **`95/95` Python tests**; bare `python3` without Torch: `0` errors / `41`
   skipped).
 - `data_scripts/`: commercial-clean, anti-leakage dataset builders and auditor.
 - `docs/`: architecture, protocol specification, verified benchmarks, and TriPi
@@ -81,7 +85,11 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.3`).
   on flat JSONL/JSONL.GZ/f32/safetensors/GGUF/ONNX files and must NEVER import
   or connect to MongrelDB.
 - **Standalone `mongreldb-core` dependency:** `Cargo.toml` pins crates.io
-  `mongreldb-core = "0.70.3"` (do not reintroduce local relative path overrides).
+  `mongreldb-core = "0.70.4"` (do not reintroduce local relative path overrides).
+  Snapshot-pinned reads in `src/store.rs` use `0.70.4`'s native
+  `query_for_current_principal_at_snapshot` and
+  `search_for_current_principal_at_snapshot`, and `get_memories_by_row_ids_at`
+  uses `O(|row_ids|)` point lookups (never a full-table scan).
 - **Bi-temporal & fail-closed boundaries:** Active reads filter strictly to
   `tenant_id`, `repo_id`, and `state == "active"`; `as_of` reads filter to
   `valid_from_ts <= ts AND valid_to_ts >= ts` using non-null `i64::MAX` open
@@ -126,9 +134,9 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.3`).
   `scaling=1.0`, owning layers `0..23`, shared consumers `24..41`, full layers
   `[5, 11, 17, 23, 29, 35, 41]` (`head_dim=512`, `partial_rotary_factor=0.25`,
   `rope_theta=1e6`), and donors `22` (sliding) / `23` (full). In `P5.8` v2
-  Ghost KV, do **not** tune `donor_23_only` alone (`0.08` zero-shot); `top_17_23`
+  MongrelKV, do **not** tune `donor_23_only` alone (`0.08` zero-shot); `top_17_23`
   (7 layers) is the zero-shot sweet spot (`1.00 / 0.92`, lossless fake INT8,
-  `override_b`-matching fake INT4; `same_dist` `current_a`/`swap` below oracle). Raw Ghost KV leaks `31–44/50` DiD probes when
+  `override_b`-matching fake INT4; `same_dist` `current_a`/`swap` below oracle). Raw MongrelKV leaks `31–44/50` DiD probes when
   forbidden docs are injected directly — DB pre-filter auth and the
   `CrossDocSpanReader` (`0/600` `forbidden_slot_copy`) remain mandatory front
   gates. For Approach 1 `v4.2`, use `--profile v4.2` (fail-closed

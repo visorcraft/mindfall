@@ -570,3 +570,104 @@ fn p15_p16_verifier_aliases_repair_precision_and_latency() {
         VerificationOutcome::Verified
     );
 }
+
+#[test]
+fn p12_native_0704_snapshot_pinned_apis_and_point_lookup_isolation() {
+    use mindfall::schema::{mem_col, MEMORIES_TABLE};
+    use mindfall::store::MindfallSearch;
+    use mongreldb_core::query::{Condition, Query};
+
+    let dir = tempdir().unwrap();
+    let store = MindfallStore::create(dir.path(), 16).unwrap();
+    let emb = HashEmbeddingProvider::new(16);
+
+    let id1 = store.next_memory_id();
+    store
+        .insert_memory(&make_input(
+            id1,
+            "src/before.rs",
+            "snap_alpha_visible_token",
+            &emb,
+        ))
+        .unwrap();
+
+    // Capture RowId of id1 before pinning snapshot.
+    let q_all = Query {
+        conditions: vec![Condition::BitmapEq {
+            column_id: mem_col::TENANT_ID,
+            value: 1i64.to_be_bytes().to_vec(),
+        }],
+        limit: None,
+        offset: 0,
+    };
+    let rows_before = store
+        .query_for_current_principal_at(MEMORIES_TABLE, &q_all, None, None)
+        .unwrap();
+    assert_eq!(rows_before.len(), 1);
+    let rid1 = rows_before[0].row_id;
+
+    let pinned = store.begin_turn_snapshot();
+
+    // Insert a second memory AFTER the snapshot is pinned.
+    let id2 = store.next_memory_id();
+    store
+        .insert_memory(&make_input(
+            id2,
+            "src/after.rs",
+            "snap_beta_future_token",
+            &emb,
+        ))
+        .unwrap();
+    let rows_latest = store
+        .query_for_current_principal_at(MEMORIES_TABLE, &q_all, None, None)
+        .unwrap();
+    assert_eq!(rows_latest.len(), 2);
+    let rid2 = rows_latest
+        .iter()
+        .find(|r| r.row_id != rid1)
+        .expect("second row")
+        .row_id;
+
+    // 1. query_for_current_principal_at (0.70.4 native API) hides id2 at pinned snapshot.
+    let rows_pinned = store
+        .query_for_current_principal_at(MEMORIES_TABLE, &q_all, None, Some(pinned.snapshot()))
+        .unwrap();
+    assert_eq!(rows_pinned.len(), 1);
+    assert_eq!(rows_pinned[0].row_id, rid1);
+
+    // 2. get_memories_by_row_ids_at (O(|row_ids|) point lookup) returns only id1 at pinned snapshot.
+    let by_rid_pinned = store
+        .get_memories_by_row_ids_at(&[rid1, rid2, rid1], Some(pinned.snapshot()))
+        .unwrap();
+    assert_eq!(by_rid_pinned.len(), 1);
+    assert!(by_rid_pinned.contains_key(&id1));
+    assert!(!by_rid_pinned.contains_key(&id2));
+
+    let by_rid_latest = store
+        .get_memories_by_row_ids_at(&[rid1, rid2], None)
+        .unwrap();
+    assert_eq!(by_rid_latest.len(), 2);
+
+    // 3. search_at and search_with_records_at (0.70.4 native API) hide id2 at pinned snapshot.
+    let req = MindfallSearch {
+        tenant_id: 1,
+        repo_id: Some(1),
+        dense_query: Some(emb.embed_one("snap_beta_future_token")),
+        sparse_query: Some(encode_boosted_sparse_terms("snap_beta_future_token", 2.5)),
+        limit: 5,
+        candidate_k: 10,
+        ..Default::default()
+    };
+    let hits_pinned = store.search_at(&req, Some(pinned.snapshot())).unwrap();
+    assert_eq!(hits_pinned.len(), 1);
+    assert_eq!(hits_pinned[0].row_id, rid1);
+
+    let recs_pinned = store
+        .search_with_records_at(&req, Some(pinned.snapshot()))
+        .unwrap();
+    assert_eq!(recs_pinned.len(), 1);
+    assert_eq!(recs_pinned[0].0.id, id1);
+
+    let recs_latest = store.search_with_records_at(&req, None).unwrap();
+    assert_eq!(recs_latest.len(), 2);
+}

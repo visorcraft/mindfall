@@ -7,8 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use mindfall::canary::{
+    default_canary_20_questions, run_canary_suite_with_embedder, CanaryQuestion,
+};
 use mindfall::embedder::CandleBertEmbeddingProvider;
-use mindfall::ingest::{sync_repo_with_progress, IngestProgress};
+use mindfall::ingest::{sync_repo_structural_with_edges, sync_repo_with_progress, IngestProgress};
+use mindfall::ledger::TurnLedger;
 use mindfall::protocol::{ProtocolContext, ProtocolExecutor};
 use mindfall::reranker::{CandleCrossEncoderReranker, Reranker};
 use mindfall::runtime::{
@@ -60,6 +64,18 @@ fn print_usage() {
     println!("  --ingest-repo <PATH>  Bulk ingest a git repo or directory into MindfallStore");
     println!(
         "  --sync-repo <PATH>    Incrementally sync a repo with bi-temporal supersession on edits"
+    );
+    println!(
+        "  --structural          Use declaration-aware chunking + memory_edges (with --sync-repo/--ingest-repo)"
+    );
+    println!(
+        "  --canary              Run canary suite against --db and exit non-zero on failure/quarantine"
+    );
+    println!(
+        "  --canary-file <PATH>  Load Vec<CanaryQuestion> JSON for --canary (implies --canary)"
+    );
+    println!(
+        "  --verify-ledger       Verify hash-chained _mindfall_turn_ledger.jsonl integrity and print JSON"
     );
     println!(
         "  --exec-span <XML>     Execute a single Approach 1 control span and print <mem_result>"
@@ -131,6 +147,10 @@ struct CliArgs {
     use_wall_clock: bool,
     ingest_repo: Option<PathBuf>,
     sync_repo: Option<PathBuf>,
+    structural: bool,
+    canary: bool,
+    canary_file: Option<PathBuf>,
+    verify_ledger: bool,
     exec_span: Option<String>,
     batch_exec_jsonl: bool,
     scripted: Option<String>,
@@ -179,6 +199,10 @@ fn parse_args() -> Result<CliArgs, String> {
         use_wall_clock: true,
         ingest_repo: None,
         sync_repo: None,
+        structural: false,
+        canary: false,
+        canary_file: None,
+        verify_ledger: false,
         exec_span: None,
         batch_exec_jsonl: false,
         scripted: None,
@@ -282,6 +306,22 @@ fn parse_args() -> Result<CliArgs, String> {
             "--sync-repo" => {
                 let v = args.next().ok_or("--sync-repo requires a path")?;
                 cli.sync_repo = Some(PathBuf::from(v));
+            }
+            "--structural" => {
+                cli.structural = true;
+            }
+            "--canary" => {
+                cli.canary = true;
+            }
+            "--canary-file" => {
+                let v = args
+                    .next()
+                    .ok_or("--canary-file requires a JSON file path")?;
+                cli.canary_file = Some(PathBuf::from(v));
+                cli.canary = true;
+            }
+            "--verify-ledger" => {
+                cli.verify_ledger = true;
             }
             "--exec-span" => {
                 cli.exec_span = Some(args.next().ok_or("--exec-span requires XML")?);
@@ -998,11 +1038,65 @@ fn main() {
         process::exit(2);
     }
 
+    if cli.structural && cli.sync_repo.is_none() && cli.ingest_repo.is_none() {
+        eprintln!("error: --structural requires --sync-repo or --ingest-repo");
+        process::exit(2);
+    }
+
     let Some(db_path) = cli.db.clone() else {
         eprintln!("error: --db <PATH> is required");
         print_usage();
         process::exit(2);
     };
+
+    let has_backend_action = cli.exec_span.is_some()
+        || cli.batch_exec_jsonl
+        || cli.scripted.is_some()
+        || cli.tripi_cli.is_some()
+        || cli.tripi_server.is_some()
+        || cli.model.is_some()
+        || cli.repl
+        || cli.serve.is_some();
+
+    let run_verify_ledger = || -> bool {
+        if !db_path.exists() {
+            eprintln!(
+                "verify-ledger error: db path '{}' does not exist",
+                db_path.display()
+            );
+            return false;
+        }
+        match TurnLedger::open(&db_path, None).and_then(|l| l.verify_chain()) {
+            Ok(rep) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "entries_verified": rep.entries_verified,
+                        "head_hash": rep.head_hash,
+                    }))
+                    .unwrap_or_default()
+                );
+                true
+            }
+            Err(e) => {
+                eprintln!("verify-ledger error: {e}");
+                false
+            }
+        }
+    };
+
+    if cli.verify_ledger
+        && cli.ingest_repo.is_none()
+        && cli.sync_repo.is_none()
+        && !cli.consolidate
+        && !cli.canary
+        && !has_backend_action
+    {
+        if !run_verify_ledger() {
+            process::exit(1);
+        }
+        return;
+    }
 
     let embedder: Arc<dyn EmbeddingProvider> = if let Some(ref emb_dir) = cli.embedder_dir {
         match CandleBertEmbeddingProvider::from_dir(emb_dir) {
@@ -1046,45 +1140,47 @@ fn main() {
 
     if let Some(ref repo_path) = cli.ingest_repo {
         let t_start = std::time::Instant::now();
-        let report_res = sync_repo_with_progress(
-            &store,
-            embedder.as_ref(),
-            repo_path,
-            cli.tenant_id,
-            cli.repo_id,
-            cli.now_ns,
-            |p: IngestProgress| {
-                if p.total > 0 {
-                    let elapsed = t_start.elapsed().as_secs_f64();
-                    let pct = (p.completed as f64 * 100.0) / (p.total as f64);
-                    let eta = if p.completed > 0 {
-                        (elapsed / p.completed as f64)
-                            * (p.total.saturating_sub(p.completed)) as f64
-                    } else {
-                        0.0
-                    };
-                    eprintln!(
-                        "[mindfall_ingest] phase={} {}/{} ({:.1}%, elapsed={:.1}s, eta={:.1}s)",
-                        p.phase, p.completed, p.total, pct, elapsed, eta
-                    );
-                }
-            },
-        );
-        match report_res {
-            Ok(report) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_default()
-                );
-                if cli.exec_span.is_none()
-                    && !cli.batch_exec_jsonl
-                    && cli.scripted.is_none()
-                    && cli.tripi_cli.is_none()
-                    && cli.tripi_server.is_none()
-                    && cli.model.is_none()
-                    && !cli.repl
-                    && cli.serve.is_none()
-                {
+        let json_out = if cli.structural {
+            sync_repo_structural_with_edges(
+                &store,
+                embedder.as_ref(),
+                repo_path,
+                cli.tenant_id,
+                cli.repo_id,
+                cli.now_ns,
+            )
+            .map(|r| serde_json::to_string_pretty(&r).unwrap_or_default())
+        } else {
+            sync_repo_with_progress(
+                &store,
+                embedder.as_ref(),
+                repo_path,
+                cli.tenant_id,
+                cli.repo_id,
+                cli.now_ns,
+                |p: IngestProgress| {
+                    if p.total > 0 {
+                        let elapsed = t_start.elapsed().as_secs_f64();
+                        let pct = (p.completed as f64 * 100.0) / (p.total as f64);
+                        let eta = if p.completed > 0 {
+                            (elapsed / p.completed as f64)
+                                * (p.total.saturating_sub(p.completed)) as f64
+                        } else {
+                            0.0
+                        };
+                        eprintln!(
+                            "[mindfall_ingest] phase={} {}/{} ({:.1}%, elapsed={:.1}s, eta={:.1}s)",
+                            p.phase, p.completed, p.total, pct, elapsed, eta
+                        );
+                    }
+                },
+            )
+            .map(|r| serde_json::to_string_pretty(&r).unwrap_or_default())
+        };
+        match json_out {
+            Ok(json) => {
+                println!("{json}");
+                if !cli.consolidate && !cli.canary && !cli.verify_ledger && !has_backend_action {
                     return;
                 }
             }
@@ -1097,44 +1193,47 @@ fn main() {
 
     if let Some(ref repo_path) = cli.sync_repo {
         let t_start = std::time::Instant::now();
-        match sync_repo_with_progress(
-            &store,
-            embedder.as_ref(),
-            repo_path,
-            cli.tenant_id,
-            cli.repo_id,
-            cli.now_ns,
-            |p: IngestProgress| {
-                if p.total > 0 {
-                    let elapsed = t_start.elapsed().as_secs_f64();
-                    let pct = (p.completed as f64 * 100.0) / (p.total as f64);
-                    let eta = if p.completed > 0 {
-                        (elapsed / p.completed as f64)
-                            * (p.total.saturating_sub(p.completed)) as f64
-                    } else {
-                        0.0
-                    };
-                    eprintln!(
-                        "[mindfall_sync] phase={} {}/{} ({:.1}%, elapsed={:.1}s, eta={:.1}s)",
-                        p.phase, p.completed, p.total, pct, elapsed, eta
-                    );
-                }
-            },
-        ) {
-            Ok(report) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_default()
-                );
-                if cli.exec_span.is_none()
-                    && !cli.batch_exec_jsonl
-                    && cli.scripted.is_none()
-                    && cli.tripi_cli.is_none()
-                    && cli.tripi_server.is_none()
-                    && cli.model.is_none()
-                    && !cli.repl
-                    && cli.serve.is_none()
-                {
+        let json_out = if cli.structural {
+            sync_repo_structural_with_edges(
+                &store,
+                embedder.as_ref(),
+                repo_path,
+                cli.tenant_id,
+                cli.repo_id,
+                cli.now_ns,
+            )
+            .map(|r| serde_json::to_string_pretty(&r).unwrap_or_default())
+        } else {
+            sync_repo_with_progress(
+                &store,
+                embedder.as_ref(),
+                repo_path,
+                cli.tenant_id,
+                cli.repo_id,
+                cli.now_ns,
+                |p: IngestProgress| {
+                    if p.total > 0 {
+                        let elapsed = t_start.elapsed().as_secs_f64();
+                        let pct = (p.completed as f64 * 100.0) / (p.total as f64);
+                        let eta = if p.completed > 0 {
+                            (elapsed / p.completed as f64)
+                                * (p.total.saturating_sub(p.completed)) as f64
+                        } else {
+                            0.0
+                        };
+                        eprintln!(
+                            "[mindfall_sync] phase={} {}/{} ({:.1}%, elapsed={:.1}s, eta={:.1}s)",
+                            p.phase, p.completed, p.total, pct, elapsed, eta
+                        );
+                    }
+                },
+            )
+            .map(|r| serde_json::to_string_pretty(&r).unwrap_or_default())
+        };
+        match json_out {
+            Ok(json) => {
+                println!("{json}");
+                if !cli.consolidate && !cli.canary && !cli.verify_ledger && !has_backend_action {
                     return;
                 }
             }
@@ -1152,15 +1251,7 @@ fn main() {
                     "{}",
                     serde_json::to_string_pretty(&report).unwrap_or_default()
                 );
-                if cli.exec_span.is_none()
-                    && !cli.batch_exec_jsonl
-                    && cli.scripted.is_none()
-                    && cli.tripi_cli.is_none()
-                    && cli.tripi_server.is_none()
-                    && cli.model.is_none()
-                    && !cli.repl
-                    && cli.serve.is_none()
-                {
+                if !cli.canary && !cli.verify_ledger && !has_backend_action {
                     return;
                 }
             }
@@ -1168,6 +1259,57 @@ fn main() {
                 eprintln!("consolidate_episodes failed: {e}");
                 process::exit(1);
             }
+        }
+    }
+
+    if cli.canary {
+        let questions: Vec<CanaryQuestion> = if let Some(ref path) = cli.canary_file {
+            let raw = match std::fs::read_to_string(path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("canary-file read error ({}): {e}", path.display());
+                    process::exit(1);
+                }
+            };
+            match serde_json::from_str(&raw) {
+                Ok(qs) => qs,
+                Err(e) => {
+                    eprintln!("canary-file parse error ({}): {e}", path.display());
+                    process::exit(1);
+                }
+            }
+        } else {
+            default_canary_20_questions()
+        };
+        let ctx = ProtocolContext {
+            tenant_id: cli.tenant_id,
+            default_repo_id: cli.repo_id,
+            now_ns: cli.now_ns,
+            expand_parent_window: cli.parent_window,
+            allow_mutations: false,
+            allow_retire: false,
+            ..Default::default()
+        };
+        let report =
+            run_canary_suite_with_embedder(&store, Some(embedder.clone()), ctx, &questions);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_default()
+        );
+        if report.quarantined || report.passed < report.total {
+            process::exit(1);
+        }
+        if !cli.verify_ledger && !has_backend_action {
+            return;
+        }
+    }
+
+    if cli.verify_ledger {
+        if !run_verify_ledger() {
+            process::exit(1);
+        }
+        if !has_backend_action {
+            return;
         }
     }
 
@@ -1386,7 +1528,7 @@ fn main() {
     }
 
     eprintln!(
-        "error: specify one of --ingest-repo, --sync-repo, --exec-span, --scripted, --tripi-cli, --tripi-server, or --model"
+        "error: specify one of --ingest-repo, --sync-repo, --consolidate, --canary, --verify-ledger, --exec-span, --scripted, --tripi-cli, --tripi-server, or --model"
     );
     print_usage();
     process::exit(2);

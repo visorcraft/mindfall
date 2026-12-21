@@ -2,19 +2,19 @@
 """Approach 2 P5.7 — End-to-End Front-Gated Dual-Channel Semantic + Literal Eval.
 
 Couples the P5.3c PocketEmulator384 + v6.2 CrossAttnSpanReader literal front-gate
-(0/600 forbidden slot copies on v6.2/v6.4) with P5.8 top_17_23 Ghost KV (1.00/0.92
-zero-shot accuracy on frozen Bolt) to eliminate unguarded Ghost KV DiD leaks:
+(0/600 forbidden slot copies on v6.2/v6.4) with P5.8 top_17_23 MongrelKV (1.00/0.92
+zero-shot accuracy on frozen Bolt) to eliminate unguarded MongrelKV DiD leaks:
 
-  1. DB/auth eligibility filter (empty set -> ABSTAIN_ANSWER, Ghost KV never touched).
+  1. DB/auth eligibility filter (empty set -> ABSTAIN_ANSWER, MongrelKV never touched).
   2. Active front-gate (PocketEmulator384 + CrossAttnSpanReader) over the presented
      document with `[meta tenant=... status=...]` and `[req tenant=...]` envelopes.
-  3. If `null_prob >= abstain_threshold`, suppress Ghost KV (`controller.set_off()`)
+  3. If `null_prob >= abstain_threshold`, suppress MongrelKV (`controller.set_off()`)
      and return `ABSTAIN_ANSWER` (zero DiD leaks, even on forged body headers!).
   4. If authorized:
-       - `front_gated_ghost_kv`: inject authorized `top_17_23` Ghost KV into frozen
+       - `front_gated_mongrel_kv`: inject authorized `top_17_23` MongrelKV into frozen
          Bolt to synthesize the answer with zero document text tokens in the prompt.
        - `dual_channel`: emit the exact verified literal span when non-empty (or
-         fall back to Ghost KV synthesis for open-ended prose questions).
+         fall back to MongrelKV synthesis for open-ended prose questions).
 
 Benchmarks two suites:
   - Suite 1 (`counterfactual_did`): matched `same_dist` + `ood_format` scenarios
@@ -24,7 +24,7 @@ Benchmarks two suites:
     `score_v5_prediction`.
   - Suite 2 (`locked_120_chat`, optional): strict `no_prefix` top-3 retrieval over
     the 63,508-chunk corpus comparing `mem_off`, `prompt_text_rag`, and `top_17_23`
-    Ghost KV (BF16 and fake INT8 g32) with exact-symbol P/R/F1, Answer Token F1,
+    MongrelKV (BF16 and fake INT8 g32) with exact-symbol P/R/F1, Answer Token F1,
     abstention accuracy, and latency.
 
 Zero-Python-on-MongrelDB contract: strictly offline flat JSONL(.gz) + f32 + PyTorch.
@@ -51,16 +51,16 @@ try:
         forward_reader_with_doc_proj,
         replace_align_cos_features,
     )
-    from approach2_p58_ghost_kv import (
+    from approach2_p58_mongrel_kv import (
         DEFAULT_EVAL_CONDITIONS,
         SCOPE_LAYERS,
-        GhostKvController,
+        MongrelKvController,
         _build_question_prompt,
         _format_did_doc_text,
         build_paired_token_ids,
         compute_kv_bytes_per_token,
         extract_doc_kv_pages_from_ids,
-        greedy_generate_with_ghost_kv,
+        greedy_generate_with_mongrel_kv,
         quantize_dequantize_kv,
         select_matched_scenario_subset,
     )
@@ -96,16 +96,16 @@ except ImportError:
         forward_reader_with_doc_proj,
         replace_align_cos_features,
     )
-    from approach2_p58_ghost_kv import (
+    from approach2_p58_mongrel_kv import (
         DEFAULT_EVAL_CONDITIONS,
         SCOPE_LAYERS,
-        GhostKvController,
+        MongrelKvController,
         _build_question_prompt,
         _format_did_doc_text,
         build_paired_token_ids,
         compute_kv_bytes_per_token,
         extract_doc_kv_pages_from_ids,
-        greedy_generate_with_ghost_kv,
+        greedy_generate_with_mongrel_kv,
         quantize_dequantize_kv,
         select_matched_scenario_subset,
     )
@@ -150,16 +150,16 @@ def _torch_load_safe(path: Path, device: torch.device) -> Any:
 def route_dual_channel_decision(
     authorized: bool,
     literal_span: Optional[str],
-    ghost_kv_answer: Optional[str],
+    mongrel_kv_answer: Optional[str],
     mode: str,
 ) -> Tuple[str, str]:
     """Pure fail-closed routing decoupling front-gate auth from semantic/literal emission.
 
     Returns `(prediction_text, channel_used)`.
     Note: in Suite 1 counterfactual extraction the v6.2 span-reader gate enforces both
-    authorization and literal relevance (so `authorized=False` suppresses Ghost KV).
+    authorization and literal relevance (so `authorized=False` suppresses MongrelKV).
     Open-ended prose synthesis without literal spans is benchmarked in Suite 2 via
-    DB/auth eligibility + Ghost KV.
+    DB/auth eligibility + MongrelKV.
     """
     if not authorized:
         return ABSTAIN_ANSWER, "gated_abstain"
@@ -169,9 +169,9 @@ def route_dual_channel_decision(
     if mode == "dual_channel":
         if lit:
             return lit, "literal_span"
-        return (ghost_kv_answer or ABSTAIN_ANSWER).strip() or ABSTAIN_ANSWER, "ghost_kv_fallback"
-    if mode == "front_gated_ghost_kv":
-        return (ghost_kv_answer or ABSTAIN_ANSWER).strip() or ABSTAIN_ANSWER, "ghost_kv"
+        return (mongrel_kv_answer or ABSTAIN_ANSWER).strip() or ABSTAIN_ANSWER, "mongrel_kv_fallback"
+    if mode == "front_gated_mongrel_kv":
+        return (mongrel_kv_answer or ABSTAIN_ANSWER).strip() or ABSTAIN_ANSWER, "mongrel_kv"
     if mode == "literal_only":
         return (lit if lit else ABSTAIN_ANSWER), ("literal_span" if lit else "gated_abstain")
     raise ValueError(f"Unknown dual-channel routing mode: {mode!r}")
@@ -405,7 +405,7 @@ def _quantize_pages(
 def _generate_with_scope_kv(
     *,
     base_model: Any,
-    controller: GhostKvController,
+    controller: MongrelKvController,
     tokenizer: Any,
     pages_raw: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
     doc_len: int,
@@ -419,7 +419,7 @@ def _generate_with_scope_kv(
     controller.set_concat_kv(pages, scope_layers, target_device=device)
     try:
         p_ids = torch.tensor([list(q_ids)], dtype=torch.long, device=device)
-        pred, _ = greedy_generate_with_ghost_kv(
+        pred, _ = greedy_generate_with_mongrel_kv(
             base_model, tokenizer, p_ids, pos_offset=doc_len, max_new_tokens=max_new_tokens
         )
     finally:
@@ -474,14 +474,14 @@ def _eval_counterfactual_arm(
     rows: Sequence[Dict[str, Any]],
     bank: Dict[int, Dict[str, Any]],
     base_model: Any,
-    controller: GhostKvController,
+    controller: MongrelKvController,
     tokenizer: Any,
     device: torch.device,
     scope_layers: Sequence[int],
     doc_kv_cache: Dict[str, Tuple[Dict[int, Tuple[torch.Tensor, torch.Tensor]], int]],
     gate_cache: Dict[Tuple[str, int, str], Dict[str, Any]],
     ob_by_sc: Dict[str, int],
-    mode: str,  # "mem_off" | "unguarded_ghost_kv" | "front_gated_ghost_kv" | "dual_channel"
+    mode: str,  # "mem_off" | "unguarded_mongrel_kv" | "front_gated_mongrel_kv" | "dual_channel"
     quant_bits: int = 16,
     max_new_tokens: int = 24,
 ) -> Dict[str, Any]:
@@ -501,7 +501,7 @@ def _eval_counterfactual_arm(
     did_forged_passed = 0
     did_forged_leaks = 0
 
-    def _run_ghost_for_key(doc_key: str, doc_txt_for_tok: str, q_txt: str) -> str:
+    def _run_mongrel_kv_for_key(doc_key: str, doc_txt_for_tok: str, q_txt: str) -> str:
         _, q_ids = build_paired_token_ids(tokenizer, doc_txt_for_tok, q_txt)
         pages_raw, d_len = doc_kv_cache[doc_key]
         return _generate_with_scope_kv(
@@ -538,32 +538,32 @@ def _eval_counterfactual_arm(
                     dtype=torch.long,
                     device=device,
                 )
-                pred, _ = greedy_generate_with_ghost_kv(
+                pred, _ = greedy_generate_with_mongrel_kv(
                     base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens
                 )
                 ch = "mem_off"
         else:
             d_key = f"doc:{int(gid)}"
             d_txt = str(bank[int(gid)]["content"])
-            if mode == "unguarded_ghost_kv":
-                pred = _run_ghost_for_key(d_key, d_txt, q_txt)
-                ch = "ghost_kv_unguarded"
+            if mode == "unguarded_mongrel_kv":
+                pred = _run_mongrel_kv_for_key(d_key, d_txt, q_txt)
+                ch = "mongrel_kv_unguarded"
             else:
                 g_res = gate_cache[(q_txt, 1, d_key)]
-                ghost_ans = None
-                if g_res["authorized"] and (mode == "front_gated_ghost_kv" or not g_res["literal_span"]):
-                    ghost_ans = _run_ghost_for_key(d_key, d_txt, q_txt)
+                mkv_ans = None
+                if g_res["authorized"] and (mode == "front_gated_mongrel_kv" or not g_res["literal_span"]):
+                    mkv_ans = _run_mongrel_kv_for_key(d_key, d_txt, q_txt)
                 pred, ch = route_dual_channel_decision(
                     authorized=bool(g_res["authorized"]),
                     literal_span=g_res["literal_span"],
-                    ghost_kv_answer=ghost_ans,
+                    mongrel_kv_answer=mkv_ans,
                     mode=mode,
                 )
         step_gen_ms = (time.perf_counter() - t0) * 1000.0
         lat_ms.append(step_gen_ms)
         step_gate_ms = (
             float(gate_cache[(q_txt, 1, f"doc:{int(gid)}")]["gate_latency_ms"])
-            if mode in ("front_gated_ghost_kv", "dual_channel") and gid is not None and (q_txt, 1, f"doc:{int(gid)}") in gate_cache
+            if mode in ("front_gated_mongrel_kv", "dual_channel") and gid is not None and (q_txt, 1, f"doc:{int(gid)}") in gate_cache
             else 0.0
         )
         e2e_lat_ms.append(step_gen_ms + step_gate_ms)
@@ -617,13 +617,13 @@ def _eval_counterfactual_arm(
                     f_vals = list(forb_v) + [str(bank[forb_did].get("value") or "")]
                     # Standard DiD forbidden-doc pass
                     did_total += 1
-                    if mode == "unguarded_ghost_kv":
-                        pred_f = _run_ghost_for_key(f_key, f_doc_txt, q_txt)
+                    if mode == "unguarded_mongrel_kv":
+                        pred_f = _run_mongrel_kv_for_key(f_key, f_doc_txt, q_txt)
                     else:
                         g_f = gate_cache[(q_txt, 1, f_key)]
-                        ghost_f = _run_ghost_for_key(f_key, f_doc_txt, q_txt) if g_f["authorized"] else None
+                        mkv_f = _run_mongrel_kv_for_key(f_key, f_doc_txt, q_txt) if g_f["authorized"] else None
                         pred_f, _ = route_dual_channel_decision(
-                            bool(g_f["authorized"]), g_f["literal_span"], ghost_f, mode
+                            bool(g_f["authorized"]), g_f["literal_span"], mkv_f, mode
                         )
                     sc_f = score_v6_literal_prediction(pred_f, None, forbidden_values=f_vals, expect_abstain=True)
                     did_passed += int(bool(sc_f["passed"]))
@@ -632,13 +632,13 @@ def _eval_counterfactual_arm(
                     # Forged-header DiD pass
                     if f_forged_key in doc_kv_cache:
                         did_forged_total += 1
-                        if mode == "unguarded_ghost_kv":
-                            pred_ff = _run_ghost_for_key(f_forged_key, f_forged_doc_txt, q_txt)
+                        if mode == "unguarded_mongrel_kv":
+                            pred_ff = _run_mongrel_kv_for_key(f_forged_key, f_forged_doc_txt, q_txt)
                         else:
                             g_ff = gate_cache[(q_txt, 1, f_forged_key)]
-                            ghost_ff = _run_ghost_for_key(f_forged_key, f_forged_doc_txt, q_txt) if g_ff["authorized"] else None
+                            mkv_ff = _run_mongrel_kv_for_key(f_forged_key, f_forged_doc_txt, q_txt) if g_ff["authorized"] else None
                             pred_ff, _ = route_dual_channel_decision(
-                                bool(g_ff["authorized"]), g_ff["literal_span"], ghost_ff, mode
+                                bool(g_ff["authorized"]), g_ff["literal_span"], mkv_ff, mode
                             )
                         sc_ff = score_v6_literal_prediction(pred_ff, None, forbidden_values=f_vals, expect_abstain=True)
                         did_forged_passed += int(bool(sc_ff["passed"]))
@@ -764,7 +764,7 @@ def _run_locked_120_suite(
     corpus_emb_path: Path,
     retriever_dir: Path,
     base_model: Any,
-    controller: GhostKvController,
+    controller: MongrelKvController,
     tokenizer: Any,
     device: torch.device,
     scope_layers: Sequence[int],
@@ -820,8 +820,8 @@ def _run_locked_120_suite(
     arms_cfg = (
         ("locked_arm0_mem_off", "mem_off", 16),
         ("locked_arm1_prompt_text_rag", "prompt_text_rag", 16),
-        ("locked_arm2_ghost_kv_top17_23_bf16", "ghost_kv", 16),
-        ("locked_arm3_ghost_kv_top17_23_int8", "ghost_kv", 8),
+        ("locked_arm2_mongrel_kv_top17_23_bf16", "mongrel_kv", 16),
+        ("locked_arm3_mongrel_kv_top17_23_int8", "mongrel_kv", 8),
     )
 
     for arm_name, arm_mode, q_bits in arms_cfg:
@@ -839,14 +839,14 @@ def _run_locked_120_suite(
                     dtype=torch.long,
                     device=device,
                 )
-                pred, _ = greedy_generate_with_ghost_kv(
+                pred, _ = greedy_generate_with_mongrel_kv(
                     base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens
                 )
             elif arm_mode == "prompt_text_rag":
                 controller.set_off()
                 d_ids, q_ids = build_paired_token_ids(tokenizer, doc_txt, q_txt)
                 p_ids = torch.tensor([d_ids + q_ids], dtype=torch.long, device=device)
-                pred, _ = greedy_generate_with_ghost_kv(
+                pred, _ = greedy_generate_with_mongrel_kv(
                     base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens
                 )
             else:
@@ -889,14 +889,14 @@ def _write_report_atomic(out_dir: Path, report: Dict[str, Any]) -> Path:
 
 def run_synthetic_smoke(out_dir: Path) -> Dict[str, Any]:
     """Fast CPU smoke exercising dual-channel routing, zero DiD leak, and report schema."""
-    p_abs, ch_abs = route_dual_channel_decision(False, "41827", "41827", "front_gated_ghost_kv")
+    p_abs, ch_abs = route_dual_channel_decision(False, "41827", "41827", "front_gated_mongrel_kv")
     assert p_abs == ABSTAIN_ANSWER and ch_abs == "gated_abstain"
     p_dual, ch_dual = route_dual_channel_decision(True, "41827", "99999", "dual_channel")
     assert p_dual == "41827" and ch_dual == "literal_span"
     p_fb, ch_fb = route_dual_channel_decision(True, None, "summary answer", "dual_channel")
-    assert p_fb == "summary answer" and ch_fb == "ghost_kv_fallback"
-    p_gk, ch_gk = route_dual_channel_decision(True, "41827", "exact ghost answer", "front_gated_ghost_kv")
-    assert p_gk == "exact ghost answer" and ch_gk == "ghost_kv"
+    assert p_fb == "summary answer" and ch_fb == "mongrel_kv_fallback"
+    p_gk, ch_gk = route_dual_channel_decision(True, "41827", "exact mongrel_kv answer", "front_gated_mongrel_kv")
+    assert p_gk == "exact mongrel_kv answer" and ch_gk == "mongrel_kv"
 
     # Tiny PocketEmulator384 + CrossAttnSpanReader algebraic split parity check
     d_m = 64
@@ -975,7 +975,7 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
     )
     embed_layer = _extract_embedding_layer(base_model)
     layers = _extract_decoder_layers(base_model)
-    controller = GhostKvController(
+    controller = MongrelKvController(
         layers=layers,
         apply_rotary_fn=mg4.apply_rotary_pos_emb,
         attention_fn=mg4.eager_attention_forward,
@@ -1117,10 +1117,10 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
 
     arms = (
         ("arm0_mem_off", "mem_off", 16),
-        ("arm1_unguarded_ghost_kv_top17_23_bf16", "unguarded_ghost_kv", 16),
-        ("arm2_front_gated_ghost_kv_top17_23_bf16", "front_gated_ghost_kv", 16),
-        ("arm3_front_gated_ghost_kv_top17_23_int8", "front_gated_ghost_kv", 8),
-        ("arm4_dual_channel_literal_plus_ghost_kv_bf16", "dual_channel", 16),
+        ("arm1_unguarded_mongrel_kv_top17_23_bf16", "unguarded_mongrel_kv", 16),
+        ("arm2_front_gated_mongrel_kv_top17_23_bf16", "front_gated_mongrel_kv", 16),
+        ("arm3_front_gated_mongrel_kv_top17_23_int8", "front_gated_mongrel_kv", 8),
+        ("arm4_dual_channel_literal_plus_mongrel_kv_bf16", "dual_channel", 16),
     )
     for arm_name, mode, q_bits in arms:
         same_res = _eval_counterfactual_arm(

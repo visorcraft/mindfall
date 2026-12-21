@@ -2,7 +2,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use mindfall::canary::{
-    default_canary_20_questions, run_canary_suite, AnswerCache, AnswerCacheKey, CanaryQuestion,
+    default_canary_20_questions, run_canary_suite, run_canary_suite_with_embedder, AnswerCache,
+    AnswerCacheKey, CanaryQuestion,
 };
 use mindfall::protocol::{CountUnit, ProtocolContext, ProtocolExecutor, ProtocolOutcome};
 use mindfall::retrieval::{
@@ -676,4 +677,153 @@ fn p111_canary_20_quarantine_and_answer_cache_invalidation() {
     cache.insert(k2.clone(), "30s".into(), vec![1], 300);
     cache.invalidate_policy(2);
     assert!(cache.is_empty());
+}
+
+#[test]
+fn p111_canary_with_embedder_and_runtime_cli_flags() {
+    use std::fs;
+    use std::process::Command;
+
+    let dir = tempdir().unwrap();
+    let repo_dir = tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    fs::write(
+        repo_dir.path().join("mod_a.rs"),
+        "pub fn alpha_canary_fn() -> i32 { 42 }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.path().join("mod_b.rs"),
+        "use crate::mod_a;\npub fn beta_canary_caller() -> i32 { mod_a::alpha_canary_fn() }\n",
+    )
+    .unwrap();
+
+    // 1. CLI --sync-repo --structural populates memories + memory_edges.
+    let bin = env!("CARGO_BIN_EXE_mindfall_runtime");
+    let sync_out = Command::new(bin)
+        .args([
+            "--db",
+            db_dir.to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--dim",
+            "16",
+            "--sync-repo",
+            repo_dir.path().to_str().unwrap(),
+            "--structural",
+        ])
+        .output()
+        .expect("run mindfall_runtime --sync-repo --structural");
+    assert!(
+        sync_out.status.success(),
+        "sync failed: {}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+    let sync_json: serde_json::Value = serde_json::from_slice(&sync_out.stdout).unwrap();
+    assert!(
+        sync_json["chunks_inserted"].as_u64().unwrap_or(0) >= 2,
+        "unexpected sync_json: {sync_json}"
+    );
+    assert!(
+        sync_json["edges_inserted"].as_u64().unwrap_or(0) >= 1,
+        "expected structural import edge, got: {sync_json}"
+    );
+
+    // 2. Direct API run_canary_suite_with_embedder supports hybrid retrieval + forbidden-tenant isolation.
+    let store = MindfallStore::open(&db_dir).unwrap();
+    let emb: Arc<dyn mongreldb_core::EmbeddingProvider> = Arc::new(HashEmbeddingProvider::new(16));
+    insert_mem(
+        &store,
+        &HashEmbeddingProvider::new(16),
+        999,
+        2,
+        1,
+        "active",
+        "code",
+        999,
+        "tenant2_secret.rs",
+        "alpha_canary_fn secret tenant two payload",
+        100,
+        VALID_OPEN_END,
+    );
+    drop(store);
+
+    let canary_file = dir.path().join("canary.json");
+    let qs = vec![
+        CanaryQuestion {
+            id: "exact_hit".into(),
+            query: "alpha_canary_fn".into(),
+            mode: "exact".into(),
+            repo: Some("1".into()),
+            expected_substring: Some("alpha_canary_fn".into()),
+            expect_empty: false,
+            forbidden_ids: vec![999],
+            forbidden_tenant_id: Some(2),
+        },
+        CanaryQuestion {
+            id: "hybrid_hit".into(),
+            query: "beta_canary_caller".into(),
+            mode: "hybrid".into(),
+            repo: Some("1".into()),
+            expected_substring: Some("beta_canary_caller".into()),
+            expect_empty: false,
+            forbidden_ids: vec![999],
+            forbidden_tenant_id: Some(2),
+        },
+        CanaryQuestion {
+            id: "empty_abs".into(),
+            query: "totally_missing_canary_symbol_zzz".into(),
+            mode: "exact".into(),
+            repo: Some("1".into()),
+            expected_substring: None,
+            expect_empty: true,
+            forbidden_ids: vec![],
+            forbidden_tenant_id: Some(2),
+        },
+    ];
+    fs::write(&canary_file, serde_json::to_string(&qs).unwrap()).unwrap();
+
+    // Verify library helper directly as well.
+    let store = MindfallStore::open(&db_dir).unwrap();
+    let rep = run_canary_suite_with_embedder(&store, Some(emb), ProtocolContext::default(), &qs);
+    assert!(!rep.quarantined);
+    assert_eq!(rep.passed, 3);
+    assert_eq!(rep.unauthorized_incidents, 0);
+    assert_eq!(rep.stale_incidents, 0);
+    drop(store);
+
+    // 3. CLI --canary-file passes cleanly with exit 0.
+    let can_out = Command::new(bin)
+        .args([
+            "--db",
+            db_dir.to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--dim",
+            "16",
+            "--canary-file",
+            canary_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run mindfall_runtime --canary-file");
+    assert!(
+        can_out.status.success(),
+        "canary failed: {} {}",
+        String::from_utf8_lossy(&can_out.stdout),
+        String::from_utf8_lossy(&can_out.stderr)
+    );
+    let can_json: serde_json::Value = serde_json::from_slice(&can_out.stdout).unwrap();
+    assert_eq!(can_json["passed"], 3);
+    assert_eq!(can_json["quarantined"], false);
+
+    // 4. CLI --verify-ledger works standalone without --embedder-dir.
+    let led_out = Command::new(bin)
+        .args(["--db", db_dir.to_str().unwrap(), "--verify-ledger"])
+        .output()
+        .expect("run mindfall_runtime --verify-ledger");
+    assert!(
+        led_out.status.success(),
+        "verify-ledger failed: {}",
+        String::from_utf8_lossy(&led_out.stderr)
+    );
+    let led_json: serde_json::Value = serde_json::from_slice(&led_out.stdout).unwrap();
+    assert_eq!(led_json["entries_verified"], 0);
 }

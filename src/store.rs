@@ -4,17 +4,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use mongreldb_core::auth::ColumnOperation;
-use mongreldb_core::database::ReadAuthorization;
 use mongreldb_core::query::{
-    condition_columns, AiExecutionContext, Condition, Fusion, NamedRetriever, Query, Rerank,
-    Retriever, SearchHit, SearchRequest, SetMember, VectorMetric, MAX_FUSED_CANDIDATES,
+    Condition, Fusion, NamedRetriever, Query, Rerank, Retriever, SearchHit, SearchRequest,
+    SetMember, VectorMetric,
 };
 use mongreldb_core::retention::OwnedSnapshotGuard;
 use mongreldb_core::schema::AnnQuantization;
 use mongreldb_core::{
-    Database, EmbeddingProvider, ExecutionControl, GeneratedEmbeddingSpec, Row, RowId, Snapshot,
-    UpsertAction, Value,
+    Database, EmbeddingProvider, GeneratedEmbeddingSpec, Row, RowId, Snapshot, UpsertAction, Value,
 };
 use serde::{Deserialize, Serialize};
 
@@ -693,48 +690,9 @@ impl MindfallStore {
                 .db
                 .query_for_current_principal(table_name, query, projection)?);
         };
-        let principal = self.db.principal_snapshot();
-        let catalog_bound = principal.as_ref().is_some_and(|p| p.user_id != 0);
-        let control = ExecutionControl::new(None);
-        let ctx =
-            AiExecutionContext::with_control(control.clone(), usize::MAX, MAX_FUSED_CANDIDATES);
-        let mut columns = condition_columns(&query.conditions);
-        if let Some(p) = projection {
-            columns.extend_from_slice(p);
-        }
-        columns.sort_unstable();
-        columns.dedup();
-        let auth = ReadAuthorization {
-            operation: ColumnOperation::Select,
-            columns,
-            permissions: Vec::new(),
-        };
-        Ok(self.db.with_authorized_read_context(
-            table_name,
-            principal.as_ref(),
-            catalog_bound,
-            Some(&auth),
-            Some(&ctx),
-            Some(snap),
-            |table, s, allowed, eff_p| {
-                let allowed_cols = self.db.select_column_ids_for(table_name, eff_p)?;
-                let mut rows = table.query_at_with_allowed_projected_controlled(
-                    query, s, allowed, projection, &control,
-                )?;
-                self.db.mask_rows_for(table_name, &mut rows, eff_p)?;
-                if allowed_cols.len() < table.schema().columns.len() || projection.is_some() {
-                    let proj_set: Option<HashSet<u16>> =
-                        projection.map(|ps| ps.iter().copied().collect());
-                    for row in &mut rows {
-                        row.columns.retain(|cid, _| {
-                            allowed_cols.contains(cid)
-                                && proj_set.as_ref().is_none_or(|ps| ps.contains(cid))
-                        });
-                    }
-                }
-                Ok(rows)
-            },
-        )?)
+        Ok(self
+            .db
+            .query_for_current_principal_at_snapshot(table_name, query, projection, snap)?)
     }
 
     /// Fetch a single memory row visible to the current principal.
@@ -853,15 +811,8 @@ impl MindfallStore {
             return Ok(HashMap::new());
         }
         if let Some(snap) = snapshot {
-            let wanted: HashSet<RowId> = row_ids.iter().copied().collect();
             let principal = self.db.principal_snapshot();
             let catalog_bound = principal.as_ref().is_some_and(|p| p.user_id != 0);
-            let control = ExecutionControl::new(None);
-            let query = Query {
-                conditions: vec![],
-                limit: None,
-                offset: 0,
-            };
             let rows = self.db.with_authorized_read_context(
                 MEMORIES_TABLE,
                 principal.as_ref(),
@@ -870,10 +821,25 @@ impl MindfallStore {
                 None,
                 Some(snap),
                 |table, s, allowed, eff_p| {
-                    let mut rows = table.query_at_with_allowed_projected_controlled(
-                        &query, s, allowed, None, &control,
-                    )?;
-                    rows.retain(|r| wanted.contains(&r.row_id));
+                    let allowed_cols = self.db.select_column_ids_for(MEMORIES_TABLE, eff_p)?;
+                    let mut seen: HashSet<RowId> = HashSet::with_capacity(row_ids.len());
+                    let mut rows = Vec::with_capacity(row_ids.len());
+                    for &row_id in row_ids {
+                        if !seen.insert(row_id) {
+                            continue;
+                        }
+                        if let Some(allowed_set) = allowed {
+                            if !allowed_set.contains(&row_id) {
+                                continue;
+                            }
+                        }
+                        if let Some(mut row) = table.get(row_id, s) {
+                            if allowed_cols.len() < table.schema().columns.len() {
+                                row.columns.retain(|cid, _| allowed_cols.contains(cid));
+                            }
+                            rows.push(row);
+                        }
+                    }
                     self.db.mask_rows_for(MEMORIES_TABLE, &mut rows, eff_p)?;
                     Ok(rows)
                 },
@@ -1663,10 +1629,26 @@ impl MindfallStore {
 
     /// Execute an authorized hybrid search against `memories`.
     pub fn search(&self, req: &MindfallSearch) -> Result<Vec<SearchHit>> {
+        self.search_at(req, None)
+    }
+
+    /// Execute an authorized hybrid search optionally pinned to an explicit MVCC `Snapshot` (P1.2).
+    pub fn search_at(
+        &self,
+        req: &MindfallSearch,
+        snapshot: Option<Snapshot>,
+    ) -> Result<Vec<SearchHit>> {
         let search_req = build_search_request(req)?;
-        Ok(self
-            .db
-            .search_for_current_principal(MEMORIES_TABLE, &search_req)?)
+        match snapshot {
+            None => Ok(self
+                .db
+                .search_for_current_principal(MEMORIES_TABLE, &search_req)?),
+            Some(snap) => Ok(self.db.search_for_current_principal_at_snapshot(
+                MEMORIES_TABLE,
+                &search_req,
+                snap,
+            )?),
+        }
     }
 
     /// Discover authorized exact-match candidates using `FmContains` on `CONTENT`
@@ -1827,55 +1809,11 @@ impl MindfallStore {
             None => self
                 .db
                 .search_for_current_principal(MEMORIES_TABLE, &search_req)?,
-            Some(snap) => {
-                let mut columns = condition_columns(&search_req.must);
-                for named in &search_req.retrievers {
-                    columns.push(named.retriever.column_id());
-                }
-                if let Some(Rerank::ExactVector {
-                    embedding_column, ..
-                }) = &search_req.rerank
-                {
-                    columns.push(*embedding_column);
-                }
-                if let Some(proj) = &search_req.projection {
-                    columns.extend(proj);
-                }
-                columns.sort_unstable();
-                columns.dedup();
-                let principal = self.db.principal_snapshot();
-                let catalog_bound = principal.as_ref().is_some_and(|p| p.user_id != 0);
-                let auth = ReadAuthorization {
-                    operation: ColumnOperation::Select,
-                    columns,
-                    permissions: Vec::new(),
-                };
-                self.db.with_authorized_scored_read_context_at(
-                    MEMORIES_TABLE,
-                    principal.as_ref(),
-                    catalog_bound,
-                    Some(&auth),
-                    None,
-                    Some(snap),
-                    |table, s, cand_auth, eff_p| {
-                        let mut hits = table.search_at_with_candidate_authorization_on_generation(
-                            &search_req,
-                            s,
-                            cand_auth,
-                            None,
-                        )?;
-                        let allowed_cols = self.db.select_column_ids_for(MEMORIES_TABLE, eff_p)?;
-                        if allowed_cols.len() < table.schema().columns.len() {
-                            for hit in &mut hits {
-                                hit.cells.retain(|(col, _)| allowed_cols.contains(col));
-                            }
-                        }
-                        self.db
-                            .mask_search_hits_for(MEMORIES_TABLE, &mut hits, eff_p)?;
-                        Ok(hits)
-                    },
-                )?
-            }
+            Some(snap) => self.db.search_for_current_principal_at_snapshot(
+                MEMORIES_TABLE,
+                &search_req,
+                snap,
+            )?,
         };
         let mut out = Vec::with_capacity(hits.len());
         for hit in hits {
