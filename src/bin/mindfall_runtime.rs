@@ -99,6 +99,9 @@ fn print_usage() {
         "  --profile <NAME>      Optional TriPi profile label (e.g. nemotron-bolt-e4b-accel-spec)"
     );
     println!("  --n-ctx <N>           Context window size for llama-ffi (default: 4096)");
+    println!(
+        "  --context-window <N>  Override TriPi effective context window for evidence budgeting"
+    );
     println!("  --n-gpu-layers <N>    GPU offload layers for llama-ffi (default: 0)");
     println!("  --max-tokens <N>      Max tokens per TriPi generation step (default: 512)");
     println!("  --repeat-penalty <F>  Optional repetition penalty forwarded to tripi-server");
@@ -149,6 +152,7 @@ struct CliArgs {
     tripi_endpoint: TriPiServerEndpoint,
     profile: Option<String>,
     n_ctx: u32,
+    context_window: Option<usize>,
     n_gpu_layers: i32,
     max_tokens_per_step: usize,
     repeat_penalty: Option<f32>,
@@ -201,6 +205,7 @@ fn parse_args() -> Result<CliArgs, String> {
         tripi_endpoint: TriPiServerEndpoint::ChatCompletions,
         profile: None,
         n_ctx: 4096,
+        context_window: None,
         n_gpu_layers: 0,
         max_tokens_per_step: 512,
         repeat_penalty: None,
@@ -374,6 +379,18 @@ fn parse_args() -> Result<CliArgs, String> {
             "--n-ctx" => {
                 let v = args.next().ok_or("--n-ctx requires an integer")?;
                 cli.n_ctx = v.parse().map_err(|_| format!("invalid --n-ctx '{v}'"))?;
+            }
+            "--context-window" => {
+                let v = args
+                    .next()
+                    .ok_or("--context-window requires a positive integer")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --context-window '{v}'"))?;
+                if n == 0 {
+                    return Err("--context-window must be > 0".into());
+                }
+                cli.context_window = Some(n);
             }
             "--n-gpu-layers" => {
                 let v = args.next().ok_or("--n-gpu-layers requires an integer")?;
@@ -1285,6 +1302,7 @@ fn main() {
             profile: cli.profile.clone(),
             max_tokens_per_step: cli.max_tokens_per_step,
             repeat_penalty: cli.repeat_penalty,
+            effective_context_window: cli.context_window,
             extra_cli_args: Vec::new(),
         });
         let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg).with_reranker(reranker);
@@ -1320,6 +1338,7 @@ fn main() {
             profile: cli.profile.clone(),
             max_tokens_per_step: cli.max_tokens_per_step,
             repeat_penalty: cli.repeat_penalty,
+            effective_context_window: cli.context_window,
             extra_cli_args: Vec::new(),
         });
         let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg).with_reranker(reranker);

@@ -406,16 +406,27 @@ fn multibyte_utf8_round_trips_through_tripi_and_scripted_backends() {
     let port = listener.local_addr().unwrap().port();
     let reply_str = format!("Answer: {unicode_msg}");
     let srv = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut buf = vec![0u8; 4096];
-        let _ = stream.read(&mut buf);
-        let body = serde_json::json!({ "choices": [{ "text": reply_str }] }).to_string();
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        stream.write_all(resp.as_bytes()).unwrap();
+        let mut handled_post = false;
+        while !handled_post {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body = if req.starts_with("GET /health ") {
+                r#"{"status":"ok"}"#.to_string()
+            } else if req.starts_with("GET /v1/models ") {
+                r#"{"data":[{"id":"nemotron-bolt-e4b"}]}"#.to_string()
+            } else {
+                handled_post = true;
+                serde_json::json!({ "choices": [{ "text": reply_str }] }).to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
     });
 
     let mut tripi = TriPiBackend::new(TriPiConfig {
@@ -436,6 +447,7 @@ fn multibyte_utf8_round_trips_through_tripi_and_scripted_backends() {
         profile: None,
         max_tokens_per_step: 64,
         repeat_penalty: None,
+        effective_context_window: None,
         extra_cli_args: Vec::new(),
     });
     let toks = tripi.tokenize(unicode_msg, true).unwrap();

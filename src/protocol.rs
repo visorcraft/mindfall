@@ -2437,6 +2437,183 @@ fn cited_from_record(rec: &MemoryRecord, score: f64) -> CitedHit {
 /// Extract a deterministic match-centered excerpt bounded to `max_tokens` whitespace tokens,
 /// preserving complete UTF-8 boundaries, complete identifiers, and any leading `file:` header.
 /// Falls back to a deterministic leading excerpt when no query/symbol term matches.
+/// Conservative, code-aware model-token estimator approximating SentencePiece/BPE
+/// token counts (Gemma-4 / Nemotron / Qwen). Unlike `split_whitespace().count()`,
+/// this accounts for punctuation, operators, path separators, underscores, camelCase
+/// boundaries, numeric literals, and newlines so Rust/JSON/hex chunks never
+/// silently under-report context usage.
+pub fn estimate_model_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let bytes = text.as_bytes();
+    let mut tokens = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            tokens += 1;
+            i += 1;
+        } else if b.is_ascii_whitespace() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if b.is_ascii_alphabetic() {
+            let start = i;
+            let mut prev_lower = b.is_ascii_lowercase();
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                let cur_upper = bytes[i].is_ascii_uppercase();
+                if prev_lower && cur_upper {
+                    break;
+                }
+                prev_lower = !cur_upper;
+                i += 1;
+            }
+            let run_len = i - start;
+            tokens += run_len.div_ceil(8);
+        } else if b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let run_len = i - start;
+            tokens += run_len.div_ceil(3);
+        } else if b < 0x80 {
+            // Group short repeated punctuation (e.g. `::`, `==`, `//`, `...`) into one token.
+            let ch = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] == ch && (i - start) < 4 {
+                i += 1;
+            }
+            tokens += 1;
+        } else {
+            // Advance one UTF-8 scalar and count conservatively.
+            let ch_len = if b & 0b1110_0000 == 0b1100_0000 {
+                2
+            } else if b & 0b1111_0000 == 0b1110_0000 {
+                3
+            } else {
+                4
+            };
+            i = (i + ch_len).min(bytes.len());
+            tokens += ch_len.div_ceil(2);
+        }
+    }
+    tokens.max(text.len().div_ceil(4)).max(1)
+}
+
+fn estimate_hit_xml_tokens(hit: &CitedHit) -> usize {
+    const HIT_ATTR_OVERHEAD: usize = 24;
+    const NEIGHBOR_ATTR_OVERHEAD: usize = 16;
+    let mut total = HIT_ATTR_OVERHEAD + estimate_model_tokens(&hit.content);
+    for nb in &hit.neighbors {
+        total += NEIGHBOR_ATTR_OVERHEAD + estimate_model_tokens(&nb.content);
+    }
+    total
+}
+
+fn estimate_hits_xml_tokens(hits: &[CitedHit]) -> usize {
+    const WRAPPER_OVERHEAD: usize = 16;
+    if hits.is_empty() {
+        return WRAPPER_OVERHEAD;
+    }
+    WRAPPER_OVERHEAD + hits.iter().map(estimate_hit_xml_tokens).sum::<usize>()
+}
+
+/// Enforce an aggregate model-token budget over retrieved `<mem_result>` hits before
+/// they are registered in `EvidenceMap` and injected into the backend KV cache.
+///
+/// Order of shedding (deterministic, always preserves hit `#0` and valid XML):
+/// 1. Drop `neighbors` from lowest-ranked hits upward (dropping hit `#0`'s neighbors last).
+/// 2. Compact hit bodies via `format_match_centered_excerpt` (giving hit `#0` priority).
+/// 3. Drop lowest-ranked hits from the tail down to `hits.len() == 1`.
+/// 4. If hit `#0` alone still exceeds `max_evidence_tokens`, compact it tightly so XML stays valid.
+pub fn budget_query_hits(
+    hits: &mut Vec<CitedHit>,
+    query: &str,
+    symbols: &[String],
+    max_evidence_tokens: usize,
+) {
+    if hits.is_empty() || estimate_hits_xml_tokens(hits) <= max_evidence_tokens {
+        return;
+    }
+
+    // Stage 1: Shed neighbor spans from lowest-ranked hit upward.
+    for idx in (0..hits.len()).rev() {
+        if hits[idx].neighbors.is_empty() {
+            continue;
+        }
+        hits[idx].neighbors.clear();
+        if estimate_hits_xml_tokens(hits) <= max_evidence_tokens {
+            return;
+        }
+    }
+
+    const WRAPPER_OVERHEAD: usize = 16;
+    const HIT_ATTR_OVERHEAD: usize = 24;
+    const MIN_HIT_CONTENT_TOKENS: usize = 64;
+
+    // Stage 2: Compact bodies proportionally within remaining budget (min 64 tokens per hit).
+    let overhead = WRAPPER_OVERHEAD + hits.len() * HIT_ATTR_OVERHEAD;
+    if max_evidence_tokens > overhead {
+        let usable = max_evidence_tokens - overhead;
+        if usable >= hits.len() * MIN_HIT_CONTENT_TOKENS {
+            let base_share = usable / hits.len();
+            let hit0_bonus = usable - base_share * hits.len();
+            for (idx, hit) in hits.iter_mut().enumerate() {
+                let target = if idx == 0 {
+                    base_share + hit0_bonus
+                } else {
+                    base_share
+                };
+                if estimate_model_tokens(&hit.content) > target {
+                    hit.content =
+                        format_match_centered_excerpt(&hit.content, query, symbols, target);
+                }
+            }
+            if estimate_hits_xml_tokens(hits) <= max_evidence_tokens {
+                return;
+            }
+        }
+    }
+
+    // Stage 3: Drop lowest-ranked hits from tail while preserving hit #0.
+    while hits.len() > 1 && estimate_hits_xml_tokens(hits) > max_evidence_tokens {
+        hits.pop();
+        let overhead = WRAPPER_OVERHEAD + hits.len() * HIT_ATTR_OVERHEAD;
+        if max_evidence_tokens > overhead {
+            let usable = max_evidence_tokens - overhead;
+            if usable >= hits.len() * MIN_HIT_CONTENT_TOKENS {
+                let base_share = usable / hits.len();
+                let hit0_bonus = usable - base_share * hits.len();
+                for (idx, hit) in hits.iter_mut().enumerate() {
+                    let target = if idx == 0 {
+                        base_share + hit0_bonus
+                    } else {
+                        base_share
+                    };
+                    if estimate_model_tokens(&hit.content) > target {
+                        hit.content =
+                            format_match_centered_excerpt(&hit.content, query, symbols, target);
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 4: Final tight compaction for hit #0 alone.
+    if estimate_hits_xml_tokens(hits) > max_evidence_tokens {
+        let hit0_budget = max_evidence_tokens
+            .saturating_sub(WRAPPER_OVERHEAD + HIT_ATTR_OVERHEAD)
+            .max(MIN_HIT_CONTENT_TOKENS);
+        hits[0].content =
+            format_match_centered_excerpt(&hits[0].content, query, symbols, hit0_budget);
+    }
+}
+
 pub fn format_match_centered_excerpt(
     content: &str,
     query: &str,
@@ -2461,15 +2638,23 @@ pub fn format_match_centered_excerpt(
     };
 
     let body_lines = &lines[body_start_idx..];
-    let header_tokens = header_line
-        .map(|h| h.split_whitespace().count())
-        .unwrap_or(0);
-    let body_budget = max_tokens.saturating_sub(header_tokens).max(1);
+    let header_tokens = header_line.map(estimate_model_tokens).unwrap_or(0);
+    if header_tokens >= max_tokens {
+        return match header_line {
+            Some(h) => {
+                // Keep header tightly bounded to max_tokens chars*3 when budget is smaller than header.
+                let char_cap = max_tokens.saturating_mul(3).max(1);
+                h.chars().take(char_cap).collect()
+            }
+            None => String::new(),
+        };
+    }
+    let body_budget = max_tokens - header_tokens;
 
-    // Token counts per body line.
+    // Conservative model-token counts per body line.
     let line_tok_counts: Vec<usize> = body_lines
         .iter()
-        .map(|l| l.split_whitespace().count().max(1))
+        .map(|l| estimate_model_tokens(l).max(1))
         .collect();
     let total_body_toks: usize = line_tok_counts.iter().sum();
     if total_body_toks <= body_budget {
@@ -2540,12 +2725,16 @@ pub fn format_match_centered_excerpt(
     }
     let mut remaining = body_budget;
     for line in &body_lines[start_line..=end_line] {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        if words.len() <= remaining {
+        let line_toks = estimate_model_tokens(line).max(1);
+        if line_toks <= remaining {
             out_lines.push((*line).to_string());
-            remaining = remaining.saturating_sub(words.len().max(1));
+            remaining = remaining.saturating_sub(line_toks);
         } else {
             // Center oversized line around the first matched needle so target identifiers survive.
+            let words: Vec<&str> = line.split_whitespace().collect();
+            if words.is_empty() {
+                break;
+            }
             let take = remaining.max(1).min(words.len());
             let match_idx = words.iter().position(|w| {
                 let (_, toks) = crate::reranker::extract_boundary_tokens(w);
@@ -2560,10 +2749,28 @@ pub fn format_match_centered_excerpt(
             let end_w = (start_w + take).min(words.len());
             let prefix = if start_w > 0 { "... " } else { "" };
             let suffix = if end_w < words.len() { " ..." } else { "" };
-            out_lines.push(format!(
-                "{prefix}{}{suffix}",
-                words[start_w..end_w].join(" ")
-            ));
+            let mut snippet = format!("{prefix}{}{suffix}", words[start_w..end_w].join(" "));
+            // If even the word slice exceeds remaining model tokens, trim cleanly on char boundary.
+            if estimate_model_tokens(&snippet) > remaining.max(1)
+                && snippet.len() > remaining.saturating_mul(4)
+            {
+                let char_cap = remaining.saturating_mul(3).max(1);
+                if let Some(m) = needles.iter().find_map(|n| {
+                    let lower = line.to_ascii_lowercase();
+                    lower.find(n).map(|pos| (pos, n.len()))
+                }) {
+                    let chars: Vec<char> = line.chars().collect();
+                    let center = line[..m.0].chars().count();
+                    let start_c = center
+                        .saturating_sub(char_cap / 2)
+                        .min(chars.len().saturating_sub(char_cap));
+                    let end_c = (start_c + char_cap).min(chars.len());
+                    snippet = chars[start_c..end_c].iter().collect();
+                } else {
+                    snippet = snippet.chars().take(char_cap).collect();
+                }
+            }
+            out_lines.push(snippet);
             break;
         }
     }

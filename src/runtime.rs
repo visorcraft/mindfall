@@ -148,6 +148,20 @@ pub trait LlamaBackend: Send {
     }
     /// Optional per-turn override for `max_tokens` per generation step (used by `--serve`).
     fn set_max_tokens_per_step(&mut self, _max_tokens: Option<usize>) {}
+    /// Optional effective model context window (tokens) used for aggregate `<mem_result>` budgeting.
+    fn effective_context_window(&self) -> Option<usize> {
+        None
+    }
+    /// Optional latest known context usage (prompt + completion tokens) in the active turn.
+    fn latest_context_tokens(&self) -> Option<usize> {
+        None
+    }
+    /// Optional remaining generation budget (tokens) reserved when budgeting `<mem_result>` evidence.
+    fn remaining_generation_budget(&self) -> Option<usize> {
+        None
+    }
+    /// Trigger lazy backend capability discovery before context budgeting, if supported.
+    fn ensure_capabilities_discovered(&mut self) {}
 }
 
 fn current_wall_clock_ns() -> i64 {
@@ -305,6 +319,9 @@ pub struct TriPiConfig {
     pub max_tokens_per_step: usize,
     /// Optional repetition penalty forwarded to `tripi-server` when explicitly configured.
     pub repeat_penalty: Option<f32>,
+    /// Optional override for the effective context window (tokens) used when budgeting
+    /// `<mem_result>` evidence. When `None`, auto-discovered from `/health`.
+    pub effective_context_window: Option<usize>,
     /// Extra raw CLI arguments forwarded to `tripi-cli`.
     pub extra_cli_args: Vec<String>,
 }
@@ -335,6 +352,7 @@ impl TriPiConfig {
             profile: Some("nemotron-bolt-e4b-accel-spec".into()),
             max_tokens_per_step: 512,
             repeat_penalty: None,
+            effective_context_window: None,
             extra_cli_args: Vec::new(),
         }
     }
@@ -374,6 +392,10 @@ impl TriPiConfig {
             args.push("--npu-cache".into());
             args.push(npu_cache.to_string_lossy().into_owned());
         }
+        if let Some(rp) = self.repeat_penalty.filter(|v| *v > 1.0001) {
+            args.push("--repeat-penalty".into());
+            args.push(rp.to_string());
+        }
         args.extend(self.extra_cli_args.iter().cloned());
         Ok(args)
     }
@@ -393,6 +415,8 @@ pub enum TriPiContinuationMode {
     Cli,
     /// Server `/v1/chat/completions` mode before `/health` architecture discovery completes.
     PendingDiscovery,
+    /// Server `/v1/chat/completions` continuation using the official `"assistant_prefill"` field.
+    ChatAssistantPrefill,
     /// Arch-exact inline assistant turn via `/v1/completions` (matches Approach 1 SFT).
     InlineCompletions,
     /// Fallback `/v1/chat/completions` injecting `<mem_result>` as a `role: "user"` message.
@@ -413,11 +437,18 @@ pub struct TriPiBackend {
     in_mid_turn_continuation: bool,
     resolved_model_name: Option<String>,
     discovered_arch: Option<String>,
+    discovered_effective_context_window: Option<usize>,
+    discovered_has_fused_topk: Option<bool>,
+    discovered_supports_assistant_prefill: Option<bool>,
+    capabilities_discovered: bool,
     discovery_attempted_this_turn: bool,
     warned_chat_fallback: bool,
+    warned_repeat_penalty: bool,
     session_conversation_id: String,
     accum_prompt_tokens: usize,
     accum_completion_tokens: usize,
+    latest_prompt_tokens: Option<usize>,
+    latest_completion_tokens: Option<usize>,
     usage_steps: usize,
     usage_complete: bool,
     buffer: Vec<char>,
@@ -445,11 +476,18 @@ impl TriPiBackend {
             in_mid_turn_continuation: false,
             resolved_model_name: None,
             discovered_arch: None,
+            discovered_effective_context_window: None,
+            discovered_has_fused_topk: None,
+            discovered_supports_assistant_prefill: None,
+            capabilities_discovered: false,
             discovery_attempted_this_turn: false,
             warned_chat_fallback: false,
+            warned_repeat_penalty: false,
             session_conversation_id,
             accum_prompt_tokens: 0,
             accum_completion_tokens: 0,
+            latest_prompt_tokens: None,
+            latest_completion_tokens: None,
             usage_steps: 0,
             usage_complete: true,
             buffer: Vec::new(),
@@ -473,6 +511,47 @@ impl TriPiBackend {
         self.discovered_arch.as_deref()
     }
 
+    pub fn discovered_effective_context_window(&self) -> Option<usize> {
+        self.discovered_effective_context_window
+    }
+
+    pub fn discovered_has_fused_topk(&self) -> Option<bool> {
+        self.discovered_has_fused_topk
+    }
+
+    pub fn discovered_supports_assistant_prefill(&self) -> Option<bool> {
+        self.discovered_supports_assistant_prefill
+    }
+
+    fn discover_capabilities_once(&mut self) {
+        let TriPiMode::Server { host, port, .. } = self.config.mode.clone() else {
+            return;
+        };
+        if self.capabilities_discovered || self.discovery_attempted_this_turn {
+            return;
+        }
+        self.discovery_attempted_this_turn = true;
+        let disc = discover_server_info(&host, port);
+        if disc.has_any() {
+            self.capabilities_discovered = true;
+        }
+        if self.resolved_model_name.is_none() {
+            self.resolved_model_name = disc.model_id;
+        }
+        if self.discovered_arch.is_none() {
+            self.discovered_arch = disc.arch;
+        }
+        if self.discovered_effective_context_window.is_none() {
+            self.discovered_effective_context_window = disc.effective_context_window;
+        }
+        if self.discovered_has_fused_topk.is_none() {
+            self.discovered_has_fused_topk = disc.has_fused_topk;
+        }
+        if self.discovered_supports_assistant_prefill.is_none() {
+            self.discovered_supports_assistant_prefill = disc.supports_assistant_prefill;
+        }
+    }
+
     pub fn continuation_mode(&self) -> TriPiContinuationMode {
         if matches!(self.config.mode, TriPiMode::Cli { .. }) {
             return TriPiContinuationMode::Cli;
@@ -480,7 +559,12 @@ impl TriPiBackend {
         match self.config.server_endpoint {
             TriPiServerEndpoint::Completions => TriPiContinuationMode::RawCompletions,
             TriPiServerEndpoint::ChatCompletions => {
-                if !self.discovery_attempted_this_turn && self.discovered_arch.is_none() {
+                if self.discovered_supports_assistant_prefill == Some(true) {
+                    TriPiContinuationMode::ChatAssistantPrefill
+                } else if !self.discovery_attempted_this_turn
+                    && !self.capabilities_discovered
+                    && self.discovered_arch.is_none()
+                {
                     TriPiContinuationMode::PendingDiscovery
                 } else if self
                     .discovered_arch
@@ -530,18 +614,16 @@ impl TriPiBackend {
                 port,
                 model_name,
             } => {
-                let need_model = model_name.is_empty() && self.resolved_model_name.is_none();
-                let need_arch = self.config.server_endpoint == TriPiServerEndpoint::ChatCompletions
-                    && self.discovered_arch.is_none();
-                if !self.discovery_attempted_this_turn && (need_model || need_arch) {
-                    self.discovery_attempted_this_turn = true;
-                    let (disc_model, disc_arch) = discover_server_info(&host, port);
-                    if self.resolved_model_name.is_none() {
-                        self.resolved_model_name = disc_model;
-                    }
-                    if self.discovered_arch.is_none() {
-                        self.discovered_arch = disc_arch;
-                    }
+                self.discover_capabilities_once();
+                if self.config.repeat_penalty.is_some_and(|rp| rp > 1.0001)
+                    && self.discovered_has_fused_topk == Some(false)
+                    && !self.warned_repeat_penalty
+                {
+                    self.warned_repeat_penalty = true;
+                    eprintln!(
+                        "[mindfall_runtime] WARNING: repeat_penalty={:?} requested against tripi-server with has_fused_topk=false; decode may fall back to slow full-vocab CPU logits",
+                        self.config.repeat_penalty
+                    );
                 }
                 let effective_model = if !model_name.is_empty() {
                     Some(model_name)
@@ -549,8 +631,12 @@ impl TriPiBackend {
                     self.resolved_model_name.clone()
                 };
 
-                let use_inline_continuation = self.config.server_endpoint
+                let use_assistant_prefill = self.config.server_endpoint
                     == TriPiServerEndpoint::ChatCompletions
+                    && self.in_mid_turn_continuation
+                    && self.discovered_supports_assistant_prefill == Some(true);
+                let use_inline_continuation = !use_assistant_prefill
+                    && self.config.server_endpoint == TriPiServerEndpoint::ChatCompletions
                     && self.in_mid_turn_continuation
                     && self
                         .discovered_arch
@@ -558,17 +644,47 @@ impl TriPiBackend {
                         .is_some_and(is_supported_inline_arch);
                 if self.config.server_endpoint == TriPiServerEndpoint::ChatCompletions
                     && self.in_mid_turn_continuation
+                    && !use_assistant_prefill
                     && !use_inline_continuation
                     && !self.warned_chat_fallback
                 {
                     self.warned_chat_fallback = true;
                     eprintln!(
-                        "[mindfall_runtime] WARNING: /health did not advertise a supported inline arch (discovered_arch={:?}); falling back to role=\"user\" <mem_result> injection",
+                        "[mindfall_runtime] WARNING: /health did not advertise assistant_prefill or a supported inline arch (discovered_arch={:?}); falling back to role=\"user\" <mem_result> injection",
                         self.discovered_arch
                     );
                 }
 
-                let (path, payload_obj) = if use_inline_continuation {
+                let (path, payload_obj) = if use_assistant_prefill {
+                    let msgs: Vec<serde_json::Value> = self
+                        .base_chat_messages
+                        .iter()
+                        .map(|(role, content)| {
+                            serde_json::json!({
+                                "role": role,
+                                "content": content
+                            })
+                        })
+                        .collect();
+                    let mut obj = serde_json::json!({
+                        "messages": msgs,
+                        "assistant_prefill": self.inline_assistant_turn,
+                        "max_tokens": effective_max_tokens,
+                        "temperature": 0.0,
+                        "stream": false,
+                        "enable_thinking": false,
+                        "pin_prefix": self.config.pin_prefix,
+                        "conversation_id": self.session_conversation_id,
+                        "stop": ["</mem_query>"]
+                    });
+                    if let Some(rp) = self.config.repeat_penalty {
+                        obj["repeat_penalty"] = serde_json::json!(rp);
+                    }
+                    if let Some(m) = effective_model.as_deref().filter(|s| !s.is_empty()) {
+                        obj["model"] = serde_json::Value::String(m.to_string());
+                    }
+                    ("/v1/chat/completions", obj)
+                } else if use_inline_continuation {
                     let arch = self.discovered_arch.as_deref().unwrap_or("gemma4");
                     let inline_prompt = render_arch_inline_prompt(
                         arch,
@@ -687,6 +803,8 @@ impl TriPiBackend {
                 if let Some((p, c)) = step_usage {
                     self.accum_prompt_tokens += p;
                     self.accum_completion_tokens += c;
+                    self.latest_prompt_tokens = Some(p);
+                    self.latest_completion_tokens = Some(c);
                     self.usage_steps += 1;
                 } else {
                     self.usage_complete = false;
@@ -911,24 +1029,63 @@ fn http_get_json(host: &str, port: u16, path: &str) -> Option<serde_json::Value>
     serde_json::from_slice(body).ok()
 }
 
-fn discover_server_info(host: &str, port: u16) -> (Option<String>, Option<String>) {
-    let mut model_id: Option<String> = None;
-    let mut arch: Option<String> = None;
+#[derive(Debug, Default, Clone)]
+struct ServerDiscovery {
+    model_id: Option<String>,
+    arch: Option<String>,
+    effective_context_window: Option<usize>,
+    has_fused_topk: Option<bool>,
+    supports_assistant_prefill: Option<bool>,
+}
+
+impl ServerDiscovery {
+    fn has_any(&self) -> bool {
+        self.model_id.is_some()
+            || self.arch.is_some()
+            || self.effective_context_window.is_some()
+            || self.has_fused_topk.is_some()
+            || self.supports_assistant_prefill.is_some()
+    }
+}
+
+fn discover_server_info(host: &str, port: u16) -> ServerDiscovery {
+    let mut disc = ServerDiscovery::default();
     if let Some(health) = http_get_json(host, port, "/health") {
-        model_id = health
+        disc.model_id = health
             .get("model")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        arch = health
+        disc.arch = health
             .get("arch")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        disc.effective_context_window = health
+            .get("effective_context_window")
+            .and_then(|v| v.as_u64())
+            .filter(|&v| v > 0)
+            .or_else(|| {
+                health
+                    .get("global_kv_window")
+                    .and_then(|v| v.as_u64())
+                    .filter(|&v| v > 0)
+            })
+            .or_else(|| {
+                health
+                    .get("tmax")
+                    .and_then(|v| v.as_u64())
+                    .filter(|&v| v > 0)
+            })
+            .map(|v| v as usize);
+        disc.has_fused_topk = health.get("has_fused_topk").and_then(|v| v.as_bool());
+        disc.supports_assistant_prefill = health
+            .get("supports_assistant_prefill")
+            .and_then(|v| v.as_bool());
     }
-    if model_id.is_none() {
+    if disc.model_id.is_none() {
         if let Some(models) = http_get_json(host, port, "/v1/models") {
-            model_id = models
+            disc.model_id = models
                 .get("data")
                 .and_then(|d| d.as_array())
                 .and_then(|a| a.first())
@@ -938,7 +1095,7 @@ fn discover_server_info(host: &str, port: u16) -> (Option<String>, Option<String
                 .map(ToString::to_string);
         }
     }
-    (model_id, arch)
+    disc
 }
 
 fn extract_http_body(raw: &[u8]) -> Result<&[u8]> {
@@ -1057,6 +1214,8 @@ impl LlamaBackend for TriPiBackend {
         self.discovery_attempted_this_turn = false;
         self.accum_prompt_tokens = 0;
         self.accum_completion_tokens = 0;
+        self.latest_prompt_tokens = None;
+        self.latest_completion_tokens = None;
         self.usage_steps = 0;
         self.usage_complete = true;
         self.session_conversation_id = self
@@ -1073,7 +1232,27 @@ impl LlamaBackend for TriPiBackend {
     }
 
     fn set_chat_history(&mut self, messages: &[(String, String)], conversation_id: Option<&str>) {
+        // Clear all per-turn state for warm multi-turn reuse while preserving
+        // discovered server capabilities and session conversation identity.
+        self.context.clear();
+        self.base_chat_messages.clear();
+        self.chat_messages.clear();
         self.preset_history = Some(messages.to_vec());
+        self.pending_assistant.clear();
+        self.inline_assistant_turn.clear();
+        self.in_mid_turn_continuation = false;
+        self.discovery_attempted_this_turn = false;
+        self.accum_prompt_tokens = 0;
+        self.accum_completion_tokens = 0;
+        self.latest_prompt_tokens = None;
+        self.latest_completion_tokens = None;
+        self.usage_steps = 0;
+        self.usage_complete = true;
+        self.buffer.clear();
+        self.cursor = 0;
+        self.needs_generation = false;
+        self.kv_pos = 0;
+        self.step_count = 0;
         if let Some(cid) = conversation_id.filter(|s| !s.is_empty()) {
             self.session_conversation_id = cid.to_string();
         }
@@ -1089,6 +1268,35 @@ impl LlamaBackend for TriPiBackend {
 
     fn set_max_tokens_per_step(&mut self, max_tokens: Option<usize>) {
         self.turn_max_tokens_override = max_tokens;
+    }
+
+    fn effective_context_window(&self) -> Option<usize> {
+        self.config
+            .effective_context_window
+            .or(self.discovered_effective_context_window)
+    }
+
+    fn latest_context_tokens(&self) -> Option<usize> {
+        self.latest_prompt_tokens
+            .map(|p| p + self.latest_completion_tokens.unwrap_or(0))
+            .or_else(|| {
+                if self.context.is_empty() {
+                    None
+                } else {
+                    Some(crate::protocol::estimate_model_tokens(&self.context))
+                }
+            })
+    }
+
+    fn remaining_generation_budget(&self) -> Option<usize> {
+        Some(match self.turn_max_tokens_override {
+            Some(b) => b.saturating_sub(self.accum_completion_tokens),
+            None => self.config.max_tokens_per_step,
+        })
+    }
+
+    fn ensure_capabilities_discovered(&mut self) {
+        self.discover_capabilities_once();
     }
 }
 
@@ -1508,7 +1716,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     };
 
                     let (outcome, injected_xml) = match exec_res {
-                        Ok(out) => {
+                        Ok(mut out) => {
                             if matches!(out, ProtocolOutcome::Retire { .. }) {
                                 retires_this_turn += 1;
                             }
@@ -1521,7 +1729,31 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                 // Explicit read-your-committed-write after an in-turn mutation.
                                 turn_snapshot = self.store.begin_turn_snapshot();
                             }
-                            if let ProtocolOutcome::Query { ref hits, .. } = out {
+                            if let (
+                                ProtocolOutcome::Query { ref mut hits, .. },
+                                MemoryControlOp::Query(ref q),
+                            ) = (&mut out, &span.op)
+                            {
+                                self.backend.ensure_capabilities_discovered();
+                                if let Some(ctx_win) = self.backend.effective_context_window() {
+                                    let used =
+                                        self.backend.latest_context_tokens().unwrap_or_else(|| {
+                                            crate::protocol::estimate_model_tokens(prompt)
+                                        });
+                                    let reserve_gen = self
+                                        .backend
+                                        .remaining_generation_budget()
+                                        .unwrap_or(self.config.max_tokens.min(512))
+                                        .min(ctx_win / 2);
+                                    let safety_margin = (ctx_win / 16).clamp(64, 256);
+                                    let avail = ctx_win
+                                        .saturating_sub(used)
+                                        .saturating_sub(reserve_gen)
+                                        .saturating_sub(safety_margin);
+                                    crate::protocol::budget_query_hits(
+                                        hits, &q.query, &q.symbols, avail,
+                                    );
+                                }
                                 evidence_map.register_hits(hits);
                             }
                             let xml = if self.config.enable_ordinal_aliases {

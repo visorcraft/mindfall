@@ -163,21 +163,30 @@ fn tripi_backend_cli_args_and_server_mid_stream_memory_loop() {
             " Looking up <mem_query mode=\"hybrid\">DFlash</mem_query> UNUSED_TAIL_2",
             " Confirmed from [mem:1]: TriPi DFlash k=3 works.",
         ];
-        for reply in replies {
+        let mut idx = 0usize;
+        while idx < replies.len() {
             let (mut stream, _) = listener.accept().unwrap();
             let mut buf = vec![0u8; 8192];
             let n = stream.read(&mut buf).unwrap();
             let req = String::from_utf8_lossy(&buf[..n]);
-            if let Some(idx) = req.find("\r\n\r\n") {
-                let body: serde_json::Value = serde_json::from_str(&req[idx + 4..]).unwrap();
-                if let Some(p) = body.get("prompt").and_then(|v| v.as_str()) {
-                    prompts_srv.lock().unwrap().push(p.to_string());
+            let resp_body = if req.starts_with("GET /health ") {
+                r#"{"status":"ok"}"#.to_string()
+            } else if req.starts_with("GET /v1/models ") {
+                r#"{"data":[{"id":"nemotron-bolt-e4b"}]}"#.to_string()
+            } else {
+                let reply = replies[idx];
+                idx += 1;
+                if let Some(pos) = req.find("\r\n\r\n") {
+                    let body: serde_json::Value = serde_json::from_str(&req[pos + 4..]).unwrap();
+                    if let Some(p) = body.get("prompt").and_then(|v| v.as_str()) {
+                        prompts_srv.lock().unwrap().push(p.to_string());
+                    }
                 }
-            }
-            let resp_body = serde_json::json!({
-                "choices": [{ "text": reply }]
-            })
-            .to_string();
+                serde_json::json!({
+                    "choices": [{ "text": reply }]
+                })
+                .to_string()
+            };
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 resp_body.len(),
@@ -208,6 +217,7 @@ fn tripi_backend_cli_args_and_server_mid_stream_memory_loop() {
         profile: Some("nemotron-bolt-e4b-accel-spec".into()),
         max_tokens_per_step: 128,
         repeat_penalty: None,
+        effective_context_window: None,
         extra_cli_args: Vec::new(),
     });
 
@@ -349,6 +359,7 @@ fn tripi_backend_chat_completions_auto_discovers_model_and_injects_mem_results()
         profile: Some("nemotron-bolt-e4b-accel-spec".into()),
         max_tokens_per_step: 128,
         repeat_penalty: None,
+        effective_context_window: None,
         extra_cli_args: Vec::new(),
     });
 
@@ -437,6 +448,7 @@ fn tripi_backend_surfaces_http_error_body_detail() {
         profile: None,
         max_tokens_per_step: 64,
         repeat_penalty: None,
+        effective_context_window: None,
         extra_cli_args: Vec::new(),
     });
     let mut rt = MindfallRuntime::new(store, backend, None, RuntimeConfig::default());
@@ -621,6 +633,7 @@ fn tripi_backend_uses_gemma4_inline_continuation_and_reports_real_usage() {
         profile: None,
         max_tokens_per_step: 128,
         repeat_penalty: None,
+        effective_context_window: None,
         extra_cli_args: Vec::new(),
     });
     backend.set_chat_history(
@@ -743,6 +756,7 @@ fn tripi_length_truncated_control_tag_does_not_execute_write_and_sanitizes_answe
         profile: None,
         max_tokens_per_step: 64,
         repeat_penalty: None,
+        effective_context_window: None,
         extra_cli_args: Vec::new(),
     });
     let mut rt = MindfallRuntime::new(store, backend, Some(embedder), RuntimeConfig::default());
@@ -853,6 +867,7 @@ fn test_tripi_truncated_write_and_supersede_never_auto_close_at_eos() {
             profile: None,
             max_tokens_per_step: 64,
             repeat_penalty: None,
+            effective_context_window: None,
             extra_cli_args: Vec::new(),
         })
     };
@@ -1062,6 +1077,7 @@ fn test_tripi_continuation_mode_inline_vs_fallback() {
         profile: None,
         max_tokens_per_step: 64,
         repeat_penalty: None,
+        effective_context_window: None,
         extra_cli_args: Vec::new(),
     });
     assert_eq!(
@@ -1129,6 +1145,7 @@ fn test_tripi_continuation_mode_inline_vs_fallback() {
             profile: None,
             max_tokens_per_step: 64,
             repeat_penalty: None,
+            effective_context_window: None,
             extra_cli_args: Vec::new(),
         });
         let mut rt = MindfallRuntime::new(store, backend, Some(embedder), RuntimeConfig::default());
@@ -1774,13 +1791,22 @@ fn tripi_backend_repeat_penalty_and_per_turn_max_tokens_budget() {
                 "usage": {"prompt_tokens": 25, "completion_tokens": 8}
             }),
         ];
-        for reply in replies {
+        let mut ridx = 0usize;
+        while ridx < replies.len() {
             let (mut stream, _) = listener.accept().unwrap();
             let req = read_full_http_request(&mut stream);
-            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
-            let parsed: serde_json::Value = serde_json::from_str(body_str).unwrap();
-            cap_clone.lock().unwrap().push(parsed);
-            let resp_body = reply.to_string();
+            let resp_body = if req.starts_with("GET /health ") {
+                r#"{"status":"ok"}"#.to_string()
+            } else if req.starts_with("GET /v1/models ") {
+                r#"{"data":[{"id":"bolt"}]}"#.to_string()
+            } else {
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let parsed: serde_json::Value = serde_json::from_str(body_str).unwrap();
+                cap_clone.lock().unwrap().push(parsed);
+                let out = replies[ridx].to_string();
+                ridx += 1;
+                out
+            };
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 resp_body.len(),
@@ -1811,6 +1837,7 @@ fn tripi_backend_repeat_penalty_and_per_turn_max_tokens_budget() {
         profile: None,
         max_tokens_per_step: 512,
         repeat_penalty: Some(1.08),
+        effective_context_window: None,
         extra_cli_args: Vec::new(),
     });
     // Per-turn override must survive reset_kv() and decrement across multi-hop steps.
@@ -1832,4 +1859,350 @@ fn tripi_backend_repeat_penalty_and_per_turn_max_tokens_budget() {
     );
     // Budget exhausted (12 + 8 == 20): a 3rd step must return empty without hitting network.
     assert_eq!(rt.backend_mut().sample_next_token().unwrap(), None);
+}
+
+#[test]
+fn tripi_warm_turn2_set_chat_history_resets_budget_and_continuation() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_reqs: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen_reqs);
+
+    let srv = thread::spawn(move || {
+        let mut post_idx = 0usize;
+        while post_idx < 3 {
+            let (mut s, _) = listener.accept().unwrap();
+            let req = read_full_http_request(&mut s);
+            let req_line = req.lines().next().unwrap_or("").to_string();
+            let body = if req.starts_with("GET /health ") {
+                serde_json::json!({
+                    "status": "ok",
+                    "model": "mindfall-v41",
+                    "arch": "gemma4",
+                    "effective_context_window": 8192,
+                    "has_fused_topk": true,
+                    "supports_assistant_prefill": true
+                })
+                .to_string()
+            } else {
+                let bstr = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let parsed: serde_json::Value = serde_json::from_str(bstr).unwrap();
+                seen_srv.lock().unwrap().push((req_line, parsed));
+                let reply = match post_idx {
+                    0 => serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": "<mem_query mode=\"exact\">alpha</mem_query>"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 20}
+                    }),
+                    1 => serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": "Turn 1 answer."}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 140, "completion_tokens": 108}
+                    }),
+                    _ => serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": "Turn 2 fresh answer."}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 210, "completion_tokens": 37}
+                    }),
+                };
+                post_idx += 1;
+                reply.to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    let mut backend = TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: "127.0.0.1".into(),
+            port,
+            model_name: "explicit-model".into(),
+        },
+        server_endpoint: TriPiServerEndpoint::ChatCompletions,
+        system_prompt: None,
+        pin_prefix: true,
+        conversation_id: Some("conv-warm-c4c".into()),
+        drafter_path: None,
+        drafter_k: Some(3),
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: None,
+        max_tokens_per_step: 128,
+        repeat_penalty: None,
+        effective_context_window: None,
+        extra_cli_args: Vec::new(),
+    });
+    backend.set_max_tokens_per_step(Some(128));
+    let mut rt = MindfallRuntime::new(store, backend, Some(embedder), RuntimeConfig::default());
+
+    // Turn 1 consumes all 128 completion tokens (20 + 108) across a mid-turn assistant_prefill hop.
+    rt.backend_mut().set_chat_history(
+        &[("user".into(), "turn 1 question".into())],
+        Some("conv-warm-c4c"),
+    );
+    let out1 = rt.run_turn("turn 1 question").unwrap();
+    assert!(out1.final_answer.contains("Turn 1 answer."));
+    assert_eq!(rt.backend().last_usage(), Some((240, 128)));
+
+    // Turn 2 WITHOUT reset_kv(): set_chat_history must reset budget, continuation, and usage!
+    rt.backend_mut().set_chat_history(
+        &[
+            ("user".into(), "turn 1 question".into()),
+            ("assistant".into(), "Turn 1 answer.".into()),
+            ("user".into(), "turn 2 question".into()),
+        ],
+        Some("conv-warm-c4c"),
+    );
+    let out2 = rt.run_turn("turn 2 question").unwrap();
+    srv.join().unwrap();
+
+    assert!(out2.final_answer.contains("Turn 2 fresh answer."));
+    assert_eq!(rt.backend().last_usage(), Some((210, 37)));
+    assert_eq!(
+        rt.backend().discovered_effective_context_window(),
+        Some(8192)
+    );
+    assert_eq!(rt.backend().discovered_has_fused_topk(), Some(true));
+    assert_eq!(
+        rt.backend().discovered_supports_assistant_prefill(),
+        Some(true)
+    );
+
+    let reqs = seen_reqs.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    // Step 2 of Turn 1 used official assistant_prefill on /v1/chat/completions
+    assert!(reqs[1].0.starts_with("POST /v1/chat/completions "));
+    assert!(reqs[1].1["assistant_prefill"]
+        .as_str()
+        .unwrap_or("")
+        .contains("<mem_result"));
+    // Turn 2 got full max_tokens=128, no stale assistant_prefill, preserved conversation_id.
+    assert!(reqs[2].0.starts_with("POST /v1/chat/completions "));
+    assert_eq!(reqs[2].1["max_tokens"].as_u64(), Some(128));
+    assert!(reqs[2].1.get("assistant_prefill").is_none());
+    assert_eq!(reqs[2].1["conversation_id"].as_str(), Some("conv-warm-c4c"));
+    assert_eq!(reqs[2].1["messages"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn tripi_cli_forwards_repeat_penalty_and_discovers_capabilities_on_explicit_model() {
+    let mut cfg = TriPiConfig::nemotron_bolt_e4b_accel_spec("tripi-cli", "m.gguf", "d.gguf", None);
+    cfg.repeat_penalty = Some(1.08);
+    let args = cfg.build_cli_args("hello").unwrap();
+    assert!(args.windows(2).any(|w| w == ["--repeat-penalty", "1.08"]));
+
+    // Explicitly named model on /v1/completions still runs /health capability discovery.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = thread::spawn(move || {
+        let mut saw_health = false;
+        loop {
+            let (mut s, _) = listener.accept().unwrap();
+            let req = read_full_http_request(&mut s);
+            let (body, done) = if req.starts_with("GET /health ") {
+                saw_health = true;
+                (
+                    r#"{"status":"ok","arch":"gemma4","global_kv_window":4096,"has_fused_topk":false}"#
+                        .to_string(),
+                    false,
+                )
+            } else if req.starts_with("GET /v1/models ") {
+                (r#"{"data":[{"id":"explicit"}]}"#.to_string(), false)
+            } else {
+                (
+                    r#"{"choices":[{"text":"ok","finish_reason":"stop"}]}"#.to_string(),
+                    true,
+                )
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+            if done {
+                break;
+            }
+        }
+        saw_health
+    });
+
+    let mut backend = TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: "127.0.0.1".into(),
+            port,
+            model_name: "explicit".into(),
+        },
+        server_endpoint: TriPiServerEndpoint::Completions,
+        system_prompt: None,
+        pin_prefix: false,
+        conversation_id: None,
+        drafter_path: None,
+        drafter_k: None,
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: None,
+        max_tokens_per_step: 64,
+        repeat_penalty: Some(1.08),
+        effective_context_window: None,
+        extra_cli_args: Vec::new(),
+    });
+    backend
+        .ingest_tokens(&backend.tokenize("hi", true).unwrap())
+        .unwrap();
+    let _ = backend.sample_next_token().unwrap();
+    let saw_health = srv.join().unwrap();
+    assert!(saw_health);
+    assert_eq!(backend.discovered_effective_context_window(), Some(4096));
+    assert_eq!(backend.discovered_has_fused_topk(), Some(false));
+    assert_eq!(backend.discovered_supports_assistant_prefill(), None);
+}
+
+#[test]
+fn mindfall_runtime_budgets_aggregate_code_evidence_before_register_and_ingest() {
+    use mindfall::protocol::{budget_query_hits, estimate_model_tokens, CitedHit, NeighborSpan};
+    use mindfall::store::MemoryInput;
+
+    let rust_chunk = (0..60)
+        .map(|i| {
+            format!("pub fn handler_{i}(ctx: &mut Ctx, val: Option<u64>) -> Result<usize> {{ Ok(ctx.items[{i}].len()) }}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Code-aware estimator must substantially exceed naive whitespace count.
+    assert!(
+        estimate_model_tokens(&rust_chunk) > rust_chunk.split_whitespace().count() * 2,
+        "code estimator must not undercount Rust punctuation/identifiers"
+    );
+
+    // Direct budget_query_hits preserves hit #0 and sheds neighbors / tail hits.
+    let mut hits: Vec<CitedHit> = (0..5)
+        .map(|i| CitedHit {
+            id: (i + 1) as i64,
+            repo_id: 1,
+            memory_kind: "symbol".into(),
+            symbol_path: format!("src/mod_{i}.rs#chunk0"),
+            valid_from_ts: 1,
+            valid_to_ts: i64::MAX,
+            score: 1.0 - (i as f64) * 0.1,
+            content: format!("file: src/mod_{i}.rs\n{rust_chunk}"),
+            neighbors: vec![NeighborSpan {
+                id: (100 + i) as i64,
+                symbol_path: format!("src/mod_{i}.rs#chunk1"),
+                content: rust_chunk.clone(),
+            }],
+        })
+        .collect();
+    budget_query_hits(&mut hits, "handler_0", &["handler_0".into()], 350);
+    assert!(!hits.is_empty());
+    assert_eq!(hits[0].id, 1, "hit #0 must always be preserved");
+    assert!(
+        hits.len() < 5,
+        "tail hits should be shed under tight budget"
+    );
+
+    // End-to-end run_turn with a 2048-token backend window budgets 5 large Rust chunks
+    // before evidence_map registration and KV ingestion.
+    struct WindowedScriptedBackend {
+        inner: ScriptedLlamaBackend,
+        win: usize,
+    }
+    impl LlamaBackend for WindowedScriptedBackend {
+        fn tokenize(&self, text: &str, add_special: bool) -> mindfall::Result<Vec<i32>> {
+            self.inner.tokenize(text, add_special)
+        }
+        fn detokenize(&self, token: i32) -> mindfall::Result<String> {
+            self.inner.detokenize(token)
+        }
+        fn ingest_tokens(&mut self, tokens: &[i32]) -> mindfall::Result<()> {
+            self.inner.ingest_tokens(tokens)
+        }
+        fn sample_next_token(&mut self) -> mindfall::Result<Option<i32>> {
+            self.inner.sample_next_token()
+        }
+        fn kv_position(&self) -> usize {
+            self.inner.kv_position()
+        }
+        fn reset_kv(&mut self) -> mindfall::Result<()> {
+            self.inner.reset_kv()
+        }
+        fn effective_context_window(&self) -> Option<usize> {
+            Some(self.win)
+        }
+        fn remaining_generation_budget(&self) -> Option<usize> {
+            Some(256)
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    for i in 0..5 {
+        let body = format!("file: src/big_{i}.rs\n// SPECIAL_ALPHA_{i}\n{}", rust_chunk);
+        store
+            .insert_memory(&MemoryInput {
+                id: (i + 1) as i64,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "symbol".into(),
+                origin_lineage_id: (i + 1) as i64,
+                symbol_path: format!("src/big_{i}.rs#chunk0"),
+                content: body.clone(),
+                dense_vec: Some(embedder.embed_one(&body)),
+                sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms("special", 1.0),
+                valid_from_ts: 1,
+                valid_to_ts: i64::MAX,
+                ingested_at: 1,
+                superseded_by: None,
+            })
+            .unwrap();
+    }
+    let backend = WindowedScriptedBackend {
+        inner: ScriptedLlamaBackend::from_script(
+            "<mem_query mode=\"hybrid\" limit=\"5\">special</mem_query> Answer [mem:1] and [mem:5].",
+        ),
+        win: 2048,
+    };
+    let mut rt = MindfallRuntime::new(
+        store,
+        backend,
+        Some(embedder),
+        RuntimeConfig {
+            verify_post_generation: true,
+            ..Default::default()
+        },
+    );
+    let out = rt.run_turn("find special handlers").unwrap();
+    assert_eq!(out.events.len(), 1);
+    let xml = &out.events[0].injected_xml;
+    assert!(xml.starts_with("<mem_result ") && xml.ends_with("</mem_result>"));
+    assert!(
+        estimate_model_tokens(xml) < 2048,
+        "injected XML must fit inside 2048-token window (got {})",
+        estimate_model_tokens(xml)
+    );
+    // Evidence map must match the exact retained hits in outcome.
+    let retained_ids: std::collections::BTreeSet<i64> = match &out.events[0].outcome {
+        Some(mindfall::protocol::ProtocolOutcome::Query { hits, .. }) => {
+            hits.iter().map(|h| h.id).collect()
+        }
+        _ => panic!("expected query outcome"),
+    };
+    assert!(!retained_ids.is_empty());
+    assert!(
+        retained_ids.len() < 5,
+        "should shed some of the 5 large Rust chunks"
+    );
+    let ver = out.verification.unwrap();
+    for id in &ver.resolved_citations {
+        assert!(retained_ids.contains(id));
+    }
 }

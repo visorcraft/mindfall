@@ -19,7 +19,7 @@ impl Default for RepoRevisions {
             tripi: "996ed13".to_string(),
             mongreldb: "a214c4c".to_string(),
             mongreldb_kit: "d9701b7".to_string(),
-            mongreldb_core_crate: "0.70.3".to_string(),
+            mongreldb_core_crate: "0.70.4".to_string(),
         }
     }
 }
