@@ -1195,4 +1195,227 @@ fn p13_cli_exec_span_writes_turn_ledger_and_hmac_verifies() {
         .output()
         .expect("verify hmac wrong key");
     assert!(!h_bad.status.success());
+
+    // 4. --exec-span combined with --serve must fail closed.
+    let conflict = Command::new(bin)
+        .args([
+            "--db",
+            db_hmac.to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--dim",
+            "16",
+            "--exec-span",
+            r#"<mem_noop/>"#,
+            "--serve",
+            "127.0.0.1:0",
+        ])
+        .output()
+        .expect("run conflicting --exec-span + --serve");
+    assert!(!conflict.status.success());
+}
+
+#[test]
+fn p111_canary_auto_pin_barrier_concurrency() {
+    use mindfall::canary::{run_canary_suite_with_embedder, CanaryQuestion};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 16).unwrap());
+    let emb = Arc::new(HashEmbeddingProvider::new(16));
+    insert_mem(
+        &store,
+        &emb,
+        101,
+        1,
+        1,
+        "active",
+        "code",
+        101,
+        "src/core.rs::barrier_sym",
+        "pub fn barrier_sym() -> usize { 7 }",
+        100,
+        VALID_OPEN_END,
+    );
+
+    let barrier = Arc::new(Barrier::new(2));
+    let s_bg = Arc::clone(&store);
+    let e_bg = Arc::clone(&emb);
+    let b_bg = Arc::clone(&barrier);
+    let writer = thread::spawn(move || {
+        b_bg.wait();
+        let rep = MemoryInput {
+            id: 102,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "code".into(),
+            origin_lineage_id: 101,
+            symbol_path: "src/core.rs::replaced_sym".into(),
+            content: "pub fn replaced_sym() -> usize { 8 }".into(),
+            dense_vec: Some(e_bg.embed_one("pub fn replaced_sym() -> usize { 8 }")),
+            sparse_terms: encode_boosted_sparse_terms("pub fn replaced_sym() -> usize { 8 }", 2.5),
+            valid_from_ts: 200,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 200,
+            superseded_by: None,
+        };
+        let _ = s_bg.supersede_memory(101, &rep, 200);
+    });
+
+    // Pass read_snapshot: None to exercise automatic internal snapshot pinning.
+    barrier.wait();
+    let ctx = ProtocolContext {
+        tenant_id: 1,
+        default_repo_id: 1,
+        now_ns: 150,
+        touch_stats_on_query: false,
+        read_snapshot: None,
+        ..Default::default()
+    };
+    let qs: Vec<CanaryQuestion> = (0..6)
+        .map(|i| CanaryQuestion {
+            id: format!("auto_pin_{i}"),
+            query: if i % 2 == 0 {
+                "barrier_sym".into()
+            } else {
+                "replaced_sym".into()
+            },
+            mode: "exact".into(),
+            repo: None,
+            expected_substring: None,
+            expect_empty: false,
+            forbidden_ids: Vec::new(),
+            forbidden_tenant_id: Some(99),
+        })
+        .collect();
+    // Ensure consistent single-snapshot view: either all see pre-supersession or all see post.
+    let report = run_canary_suite_with_embedder(&store, Some(emb), ctx, &qs);
+    writer.join().unwrap();
+    assert!(!report.quarantined);
+    assert_eq!(report.unauthorized_incidents, 0);
+    let even_hits: Vec<usize> = report
+        .per_question
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i % 2 == 0)
+        .map(|(_, r)| r.hit_count)
+        .collect();
+    assert!(
+        even_hits.windows(2).all(|w| w[0] == w[1]),
+        "auto-pinned snapshot must be consistent across all queries: {even_hits:?}"
+    );
+}
+
+#[test]
+fn p13_live_ledger_rejection_and_mutation_matrix() {
+    use mindfall::ledger::{TurnLedger, TURN_LEDGER_FILENAME, TURN_LEDGER_HEAD_FILENAME};
+    use mindfall::protocol::ProtocolExecutor;
+    use std::sync::atomic::AtomicU32;
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempdir().unwrap();
+    let store = MindfallStore::create(dir.path(), 16).unwrap();
+    let emb = Arc::new(HashEmbeddingProvider::new(16));
+    let ledger = Arc::new(Mutex::new(TurnLedger::open(dir.path(), None).unwrap()));
+    let ord = Arc::new(AtomicU32::new(0));
+
+    let rejected_spans = [
+        r#"<mem_write kind="note">unclosed"#,
+        r#"<mem_supersede id="9999" kind="note" symbol="x">missing target</mem_supersede>"#,
+        r#"<mem_retire id="1">disabled</mem_retire>"#,
+        r#"<mem_query mode="exact">anything</mem_query>"#,
+        r#"<mem_noop/>"#,
+    ];
+
+    // 1. Fresh DB: rejected, malformed, query, noop, and read-only ops leave NO ledger files.
+    let ro_exec = ProtocolExecutor::new(
+        &store,
+        Some(emb.clone()),
+        ProtocolContext {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 100,
+            allow_mutations: false,
+            allow_retire: false,
+            ..Default::default()
+        },
+    )
+    .with_turn_ledger(Some(ledger.clone()), "matrix_ro", Arc::clone(&ord));
+    let _ = ro_exec.execute_span(r#"<mem_write kind="note" symbol="ro">denied</mem_write>"#);
+    for sp in rejected_spans {
+        let _ = ro_exec.execute_span(sp);
+    }
+    assert!(!dir.path().join(TURN_LEDGER_FILENAME).exists());
+    assert!(!dir.path().join(TURN_LEDGER_HEAD_FILENAME).exists());
+
+    // 2. Write 1 valid entry, snapshot exact bytes, re-run all rejected/read-only ops -> unchanged.
+    let rw_exec = ProtocolExecutor::new(
+        &store,
+        Some(emb.clone()),
+        ProtocolContext {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 200,
+            allow_mutations: true,
+            allow_retire: false,
+            ..Default::default()
+        },
+    )
+    .with_turn_ledger(Some(ledger.clone()), "matrix_rw", Arc::clone(&ord));
+    let wr_out = rw_exec
+        .execute_span(r#"<mem_write kind="note" symbol="m1">v1</mem_write>"#)
+        .unwrap();
+    let created_id = match wr_out {
+        mindfall::protocol::ProtocolOutcome::Write { id, .. } => id,
+        other => panic!("expected Write, got {other:?}"),
+    };
+    let snap_log = std::fs::read(dir.path().join(TURN_LEDGER_FILENAME)).unwrap();
+    let snap_head = std::fs::read(dir.path().join(TURN_LEDGER_HEAD_FILENAME)).unwrap();
+
+    for sp in rejected_spans {
+        let _ = rw_exec.execute_span(sp);
+    }
+    let _ = ro_exec.execute_span(r#"<mem_write kind="note" symbol="ro2">denied</mem_write>"#);
+    assert_eq!(
+        std::fs::read(dir.path().join(TURN_LEDGER_FILENAME)).unwrap(),
+        snap_log
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join(TURN_LEDGER_HEAD_FILENAME)).unwrap(),
+        snap_head
+    );
+
+    // 3. Supersede and enabled retire record entries 2 and 3, verifying cleanly across reopen.
+    let sup_out = rw_exec
+        .execute_span(&format!(
+            r#"<mem_supersede id="{created_id}" kind="note" symbol="m1">v2</mem_supersede>"#
+        ))
+        .unwrap();
+    let new_id = match sup_out {
+        mindfall::protocol::ProtocolOutcome::Supersede { new_id, .. } => new_id,
+        other => panic!("expected Supersede, got {other:?}"),
+    };
+    let ret_exec = ProtocolExecutor::new(
+        &store,
+        Some(emb),
+        ProtocolContext {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 300,
+            allow_mutations: true,
+            allow_retire: true,
+            ..Default::default()
+        },
+    )
+    .with_turn_ledger(Some(ledger), "matrix_ret", Arc::clone(&ord));
+    ret_exec
+        .execute_span(&format!(
+            r#"<mem_retire id="{new_id}">cleanup</mem_retire>"#
+        ))
+        .unwrap();
+
+    let (rep, head_ok) = TurnLedger::verify_existing_dir(dir.path(), None).unwrap();
+    assert!(head_ok);
+    assert_eq!(rep.entries_verified, 3);
 }

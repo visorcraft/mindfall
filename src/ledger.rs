@@ -15,6 +15,9 @@ pub const TURN_LEDGER_FILENAME: &str = "_mindfall_turn_ledger.jsonl";
 /// Signed/anchored chain-head summary filename (P1.3).
 pub const TURN_LEDGER_HEAD_FILENAME: &str = "_mindfall_turn_ledger.head.json";
 
+/// Advisory lock file coordinating concurrent writers and readers (P1.3).
+pub const TURN_LEDGER_LOCK_FILENAME: &str = "_mindfall_turn_ledger.lock";
+
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Stable idempotency identity for a single operation within a turn.
@@ -158,6 +161,7 @@ impl TurnLedger {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)
             .map_err(|e| MindfallError::Runtime(format!("create {}: {e}", dir.display())))?;
+        let _lock = Self::acquire_shared_lock_if_exists(&dir)?;
         let mut ledger = Self {
             dir,
             anchor_key,
@@ -190,8 +194,30 @@ impl TurnLedger {
         self.dir.join(TURN_LEDGER_HEAD_FILENAME)
     }
 
+    pub fn lock_path(&self) -> PathBuf {
+        self.dir.join(TURN_LEDGER_LOCK_FILENAME)
+    }
+
+    fn acquire_shared_lock_if_exists(dir: &Path) -> Result<Option<File>> {
+        let lp = dir.join(TURN_LEDGER_LOCK_FILENAME);
+        match File::open(&lp) {
+            Ok(f) => {
+                f.lock_shared().map_err(|e| {
+                    MindfallError::Runtime(format!("lock_shared {}: {e}", lp.display()))
+                })?;
+                Ok(Some(f))
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(MindfallError::Runtime(format!(
+                "open {}: {e}",
+                lp.display()
+            ))),
+        }
+    }
+
     /// Verify the full on-disk chain and optional HMAC head anchor fail-closed.
     pub fn verify_chain(&self) -> Result<ChainVerificationReport> {
+        let _lock = Self::acquire_shared_lock_if_exists(&self.dir)?;
         let (entries, head_hash, _last_seq) = self.read_and_verify_disk()?;
         Ok(ChainVerificationReport {
             entries_verified: entries.len(),
@@ -200,14 +226,16 @@ impl TurnLedger {
     }
 
     /// Verify an ALREADY-EXISTING ledger using opened file handles (eliminating the
-    /// previous existence-check/reopen race). Requires a valid head file for any
-    /// non-empty ledger and, whenever `anchor_key` is supplied, requires an
-    /// authenticated head even for empty or whitespace-only ledgers.
+    /// previous existence-check/reopen race). Coordinates with writers via a shared
+    /// lock if the lock file already exists (never creating any file). Requires a valid
+    /// head file for any non-empty ledger and, whenever `anchor_key` is supplied,
+    /// requires an authenticated head even for empty or whitespace-only ledgers.
     pub fn verify_existing_dir(
         dir: impl AsRef<Path>,
         anchor_key: Option<CapabilityKey>,
     ) -> Result<(ChainVerificationReport, bool)> {
         let dir = dir.as_ref().to_path_buf();
+        let _lock = Self::acquire_shared_lock_if_exists(&dir)?;
         let ledger_path = dir.join(TURN_LEDGER_FILENAME);
         let head_path = dir.join(TURN_LEDGER_HEAD_FILENAME);
         let ledger_file = File::open(&ledger_path).map_err(|e| {
@@ -258,7 +286,10 @@ impl TurnLedger {
             anchor_tag_hex: self.head_anchor_tag(last_seq, head_hash),
         };
         let body = serde_json::to_string_pretty(&head)?;
-        let tmp = self.dir.join(format!("{TURN_LEDGER_HEAD_FILENAME}.tmp"));
+        let tmp = self.dir.join(format!(
+            "{TURN_LEDGER_HEAD_FILENAME}.{}.{last_seq}.tmp",
+            std::process::id()
+        ));
         let dst = self.head_path();
         {
             let mut tf = File::create(&tmp)
@@ -418,8 +449,33 @@ impl TurnLedger {
     }
 
     /// Record a new operation atomically or replay an identical retry.
+    /// Serializes concurrent in-process and cross-process writers via an exclusive
+    /// advisory lock and re-syncs disk state before assigning the next sequence.
     /// Rejects conflicting payloads under the same `(principal, turn_id, op_ordinal)`.
     pub fn record_or_replay(&mut self, input: LedgerRecordInput) -> Result<LedgerDecision> {
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(self.lock_path())
+            .map_err(|e| MindfallError::Runtime(format!("open ledger lock: {e}")))?;
+        lock_file
+            .lock()
+            .map_err(|e| MindfallError::Runtime(format!("lock ledger: {e}")))?;
+
+        // Re-sync disk state under exclusive lock so independent TurnLedger instances
+        // never emit duplicate sequences or overwrite each other's head.
+        let (entries, disk_head_hash, disk_last_seq) = self.read_and_verify_disk()?;
+        let mut disk_index: HashMap<OpIdentity, LedgerEntry> =
+            HashMap::with_capacity(entries.len());
+        for e in entries {
+            disk_index.insert(e.identity.clone(), e);
+        }
+        self.head_hash = disk_head_hash;
+        self.last_seq = disk_last_seq;
+        self.index = disk_index;
+
         let payload_sha256 = sha256_hex(&input.canonical_payload);
         if let Some(existing) = self.index.get(&input.identity) {
             if existing.payload_sha256 == payload_sha256 {
@@ -540,5 +596,56 @@ mod tests {
         let empty_dir = tempdir().unwrap();
         fs::write(empty_dir.path().join(TURN_LEDGER_FILENAME), "   \n").unwrap();
         assert!(TurnLedger::verify_existing_dir(empty_dir.path(), Some(key)).is_err());
+    }
+
+    #[test]
+    fn concurrent_writers_and_verifier_stay_consistent() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let dir = tempdir().unwrap();
+        let path = Arc::new(dir.path().to_path_buf());
+        let key = Arc::new(CapabilityKey::from_bytes([0x77; 32]));
+
+        // Seed 1 entry so verifier always observes an existing ledger.
+        let mut seed = TurnLedger::open(&*path, Some((*key).clone())).unwrap();
+        seed.record_or_replay(sample_input("seed")).unwrap();
+
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let p = Arc::clone(&path);
+            let k = Arc::clone(&key);
+            handles.push(thread::spawn(move || {
+                let mut l = TurnLedger::open(&*p, Some((*k).clone())).unwrap();
+                for i in 0..4usize {
+                    let inp = sample_input(&format!("t{t}_op{i}"));
+                    match l.record_or_replay(inp).unwrap() {
+                        LedgerDecision::Recorded(_) => {}
+                        LedgerDecision::Replayed(e) => panic!("unexpected replay: {e:?}"),
+                    }
+                }
+            }));
+        }
+
+        let vp = Arc::clone(&path);
+        let vk = Arc::clone(&key);
+        let verifier = thread::spawn(move || {
+            for _ in 0..20 {
+                let (rep, head_ok) =
+                    TurnLedger::verify_existing_dir(&*vp, Some((*vk).clone())).unwrap();
+                assert!(head_ok);
+                assert!(rep.entries_verified >= 1);
+            }
+        });
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        verifier.join().unwrap();
+
+        let (final_rep, head_ok) =
+            TurnLedger::verify_existing_dir(&*path, Some((*key).clone())).unwrap();
+        assert!(head_ok);
+        assert_eq!(final_rep.entries_verified, 17);
     }
 }

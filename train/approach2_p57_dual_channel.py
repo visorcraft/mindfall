@@ -192,10 +192,29 @@ def build_paired_chat_token_ids(
     try:
         enc = tokenizer(rendered, add_special_tokens=False, return_offsets_mapping=True)
         full_ids = [int(x) for x in enc["input_ids"]]
-        offsets = enc["offset_mapping"]
+        offsets = list(enc["offset_mapping"])
+        # Reject unusable / all-zero offset mappings (e.g. non-char-aligned backends)
+        # and fall back to slow-tokenizer prefix verification.
+        usable_offsets = len(offsets) == len(full_ids) and any(
+            int(en) > int(st) for st, en in offsets
+        )
+        prev_end = -1
+        for st, en in offsets:
+            st_i, en_i = int(st), int(en)
+            if st_i == 0 and en_i == 0:
+                continue
+            if en_i < st_i or en_i < prev_end:
+                usable_offsets = False
+                break
+            prev_end = en_i
+        if not usable_offsets:
+            raise ValueError("unusable offset_mapping")
         split_idx = 0
-        for i, (_st, en) in enumerate(offsets):
-            if int(en) <= split_char:
+        for i, (st, en) in enumerate(offsets):
+            st_i, en_i = int(st), int(en)
+            if st_i == 0 and en_i == 0:
+                split_idx = i + 1
+            elif en_i <= split_char:
                 split_idx = i + 1
             else:
                 break
@@ -203,8 +222,8 @@ def build_paired_chat_token_ids(
     except Exception:
         # Fallback for slow tokenizers without offset_mapping: take longest safe prefix
         # strictly matching the pre-Question substring (dropping any boundary-merged token).
-        full_ids = [int(x) for x in tokenizer(rendered, add_special_tokens=False).input_ids]
-        prefix_ids = [int(x) for x in tokenizer(rendered[:split_char], add_special_tokens=False).input_ids]
+        full_ids = [int(x) for x in tokenizer(rendered, add_special_tokens=False)["input_ids"]]
+        prefix_ids = [int(x) for x in tokenizer(rendered[:split_char], add_special_tokens=False)["input_ids"]]
         split_idx = 0
         limit = min(len(full_ids), len(prefix_ids))
         while split_idx < limit and full_ids[split_idx] == prefix_ids[split_idx]:
@@ -1154,6 +1173,7 @@ def _run_locked_120_suite(
                         gen_ms = float(g_res["gate_latency_ms"])
                     elif g_res["literal_confident"] and g_res["literal_span"]:
                         pred, ch = g_res["literal_span"], "literal_span"
+                        kv_ms = 0.0
                         gen_ms = float(g_res["gate_latency_ms"])
                     else:
                         if cached_mkv_bf16 is not None:

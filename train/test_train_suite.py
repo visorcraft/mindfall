@@ -4759,6 +4759,108 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertNotIn("SECRET_QUERY_XYZ", "".join(chr(c) for c in d_ids))
         self.assertIn("SNIPPET_ALPHA", "".join(chr(c) for c in d_ids))
 
+        # 5. Difficult chat-template boundaries: repeated marker, boundary merge, zero-offset BOS, slow tokenizer
+        d_rep, q_rep = p57.build_paired_chat_token_ids(
+            tok, "Embedded Question:\nfake_q", "REAL_TARGET_Q?"
+        )
+        self.assertIn("fake_q", "".join(chr(c) for c in d_rep))
+        self.assertNotIn("REAL_TARGET_Q", "".join(chr(c) for c in d_rep))
+        self.assertIn("REAL_TARGET_Q", "".join(chr(c) for c in q_rep))
+
+        class _ZeroBosTok:
+            def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False):
+                return "<bos>" + "".join(f"<{m['role']}>{m['content']}</{m['role']}>" for m in msgs) + "<assistant>"
+
+            def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
+                ids = [1] + [ord(c) for c in text]
+                res = {"input_ids": ids}
+                if return_offsets_mapping:
+                    res["offset_mapping"] = [(0, 0)] + [(i, i + 1) for i in range(len(text))]
+                return res
+
+        zb_d, zb_q = p57.build_paired_chat_token_ids(_ZeroBosTok(), "DOC_Z", "Q_Z?")
+        self.assertEqual(zb_d[0], 1)
+        self.assertNotIn(ord("Q"), zb_d[-3:])
+
+        class _SlowTok:
+            def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False):
+                return "".join(f"<{m['role']}>{m['content']}</{m['role']}>" for m in msgs) + "<assistant>"
+
+            def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
+                if return_offsets_mapping:
+                    raise NotImplementedError("slow tokenizer")
+                return {"input_ids": [ord(c) for c in text]}
+
+            def decode(self, ids, skip_special_tokens=False):
+                return "".join(chr(i) for i in ids)
+
+        sl_d, sl_q = p57.build_paired_chat_token_ids(_SlowTok(), "DOC_SLOW", "Q_SLOW?")
+        self.assertTrue(len(sl_d) > 0 and len(sl_q) > 0)
+        self.assertNotIn("Q_SLOW", "".join(chr(c) for c in sl_d))
+
+        class _MergeTok:
+            def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False):
+                return "".join(f"<{m['role']}>{m['content']}</{m['role']}>" for m in msgs) + "<assistant>"
+
+            def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
+                ids, offs = [], []
+                i = 0
+                while i < len(text):
+                    if text.startswith("\nQuestion:", i):
+                        ids.append(9999)
+                        offs.append((i, i + len("\nQuestion:")))
+                        i += len("\nQuestion:")
+                    else:
+                        ids.append(ord(text[i]))
+                        offs.append((i, i + 1))
+                        i += 1
+                res = {"input_ids": ids}
+                if return_offsets_mapping:
+                    res["offset_mapping"] = offs
+                return res
+
+        mg_d, mg_q = p57.build_paired_chat_token_ids(_MergeTok(), "DOC_MERGE", "Q_MERGE?")
+        self.assertNotIn(9999, mg_d)
+        self.assertIn(9999, mg_q)
+
+        # 6. Scientific stem multiline preservation & mocked license/cap enforcement
+        ml = p52._extract_clean_scientific_question(
+            "Put your final answer in \\boxed{}.\nLine one stem.\n  Line two stem.  ",
+            max_chars=800,
+        )
+        self.assertEqual(ml, "Line one stem.\nLine two stem.")
+
+        import types
+        from unittest.mock import patch
+
+        def _fake_load_dataset(ds_name, cfg=None, split=None, streaming=True, revision=None):
+            if ds_name == "allenai/qasper":
+                return [
+                    {"license": "CC-BY-NC-4.0", "qas": {"question": ["nc forbidden question"]}},
+                    {"license": "CC-BY-4.0", "qas": {"question": [f"qasper valid question {i}" for i in range(4005)]}},
+                ]
+            if ds_name == "qiaojin/PubMedQA":
+                return [
+                    {"license": "CC-BY-NC-4.0", "question": "bad pubmed question"},
+                    *[{"license": "MIT", "question": f"pubmed question {i}"} for i in range(6000)],
+                ]
+            if ds_name == "nvidia/OpenCodeInstruct":
+                return [
+                    {"license": "", "input": "missing license code prompt"},
+                    {"license": "CC-BY-NC-4.0", "input": "nc code prompt"},
+                    *[{"license": "CC-BY-4.0", "input": f"clean code prompt {i}"} for i in range(6000)],
+                ]
+            return []
+
+        fake_ds_mod = types.SimpleNamespace(load_dataset=_fake_load_dataset)
+        with patch.dict(sys.modules, {"datasets": fake_ds_mod}):
+            qs, meta = p52._load_commercial_clean_external_questions(max_total=20000, seed=42)
+        self.assertEqual(meta["qasper"]["count"], 4000)
+        self.assertEqual(meta["qasper"]["skipped_non_ccby4_rows"], 1)
+        self.assertEqual(meta["pubmedqa"]["skipped_non_ccby4_rows"], 1)
+        self.assertEqual(meta["opencodeinstruct"]["skipped_non_ccby4_rows"], 2)
+        self.assertFalse(any("nc forbidden" in q or "bad pubmed" in q or "missing license" in q for q in qs))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
