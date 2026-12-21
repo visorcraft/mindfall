@@ -4098,20 +4098,26 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         def _noop_rope(t, cos, sin, unsqueeze_dim=2):
             return t
 
-        layers = [_MockLayer(_MockAttn(32, 4, 2, 16, is_sliding=True, is_shared=True))]
-        ctrl = p58.MongrelKvController(layers, _noop_rope, lambda *a, **kw: (None, None))
+        layers = [
+            _MockLayer(_MockAttn(32, 4, 2, 16, is_sliding=True, is_shared=True)),
+            _MockLayer(_MockAttn(32, 4, 2, 16, is_sliding=False, is_shared=False)),
+        ]
+        # Give the 1-layer mock a distinct non-shared sliding/full donor pair for invariant checks.
+        s_donor = _MockLayer(_MockAttn(32, 4, 2, 16, is_sliding=True, is_shared=False))
+        layers = [s_donor, layers[1], layers[0]]
+        ctrl = p58.MongrelKvController(layers, _noop_rope, lambda *a, **kw: (None, None), sliding_window=16)
         ctrl.sliding_donor_layer = 0
-        ctrl.full_donor_layer = 0
-        ctrl.first_consumer_layer = 0
+        ctrl.full_donor_layer = 1
+        ctrl.first_consumer_layer = 2
         ctrl.install()
 
         hs = torch.randn(1, 5, 32)
         pe = (torch.ones(1, 5, 16), torch.zeros(1, 5, 16))
         ctrl.set_off()
-        y_off, _ = layers[0].self_attn(hidden_states=hs, position_embeddings=pe, attention_mask=None, shared_kv_states={})
+        y_off, _ = layers[2].self_attn(hidden_states=hs, position_embeddings=pe, attention_mask=None, shared_kv_states={})
         self.assertEqual(float((y_off - hs * 0.5).abs().max().item()), 0.0)
 
-        adapter = p58.MongrelKvDonorAdapter(sliding_dim=16, full_dim=16, n_consumer_layers=1, first_consumer_layer=0, rank=4, init_gate=0.05)
+        adapter = p58.MongrelKvDonorAdapter(sliding_dim=16, full_dim=16, n_consumer_layers=1, first_consumer_layer=2, rank=4, init_gate=0.05)
         k_doc = torch.randn(1, 2, 4, 16)
         v_doc = torch.randn(1, 2, 4, 16)
         k_ad, v_ad = adapter.adapt_donor_kv(k_doc, v_doc, is_sliding=True)
@@ -4119,7 +4125,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertTrue(torch.allclose(v_ad, v_doc, atol=1e-6))
 
         ctrl.set_partitioned_residual({0: (k_doc, v_doc)}, adapter)
-        y_on, _ = layers[0].self_attn(hidden_states=hs, position_embeddings=pe, attention_mask=None, shared_kv_states={})
+        y_on, _ = layers[2].self_attn(hidden_states=hs, position_embeddings=pe, attention_mask=None, shared_kv_states={})
         y_on.pow(2).mean().backward()
         self.assertIsNotNone(adapter.gates.grad)
         self.assertGreater(float(adapter.gates.grad.abs().sum().item()), 0.0)
@@ -5004,6 +5010,283 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
                 bank.search("shared alpha marker", repo="1", tenant_id=bad_tenant)
         hits = bank.search("shared alpha marker", repo="1", tenant_id="1")
         self.assertEqual([h["tenant_id"] for h in hits], [1])
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_p58_sliding_window_mask_rollover_and_multi_eos(self) -> None:
+        import torch
+        import torch.nn as nn
+        import approach2_p58_mongrel_kv as p58
+
+        # 1. Exact sliding-window boundary table (Codex Stage A).
+        cases = [
+            (40, 40, 0, 41),
+            (511, 511, 0, 512),
+            (512, 512, 1, 512),
+            (513, 513, 2, 512),
+            (2048, 2048, 1537, 512),
+            (2048, 2303, 1792, 512),
+            (2048, 2559, 2048, 512),
+            (2048, 2560, 2049, 512),
+        ]
+        for doc_len, q_abs_pos, exp_first, exp_cnt in cases:
+            self_k_len = max(1, min(512, q_abs_pos - doc_len + 1))
+            self_k_start = q_abs_pos - self_k_len + 1
+            m = p58.build_concat_kv_additive_mask(
+                q_len=1,
+                doc_len=doc_len,
+                self_k_len=self_k_len,
+                dtype=torch.float32,
+                device=torch.device("cpu"),
+                sliding_window=512,
+                q_start_pos=q_abs_pos,
+                self_k_start_pos=self_k_start,
+            )
+            finite = (m[0, 0, 0] > -1e9).nonzero(as_tuple=False).squeeze(-1).tolist()
+            k_abs = list(range(doc_len)) + list(range(self_k_start, self_k_start + self_k_len))
+            vis_abs = [k_abs[i] for i in finite]
+            self.assertEqual(len(vis_abs), exp_cnt, f"case={(doc_len, q_abs_pos)}")
+            self.assertEqual(vis_abs[0], exp_first, f"case={(doc_len, q_abs_pos)}")
+            self.assertEqual(vis_abs[-1], q_abs_pos, f"case={(doc_len, q_abs_pos)}")
+
+        # 2. doc_logit_bias must NEVER unmask out-of-window doc keys.
+        mb = p58.build_concat_kv_additive_mask(
+            q_len=1,
+            doc_len=600,
+            self_k_len=1,
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+            doc_logit_bias=2.5,
+            sliding_window=512,
+            q_start_pos=600,
+            self_k_start_pos=600,
+        )
+        self.assertLess(float(mb[0, 0, 0, 88].item()), -1e9)
+        self.assertAlmostEqual(float(mb[0, 0, 0, 89].item()), 2.5, places=5)
+        self.assertAlmostEqual(float(mb[0, 0, 0, 600].item()), 0.0, places=5)
+
+        # 3. Full-attention mask (sliding_window=None) exposes all doc keys even at d_len=2048.
+        mf = p58.build_concat_kv_additive_mask(
+            q_len=2,
+            doc_len=2048,
+            self_k_len=2,
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+            sliding_window=None,
+        )
+        self.assertTrue(torch.all(mf[0, 0, 0, :2049] == 0.0))
+        self.assertLess(float(mf[0, 0, 0, 2049].item()), -1e9)
+        self.assertTrue(torch.all(mf[0, 0, 1, :] == 0.0))
+
+        # 4. New full-attention scope keys exist with exact expected layers.
+        self.assertEqual(p58.SCOPE_LAYERS["fa_5_11_17_23"], (5, 11, 17, 23))
+        self.assertEqual(p58.SCOPE_LAYERS["fa_plus_22"], (5, 11, 17, 22, 23))
+
+        # 5. Mock owning + shared sliding layers enforce sliding window & set_off clears captured_kv.
+        class _RMS(nn.Module):
+            def __init__(self, d: int) -> None:
+                super().__init__()
+                self.weight = nn.Parameter(torch.ones(d))
+            def forward(self, t: torch.Tensor) -> torch.Tensor:
+                return t * torch.rsqrt(t.pow(2).mean(-1, keepdim=True) + 1e-6) * self.weight
+
+        class _Attn(nn.Module):
+            def __init__(self, d: int, is_sliding: bool, is_shared: bool) -> None:
+                super().__init__()
+                self.head_dim = 8
+                self.num_key_value_groups = 1
+                self.scaling = 1.0
+                self.is_sliding = is_sliding
+                self.sliding_window = 4 if is_sliding else None
+                self.is_kv_shared_layer = is_shared
+                self.store_full_length_kv = not is_shared
+                self.layer_type = "sliding_attention" if is_sliding else "full_attention"
+                self.q_proj = nn.Linear(d, 8, bias=False)
+                self.q_norm = _RMS(8)
+                if not is_shared:
+                    self.k_proj = nn.Linear(d, 8, bias=False)
+                    self.v_proj = nn.Linear(d, 8, bias=False)
+                    self.k_norm = _RMS(8)
+                    self.v_norm = nn.Identity()
+                self.o_proj = nn.Linear(8, d, bias=False)
+            def forward(self, hidden_states, position_embeddings, attention_mask, shared_kv_states, cache=None, **kwargs):
+                return hidden_states, None
+
+        class _Layer(nn.Module):
+            def __init__(self, a: nn.Module) -> None:
+                super().__init__()
+                self.self_attn = a
+
+        class _RollingCache:
+            def __init__(self, keep: int) -> None:
+                self.keep = keep
+                self.seen: Dict[int, int] = {}
+                self.buf: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+            def update(self, k: torch.Tensor, v: torch.Tensor, layer_idx: int, kwargs=None):
+                if layer_idx in self.buf:
+                    ok, ov = self.buf[layer_idx]
+                    k = torch.cat([ok, k], dim=2)
+                    v = torch.cat([ov, v], dim=2)
+                self.seen[layer_idx] = self.seen.get(layer_idx, 0) + 1
+                if k.shape[2] > self.keep:
+                    k = k[:, :, -self.keep :, :]
+                    v = v[:, :, -self.keep :, :]
+                self.buf[layer_idx] = (k, v)
+                return k, v
+            def get_seq_length(self, layer_idx: int = 0) -> int:
+                return self.buf[layer_idx][0].shape[2] if layer_idx in self.buf else 0
+
+        # Mutating an out-of-window doc token (pos 0 when doc_len=10, window=4) must produce 0.0 output diff!
+        l_own = _Layer(_Attn(8, is_sliding=True, is_shared=False))
+        l_full = _Layer(_Attn(8, is_sliding=False, is_shared=False))
+        l_shr = _Layer(_Attn(8, is_sliding=True, is_shared=True))
+        ctrl = p58.MongrelKvController([l_own, l_full, l_shr], lambda t, c, s, unsqueeze_dim=2: t, lambda *a, **kw: (None, None), sliding_window=4)
+        ctrl.sliding_donor_layer = 0
+        ctrl.full_donor_layer = 1
+        ctrl.first_consumer_layer = 2
+        ctrl.install()
+        torch.manual_seed(3)
+        k_d1 = torch.randn(1, 1, 10, 8)
+        v_d1 = torch.randn(1, 1, 10, 8)
+        k_d2 = k_d1.clone()
+        v_d2 = v_d1.clone()
+        k_d2[:, :, 0, :] += 50.0
+        v_d2[:, :, 0, :] += 50.0
+        hs = torch.randn(1, 1, 8)
+        pe = (torch.ones(1, 1, 8), torch.zeros(1, 1, 8))
+
+        def _run_step(kd, vd):
+            ctrl.set_concat_kv({0: (kd, vd)}, [0])
+            sh: Dict[str, Any] = {}
+            c = _RollingCache(keep=2)
+            y0, _ = l_own.self_attn(hs, pe, None, sh, cache=c)
+            y1, _ = l_shr.self_attn(hs, pe, None, sh, cache=c)
+            return y0, y1
+
+        y0_a, y1_a = _run_step(k_d1, v_d1)
+        y0_b, y1_b = _run_step(k_d2, v_d2)
+        self.assertLess(float((y0_a - y0_b).abs().max().item()), 1e-5)
+        self.assertLess(float((y1_a - y1_b).abs().max().item()), 1e-5)
+
+        ctrl.captured_kv[0] = (k_d1, v_d1)
+        ctrl.set_off()
+        self.assertEqual(ctrl.captured_kv, {})
+
+        # 6. Multi-EOS resolution + stop-before-append + zero wasted final forward.
+        class _DummyGenCfg:
+            eos_token_id = [1, 50, 106]
+
+        class _DummyTok:
+            eos_token_id = 1
+            def decode(self, ids, skip_special_tokens=False):
+                return " ".join(str(i) for i in ids)
+
+        class _SeqModel:
+            def __init__(self, seq: List[int]) -> None:
+                self.seq = seq
+                self.generation_config = _DummyGenCfg()
+                self.calls = 0
+                self.fed_tokens: List[int] = []
+            def __call__(self, input_ids, position_ids=None, past_key_values=None, use_cache=True):
+                idx = self.calls
+                self.calls += 1
+                self.fed_tokens.extend(input_ids[0].tolist())
+                tok_out = self.seq[min(idx, len(self.seq) - 1)]
+                logits = torch.full((1, input_ids.shape[1], 128), -10.0)
+                logits[0, -1, tok_out] = 10.0
+                class _Out:
+                    pass
+                o = _Out()
+                o.logits = logits
+                o.past_key_values = object()
+                return o
+
+        self.assertEqual(p58.resolve_eos_token_ids(_SeqModel([1]), _DummyTok()), {1, 50, 106})
+        eos_cases = [
+            ([42, 1, 77], 5, [42], "eos", 1),
+            ([42, 106, 77], 5, [42], "eos", 106),
+            ([42, 50, 77], 5, [42], "eos", 50),
+            ([106, 42], 5, [], "eos", 106),
+            ([42, 43, 44], 2, [42, 43], "max_new_tokens", None),
+        ]
+        for seq, max_nt, exp_ids, exp_reason, exp_stop_tok in eos_cases:
+            sm = _SeqModel(seq)
+            _txt, _lg, det = p58.greedy_generate_with_mongrel_kv(
+                sm,
+                _DummyTok(),
+                torch.tensor([[99]], dtype=torch.long),
+                max_new_tokens=max_nt,
+                return_details=True,
+            )
+            self.assertEqual(det["raw_token_ids"], exp_ids, f"seq={seq}")
+            self.assertEqual(det["stop_reason"], exp_reason, f"seq={seq}")
+            self.assertEqual(det["stop_token_id"], exp_stop_tok, f"seq={seq}")
+            for stop_t in (1, 50, 106):
+                self.assertNotIn(stop_t, sm.fed_tokens)
+            if seq == [42, 43, 44]:
+                self.assertEqual(sm.calls, 2)
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_p57_safe_packing_diagnostics_and_pocket_compat(self) -> None:
+        import torch
+        import approach2_p53_pocket_emulator as p53
+        import approach2_p57_dual_channel as p57
+        from approach2_v6_literal_channel import CrossAttnSpanReader
+
+        class _WordTok:
+            def __call__(self, text, add_special_tokens=False):
+                class _O:
+                    input_ids = list(range(len(text.split())))
+                return _O()
+
+        hits = [
+            {"id": i, "symbol_path": f"s{i}", "memory_kind": "code", "repo_id": 1, "valid_from_ts": 1, "score": 0.9 - i * 0.05, "content": " ".join([f"tok{i}_{j}" for j in range(40)])}
+            for i in range(1, 6)
+        ]
+        packed = p57._pack_evidence_hits_within_budget(
+            hits,
+            _WordTok(),
+            mode="hybrid",
+            query="tok1_5",
+            max_doc_tokens=80,
+            use_chat_template=True,
+        )
+        self.assertTrue(packed["was_truncated"])
+        self.assertLessEqual(packed["retained_doc_tokens"], 80)
+        self.assertTrue(packed["doc_txt"].rstrip().endswith("</mem_result>"))
+        self.assertIn(f'count="{len(packed["retained_hit_ids"])}"', packed["doc_txt"])
+        for hid in packed["retained_hit_ids"]:
+            self.assertIn(f"[/mem:{hid}]", packed["doc_txt"])
+
+        bad_pred = (
+            "Ans [mem:1] [mem:1] [mem:1] [mem:99999] [mem:1, mem:2] >>>> "
+            + ("repeat " * 25)
+        )
+        d = p57.compute_prediction_diagnostics(
+            bad_pred,
+            retained_hit_ids=[1, 2],
+            gen_details={"generated_token_count": 256, "stop_reason": "max_new_tokens", "stop_token_id": None, "max_tokens_reached": True},
+        )
+        self.assertTrue(d["has_garbage_gt"])
+        self.assertTrue(d["repeated_citation"])
+        self.assertTrue(d["invalid_citation"])
+        self.assertTrue(d["malformed_citation"])
+        self.assertTrue(d["low_diversity"])
+        self.assertTrue(d["max_tokens_reached"])
+
+        # reader_doc_proj_sha256 compatibility guard
+        torch.manual_seed(1)
+        r1 = CrossAttnSpanReader(d_model=32, hidden_dim=32, n_heads=2, num_layers=1, max_span_len=6, biaffine_dim=16)
+        torch.manual_seed(2)
+        r2 = CrossAttnSpanReader(d_model=32, hidden_dim=32, n_heads=2, num_layers=1, max_span_len=6, biaffine_dim=16)
+        fp1 = p53.compute_reader_doc_proj_sha256(r1)
+        ok_c = p53.verify_pocket_reader_compatibility({"reader_doc_proj_sha256": fp1}, r1)
+        self.assertTrue(ok_c["matched"])
+        leg_c = p53.verify_pocket_reader_compatibility({"state_dict": {}}, r1)
+        self.assertTrue(leg_c["legacy_untagged"])
+        with self.assertRaises(RuntimeError):
+            p53.verify_pocket_reader_compatibility({"reader_doc_proj_sha256": fp1}, r2)
+        ov_c = p53.verify_pocket_reader_compatibility({"reader_doc_proj_sha256": fp1}, r2, allow_unmatched=True)
+        self.assertFalse(ov_c["matched"])
 
 
 if __name__ == "__main__":

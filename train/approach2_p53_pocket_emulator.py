@@ -25,6 +25,7 @@ Zero-Python-on-MongrelDB contract: strictly offline flat JSONL(.gz) + PyTorch.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import random
@@ -90,6 +91,54 @@ def compute_doc_proj_target(
     lin: nn.Linear = reader.doc_proj[0]
     w_state = lin.weight[:, : reader.d_model].detach().float()
     return F.linear(doc_states.float(), w_state)
+
+
+def compute_reader_doc_proj_sha256(reader: CrossAttnSpanReader) -> str:
+    """SHA-256 fingerprint of the reader's `doc_proj[0].weight[:, :d_model]` subspace."""
+    lin: nn.Linear = reader.doc_proj[0]
+    w_state = lin.weight[:, : reader.d_model].detach().cpu().float().contiguous()
+    return hashlib.sha256(w_state.numpy().tobytes()).hexdigest()
+
+
+def verify_pocket_reader_compatibility(
+    pocket_raw: Any,
+    reader: CrossAttnSpanReader,
+    *,
+    allow_unmatched: bool = False,
+) -> Dict[str, Any]:
+    """Verify PocketEmulator384 checkpoint matches the target reader's `doc_proj` subspace."""
+    actual = compute_reader_doc_proj_sha256(reader)
+    expected = pocket_raw.get("reader_doc_proj_sha256") if isinstance(pocket_raw, dict) else None
+    if expected is None:
+        msg = (
+            f"[pocket-compat] WARNING: legacy PocketEmulator384 checkpoint lacks "
+            f"`reader_doc_proj_sha256`; cannot verify compatibility with reader={actual[:12]}..."
+        )
+        print(msg, flush=True)
+        return {
+            "matched": None,
+            "legacy_untagged": True,
+            "expected_reader_doc_proj_sha256": None,
+            "actual_reader_doc_proj_sha256": actual,
+        }
+    expected_s = str(expected)
+    matched = expected_s == actual
+    if not matched:
+        msg = (
+            f"PocketEmulator384/reader doc_proj mismatch: "
+            f"checkpoint={expected_s[:16]}... vs reader={actual[:16]}..."
+        )
+        if not allow_unmatched:
+            raise RuntimeError(
+                f"{msg} (retrain PocketEmulator384 for this reader, or pass --allow-unmatched-pocket to override)"
+            )
+        print(f"[pocket-compat] WARNING (override enabled): {msg}", flush=True)
+    return {
+        "matched": matched,
+        "legacy_untagged": False,
+        "expected_reader_doc_proj_sha256": expected_s,
+        "actual_reader_doc_proj_sha256": actual,
+    }
 
 
 def forward_reader_with_doc_proj(
@@ -718,7 +767,15 @@ def run_p53(args: argparse.Namespace) -> Dict[str, Any]:
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    torch.save({"state_dict": emulator.state_dict(), "d_model": d_model, "active_params": active_params}, out_dir / "pocket_emulator_384.pt")
+    torch.save(
+        {
+            "state_dict": emulator.state_dict(),
+            "d_model": d_model,
+            "active_params": active_params,
+            "reader_doc_proj_sha256": compute_reader_doc_proj_sha256(reader),
+        },
+        out_dir / "pocket_emulator_384.pt",
+    )
 
     def eval_gates(r: Dict[str, Any]) -> Dict[str, Any]:
         bc = r["by_condition"]

@@ -36,6 +36,7 @@ try:
         PocketEmulator384,
         forward_reader_with_doc_proj,
         replace_align_cos_features,
+        verify_pocket_reader_compatibility,
     )
     from approach2_v5_literal_channel import map_char_span_to_token_span
     from approach2_v6_literal_channel import (
@@ -63,6 +64,7 @@ except ImportError:
         PocketEmulator384,
         forward_reader_with_doc_proj,
         replace_align_cos_features,
+        verify_pocket_reader_compatibility,
     )
     from approach2_v5_literal_channel import map_char_span_to_token_span
     from approach2_v6_literal_channel import (
@@ -505,10 +507,14 @@ def run_p53b(args: argparse.Namespace) -> Dict[str, Any]:
             torch.cuda.synchronize()
             full_l8_gpu_ms = round(((time.perf_counter() - t2) / 10.0) * 1000.0, 3)
 
-    # Load PocketEmulator384 and cache ONLY E_0 -> (z_hat, d_align) for docs (ZERO Bolt layer-8 doc states!).
+    # Load PocketEmulator384 + reader and fail closed on doc_proj subspace mismatch.
     emu_raw = torch.load(args.emulator_checkpoint, map_location=device, weights_only=False)
     emulator = PocketEmulator384(d_model=d_model).to(device).eval()
     emulator.load_state_dict(emu_raw["state_dict"], strict=True)
+    doc_reader = _load_warm_start_reader(d_model, args.max_span_len, Path(args.reader_checkpoint), device)
+    pocket_reader_compat = verify_pocket_reader_compatibility(
+        emu_raw, doc_reader, allow_unmatched=bool(getattr(args, "allow_unmatched_pocket", False))
+    )
 
     tok_cont_cache: Dict[int, bool] = {}
     tok_norm_cache: Dict[int, str] = {}
@@ -588,7 +594,6 @@ def run_p53b(args: argparse.Namespace) -> Dict[str, Any]:
     lat["speedup_vs_truncated_l8_gpu_fp32"] = round(trunc_l8_gpu_ms / max(1e-6, lat.get("emulator_cuda_fp32_5x200_ms", 1.0)), 2) if trunc_l8_gpu_ms else None
     lat["speedup_vs_truncated_l8_gpu_bf16"] = round(trunc_l8_gpu_ms / max(1e-6, lat.get("emulator_cuda_bf16_5x200_ms", 1.0)), 2) if trunc_l8_gpu_ms else None
 
-    doc_reader = _load_warm_start_reader(d_model, args.max_span_len, Path(args.reader_checkpoint), device)
     combined = EmulatedSetLevelReader(doc_reader, emulator).to(device).eval()
 
     results: Dict[str, Any] = {}
@@ -608,6 +613,7 @@ def run_p53b(args: argparse.Namespace) -> Dict[str, Any]:
         "version": "p5.3b_truncated_l8_and_combined_p53_p55",
         "elapsed_s": round(time.time() - t0, 1),
         "truncated_l8_parity_max_abs_diff": trunc_max_diff,
+        "pocket_reader_compat": pocket_reader_compat,
         "latency": lat,
         "combined_eval": results,
     }
@@ -629,6 +635,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--output-dir", required=True)
     p.add_argument("--max-span-len", type=int, default=20)
     p.add_argument("--bf16", action="store_true")
+    p.add_argument("--allow-unmatched-pocket", action="store_true", help="Override reader_doc_proj_sha256 mismatch check")
     p.add_argument("--seed", type=int, default=42)
     return p
 

@@ -60,10 +60,16 @@ except ImportError:
 
 SCOPE_LAYERS: Dict[str, Tuple[int, ...]] = {
     "full_0_23": tuple(range(0, 24)),
+    "top_11_23": tuple(range(11, 24)),
+    "fa_plus_top17": (5, 11, 17, 18, 19, 20, 21, 22, 23),
     "top_17_23": tuple(range(17, 24)),
+    "fa_plus_22": (5, 11, 17, 22, 23),
+    "fa_5_11_17_23": (5, 11, 17, 23),
     "donor_22_23": (22, 23),
     "donor_23_only": (23,),
 }
+
+DEFAULT_SLIDING_WINDOW = 512
 
 SLIDING_DONOR_LAYER = 22
 FULL_DONOR_LAYER = 23
@@ -159,22 +165,53 @@ def build_concat_kv_additive_mask(
     dtype: torch.dtype,
     device: torch.device,
     doc_logit_bias: float = 0.0,
+    *,
+    sliding_window: Optional[int] = None,
+    q_start_pos: Optional[int] = None,
+    self_k_start_pos: Optional[int] = None,
 ) -> torch.Tensor:
     """Build 4D additive float mask [1, 1, q_len, doc_len + self_k_len] with ZERO host sync.
 
-    Every query token attends to all `doc_len` external document positions (with
-    optional scalar additive bias `doc_logit_bias`) plus causal self positions.
+    Enforces causality (k <= q) and, when `sliding_window` is provided, enforces the
+    local sliding receptive field (k > q - sliding_window) across BOTH document keys
+    and self keys using absolute positions.
     """
+    if q_len < 0 or doc_len < 0 or self_k_len < 0:
+        raise ValueError(
+            f"Negative mask dimension: q_len={q_len}, doc_len={doc_len}, self_k_len={self_k_len}"
+        )
     neg_inf = torch.finfo(dtype).min if dtype.is_floating_point else -1e9
     total_k = doc_len + self_k_len
     mask = torch.zeros((1, 1, q_len, total_k), dtype=dtype, device=device)
     if doc_len > 0 and doc_logit_bias != 0.0:
         mask[:, :, :, :doc_len] = float(doc_logit_bias)
-    if self_k_len > 0:
-        q_pos = torch.arange(self_k_len - q_len, self_k_len, device=device)[:, None]
-        k_pos = torch.arange(self_k_len, device=device)[None, :]
-        disallowed = (k_pos > q_pos).unsqueeze(0).unsqueeze(0)
-        mask[:, :, :, doc_len:] = mask[:, :, :, doc_len:].masked_fill(disallowed, neg_inf)
+    if q_len == 0 or total_k == 0:
+        return mask
+
+    self_start = int(doc_len if self_k_start_pos is None else self_k_start_pos)
+    q_start = int((self_start + self_k_len - q_len) if q_start_pos is None else q_start_pos)
+
+    if doc_len > 0 and self_k_len > 0:
+        k_pos = torch.cat(
+            [
+                torch.arange(0, doc_len, device=device),
+                torch.arange(self_start, self_start + self_k_len, device=device),
+            ],
+            dim=0,
+        )
+    elif doc_len > 0:
+        k_pos = torch.arange(0, doc_len, device=device)
+    else:
+        k_pos = torch.arange(self_start, self_start + self_k_len, device=device)
+
+    q_pos = torch.arange(q_start, q_start + q_len, device=device)[:, None]
+    allowed = k_pos[None, :] <= q_pos
+    if sliding_window is not None:
+        win = int(sliding_window)
+        if win <= 0:
+            raise ValueError(f"sliding_window must be positive when set, got {sliding_window}")
+        allowed = allowed & (k_pos[None, :] > (q_pos - win))
+    mask = mask.masked_fill(~allowed.unsqueeze(0).unsqueeze(0), neg_inf)
     return mask
 
 
@@ -274,6 +311,8 @@ class MongrelKvController:
         layers: Sequence[nn.Module],
         apply_rotary_fn: Callable[..., torch.Tensor],
         attention_fn: Callable[..., Tuple[torch.Tensor, Optional[torch.Tensor]]],
+        *,
+        sliding_window: Optional[int] = None,
     ) -> None:
         self.layers = list(layers)
         self.apply_rotary_fn = apply_rotary_fn
@@ -291,6 +330,81 @@ class MongrelKvController:
         self.full_donor_layer: int = FULL_DONOR_LAYER
         self.first_consumer_layer: int = FIRST_SHARED_LAYER
         self.doc_logit_bias: float = 0.0
+        self.sliding_window: Optional[int] = (
+            int(sliding_window) if sliding_window is not None else self._detect_sliding_window()
+        )
+        self._active_cache_id: Optional[int] = None
+        self._self_seen_by_layer: Dict[int, int] = {}
+        self._donor_seen_by_type: Dict[str, int] = {}
+
+    def _detect_sliding_window(self) -> Optional[int]:
+        for layer in self.layers:
+            attn = getattr(layer, "self_attn", None)
+            if attn is None:
+                continue
+            win = getattr(attn, "sliding_window", None)
+            if win is not None and int(win) > 0:
+                return int(win)
+            cfg = getattr(attn, "config", None)
+            cfg_win = getattr(cfg, "sliding_window", None) if cfg is not None else None
+            if cfg_win is not None and int(cfg_win) > 0:
+                return int(cfg_win)
+        return None
+
+    @staticmethod
+    def _layer_is_sliding(attn: nn.Module) -> bool:
+        flag = getattr(attn, "is_sliding", None)
+        if flag is not None:
+            return bool(flag)
+        lt = getattr(attn, "layer_type", None)
+        if lt == "sliding_attention":
+            return True
+        if lt == "full_attention":
+            return False
+        raise RuntimeError(
+            "Intercepted attention layer exposes neither `is_sliding` nor a recognized `layer_type`"
+        )
+
+    def _layer_sliding_window(self, attn: nn.Module) -> Optional[int]:
+        if not self._layer_is_sliding(attn):
+            return None
+        raw = getattr(attn, "sliding_window", None)
+        if raw is None:
+            cfg = getattr(attn, "config", None)
+            raw = getattr(cfg, "sliding_window", None) if cfg is not None else None
+        if raw is None:
+            raw = self.sliding_window
+        if raw is None:
+            raise RuntimeError(
+                "Sliding attention layer has no `sliding_window` configured on layer, config, or controller"
+            )
+        win = int(raw)
+        if win <= 0:
+            raise RuntimeError(f"Invalid non-positive sliding_window={win} on sliding attention layer")
+        return win
+
+    def _reset_cache_tracking(self) -> None:
+        self._active_cache_id = None
+        self._self_seen_by_layer = {}
+        self._donor_seen_by_type = {}
+
+    def _validate_installed_layers(self) -> None:
+        for idx, layer in enumerate(self.layers):
+            attn = layer.self_attn
+            self._layer_is_sliding(attn)
+        if len(self.layers) > max(self.sliding_donor_layer, self.full_donor_layer):
+            s_attn = self.layers[self.sliding_donor_layer].self_attn
+            f_attn = self.layers[self.full_donor_layer].self_attn
+            if not self._layer_is_sliding(s_attn):
+                raise RuntimeError(
+                    f"sliding_donor_layer={self.sliding_donor_layer} is not a sliding attention layer"
+                )
+            if self._layer_is_sliding(f_attn):
+                raise RuntimeError(
+                    f"full_donor_layer={self.full_donor_layer} is unexpectedly a sliding attention layer"
+                )
+            if getattr(s_attn, "is_kv_shared_layer", False) or getattr(f_attn, "is_kv_shared_layer", False):
+                raise RuntimeError("Configured donor layers must be KV-owning layers, not shared consumers")
 
     def _default_device(self) -> torch.device:
         for p in self.layers[0].parameters():
@@ -300,6 +414,7 @@ class MongrelKvController:
     def install(self) -> None:
         if self._installed:
             return
+        self._validate_installed_layers()
         self._orig_forwards = [layer.self_attn.forward for layer in self.layers]
         for idx, layer in enumerate(self.layers):
             attn = layer.self_attn
@@ -314,19 +429,23 @@ class MongrelKvController:
             layer.self_attn.forward = self._orig_forwards[idx]
         self._orig_forwards = []
         self._installed = False
+        self._reset_cache_tracking()
 
     def set_off(self) -> None:
         self.enabled = False
         self.mode = "off"
         self.target_layers = set()
         self.doc_kv = {}
+        self.captured_kv = {}
         self.doc_logit_bias = 0.0
+        self._reset_cache_tracking()
 
     def start_capture(self, layer_indices: Sequence[int]) -> None:
         self.enabled = True
         self.mode = "capture"
         self.target_layers = set(int(i) for i in layer_indices)
         self.captured_kv = {}
+        self._reset_cache_tracking()
 
     def set_concat_kv(
         self,
@@ -337,15 +456,33 @@ class MongrelKvController:
         doc_logit_bias: float = 0.0,
     ) -> None:
         dev = target_device if target_device is not None else self._default_device()
+        req = sorted(set(int(i) for i in scope_layers))
+        missing = [li for li in req if li not in doc_kv]
+        if missing:
+            raise ValueError(f"doc_kv missing required scope layers: {missing}")
+        expected_doc_len: Optional[int] = None
+        staged: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+        for li in req:
+            k_t, v_t = doc_kv[li]
+            if k_t.ndim != 4 or v_t.ndim != 4 or tuple(k_t.shape) != tuple(v_t.shape):
+                raise ValueError(
+                    f"doc_kv[{li}] K/V shapes must be identical rank-4 (B,H,L,D); "
+                    f"got K={tuple(k_t.shape)}, V={tuple(v_t.shape)}"
+                )
+            d_len = int(k_t.shape[2])
+            if expected_doc_len is None:
+                expected_doc_len = d_len
+            elif d_len != expected_doc_len:
+                raise ValueError(
+                    f"doc_kv[{li}] doc_len={d_len} does not match expected doc_len={expected_doc_len}"
+                )
+            staged[li] = (k_t.to(device=dev, non_blocking=True), v_t.to(device=dev, non_blocking=True))
         self.enabled = True
         self.mode = "concat_kv"
-        self.target_layers = set(int(i) for i in scope_layers)
-        self.doc_kv = {
-            li: (k.to(device=dev, non_blocking=True), v.to(device=dev, non_blocking=True))
-            for li, (k, v) in doc_kv.items()
-            if li in self.target_layers
-        }
+        self.target_layers = set(req)
+        self.doc_kv = staged
         self.doc_logit_bias = float(doc_logit_bias)
+        self._reset_cache_tracking()
 
     def set_partitioned_residual(
         self,
@@ -361,6 +498,7 @@ class MongrelKvController:
         }
         self.donor_adapter = adapter
         self.target_layers = set(range(self.first_consumer_layer, len(self.layers)))
+        self._reset_cache_tracking()
 
     def _compute_qkv(
         self,
@@ -480,8 +618,8 @@ class MongrelKvController:
                 )
 
             if is_shared:
-                k_use, v_use = shared_kv_states[attn.layer_type]
-                donor_idx = self.sliding_donor_layer if getattr(attn, "is_sliding", False) else self.full_donor_layer
+                is_sl = self._layer_is_sliding(attn)
+                donor_idx = self.sliding_donor_layer if is_sl else self.full_donor_layer
                 if donor_idx not in self.target_layers or donor_idx not in self.doc_kv:
                     return orig_fwd(
                         hidden_states=hidden_states,
@@ -491,16 +629,29 @@ class MongrelKvController:
                         cache=cache,
                         **kwargs,
                     )
+                k_use, v_use = shared_kv_states[attn.layer_type]
                 q_s, _, _, input_shape = self._compute_qkv(attn, hidden_states, position_embeddings)
+                q_len = int(q_s.shape[2])
                 doc_len = int(self.doc_kv[donor_idx][0].shape[2])
                 self_k_len = int(k_use.shape[2]) - doc_len
+                if self_k_len < 0:
+                    raise RuntimeError(
+                        f"Shared consumer layer {layer_idx} received KV shorter than doc_len "
+                        f"({int(k_use.shape[2])} < {doc_len})"
+                    )
+                total_self_seen = self._donor_seen_by_type.get(attn.layer_type, self_k_len)
+                self_k_start_pos = doc_len + total_self_seen - self_k_len
+                q_start_pos = doc_len + total_self_seen - q_len
                 ext_mask = build_concat_kv_additive_mask(
-                    q_len=int(q_s.shape[2]),
+                    q_len=q_len,
                     doc_len=doc_len,
                     self_k_len=self_k_len,
                     dtype=q_s.dtype,
                     device=q_s.device,
                     doc_logit_bias=self.doc_logit_bias,
+                    sliding_window=self._layer_sliding_window(attn),
+                    q_start_pos=q_start_pos,
+                    self_k_start_pos=self_k_start_pos,
                 )
                 n_rep = int(getattr(attn, "num_key_value_groups", 1))
                 attn_out = F.scaled_dot_product_attention(
@@ -518,8 +669,20 @@ class MongrelKvController:
             # Owning layer IN target_layers: cache self-only KV, prepend already-on-device doc KV!
             q_s, k_self, v_self, input_shape = self._compute_qkv(attn, hidden_states, position_embeddings)
             assert k_self is not None and v_self is not None
+            q_len = int(q_s.shape[2])
+            cache_seen: Optional[int] = None
             if cache is not None:
+                if id(cache) != self._active_cache_id:
+                    self._active_cache_id = id(cache)
+                    self._self_seen_by_layer = {}
+                    self._donor_seen_by_type = {}
                 k_self, v_self = cache.update(k_self, v_self, layer_idx, kwargs=kwargs)
+                get_seq_len = getattr(cache, "get_seq_length", None)
+                if callable(get_seq_len):
+                    try:
+                        cache_seen = int(get_seq_len(layer_idx))
+                    except TypeError:
+                        cache_seen = int(get_seq_len())
 
             dk, dv = self.doc_kv[layer_idx]
             if dk.dtype != k_self.dtype:
@@ -527,19 +690,40 @@ class MongrelKvController:
                 dv = dv.to(dtype=v_self.dtype)
             doc_len = int(dk.shape[2])
             self_k_len = int(k_self.shape[2])
+            if cache is None:
+                total_self_seen = self_k_len
+            else:
+                prev_seen = self._self_seen_by_layer.get(layer_idx, 0)
+                if cache_seen is not None and cache_seen == q_len and prev_seen > 0:
+                    # Recycled cache object id for a fresh sequence.
+                    self._self_seen_by_layer = {}
+                    self._donor_seen_by_type = {}
+                    prev_seen = 0
+                total_self_seen = max(prev_seen + q_len, self_k_len)
+                if cache_seen is not None and cache_seen >= self_k_len:
+                    total_self_seen = max(total_self_seen, cache_seen)
+                self._self_seen_by_layer[layer_idx] = total_self_seen
+
+            self_k_start_pos = doc_len + total_self_seen - self_k_len
+            q_start_pos = doc_len + total_self_seen - q_len
+
             k_cat = torch.cat([dk, k_self], dim=2)
             v_cat = torch.cat([dv, v_self], dim=2)
 
             if getattr(attn, "store_full_length_kv", False) and shared_kv_states is not None:
                 shared_kv_states[attn.layer_type] = (k_cat, v_cat)
+                self._donor_seen_by_type[attn.layer_type] = total_self_seen
 
             ext_mask = build_concat_kv_additive_mask(
-                q_len=int(q_s.shape[2]),
+                q_len=q_len,
                 doc_len=doc_len,
                 self_k_len=self_k_len,
                 dtype=q_s.dtype,
                 device=q_s.device,
                 doc_logit_bias=self.doc_logit_bias,
+                sliding_window=self._layer_sliding_window(attn),
+                q_start_pos=q_start_pos,
+                self_k_start_pos=self_k_start_pos,
             )
             n_rep = int(getattr(attn, "num_key_value_groups", 1))
             attn_out = F.scaled_dot_product_attention(
@@ -577,6 +761,24 @@ def extract_doc_kv_pages_from_ids(
     return pages, int(inp_ids.shape[1])
 
 
+def resolve_eos_token_ids(base_model: Any, tokenizer: Any) -> Set[int]:
+    """Union `generation_config.eos_token_id` and `tokenizer.eos_token_id` (int or iterable)."""
+    stop_ids: Set[int] = set()
+    for raw in (
+        getattr(getattr(base_model, "generation_config", None), "eos_token_id", None),
+        getattr(tokenizer, "eos_token_id", None),
+    ):
+        if raw is None:
+            continue
+        if isinstance(raw, int):
+            stop_ids.add(int(raw))
+        elif isinstance(raw, (list, tuple, set)):
+            for item in raw:
+                if item is not None:
+                    stop_ids.add(int(item))
+    return stop_ids
+
+
 @torch.no_grad()
 def greedy_generate_with_mongrel_kv(
     base_model: Any,
@@ -585,30 +787,78 @@ def greedy_generate_with_mongrel_kv(
     *,
     pos_offset: int = 0,
     max_new_tokens: int = 24,
-) -> Tuple[str, torch.Tensor]:
-    """Greedy decode with explicit `position_ids` shift for concat_kv equivalence."""
+    stop_token_ids: Optional[Sequence[int]] = None,
+    stop_strings: Optional[Sequence[str]] = None,
+    return_details: bool = False,
+) -> Any:
+    """Greedy decode with explicit `position_ids` shift and full multi-EOS stopping."""
     device = prompt_ids.device
     q_len = int(prompt_ids.shape[1])
     pos_ids = torch.arange(pos_offset, pos_offset + q_len, device=device).unsqueeze(0)
     out = base_model(input_ids=prompt_ids, position_ids=pos_ids, use_cache=True)
     first_logits = out.logits[:, -1, :].detach().float()
     past = out.past_key_values
-    eos_id = tokenizer.eos_token_id
-    next_tok = int(out.logits[:, -1, :].argmax(dim=-1).item())
+    stop_ids = (
+        {int(t) for t in stop_token_ids}
+        if stop_token_ids is not None
+        else resolve_eos_token_ids(base_model, tokenizer)
+    )
+    active_stop_strings = tuple(s for s in (stop_strings or ()) if s)
     gen_ids: List[int] = []
+    stop_reason = "max_new_tokens" if max_new_tokens > 0 else "zero_budget"
+    stop_token_id: Optional[int] = None
+    next_tok = int(out.logits[:, -1, :].argmax(dim=-1).item())
     cur_pos = pos_offset + q_len
-    for _ in range(max_new_tokens):
-        if eos_id is not None and next_tok == int(eos_id):
+    for step in range(max_new_tokens):
+        if next_tok in stop_ids:
+            stop_reason = "eos"
+            stop_token_id = next_tok
             break
         gen_ids.append(next_tok)
+        if active_stop_strings:
+            raw_so_far = tokenizer.decode(gen_ids, skip_special_tokens=False)
+            hit_pos = -1
+            for ss in active_stop_strings:
+                idx = raw_so_far.find(ss)
+                if idx != -1 and (hit_pos == -1 or idx < hit_pos):
+                    hit_pos = idx
+            if hit_pos != -1:
+                stop_reason = "stop_string"
+                break
+        if step + 1 >= max_new_tokens:
+            break
         step_ids = torch.tensor([[next_tok]], dtype=torch.long, device=device)
         step_pos = torch.tensor([[cur_pos]], dtype=torch.long, device=device)
         out = base_model(input_ids=step_ids, position_ids=step_pos, past_key_values=past, use_cache=True)
         past = out.past_key_values
         next_tok = int(out.logits[:, -1, :].argmax(dim=-1).item())
         cur_pos += 1
-    text = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
-    return text, first_logits
+    raw_text = tokenizer.decode(gen_ids, skip_special_tokens=False)
+    if stop_reason == "stop_string" and active_stop_strings:
+        cut = len(raw_text)
+        for ss in active_stop_strings:
+            idx = raw_text.find(ss)
+            if idx != -1 and idx < cut:
+                cut = idx
+        text = tokenizer.decode(gen_ids, skip_special_tokens=True)
+        for ss in active_stop_strings:
+            idx = text.find(ss)
+            if idx != -1:
+                text = text[:idx]
+        text = text.strip()
+    else:
+        text = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+    if not return_details:
+        return text, first_logits
+    details = {
+        "generated_token_count": len(gen_ids),
+        "stop_reason": stop_reason,
+        "stop_token_id": stop_token_id,
+        "max_tokens_reached": stop_reason == "max_new_tokens",
+        "raw_token_ids": list(gen_ids),
+        "raw_text": raw_text,
+    }
+    return text, first_logits, details
 
 
 def select_matched_scenario_subset(
@@ -1085,6 +1335,29 @@ def run_p58(args: argparse.Namespace) -> Dict[str, Any]:
     if eq_cos < 0.995:
         raise RuntimeError(f"concat_kv(full_0_23) equivalence FAILED: cos={eq_cos:.6f}, max_abs_diff={eq_max_diff:.5f}")
 
+    # 1b. Long-context (> sliding_window=512) equivalence check!
+    long_doc = (" ".join([eq_doc] * 48))
+    leq_d_ids, leq_q_ids = build_paired_token_ids(tokenizer, long_doc, eq_q)
+    leq_full = torch.tensor([leq_d_ids + leq_q_ids], dtype=torch.long, device=device)
+    controller.set_off()
+    with torch.no_grad():
+        lfull_ref_logits = base_model(input_ids=leq_full, use_cache=False).logits[:, -1, :].float()
+    leq_pages, leq_d_len = extract_doc_kv_pages_from_ids(base_model, controller, leq_d_ids, device, SCOPE_LAYERS["full_0_23"])
+    controller.set_concat_kv(leq_pages, SCOPE_LAYERS["full_0_23"], target_device=torch.device(device))
+    try:
+        with torch.no_grad():
+            leq_qt = torch.tensor([leq_q_ids], dtype=torch.long, device=device)
+            leq_pos = torch.arange(leq_d_len, leq_d_len + leq_qt.shape[1], device=device).unsqueeze(0)
+            lcat_logits = base_model(input_ids=leq_qt, position_ids=leq_pos, use_cache=True).logits[:, -1, :].float()
+    finally:
+        controller.set_off()
+    leq_max_diff = float((lfull_ref_logits - lcat_logits).abs().max().item())
+    leq_cos = float(F.cosine_similarity(lfull_ref_logits, lcat_logits, dim=-1).item())
+    leq_top1_match = bool(int(lfull_ref_logits.argmax(-1).item()) == int(lcat_logits.argmax(-1).item()))
+    print(f"[p58] concat_kv(full_0_23, d_len={leq_d_len}) long equiv: max_abs_diff={leq_max_diff:.5f}, cos={leq_cos:.6f}, top1_match={leq_top1_match}", flush=True)
+    if leq_cos < 0.995:
+        raise RuntimeError(f"concat_kv(full_0_23, d_len={leq_d_len}) long equivalence FAILED: cos={leq_cos:.6f}, max_abs_diff={leq_max_diff:.5f}")
+
     donor_shapes = {
         SLIDING_DONOR_LAYER: (
             int(layers[SLIDING_DONOR_LAYER].self_attn.k_proj.out_features // layers[SLIDING_DONOR_LAYER].self_attn.head_dim),
@@ -1109,18 +1382,36 @@ def run_p58(args: argparse.Namespace) -> Dict[str, Any]:
         )
         for li in SCOPE_LAYERS["top_17_23"]
     }
+    fa4_shapes = {
+        li: (
+            int(layers[li].self_attn.k_proj.out_features // layers[li].self_attn.head_dim),
+            int(layers[li].self_attn.head_dim),
+        )
+        for li in SCOPE_LAYERS["fa_5_11_17_23"]
+    }
+    fa5_shapes = {
+        li: (
+            int(layers[li].self_attn.k_proj.out_features // layers[li].self_attn.head_dim),
+            int(layers[li].self_attn.head_dim),
+        )
+        for li in SCOPE_LAYERS["fa_plus_22"]
+    }
     footprint = {
         "full_0_23_bf16": compute_kv_bytes_per_token(full_shapes, 16),
         "top_17_23_bf16": compute_kv_bytes_per_token(top17_shapes, 16),
         "top_17_23_fake_int8_g32": compute_kv_bytes_per_token(top17_shapes, 8, 32),
         "top_17_23_fake_q4_g32": compute_kv_bytes_per_token(top17_shapes, 4, 32),
+        "fa_5_11_17_23_bf16": compute_kv_bytes_per_token(fa4_shapes, 16),
+        "fa_5_11_17_23_fake_int8_g32": compute_kv_bytes_per_token(fa4_shapes, 8, 32),
+        "fa_plus_22_bf16": compute_kv_bytes_per_token(fa5_shapes, 16),
+        "fa_plus_22_fake_int8_g32": compute_kv_bytes_per_token(fa5_shapes, 8, 32),
         "donor_22_23_bf16": compute_kv_bytes_per_token(donor_shapes, 16),
         "donor_22_23_fake_int8_g32": compute_kv_bytes_per_token(donor_shapes, 8, 32),
         "donor_22_23_fake_q4_g32": compute_kv_bytes_per_token(donor_shapes, 4, 32),
     }
 
     report: Dict[str, Any] = {
-        "version": "p5.8_mongrel_kv_c1_bakeoff_v2",
+        "version": "p5.8_mongrel_kv_c1_bakeoff_v3",
         "model": args.model,
         "eval_conditions": list(eval_conds),
         "max_scenarios_per_split": args.max_per_cond,
@@ -1129,6 +1420,10 @@ def run_p58(args: argparse.Namespace) -> Dict[str, Any]:
             "concat_full_0_23_max_abs_diff": round(eq_max_diff, 5),
             "concat_full_0_23_cosine": round(eq_cos, 6),
             "concat_full_0_23_top1_match": eq_top1_match,
+            "long_doc_tokens": leq_d_len,
+            "concat_full_0_23_long_max_abs_diff": round(leq_max_diff, 5),
+            "concat_full_0_23_long_cosine": round(leq_cos, 6),
+            "concat_full_0_23_long_top1_match": leq_top1_match,
         },
         "kv_theoretical_bytes_per_token": footprint,
         "phase1_zero_shot": {"same_dist": {}, "ood_format": {}},
