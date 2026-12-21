@@ -159,6 +159,12 @@ impl EmbedderFingerprint {
     /// Fail closed if any representation-defining field differs from `other`.
     pub fn validate_compatible(&self, other: &Self) -> Result<()> {
         let mut mismatches: Vec<String> = Vec::new();
+        if self.provider_id != other.provider_id {
+            mismatches.push(format!(
+                "provider_id ({} != {})",
+                self.provider_id, other.provider_id
+            ));
+        }
         if self.model_id != other.model_id {
             mismatches.push(format!(
                 "model_id ({} != {})",
@@ -170,6 +176,19 @@ impl EmbedderFingerprint {
                 "model_version ({} != {})",
                 self.model_version, other.model_version
             ));
+        }
+        // Codex R11 P1-04: non-hash (neural) embedders must supply weights & tokenizer SHA-256 hashes.
+        let requires_hashes =
+            self.provider_id != "mindfall-hash" || other.provider_id != "mindfall-hash";
+        if requires_hashes
+            && (self.weights_sha256.is_none()
+                || other.weights_sha256.is_none()
+                || self.tokenizer_sha256.is_none()
+                || other.tokenizer_sha256.is_none())
+        {
+            mismatches.push(
+                "missing required weights_sha256/tokenizer_sha256 for neural embedder".to_string(),
+            );
         }
         if let (Some(a), Some(b)) = (&self.weights_sha256, &other.weights_sha256) {
             if a != b {

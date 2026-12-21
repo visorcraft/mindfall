@@ -25,6 +25,7 @@ import train_approach1_lora as t1
 import train_retriever_150m as tr
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
+HAS_PEFT = importlib.util.find_spec("peft") is not None
 HAS_SAFETENSORS = importlib.util.find_spec("safetensors") is not None
 
 
@@ -5588,6 +5589,200 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             (ap / "adapter_model.safetensors").write_bytes(len(bad_hdr).to_bytes(8, "little") + bad_hdr)
             with self.assertRaises(ValueError):
                 p57.validate_and_hash_adapter_dir(str(ap))
+
+    def test_r11_bootstrap_strict_mode_and_mkkv_expected_f32_manifest(self) -> None:
+        import compute_p57_bootstrap_ci as bci
+        import export_mongrel_kv_golden as eg
+
+        traces = {
+            "base": {
+                "q1": {"arm": "base", "id": "q1", "score": {"domain": "git", "sym_f1": 0.5, "ans_f1": 0.5, "abstain": False, "abstain_correct": True}},
+                "q2": {"arm": "base", "id": "q2", "score": {"domain": "git", "sym_f1": 0.2, "ans_f1": 0.2, "abstain": False, "abstain_correct": True}},
+            },
+            "cand": {
+                "q1": {"arm": "cand", "id": "q1", "score": {"domain": "git", "sym_f1": 0.6, "ans_f1": 0.6, "abstain": False, "abstain_correct": True}},
+            },
+        }
+        with self.assertRaises(ValueError):
+            bci.compute_report(traces, baseline_arm="base", n_boot=50, strict=True)
+        # Missing metric eligibility mismatch also fails closed in strict mode.
+        traces["cand"]["q2"] = {"arm": "cand", "id": "q2", "score": {"domain": "git", "sym_f1": None, "ans_f1": 0.3, "abstain": False, "abstain_correct": True}}
+        with self.assertRaises(ValueError):
+            bci.compute_report(traces, baseline_arm="base", n_boot=50, strict=True)
+        rep = bci.compute_report(traces, baseline_arm="base", n_boot=50, strict=False)
+        self.assertEqual(rep["comparisons"]["cand"]["metrics"]["exact_symbol_f1"]["n_total_shared"], 2)
+        self.assertEqual(rep["comparisons"]["cand"]["metrics"]["exact_symbol_f1"]["n_scored"], 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            res = eg.run_synthetic_self_test(Path(td))
+            self.assertEqual(res["pages_written"], 6)
+            man = json.loads((Path(td) / "golden_synth_expected_f32.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(man["pages"]), 6)
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_r11_fake_quant_matches_mkkv_v1_codec_exact_and_new_knobs(self) -> None:
+        import numpy as np
+        import torch
+        import approach2_p57_dual_channel as p57
+        import approach2_p58_mongrel_kv as p58
+        import export_mongrel_kv_golden as eg
+        import train_approach2_mongrel_kv_lora as mkv_lora
+
+        # P1-02: bit-exact parity between P5.8 fake quantizer and canonical MKKV v1 codec.
+        rng = np.random.default_rng(99)
+        arr = rng.normal(0.0, 0.7, size=(3, 2, 256)).astype(np.float32)
+        t_in = torch.from_numpy(arr.copy())
+        for bits, qname in ((16, "bf16"), (8, "int8_g32"), (4, "int4_g32")):
+            fq = p58.quantize_dequantize_kv(t_in, bits, group_size=32).float().numpy()
+            data, scales = eg.pack_quantized_tensor(arr, qname)
+            unp = eg.unpack_quantized_tensor(data, scales, qname, arr.shape)
+            max_diff = float(np.max(np.abs(fq - unp)))
+            self.assertEqual(max_diff, 0.0, f"mismatch for {qname}: max_diff={max_diff}")
+
+        # P1-06: _torch_load_safe fails closed without allow_unsafe_pickle=True.
+        with tempfile.TemporaryDirectory() as td:
+            bad_pt = Path(td) / "bad.pt"
+            bad_pt.write_bytes(b"not a valid torch zip")
+            with self.assertRaises(Exception):
+                p57._torch_load_safe(bad_pt, torch.device("cpu"))
+
+        # Codex Idea #5 & CLI flags
+        self.assertEqual(p58.parse_layer_bits_spec("23:16,5:8,11:8,17:8"), {23: 16, 5: 8, 11: 8, 17: 8})
+        specs = p57._parse_named_layer_bits_specs("l23bf16=23:16,5:8;l23q8=23:8,5:4")
+        self.assertEqual(specs[0][0], "l23bf16")
+        args_p57 = p57.build_arg_parser().parse_args([
+            "--output-dir", "/tmp/o",
+            "--suite2-int8-all-scopes",
+            "--l22-doc-bias", "-4.0",
+            "--suite2-layer-bits", "l23bf16=23:16,5:8,11:8,17:8",
+            "--suite2-max-examples", "40",
+        ])
+        self.assertTrue(args_p57.suite2_int8_all_scopes)
+        self.assertEqual(args_p57.l22_doc_bias, -4.0)
+        self.assertEqual(args_p57.suite2_max_examples, 40)
+        args_l = mkv_lora.build_arg_parser().parse_args([
+            "--output-dir", "/tmp/o",
+            "--teacher-kl-weight", "0.3",
+            "--teacher-kl-temp", "1.5",
+            "--teacher-adapter", "/tmp/teacher",
+        ])
+        self.assertEqual(args_l.teacher_kl_weight, 0.3)
+        self.assertEqual(args_l.teacher_kl_temp, 1.5)
+        self.assertEqual(args_l.teacher_adapter, "/tmp/teacher")
+
+    @unittest.skipUnless(HAS_TORCH and HAS_PEFT, "requires torch and peft")
+    def test_r11_peft_teacher_adapter_isolation_and_save(self) -> None:
+        import torch
+        import torch.nn as nn
+        from peft import LoraConfig, PeftModel, get_peft_model
+        from approach2_p57_dual_channel import validate_and_hash_adapter_dir
+        import train_approach2_mongrel_kv_lora as mkv_lora
+
+        torch.manual_seed(0)
+
+        class _ToyLM(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.proj = nn.Linear(8, 8, bias=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.proj(x)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            init_dir = td_p / "init_adapter"
+            teacher_dir = td_p / "teacher_adapter"
+            out_dir = td_p / "saved_default"
+
+            # Create two distinct saved LoRA adapters (init vs teacher).
+            lcfg = LoraConfig(r=2, lora_alpha=4, target_modules=["proj"], bias="none")
+            m_init = get_peft_model(_ToyLM(), lcfg)
+            with torch.no_grad():
+                for name, param in m_init.named_parameters():
+                    if "lora_B" in name:
+                        param.fill_(0.05)
+            m_init.save_pretrained(str(init_dir))
+
+            m_teach = get_peft_model(_ToyLM(), lcfg)
+            with torch.no_grad():
+                for name, param in m_teach.named_parameters():
+                    if "lora_B" in name:
+                        param.fill_(0.25)
+            m_teach.save_pretrained(str(teacher_dir))
+
+            # Load trainable "default" + frozen "teacher" on the same base model.
+            peft_model = PeftModel.from_pretrained(_ToyLM(), str(init_dir), is_trainable=True)
+            trainable_params = [p for p in peft_model.parameters() if p.requires_grad]
+            self.assertGreater(len(trainable_params), 0)
+
+            peft_model.load_adapter(str(teacher_dir), adapter_name="teacher", is_trainable=False)
+            for pname, param in peft_model.named_parameters():
+                if ".teacher." in pname and param.requires_grad:
+                    param.requires_grad_(False)
+            peft_model.set_adapter("default")
+
+            teacher_snap = {
+                n: p.detach().clone()
+                for n, p in peft_model.named_parameters()
+                if ".teacher." in n
+            }
+            default_snap = {
+                n: p.detach().clone()
+                for n, p in peft_model.named_parameters()
+                if ".default." in n
+            }
+            self.assertGreater(len(teacher_snap), 0)
+            self.assertGreater(len(default_snap), 0)
+
+            # Switch to teacher (no_grad), then restore default + requires_grad guards.
+            opt = torch.optim.SGD(trainable_params, lr=0.5)
+            x = torch.randn(2, 8)
+            with torch.no_grad():
+                peft_model.set_adapter("teacher")
+                t_out = peft_model(x).detach()
+            peft_model.set_adapter("default")
+            for p in trainable_params:
+                p.requires_grad_(True)
+            for pname, param in peft_model.named_parameters():
+                if ".teacher." in pname and param.requires_grad:
+                    param.requires_grad_(False)
+
+            s_out = peft_model(x)
+            loss = ((s_out - t_out) ** 2).mean()
+            loss.backward()
+            for p in trainable_params:
+                self.assertIsNotNone(p.grad)
+            for pname, param in peft_model.named_parameters():
+                if ".teacher." in pname:
+                    self.assertFalse(param.requires_grad)
+                    self.assertIsNone(param.grad)
+            opt.step()
+
+            # Teacher stays bitwise identical; default moves.
+            for n, orig in teacher_snap.items():
+                cur = dict(peft_model.named_parameters())[n]
+                self.assertTrue(torch.equal(cur.detach(), orig), f"teacher param mutated: {n}")
+            moved = any(
+                not torch.equal(dict(peft_model.named_parameters())[n].detach(), orig)
+                for n, orig in default_snap.items()
+            )
+            self.assertTrue(moved, "default adapter weights did not update")
+
+            # _save_adapter_checkpoint must write adapter_model.safetensors directly in out_dir, with NO teacher/ dir.
+            mkv_lora._save_adapter_checkpoint(
+                peft_model,
+                None,
+                out_dir,
+                {"test": True},
+                summary_path=out_dir / "summary.json",
+            )
+            self.assertTrue((out_dir / "adapter_model.safetensors").is_file())
+            self.assertTrue((out_dir / "adapter_config.json").is_file())
+            self.assertFalse((out_dir / "teacher").exists())
+            ap, w_sha, c_sha = validate_and_hash_adapter_dir(str(out_dir))
+            self.assertEqual(ap, out_dir.resolve())
+            self.assertEqual(len(w_sha), 64)
+            self.assertEqual(len(c_sha), 64)
 
     @unittest.skipUnless(HAS_TORCH, "requires torch")
     def test_p58_and_mkv_lora_new_cli_args(self) -> None:

@@ -15,6 +15,9 @@ const MAX_SCIP_DOCS: usize = 100_000;
 const MAX_SCIP_OCCURRENCES: usize = 2_000_000;
 const MAX_SCIP_SYMBOLS: usize = 500_000;
 const MAX_SCIP_STRING_BYTES: usize = 65_536;
+const MAX_SCIP_DOC_STRINGS_PER_SYMBOL: usize = 64;
+const MAX_SCIP_DOC_BYTES_TOTAL: usize = 8 * 1024 * 1024;
+const MAX_SCIP_RELATIONSHIPS_TOTAL: usize = 200_000;
 const MAX_PROTO_FIELD_NUMBER: u64 = (1 << 29) - 1;
 
 /// Edge kinds owned and bi-temporally reconciled by SCIP import.
@@ -319,6 +322,8 @@ pub fn decode_scip_index(bytes: &[u8]) -> Result<ScipIndex> {
     let mut index = ScipIndex::default();
     let mut total_occ = 0usize;
     let mut total_syms = 0usize;
+    let mut total_doc_bytes = 0usize;
+    let mut total_rels = 0usize;
     while !r.is_eof() {
         let (field, wt) = r.read_tag()?;
         match (field, wt) {
@@ -333,7 +338,14 @@ pub fn decode_scip_index(bytes: &[u8]) -> Result<ScipIndex> {
                     )));
                 }
                 let raw = r.read_bytes()?;
-                let doc = decode_document(raw, r.depth + 1, &mut total_occ, &mut total_syms)?;
+                let doc = decode_document(
+                    raw,
+                    r.depth + 1,
+                    &mut total_occ,
+                    &mut total_syms,
+                    &mut total_doc_bytes,
+                    &mut total_rels,
+                )?;
                 index.documents.push(doc);
             }
             (3, 2) => {
@@ -344,9 +356,12 @@ pub fn decode_scip_index(bytes: &[u8]) -> Result<ScipIndex> {
                     )));
                 }
                 let raw = r.read_bytes()?;
-                index
-                    .external_symbols
-                    .push(decode_symbol_info(raw, r.depth + 1)?);
+                index.external_symbols.push(decode_symbol_info(
+                    raw,
+                    r.depth + 1,
+                    &mut total_doc_bytes,
+                    &mut total_rels,
+                )?);
             }
             _ => r.skip_field(wt)?,
         }
@@ -388,6 +403,8 @@ fn decode_document(
     depth: usize,
     total_occ: &mut usize,
     total_syms: &mut usize,
+    total_doc_bytes: &mut usize,
+    total_rels: &mut usize,
 ) -> Result<ScipDocument> {
     let mut r = PbReader::new(bytes, depth)?;
     let mut doc = ScipDocument::default();
@@ -415,7 +432,12 @@ fn decode_document(
                     )));
                 }
                 let raw = r.read_bytes()?;
-                doc.symbols.push(decode_symbol_info(raw, r.depth + 1)?);
+                doc.symbols.push(decode_symbol_info(
+                    raw,
+                    r.depth + 1,
+                    total_doc_bytes,
+                    total_rels,
+                )?);
             }
             (4, 2) => doc.language = r.read_string()?,
             _ => r.skip_field(wt)?,
@@ -550,15 +572,42 @@ fn decode_occurrence(bytes: &[u8], depth: usize) -> Result<ScipOccurrence> {
     Ok(occ)
 }
 
-fn decode_symbol_info(bytes: &[u8], depth: usize) -> Result<ScipSymbolInfo> {
+fn decode_symbol_info(
+    bytes: &[u8],
+    depth: usize,
+    total_doc_bytes: &mut usize,
+    total_rels: &mut usize,
+) -> Result<ScipSymbolInfo> {
     let mut r = PbReader::new(bytes, depth)?;
     let mut info = ScipSymbolInfo::default();
     while !r.is_eof() {
         let (field, wt) = r.read_tag()?;
         match (field, wt) {
             (1, 2) => info.symbol = r.read_string()?,
-            (3, 2) => info.documentation.push(r.read_string()?),
+            (3, 2) => {
+                // Codex R11 P2-02: bound per-symbol documentation count and global doc bytes.
+                if info.documentation.len() >= MAX_SCIP_DOC_STRINGS_PER_SYMBOL {
+                    return Err(MindfallError::Validation(format!(
+                        "SCIP symbol documentation entries exceed {MAX_SCIP_DOC_STRINGS_PER_SYMBOL}"
+                    )));
+                }
+                let doc_str = r.read_string()?;
+                *total_doc_bytes = total_doc_bytes.saturating_add(doc_str.len());
+                if *total_doc_bytes > MAX_SCIP_DOC_BYTES_TOTAL {
+                    return Err(MindfallError::Validation(format!(
+                        "SCIP total documentation bytes exceed {MAX_SCIP_DOC_BYTES_TOTAL}"
+                    )));
+                }
+                info.documentation.push(doc_str);
+            }
             (4, 2) => {
+                // Codex R11 P2-02: bound global relationship count.
+                *total_rels = total_rels.saturating_add(1);
+                if *total_rels > MAX_SCIP_RELATIONSHIPS_TOTAL {
+                    return Err(MindfallError::Validation(format!(
+                        "SCIP total relationship count exceeds {MAX_SCIP_RELATIONSHIPS_TOTAL}"
+                    )));
+                }
                 let raw = r.read_bytes()?;
                 info.relationships
                     .push(decode_relationship(raw, r.depth + 1)?);

@@ -202,6 +202,7 @@ def compute_report(
     baseline_arm: str,
     n_boot: int = 10_000,
     seed: int = 42,
+    strict: bool = False,
     metrics: Sequence[str] = (
         "exact_symbol_f1",
         "answer_token_f1",
@@ -226,11 +227,22 @@ def compute_report(
         shared_ids = sorted(set(base_map) & set(cand_map))
         missing_from_cand = len(set(base_map) - set(cand_map))
         missing_from_base = len(set(cand_map) - set(base_map))
+        if strict and (missing_from_cand > 0 or missing_from_base > 0):
+            raise ValueError(
+                f"Strict promotion mismatch vs {baseline_arm} for {arm}: "
+                f"missing_from_cand={missing_from_cand}, missing_from_base={missing_from_base}"
+            )
         for qid in shared_ids:
             bd = _row_domain(base_map[qid])
             cd = _row_domain(cand_map[qid])
             if bd != cd:
                 raise ValueError(f"Domain mismatch on id={qid}: baseline={bd!r} vs {arm}={cd!r}")
+            b_abs = bool((base_map[qid].get("score") or {}).get("abstain"))
+            c_abs = bool((cand_map[qid].get("score") or {}).get("abstain"))
+            if strict and b_abs != c_abs:
+                raise ValueError(
+                    f"Strict promotion gold abstention mismatch on id={qid}: baseline={b_abs} vs {arm}={c_abs}"
+                )
 
         n_gold_abs = sum(1 for qid in shared_ids if bool((base_map[qid].get("score") or {}).get("abstain")))
         tp = sum(int((cand_map[qid].get("score") or {}).get("abstain_tp", 0)) for qid in shared_ids)
@@ -260,6 +272,11 @@ def compute_report(
             for qid in shared_ids:
                 cv = _extract_metric(cand_map[qid], metric)
                 bv = _extract_metric(base_map[qid], metric)
+                if (cv is None) != (bv is None) and strict:
+                    raise ValueError(
+                        f"Strict promotion eligibility mismatch for {arm}.{metric} on id={qid}: "
+                        f"cand={cv!r} vs base={bv!r}"
+                    )
                 if cv is None or bv is None:
                     continue
                 dom = _row_domain(cand_map[qid])
@@ -269,7 +286,7 @@ def compute_report(
                 dom_pairs[dom][0].append(cv)
                 dom_pairs[dom][1].append(bv)
 
-            arm_res["metrics"][metric] = paired_bootstrap_delta(
+            m_res = paired_bootstrap_delta(
                 c_vals,
                 b_vals,
                 domains=dom_labels,
@@ -277,6 +294,9 @@ def compute_report(
                 seed=seed + m_idx * 97,
                 is_binary=metric in BINARY_METRICS,
             )
+            m_res["n_total_shared"] = len(shared_ids)
+            m_res["n_scored"] = len(c_vals)
+            arm_res["metrics"][metric] = m_res
             if metric in ("exact_symbol_f1", "answer_token_f1", "abstention_accuracy"):
                 for dom in sorted(dom_pairs):
                     dc, db = dom_pairs[dom]
@@ -291,6 +311,7 @@ def compute_report(
 
     return {
         "baseline_arm": baseline_arm,
+        "strict_promotion": bool(strict),
         "stratified_by_domain": True,
         "n_boot": n_boot,
         "seed": seed,
@@ -332,6 +353,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--baseline", default="locked_arm1_prompt_text_rag")
     p.add_argument("--n-boot", type=int, default=10_000)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--strict-promotion", action="store_true", help="Fail closed on missing IDs or metric eligibility mismatches")
     p.add_argument("--out", default="", help="Optional JSON output path")
     return p
 
@@ -340,7 +362,11 @@ def main() -> int:
     args = build_arg_parser().parse_args()
     traces = load_traces([Path(p) for p in args.traces])
     report = compute_report(
-        traces, baseline_arm=args.baseline, n_boot=args.n_boot, seed=args.seed
+        traces,
+        baseline_arm=args.baseline,
+        n_boot=args.n_boot,
+        seed=args.seed,
+        strict=bool(args.strict_promotion),
     )
     print(format_markdown_table(report))
     if args.out:

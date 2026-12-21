@@ -391,35 +391,75 @@ def write_memory_page(
 
 
 def run_synthetic_self_test(out_dir: Path) -> Dict[str, Any]:
-    """Zero-Torch synthetic `fa_plus_22` `int8_g32` page writer for Python↔Rust wire tests."""
+    """Zero-Torch synthetic multi-(scope, quant) page writer + exact f32 parity manifest."""
     rng = np.random.default_rng(7)
     n_tok = 4
-    scope = "fa_plus_22"
-    quant = "int8_g32"
-    layers_kv = {}
-    for lid in SCOPE_LAYERS_MAP[scope]:
-        hd = 512 if lid in GLOBAL_LAYERS else 256
-        k = rng.normal(0.0, 0.5, size=(n_tok, BOLT_KV_HEADS, hd)).astype(np.float32)
-        v = rng.normal(0.0, 0.5, size=(n_tok, BOLT_KV_HEADS, hd)).astype(np.float32)
-        layers_kv[lid] = (k, v)
-    blob = encode_mkkv_v1(scope=scope, quant=quant, n_tokens=n_tok, layers_kv=layers_kv)
-    decoded = decode_mkkv_v1(blob)
-    assert decoded["scope"] == scope and decoded["quant"] == quant and decoded["n_tokens"] == n_tok
-    raw = b"synthetic mongrelkv fa_plus_22 int8 page\n"
-    write_memory_page(
-        out_dir,
-        page_ref="golden_synth_fa_plus_22_int8",
-        raw_bytes=raw,
-        latent_blob=blob,
-        scope=scope,
-        quant=quant,
-        n_tokens=n_tok,
-        token_ids=[1, 2, 3, 4],
-        model_fp="synthetic-bolt-e4b",
-        tokenizer_fp="synthetic-tok-v1",
-        memory_id=1,
-    )
-    return {"out_dir": str(out_dir), "blob_bytes": len(blob), "scope": scope, "quant": quant}
+    expected_pages: List[Dict[str, Any]] = []
+    primary_blob_bytes = 0
+    for scope in ("fa_plus_22", "fa_5_11_17_23"):
+        layers_kv = {}
+        for lid in SCOPE_LAYERS_MAP[scope]:
+            hd = 512 if lid in GLOBAL_LAYERS else 256
+            k = rng.normal(0.0, 0.5, size=(n_tok, BOLT_KV_HEADS, hd)).astype(np.float32)
+            v = rng.normal(0.0, 0.5, size=(n_tok, BOLT_KV_HEADS, hd)).astype(np.float32)
+            layers_kv[lid] = (k, v)
+        for quant in ("bf16", "int8_g32", "int4_g32"):
+            # Keep backward-compatible legacy page_ref for fa_plus_22 int8_g32.
+            if scope == "fa_plus_22" and quant == "int8_g32":
+                page_ref = "golden_synth_fa_plus_22_int8"
+                raw = b"synthetic mongrelkv fa_plus_22 int8 page\n"
+            else:
+                page_ref = f"golden_synth_{scope}_{quant}"
+                raw = f"synthetic mongrelkv {scope} {quant} page\n".encode("utf-8")
+            blob = encode_mkkv_v1(scope=scope, quant=quant, n_tokens=n_tok, layers_kv=layers_kv)
+            decoded = decode_mkkv_v1(blob)
+            assert decoded["scope"] == scope and decoded["quant"] == quant and decoded["n_tokens"] == n_tok
+            if page_ref == "golden_synth_fa_plus_22_int8":
+                primary_blob_bytes = len(blob)
+            write_memory_page(
+                out_dir,
+                page_ref=page_ref,
+                raw_bytes=raw,
+                latent_blob=blob,
+                scope=scope,
+                quant=quant,
+                n_tokens=n_tok,
+                token_ids=[1, 2, 3, 4],
+                model_fp="synthetic-bolt-e4b",
+                tokenizer_fp="synthetic-tok-v1",
+                memory_id=1 + len(expected_pages),
+            )
+            layer_checks = []
+            for lid in SCOPE_LAYERS_MAP[scope]:
+                kd, vd = decoded["layers"][lid]
+                k_f32 = np.ascontiguousarray(kd, dtype="<f4")
+                v_f32 = np.ascontiguousarray(vd, dtype="<f4")
+                layer_checks.append({
+                    "layer_id": int(lid),
+                    "n_elements": int(k_f32.size),
+                    "k_f32_sha256": sha256_hex(k_f32.tobytes()),
+                    "v_f32_sha256": sha256_hex(v_f32.tobytes()),
+                    "k_head_bits": [int(x) for x in k_f32.reshape(-1).view("<u4")[:16].tolist()],
+                    "v_head_bits": [int(x) for x in v_f32.reshape(-1).view("<u4")[:16].tolist()],
+                })
+            expected_pages.append({
+                "page_ref": page_ref,
+                "scope": scope,
+                "quant": quant,
+                "n_tokens": n_tok,
+                "blob_bytes": len(blob),
+                "layers": layer_checks,
+            })
+    parity_path = out_dir / "golden_synth_expected_f32.json"
+    parity_path.write_text(json.dumps({"version": 1, "pages": expected_pages}, indent=2) + "\n", encoding="utf-8")
+    return {
+        "out_dir": str(out_dir),
+        "blob_bytes": primary_blob_bytes,
+        "scope": "fa_plus_22",
+        "quant": "int8_g32",
+        "pages_written": len(expected_pages),
+        "expected_f32_manifest": str(parity_path),
+    }
 
 
 def _normalize_quant_name(q: str) -> str:
@@ -442,6 +482,7 @@ def export_model_golden(args: argparse.Namespace) -> Dict[str, Any]:
     if train_dir not in sys.path:
         sys.path.insert(0, train_dir)
     from approach2_p57_dual_channel import (
+        _extract_decoder_layers,
         build_paired_chat_token_ids,
         validate_and_hash_adapter_dir,
     )
@@ -471,17 +512,18 @@ def export_model_golden(args: argparse.Namespace) -> Dict[str, Any]:
 
         ap, w_sha, _ = validate_and_hash_adapter_dir(args.adapter_path)
         adapter_fp = f"sha256:{w_sha}"
-        base_model = PeftModel.from_pretrained(base_model, str(ap), is_trainable=False).to(device).eval()
+        # Codex R11 P1-01: merge adapter into base identically to P5.7 before layer capture & golden logits.
+        base_model = (
+            PeftModel.from_pretrained(base_model, str(ap), is_trainable=False)
+            .merge_and_unload()
+            .to(device)
+            .eval()
+        )
+        for pname, param in base_model.named_parameters():
+            if not torch.isfinite(param).all():
+                raise RuntimeError(f"Merged golden-export model parameter {pname!r} contains non-finite values")
 
-    lm_root = getattr(base_model, "base_model", base_model)
-    lm_root = getattr(lm_root, "model", lm_root)
-    lm_root = getattr(lm_root, "language_model", lm_root)
-    if hasattr(lm_root, "model") and hasattr(lm_root.model, "layers"):
-        layers = lm_root.model.layers
-    elif hasattr(lm_root, "layers"):
-        layers = lm_root.layers
-    else:
-        raise RuntimeError("Could not locate decoder layers for MongrelKvController")
+    layers = _extract_decoder_layers(base_model)
 
     controller = MongrelKvController(
         layers=layers,

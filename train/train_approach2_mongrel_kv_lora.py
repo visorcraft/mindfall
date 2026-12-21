@@ -424,11 +424,16 @@ def _compute_weighted_ce_loss_with_offsets(
     q_len: int,
     copied_symbols: Sequence[str],
     symbol_loss_weight: float,
-) -> Any:
-    """Next-token CE using exact offset-based copied-symbol weights (P2-10)."""
+    teacher_logits: Any = None,
+    teacher_kl_weight: float = 0.0,
+    teacher_kl_temp: float = 1.0,
+) -> Tuple[Any, Optional[float]]:
+    """Next-token CE using exact offset-based copied-symbol weights (P2-10),
+    plus optional cross-scope frozen-teacher KL distillation (Codex R11 Idea #3).
+    """
     ans_len = len(qa_ids) - q_len
     if ans_len <= 0:
-        return None
+        return None, None
     labels_list = [-100] * q_len + list(qa_ids[q_len:])
     tok_weights = _compute_symbol_token_weights(
         ans_text,
@@ -446,15 +451,34 @@ def _compute_weighted_ce_loss_with_offsets(
     shift_weights = weights[:, 1:].contiguous()
     active_mask = shift_labels != -100
     if not bool(active_mask.any()):
-        return None
+        return None, None
     eff_weights = shift_weights * active_mask.to(dtype=logits.dtype)
+    w_denom = eff_weights.sum().clamp_min(1.0)
     loss_per_tok = torch_mod.nn.functional.cross_entropy(
         shift_logits.view(-1, shift_logits.shape[-1]),
         shift_labels.view(-1),
         ignore_index=-100,
         reduction="none",
     ).view(shift_labels.shape)
-    return (loss_per_tok * eff_weights).sum() / eff_weights.sum().clamp_min(1.0)
+    ce_loss = (loss_per_tok * eff_weights).sum() / w_denom
+    kl_val: Optional[float] = None
+    if teacher_logits is not None and teacher_kl_weight > 0.0:
+        temp = max(1e-3, float(teacher_kl_temp))
+        t_shift = teacher_logits[:, :-1, :].float()
+        s_shift = shift_logits.float()
+        # Only compute KL on supervised answer positions (avoid full-vocab softmax on question tokens).
+        ans_idx = active_mask[0].nonzero(as_tuple=False).squeeze(-1)
+        if ans_idx.numel() > 0:
+            s_log_p = torch_mod.nn.functional.log_softmax(s_shift[0, ans_idx, :] / temp, dim=-1)
+            t_p = torch_mod.nn.functional.softmax(t_shift[0, ans_idx, :] / temp, dim=-1)
+            kl_per_tok = torch_mod.nn.functional.kl_div(
+                s_log_p, t_p, reduction="none"
+            ).sum(dim=-1) * (temp * temp)
+            aw = eff_weights[0, ans_idx].float()
+            kl_loss = (kl_per_tok * aw).sum() / aw.sum().clamp_min(1.0)
+            kl_val = float(kl_loss.detach())
+            return ce_loss + float(teacher_kl_weight) * kl_loss.to(ce_loss.dtype), kl_val
+    return ce_loss, kl_val
 
 
 def _find_decoder_layers(model: Any) -> Any:
@@ -486,7 +510,10 @@ def _save_adapter_checkpoint(
     summary_path: Path,
 ) -> Dict[str, Any]:
     ckpt_dir.mkdir(parents=True, exist_ok=True)
-    peft_model.save_pretrained(str(ckpt_dir))
+    try:
+        peft_model.save_pretrained(str(ckpt_dir), selected_adapters=["default"])
+    except TypeError:
+        peft_model.save_pretrained(str(ckpt_dir))
     if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
         tokenizer.save_pretrained(str(ckpt_dir))
     _ap, weights_sha, cfg_sha = validate_and_hash_adapter_dir(str(ckpt_dir))
@@ -631,7 +658,7 @@ def run_synthetic_smoke(args: argparse.Namespace) -> Dict[str, Any]:
         inp = torch.tensor([qa_ids], dtype=torch.long)
         pos = torch.arange(d_len, d_len + len(qa_ids), dtype=torch.long).unsqueeze(0)
         out = model(input_ids=inp, position_ids=pos)
-        loss = _compute_weighted_ce_loss_with_offsets(
+        loss, _kl_val = _compute_weighted_ce_loss_with_offsets(
             torch,
             out.logits,
             qa_ids,
@@ -747,6 +774,41 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     peft_model.print_trainable_parameters()
 
     q_bits_pool = _parse_quantize_kv_bits(getattr(args, "quantize_kv_bits", "8"))
+    teacher_kl_weight = float(getattr(args, "teacher_kl_weight", 0.0) or 0.0)
+    teacher_kl_temp = float(getattr(args, "teacher_kl_temp", 1.0) or 1.0)
+    teacher_uses_adapter = False
+    teacher_adapter_meta: Dict[str, Any] = {}
+    if teacher_kl_weight < 0.0 or teacher_kl_temp <= 0.0:
+        raise ValueError("--teacher-kl-weight must be >= 0 and --teacher-kl-temp must be > 0")
+    teacher_src = (getattr(args, "teacher_adapter", "") or "").strip() or init_adapter_meta.get(
+        "init_adapter", ""
+    )
+    if teacher_kl_weight > 0.0 and teacher_src:
+        from approach2_p57_dual_channel import validate_and_hash_adapter_dir
+
+        t_ap, t_w_sha, t_c_sha = validate_and_hash_adapter_dir(teacher_src)
+        # Load a frozen copy of the teacher adapter under a separate PEFT name (zero extra base VRAM).
+        peft_model.load_adapter(str(t_ap), adapter_name="teacher", is_trainable=False)
+        for pname, param in peft_model.named_parameters():
+            if ".teacher." in pname and param.requires_grad:
+                param.requires_grad_(False)
+        peft_model.set_adapter("default")
+        teacher_uses_adapter = True
+        teacher_adapter_meta = {
+            "teacher_adapter": str(t_ap),
+            "teacher_adapter_weights_sha256": t_w_sha,
+            "teacher_adapter_config_sha256": t_c_sha,
+        }
+        print(
+            f"[mkv-lora] Cross-scope teacher KL enabled: weight={teacher_kl_weight}, temp={teacher_kl_temp}, "
+            f"teacher={t_ap} (weights_sha256={t_w_sha[:12]}...)",
+            flush=True,
+        )
+    elif teacher_kl_weight > 0.0:
+        print(
+            f"[mkv-lora] Cross-scope teacher KL enabled: weight={teacher_kl_weight}, temp={teacher_kl_temp}, teacher=disabled_base_model",
+            flush=True,
+        )
 
     for pname, param in peft_model.named_parameters():
         if param.requires_grad and any(bad in pname for bad in MULTIMODAL_FROZEN_PREFIXES):
@@ -817,9 +879,12 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     rng = random.Random(args.seed + 17)
     ex_idx = 0
     step_losses: List[float] = []
+    step_kl_losses: List[float] = []
     skip_reasons: Counter[str] = Counter()
     quantize_kv_bit_counts: Counter[str] = Counter()
     consecutive_empty_windows = 0
+    consecutive_nonfinite_grad_windows = 0
+    MAX_CONSECUTIVE_NONFINITE_GRAD_WINDOWS = 16
     completed_steps = 0
 
     peft_model.train()
@@ -831,6 +896,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         optimizer.zero_grad(set_to_none=True)
         valid_count = 0
         accum_loss_val = 0.0
+        accum_kl_val = 0.0
+        accum_kl_count = 0
 
         for _ in range(grad_accum):
             if ex_idx >= len(examples):
@@ -899,14 +966,39 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             cache_pos = torch.arange(0, len(qa_ids), dtype=torch.long, device=device)
             out = None
             loss = None
+            teacher_logits = None
             try:
+                if teacher_kl_weight > 0.0 and d_ids:
+                    controller.set_off()
+                    peft_model.eval()
+                    full_ids = torch.tensor([d_ids + qa_ids], dtype=torch.long, device=device)
+                    try:
+                        with torch.no_grad():
+                            if teacher_uses_adapter:
+                                peft_model.set_adapter("teacher")
+                                t_out = peft_model(input_ids=full_ids, use_cache=False)
+                            else:
+                                with peft_model.disable_adapter():
+                                    t_out = peft_model(input_ids=full_ids, use_cache=False)
+                            teacher_logits = t_out.logits[:, -len(qa_ids) :, :].detach()
+                            del t_out, full_ids
+                    finally:
+                        if teacher_uses_adapter:
+                            peft_model.set_adapter("default")
+                            for p in trainable_params:
+                                p.requires_grad_(True)
+                            for pname, param in peft_model.named_parameters():
+                                if ".teacher." in pname and param.requires_grad:
+                                    param.requires_grad_(False)
+                        peft_model.train()
+                    controller.set_concat_kv(doc_kv, scope_layers, target_device=device)
                 out = peft_model(
                     input_ids=input_ids,
                     position_ids=pos_ids,
                     cache_position=cache_pos,
                     use_cache=False,
                 )
-                loss = _compute_weighted_ce_loss_with_offsets(
+                loss, kl_val = _compute_weighted_ce_loss_with_offsets(
                     torch,
                     out.logits,
                     qa_ids,
@@ -915,17 +1007,23 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     len(q_ids),
                     copied_syms,
                     args.symbol_loss_weight,
+                    teacher_logits=teacher_logits,
+                    teacher_kl_weight=teacher_kl_weight,
+                    teacher_kl_temp=teacher_kl_temp,
                 )
                 if loss is None or not math.isfinite(float(loss.detach())):
                     skip_reasons["non_finite_or_empty_loss"] += 1
                     continue
                 # P0-01: Immediate backward frees this microbatch graph before next forward!
                 accum_loss_val += float(loss.detach())
+                if kl_val is not None and math.isfinite(kl_val):
+                    accum_kl_val += kl_val
+                    accum_kl_count += 1
                 loss.backward()
                 valid_count += 1
             finally:
                 controller.set_off()
-                del out, loss
+                del out, loss, teacher_logits
 
         if valid_count == 0:
             consecutive_empty_windows += 1
@@ -941,7 +1039,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         for p in trainable_params:
             if p.grad is not None:
                 p.grad.mul_(inv_denom)
-        # Codex R10B P2-04: discard accumulation windows with non-finite gradients cleanly.
+        # Codex R10B P2-04 & R11 P1-05: discard non-finite grad windows AND cap consecutive rejections.
         try:
             torch.nn.utils.clip_grad_norm_(
                 trainable_params, args.grad_clip, error_if_nonfinite=True
@@ -950,13 +1048,22 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             if "non-finite" in str(exc).lower() or "nonfinite" in str(exc).lower() or "inf" in str(exc).lower() or "nan" in str(exc).lower():
                 skip_reasons["non_finite_grad_norm"] += 1
                 optimizer.zero_grad(set_to_none=True)
+                consecutive_nonfinite_grad_windows += 1
+                if consecutive_nonfinite_grad_windows >= MAX_CONSECUTIVE_NONFINITE_GRAD_WINDOWS:
+                    raise RuntimeError(
+                        f"[mkv-lora] {consecutive_nonfinite_grad_windows} consecutive non-finite gradient windows! "
+                        f"Aborting to preserve GPU budget. skip_reasons={dict(skip_reasons)}"
+                    ) from exc
                 continue
             raise
         optimizer.step()
+        consecutive_nonfinite_grad_windows = 0
 
         completed_steps += 1
         mean_loss = accum_loss_val / float(valid_count)
         step_losses.append(mean_loss)
+        if accum_kl_count > 0:
+            step_kl_losses.append(accum_kl_val / float(accum_kl_count))
         if completed_steps % args.log_steps == 0 or completed_steps == 1 or completed_steps == max_steps:
             elapsed = time.time() - t_start
             print(
@@ -1007,7 +1114,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "quantize_kv_bits": list(q_bits_pool),
         "quantize_kv_bit_counts": dict(quantize_kv_bit_counts),
         "symbol_loss_weight": args.symbol_loss_weight,
+        "teacher_kl_weight": teacher_kl_weight,
+        "teacher_kl_temp": teacher_kl_temp,
+        "mean_kl_loss": round(sum(step_kl_losses) / len(step_kl_losses), 6) if step_kl_losses else None,
         **init_adapter_meta,
+        **teacher_adapter_meta,
         "examples_loaded": len(examples),
         "skip_reasons": dict(skip_reasons),
         "mem_off_max_abs_diff": mem_off_diff,
@@ -1056,6 +1167,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--quantize-kv-prob", type=float, default=0.5)
     p.add_argument("--quantize-kv-bits", default="8", help="Comma-separated QAT bitwidths from {8,4}, e.g. '8,4'")
     p.add_argument("--symbol-loss-weight", type=float, default=2.5)
+    p.add_argument("--teacher-kl-weight", type=float, default=0.0, help="Optional cross-scope text-RAG teacher KL distillation weight (Codex R11 Idea #3)")
+    p.add_argument("--teacher-kl-temp", type=float, default=1.0, help="Temperature for teacher KL distillation")
+    p.add_argument("--teacher-adapter", default="", help="Optional explicit frozen teacher adapter dir for --teacher-kl-weight > 0 (defaults to --init-adapter)")
     p.add_argument("--lora-r", type=int, default=16)
     p.add_argument("--lora-alpha", type=int, default=32)
     p.add_argument("--lora-dropout", type=float, default=0.05)

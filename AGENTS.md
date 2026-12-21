@@ -24,7 +24,7 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   `--mcp`, 1 MiB line cap, pure JSON-RPC stdout, fail-closed write gating,
   repo-scoped `mindfall_write` supersession, strict arg type validation,
   snapshot-pinned `mindfall_query`).
-- `src/memory_page.rs`: versioned page manifests, canonical **`MKKV` v1** binary wire codec (`KvQuantKind`, `MongrelKvLayerBlob`, `MongrelKvPageBlob`, `encode_mongrel_kv_blob`, `decode_mongrel_kv_blob`, `256 MiB` limit, all 8 `MongrelKvScope` IDs), shared `_mindfall_pages.lock` across `stage_and_publish` and `sweep_orphan_files_locked` (never deletes manifests), and `inspect_all_pages` with `mongrel_kv` manifest cross-checks (`--inspect-pages`, `--sweep-orphan-pages`).
+- `src/memory_page.rs`: versioned page manifests, canonical **`MKKV` v1** binary wire codec (`KvQuantKind`, `MongrelKvLayerBlob`, `MongrelKvPageBlob`, `encode_mongrel_kv_blob`, `decode_mongrel_kv_blob`, `256 MiB` limit, all 8 `MongrelKvScope` IDs), pure-Rust IEEE-754 `f16`/`bf16` conversion + `quantize_tensor_to_mkkv`/`dequantize_mkkv_tensor_to_f32`/`dequantize_mkkv_layer_to_f32` (`max_abs_diff = 0.0` Python→Rust parity), OS process-lifetime `File::try_lock()` (`PageStoreLockGuard`) across `stage_and_publish`, `recover_orphaned_blobs`, and `sweep_orphan_files_locked` (strict immutability, never deletes manifests), shared `verify_manifest_and_mkkv_blob` across `inspect_single_page` & `load_verified`, and `MongrelKvPrefixKeyInput` + `plan_authorized_kv_injection` (`--inspect-pages`, `--sweep-orphan-pages`, `--verify-mkkv-parity`, `--bench-mkkv-arm`).
 - `src/store.rs`: `MindfallStore` batched ingest, atomic bi-temporal
   supersession, fail-closed single-table `SearchRequest` translation, P0.5
   `_mindfall_embedder_fp.json` enforcement (`stored_embedding_dim()`,
@@ -86,7 +86,7 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
 - `tests/`: 10-test P0 correctness suite (`p0_correctness.rs`), plus protocol,
   retrieval, runtime, embedder/ingest, Codex regression, `reranker_tests.rs`,
   and Phase 0–7 contract/sprint suites (`phase0_contract_tests.rs` through
-  `phase5_6_sprint2_tests.rs`, `phase7_codegraph_mcp_tests.rs` — **`143/143`
+  `phase5_6_sprint2_tests.rs`, `phase7_codegraph_mcp_tests.rs` — **`144/144`
   Rust tests** across `23` test targets).
 - `train/`: strictly offline GPU training, dataset preparation, evaluation,
   failure attribution, and GGUF export scripts (`train_retriever_150m.py`,
@@ -101,8 +101,8 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   `build_v3_approach1_datasets.py`, `build_v3_counterfactual_dataset.py`,
   `build_v4_approach1_datasets.py`, `build_v5_counterfactual_dataset.py`,
   `squeeze_gguf_2d.py`, `memory_protocol.py`, `test_train_suite.py` —
-  **`107/107` passed with Torch on A100 (`10.265s`, `0` skipped, `0` errors);
-  bare `python3` without Torch: `59` passed / `48` skipped / `0` errors**).
+  **`110/110` passed with Torch+PEFT on A100 (`12.955s`, `0` skipped, `0` errors);
+  bare `python3` without Torch: `60` passed / `50` skipped / `0` errors**).
 - `data_scripts/`: commercial-clean, anti-leakage dataset builders and auditor.
 - `docs/`: architecture, protocol specification, verified benchmarks, and TriPi
   ARM64/NPU deployment guide.

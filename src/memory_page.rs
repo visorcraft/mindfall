@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{MindfallError, Result};
 use crate::kv_economics::{BoltKvGeometry, MongrelKvScope};
+use crate::segmented_kv::{validate_segmented_layout, KvSegmentKind, KvSegmentSpan};
+use crate::working_set::WorkingSetController;
 
 /// Canonical magic header for binary `MongrelKV` page payloads (`MKKV` v1).
 pub const MKKV_MAGIC: &[u8; 4] = b"MKKV";
@@ -516,12 +518,521 @@ pub struct PagePayload {
     pub latent_blob: Option<Vec<u8>>,
 }
 
-struct PageStoreLockGuard(PathBuf);
+struct PageStoreLockGuard(fs::File);
 
 impl Drop for PageStoreLockGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = self.0.unlock();
     }
+}
+
+/// Exact IEEE-754 BF16 -> FP32 widening.
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+/// Exact IEEE-754 FP32 -> BF16 round-to-nearest-even narrowing.
+pub fn f32_to_bf16(val: f32) -> u16 {
+    let u = val.to_bits();
+    let rounding_bias = 0x7FFFu32.wrapping_add((u >> 16) & 1);
+    (u.wrapping_add(rounding_bias) >> 16) as u16
+}
+
+/// Exact IEEE-754 binary16 (FP16) -> FP32 widening.
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1F) as u32;
+    let frac = (h & 0x03FF) as u32;
+    let bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut e = 1u32;
+            let mut f = frac;
+            while (f & 0x0400) == 0 {
+                f <<= 1;
+                e += 1;
+            }
+            f &= 0x03FF;
+            sign | ((127 - 15 + 1 - e) << 23) | (f << 13)
+        }
+    } else if exp == 0x1F {
+        sign | 0x7F80_0000 | (frac << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (frac << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// Exact IEEE-754 FP32 -> binary16 (FP16) round-to-nearest-even narrowing.
+pub fn f32_to_f16(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 31) as u16) << 15;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x007F_FFFF;
+    if exp == 0xFF {
+        return if frac != 0 {
+            sign | 0x7E00
+        } else {
+            sign | 0x7C00
+        };
+    }
+    let unb = exp - 127 + 15;
+    if unb >= 0x1F {
+        return sign | 0x7C00;
+    }
+    if unb <= 0 {
+        if unb < -10 {
+            return sign;
+        }
+        let mant = frac | 0x0080_0000;
+        let shift = (14 - unb) as u32;
+        let half_lsb = 1u32 << (shift - 1);
+        let rem_mask = (1u32 << shift) - 1;
+        let mut out = mant >> shift;
+        let rem = mant & rem_mask;
+        if rem > half_lsb || (rem == half_lsb && (out & 1) == 1) {
+            out += 1;
+        }
+        return sign | (out as u16);
+    }
+    let mut h_exp = unb as u16;
+    let mut h_frac = (frac >> 13) as u16;
+    let rem = frac & 0x1FFF;
+    if rem > 0x1000 || (rem == 0x1000 && (h_frac & 1) == 1) {
+        h_frac += 1;
+        if h_frac == 0x0400 {
+            h_frac = 0;
+            h_exp += 1;
+            if h_exp >= 0x1F {
+                return sign | 0x7C00;
+            }
+        }
+    }
+    sign | (h_exp << 10) | h_frac
+}
+
+/// Pack a contiguous FP32 tensor into canonical `MKKV` v1 `(data, scales_f16)` bytes,
+/// matching Python `pack_quantized_tensor` bit-for-bit.
+pub fn quantize_tensor_to_mkkv(values: &[f32], quant: KvQuantKind) -> Result<(Vec<u8>, Vec<u8>)> {
+    match quant {
+        KvQuantKind::Bf16 => {
+            let mut data = Vec::with_capacity(values.len() * 2);
+            for &v in values {
+                data.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+            }
+            Ok((data, Vec::new()))
+        }
+        KvQuantKind::Int8Group32 | KvQuantKind::Int4Group32 => {
+            if !values.len().is_multiple_of(32) {
+                return Err(MindfallError::Validation(format!(
+                    "MKKV {} element count {} must be divisible by group_size=32",
+                    quant.as_str(),
+                    values.len()
+                )));
+            }
+            let qmax = if quant == KvQuantKind::Int8Group32 {
+                127.0f32
+            } else {
+                7.0f32
+            };
+            let n_groups = values.len() / 32;
+            let data_cap = if quant == KvQuantKind::Int8Group32 {
+                values.len()
+            } else {
+                values.len() / 2
+            };
+            let mut data = Vec::with_capacity(data_cap);
+            let mut scales = Vec::with_capacity(n_groups * 2);
+            for grp in values.as_chunks::<32>().0 {
+                let amax = grp.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
+                let raw_scale = if amax > 0.0 { amax / qmax } else { 1.0 };
+                let s_bits = f32_to_f16(raw_scale);
+                scales.extend_from_slice(&s_bits.to_le_bytes());
+                let s_eff_raw = f16_to_f32(s_bits);
+                let s_eff = if s_eff_raw > 0.0 { s_eff_raw } else { 1.0 };
+                if quant == KvQuantKind::Int8Group32 {
+                    for &x in grp {
+                        let q = (x / s_eff).round_ties_even().clamp(-127.0, 127.0) as i8;
+                        data.push(q as u8);
+                    }
+                } else {
+                    for pair in grp.as_chunks::<2>().0 {
+                        let q0 = (pair[0] / s_eff).round_ties_even().clamp(-8.0, 7.0) as i8;
+                        let q1 = (pair[1] / s_eff).round_ties_even().clamp(-8.0, 7.0) as i8;
+                        let packed = ((q0 as u8) & 0x0F) | (((q1 as u8) & 0x0F) << 4);
+                        data.push(packed);
+                    }
+                }
+            }
+            Ok((data, scales))
+        }
+    }
+}
+
+/// Unpack canonical `MKKV` v1 `(data, scales_f16)` bytes into FP32 values,
+/// matching Python `unpack_quantized_tensor` bit-for-bit.
+pub fn dequantize_mkkv_tensor_to_f32(
+    data: &[u8],
+    scales_f16: &[u8],
+    quant: KvQuantKind,
+    n_elements: usize,
+) -> Result<Vec<f32>> {
+    match quant {
+        KvQuantKind::Bf16 => {
+            if data.len() != n_elements * 2 || !scales_f16.is_empty() {
+                return Err(MindfallError::Validation(format!(
+                    "MKKV bf16 buffer length mismatch (data={}, scales={}, expected {}/0)",
+                    data.len(),
+                    scales_f16.len(),
+                    n_elements * 2
+                )));
+            }
+            let mut out = Vec::with_capacity(n_elements);
+            for c in data.as_chunks::<2>().0 {
+                out.push(bf16_to_f32(u16::from_le_bytes([c[0], c[1]])));
+            }
+            Ok(out)
+        }
+        KvQuantKind::Int8Group32 => {
+            if !n_elements.is_multiple_of(32) {
+                return Err(MindfallError::Validation(
+                    "MKKV int8_g32 n_elements must be divisible by 32".into(),
+                ));
+            }
+            let n_groups = n_elements / 32;
+            if data.len() != n_elements || scales_f16.len() != n_groups * 2 {
+                return Err(MindfallError::Validation(format!(
+                    "MKKV int8_g32 buffer length mismatch (data={}, scales={}, expected {}/{})",
+                    data.len(),
+                    scales_f16.len(),
+                    n_elements,
+                    n_groups * 2
+                )));
+            }
+            let mut out = Vec::with_capacity(n_elements);
+            for (g_idx, grp) in data.as_chunks::<32>().0.iter().enumerate() {
+                let s_bits = u16::from_le_bytes([scales_f16[g_idx * 2], scales_f16[g_idx * 2 + 1]]);
+                let scale = f16_to_f32(s_bits);
+                for &b in grp {
+                    out.push((b as i8 as f32) * scale);
+                }
+            }
+            Ok(out)
+        }
+        KvQuantKind::Int4Group32 => {
+            if !n_elements.is_multiple_of(32) {
+                return Err(MindfallError::Validation(
+                    "MKKV int4_g32 n_elements must be divisible by 32".into(),
+                ));
+            }
+            let n_groups = n_elements / 32;
+            if data.len() != n_elements / 2 || scales_f16.len() != n_groups * 2 {
+                return Err(MindfallError::Validation(format!(
+                    "MKKV int4_g32 buffer length mismatch (data={}, scales={}, expected {}/{})",
+                    data.len(),
+                    scales_f16.len(),
+                    n_elements / 2,
+                    n_groups * 2
+                )));
+            }
+            let mut out = Vec::with_capacity(n_elements);
+            for (g_idx, grp) in data.as_chunks::<16>().0.iter().enumerate() {
+                let s_bits = u16::from_le_bytes([scales_f16[g_idx * 2], scales_f16[g_idx * 2 + 1]]);
+                let scale = f16_to_f32(s_bits);
+                for &packed in grp {
+                    let lo_raw = (packed & 0x0F) as i8;
+                    let hi_raw = ((packed >> 4) & 0x0F) as i8;
+                    let lo = if lo_raw >= 8 { lo_raw - 16 } else { lo_raw };
+                    let hi = if hi_raw >= 8 { hi_raw - 16 } else { hi_raw };
+                    out.push((lo as f32) * scale);
+                    out.push((hi as f32) * scale);
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Dequantize both K and V tensors for one decoded `MKKV` v1 layer blob.
+pub fn dequantize_mkkv_layer_to_f32(
+    layer: &MongrelKvLayerBlob,
+    quant: KvQuantKind,
+    n_tokens: u32,
+    n_kv_heads: u16,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let n_el = (n_tokens as usize)
+        .checked_mul(n_kv_heads as usize)
+        .and_then(|v| v.checked_mul(layer.head_dim as usize))
+        .ok_or_else(|| MindfallError::Validation("MKKV layer element count overflow".into()))?;
+    let k = dequantize_mkkv_tensor_to_f32(&layer.k_data, &layer.k_scales_f16, quant, n_el)?;
+    let v = dequantize_mkkv_tensor_to_f32(&layer.v_data, &layer.v_scales_f16, quant, n_el)?;
+    Ok((k, v))
+}
+
+/// Cross-check a `MemoryPageManifest` against an optional `.lat` payload (Codex R11 P2-01).
+pub fn verify_manifest_and_mkkv_blob(
+    manifest: &MemoryPageManifest,
+    latent_opt: Option<&[u8]>,
+) -> Result<Option<MongrelKvPageBlob>> {
+    if manifest.representation_kind == "mongrel_kv" && latent_opt.is_none() {
+        return Err(MindfallError::Validation(
+            "mongrel_kv manifest missing .lat payload".into(),
+        ));
+    }
+    let Some(latent) = latent_opt else {
+        return Ok(None);
+    };
+    // Validate MKKV v1 strictly for `mongrel_kv` manifests or any blob carrying MKKV magic.
+    if manifest.representation_kind != "mongrel_kv" && !latent.starts_with(MKKV_MAGIC) {
+        return Ok(None);
+    }
+    let blob = decode_mongrel_kv_blob(latent)?;
+    manifest.validate_mongrel_kv_scope(blob.scope)?;
+    let exp_quant = match blob.quant {
+        KvQuantKind::Bf16 => "none",
+        KvQuantKind::Int8Group32 => "int8_g32",
+        KvQuantKind::Int4Group32 => "int4_g32",
+    };
+    if manifest.quantization != exp_quant {
+        return Err(MindfallError::Validation(format!(
+            "manifest quantization '{}' != MKKV header '{exp_quant}'",
+            manifest.quantization
+        )));
+    }
+    let exp_dtype = match blob.quant {
+        KvQuantKind::Bf16 => "bf16",
+        KvQuantKind::Int8Group32 => "int8",
+        KvQuantKind::Int4Group32 => "int4",
+    };
+    if manifest.dtype != exp_dtype {
+        return Err(MindfallError::Validation(format!(
+            "manifest dtype '{}' != MKKV header '{exp_dtype}'",
+            manifest.dtype
+        )));
+    }
+    let exp_shape = vec![
+        blob.layers.len(),
+        blob.n_tokens as usize,
+        blob.n_kv_heads as usize,
+    ];
+    if manifest.shape != exp_shape {
+        return Err(MindfallError::Validation(format!(
+            "manifest shape {:?} != MKKV header {:?}",
+            manifest.shape, exp_shape
+        )));
+    }
+    Ok(Some(blob))
+}
+
+/// Canonical inputs uniquely identifying an authorized exact-prefix MongrelKV cache entry (Codex Idea #4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MongrelKvPrefixKeyInput {
+    pub tenant_id: i64,
+    pub repo_id: i64,
+    pub snapshot_epoch: u64,
+    pub policy_generation: u64,
+    /// Ordered `(memory_id, revision_id, content_hash)` tuples of retained evidence blocks.
+    pub ordered_revisions: Vec<(i64, i64, String)>,
+    pub tokenizer_fingerprint: String,
+    pub model_fingerprint: String,
+    pub adapter_fingerprint: Option<String>,
+    pub scope: MongrelKvScope,
+    pub quant: KvQuantKind,
+    pub position_contract: String,
+}
+
+impl MongrelKvPrefixKeyInput {
+    /// Compute the deterministic SHA-256 hex exact-prefix cache key.
+    pub fn compute_hex(&self) -> Result<String> {
+        let bytes = serde_json::to_vec(self)?;
+        Ok(sha256_bytes_hex(&bytes))
+    }
+}
+
+/// One authorized resident KV page slot inside an `AuthorizedKvInjectionPlan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedKvPageSlot {
+    pub page_ref: String,
+    pub memory_id: i64,
+    pub revision_id: i64,
+    pub token_start: usize,
+    pub token_len: usize,
+    pub blob_bytes: usize,
+    pub content_hash: String,
+}
+
+/// Fail-closed injection plan uniting exact-prefix cache keying, segmented-KV layout
+/// checks, and pin-aware working-set residency accounting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedKvInjectionPlan {
+    pub prefix_key: String,
+    pub total_evidence_tokens: usize,
+    pub total_blob_bytes: usize,
+    pub slots: Vec<AuthorizedKvPageSlot>,
+    pub segments: Vec<KvSegmentSpan>,
+}
+
+/// Authorize, verify, lay out, and admit ordered `MKKV` v1 pages into `WorkingSetController`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_authorized_kv_injection(
+    store: &MemoryPageStore,
+    working_set: &mut WorkingSetController,
+    page_refs: &[String],
+    req_tenant: i64,
+    req_repo: i64,
+    snapshot_epoch: u64,
+    min_policy_gen: u64,
+    now_ns: i64,
+    expected_tokenizer_fp: &str,
+    expected_model_fp: &str,
+    expected_adapter_fp: Option<&str>,
+    expected_scope: MongrelKvScope,
+    expected_quant: KvQuantKind,
+    system_tokens: usize,
+    query_tokens: usize,
+) -> Result<AuthorizedKvInjectionPlan> {
+    let mut loaded: Vec<(MemoryPageManifest, Vec<u8>, MongrelKvPageBlob)> =
+        Vec::with_capacity(page_refs.len());
+    for pref in page_refs {
+        let (manifest, lat_bytes) = store.load_verified(
+            pref,
+            expected_tokenizer_fp,
+            expected_model_fp,
+            PageTransport::Latent,
+        )?;
+        if manifest.principal_scope != (req_tenant, req_repo) {
+            return Err(MindfallError::Authorization(format!(
+                "KV page {pref} scope {:?} does not match requested ({req_tenant}, {req_repo})",
+                manifest.principal_scope
+            )));
+        }
+        if manifest.policy_generation < min_policy_gen {
+            return Err(MindfallError::Authorization(format!(
+                "KV page {pref} policy_generation {} revoked (min {min_policy_gen})",
+                manifest.policy_generation
+            )));
+        }
+        if now_ns < manifest.valid_from_ts || now_ns > manifest.valid_to_ts {
+            return Err(MindfallError::Authorization(format!(
+                "KV page {pref} not valid at timestamp {now_ns} ([{}, {}])",
+                manifest.valid_from_ts, manifest.valid_to_ts
+            )));
+        }
+        if manifest.adapter_fingerprint.as_deref() != expected_adapter_fp {
+            return Err(MindfallError::Validation(format!(
+                "KV page {pref} adapter_fingerprint mismatch"
+            )));
+        }
+        let blob =
+            verify_manifest_and_mkkv_blob(&manifest, Some(&lat_bytes))?.ok_or_else(|| {
+                MindfallError::Validation(format!("KV page {pref} missing MKKV payload"))
+            })?;
+        if blob.scope != expected_scope || blob.quant != expected_quant {
+            return Err(MindfallError::Validation(format!(
+                "KV page {pref} ({}/{}) does not match expected ({}/{})",
+                blob.scope.as_str(),
+                blob.quant.as_str(),
+                expected_scope.as_str(),
+                expected_quant.as_str()
+            )));
+        }
+        loaded.push((manifest, lat_bytes, blob));
+    }
+
+    let mut segments = Vec::new();
+    let mut cursor = 0usize;
+    if system_tokens > 0 {
+        segments.push(KvSegmentSpan {
+            kind: KvSegmentKind::System,
+            token_start: cursor,
+            token_len: system_tokens,
+        });
+        cursor = cursor.saturating_add(system_tokens);
+    }
+    if query_tokens > 0 {
+        segments.push(KvSegmentSpan {
+            kind: KvSegmentKind::Query,
+            token_start: cursor,
+            token_len: query_tokens,
+        });
+        cursor = cursor.saturating_add(query_tokens);
+    }
+    let mut slots = Vec::with_capacity(loaded.len());
+    let mut ordered_revisions = Vec::with_capacity(loaded.len());
+    let mut total_evidence_tokens = 0usize;
+    let mut total_blob_bytes = 0usize;
+    let mut pos_contract = String::new();
+    for (manifest, lat_bytes, blob) in &loaded {
+        let t_len = blob.n_tokens as usize;
+        segments.push(KvSegmentSpan {
+            kind: KvSegmentKind::EvidenceBlock {
+                memory_id: manifest.memory_id,
+                principal_id: req_tenant,
+            },
+            token_start: cursor,
+            token_len: t_len,
+        });
+        slots.push(AuthorizedKvPageSlot {
+            page_ref: manifest.payload_reference.clone(),
+            memory_id: manifest.memory_id,
+            revision_id: manifest.revision_id,
+            token_start: cursor,
+            token_len: t_len,
+            blob_bytes: lat_bytes.len(),
+            content_hash: manifest.content_hash.clone(),
+        });
+        ordered_revisions.push((
+            manifest.memory_id,
+            manifest.revision_id,
+            manifest.content_hash.clone(),
+        ));
+        if pos_contract.is_empty() {
+            pos_contract = manifest.position_contract.clone();
+        }
+        cursor = cursor.saturating_add(t_len);
+        total_evidence_tokens = total_evidence_tokens.saturating_add(t_len);
+        total_blob_bytes = total_blob_bytes.saturating_add(lat_bytes.len());
+    }
+    validate_segmented_layout(&segments, req_tenant)?;
+
+    let prefix_key = MongrelKvPrefixKeyInput {
+        tenant_id: req_tenant,
+        repo_id: req_repo,
+        snapshot_epoch,
+        policy_generation: min_policy_gen,
+        ordered_revisions,
+        tokenizer_fingerprint: expected_tokenizer_fp.to_string(),
+        model_fingerprint: expected_model_fp.to_string(),
+        adapter_fingerprint: expected_adapter_fp.map(str::to_string),
+        scope: expected_scope,
+        quant: expected_quant,
+        position_contract: pos_contract,
+    }
+    .compute_hex()?;
+
+    // Admit verified pages only after ALL authorization, integrity, and layout checks succeed.
+    for slot in &slots {
+        let cache_key = format!(
+            "mkkv:{req_tenant}:{req_repo}:{}:{}",
+            slot.page_ref, slot.revision_id
+        );
+        working_set.admit(
+            cache_key,
+            slot.blob_bytes,
+            req_tenant.max(0) as u64,
+            1,
+            false,
+        )?;
+    }
+
+    Ok(AuthorizedKvInjectionPlan {
+        prefix_key,
+        total_evidence_tokens,
+        total_blob_bytes,
+        slots,
+        segments,
+    })
 }
 
 /// Directory-backed immutable staging store for versioned memory pages (P4.3).
@@ -590,29 +1101,38 @@ impl MemoryPageStore {
     }
 
     /// Acquire the exclusive cross-process page-store lock (`_mindfall_pages.lock`)
-    /// with a bounded retry so concurrent publish and maintenance serialize cleanly (Codex R10B P1-02).
+    /// using OS process-lifetime `File::try_lock()` so a crashed publisher never leaves
+    /// a stale lockfile (Codex R11 P2-01).
     fn acquire_page_store_lock(&self) -> Result<PageStoreLockGuard> {
         let lock_path = self.root.join("_mindfall_pages.lock");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| {
+                MindfallError::Runtime(format!(
+                    "page store lock unavailable ({}): {e}",
+                    lock_path.display()
+                ))
+            })?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
         loop {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(_file) => return Ok(PageStoreLockGuard(lock_path)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            match file.try_lock() {
+                Ok(()) => return Ok(PageStoreLockGuard(file)),
+                Err(std::fs::TryLockError::WouldBlock) => {
                     if std::time::Instant::now() >= deadline {
                         return Err(MindfallError::Runtime(format!(
-                            "page store lock busy ({}): {e}",
+                            "page store lock busy ({})",
                             lock_path.display()
                         )));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                Err(e) => {
+                Err(std::fs::TryLockError::Error(e)) => {
                     return Err(MindfallError::Runtime(format!(
-                        "page store lock unavailable ({}): {e}",
+                        "page store lock error ({}): {e}",
                         lock_path.display()
                     )));
                 }
@@ -620,7 +1140,9 @@ impl MemoryPageStore {
         }
     }
 
-    /// Stage immutable payloads and atomically publish the manifest under the shared store lock (P4.3, R10B P1-02).
+    /// Stage immutable payloads and atomically publish the manifest under the shared store lock (P4.3, R10B P1-02, R11 P1-03).
+    ///
+    /// Fails closed if any file for `manifest.payload_reference` already exists (strict immutability).
     pub fn stage_and_publish(
         &self,
         manifest: &MemoryPageManifest,
@@ -628,6 +1150,21 @@ impl MemoryPageStore {
     ) -> Result<()> {
         validate_safe_ref(&manifest.payload_reference)?;
         let _lock = self.acquire_page_store_lock()?;
+        let raw_path = self
+            .root
+            .join(format!("{}.raw", manifest.payload_reference));
+        let lat_path = self
+            .root
+            .join(format!("{}.lat", manifest.payload_reference));
+        let man_path = self
+            .root
+            .join(format!("{}.manifest.json", manifest.payload_reference));
+        if raw_path.exists() || lat_path.exists() || man_path.exists() {
+            return Err(MindfallError::Validation(format!(
+                "page reference '{}' already exists (immutable page store refuses overwrite)",
+                manifest.payload_reference
+            )));
+        }
         let raw_hash = sha256_bytes_hex(&payload.raw_bytes);
         if raw_hash != manifest.content_hash {
             return Err(MindfallError::Validation(format!(
@@ -655,20 +1192,11 @@ impl MemoryPageStore {
             )));
         }
 
-        let raw_path = self
-            .root
-            .join(format!("{}.raw", manifest.payload_reference));
         Self::write_atomic(&raw_path, &payload.raw_bytes)?;
         if let Some(ref latent) = payload.latent_blob {
-            let lat_path = self
-                .root
-                .join(format!("{}.lat", manifest.payload_reference));
             Self::write_atomic(&lat_path, latent)?;
         }
         let json = serde_json::to_vec_pretty(manifest)?;
-        let man_path = self
-            .root
-            .join(format!("{}.manifest.json", manifest.payload_reference));
         Self::write_atomic(&man_path, &json)?;
         Ok(())
     }
@@ -744,14 +1272,17 @@ impl MemoryPageStore {
                         "page {page_ref} has no latent transport blob"
                     ))
                 })?;
+                // Codex R11 P2-01: enforce shared MKKV v1 + manifest metadata validation on load.
+                verify_manifest_and_mkkv_blob(&manifest, Some(&lat))?;
                 Ok((manifest, lat))
             }
         }
     }
 
     /// Sweep orphaned `*.tmp` files and unreferenced page blobs while retaining every
-    /// blob referenced by `active_refs` (P4.3).
+    /// blob referenced by `active_refs` under the shared store lock (P4.3, R11 P1-03).
     pub fn recover_orphaned_blobs(&self, active_refs: &HashSet<String>) -> Result<usize> {
+        let _guard = self.acquire_page_store_lock()?;
         self.recover_orphaned_blobs_inner(active_refs, true)
     }
 
@@ -971,66 +1502,15 @@ impl MemoryPageStore {
             return fail(entry, "combined payload checksum mismatch".into());
         }
 
-        if manifest.representation_kind == "mongrel_kv" && latent_opt.is_none() {
-            return fail(entry, "mongrel_kv manifest missing .lat payload".into());
-        }
-
-        if let Some(ref latent) = latent_opt {
-            match decode_mongrel_kv_blob(latent) {
-                Ok(blob) => {
-                    if let Err(err) = manifest.validate_mongrel_kv_scope(blob.scope) {
-                        return fail(entry, err.to_string());
-                    }
-                    // Codex R10B P2-02: cross-check manifest representation metadata against decoded MKKV header.
-                    let exp_quant = match blob.quant {
-                        KvQuantKind::Bf16 => "none",
-                        KvQuantKind::Int8Group32 => "int8_g32",
-                        KvQuantKind::Int4Group32 => "int4_g32",
-                    };
-                    if manifest.quantization != exp_quant {
-                        return fail(
-                            entry,
-                            format!(
-                                "manifest quantization '{}' != MKKV header '{exp_quant}'",
-                                manifest.quantization
-                            ),
-                        );
-                    }
-                    let exp_dtype = match blob.quant {
-                        KvQuantKind::Bf16 => "bf16",
-                        KvQuantKind::Int8Group32 => "int8",
-                        KvQuantKind::Int4Group32 => "int4",
-                    };
-                    if manifest.dtype != exp_dtype {
-                        return fail(
-                            entry,
-                            format!(
-                                "manifest dtype '{}' != MKKV header '{exp_dtype}'",
-                                manifest.dtype
-                            ),
-                        );
-                    }
-                    let exp_shape = vec![
-                        blob.layers.len(),
-                        blob.n_tokens as usize,
-                        blob.n_kv_heads as usize,
-                    ];
-                    if manifest.shape != exp_shape {
-                        return fail(
-                            entry,
-                            format!(
-                                "manifest shape {:?} != MKKV header {:?}",
-                                manifest.shape, exp_shape
-                            ),
-                        );
-                    }
-                    entry.mkkv_scope = Some(blob.scope.as_str().to_string());
-                    entry.mkkv_quant = Some(blob.quant.as_str().to_string());
-                    entry.mkkv_tokens = Some(blob.n_tokens);
-                    entry.layer_count = Some(blob.layers.len());
-                }
-                Err(err) => return fail(entry, format!("invalid MKKV blob: {err}")),
+        match verify_manifest_and_mkkv_blob(&manifest, latent_opt.as_deref()) {
+            Ok(Some(blob)) => {
+                entry.mkkv_scope = Some(blob.scope.as_str().to_string());
+                entry.mkkv_quant = Some(blob.quant.as_str().to_string());
+                entry.mkkv_tokens = Some(blob.n_tokens);
+                entry.layer_count = Some(blob.layers.len());
             }
+            Ok(None) => {}
+            Err(err) => return fail(entry, err.to_string()),
         }
         entry.ok = true;
         entry

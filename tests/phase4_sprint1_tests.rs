@@ -583,21 +583,46 @@ fn p43_mkkv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
     bytes[25] ^= 0xFF;
     fs::write(&lat_path, &bytes).unwrap();
 
-    // P2-12: Active maintenance lockfile causes sweep_orphan_files_locked to fail closed.
+    // P2-12 / Codex R11 P2-01: Active OS File::try_lock() blocks sweep_orphan_files_locked and auto-releases on drop.
     let lock_path = dir.path().join("_mindfall_pages.lock");
-    fs::write(&lock_path, b"held").unwrap();
+    let held_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    held_lock.try_lock().unwrap();
     assert!(store.sweep_orphan_files_locked().is_err());
-    fs::remove_file(&lock_path).unwrap();
+    drop(held_lock);
     assert_eq!(store.sweep_orphan_files_locked().unwrap(), (0, 1));
-    assert!(!lock_path.exists());
 
-    // Codex R10B P2-02: manifest metadata mismatch (quantization/shape/missing .lat) fails closed.
+    // Codex R11 P1-03: stage_and_publish enforces strict immutability (refuses overwrite).
+    let raw_p1 = fs::read(dir.path().join("p_mkkv_1.raw")).unwrap();
+    let lat_p1 = fs::read(dir.path().join("p_mkkv_1.lat")).unwrap();
+    let man_p1: MemoryPageManifest =
+        serde_json::from_slice(&fs::read(dir.path().join("p_mkkv_1.manifest.json")).unwrap())
+            .unwrap();
+    assert!(store
+        .stage_and_publish(
+            &man_p1,
+            &PagePayload {
+                raw_bytes: raw_p1.clone(),
+                latent_blob: Some(lat_p1.clone()),
+            },
+        )
+        .is_err());
+
+    // Codex R10B P2-02 & R11 P2-01: manifest metadata mismatch fails BOTH inspect AND load_verified.
     let man_path = dir.path().join("p_mkkv_1.manifest.json");
     let orig_man = fs::read_to_string(&man_path).unwrap();
     let mut bad_man: serde_json::Value = serde_json::from_str(&orig_man).unwrap();
     bad_man["quantization"] = serde_json::json!("int4_g32");
     fs::write(&man_path, serde_json::to_vec_pretty(&bad_man).unwrap()).unwrap();
     assert_eq!(store.inspect_all_pages().unwrap().invalid_pages, 1);
+    assert!(store
+        .load_verified("p_mkkv_1", "tok-v1", "bolt-e4b", PageTransport::Latent)
+        .is_err());
     fs::write(&man_path, &orig_man).unwrap();
     // Missing .lat for representation_kind=mongrel_kv fails closed even with valid raw checksum.
     let raw_bytes = fs::read(dir.path().join("p_mkkv_1.raw")).unwrap();
@@ -615,4 +640,89 @@ fn p43_mkkv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
     // Sweep NEVER deletes .manifest.json files (Codex R10B P1-02).
     assert_eq!(store.sweep_orphan_files_locked().unwrap().1, 2);
     assert!(dir.path().join("p_mkkv_missing_lat.manifest.json").exists());
+
+    // Backlog #1 & #2: Pure-Rust MKKV quant/dequant roundtrip + authorized exact-prefix KV injection plan.
+    use mindfall::memory_page::{
+        dequantize_mkkv_tensor_to_f32, plan_authorized_kv_injection, quantize_tensor_to_mkkv,
+    };
+    use mindfall::working_set::{WorkingSetBudget, WorkingSetController};
+
+    let vals: Vec<f32> = (0..64).map(|i| ((i as f32) - 32.0) * 0.05).collect();
+    for (q, tol) in [
+        (KvQuantKind::Bf16, 0.02f32),
+        (KvQuantKind::Int8Group32, 0.03f32),
+        (KvQuantKind::Int4Group32, 0.35f32),
+    ] {
+        let (d, s) = quantize_tensor_to_mkkv(&vals, q).unwrap();
+        let rec = dequantize_mkkv_tensor_to_f32(&d, &s, q, vals.len()).unwrap();
+        let max_d = vals
+            .iter()
+            .zip(rec.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_d < tol, "quant {q:?} max_d={max_d} >= {tol}");
+    }
+
+    let mut ws = WorkingSetController::new(WorkingSetBudget {
+        max_bytes: 1024 * 1024,
+        max_entries: 16,
+    });
+    let plan = plan_authorized_kv_injection(
+        &store,
+        &mut ws,
+        &["p_mkkv_1".to_string()],
+        man_p1.principal_scope.0,
+        man_p1.principal_scope.1,
+        7,
+        man_p1.policy_generation,
+        man_p1.valid_from_ts,
+        &man_p1.tokenizer_fingerprint,
+        &man_p1.model_fingerprint,
+        man_p1.adapter_fingerprint.as_deref(),
+        MongrelKvScope::FaPlus22,
+        KvQuantKind::Int8Group32,
+        4,
+        8,
+    )
+    .unwrap();
+    assert_eq!(plan.slots.len(), 1);
+    assert_eq!(plan.total_evidence_tokens, 2);
+    assert_eq!(ws.len(), 1);
+    // Cross-tenant or revoked policy_generation fails closed without admitting.
+    assert!(plan_authorized_kv_injection(
+        &store,
+        &mut ws,
+        &["p_mkkv_1".to_string()],
+        man_p1.principal_scope.0 + 99,
+        man_p1.principal_scope.1,
+        7,
+        man_p1.policy_generation,
+        man_p1.valid_from_ts,
+        &man_p1.tokenizer_fingerprint,
+        &man_p1.model_fingerprint,
+        man_p1.adapter_fingerprint.as_deref(),
+        MongrelKvScope::FaPlus22,
+        KvQuantKind::Int8Group32,
+        4,
+        8,
+    )
+    .is_err());
+    assert!(plan_authorized_kv_injection(
+        &store,
+        &mut ws,
+        &["p_mkkv_1".to_string()],
+        man_p1.principal_scope.0,
+        man_p1.principal_scope.1,
+        7,
+        man_p1.policy_generation + 1,
+        man_p1.valid_from_ts,
+        &man_p1.tokenizer_fingerprint,
+        &man_p1.model_fingerprint,
+        man_p1.adapter_fingerprint.as_deref(),
+        MongrelKvScope::FaPlus22,
+        KvQuantKind::Int8Group32,
+        4,
+        8,
+    )
+    .is_err());
 }

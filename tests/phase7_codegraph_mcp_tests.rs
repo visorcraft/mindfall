@@ -1532,6 +1532,40 @@ fn p05_cli_embedder_fingerprint_enforcement_and_explicit_migration() {
     assert!(legacy_store
         .check_or_persist_embedder_fingerprint(&hfp, true)
         .unwrap());
+    // Codex R11 P1-04: populated store with existing fingerprint refuses incompatible relabeling even with allow_migrate=true.
+    let mut drifted_hfp = hfp.clone();
+    drifted_hfp.model_version = "99".into();
+    assert!(legacy_store
+        .check_or_persist_embedder_fingerprint(&drifted_hfp, true)
+        .is_err());
+    // Neural embedder fingerprint missing hashes fails closed.
+    let mut missing_sha = hfp.clone();
+    missing_sha.provider_id = "mindfall-candle-bert".into();
+    missing_sha.weights_sha256 = None;
+    assert!(missing_sha.validate_compatible(&missing_sha).is_err());
+
+    // Codex R11 P2-02: SCIP symbol with >64 documentation entries fails closed.
+    let too_many_docs = ScipIndex {
+        project_root: "file:///r".into(),
+        tool_name: "ra".into(),
+        tool_version: "1".into(),
+        documents: vec![ScipDocument {
+            relative_path: "src/a.rs".into(),
+            language: "rust".into(),
+            occurrences: vec![],
+            symbols: vec![mindfall::scip::ScipSymbolInfo {
+                symbol: "sym::doc_bomb().".into(),
+                documentation: vec!["d".into(); 65],
+                relationships: vec![],
+                display_name: "doc_bomb".into(),
+                enclosing_symbol: String::new(),
+            }],
+        }],
+        external_symbols: vec![],
+    };
+    let encoded_bomb = encode_scip_index(&too_many_docs);
+    assert!(decode_scip_index(&encoded_bomb).is_err());
+
     // Codex R10B P1-04: in-lock reconcile_edges_atomic_checked refuses clearing open edges when allow_clear=false.
     insert_edge_batch(
         &legacy_store,

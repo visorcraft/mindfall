@@ -479,3 +479,80 @@ pub fn verify_answer(
         elapsed_us: t0.elapsed().as_micros() as u64,
     }
 }
+
+/// Summary produced by `CitationAllowlistTrie::audit_answer_citations`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CitationTrieAudit {
+    pub valid_citations: Vec<i64>,
+    pub unauthorized_citations: Vec<i64>,
+    pub malformed_count: usize,
+}
+
+/// Byte-level prefix trie constraining generated `[mem:<ID>]` citations strictly to
+/// retained authorized memory IDs (Codex R11 Idea #2).
+#[derive(Debug, Clone, Default)]
+pub struct CitationAllowlistTrie {
+    allowed_spans: BTreeSet<String>,
+    allowed_ids: BTreeSet<i64>,
+}
+
+impl CitationAllowlistTrie {
+    pub fn from_retained_ids(ids: &[i64]) -> Self {
+        let mut allowed_spans = BTreeSet::new();
+        let mut allowed_ids = BTreeSet::new();
+        for &id in ids {
+            if id >= 0 {
+                allowed_ids.insert(id);
+                allowed_spans.insert(format!("[mem:{id}]"));
+            }
+        }
+        Self {
+            allowed_spans,
+            allowed_ids,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.allowed_ids.is_empty()
+    }
+
+    /// Return true iff `prefix` is a valid prefix of at least one allowed `[mem:<ID>]` span.
+    pub fn accepts_prefix(&self, prefix: &str) -> bool {
+        self.allowed_spans.iter().any(|s| s.starts_with(prefix))
+    }
+
+    /// Return true iff `span` matches an exact allowed `[mem:<ID>]` citation.
+    pub fn is_complete_valid(&self, span: &str) -> bool {
+        self.allowed_spans.contains(span)
+    }
+
+    /// Audit all `[mem:...` occurrences inside `text` against the allowlist.
+    pub fn audit_answer_citations(&self, text: &str) -> CitationTrieAudit {
+        let mut audit = CitationTrieAudit::default();
+        let mut rest = text;
+        while let Some(pos) = rest.find("[mem:") {
+            let after = &rest[pos..];
+            let Some(close_rel) = after.find(']') else {
+                audit.malformed_count += 1;
+                break;
+            };
+            let span = &after[..=close_rel];
+            let inner = &after[5..close_rel];
+            if !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(id) = inner.parse::<i64>() {
+                    if self.allowed_spans.contains(span) {
+                        audit.valid_citations.push(id);
+                    } else {
+                        audit.unauthorized_citations.push(id);
+                    }
+                } else {
+                    audit.malformed_count += 1;
+                }
+            } else {
+                audit.malformed_count += 1;
+            }
+            rest = &after[close_rel + 1..];
+        }
+        audit
+    }
+}

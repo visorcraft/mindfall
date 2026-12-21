@@ -795,7 +795,14 @@ impl MindfallStore {
             match existing.validate_compatible(fp) {
                 Ok(()) => return Ok(false),
                 Err(err) if !allow_migrate => return Err(err),
-                Err(_) => {}
+                Err(err) => {
+                    // Codex R11 P1-04: never silently relabel existing vectors in a populated store.
+                    if self.has_any_memory()? {
+                        return Err(MindfallError::Validation(format!(
+                            "cannot relabel vectors in a populated store with an incompatible embedder fingerprint ({err}); create a fresh store and re-index"
+                        )));
+                    }
+                }
             }
         } else if !allow_migrate && self.has_any_memory()? {
             return Err(MindfallError::Validation(

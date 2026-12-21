@@ -90,13 +90,17 @@ def quantize_dequantize_kv(
 ) -> torch.Tensor:
     """Per-group symmetric FAKE quantization for K/V tensors (bits in {4, 8, 16}).
 
-    Not packed Q4_0 execution; measures simulated rounding sensitivity only.
+    Matches canonical `MKKV` v1 wire codec (`export_mongrel_kv_golden.py` /
+    `src/memory_page.rs`) bit-for-bit:
+    - `bits=16`: round-to-nearest-even BF16 precision.
+    - `bits in {4, 8}`: FP16-rounded per-group scale (`amax / qmax`, fallback `1.0`),
+      clamped to `[-127, 127]` (INT8) or `[-8, 7]` (INT4), ties-to-even rounding.
     """
+    orig_dtype = tensor.dtype
     if bits == 16:
-        return tensor
+        return tensor.to(torch.bfloat16).to(orig_dtype)
     if bits not in (4, 8):
         raise ValueError(f"Unsupported quantization bits={bits}; expected 4, 8, or 16")
-    orig_dtype = tensor.dtype
     x = tensor.float()
     last = x.shape[-1]
     if last % group_size != 0:
@@ -107,14 +111,62 @@ def quantize_dequantize_kv(
         x_pad = x
     shape_g = (*x_pad.shape[:-1], x_pad.shape[-1] // group_size, group_size)
     xg = x_pad.view(shape_g)
-    qmax = float((1 << (bits - 1)) - 1)  # 7 for 4-bit, 127 for 8-bit
-    amax = xg.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
-    scale = amax / qmax
-    q = torch.round(xg / scale).clamp(-qmax, qmax)
-    dq = (q * scale).view_as(x_pad)
+    qmax = 127.0 if bits == 8 else 7.0
+    qmin = -127.0 if bits == 8 else -8.0
+    amax = xg.abs().amax(dim=-1, keepdim=True)
+    scales_f32 = torch.where(amax > 0.0, amax / qmax, torch.ones_like(amax))
+    scales_f16 = scales_f32.to(torch.float16).float()
+    eff_scales = torch.where(scales_f16 > 0.0, scales_f16, torch.ones_like(scales_f16))
+    # torch.round uses round-half-to-even, matching np.rint and Rust round_ties_even.
+    q = torch.round(xg / eff_scales).clamp(qmin, qmax)
+    dq = (q * eff_scales).view_as(x_pad)
     if pad > 0:
         dq = dq[..., :last]
     return dq.to(orig_dtype)
+
+
+def parse_layer_bits_spec(spec: str) -> Dict[int, int]:
+    """Parse per-layer bitwidth overrides like `'23:16,5:8,11:8,17:8'`."""
+    out: Dict[int, int] = {}
+    s = str(spec or "").strip()
+    if not s:
+        return out
+    for part in s.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if ":" not in tok:
+            raise ValueError(f"Invalid layer:bits entry {tok!r} in {spec!r}")
+        lid_s, bits_s = tok.split(":", 1)
+        lid = int(lid_s.strip())
+        bits = int(bits_s.strip())
+        if lid < 0 or lid >= 42:
+            raise ValueError(f"Layer index {lid} out of range [0, 41] in {spec!r}")
+        if bits not in (4, 8, 16):
+            raise ValueError(f"Layer {lid} bits={bits} must be in {{4, 8, 16}}")
+        out[lid] = bits
+    return out
+
+
+def quantize_pages_per_layer(
+    pages: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
+    scope_layers: Sequence[int],
+    default_bits: int,
+    layer_bits_override: Optional[Dict[int, int]] = None,
+    group_size: int = 32,
+) -> Dict[int, Tuple[torch.Tensor, torch.Tensor]]:
+    """Quantize each scope layer's `(K, V)` pair using exact MKKV v1 fake-quant."""
+    ovr = layer_bits_override or {}
+    out: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+    for li in scope_layers:
+        li_i = int(li)
+        b = int(ovr.get(li_i, default_bits))
+        k_t, v_t = pages[li_i]
+        out[li_i] = (
+            quantize_dequantize_kv(k_t, b, group_size=group_size),
+            quantize_dequantize_kv(v_t, b, group_size=group_size),
+        )
+    return out
 
 
 def compute_kv_bytes_per_token(
@@ -330,6 +382,7 @@ class MongrelKvController:
         self.full_donor_layer: int = FULL_DONOR_LAYER
         self.first_consumer_layer: int = FIRST_SHARED_LAYER
         self.doc_logit_bias: float = 0.0
+        self.sliding_doc_logit_bias: Optional[float] = None
         self.sliding_window: Optional[int] = (
             int(sliding_window) if sliding_window is not None else self._detect_sliding_window()
         )
@@ -438,6 +491,7 @@ class MongrelKvController:
         self.doc_kv = {}
         self.captured_kv = {}
         self.doc_logit_bias = 0.0
+        self.sliding_doc_logit_bias = None
         self._reset_cache_tracking()
 
     def start_capture(self, layer_indices: Sequence[int]) -> None:
@@ -454,6 +508,7 @@ class MongrelKvController:
         *,
         target_device: Optional[torch.device] = None,
         doc_logit_bias: float = 0.0,
+        sliding_doc_logit_bias: Optional[float] = None,
     ) -> None:
         dev = target_device if target_device is not None else self._default_device()
         req = sorted(set(int(i) for i in scope_layers))
@@ -482,6 +537,9 @@ class MongrelKvController:
         self.target_layers = set(req)
         self.doc_kv = staged
         self.doc_logit_bias = float(doc_logit_bias)
+        self.sliding_doc_logit_bias = (
+            float(sliding_doc_logit_bias) if sliding_doc_logit_bias is not None else None
+        )
         self._reset_cache_tracking()
 
     def set_partitioned_residual(
@@ -642,13 +700,18 @@ class MongrelKvController:
                 total_self_seen = self._donor_seen_by_type.get(attn.layer_type, self_k_len)
                 self_k_start_pos = doc_len + total_self_seen - self_k_len
                 q_start_pos = doc_len + total_self_seen - q_len
+                eff_bias = (
+                    self.sliding_doc_logit_bias
+                    if (is_sl and self.sliding_doc_logit_bias is not None)
+                    else self.doc_logit_bias
+                )
                 ext_mask = build_concat_kv_additive_mask(
                     q_len=q_len,
                     doc_len=doc_len,
                     self_k_len=self_k_len,
                     dtype=q_s.dtype,
                     device=q_s.device,
-                    doc_logit_bias=self.doc_logit_bias,
+                    doc_logit_bias=eff_bias,
                     sliding_window=self._layer_sliding_window(attn),
                     q_start_pos=q_start_pos,
                     self_k_start_pos=self_k_start_pos,
@@ -714,13 +777,19 @@ class MongrelKvController:
                 shared_kv_states[attn.layer_type] = (k_cat, v_cat)
                 self._donor_seen_by_type[attn.layer_type] = total_self_seen
 
+            is_sl_own = self._layer_is_sliding(attn)
+            eff_bias_own = (
+                self.sliding_doc_logit_bias
+                if (is_sl_own and self.sliding_doc_logit_bias is not None)
+                else self.doc_logit_bias
+            )
             ext_mask = build_concat_kv_additive_mask(
                 q_len=q_len,
                 doc_len=doc_len,
                 self_k_len=self_k_len,
                 dtype=q_s.dtype,
                 device=q_s.device,
-                doc_logit_bias=self.doc_logit_bias,
+                doc_logit_bias=eff_bias_own,
                 sliding_window=self._layer_sliding_window(attn),
                 q_start_pos=q_start_pos,
                 self_k_start_pos=self_k_start_pos,

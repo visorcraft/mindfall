@@ -14,9 +14,14 @@ use mindfall::contracts::EmbedderFingerprint;
 use mindfall::embedder::CandleBertEmbeddingProvider;
 use mindfall::explore::{explore_codebase, ExploreRequest};
 use mindfall::ingest::{sync_repo_structural_with_edges, sync_repo_with_progress, IngestProgress};
+use mindfall::kv_economics::{rebase_partial_rope_key, BoltKvGeometry, MongrelKvScope};
 use mindfall::ledger::TurnLedger;
 use mindfall::mcp::{serve_mcp_stdio, McpServerConfig, McpServerContext};
-use mindfall::memory_page::MemoryPageStore;
+use mindfall::memory_page::{
+    decode_mongrel_kv_blob, dequantize_mkkv_layer_to_f32, encode_mongrel_kv_blob,
+    quantize_tensor_to_mkkv, sha256_bytes_hex, KvQuantKind, MemoryPageStore, MongrelKvLayerBlob,
+    MongrelKvPageBlob,
+};
 use mindfall::protocol::{ProtocolContext, ProtocolExecutor};
 use mindfall::reranker::{CandleCrossEncoderReranker, Reranker};
 use mindfall::runtime::{
@@ -84,6 +89,12 @@ fn print_usage() {
     );
     println!(
         "  --sweep-orphan-pages <DIR>  Remove orphan .tmp and unreferenced .raw/.lat files from a page store dir"
+    );
+    println!(
+        "  --verify-mkkv-parity <DIR>  Verify bit-exact Rust float32 MKKV v1 dequant parity against golden_synth_expected_f32.json"
+    );
+    println!(
+        "  --bench-mkkv-arm <SCOPE> <QUANT> <N_TOKENS>  Benchmark MKKV v1 encode/decode/dequant/RoPE-rebase latency"
     );
     println!(
         "  --dim <N>             Embedding dimension when using --allow-hash-embedder (default: 64)"
@@ -199,6 +210,8 @@ struct CliArgs {
     allow_embedder_migrate: bool,
     inspect_pages: Option<PathBuf>,
     sweep_orphan_pages: Option<PathBuf>,
+    verify_mkkv_parity: Option<PathBuf>,
+    bench_mkkv_arm: Option<(String, String, u32)>,
     dim: Option<u32>,
     tenant_id: i64,
     repo_id: i64,
@@ -271,6 +284,8 @@ fn parse_args() -> Result<CliArgs, String> {
         allow_embedder_migrate: false,
         inspect_pages: None,
         sweep_orphan_pages: None,
+        verify_mkkv_parity: None,
+        bench_mkkv_arm: None,
         dim: None,
         tenant_id: 1,
         repo_id: 1,
@@ -407,6 +422,30 @@ fn parse_args() -> Result<CliArgs, String> {
                     .next()
                     .ok_or("--sweep-orphan-pages requires a directory path")?;
                 cli.sweep_orphan_pages = Some(PathBuf::from(v));
+            }
+            "--verify-mkkv-parity" => {
+                let v = args
+                    .next()
+                    .ok_or("--verify-mkkv-parity requires a directory path")?;
+                cli.verify_mkkv_parity = Some(PathBuf::from(v));
+            }
+            "--bench-mkkv-arm" => {
+                let scope = args
+                    .next()
+                    .ok_or("--bench-mkkv-arm requires <SCOPE> <QUANT> <N_TOKENS>")?;
+                let quant = args
+                    .next()
+                    .ok_or("--bench-mkkv-arm requires <SCOPE> <QUANT> <N_TOKENS>")?;
+                let nt_s = args
+                    .next()
+                    .ok_or("--bench-mkkv-arm requires <SCOPE> <QUANT> <N_TOKENS>")?;
+                let nt: u32 = nt_s
+                    .parse()
+                    .map_err(|_| format!("invalid --bench-mkkv-arm N_TOKENS '{nt_s}'"))?;
+                if nt == 0 {
+                    return Err("--bench-mkkv-arm N_TOKENS must be >= 1".into());
+                }
+                cli.bench_mkkv_arm = Some((scope, quant, nt));
             }
             "--dim" => {
                 let v = args.next().ok_or("--dim requires an integer")?;
@@ -639,6 +678,235 @@ fn parse_args() -> Result<CliArgs, String> {
         }
     }
     Ok(cli)
+}
+
+fn parse_mkkv_scope_arg(s: &str) -> mindfall::Result<MongrelKvScope> {
+    match s.trim() {
+        "full_0_23" => Ok(MongrelKvScope::Full0To23),
+        "top_11_23" => Ok(MongrelKvScope::Top11To23),
+        "fa_plus_22" => Ok(MongrelKvScope::FaPlus22),
+        "fa_5_11_17_23" => Ok(MongrelKvScope::Fa5To23GlobalOnly),
+        "top_17_23" => Ok(MongrelKvScope::Top17To23),
+        "fa_plus_top17" => Ok(MongrelKvScope::FaPlusTop17),
+        "donor_22_23" => Ok(MongrelKvScope::Donor22To23),
+        "donor_23_only" => Ok(MongrelKvScope::Donor23Only),
+        other => Err(mindfall::error::MindfallError::Validation(format!(
+            "unknown MKKV scope '{other}'"
+        ))),
+    }
+}
+
+fn parse_mkkv_quant_arg(s: &str) -> mindfall::Result<KvQuantKind> {
+    match s.trim() {
+        "bf16" => Ok(KvQuantKind::Bf16),
+        "int8" | "int8_g32" => Ok(KvQuantKind::Int8Group32),
+        "int4" | "int4_g32" => Ok(KvQuantKind::Int4Group32),
+        other => Err(mindfall::error::MindfallError::Validation(format!(
+            "unknown MKKV quant '{other}'"
+        ))),
+    }
+}
+
+fn run_verify_mkkv_parity(pages_dir: &std::path::Path) -> mindfall::Result<serde_json::Value> {
+    let store = MemoryPageStore::open(pages_dir)?;
+    let insp = store.inspect_all_pages()?;
+    if insp.invalid_pages > 0 {
+        return Err(mindfall::error::MindfallError::Validation(format!(
+            "inspect_all_pages found {} invalid page(s) in {}",
+            insp.invalid_pages,
+            pages_dir.display()
+        )));
+    }
+    let exp_path = pages_dir.join("golden_synth_expected_f32.json");
+    let exp_raw = std::fs::read_to_string(&exp_path).map_err(|e| {
+        mindfall::error::MindfallError::Runtime(format!("read {}: {e}", exp_path.display()))
+    })?;
+    let exp_json: serde_json::Value = serde_json::from_str(&exp_raw)?;
+    let pages_arr = exp_json["pages"].as_array().ok_or_else(|| {
+        mindfall::error::MindfallError::Validation(
+            "expected 'pages' array in parity manifest".into(),
+        )
+    })?;
+
+    let mut checked_pages = 0usize;
+    let mut checked_layers = 0usize;
+    let mut max_abs_diff: f64 = 0.0;
+    let mut all_sha_match = true;
+    let mut page_results = Vec::new();
+
+    for p_exp in pages_arr {
+        let pref = p_exp["page_ref"].as_str().ok_or_else(|| {
+            mindfall::error::MindfallError::Validation("missing page_ref in parity manifest".into())
+        })?;
+        let lat_bytes = std::fs::read(pages_dir.join(format!("{pref}.lat"))).map_err(|e| {
+            mindfall::error::MindfallError::Runtime(format!("read {pref}.lat: {e}"))
+        })?;
+        let blob = decode_mongrel_kv_blob(&lat_bytes)?;
+        let layers_exp = p_exp["layers"].as_array().ok_or_else(|| {
+            mindfall::error::MindfallError::Validation("missing layers array".into())
+        })?;
+        if layers_exp.len() != blob.layers.len() {
+            return Err(mindfall::error::MindfallError::Validation(format!(
+                "layer count mismatch for {pref}"
+            )));
+        }
+        let mut p_ok = true;
+        for (l_blob, l_exp) in blob.layers.iter().zip(layers_exp.iter()) {
+            let (k_f32, v_f32) =
+                dequantize_mkkv_layer_to_f32(l_blob, blob.quant, blob.n_tokens, blob.n_kv_heads)?;
+            let mut k_bytes = Vec::with_capacity(k_f32.len() * 4);
+            for &x in &k_f32 {
+                k_bytes.extend_from_slice(&x.to_le_bytes());
+            }
+            let mut v_bytes = Vec::with_capacity(v_f32.len() * 4);
+            for &x in &v_f32 {
+                v_bytes.extend_from_slice(&x.to_le_bytes());
+            }
+            let k_sha = sha256_bytes_hex(&k_bytes);
+            let v_sha = sha256_bytes_hex(&v_bytes);
+            let exp_k_sha = l_exp["k_f32_sha256"].as_str().unwrap_or("");
+            let exp_v_sha = l_exp["v_f32_sha256"].as_str().unwrap_or("");
+            if k_sha != exp_k_sha || v_sha != exp_v_sha {
+                all_sha_match = false;
+                p_ok = false;
+            }
+            if let Some(k_head) = l_exp["k_head_bits"].as_array() {
+                for (i, bv) in k_head.iter().enumerate() {
+                    let exp_f = f32::from_bits(bv.as_u64().unwrap_or(0) as u32);
+                    let d = (k_f32[i] - exp_f).abs() as f64;
+                    if d > max_abs_diff {
+                        max_abs_diff = d;
+                    }
+                }
+            }
+            if let Some(v_head) = l_exp["v_head_bits"].as_array() {
+                for (i, bv) in v_head.iter().enumerate() {
+                    let exp_f = f32::from_bits(bv.as_u64().unwrap_or(0) as u32);
+                    let d = (v_f32[i] - exp_f).abs() as f64;
+                    if d > max_abs_diff {
+                        max_abs_diff = d;
+                    }
+                }
+            }
+            checked_layers += 1;
+        }
+        checked_pages += 1;
+        page_results.push(serde_json::json!({
+            "page_ref": pref,
+            "scope": blob.scope.as_str(),
+            "quant": blob.quant.as_str(),
+            "blob_bytes": lat_bytes.len(),
+            "exact_sha_match": p_ok,
+        }));
+    }
+
+    Ok(serde_json::json!({
+        "root": pages_dir.display().to_string(),
+        "checked_pages": checked_pages,
+        "checked_layers": checked_layers,
+        "max_abs_diff": max_abs_diff,
+        "all_sha_match": all_sha_match,
+        "all_exact_zero_diff": all_sha_match && max_abs_diff == 0.0,
+        "pages": page_results,
+    }))
+}
+
+fn run_bench_mkkv_arm(
+    scope_s: &str,
+    quant_s: &str,
+    n_tokens: u32,
+) -> mindfall::Result<serde_json::Value> {
+    let scope = parse_mkkv_scope_arg(scope_s)?;
+    let quant = parse_mkkv_quant_arg(quant_s)?;
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    let n_kv_heads = geom.global_nkv as u16;
+    let mut layers = Vec::with_capacity(scope.layer_ids().len());
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_f32 = || -> f32 {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u = ((seed >> 40) as f32) / (1u32 << 24) as f32;
+        (u - 0.5) * 1.4
+    };
+    let mut total_elements: usize = 0;
+    for &lid in scope.layer_ids() {
+        let is_global = MongrelKvScope::is_global_layer(lid);
+        let hd = if is_global {
+            geom.global_head_dim
+        } else {
+            geom.local_head_dim
+        } as u16;
+        let n_el = (n_tokens as usize) * (n_kv_heads as usize) * (hd as usize);
+        let k_src: Vec<f32> = (0..n_el).map(|_| next_f32()).collect();
+        let v_src: Vec<f32> = (0..n_el).map(|_| next_f32()).collect();
+        let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&k_src, quant)?;
+        let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&v_src, quant)?;
+        layers.push(MongrelKvLayerBlob {
+            layer_id: lid,
+            head_dim: hd,
+            is_global,
+            k_data,
+            v_data,
+            k_scales_f16,
+            v_scales_f16,
+        });
+        total_elements += n_el * 2;
+    }
+    let page = MongrelKvPageBlob {
+        scope,
+        quant,
+        group_size: quant.group_size(),
+        n_tokens,
+        n_kv_heads,
+        layers,
+    };
+
+    let t_enc0 = std::time::Instant::now();
+    let wire = encode_mongrel_kv_blob(&page)?;
+    let encode_ms = t_enc0.elapsed().as_secs_f64() * 1000.0;
+
+    let t_dec0 = std::time::Instant::now();
+    let decoded = decode_mongrel_kv_blob(&wire)?;
+    let mut global_keys_f32: Vec<(usize, Vec<f32>)> = Vec::new();
+    for l in &decoded.layers {
+        let (k_f32, _v_f32) =
+            dequantize_mkkv_layer_to_f32(l, decoded.quant, decoded.n_tokens, decoded.n_kv_heads)?;
+        if l.is_global {
+            global_keys_f32.push((l.head_dim as usize, k_f32));
+        }
+    }
+    let decode_dequant_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
+
+    let t_rb0 = std::time::Instant::now();
+    let mut rope_checksum = 0.0f64;
+    for (hd, k_vec) in &global_keys_f32 {
+        for (pos, chunk) in k_vec.chunks_exact(*hd).enumerate() {
+            let rebased = rebase_partial_rope_key(chunk, pos, pos + 64, 128, 1_000_000.0)?;
+            rope_checksum += rebased[0] as f64;
+        }
+    }
+    let rope_rebase_ms = t_rb0.elapsed().as_secs_f64() * 1000.0;
+    let output_bytes = (total_elements * 4) as f64;
+    let dequant_gb_s = if decode_dequant_ms > 0.0 {
+        (output_bytes / 1e9) / (decode_dequant_ms / 1000.0)
+    } else {
+        0.0
+    };
+
+    Ok(serde_json::json!({
+        "scope": scope.as_str(),
+        "quant": quant.as_str(),
+        "n_tokens": n_tokens,
+        "blob_bytes": wire.len(),
+        "bytes_per_token": ((wire.len() as f64) / (n_tokens as f64) * 100.0).round() / 100.0,
+        "encode_ms": (encode_ms * 1000.0).round() / 1000.0,
+        "decode_dequant_ms": (decode_dequant_ms * 1000.0).round() / 1000.0,
+        "rope_rebase_ms": (rope_rebase_ms * 1000.0).round() / 1000.0,
+        "total_load_ms": ((decode_dequant_ms + rope_rebase_ms) * 1000.0).round() / 1000.0,
+        "dequant_gb_s": (dequant_gb_s * 100.0).round() / 100.0,
+        "rope_checksum_finite": rope_checksum.is_finite(),
+    }))
 }
 
 fn open_or_create_store(path: &PathBuf, dim: u32) -> mindfall::Result<MindfallStore> {
@@ -1429,11 +1697,62 @@ fn main() {
         process::exit(2);
     }
 
-    if cli.mcp && (cli.inspect_pages.is_some() || cli.sweep_orphan_pages.is_some()) {
+    if cli.mcp
+        && (cli.inspect_pages.is_some()
+            || cli.sweep_orphan_pages.is_some()
+            || cli.verify_mkkv_parity.is_some()
+            || cli.bench_mkkv_arm.is_some())
+    {
         eprintln!(
-            "error: --mcp cannot be combined with --inspect-pages or --sweep-orphan-pages (stdout must remain pure JSON-RPC 2.0)"
+            "error: --mcp cannot be combined with page/MKKV maintenance flags (stdout must remain pure JSON-RPC 2.0)"
         );
         process::exit(2);
+    }
+
+    if let Some(ref pages_dir) = cli.verify_mkkv_parity {
+        match run_verify_mkkv_parity(pages_dir) {
+            Ok(summary) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).unwrap_or_default()
+                );
+                if summary["all_exact_zero_diff"] != serde_json::json!(true) {
+                    process::exit(1);
+                }
+                if cli.inspect_pages.is_none()
+                    && cli.sweep_orphan_pages.is_none()
+                    && cli.bench_mkkv_arm.is_none()
+                    && cli.db.is_none()
+                {
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("verify-mkkv-parity error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
+    if let Some((ref scope_s, ref quant_s, n_tokens)) = cli.bench_mkkv_arm {
+        match run_bench_mkkv_arm(scope_s, quant_s, n_tokens) {
+            Ok(summary) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).unwrap_or_default()
+                );
+                if cli.inspect_pages.is_none()
+                    && cli.sweep_orphan_pages.is_none()
+                    && cli.db.is_none()
+                {
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("bench-mkkv-arm error: {e}");
+                process::exit(1);
+            }
+        }
     }
 
     if let Some(ref pages_dir) = cli.inspect_pages {

@@ -401,12 +401,11 @@ def validate_hit_authorization(
     return True
 
 
-def _torch_load_safe(path: Path, device: torch.device) -> Any:
-    """Prefer `weights_only=True` when loading checkpoints; fall back only for legacy metadata."""
-    try:
+def _torch_load_safe(path: Path, device: torch.device, *, allow_unsafe_pickle: bool = False) -> Any:
+    """Fail-closed checkpoint loader (Codex R11 P1-06): never silently falls back to pickle."""
+    if not allow_unsafe_pickle:
         return torch.load(path, map_location=device, weights_only=True)
-    except Exception:
-        return torch.load(path, map_location=device, weights_only=False)
+    return torch.load(path, map_location=device, weights_only=False)
 
 
 def route_dual_channel_decision(
@@ -709,9 +708,21 @@ def _generate_with_scope_kv(
     device: torch.device,
     max_new_tokens: int,
     return_details: bool = False,
+    sliding_doc_logit_bias: Optional[float] = None,
+    layer_bits_override: Optional[Dict[int, int]] = None,
 ) -> Any:
-    pages = _quantize_pages(pages_raw, scope_layers, quant_bits)
-    controller.set_concat_kv(pages, scope_layers, target_device=device)
+    from approach2_p58_mongrel_kv import quantize_pages_per_layer
+
+    if layer_bits_override:
+        pages = quantize_pages_per_layer(pages_raw, scope_layers, quant_bits, layer_bits_override)
+    else:
+        pages = _quantize_pages(pages_raw, scope_layers, quant_bits)
+    controller.set_concat_kv(
+        pages,
+        scope_layers,
+        target_device=device,
+        sliding_doc_logit_bias=sliding_doc_logit_bias,
+    )
     try:
         p_ids = torch.tensor([list(q_ids)], dtype=torch.long, device=device)
         out = greedy_generate_with_mongrel_kv(
@@ -751,6 +762,7 @@ def _pack_evidence_hits_within_budget(
             "doc_txt": "",
             "original_hit_ids": orig_ids,
             "retained_hit_ids": [],
+            "retained_hits": [],
             "original_doc_tokens": 0,
             "retained_doc_tokens": 0,
             "was_truncated": False,
@@ -785,6 +797,7 @@ def _pack_evidence_hits_within_budget(
             "doc_txt": full_doc,
             "original_hit_ids": orig_ids,
             "retained_hit_ids": list(orig_ids),
+            "retained_hits": list(hits),
             "original_doc_tokens": orig_toks,
             "retained_doc_tokens": orig_toks,
             "was_truncated": False,
@@ -824,6 +837,7 @@ def _pack_evidence_hits_within_budget(
             "doc_txt": empty_doc,
             "original_hit_ids": orig_ids,
             "retained_hit_ids": [],
+            "retained_hits": [],
             "original_doc_tokens": orig_toks,
             "retained_doc_tokens": empty_toks,
             "was_truncated": True,
@@ -841,6 +855,7 @@ def _pack_evidence_hits_within_budget(
         "doc_txt": best_doc,
         "original_hit_ids": orig_ids,
         "retained_hit_ids": [h.get("id") for h in best_kept],
+        "retained_hits": list(best_kept),
         "original_doc_tokens": orig_toks,
         "retained_doc_tokens": best_toks,
         "was_truncated": True,
@@ -1335,6 +1350,9 @@ def _run_locked_120_suite(
     min_literal_span_prob: float = 0.50,
     literal_max_doc_tokens: int = 512,
     skip_int8: bool = False,
+    int8_all_scopes: bool = False,
+    l22_doc_bias: Optional[float] = None,
+    layer_bits_specs: Optional[Sequence[Tuple[str, Dict[int, int]]]] = None,
     checkpoint_every: int = 20,
 ) -> Dict[str, Any]:
     corpus_recs = list(iter_jsonl(corpus_path))
@@ -1387,10 +1405,12 @@ def _run_locked_120_suite(
             max_doc_tokens=max_doc_tokens,
             use_chat_template=use_chat_template,
         )
-        top1_content = str(auth_hits[0].get("content") or "") if auth_hits else ""
-        top1_tenant = int(auth_hits[0].get("tenant_id", 1) or 1) if auth_hits else 1
-        raw_top1_state = str(auth_hits[0].get("state") or "active").strip().lower() if auth_hits else "missing"
-        top1_status = "active" if (raw_top1_state == "active" or (auth_hits and q_asof is not None)) else "retired"
+        # Codex R11 P2-04: align literal reader evidence with the exact budget-retained hits.
+        retained_hits = packed.get("retained_hits") or []
+        top1_content = str(retained_hits[0].get("content") or "") if retained_hits else ""
+        top1_tenant = int(retained_hits[0].get("tenant_id", 1) or 1) if retained_hits else 1
+        raw_top1_state = str(retained_hits[0].get("state") or "active").strip().lower() if retained_hits else "missing"
+        top1_status = "active" if (raw_top1_state == "active" or (retained_hits and q_asof is not None)) else "retired"
         req_tenant = int(gold.get("tenant_id", 1) or 1)
         all_hits_authorized = bool(auth_hits) and (len(auth_hits) == len(hits))
         prepared.append({
@@ -1442,18 +1462,28 @@ def _run_locked_120_suite(
         "arms": {},
     }
 
-    arms_cfg: List[Tuple[str, str, int, str]] = [
-        ("locked_arm0_mem_off", "mem_off", 16, primary_scope_key),
-        ("locked_arm1_prompt_text_rag", "prompt_text_rag", 16, primary_scope_key),
+    # Each tuple: (arm_name, arm_mode, quant_bits, scope_key, sliding_bias, layer_bits_override)
+    arms_cfg: List[Tuple[str, str, int, str, Optional[float], Optional[Dict[int, int]]]] = [
+        ("locked_arm0_mem_off", "mem_off", 16, primary_scope_key, None, None),
+        ("locked_arm1_prompt_text_rag", "prompt_text_rag", 16, primary_scope_key, None, None),
     ]
     if include_hf_oracle:
-        arms_cfg.append(("locked_arm1b_hf_generate_oracle", "hf_oracle", 16, primary_scope_key))
+        arms_cfg.append(("locked_arm1b_hf_generate_oracle", "hf_oracle", 16, primary_scope_key, None, None))
     for sk in resolved_scopes:
-        arms_cfg.append((f"locked_arm2_mongrel_kv_{sk}_bf16", "mongrel_kv", 16, sk))
+        arms_cfg.append((f"locked_arm2_mongrel_kv_{sk}_bf16", "mongrel_kv", 16, sk, None, None))
     if not skip_int8:
-        arms_cfg.append((f"locked_arm3_mongrel_kv_{primary_scope_key}_int8", "mongrel_kv", 8, primary_scope_key))
+        int8_targets = resolved_scopes if int8_all_scopes else [primary_scope_key]
+        for sk in int8_targets:
+            arms_cfg.append((f"locked_arm3_mongrel_kv_{sk}_int8", "mongrel_kv", 8, sk, None, None))
+    if l22_doc_bias is not None:
+        bias_tag = f"{l22_doc_bias:g}".replace("-", "m").replace(".", "p")
+        arms_cfg.append((f"locked_arm2b_mongrel_kv_{primary_scope_key}_l22bias_{bias_tag}_bf16", "mongrel_kv", 16, primary_scope_key, float(l22_doc_bias), None))
+        if not skip_int8:
+            arms_cfg.append((f"locked_arm3b_mongrel_kv_{primary_scope_key}_l22bias_{bias_tag}_int8", "mongrel_kv", 8, primary_scope_key, float(l22_doc_bias), None))
+    for lb_name, lb_map in (layer_bits_specs or ()):
+        arms_cfg.append((f"locked_arm5_mongrel_kv_{primary_scope_key}_{lb_name}", "mongrel_kv", 8, primary_scope_key, None, lb_map))
     if reader is not None and embed_layer is not None:
-        arms_cfg.append((f"locked_arm4_dual_channel_literal_plus_{primary_scope_key}_bf16", "dual_channel", 16, primary_scope_key))
+        arms_cfg.append((f"locked_arm4_dual_channel_literal_plus_{primary_scope_key}_bf16", "dual_channel", 16, primary_scope_key, None, None))
 
     acc_scores: Dict[str, List[Dict[str, Any]]] = {a[0]: [] for a in arms_cfg}
     acc_diags: Dict[str, List[Dict[str, Any]]] = {a[0]: [] for a in arms_cfg}
@@ -1469,7 +1499,7 @@ def _run_locked_120_suite(
 
     def _build_arm_summaries() -> Dict[str, Dict[str, Any]]:
         built: Dict[str, Dict[str, Any]] = {}
-        for a_name, _a_mode, _a_bits, _a_sk in arms_cfg:
+        for a_name, _a_mode, _a_bits, _a_sk, _a_bias, _a_lb in arms_cfg:
             if not acc_scores[a_name]:
                 continue
             summ = _summarize_locked_scores(
@@ -1543,7 +1573,7 @@ def _run_locked_120_suite(
                 merged_pages.update(sk_pages)
             pages_raw = merged_pages
 
-        for arm_name, arm_mode, q_bits, arm_scope_key in arms_cfg:
+        for arm_name, arm_mode, q_bits, arm_scope_key, arm_sliding_bias, arm_layer_bits in arms_cfg:
             arm_scope_layers = SCOPE_LAYERS[arm_scope_key]
             t0 = time.perf_counter()
             kv_ms = 0.0
@@ -1626,12 +1656,14 @@ def _run_locked_120_suite(
                     device=device,
                     max_new_tokens=max_new_tokens,
                     return_details=True,
+                    sliding_doc_logit_bias=arm_sliding_bias,
+                    layer_bits_override=arm_layer_bits,
                 )
                 _sync_cuda_if_needed(device)
                 gen_ms = (time.perf_counter() - t_g0) * 1000.0
-                if q_bits == 16 and arm_scope_key == primary_scope_key:
+                if q_bits == 16 and arm_scope_key == primary_scope_key and arm_sliding_bias is None and arm_layer_bits is None:
                     cached_mkv_bf16 = (pred, gen_ms, gen_details)
-                ch = f"mongrel_kv_{arm_scope_key}_bf16" if q_bits == 16 else f"mongrel_kv_{arm_scope_key}_int8"
+                ch = arm_name.removeprefix("locked_")
             else:
                 assert pages_raw is not None and reader is not None and embed_layer is not None
                 if not item["all_hits_authorized"]:
@@ -2062,6 +2094,8 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
     _write_report_atomic(out_dir, report)
     if args.suite2_only:
         locked_rows = list(iter_jsonl(Path(args.locked_eval)))
+        if int(args.suite2_max_examples) > 0:
+            locked_rows = locked_rows[: int(args.suite2_max_examples)]
         report["suite2_locked_120_chat"] = _run_locked_120_suite(
             locked_rows=locked_rows,
             corpus_path=Path(args.corpus),
@@ -2088,6 +2122,9 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             min_literal_span_prob=float(args.min_literal_span_prob),
             literal_max_doc_tokens=int(args.literal_max_doc_tokens),
             skip_int8=bool(args.suite2_skip_int8),
+            int8_all_scopes=bool(args.suite2_int8_all_scopes),
+            l22_doc_bias=args.l22_doc_bias,
+            layer_bits_specs=_parse_named_layer_bits_specs(args.suite2_layer_bits),
             checkpoint_every=int(args.suite2_checkpoint_every),
         )
         report["status"] = "ok"
@@ -2243,6 +2280,8 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
 
     if all(locked_args):
         locked_rows = list(iter_jsonl(Path(args.locked_eval)))
+        if int(args.suite2_max_examples) > 0:
+            locked_rows = locked_rows[: int(args.suite2_max_examples)]
         report["suite2_locked_120_chat"] = _run_locked_120_suite(
             locked_rows=locked_rows,
             corpus_path=Path(args.corpus),
@@ -2269,6 +2308,9 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             min_literal_span_prob=float(args.min_literal_span_prob),
             literal_max_doc_tokens=int(args.literal_max_doc_tokens),
             skip_int8=bool(args.suite2_skip_int8),
+            int8_all_scopes=bool(args.suite2_int8_all_scopes),
+            l22_doc_bias=args.l22_doc_bias,
+            layer_bits_specs=_parse_named_layer_bits_specs(args.suite2_layer_bits),
             checkpoint_every=int(args.suite2_checkpoint_every),
         )
         report["elapsed_s"] = round(time.time() - t0, 1)
@@ -2280,6 +2322,27 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
     rp = _write_report_atomic(out_dir, report)
     print(f"[p57] Report written to {rp}", flush=True)
     return report
+
+
+def _parse_named_layer_bits_specs(raw: str) -> List[Tuple[str, Dict[int, int]]]:
+    from approach2_p58_mongrel_kv import parse_layer_bits_spec
+
+    specs: List[Tuple[str, Dict[int, int]]] = []
+    s = str(raw or "").strip()
+    if not s:
+        return specs
+    for item in s.split(";"):
+        tok = item.strip()
+        if not tok:
+            continue
+        if "=" not in tok:
+            raise ValueError(f"Invalid --suite2-layer-bits entry {tok!r}; expected name=layer:bits,...")
+        name, body = tok.split("=", 1)
+        clean_name = re.sub(r"[^a-zA-Z0-9_]+", "_", name.strip()).strip("_")
+        if not clean_name:
+            raise ValueError(f"Empty spec name in --suite2-layer-bits entry {tok!r}")
+        specs.append((clean_name, parse_layer_bits_spec(body)))
+    return specs
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -2306,6 +2369,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--scope", default="top_17_23", choices=sorted(SCOPE_LAYERS.keys()), help="Primary MongrelKV layer scope")
     p.add_argument("--suite2-scopes", default="", help="Optional comma-separated Suite 2 scopes (defaults to --scope)")
     p.add_argument("--suite2-skip-int8", action="store_true", help="Skip the Suite 2 fake-INT8 arm to cut runtime")
+    p.add_argument("--suite2-int8-all-scopes", action="store_true", help="Evaluate fake-INT8 for every scope in --suite2-scopes")
+    p.add_argument("--l22-doc-bias", type=float, default=None, help="Optional additive doc-logit bias for sliding layers (e.g. -4.0)")
+    p.add_argument("--suite2-layer-bits", default="", help="Semicolon-separated named per-layer bitwidth specs, e.g. 'l23bf16=23:16,5:8,11:8,17:8'")
+    p.add_argument("--suite2-max-examples", type=int, default=0, help="Optional cap on Suite 2 queries (0 = all)")
     p.add_argument("--suite2-checkpoint-every", type=int, default=20, help="Write atomic partial report/traces every N queries (0 disables)")
     p.add_argument("--suite2-hf-oracle", action="store_true", help="Add native HF model.generate parity oracle arm in Suite 2")
     p.add_argument("--min-literal-span-prob", type=float, default=0.50, help="Min top-span probability for Suite 2 literal override")

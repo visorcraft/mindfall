@@ -13,7 +13,9 @@ use mindfall::schema::VALID_OPEN_END;
 use mindfall::session::{ReuseDecision, SessionKey, SessionStore};
 use mindfall::store::{MemoryInput, MindfallStore, ID_SEQ_FILENAME};
 use mindfall::tokenizer::encode_boosted_sparse_terms;
-use mindfall::verifier::{verify_answer, TurnEvidenceMap, VerificationOutcome, VerifierPolicy};
+use mindfall::verifier::{
+    verify_answer, CitationAllowlistTrie, TurnEvidenceMap, VerificationOutcome, VerifierPolicy,
+};
 use tempfile::tempdir;
 
 fn make_input(id: i64, sym: &str, content: &str, emb: &HashEmbeddingProvider) -> MemoryInput {
@@ -693,4 +695,23 @@ fn p12_native_0704_snapshot_pinned_apis_and_point_lookup_isolation() {
             "from_row must return None when col {missing_col} is missing"
         );
     }
+}
+
+#[test]
+fn r11_citation_allowlist_trie_constrains_and_audits_citations() {
+    let trie = CitationAllowlistTrie::from_retained_ids(&[3, 42, 576]);
+    assert!(trie.accepts_prefix("[mem:4"));
+    assert!(trie.accepts_prefix("[mem:576]"));
+    assert!(!trie.accepts_prefix("[mem:9"));
+    assert!(!trie.accepts_prefix("[mem:42,"));
+    assert!(trie.is_complete_valid("[mem:42]"));
+    assert!(!trie.is_complete_valid("[mem:42, 576]"));
+    assert!(!trie.is_complete_valid("[mem:999]"));
+
+    let audit = trie.audit_answer_citations(
+        "Use [mem:3] and [mem:42], not [mem:999], [mem:3, 42], or [mem:576",
+    );
+    assert_eq!(audit.valid_citations, vec![3, 42]);
+    assert_eq!(audit.unauthorized_citations, vec![999]);
+    assert_eq!(audit.malformed_count, 2);
 }
