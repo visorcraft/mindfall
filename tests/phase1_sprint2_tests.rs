@@ -1547,9 +1547,8 @@ fn p13_atomic_outbox_write_and_hmac_crash_recovery() {
     {
         let store = MindfallStore::create(dir.path(), 16).unwrap();
         let id = store.try_next_memory_id().unwrap();
-        let outbox_id = store.try_next_outbox_id().unwrap();
         let receipt = OutboxReceipt {
-            outbox_id,
+            outbox_id: 0,
             principal: "tenant:1".into(),
             turn_id: "crash_t1".into(),
             op_ordinal: 1,
@@ -1704,7 +1703,7 @@ fn p13_append_before_head_recovery_and_digest_mismatch_fail_closed() {
     let e2_payload = br#"{"op":2}"#.to_vec();
     let e2_sha = mindfall::memory_page::sha256_bytes_hex(&e2_payload);
     let receipt = OutboxReceipt {
-        outbox_id: store.try_next_outbox_id().unwrap(),
+        outbox_id: 0,
         principal: "tenant:1".into(),
         turn_id: "rec_t".into(),
         op_ordinal: 2,
@@ -1765,7 +1764,7 @@ fn p13_append_before_head_recovery_and_digest_mismatch_fail_closed() {
     let bad_dir = tempdir().unwrap();
     let bad_store = MindfallStore::create(bad_dir.path(), 16).unwrap();
     let bad_receipt = OutboxReceipt {
-        outbox_id: bad_store.try_next_outbox_id().unwrap(),
+        outbox_id: 0,
         principal: "tenant:1".into(),
         turn_id: "bad_t".into(),
         op_ordinal: 1,
@@ -1804,4 +1803,147 @@ fn p13_append_before_head_recovery_and_digest_mismatch_fail_closed() {
         .reconcile_turn_ledger_outbox(&mut bad_ledger)
         .is_err());
     assert_eq!(bad_store.pending_outbox_receipts().unwrap().len(), 1);
+}
+
+#[test]
+fn p2_01_02_outbox_id_allocated_in_mutation_lock_and_untrusted_principal_fails_closed() {
+    use mindfall::error::MindfallError;
+    use mindfall::store::OutboxReceipt;
+    use mongreldb_core::auth::Permission;
+    use sha2::{Digest, Sha256};
+
+    let make_deferred_receipt = |turn: &str, ord: u32, kind: &str, payload: &[u8]| {
+        let mut h = Sha256::new();
+        h.update(payload);
+        let digest = h.finalize();
+        let mut sha = String::with_capacity(64);
+        for b in digest {
+            sha.push_str(&format!("{b:02x}"));
+        }
+        OutboxReceipt {
+            outbox_id: 0, // allocated strictly inside mutation_lock (P2-01)
+            principal: "tenant:1".into(),
+            turn_id: turn.into(),
+            op_ordinal: ord,
+            op_kind: kind.into(),
+            payload_sha256: sha,
+            canonical_payload: payload.to_vec(),
+            model_version: "runtime".into(),
+            policy_generation: 1,
+            evidence_revisions: vec![],
+            outcome_json: "{}".into(),
+            recorded_at_ns: 100 + i64::from(ord),
+        }
+    };
+
+    let dir = tempdir().unwrap();
+    let store = MindfallStore::create_with_credentials(dir.path(), 16, "admin", "pw").unwrap();
+    let m1 = MemoryInput {
+        id: 1,
+        tenant_id: 1,
+        repo_id: 1,
+        state: "active".into(),
+        memory_kind: "note".into(),
+        origin_lineage_id: 1,
+        symbol_path: "p2/sym".into(),
+        content: "v1".into(),
+        dense_vec: None,
+        sparse_terms: encode_boosted_sparse_terms("v1", 2.5),
+        valid_from_ts: 100,
+        valid_to_ts: VALID_OPEN_END,
+        ingested_at: 100,
+        superseded_by: None,
+    };
+    store
+        .insert_memory_with_outbox(&m1, Some(&make_deferred_receipt("t1", 1, "write", b"w1")))
+        .unwrap();
+    let mut m2 = m1.clone();
+    m2.id = 2;
+    m2.content = "v2".into();
+    store
+        .supersede_memory_with_outbox(
+            1,
+            &m2,
+            110,
+            Some(&make_deferred_receipt("t1", 2, "supersede", b"s2")),
+        )
+        .unwrap();
+    store
+        .retire_memory_with_outbox(
+            2,
+            120,
+            Some(&make_deferred_receipt("t1", 3, "retire", b"r3")),
+        )
+        .unwrap();
+
+    let pending = store.pending_outbox_receipts().unwrap();
+    let ids: Vec<i64> = pending.iter().map(|r| r.outbox_id).collect();
+    assert_eq!(ids, vec![1, 2, 3], "outbox IDs must be strictly monotonic");
+
+    // P2-02: create a principal with read-only access to `memories` and NO access to `turn_ledger_outbox`.
+    store.db().create_user("reader", "reader_pw").unwrap();
+    store.db().create_role("mem_reader").unwrap();
+    store
+        .db()
+        .grant_permission(
+            "mem_reader",
+            Permission::Select {
+                table: "memories".into(),
+            },
+        )
+        .unwrap();
+    store.db().grant_role("reader", "mem_reader").unwrap();
+    drop(store);
+
+    let ro_store = MindfallStore::open_with_credentials(dir.path(), "reader", "reader_pw").unwrap();
+    assert!(matches!(
+        ro_store.try_next_outbox_id(),
+        Err(MindfallError::Authorization(_))
+    ));
+    let blocked = ro_store.insert_memory_with_outbox(
+        &MemoryInput {
+            id: 9,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "note".into(),
+            origin_lineage_id: 9,
+            symbol_path: "p2/blocked".into(),
+            content: "blocked".into(),
+            dense_vec: None,
+            sparse_terms: encode_boosted_sparse_terms("blocked", 2.5),
+            valid_from_ts: 200,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 200,
+            superseded_by: None,
+        },
+        Some(&make_deferred_receipt("t2", 1, "write", b"wb")),
+    );
+    assert!(matches!(blocked, Err(MindfallError::Authorization(_))));
+    drop(ro_store);
+
+    // R9 P1-02: non-zero caller-supplied outbox_id must be rejected fail-closed.
+    let admin_store = MindfallStore::open_with_credentials(dir.path(), "admin", "pw").unwrap();
+    let mut explicit = make_deferred_receipt("t3", 1, "write", b"explicit");
+    explicit.outbox_id = 42;
+    let err = admin_store.insert_memory_with_outbox(
+        &MemoryInput {
+            id: 10,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "note".into(),
+            origin_lineage_id: 10,
+            symbol_path: "p2/explicit".into(),
+            content: "explicit".into(),
+            dense_vec: None,
+            sparse_terms: encode_boosted_sparse_terms("explicit", 2.5),
+            valid_from_ts: 210,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 210,
+            superseded_by: None,
+        },
+        Some(&explicit),
+    );
+    assert!(matches!(err, Err(MindfallError::Validation(_))));
 }

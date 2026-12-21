@@ -442,6 +442,7 @@ fn hit(id: i64, sym: &str, content: &str) -> CitedHit {
         score: 1.0,
         content: content.into(),
         neighbors: Vec::new(),
+        graph_summary: None,
     }
 }
 

@@ -9,6 +9,7 @@ pub const MEMORY_STATS_TABLE: &str = "memory_stats";
 pub const RECALL_TELEMETRY_TABLE: &str = "recall_telemetry";
 pub const MEMORY_EDGES_TABLE: &str = "memory_edges";
 pub const TURN_OUTBOX_TABLE: &str = "turn_ledger_outbox";
+pub const REPOS_TABLE: &str = "repos";
 
 /// Open-interval upper bound for currently valid bi-temporal memories.
 pub const VALID_OPEN_END: i64 = i64::MAX;
@@ -76,6 +77,19 @@ pub mod outbox_col {
     pub const OUTCOME_JSON: u16 = 11;
     pub const RECORDED_AT_NS: u16 = 12;
     pub const FLUSHED: u16 = 13;
+}
+
+pub mod repo_col {
+    pub const ID: u16 = 1;
+    pub const TENANT_ID: u16 = 2;
+    pub const REPO_ID: u16 = 3;
+    pub const SLUG: u16 = 4;
+    pub const DISPLAY_NAME: u16 = 5;
+    pub const ROOT_PATH: u16 = 6;
+    pub const LANGUAGES_JSON: u16 = 7;
+    pub const GIT_COMMIT: u16 = 8;
+    pub const REGISTERED_AT: u16 = 9;
+    pub const UPDATED_AT: u16 = 10;
 }
 
 fn col_def(id: u16, name: &str, ty: TypeId, flags: ColumnFlags) -> ColumnDef {
@@ -505,6 +519,68 @@ pub fn turn_outbox_schema() -> Schema {
             predicate: None,
             options: IndexOptions::default(),
         }],
+        colocation: vec![],
+        constraints: Default::default(),
+        clustered: false,
+    }
+}
+
+/// Multi-repo human-readable registry mapping `(tenant_id, slug)` to numeric `repo_id`.
+pub fn repos_schema() -> Schema {
+    let pk = ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY);
+    let req = ColumnFlags::empty();
+    Schema {
+        schema_id: 6,
+        columns: vec![
+            col_def(repo_col::ID, "id", TypeId::Int64, pk),
+            col_def(repo_col::TENANT_ID, "tenant_id", TypeId::Int64, req),
+            col_def(repo_col::REPO_ID, "repo_id", TypeId::Int64, req),
+            col_def(repo_col::SLUG, "slug", TypeId::Bytes, req),
+            col_def(repo_col::DISPLAY_NAME, "display_name", TypeId::Bytes, req),
+            col_def(repo_col::ROOT_PATH, "root_path", TypeId::Bytes, req),
+            col_def(
+                repo_col::LANGUAGES_JSON,
+                "languages_json",
+                TypeId::Bytes,
+                req,
+            ),
+            col_def(repo_col::GIT_COMMIT, "git_commit", TypeId::Bytes, req),
+            col_def(
+                repo_col::REGISTERED_AT,
+                "registered_at",
+                TypeId::TimestampNanos,
+                req,
+            ),
+            col_def(
+                repo_col::UPDATED_AT,
+                "updated_at",
+                TypeId::TimestampNanos,
+                req,
+            ),
+        ],
+        indexes: vec![
+            IndexDef {
+                name: "idx_repo_tenant".into(),
+                column_id: repo_col::TENANT_ID,
+                kind: IndexKind::Bitmap,
+                predicate: None,
+                options: IndexOptions::default(),
+            },
+            IndexDef {
+                name: "idx_repo_repo_id".into(),
+                column_id: repo_col::REPO_ID,
+                kind: IndexKind::Bitmap,
+                predicate: None,
+                options: IndexOptions::default(),
+            },
+            IndexDef {
+                name: "idx_repo_slug".into(),
+                column_id: repo_col::SLUG,
+                kind: IndexKind::Bitmap,
+                predicate: None,
+                options: IndexOptions::default(),
+            },
+        ],
         colocation: vec![],
         constraints: Default::default(),
         clustered: false,

@@ -303,6 +303,7 @@ fn test_evidence_body_sanitization_neutralizes_prompt_injection() {
                     .into(),
                 valid_from_ts: 42,
             }],
+            graph_summary: None,
         }],
     };
     let xml = outcome.to_xml();

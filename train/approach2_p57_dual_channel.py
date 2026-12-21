@@ -178,12 +178,32 @@ def validate_and_hash_adapter_dir(adapter_path: str) -> Tuple[Path, str, str]:
     if peft_type != "LORA":
         raise ValueError(f"Unsupported peft_type={peft_type!r} in {cfg_path} (expected 'LORA')")
     target_modules = cfg_obj.get("target_modules")
+    forbidden = ("vision_tower", "audio_tower", "multi_modal_projector", "embed_vision", "embed_audio")
     if isinstance(target_modules, list):
-        forbidden = ("vision_tower", "audio_tower", "multi_modal_projector")
         for tm in target_modules:
             if any(fb in str(tm) for fb in forbidden):
                 raise ValueError(f"Adapter targets forbidden multimodal module {tm!r}")
+    elif isinstance(target_modules, str):
+        if any(fb in target_modules for fb in forbidden):
+            raise ValueError(f"Adapter target_modules regex references forbidden multimodal module {target_modules!r}")
     cfg_sha256 = hashlib.sha256(cfg_bytes).hexdigest()
+    # Inspect safetensors tensor keys when valid safetensors header is present (Codex R9 P1-10).
+    try:
+        raw_head = weights_path.read_bytes()[:8]
+        if len(raw_head) == 8:
+            hdr_len = int.from_bytes(raw_head, "little")
+            if 2 <= hdr_len <= 16 * 1024 * 1024 and hdr_len + 8 <= weights_path.stat().st_size:
+                with weights_path.open("rb") as wf:
+                    wf.seek(8)
+                    hdr_json = json.loads(wf.read(hdr_len).decode("utf-8"))
+                if isinstance(hdr_json, dict):
+                    for key in hdr_json:
+                        if key == "__metadata__":
+                            continue
+                        if any(fb in key for fb in forbidden):
+                            raise ValueError(f"Adapter weights contain forbidden multimodal tensor {key!r}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        pass
     h = hashlib.sha256()
     with weights_path.open("rb") as f:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
@@ -1342,9 +1362,12 @@ def _run_locked_120_suite(
     for s_key in resolved_scopes:
         if s_key not in SCOPE_LAYERS:
             raise ValueError(f"Unknown Suite 2 scope {s_key!r}; expected one of {sorted(SCOPE_LAYERS)}")
-    all_capture_layers = tuple(sorted({li for sk in resolved_scopes for li in SCOPE_LAYERS[sk]}))
     primary_scope_key = resolved_scopes[0]
     primary_scope_layers = SCOPE_LAYERS[primary_scope_key]
+
+    def _sync_cuda_if_needed(dev: torch.device) -> None:
+        if dev.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize(dev)
 
     stop_ids_used = sorted(resolve_eos_token_ids(base_model, tokenizer))
     out: Dict[str, Any] = {
@@ -1353,6 +1376,7 @@ def _run_locked_120_suite(
         "max_new_tokens": max_new_tokens,
         "use_chat_template": use_chat_template,
         "retrieval_scope": "no_prefix_strict_hybrid",
+        "kv_timing_mode": "per_scope_cuda_synced",
         "stop_token_ids": stop_ids_used,
         "suite2_scopes": resolved_scopes,
         "min_literal_span_prob": min_literal_span_prob,
@@ -1442,8 +1466,8 @@ def _run_locked_120_suite(
         paired_d_ids: List[int] = []
         paired_q_ids: List[int] = []
         pages_raw: Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor]]] = None
+        kv_ms_by_scope: Dict[str, float] = {}
         d_len = 0
-        shared_kv_ms = 0.0
         cached_mkv_bf16: Optional[Tuple[str, float, Dict[str, Any]]] = None
 
         if doc_txt:
@@ -1451,11 +1475,19 @@ def _run_locked_120_suite(
                 paired_d_ids, paired_q_ids = build_paired_chat_token_ids(tokenizer, doc_txt, q_txt)
             else:
                 paired_d_ids, paired_q_ids = build_paired_token_ids(tokenizer, doc_txt, q_txt)
-            t_k0 = time.perf_counter()
-            pages_raw, d_len = extract_doc_kv_pages_from_ids(
-                base_model, controller, paired_d_ids, str(device), all_capture_layers
-            )
-            shared_kv_ms = (time.perf_counter() - t_k0) * 1000.0
+            # Capture each requested scope independently with CUDA sync for honest standalone timing (Codex R8 P2-06).
+            merged_pages: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+            for sk in resolved_scopes:
+                _sync_cuda_if_needed(device)
+                t_k0 = time.perf_counter()
+                sk_pages, sk_d_len = extract_doc_kv_pages_from_ids(
+                    base_model, controller, paired_d_ids, str(device), SCOPE_LAYERS[sk]
+                )
+                _sync_cuda_if_needed(device)
+                kv_ms_by_scope[sk] = (time.perf_counter() - t_k0) * 1000.0
+                d_len = sk_d_len
+                merged_pages.update(sk_pages)
+            pages_raw = merged_pages
 
         for arm_name, arm_mode, q_bits, arm_scope_key in arms_cfg:
             arm_scope_layers = SCOPE_LAYERS[arm_scope_key]
@@ -1474,10 +1506,12 @@ def _run_locked_120_suite(
                 else:
                     raw_ids = tokenizer(_build_question_prompt(q_txt), add_special_tokens=True).input_ids
                 p_ids = torch.tensor([raw_ids], dtype=torch.long, device=device)
+                _sync_cuda_if_needed(device)
                 t_g0 = time.perf_counter()
                 pred, _logits, gen_details = greedy_generate_with_mongrel_kv(
                     base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens, return_details=True
                 )
+                _sync_cuda_if_needed(device)
                 gen_ms = (time.perf_counter() - t_g0) * 1000.0
                 ch = "mem_off"
             elif not doc_txt:
@@ -1490,34 +1524,41 @@ def _run_locked_120_suite(
                     else:
                         raw_ids = tokenizer(_build_question_prompt(q_txt), add_special_tokens=True).input_ids
                     p_ids = torch.tensor([raw_ids], dtype=torch.long, device=device)
+                    _sync_cuda_if_needed(device)
                     t_g0 = time.perf_counter()
                     pred, _logits, gen_details = greedy_generate_with_mongrel_kv(
                         base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens, return_details=True
                     )
+                    _sync_cuda_if_needed(device)
                     gen_ms = (time.perf_counter() - t_g0) * 1000.0
                     ch = "empty_retrieval_ungrounded"
                     routing_reason = "empty_retrieval_fallback"
             elif arm_mode == "prompt_text_rag":
                 controller.set_off()
                 p_ids = torch.tensor([paired_d_ids + paired_q_ids], dtype=torch.long, device=device)
+                _sync_cuda_if_needed(device)
                 t_g0 = time.perf_counter()
                 pred, _logits, gen_details = greedy_generate_with_mongrel_kv(
                     base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens, return_details=True
                 )
+                _sync_cuda_if_needed(device)
                 gen_ms = (time.perf_counter() - t_g0) * 1000.0
                 ch = "prompt_text_rag"
             elif arm_mode == "hf_oracle":
                 controller.set_off()
                 p_ids = torch.tensor([paired_d_ids + paired_q_ids], dtype=torch.long, device=device)
+                _sync_cuda_if_needed(device)
                 t_g0 = time.perf_counter()
                 pred, gen_details = _hf_greedy_generate_oracle(
                     base_model, tokenizer, p_ids, max_new_tokens=max_new_tokens
                 )
+                _sync_cuda_if_needed(device)
                 gen_ms = (time.perf_counter() - t_g0) * 1000.0
                 ch = "hf_generate_oracle"
             elif arm_mode == "mongrel_kv":
                 assert pages_raw is not None
-                kv_ms = shared_kv_ms
+                kv_ms = kv_ms_by_scope.get(arm_scope_key, 0.0)
+                _sync_cuda_if_needed(device)
                 t_g0 = time.perf_counter()
                 pred, gen_details = _generate_with_scope_kv(
                     base_model=base_model,
@@ -1532,6 +1573,7 @@ def _run_locked_120_suite(
                     max_new_tokens=max_new_tokens,
                     return_details=True,
                 )
+                _sync_cuda_if_needed(device)
                 gen_ms = (time.perf_counter() - t_g0) * 1000.0
                 if q_bits == 16 and arm_scope_key == primary_scope_key:
                     cached_mkv_bf16 = (pred, gen_ms, gen_details)
@@ -1546,10 +1588,11 @@ def _run_locked_120_suite(
                     gate_ms = 0.0
                 elif literal_max_doc_tokens > 0 and item["retained_doc_tokens"] > literal_max_doc_tokens:
                     # Skip OOD counterfactual literal override on long multi-hit context; fall back cleanly to MongrelKV.
-                    kv_ms = shared_kv_ms
+                    kv_ms = kv_ms_by_scope.get(primary_scope_key, 0.0)
                     if cached_mkv_bf16 is not None:
                         pred, gen_ms, gen_details = cached_mkv_bf16
                     else:
+                        _sync_cuda_if_needed(device)
                         t_g0 = time.perf_counter()
                         pred, gen_details = _generate_with_scope_kv(
                             base_model=base_model,
@@ -1564,6 +1607,7 @@ def _run_locked_120_suite(
                             max_new_tokens=max_new_tokens,
                             return_details=True,
                         )
+                        _sync_cuda_if_needed(device)
                         gen_ms = (time.perf_counter() - t_g0) * 1000.0
                     ch = "mongrel_kv_experimental_long_ctx_fallback"
                     routing_reason = "doc_exceeds_literal_budget_reader_bypass_fallback"
@@ -1612,10 +1656,11 @@ def _run_locked_120_suite(
                         kv_ms = 0.0
                         gen_ms = 0.0
                     else:
-                        kv_ms = shared_kv_ms
+                        kv_ms = kv_ms_by_scope.get(primary_scope_key, 0.0)
                         if cached_mkv_bf16 is not None:
                             pred, gen_ms, gen_details = cached_mkv_bf16
                         else:
+                            _sync_cuda_if_needed(device)
                             t_g0 = time.perf_counter()
                             pred, gen_details = _generate_with_scope_kv(
                                 base_model=base_model,
@@ -1630,6 +1675,7 @@ def _run_locked_120_suite(
                                 max_new_tokens=max_new_tokens,
                                 return_details=True,
                             )
+                            _sync_cuda_if_needed(device)
                             gen_ms = (time.perf_counter() - t_g0) * 1000.0
                         ch = "mongrel_kv_fallback"
                         routing_reason = "no_confident_literal_fallback"

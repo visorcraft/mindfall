@@ -483,6 +483,8 @@ pub struct CitedHit {
     pub content: String,
     /// Optional adjacent chunk context spans, each carrying its own true memory ID.
     pub neighbors: Vec<NeighborSpan>,
+    /// Optional compact typed graph summary (`callers=... | callees=... | blast_radius=...`).
+    pub graph_summary: Option<String>,
 }
 
 /// Result of executing a `MemoryControlOp` against `MindfallStore`.
@@ -565,6 +567,9 @@ impl ProtocolOutcome {
                         hit.valid_from_ts,
                         hit.score
                     );
+                    if let Some(ref gs) = hit.graph_summary {
+                        let _ = writeln!(out, "graph: {}", sanitize_evidence_body(gs));
+                    }
                     let _ = writeln!(out, "{}", sanitize_evidence_body(&hit.content));
                     let _ = writeln!(out, "[/mem:{}]", hit.id);
                     for nb in &hit.neighbors {
@@ -1603,7 +1608,8 @@ impl<'a> ProtocolExecutor<'a> {
         let outcome_json = serde_json::to_string(&serde_json::json!({
             "xml": outcome.to_xml(),
         }))?;
-        let outbox_id = self.store.try_next_outbox_id()?;
+        // Defer monotonic outbox_id allocation until MindfallStore holds mutation_lock (Codex R8 P2-01).
+        let outbox_id = 0;
         let op_ordinal = self.op_ordinal.fetch_add(1, Ordering::Relaxed) + 1;
         Ok(Some(crate::store::OutboxReceipt {
             outbox_id,
@@ -2299,6 +2305,20 @@ impl<'a> ProtocolExecutor<'a> {
                 });
                 attached += 1;
             }
+            let typed_graph = crate::explore::AuthorizedTypedGraph::load(
+                self.store,
+                self.ctx.tenant_id,
+                repo_id,
+                self.ctx.allowed_repos.as_ref(),
+                self.ctx.now_ns,
+                as_of_ts,
+                self.ctx.read_snapshot,
+            )?;
+            for hit in &mut cited {
+                hit.graph_summary =
+                    crate::explore::summarize_hit_graph(&typed_graph, hit.id, 2, 12)
+                        .to_compact_line();
+            }
         }
 
         if let EvidenceFormat::MatchCentered { max_tokens } = self.ctx.evidence_format {
@@ -2666,6 +2686,7 @@ fn cited_from_record(rec: &MemoryRecord, score: f64) -> CitedHit {
         score,
         content: rec.content.clone(),
         neighbors: Vec::new(),
+        graph_summary: None,
     }
 }
 
@@ -2743,7 +2764,11 @@ pub fn estimate_model_tokens(text: &str) -> usize {
 fn estimate_hit_xml_tokens(hit: &CitedHit) -> usize {
     const HIT_ATTR_OVERHEAD: usize = 24;
     const NEIGHBOR_ATTR_OVERHEAD: usize = 16;
+    const GRAPH_LINE_OVERHEAD: usize = 8;
     let mut total = HIT_ATTR_OVERHEAD + estimate_model_tokens(&hit.content);
+    if let Some(ref gs) = hit.graph_summary {
+        total += GRAPH_LINE_OVERHEAD + estimate_model_tokens(gs);
+    }
     for nb in &hit.neighbors {
         total += NEIGHBOR_ATTR_OVERHEAD + estimate_model_tokens(&nb.content);
     }
@@ -2782,6 +2807,17 @@ pub fn budget_query_hits(
             continue;
         }
         hits[idx].neighbors.clear();
+        if estimate_hits_xml_tokens(hits) <= max_evidence_tokens {
+            return;
+        }
+    }
+
+    // Stage 1b: Shed compact graph_summary lines from lowest-ranked hit upward before compacting bodies (P2-07).
+    for idx in (0..hits.len()).rev() {
+        if hits[idx].graph_summary.is_none() {
+            continue;
+        }
+        hits[idx].graph_summary = None;
         if estimate_hits_xml_tokens(hits) <= max_evidence_tokens {
             return;
         }

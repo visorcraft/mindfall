@@ -1603,6 +1603,7 @@ fn test_audit_sanitize_final_answer_tag_boundary_and_provenance_budget() {
             score: 1.0,
             content: "body".into(),
             neighbors: Vec::new(),
+            graph_summary: None,
         })
         .collect();
     let ans = (1..=18)
@@ -2099,6 +2100,7 @@ fn mindfall_runtime_budgets_aggregate_code_evidence_before_register_and_ingest()
                 content: rust_chunk.clone(),
                 valid_from_ts: 1,
             }],
+            graph_summary: None,
         })
         .collect();
     budget_query_hits(&mut hits, "handler_0", &["handler_0".into()], 350);

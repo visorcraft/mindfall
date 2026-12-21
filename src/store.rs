@@ -1,7 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mongreldb_core::query::{
@@ -49,10 +49,10 @@ impl TurnSnapshot {
     }
 }
 use crate::schema::{
-    mem_col, memories_schema, memories_schema_with_options, memory_edges_schema,
-    memory_stats_schema, outbox_col, recall_telemetry_schema, stats_col, turn_outbox_schema,
-    MEMORIES_TABLE, MEMORY_EDGES_TABLE, MEMORY_STATS_TABLE, RECALL_TELEMETRY_TABLE,
-    TURN_OUTBOX_TABLE, VALID_OPEN_END,
+    edge_col, mem_col, memories_schema, memories_schema_with_options, memory_edges_schema,
+    memory_stats_schema, outbox_col, recall_telemetry_schema, repo_col, repos_schema, stats_col,
+    turn_outbox_schema, MEMORIES_TABLE, MEMORY_EDGES_TABLE, MEMORY_STATS_TABLE,
+    RECALL_TELEMETRY_TABLE, REPOS_TABLE, TURN_OUTBOX_TABLE, VALID_OPEN_END,
 };
 use crate::tokenizer::shingle_members;
 
@@ -317,6 +317,7 @@ pub struct MindfallStore {
     id_lease_lock: Mutex<()>,
     next_id: AtomicI64,
     next_outbox_id: AtomicI64,
+    outbox_id_trusted: AtomicBool,
     allocated_until: AtomicI64,
     id_to_rowid: Mutex<HashMap<i64, RowId>>,
     rowid_cache_hits: AtomicU64,
@@ -360,6 +361,128 @@ pub struct ConsolidationReport {
     pub canonical_ids: Vec<i64>,
 }
 
+/// Human-readable repository registry record stored in `repos`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoRecord {
+    pub id: i64,
+    pub tenant_id: i64,
+    pub repo_id: i64,
+    pub slug: String,
+    pub display_name: String,
+    pub root_path: String,
+    pub languages: Vec<String>,
+    pub git_commit: String,
+    pub registered_at: i64,
+    pub updated_at: i64,
+}
+
+impl RepoRecord {
+    fn from_row(row: &Row) -> Result<Option<Self>> {
+        let id = match row.columns.get(&repo_col::ID) {
+            Some(Value::Int64(v)) => *v,
+            _ => return Ok(None),
+        };
+        let tenant_id = match row.columns.get(&repo_col::TENANT_ID) {
+            Some(Value::Int64(v)) => *v,
+            _ => return Ok(None),
+        };
+        let repo_id = match row.columns.get(&repo_col::REPO_ID) {
+            Some(Value::Int64(v)) => *v,
+            _ => return Ok(None),
+        };
+        let read_utf8 = |col: u16, field: &str| -> Result<String> {
+            match row.columns.get(&col) {
+                Some(Value::Bytes(b)) => String::from_utf8(b.clone()).map_err(|e| {
+                    MindfallError::Validation(format!("invalid UTF-8 in repos.{field}: {e}"))
+                }),
+                None => Ok(String::new()),
+                Some(_) => Err(MindfallError::Validation(format!(
+                    "unexpected non-bytes value in repos.{field}"
+                ))),
+            }
+        };
+        let slug = read_utf8(repo_col::SLUG, "slug")?;
+        let display_name = read_utf8(repo_col::DISPLAY_NAME, "display_name")?;
+        let root_path = read_utf8(repo_col::ROOT_PATH, "root_path")?;
+        let langs_raw = read_utf8(repo_col::LANGUAGES_JSON, "languages_json")?;
+        let languages: Vec<String> = if langs_raw.is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(&langs_raw).map_err(|e| {
+                MindfallError::Validation(format!("invalid JSON in repos.languages_json: {e}"))
+            })?
+        };
+        let git_commit = read_utf8(repo_col::GIT_COMMIT, "git_commit")?;
+        let registered_at = match row.columns.get(&repo_col::REGISTERED_AT) {
+            Some(Value::Int64(v)) => *v,
+            _ => 0,
+        };
+        let updated_at = match row.columns.get(&repo_col::UPDATED_AT) {
+            Some(Value::Int64(v)) => *v,
+            _ => registered_at,
+        };
+        Ok(Some(Self {
+            id,
+            tenant_id,
+            repo_id,
+            slug,
+            display_name,
+            root_path,
+            languages,
+            git_commit,
+            registered_at,
+            updated_at,
+        }))
+    }
+}
+
+/// Input parameters for registering or updating a repository in `repos`.
+#[derive(Debug, Clone)]
+pub struct RepoRegistration {
+    pub tenant_id: i64,
+    pub repo_id: Option<i64>,
+    pub slug: String,
+    pub display_name: Option<String>,
+    pub root_path: Option<String>,
+    pub languages: Vec<String>,
+    pub git_commit: Option<String>,
+    pub now_ns: i64,
+}
+
+/// Validate a human-readable repository slug (e.g. `visorcraft/mindfall`).
+pub fn validate_repo_slug(slug: &str) -> Result<()> {
+    if slug.is_empty() || slug.len() > 128 {
+        return Err(MindfallError::Validation(format!(
+            "repo slug length must be in 1..=128 bytes (got {})",
+            slug.len()
+        )));
+    }
+    if slug.starts_with('/') || slug.ends_with('/') {
+        return Err(MindfallError::Validation(format!(
+            "repo slug '{slug}' must not start or end with '/'"
+        )));
+    }
+    if slug.contains("..") || slug.contains("//") {
+        return Err(MindfallError::Validation(format!(
+            "repo slug '{slug}' must not contain '..' or '//'"
+        )));
+    }
+    if !slug
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-' || b == b'/')
+    {
+        return Err(MindfallError::Validation(format!(
+            "repo slug '{slug}' contains invalid characters (allowed: A-Z a-z 0-9 . _ - /)"
+        )));
+    }
+    if slug.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(MindfallError::Validation(format!(
+            "repo slug '{slug}' must not be purely numeric (ambiguous with numeric repo_id)"
+        )));
+    }
+    Ok(())
+}
+
 impl MindfallStore {
     /// Create a new Mindfall store with caller-supplied embeddings (nullable).
     pub fn create(root: impl AsRef<Path>, dim: u32) -> Result<Self> {
@@ -380,6 +503,7 @@ impl MindfallStore {
             id_lease_lock: Mutex::new(()),
             next_id: AtomicI64::new(initial_seq.next_id),
             next_outbox_id: AtomicI64::new(1),
+            outbox_id_trusted: AtomicBool::new(true),
             allocated_until: AtomicI64::new(initial_seq.allocated_until),
             id_to_rowid: Mutex::new(HashMap::new()),
             rowid_cache_hits: AtomicU64::new(0),
@@ -390,21 +514,28 @@ impl MindfallStore {
 
     fn open_store(root_buf: PathBuf, db: Database) -> Result<Self> {
         let _ = db.set_history_retention_epochs(DEFAULT_HISTORY_RETENTION_EPOCHS);
-        let max_outbox_id = match Self::scan_max_outbox_id(&db) {
-            Ok(m) => m,
+        let (max_outbox_id, outbox_id_trusted) = match Self::scan_max_outbox_id(&db) {
+            Ok((m, trusted)) => (m, trusted),
             Err(MindfallError::Storage(mongreldb_core::MongrelError::PermissionDenied {
                 ..
-            })) => 0,
+            })) => (0, false),
             Err(_) if db.table(TURN_OUTBOX_TABLE).is_err() => {
                 // Legacy store without turn_ledger_outbox: create when permitted.
                 match db.create_table(TURN_OUTBOX_TABLE, turn_outbox_schema()) {
-                    Ok(_) => 0,
-                    Err(mongreldb_core::MongrelError::PermissionDenied { .. }) => 0,
+                    Ok(_) => (0, true),
+                    Err(mongreldb_core::MongrelError::PermissionDenied { .. }) => (0, false),
                     Err(e) => return Err(e.into()),
                 }
             }
             Err(e) => return Err(e),
         };
+        if db.table(REPOS_TABLE).is_err() {
+            match db.create_table(REPOS_TABLE, repos_schema()) {
+                Ok(_) => {}
+                Err(mongreldb_core::MongrelError::PermissionDenied { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         let next_outbox_id = max_outbox_id.checked_add(1).ok_or_else(|| {
             MindfallError::Validation("turn_ledger_outbox ID sequence overflow on open".to_string())
         })?;
@@ -426,6 +557,7 @@ impl MindfallStore {
             id_lease_lock: Mutex::new(()),
             next_id: AtomicI64::new(start_id),
             next_outbox_id: AtomicI64::new(next_outbox_id),
+            outbox_id_trusted: AtomicBool::new(outbox_id_trusted),
             allocated_until: AtomicI64::new(next_until),
             id_to_rowid: Mutex::new(HashMap::new()),
             rowid_cache_hits: AtomicU64::new(0),
@@ -734,6 +866,299 @@ impl MindfallStore {
     /// Returns `true` if the gated P2 `memory_edges` table has been created.
     pub fn has_edges_table(&self) -> bool {
         self.db.table(MEMORY_EDGES_TABLE).is_ok()
+    }
+
+    /// Idempotently create the multi-repo registry table (`repos`).
+    pub fn enable_repos_table(&self) -> Result<()> {
+        if self.db.table(REPOS_TABLE).is_err() {
+            self.db.create_table(REPOS_TABLE, repos_schema())?;
+        }
+        Ok(())
+    }
+
+    /// Register or update a human-readable repository entry in `repos`.
+    ///
+    /// Existing slugs keep their bound `repo_id` and `registered_at` (rebinding
+    /// an existing slug to a different `repo_id` fails closed). New slugs either
+    /// claim an unused explicit `repo_id` or receive the next tenant-scoped ID.
+    pub fn register_repo(&self, reg: &RepoRegistration) -> Result<RepoRecord> {
+        if reg.tenant_id <= 0 {
+            return Err(MindfallError::Validation(format!(
+                "repo registration tenant_id must be > 0 (got {})",
+                reg.tenant_id
+            )));
+        }
+        validate_repo_slug(&reg.slug)?;
+
+        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
+        self.enable_repos_table()?;
+
+        let all_rows = self.db.query_for_current_principal(
+            REPOS_TABLE,
+            &Query {
+                conditions: vec![Condition::BitmapEq {
+                    column_id: repo_col::TENANT_ID,
+                    value: reg.tenant_id.to_be_bytes().to_vec(),
+                }],
+                limit: None,
+                offset: 0,
+            },
+            None,
+        )?;
+        let mut tenant_repos: Vec<RepoRecord> = Vec::new();
+        let mut reserved_repo_ids: HashSet<i64> = HashSet::new();
+        for row in &all_rows {
+            if let Some(rec) = RepoRecord::from_row(row)? {
+                if rec.tenant_id == reg.tenant_id {
+                    reserved_repo_ids.insert(rec.repo_id);
+                    tenant_repos.push(rec);
+                }
+            }
+        }
+        // Reserve ALL existing tenant repo_ids across memories (all states) and edges
+        // so automatic slug registration can never collide with legacy unregistered data (P0-03).
+        let mem_repo_rows = self.db.query_for_current_principal(
+            MEMORIES_TABLE,
+            &Query {
+                conditions: vec![Condition::BitmapEq {
+                    column_id: mem_col::TENANT_ID,
+                    value: reg.tenant_id.to_be_bytes().to_vec(),
+                }],
+                limit: None,
+                offset: 0,
+            },
+            Some(&[mem_col::REPO_ID]),
+        )?;
+        for row in &mem_repo_rows {
+            if let Some(Value::Int64(rid)) = row.columns.get(&mem_col::REPO_ID) {
+                reserved_repo_ids.insert(*rid);
+            }
+        }
+        if self.has_edges_table() {
+            let edge_repo_rows = self.db.query_for_current_principal(
+                MEMORY_EDGES_TABLE,
+                &Query {
+                    conditions: vec![Condition::BitmapEq {
+                        column_id: edge_col::TENANT_ID,
+                        value: reg.tenant_id.to_be_bytes().to_vec(),
+                    }],
+                    limit: None,
+                    offset: 0,
+                },
+                Some(&[edge_col::REPO_ID]),
+            )?;
+            for row in &edge_repo_rows {
+                if let Some(Value::Int64(rid)) = row.columns.get(&edge_col::REPO_ID) {
+                    reserved_repo_ids.insert(*rid);
+                }
+            }
+        }
+
+        let normalize_langs = |langs: &[String]| -> Vec<String> {
+            let mut out: Vec<String> = langs
+                .iter()
+                .map(|l| l.trim().to_ascii_lowercase())
+                .filter(|l| !l.is_empty())
+                .collect();
+            out.sort();
+            out.dedup();
+            out
+        };
+
+        let record = if let Some(existing) = tenant_repos.iter().find(|r| r.slug == reg.slug) {
+            if let Some(req_id) = reg.repo_id {
+                if req_id != existing.repo_id {
+                    return Err(MindfallError::Validation(format!(
+                        "repo slug '{}' is already bound to repo_id {}; refusing to rebind to {}",
+                        reg.slug, existing.repo_id, req_id
+                    )));
+                }
+            }
+            let langs = if reg.languages.is_empty() {
+                existing.languages.clone()
+            } else {
+                normalize_langs(&reg.languages)
+            };
+            RepoRecord {
+                id: existing.id,
+                tenant_id: existing.tenant_id,
+                repo_id: existing.repo_id,
+                slug: existing.slug.clone(),
+                display_name: reg
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| existing.display_name.clone()),
+                root_path: reg
+                    .root_path
+                    .clone()
+                    .unwrap_or_else(|| existing.root_path.clone()),
+                languages: langs,
+                git_commit: reg
+                    .git_commit
+                    .clone()
+                    .unwrap_or_else(|| existing.git_commit.clone()),
+                registered_at: existing.registered_at,
+                updated_at: reg.now_ns,
+            }
+        } else {
+            let repo_id = match reg.repo_id {
+                Some(rid) => {
+                    if rid <= 0 {
+                        return Err(MindfallError::Validation(format!(
+                            "repo_id must be > 0 (got {rid})"
+                        )));
+                    }
+                    if let Some(owner) = tenant_repos.iter().find(|r| r.repo_id == rid) {
+                        return Err(MindfallError::Validation(format!(
+                            "repo_id {rid} is already registered to slug '{}' in tenant {}",
+                            owner.slug, reg.tenant_id
+                        )));
+                    }
+                    rid
+                }
+                None => reserved_repo_ids
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        MindfallError::Validation("repo_id overflow for tenant".to_string())
+                    })?,
+            };
+            // Allocate global primary key from durable sequence, independent of RLS visibility (P1-03).
+            let row_id = self.try_next_memory_id()?;
+            RepoRecord {
+                id: row_id,
+                tenant_id: reg.tenant_id,
+                repo_id,
+                slug: reg.slug.clone(),
+                display_name: reg.display_name.clone().unwrap_or_else(|| reg.slug.clone()),
+                root_path: reg.root_path.clone().unwrap_or_default(),
+                languages: normalize_langs(&reg.languages),
+                git_commit: reg.git_commit.clone().unwrap_or_default(),
+                registered_at: reg.now_ns,
+                updated_at: reg.now_ns,
+            }
+        };
+
+        let langs_json = serde_json::to_vec(&record.languages)?;
+        let cells = vec![
+            (repo_col::ID, Value::Int64(record.id)),
+            (repo_col::TENANT_ID, Value::Int64(record.tenant_id)),
+            (repo_col::REPO_ID, Value::Int64(record.repo_id)),
+            (
+                repo_col::SLUG,
+                Value::Bytes(record.slug.as_bytes().to_vec()),
+            ),
+            (
+                repo_col::DISPLAY_NAME,
+                Value::Bytes(record.display_name.as_bytes().to_vec()),
+            ),
+            (
+                repo_col::ROOT_PATH,
+                Value::Bytes(record.root_path.as_bytes().to_vec()),
+            ),
+            (repo_col::LANGUAGES_JSON, Value::Bytes(langs_json)),
+            (
+                repo_col::GIT_COMMIT,
+                Value::Bytes(record.git_commit.as_bytes().to_vec()),
+            ),
+            (repo_col::REGISTERED_AT, Value::Int64(record.registered_at)),
+            (repo_col::UPDATED_AT, Value::Int64(record.updated_at)),
+        ];
+        let mut txn = self.db.begin();
+        txn.put(REPOS_TABLE, cells)?;
+        txn.commit()?;
+        Ok(record)
+    }
+
+    /// List all registered repositories visible to `tenant_id`, ordered by `(repo_id, slug)`.
+    pub fn list_repos(&self, tenant_id: i64) -> Result<Vec<RepoRecord>> {
+        if self.db.table(REPOS_TABLE).is_err() {
+            return Ok(Vec::new());
+        }
+        let rows = self.db.query_for_current_principal(
+            REPOS_TABLE,
+            &Query {
+                conditions: vec![Condition::BitmapEq {
+                    column_id: repo_col::TENANT_ID,
+                    value: tenant_id.to_be_bytes().to_vec(),
+                }],
+                limit: None,
+                offset: 0,
+            },
+            None,
+        )?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            if let Some(rec) = RepoRecord::from_row(row)? {
+                if rec.tenant_id == tenant_id {
+                    out.push(rec);
+                }
+            }
+        }
+        out.sort_by(|a, b| a.repo_id.cmp(&b.repo_id).then_with(|| a.slug.cmp(&b.slug)));
+        Ok(out)
+    }
+
+    /// Resolve a repository by exact slug or numeric `repo_id` string within `tenant_id`.
+    pub fn resolve_repo_slug(
+        &self,
+        tenant_id: i64,
+        slug_or_id: &str,
+    ) -> Result<Option<RepoRecord>> {
+        let repos = self.list_repos(tenant_id)?;
+        if let Some(exact) = repos.iter().find(|r| r.slug == slug_or_id) {
+            return Ok(Some(exact.clone()));
+        }
+        if let Ok(parsed) = slug_or_id.parse::<i64>() {
+            return Ok(repos.into_iter().find(|r| r.repo_id == parsed));
+        }
+        Ok(None)
+    }
+
+    /// Build a `slug -> repo_id` map for all repositories registered in `tenant_id`.
+    pub fn repo_slug_map(&self, tenant_id: i64) -> Result<BTreeMap<String, i64>> {
+        let mut map = BTreeMap::new();
+        for repo in self.list_repos(tenant_id)? {
+            map.insert(repo.slug, repo.repo_id);
+        }
+        Ok(map)
+    }
+
+    /// Count active memories per `repo_id` for `tenant_id` on the optional snapshot.
+    pub fn count_active_memories_by_repo(
+        &self,
+        tenant_id: i64,
+        snapshot: Option<Snapshot>,
+    ) -> Result<HashMap<i64, usize>> {
+        let rows = self.query_for_current_principal_at(
+            MEMORIES_TABLE,
+            &Query {
+                conditions: vec![
+                    Condition::BitmapEq {
+                        column_id: mem_col::TENANT_ID,
+                        value: tenant_id.to_be_bytes().to_vec(),
+                    },
+                    Condition::BitmapEq {
+                        column_id: mem_col::STATE,
+                        value: b"active".to_vec(),
+                    },
+                ],
+                limit: None,
+                offset: 0,
+            },
+            Some(&[mem_col::REPO_ID]),
+            snapshot,
+        )?;
+        let mut counts = HashMap::new();
+        for row in &rows {
+            if let Some(Value::Int64(rid)) = row.columns.get(&mem_col::REPO_ID) {
+                *counts.entry(*rid).or_insert(0) += 1;
+            }
+        }
+        Ok(counts)
     }
 
     /// Execute a principal-authorized query optionally pinned to an explicit MVCC `Snapshot` (P1.2).
@@ -1279,20 +1704,39 @@ impl MindfallStore {
         db.create_table(MEMORY_STATS_TABLE, memory_stats_schema())?;
         db.create_table(RECALL_TELEMETRY_TABLE, recall_telemetry_schema())?;
         db.create_table(TURN_OUTBOX_TABLE, turn_outbox_schema())?;
+        db.create_table(REPOS_TABLE, repos_schema())?;
         db.set_history_retention_epochs(DEFAULT_HISTORY_RETENTION_EPOCHS)?;
         Ok(())
     }
 
-    fn scan_max_outbox_id(db: &Database) -> Result<i64> {
+    /// Scan `turn_ledger_outbox` and report `(max_id, complete_visibility)`.
+    ///
+    /// Returns `complete_visibility = false` if RLS filters out any physical row
+    /// or hides/masks `outbox_id` so restricted principals never initialize the
+    /// allocator below the true global maximum (Codex R9 P1-01).
+    fn scan_max_outbox_id(db: &Database) -> Result<(i64, bool)> {
+        let physical_count = db.table(TURN_OUTBOX_TABLE)?.lock().count();
         let rows = db.rows_for(TURN_OUTBOX_TABLE, None)?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|r| match r.columns.get(&outbox_col::OUTBOX_ID) {
-                Some(Value::Int64(v)) => Some(*v),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0))
+        if (rows.len() as u64) != physical_count {
+            return Ok((0, false));
+        }
+        let mut max_id: i64 = 0;
+        for r in &rows {
+            match r.columns.get(&outbox_col::OUTBOX_ID) {
+                Some(Value::Int64(v)) if *v > 0 => {
+                    if *v > max_id {
+                        max_id = *v;
+                    }
+                }
+                None => return Ok((0, false)),
+                Some(other) => {
+                    return Err(MindfallError::Validation(format!(
+                        "malformed turn_ledger_outbox.outbox_id value: {other:?}"
+                    )));
+                }
+            }
+        }
+        Ok((max_id, true))
     }
 
     fn ensure_outbox_table(&self) -> Result<()> {
@@ -1303,8 +1747,14 @@ impl MindfallStore {
         Ok(())
     }
 
-    /// Allocate the next monotonic outbox receipt ID (used inside `mutation_lock`).
+    /// Allocate the next monotonic outbox receipt ID (must be called under `mutation_lock`
+    /// with a trusted outbox ID allocator).
     pub fn try_next_outbox_id(&self) -> Result<i64> {
+        if !self.outbox_id_trusted.load(Ordering::SeqCst) {
+            return Err(MindfallError::Authorization(
+                "turn_ledger_outbox ID allocator is untrusted for this principal".to_string(),
+            ));
+        }
         let id = self.next_outbox_id.fetch_add(1, Ordering::SeqCst);
         if id <= 0 || id == i64::MAX {
             return Err(MindfallError::Validation(
@@ -1312,6 +1762,218 @@ impl MindfallStore {
             ));
         }
         Ok(id)
+    }
+
+    /// Resolve an outbox receipt strictly inside `mutation_lock` so commit order
+    /// matches monotonic `outbox_id` order (`P2-01` / R9 `P1-02`) and untrusted
+    /// principals fail closed (`P2-02` / R9 `P1-01`).
+    ///
+    /// Ordinary public mutation methods require deferred allocation (`outbox_id == 0`).
+    fn resolve_outbox_receipt_locked(&self, receipt: &OutboxReceipt) -> Result<OutboxReceipt> {
+        if receipt.outbox_id != 0 {
+            return Err(MindfallError::Validation(format!(
+                "outbox_id must be 0 for atomic in-lock allocation (got {})",
+                receipt.outbox_id
+            )));
+        }
+        if !self.outbox_id_trusted.load(Ordering::SeqCst) {
+            return Err(MindfallError::Authorization(
+                "turn_ledger_outbox ID allocator is untrusted for this principal".to_string(),
+            ));
+        }
+        let mut resolved = receipt.clone();
+        resolved.outbox_id = self.try_next_outbox_id()?;
+        Ok(resolved)
+    }
+
+    /// Atomically reconcile owned directed edges for `(tenant_id, repo_id)` under `mutation_lock`.
+    ///
+    /// Commits ALL bi-temporal closures (obsolete, duplicate, or weight-changed) and
+    /// ALL new insertions in ONE single transaction (Codex R9 P1-06 / P2-01).
+    /// Returns `(edges_added, edges_unchanged, edges_closed)`.
+    pub fn reconcile_edges_atomic(
+        &self,
+        tenant_id: i64,
+        repo_id: i64,
+        owned_kinds: &[&str],
+        desired: &BTreeMap<(i64, i64, String), f64>,
+        now_ns: i64,
+    ) -> Result<(usize, usize, usize)> {
+        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
+        self.enable_edges_table()?;
+
+        let owned_set: HashSet<&str> = owned_kinds.iter().copied().collect();
+
+        // Validate endpoints are still active memories in (tenant_id, repo_id).
+        let active_rows = self.db.query_for_current_principal(
+            MEMORIES_TABLE,
+            &Query {
+                conditions: vec![
+                    Condition::BitmapEq {
+                        column_id: mem_col::TENANT_ID,
+                        value: tenant_id.to_be_bytes().to_vec(),
+                    },
+                    Condition::BitmapEq {
+                        column_id: mem_col::REPO_ID,
+                        value: repo_id.to_be_bytes().to_vec(),
+                    },
+                    Condition::BitmapEq {
+                        column_id: mem_col::STATE,
+                        value: b"active".to_vec(),
+                    },
+                ],
+                limit: None,
+                offset: 0,
+            },
+            Some(&[mem_col::ID]),
+        )?;
+        let active_ids: HashSet<i64> = active_rows
+            .into_iter()
+            .filter_map(|r| match r.columns.get(&mem_col::ID) {
+                Some(Value::Int64(id)) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let filtered_desired: BTreeMap<(i64, i64, String), f64> = desired
+            .iter()
+            .filter(|((src, dst, kind), w)| {
+                owned_set.contains(kind.as_str())
+                    && src != dst
+                    && active_ids.contains(src)
+                    && active_ids.contains(dst)
+                    && w.is_finite()
+                    && **w > 0.0
+            })
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+
+        let existing_rows = self.db.query_for_current_principal(
+            MEMORY_EDGES_TABLE,
+            &Query {
+                conditions: vec![
+                    Condition::BitmapEq {
+                        column_id: edge_col::TENANT_ID,
+                        value: tenant_id.to_be_bytes().to_vec(),
+                    },
+                    Condition::BitmapEq {
+                        column_id: edge_col::REPO_ID,
+                        value: repo_id.to_be_bytes().to_vec(),
+                    },
+                    Condition::Range {
+                        column_id: edge_col::VALID_TO_TS,
+                        lo: VALID_OPEN_END,
+                        hi: VALID_OPEN_END,
+                    },
+                ],
+                limit: None,
+                offset: 0,
+            },
+            None,
+        )?;
+
+        let mut unchanged_keys: HashSet<(i64, i64, String)> = HashSet::new();
+        let mut to_close: Vec<Vec<(u16, Value)>> = Vec::new();
+        let mut edges_unchanged = 0usize;
+        let mut edges_closed = 0usize;
+
+        for row in &existing_rows {
+            let Some(Value::Int64(eid)) = row.columns.get(&edge_col::EDGE_ID) else {
+                continue;
+            };
+            let Some(Value::Int64(src)) = row.columns.get(&edge_col::SRC_MEMORY_ID) else {
+                continue;
+            };
+            let Some(Value::Int64(dst)) = row.columns.get(&edge_col::DST_MEMORY_ID) else {
+                continue;
+            };
+            let Some(Value::Bytes(kind_b)) = row.columns.get(&edge_col::EDGE_KIND) else {
+                continue;
+            };
+            let kind = String::from_utf8_lossy(kind_b).into_owned();
+            if !owned_set.contains(kind.as_str()) {
+                continue;
+            }
+            let Some(Value::Int64(vf)) = row.columns.get(&edge_col::VALID_FROM_TS) else {
+                return Err(MindfallError::Validation(format!(
+                    "open edge {eid} missing valid_from_ts"
+                )));
+            };
+            let Some(Value::Float64(old_w)) = row.columns.get(&edge_col::WEIGHT) else {
+                return Err(MindfallError::Validation(format!(
+                    "open edge {eid} missing weight"
+                )));
+            };
+            let ing = match row.columns.get(&edge_col::INGESTED_AT) {
+                Some(Value::Int64(v)) => *v,
+                _ => *vf,
+            };
+            let key = (*src, *dst, kind.clone());
+            let desired_w = filtered_desired.get(&key).copied();
+            let weight_matches = desired_w
+                .map(|nw| (nw - *old_w).abs() <= 1e-9)
+                .unwrap_or(false);
+            let is_duplicate = unchanged_keys.contains(&key);
+            if weight_matches && !is_duplicate {
+                unchanged_keys.insert(key);
+                edges_unchanged += 1;
+            } else {
+                // Reject non-monotonic timestamps so intervals never overlap at valid_from_ts (P2-01).
+                if now_ns <= *vf {
+                    return Err(MindfallError::Validation(format!(
+                        "cannot reconcile edge {eid} at non-monotonic timestamp {now_ns} <= valid_from_ts {vf}"
+                    )));
+                }
+                let closed_to = now_ns - 1;
+                to_close.push(vec![
+                    (edge_col::EDGE_ID, Value::Int64(*eid)),
+                    (edge_col::TENANT_ID, Value::Int64(tenant_id)),
+                    (edge_col::REPO_ID, Value::Int64(repo_id)),
+                    (edge_col::SRC_MEMORY_ID, Value::Int64(*src)),
+                    (edge_col::DST_MEMORY_ID, Value::Int64(*dst)),
+                    (edge_col::EDGE_KIND, Value::Bytes(kind.into_bytes())),
+                    (edge_col::WEIGHT, Value::Float64(*old_w)),
+                    (edge_col::VALID_FROM_TS, Value::Int64(*vf)),
+                    (edge_col::VALID_TO_TS, Value::Int64(closed_to)),
+                    (edge_col::INGESTED_AT, Value::Int64(ing)),
+                ]);
+                edges_closed += 1;
+            }
+        }
+
+        // Pre-allocate all new edge IDs before opening the single atomic transaction.
+        let mut to_insert: Vec<Vec<(u16, Value)>> = Vec::new();
+        for ((src, dst, kind), weight) in filtered_desired {
+            if unchanged_keys.contains(&(src, dst, kind.clone())) {
+                continue;
+            }
+            let edge_id = self.try_next_memory_id()?;
+            to_insert.push(vec![
+                (edge_col::EDGE_ID, Value::Int64(edge_id)),
+                (edge_col::TENANT_ID, Value::Int64(tenant_id)),
+                (edge_col::REPO_ID, Value::Int64(repo_id)),
+                (edge_col::SRC_MEMORY_ID, Value::Int64(src)),
+                (edge_col::DST_MEMORY_ID, Value::Int64(dst)),
+                (edge_col::EDGE_KIND, Value::Bytes(kind.into_bytes())),
+                (edge_col::WEIGHT, Value::Float64(weight)),
+                (edge_col::VALID_FROM_TS, Value::Int64(now_ns)),
+                (edge_col::VALID_TO_TS, Value::Int64(VALID_OPEN_END)),
+                (edge_col::INGESTED_AT, Value::Int64(now_ns)),
+            ]);
+        }
+
+        let edges_added = to_insert.len();
+        if !to_close.is_empty() || !to_insert.is_empty() {
+            let mut txn = self.db.begin();
+            for cells in to_close {
+                txn.put(MEMORY_EDGES_TABLE, cells)?;
+            }
+            for cells in to_insert {
+                txn.put(MEMORY_EDGES_TABLE, cells)?;
+            }
+            txn.commit()?;
+        }
+
+        Ok((edges_added, edges_unchanged, edges_closed))
     }
 
     fn build_outbox_cells(receipt: &OutboxReceipt) -> Result<Vec<(u16, Value)>> {
@@ -1554,9 +2216,12 @@ impl MindfallStore {
                 )));
             }
         }
-        if outbox.is_some() {
+        let resolved_outbox = if let Some(receipt) = outbox {
             self.ensure_outbox_table()?;
-        }
+            Some(self.resolve_outbox_receipt_locked(receipt)?)
+        } else {
+            None
+        };
         let mut txn = self.db.begin();
         for input in inputs {
             let mem_cells = self.build_memory_cells(input)?;
@@ -1570,7 +2235,7 @@ impl MindfallStore {
             txn.put(MEMORIES_TABLE, mem_cells)?;
             txn.put(MEMORY_STATS_TABLE, stats_cells)?;
         }
-        if let Some(receipt) = outbox {
+        if let Some(ref receipt) = resolved_outbox {
             txn.put(TURN_OUTBOX_TABLE, Self::build_outbox_cells(receipt)?)?;
         }
         txn.commit()?;
@@ -1818,9 +2483,12 @@ impl MindfallStore {
             (stats_col::EPISODIC_UTILITY, Value::Float64(0.0)),
             (stats_col::FEEDBACK_COUNT, Value::Int64(0)),
         ];
-        if outbox.is_some() {
+        let resolved_outbox = if let Some(receipt) = outbox {
             self.ensure_outbox_table()?;
-        }
+            Some(self.resolve_outbox_receipt_locked(receipt)?)
+        } else {
+            None
+        };
 
         let mut txn = self.db.begin();
         txn.update_many(
@@ -1836,7 +2504,7 @@ impl MindfallStore {
         )?;
         txn.put(MEMORIES_TABLE, new_mem_cells)?;
         txn.put(MEMORY_STATS_TABLE, new_stats_cells)?;
-        if let Some(receipt) = outbox {
+        if let Some(ref receipt) = resolved_outbox {
             txn.put(TURN_OUTBOX_TABLE, Self::build_outbox_cells(receipt)?)?;
         }
         txn.commit()?;
@@ -1878,9 +2546,12 @@ impl MindfallStore {
         })?;
 
         let old_row_id = self.find_memory_row_id(old_id)?;
-        if outbox.is_some() {
+        let resolved_outbox = if let Some(receipt) = outbox {
             self.ensure_outbox_table()?;
-        }
+            Some(self.resolve_outbox_receipt_locked(receipt)?)
+        } else {
+            None
+        };
         let mut txn = self.db.begin();
         txn.update_many(
             MEMORIES_TABLE,
@@ -1893,7 +2564,7 @@ impl MindfallStore {
                 ],
             )],
         )?;
-        if let Some(receipt) = outbox {
+        if let Some(ref receipt) = resolved_outbox {
             txn.put(TURN_OUTBOX_TABLE, Self::build_outbox_cells(receipt)?)?;
         }
         txn.commit()?;

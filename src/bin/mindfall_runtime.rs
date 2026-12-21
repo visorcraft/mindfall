@@ -11,16 +11,19 @@ use mindfall::canary::{
     default_canary_20_questions, run_canary_suite_with_embedder, CanaryQuestion,
 };
 use mindfall::embedder::CandleBertEmbeddingProvider;
+use mindfall::explore::{explore_codebase, ExploreRequest};
 use mindfall::ingest::{sync_repo_structural_with_edges, sync_repo_with_progress, IngestProgress};
 use mindfall::ledger::TurnLedger;
+use mindfall::mcp::{serve_mcp_stdio, McpServerConfig, McpServerContext};
 use mindfall::protocol::{ProtocolContext, ProtocolExecutor};
 use mindfall::reranker::{CandleCrossEncoderReranker, Reranker};
 use mindfall::runtime::{
     HashEmbeddingProvider, LlamaBackend, MindfallRuntime, RuntimeConfig, ScriptedLlamaBackend,
     TriPiBackend, TriPiConfig, TriPiMode, TriPiServerEndpoint,
 };
+use mindfall::scip::import_scip_file;
 use mindfall::session::{ReuseDecision, SessionKey, SessionStore};
-use mindfall::store::MindfallStore;
+use mindfall::store::{MindfallStore, RepoRegistration};
 use mongreldb_core::EmbeddingProvider;
 use sha2::{Digest, Sha256};
 
@@ -76,6 +79,21 @@ fn print_usage() {
     );
     println!("  --tenant <ID>         Tenant ID (default: 1)");
     println!("  --repo <ID>           Default repository ID (default: 1)");
+    println!(
+        "  --register-repo <SLUG> Register/update a human-readable repo slug in the repos table"
+    );
+    println!(
+        "  --repo-slug <SLUG>    Bind/resolve repository slug (auto-registers on ingest/sync)"
+    );
+    println!("  --display-name <NAME> Optional display name for --register-repo / --repo-slug");
+    println!("  --list-repos          List registered repositories for --tenant as JSON");
+    println!("  --import-scip <PATH>  Import binary SCIP protobuf index into memory_edges");
+    println!(
+        "  --explore <QUERY>     One-shot compound exploration (source + callers + blast radius)"
+    );
+    println!("  --graph-depth <N>     Max traversal depth for --explore (default: 2)");
+    println!("  --json                Emit JSON output (for --explore)");
+    println!("  --mcp                 Run thin stdio JSON-RPC 2.0 MCP server");
     println!(
         "  --now-ns <TS>         Logical clock timestamp in nanoseconds (default: wall clock)"
     );
@@ -170,6 +188,16 @@ struct CliArgs {
     dim: Option<u32>,
     tenant_id: i64,
     repo_id: i64,
+    repo_id_explicit: bool,
+    register_repo: Option<String>,
+    repo_slug: Option<String>,
+    display_name: Option<String>,
+    list_repos: bool,
+    import_scip: Option<PathBuf>,
+    explore: Option<String>,
+    graph_depth: usize,
+    json_output: bool,
+    mcp: bool,
     now_ns: i64,
     use_wall_clock: bool,
     ingest_repo: Option<PathBuf>,
@@ -229,6 +257,16 @@ fn parse_args() -> Result<CliArgs, String> {
         dim: None,
         tenant_id: 1,
         repo_id: 1,
+        repo_id_explicit: false,
+        register_repo: None,
+        repo_slug: None,
+        display_name: None,
+        list_repos: false,
+        import_scip: None,
+        explore: None,
+        graph_depth: 2,
+        json_output: false,
+        mcp: false,
         now_ns: default_now_ns(),
         use_wall_clock: true,
         ingest_repo: None,
@@ -349,6 +387,46 @@ fn parse_args() -> Result<CliArgs, String> {
             "--repo" => {
                 let v = args.next().ok_or("--repo requires an integer")?;
                 cli.repo_id = v.parse().map_err(|_| format!("invalid --repo '{v}'"))?;
+                cli.repo_id_explicit = true;
+            }
+            "--register-repo" => {
+                let v = args.next().ok_or("--register-repo requires a slug")?;
+                cli.register_repo = Some(v);
+            }
+            "--repo-slug" => {
+                let v = args.next().ok_or("--repo-slug requires a slug")?;
+                cli.repo_slug = Some(v);
+            }
+            "--display-name" => {
+                let v = args.next().ok_or("--display-name requires a name")?;
+                cli.display_name = Some(v);
+            }
+            "--list-repos" => {
+                cli.list_repos = true;
+            }
+            "--import-scip" => {
+                let v = args
+                    .next()
+                    .ok_or("--import-scip requires a .scip file path")?;
+                cli.import_scip = Some(PathBuf::from(v));
+            }
+            "--explore" => {
+                let v = args.next().ok_or("--explore requires a query")?;
+                cli.explore = Some(v);
+            }
+            "--graph-depth" => {
+                let v = args
+                    .next()
+                    .ok_or("--graph-depth requires a non-negative integer")?;
+                cli.graph_depth = v
+                    .parse()
+                    .map_err(|_| format!("invalid --graph-depth '{v}'"))?;
+            }
+            "--json" => {
+                cli.json_output = true;
+            }
+            "--mcp" => {
+                cli.mcp = true;
             }
             "--now-ns" => {
                 let v = args.next().ok_or("--now-ns requires an integer")?;
@@ -537,6 +615,66 @@ fn open_or_create_store(path: &PathBuf, dim: u32) -> mindfall::Result<MindfallSt
     } else {
         MindfallStore::create(path, dim)
     }
+}
+
+fn detect_git_short_head(repo_dir: &std::path::Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn detect_repo_languages(repo_dir: &std::path::Path) -> Vec<String> {
+    let mut langs = std::collections::BTreeSet::new();
+    let mut stack = vec![repo_dir.to_path_buf()];
+    let mut scanned = 0usize;
+    while let Some(dir) = stack.pop() {
+        if scanned >= 2_000 {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if name_s == ".git" || name_s == "target" || name_s == "node_modules" {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            scanned += 1;
+            let lang = match path.extension().and_then(|e| e.to_str()) {
+                Some("rs") => Some("rust"),
+                Some("py") => Some("python"),
+                Some("ts") | Some("tsx") => Some("typescript"),
+                Some("js") | Some("jsx") | Some("mjs") => Some("javascript"),
+                Some("go") => Some("go"),
+                Some("c") | Some("h") => Some("c"),
+                Some("cc") | Some("cpp") | Some("hpp") => Some("cpp"),
+                Some("java") => Some("java"),
+                _ => None,
+            };
+            if let Some(l) = lang {
+                langs.insert(l.to_string());
+            }
+        }
+    }
+    langs.into_iter().collect()
 }
 
 fn run_repl_loop<B: LlamaBackend>(
@@ -1221,7 +1359,7 @@ fn dispatch_backend<B: LlamaBackend + 'static>(
 }
 
 fn main() {
-    let cli = match parse_args() {
+    let mut cli = match parse_args() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error: {e}");
@@ -1272,6 +1410,8 @@ fn main() {
         || cli.tripi_cli.is_some()
         || cli.tripi_server.is_some()
         || cli.model.is_some()
+        || cli.explore.is_some()
+        || cli.mcp
         || cli.repl
         || cli.serve.is_some();
 
@@ -1339,11 +1479,166 @@ fn main() {
     if cli.verify_ledger
         && cli.ingest_repo.is_none()
         && cli.sync_repo.is_none()
+        && cli.register_repo.is_none()
+        && !cli.list_repos
+        && cli.import_scip.is_none()
         && !cli.consolidate
         && !cli.canary
         && !has_backend_action
     {
         if !run_verify_ledger() {
+            process::exit(1);
+        }
+        return;
+    }
+
+    let has_stdout_cli_action = cli.ingest_repo.is_some()
+        || cli.sync_repo.is_some()
+        || cli.register_repo.is_some()
+        || cli.list_repos
+        || cli.import_scip.is_some()
+        || cli.consolidate
+        || cli.canary
+        || cli.verify_ledger
+        || cli.explore.is_some()
+        || cli.exec_span.is_some()
+        || cli.archive_tool_json.is_some()
+        || cli.batch_exec_jsonl;
+    if cli.mcp && has_stdout_cli_action {
+        eprintln!(
+            "error: --mcp cannot be combined with stdout-producing CLI actions (stdout must remain pure JSON-RPC 2.0)"
+        );
+        process::exit(2);
+    }
+
+    let needs_embedder = cli.ingest_repo.is_some()
+        || cli.sync_repo.is_some()
+        || cli.consolidate
+        || cli.canary
+        || has_backend_action;
+
+    if !needs_embedder
+        && (cli.register_repo.is_some() || cli.list_repos || cli.import_scip.is_some())
+    {
+        let db_exists = db_path.join("_meta").exists();
+        if !db_exists {
+            if cli.list_repos || cli.import_scip.is_some() {
+                eprintln!(
+                    "error: existing MindfallStore not found at '{}' (--list-repos and standalone --import-scip never create an empty database)",
+                    db_path.display()
+                );
+                process::exit(1);
+            }
+            if cli.dim.is_none() {
+                eprintln!(
+                    "error: creating a new MindfallStore with --register-repo requires explicit --dim <N> or --embedder-dir"
+                );
+                process::exit(2);
+            }
+        }
+        let store = match if db_exists {
+            MindfallStore::open(&db_path)
+        } else {
+            MindfallStore::create(&db_path, cli.dim.unwrap())
+        } {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("failed to open/create MindfallStore: {e}");
+                process::exit(1);
+            }
+        };
+        let mut effective_repo_id = cli.repo_id;
+        if let Some(ref slug) = cli.register_repo {
+            let reg = RepoRegistration {
+                tenant_id: cli.tenant_id,
+                repo_id: if cli.repo_id_explicit {
+                    Some(cli.repo_id)
+                } else {
+                    None
+                },
+                slug: slug.clone(),
+                display_name: cli.display_name.clone(),
+                root_path: None,
+                languages: Vec::new(),
+                git_commit: None,
+                now_ns: cli.now_ns,
+            };
+            match store.register_repo(&reg) {
+                Ok(rec) => {
+                    effective_repo_id = rec.repo_id;
+                    println!("{}", serde_json::to_string_pretty(&rec).unwrap_or_default());
+                }
+                Err(e) => {
+                    eprintln!("register-repo error: {e}");
+                    process::exit(1);
+                }
+            }
+        } else if let Some(ref slug) = cli.repo_slug {
+            match store.resolve_repo_slug(cli.tenant_id, slug) {
+                Ok(Some(rec)) => effective_repo_id = rec.repo_id,
+                Ok(None) => {
+                    eprintln!(
+                        "error: unknown --repo-slug '{slug}' for tenant {}",
+                        cli.tenant_id
+                    );
+                    process::exit(1);
+                }
+                Err(e) => {
+                    eprintln!("resolve repo slug error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        if let Some(ref scip_path) = cli.import_scip {
+            match import_scip_file(
+                &store,
+                scip_path,
+                cli.tenant_id,
+                effective_repo_id,
+                cli.now_ns,
+            ) {
+                Ok(rep) => {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                }
+                Err(e) => {
+                    eprintln!("import-scip error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        if cli.list_repos {
+            match store.list_repos(cli.tenant_id) {
+                Ok(repos) => {
+                    let counts = store
+                        .count_active_memories_by_repo(cli.tenant_id, None)
+                        .unwrap_or_default();
+                    let out: Vec<serde_json::Value> = repos
+                        .iter()
+                        .map(|r| {
+                            serde_json::json!({
+                                "id": r.id,
+                                "tenant_id": r.tenant_id,
+                                "repo_id": r.repo_id,
+                                "slug": r.slug,
+                                "display_name": r.display_name,
+                                "root_path": r.root_path,
+                                "languages": r.languages,
+                                "git_commit": r.git_commit,
+                                "registered_at": r.registered_at,
+                                "updated_at": r.updated_at,
+                                "active_memories": counts.get(&r.repo_id).copied().unwrap_or(0),
+                            })
+                        })
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+                }
+                Err(e) => {
+                    eprintln!("list-repos error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        if cli.verify_ledger && !run_verify_ledger() {
             process::exit(1);
         }
         return;
@@ -1401,6 +1696,85 @@ fn main() {
         }
     };
 
+    if let Some(ref slug) = cli.register_repo {
+        let reg = RepoRegistration {
+            tenant_id: cli.tenant_id,
+            repo_id: if cli.repo_id_explicit {
+                Some(cli.repo_id)
+            } else {
+                None
+            },
+            slug: slug.clone(),
+            display_name: cli.display_name.clone(),
+            root_path: cli
+                .sync_repo
+                .as_ref()
+                .or(cli.ingest_repo.as_ref())
+                .map(|p| p.display().to_string()),
+            languages: Vec::new(),
+            git_commit: None,
+            now_ns: cli.now_ns,
+        };
+        match store.register_repo(&reg) {
+            Ok(rec) => {
+                cli.repo_id = rec.repo_id;
+                cli.repo_id_explicit = true;
+            }
+            Err(e) => {
+                eprintln!("register-repo error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
+    if let Some(ref slug) = cli.repo_slug {
+        let repo_dir_opt = cli.sync_repo.as_ref().or(cli.ingest_repo.as_ref());
+        if let Some(repo_dir) = repo_dir_opt {
+            let reg = RepoRegistration {
+                tenant_id: cli.tenant_id,
+                repo_id: if cli.repo_id_explicit {
+                    Some(cli.repo_id)
+                } else {
+                    None
+                },
+                slug: slug.clone(),
+                display_name: cli.display_name.clone(),
+                root_path: Some(repo_dir.display().to_string()),
+                languages: detect_repo_languages(repo_dir),
+                git_commit: detect_git_short_head(repo_dir),
+                now_ns: cli.now_ns,
+            };
+            match store.register_repo(&reg) {
+                Ok(rec) => {
+                    cli.repo_id = rec.repo_id;
+                    cli.repo_id_explicit = true;
+                }
+                Err(e) => {
+                    eprintln!("auto-register repo slug error: {e}");
+                    process::exit(1);
+                }
+            }
+        } else {
+            match store.resolve_repo_slug(cli.tenant_id, slug) {
+                Ok(Some(rec)) => {
+                    cli.repo_id = rec.repo_id;
+                    cli.repo_id_explicit = true;
+                }
+                Ok(None) => {
+                    eprintln!(
+                        "error: unknown --repo-slug '{slug}' for tenant {}",
+                        cli.tenant_id
+                    );
+                    process::exit(1);
+                }
+                Err(e) => {
+                    eprintln!("resolve repo slug error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+    }
+
     if let Some(ref repo_path) = cli.ingest_repo {
         let t_start = std::time::Instant::now();
         let json_out = if cli.structural {
@@ -1443,7 +1817,13 @@ fn main() {
         match json_out {
             Ok(json) => {
                 println!("{json}");
-                if !cli.consolidate && !cli.canary && !cli.verify_ledger && !has_backend_action {
+                if !cli.consolidate
+                    && !cli.canary
+                    && !cli.verify_ledger
+                    && cli.import_scip.is_none()
+                    && !cli.list_repos
+                    && !has_backend_action
+                {
                     return;
                 }
             }
@@ -1496,7 +1876,29 @@ fn main() {
         match json_out {
             Ok(json) => {
                 println!("{json}");
-                if !cli.consolidate && !cli.canary && !cli.verify_ledger && !has_backend_action {
+                if let Some(ref scip_path) = cli.import_scip {
+                    match import_scip_file(
+                        &store,
+                        scip_path,
+                        cli.tenant_id,
+                        cli.repo_id,
+                        cli.now_ns,
+                    ) {
+                        Ok(rep) => {
+                            println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                        }
+                        Err(e) => {
+                            eprintln!("import-scip error: {e}");
+                            process::exit(1);
+                        }
+                    }
+                }
+                if !cli.consolidate
+                    && !cli.canary
+                    && !cli.verify_ledger
+                    && !cli.list_repos
+                    && !has_backend_action
+                {
                     return;
                 }
             }
@@ -1505,6 +1907,158 @@ fn main() {
                 process::exit(1);
             }
         }
+    }
+
+    if let Some(ref scip_path) = cli.import_scip {
+        if cli.sync_repo.is_none() {
+            match import_scip_file(&store, scip_path, cli.tenant_id, cli.repo_id, cli.now_ns) {
+                Ok(rep) => {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                }
+                Err(e) => {
+                    eprintln!("import-scip error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+    }
+
+    if cli.list_repos {
+        match store.list_repos(cli.tenant_id) {
+            Ok(repos) => {
+                let counts = store
+                    .count_active_memories_by_repo(cli.tenant_id, None)
+                    .unwrap_or_default();
+                let out: Vec<serde_json::Value> = repos
+                    .iter()
+                    .map(|r| {
+                        serde_json::json!({
+                            "id": r.id,
+                            "tenant_id": r.tenant_id,
+                            "repo_id": r.repo_id,
+                            "slug": r.slug,
+                            "display_name": r.display_name,
+                            "root_path": r.root_path,
+                            "languages": r.languages,
+                            "git_commit": r.git_commit,
+                            "registered_at": r.registered_at,
+                            "updated_at": r.updated_at,
+                            "active_memories": counts.get(&r.repo_id).copied().unwrap_or(0),
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+                if !cli.consolidate && !cli.canary && !cli.verify_ledger && !has_backend_action {
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("list-repos error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
+    if let Some(ref explore_query) = cli.explore {
+        let mut allowed = std::collections::HashSet::new();
+        allowed.insert(cli.repo_id);
+        for r in store.list_repos(cli.tenant_id).unwrap_or_default() {
+            allowed.insert(r.repo_id);
+        }
+        let repo_filter = if cli.repo_id_explicit || cli.repo_slug.is_some() {
+            Some(cli.repo_id)
+        } else {
+            None
+        };
+        let req = ExploreRequest {
+            query: explore_query.clone(),
+            symbols: Vec::new(),
+            tenant_id: cli.tenant_id,
+            allowed_repos: Some(allowed),
+            repo_id: repo_filter,
+            prefix: None,
+            as_of_ts: None,
+            now_ns: cli.now_ns,
+            limit: 5,
+            max_call_depth: cli.graph_depth,
+            max_blast_radius: 12,
+            read_snapshot: None,
+        };
+        match explore_codebase(&store, Some(embedder.clone()), &req) {
+            Ok(bundle) => {
+                if cli.json_output {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&bundle).unwrap_or_default()
+                    );
+                } else {
+                    println!("{}", bundle.to_compact_text());
+                }
+                return;
+            }
+            Err(e) => {
+                eprintln!("explore error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
+    if cli.mcp {
+        let mcp_ledger = if cli.allow_writes {
+            let anchor_key = match parse_ledger_hmac_key() {
+                Ok(k) => k,
+                Err(msg) => {
+                    eprintln!("ledger key error: {msg}");
+                    process::exit(1);
+                }
+            };
+            let pending_inputs: Vec<_> = match store.pending_outbox_receipts() {
+                Ok(v) => v.into_iter().map(|r| r.into_ledger_input()).collect(),
+                Err(e) => {
+                    eprintln!("failed to read turn ledger outbox: {e}");
+                    process::exit(1);
+                }
+            };
+            match TurnLedger::open_and_recover(&db_path, anchor_key, &pending_inputs) {
+                Ok(mut l) => {
+                    if let Err(e) = store.reconcile_turn_ledger_outbox(&mut l) {
+                        eprintln!("failed to reconcile turn ledger outbox: {e}");
+                        process::exit(1);
+                    }
+                    Some(Arc::new(Mutex::new(l)))
+                }
+                Err(e) => {
+                    eprintln!("failed to open turn ledger: {e}");
+                    process::exit(1);
+                }
+            }
+        } else {
+            None
+        };
+        let mut mcp_ctx = McpServerContext {
+            store: &store,
+            embedder: embedder.clone(),
+            turn_ledger: mcp_ledger,
+            config: McpServerConfig {
+                tenant_id: cli.tenant_id,
+                default_repo_id: cli.repo_id,
+                allow_writes: cli.allow_writes,
+                allow_retire: cli.allow_retire && cli.allow_writes,
+                now_ns: if cli.use_wall_clock {
+                    None
+                } else {
+                    Some(cli.now_ns)
+                },
+                guarded_supersede: cli.guarded_supersede,
+            },
+        };
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        if let Err(e) = serve_mcp_stdio(stdin.lock(), stdout.lock(), &mut mcp_ctx) {
+            eprintln!("mcp server error: {e}");
+            process::exit(1);
+        }
+        return;
     }
 
     if cli.consolidate {
@@ -1692,6 +2246,7 @@ fn main() {
             tenant_id: cli.tenant_id,
             default_repo_id: cli.repo_id,
             now_ns: cli.now_ns,
+            repo_map: store.repo_slug_map(cli.tenant_id).unwrap_or_default(),
             expand_parent_window: cli.parent_window,
             expand_graph_neighbors: cli.graph_expand,
             guarded_supersede: cli.guarded_supersede,
@@ -1724,6 +2279,7 @@ fn main() {
         default_repo_id: cli.repo_id,
         now_ns: cli.now_ns,
         use_wall_clock: cli.use_wall_clock,
+        repo_map: store.repo_slug_map(cli.tenant_id).unwrap_or_default(),
         speculative_prefetch: cli.reranker_dir.is_some(),
         expand_parent_window: cli.parent_window,
         expand_graph_neighbors: cli.graph_expand,

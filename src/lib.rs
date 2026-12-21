@@ -11,12 +11,14 @@ pub mod embedder;
 pub mod error;
 pub mod evidence_compress;
 pub mod evidence_ir;
+pub mod explore;
 pub mod hierarchical_route;
 pub mod ingest;
 pub mod kv_economics;
 pub mod ledger;
 pub mod literal_handoff;
 pub mod literal_vm;
+pub mod mcp;
 pub mod memo_retrieval;
 pub mod memory_os;
 pub mod memory_page;
@@ -30,6 +32,7 @@ pub mod reranker;
 pub mod retrieval;
 pub mod runtime;
 pub mod schema;
+pub mod scip;
 pub mod segmented_kv;
 pub mod session;
 pub mod sovereign;
@@ -87,6 +90,10 @@ pub use evidence_compress::{
     EvidenceSourceHit,
 };
 pub use evidence_ir::{EvidenceIr, EvidenceSpan, EvidenceTrie, TrieCheckpoint};
+pub use explore::{
+    explore_codebase, summarize_hit_graph, AuthorizedTypedGraph, CallPath, ExploreBundle,
+    ExploreEntry, ExploreNodeRef, ExploreRequest, HitGraphInfo,
+};
 pub use hierarchical_route::{
     route_authorized_shards, HierarchicalRoutePlan, NamespaceShard, ShardRouteQuery,
 };
@@ -111,6 +118,7 @@ pub use literal_vm::{
     execute_literal_vm, extract_write_side_literals, AuthorizedLiteralSource, ExtractedLiteral,
     LiteralSlotKind, LiteralVmOp, LiteralVmOutput,
 };
+pub use mcp::{serve_mcp_stdio, McpServerConfig, McpServerContext};
 pub use memo_retrieval::{
     should_admit_speculative_branch, BranchAdmissionParams, CanonicalRetrievalKey,
     MemoizedRetrievalResult, RetrievalMemoCache,
@@ -161,6 +169,11 @@ pub use runtime::{
     RuntimeConfig, RuntimeTurnOutput, ScriptedLlamaBackend, TriPiBackend, TriPiConfig,
     TriPiContinuationMode, TriPiMode, TriPiServerEndpoint,
 };
+pub use scip::{
+    decode_scip_index, encode_scip_index, import_scip_bytes, import_scip_file, import_scip_index,
+    parse_chunk_file_and_lines, ScipDocument, ScipImportReport, ScipIndex, ScipOccurrence,
+    ScipRelationship, ScipSymbolInfo, SCIP_EDGE_KINDS, SCIP_ROLE_DEFINITION, SCIP_ROLE_IMPORT,
+};
 pub use segmented_kv::{
     build_segmented_attention_mask, can_attend, validate_segmented_layout, KvSegmentKind,
     KvSegmentSpan,
@@ -172,8 +185,9 @@ pub use sovereign::{
     OfflineJournalEntry, ReconcileConflict, ReconcileReport, RedactionReport,
 };
 pub use store::{
-    ConflictKind, MemoryInput, MemoryRecord, MindfallSearch, MindfallStore, MutationConflict,
-    TurnSnapshot, EMBEDDER_FP_FILENAME, ID_SEQ_FILENAME,
+    validate_repo_slug, ConflictKind, MemoryInput, MemoryRecord, MindfallSearch, MindfallStore,
+    MutationConflict, RepoRecord, RepoRegistration, TurnSnapshot, EMBEDDER_FP_FILENAME,
+    ID_SEQ_FILENAME,
 };
 pub use structural::{
     certify_exact_atom_coverage, plan_selectivity_order, score_structural_candidates,

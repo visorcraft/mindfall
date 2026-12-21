@@ -5328,6 +5328,81 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             with self.assertRaises(ValueError):
                 p57.validate_and_hash_adapter_dir(str(ad))
 
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_mongrel_kv_lora_dataset_extraction_and_synthetic_smoke(self) -> None:
+        import train_approach2_mongrel_kv_lora as mkv_lora
+
+        row_doc = {
+            "messages": [
+                {"role": "user", "content": "What port does svc use?"},
+                {
+                    "role": "assistant",
+                    "content": (
+                        '<mem_query mode="hybrid">svc port</mem_query>\n'
+                        '<mem_result op="query" mode="hybrid" count="1">[mem:5] svc port=8443 [/mem:5]</mem_result>\n'
+                        "The service runs on port 8443 [mem:5]. <mem_noop/>"
+                    ),
+                },
+            ]
+        }
+        ex = mkv_lora._extract_from_sft_row(row_doc)
+        self.assertIsNotNone(ex)
+        self.assertIn("<mem_result", ex["doc_txt"])
+        self.assertEqual(ex["answer"], "The service runs on port 8443 [mem:5].")
+
+        row_abs = {
+            "messages": [
+                {"role": "user", "content": "Unknown question?"},
+                {"role": "assistant", "content": "I cannot determine the answer."},
+            ]
+        }
+        ex_abs = mkv_lora._extract_from_sft_row(row_abs)
+        self.assertIsNotNone(ex_abs)
+        self.assertEqual(ex_abs["doc_txt"], "")
+
+        # P1-09: truncated <mem_result> tail rejected; self-closing error + retry <mem_query> excluded from doc_txt.
+        row_trunc = {
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "<mem_result>unclosed evidence"},
+            ]
+        }
+        self.assertIsNone(mkv_lora._extract_from_sft_row(row_trunc))
+        row_retry = {
+            "messages": [
+                {"role": "user", "content": "q"},
+                {
+                    "role": "assistant",
+                    "content": (
+                        '<mem_result op="error" code="bad_query"/>\n'
+                        '<mem_query mode="exact">sym_alpha</mem_query>\n'
+                        '<mem_result op="query" mode="exact" count="1">[mem:9] sym_alpha=42 [/mem:9]</mem_result>\n'
+                        "Value is sym_alpha=42 [mem:9]."
+                    ),
+                },
+            ]
+        }
+        ex_retry = mkv_lora._extract_from_sft_row(row_retry)
+        self.assertIsNotNone(ex_retry)
+        self.assertNotIn("<mem_query", ex_retry["doc_txt"])
+        self.assertNotIn('op="error"', ex_retry["doc_txt"])
+        self.assertEqual(ex_retry["answer"], "Value is sym_alpha=42 [mem:9].")
+
+        # P2-10: copied-symbol extraction excludes XML headers and matches real identifiers/numbers.
+        syms = mkv_lora._extract_copied_symbols(ex_retry["doc_txt"], ex_retry["answer"])
+        self.assertIn("sym_alpha", syms)
+        self.assertIn("42", syms)
+        self.assertNotIn("query", syms)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = mkv_lora.build_arg_parser().parse_args(
+                ["--output-dir", tmp, "--synthetic-smoke"]
+            )
+            rep = mkv_lora.train_mongrel_kv_lora(args)
+            self.assertEqual(rep["status"], "ok")
+            self.assertGreater(rep["weight_norm_delta"], 0.0)
+            self.assertEqual(len(rep["losses"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

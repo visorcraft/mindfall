@@ -560,6 +560,23 @@ All three archives below are SHA-256 verified **`OK`** locally and on **both** `
   - *Measurement notes:* "0 doc gen-prompt tok" applies to the generation prompt only (doc prefix is still prefilled per query for KV extraction; persistent cross-query KV reuse is not measured here). `inv_cite=0.0%` measures complete numeric `[mem:ID]` citations outside retained IDs (malformed comma-grouped cites and citation coverage are separate metrics). Parity (`Δ ansF1 = +0.0012`, `1.14×` RAG latency) is descriptive pending full `120/120` paired bootstrap CIs, and `abs_rec` rests on `n=2` gold abstains.
   - **Per-Domain `ansF1` (`arm1_rag` vs `fa_plus_22` vs `top_17_23`):** `fa_plus_22` outperformed full prompt-text RAG on 4 of 5 domains — `git_evolution` (`0.1772 vs 0.1369`, `symF1 0.1100 vs 0.0167`), `longmemeval_s` (`0.0651 vs 0.0630`, `abs_rec 1.00 vs 0.50`), `memoryagentbench` (`0.2258 vs 0.2014`, `abs 0.55 vs 0.35`), and `personamem` (`0.2127 vs 0.2046`, `abs 0.70 vs 0.65`) — lagging only on `formal_papers` verbatim Lean copying (`0.2769 vs 0.3462`). At the exact same `18,432 B/tok` theoretical payload footprint, **`fa_plus_22` outperformed `top_17_23` by `+0.0433` `ansF1` and `+0.0180` `symF1`** (`memoryagentbench 0.2258 vs 0.0817`, `longmemeval_s symF1 0.6667 vs 0.0000`, `rep_cite 18% vs 26%`). `arm4` fell back via the experimental long-context bypass on `100/100` queries (`literal_max_doc_tokens=512`), reporting identical honest standalone latency.
   - *Next validation in flight:* full **`120/120`** `p57_suite2_chat_v2_full` (adding `swe_locked_eval`, `fa_5_11_17_23`, `fa_plus_top17`, and native HF oracle) is running on **A100 Wave 1A**.
+  - **Live A100 Wave 1A Interim Checkpoints (`2026-12-21`, `NVIDIA A100-SXM4-80GB`, `37.9 GiB`, `mem_off_max_abs_diff=0.0`, `long_context d_len=866: cos=0.999878, top1_match=True`):**
+    - *Exact oracle parity confirmed:* `locked_arm1_prompt_text_rag` matched native HuggingFace `generate()` (`locked_arm1b_hf_generate_oracle`) to **4 decimal places** at every checkpoint (`20/120`, `40/120`, `60/120`, `80/120`).
+    - *`80/120` checkpoint (`4/6` domains):*
+
+      | Arm (`n=80/120` interim) | SymF1 | AnsF1 | Abst. Acc | Inv. Cite |
+      |---|---:|---:|---:|---:|
+      | `locked_arm0_mem_off` | `0.1178` | `0.1001` | `0.7625` | `0.0000` |
+      | `locked_arm1_prompt_text_rag` | `0.2177` | `0.1865` | `0.4625` | `0.0000` |
+      | `locked_arm1b_hf_generate_oracle` | `0.2177` | `0.1865` | `0.4625` | `0.0000` |
+      | **`locked_arm3_mongrel_kv_fa_plus_22_int8`** (`5L`, `9.8 KB/tok` theoretical) | **`0.2198`** (**`101.0%`**) | **`0.1931`** (**`103.5%`**) | `0.5250` | **`0.0000`** |
+      | `locked_arm2_mongrel_kv_fa_plus_22_bf16` (`5L`, `18.4 KB/tok`) | `0.1908` | `0.1905` (`102.1%`) | `0.5125` | **`0.0000`** |
+      | `locked_arm2_mongrel_kv_fa_5_11_17_23_bf16` (`4L`, no L22) | `0.2132` | `0.1838` | `0.5375` | `0.0125` |
+      | `locked_arm2_mongrel_kv_fa_plus_top17_bf16` (`9L`) | `0.1817` | `0.1845` | `0.5625` | `0.0000` |
+      | `locked_arm2_mongrel_kv_top_17_23_bf16` (`7L`) | `0.1961` | `0.1419` | `0.7250` | `0.0125` |
+
+    - Zero-shot **`fa_plus_22` INT8** (`9,792 B/tok` theoretical) is ahead of full prompt-text RAG across **all 4 metrics** (`symF1`, `ansF1`, `abs`, `inv=0.0`) at half the BF16 KV size; dropping donor layer `22` (`fa_5_11_17_23`) or adding extra local layers `18..21` (`fa_plus_top17`) both underperform `fa_plus_22` (interim pending final `120/120` including `swe_locked_eval`).
+    - *Wave 2 & Wave 3 armed back-to-back:* Wave 2 (`v4.1 + fa_plus_22`, fresh 1-epoch `v4.3` SFT + short `lr=5e-6` RPO, `P5.8` `--quant-scopes`) → **Wave 3 (`PID 48242`, `code_v2/` `103/103` Torch PASS)**: MongrelKV-native `fa_plus_22` INT8 QAT LoRA (`train/train_approach2_mongrel_kv_lora.py`, `800` steps) + Suite 2/gencap/Suite 1 evals + strict schema-validated `v4.3` promotion gate.
 
 ---
 
