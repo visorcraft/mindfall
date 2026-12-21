@@ -111,10 +111,14 @@ def verify_pocket_reader_compatibility(
     expected = pocket_raw.get("reader_doc_proj_sha256") if isinstance(pocket_raw, dict) else None
     if expected is None:
         msg = (
-            f"[pocket-compat] WARNING: legacy PocketEmulator384 checkpoint lacks "
-            f"`reader_doc_proj_sha256`; cannot verify compatibility with reader={actual[:12]}..."
+            f"Legacy PocketEmulator384 checkpoint lacks `reader_doc_proj_sha256`; "
+            f"cannot verify compatibility with reader={actual[:12]}..."
         )
-        print(msg, flush=True)
+        if not allow_unmatched:
+            raise RuntimeError(
+                f"{msg} (retrain PocketEmulator384 for this reader, or pass --allow-unmatched-pocket to override)"
+            )
+        print(f"[pocket-compat] WARNING (override enabled): {msg}", flush=True)
         return {
             "matched": None,
             "legacy_untagged": True,

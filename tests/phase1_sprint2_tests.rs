@@ -1668,3 +1668,140 @@ fn p13_dedup_skips_outbox_and_collision_records_hint() {
         "expected collision_hint attribute in flushed ledger entry, got: {last_line}"
     );
 }
+
+#[test]
+fn p13_append_before_head_recovery_and_digest_mismatch_fail_closed() {
+    use mindfall::capability::CapabilityKey;
+    use mindfall::ledger::{LedgerRecordInput, OpIdentity, TurnLedger, TURN_LEDGER_HEAD_FILENAME};
+    use mindfall::store::OutboxReceipt;
+    use std::fs;
+
+    let dir = tempdir().unwrap();
+    let key = CapabilityKey::from_bytes([0x55; 32]);
+    let store = MindfallStore::create(dir.path(), 16).unwrap();
+
+    // Seed entry 1 and snapshot its valid head (simulating head right before crash on entry 2).
+    let mut l0 = TurnLedger::open(dir.path(), Some(key.clone())).unwrap();
+    let e1_payload = br#"{"op":1}"#.to_vec();
+    l0.record_or_replay(LedgerRecordInput {
+        identity: OpIdentity {
+            principal: "tenant:1".into(),
+            turn_id: "rec_t".into(),
+            op_ordinal: 1,
+        },
+        op_kind: "write".into(),
+        canonical_payload: e1_payload,
+        model_version: "runtime".into(),
+        policy_generation: 1,
+        evidence_revisions: vec![],
+        outcome_json: "{}".into(),
+        recorded_at_ns: 10,
+    })
+    .unwrap();
+    let stale_head = fs::read_to_string(dir.path().join(TURN_LEDGER_HEAD_FILENAME)).unwrap();
+
+    // Append entry 2 matching a committed pending outbox receipt, then roll back head file.
+    let e2_payload = br#"{"op":2}"#.to_vec();
+    let e2_sha = mindfall::memory_page::sha256_bytes_hex(&e2_payload);
+    let receipt = OutboxReceipt {
+        outbox_id: store.try_next_outbox_id().unwrap(),
+        principal: "tenant:1".into(),
+        turn_id: "rec_t".into(),
+        op_ordinal: 2,
+        op_kind: "write".into(),
+        payload_sha256: e2_sha,
+        canonical_payload: e2_payload.clone(),
+        model_version: "runtime".into(),
+        policy_generation: 1,
+        evidence_revisions: vec![],
+        outcome_json: "{}".into(),
+        recorded_at_ns: 20,
+    };
+    store
+        .insert_memory_with_outbox(
+            &MemoryInput {
+                id: store.try_next_memory_id().unwrap(),
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "note".into(),
+                origin_lineage_id: 1,
+                symbol_path: "rec/2".into(),
+                content: "rec2".into(),
+                dense_vec: None,
+                sparse_terms: encode_boosted_sparse_terms("rec2", 2.5),
+                valid_from_ts: 20,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 20,
+                superseded_by: None,
+            },
+            Some(&receipt),
+        )
+        .unwrap();
+    l0.record_or_replay(receipt.clone().into_ledger_input())
+        .unwrap();
+    fs::write(dir.path().join(TURN_LEDGER_HEAD_FILENAME), &stale_head).unwrap();
+
+    // Strict open & verify MUST still reject the stale head.
+    assert!(TurnLedger::verify_existing_dir(dir.path(), Some(key.clone())).is_err());
+    // Unmatched pending list MUST fail closed.
+    assert!(TurnLedger::open_and_recover(dir.path(), Some(key.clone()), &[]).is_err());
+    // Matched pending outbox receipt heals the head cleanly and drains outbox.
+    let mut recovered = TurnLedger::open_and_recover(
+        dir.path(),
+        Some(key.clone()),
+        &[receipt.into_ledger_input()],
+    )
+    .unwrap();
+    assert_eq!(
+        store.reconcile_turn_ledger_outbox(&mut recovered).unwrap(),
+        1
+    );
+    let (rep, head_ok) = TurnLedger::verify_existing_dir(dir.path(), Some(key.clone())).unwrap();
+    assert!(head_ok);
+    assert_eq!(rep.entries_verified, 2);
+
+    // P1-02: corrupted stored payload_sha256 MUST fail closed on reconcile.
+    let bad_dir = tempdir().unwrap();
+    let bad_store = MindfallStore::create(bad_dir.path(), 16).unwrap();
+    let bad_receipt = OutboxReceipt {
+        outbox_id: bad_store.try_next_outbox_id().unwrap(),
+        principal: "tenant:1".into(),
+        turn_id: "bad_t".into(),
+        op_ordinal: 1,
+        op_kind: "write".into(),
+        payload_sha256: "00".repeat(32),
+        canonical_payload: b"tampered".to_vec(),
+        model_version: "runtime".into(),
+        policy_generation: 1,
+        evidence_revisions: vec![],
+        outcome_json: "{}".into(),
+        recorded_at_ns: 30,
+    };
+    bad_store
+        .insert_memory_with_outbox(
+            &MemoryInput {
+                id: bad_store.try_next_memory_id().unwrap(),
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "note".into(),
+                origin_lineage_id: 1,
+                symbol_path: "bad/1".into(),
+                content: "bad".into(),
+                dense_vec: None,
+                sparse_terms: encode_boosted_sparse_terms("bad", 2.5),
+                valid_from_ts: 30,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 30,
+                superseded_by: None,
+            },
+            Some(&bad_receipt),
+        )
+        .unwrap();
+    let mut bad_ledger = TurnLedger::open(bad_dir.path(), None).unwrap();
+    assert!(bad_store
+        .reconcile_turn_ledger_outbox(&mut bad_ledger)
+        .is_err());
+    assert_eq!(bad_store.pending_outbox_receipts().unwrap().len(), 1);
+}

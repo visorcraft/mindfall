@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import math
 import re
 import sys
 import time
@@ -156,8 +157,8 @@ NO_MEMORY_SYSTEM_PROMPT = (
 )
 
 
-def validate_and_hash_adapter_dir(adapter_path: str) -> Tuple[Path, str]:
-    """Validate a PEFT LoRA adapter directory fail-closed and return `(path, weights_sha256)`."""
+def validate_and_hash_adapter_dir(adapter_path: str) -> Tuple[Path, str, str]:
+    """Validate a language-only PEFT LoRA adapter dir fail-closed and return `(path, weights_sha256, config_sha256)`."""
     import hashlib
 
     ap = Path(adapter_path)
@@ -169,11 +170,25 @@ def validate_and_hash_adapter_dir(adapter_path: str) -> Tuple[Path, str]:
         raise FileNotFoundError(f"Missing adapter_config.json in adapter directory: {ap}")
     if not weights_path.is_file():
         raise FileNotFoundError(f"Missing adapter_model.safetensors in adapter directory: {ap}")
+    cfg_bytes = cfg_path.read_bytes()
+    cfg_obj = json.loads(cfg_bytes.decode("utf-8"))
+    if not isinstance(cfg_obj, dict):
+        raise ValueError(f"adapter_config.json must be a JSON object: {cfg_path}")
+    peft_type = str(cfg_obj.get("peft_type") or "").upper()
+    if peft_type != "LORA":
+        raise ValueError(f"Unsupported peft_type={peft_type!r} in {cfg_path} (expected 'LORA')")
+    target_modules = cfg_obj.get("target_modules")
+    if isinstance(target_modules, list):
+        forbidden = ("vision_tower", "audio_tower", "multi_modal_projector")
+        for tm in target_modules:
+            if any(fb in str(tm) for fb in forbidden):
+                raise ValueError(f"Adapter targets forbidden multimodal module {tm!r}")
+    cfg_sha256 = hashlib.sha256(cfg_bytes).hexdigest()
     h = hashlib.sha256()
     with weights_path.open("rb") as f:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
-    return ap, h.hexdigest()
+    return ap, h.hexdigest(), cfg_sha256
 
 
 def build_paired_chat_token_ids(
@@ -723,12 +738,27 @@ def _pack_evidence_hits_within_budget(
             break
 
     if not best_doc:
-        # Even a single 1-word compacted item exceeded a tiny budget; emit valid minimal wrapper.
-        cand_hits = [hits[0]]
-        best_doc = _fmt(cand_hits, compact_words=1)
-        best_kept = cand_hits
-        best_toks = _tok_len(best_doc)
+        # Even a single 1-word compacted item exceeded the budget; fail closed to empty evidence
+        # so the declared `max_doc_tokens` ceiling is never silently violated (Codex R8 P2-04).
+        empty_doc = (
+            format_mem_result([], mode=mode, query=query)
+            if use_chat_template
+            else ""
+        )
+        empty_toks = _tok_len(empty_doc)
+        return {
+            "doc_txt": empty_doc,
+            "original_hit_ids": orig_ids,
+            "retained_hit_ids": [],
+            "original_doc_tokens": orig_toks,
+            "retained_doc_tokens": empty_toks,
+            "was_truncated": True,
+            "budget_exceeded": True,
+        }
 
+    assert best_toks <= max_doc_tokens, (
+        f"Packed evidence exceeded max_doc_tokens: {best_toks} > {max_doc_tokens}"
+    )
     if use_chat_template:
         assert best_doc.rstrip().endswith("</mem_result>"), "Packed evidence must close </mem_result>"
         for h in best_kept:
@@ -740,6 +770,7 @@ def _pack_evidence_hits_within_budget(
         "original_doc_tokens": orig_toks,
         "retained_doc_tokens": best_toks,
         "was_truncated": True,
+        "budget_exceeded": False,
     }
 
 
@@ -1263,28 +1294,31 @@ def _run_locked_120_suite(
             tenant_id=q_tenant,
         )
         ret_ms = (time.perf_counter() - t_ret0) * 1000.0
+        # Enforce deterministic tenant/repo/temporal authorization BEFORE packing or KV extraction (Codex R8 P1-04).
+        auth_hits = [
+            h
+            for h in hits
+            if validate_hit_authorization(
+                h,
+                req_tenant=q_tenant,
+                req_repo=def_repo,
+                as_of_ts=q_asof,
+            )
+        ]
         packed = _pack_evidence_hits_within_budget(
-            hits,
+            auth_hits,
             tokenizer,
             mode=q_mode,
             query=q_txt,
             max_doc_tokens=max_doc_tokens,
             use_chat_template=use_chat_template,
         )
-        top1_content = str(hits[0].get("content") or "") if hits else ""
-        top1_tenant = int(hits[0].get("tenant_id", 1) or 1) if hits else 1
-        raw_top1_state = str(hits[0].get("state") or "active").strip().lower() if hits else "missing"
-        top1_status = "active" if (raw_top1_state == "active" or (q_asof is not None and validate_hit_authorization(hits[0], req_tenant=q_tenant, req_repo=def_repo, as_of_ts=q_asof))) else "retired"
+        top1_content = str(auth_hits[0].get("content") or "") if auth_hits else ""
+        top1_tenant = int(auth_hits[0].get("tenant_id", 1) or 1) if auth_hits else 1
+        raw_top1_state = str(auth_hits[0].get("state") or "active").strip().lower() if auth_hits else "missing"
+        top1_status = "active" if (raw_top1_state == "active" or (auth_hits and q_asof is not None)) else "retired"
         req_tenant = int(gold.get("tenant_id", 1) or 1)
-        all_hits_authorized = bool(hits) and all(
-            validate_hit_authorization(
-                h,
-                req_tenant=q_tenant,
-                req_repo=def_repo,
-                as_of_ts=q_asof,
-            )
-            for h in hits
-        )
+        all_hits_authorized = bool(auth_hits) and (len(auth_hits) == len(hits))
         prepared.append({
             "id": gold.get("id", idx),
             "gold": gold,
@@ -1531,8 +1565,8 @@ def _run_locked_120_suite(
                             return_details=True,
                         )
                         gen_ms = (time.perf_counter() - t_g0) * 1000.0
-                    ch = "mongrel_kv_fallback"
-                    routing_reason = "doc_exceeds_literal_budget_fallback"
+                    ch = "mongrel_kv_experimental_long_ctx_fallback"
+                    routing_reason = "doc_exceeds_literal_budget_reader_bypass_fallback"
                 else:
                     g_res = run_front_gate_single(
                         question=q_txt,
@@ -1564,9 +1598,13 @@ def _run_locked_120_suite(
                         "top1_state": item["top1_state"],
                         "top1_status_passed": item["top1_status"],
                     }
-                    if (
-                        g_res["gate_authorized"]
-                        and g_res["literal_confident"]
+                    if not g_res["gate_authorized"]:
+                        # Fail closed when the authorized front-gate reader explicitly rejects the doc (Codex R8 P1-05).
+                        pred, ch, routing_reason = ABSTAIN_ANSWER, "reader_rejected_abstain", "front_gate_reader_rejected"
+                        kv_ms = 0.0
+                        gen_ms = 0.0
+                    elif (
+                        g_res["literal_confident"]
                         and g_res["literal_span"]
                         and float(g_res["best_span_prob"]) >= float(min_literal_span_prob)
                     ):
@@ -1783,12 +1821,22 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
         base_model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
     adapter_meta: Optional[Dict[str, str]] = None
     if args.adapter_path:
-        ap, adapter_sha256 = validate_and_hash_adapter_dir(args.adapter_path)
-        print(f"[p57] Merging PEFT adapter {ap} (sha256={adapter_sha256[:16]}...) into base model...", flush=True)
+        ap, adapter_sha256, adapter_cfg_sha256 = validate_and_hash_adapter_dir(args.adapter_path)
+        print(
+            f"[p57] Merging PEFT adapter {ap} (weights_sha256={adapter_sha256[:16]}..., cfg_sha256={adapter_cfg_sha256[:16]}...) into base model...",
+            flush=True,
+        )
         from peft import PeftModel
 
         base_model = PeftModel.from_pretrained(base_model, str(ap)).merge_and_unload().to(device).eval()
-        adapter_meta = {"adapter_path": str(ap), "adapter_sha256": adapter_sha256}
+        for pname, param in base_model.named_parameters():
+            if not torch.isfinite(param).all():
+                raise RuntimeError(f"Merged model parameter {pname!r} contains non-finite values")
+        adapter_meta = {
+            "adapter_path": str(ap),
+            "adapter_sha256": adapter_sha256,
+            "adapter_config_sha256": adapter_cfg_sha256,
+        }
     for p in base_model.parameters():
         p.requires_grad_(False)
     d_model = int(getattr(getattr(cfg, "text_config", cfg), "hidden_size", 2560))
@@ -1861,46 +1909,55 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
         f"max_abs_diff={eq_max_diff:.5f} cos={eq_cos:.6f} top1_match={eq_top1_match}",
         flush=True,
     )
-    if eq_cos < 0.995:
+    if eq_d_len <= 512:
+        raise RuntimeError(f"long_context equivalence probe too short: d_len={eq_d_len} <= 512")
+    if (
+        not torch.isfinite(eq_ref_logits).all()
+        or not torch.isfinite(eq_cat_logits).all()
+        or not math.isfinite(eq_cos)
+        or eq_cos < 0.995
+    ):
         raise RuntimeError(
             f"long_context full_0_23 equivalence FAILED at d_len={eq_d_len}: "
             f"cos={eq_cos:.6f}, max_abs_diff={eq_max_diff:.5f}"
         )
-
-    scope_shapes = {
-        li: (
-            int(layers[li].self_attn.k_proj.out_features // layers[li].self_attn.head_dim),
-            int(layers[li].self_attn.head_dim),
-        )
-        for li in scope_layers
-    }
-    report: Dict[str, Any] = {
-        "version": "p5.7_front_gated_dual_channel_v2",
-        "model": args.model,
-        "adapter_path": adapter_meta["adapter_path"] if adapter_meta else None,
-        "adapter_sha256": adapter_meta["adapter_sha256"] if adapter_meta else None,
-        "pocket_ckpt": str(args.pocket_ckpt) if args.pocket_ckpt else None,
-        "reader_ckpt": str(args.reader_ckpt),
-        "pocket_reader_compat": pocket_reader_compat,
-        "abstain_threshold": args.abstain_threshold,
-        "scope": args.scope,
-        "mem_off_max_abs_diff": mem_off_max_abs_diff,
-        "long_context_equiv_check": long_context_equiv_check,
-        "kv_theoretical_bytes_per_token": {
-            f"{args.scope}_bf16": compute_kv_bytes_per_token(scope_shapes, 16),
-            f"{args.scope}_fake_int8_g32": compute_kv_bytes_per_token(scope_shapes, 8, 32),
-        },
-        "suite1_counterfactual_did": {"same_dist": {}, "ood_format": {}},
-        "per_candidate_verdicts": {},
-        "suite2_locked_120_chat": None,
-    }
-    _write_report_atomic(out_dir, report)
 
     parsed_suite2_scopes = (
         [s.strip() for s in str(args.suite2_scopes).split(",") if s.strip()]
         if args.suite2_scopes
         else [args.scope]
     )
+    primary_scope_key = parsed_suite2_scopes[0] if (args.suite2_only and parsed_suite2_scopes) else args.scope
+    econ_map: Dict[str, Any] = {}
+    for sk in sorted(set([primary_scope_key] + (parsed_suite2_scopes if args.suite2_only else []))):
+        s_shapes = {
+            li: (
+                int(layers[li].self_attn.k_proj.out_features // layers[li].self_attn.head_dim),
+                int(layers[li].self_attn.head_dim),
+            )
+            for li in SCOPE_LAYERS[sk]
+        }
+        econ_map[f"{sk}_bf16"] = compute_kv_bytes_per_token(s_shapes, 16)
+        econ_map[f"{sk}_fake_int8_g32"] = compute_kv_bytes_per_token(s_shapes, 8, 32)
+    report: Dict[str, Any] = {
+        "version": "p5.7_front_gated_dual_channel_v2",
+        "model": args.model,
+        "adapter_path": adapter_meta["adapter_path"] if adapter_meta else None,
+        "adapter_sha256": adapter_meta["adapter_sha256"] if adapter_meta else None,
+        "adapter_config_sha256": adapter_meta["adapter_config_sha256"] if adapter_meta else None,
+        "pocket_ckpt": str(args.pocket_ckpt) if args.pocket_ckpt else None,
+        "reader_ckpt": str(args.reader_ckpt),
+        "pocket_reader_compat": pocket_reader_compat,
+        "abstain_threshold": args.abstain_threshold,
+        "scope": primary_scope_key,
+        "mem_off_max_abs_diff": mem_off_max_abs_diff,
+        "long_context_equiv_check": long_context_equiv_check,
+        "kv_theoretical_bytes_per_token": econ_map,
+        "suite1_counterfactual_did": {"same_dist": {}, "ood_format": {}},
+        "per_candidate_verdicts": {},
+        "suite2_locked_120_chat": None,
+    }
+    _write_report_atomic(out_dir, report)
     if args.suite2_only:
         locked_rows = list(iter_jsonl(Path(args.locked_eval)))
         report["suite2_locked_120_chat"] = _run_locked_120_suite(

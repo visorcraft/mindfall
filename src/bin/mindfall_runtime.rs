@@ -1667,7 +1667,15 @@ fn main() {
                 process::exit(1);
             }
         };
-        let turn_ledger = match TurnLedger::open(&db_path, anchor_key) {
+        let pending_inputs: Vec<_> = match store.pending_outbox_receipts() {
+            Ok(v) => v.into_iter().map(|r| r.into_ledger_input()).collect(),
+            Err(e) => {
+                eprintln!("failed to read turn ledger outbox: {e}");
+                process::exit(1);
+            }
+        };
+        let turn_ledger = match TurnLedger::open_and_recover(&db_path, anchor_key, &pending_inputs)
+        {
             Ok(mut l) => {
                 if let Err(e) = store.reconcile_turn_ledger_outbox(&mut l) {
                     eprintln!("failed to reconcile turn ledger outbox: {e}");
@@ -1742,7 +1750,14 @@ fn main() {
                 process::exit(1);
             }
         };
-        match TurnLedger::open(&db_path, anchor_key) {
+        let pending_inputs: Vec<_> = match store.pending_outbox_receipts() {
+            Ok(v) => v.into_iter().map(|r| r.into_ledger_input()).collect(),
+            Err(e) => {
+                eprintln!("failed to read turn ledger outbox: {e}");
+                process::exit(1);
+            }
+        };
+        match TurnLedger::open_and_recover(&db_path, anchor_key, &pending_inputs) {
             Ok(mut l) => {
                 if let Err(e) = store.reconcile_turn_ledger_outbox(&mut l) {
                     eprintln!("failed to reconcile turn ledger outbox: {e}");

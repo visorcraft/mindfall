@@ -1316,6 +1316,12 @@ impl MindfallStore {
 
     fn build_outbox_cells(receipt: &OutboxReceipt) -> Result<Vec<(u16, Value)>> {
         let rev_json = serde_json::to_vec(&receipt.evidence_revisions)?;
+        let policy_gen_i64 = i64::try_from(receipt.policy_generation).map_err(|_| {
+            MindfallError::Validation(format!(
+                "outbox {} policy_generation {} overflows i64",
+                receipt.outbox_id, receipt.policy_generation
+            ))
+        })?;
         Ok(vec![
             (outbox_col::OUTBOX_ID, Value::Int64(receipt.outbox_id)),
             (
@@ -1346,10 +1352,7 @@ impl MindfallStore {
                 outbox_col::MODEL_VERSION,
                 Value::Bytes(receipt.model_version.as_bytes().to_vec()),
             ),
-            (
-                outbox_col::POLICY_GENERATION,
-                Value::Int64(receipt.policy_generation as i64),
-            ),
+            (outbox_col::POLICY_GENERATION, Value::Int64(policy_gen_i64)),
             (outbox_col::EVIDENCE_REVISIONS_JSON, Value::Bytes(rev_json)),
             (
                 outbox_col::OUTCOME_JSON,
@@ -1363,38 +1366,73 @@ impl MindfallStore {
         ])
     }
 
-    fn parse_outbox_row(row: &Row) -> Option<(RowId, OutboxReceipt)> {
-        let get_i64 = |col: u16| match row.columns.get(&col) {
-            Some(Value::Int64(v)) => Some(*v),
-            _ => None,
+    fn parse_outbox_row(row: &Row) -> Result<(RowId, OutboxReceipt)> {
+        let rid = row.row_id;
+        let get_i64 = |col: u16, name: &str| -> Result<i64> {
+            match row.columns.get(&col) {
+                Some(Value::Int64(v)) => Ok(*v),
+                other => Err(MindfallError::Validation(format!(
+                    "malformed turn_ledger_outbox row {rid:?}: missing/invalid {name} ({other:?})"
+                ))),
+            }
         };
-        let get_bytes = |col: u16| match row.columns.get(&col) {
-            Some(Value::Bytes(b)) => Some(b.clone()),
-            _ => None,
+        let get_bytes = |col: u16, name: &str| -> Result<Vec<u8>> {
+            match row.columns.get(&col) {
+                Some(Value::Bytes(b)) => Ok(b.clone()),
+                other => Err(MindfallError::Validation(format!(
+                    "malformed turn_ledger_outbox row {rid:?}: missing/invalid {name} ({other:?})"
+                ))),
+            }
         };
-        let get_str = |col: u16| String::from_utf8(get_bytes(col)?).ok();
-        let rev_bytes = get_bytes(outbox_col::EVIDENCE_REVISIONS_JSON)?;
-        let evidence_revisions: Vec<(i64, i64)> = serde_json::from_slice(&rev_bytes).ok()?;
-        let op_ord_i64 = get_i64(outbox_col::OP_ORDINAL)?;
-        let policy_i64 = get_i64(outbox_col::POLICY_GENERATION)?;
+        let get_str = |col: u16, name: &str| -> Result<String> {
+            String::from_utf8(get_bytes(col, name)?).map_err(|e| {
+                MindfallError::Validation(format!(
+                    "malformed turn_ledger_outbox row {rid:?}: invalid UTF-8 in {name}: {e}"
+                ))
+            })
+        };
+        let outbox_id = get_i64(outbox_col::OUTBOX_ID, "outbox_id")?;
+        let rev_bytes = get_bytes(
+            outbox_col::EVIDENCE_REVISIONS_JSON,
+            "evidence_revisions_json",
+        )?;
+        let evidence_revisions: Vec<(i64, i64)> =
+            serde_json::from_slice(&rev_bytes).map_err(|e| {
+                MindfallError::Validation(format!(
+                    "malformed turn_ledger_outbox id={outbox_id}: invalid evidence_revisions_json: {e}"
+                ))
+            })?;
+        let op_ord_i64 = get_i64(outbox_col::OP_ORDINAL, "op_ordinal")?;
+        let op_ordinal = u32::try_from(op_ord_i64).map_err(|_| {
+            MindfallError::Validation(format!(
+                "malformed turn_ledger_outbox id={outbox_id}: op_ordinal {op_ord_i64} out of range"
+            ))
+        })?;
+        let policy_i64 = get_i64(outbox_col::POLICY_GENERATION, "policy_generation")?;
+        let policy_generation = u64::try_from(policy_i64).map_err(|_| {
+            MindfallError::Validation(format!(
+                "malformed turn_ledger_outbox id={outbox_id}: policy_generation {policy_i64} negative"
+            ))
+        })?;
         let receipt = OutboxReceipt {
-            outbox_id: get_i64(outbox_col::OUTBOX_ID)?,
-            principal: get_str(outbox_col::PRINCIPAL)?,
-            turn_id: get_str(outbox_col::TURN_ID)?,
-            op_ordinal: u32::try_from(op_ord_i64).ok()?,
-            op_kind: get_str(outbox_col::OP_KIND)?,
-            payload_sha256: get_str(outbox_col::PAYLOAD_SHA256)?,
-            canonical_payload: get_bytes(outbox_col::CANONICAL_PAYLOAD)?,
-            model_version: get_str(outbox_col::MODEL_VERSION)?,
-            policy_generation: u64::try_from(policy_i64).ok()?,
+            outbox_id,
+            principal: get_str(outbox_col::PRINCIPAL, "principal")?,
+            turn_id: get_str(outbox_col::TURN_ID, "turn_id")?,
+            op_ordinal,
+            op_kind: get_str(outbox_col::OP_KIND, "op_kind")?,
+            payload_sha256: get_str(outbox_col::PAYLOAD_SHA256, "payload_sha256")?,
+            canonical_payload: get_bytes(outbox_col::CANONICAL_PAYLOAD, "canonical_payload")?,
+            model_version: get_str(outbox_col::MODEL_VERSION, "model_version")?,
+            policy_generation,
             evidence_revisions,
-            outcome_json: get_str(outbox_col::OUTCOME_JSON)?,
-            recorded_at_ns: get_i64(outbox_col::RECORDED_AT_NS)?,
+            outcome_json: get_str(outbox_col::OUTCOME_JSON, "outcome_json")?,
+            recorded_at_ns: get_i64(outbox_col::RECORDED_AT_NS, "recorded_at_ns")?,
         };
-        Some((row.row_id, receipt))
+        Ok((rid, receipt))
     }
 
     /// Return all uncommitted-to-ledger outbox receipts (`flushed == 0`), ordered ascending by `outbox_id`.
+    /// Fails closed on any malformed pending row (Codex R8 P1-02).
     pub fn pending_outbox_receipts(&self) -> Result<Vec<OutboxReceipt>> {
         self.ensure_outbox_table()?;
         let query = Query {
@@ -1408,11 +1446,10 @@ impl MindfallStore {
         let rows = self
             .db
             .query_for_current_principal(TURN_OUTBOX_TABLE, &query, None)?;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
-            if let Some((_rid, r)) = Self::parse_outbox_row(row) {
-                out.push(r);
-            }
+            let (_rid, r) = Self::parse_outbox_row(row)?;
+            out.push(r);
         }
         out.sort_by_key(|r| r.outbox_id);
         Ok(out)
@@ -1448,7 +1485,7 @@ impl MindfallStore {
 
     /// Replay every pending (`flushed == 0`) outbox receipt in ascending `outbox_id` order
     /// into `ledger` and mark each flushed only after durable JSONL+head sync succeeds.
-    /// Idempotent across crashes and restarts (Codex R7 P1-01).
+    /// Verifies each receipt's persisted `payload_sha256` fail-closed before replay (Codex R8 P1-02).
     pub fn reconcile_turn_ledger_outbox(
         &self,
         ledger: &mut crate::ledger::TurnLedger,
@@ -1456,6 +1493,13 @@ impl MindfallStore {
         let pending = self.pending_outbox_receipts()?;
         let mut flushed = 0usize;
         for receipt in pending {
+            let computed = crate::memory_page::sha256_bytes_hex(&receipt.canonical_payload);
+            if computed != receipt.payload_sha256 {
+                return Err(MindfallError::Validation(format!(
+                    "outbox receipt id={} payload_sha256 mismatch: computed {computed}, stored {}",
+                    receipt.outbox_id, receipt.payload_sha256
+                )));
+            }
             let oid = receipt.outbox_id;
             ledger.record_or_replay(receipt.into_ledger_input())?;
             self.mark_outbox_flushed(oid)?;

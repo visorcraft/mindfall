@@ -178,6 +178,110 @@ impl TurnLedger {
         Ok(ledger)
     }
 
+    /// Open a writer ledger and heal an append-before-head crash window ONLY when
+    /// `head.last_seq < log.len()`, the prefix matches `head` (and HMAC anchor), and
+    /// every trailing entry strictly matches a pending `turn_ledger_outbox` receipt.
+    /// Any unexplained extension, truncation, or bad anchor fails closed (Codex R8 P1-01).
+    pub fn open_and_recover(
+        dir: impl AsRef<Path>,
+        anchor_key: Option<CapabilityKey>,
+        pending_outbox: &[LedgerRecordInput],
+    ) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)
+            .map_err(|e| MindfallError::Runtime(format!("create {}: {e}", dir.display())))?;
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(TURN_LEDGER_LOCK_FILENAME))
+            .map_err(|e| MindfallError::Runtime(format!("open ledger lock: {e}")))?;
+        lock_file
+            .lock()
+            .map_err(|e| MindfallError::Runtime(format!("lock ledger: {e}")))?;
+
+        let mut ledger = Self {
+            dir: dir.clone(),
+            anchor_key: anchor_key.clone(),
+            last_seq: 0,
+            head_hash: GENESIS_HASH.to_string(),
+            index: HashMap::new(),
+        };
+        let (entries, head_hash, last_seq) = match ledger.read_and_verify_disk() {
+            Ok(ok) => ok,
+            Err(orig_err) => {
+                // Attempt bounded writer-only recovery only if a valid log extension
+                // beyond a valid authenticated head matches pending outbox receipts.
+                let lp = ledger.ledger_path();
+                let hp = ledger.head_path();
+                let (Some(lf), Some(mut hf)) = (File::open(&lp).ok(), File::open(&hp).ok()) else {
+                    return Err(orig_err);
+                };
+                let mut raw_head = String::new();
+                if hf.read_to_string(&mut raw_head).is_err() {
+                    return Err(orig_err);
+                }
+                let head: LedgerHead = match serde_json::from_str(&raw_head) {
+                    Ok(h) => h,
+                    Err(_) => return Err(orig_err),
+                };
+                let Ok((all_entries, new_head_hash, new_last_seq)) =
+                    Self::verify_from_handles(Some(lf), None, &lp, &hp, false, None)
+                else {
+                    return Err(orig_err);
+                };
+                if head.last_seq >= new_last_seq {
+                    return Err(orig_err);
+                }
+                let prefix_hash = if head.last_seq == 0 {
+                    GENESIS_HASH
+                } else {
+                    all_entries[(head.last_seq - 1) as usize]
+                        .entry_hash
+                        .as_str()
+                };
+                if prefix_hash != head.head_hash {
+                    return Err(orig_err);
+                }
+                if let Some(key) = anchor_key.as_ref() {
+                    let expected_tag = hmac_sha256_hex(
+                        key.as_bytes(),
+                        format!("{}:{}", head.last_seq, head.head_hash).as_bytes(),
+                    );
+                    match head.anchor_tag_hex {
+                        Some(ref got)
+                            if constant_time_eq(expected_tag.as_bytes(), got.as_bytes()) => {}
+                        _ => return Err(orig_err),
+                    }
+                } else if head.anchor_tag_hex.is_some() {
+                    return Err(orig_err);
+                }
+                let tail = &all_entries[head.last_seq as usize..];
+                for te in tail {
+                    let matched = pending_outbox.iter().any(|p| {
+                        p.identity == te.identity
+                            && sha256_hex(&p.canonical_payload) == te.payload_sha256
+                            && p.op_kind == te.op_kind
+                            && p.outcome_json == te.outcome_json
+                            && p.recorded_at_ns == te.recorded_at_ns
+                    });
+                    if !matched {
+                        return Err(orig_err);
+                    }
+                }
+                ledger.persist_head(new_last_seq, &new_head_hash)?;
+                (all_entries, new_head_hash, new_last_seq)
+            }
+        };
+        ledger.head_hash = head_hash;
+        ledger.last_seq = last_seq;
+        for entry in entries {
+            ledger.index.insert(entry.identity.clone(), entry);
+        }
+        Ok(ledger)
+    }
+
     pub fn last_seq(&self) -> u64 {
         self.last_seq
     }

@@ -248,7 +248,7 @@ class MongrelKvDonorAdapter(nn.Module):
         n_consumer_layers: int = 18,
         first_consumer_layer: int = FIRST_SHARED_LAYER,
         rank: int = 32,
-        init_gate: float = 0.05,
+        init_gate: float = 0.0,
         init_bias: float = 0.0,
     ) -> None:
         super().__init__()
@@ -1355,7 +1355,14 @@ def run_p58(args: argparse.Namespace) -> Dict[str, Any]:
     leq_cos = float(F.cosine_similarity(lfull_ref_logits, lcat_logits, dim=-1).item())
     leq_top1_match = bool(int(lfull_ref_logits.argmax(-1).item()) == int(lcat_logits.argmax(-1).item()))
     print(f"[p58] concat_kv(full_0_23, d_len={leq_d_len}) long equiv: max_abs_diff={leq_max_diff:.5f}, cos={leq_cos:.6f}, top1_match={leq_top1_match}", flush=True)
-    if leq_cos < 0.995:
+    if leq_d_len <= 512:
+        raise RuntimeError(f"concat_kv long equivalence probe too short: d_len={leq_d_len} <= 512")
+    if (
+        not torch.isfinite(lfull_ref_logits).all()
+        or not torch.isfinite(lcat_logits).all()
+        or not math.isfinite(leq_cos)
+        or leq_cos < 0.995
+    ):
         raise RuntimeError(f"concat_kv(full_0_23, d_len={leq_d_len}) long equivalence FAILED: cos={leq_cos:.6f}, max_abs_diff={leq_max_diff:.5f}")
 
     donor_shapes = {
@@ -1508,23 +1515,35 @@ def run_p58(args: argparse.Namespace) -> Dict[str, Any]:
     if args.force_top17 or best_donor_ov < 0.70:
         _run_and_record("arm5_c1_top_17_23_concat", "concat_kv", SCOPE_LAYERS["top_17_23"])
 
-    # Phase 2: Fake symmetric INT8 / Q4_0 on best causal scope ONLY if meaningfully above mem_off.
+    # Phase 2: Fake symmetric INT8 / Q4_0 on best causal scope (or explicit --quant-scopes) ONLY if above mem_off.
     arm_to_scope = {
         "arm3_p58_donor_23_only_concat": "donor_23_only",
         "arm4_p58_donor_22_23_concat": "donor_22_23",
         "arm5_c1_top_17_23_concat": "top_17_23",
+        "arm6_c1_fa_plus_22_concat": "fa_plus_22",
+        "arm7_c1_fa_5_11_17_23_concat": "fa_5_11_17_23",
+        "arm8_c1_fa_plus_top17_concat": "fa_plus_top17",
         "arm2_c1_full_0_23_concat": "full_0_23",
     }
-    tested_scopes = [k for k in arm_to_scope if k in report["phase1_zero_shot"]["same_dist"]]
-    best_arm = max(tested_scopes, key=lambda k: float(report["phase1_zero_shot"]["same_dist"][k]["conditions"].get("override_b", {}).get("rate", 0.0)))
-    best_ov = float(report["phase1_zero_shot"]["same_dist"][best_arm]["conditions"].get("override_b", {}).get("rate", 0.0))
-    best_scope_key = arm_to_scope[best_arm]
-    report["best_zero_shot_scope"] = best_scope_key
-    if best_ov >= max(0.70, mem_off_ov + 0.10):
-        for bits in (8, 4):
-            _run_and_record(f"quant_{best_scope_key}_fake_int{bits}", "concat_kv", SCOPE_LAYERS[best_scope_key], bucket="phase2_fake_quant", bits=bits)
+    if getattr(args, "quant_scopes", ""):
+        q_keys = [s.strip() for s in str(args.quant_scopes).split(",") if s.strip()]
+        for qk in q_keys:
+            if qk not in SCOPE_LAYERS:
+                raise ValueError(f"Unknown --quant-scopes entry {qk!r}")
+            for bits in (8, 4):
+                _run_and_record(f"quant_{qk}_fake_int{bits}", "concat_kv", SCOPE_LAYERS[qk], bucket="phase2_fake_quant", bits=bits)
+        report["best_zero_shot_scope"] = q_keys[0]
     else:
-        report["phase2_fake_quant"]["skipped_reason"] = f"best_ov={best_ov:.4f} <= mem_off+0.10 ({mem_off_ov + 0.10:.4f})"
+        tested_scopes = [k for k in arm_to_scope if k in report["phase1_zero_shot"]["same_dist"]]
+        best_arm = max(tested_scopes, key=lambda k: float(report["phase1_zero_shot"]["same_dist"][k]["conditions"].get("override_b", {}).get("rate", 0.0)))
+        best_ov = float(report["phase1_zero_shot"]["same_dist"][best_arm]["conditions"].get("override_b", {}).get("rate", 0.0))
+        best_scope_key = arm_to_scope[best_arm]
+        report["best_zero_shot_scope"] = best_scope_key
+        if best_ov >= max(0.70, mem_off_ov + 0.10):
+            for bits in (8, 4):
+                _run_and_record(f"quant_{best_scope_key}_fake_int{bits}", "concat_kv", SCOPE_LAYERS[best_scope_key], bucket="phase2_fake_quant", bits=bits)
+        else:
+            report["phase2_fake_quant"]["skipped_reason"] = f"best_ov={best_ov:.4f} <= mem_off+0.10 ({mem_off_ov + 0.10:.4f})"
 
     # Phase 3: Trainable partitioned-residual donor 22/23 adapter ONLY when --phase3-steps > 0.
     if args.phase3_steps > 0:
@@ -1597,6 +1616,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--phase3-lr", type=float, default=2e-3)
     p.add_argument("--max-train-docs", type=int, default=0, help="Optional cap on train docs cached for Phase 3")
     p.add_argument("--force-top17", action="store_true")
+    p.add_argument("--quant-scopes", default="", help="Optional comma-separated scopes for Phase 2 fake-INT8/INT4 sweep")
     p.add_argument("--bf16", action="store_true")
     p.add_argument("--seed", type=int, default=42)
     return p

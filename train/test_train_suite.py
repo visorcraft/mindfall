@@ -5281,8 +5281,11 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         fp1 = p53.compute_reader_doc_proj_sha256(r1)
         ok_c = p53.verify_pocket_reader_compatibility({"reader_doc_proj_sha256": fp1}, r1)
         self.assertTrue(ok_c["matched"])
-        leg_c = p53.verify_pocket_reader_compatibility({"state_dict": {}}, r1)
+        with self.assertRaises(RuntimeError):
+            p53.verify_pocket_reader_compatibility({"state_dict": {}}, r1)
+        leg_c = p53.verify_pocket_reader_compatibility({"state_dict": {}}, r1, allow_unmatched=True)
         self.assertTrue(leg_c["legacy_untagged"])
+        self.assertIsNone(leg_c["matched"])
         with self.assertRaises(RuntimeError):
             p53.verify_pocket_reader_compatibility({"reader_doc_proj_sha256": fp1}, r2)
         ov_c = p53.verify_pocket_reader_compatibility({"reader_doc_proj_sha256": fp1}, r2, allow_unmatched=True)
@@ -5304,14 +5307,26 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
 
             ad = Path(tmp) / "ad"
             ad.mkdir()
-            (ad / "adapter_config.json").write_text("{}", encoding="utf-8")
+            (ad / "adapter_config.json").write_text(
+                json.dumps({"peft_type": "LORA", "target_modules": ["q_proj", "v_proj"]}),
+                encoding="utf-8",
+            )
             with self.assertRaises(FileNotFoundError):
                 p57.validate_and_hash_adapter_dir(str(ad))
 
             (ad / "adapter_model.safetensors").write_bytes(b"fake-weights")
-            ap, sha = p57.validate_and_hash_adapter_dir(str(ad))
+            ap, sha, cfg_sha = p57.validate_and_hash_adapter_dir(str(ad))
             self.assertEqual(ap, ad)
             self.assertEqual(len(sha), 64)
+            self.assertEqual(len(cfg_sha), 64)
+
+            # Reject multimodal target_modules fail closed
+            (ad / "adapter_config.json").write_text(
+                json.dumps({"peft_type": "LORA", "target_modules": ["vision_tower.attn"]}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                p57.validate_and_hash_adapter_dir(str(ad))
 
 
 if __name__ == "__main__":

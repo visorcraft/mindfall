@@ -10,6 +10,8 @@ pub const BOLT_SLIDING_WINDOW_TOKENS: usize = 512;
 pub enum MongrelKvScope {
     #[serde(rename = "full_0_23")]
     Full0To23,
+    #[serde(rename = "top_11_23")]
+    Top11To23,
     #[serde(rename = "fa_plus_22")]
     FaPlus22,
     #[serde(rename = "fa_5_11_17_23")]
@@ -20,6 +22,8 @@ pub enum MongrelKvScope {
     FaPlusTop17,
     #[serde(rename = "donor_22_23")]
     Donor22To23,
+    #[serde(rename = "donor_23_only")]
+    Donor23Only,
 }
 
 impl MongrelKvScope {
@@ -30,11 +34,13 @@ impl MongrelKvScope {
                 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
                 23,
             ],
+            Self::Top11To23 => &[11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23],
             Self::FaPlus22 => &[5, 11, 17, 22, 23],
             Self::Fa5To23GlobalOnly => &[5, 11, 17, 23],
             Self::Top17To23 => &[17, 18, 19, 20, 21, 22, 23],
             Self::FaPlusTop17 => &[5, 11, 17, 18, 19, 20, 21, 22, 23],
             Self::Donor22To23 => &[22, 23],
+            Self::Donor23Only => &[23],
         }
     }
 
@@ -47,11 +53,13 @@ impl MongrelKvScope {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Full0To23 => "full_0_23",
+            Self::Top11To23 => "top_11_23",
             Self::FaPlus22 => "fa_plus_22",
             Self::Fa5To23GlobalOnly => "fa_5_11_17_23",
             Self::Top17To23 => "top_17_23",
             Self::FaPlusTop17 => "fa_plus_top17",
             Self::Donor22To23 => "donor_22_23",
+            Self::Donor23Only => "donor_23_only",
         }
     }
 }

@@ -69,7 +69,7 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
 - `tests/`: 10-test P0 correctness suite (`p0_correctness.rs`), plus protocol,
   retrieval, runtime, embedder/ingest, Codex regression, `reranker_tests.rs`,
   and Phase 0–6 contract/sprint suites (`phase0_contract_tests.rs` through
-  `phase5_6_sprint2_tests.rs` — **`131/131` Rust tests** across `22` test targets).
+  `phase5_6_sprint2_tests.rs` — **`132/132` Rust tests** across `22` test targets).
 - `train/`: strictly offline GPU training, dataset preparation, evaluation,
   failure attribution, and GGUF export scripts (`train_retriever_150m.py`,
   `train_approach1_lora.py`, `run_online_rpo.py`, `eval_approach1.py`,
@@ -81,8 +81,8 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   `build_v3_approach1_datasets.py`, `build_v3_counterfactual_dataset.py`,
   `build_v4_approach1_datasets.py`, `build_v5_counterfactual_dataset.py`,
   `squeeze_gguf_2d.py`, `memory_protocol.py`, `test_train_suite.py` —
-  **`102/102` Python tests**; bare `python3` without Torch: `0` errors / `45`
-  skipped).
+  **`102/102` passed with Torch on A100 (`10.825s`, `0` skipped); bare
+  `python3` without Torch: `57` passed / `45` skipped / `0` errors**).
 - `data_scripts/`: commercial-clean, anti-leakage dataset builders and auditor.
 - `docs/`: architecture, protocol specification, verified benchmarks, and TriPi
   ARM64/NPU deployment guide.
@@ -148,31 +148,39 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   zero-shot). For long-context (`> 512`-tok) multi-doc inputs, **`fa_plus_22`**
   (`(5, 11, 17, 22, 23)`, `18,432` BF16 / `9,792` Q8 / `5,184` Q4 B/tok,
   mirrored in Rust `MongrelKvScope::FaPlus22`) **supersedes `top_17_23`**
-  (`ansF1=0.1916` vs `0.1483` at identical bytes/tok on `p57_suite2_chat_v2_100q`,
-  matching full text-RAG `0.1904` with `0.0%` invalid citations and `0` doc
-  prompt tokens). Always enforce: (a) absolute `q_start_pos`/`self_k_start_pos`
-  `sliding_window=512` masking (bias strictly before mask; never prepend a
-  duplicate `<bos>` to `q_ids`), (b) multi-EOS stopping `{1, 50, 106}` with
-  stop-before-append, (c) safe XML evidence packing preserving `[/mem:id]` and
-  `</mem_result>`, (d) startup `d_len > 512` `full_0_23` equivalence gate
+  (`ansF1=0.1916` vs `0.1483` at identical theoretical bytes/tok on
+  `p57_suite2_chat_v2_100q`, descriptively matching full text-RAG `0.1904`
+  with `0.0%` invalid numeric citations and `0` doc tokens in the generation
+  prompt; doc prefix is still prefilled per query for KV extraction). Always
+  enforce: (a) absolute `q_start_pos`/`self_k_start_pos` `sliding_window=512`
+  masking (bias strictly before mask; never prepend a duplicate `<bos>` to
+  `q_ids`), (b) multi-EOS stopping `{1, 50, 106}` with stop-before-append,
+  (c) safe XML evidence packing preserving `[/mem:id]` and `</mem_result>`
+  (failing closed to empty evidence on impossible budgets), (d) startup
+  `d_len > 512` `full_0_23` equivalence gate with finite-logit/cosine checks
   (`cos >= 0.995`), and (e) fail-closed `PocketEmulator384`
-  `reader_doc_proj_sha256` compatibility checking (every emulator is coupled to
-  one `reader.doc_proj` subspace — never pair `P5.3c` with `v65_2000`). Raw
-  MongrelKV leaks `31–44/50` DiD probes when forbidden docs are injected
+  `reader_doc_proj_sha256` compatibility checking (rejects BOTH missing and
+  mismatched fingerprints unless `--allow-unmatched-pocket` is explicitly set).
+  Raw MongrelKV leaks `31–44/50` DiD probes when forbidden docs are injected
   directly — DB pre-filter auth and the `CrossDocSpanReader` (`0/600`
-  `forbidden_slot_copy`) remain mandatory front gates. Atomic DB-outbox
-  receipt persistence lives in `turn_ledger_outbox` (committed inside the same
-  MongrelDB transaction as memory mutations and reconciled idempotently on
-  writer open; read-only principals tolerate `PermissionDenied` on open, and
-  `--verify-ledger` remains strictly read-only). For Approach 1 `v4.2`/`v4.3`, use `--profile v4.2` (fail-closed
+  `forbidden_slot_copy`) remain mandatory front gates; long-context Suite 2
+  reader-bypassing evaluation is explicitly labeled experimental. Phase 4
+  Rust helpers (`MongrelKvScope`, `can_attend_with_window`,
+  `validate_mongrel_kv_scope`) are available primitives awaiting execution-path
+  integration. Atomic DB-outbox receipt persistence lives in
+  `turn_ledger_outbox` (committed inside the same MongrelDB transaction as
+  memory mutations, verifies stored `payload_sha256`, rejects malformed pending
+  rows, and heals append-before-head crash windows via writer-only
+  `TurnLedger::open_and_recover` when trailing entries match pending outbox
+  receipts; `--verify-ledger` remains strictly read-only). For Approach 1 `v4.2`/`v4.3`, use `--profile v4.2` (fail-closed
   `read_only_supersedes == 0`) or `--profile v4.3` (also rewrites recognized
   `mode="as_of"` queries on supersede turns to active-head `mode="hybrid"` and
   rejects non-active target headers in `audit_v4_artifacts`). Full-epoch
   warm-start at `lr > 2e-5` triggers an overfit-risk warning in
   `train_approach1_lora.py` (prefer fresh 1-epoch SFT or a short `--max-steps`
   run at `lr <= 1e-5`). On `agent-orange`, the current `tripi-server` binary is
-  `/home/thomas/tripi/build/tripi-server` (`v1.12.0` live-verified via
-  `GET /health`, not `/home/thomas/projects/tripi/build/tripi-server` `1.9.0`).
+  `/home/thomas/tripi/build/tripi-server` (`v1.12.1` live-verified via
+  `GET /health` in Gate 10, `v1.12.0` in Gate 9; not `/home/thomas/projects/tripi/build/tripi-server` `1.9.0`).
 - **Commercial-clean & anti-leakage hygiene:** Never mix NC/ShareAlike sources
   into commercial training artifacts; never leak `has_answer` labels, locked
   test IDs, or future git/IDF state into training or chronological replay.
