@@ -3151,3 +3151,549 @@ fn runtime_pipeline_scheduler_records_overlap_and_cancels_on_mutation() {
     assert_eq!(interval_overlap_us(60, 80, 50, 100), 20); // worker contained in decode
     assert_eq!(interval_overlap_us(60, 130, 50, 100), 40); // partial tail overlap
 }
+
+#[test]
+fn tier1_scip_compact_evidence_and_mkkv_v2_backend_hook() {
+    use mindfall::adaptive_router::ExecutionRoute;
+    use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
+    use mindfall::memory_page::{
+        encode_mongrel_kv_blob, encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv,
+        sha256_bytes_hex, ExpectedPageQuant, KvQuantKind, MemoryPageManifest, MemoryPageStore,
+        MongrelKvLayerBlob, MongrelKvPageBlob, MongrelKvPageSession, PagePayload, PreparedKvPage,
+    };
+    use mindfall::runtime::LlamaToken;
+    use mindfall::schema::VALID_OPEN_END;
+    use mindfall::store::MemoryInput;
+    use mindfall::tokenizer::encode_boosted_sparse_terms;
+    use mindfall::working_set::WorkingSetBudget;
+    use sha2::{Digest, Sha256};
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::thread;
+    use tempfile::TempDir;
+
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 64).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(64));
+
+    let body = "pub fn compute_token_budget(max_ctx: usize) -> usize {\n    let pad = 64;\n    let reserve = 256;\n    max_ctx.saturating_sub(pad + reserve)\n}\n".repeat(4);
+    let mid = store.next_memory_id();
+    store
+        .insert_memory(&MemoryInput {
+            id: mid,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "code".into(),
+            origin_lineage_id: mid,
+            symbol_path: "src/budget.rs::compute_token_budget".into(),
+            content: body,
+            dense_vec: Some(embedder.embed_one("compute_token_budget max_ctx")),
+            sparse_terms: encode_boosted_sparse_terms("compute_token_budget max_ctx", 2.5),
+            valid_from_ts: 100,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 100,
+            superseded_by: None,
+        })
+        .unwrap();
+
+    // (a) scip_compile_evidence emits compact [mem:<id>] blocks and preserves canonical IDs with ordinal aliases (P2-03).
+    let script = format!(
+        "<mem_query mode=\"hybrid\">compute_token_budget</mem_query>compute_token_budget is defined in [mem:{mid}]."
+    );
+    let mut rt_scip = MindfallRuntime::new(
+        store.clone(),
+        ScriptedLlamaBackend::from_script(&script),
+        Some(embedder.clone()),
+        RuntimeConfig {
+            scip_compile_evidence: true,
+            compact_evidence_budget: 256,
+            enable_ordinal_aliases: true,
+            verify_post_generation: true,
+            ..Default::default()
+        },
+    );
+    let out_scip = rt_scip.run_turn("show compute_token_budget").unwrap();
+    assert_eq!(out_scip.events.len(), 1);
+    let xml = &out_scip.events[0].injected_xml;
+    assert!(
+        xml.contains("compact=\"scip\""),
+        "expected compact scip xml, got: {xml}"
+    );
+    assert!(
+        xml.contains(&format!("[1] [mem:{mid} ")),
+        "expected separate alias [1] + canonical [mem:{mid}], got: {xml}"
+    );
+    assert!(xml.contains("decl: "), "expected decl line, got: {xml}");
+    assert!(
+        !xml.contains("[ev:"),
+        "must never leak [ev:] citation prefix"
+    );
+    let trie = out_scip.citation_trie_audit.expect("citation_trie_audit");
+    assert_eq!(trie.valid_citations, vec![mid]);
+    assert!(trie.unauthorized_citations.is_empty());
+    assert_eq!(trie.malformed_count, 0);
+    assert!(out_scip.verification.is_some());
+
+    // (a2) Codex R15 P2-04: compact_evidence_budget=1 must NOT fall back to full unbudgeted evidence.
+    let mut rt_tiny = MindfallRuntime::new(
+        store.clone(),
+        ScriptedLlamaBackend::from_script(
+            "<mem_query mode=\"hybrid\">compute_token_budget</mem_query>No evidence.",
+        ),
+        Some(embedder.clone()),
+        RuntimeConfig {
+            scip_compile_evidence: true,
+            compact_evidence_budget: 1,
+            ..Default::default()
+        },
+    );
+    let out_tiny = rt_tiny.run_turn("show compute_token_budget").unwrap();
+    let tiny_xml = &out_tiny.events[0].injected_xml;
+    assert!(
+        tiny_xml.contains("count=\"0\""),
+        "expected empty fallback envelope under budget=1, got: {tiny_xml}"
+    );
+    assert!(!tiny_xml.contains("saturating_sub"));
+
+    // (b) Prepare real sealed MKKV v2 + v1 pages via MongrelKvPageSession (Codex R15 P1-01).
+    struct MockMkkvBackend {
+        inner: ScriptedLlamaBackend,
+        supports_v2: bool,
+        inject_returns: bool,
+        inject_calls: usize,
+    }
+    impl LlamaBackend for MockMkkvBackend {
+        fn tokenize(&self, text: &str, add_special: bool) -> mindfall::Result<Vec<LlamaToken>> {
+            self.inner.tokenize(text, add_special)
+        }
+        fn detokenize(&self, token: LlamaToken) -> mindfall::Result<String> {
+            self.inner.detokenize(token)
+        }
+        fn ingest_tokens(&mut self, tokens: &[LlamaToken]) -> mindfall::Result<()> {
+            self.inner.ingest_tokens(tokens)
+        }
+        fn sample_next_token(&mut self) -> mindfall::Result<Option<LlamaToken>> {
+            self.inner.sample_next_token()
+        }
+        fn kv_position(&self) -> usize {
+            self.inner.kv_position()
+        }
+        fn reset_kv(&mut self) -> mindfall::Result<()> {
+            self.inner.reset_kv()
+        }
+        fn supports_mongrel_kv_v2(&self) -> bool {
+            self.supports_v2
+        }
+        fn inject_mongrel_kv_page(&mut self, _page: &PreparedKvPage) -> mindfall::Result<bool> {
+            self.inject_calls += 1;
+            Ok(self.inject_returns)
+        }
+    }
+    let page_dir = TempDir::new().unwrap();
+    let page_store = MemoryPageStore::open(page_dir.path()).unwrap();
+    let scope = MongrelKvScope::Fa5To23GlobalOnly;
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    let n_tokens = 16u32;
+    let publish_page = |pref: &str, tenant_id: i64, mixed_v2: bool| -> Vec<u8> {
+        let mut layers = Vec::new();
+        for &lid in scope.layer_ids() {
+            let lq = if mixed_v2 {
+                if lid == 23 {
+                    KvQuantKind::Int8Group32
+                } else {
+                    KvQuantKind::Int4Group32
+                }
+            } else {
+                KvQuantKind::Bf16
+            };
+            let n_el = (n_tokens as usize) * geom.global_nkv * geom.global_head_dim;
+            let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&vec![0.1f32; n_el], lq).unwrap();
+            let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&vec![0.2f32; n_el], lq).unwrap();
+            layers.push(MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim: geom.global_head_dim as u16,
+                is_global: true,
+                quant: if mixed_v2 { Some(lq) } else { None },
+                k_data,
+                v_data,
+                k_scales_f16,
+                v_scales_f16,
+            });
+        }
+        let wire = if mixed_v2 {
+            encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+                scope,
+                quant: KvQuantKind::Bf16,
+                group_size: 0,
+                n_tokens,
+                n_kv_heads: geom.global_nkv as u16,
+                is_mixed_v2: true,
+                layers,
+            })
+            .unwrap()
+        } else {
+            encode_mongrel_kv_blob(&MongrelKvPageBlob {
+                scope,
+                quant: KvQuantKind::Bf16,
+                group_size: 0,
+                n_tokens,
+                n_kv_heads: geom.global_nkv as u16,
+                is_mixed_v2: false,
+                layers,
+            })
+            .unwrap()
+        };
+        let raw = b"sealed runtime test page".to_vec();
+        let mut h = Sha256::new();
+        h.update(&raw);
+        h.update([0x01]);
+        h.update(&wire);
+        let checksum: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let man = MemoryPageManifest {
+            memory_id: 1,
+            revision_id: 1,
+            parent_id: None,
+            lineage_id: 1,
+            principal_scope: (tenant_id, 1),
+            policy_generation: 2,
+            transaction_generation: 1,
+            valid_from_ts: 1,
+            valid_to_ts: i64::MAX,
+            content_hash: sha256_bytes_hex(&raw),
+            source_byte_ranges: vec![(0, raw.len())],
+            tokenizer_fingerprint: "tok-rt".into(),
+            token_ids: vec![1, 2],
+            byte_token_map: vec![],
+            embedder_fingerprint: "emb-rt".into(),
+            representation_kind: "mongrel_kv".into(),
+            model_fingerprint: "bolt-rt".into(),
+            adapter_fingerprint: None,
+            layer_set: scope.layer_ids().to_vec(),
+            shape: vec![4, n_tokens as usize, geom.global_nkv],
+            dtype: if mixed_v2 { "mixed_v2" } else { "bf16" }.into(),
+            quantization: if mixed_v2 { "mixed_v2" } else { "none" }.into(),
+            position_contract: "abs_rope_sw512".into(),
+            payload_reference: pref.into(),
+            checksum,
+            manifest_hmac_hex: None,
+        };
+        page_store
+            .stage_and_publish(
+                &man,
+                &PagePayload {
+                    raw_bytes: raw,
+                    latent_blob: Some(wire.clone()),
+                },
+            )
+            .unwrap();
+        wire
+    };
+    let _ = publish_page("p_v2_t1", 1, true);
+    let _ = publish_page("p_v2_t2", 2, true);
+    let _ = publish_page("p_v1_t1", 1, false);
+
+    let kv_session = Arc::new(std::sync::Mutex::new(MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 4 * 1024 * 1024,
+            max_entries: 8,
+        },
+        128,
+        1_000_000.0,
+    )));
+    let valid_page = kv_session
+        .lock()
+        .unwrap()
+        .prepare_page(
+            &page_store,
+            "p_v2_t1",
+            1,
+            1,
+            1,
+            1,
+            500,
+            "tok-rt",
+            "bolt-rt",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            16,
+        )
+        .unwrap();
+    let other_tenant_page = kv_session
+        .lock()
+        .unwrap()
+        .prepare_page(
+            &page_store,
+            "p_v2_t2",
+            2,
+            1,
+            1,
+            1,
+            500,
+            "tok-rt",
+            "bolt-rt",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            16,
+        )
+        .unwrap();
+    let v1_page = kv_session
+        .lock()
+        .unwrap()
+        .prepare_page(
+            &page_store,
+            "p_v1_t1",
+            1,
+            1,
+            1,
+            1,
+            500,
+            "tok-rt",
+            "bolt-rt",
+            None,
+            scope,
+            ExpectedPageQuant::UniformV1(KvQuantKind::Bf16),
+            0,
+            16,
+        )
+        .unwrap();
+    let foreign_session = Arc::new(std::sync::Mutex::new(MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 4 * 1024 * 1024,
+            max_entries: 8,
+        },
+        128,
+        1_000_000.0,
+    )));
+
+    // Capable backend + authorized sealed v2 page -> LatentKvInjection
+    let mut rt_ok = MindfallRuntime::new(
+        store.clone(),
+        MockMkkvBackend {
+            inner: ScriptedLlamaBackend::from_script("ok"),
+            supports_v2: true,
+            inject_returns: true,
+            inject_calls: 0,
+        },
+        Some(embedder.clone()),
+        RuntimeConfig::default(),
+    )
+    .with_kv_page_session(Some(kv_session.clone()));
+    let out_ok = rt_ok
+        .run_turn_with_kv_page("hi", None, Some(&valid_page))
+        .unwrap();
+    assert_eq!(
+        out_ok.execution_route,
+        Some(ExecutionRoute::LatentKvInjection)
+    );
+    assert_eq!(rt_ok.backend().inject_calls, 1);
+
+    // Cross-tenant page MUST fail closed (Err) before inject is called.
+    let mut rt_xt = MindfallRuntime::new(
+        store.clone(),
+        MockMkkvBackend {
+            inner: ScriptedLlamaBackend::from_script("ok"),
+            supports_v2: true,
+            inject_returns: true,
+            inject_calls: 0,
+        },
+        Some(embedder.clone()),
+        RuntimeConfig::default(),
+    )
+    .with_kv_page_session(Some(kv_session.clone()));
+    assert!(rt_xt
+        .run_turn_with_kv_page("hi", None, Some(&other_tenant_page))
+        .is_err());
+    assert_eq!(rt_xt.backend().inject_calls, 0);
+
+    // Cross-session page MUST fail closed (Err).
+    let mut rt_xs = MindfallRuntime::new(
+        store.clone(),
+        MockMkkvBackend {
+            inner: ScriptedLlamaBackend::from_script("ok"),
+            supports_v2: true,
+            inject_returns: true,
+            inject_calls: 0,
+        },
+        Some(embedder.clone()),
+        RuntimeConfig::default(),
+    )
+    .with_kv_page_session(Some(foreign_session));
+    assert!(rt_xs
+        .run_turn_with_kv_page("hi", None, Some(&valid_page))
+        .is_err());
+    assert_eq!(rt_xs.backend().inject_calls, 0);
+
+    // v1 page MUST fail closed on v2 latent injection path.
+    let mut rt_v1 = MindfallRuntime::new(
+        store.clone(),
+        MockMkkvBackend {
+            inner: ScriptedLlamaBackend::from_script("ok"),
+            supports_v2: true,
+            inject_returns: true,
+            inject_calls: 0,
+        },
+        Some(embedder.clone()),
+        RuntimeConfig::default(),
+    )
+    .with_kv_page_session(Some(kv_session.clone()));
+    assert!(rt_v1
+        .run_turn_with_kv_page("hi", None, Some(&v1_page))
+        .is_err());
+    assert_eq!(rt_v1.backend().inject_calls, 0);
+
+    // Without session -> ExplicitAuditPath (inject never called)
+    let mut rt_no_sess = MindfallRuntime::new(
+        store.clone(),
+        MockMkkvBackend {
+            inner: ScriptedLlamaBackend::from_script("ok"),
+            supports_v2: true,
+            inject_returns: true,
+            inject_calls: 0,
+        },
+        Some(embedder.clone()),
+        RuntimeConfig::default(),
+    );
+    let out_no_sess = rt_no_sess
+        .run_turn_with_kv_page("hi", None, Some(&valid_page))
+        .unwrap();
+    assert_eq!(
+        out_no_sess.execution_route,
+        Some(ExecutionRoute::ExplicitAuditPath)
+    );
+    assert_eq!(rt_no_sess.backend().inject_calls, 0);
+
+    // Inject returning Ok(false) -> ExplicitAuditPath
+    let mut rt_declined = MindfallRuntime::new(
+        store.clone(),
+        MockMkkvBackend {
+            inner: ScriptedLlamaBackend::from_script("ok"),
+            supports_v2: true,
+            inject_returns: false,
+            inject_calls: 0,
+        },
+        Some(embedder.clone()),
+        RuntimeConfig::default(),
+    )
+    .with_kv_page_session(Some(kv_session.clone()));
+    let out_declined = rt_declined
+        .run_turn_with_kv_page("hi", None, Some(&valid_page))
+        .unwrap();
+    assert_eq!(
+        out_declined.execution_route,
+        Some(ExecutionRoute::ExplicitAuditPath)
+    );
+    assert_eq!(rt_declined.backend().inject_calls, 1);
+
+    // Codex R15B P1-01: Policy generation floor > page policy_generation MUST fail closed,
+    // and index-only invalidation MUST reject the already-prepared page.
+    let mut rt_pol = MindfallRuntime::new(
+        store.clone(),
+        MockMkkvBackend {
+            inner: ScriptedLlamaBackend::from_script("ok"),
+            supports_v2: true,
+            inject_returns: true,
+            inject_calls: 0,
+        },
+        Some(embedder.clone()),
+        RuntimeConfig {
+            min_policy_generation: 99,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(kv_session.clone()));
+    assert!(rt_pol
+        .run_turn_with_kv_page("hi", None, Some(&valid_page))
+        .is_err());
+    assert_eq!(rt_pol.backend().inject_calls, 0);
+
+    kv_session
+        .lock()
+        .unwrap()
+        .prefix_index
+        .invalidate_repo(1, 1);
+    let mut rt_inv = MindfallRuntime::new(
+        store.clone(),
+        MockMkkvBackend {
+            inner: ScriptedLlamaBackend::from_script("ok"),
+            supports_v2: true,
+            inject_returns: true,
+            inject_calls: 0,
+        },
+        Some(embedder.clone()),
+        RuntimeConfig::default(),
+    )
+    .with_kv_page_session(Some(kv_session));
+    assert!(rt_inv
+        .run_turn_with_kv_page("hi", None, Some(&valid_page))
+        .is_err());
+    assert_eq!(rt_inv.backend().inject_calls, 0);
+
+    // Codex R15B P2-01: Overflow fallback on a 2nd query MUST NOT wipe prior query's evidence/aliases.
+    let mut rt_multi = MindfallRuntime::new(
+        store,
+        ScriptedLlamaBackend::from_script(&format!(
+            "<mem_query mode=\"exact\">compute_token_budget</mem_query><mem_query mode=\"hybrid\">compute_token_budget</mem_query>See [mem:{mid}]."
+        )),
+        Some(embedder),
+        RuntimeConfig {
+            scip_compile_evidence: true,
+            compact_evidence_budget: 1,
+            enable_ordinal_aliases: true,
+            verify_post_generation: true,
+            ..Default::default()
+        },
+    );
+    let out_multi = rt_multi.run_turn("check budget").unwrap();
+    assert_eq!(out_multi.events.len(), 2);
+    assert!(out_multi.events[1].injected_xml.contains("count=\"0\""));
+    let mtrie = out_multi.citation_trie_audit.expect("citation_trie_audit");
+    assert_eq!(mtrie.valid_citations, vec![mid]);
+    assert!(mtrie.unauthorized_citations.is_empty());
+
+    // (c) TriPiBackend /health discovery parses supports_mongrel_kv_v2: true.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let body = r#"{"status":"ok","model":"bolt-e4b","arch":"gemma4","supports_mongrel_kv_v2":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+    let mut tripi = TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: "127.0.0.1".into(),
+            port,
+            model_name: String::new(),
+        },
+        server_endpoint: TriPiServerEndpoint::ChatCompletions,
+        system_prompt: None,
+        pin_prefix: true,
+        conversation_id: None,
+        drafter_path: None,
+        drafter_k: None,
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: None,
+        max_tokens_per_step: 64,
+        repeat_penalty: None,
+        effective_context_window: None,
+        extra_cli_args: Vec::new(),
+    });
+    assert!(!tripi.supports_mongrel_kv_v2());
+    tripi.ensure_capabilities_discovered();
+    let _ = srv.join();
+    assert_eq!(tripi.discovered_supports_mongrel_kv_v2(), Some(true));
+    assert!(tripi.supports_mongrel_kv_v2());
+}

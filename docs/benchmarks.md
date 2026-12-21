@@ -54,6 +54,15 @@ Measured 100% in Rust (`src/bin/mindfall_bench_retrieval.rs`, `mongreldb-core 0.
 - **Data-Driven Gate Decision (`c398d3e`):** Unconditional lexical or MS-MARCO reranking degraded non-code domains relative to our domain-tuned `Mindfall-P2c-768d` hybrid retriever while adding `1–7 s` latency. Stage-2 reranking is therefore **opt-in by default** (active when `--reranker-dir` is explicitly configured or when `<mem_query symbols="...">` requests exact-symbol refinement), keeping ordinary queries on the fast `v0.1.1` hybrid path (`p50 = 109.8 ms`).
 - **ARM64 Verification:** Pure-Rust Candle `ms-marco-MiniLM-L-6-v2` (`87 MB`, Apache-2.0) passed **`8/8` release `reranker_tests` in `0.18 s`** on `agent-orange` (`aarch64` `+fp16`).
 
+### 2.2 `v0.3.2` + Tier 1 `#1–#7` Local x86_64 Release Benchmarks & Verification
+- **Local x86_64 Gates:** **`171/171` Rust tests** (`23` test targets + 0-test doctests; `runtime_tests=34`, `phase4_sprint1_tests=10`, `phase5_6_sprint2_tests=7`, `embedder_ingest_tests=5`, `memory_page=6`), `cargo fmt --check` PASS, both `clippy` passes (`0` warnings), **`124` local Python tests OK (`skipped=55`, `0` failures)**, A100 Wave 3 v2 Torch+PEFT **`121/121` OK (`0` skipped)**.
+- **Codex Audits:** Wave 3A SFT fix (`0 P0, 4 P1, 5 P2` resolved) and Round-15 → 15B → 15C → 15D (`7 P1 + 9 P2` + all follow-ups resolved; final R15D `valid_to` header-index parse + self-exclusion verified `REPRO_ALL_3_BLOCKED_OK`).
+- **Local x86_64 Release `--bench-a2-e2e` (`2,048` tok, `fa_5_11_17_23`):**
+  - `l23q8_restq4` (`11,534,452 B`, `5,632.06 B/tok`): cold **`11.545 ms`** (`decode_dequant=2.596 ms`, `rope_rebase=1.068 ms`), strict warm **`5.463 ms`** (`0.0` decode/rebase), **`SessionPinnedTrusted` warm `0.022 ms` (`22 µs`)**, cite audit **`8 µs`**.
+  - `l23bf16` (`21,758,068 B`, `10,624.06 B/tok`): cold **`14.251 ms`** (`decode_dequant=2.579 ms`, `rope_rebase=0.959 ms`), strict warm **`8.782 ms`**, **`SessionPinnedTrusted` warm `0.025 ms` (`25 µs`)**, cite audit **`7 µs`**.
+- **Signed Cartridge Smoke (x86_64 release):** `--pack-cartridge` + `--verify-cartridge --cartridge-hmac-key-env` returned `{"ok": true, "scope_authenticated": true, "signature_present": true, "verification_mode": "authenticated_and_expectations_matched"}`.
+- **Prior R14 ARM64 `agent-orange` Baseline (R15 ARM64 re-verification deferred while user benchmarks run on `agent-orange`):** `l23q8_restq4` `2,048` tok `total_load_ms = 11.097 ms` (`dequant = 8.241 ms`, `8.14 GB/s`, `rebase = 2.856 ms`, cold `22.398 ms` / warm `Arc` `10.536 ms` / cite audit `23 µs`); live Zhouyi V3 NPU (`tripi-server 1.12.2`, `v4.1 Q4_K_M`, `npu-q4t-w8192`, `DFlash`, `max_tokens=48`): `4,773` tok `36,951 ms` TTFT (`129.2 pp_tps`, `12.06 dec_tps`), `2,313` tok `15,683 ms` (`147.5 pp_tps`, `13.25 dec_tps`, warm `15,602 ms`, `cached_tokens: 0, prefix_hit: false`), `591` tok `3,905 ms`, `80` tok (A2 query-only) **`689 ms` TTFT (`22.8×`, `15.86 dec_tps`)**.
+
 ---
 
 ## 3. Approach 1 (`nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16`)

@@ -11,7 +11,9 @@ use mindfall::adaptation_gate::{evaluate_a2_qualification, A2QualificationInput}
 use mindfall::canary::{
     default_canary_20_questions, run_canary_suite_with_embedder, CanaryQuestion,
 };
-use mindfall::cartridge::{pack_hot_cartridge, unpack_and_verify_cartridge, CartridgeEntry};
+use mindfall::cartridge::{
+    pack_hot_cartridge_signed, unpack_and_verify_cartridge_with_key, CartridgeEntry,
+};
 use mindfall::contracts::EmbedderFingerprint;
 use mindfall::embedder::CandleBertEmbeddingProvider;
 use mindfall::explore::{
@@ -27,8 +29,9 @@ use mindfall::memory_os::{
     plan_sleep_maintenance, ArtifactTier, ResidencyEntry, ResidencyWeights, SleepBudget,
 };
 use mindfall::memory_page::{
-    decode_mongrel_kv_blob, dequantize_mkkv_layer_to_f32, dequantize_mkkv_page_to_f32,
-    encode_mongrel_kv_blob, encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv, sha256_bytes_hex,
+    decode_mongrel_kv_blob, dequantize_mkkv_bytes_to_f32, dequantize_mkkv_layer_to_f32,
+    encode_mongrel_kv_blob, encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv,
+    reconcile_store_kv_cache_invalidations, sha256_bytes_hex, CacheVerificationMode,
     ExpectedPageQuant, KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob,
     MongrelKvPageBlob, MongrelKvPageSession, PagePayload, PrefixKvCacheIndex,
 };
@@ -128,6 +131,12 @@ fn print_usage() {
     println!(
         "  --verify-cartridge <PATH>   Verify P6.4 hot-memory cartridge integrity, version, and fingerprints"
     );
+    println!(
+        "  --cartridge-hmac-key-env <VAR>  Read HMAC-SHA256 key (64-char hex or raw secret) from env var for pack/verify-cartridge"
+    );
+    println!(
+        "  --page-hmac-key-env <VAR>   Read HMAC-SHA256 key from env var to verify MemoryPageManifest signatures during pack-cartridge"
+    );
     println!("  --expected-tenant <ID>      Expected tenant_id for --verify-cartridge");
     println!("  --expected-repo <ID>        Expected repo_id for --verify-cartridge");
     println!("  --expected-min-policy-gen <N>  Minimum policy_generation for --verify-cartridge");
@@ -193,6 +202,15 @@ fn print_usage() {
     println!("  --ingest-repo <PATH>  Bulk ingest a git repo or directory into MindfallStore");
     println!(
         "  --sync-repo <PATH>    Incrementally sync a repo with bi-temporal supersession on edits"
+    );
+    println!(
+        "  --pages-dir <DIR>     With --sync-repo, invalidate persisted PrefixKvCacheIndex entries for mutated memory IDs"
+    );
+    println!(
+        "  --scip-compile-evidence  Compile non-exact <mem_query> hits via SCIP-guided compact evidence bundles"
+    );
+    println!(
+        "  --compact-evidence-budget <N>  Token budget for --scip-compile-evidence (default: {DEFAULT_EVIDENCE_TOKEN_BUDGET})"
     );
     println!(
         "  --structural          Use declaration-aware chunking + memory_edges (with --sync-repo/--ingest-repo)"
@@ -291,6 +309,8 @@ struct CliArgs {
     budget_tokens: usize,
     pack_cartridge: Option<(PathBuf, PathBuf)>,
     verify_cartridge: Option<PathBuf>,
+    cartridge_hmac_key_env: Option<String>,
+    page_hmac_key_env: Option<String>,
     expected_tenant: Option<i64>,
     expected_repo: Option<i64>,
     expected_min_policy_gen: Option<u64>,
@@ -325,6 +345,9 @@ struct CliArgs {
     use_wall_clock: bool,
     ingest_repo: Option<PathBuf>,
     sync_repo: Option<PathBuf>,
+    pages_dir: Option<PathBuf>,
+    scip_compile_evidence: bool,
+    compact_evidence_budget: usize,
     structural: bool,
     canary: bool,
     canary_file: Option<PathBuf>,
@@ -388,6 +411,8 @@ fn parse_args() -> Result<CliArgs, String> {
         budget_tokens: DEFAULT_EVIDENCE_TOKEN_BUDGET,
         pack_cartridge: None,
         verify_cartridge: None,
+        cartridge_hmac_key_env: None,
+        page_hmac_key_env: None,
         expected_tenant: None,
         expected_repo: None,
         expected_min_policy_gen: None,
@@ -422,6 +447,9 @@ fn parse_args() -> Result<CliArgs, String> {
         use_wall_clock: true,
         ingest_repo: None,
         sync_repo: None,
+        pages_dir: None,
+        scip_compile_evidence: false,
+        compact_evidence_budget: DEFAULT_EVIDENCE_TOKEN_BUDGET,
         structural: false,
         canary: false,
         canary_file: None,
@@ -618,6 +646,24 @@ fn parse_args() -> Result<CliArgs, String> {
                     .ok_or("--verify-cartridge requires a cartridge file path")?;
                 cli.verify_cartridge = Some(PathBuf::from(v));
             }
+            "--cartridge-hmac-key-env" => {
+                let v = args
+                    .next()
+                    .ok_or("--cartridge-hmac-key-env requires an environment variable name")?;
+                if v.is_empty() {
+                    return Err("--cartridge-hmac-key-env cannot be empty".into());
+                }
+                cli.cartridge_hmac_key_env = Some(v);
+            }
+            "--page-hmac-key-env" => {
+                let v = args
+                    .next()
+                    .ok_or("--page-hmac-key-env requires an environment variable name")?;
+                if v.is_empty() {
+                    return Err("--page-hmac-key-env cannot be empty".into());
+                }
+                cli.page_hmac_key_env = Some(v);
+            }
             "--expected-tenant" => {
                 let v = args.next().ok_or("--expected-tenant requires an integer")?;
                 cli.expected_tenant = Some(
@@ -796,6 +842,25 @@ fn parse_args() -> Result<CliArgs, String> {
             "--sync-repo" => {
                 let v = args.next().ok_or("--sync-repo requires a path")?;
                 cli.sync_repo = Some(PathBuf::from(v));
+            }
+            "--pages-dir" => {
+                let v = args.next().ok_or("--pages-dir requires a directory path")?;
+                cli.pages_dir = Some(PathBuf::from(v));
+            }
+            "--scip-compile-evidence" => {
+                cli.scip_compile_evidence = true;
+            }
+            "--compact-evidence-budget" => {
+                let v = args
+                    .next()
+                    .ok_or("--compact-evidence-budget requires a positive integer")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --compact-evidence-budget '{v}'"))?;
+                if n == 0 {
+                    return Err("--compact-evidence-budget must be > 0".into());
+                }
+                cli.compact_evidence_budget = n;
             }
             "--structural" => {
                 cli.structural = true;
@@ -1123,16 +1188,16 @@ fn run_bench_mkkv_arm(
     let encode_ms = t_enc0.elapsed().as_secs_f64() * 1000.0;
 
     let t_dec0 = std::time::Instant::now();
-    let decoded = decode_mongrel_kv_blob(&wire)?;
-    let (mut layers_k_f32, _layers_v_f32) = dequantize_mkkv_page_to_f32(&decoded)?;
+    let (decoded_meta, (mut layers_k_f32, _layers_v_f32)) = dequantize_mkkv_bytes_to_f32(&wire)?;
     let decode_dequant_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
 
-    let global_specs: Vec<(usize, usize)> = decoded
-        .layers
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    let global_specs: Vec<(usize, usize)> = decoded_meta
+        .layer_quants
         .iter()
         .enumerate()
-        .filter(|(_, l)| l.is_global)
-        .map(|(idx, l)| (idx, l.head_dim as usize))
+        .filter(|(_, &(lid, _))| MongrelKvScope::is_global_layer(lid))
+        .map(|(idx, _)| (idx, geom.global_head_dim))
         .collect();
     let t_rb0 = std::time::Instant::now();
     let rope_table = PartialRopeDeltaTable::new(64, 128, 1_000_000.0)?;
@@ -1152,7 +1217,7 @@ fn run_bench_mkkv_arm(
     };
 
     Ok(serde_json::json!({
-        "mkkv_version": if decoded.is_mixed_v2 { 2 } else { 1 },
+        "mkkv_version": if decoded_meta.is_mixed_v2 { 2 } else { 1 },
         "scope": scope.as_str(),
         "quant": quant_label,
         "n_tokens": n_tokens,
@@ -1342,6 +1407,7 @@ fn run_bench_a2_e2e(
         position_contract: "abs_rope_sw512".into(),
         payload_reference: "bench_p1".into(),
         checksum,
+        manifest_hmac_hex: None,
     };
     store.stage_and_publish(
         &manifest,
@@ -1397,6 +1463,26 @@ fn run_bench_a2_e2e(
     )?;
     let warm_total_ms = t_warm0.elapsed().as_secs_f64() * 1000.0;
 
+    session.set_verification_mode(CacheVerificationMode::SessionPinnedTrusted);
+    let t_warm_trusted0 = std::time::Instant::now();
+    let warm_trusted = session.prepare_page(
+        &store,
+        "bench_p1",
+        1,
+        1,
+        1,
+        1,
+        100,
+        "tok-bench",
+        "bolt-bench",
+        None,
+        scope,
+        exp_quant,
+        0,
+        64,
+    )?;
+    let warm_trusted_total_ms = t_warm_trusted0.elapsed().as_secs_f64() * 1000.0;
+
     let trie = CitationAllowlistTrie::from_retained_ids(&[1, 2]);
     let t_cite0 = std::time::Instant::now();
     let (repaired_text, audit) = trie.audit_and_repair_citations(
@@ -1422,6 +1508,9 @@ fn run_bench_a2_e2e(
         "warm_decode_dequant_ms": (warm.decode_dequant_ms * 1000.0).round() / 1000.0,
         "warm_rope_rebase_ms": (warm.rope_rebase_ms * 1000.0).round() / 1000.0,
         "warm_total_ms": (warm_total_ms * 1000.0).round() / 1000.0,
+        "warm_trusted_cache_hit": warm_trusted.cache_hit,
+        "warm_trusted_rebased": warm_trusted.rebased,
+        "warm_trusted_total_ms": (warm_trusted_total_ms * 1000.0).round() / 1000.0,
         "prefix_hits": stats.hits,
         "prefix_misses": stats.misses,
         "working_set_bytes": session.working_set.used_bytes(),
@@ -1434,9 +1523,38 @@ fn run_bench_a2_e2e(
     }))
 }
 
+fn read_hmac_key_env(flag: &str, var_name: &str) -> mindfall::Result<Vec<u8>> {
+    let val = std::env::var(var_name).map_err(|_| {
+        mindfall::error::MindfallError::Validation(format!(
+            "env var '{var_name}' specified by {flag} is missing or empty"
+        ))
+    })?;
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Err(mindfall::error::MindfallError::Validation(format!(
+            "env var '{var_name}' specified by {flag} is missing or empty"
+        )));
+    }
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut out = Vec::with_capacity(32);
+        for i in 0..32 {
+            let b = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16).map_err(|_| {
+                mindfall::error::MindfallError::Validation(format!(
+                    "invalid hex byte in env var '{var_name}'"
+                ))
+            })?;
+            out.push(b);
+        }
+        return Ok(out);
+    }
+    Ok(trimmed.as_bytes().to_vec())
+}
+
 fn run_pack_cartridge(
     page_dir: &std::path::Path,
     out_path: &std::path::Path,
+    cartridge_hmac_key: Option<&[u8]>,
+    page_hmac_key: Option<&[u8]>,
 ) -> mindfall::Result<serde_json::Value> {
     let store = MemoryPageStore::open(page_dir)?;
     let insp = store.inspect_all_pages()?;
@@ -1457,14 +1575,8 @@ fn run_pack_cartridge(
     let mut scope_ref: Option<(i64, i64, String, String, String)> = None;
     let mut min_policy_gen = u64::MAX;
     for p in &insp.pages {
-        let man_bytes = std::fs::read(page_dir.join(format!("{}.manifest.json", p.page_ref)))
-            .map_err(|e| {
-                mindfall::error::MindfallError::Runtime(format!(
-                    "read manifest {}: {e}",
-                    p.page_ref
-                ))
-            })?;
-        let manifest: MemoryPageManifest = serde_json::from_slice(&man_bytes)?;
+        let (manifest, raw_bytes, latent_bytes) =
+            store.load_verified_for_cartridge(&p.page_ref, page_hmac_key)?;
         if let Some(ref adapter_fp) = manifest.adapter_fingerprint {
             return Err(mindfall::error::MindfallError::Validation(format!(
                 "refusing to pack adapter-bound page '{}' (adapter_fingerprint='{adapter_fp}'): cartridge format v1 does not carry adapter_fingerprint",
@@ -1489,18 +1601,6 @@ fn run_pack_cartridge(
             Some(_) => {}
         }
         min_policy_gen = min_policy_gen.min(manifest.policy_generation);
-        let raw_bytes =
-            std::fs::read(page_dir.join(format!("{}.raw", p.page_ref))).map_err(|e| {
-                mindfall::error::MindfallError::Runtime(format!("read raw {}: {e}", p.page_ref))
-            })?;
-        let lat_path = page_dir.join(format!("{}.lat", p.page_ref));
-        let latent_bytes = if lat_path.exists() {
-            Some(std::fs::read(&lat_path).map_err(|e| {
-                mindfall::error::MindfallError::Runtime(format!("read lat {}: {e}", p.page_ref))
-            })?)
-        } else {
-            None
-        };
         entries.push(CartridgeEntry {
             memory_id: manifest.memory_id,
             revision_ts: manifest.valid_from_ts,
@@ -1516,7 +1616,7 @@ fn run_pack_cartridge(
         .and_then(|s| s.to_str())
         .unwrap_or("mindfall_cartridge")
         .to_string();
-    let packed = pack_hot_cartridge(
+    let packed = pack_hot_cartridge_signed(
         &cartridge_id,
         tenant_id,
         repo_id,
@@ -1525,9 +1625,10 @@ fn run_pack_cartridge(
         &tok_fp,
         &emb_fp,
         entries,
+        cartridge_hmac_key,
     )?;
     // Verify packed cartridge bytes strictly BEFORE writing or publishing.
-    let verified = unpack_and_verify_cartridge(
+    let verified = unpack_and_verify_cartridge_with_key(
         &packed,
         tenant_id,
         repo_id,
@@ -1535,6 +1636,7 @@ fn run_pack_cartridge(
         &model_fp,
         &tok_fp,
         &emb_fp,
+        cartridge_hmac_key,
     )?;
     let parent = match out_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
@@ -1596,6 +1698,8 @@ fn run_pack_cartridge(
         "repo_id": verified.header.repo_id,
         "policy_generation": verified.header.policy_generation,
         "payload_sha256": verified.header.payload_sha256,
+        "scope_authenticated": cartridge_hmac_key.is_some(),
+        "pages_authenticated": page_hmac_key.is_some(),
     }))
 }
 
@@ -1606,6 +1710,7 @@ struct CartridgeExpectations<'a> {
     model_fp: Option<&'a str>,
     tokenizer_fp: Option<&'a str>,
     embedder_fp: Option<&'a str>,
+    hmac_key: Option<&'a [u8]>,
 }
 
 fn run_verify_cartridge(
@@ -1656,9 +1761,16 @@ fn run_verify_cartridge(
         h.embedder_fingerprint.as_str()
     };
 
-    // P1-02: Cartridge v1 SHA-256 covers entry bytes only (header provenance is unauthenticated
-    // until signed cartridge manifests land), so scope_authenticated is always false.
-    let verification_mode = if checked.len() == 6 {
+    let scope_authenticated = exp.hmac_key.is_some();
+    let verification_mode = if scope_authenticated {
+        if checked.len() == 6 {
+            "authenticated_and_expectations_matched"
+        } else if checked.is_empty() {
+            "authenticated_header_and_integrity"
+        } else {
+            "authenticated_partial_expectations"
+        }
+    } else if checked.len() == 6 {
         "integrity_and_expectations_matched"
     } else if checked.is_empty() {
         "integrity_only"
@@ -1666,14 +1778,22 @@ fn run_verify_cartridge(
         "partial_expectations"
     };
 
-    let verified = unpack_and_verify_cartridge(
-        &bytes, exp_tenant, exp_repo, exp_pol, exp_model, exp_tok, exp_emb,
+    let verified = unpack_and_verify_cartridge_with_key(
+        &bytes,
+        exp_tenant,
+        exp_repo,
+        exp_pol,
+        exp_model,
+        exp_tok,
+        exp_emb,
+        exp.hmac_key,
     )?;
     Ok(serde_json::json!({
         "ok": true,
         "verification_mode": verification_mode,
         "expectations_matched": checked.len() == 6,
-        "scope_authenticated": false,
+        "scope_authenticated": scope_authenticated,
+        "signature_present": verified.header.cartridge_hmac_hex.is_some(),
         "checked_expectations": checked,
         "path": path.display().to_string(),
         "cartridge_id": verified.header.cartridge_id,
@@ -2793,8 +2913,39 @@ fn main() {
         }
     }
 
+    if cli.mcp && (cli.cartridge_hmac_key_env.is_some() || cli.page_hmac_key_env.is_some()) {
+        eprintln!(
+            "error: --cartridge-hmac-key-env and --page-hmac-key-env are not permitted with --mcp"
+        );
+        process::exit(2);
+    }
+
     if let Some((ref page_dir, ref out_path)) = cli.pack_cartridge {
-        match run_pack_cartridge(page_dir, out_path) {
+        let cart_key = match cli
+            .cartridge_hmac_key_env
+            .as_deref()
+            .map(|v| read_hmac_key_env("--cartridge-hmac-key-env", v))
+            .transpose()
+        {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("pack-cartridge error: {e}");
+                process::exit(1);
+            }
+        };
+        let page_key = match cli
+            .page_hmac_key_env
+            .as_deref()
+            .map(|v| read_hmac_key_env("--page-hmac-key-env", v))
+            .transpose()
+        {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("pack-cartridge error: {e}");
+                process::exit(1);
+            }
+        };
+        match run_pack_cartridge(page_dir, out_path, cart_key.as_deref(), page_key.as_deref()) {
             Ok(summary) => {
                 println!(
                     "{}",
@@ -2819,6 +2970,18 @@ fn main() {
     }
 
     if let Some(ref c_path) = cli.verify_cartridge {
+        let cart_key = match cli
+            .cartridge_hmac_key_env
+            .as_deref()
+            .map(|v| read_hmac_key_env("--cartridge-hmac-key-env", v))
+            .transpose()
+        {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("verify-cartridge error: {e}");
+                process::exit(1);
+            }
+        };
         let exp = CartridgeExpectations {
             tenant_id: cli.expected_tenant,
             repo_id: cli.expected_repo,
@@ -2826,6 +2989,7 @@ fn main() {
             model_fp: cli.expected_model_fp.as_deref(),
             tokenizer_fp: cli.expected_tokenizer_fp.as_deref(),
             embedder_fp: cli.expected_embedder_fp.as_deref(),
+            hmac_key: cart_key.as_deref(),
         };
         match run_verify_cartridge(c_path, exp) {
             Ok(summary) => {
@@ -3469,7 +3633,7 @@ fn main() {
 
     if let Some(ref repo_path) = cli.sync_repo {
         let t_start = std::time::Instant::now();
-        let json_out = if cli.structural {
+        let sync_res: mindfall::Result<(serde_json::Value, Vec<i64>)> = if cli.structural {
             sync_repo_structural_with_edges(
                 &store,
                 embedder.as_ref(),
@@ -3478,7 +3642,10 @@ fn main() {
                 cli.repo_id,
                 cli.now_ns,
             )
-            .map(|r| serde_json::to_string_pretty(&r).unwrap_or_default())
+            .and_then(|r| {
+                let mutated = r.mutated_memory_ids.clone();
+                Ok((serde_json::to_value(&r)?, mutated))
+            })
         } else {
             sync_repo_with_progress(
                 &store,
@@ -3504,11 +3671,36 @@ fn main() {
                     }
                 },
             )
-            .map(|r| serde_json::to_string_pretty(&r).unwrap_or_default())
+            .and_then(|r| {
+                let mutated = r.mutated_memory_ids.clone();
+                Ok((serde_json::to_value(&r)?, mutated))
+            })
         };
-        match json_out {
-            Ok(json) => {
-                println!("{json}");
+        match sync_res {
+            Ok((mut val, _mutated_ids)) => {
+                if let Some(ref pages_dir) = cli.pages_dir {
+                    match MemoryPageStore::open(pages_dir).and_then(|ps| {
+                        reconcile_store_kv_cache_invalidations(&store, &ps, cli.tenant_id)
+                    }) {
+                        Ok((acked, evicted)) => {
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert(
+                                    "kv_cache_entries_invalidated".into(),
+                                    serde_json::json!(evicted),
+                                );
+                                obj.insert(
+                                    "kv_invalidation_receipts_acked".into(),
+                                    serde_json::json!(acked),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("sync-repo KV cache invalidation error: {e}");
+                            process::exit(1);
+                        }
+                    }
+                }
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
                 if let Some(ref scip_path) = cli.import_scip {
                     match import_scip_file(
                         &store,
@@ -4077,6 +4269,8 @@ fn main() {
         enable_ordinal_aliases: cli.ordinal_aliases,
         verify_post_generation: cli.verify_answer,
         record_utility_feedback: cli.record_utility,
+        scip_compile_evidence: cli.scip_compile_evidence,
+        compact_evidence_budget: cli.compact_evidence_budget,
         ..Default::default()
     };
 

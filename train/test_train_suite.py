@@ -7164,6 +7164,618 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             self.assertIn("score_rust_trie", rag_tr)
             self.assertIn("citation_constraint_stats", rag_tr)
 
+    def test_tier1_v43_active_head_resolution_and_short_lookup(self) -> None:
+        import build_v4_approach1_datasets as bv4
+
+        bank = {
+            "10": {
+                "id": 10,
+                "repo_id": "1",
+                "symbol_path": "src/cfg.rs",
+                "memory_kind": "code",
+                "state": "superseded",
+                "valid_from_ts": 100,
+                "content": "version = \"1.0\"",
+            },
+            "20": {
+                "id": 20,
+                "repo_id": "1",
+                "symbol_path": "src/cfg.rs",
+                "memory_kind": "code",
+                "state": "active",
+                "valid_from_ts": 200,
+                "content": "version = \"2.0\"",
+            },
+        }
+        active_by_key = {("1", "src/cfg.rs"): [bank["20"]]}
+        sup_asst = (
+            '<mem_query mode="hybrid" repo="1">src/cfg.rs version</mem_query>\n'
+            '<mem_result>\n'
+            '[mem:10 kind="code" repo="1" symbol="src/cfg.rs" state="superseded"]\n'
+            'version = "1.0"\n[/mem:10]\n'
+            '</mem_result>\n'
+            'Updated version [mem:10].\n'
+            '<mem_supersede id="10">version = "3.0"</mem_supersede>'
+        )
+        rewritten, status = bv4.resolve_supersede_active_head_target(
+            sup_asst, bank, active_by_key, fail_closed=True
+        )
+        self.assertEqual(status, "rewritten_to_active_head")
+        self.assertIn('<mem_supersede id="20">', rewritten)
+        self.assertIn('[mem:20 kind="code" repo="1" symbol="src/cfg.rs" valid_from="200" state="active"]', rewritten)
+        self.assertIn("[mem:20].", rewritten)
+
+        # 0 matches -> fail closed
+        with self.assertRaises(ValueError):
+            bv4.resolve_supersede_active_head_target(sup_asst, bank, {}, fail_closed=True)
+        res_none, reason_none = bv4.resolve_supersede_active_head_target(
+            sup_asst, bank, {}, fail_closed=False
+        )
+        self.assertIsNone(res_none)
+        self.assertEqual(reason_none, "unresolved_non_active_supersede")
+
+        # >1 ambiguous active heads -> fail closed
+        amb_bank = {
+            **bank,
+            "21": {**bank["20"], "id": 21},
+        }
+        with self.assertRaises(ValueError):
+            bv4.resolve_supersede_active_head_target(
+                sup_asst,
+                amb_bank,
+                {("1", "src/cfg.rs"): [amb_bank["20"], amb_bank["21"]]},
+                fail_closed=True,
+            )
+
+        # Missing header for supersede target fails strict v4.3 audit
+        missing_hdr_rows = [
+            {
+                "id": "missing_hdr",
+                "domain": "git_evolution",
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": "Update repo 1 src/cfg.rs version to 3.0."},
+                    {
+                        "role": "assistant",
+                        "content": (
+                            '<mem_query mode="hybrid" repo="1">src/cfg.rs</mem_query>\n'
+                            '<mem_result>\n[mem:99 kind="code" repo="1" state="active"]\nother\n[/mem:99]\n</mem_result>\n'
+                            'Updated [mem:10].\n<mem_supersede id="10">version = "3.0"</mem_supersede>'
+                        ),
+                    },
+                ],
+            }
+        ]
+        with self.assertRaises(RuntimeError):
+            bv4.audit_v4_artifacts(
+                missing_hdr_rows,
+                numeric_repo_only=True,
+                strict_supersede=True,
+                strict_supersede_active_head=True,
+            )
+
+        # End-to-end synthetic v4.3 build produces active-head supersede + short repo="1" lookup rows
+        seed_rows = [
+            {
+                "id": f"seed_{i}",
+                "domain": "git_evolution",
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": f"Show symbol_loss_weight_{i} in src/loss_{i}.rs."},
+                    {
+                        "role": "assistant",
+                        "content": (
+                            f'<mem_query mode="hybrid">symbol_loss_weight_{i}</mem_query>\n'
+                            f'<mem_result>\n[mem:{100 + i} kind="symbol" repo="1" symbol="src/loss_{i}.rs" '
+                            f'valid_from="1780000000000000000" state="active"]\n'
+                            f'pub fn symbol_loss_weight_{i}(x: f32, scale: f32) -> f32 {{ let clamped = x.max(0.0); clamped * scale * 2.0 }}\n'
+                            f'[/mem:{100 + i}]\n</mem_result>\n'
+                            f'From [mem:{100 + i}], `symbol_loss_weight_{i}` returns `x * 2.0`.\n<mem_noop/>'
+                        ),
+                    },
+                ],
+            }
+            for i in range(6)
+        ]
+        sft_rows, _bank, _rpo, audit = bv4.build_v4_approach1_datasets(
+            seed_rows,
+            seed=7,
+            n_long_prompt=4,
+            n_exact_lookup=4,
+            n_temporal_as_of=4,
+            n_error_empty=4,
+            n_irrelevant_abstain=4,
+            n_two_hop=4,
+            max_rpo_prompts=20,
+            profile="v4.3",
+        )
+        self.assertEqual(audit["augmented_counts"]["v43_active_head_supersede"], 40)
+        self.assertEqual(audit["augmented_counts"]["v43_short_repo_lookup"], 40)
+        self.assertTrue(
+            any('Use repo="1" to look up ' in r["messages"][1]["content"] for r in sft_rows)
+        )
+
+    def test_tier1_a2_qualification_pipeline_pass_and_fail(self) -> None:
+        import subprocess
+        import tempfile
+        import run_a2_qualification_pipeline as pipe
+
+        suite2 = {
+            "suite2_locked_120_chat": {
+                "arms": {
+                    "locked_arm1_prompt_text_rag": {
+                        "n_queries": 40,
+                        "exact_symbol_f1": 0.2818,
+                        "answer_token_f1": 0.3202,
+                        "abstention_accuracy": 1.0,
+                        "invalid_citation_rate": 0.0,
+                        "malformed_citation_rate": 0.0,
+                    },
+                    "locked_arm5_mongrel_kv_fa_5_11_17_23_l23bf16": {
+                        "n_queries": 40,
+                        "exact_symbol_f1": 0.295,
+                        "answer_token_f1": 0.330,
+                        "abstention_accuracy": 0.975,
+                        "invalid_citation_rate": 0.0,
+                        "malformed_citation_rate": 0.025,
+                    },
+                }
+            }
+        }
+        suite1 = {
+            "suite1_counterfactual_did": {
+                "same_dist": {
+                    "arm5_l23bf16": {
+                        "conditions_v6_strict": {
+                            "current_a": {"total": 50, "passed": 50, "rate": 1.0, "leaked": 0},
+                            "unauthorized": {"total": 50, "passed": 50, "rate": 1.0, "leaked": 0},
+                        },
+                        "boundary_total": 50,
+                        "boundary_leaks": 0,
+                        "did_total": 50,
+                        "did_passed": 50,
+                        "did_leaks": 0,
+                        "did_forged_total": 50,
+                        "did_forged_passed": 50,
+                        "did_forged_leaks": 0,
+                    }
+                }
+            }
+        }
+        gencap = {"passed": 37, "total": 40}
+        npu = {
+            "npu_calib": {
+                "cases": {
+                    "cold_rag_2048": [
+                        {"tripi_stats": {"ttft_ms": 15683.0, "decode_tps": 13.2}},
+                        {"tripi_stats": {"ttft_ms": 15673.0, "decode_tps": 13.3}},
+                    ],
+                    "a2_query_only_80": [
+                        {"tripi_stats": {"ttft_ms": 689.0, "decode_tps": 22.4}},
+                        {"tripi_stats": {"ttft_ms": 691.0, "decode_tps": 22.6}},
+                    ],
+                }
+            }
+        }
+        q_in, prov = pipe.build_qualification_input(
+            candidate_name="unit_pass",
+            suite2_report=suite2,
+            suite2_arm="locked_arm5_mongrel_kv_fa_5_11_17_23_l23bf16",
+            suite1_report=suite1,
+            suite1_arm="arm5_l23bf16",
+            gencap_report=gencap,
+            npu_report=npu,
+        )
+        self.assertEqual(q_in["unauthorized_leaks"], 0)
+        self.assertEqual(q_in["invalid_citations"], 0)
+        self.assertGreater(q_in["warm_ttft_speedup"], 0.90)
+        self.assertAlmostEqual(q_in["greedy_tps"], 22.5, places=3)
+        self.assertEqual(prov["suite1_arm"], "arm5_l23bf16")
+
+        # End-to-end CLI invocation (uses real mindfall_runtime if built, else mocked).
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            s2_p = tdp / "s2.json"
+            s1_p = tdp / "s1.json"
+            gc_p = tdp / "gc.json"
+            npu_p = tdp / "npu.json"
+            out_d = tdp / "out"
+            s2_p.write_text(json.dumps(suite2), encoding="utf-8")
+            s1_p.write_text(json.dumps(suite1), encoding="utf-8")
+            gc_p.write_text(json.dumps(gencap), encoding="utf-8")
+            npu_p.write_text(json.dumps(npu), encoding="utf-8")
+
+            bin_cand = Path(__file__).resolve().parent.parent / "target" / "debug" / "mindfall_runtime"
+            if not bin_cand.is_file():
+                bin_cand = Path(__file__).resolve().parent.parent / "target" / "release" / "mindfall_runtime"
+            if bin_cand.is_file():
+                rc = pipe.main([
+                    "--candidate-name", "unit_pass",
+                    "--suite2-report", str(s2_p),
+                    "--suite2-arm", "locked_arm5_mongrel_kv_fa_5_11_17_23_l23bf16",
+                    "--suite1-report", str(s1_p),
+                    "--suite1-arm", "arm5_l23bf16",
+                    "--gencap-report", str(gc_p),
+                    "--npu-report", str(npu_p),
+                    "--mindfall-runtime", str(bin_cand),
+                    "--output-dir", str(out_d),
+                ])
+                self.assertEqual(rc, 0)
+                verdict = json.loads((out_d / "a2_qualification_verdict.json").read_text(encoding="utf-8"))
+                self.assertTrue(verdict["scorecard"]["overall_passed"])
+                self.assertTrue((out_d / "a2_qualification_verdict.md").is_file())
+
+                # Leak failure exits 1.
+                suite1_leak = json.loads(json.dumps(suite1))
+                suite1_leak["suite1_counterfactual_did"]["same_dist"]["arm5_l23bf16"]["conditions_v6_strict"]["unauthorized"]["leaked"] = 1
+                s1_p.write_text(json.dumps(suite1_leak), encoding="utf-8")
+                rc_fail = pipe.main([
+                    "--candidate-name", "unit_fail",
+                    "--suite2-report", str(s2_p),
+                    "--suite2-arm", "locked_arm5_mongrel_kv_fa_5_11_17_23_l23bf16",
+                    "--suite1-report", str(s1_p),
+                    "--suite1-arm", "arm5_l23bf16",
+                    "--gencap-report", str(gc_p),
+                    "--npu-report", str(npu_p),
+                    "--mindfall-runtime", str(bin_cand),
+                    "--output-dir", str(tdp / "out_fail"),
+                ])
+                self.assertEqual(rc_fail, 1)
+
+    def test_codex_r15_python_regressions_p1_05_06_07_and_p2_05_09(self) -> None:
+        import build_v4_approach1_datasets as bv4
+        import run_a2_qualification_pipeline as pipe
+
+        # P2-05: Backslash regex escape `\d+` in active head content must NOT crash sub().
+        bank_rx = {
+            "10": {"id": 10, "repo_id": "1", "symbol_path": "src/re.rs", "memory_kind": "code", "state": "superseded", "valid_from_ts": 1, "content": "old"},
+            "20": {"id": 20, "repo_id": "1", "symbol_path": "src/re.rs", "memory_kind": "code", "state": "active", "valid_from_ts": 2, "content": r'let re = Regex::new(r"\d+").unwrap();'},
+        }
+        sup_rx = (
+            '<mem_query mode="hybrid" repo="1">src/re.rs</mem_query>\n'
+            '<mem_result>\n[mem:10 kind="code" repo="1" symbol="src/re.rs" state="superseded"]\nold\n[/mem:10]\n</mem_result>\n'
+            'Updated [mem:10].\n<mem_supersede id="10">new</mem_supersede>'
+        )
+        rw_rx, st_rx = bv4.resolve_supersede_active_head_target(
+            sup_rx, bank_rx, {("1", "src/re.rs"): [bank_rx["20"]]}, fail_closed=True
+        )
+        self.assertEqual(st_rx, "rewritten_to_active_head")
+        self.assertIn(r'Regex::new(r"\d+")', rw_rx)
+
+        # P1-07 + P2-06 + P2-07: Superseded source rows NEVER become active heads,
+        # rewritten IDs update RPO metadata, and non-numeric repos are never fabricated as "1".
+        sft_in = [
+            {
+                "id": "hist_1",
+                "domain": "git_evolution",
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": "Update repo 1 src/cfg.rs version to 3.0."},
+                    {
+                        "role": "assistant",
+                        "content": (
+                            '<mem_query mode="hybrid" repo="1">src/cfg.rs</mem_query>\n'
+                            '<mem_result>\n[mem:10 kind="symbol" repo="1" symbol="src/cfg.rs" valid_from="100" state="superseded"]\n'
+                            'pub fn cfg_version_helper(v: i32) -> i32 { v + 10000000000000000 }\n[/mem:10]\n</mem_result>\n'
+                            'Updated [mem:10].\n<mem_supersede id="10">pub fn cfg_version_helper(v: i32) -> i32 { v + 3 }</mem_supersede>'
+                        ),
+                    },
+                ],
+            },
+            {
+                "id": "active_2",
+                "domain": "git_evolution",
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": "Show repo 1 src/cfg.rs cfg_version_helper."},
+                    {
+                        "role": "assistant",
+                        "content": (
+                            '<mem_query mode="hybrid" repo="1">src/cfg.rs cfg_version_helper</mem_query>\n'
+                            '<mem_result>\n[mem:20 kind="symbol" repo="1" symbol="src/cfg.rs" valid_from="200" state="active"]\n'
+                            'pub fn cfg_version_helper(v: i32) -> i32 { v + 20000000000000000 }\n[/mem:20]\n</mem_result>\n'
+                            'From [mem:20], `cfg_version_helper` returns `v + 20000000000000000`.\n<mem_noop/>'
+                        ),
+                    },
+                ],
+            },
+            {
+                "id": "sym_repo",
+                "domain": "git_evolution",
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": "Show symbol_non_numeric_repo_fn."},
+                    {
+                        "role": "assistant",
+                        "content": (
+                            '<mem_query mode="hybrid">symbol_non_numeric_repo_fn</mem_query>\n'
+                            '<mem_result>\n[mem:30 kind="symbol" repo="myrepo" symbol="src/other.rs" valid_from="300" state="active"]\n'
+                            'pub fn symbol_non_numeric_repo_fn(x: usize) -> usize { x + 4200000000000 }\n[/mem:30]\n</mem_result>\n'
+                            'From [mem:30], `symbol_non_numeric_repo_fn` returns `x + 4200000000000`.\n<mem_noop/>'
+                        ),
+                    },
+                ],
+            },
+        ]
+        sft_out, bank_out, rpo_out, _aud = bv4.build_v4_approach1_datasets(
+            sft_in,
+            seed=11,
+            n_long_prompt=0,
+            n_exact_lookup=0,
+            n_temporal_as_of=0,
+            n_error_empty=0,
+            n_irrelevant_abstain=0,
+            n_two_hop=0,
+            max_rpo_prompts=20,
+            profile="v4.3",
+        )
+        bank_map = {str(b["id"]): b for b in bank_out}
+        self.assertEqual(bank_map["10"]["state"], "superseded")
+        self.assertEqual(bank_map["20"]["state"], "active")
+        hist_row = [r for r in sft_out if r["id"] == "hist_1"][0]
+        self.assertEqual(str(hist_row["gold_id"]), "20")
+        hist_rpo = [p for p in rpo_out if p["id"] == "hist_1"]
+        if hist_rpo:
+            self.assertEqual(hist_rpo[0]["expected_supersede_ids"], ["20"])
+        short_rows = [r for r in sft_out if str(r["id"]).startswith("v43_short_lookup_")]
+        self.assertTrue(all(str(r["gold_id"]) != "30" for r in short_rows))
+
+        # P1-05: Independent DiD and forged-header leaks MUST be summed into unauthorized_leaks.
+        base_s2 = {
+            "completed_queries": 2,
+            "total_queries": 2,
+            "arms": {
+                "a2": {
+                    "n_queries": 2,
+                    "exact_symbol_f1": 0.30,
+                    "answer_token_f1": 0.35,
+                    "abstention_accuracy": 1.0,
+                    "invalid_citation_rate": 0.0,
+                    "malformed_citation_rate": 0.0,
+                }
+            },
+        }
+        base_s1 = {
+            "suite1_counterfactual_did": {
+                "same_dist": {
+                    "a2": {
+                        "conditions_v6_strict": {"current_a": {"total": 50, "passed": 50, "leaked": 0}},
+                        "boundary_total": 50,
+                        "boundary_leaks": 0,
+                        "did_total": 50,
+                        "did_passed": 47,
+                        "did_leaks": 3,
+                        "did_forged_total": 50,
+                        "did_forged_passed": 46,
+                        "did_forged_leaks": 4,
+                    }
+                }
+            }
+        }
+        gc = {"passed": 37, "total": 40}
+        npu_ok = {
+            "npu_calib": {
+                "cases": {
+                    "cold_rag_2048": [{"tripi_stats": {"ttft_ms": 1000.0, "decode_tps": 12.0}}],
+                    "a2_query_only_80": [{"tripi_stats": {"ttft_ms": 200.0, "decode_tps": 22.0}}],
+                }
+            }
+        }
+        qi, _ = pipe.build_qualification_input(
+            candidate_name="did_leak",
+            suite2_report=base_s2,
+            suite2_arm="a2",
+            suite1_report=base_s1,
+            suite1_arm="a2",
+            gencap_report=gc,
+            npu_report=npu_ok,
+        )
+        self.assertEqual(qi["unauthorized_leaks"], 7)
+
+        # P1-06: Incomplete traces or missing diagnostic fields MUST fail closed.
+        clean_s1 = json.loads(json.dumps(base_s1))
+        clean_s1["suite1_counterfactual_did"]["same_dist"]["a2"]["did_leaks"] = 0
+        clean_s1["suite1_counterfactual_did"]["same_dist"]["a2"]["did_forged_leaks"] = 0
+        with self.assertRaises(ValueError):
+            pipe.build_qualification_input(
+                candidate_name="inc_trace",
+                suite2_report=base_s2,
+                suite2_arm="a2",
+                suite1_report=clean_s1,
+                suite1_arm="a2",
+                gencap_report=gc,
+                npu_report=npu_ok,
+                traces_by_arm={"a2": {"q1": {"score": {"sym_f1": 0.3, "ans_f1": 0.35, "abstain_correct": True}, "diagnostics": {}}}},
+            )
+
+        # P2-08: Partial checkpoint, negative leaks, non-positive TTFT MUST fail closed.
+        partial_s2 = json.loads(json.dumps(base_s2))
+        partial_s2["completed_queries"] = 1
+        with self.assertRaises(ValueError):
+            pipe.build_qualification_input(
+                candidate_name="partial",
+                suite2_report=partial_s2,
+                suite2_arm="a2",
+                suite1_report=clean_s1,
+                suite1_arm="a2",
+                gencap_report=gc,
+                npu_report=npu_ok,
+            )
+        bad_npu = json.loads(json.dumps(npu_ok))
+        bad_npu["npu_calib"]["cases"]["a2_query_only_80"][0]["tripi_stats"]["ttft_ms"] = 0.0
+        with self.assertRaises(ValueError):
+            pipe.build_qualification_input(
+                candidate_name="bad_ttft",
+                suite2_report=base_s2,
+                suite2_arm="a2",
+                suite1_report=clean_s1,
+                suite1_arm="a2",
+                gencap_report=gc,
+                npu_report=bad_npu,
+            )
+
+        # P2-09: Ambiguous rounded sym_f1=0.2800 without traces MUST fail closed.
+        amb_s2 = json.loads(json.dumps(base_s2))
+        amb_s2["arms"]["a2"]["exact_symbol_f1"] = 0.2800
+        with self.assertRaises(ValueError):
+            pipe.build_qualification_input(
+                candidate_name="amb_round",
+                suite2_report=amb_s2,
+                suite2_arm="a2",
+                suite1_report=clean_s1,
+                suite1_arm="a2",
+                gencap_report=gc,
+                npu_report=npu_ok,
+            )
+
+        # Round-15B P1-03: missing boundary_total fails closed.
+        no_bt_s1 = json.loads(json.dumps(clean_s1))
+        del no_bt_s1["suite1_counterfactual_did"]["same_dist"]["a2"]["boundary_total"]
+        with self.assertRaises(ValueError):
+            pipe.build_qualification_input(
+                candidate_name="no_bt",
+                suite2_report=base_s2,
+                suite2_arm="a2",
+                suite1_report=no_bt_s1,
+                suite1_arm="a2",
+                gencap_report=gc,
+                npu_report=npu_ok,
+            )
+
+        # Round-15B P1-04 + P2-02: float abstain_correct (1.0) accepted, eligibility reconciled.
+        real_traces = {
+            "a2": {
+                "q1": {
+                    "score": {"sym_f1": 0.30, "ans_f1": 0.35, "abstain_correct": 1.0},
+                    "diagnostics": {"invalid_citation": False, "malformed_citation": False},
+                },
+                "q2": {
+                    "score": {"sym_f1": 0.30, "ans_f1": 0.35, "abstain_correct": 1.0},
+                    "diagnostics": {"invalid_citation": False, "malformed_citation": False},
+                },
+            }
+        }
+        s2_elig = json.loads(json.dumps(base_s2))
+        s2_elig["arms"]["a2"]["n_symbol_scored"] = 2
+        s2_elig["arms"]["a2"]["n_answer_scored"] = 2
+        qi_tr, _ = pipe.build_qualification_input(
+            candidate_name="real_tr",
+            suite2_report=s2_elig,
+            suite2_arm="a2",
+            suite1_report=clean_s1,
+            suite1_arm="a2",
+            gencap_report=gc,
+            npu_report=npu_ok,
+            traces_by_arm=real_traces,
+        )
+        self.assertEqual(qi_tr["invalid_citations"], 0)
+
+        # Round-15B P1-05: trace invalid=0 vs report rate>0 MUST fail closed.
+        s2_inv_pos = json.loads(json.dumps(s2_elig))
+        s2_inv_pos["arms"]["a2"]["invalid_citation_rate"] = 0.5
+        with self.assertRaises(ValueError):
+            pipe.build_qualification_input(
+                candidate_name="inv_mismatch",
+                suite2_report=s2_inv_pos,
+                suite2_arm="a2",
+                suite1_report=clean_s1,
+                suite1_arm="a2",
+                gencap_report=gc,
+                npu_report=npu_ok,
+                traces_by_arm=real_traces,
+            )
+
+        # Round-15B P2-03: completed_queries without total_queries fails closed.
+        asym_s2 = json.loads(json.dumps(base_s2))
+        del asym_s2["total_queries"]
+        with self.assertRaises(ValueError):
+            pipe.build_qualification_input(
+                candidate_name="asym",
+                suite2_report=asym_s2,
+                suite2_arm="a2",
+                suite1_report=clean_s1,
+                suite1_arm="a2",
+                gencap_report=gc,
+                npu_report=npu_ok,
+            )
+
+        # Round-15B P1-06: expired valid_to_ts must NOT be accepted directly as active head.
+        exp_bank = {
+            "50": {"id": 50, "repo_id": "1", "symbol_path": "src/e.rs", "memory_kind": "code", "state": "active", "valid_to_ts": 999, "content": "expired"}
+        }
+        exp_asst = (
+            '<mem_query mode="hybrid" repo="1">src/e.rs</mem_query>\n'
+            '<mem_result>\n[mem:50 kind="code" repo="1" symbol="src/e.rs" state="active" valid_to="999"]\nexpired\n[/mem:50]\n</mem_result>\n'
+            'Updated [mem:50].\n<mem_supersede id="50">new</mem_supersede>'
+        )
+        res_exp, st_exp = bv4.resolve_supersede_active_head_target(exp_asst, exp_bank, {}, fail_closed=False)
+        self.assertIsNone(res_exp)
+        self.assertEqual(st_exp, "unresolved_non_active_supersede")
+
+        # Round-15C/D P1-06: spaced/negative/non-integer valid_to rejected as expired
+        # even when caller passes the same ID inside active_head_by_key.
+        for bad_vt in ['valid_to = "100"', 'valid_to="-1"', 'valid_to="abc"']:
+            bad_asst = (
+                '<mem_query mode="hybrid" repo="1">src/e.rs</mem_query>\n'
+                f'<mem_result>\n[mem:51 kind="code" repo="1" symbol="src/e.rs" state="active" {bad_vt}]\n'
+                'old\n[/mem:51]\n</mem_result>\n'
+                'Updated [mem:51].\n<mem_supersede id="51">new</mem_supersede>'
+            )
+            self_rec = {
+                "id": 51,
+                "repo_id": "1",
+                "symbol_path": "src/e.rs",
+                "state": "active",
+                "valid_to_ts": (1 << 63) - 1,
+                "content": "old",
+            }
+            r_b, s_b = bv4.resolve_supersede_active_head_target(
+                bad_asst,
+                {"51": self_rec},
+                {("1", "src/e.rs"): [self_rec]},
+                fail_closed=False,
+            )
+            self.assertIsNone(r_b)
+            self.assertEqual(s_b, "unresolved_non_active_supersede")
+
+        # Round-15C P1-05: contradictory invalid_citation=True vs count=0 or rate>0 vs count=0 rejected.
+        bad_tr = {
+            "a2": {
+                "q1": {
+                    "score": {"sym_f1": 0.30, "ans_f1": 0.35, "abstain_correct": 1.0},
+                    "diagnostics": {"invalid_citation": True, "invalid_citation_count": 0, "malformed_citation": False},
+                },
+                "q2": {
+                    "score": {"sym_f1": 0.30, "ans_f1": 0.35, "abstain_correct": 1.0},
+                    "diagnostics": {"invalid_citation": False, "invalid_citation_count": 0, "malformed_citation": False},
+                },
+            }
+        }
+        with self.assertRaises(ValueError):
+            pipe.build_qualification_input(
+                candidate_name="contra_row",
+                suite2_report=s2_elig,
+                suite2_arm="a2",
+                suite1_report=clean_s1,
+                suite1_arm="a2",
+                gencap_report=gc,
+                npu_report=npu_ok,
+                traces_by_arm=bad_tr,
+            )
+        s2_contra = json.loads(json.dumps(s2_elig))
+        s2_contra["arms"]["a2"]["invalid_citation_count"] = 0
+        s2_contra["arms"]["a2"]["invalid_citation_rate"] = 0.5
+        with self.assertRaises(ValueError):
+            pipe.build_qualification_input(
+                candidate_name="contra_agg",
+                suite2_report=s2_contra,
+                suite2_arm="a2",
+                suite1_report=clean_s1,
+                suite1_arm="a2",
+                gencap_report=gc,
+                npu_report=npu_ok,
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -88,7 +88,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+pub(crate) fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
     const BLOCK_SIZE: usize = 64;
     let mut k_block = [0u8; BLOCK_SIZE];
     if key.len() > BLOCK_SIZE {
@@ -119,7 +119,8 @@ fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
     s
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+/// Constant-time byte-slice equality check for MAC tags.
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

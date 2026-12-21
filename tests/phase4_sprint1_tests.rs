@@ -139,6 +139,7 @@ fn p43_memory_page_manifest_transports_checksum_compat_and_orphan_recovery() {
         position_contract: "rope-1d".into(),
         payload_reference: "page_100_r1".into(),
         checksum: combined_checksum(&raw, Some(&latent)),
+        manifest_hmac_hex: None,
     };
     let payload = PagePayload {
         raw_bytes: raw.clone(),
@@ -393,6 +394,7 @@ fn p45_mongrel_kv_scope_parity_and_manifest_scope_validation() {
         position_contract: "abs".into(),
         payload_reference: "p_scope_1".into(),
         checksum: "0".repeat(64),
+        manifest_hmac_hex: None,
     };
     manifest
         .validate_mongrel_kv_scope(MongrelKvScope::FaPlus22)
@@ -535,6 +537,7 @@ fn p43_mkkv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
         position_contract: "abs_rope_sw512".into(),
         payload_reference: "p_mkkv_1".into(),
         checksum: combined_checksum(&raw, Some(&lat)),
+        manifest_hmac_hex: None,
     };
     store
         .stage_and_publish(
@@ -873,6 +876,7 @@ fn p43_mkkv_v2_mixed_precision_roundtrip_manifest_validation_and_bench_cli() {
         position_contract: "abs_rope_sw512".into(),
         payload_reference: "p_mkkv_v2".into(),
         checksum: combined_checksum(&raw, Some(&encoded)),
+        manifest_hmac_hex: None,
     };
     let checked = verify_manifest_and_mkkv_blob(&manifest, Some(&encoded))
         .unwrap()
@@ -1224,6 +1228,7 @@ fn p45_partial_rope_delta_table_mixed_v2_session_zero_rebase_and_cli() {
         position_contract: "abs_rope_sw512".into(),
         payload_reference: "p_sess_v2".into(),
         checksum: combined_checksum(&raw, Some(&lat)),
+        manifest_hmac_hex: None,
     };
     store
         .stage_and_publish(

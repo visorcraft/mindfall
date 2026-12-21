@@ -11,7 +11,8 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
 - `src/schema.rs`: 3-table bi-temporal schema (`memories`, `memory_stats`,
   `recall_telemetry`) + gated `memory_edges` + transactional
   `turn_ledger_outbox` (`schema_id = 5`) + multi-repo `repos` registry
-  (`schema_id = 6`).
+  (`schema_id = 6`) + transactional `kv_invalidation_outbox` (`schema_id = 7`,
+  Bitmap indexes on `tenant_id` and `flushed`).
 - `src/scip.rs`: bounds-checked pure-Rust SCIP protobuf decoder/encoder
   (`SingleLineRange`/`MultiLineRange` precedence + resource limits) and
   non-destructive atomic bi-temporal `memory_edges` importer (`--import-scip`).
@@ -99,15 +100,16 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
 - `tests/`: 10-test P0 correctness suite (`p0_correctness.rs`), plus protocol,
   retrieval, runtime, embedder/ingest, Codex regression, `reranker_tests.rs`,
   and Phase 0–7 contract/sprint suites (`phase0_contract_tests.rs` through
-  `phase5_6_sprint2_tests.rs`, `phase7_codegraph_mcp_tests.rs` — **`161/161`
+  `phase5_6_sprint2_tests.rs`, `phase7_codegraph_mcp_tests.rs` — **`171/171`
   Rust tests** across `23` test targets, `+` 0-test doctest target;
-  `runtime_tests=33`, `phase4_sprint1_tests=10`, `phase5_6_sprint2_tests=6`).
+  `runtime_tests=34`, `phase4_sprint1_tests=10`, `phase5_6_sprint2_tests=7`,
+  `embedder_ingest_tests=5`, `memory_page=6`).
 - `train/`: strictly offline GPU training, dataset preparation, evaluation,
   failure attribution, and GGUF export scripts (`train_retriever_150m.py`,
   `train_approach1_lora.py`, `run_online_rpo.py`, `eval_approach1.py`,
   `eval_general_capability.py`, `analyze_failure_breakdown.py`,
   `compute_p57_bootstrap_ci.py`, `replay_approach2_ideas.py`,
-  `eval_scip_evidence_compression.py`,
+  `eval_scip_evidence_compression.py`, `run_a2_qualification_pipeline.py`,
   `export_mongrel_kv_golden.py`, `approach2_cross_attn.py`, `approach2_v5_*.py`,
   `approach2_p58_mongrel_kv.py`, `approach2_p57_dual_channel.py`, `approach2_v6_literal_channel.py`, `approach2_v63_set_reader.py`,
   `approach2_p52_query_emitter.py`, `approach2_p53_pocket_emulator.py`,
@@ -116,8 +118,8 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   `build_v3_approach1_datasets.py`, `build_v3_counterfactual_dataset.py`,
   `build_v4_approach1_datasets.py`, `build_v5_counterfactual_dataset.py`,
   `squeeze_gguf_2d.py`, `memory_protocol.py`, `test_train_suite.py` —
-  **`120` local Python tests OK (`skipped=54`, no local torch)**; prior A100
-  Torch+PEFT `115/115` passed in `13.399s`, `0` skipped, `0` errors).
+  **`124` local Python tests OK (`skipped=55`, no local torch)**; A100 Wave 3 v2
+  Torch+PEFT `121/121` passed, `0` skipped, `0` errors).
 - `data_scripts/`: commercial-clean, anti-leakage dataset builders and auditor.
 - `docs/`: architecture, protocol specification, verified benchmarks, and TriPi
   ARM64/NPU deployment guide.

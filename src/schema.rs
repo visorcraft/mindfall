@@ -10,6 +10,7 @@ pub const RECALL_TELEMETRY_TABLE: &str = "recall_telemetry";
 pub const MEMORY_EDGES_TABLE: &str = "memory_edges";
 pub const TURN_OUTBOX_TABLE: &str = "turn_ledger_outbox";
 pub const REPOS_TABLE: &str = "repos";
+pub const KV_INVALIDATION_OUTBOX_TABLE: &str = "kv_invalidation_outbox";
 
 /// Open-interval upper bound for currently valid bi-temporal memories.
 pub const VALID_OPEN_END: i64 = i64::MAX;
@@ -77,6 +78,15 @@ pub mod outbox_col {
     pub const OUTCOME_JSON: u16 = 11;
     pub const RECORDED_AT_NS: u16 = 12;
     pub const FLUSHED: u16 = 13;
+}
+
+pub mod kv_inv_col {
+    pub const OUTBOX_ID: u16 = 1;
+    pub const TENANT_ID: u16 = 2;
+    pub const REPO_ID: u16 = 3;
+    pub const MEMORY_ID: u16 = 4;
+    pub const RECORDED_AT_NS: u16 = 5;
+    pub const FLUSHED: u16 = 6;
 }
 
 pub mod repo_col {
@@ -576,6 +586,47 @@ pub fn repos_schema() -> Schema {
             IndexDef {
                 name: "idx_repo_slug".into(),
                 column_id: repo_col::SLUG,
+                kind: IndexKind::Bitmap,
+                predicate: None,
+                options: IndexOptions::default(),
+            },
+        ],
+        colocation: vec![],
+        constraints: Default::default(),
+        clustered: false,
+    }
+}
+
+/// Transactional outbox recording committed memory invalidations for `PrefixKvCacheIndex`.
+pub fn kv_invalidation_outbox_schema() -> Schema {
+    let pk = ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY);
+    let req = ColumnFlags::empty();
+    Schema {
+        schema_id: 7,
+        columns: vec![
+            col_def(kv_inv_col::OUTBOX_ID, "outbox_id", TypeId::Int64, pk),
+            col_def(kv_inv_col::TENANT_ID, "tenant_id", TypeId::Int64, req),
+            col_def(kv_inv_col::REPO_ID, "repo_id", TypeId::Int64, req),
+            col_def(kv_inv_col::MEMORY_ID, "memory_id", TypeId::Int64, req),
+            col_def(
+                kv_inv_col::RECORDED_AT_NS,
+                "recorded_at_ns",
+                TypeId::TimestampNanos,
+                req,
+            ),
+            col_def(kv_inv_col::FLUSHED, "flushed", TypeId::Int64, req),
+        ],
+        indexes: vec![
+            IndexDef {
+                name: "idx_kv_inv_tenant".into(),
+                column_id: kv_inv_col::TENANT_ID,
+                kind: IndexKind::Bitmap,
+                predicate: None,
+                options: IndexOptions::default(),
+            },
+            IndexDef {
+                name: "idx_kv_inv_flushed".into(),
+                column_id: kv_inv_col::FLUSHED,
                 kind: IndexKind::Bitmap,
                 predicate: None,
                 options: IndexOptions::default(),

@@ -197,6 +197,18 @@ pub trait LlamaBackend: Send {
     }
     /// Trigger lazy backend capability discovery before context budgeting, if supported.
     fn ensure_capabilities_discovered(&mut self) {}
+    /// Whether this backend supports direct `MKKV` v2 latent KV-page injection.
+    fn supports_mongrel_kv_v2(&self) -> bool {
+        false
+    }
+    /// Attempt to inject a pre-verified `PreparedKvPage` directly into the backend's KV cache.
+    /// Returns `Ok(true)` only when the page was genuinely injected into live attention state.
+    fn inject_mongrel_kv_page(
+        &mut self,
+        _page: &crate::memory_page::PreparedKvPage,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 fn current_wall_clock_ns() -> i64 {
@@ -475,6 +487,7 @@ pub struct TriPiBackend {
     discovered_effective_context_window: Option<usize>,
     discovered_has_fused_topk: Option<bool>,
     discovered_supports_assistant_prefill: Option<bool>,
+    discovered_supports_mongrel_kv_v2: Option<bool>,
     capabilities_discovered: bool,
     health_discovered: bool,
     discovery_attempted_this_turn: bool,
@@ -515,6 +528,7 @@ impl TriPiBackend {
             discovered_effective_context_window: None,
             discovered_has_fused_topk: None,
             discovered_supports_assistant_prefill: None,
+            discovered_supports_mongrel_kv_v2: None,
             capabilities_discovered: false,
             health_discovered: false,
             discovery_attempted_this_turn: false,
@@ -560,6 +574,10 @@ impl TriPiBackend {
         self.discovered_supports_assistant_prefill
     }
 
+    pub fn discovered_supports_mongrel_kv_v2(&self) -> Option<bool> {
+        self.discovered_supports_mongrel_kv_v2
+    }
+
     fn discover_capabilities_once(&mut self) {
         let TriPiMode::Server { host, port, .. } = self.config.mode.clone() else {
             return;
@@ -591,6 +609,9 @@ impl TriPiBackend {
         }
         if self.discovered_supports_assistant_prefill.is_none() {
             self.discovered_supports_assistant_prefill = disc.supports_assistant_prefill;
+        }
+        if self.discovered_supports_mongrel_kv_v2.is_none() {
+            self.discovered_supports_mongrel_kv_v2 = disc.supports_mongrel_kv_v2;
         }
     }
 
@@ -1081,6 +1102,7 @@ struct ServerDiscovery {
     effective_context_window: Option<usize>,
     has_fused_topk: Option<bool>,
     supports_assistant_prefill: Option<bool>,
+    supports_mongrel_kv_v2: Option<bool>,
 }
 
 impl ServerDiscovery {
@@ -1090,6 +1112,7 @@ impl ServerDiscovery {
             || self.effective_context_window.is_some()
             || self.has_fused_topk.is_some()
             || self.supports_assistant_prefill.is_some()
+            || self.supports_mongrel_kv_v2.is_some()
     }
 }
 
@@ -1127,6 +1150,9 @@ fn discover_server_info(host: &str, port: u16) -> ServerDiscovery {
         disc.has_fused_topk = health.get("has_fused_topk").and_then(|v| v.as_bool());
         disc.supports_assistant_prefill = health
             .get("supports_assistant_prefill")
+            .and_then(|v| v.as_bool());
+        disc.supports_mongrel_kv_v2 = health
+            .get("supports_mongrel_kv_v2")
             .and_then(|v| v.as_bool());
     }
     if disc.model_id.is_none() {
@@ -1344,6 +1370,10 @@ impl LlamaBackend for TriPiBackend {
     fn ensure_capabilities_discovered(&mut self) {
         self.discover_capabilities_once();
     }
+
+    fn supports_mongrel_kv_v2(&self) -> bool {
+        self.discovered_supports_mongrel_kv_v2 == Some(true)
+    }
 }
 
 /// Configuration for `MindfallRuntime`.
@@ -1406,6 +1436,13 @@ pub struct RuntimeConfig {
     pub refresh_policy: Option<RefreshPolicy>,
     /// Optional adaptive latent-vs-explicit routing policy (P6.2).
     pub adaptive_routing_policy: Option<AdaptiveRoutingPolicy>,
+    /// When `true`, compile non-exact `<mem_query>` hits through SCIP-guided compact
+    /// evidence bundling (`compile_evidence_bundle`), preserving `[mem:<id>]` citations.
+    pub scip_compile_evidence: bool,
+    /// Token budget used when `scip_compile_evidence` is enabled.
+    pub compact_evidence_budget: usize,
+    /// Minimum policy generation enforced on runtime latent KV-page authorization.
+    pub min_policy_generation: u64,
 }
 
 impl Default for RuntimeConfig {
@@ -1437,6 +1474,9 @@ impl Default for RuntimeConfig {
             record_utility_feedback: false,
             refresh_policy: None,
             adaptive_routing_policy: None,
+            scip_compile_evidence: false,
+            compact_evidence_budget: crate::explore::DEFAULT_EVIDENCE_TOKEN_BUDGET,
+            min_policy_generation: 1,
         }
     }
 }
@@ -1487,6 +1527,7 @@ pub struct MindfallRuntime<B: LlamaBackend> {
     embedder: Option<Arc<dyn EmbeddingProvider>>,
     reranker: Option<Arc<dyn Reranker>>,
     turn_ledger: Option<Arc<std::sync::Mutex<TurnLedger>>>,
+    kv_page_session: Option<Arc<std::sync::Mutex<crate::memory_page::MongrelKvPageSession>>>,
     turn_seq: std::sync::atomic::AtomicU64,
     config: RuntimeConfig,
 }
@@ -1504,6 +1545,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             embedder,
             reranker: None,
             turn_ledger: None,
+            kv_page_session: None,
             turn_seq: std::sync::atomic::AtomicU64::new(0),
             config,
         }
@@ -1518,6 +1560,16 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
     /// authorized mutations inside `run_turn` (P1.3).
     pub fn with_turn_ledger(mut self, ledger: Option<Arc<std::sync::Mutex<TurnLedger>>>) -> Self {
         self.turn_ledger = ledger;
+        self
+    }
+
+    /// Attach an optional `MongrelKvPageSession` enabling live `MKKV` v2 page injection
+    /// when paired with a capable `LlamaBackend` (`supports_mongrel_kv_v2() == true`).
+    pub fn with_kv_page_session(
+        mut self,
+        session: Option<Arc<std::sync::Mutex<crate::memory_page::MongrelKvPageSession>>>,
+    ) -> Self {
+        self.kv_page_session = session;
         self
     }
 
@@ -1658,6 +1710,20 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         prompt: &str,
         latent_signals: Option<(f64, f64)>,
     ) -> Result<RuntimeTurnOutput> {
+        self.run_turn_with_kv_page(prompt, latent_signals, None)
+    }
+
+    /// Execute one full decoding turn with optional latent-reader confidence signals
+    /// and optional pre-verified `PreparedKvPage` injection (`MKKV` v2).
+    /// Reports `ExecutionRoute::LatentKvInjection` ONLY when a `MongrelKvPageSession` is
+    /// attached, `prepared_page` is `Some`, `backend.supports_mongrel_kv_v2()` is `true`,
+    /// and `backend.inject_mongrel_kv_page(page)` returns `Ok(true)`.
+    pub fn run_turn_with_kv_page(
+        &mut self,
+        prompt: &str,
+        latent_signals: Option<(f64, f64)>,
+        prepared_page: Option<&crate::memory_page::PreparedKvPage>,
+    ) -> Result<RuntimeTurnOutput> {
         // Launch speculative read-only prompt prefetch (IDs only) with cooperative cancellation
         // on turn exit and non-blocking result consumption.
         struct PrefetchCancelGuard(Option<Arc<AtomicBool>>);
@@ -1773,14 +1839,37 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 None
             };
 
+        // P1.2: Pin one consistent MVCC read snapshot and frozen read clock BEFORE latent KV
+        // validation/injection so authorization checks use the exact turn timestamp (Codex R15 P1-01).
+        let mut turn_snapshot = self.store.begin_turn_snapshot();
+        let mut frozen_read_ts = self.next_op_ts();
+        let mut injected_latent_kv = false;
+        if let Some(page) = prepared_page {
+            if let Some(ref session_arc) = self.kv_page_session {
+                if self.backend.supports_mongrel_kv_v2() {
+                    let sess = session_arc.lock().map_err(|_| {
+                        MindfallError::Runtime("kv_page_session mutex poisoned".into())
+                    })?;
+                    sess.authorize_prepared_page_for_turn(
+                        page,
+                        self.config.tenant_id,
+                        self.config.allowed_repos.as_ref(),
+                        self.config.default_repo_id,
+                        self.config.min_policy_generation,
+                        frozen_read_ts,
+                        true,
+                    )?;
+                    drop(sess);
+                    if self.backend.inject_mongrel_kv_page(page)? {
+                        injected_latent_kv = true;
+                    }
+                }
+            }
+        }
         let decode_start_us = turn_start.elapsed().as_micros() as u64;
         let prompt_tokens = self.backend.tokenize(prompt, true)?;
         let mut kv_tokens_ingested = prompt_tokens.len();
         self.backend.ingest_tokens(&prompt_tokens)?;
-
-        // P1.2: Pin one consistent MVCC read snapshot and frozen read clock at turn admission.
-        let mut turn_snapshot = self.store.begin_turn_snapshot();
-        let mut frozen_read_ts = self.next_op_ts();
         let turn_seq = self.turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let turn_id = format!("rt-{}-{}-{}", std::process::id(), turn_seq, frozen_read_ts);
         let turn_op_ordinal = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -2067,38 +2156,168 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     let (outcome, injected_xml) = match exec_res {
                         Ok(mut out) => {
                             if let (
-                                ProtocolOutcome::Query { ref mut hits, .. },
+                                ProtocolOutcome::Query {
+                                    ref mut hits,
+                                    low_confidence,
+                                    ..
+                                },
                                 MemoryControlOp::Query(ref q),
                             ) = (&mut out, &span.op)
                             {
                                 self.backend.ensure_capabilities_discovered();
-                                if let Some(ctx_win) = self.backend.effective_context_window() {
-                                    let used =
-                                        self.backend.latest_context_tokens().unwrap_or_else(|| {
-                                            crate::protocol::estimate_model_tokens(prompt)
-                                        });
-                                    let reserve_gen = self
-                                        .backend
-                                        .remaining_generation_budget()
-                                        .unwrap_or(self.config.max_tokens.min(512))
-                                        .min(ctx_win / 2);
-                                    let safety_margin = (ctx_win / 16).clamp(64, 256);
-                                    let avail = ctx_win
-                                        .saturating_sub(used)
-                                        .saturating_sub(reserve_gen)
-                                        .saturating_sub(safety_margin);
-                                    crate::protocol::budget_query_hits(
-                                        hits, &q.query, &q.symbols, avail,
-                                    );
+                                let avail_ctx_opt =
+                                    self.backend.effective_context_window().map(|ctx_win| {
+                                        let used =
+                                            self.backend.latest_context_tokens().unwrap_or_else(
+                                                || crate::protocol::estimate_model_tokens(prompt),
+                                            );
+                                        let reserve_gen = self
+                                            .backend
+                                            .remaining_generation_budget()
+                                            .unwrap_or(self.config.max_tokens.min(512))
+                                            .min(ctx_win / 2);
+                                        let safety_margin = (ctx_win / 16).clamp(64, 256);
+                                        ctx_win
+                                            .saturating_sub(used)
+                                            .saturating_sub(reserve_gen)
+                                            .saturating_sub(safety_margin)
+                                    });
+                                let mut compact_xml_override: Option<String> = None;
+                                if self.config.scip_compile_evidence
+                                    && q.mode != QueryMode::Exact
+                                    && !hits.is_empty()
+                                {
+                                    let resolved_repo = match q.repo.as_deref() {
+                                        Some(r) => self
+                                            .config
+                                            .repo_map
+                                            .get(r)
+                                            .copied()
+                                            .or_else(|| r.parse::<i64>().ok()),
+                                        None => None,
+                                    };
+                                    let repo_resolvable =
+                                        q.repo.is_none() || resolved_repo.is_some();
+                                    if repo_resolvable {
+                                        let budget = match avail_ctx_opt {
+                                            Some(avail) => {
+                                                self.config.compact_evidence_budget.min(avail)
+                                            }
+                                            None => self.config.compact_evidence_budget,
+                                        };
+                                        if budget > 0 {
+                                            let req = crate::explore::EvidenceCompileRequest {
+                                                query: q.query.clone(),
+                                                symbols: q.symbols.clone(),
+                                                tenant_id: self.config.tenant_id,
+                                                allowed_repos: self.config.allowed_repos.clone(),
+                                                repo_id: resolved_repo,
+                                                prefix: q.prefix.clone(),
+                                                as_of_ts: q.as_of,
+                                                now_ns: op_ts,
+                                                max_entries: hits.len().clamp(1, 20),
+                                                token_budget: budget,
+                                                read_snapshot: Some(turn_snapshot.snapshot()),
+                                                ..Default::default()
+                                            };
+                                            if let Ok(bundle) =
+                                                crate::explore::compile_evidence_bundle(
+                                                    &self.store,
+                                                    self.embedder.clone(),
+                                                    &req,
+                                                )
+                                            {
+                                                if !bundle.blocks.is_empty() {
+                                                    let hit_by_id: BTreeMap<i64, _> = hits
+                                                        .iter()
+                                                        .map(|h| (h.id, h.clone()))
+                                                        .collect();
+                                                    let retained_hits: Vec<_> = bundle
+                                                        .retained_ids
+                                                        .iter()
+                                                        .filter_map(|id| hit_by_id.get(id).cloned())
+                                                        .collect();
+                                                    if !retained_hits.is_empty() {
+                                                        *hits = retained_hits;
+                                                        evidence_map.register_hits(hits);
+                                                        let retained_set: HashSet<i64> =
+                                                            hits.iter().map(|h| h.id).collect();
+                                                        let aliases =
+                                                            if self.config.enable_ordinal_aliases {
+                                                                Some(evidence_map.id_to_alias())
+                                                            } else {
+                                                                None
+                                                            };
+                                                        compact_xml_override =
+                                                            Some(render_scip_mem_result_xml(
+                                                                &bundle.blocks,
+                                                                &retained_set,
+                                                                aliases,
+                                                            ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
-                                evidence_map.register_hits(hits);
-                            }
-                            let xml = if self.config.enable_ordinal_aliases {
-                                out.to_xml_with_aliases(evidence_map.id_to_alias())
+                                if compact_xml_override.is_none() {
+                                    let apply_compact_cap = self.config.scip_compile_evidence
+                                        && q.mode != QueryMode::Exact;
+                                    let effective_budget = if apply_compact_cap {
+                                        Some(match avail_ctx_opt {
+                                            Some(avail) => {
+                                                avail.min(self.config.compact_evidence_budget)
+                                            }
+                                            None => self.config.compact_evidence_budget,
+                                        })
+                                    } else {
+                                        avail_ctx_opt
+                                    };
+                                    if let Some(avail) = effective_budget {
+                                        crate::protocol::budget_query_hits(
+                                            hits, &q.query, &q.symbols, avail,
+                                        );
+                                    }
+                                    if apply_compact_cap {
+                                        let probe = ProtocolOutcome::Query {
+                                            mode: q.mode,
+                                            hits: hits.clone(),
+                                            low_confidence: *low_confidence,
+                                        };
+                                        let probe_xml = if self.config.enable_ordinal_aliases {
+                                            let mut probe_map = evidence_map.clone();
+                                            probe_map.register_hits(hits);
+                                            probe.to_xml_with_aliases(probe_map.id_to_alias())
+                                        } else {
+                                            probe.to_xml()
+                                        };
+                                        let est_toks =
+                                            crate::protocol::estimate_model_tokens(&probe_xml);
+                                        let budget = effective_budget.unwrap_or(usize::MAX);
+                                        if est_toks > budget {
+                                            // Codex R15B/R15C P2-01: Clear ONLY this query's hits
+                                            // BEFORE registering them so prior evidence/aliases stay intact.
+                                            hits.clear();
+                                        }
+                                    }
+                                    evidence_map.register_hits(hits);
+                                }
+                                let xml = compact_xml_override.unwrap_or_else(|| {
+                                    if self.config.enable_ordinal_aliases {
+                                        out.to_xml_with_aliases(evidence_map.id_to_alias())
+                                    } else {
+                                        out.to_xml()
+                                    }
+                                });
+                                (Some(out), xml)
                             } else {
-                                out.to_xml()
-                            };
-                            (Some(out), xml)
+                                let xml = if self.config.enable_ordinal_aliases {
+                                    out.to_xml_with_aliases(evidence_map.id_to_alias())
+                                } else {
+                                    out.to_xml()
+                                };
+                                (Some(out), xml)
+                            }
                         }
                         Err(err) if self.config.inject_errors_into_kv => {
                             let code = match &err {
@@ -2187,8 +2406,12 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             latent_top_span_prob: init_top_prob,
             literal_slots_detected: evidence_map.len(),
         }));
-        // `run_turn_with_signals` always executes the explicit backend loop; report that honestly.
-        let execution_route = Some(ExecutionRoute::ExplicitAuditPath);
+        // Report LatentKvInjection ONLY when a verified MKKV v2 page was actually injected.
+        let execution_route = Some(if injected_latent_kv {
+            ExecutionRoute::LatentKvInjection
+        } else {
+            ExecutionRoute::ExplicitAuditPath
+        });
         let verification = if self.config.verify_post_generation {
             Some(verify_answer(
                 &final_answer,
@@ -2244,6 +2467,71 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             alias_map,
         })
     }
+}
+
+fn render_scip_mem_result_xml(
+    blocks: &[crate::explore::CompiledEvidenceBlock],
+    retained_ids: &HashSet<i64>,
+    aliases: Option<&std::collections::HashMap<i64, u32>>,
+) -> String {
+    use std::fmt::Write as _;
+    let selected: Vec<&crate::explore::CompiledEvidenceBlock> = blocks
+        .iter()
+        .filter(|b| retained_ids.contains(&b.memory_id))
+        .collect();
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "<mem_result count=\"{}\" compact=\"scip\">",
+        selected.len()
+    );
+    for b in selected {
+        if let Some(&alias) = aliases.and_then(|m| m.get(&b.memory_id)) {
+            let _ = write!(out, "[{alias}] ");
+        }
+        let _ = writeln!(
+            out,
+            "[mem:{} kind=\"{}\" symbol=\"{}\" prov=\"{}\"]",
+            b.memory_id,
+            crate::protocol::sanitize_evidence_body(&b.memory_kind),
+            crate::protocol::sanitize_evidence_body(&b.symbol_path),
+            crate::protocol::sanitize_evidence_body(&b.provenance),
+        );
+        if !b.declaration.is_empty() {
+            let _ = writeln!(
+                out,
+                "decl: {}",
+                crate::protocol::sanitize_evidence_body(&b.declaration)
+            );
+        }
+        let mut rels = Vec::new();
+        if !b.callers.is_empty() {
+            let cs: Vec<String> = b
+                .callers
+                .iter()
+                .map(|r| format!("id={}({}:{})", r.memory_id, r.edge_kind, r.symbol_path))
+                .collect();
+            rels.push(format!("callers={}", cs.join(",")));
+        }
+        if !b.callees.is_empty() {
+            let cs: Vec<String> = b
+                .callees
+                .iter()
+                .map(|r| format!("id={}({}:{})", r.memory_id, r.edge_kind, r.symbol_path))
+                .collect();
+            rels.push(format!("callees={}", cs.join(",")));
+        }
+        if !rels.is_empty() {
+            let _ = writeln!(
+                out,
+                "graph: {}",
+                crate::protocol::sanitize_evidence_body(&rels.join(" | "))
+            );
+        }
+        let _ = writeln!(out, "[/mem:{}]", b.memory_id);
+    }
+    out.push_str("</mem_result>");
+    out
 }
 
 fn build_turn_attribution_audit(

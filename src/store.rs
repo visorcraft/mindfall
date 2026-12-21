@@ -49,9 +49,10 @@ impl TurnSnapshot {
     }
 }
 use crate::schema::{
-    edge_col, mem_col, memories_schema, memories_schema_with_options, memory_edges_schema,
-    memory_stats_schema, outbox_col, recall_telemetry_schema, repo_col, repos_schema, stats_col,
-    turn_outbox_schema, MEMORIES_TABLE, MEMORY_EDGES_TABLE, MEMORY_STATS_TABLE,
+    edge_col, kv_inv_col, kv_invalidation_outbox_schema, mem_col, memories_schema,
+    memories_schema_with_options, memory_edges_schema, memory_stats_schema, outbox_col,
+    recall_telemetry_schema, repo_col, repos_schema, stats_col, turn_outbox_schema,
+    KV_INVALIDATION_OUTBOX_TABLE, MEMORIES_TABLE, MEMORY_EDGES_TABLE, MEMORY_STATS_TABLE,
     RECALL_TELEMETRY_TABLE, REPOS_TABLE, TURN_OUTBOX_TABLE, VALID_OPEN_END,
 };
 use crate::tokenizer::shingle_members;
@@ -318,6 +319,7 @@ pub struct MindfallStore {
     next_id: AtomicI64,
     next_outbox_id: AtomicI64,
     outbox_id_trusted: AtomicBool,
+    next_kv_inv_id: AtomicI64,
     allocated_until: AtomicI64,
     id_to_rowid: Mutex<HashMap<i64, RowId>>,
     rowid_cache_hits: AtomicU64,
@@ -504,6 +506,7 @@ impl MindfallStore {
             next_id: AtomicI64::new(initial_seq.next_id),
             next_outbox_id: AtomicI64::new(1),
             outbox_id_trusted: AtomicBool::new(true),
+            next_kv_inv_id: AtomicI64::new(0),
             allocated_until: AtomicI64::new(initial_seq.allocated_until),
             id_to_rowid: Mutex::new(HashMap::new()),
             rowid_cache_hits: AtomicU64::new(0),
@@ -558,6 +561,7 @@ impl MindfallStore {
             next_id: AtomicI64::new(start_id),
             next_outbox_id: AtomicI64::new(next_outbox_id),
             outbox_id_trusted: AtomicBool::new(outbox_id_trusted),
+            next_kv_inv_id: AtomicI64::new(0),
             allocated_until: AtomicI64::new(next_until),
             id_to_rowid: Mutex::new(HashMap::new()),
             rowid_cache_hits: AtomicU64::new(0),
@@ -1806,6 +1810,129 @@ impl MindfallStore {
         Ok(())
     }
 
+    fn ensure_kv_inv_outbox_table_locked(&self) -> Result<()> {
+        if self.db.table(KV_INVALIDATION_OUTBOX_TABLE).is_err() {
+            self.db.create_table(
+                KV_INVALIDATION_OUTBOX_TABLE,
+                kv_invalidation_outbox_schema(),
+            )?;
+            self.next_kv_inv_id.store(1, Ordering::SeqCst);
+            return Ok(());
+        }
+        if self.next_kv_inv_id.load(Ordering::SeqCst) == 0 {
+            let rows = self.db.query_for_current_principal(
+                KV_INVALIDATION_OUTBOX_TABLE,
+                &Query {
+                    conditions: vec![],
+                    limit: None,
+                    offset: 0,
+                },
+                Some(&[kv_inv_col::OUTBOX_ID]),
+            )?;
+            let mut max_id = 0i64;
+            for r in &rows {
+                if let Some(Value::Int64(id)) = r.columns.get(&kv_inv_col::OUTBOX_ID) {
+                    max_id = max_id.max(*id);
+                }
+            }
+            self.next_kv_inv_id
+                .store(max_id.saturating_add(1), Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn next_kv_inv_id_locked(&self) -> Result<i64> {
+        let id = self.next_kv_inv_id.fetch_add(1, Ordering::SeqCst);
+        if id <= 0 || id == i64::MAX {
+            return Err(MindfallError::Validation(
+                "kv_invalidation_outbox ID sequence overflow".into(),
+            ));
+        }
+        Ok(id)
+    }
+
+    /// Return `(outbox_id, memory_id)` pairs for all unacknowledged `kv_invalidation_outbox`
+    /// receipts belonging to `tenant_id`, ordered by `outbox_id`.
+    pub fn pending_kv_invalidation_receipts(&self, tenant_id: i64) -> Result<Vec<(i64, i64)>> {
+        if self.db.table(KV_INVALIDATION_OUTBOX_TABLE).is_err() {
+            return Ok(Vec::new());
+        }
+        let rows = self.db.query_for_current_principal(
+            KV_INVALIDATION_OUTBOX_TABLE,
+            &Query {
+                conditions: vec![
+                    Condition::BitmapEq {
+                        column_id: kv_inv_col::TENANT_ID,
+                        value: tenant_id.to_be_bytes().to_vec(),
+                    },
+                    Condition::BitmapEq {
+                        column_id: kv_inv_col::FLUSHED,
+                        value: 0i64.to_be_bytes().to_vec(),
+                    },
+                ],
+                limit: None,
+                offset: 0,
+            },
+            Some(&[
+                kv_inv_col::OUTBOX_ID,
+                kv_inv_col::TENANT_ID,
+                kv_inv_col::MEMORY_ID,
+            ]),
+        )?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            if let (Some(Value::Int64(oid)), Some(Value::Int64(tid)), Some(Value::Int64(mid))) = (
+                r.columns.get(&kv_inv_col::OUTBOX_ID),
+                r.columns.get(&kv_inv_col::TENANT_ID),
+                r.columns.get(&kv_inv_col::MEMORY_ID),
+            ) {
+                if *tid == tenant_id {
+                    out.push((*oid, *mid));
+                }
+            }
+        }
+        out.sort_unstable_by_key(|&(oid, _)| oid);
+        Ok(out)
+    }
+
+    /// Mark the specified `kv_invalidation_outbox` receipts flushed in one transaction
+    /// after durable `PrefixKvCacheIndex` invalidation succeeds.
+    pub fn ack_kv_invalidation_receipts(&self, outbox_ids: &[i64]) -> Result<()> {
+        if outbox_ids.is_empty() || self.db.table(KV_INVALIDATION_OUTBOX_TABLE).is_err() {
+            return Ok(());
+        }
+        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
+        let id_set: HashSet<i64> = outbox_ids.iter().copied().collect();
+        let rows = self.db.query_for_current_principal(
+            KV_INVALIDATION_OUTBOX_TABLE,
+            &Query {
+                conditions: vec![Condition::BitmapEq {
+                    column_id: kv_inv_col::FLUSHED,
+                    value: 0i64.to_be_bytes().to_vec(),
+                }],
+                limit: None,
+                offset: 0,
+            },
+            Some(&[kv_inv_col::OUTBOX_ID]),
+        )?;
+        let updates: Vec<(RowId, Vec<(u16, Value)>)> = rows
+            .into_iter()
+            .filter_map(|r| match r.columns.get(&kv_inv_col::OUTBOX_ID) {
+                Some(Value::Int64(oid)) if id_set.contains(oid) => {
+                    Some((r.row_id, vec![(kv_inv_col::FLUSHED, Value::Int64(1))]))
+                }
+                _ => None,
+            })
+            .collect();
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut txn = self.db.begin();
+        txn.update_many(KV_INVALIDATION_OUTBOX_TABLE, updates)?;
+        txn.commit()?;
+        Ok(())
+    }
+
     /// Allocate the next monotonic outbox receipt ID (must be called under `mutation_lock`
     /// with a trusted outbox ID allocator).
     pub fn try_next_outbox_id(&self) -> Result<i64> {
@@ -2580,6 +2707,20 @@ impl MindfallStore {
         } else {
             None
         };
+        let kv_inv_cells = match self.ensure_kv_inv_outbox_table_locked() {
+            Ok(()) => Some(vec![
+                (
+                    kv_inv_col::OUTBOX_ID,
+                    Value::Int64(self.next_kv_inv_id_locked()?),
+                ),
+                (kv_inv_col::TENANT_ID, Value::Int64(existing.tenant_id)),
+                (kv_inv_col::REPO_ID, Value::Int64(existing.repo_id)),
+                (kv_inv_col::MEMORY_ID, Value::Int64(old_id)),
+                (kv_inv_col::RECORDED_AT_NS, Value::Int64(effective_ts)),
+                (kv_inv_col::FLUSHED, Value::Int64(0)),
+            ]),
+            Err(e) => return Err(e),
+        };
 
         let mut txn = self.db.begin();
         txn.update_many(
@@ -2597,6 +2738,9 @@ impl MindfallStore {
         txn.put(MEMORY_STATS_TABLE, new_stats_cells)?;
         if let Some(ref receipt) = resolved_outbox {
             txn.put(TURN_OUTBOX_TABLE, Self::build_outbox_cells(receipt)?)?;
+        }
+        if let Some(cells) = kv_inv_cells {
+            txn.put(KV_INVALIDATION_OUTBOX_TABLE, cells)?;
         }
         txn.commit()?;
         self.invalidate_row_id_mapping(old_id);
@@ -2643,6 +2787,18 @@ impl MindfallStore {
         } else {
             None
         };
+        self.ensure_kv_inv_outbox_table_locked()?;
+        let kv_inv_cells = vec![
+            (
+                kv_inv_col::OUTBOX_ID,
+                Value::Int64(self.next_kv_inv_id_locked()?),
+            ),
+            (kv_inv_col::TENANT_ID, Value::Int64(existing.tenant_id)),
+            (kv_inv_col::REPO_ID, Value::Int64(existing.repo_id)),
+            (kv_inv_col::MEMORY_ID, Value::Int64(old_id)),
+            (kv_inv_col::RECORDED_AT_NS, Value::Int64(effective_ts)),
+            (kv_inv_col::FLUSHED, Value::Int64(0)),
+        ];
         let mut txn = self.db.begin();
         txn.update_many(
             MEMORIES_TABLE,
@@ -2658,6 +2814,7 @@ impl MindfallStore {
         if let Some(ref receipt) = resolved_outbox {
             txn.put(TURN_OUTBOX_TABLE, Self::build_outbox_cells(receipt)?)?;
         }
+        txn.put(KV_INVALIDATION_OUTBOX_TABLE, kv_inv_cells)?;
         txn.commit()?;
         self.invalidate_row_id_mapping(old_id);
         Ok(())

@@ -260,3 +260,179 @@ fn streaming_sync_repo_interrupted_supersession_resumes_cleanly() {
     assert_eq!(rep.chunks_deleted, 0);
     assert_eq!(healthy.embedded_count.load(Ordering::Acquire), 6);
 }
+
+#[test]
+fn ingest_mutated_memory_ids_invalidate_kv_cache_entries() {
+    use mindfall::ingest::sync_repo_structural_with_edges;
+    use mindfall::kv_economics::MongrelKvScope;
+    use mindfall::memory_page::{
+        invalidate_sync_report_kv_cache, KvQuantKind, MemoryPageStore, MongrelKvPrefixKeyInput,
+        PrefixKvCacheIndex,
+    };
+
+    let db_dir = TempDir::new().unwrap();
+    let repo_dir = TempDir::new().unwrap();
+    let page_dir = TempDir::new().unwrap();
+
+    fs::write(
+        repo_dir.path().join("alpha.rs"),
+        "pub fn alpha_fn(x: i64) -> i64 { x + 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.path().join("beta.rs"),
+        "pub fn beta_fn() -> &'static str { \"v1\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.path().join("gamma.rs"),
+        "pub fn gamma_fn() -> usize { 7 }\n",
+    )
+    .unwrap();
+
+    let embedder = HashEmbeddingProvider::new(64);
+    let store = MindfallStore::create(db_dir.path(), 64).unwrap();
+    let r1 = sync_repo(&store, &embedder, repo_dir.path(), 1, 5, 1_000).unwrap();
+    assert_eq!(r1.chunks_inserted, 3);
+    assert!(r1.mutated_memory_ids.is_empty());
+
+    // Record exact active memory IDs.
+    let find_id = |sym: &str| -> i64 {
+        let hits = store
+            .search(&MindfallSearch {
+                tenant_id: 1,
+                repo_id: Some(5),
+                symbol_prefix: Some(sym.to_string()),
+                use_fm_for_symbol_prefix: true,
+                dense_query: Some(embedder.embed_one(sym)),
+                limit: 5,
+                ..Default::default()
+            })
+            .unwrap();
+        let map = store.get_memories_by_row_ids(&[hits[0].row_id]).unwrap();
+        let rec = map.values().next().unwrap();
+        assert!(rec.symbol_path.starts_with(sym));
+        rec.id
+    };
+    let alpha_id = find_id("alpha.rs");
+    let beta_id = find_id("beta.rs");
+    let gamma_id = find_id("gamma.rs");
+
+    // Seed PrefixKvCacheIndex with one entry per memory ID.
+    let ps = MemoryPageStore::open(page_dir.path()).unwrap();
+    let mut idx = PrefixKvCacheIndex::new();
+    for (mid, pref) in [
+        (alpha_id, "p_alpha"),
+        (beta_id, "p_beta"),
+        (gamma_id, "p_gamma"),
+    ] {
+        let key_in = MongrelKvPrefixKeyInput {
+            tenant_id: 1,
+            repo_id: 5,
+            snapshot_epoch: 1,
+            policy_generation: 1,
+            ordered_revisions: vec![(mid, 1, format!("hash_{mid}"))],
+            tokenizer_fingerprint: "tok".into(),
+            model_fingerprint: "bolt".into(),
+            adapter_fingerprint: None,
+            scope: MongrelKvScope::Fa5To23GlobalOnly,
+            quant: KvQuantKind::Bf16,
+            position_contract: "abs_rope_sw512".into(),
+            format_version: None,
+            layer_quants: None,
+        };
+        idx.insert(&key_in, pref, 128, 8, None).unwrap();
+    }
+    idx.save_to_store(&ps).unwrap();
+    assert_eq!(idx.stats().entries, 3);
+
+    // Modify alpha, delete beta, leave gamma unchanged -> mutated_memory_ids = [alpha_id, beta_id].
+    fs::write(
+        repo_dir.path().join("alpha.rs"),
+        "pub fn alpha_fn(x: i64) -> i64 { x + 99 }\n",
+    )
+    .unwrap();
+    fs::remove_file(repo_dir.path().join("beta.rs")).unwrap();
+    let r2 = sync_repo(&store, &embedder, repo_dir.path(), 1, 5, 2_000).unwrap();
+    assert_eq!(r2.chunks_superseded, 1);
+    assert_eq!(r2.chunks_deleted, 1);
+    assert!(r2.mutated_memory_ids.contains(&alpha_id));
+    assert!(r2.mutated_memory_ids.contains(&beta_id));
+    assert!(!r2.mutated_memory_ids.contains(&gamma_id));
+
+    let evicted = invalidate_sync_report_kv_cache(&ps, 1, &r2.mutated_memory_ids).unwrap();
+    assert_eq!(evicted, 2);
+    let reloaded = PrefixKvCacheIndex::load_from_store(&ps).unwrap();
+    assert_eq!(reloaded.stats().entries, 1);
+
+    // Structural sync also reports mutated_memory_ids on edit/delete.
+    let db_dir2 = TempDir::new().unwrap();
+    let repo_dir2 = TempDir::new().unwrap();
+    fs::write(
+        repo_dir2.path().join("svc.rs"),
+        "pub fn handle_req() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    let store2 = MindfallStore::create(db_dir2.path(), 64).unwrap();
+    let sr1 =
+        sync_repo_structural_with_edges(&store2, &embedder, repo_dir2.path(), 1, 6, 1_000).unwrap();
+    assert!(sr1.mutated_memory_ids.is_empty());
+    fs::write(
+        repo_dir2.path().join("svc.rs"),
+        "pub fn handle_req() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    let sr2 =
+        sync_repo_structural_with_edges(&store2, &embedder, repo_dir2.path(), 1, 6, 2_000).unwrap();
+    assert_eq!(sr2.chunks_superseded, 1);
+    assert_eq!(sr2.mutated_memory_ids.len(), 1);
+
+    // Codex R15 P1-04: Durable kv_invalidation_outbox reconciles committed mutations even when
+    // no fresh sync delta is returned.
+    let outbox_page_dir = TempDir::new().unwrap();
+    let ps_outbox = MemoryPageStore::open(outbox_page_dir.path()).unwrap();
+    let mut idx2 = PrefixKvCacheIndex::new();
+    let mid_mut = sr2.mutated_memory_ids[0];
+    idx2.insert(
+        &MongrelKvPrefixKeyInput {
+            tenant_id: 1,
+            repo_id: 6,
+            snapshot_epoch: 1,
+            policy_generation: 1,
+            ordered_revisions: vec![(mid_mut, 1, "h_mut".into())],
+            tokenizer_fingerprint: "tok".into(),
+            model_fingerprint: "bolt".into(),
+            adapter_fingerprint: None,
+            scope: MongrelKvScope::Fa5To23GlobalOnly,
+            quant: KvQuantKind::Bf16,
+            position_contract: "abs_rope_sw512".into(),
+            format_version: None,
+            layer_quants: None,
+        },
+        "p_mut_outbox",
+        64,
+        4,
+        None,
+    )
+    .unwrap();
+    idx2.save_to_store(&ps_outbox).unwrap();
+    let pending = store2.pending_kv_invalidation_receipts(1).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].1, mid_mut);
+    let (acked, ev) =
+        mindfall::memory_page::reconcile_store_kv_cache_invalidations(&store2, &ps_outbox, 1)
+            .unwrap();
+    assert_eq!(acked, 1);
+    assert_eq!(ev, 1);
+    assert!(store2
+        .pending_kv_invalidation_receipts(1)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        PrefixKvCacheIndex::load_from_store(&ps_outbox)
+            .unwrap()
+            .stats()
+            .entries,
+        0
+    );
+}

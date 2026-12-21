@@ -715,3 +715,227 @@ fn p66_archive_and_query_media_cli_redaction_auth_and_header_guard() {
         mindfall::multimodal_evidence::MAX_MULTIMODAL_RESULTS
     );
 }
+
+#[test]
+fn tier1_signed_cartridge_and_cli_hmac_fail_closed() {
+    use mindfall::{
+        pack_hot_cartridge, pack_hot_cartridge_signed, unpack_and_verify_cartridge_with_key,
+        CartridgeEntry, MemoryPageManifest, MemoryPageStore, PagePayload,
+    };
+    use std::process::Command;
+
+    let key = b"0123456789abcdef0123456789abcdef";
+    let wrong_key = b"fedcba9876543210fedcba9876543210";
+    let entries = vec![CartridgeEntry {
+        memory_id: 1,
+        revision_ts: 10,
+        symbol_path: "p1".into(),
+        raw_bytes: b"hello".to_vec(),
+        latent_bytes: None,
+    }];
+
+    // Unsigned cartridge must fail closed when a key is supplied.
+    let unsigned =
+        pack_hot_cartridge("c_uns", 1, 2, 5, "bolt", "tok", "emb", entries.clone()).unwrap();
+    assert!(unpack_and_verify_cartridge_with_key(
+        &unsigned,
+        1,
+        2,
+        5,
+        "bolt",
+        "tok",
+        "emb",
+        Some(key)
+    )
+    .is_err());
+
+    // Signed cartridge passes with exact key, fails with wrong key or tampered header.
+    let signed =
+        pack_hot_cartridge_signed("c_sig", 1, 2, 5, "bolt", "tok", "emb", entries, Some(key))
+            .unwrap();
+    let ok =
+        unpack_and_verify_cartridge_with_key(&signed, 1, 2, 5, "bolt", "tok", "emb", Some(key))
+            .unwrap();
+    assert!(ok.header.cartridge_hmac_hex.is_some());
+    assert!(unpack_and_verify_cartridge_with_key(
+        &signed,
+        1,
+        2,
+        5,
+        "bolt",
+        "tok",
+        "emb",
+        Some(wrong_key)
+    )
+    .is_err());
+
+    let mut tampered: mindfall::HotMemoryCartridge = serde_json::from_slice(&signed).unwrap();
+    tampered.header.tenant_id = 99;
+    let tampered_bytes = serde_json::to_vec(&tampered).unwrap();
+    assert!(unpack_and_verify_cartridge_with_key(
+        &tampered_bytes,
+        99,
+        2,
+        5,
+        "bolt",
+        "tok",
+        "emb",
+        Some(key)
+    )
+    .is_err());
+
+    // CLI end-to-end with signed page manifest + signed cartridge.
+    let dir = tempfile::tempdir().unwrap();
+    let page_dir = dir.path().join("pages");
+    let store = MemoryPageStore::open(&page_dir).unwrap();
+    let raw = b"signed page payload".to_vec();
+    let raw_sha = sha256_bytes_hex(&raw);
+    let mut combined_buf = raw.clone();
+    combined_buf.push(0x00);
+    let combined_checksum = sha256_bytes_hex(&combined_buf);
+    let mut man = MemoryPageManifest {
+        memory_id: 1,
+        revision_id: 1,
+        parent_id: None,
+        lineage_id: 1,
+        principal_scope: (1, 1),
+        policy_generation: 2,
+        transaction_generation: 1,
+        valid_from_ts: 10,
+        valid_to_ts: i64::MAX,
+        content_hash: raw_sha,
+        source_byte_ranges: vec![(0, raw.len())],
+        tokenizer_fingerprint: "tok-s".into(),
+        token_ids: vec![1],
+        byte_token_map: vec![],
+        embedder_fingerprint: "emb-s".into(),
+        representation_kind: "raw".into(),
+        model_fingerprint: "bolt-s".into(),
+        adapter_fingerprint: None,
+        layer_set: vec![],
+        shape: vec![raw.len()],
+        dtype: "utf8".into(),
+        quantization: "none".into(),
+        position_contract: "raw".into(),
+        payload_reference: "ps1".into(),
+        checksum: combined_checksum,
+        manifest_hmac_hex: None,
+    };
+    man.sign_hmac(key).unwrap();
+    store
+        .stage_and_publish(
+            &man,
+            &PagePayload {
+                raw_bytes: raw,
+                latent_blob: None,
+            },
+        )
+        .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_mindfall_runtime");
+    let out_cart = dir.path().join("signed.cartridge.json");
+    let key_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    let key_str = std::str::from_utf8(key).unwrap();
+
+    let pack_out = Command::new(bin)
+        .args([
+            "--pack-cartridge",
+            page_dir.to_str().unwrap(),
+            out_cart.to_str().unwrap(),
+            "--cartridge-hmac-key-env",
+            "MF_TEST_CART_KEY",
+            "--page-hmac-key-env",
+            "MF_TEST_PAGE_KEY",
+        ])
+        .env("MF_TEST_CART_KEY", key_hex)
+        .env("MF_TEST_PAGE_KEY", key_str)
+        .output()
+        .unwrap();
+    assert!(
+        pack_out.status.success(),
+        "signed pack failed: {}",
+        String::from_utf8_lossy(&pack_out.stderr)
+    );
+    let pj: serde_json::Value = serde_json::from_slice(&pack_out.stdout).unwrap();
+    assert_eq!(pj["scope_authenticated"], true);
+    assert_eq!(pj["pages_authenticated"], true);
+
+    let ver_ok = Command::new(bin)
+        .args([
+            "--verify-cartridge",
+            out_cart.to_str().unwrap(),
+            "--cartridge-hmac-key-env",
+            "MF_TEST_CART_KEY",
+            "--expected-tenant",
+            "1",
+            "--expected-repo",
+            "1",
+            "--expected-min-policy-gen",
+            "2",
+            "--expected-model-fp",
+            "bolt-s",
+            "--expected-tokenizer-fp",
+            "tok-s",
+            "--expected-embedder-fp",
+            "emb-s",
+        ])
+        .env("MF_TEST_CART_KEY", key_hex)
+        .output()
+        .unwrap();
+    assert!(
+        ver_ok.status.success(),
+        "signed verify failed: {}",
+        String::from_utf8_lossy(&ver_ok.stderr)
+    );
+    let vj: serde_json::Value = serde_json::from_slice(&ver_ok.stdout).unwrap();
+    assert_eq!(vj["scope_authenticated"], true);
+    assert_eq!(vj["signature_present"], true);
+    assert_eq!(
+        vj["verification_mode"],
+        "authenticated_and_expectations_matched"
+    );
+
+    // Wrong key fails closed (exit 1).
+    let ver_bad = Command::new(bin)
+        .args([
+            "--verify-cartridge",
+            out_cart.to_str().unwrap(),
+            "--cartridge-hmac-key-env",
+            "MF_TEST_CART_KEY",
+        ])
+        .env(
+            "MF_TEST_CART_KEY",
+            "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100",
+        )
+        .output()
+        .unwrap();
+    assert_eq!(ver_bad.status.code(), Some(1));
+
+    // Missing env var fails closed (exit 1).
+    let ver_missing = Command::new(bin)
+        .args([
+            "--verify-cartridge",
+            out_cart.to_str().unwrap(),
+            "--cartridge-hmac-key-env",
+            "MF_DEFINITELY_UNSET_KEY_999",
+        ])
+        .env_remove("MF_DEFINITELY_UNSET_KEY_999")
+        .output()
+        .unwrap();
+    assert_eq!(ver_missing.status.code(), Some(1));
+
+    // Combining HMAC key env flags with --mcp fails closed with exit 2.
+    let mcp_reject = Command::new(bin)
+        .args([
+            "--db",
+            dir.path().join("mcp_db").to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--mcp",
+            "--cartridge-hmac-key-env",
+            "MF_TEST_CART_KEY",
+        ])
+        .env("MF_TEST_CART_KEY", key_hex)
+        .output()
+        .unwrap();
+    assert_eq!(mcp_reject.status.code(), Some(2));
+}

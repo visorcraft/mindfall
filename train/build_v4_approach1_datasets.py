@@ -304,6 +304,247 @@ def rewrite_supersede_as_of_to_active_head(assistant_text: str) -> str:
     return MEM_QUERY_FULL_RE.sub(_repl, assistant_text)
 
 
+def _extract_block_meta(res_text: str, tid: str) -> Tuple[Optional[str], str, str]:
+    """Return (state, repo_id, symbol_path) from `[mem:<tid> ...]` header inside `res_text`."""
+    hdr_m = re.search(rf"\[mem:{re.escape(str(tid))}\b([^\]]*)\]", res_text)
+    if not hdr_m:
+        return None, "", ""
+    attrs, _ = parse_xml_attrs(hdr_m.group(1))
+    state = attrs.get("state")
+    repo_id = (attrs.get("repo") or "").strip()
+    sym_path = (attrs.get("symbol") or "").strip()
+    return state, repo_id, sym_path
+
+
+def resolve_supersede_active_head_target(
+    assistant_text: str,
+    train_bank_by_id: Dict[str, Dict[str, Any]],
+    active_head_by_key: Dict[Tuple[str, str], List[Dict[str, Any]]],
+    *,
+    fail_closed: bool = True,
+) -> Tuple[Optional[str], str]:
+    """Ensure every `<mem_supersede id="TID">` targets a UNIQUE active-head record.
+
+    - If `TID` already has `state="active"` in `<mem_result>` (and is active in `train_bank_by_id`
+      when present), leaves it unchanged.
+    - Otherwise looks up `(repo_id, symbol_path)` in `active_head_by_key`. When uniquely
+      resolved to `head_id`, rewrites `<mem_supersede>`, updates/inserts the `[mem:head_id ... state="active"]`
+      block in `<mem_result>`, and updates `[mem:TID]` references in post-result prose.
+    - When 0 or >1 active heads match, fails closed (raises `ValueError` or returns `(None, reason)`).
+    """
+    res_m = MEM_RESULT_FULL_RE.search(assistant_text)
+    before = assistant_text[: res_m.start()] if res_m else ""
+    res_xml = res_m.group(0) if res_m else ""
+    after = assistant_text[res_m.end() :] if res_m else assistant_text
+    sup_ops = [s for s in parse_mem_supersedes(before + "\n" + after) if s.valid and s.target_id]
+    if not sup_ops:
+        return assistant_text, "no_supersede"
+
+    rewritten_any = False
+    for s_op in sup_ops:
+        tid = str(s_op.target_id)
+        hdr_state, hdr_repo, hdr_sym = _extract_block_meta(res_xml, tid)
+        hdr_m_vt = re.search(rf"\[mem:{re.escape(tid)}\b([^\]]*)\]", res_xml)
+        hdr_attrs_vt = parse_xml_attrs(hdr_m_vt.group(1))[0] if hdr_m_vt else {}
+        hdr_vt_raw = hdr_attrs_vt.get("valid_to")
+        if hdr_vt_raw is None:
+            hdr_vt_expired = False
+        else:
+            try:
+                hdr_vt_expired = int(str(hdr_vt_raw).strip()) < ((1 << 63) - 1)
+            except ValueError:
+                hdr_vt_expired = True
+        bank_rec = train_bank_by_id.get(tid)
+        bank_vt = bank_rec.get("valid_to_ts") if bank_rec else None
+        bank_vt_open = bank_vt is None or int(bank_vt) >= ((1 << 63) - 1)
+        bank_active = (bank_rec is None) or (
+            str(bank_rec.get("state") or "").lower() == "active" and bank_vt_open
+        )
+        hdr_active = (
+            (hdr_state is not None)
+            and (hdr_state.strip().lower() == "active")
+            and (not hdr_vt_expired)
+        )
+        if hdr_active and bank_active:
+            continue
+
+        repo_id = hdr_repo or (str(bank_rec.get("repo_id") or "").strip() if bank_rec else "")
+        sym_path = hdr_sym or (str(bank_rec.get("symbol_path") or "").strip() if bank_rec else "")
+        matches = (
+            [m for m in active_head_by_key.get((repo_id, sym_path), []) if str(m["id"]) != tid]
+            if sym_path
+            else []
+        )
+        if len(matches) != 1:
+            reason = (
+                "unresolved_non_active_supersede"
+                if len(matches) == 0
+                else "ambiguous_non_active_supersede"
+            )
+            if fail_closed:
+                raise ValueError(
+                    f"{reason}: target_id={tid} key=({repo_id!r}, {sym_path!r}) matches={len(matches)}"
+                )
+            return None, reason
+
+        head = matches[0]
+        head_id = str(head["id"])
+        head_kind = str(head.get("memory_kind") or "code")
+        head_repo = str(head.get("repo_id") or repo_id)
+        head_sym = str(head.get("symbol_path") or sym_path)
+        head_vf = int(head.get("valid_from_ts") or 0)
+        head_content = str(head.get("content") or "")
+        repo_attr = f' repo="{_xml_escape_attr(head_repo)}"' if head_repo else ""
+        sym_attr = f' symbol="{_xml_escape_attr(head_sym)}"' if head_sym else ""
+        vf_attr = f' valid_from="{head_vf}"' if head_vf > 0 else ""
+        head_block = (
+            f'[mem:{head_id} kind="{_xml_escape_attr(head_kind)}"{repo_attr}{sym_attr}{vf_attr} state="active"]\n'
+            f"{head_content}\n[/mem:{head_id}]"
+        )
+
+        # Rewrite <mem_supersede id="tid"> -> id="head_id" in post-result prose
+        sup_id_re = re.compile(
+            rf'(<mem_supersede\b[^>]*\bid=(["\']))' + re.escape(tid) + r'(\2)',
+            re.IGNORECASE,
+        )
+        after = sup_id_re.sub(rf"\g<1>{head_id}\g<3>", after)
+        # Update [mem:tid] citations in post-result prose
+        after = re.sub(rf"\[mem:{re.escape(tid)}\]", f"[mem:{head_id}]", after)
+
+        # Replace existing [mem:tid ...] block in <mem_result> or prepend active head block
+        old_block_re = re.compile(
+            rf"\[mem:{re.escape(tid)}\b[^\]]*\].*?(?:\[/mem:{re.escape(tid)}\]|(?=\n\[mem:\d+\b|\n</mem_result>))",
+            re.DOTALL,
+        )
+        if res_xml and old_block_re.search(res_xml):
+            res_xml = old_block_re.sub(lambda _: head_block, res_xml, count=1)
+        elif res_xml:
+            res_xml = re.sub(
+                r"(<mem_result\b[^>]*>\s*)",
+                lambda m: m.group(1) + head_block + "\n\n",
+                res_xml,
+                count=1,
+            )
+        else:
+            res_xml = f"<mem_result>\n{head_block}\n</mem_result>\n"
+        rewritten_any = True
+
+    updated = before + res_xml + after
+    return updated, ("rewritten_to_active_head" if rewritten_any else "active_head_ok")
+
+
+def _synthesize_v43_active_head_supersede_rows(
+    code_bank: Sequence[Dict[str, Any]],
+    distractor_pool: Sequence[Tuple[str, str, str]],
+    count: int,
+    rng: random.Random,
+) -> List[Dict[str, Any]]:
+    """Synthesize explicit update turns that query active head (`mode="hybrid"`) before `<mem_supersede>`."""
+    if not code_bank or count <= 0:
+        return []
+    out: List[Dict[str, Any]] = []
+    for idx in range(count):
+        item = rng.choice(code_bank)
+        gid = str(item["id"])
+        sym_path = item["symbol_path"] or "src/lib.rs"
+        repo = str(item["repo"] or "").strip()
+        is_ascii_pos_repo = bool(re.fullmatch(r"[1-9][0-9]*", repo))
+        repo_attr = f' repo="{repo}"' if is_ascii_pos_repo else ""
+        repo_phrase = f" in repo {repo}" if is_ascii_pos_repo else ""
+        raw_content = item["content"]
+        syms = sorted(extract_expected_symbols(raw_content))
+        target_sym = syms[0] if syms else Path(sym_path).stem
+        new_val = f"{target_sym}_v{idx + 2}"
+        user_msg = (
+            f"Update `{sym_path}`{repo_phrase}: replace `{target_sym}` with `{new_val}` in memory."
+        )
+        q_tag = f'<mem_query mode="hybrid"{repo_attr}>{distill_query_body(f"{sym_path} {target_sym}", user_msg)}</mem_query>'
+        gold_block = (
+            f'[mem:{gid} kind="symbol"{repo_attr} symbol="{_xml_escape_attr(sym_path)}" state="active"]\n'
+            f"{raw_content}\n[/mem:{gid}]"
+        )
+        res_xml, _ = _build_distractor_result_block(
+            gid, gold_block, [target_sym], distractor_pool, rng, n_near_miss=1, total_distractors=3
+        )
+        asst = (
+            f"{q_tag}\n{res_xml}\n"
+            f"Updated `{sym_path}` to use `{new_val}` [mem:{gid}].\n"
+            f'<mem_supersede id="{gid}">{target_sym} = "{new_val}"</mem_supersede>'
+        )
+        out.append(
+            {
+                "id": f"v43_active_sup_{idx}",
+                "domain": "v43_active_head_supersede",
+                "gold_id": gid,
+                "copied_symbols": [target_sym],
+                "messages": [
+                    {"role": "system", "content": DEFAULT_MINDFALL_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_msg},
+                    {"role": "assistant", "content": asst},
+                ],
+            }
+        )
+    return out
+
+
+def _synthesize_v43_short_repo_lookup_rows(
+    code_bank: Sequence[Dict[str, Any]],
+    distractor_pool: Sequence[Tuple[str, str, str]],
+    count: int,
+    rng: random.Random,
+) -> List[Dict[str, Any]]:
+    """Synthesize cold short numeric-repo lookup turns (ONLY from verified positive ASCII numeric repos)."""
+    if not code_bank or count <= 0:
+        return []
+    numeric_bank = [
+        item
+        for item in code_bank
+        if re.fullmatch(r"[1-9][0-9]*", str(item.get("repo") or "").strip())
+    ]
+    if not numeric_bank:
+        return []
+    out: List[Dict[str, Any]] = []
+    for idx in range(count):
+        item = rng.choice(numeric_bank)
+        gid = str(item["id"])
+        sym_path = item["symbol_path"] or "src/lib.rs"
+        raw_content = item["content"]
+        syms = sorted(extract_expected_symbols(raw_content))
+        if not syms:
+            continue
+        target_sym = rng.choice(syms[: min(6, len(syms))])
+        repo_id = str(item["repo"]).strip()
+        if idx % 2 == 0:
+            user_msg = f'Use repo="{repo_id}" to look up {target_sym} in memory.'
+        else:
+            user_msg = f'In repo="{repo_id}", find `{target_sym}` in memory.'
+        q_tag = f'<mem_query mode="exact" repo="{repo_id}">{target_sym}</mem_query>'
+        gold_block = (
+            f'[mem:{gid} kind="symbol" repo="{repo_id}" symbol="{_xml_escape_attr(sym_path)}" state="active"]\n'
+            f"{raw_content}\n[/mem:{gid}]"
+        )
+        excerpt = _extract_verbatim_excerpt(raw_content, target_symbol=target_sym, max_chars=420)
+        answer = f"From [mem:{gid}] (`{sym_path}`), `{target_sym}` is:\n```\n{excerpt}\n```\n<mem_noop/>"
+        copied = sorted(extract_expected_symbols(raw_content) & extract_expected_symbols(answer))
+        res_xml, _ = _build_distractor_result_block(
+            gid, gold_block, copied, distractor_pool, rng, n_near_miss=1, total_distractors=3
+        )
+        out.append(
+            {
+                "id": f"v43_short_lookup_{idx}",
+                "domain": "v43_short_repo_lookup",
+                "gold_id": gid,
+                "copied_symbols": copied,
+                "messages": [
+                    {"role": "system", "content": DEFAULT_MINDFALL_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_msg},
+                    {"role": "assistant", "content": f"{q_tag}\n{res_xml}\n{answer}"},
+                ],
+            }
+        )
+    return out
+
+
 def _extract_verbatim_excerpt(raw_body: str, target_symbol: str = "", max_chars: int = 520) -> str:
     """Extract clean complete lines from a gold memory snippet around target_symbol."""
     code = _strip_mem_header_footer(raw_body)
@@ -1015,14 +1256,13 @@ def audit_v4_artifacts(
         if has_valid_supersede and any((q.mode or "").lower() == "as_of" for q in row_queries):
             supersede_with_as_of_query += 1
         if strict_supersede_active_head and row_sups:
+            res_m_chk = MEM_RESULT_FULL_RE.search(asst_msg)
+            res_chk_text = res_m_chk.group(0) if res_m_chk else ""
             for s_op in row_sups:
                 if not s_op.target_id:
                     continue
-                hdr_m = re.search(
-                    rf"\[mem:{re.escape(str(s_op.target_id))}\b[^\]]*state=\"([^\"]+)\"",
-                    asst_msg,
-                )
-                if hdr_m and hdr_m.group(1).strip().lower() != "active":
+                hdr_state, _, _ = _extract_block_meta(res_chk_text, str(s_op.target_id))
+                if hdr_state is None or hdr_state.strip().lower() != "active":
                     supersede_with_as_of_query += 1
                     break
 
@@ -1138,7 +1378,11 @@ def build_v4_approach1_datasets(
     distractor_pool: List[Tuple[str, str, str]] = []
     passage_pool: List[str] = []
     code_bank: List[Dict[str, Any]] = []
+    code_bank_active: List[Dict[str, Any]] = []
     train_bank_by_id: Dict[str, Dict[str, Any]] = {}
+    seen_states_by_id: Dict[str, Set[str]] = {}
+    valid_to_by_id: Dict[str, Optional[int]] = {}
+    _OPEN_END_TS = (1 << 63) - 1
 
     for rec in sft_v1_rows:
         dom = str(rec.get("domain") or "")
@@ -1154,10 +1398,33 @@ def build_v4_approach1_datasets(
         if len(clean_content) >= 24:
             distractor_pool.append((gid, sym_path, body))
             passage_pool.append(clean_content[:420])
-        repo_m = re.search(r'repo="([^"]*)"', body.splitlines()[0] if body.splitlines() else "")
-        vf_m = re.search(r'valid_from="(\d+)"', body.splitlines()[0] if body.splitlines() else "")
-        repo_val = repo_m.group(1) if repo_m else ""
-        vf_ts = int(vf_m.group(1)) if vf_m else 0
+        hdr_line = body.splitlines()[0] if body.splitlines() else ""
+        hdr_attrs, _ = parse_xml_attrs(hdr_line)
+        repo_val = (hdr_attrs.get("repo") or "").strip()
+        vf_raw = hdr_attrs.get("valid_from")
+        try:
+            vf_ts = int(str(vf_raw).strip()) if vf_raw is not None else 0
+        except ValueError:
+            vf_ts = 0
+        vt_raw = hdr_attrs.get("valid_to")
+        if vt_raw is None:
+            vt_ts = None
+        else:
+            try:
+                vt_ts = int(str(vt_raw).strip())
+            except ValueError:
+                vt_ts = -1
+        explicit_state_raw = hdr_attrs.get("state")
+        explicit_state = (
+            explicit_state_raw.strip().lower() if explicit_state_raw is not None else None
+        )
+        if explicit_state is not None:
+            seen_states_by_id.setdefault(gid, set()).add(explicit_state)
+        else:
+            seen_states_by_id.setdefault(gid, set()).add("")
+        if vt_ts is not None:
+            prev_vt = valid_to_by_id.get(gid)
+            valid_to_by_id[gid] = vt_ts if prev_vt is None else min(prev_vt, vt_ts)
 
         if gid not in train_bank_by_id and clean_content:
             train_bank_by_id[gid] = {
@@ -1167,25 +1434,50 @@ def build_v4_approach1_datasets(
                 "symbol_path": sym_path,
                 "memory_kind": mem_kind,
                 "valid_from_ts": vf_ts,
-                "valid_to_ts": (1 << 63) - 1,
-                "state": "active",
+                "valid_to_ts": vt_ts if vt_ts is not None else _OPEN_END_TS,
+                "state": explicit_state or "active",
+                "source_state_explicit": explicit_state,
                 "content": clean_content[:2000],
             }
         if dom in {"git_evolution", "swe_resolution"} and len(clean_content) >= 60:
-            code_bank.append(
-                {
-                    "id": gid,
-                    "repo": repo_val if repo_val.lower() not in FORBIDDEN_REPO_NAMES else "",
-                    "symbol_path": sym_path,
-                    "valid_from_ts": vf_ts,
-                    "content": clean_content[:1200],
-                }
-            )
+            code_item = {
+                "id": gid,
+                "repo": repo_val if repo_val.lower() not in FORBIDDEN_REPO_NAMES else "",
+                "symbol_path": sym_path,
+                "valid_from_ts": vf_ts,
+                "source_state_explicit": explicit_state,
+                "valid_to_ts": vt_ts,
+                "content": clean_content[:1200],
+            }
+            code_bank.append(code_item)
+
+    def _is_verified_active(gid_s: str) -> bool:
+        states = seen_states_by_id.get(gid_s, set())
+        vt = valid_to_by_id.get(gid_s)
+        return states == {"active"} and (vt is None or vt >= _OPEN_END_TS)
+
+    # Reconcile authoritative state metadata onto train_bank_by_id and build active-only indexes.
+    active_head_by_key: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for gid_s, rec_b in train_bank_by_id.items():
+        states = seen_states_by_id.get(gid_s, set())
+        if states and states != {"active"} and states != {""}:
+            non_active = sorted(s for s in states if s and s != "active")
+            if non_active:
+                rec_b["state"] = non_active[0]
+        if is_v43 and not _is_verified_active(gid_s):
+            continue
+        sp_b = str(rec_b.get("symbol_path") or "").strip()
+        if sp_b and _is_verified_active(gid_s):
+            rp_b = str(rec_b.get("repo_id") or "").strip()
+            active_head_by_key.setdefault((rp_b, sp_b), []).append(rec_b)
+
+    code_bank_active = [item for item in code_bank if _is_verified_active(str(item["id"]))]
 
     # 2. Clean and rewrite base sft_v1 rows (NO 3x supersede upsampling!)
     base_v4_rows: List[Dict[str, Any]] = []
     rpo_prompt_candidates: List[Dict[str, Any]] = []
     with_copied_syms = 0
+    v43_supersede_unresolved_dropped = 0
 
     for idx, rec in enumerate(sft_v1_rows):
         msgs = rec.get("messages") or []
@@ -1234,6 +1526,32 @@ def build_v4_approach1_datasets(
             asst_msg = before + new_res_xml + after
             if is_v43:
                 asst_msg = rewrite_supersede_as_of_to_active_head(asst_msg)
+                resolved_msg, res_status = resolve_supersede_active_head_target(
+                    asst_msg,
+                    train_bank_by_id,
+                    active_head_by_key,
+                    fail_closed=False,
+                )
+                if resolved_msg is None:
+                    v43_supersede_unresolved_dropped += 1
+                    continue
+                asst_msg = resolved_msg
+                if res_status == "rewritten_to_active_head":
+                    # Re-parse resolved result/prose/symbols/supersede targets so SFT and RPO stay consistent (Codex R15 P2-06).
+                    res_m2 = MEM_RESULT_FULL_RE.search(asst_msg)
+                    if res_m2:
+                        before = asst_msg[: res_m2.start()]
+                        after = asst_msg[res_m2.end() :]
+                        res_ids2 = extract_result_memory_ids(res_m2.group(0))
+                        sup_ops2 = [s for s in parse_mem_supersedes(after) if s.valid and s.target_id]
+                        gold_id = str(sup_ops2[0].target_id) if sup_ops2 else (res_ids2[0] if res_ids2 else gold_id)
+                        prose_only, _ = _extract_trailing_op(after)
+                        rec_g = train_bank_by_id.get(gold_id)
+                        if rec_g and rec_g.get("content"):
+                            copied_syms = sorted(
+                                extract_expected_symbols(str(rec_g["content"]))
+                                & extract_expected_symbols(prose_only)
+                            )
 
             # Collect candidate for train-only Online RPO prompt pool
             q_list = parse_mem_queries(asst_msg[: asst_msg.find("<mem_result")] if "<mem_result" in asst_msg else before)
@@ -1469,6 +1787,16 @@ def build_v4_approach1_datasets(
             }
         )
 
+    v43_active_sup_rows: List[Dict[str, Any]] = []
+    v43_short_lookup_rows: List[Dict[str, Any]] = []
+    if is_v43:
+        v43_active_sup_rows = _synthesize_v43_active_head_supersede_rows(
+            code_bank_active, distractor_pool, 40, rng
+        )
+        v43_short_lookup_rows = _synthesize_v43_short_repo_lookup_rows(
+            code_bank_active, distractor_pool, 40, rng
+        )
+
     sft_v4_rows = (
         base_v4_rows
         + long_rows
@@ -1480,6 +1808,8 @@ def build_v4_approach1_datasets(
         + hybrid_unscoped_rows
         + supersede_upsample_rows
         + contrast_noop_rows
+        + v43_active_sup_rows
+        + v43_short_lookup_rows
     )
     rng.shuffle(sft_v4_rows)
 
@@ -1520,7 +1850,10 @@ def build_v4_approach1_datasets(
         "hybrid_unscoped": len(hybrid_unscoped_rows),
         "supersede_upsample": len(supersede_upsample_rows),
         "contrast_noop": len(contrast_noop_rows),
+        "v43_active_head_supersede": len(v43_active_sup_rows),
+        "v43_short_repo_lookup": len(v43_short_lookup_rows),
     }
+    audit["v43_supersede_unresolved_dropped"] = v43_supersede_unresolved_dropped
     audit["train_bank_records"] = len(train_bank_records)
     audit["rpo_prompts_total"] = len(rpo_prompts)
     return sft_v4_rows, train_bank_records, rpo_prompts, audit

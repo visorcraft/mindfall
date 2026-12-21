@@ -50,6 +50,9 @@ pub struct StructuralSyncReport {
     pub chunks_deleted: usize,
     pub embeddings_computed: usize,
     pub edges_inserted: usize,
+    /// Memory IDs whose active status changed (superseded or retired) during sync.
+    #[serde(default)]
+    pub mutated_memory_ids: Vec<i64>,
 }
 
 /// Sentinel sparse term ID marking v2 full-width `term_id()` + exact-symbol-boosted
@@ -87,6 +90,9 @@ pub struct IngestReport {
     pub chunks_superseded: usize,
     pub chunks_unchanged: usize,
     pub chunks_deleted: usize,
+    /// Memory IDs whose active status changed (superseded or retired) during sync.
+    #[serde(default)]
+    pub mutated_memory_ids: Vec<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -491,6 +497,7 @@ where
     }
 
     let mut chunks_superseded = 0usize;
+    let mut mutated_memory_ids: Vec<i64> = Vec::new();
     for slice in to_supersede.chunks(COMMIT_BATCH_SIZE) {
         let texts: Vec<String> = slice.iter().map(|(_, c)| c.content.clone()).collect();
         let embeddings = embed_chunk_texts(embedder, &texts)?;
@@ -521,6 +528,7 @@ where
                 superseded_by: None,
             };
             store.supersede_memory(old.id, &replacement, now_ns)?;
+            mutated_memory_ids.push(old.id);
             chunks_superseded += 1;
         }
         completed_embed += slice.len();
@@ -552,14 +560,18 @@ where
             superseded_by: None,
         };
         store.supersede_memory(old.id, &replacement, now_ns)?;
+        mutated_memory_ids.push(old.id);
         chunks_superseded += 1;
     }
 
     let mut chunks_deleted = 0usize;
     for old in &to_delete {
         store.retire_memory(old.id, now_ns)?;
+        mutated_memory_ids.push(old.id);
         chunks_deleted += 1;
     }
+    mutated_memory_ids.sort_unstable();
+    mutated_memory_ids.dedup();
 
     Ok(IngestReport {
         repo_root: repo_root.display().to_string(),
@@ -568,6 +580,7 @@ where
         chunks_superseded,
         chunks_unchanged,
         chunks_deleted,
+        mutated_memory_ids,
     })
 }
 
@@ -877,6 +890,7 @@ pub fn sync_repo_structural_with_edges(
     let mut chunks_superseded = 0usize;
     let mut chunks_renamed = 0usize;
     let mut embeddings_computed = 0usize;
+    let mut mutated_memory_ids: Vec<i64> = Vec::new();
     let mut edges: Vec<EdgeInput> = Vec::new();
     let mut push_edge = |src: i64, dst: i64, kind: &str| {
         edges.push(EdgeInput {
@@ -1022,6 +1036,7 @@ pub fn sync_repo_structural_with_edges(
             };
             if let Some(prev) = prev_opt {
                 store.supersede_memory(prev.id, &input, now_ns)?;
+                mutated_memory_ids.push(prev.id);
                 push_edge(new_id, prev.id, "supersedes");
                 if *is_rename {
                     chunks_renamed += 1;
@@ -1092,6 +1107,7 @@ pub fn sync_repo_structural_with_edges(
             };
             if !keep {
                 store.retire_memory(old.id, now_ns)?;
+                mutated_memory_ids.push(old.id);
                 retired_ids.insert(old.id);
                 chunks_deleted += 1;
             }
@@ -1206,6 +1222,9 @@ pub fn sync_repo_structural_with_edges(
         insert_edge_batch(store, &edges)?;
     }
 
+    mutated_memory_ids.sort_unstable();
+    mutated_memory_ids.dedup();
+
     Ok(StructuralSyncReport {
         repo_root: repo_root.display().to_string(),
         files_scanned,
@@ -1217,5 +1236,6 @@ pub fn sync_repo_structural_with_edges(
         chunks_deleted,
         embeddings_computed,
         edges_inserted,
+        mutated_memory_ids,
     })
 }

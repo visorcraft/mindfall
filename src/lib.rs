@@ -70,8 +70,9 @@ pub use capability::{
     MintRequest, PermittedOps, TurnAuthContext,
 };
 pub use cartridge::{
-    pack_hot_cartridge, unpack_and_verify_cartridge, CartridgeEntry, CartridgeHeader,
-    HotMemoryCartridge, CARTRIDGE_FORMAT_VERSION,
+    pack_hot_cartridge, pack_hot_cartridge_signed, unpack_and_verify_cartridge,
+    unpack_and_verify_cartridge_with_key, CartridgeEntry, CartridgeHeader, HotMemoryCartridge,
+    CARTRIDGE_FORMAT_VERSION,
 };
 pub use contracts::{
     BoltTopologyContract, CapabilityManifest, EmbedderFingerprint, ObservedRuntimeSpec,
@@ -128,7 +129,9 @@ pub use memory_os::{
     ResidencyWeights, SleepBudget, SleepPlan,
 };
 pub use memory_page::{
-    sha256_bytes_hex, MemoryPageManifest, MemoryPageStore, PagePayload, PageTransport,
+    dequantize_mkkv_bytes_to_f32, invalidate_sync_report_kv_cache,
+    reconcile_store_kv_cache_invalidations, sha256_bytes_hex, CacheVerificationMode,
+    MemoryPageManifest, MemoryPageStore, PagePayload, PageTransport,
 };
 pub use multi_vec::{
     compare_single_vs_multi_vector, l2_normalize, maxsim_score, rank_multi_vector_pool,

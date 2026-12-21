@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{MindfallError, Result};
 use crate::kv_economics::{BoltKvGeometry, MongrelKvScope, PartialRopeDeltaTable};
+use crate::ledger::{constant_time_eq, hmac_sha256_hex};
 use crate::page_lifecycle::{validate_header_before_map, PageSecurityHeader};
 use crate::segmented_kv::{validate_segmented_layout, KvSegmentKind, KvSegmentSpan};
 use crate::working_set::{WorkingSetBudget, WorkingSetController};
@@ -1122,9 +1123,55 @@ pub struct MemoryPageManifest {
     pub position_contract: String,
     pub payload_reference: String,
     pub checksum: String,
+    /// Optional `HMAC-SHA256` authenticating all manifest scope, policy, validity,
+    /// fingerprint, and integrity fields (closing Codex R14 P1 #1 when keyed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_hmac_hex: Option<String>,
 }
 
 impl MemoryPageManifest {
+    fn canonical_signing_bytes(&self) -> Result<Vec<u8>> {
+        let mut unsigned = self.clone();
+        unsigned.manifest_hmac_hex = None;
+        Ok(serde_json::to_vec(&unsigned)?)
+    }
+
+    /// Compute and attach `manifest_hmac_hex` covering all manifest fields.
+    pub fn sign_hmac(&mut self, key: &[u8]) -> Result<()> {
+        if key.is_empty() {
+            return Err(MindfallError::Validation(
+                "manifest HMAC key must not be empty".into(),
+            ));
+        }
+        let msg = self.canonical_signing_bytes()?;
+        self.manifest_hmac_hex = Some(hmac_sha256_hex(key, &msg));
+        Ok(())
+    }
+
+    /// Verify `manifest_hmac_hex` in constant time; fails closed if missing or invalid.
+    pub fn verify_hmac(&self, key: &[u8]) -> Result<()> {
+        if key.is_empty() {
+            return Err(MindfallError::Validation(
+                "manifest HMAC key must not be empty".into(),
+            ));
+        }
+        let Some(ref tag) = self.manifest_hmac_hex else {
+            return Err(MindfallError::Authorization(format!(
+                "page {} missing required manifest_hmac_hex signature",
+                self.payload_reference
+            )));
+        };
+        let msg = self.canonical_signing_bytes()?;
+        let expected = hmac_sha256_hex(key, &msg);
+        if !constant_time_eq(tag.as_bytes(), expected.as_bytes()) {
+            return Err(MindfallError::Authorization(format!(
+                "page {} manifest HMAC-SHA256 authentication failed",
+                self.payload_reference
+            )));
+        }
+        Ok(())
+    }
+
     /// Fail closed unless `layer_set` matches the exact sorted layer IDs for `scope`.
     pub fn validate_mongrel_kv_scope(&self, scope: MongrelKvScope) -> Result<()> {
         let expected = scope.layer_ids();
@@ -1769,6 +1816,155 @@ pub fn dequantize_mkkv_layer_to_f32(
     Ok((k, v))
 }
 
+/// Dequantize all K and V tensors directly from borrowed slices of an `MKKV` v1/v2 byte
+/// buffer WITHOUT allocating intermediate `Vec<u8>` layer copies (Tier 1 #2).
+pub fn dequantize_mkkv_bytes_to_f32(bytes: &[u8]) -> Result<(MkkvMetadata, DecodedPageKv)> {
+    let meta = inspect_mkkv_metadata(bytes)?;
+    let n_tokens = meta.n_tokens as usize;
+    let n_kv_heads = meta.n_kv_heads as usize;
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    let desc_size = if meta.is_mixed_v2 {
+        MKKV_V2_LAYER_DESC_BYTES
+    } else {
+        MKKV_LAYER_DESC_BYTES
+    };
+    type BorrowTask<'a> = (usize, bool, &'a [u8], &'a [u8], KvQuantKind, usize);
+    let mut tasks: Vec<BorrowTask<'_>> = Vec::with_capacity(meta.n_layers * 2);
+    let mut min_tensor_elems = usize::MAX;
+    let mut pos = MKKV_HEADER_BYTES;
+    for (idx, &(layer_id, lq)) in meta.layer_quants.iter().enumerate() {
+        let d = &bytes[pos..pos + desc_size];
+        let (k_len, v_len, ks_len, vs_len) = if meta.is_mixed_v2 {
+            (
+                u32::from_le_bytes([d[8], d[9], d[10], d[11]]) as usize,
+                u32::from_le_bytes([d[12], d[13], d[14], d[15]]) as usize,
+                u32::from_le_bytes([d[16], d[17], d[18], d[19]]) as usize,
+                u32::from_le_bytes([d[20], d[21], d[22], d[23]]) as usize,
+            )
+        } else {
+            (
+                u32::from_le_bytes([d[6], d[7], d[8], d[9]]) as usize,
+                u32::from_le_bytes([d[10], d[11], d[12], d[13]]) as usize,
+                u32::from_le_bytes([d[14], d[15], d[16], d[17]]) as usize,
+                u32::from_le_bytes([d[18], d[19], d[20], d[21]]) as usize,
+            )
+        };
+        pos += desc_size;
+        let k_data = &bytes[pos..pos + k_len];
+        pos += k_len;
+        let v_data = &bytes[pos..pos + v_len];
+        pos += v_len;
+        let k_scales = &bytes[pos..pos + ks_len];
+        pos += ks_len;
+        let v_scales = &bytes[pos..pos + vs_len];
+        pos += vs_len;
+        let hd = if MongrelKvScope::is_global_layer(layer_id) {
+            geom.global_head_dim
+        } else {
+            geom.local_head_dim
+        };
+        let n_el = n_tokens
+            .checked_mul(n_kv_heads)
+            .and_then(|v| v.checked_mul(hd))
+            .ok_or_else(|| MindfallError::Validation("MKKV layer element count overflow".into()))?;
+        min_tensor_elems = min_tensor_elems.min(n_el);
+        tasks.push((idx, false, k_data, k_scales, lq, n_el));
+        tasks.push((idx, true, v_data, v_scales, lq, n_el));
+    }
+    if min_tensor_elems == usize::MAX {
+        min_tensor_elems = 0;
+    }
+
+    if meta.n_layers <= 1 || min_tensor_elems < 65_536 {
+        let mut layers_k = vec![Vec::new(); meta.n_layers];
+        let mut layers_v = vec![Vec::new(); meta.n_layers];
+        for (idx, is_v, data, scales, lq, n_el) in tasks {
+            let v = dequantize_mkkv_tensor_to_f32(data, scales, lq, n_el)?;
+            if is_v {
+                layers_v[idx] = v;
+            } else {
+                layers_k[idx] = v;
+            }
+        }
+        return Ok((meta, (layers_k, layers_v)));
+    }
+
+    let max_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(tasks.len());
+    let mut chunks: Vec<Vec<BorrowTask<'_>>> = (0..max_workers).map(|_| Vec::new()).collect();
+    for (t_idx, task) in tasks.into_iter().enumerate() {
+        chunks[t_idx % max_workers].push(task);
+    }
+    let mut layers_k: Vec<Option<Vec<f32>>> = vec![None; meta.n_layers];
+    let mut layers_v: Vec<Option<Vec<f32>>> = vec![None; meta.n_layers];
+    let mut first_err: Option<MindfallError> = None;
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            match std::thread::Builder::new().spawn_scoped(s, move || {
+                let mut out = Vec::with_capacity(chunk.len());
+                for (idx, is_v, data, scales, lq, n_el) in chunk {
+                    out.push((
+                        idx,
+                        is_v,
+                        dequantize_mkkv_tensor_to_f32(data, scales, lq, n_el)?,
+                    ));
+                }
+                Ok::<_, MindfallError>(out)
+            }) {
+                Ok(h) => handles.push(h),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(MindfallError::Runtime(format!(
+                            "failed to spawn borrowed MKKV dequant worker: {e}"
+                        )));
+                    }
+                }
+            }
+        }
+        for h in handles {
+            match h.join() {
+                Ok(Ok(items)) => {
+                    for (idx, is_v, vec) in items {
+                        if is_v {
+                            layers_v[idx] = Some(vec);
+                        } else {
+                            layers_k[idx] = Some(vec);
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(MindfallError::Runtime(
+                            "borrowed MKKV dequant worker panicked".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    });
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    let final_k = layers_k
+        .into_iter()
+        .map(|o| o.ok_or_else(|| MindfallError::Runtime("missing dequantized K layer".into())))
+        .collect::<Result<Vec<_>>>()?;
+    let final_v = layers_v
+        .into_iter()
+        .map(|o| o.ok_or_else(|| MindfallError::Runtime("missing dequantized V layer".into())))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((meta, (final_k, final_v)))
+}
+
 /// Cross-check a `MemoryPageManifest` against zero-copy parsed `MkkvMetadata`.
 pub fn verify_manifest_matches_mkkv_metadata(
     manifest: &MemoryPageManifest,
@@ -2315,8 +2511,19 @@ impl MemoryPageStore {
                 .and_then(|e| e.to_str())
                 .unwrap_or("blob")
         ));
-        fs::write(&tmp, bytes)
-            .map_err(|e| MindfallError::Runtime(format!("write {}: {e}", tmp.display())))?;
+        {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)
+                .map_err(|e| MindfallError::Runtime(format!("open {}: {e}", tmp.display())))?;
+            use std::io::Write as _;
+            f.write_all(bytes)
+                .map_err(|e| MindfallError::Runtime(format!("write {}: {e}", tmp.display())))?;
+            f.sync_all()
+                .map_err(|e| MindfallError::Runtime(format!("sync {}: {e}", tmp.display())))?;
+        }
         fs::rename(&tmp, target).map_err(|e| {
             MindfallError::Runtime(format!(
                 "rename {} -> {}: {e}",
@@ -2324,6 +2531,14 @@ impl MemoryPageStore {
                 target.display()
             ))
         })?;
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let dir_f = fs::File::open(parent).map_err(|e| {
+                MindfallError::Runtime(format!("open parent {}: {e}", parent.display()))
+            })?;
+            dir_f.sync_all().map_err(|e| {
+                MindfallError::Runtime(format!("sync parent {}: {e}", parent.display()))
+            })?;
+        }
         Ok(())
     }
 
@@ -2445,6 +2660,61 @@ impl MemoryPageStore {
     }
 
     /// Load a published page and fail closed on checksum or tokenizer/model mismatch (P4.3).
+    /// Load, validate (HMAC + SHA-256 + combined checksum + MKKV metadata), and return a
+    /// single consistent snapshot of `(manifest, raw_bytes, latent_bytes)` under the
+    /// exclusive page-store lock so cartridge packing never separates auth from bytes
+    /// (Codex R15 P1-02).
+    pub fn load_verified_for_cartridge(
+        &self,
+        page_ref: &str,
+        page_hmac_key: Option<&[u8]>,
+    ) -> Result<(MemoryPageManifest, Vec<u8>, Option<Vec<u8>>)> {
+        validate_safe_ref(page_ref)?;
+        let _lock = self.acquire_page_store_lock()?;
+        let man_path = self.root.join(format!("{page_ref}.manifest.json"));
+        let man_bytes = read_bounded_file(&man_path, MAX_MKKV_BLOB_BYTES)?;
+        let manifest: MemoryPageManifest = serde_json::from_slice(&man_bytes)?;
+        if manifest.payload_reference != page_ref {
+            return Err(MindfallError::Validation(format!(
+                "manifest payload_reference '{}' != '{page_ref}'",
+                manifest.payload_reference
+            )));
+        }
+        if let Some(key) = page_hmac_key {
+            manifest.verify_hmac(key)?;
+        }
+        let raw_path = self.root.join(format!("{page_ref}.raw"));
+        let raw_bytes = read_bounded_file(&raw_path, MAX_MKKV_BLOB_BYTES)?;
+        if sha256_bytes_hex(&raw_bytes) != manifest.content_hash {
+            return Err(MindfallError::Validation(format!(
+                "page {page_ref} corrupted raw payload (SHA-256 mismatch)"
+            )));
+        }
+        let lat_path = self.root.join(format!("{page_ref}.lat"));
+        let lat_bytes = if lat_path.exists() {
+            Some(read_bounded_file(&lat_path, MAX_MKKV_BLOB_BYTES)?)
+        } else {
+            None
+        };
+        let computed = compute_combined_checksum(&raw_bytes, lat_bytes.as_deref());
+        if computed != manifest.checksum {
+            return Err(MindfallError::Validation(format!(
+                "page {page_ref} checksum mismatch: computed {computed}, manifest {}",
+                manifest.checksum
+            )));
+        }
+        if manifest.representation_kind == "mongrel_kv" {
+            let lat = lat_bytes.as_deref().ok_or_else(|| {
+                MindfallError::Validation(format!(
+                    "page {page_ref} missing required .lat blob for representation_kind='mongrel_kv'"
+                ))
+            })?;
+            let meta = inspect_mkkv_metadata(lat)?;
+            verify_manifest_matches_mkkv_metadata(&manifest, &meta)?;
+        }
+        Ok((manifest, raw_bytes, lat_bytes))
+    }
+
     pub fn load_verified(
         &self,
         page_ref: &str,
@@ -3107,10 +3377,7 @@ impl PrefixKvCacheIndex {
     /// Atomically persist the prefix index under `MemoryPageStore`'s exclusive lockfile.
     pub fn save_to_store(&self, store: &MemoryPageStore) -> Result<PathBuf> {
         let _lock = store.acquire_page_store_lock()?;
-        let target = store.root().join(PREFIX_KV_INDEX_FILENAME);
-        let bytes = serde_json::to_vec_pretty(&self.state)?;
-        MemoryPageStore::write_atomic(&target, &bytes)?;
-        Ok(target)
+        self.save_to_store_locked(store)
     }
 
     /// Load the prefix index from `MemoryPageStore` under its exclusive lockfile.
@@ -3118,6 +3385,17 @@ impl PrefixKvCacheIndex {
     /// corruption, unsupported version, or invalid `page_ref` entries.
     pub fn load_from_store(store: &MemoryPageStore) -> Result<Self> {
         let _lock = store.acquire_page_store_lock()?;
+        Self::load_from_store_locked(store)
+    }
+
+    fn save_to_store_locked(&self, store: &MemoryPageStore) -> Result<PathBuf> {
+        let target = store.root().join(PREFIX_KV_INDEX_FILENAME);
+        let bytes = serde_json::to_vec_pretty(&self.state)?;
+        MemoryPageStore::write_atomic(&target, &bytes)?;
+        Ok(target)
+    }
+
+    fn load_from_store_locked(store: &MemoryPageStore) -> Result<Self> {
         let target = store.root().join(PREFIX_KV_INDEX_FILENAME);
         if !target.exists() {
             return Ok(Self::new());
@@ -3145,7 +3423,57 @@ impl PrefixKvCacheIndex {
     }
 }
 
-/// Decoded, security-validated KV page ready for execution, with hit/rebase telemetry.
+/// Load a `MemoryPageStore`'s persisted `PrefixKvCacheIndex`, invalidate every entry
+/// referencing any memory ID in `mutated_memory_ids` for `tenant_id`, persist when any
+/// entry was evicted, and return the total number of evicted entries (Tier 1 #4).
+///
+/// Holds a single exclusive page-store lock across load, invalidate, and atomic save
+/// so concurrent syncs cannot resurrect evicted entries (Codex R15 P1-03).
+pub fn invalidate_sync_report_kv_cache(
+    store: &MemoryPageStore,
+    tenant_id: i64,
+    mutated_memory_ids: &[i64],
+) -> Result<usize> {
+    validate_positive_tenant_id(tenant_id)?;
+    if mutated_memory_ids.is_empty() {
+        return Ok(0);
+    }
+    let _lock = store.acquire_page_store_lock()?;
+    let mut idx = PrefixKvCacheIndex::load_from_store_locked(store)?;
+    let mut evicted = 0usize;
+    for &mid in mutated_memory_ids {
+        evicted += idx.invalidate_memory_revision(tenant_id, mid, None);
+    }
+    if evicted > 0 {
+        idx.save_to_store_locked(store)?;
+    }
+    Ok(evicted)
+}
+
+/// Reconcile all pending transactional `kv_invalidation_outbox` receipts for `tenant_id`
+/// against `page_store`'s persisted `PrefixKvCacheIndex`, acknowledging receipts ONLY
+/// after durable cache invalidation succeeds (Codex R15 P1-04).
+pub fn reconcile_store_kv_cache_invalidations(
+    store: &crate::store::MindfallStore,
+    page_store: &MemoryPageStore,
+    tenant_id: i64,
+) -> Result<(usize, usize)> {
+    validate_positive_tenant_id(tenant_id)?;
+    let pending = store.pending_kv_invalidation_receipts(tenant_id)?;
+    if pending.is_empty() {
+        return Ok((0, 0));
+    }
+    let outbox_ids: Vec<i64> = pending.iter().map(|&(oid, _)| oid).collect();
+    let memory_ids: Vec<i64> = pending.iter().map(|&(_, mid)| mid).collect();
+    let evicted = invalidate_sync_report_kv_cache(page_store, tenant_id, &memory_ids)?;
+    store.ack_kv_invalidation_receipts(&outbox_ids)?;
+    Ok((outbox_ids.len(), evicted))
+}
+
+static NEXT_KV_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Decoded, security-validated KV page ready for execution, sealed to its originating
+/// `MongrelKvPageSession`, scope, policy generation, and validity window (Codex R15 P1-01).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedKvPage {
     pub page_ref: String,
@@ -3160,20 +3488,78 @@ pub struct PreparedKvPage {
     pub blob_bytes: usize,
     pub layers_k_f32: Arc<Vec<Vec<f32>>>,
     pub layers_v_f32: Arc<Vec<Vec<f32>>>,
+    session_id: u64,
+    tenant_id: i64,
+    repo_id: i64,
+    policy_generation: u64,
+    valid_from_ts: i64,
+    valid_to_ts: i64,
+    is_mixed_v2: bool,
+    _sealed: (),
+}
+
+impl PreparedKvPage {
+    pub fn tenant_id(&self) -> i64 {
+        self.tenant_id
+    }
+    pub fn repo_id(&self) -> i64 {
+        self.repo_id
+    }
+    pub fn policy_generation(&self) -> u64 {
+        self.policy_generation
+    }
+    pub fn is_mixed_v2(&self) -> bool {
+        self.is_mixed_v2
+    }
 }
 
 /// Default decoded FP32 tensor cache budget inside `MongrelKvPageSession` (128 MiB).
 pub const DEFAULT_DECODED_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Cache verification policy for `MongrelKvPageSession::prepare_page`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CacheVerificationMode {
+    /// Re-read `.raw`/`.lat` and recompute SHA-256 on every call (strictest default).
+    #[default]
+    StrictDiskHash,
+    /// Opt-in fast path for warm hits: still validates manifest authorization (and HMAC
+    /// when configured) plus `(size, mtime_ns)` of both `.raw` and `.lat` against the
+    /// pinned entry, avoiding repeated multi-megabyte disk reads/SHA-256. Falls back
+    /// transparently to `StrictDiskHash` on any mismatch.
+    SessionPinnedTrusted,
+}
+
+fn file_size_and_mtime_ns(path: &Path) -> Option<(u64, i128)> {
+    let md = fs::metadata(path).ok()?;
+    let mtime = md
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some((md.len(), mtime.as_nanos() as i128))
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct CachedDecodedKv {
     ws_key: String,
     page_ref: String,
     checksum: String,
+    raw_len: u64,
+    raw_mtime_ns: i128,
+    lat_len: u64,
+    lat_mtime_ns: i128,
     cached_pos_offset: usize,
     target_pos_offset: usize,
     scope: MongrelKvScope,
     quant_label: String,
+    format_version: Option<u16>,
+    layer_quants: Option<Vec<(u16, KvQuantKind)>>,
+    meta: MkkvMetadata,
+    tenant_id: i64,
+    repo_id: i64,
+    policy_generation: u64,
+    valid_from_ts: i64,
+    valid_to_ts: i64,
     n_tokens: u32,
     blob_bytes: usize,
     decoded_bytes: usize,
@@ -3194,8 +3580,9 @@ impl CachedDecodedKv {
 /// Unified session binding `PrefixKvCacheIndex`, `WorkingSetController`,
 /// `validate_header_before_map` (`P4.2`), `plan_authorized_kv_injection_any`, and
 /// `MKKV` v1/v2 decode/dequant with a bounded, identity-pinned cached-tensor fast path.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MongrelKvPageSession {
+    session_id: u64,
     pub prefix_index: PrefixKvCacheIndex,
     pub working_set: WorkingSetController,
     decoded_cache: BTreeMap<String, CachedDecodedKv>,
@@ -3204,11 +3591,29 @@ pub struct MongrelKvPageSession {
     lru_seq: u64,
     rope_dim: usize,
     rope_base: f64,
+    verification_mode: CacheVerificationMode,
+    hmac_key: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for MongrelKvPageSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MongrelKvPageSession")
+            .field("session_id", &self.session_id)
+            .field("prefix_index", &self.prefix_index)
+            .field("working_set", &self.working_set)
+            .field("decoded_cache_len", &self.decoded_cache.len())
+            .field("decoded_cache_bytes", &self.decoded_cache_bytes)
+            .field("max_decoded_cache_bytes", &self.max_decoded_cache_bytes)
+            .field("verification_mode", &self.verification_mode)
+            .field("hmac_configured", &self.hmac_key.is_some())
+            .finish()
+    }
 }
 
 impl MongrelKvPageSession {
     pub fn new(budget: WorkingSetBudget, rope_dim: usize, rope_base: f64) -> Self {
         Self {
+            session_id: NEXT_KV_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             prefix_index: PrefixKvCacheIndex::new(),
             working_set: WorkingSetController::new(budget),
             decoded_cache: BTreeMap::new(),
@@ -3217,6 +3622,8 @@ impl MongrelKvPageSession {
             lru_seq: 0,
             rope_dim,
             rope_base,
+            verification_mode: CacheVerificationMode::StrictDiskHash,
+            hmac_key: None,
         }
     }
 
@@ -3227,6 +3634,7 @@ impl MongrelKvPageSession {
         rope_base: f64,
     ) -> Self {
         Self {
+            session_id: NEXT_KV_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             prefix_index,
             working_set: WorkingSetController::new(budget),
             decoded_cache: BTreeMap::new(),
@@ -3235,7 +3643,115 @@ impl MongrelKvPageSession {
             lru_seq: 0,
             rope_dim,
             rope_base,
+            verification_mode: CacheVerificationMode::StrictDiskHash,
+            hmac_key: None,
         }
+    }
+
+    /// Fail-closed runtime authorization check ensuring a `PreparedKvPage` originated from
+    /// this session, matches the active turn's tenant/repo/policy/validity/format, and
+    /// remains resident in both `decoded_cache` and `working_set` (Codex R15 P1-01).
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_prepared_page_for_turn(
+        &self,
+        page: &PreparedKvPage,
+        req_tenant: i64,
+        allowed_repos: Option<&std::collections::HashSet<i64>>,
+        default_repo_id: i64,
+        min_policy_gen: u64,
+        now_ns: i64,
+        require_v2: bool,
+    ) -> Result<()> {
+        validate_positive_tenant_id(req_tenant)?;
+        if page.session_id != self.session_id {
+            return Err(MindfallError::Authorization(format!(
+                "KV page {} does not belong to active MongrelKvPageSession",
+                page.page_ref
+            )));
+        }
+        if page.tenant_id != req_tenant {
+            return Err(MindfallError::Authorization(format!(
+                "KV page {} tenant {} != runtime tenant {req_tenant}",
+                page.page_ref, page.tenant_id
+            )));
+        }
+        let repo_ok = match allowed_repos {
+            Some(set) => set.contains(&page.repo_id),
+            None => page.repo_id == default_repo_id,
+        };
+        if !repo_ok {
+            return Err(MindfallError::Authorization(format!(
+                "KV page {} repo {} not authorized for runtime turn",
+                page.page_ref, page.repo_id
+            )));
+        }
+        if page.policy_generation < min_policy_gen {
+            return Err(MindfallError::Authorization(format!(
+                "KV page {} policy_generation {} revoked (min {min_policy_gen})",
+                page.page_ref, page.policy_generation
+            )));
+        }
+        if now_ns < page.valid_from_ts || now_ns > page.valid_to_ts {
+            return Err(MindfallError::Authorization(format!(
+                "KV page {} invalid at turn timestamp {now_ns} ([{}, {}])",
+                page.page_ref, page.valid_from_ts, page.valid_to_ts
+            )));
+        }
+        if require_v2 && !page.is_mixed_v2 {
+            return Err(MindfallError::Validation(format!(
+                "KV page {} is not MKKV v2 (required for latent KV injection)",
+                page.page_ref
+            )));
+        }
+        let cached = self.decoded_cache.get(&page.prefix_key).ok_or_else(|| {
+            MindfallError::Authorization(format!(
+                "KV page {} evicted from session decoded cache",
+                page.page_ref
+            ))
+        })?;
+        if cached.page_ref != page.page_ref
+            || cached.scope != page.scope
+            || cached.tenant_id != page.tenant_id
+            || cached.repo_id != page.repo_id
+            || !Arc::ptr_eq(&cached.layers_k_f32, &page.layers_k_f32)
+            || !Arc::ptr_eq(&cached.layers_v_f32, &page.layers_v_f32)
+        {
+            return Err(MindfallError::Authorization(format!(
+                "KV page {} no longer matches resident session cache entry",
+                page.page_ref
+            )));
+        }
+        if self.working_set.get(&cached.ws_key).is_none() {
+            return Err(MindfallError::Authorization(format!(
+                "KV page {} no longer resident in session working set",
+                page.page_ref
+            )));
+        }
+        // Codex R15B P1-01: Require live prefix_index membership with matching page_ref and policy floor.
+        match self.prefix_index.state.entries.get(&page.prefix_key) {
+            Some(entry)
+                if entry.page_ref == page.page_ref
+                    && entry.tenant_id == page.tenant_id
+                    && entry.repo_id == page.repo_id
+                    && entry.policy_generation >= min_policy_gen => {}
+            _ => {
+                return Err(MindfallError::Authorization(format!(
+                    "KV page {} invalidated or absent in session prefix index",
+                    page.page_ref
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Select strict disk SHA-256 re-verification (default) or opt-in trusted session pinning.
+    pub fn set_verification_mode(&mut self, mode: CacheVerificationMode) {
+        self.verification_mode = mode;
+    }
+
+    /// Configure an optional `HMAC-SHA256` key used to authenticate manifest auth/integrity fields.
+    pub fn set_hmac_key(&mut self, key: Option<Vec<u8>>) {
+        self.hmac_key = key;
     }
 
     /// Override the decoded FP32 tensor cache byte cap (evicting LRU entries immediately).
@@ -3319,8 +3835,11 @@ impl MongrelKvPageSession {
         target_pos_offset: usize,
     ) -> Result<PreparedKvPage> {
         validate_positive_tenant_id(req_tenant)?;
-        // 1. Read ONLY the manifest first and enforce authorization BEFORE touching payload bytes.
+        // 1. Read ONLY the manifest first and enforce authorization (+ optional HMAC) BEFORE touching payload bytes.
         let manifest = store.read_manifest(page_ref)?;
+        if let Some(ref key) = self.hmac_key {
+            manifest.verify_hmac(key)?;
+        }
         if manifest.principal_scope != (req_tenant, req_repo) {
             return Err(MindfallError::Authorization(format!(
                 "KV page {page_ref} scope {:?} does not match requested ({req_tenant}, {req_repo})",
@@ -3379,20 +3898,126 @@ impl MongrelKvPageSession {
             )));
         }
 
+        let raw_path = store.root().join(format!("{page_ref}.raw"));
+        let lat_path = store.root().join(format!("{page_ref}.lat"));
+
+        // 1b. Opt-in SessionPinnedTrusted warm fast path: skip multi-MB disk read/SHA-256
+        //     when manifest auth (+ HMAC if configured), checksum, and file (size, mtime_ns) match.
+        if self.verification_mode == CacheVerificationMode::SessionPinnedTrusted {
+            if let (Some((rl, rm)), Some((ll, lm))) = (
+                file_size_and_mtime_ns(&raw_path),
+                file_size_and_mtime_ns(&lat_path),
+            ) {
+                let matched_pk = self
+                    .decoded_cache
+                    .iter()
+                    .find(|(_, c)| {
+                        c.page_ref == page_ref
+                            && c.checksum == manifest.checksum
+                            && c.raw_len == rl
+                            && c.raw_mtime_ns == rm
+                            && c.lat_len == ll
+                            && c.lat_mtime_ns == lm
+                            && c.cached_pos_offset == cached_pos_offset
+                            && c.target_pos_offset == target_pos_offset
+                            && c.scope == expected_scope
+                            && match expected_quant {
+                                ExpectedPageQuant::MixedV2 => {
+                                    c.format_version == Some(MKKV_VERSION_V2)
+                                }
+                                ExpectedPageQuant::UniformV1(_) => c.format_version.is_none(),
+                            }
+                    })
+                    .map(|(pk, c)| (pk.clone(), c.format_version, c.layer_quants.clone()));
+                if let Some((_cand_pk, fv, lqs)) = matched_pk {
+                    let key_input = MongrelKvPrefixKeyInput {
+                        tenant_id: req_tenant,
+                        repo_id: req_repo,
+                        snapshot_epoch,
+                        policy_generation: min_policy_gen,
+                        ordered_revisions: vec![(
+                            manifest.memory_id,
+                            manifest.revision_id,
+                            manifest.content_hash.clone(),
+                        )],
+                        tokenizer_fingerprint: expected_tokenizer_fp.to_string(),
+                        model_fingerprint: expected_model_fp.to_string(),
+                        adapter_fingerprint: expected_adapter_fp.map(str::to_string),
+                        scope: expected_scope,
+                        quant: expected_quant.key_quant(),
+                        position_contract: manifest.position_contract.clone(),
+                        format_version: fv,
+                        layer_quants: lqs,
+                    };
+                    let pk = key_input.compute_hex()?;
+                    if self
+                        .prefix_index
+                        .lookup_by_key(&pk, Some(&mut self.working_set))
+                        .as_deref()
+                        == Some(page_ref)
+                        && self.decoded_cache.get(&pk).is_some_and(|c| {
+                            c.page_ref == page_ref
+                                && c.checksum == manifest.checksum
+                                && c.raw_len == rl
+                                && c.raw_mtime_ns == rm
+                                && c.lat_len == ll
+                                && c.lat_mtime_ns == lm
+                                && c.cached_pos_offset == cached_pos_offset
+                                && c.target_pos_offset == target_pos_offset
+                                && c.scope == expected_scope
+                        })
+                    {
+                        self.lru_seq = self.lru_seq.saturating_add(1);
+                        let seq = self.lru_seq;
+                        let cached_meta = self
+                            .decoded_cache
+                            .get(&pk)
+                            .expect("checked present above")
+                            .meta
+                            .clone();
+                        verify_manifest_matches_mkkv_metadata(&manifest, &cached_meta)?;
+                        let cached = self
+                            .decoded_cache
+                            .get_mut(&pk)
+                            .expect("checked present above");
+                        cached.lru_seq = seq;
+                        return Ok(PreparedKvPage {
+                            page_ref: page_ref.to_string(),
+                            prefix_key: pk,
+                            cache_hit: true,
+                            rebased: false,
+                            decode_dequant_ms: 0.0,
+                            rope_rebase_ms: 0.0,
+                            scope: cached.scope,
+                            quant_label: cached.quant_label.clone(),
+                            n_tokens: cached.n_tokens,
+                            blob_bytes: cached.blob_bytes,
+                            layers_k_f32: Arc::clone(&cached.layers_k_f32),
+                            layers_v_f32: Arc::clone(&cached.layers_v_f32),
+                            session_id: self.session_id,
+                            tenant_id: cached.tenant_id,
+                            repo_id: cached.repo_id,
+                            policy_generation: cached.policy_generation,
+                            valid_from_ts: cached.valid_from_ts,
+                            valid_to_ts: cached.valid_to_ts,
+                            is_mixed_v2: cached.meta.is_mixed_v2,
+                            _sealed: (),
+                        });
+                    }
+                }
+            }
+        }
+
         // 2. Read `.raw` and `.lat` with bounded File::take (no metadata-vs-read TOCTOU race).
-        let raw_bytes = read_bounded_file(
-            &store.root().join(format!("{page_ref}.raw")),
-            MAX_MKKV_BLOB_BYTES,
-        )?;
+        let raw_stat = file_size_and_mtime_ns(&raw_path).unwrap_or((0, 0));
+        let lat_stat = file_size_and_mtime_ns(&lat_path).unwrap_or((0, 0));
+        let raw_bytes = read_bounded_file(&raw_path, MAX_MKKV_BLOB_BYTES)?;
         if sha256_bytes_hex(&raw_bytes) != manifest.content_hash {
             return Err(MindfallError::Validation(format!(
                 "KV page {page_ref} corrupted raw payload (SHA-256 mismatch)"
             )));
         }
-        let lat_bytes = read_bounded_file(
-            &store.root().join(format!("{page_ref}.lat")),
-            MAX_MKKV_BLOB_BYTES,
-        )?;
+        let lat_bytes = read_bounded_file(&lat_path, MAX_MKKV_BLOB_BYTES)?;
         let recomputed_checksum = compute_combined_checksum(&raw_bytes, Some(&lat_bytes));
 
         // P4.2 header gate comparing manifest checksum against independently recomputed digest.
@@ -3454,7 +4079,7 @@ impl MongrelKvPageSession {
             quant: expected_quant.key_quant(),
             position_contract: manifest.position_contract.clone(),
             format_version,
-            layer_quants,
+            layer_quants: layer_quants.clone(),
         };
         let prefix_key = key_input.compute_hex()?;
 
@@ -3493,6 +4118,14 @@ impl MongrelKvPageSession {
                         blob_bytes: cached.blob_bytes,
                         layers_k_f32: Arc::clone(&cached.layers_k_f32),
                         layers_v_f32: Arc::clone(&cached.layers_v_f32),
+                        session_id: self.session_id,
+                        tenant_id: cached.tenant_id,
+                        repo_id: cached.repo_id,
+                        policy_generation: cached.policy_generation,
+                        valid_from_ts: cached.valid_from_ts,
+                        valid_to_ts: cached.valid_to_ts,
+                        is_mixed_v2: cached.meta.is_mixed_v2,
+                        _sealed: (),
                     });
                 }
             }
@@ -3511,16 +4144,17 @@ impl MongrelKvPageSession {
         validate_segmented_layout(&single_seg, req_tenant)?;
 
         let t_dec0 = std::time::Instant::now();
-        let blob = decode_mongrel_kv_blob(&lat_bytes)?;
-        let (mut layers_k_f32, layers_v_f32) = dequantize_mkkv_page_to_f32(&blob)?;
+        let (_meta_dec, (mut layers_k_f32, layers_v_f32)) =
+            dequantize_mkkv_bytes_to_f32(&lat_bytes)?;
         let decode_dequant_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
 
-        let global_indices: Vec<(usize, usize)> = blob
-            .layers
+        let geom = BoltKvGeometry::nemotron_bolt_e4b();
+        let global_indices: Vec<(usize, usize)> = meta
+            .layer_quants
             .iter()
             .enumerate()
-            .filter(|(_, l)| l.is_global)
-            .map(|(idx, l)| (idx, l.head_dim as usize))
+            .filter(|(_, &(lid, _))| MongrelKvScope::is_global_layer(lid))
+            .map(|(idx, _)| (idx, geom.global_head_dim))
             .collect();
 
         let delta = (target_pos_offset as i128) - (cached_pos_offset as i128);
@@ -3542,13 +4176,13 @@ impl MongrelKvPageSession {
             &key_input,
             page_ref,
             lat_bytes.len(),
-            blob.n_tokens,
+            meta.n_tokens,
             Some(&mut self.working_set),
         )?;
         self.prune_evicted_decoded();
 
         let ws_key = PrefixKvCacheIndex::ws_cache_key(req_tenant, req_repo, &prefix_key);
-        let quant_label = blob.effective_quant_str().to_string();
+        let quant_label = meta.effective_quant_str().to_string();
         let decoded_bytes = CachedDecodedKv::estimate_bytes(&layers_k_f32, &layers_v_f32);
         let layers_k_arc = Arc::new(layers_k_f32);
         let layers_v_arc = Arc::new(layers_v_f32);
@@ -3561,11 +4195,23 @@ impl MongrelKvPageSession {
                     ws_key,
                     page_ref: page_ref.to_string(),
                     checksum: recomputed_checksum,
+                    raw_len: raw_stat.0,
+                    raw_mtime_ns: raw_stat.1,
+                    lat_len: lat_stat.0,
+                    lat_mtime_ns: lat_stat.1,
                     cached_pos_offset,
                     target_pos_offset,
-                    scope: blob.scope,
+                    scope: meta.scope,
                     quant_label: quant_label.clone(),
-                    n_tokens: blob.n_tokens,
+                    format_version,
+                    layer_quants,
+                    meta: meta.clone(),
+                    tenant_id: req_tenant,
+                    repo_id: req_repo,
+                    policy_generation: manifest.policy_generation,
+                    valid_from_ts: manifest.valid_from_ts,
+                    valid_to_ts: manifest.valid_to_ts,
+                    n_tokens: meta.n_tokens,
                     blob_bytes: lat_bytes.len(),
                     decoded_bytes,
                     lru_seq: self.lru_seq,
@@ -3583,12 +4229,20 @@ impl MongrelKvPageSession {
             rebased,
             decode_dequant_ms,
             rope_rebase_ms,
-            scope: blob.scope,
+            scope: meta.scope,
             quant_label,
-            n_tokens: blob.n_tokens,
+            n_tokens: meta.n_tokens,
             blob_bytes: lat_bytes.len(),
             layers_k_f32: layers_k_arc,
             layers_v_f32: layers_v_arc,
+            session_id: self.session_id,
+            tenant_id: req_tenant,
+            repo_id: req_repo,
+            policy_generation: manifest.policy_generation,
+            valid_from_ts: manifest.valid_from_ts,
+            valid_to_ts: manifest.valid_to_ts,
+            is_mixed_v2: meta.is_mixed_v2,
+            _sealed: (),
         })
     }
 }
@@ -3866,6 +4520,7 @@ mod tests {
             position_contract: "abs_rope_sw512".into(),
             payload_reference: "p_arc".into(),
             checksum,
+            manifest_hmac_hex: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let store = MemoryPageStore::open(dir.path()).unwrap();
@@ -4036,5 +4691,478 @@ mod tests {
             empty_err.to_string().contains("position_contract"),
             "expected position_contract error, got {empty_err}"
         );
+    }
+
+    #[test]
+    fn dequantize_mkkv_bytes_matches_decoded_bit_exact_v1_and_v2() {
+        let scope = MongrelKvScope::Fa5To23GlobalOnly;
+        let n_tokens = 128u32;
+        let n_kv_heads = 2u16;
+        let geom = BoltKvGeometry::nemotron_bolt_e4b();
+        let make_vals = |seed_init: u64, n: usize| -> Vec<f32> {
+            let mut s = seed_init;
+            (0..n)
+                .map(|_| {
+                    s = s
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (((s >> 40) as f32) / (1u32 << 24) as f32 - 0.5) * 1.4
+                })
+                .collect()
+        };
+
+        for q in [
+            KvQuantKind::Bf16,
+            KvQuantKind::Int8Group32,
+            KvQuantKind::Int4Group32,
+        ] {
+            let mut layers = Vec::new();
+            for (li, &lid) in scope.layer_ids().iter().enumerate() {
+                let hd = geom.global_head_dim as u16;
+                let n_el = (n_tokens as usize) * (n_kv_heads as usize) * (hd as usize);
+                let (k_data, k_scales_f16) =
+                    quantize_tensor_to_mkkv(&make_vals(0x100 + li as u64, n_el), q).unwrap();
+                let (v_data, v_scales_f16) =
+                    quantize_tensor_to_mkkv(&make_vals(0x200 + li as u64, n_el), q).unwrap();
+                layers.push(MongrelKvLayerBlob {
+                    layer_id: lid,
+                    head_dim: hd,
+                    is_global: true,
+                    quant: None,
+                    k_data,
+                    v_data,
+                    k_scales_f16,
+                    v_scales_f16,
+                });
+            }
+            let wire = encode_mongrel_kv_blob(&MongrelKvPageBlob {
+                scope,
+                quant: q,
+                group_size: q.group_size(),
+                n_tokens,
+                n_kv_heads,
+                is_mixed_v2: false,
+                layers,
+            })
+            .unwrap();
+            let decoded = decode_mongrel_kv_blob(&wire).unwrap();
+            let (k_ref, v_ref) = dequantize_mkkv_page_to_f32(&decoded).unwrap();
+            let (meta, (k_fast, v_fast)) = dequantize_mkkv_bytes_to_f32(&wire).unwrap();
+            assert!(!meta.is_mixed_v2);
+            assert_eq!(meta.quant, q);
+            for li in 0..k_ref.len() {
+                assert_eq!(
+                    k_ref[li].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    k_fast[li].iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    v_ref[li].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    v_fast[li].iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
+            }
+        }
+
+        for (l23_q, rest_q) in [
+            (KvQuantKind::Int8Group32, KvQuantKind::Int4Group32),
+            (KvQuantKind::Bf16, KvQuantKind::Int8Group32),
+        ] {
+            let mut layers = Vec::new();
+            for (li, &lid) in scope.layer_ids().iter().enumerate() {
+                let lq = if lid == 23 { l23_q } else { rest_q };
+                let hd = geom.global_head_dim as u16;
+                let n_el = (n_tokens as usize) * (n_kv_heads as usize) * (hd as usize);
+                let (k_data, k_scales_f16) =
+                    quantize_tensor_to_mkkv(&make_vals(0x300 + li as u64, n_el), lq).unwrap();
+                let (v_data, v_scales_f16) =
+                    quantize_tensor_to_mkkv(&make_vals(0x400 + li as u64, n_el), lq).unwrap();
+                layers.push(MongrelKvLayerBlob {
+                    layer_id: lid,
+                    head_dim: hd,
+                    is_global: true,
+                    quant: Some(lq),
+                    k_data,
+                    v_data,
+                    k_scales_f16,
+                    v_scales_f16,
+                });
+            }
+            let wire = encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+                scope,
+                quant: KvQuantKind::Bf16,
+                group_size: 0,
+                n_tokens,
+                n_kv_heads,
+                is_mixed_v2: true,
+                layers,
+            })
+            .unwrap();
+            let decoded = decode_mongrel_kv_blob(&wire).unwrap();
+            let (k_ref, v_ref) = dequantize_mkkv_page_to_f32(&decoded).unwrap();
+            let (meta, (k_fast, v_fast)) = dequantize_mkkv_bytes_to_f32(&wire).unwrap();
+            assert!(meta.is_mixed_v2);
+            for li in 0..k_ref.len() {
+                assert_eq!(
+                    k_ref[li].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    k_fast[li].iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    v_ref[li].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    v_fast[li].iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn session_pinned_trusted_and_manifest_hmac_fail_closed() {
+        let scope = MongrelKvScope::Fa5To23GlobalOnly;
+        let n_tokens = 32u32;
+        let geom = BoltKvGeometry::nemotron_bolt_e4b();
+        let mut layers = Vec::new();
+        for &lid in scope.layer_ids() {
+            let lq = if lid == 23 {
+                KvQuantKind::Int8Group32
+            } else {
+                KvQuantKind::Int4Group32
+            };
+            let n_el = (n_tokens as usize) * geom.global_nkv * geom.global_head_dim;
+            let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&vec![0.25f32; n_el], lq).unwrap();
+            let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&vec![-0.5f32; n_el], lq).unwrap();
+            layers.push(MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim: geom.global_head_dim as u16,
+                is_global: true,
+                quant: Some(lq),
+                k_data,
+                v_data,
+                k_scales_f16,
+                v_scales_f16,
+            });
+        }
+        let wire = encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+            scope,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens,
+            n_kv_heads: geom.global_nkv as u16,
+            is_mixed_v2: true,
+            layers,
+        })
+        .unwrap();
+        let raw = b"trusted hmac test body".to_vec();
+        let checksum = compute_combined_checksum(&raw, Some(&wire));
+        let key = b"super-secret-page-hmac-key-32b!!".to_vec();
+        let wrong_key = b"wrong-secret-page-hmac-key-32b!!".to_vec();
+        let mut manifest = MemoryPageManifest {
+            memory_id: 77,
+            revision_id: 1,
+            parent_id: None,
+            lineage_id: 77,
+            principal_scope: (1, 1),
+            policy_generation: 3,
+            transaction_generation: 1,
+            valid_from_ts: 1,
+            valid_to_ts: i64::MAX,
+            content_hash: sha256_bytes_hex(&raw),
+            source_byte_ranges: vec![(0, raw.len())],
+            tokenizer_fingerprint: "tok-h".into(),
+            token_ids: vec![1, 2],
+            byte_token_map: vec![],
+            embedder_fingerprint: "emb-h".into(),
+            representation_kind: "mongrel_kv".into(),
+            model_fingerprint: "bolt-h".into(),
+            adapter_fingerprint: None,
+            layer_set: scope.layer_ids().to_vec(),
+            shape: vec![4, n_tokens as usize, geom.global_nkv],
+            dtype: "mixed_v2".into(),
+            quantization: "mixed_v2".into(),
+            position_contract: "abs_rope_sw512".into(),
+            payload_reference: "p_hmac".into(),
+            checksum,
+            manifest_hmac_hex: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryPageStore::open(dir.path()).unwrap();
+
+        // Unsigned manifest must fail closed when session requires HMAC.
+        store
+            .stage_and_publish(
+                &manifest,
+                &PagePayload {
+                    raw_bytes: raw.clone(),
+                    latent_blob: Some(wire.clone()),
+                },
+            )
+            .unwrap();
+        let mut session = MongrelKvPageSession::new(
+            WorkingSetBudget {
+                max_bytes: 4 * 1024 * 1024,
+                max_entries: 8,
+            },
+            128,
+            1_000_000.0,
+        );
+        session.set_hmac_key(Some(key.clone()));
+        assert!(session
+            .prepare_page(
+                &store,
+                "p_hmac",
+                1,
+                1,
+                1,
+                3,
+                100,
+                "tok-h",
+                "bolt-h",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                32,
+            )
+            .is_err());
+
+        // Sign manifest and publish under a fresh page_ref -> valid key passes; wrong key fails; tampered fields fail.
+        manifest.payload_reference = "p_hmac_signed".into();
+        manifest.sign_hmac(&key).unwrap();
+        manifest.verify_hmac(&key).unwrap();
+        assert!(manifest.verify_hmac(&wrong_key).is_err());
+        let mut tampered_scope = manifest.clone();
+        tampered_scope.principal_scope = (2, 1);
+        assert!(tampered_scope.verify_hmac(&key).is_err());
+        let mut tampered_pol = manifest.clone();
+        tampered_pol.policy_generation = 99;
+        assert!(tampered_pol.verify_hmac(&key).is_err());
+        let mut tampered_chk = manifest.clone();
+        tampered_chk.checksum = "f".repeat(64);
+        assert!(tampered_chk.verify_hmac(&key).is_err());
+
+        store
+            .stage_and_publish(
+                &manifest,
+                &PagePayload {
+                    raw_bytes: raw.clone(),
+                    latent_blob: Some(wire.clone()),
+                },
+            )
+            .unwrap();
+        let cold = session
+            .prepare_page(
+                &store,
+                "p_hmac_signed",
+                1,
+                1,
+                1,
+                3,
+                100,
+                "tok-h",
+                "bolt-h",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                32,
+            )
+            .unwrap();
+        assert!(!cold.cache_hit);
+
+        session.set_verification_mode(CacheVerificationMode::SessionPinnedTrusted);
+        let warm = session
+            .prepare_page(
+                &store,
+                "p_hmac_signed",
+                1,
+                1,
+                1,
+                3,
+                100,
+                "tok-h",
+                "bolt-h",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                32,
+            )
+            .unwrap();
+        assert!(warm.cache_hit);
+        assert!(!warm.rebased);
+        assert!(Arc::ptr_eq(&cold.layers_k_f32, &warm.layers_k_f32));
+        assert!(Arc::ptr_eq(&cold.layers_v_f32, &warm.layers_v_f32));
+
+        // Wrong HMAC key rejects even in SessionPinnedTrusted mode.
+        session.set_hmac_key(Some(wrong_key));
+        assert!(session
+            .prepare_page(
+                &store,
+                "p_hmac_signed",
+                1,
+                1,
+                1,
+                3,
+                100,
+                "tok-h",
+                "bolt-h",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                32,
+            )
+            .is_err());
+        session.set_hmac_key(Some(key));
+
+        // Modifying `.raw` size triggers fallback to StrictDiskHash -> fails closed.
+        std::fs::write(
+            dir.path().join("p_hmac_signed.raw"),
+            b"longer tampered raw payload",
+        )
+        .unwrap();
+        assert!(session
+            .prepare_page(
+                &store,
+                "p_hmac_signed",
+                1,
+                1,
+                1,
+                3,
+                100,
+                "tok-h",
+                "bolt-h",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                32,
+            )
+            .is_err());
+
+        // Restore `.raw`, then change `.lat` size -> fails closed.
+        std::fs::write(dir.path().join("p_hmac_signed.raw"), &raw).unwrap();
+        let mut bigger_lat = wire.clone();
+        bigger_lat.push(0xAA);
+        std::fs::write(dir.path().join("p_hmac_signed.lat"), bigger_lat).unwrap();
+        assert!(session
+            .prepare_page(
+                &store,
+                "p_hmac_signed",
+                1,
+                1,
+                1,
+                3,
+                100,
+                "tok-h",
+                "bolt-h",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                32,
+            )
+            .is_err());
+
+        // Codex R15 P2-01: Debug formatting MUST NOT expose HMAC secret bytes.
+        let dbg = format!("{session:?}");
+        assert!(dbg.contains("hmac_configured: true"));
+        assert!(!dbg.contains("super-secret"));
+        assert!(!dbg.contains("115, 117, 112"));
+
+        // Codex R15 P2-02: SessionPinnedTrusted rejects tampered manifest.shape.
+        std::fs::write(dir.path().join("p_hmac_signed.lat"), &wire).unwrap();
+        let mut bad_shape = manifest.clone();
+        bad_shape.payload_reference = "p_bad_shape".into();
+        bad_shape.shape = vec![99, 99, 99];
+        bad_shape.manifest_hmac_hex = None;
+        let dir_s = tempfile::tempdir().unwrap();
+        let store_s = MemoryPageStore::open(dir_s.path()).unwrap();
+        store_s
+            .stage_and_publish(
+                &bad_shape,
+                &PagePayload {
+                    raw_bytes: raw.clone(),
+                    latent_blob: Some(wire.clone()),
+                },
+            )
+            .unwrap();
+        let mut sess_s = MongrelKvPageSession::new(
+            WorkingSetBudget {
+                max_bytes: 4 * 1024 * 1024,
+                max_entries: 8,
+            },
+            128,
+            1_000_000.0,
+        );
+        // Valid page first under p_shape_ok, then overwrite only manifest.shape on disk.
+        let mut ok_shape = bad_shape;
+        ok_shape.payload_reference = "p_shape_ok".into();
+        ok_shape.shape = vec![4, n_tokens as usize, geom.global_nkv];
+        store_s
+            .stage_and_publish(
+                &ok_shape,
+                &PagePayload {
+                    raw_bytes: raw.clone(),
+                    latent_blob: Some(wire.clone()),
+                },
+            )
+            .unwrap();
+        sess_s
+            .prepare_page(
+                &store_s,
+                "p_shape_ok",
+                1,
+                1,
+                1,
+                3,
+                100,
+                "tok-h",
+                "bolt-h",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                32,
+            )
+            .unwrap();
+        sess_s.set_verification_mode(CacheVerificationMode::SessionPinnedTrusted);
+        let mut tampered_shape = ok_shape.clone();
+        tampered_shape.shape = vec![99, n_tokens as usize, geom.global_nkv];
+        std::fs::write(
+            dir_s.path().join("p_shape_ok.manifest.json"),
+            serde_json::to_vec(&tampered_shape).unwrap(),
+        )
+        .unwrap();
+        assert!(sess_s
+            .prepare_page(
+                &store_s,
+                "p_shape_ok",
+                1,
+                1,
+                1,
+                3,
+                100,
+                "tok-h",
+                "bolt-h",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                32,
+            )
+            .is_err());
+
+        // Codex R15 P1-02: load_verified_for_cartridge binds auth + payload bytes under one lock.
+        let key_c = b"super-secret-page-hmac-key-32b!!";
+        let (m_ok, r_ok, l_ok) = store
+            .load_verified_for_cartridge("p_hmac_signed", Some(key_c))
+            .unwrap();
+        assert_eq!(m_ok.payload_reference, "p_hmac_signed");
+        assert_eq!(r_ok, raw);
+        assert_eq!(l_ok.as_deref(), Some(wire.as_slice()));
+        let mut swapped = wire.clone();
+        swapped[MKKV_HEADER_BYTES + 24] ^= 0xFF;
+        std::fs::write(dir.path().join("p_hmac_signed.lat"), swapped).unwrap();
+        assert!(store
+            .load_verified_for_cartridge("p_hmac_signed", Some(key_c))
+            .is_err());
     }
 }

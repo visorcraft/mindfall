@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{MindfallError, Result};
+use crate::ledger::{constant_time_eq, hmac_sha256_hex};
 
 pub const CARTRIDGE_FORMAT_VERSION: u32 = 1;
 
@@ -29,6 +30,51 @@ pub struct CartridgeHeader {
     pub embedder_fingerprint: String,
     pub entry_count: usize,
     pub payload_sha256: String,
+    /// Optional `HMAC-SHA256` authenticating all header fields (and transitively `payload_sha256`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cartridge_hmac_hex: Option<String>,
+}
+
+impl CartridgeHeader {
+    fn canonical_signing_bytes(&self) -> Result<Vec<u8>> {
+        let mut unsigned = self.clone();
+        unsigned.cartridge_hmac_hex = None;
+        Ok(serde_json::to_vec(&unsigned)?)
+    }
+
+    pub fn sign_hmac(&mut self, key: &[u8]) -> Result<()> {
+        if key.is_empty() {
+            return Err(MindfallError::Validation(
+                "cartridge HMAC key must not be empty".into(),
+            ));
+        }
+        let msg = self.canonical_signing_bytes()?;
+        self.cartridge_hmac_hex = Some(hmac_sha256_hex(key, &msg));
+        Ok(())
+    }
+
+    pub fn verify_hmac(&self, key: &[u8]) -> Result<()> {
+        if key.is_empty() {
+            return Err(MindfallError::Validation(
+                "cartridge HMAC key must not be empty".into(),
+            ));
+        }
+        let Some(ref tag) = self.cartridge_hmac_hex else {
+            return Err(MindfallError::Authorization(format!(
+                "cartridge '{}' missing required cartridge_hmac_hex signature",
+                self.cartridge_id
+            )));
+        };
+        let msg = self.canonical_signing_bytes()?;
+        let expected = hmac_sha256_hex(key, &msg);
+        if !constant_time_eq(tag.as_bytes(), expected.as_bytes()) {
+            return Err(MindfallError::Authorization(format!(
+                "cartridge '{}' HMAC-SHA256 authentication failed",
+                self.cartridge_id
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Complete portable hot-memory cartridge bundle (P6.4).
@@ -74,11 +120,38 @@ pub fn pack_hot_cartridge(
     model_fp: impl Into<String>,
     tokenizer_fp: impl Into<String>,
     embedder_fp: impl Into<String>,
+    entries: Vec<CartridgeEntry>,
+) -> Result<Vec<u8>> {
+    pack_hot_cartridge_signed(
+        cartridge_id,
+        tenant_id,
+        repo_id,
+        policy_generation,
+        model_fp,
+        tokenizer_fp,
+        embedder_fp,
+        entries,
+        None,
+    )
+}
+
+/// Canonically sort entries, hash their contents, optionally sign the header with
+/// `HMAC-SHA256`, and serialize a versioned hot-memory cartridge bundle.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_hot_cartridge_signed(
+    cartridge_id: impl Into<String>,
+    tenant_id: i64,
+    repo_id: i64,
+    policy_generation: u64,
+    model_fp: impl Into<String>,
+    tokenizer_fp: impl Into<String>,
+    embedder_fp: impl Into<String>,
     mut entries: Vec<CartridgeEntry>,
+    hmac_key: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     entries.sort_by_key(|e| (e.memory_id, e.revision_ts));
     let payload_sha256 = compute_entries_sha256(&entries);
-    let header = CartridgeHeader {
+    let mut header = CartridgeHeader {
         format_version: CARTRIDGE_FORMAT_VERSION,
         cartridge_id: cartridge_id.into(),
         tenant_id,
@@ -89,7 +162,11 @@ pub fn pack_hot_cartridge(
         embedder_fingerprint: embedder_fp.into(),
         entry_count: entries.len(),
         payload_sha256,
+        cartridge_hmac_hex: None,
     };
+    if let Some(key) = hmac_key {
+        header.sign_hmac(key)?;
+    }
     let bundle = HotMemoryCartridge { header, entries };
     Ok(serde_json::to_vec(&bundle)?)
 }
@@ -106,8 +183,36 @@ pub fn unpack_and_verify_cartridge(
     expected_tokenizer_fp: &str,
     expected_embedder_fp: &str,
 ) -> Result<HotMemoryCartridge> {
+    unpack_and_verify_cartridge_with_key(
+        bytes,
+        expected_tenant,
+        expected_repo,
+        min_policy_gen,
+        expected_model_fp,
+        expected_tokenizer_fp,
+        expected_embedder_fp,
+        None,
+    )
+}
+
+/// Same as `unpack_and_verify_cartridge`, additionally requiring and verifying a
+/// valid `HMAC-SHA256` signature when `hmac_key` is `Some`.
+#[allow(clippy::too_many_arguments)]
+pub fn unpack_and_verify_cartridge_with_key(
+    bytes: &[u8],
+    expected_tenant: i64,
+    expected_repo: i64,
+    min_policy_gen: u64,
+    expected_model_fp: &str,
+    expected_tokenizer_fp: &str,
+    expected_embedder_fp: &str,
+    hmac_key: Option<&[u8]>,
+) -> Result<HotMemoryCartridge> {
     let bundle: HotMemoryCartridge = serde_json::from_slice(bytes)?;
     let h = &bundle.header;
+    if let Some(key) = hmac_key {
+        h.verify_hmac(key)?;
+    }
     if h.format_version != CARTRIDGE_FORMAT_VERSION {
         return Err(MindfallError::Validation(format!(
             "unsupported cartridge format_version {}",
