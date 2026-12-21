@@ -198,7 +198,7 @@ def _extract_cf_examples(
     if bank:
         validate_v5_row_eligibility(rows, bank, expected_split="train")
 
-    positive_conds = frozenset({"current_a", "historical_a", "override_b"})
+    positive_conds = frozenset({"current_a", "historical_a", "override_b", "alt_c"})
     abstain_conds = frozenset({"retire_b", "unauthorized", "neg_unrelated_doc"})
     examples: List[Dict[str, str]] = []
     for row in rows:
@@ -240,7 +240,7 @@ def _extract_cf_examples(
                     raise ValueError(
                         f"Counterfactual row id={row.get('id')} cond={cond!r} doc id={did} invalid state={state!r}"
                     )
-            elif cond == "override_b":
+            elif cond in ("override_b", "alt_c"):
                 if state != "active":
                     raise ValueError(
                         f"Counterfactual row id={row.get('id')} cond={cond!r} doc id={did} must be active (got {state!r})"

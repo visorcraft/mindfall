@@ -5450,6 +5450,16 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             cf_p.write_text(json.dumps({"id": "r3", "condition": "override_b", "question": "q?", "eligible_ids": [100, 101, 102, 103, 104, 105], "gold_doc_id": 105, "answer": "a", "split": "train"}) + "\n", encoding="utf-8")
             with self.assertRaises(ValueError):
                 mkv_lora._extract_cf_examples(cf_p, bank_p)
+            # alt_c condition passes when eligible doc is active, and fails closed when superseded.
+            bank_p.write_text(json.dumps(bank_rec) + "\n", encoding="utf-8")
+            cf_p.write_text(json.dumps({"id": "r4", "condition": "alt_c", "question": "q?", "eligible_ids": [10], "gold_doc_id": 10, "answer": "a", "split": "train"}) + "\n", encoding="utf-8")
+            alt_c_rows = mkv_lora._extract_cf_examples(cf_p, bank_p)
+            self.assertEqual(len(alt_c_rows), 1)
+            self.assertEqual(alt_c_rows[0]["source"], "cf:alt_c")
+            bad_state = dict(bank_rec, state="superseded")
+            bank_p.write_text(json.dumps(bad_state) + "\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                mkv_lora._extract_cf_examples(cf_p, bank_p)
 
         # P1-03: missing CF path & invalid cf_mix_ratio fail closed.
         with self.assertRaises(FileNotFoundError):
