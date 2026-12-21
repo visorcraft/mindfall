@@ -31,7 +31,10 @@ use crate::protocol::{
 use crate::reranker::Reranker;
 use crate::store::{MindfallSearch, MindfallStore};
 use crate::tokenizer::{encode_boosted_sparse_terms, tokenize_code};
-use crate::verifier::{verify_answer, TurnEvidenceMap, VerificationReport, VerifierPolicy};
+use crate::verifier::{
+    verify_answer, CitationAllowlistTrie, CitationTrieAudit, TurnEvidenceMap, VerificationReport,
+    VerifierPolicy,
+};
 
 /// Token identifier compatible with `llama.cpp`'s `llama_token` (`int32_t`).
 pub type LlamaToken = i32;
@@ -1377,6 +1380,9 @@ pub struct RuntimeConfig {
     pub allow_retire: bool,
     /// Per-turn cap on model-emitted `<mem_retire>` operations to prevent mass deletion.
     pub max_retires_per_turn: usize,
+    /// When `true`, block model-emitted `<mem_write>`, `<mem_supersede>`, and
+    /// `<mem_retire>` operations on prompts that lack explicit write intent (default `false`).
+    pub strict_write_intent: bool,
     /// When `true`, assign monotonic turn-local ordinal citation aliases `[1]`, `[2]`, ... (P1.6).
     pub enable_ordinal_aliases: bool,
     /// When `true`, run deterministic post-generation evidence verification (P1.5).
@@ -1410,6 +1416,7 @@ impl Default for RuntimeConfig {
             allow_mutations: true,
             allow_retire: false,
             max_retires_per_turn: 2,
+            strict_write_intent: false,
             enable_ordinal_aliases: false,
             verify_post_generation: false,
             record_utility_feedback: false,
@@ -1442,6 +1449,8 @@ pub struct RuntimeTurnOutput {
     pub final_kv_position: usize,
     /// Optional deterministic post-generation verification report (P1.5).
     pub verification: Option<VerificationReport>,
+    /// Optional citation allowlist trie audit (including fail-closed comma-group repairs).
+    pub citation_trie_audit: Option<CitationTrieAudit>,
     /// Turn-local ordinal alias mapping (`alias -> memory_id`) when populated (P1.6).
     pub alias_map: BTreeMap<u32, i64>,
 }
@@ -1659,6 +1668,8 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let turn_id = format!("rt-{}-{}-{}", std::process::id(), turn_seq, frozen_read_ts);
         let turn_op_ordinal = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let mut evidence_map = TurnEvidenceMap::new();
+        let has_write_intent = !self.config.strict_write_intent || prompt_has_write_intent(prompt);
+        const MAX_STRICT_WRITE_REFUSALS_PER_TURN: usize = 3;
 
         let mut full_transcript = String::new();
         let mut final_answer = String::new();
@@ -1666,6 +1677,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let mut events = Vec::new();
         let mut tokens_generated = 0usize;
         let mut retires_this_turn = 0usize;
+        let mut refused_write_intent_ops = 0usize;
 
         while tokens_generated < self.config.max_tokens {
             let Some(tok) = self.backend.sample_next_token()? else {
@@ -1742,6 +1754,14 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                         Arc::clone(&turn_op_ordinal),
                     );
 
+                    let is_strict_write_refusal = self.config.strict_write_intent
+                        && !has_write_intent
+                        && matches!(
+                            &span.op,
+                            MemoryControlOp::Write(_)
+                                | MemoryControlOp::Supersede(_)
+                                | MemoryControlOp::Retire(_)
+                        );
                     let exec_res = match &span.op {
                         MemoryControlOp::Write(_) | MemoryControlOp::Supersede(_)
                             if !self.config.allow_mutations =>
@@ -1756,6 +1776,21 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             Err(MindfallError::Authorization(
                                 "memory retirement is disabled in this runtime".into(),
                             ))
+                        }
+                        _ if is_strict_write_refusal => {
+                            refused_write_intent_ops += 1;
+                            let op_name = match &span.op {
+                                MemoryControlOp::Write(_) => "write",
+                                MemoryControlOp::Supersede(_) => "supersede",
+                                MemoryControlOp::Retire(_) => "retire",
+                                _ => "mutation",
+                            };
+                            eprintln!(
+                                "[mindfall_runtime] refused mutation op={op_name} reason=no_write_intent count={refused_write_intent_ops}"
+                            );
+                            Err(MindfallError::Authorization(format!(
+                                "strict_write_intent blocked {op_name}: prompt lacks explicit write intent; use <mem_query> or answer directly"
+                            )))
                         }
                         MemoryControlOp::Retire(_)
                             if retires_this_turn >= self.config.max_retires_per_turn =>
@@ -1854,6 +1889,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                         injected_tokens: injected_count,
                         kv_position_after: self.backend.kv_position(),
                     });
+                    if is_strict_write_refusal
+                        && refused_write_intent_ops >= MAX_STRICT_WRITE_REFUSALS_PER_TURN
+                    {
+                        break;
+                    }
                 }
                 Ok(None) => {
                     if !has_partial_control_tag(&pending) && !pending.is_empty() {
@@ -1884,7 +1924,21 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         if !pending.is_empty() {
             final_answer.push_str(&pending);
         }
-        let final_answer = sanitize_final_answer(&final_answer);
+        let mut final_answer = sanitize_final_answer(&final_answer);
+        let citation_trie_audit = if self.config.verify_post_generation
+            || !evidence_map.is_empty()
+            || final_answer.contains("[mem:")
+        {
+            let retained_ids: Vec<i64> = evidence_map.entries().map(|e| e.memory_id).collect();
+            let trie = CitationAllowlistTrie::from_retained_ids(&retained_ids);
+            let (repaired_answer, audit) = trie.audit_and_repair_citations(&final_answer);
+            if !audit.repaired_groups.is_empty() {
+                final_answer = repaired_answer;
+            }
+            Some(audit)
+        } else {
+            None
+        };
         let verification = if self.config.verify_post_generation {
             Some(verify_answer(
                 &final_answer,
@@ -1923,9 +1977,97 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             kv_tokens_ingested,
             final_kv_position: self.backend.kv_position(),
             verification,
+            citation_trie_audit,
             alias_map,
         })
     }
+}
+
+/// Conservative word-boundary detector for explicit memory-mutation intent in a user prompt.
+/// Used by `RuntimeConfig::strict_write_intent` to block spurious `<mem_write>`,
+/// `<mem_supersede>`, and `<mem_retire>` emissions on pure read/lookup prompts.
+pub fn prompt_has_write_intent(prompt: &str) -> bool {
+    let words: Vec<String> = prompt
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '\''))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    if words.is_empty() {
+        return false;
+    }
+
+    const NEGATIONS: &[&str] = &["not", "don't", "dont", "never", "without", "no", "avoid"];
+    const NOUN_MODIFIERS: &[&str] = &[
+        "the", "a", "an", "any", "this", "that", "old", "previous", "prior", "stored", "saved",
+        "latest", "active", "existing", "last", "new",
+    ];
+    const EXPLICIT_VERBS: &[&str] = &[
+        "remember",
+        "save",
+        "store",
+        "persist",
+        "memorize",
+        "write",
+        "update",
+        "supersede",
+        "replace",
+        "overwrite",
+        "forget",
+        "retire",
+        "delete",
+    ];
+
+    for (i, word) in words.iter().enumerate() {
+        let is_verb = EXPLICIT_VERBS.contains(&word.as_str());
+        let is_record_cmd = word == "record";
+        let is_note_phrase = word == "note"
+            && words
+                .get(i + 1)
+                .is_some_and(|next| matches!(next.as_str(), "that" | "this"));
+        let is_keep_in_mind = word == "keep"
+            && words.get(i + 1).map(String::as_str) == Some("in")
+            && words.get(i + 2).map(String::as_str) == Some("mind");
+        let is_add_memory = word == "add"
+            && words
+                .get(i + 1)
+                .is_some_and(|n| matches!(n.as_str(), "a" | "to" | "this"))
+            && words
+                .get(i + 2)
+                .is_some_and(|n| matches!(n.as_str(), "memory" | "note" | "fact"));
+
+        if !(is_verb || is_record_cmd || is_note_phrase || is_keep_in_mind || is_add_memory) {
+            continue;
+        }
+
+        // Skip negated phrases like "do not save", "don't write", "never store".
+        let prev_window_start = i.saturating_sub(2);
+        if words[prev_window_start..i]
+            .iter()
+            .any(|p| NEGATIONS.contains(&p.as_str()))
+        {
+            continue;
+        }
+
+        // Skip "how to <verb>" / "how do i <verb>" instructional questions.
+        if i >= 2 && words[i - 2] == "how" && matches!(words[i - 1].as_str(), "to" | "do") {
+            continue;
+        }
+        if i >= 3 && words[i - 3] == "how" && words[i - 2] == "do" && words[i - 1] == "i" {
+            continue;
+        }
+
+        // Skip noun uses of "record" / "update" / "write" preceded by articles/modifiers
+        // (e.g., "the latest record", "the update loop").
+        if matches!(word.as_str(), "record" | "update" | "write" | "store")
+            && i > 0
+            && NOUN_MODIFIERS.contains(&words[i - 1].as_str())
+        {
+            continue;
+        }
+
+        return true;
+    }
+    false
 }
 
 /// Strip model-emitted `<mem_result>...</mem_result>`, `<mem_result/>`, and any

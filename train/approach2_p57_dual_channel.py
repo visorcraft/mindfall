@@ -1355,6 +1355,47 @@ def _run_locked_120_suite(
     layer_bits_specs: Optional[Sequence[Tuple[str, Dict[int, int]]]] = None,
     checkpoint_every: int = 20,
 ) -> Dict[str, Any]:
+    resolved_scopes: List[str] = []
+    for raw_sk in (suite2_scopes if suite2_scopes else [scope_name]):
+        s_key = str(raw_sk).strip()
+        if s_key not in SCOPE_LAYERS:
+            raise ValueError(f"Unknown Suite 2 scope {s_key!r}; expected one of {sorted(SCOPE_LAYERS)}")
+        if s_key not in resolved_scopes:
+            resolved_scopes.append(s_key)
+    if l22_doc_bias is not None and not math.isfinite(float(l22_doc_bias)):
+        raise ValueError(f"l22_doc_bias must be finite, got {l22_doc_bias!r}")
+    primary_scope_key = resolved_scopes[0]
+    primary_scope_layers = SCOPE_LAYERS[primary_scope_key]
+
+    # Build & validate arm definitions before loading corpus, embeddings, or retriever.
+    # Each tuple: (arm_name, arm_mode, quant_bits, scope_key, sliding_bias, layer_bits_override)
+    arms_cfg: List[Tuple[str, str, int, str, Optional[float], Optional[Dict[int, int]]]] = [
+        ("locked_arm0_mem_off", "mem_off", 16, primary_scope_key, None, None),
+        ("locked_arm1_prompt_text_rag", "prompt_text_rag", 16, primary_scope_key, None, None),
+    ]
+    if include_hf_oracle:
+        arms_cfg.append(("locked_arm1b_hf_generate_oracle", "hf_oracle", 16, primary_scope_key, None, None))
+    for sk in resolved_scopes:
+        arms_cfg.append((f"locked_arm2_mongrel_kv_{sk}_bf16", "mongrel_kv", 16, sk, None, None))
+    if not skip_int8:
+        int8_targets = resolved_scopes if int8_all_scopes else [primary_scope_key]
+        for sk in int8_targets:
+            arms_cfg.append((f"locked_arm3_mongrel_kv_{sk}_int8", "mongrel_kv", 8, sk, None, None))
+    if l22_doc_bias is not None:
+        bias_tag = f"{float(l22_doc_bias):g}".replace("-", "m").replace("+", "p").replace(".", "p")
+        arms_cfg.append((f"locked_arm2b_mongrel_kv_{primary_scope_key}_l22bias_{bias_tag}_bf16", "mongrel_kv", 16, primary_scope_key, float(l22_doc_bias), None))
+        if not skip_int8:
+            arms_cfg.append((f"locked_arm3b_mongrel_kv_{primary_scope_key}_l22bias_{bias_tag}_int8", "mongrel_kv", 8, primary_scope_key, float(l22_doc_bias), None))
+    for lb_name, lb_map in (layer_bits_specs or ()):
+        arms_cfg.append((f"locked_arm5_mongrel_kv_{primary_scope_key}_{lb_name}", "mongrel_kv", 8, primary_scope_key, None, lb_map))
+    if reader is not None and embed_layer is not None:
+        arms_cfg.append((f"locked_arm4_dual_channel_literal_plus_{primary_scope_key}_bf16", "dual_channel", 16, primary_scope_key, None, None))
+    arm_names_seen: set[str] = set()
+    for a_entry in arms_cfg:
+        if a_entry[0] in arm_names_seen:
+            raise ValueError(f"Duplicate Suite 2 arm name {a_entry[0]!r}; check --suite2-scopes and --suite2-layer-bits")
+        arm_names_seen.add(a_entry[0])
+
     corpus_recs = list(iter_jsonl(corpus_path))
     emb = read_f32_matrix(corpus_emb_path, dim=768, expected_rows=len(corpus_recs))
     bank = FlatFileMemoryBank(corpus_recs, embeddings=emb)
@@ -1432,13 +1473,6 @@ def _run_locked_120_suite(
             "retrieval_ms": ret_ms,
         })
 
-    resolved_scopes: List[str] = list(suite2_scopes) if suite2_scopes else [scope_name]
-    for s_key in resolved_scopes:
-        if s_key not in SCOPE_LAYERS:
-            raise ValueError(f"Unknown Suite 2 scope {s_key!r}; expected one of {sorted(SCOPE_LAYERS)}")
-    primary_scope_key = resolved_scopes[0]
-    primary_scope_layers = SCOPE_LAYERS[primary_scope_key]
-
     def _sync_cuda_if_needed(dev: torch.device) -> None:
         if dev.type == "cuda" and torch.cuda.is_available():
             torch.cuda.synchronize(dev)
@@ -1461,29 +1495,6 @@ def _run_locked_120_suite(
         "truncated_query_count": sum(1 for x in prepared if x["was_truncated"]),
         "arms": {},
     }
-
-    # Each tuple: (arm_name, arm_mode, quant_bits, scope_key, sliding_bias, layer_bits_override)
-    arms_cfg: List[Tuple[str, str, int, str, Optional[float], Optional[Dict[int, int]]]] = [
-        ("locked_arm0_mem_off", "mem_off", 16, primary_scope_key, None, None),
-        ("locked_arm1_prompt_text_rag", "prompt_text_rag", 16, primary_scope_key, None, None),
-    ]
-    if include_hf_oracle:
-        arms_cfg.append(("locked_arm1b_hf_generate_oracle", "hf_oracle", 16, primary_scope_key, None, None))
-    for sk in resolved_scopes:
-        arms_cfg.append((f"locked_arm2_mongrel_kv_{sk}_bf16", "mongrel_kv", 16, sk, None, None))
-    if not skip_int8:
-        int8_targets = resolved_scopes if int8_all_scopes else [primary_scope_key]
-        for sk in int8_targets:
-            arms_cfg.append((f"locked_arm3_mongrel_kv_{sk}_int8", "mongrel_kv", 8, sk, None, None))
-    if l22_doc_bias is not None:
-        bias_tag = f"{l22_doc_bias:g}".replace("-", "m").replace(".", "p")
-        arms_cfg.append((f"locked_arm2b_mongrel_kv_{primary_scope_key}_l22bias_{bias_tag}_bf16", "mongrel_kv", 16, primary_scope_key, float(l22_doc_bias), None))
-        if not skip_int8:
-            arms_cfg.append((f"locked_arm3b_mongrel_kv_{primary_scope_key}_l22bias_{bias_tag}_int8", "mongrel_kv", 8, primary_scope_key, float(l22_doc_bias), None))
-    for lb_name, lb_map in (layer_bits_specs or ()):
-        arms_cfg.append((f"locked_arm5_mongrel_kv_{primary_scope_key}_{lb_name}", "mongrel_kv", 8, primary_scope_key, None, lb_map))
-    if reader is not None and embed_layer is not None:
-        arms_cfg.append((f"locked_arm4_dual_channel_literal_plus_{primary_scope_key}_bf16", "dual_channel", 16, primary_scope_key, None, None))
 
     acc_scores: Dict[str, List[Dict[str, Any]]] = {a[0]: [] for a in arms_cfg}
     acc_diags: Dict[str, List[Dict[str, Any]]] = {a[0]: [] for a in arms_cfg}
@@ -1813,7 +1824,7 @@ def _run_locked_120_suite(
             print(f"[p57] checkpoint {q_idx + 1}/{len(prepared)} {brief}", flush=True)
 
     final_arms = _build_arm_summaries()
-    for arm_name, _arm_mode, _q_bits, _sk in arms_cfg:
+    for arm_name, _arm_mode, _q_bits, _sk, _a_bias, _a_lb in arms_cfg:
         summary = final_arms[arm_name]
         out["arms"][arm_name] = summary
         print(
@@ -1910,6 +1921,10 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
         return run_synthetic_smoke(out_dir)
 
     t0 = time.time()
+    # Validate Wave 3/4 R11 Suite 2 flags fail-closed before loading an 8B model.
+    if args.l22_doc_bias is not None and not math.isfinite(float(args.l22_doc_bias)):
+        raise ValueError(f"--l22-doc-bias must be finite, got {args.l22_doc_bias!r}")
+    parsed_layer_bits_specs = _parse_named_layer_bits_specs(args.suite2_layer_bits)
     device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
     dtype = torch.bfloat16 if (args.bf16 and device.type == "cuda") else torch.float32
     scope_layers = SCOPE_LAYERS[args.scope]
@@ -2124,7 +2139,7 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             skip_int8=bool(args.suite2_skip_int8),
             int8_all_scopes=bool(args.suite2_int8_all_scopes),
             l22_doc_bias=args.l22_doc_bias,
-            layer_bits_specs=_parse_named_layer_bits_specs(args.suite2_layer_bits),
+            layer_bits_specs=parsed_layer_bits_specs,
             checkpoint_every=int(args.suite2_checkpoint_every),
         )
         report["status"] = "ok"
@@ -2310,7 +2325,7 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             skip_int8=bool(args.suite2_skip_int8),
             int8_all_scopes=bool(args.suite2_int8_all_scopes),
             l22_doc_bias=args.l22_doc_bias,
-            layer_bits_specs=_parse_named_layer_bits_specs(args.suite2_layer_bits),
+            layer_bits_specs=parsed_layer_bits_specs,
             checkpoint_every=int(args.suite2_checkpoint_every),
         )
         report["elapsed_s"] = round(time.time() - t0, 1)
@@ -2341,7 +2356,10 @@ def _parse_named_layer_bits_specs(raw: str) -> List[Tuple[str, Dict[int, int]]]:
         clean_name = re.sub(r"[^a-zA-Z0-9_]+", "_", name.strip()).strip("_")
         if not clean_name:
             raise ValueError(f"Empty spec name in --suite2-layer-bits entry {tok!r}")
-        specs.append((clean_name, parse_layer_bits_spec(body)))
+        parsed = parse_layer_bits_spec(body)
+        if not parsed:
+            raise ValueError(f"Empty layer:bits map in --suite2-layer-bits entry {tok!r}")
+        specs.append((clean_name, parsed))
     return specs
 
 

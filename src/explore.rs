@@ -7,6 +7,7 @@ use mongreldb_core::{EmbeddingProvider, EmbeddingRequest, Snapshot, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
+use crate::memory_page::sha256_bytes_hex;
 use crate::protocol::sanitize_evidence_body;
 use crate::schema::{edge_col, mem_col, MEMORIES_TABLE, MEMORY_EDGES_TABLE, VALID_OPEN_END};
 use crate::store::{MemoryRecord, MindfallSearch, MindfallStore};
@@ -721,5 +722,375 @@ pub fn explore_codebase(
         query: req.query.clone(),
         entries,
         total_blast_radius_nodes: blast_union.len(),
+    })
+}
+
+/// Default token budget for SCIP-guided compact evidence compilation.
+pub const DEFAULT_EVIDENCE_TOKEN_BUDGET: usize = 512;
+const CHARS_PER_TOKEN_ESTIMATE: usize = 4;
+
+fn estimate_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        0
+    } else {
+        text.len().div_ceil(CHARS_PER_TOKEN_ESTIMATE)
+    }
+}
+
+fn floor_utf8_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut i = max_bytes;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Extract a compact declaration header from a chunk body (UTF-8 safe).
+fn extract_declaration(content: &str, max_chars: usize) -> (String, bool) {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return (String::new(), false);
+    }
+    // Prefer the first non-comment, non-blank line; fall back to the first non-blank line.
+    let mut chosen: Option<&str> = None;
+    let mut first_non_empty: Option<&str> = None;
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        if first_non_empty.is_none() {
+            first_non_empty = Some(l);
+        }
+        if !l.starts_with("//")
+            && !l.starts_with('#')
+            && !l.starts_with("/*")
+            && !l.starts_with('*')
+        {
+            chosen = Some(l);
+            break;
+        }
+    }
+    let line = chosen.or(first_non_empty).unwrap_or("");
+    let cap = max_chars.max(16);
+    if line.len() <= cap {
+        let truncated = line.len() < trimmed.len();
+        (line.to_string(), truncated)
+    } else {
+        let end = floor_utf8_boundary(line, cap);
+        (line[..end].to_string(), true)
+    }
+}
+
+fn sort_node_refs_deterministic(refs: &mut [ExploreNodeRef]) {
+    refs.sort_by(|a, b| {
+        a.repo_id
+            .cmp(&b.repo_id)
+            .then_with(|| a.symbol_path.cmp(&b.symbol_path))
+            .then_with(|| a.edge_kind.cmp(&b.edge_kind))
+            .then_with(|| a.memory_id.cmp(&b.memory_id))
+    });
+}
+
+fn format_edge_refs(label: &str, refs: &[ExploreNodeRef]) -> String {
+    let items: Vec<String> = refs
+        .iter()
+        .map(|r| format!("id={}({}:{})", r.memory_id, r.edge_kind, r.symbol_path))
+        .collect();
+    format!("{label}={}", items.join(","))
+}
+
+/// Request parameters for SCIP-guided compact evidence compilation.
+#[derive(Debug, Clone)]
+pub struct EvidenceCompileRequest {
+    pub query: String,
+    pub symbols: Vec<String>,
+    pub tenant_id: i64,
+    pub allowed_repos: Option<HashSet<i64>>,
+    pub repo_id: Option<i64>,
+    pub prefix: Option<String>,
+    pub as_of_ts: Option<i64>,
+    pub now_ns: i64,
+    pub max_entries: usize,
+    pub max_call_depth: usize,
+    pub max_blast_radius: usize,
+    pub token_budget: usize,
+    pub read_snapshot: Option<Snapshot>,
+}
+
+impl Default for EvidenceCompileRequest {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            symbols: Vec::new(),
+            tenant_id: 1,
+            allowed_repos: None,
+            repo_id: None,
+            prefix: None,
+            as_of_ts: None,
+            now_ns: 1_000,
+            max_entries: 8,
+            max_call_depth: 2,
+            max_blast_radius: 12,
+            token_budget: DEFAULT_EVIDENCE_TOKEN_BUDGET,
+            read_snapshot: None,
+        }
+    }
+}
+
+/// One deterministically ordered, budget-bounded compiled evidence block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledEvidenceBlock {
+    pub memory_id: i64,
+    pub repo_id: i64,
+    pub repo_slug: Option<String>,
+    pub memory_kind: String,
+    pub symbol_path: String,
+    pub governing_revision_ts: i64,
+    pub content_sha256: String,
+    pub declaration: String,
+    pub callers: Vec<ExploreNodeRef>,
+    pub callees: Vec<ExploreNodeRef>,
+    pub provenance: String,
+    pub estimated_tokens: usize,
+    pub truncated: bool,
+}
+
+/// Compact, prefix-reusable evidence bundle produced by `compile_evidence_bundle`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompiledEvidenceBundle {
+    pub query: String,
+    pub token_budget: usize,
+    pub original_tokens: usize,
+    pub compiled_tokens: usize,
+    pub compression_ratio: f64,
+    pub retained_ids: Vec<i64>,
+    pub blocks: Vec<CompiledEvidenceBlock>,
+    pub prefix_fingerprint: String,
+    pub rendered: String,
+}
+
+fn render_compiled_block(block: &CompiledEvidenceBlock) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "[ev:{} kind=\"{}\" symbol=\"{}\" prov=\"{}\"]",
+        block.memory_id,
+        sanitize_evidence_body(&block.memory_kind),
+        sanitize_evidence_body(&block.symbol_path),
+        sanitize_evidence_body(&block.provenance)
+    );
+    if !block.declaration.is_empty() {
+        let _ = writeln!(out, "decl: {}", sanitize_evidence_body(&block.declaration));
+    }
+    let mut rels = Vec::new();
+    if !block.callers.is_empty() {
+        rels.push(format_edge_refs("callers", &block.callers));
+    }
+    if !block.callees.is_empty() {
+        rels.push(format_edge_refs("callees", &block.callees));
+    }
+    if !rels.is_empty() {
+        let _ = writeln!(out, "graph: {}", sanitize_evidence_body(&rels.join(" | ")));
+    }
+    out.push_str(&format!("[/ev:{}]\n", block.memory_id));
+    out
+}
+
+fn render_compiled_envelope(blocks: &[CompiledEvidenceBlock], prefix_fp: &str) -> String {
+    let mut out = String::new();
+    let fp_short = &prefix_fp[..prefix_fp.len().min(16)];
+    let _ = writeln!(
+        out,
+        "<mindfall_compiled_evidence count=\"{}\" prefix=\"{fp_short}\">",
+        blocks.len()
+    );
+    for b in blocks {
+        out.push_str(&render_compiled_block(b));
+    }
+    out.push_str("</mindfall_compiled_evidence>");
+    out
+}
+
+fn compute_prefix_fingerprint(blocks: &[CompiledEvidenceBlock]) -> String {
+    let mut canonical = String::new();
+    for b in blocks {
+        let _ = writeln!(
+            canonical,
+            "{}:{}:{}:{}",
+            b.repo_id, b.memory_id, b.governing_revision_ts, b.content_sha256
+        );
+    }
+    sha256_bytes_hex(canonical.as_bytes())
+}
+
+/// Compile a snapshot-pinned, authorized, SCIP-guided compact evidence bundle
+/// in deterministic stable order for exact-prefix KV reuse.
+///
+/// Each retained block contains the symbol's declaration, sorted callers/callees
+/// (rendered as `id=<N>(<edge>:<symbol>)`, never `[mem:<N>]`), governing revision
+/// timestamp, and content-hash provenance, bounded to `req.token_budget`.
+pub fn compile_evidence_bundle(
+    store: &MindfallStore,
+    embedder: Option<Arc<dyn EmbeddingProvider>>,
+    req: &EvidenceCompileRequest,
+) -> Result<CompiledEvidenceBundle> {
+    let owned_snap = if req.read_snapshot.is_none() {
+        Some(store.begin_turn_snapshot())
+    } else {
+        None
+    };
+    let snap = req
+        .read_snapshot
+        .or_else(|| owned_snap.as_ref().map(|s| s.snapshot()));
+
+    let explore_req = ExploreRequest {
+        query: req.query.clone(),
+        symbols: req.symbols.clone(),
+        tenant_id: req.tenant_id,
+        allowed_repos: req.allowed_repos.clone(),
+        repo_id: req.repo_id,
+        prefix: req.prefix.clone(),
+        as_of_ts: req.as_of_ts,
+        now_ns: req.now_ns,
+        limit: req.max_entries.clamp(1, MAX_EXPLORE_LIMIT),
+        max_call_depth: req.max_call_depth,
+        max_blast_radius: req.max_blast_radius,
+        read_snapshot: snap,
+    };
+    let mut bundle = explore_codebase(store, embedder, &explore_req)?;
+
+    let original_tokens: usize = bundle
+        .entries
+        .iter()
+        .map(|e| estimate_tokens(&e.content))
+        .sum();
+
+    // Canonical deterministic order for stable prefix caching across repeated queries.
+    bundle.entries.sort_by(|a, b| {
+        a.repo_id
+            .cmp(&b.repo_id)
+            .then_with(|| a.symbol_path.cmp(&b.symbol_path))
+            .then_with(|| a.valid_from_ts.cmp(&b.valid_from_ts))
+            .then_with(|| a.memory_id.cmp(&b.memory_id))
+    });
+
+    let budget_bytes = req.token_budget.saturating_mul(CHARS_PER_TOKEN_ESTIMATE);
+    let envelope_overhead = "<mindfall_compiled_evidence count=\"999\" prefix=\"0000000000000000\">\n</mindfall_compiled_evidence>".len();
+    let mut used_bytes = envelope_overhead;
+    let mut blocks: Vec<CompiledEvidenceBlock> = Vec::new();
+    let mut retained_ids: Vec<i64> = Vec::new();
+
+    for entry in bundle.entries {
+        if used_bytes >= budget_bytes {
+            break;
+        }
+        let mut callers = entry.callers;
+        let mut callees = entry.callees;
+        sort_node_refs_deterministic(&mut callers);
+        sort_node_refs_deterministic(&mut callees);
+        callers.truncate(4);
+        callees.truncate(4);
+
+        let content_sha256 = sha256_bytes_hex(entry.content.as_bytes());
+        let repo_label = entry
+            .repo_slug
+            .clone()
+            .unwrap_or_else(|| entry.repo_id.to_string());
+        let provenance = format!(
+            "repo={repo_label} mem={} rev={} sha256={}",
+            entry.memory_id,
+            entry.valid_from_ts,
+            &content_sha256[..12]
+        );
+        let (mut declaration, mut truncated) = extract_declaration(&entry.content, 180);
+
+        let mut candidate = CompiledEvidenceBlock {
+            memory_id: entry.memory_id,
+            repo_id: entry.repo_id,
+            repo_slug: entry.repo_slug,
+            memory_kind: entry.memory_kind,
+            symbol_path: entry.symbol_path,
+            governing_revision_ts: entry.valid_from_ts,
+            content_sha256,
+            declaration: declaration.clone(),
+            callers,
+            callees,
+            provenance,
+            estimated_tokens: 0,
+            truncated,
+        };
+        let mut rendered_block = render_compiled_block(&candidate);
+
+        // Shrink declaration or edge lists cleanly if needed to stay within budget.
+        if used_bytes + rendered_block.len() > budget_bytes {
+            let remaining = budget_bytes.saturating_sub(used_bytes);
+            if remaining < 64 {
+                break;
+            }
+            candidate.callers.truncate(2);
+            candidate.callees.truncate(2);
+            rendered_block = render_compiled_block(&candidate);
+        }
+        if used_bytes + rendered_block.len() > budget_bytes {
+            let overshoot = (used_bytes + rendered_block.len()) - budget_bytes;
+            if declaration.len() > overshoot + 16 {
+                let target_len = declaration.len() - overshoot;
+                let end = floor_utf8_boundary(&declaration, target_len);
+                declaration.truncate(end);
+                truncated = true;
+                candidate.declaration = declaration;
+                candidate.truncated = truncated;
+                rendered_block = render_compiled_block(&candidate);
+            } else {
+                candidate.callers.clear();
+                candidate.callees.clear();
+                rendered_block = render_compiled_block(&candidate);
+                if used_bytes + rendered_block.len() > budget_bytes {
+                    let overshoot2 = (used_bytes + rendered_block.len()) - budget_bytes;
+                    if candidate.declaration.len() > overshoot2 + 16 {
+                        let target_len = candidate.declaration.len() - overshoot2;
+                        let end = floor_utf8_boundary(&candidate.declaration, target_len);
+                        candidate.declaration.truncate(end);
+                        candidate.truncated = true;
+                        rendered_block = render_compiled_block(&candidate);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if used_bytes + rendered_block.len() > budget_bytes {
+            break;
+        }
+        candidate.estimated_tokens = estimate_tokens(&rendered_block);
+        used_bytes += rendered_block.len();
+        retained_ids.push(candidate.memory_id);
+        blocks.push(candidate);
+    }
+
+    let prefix_fingerprint = compute_prefix_fingerprint(&blocks);
+    let rendered = render_compiled_envelope(&blocks, &prefix_fingerprint);
+    let compiled_tokens = estimate_tokens(&rendered);
+    let compression_ratio = if compiled_tokens > 0 && original_tokens > 0 {
+        original_tokens as f64 / compiled_tokens as f64
+    } else {
+        1.0
+    };
+
+    Ok(CompiledEvidenceBundle {
+        query: req.query.clone(),
+        token_budget: req.token_budget,
+        original_tokens,
+        compiled_tokens,
+        compression_ratio,
+        retained_ids,
+        blocks,
+        prefix_fingerprint,
+        rendered,
     })
 }

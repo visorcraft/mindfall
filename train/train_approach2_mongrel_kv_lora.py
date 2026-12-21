@@ -55,6 +55,8 @@ try:
         MongrelKvController,
         SCOPE_LAYERS,
         extract_doc_kv_pages_from_ids,
+        parse_layer_bits_spec,
+        quantize_pages_per_layer,
     )
     from approach2_v5_literal_channel import validate_v5_row_eligibility
     from eval_approach1 import extract_expected_symbols
@@ -81,6 +83,8 @@ except ImportError:
         MongrelKvController,
         SCOPE_LAYERS,
         extract_doc_kv_pages_from_ids,
+        parse_layer_bits_spec,
+        quantize_pages_per_layer,
     )
     from approach2_v5_literal_channel import validate_v5_row_eligibility
     from eval_approach1 import extract_expected_symbols
@@ -774,12 +778,21 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     peft_model.print_trainable_parameters()
 
     q_bits_pool = _parse_quantize_kv_bits(getattr(args, "quantize_kv_bits", "8"))
+    raw_q_layer_bits = str(getattr(args, "quantize_kv_layer_bits", "") or "").strip()
+    q_layer_bits_override = parse_layer_bits_spec(raw_q_layer_bits) if raw_q_layer_bits else {}
+    if raw_q_layer_bits and not q_layer_bits_override:
+        raise ValueError(f"--quantize-kv-layer-bits must specify at least one layer:bits pair (got {raw_q_layer_bits!r})")
     teacher_kl_weight = float(getattr(args, "teacher_kl_weight", 0.0) or 0.0)
     teacher_kl_temp = float(getattr(args, "teacher_kl_temp", 1.0) or 1.0)
     teacher_uses_adapter = False
     teacher_adapter_meta: Dict[str, Any] = {}
-    if teacher_kl_weight < 0.0 or teacher_kl_temp <= 0.0:
-        raise ValueError("--teacher-kl-weight must be >= 0 and --teacher-kl-temp must be > 0")
+    if (
+        not math.isfinite(teacher_kl_weight)
+        or not math.isfinite(teacher_kl_temp)
+        or teacher_kl_weight < 0.0
+        or teacher_kl_temp <= 0.0
+    ):
+        raise ValueError("--teacher-kl-weight must be finite >= 0 and --teacher-kl-temp must be finite > 0")
     teacher_src = (getattr(args, "teacher_adapter", "") or "").strip() or init_adapter_meta.get(
         "init_adapter", ""
     )
@@ -861,6 +874,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     eos_tok = eos_ids[0] if eos_ids else (tokenizer.eos_token_id or 1)
 
     trainable_params = [p for p in peft_model.parameters() if p.requires_grad]
+    if not trainable_params:
+        raise RuntimeError("[mkv-lora] No trainable parameters found after PEFT/teacher adapter setup.")
     optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=args.weight_decay)
 
     max_steps = max(1, int(args.max_steps))
@@ -950,8 +965,14 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 peft_model.train()
                 if args.quantize_kv_prob > 0.0 and rng.random() < args.quantize_kv_prob:
                     q_bits = rng.choice(q_bits_pool)
-                    doc_kv = _quantize_pages(doc_kv, scope_layers, q_bits)
-                    quantize_kv_bit_counts[f"int{q_bits}"] += 1
+                    if q_layer_bits_override:
+                        doc_kv = quantize_pages_per_layer(
+                            doc_kv, scope_layers, default_bits=q_bits, layer_bits_override=q_layer_bits_override
+                        )
+                        quantize_kv_bit_counts[f"mixed_d{q_bits}"] += 1
+                    else:
+                        doc_kv = _quantize_pages(doc_kv, scope_layers, q_bits)
+                        quantize_kv_bit_counts[f"int{q_bits}"] += 1
                 else:
                     quantize_kv_bit_counts["bf16"] += 1
                 controller.set_concat_kv(doc_kv, scope_layers, target_device=device)
@@ -1084,8 +1105,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     "loss": mean_loss,
                     "quantize_kv_prob": args.quantize_kv_prob,
                     "quantize_kv_bits": list(q_bits_pool),
+                    "quantize_kv_layer_bits": raw_q_layer_bits or None,
                     "quantize_kv_bit_counts": dict(quantize_kv_bit_counts),
                     "symbol_loss_weight": args.symbol_loss_weight,
+                    "teacher_kl_weight": teacher_kl_weight,
+                    "teacher_kl_temp": teacher_kl_temp,
                 },
                 summary_path=ckpt_dir / "checkpoint_summary.json",
             )
@@ -1112,6 +1136,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "lora_alpha": eff_lora_alpha,
         "quantize_kv_prob": args.quantize_kv_prob,
         "quantize_kv_bits": list(q_bits_pool),
+        "quantize_kv_layer_bits": raw_q_layer_bits or None,
         "quantize_kv_bit_counts": dict(quantize_kv_bit_counts),
         "symbol_loss_weight": args.symbol_loss_weight,
         "teacher_kl_weight": teacher_kl_weight,
@@ -1166,6 +1191,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-qa-tokens", type=int, default=512)
     p.add_argument("--quantize-kv-prob", type=float, default=0.5)
     p.add_argument("--quantize-kv-bits", default="8", help="Comma-separated QAT bitwidths from {8,4}, e.g. '8,4'")
+    p.add_argument("--quantize-kv-layer-bits", default="", help="Optional per-layer QAT bitwidth overrides, e.g. '23:8,5:4,11:4,17:4'")
     p.add_argument("--symbol-loss-weight", type=float, default=2.5)
     p.add_argument("--teacher-kl-weight", type=float, default=0.0, help="Optional cross-scope text-RAG teacher KL distillation weight (Codex R11 Idea #3)")
     p.add_argument("--teacher-kl-temp", type=float, default=1.0, help="Temperature for teacher KL distillation")

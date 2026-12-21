@@ -380,15 +380,50 @@ pub fn verify_answer(
     let mut repaired_text = answer.to_string();
 
     let (mem_ids, aliases) = extract_citations(answer);
+    let mut reported_unauthorized_ids: BTreeSet<i64> = BTreeSet::new();
     for id in mem_ids {
         if evidence.lookup_memory_id(id).is_some() {
             resolved_set.insert(id);
         } else {
+            reported_unauthorized_ids.insert(id);
             issues.push(VerificationIssue {
                 kind: "hallucinated_citation".to_string(),
                 detail: format!("[mem:{id}] was not presented in this turn"),
             });
         }
+    }
+    let retained_ids: Vec<i64> = evidence.entries().map(|e| e.memory_id).collect();
+    let citation_trie = CitationAllowlistTrie::from_retained_ids(&retained_ids);
+    let (_, trie_audit) = citation_trie.audit_and_repair_citations(answer);
+    for id in &trie_audit.unauthorized_citations {
+        if reported_unauthorized_ids.insert(*id) {
+            issues.push(VerificationIssue {
+                kind: "hallucinated_citation".to_string(),
+                detail: format!("[mem:{id}] was not presented in this turn"),
+            });
+        }
+    }
+    for group in &trie_audit.rejected_groups {
+        issues.push(VerificationIssue {
+            kind: "malformed_citation".to_string(),
+            detail: format!("citation group {group} rejected (unauthorized or invalid ID)"),
+        });
+    }
+    if trie_audit.malformed_count > trie_audit.rejected_groups.len() {
+        let extra = trie_audit.malformed_count - trie_audit.rejected_groups.len();
+        issues.push(VerificationIssue {
+            kind: "malformed_citation".to_string(),
+            detail: format!("{extra} malformed [mem:...] citation span(s) detected"),
+        });
+    }
+    for repaired in &trie_audit.repaired_groups {
+        issues.push(VerificationIssue {
+            kind: "malformed_citation".to_string(),
+            detail: format!(
+                "comma-grouped citation {} must be expanded to {}",
+                repaired.original, repaired.replacement
+            ),
+        });
     }
     for alias in aliases {
         if let Some(entry) = evidence.lookup_alias(alias) {
@@ -480,12 +515,25 @@ pub fn verify_answer(
     }
 }
 
-/// Summary produced by `CitationAllowlistTrie::audit_answer_citations`.
+/// Audit record for an allowlist-verified comma-grouped citation repair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CitationGroupRepair {
+    pub original: String,
+    pub replacement: String,
+    pub authorized_ids: Vec<i64>,
+}
+
+/// Summary produced by `CitationAllowlistTrie::audit_answer_citations` and
+/// `CitationAllowlistTrie::audit_and_repair_citations`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CitationTrieAudit {
     pub valid_citations: Vec<i64>,
     pub unauthorized_citations: Vec<i64>,
     pub malformed_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repaired_groups: Vec<CitationGroupRepair>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_groups: Vec<String>,
 }
 
 /// Byte-level prefix trie constraining generated `[mem:<ID>]` citations strictly to
@@ -554,5 +602,140 @@ impl CitationAllowlistTrie {
             rest = &after[close_rel + 1..];
         }
         audit
+    }
+
+    /// Audit all `[mem:...` occurrences inside `text` against the allowlist and
+    /// fail-closed repair comma-grouped citations (e.g. `[mem:1, 2]` -> `[mem:1] [mem:2]`)
+    /// **only** when every ID in the group is strictly present in the allowlist.
+    ///
+    /// Unauthorized IDs inside a comma group are never stripped or rewritten; the
+    /// entire group is preserved verbatim, counted in `malformed_count`, recorded in
+    /// `rejected_groups`, and its unauthorized IDs are flagged in `unauthorized_citations`.
+    /// The abstention sentinel `[mem:none]` is accepted as non-malformed.
+    pub fn audit_and_repair_citations(&self, text: &str) -> (String, CitationTrieAudit) {
+        let mut audit = CitationTrieAudit::default();
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+
+        while let Some(pos) = rest.find("[mem:") {
+            out.push_str(&rest[..pos]);
+            let after = &rest[pos..];
+            let Some(close_rel) = after.find(']') else {
+                audit.malformed_count += 1;
+                out.push_str(after);
+                return (out, audit);
+            };
+            let span = &after[..=close_rel];
+            let inner = &after[5..close_rel];
+
+            if inner == "none" {
+                out.push_str(span);
+            } else if !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(id) = inner.parse::<i64>() {
+                    if self.allowed_spans.contains(span) {
+                        audit.valid_citations.push(id);
+                    } else {
+                        audit.unauthorized_citations.push(id);
+                    }
+                } else {
+                    audit.malformed_count += 1;
+                }
+                out.push_str(span);
+            } else if let Some((id_str, _rest_attrs)) = inner
+                .split_once(|c: char| c.is_ascii_whitespace())
+                .filter(|(id_s, attrs)| {
+                    let attrs_trimmed = attrs.trim();
+                    !id_s.is_empty()
+                        && id_s.bytes().all(|b| b.is_ascii_digit())
+                        && !attrs_trimmed.is_empty()
+                        && !attrs_trimmed.contains("[mem:")
+                        && attrs_trimmed.split_ascii_whitespace().any(|tok| {
+                            tok.split_once('=').is_some_and(|(k, v)| {
+                                !k.is_empty()
+                                    && !v.is_empty()
+                                    && k.bytes().all(|b| {
+                                        b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+                                    })
+                            })
+                        })
+                })
+            {
+                let has_leading_zero = id_str.len() > 1 && id_str.starts_with('0');
+                if has_leading_zero {
+                    audit.malformed_count += 1;
+                    audit.rejected_groups.push(span.to_string());
+                    out.push_str(span);
+                } else if let Ok(id) = id_str.parse::<i64>() {
+                    let canonical = format!("[mem:{id}]");
+                    if self.allowed_spans.contains(&canonical) {
+                        out.push_str(&canonical);
+                        audit.valid_citations.push(id);
+                        audit.repaired_groups.push(CitationGroupRepair {
+                            original: span.to_string(),
+                            replacement: canonical,
+                            authorized_ids: vec![id],
+                        });
+                    } else {
+                        audit.malformed_count += 1;
+                        audit.rejected_groups.push(span.to_string());
+                        audit.unauthorized_citations.push(id);
+                        out.push_str(span);
+                    }
+                } else {
+                    audit.malformed_count += 1;
+                    audit.rejected_groups.push(span.to_string());
+                    out.push_str(span);
+                }
+            } else if inner.contains(',') {
+                let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+                let parsed: Option<Vec<i64>> = if parts.len() >= 2
+                    && parts
+                        .iter()
+                        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    parts.iter().map(|p| p.parse::<i64>().ok()).collect()
+                } else {
+                    None
+                };
+
+                if let Some(ids) = parsed {
+                    let all_allowed = parts
+                        .iter()
+                        .all(|p| self.allowed_spans.contains(&format!("[mem:{p}]")));
+                    if all_allowed {
+                        let replacement = ids
+                            .iter()
+                            .map(|id| format!("[mem:{id}]"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        out.push_str(&replacement);
+                        audit.valid_citations.extend(&ids);
+                        audit.repaired_groups.push(CitationGroupRepair {
+                            original: span.to_string(),
+                            replacement,
+                            authorized_ids: ids,
+                        });
+                    } else {
+                        audit.malformed_count += 1;
+                        audit.rejected_groups.push(span.to_string());
+                        for (p, &id) in parts.iter().zip(ids.iter()) {
+                            if !self.allowed_spans.contains(&format!("[mem:{p}]")) {
+                                audit.unauthorized_citations.push(id);
+                            }
+                        }
+                        out.push_str(span);
+                    }
+                } else {
+                    audit.malformed_count += 1;
+                    out.push_str(span);
+                }
+            } else {
+                audit.malformed_count += 1;
+                out.push_str(span);
+            }
+            rest = &after[close_rel + 1..];
+        }
+        out.push_str(rest);
+        (out, audit)
     }
 }

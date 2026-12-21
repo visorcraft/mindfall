@@ -437,6 +437,7 @@ fn p43_mkkv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
                 layer_id: lid,
                 head_dim: hd,
                 is_global: is_glob,
+                quant: None,
                 k_data: vec![(idx as u8).wrapping_add(1); dlen],
                 v_data: vec![(idx as u8).wrapping_add(2); dlen],
                 k_scales_f16: vec![0x3C; slen],
@@ -449,6 +450,7 @@ fn p43_mkkv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
             group_size: quant.group_size(),
             n_tokens,
             n_kv_heads: 2,
+            is_mixed_v2: false,
             layers,
         };
         let encoded = encode_mongrel_kv_blob(&blob).unwrap();
@@ -489,6 +491,7 @@ fn p43_mkkv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
             layer_id: lid,
             head_dim: hd,
             is_global: is_glob,
+            quant: None,
             k_data: vec![7u8; n_el],
             v_data: vec![9u8; n_el],
             k_scales_f16: vec![0x3Cu8; (n_el / 32) * 2],
@@ -501,6 +504,7 @@ fn p43_mkkv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
         group_size: 32,
         n_tokens: 2,
         n_kv_heads: 2,
+        is_mixed_v2: false,
         layers,
     })
     .unwrap();
@@ -725,4 +729,391 @@ fn p43_mkkv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
         8,
     )
     .is_err());
+}
+
+#[test]
+fn p43_mkkv_v2_mixed_precision_roundtrip_manifest_validation_and_bench_cli() {
+    use mindfall::memory_page::{
+        decode_mongrel_kv_blob, dequantize_mkkv_layer_to_f32, encode_mongrel_kv_blob,
+        encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv, verify_manifest_and_mkkv_blob,
+        KvQuantKind, MongrelKvLayerBlob, MongrelKvPageBlob, MKKV_HEADER_BYTES, MKKV_QUANT_MIXED_V2,
+        MKKV_V2_LAYER_DESC_BYTES, MKKV_VERSION_V2,
+    };
+    use std::process::Command;
+
+    let scope = MongrelKvScope::Fa5To23GlobalOnly;
+    let n_tokens = 2u32;
+    let mut layers = Vec::new();
+    let mut expected_f32 = Vec::new();
+
+    for &lid in scope.layer_ids() {
+        let lq = if lid == 23 {
+            KvQuantKind::Int8Group32
+        } else {
+            KvQuantKind::Int4Group32
+        };
+        let hd = 512u16;
+        let n_el = (n_tokens as usize) * 2 * (hd as usize);
+        let k_src: Vec<f32> = (0..n_el)
+            .map(|i| ((i as f32) * 0.017 + lid as f32).sin() * 0.6)
+            .collect();
+        let v_src: Vec<f32> = (0..n_el)
+            .map(|i| ((i as f32) * 0.013 - lid as f32).cos() * 0.6)
+            .collect();
+        let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&k_src, lq).unwrap();
+        let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&v_src, lq).unwrap();
+        let layer_blob = MongrelKvLayerBlob {
+            layer_id: lid,
+            head_dim: hd,
+            is_global: true,
+            quant: Some(lq),
+            k_data,
+            v_data,
+            k_scales_f16,
+            v_scales_f16,
+        };
+        let (ek, ev) =
+            dequantize_mkkv_layer_to_f32(&layer_blob, KvQuantKind::Bf16, n_tokens, 2).unwrap();
+        expected_f32.push((lid, lq, ek, ev));
+        layers.push(layer_blob);
+    }
+
+    let page = MongrelKvPageBlob {
+        scope,
+        quant: KvQuantKind::Bf16,
+        group_size: 0,
+        n_tokens,
+        n_kv_heads: 2,
+        is_mixed_v2: true,
+        layers,
+    };
+
+    // v1 encoder must reject mixed v2 page.
+    assert!(encode_mongrel_kv_blob(&page).is_err());
+
+    let encoded = encode_mongrel_kv_blob_v2(&page).unwrap();
+    // Header checks: version=2, quant_id=0xFF, group_size=0, flags=0.
+    assert_eq!(
+        u16::from_le_bytes([encoded[4], encoded[5]]),
+        MKKV_VERSION_V2
+    );
+    assert_eq!(encoded[7], MKKV_QUANT_MIXED_V2);
+    assert_eq!(u16::from_le_bytes([encoded[8], encoded[9]]), 0);
+    // Exact byte size: 20 B header + 4 * 24 B descriptors + 2 tokens * 5,632 B/tok.
+    let overhead = MKKV_HEADER_BYTES + 4 * MKKV_V2_LAYER_DESC_BYTES;
+    assert_eq!(encoded.len(), overhead + (n_tokens as usize) * 5_632);
+
+    // Check first layer descriptor uses v2 quant ID (3 = int4_g32), group_size=32, reserved=0,0.
+    assert_eq!(encoded[MKKV_HEADER_BYTES + 4], 3);
+    assert_eq!(encoded[MKKV_HEADER_BYTES + 5], 32);
+    assert_eq!(encoded[MKKV_HEADER_BYTES + 6], 0);
+    assert_eq!(encoded[MKKV_HEADER_BYTES + 7], 0);
+
+    // Auto-dispatching decode round-trips bit-identically and dequant respects per-layer quant.
+    let decoded = decode_mongrel_kv_blob(&encoded).unwrap();
+    assert!(decoded.is_mixed_v2);
+    assert_eq!(decoded, page);
+    for (l_blob, (lid, lq, ek, ev)) in decoded.layers.iter().zip(expected_f32.iter()) {
+        assert_eq!(l_blob.layer_id, *lid);
+        assert_eq!(l_blob.quant, Some(*lq));
+        let (dk, dv) =
+            dequantize_mkkv_layer_to_f32(l_blob, KvQuantKind::Bf16, decoded.n_tokens, 2).unwrap();
+        assert_eq!(&dk, ek);
+        assert_eq!(&dv, ev);
+    }
+
+    // Fail-closed negative checks: layer_quant_id=0, non-zero reserved, bad header quant_id,
+    // wrong group_size, trailing byte, truncation.
+    let mut bad_q0 = encoded.clone();
+    bad_q0[MKKV_HEADER_BYTES + 4] = 0; // v2 forbids 0
+    assert!(decode_mongrel_kv_blob(&bad_q0).is_err());
+
+    let mut bad_res = encoded.clone();
+    bad_res[MKKV_HEADER_BYTES + 6] = 1;
+    assert!(decode_mongrel_kv_blob(&bad_res).is_err());
+
+    let mut bad_hdr_q = encoded.clone();
+    bad_hdr_q[7] = 1;
+    assert!(decode_mongrel_kv_blob(&bad_hdr_q).is_err());
+
+    let mut bad_gs = encoded.clone();
+    bad_gs[MKKV_HEADER_BYTES + 5] = 0; // int4_g32 requires 32
+    assert!(decode_mongrel_kv_blob(&bad_gs).is_err());
+
+    let mut trailing = encoded.clone();
+    trailing.push(0);
+    assert!(decode_mongrel_kv_blob(&trailing).is_err());
+    assert!(decode_mongrel_kv_blob(&encoded[..encoded.len() - 1]).is_err());
+
+    // Manifest cross-check requires quantization="mixed_v2" and dtype="mixed_v2".
+    let raw = b"mkkv v2 mixed page body".to_vec();
+    let mut manifest = MemoryPageManifest {
+        memory_id: 22,
+        revision_id: 1,
+        parent_id: None,
+        lineage_id: 22,
+        principal_scope: (1, 1),
+        policy_generation: 1,
+        transaction_generation: 1,
+        valid_from_ts: 1,
+        valid_to_ts: i64::MAX,
+        content_hash: sha256_bytes_hex(&raw),
+        source_byte_ranges: vec![(0, raw.len())],
+        tokenizer_fingerprint: "tok".into(),
+        token_ids: vec![1, 2],
+        byte_token_map: vec![],
+        embedder_fingerprint: "emb".into(),
+        representation_kind: "mongrel_kv".into(),
+        model_fingerprint: "bolt".into(),
+        adapter_fingerprint: None,
+        layer_set: scope.layer_ids().to_vec(),
+        shape: vec![4, n_tokens as usize, 2],
+        dtype: "mixed_v2".into(),
+        quantization: "mixed_v2".into(),
+        position_contract: "abs_rope_sw512".into(),
+        payload_reference: "p_mkkv_v2".into(),
+        checksum: combined_checksum(&raw, Some(&encoded)),
+    };
+    let checked = verify_manifest_and_mkkv_blob(&manifest, Some(&encoded))
+        .unwrap()
+        .unwrap();
+    assert!(checked.is_mixed_v2);
+    assert_eq!(checked.effective_quant_str(), "mixed_v2");
+
+    manifest.quantization = "int4_g32".into();
+    assert!(verify_manifest_and_mkkv_blob(&manifest, Some(&encoded)).is_err());
+    manifest.quantization = "mixed_v2".into();
+    manifest.dtype = "int4".into();
+    assert!(verify_manifest_and_mkkv_blob(&manifest, Some(&encoded)).is_err());
+    manifest.dtype = "mixed_v2".into();
+
+    // Also verify page store publish + inspect reports mixed_v2 cleanly.
+    let dir = tempdir().unwrap();
+    let store = MemoryPageStore::open(dir.path()).unwrap();
+    store
+        .stage_and_publish(
+            &manifest,
+            &PagePayload {
+                raw_bytes: raw,
+                latent_blob: Some(encoded),
+            },
+        )
+        .unwrap();
+    let report = store.inspect_all_pages().unwrap();
+    assert_eq!(report.valid_pages, 1);
+    assert_eq!(report.invalid_pages, 0);
+    assert_eq!(report.pages[0].mkkv_quant.as_deref(), Some("mixed_v2"));
+
+    // CLI --bench-mkkv-arm supports fa_5_11_17_23 l23q8_restq4 (~5,632 B/tok).
+    let bin = env!("CARGO_BIN_EXE_mindfall_runtime");
+    let bench = Command::new(bin)
+        .args(["--bench-mkkv-arm", "fa_5_11_17_23", "l23q8_restq4", "64"])
+        .output()
+        .unwrap();
+    assert!(
+        bench.status.success(),
+        "bench-mkkv-arm failed: {}",
+        String::from_utf8_lossy(&bench.stderr)
+    );
+    let bj: serde_json::Value = serde_json::from_slice(&bench.stdout).unwrap();
+    assert_eq!(bj["mkkv_version"], 2);
+    assert_eq!(bj["quant"], "l23q8_restq4");
+    assert_eq!(bj["rope_checksum_finite"], true);
+    let bpt = bj["bytes_per_token"].as_f64().unwrap();
+    assert!(
+        (bpt - 5_632.0).abs() < 4.0,
+        "expected ~5632 B/tok, got {bpt}"
+    );
+}
+
+#[test]
+fn p43_prefix_kv_cache_index_persistence_invalidation_and_working_set() {
+    use mindfall::memory_page::{
+        KvQuantKind, MongrelKvPrefixKeyInput, PrefixKvCacheIndex, PREFIX_KV_INDEX_FILENAME,
+    };
+    use mindfall::working_set::{WorkingSetBudget, WorkingSetController};
+    use std::process::Command;
+
+    let dir = tempdir().unwrap();
+    let store = MemoryPageStore::open(dir.path()).unwrap();
+    let mut ws = WorkingSetController::new(WorkingSetBudget {
+        max_bytes: 1_000,
+        max_entries: 4,
+    });
+    let mut idx = PrefixKvCacheIndex::new();
+
+    let key_a = MongrelKvPrefixKeyInput {
+        tenant_id: 1,
+        repo_id: 10,
+        snapshot_epoch: 1,
+        policy_generation: 2,
+        ordered_revisions: vec![(101, 1, "h1".into()), (102, 3, "h2".into())],
+        tokenizer_fingerprint: "tok-v1".into(),
+        model_fingerprint: "bolt-e4b".into(),
+        adapter_fingerprint: None,
+        scope: MongrelKvScope::Fa5To23GlobalOnly,
+        quant: KvQuantKind::Int8Group32,
+        position_contract: "abs_rope_sw512".into(),
+    };
+    let mut key_b = key_a.clone();
+    key_b.repo_id = 20;
+    key_b.policy_generation = 5;
+    key_b.ordered_revisions = vec![(201, 1, "hb".into())];
+    let mut key_c = key_a.clone();
+    key_c.tenant_id = 2;
+    key_c.ordered_revisions = vec![(101, 1, "h1".into())];
+
+    // Path-traversal page_ref rejected without mutating index or working set.
+    assert!(idx
+        .insert(&key_a, "../bad", 400, 32, Some(&mut ws))
+        .is_err());
+    assert!(idx.is_empty());
+    assert!(ws.is_empty());
+
+    let hex_a = idx
+        .insert(&key_a, "page_a", 400, 32, Some(&mut ws))
+        .unwrap();
+    let hex_b = idx
+        .insert(&key_b, "page_b", 400, 32, Some(&mut ws))
+        .unwrap();
+    assert_eq!(ws.used_bytes(), 800);
+
+    // Exact hit & miss counters.
+    assert_eq!(
+        idx.lookup(&key_a, Some(&mut ws)).unwrap().as_deref(),
+        Some("page_a")
+    );
+    assert_eq!(idx.lookup(&key_c, Some(&mut ws)).unwrap(), None);
+    assert_eq!(idx.stats().hits, 1);
+    assert_eq!(idx.stats().misses, 1);
+
+    // Persist and reload atomically under MemoryPageStore lockfile.
+    let saved_path = idx.save_to_store(&store).unwrap();
+    assert_eq!(
+        saved_path.file_name().and_then(|n| n.to_str()),
+        Some(PREFIX_KV_INDEX_FILENAME)
+    );
+    let mut reloaded = PrefixKvCacheIndex::load_from_store(&store).unwrap();
+    assert_eq!(reloaded.len(), 2);
+    assert_eq!(reloaded.stats().hits, 1);
+    assert_eq!(reloaded.stats().misses, 1);
+    assert_eq!(
+        reloaded.lookup_by_key(&hex_a, None).as_deref(),
+        Some("page_a")
+    );
+
+    // MemoryPageStore::inspect_all_pages ignores index file cleanly.
+    let insp = store.inspect_all_pages().unwrap();
+    assert!(insp.orphan_files.is_empty());
+
+    // Evicting page_b from working set by inserting page_c (400 B, budget 1000 B)
+    // causes lookup_by_key(hex_b, Some(&mut ws)) to miss and prune the stale index entry.
+    // Touch key_a so key_b is colder and gets evicted first.
+    assert_eq!(
+        idx.lookup(&key_a, Some(&mut ws)).unwrap().as_deref(),
+        Some("page_a")
+    );
+    let _hex_c = idx
+        .insert(&key_c, "page_c", 400, 32, Some(&mut ws))
+        .unwrap();
+    assert_eq!(idx.lookup_by_key(&hex_b, Some(&mut ws)), None);
+
+    // Instant invalidation by memory_revision, policy_generation, and repo_id.
+    assert_eq!(reloaded.invalidate_memory_revision(1, 102, Some(99)), 0);
+    assert_eq!(reloaded.invalidate_memory_revision(1, 102, Some(3)), 1);
+    assert_eq!(reloaded.lookup_by_key(&hex_a, None), None);
+    assert_eq!(reloaded.invalidate_policy_below(1, 4), 0);
+    assert_eq!(reloaded.invalidate_policy_below(1, 6), 1);
+    assert_eq!(reloaded.lookup_by_key(&hex_b, None), None);
+    assert_eq!(reloaded.stats().invalidations, 2);
+
+    reloaded.insert(&key_a, "page_a2", 100, 8, None).unwrap();
+    assert_eq!(reloaded.invalidate_repo(1, 10), 1);
+    assert!(reloaded.is_empty());
+
+    // Fail-closed validation for tenant_id <= 0 (no silent clamping to 0).
+    let mut bad_tenant = key_a.clone();
+    bad_tenant.tenant_id = 0;
+    assert!(bad_tenant.compute_hex().is_err());
+    assert!(idx
+        .insert(&bad_tenant, "page_bad", 100, 8, Some(&mut ws))
+        .is_err());
+    bad_tenant.tenant_id = -5;
+    assert!(bad_tenant.compute_hex().is_err());
+    assert!(idx.invalidate_tenant(-5, Some(&mut ws)).is_err());
+    assert!(idx
+        .invalidate_repo_with_working_set(0, 10, Some(&mut ws))
+        .is_err());
+    assert!(idx
+        .invalidate_memory_revision_with_working_set(-1, 101, None, Some(&mut ws))
+        .is_err());
+    assert!(idx
+        .invalidate_policy_below_with_working_set(0, 2, Some(&mut ws))
+        .is_err());
+
+    // Eager WorkingSetController eviction on invalidation (plus atomic pinned refusal).
+    let mut ws2 = WorkingSetController::new(WorkingSetBudget {
+        max_bytes: 2_000,
+        max_entries: 8,
+    });
+    let mut idx2 = PrefixKvCacheIndex::new();
+    let ha = idx2.insert(&key_a, "pa", 300, 16, Some(&mut ws2)).unwrap();
+    let hb = idx2.insert(&key_b, "pb", 300, 16, Some(&mut ws2)).unwrap();
+    let hc = idx2.insert(&key_c, "pc", 300, 16, Some(&mut ws2)).unwrap();
+    assert_eq!(ws2.used_bytes(), 900);
+    assert_eq!(ws2.len(), 3);
+
+    let ws_key_a = PrefixKvCacheIndex::ws_cache_key(key_a.tenant_id, key_a.repo_id, &ha);
+    let ws_key_b = PrefixKvCacheIndex::ws_cache_key(key_b.tenant_id, key_b.repo_id, &hb);
+    let ws_key_c = PrefixKvCacheIndex::ws_cache_key(key_c.tenant_id, key_c.repo_id, &hc);
+
+    // Pinned entry blocks invalidation atomically (neither index nor working set mutates).
+    ws2.pin(&ws_key_a).unwrap();
+    assert!(idx2
+        .invalidate_repo_with_working_set(1, 10, Some(&mut ws2))
+        .is_err());
+    assert!(idx2.get_entry(&ha).is_some());
+    assert!(ws2.get(&ws_key_a).is_some());
+    ws2.unpin(&ws_key_a).unwrap();
+
+    // Unpinned invalidations eagerly free bytes & entries in WorkingSetController.
+    assert_eq!(
+        idx2.invalidate_memory_revision_with_working_set(1, 102, Some(3), Some(&mut ws2))
+            .unwrap(),
+        1
+    );
+    assert!(ws2.get(&ws_key_a).is_none());
+    assert_eq!(ws2.used_bytes(), 600);
+
+    assert_eq!(
+        idx2.invalidate_policy_below_with_working_set(1, 6, Some(&mut ws2))
+            .unwrap(),
+        1
+    );
+    assert!(ws2.get(&ws_key_b).is_none());
+    assert_eq!(ws2.used_bytes(), 300);
+
+    assert_eq!(
+        idx2.invalidate_repo_with_working_set(2, 10, Some(&mut ws2))
+            .unwrap(),
+        1
+    );
+    assert!(ws2.get(&ws_key_c).is_none());
+    assert_eq!(ws2.used_bytes(), 0);
+    assert!(ws2.is_empty());
+
+    // CLI rejects --strict-write-intent when combined with --mcp.
+    let bin = env!("CARGO_BIN_EXE_mindfall_runtime");
+    let bad_cli = Command::new(bin)
+        .args([
+            "--db",
+            dir.path().to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--mcp",
+            "--strict-write-intent",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_cli.status.success());
+    assert!(String::from_utf8_lossy(&bad_cli.stderr).contains("strict-write-intent"));
 }

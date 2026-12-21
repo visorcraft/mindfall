@@ -17,14 +17,17 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   non-destructive atomic bi-temporal `memory_edges` importer (`--import-scip`).
 - `src/explore.rs`: authorized snapshot-pinned bidirectional typed graph
   (`AuthorizedTypedGraph`, checking endpoint AND edge `repo_id` allowlists plus
-  `valid_from_ts <= now_ns` on active results) and one-shot compound
-  exploration (`explore_codebase`: source + callers + callees + call paths +
-  bounded reverse-BFS blast radius + compact `graph:` summary using `id=<N>`).
+  `valid_from_ts <= now_ns` on active results), one-shot compound exploration
+  (`explore_codebase`: source + callers + callees + call paths + bounded
+  reverse-BFS blast radius + compact `graph:` summary using `id=<N>`), and
+  SCIP-guided compact evidence compiler (`compile_evidence_bundle`,
+  `DEFAULT_EVIDENCE_TOKEN_BUDGET = 512`, deterministic ordering, sorted
+  `callers`/`callees` `id=<N>(...)`, SHA-256 provenance).
 - `src/mcp.rs`: thin stdio JSON-RPC 2.0 MCP server (`serve_mcp_stdio` /
   `--mcp`, 1 MiB line cap, pure JSON-RPC stdout, fail-closed write gating,
   repo-scoped `mindfall_write` supersession, strict arg type validation,
   snapshot-pinned `mindfall_query`).
-- `src/memory_page.rs`: versioned page manifests, canonical **`MKKV` v1** binary wire codec (`KvQuantKind`, `MongrelKvLayerBlob`, `MongrelKvPageBlob`, `encode_mongrel_kv_blob`, `decode_mongrel_kv_blob`, `256 MiB` limit, all 8 `MongrelKvScope` IDs), pure-Rust IEEE-754 `f16`/`bf16` conversion + `quantize_tensor_to_mkkv`/`dequantize_mkkv_tensor_to_f32`/`dequantize_mkkv_layer_to_f32` (`max_abs_diff = 0.0` Python→Rust parity), OS process-lifetime `File::try_lock()` (`PageStoreLockGuard`) across `stage_and_publish`, `recover_orphaned_blobs`, and `sweep_orphan_files_locked` (strict immutability, never deletes manifests), shared `verify_manifest_and_mkkv_blob` across `inspect_single_page` & `load_verified`, and `MongrelKvPrefixKeyInput` + `plan_authorized_kv_injection` (`--inspect-pages`, `--sweep-orphan-pages`, `--verify-mkkv-parity`, `--bench-mkkv-arm`).
+- `src/memory_page.rs`: versioned page manifests, canonical **`MKKV` v1/v2** binary wire codec (`KvQuantKind` incl. `from_v2_u8`/`as_v2_u8`, `MongrelKvLayerBlob`, `MongrelKvPageBlob`, `encode_mongrel_kv_blob`, `encode_mongrel_kv_blob_v2`, auto-dispatching `decode_mongrel_kv_blob`, `256 MiB` limit, all 8 `MongrelKvScope` IDs; v2 Option A: 20 B header `version=2, quant_id=0xFF`, 24 B descriptor `<HHBBBBIIII`, `layer_quant_id` in `{1=bf16, 2=int8_g32, 3=int4_g32}` with `0` rejected, `reserved0=reserved1=0`, manifest `"mixed_v2"`, v1 backwards-compatible), pure-Rust IEEE-754 `f16`/`bf16` conversion + `quantize_tensor_to_mkkv`/`dequantize_mkkv_tensor_to_f32`/`dequantize_mkkv_layer_to_f32` (`max_abs_diff = 0.0` Python→Rust parity across 7 pages / 31 layers), OS process-lifetime `File::try_lock()` (`PageStoreLockGuard`) across `stage_and_publish`, `recover_orphaned_blobs`, and `sweep_orphan_files_locked` (strict immutability, never deletes manifests), shared `verify_manifest_and_mkkv_blob` across `inspect_single_page` & `load_verified`, `PrefixKvCacheIndex` (fail-closed `validate_positive_tenant_id`, atomic lock-protected persistence, instant invalidation + eager atomic `WorkingSetController::remove` eviction), and `MongrelKvPrefixKeyInput` + `plan_authorized_kv_injection` (`--inspect-pages`, `--sweep-orphan-pages`, `--verify-mkkv-parity`, `--bench-mkkv-arm` incl. `l23q8_restq4`).
 - `src/store.rs`: `MindfallStore` batched ingest, atomic bi-temporal
   supersession, fail-closed single-table `SearchRequest` translation, P0.5
   `_mindfall_embedder_fp.json` enforcement (`stored_embedding_dim()`,
@@ -72,7 +75,9 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   secret-redacted `tool_output` archival across body + metadata, defaulting
   missing `trust_level` to `external_untrusted`), `--canary` / `--canary-file`,
   `--verify-ledger` (plus `--ledger-hmac-key-env <VAR>`),
-  `--repl`, OpenAI-compatible `--serve`, opt-in `--reranker-dir`,
+  `--repl`, OpenAI-compatible `--serve` (exposing `mindfall_citation_trie_audit`
+  from `RuntimeTurnOutput::citation_trie_audit`), opt-in `--strict-write-intent`
+  (rejected in `--mcp`, 3-refusal anti-loop breaker), opt-in `--reranker-dir`,
   source-attributed `--parent-window`, opt-in `--compact-tokens <N>`, and
   `--consolidate` (single-txn atomic idle episodic consolidation), read-only
   `--serve` default unless `--allow-writes`, fail-closed `--allow-retire`
@@ -86,14 +91,14 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
 - `tests/`: 10-test P0 correctness suite (`p0_correctness.rs`), plus protocol,
   retrieval, runtime, embedder/ingest, Codex regression, `reranker_tests.rs`,
   and Phase 0–7 contract/sprint suites (`phase0_contract_tests.rs` through
-  `phase5_6_sprint2_tests.rs`, `phase7_codegraph_mcp_tests.rs` — **`144/144`
-  Rust tests** across `23` test targets).
+  `phase5_6_sprint2_tests.rs`, `phase7_codegraph_mcp_tests.rs` — **`153/153`
+  Rust tests** across `23` test targets, `+` 0-test doctest target).
 - `train/`: strictly offline GPU training, dataset preparation, evaluation,
   failure attribution, and GGUF export scripts (`train_retriever_150m.py`,
   `train_approach1_lora.py`, `run_online_rpo.py`, `eval_approach1.py`,
   `eval_general_capability.py`, `analyze_failure_breakdown.py`,
-  `compute_p57_bootstrap_ci.py`, `export_mongrel_kv_golden.py`,
-  `approach2_cross_attn.py`, `approach2_v5_*.py`,
+  `compute_p57_bootstrap_ci.py`, `replay_approach2_ideas.py`,
+  `export_mongrel_kv_golden.py`, `approach2_cross_attn.py`, `approach2_v5_*.py`,
   `approach2_p58_mongrel_kv.py`, `approach2_p57_dual_channel.py`, `approach2_v6_literal_channel.py`, `approach2_v63_set_reader.py`,
   `approach2_p52_query_emitter.py`, `approach2_p53_pocket_emulator.py`,
   `approach2_p53b_combined_eval.py`, `train_approach2_mongrel_kv_lora.py`,
@@ -101,8 +106,8 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   `build_v3_approach1_datasets.py`, `build_v3_counterfactual_dataset.py`,
   `build_v4_approach1_datasets.py`, `build_v5_counterfactual_dataset.py`,
   `squeeze_gguf_2d.py`, `memory_protocol.py`, `test_train_suite.py` —
-  **`110/110` passed with Torch+PEFT on A100 (`12.955s`, `0` skipped, `0` errors);
-  bare `python3` without Torch: `60` passed / `50` skipped / `0` errors**).
+  **`115/115` passed with Torch+PEFT on A100 (`13.399s`, `0` skipped, `0` errors);
+  bare local `python3` without Torch: `115` ran (`62` passed / `53` skipped / `0` errors)**).
 - `data_scripts/`: commercial-clean, anti-leakage dataset builders and auditor.
 - `docs/`: architecture, protocol specification, verified benchmarks, and TriPi
   ARM64/NPU deployment guide.

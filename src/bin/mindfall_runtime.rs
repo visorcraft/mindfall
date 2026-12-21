@@ -19,8 +19,8 @@ use mindfall::ledger::TurnLedger;
 use mindfall::mcp::{serve_mcp_stdio, McpServerConfig, McpServerContext};
 use mindfall::memory_page::{
     decode_mongrel_kv_blob, dequantize_mkkv_layer_to_f32, encode_mongrel_kv_blob,
-    quantize_tensor_to_mkkv, sha256_bytes_hex, KvQuantKind, MemoryPageStore, MongrelKvLayerBlob,
-    MongrelKvPageBlob,
+    encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv, sha256_bytes_hex, KvQuantKind,
+    MemoryPageStore, MongrelKvLayerBlob, MongrelKvPageBlob,
 };
 use mindfall::protocol::{ProtocolContext, ProtocolExecutor};
 use mindfall::reranker::{CandleCrossEncoderReranker, Reranker};
@@ -85,16 +85,16 @@ fn print_usage() {
         "  --allow-embedder-migrate  Explicitly update _mindfall_embedder_fp.json on embedder mismatch (P0.5)"
     );
     println!(
-        "  --inspect-pages <DIR> Verify manifests, checksums, and MKKV v1 blobs in a MemoryPageStore dir"
+        "  --inspect-pages <DIR> Verify manifests, checksums, and MKKV v1/v2 blobs in a MemoryPageStore dir"
     );
     println!(
         "  --sweep-orphan-pages <DIR>  Remove orphan .tmp and unreferenced .raw/.lat files from a page store dir"
     );
     println!(
-        "  --verify-mkkv-parity <DIR>  Verify bit-exact Rust float32 MKKV v1 dequant parity against golden_synth_expected_f32.json"
+        "  --verify-mkkv-parity <DIR>  Verify bit-exact Rust float32 MKKV v1/v2 dequant parity against golden_synth_expected_f32.json"
     );
     println!(
-        "  --bench-mkkv-arm <SCOPE> <QUANT> <N_TOKENS>  Benchmark MKKV v1 encode/decode/dequant/RoPE-rebase latency"
+        "  --bench-mkkv-arm <SCOPE> <QUANT> <N_TOKENS>  Benchmark MKKV v1/v2 encode/decode/dequant/RoPE-rebase latency (QUANT includes l23q8_restq4)"
     );
     println!(
         "  --dim <N>             Embedding dimension when using --allow-hash-embedder (default: 64)"
@@ -156,6 +156,9 @@ fn print_usage() {
     );
     println!(
         "  --allow-retire        Allow model-emitted <mem_retire> (default: disabled; in --serve requires --allow-writes too)"
+    );
+    println!(
+        "  --strict-write-intent Refuse model-emitted mutations unless the prompt shows explicit write intent"
     );
     println!(
         "  --show-trace          Include raw <mem_*>/<mem_result> XML spans in output (or MINDFALL_SHOW_TRACE=1)"
@@ -243,6 +246,7 @@ struct CliArgs {
     api_key: Option<String>,
     allow_writes: bool,
     allow_retire: bool,
+    strict_write_intent: bool,
     show_trace: bool,
     model: Option<PathBuf>,
     draft_model: Option<PathBuf>,
@@ -319,6 +323,7 @@ fn parse_args() -> Result<CliArgs, String> {
             .filter(|v| !v.is_empty()),
         allow_writes: false,
         allow_retire: false,
+        strict_write_intent: false,
         show_trace: matches!(
             std::env::var("MINDFALL_SHOW_TRACE").as_deref(),
             Ok("1") | Ok("true") | Ok("TRUE")
@@ -568,6 +573,9 @@ fn parse_args() -> Result<CliArgs, String> {
             "--allow-retire" => {
                 cli.allow_retire = true;
             }
+            "--strict-write-intent" => {
+                cli.strict_write_intent = true;
+            }
             "--show-trace" => {
                 cli.show_trace = true;
             }
@@ -793,8 +801,9 @@ fn run_verify_mkkv_parity(pages_dir: &std::path::Path) -> mindfall::Result<serde
         checked_pages += 1;
         page_results.push(serde_json::json!({
             "page_ref": pref,
+            "mkkv_version": if blob.is_mixed_v2 { 2 } else { 1 },
             "scope": blob.scope.as_str(),
-            "quant": blob.quant.as_str(),
+            "quant": blob.effective_quant_str(),
             "blob_bytes": lat_bytes.len(),
             "exact_sha_match": p_ok,
         }));
@@ -817,7 +826,12 @@ fn run_bench_mkkv_arm(
     n_tokens: u32,
 ) -> mindfall::Result<serde_json::Value> {
     let scope = parse_mkkv_scope_arg(scope_s)?;
-    let quant = parse_mkkv_quant_arg(quant_s)?;
+    let is_l23q8_restq4 = quant_s.trim() == "l23q8_restq4";
+    let uniform_quant = if is_l23q8_restq4 {
+        KvQuantKind::Int4Group32
+    } else {
+        parse_mkkv_quant_arg(quant_s)?
+    };
     let geom = BoltKvGeometry::nemotron_bolt_e4b();
     let n_kv_heads = geom.global_nkv as u16;
     let mut layers = Vec::with_capacity(scope.layer_ids().len());
@@ -837,15 +851,25 @@ fn run_bench_mkkv_arm(
         } else {
             geom.local_head_dim
         } as u16;
+        let lq = if is_l23q8_restq4 {
+            if lid == 23 {
+                KvQuantKind::Int8Group32
+            } else {
+                KvQuantKind::Int4Group32
+            }
+        } else {
+            uniform_quant
+        };
         let n_el = (n_tokens as usize) * (n_kv_heads as usize) * (hd as usize);
         let k_src: Vec<f32> = (0..n_el).map(|_| next_f32()).collect();
         let v_src: Vec<f32> = (0..n_el).map(|_| next_f32()).collect();
-        let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&k_src, quant)?;
-        let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&v_src, quant)?;
+        let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&k_src, lq)?;
+        let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&v_src, lq)?;
         layers.push(MongrelKvLayerBlob {
             layer_id: lid,
             head_dim: hd,
             is_global,
+            quant: if is_l23q8_restq4 { Some(lq) } else { None },
             k_data,
             v_data,
             k_scales_f16,
@@ -853,17 +877,34 @@ fn run_bench_mkkv_arm(
         });
         total_elements += n_el * 2;
     }
-    let page = MongrelKvPageBlob {
-        scope,
-        quant,
-        group_size: quant.group_size(),
-        n_tokens,
-        n_kv_heads,
-        layers,
+    let page = if is_l23q8_restq4 {
+        MongrelKvPageBlob {
+            scope,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens,
+            n_kv_heads,
+            is_mixed_v2: true,
+            layers,
+        }
+    } else {
+        MongrelKvPageBlob {
+            scope,
+            quant: uniform_quant,
+            group_size: uniform_quant.group_size(),
+            n_tokens,
+            n_kv_heads,
+            is_mixed_v2: false,
+            layers,
+        }
     };
 
     let t_enc0 = std::time::Instant::now();
-    let wire = encode_mongrel_kv_blob(&page)?;
+    let wire = if page.is_mixed_v2 {
+        encode_mongrel_kv_blob_v2(&page)?
+    } else {
+        encode_mongrel_kv_blob(&page)?
+    };
     let encode_ms = t_enc0.elapsed().as_secs_f64() * 1000.0;
 
     let t_dec0 = std::time::Instant::now();
@@ -895,8 +936,9 @@ fn run_bench_mkkv_arm(
     };
 
     Ok(serde_json::json!({
+        "mkkv_version": if decoded.is_mixed_v2 { 2 } else { 1 },
         "scope": scope.as_str(),
-        "quant": quant.as_str(),
+        "quant": if is_l23q8_restq4 { "l23q8_restq4" } else { decoded.effective_quant_str() },
         "n_tokens": n_tokens,
         "blob_bytes": wire.len(),
         "bytes_per_token": ((wire.len() as f64) / (n_tokens as f64) * 100.0).round() / 100.0,
@@ -1472,6 +1514,11 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
                                     serde_json::to_value(verification)
                                         .unwrap_or(serde_json::Value::Null);
                             }
+                            if let Some(ref trie_audit) = out.citation_trie_audit {
+                                resp_json["mindfall_citation_trie_audit"] =
+                                    serde_json::to_value(trie_audit)
+                                        .unwrap_or(serde_json::Value::Null);
+                            }
                             if !out.alias_map.is_empty() {
                                 resp_json["mindfall_alias_map"] =
                                     serde_json::to_value(&out.alias_map)
@@ -1670,6 +1717,11 @@ fn main() {
 
     if cli.serve.is_some() && cli.allow_retire && !cli.allow_writes {
         eprintln!("error: --allow-retire in --serve requires --allow-writes");
+        process::exit(2);
+    }
+
+    if cli.mcp && cli.strict_write_intent {
+        eprintln!("error: --strict-write-intent is not applicable in --mcp mode");
         process::exit(2);
     }
 
@@ -2713,6 +2765,7 @@ fn main() {
             true
         },
         allow_retire: cli.allow_retire,
+        strict_write_intent: cli.strict_write_intent,
         max_retires_per_turn: 2,
         enable_ordinal_aliases: cli.ordinal_aliases,
         verify_post_generation: cli.verify_answer,

@@ -234,6 +234,34 @@ impl WorkingSetController {
         Ok(emitted)
     }
 
+    /// Remove a single unpinned entry by key and record an eviction audit event.
+    /// Returns `Ok(None)` if the key is absent; fails closed if the entry is pinned.
+    pub fn remove(&mut self, key: &str, reason: &str) -> Result<Option<WorkingSetEvictionEvent>> {
+        let Some(entry) = self.entries.get(key) else {
+            return Ok(None);
+        };
+        if entry.pin_count > 0 {
+            return Err(MindfallError::Protocol(format!(
+                "cannot remove pinned working-set entry '{key}' (pin_count={})",
+                entry.pin_count
+            )));
+        }
+        let removed = self.entries.remove(key).ok_or_else(|| {
+            MindfallError::Protocol(format!("working set key disappeared: {key}"))
+        })?;
+        self.used_bytes = self.used_bytes.saturating_sub(removed.size_bytes);
+        self.seq = self.seq.saturating_add(1);
+        let ev = WorkingSetEvictionEvent {
+            evicted_key: removed.key,
+            freed_bytes: removed.size_bytes,
+            reason: reason.to_string(),
+            trigger_key: format!("remove:{key}"),
+            seq: self.seq,
+        };
+        self.eviction_log.push(ev.clone());
+        Ok(Some(ev))
+    }
+
     /// Purge all entries owned by a tenant (fails closed if any remain pinned).
     pub fn purge_tenant(&mut self, tenant_id: u64) -> Result<usize> {
         let pinned = self

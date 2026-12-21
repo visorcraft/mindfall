@@ -5615,9 +5615,13 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             res = eg.run_synthetic_self_test(Path(td))
-            self.assertEqual(res["pages_written"], 6)
+            self.assertEqual(res["pages_written"], 7)
             man = json.loads((Path(td) / "golden_synth_expected_f32.json").read_text(encoding="utf-8"))
-            self.assertEqual(len(man["pages"]), 6)
+            self.assertEqual(len(man["pages"]), 7)
+            v2_entry = man["pages"][6]
+            self.assertEqual(v2_entry["page_ref"], "golden_synth_fa_5_11_17_23_l23q8_restq4")
+            self.assertEqual(v2_entry["quant"], "mixed_v2")
+            self.assertEqual(v2_entry["mkkv_version"], 2)
 
     @unittest.skipUnless(HAS_TORCH, "requires torch")
     def test_r11_fake_quant_matches_mkkv_v1_codec_exact_and_new_knobs(self) -> None:
@@ -5811,6 +5815,571 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         ])
         self.assertEqual(args_l.init_adapter, "/tmp/init")
         self.assertEqual(args_l.quantize_kv_bits, "8,4")
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_r12_p57_sliding_doc_logit_bias_owning_and_shared_masks(self) -> None:
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+        import approach2_p58_mongrel_kv as p58
+
+        class _Attn(nn.Module):
+            def __init__(self, d: int, is_sliding: bool, is_shared: bool) -> None:
+                super().__init__()
+                self.head_dim = d
+                self.num_key_value_groups = 1
+                self.scaling = 1.0
+                self.is_sliding = is_sliding
+                self.sliding_window = 4 if is_sliding else None
+                self.is_kv_shared_layer = is_shared
+                self.store_full_length_kv = not is_shared
+                self.layer_type = "sliding_attention" if is_sliding else "full_attention"
+                self.q_proj = nn.Linear(d, d, bias=False)
+                self.q_norm = nn.Identity()
+                if not is_shared:
+                    self.k_proj = nn.Linear(d, d, bias=False)
+                    self.v_proj = nn.Linear(d, d, bias=False)
+                    self.k_norm = nn.Identity()
+                    self.v_norm = nn.Identity()
+                self.o_proj = nn.Linear(d, d, bias=False)
+
+            def forward(self, hidden_states, position_embeddings, attention_mask, shared_kv_states, cache=None, **kwargs):
+                return hidden_states, None
+
+        class _Layer(nn.Module):
+            def __init__(self, a: nn.Module) -> None:
+                super().__init__()
+                self.self_attn = a
+
+        torch.manual_seed(17)
+        l0_sl_own = _Layer(_Attn(8, is_sliding=True, is_shared=False))
+        l1_fl_own = _Layer(_Attn(8, is_sliding=False, is_shared=False))
+        l2_sl_shr = _Layer(_Attn(8, is_sliding=True, is_shared=True))
+        l3_fl_shr = _Layer(_Attn(8, is_sliding=False, is_shared=True))
+        ctrl = p58.MongrelKvController(
+            [l0_sl_own, l1_fl_own, l2_sl_shr, l3_fl_shr],
+            lambda t, c, s, unsqueeze_dim=2: t,
+            lambda *a, **kw: (None, None),
+            sliding_window=4,
+        )
+        ctrl.sliding_donor_layer = 0
+        ctrl.full_donor_layer = 1
+        ctrl.first_consumer_layer = 2
+        ctrl.install()
+
+        doc_len = 3
+        q_len = 2
+        hs = torch.randn(1, q_len, 8)
+        pe = (torch.ones(1, q_len, 8), torch.zeros(1, q_len, 8))
+        doc_kv = {
+            0: (torch.randn(1, 1, doc_len, 8), torch.randn(1, 1, doc_len, 8)),
+            1: (torch.randn(1, 1, doc_len, 8), torch.randn(1, 1, doc_len, 8)),
+        }
+
+        seen_masks = []
+        orig_sdpa = F.scaled_dot_product_attention
+
+        def _recording_sdpa(q, k, v, attn_mask=None, **kw):
+            seen_masks.append(attn_mask.detach().clone() if attn_mask is not None else None)
+            return orig_sdpa(q, k, v, attn_mask=attn_mask, **kw)
+
+        try:
+            F.scaled_dot_product_attention = _recording_sdpa
+            ctrl.set_concat_kv(doc_kv, [0, 1], target_device=torch.device("cpu"), sliding_doc_logit_bias=-4.0)
+            shared = {}
+            for layer in (l0_sl_own, l1_fl_own, l2_sl_shr, l3_fl_shr):
+                y, _ = layer.self_attn(hs, pe, None, shared)
+                self.assertTrue(torch.isfinite(y).all())
+        finally:
+            F.scaled_dot_product_attention = orig_sdpa
+
+        self.assertEqual(len(seen_masks), 4)
+        # Layers 0 (owning sliding) & 2 (shared sliding): unmasked doc keys carry -4.0, self keys carry 0.0.
+        for li in (0, 2):
+            m = seen_masks[li][0, 0]  # [q_len=2, total_k=5], q_pos=[3,4], window=4
+            # q_pos=3 sees doc_pos in [0,1,2] (all > -1); q_pos=4 sees doc_pos in [1,2] (0 is masked).
+            self.assertEqual(float(m[0, 0]), -4.0)
+            self.assertEqual(float(m[0, 2]), -4.0)
+            self.assertEqual(float(m[0, 3]), 0.0)
+            self.assertEqual(float(m[1, 1]), -4.0)
+            self.assertEqual(float(m[1, 4]), 0.0)
+            self.assertLess(float(m[1, 0]), -1e30)
+        # Layers 1 (owning full) & 3 (shared full): unaffected by sliding_doc_logit_bias (0.0 on all doc keys).
+        for li in (1, 3):
+            m = seen_masks[li][0, 0]
+            self.assertEqual(float(m[0, 0]), 0.0)
+            self.assertEqual(float(m[1, 0]), 0.0)
+            self.assertEqual(float(m[1, 4]), 0.0)
+
+        ctrl.set_off()
+        self.assertIsNone(ctrl.sliding_doc_logit_bias)
+        self.assertEqual(ctrl.doc_logit_bias, 0.0)
+        ctrl.uninstall()
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_r12_p57_suite2_end_to_end_6tuple_and_layer_bits(self) -> None:
+        import numpy as np
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+        import approach2_p57_dual_channel as p57
+        import approach2_p58_mongrel_kv as p58
+        import export_mongrel_kv_golden as eg
+
+        # 1. Verify quantize_pages_per_layer matches canonical MKKV pack/unpack for l23bf16 & l23q8_restq4.
+        rng = np.random.default_rng(2026)
+        scope = (5, 11, 17, 23)
+        raw_pages = {}
+        raw_np = {}
+        for lid in scope:
+            k_arr = rng.normal(0.0, 0.6, size=(2, 2, 512)).astype(np.float32)
+            v_arr = rng.normal(0.0, 0.6, size=(2, 2, 512)).astype(np.float32)
+            raw_np[lid] = (k_arr, v_arr)
+            # [1, n_kv_heads, n_tok, head_dim]
+            raw_pages[lid] = (
+                torch.from_numpy(k_arr).permute(1, 0, 2).unsqueeze(0),
+                torch.from_numpy(v_arr).permute(1, 0, 2).unsqueeze(0),
+            )
+        for spec_str, q_map in (
+            ("23:16,5:8,11:8,17:8", {23: "bf16", 5: "int8_g32", 11: "int8_g32", 17: "int8_g32"}),
+            ("23:8,5:4,11:4,17:4", {23: "int8_g32", 5: "int4_g32", 11: "int4_g32", 17: "int4_g32"}),
+        ):
+            parsed = p58.parse_layer_bits_spec(spec_str)
+            q_pages = p58.quantize_pages_per_layer(raw_pages, scope, default_bits=8, layer_bits_override=parsed)
+            for lid in scope:
+                kd_t, vd_t = q_pages[lid]
+                kd = kd_t[0].permute(1, 0, 2).float().numpy()
+                vd = vd_t[0].permute(1, 0, 2).float().numpy()
+                k_b, k_s = eg.pack_quantized_tensor(raw_np[lid][0], q_map[lid])
+                v_b, v_s = eg.pack_quantized_tensor(raw_np[lid][1], q_map[lid])
+                self.assertEqual(float(np.max(np.abs(kd - eg.unpack_quantized_tensor(k_b, k_s, q_map[lid], raw_np[lid][0].shape)))), 0.0)
+                self.assertEqual(float(np.max(np.abs(vd - eg.unpack_quantized_tensor(v_b, v_s, q_map[lid], raw_np[lid][1].shape)))), 0.0)
+
+        # 2. Fail-closed checks on Wave 3/4 R11 Suite 2 flags.
+        with self.assertRaises(ValueError):
+            p57._parse_named_layer_bits_specs("empty=")
+        with self.assertRaises(ValueError):
+            p57._run_locked_120_suite(
+                locked_rows=[],
+                corpus_path=Path("/dev/null"),
+                corpus_emb_path=Path("/dev/null"),
+                retriever_dir=Path("/dev/null"),
+                base_model=None,
+                controller=None,
+                tokenizer=None,
+                device=torch.device("cpu"),
+                scope_layers=scope,
+                l22_doc_bias=float("nan"),
+            )
+
+        # 3. Full CPU end-to-end _run_locked_120_suite covering int8_all_scopes, l22_doc_bias=-4.0,
+        #    and suite2_layer_bits (catches 6-tuple unpack crashes in final_arms loop!).
+        class _MiniAttn(nn.Module):
+            def __init__(self, d: int, is_sliding: bool) -> None:
+                super().__init__()
+                self.head_dim = d
+                self.is_sliding = is_sliding
+                self.layer_type = "sliding_attention" if is_sliding else "full_attention"
+                self.sliding_window = 512 if is_sliding else None
+                self.is_kv_shared_layer = False
+                self.store_full_length_kv = True
+                self.num_key_value_groups = 1
+                self.scaling = 1.0
+                self.q_proj = nn.Linear(d, d, bias=False)
+                self.k_proj = nn.Linear(d, d, bias=False)
+                self.v_proj = nn.Linear(d, d, bias=False)
+                self.o_proj = nn.Linear(d, d, bias=False)
+                self.q_norm = nn.Identity()
+                self.k_norm = nn.Identity()
+                self.v_norm = nn.Identity()
+
+            def forward(self, hidden_states, position_embeddings, attention_mask=None, shared_kv_states=None, cache=None, **kwargs):
+                q = self.q_proj(hidden_states).unsqueeze(1)
+                k = self.k_proj(hidden_states).unsqueeze(1)
+                v = self.v_proj(hidden_states).unsqueeze(1)
+                out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+                return self.o_proj(out.squeeze(1)), None
+
+        class _MiniLayer(nn.Module):
+            def __init__(self, d: int, is_sliding: bool) -> None:
+                super().__init__()
+                self.self_attn = _MiniAttn(d, is_sliding)
+
+        class _MiniModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.embed = nn.Embedding(256, 32)
+                self.layers = nn.ModuleList([_MiniLayer(32, is_sliding=(i not in (5, 11, 17, 23))) for i in range(24)])
+                self.lm_head = nn.Linear(32, 256, bias=False)
+
+            def forward(self, input_ids, position_ids=None, use_cache=False, past_key_values=None, **_kw):
+                h = self.embed(input_ids)
+                pe = (torch.ones(1, h.shape[1], 32), torch.zeros(1, h.shape[1], 32))
+                sh = {}
+                for layer in self.layers:
+                    out, _ = layer.self_attn(h, pe, None, sh)
+                    h = h + out
+                class _O:
+                    pass
+                o = _O()
+                o.logits = self.lm_head(h)
+                o.past_key_values = None
+                return o
+
+        class _MiniTok:
+            bos_token_id = 1
+            eos_token_id = 2
+
+            def __call__(self, text, add_special_tokens=False):
+                class _O:
+                    input_ids = [3 + (ord(c) % 100) for c in (text or "a")[:8]]
+                return _O()
+
+            def decode(self, ids, skip_special_tokens=True):
+                return "alpha_sym 42"
+
+        mini_model = _MiniModel().eval()
+        ctrl = p58.MongrelKvController(
+            mini_model.layers,
+            lambda t, c, s, unsqueeze_dim=2: t,
+            lambda *a, **kw: (None, None),
+            sliding_window=512,
+        )
+        ctrl.install()
+        orig_read = p57.read_f32_matrix
+        orig_build = p57.build_retriever_embedder
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            corp = td_p / "corpus.jsonl"
+            corp.write_text(
+                json.dumps({
+                    "id": 10,
+                    "repo_id": 1,
+                    "tenant_id": 1,
+                    "state": "active",
+                    "valid_from_ts": 0,
+                    "valid_to_ts": 10**18,
+                    "symbol_path": "alpha_sym",
+                    "memory_kind": "symbol",
+                    "content": "alpha_sym value is 42",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            p57.read_f32_matrix = lambda *a, **kw: np.ones((1, 768), dtype=np.float32)
+            p57.build_retriever_embedder = lambda *_a, **_kw: (lambda _q: np.ones(768, dtype=np.float32))
+            try:
+                res = p57._run_locked_120_suite(
+                    locked_rows=[{
+                        "id": "q1",
+                        "domain": "code",
+                        "query_text": "alpha_sym",
+                        "repo_id": 1,
+                        "tenant_id": 1,
+                        "expected_answer": "alpha_sym 42",
+                        "abstain": False,
+                    }],
+                    corpus_path=corp,
+                    corpus_emb_path=td_p / "emb.f32",
+                    retriever_dir=td_p,
+                    base_model=mini_model,
+                    controller=ctrl,
+                    tokenizer=_MiniTok(),
+                    device=torch.device("cpu"),
+                    scope_layers=p58.SCOPE_LAYERS["fa_plus_22"],
+                    scope_name="fa_plus_22",
+                    suite2_scopes=["fa_plus_22", "fa_5_11_17_23"],
+                    max_new_tokens=2,
+                    trace_out_dir=td_p / "out",
+                    int8_all_scopes=True,
+                    l22_doc_bias=-4.0,
+                    layer_bits_specs=p57._parse_named_layer_bits_specs(
+                        "l23bf16=23:16,5:8,11:8,17:8;l23q8_restq4=23:8,5:4,11:4,17:4"
+                    ),
+                    checkpoint_every=1,
+                )
+            finally:
+                p57.read_f32_matrix = orig_read
+                p57.build_retriever_embedder = orig_build
+                ctrl.uninstall()
+
+            expected_arms = {
+                "locked_arm0_mem_off",
+                "locked_arm1_prompt_text_rag",
+                "locked_arm2_mongrel_kv_fa_plus_22_bf16",
+                "locked_arm2_mongrel_kv_fa_5_11_17_23_bf16",
+                "locked_arm3_mongrel_kv_fa_plus_22_int8",
+                "locked_arm3_mongrel_kv_fa_5_11_17_23_int8",
+                "locked_arm2b_mongrel_kv_fa_plus_22_l22bias_m4_bf16",
+                "locked_arm3b_mongrel_kv_fa_plus_22_l22bias_m4_int8",
+                "locked_arm5_mongrel_kv_fa_plus_22_l23bf16",
+                "locked_arm5_mongrel_kv_fa_plus_22_l23q8_restq4",
+            }
+            self.assertEqual(set(res["arms"].keys()), expected_arms)
+            self.assertTrue((td_p / "out" / "suite2_traces.jsonl").is_file())
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_r12_mkv_lora_2step_teacher_kl_and_layer_bits(self) -> None:
+        import math
+        import torch
+        import torch.nn as nn
+        import train_approach2_mongrel_kv_lora as mkv_lora
+
+        torch.manual_seed(5)
+        vocab = 64
+        student = nn.Sequential(nn.Embedding(vocab, 16), nn.Linear(16, vocab, bias=False))
+        teacher = nn.Sequential(nn.Embedding(vocab, 16), nn.Linear(16, vocab, bias=False))
+        for p in teacher.parameters():
+            p.requires_grad_(False)
+        teacher_init = [p.detach().clone() for p in teacher.parameters()]
+        student_init = [p.detach().clone() for p in student.parameters()]
+
+        # Verify self-distillation yields ~0.0 KL.
+        inp_self = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+        lg_self = student(inp_self)
+        _loss_self, kl_self = mkv_lora._compute_weighted_ce_loss_with_offsets(
+            torch, lg_self, [1, 2, 3, 4], "42", [(0, 2)], 2, ["42"], 2.5,
+            teacher_logits=lg_self.detach(), teacher_kl_weight=0.3, teacher_kl_temp=1.5,
+        )
+        self.assertIsNotNone(kl_self)
+        self.assertLess(abs(kl_self), 1e-5)
+
+        opt = torch.optim.AdamW(student.parameters(), lr=5e-2)
+        kl_vals = []
+        losses = []
+        for qa_ids, ans_txt, q_len in (
+            ([1, 2, 3, 4, 5], "42", 2),
+            ([6, 7, 8], "9", 2),  # 1-token supervised answer edge case!
+        ):
+            opt.zero_grad()
+            inp = torch.tensor([qa_ids], dtype=torch.long)
+            with torch.no_grad():
+                t_logits = teacher(inp)
+            s_logits = student(inp)
+            loss, kl_val = mkv_lora._compute_weighted_ce_loss_with_offsets(
+                torch,
+                s_logits,
+                qa_ids,
+                ans_txt,
+                [(0, len(ans_txt))],
+                q_len,
+                [ans_txt],
+                2.5,
+                teacher_logits=t_logits,
+                teacher_kl_weight=0.3,
+                teacher_kl_temp=1.5,
+            )
+            self.assertIsNotNone(loss)
+            self.assertIsNotNone(kl_val)
+            self.assertTrue(math.isfinite(float(loss.detach())))
+            self.assertTrue(math.isfinite(kl_val) and kl_val >= 0.0)
+            loss.backward()
+            opt.step()
+            losses.append(float(loss.detach()))
+            kl_vals.append(kl_val)
+
+        moved = any(not torch.equal(p.detach(), p0) for p, p0 in zip(student.parameters(), student_init))
+        self.assertTrue(moved, "student weights did not update over 2 KL steps")
+        for p, p0 in zip(teacher.parameters(), teacher_init):
+            self.assertTrue(torch.equal(p.detach(), p0), "teacher weights mutated")
+
+        args_lb = mkv_lora.build_arg_parser().parse_args([
+            "--output-dir", "/tmp/o",
+            "--quantize-kv-layer-bits", "23:8,5:4,11:4,17:4",
+        ])
+        self.assertEqual(args_lb.quantize_kv_layer_bits, "23:8,5:4,11:4,17:4")
+
+    def test_r12_mkkv_v2_mixed_precision_codec_and_7th_golden_page(self) -> None:
+        import struct
+        import numpy as np
+        import export_mongrel_kv_golden as eg
+
+        self.assertEqual(eg.MKKV_HEADER_BYTES, 20)
+        self.assertEqual(eg.MKKV_V2_LAYER_DESC_BYTES, 24)
+        self.assertEqual(eg.V2_QUANT_TO_WIRE_ID, {"bf16": 1, "int8_g32": 2, "int4_g32": 3})
+
+        rng = np.random.default_rng(314)
+        n_tok = 4
+        scope = "fa_5_11_17_23"
+        layer_quants = {5: "int4_g32", 11: "int4_g32", 17: "int4_g32", 23: "int8_g32"}
+        layers_kv = {
+            lid: (
+                rng.normal(0.0, 0.5, size=(n_tok, eg.BOLT_KV_HEADS, 512)).astype(np.float32),
+                rng.normal(0.0, 0.5, size=(n_tok, eg.BOLT_KV_HEADS, 512)).astype(np.float32),
+            )
+            for lid in eg.SCOPE_LAYERS_MAP[scope]
+        }
+        blob = eg.encode_mkkv_v2(scope=scope, n_tokens=n_tok, layers_kv=layers_kv, layer_quants=layer_quants)
+        self.assertEqual(len(blob), 20 + 4 * 24 + n_tok * (2176 + 3 * 1152))
+
+        dec = eg.decode_mkkv(blob)
+        self.assertEqual(dec["version"], 2)
+        self.assertEqual(dec["scope"], scope)
+        self.assertEqual(dec["quant"], "mixed_v2")
+        self.assertEqual(dec["layer_quants"], layer_quants)
+        for lid, lq in layer_quants.items():
+            tol = 0.03 if lq == "int8_g32" else 0.45
+            kd, vd = dec["layers"][lid]
+            self.assertLess(float(np.max(np.abs(layers_kv[lid][0] - kd))), tol)
+            self.assertLess(float(np.max(np.abs(layers_kv[lid][1] - vd))), tol)
+
+        # Negative fail-closed checks on v2 header & descriptors.
+        with self.assertRaises(ValueError):
+            eg.decode_mkkv_v2(blob[:-1])
+        with self.assertRaises(ValueError):
+            eg.decode_mkkv_v2(blob + b"\x00")
+        bad_q0 = bytearray(blob)
+        lid, hd, _qid, gs, r0, r1, kl, vl, ksl, vsl = struct.unpack_from(eg.MKKV_V2_LAYER_DESC_FMT, bad_q0, 20)
+        struct.pack_into(eg.MKKV_V2_LAYER_DESC_FMT, bad_q0, 20, lid, hd, 0, gs, r0, r1, kl, vl, ksl, vsl)
+        with self.assertRaises(ValueError):
+            eg.decode_mkkv_v2(bytes(bad_q0))
+        bad_res = bytearray(blob)
+        struct.pack_into(eg.MKKV_V2_LAYER_DESC_FMT, bad_res, 20, lid, hd, 3, gs, 1, r1, kl, vl, ksl, vsl)
+        with self.assertRaises(ValueError):
+            eg.decode_mkkv_v2(bytes(bad_res))
+        bad_hdr_q = bytearray(blob)
+        bad_hdr_q[7] = 1
+        with self.assertRaises(ValueError):
+            eg.decode_mkkv_v2(bytes(bad_hdr_q))
+        bad_hdr_gs = bytearray(blob)
+        bad_hdr_gs[8] = 32
+        with self.assertRaises(ValueError):
+            eg.decode_mkkv_v2(bytes(bad_hdr_gs))
+
+        # 3-way mixed fa_plus_22 (bf16 + int8_g32 + int4_g32) roundtrip.
+        lq_fa5 = {5: "int4_g32", 11: "int4_g32", 17: "int8_g32", 22: "int8_g32", 23: "bf16"}
+        kv_fa5 = {
+            lid: (
+                rng.normal(0.0, 0.5, size=(2, eg.BOLT_KV_HEADS, 512 if lid in eg.GLOBAL_LAYERS else 256)).astype(np.float32),
+                rng.normal(0.0, 0.5, size=(2, eg.BOLT_KV_HEADS, 512 if lid in eg.GLOBAL_LAYERS else 256)).astype(np.float32),
+            )
+            for lid in eg.SCOPE_LAYERS_MAP["fa_plus_22"]
+        }
+        b_fa5 = eg.encode_mkkv_v2(scope="fa_plus_22", n_tokens=2, layers_kv=kv_fa5, layer_quants=lq_fa5)
+        self.assertEqual(eg.decode_mkkv_v2(b_fa5)["layer_quants"], lq_fa5)
+
+        # Synthetic self-test writes 6 v1 pages + 7th v2 page with mixed_v2 manifest.
+        with tempfile.TemporaryDirectory() as td:
+            res = eg.run_synthetic_self_test(Path(td))
+            self.assertEqual(res["pages_written"], 7)
+            v2_man = json.loads((Path(td) / "golden_synth_fa_5_11_17_23_l23q8_restq4.manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(v2_man["quantization"], "mixed_v2")
+            self.assertEqual(v2_man["dtype"], "mixed_v2")
+            self.assertEqual(v2_man["layer_set"], [5, 11, 17, 23])
+            v1_blob = (Path(td) / "golden_synth_fa_plus_22_int8.lat").read_bytes()
+            v2_blob = (Path(td) / "golden_synth_fa_5_11_17_23_l23q8_restq4.lat").read_bytes()
+            self.assertEqual(eg.decode_mkkv(v1_blob)["quant"], "int8_g32")
+            self.assertEqual(eg.decode_mkkv(v2_blob)["quant"], "mixed_v2")
+
+    def test_r12_export_l23q8_restq4_live_helper_and_manifest(self) -> None:
+        import numpy as np
+        import export_mongrel_kv_golden as eg
+
+        self.assertEqual(eg._normalize_quant_name("l23q8_restq4"), "l23q8_restq4")
+        self.assertEqual(eg._normalize_quant_name("mixed_l23q8_restq4"), "l23q8_restq4")
+        self.assertEqual(
+            eg.resolve_layer_quants_for_named_spec("fa_5_11_17_23", "l23q8_restq4"),
+            {5: "int4_g32", 11: "int4_g32", 17: "int4_g32", 23: "int8_g32"},
+        )
+        self.assertEqual(
+            eg.resolve_layer_quants_for_named_spec("fa_plus_22", "l23q8_restq4"),
+            {5: "int4_g32", 11: "int4_g32", 17: "int4_g32", 22: "int4_g32", 23: "int8_g32"},
+        )
+        with self.assertRaises(ValueError):
+            eg.resolve_layer_quants_for_named_spec("fa_5_11_17_23", "unknown_preset")
+        # Temporarily simulate a scope without layer 23 to verify fail-closed rejection.
+        orig_map = dict(eg.SCOPE_LAYERS_MAP)
+        try:
+            eg.SCOPE_LAYERS_MAP["no_l23_test"] = (5, 11, 17)
+            with self.assertRaises(ValueError):
+                eg.resolve_layer_quants_for_named_spec("no_l23_test", "l23q8_restq4")
+        finally:
+            eg.SCOPE_LAYERS_MAP.clear()
+            eg.SCOPE_LAYERS_MAP.update(orig_map)
+
+        rng = np.random.default_rng(77)
+        layers_np = {
+            lid: (
+                rng.normal(0.0, 0.5, size=(2, eg.BOLT_KV_HEADS, 512)).astype(np.float32),
+                rng.normal(0.0, 0.5, size=(2, eg.BOLT_KV_HEADS, 512)).astype(np.float32),
+            )
+            for lid in eg.SCOPE_LAYERS_MAP["fa_5_11_17_23"]
+        }
+        blob_v2, dec_v2, man_q_v2, lq_map = eg._encode_and_decode_golden_blob(
+            scope="fa_5_11_17_23", qname="l23q8_restq4", n_tokens=2, layers_np=layers_np
+        )
+        self.assertEqual(man_q_v2, "mixed_v2")
+        self.assertEqual(dec_v2["version"], eg.MKKV_VERSION_V2)
+        self.assertEqual(dec_v2["quant"], "mixed_v2")
+        self.assertEqual(lq_map, {5: "int4_g32", 11: "int4_g32", 17: "int4_g32", 23: "int8_g32"})
+        with tempfile.TemporaryDirectory() as td:
+            man_p = eg.write_memory_page(
+                Path(td),
+                page_ref="golden_short_fa_5_11_17_23_l23q8_restq4",
+                raw_bytes=b"hello",
+                latent_blob=blob_v2,
+                scope="fa_5_11_17_23",
+                quant=man_q_v2,
+                n_tokens=2,
+                token_ids=[1, 2],
+                model_fp="m",
+                tokenizer_fp="t",
+            )
+            man = json.loads(man_p.read_text(encoding="utf-8"))
+            self.assertEqual(man["quantization"], "mixed_v2")
+            self.assertEqual(man["dtype"], "mixed_v2")
+
+        # Verify v1 path stays untouched through the same helper.
+        blob_v1, dec_v1, man_q_v1, lq_v1 = eg._encode_and_decode_golden_blob(
+            scope="fa_5_11_17_23", qname="int8_g32", n_tokens=2, layers_np=layers_np
+        )
+        self.assertEqual(man_q_v1, "int8_g32")
+        self.assertIsNone(lq_v1)
+        self.assertEqual(dec_v1["quant"], "int8_g32")
+        self.assertGreater(len(blob_v1), len(blob_v2))
+
+    def test_r12_replay_approach2_ideas_offline(self) -> None:
+        import replay_approach2_ideas as rpi
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            traces_p = td_p / "suite2_traces.jsonl"
+            gold_p = td_p / "locked_eval.jsonl"
+            gold_rows = [
+                {"id": "q1", "domain": "code", "expected_answer": "Uses FooBar::run port 8443.", "abstain": False},
+                {"id": "q2", "domain": "code", "expected_answer": "Uses BazQux::init port 9000.", "abstain": False},
+            ]
+            trace_rows = [
+                {"arm": "locked_arm0_mem_off", "id": "q1", "retained_hit_ids": [], "retained_doc_tokens": 0, "prediction": "I cannot determine this.  "},
+                {"arm": "locked_arm0_mem_off", "id": "q2", "retained_hit_ids": [], "retained_doc_tokens": 0, "prediction": "Unknown."},
+                {"arm": "locked_arm1_prompt_text_rag", "id": "q1", "retained_hit_ids": [10, 20, 30], "retained_doc_tokens": 300, "prediction": "Uses FooBar::run port 8443 [mem:10, mem:20]."},
+                {"arm": "locked_arm1_prompt_text_rag", "id": "q2", "retained_hit_ids": [10, 20, 40], "retained_doc_tokens": 300, "prediction": "Uses BazQux::init port 9000 [mem:10, mem:999] [mem:20"},
+                {"arm": "locked_arm2_mongrel_kv_fa_5_11_17_23_bf16", "id": "q1", "retained_hit_ids": [10, 20, 30], "retained_doc_tokens": 300, "prediction": "Uses FooBar::run port 8444 [mem:10]."},
+                {"arm": "locked_arm2_mongrel_kv_fa_5_11_17_23_bf16", "id": "q2", "retained_hit_ids": [10, 20, 40], "retained_doc_tokens": 300, "prediction": "Uses BazQux::init port 9000 [mem:999]."},
+            ]
+            gold_p.write_text("\n".join(json.dumps(r) for r in gold_rows) + "\n", encoding="utf-8")
+            traces_p.write_text("\n".join(json.dumps(r) for r in trace_rows) + "\n", encoding="utf-8")
+
+            rep = rpi.replay_trace_file(traces_p, locked_eval_path=gold_p)
+            i2 = rep["idea2_citation_trie_repair"]
+            self.assertEqual(i2["locked_arm0_mem_off"]["after_trie_constrained"]["n_modified"], 0)
+            self.assertEqual(i2["locked_arm1_prompt_text_rag"]["before"]["malformed_citation_rate"], 1.0)
+            self.assertEqual(i2["locked_arm1_prompt_text_rag"]["after_trie_constrained"]["malformed_citation_rate"], 0.0)
+            self.assertEqual(i2["locked_arm1_prompt_text_rag"]["after_trie_constrained"]["invalid_citation_rate"], 0.0)
+            self.assertEqual(i2["locked_arm1_prompt_text_rag"]["after_trie_constrained"]["ans_f1"], 1.0)
+            self.assertEqual(i2["locked_arm2_mongrel_kv_fa_5_11_17_23_bf16"]["before"]["invalid_citation_rate"], 0.5)
+            self.assertEqual(i2["locked_arm2_mongrel_kv_fa_5_11_17_23_bf16"]["after_trie_constrained"]["invalid_citation_rate"], 0.0)
+
+            i4 = rep["idea4_exact_prefix_reuse"]
+            self.assertEqual(i4["total_doc_slots"], 6)
+            self.assertEqual(i4["unique_doc_ids"], 4)
+            self.assertEqual(i4["reused_doc_slots"], 2)
+            self.assertEqual(i4["exact_prefix1_hit_rate"], 0.5)
+            self.assertAlmostEqual(i4["exact_prefix_saved_tokens"], 200.0, places=1)
+
+            i7 = rep["idea7_token_class_divergence"]
+            comp = i7["comparisons"]["locked_arm1_prompt_text_rag__vs__locked_arm2_mongrel_kv_fa_5_11_17_23_bf16"]["all_differing_tokens"]
+            self.assertGreater(comp["total"], 0)
+            self.assertAlmostEqual(comp["citation"] + comp["identifier"] + comp["number"] + comp["prose"], 1.0, places=3)
 
 
 if __name__ == "__main__":

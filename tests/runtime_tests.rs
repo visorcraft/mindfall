@@ -1666,6 +1666,7 @@ fn test_audit_sanitize_final_answer_tag_boundary_and_provenance_budget() {
         kv_tokens_ingested: 0,
         final_kv_position: 0,
         verification: None,
+        citation_trie_audit: None,
         alias_map: std::collections::BTreeMap::new(),
     };
     let prov = format_turn_provenance(&fake_out).expect("provenance");
@@ -2208,4 +2209,448 @@ fn mindfall_runtime_budgets_aggregate_code_evidence_before_register_and_ingest()
     for id in &ver.resolved_citations {
         assert!(retained_ids.contains(id));
     }
+}
+
+#[test]
+fn citation_trie_repairs_authorized_comma_group_and_wires_audit_in_run_turn() {
+    use mindfall::format_turn_provenance;
+    use mindfall::store::MemoryInput;
+    use mindfall::verifier::VerificationOutcome;
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    for (id, sym, body) in [
+        (1i64, "cfg/http", "http_port = 8080"),
+        (2i64, "cfg/grpc", "grpc_port = 9090"),
+    ] {
+        store
+            .insert_memory(&MemoryInput {
+                id,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "note".into(),
+                origin_lineage_id: id,
+                symbol_path: sym.into(),
+                content: body.into(),
+                dense_vec: Some(embedder.embed_one(body)),
+                sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms("port", 1.0),
+                valid_from_ts: 1,
+                valid_to_ts: i64::MAX,
+                ingested_at: 1,
+                superseded_by: None,
+            })
+            .unwrap();
+    }
+
+    let backend = ScriptedLlamaBackend::from_script(
+        "<mem_query mode=\"hybrid\" limit=\"5\">port</mem_query>Ports are 8080 and 9090 [mem:1, 2].",
+    );
+    let mut rt = MindfallRuntime::new(
+        store,
+        backend,
+        Some(embedder),
+        RuntimeConfig {
+            verify_post_generation: true,
+            ..Default::default()
+        },
+    );
+    let out = rt.run_turn("what ports?").unwrap();
+    assert_eq!(out.final_answer, "Ports are 8080 and 9090 [mem:1] [mem:2].");
+
+    let audit = out
+        .citation_trie_audit
+        .clone()
+        .expect("citation_trie_audit");
+    assert_eq!(audit.valid_citations, vec![1, 2]);
+    assert!(audit.unauthorized_citations.is_empty());
+    assert_eq!(audit.malformed_count, 0);
+    assert!(audit.rejected_groups.is_empty());
+    assert_eq!(audit.repaired_groups.len(), 1);
+    assert_eq!(audit.repaired_groups[0].original, "[mem:1, 2]");
+    assert_eq!(audit.repaired_groups[0].replacement, "[mem:1] [mem:2]");
+    assert_eq!(audit.repaired_groups[0].authorized_ids, vec![1, 2]);
+
+    let json = serde_json::to_value(&audit).unwrap();
+    assert!(json.get("repaired_groups").is_some());
+    assert!(json.get("rejected_groups").is_none());
+
+    let ver = out.verification.clone().expect("verification");
+    assert_eq!(ver.outcome, VerificationOutcome::Verified);
+    assert_eq!(ver.resolved_citations, vec![1, 2]);
+    assert_eq!(
+        format_turn_provenance(&out).as_deref(),
+        Some("[turn_provenance cited=1,2]")
+    );
+}
+
+#[test]
+fn citation_trie_fails_closed_on_unauthorized_comma_group_and_direct_verify() {
+    use mindfall::store::MemoryInput;
+    use mindfall::verifier::{
+        verify_answer, CitationAllowlistTrie, TurnEvidenceMap, VerificationOutcome, VerifierPolicy,
+    };
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    store
+        .insert_memory(&MemoryInput {
+            id: 1,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "note".into(),
+            origin_lineage_id: 1,
+            symbol_path: "cfg/http".into(),
+            content: "http_port = 8080".into(),
+            dense_vec: Some(embedder.embed_one("http_port = 8080")),
+            sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms("http_port", 1.0),
+            valid_from_ts: 1,
+            valid_to_ts: i64::MAX,
+            ingested_at: 1,
+            superseded_by: None,
+        })
+        .unwrap();
+
+    let backend = ScriptedLlamaBackend::from_script(
+        "<mem_query mode=\"hybrid\">http_port</mem_query>See [mem:1] and [mem:1, 999] plus [mem:888",
+    );
+    let mut rt = MindfallRuntime::new(
+        store,
+        backend,
+        Some(embedder),
+        RuntimeConfig {
+            verify_post_generation: true,
+            ..Default::default()
+        },
+    );
+    let out = rt.run_turn("find http_port").unwrap();
+    // Unauthorized comma group must be preserved verbatim (never stripped/rewritten).
+    assert!(out.final_answer.contains("[mem:1, 999]"));
+
+    let audit = out.citation_trie_audit.expect("citation_trie_audit");
+    assert_eq!(audit.valid_citations, vec![1]);
+    assert_eq!(audit.unauthorized_citations, vec![999]);
+    assert_eq!(audit.malformed_count, 2);
+    assert!(audit.repaired_groups.is_empty());
+    assert_eq!(audit.rejected_groups, vec!["[mem:1, 999]"]);
+
+    let ver = out.verification.expect("verification");
+    match ver.outcome {
+        VerificationOutcome::Unsupported { issues } => {
+            assert!(issues
+                .iter()
+                .any(|i| i.kind == "hallucinated_citation" && i.detail.contains("999")));
+            assert!(issues
+                .iter()
+                .any(|i| i.kind == "malformed_citation" && i.detail.contains("[mem:1, 999]")));
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+
+    // Abstention sentinel [mem:none] is not malformed; leading-zero [mem:01, 2] is rejected.
+    let trie = CitationAllowlistTrie::from_retained_ids(&[1, 2]);
+    let (abst_out, abst_audit) = trie.audit_and_repair_citations("Not found [mem:none].");
+    assert_eq!(abst_out, "Not found [mem:none].");
+    assert_eq!(abst_audit.malformed_count, 0);
+    assert!(abst_audit.unauthorized_citations.is_empty());
+
+    let (lz_out, lz_audit) = trie.audit_and_repair_citations("See [mem:01, 2].");
+    assert_eq!(lz_out, "See [mem:01, 2].");
+    assert_eq!(lz_audit.malformed_count, 1);
+    assert_eq!(lz_audit.rejected_groups, vec!["[mem:01, 2]"]);
+
+    // Direct verify_answer rejects unrepaired comma groups fail-closed.
+    let mut ev = TurnEvidenceMap::new();
+    ev.register_hits(&[
+        mindfall::protocol::CitedHit {
+            id: 1,
+            repo_id: 1,
+            memory_kind: "note".into(),
+            symbol_path: "a".into(),
+            valid_from_ts: 1,
+            valid_to_ts: i64::MAX,
+            score: 1.0,
+            content: "alpha".into(),
+            neighbors: Vec::new(),
+            graph_summary: None,
+        },
+        mindfall::protocol::CitedHit {
+            id: 2,
+            repo_id: 1,
+            memory_kind: "note".into(),
+            symbol_path: "b".into(),
+            valid_from_ts: 1,
+            valid_to_ts: i64::MAX,
+            score: 1.0,
+            content: "beta".into(),
+            neighbors: Vec::new(),
+            graph_summary: None,
+        },
+    ]);
+    let direct = verify_answer(
+        "See [mem:1] and [mem:1, 2].",
+        &ev,
+        &VerifierPolicy::default(),
+    );
+    assert!(matches!(
+        direct.outcome,
+        VerificationOutcome::Unsupported { .. }
+    ));
+}
+
+#[test]
+fn citation_trie_audits_hallucinated_citations_without_verify_flag() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 16).unwrap());
+
+    // Hallucinated citations with verify_post_generation=false and no retrieved evidence.
+    let mut rt = MindfallRuntime::new(
+        store.clone(),
+        ScriptedLlamaBackend::from_script("Hallucinated [mem:42] and [mem:1, 2]."),
+        None,
+        RuntimeConfig::default(),
+    );
+    let out = rt.run_turn("hello").unwrap();
+    let audit = out
+        .citation_trie_audit
+        .expect("audit should run on [mem:...]");
+    assert!(audit.valid_citations.is_empty());
+    assert_eq!(audit.unauthorized_citations, vec![42, 1, 2]);
+    assert_eq!(audit.malformed_count, 1);
+    assert_eq!(audit.rejected_groups, vec!["[mem:1, 2]"]);
+    assert!(out.verification.is_none());
+
+    // Pure chat turn with no evidence, no [mem: citations, and verify_post_generation=false -> None.
+    let mut rt2 = MindfallRuntime::new(
+        store,
+        ScriptedLlamaBackend::from_script("Plain answer with no citations."),
+        None,
+        RuntimeConfig::default(),
+    );
+    let out2 = rt2.run_turn("hi").unwrap();
+    assert!(out2.citation_trie_audit.is_none());
+}
+
+#[test]
+fn prompt_has_write_intent_handles_gate_12c_and_negations() {
+    use mindfall::runtime::prompt_has_write_intent;
+
+    for read_prompt in [
+        "Use repo=\"1\" to look up symbol_loss_weight in memory.",
+        "Search memory for tripi_npu_fallback.",
+        "Find what we saved earlier about batch size.",
+        "Read the latest record for auth_service.",
+        "Explain how write_wal_batch_size works.",
+        "What is the current port? Do not save anything.",
+        "Don't write this to memory.",
+        "How do I write a Rust test?",
+    ] {
+        assert!(
+            !prompt_has_write_intent(read_prompt),
+            "expected false for read prompt: {read_prompt}"
+        );
+    }
+
+    for write_prompt in [
+        "Remember that the staging port is 8081.",
+        "Save this fact: timeout_ms = 5000.",
+        "Store symbol cfg.rs::PORT = 9090 in memory.",
+        "Update the timeout memory to 60s.",
+        "Supersede memory 1 with timeout is 60s.",
+        "Please write a note that DFlash k=3 works.",
+        "Record that default_batch = 16.",
+        "Forget memory 2.",
+        "Keep in mind that staging uses TLS 1.3.",
+    ] {
+        assert!(
+            prompt_has_write_intent(write_prompt),
+            "expected true for write prompt: {write_prompt}"
+        );
+    }
+}
+
+#[test]
+fn strict_write_intent_blocks_spurious_mutations_and_breaks_loops() {
+    use mindfall::store::MemoryInput;
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    store
+        .insert_memory(&MemoryInput {
+            id: 1,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "symbol".into(),
+            origin_lineage_id: 1,
+            symbol_path: "train/cfg.py::symbol_loss_weight".into(),
+            content: "symbol_loss_weight = 0.25".into(),
+            dense_vec: Some(embedder.embed_one("symbol_loss_weight = 0.25")),
+            sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms(
+                "symbol_loss_weight",
+                1.0,
+            ),
+            valid_from_ts: 1,
+            valid_to_ts: i64::MAX,
+            ingested_at: 1,
+            superseded_by: None,
+        })
+        .unwrap();
+
+    let cfg = RuntimeConfig {
+        allow_mutations: true,
+        allow_retire: true,
+        strict_write_intent: true,
+        inject_errors_into_kv: true,
+        verify_post_generation: true,
+        ..Default::default()
+    };
+
+    // Subtest A: Gate 12C read prompt with spurious <mem_write> blocks write, allows recovery query.
+    let gate_prompt = "Use repo=\"1\" to look up symbol_loss_weight in memory.";
+    let b1 = ScriptedLlamaBackend::from_script(
+        "<mem_write kind=\"note\" symbol=\"spurious\">bad</mem_write><mem_query mode=\"hybrid\">symbol_loss_weight</mem_query>Value is 0.25 [mem:1].",
+    );
+    let mut rt1 = MindfallRuntime::new(store.clone(), b1, Some(embedder.clone()), cfg.clone());
+    let out1 = rt1.run_turn(gate_prompt).unwrap();
+    assert_eq!(out1.events.len(), 2);
+    assert!(out1.events[0].injected_xml.contains("op=\"error\""));
+    assert!(out1.events[0].injected_xml.contains("unauthorized"));
+    assert!(out1.events[0].injected_xml.contains("strict_write_intent"));
+    assert!(out1.events[1].outcome.is_some());
+    assert!(store.get_memory(2).unwrap().is_none());
+    assert_eq!(out1.final_answer, "Value is 0.25 [mem:1].");
+
+    // Subtest B: Repeated spurious mutations hit anti-loop breaker after 3 refusals without failing.
+    let b2 = ScriptedLlamaBackend::from_script(
+        "<mem_write kind=\"note\" symbol=\"s1\">a</mem_write>\
+         <mem_supersede id=\"1\">b</mem_supersede>\
+         <mem_retire id=\"1\" reason=\"bad\"/>\
+         <mem_write kind=\"note\" symbol=\"s2\">c</mem_write>\
+         <mem_write kind=\"note\" symbol=\"s3\">d</mem_write>",
+    );
+    let mut rt2 = MindfallRuntime::new(store.clone(), b2, Some(embedder.clone()), cfg.clone());
+    let out2 = rt2.run_turn(gate_prompt).unwrap();
+    assert_eq!(out2.events.len(), 3);
+    for ev in &out2.events {
+        assert!(ev.injected_xml.contains("strict_write_intent"));
+    }
+    assert_eq!(store.get_memory(1).unwrap().unwrap().state, "active");
+    assert!(store.get_memory(2).unwrap().is_none());
+
+    // Subtest C: Explicit write-intent prompt still permits <mem_write>.
+    let b3 = ScriptedLlamaBackend::from_script(
+        "<mem_write kind=\"note\" symbol=\"cfg/staging\">staging port is 8081</mem_write>Saved.",
+    );
+    let mut rt3 = MindfallRuntime::new(store.clone(), b3, Some(embedder), cfg);
+    let out3 = rt3.run_turn("Remember that staging port is 8081.").unwrap();
+    assert_eq!(out3.events.len(), 1);
+    assert!(out3.events[0].outcome.is_some());
+    assert_eq!(
+        store.get_memory(2).unwrap().unwrap().content,
+        "staging port is 8081"
+    );
+}
+
+#[test]
+fn citation_trie_normalizes_authorized_attr_header_and_rejects_bad_headers() {
+    use mindfall::store::MemoryInput;
+    use mindfall::verifier::{CitationAllowlistTrie, VerificationOutcome};
+
+    let trie = CitationAllowlistTrie::from_retained_ids(&[42]);
+
+    // 1. Authorized canonical ID with copied <mem_result> attributes (incl. comma inside symbol) -> [mem:42].
+    let (ok_text, ok_audit) = trie.audit_and_repair_citations(
+        r#"See [mem:42 repo="1" kind="code" symbol="src/lib.rs,main"] for details."#,
+    );
+    assert_eq!(ok_text, "See [mem:42] for details.");
+    assert_eq!(ok_audit.valid_citations, vec![42]);
+    assert!(ok_audit.unauthorized_citations.is_empty());
+    assert_eq!(ok_audit.malformed_count, 0);
+    assert!(ok_audit.rejected_groups.is_empty());
+    assert_eq!(ok_audit.repaired_groups.len(), 1);
+    assert_eq!(
+        ok_audit.repaired_groups[0].original,
+        r#"[mem:42 repo="1" kind="code" symbol="src/lib.rs,main"]"#
+    );
+    assert_eq!(ok_audit.repaired_groups[0].replacement, "[mem:42]");
+    assert_eq!(ok_audit.repaired_groups[0].authorized_ids, vec![42]);
+
+    // 2. Unauthorized ID in attribute header fails closed (preserved verbatim + flagged).
+    let unauth_span = r#"[mem:999 repo="1" kind="code"]"#;
+    let (bad_text, bad_audit) = trie.audit_and_repair_citations(&format!("See {unauth_span}."));
+    assert_eq!(bad_text, format!("See {unauth_span}."));
+    assert!(bad_audit.valid_citations.is_empty());
+    assert_eq!(bad_audit.unauthorized_citations, vec![999]);
+    assert_eq!(bad_audit.malformed_count, 1);
+    assert!(bad_audit.repaired_groups.is_empty());
+    assert_eq!(bad_audit.rejected_groups, vec![unauth_span]);
+
+    // 3. Leading-zero ID in attribute header fails closed without normalizing to [mem:42].
+    let lz_span = r#"[mem:042 repo="1" kind="code"]"#;
+    let (lz_text, lz_audit) = trie.audit_and_repair_citations(&format!("See {lz_span}."));
+    assert_eq!(lz_text, format!("See {lz_span}."));
+    assert!(lz_audit.valid_citations.is_empty());
+    assert!(lz_audit.unauthorized_citations.is_empty());
+    assert_eq!(lz_audit.malformed_count, 1);
+    assert!(lz_audit.repaired_groups.is_empty());
+    assert_eq!(lz_audit.rejected_groups, vec![lz_span]);
+
+    // 4. Non-attribute prose, nested [mem:, and unclosed attribute tail fail closed.
+    let (prose_text, prose_audit) = trie.audit_and_repair_citations(
+        r#"Bad [mem:42 and 99], nested [mem:42 repo="1" [mem:99]], unclosed [mem:42 repo="1""#,
+    );
+    assert_eq!(
+        prose_text,
+        r#"Bad [mem:42 and 99], nested [mem:42 repo="1" [mem:99]], unclosed [mem:42 repo="1""#
+    );
+    assert!(prose_audit.valid_citations.is_empty());
+    assert!(prose_audit.repaired_groups.is_empty());
+    assert!(prose_audit.malformed_count >= 2);
+
+    // 5. End-to-end run_turn normalizes authorized attribute header before verify_answer.
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    store
+        .insert_memory(&MemoryInput {
+            id: 42,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "code".into(),
+            origin_lineage_id: 42,
+            symbol_path: "src/cfg.rs".into(),
+            content: "retry_limit = 5".into(),
+            dense_vec: Some(embedder.embed_one("retry_limit = 5")),
+            sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms("retry_limit", 1.0),
+            valid_from_ts: 1,
+            valid_to_ts: i64::MAX,
+            ingested_at: 1,
+            superseded_by: None,
+        })
+        .unwrap();
+    let script = r#"<mem_query mode="hybrid">retry_limit</mem_query>Retry limit is 5 [mem:42 repo="1" kind="code"]."#;
+    let mut rt = MindfallRuntime::new(
+        store,
+        ScriptedLlamaBackend::from_script(script),
+        Some(embedder),
+        RuntimeConfig {
+            verify_post_generation: true,
+            ..Default::default()
+        },
+    );
+    let out = rt.run_turn("what is retry_limit?").unwrap();
+    assert_eq!(out.final_answer, "Retry limit is 5 [mem:42].");
+    let audit = out.citation_trie_audit.expect("citation_trie_audit");
+    assert_eq!(audit.valid_citations, vec![42]);
+    assert_eq!(audit.repaired_groups.len(), 1);
+    assert_eq!(audit.repaired_groups[0].replacement, "[mem:42]");
+    let ver = out.verification.expect("verification");
+    assert_eq!(ver.outcome, VerificationOutcome::Verified);
+    assert_eq!(ver.resolved_citations, vec![42]);
 }

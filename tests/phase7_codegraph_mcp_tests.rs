@@ -1731,3 +1731,155 @@ fn p7_r10a_security_and_scip_guards() {
     let bad_idx = [vec![0x12, bad_doc.len() as u8], bad_doc].concat();
     assert!(decode_scip_index(&bad_idx).is_err());
 }
+
+#[test]
+fn p7_compile_evidence_bundle_deterministic_budgeted_and_authorized() {
+    use mindfall::explore::{compile_evidence_bundle, EvidenceCompileRequest};
+
+    let dir = tempdir().unwrap();
+    let emb = Arc::new(HashEmbeddingProvider::new(64));
+    let store = MindfallStore::create(dir.path(), 64).unwrap();
+    store
+        .register_repo(&RepoRegistration {
+            tenant_id: 1,
+            repo_id: Some(1),
+            slug: "acme/engine".into(),
+            display_name: None,
+            root_path: None,
+            languages: vec!["rust".into()],
+            git_commit: None,
+            now_ns: 100,
+        })
+        .unwrap();
+
+    let filler = "    // implementation detail line for budgeting compression test\n".repeat(40);
+    let body_a = format!(
+        "// doc comment\npub fn dispatch_txn(req: &TxnRequest) -> Result<Receipt> {{\n{filler}    commit_wal(req)\n}}\n"
+    );
+    let body_b = format!(
+        "pub fn commit_wal(req: &TxnRequest) -> Result<Receipt> {{\n{filler}    Ok(Receipt::new())\n}}\n"
+    );
+    let body_caller = "pub fn handle_http() { dispatch_txn(&req); }\n".to_string();
+    let body_secret = "pub fn secret_tenant_two_dispatch_txn() { leak(); }\n".to_string();
+
+    store
+        .insert_memory(&make_mem(
+            10,
+            1,
+            1,
+            "src/txn.rs::dispatch_txn",
+            &body_a,
+            &emb,
+        ))
+        .unwrap();
+    store
+        .insert_memory(&make_mem(11, 1, 1, "src/wal.rs::commit_wal", &body_b, &emb))
+        .unwrap();
+    store
+        .insert_memory(&make_mem(
+            12,
+            1,
+            1,
+            "src/http.rs::handle_http",
+            &body_caller,
+            &emb,
+        ))
+        .unwrap();
+    store
+        .insert_memory(&make_mem(
+            99,
+            2,
+            1,
+            "src/secret.rs::dispatch_txn",
+            &body_secret,
+            &emb,
+        ))
+        .unwrap();
+
+    insert_edge_batch(
+        &store,
+        &[
+            EdgeInput {
+                edge_id: 1,
+                tenant_id: 1,
+                repo_id: 1,
+                src_memory_id: 12,
+                dst_memory_id: 10,
+                edge_kind: "calls".into(),
+                weight: 1.0,
+                valid_from_ts: 100,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 100,
+            },
+            EdgeInput {
+                edge_id: 2,
+                tenant_id: 1,
+                repo_id: 1,
+                src_memory_id: 10,
+                dst_memory_id: 11,
+                edge_kind: "calls".into(),
+                weight: 1.0,
+                valid_from_ts: 100,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 100,
+            },
+            // Forbidden cross-tenant edge.
+            EdgeInput {
+                edge_id: 3,
+                tenant_id: 1,
+                repo_id: 1,
+                src_memory_id: 99,
+                dst_memory_id: 10,
+                edge_kind: "calls".into(),
+                weight: 10.0,
+                valid_from_ts: 100,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 100,
+            },
+        ],
+    )
+    .unwrap();
+
+    let req = EvidenceCompileRequest {
+        query: "dispatch_txn commit_wal".into(),
+        symbols: vec!["dispatch_txn".into(), "commit_wal".into()],
+        tenant_id: 1,
+        allowed_repos: Some([1].into_iter().collect()),
+        repo_id: Some(1),
+        now_ns: 200,
+        max_entries: 4,
+        token_budget: 512,
+        ..Default::default()
+    };
+    let b1 = compile_evidence_bundle(&store, Some(emb.clone()), &req).unwrap();
+    let b2 = compile_evidence_bundle(&store, Some(emb.clone()), &req).unwrap();
+
+    // Deterministic stable ordering & prefix fingerprint for KV reuse.
+    assert_eq!(b1.rendered, b2.rendered);
+    assert_eq!(b1.prefix_fingerprint, b2.prefix_fingerprint);
+    assert_eq!(b1.retained_ids, b2.retained_ids);
+    assert!(b1.retained_ids.contains(&10));
+    assert!(!b1.retained_ids.contains(&99));
+    assert!(!b1.rendered.contains("secret_tenant_two"));
+    assert!(!b1.rendered.contains("[mem:"));
+    assert!(b1.rendered.contains("callers="));
+    assert!(b1.rendered.contains("callees="));
+    assert!(b1.rendered.contains("prov=\"repo=acme/engine mem="));
+    assert!(b1.compiled_tokens <= req.token_budget);
+    assert!(
+        b1.compression_ratio > 2.0,
+        "expected strong compression ratio, got {}",
+        b1.compression_ratio
+    );
+
+    // Tight token budget still bounds output deterministically.
+    let mut tight = req;
+    tight.token_budget = 80;
+    let bt = compile_evidence_bundle(&store, Some(emb), &tight).unwrap();
+    assert!(
+        bt.compiled_tokens <= tight.token_budget,
+        "compiled_tokens {} exceeded budget {}",
+        bt.compiled_tokens,
+        tight.token_budget
+    );
+}

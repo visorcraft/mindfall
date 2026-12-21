@@ -1,6 +1,6 @@
 [package]
 name = "mindfall"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Mindfall: native Rust memory substrate and P0/P1/P2 harness for the MongrelDB Native Neural Memory LLM."
