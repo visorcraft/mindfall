@@ -267,16 +267,132 @@ impl PartialRopeDeltaTable {
         if self.delta_pos == 0 {
             return Ok(());
         }
-        let pairs = self.cos.len();
+        let cos = &self.cos;
+        let sin = &self.sin;
+        let rdim = self.rope_dim;
         for chunk in keys.chunks_exact_mut(head_dim) {
-            for i in 0..pairs {
-                let x0 = chunk[2 * i] as f64;
-                let x1 = chunk[2 * i + 1] as f64;
-                let cos_t = self.cos[i];
-                let sin_t = self.sin[i];
-                chunk[2 * i] = (x0 * cos_t - x1 * sin_t) as f32;
-                chunk[2 * i + 1] = (x0 * sin_t + x1 * cos_t) as f32;
+            for (pair, (&cos_t, &sin_t)) in chunk[..rdim]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(cos.iter().zip(sin.iter()))
+            {
+                let x0 = pair[0] as f64;
+                let x1 = pair[1] as f64;
+                pair[0] = (x0 * cos_t - x1 * sin_t) as f32;
+                pair[1] = (x0 * sin_t + x1 * cos_t) as f32;
             }
+        }
+        Ok(())
+    }
+
+    /// Apply partial RoPE rotation across multiple distinct global layers in parallel
+    /// when `global_specs.len() > 1` and total elements `>= 65_536`.
+    pub fn apply_layers_in_place(
+        &self,
+        layers_k: &mut [Vec<f32>],
+        global_specs: &[(usize, usize)],
+    ) -> Result<()> {
+        if global_specs.is_empty() {
+            return Ok(());
+        }
+        // Validate bounds and uniqueness upfront before mutating any layer.
+        let mut seen = vec![false; layers_k.len()];
+        let mut total_elements = 0usize;
+        for &(idx, head_dim) in global_specs {
+            if idx >= layers_k.len() {
+                return Err(MindfallError::Validation(format!(
+                    "global layer index {idx} out of bounds for len {}",
+                    layers_k.len()
+                )));
+            }
+            if seen[idx] {
+                return Err(MindfallError::Validation(format!(
+                    "duplicate global layer index {idx} in apply_layers_in_place"
+                )));
+            }
+            seen[idx] = true;
+            if head_dim == 0 || !layers_k[idx].len().is_multiple_of(head_dim) {
+                return Err(MindfallError::Validation(format!(
+                    "layer {idx} keys len {} not divisible by head_dim {head_dim}",
+                    layers_k[idx].len()
+                )));
+            }
+            if self.rope_dim > head_dim {
+                return Err(MindfallError::Validation(format!(
+                    "invalid partial rope_dim={} for head_dim {head_dim}",
+                    self.rope_dim
+                )));
+            }
+            total_elements = total_elements.saturating_add(layers_k[idx].len());
+        }
+        if self.delta_pos == 0 {
+            return Ok(());
+        }
+        if global_specs.len() <= 1 || total_elements < 65_536 {
+            for &(idx, head_dim) in global_specs {
+                self.apply_batch_in_place(&mut layers_k[idx], head_dim)?;
+            }
+            return Ok(());
+        }
+        let mut head_dims = vec![None; layers_k.len()];
+        for &(idx, hd) in global_specs {
+            head_dims[idx] = Some(hd);
+        }
+        let max_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
+            .min(global_specs.len());
+        let mut work_buckets: Vec<Vec<(usize, &mut Vec<f32>)>> =
+            (0..max_workers).map(|_| Vec::new()).collect();
+        let mut assigned = 0usize;
+        for (idx, layer_buf) in layers_k.iter_mut().enumerate() {
+            if let Some(hd) = head_dims[idx] {
+                work_buckets[assigned % max_workers].push((hd, layer_buf));
+                assigned += 1;
+            }
+        }
+        let mut first_err: Option<MindfallError> = None;
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(work_buckets.len());
+            for bucket in work_buckets {
+                match std::thread::Builder::new().spawn_scoped(s, move || {
+                    for (hd, buf) in bucket {
+                        self.apply_batch_in_place(buf, hd)?;
+                    }
+                    Ok::<_, MindfallError>(())
+                }) {
+                    Ok(h) => handles.push(h),
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(MindfallError::Runtime(format!(
+                                "failed to spawn RoPE rebase worker: {e}"
+                            )));
+                        }
+                    }
+                }
+            }
+            // Always join EVERY started worker before returning any error.
+            for h in handles {
+                match h.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Err(_) => {
+                        if first_err.is_none() {
+                            first_err =
+                                Some(MindfallError::Runtime("RoPE rebase worker panicked".into()));
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -321,4 +437,53 @@ pub struct KvParitySummary {
     pub max_abs_diff: f32,
     pub greedy_agreement: f64,
     pub nll_delta: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_layers_in_place_parallel_matches_sequential_exact() {
+        let head_dim = 512usize;
+        let n_tokens = 128usize; // 128 * 2 * 512 = 131_072 elements per global layer -> parallel path
+        let n_el = n_tokens * 2 * head_dim;
+        let make_layers = || -> Vec<Vec<f32>> {
+            (0..4)
+                .map(|l| {
+                    (0..n_el)
+                        .map(|i| (((i + l * 31) as f32) * 0.0073).sin() * 0.9)
+                        .collect()
+                })
+                .collect()
+        };
+        let table = PartialRopeDeltaTable::new(64, 128, 1_000_000.0).unwrap();
+        let mut seq = make_layers();
+        let mut par = make_layers();
+        let specs = [(0usize, head_dim), (2usize, head_dim), (3usize, head_dim)];
+        for &(idx, hd) in &specs {
+            table.apply_batch_in_place(&mut seq[idx], hd).unwrap();
+        }
+        table.apply_layers_in_place(&mut par, &specs).unwrap();
+        assert_eq!(seq.len(), par.len());
+        for (l_idx, (a, b)) in seq.iter().zip(par.iter()).enumerate() {
+            for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+                assert_eq!(
+                    x.to_bits(),
+                    y.to_bits(),
+                    "mismatch at layer {l_idx} elem {i}: {x} vs {y}"
+                );
+            }
+        }
+        // Unspecified layer 1 untouched.
+        let orig = make_layers();
+        assert_eq!(par[1], orig[1]);
+        // Duplicate and out-of-bounds indices fail closed.
+        assert!(table
+            .apply_layers_in_place(&mut par, &[(0, head_dim), (0, head_dim)])
+            .is_err());
+        assert!(table
+            .apply_layers_in_place(&mut par, &[(4, head_dim)])
+            .is_err());
+    }
 }

@@ -5421,6 +5421,45 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertFalse(
             mkv_lora._all_cited_ids_retained('[mem:9] unclosed', "val [mem:9]")
         )
+        # SFT unclosed line-start attribute header inside closed <mem_result>...</mem_result>
+        # followed by a paired block must retain BOTH IDs and normalize closing [/mem:5243].
+        sft_mixed_doc = (
+            "<mem_result>\n"
+            '[mem:5243 repo="PyCQA__flake8" symbol="json.py" state="active"]\n'
+            "body citing inline [mem:42] only\n"
+            '[mem:9496 kind="note" symbol="pref" state="active"]\n'
+            "other body\n"
+            "[/mem:9496]\n"
+            "</mem_result>"
+        )
+        self.assertTrue(mkv_lora._all_cited_ids_retained(sft_mixed_doc, "fix [mem:5243] and [mem:9496]"))
+        self.assertFalse(mkv_lora._all_cited_ids_retained(sft_mixed_doc, "bad [mem:42]"))
+        # Unclosed <mem_result> envelope must still reject unclosed attribute headers.
+        unclosed_env = (
+            "<mem_result>\n"
+            '[mem:5243 repo="PyCQA__flake8" state="active"]\n'
+            "body without closing envelope"
+        )
+        self.assertFalse(mkv_lora._all_cited_ids_retained(unclosed_env, "fix [mem:5243]"))
+        # Cited-block-first packing keeps a late cited block under tight budget and preserves order.
+        class _WordTok:
+            def __call__(self, text, add_special_tokens=False):
+                return type("E", (), {"input_ids": text.split()})()
+        pack_doc = (
+            "<mem_result>\n"
+            '[mem:1 kind="note" state="active"]\n' + ("d1 " * 15) + "\n[/mem:1]\n"
+            '[mem:2 kind="note" state="active"]\n' + ("d2 " * 15) + "\n[/mem:2]\n"
+            '[mem:3 repo="org/repo" state="active"]\n' + ("gold " * 10) + "\n"
+            "</mem_result>"
+        )
+        packed = mkv_lora._pack_doc_txt_safely(_WordTok(), pack_doc, max_doc_tokens=40, answer="ans [mem:3]")
+        self.assertIsNotNone(packed)
+        self.assertIn("[mem:3 repo=", packed)
+        self.assertIn("[/mem:3]", packed)
+        self.assertTrue(mkv_lora._all_cited_ids_retained(packed, "ans [mem:3]"))
+        packed_two = mkv_lora._pack_doc_txt_safely(_WordTok(), pack_doc, max_doc_tokens=65, answer="ans [mem:3]")
+        self.assertIsNotNone(packed_two)
+        self.assertLess(packed_two.index("[mem:1 "), packed_two.index("[mem:3 "))
 
         # Codex R10B P1-05: CF eligibility rejects missing split/tenant on non-gold consumed docs, unknown condition, and truncated gold_doc_id.
         with tempfile.TemporaryDirectory() as cftd:
@@ -5600,6 +5639,49 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             with self.assertRaises(ValueError):
                 p57.validate_and_hash_adapter_dir(str(ap))
 
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_r14_sft_block_parser_and_packing_regressions(self) -> None:
+        import train_approach2_mongrel_kv_lora as mkv_lora
+
+        class _WordTok:
+            def __call__(self, text, add_special_tokens=False):
+                return type("E", (), {"input_ids": text.split()})()
+
+        # 1. Bare paired block inside <mem_result>
+        bare_pair = "<mem_result>\n[mem:9] sym_alpha=42 [/mem:9]\n</mem_result>"
+        self.assertTrue(mkv_lora._all_cited_ids_retained(bare_pair, "val [mem:9]"))
+        # 2. Indented attribute header with matching close
+        indented = '<mem_result>\n  [mem:11 repo="a/b" state="active"]\n  body\n  [/mem:11]\n</mem_result>'
+        self.assertTrue(mkv_lora._all_cited_ids_retained(indented, "val [mem:11]"))
+        # 3. Same-line closing tag without duplicate close
+        same_line = '<mem_result>\n[mem:12 repo="a/b" state="active"]\nvalue[/mem:12]\n</mem_result>'
+        packed_sl = mkv_lora._pack_doc_txt_safely(_WordTok(), same_line, 200, "val [mem:12]")
+        self.assertEqual(packed_sl.count("[/mem:12]"), 1)
+        # 4. Attribute header inside fenced code must NOT be promoted to evidence
+        fenced = '<mem_result>\n[mem:9 kind="doc"]\n```\n[mem:42 kind="note"]\n```\n[/mem:9]\n</mem_result>'
+        self.assertTrue(mkv_lora._all_cited_ids_retained(fenced, "ok [mem:9]"))
+        self.assertFalse(mkv_lora._all_cited_ids_retained(fenced, "bad [mem:42]"))
+        # 5. Mismatched closing tag must fail closed
+        mismatch = '<mem_result>\n[mem:9 kind="doc"]\nbody\n[/mem:7]\n</mem_result>'
+        self.assertFalse(mkv_lora._all_cited_ids_retained(mismatch, "bad [mem:9]"))
+        # 6. Legitimate empty envelope preserved; non-empty garbage envelope rejected
+        self.assertEqual(
+            mkv_lora._pack_doc_txt_safely(_WordTok(), '<mem_result op="query"></mem_result>', 200),
+            '<mem_result op="query" mode="hybrid" count="0"></mem_result>',
+        )
+        self.assertIsNone(
+            mkv_lora._pack_doc_txt_safely(_WordTok(), "<mem_result>unstructured garbage</mem_result>", 200)
+        )
+        # 7. Exact-boundary copied symbol match (42 must NOT match 1420)
+        self.assertEqual(
+            mkv_lora._extract_copied_symbols('[mem:1 kind="doc"]\nval 1420\n[/mem:1]', "val 42"),
+            [],
+        )
+        self.assertIn(
+            "42",
+            mkv_lora._extract_copied_symbols('[mem:1 kind="doc"]\nval 42\n[/mem:1]', "val 42"),
+        )
+
     def test_r11_bootstrap_strict_mode_and_mkkv_expected_f32_manifest(self) -> None:
         import compute_p57_bootstrap_ci as bci
         import export_mongrel_kv_golden as eg
@@ -5625,13 +5707,17 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             res = eg.run_synthetic_self_test(Path(td))
-            self.assertEqual(res["pages_written"], 7)
+            self.assertEqual(res["pages_written"], 8)
             man = json.loads((Path(td) / "golden_synth_expected_f32.json").read_text(encoding="utf-8"))
-            self.assertEqual(len(man["pages"]), 7)
+            self.assertEqual(len(man["pages"]), 8)
             v2_entry = man["pages"][6]
             self.assertEqual(v2_entry["page_ref"], "golden_synth_fa_5_11_17_23_l23q8_restq4")
             self.assertEqual(v2_entry["quant"], "mixed_v2")
             self.assertEqual(v2_entry["mkkv_version"], 2)
+            v2b_entry = man["pages"][7]
+            self.assertEqual(v2b_entry["page_ref"], "golden_synth_fa_5_11_17_23_l23bf16")
+            self.assertEqual(v2b_entry["quant"], "mixed_v2")
+            self.assertEqual(v2b_entry["mkkv_version"], 2)
 
     @unittest.skipUnless(HAS_TORCH, "requires torch")
     def test_r11_fake_quant_matches_mkkv_v1_codec_exact_and_new_knobs(self) -> None:
@@ -6267,18 +6353,24 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         b_fa5 = eg.encode_mkkv_v2(scope="fa_plus_22", n_tokens=2, layers_kv=kv_fa5, layer_quants=lq_fa5)
         self.assertEqual(eg.decode_mkkv_v2(b_fa5)["layer_quants"], lq_fa5)
 
-        # Synthetic self-test writes 6 v1 pages + 7th v2 page with mixed_v2 manifest.
+        # Synthetic self-test writes 6 v1 pages + 2 v2 pages (l23q8_restq4 & l23bf16) with mixed_v2 manifest.
         with tempfile.TemporaryDirectory() as td:
             res = eg.run_synthetic_self_test(Path(td))
-            self.assertEqual(res["pages_written"], 7)
+            self.assertEqual(res["pages_written"], 8)
             v2_man = json.loads((Path(td) / "golden_synth_fa_5_11_17_23_l23q8_restq4.manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(v2_man["quantization"], "mixed_v2")
             self.assertEqual(v2_man["dtype"], "mixed_v2")
             self.assertEqual(v2_man["layer_set"], [5, 11, 17, 23])
+            v2b_man = json.loads((Path(td) / "golden_synth_fa_5_11_17_23_l23bf16.manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(v2b_man["quantization"], "mixed_v2")
+            self.assertEqual(v2b_man["dtype"], "mixed_v2")
+            self.assertEqual(v2b_man["layer_set"], [5, 11, 17, 23])
             v1_blob = (Path(td) / "golden_synth_fa_plus_22_int8.lat").read_bytes()
             v2_blob = (Path(td) / "golden_synth_fa_5_11_17_23_l23q8_restq4.lat").read_bytes()
+            v2b_blob = (Path(td) / "golden_synth_fa_5_11_17_23_l23bf16.lat").read_bytes()
             self.assertEqual(eg.decode_mkkv(v1_blob)["quant"], "int8_g32")
             self.assertEqual(eg.decode_mkkv(v2_blob)["quant"], "mixed_v2")
+            self.assertEqual(eg.decode_mkkv(v2b_blob)["layer_quants"], {5: "int8_g32", 11: "int8_g32", 17: "int8_g32", 23: "bf16"})
 
     def test_r12_export_l23q8_restq4_live_helper_and_manifest(self) -> None:
         import numpy as np
@@ -6286,6 +6378,8 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
 
         self.assertEqual(eg._normalize_quant_name("l23q8_restq4"), "l23q8_restq4")
         self.assertEqual(eg._normalize_quant_name("mixed_l23q8_restq4"), "l23q8_restq4")
+        self.assertEqual(eg._normalize_quant_name("l23bf16"), "l23bf16")
+        self.assertEqual(eg._normalize_quant_name("mixed_l23bf16"), "l23bf16")
         self.assertEqual(
             eg.resolve_layer_quants_for_named_spec("fa_5_11_17_23", "l23q8_restq4"),
             {5: "int4_g32", 11: "int4_g32", 17: "int4_g32", 23: "int8_g32"},
@@ -6293,6 +6387,14 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertEqual(
             eg.resolve_layer_quants_for_named_spec("fa_plus_22", "l23q8_restq4"),
             {5: "int4_g32", 11: "int4_g32", 17: "int4_g32", 22: "int4_g32", 23: "int8_g32"},
+        )
+        self.assertEqual(
+            eg.resolve_layer_quants_for_named_spec("fa_5_11_17_23", "l23bf16"),
+            {5: "int8_g32", 11: "int8_g32", 17: "int8_g32", 23: "bf16"},
+        )
+        self.assertEqual(
+            eg.resolve_layer_quants_for_named_spec("fa_plus_22", "l23bf16"),
+            {5: "int8_g32", 11: "int8_g32", 17: "int8_g32", 22: "int8_g32", 23: "bf16"},
         )
         with self.assertRaises(ValueError):
             eg.resolve_layer_quants_for_named_spec("fa_5_11_17_23", "unknown_preset")
@@ -6302,6 +6404,8 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             eg.SCOPE_LAYERS_MAP["no_l23_test"] = (5, 11, 17)
             with self.assertRaises(ValueError):
                 eg.resolve_layer_quants_for_named_spec("no_l23_test", "l23q8_restq4")
+            with self.assertRaises(ValueError):
+                eg.resolve_layer_quants_for_named_spec("no_l23_test", "l23bf16")
         finally:
             eg.SCOPE_LAYERS_MAP.clear()
             eg.SCOPE_LAYERS_MAP.update(orig_map)
@@ -6314,6 +6418,13 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             )
             for lid in eg.SCOPE_LAYERS_MAP["fa_5_11_17_23"]
         }
+        blob_v2b, dec_v2b, man_q_v2b, lq_map_v2b = eg._encode_and_decode_golden_blob(
+            scope="fa_5_11_17_23", qname="l23bf16", n_tokens=2, layers_np=layers_np
+        )
+        self.assertEqual(man_q_v2b, "mixed_v2")
+        self.assertEqual(dec_v2b["version"], eg.MKKV_VERSION_V2)
+        self.assertEqual(lq_map_v2b, {5: "int8_g32", 11: "int8_g32", 17: "int8_g32", 23: "bf16"})
+        self.assertGreater(len(blob_v2b), 0)
         blob_v2, dec_v2, man_q_v2, lq_map = eg._encode_and_decode_golden_blob(
             scope="fa_5_11_17_23", qname="l23q8_restq4", n_tokens=2, layers_np=layers_np
         )

@@ -1333,7 +1333,16 @@ fn p45_partial_rope_delta_table_mixed_v2_session_zero_rebase_and_cli() {
     assert!(warm.cache_hit);
     assert!(!warm.rebased);
     assert_eq!(warm.rope_rebase_ms, 0.0);
-    // P1-01: Warm cache hit returns EXACT rebased tensors identical to cold (mixed v2).
+    // P1-01: Warm cache hit returns EXACT rebased tensors identical to cold (mixed v2),
+    // sharing the same Arc allocation without deep cloning.
+    assert!(std::sync::Arc::ptr_eq(
+        &warm.layers_k_f32,
+        &cold.layers_k_f32
+    ));
+    assert!(std::sync::Arc::ptr_eq(
+        &warm.layers_v_f32,
+        &cold.layers_v_f32
+    ));
     assert_eq!(warm.layers_k_f32, cold.layers_k_f32);
     assert_eq!(warm.layers_v_f32, cold.layers_v_f32);
     assert_eq!(session.prefix_index.stats().hits, 1);
@@ -1957,6 +1966,43 @@ fn p45_partial_rope_delta_table_mixed_v2_session_zero_rebase_and_cli() {
     assert_eq!(ej["warm_rope_rebase_ms"], 0.0);
     assert_eq!(ej["citation_repaired_groups"], 1);
     assert_eq!(ej["working_set_entries"], 1);
+
+    // First-class l23bf16 mixed_v2 preset CLI checks.
+    let bm = Command::new(bin)
+        .args(["--bench-mkkv-arm", "fa_5_11_17_23", "l23bf16", "64"])
+        .output()
+        .unwrap();
+    assert!(
+        bm.status.success(),
+        "bench-mkkv-arm l23bf16 failed: {}",
+        String::from_utf8_lossy(&bm.stderr)
+    );
+    let bmj: serde_json::Value = serde_json::from_slice(&bm.stdout).unwrap();
+    assert_eq!(bmj["mkkv_version"], 2);
+    assert_eq!(bmj["quant"], "l23bf16");
+    assert_eq!(bmj["rope_checksum_finite"], true);
+
+    let e2e_b = Command::new(bin)
+        .args(["--bench-a2-e2e", "fa_5_11_17_23", "l23bf16", "64"])
+        .output()
+        .unwrap();
+    assert!(
+        e2e_b.status.success(),
+        "bench-a2-e2e l23bf16 failed: {}",
+        String::from_utf8_lossy(&e2e_b.stderr)
+    );
+    let ejb: serde_json::Value = serde_json::from_slice(&e2e_b.stdout).unwrap();
+    assert_eq!(ejb["mkkv_version"], 2);
+    assert_eq!(ejb["quant"], "l23bf16");
+    assert_eq!(ejb["warm_cache_hit"], true);
+    assert_eq!(ejb["warm_rope_rebase_ms"], 0.0);
+
+    // Unsupported scope string with mixed preset fails closed.
+    let bad_l23 = Command::new(bin)
+        .args(["--bench-mkkv-arm", "donor_22_only", "l23bf16", "64"])
+        .output()
+        .unwrap();
+    assert!(!bad_l23.status.success());
 
     let cart_path = dir.path().join("hot.cartridge.json");
     let pk = Command::new(bin)

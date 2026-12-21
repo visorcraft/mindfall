@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -753,6 +754,311 @@ pub fn decode_mongrel_kv_blob(bytes: &[u8]) -> Result<MongrelKvPageBlob> {
     }
 }
 
+/// Zero-copy validated metadata parsed from an `MKKV` v1 or v2 header and layer descriptors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MkkvMetadata {
+    pub version: u16,
+    pub is_mixed_v2: bool,
+    pub scope: MongrelKvScope,
+    pub quant: KvQuantKind,
+    pub group_size: u16,
+    pub n_tokens: u32,
+    pub n_kv_heads: u16,
+    pub n_layers: usize,
+    pub layer_quants: Vec<(u16, KvQuantKind)>,
+}
+
+impl MkkvMetadata {
+    pub fn effective_quant_str(&self) -> &'static str {
+        if self.is_mixed_v2 {
+            "mixed_v2"
+        } else {
+            self.quant.as_str()
+        }
+    }
+}
+
+/// Validate an `MKKV` v1 or v2 binary payload header and all layer descriptors WITHOUT
+/// allocating or copying layer `k_data`/`v_data` payloads.
+pub fn inspect_mkkv_metadata(bytes: &[u8]) -> Result<MkkvMetadata> {
+    if bytes.len() > MAX_MKKV_BLOB_BYTES {
+        return Err(MindfallError::Validation(format!(
+            "MKKV blob length {} exceeds limit {MAX_MKKV_BLOB_BYTES}",
+            bytes.len()
+        )));
+    }
+    if bytes.len() < MKKV_HEADER_BYTES {
+        return Err(MindfallError::Validation(format!(
+            "MKKV blob truncated: {} bytes < {MKKV_HEADER_BYTES}-byte header",
+            bytes.len()
+        )));
+    }
+    if &bytes[0..4] != MKKV_MAGIC {
+        return Err(MindfallError::Validation(
+            "MKKV magic mismatch (expected 'MKKV')".into(),
+        ));
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    let scope = scope_from_wire_id(bytes[6])?;
+    let quant_byte = bytes[7];
+    let group_size = u16::from_le_bytes([bytes[8], bytes[9]]);
+    let n_kv_heads = u16::from_le_bytes([bytes[10], bytes[11]]);
+    let n_tokens = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let n_layers = u16::from_le_bytes([bytes[16], bytes[17]]) as usize;
+    let flags = u16::from_le_bytes([bytes[18], bytes[19]]);
+    if flags != 0 {
+        return Err(MindfallError::Validation(format!(
+            "unsupported non-zero MKKV flags 0x{flags:04x}"
+        )));
+    }
+    if n_tokens == 0 {
+        return Err(MindfallError::Validation(
+            "MKKV n_tokens must be >= 1".into(),
+        ));
+    }
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    if n_kv_heads as usize != geom.local_nkv || n_kv_heads as usize != geom.global_nkv {
+        return Err(MindfallError::Validation(format!(
+            "MKKV n_kv_heads ({n_kv_heads}) does not match Bolt E4B ({})",
+            geom.local_nkv
+        )));
+    }
+    let expected_layers = scope.layer_ids();
+    if n_layers != expected_layers.len() {
+        return Err(MindfallError::Validation(format!(
+            "MKKV header n_layers ({n_layers}) != expected {} for scope {}",
+            expected_layers.len(),
+            scope.as_str()
+        )));
+    }
+
+    let skip_slice = |cursor: &mut usize, len: usize, label: &str| -> Result<()> {
+        let end = cursor
+            .checked_add(len)
+            .ok_or_else(|| MindfallError::Validation("MKKV slice offset overflow".into()))?;
+        if end > bytes.len() {
+            return Err(MindfallError::Validation(format!(
+                "MKKV truncated {label}: need {len} bytes at offset {}",
+                *cursor
+            )));
+        }
+        *cursor = end;
+        Ok(())
+    };
+
+    match version {
+        MKKV_VERSION => {
+            let quant = KvQuantKind::from_u8(quant_byte).ok_or_else(|| {
+                MindfallError::Validation(format!("unknown MKKV quant_id {quant_byte}"))
+            })?;
+            if group_size != quant.group_size() {
+                return Err(MindfallError::Validation(format!(
+                    "MKKV group_size ({group_size}) != expected {} for {}",
+                    quant.group_size(),
+                    quant.as_str()
+                )));
+            }
+            let mut pos = MKKV_HEADER_BYTES;
+            let mut layer_quants = Vec::with_capacity(n_layers);
+            for (idx, &exp_id) in expected_layers.iter().enumerate() {
+                let desc_end = pos
+                    .checked_add(MKKV_LAYER_DESC_BYTES)
+                    .ok_or_else(|| MindfallError::Validation("MKKV offset overflow".into()))?;
+                if desc_end > bytes.len() {
+                    return Err(MindfallError::Validation(
+                        "MKKV truncated layer descriptor".into(),
+                    ));
+                }
+                let d = &bytes[pos..desc_end];
+                let layer_id = u16::from_le_bytes([d[0], d[1]]);
+                if layer_id != exp_id {
+                    return Err(MindfallError::Validation(format!(
+                        "MKKV layer[{idx}] id ({layer_id}) does not match expected {exp_id} for scope {}",
+                        scope.as_str()
+                    )));
+                }
+                let exp_global = MongrelKvScope::is_global_layer(exp_id);
+                let head_dim = u16::from_le_bytes([d[2], d[3]]);
+                let exp_head_dim = if exp_global {
+                    geom.global_head_dim
+                } else {
+                    geom.local_head_dim
+                } as u16;
+                if head_dim != exp_head_dim {
+                    return Err(MindfallError::Validation(format!(
+                        "MKKV layer {exp_id} head_dim ({head_dim}) does not match expected {exp_head_dim}"
+                    )));
+                }
+                let is_global_byte = d[4];
+                if is_global_byte > 1 {
+                    return Err(MindfallError::Validation(format!(
+                        "MKKV invalid is_global byte {is_global_byte}"
+                    )));
+                }
+                if (is_global_byte == 1) != exp_global {
+                    return Err(MindfallError::Validation(format!(
+                        "MKKV layer {exp_id} is_global={} does not match expected {exp_global}",
+                        is_global_byte == 1
+                    )));
+                }
+                if d[5] != 0 {
+                    return Err(MindfallError::Validation(format!(
+                        "MKKV non-zero reserved descriptor byte 0x{:02x}",
+                        d[5]
+                    )));
+                }
+                let k_len = u32::from_le_bytes([d[6], d[7], d[8], d[9]]) as usize;
+                let v_len = u32::from_le_bytes([d[10], d[11], d[12], d[13]]) as usize;
+                let ks_len = u32::from_le_bytes([d[14], d[15], d[16], d[17]]) as usize;
+                let vs_len = u32::from_le_bytes([d[18], d[19], d[20], d[21]]) as usize;
+                let (exp_data_len, exp_scales_len) =
+                    expected_layer_lengths(quant, n_tokens, n_kv_heads, head_dim)?;
+                if k_len != exp_data_len || v_len != exp_data_len {
+                    return Err(MindfallError::Validation(format!(
+                        "MKKV layer {exp_id} k/v byte length ({k_len}/{v_len}) != expected {exp_data_len}"
+                    )));
+                }
+                if ks_len != exp_scales_len || vs_len != exp_scales_len {
+                    return Err(MindfallError::Validation(format!(
+                        "MKKV layer {exp_id} k/v scale byte length ({ks_len}/{vs_len}) != expected {exp_scales_len}"
+                    )));
+                }
+                pos = desc_end;
+                skip_slice(&mut pos, k_len, "k_data")?;
+                skip_slice(&mut pos, v_len, "v_data")?;
+                skip_slice(&mut pos, ks_len, "k_scales_f16")?;
+                skip_slice(&mut pos, vs_len, "v_scales_f16")?;
+                layer_quants.push((layer_id, quant));
+            }
+            if pos != bytes.len() {
+                return Err(MindfallError::Validation(format!(
+                    "MKKV trailing bytes after payload: {} unexpected byte(s)",
+                    bytes.len() - pos
+                )));
+            }
+            Ok(MkkvMetadata {
+                version,
+                is_mixed_v2: false,
+                scope,
+                quant,
+                group_size,
+                n_tokens,
+                n_kv_heads,
+                n_layers,
+                layer_quants,
+            })
+        }
+        MKKV_VERSION_V2 => {
+            if quant_byte != MKKV_QUANT_MIXED_V2 {
+                return Err(MindfallError::Validation(format!(
+                    "MKKV v2 header quant_id (0x{quant_byte:02x}) must be 0x{MKKV_QUANT_MIXED_V2:02x}"
+                )));
+            }
+            if group_size != 0 {
+                return Err(MindfallError::Validation(format!(
+                    "MKKV v2 header group_size ({group_size}) must be 0"
+                )));
+            }
+            let mut pos = MKKV_HEADER_BYTES;
+            let mut layer_quants = Vec::with_capacity(n_layers);
+            for (idx, &exp_id) in expected_layers.iter().enumerate() {
+                let desc_end = pos
+                    .checked_add(MKKV_V2_LAYER_DESC_BYTES)
+                    .ok_or_else(|| MindfallError::Validation("MKKV v2 offset overflow".into()))?;
+                if desc_end > bytes.len() {
+                    return Err(MindfallError::Validation(
+                        "MKKV v2 truncated layer descriptor".into(),
+                    ));
+                }
+                let d = &bytes[pos..desc_end];
+                let layer_id = u16::from_le_bytes([d[0], d[1]]);
+                if layer_id != exp_id {
+                    return Err(MindfallError::Validation(format!(
+                        "MKKV v2 layer[{idx}] id ({layer_id}) does not match expected {exp_id} for scope {}",
+                        scope.as_str()
+                    )));
+                }
+                let exp_global = MongrelKvScope::is_global_layer(exp_id);
+                let head_dim = u16::from_le_bytes([d[2], d[3]]);
+                let exp_head_dim = if exp_global {
+                    geom.global_head_dim
+                } else {
+                    geom.local_head_dim
+                } as u16;
+                if head_dim != exp_head_dim {
+                    return Err(MindfallError::Validation(format!(
+                        "MKKV v2 layer {exp_id} head_dim ({head_dim}) does not match expected {exp_head_dim}"
+                    )));
+                }
+                let lq = KvQuantKind::from_v2_u8(d[4]).ok_or_else(|| {
+                    MindfallError::Validation(format!(
+                        "MKKV v2 layer {layer_id} invalid layer_quant_id {} (expected 1=bf16, 2=int8_g32, 3=int4_g32)",
+                        d[4]
+                    ))
+                })?;
+                let layer_gs = d[5];
+                let exp_gs = lq.group_size() as u8;
+                if layer_gs != exp_gs {
+                    return Err(MindfallError::Validation(format!(
+                        "MKKV v2 layer {layer_id} layer_group_size ({layer_gs}) != expected {exp_gs} for {}",
+                        lq.as_str()
+                    )));
+                }
+                if d[6] != 0 || d[7] != 0 {
+                    return Err(MindfallError::Validation(format!(
+                        "MKKV v2 layer {layer_id} non-zero reserved bytes (0x{:02x}, 0x{:02x})",
+                        d[6], d[7]
+                    )));
+                }
+                let k_len = u32::from_le_bytes([d[8], d[9], d[10], d[11]]) as usize;
+                let v_len = u32::from_le_bytes([d[12], d[13], d[14], d[15]]) as usize;
+                let ks_len = u32::from_le_bytes([d[16], d[17], d[18], d[19]]) as usize;
+                let vs_len = u32::from_le_bytes([d[20], d[21], d[22], d[23]]) as usize;
+                let (exp_data_len, exp_scales_len) =
+                    expected_layer_lengths(lq, n_tokens, n_kv_heads, head_dim)?;
+                if k_len != exp_data_len || v_len != exp_data_len {
+                    return Err(MindfallError::Validation(format!(
+                        "MKKV v2 layer {exp_id} ({}) k/v byte length ({k_len}/{v_len}) != expected {exp_data_len}",
+                        lq.as_str()
+                    )));
+                }
+                if ks_len != exp_scales_len || vs_len != exp_scales_len {
+                    return Err(MindfallError::Validation(format!(
+                        "MKKV v2 layer {exp_id} ({}) k/v scale byte length ({ks_len}/{vs_len}) != expected {exp_scales_len}",
+                        lq.as_str()
+                    )));
+                }
+                pos = desc_end;
+                skip_slice(&mut pos, k_len, "k_data")?;
+                skip_slice(&mut pos, v_len, "v_data")?;
+                skip_slice(&mut pos, ks_len, "k_scales_f16")?;
+                skip_slice(&mut pos, vs_len, "v_scales_f16")?;
+                layer_quants.push((layer_id, lq));
+            }
+            if pos != bytes.len() {
+                return Err(MindfallError::Validation(format!(
+                    "MKKV v2 trailing bytes after payload: {} unexpected byte(s)",
+                    bytes.len() - pos
+                )));
+            }
+            Ok(MkkvMetadata {
+                version,
+                is_mixed_v2: true,
+                scope,
+                quant: KvQuantKind::Bf16,
+                group_size: 0,
+                n_tokens,
+                n_kv_heads,
+                n_layers,
+                layer_quants,
+            })
+        }
+        other => Err(MindfallError::Validation(format!(
+            "unsupported MKKV version {other} (expected {MKKV_VERSION} or {MKKV_VERSION_V2})"
+        ))),
+    }
+}
+
 /// Per-page summary returned by `MemoryPageStore::inspect_all_pages`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageInspectionEntry {
@@ -994,9 +1300,9 @@ pub fn quantize_tensor_to_mkkv(values: &[f32], quant: KvQuantKind) -> Result<(Ve
     }
 }
 
-/// Unpack canonical `MKKV` v1 `(data, scales_f16)` bytes into FP32 values,
-/// matching Python `unpack_quantized_tensor` bit-for-bit.
-pub fn dequantize_mkkv_tensor_to_f32(
+/// Scalar reference implementation for `MKKV` v1/v2 tensor dequantization.
+#[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little"))))]
+pub(crate) fn dequantize_mkkv_tensor_to_f32_scalar(
     data: &[u8],
     scales_f16: &[u8],
     quant: KvQuantKind,
@@ -1004,12 +1310,14 @@ pub fn dequantize_mkkv_tensor_to_f32(
 ) -> Result<Vec<f32>> {
     match quant {
         KvQuantKind::Bf16 => {
-            if data.len() != n_elements * 2 || !scales_f16.is_empty() {
+            let exp_bytes = n_elements
+                .checked_mul(2)
+                .ok_or_else(|| MindfallError::Validation("MKKV bf16 size overflow".into()))?;
+            if data.len() != exp_bytes || !scales_f16.is_empty() {
                 return Err(MindfallError::Validation(format!(
-                    "MKKV bf16 buffer length mismatch (data={}, scales={}, expected {}/0)",
+                    "MKKV bf16 buffer length mismatch (data={}, scales={}, expected {exp_bytes}/0)",
                     data.len(),
                     scales_f16.len(),
-                    n_elements * 2
                 )));
             }
             let mut out = vec![0.0f32; n_elements];
@@ -1086,6 +1394,361 @@ pub fn dequantize_mkkv_tensor_to_f32(
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn dequantize_mkkv_bf16_neon(data: &[u8], n_elements: usize) -> Vec<f32> {
+    use std::arch::aarch64::*;
+    let mut out = vec![0.0f32; n_elements];
+    let chunks8 = n_elements / 8;
+    let out_ptr = out.as_mut_ptr();
+    let in_ptr = data.as_ptr();
+    unsafe {
+        for i in 0..chunks8 {
+            let mut tmp = [0u16; 8];
+            std::ptr::copy_nonoverlapping(in_ptr.add(i * 16), tmp.as_mut_ptr() as *mut u8, 16);
+            let v16 = vld1q_u16(tmp.as_ptr());
+            let lo32 = vshlq_n_u32::<16>(vmovl_u16(vget_low_u16(v16)));
+            let hi32 = vshlq_n_u32::<16>(vmovl_high_u16(v16));
+            vst1q_f32(out_ptr.add(i * 8), vreinterpretq_f32_u32(lo32));
+            vst1q_f32(out_ptr.add(i * 8 + 4), vreinterpretq_f32_u32(hi32));
+        }
+    }
+    for i in (chunks8 * 8)..n_elements {
+        out[i] = bf16_to_f32(u16::from_le_bytes([data[i * 2], data[i * 2 + 1]]));
+    }
+    out
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn dequantize_mkkv_int8_g32_neon(data: &[u8], scales_f16: &[u8], n_elements: usize) -> Vec<f32> {
+    use std::arch::aarch64::*;
+    let mut out = vec![0.0f32; n_elements];
+    let out_ptr = out.as_mut_ptr();
+    for (g_idx, (grp, sb)) in data
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .zip(scales_f16.as_chunks::<2>().0.iter())
+        .enumerate()
+    {
+        let scale = f16_to_f32(u16::from_le_bytes([sb[0], sb[1]]));
+        unsafe {
+            let vs = vdupq_n_f32(scale);
+            let a = vld1q_s8(grp.as_ptr() as *const i8);
+            let b = vld1q_s8(grp.as_ptr().add(16) as *const i8);
+
+            let a_lo16 = vmovl_s8(vget_low_s8(a));
+            let a_hi16 = vmovl_high_s8(a);
+            let b_lo16 = vmovl_s8(vget_low_s8(b));
+            let b_hi16 = vmovl_high_s8(b);
+
+            let base = out_ptr.add(g_idx * 32);
+            vst1q_f32(
+                base,
+                vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(a_lo16))), vs),
+            );
+            vst1q_f32(
+                base.add(4),
+                vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(a_lo16)), vs),
+            );
+            vst1q_f32(
+                base.add(8),
+                vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(a_hi16))), vs),
+            );
+            vst1q_f32(
+                base.add(12),
+                vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(a_hi16)), vs),
+            );
+            vst1q_f32(
+                base.add(16),
+                vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(b_lo16))), vs),
+            );
+            vst1q_f32(
+                base.add(20),
+                vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(b_lo16)), vs),
+            );
+            vst1q_f32(
+                base.add(24),
+                vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(b_hi16))), vs),
+            );
+            vst1q_f32(
+                base.add(28),
+                vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(b_hi16)), vs),
+            );
+        }
+    }
+    out
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn dequantize_mkkv_int4_g32_neon(data: &[u8], scales_f16: &[u8], n_elements: usize) -> Vec<f32> {
+    use std::arch::aarch64::*;
+    let mut out = vec![0.0f32; n_elements];
+    let out_ptr = out.as_mut_ptr();
+    for (g_idx, (grp, sb)) in data
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(scales_f16.as_chunks::<2>().0.iter())
+        .enumerate()
+    {
+        let scale = f16_to_f32(u16::from_le_bytes([sb[0], sb[1]]));
+        unsafe {
+            let vs = vdupq_n_f32(scale);
+            let packed = vld1q_s8(grp.as_ptr() as *const i8);
+            let lo = vshrq_n_s8::<4>(vshlq_n_s8::<4>(packed));
+            let hi = vshrq_n_s8::<4>(packed);
+            let a = vzip1q_s8(lo, hi);
+            let b = vzip2q_s8(lo, hi);
+
+            let a_lo16 = vmovl_s8(vget_low_s8(a));
+            let a_hi16 = vmovl_high_s8(a);
+            let b_lo16 = vmovl_s8(vget_low_s8(b));
+            let b_hi16 = vmovl_high_s8(b);
+
+            let base = out_ptr.add(g_idx * 32);
+            vst1q_f32(
+                base,
+                vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(a_lo16))), vs),
+            );
+            vst1q_f32(
+                base.add(4),
+                vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(a_lo16)), vs),
+            );
+            vst1q_f32(
+                base.add(8),
+                vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(a_hi16))), vs),
+            );
+            vst1q_f32(
+                base.add(12),
+                vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(a_hi16)), vs),
+            );
+            vst1q_f32(
+                base.add(16),
+                vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(b_lo16))), vs),
+            );
+            vst1q_f32(
+                base.add(20),
+                vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(b_lo16)), vs),
+            );
+            vst1q_f32(
+                base.add(24),
+                vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(b_hi16))), vs),
+            );
+            vst1q_f32(
+                base.add(28),
+                vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(b_hi16)), vs),
+            );
+        }
+    }
+    out
+}
+
+/// Unpack canonical `MKKV` v1/v2 `(data, scales_f16)` bytes into FP32 values,
+/// matching Python `unpack_quantized_tensor` bit-for-bit.
+///
+/// Uses bit-exact AArch64 NEON SIMD paths when compiled for `aarch64` (without
+/// requiring `+fp16`), keeping scalar `f16_to_f32` per 32-element group for exact
+/// IEEE-754 parity.
+pub fn dequantize_mkkv_tensor_to_f32(
+    data: &[u8],
+    scales_f16: &[u8],
+    quant: KvQuantKind,
+    n_elements: usize,
+) -> Result<Vec<f32>> {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        match quant {
+            KvQuantKind::Bf16 => {
+                let exp_bytes = n_elements
+                    .checked_mul(2)
+                    .ok_or_else(|| MindfallError::Validation("MKKV bf16 size overflow".into()))?;
+                if data.len() != exp_bytes || !scales_f16.is_empty() {
+                    return Err(MindfallError::Validation(format!(
+                        "MKKV bf16 buffer length mismatch (data={}, scales={}, expected {exp_bytes}/0)",
+                        data.len(),
+                        scales_f16.len(),
+                    )));
+                }
+                return Ok(dequantize_mkkv_bf16_neon(data, n_elements));
+            }
+            KvQuantKind::Int8Group32 => {
+                if !n_elements.is_multiple_of(32) {
+                    return Err(MindfallError::Validation(
+                        "MKKV int8_g32 n_elements must be divisible by 32".into(),
+                    ));
+                }
+                let n_groups = n_elements / 32;
+                if data.len() != n_elements || scales_f16.len() != n_groups * 2 {
+                    return Err(MindfallError::Validation(format!(
+                        "MKKV int8_g32 buffer length mismatch (data={}, scales={}, expected {}/{})",
+                        data.len(),
+                        scales_f16.len(),
+                        n_elements,
+                        n_groups * 2
+                    )));
+                }
+                return Ok(dequantize_mkkv_int8_g32_neon(data, scales_f16, n_elements));
+            }
+            KvQuantKind::Int4Group32 => {
+                if !n_elements.is_multiple_of(32) {
+                    return Err(MindfallError::Validation(
+                        "MKKV int4_g32 n_elements must be divisible by 32".into(),
+                    ));
+                }
+                let n_groups = n_elements / 32;
+                if data.len() != n_elements / 2 || scales_f16.len() != n_groups * 2 {
+                    return Err(MindfallError::Validation(format!(
+                        "MKKV int4_g32 buffer length mismatch (data={}, scales={}, expected {}/{})",
+                        data.len(),
+                        scales_f16.len(),
+                        n_elements / 2,
+                        n_groups * 2
+                    )));
+                }
+                return Ok(dequantize_mkkv_int4_g32_neon(data, scales_f16, n_elements));
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    dequantize_mkkv_tensor_to_f32_scalar(data, scales_f16, quant, n_elements)
+}
+
+/// Decoded `(layers_k_f32, layers_v_f32)` FP32 tensor pair for an `MKKV` v1/v2 page.
+pub type DecodedPageKv = (Vec<Vec<f32>>, Vec<Vec<f32>>);
+
+/// Dequantize all K and V tensors for a decoded `MKKV` v1 or v2 page blob.
+///
+/// Parallelizes across layers and K/V halves with a bounded worker pool via
+/// `std::thread::scope` + `Builder::spawn_scoped` when `blob.layers.len() > 1`
+/// and the smallest layer tensor has `>= 65_536` elements. Every started worker
+/// is explicitly joined before returning the first error.
+pub fn dequantize_mkkv_page_to_f32(blob: &MongrelKvPageBlob) -> Result<DecodedPageKv> {
+    let min_tensor_elems = blob
+        .layers
+        .iter()
+        .map(|l| {
+            (blob.n_tokens as usize)
+                .saturating_mul(blob.n_kv_heads as usize)
+                .saturating_mul(l.head_dim as usize)
+        })
+        .min()
+        .unwrap_or(0);
+    if blob.layers.len() <= 1 || min_tensor_elems < 65_536 {
+        let mut layers_k = Vec::with_capacity(blob.layers.len());
+        let mut layers_v = Vec::with_capacity(blob.layers.len());
+        for l in &blob.layers {
+            let (k, v) =
+                dequantize_mkkv_layer_to_f32(l, blob.quant, blob.n_tokens, blob.n_kv_heads)?;
+            layers_k.push(k);
+            layers_v.push(v);
+        }
+        return Ok((layers_k, layers_v));
+    }
+
+    let n_tokens = blob.n_tokens as usize;
+    let n_kv_heads = blob.n_kv_heads as usize;
+    let mut tasks = Vec::with_capacity(blob.layers.len() * 2);
+    for (idx, l) in blob.layers.iter().enumerate() {
+        let eff_quant = l.effective_quant(blob.quant);
+        let n_el = n_tokens
+            .checked_mul(n_kv_heads)
+            .and_then(|v| v.checked_mul(l.head_dim as usize))
+            .ok_or_else(|| MindfallError::Validation("MKKV layer element count overflow".into()))?;
+        tasks.push((
+            idx,
+            false,
+            l.k_data.as_slice(),
+            l.k_scales_f16.as_slice(),
+            eff_quant,
+            n_el,
+        ));
+        tasks.push((
+            idx,
+            true,
+            l.v_data.as_slice(),
+            l.v_scales_f16.as_slice(),
+            eff_quant,
+            n_el,
+        ));
+    }
+    let max_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(tasks.len());
+    type DequantTask<'a> = (usize, bool, &'a [u8], &'a [u8], KvQuantKind, usize);
+    let mut chunks: Vec<Vec<DequantTask<'_>>> = (0..max_workers).map(|_| Vec::new()).collect();
+    for (t_idx, task) in tasks.into_iter().enumerate() {
+        chunks[t_idx % max_workers].push(task);
+    }
+
+    let mut layers_k: Vec<Option<Vec<f32>>> = vec![None; blob.layers.len()];
+    let mut layers_v: Vec<Option<Vec<f32>>> = vec![None; blob.layers.len()];
+    let mut first_err: Option<MindfallError> = None;
+
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            match std::thread::Builder::new().spawn_scoped(s, move || {
+                let mut out = Vec::with_capacity(chunk.len());
+                for (idx, is_v, data, scales, eff_q, n_el) in chunk {
+                    let vec = dequantize_mkkv_tensor_to_f32(data, scales, eff_q, n_el)?;
+                    out.push((idx, is_v, vec));
+                }
+                Ok::<_, MindfallError>(out)
+            }) {
+                Ok(h) => handles.push(h),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(MindfallError::Runtime(format!(
+                            "failed to spawn MKKV dequant worker: {e}"
+                        )));
+                    }
+                }
+            }
+        }
+        // Always join EVERY started worker before returning any error.
+        for h in handles {
+            match h.join() {
+                Ok(Ok(items)) => {
+                    for (idx, is_v, vec) in items {
+                        if is_v {
+                            layers_v[idx] = Some(vec);
+                        } else {
+                            layers_k[idx] = Some(vec);
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(MindfallError::Runtime(
+                            "MKKV dequant worker panicked".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    });
+
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    let final_k = layers_k
+        .into_iter()
+        .map(|o| o.ok_or_else(|| MindfallError::Runtime("missing dequantized K layer".into())))
+        .collect::<Result<Vec<_>>>()?;
+    let final_v = layers_v
+        .into_iter()
+        .map(|o| o.ok_or_else(|| MindfallError::Runtime("missing dequantized V layer".into())))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((final_k, final_v))
+}
+
 /// Dequantize both K and V tensors for one decoded `MKKV` v1 or v2 layer blob.
 ///
 /// Respects per-layer `layer.quant` when present (`MKKV` v2), falling back to `quant`
@@ -1106,29 +1769,16 @@ pub fn dequantize_mkkv_layer_to_f32(
     Ok((k, v))
 }
 
-/// Cross-check a `MemoryPageManifest` against an optional `.lat` payload (`MKKV` v1/v2).
-pub fn verify_manifest_and_mkkv_blob(
+/// Cross-check a `MemoryPageManifest` against zero-copy parsed `MkkvMetadata`.
+pub fn verify_manifest_matches_mkkv_metadata(
     manifest: &MemoryPageManifest,
-    latent_opt: Option<&[u8]>,
-) -> Result<Option<MongrelKvPageBlob>> {
-    if manifest.representation_kind == "mongrel_kv" && latent_opt.is_none() {
-        return Err(MindfallError::Validation(
-            "mongrel_kv manifest missing .lat payload".into(),
-        ));
-    }
-    let Some(latent) = latent_opt else {
-        return Ok(None);
-    };
-    // Validate MKKV v1/v2 strictly for `mongrel_kv` manifests or any blob carrying MKKV magic.
-    if manifest.representation_kind != "mongrel_kv" && !latent.starts_with(MKKV_MAGIC) {
-        return Ok(None);
-    }
-    let blob = decode_mongrel_kv_blob(latent)?;
-    manifest.validate_mongrel_kv_scope(blob.scope)?;
-    let (exp_quant, exp_dtype) = if blob.is_mixed_v2 {
+    meta: &MkkvMetadata,
+) -> Result<()> {
+    manifest.validate_mongrel_kv_scope(meta.scope)?;
+    let (exp_quant, exp_dtype) = if meta.is_mixed_v2 {
         ("mixed_v2", "mixed_v2")
     } else {
-        match blob.quant {
+        match meta.quant {
             KvQuantKind::Bf16 => ("none", "bf16"),
             KvQuantKind::Int8Group32 => ("int8_g32", "int8"),
             KvQuantKind::Int4Group32 => ("int4_g32", "int4"),
@@ -1147,9 +1797,9 @@ pub fn verify_manifest_and_mkkv_blob(
         )));
     }
     let exp_shape = vec![
-        blob.layers.len(),
-        blob.n_tokens as usize,
-        blob.n_kv_heads as usize,
+        meta.n_layers,
+        meta.n_tokens as usize,
+        meta.n_kv_heads as usize,
     ];
     if manifest.shape != exp_shape {
         return Err(MindfallError::Validation(format!(
@@ -1157,6 +1807,47 @@ pub fn verify_manifest_and_mkkv_blob(
             manifest.shape, exp_shape
         )));
     }
+    Ok(())
+}
+
+/// Cross-check a `MemoryPageManifest` against an optional `.lat` payload (`MKKV` v1/v2).
+pub fn verify_manifest_and_mkkv_blob(
+    manifest: &MemoryPageManifest,
+    latent_opt: Option<&[u8]>,
+) -> Result<Option<MongrelKvPageBlob>> {
+    if manifest.representation_kind == "mongrel_kv" && latent_opt.is_none() {
+        return Err(MindfallError::Validation(
+            "mongrel_kv manifest missing .lat payload".into(),
+        ));
+    }
+    let Some(latent) = latent_opt else {
+        return Ok(None);
+    };
+    // Validate MKKV v1/v2 strictly for `mongrel_kv` manifests or any blob carrying MKKV magic.
+    if manifest.representation_kind != "mongrel_kv" && !latent.starts_with(MKKV_MAGIC) {
+        return Ok(None);
+    }
+    let blob = decode_mongrel_kv_blob(latent)?;
+    let meta = MkkvMetadata {
+        version: if blob.is_mixed_v2 {
+            MKKV_VERSION_V2
+        } else {
+            MKKV_VERSION
+        },
+        is_mixed_v2: blob.is_mixed_v2,
+        scope: blob.scope,
+        quant: blob.quant,
+        group_size: blob.group_size,
+        n_tokens: blob.n_tokens,
+        n_kv_heads: blob.n_kv_heads,
+        n_layers: blob.layers.len(),
+        layer_quants: blob
+            .layers
+            .iter()
+            .map(|l| (l.layer_id, l.effective_quant(blob.quant)))
+            .collect(),
+    };
+    verify_manifest_matches_mkkv_metadata(manifest, &meta)?;
     Ok(Some(blob))
 }
 
@@ -2467,8 +3158,8 @@ pub struct PreparedKvPage {
     pub quant_label: String,
     pub n_tokens: u32,
     pub blob_bytes: usize,
-    pub layers_k_f32: Vec<Vec<f32>>,
-    pub layers_v_f32: Vec<Vec<f32>>,
+    pub layers_k_f32: Arc<Vec<Vec<f32>>>,
+    pub layers_v_f32: Arc<Vec<Vec<f32>>>,
 }
 
 /// Default decoded FP32 tensor cache budget inside `MongrelKvPageSession` (128 MiB).
@@ -2487,8 +3178,8 @@ struct CachedDecodedKv {
     blob_bytes: usize,
     decoded_bytes: usize,
     lru_seq: u64,
-    layers_k_f32: Vec<Vec<f32>>,
-    layers_v_f32: Vec<Vec<f32>>,
+    layers_k_f32: Arc<Vec<Vec<f32>>>,
+    layers_v_f32: Arc<Vec<Vec<f32>>>,
 }
 
 impl CachedDecodedKv {
@@ -2682,6 +3373,11 @@ impl MongrelKvPageSession {
                 manifest.quantization, manifest.dtype, exp_manifest_quant.0, exp_manifest_quant.1
             )));
         }
+        if manifest.position_contract.is_empty() {
+            return Err(MindfallError::Validation(format!(
+                "KV page {page_ref} has empty position_contract"
+            )));
+        }
 
         // 2. Read `.raw` and `.lat` with bounded File::take (no metadata-vs-read TOCTOU race).
         let raw_bytes = read_bounded_file(
@@ -2717,31 +3413,25 @@ impl MongrelKvPageSession {
             min_policy_gen,
         )?;
 
-        // 4. Decode MKKV header / layer descriptors to obtain exact per-layer quant map for v2 key.
-        let blob =
-            verify_manifest_and_mkkv_blob(&manifest, Some(&lat_bytes))?.ok_or_else(|| {
-                MindfallError::Validation(format!("KV page {page_ref} missing MKKV payload"))
-            })?;
+        // 4. Zero-copy validate MKKV header / layer descriptors (no payload copy on warm hits).
+        let meta = inspect_mkkv_metadata(&lat_bytes)?;
+        verify_manifest_matches_mkkv_metadata(&manifest, &meta)?;
         let quant_matches = match expected_quant {
-            ExpectedPageQuant::UniformV1(q) => !blob.is_mixed_v2 && blob.quant == q,
-            ExpectedPageQuant::MixedV2 => blob.is_mixed_v2,
+            ExpectedPageQuant::UniformV1(q) => !meta.is_mixed_v2 && meta.quant == q,
+            ExpectedPageQuant::MixedV2 => meta.is_mixed_v2,
         };
-        if blob.scope != expected_scope || !quant_matches {
+        if meta.scope != expected_scope || !quant_matches {
             return Err(MindfallError::Validation(format!(
                 "KV page {page_ref} ({}/{}) does not match expected ({}/{})",
-                blob.scope.as_str(),
-                blob.effective_quant_str(),
+                meta.scope.as_str(),
+                meta.effective_quant_str(),
                 expected_scope.as_str(),
                 expected_quant.as_str()
             )));
         }
 
-        let (format_version, layer_quants) = if blob.is_mixed_v2 {
-            let mut lqs: Vec<(u16, KvQuantKind)> = blob
-                .layers
-                .iter()
-                .map(|l| (l.layer_id, l.effective_quant(blob.quant)))
-                .collect();
+        let (format_version, layer_quants) = if meta.is_mixed_v2 {
+            let mut lqs = meta.layer_quants.clone();
             lqs.sort_by_key(|&(lid, _)| lid);
             (Some(MKKV_VERSION_V2), Some(lqs))
         } else {
@@ -2769,7 +3459,7 @@ impl MongrelKvPageSession {
         let prefix_key = key_input.compute_hex()?;
 
         // 5. Warm hit fast path: require exact match on (prefix_key, page_ref, checksum,
-        //    cached_pos_offset, target_pos_offset) AND live working-set residency.
+        //    cached_pos_offset, target_pos_offset, expected_scope) AND live working-set residency.
         if let Some(hit_ref) = self
             .prefix_index
             .lookup_by_key(&prefix_key, Some(&mut self.working_set))
@@ -2780,6 +3470,7 @@ impl MongrelKvPageSession {
                         && c.checksum == recomputed_checksum
                         && c.cached_pos_offset == cached_pos_offset
                         && c.target_pos_offset == target_pos_offset
+                        && c.scope == expected_scope
                 });
                 if is_exact_cached {
                     self.lru_seq = self.lru_seq.saturating_add(1);
@@ -2800,50 +3491,37 @@ impl MongrelKvPageSession {
                         quant_label: cached.quant_label.clone(),
                         n_tokens: cached.n_tokens,
                         blob_bytes: cached.blob_bytes,
-                        layers_k_f32: cached.layers_k_f32.clone(),
-                        layers_v_f32: cached.layers_v_f32.clone(),
+                        layers_k_f32: Arc::clone(&cached.layers_k_f32),
+                        layers_v_f32: Arc::clone(&cached.layers_v_f32),
                     });
                 }
             }
         }
 
-        // 6. Miss path: validate segmented layout atomically, dequantize, rebase if delta != 0, and cache.
-        let mut layout_ws = WorkingSetController::new(WorkingSetBudget {
-            max_bytes: usize::MAX,
-            max_entries: 16,
-        });
-        let _plan = plan_authorized_kv_injection_any(
-            store,
-            &mut layout_ws,
-            &[page_ref.to_string()],
-            req_tenant,
-            req_repo,
-            snapshot_epoch,
-            min_policy_gen,
-            now_ns,
-            expected_tokenizer_fp,
-            expected_model_fp,
-            expected_adapter_fp,
-            expected_scope,
-            expected_quant,
-            0,
-            0,
-        )?;
+        // 6. Miss path: validate segmented layout directly (no second disk read/SHA-256),
+        //    decode blob, dequantize (NEON + layer-parallel), rebase in parallel, and Arc-cache.
+        let single_seg = [KvSegmentSpan {
+            kind: KvSegmentKind::EvidenceBlock {
+                memory_id: manifest.memory_id,
+                principal_id: req_tenant,
+            },
+            token_start: 0,
+            token_len: meta.n_tokens as usize,
+        }];
+        validate_segmented_layout(&single_seg, req_tenant)?;
 
         let t_dec0 = std::time::Instant::now();
-        let mut layers_k_f32 = Vec::with_capacity(blob.layers.len());
-        let mut layers_v_f32 = Vec::with_capacity(blob.layers.len());
-        let mut global_indices = Vec::new();
-        for (idx, l) in blob.layers.iter().enumerate() {
-            let (k_f32, v_f32) =
-                dequantize_mkkv_layer_to_f32(l, blob.quant, blob.n_tokens, blob.n_kv_heads)?;
-            if l.is_global {
-                global_indices.push((idx, l.head_dim as usize));
-            }
-            layers_k_f32.push(k_f32);
-            layers_v_f32.push(v_f32);
-        }
+        let blob = decode_mongrel_kv_blob(&lat_bytes)?;
+        let (mut layers_k_f32, layers_v_f32) = dequantize_mkkv_page_to_f32(&blob)?;
         let decode_dequant_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
+
+        let global_indices: Vec<(usize, usize)> = blob
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.is_global)
+            .map(|(idx, l)| (idx, l.head_dim as usize))
+            .collect();
 
         let delta = (target_pos_offset as i128) - (cached_pos_offset as i128);
         let (rebased, rope_rebase_ms) = if delta == 0 {
@@ -2851,9 +3529,7 @@ impl MongrelKvPageSession {
         } else {
             let t_rb0 = std::time::Instant::now();
             let table = PartialRopeDeltaTable::new(delta, self.rope_dim, self.rope_base)?;
-            for (idx, hd) in global_indices {
-                table.apply_batch_in_place(&mut layers_k_f32[idx], hd)?;
-            }
+            table.apply_layers_in_place(&mut layers_k_f32, &global_indices)?;
             (true, t_rb0.elapsed().as_secs_f64() * 1000.0)
         };
 
@@ -2874,6 +3550,8 @@ impl MongrelKvPageSession {
         let ws_key = PrefixKvCacheIndex::ws_cache_key(req_tenant, req_repo, &prefix_key);
         let quant_label = blob.effective_quant_str().to_string();
         let decoded_bytes = CachedDecodedKv::estimate_bytes(&layers_k_f32, &layers_v_f32);
+        let layers_k_arc = Arc::new(layers_k_f32);
+        let layers_v_arc = Arc::new(layers_v_f32);
         if decoded_bytes <= self.max_decoded_cache_bytes {
             self.evict_decoded_lru_to_cap(decoded_bytes);
             self.lru_seq = self.lru_seq.saturating_add(1);
@@ -2891,8 +3569,8 @@ impl MongrelKvPageSession {
                     blob_bytes: lat_bytes.len(),
                     decoded_bytes,
                     lru_seq: self.lru_seq,
-                    layers_k_f32: layers_k_f32.clone(),
-                    layers_v_f32: layers_v_f32.clone(),
+                    layers_k_f32: Arc::clone(&layers_k_arc),
+                    layers_v_f32: Arc::clone(&layers_v_arc),
                 },
             );
             self.decoded_cache_bytes = self.decoded_cache_bytes.saturating_add(decoded_bytes);
@@ -2909,8 +3587,454 @@ impl MongrelKvPageSession {
             quant_label,
             n_tokens: blob.n_tokens,
             blob_bytes: lat_bytes.len(),
-            layers_k_f32,
-            layers_v_f32,
+            layers_k_f32: layers_k_arc,
+            layers_v_f32: layers_v_arc,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_f32_bits_eq(a: &[f32], b: &[f32], ctx: &str) {
+        assert_eq!(a.len(), b.len(), "{ctx}: len mismatch");
+        for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "{ctx}[{i}]: {x} (0x{:08x}) != {y} (0x{:08x})",
+                x.to_bits(),
+                y.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn dequantize_mkkv_matches_scalar_bit_exact_all_formats() {
+        // 1. Bf16 (odd length, -0.0, +0.0, subnormals, inf, NaN, extremes).
+        let mut bf16_bytes = Vec::new();
+        let samples: [u16; 13] = [
+            0x0000, 0x8000, 0x0001, 0x007f, 0x0080, 0x3f80, 0xbf80, 0x7f7f, 0xff7f, 0x7f80, 0xff80,
+            0x7fc0, 0x7fc1,
+        ];
+        for s in samples {
+            bf16_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        for i in 0u16..100 {
+            bf16_bytes.extend_from_slice(&(i.wrapping_mul(641)).to_le_bytes());
+        }
+        let n_bf16 = bf16_bytes.len() / 2;
+        let s_bf16 =
+            dequantize_mkkv_tensor_to_f32_scalar(&bf16_bytes, &[], KvQuantKind::Bf16, n_bf16)
+                .unwrap();
+        let f_bf16 =
+            dequantize_mkkv_tensor_to_f32(&bf16_bytes, &[], KvQuantKind::Bf16, n_bf16).unwrap();
+        assert_f32_bits_eq(&s_bf16, &f_bf16, "bf16_odd_special");
+
+        // 2. Int8Group32 covering all -128..=127 byte values across varied FP16 scales
+        //    (positive, negative, zero, subnormal, normal).
+        let scale_bits: [u16; 8] = [
+            0x0000, 0x8000, 0x0001, 0x03ff, 0x3c00, 0xbc00, 0x2a13, 0xae51,
+        ];
+        let mut i8_data = Vec::with_capacity(256);
+        for b in 0u8..=255 {
+            i8_data.push(b);
+        }
+        let mut i8_scales = Vec::with_capacity(16);
+        for sb in scale_bits {
+            i8_scales.extend_from_slice(&sb.to_le_bytes());
+        }
+        let s_i8 = dequantize_mkkv_tensor_to_f32_scalar(
+            &i8_data,
+            &i8_scales,
+            KvQuantKind::Int8Group32,
+            256,
+        )
+        .unwrap();
+        let f_i8 =
+            dequantize_mkkv_tensor_to_f32(&i8_data, &i8_scales, KvQuantKind::Int8Group32, 256)
+                .unwrap();
+        assert_f32_bits_eq(&s_i8, &f_i8, "int8_all_values");
+
+        // 3. Int4Group32 covering ALL 256 packed byte values (0x00..=0xFF -> 512 elements).
+        let mut i4_data = Vec::with_capacity(256);
+        for b in 0u8..=255 {
+            i4_data.push(b);
+        }
+        let mut i4_scales = Vec::with_capacity(32);
+        for g in 0..16 {
+            let sb = scale_bits[g % scale_bits.len()];
+            i4_scales.extend_from_slice(&sb.to_le_bytes());
+        }
+        let s_i4 = dequantize_mkkv_tensor_to_f32_scalar(
+            &i4_data,
+            &i4_scales,
+            KvQuantKind::Int4Group32,
+            512,
+        )
+        .unwrap();
+        let f_i4 =
+            dequantize_mkkv_tensor_to_f32(&i4_data, &i4_scales, KvQuantKind::Int4Group32, 512)
+                .unwrap();
+        assert_f32_bits_eq(&s_i4, &f_i4, "int4_all_256_packed");
+    }
+
+    #[test]
+    fn dequantize_mkkv_page_parallel_matches_sequential_exact() {
+        let scope = MongrelKvScope::Fa5To23GlobalOnly;
+        let n_tokens = 128u32; // 128 * 2 * 512 = 131_072 elems per layer -> parallel path
+        let n_el = (n_tokens as usize) * 2 * 512;
+        let mut layers = Vec::new();
+        for &lid in scope.layer_ids() {
+            let lq = match lid {
+                23 => KvQuantKind::Bf16,
+                17 => KvQuantKind::Int8Group32,
+                _ => KvQuantKind::Int4Group32,
+            };
+            let k_src: Vec<f32> = (0..n_el)
+                .map(|i| (((i + lid as usize * 17) as f32) * 0.013).sin() * 0.6)
+                .collect();
+            let v_src: Vec<f32> = (0..n_el)
+                .map(|i| (((i + lid as usize * 29) as f32) * 0.017).cos() * 0.6)
+                .collect();
+            let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&k_src, lq).unwrap();
+            let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&v_src, lq).unwrap();
+            layers.push(MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim: 512,
+                is_global: true,
+                quant: Some(lq),
+                k_data,
+                v_data,
+                k_scales_f16,
+                v_scales_f16,
+            });
+        }
+        let page = MongrelKvPageBlob {
+            scope,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens,
+            n_kv_heads: 2,
+            is_mixed_v2: true,
+            layers,
+        };
+        let (par_k, par_v) = dequantize_mkkv_page_to_f32(&page).unwrap();
+        for (idx, l) in page.layers.iter().enumerate() {
+            let eff_q = l.effective_quant(page.quant);
+            let seq_k =
+                dequantize_mkkv_tensor_to_f32_scalar(&l.k_data, &l.k_scales_f16, eff_q, n_el)
+                    .unwrap();
+            let seq_v =
+                dequantize_mkkv_tensor_to_f32_scalar(&l.v_data, &l.v_scales_f16, eff_q, n_el)
+                    .unwrap();
+            assert_f32_bits_eq(&seq_k, &par_k[idx], &format!("par_k_layer_{}", l.layer_id));
+            assert_f32_bits_eq(&seq_v, &par_v[idx], &format!("par_v_layer_{}", l.layer_id));
+        }
+    }
+
+    #[test]
+    fn inspect_mkkv_metadata_matches_full_decode_and_rejects_corruption() {
+        let scope = MongrelKvScope::Fa5To23GlobalOnly;
+        let n_tokens = 2u32;
+        let n_el = (n_tokens as usize) * 2 * 512;
+        let z = vec![0.0f32; n_el];
+        let mut layers = Vec::new();
+        for &lid in scope.layer_ids() {
+            let lq = if lid == 23 {
+                KvQuantKind::Bf16
+            } else {
+                KvQuantKind::Int8Group32
+            };
+            let (kd, ks) = quantize_tensor_to_mkkv(&z, lq).unwrap();
+            let (vd, vs) = quantize_tensor_to_mkkv(&z, lq).unwrap();
+            layers.push(MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim: 512,
+                is_global: true,
+                quant: Some(lq),
+                k_data: kd,
+                v_data: vd,
+                k_scales_f16: ks,
+                v_scales_f16: vs,
+            });
+        }
+        let wire = encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+            scope,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens,
+            n_kv_heads: 2,
+            is_mixed_v2: true,
+            layers,
+        })
+        .unwrap();
+        let meta = inspect_mkkv_metadata(&wire).unwrap();
+        assert_eq!(meta.version, MKKV_VERSION_V2);
+        assert!(meta.is_mixed_v2);
+        assert_eq!(meta.scope, scope);
+        assert_eq!(meta.n_tokens, n_tokens);
+        assert_eq!(
+            meta.layer_quants,
+            vec![
+                (5, KvQuantKind::Int8Group32),
+                (11, KvQuantKind::Int8Group32),
+                (17, KvQuantKind::Int8Group32),
+                (23, KvQuantKind::Bf16),
+            ]
+        );
+
+        let mut bad_magic = wire.clone();
+        bad_magic[0] = b'X';
+        assert!(inspect_mkkv_metadata(&bad_magic).is_err());
+
+        let mut trailing = wire.clone();
+        trailing.push(0);
+        assert!(inspect_mkkv_metadata(&trailing).is_err());
+
+        let mut bad_res = wire.clone();
+        bad_res[MKKV_HEADER_BYTES + 6] = 1;
+        assert!(inspect_mkkv_metadata(&bad_res).is_err());
+
+        let mut bad_lq = wire.clone();
+        bad_lq[MKKV_HEADER_BYTES + 4] = 0;
+        assert!(inspect_mkkv_metadata(&bad_lq).is_err());
+    }
+
+    #[test]
+    fn prepare_page_warm_hit_uses_arc_and_catches_tampering_and_empty_contract() {
+        let scope = MongrelKvScope::Fa5To23GlobalOnly;
+        let n_tokens = 2u32;
+        let n_el = (n_tokens as usize) * 2 * 512;
+        let z: Vec<f32> = (0..n_el).map(|i| ((i as f32) * 0.01).sin()).collect();
+        let mut layers = Vec::new();
+        for &lid in scope.layer_ids() {
+            let lq = if lid == 23 {
+                KvQuantKind::Bf16
+            } else {
+                KvQuantKind::Int8Group32
+            };
+            let (kd, ks) = quantize_tensor_to_mkkv(&z, lq).unwrap();
+            let (vd, vs) = quantize_tensor_to_mkkv(&z, lq).unwrap();
+            layers.push(MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim: 512,
+                is_global: true,
+                quant: Some(lq),
+                k_data: kd,
+                v_data: vd,
+                k_scales_f16: ks,
+                v_scales_f16: vs,
+            });
+        }
+        let wire = encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+            scope,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens,
+            n_kv_heads: 2,
+            is_mixed_v2: true,
+            layers,
+        })
+        .unwrap();
+        let raw = b"arc test body".to_vec();
+        let checksum = compute_combined_checksum(&raw, Some(&wire));
+        let manifest = MemoryPageManifest {
+            memory_id: 10,
+            revision_id: 1,
+            parent_id: None,
+            lineage_id: 10,
+            principal_scope: (1, 1),
+            policy_generation: 2,
+            transaction_generation: 1,
+            valid_from_ts: 1,
+            valid_to_ts: i64::MAX,
+            content_hash: sha256_bytes_hex(&raw),
+            source_byte_ranges: vec![(0, raw.len())],
+            tokenizer_fingerprint: "tok-a".into(),
+            token_ids: vec![1, 2],
+            byte_token_map: vec![],
+            embedder_fingerprint: "emb-a".into(),
+            representation_kind: "mongrel_kv".into(),
+            model_fingerprint: "bolt-a".into(),
+            adapter_fingerprint: None,
+            layer_set: scope.layer_ids().to_vec(),
+            shape: vec![4, n_tokens as usize, 2],
+            dtype: "mixed_v2".into(),
+            quantization: "mixed_v2".into(),
+            position_contract: "abs_rope_sw512".into(),
+            payload_reference: "p_arc".into(),
+            checksum,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryPageStore::open(dir.path()).unwrap();
+        store
+            .stage_and_publish(
+                &manifest,
+                &PagePayload {
+                    raw_bytes: raw,
+                    latent_blob: Some(wire.clone()),
+                },
+            )
+            .unwrap();
+        let mut session = MongrelKvPageSession::new(
+            WorkingSetBudget {
+                max_bytes: 4 * 1024 * 1024,
+                max_entries: 8,
+            },
+            128,
+            1_000_000.0,
+        );
+        let cold = session
+            .prepare_page(
+                &store,
+                "p_arc",
+                1,
+                1,
+                1,
+                2,
+                100,
+                "tok-a",
+                "bolt-a",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                32,
+            )
+            .unwrap();
+        let warm = session
+            .prepare_page(
+                &store,
+                "p_arc",
+                1,
+                1,
+                1,
+                2,
+                100,
+                "tok-a",
+                "bolt-a",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                32,
+            )
+            .unwrap();
+        assert!(warm.cache_hit);
+        assert!(Arc::ptr_eq(&cold.layers_k_f32, &warm.layers_k_f32));
+        assert!(Arc::ptr_eq(&cold.layers_v_f32, &warm.layers_v_f32));
+
+        // Tampering with `.lat` bytes on disk must fail closed even after a warm hit.
+        let mut tampered = wire.clone();
+        tampered[MKKV_HEADER_BYTES + 24] ^= 0xFF;
+        std::fs::write(dir.path().join("p_arc.lat"), tampered).unwrap();
+        assert!(session
+            .prepare_page(
+                &store,
+                "p_arc",
+                1,
+                1,
+                1,
+                2,
+                100,
+                "tok-a",
+                "bolt-a",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                32,
+            )
+            .is_err());
+
+        // Restore valid `.lat`, then tamper with `.raw` bytes -> must fail closed.
+        std::fs::write(dir.path().join("p_arc.lat"), &wire).unwrap();
+        std::fs::write(dir.path().join("p_arc.raw"), b"tampered body").unwrap();
+        assert!(session
+            .prepare_page(
+                &store,
+                "p_arc",
+                1,
+                1,
+                1,
+                2,
+                100,
+                "tok-a",
+                "bolt-a",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                32,
+            )
+            .is_err());
+
+        // Restore valid `.raw`, then tamper with `.manifest.json` checksum -> must fail closed.
+        std::fs::write(dir.path().join("p_arc.raw"), b"arc test body").unwrap();
+        let mut bad_man = manifest.clone();
+        bad_man.checksum = "0".repeat(64);
+        std::fs::write(
+            dir.path().join("p_arc.manifest.json"),
+            serde_json::to_vec(&bad_man).unwrap(),
+        )
+        .unwrap();
+        assert!(session
+            .prepare_page(
+                &store,
+                "p_arc",
+                1,
+                1,
+                1,
+                2,
+                100,
+                "tok-a",
+                "bolt-a",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                32,
+            )
+            .is_err());
+
+        // Empty position_contract with VALID `.raw`/`.lat` payloads must fail specifically on position_contract.
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = MemoryPageStore::open(dir2.path()).unwrap();
+        let mut empty_pc = manifest;
+        empty_pc.payload_reference = "p_empty_pc".into();
+        empty_pc.position_contract.clear();
+        store2
+            .stage_and_publish(
+                &empty_pc,
+                &PagePayload {
+                    raw_bytes: b"arc test body".to_vec(),
+                    latent_blob: Some(wire),
+                },
+            )
+            .unwrap();
+        let empty_err = session
+            .prepare_page(
+                &store2,
+                "p_empty_pc",
+                1,
+                1,
+                1,
+                2,
+                100,
+                "tok-a",
+                "bolt-a",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                32,
+            )
+            .unwrap_err();
+        assert!(
+            empty_err.to_string().contains("position_contract"),
+            "expected position_contract error, got {empty_err}"
+        );
     }
 }

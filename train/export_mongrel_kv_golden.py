@@ -728,6 +728,63 @@ def run_synthetic_self_test(out_dir: Path) -> Dict[str, Any]:
         "layers": v2_layer_checks,
     })
 
+    # 8th synthetic golden page: MKKV v2 l23bf16 (L23=bf16, L5/11/17=int8_g32).
+    v2b_scope = "fa_5_11_17_23"
+    v2b_page_ref = "golden_synth_fa_5_11_17_23_l23bf16"
+    v2b_layer_quants = {5: "int8_g32", 11: "int8_g32", 17: "int8_g32", 23: "bf16"}
+    v2b_raw = b"synthetic mongrelkv fa_5_11_17_23 l23bf16 mixed_v2 page\n"
+    v2b_blob = encode_mkkv_v2(
+        scope=v2b_scope,
+        n_tokens=n_tok,
+        layers_kv=fa4_layers_kv,
+        layer_quants=v2b_layer_quants,
+    )
+    v2b_decoded = decode_mkkv(v2b_blob)
+    assert (
+        v2b_decoded["version"] == MKKV_VERSION_V2
+        and v2b_decoded["scope"] == v2b_scope
+        and v2b_decoded["quant"] == "mixed_v2"
+        and v2b_decoded["n_tokens"] == n_tok
+        and v2b_decoded["layer_quants"] == v2b_layer_quants
+    )
+    write_memory_page(
+        out_dir,
+        page_ref=v2b_page_ref,
+        raw_bytes=v2b_raw,
+        latent_blob=v2b_blob,
+        scope=v2b_scope,
+        quant="mixed_v2",
+        n_tokens=n_tok,
+        token_ids=[1, 2, 3, 4],
+        model_fp="synthetic-bolt-e4b",
+        tokenizer_fp="synthetic-tok-v1",
+        memory_id=1 + len(expected_pages),
+    )
+    v2b_layer_checks = []
+    for lid in SCOPE_LAYERS_MAP[v2b_scope]:
+        kd, vd = v2b_decoded["layers"][lid]
+        k_f32 = np.ascontiguousarray(kd, dtype="<f4")
+        v_f32 = np.ascontiguousarray(vd, dtype="<f4")
+        v2b_layer_checks.append({
+            "layer_id": int(lid),
+            "layer_quant": v2b_layer_quants[lid],
+            "n_elements": int(k_f32.size),
+            "k_f32_sha256": sha256_hex(k_f32.tobytes()),
+            "v_f32_sha256": sha256_hex(v_f32.tobytes()),
+            "k_head_bits": [int(x) for x in k_f32.reshape(-1).view("<u4")[:16].tolist()],
+            "v_head_bits": [int(x) for x in v_f32.reshape(-1).view("<u4")[:16].tolist()],
+        })
+    expected_pages.append({
+        "page_ref": v2b_page_ref,
+        "scope": v2b_scope,
+        "quant": "mixed_v2",
+        "mkkv_version": MKKV_VERSION_V2,
+        "layer_quants": {str(k): v for k, v in sorted(v2b_layer_quants.items())},
+        "n_tokens": n_tok,
+        "blob_bytes": len(v2b_blob),
+        "layers": v2b_layer_checks,
+    })
+
     parity_path = out_dir / "golden_synth_expected_f32.json"
     parity_path.write_text(json.dumps({"version": 1, "pages": expected_pages}, indent=2) + "\n", encoding="utf-8")
     return {
@@ -750,6 +807,8 @@ def _normalize_quant_name(q: str) -> str:
         return "int4_g32"
     if s in ("l23q8_restq4", "mixed_l23q8_restq4"):
         return "l23q8_restq4"
+    if s in ("l23bf16", "mixed_l23bf16"):
+        return "l23bf16"
     raise ValueError(f"Unsupported quant '{q}'")
 
 
@@ -762,6 +821,10 @@ def resolve_layer_quants_for_named_spec(scope: str, qname: str) -> Dict[int, str
         if 23 not in layers:
             raise ValueError(f"Mixed quant preset '{qname}' requires layer 23 in scope '{scope}' ({layers})")
         return {lid: ("int8_g32" if lid == 23 else "int4_g32") for lid in layers}
+    if qname == "l23bf16":
+        if 23 not in layers:
+            raise ValueError(f"Mixed quant preset '{qname}' requires layer 23 in scope '{scope}' ({layers})")
+        return {lid: ("bf16" if lid == 23 else "int8_g32") for lid in layers}
     raise ValueError(f"Unknown mixed quant preset '{qname}'")
 
 
@@ -773,7 +836,7 @@ def _encode_and_decode_golden_blob(
     layers_np: Dict[int, Tuple[np.ndarray, np.ndarray]],
 ) -> Tuple[bytes, Dict[str, Any], str, Optional[Dict[int, str]]]:
     """Encode a golden page (MKKV v1 uniform or v2 mixed) and decode the serialized bytes."""
-    if qname == "l23q8_restq4":
+    if qname in ("l23q8_restq4", "l23bf16"):
         lq_map = resolve_layer_quants_for_named_spec(scope, qname)
         blob = encode_mkkv_v2(
             scope=scope,
@@ -819,7 +882,7 @@ def export_model_golden(args: argparse.Namespace) -> Dict[str, Any]:
         raise ValueError("--quant must specify at least one quantization mode")
     # Fail closed on incompatible mixed presets before loading an 8B model.
     for qname in quants:
-        if qname == "l23q8_restq4":
+        if qname in ("l23q8_restq4", "l23bf16"):
             resolve_layer_quants_for_named_spec(scope, qname)
 
     tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=True)
@@ -1007,7 +1070,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--model", default="")
     p.add_argument("--adapter-path", default="")
     p.add_argument("--scope", default="fa_plus_22", choices=sorted(SCOPE_LAYERS_MAP))
-    p.add_argument("--quant", default="bf16,int8,int4", help="Comma-separated quants from bf16,int8,int4,l23q8_restq4")
+    p.add_argument("--quant", default="bf16,int8,int4", help="Comma-separated quants from bf16,int8,int4,l23bf16,l23q8_restq4")
     p.add_argument("--bf16", action="store_true")
     p.add_argument("--output-dir", default="")
     return p

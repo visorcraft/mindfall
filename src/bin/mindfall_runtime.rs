@@ -27,10 +27,10 @@ use mindfall::memory_os::{
     plan_sleep_maintenance, ArtifactTier, ResidencyEntry, ResidencyWeights, SleepBudget,
 };
 use mindfall::memory_page::{
-    decode_mongrel_kv_blob, dequantize_mkkv_layer_to_f32, encode_mongrel_kv_blob,
-    encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv, sha256_bytes_hex, ExpectedPageQuant,
-    KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob, MongrelKvPageBlob,
-    MongrelKvPageSession, PagePayload, PrefixKvCacheIndex,
+    decode_mongrel_kv_blob, dequantize_mkkv_layer_to_f32, dequantize_mkkv_page_to_f32,
+    encode_mongrel_kv_blob, encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv, sha256_bytes_hex,
+    ExpectedPageQuant, KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob,
+    MongrelKvPageBlob, MongrelKvPageSession, PagePayload, PrefixKvCacheIndex,
 };
 use mindfall::multimodal_evidence::{
     archive_multimodal_evidence, query_multimodal_evidence_filtered, MediaModality,
@@ -1106,81 +1106,16 @@ fn run_bench_mkkv_arm(
     n_tokens: u32,
 ) -> mindfall::Result<serde_json::Value> {
     let scope = parse_mkkv_scope_arg(scope_s)?;
-    let is_l23q8_restq4 = quant_s.trim() == "l23q8_restq4";
-    let uniform_quant = if is_l23q8_restq4 {
-        KvQuantKind::Int4Group32
-    } else {
-        parse_mkkv_quant_arg(quant_s)?
-    };
-    let geom = BoltKvGeometry::nemotron_bolt_e4b();
-    let n_kv_heads = geom.global_nkv as u16;
-    let mut layers = Vec::with_capacity(scope.layer_ids().len());
-    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut next_f32 = || -> f32 {
-        seed = seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let u = ((seed >> 40) as f32) / (1u32 << 24) as f32;
-        (u - 0.5) * 1.4
-    };
-    let mut total_elements: usize = 0;
-    for &lid in scope.layer_ids() {
-        let is_global = MongrelKvScope::is_global_layer(lid);
-        let hd = if is_global {
-            geom.global_head_dim
-        } else {
-            geom.local_head_dim
-        } as u16;
-        let lq = if is_l23q8_restq4 {
-            if lid == 23 {
-                KvQuantKind::Int8Group32
-            } else {
-                KvQuantKind::Int4Group32
-            }
-        } else {
-            uniform_quant
-        };
-        let n_el = (n_tokens as usize) * (n_kv_heads as usize) * (hd as usize);
-        let k_src: Vec<f32> = (0..n_el).map(|_| next_f32()).collect();
-        let v_src: Vec<f32> = (0..n_el).map(|_| next_f32()).collect();
-        let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&k_src, lq)?;
-        let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&v_src, lq)?;
-        layers.push(MongrelKvLayerBlob {
-            layer_id: lid,
-            head_dim: hd,
-            is_global,
-            quant: if is_l23q8_restq4 { Some(lq) } else { None },
-            k_data,
-            v_data,
-            k_scales_f16,
-            v_scales_f16,
-        });
-        total_elements += n_el * 2;
-    }
-    let page = if is_l23q8_restq4 {
-        MongrelKvPageBlob {
-            scope,
-            quant: KvQuantKind::Bf16,
-            group_size: 0,
-            n_tokens,
-            n_kv_heads,
-            is_mixed_v2: true,
-            layers,
-        }
-    } else {
-        MongrelKvPageBlob {
-            scope,
-            quant: uniform_quant,
-            group_size: uniform_quant.group_size(),
-            n_tokens,
-            n_kv_heads,
-            is_mixed_v2: false,
-            layers,
-        }
-    };
+    let (page, wire, _exp_quant, quant_label) =
+        build_synthetic_mkkv_blob(scope, quant_s, n_tokens)?;
+    let total_elements: usize = page
+        .layers
+        .iter()
+        .map(|l| (n_tokens as usize) * (page.n_kv_heads as usize) * (l.head_dim as usize) * 2)
+        .sum();
 
     let t_enc0 = std::time::Instant::now();
-    let wire = if page.is_mixed_v2 {
+    let _wire_reenc = if page.is_mixed_v2 {
         encode_mongrel_kv_blob_v2(&page)?
     } else {
         encode_mongrel_kv_blob(&page)?
@@ -1189,22 +1124,22 @@ fn run_bench_mkkv_arm(
 
     let t_dec0 = std::time::Instant::now();
     let decoded = decode_mongrel_kv_blob(&wire)?;
-    let mut global_keys_f32: Vec<(usize, Vec<f32>)> = Vec::new();
-    for l in &decoded.layers {
-        let (k_f32, _v_f32) =
-            dequantize_mkkv_layer_to_f32(l, decoded.quant, decoded.n_tokens, decoded.n_kv_heads)?;
-        if l.is_global {
-            global_keys_f32.push((l.head_dim as usize, k_f32));
-        }
-    }
+    let (mut layers_k_f32, _layers_v_f32) = dequantize_mkkv_page_to_f32(&decoded)?;
     let decode_dequant_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
 
+    let global_specs: Vec<(usize, usize)> = decoded
+        .layers
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.is_global)
+        .map(|(idx, l)| (idx, l.head_dim as usize))
+        .collect();
     let t_rb0 = std::time::Instant::now();
     let rope_table = PartialRopeDeltaTable::new(64, 128, 1_000_000.0)?;
+    rope_table.apply_layers_in_place(&mut layers_k_f32, &global_specs)?;
     let mut rope_checksum = 0.0f64;
-    for (hd, k_vec) in &mut global_keys_f32 {
-        rope_table.apply_batch_in_place(k_vec, *hd)?;
-        if let Some(&v0) = k_vec.first() {
+    for &(idx, _hd) in &global_specs {
+        if let Some(&v0) = layers_k_f32[idx].first() {
             rope_checksum += v0 as f64;
         }
     }
@@ -1219,7 +1154,7 @@ fn run_bench_mkkv_arm(
     Ok(serde_json::json!({
         "mkkv_version": if decoded.is_mixed_v2 { 2 } else { 1 },
         "scope": scope.as_str(),
-        "quant": if is_l23q8_restq4 { "l23q8_restq4" } else { decoded.effective_quant_str() },
+        "quant": quant_label,
         "n_tokens": n_tokens,
         "blob_bytes": wire.len(),
         "bytes_per_token": ((wire.len() as f64) / (n_tokens as f64) * 100.0).round() / 100.0,
@@ -1244,8 +1179,19 @@ fn build_synthetic_mkkv_blob(
     quant_s: &str,
     n_tokens: u32,
 ) -> mindfall::Result<(MongrelKvPageBlob, Vec<u8>, ExpectedPageQuant, &'static str)> {
-    let is_l23q8_restq4 = quant_s.trim() == "l23q8_restq4";
-    let uniform_quant = if is_l23q8_restq4 {
+    let qtrim = quant_s.trim();
+    let mixed_preset: Option<&'static str> = match qtrim {
+        "l23q8_restq4" => Some("l23q8_restq4"),
+        "l23bf16" => Some("l23bf16"),
+        _ => None,
+    };
+    if mixed_preset.is_some() && !scope.layer_ids().contains(&23) {
+        return Err(mindfall::MindfallError::Validation(format!(
+            "mixed preset '{qtrim}' requires layer 23 in scope '{}'",
+            scope.as_str()
+        )));
+    }
+    let uniform_quant = if mixed_preset.is_some() {
         KvQuantKind::Int4Group32
     } else {
         parse_mkkv_quant_arg(quant_s)?
@@ -1268,14 +1214,22 @@ fn build_synthetic_mkkv_blob(
         } else {
             geom.local_head_dim
         } as u16;
-        let lq = if is_l23q8_restq4 {
-            if lid == 23 {
-                KvQuantKind::Int8Group32
-            } else {
-                KvQuantKind::Int4Group32
+        let lq = match mixed_preset {
+            Some("l23q8_restq4") => {
+                if lid == 23 {
+                    KvQuantKind::Int8Group32
+                } else {
+                    KvQuantKind::Int4Group32
+                }
             }
-        } else {
-            uniform_quant
+            Some("l23bf16") => {
+                if lid == 23 {
+                    KvQuantKind::Bf16
+                } else {
+                    KvQuantKind::Int8Group32
+                }
+            }
+            _ => uniform_quant,
         };
         let n_el = (n_tokens as usize) * (n_kv_heads as usize) * (hd as usize);
         let k_src: Vec<f32> = (0..n_el).map(|_| next_f32()).collect();
@@ -1286,14 +1240,18 @@ fn build_synthetic_mkkv_blob(
             layer_id: lid,
             head_dim: hd,
             is_global,
-            quant: if is_l23q8_restq4 { Some(lq) } else { None },
+            quant: if mixed_preset.is_some() {
+                Some(lq)
+            } else {
+                None
+            },
             k_data,
             v_data,
             k_scales_f16,
             v_scales_f16,
         });
     }
-    if is_l23q8_restq4 {
+    if let Some(preset_label) = mixed_preset {
         let page = MongrelKvPageBlob {
             scope,
             quant: KvQuantKind::Bf16,
@@ -1304,7 +1262,7 @@ fn build_synthetic_mkkv_blob(
             layers,
         };
         let wire = encode_mongrel_kv_blob_v2(&page)?;
-        Ok((page, wire, ExpectedPageQuant::MixedV2, "l23q8_restq4"))
+        Ok((page, wire, ExpectedPageQuant::MixedV2, preset_label))
     } else {
         let page = MongrelKvPageBlob {
             scope,

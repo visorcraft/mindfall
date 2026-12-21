@@ -345,23 +345,185 @@ def build_mongrel_kv_sft_examples(
 
 _MEM_CITE_ID_RE = re.compile(r"\[mem:(\d+)\]")
 _MEM_TAG_RE = re.compile(r"\[(/?)mem:(\d+)(?:\b[^\]]*)?\]")
+_MEM_LINE_ATTR_OPEN_RE = re.compile(r"^[ \t]*\[mem:(\d+)\s+[^\]]+\][ \t]*$")
+_MEM_LINE_CLOSE_RE = re.compile(r"^[ \t]*\[/mem:(\d+)\][ \t]*$")
+_MEM_FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+
+
+def _split_mem_result_blocks(doc_txt: str) -> List[Tuple[str, str]]:
+    """Extract normalized `(mem_id, '[mem:ID ...]...[/mem:ID]')` blocks from `doc_txt`.
+
+    Handles:
+    - Complete paired `[mem:ID...]...[/mem:ID]` blocks (bare OR with attributes, indented,
+      or with same-line `[/mem:ID]`), standalone or inside closed `<mem_result>...</mem_result>`.
+    - Unclosed SFT line-start attribute-header blocks (`[mem:ID repo="..." ...]`) strictly
+      when enclosed inside a **closed** `<mem_result ...>...</mem_result>` envelope and outside
+      fenced code blocks (```` ``` ```` / `~~~`).
+    Fails closed (returns `[]`) on:
+    - Any unclosed/truncated `<mem_result` envelope.
+    - Contradictory closing tags (`[/mem:7]` while `cur_id == "9"`).
+    - Bare unclosed `[mem:9] unclosed` outside a closed envelope.
+    - Nested `[mem:42 ...]` appearing inside fenced code blocks or inline inside a block body.
+    """
+    text = doc_txt or ""
+    if not text:
+        return []
+
+    def _parse_inner(inner: str, allow_line_headers: bool) -> Optional[List[Tuple[str, str]]]:
+        blocks: List[Tuple[str, str]] = []
+        if not allow_line_headers:
+            open_id: Optional[str] = None
+            open_start = 0
+            for m in _MEM_TAG_RE.finditer(inner):
+                is_close = m.group(1) == "/"
+                mid = m.group(2)
+                if not is_close:
+                    if open_id is None:
+                        open_id = mid
+                        open_start = m.start()
+                else:
+                    if open_id is not None and mid == open_id:
+                        blocks.append((open_id, inner[open_start : m.end()].strip()))
+                        open_id = None
+                    elif open_id is not None and mid != open_id:
+                        return None
+            return blocks
+
+        # Inside a closed `<mem_result>...</mem_result>`: track fenced code blocks and
+        # recognize BOTH complete paired blocks (incl. bare/indented/same-line close) AND
+        # legitimate unclosed SFT attribute-header blocks (only at top level outside fences).
+        lines = inner.splitlines()
+        cur_id: Optional[str] = None
+        cur_is_attr_header = False
+        cur_lines: List[str] = []
+        fence_char: Optional[str] = None
+        fence_len = 0
+
+        def _flush(closed: bool) -> bool:
+            nonlocal cur_id, cur_is_attr_header, cur_lines
+            if cur_id is None:
+                return True
+            if not closed and not cur_is_attr_header:
+                return False
+            body = "\n".join(cur_lines).rstrip()
+            if not closed:
+                body = f"{body}\n[/mem:{cur_id}]"
+            blocks.append((cur_id, body))
+            cur_id = None
+            cur_is_attr_header = False
+            cur_lines = []
+            return True
+
+        for ln in lines:
+            # Update markdown fence state before inspecting tags on body lines.
+            fm = _MEM_FENCE_RE.match(ln)
+            if fm:
+                fstr = fm.group(1)
+                if fence_char is None:
+                    fence_char = fstr[0]
+                    fence_len = len(fstr)
+                elif fstr[0] == fence_char and len(fstr) >= fence_len:
+                    fence_char = None
+                    fence_len = 0
+                if cur_id is not None:
+                    cur_lines.append(ln)
+                continue
+
+            if fence_char is not None:
+                if cur_id is not None:
+                    cur_lines.append(ln)
+                continue
+
+            # Outside code fences: check explicit closing line first.
+            cm = _MEM_LINE_CLOSE_RE.match(ln)
+            if cm:
+                if cur_id is None or cm.group(1) != cur_id:
+                    return None
+                cur_lines.append(ln)
+                if not _flush(closed=True):
+                    return None
+                continue
+
+            # Same-line closing tag (`value[/mem:ID]`) closes an open block cleanly;
+            # reject mismatched closing IDs outright rather than fabricating a close.
+            if cur_id is not None:
+                same_close = re.search(rf"\[/mem:(\d+)\][ \t]*$", ln)
+                if same_close:
+                    if same_close.group(1) != cur_id:
+                        return None
+                    cur_lines.append(ln)
+                    if not _flush(closed=True):
+                        return None
+                    continue
+
+            # Single-line complete paired block (bare or attributed, indented OK),
+            # e.g. `[mem:9] sym_alpha=42 [/mem:9]`.
+            if cur_id is None:
+                pair_m = re.match(
+                    r"^[ \t]*(\[mem:(\d+)(?:\b[^\]]*)?\].*?\[/mem:\2\])[ \t]*$",
+                    ln,
+                )
+                if pair_m:
+                    blocks.append((pair_m.group(2), pair_m.group(1).strip()))
+                    continue
+
+            # Line-start attribute header (`[mem:ID repo="..." ...]`).
+            om = _MEM_LINE_ATTR_OPEN_RE.match(ln)
+            if om:
+                if cur_id is not None:
+                    if not _flush(closed=False):
+                        return None
+                cur_id = om.group(1)
+                cur_is_attr_header = True
+                cur_lines = [ln.strip()]
+                continue
+
+            # Line-start bare header (`[mem:ID]`) — only valid when explicitly paired later.
+            if cur_id is None:
+                bare_om = re.match(r"^[ \t]*\[mem:(\d+)\][ \t]*$", ln)
+                if bare_om:
+                    cur_id = bare_om.group(1)
+                    cur_is_attr_header = False
+                    cur_lines = [ln.strip()]
+                    continue
+
+            if cur_id is not None:
+                cur_lines.append(ln)
+
+        if cur_id is not None:
+            if not _flush(closed=False):
+                return None
+        return blocks
+
+    if "<mem_result" in text.lower():
+        spans = find_mem_result_char_spans(text)
+        if not spans:
+            return []
+        out: List[Tuple[str, str]] = []
+        for s_start, s_end in spans:
+            env = text[s_start:s_end]
+            env_stripped = env.rstrip()
+            if env_stripped.endswith("/>"):
+                continue
+            if not env_stripped.lower().endswith("</mem_result>"):
+                return []
+            gt = env_stripped.find(">")
+            close_pos = env_stripped.lower().rfind("</mem_result>")
+            if gt < 0 or close_pos <= gt:
+                return []
+            inner = env_stripped[gt + 1 : close_pos]
+            parsed = _parse_inner(inner, allow_line_headers=True)
+            if parsed is None:
+                return []
+            out.extend(parsed)
+        return out
+    parsed_plain = _parse_inner(text, allow_line_headers=False)
+    return parsed_plain if parsed_plain is not None else []
 
 
 def _extract_complete_mem_block_ids(doc_txt: str) -> set[str]:
-    """Extract IDs strictly from complete top-level `[mem:ID...]...[/mem:ID]` blocks (Codex R10B P1-06)."""
-    retained: set[str] = set()
-    open_id: Optional[str] = None
-    for m in _MEM_TAG_RE.finditer(doc_txt or ""):
-        is_close = m.group(1) == "/"
-        mid = m.group(2)
-        if not is_close:
-            if open_id is None:
-                open_id = mid
-        else:
-            if open_id is not None and mid == open_id:
-                retained.add(open_id)
-                open_id = None
-    return retained
+    """Extract IDs strictly from valid top-level blocks (Codex R10B P1-06 + SFT header format)."""
+    return {mid for mid, _ in _split_mem_result_blocks(doc_txt)}
 
 
 def _all_cited_ids_retained(safe_doc: str, answer: str) -> bool:
@@ -373,32 +535,68 @@ def _all_cited_ids_retained(safe_doc: str, answer: str) -> bool:
     return cited.issubset(retained)
 
 
-def _pack_doc_txt_safely(tokenizer: Any, doc_txt: str, max_doc_tokens: int) -> Optional[str]:
-    """Keep whole `[mem:ID]...[/mem:ID]` blocks inside `<mem_result>...</mem_result>` (P2-09).
+def _pack_doc_txt_safely(
+    tokenizer: Any,
+    doc_txt: str,
+    max_doc_tokens: int,
+    answer: str = "",
+) -> Optional[str]:
+    """Normalize and pack `[mem:ID]...[/mem:ID]` blocks inside `<mem_result>...</mem_result>`.
 
-    Returns `None` if no valid block fits within `max_doc_tokens`.
+    Uses cited-block-first packing when over `max_doc_tokens`, keeping gold-cited blocks first,
+    filling remaining budget with distractors, and sorting retained blocks back into original
+    relative order to avoid positional shortcuts. Returns `None` if malformed or nothing fits.
     """
     if not doc_txt:
         return ""
-    if max_doc_tokens <= 0:
-        return doc_txt
-    tok_len = len(tokenizer(doc_txt, add_special_tokens=False).input_ids)
-    if tok_len <= max_doc_tokens:
-        return doc_txt
-
-    blocks = MEM_HIT_BLOCK_RE.findall(doc_txt)
+    blocks = _split_mem_result_blocks(doc_txt)
     if not blocks:
-        return None
-    kept: List[str] = []
-    for blk in blocks:
-        cand = f'<mem_result op="query" mode="hybrid" count="{len(kept) + 1}">\n' + "\n".join(kept + [blk]) + "\n</mem_result>"
+        # Distinguish legitimate empty `<mem_result ...></mem_result>` from malformed garbage.
+        if "<mem_result" in doc_txt.lower():
+            spans = find_mem_result_char_spans(doc_txt)
+            if not spans:
+                return None
+            for s_start, s_end in spans:
+                env = doc_txt[s_start:s_end].rstrip()
+                if env.endswith("/>"):
+                    continue
+                if not env.lower().endswith("</mem_result>"):
+                    return None
+                gt = env.find(">")
+                close_pos = env.lower().rfind("</mem_result>")
+                if gt < 0 or close_pos <= gt or env[gt + 1 : close_pos].strip():
+                    return None
+            return '<mem_result op="query" mode="hybrid" count="0"></mem_result>'
+        if max_doc_tokens <= 0:
+            return doc_txt
+        tok_len = len(tokenizer(doc_txt, add_special_tokens=False).input_ids)
+        return doc_txt if tok_len <= max_doc_tokens else None
+
+    def _wrap(items: Sequence[Tuple[int, str]]) -> str:
+        body = "\n".join(blk for _, blk in items)
+        return f'<mem_result op="query" mode="hybrid" count="{len(items)}">\n{body}\n</mem_result>'
+
+    indexed = list(enumerate(blocks))
+    full_norm = _wrap([(i, blk) for i, (_, blk) in indexed])
+    if max_doc_tokens <= 0:
+        return full_norm
+    if len(tokenizer(full_norm, add_special_tokens=False).input_ids) <= max_doc_tokens:
+        return full_norm
+
+    cited_ids = set(_MEM_CITE_ID_RE.findall(answer or ""))
+    cited_first = [(i, mid, blk) for i, (mid, blk) in indexed if mid in cited_ids]
+    distractors = [(i, mid, blk) for i, (mid, blk) in indexed if mid not in cited_ids]
+
+    kept: List[Tuple[int, str]] = []
+    for i, _mid, blk in cited_first + distractors:
+        cand_items = sorted(kept + [(i, blk)], key=lambda x: x[0])
+        cand = _wrap(cand_items)
         if len(tokenizer(cand, add_special_tokens=False).input_ids) <= max_doc_tokens:
-            kept.append(blk)
-        else:
-            break
+            kept.append((i, blk))
     if not kept:
         return None
-    return f'<mem_result op="query" mode="hybrid" count="{len(kept)}">\n' + "\n".join(kept) + "\n</mem_result>"
+    kept.sort(key=lambda x: x[0])
+    return _wrap(kept)
 
 
 _NUMERIC_LITERAL_RE = re.compile(r"\b\d{2,}\b")
@@ -416,7 +614,7 @@ def _extract_copied_symbols(doc_txt: str, answer: str) -> List[str]:
     if not ans_syms:
         return []
     doc_syms = set(extract_expected_symbols(evidence_body)) | set(_NUMERIC_LITERAL_RE.findall(evidence_body))
-    return [s for s in sorted(ans_syms) if (s in doc_syms or s in evidence_body)]
+    return [s for s in sorted(ans_syms) if s in doc_syms]
 
 
 def _compute_weighted_ce_loss_with_offsets(
@@ -896,6 +1094,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     step_losses: List[float] = []
     step_kl_losses: List[float] = []
     skip_reasons: Counter[str] = Counter()
+    kept_by_source: Counter[str] = Counter()
+    kept_abstain = 0
     quantize_kv_bit_counts: Counter[str] = Counter()
     consecutive_empty_windows = 0
     consecutive_nonfinite_grad_windows = 0
@@ -922,7 +1122,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             ex_idx += 1
 
             try:
-                safe_doc = _pack_doc_txt_safely(tokenizer, ex["doc_txt"], args.max_doc_tokens)
+                safe_doc = _pack_doc_txt_safely(
+                    tokenizer, ex["doc_txt"], args.max_doc_tokens, answer=ex["answer"]
+                )
                 if safe_doc is None:
                     skip_reasons["doc_unfit"] += 1
                     continue
@@ -1042,6 +1244,15 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     accum_kl_count += 1
                 loss.backward()
                 valid_count += 1
+                kept_by_source[ex["source"]] += 1
+                ans_low = ex["answer"].lower()
+                if (
+                    ex["answer"].strip() == ABSTAIN_ANSWER
+                    or "not found" in ans_low
+                    or "insufficient evidence" in ans_low
+                    or "cannot determine" in ans_low
+                ):
+                    kept_abstain += 1
             finally:
                 controller.set_off()
                 del out, loss, teacher_logits
@@ -1145,6 +1356,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         **init_adapter_meta,
         **teacher_adapter_meta,
         "examples_loaded": len(examples),
+        "kept_by_source": dict(kept_by_source),
+        "kept_abstain": kept_abstain,
         "skip_reasons": dict(skip_reasons),
         "mem_off_max_abs_diff": mem_off_diff,
         "long_context_equiv_d_len": eq_d_len,
