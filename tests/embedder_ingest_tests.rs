@@ -102,3 +102,161 @@ fn candle_bert_embedder_loads_p2c_768d_weights_when_present() {
         "expected relevant similarity ({sim_rel}) >> irrelevant ({sim_irrel})"
     );
 }
+
+struct FailAfterCallsEmbedder {
+    inner: HashEmbeddingProvider,
+    fail_after_texts: Option<usize>,
+    embedded_count: std::sync::atomic::AtomicUsize,
+}
+
+impl EmbeddingProvider for FailAfterCallsEmbedder {
+    fn provider_id(&self) -> &str {
+        self.inner.provider_id()
+    }
+    fn model_id(&self) -> &str {
+        self.inner.model_id()
+    }
+    fn model_version(&self) -> &str {
+        self.inner.model_version()
+    }
+    fn dimension(&self) -> u32 {
+        self.inner.dimension()
+    }
+    fn normalization(&self) -> mongreldb_core::EmbeddingNormalization {
+        self.inner.normalization()
+    }
+    fn preprocessing_version(&self) -> &str {
+        self.inner.preprocessing_version()
+    }
+    fn embed(
+        &self,
+        request: mongreldb_core::EmbeddingRequest<'_>,
+    ) -> std::result::Result<mongreldb_core::EmbeddingResponse, mongreldb_core::EmbeddingError>
+    {
+        let prev = self
+            .embedded_count
+            .fetch_add(request.texts.len(), std::sync::atomic::Ordering::AcqRel);
+        if let Some(limit) = self.fail_after_texts {
+            if prev >= limit {
+                return Err(mongreldb_core::EmbeddingError::ProviderFailed {
+                    provider: "failing-test-embedder".into(),
+                    message: "injected mid-ingest failure".into(),
+                });
+            }
+        }
+        self.inner.embed(request)
+    }
+}
+
+#[test]
+fn streaming_sync_repo_commits_batches_incrementally_and_resumes() {
+    use mindfall::ingest::{sync_repo_with_progress, IngestProgress, COMMIT_BATCH_SIZE};
+    use std::sync::atomic::Ordering;
+
+    let db_dir = TempDir::new().unwrap();
+    let repo_dir = TempDir::new().unwrap();
+    let total_files = COMMIT_BATCH_SIZE + 10;
+    for i in 0..total_files {
+        fs::write(
+            repo_dir.path().join(format!("mod_{i:03}.rs")),
+            format!("pub fn func_{i}() -> usize {{ {i} }}\n"),
+        )
+        .unwrap();
+    }
+
+    let store = MindfallStore::create(db_dir.path(), 64).unwrap();
+    let failing = FailAfterCallsEmbedder {
+        inner: HashEmbeddingProvider::new(64),
+        fail_after_texts: Some(COMMIT_BATCH_SIZE),
+        embedded_count: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let mut progress_1: Vec<IngestProgress> = Vec::new();
+    let res = sync_repo_with_progress(&store, &failing, repo_dir.path(), 1, 9, 1_000, |p| {
+        progress_1.push(p)
+    });
+    assert!(res.is_err(), "expected injected error on second batch");
+    assert_eq!(progress_1.len(), 1);
+    assert_eq!(progress_1[0].phase, "insert");
+    assert_eq!(progress_1[0].completed, COMMIT_BATCH_SIZE);
+    assert_eq!(progress_1[0].total, total_files);
+
+    // Retry with a healthy embedder: must skip the committed batch and embed ONLY the remaining 10 chunks.
+    let healthy = FailAfterCallsEmbedder {
+        inner: HashEmbeddingProvider::new(64),
+        fail_after_texts: None,
+        embedded_count: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let mut progress_2: Vec<IngestProgress> = Vec::new();
+    let rep = sync_repo_with_progress(&store, &healthy, repo_dir.path(), 1, 9, 2_000, |p| {
+        progress_2.push(p)
+    })
+    .unwrap();
+    assert_eq!(rep.chunks_unchanged, COMMIT_BATCH_SIZE);
+    assert_eq!(rep.chunks_inserted, 10);
+    assert_eq!(rep.chunks_deleted, 0);
+    assert_eq!(healthy.embedded_count.load(Ordering::Acquire), 10);
+    assert_eq!(progress_2.len(), 1);
+    assert_eq!(progress_2[0].completed, 10);
+    assert_eq!(progress_2[0].total, 10);
+}
+
+#[test]
+fn streaming_sync_repo_interrupted_supersession_resumes_cleanly() {
+    use mindfall::ingest::{sync_repo_with_progress, IngestProgress, COMMIT_BATCH_SIZE};
+    use std::sync::atomic::Ordering;
+
+    let db_dir = TempDir::new().unwrap();
+    let repo_dir = TempDir::new().unwrap();
+    let total_files = COMMIT_BATCH_SIZE + 6;
+    for i in 0..total_files {
+        fs::write(
+            repo_dir.path().join(format!("sup_{i:03}.rs")),
+            format!("pub fn ver_{i}() -> usize {{ 1 }}\n"),
+        )
+        .unwrap();
+    }
+
+    let store = MindfallStore::create(db_dir.path(), 64).unwrap();
+    let init_emb = HashEmbeddingProvider::new(64);
+    let r0 =
+        sync_repo_with_progress(&store, &init_emb, repo_dir.path(), 1, 12, 1_000, |_| {}).unwrap();
+    assert_eq!(r0.chunks_inserted, total_files);
+
+    // Modify every file so all chunks must be superseded.
+    for i in 0..total_files {
+        fs::write(
+            repo_dir.path().join(format!("sup_{i:03}.rs")),
+            format!("pub fn ver_{i}() -> usize {{ 2 }}\n"),
+        )
+        .unwrap();
+    }
+
+    let failing = FailAfterCallsEmbedder {
+        inner: HashEmbeddingProvider::new(64),
+        fail_after_texts: Some(COMMIT_BATCH_SIZE),
+        embedded_count: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let mut p1: Vec<IngestProgress> = Vec::new();
+    let res = sync_repo_with_progress(&store, &failing, repo_dir.path(), 1, 12, 2_000, |p| {
+        p1.push(p)
+    });
+    assert!(
+        res.is_err(),
+        "expected injected failure on second supersede batch"
+    );
+    assert_eq!(p1.len(), 1);
+    assert_eq!(p1[0].phase, "supersede");
+    assert_eq!(p1[0].completed, COMMIT_BATCH_SIZE);
+
+    let healthy = FailAfterCallsEmbedder {
+        inner: HashEmbeddingProvider::new(64),
+        fail_after_texts: None,
+        embedded_count: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let rep =
+        sync_repo_with_progress(&store, &healthy, repo_dir.path(), 1, 12, 3_000, |_| {}).unwrap();
+    assert_eq!(rep.chunks_unchanged, COMMIT_BATCH_SIZE);
+    assert_eq!(rep.chunks_superseded, 6);
+    assert_eq!(rep.chunks_deleted, 0);
+    assert_eq!(healthy.embedded_count.load(Ordering::Acquire), 6);
+}

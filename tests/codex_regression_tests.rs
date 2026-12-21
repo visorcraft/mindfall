@@ -435,6 +435,7 @@ fn multibyte_utf8_round_trips_through_tripi_and_scripted_backends() {
         npu_cache_path: None,
         profile: None,
         max_tokens_per_step: 64,
+        repeat_penalty: None,
         extra_cli_args: Vec::new(),
     });
     let toks = tripi.tokenize(unicode_msg, true).unwrap();

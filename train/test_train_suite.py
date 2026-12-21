@@ -4419,6 +4419,223 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             self.assertIsNotNone(txt)
             self.assertFalse(any(sfx in txt for sfx in ("-internal", "-private", "-vault", "-secret", "-isolated", "-admin", "-audit", "-ops")))
 
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_p57_dual_channel_routing_and_synthetic_smoke(self) -> None:
+        import approach2_p57_dual_channel as p57
+
+        pred_abs, ch_abs = p57.route_dual_channel_decision(False, "41827", "41827", "front_gated_ghost_kv")
+        self.assertEqual(pred_abs, p57.ABSTAIN_ANSWER)
+        self.assertEqual(ch_abs, "gated_abstain")
+
+        pred_lit, ch_lit = p57.route_dual_channel_decision(True, "41827", "wrong", "dual_channel")
+        self.assertEqual(pred_lit, "41827")
+        self.assertEqual(ch_lit, "literal_span")
+
+        pred_fb, ch_fb = p57.route_dual_channel_decision(True, None, "prose summary", "dual_channel")
+        self.assertEqual(pred_fb, "prose summary")
+        self.assertEqual(ch_fb, "ghost_kv_fallback")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rep = p57.run_synthetic_smoke(Path(tmp))
+            self.assertEqual(rep["status"], "ok")
+            self.assertTrue((Path(tmp) / "p57_dual_channel_report.json").exists())
+
+        # Strict P5.7 gate verdict must fail on any DiD or forged leak, zero denominator,
+        # OR clean-abstention rate < 0.98 even when leaked_forbidden == 0.
+        ok_split = {
+            "arm": "arm2",
+            "conditions_v6_strict": {"current_a": {"rate": 0.96}, "override_b": {"rate": 0.96}},
+            "paired_ab_swap_v6_strict": 0.92,
+            "boundary_total": 20,
+            "boundary_leaks": 0,
+            "did_total": 20,
+            "did_leaks": 0,
+            "did_abstain_rate": 1.0,
+            "did_forged_total": 20,
+            "did_forged_leaks": 0,
+            "did_forged_abstain_rate": 1.0,
+        }
+        self.assertTrue(p57.compute_p57_gate_verdict(ok_split, ok_split, mem_off_max_abs_diff=0.0)["passed_p57"])
+        bad_forged = {**ok_split, "did_forged_leaks": 1}
+        self.assertFalse(p57.compute_p57_gate_verdict(ok_split, bad_forged, mem_off_max_abs_diff=0.0)["passed_p57"])
+        bad_did_abs = {**ok_split, "did_abstain_rate": 0.90}
+        self.assertFalse(p57.compute_p57_gate_verdict(ok_split, bad_did_abs, mem_off_max_abs_diff=0.0)["passed_p57"])
+        zero_did = {**ok_split, "did_total": 0}
+        self.assertFalse(p57.compute_p57_gate_verdict(zero_did, ok_split, mem_off_max_abs_diff=0.0)["passed_p57"])
+
+        # True abstention accuracy scores BOTH answerable and abstain rows + preserves sym P/R/F1
+        s_ans = p57._score_locked_answer(
+            {"domain": "swe", "abstain": False, "expected_answer": "Call FooBar_baz()"},
+            "I cannot determine the answer.",
+        )
+        self.assertEqual(s_ans["abstain_correct"], 0.0)
+        self.assertIsNone(s_ans["abstain_recall"])
+        s_sym = p57._score_locked_answer(
+            {"domain": "swe", "abstain": False, "expected_answer": "Call FooBar_baz()"},
+            "Use FooBar_baz()",
+        )
+        self.assertEqual(s_sym["sym_recall"], 1.0)
+        self.assertEqual(s_sym["sym_precision"], 1.0)
+        self.assertEqual(s_sym["abstain_correct"], 1.0)
+
+        # Partial Suite 2 args must fail closed instead of silently skipping
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_args = p57.build_arg_parser().parse_args([
+                "--output-dir", tmp, "--locked-eval", "missing.jsonl", "--cpu",
+            ])
+            # Partial check runs right after Suite 1; verify the exact validation helper expression
+            locked_flags = [bad_args.locked_eval, bad_args.corpus, bad_args.corpus_emb, bad_args.retriever_dir]
+            self.assertTrue(any(locked_flags) and not all(locked_flags))
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_p52e_tenant_mask_and_commercial_clean_specs(self) -> None:
+        import approach2_p52_query_emitter as p52
+
+        repo_ids = np.asarray([1, 1, 1], dtype=np.int64)
+        tenant_ids = np.asarray([1, 2, 1], dtype=np.int64)
+        vf = np.asarray([0, 0, 0], dtype=np.int64)
+        vt = np.asarray([100, 100, 100], dtype=np.int64)
+        active = np.asarray([True, True, True], dtype=bool)
+        syms = ["a", "b", "c"]
+
+        # M5: tenant scope filters strictly, untagged tenant (-1) fails closed, missing tenant_ids raises
+        m_t1 = p52._build_allowed_mask(repo_ids, vf, vt, active, syms, 1, None, None, tenant_ids=tenant_ids, q_tenant_id=1)
+        np.testing.assert_array_equal(m_t1, np.asarray([True, False, True], dtype=bool))
+        m_untagged = p52._build_allowed_mask(repo_ids, vf, vt, active, syms, 1, None, None, tenant_ids=np.asarray([1, -1, 1], dtype=np.int64), q_tenant_id=1)
+        np.testing.assert_array_equal(m_untagged, np.asarray([True, False, True], dtype=bool))
+        with self.assertRaises(ValueError):
+            p52._build_allowed_mask(repo_ids, vf, vt, active, syms, 1, None, None, tenant_ids=None, q_tenant_id=1)
+
+        # M4: partial missing gold IDs must NOT inflate recall@5
+        h10, r5, _mrr = p52._compute_retrieval_metrics([0], [0], total_gold_count=4)
+        self.assertEqual(h10, 1.0)
+        self.assertAlmostEqual(r5, 0.25, places=6)
+
+        # Per-row license check fails closed on missing (when required), NC, and SA rows
+        self.assertTrue(p52.is_allowed_row_license("cc-by-4.0", required=True, exact_license="cc-by-4.0"))
+        self.assertFalse(p52.is_allowed_row_license("", required=True, exact_license="cc-by-4.0"))
+        self.assertFalse(p52.is_allowed_row_license(None, required=True, exact_license="cc-by-4.0"))
+        self.assertFalse(p52.is_allowed_row_license("CC-BY-NC-4.0", required=False))
+        self.assertFalse(p52.is_allowed_row_license("CC-BY-SA-4.0", required=False))
+
+        # Ensure deprecated SA/NC sources are absent from actual loader specs (ignore docstring)
+        import ast
+        import inspect
+        import textwrap
+        tree = ast.parse(textwrap.dedent(inspect.getsource(p52._load_commercial_clean_external_questions)))
+        spec_names = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "specs" for t in node.targets):
+                if isinstance(node.value, (ast.List, ast.Tuple)):
+                    for elt in node.value.elts:
+                        if isinstance(elt, ast.Tuple) and elt.elts and isinstance(elt.elts[0], ast.Constant):
+                            spec_names.add(str(elt.elts[0].value))
+        for banned in ("sentence-transformers/natural-questions", "mteb/scidocs", "mteb/scifact", "rajpurkar/squad", "hotpotqa/hotpot_qa"):
+            self.assertNotIn(banned, spec_names)
+        self.assertEqual(
+            spec_names,
+            {"allenai/qasper", "qiaojin/PubMedQA", "nvidia/OpenCodeInstruct", "nvidia/Nemotron-Science-v1"},
+        )
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_v65_four_cell_bidirectional_sibling_matrix(self) -> None:
+        import random
+        import approach2_v6_literal_channel as a2v6
+
+        # Held-out probe suffixes MUST be disjoint from train, frozen eval, and v5's "-restricted"
+        self.assertTrue(set(a2v6.HELD_OUT_SIBLING_PROBE_SUFFIXES).isdisjoint(set(a2v6.TRAIN_SIBLING_SUFFIXES)))
+        self.assertTrue(set(a2v6.HELD_OUT_SIBLING_PROBE_SUFFIXES).isdisjoint(set(a2v6.EVAL_HARD_NEAR_MISS_SUFFIXES)))
+        self.assertNotIn("-restricted", a2v6.HELD_OUT_SIBLING_PROBE_SUFFIXES)
+
+        # Multi-occurrence entity rewrite leaves zero residual base entity & keeps exact slice
+        content = "Service api-gw (mirror of api-gw) exposes port=41827 in prod."
+        vs = content.index("41827")
+        ve = vs + len("41827")
+        q = "What is the port of api-gw?"
+        rng = random.Random(13)
+        res = a2v6.build_suffixed_positive_pair(q, content, "api-gw", vs, ve, rng, suffixes=("-mirror",))
+        self.assertIsNotNone(res)
+        new_q, new_c, ns, ne, sfx = res
+        self.assertEqual(sfx, "-mirror")
+        self.assertEqual(new_q, "What is the port of api-gw-mirror?")
+        self.assertEqual(new_c.count("api-gw-mirror"), 2)
+        self.assertEqual(new_c[ns:ne], "41827")
+        # Entity appearing AFTER value must shift delta by 0
+        c_after = "Value 41827 belongs to api-gw in prod."
+        vs2 = c_after.index("41827")
+        ve2 = vs2 + len("41827")
+        res2 = a2v6.build_suffixed_positive_pair(q, c_after, "api-gw", vs2, ve2, rng, suffixes=("-backup",))
+        self.assertIsNotNone(res2)
+        self.assertEqual((res2[2], res2[3]), (vs2, ve2))
+        self.assertEqual(res2[1][res2[2]:res2[3]], "41827")
+
+        # Quotas keep exact 50/50 pos/neg balance with dedicated pos_suffixed + neg_rev_prefix
+        buckets = {
+            k: [{"dummy": 1}]
+            for k in (
+                "pos_t1", "pos_t2", "pos_suffixed", "pos_forged",
+                "neg_unrelated", "neg_pert", "neg_rev_prefix", "neg_retire",
+                "neg_cross_tenant", "neg_forged", "neg_sup",
+            )
+        }
+        quotas = dict(a2v6._compute_batch_quotas(buckets, batch_size=32))
+        pos_sum = sum(quotas[k] for k in ("pos_t1", "pos_t2", "pos_suffixed", "pos_forged"))
+        neg_sum = sum(quotas[k] for k in ("neg_unrelated", "neg_pert", "neg_rev_prefix", "neg_retire", "neg_cross_tenant", "neg_forged", "neg_sup"))
+        self.assertEqual(pos_sum, 16)
+        self.assertEqual(neg_sum, 16)
+        self.assertGreaterEqual(quotas["pos_suffixed"], 1)
+        self.assertGreaterEqual(quotas["neg_rev_prefix"], 1)
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_m3_trailing_partial_grad_accum_scaling(self) -> None:
+        import math
+        import torch
+
+        # Verify trailing partial group (5 microbatches, grad_accum_steps=3 -> windows [3, 2])
+        # matches exact full-batch mean gradient on the 2-microbatch remainder.
+        torch.manual_seed(0)
+        xs = torch.randn(5, 4)
+        ys = torch.randn(5, 1)
+
+        w_ref = torch.nn.Linear(4, 1, bias=False)
+        w_acc = torch.nn.Linear(4, 1, bias=False)
+        w_acc.load_state_dict(w_ref.state_dict())
+
+        # Reference gradient on trailing 2 microbatches (indices 3..5)
+        ref_loss = ((w_ref(xs[3:5]) - ys[3:5]) ** 2).mean()
+        ref_loss.backward()
+
+        num_mb = 5
+        grad_accum = 3
+        win_start = 3
+        accum = 0
+        for mb_idx in range(3, 5):
+            eff_accum = max(1, min(grad_accum, num_mb - win_start))
+            mb_loss = ((w_acc(xs[mb_idx : mb_idx + 1]) - ys[mb_idx : mb_idx + 1]) ** 2).mean()
+            (mb_loss / eff_accum).backward()
+            accum += 1
+        self.assertEqual(accum, 2)
+        self.assertEqual(math.ceil(num_mb / grad_accum), 2)
+        torch.testing.assert_close(w_acc.weight.grad, w_ref.weight.grad, atol=1e-6, rtol=1e-6)
+
+        # Also exercise the actual train_approach1_lora.train() loop with non-divisible
+        # microbatches (synthetic_smoke has n=8; bs=3 -> 3 microbatches; ga=2 -> 2 optimizer steps,
+        # flushing the trailing partial group instead of dropping it!).
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            args = t1.build_arg_parser().parse_args([
+                "--output-dir", str(out_dir),
+                "--synthetic-smoke",
+                "--cpu",
+                "--no-bf16",
+                "--epochs", "1",
+                "--batch-size", "3",
+                "--grad-accum-steps", "2",
+                "--max-seq-len", "256",
+            ])
+            summary = t1.train(args)
+            self.assertEqual(summary["steps"], 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

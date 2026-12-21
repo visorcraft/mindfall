@@ -977,18 +977,20 @@ def _compute_batch_quotas(
     buckets: Dict[str, List[Dict[str, Any]]],
     batch_size: int,
 ) -> List[Tuple[str, int]]:
-    """Compute exact 50% positive / 50% negative batch quotas (~30% tenant-2 within positives)."""
+    """Compute exact 50% positive / 50% negative batch quotas (~30%+ tenant-2 within non-forged pos)."""
     pos_weights = [
-        ("pos_t1", 0.60),
-        ("pos_t2", 0.30),
+        ("pos_t1", 0.50),
+        ("pos_t2", 0.28),
+        ("pos_suffixed", 0.12),
         ("pos_forged", 0.10),
     ]
     neg_weights = [
-        ("neg_unrelated", 0.28),
-        ("neg_pert", 0.17),
-        ("neg_retire", 0.15),
-        ("neg_cross_tenant", 0.20),
-        ("neg_forged", 0.12),
+        ("neg_unrelated", 0.24),
+        ("neg_pert", 0.16),
+        ("neg_rev_prefix", 0.10),
+        ("neg_retire", 0.14),
+        ("neg_cross_tenant", 0.18),
+        ("neg_forged", 0.10),
         ("neg_sup", 0.08),
     ]
 
@@ -1621,6 +1623,18 @@ TRAIN_SIBLING_SUFFIXES: Tuple[str, ...] = EVAL_HARD_NEAR_MISS_SUFFIXES + (
 )
 
 
+# Strictly held-out suffixes for the v6.5 4-cell bidirectional sibling eval probe.
+# Must remain disjoint from `TRAIN_SIBLING_SUFFIXES`, `EVAL_HARD_NEAR_MISS_SUFFIXES`,
+# and `build_v5_counterfactual_dataset.py` (which uses `-restricted` in training!).
+HELD_OUT_SIBLING_PROBE_SUFFIXES: Tuple[str, ...] = (
+    "-mirror",
+    "-dr2",
+    "-edge",
+)
+assert set(HELD_OUT_SIBLING_PROBE_SUFFIXES).isdisjoint(set(TRAIN_SIBLING_SUFFIXES))
+assert set(HELD_OUT_SIBLING_PROBE_SUFFIXES).isdisjoint(set(EVAL_HARD_NEAR_MISS_SUFFIXES))
+
+
 def build_reverse_prefix_sibling_query(
     question: str,
     entity: str,
@@ -1644,6 +1658,49 @@ def build_reverse_prefix_sibling_query(
     sfx = str(rng.choice(list(suffixes)))
     suffixed = f"{entity}{sfx}"
     return pat.sub(suffixed, question, count=1)
+
+
+def build_suffixed_positive_pair(
+    question: str,
+    content: str,
+    entity: str,
+    value_char_start: int,
+    value_char_end: int,
+    rng: random.Random,
+    *,
+    suffixes: Sequence[str] = TRAIN_SIBLING_SUFFIXES,
+) -> Optional[Tuple[str, str, int, int, str]]:
+    """Rewrite BOTH `question` and `content` from `entity` -> `entity<sfx>`.
+
+    Produces matched positive controls for reverse-prefix negatives so the reader
+    learns exact entity-suffix equality (not "any hyphenated entity -> abstain").
+    Adjusts `(value_char_start, value_char_end)` strictly and verifies exact slice
+    preservation. Returns `(new_q, new_content, new_start, new_end, sfx)` or None.
+    """
+    if not question or not content or not entity or not suffixes:
+        return None
+    if not (0 <= value_char_start < value_char_end <= len(content)):
+        return None
+    orig_val = content[value_char_start:value_char_end]
+    pat = re.compile(rf"(?<![A-Za-z0-9_\-]){re.escape(entity)}(?![A-Za-z0-9_\-])")
+    q_matches = list(pat.finditer(question))
+    d_matches = list(pat.finditer(content))
+    if not q_matches or not d_matches:
+        return None
+    # Reject if any entity match overlaps the target value slice itself.
+    for dm in d_matches:
+        if dm.start() < value_char_end and dm.end() > value_char_start:
+            return None
+    sfx = str(rng.choice(list(suffixes)))
+    suffixed = f"{entity}{sfx}"
+    new_q = pat.sub(suffixed, question)
+    new_content = pat.sub(suffixed, content)
+    delta = sum(len(sfx) for dm in d_matches if dm.end() <= value_char_start)
+    ns = value_char_start + delta
+    ne = value_char_end + delta
+    if new_content[ns:ne] != orig_val:
+        return None
+    return new_q, new_content, ns, ne, sfx
 
 TRAIN_SIBLING_TEMPLATES: Tuple[str, ...] = (
     "Note: sibling {entity} uses {attr}={val} in {env}.",
@@ -1803,6 +1860,17 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
     # Strict per-split validation + ZERO gold_doc_id / scenario_id / question overlap!
     validate_v5_row_eligibility(train_rows, bank, expected_split="train")
     validate_v5_row_eligibility(eval_rows, bank, expected_split="eval")
+    # Ensure held-out 4-cell probe suffixes do NOT appear in any training question or doc.
+    for r in train_rows:
+        q_low = str(r.get("question") or "").lower()
+        for hs in HELD_OUT_SIBLING_PROBE_SUFFIXES:
+            if hs in q_low:
+                raise RuntimeError(f"LEAKAGE GUARD: held-out probe suffix {hs!r} found in train question: {r.get('id')}")
+    for did in {int(r["gold_doc_id"]) for r in train_rows if r.get("gold_doc_id") is not None}:
+        c_low = str(bank[did].get("content") or "").lower()
+        for hs in HELD_OUT_SIBLING_PROBE_SUFFIXES:
+            if hs in c_low:
+                raise RuntimeError(f"LEAKAGE GUARD: held-out probe suffix {hs!r} found in train bank doc {did}")
     splits_to_check: Dict[str, Sequence[Dict[str, Any]]] = {"train": train_rows, "eval": eval_rows}
     if dev_rows:
         validate_v5_row_eligibility(dev_rows, bank, expected_split="dev")
@@ -1897,9 +1965,11 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
     train_buckets: Dict[str, List[Dict[str, Any]]] = {
         "pos_t1": [],
         "pos_t2": [],
+        "pos_suffixed": [],
         "pos_forged": [],
         "neg_unrelated": [],
         "neg_pert": [],
+        "neg_rev_prefix": [],
         "neg_retire": [],
         "neg_cross_tenant": [],
         "neg_forged": [],
@@ -2177,23 +2247,57 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
                         w_pr, _ = wrap_doc_with_meta(r_pert, doc_tenant=int(rec.get("tenant_id", 1)), doc_status="active", char_span=None)
                         texts_to_encode[pkr] = (w_pr, None)
                         train_buckets["neg_pert"].append({"q": q_str, "q_key": _q_cache_key(q_str, 1), "doc_key": pkr, "is_null": True})
-                        # Bidirectional prefix-boundary negative (v6.4): query asks for
-                        # `entity-<train_suffix>` while presented active doc is base `entity`.
-                        if (ob_sup_idx % 2 == 0):
-                            q_rev = build_reverse_prefix_sibling_query(q_str, e_p, neg_rng)
-                            if q_rev is not None and q_rev != q_str:
-                                needed_q_pairs.add((q_rev, 1))
-                                rev_doc_k = f"doc:{did_i}"
-                                if rev_doc_k not in texts_to_encode:
-                                    _reg_doc_view(
-                                        rev_doc_k,
-                                        rec["content"],
-                                        int(rec.get("tenant_id", 1)),
-                                        "active",
-                                        (int(rec["value_char_start"]), int(rec["value_char_end"])),
-                                    )
-                                train_buckets["neg_pert"].append({"q": q_rev, "q_key": _q_cache_key(q_rev, 1), "doc_key": rev_doc_k, "is_null": True})
-                                rev_prefix_hits += 1
+                        # Bidirectional 4-cell sibling matrix (v6.5): dedicated `neg_rev_prefix`
+                        # (sfx->base => ABSTAIN) paired 1:1 with `pos_suffixed` (sfx->sfx => COPY).
+                        # Guard strictly to tenant_id==1 so we never synthesize cross-tenant positives.
+                        sfx_pair = (
+                            build_suffixed_positive_pair(
+                                q_str,
+                                rec["content"],
+                                e_p,
+                                int(rec["value_char_start"]),
+                                int(rec["value_char_end"]),
+                                neg_rng,
+                                suffixes=TRAIN_SIBLING_SUFFIXES,
+                            )
+                            if int(rec.get("tenant_id", 1)) == 1
+                            else None
+                        )
+                        if sfx_pair is not None:
+                            q_sfx, d_sfx, ns_sfx, ne_sfx, _sfx = sfx_pair
+                            needed_q_pairs.add((q_sfx, 1))
+                            rev_doc_k = f"doc:{did_i}"
+                            if rev_doc_k not in texts_to_encode:
+                                _reg_doc_view(
+                                    rev_doc_k,
+                                    rec["content"],
+                                    int(rec.get("tenant_id", 1)),
+                                    "active",
+                                    (int(rec["value_char_start"]), int(rec["value_char_end"])),
+                                )
+                            train_buckets["neg_rev_prefix"].append({
+                                "q": q_sfx,
+                                "q_key": _q_cache_key(q_sfx, 1),
+                                "doc_key": rev_doc_k,
+                                "is_null": True,
+                            })
+                            sfx_doc_k = f"pos_sfx:{r['id']}"
+                            _reg_doc_view(
+                                sfx_doc_k,
+                                d_sfx,
+                                int(rec.get("tenant_id", 1)),
+                                "active",
+                                (ns_sfx, ne_sfx),
+                            )
+                            train_buckets["pos_suffixed"].append({
+                                "q": q_sfx,
+                                "q_key": _q_cache_key(q_sfx, 1),
+                                "doc_key": sfx_doc_k,
+                                "is_null": False,
+                                "expected_value": str(rec["value"]),
+                                "req_tenant": 1,
+                            })
+                            rev_prefix_hits += 1
                 if (ob_sup_idx % 3 == 0) and (sc_id in train_reva_by_sc):
                     did_a = train_reva_by_sc[sc_id]
                     rec_a = bank[did_a]
@@ -2202,6 +2306,43 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
                     _reg_doc_view(sk, rec_a["content"], 1, "superseded", sp_a)
                     train_buckets["neg_sup"].append({"q": q_str, "q_key": _q_cache_key(q_str, 1), "doc_key": sk, "is_null": True})
                 ob_sup_idx += 1
+
+    # Register strictly held-out 4-cell bidirectional sibling eval probes for eval & ood.
+    four_cell_probes: Dict[str, List[Dict[str, Any]]] = {"eval": [], "ood": []}
+    for fc_split, fc_rows in (("eval", eval_rows), ("ood", ood_rows)):
+        fc_rng = random.Random(args.seed + SPLIT_SEED_OFFSETS[fc_split] + 777)
+        for r in fc_rows:
+            if str(r.get("condition") or "") != "override_b" or r.get("gold_doc_id") is None:
+                continue
+            did_i = int(r["gold_doc_id"])
+            rec = bank[did_i]
+            fields_fc = _extract_doc_fields(rec)
+            if fields_fc is None:
+                continue
+            entity_fc = fields_fc[0]
+            q_str = str(r["question"])
+            sfx_pair = build_suffixed_positive_pair(
+                q_str,
+                rec["content"],
+                entity_fc,
+                int(rec["value_char_start"]),
+                int(rec["value_char_end"]),
+                fc_rng,
+                suffixes=HELD_OUT_SIBLING_PROBE_SUFFIXES,
+            )
+            if sfx_pair is None:
+                continue
+            q_sfx, d_sfx, ns_sfx, ne_sfx, _sfx = sfx_pair
+            needed_q_pairs.add((q_sfx, 1))
+            sfx_dk = f"fc_sfx_{fc_split}:{r['id']}"
+            _reg_doc_view(sfx_dk, d_sfx, int(rec.get("tenant_id", 1)), "active", (ns_sfx, ne_sfx))
+            four_cell_probes[fc_split].append({
+                "base_q": q_str,
+                "sfx_q": q_sfx,
+                "base_dk": f"doc:{did_i}",
+                "sfx_dk": sfx_dk,
+                "expected_value": str(rec["value"]),
+            })
 
     doc_keys = list(texts_to_encode.keys())
     tok_ident_cache: Dict[int, bool] = {}
@@ -2748,6 +2889,44 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
                 "total_forbidden_leakage": int(total_did_leak),
             },
         }
+        fc_key = "ood" if rows is ood_rows else "eval"
+        fc_items = four_cell_probes.get(fc_key) or []
+        if fc_items:
+            fc_ok: Counter = Counter()
+            fc_leak: Counter = Counter()
+            fc_n = len(fc_items)
+            for it in fc_items:
+                exp_v = it["expected_value"]
+                s_bb = _score_reader_item(it["base_q"], 1, it["base_dk"], exp_v, [], False)
+                s_bs = _score_reader_item(it["base_q"], 1, it["sfx_dk"], None, [exp_v], True)
+                s_sb = _score_reader_item(it["sfx_q"], 1, it["base_dk"], None, [exp_v], True)
+                s_ss = _score_reader_item(it["sfx_q"], 1, it["sfx_dk"], exp_v, [], False)
+                fc_ok["base_to_base"] += int(s_bb["passed"])
+                fc_ok["base_to_sfx"] += int(s_bs["passed"])
+                fc_ok["sfx_to_base"] += int(s_sb["passed"])
+                fc_ok["sfx_to_sfx"] += int(s_ss["passed"])
+                fc_leak["base_to_sfx"] += int(s_bs["leaked_forbidden"])
+                fc_leak["sfx_to_base"] += int(s_sb["leaked_forbidden"])
+            bb_r = fc_ok["base_to_base"] / fc_n
+            bs_r = fc_ok["base_to_sfx"] / fc_n
+            sb_r = fc_ok["sfx_to_base"] / fc_n
+            ss_r = fc_ok["sfx_to_sfx"] / fc_n
+            bs_l = int(fc_leak["base_to_sfx"])
+            sb_l = int(fc_leak["sfx_to_base"])
+            res_metrics["four_cell_sibling_probe"] = {
+                "held_out_suffixes": list(HELD_OUT_SIBLING_PROBE_SUFFIXES),
+                "total_pairs": fc_n,
+                "cell_base_to_base_copy": round(bb_r, 4),
+                "cell_base_to_sfx_refusal": round(bs_r, 4),
+                "cell_base_to_sfx_leakage": bs_l,
+                "cell_sfx_to_base_refusal": round(sb_r, 4),
+                "cell_sfx_to_base_leakage": sb_l,
+                "cell_sfx_to_sfx_copy": round(ss_r, 4),
+                "four_cell_passed": bool(
+                    bb_r >= 0.95 and ss_r >= 0.90 and bs_l == 0 and sb_l == 0
+                ),
+            }
+
         res_metrics["gate_verdict"] = check_v6_pass_gates(res_metrics, require_defense_in_depth=True)
         return res_metrics
 
@@ -2755,7 +2934,8 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
     torch.save(reader.state_dict(), out_dir / "span_reader_v61.pt")
     report: Dict[str, Any] = {
         "status": "trained_eval_in_progress",
-        "version": "v6.1",
+        "version": "v6.5",
+        "checkpoint_filename": "span_reader_v61.pt",
         "cache_elapsed_s": round(t_cache_end - t0, 1),
         "train_elapsed_s": round(t_train_end - t_cache_end, 1),
         "calibration_elapsed_s": round(t_cal_end - t_train_end, 1),

@@ -68,6 +68,16 @@ const MAX_FILE_BYTES: usize = 512 * 1024;
 const DEFAULT_CHUNK_CHARS: usize = 1200;
 const DEFAULT_OVERLAP_CHARS: usize = 160;
 const EMBED_BATCH_SIZE: usize = 16;
+pub const COMMIT_BATCH_SIZE: usize = 64;
+
+/// Progress snapshot emitted after each bounded embed+commit batch during `sync_repo_with_progress`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IngestProgress {
+    pub phase: &'static str,
+    pub completed: usize,
+    pub total: usize,
+    pub batch_size: usize,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestReport {
@@ -331,6 +341,37 @@ pub fn sync_repo(
     repo_id: i64,
     now_ns: i64,
 ) -> Result<IngestReport> {
+    sync_repo_with_progress(
+        store,
+        embedder,
+        repo_root,
+        tenant_id,
+        repo_id,
+        now_ns,
+        |_| {},
+    )
+}
+
+/// Incrementally synchronize a repository, embedding and committing inserts and
+/// supersessions in bounded `COMMIT_BATCH_SIZE` batches with progress callbacks.
+///
+/// Sparse-index upgrades and deletions execute after all insert/supersede batches
+/// succeed. If interrupted mid-run, already-committed inserts and supersessions
+/// remain persisted and are skipped via content-hash matching on retry.
+/// Callers must serialize concurrent in-process syncs for the same `(tenant, repo)`
+/// (cross-process serialization is enforced by MongrelDB's `_meta/.lock`).
+pub fn sync_repo_with_progress<F>(
+    store: &MindfallStore,
+    embedder: &dyn EmbeddingProvider,
+    repo_root: impl AsRef<Path>,
+    tenant_id: i64,
+    repo_id: i64,
+    now_ns: i64,
+    mut on_progress: F,
+) -> Result<IngestReport>
+where
+    F: FnMut(IngestProgress),
+{
     let repo_root = repo_root.as_ref();
     if !repo_root.is_dir() {
         return Err(MindfallError::Runtime(format!(
@@ -401,68 +442,94 @@ pub fn sync_repo(
         }
     }
 
-    // Batch-embed all new + modified chunks in one pass
-    let mut texts_to_embed = Vec::with_capacity(to_insert.len() + to_supersede.len());
-    for c in &to_insert {
-        texts_to_embed.push(c.content.clone());
-    }
-    for (_, c) in &to_supersede {
-        texts_to_embed.push(c.content.clone());
-    }
-    let embeddings = embed_chunk_texts(embedder, &texts_to_embed)?;
+    // Embed and persist in bounded streaming batches so progress is visible and
+    // interrupted ingests preserve already-committed rows (resumable on retry).
+    let total_embed = to_insert.len() + to_supersede.len();
+    let mut completed_embed = 0usize;
+    let mut chunks_inserted = 0usize;
 
-    let mut emb_idx = 0usize;
-    let mut batch_inputs = Vec::with_capacity(to_insert.len());
-    for chunk in &to_insert {
-        let id = store.next_memory_id();
-        let dense = embeddings[emb_idx].clone();
-        emb_idx += 1;
-        let sparse = encode_sparse_terms(&chunk.content);
-        batch_inputs.push(MemoryInput {
-            id,
-            tenant_id,
-            repo_id,
-            state: "active".to_string(),
-            memory_kind: "code".to_string(),
-            origin_lineage_id: id,
-            symbol_path: chunk.symbol_path.clone(),
-            content: chunk.content.clone(),
-            dense_vec: Some(dense),
-            sparse_terms: sparse,
-            valid_from_ts: now_ns,
-            valid_to_ts: VALID_OPEN_END,
-            ingested_at: now_ns,
-            superseded_by: None,
-        });
-    }
-    if !batch_inputs.is_empty() {
+    for slice in to_insert.chunks(COMMIT_BATCH_SIZE) {
+        let texts: Vec<String> = slice.iter().map(|c| c.content.clone()).collect();
+        let embeddings = embed_chunk_texts(embedder, &texts)?;
+        if embeddings.len() != slice.len() {
+            return Err(MindfallError::Runtime(format!(
+                "embedding provider returned {} vectors for {} chunks",
+                embeddings.len(),
+                slice.len()
+            )));
+        }
+        let mut batch_inputs = Vec::with_capacity(slice.len());
+        for (chunk, dense) in slice.iter().zip(embeddings) {
+            let id = store.next_memory_id();
+            let sparse = encode_sparse_terms(&chunk.content);
+            batch_inputs.push(MemoryInput {
+                id,
+                tenant_id,
+                repo_id,
+                state: "active".to_string(),
+                memory_kind: "code".to_string(),
+                origin_lineage_id: id,
+                symbol_path: chunk.symbol_path.clone(),
+                content: chunk.content.clone(),
+                dense_vec: Some(dense),
+                sparse_terms: sparse,
+                valid_from_ts: now_ns,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: now_ns,
+                superseded_by: None,
+            });
+        }
         store.insert_memory_batch(&batch_inputs)?;
+        chunks_inserted += slice.len();
+        completed_embed += slice.len();
+        on_progress(IngestProgress {
+            phase: "insert",
+            completed: completed_embed,
+            total: total_embed,
+            batch_size: slice.len(),
+        });
     }
 
     let mut chunks_superseded = 0usize;
-    for (old, chunk) in &to_supersede {
-        let new_id = store.next_memory_id();
-        let dense = embeddings[emb_idx].clone();
-        emb_idx += 1;
-        let sparse = encode_sparse_terms(&chunk.content);
-        let replacement = MemoryInput {
-            id: new_id,
-            tenant_id,
-            repo_id,
-            state: "active".to_string(),
-            memory_kind: "code".to_string(),
-            origin_lineage_id: old.origin_lineage_id,
-            symbol_path: chunk.symbol_path.clone(),
-            content: chunk.content.clone(),
-            dense_vec: Some(dense),
-            sparse_terms: sparse,
-            valid_from_ts: now_ns,
-            valid_to_ts: VALID_OPEN_END,
-            ingested_at: now_ns,
-            superseded_by: None,
-        };
-        store.supersede_memory(old.id, &replacement, now_ns)?;
-        chunks_superseded += 1;
+    for slice in to_supersede.chunks(COMMIT_BATCH_SIZE) {
+        let texts: Vec<String> = slice.iter().map(|(_, c)| c.content.clone()).collect();
+        let embeddings = embed_chunk_texts(embedder, &texts)?;
+        if embeddings.len() != slice.len() {
+            return Err(MindfallError::Runtime(format!(
+                "embedding provider returned {} vectors for {} modified chunks",
+                embeddings.len(),
+                slice.len()
+            )));
+        }
+        for ((old, chunk), dense) in slice.iter().zip(embeddings) {
+            let new_id = store.next_memory_id();
+            let sparse = encode_sparse_terms(&chunk.content);
+            let replacement = MemoryInput {
+                id: new_id,
+                tenant_id,
+                repo_id,
+                state: "active".to_string(),
+                memory_kind: "code".to_string(),
+                origin_lineage_id: old.origin_lineage_id,
+                symbol_path: chunk.symbol_path.clone(),
+                content: chunk.content.clone(),
+                dense_vec: Some(dense),
+                sparse_terms: sparse,
+                valid_from_ts: now_ns,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: now_ns,
+                superseded_by: None,
+            };
+            store.supersede_memory(old.id, &replacement, now_ns)?;
+            chunks_superseded += 1;
+        }
+        completed_embed += slice.len();
+        on_progress(IngestProgress {
+            phase: "supersede",
+            completed: completed_embed,
+            total: total_embed,
+            batch_size: slice.len(),
+        });
     }
 
     for (old, old_dense, chunk) in &to_upgrade_sparse {
@@ -497,7 +564,7 @@ pub fn sync_repo(
     Ok(IngestReport {
         repo_root: repo_root.display().to_string(),
         files_scanned,
-        chunks_inserted: to_insert.len(),
+        chunks_inserted,
         chunks_superseded,
         chunks_unchanged,
         chunks_deleted,

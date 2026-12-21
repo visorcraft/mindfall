@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mindfall::embedder::CandleBertEmbeddingProvider;
-use mindfall::ingest::{ingest_repo, sync_repo};
+use mindfall::ingest::{sync_repo_with_progress, IngestProgress};
 use mindfall::protocol::{ProtocolContext, ProtocolExecutor};
 use mindfall::reranker::{CandleCrossEncoderReranker, Reranker};
 use mindfall::runtime::{
@@ -100,6 +100,8 @@ fn print_usage() {
     );
     println!("  --n-ctx <N>           Context window size for llama-ffi (default: 4096)");
     println!("  --n-gpu-layers <N>    GPU offload layers for llama-ffi (default: 0)");
+    println!("  --max-tokens <N>      Max tokens per TriPi generation step (default: 512)");
+    println!("  --repeat-penalty <F>  Optional repetition penalty forwarded to tripi-server");
     println!("  -V, --version         Print version");
     println!("  -h, --help            Print help");
 }
@@ -148,6 +150,8 @@ struct CliArgs {
     profile: Option<String>,
     n_ctx: u32,
     n_gpu_layers: i32,
+    max_tokens_per_step: usize,
+    repeat_penalty: Option<f32>,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -198,6 +202,8 @@ fn parse_args() -> Result<CliArgs, String> {
         profile: None,
         n_ctx: 4096,
         n_gpu_layers: 0,
+        max_tokens_per_step: 512,
+        repeat_penalty: None,
     };
 
     while let Some(flag) = args.next() {
@@ -374,6 +380,28 @@ fn parse_args() -> Result<CliArgs, String> {
                 cli.n_gpu_layers = v
                     .parse()
                     .map_err(|_| format!("invalid --n-gpu-layers '{v}'"))?;
+            }
+            "--max-tokens" => {
+                let v = args
+                    .next()
+                    .ok_or("--max-tokens requires a positive integer")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --max-tokens '{v}'"))?;
+                if n == 0 || n > 16_384 {
+                    return Err("--max-tokens must be in 1..=16384".into());
+                }
+                cli.max_tokens_per_step = n;
+            }
+            "--repeat-penalty" => {
+                let v = args.next().ok_or("--repeat-penalty requires a float")?;
+                let rp: f32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --repeat-penalty '{v}'"))?;
+                if !rp.is_finite() || rp <= 0.0 {
+                    return Err("--repeat-penalty must be a finite positive float".into());
+                }
+                cli.repeat_penalty = Some(rp);
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -619,6 +647,33 @@ impl Drop for ActiveConnGuard {
     }
 }
 
+struct RtCapGuard<'a, B: LlamaBackend>(&'a mut MindfallRuntime<B>);
+impl<B: LlamaBackend> Drop for RtCapGuard<'_, B> {
+    fn drop(&mut self) {
+        self.0.backend_mut().set_max_tokens_per_step(None);
+    }
+}
+
+fn parse_request_max_tokens(parsed: &serde_json::Value) -> Result<Option<usize>, String> {
+    let raw = match parsed
+        .get("max_tokens")
+        .filter(|v| !v.is_null())
+        .or_else(|| parsed.get("max_completion_tokens").filter(|v| !v.is_null()))
+    {
+        Some(v) => v,
+        None => return Ok(None),
+    };
+    let Some(n) = raw.as_u64() else {
+        return Err("max_tokens must be a positive integer in 1..=16384".into());
+    };
+    if n == 0 || n > 16_384 {
+        return Err(format!(
+            "max_tokens ({n}) out of range; expected integer in 1..=16384"
+        ));
+    }
+    Ok(Some(n as usize))
+}
+
 fn run_http_proxy<B: LlamaBackend + 'static>(
     bind_addr: &str,
     rt: MindfallRuntime<B>,
@@ -722,6 +777,18 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
                         .unwrap_or(&[]);
                     let (chat_msgs, flat_prompt) = build_proxy_chat_messages(msgs_slice);
 
+                    let req_max_tokens = match parse_request_max_tokens(&parsed) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            write_http_json(
+                                &mut stream,
+                                "400 Bad Request",
+                                &serde_json::json!({"error": msg}).to_string(),
+                            );
+                            return;
+                        }
+                    };
+
                     let principal_id = principal_id_from_auth(req.auth_hdr.as_deref());
                     let now_ns = default_now_ns();
                     let turn_outcome = {
@@ -765,14 +832,19 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
                         let res = if let Err(e) = reset_res {
                             Err(e)
                         } else {
-                            state
-                                .rt
+                            let cap_guard = RtCapGuard(&mut state.rt);
+                            cap_guard
+                                .0
+                                .backend_mut()
+                                .set_max_tokens_per_step(req_max_tokens);
+                            cap_guard
+                                .0
                                 .backend_mut()
                                 .set_chat_history(&chat_msgs, conv_id.as_deref());
-                            state
-                                .rt
+                            cap_guard
+                                .0
                                 .run_turn(&flat_prompt)
-                                .map(|out| (out, state.rt.backend().last_usage()))
+                                .map(|out| (out, cap_guard.0.backend().last_usage()))
                         };
                         if let Ok((ref out, _)) = res {
                             if let Some(sk) = session_key {
@@ -872,13 +944,25 @@ fn dispatch_backend<B: LlamaBackend + 'static>(
     } else {
         println!("{}", out.final_answer);
     }
-    eprintln!(
-        "[mindfall_runtime] events={} tokens_generated={} kv_ingested={} kv_pos={}",
-        out.events.len(),
-        out.tokens_generated,
-        out.kv_tokens_ingested,
-        out.final_kv_position
-    );
+    if let Some((prompt_tokens, completion_tokens)) = rt.backend().last_usage() {
+        eprintln!(
+            "[mindfall_runtime] events={} prompt_tokens={} completion_tokens={} stream_chars={} kv_ingested={} kv_pos={}",
+            out.events.len(),
+            prompt_tokens,
+            completion_tokens,
+            out.tokens_generated,
+            out.kv_tokens_ingested,
+            out.final_kv_position
+        );
+    } else {
+        eprintln!(
+            "[mindfall_runtime] events={} stream_chars={} kv_ingested={} kv_pos={}",
+            out.events.len(),
+            out.tokens_generated,
+            out.kv_tokens_ingested,
+            out.final_kv_position
+        );
+    }
     Ok(())
 }
 
@@ -944,14 +1028,32 @@ fn main() {
     };
 
     if let Some(ref repo_path) = cli.ingest_repo {
-        match ingest_repo(
+        let t_start = std::time::Instant::now();
+        let report_res = sync_repo_with_progress(
             &store,
             embedder.as_ref(),
             repo_path,
             cli.tenant_id,
             cli.repo_id,
             cli.now_ns,
-        ) {
+            |p: IngestProgress| {
+                if p.total > 0 {
+                    let elapsed = t_start.elapsed().as_secs_f64();
+                    let pct = (p.completed as f64 * 100.0) / (p.total as f64);
+                    let eta = if p.completed > 0 {
+                        (elapsed / p.completed as f64)
+                            * (p.total.saturating_sub(p.completed)) as f64
+                    } else {
+                        0.0
+                    };
+                    eprintln!(
+                        "[mindfall_ingest] phase={} {}/{} ({:.1}%, elapsed={:.1}s, eta={:.1}s)",
+                        p.phase, p.completed, p.total, pct, elapsed, eta
+                    );
+                }
+            },
+        );
+        match report_res {
             Ok(report) => {
                 println!(
                     "{}",
@@ -977,13 +1079,30 @@ fn main() {
     }
 
     if let Some(ref repo_path) = cli.sync_repo {
-        match sync_repo(
+        let t_start = std::time::Instant::now();
+        match sync_repo_with_progress(
             &store,
             embedder.as_ref(),
             repo_path,
             cli.tenant_id,
             cli.repo_id,
             cli.now_ns,
+            |p: IngestProgress| {
+                if p.total > 0 {
+                    let elapsed = t_start.elapsed().as_secs_f64();
+                    let pct = (p.completed as f64 * 100.0) / (p.total as f64);
+                    let eta = if p.completed > 0 {
+                        (elapsed / p.completed as f64)
+                            * (p.total.saturating_sub(p.completed)) as f64
+                    } else {
+                        0.0
+                    };
+                    eprintln!(
+                        "[mindfall_sync] phase={} {}/{} ({:.1}%, elapsed={:.1}s, eta={:.1}s)",
+                        p.phase, p.completed, p.total, pct, elapsed, eta
+                    );
+                }
+            },
         ) {
             Ok(report) => {
                 println!(
@@ -1164,7 +1283,8 @@ fn main() {
             image_path: cli.image.clone(),
             npu_cache_path: cli.npu_cache.clone(),
             profile: cli.profile.clone(),
-            max_tokens_per_step: 512,
+            max_tokens_per_step: cli.max_tokens_per_step,
+            repeat_penalty: cli.repeat_penalty,
             extra_cli_args: Vec::new(),
         });
         let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg).with_reranker(reranker);
@@ -1198,7 +1318,8 @@ fn main() {
             image_path: cli.image.clone(),
             npu_cache_path: cli.npu_cache.clone(),
             profile: cli.profile.clone(),
-            max_tokens_per_step: 512,
+            max_tokens_per_step: cli.max_tokens_per_step,
+            repeat_penalty: cli.repeat_penalty,
             extra_cli_args: Vec::new(),
         });
         let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg).with_reranker(reranker);
@@ -1316,5 +1437,29 @@ mod tests {
         assert_eq!(chat[4], ("assistant".into(), "Hi".into()));
         assert_eq!(chat[5], ("user".into(), "raw".into()));
         assert!(flat.starts_with(DEFAULT_SYSTEM_PROMPT));
+    }
+
+    #[test]
+    fn test_parse_request_max_tokens_validates_bounds() {
+        assert_eq!(
+            parse_request_max_tokens(&serde_json::json!({})).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_request_max_tokens(&serde_json::json!({"max_tokens": null})).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_request_max_tokens(&serde_json::json!({"max_tokens": 256})).unwrap(),
+            Some(256)
+        );
+        assert_eq!(
+            parse_request_max_tokens(&serde_json::json!({"max_completion_tokens": 16384})).unwrap(),
+            Some(16384)
+        );
+        assert!(parse_request_max_tokens(&serde_json::json!({"max_tokens": 0})).is_err());
+        assert!(parse_request_max_tokens(&serde_json::json!({"max_tokens": -5})).is_err());
+        assert!(parse_request_max_tokens(&serde_json::json!({"max_tokens": 16385})).is_err());
+        assert!(parse_request_max_tokens(&serde_json::json!({"max_tokens": "abc"})).is_err());
     }
 }

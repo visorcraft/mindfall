@@ -844,7 +844,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     optimizer = torch.optim.AdamW(
         trainable_params, lr=cfg.lr, weight_decay=cfg.weight_decay
     )
-    steps_per_epoch = max(1, math.ceil(len(tokenized) / (cfg.batch_size * cfg.grad_accum_steps)))
+    num_microbatches_per_epoch = max(1, math.ceil(len(tokenized) / cfg.batch_size))
+    steps_per_epoch = max(1, math.ceil(num_microbatches_per_epoch / cfg.grad_accum_steps))
     total_steps = cfg.max_steps if cfg.max_steps > 0 else steps_per_epoch * cfg.epochs
     warmup_steps = max(1, int(total_steps * cfg.warmup_ratio))
 
@@ -917,10 +918,14 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         rng.shuffle(order)
         optimizer.zero_grad(set_to_none=True)
         accum = 0
+        num_microbatches = max(1, math.ceil(len(order) / cfg.batch_size))
+        win_start_mb = 0
+        accum_loss_sum = 0.0
 
-        for start in range(0, len(order), cfg.batch_size):
+        for mb_idx, start in enumerate(range(0, len(order), cfg.batch_size)):
             if cfg.max_steps > 0 and global_step >= cfg.max_steps:
                 break
+            eff_accum = max(1, min(cfg.grad_accum_steps, num_microbatches - win_start_mb))
             batch = collate([tokenized[i] for i in order[start : start + cfg.batch_size]])
             token_weights = batch.pop("token_weights")
             if cfg.bf16 and device == "cuda":
@@ -957,19 +962,22 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                 loss = out.loss
             if loss is None or not torch.isfinite(loss):
                 raise RuntimeError(f"Non-finite SFT loss at step {global_step}: {loss}")
-            (loss / cfg.grad_accum_steps).backward()
+            (loss / eff_accum).backward()
             accum += 1
+            accum_loss_sum += float(loss.item())
 
-            if accum >= cfg.grad_accum_steps:
+            if accum >= eff_accum:
                 gnorm = torch.nn.utils.clip_grad_norm_(trainable_params, cfg.grad_clip)
                 if not math.isfinite(float(gnorm)):
                     raise RuntimeError(f"Non-finite grad_norm at step {global_step}: {gnorm}")
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
+                loss_val = accum_loss_sum / float(accum)
                 accum = 0
+                accum_loss_sum = 0.0
+                win_start_mb = mb_idx + 1
                 global_step += 1
-                loss_val = float(loss.item())
                 losses.append(loss_val)
 
                 if global_step % cfg.log_steps == 0 or global_step == 1:

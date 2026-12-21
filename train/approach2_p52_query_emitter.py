@@ -420,12 +420,14 @@ def _compute_retrieval_metrics(
     gold_indices: Sequence[int],
     k_hit: int = 10,
     k_rec: int = 5,
+    total_gold_count: Optional[int] = None,
 ) -> Tuple[float, float, float]:
     if not gold_indices:
         return 0.0, 0.0, 0.0
     gset = set(gold_indices)
+    denom = max(len(gset), int(total_gold_count)) if total_gold_count is not None else len(gset)
     hit10 = 1.0 if any(i in gset for i in ranked_indices[:k_hit]) else 0.0
-    rec5 = float(sum(1 for i in ranked_indices[:k_rec] if i in gset)) / float(len(gset))
+    rec5 = float(sum(1 for i in ranked_indices[:k_rec] if i in gset)) / float(max(1, denom))
     rr = 0.0
     for pos, idx in enumerate(ranked_indices[:k_hit], start=1):
         if idx in gset:
@@ -443,11 +445,17 @@ def _build_allowed_mask(
     q_repo_id: Optional[int],
     q_as_of_ts: Optional[int],
     q_prefix: Optional[str],
+    tenant_ids: Optional[np.ndarray] = None,
+    q_tenant_id: Optional[int] = None,
 ) -> np.ndarray:
     if q_as_of_ts is not None:
         m = (valid_from <= q_as_of_ts) & (valid_to >= q_as_of_ts)
     else:
         m = is_active.copy()
+    if q_tenant_id is not None:
+        if tenant_ids is None:
+            raise ValueError("tenant_ids array is required when q_tenant_id is specified")
+        m = m & (tenant_ids == int(q_tenant_id))
     if q_repo_id is not None:
         m = m & (repo_ids == int(q_repo_id))
     if q_prefix:
@@ -585,6 +593,10 @@ def run_p52(args: argparse.Namespace) -> Dict[str, Any]:
     norms = np.linalg.norm(corpus_emb, axis=1, keepdims=True)
     corpus_emb = corpus_emb / np.maximum(norms, 1e-6)
     id_to_idx = {int(c["id"]): idx for idx, c in enumerate(corpus)}
+    tenant_ids = np.asarray(
+        [int(c["tenant_id"]) if c.get("tenant_id") is not None else -1 for c in corpus],
+        dtype=np.int64,
+    )
     repo_ids = np.asarray([int(c.get("repo_id", -1)) for c in corpus], dtype=np.int64)
     valid_from = np.asarray([int(c.get("valid_from_ts", 0)) for c in corpus], dtype=np.int64)
     valid_to = np.asarray([int(c.get("valid_to_ts", (1 << 62))) for c in corpus], dtype=np.int64)
@@ -794,8 +806,9 @@ def run_p52(args: argparse.Namespace) -> Dict[str, Any]:
                 continue
             q_repo = int(q["repo_id"]) if q.get("repo_id") is not None else None
             q_asof = int(q["as_of_ts"]) if q.get("as_of_ts") is not None else None
+            q_tenant = int(q["tenant_id"]) if q.get("tenant_id") is not None else None
             q_pref = str(q.get("symbol_prefix") or "") if scope_mode == "scoped_prefix" else None
-            allowed = _build_allowed_mask(repo_ids, valid_from, valid_to, is_active, symbol_paths, q_repo, q_asof, q_pref)
+            allowed = _build_allowed_mask(repo_ids, valid_from, valid_to, is_active, symbol_paths, q_repo, q_asof, q_pref, tenant_ids=tenant_ids, q_tenant_id=q_tenant)
 
             # Deterministic code-aware BM25 term weights from user query.
             det_terms: Dict[str, float] = {}
@@ -1023,6 +1036,10 @@ def run_p52b(args: argparse.Namespace) -> Dict[str, Any]:
     corpus_emb = read_f32_matrix(Path(args.corpus_emb), dim=768, expected_rows=n_corpus)
     corpus_emb = corpus_emb / np.maximum(np.linalg.norm(corpus_emb, axis=1, keepdims=True), 1e-6)
     id_to_idx = {int(c["id"]): idx for idx, c in enumerate(corpus)}
+    tenant_ids = np.asarray(
+        [int(c["tenant_id"]) if c.get("tenant_id") is not None else -1 for c in corpus],
+        dtype=np.int64,
+    )
     repo_ids = np.asarray([int(c.get("repo_id", -1)) for c in corpus], dtype=np.int64)
     valid_from = np.asarray([int(c.get("valid_from_ts", 0)) for c in corpus], dtype=np.int64)
     valid_to = np.asarray([int(c.get("valid_to_ts", (1 << 62))) for c in corpus], dtype=np.int64)
@@ -1229,8 +1246,9 @@ def run_p52b(args: argparse.Namespace) -> Dict[str, Any]:
                 continue
             q_repo = int(q["repo_id"]) if q.get("repo_id") is not None else None
             q_asof = int(q["as_of_ts"]) if q.get("as_of_ts") is not None else None
+            q_tenant = int(q["tenant_id"]) if q.get("tenant_id") is not None else None
             q_pref = str(q.get("symbol_prefix") or "") if scope_mode == "scoped_prefix" else None
-            allowed = _build_allowed_mask(repo_ids, valid_from, valid_to, is_active, symbol_paths, q_repo, q_asof, q_pref)
+            allowed = _build_allowed_mask(repo_ids, valid_from, valid_to, is_active, symbol_paths, q_repo, q_asof, q_pref, tenant_ids=tenant_ids, q_tenant_id=q_tenant)
 
             det_terms: Dict[str, float] = {}
             for t in code_aware_tokenize(eval_q_texts[qi]):
@@ -1485,19 +1503,40 @@ def validate_commercial_clean_license(license_str: str) -> None:
         )
 
 
+def is_allowed_row_license(
+    row_lic: Any,
+    *,
+    required: bool = False,
+    exact_license: Optional[str] = None,
+) -> bool:
+    """Validate per-row license metadata against `COMMERCIAL_CLEAN_LICENSES`."""
+    lic = str(row_lic or "").strip()
+    if not lic:
+        return not required
+    if exact_license is not None:
+        return lic.lower() == exact_license.strip().lower()
+    allowed_upper = {x.upper() for x in COMMERCIAL_CLEAN_LICENSES}
+    return lic.upper() in allowed_upper
+
+
 def _load_commercial_clean_external_questions(
     max_total: int = 36000,
     seed: int = 42,
 ) -> Tuple[List[str], Dict[str, Dict[str, Any]]]:
-    """Load strictly commercial-clean (MIT / Apache-2.0 / BSD / CC0 / CC-BY; NO NC / NO SA) QA prompts from HF."""
+    """Load strictly commercial-clean (MIT / Apache-2.0 / BSD / CC0 / CC-BY; NO NC / NO SA) QA prompts from HF.
+
+    Excludes Wikipedia-derived ShareAlike datasets (`natural_questions`, `squad`, `hotpotqa`),
+    `mteb/scidocs` (`CC-BY-SA-4.0`), and `mteb/scifact` (`CC-BY-NC`).
+    """
     from datasets import load_dataset
 
     rng = random.Random(seed)
     specs = [
         ("allenai/qasper", None, "train", "refs/convert/parquet", "CC-BY-4.0", 4000, "qasper"),
-        ("qiaojin/PubMedQA", "pqa_artificial", "train", None, "MIT", 6000, "pubmedqa"),
-        ("mteb/scidocs", "queries", "queries", None, "CC-BY-4.0", 1000, "scidocs"),
-        ("sentence-transformers/natural-questions", None, "train", None, "Apache-2.0", 10000, "nq"),
+        ("qiaojin/PubMedQA", "pqa_artificial", "train", None, "MIT", 10000, "pubmedqa"),
+        ("nvidia/OpenCodeInstruct", None, "train", None, "CC-BY-4.0", 10000, "opencodeinstruct"),
+        ("nvidia/Nemotron-Science-v1", None, "RQA", None, "CC-BY-4.0", 6000, "nemotron_science_rqa"),
+        ("nvidia/Nemotron-Science-v1", None, "MCQ", None, "CC-BY-4.0", 6000, "nemotron_science_mcq"),
     ]
     for _ds_name, _cfg, _split, _rev, lic, _cap, _key in specs:
         validate_commercial_clean_license(lic)
@@ -1507,6 +1546,7 @@ def _load_commercial_clean_external_questions(
 
     for ds_name, cfg, split, rev, lic, cap, key in specs:
         loaded: List[str] = []
+        skipped_row_lic = 0
         try:
             load_kw: Dict[str, Any] = {"split": split, "streaming": True}
             if rev is not None:
@@ -1524,28 +1564,63 @@ def _load_commercial_clean_external_questions(
                     qs = str(row.get("question") or "").strip()
                     if 8 <= len(qs) <= 400:
                         loaded.append(qs)
-                elif key == "scidocs":
-                    qs = str(row.get("text") or "").strip()
+                elif key == "opencodeinstruct":
+                    if "license" in row and not is_allowed_row_license(row.get("license"), required=False):
+                        skipped_row_lic += 1
+                        continue
+                    qs = str(row.get("input") or row.get("question") or row.get("prompt") or "").strip()
                     if 8 <= len(qs) <= 400:
                         loaded.append(qs)
-                elif key == "nq":
-                    qs = str(row.get("query") or row.get("question") or "").strip()
-                    if 8 <= len(qs) <= 400:
-                        loaded.append(qs)
+                elif key in ("nemotron_science_rqa", "nemotron_science_mcq"):
+                    if not is_allowed_row_license(row.get("license"), required=True, exact_license="cc-by-4.0"):
+                        skipped_row_lic += 1
+                        continue
+                    msgs = row.get("messages") or []
+                    user_msg = ""
+                    if isinstance(msgs, list):
+                        for m in msgs:
+                            if isinstance(m, dict) and m.get("role") == "user":
+                                user_msg = str(m.get("content") or "").strip()
+                                break
+                    user_msg = user_msg.replace(
+                        "Solve the following problem. Make sure to put the answer (and only answer) inside \\boxed{}.",
+                        "",
+                    ).strip()
+                    if 8 <= len(user_msg) <= 400:
+                        loaded.append(user_msg)
                 if len(loaded) >= cap:
                     break
             if loaded:
                 ok_sources += 1
-            meta[key] = {"dataset": ds_name, "revision": rev, "license": lic, "count": len(loaded), "status": "ok"}
+            meta[key] = {
+                "dataset": ds_name,
+                "config": cfg,
+                "split": split,
+                "revision": rev,
+                "license": lic,
+                "count": len(loaded),
+                "skipped_non_ccby4_rows": skipped_row_lic,
+                "status": "ok",
+            }
             all_qs.extend(loaded)
-            print(f"[p52c] Loaded {len(loaded)} commercial-clean questions from {ds_name} ({lic}, rev={rev or 'main'})")
+            print(f"[p52e] Loaded {len(loaded)} commercial-clean questions from {ds_name} ({split}, {lic}, rev={rev or 'main'})")
         except Exception as exc:
-            meta[key] = {"dataset": ds_name, "revision": rev, "license": lic, "count": 0, "status": f"error: {exc}"}
-            print(f"[p52c] WARN: failed loading {ds_name}: {exc}")
+            meta[key] = {
+                "dataset": ds_name,
+                "config": cfg,
+                "split": split,
+                "revision": rev,
+                "license": lic,
+                "count": 0,
+                "skipped_non_ccby4_rows": skipped_row_lic,
+                "status": f"error: {exc}",
+            }
+            print(f"[p52e] WARN: failed loading {ds_name} ({split}): {exc}")
 
-    if ok_sources < 2 or len(all_qs) < 15000:
+    min_req = min(12000, max_total)
+    if ok_sources < 2 or len(all_qs) < min_req:
         raise RuntimeError(
-            f"Commercial-clean external QA fetch insufficient: ok_sources={ok_sources} (<2) or count={len(all_qs)} (<15000): {meta}"
+            f"Commercial-clean external QA fetch insufficient: ok_sources={ok_sources} (<2) or count={len(all_qs)} (<{min_req}): {meta}"
         )
     rng.shuffle(all_qs)
     return all_qs[:max_total], meta
@@ -1586,6 +1661,10 @@ def run_p52c(args: argparse.Namespace) -> Dict[str, Any]:
     corpus_emb = read_f32_matrix(Path(args.corpus_emb), dim=768, expected_rows=n_corpus)
     corpus_emb = corpus_emb / np.maximum(np.linalg.norm(corpus_emb, axis=1, keepdims=True), 1e-6)
     id_to_idx = {int(c["id"]): idx for idx, c in enumerate(corpus)}
+    tenant_ids = np.asarray(
+        [int(c["tenant_id"]) if c.get("tenant_id") is not None else -1 for c in corpus],
+        dtype=np.int64,
+    )
     repo_ids = np.asarray([int(c.get("repo_id", -1)) for c in corpus], dtype=np.int64)
     valid_from = np.asarray([int(c.get("valid_from_ts", 0)) for c in corpus], dtype=np.int64)
     valid_to = np.asarray([int(c.get("valid_to_ts", (1 << 62))) for c in corpus], dtype=np.int64)
@@ -1703,6 +1782,9 @@ def run_p52c(args: argparse.Namespace) -> Dict[str, Any]:
     print(f"[p52c] dev_mean_cos={dev_mean_cos:.5f} train_elapsed_s={train_elapsed_s}s")
 
     eval_results: Dict[str, Dict[str, Any]] = {}
+    skipped_missing_gold_queries: Dict[str, int] = {}
+    partial_missing_gold_ids: Dict[str, int] = {}
+    allow_missing_gold = bool(getattr(args, "allow_missing_eval_gold", False))
     for scope_mode in ("no_prefix_strict", "scoped_prefix"):
         per_arm: Dict[str, List[Tuple[str, float, float, float]]] = {
             "A_dense": [],
@@ -1710,15 +1792,29 @@ def run_p52c(args: argparse.Namespace) -> Dict[str, Any]:
             "E_dense_bidir_l8": [],
             "F_hybrid_det": [],
         }
+        skipped_q = 0
+        partial_missing = 0
         for qi, q in enumerate(eval_rows):
             dom = str(q.get("domain", "unknown"))
-            gold_idxs = [id_to_idx[int(g)] for g in q["gold_ids"] if int(g) in id_to_idx]
+            raw_gold = [int(g) for g in q["gold_ids"]]
+            gold_idxs = [id_to_idx[g] for g in raw_gold if g in id_to_idx]
+            missing_cnt = len(raw_gold) - len(gold_idxs)
+            if missing_cnt > 0:
+                partial_missing += missing_cnt
+                if not allow_missing_gold:
+                    raise RuntimeError(
+                        f"Eval query {q.get('id', qi)} has {missing_cnt}/{len(raw_gold)} gold_ids missing from corpus. "
+                        "Pass --allow-missing-eval-gold to allow explicitly (denominator stays full len(raw_gold))."
+                    )
             if not gold_idxs:
+                skipped_q += 1
                 continue
+            full_gold_n = len(set(raw_gold))
             q_repo = int(q["repo_id"]) if q.get("repo_id") is not None else None
             q_asof = int(q["as_of_ts"]) if q.get("as_of_ts") is not None else None
+            q_tenant = int(q["tenant_id"]) if q.get("tenant_id") is not None else None
             q_pref = str(q.get("symbol_prefix") or "") if scope_mode == "scoped_prefix" else None
-            allowed = _build_allowed_mask(repo_ids, valid_from, valid_to, is_active, symbol_paths, q_repo, q_asof, q_pref)
+            allowed = _build_allowed_mask(repo_ids, valid_from, valid_to, is_active, symbol_paths, q_repo, q_asof, q_pref, tenant_ids=tenant_ids, q_tenant_id=q_tenant)
 
             det_terms: Dict[str, float] = {}
             for t in code_aware_tokenize(eval_q_texts[qi]):
@@ -1726,14 +1822,16 @@ def run_p52c(args: argparse.Namespace) -> Dict[str, Any]:
             bm_det = bm25.score_terms(det_terms, allowed, top_k=100)
 
             a_d = _dense_topk(eval_p2c_vecs[qi], corpus_emb, allowed, top_k=100)
-            per_arm["A_dense"].append((dom, *_compute_retrieval_metrics([i for i, _ in a_d], gold_idxs)))
+            per_arm["A_dense"].append((dom, *_compute_retrieval_metrics([i for i, _ in a_d], gold_idxs, total_gold_count=full_gold_n)))
             a_h = rrf_fuse_rankings([a_d, bm_det], weights=[1.0, 1.0], k=60, top_n=20)
-            per_arm["A_hybrid"].append((dom, *_compute_retrieval_metrics(a_h, gold_idxs)))
+            per_arm["A_hybrid"].append((dom, *_compute_retrieval_metrics(a_h, gold_idxs, total_gold_count=full_gold_n)))
 
             e_d = _dense_topk(eval_e_vecs[qi], corpus_emb, allowed, top_k=100)
-            per_arm["E_dense_bidir_l8"].append((dom, *_compute_retrieval_metrics([i for i, _ in e_d], gold_idxs)))
+            per_arm["E_dense_bidir_l8"].append((dom, *_compute_retrieval_metrics([i for i, _ in e_d], gold_idxs, total_gold_count=full_gold_n)))
             f_det = rrf_fuse_rankings([e_d, bm_det], weights=[1.0, 1.0], k=60, top_n=20)
-            per_arm["F_hybrid_det"].append((dom, *_compute_retrieval_metrics(f_det, gold_idxs)))
+            per_arm["F_hybrid_det"].append((dom, *_compute_retrieval_metrics(f_det, gold_idxs, total_gold_count=full_gold_n)))
+        skipped_missing_gold_queries[scope_mode] = skipped_q
+        partial_missing_gold_ids[scope_mode] = partial_missing
         eval_results[scope_mode] = {arm: _eval_arm_summary(arm, vals) for arm, vals in per_arm.items()}
 
     strict = eval_results["no_prefix_strict"]
@@ -1760,10 +1858,16 @@ def run_p52c(args: argparse.Namespace) -> Dict[str, Any]:
         "num_layers": 2,
         "out_dim": 768,
         "active_params": n_params,
+        "license_audit": "commercial_clean_only",
+        "excluded_licenses": ["CC-BY-SA", "CC-BY-NC"],
     }, out_dir / "bidirectional_emitter_l8.pt")
 
     report = {
         "version": str(args.version_tag),
+        "license_audit": "commercial_clean_only",
+        "excluded_licenses": ["CC-BY-SA", "CC-BY-NC"],
+        "skipped_missing_gold_queries": skipped_missing_gold_queries,
+        "partial_missing_gold_ids": partial_missing_gold_ids,
         "elapsed_s": round(time.time() - t0, 1),
         "train_elapsed_s": train_elapsed_s,
         "active_params": n_params,
@@ -1816,6 +1920,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--bidirectional-distill", action="store_true")
     p.add_argument("--report-name", default="p52c_bidirectional_emitter_report.json")
     p.add_argument("--version-tag", default="p5.2c_bidirectional_l8_universal_emitter")
+    p.add_argument("--allow-missing-eval-gold", action="store_true", help="Explicitly skip eval queries missing all gold_ids in corpus")
     p.add_argument("--seed", type=int, default=42)
     return p
 

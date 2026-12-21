@@ -17,6 +17,11 @@ use mongreldb_core::{
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::error::{MindfallError, Result};
+use crate::literal_handoff::{
+    decide_multi_hop_refresh, execute_literal_handoff, verify_post_handoff_prefix,
+    LiteralHandoffPlan, RefreshDecision, RefreshPolicy, RefreshSignals,
+};
+use crate::literal_vm::{AuthorizedLiteralSource, LiteralVmOp};
 use crate::protocol::{
     extract_next_control_span, format_error_result, has_partial_control_tag, MemoryControlOp,
     ProtocolContext, ProtocolExecutor, ProtocolOutcome, QueryMode,
@@ -141,6 +146,8 @@ pub trait LlamaBackend: Send {
     fn last_usage(&self) -> Option<(usize, usize)> {
         None
     }
+    /// Optional per-turn override for `max_tokens` per generation step (used by `--serve`).
+    fn set_max_tokens_per_step(&mut self, _max_tokens: Option<usize>) {}
 }
 
 fn current_wall_clock_ns() -> i64 {
@@ -296,6 +303,8 @@ pub struct TriPiConfig {
     pub profile: Option<String>,
     /// Max tokens requested per TriPi generation step.
     pub max_tokens_per_step: usize,
+    /// Optional repetition penalty forwarded to `tripi-server` when explicitly configured.
+    pub repeat_penalty: Option<f32>,
     /// Extra raw CLI arguments forwarded to `tripi-cli`.
     pub extra_cli_args: Vec<String>,
 }
@@ -325,6 +334,7 @@ impl TriPiConfig {
             npu_cache_path: None,
             profile: Some("nemotron-bolt-e4b-accel-spec".into()),
             max_tokens_per_step: 512,
+            repeat_penalty: None,
             extra_cli_args: Vec::new(),
         }
     }
@@ -415,6 +425,7 @@ pub struct TriPiBackend {
     needs_generation: bool,
     kv_pos: usize,
     step_count: usize,
+    turn_max_tokens_override: Option<usize>,
 }
 
 impl TriPiBackend {
@@ -446,6 +457,7 @@ impl TriPiBackend {
             needs_generation: false,
             kv_pos: 0,
             step_count: 0,
+            turn_max_tokens_override: None,
         }
     }
 
@@ -484,10 +496,19 @@ impl TriPiBackend {
     }
 
     fn fetch_next_chunk(&mut self) -> Result<String> {
+        let effective_max_tokens = match self.turn_max_tokens_override {
+            Some(budget) => budget.saturating_sub(self.accum_completion_tokens),
+            None => self.config.max_tokens_per_step,
+        };
+        if self.turn_max_tokens_override.is_some() && effective_max_tokens == 0 {
+            return Ok(String::new());
+        }
         self.step_count += 1;
         match self.config.mode.clone() {
             TriPiMode::Cli { binary, .. } => {
-                let args = self.config.build_cli_args(&self.context)?;
+                let mut cli_cfg = self.config.clone();
+                cli_cfg.max_tokens_per_step = effective_max_tokens;
+                let args = cli_cfg.build_cli_args(&self.context)?;
                 let output = Command::new(&binary).args(&args).output().map_err(|e| {
                     MindfallError::Runtime(format!(
                         "failed to spawn tripi-cli '{}': {e}",
@@ -556,7 +577,7 @@ impl TriPiBackend {
                     );
                     let mut obj = serde_json::json!({
                         "prompt": inline_prompt,
-                        "max_tokens": self.config.max_tokens_per_step,
+                        "max_tokens": effective_max_tokens,
                         "temperature": 0.0,
                         "stream": false,
                         "pin_prefix": self.config.pin_prefix,
@@ -568,6 +589,9 @@ impl TriPiBackend {
                             "<|im_end|>"
                         ]
                     });
+                    if let Some(rp) = self.config.repeat_penalty {
+                        obj["repeat_penalty"] = serde_json::json!(rp);
+                    }
                     if let Some(m) = effective_model.as_deref().filter(|s| !s.is_empty()) {
                         obj["model"] = serde_json::Value::String(m.to_string());
                     }
@@ -593,7 +617,7 @@ impl TriPiBackend {
                             };
                             let mut obj = serde_json::json!({
                                 "messages": msgs,
-                                "max_tokens": self.config.max_tokens_per_step,
+                                "max_tokens": effective_max_tokens,
                                 "temperature": 0.0,
                                 "stream": false,
                                 "enable_thinking": false,
@@ -601,6 +625,9 @@ impl TriPiBackend {
                                 "conversation_id": self.session_conversation_id,
                                 "stop": ["</mem_query>"]
                             });
+                            if let Some(rp) = self.config.repeat_penalty {
+                                obj["repeat_penalty"] = serde_json::json!(rp);
+                            }
                             if let Some(m) = effective_model.as_deref().filter(|s| !s.is_empty()) {
                                 obj["model"] = serde_json::Value::String(m.to_string());
                             }
@@ -609,13 +636,16 @@ impl TriPiBackend {
                         TriPiServerEndpoint::Completions => {
                             let mut obj = serde_json::json!({
                                 "prompt": self.context,
-                                "max_tokens": self.config.max_tokens_per_step,
+                                "max_tokens": effective_max_tokens,
                                 "temperature": 0.0,
                                 "stream": false,
                                 "pin_prefix": self.config.pin_prefix,
                                 "conversation_id": self.session_conversation_id,
                                 "stop": ["</mem_query>"]
                             });
+                            if let Some(rp) = self.config.repeat_penalty {
+                                obj["repeat_penalty"] = serde_json::json!(rp);
+                            }
                             if let Some(m) = effective_model.as_deref().filter(|s| !s.is_empty()) {
                                 obj["model"] = serde_json::Value::String(m.to_string());
                             }
@@ -1056,6 +1086,10 @@ impl LlamaBackend for TriPiBackend {
             None
         }
     }
+
+    fn set_max_tokens_per_step(&mut self, max_tokens: Option<usize>) {
+        self.turn_max_tokens_override = max_tokens;
+    }
 }
 
 /// Configuration for `MindfallRuntime`.
@@ -1105,6 +1139,8 @@ pub struct RuntimeConfig {
     pub verify_post_generation: bool,
     /// When `true`, record citation utility feedback via EMA without double-counting `access_count` (P1.10).
     pub record_utility_feedback: bool,
+    /// Optional adaptive multi-hop refresh policy (P5.12).
+    pub refresh_policy: Option<RefreshPolicy>,
 }
 
 impl Default for RuntimeConfig {
@@ -1131,6 +1167,7 @@ impl Default for RuntimeConfig {
             enable_ordinal_aliases: false,
             verify_post_generation: false,
             record_utility_feedback: false,
+            refresh_policy: None,
         }
     }
 }
@@ -1219,6 +1256,40 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
     /// requests and before replaying full REPL history).
     pub fn reset_backend(&mut self) -> Result<()> {
         self.backend.reset_kv()
+    }
+
+    /// Execute a verified atomic literal-copy handoff strictly scoped to this runtime's
+    /// `(tenant_id, default_repo_id)` authority (P5.11).
+    pub fn execute_verified_literal_handoff(
+        &self,
+        prefix_text: &str,
+        continuation_delimiter: &str,
+        op: &LiteralVmOp,
+        sources: &[AuthorizedLiteralSource],
+    ) -> LiteralHandoffPlan {
+        execute_literal_handoff(
+            prefix_text,
+            continuation_delimiter,
+            op,
+            sources,
+            self.config.tenant_id,
+            self.config.default_repo_id,
+        )
+    }
+
+    /// Confirm the post-handoff continuation output did not mutate or truncate the committed literal span (P5.11).
+    pub fn verify_handoff_continuation(
+        &self,
+        plan: &LiteralHandoffPlan,
+        full_output: &str,
+    ) -> Result<()> {
+        verify_post_handoff_prefix(plan, full_output)
+    }
+
+    /// Evaluate whether the runtime should issue another retrieval/evidence refresh hop (P5.12).
+    pub fn evaluate_refresh_step(&self, signals: RefreshSignals) -> RefreshDecision {
+        let policy = self.config.refresh_policy.unwrap_or_default();
+        decide_multi_hop_refresh(&policy, &signals)
     }
 
     fn next_op_ts(&mut self) -> i64 {

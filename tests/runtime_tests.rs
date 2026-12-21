@@ -207,6 +207,7 @@ fn tripi_backend_cli_args_and_server_mid_stream_memory_loop() {
         npu_cache_path: None,
         profile: Some("nemotron-bolt-e4b-accel-spec".into()),
         max_tokens_per_step: 128,
+        repeat_penalty: None,
         extra_cli_args: Vec::new(),
     });
 
@@ -347,6 +348,7 @@ fn tripi_backend_chat_completions_auto_discovers_model_and_injects_mem_results()
         npu_cache_path: None,
         profile: Some("nemotron-bolt-e4b-accel-spec".into()),
         max_tokens_per_step: 128,
+        repeat_penalty: None,
         extra_cli_args: Vec::new(),
     });
 
@@ -434,6 +436,7 @@ fn tripi_backend_surfaces_http_error_body_detail() {
         npu_cache_path: None,
         profile: None,
         max_tokens_per_step: 64,
+        repeat_penalty: None,
         extra_cli_args: Vec::new(),
     });
     let mut rt = MindfallRuntime::new(store, backend, None, RuntimeConfig::default());
@@ -617,6 +620,7 @@ fn tripi_backend_uses_gemma4_inline_continuation_and_reports_real_usage() {
         npu_cache_path: None,
         profile: None,
         max_tokens_per_step: 128,
+        repeat_penalty: None,
         extra_cli_args: Vec::new(),
     });
     backend.set_chat_history(
@@ -738,6 +742,7 @@ fn tripi_length_truncated_control_tag_does_not_execute_write_and_sanitizes_answe
         npu_cache_path: None,
         profile: None,
         max_tokens_per_step: 64,
+        repeat_penalty: None,
         extra_cli_args: Vec::new(),
     });
     let mut rt = MindfallRuntime::new(store, backend, Some(embedder), RuntimeConfig::default());
@@ -847,6 +852,7 @@ fn test_tripi_truncated_write_and_supersede_never_auto_close_at_eos() {
             npu_cache_path: None,
             profile: None,
             max_tokens_per_step: 64,
+            repeat_penalty: None,
             extra_cli_args: Vec::new(),
         })
     };
@@ -1055,6 +1061,7 @@ fn test_tripi_continuation_mode_inline_vs_fallback() {
         npu_cache_path: None,
         profile: None,
         max_tokens_per_step: 64,
+        repeat_penalty: None,
         extra_cli_args: Vec::new(),
     });
     assert_eq!(
@@ -1121,6 +1128,7 @@ fn test_tripi_continuation_mode_inline_vs_fallback() {
             npu_cache_path: None,
             profile: None,
             max_tokens_per_step: 64,
+            repeat_penalty: None,
             extra_cli_args: Vec::new(),
         });
         let mut rt = MindfallRuntime::new(store, backend, Some(embedder), RuntimeConfig::default());
@@ -1652,4 +1660,176 @@ fn test_audit_sanitize_final_answer_tag_boundary_and_provenance_budget() {
         "got {prov}"
     );
     assert!(!prov.contains(",15"), "budget overflow: {prov}");
+}
+
+#[test]
+fn runtime_wires_p511_literal_handoff_and_p512_refresh_policy() {
+    use mindfall::literal_handoff::{
+        LiteralHandoffState, RefreshDecision, RefreshPolicy, RefreshSignals,
+    };
+    use mindfall::literal_vm::{AuthorizedLiteralSource, LiteralVmOp};
+    use sha2::{Digest, Sha256};
+
+    let tmp = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(tmp.path(), 16).unwrap());
+    let backend = ScriptedLlamaBackend::from_script("ok");
+    let cfg = RuntimeConfig {
+        tenant_id: 7,
+        default_repo_id: 42,
+        refresh_policy: Some(RefreshPolicy {
+            entropy_threshold: 1.0,
+            novelty_threshold: 0.4,
+            min_cooldown_tokens: 4,
+            adaptive_enabled: true,
+        }),
+        ..Default::default()
+    };
+    let rt = MindfallRuntime::new(store, backend, None, cfg);
+
+    let body = "port=41827";
+    let digest: String = Sha256::digest(body.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let good_src = AuthorizedLiteralSource {
+        memory_id: 11,
+        tenant_id: 7,
+        repo_id: 42,
+        revision_ts: 100,
+        content: body.into(),
+        content_sha256: digest.clone(),
+    };
+    let op = LiteralVmOp::CopySpan {
+        memory_id: 11,
+        byte_start: 5,
+        byte_end: 10,
+        expected_sha256: digest.clone(),
+    };
+
+    let plan = rt.execute_verified_literal_handoff("port is ", ".", &op, &[good_src]);
+    assert_eq!(plan.state, LiteralHandoffState::VerifiedReady);
+    assert_eq!(plan.combined_text, "port is 41827.");
+    assert!(rt
+        .verify_handoff_continuation(&plan, "port is 41827. Confirmed.")
+        .is_ok());
+    assert!(rt
+        .verify_handoff_continuation(&plan, "port is 99999. Tampered.")
+        .is_err());
+
+    // Cross-tenant source must roll back strictly under runtime's tenant_id=7 authority.
+    let foreign_src = AuthorizedLiteralSource {
+        memory_id: 11,
+        tenant_id: 99,
+        repo_id: 42,
+        revision_ts: 100,
+        content: body.into(),
+        content_sha256: digest,
+    };
+    let rb = rt.execute_verified_literal_handoff("port is ", ".", &op, &[foreign_src]);
+    assert_eq!(rb.state, LiteralHandoffState::RolledBack);
+    assert_eq!(rb.combined_text, "port is ");
+    assert!(rb.rollback_reason.is_some());
+
+    // P5.12 refresh hook honors RuntimeConfig.refresh_policy.
+    let dec = rt.evaluate_refresh_step(RefreshSignals {
+        current_hop: 0,
+        max_hops: 3,
+        token_entropy: 0.3,
+        novelty_score: 0.6,
+        tokens_since_last_refresh: 5,
+        fixed_cadence_tokens: 10,
+    });
+    assert!(matches!(dec, RefreshDecision::Refresh { .. }));
+    let cool = rt.evaluate_refresh_step(RefreshSignals {
+        current_hop: 0,
+        max_hops: 3,
+        token_entropy: 2.0,
+        novelty_score: 0.9,
+        tokens_since_last_refresh: 2,
+        fixed_cadence_tokens: 10,
+    });
+    assert!(matches!(cool, RefreshDecision::Skip { .. }));
+}
+
+#[test]
+fn tripi_backend_repeat_penalty_and_per_turn_max_tokens_budget() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured_bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured_bodies);
+
+    let handle = thread::spawn(move || {
+        let replies = [
+            serde_json::json!({
+                "choices": [{"text": "<mem_query mode=\"hybrid\">alpha</mem_query>", "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 12}
+            }),
+            serde_json::json!({
+                "choices": [{"text": "Final answer.", "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 25, "completion_tokens": 8}
+            }),
+        ];
+        for reply in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_full_http_request(&mut stream);
+            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+            let parsed: serde_json::Value = serde_json::from_str(body_str).unwrap();
+            cap_clone.lock().unwrap().push(parsed);
+            let resp_body = reply.to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    let mut backend = TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: "127.0.0.1".into(),
+            port,
+            model_name: "bolt".into(),
+        },
+        server_endpoint: TriPiServerEndpoint::Completions,
+        system_prompt: None,
+        pin_prefix: false,
+        conversation_id: None,
+        drafter_path: None,
+        drafter_k: None,
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: None,
+        max_tokens_per_step: 512,
+        repeat_penalty: Some(1.08),
+        extra_cli_args: Vec::new(),
+    });
+    // Per-turn override must survive reset_kv() and decrement across multi-hop steps.
+    backend.set_max_tokens_per_step(Some(20));
+    backend.reset_kv().unwrap();
+
+    let mut rt = MindfallRuntime::new(store, backend, Some(embedder), RuntimeConfig::default());
+    let _out = rt.run_turn("find alpha").unwrap();
+    handle.join().unwrap();
+
+    let bodies = captured_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0]["max_tokens"].as_u64(), Some(20));
+    assert!((bodies[0]["repeat_penalty"].as_f64().unwrap() - 1.08).abs() < 1e-4);
+    assert_eq!(
+        bodies[1]["max_tokens"].as_u64(),
+        Some(8),
+        "remaining budget must decrement from 20 - 12 = 8 on hop 2"
+    );
+    // Budget exhausted (12 + 8 == 20): a 3rd step must return empty without hitting network.
+    assert_eq!(rt.backend_mut().sample_next_token().unwrap(), None);
 }

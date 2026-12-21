@@ -201,3 +201,131 @@ pub fn decide_multi_hop_refresh(
         }
     }
 }
+
+/// One step of a recorded multi-hop entropy/novelty trace for P5.12 policy replay.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RefreshTraceStep {
+    pub token_entropy: f32,
+    pub novelty_score: f32,
+    pub tokens_elapsed: usize,
+    pub is_true_evidence_need: bool,
+}
+
+/// Deterministic summary comparing adaptive vs fixed-cadence refresh under matched hop budget.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RefreshReplaySummary {
+    pub total_steps: usize,
+    pub hops_used: usize,
+    pub true_needs_total: usize,
+    pub true_needs_caught: usize,
+    pub recall_of_needs: Option<f64>,
+    pub precision_of_refreshes: Option<f64>,
+}
+
+/// Replay a recorded trajectory through `decide_multi_hop_refresh` under a fixed `max_hops` budget.
+pub fn replay_refresh_trace(
+    policy: &RefreshPolicy,
+    max_hops: usize,
+    fixed_cadence_tokens: usize,
+    trace: &[RefreshTraceStep],
+) -> RefreshReplaySummary {
+    let mut hops_used = 0usize;
+    let mut tokens_since_last = 0usize;
+    let mut true_needs_total = 0usize;
+    let mut true_needs_caught = 0usize;
+
+    for step in trace {
+        if step.is_true_evidence_need {
+            true_needs_total += 1;
+        }
+        tokens_since_last = tokens_since_last.saturating_add(step.tokens_elapsed.max(1));
+        let signals = RefreshSignals {
+            current_hop: hops_used,
+            max_hops,
+            token_entropy: step.token_entropy,
+            novelty_score: step.novelty_score,
+            tokens_since_last_refresh: tokens_since_last,
+            fixed_cadence_tokens,
+        };
+        if matches!(
+            decide_multi_hop_refresh(policy, &signals),
+            RefreshDecision::Refresh { .. }
+        ) {
+            hops_used += 1;
+            tokens_since_last = 0;
+            if step.is_true_evidence_need {
+                true_needs_caught += 1;
+            }
+        }
+    }
+
+    let recall_of_needs =
+        (true_needs_total > 0).then(|| true_needs_caught as f64 / true_needs_total as f64);
+    let precision_of_refreshes =
+        (hops_used > 0).then(|| true_needs_caught as f64 / hops_used as f64);
+    RefreshReplaySummary {
+        total_steps: trace.len(),
+        hops_used,
+        true_needs_total,
+        true_needs_caught,
+        recall_of_needs,
+        precision_of_refreshes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_replay_refresh_trace_adaptive_beats_fixed_cadence_on_sparse_spikes() {
+        // 30-step trajectory with 3 sparse evidence-need spikes at steps 10, 21, 29.
+        let mut trace: Vec<RefreshTraceStep> = (0..30)
+            .map(|_| RefreshTraceStep {
+                token_entropy: 0.4,
+                novelty_score: 0.05,
+                tokens_elapsed: 1,
+                is_true_evidence_need: false,
+            })
+            .collect();
+        for idx in [9usize, 20, 28] {
+            trace[idx] = RefreshTraceStep {
+                token_entropy: 1.8,
+                novelty_score: 0.72,
+                tokens_elapsed: 1,
+                is_true_evidence_need: true,
+            };
+        }
+
+        let adaptive_policy = RefreshPolicy {
+            entropy_threshold: 1.25,
+            novelty_threshold: 0.35,
+            min_cooldown_tokens: 6,
+            adaptive_enabled: true,
+        };
+        let fixed_policy = RefreshPolicy {
+            adaptive_enabled: false,
+            min_cooldown_tokens: 6,
+            ..adaptive_policy
+        };
+
+        let adaptive = replay_refresh_trace(&adaptive_policy, 3, 10, &trace);
+        let fixed = replay_refresh_trace(&fixed_policy, 3, 10, &trace);
+
+        assert_eq!(adaptive.hops_used, 3);
+        assert_eq!(adaptive.true_needs_caught, 3);
+        assert_eq!(adaptive.recall_of_needs, Some(1.0));
+        assert_eq!(adaptive.precision_of_refreshes, Some(1.0));
+
+        assert_eq!(fixed.hops_used, 3);
+        assert!(
+            adaptive.true_needs_caught > fixed.true_needs_caught,
+            "adaptive={adaptive:?} should catch strictly more sparse spikes than fixed={fixed:?}"
+        );
+        assert!(adaptive.precision_of_refreshes.unwrap() > fixed.precision_of_refreshes.unwrap());
+
+        let empty = replay_refresh_trace(&adaptive_policy, 3, 10, &[]);
+        assert_eq!(empty.recall_of_needs, None);
+        assert_eq!(empty.precision_of_refreshes, None);
+    }
+}
