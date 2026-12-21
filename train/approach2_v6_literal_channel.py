@@ -2932,7 +2932,12 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
                 ),
             }
 
-        res_metrics["gate_verdict"] = check_v6_pass_gates(res_metrics, require_defense_in_depth=True)
+        gv = check_v6_pass_gates(res_metrics, require_defense_in_depth=True)
+        if "four_cell_sibling_probe" in res_metrics:
+            fc_ok = bool(res_metrics["four_cell_sibling_probe"].get("four_cell_passed"))
+            gv["gates"]["four_cell_bidirectional_matrix"] = fc_ok
+            gv["all_passed"] = bool(gv["all_passed"] and fc_ok)
+        res_metrics["gate_verdict"] = gv
         return res_metrics
 
     report_path = out_dir / "trial2_v6_literal_channel_report.json"

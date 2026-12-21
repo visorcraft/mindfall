@@ -1064,33 +1064,8 @@ fn main() {
         || cli.serve.is_some();
 
     let run_verify_ledger = || -> bool {
-        if !db_path.exists() {
-            eprintln!(
-                "verify-ledger error: db path '{}' does not exist",
-                db_path.display()
-            );
-            return false;
-        }
-        let ledger_file = db_path.join(mindfall::ledger::TURN_LEDGER_FILENAME);
-        if !ledger_file.exists() {
-            eprintln!(
-                "verify-ledger error: missing ledger file '{}'",
-                ledger_file.display()
-            );
-            return false;
-        }
-        let head_file = db_path.join(mindfall::ledger::TURN_LEDGER_HEAD_FILENAME);
-        let head_present = head_file.exists();
-        match TurnLedger::open(&db_path, None).and_then(|l| l.verify_chain()) {
-            Ok(rep) => {
-                if rep.entries_verified > 0 && !head_present {
-                    eprintln!(
-                        "verify-ledger error: missing head file '{}' for non-empty ledger ({} entries)",
-                        head_file.display(),
-                        rep.entries_verified
-                    );
-                    return false;
-                }
+        match TurnLedger::verify_existing_dir(&db_path, None) {
+            Ok((rep, head_present)) => {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
@@ -1325,6 +1300,7 @@ fn main() {
         } else {
             default_canary_20_questions()
         };
+        let turn_snapshot = store.begin_turn_snapshot();
         let ctx = ProtocolContext {
             tenant_id: cli.tenant_id,
             default_repo_id: cli.repo_id,
@@ -1333,6 +1309,7 @@ fn main() {
             touch_stats_on_query: false,
             allow_mutations: false,
             allow_retire: false,
+            read_snapshot: Some(turn_snapshot.snapshot()),
             ..Default::default()
         };
         let report =

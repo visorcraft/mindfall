@@ -811,16 +811,21 @@ pub fn sync_repo_structural_with_edges(
     )?;
 
     let mut active_by_sym: BTreeMap<String, MemoryRecord> = BTreeMap::new();
-    let mut active_by_body_sha: HashMap<String, MemoryRecord> = HashMap::new();
+    let mut active_by_body_sha: HashMap<String, Vec<MemoryRecord>> = HashMap::new();
     for row in &existing_rows {
         if let Some(rec) = MemoryRecord::from_row(row) {
             if rec.memory_kind == "code" || rec.memory_kind == "file" {
-                let body = rec
-                    .content
-                    .split_once('\n')
-                    .map(|(_, b)| b)
-                    .unwrap_or(&rec.content);
-                active_by_body_sha.insert(content_sha256_hex(body), rec.clone());
+                if rec.memory_kind == "code" {
+                    let body = rec
+                        .content
+                        .split_once('\n')
+                        .map(|(_, b)| b)
+                        .unwrap_or(&rec.content);
+                    active_by_body_sha
+                        .entry(content_sha256_hex(body))
+                        .or_default()
+                        .push(rec.clone());
+                }
                 active_by_sym.insert(rec.symbol_path.clone(), rec);
             }
         }
@@ -933,7 +938,10 @@ pub fn sync_repo_structural_with_edges(
         }
     }
 
+    let mut consumed_rename_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut chunk_owner_rels: Vec<(String, String)> = Vec::with_capacity(desired_chunks.len());
     for (rel_str, ch) in desired_chunks {
+        chunk_owner_rels.push((rel_str.clone(), ch.symbol_path.clone()));
         let body = ch
             .content
             .split_once('\n')
@@ -950,11 +958,20 @@ pub fn sync_repo_structural_with_edges(
             embed_texts_batch.push((rel_str, ch, Some(existing.clone()), false));
             continue;
         }
-        // Check rename continuity via matching body SHA-256 on a disappeared symbol.
-        if let Some(prev) = active_by_body_sha.get(&body_sha) {
-            if !desired_syms.contains(&prev.symbol_path) {
-                embed_texts_batch.push((rel_str, ch, Some(prev.clone()), true));
-                continue;
+        // Check rename continuity via unique 1:1 matching body SHA-256 on a disappeared code symbol
+        // (disabled during incomplete scans to avoid misclassifying unreadable files as renames).
+        if !incomplete_scan {
+            if let Some(cands) = active_by_body_sha.get(&body_sha) {
+                let mut disappeared = cands.iter().filter(|c| {
+                    !desired_syms.contains(&c.symbol_path) && !consumed_rename_ids.contains(&c.id)
+                });
+                if let Some(first) = disappeared.next() {
+                    if disappeared.next().is_none() {
+                        consumed_rename_ids.insert(first.id);
+                        embed_texts_batch.push((rel_str, ch, Some(first.clone()), true));
+                        continue;
+                    }
+                }
             }
         }
         embed_texts_batch.push((rel_str, ch, None, false));
@@ -981,7 +998,7 @@ pub fn sync_repo_structural_with_edges(
             )));
         }
         embeddings_computed += vecs.len();
-        for ((rel_str, ch, prev_opt, is_rename), dense) in batch.iter().zip(vecs) {
+        for ((_rel_str, ch, prev_opt, is_rename), dense) in batch.iter().zip(vecs) {
             let new_id = store.next_memory_id();
             let lineage = prev_opt
                 .as_ref()
@@ -1016,10 +1033,15 @@ pub fn sync_repo_structural_with_edges(
                 chunks_inserted += 1;
             }
             sym_to_id.insert(ch.symbol_path.clone(), new_id);
-            if let Some(&fid) = file_node_ids.get(rel_str) {
-                push_edge(fid, new_id, "defines");
-                push_edge(new_id, fid, "parent_of");
-            }
+        }
+    }
+
+    // Build complete desired structural topology from ALL resolved chunks (unchanged + new + renamed)
+    // so clean re-syncs preserve existing `defines` / `parent_of` edges instead of closing them.
+    for (rel_str, sym_path) in &chunk_owner_rels {
+        if let (Some(&fid), Some(&cid)) = (file_node_ids.get(rel_str), sym_to_id.get(sym_path)) {
+            push_edge(fid, cid, "defines");
+            push_edge(cid, fid, "parent_of");
         }
     }
 
@@ -1128,6 +1150,11 @@ pub fn sync_repo_structural_with_edges(
             continue;
         };
         let kind = String::from_utf8_lossy(kind_b).into_owned();
+        // Only reconcile sync-owned structural relationships; preserve historical
+        // `supersedes` links and any independently authored edge kinds.
+        if !matches!(kind.as_str(), "defines" | "parent_of" | "imports") {
+            continue;
+        }
         let vf = match row.columns.get(&edge_col::VALID_FROM_TS) {
             Some(Value::Int64(v)) => *v,
             _ => now_ns,

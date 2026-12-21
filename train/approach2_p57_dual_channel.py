@@ -771,6 +771,8 @@ def _run_locked_120_suite(
     top_k: int = 3,
     max_doc_tokens: int = 512,
     max_new_tokens: int = 96,
+    use_chat_template: bool = False,
+    trace_out_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     corpus_recs = list(iter_jsonl(corpus_path))
     emb = read_f32_matrix(corpus_emb_path, dim=768, expected_rows=len(corpus_recs))
@@ -779,13 +781,14 @@ def _run_locked_120_suite(
 
     # Retrieve strict NO-PREFIX top-K once per query so all 4 arms share identical evidence!
     prepared: List[Dict[str, Any]] = []
-    for gold in locked_rows:
+    for idx, gold in enumerate(locked_rows):
         q_txt = str(gold.get("query_text") or "")
         if not q_txt and gold.get("messages"):
             for m in gold["messages"]:
                 if m.get("role") == "user":
                     q_txt = str(m.get("content") or "")
                     break
+        t_ret0 = time.perf_counter()
         q_vec = embed_fn(q_txt)
         def_repo = str(gold["repo_id"]) if gold.get("repo_id") is not None else None
         q_tenant = str(gold["tenant_id"]) if gold.get("tenant_id") is not None else None
@@ -801,19 +804,57 @@ def _run_locked_120_suite(
             prefix=None,
             tenant_id=q_tenant,
         )
+        ret_ms = (time.perf_counter() - t_ret0) * 1000.0
         chunks = [f"[mem:{h['id']}] {str(h.get('content') or '')}" for h in hits]
         doc_joined = "\n\n".join(chunks) if chunks else ""
         # Cap doc tokens strictly to max_doc_tokens
+        retained_doc_toks = 0
         if doc_joined:
-            d_toks = tokenizer(doc_joined, add_special_tokens=False).input_ids[:max_doc_tokens]
-            doc_joined = tokenizer.decode(d_toks, skip_special_tokens=True)
-        prepared.append({"gold": gold, "q_txt": q_txt, "doc_txt": doc_joined, "hit_ids": [h.get("id") for h in hits]})
+            d_toks = tokenizer(doc_joined, add_special_tokens=False).input_ids
+            if len(d_toks) > max_doc_tokens:
+                d_toks = d_toks[:max_doc_tokens]
+                doc_joined = tokenizer.decode(d_toks, skip_special_tokens=True)
+            retained_doc_toks = len(d_toks)
+        prepared.append({
+            "id": gold.get("id", idx),
+            "gold": gold,
+            "q_txt": q_txt,
+            "doc_txt": doc_joined,
+            "hit_ids": [h.get("id") for h in hits],
+            "retained_doc_tokens": retained_doc_toks,
+            "retrieval_ms": ret_ms,
+        })
+
+    def _build_chat_ids(doc_txt: str, q_txt: str) -> List[int]:
+        sys_txt = (
+            "You are a grounded coding and reasoning assistant. Answer strictly from the provided "
+            "memory snippets, preserve exact symbol names/values, cite supporting snippets as [mem:<id>], "
+            "and say you have insufficient evidence when the snippets do not answer the question."
+        )
+        user_txt = (
+            f"Memory snippets:\n{doc_txt}\n\nQuestion: {q_txt}"
+            if doc_txt
+            else f"Question: {q_txt}"
+        )
+        try:
+            rendered = tokenizer.apply_chat_template(
+                [{"role": "system", "content": sys_txt}, {"role": "user", "content": user_txt}],
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+            return [int(x) for x in tokenizer(rendered, add_special_tokens=False).input_ids]
+        except Exception:
+            return [int(x) for x in tokenizer(f"{sys_txt}\n\n{user_txt}\nAnswer:", add_special_tokens=True).input_ids]
 
     out: Dict[str, Any] = {
         "top_k": top_k,
         "max_doc_tokens": max_doc_tokens,
         "max_new_tokens": max_new_tokens,
+        "use_chat_template": use_chat_template,
         "retrieval_scope": "no_prefix_strict_hybrid",
+        "mean_retrieval_ms": round(sum(x["retrieval_ms"] for x in prepared) / max(1, len(prepared)), 2),
+        "mean_retained_doc_tokens": round(sum(x["retained_doc_tokens"] for x in prepared) / max(1, len(prepared)), 1),
         "arms": {},
     }
 
@@ -824,36 +865,48 @@ def _run_locked_120_suite(
         ("locked_arm3_mongrel_kv_top17_23_int8", "mongrel_kv", 8),
     )
 
+    trace_rows: List[Dict[str, Any]] = []
     for arm_name, arm_mode, q_bits in arms_cfg:
         scores: List[Dict[str, Any]] = []
         lats: List[float] = []
+        kv_lats: List[float] = []
+        gen_lats: List[float] = []
         for item in prepared:
             gold = item["gold"]
             q_txt = item["q_txt"]
             doc_txt = item["doc_txt"]
             t0 = time.perf_counter()
+            kv_ms = 0.0
+            gen_ms = 0.0
             if arm_mode == "mem_off" or not doc_txt:
                 controller.set_off()
-                p_ids = torch.tensor(
-                    [tokenizer(_build_question_prompt(q_txt), add_special_tokens=True).input_ids],
-                    dtype=torch.long,
-                    device=device,
-                )
+                raw_ids = _build_chat_ids("", q_txt) if use_chat_template else tokenizer(_build_question_prompt(q_txt), add_special_tokens=True).input_ids
+                p_ids = torch.tensor([raw_ids], dtype=torch.long, device=device)
+                t_g0 = time.perf_counter()
                 pred, _ = greedy_generate_with_mongrel_kv(
                     base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens
                 )
+                gen_ms = (time.perf_counter() - t_g0) * 1000.0
             elif arm_mode == "prompt_text_rag":
                 controller.set_off()
-                d_ids, q_ids = build_paired_token_ids(tokenizer, doc_txt, q_txt)
-                p_ids = torch.tensor([d_ids + q_ids], dtype=torch.long, device=device)
+                if use_chat_template:
+                    p_ids = torch.tensor([_build_chat_ids(doc_txt, q_txt)], dtype=torch.long, device=device)
+                else:
+                    d_ids, q_ids = build_paired_token_ids(tokenizer, doc_txt, q_txt)
+                    p_ids = torch.tensor([d_ids + q_ids], dtype=torch.long, device=device)
+                t_g0 = time.perf_counter()
                 pred, _ = greedy_generate_with_mongrel_kv(
                     base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens
                 )
+                gen_ms = (time.perf_counter() - t_g0) * 1000.0
             else:
                 d_ids, q_ids = build_paired_token_ids(tokenizer, doc_txt, q_txt)
+                t_k0 = time.perf_counter()
                 pages_raw, d_len = extract_doc_kv_pages_from_ids(
                     base_model, controller, d_ids, str(device), scope_layers
                 )
+                kv_ms = (time.perf_counter() - t_k0) * 1000.0
+                t_g0 = time.perf_counter()
                 pred = _generate_with_scope_kv(
                     base_model=base_model,
                     controller=controller,
@@ -866,15 +919,37 @@ def _run_locked_120_suite(
                     device=device,
                     max_new_tokens=max_new_tokens,
                 )
+                gen_ms = (time.perf_counter() - t_g0) * 1000.0
             lats.append((time.perf_counter() - t0) * 1000.0)
-            scores.append(_score_locked_answer(gold, pred))
+            kv_lats.append(kv_ms)
+            gen_lats.append(gen_ms)
+            sc = _score_locked_answer(gold, pred)
+            scores.append(sc)
+            trace_rows.append({
+                "arm": arm_name,
+                "id": item["id"],
+                "hit_ids": item["hit_ids"],
+                "retained_doc_tokens": item["retained_doc_tokens"],
+                "retrieval_ms": round(item["retrieval_ms"], 2),
+                "kv_build_ms": round(kv_ms, 2),
+                "gen_ms": round(gen_ms, 2),
+                "prediction": pred,
+                "score": sc,
+            })
         summary = _summarize_locked_scores(arm_name, scores, lats)
+        summary["mean_kv_build_ms"] = round(sum(kv_lats) / max(1, len(kv_lats)), 2)
+        summary["mean_gen_ms"] = round(sum(gen_lats) / max(1, len(gen_lats)), 2)
         out["arms"][arm_name] = summary
         print(
             f"[p57] {arm_name}: symF1={summary['exact_symbol_f1']} ansF1={summary['answer_token_f1']} "
-            f"abs={summary['abstention_accuracy']} lat={summary['mean_latency_ms']}ms",
+            f"abs={summary['abstention_accuracy']} kv_ms={summary['mean_kv_build_ms']} gen_ms={summary['mean_gen_ms']} tot_ms={summary['mean_latency_ms']}",
             flush=True,
         )
+    if trace_out_dir is not None:
+        trace_out_dir.mkdir(parents=True, exist_ok=True)
+        tp = trace_out_dir / "suite2_traces.jsonl"
+        tp.write_text("\n".join(json.dumps(r) for r in trace_rows) + "\n", encoding="utf-8")
+        out["traces_path"] = str(tp)
     return out
 
 
@@ -938,18 +1013,27 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
     from transformers.models.gemma4 import modeling_gemma4 as mg4
 
-    same_rows_all = list(iter_jsonl(Path(args.eval_same)))
-    ood_rows_all = list(iter_jsonl(Path(args.eval_ood)))
-    bank = {int(r["id"]): r for r in iter_jsonl(Path(args.bank_data))}
-    validate_v5_row_eligibility(same_rows_all, bank, expected_split="eval")
-    validate_v5_row_eligibility(ood_rows_all, bank, expected_split="eval")
+    if args.suite2_only:
+        locked_args = [args.locked_eval, args.corpus, args.corpus_emb, args.retriever_dir]
+        if not all(locked_args):
+            raise ValueError("--suite2-only requires --locked-eval, --corpus, --corpus-emb, and --retriever-dir.")
+        same_rows: List[Dict[str, Any]] = []
+        ood_rows: List[Dict[str, Any]] = []
+        bank: Dict[int, Dict[str, Any]] = {}
+        ob_by_sc: Dict[str, int] = {}
+    else:
+        same_rows_all = list(iter_jsonl(Path(args.eval_same)))
+        ood_rows_all = list(iter_jsonl(Path(args.eval_ood)))
+        bank = {int(r["id"]): r for r in iter_jsonl(Path(args.bank_data))}
+        validate_v5_row_eligibility(same_rows_all, bank, expected_split="eval")
+        validate_v5_row_eligibility(ood_rows_all, bank, expected_split="eval")
 
-    same_rows = select_matched_scenario_subset(same_rows_all, args.max_scenarios, DEFAULT_EVAL_CONDITIONS, seed=args.seed)
-    ood_rows = select_matched_scenario_subset(ood_rows_all, args.max_scenarios, DEFAULT_EVAL_CONDITIONS, seed=args.seed)
-    ob_by_sc: Dict[str, int] = {}
-    for r in same_rows_all + ood_rows_all:
-        if str(r.get("condition")) == "override_b" and r.get("gold_doc_id") is not None:
-            ob_by_sc[str(r["scenario_id"])] = int(r["gold_doc_id"])
+        same_rows = select_matched_scenario_subset(same_rows_all, args.max_scenarios, DEFAULT_EVAL_CONDITIONS, seed=args.seed)
+        ood_rows = select_matched_scenario_subset(ood_rows_all, args.max_scenarios, DEFAULT_EVAL_CONDITIONS, seed=args.seed)
+        ob_by_sc = {}
+        for r in same_rows_all + ood_rows_all:
+            if str(r.get("condition")) == "override_b" and r.get("gold_doc_id") is not None:
+                ob_by_sc[str(r["scenario_id"])] = int(r["gold_doc_id"])
 
     print(f"[p57] Loading frozen Bolt {args.model} ({dtype}) on {device}...", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=True)
@@ -970,10 +1054,13 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
     d_model = int(getattr(getattr(cfg, "text_config", cfg), "hidden_size", 2560))
 
     pocket_path = Path(args.pocket_ckpt) if args.pocket_ckpt else None
-    emulator, reader = load_pocket_and_reader(
-        pocket_path, Path(args.reader_ckpt), d_model, args.max_span_len, device
-    )
+    emulator: Optional[PocketEmulator384] = None
+    reader: Optional[CrossAttnSpanReader] = None
     embed_layer = _extract_embedding_layer(base_model)
+    if not args.suite2_only:
+        emulator, reader = load_pocket_and_reader(
+            pocket_path, Path(args.reader_ckpt), d_model, args.max_span_len, device
+        )
     layers = _extract_decoder_layers(base_model)
     controller = MongrelKvController(
         layers=layers,
@@ -1018,6 +1105,31 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
         "suite2_locked_120_chat": None,
     }
     _write_report_atomic(out_dir, report)
+
+    if args.suite2_only:
+        locked_rows = list(iter_jsonl(Path(args.locked_eval)))
+        report["suite2_locked_120_chat"] = _run_locked_120_suite(
+            locked_rows=locked_rows,
+            corpus_path=Path(args.corpus),
+            corpus_emb_path=Path(args.corpus_emb),
+            retriever_dir=Path(args.retriever_dir),
+            base_model=base_model,
+            controller=controller,
+            tokenizer=tokenizer,
+            device=device,
+            scope_layers=scope_layers,
+            top_k=args.locked_top_k,
+            max_doc_tokens=args.locked_max_doc_tokens,
+            max_new_tokens=args.locked_max_new_tokens,
+            use_chat_template=args.suite2_chat_template,
+            trace_out_dir=out_dir,
+        )
+        report["status"] = "ok"
+        report["elapsed_s"] = round(time.time() - t0, 1)
+        report["any_candidate_passed_p57"] = False
+        rp = _write_report_atomic(out_dir, report)
+        print(f"[p57] Suite 2-only report written to {rp}", flush=True)
+        return report
 
     # Pre-cache doc KV pages + raw texts for all Suite 1 positive & forbidden/forged docs.
     doc_kv_cache: Dict[str, Tuple[Dict[int, Tuple[torch.Tensor, torch.Tensor]], int]] = {}
@@ -1178,6 +1290,8 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             top_k=args.locked_top_k,
             max_doc_tokens=args.locked_max_doc_tokens,
             max_new_tokens=args.locked_max_new_tokens,
+            use_chat_template=args.suite2_chat_template,
+            trace_out_dir=out_dir,
         )
         report["elapsed_s"] = round(time.time() - t0, 1)
         _write_report_atomic(out_dir, report)
@@ -1210,6 +1324,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--locked-top-k", type=int, default=3)
     p.add_argument("--locked-max-doc-tokens", type=int, default=512)
     p.add_argument("--locked-max-new-tokens", type=int, default=96)
+    p.add_argument("--suite2-only", action="store_true", help="Skip Suite 1 counterfactuals and run only Suite 2 locked_120_chat")
+    p.add_argument("--suite2-chat-template", action="store_true", help="Use grounded chat-template prompt parity in Suite 2")
     p.add_argument("--bf16", action="store_true")
     p.add_argument("--cpu", action="store_true")
     p.add_argument("--seed", type=int, default=42)

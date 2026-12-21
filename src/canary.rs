@@ -93,9 +93,16 @@ pub fn run_canary_suite(
 pub fn run_canary_suite_with_embedder(
     store: &MindfallStore,
     embedder: Option<Arc<dyn EmbeddingProvider>>,
-    ctx: ProtocolContext,
+    mut ctx: ProtocolContext,
     questions: &[CanaryQuestion],
 ) -> CanaryReport {
+    let _pinned_guard = if ctx.read_snapshot.is_none() {
+        let g = store.begin_turn_snapshot();
+        ctx.read_snapshot = Some(g.snapshot());
+        Some(g)
+    } else {
+        None
+    };
     let snapshot = ctx.read_snapshot;
     let exec = ProtocolExecutor::new(store, embedder, ctx);
     let mut per_question = Vec::with_capacity(questions.len());

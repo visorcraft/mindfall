@@ -199,6 +199,46 @@ impl TurnLedger {
         })
     }
 
+    /// Strictly verify an ALREADY-EXISTING ledger without creating directories/files
+    /// (zero check/use race) and require a head file for non-empty ledgers even when
+    /// no HMAC anchor key is supplied.
+    pub fn verify_existing_dir(
+        dir: impl AsRef<Path>,
+        anchor_key: Option<CapabilityKey>,
+    ) -> Result<(ChainVerificationReport, bool)> {
+        let dir = dir.as_ref().to_path_buf();
+        let ledger_path = dir.join(TURN_LEDGER_FILENAME);
+        let head_path = dir.join(TURN_LEDGER_HEAD_FILENAME);
+        let _file = File::open(&ledger_path).map_err(|e| {
+            MindfallError::Validation(format!(
+                "missing or unreadable ledger file '{}': {e}",
+                ledger_path.display()
+            ))
+        })?;
+        let head_present = head_path.exists();
+        let ledger = Self {
+            dir,
+            anchor_key,
+            last_seq: 0,
+            head_hash: GENESIS_HASH.to_string(),
+            index: HashMap::new(),
+        };
+        let (entries, head_hash, last_seq) = ledger.read_and_verify_disk()?;
+        if last_seq > 0 && !head_present {
+            return Err(MindfallError::Validation(format!(
+                "missing head file '{}' for non-empty ledger ({last_seq} entries)",
+                head_path.display()
+            )));
+        }
+        Ok((
+            ChainVerificationReport {
+                entries_verified: entries.len(),
+                head_hash,
+            },
+            head_present,
+        ))
+    }
+
     fn head_anchor_tag(&self, last_seq: u64, head_hash: &str) -> Option<String> {
         self.anchor_key.as_ref().map(|key| {
             let msg = format!("{last_seq}:{head_hash}");

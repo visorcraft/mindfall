@@ -230,7 +230,45 @@ fn p21_p22_structural_sync_zero_reembed_rename_lineage_and_edges() {
     .unwrap();
     assert!(wrong_tenant_hits.is_empty());
 
-    // Second sync with zero changes must perform ZERO embeddings and NOT collide on edge IDs.
+    // Snapshot open-edge counts before clean re-sync (Codex R5 P1: must NOT close valid edges!).
+    let count_open_edges = |kind_filter: Option<&str>| -> usize {
+        use mindfall::schema::{edge_col, MEMORY_EDGES_TABLE, VALID_OPEN_END};
+        use mongreldb_core::query::{Condition, Query};
+        use mongreldb_core::Value;
+        let rows = store
+            .db()
+            .query_for_current_principal(
+                MEMORY_EDGES_TABLE,
+                &Query {
+                    conditions: vec![Condition::Range {
+                        column_id: edge_col::VALID_TO_TS,
+                        lo: VALID_OPEN_END,
+                        hi: VALID_OPEN_END,
+                    }],
+                    limit: None,
+                    offset: 0,
+                },
+                None,
+            )
+            .unwrap();
+        rows.into_iter()
+            .filter(|r| match kind_filter {
+                None => true,
+                Some(k) => matches!(
+                    r.columns.get(&edge_col::EDGE_KIND),
+                    Some(Value::Bytes(b)) if b.as_slice() == k.as_bytes()
+                ),
+            })
+            .count()
+    };
+    let open_before = count_open_edges(None);
+    assert!(
+        open_before > 0,
+        "expected structural edges after first sync"
+    );
+
+    // Second sync with zero changes must perform ZERO embeddings, insert 0 edges,
+    // and PRESERVE 100% of existing open structural edges.
     embedder.reset();
     let r2 =
         sync_repo_structural_with_edges(&store, &embedder, repo_dir.path(), 1, 1, 1_000).unwrap();
@@ -241,6 +279,11 @@ fn p21_p22_structural_sync_zero_reembed_rename_lineage_and_edges() {
     assert_eq!(r2.embeddings_computed, 0);
     assert_eq!(r2.edges_inserted, 0);
     assert_eq!(embedder.text_count(), 0);
+    assert_eq!(
+        count_open_edges(None),
+        open_before,
+        "clean no-op structural sync must preserve all open edges"
+    );
 
     // Rename function in src/helper.rs with identical body -> lineage continuity preserved.
     let old_fn = store
@@ -262,6 +305,15 @@ fn p21_p22_structural_sync_zero_reembed_rename_lineage_and_edges() {
         sync_repo_structural_with_edges(&store, &embedder, repo_dir.path(), 1, 1, 2_000).unwrap();
     assert_eq!(r3.chunks_renamed, 1);
     assert_eq!(r3.chunks_deleted, 1); // retired obsolete src/helper.rs file node
+    assert_eq!(count_open_edges(Some("supersedes")), 1);
+
+    // A subsequent clean no-op sync must preserve the historical `supersedes` edge too.
+    let open_after_r3 = count_open_edges(None);
+    let r4 =
+        sync_repo_structural_with_edges(&store, &embedder, repo_dir.path(), 1, 1, 2_100).unwrap();
+    assert_eq!(r4.edges_inserted, 0);
+    assert_eq!(count_open_edges(Some("supersedes")), 1);
+    assert_eq!(count_open_edges(None), open_after_r3);
     let new_fn = store
         .find_by_symbol_path(1, 1, "src/helper_v2.rs::compute_magic", None)
         .unwrap();
