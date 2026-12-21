@@ -1667,6 +1667,10 @@ fn test_audit_sanitize_final_answer_tag_boundary_and_provenance_budget() {
         final_kv_position: 0,
         verification: None,
         citation_trie_audit: None,
+        execution_route: None,
+        recommended_route: None,
+        attribution_audit: None,
+        pipeline_overlap: None,
         alias_map: std::collections::BTreeMap::new(),
     };
     let prov = format_turn_provenance(&fake_out).expect("provenance");
@@ -2653,4 +2657,497 @@ fn citation_trie_normalizes_authorized_attr_header_and_rejects_bad_headers() {
     let ver = out.verification.expect("verification");
     assert_eq!(ver.outcome, VerificationOutcome::Verified);
     assert_eq!(ver.resolved_citations, vec![42]);
+}
+
+#[test]
+fn runtime_adaptive_router_routes_latent_hybrid_and_fail_closed_explicit() {
+    use mindfall::adaptive_router::{AdaptiveRoutingPolicy, ExecutionRoute};
+    use mindfall::store::MemoryInput;
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+
+    // Empty cache -> fail closed to ExplicitAuditPath even with high latent confidence.
+    let mut rt_empty = MindfallRuntime::new(
+        store.clone(),
+        ScriptedLlamaBackend::from_script("ok"),
+        Some(embedder.clone()),
+        RuntimeConfig::default(),
+    );
+    let out_empty = rt_empty
+        .run_turn_with_signals("What is retry_limit?", Some((0.95, 0.01)))
+        .unwrap();
+    assert_eq!(
+        out_empty.execution_route,
+        Some(ExecutionRoute::ExplicitAuditPath)
+    );
+
+    // Populate one active memory in repo 1.
+    store
+        .insert_memory(&MemoryInput {
+            id: 1,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "symbol".into(),
+            origin_lineage_id: 1,
+            symbol_path: "src/cfg.rs::retry_limit".into(),
+            content: "retry_limit = 5".into(),
+            dense_vec: Some(embedder.embed_one("retry_limit = 5")),
+            sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms("retry_limit", 1.0),
+            valid_from_ts: 1,
+            valid_to_ts: i64::MAX,
+            ingested_at: 1,
+            superseded_by: None,
+        })
+        .unwrap();
+
+    // Default run_turn (no latent signals) fails closed to ExplicitAuditPath.
+    let mut rt_def = MindfallRuntime::new(
+        store.clone(),
+        ScriptedLlamaBackend::from_script("retry_limit is 5."),
+        Some(embedder.clone()),
+        RuntimeConfig::default(),
+    );
+    assert_eq!(
+        rt_def
+            .run_turn("What is retry_limit?")
+            .unwrap()
+            .execution_route,
+        Some(ExecutionRoute::ExplicitAuditPath)
+    );
+
+    // High-confidence read-only prompt on authorized populated repo:
+    // recommended_route is LatentFastPath, while execution_route honestly reports ExplicitAuditPath.
+    let mut rt_fast = MindfallRuntime::new(
+        store.clone(),
+        ScriptedLlamaBackend::from_script("retry_limit is 5."),
+        Some(embedder.clone()),
+        RuntimeConfig {
+            adaptive_routing_policy: Some(AdaptiveRoutingPolicy::default()),
+            ..Default::default()
+        },
+    );
+    let out_fast = rt_fast
+        .run_turn_with_signals("What is retry_limit?", Some((0.92, 0.02)))
+        .unwrap();
+    assert_eq!(
+        out_fast.recommended_route,
+        Some(ExecutionRoute::LatentFastPath)
+    );
+    assert_eq!(
+        out_fast.execution_route,
+        Some(ExecutionRoute::ExplicitAuditPath)
+    );
+
+    // Borderline confidence -> recommended_route is HybridVerify, execution_route is ExplicitAuditPath.
+    let mut rt_hyb = MindfallRuntime::new(
+        store.clone(),
+        ScriptedLlamaBackend::from_script("retry_limit is 5."),
+        Some(embedder.clone()),
+        RuntimeConfig::default(),
+    );
+    let out_hyb = rt_hyb
+        .run_turn_with_signals("What is retry_limit?", Some((0.70, 0.05)))
+        .unwrap();
+    assert_eq!(
+        out_hyb.recommended_route,
+        Some(ExecutionRoute::HybridVerify)
+    );
+    assert_eq!(
+        out_hyb.execution_route,
+        Some(ExecutionRoute::ExplicitAuditPath)
+    );
+
+    // Temporal as_of, mutation intent, verify_post_generation, multi-hop, and unauthorized repo
+    // ALL escalate fail-closed to ExplicitAuditPath even with (0.99, 0.0).
+    for (prompt, script, cfg) in [
+        (
+            "What was retry_limit as of 500?",
+            "5",
+            RuntimeConfig::default(),
+        ),
+        (
+            "Remember that retry_limit is 9.",
+            "Saved.",
+            RuntimeConfig::default(),
+        ),
+        (
+            "What is retry_limit?",
+            "5",
+            RuntimeConfig {
+                verify_post_generation: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "What is retry_limit?",
+            "<mem_query mode=\"hybrid\">retry_limit</mem_query><mem_query mode=\"exact\">retry_limit</mem_query>5",
+            RuntimeConfig::default(),
+        ),
+        (
+            "What is retry_limit?",
+            "5",
+            RuntimeConfig {
+                allowed_repos: Some([99i64].into_iter().collect()),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let mut rt = MindfallRuntime::new(
+            store.clone(),
+            ScriptedLlamaBackend::from_script(script),
+            Some(embedder.clone()),
+            cfg,
+        );
+        let out = rt.run_turn_with_signals(prompt, Some((0.99, 0.0))).unwrap();
+        assert_eq!(
+            out.recommended_route,
+            Some(ExecutionRoute::ExplicitAuditPath),
+            "expected recommended ExplicitAuditPath for prompt={prompt:?}"
+        );
+        assert_eq!(
+            out.execution_route,
+            Some(ExecutionRoute::ExplicitAuditPath),
+            "expected executed ExplicitAuditPath for prompt={prompt:?}"
+        );
+    }
+}
+
+#[test]
+fn runtime_attribution_audit_tracks_grounded_and_unauthorized_citations() {
+    use mindfall::store::MemoryInput;
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    for (id, sym, body) in [
+        (1i64, "cfg/http", "http_port = 8080"),
+        (2i64, "cfg/grpc", "grpc_port = 9090"),
+    ] {
+        store
+            .insert_memory(&MemoryInput {
+                id,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "note".into(),
+                origin_lineage_id: id,
+                symbol_path: sym.into(),
+                content: body.into(),
+                dense_vec: Some(embedder.embed_one(body)),
+                sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms("port", 1.0),
+                valid_from_ts: 100,
+                valid_to_ts: i64::MAX,
+                ingested_at: 100,
+                superseded_by: None,
+            })
+            .unwrap();
+    }
+
+    // 1. Repaired authorized comma-group [mem:1, 2] -> 2 grounded spans, passed=true.
+    let mut rt_ok = MindfallRuntime::new(
+        store.clone(),
+        ScriptedLlamaBackend::from_script(
+            "<mem_query mode=\"hybrid\" limit=\"5\">port</mem_query>Ports: 8080 and 9090 [mem:1, 2].",
+        ),
+        Some(embedder.clone()),
+        RuntimeConfig {
+            verify_post_generation: true,
+            ..Default::default()
+        },
+    );
+    let out_ok = rt_ok.run_turn("what ports?").unwrap();
+    let attr_ok = out_ok.attribution_audit.expect("attribution_audit");
+    assert_eq!(attr_ok.total_spans, 2);
+    assert_eq!(attr_ok.grounded_spans, 2);
+    assert_eq!(attr_ok.unauthorized_spans, 0);
+    assert_eq!(attr_ok.ungrounded_spans, 0);
+    assert!((attr_ok.grounding_rate - 1.0).abs() < 1e-9);
+    assert!(attr_ok.passed);
+
+    // 2. Unauthorized citation inside comma group [mem:1, 999] -> unauthorized_spans=1, passed=false.
+    let mut rt_bad = MindfallRuntime::new(
+        store.clone(),
+        ScriptedLlamaBackend::from_script(
+            "<mem_query mode=\"hybrid\" limit=\"5\">port</mem_query>See [mem:1] and [mem:1, 999].",
+        ),
+        Some(embedder.clone()),
+        RuntimeConfig {
+            verify_post_generation: true,
+            ..Default::default()
+        },
+    );
+    let out_bad = rt_bad.run_turn("what ports?").unwrap();
+    let attr_bad = out_bad.attribution_audit.expect("attribution_audit");
+    assert_eq!(attr_bad.total_spans, 2);
+    assert_eq!(attr_bad.grounded_spans, 1);
+    assert_eq!(attr_bad.unauthorized_spans, 1);
+    assert!(!attr_bad.passed);
+
+    // 3. Leading-zero [mem:01] (colliding with authorized ID 1) and unclosed [mem:999 MUST fail closed (P2-05).
+    let mut rt_lz = MindfallRuntime::new(
+        store.clone(),
+        ScriptedLlamaBackend::from_script(
+            "<mem_query mode=\"hybrid\" limit=\"5\">port</mem_query>See [mem:01].",
+        ),
+        Some(embedder.clone()),
+        RuntimeConfig {
+            verify_post_generation: true,
+            ..Default::default()
+        },
+    );
+    let attr_lz = rt_lz
+        .run_turn("what ports?")
+        .unwrap()
+        .attribution_audit
+        .expect("attribution_audit");
+    assert_eq!(attr_lz.grounded_spans, 0);
+    assert_eq!(attr_lz.ungrounded_spans, 1);
+    assert!(!attr_lz.passed);
+
+    let mut rt_unclosed = MindfallRuntime::new(
+        store.clone(),
+        ScriptedLlamaBackend::from_script(
+            "<mem_query mode=\"hybrid\" limit=\"5\">port</mem_query>See [mem:999",
+        ),
+        Some(embedder),
+        RuntimeConfig {
+            verify_post_generation: true,
+            ..Default::default()
+        },
+    );
+    let attr_unc = rt_unclosed
+        .run_turn("what ports?")
+        .unwrap()
+        .attribution_audit
+        .expect("attribution_audit");
+    assert_eq!(attr_unc.grounded_spans, 0);
+    assert_eq!(attr_unc.ungrounded_spans, 1);
+    assert!(!attr_unc.passed);
+
+    // 4. Pure chat turn with no evidence, no [mem:, verify_post_generation=false -> None.
+    let mut rt_plain = MindfallRuntime::new(
+        store,
+        ScriptedLlamaBackend::from_script("No citations here."),
+        None,
+        RuntimeConfig::default(),
+    );
+    assert!(rt_plain.run_turn("hi").unwrap().attribution_audit.is_none());
+}
+
+#[test]
+fn runtime_explain_as_of_traces_bitemporal_selection_diff_and_repo_auth() {
+    use mindfall::store::MemoryInput;
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    for (id, state, content, from_ts, to_ts, sup) in [
+        (
+            1i64,
+            "superseded",
+            "timeout = 30s",
+            100i64,
+            199i64,
+            Some(2i64),
+        ),
+        (2i64, "active", "timeout = 60s", 200i64, i64::MAX, None),
+    ] {
+        store
+            .insert_memory(&MemoryInput {
+                id,
+                tenant_id: 1,
+                repo_id: 1,
+                state: state.into(),
+                memory_kind: "symbol".into(),
+                origin_lineage_id: 1,
+                symbol_path: "src/cfg.rs::TIMEOUT".into(),
+                content: content.into(),
+                dense_vec: Some(embedder.embed_one(content)),
+                sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms("timeout", 1.0),
+                valid_from_ts: from_ts,
+                valid_to_ts: to_ts,
+                ingested_at: from_ts,
+                superseded_by: sup,
+            })
+            .unwrap();
+    }
+
+    let rt = MindfallRuntime::new(
+        store.clone(),
+        ScriptedLlamaBackend::from_script(""),
+        Some(embedder.clone()),
+        RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            allowed_repos: Some([1i64].into_iter().collect()),
+            ..Default::default()
+        },
+    );
+    let audit = rt
+        .explain_as_of("src/cfg.rs::TIMEOUT", 150, Some(250))
+        .unwrap();
+    assert_eq!(audit.decision.selected_memory_id, Some(1));
+    assert_eq!(audit.decision.as_of_ts, 150);
+    assert_eq!(audit.decision.eligible_ids, vec![1]);
+    assert_eq!(
+        audit.decision.excluded_reasons,
+        vec![(2, "not_yet_valid".to_string())]
+    );
+    let diff = audit.revision_diff.expect("revision_diff");
+    assert!(diff.changed);
+    assert_eq!(diff.id_at_a, Some(1));
+    assert_eq!(diff.id_at_b, Some(2));
+    assert_eq!(diff.content_at_a.as_deref(), Some("timeout = 30s"));
+    assert_eq!(diff.content_at_b.as_deref(), Some("timeout = 60s"));
+
+    // Unauthorized default_repo_id fails closed with Authorization error.
+    let rt_unauth = MindfallRuntime::new(
+        store,
+        ScriptedLlamaBackend::from_script(""),
+        Some(embedder),
+        RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            allowed_repos: Some([2i64].into_iter().collect()),
+            ..Default::default()
+        },
+    );
+    assert!(rt_unauth
+        .explain_as_of("src/cfg.rs::TIMEOUT", 150, None)
+        .is_err());
+}
+
+#[test]
+fn runtime_pipeline_scheduler_records_overlap_and_cancels_on_mutation() {
+    use mindfall::store::MemoryInput;
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    store
+        .insert_memory(&MemoryInput {
+            id: 1,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "symbol".into(),
+            origin_lineage_id: 1,
+            symbol_path: "src/cfg.rs::BATCH".into(),
+            content: "batch_size = 32".into(),
+            dense_vec: Some(embedder.embed_one("batch_size = 32")),
+            sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms("batch_size", 1.0),
+            valid_from_ts: 1,
+            valid_to_ts: i64::MAX,
+            ingested_at: 1,
+            superseded_by: None,
+        })
+        .unwrap();
+
+    // 1. Pure chat turn -> pipeline_overlap is None.
+    let mut rt_plain = MindfallRuntime::new(
+        store.clone(),
+        ScriptedLlamaBackend::from_script("Just chatting."),
+        Some(embedder.clone()),
+        RuntimeConfig::default(),
+    );
+    assert!(rt_plain
+        .run_turn("hello")
+        .unwrap()
+        .pipeline_overlap
+        .is_none());
+
+    // 2. Query turn with speculative_prefetch=true -> admits & completes prefetch + query, 0 in flight.
+    let mut rt_spec = MindfallRuntime::new(
+        store.clone(),
+        ScriptedLlamaBackend::from_script(
+            "<mem_query mode=\"hybrid\">batch_size</mem_query>Batch is 32 [mem:1].",
+        ),
+        Some(embedder.clone()),
+        RuntimeConfig {
+            speculative_prefetch: true,
+            ..Default::default()
+        },
+    );
+    let out_spec = rt_spec.run_turn("what is batch_size?").unwrap();
+    let ov_spec = out_spec.pipeline_overlap.expect("pipeline_overlap");
+    assert_eq!(ov_spec.in_flight_count, 0);
+    assert_eq!(ov_spec.admitted_count, 2);
+    assert_eq!(
+        ov_spec.completed_count + ov_spec.cancelled_explicit_count,
+        2
+    );
+    assert_eq!(ov_spec.current_scope_epoch, 1);
+
+    // 3. Mutation before query advances scope epoch and cancels stale speculative prefetch.
+    let mut rt_mut = MindfallRuntime::new(
+        store.clone(),
+        ScriptedLlamaBackend::from_script(
+            "<mem_write kind=\"note\" symbol=\"cfg/new\">new_val = 7</mem_write><mem_query mode=\"exact\">new_val</mem_query>Done.",
+        ),
+        Some(embedder.clone()),
+        RuntimeConfig {
+            speculative_prefetch: true,
+            ..Default::default()
+        },
+    );
+    let out_mut = rt_mut.run_turn("save and verify new_val").unwrap();
+    let ov_mut = out_mut.pipeline_overlap.expect("pipeline_overlap");
+    assert_eq!(ov_mut.in_flight_count, 0);
+    assert_eq!(ov_mut.cancelled_scope_count, 1);
+    assert_eq!(ov_mut.completed_count, 1);
+    assert_eq!(ov_mut.current_scope_epoch, 2);
+
+    // 4. Unauthorized repo (default_repo_id=1, allowed_repos={2}) skips speculative prefetch entirely (P1-01).
+    let mut rt_unauth = MindfallRuntime::new(
+        store.clone(),
+        ScriptedLlamaBackend::from_script("<mem_query mode=\"hybrid\">batch_size</mem_query>Done."),
+        Some(embedder.clone()),
+        RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            allowed_repos: Some([2i64].into_iter().collect()),
+            speculative_prefetch: true,
+            ..Default::default()
+        },
+    );
+    let out_unauth = rt_unauth.run_turn("look up batch_size").unwrap();
+    let ov_unauth = out_unauth.pipeline_overlap.expect("pipeline_overlap");
+    assert_eq!(
+        ov_unauth.admitted_count, 1,
+        "speculative task must not be admitted for unauthorized repo"
+    );
+    assert_eq!(ov_unauth.total_overlapped_us, 0);
+    assert_eq!(ov_unauth.in_flight_count, 0);
+
+    // 5. Retire before query also advances scope epoch and cancels stale speculative prefetch (P2-07).
+    let mut rt_ret = MindfallRuntime::new(
+        store,
+        ScriptedLlamaBackend::from_script(
+            "<mem_retire id=\"1\" reason=\"obsolete\"/><mem_query mode=\"exact\">batch_size</mem_query>Done.",
+        ),
+        Some(embedder),
+        RuntimeConfig {
+            allow_mutations: true,
+            allow_retire: true,
+            speculative_prefetch: true,
+            ..Default::default()
+        },
+    );
+    let out_ret = rt_ret.run_turn("retire batch_size and check").unwrap();
+    let ov_ret = out_ret.pipeline_overlap.expect("pipeline_overlap");
+    assert_eq!(ov_ret.in_flight_count, 0);
+    assert_eq!(ov_ret.cancelled_scope_count, 1);
+    assert_eq!(ov_ret.completed_count, 1);
+    assert_eq!(ov_ret.current_scope_epoch, 2);
+
+    // 6. Interval overlap math yields 0 us for post-pre_recv execution (P2-07).
+    use mindfall::runtime::interval_overlap_us;
+    assert_eq!(interval_overlap_us(120, 250, 10, 100), 0); // worker ran after pre_recv_us
+    assert_eq!(interval_overlap_us(10, 40, 50, 100), 0); // disjoint before decode_start_us
+    assert_eq!(interval_overlap_us(30, 120, 50, 100), 50); // full decode interval covered
+    assert_eq!(interval_overlap_us(60, 80, 50, 100), 20); // worker contained in decode
+    assert_eq!(interval_overlap_us(60, 130, 50, 100), 40); // partial tail overlap
 }

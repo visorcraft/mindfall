@@ -16,6 +16,14 @@ use mongreldb_core::{
 };
 use xxhash_rust::xxh3::xxh3_64;
 
+use crate::adaptive_router::{
+    choose_execution_route, prompt_is_temporal_or_multi_hop, prompt_requires_audit_trail,
+    AdaptiveRoutingPolicy, ExecutionRoute, RoutingSignals,
+};
+use crate::attribution::{
+    export_span_attributions, verify_attribution_grounding, AttributionAuditReport,
+    RawAttributionWeight,
+};
 use crate::contracts::EmbedderFingerprint;
 use crate::error::{MindfallError, Result};
 use crate::ledger::TurnLedger;
@@ -24,12 +32,17 @@ use crate::literal_handoff::{
     LiteralHandoffPlan, RefreshDecision, RefreshPolicy, RefreshSignals,
 };
 use crate::literal_vm::{AuthorizedLiteralSource, LiteralVmOp};
+use crate::pipeline_scheduler::{OverlapTelemetry, PipelineScheduler, PrefetchTaskSpec};
 use crate::protocol::{
     extract_next_control_span, format_error_result, has_partial_control_tag, MemoryControlOp,
     ProtocolContext, ProtocolExecutor, ProtocolOutcome, QueryMode,
 };
 use crate::reranker::Reranker;
 use crate::store::{MindfallSearch, MindfallStore};
+use crate::time_travel::{
+    compare_revisions_from_candidates, explain_temporal_selection, query_temporal_candidates,
+    TimeTravelAudit,
+};
 use crate::tokenizer::{encode_boosted_sparse_terms, tokenize_code};
 use crate::verifier::{
     verify_answer, CitationAllowlistTrie, CitationTrieAudit, TurnEvidenceMap, VerificationReport,
@@ -1391,6 +1404,8 @@ pub struct RuntimeConfig {
     pub record_utility_feedback: bool,
     /// Optional adaptive multi-hop refresh policy (P5.12).
     pub refresh_policy: Option<RefreshPolicy>,
+    /// Optional adaptive latent-vs-explicit routing policy (P6.2).
+    pub adaptive_routing_policy: Option<AdaptiveRoutingPolicy>,
 }
 
 impl Default for RuntimeConfig {
@@ -1421,6 +1436,7 @@ impl Default for RuntimeConfig {
             verify_post_generation: false,
             record_utility_feedback: false,
             refresh_policy: None,
+            adaptive_routing_policy: None,
         }
     }
 }
@@ -1451,6 +1467,14 @@ pub struct RuntimeTurnOutput {
     pub verification: Option<VerificationReport>,
     /// Optional citation allowlist trie audit (including fail-closed comma-group repairs).
     pub citation_trie_audit: Option<CitationTrieAudit>,
+    /// Actually executed route for this turn (P6.2; explicit loop reports `ExplicitAuditPath`).
+    pub execution_route: Option<ExecutionRoute>,
+    /// Advisory route recommended by `AdaptiveRouter` from turn signals (P6.2).
+    pub recommended_route: Option<ExecutionRoute>,
+    /// Optional span-level attribution grounding audit report (P5.9).
+    pub attribution_audit: Option<AttributionAuditReport>,
+    /// Optional retrieval/prefill overlap telemetry from `PipelineScheduler` (P6.1).
+    pub pipeline_overlap: Option<OverlapTelemetry>,
     /// Turn-local ordinal alias mapping (`alias -> memory_id`) when populated (P1.6).
     pub alias_map: BTreeMap<u32, i64>,
 }
@@ -1558,6 +1582,51 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         decide_multi_hop_refresh(&policy, &signals)
     }
 
+    /// Evaluate the adaptive execution route (Approach 2 latent fast path vs Approach 1
+    /// explicit audit path vs hybrid verify) under this runtime's routing policy (P6.2).
+    pub fn route_turn(&self, signals: &RoutingSignals) -> ExecutionRoute {
+        let policy = self.config.adaptive_routing_policy.unwrap_or_default();
+        choose_execution_route(signals, &policy)
+    }
+
+    /// Produce an auditable bi-temporal selection trace (and optional side-by-side revision diff)
+    /// for `(tenant_id, default_repo_id, symbol_path)` on a single pinned MVCC snapshot (P5.13).
+    /// Fails closed when `allowed_repos` excludes `default_repo_id`.
+    pub fn explain_as_of(
+        &self,
+        symbol_path: &str,
+        as_of_ts: i64,
+        compare_to_ts: Option<i64>,
+    ) -> Result<TimeTravelAudit> {
+        if let Some(ref allowed) = self.config.allowed_repos {
+            if !allowed.contains(&self.config.default_repo_id) {
+                return Err(MindfallError::Authorization(format!(
+                    "repo_id={} is not authorized in this runtime",
+                    self.config.default_repo_id
+                )));
+            }
+        }
+        let snap = self.store.begin_turn_snapshot();
+        let candidates = query_temporal_candidates(
+            &self.store,
+            self.config.tenant_id,
+            self.config.default_repo_id,
+            symbol_path,
+            Some(snap.snapshot()),
+        )?;
+        let decision = explain_temporal_selection(&candidates, as_of_ts);
+        let revision_diff = compare_to_ts.map(|ts_b| {
+            compare_revisions_from_candidates(symbol_path, &candidates, as_of_ts, ts_b)
+        });
+        Ok(TimeTravelAudit {
+            symbol_path: symbol_path.to_string(),
+            tenant_id: self.config.tenant_id,
+            repo_id: self.config.default_repo_id,
+            decision,
+            revision_diff,
+        })
+    }
+
     fn next_op_ts(&mut self) -> i64 {
         if self.config.use_wall_clock {
             let wall = current_wall_clock_ns();
@@ -1578,6 +1647,17 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
     /// injecting deterministic `<mem_result>` tokens straight into the active
     /// `LlamaBackend` KV cache.
     pub fn run_turn(&mut self, prompt: &str) -> Result<RuntimeTurnOutput> {
+        self.run_turn_with_signals(prompt, None)
+    }
+
+    /// Execute one full decoding turn with optional latent-reader confidence signals
+    /// `(latent_top_span_prob, latent_p_null)` for `AdaptiveRouter` (`P6.2`).
+    /// Passing `None` fails closed to `ExecutionRoute::ExplicitAuditPath`.
+    pub fn run_turn_with_signals(
+        &mut self,
+        prompt: &str,
+        latent_signals: Option<(f64, f64)>,
+    ) -> Result<RuntimeTurnOutput> {
         // Launch speculative read-only prompt prefetch (IDs only) with cooperative cancellation
         // on turn exit and non-blocking result consumption.
         struct PrefetchCancelGuard(Option<Arc<AtomicBool>>);
@@ -1588,10 +1668,28 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 }
             }
         }
+        let turn_start = std::time::Instant::now();
+        let mut pipeline_scheduler = PipelineScheduler::new(4);
+        let mut next_prefetch_task_id = 1u64;
+        let mut speculative_task_id: Option<u64> = None;
+        let scheduler_scope_ids = u64::try_from(self.config.tenant_id)
+            .ok()
+            .zip(u64::try_from(self.config.default_repo_id).ok());
+
+        let repo_authorized = self
+            .config
+            .allowed_repos
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(&self.config.default_repo_id));
+        let prefetch_allowed = self.config.speculative_prefetch
+            && !prompt.trim().is_empty()
+            && repo_authorized
+            && self.config.tenant_id > 0
+            && self.config.default_repo_id > 0;
         let prefetch_cancel = Arc::new(AtomicBool::new(false));
         let _cancel_guard = PrefetchCancelGuard(Some(Arc::clone(&prefetch_cancel)));
-        let mut prefetch_rx: Option<mpsc::Receiver<Vec<mongreldb_core::RowId>>> =
-            if self.config.speculative_prefetch && !prompt.trim().is_empty() {
+        let mut prefetch_rx: Option<mpsc::Receiver<(Vec<mongreldb_core::RowId>, u64, u64)>> =
+            if prefetch_allowed {
                 let (tx, rx) = mpsc::channel();
                 let store_bg = Arc::clone(&self.store);
                 let emb_bg = self.embedder.clone();
@@ -1603,6 +1701,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 if thread::Builder::new()
                     .name("mindfall-prefetch".into())
                     .spawn(move || {
+                        let worker_start_us = turn_start.elapsed().as_micros() as u64;
                         if cancel_bg.load(Ordering::Acquire) {
                             return;
                         }
@@ -1645,10 +1744,27 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                         }
                         let row_ids: Vec<mongreldb_core::RowId> =
                             hits.iter().map(|h| h.row_id).collect();
-                        let _ = tx.send(row_ids);
+                        let worker_end_us = turn_start.elapsed().as_micros() as u64;
+                        let _ = tx.send((row_ids, worker_start_us, worker_end_us));
                     })
                     .is_ok()
                 {
+                    if let Some((tenant_u64, repo_u64)) = scheduler_scope_ids {
+                        let tid = next_prefetch_task_id;
+                        next_prefetch_task_id += 1;
+                        let now_us = turn_start.elapsed().as_micros() as u64;
+                        let spec = PrefetchTaskSpec {
+                            task_id: tid,
+                            scope_epoch: pipeline_scheduler.telemetry().current_scope_epoch,
+                            tenant_id: tenant_u64,
+                            repo_id: repo_u64,
+                            query_key: "speculative_prompt".to_string(),
+                            estimated_cost_us: 50_000,
+                        };
+                        if pipeline_scheduler.submit(spec, now_us).is_ok() {
+                            speculative_task_id = Some(tid);
+                        }
+                    }
                     Some(rx)
                 } else {
                     None
@@ -1657,6 +1773,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 None
             };
 
+        let decode_start_us = turn_start.elapsed().as_micros() as u64;
         let prompt_tokens = self.backend.tokenize(prompt, true)?;
         let mut kv_tokens_ingested = prompt_tokens.len();
         self.backend.ingest_tokens(&prompt_tokens)?;
@@ -1669,6 +1786,30 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let turn_op_ordinal = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let mut evidence_map = TurnEvidenceMap::new();
         let has_write_intent = !self.config.strict_write_intent || prompt_has_write_intent(prompt);
+        let prompt_mut_intent = prompt_has_write_intent(prompt);
+        let prompt_temporal_or_mh = prompt_is_temporal_or_multi_hop(prompt);
+        let prompt_audit_req =
+            self.config.verify_post_generation || prompt_requires_audit_trail(prompt);
+        let (init_top_prob, init_p_null) = match latent_signals {
+            Some((top_prob, p_null)) if repo_authorized => {
+                let has_active_cache = self
+                    .store
+                    .count_active_memories_by_repo(
+                        self.config.tenant_id,
+                        Some(turn_snapshot.snapshot()),
+                    )
+                    .ok()
+                    .and_then(|counts| counts.get(&self.config.default_repo_id).copied())
+                    .unwrap_or(0)
+                    > 0;
+                if has_active_cache {
+                    (top_prob, p_null)
+                } else {
+                    (0.0, 1.0)
+                }
+            }
+            _ => (0.0, 1.0),
+        };
         const MAX_STRICT_WRITE_REFUSALS_PER_TURN: usize = 3;
 
         let mut full_transcript = String::new();
@@ -1678,6 +1819,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let mut tokens_generated = 0usize;
         let mut retires_this_turn = 0usize;
         let mut refused_write_intent_ops = 0usize;
+        let mut saw_mutation_event = false;
+        let mut saw_as_of_query = false;
+        let mut query_hops = 0usize;
 
         while tokens_generated < self.config.max_tokens {
             let Some(tok) = self.backend.sample_next_token()? else {
@@ -1708,6 +1852,20 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                         &span.op,
                         MemoryControlOp::Query(_) | MemoryControlOp::Count(_)
                     );
+                    match &span.op {
+                        MemoryControlOp::Query(q) => {
+                            query_hops += 1;
+                            if q.mode == QueryMode::AsOf || q.as_of.is_some() {
+                                saw_as_of_query = true;
+                            }
+                        }
+                        MemoryControlOp::Write(_)
+                        | MemoryControlOp::Supersede(_)
+                        | MemoryControlOp::Retire(_) => {
+                            saw_mutation_event = true;
+                        }
+                        _ => {}
+                    }
                     let op_ts = if is_query {
                         frozen_read_ts
                     } else {
@@ -1801,17 +1959,89 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             )))
                         }
                         MemoryControlOp::Query(q) if q.mode != QueryMode::Exact => {
+                            let pre_recv_us = turn_start.elapsed().as_micros() as u64;
                             let prefetched_rids = match prefetch_rx.take() {
                                 Some(rx) => match rx.recv_timeout(Duration::from_millis(50)) {
-                                    Ok(rids) => rids,
+                                    Ok((rids, worker_start_us, worker_end_us)) => {
+                                        if let Some(tid) = speculative_task_id.take() {
+                                            let done_us = turn_start.elapsed().as_micros() as u64;
+                                            let overlap_us = interval_overlap_us(
+                                                worker_start_us,
+                                                worker_end_us,
+                                                decode_start_us,
+                                                pre_recv_us,
+                                            );
+                                            let _ = pipeline_scheduler
+                                                .complete(tid, done_us, overlap_us);
+                                        }
+                                        rids
+                                    }
                                     Err(_) => {
                                         prefetch_cancel.store(true, Ordering::Release);
+                                        if let Some(tid) = speculative_task_id.take() {
+                                            let cancel_us = turn_start.elapsed().as_micros() as u64;
+                                            pipeline_scheduler.cancel(tid, cancel_us);
+                                        }
                                         Vec::new()
                                     }
                                 },
                                 None => Vec::new(),
                             };
-                            executor.execute_query_with_prefetched_row_ids(q, &prefetched_rids)
+                            let q_task_id = scheduler_scope_ids.and_then(|(t_u64, r_u64)| {
+                                let tid = next_prefetch_task_id;
+                                next_prefetch_task_id += 1;
+                                let spec = PrefetchTaskSpec {
+                                    task_id: tid,
+                                    scope_epoch: pipeline_scheduler.telemetry().current_scope_epoch,
+                                    tenant_id: t_u64,
+                                    repo_id: r_u64,
+                                    query_key: q.query.clone(),
+                                    estimated_cost_us: 50_000,
+                                };
+                                pipeline_scheduler
+                                    .submit(spec, turn_start.elapsed().as_micros() as u64)
+                                    .ok()
+                                    .map(|()| tid)
+                            });
+                            let res =
+                                executor.execute_query_with_prefetched_row_ids(q, &prefetched_rids);
+                            if let Some(tid) = q_task_id {
+                                let done_us = turn_start.elapsed().as_micros() as u64;
+                                if res.is_ok() {
+                                    let _ = pipeline_scheduler.complete(tid, done_us, 0);
+                                } else {
+                                    pipeline_scheduler.cancel(tid, done_us);
+                                }
+                            }
+                            res
+                        }
+                        MemoryControlOp::Query(q) => {
+                            let q_task_id = scheduler_scope_ids.and_then(|(t_u64, r_u64)| {
+                                let tid = next_prefetch_task_id;
+                                next_prefetch_task_id += 1;
+                                let spec = PrefetchTaskSpec {
+                                    task_id: tid,
+                                    scope_epoch: pipeline_scheduler.telemetry().current_scope_epoch,
+                                    tenant_id: t_u64,
+                                    repo_id: r_u64,
+                                    query_key: q.query.clone(),
+                                    estimated_cost_us: 50_000,
+                                };
+                                pipeline_scheduler
+                                    .submit(spec, turn_start.elapsed().as_micros() as u64)
+                                    .ok()
+                                    .map(|()| tid)
+                            });
+                            let res = executor.execute(&span.op);
+                            if let Some(tid) = q_task_id {
+                                let done_us = turn_start.elapsed().as_micros() as u64;
+                                if res.is_ok() {
+                                    let _ = pipeline_scheduler.complete(tid, done_us, 0);
+                                } else {
+                                    pipeline_scheduler.cancel(tid, done_us);
+                                }
+                            }
+                            res
                         }
                         _ => executor.execute(&span.op),
                     };
@@ -1822,9 +2052,16 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     if committed_rets > 0 {
                         retires_this_turn = retires_this_turn.saturating_add(committed_rets);
                     }
-                    if op_muts.load(Ordering::Relaxed) > 0 {
+                    if op_muts.load(Ordering::Relaxed) > 0 || committed_rets > 0 {
                         turn_snapshot = self.store.begin_turn_snapshot();
                         frozen_read_ts = frozen_read_ts.max(op_ts);
+                        // Invalidate pre-mutation speculative prefetch and advance scope epoch.
+                        if prefetch_rx.take().is_some() {
+                            prefetch_cancel.store(true, Ordering::Release);
+                        }
+                        let _ = pipeline_scheduler
+                            .advance_scope_epoch(turn_start.elapsed().as_micros() as u64);
+                        speculative_task_id = None;
                     }
 
                     let (outcome, injected_xml) = match exec_res {
@@ -1925,10 +2162,10 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             final_answer.push_str(&pending);
         }
         let mut final_answer = sanitize_final_answer(&final_answer);
-        let citation_trie_audit = if self.config.verify_post_generation
+        let audit_triggered = self.config.verify_post_generation
             || !evidence_map.is_empty()
-            || final_answer.contains("[mem:")
-        {
+            || final_answer.contains("[mem:");
+        let citation_trie_audit = if audit_triggered {
             let retained_ids: Vec<i64> = evidence_map.entries().map(|e| e.memory_id).collect();
             let trie = CitationAllowlistTrie::from_retained_ids(&retained_ids);
             let (repaired_answer, audit) = trie.audit_and_repair_citations(&final_answer);
@@ -1939,6 +2176,19 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         } else {
             None
         };
+        let attribution_audit = citation_trie_audit.as_ref().map(|trie_audit| {
+            build_turn_attribution_audit(trie_audit, &evidence_map, self.config.tenant_id)
+        });
+        let recommended_route = Some(self.route_turn(&RoutingSignals {
+            has_mutation_intent: prompt_mut_intent || saw_mutation_event,
+            requires_audit_trail: prompt_audit_req,
+            is_multi_hop_or_temporal: prompt_temporal_or_mh || saw_as_of_query || query_hops > 1,
+            latent_p_null: init_p_null,
+            latent_top_span_prob: init_top_prob,
+            literal_slots_detected: evidence_map.len(),
+        }));
+        // `run_turn_with_signals` always executes the explicit backend loop; report that honestly.
+        let execution_route = Some(ExecutionRoute::ExplicitAuditPath);
         let verification = if self.config.verify_post_generation {
             Some(verify_answer(
                 &final_answer,
@@ -1969,6 +2219,15 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             BTreeMap::new()
         };
 
+        if let Some(tid) = speculative_task_id.take() {
+            pipeline_scheduler.cancel(tid, turn_start.elapsed().as_micros() as u64);
+        }
+        let pipeline_overlap = if query_hops > 0 {
+            Some(pipeline_scheduler.telemetry())
+        } else {
+            None
+        };
+
         Ok(RuntimeTurnOutput {
             full_transcript,
             final_answer,
@@ -1978,9 +2237,91 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             final_kv_position: self.backend.kv_position(),
             verification,
             citation_trie_audit,
+            execution_route,
+            recommended_route,
+            attribution_audit,
+            pipeline_overlap,
             alias_map,
         })
     }
+}
+
+fn build_turn_attribution_audit(
+    trie_audit: &CitationTrieAudit,
+    evidence_map: &TurnEvidenceMap,
+    tenant_id: i64,
+) -> AttributionAuditReport {
+    // Derive eligibility strictly from `CitationAllowlistTrie` output rather than
+    // reparsing `final_answer`, so leading-zero (`[mem:007]`), malformed, and unclosed
+    // spans can never pass grounding.
+    let authorized_ids: HashSet<i64> = evidence_map.entries().map(|e| e.memory_id).collect();
+    let mut raw_entries: Vec<(String, i64, i64, (usize, usize))> = Vec::new();
+    let mut colliding_non_canonical = 0usize;
+
+    for &id in &trie_audit.valid_citations {
+        if let Some(entry) = evidence_map.lookup_memory_id(id) {
+            raw_entries.push((
+                format!("[mem:{id}]"),
+                id,
+                entry.revision_ts,
+                (0, entry.content.len()),
+            ));
+        } else {
+            raw_entries.push((format!("[mem:{id}]"), id, 0, (0, 0)));
+        }
+    }
+
+    for &id in &trie_audit.unauthorized_citations {
+        if authorized_ids.contains(&id) {
+            // Numerically matches an authorized ID but failed canonical trie matching
+            // (e.g. leading zero `[mem:007]`); pass empty span so grounding fails closed.
+            colliding_non_canonical += 1;
+            raw_entries.push((String::new(), id, 0, (0, 0)));
+        } else {
+            raw_entries.push((format!("[mem:{id}]"), id, 0, (0, 0)));
+        }
+    }
+
+    let extra_malformed = if trie_audit.malformed_count > 0
+        && trie_audit.unauthorized_citations.is_empty()
+        && colliding_non_canonical == 0
+    {
+        trie_audit.malformed_count
+    } else {
+        trie_audit
+            .malformed_count
+            .saturating_sub(trie_audit.rejected_groups.len())
+    };
+
+    let total = raw_entries.len();
+    let mass = if total == 0 {
+        0.0
+    } else {
+        1.0 / (total as f64)
+    };
+    let raw_weights: Vec<RawAttributionWeight> = raw_entries
+        .into_iter()
+        .map(|(span, id, rev_ts, range)| (span, id, rev_ts, range, mass, tenant_id))
+        .collect();
+    let exported = export_span_attributions(&raw_weights, 0.0);
+    let mut report = verify_attribution_grounding(&exported, &authorized_ids, tenant_id, 0.0);
+    if extra_malformed > 0 {
+        report.ungrounded_spans = report.ungrounded_spans.saturating_add(extra_malformed);
+        report.total_spans = report.total_spans.saturating_add(extra_malformed);
+        report.grounding_rate = if report.total_spans == 0 {
+            1.0
+        } else {
+            report.grounded_spans as f64 / report.total_spans as f64
+        };
+        report.passed = false;
+    }
+    report
+}
+
+/// Return the exact intersection length (in microseconds) of two monotonic
+/// intervals `[a_start, a_end]` and `[b_start, b_end]`, returning `0` when disjoint.
+pub fn interval_overlap_us(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> u64 {
+    a_end.min(b_end).saturating_sub(a_start.max(b_start))
 }
 
 /// Conservative word-boundary detector for explicit memory-mutation intent in a user prompt.

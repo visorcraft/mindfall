@@ -7,22 +7,39 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use mindfall::adaptation_gate::{evaluate_a2_qualification, A2QualificationInput};
 use mindfall::canary::{
     default_canary_20_questions, run_canary_suite_with_embedder, CanaryQuestion,
 };
+use mindfall::cartridge::{pack_hot_cartridge, unpack_and_verify_cartridge, CartridgeEntry};
 use mindfall::contracts::EmbedderFingerprint;
 use mindfall::embedder::CandleBertEmbeddingProvider;
-use mindfall::explore::{explore_codebase, ExploreRequest};
+use mindfall::explore::{
+    compile_evidence_bundle, explore_codebase, EvidenceCompileRequest, ExploreRequest,
+    DEFAULT_EVIDENCE_TOKEN_BUDGET,
+};
+use mindfall::hierarchical_route::{route_authorized_shards, NamespaceShard, ShardRouteQuery};
 use mindfall::ingest::{sync_repo_structural_with_edges, sync_repo_with_progress, IngestProgress};
-use mindfall::kv_economics::{rebase_partial_rope_key, BoltKvGeometry, MongrelKvScope};
+use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope, PartialRopeDeltaTable};
 use mindfall::ledger::TurnLedger;
 use mindfall::mcp::{serve_mcp_stdio, McpServerConfig, McpServerContext};
+use mindfall::memory_os::{
+    plan_sleep_maintenance, ArtifactTier, ResidencyEntry, ResidencyWeights, SleepBudget,
+};
 use mindfall::memory_page::{
     decode_mongrel_kv_blob, dequantize_mkkv_layer_to_f32, encode_mongrel_kv_blob,
-    encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv, sha256_bytes_hex, KvQuantKind,
-    MemoryPageStore, MongrelKvLayerBlob, MongrelKvPageBlob,
+    encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv, sha256_bytes_hex, ExpectedPageQuant,
+    KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob, MongrelKvPageBlob,
+    MongrelKvPageSession, PagePayload, PrefixKvCacheIndex,
 };
-use mindfall::protocol::{ProtocolContext, ProtocolExecutor};
+use mindfall::multimodal_evidence::{
+    archive_multimodal_evidence, query_multimodal_evidence_filtered, MediaModality,
+    MultimodalEvidenceInput,
+};
+use mindfall::protocol::{ProtocolContext, ProtocolExecutor, QueryMode};
+use mindfall::recall_bridge::{
+    execute_recall_bridge, RecallBridgeRequest, MAX_RECALL_BRIDGE_TOP_K,
+};
 use mindfall::reranker::{CandleCrossEncoderReranker, Reranker};
 use mindfall::runtime::{
     HashEmbeddingProvider, LlamaBackend, MindfallRuntime, RuntimeConfig, ScriptedLlamaBackend,
@@ -31,6 +48,8 @@ use mindfall::runtime::{
 use mindfall::scip::import_scip_file;
 use mindfall::session::{ReuseDecision, SessionKey, SessionStore};
 use mindfall::store::{MindfallStore, RepoRegistration};
+use mindfall::verifier::CitationAllowlistTrie;
+use mindfall::working_set::WorkingSetBudget;
 use mongreldb_core::EmbeddingProvider;
 use sha2::{Digest, Sha256};
 
@@ -95,6 +114,58 @@ fn print_usage() {
     );
     println!(
         "  --bench-mkkv-arm <SCOPE> <QUANT> <N_TOKENS>  Benchmark MKKV v1/v2 encode/decode/dequant/RoPE-rebase latency (QUANT includes l23q8_restq4)"
+    );
+    println!(
+        "  --bench-a2-e2e <SCOPE> <QUANT> <N_TOKENS>    Benchmark cold vs warm zero-rebase MongrelKvPageSession + CitationAllowlistTrie audit"
+    );
+    println!(
+        "  --compile-evidence <QUERY>  Compile SCIP-guided compact evidence bundle as JSON (bounded by --budget-tokens)"
+    );
+    println!("  --budget-tokens <N>   Token budget for --compile-evidence (default: 512)");
+    println!(
+        "  --pack-cartridge <PAGE_DIR> <OUT_PATH>  Pack verified MemoryPageStore pages into a P6.4 hot-memory cartridge"
+    );
+    println!(
+        "  --verify-cartridge <PATH>   Verify P6.4 hot-memory cartridge integrity, version, and fingerprints"
+    );
+    println!("  --expected-tenant <ID>      Expected tenant_id for --verify-cartridge");
+    println!("  --expected-repo <ID>        Expected repo_id for --verify-cartridge");
+    println!("  --expected-min-policy-gen <N>  Minimum policy_generation for --verify-cartridge");
+    println!("  --expected-model-fp <FP>    Expected model_fingerprint for --verify-cartridge");
+    println!(
+        "  --expected-tokenizer-fp <FP>   Expected tokenizer_fingerprint for --verify-cartridge"
+    );
+    println!(
+        "  --expected-embedder-fp <FP>    Expected embedder_fingerprint for --verify-cartridge"
+    );
+    println!(
+        "  --sleep-maintenance <PAGE_DIR>  Compute deterministic P3.6 sleep/maintenance plan over page store + PrefixKvCacheIndex"
+    );
+    println!(
+        "  --max-retained-bytes <N>  Retained byte budget for --sleep-maintenance (default: 67108864)"
+    );
+    println!(
+        "  --qualify-a2 <JSON_PATH>    Evaluate 9-gate P6.7 Approach 2 qualification scorecard (exit 0 pass / 1 fail)"
+    );
+    println!(
+        "  --report-only         With --qualify-a2, print scorecard JSON and exit 0 even when gates fail"
+    );
+    println!(
+        "  --recall-bridge <QUERY>  Run read-only snapshot-pinned P4.1 recall bridge query as JSON"
+    );
+    println!(
+        "  --top-k <N>           Result limit for --recall-bridge (default: 5, 1..={MAX_RECALL_BRIDGE_TOP_K})"
+    );
+    println!(
+        "  --as-of <TS>          Optional temporal timestamp for --recall-bridge / --query-media"
+    );
+    println!(
+        "  --archive-media <JSON_PATH>  Redact, hash, and archive P6.6 multimodal evidence JSON"
+    );
+    println!("  --query-media <QUERY> Query scoped P6.6 multimodal evidence as JSON");
+    println!("  --modality <KIND>     Filter --query-media by image|audio|pdf_page|screen_capture");
+    println!(
+        "  --route-shards <SHARDS_JSON>  Run pre-authorized P4.4/P6.3 hierarchical shard router as JSON"
     );
     println!(
         "  --dim <N>             Embedding dimension when using --allow-hash-embedder (default: 64)"
@@ -215,6 +286,28 @@ struct CliArgs {
     sweep_orphan_pages: Option<PathBuf>,
     verify_mkkv_parity: Option<PathBuf>,
     bench_mkkv_arm: Option<(String, String, u32)>,
+    bench_a2_e2e: Option<(String, String, u32)>,
+    compile_evidence: Option<String>,
+    budget_tokens: usize,
+    pack_cartridge: Option<(PathBuf, PathBuf)>,
+    verify_cartridge: Option<PathBuf>,
+    expected_tenant: Option<i64>,
+    expected_repo: Option<i64>,
+    expected_min_policy_gen: Option<u64>,
+    expected_model_fp: Option<String>,
+    expected_tokenizer_fp: Option<String>,
+    expected_embedder_fp: Option<String>,
+    sleep_maintenance: Option<PathBuf>,
+    max_retained_bytes: u64,
+    qualify_a2: Option<PathBuf>,
+    report_only: bool,
+    recall_bridge: Option<String>,
+    top_k: usize,
+    as_of_ts: Option<i64>,
+    archive_media: Option<PathBuf>,
+    query_media: Option<String>,
+    modality: Option<MediaModality>,
+    route_shards: Option<PathBuf>,
     dim: Option<u32>,
     tenant_id: i64,
     repo_id: i64,
@@ -290,6 +383,28 @@ fn parse_args() -> Result<CliArgs, String> {
         sweep_orphan_pages: None,
         verify_mkkv_parity: None,
         bench_mkkv_arm: None,
+        bench_a2_e2e: None,
+        compile_evidence: None,
+        budget_tokens: DEFAULT_EVIDENCE_TOKEN_BUDGET,
+        pack_cartridge: None,
+        verify_cartridge: None,
+        expected_tenant: None,
+        expected_repo: None,
+        expected_min_policy_gen: None,
+        expected_model_fp: None,
+        expected_tokenizer_fp: None,
+        expected_embedder_fp: None,
+        sleep_maintenance: None,
+        max_retained_bytes: 64 * 1024 * 1024,
+        qualify_a2: None,
+        report_only: false,
+        recall_bridge: None,
+        top_k: 5,
+        as_of_ts: None,
+        archive_media: None,
+        query_media: None,
+        modality: None,
+        route_shards: None,
         dim: None,
         tenant_id: 1,
         repo_id: 1,
@@ -451,6 +566,171 @@ fn parse_args() -> Result<CliArgs, String> {
                     return Err("--bench-mkkv-arm N_TOKENS must be >= 1".into());
                 }
                 cli.bench_mkkv_arm = Some((scope, quant, nt));
+            }
+            "--bench-a2-e2e" => {
+                let scope = args
+                    .next()
+                    .ok_or("--bench-a2-e2e requires <SCOPE> <QUANT> <N_TOKENS>")?;
+                let quant = args
+                    .next()
+                    .ok_or("--bench-a2-e2e requires <SCOPE> <QUANT> <N_TOKENS>")?;
+                let nt_s = args
+                    .next()
+                    .ok_or("--bench-a2-e2e requires <SCOPE> <QUANT> <N_TOKENS>")?;
+                let nt: u32 = nt_s
+                    .parse()
+                    .map_err(|_| format!("invalid --bench-a2-e2e N_TOKENS '{nt_s}'"))?;
+                if nt == 0 {
+                    return Err("--bench-a2-e2e N_TOKENS must be >= 1".into());
+                }
+                cli.bench_a2_e2e = Some((scope, quant, nt));
+            }
+            "--compile-evidence" => {
+                let v = args
+                    .next()
+                    .ok_or("--compile-evidence requires a query string")?;
+                cli.compile_evidence = Some(v);
+            }
+            "--budget-tokens" => {
+                let v = args
+                    .next()
+                    .ok_or("--budget-tokens requires a positive integer")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --budget-tokens '{v}'"))?;
+                if n == 0 {
+                    return Err("--budget-tokens must be > 0".into());
+                }
+                cli.budget_tokens = n;
+            }
+            "--pack-cartridge" => {
+                let page_dir = args
+                    .next()
+                    .ok_or("--pack-cartridge requires <PAGE_DIR> <OUT_PATH>")?;
+                let out_path = args
+                    .next()
+                    .ok_or("--pack-cartridge requires <PAGE_DIR> <OUT_PATH>")?;
+                cli.pack_cartridge = Some((PathBuf::from(page_dir), PathBuf::from(out_path)));
+            }
+            "--verify-cartridge" => {
+                let v = args
+                    .next()
+                    .ok_or("--verify-cartridge requires a cartridge file path")?;
+                cli.verify_cartridge = Some(PathBuf::from(v));
+            }
+            "--expected-tenant" => {
+                let v = args.next().ok_or("--expected-tenant requires an integer")?;
+                cli.expected_tenant = Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid --expected-tenant '{v}'"))?,
+                );
+            }
+            "--expected-repo" => {
+                let v = args.next().ok_or("--expected-repo requires an integer")?;
+                cli.expected_repo = Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid --expected-repo '{v}'"))?,
+                );
+            }
+            "--expected-min-policy-gen" => {
+                let v = args
+                    .next()
+                    .ok_or("--expected-min-policy-gen requires a non-negative integer")?;
+                cli.expected_min_policy_gen = Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid --expected-min-policy-gen '{v}'"))?,
+                );
+            }
+            "--expected-model-fp" => {
+                cli.expected_model_fp = Some(
+                    args.next()
+                        .ok_or("--expected-model-fp requires a fingerprint")?,
+                );
+            }
+            "--expected-tokenizer-fp" => {
+                cli.expected_tokenizer_fp = Some(
+                    args.next()
+                        .ok_or("--expected-tokenizer-fp requires a fingerprint")?,
+                );
+            }
+            "--expected-embedder-fp" => {
+                cli.expected_embedder_fp = Some(
+                    args.next()
+                        .ok_or("--expected-embedder-fp requires a fingerprint")?,
+                );
+            }
+            "--sleep-maintenance" => {
+                let v = args
+                    .next()
+                    .ok_or("--sleep-maintenance requires a page store directory path")?;
+                cli.sleep_maintenance = Some(PathBuf::from(v));
+            }
+            "--max-retained-bytes" => {
+                let v = args
+                    .next()
+                    .ok_or("--max-retained-bytes requires a non-negative integer")?;
+                cli.max_retained_bytes = v
+                    .parse()
+                    .map_err(|_| format!("invalid --max-retained-bytes '{v}'"))?;
+            }
+            "--qualify-a2" => {
+                let v = args
+                    .next()
+                    .ok_or("--qualify-a2 requires a metrics JSON file path")?;
+                cli.qualify_a2 = Some(PathBuf::from(v));
+            }
+            "--report-only" => {
+                cli.report_only = true;
+            }
+            "--recall-bridge" => {
+                let v = args
+                    .next()
+                    .ok_or("--recall-bridge requires a query string")?;
+                cli.recall_bridge = Some(v);
+            }
+            "--top-k" => {
+                let v = args.next().ok_or("--top-k requires a positive integer")?;
+                let n: usize = v.parse().map_err(|_| format!("invalid --top-k '{v}'"))?;
+                if n == 0 || n > MAX_RECALL_BRIDGE_TOP_K {
+                    return Err(format!("--top-k must be in 1..={MAX_RECALL_BRIDGE_TOP_K}"));
+                }
+                cli.top_k = n;
+            }
+            "--as-of" => {
+                let v = args.next().ok_or("--as-of requires an integer timestamp")?;
+                cli.as_of_ts = Some(v.parse().map_err(|_| format!("invalid --as-of '{v}'"))?);
+            }
+            "--archive-media" => {
+                let v = args
+                    .next()
+                    .ok_or("--archive-media requires a JSON file path")?;
+                cli.archive_media = Some(PathBuf::from(v));
+            }
+            "--query-media" => {
+                let v = args.next().ok_or("--query-media requires a query string")?;
+                cli.query_media = Some(v);
+            }
+            "--modality" => {
+                let v = args
+                    .next()
+                    .ok_or("--modality requires image|audio|pdf_page|screen_capture")?;
+                cli.modality = Some(match v.trim() {
+                    "image" => MediaModality::Image,
+                    "audio" => MediaModality::Audio,
+                    "pdf_page" => MediaModality::PdfPage,
+                    "screen_capture" => MediaModality::ScreenCapture,
+                    other => {
+                        return Err(format!(
+                            "invalid --modality '{other}' (expected image|audio|pdf_page|screen_capture)"
+                        ))
+                    }
+                });
+            }
+            "--route-shards" => {
+                let v = args
+                    .next()
+                    .ok_or("--route-shards requires a JSON file path")?;
+                cli.route_shards = Some(PathBuf::from(v));
             }
             "--dim" => {
                 let v = args.next().ok_or("--dim requires an integer")?;
@@ -920,11 +1200,12 @@ fn run_bench_mkkv_arm(
     let decode_dequant_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
 
     let t_rb0 = std::time::Instant::now();
+    let rope_table = PartialRopeDeltaTable::new(64, 128, 1_000_000.0)?;
     let mut rope_checksum = 0.0f64;
-    for (hd, k_vec) in &global_keys_f32 {
-        for (pos, chunk) in k_vec.chunks_exact(*hd).enumerate() {
-            let rebased = rebase_partial_rope_key(chunk, pos, pos + 64, 128, 1_000_000.0)?;
-            rope_checksum += rebased[0] as f64;
+    for (hd, k_vec) in &mut global_keys_f32 {
+        rope_table.apply_batch_in_place(k_vec, *hd)?;
+        if let Some(&v0) = k_vec.first() {
+            rope_checksum += v0 as f64;
         }
     }
     let rope_rebase_ms = t_rb0.elapsed().as_secs_f64() * 1000.0;
@@ -949,6 +1230,671 @@ fn run_bench_mkkv_arm(
         "dequant_gb_s": (dequant_gb_s * 100.0).round() / 100.0,
         "rope_checksum_finite": rope_checksum.is_finite(),
     }))
+}
+
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn build_synthetic_mkkv_blob(
+    scope: MongrelKvScope,
+    quant_s: &str,
+    n_tokens: u32,
+) -> mindfall::Result<(MongrelKvPageBlob, Vec<u8>, ExpectedPageQuant, &'static str)> {
+    let is_l23q8_restq4 = quant_s.trim() == "l23q8_restq4";
+    let uniform_quant = if is_l23q8_restq4 {
+        KvQuantKind::Int4Group32
+    } else {
+        parse_mkkv_quant_arg(quant_s)?
+    };
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    let n_kv_heads = geom.global_nkv as u16;
+    let mut layers = Vec::with_capacity(scope.layer_ids().len());
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_f32 = || -> f32 {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u = ((seed >> 40) as f32) / (1u32 << 24) as f32;
+        (u - 0.5) * 1.4
+    };
+    for &lid in scope.layer_ids() {
+        let is_global = MongrelKvScope::is_global_layer(lid);
+        let hd = if is_global {
+            geom.global_head_dim
+        } else {
+            geom.local_head_dim
+        } as u16;
+        let lq = if is_l23q8_restq4 {
+            if lid == 23 {
+                KvQuantKind::Int8Group32
+            } else {
+                KvQuantKind::Int4Group32
+            }
+        } else {
+            uniform_quant
+        };
+        let n_el = (n_tokens as usize) * (n_kv_heads as usize) * (hd as usize);
+        let k_src: Vec<f32> = (0..n_el).map(|_| next_f32()).collect();
+        let v_src: Vec<f32> = (0..n_el).map(|_| next_f32()).collect();
+        let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&k_src, lq)?;
+        let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&v_src, lq)?;
+        layers.push(MongrelKvLayerBlob {
+            layer_id: lid,
+            head_dim: hd,
+            is_global,
+            quant: if is_l23q8_restq4 { Some(lq) } else { None },
+            k_data,
+            v_data,
+            k_scales_f16,
+            v_scales_f16,
+        });
+    }
+    if is_l23q8_restq4 {
+        let page = MongrelKvPageBlob {
+            scope,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens,
+            n_kv_heads,
+            is_mixed_v2: true,
+            layers,
+        };
+        let wire = encode_mongrel_kv_blob_v2(&page)?;
+        Ok((page, wire, ExpectedPageQuant::MixedV2, "l23q8_restq4"))
+    } else {
+        let page = MongrelKvPageBlob {
+            scope,
+            quant: uniform_quant,
+            group_size: uniform_quant.group_size(),
+            n_tokens,
+            n_kv_heads,
+            is_mixed_v2: false,
+            layers,
+        };
+        let wire = encode_mongrel_kv_blob(&page)?;
+        Ok((
+            page,
+            wire,
+            ExpectedPageQuant::UniformV1(uniform_quant),
+            uniform_quant.as_str(),
+        ))
+    }
+}
+
+fn run_bench_a2_e2e(
+    scope_s: &str,
+    quant_s: &str,
+    n_tokens: u32,
+) -> mindfall::Result<serde_json::Value> {
+    let scope = parse_mkkv_scope_arg(scope_s)?;
+    let (page, wire, exp_quant, quant_label) = build_synthetic_mkkv_blob(scope, quant_s, n_tokens)?;
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "mindfall_bench_a2_e2e_{}_{}",
+        std::process::id(),
+        default_now_ns()
+    ));
+    let _cleanup = TempDirGuard(tmp_dir.clone());
+    let store = MemoryPageStore::open(&tmp_dir)?;
+    let raw = b"synthetic benchmark evidence body".to_vec();
+    let mut hasher = Sha256::new();
+    hasher.update(&raw);
+    hasher.update([0x01]);
+    hasher.update(&wire);
+    let mut checksum = String::with_capacity(64);
+    for b in hasher.finalize() {
+        checksum.push_str(&format!("{b:02x}"));
+    }
+    let (m_dtype, m_quant) = match exp_quant {
+        ExpectedPageQuant::MixedV2 => ("mixed_v2", "mixed_v2"),
+        ExpectedPageQuant::UniformV1(KvQuantKind::Bf16) => ("bf16", "none"),
+        ExpectedPageQuant::UniformV1(KvQuantKind::Int8Group32) => ("int8", "int8_g32"),
+        ExpectedPageQuant::UniformV1(KvQuantKind::Int4Group32) => ("int4", "int4_g32"),
+    };
+    let manifest = MemoryPageManifest {
+        memory_id: 1,
+        revision_id: 1,
+        parent_id: None,
+        lineage_id: 1,
+        principal_scope: (1, 1),
+        policy_generation: 1,
+        transaction_generation: 1,
+        valid_from_ts: 1,
+        valid_to_ts: i64::MAX,
+        content_hash: sha256_bytes_hex(&raw),
+        source_byte_ranges: vec![(0, raw.len())],
+        tokenizer_fingerprint: "tok-bench".into(),
+        token_ids: vec![1, 2],
+        byte_token_map: vec![],
+        embedder_fingerprint: "emb-bench".into(),
+        representation_kind: "mongrel_kv".into(),
+        model_fingerprint: "bolt-bench".into(),
+        adapter_fingerprint: None,
+        layer_set: scope.layer_ids().to_vec(),
+        shape: vec![
+            page.layers.len(),
+            n_tokens as usize,
+            page.n_kv_heads as usize,
+        ],
+        dtype: m_dtype.into(),
+        quantization: m_quant.into(),
+        position_contract: "abs_rope_sw512".into(),
+        payload_reference: "bench_p1".into(),
+        checksum,
+    };
+    store.stage_and_publish(
+        &manifest,
+        &PagePayload {
+            raw_bytes: raw,
+            latent_blob: Some(wire.clone()),
+        },
+    )?;
+
+    let mut session = MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: wire.len().saturating_mul(4).max(1024 * 1024),
+            max_entries: 16,
+        },
+        128,
+        1_000_000.0,
+    );
+    let t_cold0 = std::time::Instant::now();
+    let cold = session.prepare_page(
+        &store,
+        "bench_p1",
+        1,
+        1,
+        1,
+        1,
+        100,
+        "tok-bench",
+        "bolt-bench",
+        None,
+        scope,
+        exp_quant,
+        0,
+        64,
+    )?;
+    let cold_total_ms = t_cold0.elapsed().as_secs_f64() * 1000.0;
+
+    let t_warm0 = std::time::Instant::now();
+    let warm = session.prepare_page(
+        &store,
+        "bench_p1",
+        1,
+        1,
+        1,
+        1,
+        100,
+        "tok-bench",
+        "bolt-bench",
+        None,
+        scope,
+        exp_quant,
+        0,
+        64,
+    )?;
+    let warm_total_ms = t_warm0.elapsed().as_secs_f64() * 1000.0;
+
+    let trie = CitationAllowlistTrie::from_retained_ids(&[1, 2]);
+    let t_cite0 = std::time::Instant::now();
+    let (repaired_text, audit) = trie.audit_and_repair_citations(
+        "Answer supported by [mem:1, 2] and rejected unauthorized [mem:999].",
+    );
+    let cite_audit_us = t_cite0.elapsed().as_micros();
+
+    let stats = session.prefix_index.stats();
+    Ok(serde_json::json!({
+        "scope": scope.as_str(),
+        "quant": quant_label,
+        "mkkv_version": if page.is_mixed_v2 { 2 } else { 1 },
+        "n_tokens": n_tokens,
+        "blob_bytes": wire.len(),
+        "bytes_per_token": ((wire.len() as f64) / (n_tokens as f64) * 100.0).round() / 100.0,
+        "cold_cache_hit": cold.cache_hit,
+        "cold_rebased": cold.rebased,
+        "cold_decode_dequant_ms": (cold.decode_dequant_ms * 1000.0).round() / 1000.0,
+        "cold_rope_rebase_ms": (cold.rope_rebase_ms * 1000.0).round() / 1000.0,
+        "cold_total_ms": (cold_total_ms * 1000.0).round() / 1000.0,
+        "warm_cache_hit": warm.cache_hit,
+        "warm_rebased": warm.rebased,
+        "warm_decode_dequant_ms": (warm.decode_dequant_ms * 1000.0).round() / 1000.0,
+        "warm_rope_rebase_ms": (warm.rope_rebase_ms * 1000.0).round() / 1000.0,
+        "warm_total_ms": (warm_total_ms * 1000.0).round() / 1000.0,
+        "prefix_hits": stats.hits,
+        "prefix_misses": stats.misses,
+        "working_set_bytes": session.working_set.used_bytes(),
+        "working_set_entries": session.working_set.len(),
+        "citation_audit_us": cite_audit_us,
+        "citation_repaired_text": repaired_text,
+        "citation_repaired_groups": audit.repaired_groups.len(),
+        "citation_unauthorized": audit.unauthorized_citations,
+        "citation_malformed_count": audit.malformed_count,
+    }))
+}
+
+fn run_pack_cartridge(
+    page_dir: &std::path::Path,
+    out_path: &std::path::Path,
+) -> mindfall::Result<serde_json::Value> {
+    let store = MemoryPageStore::open(page_dir)?;
+    let insp = store.inspect_all_pages()?;
+    if insp.invalid_pages > 0 {
+        return Err(mindfall::error::MindfallError::Validation(format!(
+            "refusing to pack cartridge: {} invalid page(s) in {}",
+            insp.invalid_pages,
+            page_dir.display()
+        )));
+    }
+    if insp.valid_pages == 0 {
+        return Err(mindfall::error::MindfallError::Validation(format!(
+            "refusing to pack empty cartridge: no valid pages in {}",
+            page_dir.display()
+        )));
+    }
+    let mut entries = Vec::with_capacity(insp.valid_pages);
+    let mut scope_ref: Option<(i64, i64, String, String, String)> = None;
+    let mut min_policy_gen = u64::MAX;
+    for p in &insp.pages {
+        let man_bytes = std::fs::read(page_dir.join(format!("{}.manifest.json", p.page_ref)))
+            .map_err(|e| {
+                mindfall::error::MindfallError::Runtime(format!(
+                    "read manifest {}: {e}",
+                    p.page_ref
+                ))
+            })?;
+        let manifest: MemoryPageManifest = serde_json::from_slice(&man_bytes)?;
+        if let Some(ref adapter_fp) = manifest.adapter_fingerprint {
+            return Err(mindfall::error::MindfallError::Validation(format!(
+                "refusing to pack adapter-bound page '{}' (adapter_fingerprint='{adapter_fp}'): cartridge format v1 does not carry adapter_fingerprint",
+                p.page_ref
+            )));
+        }
+        let cur_scope = (
+            manifest.principal_scope.0,
+            manifest.principal_scope.1,
+            manifest.model_fingerprint.clone(),
+            manifest.tokenizer_fingerprint.clone(),
+            manifest.embedder_fingerprint.clone(),
+        );
+        match &scope_ref {
+            None => scope_ref = Some(cur_scope),
+            Some(exp) if exp != &cur_scope => {
+                return Err(mindfall::error::MindfallError::Validation(format!(
+                    "mixed scope/fingerprint page '{}' refused in cartridge pack",
+                    p.page_ref
+                )));
+            }
+            Some(_) => {}
+        }
+        min_policy_gen = min_policy_gen.min(manifest.policy_generation);
+        let raw_bytes =
+            std::fs::read(page_dir.join(format!("{}.raw", p.page_ref))).map_err(|e| {
+                mindfall::error::MindfallError::Runtime(format!("read raw {}: {e}", p.page_ref))
+            })?;
+        let lat_path = page_dir.join(format!("{}.lat", p.page_ref));
+        let latent_bytes = if lat_path.exists() {
+            Some(std::fs::read(&lat_path).map_err(|e| {
+                mindfall::error::MindfallError::Runtime(format!("read lat {}: {e}", p.page_ref))
+            })?)
+        } else {
+            None
+        };
+        entries.push(CartridgeEntry {
+            memory_id: manifest.memory_id,
+            revision_ts: manifest.valid_from_ts,
+            symbol_path: manifest.payload_reference,
+            raw_bytes,
+            latent_bytes,
+        });
+    }
+    let (tenant_id, repo_id, model_fp, tok_fp, emb_fp) =
+        scope_ref.expect("validated non-empty pages");
+    let cartridge_id = out_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mindfall_cartridge")
+        .to_string();
+    let packed = pack_hot_cartridge(
+        &cartridge_id,
+        tenant_id,
+        repo_id,
+        min_policy_gen,
+        &model_fp,
+        &tok_fp,
+        &emb_fp,
+        entries,
+    )?;
+    // Verify packed cartridge bytes strictly BEFORE writing or publishing.
+    let verified = unpack_and_verify_cartridge(
+        &packed,
+        tenant_id,
+        repo_id,
+        min_policy_gen,
+        &model_fp,
+        &tok_fp,
+        &emb_fp,
+    )?;
+    let parent = match out_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    std::fs::create_dir_all(&parent)
+        .map_err(|e| mindfall::error::MindfallError::Runtime(format!("create out parent: {e}")))?;
+    let stem = out_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cartridge");
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".{stem}.{}.{}.{seq}.tmp",
+        std::process::id(),
+        default_now_ns()
+    ));
+    let mut tmp_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| {
+            mindfall::error::MindfallError::Runtime(format!("create tmp {}: {e}", tmp.display()))
+        })?;
+    // P2-03: Arm OwnedTmpGuard ONLY after create_new(true) succeeds so AlreadyExists
+    // never deletes a pre-existing file.
+    struct OwnedTmpGuard {
+        path: PathBuf,
+        armed: bool,
+    }
+    impl Drop for OwnedTmpGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+    let mut guard = OwnedTmpGuard {
+        path: tmp.clone(),
+        armed: true,
+    };
+    tmp_file
+        .write_all(&packed)
+        .map_err(|e| mindfall::error::MindfallError::Runtime(format!("write tmp: {e}")))?;
+    tmp_file
+        .sync_all()
+        .map_err(|e| mindfall::error::MindfallError::Runtime(format!("sync tmp: {e}")))?;
+    drop(tmp_file);
+    std::fs::rename(&tmp, out_path)
+        .map_err(|e| mindfall::error::MindfallError::Runtime(format!("rename cartridge: {e}")))?;
+    guard.armed = false;
+    Ok(serde_json::json!({
+        "out_path": out_path.display().to_string(),
+        "cartridge_id": verified.header.cartridge_id,
+        "cartridge_bytes": packed.len(),
+        "entry_count": verified.header.entry_count,
+        "tenant_id": verified.header.tenant_id,
+        "repo_id": verified.header.repo_id,
+        "policy_generation": verified.header.policy_generation,
+        "payload_sha256": verified.header.payload_sha256,
+    }))
+}
+
+struct CartridgeExpectations<'a> {
+    tenant_id: Option<i64>,
+    repo_id: Option<i64>,
+    min_policy_gen: Option<u64>,
+    model_fp: Option<&'a str>,
+    tokenizer_fp: Option<&'a str>,
+    embedder_fp: Option<&'a str>,
+}
+
+fn run_verify_cartridge(
+    path: &std::path::Path,
+    exp: CartridgeExpectations<'_>,
+) -> mindfall::Result<serde_json::Value> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        mindfall::error::MindfallError::Runtime(format!("read {}: {e}", path.display()))
+    })?;
+    let peek: mindfall::cartridge::HotMemoryCartridge = serde_json::from_slice(&bytes)?;
+    let h = &peek.header;
+
+    let mut checked: Vec<&'static str> = Vec::new();
+    let exp_tenant = if let Some(v) = exp.tenant_id {
+        checked.push("tenant_id");
+        v
+    } else {
+        h.tenant_id
+    };
+    let exp_repo = if let Some(v) = exp.repo_id {
+        checked.push("repo_id");
+        v
+    } else {
+        h.repo_id
+    };
+    let exp_pol = if let Some(v) = exp.min_policy_gen {
+        checked.push("min_policy_generation");
+        v
+    } else {
+        h.policy_generation
+    };
+    let exp_model = if let Some(v) = exp.model_fp {
+        checked.push("model_fingerprint");
+        v
+    } else {
+        h.model_fingerprint.as_str()
+    };
+    let exp_tok = if let Some(v) = exp.tokenizer_fp {
+        checked.push("tokenizer_fingerprint");
+        v
+    } else {
+        h.tokenizer_fingerprint.as_str()
+    };
+    let exp_emb = if let Some(v) = exp.embedder_fp {
+        checked.push("embedder_fingerprint");
+        v
+    } else {
+        h.embedder_fingerprint.as_str()
+    };
+
+    // P1-02: Cartridge v1 SHA-256 covers entry bytes only (header provenance is unauthenticated
+    // until signed cartridge manifests land), so scope_authenticated is always false.
+    let verification_mode = if checked.len() == 6 {
+        "integrity_and_expectations_matched"
+    } else if checked.is_empty() {
+        "integrity_only"
+    } else {
+        "partial_expectations"
+    };
+
+    let verified = unpack_and_verify_cartridge(
+        &bytes, exp_tenant, exp_repo, exp_pol, exp_model, exp_tok, exp_emb,
+    )?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "verification_mode": verification_mode,
+        "expectations_matched": checked.len() == 6,
+        "scope_authenticated": false,
+        "checked_expectations": checked,
+        "path": path.display().to_string(),
+        "cartridge_id": verified.header.cartridge_id,
+        "format_version": verified.header.format_version,
+        "tenant_id": verified.header.tenant_id,
+        "repo_id": verified.header.repo_id,
+        "policy_generation": verified.header.policy_generation,
+        "entry_count": verified.header.entry_count,
+        "payload_sha256": verified.header.payload_sha256,
+        "model_fingerprint": verified.header.model_fingerprint,
+        "tokenizer_fingerprint": verified.header.tokenizer_fingerprint,
+        "embedder_fingerprint": verified.header.embedder_fingerprint,
+    }))
+}
+
+fn run_sleep_maintenance(
+    page_dir: &std::path::Path,
+    max_retained_bytes: u64,
+) -> mindfall::Result<serde_json::Value> {
+    let store = MemoryPageStore::open(page_dir)?;
+    let insp = store.inspect_all_pages()?;
+    let idx = PrefixKvCacheIndex::load_from_store(&store)?;
+    let stats = idx.stats();
+    let mut entries = Vec::with_capacity(insp.pages.len());
+    for p in &insp.pages {
+        entries.push(ResidencyEntry {
+            artifact_id: format!("raw:{}", p.page_ref),
+            tier: ArtifactTier::AuthoritativeSource,
+            reuse_prob: 1.0,
+            rebuild_cost: 100.0,
+            bytes: p.raw_bytes,
+            energy_cost: 0.0,
+            staleness_risk: 0.0,
+        });
+        if p.latent_bytes > 0 {
+            entries.push(ResidencyEntry {
+                artifact_id: format!("lat:{}", p.page_ref),
+                tier: if p.ok {
+                    ArtifactTier::HotCache
+                } else {
+                    ArtifactTier::DisposableSpeculative
+                },
+                reuse_prob: if stats.hits > 0 { 0.8 } else { 0.3 },
+                rebuild_cost: 2.0,
+                bytes: p.latent_bytes,
+                energy_cost: 1.0,
+                staleness_risk: if p.ok { 0.05 } else { 1.0 },
+            });
+        }
+    }
+    let plan = plan_sleep_maintenance(
+        &entries,
+        &ResidencyWeights::default(),
+        &SleepBudget {
+            max_retained_bytes,
+            max_rebuild_energy: 16.0,
+        },
+    );
+    Ok(serde_json::json!({
+        "root": page_dir.display().to_string(),
+        "max_retained_bytes": max_retained_bytes,
+        "authoritative_pages": insp.pages.len(),
+        "prefix_index_stats": stats,
+        "plan": plan,
+    }))
+}
+
+const MAX_CLI_JSON_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_bounded_cli_json(path: &std::path::Path) -> Result<String, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take((MAX_CLI_JSON_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if buf.len() > MAX_CLI_JSON_BYTES {
+        return Err(format!(
+            "file {} exceeds max JSON size {MAX_CLI_JSON_BYTES} bytes",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 in {}: {e}", path.display()))
+}
+
+#[derive(serde::Deserialize)]
+struct RouteShardsInput {
+    shards: Vec<NamespaceShard>,
+    query: ShardRouteQuery,
+}
+
+fn run_route_shards(
+    path: &std::path::Path,
+    expected_tenant: i64,
+    explicit_repo: Option<i64>,
+) -> mindfall::Result<serde_json::Value> {
+    if expected_tenant <= 0 {
+        return Err(mindfall::error::MindfallError::Validation(format!(
+            "invalid --tenant ({expected_tenant}): must be > 0"
+        )));
+    }
+    if let Some(rid) = explicit_repo {
+        if rid <= 0 {
+            return Err(mindfall::error::MindfallError::Validation(format!(
+                "invalid --repo ({rid}): must be > 0"
+            )));
+        }
+    }
+    let raw = read_bounded_cli_json(path).map_err(mindfall::error::MindfallError::Validation)?;
+    let parsed: RouteShardsInput = serde_json::from_str(&raw)?;
+    if parsed.query.tenant_id != expected_tenant {
+        return Err(mindfall::error::MindfallError::Authorization(format!(
+            "route-shards tenant mismatch: JSON has {}, CLI --tenant is {expected_tenant}",
+            parsed.query.tenant_id
+        )));
+    }
+    if let Some(q_rid) = parsed.query.repo_id {
+        if q_rid <= 0 {
+            return Err(mindfall::error::MindfallError::Validation(format!(
+                "route-shards query.repo_id ({q_rid}) must be > 0"
+            )));
+        }
+    }
+    if let Some(rid) = explicit_repo {
+        if parsed.query.repo_id != Some(rid) {
+            return Err(mindfall::error::MindfallError::Authorization(format!(
+                "route-shards repo mismatch: JSON has {:?}, CLI --repo is {rid}",
+                parsed.query.repo_id
+            )));
+        }
+    }
+    if !parsed.query.uncertainty_margin.is_finite() || parsed.query.uncertainty_margin < 0.0 {
+        return Err(mindfall::error::MindfallError::Validation(
+            "route-shards uncertainty_margin must be finite and >= 0.0".into(),
+        ));
+    }
+    if parsed.query.query_vec.iter().any(|v| !v.is_finite()) {
+        return Err(mindfall::error::MindfallError::Validation(
+            "route-shards query_vec contains non-finite value".into(),
+        ));
+    }
+    // P2-04: Filter to eligible authorized shards BEFORE validating centroids so unauthorized
+    // malformed shards never abort or leak shard IDs to authorized callers.
+    for s in &parsed.shards {
+        let tenant_ok = s.tenant_id > 0 && s.tenant_id == parsed.query.tenant_id;
+        let repo_ok = s.repo_id > 0 && parsed.query.repo_id.is_none_or(|r| s.repo_id == r);
+        let time_ok = parsed
+            .query
+            .as_of_ts
+            .is_none_or(|ts| s.min_ts <= ts && ts <= s.max_ts);
+        let prefix_ok = match (&parsed.query.entity_prefix, &s.entity_prefix) {
+            (Some(q_pref), Some(s_pref)) => {
+                s_pref.starts_with(q_pref.as_str()) || q_pref.starts_with(s_pref.as_str())
+            }
+            (Some(_), None) => true,
+            (None, _) => true,
+        };
+        if !tenant_ok || !repo_ok || !time_ok || !prefix_ok {
+            continue;
+        }
+        if s.centroid.iter().any(|v| !v.is_finite()) {
+            return Err(mindfall::error::MindfallError::Validation(format!(
+                "route-shards shard '{}' centroid contains non-finite value",
+                s.shard_id
+            )));
+        }
+        if !parsed.query.query_vec.is_empty()
+            && !s.centroid.is_empty()
+            && s.centroid.len() != parsed.query.query_vec.len()
+        {
+            return Err(mindfall::error::MindfallError::Validation(format!(
+                "route-shards shard '{}' centroid dim {} != query_vec dim {}",
+                s.shard_id,
+                s.centroid.len(),
+                parsed.query.query_vec.len()
+            )));
+        }
+    }
+    let plan = route_authorized_shards(&parsed.shards, &parsed.query);
+    Ok(serde_json::to_value(plan)?)
 }
 
 fn open_or_create_store(path: &PathBuf, dim: u32) -> mindfall::Result<MindfallStore> {
@@ -1519,6 +2465,24 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
                                     serde_json::to_value(trie_audit)
                                         .unwrap_or(serde_json::Value::Null);
                             }
+                            if let Some(ref route) = out.execution_route {
+                                resp_json["mindfall_execution_route"] =
+                                    serde_json::to_value(route).unwrap_or(serde_json::Value::Null);
+                            }
+                            if let Some(ref rec) = out.recommended_route {
+                                resp_json["mindfall_recommended_route"] =
+                                    serde_json::to_value(rec).unwrap_or(serde_json::Value::Null);
+                            }
+                            if let Some(ref attr_audit) = out.attribution_audit {
+                                resp_json["mindfall_attribution_audit"] =
+                                    serde_json::to_value(attr_audit)
+                                        .unwrap_or(serde_json::Value::Null);
+                            }
+                            if let Some(ref overlap) = out.pipeline_overlap {
+                                resp_json["mindfall_pipeline_overlap"] =
+                                    serde_json::to_value(overlap)
+                                        .unwrap_or(serde_json::Value::Null);
+                            }
                             if !out.alias_map.is_empty() {
                                 resp_json["mindfall_alias_map"] =
                                     serde_json::to_value(&out.alias_map)
@@ -1753,12 +2717,202 @@ fn main() {
         && (cli.inspect_pages.is_some()
             || cli.sweep_orphan_pages.is_some()
             || cli.verify_mkkv_parity.is_some()
-            || cli.bench_mkkv_arm.is_some())
+            || cli.bench_mkkv_arm.is_some()
+            || cli.bench_a2_e2e.is_some()
+            || cli.compile_evidence.is_some()
+            || cli.pack_cartridge.is_some()
+            || cli.verify_cartridge.is_some()
+            || cli.sleep_maintenance.is_some()
+            || cli.qualify_a2.is_some()
+            || cli.recall_bridge.is_some()
+            || cli.archive_media.is_some()
+            || cli.query_media.is_some()
+            || cli.route_shards.is_some())
     {
         eprintln!(
-            "error: --mcp cannot be combined with page/MKKV maintenance flags (stdout must remain pure JSON-RPC 2.0)"
+            "error: --mcp cannot be combined with page/MKKV/cartridge/evidence/qualify/bridge/media/routing CLI flags (stdout must remain pure JSON-RPC 2.0)"
         );
         process::exit(2);
+    }
+
+    if let Some(ref shards_path) = cli.route_shards {
+        if cli.repo_slug.is_some() {
+            eprintln!("error: --repo-slug is not supported with --route-shards");
+            process::exit(2);
+        }
+        let explicit_repo = if cli.repo_id_explicit {
+            Some(cli.repo_id)
+        } else {
+            None
+        };
+        match run_route_shards(shards_path, cli.tenant_id, explicit_repo) {
+            Ok(summary) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).unwrap_or_default()
+                );
+                if cli.inspect_pages.is_none()
+                    && cli.sweep_orphan_pages.is_none()
+                    && cli.verify_mkkv_parity.is_none()
+                    && cli.bench_mkkv_arm.is_none()
+                    && cli.bench_a2_e2e.is_none()
+                    && cli.pack_cartridge.is_none()
+                    && cli.verify_cartridge.is_none()
+                    && cli.sleep_maintenance.is_none()
+                    && cli.qualify_a2.is_none()
+                    && cli.db.is_none()
+                {
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("route-shards error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
+    if let Some(ref json_path) = cli.qualify_a2 {
+        let res = std::fs::read_to_string(json_path)
+            .map_err(|e| format!("read {}: {e}", json_path.display()))
+            .and_then(|s| {
+                serde_json::from_str::<A2QualificationInput>(&s)
+                    .map_err(|e| format!("parse {}: {e}", json_path.display()))
+            })
+            .map(|inp| evaluate_a2_qualification(&inp));
+        match res {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+                if !report.overall_passed && !cli.report_only {
+                    process::exit(1);
+                }
+                if cli.inspect_pages.is_none()
+                    && cli.sweep_orphan_pages.is_none()
+                    && cli.verify_mkkv_parity.is_none()
+                    && cli.bench_mkkv_arm.is_none()
+                    && cli.bench_a2_e2e.is_none()
+                    && cli.pack_cartridge.is_none()
+                    && cli.verify_cartridge.is_none()
+                    && cli.sleep_maintenance.is_none()
+                    && cli.db.is_none()
+                {
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("qualify-a2 error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
+    if let Some((ref scope_s, ref quant_s, n_tokens)) = cli.bench_a2_e2e {
+        match run_bench_a2_e2e(scope_s, quant_s, n_tokens) {
+            Ok(summary) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).unwrap_or_default()
+                );
+                if cli.inspect_pages.is_none()
+                    && cli.sweep_orphan_pages.is_none()
+                    && cli.verify_mkkv_parity.is_none()
+                    && cli.bench_mkkv_arm.is_none()
+                    && cli.pack_cartridge.is_none()
+                    && cli.verify_cartridge.is_none()
+                    && cli.sleep_maintenance.is_none()
+                    && cli.db.is_none()
+                {
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("bench-a2-e2e error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
+    if let Some((ref page_dir, ref out_path)) = cli.pack_cartridge {
+        match run_pack_cartridge(page_dir, out_path) {
+            Ok(summary) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).unwrap_or_default()
+                );
+                if cli.inspect_pages.is_none()
+                    && cli.sweep_orphan_pages.is_none()
+                    && cli.verify_mkkv_parity.is_none()
+                    && cli.bench_mkkv_arm.is_none()
+                    && cli.verify_cartridge.is_none()
+                    && cli.sleep_maintenance.is_none()
+                    && cli.db.is_none()
+                {
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("pack-cartridge error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
+    if let Some(ref c_path) = cli.verify_cartridge {
+        let exp = CartridgeExpectations {
+            tenant_id: cli.expected_tenant,
+            repo_id: cli.expected_repo,
+            min_policy_gen: cli.expected_min_policy_gen,
+            model_fp: cli.expected_model_fp.as_deref(),
+            tokenizer_fp: cli.expected_tokenizer_fp.as_deref(),
+            embedder_fp: cli.expected_embedder_fp.as_deref(),
+        };
+        match run_verify_cartridge(c_path, exp) {
+            Ok(summary) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).unwrap_or_default()
+                );
+                if cli.inspect_pages.is_none()
+                    && cli.sweep_orphan_pages.is_none()
+                    && cli.verify_mkkv_parity.is_none()
+                    && cli.bench_mkkv_arm.is_none()
+                    && cli.sleep_maintenance.is_none()
+                    && cli.db.is_none()
+                {
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("verify-cartridge error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
+    if let Some(ref page_dir) = cli.sleep_maintenance {
+        match run_sleep_maintenance(page_dir, cli.max_retained_bytes) {
+            Ok(summary) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).unwrap_or_default()
+                );
+                if cli.inspect_pages.is_none()
+                    && cli.sweep_orphan_pages.is_none()
+                    && cli.verify_mkkv_parity.is_none()
+                    && cli.bench_mkkv_arm.is_none()
+                    && cli.db.is_none()
+                {
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("sleep-maintenance error: {e}");
+                process::exit(1);
+            }
+        }
     }
 
     if let Some(ref pages_dir) = cli.verify_mkkv_parity {
@@ -1866,6 +3020,9 @@ fn main() {
         || cli.tripi_server.is_some()
         || cli.model.is_some()
         || cli.explore.is_some()
+        || cli.compile_evidence.is_some()
+        || cli.recall_bridge.is_some()
+        || cli.archive_media.is_some()
         || cli.mcp
         || cli.repl
         || cli.serve.is_some();
@@ -1956,6 +3113,10 @@ fn main() {
         || cli.canary
         || cli.verify_ledger
         || cli.explore.is_some()
+        || cli.compile_evidence.is_some()
+        || cli.recall_bridge.is_some()
+        || cli.archive_media.is_some()
+        || cli.query_media.is_some()
         || cli.exec_span.is_some()
         || cli.archive_tool_json.is_some()
         || cli.batch_exec_jsonl;
@@ -1973,13 +3134,16 @@ fn main() {
         || has_backend_action;
 
     if !needs_embedder
-        && (cli.register_repo.is_some() || cli.list_repos || cli.import_scip.is_some())
+        && (cli.register_repo.is_some()
+            || cli.list_repos
+            || cli.import_scip.is_some()
+            || cli.query_media.is_some())
     {
         let db_exists = db_path.join("_meta").exists();
         if !db_exists {
-            if cli.list_repos || cli.import_scip.is_some() {
+            if cli.list_repos || cli.import_scip.is_some() || cli.query_media.is_some() {
                 eprintln!(
-                    "error: existing MindfallStore not found at '{}' (--list-repos and standalone --import-scip never create an empty database)",
+                    "error: existing MindfallStore not found at '{}' (--list-repos, standalone --import-scip, and --query-media never create an empty database)",
                     db_path.display()
                 );
                 process::exit(1);
@@ -2093,6 +3257,27 @@ fn main() {
                 }
             }
         }
+        if let Some(ref media_query) = cli.query_media {
+            match query_multimodal_evidence_filtered(
+                &store,
+                cli.tenant_id,
+                effective_repo_id,
+                cli.modality,
+                cli.as_of_ts,
+                Some(media_query.as_str()),
+            ) {
+                Ok(recs) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&recs).unwrap_or_default()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("query-media error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
         if cli.verify_ledger && !run_verify_ledger() {
             process::exit(1);
         }
@@ -2143,6 +3328,22 @@ fn main() {
         }
     }
     let effective_dim = embedder.dimension();
+    let standalone_recall_bridge = cli.recall_bridge.is_some()
+        && cli.ingest_repo.is_none()
+        && cli.sync_repo.is_none()
+        && cli.archive_media.is_none()
+        && cli.exec_span.is_none()
+        && cli.scripted.is_none()
+        && cli.tripi_cli.is_none()
+        && cli.tripi_server.is_none()
+        && cli.model.is_none();
+    if standalone_recall_bridge && !db_path.join("_meta").exists() {
+        eprintln!(
+            "recall-bridge error: existing MindfallStore not found at '{}' (standalone --recall-bridge never creates an empty database)",
+            db_path.display()
+        );
+        process::exit(1);
+    }
     let standalone_canary = cli.canary
         && cli.ingest_repo.is_none()
         && cli.sync_repo.is_none()
@@ -2428,6 +3629,154 @@ fn main() {
             }
             Err(e) => {
                 eprintln!("list-repos error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
+    if let Some(ref media_json_path) = cli.archive_media {
+        let raw = match read_bounded_cli_json(media_json_path) {
+            Ok(s) => s,
+            Err(msg) => {
+                eprintln!("archive-media error: {msg}");
+                process::exit(1);
+            }
+        };
+        let input: MultimodalEvidenceInput = match serde_json::from_str(&raw) {
+            Ok(inp) => inp,
+            Err(e) => {
+                eprintln!("archive-media parse error: {e}");
+                process::exit(2);
+            }
+        };
+        if input.tenant_id != cli.tenant_id {
+            eprintln!(
+                "archive-media error: tenant_id mismatch (JSON has {}, CLI --tenant is {})",
+                input.tenant_id, cli.tenant_id
+            );
+            process::exit(1);
+        }
+        if input.repo_id != cli.repo_id {
+            eprintln!(
+                "archive-media error: repo_id mismatch (JSON has {}, CLI --repo is {})",
+                input.repo_id, cli.repo_id
+            );
+            process::exit(1);
+        }
+        match archive_multimodal_evidence(&store, embedder.as_ref(), &input) {
+            Ok(rec) => {
+                println!("{}", serde_json::to_string_pretty(&rec).unwrap_or_default());
+                if cli.query_media.is_none()
+                    && cli.recall_bridge.is_none()
+                    && cli.compile_evidence.is_none()
+                    && cli.explore.is_none()
+                {
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("archive-media error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
+    if let Some(ref media_query) = cli.query_media {
+        match query_multimodal_evidence_filtered(
+            &store,
+            cli.tenant_id,
+            cli.repo_id,
+            cli.modality,
+            cli.as_of_ts,
+            Some(media_query.as_str()),
+        ) {
+            Ok(recs) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&recs).unwrap_or_default()
+                );
+                if cli.recall_bridge.is_none()
+                    && cli.compile_evidence.is_none()
+                    && cli.explore.is_none()
+                {
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("query-media error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
+    if let Some(ref bridge_query) = cli.recall_bridge {
+        let mode = if cli.as_of_ts.is_some() {
+            QueryMode::AsOf
+        } else {
+            QueryMode::Hybrid
+        };
+        let req = RecallBridgeRequest {
+            request_id: format!("cli-bridge-{}", default_now_ns()),
+            tenant_id: cli.tenant_id,
+            repo_id: cli.repo_id,
+            query: bridge_query.clone(),
+            mode,
+            top_k: cli.top_k,
+            as_of_ts: cli.as_of_ts,
+            already_injected_ids: Vec::new(),
+            replica_watermark: None,
+        };
+        match execute_recall_bridge(&store, Some(embedder.clone()), &req, cli.now_ns) {
+            Ok(resp) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).unwrap_or_default()
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("recall-bridge error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
+    if let Some(ref compile_query) = cli.compile_evidence {
+        let mut allowed = std::collections::HashSet::new();
+        allowed.insert(cli.repo_id);
+        for r in store.list_repos(cli.tenant_id).unwrap_or_default() {
+            allowed.insert(r.repo_id);
+        }
+        let repo_filter = if cli.repo_id_explicit || cli.repo_slug.is_some() {
+            Some(cli.repo_id)
+        } else {
+            None
+        };
+        let req = EvidenceCompileRequest {
+            query: compile_query.clone(),
+            symbols: Vec::new(),
+            tenant_id: cli.tenant_id,
+            allowed_repos: Some(allowed),
+            repo_id: repo_filter,
+            prefix: None,
+            as_of_ts: None,
+            now_ns: cli.now_ns,
+            max_entries: 8,
+            max_call_depth: cli.graph_depth,
+            max_blast_radius: 12,
+            token_budget: cli.budget_tokens,
+            read_snapshot: None,
+        };
+        match compile_evidence_bundle(&store, Some(embedder.clone()), &req) {
+            Ok(bundle) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&bundle).unwrap_or_default()
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("compile-evidence error: {e}");
                 process::exit(1);
             }
         }

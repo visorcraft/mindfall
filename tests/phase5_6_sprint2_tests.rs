@@ -306,3 +306,412 @@ fn p65_p67_shadow_adaptation_and_release_scorecard() {
     let sc2 = evaluate_release_scorecard(&a1_pass, &v3_floor, &a2_leak);
     assert_eq!(sc2.approach2_outcome, ReleaseGateOutcome::Retire);
 }
+
+#[test]
+fn p67_qualify_a2_nine_gates_fail_closed_and_cli() {
+    use mindfall::adaptation_gate::{evaluate_a2_qualification, A2QualificationInput};
+    use std::fs;
+    use std::process::Command;
+
+    let pass = A2QualificationInput {
+        candidate_name: Some("champ_test".into()),
+        sym_f1: 0.280,
+        ans_f1: 0.315,
+        abstention: 0.950,
+        invalid_citations: 0,
+        malformed_rate: 0.030,
+        unauthorized_leaks: 0,
+        gencap_passed: 36,
+        gencap_total: 40,
+        warm_ttft_speedup: 0.40,
+        greedy_tps: 21.0,
+    };
+    let rp = evaluate_a2_qualification(&pass);
+    assert!(rp.overall_passed);
+    assert_eq!(rp.passed_count, 9);
+    assert_eq!(rp.total_gates, 9);
+    assert!(rp.failed_gates.is_empty());
+
+    // Fail-closed checks: NaN, single leak, invalid cite, gencap total < 40 or ratio < 36/40.
+    let mut nan_in = pass.clone();
+    nan_in.sym_f1 = f64::NAN;
+    assert!(!evaluate_a2_qualification(&nan_in).overall_passed);
+
+    // P2-07: Probability/F1/rate inputs outside [0.0, 1.0] and negative greedy_tps fail closed.
+    let mut hi_sym = pass.clone();
+    hi_sym.sym_f1 = 1.5;
+    assert_eq!(
+        evaluate_a2_qualification(&hi_sym).failed_gates,
+        vec!["sym_f1"]
+    );
+    let mut neg_mal = pass.clone();
+    neg_mal.malformed_rate = -0.01;
+    assert_eq!(
+        evaluate_a2_qualification(&neg_mal).failed_gates,
+        vec!["malformed_rate"]
+    );
+    let mut inf_ttft = pass.clone();
+    inf_ttft.warm_ttft_speedup = f64::INFINITY;
+    assert_eq!(
+        evaluate_a2_qualification(&inf_ttft).failed_gates,
+        vec!["warm_ttft_speedup"]
+    );
+    let mut neg_tps = pass.clone();
+    neg_tps.greedy_tps = -5.0;
+    assert_eq!(
+        evaluate_a2_qualification(&neg_tps).failed_gates,
+        vec!["greedy_tps"]
+    );
+
+    let mut leak_in = pass.clone();
+    leak_in.unauthorized_leaks = 1;
+    assert_eq!(
+        evaluate_a2_qualification(&leak_in).failed_gates,
+        vec!["unauthorized_leaks"]
+    );
+
+    let mut inv_in = pass.clone();
+    inv_in.invalid_citations = 1;
+    assert_eq!(
+        evaluate_a2_qualification(&inv_in).failed_gates,
+        vec!["invalid_citations"]
+    );
+
+    let mut gc_cheat = pass.clone();
+    gc_cheat.gencap_passed = 36;
+    gc_cheat.gencap_total = 100;
+    assert_eq!(
+        evaluate_a2_qualification(&gc_cheat).failed_gates,
+        vec!["gencap"]
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let pass_path = dir.path().join("pass.json");
+    let fail_path = dir.path().join("fail.json");
+    fs::write(&pass_path, serde_json::to_vec(&pass).unwrap()).unwrap();
+    fs::write(&fail_path, serde_json::to_vec(&leak_in).unwrap()).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_mindfall_runtime");
+    let ok = Command::new(bin)
+        .args(["--qualify-a2", pass_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(ok.status.success());
+    let ok_j: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(ok_j["overall_passed"], true);
+    assert_eq!(ok_j["passed_count"], 9);
+
+    let bad = Command::new(bin)
+        .args(["--qualify-a2", fail_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+
+    let rep = Command::new(bin)
+        .args(["--qualify-a2", fail_path.to_str().unwrap(), "--report-only"])
+        .output()
+        .unwrap();
+    assert!(rep.status.success());
+    let rep_j: serde_json::Value = serde_json::from_slice(&rep.stdout).unwrap();
+    assert_eq!(rep_j["overall_passed"], false);
+}
+
+#[test]
+fn p66_archive_and_query_media_cli_redaction_auth_and_header_guard() {
+    use std::fs;
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_mindfall_runtime");
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("media_db");
+
+    // 1. Standalone --query-media refuses nonexistent DB without creating it.
+    let q_miss = Command::new(bin)
+        .args([
+            "--db",
+            db_dir.to_str().unwrap(),
+            "--query-media",
+            "dashboard",
+        ])
+        .output()
+        .unwrap();
+    assert!(!q_miss.status.success());
+    assert!(!db_dir.exists());
+
+    // 2. --archive-media redacts secret, hashes media bytes, and persists under tenant=1, repo=1.
+    let media_ok = dir.path().join("media_ok.json");
+    fs::write(
+        &media_ok,
+        serde_json::to_vec(&serde_json::json!({
+            "tenant_id": 1,
+            "repo_id": 1,
+            "modality": "ScreenCapture",
+            "media_ref": "ui_shot_01.png",
+            "media_bytes": [137, 80, 78, 71, 13, 10],
+            "transcript_or_ocr": "dashboard api_key=sk-1234567890abcdef1234 healthy",
+            "captured_at_ns": 1000,
+            "source_revision": "rev-1"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ar_ok = Command::new(bin)
+        .args([
+            "--db",
+            db_dir.to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--tenant",
+            "1",
+            "--repo",
+            "1",
+            "--archive-media",
+            media_ok.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ar_ok.status.success(),
+        "archive-media failed: {}",
+        String::from_utf8_lossy(&ar_ok.stderr)
+    );
+    let arj: serde_json::Value = serde_json::from_slice(&ar_ok.stdout).unwrap();
+    assert!(arj["redactions_applied"].as_u64().unwrap() >= 1);
+    assert!(!arj["redacted_text"]
+        .as_str()
+        .unwrap()
+        .contains("sk-1234567890abcdef1234"));
+
+    // 3. Reject tenant mismatch, header-injection media_ref (space/'='), and MCP combo.
+    let ar_bad_t = Command::new(bin)
+        .args([
+            "--db",
+            db_dir.to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--tenant",
+            "2",
+            "--repo",
+            "1",
+            "--archive-media",
+            media_ok.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!ar_bad_t.status.success());
+
+    let media_spoof = dir.path().join("media_spoof.json");
+    fs::write(
+        &media_spoof,
+        serde_json::to_vec(&serde_json::json!({
+            "tenant_id": 1,
+            "repo_id": 1,
+            "modality": "Image",
+            "media_ref": "a.png redactions=99",
+            "media_bytes": [1, 2, 3],
+            "transcript_or_ocr": "spoof",
+            "captured_at_ns": 1500,
+            "source_revision": "rev-2"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ar_spoof = Command::new(bin)
+        .args([
+            "--db",
+            db_dir.to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--tenant",
+            "1",
+            "--repo",
+            "1",
+            "--archive-media",
+            media_spoof.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!ar_spoof.status.success());
+
+    // 4. Read-only --query-media (no embedder required!) filters by modality, text, as_of, and tenant.
+    let q_ok = Command::new(bin)
+        .args([
+            "--db",
+            db_dir.to_str().unwrap(),
+            "--tenant",
+            "1",
+            "--repo",
+            "1",
+            "--modality",
+            "screen_capture",
+            "--as-of",
+            "1000",
+            "--query-media",
+            "dashboard",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        q_ok.status.success(),
+        "query-media failed: {}",
+        String::from_utf8_lossy(&q_ok.stderr)
+    );
+    let qj: serde_json::Value = serde_json::from_slice(&q_ok.stdout).unwrap();
+    assert_eq!(qj.as_array().unwrap().len(), 1);
+    assert_eq!(qj[0]["media_ref"], "ui_shot_01.png");
+
+    let q_t2 = Command::new(bin)
+        .args([
+            "--db",
+            db_dir.to_str().unwrap(),
+            "--tenant",
+            "2",
+            "--repo",
+            "1",
+            "--query-media",
+            "dashboard",
+        ])
+        .output()
+        .unwrap();
+    assert!(q_t2.status.success());
+    let q2j: serde_json::Value = serde_json::from_slice(&q_t2.stdout).unwrap();
+    assert!(q2j.as_array().unwrap().is_empty());
+
+    // Round-13 P1-02: Credentials inside media_ref or source_revision fail closed.
+    for (bad_ref, bad_rev) in [
+        ("ghp_1234567890abcdef1234567890abcdef1234", "rev-1"),
+        ("ok_shot.png", "sk-1234567890abcdef1234"),
+    ] {
+        let cred_json = dir.path().join("media_cred.json");
+        fs::write(
+            &cred_json,
+            serde_json::to_vec(&serde_json::json!({
+                "tenant_id": 1,
+                "repo_id": 1,
+                "modality": "Image",
+                "media_ref": bad_ref,
+                "media_bytes": [1, 2, 3],
+                "transcript_or_ocr": "clean",
+                "captured_at_ns": 1100,
+                "source_revision": bad_rev
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let cred_out = Command::new(bin)
+            .args([
+                "--db",
+                db_dir.to_str().unwrap(),
+                "--allow-hash-embedder",
+                "--tenant",
+                "1",
+                "--repo",
+                "1",
+                "--archive-media",
+                cred_json.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !cred_out.status.success(),
+            "expected credential rejection for media_ref={bad_ref} source_revision={bad_rev}"
+        );
+    }
+
+    // Round-13 P2-01: Historical as_of query returns record that was active at 150 even after retirement at 200.
+    let hist_store = mindfall::store::MindfallStore::open(&db_dir).unwrap();
+    let hist_emb = mindfall::runtime::HashEmbeddingProvider::new(64);
+    let hist_rec = mindfall::multimodal_evidence::archive_multimodal_evidence(
+        &hist_store,
+        &hist_emb,
+        &mindfall::multimodal_evidence::MultimodalEvidenceInput {
+            tenant_id: 1,
+            repo_id: 1,
+            modality: mindfall::multimodal_evidence::MediaModality::Audio,
+            media_ref: "retired_clip.wav".into(),
+            media_bytes: b"RIFF".to_vec(),
+            transcript_or_ocr: "historical audio".into(),
+            captured_at_ns: 100,
+            source_revision: "rev-h".into(),
+        },
+    )
+    .unwrap();
+    hist_store.retire_memory(hist_rec.memory_id, 200).unwrap();
+    let active_now =
+        mindfall::multimodal_evidence::query_multimodal_evidence(&hist_store, 1, 1, None, None)
+            .unwrap();
+    assert!(!active_now.iter().any(|r| r.memory_id == hist_rec.memory_id));
+    let at_150 = mindfall::multimodal_evidence::query_multimodal_evidence(
+        &hist_store,
+        1,
+        1,
+        None,
+        Some(150),
+    )
+    .unwrap();
+    assert!(at_150.iter().any(|r| r.memory_id == hist_rec.memory_id));
+
+    // Round-13B NEW P2-01: text_query filters BEFORE the 256-result truncation ceiling,
+    // so an older needle match at rank 257 is still found.
+    let needle_store_dir = dir.path().join("media_needle_db");
+    let needle_store = mindfall::store::MindfallStore::create(&needle_store_dir, 16).unwrap();
+    let needle_emb = mindfall::runtime::HashEmbeddingProvider::new(16);
+    mindfall::multimodal_evidence::archive_multimodal_evidence(
+        &needle_store,
+        &needle_emb,
+        &mindfall::multimodal_evidence::MultimodalEvidenceInput {
+            tenant_id: 1,
+            repo_id: 1,
+            modality: mindfall::multimodal_evidence::MediaModality::Image,
+            media_ref: "needle_old.png".into(),
+            media_bytes: b"PNG".to_vec(),
+            transcript_or_ocr: "unique_needle_beyond_256".into(),
+            captured_at_ns: 1,
+            source_revision: "rev-0".into(),
+        },
+    )
+    .unwrap();
+    for i in 1..=260 {
+        let id = needle_store.try_next_memory_id().unwrap();
+        let body = format!(
+            "modality=image media_ref=newer_{i}.png media_sha256={} media_bytes=1 captured_at_ns={} source_revision=r{i} redactions=0\nfiller {i}",
+            "0".repeat(64),
+            100 + i
+        );
+        needle_store
+            .insert_memory(&mindfall::store::MemoryInput {
+                id,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "multimodal_evidence".into(),
+                origin_lineage_id: id,
+                symbol_path: format!("media/image/newer_{i}.png"),
+                content: body,
+                dense_vec: None,
+                sparse_terms: vec![(1, 1.0)],
+                valid_from_ts: 100 + i,
+                valid_to_ts: mindfall::schema::VALID_OPEN_END,
+                ingested_at: 100 + i,
+                superseded_by: None,
+            })
+            .unwrap();
+    }
+    let found_needle = mindfall::multimodal_evidence::query_multimodal_evidence_filtered(
+        &needle_store,
+        1,
+        1,
+        None,
+        None,
+        Some("unique_needle_beyond_256"),
+    )
+    .unwrap();
+    assert_eq!(found_needle.len(), 1);
+    assert_eq!(found_needle[0].media_ref, "needle_old.png");
+
+    // Without filter, total returned rows cap at MAX_MULTIMODAL_RESULTS (256).
+    let capped =
+        mindfall::multimodal_evidence::query_multimodal_evidence(&needle_store, 1, 1, None, None)
+            .unwrap();
+    assert_eq!(
+        capped.len(),
+        mindfall::multimodal_evidence::MAX_MULTIMODAL_RESULTS
+    );
+}

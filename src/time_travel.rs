@@ -38,6 +38,17 @@ pub struct RevisionDiff {
     pub content_at_b: Option<String>,
 }
 
+/// Combined bi-temporal selection trace and optional revision diff audit (P5.13).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeTravelAudit {
+    pub symbol_path: String,
+    pub tenant_id: i64,
+    pub repo_id: i64,
+    pub decision: TimeTravelDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_diff: Option<RevisionDiff>,
+}
+
 /// Select the authoritative revision valid at `as_of_ts` (`valid_from_ts <= ts <= valid_to_ts`),
 /// picking latest `valid_from_ts` tie-broken by ascending `memory_id`, and recording explicit
 /// exclusion reasons for every ineligible revision (P5.13).
@@ -75,17 +86,16 @@ pub fn explain_temporal_selection(
     }
 }
 
-/// Query all revisions of `(tenant_id, repo_id, symbol_path)` and diff the selected
-/// revision at `ts_a` against `ts_b` (P5.13).
-pub fn compare_revisions_at_timestamps(
+/// Query all temporal revision candidates for `(tenant_id, repo_id, symbol_path)`
+/// optionally pinned to an explicit MVCC `Snapshot` (P5.13).
+pub fn query_temporal_candidates(
     store: &MindfallStore,
     tenant_id: i64,
     repo_id: i64,
     symbol_path: &str,
-    ts_a: i64,
-    ts_b: i64,
-) -> Result<RevisionDiff> {
-    let rows = store.db().query_for_current_principal(
+    snapshot: Option<mongreldb_core::Snapshot>,
+) -> Result<Vec<TemporalCandidateView>> {
+    let rows = store.query_for_current_principal_at(
         MEMORIES_TABLE,
         &Query {
             conditions: vec![
@@ -106,9 +116,10 @@ pub fn compare_revisions_at_timestamps(
             offset: 0,
         },
         None,
+        snapshot,
     )?;
 
-    let candidates: Vec<TemporalCandidateView> = rows
+    Ok(rows
         .iter()
         .filter_map(MemoryRecord::from_row)
         .filter(|r| r.symbol_path == symbol_path)
@@ -120,10 +131,19 @@ pub fn compare_revisions_at_timestamps(
             state: r.state,
             content: r.content,
         })
-        .collect();
+        .collect())
+}
 
-    let dec_a = explain_temporal_selection(&candidates, ts_a);
-    let dec_b = explain_temporal_selection(&candidates, ts_b);
+/// Compute a side-by-side revision diff between `ts_a` and `ts_b` from pre-fetched
+/// `candidates` (so callers can pin a single MVCC snapshot for both selection and diff).
+pub fn compare_revisions_from_candidates(
+    symbol_path: &str,
+    candidates: &[TemporalCandidateView],
+    ts_a: i64,
+    ts_b: i64,
+) -> RevisionDiff {
+    let dec_a = explain_temporal_selection(candidates, ts_a);
+    let dec_b = explain_temporal_selection(candidates, ts_b);
     let content_at_a = dec_a
         .selected_memory_id
         .and_then(|id| candidates.iter().find(|c| c.memory_id == id))
@@ -135,7 +155,7 @@ pub fn compare_revisions_at_timestamps(
     let changed =
         dec_a.selected_memory_id != dec_b.selected_memory_id || content_at_a != content_at_b;
 
-    Ok(RevisionDiff {
+    RevisionDiff {
         symbol_path: symbol_path.to_string(),
         ts_a,
         ts_b,
@@ -144,5 +164,24 @@ pub fn compare_revisions_at_timestamps(
         changed,
         content_at_a,
         content_at_b,
-    })
+    }
+}
+
+/// Query all revisions of `(tenant_id, repo_id, symbol_path)` and diff the selected
+/// revision at `ts_a` against `ts_b` (P5.13).
+pub fn compare_revisions_at_timestamps(
+    store: &MindfallStore,
+    tenant_id: i64,
+    repo_id: i64,
+    symbol_path: &str,
+    ts_a: i64,
+    ts_b: i64,
+) -> Result<RevisionDiff> {
+    let candidates = query_temporal_candidates(store, tenant_id, repo_id, symbol_path, None)?;
+    Ok(compare_revisions_from_candidates(
+        symbol_path,
+        &candidates,
+        ts_a,
+        ts_b,
+    ))
 }

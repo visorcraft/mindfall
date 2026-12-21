@@ -27,7 +27,7 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   `--mcp`, 1 MiB line cap, pure JSON-RPC stdout, fail-closed write gating,
   repo-scoped `mindfall_write` supersession, strict arg type validation,
   snapshot-pinned `mindfall_query`).
-- `src/memory_page.rs`: versioned page manifests, canonical **`MKKV` v1/v2** binary wire codec (`KvQuantKind` incl. `from_v2_u8`/`as_v2_u8`, `MongrelKvLayerBlob`, `MongrelKvPageBlob`, `encode_mongrel_kv_blob`, `encode_mongrel_kv_blob_v2`, auto-dispatching `decode_mongrel_kv_blob`, `256 MiB` limit, all 8 `MongrelKvScope` IDs; v2 Option A: 20 B header `version=2, quant_id=0xFF`, 24 B descriptor `<HHBBBBIIII`, `layer_quant_id` in `{1=bf16, 2=int8_g32, 3=int4_g32}` with `0` rejected, `reserved0=reserved1=0`, manifest `"mixed_v2"`, v1 backwards-compatible), pure-Rust IEEE-754 `f16`/`bf16` conversion + `quantize_tensor_to_mkkv`/`dequantize_mkkv_tensor_to_f32`/`dequantize_mkkv_layer_to_f32` (`max_abs_diff = 0.0` Python→Rust parity across 7 pages / 31 layers), OS process-lifetime `File::try_lock()` (`PageStoreLockGuard`) across `stage_and_publish`, `recover_orphaned_blobs`, and `sweep_orphan_files_locked` (strict immutability, never deletes manifests), shared `verify_manifest_and_mkkv_blob` across `inspect_single_page` & `load_verified`, `PrefixKvCacheIndex` (fail-closed `validate_positive_tenant_id`, atomic lock-protected persistence, instant invalidation + eager atomic `WorkingSetController::remove` eviction), and `MongrelKvPrefixKeyInput` + `plan_authorized_kv_injection` (`--inspect-pages`, `--sweep-orphan-pages`, `--verify-mkkv-parity`, `--bench-mkkv-arm` incl. `l23q8_restq4`).
+- `src/memory_page.rs`: versioned page manifests, canonical **`MKKV` v1/v2** binary wire codec (`KvQuantKind` incl. `from_v2_u8`/`as_v2_u8`, `MongrelKvLayerBlob`, `MongrelKvPageBlob`, `encode_mongrel_kv_blob`, `encode_mongrel_kv_blob_v2`, auto-dispatching `decode_mongrel_kv_blob`, `256 MiB` limit, all 8 `MongrelKvScope` IDs; v2 Option A: 20 B header `version=2, quant_id=0xFF`, 24 B descriptor `<HHBBBBIIII`, `layer_quant_id` in `{1=bf16, 2=int8_g32, 3=int4_g32}` with `0` rejected, `reserved0=reserved1=0`, manifest `"mixed_v2"`, v1 backwards-compatible), pure-Rust IEEE-754 `f16`/`bf16` conversion + `quantize_tensor_to_mkkv`/`dequantize_mkkv_tensor_to_f32`/`dequantize_mkkv_layer_to_f32` (`max_abs_diff = 0.0` Python→Rust parity across 7 pages / 31 layers), `read_bounded_file` TOCTOU-free bounded reads, OS process-lifetime `File::try_lock()` (`PageStoreLockGuard`) across `stage_and_publish`, `recover_orphaned_blobs`, and `sweep_orphan_files_locked` (strict immutability, never deletes manifests), shared `verify_manifest_and_mkkv_blob` across `inspect_single_page` & `load_verified`, `PrefixKvCacheIndex` (fail-closed `validate_positive_tenant_id`, atomic lock-protected persistence, instant invalidation + eager atomic `WorkingSetController::remove` eviction), `MongrelKvPageSession` (at most one decoded position variant per `prefix_key`, `max_decoded_cache_bytes = 128 MiB`, cross-scope `ws_key`-aware pruning, staged pin/unpin admission), and `MongrelKvPrefixKeyInput` + `plan_authorized_kv_injection` (`--inspect-pages`, `--sweep-orphan-pages`, `--verify-mkkv-parity`, `--bench-mkkv-arm` incl. `l23q8_restq4`, `--bench-a2-e2e`).
 - `src/store.rs`: `MindfallStore` batched ingest, atomic bi-temporal
   supersession, fail-closed single-table `SearchRequest` translation, P0.5
   `_mindfall_embedder_fp.json` enforcement (`stored_embedding_dim()`,
@@ -76,8 +76,16 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   missing `trust_level` to `external_untrusted`), `--canary` / `--canary-file`,
   `--verify-ledger` (plus `--ledger-hmac-key-env <VAR>`),
   `--repl`, OpenAI-compatible `--serve` (exposing `mindfall_citation_trie_audit`
-  from `RuntimeTurnOutput::citation_trie_audit`), opt-in `--strict-write-intent`
-  (rejected in `--mcp`, 3-refusal anti-loop breaker), opt-in `--reranker-dir`,
+  from `RuntimeTurnOutput::citation_trie_audit`, `mindfall_pipeline_overlap`
+  from `PipelineScheduler` `interval_overlap_us`, `mindfall_execution_route:
+  ExplicitAuditPath`, and `mindfall_attribution_audit`), **17/17 live-wired
+  Phase 4–6 CLI subcommands** (`--compile-evidence`, `--pack-cartridge` /
+  `--verify-cartridge` [`integrity_and_expectations_matched`,
+  `scope_authenticated: false`], `--sleep-maintenance`, `--qualify-a2`,
+  `--bench-a2-e2e`, `--recall-bridge`, `--archive-media` / `--query-media`,
+  `--route-shards` — all rejected in `--mcp` with exit 2), opt-in
+  `--strict-write-intent` (rejected in `--mcp`, 3-refusal anti-loop breaker),
+  opt-in `--reranker-dir`,
   source-attributed `--parent-window`, opt-in `--compact-tokens <N>`, and
   `--consolidate` (single-txn atomic idle episodic consolidation), read-only
   `--serve` default unless `--allow-writes`, fail-closed `--allow-retire`
@@ -91,13 +99,15 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
 - `tests/`: 10-test P0 correctness suite (`p0_correctness.rs`), plus protocol,
   retrieval, runtime, embedder/ingest, Codex regression, `reranker_tests.rs`,
   and Phase 0–7 contract/sprint suites (`phase0_contract_tests.rs` through
-  `phase5_6_sprint2_tests.rs`, `phase7_codegraph_mcp_tests.rs` — **`153/153`
-  Rust tests** across `23` test targets, `+` 0-test doctest target).
+  `phase5_6_sprint2_tests.rs`, `phase7_codegraph_mcp_tests.rs` — **`161/161`
+  Rust tests** across `23` test targets, `+` 0-test doctest target;
+  `runtime_tests=33`, `phase4_sprint1_tests=10`, `phase5_6_sprint2_tests=6`).
 - `train/`: strictly offline GPU training, dataset preparation, evaluation,
   failure attribution, and GGUF export scripts (`train_retriever_150m.py`,
   `train_approach1_lora.py`, `run_online_rpo.py`, `eval_approach1.py`,
   `eval_general_capability.py`, `analyze_failure_breakdown.py`,
   `compute_p57_bootstrap_ci.py`, `replay_approach2_ideas.py`,
+  `eval_scip_evidence_compression.py`,
   `export_mongrel_kv_golden.py`, `approach2_cross_attn.py`, `approach2_v5_*.py`,
   `approach2_p58_mongrel_kv.py`, `approach2_p57_dual_channel.py`, `approach2_v6_literal_channel.py`, `approach2_v63_set_reader.py`,
   `approach2_p52_query_emitter.py`, `approach2_p53_pocket_emulator.py`,
@@ -106,8 +116,8 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   `build_v3_approach1_datasets.py`, `build_v3_counterfactual_dataset.py`,
   `build_v4_approach1_datasets.py`, `build_v5_counterfactual_dataset.py`,
   `squeeze_gguf_2d.py`, `memory_protocol.py`, `test_train_suite.py` —
-  **`115/115` passed with Torch+PEFT on A100 (`13.399s`, `0` skipped, `0` errors);
-  bare local `python3` without Torch: `115` ran (`62` passed / `53` skipped / `0` errors)**).
+  **`120` local Python tests OK (`skipped=54`, no local torch)**; prior A100
+  Torch+PEFT `115/115` passed in `13.399s`, `0` skipped, `0` errors).
 - `data_scripts/`: commercial-clean, anti-leakage dataset builders and auditor.
 - `docs/`: architecture, protocol specification, verified benchmarks, and TriPi
   ARM64/NPU deployment guide.
@@ -191,8 +201,23 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   `forbidden_slot_copy`) remain mandatory front gates; long-context Suite 2
   reader-bypassing evaluation is explicitly labeled experimental. Phase 4
   Rust helpers (`MongrelKvScope`, `can_attend_with_window`,
-  `validate_mongrel_kv_scope`) are available primitives awaiting execution-path
-  integration. Atomic DB-outbox receipt persistence lives in
+  `validate_mongrel_kv_scope`) and **17/17 Phase 4–6 modules** are live-wired
+  into `MindfallRuntime` / `mindfall_runtime` CLI (`v0.3.1` released at
+  `c4ff9c7`; Phase 2+3 commits target `master`, reserving `v0.4.0` for the
+  proven Approach 2 champion). Cartridge v1 SHA-256 covers entries only
+  (`scope_authenticated: false`, `verification_mode:
+  "integrity_and_expectations_matched"`). `MongrelKvPageSession` uses
+  `read_bounded_file` (TOCTOU-free), retains at most one decoded variant per
+  `prefix_key` under `max_decoded_cache_bytes = 128 MiB`, checks `ws_key` on
+  eviction pruning, and temporarily pins staged admissions. `multimodal_evidence`
+  runs `redact_secrets` fail-closed on `media_ref`/`source_revision`, keeps
+  `as_of_ts` historical visibility, and defers `.to_string()` via
+  `BorrowedCandidate` to the `<= 256` / `<= 16 MiB` winners (`MAX_MULTIMODAL_SCAN_ROWS
+  = 1_024`). `PipelineScheduler` gates speculative prefetch on positive,
+  authorized repos, computes true `interval_overlap_us`, and cancels/advances
+  scope epoch on committed mutations/retires. All Phase 4–6 CLI subcommands
+  reject `--mcp` with exit 2 (`--route-shards` also rejects `--repo-slug`
+  unconditionally). Atomic DB-outbox receipt persistence lives in
   `turn_ledger_outbox` (committed inside the same MongrelDB transaction as
   memory mutations, verifies stored `payload_sha256`, rejects malformed pending
   rows, and heals append-before-head crash windows via writer-only

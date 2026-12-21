@@ -6381,6 +6381,668 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             self.assertGreater(comp["total"], 0)
             self.assertAlmostEqual(comp["citation"] + comp["identifier"] + comp["number"] + comp["prose"], 1.0, places=3)
 
+    def test_phase2_replay_emit_qualify_json_and_attr_header_normalization(self) -> None:
+        import replay_approach2_ideas as rpi
+
+        pred_attr = (
+            'See [mem:10 kind="theorem" symbol="fp/a,b.lean" score="1.0"] '
+            'and [mem:999 kind="code"] and [mem:010 kind="code"] '
+            'and [mem:10 [mem:20]] and [mem:10, 20, 020].'
+        )
+        repaired, st = rpi._repair_citations(pred_attr, [10, 20], constrain_all=True)
+        self.assertIn("See [mem:10] ", repaired)
+        self.assertIn("[mem:10] [mem:20].", repaired)
+        self.assertNotIn("999", repaired)
+        self.assertNotIn("010", repaired)
+        self.assertNotIn("020", repaired)
+        self.assertNotIn('kind="theorem"', repaired)
+        self.assertEqual(st["attr_headers_normalized"], 1)
+        self.assertGreaterEqual(st["attr_headers_dropped"], 2)
+        self.assertEqual(st["brackets_expanded"], 1)
+        self.assertGreaterEqual(st["ids_dropped_unauthorized"], 3)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            traces_p = td_p / "suite2_traces.jsonl"
+            qual_p = td_p / "qualify_a2.json"
+            rows = [
+                {
+                    "arm": "locked_arm0_mem_off",
+                    "id": "q1",
+                    "retained_hit_ids": [],
+                    "retained_doc_tokens": 0,
+                    "prediction": "Unknown.",
+                    "score": {"abstain_correct": 1.0, "ans_f1": 0.1, "sym_f1": 0.1},
+                },
+                {
+                    "arm": "locked_arm2_mongrel_kv_fa_5_11_17_23_bf16",
+                    "id": "q1",
+                    "retained_hit_ids": [10, 20],
+                    "retained_doc_tokens": 200,
+                    "prediction": 'Val [mem:10].',
+                    "prediction_raw": 'Val [mem:10 kind="sym" repo="1"] [mem:999].',
+                    "score": {"abstain_correct": 1.0, "ans_f1": 0.35, "sym_f1": 0.31},
+                    "score_raw": {"abstain_correct": 1.0, "ans_f1": 0.30, "sym_f1": 0.25},
+                    "citation_constraint_stats": {"modified": 1},
+                },
+                {
+                    "arm": "locked_arm2_mongrel_kv_fa_5_11_17_23_bf16",
+                    "id": "q2",
+                    "retained_hit_ids": [10, 20],
+                    "retained_doc_tokens": 200,
+                    "prediction": "Val [mem:20] [mem:10].",
+                    "prediction_raw": "Val [mem:20, 10].",
+                    "score": {"abstain_correct": 0.9, "ans_f1": 0.33, "sym_f1": 0.29},
+                    "score_raw": {"abstain_correct": 0.9, "ans_f1": 0.28, "sym_f1": 0.24},
+                    "citation_constraint_stats": {"modified": 1},
+                },
+            ]
+            traces_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(TRAIN_DIR / "replay_approach2_ideas.py"),
+                    "--traces", str(traces_p),
+                    "--emit-qualify-json", str(qual_p),
+                    "--qualify-trie-mode", "aggressive",
+                    "--qualify-gencap-passed", "37",
+                    "--qualify-gencap-total", "40",
+                    "--qualify-unauthorized-leaks", "0",
+                    "--qualify-warm-ttft-speedup", "0.48",
+                    "--qualify-greedy-tps", "22.5",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            q_obj = json.loads(qual_p.read_text(encoding="utf-8"))
+            self.assertEqual(
+                set(q_obj.keys()),
+                {
+                    "candidate_name",
+                    "sym_f1",
+                    "ans_f1",
+                    "abstention",
+                    "invalid_citations",
+                    "malformed_rate",
+                    "unauthorized_leaks",
+                    "gencap_passed",
+                    "gencap_total",
+                    "warm_ttft_speedup",
+                    "greedy_tps",
+                },
+            )
+            self.assertEqual(q_obj["candidate_name"], "locked_arm2_mongrel_kv_fa_5_11_17_23_bf16")
+            self.assertIsInstance(q_obj["invalid_citations"], int)
+            self.assertEqual(q_obj["invalid_citations"], 0)
+            self.assertEqual(q_obj["malformed_rate"], 0.0)
+            self.assertAlmostEqual(q_obj["abstention"], 0.95, places=4)
+            self.assertEqual(q_obj["gencap_passed"], 37)
+            self.assertEqual(q_obj["warm_ttft_speedup"], 0.48)
+            self.assertEqual(q_obj["greedy_tps"], 22.5)
+
+            # P1-06: omitting --qualify-unauthorized-leaks MUST fail closed.
+            res_fail = subprocess.run(
+                [
+                    sys.executable,
+                    str(TRAIN_DIR / "replay_approach2_ideas.py"),
+                    "--traces", str(traces_p),
+                    "--emit-qualify-json", str(td_p / "fail.json"),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_fail.returncode, 0)
+
+    def test_codex_r12_p1_04_05_06_and_p2_07_08_09_regressions(self) -> None:
+        import replay_approach2_ideas as rpi
+        import eval_scip_evidence_compression as esc
+
+        # P1-04: nested `[me[mem:888]m:999]` and `[mem[mem:888]:999]` must NEVER fuse into `[mem:999]`.
+        for label, s in [
+            ("nested", "Prefix [me[mem:888]m:999] suffix."),
+            ("double_nested", "A [me[me[mem:777]m:888]m:999] B."),
+            ("mem_colon_fuse", "[mem[mem:888]:999]"),
+        ]:
+            out_r, _st = rpi._repair_citations(s, [10], constrain_all=True)
+            self.assertNotIn("[mem:999]", out_r, f"{label}: fused [mem:999] in {out_r!r}")
+            self.assertNotIn("[mem:888]", out_r, f"{label}: leaked [mem:888] in {out_r!r}")
+            self.assertNotIn("[mem:777]", out_r, f"{label}: leaked [mem:777] in {out_r!r}")
+
+        # P2-08: exact Rust `CitationAllowlistTrie` parity cases (incl. i64::MAX and ASCII-only whitespace).
+        p_none, a_none = rpi.audit_and_repair_citations_rust_parity("No info [mem:none].", [1])
+        self.assertEqual(p_none, "No info [mem:none].")
+        self.assertEqual(a_none["malformed_count"], 0)
+        self.assertEqual(a_none["unauthorized_citations"], [])
+
+        p_mix, a_mix = rpi.audit_and_repair_citations_rust_parity("See [mem:1, 999] and [mem:1; 1] and [mem:999].", [1])
+        self.assertEqual(p_mix, "See [mem:1, 999] and [mem:1; 1] and [mem:999].")
+        self.assertEqual(a_mix["unauthorized_citations"], [999, 999])
+        self.assertEqual(a_mix["malformed_count"], 2)
+
+        p_ok, a_ok = rpi.audit_and_repair_citations_rust_parity('See [mem:1, 2] and [mem:1 repo="1" kind="code"].', [1, 2])
+        self.assertEqual(p_ok, "See [mem:1] [mem:2] and [mem:1].")
+        self.assertEqual(a_ok["malformed_count"], 0)
+        self.assertEqual(a_ok["unauthorized_citations"], [])
+        self.assertEqual(len(a_ok["repaired_groups"]), 2)
+
+        p_lz, a_lz = rpi.audit_and_repair_citations_rust_parity('Bad [mem:007] [mem:01 repo="1"].', [7, 1])
+        self.assertEqual(p_lz, 'Bad [mem:007] [mem:01 repo="1"].')
+        self.assertEqual(a_lz["unauthorized_citations"], [7])
+        self.assertEqual(a_lz["malformed_count"], 1)
+
+        p_ovf, a_ovf = rpi.audit_and_repair_citations_rust_parity(
+            'Ovf [mem:9223372036854775808] [mem:9223372036854775808 repo="1"] [mem:1, 9223372036854775808] [mem:9223372036854775807].',
+            [1],
+        )
+        self.assertEqual(a_ovf["malformed_count"], 3)
+        self.assertEqual(a_ovf["unauthorized_citations"], [9223372036854775807])
+        self.assertIn("[mem:9223372036854775808]", p_ovf)
+
+        p_nbsp, a_nbsp = rpi.audit_and_repair_citations_rust_parity("[mem:1 a\u00a0x=y]", [1])
+        self.assertEqual(p_nbsp, "[mem:1 a\u00a0x=y]")
+        self.assertEqual(a_nbsp["malformed_count"], 1)
+        self.assertEqual(a_nbsp["unauthorized_citations"], [])
+
+        # Round-12C P2-08: 4,301-digit ID (no ValueError), Unicode trim on comma group & attr tail.
+        huge_id = "9" * 4301
+        p_huge, a_huge = rpi.audit_and_repair_citations_rust_parity(f"[mem:{huge_id}]", [1])
+        self.assertEqual(p_huge, f"[mem:{huge_id}]")
+        self.assertEqual(a_huge["malformed_count"], 1)
+        self.assertEqual(a_huge["unauthorized_citations"], [])
+
+        p_cg_nbsp, a_cg_nbsp = rpi.audit_and_repair_citations_rust_parity("[mem:1,\u00a02]", [1, 2])
+        self.assertEqual(p_cg_nbsp, "[mem:1] [mem:2]")
+        self.assertEqual(a_cg_nbsp["malformed_count"], 0)
+        self.assertEqual(a_cg_nbsp["valid_citations"], [1, 2])
+
+        p_kv_nbsp, a_kv_nbsp = rpi.audit_and_repair_citations_rust_parity("[mem:1 k=\u00a0]", [1])
+        self.assertEqual(p_kv_nbsp, "[mem:1 k=\u00a0]")
+        self.assertEqual(a_kv_nbsp["malformed_count"], 1)
+        self.assertEqual(a_kv_nbsp["unauthorized_citations"], [])
+
+        # Round-12D P2-08: Rust `str::trim()` preserves U+001C..U+001F (unlike Python `str.strip()`).
+        for sep in ("\x1c", "\x1d", "\x1e", "\x1f"):
+            raw_sep = f"[mem:1,{sep}2]"
+            p_sep, a_sep = rpi.audit_and_repair_citations_rust_parity(raw_sep, [1, 2])
+            self.assertEqual(p_sep, raw_sep)
+            self.assertEqual(a_sep["malformed_count"], 1)
+            self.assertEqual(a_sep["valid_citations"], [])
+
+        # Round-12C P1-05: `prediction_raw` without `score_raw` MUST NOT fall back to constrained `score`.
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            tr_nosr = td_p / "traces_nosr.jsonl"
+            tr_nosr.write_text(
+                json.dumps({
+                    "arm": "locked_arm2_mongrel_kv_fa_5_11_17_23_bf16",
+                    "id": "q1",
+                    "retained_hit_ids": [1],
+                    "retained_doc_tokens": 100,
+                    "prediction_raw": "bad",
+                    "prediction": "good",
+                    "score": {"abstain_correct": 1.0, "ans_f1": 1.0, "sym_f1": 1.0},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            rep_nosr = rpi.replay_trace_file(tr_nosr)
+            b_nosr = rep_nosr["idea2_citation_trie_repair"]["locked_arm2_mongrel_kv_fa_5_11_17_23_bf16"]["before"]
+            self.assertIsNone(b_nosr["ans_f1_exact"])
+            self.assertIsNone(b_nosr["sym_f1_exact"])
+            self.assertIsNone(b_nosr["abstention_exact"])
+            with self.assertRaises(ValueError):
+                rpi.build_qualify_a2_payload(
+                    rep_nosr, use_trie=False, unauthorized_leaks=0, gencap_passed=36, gencap_total=40
+                )
+
+            # Round-12C NEW P2-01: raw qualification derives BOTH invalid_citations and
+            # malformed_rate from the same Rust-parity audit (i64 overflow => malformed_rate > 0.0).
+            tr_ovf = td_p / "traces_ovf.jsonl"
+            tr_ovf.write_text(
+                json.dumps({
+                    "arm": "locked_arm2_mongrel_kv_fa_5_11_17_23_bf16",
+                    "id": "q1",
+                    "retained_hit_ids": [1],
+                    "retained_doc_tokens": 100,
+                    "prediction_raw": "[mem:9223372036854775808]",
+                    "score_raw": {"abstain_correct": 1.0, "ans_f1": 0.5, "sym_f1": 0.5},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            rep_ovf = rpi.replay_trace_file(tr_ovf)
+            q_ovf = rpi.build_qualify_a2_payload(
+                rep_ovf, use_trie=False, unauthorized_leaks=0, gencap_passed=36, gencap_total=40
+            )
+            self.assertEqual(q_ovf["invalid_citations"], 0)
+            self.assertGreater(q_ovf["malformed_rate"], 0.0)
+            self.assertEqual(q_ovf["malformed_rate"], 1.0)
+
+        # P1-05 & P1-06 & P2-07 & NEW P2-02: `--qualify-raw` uses `prediction_raw`/`score_raw`,
+        # preserves full precision (no 0.27996 -> 0.2800 rounding), never mixes scoring streams,
+        # rejects incomplete gold coverage, and fails closed on missing leaks / denominator mismatch.
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            tr_p = td_p / "traces.jsonl"
+            tr_p.write_text(
+                "\n".join(json.dumps(r) for r in [
+                    {
+                        "arm": "locked_arm2_mongrel_kv_fa_5_11_17_23_bf16",
+                        "id": "q1",
+                        "retained_hit_ids": [1],
+                        "retained_doc_tokens": 100,
+                        "prediction": "Cleaned [mem:1].",
+                        "prediction_raw": "Raw [mem:1, 999] [mem:1; 1].",
+                        "score": {"abstain_correct": 1.0, "ans_f1": 0.99, "sym_f1": 0.99},
+                        "score_raw": {"abstain_correct": 0.0, "ans_f1": 0.31496, "sym_f1": 0.27996},
+                    },
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            rep = rpi.replay_trace_file(tr_p)
+            with self.assertRaises(ValueError):
+                rpi.build_qualify_a2_payload(rep, unauthorized_leaks=None)
+            raw_q = rpi.build_qualify_a2_payload(
+                rep, use_trie=False, unauthorized_leaks=0, gencap_passed=36, gencap_total=40
+            )
+            self.assertEqual(raw_q["sym_f1"], 0.27996)
+            self.assertEqual(raw_q["ans_f1"], 0.31496)
+            self.assertEqual(raw_q["abstention"], 0.0)
+            self.assertEqual(raw_q["invalid_citations"], 1)
+            self.assertEqual(raw_q["malformed_rate"], 1.0)
+
+            # Without `score_rust_trie` or complete gold, rust-trie qualification MUST fail closed (no raw fallback).
+            arm_rep = rep["idea2_citation_trie_repair"]["locked_arm2_mongrel_kv_fa_5_11_17_23_bf16"]
+            self.assertIsNone(arm_rep["after_rust_trie"]["ans_f1_exact"])
+            self.assertIsNone(arm_rep["after_rust_trie"]["sym_f1_exact"])
+            self.assertIsNone(arm_rep["after_rust_trie"]["abstention_exact"])
+            self.assertIsNone(arm_rep["after_trie_constrained"]["ans_f1_exact"])
+            self.assertIsNone(arm_rep["after_trie_constrained"]["abstention_exact"])
+            with self.assertRaises(ValueError):
+                rpi.build_qualify_a2_payload(
+                    rep, use_trie=True, trie_mode="rust", unauthorized_leaks=0, gencap_passed=36, gencap_total=40
+                )
+            with self.assertRaises(ValueError):
+                rpi.build_qualify_a2_payload(
+                    rep, use_trie=True, trie_mode="aggressive", unauthorized_leaks=0, gencap_passed=36, gencap_total=40
+                )
+
+            # With stream-native `score_rust_trie`, rust-trie qualification uses ONLY Rust-trie scores.
+            tr_rt = td_p / "traces_rt.jsonl"
+            tr_rt.write_text(
+                json.dumps({
+                    "arm": "locked_arm2_mongrel_kv_fa_5_11_17_23_bf16",
+                    "id": "q1",
+                    "retained_hit_ids": [1],
+                    "retained_doc_tokens": 100,
+                    "prediction": "Cleaned [mem:1].",
+                    "prediction_raw": "Raw [mem:1, 999] [mem:1; 1].",
+                    "score": {"abstain_correct": 1.0, "ans_f1": 0.99, "sym_f1": 0.99},
+                    "score_raw": {"abstain_correct": 0.0, "ans_f1": 0.31496, "sym_f1": 0.27996},
+                    "score_rust_trie": {"abstain_correct": 1.0, "ans_f1": 0.4125, "sym_f1": 0.3875},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            rep_rt = rpi.replay_trace_file(tr_rt)
+            rust_q = rpi.build_qualify_a2_payload(
+                rep_rt, use_trie=True, trie_mode="rust", unauthorized_leaks=0, gencap_passed=36, gencap_total=40
+            )
+            self.assertEqual(rust_q["sym_f1"], 0.3875)
+            self.assertEqual(rust_q["ans_f1"], 0.4125)
+            self.assertEqual(rust_q["abstention"], 1.0)
+            self.assertEqual(rust_q["invalid_citations"], 1)
+            self.assertEqual(rust_q["malformed_rate"], 1.0)
+
+            # Denominator mismatch across scored streams MUST fail closed.
+            tr_mm = td_p / "traces_mm.jsonl"
+            tr_mm.write_text(
+                json.dumps({
+                    "arm": "locked_arm2_mongrel_kv_fa_5_11_17_23_bf16",
+                    "id": "q1",
+                    "retained_hit_ids": [1],
+                    "retained_doc_tokens": 100,
+                    "prediction_raw": "Raw [mem:1].",
+                    "score_raw": {"abstain_correct": 1.0, "ans_f1": 0.5, "sym_f1": 0.5},
+                    "score_rust_trie": {"abstain_correct": 1.0, "ans_f1": 0.5, "sym_f1": None},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            rep_mm = rpi.replay_trace_file(tr_mm)
+            with self.assertRaises(ValueError):
+                rpi.build_qualify_a2_payload(
+                    rep_mm, use_trie=False, unauthorized_leaks=0, gencap_passed=36, gencap_total=40
+                )
+
+            # NEW P2-02: partial gold coverage (1/5 matched rows) MUST NOT report `exact_gold`
+            # and MUST fail closed on `build_qualify_a2_payload`.
+            tr_pg = td_p / "traces_pg.jsonl"
+            gold_pg = td_p / "gold_pg.jsonl"
+            tr_pg.write_text(
+                "\n".join(json.dumps({
+                    "arm": "locked_arm2_mongrel_kv_fa_5_11_17_23_bf16",
+                    "id": f"q{i}",
+                    "retained_hit_ids": [1],
+                    "retained_doc_tokens": 100,
+                    "prediction": "Answer Foo [mem:1].",
+                    "score": {"abstain_correct": 1.0, "ans_f1": 0.5, "sym_f1": 0.5},
+                }) for i in range(5)) + "\n",
+                encoding="utf-8",
+            )
+            gold_pg.write_text(
+                json.dumps({"id": "q0", "expected_answer": "Foo", "expected_symbols": ["Foo"], "abstain": False}) + "\n",
+                encoding="utf-8",
+            )
+            rep_pg = rpi.replay_trace_file(tr_pg, locked_eval_path=gold_pg)
+            arm_pg = rep_pg["idea2_citation_trie_repair"]["locked_arm2_mongrel_kv_fa_5_11_17_23_bf16"]
+            self.assertEqual(arm_pg["rescore_mode"], "incomplete_gold")
+            self.assertEqual(arm_pg["matched_gold_rows"], 1)
+            self.assertIsNone(arm_pg["after_repair_only"]["ans_f1"])
+            self.assertIsNone(arm_pg["after_rust_trie"]["ans_f1_exact"])
+            self.assertIsNone(arm_pg["after_trie_constrained"]["ans_f1_exact"])
+            with self.assertRaises(ValueError):
+                rpi.build_qualify_a2_payload(
+                    rep_pg, use_trie=False, unauthorized_leaks=0, gencap_passed=36, gencap_total=40
+                )
+
+        # P2-09: `eval_scip_evidence_compression` preserves explicit [] and 0,
+        # excludes partial-corpus queries, AND excludes truncated chunks via trace metadata
+        # (`was_truncated=True` or `retained_doc_tokens < doc_tokens`, never regex vs model tokens).
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            tr_p = td_p / "tr.jsonl"
+            corp_p = td_p / "corp.jsonl"
+            gold_p = td_p / "gold.jsonl"
+            tr_p.write_text(
+                "\n".join(json.dumps(r) for r in [
+                    {
+                        "arm": "locked_arm1_prompt_text_rag",
+                        "id": "q_empty",
+                        "hit_ids": [10],
+                        "retained_hit_ids": [],
+                        "original_doc_tokens": 500,
+                        "retained_doc_tokens": 0,
+                    },
+                    {
+                        "arm": "locked_arm1_prompt_text_rag",
+                        "id": "q_partial",
+                        "retained_hit_ids": [10, 999],
+                        "original_doc_tokens": 200,
+                        "retained_doc_tokens": 200,
+                    },
+                    {
+                        "arm": "locked_arm1_prompt_text_rag",
+                        "id": "q_truncated",
+                        "retained_hit_ids": [20],
+                        "was_truncated": True,
+                        "doc_tokens": 22,
+                        "retained_doc_tokens": 20,
+                    },
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            corp_p.write_text(
+                "\n".join(json.dumps(c) for c in [
+                    {"id": 10, "repo_id": 1, "symbol_path": "a.rs", "valid_from_ts": 0, "content": "pub fn Foo() {}"},
+                    {"id": 20, "repo_id": 1, "symbol_path": "b.rs", "valid_from_ts": 0, "content": "alpha beta HiddenTail"},
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            gold_p.write_text(
+                "\n".join(json.dumps(r) for r in [
+                    {"id": "q_empty", "query_text": "Foo", "expected_symbols": ["Foo"]},
+                    {"id": "q_partial", "query_text": "Foo", "expected_symbols": ["Foo"]},
+                    {"id": "q_truncated", "query_text": "HiddenTail", "expected_symbols": ["HiddenTail"]},
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            res = esc.evaluate_scip_compression(tr_p, corpus_path=corp_p, locked_eval_path=gold_p)
+            self.assertEqual(res["mean_retained_hits"], 1.0)  # (0 + 2 + 1) / 3, NOT overwritten by hit_ids=[10]
+            self.assertEqual(res["expected_symbol_visibility"]["n_symbol_queries"], 0)
+            self.assertEqual(res["expected_symbol_visibility"]["ineligible_partial_corpus_queries"], 2)
+
+    def test_phase2_eval_scip_evidence_compression_exact_and_trace_only(self) -> None:
+        import eval_scip_evidence_compression as esc
+
+        filler = "\n".join(f"ordinary prose background sentence number {i} with nothing special" for i in range(60))
+        chunks = [
+            {
+                "id": 20,
+                "repo_id": 1,
+                "symbol_path": "src/lib.rs",
+                "valid_from_ts": 100,
+                "content": f"{filler}\npub fn TargetSymbol::execute(port: u16) -> Result<()>\nlet magic_port = 49152;",
+            },
+            {
+                "id": 10,
+                "repo_id": 1,
+                "symbol_path": "src/alpha.rs",
+                "valid_from_ts": 50,
+                "content": f"{filler}\nstruct AlphaConfig {{ timeout_ms: u64 }}",
+            },
+        ]
+        compact, tok_cnt, kept_ids = esc.compile_compact_evidence_text(
+            chunks, "TargetSymbol execute magic_port", budget_tokens=80
+        )
+        self.assertLessEqual(tok_cnt, 80)
+        self.assertIn("pub fn TargetSymbol::execute", compact)
+        self.assertIn("struct AlphaConfig", compact)
+        self.assertEqual(kept_ids, ["10", "20"])
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            tr_p = td_p / "suite2_traces.jsonl"
+            corp_p = td_p / "corpus.jsonl"
+            gold_p = td_p / "locked_eval.jsonl"
+            tr_p.write_text(
+                json.dumps({
+                    "arm": "locked_arm1_prompt_text_rag",
+                    "id": "q1",
+                    "retained_hit_ids": [10, 20],
+                    "original_doc_tokens": 1800,
+                    "retained_doc_tokens": 1600,
+                }) + "\n",
+                encoding="utf-8",
+            )
+            corp_p.write_text("\n".join(json.dumps(c) for c in chunks) + "\n", encoding="utf-8")
+            gold_p.write_text(
+                json.dumps({
+                    "id": "q1",
+                    "query_text": "What does TargetSymbol::execute use?",
+                    "expected_symbols": ["TargetSymbol::execute", "AlphaConfig"],
+                }) + "\n",
+                encoding="utf-8",
+            )
+            res_exact = esc.evaluate_scip_compression(
+                tr_p, corpus_path=corp_p, locked_eval_path=gold_p, budget_tokens=120, raw_budget_tokens=2048
+            )
+            self.assertEqual(res_exact["mode"], "exact_corpus_and_gold")
+            self.assertLess(res_exact["token_reduction_ratio"], 0.25)
+            self.assertEqual(res_exact["expected_symbol_visibility"]["retention_vs_raw"], 1.0)
+
+            res_trace = esc.evaluate_scip_compression(tr_p, budget_tokens=512, raw_budget_tokens=2048)
+            self.assertEqual(res_trace["mode"], "trace_only_no_corpus")
+            self.assertIsNone(res_trace["expected_symbol_visibility"])
+            self.assertEqual(res_trace["compact_tokens_total"], 512)
+            self.assertEqual(res_trace["raw_tokens_total"], 1600)
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_phase2_p57_constrain_citations_raw_and_constrained(self) -> None:
+        import numpy as np
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+        import approach2_p57_dual_channel as p57
+        import approach2_p58_mongrel_kv as p58
+
+        args = p57.build_arg_parser().parse_args([
+            "--output-dir", "/tmp/o",
+            "--suite2-constrain-citations",
+        ])
+        self.assertTrue(args.suite2_constrain_citations)
+
+        out_clean, st_clean = p57.constrain_and_normalize_citations("Plain answer.", [])
+        self.assertEqual(out_clean, "Plain answer.")
+        self.assertEqual(st_clean["modified"], 0)
+
+        bad = 'Alpha [mem:10 kind="code" symbol="a,b.rs"] [mem:10, 999] [mem:010] [me[mem:888]m:999] [mem[mem:888]:999] [mem:10'
+        fixed, st = p57.constrain_and_normalize_citations(bad, [10])
+        self.assertNotIn("[mem:999]", fixed)
+        self.assertNotIn("[mem:888]", fixed)
+        self.assertNotIn("[mem:010]", fixed)
+        self.assertEqual(st["attr_headers_normalized"], 1)
+        self.assertEqual(st["brackets_expanded"], 1)
+        self.assertEqual(st["truncated_tails_dropped"], 1)
+
+        p_fuse, _st_fuse = p57.constrain_and_normalize_citations("[mem[mem:888]:999]", [10])
+        self.assertNotIn("[mem:999]", p_fuse)
+        self.assertNotIn("[mem:888]", p_fuse)
+
+        _p_ovf, a_ovf = p57.audit_and_repair_citations_rust_parity(
+            f"[mem:9223372036854775808] [mem:9223372036854775807] [mem:1 a\u00a0x=y] [mem:1 k=\u00a0] [mem:1,\u00a02] [mem:1,\x1c2] [mem:{'9' * 4301}]",
+            [1, 2],
+        )
+        self.assertEqual(a_ovf["malformed_count"], 5)
+        self.assertEqual(a_ovf["unauthorized_citations"], [9223372036854775807])
+        self.assertEqual(a_ovf["valid_citations"], [1, 2])
+
+        class _MiniAttn(nn.Module):
+            def __init__(self, d: int, is_sliding: bool) -> None:
+                super().__init__()
+                self.head_dim = d
+                self.is_sliding = is_sliding
+                self.layer_type = "sliding_attention" if is_sliding else "full_attention"
+                self.sliding_window = 512 if is_sliding else None
+                self.is_kv_shared_layer = False
+                self.store_full_length_kv = True
+                self.num_key_value_groups = 1
+                self.scaling = 1.0
+                self.q_proj = nn.Linear(d, d, bias=False)
+                self.k_proj = nn.Linear(d, d, bias=False)
+                self.v_proj = nn.Linear(d, d, bias=False)
+                self.o_proj = nn.Linear(d, d, bias=False)
+                self.q_norm = nn.Identity()
+                self.k_norm = nn.Identity()
+                self.v_norm = nn.Identity()
+
+            def forward(self, hidden_states, position_embeddings, attention_mask=None, shared_kv_states=None, cache=None, **kwargs):
+                q = self.q_proj(hidden_states).unsqueeze(1)
+                k = self.k_proj(hidden_states).unsqueeze(1)
+                v = self.v_proj(hidden_states).unsqueeze(1)
+                out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+                return self.o_proj(out.squeeze(1)), None
+
+        class _MiniLayer(nn.Module):
+            def __init__(self, d: int, is_sliding: bool) -> None:
+                super().__init__()
+                self.self_attn = _MiniAttn(d, is_sliding)
+
+        class _MiniModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.embed = nn.Embedding(256, 32)
+                self.layers = nn.ModuleList([_MiniLayer(32, is_sliding=(i not in (5, 11, 17, 23))) for i in range(24)])
+                self.lm_head = nn.Linear(32, 256, bias=False)
+
+            def forward(self, input_ids, position_ids=None, use_cache=False, past_key_values=None, **_kw):
+                h = self.embed(input_ids)
+                pe = (torch.ones(1, h.shape[1], 32), torch.zeros(1, h.shape[1], 32))
+                sh = {}
+                for layer in self.layers:
+                    out, _ = layer.self_attn(h, pe, None, sh)
+                    h = h + out
+                class _O:
+                    pass
+                o = _O()
+                o.logits = self.lm_head(h)
+                o.past_key_values = None
+                return o
+
+        class _MiniTok:
+            bos_token_id = 1
+            eos_token_id = 2
+
+            def __call__(self, text, add_special_tokens=False):
+                class _O:
+                    input_ids = [3 + (ord(c) % 100) for c in (text or "a")[:8]]
+                return _O()
+
+            def decode(self, ids, skip_special_tokens=True):
+                return 'alpha_sym 42 [mem:10 kind="code"] [mem:999] [mem:10, 999]'
+
+        mini_model = _MiniModel().eval()
+        ctrl = p58.MongrelKvController(
+            mini_model.layers,
+            lambda t, c, s, unsqueeze_dim=2: t,
+            lambda *a, **kw: (None, None),
+            sliding_window=512,
+        )
+        ctrl.install()
+        orig_read = p57.read_f32_matrix
+        orig_build = p57.build_retriever_embedder
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            corp = td_p / "corpus.jsonl"
+            corp.write_text(
+                json.dumps({
+                    "id": 10,
+                    "repo_id": 1,
+                    "tenant_id": 1,
+                    "state": "active",
+                    "valid_from_ts": 0,
+                    "valid_to_ts": 10**18,
+                    "symbol_path": "alpha_sym",
+                    "memory_kind": "symbol",
+                    "content": "alpha_sym value is 42",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            p57.read_f32_matrix = lambda *a, **kw: np.ones((1, 768), dtype=np.float32)
+            p57.build_retriever_embedder = lambda *_a, **_kw: (lambda _q: np.ones(768, dtype=np.float32))
+            try:
+                res = p57._run_locked_120_suite(
+                    locked_rows=[{
+                        "id": "q1",
+                        "domain": "code",
+                        "query_text": "alpha_sym",
+                        "repo_id": 1,
+                        "tenant_id": 1,
+                        "expected_answer": "alpha_sym 42",
+                        "abstain": False,
+                    }],
+                    corpus_path=corp,
+                    corpus_emb_path=td_p / "emb.f32",
+                    retriever_dir=td_p,
+                    base_model=mini_model,
+                    controller=ctrl,
+                    tokenizer=_MiniTok(),
+                    device=torch.device("cpu"),
+                    scope_layers=p58.SCOPE_LAYERS["fa_5_11_17_23"],
+                    scope_name="fa_5_11_17_23",
+                    suite2_scopes=["fa_5_11_17_23"],
+                    max_new_tokens=2,
+                    trace_out_dir=td_p / "out",
+                    constrain_citations=True,
+                    skip_int8=True,
+                    checkpoint_every=1,
+                )
+            finally:
+                p57.read_f32_matrix = orig_read
+                p57.build_retriever_embedder = orig_build
+                ctrl.uninstall()
+
+            self.assertTrue(res["constrain_citations"])
+            rag_arm = res["arms"]["locked_arm1_prompt_text_rag"]
+            self.assertEqual(rag_arm["raw_metrics"]["malformed_citation_rate"], 1.0)
+            self.assertEqual(rag_arm["raw_metrics"]["invalid_citation_rate"], 1.0)
+            self.assertEqual(rag_arm["constrained_metrics"]["malformed_citation_rate"], 0.0)
+            self.assertEqual(rag_arm["constrained_metrics"]["invalid_citation_rate"], 0.0)
+            t_rows = [json.loads(ln) for ln in (td_p / "out" / "suite2_traces.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            rag_tr = [r for r in t_rows if r["arm"] == "locked_arm1_prompt_text_rag"][0]
+            self.assertIn("prediction_raw", rag_tr)
+            self.assertIn("diagnostics_raw", rag_tr)
+            self.assertIn("score_raw", rag_tr)
+            self.assertIn("score_rust_trie", rag_tr)
+            self.assertIn("citation_constraint_stats", rag_tr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

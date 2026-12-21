@@ -184,6 +184,104 @@ pub fn estimate_kv_storage(
     }
 }
 
+/// Precomputed `(cos, sin)` rotation table for a fixed `(delta_pos, rope_dim, rope_base)`
+/// reused across all KV heads and layers sharing that position delta.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartialRopeDeltaTable {
+    pub delta_pos: i128,
+    pub rope_dim: usize,
+    pub cos: Vec<f64>,
+    pub sin: Vec<f64>,
+}
+
+impl PartialRopeDeltaTable {
+    /// Precompute `(cos, sin)` tables once for `(delta_pos, rope_dim, rope_base)`.
+    pub fn new(delta_pos: i128, rope_dim: usize, rope_base: f64) -> Result<Self> {
+        if !rope_dim.is_multiple_of(2) {
+            return Err(MindfallError::Validation(format!(
+                "invalid partial rope_dim={rope_dim}: must be even"
+            )));
+        }
+        if !rope_base.is_finite() || rope_base <= 1.0 {
+            return Err(MindfallError::Validation(format!(
+                "invalid rope_base={rope_base}: must be finite and > 1.0"
+            )));
+        }
+        let pairs = rope_dim / 2;
+        let mut cos = Vec::with_capacity(pairs);
+        let mut sin = Vec::with_capacity(pairs);
+        let dp = delta_pos as f64;
+        for i in 0..pairs {
+            let exponent = -(2.0 * (i as f64)) / (rope_dim as f64);
+            let theta = dp * rope_base.powf(exponent);
+            let (sin_t, cos_t) = theta.sin_cos();
+            cos.push(cos_t);
+            sin.push(sin_t);
+        }
+        Ok(Self {
+            delta_pos,
+            rope_dim,
+            cos,
+            sin,
+        })
+    }
+
+    /// Apply rotation in-place to `key[..rope_dim]`, leaving `key[rope_dim..]` untouched.
+    pub fn apply_in_place(&self, key: &mut [f32]) -> Result<()> {
+        if self.rope_dim > key.len() {
+            return Err(MindfallError::Validation(format!(
+                "invalid partial rope_dim={} for key len {}",
+                self.rope_dim,
+                key.len()
+            )));
+        }
+        if self.delta_pos == 0 {
+            return Ok(());
+        }
+        for i in 0..self.cos.len() {
+            let x0 = key[2 * i] as f64;
+            let x1 = key[2 * i + 1] as f64;
+            let cos_t = self.cos[i];
+            let sin_t = self.sin[i];
+            key[2 * i] = (x0 * cos_t - x1 * sin_t) as f32;
+            key[2 * i + 1] = (x0 * sin_t + x1 * cos_t) as f32;
+        }
+        Ok(())
+    }
+
+    /// Apply the rotation in-place across every `head_dim`-wide key vector in a contiguous
+    /// `[n_tokens, n_kv_heads, head_dim]` buffer. Zero-cost no-op when `delta_pos == 0`.
+    pub fn apply_batch_in_place(&self, keys: &mut [f32], head_dim: usize) -> Result<()> {
+        if head_dim == 0 || !keys.len().is_multiple_of(head_dim) {
+            return Err(MindfallError::Validation(format!(
+                "keys len {} not divisible by head_dim {head_dim}",
+                keys.len()
+            )));
+        }
+        if self.rope_dim > head_dim {
+            return Err(MindfallError::Validation(format!(
+                "invalid partial rope_dim={} for head_dim {head_dim}",
+                self.rope_dim
+            )));
+        }
+        if self.delta_pos == 0 {
+            return Ok(());
+        }
+        let pairs = self.cos.len();
+        for chunk in keys.chunks_exact_mut(head_dim) {
+            for i in 0..pairs {
+                let x0 = chunk[2 * i] as f64;
+                let x1 = chunk[2 * i + 1] as f64;
+                let cos_t = self.cos[i];
+                let sin_t = self.sin[i];
+                chunk[2 * i] = (x0 * cos_t - x1 * sin_t) as f32;
+                chunk[2 * i + 1] = (x0 * sin_t + x1 * cos_t) as f32;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Rebase a cached key vector from `old_pos` to `new_pos` using exact partial RoPE
 /// rotation `R(new_pos) R(old_pos)^{-1}` on `key[..rope_dim]` only (P4.5).
 ///
@@ -211,16 +309,8 @@ pub fn rebase_partial_rope_key(
     if delta_pos == 0 {
         return Ok(out);
     }
-    let pairs = rope_dim / 2;
-    for i in 0..pairs {
-        let exponent = -(2.0 * (i as f64)) / (rope_dim as f64);
-        let theta = (delta_pos as f64) * rope_base.powf(exponent);
-        let (sin_t, cos_t) = theta.sin_cos();
-        let x0 = key[2 * i] as f64;
-        let x1 = key[2 * i + 1] as f64;
-        out[2 * i] = (x0 * cos_t - x1 * sin_t) as f32;
-        out[2 * i + 1] = (x0 * sin_t + x1 * cos_t) as f32;
-    }
+    let table = PartialRopeDeltaTable::new(delta_pos, rope_dim, rope_base)?;
+    table.apply_in_place(&mut out)?;
     Ok(out)
 }
 

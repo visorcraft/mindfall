@@ -64,6 +64,12 @@ pub struct MultimodalEvidenceRecord {
     pub redactions_applied: usize,
 }
 
+/// Bounds enforced on `query_multimodal_evidence` scans and returned payloads.
+/// Bounded `mongreldb-core` DB-side row scan cap.
+pub const MAX_MULTIMODAL_SCAN_ROWS: usize = 1_024;
+pub const MAX_MULTIMODAL_RESULTS: usize = 256;
+pub const MAX_MULTIMODAL_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
 /// Redact secrets in OCR/transcript text, hash raw media bytes, and store multimodal
 /// evidence as `memory_kind = "multimodal_evidence"` anchored at `captured_at_ns` (P6.6).
 pub fn archive_multimodal_evidence(
@@ -71,9 +77,42 @@ pub fn archive_multimodal_evidence(
     embedder: &dyn EmbeddingProvider,
     input: &MultimodalEvidenceInput,
 ) -> Result<MultimodalEvidenceRecord> {
-    if input.media_ref.trim().is_empty() {
+    if input.tenant_id <= 0 || input.repo_id <= 0 {
+        return Err(MindfallError::Validation(format!(
+            "invalid scope (tenant_id={}, repo_id={}): both must be > 0",
+            input.tenant_id, input.repo_id
+        )));
+    }
+    if input.media_ref.trim().is_empty()
+        || input
+            .media_ref
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '=')
+    {
         return Err(MindfallError::Validation(
-            "media_ref must be non-empty".to_string(),
+            "media_ref must be non-empty and free of whitespace, control chars, or '='".to_string(),
+        ));
+    }
+    if input
+        .source_revision
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '=')
+    {
+        return Err(MindfallError::Validation(
+            "source_revision must be free of whitespace, control chars, or '='".to_string(),
+        ));
+    }
+    // P1-02: Refuse credentials inside metadata fields rather than embedding or persisting them.
+    let ref_check = redact_secrets(&input.media_ref);
+    if ref_check.redactions_applied > 0 || ref_check.redacted_text != input.media_ref {
+        return Err(MindfallError::Validation(
+            "media_ref appears to contain a secret or credential (fail closed)".to_string(),
+        ));
+    }
+    let rev_check = redact_secrets(&input.source_revision);
+    if rev_check.redactions_applied > 0 || rev_check.redacted_text != input.source_revision {
+        return Err(MindfallError::Validation(
+            "source_revision appears to contain a secret or credential (fail closed)".to_string(),
         ));
     }
     let media_sha256 = sha256_bytes_hex(&input.media_bytes);
@@ -144,6 +183,28 @@ pub fn query_multimodal_evidence(
     modality: Option<MediaModality>,
     as_of_ts: Option<i64>,
 ) -> Result<Vec<MultimodalEvidenceRecord>> {
+    query_multimodal_evidence_filtered(store, tenant_id, repo_id, modality, as_of_ts, None)
+}
+
+/// Query scoped multimodal evidence applying `text_query` BEFORE the `256`-result ceiling
+/// and strictly enforcing `MAX_MULTIMODAL_OUTPUT_BYTES` across all items including item #0.
+pub fn query_multimodal_evidence_filtered(
+    store: &MindfallStore,
+    tenant_id: i64,
+    repo_id: i64,
+    modality: Option<MediaModality>,
+    as_of_ts: Option<i64>,
+    text_query: Option<&str>,
+) -> Result<Vec<MultimodalEvidenceRecord>> {
+    if tenant_id <= 0 || repo_id <= 0 {
+        return Err(MindfallError::Validation(format!(
+            "invalid scope (tenant_id={tenant_id}, repo_id={repo_id}): both must be > 0"
+        )));
+    }
+    let q_lower = text_query
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
     let mut conditions = vec![
         Condition::BitmapEq {
             column_id: mem_col::TENANT_ID,
@@ -154,15 +215,13 @@ pub fn query_multimodal_evidence(
             value: repo_id.to_be_bytes().to_vec(),
         },
         Condition::BitmapEq {
-            column_id: mem_col::STATE,
-            value: b"active".to_vec(),
-        },
-        Condition::BitmapEq {
             column_id: mem_col::MEMORY_KIND,
             value: b"multimodal_evidence".to_vec(),
         },
     ];
     if let Some(ts) = as_of_ts {
+        // P2-01: Historical as_of queries must see records that were active at `ts`
+        // even if subsequently retired.
         conditions.push(Condition::Range {
             column_id: mem_col::VALID_FROM_TS,
             lo: i64::MIN,
@@ -173,22 +232,37 @@ pub fn query_multimodal_evidence(
             lo: ts,
             hi: i64::MAX,
         });
+    } else {
+        conditions.push(Condition::BitmapEq {
+            column_id: mem_col::STATE,
+            value: b"active".to_vec(),
+        });
     }
     let rows = store.db().query_for_current_principal(
         MEMORIES_TABLE,
         &Query {
             conditions,
-            limit: None,
+            limit: Some(MAX_MULTIMODAL_SCAN_ROWS),
             offset: 0,
         },
         None,
     )?;
 
-    let mut out = Vec::new();
-    for row in &rows {
-        let Some(rec) = MemoryRecord::from_row(row) else {
-            continue;
-        };
+    struct BorrowedCandidate<'a> {
+        memory_id: i64,
+        modality: MediaModality,
+        media_ref: &'a str,
+        media_sha256: &'a str,
+        media_bytes_len: usize,
+        captured_at_ns: i64,
+        body: &'a str,
+        redactions_applied: usize,
+        rec_bytes: usize,
+    }
+
+    let records: Vec<MemoryRecord> = rows.iter().filter_map(MemoryRecord::from_row).collect();
+    let mut candidates: Vec<BorrowedCandidate<'_>> = Vec::new();
+    for rec in &records {
         let (header, body) = rec.content.split_once('\n').unwrap_or((&rec.content, ""));
         let Some(mod_str) = parse_header_val(header, "modality") else {
             continue;
@@ -207,6 +281,13 @@ pub fn query_multimodal_evidence(
         let Some(media_sha256) = parse_header_val(header, "media_sha256") else {
             continue;
         };
+        let rec_bytes = media_ref
+            .len()
+            .saturating_add(media_sha256.len())
+            .saturating_add(body.len());
+        if rec_bytes > MAX_MULTIMODAL_OUTPUT_BYTES {
+            continue;
+        }
         let media_bytes_len: usize = parse_header_val(header, "media_bytes")
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
@@ -216,21 +297,51 @@ pub fn query_multimodal_evidence(
         let redactions_applied: usize = parse_header_val(header, "redactions")
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        out.push(MultimodalEvidenceRecord {
+        if let Some(ref q) = q_lower {
+            if !media_ref.to_ascii_lowercase().contains(q) && !body.to_ascii_lowercase().contains(q)
+            {
+                continue;
+            }
+        }
+        candidates.push(BorrowedCandidate {
             memory_id: rec.id,
             modality: m,
-            media_ref: media_ref.to_string(),
-            media_sha256: media_sha256.to_string(),
+            media_ref,
+            media_sha256,
             media_bytes_len,
             captured_at_ns,
-            redacted_text: body.to_string(),
+            body,
             redactions_applied,
+            rec_bytes,
         });
     }
-    out.sort_by(|a, b| {
+    candidates.sort_by(|a, b| {
         b.captured_at_ns
             .cmp(&a.captured_at_ns)
             .then_with(|| a.memory_id.cmp(&b.memory_id))
     });
-    Ok(out)
+    // P2-02: Enforce deterministic result-count and strict output-byte ceiling (incl. item #0),
+    // allocating owned Strings only for winning rows.
+    let mut bounded = Vec::with_capacity(candidates.len().min(MAX_MULTIMODAL_RESULTS));
+    let mut total_bytes = 0usize;
+    for c in candidates {
+        if bounded.len() >= MAX_MULTIMODAL_RESULTS {
+            break;
+        }
+        if total_bytes.saturating_add(c.rec_bytes) > MAX_MULTIMODAL_OUTPUT_BYTES {
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(c.rec_bytes);
+        bounded.push(MultimodalEvidenceRecord {
+            memory_id: c.memory_id,
+            modality: c.modality,
+            media_ref: c.media_ref.to_string(),
+            media_sha256: c.media_sha256.to_string(),
+            media_bytes_len: c.media_bytes_len,
+            captured_at_ns: c.captured_at_ns,
+            redacted_text: c.body.to_string(),
+            redactions_applied: c.redactions_applied,
+        });
+    }
+    Ok(bounded)
 }

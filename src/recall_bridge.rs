@@ -10,6 +10,9 @@ use crate::protocol::{
 };
 use crate::store::MindfallStore;
 
+/// Shared upper bound matching `protocol::MAX_QUERY_LIMIT` (50).
+pub const MAX_RECALL_BRIDGE_TOP_K: usize = 50;
+
 /// Freshness watermark for an optional A520-local derived read-only replica (P4.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DerivedReplicaWatermark {
@@ -69,6 +72,33 @@ pub fn execute_recall_bridge(
     req: &RecallBridgeRequest,
     now_ns: i64,
 ) -> Result<RecallBridgeResponse> {
+    if req.tenant_id <= 0 || req.repo_id <= 0 {
+        return Err(MindfallError::Validation(format!(
+            "invalid recall bridge scope (tenant_id={}, repo_id={}): both must be > 0",
+            req.tenant_id, req.repo_id
+        )));
+    }
+    if req.query.trim().is_empty() {
+        return Err(MindfallError::Validation(
+            "recall bridge query must be non-empty".to_string(),
+        ));
+    }
+    // P2-05: Reject contradictory temporal mode / timestamp combinations.
+    if (req.mode == QueryMode::AsOf) != req.as_of_ts.is_some() {
+        return Err(MindfallError::Validation(format!(
+            "contradictory temporal request: mode={:?} requires as_of_ts={} (got {:?})",
+            req.mode,
+            req.mode == QueryMode::AsOf,
+            req.as_of_ts
+        )));
+    }
+    // P2-06: Enforce shared query limit bounds without silent clamping.
+    if req.top_k == 0 || req.top_k > MAX_RECALL_BRIDGE_TOP_K {
+        return Err(MindfallError::Validation(format!(
+            "recall bridge top_k ({}) out of range 1..={MAX_RECALL_BRIDGE_TOP_K}",
+            req.top_k
+        )));
+    }
     if let Some(ref wm) = req.replica_watermark {
         if wm.applied_epoch < wm.required_min_epoch {
             return Err(MindfallError::Validation(format!(
@@ -87,7 +117,7 @@ pub fn execute_recall_bridge(
         Some(ts) => format!(r#" as_of="{ts}""#),
         None => String::new(),
     };
-    let limit = req.top_k.max(1);
+    let limit = req.top_k;
     let span = format!(
         r#"<mem_query mode="{mode_str}"{as_of_attr} limit="{limit}">{}</mem_query>"#,
         xml_escape(&req.query)

@@ -954,6 +954,8 @@ fn p43_prefix_kv_cache_index_persistence_invalidation_and_working_set() {
         scope: MongrelKvScope::Fa5To23GlobalOnly,
         quant: KvQuantKind::Int8Group32,
         position_contract: "abs_rope_sw512".into(),
+        format_version: None,
+        layer_quants: None,
     };
     let mut key_b = key_a.clone();
     key_b.repo_id = 20;
@@ -1116,4 +1118,1325 @@ fn p43_prefix_kv_cache_index_persistence_invalidation_and_working_set() {
         .unwrap();
     assert!(!bad_cli.status.success());
     assert!(String::from_utf8_lossy(&bad_cli.stderr).contains("strict-write-intent"));
+}
+
+#[test]
+fn p45_partial_rope_delta_table_mixed_v2_session_zero_rebase_and_cli() {
+    use mindfall::kv_economics::PartialRopeDeltaTable;
+    use mindfall::memory_page::{
+        encode_mongrel_kv_blob_v2, plan_authorized_kv_injection_any, quantize_tensor_to_mkkv,
+        ExpectedPageQuant, KvQuantKind, MongrelKvLayerBlob, MongrelKvPageBlob,
+        MongrelKvPageSession,
+    };
+    use mindfall::working_set::{WorkingSetBudget, WorkingSetController};
+    use std::process::Command;
+
+    // 1. Precomputed PartialRopeDeltaTable matches rebase_partial_rope_key bit-for-bit & inverts.
+    let head_dim = 512usize;
+    let rope_dim = 128usize;
+    let n_vecs = 6usize;
+    let mut keys: Vec<f32> = (0..(n_vecs * head_dim))
+        .map(|i| ((i as f32) * 0.031).sin() * 0.8)
+        .collect();
+    let orig = keys.clone();
+    let ref_first =
+        rebase_partial_rope_key(&orig[..head_dim], 0, 64, rope_dim, 1_000_000.0).unwrap();
+    let fwd = PartialRopeDeltaTable::new(64, rope_dim, 1_000_000.0).unwrap();
+    fwd.apply_batch_in_place(&mut keys, head_dim).unwrap();
+    assert_eq!(&keys[..head_dim], ref_first.as_slice());
+    // Unrotated tail preserved bit-for-bit.
+    assert_eq!(&keys[rope_dim..head_dim], &orig[rope_dim..head_dim]);
+    let inv = PartialRopeDeltaTable::new(-64, rope_dim, 1_000_000.0).unwrap();
+    inv.apply_batch_in_place(&mut keys, head_dim).unwrap();
+    let max_rt = keys
+        .iter()
+        .zip(orig.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_rt < 1e-5, "RoPE roundtrip max_rt={max_rt}");
+
+    // 2. plan_authorized_kv_injection_any + MongrelKvPageSession zero-rebase exact-prefix hit.
+    let scope = MongrelKvScope::Fa5To23GlobalOnly;
+    let n_tokens = 2u32;
+    let mut layers = Vec::new();
+    for &lid in scope.layer_ids() {
+        let lq = if lid == 23 {
+            KvQuantKind::Int8Group32
+        } else {
+            KvQuantKind::Int4Group32
+        };
+        let n_el = (n_tokens as usize) * 2 * 512;
+        let k_src: Vec<f32> = (0..n_el)
+            .map(|i| ((i as f32) * 0.011).sin() * 0.5)
+            .collect();
+        let v_src: Vec<f32> = (0..n_el)
+            .map(|i| ((i as f32) * 0.013).cos() * 0.5)
+            .collect();
+        let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&k_src, lq).unwrap();
+        let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&v_src, lq).unwrap();
+        layers.push(MongrelKvLayerBlob {
+            layer_id: lid,
+            head_dim: 512,
+            is_global: true,
+            quant: Some(lq),
+            k_data,
+            v_data,
+            k_scales_f16,
+            v_scales_f16,
+        });
+    }
+    let lat = encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+        scope,
+        quant: KvQuantKind::Bf16,
+        group_size: 0,
+        n_tokens,
+        n_kv_heads: 2,
+        is_mixed_v2: true,
+        layers,
+    })
+    .unwrap();
+    let dir = tempdir().unwrap();
+    let store = MemoryPageStore::open(dir.path()).unwrap();
+    let raw = b"mixed v2 session body".to_vec();
+    let manifest = MemoryPageManifest {
+        memory_id: 77,
+        revision_id: 3,
+        parent_id: None,
+        lineage_id: 77,
+        principal_scope: (1, 1),
+        policy_generation: 2,
+        transaction_generation: 1,
+        valid_from_ts: 10,
+        valid_to_ts: i64::MAX,
+        content_hash: sha256_bytes_hex(&raw),
+        source_byte_ranges: vec![(0, raw.len())],
+        tokenizer_fingerprint: "tok-s".into(),
+        token_ids: vec![1, 2],
+        byte_token_map: vec![],
+        embedder_fingerprint: "emb-s".into(),
+        representation_kind: "mongrel_kv".into(),
+        model_fingerprint: "bolt-s".into(),
+        adapter_fingerprint: None,
+        layer_set: scope.layer_ids().to_vec(),
+        shape: vec![4, n_tokens as usize, 2],
+        dtype: "mixed_v2".into(),
+        quantization: "mixed_v2".into(),
+        position_contract: "abs_rope_sw512".into(),
+        payload_reference: "p_sess_v2".into(),
+        checksum: combined_checksum(&raw, Some(&lat)),
+    };
+    store
+        .stage_and_publish(
+            &manifest,
+            &PagePayload {
+                raw_bytes: raw,
+                latent_blob: Some(lat.clone()),
+            },
+        )
+        .unwrap();
+
+    let mut ws = WorkingSetController::new(WorkingSetBudget {
+        max_bytes: 1024 * 1024,
+        max_entries: 16,
+    });
+    let plan = plan_authorized_kv_injection_any(
+        &store,
+        &mut ws,
+        &["p_sess_v2".to_string()],
+        1,
+        1,
+        9,
+        2,
+        100,
+        "tok-s",
+        "bolt-s",
+        None,
+        scope,
+        ExpectedPageQuant::MixedV2,
+        4,
+        8,
+    )
+    .unwrap();
+    assert_eq!(plan.slots.len(), 1);
+    assert_eq!(plan.total_blob_bytes, lat.len());
+    // Reject mixed v2 page when uniform v1 is requested.
+    assert!(plan_authorized_kv_injection_any(
+        &store,
+        &mut ws,
+        &["p_sess_v2".to_string()],
+        1,
+        1,
+        9,
+        2,
+        100,
+        "tok-s",
+        "bolt-s",
+        None,
+        scope,
+        ExpectedPageQuant::UniformV1(KvQuantKind::Int4Group32),
+        4,
+        8,
+    )
+    .is_err());
+
+    let mut session = MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 1024 * 1024,
+            max_entries: 16,
+        },
+        128,
+        1_000_000.0,
+    );
+    let cold = session
+        .prepare_page(
+            &store,
+            "p_sess_v2",
+            1,
+            1,
+            9,
+            2,
+            100,
+            "tok-s",
+            "bolt-s",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            64,
+        )
+        .unwrap();
+    assert!(!cold.cache_hit);
+    assert!(cold.rebased);
+    assert_eq!(cold.quant_label, "mixed_v2");
+    // Exactly 1 resident entry (no double-counting inside WorkingSetController).
+    assert_eq!(session.working_set.len(), 1);
+    assert_eq!(session.working_set.used_bytes(), lat.len());
+
+    let warm = session
+        .prepare_page(
+            &store,
+            "p_sess_v2",
+            1,
+            1,
+            9,
+            2,
+            100,
+            "tok-s",
+            "bolt-s",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            64,
+        )
+        .unwrap();
+    assert!(warm.cache_hit);
+    assert!(!warm.rebased);
+    assert_eq!(warm.rope_rebase_ms, 0.0);
+    // P1-01: Warm cache hit returns EXACT rebased tensors identical to cold (mixed v2).
+    assert_eq!(warm.layers_k_f32, cold.layers_k_f32);
+    assert_eq!(warm.layers_v_f32, cold.layers_v_f32);
+    assert_eq!(session.prefix_index.stats().hits, 1);
+
+    // Different target position offset triggers rebase again and yields distinct rotated keys.
+    let moved = session
+        .prepare_page(
+            &store,
+            "p_sess_v2",
+            1,
+            1,
+            9,
+            2,
+            100,
+            "tok-s",
+            "bolt-s",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            128,
+        )
+        .unwrap();
+    assert!(!moved.cache_hit);
+    assert!(moved.rebased);
+    assert_ne!(moved.layers_k_f32, cold.layers_k_f32);
+
+    // P1-01 (v1): Cold == warm exact rebased tensor equality on uniform v1 page too.
+    let mut v1_layers = Vec::new();
+    for &lid in scope.layer_ids() {
+        let n_el = (n_tokens as usize) * 2 * 512;
+        let k_src: Vec<f32> = (0..n_el)
+            .map(|i| ((i as f32) * 0.019).sin() * 0.5)
+            .collect();
+        let v_src: Vec<f32> = (0..n_el)
+            .map(|i| ((i as f32) * 0.023).cos() * 0.5)
+            .collect();
+        let (k_data, k_scales_f16) =
+            quantize_tensor_to_mkkv(&k_src, KvQuantKind::Int8Group32).unwrap();
+        let (v_data, v_scales_f16) =
+            quantize_tensor_to_mkkv(&v_src, KvQuantKind::Int8Group32).unwrap();
+        v1_layers.push(MongrelKvLayerBlob {
+            layer_id: lid,
+            head_dim: 512,
+            is_global: true,
+            quant: None,
+            k_data,
+            v_data,
+            k_scales_f16,
+            v_scales_f16,
+        });
+    }
+    let v1_lat = mindfall::memory_page::encode_mongrel_kv_blob(&MongrelKvPageBlob {
+        scope,
+        quant: KvQuantKind::Int8Group32,
+        group_size: 32,
+        n_tokens,
+        n_kv_heads: 2,
+        is_mixed_v2: false,
+        layers: v1_layers,
+    })
+    .unwrap();
+    let v1_raw = b"v1 session body".to_vec();
+    let mut v1_man = manifest.clone();
+    v1_man.memory_id = 78;
+    v1_man.content_hash = sha256_bytes_hex(&v1_raw);
+    v1_man.dtype = "int8".into();
+    v1_man.quantization = "int8_g32".into();
+    v1_man.payload_reference = "p_sess_v1".into();
+    v1_man.checksum = combined_checksum(&v1_raw, Some(&v1_lat));
+    let v1_dir = tempdir().unwrap();
+    let v1_store = MemoryPageStore::open(v1_dir.path()).unwrap();
+    v1_store
+        .stage_and_publish(
+            &v1_man,
+            &PagePayload {
+                raw_bytes: v1_raw,
+                latent_blob: Some(v1_lat.clone()),
+            },
+        )
+        .unwrap();
+    let mut v1_sess = MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 2 * 1024 * 1024,
+            max_entries: 16,
+        },
+        128,
+        1_000_000.0,
+    );
+    let v1_cold = v1_sess
+        .prepare_page(
+            &v1_store,
+            "p_sess_v1",
+            1,
+            1,
+            9,
+            2,
+            100,
+            "tok-s",
+            "bolt-s",
+            None,
+            scope,
+            ExpectedPageQuant::UniformV1(KvQuantKind::Int8Group32),
+            0,
+            64,
+        )
+        .unwrap();
+    let v1_warm = v1_sess
+        .prepare_page(
+            &v1_store,
+            "p_sess_v1",
+            1,
+            1,
+            9,
+            2,
+            100,
+            "tok-s",
+            "bolt-s",
+            None,
+            scope,
+            ExpectedPageQuant::UniformV1(KvQuantKind::Int8Group32),
+            0,
+            64,
+        )
+        .unwrap();
+    assert!(!v1_cold.cache_hit && v1_cold.rebased);
+    assert!(v1_warm.cache_hit && !v1_warm.rebased && v1_warm.rope_rebase_ms == 0.0);
+    assert_eq!(v1_warm.layers_k_f32, v1_cold.layers_k_f32);
+    assert_eq!(v1_warm.layers_v_f32, v1_cold.layers_v_f32);
+
+    // P1-03: Manifest authorization rejects BEFORE reading missing `.raw`/`.lat` payload files.
+    let auth_dir = tempdir().unwrap();
+    let auth_store = MemoryPageStore::open(auth_dir.path()).unwrap();
+    let mut auth_only_man = manifest.clone();
+    auth_only_man.payload_reference = "p_manifest_only".into();
+    std::fs::write(
+        auth_dir.path().join("p_manifest_only.manifest.json"),
+        serde_json::to_vec_pretty(&auth_only_man).unwrap(),
+    )
+    .unwrap();
+    let auth_err = session
+        .prepare_page(
+            &auth_store,
+            "p_manifest_only",
+            2, // wrong tenant
+            1,
+            9,
+            2,
+            100,
+            "tok-s",
+            "bolt-s",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            64,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(auth_err, mindfall::MindfallError::Authorization(_)),
+        "expected Authorization error before reading payload bytes, got {auth_err:?}"
+    );
+
+    // P2-01: Atomic staging in plan_authorized_kv_injection_any rejects self-eviction (max_entries=1).
+    let mut tiny_ws = WorkingSetController::new(WorkingSetBudget {
+        max_bytes: 1024 * 1024,
+        max_entries: 1,
+    });
+    let mut p2_man = manifest.clone();
+    p2_man.memory_id = 79;
+    p2_man.payload_reference = "p_sess_v2_b".into();
+    let p2_raw = b"mixed v2 session body".to_vec();
+    store
+        .stage_and_publish(
+            &p2_man,
+            &PagePayload {
+                raw_bytes: p2_raw,
+                latent_blob: Some(lat.clone()),
+            },
+        )
+        .unwrap();
+    assert!(plan_authorized_kv_injection_any(
+        &store,
+        &mut tiny_ws,
+        &["p_sess_v2".to_string(), "p_sess_v2_b".to_string()],
+        1,
+        1,
+        9,
+        2,
+        100,
+        "tok-s",
+        "bolt-s",
+        None,
+        scope,
+        ExpectedPageQuant::MixedV2,
+        4,
+        8,
+    )
+    .is_err());
+    assert!(
+        tiny_ws.is_empty(),
+        "failed multi-page plan must leave working_set untouched"
+    );
+
+    // NEW P2-01: max_entries=2 + 1 unrelated hot entry + 2 requested pages must evict the
+    // unrelated hot entry (via temporary staging pins), keep both requested pages, and leave them unpinned.
+    let mut two_ws = WorkingSetController::new(WorkingSetBudget {
+        max_bytes: 1024 * 1024,
+        max_entries: 2,
+    });
+    two_ws.admit("unrelated_hot", 10, 1, 999, false).unwrap();
+    plan_authorized_kv_injection_any(
+        &store,
+        &mut two_ws,
+        &["p_sess_v2".to_string(), "p_sess_v2_b".to_string()],
+        1,
+        1,
+        9,
+        2,
+        100,
+        "tok-s",
+        "bolt-s",
+        None,
+        scope,
+        ExpectedPageQuant::MixedV2,
+        4,
+        8,
+    )
+    .unwrap();
+    assert!(two_ws.get("unrelated_hot").is_none());
+    let e1 = two_ws.get("mkkv:1:1:p_sess_v2:3").unwrap();
+    let e2 = two_ws.get("mkkv:1:1:p_sess_v2_b:3").unwrap();
+    assert_eq!(e1.pin_count, 0);
+    assert_eq!(e2.pin_count, 0);
+
+    // NEW P1-01 & P1-02: Decoded cache keeps <= 1 entry per prefix_key, enforces byte cap,
+    // and never serves stale tensors from page A when page B shares prefix_key with different payload/checksum.
+    let r12b_dir = tempdir().unwrap();
+    let r12b_store = MemoryPageStore::open(r12b_dir.path()).unwrap();
+    let mut b_layers = Vec::new();
+    for &lid in scope.layer_ids() {
+        let lq = if lid == 23 {
+            KvQuantKind::Int8Group32
+        } else {
+            KvQuantKind::Int4Group32
+        };
+        let n_el = (n_tokens as usize) * 2 * 512;
+        let k_src: Vec<f32> = (0..n_el)
+            .map(|i| ((i as f32) * 0.041).cos() * 0.7)
+            .collect();
+        let v_src: Vec<f32> = (0..n_el)
+            .map(|i| ((i as f32) * 0.037).sin() * 0.7)
+            .collect();
+        let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&k_src, lq).unwrap();
+        let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&v_src, lq).unwrap();
+        b_layers.push(MongrelKvLayerBlob {
+            layer_id: lid,
+            head_dim: 512,
+            is_global: true,
+            quant: Some(lq),
+            k_data,
+            v_data,
+            k_scales_f16,
+            v_scales_f16,
+        });
+    }
+    let b_lat = encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+        scope,
+        quant: KvQuantKind::Bf16,
+        group_size: 0,
+        n_tokens,
+        n_kv_heads: 2,
+        is_mixed_v2: true,
+        layers: b_layers,
+    })
+    .unwrap();
+    assert_ne!(b_lat, lat);
+    let same_raw = b"mixed v2 session body".to_vec();
+    let mut man_b = manifest.clone();
+    man_b.payload_reference = "p_sess_v2_alt".into();
+    man_b.checksum = combined_checksum(&same_raw, Some(&b_lat));
+    r12b_store
+        .stage_and_publish(
+            &manifest,
+            &PagePayload {
+                raw_bytes: same_raw.clone(),
+                latent_blob: Some(lat.clone()),
+            },
+        )
+        .unwrap();
+    r12b_store
+        .stage_and_publish(
+            &man_b,
+            &PagePayload {
+                raw_bytes: same_raw,
+                latent_blob: Some(b_lat),
+            },
+        )
+        .unwrap();
+
+    let mut r12b_sess = MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 4 * 1024 * 1024,
+            max_entries: 16,
+        },
+        128,
+        1_000_000.0,
+    );
+    let a_64 = r12b_sess
+        .prepare_page(
+            &r12b_store,
+            "p_sess_v2",
+            1,
+            1,
+            9,
+            2,
+            100,
+            "tok-s",
+            "bolt-s",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            64,
+        )
+        .unwrap();
+    assert_eq!(r12b_sess.decoded_cache_len(), 1);
+    let b_128 = r12b_sess
+        .prepare_page(
+            &r12b_store,
+            "p_sess_v2_alt",
+            1,
+            1,
+            9,
+            2,
+            100,
+            "tok-s",
+            "bolt-s",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            128,
+        )
+        .unwrap();
+    assert!(!b_128.cache_hit);
+    assert_eq!(r12b_sess.decoded_cache_len(), 1);
+    let b_64 = r12b_sess
+        .prepare_page(
+            &r12b_store,
+            "p_sess_v2_alt",
+            1,
+            1,
+            9,
+            2,
+            100,
+            "tok-s",
+            "bolt-s",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            64,
+        )
+        .unwrap();
+    assert!(!b_64.cache_hit);
+    assert_ne!(b_64.layers_k_f32, a_64.layers_k_f32);
+    assert_ne!(b_64.layers_v_f32, a_64.layers_v_f32);
+    assert_eq!(r12b_sess.decoded_cache_len(), 1);
+    // Lowering decoded cap to 0 evicts everything cleanly.
+    r12b_sess.set_max_decoded_cache_bytes(0);
+    assert_eq!(r12b_sess.decoded_cache_len(), 0);
+    assert_eq!(r12b_sess.decoded_cache_bytes(), 0);
+
+    // Round-12C NEW P2-02: Preparing tenant 2/repo 2 must NOT prune resident tenant 1/repo 1 decoded entry.
+    let mut t2_man = manifest.clone();
+    t2_man.memory_id = 88;
+    t2_man.principal_scope = (2, 2);
+    t2_man.payload_reference = "p_sess_t2".into();
+    r12b_store
+        .stage_and_publish(
+            &t2_man,
+            &PagePayload {
+                raw_bytes: b"mixed v2 session body".to_vec(),
+                latent_blob: Some(lat.clone()),
+            },
+        )
+        .unwrap();
+    let mut xscope_sess = MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 4 * 1024 * 1024,
+            max_entries: 16,
+        },
+        128,
+        1_000_000.0,
+    );
+    let _t1_cold = xscope_sess
+        .prepare_page(
+            &r12b_store,
+            "p_sess_v2",
+            1,
+            1,
+            9,
+            2,
+            100,
+            "tok-s",
+            "bolt-s",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            64,
+        )
+        .unwrap();
+    let _t2_cold = xscope_sess
+        .prepare_page(
+            &r12b_store,
+            "p_sess_t2",
+            2,
+            2,
+            9,
+            2,
+            100,
+            "tok-s",
+            "bolt-s",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            64,
+        )
+        .unwrap();
+    assert_eq!(xscope_sess.decoded_cache_len(), 2);
+    let t1_warm = xscope_sess
+        .prepare_page(
+            &r12b_store,
+            "p_sess_v2",
+            1,
+            1,
+            9,
+            2,
+            100,
+            "tok-s",
+            "bolt-s",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            64,
+        )
+        .unwrap();
+    assert!(t1_warm.cache_hit);
+    assert_eq!(xscope_sess.decoded_cache_len(), 2);
+
+    // P2-02: Mixed v2 prefix key never collides with uniform v1 `"abs|mixed_v2"`, and differs across per-layer maps.
+    let v1_spoof = mindfall::memory_page::MongrelKvPrefixKeyInput {
+        tenant_id: 1,
+        repo_id: 1,
+        snapshot_epoch: 1,
+        policy_generation: 1,
+        ordered_revisions: vec![(1, 1, "h".into())],
+        tokenizer_fingerprint: "tok".into(),
+        model_fingerprint: "mod".into(),
+        adapter_fingerprint: None,
+        scope,
+        quant: KvQuantKind::Bf16,
+        position_contract: "abs|mixed_v2".into(),
+        format_version: None,
+        layer_quants: None,
+    };
+    let v2_real = mindfall::memory_page::MongrelKvPrefixKeyInput {
+        position_contract: "abs".into(),
+        format_version: Some(mindfall::memory_page::MKKV_VERSION_V2),
+        layer_quants: Some(vec![
+            (5, KvQuantKind::Int4Group32),
+            (11, KvQuantKind::Int4Group32),
+            (17, KvQuantKind::Int4Group32),
+            (23, KvQuantKind::Int8Group32),
+        ]),
+        ..v1_spoof.clone()
+    };
+    let v2_alt = mindfall::memory_page::MongrelKvPrefixKeyInput {
+        layer_quants: Some(vec![
+            (5, KvQuantKind::Int4Group32),
+            (11, KvQuantKind::Int4Group32),
+            (17, KvQuantKind::Int8Group32),
+            (23, KvQuantKind::Int8Group32),
+        ]),
+        ..v2_real.clone()
+    };
+    assert_ne!(
+        v1_spoof.compute_hex().unwrap(),
+        v2_real.compute_hex().unwrap()
+    );
+    assert_ne!(
+        v2_real.compute_hex().unwrap(),
+        v2_alt.compute_hex().unwrap()
+    );
+
+    // P2-02: Inconsistent OR empty position_contract across multi-page plan fails closed.
+    let mut bad_pc_man = manifest.clone();
+    bad_pc_man.memory_id = 80;
+    bad_pc_man.payload_reference = "p_sess_v2_badpc".into();
+    bad_pc_man.position_contract = "different_rope".into();
+    let mut empty_pc_man = manifest.clone();
+    empty_pc_man.memory_id = 81;
+    empty_pc_man.payload_reference = "p_sess_v2_emptypc".into();
+    empty_pc_man.position_contract = String::new();
+    let bad_pc_dir = tempdir().unwrap();
+    let bad_pc_store = MemoryPageStore::open(bad_pc_dir.path()).unwrap();
+    bad_pc_store
+        .stage_and_publish(
+            &manifest,
+            &PagePayload {
+                raw_bytes: b"mixed v2 session body".to_vec(),
+                latent_blob: Some(lat.clone()),
+            },
+        )
+        .unwrap();
+    bad_pc_store
+        .stage_and_publish(
+            &bad_pc_man,
+            &PagePayload {
+                raw_bytes: b"mixed v2 session body".to_vec(),
+                latent_blob: Some(lat.clone()),
+            },
+        )
+        .unwrap();
+    bad_pc_store
+        .stage_and_publish(
+            &empty_pc_man,
+            &PagePayload {
+                raw_bytes: b"mixed v2 session body".to_vec(),
+                latent_blob: Some(lat.clone()),
+            },
+        )
+        .unwrap();
+    let mut ok_ws = WorkingSetController::new(WorkingSetBudget {
+        max_bytes: 1024 * 1024,
+        max_entries: 16,
+    });
+    for pair in [
+        ["p_sess_v2", "p_sess_v2_badpc"],
+        ["p_sess_v2_emptypc", "p_sess_v2"],
+        ["p_sess_v2", "p_sess_v2_emptypc"],
+    ] {
+        assert!(plan_authorized_kv_injection_any(
+            &bad_pc_store,
+            &mut ok_ws,
+            &[pair[0].to_string(), pair[1].to_string()],
+            1,
+            1,
+            9,
+            2,
+            100,
+            "tok-s",
+            "bolt-s",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            4,
+            8,
+        )
+        .is_err());
+    }
+
+    // Cross-tenant and revoked policy generation fail closed.
+    assert!(session
+        .prepare_page(
+            &store,
+            "p_sess_v2",
+            2,
+            1,
+            9,
+            2,
+            100,
+            "tok-s",
+            "bolt-s",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            64,
+        )
+        .is_err());
+    assert!(session
+        .prepare_page(
+            &store,
+            "p_sess_v2",
+            1,
+            1,
+            9,
+            99,
+            100,
+            "tok-s",
+            "bolt-s",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            64,
+        )
+        .is_err());
+
+    // 3. CLI end-to-end smoke: --bench-a2-e2e, --pack-cartridge, --verify-cartridge, --sleep-maintenance, --mcp rejection.
+    let bin = env!("CARGO_BIN_EXE_mindfall_runtime");
+    let e2e = Command::new(bin)
+        .args(["--bench-a2-e2e", "fa_5_11_17_23", "l23q8_restq4", "64"])
+        .output()
+        .unwrap();
+    assert!(
+        e2e.status.success(),
+        "bench-a2-e2e failed: {}",
+        String::from_utf8_lossy(&e2e.stderr)
+    );
+    let ej: serde_json::Value = serde_json::from_slice(&e2e.stdout).unwrap();
+    assert_eq!(ej["cold_cache_hit"], false);
+    assert_eq!(ej["cold_rebased"], true);
+    assert_eq!(ej["warm_cache_hit"], true);
+    assert_eq!(ej["warm_rebased"], false);
+    assert_eq!(ej["warm_rope_rebase_ms"], 0.0);
+    assert_eq!(ej["citation_repaired_groups"], 1);
+    assert_eq!(ej["working_set_entries"], 1);
+
+    let cart_path = dir.path().join("hot.cartridge.json");
+    let pk = Command::new(bin)
+        .args([
+            "--pack-cartridge",
+            dir.path().to_str().unwrap(),
+            cart_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pk.status.success(),
+        "pack-cartridge failed: {}",
+        String::from_utf8_lossy(&pk.stderr)
+    );
+    let vf = Command::new(bin)
+        .args(["--verify-cartridge", cart_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        vf.status.success(),
+        "verify-cartridge failed: {}",
+        String::from_utf8_lossy(&vf.stderr)
+    );
+    let vj: serde_json::Value = serde_json::from_slice(&vf.stdout).unwrap();
+    assert_eq!(vj["ok"], true);
+    assert_eq!(vj["entry_count"], 2);
+    // P1-02: Without expected CLI flags, verify reports integrity_only and scope_authenticated=false.
+    assert_eq!(vj["verification_mode"], "integrity_only");
+    assert_eq!(vj["scope_authenticated"], false);
+
+    // P1-02: Full matching independent expectations report integrity_and_expectations_matched
+    // and scope_authenticated=false (header provenance unauthenticated in cartridge v1).
+    let vf_full = Command::new(bin)
+        .args([
+            "--verify-cartridge",
+            cart_path.to_str().unwrap(),
+            "--expected-tenant",
+            "1",
+            "--expected-repo",
+            "1",
+            "--expected-min-policy-gen",
+            "2",
+            "--expected-model-fp",
+            "bolt-s",
+            "--expected-tokenizer-fp",
+            "tok-s",
+            "--expected-embedder-fp",
+            "emb-s",
+        ])
+        .output()
+        .unwrap();
+    assert!(vf_full.status.success());
+    let vfj: serde_json::Value = serde_json::from_slice(&vf_full.stdout).unwrap();
+    assert_eq!(
+        vfj["verification_mode"],
+        "integrity_and_expectations_matched"
+    );
+    assert_eq!(vfj["expectations_matched"], true);
+    assert_eq!(vfj["scope_authenticated"], false);
+
+    // P1-02: Mismatched expected tenant fails closed.
+    let vf_bad = Command::new(bin)
+        .args([
+            "--verify-cartridge",
+            cart_path.to_str().unwrap(),
+            "--expected-tenant",
+            "999",
+        ])
+        .output()
+        .unwrap();
+    assert!(!vf_bad.status.success());
+
+    // P2-04: Adapter-bound latent page is rejected by --pack-cartridge.
+    let adp_dir = tempdir().unwrap();
+    let adp_store = MemoryPageStore::open(adp_dir.path()).unwrap();
+    let mut adp_man = manifest.clone();
+    adp_man.payload_reference = "p_adp".into();
+    adp_man.adapter_fingerprint = Some("lora-v41".into());
+    adp_store
+        .stage_and_publish(
+            &adp_man,
+            &PagePayload {
+                raw_bytes: b"mixed v2 session body".to_vec(),
+                latent_blob: Some(lat),
+            },
+        )
+        .unwrap();
+    let adp_out = adp_dir.path().join("adp.cartridge.json");
+    let adp_pk = Command::new(bin)
+        .args([
+            "--pack-cartridge",
+            adp_dir.path().to_str().unwrap(),
+            adp_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!adp_pk.status.success());
+    assert!(String::from_utf8_lossy(&adp_pk.stderr).contains("adapter_fingerprint"));
+
+    let sl = Command::new(bin)
+        .args(["--sleep-maintenance", dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        sl.status.success(),
+        "sleep-maintenance failed: {}",
+        String::from_utf8_lossy(&sl.stderr)
+    );
+    let sj: serde_json::Value = serde_json::from_slice(&sl.stdout).unwrap();
+    assert_eq!(sj["authoritative_pages"], 2);
+
+    for bad_flag in [
+        vec!["--mcp", "--bench-a2-e2e", "fa_5_11_17_23", "int8", "8"],
+        vec!["--mcp", "--compile-evidence", "test"],
+        vec!["--mcp", "--verify-cartridge", "x"],
+        vec!["--mcp", "--sleep-maintenance", "x"],
+        vec!["--mcp", "--qualify-a2", "x"],
+        vec!["--mcp", "--recall-bridge", "test"],
+        vec!["--mcp", "--archive-media", "x"],
+        vec!["--mcp", "--query-media", "test"],
+        vec!["--mcp", "--route-shards", "x"],
+    ] {
+        let out = Command::new(bin)
+            .args([
+                "--db",
+                dir.path().to_str().unwrap(),
+                "--allow-hash-embedder",
+            ])
+            .args(&bad_flag)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected --mcp to reject {bad_flag:?}"
+        );
+    }
+}
+
+#[test]
+fn p41_p44_recall_bridge_and_route_shards_cli_fail_closed() {
+    use mindfall::runtime::HashEmbeddingProvider;
+    use mindfall::schema::VALID_OPEN_END;
+    use mindfall::store::{MemoryInput, MindfallStore};
+    use mindfall::tokenizer::encode_boosted_sparse_terms;
+    use std::fs;
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_mindfall_runtime");
+    let dir = tempdir().unwrap();
+
+    // 1. Standalone --recall-bridge refuses nonexistent DB without creating it.
+    let missing_db = dir.path().join("missing_bridge_db");
+    let miss = Command::new(bin)
+        .args([
+            "--db",
+            missing_db.to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--recall-bridge",
+            "timeout_ms",
+        ])
+        .output()
+        .unwrap();
+    assert!(!miss.status.success());
+    assert!(!missing_db.exists());
+
+    // 2. Real --recall-bridge query returns scoped hits + snapshot_epoch and never leaks tenant 2.
+    let db_dir = dir.path().join("bridge_db");
+    let emb = HashEmbeddingProvider::new(64);
+    let store = MindfallStore::create(&db_dir, 64).unwrap();
+    store
+        .check_or_persist_embedder_fingerprint(&emb.fingerprint(), false)
+        .unwrap();
+    store
+        .insert_memory(&MemoryInput {
+            id: 1,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "code".into(),
+            origin_lineage_id: 1,
+            symbol_path: "src/cfg.rs::timeout".into(),
+            content: "const DEFAULT_TIMEOUT_MS: u64 = 1234;".into(),
+            dense_vec: Some(emb.embed_one("DEFAULT_TIMEOUT_MS 1234")),
+            sparse_terms: encode_boosted_sparse_terms("DEFAULT_TIMEOUT_MS 1234", 2.5),
+            valid_from_ts: 100,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 100,
+            superseded_by: None,
+        })
+        .unwrap();
+    store
+        .insert_memory(&MemoryInput {
+            id: 2,
+            tenant_id: 2,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "code".into(),
+            origin_lineage_id: 2,
+            symbol_path: "src/secret.rs::timeout".into(),
+            content: "secret tenant two DEFAULT_TIMEOUT_MS 9999".into(),
+            dense_vec: Some(emb.embed_one("DEFAULT_TIMEOUT_MS 9999")),
+            sparse_terms: encode_boosted_sparse_terms("DEFAULT_TIMEOUT_MS 9999", 2.5),
+            valid_from_ts: 100,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 100,
+            superseded_by: None,
+        })
+        .unwrap();
+    drop(store);
+
+    let ok_rb = Command::new(bin)
+        .args([
+            "--db",
+            db_dir.to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--tenant",
+            "1",
+            "--repo",
+            "1",
+            "--recall-bridge",
+            "DEFAULT_TIMEOUT_MS",
+            "--top-k",
+            "5",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_rb.status.success(),
+        "recall-bridge failed: {}",
+        String::from_utf8_lossy(&ok_rb.stderr)
+    );
+    let rbj: serde_json::Value = serde_json::from_slice(&ok_rb.stdout).unwrap();
+    assert_eq!(rbj["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(rbj["hits"][0]["memory_id"], 1);
+    assert!(rbj["snapshot_epoch"].as_u64().is_some());
+
+    // 3. --route-shards CLI: authorized routing, tenant mismatch, and negative margin fail-closed.
+    let shards_ok = dir.path().join("shards_ok.json");
+    fs::write(
+        &shards_ok,
+        serde_json::to_vec(&serde_json::json!({
+            "shards": [
+                {
+                    "shard_id": "t2_secret",
+                    "tenant_id": 2,
+                    "repo_id": 1,
+                    "min_ts": 0,
+                    "max_ts": 1000,
+                    "entity_prefix": "src/",
+                    "centroid": [1.0, 0.0],
+                    "doc_count": 50
+                },
+                {
+                    "shard_id": "t1_main",
+                    "tenant_id": 1,
+                    "repo_id": 1,
+                    "min_ts": 0,
+                    "max_ts": 1000,
+                    "entity_prefix": "src/",
+                    "centroid": [0.9, 0.1],
+                    "doc_count": 20
+                }
+            ],
+            "query": {
+                "tenant_id": 1,
+                "repo_id": 1,
+                "as_of_ts": 500,
+                "entity_prefix": "src/",
+                "query_vec": [1.0, 0.0],
+                "max_shards": 1,
+                "uncertainty_margin": 0.05
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let rs_ok = Command::new(bin)
+        .args([
+            "--tenant",
+            "1",
+            "--repo",
+            "1",
+            "--route-shards",
+            shards_ok.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rs_ok.status.success(),
+        "route-shards failed: {}",
+        String::from_utf8_lossy(&rs_ok.stderr)
+    );
+    let rsj: serde_json::Value = serde_json::from_slice(&rs_ok.stdout).unwrap();
+    assert_eq!(rsj["selected_shards"], serde_json::json!(["t1_main"]));
+    assert_eq!(rsj["pruned_unauthorized_count"], 1);
+
+    // Cross-tenant CLI flag mismatch fails closed.
+    let rs_bad_t = Command::new(bin)
+        .args([
+            "--tenant",
+            "2",
+            "--route-shards",
+            shards_ok.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!rs_bad_t.status.success());
+
+    // Negative uncertainty_margin fails closed.
+    let shards_bad_m = dir.path().join("shards_bad_m.json");
+    fs::write(
+        &shards_bad_m,
+        serde_json::to_vec(&serde_json::json!({
+            "shards": [],
+            "query": {
+                "tenant_id": 1,
+                "repo_id": 1,
+                "as_of_ts": null,
+                "entity_prefix": null,
+                "query_vec": [1.0, 0.0],
+                "max_shards": 1,
+                "uncertainty_margin": -0.1
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let rs_bad_m = Command::new(bin)
+        .args([
+            "--tenant",
+            "1",
+            "--route-shards",
+            shards_bad_m.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!rs_bad_m.status.success());
+
+    // Round-13 P2-03: Reject --repo-slug unconditionally with --route-shards (even when --db is passed)
+    // and reject repo_id <= 0.
+    for extra in [
+        vec!["--tenant", "1", "--repo-slug", "acme/core"],
+        vec![
+            "--db",
+            db_dir.to_str().unwrap(),
+            "--tenant",
+            "1",
+            "--repo-slug",
+            "restricted",
+        ],
+        vec!["--tenant", "1", "--repo", "0"],
+    ] {
+        let out = Command::new(bin)
+            .args(&extra)
+            .args(["--route-shards", shards_ok.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected --route-shards rejection for {extra:?}"
+        );
+    }
+
+    // Round-13 P2-04: Unauthorized shard with mismatched centroid dim is pruned without aborting.
+    let shards_unauth_bad = dir.path().join("shards_unauth_bad.json");
+    fs::write(
+        &shards_unauth_bad,
+        serde_json::to_vec(&serde_json::json!({
+            "shards": [
+                {
+                    "shard_id": "t2_malformed_secret",
+                    "tenant_id": 2,
+                    "repo_id": 1,
+                    "min_ts": 0,
+                    "max_ts": 1000,
+                    "entity_prefix": "src/",
+                    "centroid": [1.0, 0.0, 0.0],
+                    "doc_count": 5
+                },
+                {
+                    "shard_id": "t1_repo0_bad",
+                    "tenant_id": 1,
+                    "repo_id": 0,
+                    "min_ts": 0,
+                    "max_ts": 1000,
+                    "entity_prefix": "src/",
+                    "centroid": [1.0, 0.0, 0.0],
+                    "doc_count": 5
+                },
+                {
+                    "shard_id": "t1_good",
+                    "tenant_id": 1,
+                    "repo_id": 1,
+                    "min_ts": 0,
+                    "max_ts": 1000,
+                    "entity_prefix": "src/",
+                    "centroid": [1.0, 0.0],
+                    "doc_count": 10
+                }
+            ],
+            "query": {
+                "tenant_id": 1,
+                "repo_id": 1,
+                "as_of_ts": 500,
+                "entity_prefix": "src/",
+                "query_vec": [1.0, 0.0],
+                "max_shards": 2,
+                "uncertainty_margin": 0.05
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let rs_unauth = Command::new(bin)
+        .args([
+            "--tenant",
+            "1",
+            "--repo",
+            "1",
+            "--route-shards",
+            shards_unauth_bad.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rs_unauth.status.success(),
+        "unauthorized malformed shard must not abort: {}",
+        String::from_utf8_lossy(&rs_unauth.stderr)
+    );
+    let rsuj: serde_json::Value = serde_json::from_slice(&rs_unauth.stdout).unwrap();
+    assert_eq!(rsuj["selected_shards"], serde_json::json!(["t1_good"]));
+    assert_eq!(rsuj["pruned_unauthorized_count"], 2);
+
+    // Round-13 P2-05 & P2-06: Contradictory temporal modes and out-of-range top_k fail closed.
+    let rb_top51 = Command::new(bin)
+        .args([
+            "--db",
+            db_dir.to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--recall-bridge",
+            "DEFAULT_TIMEOUT_MS",
+            "--top-k",
+            "51",
+        ])
+        .output()
+        .unwrap();
+    assert!(!rb_top51.status.success());
+
+    let store_rb = MindfallStore::open(&db_dir).unwrap();
+    for (mode, as_of_ts, top_k) in [
+        (mindfall::protocol::QueryMode::Hybrid, Some(100), 5),
+        (mindfall::protocol::QueryMode::AsOf, None, 5),
+        (mindfall::protocol::QueryMode::Hybrid, None, 0),
+        (
+            mindfall::protocol::QueryMode::Hybrid,
+            None,
+            mindfall::recall_bridge::MAX_RECALL_BRIDGE_TOP_K + 1,
+        ),
+    ] {
+        let bad_req = mindfall::recall_bridge::RecallBridgeRequest {
+            request_id: "r_bad".into(),
+            tenant_id: 1,
+            repo_id: 1,
+            query: "DEFAULT_TIMEOUT_MS".into(),
+            mode,
+            top_k,
+            as_of_ts,
+            already_injected_ids: Vec::new(),
+            replica_watermark: None,
+        };
+        assert!(
+            mindfall::recall_bridge::execute_recall_bridge(
+                &store_rb,
+                Some(std::sync::Arc::new(emb.clone())),
+                &bad_req,
+                200,
+            )
+            .is_err(),
+            "expected failure for mode={mode:?} as_of_ts={as_of_ts:?} top_k={top_k}"
+        );
+    }
 }

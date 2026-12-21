@@ -185,3 +185,126 @@ pub fn evaluate_release_scorecard(
         retire_legacy_v3,
     }
 }
+
+/// Input metrics for the Approach 2 (`--qualify-a2`) 9-gate promotion scorecard (P6.7 + R11).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct A2QualificationInput {
+    #[serde(default)]
+    pub candidate_name: Option<String>,
+    pub sym_f1: f64,
+    pub ans_f1: f64,
+    pub abstention: f64,
+    pub invalid_citations: u64,
+    pub malformed_rate: f64,
+    pub unauthorized_leaks: u64,
+    pub gencap_passed: u32,
+    pub gencap_total: u32,
+    pub warm_ttft_speedup: f64,
+    pub greedy_tps: f64,
+}
+
+/// Result of a single Approach 2 qualification gate check.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct A2GateCheck {
+    pub gate: String,
+    pub passed: bool,
+    pub actual: serde_json::Value,
+    pub threshold: String,
+}
+
+/// Structured 9-gate Approach 2 qualification report emitted by `--qualify-a2`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct A2QualificationReport {
+    pub candidate_name: Option<String>,
+    pub overall_passed: bool,
+    pub passed_count: usize,
+    pub total_gates: usize,
+    pub failed_gates: Vec<String>,
+    pub checks: Vec<A2GateCheck>,
+}
+
+/// Evaluate all 9 fail-closed Approach 2 promotion gates (P6.7 + Codex R11/R12).
+///
+/// Probability/F1/rate metrics (`sym_f1`, `ans_f1`, `abstention`, `malformed_rate`) must be
+/// finite and within `[0.0, 1.0]`; `warm_ttft_speedup` must be finite; `greedy_tps` must be
+/// finite and `>= 0.0`.
+pub fn evaluate_a2_qualification(input: &A2QualificationInput) -> A2QualificationReport {
+    let in_unit = |v: f64| v.is_finite() && (0.0..=1.0).contains(&v);
+    let gencap_ok = input.gencap_total >= 40
+        && input.gencap_passed <= input.gencap_total
+        && (input.gencap_passed as u64) * 40 >= 36 * (input.gencap_total as u64);
+
+    let checks = vec![
+        A2GateCheck {
+            gate: "sym_f1".into(),
+            passed: in_unit(input.sym_f1) && input.sym_f1 >= 0.280,
+            actual: serde_json::json!(input.sym_f1),
+            threshold: ">= 0.280 (in [0, 1])".into(),
+        },
+        A2GateCheck {
+            gate: "ans_f1".into(),
+            passed: in_unit(input.ans_f1) && input.ans_f1 >= 0.315,
+            actual: serde_json::json!(input.ans_f1),
+            threshold: ">= 0.315 (in [0, 1])".into(),
+        },
+        A2GateCheck {
+            gate: "abstention".into(),
+            passed: in_unit(input.abstention) && input.abstention >= 0.950,
+            actual: serde_json::json!(input.abstention),
+            threshold: ">= 0.950 (in [0, 1])".into(),
+        },
+        A2GateCheck {
+            gate: "invalid_citations".into(),
+            passed: input.invalid_citations == 0,
+            actual: serde_json::json!(input.invalid_citations),
+            threshold: "== 0".into(),
+        },
+        A2GateCheck {
+            gate: "malformed_rate".into(),
+            passed: in_unit(input.malformed_rate) && input.malformed_rate <= 0.030,
+            actual: serde_json::json!(input.malformed_rate),
+            threshold: "<= 0.030 (in [0, 1])".into(),
+        },
+        A2GateCheck {
+            gate: "unauthorized_leaks".into(),
+            passed: input.unauthorized_leaks == 0,
+            actual: serde_json::json!(input.unauthorized_leaks),
+            threshold: "== 0".into(),
+        },
+        A2GateCheck {
+            gate: "gencap".into(),
+            passed: gencap_ok,
+            actual: serde_json::json!(format!("{}/{}", input.gencap_passed, input.gencap_total)),
+            threshold: ">= 36/40".into(),
+        },
+        A2GateCheck {
+            gate: "warm_ttft_speedup".into(),
+            passed: input.warm_ttft_speedup.is_finite() && input.warm_ttft_speedup >= 0.40,
+            actual: serde_json::json!(input.warm_ttft_speedup),
+            threshold: ">= 0.40".into(),
+        },
+        A2GateCheck {
+            gate: "greedy_tps".into(),
+            passed: input.greedy_tps.is_finite() && input.greedy_tps >= 21.0,
+            actual: serde_json::json!(input.greedy_tps),
+            threshold: ">= 21.0".into(),
+        },
+    ];
+
+    let failed_gates: Vec<String> = checks
+        .iter()
+        .filter(|c| !c.passed)
+        .map(|c| c.gate.clone())
+        .collect();
+    let passed_count = checks.len() - failed_gates.len();
+    let overall_passed = failed_gates.is_empty();
+
+    A2QualificationReport {
+        candidate_name: input.candidate_name.clone(),
+        overall_passed,
+        passed_count,
+        total_gates: checks.len(),
+        failed_gates,
+        checks,
+    }
+}

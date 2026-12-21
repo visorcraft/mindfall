@@ -69,8 +69,9 @@ pub fn route_authorized_shards(
     let mut pruned_unauthorized_count = 0usize;
 
     for shard in shards {
-        let tenant_ok = shard.tenant_id == query.tenant_id;
-        let repo_ok = query.repo_id.is_none_or(|r| shard.repo_id == r);
+        let tenant_ok = shard.tenant_id > 0 && shard.tenant_id == query.tenant_id;
+        let repo_ok =
+            shard.repo_id > 0 && query.repo_id.is_none_or(|r| r > 0 && shard.repo_id == r);
         let time_ok = query
             .as_of_ts
             .is_none_or(|ts| shard.min_ts <= ts && ts <= shard.max_ts);

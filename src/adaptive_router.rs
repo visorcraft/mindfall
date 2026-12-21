@@ -74,3 +74,51 @@ pub fn choose_execution_route(
     }
     ExecutionRoute::ExplicitAuditPath
 }
+
+/// Return `true` when `prompt` asks for explicit temporal/historical reasoning
+/// (e.g. `as_of`, prior revision, diff/history) or multi-hop cross-referencing,
+/// which must route through `ExplicitAuditPath` (P6.2).
+pub fn prompt_is_temporal_or_multi_hop(prompt: &str) -> bool {
+    let low = prompt.to_ascii_lowercase();
+    const PHRASES: &[&str] = &[
+        "as_of",
+        "as of",
+        "at time",
+        "time travel",
+        "time-travel",
+        "compare revision",
+        "revision diff",
+        "multi-hop",
+        "multi hop",
+        "history of",
+        "historical",
+        "previous version",
+        "prior version",
+        "before it changed",
+        "when did",
+        "what changed",
+    ];
+    PHRASES.iter().any(|p| low.contains(p))
+}
+
+/// Return `true` when `prompt` explicitly requests verification, citation audit,
+/// or provenance tracing, which must route through `ExplicitAuditPath` (P6.2).
+pub fn prompt_requires_audit_trail(prompt: &str) -> bool {
+    let words: Vec<String> = prompt
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    const AUDIT_WORDS: &[&str] = &[
+        "audit",
+        "provenance",
+        "verify",
+        "trace",
+        "explain",
+        "debug",
+        "prove",
+        "cite",
+        "citations",
+    ];
+    words.iter().any(|w| AUDIT_WORDS.contains(&w.as_str()))
+}

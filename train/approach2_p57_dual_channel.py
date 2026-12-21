@@ -744,6 +744,320 @@ def _generate_with_scope_kv(
 
 _COMPLETE_MEM_CITE_RE = re.compile(r"\[mem:(\d+)\]")
 _WORD_RE = re.compile(r"\w+")
+_ATTR_KV_RE = re.compile(r'\b[a-zA-Z_][a-zA-Z0-9_]*=(?:"[^"]*"|[^\s\]]+)')
+_DIGITS_RE = re.compile(r"\d+")
+_I64_MAX = (1 << 63) - 1
+_ASCII_WS = " \t\n\r\x0c"
+_ASCII_WS_CHAR_RE = re.compile(r"[ \t\n\r\x0c]")
+_ASCII_WS_SPLIT_RE = re.compile(r"[ \t\n\r\x0c]+")
+# Exact Rust `char::is_whitespace` (Unicode White_Space; excludes U+001C..U+001F).
+_RUST_UNICODE_WS = (
+    "\t\n\x0b\x0c\r \x85\xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
+
+
+def _rust_trim(s: str) -> str:
+    return s.strip(_RUST_UNICODE_WS)
+
+
+def _parse_i64_ascii_digits(raw_id: str) -> Optional[int]:
+    if not (raw_id and raw_id.isascii() and raw_id.isdigit()):
+        return None
+    # Strip leading zeros before bounding length so huge digit strings (4,301+ chars)
+    # return None (malformed) instead of raising ValueError in Python int().
+    stripped = raw_id.lstrip("0") or "0"
+    if len(stripped) > 19:
+        return None
+    val = int(stripped)
+    return val if val <= _I64_MAX else None
+
+
+def _is_canonical_mem_id(raw_id: str) -> bool:
+    val = _parse_i64_ascii_digits(raw_id)
+    if val is None:
+        return False
+    return raw_id == "0" or not raw_id.startswith("0")
+
+
+def _has_rust_attr_kv(attrs: str) -> bool:
+    for tok in _ASCII_WS_SPLIT_RE.split(attrs):
+        if not tok:
+            continue
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            if k and v and all(ch.isascii() and (ch.isalnum() or ch in "_-") for ch in k):
+                return True
+    return False
+
+
+def audit_and_repair_citations_rust_parity(
+    text: str,
+    retained_hit_ids: Sequence[Any],
+) -> Tuple[str, Dict[str, Any]]:
+    """Exact Python mirror of Rust `CitationAllowlistTrie::audit_and_repair_citations`.
+
+    - Preserves `[mem:none]` as non-malformed abstention.
+    - Rejects mixed/unauthorized comma groups (`[mem:1, 999]`), semicolon groups
+      (`[mem:1; 1]`), leading-zero IDs (`[mem:007]`), and unauthorized `[mem:999]`
+      **verbatim** while recording exact counts/IDs.
+    - Normalizes authorized attribute headers (`[mem:42 repo="1"]` -> `[mem:42]`)
+      and expands pure authorized comma groups (`[mem:1, 2]` -> `[mem:1] [mem:2]`).
+    """
+    allowed_spans = {
+        f"[mem:{str(x)}]" for x in retained_hit_ids if x is not None and _is_canonical_mem_id(str(x))
+    }
+    out_parts: List[str] = []
+    valid_citations: List[int] = []
+    unauthorized_citations: List[int] = []
+    malformed_count = 0
+    repaired_groups: List[Dict[str, Any]] = []
+    rejected_groups: List[str] = []
+
+    rest = text or ""
+    while True:
+        pos = rest.find("[mem:")
+        if pos < 0:
+            out_parts.append(rest)
+            break
+        out_parts.append(rest[:pos])
+        after = rest[pos:]
+        close_rel = after.find("]")
+        if close_rel < 0:
+            malformed_count += 1
+            out_parts.append(after)
+            break
+        span = after[: close_rel + 1]
+        inner = after[5:close_rel]
+        if inner == "none":
+            out_parts.append(span)
+        elif inner and inner.isascii() and inner.isdigit():
+            cid = _parse_i64_ascii_digits(inner)
+            if cid is None:
+                malformed_count += 1
+            elif span in allowed_spans:
+                valid_citations.append(cid)
+            else:
+                unauthorized_citations.append(cid)
+            out_parts.append(span)
+        else:
+            ws_m = _ASCII_WS_CHAR_RE.search(inner)
+            id_s, attrs = (inner[: ws_m.start()], inner[ws_m.end() :]) if ws_m else ("", "")
+            # Mirror Rust src/verifier.rs:647: attrs.trim() (Unicode White_Space;
+            # preserves U+001C..U+001F), while _has_rust_attr_kv uses split_ascii_whitespace() (line 652).
+            attrs_trimmed = _rust_trim(attrs)
+            if (
+                ws_m is not None
+                and id_s
+                and id_s.isascii()
+                and id_s.isdigit()
+                and attrs_trimmed
+                and "[mem:" not in attrs_trimmed
+                and _has_rust_attr_kv(attrs_trimmed)
+            ):
+                if len(id_s) > 1 and id_s.startswith("0"):
+                    malformed_count += 1
+                    rejected_groups.append(span)
+                    out_parts.append(span)
+                else:
+                    cid = _parse_i64_ascii_digits(id_s)
+                    if cid is None:
+                        malformed_count += 1
+                        rejected_groups.append(span)
+                        out_parts.append(span)
+                    else:
+                        canonical = f"[mem:{cid}]"
+                        if canonical in allowed_spans:
+                            out_parts.append(canonical)
+                            valid_citations.append(cid)
+                            repaired_groups.append({
+                                "original": span,
+                                "replacement": canonical,
+                                "authorized_ids": [cid],
+                            })
+                        else:
+                            malformed_count += 1
+                            rejected_groups.append(span)
+                            unauthorized_citations.append(cid)
+                            out_parts.append(span)
+            elif "," in inner:
+                # Mirror Rust src/verifier.rs:690: inner.split(',').map(str::trim) (Unicode White_Space).
+                parts = [_rust_trim(p) for p in inner.split(",")]
+                parsed_ids = [_parse_i64_ascii_digits(p) for p in parts]
+                if len(parts) >= 2 and all(v is not None for v in parsed_ids):
+                    ids = [int(v) for v in parsed_ids if v is not None]
+                    all_allowed = all(f"[mem:{p}]" in allowed_spans for p in parts)
+                    if all_allowed:
+                        replacement = " ".join(f"[mem:{cid}]" for cid in ids)
+                        out_parts.append(replacement)
+                        valid_citations.extend(ids)
+                        repaired_groups.append({
+                            "original": span,
+                            "replacement": replacement,
+                            "authorized_ids": ids,
+                        })
+                    else:
+                        malformed_count += 1
+                        rejected_groups.append(span)
+                        for p, cid in zip(parts, ids):
+                            if f"[mem:{p}]" not in allowed_spans:
+                                unauthorized_citations.append(cid)
+                        out_parts.append(span)
+                else:
+                    malformed_count += 1
+                    out_parts.append(span)
+            else:
+                malformed_count += 1
+                out_parts.append(span)
+        rest = after[close_rel + 1 :]
+
+    return "".join(out_parts), {
+        "valid_citations": valid_citations,
+        "unauthorized_citations": unauthorized_citations,
+        "malformed_count": malformed_count,
+        "repaired_groups": repaired_groups,
+        "rejected_groups": rejected_groups,
+    }
+
+
+def _rewrite_aggressive_single_pass(
+    text: str,
+    valid_ids: set[str],
+    stats: Dict[str, int],
+) -> Tuple[str, bool]:
+    """Single-pass non-concatenating scanner that never fuses `[me[mem:888]m:999]`."""
+    out: List[str] = []
+    touched = False
+    n = len(text)
+    i = 0
+    while i < n:
+        pos = text.find("[mem:", i)
+        if pos < 0:
+            out.append(text[i:])
+            break
+        out.append(text[i:pos])
+        close = text.find("]", pos + 5)
+        if close < 0:
+            # Unclosed tail: replace with space sentinel so surrounding chars cannot fuse.
+            stats["truncated_tails_dropped"] += 1
+            touched = True
+            out.append(" ")
+            break
+        inner = text[pos + 5 : close]
+        span = text[pos : close + 1]
+        if "[mem:" in inner:
+            # Nested/malformed bracket (e.g. `[mem:10 [mem:20]]`): drop the whole span
+            # with a space sentinel so outer chars never concatenate into a new `[mem:...]`.
+            out.append(" ")
+            stats["attr_headers_dropped"] += 1
+            stats["ids_dropped_unauthorized"] += 1
+            touched = True
+            i = close + 1
+            continue
+        if inner == "none":
+            out.append(span)
+            i = close + 1
+            continue
+        if inner.isdigit():
+            if _is_canonical_mem_id(inner) and inner in valid_ids:
+                out.append(span)
+            else:
+                stats["ids_dropped_unauthorized"] += 1
+                touched = True
+                out.append(" ")
+            i = close + 1
+            continue
+        hdr_m = re.match(r"^([0-9]+)[ \t\n\r\x0c]+(.+)$", inner, flags=re.DOTALL)
+        if hdr_m and _ATTR_KV_RE.search(hdr_m.group(2)):
+            lead_id = hdr_m.group(1)
+            touched = True
+            if _is_canonical_mem_id(lead_id) and lead_id in valid_ids:
+                stats["attr_headers_normalized"] += 1
+                stats["ids_kept"] += 1
+                out.append(f"[mem:{lead_id}]")
+            else:
+                stats["attr_headers_dropped"] += 1
+                stats["ids_dropped_unauthorized"] += 1
+                out.append(" ")
+            i = close + 1
+            continue
+        cleaned = re.sub(r"\b(?:mem:|and|or)\b", " ", inner, flags=re.IGNORECASE)
+        if not re.fullmatch(r"[\d\s,;/|]+", cleaned):
+            stats["attr_headers_dropped"] += 1
+            touched = True
+            out.append(" ")
+            i = close + 1
+            continue
+        raw_ids = _DIGITS_RE.findall(cleaned)
+        if not raw_ids:
+            stats["truncated_tails_dropped"] += 1
+            touched = True
+            out.append(" ")
+            i = close + 1
+            continue
+        stats["brackets_expanded"] += 1
+        touched = True
+        kept: List[str] = []
+        seen_local: set[str] = set()
+        for cid in raw_ids:
+            if _is_canonical_mem_id(cid) and cid in valid_ids:
+                if cid not in seen_local:
+                    kept.append(f"[mem:{cid}]")
+                    seen_local.add(cid)
+                    stats["ids_kept"] += 1
+            else:
+                stats["ids_dropped_unauthorized"] += 1
+        out.append(" ".join(kept) if kept else " ")
+        i = close + 1
+    return "".join(out), touched
+
+
+def constrain_and_normalize_citations(
+    pred: str,
+    retained_hit_ids: Sequence[Any],
+) -> Tuple[str, Dict[str, int]]:
+    """Fail-closed aggressive citation normalizer/stripper (non-concatenating, fixpoint-verified).
+
+    For strict Rust `CitationAllowlistTrie` parity (preserving unauthorized/mixed groups verbatim),
+    use `audit_and_repair_citations_rust_parity`.
+    """
+    valid_ids = {str(x) for x in retained_hit_ids if x is not None and _is_canonical_mem_id(str(x))}
+    stats = {
+        "brackets_expanded": 0,
+        "attr_headers_normalized": 0,
+        "attr_headers_dropped": 0,
+        "ids_kept": 0,
+        "ids_dropped_unauthorized": 0,
+        "truncated_tails_dropped": 0,
+        "modified": 0,
+    }
+    cur = pred or ""
+    touched_any = False
+    for _pass in range(8):
+        nxt, touched = _rewrite_aggressive_single_pass(cur, valid_ids, stats)
+        if not touched:
+            break
+        touched_any = True
+        if nxt == cur:
+            break
+        cur = nxt
+    if touched_any:
+        for _cleanup_pass in range(8):
+            cur = re.sub(r"[ \t]{2,}", " ", cur)
+            # Never strip whitespace between `[mem` and `:` (prevents `[mem :999]` -> `[mem:999]`).
+            cur = re.sub(r"[ \t]+([.,;!?])", r"\1", cur)
+            cur = re.sub(r"(?<!\[mem)[ \t]+(:)", r"\1", cur).strip()
+            # Fail-closed post-cleanup canonical validation.
+            scrubbed, post_touched = _rewrite_aggressive_single_pass(cur, valid_ids, stats)
+            if not post_touched:
+                break
+            cur = scrubbed
+        else:
+            raise RuntimeError("Citation constraint cleanup failed to reach canonical fixpoint")
+        if cur != (pred or "").strip():
+            stats["modified"] = 1
+    return cur, stats
 
 
 def _pack_evidence_hits_within_budget(
@@ -1353,6 +1667,7 @@ def _run_locked_120_suite(
     int8_all_scopes: bool = False,
     l22_doc_bias: Optional[float] = None,
     layer_bits_specs: Optional[Sequence[Tuple[str, Dict[int, int]]]] = None,
+    constrain_citations: bool = False,
     checkpoint_every: int = 20,
 ) -> Dict[str, Any]:
     resolved_scopes: List[str] = []
@@ -1489,6 +1804,7 @@ def _run_locked_120_suite(
         "suite2_scopes": resolved_scopes,
         "min_literal_span_prob": min_literal_span_prob,
         "literal_max_doc_tokens": literal_max_doc_tokens,
+        "constrain_citations": bool(constrain_citations),
         "mean_retrieval_ms": round(sum(x["retrieval_ms"] for x in prepared) / max(1, len(prepared)), 2),
         "mean_original_doc_tokens": round(sum(x["original_doc_tokens"] for x in prepared) / max(1, len(prepared)), 1),
         "mean_retained_doc_tokens": round(sum(x["retained_doc_tokens"] for x in prepared) / max(1, len(prepared)), 1),
@@ -1498,6 +1814,10 @@ def _run_locked_120_suite(
 
     acc_scores: Dict[str, List[Dict[str, Any]]] = {a[0]: [] for a in arms_cfg}
     acc_diags: Dict[str, List[Dict[str, Any]]] = {a[0]: [] for a in arms_cfg}
+    acc_scores_raw: Dict[str, List[Dict[str, Any]]] = {a[0]: [] for a in arms_cfg}
+    acc_diags_raw: Dict[str, List[Dict[str, Any]]] = {a[0]: [] for a in arms_cfg}
+    acc_scores_rust_trie: Dict[str, List[Dict[str, Any]]] = {a[0]: [] for a in arms_cfg}
+    acc_diags_rust_trie: Dict[str, List[Dict[str, Any]]] = {a[0]: [] for a in arms_cfg}
     acc_loop_lats: Dict[str, List[float]] = {a[0]: [] for a in arms_cfg}
     acc_kv_lats: Dict[str, List[float]] = {a[0]: [] for a in arms_cfg}
     acc_gate_lats: Dict[str, List[float]] = {a[0]: [] for a in arms_cfg}
@@ -1528,6 +1848,44 @@ def _run_locked_120_suite(
                 2,
             )
             summ["channel_counts"] = dict(acc_channels[a_name])
+            if constrain_citations and acc_scores_raw[a_name]:
+                raw_s = _summarize_locked_scores(
+                    a_name,
+                    acc_scores_raw[a_name],
+                    acc_standalone_lats[a_name],
+                    acc_diags_raw[a_name],
+                )
+                summ["raw_metrics"] = {
+                    "exact_symbol_f1": raw_s["exact_symbol_f1"],
+                    "answer_token_f1": raw_s["answer_token_f1"],
+                    "abstention_accuracy": raw_s["abstention_accuracy"],
+                    "malformed_citation_rate": raw_s.get("malformed_citation_rate"),
+                    "invalid_citation_rate": raw_s.get("invalid_citation_rate"),
+                    "repeated_citation_rate": raw_s.get("repeated_citation_rate"),
+                }
+                summ["constrained_metrics"] = {
+                    "exact_symbol_f1": summ["exact_symbol_f1"],
+                    "answer_token_f1": summ["answer_token_f1"],
+                    "abstention_accuracy": summ["abstention_accuracy"],
+                    "malformed_citation_rate": summ.get("malformed_citation_rate"),
+                    "invalid_citation_rate": summ.get("invalid_citation_rate"),
+                    "repeated_citation_rate": summ.get("repeated_citation_rate"),
+                }
+                if acc_scores_rust_trie[a_name]:
+                    rt_s = _summarize_locked_scores(
+                        a_name,
+                        acc_scores_rust_trie[a_name],
+                        acc_standalone_lats[a_name],
+                        acc_diags_rust_trie[a_name],
+                    )
+                    summ["rust_trie_metrics"] = {
+                        "exact_symbol_f1": rt_s["exact_symbol_f1"],
+                        "answer_token_f1": rt_s["answer_token_f1"],
+                        "abstention_accuracy": rt_s["abstention_accuracy"],
+                        "malformed_citation_rate": rt_s.get("malformed_citation_rate"),
+                        "invalid_citation_rate": rt_s.get("invalid_citation_rate"),
+                        "repeated_citation_rate": rt_s.get("repeated_citation_rate"),
+                    }
             built[a_name] = summ
         return built
 
@@ -1785,13 +2143,32 @@ def _run_locked_120_suite(
             acc_gen_lats[arm_name].append(gen_ms)
             acc_standalone_lats[arm_name].append(standalone_ms)
             acc_channels[arm_name][ch] += 1
-            sc = _score_locked_answer(gold, pred)
+            sc_raw = _score_locked_answer(gold, pred)
             # P2-07: ungrounded mem_off answers have no retained citations allowlist.
             diag_allowlist = [] if arm_mode == "mem_off" else item["retained_hit_ids"]
-            diag = compute_prediction_diagnostics(pred, diag_allowlist, gen_details)
+            diag_raw = compute_prediction_diagnostics(pred, diag_allowlist, gen_details)
+            acc_scores_raw[arm_name].append(sc_raw)
+            acc_diags_raw[arm_name].append(diag_raw)
+            pred_out = pred
+            sc = sc_raw
+            diag = diag_raw
+            c_stats: Optional[Dict[str, int]] = None
+            pred_rust_trie: Optional[str] = None
+            rust_trie_audit: Optional[Dict[str, Any]] = None
+            if constrain_citations:
+                pred_rust_trie, rust_trie_audit = audit_and_repair_citations_rust_parity(pred, diag_allowlist)
+                sc_rt = _score_locked_answer(gold, pred_rust_trie)
+                diag_rt = compute_prediction_diagnostics(pred_rust_trie, diag_allowlist, gen_details)
+                diag_rt["malformed_citation"] = bool(rust_trie_audit["malformed_count"] > 0)
+                diag_rt["invalid_citation"] = bool(len(rust_trie_audit["unauthorized_citations"]) > 0)
+                acc_scores_rust_trie[arm_name].append(sc_rt)
+                acc_diags_rust_trie[arm_name].append(diag_rt)
+                pred_out, c_stats = constrain_and_normalize_citations(pred, diag_allowlist)
+                sc = _score_locked_answer(gold, pred_out)
+                diag = compute_prediction_diagnostics(pred_out, diag_allowlist, gen_details)
             acc_scores[arm_name].append(sc)
             acc_diags[arm_name].append(diag)
-            trace_rows.append({
+            tr_row: Dict[str, Any] = {
                 "arm": arm_name,
                 "id": item["id"],
                 "channel": ch,
@@ -1809,9 +2186,18 @@ def _run_locked_120_suite(
                 "reconstructed_standalone_ms": round(standalone_ms, 2),
                 "gate_diagnostics": gate_diag,
                 "diagnostics": diag,
-                "prediction": pred,
+                "prediction": pred_out,
                 "score": sc,
-            })
+            }
+            if constrain_citations:
+                tr_row["prediction_raw"] = pred
+                tr_row["diagnostics_raw"] = diag_raw
+                tr_row["score_raw"] = sc_raw
+                tr_row["prediction_rust_trie"] = pred_rust_trie
+                tr_row["rust_trie_audit"] = rust_trie_audit
+                tr_row["score_rust_trie"] = sc_rt
+                tr_row["citation_constraint_stats"] = c_stats
+            trace_rows.append(tr_row)
 
         del pages_raw
         if checkpoint_every > 0 and (q_idx + 1) % int(checkpoint_every) == 0:
@@ -2140,6 +2526,7 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             int8_all_scopes=bool(args.suite2_int8_all_scopes),
             l22_doc_bias=args.l22_doc_bias,
             layer_bits_specs=parsed_layer_bits_specs,
+            constrain_citations=bool(args.suite2_constrain_citations),
             checkpoint_every=int(args.suite2_checkpoint_every),
         )
         report["status"] = "ok"
@@ -2326,6 +2713,7 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             int8_all_scopes=bool(args.suite2_int8_all_scopes),
             l22_doc_bias=args.l22_doc_bias,
             layer_bits_specs=parsed_layer_bits_specs,
+            constrain_citations=bool(args.suite2_constrain_citations),
             checkpoint_every=int(args.suite2_checkpoint_every),
         )
         report["elapsed_s"] = round(time.time() - t0, 1)
@@ -2390,6 +2778,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite2-int8-all-scopes", action="store_true", help="Evaluate fake-INT8 for every scope in --suite2-scopes")
     p.add_argument("--l22-doc-bias", type=float, default=None, help="Optional additive doc-logit bias for sliding layers (e.g. -4.0)")
     p.add_argument("--suite2-layer-bits", default="", help="Semicolon-separated named per-layer bitwidth specs, e.g. 'l23bf16=23:16,5:8,11:8,17:8'")
+    p.add_argument("--suite2-constrain-citations", action="store_true", help="Apply fail-closed comma-group & attribute-header citation constraint against retained authorized IDs, logging raw & constrained metrics")
     p.add_argument("--suite2-max-examples", type=int, default=0, help="Optional cap on Suite 2 queries (0 = all)")
     p.add_argument("--suite2-checkpoint-every", type=int, default=20, help="Write atomic partial report/traces every N queries (0 disables)")
     p.add_argument("--suite2-hf-oracle", action="store_true", help="Add native HF model.generate parity oracle arm in Suite 2")
