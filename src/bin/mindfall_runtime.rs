@@ -1038,6 +1038,11 @@ fn main() {
         process::exit(2);
     }
 
+    if cli.ingest_repo.is_some() && cli.sync_repo.is_some() {
+        eprintln!("error: specify only one of --ingest-repo or --sync-repo");
+        process::exit(2);
+    }
+
     if cli.structural && cli.sync_repo.is_none() && cli.ingest_repo.is_none() {
         eprintln!("error: --structural requires --sync-repo or --ingest-repo");
         process::exit(2);
@@ -1066,13 +1071,33 @@ fn main() {
             );
             return false;
         }
+        let ledger_file = db_path.join(mindfall::ledger::TURN_LEDGER_FILENAME);
+        if !ledger_file.exists() {
+            eprintln!(
+                "verify-ledger error: missing ledger file '{}'",
+                ledger_file.display()
+            );
+            return false;
+        }
+        let head_file = db_path.join(mindfall::ledger::TURN_LEDGER_HEAD_FILENAME);
+        let head_present = head_file.exists();
         match TurnLedger::open(&db_path, None).and_then(|l| l.verify_chain()) {
             Ok(rep) => {
+                if rep.entries_verified > 0 && !head_present {
+                    eprintln!(
+                        "verify-ledger error: missing head file '{}' for non-empty ledger ({} entries)",
+                        head_file.display(),
+                        rep.entries_verified
+                    );
+                    return false;
+                }
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "entries_verified": rep.entries_verified,
                         "head_hash": rep.head_hash,
+                        "head_present": head_present,
+                        "hmac_verified": false,
                     }))
                     .unwrap_or_default()
                 );
@@ -1130,6 +1155,18 @@ fn main() {
         }
     }
     let effective_dim = embedder.dimension();
+    let standalone_canary = cli.canary
+        && cli.ingest_repo.is_none()
+        && cli.sync_repo.is_none()
+        && !cli.consolidate
+        && !has_backend_action;
+    if standalone_canary && !db_path.join("_meta").exists() {
+        eprintln!(
+            "canary error: existing MindfallStore not found at '{}' (standalone --canary never creates an empty database)",
+            db_path.display()
+        );
+        process::exit(1);
+    }
     let store = match open_or_create_store(&db_path, effective_dim) {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -1271,7 +1308,14 @@ fn main() {
                     process::exit(1);
                 }
             };
-            match serde_json::from_str(&raw) {
+            match serde_json::from_str::<Vec<CanaryQuestion>>(&raw) {
+                Ok(qs) if qs.is_empty() => {
+                    eprintln!(
+                        "canary-file error ({}): empty canary suite is rejected",
+                        path.display()
+                    );
+                    process::exit(2);
+                }
                 Ok(qs) => qs,
                 Err(e) => {
                     eprintln!("canary-file parse error ({}): {e}", path.display());
@@ -1286,6 +1330,7 @@ fn main() {
             default_repo_id: cli.repo_id,
             now_ns: cli.now_ns,
             expand_parent_window: cli.parent_window,
+            touch_stats_on_query: false,
             allow_mutations: false,
             allow_retire: false,
             ..Default::default()

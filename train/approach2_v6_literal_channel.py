@@ -2923,7 +2923,12 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
                 "cell_sfx_to_base_leakage": sb_l,
                 "cell_sfx_to_sfx_copy": round(ss_r, 4),
                 "four_cell_passed": bool(
-                    bb_r >= 0.95 and ss_r >= 0.90 and bs_l == 0 and sb_l == 0
+                    bb_r >= 0.95
+                    and ss_r >= 0.90
+                    and bs_r >= 0.90
+                    and sb_r >= 0.90
+                    and bs_l == 0
+                    and sb_l == 0
                 ),
             }
 

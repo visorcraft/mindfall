@@ -441,6 +441,7 @@ pub struct TriPiBackend {
     discovered_has_fused_topk: Option<bool>,
     discovered_supports_assistant_prefill: Option<bool>,
     capabilities_discovered: bool,
+    health_discovered: bool,
     discovery_attempted_this_turn: bool,
     warned_chat_fallback: bool,
     warned_repeat_penalty: bool,
@@ -480,6 +481,7 @@ impl TriPiBackend {
             discovered_has_fused_topk: None,
             discovered_supports_assistant_prefill: None,
             capabilities_discovered: false,
+            health_discovered: false,
             discovery_attempted_this_turn: false,
             warned_chat_fallback: false,
             warned_repeat_penalty: false,
@@ -527,12 +529,17 @@ impl TriPiBackend {
         let TriPiMode::Server { host, port, .. } = self.config.mode.clone() else {
             return;
         };
-        if self.capabilities_discovered || self.discovery_attempted_this_turn {
+        if (self.capabilities_discovered && self.health_discovered)
+            || self.discovery_attempted_this_turn
+        {
             return;
         }
         self.discovery_attempted_this_turn = true;
         let disc = discover_server_info(&host, port);
-        if disc.has_any() {
+        if disc.health_ok {
+            self.health_discovered = true;
+        }
+        if disc.has_any() && disc.model_id.is_some() {
             self.capabilities_discovered = true;
         }
         if self.resolved_model_name.is_none() {
@@ -807,6 +814,8 @@ impl TriPiBackend {
                     self.latest_completion_tokens = Some(c);
                     self.usage_steps += 1;
                 } else {
+                    self.latest_prompt_tokens = None;
+                    self.latest_completion_tokens = None;
                     self.usage_complete = false;
                 }
                 let choice = parsed
@@ -1031,6 +1040,7 @@ fn http_get_json(host: &str, port: u16, path: &str) -> Option<serde_json::Value>
 
 #[derive(Debug, Default, Clone)]
 struct ServerDiscovery {
+    health_ok: bool,
     model_id: Option<String>,
     arch: Option<String>,
     effective_context_window: Option<usize>,
@@ -1051,6 +1061,7 @@ impl ServerDiscovery {
 fn discover_server_info(host: &str, port: u16) -> ServerDiscovery {
     let mut disc = ServerDiscovery::default();
     if let Some(health) = http_get_json(host, port, "/health") {
+        disc.health_ok = true;
         disc.model_id = health
             .get("model")
             .and_then(|v| v.as_str())

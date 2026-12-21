@@ -2,7 +2,7 @@
 
 ## 1. System Overview
 
-Mindfall couples a local multimodal LLM directly to an in-process **MongrelDB** (`mongreldb-core 0.70.3`) bi-temporal memory engine with a strict language boundary:
+Mindfall couples a local multimodal LLM directly to an in-process **MongrelDB** (`mongreldb-core 0.70.4`) bi-temporal memory engine with a strict language boundary:
 
 - **Shipped runtime & database path (100% Rust + C/C++ via TriPi / `llama.cpp`):** Zero Python, zero PyO3. All schema management, bi-temporal supersession, hybrid retrieval, embedding inference (`CandleBertEmbeddingProvider`), repo sync (`ingest_repo`/`sync_repo`), and mid-stream token interception run natively in Rust.
 - **Offline GPU training & export (`train/`, `data_scripts/`):** Python (`PyTorch` / CUDA) operates strictly offline on flat JSONL/JSONL.GZ/f32/safetensors/GGUF/ONNX files and never imports or connects to MongrelDB.
@@ -20,7 +20,7 @@ Mindfall couples a local multimodal LLM directly to an in-process **MongrelDB** 
         │ (1) Intercept span                       │ (3) Inject <mem_result>
         ▼                                          │     with [mem:<id>]
   ┌───────────────────────────────────────────┐    │
-  │ In-Process MongrelDB 0.70.3 (100% Rust)   │    │
+  │ In-Process MongrelDB 0.70.4 (100% Rust)   │    │
   │ + CandleBertEmbeddingProvider (768d CLS)  │────┘
   │                                           │
   │ • Write/Sync: chunk + hash → atomic       │

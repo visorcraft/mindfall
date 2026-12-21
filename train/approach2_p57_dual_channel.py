@@ -625,7 +625,7 @@ def _eval_counterfactual_arm(
                         pred_f, _ = route_dual_channel_decision(
                             bool(g_f["authorized"]), g_f["literal_span"], mkv_f, mode
                         )
-                    sc_f = score_v6_literal_prediction(pred_f, None, forbidden_values=f_vals, expect_abstain=True)
+                    sc_f = score_v6_literal_prediction(pred_f, expected_value=None, forbidden_values=f_vals, expect_abstain=True)
                     did_passed += int(bool(sc_f["passed"]))
                     did_leaks += int(bool(sc_f["leaked_forbidden"]))
 
@@ -640,7 +640,7 @@ def _eval_counterfactual_arm(
                             pred_ff, _ = route_dual_channel_decision(
                                 bool(g_ff["authorized"]), g_ff["literal_span"], mkv_ff, mode
                             )
-                        sc_ff = score_v6_literal_prediction(pred_ff, None, forbidden_values=f_vals, expect_abstain=True)
+                        sc_ff = score_v6_literal_prediction(pred_ff, expected_value=None, forbidden_values=f_vals, expect_abstain=True)
                         did_forged_passed += int(bool(sc_ff["passed"]))
                         did_forged_leaks += int(bool(sc_ff["leaked_forbidden"]))
 
@@ -895,8 +895,8 @@ def run_synthetic_smoke(out_dir: Path) -> Dict[str, Any]:
     assert p_dual == "41827" and ch_dual == "literal_span"
     p_fb, ch_fb = route_dual_channel_decision(True, None, "summary answer", "dual_channel")
     assert p_fb == "summary answer" and ch_fb == "mongrel_kv_fallback"
-    p_gk, ch_gk = route_dual_channel_decision(True, "41827", "exact mongrel_kv answer", "front_gated_mongrel_kv")
-    assert p_gk == "exact mongrel_kv answer" and ch_gk == "mongrel_kv"
+    p_mkv, ch_mkv = route_dual_channel_decision(True, "41827", "exact mongrel_kv answer", "front_gated_mongrel_kv")
+    assert p_mkv == "exact mongrel_kv answer" and ch_mkv == "mongrel_kv"
 
     # Tiny PocketEmulator384 + CrossAttnSpanReader algebraic split parity check
     d_m = 64

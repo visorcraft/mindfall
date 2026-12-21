@@ -78,17 +78,17 @@ impl MemoryRecord {
             Value::Int64(v) => *v,
             _ => return None,
         };
-        let tenant_id = match row.columns.get(&mem_col::TENANT_ID) {
-            Some(Value::Int64(v)) => *v,
-            _ => 0,
+        let tenant_id = match row.columns.get(&mem_col::TENANT_ID)? {
+            Value::Int64(v) => *v,
+            _ => return None,
         };
-        let repo_id = match row.columns.get(&mem_col::REPO_ID) {
-            Some(Value::Int64(v)) => *v,
-            _ => 0,
+        let repo_id = match row.columns.get(&mem_col::REPO_ID)? {
+            Value::Int64(v) => *v,
+            _ => return None,
         };
-        let state = match row.columns.get(&mem_col::STATE) {
-            Some(Value::Bytes(b)) => String::from_utf8_lossy(b).into_owned(),
-            _ => String::new(),
+        let state = match row.columns.get(&mem_col::STATE)? {
+            Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+            _ => return None,
         };
         let memory_kind = match row.columns.get(&mem_col::MEMORY_KIND) {
             Some(Value::Bytes(b)) => String::from_utf8_lossy(b).into_owned(),
@@ -106,13 +106,13 @@ impl MemoryRecord {
             Some(Value::Bytes(b)) => String::from_utf8_lossy(b).into_owned(),
             _ => String::new(),
         };
-        let valid_from_ts = match row.columns.get(&mem_col::VALID_FROM_TS) {
-            Some(Value::Int64(v)) => *v,
-            _ => 0,
+        let valid_from_ts = match row.columns.get(&mem_col::VALID_FROM_TS)? {
+            Value::Int64(v) => *v,
+            _ => return None,
         };
-        let valid_to_ts = match row.columns.get(&mem_col::VALID_TO_TS) {
-            Some(Value::Int64(v)) => *v,
-            _ => VALID_OPEN_END,
+        let valid_to_ts = match row.columns.get(&mem_col::VALID_TO_TS)? {
+            Value::Int64(v) => *v,
+            _ => return None,
         };
         let ingested_at = match row.columns.get(&mem_col::INGESTED_AT) {
             Some(Value::Int64(v)) => *v,

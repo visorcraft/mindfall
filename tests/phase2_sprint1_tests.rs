@@ -239,6 +239,7 @@ fn p21_p22_structural_sync_zero_reembed_rename_lineage_and_edges() {
     assert_eq!(r2.chunks_renamed, 0);
     assert_eq!(r2.chunks_deleted, 0);
     assert_eq!(r2.embeddings_computed, 0);
+    assert_eq!(r2.edges_inserted, 0);
     assert_eq!(embedder.text_count(), 0);
 
     // Rename function in src/helper.rs with identical body -> lineage continuity preserved.
@@ -260,7 +261,7 @@ fn p21_p22_structural_sync_zero_reembed_rename_lineage_and_edges() {
     let r3 =
         sync_repo_structural_with_edges(&store, &embedder, repo_dir.path(), 1, 1, 2_000).unwrap();
     assert_eq!(r3.chunks_renamed, 1);
-    assert_eq!(r3.chunks_deleted, 0);
+    assert_eq!(r3.chunks_deleted, 1); // retired obsolete src/helper.rs file node
     let new_fn = store
         .find_by_symbol_path(1, 1, "src/helper_v2.rs::compute_magic", None)
         .unwrap();

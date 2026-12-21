@@ -670,4 +670,21 @@ fn p12_native_0704_snapshot_pinned_apis_and_point_lookup_isolation() {
 
     let recs_latest = store.search_with_records_at(&req, None).unwrap();
     assert_eq!(recs_latest.len(), 2);
+
+    // 4. MemoryRecord::from_row fails closed if any authorization or temporal field is missing.
+    use mindfall::store::MemoryRecord;
+    for missing_col in [
+        mem_col::TENANT_ID,
+        mem_col::REPO_ID,
+        mem_col::STATE,
+        mem_col::VALID_FROM_TS,
+        mem_col::VALID_TO_TS,
+    ] {
+        let mut incomplete = rows_pinned[0].clone();
+        incomplete.columns.remove(&missing_col);
+        assert!(
+            MemoryRecord::from_row(&incomplete).is_none(),
+            "from_row must return None when col {missing_col} is missing"
+        );
+    }
 }

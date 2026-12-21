@@ -728,6 +728,25 @@ fn p111_canary_with_embedder_and_runtime_cli_flags() {
         "expected structural import edge, got: {sync_json}"
     );
 
+    // 1b. Re-running structural sync with no changes must insert 0 duplicate edges & 0 embeddings.
+    let sync2_out = Command::new(bin)
+        .args([
+            "--db",
+            db_dir.to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--dim",
+            "16",
+            "--sync-repo",
+            repo_dir.path().to_str().unwrap(),
+            "--structural",
+        ])
+        .output()
+        .expect("run second mindfall_runtime --sync-repo --structural");
+    assert!(sync2_out.status.success());
+    let sync2_json: serde_json::Value = serde_json::from_slice(&sync2_out.stdout).unwrap();
+    assert_eq!(sync2_json["embeddings_computed"], 0);
+    assert_eq!(sync2_json["edges_inserted"], 0);
+
     // 2. Direct API run_canary_suite_with_embedder supports hybrid retrieval + forbidden-tenant isolation.
     let store = MindfallStore::open(&db_dir).unwrap();
     let emb: Arc<dyn mongreldb_core::EmbeddingProvider> = Arc::new(HashEmbeddingProvider::new(16));
@@ -782,16 +801,31 @@ fn p111_canary_with_embedder_and_runtime_cli_flags() {
     ];
     fs::write(&canary_file, serde_json::to_string(&qs).unwrap()).unwrap();
 
-    // Verify library helper directly as well.
+    // Verify library helper directly as well, including fail-closed unknown mode.
     let store = MindfallStore::open(&db_dir).unwrap();
     let rep = run_canary_suite_with_embedder(&store, Some(emb), ProtocolContext::default(), &qs);
     assert!(!rep.quarantined);
     assert_eq!(rep.passed, 3);
     assert_eq!(rep.unauthorized_incidents, 0);
     assert_eq!(rep.stale_incidents, 0);
+    let bad_mode_rep = run_canary_suite(
+        &store,
+        ProtocolContext::default(),
+        &[CanaryQuestion {
+            id: "bad_mode".into(),
+            query: "alpha_canary_fn".into(),
+            mode: "bogus".into(),
+            repo: Some("1".into()),
+            expected_substring: None,
+            expect_empty: false,
+            forbidden_ids: vec![],
+            forbidden_tenant_id: None,
+        }],
+    );
+    assert_eq!(bad_mode_rep.passed, 0);
     drop(store);
 
-    // 3. CLI --canary-file passes cleanly with exit 0.
+    // 3. CLI --canary-file passes cleanly with exit 0; empty suite fails with exit 2.
     let can_out = Command::new(bin)
         .args([
             "--db",
@@ -814,7 +848,49 @@ fn p111_canary_with_embedder_and_runtime_cli_flags() {
     assert_eq!(can_json["passed"], 3);
     assert_eq!(can_json["quarantined"], false);
 
-    // 4. CLI --verify-ledger works standalone without --embedder-dir.
+    let empty_canary = dir.path().join("empty_canary.json");
+    fs::write(&empty_canary, "[]").unwrap();
+    let empty_out = Command::new(bin)
+        .args([
+            "--db",
+            db_dir.to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--dim",
+            "16",
+            "--canary-file",
+            empty_canary.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run empty canary");
+    assert!(!empty_out.status.success());
+
+    // 4. CLI --verify-ledger fails closed when ledger file is absent, and succeeds on real ledger.
+    let missing_led = Command::new(bin)
+        .args(["--db", db_dir.to_str().unwrap(), "--verify-ledger"])
+        .output()
+        .expect("run missing --verify-ledger");
+    assert!(
+        !missing_led.status.success(),
+        "missing ledger must fail closed"
+    );
+
+    let mut ledger = mindfall::ledger::TurnLedger::open(&db_dir, None).unwrap();
+    ledger
+        .record_or_replay(mindfall::ledger::LedgerRecordInput {
+            identity: mindfall::ledger::OpIdentity {
+                principal: "u1".into(),
+                turn_id: "t1".into(),
+                op_ordinal: 1,
+            },
+            op_kind: "write".into(),
+            canonical_payload: b"hello".to_vec(),
+            model_version: "v4.1".into(),
+            policy_generation: 1,
+            evidence_revisions: vec![],
+            outcome_json: "{}".into(),
+            recorded_at_ns: 100,
+        })
+        .unwrap();
     let led_out = Command::new(bin)
         .args(["--db", db_dir.to_str().unwrap(), "--verify-ledger"])
         .output()
@@ -825,5 +901,7 @@ fn p111_canary_with_embedder_and_runtime_cli_flags() {
         String::from_utf8_lossy(&led_out.stderr)
     );
     let led_json: serde_json::Value = serde_json::from_slice(&led_out.stdout).unwrap();
-    assert_eq!(led_json["entries_verified"], 0);
+    assert_eq!(led_json["entries_verified"], 1);
+    assert_eq!(led_json["head_present"], true);
+    assert_eq!(led_json["hmac_verified"], false);
 }

@@ -4397,6 +4397,29 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             with self.assertRaises(ValueError):
                 p52.validate_commercial_clean_license(bad_lic)
 
+    def test_p57_score_v6_calls_use_keyword_expected_value(self) -> None:
+        """Regression test (Codex R4 P1): score_v6_literal_prediction requires keyword-only expected_value."""
+        import ast
+
+        src = Path(__file__).resolve().parent / "approach2_p57_dual_channel.py"
+        tree = ast.parse(src.read_text(encoding="utf-8"))
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "score_v6_literal_prediction"
+        ]
+        self.assertGreaterEqual(len(calls), 3)
+        for c in calls:
+            self.assertEqual(
+                len(c.args),
+                1,
+                f"line {c.lineno}: score_v6_literal_prediction accepts only `pred` positionally",
+            )
+            kw_names = {kw.arg for kw in c.keywords}
+            self.assertIn("expected_value", kw_names, f"line {c.lineno}: missing expected_value=")
+
     @unittest.skipUnless(HAS_TORCH, "requires torch")
     def test_v64_eval_sibling_suffixes_isolated(self) -> None:
         import random

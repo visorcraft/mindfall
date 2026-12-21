@@ -11,7 +11,7 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::error::{MindfallError, Result};
 use crate::retrieval::{insert_edge_batch, EdgeInput};
-use crate::schema::{mem_col, MEMORIES_TABLE, VALID_OPEN_END};
+use crate::schema::{edge_col, mem_col, MEMORIES_TABLE, MEMORY_EDGES_TABLE, VALID_OPEN_END};
 use crate::store::{MemoryInput, MemoryRecord, MindfallStore};
 use crate::tokenizer::encode_boosted_sparse_terms;
 
@@ -1050,6 +1050,7 @@ pub fn sync_repo_structural_with_edges(
     }
 
     let mut chunks_deleted = 0usize;
+    let mut retired_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
     if !incomplete_scan {
         let renamed_old_ids: std::collections::HashSet<i64> = embed_texts_batch
             .iter()
@@ -1062,15 +1063,113 @@ pub fn sync_repo_structural_with_edges(
             })
             .collect();
         for (sym, old) in &active_by_sym {
-            if old.memory_kind == "file" {
-                continue;
-            }
-            if !desired_syms.contains(sym) && !renamed_old_ids.contains(&old.id) {
+            let keep = if old.memory_kind == "file" {
+                file_node_ids.contains_key(sym)
+            } else {
+                desired_syms.contains(sym) || renamed_old_ids.contains(&old.id)
+            };
+            if !keep {
                 store.retire_memory(old.id, now_ns)?;
+                retired_ids.insert(old.id);
                 chunks_deleted += 1;
             }
         }
     }
+
+    // Reconcile open edges for (tenant_id, repo_id): deduplicate desired edges,
+    // skip edges that already exist and remain open, and close obsolete edges
+    // when the repository scan completed cleanly.
+    let mut desired_edge_keys: std::collections::HashSet<(i64, i64, String)> =
+        std::collections::HashSet::with_capacity(edges.len());
+    edges.retain(|e| {
+        !retired_ids.contains(&e.src_memory_id)
+            && !retired_ids.contains(&e.dst_memory_id)
+            && desired_edge_keys.insert((e.src_memory_id, e.dst_memory_id, e.edge_kind.clone()))
+    });
+
+    let existing_edge_rows = store.db().query_for_current_principal(
+        MEMORY_EDGES_TABLE,
+        &Query {
+            conditions: vec![
+                Condition::BitmapEq {
+                    column_id: edge_col::TENANT_ID,
+                    value: tenant_id.to_be_bytes().to_vec(),
+                },
+                Condition::BitmapEq {
+                    column_id: edge_col::REPO_ID,
+                    value: repo_id.to_be_bytes().to_vec(),
+                },
+                Condition::Range {
+                    column_id: edge_col::VALID_TO_TS,
+                    lo: VALID_OPEN_END,
+                    hi: VALID_OPEN_END,
+                },
+            ],
+            limit: None,
+            offset: 0,
+        },
+        None,
+    )?;
+
+    let mut existing_open_keys: std::collections::HashSet<(i64, i64, String)> =
+        std::collections::HashSet::with_capacity(existing_edge_rows.len());
+    let mut obsolete_edge_cells: Vec<Vec<(u16, Value)>> = Vec::new();
+    for row in &existing_edge_rows {
+        let Some(Value::Int64(eid)) = row.columns.get(&edge_col::EDGE_ID) else {
+            continue;
+        };
+        let Some(Value::Int64(src)) = row.columns.get(&edge_col::SRC_MEMORY_ID) else {
+            continue;
+        };
+        let Some(Value::Int64(dst)) = row.columns.get(&edge_col::DST_MEMORY_ID) else {
+            continue;
+        };
+        let Some(Value::Bytes(kind_b)) = row.columns.get(&edge_col::EDGE_KIND) else {
+            continue;
+        };
+        let kind = String::from_utf8_lossy(kind_b).into_owned();
+        let vf = match row.columns.get(&edge_col::VALID_FROM_TS) {
+            Some(Value::Int64(v)) => *v,
+            _ => now_ns,
+        };
+        let weight = match row.columns.get(&edge_col::WEIGHT) {
+            Some(Value::Float64(v)) => *v,
+            _ => 1.0,
+        };
+        let ing = match row.columns.get(&edge_col::INGESTED_AT) {
+            Some(Value::Int64(v)) => *v,
+            _ => vf,
+        };
+        let key = (*src, *dst, kind.clone());
+        let is_duplicate = !existing_open_keys.insert(key.clone());
+        let is_obsolete = !incomplete_scan && !desired_edge_keys.contains(&key);
+        if is_duplicate || is_obsolete {
+            let closed_to = now_ns.saturating_sub(1).max(vf);
+            obsolete_edge_cells.push(vec![
+                (edge_col::EDGE_ID, Value::Int64(*eid)),
+                (edge_col::TENANT_ID, Value::Int64(tenant_id)),
+                (edge_col::REPO_ID, Value::Int64(repo_id)),
+                (edge_col::SRC_MEMORY_ID, Value::Int64(*src)),
+                (edge_col::DST_MEMORY_ID, Value::Int64(*dst)),
+                (edge_col::EDGE_KIND, Value::Bytes(kind.into_bytes())),
+                (edge_col::WEIGHT, Value::Float64(weight)),
+                (edge_col::VALID_FROM_TS, Value::Int64(vf)),
+                (edge_col::VALID_TO_TS, Value::Int64(closed_to)),
+                (edge_col::INGESTED_AT, Value::Int64(ing)),
+            ]);
+        }
+    }
+    if !obsolete_edge_cells.is_empty() {
+        let mut txn = store.db().begin();
+        for cells in obsolete_edge_cells {
+            txn.put(MEMORY_EDGES_TABLE, cells)?;
+        }
+        txn.commit()?;
+    }
+
+    edges.retain(|e| {
+        !existing_open_keys.contains(&(e.src_memory_id, e.dst_memory_id, e.edge_kind.clone()))
+    });
 
     let edges_inserted = edges.len();
     if !edges.is_empty() {

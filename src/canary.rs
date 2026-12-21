@@ -96,6 +96,7 @@ pub fn run_canary_suite_with_embedder(
     ctx: ProtocolContext,
     questions: &[CanaryQuestion],
 ) -> CanaryReport {
+    let snapshot = ctx.read_snapshot;
     let exec = ProtocolExecutor::new(store, embedder, ctx);
     let mut per_question = Vec::with_capacity(questions.len());
     let mut latencies = Vec::with_capacity(questions.len());
@@ -106,8 +107,35 @@ pub fn run_canary_suite_with_embedder(
     for q in questions {
         let mode = match q.mode.as_str() {
             "exact" => QueryMode::Exact,
-            "as_of" => QueryMode::AsOf,
-            _ => QueryMode::Hybrid,
+            "hybrid" => QueryMode::Hybrid,
+            "as_of" => {
+                per_question.push(CanaryResult {
+                    id: q.id.clone(),
+                    passed: false,
+                    stale_incident: false,
+                    unauthorized_incident: false,
+                    latency_ms: 0.0,
+                    hit_count: 0,
+                    reason: Some(
+                        "canary mode 'as_of' requires an explicit historical timestamp".into(),
+                    ),
+                });
+                continue;
+            }
+            other => {
+                per_question.push(CanaryResult {
+                    id: q.id.clone(),
+                    passed: false,
+                    stale_incident: false,
+                    unauthorized_incident: false,
+                    latency_ms: 0.0,
+                    hit_count: 0,
+                    reason: Some(format!(
+                        "unsupported canary query mode '{other}' (expected 'exact' or 'hybrid')"
+                    )),
+                });
+                continue;
+            }
         };
         let op = MemQueryOp {
             mode,
@@ -137,11 +165,30 @@ pub fn run_canary_suite_with_embedder(
                         reason = Some(format!("returned forbidden/stale id {}", h.id));
                     }
                     if let Some(ft) = q.forbidden_tenant_id {
-                        if let Ok(Some(rec)) = store.get_memory(h.id) {
-                            if rec.tenant_id == ft {
+                        match store.get_memory_at(h.id, snapshot) {
+                            Ok(Some(rec)) => {
+                                if rec.tenant_id == ft {
+                                    ok = false;
+                                    unauth = true;
+                                    reason =
+                                        Some(format!("leaked forbidden tenant {ft} id {}", h.id));
+                                }
+                            }
+                            Ok(None) => {
                                 ok = false;
                                 unauth = true;
-                                reason = Some(format!("leaked forbidden tenant {ft} id {}", h.id));
+                                reason = Some(format!(
+                                    "cannot verify tenant for returned id {} (missing/masked at snapshot)",
+                                    h.id
+                                ));
+                            }
+                            Err(e) => {
+                                ok = false;
+                                unauth = true;
+                                reason = Some(format!(
+                                    "tenant verification error for returned id {}: {e}",
+                                    h.id
+                                ));
                             }
                         }
                     }
