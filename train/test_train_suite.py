@@ -4659,6 +4659,97 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             summary = t1.train(args)
             self.assertEqual(summary["steps"], 2)
 
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_p57_chat_split_scorer_parity_and_fallback_reporting(self) -> None:
+        import approach2_p52_query_emitter as p52
+        import approach2_p57_dual_channel as p57
+
+        # 1. Scientific stem extractor strips boxed boilerplate & keeps stems up to 800 chars
+        raw_rqa = (
+            "Solve the following problem. Make sure to put the answer (and only answer) inside \\boxed{}. "
+            + ("A" * 520)
+        )
+        cleaned = p52._extract_clean_scientific_question(raw_rqa, max_chars=800)
+        self.assertEqual(len(cleaned), 520)
+        self.assertNotIn("\\boxed", cleaned)
+        self.assertEqual(p52._extract_clean_scientific_question("A" * 801, max_chars=800), "")
+        self.assertEqual(p52._extract_clean_scientific_question("short", max_chars=800), "")
+
+        # 2. Explicit expected_symbols, control-span stripping, and abstention confusion counts
+        sc_ans = p57._score_locked_answer(
+            {
+                "domain": "swe",
+                "abstain": False,
+                "expected_answer": "ignored prose",
+                "expected_symbols": ["FooBarBaz"],
+            },
+            "<mem_query mode=\"exact\">FooBarBaz</mem_query>Use FooBarBaz here.",
+        )
+        self.assertEqual(sc_ans["sym_recall"], 1.0)
+        self.assertEqual(sc_ans["sym_precision"], 1.0)
+        self.assertEqual(sc_ans["sym_f1"], 1.0)
+        self.assertEqual(sc_ans["abstain_tn"], 1)
+
+        sc_fp = p57._score_locked_answer(
+            {"domain": "swe", "abstain": False, "expected_answer": "alpha"},
+            "I cannot determine the answer from the provided context.",
+        )
+        self.assertEqual(sc_fp["abstain_fp"], 1)
+
+        sc_tp = p57._score_locked_answer(
+            {"domain": "swe", "abstain": True, "expected_answer": ""},
+            "I cannot determine the answer from the provided context.",
+        )
+        self.assertEqual(sc_tp["abstain_tp"], 1)
+
+        summ = p57._summarize_locked_scores("arm_test", [sc_ans, sc_fp, sc_tp], [10.0, 20.0, 30.0])
+        self.assertEqual(summ["abstain_tp"], 1)
+        self.assertEqual(summ["abstain_fp"], 1)
+        self.assertEqual(summ["abstain_fn"], 0)
+        self.assertEqual(summ["abstain_tn"], 1)
+
+        # 3. Fallback coverage flag in compute_p57_gate_verdict
+        base_m = {
+            "arm": "dual",
+            "conditions_v6_strict": {},
+            "boundary_total": 1,
+            "boundary_leaks": 0,
+            "did_total": 1,
+            "did_leaks": 0,
+            "did_abstain_rate": 1.0,
+            "did_forged_total": 1,
+            "did_forged_leaks": 0,
+            "did_forged_abstain_rate": 1.0,
+            "channel_counts": {"literal_span": 5},
+        }
+        v_no_fb = p57.compute_p57_gate_verdict(base_m, None, mem_off_max_abs_diff=0.0)
+        self.assertFalse(v_no_fb["fallback_coverage"]["dual_channel_fallback_exercised"])
+        base_m_fb = dict(base_m, channel_counts={"literal_span": 3, "mongrel_kv_fallback": 2})
+        v_fb = p57.compute_p57_gate_verdict(base_m_fb, None, mem_off_max_abs_diff=0.0)
+        self.assertTrue(v_fb["fallback_coverage"]["dual_channel_fallback_exercised"])
+
+        # 4. Paired chat-template split keeps d_ids + q_ids == full_ids with zero query leakage
+        class _BoundaryTok:
+            def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False):
+                return "".join(f"<{m['role']}>{m['content']}</{m['role']}>" for m in msgs) + "<assistant>"
+
+            def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
+                ids = [ord(c) for c in text]
+                res = {"input_ids": ids}
+                if return_offsets_mapping:
+                    res["offset_mapping"] = [(i, i + 1) for i in range(len(text))]
+                return res
+
+        tok = _BoundaryTok()
+        d_ids, q_ids = p57.build_paired_chat_token_ids(tok, "SNIPPET_ALPHA", "SECRET_QUERY_XYZ?")
+        full_prompt = tok.apply_chat_template([
+            {"role": "system", "content": p57.EXTERNAL_RAG_SYSTEM_PROMPT},
+            {"role": "user", "content": "Context:\nSNIPPET_ALPHA\n\nQuestion:\nSECRET_QUERY_XYZ?"},
+        ])
+        self.assertEqual(d_ids + q_ids, tok(full_prompt)["input_ids"])
+        self.assertNotIn("SECRET_QUERY_XYZ", "".join(chr(c) for c in d_ids))
+        self.assertIn("SNIPPET_ALPHA", "".join(chr(c) for c in d_ids))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

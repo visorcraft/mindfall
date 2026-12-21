@@ -1519,6 +1519,22 @@ def is_allowed_row_license(
     return lic.upper() in allowed_upper
 
 
+def _extract_clean_scientific_question(text: str, max_chars: int = 800) -> str:
+    """Strip boxed/answer boilerplate and preserve clean scientific question stems up to `max_chars`."""
+    cleaned = str(text or "")
+    for pat in (
+        "Solve the following problem. Make sure to put the answer (and only answer) inside \\boxed{}.",
+        "Make sure to put the answer (and only answer) inside \\boxed{}.",
+        "Put your final answer inside \\boxed{}.",
+        "Put the final answer in \\boxed{}.",
+    ):
+        cleaned = cleaned.replace(pat, "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) < 8 or len(cleaned) > max_chars:
+        return ""
+    return cleaned
+
+
 def _load_commercial_clean_external_questions(
     max_total: int = 36000,
     seed: int = 42,
@@ -1533,8 +1549,8 @@ def _load_commercial_clean_external_questions(
     rng = random.Random(seed)
     specs = [
         ("allenai/qasper", None, "train", "refs/convert/parquet", "CC-BY-4.0", 4000, "qasper"),
-        ("qiaojin/PubMedQA", "pqa_artificial", "train", None, "MIT", 10000, "pubmedqa"),
-        ("nvidia/OpenCodeInstruct", None, "train", None, "CC-BY-4.0", 10000, "opencodeinstruct"),
+        ("qiaojin/PubMedQA", "pqa_artificial", "train", None, "MIT", 6000, "pubmedqa"),
+        ("nvidia/OpenCodeInstruct", None, "train", None, "CC-BY-4.0", 6000, "opencodeinstruct"),
         ("nvidia/Nemotron-Science-v1", None, "RQA", None, "CC-BY-4.0", 6000, "nemotron_science_rqa"),
         ("nvidia/Nemotron-Science-v1", None, "MCQ", None, "CC-BY-4.0", 6000, "nemotron_science_mcq"),
     ]
@@ -1557,8 +1573,8 @@ def _load_commercial_clean_external_questions(
                     qas = row.get("qas") or {}
                     qs_list = qas.get("question") if isinstance(qas, dict) else []
                     for q in qs_list or []:
-                        qs = str(q).strip()
-                        if 8 <= len(qs) <= 400:
+                        qs = _extract_clean_scientific_question(q, max_chars=800)
+                        if qs:
                             loaded.append(qs)
                 elif key == "pubmedqa":
                     qs = str(row.get("question") or "").strip()
@@ -1582,12 +1598,9 @@ def _load_commercial_clean_external_questions(
                             if isinstance(m, dict) and m.get("role") == "user":
                                 user_msg = str(m.get("content") or "").strip()
                                 break
-                    user_msg = user_msg.replace(
-                        "Solve the following problem. Make sure to put the answer (and only answer) inside \\boxed{}.",
-                        "",
-                    ).strip()
-                    if 8 <= len(user_msg) <= 400:
-                        loaded.append(user_msg)
+                    cleaned_q = _extract_clean_scientific_question(user_msg, max_chars=800)
+                    if cleaned_q:
+                        loaded.append(cleaned_q)
                 if len(loaded) >= cap:
                     break
             if loaded:

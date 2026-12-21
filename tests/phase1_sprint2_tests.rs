@@ -904,4 +904,185 @@ fn p111_canary_with_embedder_and_runtime_cli_flags() {
     assert_eq!(led_json["entries_verified"], 1);
     assert_eq!(led_json["head_present"], true);
     assert_eq!(led_json["hmac_verified"], false);
+
+    // 5. CLI --verify-ledger --ledger-hmac-key-env verifies HMAC-anchored ledgers fail-closed.
+    let hmac_dir = dir.path().join("hmac_db");
+    let key_bytes = [0x5Au8; 32];
+    let key_hex = "5a".repeat(32);
+    let wrong_hex = "a5".repeat(32);
+    let mut h_ledger = mindfall::ledger::TurnLedger::open(
+        &hmac_dir,
+        Some(mindfall::capability::CapabilityKey::from_bytes(key_bytes)),
+    )
+    .unwrap();
+    h_ledger
+        .record_or_replay(mindfall::ledger::LedgerRecordInput {
+            identity: mindfall::ledger::OpIdentity {
+                principal: "u1".into(),
+                turn_id: "t_hmac".into(),
+                op_ordinal: 1,
+            },
+            op_kind: "write".into(),
+            canonical_payload: b"hmac_payload".to_vec(),
+            model_version: "v4.1".into(),
+            policy_generation: 1,
+            evidence_revisions: vec![],
+            outcome_json: "{}".into(),
+            recorded_at_ns: 200,
+        })
+        .unwrap();
+
+    let h_ok = Command::new(bin)
+        .args([
+            "--db",
+            hmac_dir.to_str().unwrap(),
+            "--verify-ledger",
+            "--ledger-hmac-key-env",
+            "MINDFALL_TEST_HMAC_KEY",
+        ])
+        .env("MINDFALL_TEST_HMAC_KEY", &key_hex)
+        .output()
+        .expect("run hmac --verify-ledger");
+    assert!(
+        h_ok.status.success(),
+        "hmac verify-ledger failed: {}",
+        String::from_utf8_lossy(&h_ok.stderr)
+    );
+    let h_json: serde_json::Value = serde_json::from_slice(&h_ok.stdout).unwrap();
+    assert_eq!(h_json["entries_verified"], 1);
+    assert_eq!(h_json["head_present"], true);
+    assert_eq!(h_json["hmac_verified"], true);
+
+    let h_wrong = Command::new(bin)
+        .args([
+            "--db",
+            hmac_dir.to_str().unwrap(),
+            "--verify-ledger",
+            "--ledger-hmac-key-env",
+            "MINDFALL_TEST_HMAC_KEY",
+        ])
+        .env("MINDFALL_TEST_HMAC_KEY", &wrong_hex)
+        .output()
+        .expect("run wrong hmac --verify-ledger");
+    assert!(!h_wrong.status.success(), "wrong HMAC key must fail closed");
+
+    let h_missing = Command::new(bin)
+        .args([
+            "--db",
+            hmac_dir.to_str().unwrap(),
+            "--verify-ledger",
+            "--ledger-hmac-key-env",
+            "MINDFALL_TEST_HMAC_KEY_MISSING",
+        ])
+        .env_remove("MINDFALL_TEST_HMAC_KEY_MISSING")
+        .output()
+        .expect("run missing hmac env --verify-ledger");
+    assert!(
+        !h_missing.status.success(),
+        "missing HMAC env var must fail closed"
+    );
+}
+
+#[test]
+fn p111_canary_pinned_snapshot_isolates_concurrent_supersession() {
+    use mindfall::canary::{run_canary_suite_with_embedder, CanaryQuestion};
+
+    let dir = tempdir().unwrap();
+    let store = MindfallStore::create(dir.path(), 16).unwrap();
+    let emb = HashEmbeddingProvider::new(16);
+    insert_mem(
+        &store,
+        &emb,
+        10,
+        1,
+        1,
+        "active",
+        "code",
+        10,
+        "src/auth.rs::verify_token",
+        "pub fn verify_token() {}",
+        100,
+        VALID_OPEN_END,
+    );
+
+    // Pin snapshot BEFORE superseding record 10 with a replacement row whose content no longer matches `verify_token`.
+    let turn_snap = store.begin_turn_snapshot();
+    let replacement = MemoryInput {
+        id: 11,
+        tenant_id: 1,
+        repo_id: 1,
+        state: "active".into(),
+        memory_kind: "code".into(),
+        origin_lineage_id: 10,
+        symbol_path: "src/auth.rs::check_session".into(),
+        content: "pub fn check_session() {}".into(),
+        dense_vec: Some(emb.embed_one("pub fn check_session() {}")),
+        sparse_terms: encode_boosted_sparse_terms("pub fn check_session() {}", 2.5),
+        valid_from_ts: 200,
+        valid_to_ts: VALID_OPEN_END,
+        ingested_at: 200,
+        superseded_by: None,
+    };
+    store
+        .supersede_memory(10, &replacement, 200)
+        .expect("supersede 10 while snapshot is pinned");
+
+    let ctx = ProtocolContext {
+        tenant_id: 1,
+        default_repo_id: 1,
+        now_ns: 150,
+        touch_stats_on_query: false,
+        read_snapshot: Some(turn_snap.snapshot()),
+        ..Default::default()
+    };
+    let questions = vec![CanaryQuestion {
+        id: "snap_iso".into(),
+        query: "verify_token".into(),
+        mode: "exact".into(),
+        repo: None,
+        expected_substring: Some("verify_token".into()),
+        expect_empty: false,
+        forbidden_ids: Vec::new(),
+        forbidden_tenant_id: Some(99),
+    }];
+    let report =
+        run_canary_suite_with_embedder(&store, Some(std::sync::Arc::new(emb)), ctx, &questions);
+    assert_eq!(
+        report.passed, 1,
+        "pinned snapshot must see pre-supersede active row: {report:?}"
+    );
+    assert!(!report.quarantined);
+    assert_eq!(report.unauthorized_incidents, 0);
+    assert_eq!(report.stale_incidents, 0);
+
+    // Without the old snapshot (fresh read after supersession), id 10 must NOT appear.
+    let fresh_ctx = ProtocolContext {
+        tenant_id: 1,
+        default_repo_id: 1,
+        now_ns: 250,
+        touch_stats_on_query: false,
+        read_snapshot: None,
+        ..Default::default()
+    };
+    let fresh_questions = vec![CanaryQuestion {
+        id: "fresh_after_sup".into(),
+        query: "verify_token".into(),
+        mode: "exact".into(),
+        repo: None,
+        expected_substring: None,
+        expect_empty: true,
+        forbidden_ids: vec![10],
+        forbidden_tenant_id: Some(99),
+    }];
+    let fresh_report = run_canary_suite_with_embedder(
+        &store,
+        Some(std::sync::Arc::new(HashEmbeddingProvider::new(16))),
+        fresh_ctx,
+        &fresh_questions,
+    );
+    assert_eq!(
+        fresh_report.passed, 1,
+        "fresh read must exclude superseded id 10: {fresh_report:?}"
+    );
+    assert_eq!(fresh_report.stale_incidents, 0);
 }

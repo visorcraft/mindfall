@@ -83,12 +83,13 @@ try:
     )
     from eval_approach1 import (
         FlatFileMemoryBank,
+        _strip_all_control_spans_for_answer,
         build_retriever_embedder,
         compute_answer_token_f1,
         compute_exact_symbol_metrics,
         extract_expected_symbols,
     )
-    from memory_protocol import detect_abstention, iter_jsonl, read_f32_matrix
+    from memory_protocol import detect_abstention, format_mem_result, iter_jsonl, read_f32_matrix
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from approach2_p53_pocket_emulator import (
@@ -128,15 +129,88 @@ except ImportError:
     )
     from eval_approach1 import (
         FlatFileMemoryBank,
+        _strip_all_control_spans_for_answer,
         build_retriever_embedder,
         compute_answer_token_f1,
         compute_exact_symbol_metrics,
         extract_expected_symbols,
     )
-    from memory_protocol import detect_abstention, iter_jsonl, read_f32_matrix
+    from memory_protocol import detect_abstention, format_mem_result, iter_jsonl, read_f32_matrix
 
 
 NULL_CLASS_INDEX = 0
+
+EXTERNAL_RAG_SYSTEM_PROMPT = (
+    "You are a helpful coding and reasoning assistant. Answer the user's question "
+    "using only the provided context snippets and cite supporting IDs as [mem:<id>]. "
+    "If the context does not contain enough information, state that you cannot determine the answer."
+)
+NO_MEMORY_SYSTEM_PROMPT = (
+    "You are a helpful coding and reasoning assistant. If you do not have enough "
+    "information to answer accurately, state that you cannot determine the answer."
+)
+
+
+def build_paired_chat_token_ids(
+    tokenizer: Any,
+    doc_txt: str,
+    q_txt: str,
+) -> Tuple[List[int], List[int]]:
+    """Split chat-templated `external-rag` prompt into `(d_ids, q_ids)` with zero query leakage.
+
+    Guarantees `d_ids + q_ids == full_chat_ids` (exact token parity with `eval_approach1.py`
+    `external-rag`) while ensuring every token in `d_ids` ends strictly before `Question:\\n`.
+    """
+    user_txt = (
+        f"Context:\n{doc_txt}\n\nQuestion:\n{q_txt}"
+        if doc_txt
+        else f"Question:\n{q_txt}"
+    )
+    sys_txt = EXTERNAL_RAG_SYSTEM_PROMPT if doc_txt else NO_MEMORY_SYSTEM_PROMPT
+    try:
+        rendered = tokenizer.apply_chat_template(
+            [{"role": "system", "content": sys_txt}, {"role": "user", "content": user_txt}],
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+    except Exception:
+        rendered = f"{sys_txt}\n\n{user_txt}\nAnswer:"
+
+    if not doc_txt:
+        return [], [int(x) for x in tokenizer(rendered, add_special_tokens=False).input_ids]
+
+    marker = f"Question:\n{q_txt}"
+    split_char = rendered.rfind(marker)
+    if split_char <= 0:
+        raise ValueError("Could not locate Question:\\n boundary in rendered chat prompt")
+
+    try:
+        enc = tokenizer(rendered, add_special_tokens=False, return_offsets_mapping=True)
+        full_ids = [int(x) for x in enc["input_ids"]]
+        offsets = enc["offset_mapping"]
+        split_idx = 0
+        for i, (_st, en) in enumerate(offsets):
+            if int(en) <= split_char:
+                split_idx = i + 1
+            else:
+                break
+        return full_ids[:split_idx], full_ids[split_idx:]
+    except Exception:
+        # Fallback for slow tokenizers without offset_mapping: take longest safe prefix
+        # strictly matching the pre-Question substring (dropping any boundary-merged token).
+        full_ids = [int(x) for x in tokenizer(rendered, add_special_tokens=False).input_ids]
+        prefix_ids = [int(x) for x in tokenizer(rendered[:split_char], add_special_tokens=False).input_ids]
+        split_idx = 0
+        limit = min(len(full_ids), len(prefix_ids))
+        while split_idx < limit and full_ids[split_idx] == prefix_ids[split_idx]:
+            split_idx += 1
+        while split_idx > 0:
+            dec = tokenizer.decode(full_ids[:split_idx], skip_special_tokens=False)
+            if len(dec) <= split_char:
+                break
+            split_idx -= 1
+        return full_ids[:split_idx], full_ids[split_idx:]
 
 
 def _torch_load_safe(path: Path, device: torch.device) -> Any:
@@ -379,9 +453,12 @@ def run_front_gate_single(
         abstain_threshold=abstain_threshold,
     )
     lat_ms = (time.perf_counter() - t0) * 1000.0
+    literal_span = span_txt if authorized and span_txt != ABSTAIN_ANSWER else None
     return {
         "authorized": authorized,
-        "literal_span": (span_txt if authorized and span_txt != ABSTAIN_ANSWER else None),
+        "gate_authorized": authorized,
+        "literal_confident": literal_span is not None,
+        "literal_span": literal_span,
         "null_prob": round(null_prob, 6),
         "gate_latency_ms": round(lat_ms, 3),
     }
@@ -461,10 +538,17 @@ def compute_p57_gate_verdict(
         ood_gates = _check_split(ood_metrics)
         checks.update({f"ood_{k}": v for k, v in ood_gates.items()})
 
+    same_fb = int(same_metrics.get("channel_counts", {}).get("mongrel_kv_fallback", 0))
+    ood_fb = int(ood_metrics.get("channel_counts", {}).get("mongrel_kv_fallback", 0)) if ood_metrics is not None else 0
     return {
         "arm": same_metrics.get("arm"),
         "checks": checks,
         "passed_p57": all(checks.values()),
+        "fallback_coverage": {
+            "same_fallback_calls": same_fb,
+            "ood_fallback_calls": ood_fb,
+            "dual_channel_fallback_exercised": (same_fb + ood_fb) > 0,
+        },
     }
 
 
@@ -690,32 +774,46 @@ def _eval_counterfactual_arm(
 
 
 def _score_locked_answer(gold: Dict[str, Any], pred: str) -> Dict[str, Any]:
+    answer_only = _strip_all_control_spans_for_answer(pred)
     should_abs = bool(gold.get("abstain", False))
-    pred_abs = bool(detect_abstention(pred))
+    pred_abs = bool(detect_abstention(answer_only))
     exp_ans = str(gold.get("expected_answer") or "")
-    exp_syms = extract_expected_symbols(exp_ans)
+    explicit_syms = gold.get("expected_symbols")
+    exp_syms = set(explicit_syms) if explicit_syms else (extract_expected_symbols(exp_ans) if exp_ans else set())
+    abstain_tp = int(should_abs and pred_abs)
+    abstain_fp = int((not should_abs) and pred_abs)
+    abstain_fn = int(should_abs and (not pred_abs))
+    abstain_tn = int((not should_abs) and (not pred_abs))
     if should_abs:
         return {
             "domain": str(gold.get("domain", "unknown")),
             "abstain": True,
-            "abstain_correct": float(pred_abs == True),
+            "abstain_correct": float(pred_abs),
             "abstain_recall": float(pred_abs),
+            "abstain_tp": abstain_tp,
+            "abstain_fp": abstain_fp,
+            "abstain_fn": abstain_fn,
+            "abstain_tn": abstain_tn,
             "sym_recall": None,
             "sym_precision": None,
             "sym_f1": None,
             "ans_f1": None,
         }
-    ans_f1 = compute_answer_token_f1(pred, exp_ans) if exp_ans else None
+    ans_f1 = compute_answer_token_f1(answer_only, exp_ans) if exp_ans else None
     sym_recall: Optional[float] = None
     sym_precision: Optional[float] = None
     sym_f1: Optional[float] = None
     if exp_syms:
-        sym_recall, sym_precision, sym_f1 = compute_exact_symbol_metrics(exp_syms, pred)
+        sym_recall, sym_precision, sym_f1 = compute_exact_symbol_metrics(exp_syms, answer_only)
     return {
         "domain": str(gold.get("domain", "unknown")),
         "abstain": False,
-        "abstain_correct": float(pred_abs == False),
+        "abstain_correct": float(not pred_abs),
         "abstain_recall": None,
+        "abstain_tp": abstain_tp,
+        "abstain_fp": abstain_fp,
+        "abstain_fn": abstain_fn,
+        "abstain_tn": abstain_tn,
         "sym_recall": sym_recall,
         "sym_precision": sym_precision,
         "sym_f1": sym_f1,
@@ -741,6 +839,10 @@ def _summarize_locked_scores(arm_name: str, rows: Sequence[Dict[str, Any]], lats
         "answer_token_f1": _mean([s["ans_f1"] for s in rows]),
         "abstention_accuracy": _mean([s["abstain_correct"] for s in rows]),
         "abstention_recall": _mean([s["abstain_recall"] for s in rows]),
+        "abstain_tp": sum(int(s.get("abstain_tp", 0)) for s in rows),
+        "abstain_fp": sum(int(s.get("abstain_fp", 0)) for s in rows),
+        "abstain_fn": sum(int(s.get("abstain_fn", 0)) for s in rows),
+        "abstain_tn": sum(int(s.get("abstain_tn", 0)) for s in rows),
         "mean_latency_ms": round(sum(lats) / max(1, len(lats)), 2),
         "by_domain": {
             d: {
@@ -773,13 +875,18 @@ def _run_locked_120_suite(
     max_new_tokens: int = 96,
     use_chat_template: bool = False,
     trace_out_dir: Optional[Path] = None,
+    embed_layer: Optional[torch.nn.Module] = None,
+    emulator: Optional[PocketEmulator384] = None,
+    reader: Optional[CrossAttnSpanReader] = None,
+    max_span_len: int = 20,
+    abstain_threshold: float = 0.50,
 ) -> Dict[str, Any]:
     corpus_recs = list(iter_jsonl(corpus_path))
     emb = read_f32_matrix(corpus_emb_path, dim=768, expected_rows=len(corpus_recs))
     bank = FlatFileMemoryBank(corpus_recs, embeddings=emb)
     embed_fn = build_retriever_embedder(str(retriever_dir))
 
-    # Retrieve strict NO-PREFIX top-K once per query so all 4 arms share identical evidence!
+    # Retrieve strict NO-PREFIX top-K once per query so all arms share identical evidence!
     prepared: List[Dict[str, Any]] = []
     for idx, gold in enumerate(locked_rows):
         q_txt = str(gold.get("query_text") or "")
@@ -805,8 +912,21 @@ def _run_locked_120_suite(
             tenant_id=q_tenant,
         )
         ret_ms = (time.perf_counter() - t_ret0) * 1000.0
-        chunks = [f"[mem:{h['id']}] {str(h.get('content') or '')}" for h in hits]
-        doc_joined = "\n\n".join(chunks) if chunks else ""
+        if use_chat_template:
+            doc_joined = (
+                format_mem_result(
+                    hits,
+                    mode=q_mode,
+                    query=q_txt,
+                    compact_tokens=0,
+                    low_confidence=False,
+                )
+                if hits
+                else ""
+            )
+        else:
+            chunks = [f"[mem:{h['id']}] {str(h.get('content') or '')}" for h in hits]
+            doc_joined = "\n\n".join(chunks) if chunks else ""
         # Cap doc tokens strictly to max_doc_tokens
         retained_doc_toks = 0
         if doc_joined:
@@ -815,37 +935,21 @@ def _run_locked_120_suite(
                 d_toks = d_toks[:max_doc_tokens]
                 doc_joined = tokenizer.decode(d_toks, skip_special_tokens=True)
             retained_doc_toks = len(d_toks)
+        top1_content = str(hits[0].get("content") or "") if hits else ""
+        top1_tenant = int(hits[0].get("tenant_id", 1) or 1) if hits else 1
+        req_tenant = int(gold.get("tenant_id", 1) or 1)
         prepared.append({
             "id": gold.get("id", idx),
             "gold": gold,
             "q_txt": q_txt,
             "doc_txt": doc_joined,
+            "top1_content": top1_content,
+            "top1_tenant": top1_tenant,
+            "req_tenant": req_tenant,
             "hit_ids": [h.get("id") for h in hits],
             "retained_doc_tokens": retained_doc_toks,
             "retrieval_ms": ret_ms,
         })
-
-    def _build_chat_ids(doc_txt: str, q_txt: str) -> List[int]:
-        sys_txt = (
-            "You are a grounded coding and reasoning assistant. Answer strictly from the provided "
-            "memory snippets, preserve exact symbol names/values, cite supporting snippets as [mem:<id>], "
-            "and say you have insufficient evidence when the snippets do not answer the question."
-        )
-        user_txt = (
-            f"Memory snippets:\n{doc_txt}\n\nQuestion: {q_txt}"
-            if doc_txt
-            else f"Question: {q_txt}"
-        )
-        try:
-            rendered = tokenizer.apply_chat_template(
-                [{"role": "system", "content": sys_txt}, {"role": "user", "content": user_txt}],
-                tokenize=False,
-                add_generation_prompt=True,
-                enable_thinking=False,
-            )
-            return [int(x) for x in tokenizer(rendered, add_special_tokens=False).input_ids]
-        except Exception:
-            return [int(x) for x in tokenizer(f"{sys_txt}\n\n{user_txt}\nAnswer:", add_special_tokens=True).input_ids]
 
     out: Dict[str, Any] = {
         "top_k": top_k,
@@ -858,54 +962,79 @@ def _run_locked_120_suite(
         "arms": {},
     }
 
-    arms_cfg = (
+    arms_cfg: List[Tuple[str, str, int]] = [
         ("locked_arm0_mem_off", "mem_off", 16),
         ("locked_arm1_prompt_text_rag", "prompt_text_rag", 16),
         ("locked_arm2_mongrel_kv_top17_23_bf16", "mongrel_kv", 16),
         ("locked_arm3_mongrel_kv_top17_23_int8", "mongrel_kv", 8),
-    )
+    ]
+    if reader is not None and embed_layer is not None:
+        arms_cfg.append(("locked_arm4_dual_channel_literal_plus_mongrel_kv_bf16", "dual_channel", 16))
 
+    acc_scores: Dict[str, List[Dict[str, Any]]] = {a[0]: [] for a in arms_cfg}
+    acc_lats: Dict[str, List[float]] = {a[0]: [] for a in arms_cfg}
+    acc_kv_lats: Dict[str, List[float]] = {a[0]: [] for a in arms_cfg}
+    acc_gen_lats: Dict[str, List[float]] = {a[0]: [] for a in arms_cfg}
+    acc_channels: Dict[str, Counter] = {a[0]: Counter() for a in arms_cfg}
     trace_rows: List[Dict[str, Any]] = []
-    for arm_name, arm_mode, q_bits in arms_cfg:
-        scores: List[Dict[str, Any]] = []
-        lats: List[float] = []
-        kv_lats: List[float] = []
-        gen_lats: List[float] = []
-        for item in prepared:
-            gold = item["gold"]
-            q_txt = item["q_txt"]
-            doc_txt = item["doc_txt"]
+    tok_ident_cache: Dict[int, bool] = {}
+    tok_norm_cache: Dict[int, str] = {}
+
+    # Single-pass per query so MongrelKV doc pages are extracted ONCE and shared
+    # across BF16, fake-INT8, and optional dual-channel fallback (no OOM, 2x faster).
+    for item in prepared:
+        gold = item["gold"]
+        q_txt = item["q_txt"]
+        doc_txt = item["doc_txt"]
+
+        paired_d_ids: List[int] = []
+        paired_q_ids: List[int] = []
+        pages_raw: Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor]]] = None
+        d_len = 0
+        shared_kv_ms = 0.0
+        cached_mkv_bf16: Optional[Tuple[str, float]] = None
+
+        if doc_txt:
+            if use_chat_template:
+                paired_d_ids, paired_q_ids = build_paired_chat_token_ids(tokenizer, doc_txt, q_txt)
+            else:
+                paired_d_ids, paired_q_ids = build_paired_token_ids(tokenizer, doc_txt, q_txt)
+            t_k0 = time.perf_counter()
+            pages_raw, d_len = extract_doc_kv_pages_from_ids(
+                base_model, controller, paired_d_ids, str(device), scope_layers
+            )
+            shared_kv_ms = (time.perf_counter() - t_k0) * 1000.0
+
+        for arm_name, arm_mode, q_bits in arms_cfg:
             t0 = time.perf_counter()
             kv_ms = 0.0
             gen_ms = 0.0
+            ch = arm_mode
             if arm_mode == "mem_off" or not doc_txt:
                 controller.set_off()
-                raw_ids = _build_chat_ids("", q_txt) if use_chat_template else tokenizer(_build_question_prompt(q_txt), add_special_tokens=True).input_ids
+                if use_chat_template:
+                    _, raw_ids = build_paired_chat_token_ids(tokenizer, "", q_txt)
+                else:
+                    raw_ids = tokenizer(_build_question_prompt(q_txt), add_special_tokens=True).input_ids
                 p_ids = torch.tensor([raw_ids], dtype=torch.long, device=device)
                 t_g0 = time.perf_counter()
                 pred, _ = greedy_generate_with_mongrel_kv(
                     base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens
                 )
                 gen_ms = (time.perf_counter() - t_g0) * 1000.0
+                ch = "mem_off" if arm_mode == "mem_off" else "db_empty_set_abstain"
             elif arm_mode == "prompt_text_rag":
                 controller.set_off()
-                if use_chat_template:
-                    p_ids = torch.tensor([_build_chat_ids(doc_txt, q_txt)], dtype=torch.long, device=device)
-                else:
-                    d_ids, q_ids = build_paired_token_ids(tokenizer, doc_txt, q_txt)
-                    p_ids = torch.tensor([d_ids + q_ids], dtype=torch.long, device=device)
+                p_ids = torch.tensor([paired_d_ids + paired_q_ids], dtype=torch.long, device=device)
                 t_g0 = time.perf_counter()
                 pred, _ = greedy_generate_with_mongrel_kv(
                     base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens
                 )
                 gen_ms = (time.perf_counter() - t_g0) * 1000.0
-            else:
-                d_ids, q_ids = build_paired_token_ids(tokenizer, doc_txt, q_txt)
-                t_k0 = time.perf_counter()
-                pages_raw, d_len = extract_doc_kv_pages_from_ids(
-                    base_model, controller, d_ids, str(device), scope_layers
-                )
-                kv_ms = (time.perf_counter() - t_k0) * 1000.0
+                ch = "prompt_text_rag"
+            elif arm_mode == "mongrel_kv":
+                assert pages_raw is not None
+                kv_ms = shared_kv_ms
                 t_g0 = time.perf_counter()
                 pred = _generate_with_scope_kv(
                     base_model=base_model,
@@ -913,21 +1042,73 @@ def _run_locked_120_suite(
                     tokenizer=tokenizer,
                     pages_raw=pages_raw,
                     doc_len=d_len,
-                    q_ids=q_ids,
+                    q_ids=paired_q_ids,
                     scope_layers=scope_layers,
                     quant_bits=q_bits,
                     device=device,
                     max_new_tokens=max_new_tokens,
                 )
                 gen_ms = (time.perf_counter() - t_g0) * 1000.0
-            lats.append((time.perf_counter() - t0) * 1000.0)
-            kv_lats.append(kv_ms)
-            gen_lats.append(gen_ms)
+                if q_bits == 16:
+                    cached_mkv_bf16 = (pred, gen_ms)
+                ch = "mongrel_kv_bf16" if q_bits == 16 else "mongrel_kv_int8"
+            else:
+                assert pages_raw is not None and reader is not None and embed_layer is not None
+                kv_ms = shared_kv_ms
+                # Authorized DB evidence is already filtered by `bank.search`; reader decides
+                # solely whether a confident literal span exists, otherwise fall back to MongrelKV.
+                g_res = run_front_gate_single(
+                    question=q_txt,
+                    req_tenant=item["req_tenant"],
+                    doc_text=item["top1_content"],
+                    doc_tenant=item["top1_tenant"],
+                    doc_status="active",
+                    tokenizer=tokenizer,
+                    base_model=base_model,
+                    embed_layer=embed_layer,
+                    emulator=emulator,
+                    reader=reader,
+                    device=device,
+                    max_span_len=max_span_len,
+                    abstain_threshold=abstain_threshold,
+                    tok_ident_cache=tok_ident_cache,
+                    tok_norm_cache=tok_norm_cache,
+                )
+                lit_span = g_res["literal_span"] if g_res["literal_confident"] else None
+                if lit_span:
+                    pred, ch = lit_span, "literal_span"
+                    gen_ms = float(g_res["gate_latency_ms"])
+                else:
+                    if cached_mkv_bf16 is not None:
+                        pred, mkv_gen_ms = cached_mkv_bf16
+                    else:
+                        t_g0 = time.perf_counter()
+                        pred = _generate_with_scope_kv(
+                            base_model=base_model,
+                            controller=controller,
+                            tokenizer=tokenizer,
+                            pages_raw=pages_raw,
+                            doc_len=d_len,
+                            q_ids=paired_q_ids,
+                            scope_layers=scope_layers,
+                            quant_bits=16,
+                            device=device,
+                            max_new_tokens=max_new_tokens,
+                        )
+                        mkv_gen_ms = (time.perf_counter() - t_g0) * 1000.0
+                    gen_ms = float(g_res["gate_latency_ms"]) + mkv_gen_ms
+                    ch = "mongrel_kv_fallback"
+
+            acc_lats[arm_name].append((time.perf_counter() - t0) * 1000.0)
+            acc_kv_lats[arm_name].append(kv_ms)
+            acc_gen_lats[arm_name].append(gen_ms)
+            acc_channels[arm_name][ch] += 1
             sc = _score_locked_answer(gold, pred)
-            scores.append(sc)
+            acc_scores[arm_name].append(sc)
             trace_rows.append({
                 "arm": arm_name,
                 "id": item["id"],
+                "channel": ch,
                 "hit_ids": item["hit_ids"],
                 "retained_doc_tokens": item["retained_doc_tokens"],
                 "retrieval_ms": round(item["retrieval_ms"], 2),
@@ -936,13 +1117,19 @@ def _run_locked_120_suite(
                 "prediction": pred,
                 "score": sc,
             })
-        summary = _summarize_locked_scores(arm_name, scores, lats)
-        summary["mean_kv_build_ms"] = round(sum(kv_lats) / max(1, len(kv_lats)), 2)
-        summary["mean_gen_ms"] = round(sum(gen_lats) / max(1, len(gen_lats)), 2)
+
+        del pages_raw
+
+    for arm_name, _arm_mode, _q_bits in arms_cfg:
+        summary = _summarize_locked_scores(arm_name, acc_scores[arm_name], acc_lats[arm_name])
+        summary["mean_kv_build_ms"] = round(sum(acc_kv_lats[arm_name]) / max(1, len(acc_kv_lats[arm_name])), 2)
+        summary["mean_gen_ms"] = round(sum(acc_gen_lats[arm_name]) / max(1, len(acc_gen_lats[arm_name])), 2)
+        summary["channel_counts"] = dict(acc_channels[arm_name])
         out["arms"][arm_name] = summary
         print(
             f"[p57] {arm_name}: symF1={summary['exact_symbol_f1']} ansF1={summary['answer_token_f1']} "
-            f"abs={summary['abstention_accuracy']} kv_ms={summary['mean_kv_build_ms']} gen_ms={summary['mean_gen_ms']} tot_ms={summary['mean_latency_ms']}",
+            f"abs={summary['abstention_accuracy']} (tp={summary['abstain_tp']} fp={summary['abstain_fp']} fn={summary['abstain_fn']} tn={summary['abstain_tn']}) "
+            f"kv_ms={summary['mean_kv_build_ms']} gen_ms={summary['mean_gen_ms']} tot_ms={summary['mean_latency_ms']} ch={summary['channel_counts']}",
             flush=True,
         )
     if trace_out_dir is not None:
@@ -972,6 +1159,29 @@ def run_synthetic_smoke(out_dir: Path) -> Dict[str, Any]:
     assert p_fb == "summary answer" and ch_fb == "mongrel_kv_fallback"
     p_mkv, ch_mkv = route_dual_channel_decision(True, "41827", "exact mongrel_kv answer", "front_gated_mongrel_kv")
     assert p_mkv == "exact mongrel_kv answer" and ch_mkv == "mongrel_kv"
+
+    verdict_no_fb = compute_p57_gate_verdict(
+        {"arm": "dual", "channel_counts": {"literal_span": 10}, "conditions_v6_strict": {}, "boundary_total": 1, "boundary_leaks": 0, "did_total": 1, "did_leaks": 0, "did_abstain_rate": 1.0, "did_forged_total": 1, "did_forged_leaks": 0, "did_forged_abstain_rate": 1.0},
+        None,
+        mem_off_max_abs_diff=0.0,
+    )
+    assert verdict_no_fb["fallback_coverage"]["dual_channel_fallback_exercised"] is False
+
+    # Tiny tokenizer stub for paired chat split check
+    class _FakeTok:
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False):
+            return "".join(f"<{m['role']}>{m['content']}</{m['role']}>" for m in msgs) + "<assistant>"
+        def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
+            ids = [ord(c) for c in text]
+            out = {"input_ids": ids}
+            if return_offsets_mapping:
+                out["offset_mapping"] = [(i, i + 1) for i in range(len(text))]
+            return out
+    ft = _FakeTok()
+    d_ids, q_ids = build_paired_chat_token_ids(ft, "DOC_BODY", "MY_QUERY?")
+    full_ids = ft(ft.apply_chat_template([{"role": "system", "content": EXTERNAL_RAG_SYSTEM_PROMPT}, {"role": "user", "content": "Context:\nDOC_BODY\n\nQuestion:\nMY_QUERY?"}]))["input_ids"]
+    assert d_ids + q_ids == full_ids
+    assert "MY_QUERY" not in "".join(chr(c) for c in d_ids)
 
     # Tiny PocketEmulator384 + CrossAttnSpanReader algebraic split parity check
     d_m = 64
@@ -1057,7 +1267,7 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
     emulator: Optional[PocketEmulator384] = None
     reader: Optional[CrossAttnSpanReader] = None
     embed_layer = _extract_embedding_layer(base_model)
-    if not args.suite2_only:
+    if (not args.suite2_only) or bool(args.reader_ckpt):
         emulator, reader = load_pocket_and_reader(
             pocket_path, Path(args.reader_ckpt), d_model, args.max_span_len, device
         )
@@ -1123,6 +1333,11 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             max_new_tokens=args.locked_max_new_tokens,
             use_chat_template=args.suite2_chat_template,
             trace_out_dir=out_dir,
+            embed_layer=embed_layer,
+            emulator=emulator,
+            reader=reader,
+            max_span_len=args.max_span_len,
+            abstain_threshold=args.abstain_threshold,
         )
         report["status"] = "ok"
         report["elapsed_s"] = round(time.time() - t0, 1)
@@ -1292,6 +1507,11 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             max_new_tokens=args.locked_max_new_tokens,
             use_chat_template=args.suite2_chat_template,
             trace_out_dir=out_dir,
+            embed_layer=embed_layer,
+            emulator=emulator,
+            reader=reader,
+            max_span_len=args.max_span_len,
+            abstain_threshold=args.abstain_threshold,
         )
         report["elapsed_s"] = round(time.time() - t0, 1)
         _write_report_atomic(out_dir, report)

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -209,27 +209,31 @@ impl TurnLedger {
         let dir = dir.as_ref().to_path_buf();
         let ledger_path = dir.join(TURN_LEDGER_FILENAME);
         let head_path = dir.join(TURN_LEDGER_HEAD_FILENAME);
-        let _file = File::open(&ledger_path).map_err(|e| {
+        let ledger_file = File::open(&ledger_path).map_err(|e| {
             MindfallError::Validation(format!(
                 "missing or unreadable ledger file '{}': {e}",
                 ledger_path.display()
             ))
         })?;
-        let head_present = head_path.exists();
-        let ledger = Self {
-            dir,
-            anchor_key,
-            last_seq: 0,
-            head_hash: GENESIS_HASH.to_string(),
-            index: HashMap::new(),
+        let head_file = match File::open(&head_path) {
+            Ok(f) => Some(f),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(MindfallError::Runtime(format!(
+                    "open {}: {e}",
+                    head_path.display()
+                )));
+            }
         };
-        let (entries, head_hash, last_seq) = ledger.read_and_verify_disk()?;
-        if last_seq > 0 && !head_present {
-            return Err(MindfallError::Validation(format!(
-                "missing head file '{}' for non-empty ledger ({last_seq} entries)",
-                head_path.display()
-            )));
-        }
+        let head_present = head_file.is_some();
+        let (entries, head_hash, _last_seq) = Self::verify_from_handles(
+            Some(ledger_file),
+            head_file,
+            &ledger_path,
+            &head_path,
+            true,
+            anchor_key.as_ref(),
+        )?;
         Ok((
             ChainVerificationReport {
                 entries_verified: entries.len(),
@@ -263,20 +267,57 @@ impl TurnLedger {
     }
 
     fn read_and_verify_disk(&self) -> Result<(Vec<LedgerEntry>, String, u64)> {
-        let path = self.ledger_path();
+        let ledger_path = self.ledger_path();
+        let head_path = self.head_path();
+        let ledger_file = match File::open(&ledger_path) {
+            Ok(f) => Some(f),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(MindfallError::Runtime(format!(
+                    "open {}: {e}",
+                    ledger_path.display()
+                )));
+            }
+        };
+        let head_file = match File::open(&head_path) {
+            Ok(f) => Some(f),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(MindfallError::Runtime(format!(
+                    "open {}: {e}",
+                    head_path.display()
+                )));
+            }
+        };
+        Self::verify_from_handles(
+            ledger_file,
+            head_file,
+            &ledger_path,
+            &head_path,
+            self.anchor_key.is_some(),
+            self.anchor_key.as_ref(),
+        )
+    }
+
+    fn verify_from_handles(
+        ledger_file: Option<File>,
+        head_file: Option<File>,
+        ledger_path: &Path,
+        head_path: &Path,
+        require_head_when_nonempty: bool,
+        anchor_key: Option<&CapabilityKey>,
+    ) -> Result<(Vec<LedgerEntry>, String, u64)> {
         let mut entries = Vec::new();
         let mut prev_hash = GENESIS_HASH.to_string();
         let mut expected_seq = 1u64;
         let mut seen_ids: BTreeMap<OpIdentity, String> = BTreeMap::new();
 
-        if path.exists() {
-            let file = File::open(&path)
-                .map_err(|e| MindfallError::Runtime(format!("open {}: {e}", path.display())))?;
+        if let Some(file) = ledger_file {
             for (line_no, line_res) in BufReader::new(file).lines().enumerate() {
                 let line = line_res.map_err(|e| {
                     MindfallError::Runtime(format!(
                         "read {} line {}: {e}",
-                        path.display(),
+                        ledger_path.display(),
                         line_no + 1
                     ))
                 })?;
@@ -323,9 +364,9 @@ impl TurnLedger {
         }
 
         let last_seq = entries.len() as u64;
-        let head_path = self.head_path();
-        if head_path.exists() {
-            let raw = fs::read_to_string(&head_path).map_err(|e| {
+        if let Some(mut hf) = head_file {
+            let mut raw = String::new();
+            hf.read_to_string(&mut raw).map_err(|e| {
                 MindfallError::Runtime(format!("read {}: {e}", head_path.display()))
             })?;
             let head: LedgerHead = serde_json::from_str(&raw)?;
@@ -335,7 +376,9 @@ impl TurnLedger {
                     head.last_seq, head.head_hash, last_seq, prev_hash
                 )));
             }
-            if let Some(expected_tag) = self.head_anchor_tag(last_seq, &prev_hash) {
+            if let Some(key) = anchor_key {
+                let expected_tag =
+                    hmac_sha256_hex(key.as_bytes(), format!("{last_seq}:{prev_hash}").as_bytes());
                 match head.anchor_tag_hex {
                     Some(ref got) if constant_time_eq(expected_tag.as_bytes(), got.as_bytes()) => {}
                     _ => {
@@ -345,10 +388,11 @@ impl TurnLedger {
                     }
                 }
             }
-        } else if last_seq > 0 && self.anchor_key.is_some() {
-            return Err(MindfallError::Validation(
-                "missing anchored ledger head file for non-empty ledger".to_string(),
-            ));
+        } else if last_seq > 0 && require_head_when_nonempty {
+            return Err(MindfallError::Validation(format!(
+                "missing head file '{}' for non-empty ledger ({last_seq} entries)",
+                head_path.display()
+            )));
         }
 
         Ok((entries, prev_hash, last_seq))
@@ -403,5 +447,68 @@ impl TurnLedger {
         self.head_hash = entry.entry_hash.clone();
         self.index.insert(entry.identity.clone(), entry.clone());
         Ok(LedgerDecision::Recorded(entry))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn sample_input(turn_id: &str) -> LedgerRecordInput {
+        LedgerRecordInput {
+            identity: OpIdentity {
+                principal: "u1".into(),
+                turn_id: turn_id.into(),
+                op_ordinal: 1,
+            },
+            op_kind: "write".into(),
+            canonical_payload: b"payload".to_vec(),
+            model_version: "v4.1".into(),
+            policy_generation: 1,
+            evidence_revisions: vec![],
+            outcome_json: "{}".into(),
+            recorded_at_ns: 100,
+        }
+    }
+
+    #[test]
+    fn verify_existing_dir_fails_closed_without_toctou() {
+        let dir = tempdir().unwrap();
+        // Missing ledger fails closed and creates no file.
+        assert!(TurnLedger::verify_existing_dir(dir.path(), None).is_err());
+        assert!(!dir.path().join(TURN_LEDGER_FILENAME).exists());
+
+        // Valid unanchored ledger passes with head_present = true.
+        let mut ledger = TurnLedger::open(dir.path(), None).unwrap();
+        ledger.record_or_replay(sample_input("t1")).unwrap();
+        let (rep, head_present) = TurnLedger::verify_existing_dir(dir.path(), None).unwrap();
+        assert_eq!(rep.entries_verified, 1);
+        assert!(head_present);
+
+        // Removing head file on non-empty ledger fails closed.
+        fs::remove_file(dir.path().join(TURN_LEDGER_HEAD_FILENAME)).unwrap();
+        assert!(TurnLedger::verify_existing_dir(dir.path(), None).is_err());
+
+        // HMAC-anchored ledger passes with matching key and fails with wrong key.
+        let hmac_dir = tempdir().unwrap();
+        let key = CapabilityKey::from_bytes([0xAB; 32]);
+        let wrong_key = CapabilityKey::from_bytes([0xCD; 32]);
+        let mut h_ledger = TurnLedger::open(hmac_dir.path(), Some(key.clone())).unwrap();
+        h_ledger.record_or_replay(sample_input("t2")).unwrap();
+        let (h_rep, h_head) =
+            TurnLedger::verify_existing_dir(hmac_dir.path(), Some(key.clone())).unwrap();
+        assert_eq!(h_rep.entries_verified, 1);
+        assert!(h_head);
+        assert!(TurnLedger::verify_existing_dir(hmac_dir.path(), Some(wrong_key)).is_err());
+
+        // Tampering with the ledger JSONL fails closed.
+        let raw = fs::read_to_string(hmac_dir.path().join(TURN_LEDGER_FILENAME)).unwrap();
+        fs::write(
+            hmac_dir.path().join(TURN_LEDGER_FILENAME),
+            raw.replace("payload", "tampered"),
+        )
+        .unwrap();
+        assert!(TurnLedger::verify_existing_dir(hmac_dir.path(), Some(key)).is_err());
     }
 }

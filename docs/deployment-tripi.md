@@ -148,7 +148,8 @@ In `v0.2.0+`, `mindfall_runtime` provides opt-in pure-Rust flags (compiled with 
   --embedder-dir /path/to/p2_retriever/final \
   --canary-file /path/to/canary_questions.json
 
-# Verify hash-chained turn ledger integrity standalone (P1.3; no embedder required)
+# Verify hash-chained turn ledger integrity standalone (P1.3; zero-TOCTOU, no embedder required)
+# Pass --ledger-hmac-key-env <VAR> with a 64-char hex 32-byte key to verify HMAC head anchors
 ./target/release/mindfall_runtime \
   --db /path/to/mindfall.db \
   --verify-ledger

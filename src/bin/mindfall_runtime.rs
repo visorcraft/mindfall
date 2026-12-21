@@ -78,6 +78,9 @@ fn print_usage() {
         "  --verify-ledger       Verify hash-chained _mindfall_turn_ledger.jsonl integrity and print JSON"
     );
     println!(
+        "  --ledger-hmac-key-env <VAR>  Read HMAC anchor key from env var for --verify-ledger (never argv)"
+    );
+    println!(
         "  --exec-span <XML>     Execute a single Approach 1 control span and print <mem_result>"
     );
     println!("  --batch-exec-jsonl    Run persistent JSONL replay worker over stdin/stdout (P3.1)");
@@ -151,6 +154,7 @@ struct CliArgs {
     canary: bool,
     canary_file: Option<PathBuf>,
     verify_ledger: bool,
+    ledger_hmac_key_env: Option<String>,
     exec_span: Option<String>,
     batch_exec_jsonl: bool,
     scripted: Option<String>,
@@ -203,6 +207,7 @@ fn parse_args() -> Result<CliArgs, String> {
         canary: false,
         canary_file: None,
         verify_ledger: false,
+        ledger_hmac_key_env: None,
         exec_span: None,
         batch_exec_jsonl: false,
         scripted: None,
@@ -322,6 +327,15 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--verify-ledger" => {
                 cli.verify_ledger = true;
+            }
+            "--ledger-hmac-key-env" => {
+                let v = args
+                    .next()
+                    .ok_or("--ledger-hmac-key-env requires an environment variable name")?;
+                if v.is_empty() {
+                    return Err("--ledger-hmac-key-env cannot be empty".into());
+                }
+                cli.ledger_hmac_key_env = Some(v);
             }
             "--exec-span" => {
                 cli.exec_span = Some(args.next().ok_or("--exec-span requires XML")?);
@@ -1064,7 +1078,42 @@ fn main() {
         || cli.serve.is_some();
 
     let run_verify_ledger = || -> bool {
-        match TurnLedger::verify_existing_dir(&db_path, None) {
+        let anchor_key = if let Some(ref var_name) = cli.ledger_hmac_key_env {
+            match std::env::var(var_name) {
+                Ok(val) if !val.is_empty() => {
+                    let s = val.trim();
+                    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        eprintln!(
+                            "verify-ledger error: env var '{var_name}' must contain a 64-char hex-encoded 32-byte HMAC key"
+                        );
+                        return false;
+                    }
+                    let mut key_bytes = [0u8; 32];
+                    for (i, slot) in key_bytes.iter_mut().enumerate() {
+                        *slot = match u8::from_str_radix(&s[i * 2..i * 2 + 2], 16) {
+                            Ok(b) => b,
+                            Err(_) => {
+                                eprintln!(
+                                    "verify-ledger error: invalid hex byte in env var '{var_name}'"
+                                );
+                                return false;
+                            }
+                        };
+                    }
+                    Some(mindfall::capability::CapabilityKey::from_bytes(key_bytes))
+                }
+                _ => {
+                    eprintln!(
+                        "verify-ledger error: env var '{var_name}' specified by --ledger-hmac-key-env is missing or empty"
+                    );
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
+        let hmac_requested = anchor_key.is_some();
+        match TurnLedger::verify_existing_dir(&db_path, anchor_key) {
             Ok((rep, head_present)) => {
                 println!(
                     "{}",
@@ -1072,7 +1121,7 @@ fn main() {
                         "entries_verified": rep.entries_verified,
                         "head_hash": rep.head_hash,
                         "head_present": head_present,
-                        "hmac_verified": false,
+                        "hmac_verified": hmac_requested && head_present,
                     }))
                     .unwrap_or_default()
                 );

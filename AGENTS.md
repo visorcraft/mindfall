@@ -44,7 +44,8 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   `--repeat-penalty`, `--context-window`, `--drafter --drafter-k 3`, and
   `--mmproj`), feature-gated `llama-ffi` (`llama.h`), `--embedder-dir`,
   `--ingest-repo`, `--sync-repo` (with `--structural` for declaration-aware
-  chunking + `memory_edges`), `--canary` / `--canary-file`, `--verify-ledger`,
+  chunking + `memory_edges`), `--canary` / `--canary-file`, `--verify-ledger`
+  (plus `--ledger-hmac-key-env <VAR>`),
   `--repl`, OpenAI-compatible `--serve`, opt-in `--reranker-dir`,
   source-attributed `--parent-window`, opt-in `--compact-tokens <N>`, and
   `--consolidate` (single-txn atomic idle episodic consolidation), read-only
@@ -59,19 +60,19 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
 - `tests/`: 10-test P0 correctness suite (`p0_correctness.rs`), plus protocol,
   retrieval, runtime, embedder/ingest, Codex regression, `reranker_tests.rs`,
   and Phase 0–6 contract/sprint suites (`phase0_contract_tests.rs` through
-  `phase5_6_sprint2_tests.rs` — **`117/117` Rust tests** across `23` harnesses).
+  `phase5_6_sprint2_tests.rs` — **`119/119` Rust tests** across `23` harnesses).
 - `train/`: strictly offline GPU training, dataset preparation, evaluation,
   failure attribution, and GGUF export scripts (`train_retriever_150m.py`,
   `train_approach1_lora.py`, `run_online_rpo.py`, `eval_approach1.py`,
   `eval_general_capability.py`, `analyze_failure_breakdown.py`,
   `approach2_cross_attn.py`, `approach2_v5_*.py`,
-  `approach2_p58_mongrel_kv.py`, `approach2_v6_literal_channel.py`, `approach2_v63_set_reader.py`,
+  `approach2_p58_mongrel_kv.py`, `approach2_p57_dual_channel.py`, `approach2_v6_literal_channel.py`, `approach2_v63_set_reader.py`,
   `approach2_p52_query_emitter.py`, `approach2_p53_pocket_emulator.py`,
   `approach2_p53b_combined_eval.py`, `build_v2_grounded_datasets.py`,
   `build_v3_approach1_datasets.py`, `build_v3_counterfactual_dataset.py`,
   `build_v4_approach1_datasets.py`, `build_v5_counterfactual_dataset.py`,
   `squeeze_gguf_2d.py`, `memory_protocol.py`, `test_train_suite.py` —
-  **`95/95` Python tests**; bare `python3` without Torch: `0` errors / `41`
+  **`97/97` Python tests**; bare `python3` without Torch: `0` errors / `42`
   skipped).
 - `data_scripts/`: commercial-clean, anti-leakage dataset builders and auditor.
 - `docs/`: architecture, protocol specification, verified benchmarks, and TriPi
