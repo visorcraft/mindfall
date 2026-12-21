@@ -472,9 +472,14 @@ fn p15_p16_verifier_aliases_repair_precision_and_latency() {
     let ok_rep = verify_answer("Calls `apply_staged_txn_writes` [1].", &ev, &policy);
     assert_eq!(ok_rep.outcome, VerificationOutcome::Verified);
     assert_eq!(ok_rep.resolved_citations, vec![10]);
+    let max_us = if cfg!(debug_assertions) {
+        10_000
+    } else {
+        2_000
+    };
     assert!(
-        ok_rep.elapsed_us < 2_000,
-        "elapsed_us={}",
+        ok_rep.elapsed_us < max_us,
+        "elapsed_us={} (budget={max_us})",
         ok_rep.elapsed_us
     );
 

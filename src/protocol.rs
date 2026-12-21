@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use mongreldb_core::query::VectorMetric;
 use mongreldb_core::{EmbeddingProvider, EmbeddingRequest, ExecutionControl, RowId};
 
 use crate::error::{MindfallError, Result};
+use crate::ledger::{LedgerRecordInput, OpIdentity, TurnLedger};
 use crate::reranker::{LexicalSymbolReranker, RerankCandidate, Reranker};
 use crate::schema::VALID_OPEN_END;
 use crate::store::{MemoryInput, MemoryRecord, MindfallSearch, MindfallStore};
@@ -1513,6 +1515,9 @@ pub struct ProtocolExecutor<'a> {
     embedder: Option<Arc<dyn EmbeddingProvider>>,
     reranker: Option<Arc<dyn Reranker>>,
     ctx: ProtocolContext,
+    turn_ledger: Option<Arc<Mutex<TurnLedger>>>,
+    turn_id: String,
+    op_ordinal: Arc<AtomicU32>,
 }
 
 impl<'a> ProtocolExecutor<'a> {
@@ -1521,17 +1526,70 @@ impl<'a> ProtocolExecutor<'a> {
         embedder: Option<Arc<dyn EmbeddingProvider>>,
         ctx: ProtocolContext,
     ) -> Self {
+        let turn_id = format!("exec-{}", ctx.now_ns);
         Self {
             store,
             embedder,
             reranker: None,
             ctx,
+            turn_ledger: None,
+            turn_id,
+            op_ordinal: Arc::new(AtomicU32::new(0)),
         }
     }
 
     pub fn with_reranker(mut self, reranker: Option<Arc<dyn Reranker>>) -> Self {
         self.reranker = reranker;
         self
+    }
+
+    /// Attach an optional hash-chained `TurnLedger` to record every succeeded,
+    /// authorized mutation (`Write`, `Supersede`, `Retire`) atomically (P1.3).
+    pub fn with_turn_ledger(
+        mut self,
+        ledger: Option<Arc<Mutex<TurnLedger>>>,
+        turn_id: impl Into<String>,
+        op_ordinal: Arc<AtomicU32>,
+    ) -> Self {
+        self.turn_ledger = ledger;
+        self.turn_id = turn_id.into();
+        self.op_ordinal = op_ordinal;
+        self
+    }
+
+    fn record_mutation_if_enabled(
+        &self,
+        op_kind: &str,
+        canonical_payload: serde_json::Value,
+        evidence_revisions: Vec<(i64, i64)>,
+        outcome: &ProtocolOutcome,
+    ) -> Result<()> {
+        let Some(ref ledger_arc) = self.turn_ledger else {
+            return Ok(());
+        };
+        let payload_bytes = serde_json::to_vec(&canonical_payload)?;
+        let outcome_json = serde_json::to_string(&serde_json::json!({
+            "xml": outcome.to_xml(),
+        }))?;
+        let op_ordinal = self.op_ordinal.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut ledger = ledger_arc
+            .lock()
+            .map_err(|_| MindfallError::Runtime("turn ledger mutex poisoned".into()))?;
+        ledger.record_or_replay(LedgerRecordInput {
+            identity: OpIdentity {
+                principal: format!("tenant:{}", self.ctx.tenant_id),
+                turn_id: self.turn_id.clone(),
+                op_ordinal,
+            },
+            op_kind: op_kind.to_string(),
+            canonical_payload: payload_bytes,
+            model_version: "runtime".to_string(),
+            policy_generation: 1,
+            evidence_revisions,
+            outcome_json,
+            recorded_at_ns: self.ctx.now_ns,
+        })?;
+        Ok(())
     }
 
     pub fn context(&self) -> &ProtocolContext {
@@ -2319,25 +2377,51 @@ impl<'a> ProtocolExecutor<'a> {
                     });
                 }
                 crate::store::DedupWriteOutcome::Inserted { id, collision_id } => {
-                    return Ok(ProtocolOutcome::Write {
+                    let outcome = ProtocolOutcome::Write {
                         id,
                         kind: w.kind.clone(),
                         symbol: w.symbol.clone(),
                         dedup_of: None,
                         collision_hint: collision_id,
-                    });
+                    };
+                    self.record_mutation_if_enabled(
+                        "write",
+                        serde_json::json!({
+                            "id": id,
+                            "repo_id": repo_id,
+                            "kind": w.kind,
+                            "symbol": w.symbol,
+                            "content": w.content,
+                        }),
+                        Vec::new(),
+                        &outcome,
+                    )?;
+                    return Ok(outcome);
                 }
             }
         }
         self.store.insert_memory(&input)?;
 
-        Ok(ProtocolOutcome::Write {
+        let outcome = ProtocolOutcome::Write {
             id,
             kind: w.kind.clone(),
             symbol: w.symbol.clone(),
             dedup_of: None,
             collision_hint: None,
-        })
+        };
+        self.record_mutation_if_enabled(
+            "write",
+            serde_json::json!({
+                "id": id,
+                "repo_id": repo_id,
+                "kind": w.kind,
+                "symbol": w.symbol,
+                "content": w.content,
+            }),
+            Vec::new(),
+            &outcome,
+        )?;
+        Ok(outcome)
     }
 
     fn exec_supersede(&self, s: &MemSupersedeOp) -> Result<ProtocolOutcome> {
@@ -2385,10 +2469,22 @@ impl<'a> ProtocolExecutor<'a> {
         self.store
             .supersede_memory(s.target_id, &replacement, self.ctx.now_ns)?;
 
-        Ok(ProtocolOutcome::Supersede {
+        let outcome = ProtocolOutcome::Supersede {
             old_id: s.target_id,
             new_id,
-        })
+        };
+        self.record_mutation_if_enabled(
+            "supersede",
+            serde_json::json!({
+                "old_id": s.target_id,
+                "new_id": new_id,
+                "repo_id": existing.repo_id,
+                "content": s.content,
+            }),
+            vec![(s.target_id, existing.valid_from_ts)],
+            &outcome,
+        )?;
+        Ok(outcome)
     }
 
     fn exec_retire(&self, r: &MemRetireOp) -> Result<ProtocolOutcome> {
@@ -2413,10 +2509,21 @@ impl<'a> ProtocolExecutor<'a> {
 
         self.store.retire_memory(r.target_id, self.ctx.now_ns)?;
 
-        Ok(ProtocolOutcome::Retire {
+        let outcome = ProtocolOutcome::Retire {
             retired_id: r.target_id,
             reason: r.reason.clone(),
-        })
+        };
+        self.record_mutation_if_enabled(
+            "retire",
+            serde_json::json!({
+                "retired_id": r.target_id,
+                "repo_id": existing.repo_id,
+                "reason": r.reason,
+            }),
+            vec![(r.target_id, existing.valid_from_ts)],
+            &outcome,
+        )?;
+        Ok(outcome)
     }
 }
 

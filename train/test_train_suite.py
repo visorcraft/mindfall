@@ -4724,9 +4724,18 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         }
         v_no_fb = p57.compute_p57_gate_verdict(base_m, None, mem_off_max_abs_diff=0.0)
         self.assertFalse(v_no_fb["fallback_coverage"]["dual_channel_fallback_exercised"])
+        self.assertFalse(v_no_fb["synthesis_validation_passed"])
         base_m_fb = dict(base_m, channel_counts={"literal_span": 3, "mongrel_kv_fallback": 2})
         v_fb = p57.compute_p57_gate_verdict(base_m_fb, None, mem_off_max_abs_diff=0.0)
         self.assertTrue(v_fb["fallback_coverage"]["dual_channel_fallback_exercised"])
+
+        # Deterministic per-hit auth rejects wrong tenant, missing state, retired, and out-of-window rows
+        self.assertTrue(p57.validate_hit_authorization({"tenant_id": 1, "repo_id": 2, "state": "active"}, req_tenant="1", req_repo="2", as_of_ts=None))
+        self.assertFalse(p57.validate_hit_authorization({"tenant_id": 2, "repo_id": 2, "state": "active"}, req_tenant="1", req_repo="2", as_of_ts=None))
+        self.assertFalse(p57.validate_hit_authorization({"tenant_id": 1, "repo_id": 2}, req_tenant="1", req_repo="2", as_of_ts=None))
+        self.assertFalse(p57.validate_hit_authorization({"tenant_id": 1, "repo_id": 2, "state": "retired"}, req_tenant="1", req_repo="2", as_of_ts=None))
+        self.assertTrue(p57.validate_hit_authorization({"tenant_id": 1, "repo_id": 2, "state": "superseded", "valid_from_ts": 10, "valid_to_ts": 20}, req_tenant="1", req_repo="2", as_of_ts="15"))
+        self.assertFalse(p57.validate_hit_authorization({"tenant_id": 1, "repo_id": 2, "state": "superseded", "valid_from_ts": 10, "valid_to_ts": 20}, req_tenant="1", req_repo="2", as_of_ts="25"))
 
         # 4. Paired chat-template split keeps d_ids + q_ids == full_ids with zero query leakage
         class _BoundaryTok:

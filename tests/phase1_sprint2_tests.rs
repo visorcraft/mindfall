@@ -1086,3 +1086,113 @@ fn p111_canary_pinned_snapshot_isolates_concurrent_supersession() {
     );
     assert_eq!(fresh_report.stale_incidents, 0);
 }
+
+#[test]
+fn p13_cli_exec_span_writes_turn_ledger_and_hmac_verifies() {
+    use std::process::Command;
+    let dir = tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_mindfall_runtime");
+
+    // 1. Unanchored --exec-span <mem_write> records ledger entry, verified by --verify-ledger.
+    let db_plain = dir.path().join("plain_exec_db");
+    let wr = Command::new(bin)
+        .args([
+            "--db",
+            db_plain.to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--dim",
+            "16",
+            "--exec-span",
+            r#"<mem_write kind="note" symbol="ledger_test">hello ledger</mem_write>"#,
+        ])
+        .output()
+        .expect("run --exec-span write");
+    assert!(
+        wr.status.success(),
+        "--exec-span failed: {}",
+        String::from_utf8_lossy(&wr.stderr)
+    );
+    let ver = Command::new(bin)
+        .args(["--db", db_plain.to_str().unwrap(), "--verify-ledger"])
+        .output()
+        .expect("verify plain exec ledger");
+    assert!(
+        ver.status.success(),
+        "--verify-ledger failed: {}",
+        String::from_utf8_lossy(&ver.stderr)
+    );
+    let vj: serde_json::Value = serde_json::from_slice(&ver.stdout).unwrap();
+    assert_eq!(vj["entries_verified"], 1);
+    assert_eq!(vj["head_present"], true);
+    assert_eq!(vj["hmac_verified"], false);
+
+    // 2. Read-only <mem_query> --exec-span must NOT create a ledger file.
+    let db_ro = dir.path().join("ro_exec_db");
+    let ro = Command::new(bin)
+        .args([
+            "--db",
+            db_ro.to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--dim",
+            "16",
+            "--exec-span",
+            r#"<mem_query mode="exact">anything</mem_query>"#,
+        ])
+        .output()
+        .expect("run --exec-span query");
+    assert!(ro.status.success());
+    assert!(!db_ro.join(mindfall::ledger::TURN_LEDGER_FILENAME).exists());
+
+    // 3. HMAC-anchored --exec-span write verifies with matching key and fails closed with wrong key.
+    let db_hmac = dir.path().join("hmac_exec_db");
+    let key_hex = "7c".repeat(32);
+    let wrong_hex = "c7".repeat(32);
+    let h_wr = Command::new(bin)
+        .args([
+            "--db",
+            db_hmac.to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--dim",
+            "16",
+            "--ledger-hmac-key-env",
+            "MINDFALL_EXEC_HMAC_KEY",
+            "--exec-span",
+            r#"<mem_write kind="note" symbol="hmac_note">signed entry</mem_write>"#,
+        ])
+        .env("MINDFALL_EXEC_HMAC_KEY", &key_hex)
+        .output()
+        .expect("run hmac --exec-span write");
+    assert!(
+        h_wr.status.success(),
+        "hmac --exec-span failed: {}",
+        String::from_utf8_lossy(&h_wr.stderr)
+    );
+    let h_ver = Command::new(bin)
+        .args([
+            "--db",
+            db_hmac.to_str().unwrap(),
+            "--verify-ledger",
+            "--ledger-hmac-key-env",
+            "MINDFALL_EXEC_HMAC_KEY",
+        ])
+        .env("MINDFALL_EXEC_HMAC_KEY", &key_hex)
+        .output()
+        .expect("verify hmac exec ledger");
+    assert!(h_ver.status.success());
+    let hvj: serde_json::Value = serde_json::from_slice(&h_ver.stdout).unwrap();
+    assert_eq!(hvj["entries_verified"], 1);
+    assert_eq!(hvj["hmac_verified"], true);
+
+    let h_bad = Command::new(bin)
+        .args([
+            "--db",
+            db_hmac.to_str().unwrap(),
+            "--verify-ledger",
+            "--ledger-hmac-key-env",
+            "MINDFALL_EXEC_HMAC_KEY",
+        ])
+        .env("MINDFALL_EXEC_HMAC_KEY", &wrong_hex)
+        .output()
+        .expect("verify hmac wrong key");
+    assert!(!h_bad.status.success());
+}

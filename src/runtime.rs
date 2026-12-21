@@ -17,6 +17,7 @@ use mongreldb_core::{
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::error::{MindfallError, Result};
+use crate::ledger::TurnLedger;
 use crate::literal_handoff::{
     decide_multi_hop_refresh, execute_literal_handoff, verify_post_handoff_prefix,
     LiteralHandoffPlan, RefreshDecision, RefreshPolicy, RefreshSignals,
@@ -1426,6 +1427,8 @@ pub struct MindfallRuntime<B: LlamaBackend> {
     backend: B,
     embedder: Option<Arc<dyn EmbeddingProvider>>,
     reranker: Option<Arc<dyn Reranker>>,
+    turn_ledger: Option<Arc<std::sync::Mutex<TurnLedger>>>,
+    turn_seq: std::sync::atomic::AtomicU64,
     config: RuntimeConfig,
 }
 
@@ -1441,12 +1444,21 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             backend,
             embedder,
             reranker: None,
+            turn_ledger: None,
+            turn_seq: std::sync::atomic::AtomicU64::new(0),
             config,
         }
     }
 
     pub fn with_reranker(mut self, reranker: Option<Arc<dyn Reranker>>) -> Self {
         self.reranker = reranker;
+        self
+    }
+
+    /// Attach an optional hash-chained `TurnLedger` to record succeeded,
+    /// authorized mutations inside `run_turn` (P1.3).
+    pub fn with_turn_ledger(mut self, ledger: Option<Arc<std::sync::Mutex<TurnLedger>>>) -> Self {
+        self.turn_ledger = ledger;
         self
     }
 
@@ -1617,6 +1629,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         // P1.2: Pin one consistent MVCC read snapshot and frozen read clock at turn admission.
         let mut turn_snapshot = self.store.begin_turn_snapshot();
         let frozen_read_ts = self.next_op_ts();
+        let turn_seq = self.turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let turn_id = format!("rt-{}-{}-{}", std::process::id(), turn_seq, frozen_read_ts);
+        let turn_op_ordinal = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let mut evidence_map = TurnEvidenceMap::new();
 
         let mut full_transcript = String::new();
@@ -1685,7 +1700,16 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             },
                         },
                     )
-                    .with_reranker(self.reranker.clone());
+                    .with_reranker(self.reranker.clone())
+                    .with_turn_ledger(
+                        if self.config.allow_mutations {
+                            self.turn_ledger.clone()
+                        } else {
+                            None
+                        },
+                        turn_id.clone(),
+                        Arc::clone(&turn_op_ordinal),
+                    );
 
                     let exec_res = match &span.op {
                         MemoryControlOp::Write(_) | MemoryControlOp::Supersede(_)

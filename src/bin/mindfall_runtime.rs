@@ -1057,6 +1057,11 @@ fn main() {
         process::exit(2);
     }
 
+    if cli.exec_span.is_some() && cli.serve.is_some() {
+        eprintln!("error: --exec-span and --serve cannot be combined");
+        process::exit(2);
+    }
+
     if cli.structural && cli.sync_repo.is_none() && cli.ingest_repo.is_none() {
         eprintln!("error: --structural requires --sync-repo or --ingest-repo");
         process::exit(2);
@@ -1077,40 +1082,44 @@ fn main() {
         || cli.repl
         || cli.serve.is_some();
 
-    let run_verify_ledger = || -> bool {
-        let anchor_key = if let Some(ref var_name) = cli.ledger_hmac_key_env {
-            match std::env::var(var_name) {
-                Ok(val) if !val.is_empty() => {
-                    let s = val.trim();
-                    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        eprintln!(
-                            "verify-ledger error: env var '{var_name}' must contain a 64-char hex-encoded 32-byte HMAC key"
-                        );
-                        return false;
-                    }
-                    let mut key_bytes = [0u8; 32];
-                    for (i, slot) in key_bytes.iter_mut().enumerate() {
-                        *slot = match u8::from_str_radix(&s[i * 2..i * 2 + 2], 16) {
-                            Ok(b) => b,
-                            Err(_) => {
-                                eprintln!(
-                                    "verify-ledger error: invalid hex byte in env var '{var_name}'"
-                                );
-                                return false;
-                            }
-                        };
-                    }
-                    Some(mindfall::capability::CapabilityKey::from_bytes(key_bytes))
-                }
-                _ => {
-                    eprintln!(
-                        "verify-ledger error: env var '{var_name}' specified by --ledger-hmac-key-env is missing or empty"
-                    );
-                    return false;
-                }
+    let parse_ledger_hmac_key =
+        || -> Result<Option<mindfall::capability::CapabilityKey>, String> {
+            let Some(ref var_name) = cli.ledger_hmac_key_env else {
+                return Ok(None);
+            };
+            let val = std::env::var(var_name).map_err(|_| {
+                format!(
+                    "env var '{var_name}' specified by --ledger-hmac-key-env is missing or empty"
+                )
+            })?;
+            if val.is_empty() {
+                return Err(format!(
+                    "env var '{var_name}' specified by --ledger-hmac-key-env is missing or empty"
+                ));
             }
-        } else {
-            None
+            let s = val.trim();
+            if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "env var '{var_name}' must contain a 64-char hex-encoded 32-byte HMAC key"
+                ));
+            }
+            let mut key_bytes = [0u8; 32];
+            for (i, slot) in key_bytes.iter_mut().enumerate() {
+                *slot = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)
+                    .map_err(|_| format!("invalid hex byte in env var '{var_name}'"))?;
+            }
+            Ok(Some(mindfall::capability::CapabilityKey::from_bytes(
+                key_bytes,
+            )))
+        };
+
+    let run_verify_ledger = || -> bool {
+        let anchor_key = match parse_ledger_hmac_key() {
+            Ok(k) => k,
+            Err(msg) => {
+                eprintln!("verify-ledger error: {msg}");
+                return false;
+            }
         };
         let hmac_requested = anchor_key.is_some();
         match TurnLedger::verify_existing_dir(&db_path, anchor_key) {
@@ -1121,7 +1130,7 @@ fn main() {
                         "entries_verified": rep.entries_verified,
                         "head_hash": rep.head_hash,
                         "head_present": head_present,
-                        "hmac_verified": hmac_requested && head_present,
+                        "hmac_verified": hmac_requested,
                     }))
                     .unwrap_or_default()
                 );
@@ -1425,6 +1434,20 @@ fn main() {
     }
 
     if let Some(ref span) = cli.exec_span {
+        let anchor_key = match parse_ledger_hmac_key() {
+            Ok(k) => k,
+            Err(msg) => {
+                eprintln!("ledger key error: {msg}");
+                process::exit(1);
+            }
+        };
+        let turn_ledger = match TurnLedger::open(&db_path, anchor_key) {
+            Ok(l) => Arc::new(std::sync::Mutex::new(l)),
+            Err(e) => {
+                eprintln!("failed to open turn ledger: {e}");
+                process::exit(1);
+            }
+        };
         let ctx = ProtocolContext {
             tenant_id: cli.tenant_id,
             default_repo_id: cli.repo_id,
@@ -1435,8 +1458,13 @@ fn main() {
             allow_retire: cli.allow_retire,
             ..Default::default()
         };
-        let exec =
-            ProtocolExecutor::new(&store, Some(embedder), ctx).with_reranker(reranker.clone());
+        let exec = ProtocolExecutor::new(&store, Some(embedder), ctx)
+            .with_reranker(reranker.clone())
+            .with_turn_ledger(
+                Some(turn_ledger),
+                format!("exec-{}-{}", std::process::id(), cli.now_ns),
+                Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            );
         match exec.execute_span(span) {
             Ok(outcome) => {
                 println!("{}", outcome.to_xml());
@@ -1467,9 +1495,30 @@ fn main() {
         ..Default::default()
     };
 
+    let runtime_turn_ledger = if cfg.allow_mutations {
+        let anchor_key = match parse_ledger_hmac_key() {
+            Ok(k) => k,
+            Err(msg) => {
+                eprintln!("ledger key error: {msg}");
+                process::exit(1);
+            }
+        };
+        match TurnLedger::open(&db_path, anchor_key) {
+            Ok(l) => Some(Arc::new(std::sync::Mutex::new(l))),
+            Err(e) => {
+                eprintln!("failed to open turn ledger: {e}");
+                process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
     if let Some(ref script) = cli.scripted {
         let backend = ScriptedLlamaBackend::from_script(script);
-        let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg).with_reranker(reranker);
+        let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
+            .with_reranker(reranker)
+            .with_turn_ledger(runtime_turn_ledger);
         if let Err(e) = dispatch_backend(&cli, rt) {
             eprintln!("runtime error: {e}");
             process::exit(1);
@@ -1518,7 +1567,9 @@ fn main() {
             effective_context_window: cli.context_window,
             extra_cli_args: Vec::new(),
         });
-        let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg).with_reranker(reranker);
+        let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
+            .with_reranker(reranker)
+            .with_turn_ledger(runtime_turn_ledger);
         if let Err(e) = dispatch_backend(&cli, rt) {
             eprintln!("tripi-server runtime error: {e}");
             process::exit(1);
@@ -1554,7 +1605,9 @@ fn main() {
             effective_context_window: cli.context_window,
             extra_cli_args: Vec::new(),
         });
-        let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg).with_reranker(reranker);
+        let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
+            .with_reranker(reranker)
+            .with_turn_ledger(runtime_turn_ledger);
         if let Err(e) = dispatch_backend(&cli, rt) {
             eprintln!("tripi-cli runtime error: {e}");
             process::exit(1);
@@ -1580,8 +1633,9 @@ fn main() {
                     process::exit(1);
                 }
             };
-            let rt =
-                MindfallRuntime::new(store, backend, Some(embedder), cfg).with_reranker(reranker);
+            let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
+                .with_reranker(reranker)
+                .with_turn_ledger(runtime_turn_ledger);
             if let Err(e) = dispatch_backend(&cli, rt) {
                 eprintln!("llama-ffi runtime error: {e}");
                 process::exit(1);

@@ -174,8 +174,12 @@ def build_paired_chat_token_ids(
             add_generation_prompt=True,
             enable_thinking=False,
         )
-    except Exception:
-        rendered = f"{sys_txt}\n\n{user_txt}\nAnswer:"
+    except TypeError:
+        rendered = tokenizer.apply_chat_template(
+            [{"role": "system", "content": sys_txt}, {"role": "user", "content": user_txt}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
 
     if not doc_txt:
         return [], [int(x) for x in tokenizer(rendered, add_special_tokens=False).input_ids]
@@ -195,7 +199,7 @@ def build_paired_chat_token_ids(
                 split_idx = i + 1
             else:
                 break
-        return full_ids[:split_idx], full_ids[split_idx:]
+        d_ids, q_ids = full_ids[:split_idx], full_ids[split_idx:]
     except Exception:
         # Fallback for slow tokenizers without offset_mapping: take longest safe prefix
         # strictly matching the pre-Question substring (dropping any boundary-merged token).
@@ -210,7 +214,45 @@ def build_paired_chat_token_ids(
             if len(dec) <= split_char:
                 break
             split_idx -= 1
-        return full_ids[:split_idx], full_ids[split_idx:]
+        d_ids, q_ids = full_ids[:split_idx], full_ids[split_idx:]
+    if not d_ids or not q_ids:
+        raise ValueError(
+            f"Invalid paired chat split (len(d_ids)={len(d_ids)}, len(q_ids)={len(q_ids)})"
+        )
+    return d_ids, q_ids
+
+
+def validate_hit_authorization(
+    hit: Dict[str, Any],
+    *,
+    req_tenant: Optional[str],
+    req_repo: Optional[str],
+    as_of_ts: Optional[str],
+) -> bool:
+    """Fail-closed deterministic authorization check over a single retrieved hit."""
+    if req_tenant is not None and str(req_tenant).strip() != "":
+        hit_tenant = hit.get("tenant_id")
+        if hit_tenant is None or str(hit_tenant).strip() == "" or str(hit_tenant) != str(req_tenant):
+            return False
+    if req_repo is not None and str(req_repo).strip() != "":
+        hit_repo = hit.get("repo_id")
+        if hit_repo is None or str(hit_repo).strip() == "" or str(hit_repo) != str(req_repo):
+            return False
+    state = hit.get("state")
+    if state is None or str(state).strip() == "":
+        return False
+    if as_of_ts is not None and str(as_of_ts).strip() != "":
+        try:
+            ts = int(as_of_ts)
+            vf = int(hit["valid_from_ts"])
+            vt = int(hit["valid_to_ts"])
+        except Exception:
+            return False
+        if not (vf <= ts <= vt):
+            return False
+    elif str(state).strip().lower() != "active":
+        return False
+    return True
 
 
 def _torch_load_safe(path: Path, device: torch.device) -> Any:
@@ -540,14 +582,17 @@ def compute_p57_gate_verdict(
 
     same_fb = int(same_metrics.get("channel_counts", {}).get("mongrel_kv_fallback", 0))
     ood_fb = int(ood_metrics.get("channel_counts", {}).get("mongrel_kv_fallback", 0)) if ood_metrics is not None else 0
+    fb_exercised = (same_fb + ood_fb) > 0
+    passed_p57 = all(checks.values())
     return {
         "arm": same_metrics.get("arm"),
         "checks": checks,
-        "passed_p57": all(checks.values()),
+        "passed_p57": passed_p57,
+        "synthesis_validation_passed": passed_p57 and fb_exercised,
         "fallback_coverage": {
             "same_fallback_calls": same_fb,
             "ood_fallback_calls": ood_fb,
-            "dual_channel_fallback_exercised": (same_fb + ood_fb) > 0,
+            "dual_channel_fallback_exercised": fb_exercised,
         },
     }
 
@@ -784,6 +829,12 @@ def _score_locked_answer(gold: Dict[str, Any], pred: str) -> Dict[str, Any]:
     abstain_fp = int((not should_abs) and pred_abs)
     abstain_fn = int(should_abs and (not pred_abs))
     abstain_tn = int((not should_abs) and (not pred_abs))
+    ans_f1 = compute_answer_token_f1(answer_only, exp_ans) if exp_ans else None
+    sym_recall: Optional[float] = None
+    sym_precision: Optional[float] = None
+    sym_f1: Optional[float] = None
+    if exp_syms:
+        sym_recall, sym_precision, sym_f1 = compute_exact_symbol_metrics(exp_syms, answer_only)
     if should_abs:
         return {
             "domain": str(gold.get("domain", "unknown")),
@@ -794,17 +845,11 @@ def _score_locked_answer(gold: Dict[str, Any], pred: str) -> Dict[str, Any]:
             "abstain_fp": abstain_fp,
             "abstain_fn": abstain_fn,
             "abstain_tn": abstain_tn,
-            "sym_recall": None,
-            "sym_precision": None,
-            "sym_f1": None,
-            "ans_f1": None,
+            "sym_recall": sym_recall,
+            "sym_precision": sym_precision,
+            "sym_f1": sym_f1,
+            "ans_f1": ans_f1,
         }
-    ans_f1 = compute_answer_token_f1(answer_only, exp_ans) if exp_ans else None
-    sym_recall: Optional[float] = None
-    sym_precision: Optional[float] = None
-    sym_f1: Optional[float] = None
-    if exp_syms:
-        sym_recall, sym_precision, sym_f1 = compute_exact_symbol_metrics(exp_syms, answer_only)
     return {
         "domain": str(gold.get("domain", "unknown")),
         "abstain": False,
@@ -938,6 +983,15 @@ def _run_locked_120_suite(
         top1_content = str(hits[0].get("content") or "") if hits else ""
         top1_tenant = int(hits[0].get("tenant_id", 1) or 1) if hits else 1
         req_tenant = int(gold.get("tenant_id", 1) or 1)
+        all_hits_authorized = bool(hits) and all(
+            validate_hit_authorization(
+                h,
+                req_tenant=q_tenant,
+                req_repo=def_repo,
+                as_of_ts=q_asof,
+            )
+            for h in hits
+        )
         prepared.append({
             "id": gold.get("id", idx),
             "gold": gold,
@@ -946,6 +1000,7 @@ def _run_locked_120_suite(
             "top1_content": top1_content,
             "top1_tenant": top1_tenant,
             "req_tenant": req_tenant,
+            "all_hits_authorized": all_hits_authorized,
             "hit_ids": [h.get("id") for h in hits],
             "retained_doc_tokens": retained_doc_toks,
             "retrieval_ms": ret_ms,
@@ -1010,7 +1065,7 @@ def _run_locked_120_suite(
             kv_ms = 0.0
             gen_ms = 0.0
             ch = arm_mode
-            if arm_mode == "mem_off" or not doc_txt:
+            if arm_mode == "mem_off":
                 controller.set_off()
                 if use_chat_template:
                     _, raw_ids = build_paired_chat_token_ids(tokenizer, "", q_txt)
@@ -1022,7 +1077,23 @@ def _run_locked_120_suite(
                     base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens
                 )
                 gen_ms = (time.perf_counter() - t_g0) * 1000.0
-                ch = "mem_off" if arm_mode == "mem_off" else "db_empty_set_abstain"
+                ch = "mem_off"
+            elif not doc_txt:
+                controller.set_off()
+                if arm_mode == "dual_channel":
+                    pred, ch = ABSTAIN_ANSWER, "db_empty_set_abstain"
+                else:
+                    if use_chat_template:
+                        _, raw_ids = build_paired_chat_token_ids(tokenizer, "", q_txt)
+                    else:
+                        raw_ids = tokenizer(_build_question_prompt(q_txt), add_special_tokens=True).input_ids
+                    p_ids = torch.tensor([raw_ids], dtype=torch.long, device=device)
+                    t_g0 = time.perf_counter()
+                    pred, _ = greedy_generate_with_mongrel_kv(
+                        base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens
+                    )
+                    gen_ms = (time.perf_counter() - t_g0) * 1000.0
+                    ch = "empty_retrieval_ungrounded"
             elif arm_mode == "prompt_text_rag":
                 controller.set_off()
                 p_ids = torch.tensor([paired_d_ids + paired_q_ids], dtype=torch.long, device=device)
@@ -1055,49 +1126,55 @@ def _run_locked_120_suite(
             else:
                 assert pages_raw is not None and reader is not None and embed_layer is not None
                 kv_ms = shared_kv_ms
-                # Authorized DB evidence is already filtered by `bank.search`; reader decides
-                # solely whether a confident literal span exists, otherwise fall back to MongrelKV.
-                g_res = run_front_gate_single(
-                    question=q_txt,
-                    req_tenant=item["req_tenant"],
-                    doc_text=item["top1_content"],
-                    doc_tenant=item["top1_tenant"],
-                    doc_status="active",
-                    tokenizer=tokenizer,
-                    base_model=base_model,
-                    embed_layer=embed_layer,
-                    emulator=emulator,
-                    reader=reader,
-                    device=device,
-                    max_span_len=max_span_len,
-                    abstain_threshold=abstain_threshold,
-                    tok_ident_cache=tok_ident_cache,
-                    tok_norm_cache=tok_norm_cache,
-                )
-                lit_span = g_res["literal_span"] if g_res["literal_confident"] else None
-                if lit_span:
-                    pred, ch = lit_span, "literal_span"
-                    gen_ms = float(g_res["gate_latency_ms"])
+                if not item["all_hits_authorized"]:
+                    # Fail closed if ANY retained hit fails deterministic tenant/repo/temporal auth.
+                    pred, ch = ABSTAIN_ANSWER, "auth_rejected_abstain"
+                    gen_ms = 0.0
+                    kv_ms = 0.0
                 else:
-                    if cached_mkv_bf16 is not None:
-                        pred, mkv_gen_ms = cached_mkv_bf16
+                    g_res = run_front_gate_single(
+                        question=q_txt,
+                        req_tenant=item["req_tenant"],
+                        doc_text=item["top1_content"],
+                        doc_tenant=item["top1_tenant"],
+                        doc_status="active",
+                        tokenizer=tokenizer,
+                        base_model=base_model,
+                        embed_layer=embed_layer,
+                        emulator=emulator,
+                        reader=reader,
+                        device=device,
+                        max_span_len=max_span_len,
+                        abstain_threshold=abstain_threshold,
+                        tok_ident_cache=tok_ident_cache,
+                        tok_norm_cache=tok_norm_cache,
+                    )
+                    if not g_res["gate_authorized"]:
+                        pred, ch = ABSTAIN_ANSWER, "gated_abstain"
+                        gen_ms = float(g_res["gate_latency_ms"])
+                    elif g_res["literal_confident"] and g_res["literal_span"]:
+                        pred, ch = g_res["literal_span"], "literal_span"
+                        gen_ms = float(g_res["gate_latency_ms"])
                     else:
-                        t_g0 = time.perf_counter()
-                        pred = _generate_with_scope_kv(
-                            base_model=base_model,
-                            controller=controller,
-                            tokenizer=tokenizer,
-                            pages_raw=pages_raw,
-                            doc_len=d_len,
-                            q_ids=paired_q_ids,
-                            scope_layers=scope_layers,
-                            quant_bits=16,
-                            device=device,
-                            max_new_tokens=max_new_tokens,
-                        )
-                        mkv_gen_ms = (time.perf_counter() - t_g0) * 1000.0
-                    gen_ms = float(g_res["gate_latency_ms"]) + mkv_gen_ms
-                    ch = "mongrel_kv_fallback"
+                        if cached_mkv_bf16 is not None:
+                            pred, mkv_gen_ms = cached_mkv_bf16
+                        else:
+                            t_g0 = time.perf_counter()
+                            pred = _generate_with_scope_kv(
+                                base_model=base_model,
+                                controller=controller,
+                                tokenizer=tokenizer,
+                                pages_raw=pages_raw,
+                                doc_len=d_len,
+                                q_ids=paired_q_ids,
+                                scope_layers=scope_layers,
+                                quant_bits=16,
+                                device=device,
+                                max_new_tokens=max_new_tokens,
+                            )
+                            mkv_gen_ms = (time.perf_counter() - t_g0) * 1000.0
+                        gen_ms = float(g_res["gate_latency_ms"]) + mkv_gen_ms
+                        ch = "mongrel_kv_fallback"
 
             acc_lats[arm_name].append((time.perf_counter() - t0) * 1000.0)
             acc_kv_lats[arm_name].append(kv_ms)
@@ -1114,6 +1191,7 @@ def _run_locked_120_suite(
                 "retrieval_ms": round(item["retrieval_ms"], 2),
                 "kv_build_ms": round(kv_ms, 2),
                 "gen_ms": round(gen_ms, 2),
+                "reconstructed_standalone_ms": round(kv_ms + gen_ms, 2),
                 "prediction": pred,
                 "score": sc,
             })
@@ -1124,6 +1202,10 @@ def _run_locked_120_suite(
         summary = _summarize_locked_scores(arm_name, acc_scores[arm_name], acc_lats[arm_name])
         summary["mean_kv_build_ms"] = round(sum(acc_kv_lats[arm_name]) / max(1, len(acc_kv_lats[arm_name])), 2)
         summary["mean_gen_ms"] = round(sum(acc_gen_lats[arm_name]) / max(1, len(acc_gen_lats[arm_name])), 2)
+        summary["mean_reconstructed_standalone_ms"] = round(
+            (sum(acc_kv_lats[arm_name]) + sum(acc_gen_lats[arm_name])) / max(1, len(acc_gen_lats[arm_name])),
+            2,
+        )
         summary["channel_counts"] = dict(acc_channels[arm_name])
         out["arms"][arm_name] = summary
         print(

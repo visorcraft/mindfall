@@ -1519,17 +1519,19 @@ def is_allowed_row_license(
     return lic.upper() in allowed_upper
 
 
+_BOXED_BOILERPLATE_RE = re.compile(
+    r"(?:solve the following problem\.\s*)?"
+    r"(?:make sure to\s+)?put (?:the|your) (?:final\s+)?answer(?:\s*\(and only answer\))?\s+"
+    r"(?:inside|in)\s+\\boxed\{\}\.?",
+    re.IGNORECASE,
+)
+
+
 def _extract_clean_scientific_question(text: str, max_chars: int = 800) -> str:
-    """Strip boxed/answer boilerplate and preserve clean scientific question stems up to `max_chars`."""
-    cleaned = str(text or "")
-    for pat in (
-        "Solve the following problem. Make sure to put the answer (and only answer) inside \\boxed{}.",
-        "Make sure to put the answer (and only answer) inside \\boxed{}.",
-        "Put your final answer inside \\boxed{}.",
-        "Put the final answer in \\boxed{}.",
-    ):
-        cleaned = cleaned.replace(pat, "")
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    """Strip boxed/answer boilerplate, preserve multiline structure, and cap stem length."""
+    cleaned = _BOXED_BOILERPLATE_RE.sub("", str(text or ""))
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in cleaned.splitlines()]
+    cleaned = "\n".join(ln for ln in lines if ln).strip()
     if len(cleaned) < 8 or len(cleaned) > max_chars:
         return ""
     return cleaned
@@ -1539,10 +1541,12 @@ def _load_commercial_clean_external_questions(
     max_total: int = 36000,
     seed: int = 42,
 ) -> Tuple[List[str], Dict[str, Dict[str, Any]]]:
-    """Load strictly commercial-clean (MIT / Apache-2.0 / BSD / CC0 / CC-BY; NO NC / NO SA) QA prompts from HF.
+    """Load external QA prompts gated by `COMMERCIAL_CLEAN_LICENSES` allowlist.
 
     Excludes Wikipedia-derived ShareAlike datasets (`natural_questions`, `squad`, `hotpotqa`),
-    `mteb/scidocs` (`CC-BY-SA-4.0`), and `mteb/scifact` (`CC-BY-NC`).
+    `mteb/scidocs` (`CC-BY-SA-4.0`), and `mteb/scifact` (`CC-BY-NC`). Enforces explicit
+    per-row license metadata checks across every source (never silently allowing disallowed
+    or missing licenses on mixed-license feeds).
     """
     from datasets import load_dataset
 
@@ -1563,6 +1567,7 @@ def _load_commercial_clean_external_questions(
     for ds_name, cfg, split, rev, lic, cap, key in specs:
         loaded: List[str] = []
         skipped_row_lic = 0
+        rejected_length = 0
         try:
             load_kw: Dict[str, Any] = {"split": split, "streaming": True}
             if rev is not None:
@@ -1570,23 +1575,37 @@ def _load_commercial_clean_external_questions(
             ds = load_dataset(ds_name, cfg, **load_kw) if cfg else load_dataset(ds_name, **load_kw)
             for row in ds:
                 if key == "qasper":
+                    if "license" in row and not is_allowed_row_license(row.get("license"), required=False):
+                        skipped_row_lic += 1
+                        continue
                     qas = row.get("qas") or {}
                     qs_list = qas.get("question") if isinstance(qas, dict) else []
                     for q in qs_list or []:
+                        if len(loaded) >= cap:
+                            break
                         qs = _extract_clean_scientific_question(q, max_chars=800)
                         if qs:
                             loaded.append(qs)
+                        else:
+                            rejected_length += 1
                 elif key == "pubmedqa":
+                    if "license" in row and not is_allowed_row_license(row.get("license"), required=False):
+                        skipped_row_lic += 1
+                        continue
                     qs = str(row.get("question") or "").strip()
                     if 8 <= len(qs) <= 400:
                         loaded.append(qs)
+                    else:
+                        rejected_length += 1
                 elif key == "opencodeinstruct":
-                    if "license" in row and not is_allowed_row_license(row.get("license"), required=False):
+                    if "license" in row and not is_allowed_row_license(row.get("license"), required=True):
                         skipped_row_lic += 1
                         continue
                     qs = str(row.get("input") or row.get("question") or row.get("prompt") or "").strip()
                     if 8 <= len(qs) <= 400:
                         loaded.append(qs)
+                    else:
+                        rejected_length += 1
                 elif key in ("nemotron_science_rqa", "nemotron_science_mcq"):
                     if not is_allowed_row_license(row.get("license"), required=True, exact_license="cc-by-4.0"):
                         skipped_row_lic += 1
@@ -1601,6 +1620,8 @@ def _load_commercial_clean_external_questions(
                     cleaned_q = _extract_clean_scientific_question(user_msg, max_chars=800)
                     if cleaned_q:
                         loaded.append(cleaned_q)
+                    else:
+                        rejected_length += 1
                 if len(loaded) >= cap:
                     break
             if loaded:
@@ -1613,10 +1634,14 @@ def _load_commercial_clean_external_questions(
                 "license": lic,
                 "count": len(loaded),
                 "skipped_non_ccby4_rows": skipped_row_lic,
+                "rejected_length": rejected_length,
                 "status": "ok",
             }
             all_qs.extend(loaded)
-            print(f"[p52e] Loaded {len(loaded)} commercial-clean questions from {ds_name} ({split}, {lic}, rev={rev or 'main'})")
+            print(
+                f"[p52e] Loaded {len(loaded)} commercial-clean questions from {ds_name} "
+                f"({split}, {lic}, rev={rev or 'main'}, skip_lic={skipped_row_lic}, rej_len={rejected_length})"
+            )
         except Exception as exc:
             meta[key] = {
                 "dataset": ds_name,
@@ -1626,6 +1651,7 @@ def _load_commercial_clean_external_questions(
                 "license": lic,
                 "count": 0,
                 "skipped_non_ccby4_rows": skipped_row_lic,
+                "rejected_length": rejected_length,
                 "status": f"error: {exc}",
             }
             print(f"[p52e] WARN: failed loading {ds_name} ({split}): {exc}")

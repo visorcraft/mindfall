@@ -199,9 +199,10 @@ impl TurnLedger {
         })
     }
 
-    /// Strictly verify an ALREADY-EXISTING ledger without creating directories/files
-    /// (zero check/use race) and require a head file for non-empty ledgers even when
-    /// no HMAC anchor key is supplied.
+    /// Verify an ALREADY-EXISTING ledger using opened file handles (eliminating the
+    /// previous existence-check/reopen race). Requires a valid head file for any
+    /// non-empty ledger and, whenever `anchor_key` is supplied, requires an
+    /// authenticated head even for empty or whitespace-only ledgers.
     pub fn verify_existing_dir(
         dir: impl AsRef<Path>,
         anchor_key: Option<CapabilityKey>,
@@ -259,10 +260,20 @@ impl TurnLedger {
         let body = serde_json::to_string_pretty(&head)?;
         let tmp = self.dir.join(format!("{TURN_LEDGER_HEAD_FILENAME}.tmp"));
         let dst = self.head_path();
-        fs::write(&tmp, format!("{body}\n"))
-            .map_err(|e| MindfallError::Runtime(format!("write {}: {e}", tmp.display())))?;
+        {
+            let mut tf = File::create(&tmp)
+                .map_err(|e| MindfallError::Runtime(format!("write {}: {e}", tmp.display())))?;
+            tf.write_all(format!("{body}\n").as_bytes())
+                .map_err(|e| MindfallError::Runtime(format!("write {}: {e}", tmp.display())))?;
+            tf.sync_all()
+                .map_err(|e| MindfallError::Runtime(format!("sync {}: {e}", tmp.display())))?;
+        }
         fs::rename(&tmp, &dst)
             .map_err(|e| MindfallError::Runtime(format!("rename {}: {e}", dst.display())))?;
+        #[cfg(unix)]
+        if let Ok(dir_f) = File::open(&self.dir) {
+            let _ = dir_f.sync_all();
+        }
         Ok(())
     }
 
@@ -294,7 +305,7 @@ impl TurnLedger {
             head_file,
             &ledger_path,
             &head_path,
-            self.anchor_key.is_some(),
+            true,
             self.anchor_key.as_ref(),
         )
     }
@@ -307,6 +318,7 @@ impl TurnLedger {
         require_head_when_nonempty: bool,
         anchor_key: Option<&CapabilityKey>,
     ) -> Result<(Vec<LedgerEntry>, String, u64)> {
+        let ledger_existed = ledger_file.is_some();
         let mut entries = Vec::new();
         let mut prev_hash = GENESIS_HASH.to_string();
         let mut expected_seq = 1u64;
@@ -387,11 +399,18 @@ impl TurnLedger {
                         ));
                     }
                 }
+            } else if head.anchor_tag_hex.is_some() {
+                return Err(MindfallError::Validation(
+                    "refusing to open HMAC-anchored ledger without anchor key".to_string(),
+                ));
             }
-        } else if last_seq > 0 && require_head_when_nonempty {
+        } else if require_head_when_nonempty
+            && (last_seq > 0 || (anchor_key.is_some() && ledger_existed))
+        {
             return Err(MindfallError::Validation(format!(
-                "missing head file '{}' for non-empty ledger ({last_seq} entries)",
-                head_path.display()
+                "missing head file '{}' for ledger (entries={last_seq}, keyed={})",
+                head_path.display(),
+                anchor_key.is_some()
             )));
         }
 
@@ -509,6 +528,17 @@ mod tests {
             raw.replace("payload", "tampered"),
         )
         .unwrap();
-        assert!(TurnLedger::verify_existing_dir(hmac_dir.path(), Some(key)).is_err());
+        assert!(TurnLedger::verify_existing_dir(hmac_dir.path(), Some(key.clone())).is_err());
+
+        // Anchored ledger MUST refuse unkeyed open (prevents silent HMAC downgrade).
+        let dg_dir = tempdir().unwrap();
+        let mut dg_ledger = TurnLedger::open(dg_dir.path(), Some(key.clone())).unwrap();
+        dg_ledger.record_or_replay(sample_input("t_dg")).unwrap();
+        assert!(TurnLedger::open(dg_dir.path(), None).is_err());
+
+        // Empty or whitespace-only ledger with anchor key and missing head MUST fail closed.
+        let empty_dir = tempdir().unwrap();
+        fs::write(empty_dir.path().join(TURN_LEDGER_FILENAME), "   \n").unwrap();
+        assert!(TurnLedger::verify_existing_dir(empty_dir.path(), Some(key)).is_err());
     }
 }
