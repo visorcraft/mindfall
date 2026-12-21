@@ -50,8 +50,9 @@ impl TurnSnapshot {
 }
 use crate::schema::{
     mem_col, memories_schema, memories_schema_with_options, memory_edges_schema,
-    memory_stats_schema, recall_telemetry_schema, stats_col, MEMORIES_TABLE, MEMORY_EDGES_TABLE,
-    MEMORY_STATS_TABLE, RECALL_TELEMETRY_TABLE, VALID_OPEN_END,
+    memory_stats_schema, outbox_col, recall_telemetry_schema, stats_col, turn_outbox_schema,
+    MEMORIES_TABLE, MEMORY_EDGES_TABLE, MEMORY_STATS_TABLE, RECALL_TELEMETRY_TABLE,
+    TURN_OUTBOX_TABLE, VALID_OPEN_END,
 };
 use crate::tokenizer::shingle_members;
 
@@ -269,8 +270,45 @@ impl Default for MindfallSearch {
     }
 }
 
+/// Pending durable receipt committed atomically inside `turn_ledger_outbox`
+/// alongside a memory mutation (Codex R7 P1-01).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxReceipt {
+    pub outbox_id: i64,
+    pub principal: String,
+    pub turn_id: String,
+    pub op_ordinal: u32,
+    pub op_kind: String,
+    pub payload_sha256: String,
+    pub canonical_payload: Vec<u8>,
+    pub model_version: String,
+    pub policy_generation: u64,
+    pub evidence_revisions: Vec<(i64, i64)>,
+    pub outcome_json: String,
+    pub recorded_at_ns: i64,
+}
+
+impl OutboxReceipt {
+    pub fn into_ledger_input(self) -> crate::ledger::LedgerRecordInput {
+        crate::ledger::LedgerRecordInput {
+            identity: crate::ledger::OpIdentity {
+                principal: self.principal,
+                turn_id: self.turn_id,
+                op_ordinal: self.op_ordinal,
+            },
+            op_kind: self.op_kind,
+            canonical_payload: self.canonical_payload,
+            model_version: self.model_version,
+            policy_generation: self.policy_generation,
+            evidence_revisions: self.evidence_revisions,
+            outcome_json: self.outcome_json,
+            recorded_at_ns: self.recorded_at_ns,
+        }
+    }
+}
+
 /// Native Rust handle owning the 3-table Mindfall MongrelDB store
-/// (plus the gated `memory_edges` table when enabled).
+/// (plus the gated `memory_edges` table and `turn_ledger_outbox` table).
 pub struct MindfallStore {
     root: PathBuf,
     db: Database,
@@ -278,6 +316,7 @@ pub struct MindfallStore {
     mutation_lock: Mutex<()>,
     id_lease_lock: Mutex<()>,
     next_id: AtomicI64,
+    next_outbox_id: AtomicI64,
     allocated_until: AtomicI64,
     id_to_rowid: Mutex<HashMap<i64, RowId>>,
     rowid_cache_hits: AtomicU64,
@@ -340,6 +379,7 @@ impl MindfallStore {
             mutation_lock: Mutex::new(()),
             id_lease_lock: Mutex::new(()),
             next_id: AtomicI64::new(initial_seq.next_id),
+            next_outbox_id: AtomicI64::new(1),
             allocated_until: AtomicI64::new(initial_seq.allocated_until),
             id_to_rowid: Mutex::new(HashMap::new()),
             rowid_cache_hits: AtomicU64::new(0),
@@ -350,6 +390,24 @@ impl MindfallStore {
 
     fn open_store(root_buf: PathBuf, db: Database) -> Result<Self> {
         let _ = db.set_history_retention_epochs(DEFAULT_HISTORY_RETENTION_EPOCHS);
+        let max_outbox_id = match Self::scan_max_outbox_id(&db) {
+            Ok(m) => m,
+            Err(MindfallError::Storage(mongreldb_core::MongrelError::PermissionDenied {
+                ..
+            })) => 0,
+            Err(_) if db.table(TURN_OUTBOX_TABLE).is_err() => {
+                // Legacy store without turn_ledger_outbox: create when permitted.
+                match db.create_table(TURN_OUTBOX_TABLE, turn_outbox_schema()) {
+                    Ok(_) => 0,
+                    Err(mongreldb_core::MongrelError::PermissionDenied { .. }) => 0,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        let next_outbox_id = max_outbox_id.checked_add(1).ok_or_else(|| {
+            MindfallError::Validation("turn_ledger_outbox ID sequence overflow on open".to_string())
+        })?;
         let seq = Self::load_or_init_id_seq(&root_buf, &db)?;
         let start_id = seq.allocated_until.max(seq.next_id);
         let next_until = start_id.checked_add(ID_LEASE_STRIDE).ok_or_else(|| {
@@ -367,6 +425,7 @@ impl MindfallStore {
             mutation_lock: Mutex::new(()),
             id_lease_lock: Mutex::new(()),
             next_id: AtomicI64::new(start_id),
+            next_outbox_id: AtomicI64::new(next_outbox_id),
             allocated_until: AtomicI64::new(next_until),
             id_to_rowid: Mutex::new(HashMap::new()),
             rowid_cache_hits: AtomicU64::new(0),
@@ -950,6 +1009,20 @@ impl MindfallStore {
     /// Atomically check active scoped duplicates/collisions under `mutation_lock` and
     /// insert `input` if no exact duplicate exists. Propagates lookup errors fail-closed.
     pub fn insert_memory_dedup(&self, input: &MemoryInput) -> Result<DedupWriteOutcome> {
+        self.insert_memory_dedup_with_outbox(input, |_| Ok(None))
+    }
+
+    /// Atomically deduplicate/check collisions and insert a memory together with an
+    /// optional pending `turn_ledger_outbox` receipt inside one transaction (Codex R7 P1-01).
+    ///
+    /// `make_outbox` is invoked only on the `Inserted` branch with the detected
+    /// `collision_id`, so duplicate hits never allocate `outbox_id`/`op_ordinal` and
+    /// colliding inserts persist the exact `collision_hint`.
+    pub fn insert_memory_dedup_with_outbox(
+        &self,
+        input: &MemoryInput,
+        make_outbox: impl FnOnce(Option<i64>) -> Result<Option<OutboxReceipt>>,
+    ) -> Result<DedupWriteOutcome> {
         let _guard = self
             .mutation_lock
             .lock()
@@ -973,7 +1046,8 @@ impl MindfallStore {
                 collision_id = Some(rec.id);
             }
         }
-        self.insert_memory_batch_locked(std::slice::from_ref(input))?;
+        let outbox = make_outbox(collision_id)?;
+        self.insert_memory_batch_locked_with_outbox(std::slice::from_ref(input), outbox.as_ref())?;
         Ok(DedupWriteOutcome::Inserted {
             id: input.id,
             collision_id,
@@ -1204,13 +1278,206 @@ impl MindfallStore {
         db.create_table(MEMORIES_TABLE, mem_schema)?;
         db.create_table(MEMORY_STATS_TABLE, memory_stats_schema())?;
         db.create_table(RECALL_TELEMETRY_TABLE, recall_telemetry_schema())?;
+        db.create_table(TURN_OUTBOX_TABLE, turn_outbox_schema())?;
         db.set_history_retention_epochs(DEFAULT_HISTORY_RETENTION_EPOCHS)?;
         Ok(())
     }
 
+    fn scan_max_outbox_id(db: &Database) -> Result<i64> {
+        let rows = db.rows_for(TURN_OUTBOX_TABLE, None)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| match r.columns.get(&outbox_col::OUTBOX_ID) {
+                Some(Value::Int64(v)) => Some(*v),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0))
+    }
+
+    fn ensure_outbox_table(&self) -> Result<()> {
+        if self.db.table(TURN_OUTBOX_TABLE).is_err() {
+            self.db
+                .create_table(TURN_OUTBOX_TABLE, turn_outbox_schema())?;
+        }
+        Ok(())
+    }
+
+    /// Allocate the next monotonic outbox receipt ID (used inside `mutation_lock`).
+    pub fn try_next_outbox_id(&self) -> Result<i64> {
+        let id = self.next_outbox_id.fetch_add(1, Ordering::SeqCst);
+        if id <= 0 || id == i64::MAX {
+            return Err(MindfallError::Validation(
+                "turn_ledger_outbox ID sequence overflow".to_string(),
+            ));
+        }
+        Ok(id)
+    }
+
+    fn build_outbox_cells(receipt: &OutboxReceipt) -> Result<Vec<(u16, Value)>> {
+        let rev_json = serde_json::to_vec(&receipt.evidence_revisions)?;
+        Ok(vec![
+            (outbox_col::OUTBOX_ID, Value::Int64(receipt.outbox_id)),
+            (
+                outbox_col::PRINCIPAL,
+                Value::Bytes(receipt.principal.as_bytes().to_vec()),
+            ),
+            (
+                outbox_col::TURN_ID,
+                Value::Bytes(receipt.turn_id.as_bytes().to_vec()),
+            ),
+            (
+                outbox_col::OP_ORDINAL,
+                Value::Int64(receipt.op_ordinal as i64),
+            ),
+            (
+                outbox_col::OP_KIND,
+                Value::Bytes(receipt.op_kind.as_bytes().to_vec()),
+            ),
+            (
+                outbox_col::PAYLOAD_SHA256,
+                Value::Bytes(receipt.payload_sha256.as_bytes().to_vec()),
+            ),
+            (
+                outbox_col::CANONICAL_PAYLOAD,
+                Value::Bytes(receipt.canonical_payload.clone()),
+            ),
+            (
+                outbox_col::MODEL_VERSION,
+                Value::Bytes(receipt.model_version.as_bytes().to_vec()),
+            ),
+            (
+                outbox_col::POLICY_GENERATION,
+                Value::Int64(receipt.policy_generation as i64),
+            ),
+            (outbox_col::EVIDENCE_REVISIONS_JSON, Value::Bytes(rev_json)),
+            (
+                outbox_col::OUTCOME_JSON,
+                Value::Bytes(receipt.outcome_json.as_bytes().to_vec()),
+            ),
+            (
+                outbox_col::RECORDED_AT_NS,
+                Value::Int64(receipt.recorded_at_ns),
+            ),
+            (outbox_col::FLUSHED, Value::Int64(0)),
+        ])
+    }
+
+    fn parse_outbox_row(row: &Row) -> Option<(RowId, OutboxReceipt)> {
+        let get_i64 = |col: u16| match row.columns.get(&col) {
+            Some(Value::Int64(v)) => Some(*v),
+            _ => None,
+        };
+        let get_bytes = |col: u16| match row.columns.get(&col) {
+            Some(Value::Bytes(b)) => Some(b.clone()),
+            _ => None,
+        };
+        let get_str = |col: u16| String::from_utf8(get_bytes(col)?).ok();
+        let rev_bytes = get_bytes(outbox_col::EVIDENCE_REVISIONS_JSON)?;
+        let evidence_revisions: Vec<(i64, i64)> = serde_json::from_slice(&rev_bytes).ok()?;
+        let op_ord_i64 = get_i64(outbox_col::OP_ORDINAL)?;
+        let policy_i64 = get_i64(outbox_col::POLICY_GENERATION)?;
+        let receipt = OutboxReceipt {
+            outbox_id: get_i64(outbox_col::OUTBOX_ID)?,
+            principal: get_str(outbox_col::PRINCIPAL)?,
+            turn_id: get_str(outbox_col::TURN_ID)?,
+            op_ordinal: u32::try_from(op_ord_i64).ok()?,
+            op_kind: get_str(outbox_col::OP_KIND)?,
+            payload_sha256: get_str(outbox_col::PAYLOAD_SHA256)?,
+            canonical_payload: get_bytes(outbox_col::CANONICAL_PAYLOAD)?,
+            model_version: get_str(outbox_col::MODEL_VERSION)?,
+            policy_generation: u64::try_from(policy_i64).ok()?,
+            evidence_revisions,
+            outcome_json: get_str(outbox_col::OUTCOME_JSON)?,
+            recorded_at_ns: get_i64(outbox_col::RECORDED_AT_NS)?,
+        };
+        Some((row.row_id, receipt))
+    }
+
+    /// Return all uncommitted-to-ledger outbox receipts (`flushed == 0`), ordered ascending by `outbox_id`.
+    pub fn pending_outbox_receipts(&self) -> Result<Vec<OutboxReceipt>> {
+        self.ensure_outbox_table()?;
+        let query = Query {
+            conditions: vec![Condition::BitmapEq {
+                column_id: outbox_col::FLUSHED,
+                value: 0i64.to_be_bytes().to_vec(),
+            }],
+            limit: None,
+            offset: 0,
+        };
+        let rows = self
+            .db
+            .query_for_current_principal(TURN_OUTBOX_TABLE, &query, None)?;
+        let mut out = Vec::new();
+        for row in &rows {
+            if let Some((_rid, r)) = Self::parse_outbox_row(row) {
+                out.push(r);
+            }
+        }
+        out.sort_by_key(|r| r.outbox_id);
+        Ok(out)
+    }
+
+    /// Mark an outbox receipt flushed (`flushed = 1`) after `TurnLedger` durably synced it.
+    pub fn mark_outbox_flushed(&self, outbox_id: i64) -> Result<()> {
+        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
+        self.ensure_outbox_table()?;
+        let query = Query {
+            conditions: vec![Condition::Range {
+                column_id: outbox_col::OUTBOX_ID,
+                lo: outbox_id,
+                hi: outbox_id,
+            }],
+            limit: Some(1),
+            offset: 0,
+        };
+        let rows = self
+            .db
+            .query_for_current_principal(TURN_OUTBOX_TABLE, &query, None)?;
+        let Some(row) = rows.first() else {
+            return Err(MindfallError::NotFound(outbox_id));
+        };
+        let mut txn = self.db.begin();
+        txn.update_many(
+            TURN_OUTBOX_TABLE,
+            vec![(row.row_id, vec![(outbox_col::FLUSHED, Value::Int64(1))])],
+        )?;
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Replay every pending (`flushed == 0`) outbox receipt in ascending `outbox_id` order
+    /// into `ledger` and mark each flushed only after durable JSONL+head sync succeeds.
+    /// Idempotent across crashes and restarts (Codex R7 P1-01).
+    pub fn reconcile_turn_ledger_outbox(
+        &self,
+        ledger: &mut crate::ledger::TurnLedger,
+    ) -> Result<usize> {
+        let pending = self.pending_outbox_receipts()?;
+        let mut flushed = 0usize;
+        for receipt in pending {
+            let oid = receipt.outbox_id;
+            ledger.record_or_replay(receipt.into_ledger_input())?;
+            self.mark_outbox_flushed(oid)?;
+            flushed += 1;
+        }
+        Ok(flushed)
+    }
+
     /// Insert a new memory and its companion `memory_stats` row atomically.
     pub fn insert_memory(&self, input: &MemoryInput) -> Result<()> {
-        self.insert_memory_batch(std::slice::from_ref(input))
+        self.insert_memory_with_outbox(input, None)
+    }
+
+    /// Insert a new memory, its `memory_stats` row, and an optional pending
+    /// `turn_ledger_outbox` receipt inside a single atomic transaction (Codex R7 P1-01).
+    pub fn insert_memory_with_outbox(
+        &self,
+        input: &MemoryInput,
+        outbox: Option<&OutboxReceipt>,
+    ) -> Result<()> {
+        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
+        self.insert_memory_batch_locked_with_outbox(std::slice::from_ref(input), outbox)
     }
 
     /// Insert a batch of memories and their companion `memory_stats` rows in a
@@ -1224,6 +1491,14 @@ impl MindfallStore {
     }
 
     fn insert_memory_batch_locked(&self, inputs: &[MemoryInput]) -> Result<()> {
+        self.insert_memory_batch_locked_with_outbox(inputs, None)
+    }
+
+    fn insert_memory_batch_locked_with_outbox(
+        &self,
+        inputs: &[MemoryInput],
+        outbox: Option<&OutboxReceipt>,
+    ) -> Result<()> {
         if inputs.is_empty() {
             return Ok(());
         }
@@ -1234,6 +1509,9 @@ impl MindfallStore {
                     input.id
                 )));
             }
+        }
+        if outbox.is_some() {
+            self.ensure_outbox_table()?;
         }
         let mut txn = self.db.begin();
         for input in inputs {
@@ -1247,6 +1525,9 @@ impl MindfallStore {
             ];
             txn.put(MEMORIES_TABLE, mem_cells)?;
             txn.put(MEMORY_STATS_TABLE, stats_cells)?;
+        }
+        if let Some(receipt) = outbox {
+            txn.put(TURN_OUTBOX_TABLE, Self::build_outbox_cells(receipt)?)?;
         }
         txn.commit()?;
         for input in inputs {
@@ -1367,6 +1648,18 @@ impl MindfallStore {
         new_input: &MemoryInput,
         ts_ns: i64,
     ) -> Result<()> {
+        self.commit_guarded_supersede_with_outbox(expected_base_id, new_input, ts_ns, None)
+    }
+
+    /// Guarded supersede variant that commits an optional pending `turn_ledger_outbox`
+    /// receipt inside the exact same transaction (Codex R7 P1-01).
+    pub fn commit_guarded_supersede_with_outbox(
+        &self,
+        expected_base_id: i64,
+        new_input: &MemoryInput,
+        ts_ns: i64,
+        outbox: Option<&OutboxReceipt>,
+    ) -> Result<()> {
         let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
         let existing_sym = self
             .get_memory(expected_base_id)?
@@ -1396,7 +1689,7 @@ impl MindfallStore {
                 first.kind, first.existing_id, first.detail
             )));
         }
-        self.supersede_memory_locked(expected_base_id, new_input, ts_ns)
+        self.supersede_memory_locked_with_outbox(expected_base_id, new_input, ts_ns, outbox)
     }
 
     /// Atomically mark `old_id` as `superseded` (`valid_to_ts = effective_ts - 1`,
@@ -1409,15 +1702,28 @@ impl MindfallStore {
     ///    `new.valid_from_ts == effective_ts` so at every nanosecond boundary exactly one
     ///    revision is valid.
     pub fn supersede_memory(&self, old_id: i64, new_input: &MemoryInput, ts_ns: i64) -> Result<()> {
-        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
-        self.supersede_memory_locked(old_id, new_input, ts_ns)
+        self.supersede_memory_with_outbox(old_id, new_input, ts_ns, None)
     }
 
-    fn supersede_memory_locked(
+    /// Supersede variant that commits an optional pending `turn_ledger_outbox` receipt
+    /// inside the exact same transaction (Codex R7 P1-01).
+    pub fn supersede_memory_with_outbox(
         &self,
         old_id: i64,
         new_input: &MemoryInput,
         ts_ns: i64,
+        outbox: Option<&OutboxReceipt>,
+    ) -> Result<()> {
+        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
+        self.supersede_memory_locked_with_outbox(old_id, new_input, ts_ns, outbox)
+    }
+
+    fn supersede_memory_locked_with_outbox(
+        &self,
+        old_id: i64,
+        new_input: &MemoryInput,
+        ts_ns: i64,
+        outbox: Option<&OutboxReceipt>,
     ) -> Result<()> {
         let existing = self
             .get_memory(old_id)?
@@ -1468,6 +1774,9 @@ impl MindfallStore {
             (stats_col::EPISODIC_UTILITY, Value::Float64(0.0)),
             (stats_col::FEEDBACK_COUNT, Value::Int64(0)),
         ];
+        if outbox.is_some() {
+            self.ensure_outbox_table()?;
+        }
 
         let mut txn = self.db.begin();
         txn.update_many(
@@ -1483,6 +1792,9 @@ impl MindfallStore {
         )?;
         txn.put(MEMORIES_TABLE, new_mem_cells)?;
         txn.put(MEMORY_STATS_TABLE, new_stats_cells)?;
+        if let Some(receipt) = outbox {
+            txn.put(TURN_OUTBOX_TABLE, Self::build_outbox_cells(receipt)?)?;
+        }
         txn.commit()?;
         self.invalidate_row_id_mapping(old_id);
         self.bump_next_id(active_new.id)?;
@@ -1492,6 +1804,17 @@ impl MindfallStore {
     /// Atomically retire an active memory (`state = "superseded"`, `valid_to_ts = effective_ts - 1`)
     /// without inserting any active replacement or open-ended tombstone row.
     pub fn retire_memory(&self, old_id: i64, ts_ns: i64) -> Result<()> {
+        self.retire_memory_with_outbox(old_id, ts_ns, None)
+    }
+
+    /// Retire variant that commits an optional pending `turn_ledger_outbox` receipt
+    /// inside the exact same transaction (Codex R7 P1-01).
+    pub fn retire_memory_with_outbox(
+        &self,
+        old_id: i64,
+        ts_ns: i64,
+        outbox: Option<&OutboxReceipt>,
+    ) -> Result<()> {
         let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
         let existing = self
             .get_memory(old_id)?
@@ -1511,6 +1834,9 @@ impl MindfallStore {
         })?;
 
         let old_row_id = self.find_memory_row_id(old_id)?;
+        if outbox.is_some() {
+            self.ensure_outbox_table()?;
+        }
         let mut txn = self.db.begin();
         txn.update_many(
             MEMORIES_TABLE,
@@ -1523,6 +1849,9 @@ impl MindfallStore {
                 ],
             )],
         )?;
+        if let Some(receipt) = outbox {
+            txn.put(TURN_OUTBOX_TABLE, Self::build_outbox_cells(receipt)?)?;
+        }
         txn.commit()?;
         self.invalidate_row_id_mapping(old_id);
         Ok(())
@@ -1858,6 +2187,9 @@ impl MindfallStore {
         self.db.table(RECALL_TELEMETRY_TABLE)?.lock().flush()?;
         if let Ok(edges) = self.db.table(MEMORY_EDGES_TABLE) {
             edges.lock().flush()?;
+        }
+        if let Ok(outbox) = self.db.table(TURN_OUTBOX_TABLE) {
+            outbox.lock().flush()?;
         }
         Ok(())
     }

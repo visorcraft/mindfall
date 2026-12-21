@@ -2,6 +2,68 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{MindfallError, Result};
 
+/// Verified Nemotron-3.5-Bolt-E4B sliding-window length in tokens for local layers.
+pub const BOLT_SLIDING_WINDOW_TOKENS: usize = 512;
+
+/// Canonical MongrelKV layer-scope presets matching `train/approach2_p58_mongrel_kv.py`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MongrelKvScope {
+    #[serde(rename = "full_0_23")]
+    Full0To23,
+    #[serde(rename = "fa_plus_22")]
+    FaPlus22,
+    #[serde(rename = "fa_5_11_17_23")]
+    Fa5To23GlobalOnly,
+    #[serde(rename = "top_17_23")]
+    Top17To23,
+    #[serde(rename = "fa_plus_top17")]
+    FaPlusTop17,
+    #[serde(rename = "donor_22_23")]
+    Donor22To23,
+}
+
+impl MongrelKvScope {
+    /// Owning decoder layer indices included in this scope, sorted ascending.
+    pub const fn layer_ids(self) -> &'static [u16] {
+        match self {
+            Self::Full0To23 => &[
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                23,
+            ],
+            Self::FaPlus22 => &[5, 11, 17, 22, 23],
+            Self::Fa5To23GlobalOnly => &[5, 11, 17, 23],
+            Self::Top17To23 => &[17, 18, 19, 20, 21, 22, 23],
+            Self::FaPlusTop17 => &[5, 11, 17, 18, 19, 20, 21, 22, 23],
+            Self::Donor22To23 => &[22, 23],
+        }
+    }
+
+    /// Returns `true` for global full-attention layers on Nemotron-3.5-Bolt-E4B (42L).
+    pub const fn is_global_layer(layer: u16) -> bool {
+        matches!(layer, 5 | 11 | 17 | 23 | 29 | 35 | 41)
+    }
+
+    /// Stable wire/report name matching Python `SCOPE_LAYERS`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full0To23 => "full_0_23",
+            Self::FaPlus22 => "fa_plus_22",
+            Self::Fa5To23GlobalOnly => "fa_5_11_17_23",
+            Self::Top17To23 => "top_17_23",
+            Self::FaPlusTop17 => "fa_plus_top17",
+            Self::Donor22To23 => "donor_22_23",
+        }
+    }
+}
+
+/// Theoretical K+V bytes per token for `(bf16, q8_g32, q4_g32)` with group size 32.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeBytesPerToken {
+    pub bf16: usize,
+    pub q8_g32: usize,
+    pub q4_g32: usize,
+}
+
 /// KV-cache geometry describing owning local/global attention layers (P4.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoltKvGeometry {
@@ -11,11 +73,12 @@ pub struct BoltKvGeometry {
     pub local_head_dim: usize,
     pub global_nkv: usize,
     pub global_head_dim: usize,
+    pub sliding_window_tokens: usize,
 }
 
 impl BoltKvGeometry {
     /// Verified Nemotron-3.5-Bolt-E4B KV geometry:
-    /// 20 local owning layers (`2 * 2 * 256 = 1,024` scalars/tok/layer) and
+    /// 20 local owning layers (`2 * 2 * 256 = 1,024` scalars/tok/layer, window 512) and
     /// 4 global owning layers (`2 * 2 * 512 = 2,048` scalars/tok/layer).
     pub const fn nemotron_bolt_e4b() -> Self {
         Self {
@@ -25,6 +88,7 @@ impl BoltKvGeometry {
             local_head_dim: 256,
             global_nkv: 2,
             global_head_dim: 512,
+            sliding_window_tokens: BOLT_SLIDING_WINDOW_TOKENS,
         }
     }
 
@@ -44,6 +108,33 @@ impl BoltKvGeometry {
     /// Donor-only KV (layers 22 local + 23 global) scalars per token.
     pub const fn donor_22_23_scalars_per_tok(&self) -> usize {
         self.local_scalars_per_layer_tok() + self.global_scalars_per_layer_tok()
+    }
+
+    /// Exact theoretical K+V bytes per token `(bf16, q8_g32, q4_g32)` matching
+    /// `compute_kv_bytes_per_token(..., group_size=32)` (FP16 scale = 2 B per group).
+    pub const fn scope_bytes_per_tok(&self, scope: MongrelKvScope) -> ScopeBytesPerToken {
+        let layers = scope.layer_ids();
+        let mut bf16 = 0usize;
+        let mut q8_g32 = 0usize;
+        let mut q4_g32 = 0usize;
+        let mut i = 0usize;
+        while i < layers.len() {
+            let n_el = if MongrelKvScope::is_global_layer(layers[i]) {
+                self.global_scalars_per_layer_tok()
+            } else {
+                self.local_scalars_per_layer_tok()
+            };
+            let n_groups = n_el.div_ceil(32);
+            bf16 += n_el * 2;
+            q8_g32 += n_el + n_groups * 2;
+            q4_g32 += n_el / 2 + n_groups * 2;
+            i += 1;
+        }
+        ScopeBytesPerToken {
+            bf16,
+            q8_g32,
+            q4_g32,
+        }
     }
 }
 

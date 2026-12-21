@@ -8,7 +8,7 @@ use mongreldb_core::query::VectorMetric;
 use mongreldb_core::{EmbeddingProvider, EmbeddingRequest, ExecutionControl, RowId};
 
 use crate::error::{MindfallError, Result};
-use crate::ledger::{LedgerRecordInput, OpIdentity, TurnLedger};
+use crate::ledger::TurnLedger;
 use crate::reranker::{LexicalSymbolReranker, RerankCandidate, Reranker};
 use crate::schema::VALID_OPEN_END;
 use crate::store::{MemoryInput, MemoryRecord, MindfallSearch, MindfallStore};
@@ -1583,38 +1583,52 @@ impl<'a> ProtocolExecutor<'a> {
         self
     }
 
-    fn record_mutation_if_enabled(
+    fn build_outbox_receipt(
         &self,
         op_kind: &str,
         canonical_payload: serde_json::Value,
         evidence_revisions: Vec<(i64, i64)>,
         outcome: &ProtocolOutcome,
-    ) -> Result<()> {
-        let Some(ref ledger_arc) = self.turn_ledger else {
-            return Ok(());
-        };
+    ) -> Result<Option<crate::store::OutboxReceipt>> {
+        if self.turn_ledger.is_none() {
+            return Ok(None);
+        }
+        use sha2::{Digest, Sha256};
         let payload_bytes = serde_json::to_vec(&canonical_payload)?;
+        let digest = Sha256::digest(&payload_bytes);
+        let mut payload_sha256 = String::with_capacity(64);
+        for b in digest {
+            payload_sha256.push_str(&format!("{b:02x}"));
+        }
         let outcome_json = serde_json::to_string(&serde_json::json!({
             "xml": outcome.to_xml(),
         }))?;
+        let outbox_id = self.store.try_next_outbox_id()?;
         let op_ordinal = self.op_ordinal.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut ledger = ledger_arc
-            .lock()
-            .map_err(|_| MindfallError::Runtime("turn ledger mutex poisoned".into()))?;
-        ledger.record_or_replay(LedgerRecordInput {
-            identity: OpIdentity {
-                principal: format!("tenant:{}", self.ctx.tenant_id),
-                turn_id: self.turn_id.clone(),
-                op_ordinal,
-            },
+        Ok(Some(crate::store::OutboxReceipt {
+            outbox_id,
+            principal: format!("tenant:{}", self.ctx.tenant_id),
+            turn_id: self.turn_id.clone(),
+            op_ordinal,
             op_kind: op_kind.to_string(),
+            payload_sha256,
             canonical_payload: payload_bytes,
             model_version: "runtime".to_string(),
             policy_generation: 1,
             evidence_revisions,
             outcome_json,
             recorded_at_ns: self.ctx.now_ns,
-        })?;
+        }))
+    }
+
+    fn flush_outbox_if_enabled(&self) -> Result<()> {
+        let Some(ref ledger_arc) = self.turn_ledger else {
+            return Ok(());
+        };
+        let mut ledger = ledger_arc
+            .lock()
+            .map_err(|_| MindfallError::Runtime("turn ledger mutex poisoned".into()))?;
+        self.store.reconcile_turn_ledger_outbox(&mut ledger)?;
         Ok(())
     }
 
@@ -2450,7 +2464,29 @@ impl<'a> ProtocolExecutor<'a> {
             superseded_by: None,
         };
         if self.ctx.dedup_on_write {
-            match self.store.insert_memory_dedup(&input)? {
+            match self
+                .store
+                .insert_memory_dedup_with_outbox(&input, |collision_id| {
+                    let inserted_outcome = ProtocolOutcome::Write {
+                        id,
+                        kind: w.kind.clone(),
+                        symbol: w.symbol.clone(),
+                        dedup_of: None,
+                        collision_hint: collision_id,
+                    };
+                    self.build_outbox_receipt(
+                        "write",
+                        serde_json::json!({
+                            "id": id,
+                            "repo_id": repo_id,
+                            "kind": w.kind,
+                            "symbol": w.symbol,
+                            "content": w.content,
+                        }),
+                        Vec::new(),
+                        &inserted_outcome,
+                    )
+                })? {
                 crate::store::DedupWriteOutcome::Duplicate(existing) => {
                     return Ok(ProtocolOutcome::Write {
                         id: existing.id,
@@ -2462,32 +2498,17 @@ impl<'a> ProtocolExecutor<'a> {
                 }
                 crate::store::DedupWriteOutcome::Inserted { id, collision_id } => {
                     self.committed_mutations.fetch_add(1, Ordering::Relaxed);
-                    let outcome = ProtocolOutcome::Write {
+                    self.flush_outbox_if_enabled()?;
+                    return Ok(ProtocolOutcome::Write {
                         id,
                         kind: w.kind.clone(),
                         symbol: w.symbol.clone(),
                         dedup_of: None,
                         collision_hint: collision_id,
-                    };
-                    self.record_mutation_if_enabled(
-                        "write",
-                        serde_json::json!({
-                            "id": id,
-                            "repo_id": repo_id,
-                            "kind": w.kind,
-                            "symbol": w.symbol,
-                            "content": w.content,
-                        }),
-                        Vec::new(),
-                        &outcome,
-                    )?;
-                    return Ok(outcome);
+                    });
                 }
             }
         }
-        self.store.insert_memory(&input)?;
-        self.committed_mutations.fetch_add(1, Ordering::Relaxed);
-
         let outcome = ProtocolOutcome::Write {
             id,
             kind: w.kind.clone(),
@@ -2495,7 +2516,7 @@ impl<'a> ProtocolExecutor<'a> {
             dedup_of: None,
             collision_hint: None,
         };
-        self.record_mutation_if_enabled(
+        let receipt = self.build_outbox_receipt(
             "write",
             serde_json::json!({
                 "id": id,
@@ -2507,6 +2528,10 @@ impl<'a> ProtocolExecutor<'a> {
             Vec::new(),
             &outcome,
         )?;
+        self.store
+            .insert_memory_with_outbox(&input, receipt.as_ref())?;
+        self.committed_mutations.fetch_add(1, Ordering::Relaxed);
+        self.flush_outbox_if_enabled()?;
         Ok(outcome)
     }
 
@@ -2552,20 +2577,11 @@ impl<'a> ProtocolExecutor<'a> {
             ingested_at: self.ctx.now_ns,
             superseded_by: None,
         };
-        if self.ctx.guarded_supersede {
-            self.store
-                .commit_guarded_supersede(s.target_id, &replacement, self.ctx.now_ns)?;
-        } else {
-            self.store
-                .supersede_memory(s.target_id, &replacement, self.ctx.now_ns)?;
-        }
-        self.committed_mutations.fetch_add(1, Ordering::Relaxed);
-
         let outcome = ProtocolOutcome::Supersede {
             old_id: s.target_id,
             new_id,
         };
-        self.record_mutation_if_enabled(
+        let receipt = self.build_outbox_receipt(
             "supersede",
             serde_json::json!({
                 "old_id": s.target_id,
@@ -2576,6 +2592,23 @@ impl<'a> ProtocolExecutor<'a> {
             vec![(s.target_id, existing.valid_from_ts)],
             &outcome,
         )?;
+        if self.ctx.guarded_supersede {
+            self.store.commit_guarded_supersede_with_outbox(
+                s.target_id,
+                &replacement,
+                self.ctx.now_ns,
+                receipt.as_ref(),
+            )?;
+        } else {
+            self.store.supersede_memory_with_outbox(
+                s.target_id,
+                &replacement,
+                self.ctx.now_ns,
+                receipt.as_ref(),
+            )?;
+        }
+        self.committed_mutations.fetch_add(1, Ordering::Relaxed);
+        self.flush_outbox_if_enabled()?;
         Ok(outcome)
     }
 
@@ -2599,15 +2632,11 @@ impl<'a> ProtocolExecutor<'a> {
             )));
         }
 
-        self.store.retire_memory(r.target_id, self.ctx.now_ns)?;
-        self.committed_mutations.fetch_add(1, Ordering::Relaxed);
-        self.committed_retires.fetch_add(1, Ordering::Relaxed);
-
         let outcome = ProtocolOutcome::Retire {
             retired_id: r.target_id,
             reason: r.reason.clone(),
         };
-        self.record_mutation_if_enabled(
+        let receipt = self.build_outbox_receipt(
             "retire",
             serde_json::json!({
                 "retired_id": r.target_id,
@@ -2617,6 +2646,11 @@ impl<'a> ProtocolExecutor<'a> {
             vec![(r.target_id, existing.valid_from_ts)],
             &outcome,
         )?;
+        self.store
+            .retire_memory_with_outbox(r.target_id, self.ctx.now_ns, receipt.as_ref())?;
+        self.committed_mutations.fetch_add(1, Ordering::Relaxed);
+        self.committed_retires.fetch_add(1, Ordering::Relaxed);
+        self.flush_outbox_if_enabled()?;
         Ok(outcome)
     }
 }

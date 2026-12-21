@@ -9,7 +9,8 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
 ## Layout
 
 - `src/schema.rs`: 3-table bi-temporal schema (`memories`, `memory_stats`,
-  `recall_telemetry`) + gated `memory_edges`.
+  `recall_telemetry`) + gated `memory_edges` + transactional
+  `turn_ledger_outbox` (`schema_id = 5`).
 - `src/store.rs`: `MindfallStore` batched ingest, atomic bi-temporal
   supersession, fail-closed single-table `SearchRequest` translation, and
   serialized `memory_stats` updates.
@@ -68,7 +69,7 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
 - `tests/`: 10-test P0 correctness suite (`p0_correctness.rs`), plus protocol,
   retrieval, runtime, embedder/ingest, Codex regression, `reranker_tests.rs`,
   and Phase 0–6 contract/sprint suites (`phase0_contract_tests.rs` through
-  `phase5_6_sprint2_tests.rs` — **`127/127` Rust tests** across `22` test targets).
+  `phase5_6_sprint2_tests.rs` — **`131/131` Rust tests** across `22` test targets).
 - `train/`: strictly offline GPU training, dataset preparation, evaluation,
   failure attribution, and GGUF export scripts (`train_retriever_150m.py`,
   `train_approach1_lora.py`, `run_online_rpo.py`, `eval_approach1.py`,
@@ -80,7 +81,7 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   `build_v3_approach1_datasets.py`, `build_v3_counterfactual_dataset.py`,
   `build_v4_approach1_datasets.py`, `build_v5_counterfactual_dataset.py`,
   `squeeze_gguf_2d.py`, `memory_protocol.py`, `test_train_suite.py` —
-  **`99/99` Python tests**; bare `python3` without Torch: `0` errors / `42`
+  **`102/102` Python tests**; bare `python3` without Torch: `0` errors / `45`
   skipped).
 - `data_scripts/`: commercial-clean, anti-leakage dataset builders and auditor.
 - `docs/`: architecture, protocol specification, verified benchmarks, and TriPi
@@ -142,13 +143,28 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   (`gemma4_text`, 42L) has `attention_k_eq_v=False` (distinct K & V),
   `scaling=1.0`, owning layers `0..23`, shared consumers `24..41`, full layers
   `[5, 11, 17, 23, 29, 35, 41]` (`head_dim=512`, `partial_rotary_factor=0.25`,
-  `rope_theta=1e6`), and donors `22` (sliding) / `23` (full). In `P5.8` v2
-  MongrelKV, do **not** tune `donor_23_only` alone (`0.08` zero-shot); `top_17_23`
-  (7 layers) is the zero-shot sweet spot (`1.00 / 0.92`, lossless fake INT8,
-  `override_b`-matching fake INT4; `same_dist` `current_a`/`swap` below oracle). Raw MongrelKV leaks `31–44/50` DiD probes when
-  forbidden docs are injected directly — DB pre-filter auth and the
-  `CrossDocSpanReader` (`0/600` `forbidden_slot_copy`) remain mandatory front
-  gates. For Approach 1 `v4.2`/`v4.3`, use `--profile v4.2` (fail-closed
+  `rope_theta=1e6`), and donors `22` (sliding, window `512`) / `23` (full). In
+  `P5.8`/`P5.7` **MongrelKV**, do **not** tune `donor_23_only` alone (`0.08`
+  zero-shot). For long-context (`> 512`-tok) multi-doc inputs, **`fa_plus_22`**
+  (`(5, 11, 17, 22, 23)`, `18,432` BF16 / `9,792` Q8 / `5,184` Q4 B/tok,
+  mirrored in Rust `MongrelKvScope::FaPlus22`) **supersedes `top_17_23`**
+  (`ansF1=0.1916` vs `0.1483` at identical bytes/tok on `p57_suite2_chat_v2_100q`,
+  matching full text-RAG `0.1904` with `0.0%` invalid citations and `0` doc
+  prompt tokens). Always enforce: (a) absolute `q_start_pos`/`self_k_start_pos`
+  `sliding_window=512` masking (bias strictly before mask; never prepend a
+  duplicate `<bos>` to `q_ids`), (b) multi-EOS stopping `{1, 50, 106}` with
+  stop-before-append, (c) safe XML evidence packing preserving `[/mem:id]` and
+  `</mem_result>`, (d) startup `d_len > 512` `full_0_23` equivalence gate
+  (`cos >= 0.995`), and (e) fail-closed `PocketEmulator384`
+  `reader_doc_proj_sha256` compatibility checking (every emulator is coupled to
+  one `reader.doc_proj` subspace — never pair `P5.3c` with `v65_2000`). Raw
+  MongrelKV leaks `31–44/50` DiD probes when forbidden docs are injected
+  directly — DB pre-filter auth and the `CrossDocSpanReader` (`0/600`
+  `forbidden_slot_copy`) remain mandatory front gates. Atomic DB-outbox
+  receipt persistence lives in `turn_ledger_outbox` (committed inside the same
+  MongrelDB transaction as memory mutations and reconciled idempotently on
+  writer open; read-only principals tolerate `PermissionDenied` on open, and
+  `--verify-ledger` remains strictly read-only). For Approach 1 `v4.2`/`v4.3`, use `--profile v4.2` (fail-closed
   `read_only_supersedes == 0`) or `--profile v4.3` (also rewrites recognized
   `mode="as_of"` queries on supersede turns to active-head `mode="hybrid"` and
   rejects non-active target headers in `audit_v4_artifacts`). Full-epoch

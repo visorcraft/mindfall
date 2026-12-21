@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{MindfallError, Result};
+use crate::kv_economics::MongrelKvScope;
 
 /// Execution transport view over one versioned logical memory page (P4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -43,6 +44,23 @@ pub struct MemoryPageManifest {
     pub position_contract: String,
     pub payload_reference: String,
     pub checksum: String,
+}
+
+impl MemoryPageManifest {
+    /// Fail closed unless `layer_set` matches the exact sorted layer IDs for `scope`.
+    pub fn validate_mongrel_kv_scope(&self, scope: MongrelKvScope) -> Result<()> {
+        let expected = scope.layer_ids();
+        if self.layer_set.as_slice() != expected {
+            return Err(MindfallError::Validation(format!(
+                "page {} layer_set {:?} does not match MongrelKvScope::{} ({:?})",
+                self.payload_reference,
+                self.layer_set,
+                scope.as_str(),
+                expected
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Immutable payload bundle associated with a `MemoryPageManifest` (P4.3).

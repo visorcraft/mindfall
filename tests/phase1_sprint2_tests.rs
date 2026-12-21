@@ -1507,5 +1507,164 @@ fn p13_ledger_failure_after_commit_still_enforces_retire_cap_and_refreshes_snaps
         "3rd record must remain active because cap=2 still holds"
     );
 
+    // Outbox must retain both committed-but-unflushed retire receipts across the ledger outage.
+    assert_eq!(store.pending_outbox_receipts().unwrap().len(), 2);
+
     let _ = std::fs::remove_dir(&lock_path);
+
+    // Reconcile heals TurnLedger durably and is idempotent on repeat calls.
+    let mut healed_ledger = mindfall::ledger::TurnLedger::open(dir.path(), None).unwrap();
+    assert_eq!(
+        store
+            .reconcile_turn_ledger_outbox(&mut healed_ledger)
+            .unwrap(),
+        2
+    );
+    assert!(store.pending_outbox_receipts().unwrap().is_empty());
+    assert_eq!(
+        store
+            .reconcile_turn_ledger_outbox(&mut healed_ledger)
+            .unwrap(),
+        0
+    );
+    let (rep, head_ok) =
+        mindfall::ledger::TurnLedger::verify_existing_dir(dir.path(), None).unwrap();
+    assert!(head_ok);
+    assert_eq!(rep.entries_verified, 2);
+}
+
+#[test]
+fn p13_atomic_outbox_write_and_hmac_crash_recovery() {
+    use mindfall::capability::CapabilityKey;
+    use mindfall::ledger::TurnLedger;
+    use mindfall::store::OutboxReceipt;
+
+    let dir = tempdir().unwrap();
+    let key = CapabilityKey::from_bytes([0x42; 32]);
+    let payload = br#"{"id":1,"note":"crash-safe"}"#.to_vec();
+    let payload_sha256 = mindfall::memory_page::sha256_bytes_hex(&payload);
+
+    {
+        let store = MindfallStore::create(dir.path(), 16).unwrap();
+        let id = store.try_next_memory_id().unwrap();
+        let outbox_id = store.try_next_outbox_id().unwrap();
+        let receipt = OutboxReceipt {
+            outbox_id,
+            principal: "tenant:1".into(),
+            turn_id: "crash_t1".into(),
+            op_ordinal: 1,
+            op_kind: "write".into(),
+            payload_sha256: payload_sha256.clone(),
+            canonical_payload: payload.clone(),
+            model_version: "runtime".into(),
+            policy_generation: 1,
+            evidence_revisions: Vec::new(),
+            outcome_json: r#"{"xml":"<mem_write_ok id=\"1\"/>"}"#.into(),
+            recorded_at_ns: 500,
+        };
+        store
+            .insert_memory_with_outbox(
+                &MemoryInput {
+                    id,
+                    tenant_id: 1,
+                    repo_id: 1,
+                    state: "active".into(),
+                    memory_kind: "note".into(),
+                    origin_lineage_id: id,
+                    symbol_path: "crash/item.md".into(),
+                    content: "crash-safe".into(),
+                    dense_vec: None,
+                    sparse_terms: encode_boosted_sparse_terms("crash-safe", 2.5),
+                    valid_from_ts: 500,
+                    valid_to_ts: VALID_OPEN_END,
+                    ingested_at: 500,
+                    superseded_by: None,
+                },
+                Some(&receipt),
+            )
+            .unwrap();
+        // Simulated crash before TurnLedger flush: DB has memory + pending outbox row.
+        assert_eq!(store.pending_outbox_receipts().unwrap().len(), 1);
+    }
+
+    // Reopen store and reconcile into a fresh HMAC-anchored TurnLedger.
+    let store = MindfallStore::open(dir.path()).unwrap();
+    assert_eq!(store.pending_outbox_receipts().unwrap().len(), 1);
+    let mut ledger = TurnLedger::open(dir.path(), Some(key.clone())).unwrap();
+    assert_eq!(store.reconcile_turn_ledger_outbox(&mut ledger).unwrap(), 1);
+    assert!(store.pending_outbox_receipts().unwrap().is_empty());
+    assert_eq!(store.reconcile_turn_ledger_outbox(&mut ledger).unwrap(), 0);
+
+    let (rep, head_ok) = TurnLedger::verify_existing_dir(dir.path(), Some(key)).unwrap();
+    assert!(head_ok);
+    assert_eq!(rep.entries_verified, 1);
+}
+
+#[test]
+fn p13_dedup_skips_outbox_and_collision_records_hint() {
+    use mindfall::ledger::{TurnLedger, TURN_LEDGER_FILENAME};
+    use std::sync::{atomic::AtomicU32, Arc, Mutex};
+
+    let dir = tempdir().unwrap();
+    let emb = Arc::new(HashEmbeddingProvider::new(16));
+    let store = MindfallStore::create(dir.path(), 16).unwrap();
+    let ledger = Arc::new(Mutex::new(TurnLedger::open(dir.path(), None).unwrap()));
+    let ord = Arc::new(AtomicU32::new(0));
+    let exec = ProtocolExecutor::new(
+        &store,
+        Some(emb),
+        ProtocolContext {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 600,
+            allow_mutations: true,
+            dedup_on_write: true,
+            ..Default::default()
+        },
+    )
+    .with_turn_ledger(Some(ledger), "dedup_t1", Arc::clone(&ord));
+
+    let first = exec
+        .execute_span(r#"<mem_write kind="note" symbol="cfg/a.md">alpha</mem_write>"#)
+        .unwrap();
+    let first_id = match first {
+        ProtocolOutcome::Write { id, .. } => id,
+        other => panic!("expected Write, got {other:?}"),
+    };
+    assert_eq!(ord.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    // Exact duplicate must NOT allocate op_ordinal or emit a new outbox/ledger entry.
+    let dup = exec
+        .execute_span(r#"<mem_write kind="note" symbol="cfg/a.md">alpha</mem_write>"#)
+        .unwrap();
+    match dup {
+        ProtocolOutcome::Write { dedup_of, .. } => assert_eq!(dedup_of, Some(first_id)),
+        other => panic!("expected duplicate Write, got {other:?}"),
+    }
+    assert_eq!(ord.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(store.pending_outbox_receipts().unwrap().is_empty());
+
+    // Colliding content on same (kind, symbol) MUST record the exact collision_hint XML.
+    let col = exec
+        .execute_span(r#"<mem_write kind="note" symbol="cfg/a.md">beta</mem_write>"#)
+        .unwrap();
+    match col {
+        ProtocolOutcome::Write { collision_hint, .. } => {
+            assert_eq!(collision_hint, Some(first_id))
+        }
+        other => panic!("expected colliding Write, got {other:?}"),
+    }
+    assert_eq!(ord.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert!(store.pending_outbox_receipts().unwrap().is_empty());
+
+    let (rep, head_ok) = TurnLedger::verify_existing_dir(dir.path(), None).unwrap();
+    assert!(head_ok);
+    assert_eq!(rep.entries_verified, 2);
+
+    let raw = std::fs::read_to_string(dir.path().join(TURN_LEDGER_FILENAME)).unwrap();
+    let last_line = raw.lines().last().unwrap();
+    assert!(
+        last_line.contains(&format!("collision_hint=\\\\\\\"existing_id={first_id}")),
+        "expected collision_hint attribute in flushed ledger entry, got: {last_line}"
+    );
 }

@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 use std::fs;
 
-use mindfall::kv_economics::{estimate_kv_storage, rebase_partial_rope_key, BoltKvGeometry};
+use mindfall::kv_economics::{
+    estimate_kv_storage, rebase_partial_rope_key, BoltKvGeometry, MongrelKvScope,
+    BOLT_SLIDING_WINDOW_TOKENS,
+};
 use mindfall::literal_vm::{
     execute_literal_vm, extract_write_side_literals, AuthorizedLiteralSource, LiteralSlotKind,
     LiteralVmOp,
@@ -325,4 +328,79 @@ fn p56_write_side_literal_extraction_and_literal_vm_exact_copy_fail_closed() {
     .unwrap();
     assert!(abst.abstained);
     assert!(abst.text.is_none());
+}
+
+#[test]
+fn p45_mongrel_kv_scope_parity_and_manifest_scope_validation() {
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    assert_eq!(geom.sliding_window_tokens, BOLT_SLIDING_WINDOW_TOKENS);
+    assert_eq!(geom.sliding_window_tokens, 512);
+
+    assert_eq!(MongrelKvScope::FaPlus22.layer_ids(), &[5, 11, 17, 22, 23]);
+    assert_eq!(
+        MongrelKvScope::Fa5To23GlobalOnly.layer_ids(),
+        &[5, 11, 17, 23]
+    );
+    assert_eq!(
+        MongrelKvScope::Top17To23.layer_ids(),
+        &[17, 18, 19, 20, 21, 22, 23]
+    );
+
+    let fa_plus = geom.scope_bytes_per_tok(MongrelKvScope::FaPlus22);
+    assert_eq!(
+        (fa_plus.bf16, fa_plus.q8_g32, fa_plus.q4_g32),
+        (18_432, 9_792, 5_184)
+    );
+    let fa_only = geom.scope_bytes_per_tok(MongrelKvScope::Fa5To23GlobalOnly);
+    assert_eq!(
+        (fa_only.bf16, fa_only.q8_g32, fa_only.q4_g32),
+        (16_384, 8_704, 4_608)
+    );
+    let full = geom.scope_bytes_per_tok(MongrelKvScope::Full0To23);
+    assert_eq!(
+        (full.bf16, full.q8_g32, full.q4_g32),
+        (57_344, 30_464, 16_128)
+    );
+    let top17 = geom.scope_bytes_per_tok(MongrelKvScope::Top17To23);
+    assert_eq!(
+        (top17.bf16, top17.q8_g32, top17.q4_g32),
+        (18_432, 9_792, 5_184)
+    );
+
+    let manifest = MemoryPageManifest {
+        memory_id: 1,
+        revision_id: 1,
+        parent_id: None,
+        lineage_id: 1,
+        principal_scope: (1, 1),
+        policy_generation: 1,
+        transaction_generation: 1,
+        valid_from_ts: 0,
+        valid_to_ts: i64::MAX,
+        content_hash: sha256_bytes_hex(b"ok"),
+        source_byte_ranges: vec![(0, 2)],
+        tokenizer_fingerprint: "tok".into(),
+        token_ids: vec![1, 2],
+        byte_token_map: vec![(0, 1), (1, 2)],
+        embedder_fingerprint: "emb".into(),
+        representation_kind: "mongrel_kv".into(),
+        model_fingerprint: "bolt".into(),
+        adapter_fingerprint: None,
+        layer_set: vec![5, 11, 17, 22, 23],
+        shape: vec![5, 2],
+        dtype: "bf16".into(),
+        quantization: "none".into(),
+        position_contract: "abs".into(),
+        payload_reference: "p_scope_1".into(),
+        checksum: "0".repeat(64),
+    };
+    manifest
+        .validate_mongrel_kv_scope(MongrelKvScope::FaPlus22)
+        .unwrap();
+    assert!(manifest
+        .validate_mongrel_kv_scope(MongrelKvScope::Top17To23)
+        .is_err());
+    assert!(manifest
+        .validate_mongrel_kv_scope(MongrelKvScope::Fa5To23GlobalOnly)
+        .is_err());
 }

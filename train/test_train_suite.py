@@ -5288,6 +5288,31 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         ov_c = p53.verify_pocket_reader_compatibility({"reader_doc_proj_sha256": fp1}, r2, allow_unmatched=True)
         self.assertFalse(ov_c["matched"])
 
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_p57_adapter_path_cli_and_fail_closed_validation(self) -> None:
+        import approach2_p57_dual_channel as p57
+
+        args = p57.build_arg_parser().parse_args(
+            ["--output-dir", "/tmp/p57_out", "--adapter-path", "/tmp/my_adapter"]
+        )
+        self.assertEqual(args.adapter_path, "/tmp/my_adapter")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "nope"
+            with self.assertRaises(FileNotFoundError):
+                p57.validate_and_hash_adapter_dir(str(missing))
+
+            ad = Path(tmp) / "ad"
+            ad.mkdir()
+            (ad / "adapter_config.json").write_text("{}", encoding="utf-8")
+            with self.assertRaises(FileNotFoundError):
+                p57.validate_and_hash_adapter_dir(str(ad))
+
+            (ad / "adapter_model.safetensors").write_bytes(b"fake-weights")
+            ap, sha = p57.validate_and_hash_adapter_dir(str(ad))
+            self.assertEqual(ap, ad)
+            self.assertEqual(len(sha), 64)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -11,7 +11,8 @@ use mindfall::recall_bridge::{
 use mindfall::runtime::HashEmbeddingProvider;
 use mindfall::schema::VALID_OPEN_END;
 use mindfall::segmented_kv::{
-    build_segmented_attention_mask, validate_segmented_layout, KvSegmentKind, KvSegmentSpan,
+    build_segmented_attention_mask, build_segmented_attention_mask_with_window,
+    can_attend_with_window, validate_segmented_layout, KvSegmentKind, KvSegmentSpan,
 };
 use mindfall::store::{MemoryInput, MindfallStore};
 use mindfall::tokenizer::encode_boosted_sparse_terms;
@@ -324,4 +325,75 @@ fn p62_adaptive_router_fail_closed_invariants() {
             ExecutionRoute::ExplicitAuditPath
         );
     }
+}
+
+#[test]
+fn p46_segmented_kv_sliding_window_truncation_and_fail_closed() {
+    let seg_sys = KvSegmentSpan {
+        kind: KvSegmentKind::System,
+        token_start: 0,
+        token_len: 10,
+    };
+    let seg_ev = KvSegmentSpan {
+        kind: KvSegmentKind::EvidenceBlock {
+            memory_id: 7,
+            principal_id: 1,
+        },
+        token_start: 10,
+        token_len: 520,
+    };
+    let seg_gen = KvSegmentSpan {
+        kind: KvSegmentKind::Generation,
+        token_start: 530,
+        token_len: 4,
+    };
+    // Exactly at distance 511 -> allowed; at distance 512 -> masked out.
+    assert!(can_attend_with_window(
+        &seg_gen,
+        &seg_ev,
+        530,
+        19,
+        Some(512)
+    ));
+    assert!(!can_attend_with_window(
+        &seg_gen,
+        &seg_ev,
+        530,
+        18,
+        Some(512)
+    ));
+    assert!(can_attend_with_window(&seg_gen, &seg_ev, 530, 18, None));
+    assert!(!can_attend_with_window(
+        &seg_gen,
+        &seg_sys,
+        530,
+        0,
+        Some(512)
+    ));
+    assert!(can_attend_with_window(&seg_gen, &seg_sys, 530, 0, None));
+
+    // Zero window fails closed.
+    assert!(
+        build_segmented_attention_mask_with_window(&[seg_sys, seg_ev, seg_gen], 1, Some(0))
+            .is_err()
+    );
+
+    // Small window mask enforces q_pos - k_pos < win everywhere.
+    let small = vec![
+        KvSegmentSpan {
+            kind: KvSegmentKind::System,
+            token_start: 0,
+            token_len: 3,
+        },
+        KvSegmentSpan {
+            kind: KvSegmentKind::Generation,
+            token_start: 3,
+            token_len: 3,
+        },
+    ];
+    let mask = build_segmented_attention_mask_with_window(&small, 1, Some(2)).unwrap();
+    assert!(mask[5][5]);
+    assert!(mask[5][4]);
+    assert!(!mask[5][3]);
+    assert!(!mask[5][0]);
 }

@@ -1668,7 +1668,13 @@ fn main() {
             }
         };
         let turn_ledger = match TurnLedger::open(&db_path, anchor_key) {
-            Ok(l) => Arc::new(std::sync::Mutex::new(l)),
+            Ok(mut l) => {
+                if let Err(e) = store.reconcile_turn_ledger_outbox(&mut l) {
+                    eprintln!("failed to reconcile turn ledger outbox: {e}");
+                    process::exit(1);
+                }
+                Arc::new(std::sync::Mutex::new(l))
+            }
             Err(e) => {
                 eprintln!("failed to open turn ledger: {e}");
                 process::exit(1);
@@ -1737,7 +1743,13 @@ fn main() {
             }
         };
         match TurnLedger::open(&db_path, anchor_key) {
-            Ok(l) => Some(Arc::new(std::sync::Mutex::new(l))),
+            Ok(mut l) => {
+                if let Err(e) = store.reconcile_turn_ledger_outbox(&mut l) {
+                    eprintln!("failed to reconcile turn ledger outbox: {e}");
+                    process::exit(1);
+                }
+                Some(Arc::new(std::sync::Mutex::new(l)))
+            }
             Err(e) => {
                 eprintln!("failed to open turn ledger: {e}");
                 process::exit(1);

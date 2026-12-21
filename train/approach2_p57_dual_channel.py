@@ -156,6 +156,26 @@ NO_MEMORY_SYSTEM_PROMPT = (
 )
 
 
+def validate_and_hash_adapter_dir(adapter_path: str) -> Tuple[Path, str]:
+    """Validate a PEFT LoRA adapter directory fail-closed and return `(path, weights_sha256)`."""
+    import hashlib
+
+    ap = Path(adapter_path)
+    if not ap.is_dir():
+        raise FileNotFoundError(f"Adapter directory does not exist: {ap}")
+    cfg_path = ap / "adapter_config.json"
+    weights_path = ap / "adapter_model.safetensors"
+    if not cfg_path.is_file():
+        raise FileNotFoundError(f"Missing adapter_config.json in adapter directory: {ap}")
+    if not weights_path.is_file():
+        raise FileNotFoundError(f"Missing adapter_model.safetensors in adapter directory: {ap}")
+    h = hashlib.sha256()
+    with weights_path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return ap, h.hexdigest()
+
+
 def build_paired_chat_token_ids(
     tokenizer: Any,
     doc_txt: str,
@@ -1761,6 +1781,14 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
         ).to(device).eval()
     else:
         base_model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
+    adapter_meta: Optional[Dict[str, str]] = None
+    if args.adapter_path:
+        ap, adapter_sha256 = validate_and_hash_adapter_dir(args.adapter_path)
+        print(f"[p57] Merging PEFT adapter {ap} (sha256={adapter_sha256[:16]}...) into base model...", flush=True)
+        from peft import PeftModel
+
+        base_model = PeftModel.from_pretrained(base_model, str(ap)).merge_and_unload().to(device).eval()
+        adapter_meta = {"adapter_path": str(ap), "adapter_sha256": adapter_sha256}
     for p in base_model.parameters():
         p.requires_grad_(False)
     d_model = int(getattr(getattr(cfg, "text_config", cfg), "hidden_size", 2560))
@@ -1849,6 +1877,8 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
     report: Dict[str, Any] = {
         "version": "p5.7_front_gated_dual_channel_v2",
         "model": args.model,
+        "adapter_path": adapter_meta["adapter_path"] if adapter_meta else None,
+        "adapter_sha256": adapter_meta["adapter_sha256"] if adapter_meta else None,
         "pocket_ckpt": str(args.pocket_ckpt) if args.pocket_ckpt else None,
         "reader_ckpt": str(args.reader_ckpt),
         "pocket_reader_compat": pocket_reader_compat,
@@ -2096,6 +2126,7 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Approach 2 P5.7 End-to-End Front-Gated Dual-Channel Eval")
     p.add_argument("--model", default="nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16")
+    p.add_argument("--adapter-path", default="", help="Optional PEFT LoRA adapter dir merged into base model before MongrelKV hook installation")
     p.add_argument("--pocket-ckpt", default="")
     p.add_argument("--reader-ckpt", default="")
     p.add_argument("--eval-same", default="")

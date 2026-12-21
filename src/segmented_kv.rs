@@ -58,14 +58,23 @@ pub fn validate_segmented_layout(segments: &[KvSegmentSpan], req_principal: i64)
 /// - `System`/`Query` attend only to `System`/`Query`.
 /// - `EvidenceBlock` attends only to `System`, `Query`, and its *own* block (no cross-block bleed).
 /// - `Generation` attends to `System`, `Query`, all authorized `EvidenceBlock`s, and prior `Generation`.
-pub fn can_attend(
+///
+/// When `sliding_window` is `Some(win)`, tokens strictly older than `win - 1` steps
+/// (`q_pos - k_pos >= win`) are masked out.
+pub fn can_attend_with_window(
     query_seg: &KvSegmentSpan,
     key_seg: &KvSegmentSpan,
     q_pos: usize,
     k_pos: usize,
+    sliding_window: Option<usize>,
 ) -> bool {
     if k_pos > q_pos {
         return false;
+    }
+    if let Some(win) = sliding_window {
+        if win == 0 || q_pos - k_pos >= win {
+            return false;
+        }
     }
     match (query_seg.kind, key_seg.kind) {
         (
@@ -83,11 +92,35 @@ pub fn can_attend(
     }
 }
 
+pub fn can_attend(
+    query_seg: &KvSegmentSpan,
+    key_seg: &KvSegmentSpan,
+    q_pos: usize,
+    k_pos: usize,
+) -> bool {
+    can_attend_with_window(query_seg, key_seg, q_pos, k_pos, None)
+}
+
 /// Materialize the `[total_tokens][total_tokens]` causal segmented attention mask (P4.6).
 pub fn build_segmented_attention_mask(
     segments: &[KvSegmentSpan],
     req_principal: i64,
 ) -> Result<Vec<Vec<bool>>> {
+    build_segmented_attention_mask_with_window(segments, req_principal, None)
+}
+
+/// Materialize the `[total_tokens][total_tokens]` causal segmented attention mask with an
+/// optional sliding-window limit (fails closed when `sliding_window == Some(0)`).
+pub fn build_segmented_attention_mask_with_window(
+    segments: &[KvSegmentSpan],
+    req_principal: i64,
+    sliding_window: Option<usize>,
+) -> Result<Vec<Vec<bool>>> {
+    if sliding_window == Some(0) {
+        return Err(MindfallError::Validation(
+            "sliding_window must be >= 1 when specified".to_string(),
+        ));
+    }
     let total = validate_segmented_layout(segments, req_principal)?;
     let mut owner: Vec<&KvSegmentSpan> = Vec::with_capacity(total);
     for seg in segments {
@@ -98,7 +131,7 @@ pub fn build_segmented_attention_mask(
     let mut mask = vec![vec![false; total]; total];
     for q in 0..total {
         for k in 0..=q {
-            mask[q][k] = can_attend(owner[q], owner[k], q, k);
+            mask[q][k] = can_attend_with_window(owner[q], owner[k], q, k, sliding_window);
         }
     }
     Ok(mask)

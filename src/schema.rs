@@ -8,6 +8,7 @@ pub const MEMORIES_TABLE: &str = "memories";
 pub const MEMORY_STATS_TABLE: &str = "memory_stats";
 pub const RECALL_TELEMETRY_TABLE: &str = "recall_telemetry";
 pub const MEMORY_EDGES_TABLE: &str = "memory_edges";
+pub const TURN_OUTBOX_TABLE: &str = "turn_ledger_outbox";
 
 /// Open-interval upper bound for currently valid bi-temporal memories.
 pub const VALID_OPEN_END: i64 = i64::MAX;
@@ -59,6 +60,22 @@ pub mod edge_col {
     pub const VALID_FROM_TS: u16 = 8;
     pub const VALID_TO_TS: u16 = 9;
     pub const INGESTED_AT: u16 = 10;
+}
+
+pub mod outbox_col {
+    pub const OUTBOX_ID: u16 = 1;
+    pub const PRINCIPAL: u16 = 2;
+    pub const TURN_ID: u16 = 3;
+    pub const OP_ORDINAL: u16 = 4;
+    pub const OP_KIND: u16 = 5;
+    pub const PAYLOAD_SHA256: u16 = 6;
+    pub const CANONICAL_PAYLOAD: u16 = 7;
+    pub const MODEL_VERSION: u16 = 8;
+    pub const POLICY_GENERATION: u16 = 9;
+    pub const EVIDENCE_REVISIONS_JSON: u16 = 10;
+    pub const OUTCOME_JSON: u16 = 11;
+    pub const RECORDED_AT_NS: u16 = 12;
+    pub const FLUSHED: u16 = 13;
 }
 
 fn col_def(id: u16, name: &str, ty: TypeId, flags: ColumnFlags) -> ColumnDef {
@@ -423,6 +440,71 @@ pub fn memory_edges_schema() -> Schema {
                 options: IndexOptions::default(),
             },
         ],
+        colocation: vec![],
+        constraints: Default::default(),
+        clustered: false,
+    }
+}
+
+/// Transactional outbox table storing pending `TurnLedger` receipts committed
+/// atomically inside the same MongrelDB transaction as memory mutations (Codex R7 P1-01).
+pub fn turn_outbox_schema() -> Schema {
+    let pk = ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY);
+    let req = ColumnFlags::empty();
+    Schema {
+        schema_id: 5,
+        columns: vec![
+            col_def(outbox_col::OUTBOX_ID, "outbox_id", TypeId::Int64, pk),
+            col_def(outbox_col::PRINCIPAL, "principal", TypeId::Bytes, req),
+            col_def(outbox_col::TURN_ID, "turn_id", TypeId::Bytes, req),
+            col_def(outbox_col::OP_ORDINAL, "op_ordinal", TypeId::Int64, req),
+            col_def(outbox_col::OP_KIND, "op_kind", TypeId::Bytes, req),
+            col_def(
+                outbox_col::PAYLOAD_SHA256,
+                "payload_sha256",
+                TypeId::Bytes,
+                req,
+            ),
+            col_def(
+                outbox_col::CANONICAL_PAYLOAD,
+                "canonical_payload",
+                TypeId::Bytes,
+                req,
+            ),
+            col_def(
+                outbox_col::MODEL_VERSION,
+                "model_version",
+                TypeId::Bytes,
+                req,
+            ),
+            col_def(
+                outbox_col::POLICY_GENERATION,
+                "policy_generation",
+                TypeId::Int64,
+                req,
+            ),
+            col_def(
+                outbox_col::EVIDENCE_REVISIONS_JSON,
+                "evidence_revisions_json",
+                TypeId::Bytes,
+                req,
+            ),
+            col_def(outbox_col::OUTCOME_JSON, "outcome_json", TypeId::Bytes, req),
+            col_def(
+                outbox_col::RECORDED_AT_NS,
+                "recorded_at_ns",
+                TypeId::TimestampNanos,
+                req,
+            ),
+            col_def(outbox_col::FLUSHED, "flushed", TypeId::Int64, req),
+        ],
+        indexes: vec![IndexDef {
+            name: "idx_outbox_flushed".into(),
+            column_id: outbox_col::FLUSHED,
+            kind: IndexKind::Bitmap,
+            predicate: None,
+            options: IndexOptions::default(),
+        }],
         colocation: vec![],
         constraints: Default::default(),
         clustered: false,
