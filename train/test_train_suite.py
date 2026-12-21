@@ -5314,11 +5314,23 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 p57.validate_and_hash_adapter_dir(str(ad))
 
-            (ad / "adapter_model.safetensors").write_bytes(b"fake-weights")
+            # Minimal valid safetensors file (8-byte LE header len + JSON header + 2B tensor body)
+            hdr = json.dumps({"model.layers.0.self_attn.q_proj.lora_A.weight": {"dtype": "F16", "shape": [1], "data_offsets": [0, 2]}}).encode("utf-8")
+            valid_st = len(hdr).to_bytes(8, "little") + hdr + b"\x00\x00"
+            (ad / "adapter_model.safetensors").write_bytes(valid_st)
             ap, sha, cfg_sha = p57.validate_and_hash_adapter_dir(str(ad))
             self.assertEqual(ap, ad)
             self.assertEqual(len(sha), 64)
             self.assertEqual(len(cfg_sha), 64)
+
+            # P1-07: Malformed/truncated safetensors headers MUST fail closed.
+            (ad / "adapter_model.safetensors").write_bytes(b"fake-weights")
+            with self.assertRaises(ValueError):
+                p57.validate_and_hash_adapter_dir(str(ad))
+            (ad / "adapter_model.safetensors").write_bytes(b"\x02\x00\x00\x00\x00\x00\x00\x00{}")
+            with self.assertRaises(ValueError):
+                p57.validate_and_hash_adapter_dir(str(ad))
+            (ad / "adapter_model.safetensors").write_bytes(valid_st)
 
             # Reject multimodal target_modules fail closed
             (ad / "adapter_config.json").write_text(
@@ -5388,11 +5400,61 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertNotIn('op="error"', ex_retry["doc_txt"])
         self.assertEqual(ex_retry["answer"], "Value is sym_alpha=42 [mem:9].")
 
-        # P2-10: copied-symbol extraction excludes XML headers and matches real identifiers/numbers.
-        syms = mkv_lora._extract_copied_symbols(ex_retry["doc_txt"], ex_retry["answer"])
+        # P2-06: copied-symbol extraction excludes XML headers and prose words like "the"/"and".
+        syms = mkv_lora._extract_copied_symbols(
+            ex_retry["doc_txt"] + " the and with", ex_retry["answer"] + " the and with"
+        )
         self.assertIn("sym_alpha", syms)
         self.assertIn("42", syms)
         self.assertNotIn("query", syms)
+        self.assertNotIn("the", syms)
+        self.assertNotIn("and", syms)
+
+        # P1-02 / Codex R10B P1-06: cited [mem:ID] must map to a complete matched block.
+        self.assertTrue(mkv_lora._all_cited_ids_retained('[mem:9] ok [/mem:9]', "val [mem:9]"))
+        self.assertFalse(mkv_lora._all_cited_ids_retained('[mem:9] ok [/mem:9]', "val [mem:12]"))
+        self.assertFalse(mkv_lora._all_cited_ids_retained("", "val [mem:9]"))
+        self.assertFalse(
+            mkv_lora._all_cited_ids_retained('[mem:9] mentions [mem:42] inline [/mem:9]', "val [mem:42]")
+        )
+        self.assertFalse(
+            mkv_lora._all_cited_ids_retained('[mem:9] unclosed', "val [mem:9]")
+        )
+
+        # Codex R10B P1-05: CF eligibility rejects missing split/tenant on non-gold consumed docs, unknown condition, and truncated gold_doc_id.
+        with tempfile.TemporaryDirectory() as cftd:
+            cf_p = Path(cftd) / "cf.jsonl"
+            bank_p = Path(cftd) / "bank.jsonl"
+            bank_rec = {"id": 10, "content": "x", "symbol_path": "s", "state": "active", "revision": "rev_b", "split": "train", "tenant_id": 1}
+            dist_rec = {"id": 11, "content": "d", "symbol_path": "sd", "state": "active", "revision": "rev_b", "split": "train", "tenant_id": 1}
+            # Missing split on non-gold consumed doc must fail closed in _extract_cf_examples.
+            bad_split = dict(dist_rec); bad_split.pop("split")
+            bank_p.write_text(json.dumps(bank_rec) + "\n" + json.dumps(bad_split) + "\n", encoding="utf-8")
+            cf_p.write_text(json.dumps({"id": "r1", "condition": "override_b", "question": "q?", "eligible_ids": [10, 11], "gold_doc_id": 10, "answer": "a", "split": "train"}) + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                mkv_lora._extract_cf_examples(cf_p, bank_p)
+            # Missing tenant_id on non-gold consumed doc must fail closed in _extract_cf_examples.
+            bad_ten = dict(dist_rec); bad_ten.pop("tenant_id")
+            bank_p.write_text(json.dumps(bank_rec) + "\n" + json.dumps(bad_ten) + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                mkv_lora._extract_cf_examples(cf_p, bank_p)
+            # Unrecognized condition must fail.
+            bank_p.write_text(json.dumps(bank_rec) + "\n", encoding="utf-8")
+            cf_p.write_text(json.dumps({"id": "r2", "condition": "mystery_cond", "question": "q?", "eligible_ids": [10], "gold_doc_id": 10, "answer": "a", "split": "train"}) + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                mkv_lora._extract_cf_examples(cf_p, bank_p)
+            # gold_doc_id beyond consumed slice [:5] must fail.
+            bank_many = [dict(bank_rec, id=100 + i) for i in range(6)]
+            bank_p.write_text("".join(json.dumps(r) + "\n" for r in bank_many), encoding="utf-8")
+            cf_p.write_text(json.dumps({"id": "r3", "condition": "override_b", "question": "q?", "eligible_ids": [100, 101, 102, 103, 104, 105], "gold_doc_id": 105, "answer": "a", "split": "train"}) + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                mkv_lora._extract_cf_examples(cf_p, bank_p)
+
+        # P1-03: missing CF path & invalid cf_mix_ratio fail closed.
+        with self.assertRaises(FileNotFoundError):
+            mkv_lora.build_mongrel_kv_sft_examples([], cf_train_path=Path("/nonexistent/cf.jsonl"))
+        with self.assertRaises(ValueError):
+            mkv_lora.build_mongrel_kv_sft_examples([], cf_mix_ratio=1.0)
 
         with tempfile.TemporaryDirectory() as tmp:
             args = mkv_lora.build_arg_parser().parse_args(
@@ -5402,6 +5464,158 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             self.assertEqual(rep["status"], "ok")
             self.assertGreater(rep["weight_norm_delta"], 0.0)
             self.assertEqual(len(rep["losses"]), 2)
+
+    def test_p57_bootstrap_ci_alignment_and_significance(self) -> None:
+        import compute_p57_bootstrap_ci as bci
+
+        traces = {
+            "base": {
+                f"q{i}": {
+                    "arm": "base",
+                    "id": f"q{i}",
+                    "score": {
+                        "domain": "git_evolution",
+                        "sym_f1": 0.2,
+                        "ans_f1": 0.2,
+                        "abstain_correct": 0.0,
+                    },
+                    "diagnostics": {"invalid_citation": False, "malformed_citation": True},
+                }
+                for i in range(20)
+            },
+            "cand": {
+                f"q{i}": {
+                    "arm": "cand",
+                    "id": f"q{i}",
+                    "score": {
+                        "domain": "git_evolution",
+                        "sym_f1": 0.5,
+                        "ans_f1": 0.4,
+                        "abstain_correct": 1.0,
+                    },
+                    "diagnostics": {"invalid_citation": False, "malformed_citation": False},
+                }
+                for i in range(20)
+            },
+        }
+        rep = bci.compute_report(traces, baseline_arm="base", n_boot=500, seed=7)
+        ans = rep["comparisons"]["cand"]["metrics"]["answer_token_f1"]
+        self.assertEqual(ans["n"], 20)
+        self.assertAlmostEqual(ans["delta"], 0.2, places=4)
+        self.assertAlmostEqual(ans["macro_cand_mean"], 0.4, places=4)
+        self.assertAlmostEqual(ans["macro_base_mean"], 0.2, places=4)
+        self.assertGreater(ans["ci_low"], 0.0)
+        self.assertLess(ans["p_two_sided"], 0.01)
+        mal = rep["comparisons"]["cand"]["metrics"]["malformed_citation_rate"]
+        self.assertAlmostEqual(mal["delta"], -1.0, places=4)
+        self.assertEqual(mal["cand0_base1"], 20)
+        self.assertEqual(mal["cand1_base0"], 0)
+        self.assertLess(mal["mcnemar_p_two_sided"], 0.001)
+        md = bci.format_markdown_table(rep)
+        self.assertIn("`cand`", md)
+        # Codex R10B Nit: reject nonpositive bootstrap counts & keep full precision floats.
+        with self.assertRaises(ValueError):
+            bci.compute_report(traces, baseline_arm="base", n_boot=0, seed=7)
+        with self.assertRaises(ValueError):
+            bci.paired_bootstrap_delta([1.0, 0.0], [0.0, 1.0], n_boot=-5)
+
+    def test_mkkv_v1_python_codec_roundtrip_and_negative_checks(self) -> None:
+        import numpy as np
+        import export_mongrel_kv_golden as eg
+
+        rng = np.random.default_rng(123)
+        scope = "fa_plus_22"
+        n_tok = 3
+        layers_kv = {}
+        for lid in eg.SCOPE_LAYERS_MAP[scope]:
+            hd = 512 if lid in eg.GLOBAL_LAYERS else 256
+            k = rng.normal(0.0, 0.5, size=(n_tok, eg.BOLT_KV_HEADS, hd)).astype(np.float32)
+            v = rng.normal(0.0, 0.5, size=(n_tok, eg.BOLT_KV_HEADS, hd)).astype(np.float32)
+            layers_kv[lid] = (k, v)
+
+        overhead = eg.MKKV_HEADER_BYTES + len(eg.SCOPE_LAYERS_MAP[scope]) * eg.MKKV_LAYER_DESC_BYTES
+        for quant, exp_bpt, tol in [
+            ("bf16", 18432, 0.02),
+            ("int8_g32", 9792, 0.03),
+            ("int4_g32", 5184, 0.45),
+        ]:
+            blob = eg.encode_mkkv_v1(scope=scope, quant=quant, n_tokens=n_tok, layers_kv=layers_kv)
+            self.assertEqual(len(blob), overhead + n_tok * exp_bpt)
+            dec = eg.decode_mkkv_v1(blob)
+            self.assertEqual(dec["scope"], scope)
+            self.assertEqual(dec["quant"], quant)
+            self.assertEqual(dec["n_tokens"], n_tok)
+            for lid, (k_orig, v_orig) in layers_kv.items():
+                k_dec, v_dec = dec["layers"][lid]
+                self.assertLess(float(np.max(np.abs(k_orig - k_dec))), tol)
+                self.assertLess(float(np.max(np.abs(v_orig - v_dec))), tol)
+            with self.assertRaises(ValueError):
+                eg.decode_mkkv_v1(blob[:-1])
+            with self.assertRaises(ValueError):
+                eg.decode_mkkv_v1(blob + b"\x00")
+            with self.assertRaises(ValueError):
+                eg.decode_mkkv_v1(b"BAD!" + blob[4:])
+
+        # Codex R10B P2-01: forged descriptor lengths (e.g. 1-byte INT4 K payload) must fail closed.
+        int4_blob = bytearray(eg.encode_mkkv_v1(scope=scope, quant="int4_g32", n_tokens=n_tok, layers_kv=layers_kv))
+        # Layer 0 desc sits right after 20-byte header: <HHBBIIII (k_len at offset +6, v_len at +10).
+        import struct
+        orig_lid, orig_hd, orig_g, orig_r, orig_kl, orig_vl, orig_ksl, orig_vsl = struct.unpack_from(
+            eg.MKKV_LAYER_DESC_FMT, int4_blob, eg.MKKV_HEADER_BYTES
+        )
+        struct.pack_into(
+            eg.MKKV_LAYER_DESC_FMT, int4_blob, eg.MKKV_HEADER_BYTES,
+            orig_lid, orig_hd, orig_g, orig_r, 1, orig_vl, orig_ksl, orig_vsl
+        )
+        with self.assertRaises(ValueError):
+            eg.decode_mkkv_v1(bytes(int4_blob))
+
+        with tempfile.TemporaryDirectory() as td:
+            res = eg.run_synthetic_self_test(Path(td))
+            self.assertEqual(res["scope"], "fa_plus_22")
+            self.assertTrue((Path(td) / "golden_synth_fa_plus_22_int8.manifest.json").is_file())
+            self.assertTrue((Path(td) / "golden_synth_fa_plus_22_int8.lat").is_file())
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_safetensors_descriptor_validation_rejects_null_entry(self) -> None:
+        # Codex R10B P2-03: safetensors header {"x": null} must fail closed.
+        with tempfile.TemporaryDirectory() as std:
+            import approach2_p57_dual_channel as p57
+            ap = Path(std) / "bad_adapter"
+            ap.mkdir()
+            (ap / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "target_modules": ["q_proj"]}), encoding="utf-8")
+            bad_hdr = b'{"x":null}'
+            (ap / "adapter_model.safetensors").write_bytes(len(bad_hdr).to_bytes(8, "little") + bad_hdr)
+            with self.assertRaises(ValueError):
+                p57.validate_and_hash_adapter_dir(str(ap))
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_p58_and_mkv_lora_new_cli_args(self) -> None:
+        import approach2_p58_mongrel_kv as p58
+        import train_approach2_mongrel_kv_lora as mkv_lora
+
+        args58 = p58.build_arg_parser().parse_args([
+            "--model", "m",
+            "--adapter-path", "/tmp/ad",
+            "--train-data", "t",
+            "--eval-same", "s",
+            "--eval-ood", "o",
+            "--bank-data", "b",
+            "--output-dir", "/tmp/out",
+        ])
+        self.assertEqual(args58.adapter_path, "/tmp/ad")
+
+        self.assertEqual(mkv_lora._parse_quantize_kv_bits("8,4"), (8, 4))
+        self.assertEqual(mkv_lora._parse_quantize_kv_bits("8, 8"), (8,))
+        with self.assertRaises(ValueError):
+            mkv_lora._parse_quantize_kv_bits("2")
+        args_l = mkv_lora.build_arg_parser().parse_args([
+            "--init-adapter", "/tmp/init",
+            "--quantize-kv-bits", "8,4",
+            "--output-dir", "/tmp/out",
+        ])
+        self.assertEqual(args_l.init_adapter, "/tmp/init")
+        self.assertEqual(args_l.quantize_kv_bits, "8,4")
 
 
 if __name__ == "__main__":

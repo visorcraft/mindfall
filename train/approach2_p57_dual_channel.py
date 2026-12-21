@@ -187,23 +187,77 @@ def validate_and_hash_adapter_dir(adapter_path: str) -> Tuple[Path, str, str]:
         if any(fb in target_modules for fb in forbidden):
             raise ValueError(f"Adapter target_modules regex references forbidden multimodal module {target_modules!r}")
     cfg_sha256 = hashlib.sha256(cfg_bytes).hexdigest()
-    # Inspect safetensors tensor keys when valid safetensors header is present (Codex R9 P1-10).
+    # P1-07: Fail closed on malformed/empty safetensors headers; stream SHA-256 without loading full file into RAM.
+    file_size = weights_path.stat().st_size
+    if file_size < 10:
+        raise ValueError(f"Adapter safetensors file too small ({file_size} B): {weights_path}")
+    with weights_path.open("rb") as wf:
+        raw_head = wf.read(8)
+        if len(raw_head) != 8:
+            raise ValueError(f"Failed to read safetensors header length: {weights_path}")
+        hdr_len = int.from_bytes(raw_head, "little")
+        if hdr_len < 2 or hdr_len > 16 * 1024 * 1024 or 8 + hdr_len > file_size:
+            raise ValueError(
+                f"Invalid safetensors header length {hdr_len} for file size {file_size}: {weights_path}"
+            )
+        hdr_bytes = wf.read(hdr_len)
     try:
-        raw_head = weights_path.read_bytes()[:8]
-        if len(raw_head) == 8:
-            hdr_len = int.from_bytes(raw_head, "little")
-            if 2 <= hdr_len <= 16 * 1024 * 1024 and hdr_len + 8 <= weights_path.stat().st_size:
-                with weights_path.open("rb") as wf:
-                    wf.seek(8)
-                    hdr_json = json.loads(wf.read(hdr_len).decode("utf-8"))
-                if isinstance(hdr_json, dict):
-                    for key in hdr_json:
-                        if key == "__metadata__":
-                            continue
-                        if any(fb in key for fb in forbidden):
-                            raise ValueError(f"Adapter weights contain forbidden multimodal tensor {key!r}")
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        pass
+        hdr_json = json.loads(hdr_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Malformed safetensors JSON header in {weights_path}: {exc}") from exc
+    if not isinstance(hdr_json, dict):
+        raise ValueError(f"Safetensors header must be a JSON object: {weights_path}")
+    tensor_keys = [k for k in hdr_json if k != "__metadata__"]
+    if not tensor_keys:
+        raise ValueError(f"Safetensors file contains zero tensors: {weights_path}")
+    # Codex R10B P2-03: validate every tensor descriptor (dict/dtype/shape/data_offsets/non-overlap).
+    dtype_bytes_map = {
+        "BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1,
+        "I16": 2, "U16": 2, "F16": 2, "BF16": 2,
+        "I32": 4, "U32": 4, "F32": 4,
+        "I64": 8, "U64": 8, "F64": 8,
+    }
+    data_region_len = file_size - 8 - hdr_len
+    spans: List[Tuple[int, int, str]] = []
+    for key in tensor_keys:
+        if any(fb in key for fb in forbidden):
+            raise ValueError(f"Adapter weights contain forbidden multimodal tensor {key!r}")
+        meta = hdr_json[key]
+        if not isinstance(meta, dict):
+            raise ValueError(f"Safetensors entry {key!r} must be a JSON object in {weights_path}")
+        dt = meta.get("dtype")
+        if not isinstance(dt, str) or dt not in dtype_bytes_map:
+            raise ValueError(f"Safetensors entry {key!r} invalid dtype {dt!r} in {weights_path}")
+        shape = meta.get("shape")
+        if not isinstance(shape, list) or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in shape):
+            raise ValueError(f"Safetensors entry {key!r} invalid shape {shape!r} in {weights_path}")
+        offsets = meta.get("data_offsets")
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or any(isinstance(o, bool) or not isinstance(o, int) or o < 0 for o in offsets)
+        ):
+            raise ValueError(f"Safetensors entry {key!r} invalid data_offsets {offsets!r} in {weights_path}")
+        start, end = offsets[0], offsets[1]
+        if start > end or end > data_region_len:
+            raise ValueError(
+                f"Safetensors entry {key!r} data_offsets [{start}, {end}] out of range [0, {data_region_len}] in {weights_path}"
+            )
+        n_el = 1
+        for d in shape:
+            n_el *= d
+        exp_len = n_el * dtype_bytes_map[dt]
+        if (end - start) != exp_len:
+            raise ValueError(
+                f"Safetensors entry {key!r} byte length {end - start} != expected {exp_len} for {dt} {shape}"
+            )
+        spans.append((start, end, key))
+    spans.sort()
+    prev_end = 0
+    for start, end, key in spans:
+        if start < prev_end:
+            raise ValueError(f"Safetensors entry {key!r} overlaps previous tensor at byte {start} < {prev_end}")
+        prev_end = end
     h = hashlib.sha256()
     with weights_path.open("rb") as f:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
@@ -1456,8 +1510,8 @@ def _run_locked_120_suite(
         prp_tmp.write_text(json.dumps(partial, indent=2) + "\n", encoding="utf-8")
         prp_tmp.replace(prp)
 
-    # Single-pass per query so MongrelKV doc pages are extracted ONCE and shared
-    # across all evaluated scopes, optional fake-INT8, and dual-channel fallback.
+    # Per-query loop: extracts each requested scope independently with CUDA sync
+    # so standalone KV-build timings remain accurate (Codex R8 P2-06 / R10A).
     for q_idx, item in enumerate(prepared):
         gold = item["gold"]
         q_txt = item["q_txt"]
@@ -1689,7 +1743,9 @@ def _run_locked_120_suite(
             acc_standalone_lats[arm_name].append(standalone_ms)
             acc_channels[arm_name][ch] += 1
             sc = _score_locked_answer(gold, pred)
-            diag = compute_prediction_diagnostics(pred, item["retained_hit_ids"], gen_details)
+            # P2-07: ungrounded mem_off answers have no retained citations allowlist.
+            diag_allowlist = [] if arm_mode == "mem_off" else item["retained_hit_ids"]
+            diag = compute_prediction_diagnostics(pred, diag_allowlist, gen_details)
             acc_scores[arm_name].append(sc)
             acc_diags[arm_name].append(diag)
             trace_rows.append({

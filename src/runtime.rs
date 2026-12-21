@@ -16,6 +16,7 @@ use mongreldb_core::{
 };
 use xxhash_rust::xxh3::xxh3_64;
 
+use crate::contracts::EmbedderFingerprint;
 use crate::error::{MindfallError, Result};
 use crate::ledger::TurnLedger;
 use crate::literal_handoff::{
@@ -88,6 +89,23 @@ impl HashEmbeddingProvider {
             vec[0] = 1.0;
         }
         vec
+    }
+
+    /// Representation-compatibility fingerprint for `HashEmbeddingProvider` (P0.5, R10B P2-06).
+    pub fn fingerprint(&self) -> EmbedderFingerprint {
+        EmbedderFingerprint {
+            provider_id: self.provider_id().to_string(),
+            model_id: self.model_id().to_string(),
+            model_version: self.model_version().to_string(),
+            weights_sha256: None,
+            tokenizer_sha256: None,
+            preprocessing_version: self.preprocessing_version().to_string(),
+            pooling: "xxh3-bag-of-tokens".to_string(),
+            dimension: self.dim,
+            normalization: "l2".to_string(),
+            max_seq_len: 0,
+            sparse_scheme: "mindfall-boosted-sparse-v1".to_string(),
+        }
     }
 }
 

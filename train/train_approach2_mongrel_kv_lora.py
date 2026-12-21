@@ -57,6 +57,7 @@ try:
         extract_doc_kv_pages_from_ids,
     )
     from approach2_v5_literal_channel import validate_v5_row_eligibility
+    from eval_approach1 import extract_expected_symbols
     from train_approach1_lora import (
         DEFAULT_PRIMARY_MODEL,
         MODEL_PRESETS,
@@ -82,6 +83,7 @@ except ImportError:
         extract_doc_kv_pages_from_ids,
     )
     from approach2_v5_literal_channel import validate_v5_row_eligibility
+    from eval_approach1 import extract_expected_symbols
     from train_approach1_lora import (
         DEFAULT_PRIMARY_MODEL,
         MODEL_PRESETS,
@@ -166,8 +168,6 @@ def _extract_from_sft_row(row: Dict[str, Any]) -> Optional[Dict[str, str]]:
 
     if not answer:
         return None
-    if len(answer) > 4000:
-        answer = answer[:4000].rstrip()
 
     return {
         "question": user_txt,
@@ -189,21 +189,61 @@ def _extract_cf_examples(
                 bank[int(rec["id"])] = rec
 
     rows = list(iter_jsonl(cf_train_path))
+    if rows and not bank:
+        raise ValueError("Counterfactual bank is required and must be non-empty when cf_train_path has rows")
     if bank:
         validate_v5_row_eligibility(rows, bank, expected_split="train")
 
+    positive_conds = frozenset({"current_a", "historical_a", "override_b"})
+    abstain_conds = frozenset({"retire_b", "unauthorized", "neg_unrelated_doc"})
     examples: List[Dict[str, str]] = []
     for row in rows:
         cond = str(row.get("condition") or "")
+        if cond not in positive_conds and cond not in abstain_conds:
+            raise ValueError(f"Counterfactual row id={row.get('id')} has unrecognized condition={cond!r}")
         q_txt = str(row.get("question") or "").strip()
         if not q_txt:
             continue
         eligible_ids = [int(x) for x in (row.get("eligible_ids") or [])]
-        docs: List[str] = []
-        for did in eligible_ids[:5]:
+        is_abstain = cond in abstain_conds or bool(row.get("expect_abstain"))
+        if not is_abstain and not eligible_ids:
+            raise ValueError(f"Positive counterfactual row id={row.get('id')} cond={cond!r} missing eligible_ids")
+        # Codex R10B P1-05: fail-closed check on EVERY consumed doc (explicit split, tenant, state)
+        # and verify gold_doc_id remains inside the consumed slice for positive rows.
+        consumed_ids = eligible_ids[:5]
+        if not is_abstain:
+            gold_id = row.get("gold_doc_id")
+            if gold_id is None or int(gold_id) not in consumed_ids:
+                raise ValueError(
+                    f"Positive counterfactual row id={row.get('id')} cond={cond!r} gold_doc_id={gold_id!r} not in consumed eligible_ids={consumed_ids}"
+                )
+        for did in consumed_ids:
             rec = bank.get(did)
             if not rec:
-                continue
+                raise ValueError(f"Counterfactual row id={row.get('id')} references missing eligible doc id={did}")
+            if rec.get("split") != "train":
+                raise ValueError(
+                    f"Counterfactual row id={row.get('id')} cond={cond!r} references non-train eligible doc id={did} (split={rec.get('split')!r})"
+                )
+            tid_raw = rec.get("tenant_id")
+            if isinstance(tid_raw, bool) or tid_raw is None or int(tid_raw) != 1:
+                raise ValueError(
+                    f"Counterfactual row id={row.get('id')} cond={cond!r} references unauthorized/missing tenant doc id={did} (tenant_id={tid_raw!r})"
+                )
+            state = str(rec.get("state") or "")
+            if cond in ("current_a", "historical_a"):
+                if state not in ("active", "superseded"):
+                    raise ValueError(
+                        f"Counterfactual row id={row.get('id')} cond={cond!r} doc id={did} invalid state={state!r}"
+                    )
+            elif cond == "override_b":
+                if state != "active":
+                    raise ValueError(
+                        f"Counterfactual row id={row.get('id')} cond={cond!r} doc id={did} must be active (got {state!r})"
+                    )
+        docs: List[str] = []
+        for did in consumed_ids:
+            rec = bank[did]
             content = str(rec.get("content") or "").strip()
             sym = str(rec.get("symbol_path") or "")
             if content:
@@ -253,23 +293,80 @@ def build_mongrel_kv_sft_examples(
     rng.shuffle(sft_rows)
 
     cf_rows: List[Dict[str, str]] = []
-    if cf_train_path is not None and cf_train_path.is_file() and cf_mix_ratio > 0.0:
-        cf_rows = _extract_cf_examples(cf_train_path, cf_bank_path)
-        rng.shuffle(cf_rows)
+    if cf_mix_ratio < 0.0 or cf_mix_ratio >= 1.0:
+        if cf_mix_ratio == 1.0 and not sft_rows and max_examples:
+            pass
+        else:
+            raise ValueError(
+                f"cf_mix_ratio must satisfy 0.0 <= cf_mix_ratio < 1.0 (got {cf_mix_ratio})"
+            )
+    if cf_train_path is not None:
+        if not cf_train_path.is_file():
+            raise FileNotFoundError(f"Counterfactual train file does not exist: {cf_train_path}")
+        if cf_bank_path is not None and not cf_bank_path.is_file():
+            raise FileNotFoundError(f"Counterfactual bank file does not exist: {cf_bank_path}")
+        if cf_mix_ratio > 0.0:
+            cf_rows = _extract_cf_examples(cf_train_path, cf_bank_path)
+            if not cf_rows:
+                raise ValueError(f"Counterfactual train file yielded zero usable rows: {cf_train_path}")
+            rng.shuffle(cf_rows)
 
     if max_examples is not None and max_examples > 0:
         n_cf = min(len(cf_rows), int(round(max_examples * cf_mix_ratio))) if cf_rows else 0
         n_sft = max(0, max_examples - n_cf)
-        mixed = sft_rows[:n_sft] + cf_rows[:n_cf]
+        picked_sft = sft_rows[:n_sft]
+        picked_cf = cf_rows[:n_cf]
+        mixed = picked_sft + picked_cf
     elif cf_rows:
-        target_cf = int(round(len(sft_rows) * cf_mix_ratio / max(1e-6, 1.0 - cf_mix_ratio)))
-        picked_cf = (cf_rows * ((target_cf // max(1, len(cf_rows))) + 1))[:target_cf]
-        mixed = sft_rows + picked_cf
+        if not sft_rows:
+            picked_sft = []
+            picked_cf = list(cf_rows)
+        else:
+            picked_sft = list(sft_rows)
+            target_cf = int(round(len(sft_rows) * cf_mix_ratio / (1.0 - cf_mix_ratio)))
+            picked_cf = (cf_rows * ((target_cf // max(1, len(cf_rows))) + 1))[:target_cf]
+        mixed = picked_sft + picked_cf
     else:
-        mixed = sft_rows
+        picked_sft = list(sft_rows)
+        picked_cf = []
+        mixed = picked_sft
 
+    print(
+        f"[mkv-lora] Dataset mix: sft={len(picked_sft)} cf={len(picked_cf)} total={len(mixed)} "
+        f"(cf_mix_ratio={cf_mix_ratio})"
+    )
     rng.shuffle(mixed)
     return mixed
+
+
+_MEM_CITE_ID_RE = re.compile(r"\[mem:(\d+)\]")
+_MEM_TAG_RE = re.compile(r"\[(/?)mem:(\d+)(?:\b[^\]]*)?\]")
+
+
+def _extract_complete_mem_block_ids(doc_txt: str) -> set[str]:
+    """Extract IDs strictly from complete top-level `[mem:ID...]...[/mem:ID]` blocks (Codex R10B P1-06)."""
+    retained: set[str] = set()
+    open_id: Optional[str] = None
+    for m in _MEM_TAG_RE.finditer(doc_txt or ""):
+        is_close = m.group(1) == "/"
+        mid = m.group(2)
+        if not is_close:
+            if open_id is None:
+                open_id = mid
+        else:
+            if open_id is not None and mid == open_id:
+                retained.add(open_id)
+                open_id = None
+    return retained
+
+
+def _all_cited_ids_retained(safe_doc: str, answer: str) -> bool:
+    """Codex R10B P1-06: ensure every `[mem:ID]` citation maps to a complete retained block."""
+    cited = set(_MEM_CITE_ID_RE.findall(answer or ""))
+    if not cited:
+        return True
+    retained = _extract_complete_mem_block_ids(safe_doc or "")
+    return cited.issubset(retained)
 
 
 def _pack_doc_txt_safely(tokenizer: Any, doc_txt: str, max_doc_tokens: int) -> Optional[str]:
@@ -300,19 +397,22 @@ def _pack_doc_txt_safely(tokenizer: Any, doc_txt: str, max_doc_tokens: int) -> O
     return f'<mem_result op="query" mode="hybrid" count="{len(kept)}">\n' + "\n".join(kept) + "\n</mem_result>"
 
 
+_NUMERIC_LITERAL_RE = re.compile(r"\b\d{2,}\b")
+
+
 def _extract_copied_symbols(doc_txt: str, answer: str) -> List[str]:
-    """Return exact identifier/numeric literals appearing in both retained evidence body and answer (P2-10)."""
+    """Return exact code/numeric symbols appearing in both retained evidence body and answer (P2-06)."""
     if not doc_txt or not answer:
         return []
     blocks = MEM_HIT_BLOCK_RE.findall(doc_txt)
     evidence_body = "\n".join(blocks) if blocks else doc_txt
     # Strip `[mem:...]` attribute headers so headers/XML do not pollute symbol matching.
     evidence_body = re.sub(r"\[/?mem:[^\]]*\]", " ", evidence_body)
-    doc_syms = set(SYMBOL_TOKEN_RE.findall(evidence_body))
-    if not doc_syms:
+    ans_syms = set(extract_expected_symbols(answer)) | set(_NUMERIC_LITERAL_RE.findall(answer))
+    if not ans_syms:
         return []
-    copied = [s for s in dict.fromkeys(SYMBOL_TOKEN_RE.findall(answer)) if s in doc_syms]
-    return copied
+    doc_syms = set(extract_expected_symbols(evidence_body)) | set(_NUMERIC_LITERAL_RE.findall(evidence_body))
+    return [s for s in sorted(ans_syms) if (s in doc_syms or s in evidence_body)]
 
 
 def _compute_weighted_ce_loss_with_offsets(
@@ -541,7 +641,7 @@ def run_synthetic_smoke(args: argparse.Namespace) -> Dict[str, Any]:
             ["8443"],
             2.5,
         )
-        assert loss is not None and math.isfinite(float(loss))
+        assert loss is not None and math.isfinite(float(loss.detach()))
         loss.backward()
         opt.step()
         losses.append(float(loss.detach()))
@@ -603,34 +703,58 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    base_model = AutoModelForCausalLM.from_pretrained(
-        args.model,
-        dtype=dtype,
-        device_map="auto" if device.type == "cuda" else None,
-        trust_remote_code=False,
-    )
-    if device.type != "cuda":
-        base_model.to(device)
+    # P0-02: Match P5.7/P5.8 conditional-generation loader + explicit eager attention on single device.
+    from transformers import AutoConfig
+    cfg = AutoConfig.from_pretrained(args.model)
+    arch_list = getattr(cfg, "architectures", None) or []
+    if any("ConditionalGeneration" in a for a in arch_list):
+        from transformers import AutoModelForImageTextToText
+
+        base_model = AutoModelForImageTextToText.from_pretrained(
+            args.model, dtype=dtype, attn_implementation="eager"
+        ).to(device)
+    else:
+        base_model = AutoModelForCausalLM.from_pretrained(
+            args.model, dtype=dtype, attn_implementation="eager"
+        ).to(device)
     base_model.config.use_cache = False
 
-    # Language-only LoRA targeting using the exact regex convention from train_approach1_lora.py (P1-10).
-    target_modules = resolve_lora_target_modules(base_model, MODEL_PRESETS["nemotron-bolt-e4b"])
-    lora_cfg = LoraConfig(
-        r=args.lora_r,
-        lora_alpha=args.lora_alpha,
-        lora_dropout=args.lora_dropout,
-        bias="none",
-        task_type="CAUSAL_LM",
-        target_modules=target_modules,
-    )
-    peft_model = get_peft_model(base_model, lora_cfg)
+    # Language-only LoRA targeting (or warm-start from --init-adapter).
+    init_adapter_meta: Dict[str, Any] = {}
+    if getattr(args, "init_adapter", ""):
+        from peft import PeftModel
+        from approach2_p57_dual_channel import validate_and_hash_adapter_dir
+
+        ap, w_sha, c_sha = validate_and_hash_adapter_dir(args.init_adapter)
+        print(f"[mkv-lora] Warm-starting trainable LoRA from {ap} (weights_sha256={w_sha[:12]}...)")
+        peft_model = PeftModel.from_pretrained(base_model, str(ap), is_trainable=True)
+        init_adapter_meta = {
+            "init_adapter": str(ap),
+            "init_adapter_weights_sha256": w_sha,
+            "init_adapter_config_sha256": c_sha,
+        }
+    else:
+        target_modules = resolve_lora_target_modules(base_model, MODEL_PRESETS["nemotron-bolt-e4b"])
+        lora_cfg = LoraConfig(
+            r=args.lora_r,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=args.lora_dropout,
+            bias="none",
+            task_type="CAUSAL_LM",
+            target_modules=target_modules,
+        )
+        peft_model = get_peft_model(base_model, lora_cfg)
     peft_model.print_trainable_parameters()
+
+    q_bits_pool = _parse_quantize_kv_bits(getattr(args, "quantize_kv_bits", "8"))
 
     for pname, param in peft_model.named_parameters():
         if param.requires_grad and any(bad in pname for bad in MULTIMODAL_FROZEN_PREFIXES):
             raise RuntimeError(f"Forbidden multimodal parameter became trainable: {pname}")
 
     layers = _find_decoder_layers(peft_model)
+    if len(layers) < 24:
+        raise RuntimeError(f"[mkv-lora] Expected >= 24 decoder layers for Bolt E4B, got {len(layers)}")
     controller = MongrelKvController(
         layers=layers,
         apply_rotary_fn=mg4.apply_rotary_pos_emb,
@@ -694,15 +818,19 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     ex_idx = 0
     step_losses: List[float] = []
     skip_reasons: Counter[str] = Counter()
+    quantize_kv_bit_counts: Counter[str] = Counter()
+    consecutive_empty_windows = 0
+    completed_steps = 0
 
     peft_model.train()
-    for step in range(max_steps):
-        cur_lr = _lr_for_step(step)
+    while completed_steps < max_steps:
+        cur_lr = _lr_for_step(completed_steps)
         for pg in optimizer.param_groups:
             pg["lr"] = cur_lr
 
         optimizer.zero_grad(set_to_none=True)
-        pending_losses: List[Any] = []
+        valid_count = 0
+        accum_loss_val = 0.0
 
         for _ in range(grad_accum):
             if ex_idx >= len(examples):
@@ -715,6 +843,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 safe_doc = _pack_doc_txt_safely(tokenizer, ex["doc_txt"], args.max_doc_tokens)
                 if safe_doc is None:
                     skip_reasons["doc_unfit"] += 1
+                    continue
+                # Codex R10B P1-06: always validate cited [mem:ID] blocks even when safe_doc is empty.
+                if not _all_cited_ids_retained(safe_doc, ex["answer"]):
+                    skip_reasons["cited_block_truncated"] += 1
                     continue
                 if safe_doc:
                     d_ids, q_ids = build_paired_chat_token_ids(tokenizer, safe_doc, ex["question"])
@@ -735,8 +867,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 skip_reasons["empty_answer"] += 1
                 continue
             max_ans = args.max_qa_tokens - len(q_ids) - 1
-            ans_ids = ans_ids[:max_ans] + [int(eos_tok)]
-            ans_offsets = ans_offsets[:max_ans]
+            # P2-05: skip overlong targets instead of inserting an artificial mid-sentence EOS.
+            if len(ans_ids) > max_ans:
+                skip_reasons["answer_truncated"] += 1
+                continue
+            ans_ids = ans_ids + [int(eos_tok)]
             qa_ids = q_ids + ans_ids
 
             if d_ids:
@@ -747,7 +882,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     )
                 peft_model.train()
                 if args.quantize_kv_prob > 0.0 and rng.random() < args.quantize_kv_prob:
-                    doc_kv = _quantize_pages(doc_kv, scope_layers, 8)
+                    q_bits = rng.choice(q_bits_pool)
+                    doc_kv = _quantize_pages(doc_kv, scope_layers, q_bits)
+                    quantize_kv_bit_counts[f"int{q_bits}"] += 1
+                else:
+                    quantize_kv_bit_counts["bf16"] += 1
                 controller.set_concat_kv(doc_kv, scope_layers, target_device=device)
                 pos_ids = torch.arange(d_len, d_len + len(qa_ids), dtype=torch.long, device=device).unsqueeze(0)
                 copied_syms = _extract_copied_symbols(safe_doc, ex["answer"])
@@ -758,50 +897,75 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
 
             input_ids = torch.tensor([qa_ids], dtype=torch.long, device=device)
             cache_pos = torch.arange(0, len(qa_ids), dtype=torch.long, device=device)
-            out = peft_model(
-                input_ids=input_ids,
-                position_ids=pos_ids,
-                cache_position=cache_pos,
-                use_cache=False,
-            )
-            loss = _compute_weighted_ce_loss_with_offsets(
-                torch,
-                out.logits,
-                qa_ids,
-                ex["answer"],
-                ans_offsets,
-                len(q_ids),
-                copied_syms,
-                args.symbol_loss_weight,
-            )
-            controller.set_off()
-            if loss is None or not math.isfinite(float(loss.detach())):
-                skip_reasons["non_finite_or_empty_loss"] += 1
-                continue
-            pending_losses.append(loss)
+            out = None
+            loss = None
+            try:
+                out = peft_model(
+                    input_ids=input_ids,
+                    position_ids=pos_ids,
+                    cache_position=cache_pos,
+                    use_cache=False,
+                )
+                loss = _compute_weighted_ce_loss_with_offsets(
+                    torch,
+                    out.logits,
+                    qa_ids,
+                    ex["answer"],
+                    ans_offsets,
+                    len(q_ids),
+                    copied_syms,
+                    args.symbol_loss_weight,
+                )
+                if loss is None or not math.isfinite(float(loss.detach())):
+                    skip_reasons["non_finite_or_empty_loss"] += 1
+                    continue
+                # P0-01: Immediate backward frees this microbatch graph before next forward!
+                accum_loss_val += float(loss.detach())
+                loss.backward()
+                valid_count += 1
+            finally:
+                controller.set_off()
+                del out, loss
 
-        if not pending_losses:
+        if valid_count == 0:
+            consecutive_empty_windows += 1
+            if consecutive_empty_windows >= 32:
+                raise RuntimeError(
+                    f"[mkv-lora] {consecutive_empty_windows} consecutive empty accumulation windows! skip_reasons={dict(skip_reasons)}"
+                )
             continue
-        # Normalize strictly by actual valid accumulation count (N-03).
-        denom = float(len(pending_losses))
-        accum_loss_val = 0.0
-        for loss in pending_losses:
-            (loss / denom).backward()
-            accum_loss_val += float(loss.detach())
-        torch.nn.utils.clip_grad_norm_(trainable_params, args.grad_clip)
+        consecutive_empty_windows = 0
+
+        # Normalize accumulated gradients strictly by actual valid microbatch count.
+        inv_denom = 1.0 / float(valid_count)
+        for p in trainable_params:
+            if p.grad is not None:
+                p.grad.mul_(inv_denom)
+        # Codex R10B P2-04: discard accumulation windows with non-finite gradients cleanly.
+        try:
+            torch.nn.utils.clip_grad_norm_(
+                trainable_params, args.grad_clip, error_if_nonfinite=True
+            )
+        except RuntimeError as exc:
+            if "non-finite" in str(exc).lower() or "nonfinite" in str(exc).lower() or "inf" in str(exc).lower() or "nan" in str(exc).lower():
+                skip_reasons["non_finite_grad_norm"] += 1
+                optimizer.zero_grad(set_to_none=True)
+                continue
+            raise
         optimizer.step()
 
-        mean_loss = accum_loss_val / denom
+        completed_steps += 1
+        mean_loss = accum_loss_val / float(valid_count)
         step_losses.append(mean_loss)
-        if (step + 1) % args.log_steps == 0 or step == 0 or step + 1 == max_steps:
+        if completed_steps % args.log_steps == 0 or completed_steps == 1 or completed_steps == max_steps:
             elapsed = time.time() - t_start
             print(
-                f"[mkv-lora] step {step + 1}/{max_steps} loss={mean_loss:.4f} "
-                f"lr={cur_lr:.2e} valid={len(pending_losses)}/{grad_accum} "
+                f"[mkv-lora] step {completed_steps}/{max_steps} loss={mean_loss:.4f} "
+                f"lr={cur_lr:.2e} valid={valid_count}/{grad_accum} "
                 f"skips={dict(skip_reasons.most_common(3))} elapsed={elapsed:.1f}s"
             )
-        if args.save_steps > 0 and (step + 1) % args.save_steps == 0 and (step + 1) < max_steps:
-            ckpt_dir = out_dir / f"checkpoint-{step + 1}"
+        if args.save_steps > 0 and completed_steps % args.save_steps == 0 and completed_steps < max_steps:
+            ckpt_dir = out_dir / f"checkpoint-{completed_steps}"
             _save_adapter_checkpoint(
                 peft_model,
                 tokenizer,
@@ -809,9 +973,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 {
                     "scope": args.scope,
                     "layers": list(scope_layers),
-                    "step": step + 1,
+                    "step": completed_steps,
                     "loss": mean_loss,
                     "quantize_kv_prob": args.quantize_kv_prob,
+                    "quantize_kv_bits": list(q_bits_pool),
+                    "quantize_kv_bit_counts": dict(quantize_kv_bit_counts),
                     "symbol_loss_weight": args.symbol_loss_weight,
                 },
                 summary_path=ckpt_dir / "checkpoint_summary.json",
@@ -822,6 +988,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         raise RuntimeError(
             f"[mkv-lora] Zero optimization steps completed! skip_reasons={dict(skip_reasons)}"
         )
+    eff_peft_cfg = (getattr(peft_model, "peft_config", None) or {}).get("default")
+    eff_lora_r = getattr(eff_peft_cfg, "r", args.lora_r) if eff_peft_cfg is not None else args.lora_r
+    eff_lora_alpha = (
+        getattr(eff_peft_cfg, "lora_alpha", args.lora_alpha) if eff_peft_cfg is not None else args.lora_alpha
+    )
     final_meta = {
         "model": args.model,
         "scope": args.scope,
@@ -830,10 +1001,13 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "max_steps": max_steps,
         "grad_accum_steps": grad_accum,
         "lr": args.lr,
-        "lora_r": args.lora_r,
-        "lora_alpha": args.lora_alpha,
+        "lora_r": eff_lora_r,
+        "lora_alpha": eff_lora_alpha,
         "quantize_kv_prob": args.quantize_kv_prob,
+        "quantize_kv_bits": list(q_bits_pool),
+        "quantize_kv_bit_counts": dict(quantize_kv_bit_counts),
         "symbol_loss_weight": args.symbol_loss_weight,
+        **init_adapter_meta,
         "examples_loaded": len(examples),
         "skip_reasons": dict(skip_reasons),
         "mem_off_max_abs_diff": mem_off_diff,
@@ -851,9 +1025,26 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     )
 
 
+def _parse_quantize_kv_bits(raw: str) -> Tuple[int, ...]:
+    vals: List[int] = []
+    for part in str(raw or "8").split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        b = int(tok)
+        if b not in (4, 8):
+            raise ValueError(f"--quantize-kv-bits entries must be 4 or 8 (got {b})")
+        if b not in vals:
+            vals.append(b)
+    if not vals:
+        raise ValueError("--quantize-kv-bits must contain at least one of 4 or 8")
+    return tuple(vals)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Train MongrelKV-native QAT LoRA adapter.")
     p.add_argument("--model", default=DEFAULT_PRIMARY_MODEL)
+    p.add_argument("--init-adapter", default="", help="Optional LoRA adapter dir to warm-start from")
     p.add_argument("--train-data", nargs="+", default=[], help="Approach 1 SFT JSONL(.gz) files")
     p.add_argument("--cf-train-data", default="", help="Optional v5 counterfactual train JSONL")
     p.add_argument("--cf-bank-data", default="", help="Optional v5 counterfactual bank JSONL(.gz)")
@@ -863,6 +1054,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-doc-tokens", type=int, default=2048)
     p.add_argument("--max-qa-tokens", type=int, default=512)
     p.add_argument("--quantize-kv-prob", type=float, default=0.5)
+    p.add_argument("--quantize-kv-bits", default="8", help="Comma-separated QAT bitwidths from {8,4}, e.g. '8,4'")
     p.add_argument("--symbol-loss-weight", type=float, default=2.5)
     p.add_argument("--lora-r", type=int, default=16)
     p.add_argument("--lora-alpha", type=int, default=32)
@@ -876,7 +1068,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--save-steps", type=int, default=200)
     p.add_argument("--log-steps", type=int, default=10)
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--bf16", action="store_true", default=True)
+    p.add_argument("--bf16", action="store_true", default=False)
     p.add_argument("--cpu", action="store_true")
     p.add_argument("--output-dir", required=True)
     p.add_argument("--synthetic-smoke", action="store_true")

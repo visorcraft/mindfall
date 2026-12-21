@@ -1376,3 +1376,324 @@ fn p7_r9_regression_suite_legacy_repo_scip_guards_explore_budget_and_mcp() {
     // Verify legacy memory 1 was NOT superseded.
     assert_eq!(store.get_memory(1).unwrap().unwrap().state, "active");
 }
+
+#[test]
+fn p05_cli_embedder_fingerprint_enforcement_and_explicit_migration() {
+    let bin = env!("CARGO_BIN_EXE_mindfall_runtime");
+    let db_dir = tempdir().unwrap();
+
+    // First open via an embedder-requiring command writes _mindfall_embedder_fp.json for dim=64.
+    let s1 = Command::new(bin)
+        .args([
+            "--db",
+            db_dir.path().to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--dim",
+            "64",
+            "--explore",
+            "fp_check",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        s1.status.success(),
+        "initial open failed: {}",
+        String::from_utf8_lossy(&s1.stderr)
+    );
+    let fp_path = db_dir.path().join("_mindfall_embedder_fp.json");
+    assert!(fp_path.exists());
+    let fp1: JsonValue = serde_json::from_slice(&fs::read(&fp_path).unwrap()).unwrap();
+    assert_eq!(fp1["dimension"], 64);
+
+    // Matching reopen succeeds.
+    let s2 = Command::new(bin)
+        .args([
+            "--db",
+            db_dir.path().to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--dim",
+            "64",
+            "--explore",
+            "fp_check",
+        ])
+        .output()
+        .unwrap();
+    assert!(s2.status.success());
+
+    // Mismatched dim fails closed without --allow-embedder-migrate.
+    let s_bad = Command::new(bin)
+        .args([
+            "--db",
+            db_dir.path().to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--dim",
+            "128",
+            "--explore",
+            "fp_check",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !s_bad.status.success(),
+        "mismatched embedder dimension must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&s_bad.stderr).contains("embedder fingerprint"),
+        "expected fingerprint error, got: {}",
+        String::from_utf8_lossy(&s_bad.stderr)
+    );
+
+    // Same-dim model_version drift fails closed, then --allow-embedder-migrate updates it.
+    let mut drifted = fp1.clone();
+    drifted["model_version"] = JsonValue::String("0".into());
+    fs::write(&fp_path, serde_json::to_vec_pretty(&drifted).unwrap()).unwrap();
+    let s_drift = Command::new(bin)
+        .args([
+            "--db",
+            db_dir.path().to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--dim",
+            "64",
+            "--explore",
+            "fp_check",
+        ])
+        .output()
+        .unwrap();
+    assert!(!s_drift.status.success());
+
+    let s_mig = Command::new(bin)
+        .args([
+            "--db",
+            db_dir.path().to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--dim",
+            "64",
+            "--allow-embedder-migrate",
+            "--explore",
+            "fp_check",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        s_mig.status.success(),
+        "explicit migration failed: {}",
+        String::from_utf8_lossy(&s_mig.stderr)
+    );
+    let fp2: JsonValue = serde_json::from_slice(&fs::read(&fp_path).unwrap()).unwrap();
+    assert_eq!(fp2["model_version"], "1");
+
+    // P1-10 / Codex R10B P1-03: --allow-embedder-migrate MUST refuse cross-dimension migration in place.
+    let s_xdim = Command::new(bin)
+        .args([
+            "--db",
+            db_dir.path().to_str().unwrap(),
+            "--allow-hash-embedder",
+            "--dim",
+            "128",
+            "--allow-embedder-migrate",
+            "--explore",
+            "fp_check",
+        ])
+        .output()
+        .unwrap();
+    assert!(!s_xdim.status.success());
+    let xdim_err = String::from_utf8_lossy(&s_xdim.stderr);
+    assert!(
+        xdim_err.contains("persisted memories schema dimension")
+            || xdim_err.contains("cannot be migrated"),
+        "unexpected xdim error: {xdim_err}"
+    );
+
+    // Codex R10B P1-03: populated legacy store missing _mindfall_embedder_fp.json fails closed unless migrated.
+    let legacy_dir = tempdir().unwrap();
+    let legacy_emb = Arc::new(HashEmbeddingProvider::new(64));
+    let legacy_store = MindfallStore::create(legacy_dir.path(), 64).unwrap();
+    legacy_store
+        .insert_memory(&make_mem(
+            1,
+            1,
+            1,
+            "src/legacy.rs",
+            "fn leg() {}",
+            &legacy_emb,
+        ))
+        .unwrap();
+    assert_eq!(legacy_store.stored_embedding_dim().unwrap(), 64);
+    assert!(legacy_store.has_any_memory().unwrap());
+    // Codex R10B P2-06: HashEmbeddingProvider fingerprint matches provider identity + xxh3 pooling.
+    let hfp = legacy_emb.fingerprint();
+    assert_eq!(hfp.provider_id, "mindfall-hash");
+    assert_eq!(hfp.model_id, "mindfall-hash-64d");
+    assert_eq!(hfp.preprocessing_version, "code-tok-v1");
+    assert_eq!(hfp.pooling, "xxh3-bag-of-tokens");
+    assert!(legacy_store
+        .check_or_persist_embedder_fingerprint(&hfp, false)
+        .is_err());
+    assert!(legacy_store
+        .check_or_persist_embedder_fingerprint(&hfp, true)
+        .unwrap());
+    // Codex R10B P1-04: in-lock reconcile_edges_atomic_checked refuses clearing open edges when allow_clear=false.
+    insert_edge_batch(
+        &legacy_store,
+        &[EdgeInput {
+            edge_id: 777,
+            tenant_id: 1,
+            repo_id: 1,
+            src_memory_id: 1,
+            dst_memory_id: 2,
+            edge_kind: "calls".into(),
+            weight: 1.0,
+            valid_from_ts: 100,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 100,
+        }],
+    )
+    .unwrap();
+    let mut inactive_only = std::collections::BTreeMap::new();
+    inactive_only.insert((1, 999_999, "calls".into()), 1.0);
+    assert!(legacy_store
+        .reconcile_edges_atomic_checked(1, 1, &["calls"], &inactive_only, 5000, false)
+        .is_err());
+}
+
+#[test]
+fn p7_r10a_security_and_scip_guards() {
+    use mindfall::scip::import_scip_index;
+
+    let dir = tempdir().unwrap();
+    let emb = Arc::new(HashEmbeddingProvider::new(64));
+    let store = MindfallStore::create(dir.path(), 64).unwrap();
+    store
+        .insert_memory(&make_mem(1, 1, 1, "src/a.rs", "fn a() {}", &emb))
+        .unwrap();
+    store
+        .insert_memory(&make_mem(2, 1, 2, "src/b.rs", "fn b() {}", &emb))
+        .unwrap();
+    store
+        .insert_memory(&make_mem(3, 1, 1, "src/c.rs", "fn c() {}", &emb))
+        .unwrap();
+
+    // P1-08: MCP returns uniform non-disclosing error for nonexistent and foreign-repo supersede_id.
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mindfall_write","arguments":{"kind":"note","symbol":"x","content":"y","supersede_id":2}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mindfall_write","arguments":{"kind":"note","symbol":"x","content":"y","supersede_id":99999}}}),
+        // P2-10: Wrong JSON types for graph_expand, limit, and symbols MUST fail closed.
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mindfall_query","arguments":{"query":"a","graph_expand":"false"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mindfall_explore","arguments":{"query":"a","symbols":"not_an_array"}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mindfall_explore","arguments":{"query":"a","limit":"5"}}}),
+    ];
+    let inp = reqs
+        .iter()
+        .map(|v| serde_json::to_string(v).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let mut out = Vec::new();
+    let mut ctx = McpServerContext {
+        store: &store,
+        embedder: emb,
+        turn_ledger: None,
+        config: McpServerConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            allow_writes: true,
+            allow_retire: false,
+            now_ns: Some(5000),
+            guarded_supersede: false,
+        },
+    };
+    serve_mcp_stdio(
+        BufReader::new(Cursor::new(inp.as_bytes())),
+        &mut out,
+        &mut ctx,
+    )
+    .unwrap();
+    let resps: Vec<JsonValue> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(resps.len(), 5);
+    for r in &resps {
+        assert_eq!(r["result"]["isError"], true, "expected error: {r}");
+    }
+    let e1 = resps[0]["result"]["content"][0]["text"].as_str().unwrap();
+    let e2 = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!e1.contains("repo 2") && !e1.contains("tenant 1"));
+    assert_eq!(
+        e1.replace("2", "<ID>"),
+        e2.replace("99999", "<ID>"),
+        "foreign and missing supersede errors must be identical in shape"
+    );
+
+    // P1-09: Partial SCIP import with 1 mapped def and 0 edges must NOT wipe existing SCIP edges.
+    let full_scip = ScipIndex {
+        project_root: "file:///r".into(),
+        tool_name: "ra".into(),
+        tool_version: "1".into(),
+        documents: vec![
+            ScipDocument {
+                relative_path: "src/a.rs".into(),
+                language: "rust".into(),
+                occurrences: vec![
+                    ScipOccurrence {
+                        start_line: 0,
+                        end_line: 0,
+                        symbol: "sym::a().".into(),
+                        symbol_roles: SCIP_ROLE_DEFINITION,
+                        syntax_kind: 16,
+                    },
+                    ScipOccurrence {
+                        start_line: 0,
+                        end_line: 0,
+                        symbol: "sym::c().".into(),
+                        symbol_roles: 0,
+                        syntax_kind: 15,
+                    },
+                ],
+                symbols: vec![],
+            },
+            ScipDocument {
+                relative_path: "src/c.rs".into(),
+                language: "rust".into(),
+                occurrences: vec![ScipOccurrence {
+                    start_line: 0,
+                    end_line: 0,
+                    symbol: "sym::c().".into(),
+                    symbol_roles: SCIP_ROLE_DEFINITION,
+                    syntax_kind: 16,
+                }],
+                symbols: vec![],
+            },
+        ],
+        external_symbols: vec![],
+    };
+    let r1 = import_scip_index(&store, &full_scip, 1, 1, 1000).unwrap();
+    assert_eq!(r1.edges_added, 1);
+    let partial_scip = ScipIndex {
+        project_root: "file:///r".into(),
+        tool_name: "ra".into(),
+        tool_version: "1".into(),
+        documents: vec![ScipDocument {
+            relative_path: "src/a.rs".into(),
+            language: "rust".into(),
+            occurrences: vec![ScipOccurrence {
+                start_line: 0,
+                end_line: 0,
+                symbol: "sym::a().".into(),
+                symbol_roles: SCIP_ROLE_DEFINITION,
+                syntax_kind: 16,
+            }],
+            symbols: vec![],
+        }],
+        external_symbols: vec![],
+    };
+    assert!(import_scip_index(&store, &partial_scip, 1, 1, 2000).is_err());
+    assert_eq!(open_edge_kinds(&store, 1, 1), vec!["calls"]);
+
+    // P2-09: Occurrence with missing range fails closed.
+    let no_range_occ = vec![0x12, 0x03, b's', b'y', b'm']; // field 2 string "sym", no range
+    let bad_doc = [vec![0x12, no_range_occ.len() as u8], no_range_occ].concat();
+    let bad_idx = [vec![0x12, bad_doc.len() as u8], bad_doc].concat();
+    assert!(decode_scip_index(&bad_idx).is_err());
+}

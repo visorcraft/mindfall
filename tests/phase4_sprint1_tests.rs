@@ -404,3 +404,215 @@ fn p45_mongrel_kv_scope_parity_and_manifest_scope_validation() {
         .validate_mongrel_kv_scope(MongrelKvScope::Fa5To23GlobalOnly)
         .is_err());
 }
+
+#[test]
+fn p43_mkkv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
+    use mindfall::memory_page::{
+        decode_mongrel_kv_blob, encode_mongrel_kv_blob, KvQuantKind, MongrelKvLayerBlob,
+        MongrelKvPageBlob, MKKV_HEADER_BYTES, MKKV_LAYER_DESC_BYTES,
+    };
+    use std::process::Command;
+
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    let scope = MongrelKvScope::FaPlus22;
+    let n_tokens = 3u32;
+    let exp_bpt = geom.scope_bytes_per_tok(scope);
+
+    for (quant, bpt) in [
+        (KvQuantKind::Bf16, exp_bpt.bf16),
+        (KvQuantKind::Int8Group32, exp_bpt.q8_g32),
+        (KvQuantKind::Int4Group32, exp_bpt.q4_g32),
+    ] {
+        let mut layers = Vec::new();
+        for (idx, &lid) in scope.layer_ids().iter().enumerate() {
+            let is_glob = MongrelKvScope::is_global_layer(lid);
+            let hd = if is_glob { 512u16 } else { 256u16 };
+            let n_el = (n_tokens as usize) * 2 * (hd as usize);
+            let (dlen, slen) = match quant {
+                KvQuantKind::Bf16 => (n_el * 2, 0),
+                KvQuantKind::Int8Group32 => (n_el, (n_el / 32) * 2),
+                KvQuantKind::Int4Group32 => (n_el / 2, (n_el / 32) * 2),
+            };
+            layers.push(MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim: hd,
+                is_global: is_glob,
+                k_data: vec![(idx as u8).wrapping_add(1); dlen],
+                v_data: vec![(idx as u8).wrapping_add(2); dlen],
+                k_scales_f16: vec![0x3C; slen],
+                v_scales_f16: vec![0x3C; slen],
+            });
+        }
+        let blob = MongrelKvPageBlob {
+            scope,
+            quant,
+            group_size: quant.group_size(),
+            n_tokens,
+            n_kv_heads: 2,
+            layers,
+        };
+        let encoded = encode_mongrel_kv_blob(&blob).unwrap();
+        let overhead = MKKV_HEADER_BYTES + scope.layer_ids().len() * MKKV_LAYER_DESC_BYTES;
+        assert_eq!(encoded.len(), overhead + (n_tokens as usize) * bpt);
+        let decoded = decode_mongrel_kv_blob(&encoded).unwrap();
+        assert_eq!(decoded, blob);
+
+        // Truncated & trailing bytes fail closed.
+        assert!(decode_mongrel_kv_blob(&encoded[..encoded.len() - 1]).is_err());
+        let mut trailing = encoded.clone();
+        trailing.push(0xAA);
+        assert!(decode_mongrel_kv_blob(&trailing).is_err());
+
+        // Non-zero flags & bad magic fail closed.
+        let mut bad_flags = encoded.clone();
+        bad_flags[18] = 1;
+        assert!(decode_mongrel_kv_blob(&bad_flags).is_err());
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] = b'X';
+        assert!(decode_mongrel_kv_blob(&bad_magic).is_err());
+
+        // Wrong scope ID fails closed.
+        let mut bad_scope = encoded;
+        bad_scope[6] = 1; // Top17To23 != FaPlus22 layers
+        assert!(decode_mongrel_kv_blob(&bad_scope).is_err());
+    }
+
+    // MemoryPageStore::inspect_all_pages + CLI --inspect-pages / --sweep-orphan-pages.
+    let dir = tempdir().unwrap();
+    let store = MemoryPageStore::open(dir.path()).unwrap();
+    let mut layers = Vec::new();
+    for &lid in scope.layer_ids() {
+        let is_glob = MongrelKvScope::is_global_layer(lid);
+        let hd = if is_glob { 512u16 } else { 256u16 };
+        let n_el = 2usize * 2 * (hd as usize);
+        layers.push(MongrelKvLayerBlob {
+            layer_id: lid,
+            head_dim: hd,
+            is_global: is_glob,
+            k_data: vec![7u8; n_el],
+            v_data: vec![9u8; n_el],
+            k_scales_f16: vec![0x3Cu8; (n_el / 32) * 2],
+            v_scales_f16: vec![0x3Cu8; (n_el / 32) * 2],
+        });
+    }
+    let lat = encode_mongrel_kv_blob(&MongrelKvPageBlob {
+        scope,
+        quant: KvQuantKind::Int8Group32,
+        group_size: 32,
+        n_tokens: 2,
+        n_kv_heads: 2,
+        layers,
+    })
+    .unwrap();
+    let raw = b"mkkv page raw body".to_vec();
+    let manifest = MemoryPageManifest {
+        memory_id: 10,
+        revision_id: 1,
+        parent_id: None,
+        lineage_id: 10,
+        principal_scope: (1, 1),
+        policy_generation: 1,
+        transaction_generation: 1,
+        valid_from_ts: 1,
+        valid_to_ts: i64::MAX,
+        content_hash: sha256_bytes_hex(&raw),
+        source_byte_ranges: vec![(0, raw.len())],
+        tokenizer_fingerprint: "tok".into(),
+        token_ids: vec![1, 2],
+        byte_token_map: vec![],
+        embedder_fingerprint: "emb".into(),
+        representation_kind: "mongrel_kv".into(),
+        model_fingerprint: "bolt".into(),
+        adapter_fingerprint: None,
+        layer_set: scope.layer_ids().to_vec(),
+        shape: vec![5, 2, 2],
+        dtype: "int8".into(),
+        quantization: "int8_g32".into(),
+        position_contract: "abs_rope_sw512".into(),
+        payload_reference: "p_mkkv_1".into(),
+        checksum: combined_checksum(&raw, Some(&lat)),
+    };
+    store
+        .stage_and_publish(
+            &manifest,
+            &PagePayload {
+                raw_bytes: raw,
+                latent_blob: Some(lat),
+            },
+        )
+        .unwrap();
+    fs::write(dir.path().join("stray.raw.tmp"), b"orphan").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_mindfall_runtime");
+    let insp = Command::new(bin)
+        .args(["--inspect-pages", dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        insp.status.success(),
+        "inspect-pages failed: {}",
+        String::from_utf8_lossy(&insp.stderr)
+    );
+    let insp_json: serde_json::Value = serde_json::from_slice(&insp.stdout).unwrap();
+    assert_eq!(insp_json["valid_pages"], 1);
+    assert_eq!(insp_json["invalid_pages"], 0);
+    assert_eq!(insp_json["orphan_files"].as_array().unwrap().len(), 1);
+    assert_eq!(insp_json["pages"][0]["mkkv_scope"], "fa_plus_22");
+    assert_eq!(insp_json["pages"][0]["mkkv_quant"], "int8_g32");
+
+    let swp = Command::new(bin)
+        .args(["--sweep-orphan-pages", dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(swp.status.success());
+    let swp_json: serde_json::Value = serde_json::from_slice(&swp.stdout).unwrap();
+    assert_eq!(swp_json["removed"], 1);
+    assert_eq!(swp_json["retained_manifests"], 1);
+
+    // Corrupt 1 byte in .lat and verify --inspect-pages fails closed.
+    let lat_path = dir.path().join("p_mkkv_1.lat");
+    let mut bytes = fs::read(&lat_path).unwrap();
+    bytes[25] ^= 0xFF;
+    fs::write(&lat_path, &bytes).unwrap();
+    let bad = Command::new(bin)
+        .args(["--inspect-pages", dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    // Restore original .lat bytes so subsequent manifest cross-checks test one fault at a time.
+    bytes[25] ^= 0xFF;
+    fs::write(&lat_path, &bytes).unwrap();
+
+    // P2-12: Active maintenance lockfile causes sweep_orphan_files_locked to fail closed.
+    let lock_path = dir.path().join("_mindfall_pages.lock");
+    fs::write(&lock_path, b"held").unwrap();
+    assert!(store.sweep_orphan_files_locked().is_err());
+    fs::remove_file(&lock_path).unwrap();
+    assert_eq!(store.sweep_orphan_files_locked().unwrap(), (0, 1));
+    assert!(!lock_path.exists());
+
+    // Codex R10B P2-02: manifest metadata mismatch (quantization/shape/missing .lat) fails closed.
+    let man_path = dir.path().join("p_mkkv_1.manifest.json");
+    let orig_man = fs::read_to_string(&man_path).unwrap();
+    let mut bad_man: serde_json::Value = serde_json::from_str(&orig_man).unwrap();
+    bad_man["quantization"] = serde_json::json!("int4_g32");
+    fs::write(&man_path, serde_json::to_vec_pretty(&bad_man).unwrap()).unwrap();
+    assert_eq!(store.inspect_all_pages().unwrap().invalid_pages, 1);
+    fs::write(&man_path, &orig_man).unwrap();
+    // Missing .lat for representation_kind=mongrel_kv fails closed even with valid raw checksum.
+    let raw_bytes = fs::read(dir.path().join("p_mkkv_1.raw")).unwrap();
+    let mut no_lat_man: serde_json::Value = serde_json::from_str(&orig_man).unwrap();
+    no_lat_man["payload_reference"] = serde_json::json!("p_mkkv_missing_lat");
+    no_lat_man["checksum"] =
+        serde_json::json!(sha256_bytes_hex(&[raw_bytes.as_slice(), &[0x00]].concat()));
+    fs::write(dir.path().join("p_mkkv_missing_lat.raw"), &raw_bytes).unwrap();
+    fs::write(
+        dir.path().join("p_mkkv_missing_lat.manifest.json"),
+        serde_json::to_vec_pretty(&no_lat_man).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(store.inspect_all_pages().unwrap().invalid_pages, 1);
+    // Sweep NEVER deletes .manifest.json files (Codex R10B P1-02).
+    assert_eq!(store.sweep_orphan_files_locked().unwrap().1, 2);
+    assert!(dir.path().join("p_mkkv_missing_lat.manifest.json").exists());
+}

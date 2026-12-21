@@ -10,11 +10,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mindfall::canary::{
     default_canary_20_questions, run_canary_suite_with_embedder, CanaryQuestion,
 };
+use mindfall::contracts::EmbedderFingerprint;
 use mindfall::embedder::CandleBertEmbeddingProvider;
 use mindfall::explore::{explore_codebase, ExploreRequest};
 use mindfall::ingest::{sync_repo_structural_with_edges, sync_repo_with_progress, IngestProgress};
 use mindfall::ledger::TurnLedger;
 use mindfall::mcp::{serve_mcp_stdio, McpServerConfig, McpServerContext};
+use mindfall::memory_page::MemoryPageStore;
 use mindfall::protocol::{ProtocolContext, ProtocolExecutor};
 use mindfall::reranker::{CandleCrossEncoderReranker, Reranker};
 use mindfall::runtime::{
@@ -73,6 +75,15 @@ fn print_usage() {
     println!("  --consolidate         Run idle episodic consolidation on (tenant, repo) and print JSON report");
     println!(
         "  --allow-hash-embedder Explicitly opt into non-semantic HashEmbeddingProvider for offline tests"
+    );
+    println!(
+        "  --allow-embedder-migrate  Explicitly update _mindfall_embedder_fp.json on embedder mismatch (P0.5)"
+    );
+    println!(
+        "  --inspect-pages <DIR> Verify manifests, checksums, and MKKV v1 blobs in a MemoryPageStore dir"
+    );
+    println!(
+        "  --sweep-orphan-pages <DIR>  Remove orphan .tmp and unreferenced .raw/.lat files from a page store dir"
     );
     println!(
         "  --dim <N>             Embedding dimension when using --allow-hash-embedder (default: 64)"
@@ -185,6 +196,9 @@ struct CliArgs {
     compact_tokens: Option<usize>,
     consolidate: bool,
     allow_hash_embedder: bool,
+    allow_embedder_migrate: bool,
+    inspect_pages: Option<PathBuf>,
+    sweep_orphan_pages: Option<PathBuf>,
     dim: Option<u32>,
     tenant_id: i64,
     repo_id: i64,
@@ -254,6 +268,9 @@ fn parse_args() -> Result<CliArgs, String> {
         compact_tokens: None,
         consolidate: false,
         allow_hash_embedder: false,
+        allow_embedder_migrate: false,
+        inspect_pages: None,
+        sweep_orphan_pages: None,
         dim: None,
         tenant_id: 1,
         repo_id: 1,
@@ -375,6 +392,21 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--allow-hash-embedder" => {
                 cli.allow_hash_embedder = true;
+            }
+            "--allow-embedder-migrate" => {
+                cli.allow_embedder_migrate = true;
+            }
+            "--inspect-pages" => {
+                let v = args
+                    .next()
+                    .ok_or("--inspect-pages requires a directory path")?;
+                cli.inspect_pages = Some(PathBuf::from(v));
+            }
+            "--sweep-orphan-pages" => {
+                let v = args
+                    .next()
+                    .ok_or("--sweep-orphan-pages requires a directory path")?;
+                cli.sweep_orphan_pages = Some(PathBuf::from(v));
             }
             "--dim" => {
                 let v = args.next().ok_or("--dim requires an integer")?;
@@ -1397,6 +1429,58 @@ fn main() {
         process::exit(2);
     }
 
+    if cli.mcp && (cli.inspect_pages.is_some() || cli.sweep_orphan_pages.is_some()) {
+        eprintln!(
+            "error: --mcp cannot be combined with --inspect-pages or --sweep-orphan-pages (stdout must remain pure JSON-RPC 2.0)"
+        );
+        process::exit(2);
+    }
+
+    if let Some(ref pages_dir) = cli.inspect_pages {
+        match MemoryPageStore::open(pages_dir).and_then(|ps| ps.inspect_all_pages()) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+                if report.invalid_pages > 0 {
+                    process::exit(1);
+                }
+                if cli.sweep_orphan_pages.is_none() && cli.db.is_none() {
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("inspect-pages error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
+    if let Some(ref pages_dir) = cli.sweep_orphan_pages {
+        let res = MemoryPageStore::open(pages_dir).and_then(|ps| ps.sweep_orphan_files_locked());
+        match res {
+            Ok((removed, retained_manifests)) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "root": pages_dir.display().to_string(),
+                        "removed": removed,
+                        "retained_manifests": retained_manifests,
+                    }))
+                    .unwrap_or_default()
+                );
+                if cli.db.is_none() {
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("sweep-orphan-pages error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
     let Some(db_path) = cli.db.clone() else {
         eprintln!("error: --db <PATH> is required");
         print_usage();
@@ -1644,9 +1728,19 @@ fn main() {
         return;
     }
 
-    let embedder: Arc<dyn EmbeddingProvider> = if let Some(ref emb_dir) = cli.embedder_dir {
+    let (embedder, embedder_fp): (Arc<dyn EmbeddingProvider>, EmbedderFingerprint) = if let Some(
+        ref emb_dir,
+    ) =
+        cli.embedder_dir
+    {
         match CandleBertEmbeddingProvider::from_dir(emb_dir) {
-            Ok(p) => Arc::new(p),
+            Ok(p) => match p.fingerprint() {
+                Ok(fp) => (Arc::new(p), fp),
+                Err(e) => {
+                    eprintln!("failed to compute embedder fingerprint: {e}");
+                    process::exit(1);
+                }
+            },
             Err(e) => {
                 eprintln!("failed to load CandleBertEmbeddingProvider: {e}");
                 process::exit(1);
@@ -1655,14 +1749,16 @@ fn main() {
     } else if cli.allow_hash_embedder {
         let dim = cli.dim.unwrap_or(64);
         eprintln!(
-            "[mindfall_runtime] WARNING: using non-semantic HashEmbeddingProvider (dim={dim}); pass --embedder-dir for Mindfall-P2c-768d"
-        );
-        Arc::new(HashEmbeddingProvider::new(dim))
+                "[mindfall_runtime] WARNING: using non-semantic HashEmbeddingProvider (dim={dim}); pass --embedder-dir for Mindfall-P2c-768d"
+            );
+        let p = HashEmbeddingProvider::new(dim);
+        let fp = p.fingerprint();
+        (Arc::new(p), fp)
     } else {
         eprintln!(
-            "error: --embedder-dir <DIR> (or MINDFALL_EMBEDDER_DIR) is required so databases are not silently created with incompatible 64d hash vectors.\n\
-             Pass --embedder-dir /path/to/mindfall-p2c-768d (or pass --allow-hash-embedder explicitly for offline testing)."
-        );
+                "error: --embedder-dir <DIR> (or MINDFALL_EMBEDDER_DIR) is required so databases are not silently created with incompatible 64d hash vectors.\n\
+                 Pass --embedder-dir /path/to/mindfall-p2c-768d (or pass --allow-hash-embedder explicitly for offline testing)."
+            );
         process::exit(2);
     };
 
@@ -1695,6 +1791,13 @@ fn main() {
             process::exit(1);
         }
     };
+    // P0.5 / Codex R10B P1-03: verify persisted schema dim, populated legacy adoption guard, and fingerprint compatibility.
+    if let Err(e) =
+        store.check_or_persist_embedder_fingerprint(&embedder_fp, cli.allow_embedder_migrate)
+    {
+        eprintln!("embedder fingerprint check failed: {e}");
+        process::exit(1);
+    }
 
     if let Some(ref slug) = cli.register_repo {
         let reg = RepoRegistration {

@@ -9,7 +9,7 @@ use mongreldb_core::query::{
     SetMember, VectorMetric,
 };
 use mongreldb_core::retention::OwnedSnapshotGuard;
-use mongreldb_core::schema::AnnQuantization;
+use mongreldb_core::schema::{AnnQuantization, TypeId};
 use mongreldb_core::{
     Database, EmbeddingProvider, GeneratedEmbeddingSpec, Row, RowId, Snapshot, UpsertAction, Value,
 };
@@ -730,26 +730,78 @@ impl MindfallStore {
         Ok(report)
     }
 
-    /// Verify or persist `_mindfall_embedder_fp.json` inside the store root (P0.5).
+    /// Return the persisted dense embedding dimension from the `memories` table schema (R10B P1-03).
+    pub fn stored_embedding_dim(&self) -> Result<u32> {
+        let tbl = self.db.table(MEMORIES_TABLE)?;
+        let guard = tbl.lock();
+        guard
+            .schema()
+            .columns
+            .iter()
+            .find(|c| c.id == mem_col::DENSE_VEC)
+            .and_then(|c| match c.ty {
+                TypeId::Embedding { dim } => Some(dim),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                MindfallError::Validation(
+                    "memories table schema missing dense_vec Embedding column".into(),
+                )
+            })
+    }
+
+    /// Return true if the `memories` table contains at least one row (R10B P1-03).
+    pub fn has_any_memory(&self) -> Result<bool> {
+        let rows = self.db.query_for_current_principal(
+            MEMORIES_TABLE,
+            &Query {
+                conditions: vec![],
+                limit: Some(1),
+                offset: 0,
+            },
+            Some(&[mem_col::ID]),
+        )?;
+        Ok(!rows.is_empty())
+    }
+
+    /// Verify or persist `_mindfall_embedder_fp.json` inside the store root (P0.5, R10B P1-03).
     ///
-    /// Returns `Ok(true)` if the fingerprint file was newly written or updated via
-    /// `allow_migrate = true`, and `Ok(false)` if an existing file matched identically.
-    /// Fails closed with `MindfallError::Validation` on any mismatch when `!allow_migrate`.
+    /// Always checks `stored_embedding_dim() == fp.dimension`. Refuses silently adopting
+    /// a fingerprint onto a populated legacy store missing `_mindfall_embedder_fp.json`
+    /// unless `allow_migrate = true`. Refuses cross-dimension migration even with `allow_migrate`.
     pub fn check_or_persist_embedder_fingerprint(
         &self,
         fp: &EmbedderFingerprint,
         allow_migrate: bool,
     ) -> Result<bool> {
+        let persisted_dim = self.stored_embedding_dim()?;
+        if persisted_dim != fp.dimension {
+            return Err(MindfallError::Validation(format!(
+                "embedder fingerprint dimension {} does not match persisted memories schema dimension {persisted_dim}; create a fresh store and re-index",
+                fp.dimension
+            )));
+        }
         let path = self.root.join(EMBEDDER_FP_FILENAME);
         if path.exists() {
             let raw = fs::read_to_string(&path)
                 .map_err(|e| MindfallError::Runtime(format!("read {}: {e}", path.display())))?;
             let existing: EmbedderFingerprint = serde_json::from_str(&raw)?;
+            if existing.dimension != fp.dimension {
+                return Err(MindfallError::Validation(format!(
+                    "embedder fingerprint dimension {} cannot be migrated to {} in place; create a fresh store and re-index",
+                    existing.dimension, fp.dimension
+                )));
+            }
             match existing.validate_compatible(fp) {
                 Ok(()) => return Ok(false),
                 Err(err) if !allow_migrate => return Err(err),
                 Err(_) => {}
             }
+        } else if !allow_migrate && self.has_any_memory()? {
+            return Err(MindfallError::Validation(
+                "legacy populated store is missing _mindfall_embedder_fp.json; pass --allow-embedder-migrate to explicitly adopt this embedder fingerprint"
+                    .into(),
+            ));
         }
         let body = serde_json::to_string_pretty(fp)?;
         let tmp = self.root.join(format!("{EMBEDDER_FP_FILENAME}.tmp"));
@@ -1799,6 +1851,22 @@ impl MindfallStore {
         desired: &BTreeMap<(i64, i64, String), f64>,
         now_ns: i64,
     ) -> Result<(usize, usize, usize)> {
+        self.reconcile_edges_atomic_checked(tenant_id, repo_id, owned_kinds, desired, now_ns, true)
+    }
+
+    /// Atomic edge reconciliation with an in-lock destructive-clear guard (Codex R10B P1-04).
+    ///
+    /// When `allow_clear == false` and `filtered_desired` is empty while at least one
+    /// open edge in `owned_kinds` exists, fails closed without mutating the store.
+    pub fn reconcile_edges_atomic_checked(
+        &self,
+        tenant_id: i64,
+        repo_id: i64,
+        owned_kinds: &[&str],
+        desired: &BTreeMap<(i64, i64, String), f64>,
+        now_ns: i64,
+        allow_clear: bool,
+    ) -> Result<(usize, usize, usize)> {
         let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
         self.enable_edges_table()?;
 
@@ -1875,6 +1943,22 @@ impl MindfallStore {
         let mut to_close: Vec<Vec<(u16, Value)>> = Vec::new();
         let mut edges_unchanged = 0usize;
         let mut edges_closed = 0usize;
+
+        if !allow_clear && filtered_desired.is_empty() {
+            let has_open_owned = existing_rows.iter().any(|row| {
+                matches!(
+                    row.columns.get(&edge_col::EDGE_KIND),
+                    Some(Value::Bytes(kind_b))
+                        if owned_set.contains(String::from_utf8_lossy(kind_b).as_ref())
+                )
+            });
+            if has_open_owned {
+                return Err(MindfallError::Validation(
+                    "reconciliation resolved zero valid edges while open owned edges already exist; refusing destructive clear (pass allow_clear=true to clear)"
+                        .into(),
+                ));
+            }
+        }
 
         for row in &existing_rows {
             let Some(Value::Int64(eid)) = row.columns.get(&edge_col::EDGE_ID) else {

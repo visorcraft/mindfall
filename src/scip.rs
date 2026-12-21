@@ -333,19 +333,7 @@ pub fn decode_scip_index(bytes: &[u8]) -> Result<ScipIndex> {
                     )));
                 }
                 let raw = r.read_bytes()?;
-                let doc = decode_document(raw, r.depth + 1)?;
-                total_occ = total_occ.saturating_add(doc.occurrences.len());
-                total_syms = total_syms.saturating_add(doc.symbols.len());
-                if total_occ > MAX_SCIP_OCCURRENCES {
-                    return Err(MindfallError::Validation(format!(
-                        "SCIP occurrence count exceeds {MAX_SCIP_OCCURRENCES}"
-                    )));
-                }
-                if total_syms > MAX_SCIP_SYMBOLS {
-                    return Err(MindfallError::Validation(format!(
-                        "SCIP symbol count exceeds {MAX_SCIP_SYMBOLS}"
-                    )));
-                }
+                let doc = decode_document(raw, r.depth + 1, &mut total_occ, &mut total_syms)?;
                 index.documents.push(doc);
             }
             (3, 2) => {
@@ -395,7 +383,12 @@ fn decode_tool_info(bytes: &[u8], depth: usize, out: &mut ScipIndex) -> Result<(
     Ok(())
 }
 
-fn decode_document(bytes: &[u8], depth: usize) -> Result<ScipDocument> {
+fn decode_document(
+    bytes: &[u8],
+    depth: usize,
+    total_occ: &mut usize,
+    total_syms: &mut usize,
+) -> Result<ScipDocument> {
     let mut r = PbReader::new(bytes, depth)?;
     let mut doc = ScipDocument::default();
     while !r.is_eof() {
@@ -403,10 +396,24 @@ fn decode_document(bytes: &[u8], depth: usize) -> Result<ScipDocument> {
         match (field, wt) {
             (1, 2) => doc.relative_path = r.read_string()?,
             (2, 2) => {
+                // P2-08: Enforce global occurrence budget BEFORE allocating/pushing each item.
+                *total_occ = total_occ.saturating_add(1);
+                if *total_occ > MAX_SCIP_OCCURRENCES {
+                    return Err(MindfallError::Validation(format!(
+                        "SCIP occurrence count exceeds {MAX_SCIP_OCCURRENCES}"
+                    )));
+                }
                 let raw = r.read_bytes()?;
                 doc.occurrences.push(decode_occurrence(raw, r.depth + 1)?);
             }
             (3, 2) => {
+                // P2-08: Enforce global symbol budget BEFORE allocating/pushing each item.
+                *total_syms = total_syms.saturating_add(1);
+                if *total_syms > MAX_SCIP_SYMBOLS {
+                    return Err(MindfallError::Validation(format!(
+                        "SCIP symbol count exceeds {MAX_SCIP_SYMBOLS}"
+                    )));
+                }
                 let raw = r.read_bytes()?;
                 doc.symbols.push(decode_symbol_info(raw, r.depth + 1)?);
             }
@@ -511,8 +518,11 @@ fn decode_occurrence(bytes: &[u8], depth: usize) -> Result<ScipOccurrence> {
         occ.start_line = sl;
         occ.end_line = el;
     } else if deprecated_range.is_empty() {
-        occ.start_line = 0;
-        occ.end_line = 0;
+        // P2-09: Refuse missing ranges instead of silently attaching occurrences to line 0.
+        return Err(MindfallError::Validation(
+            "SCIP occurrence missing range (neither typed single/multi-line nor deprecated range)"
+                .into(),
+        ));
     } else if deprecated_range.len() == 3 {
         if deprecated_range[0] < 0 {
             return Err(MindfallError::Validation(format!(
@@ -985,9 +995,15 @@ pub fn import_scip_index_with_options(
         ));
     }
 
-    // Pass 3: Single atomic serialized reconciliation under mutation_lock (P1-06 / P2-01).
-    let (edges_added, edges_unchanged, edges_closed) =
-        store.reconcile_edges_atomic(tenant_id, repo_id, &SCIP_EDGE_KINDS, &desired, now_ns)?;
+    // Pass 3: Single atomic serialized reconciliation under mutation_lock with in-lock empty-clear guard (P1-06 / P2-01 / R10B P1-04).
+    let (edges_added, edges_unchanged, edges_closed) = store.reconcile_edges_atomic_checked(
+        tenant_id,
+        repo_id,
+        &SCIP_EDGE_KINDS,
+        &desired,
+        now_ns,
+        allow_clear,
+    )?;
 
     Ok(ScipImportReport {
         tool_name: index.tool_name.clone(),

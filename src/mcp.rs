@@ -282,16 +282,43 @@ fn parse_optional_i64_arg(args: &Value, key: &str) -> std::result::Result<Option
     }
 }
 
-fn parse_string_array(args: &Value, key: &str) -> Vec<String> {
-    args.get(key)
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(|s| s.to_string())
-                .collect()
-        })
-        .unwrap_or_default()
+fn parse_string_array_strict(args: &Value, key: &str) -> std::result::Result<Vec<String>, String> {
+    let Some(val) = args.get(key) else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = val.as_array() else {
+        return Err(format!("argument '{key}' must be an array of strings"));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err(format!("argument '{key}' entries must all be strings"));
+        };
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
+fn parse_optional_usize_arg(args: &Value, key: &str) -> std::result::Result<Option<usize>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| format!("argument '{key}' must be a non-negative integer")),
+    }
+}
+
+fn parse_optional_bool_arg(args: &Value, key: &str) -> std::result::Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("argument '{key}' must be a boolean")),
+    }
 }
 
 fn handle_tool_call(
@@ -379,24 +406,25 @@ fn handle_tool_call(
                 Ok(v) => v,
                 Err(msg) => return tool_text_error(msg),
             };
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize)
-                .unwrap_or(5);
-            let max_call_depth = args
-                .get("max_depth")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize)
-                .unwrap_or(2);
-            let max_blast_radius = args
-                .get("max_blast_radius")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize)
-                .unwrap_or(12);
+            let limit = match parse_optional_usize_arg(args, "limit") {
+                Ok(v) => v.unwrap_or(5),
+                Err(msg) => return tool_text_error(msg),
+            };
+            let max_call_depth = match parse_optional_usize_arg(args, "max_depth") {
+                Ok(v) => v.unwrap_or(2),
+                Err(msg) => return tool_text_error(msg),
+            };
+            let max_blast_radius = match parse_optional_usize_arg(args, "max_blast_radius") {
+                Ok(v) => v.unwrap_or(12),
+                Err(msg) => return tool_text_error(msg),
+            };
+            let symbols = match parse_string_array_strict(args, "symbols") {
+                Ok(v) => v,
+                Err(msg) => return tool_text_error(msg),
+            };
             let req = ExploreRequest {
                 query: query.to_string(),
-                symbols: parse_string_array(args, "symbols"),
+                symbols,
                 tenant_id: ctx.config.tenant_id,
                 allowed_repos: Some(allowed_repos),
                 repo_id,
@@ -454,14 +482,14 @@ fn handle_tool_call(
             if mode != QueryMode::AsOf && as_of.is_some() {
                 return tool_text_error("'as_of' may only be provided when mode='as_of'");
             }
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map(|v| (v as usize).clamp(1, 20));
-            let graph_expand = args
-                .get("graph_expand")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            let limit = match parse_optional_usize_arg(args, "limit") {
+                Ok(v) => v.map(|n| n.clamp(1, 20)),
+                Err(msg) => return tool_text_error(msg),
+            };
+            let graph_expand = match parse_optional_bool_arg(args, "graph_expand") {
+                Ok(v) => v.unwrap_or(true),
+                Err(msg) => return tool_text_error(msg),
+            };
             let turn_snapshot = ctx.store.begin_turn_snapshot();
             let pctx = ProtocolContext {
                 tenant_id: ctx.config.tenant_id,
@@ -476,12 +504,16 @@ fn handle_tool_call(
                 read_snapshot: Some(turn_snapshot.snapshot()),
                 ..Default::default()
             };
+            let symbols = match parse_string_array_strict(args, "symbols") {
+                Ok(v) => v,
+                Err(msg) => return tool_text_error(msg),
+            };
             let op = MemoryControlOp::Query(MemQueryOp {
                 mode,
                 repo: resolved_repo.map(|id| id.to_string()),
                 prefix,
                 as_of,
-                symbols: parse_string_array(args, "symbols"),
+                symbols,
                 limit,
                 query: query.to_string(),
             });
@@ -529,14 +561,11 @@ fn handle_tool_call(
                 match ctx.store.get_memory(sid) {
                     Ok(Some(rec))
                         if rec.tenant_id == ctx.config.tenant_id && rec.repo_id == target_repo => {}
-                    Ok(Some(rec)) => {
+                    Ok(Some(_)) | Ok(None) => {
+                        // P1-08: Uniform non-disclosing error avoids leaking foreign tenant/repo ownership.
                         return tool_text_error(format!(
-                            "supersede_id {sid} belongs to tenant {} repo {}, not authorized target repo {target_repo}",
-                            rec.tenant_id, rec.repo_id
+                            "supersede_id {sid} not found or not accessible in target repo"
                         ));
-                    }
-                    Ok(None) => {
-                        return tool_text_error(format!("supersede_id {sid} not found"));
                     }
                     Err(e) => {
                         return tool_text_error(format!("failed to load supersede_id {sid}: {e}"));

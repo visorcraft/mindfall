@@ -24,8 +24,12 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   `--mcp`, 1 MiB line cap, pure JSON-RPC stdout, fail-closed write gating,
   repo-scoped `mindfall_write` supersession, strict arg type validation,
   snapshot-pinned `mindfall_query`).
+- `src/memory_page.rs`: versioned page manifests, canonical **`MKKV` v1** binary wire codec (`KvQuantKind`, `MongrelKvLayerBlob`, `MongrelKvPageBlob`, `encode_mongrel_kv_blob`, `decode_mongrel_kv_blob`, `256 MiB` limit, all 8 `MongrelKvScope` IDs), shared `_mindfall_pages.lock` across `stage_and_publish` and `sweep_orphan_files_locked` (never deletes manifests), and `inspect_all_pages` with `mongrel_kv` manifest cross-checks (`--inspect-pages`, `--sweep-orphan-pages`).
 - `src/store.rs`: `MindfallStore` batched ingest, atomic bi-temporal
-  supersession, fail-closed single-table `SearchRequest` translation, and
+  supersession, fail-closed single-table `SearchRequest` translation, P0.5
+  `_mindfall_embedder_fp.json` enforcement (`stored_embedding_dim()`,
+  `has_any_memory()`, legacy populated DB adoption guard, cross-dim refusal),
+  `reconcile_edges_atomic_checked` in-lock destructive-clear guard, and
   serialized `memory_stats` updates.
 - `src/embedder.rs`: pure-Rust `CandleBertEmbeddingProvider` (`candle-core` /
   `candle-nn` / `candle-transformers` / `tokenizers`) loading
@@ -81,13 +85,14 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   `--bench-get-memories` benchmark harness.
 - `tests/`: 10-test P0 correctness suite (`p0_correctness.rs`), plus protocol,
   retrieval, runtime, embedder/ingest, Codex regression, `reranker_tests.rs`,
-  and Phase 0–6 contract/sprint suites (`phase0_contract_tests.rs` through
-  `phase5_6_sprint2_tests.rs`, `phase7_codegraph_mcp_tests.rs` — **`140/140`
+  and Phase 0–7 contract/sprint suites (`phase0_contract_tests.rs` through
+  `phase5_6_sprint2_tests.rs`, `phase7_codegraph_mcp_tests.rs` — **`143/143`
   Rust tests** across `23` test targets).
 - `train/`: strictly offline GPU training, dataset preparation, evaluation,
   failure attribution, and GGUF export scripts (`train_retriever_150m.py`,
   `train_approach1_lora.py`, `run_online_rpo.py`, `eval_approach1.py`,
   `eval_general_capability.py`, `analyze_failure_breakdown.py`,
+  `compute_p57_bootstrap_ci.py`, `export_mongrel_kv_golden.py`,
   `approach2_cross_attn.py`, `approach2_v5_*.py`,
   `approach2_p58_mongrel_kv.py`, `approach2_p57_dual_channel.py`, `approach2_v6_literal_channel.py`, `approach2_v63_set_reader.py`,
   `approach2_p52_query_emitter.py`, `approach2_p53_pocket_emulator.py`,
@@ -96,8 +101,8 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   `build_v3_approach1_datasets.py`, `build_v3_counterfactual_dataset.py`,
   `build_v4_approach1_datasets.py`, `build_v5_counterfactual_dataset.py`,
   `squeeze_gguf_2d.py`, `memory_protocol.py`, `test_train_suite.py` —
-  **`103/103` passed with Torch on A100 (`10.132s`, `0` skipped, `0` errors);
-  bare `python3` without Torch: `57` passed / `46` skipped / `0` errors**).
+  **`107/107` passed with Torch on A100 (`10.265s`, `0` skipped, `0` errors);
+  bare `python3` without Torch: `59` passed / `48` skipped / `0` errors**).
 - `data_scripts/`: commercial-clean, anti-leakage dataset builders and auditor.
 - `docs/`: architecture, protocol specification, verified benchmarks, and TriPi
   ARM64/NPU deployment guide.
@@ -194,8 +199,9 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   warm-start at `lr > 2e-5` triggers an overfit-risk warning in
   `train_approach1_lora.py` (prefer fresh 1-epoch SFT or a short `--max-steps`
   run at `lr <= 1e-5`). On `agent-orange`, the current `tripi-server` binary is
-  `/home/thomas/tripi/build/tripi-server` (`v1.12.1` live-verified via
-  `GET /health` in Gate 10, `v1.12.0` in Gate 9; not `/home/thomas/projects/tripi/build/tripi-server` `1.9.0`).
+  `/home/thomas/tripi/build/tripi-server` (`v1.12.2` live-verified in Gate 11 &
+  Gate 12, `v1.12.1` in Gate 10, `v1.12.0` in Gate 9; not
+  `/home/thomas/projects/tripi/build/tripi-server` `1.9.0`).
 - **Commercial-clean & anti-leakage hygiene:** Never mix NC/ShareAlike sources
   into commercial training artifacts; never leak `has_answer` labels, locked
   test IDs, or future git/IDF state into training or chronological replay.

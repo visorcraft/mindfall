@@ -134,6 +134,9 @@ fn p31_batch_replay_in_process_and_subprocess_cli_isolated_simulation() {
                 &emb,
             ))
             .unwrap();
+        store
+            .check_or_persist_embedder_fingerprint(&emb.fingerprint(), true)
+            .unwrap();
         store.flush_all().unwrap();
     }
 

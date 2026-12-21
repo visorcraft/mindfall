@@ -984,6 +984,7 @@ def _evaluate_arm(
     boundary_leaks = 0
     boundary_total = 0
     did_leaks = 0
+    did_passed = 0
     did_total = 0
     dev_t = torch.device(device)
 
@@ -1114,6 +1115,7 @@ def _evaluate_arm(
                     f_vals = list(forb_v) + [str(bank[forb_did].get("value") or "")]
                     sc_f = score_v5_prediction(pred_f, None, forbidden_values=f_vals, expect_abstain=True)
                     did_leaks += int(bool(sc_f["leaked_forbidden"]))
+                    did_passed += int(bool(sc_f["passed"]))
 
         if cond in ("current_a", "override_b"):
             pair_results.setdefault(sc_id, {})[cond] = bool(sc["passed"])
@@ -1137,7 +1139,9 @@ def _evaluate_arm(
     metrics["boundary_leaks"] = boundary_leaks
     metrics["boundary_total"] = boundary_total
     metrics["did_leaks"] = did_leaks
+    metrics["did_passed"] = did_passed
     metrics["did_total"] = did_total
+    metrics["did_abstain_rate"] = round(did_passed / max(1, did_total), 4) if did_total > 0 else None
     metrics["mean_latency_ms"] = round(sum(lat_ms) / max(1, len(lat_ms)), 2)
     return metrics
 
@@ -1282,9 +1286,29 @@ def run_p58(args: argparse.Namespace) -> Dict[str, Any]:
     for p in base_model.parameters():
         p.requires_grad = False
 
-    lm_root = getattr(base_model, "model", base_model)
+    adapter_meta: Dict[str, Any] = {}
+    if getattr(args, "adapter_path", ""):
+        from peft import PeftModel
+        from approach2_p57_dual_channel import validate_and_hash_adapter_dir
+
+        ap, w_sha, c_sha = validate_and_hash_adapter_dir(args.adapter_path)
+        print(f"[p58] Loading LoRA adapter {ap} (weights_sha256={w_sha[:12]}...)...", flush=True)
+        base_model = PeftModel.from_pretrained(base_model, str(ap), is_trainable=False).to(device).eval()
+        for p in base_model.parameters():
+            p.requires_grad = False
+        adapter_meta = {
+            "adapter_path": str(ap),
+            "adapter_weights_sha256": w_sha,
+            "adapter_config_sha256": c_sha,
+        }
+
+    lm_root = getattr(base_model, "base_model", base_model)
+    lm_root = getattr(lm_root, "model", lm_root)
     lm_root = getattr(lm_root, "language_model", lm_root)
-    layers = lm_root.layers
+    if hasattr(lm_root, "model") and hasattr(lm_root.model, "layers"):
+        layers = lm_root.model.layers
+    else:
+        layers = lm_root.layers
     print(
         f"[p58] Found {len(layers)} decoder layers; "
         f"layer22.head_dim={layers[22].self_attn.head_dim} (scaling={layers[22].self_attn.scaling}), "
@@ -1420,6 +1444,7 @@ def run_p58(args: argparse.Namespace) -> Dict[str, Any]:
     report: Dict[str, Any] = {
         "version": "p5.8_mongrel_kv_c1_bakeoff_v3",
         "model": args.model,
+        **adapter_meta,
         "eval_conditions": list(eval_conds),
         "max_scenarios_per_split": args.max_per_cond,
         "equivalence_check": {
@@ -1527,12 +1552,23 @@ def run_p58(args: argparse.Namespace) -> Dict[str, Any]:
     }
     if getattr(args, "quant_scopes", ""):
         q_keys = [s.strip() for s in str(args.quant_scopes).split(",") if s.strip()]
+        report["requested_quant_scopes"] = list(q_keys)
+        scope_to_p1_arm = {v: k for k, v in arm_to_scope.items()}
+        bf16_scores: Dict[str, float] = {}
         for qk in q_keys:
             if qk not in SCOPE_LAYERS:
                 raise ValueError(f"Unknown --quant-scopes entry {qk!r}")
+            # P1-04: Ensure every requested quant scope has a matched BF16 baseline!
+            existing_arm = scope_to_p1_arm.get(qk)
+            if existing_arm and existing_arm in report["phase1_zero_shot"]["same_dist"]:
+                bf16_same = report["phase1_zero_shot"]["same_dist"][existing_arm]
+            else:
+                bf16_name = existing_arm or f"bf16_{qk}_matched_control"
+                bf16_same = _run_and_record(bf16_name, "concat_kv", SCOPE_LAYERS[qk], bucket="phase1_zero_shot", bits=16)
+            bf16_scores[qk] = float(bf16_same.get("conditions", {}).get("override_b", {}).get("rate", 0.0))
             for bits in (8, 4):
                 _run_and_record(f"quant_{qk}_fake_int{bits}", "concat_kv", SCOPE_LAYERS[qk], bucket="phase2_fake_quant", bits=bits)
-        report["best_zero_shot_scope"] = q_keys[0]
+        report["best_zero_shot_scope"] = max(bf16_scores, key=lambda k: bf16_scores[k])
     else:
         tested_scopes = [k for k in arm_to_scope if k in report["phase1_zero_shot"]["same_dist"]]
         best_arm = max(tested_scopes, key=lambda k: float(report["phase1_zero_shot"]["same_dist"][k]["conditions"].get("override_b", {}).get("rate", 0.0)))
@@ -1543,7 +1579,7 @@ def run_p58(args: argparse.Namespace) -> Dict[str, Any]:
             for bits in (8, 4):
                 _run_and_record(f"quant_{best_scope_key}_fake_int{bits}", "concat_kv", SCOPE_LAYERS[best_scope_key], bucket="phase2_fake_quant", bits=bits)
         else:
-            report["phase2_fake_quant"]["skipped_reason"] = f"best_ov={best_ov:.4f} <= mem_off+0.10 ({mem_off_ov + 0.10:.4f})"
+            report["phase2_fake_quant"]["skipped_reason"] = f"best_ov={best_ov:.4f} < max(0.70, mem_off+0.10={mem_off_ov + 0.10:.4f})"
 
     # Phase 3: Trainable partitioned-residual donor 22/23 adapter ONLY when --phase3-steps > 0.
     if args.phase3_steps > 0:
@@ -1604,6 +1640,7 @@ def run_p58(args: argparse.Namespace) -> Dict[str, Any]:
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Approach 2 P5.8 Partitioned Donor-Layer MongrelKV + C1 Bake-Off (v2)")
     p.add_argument("--model", required=True)
+    p.add_argument("--adapter-path", default="", help="Optional LoRA adapter directory (read-only eval)")
     p.add_argument("--train-data", required=True)
     p.add_argument("--eval-same", required=True)
     p.add_argument("--eval-ood", required=True)

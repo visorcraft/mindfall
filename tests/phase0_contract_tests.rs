@@ -210,7 +210,7 @@ fn p04_shared_exact_mode_fixtures_match_rust_protocol() {
 #[test]
 fn p05_embedder_fingerprint_persistence_and_truncation_audit() {
     let tmp = tempdir().unwrap();
-    let store = MindfallStore::create(tmp.path(), 16).unwrap();
+    let store = MindfallStore::create(tmp.path(), 768).unwrap();
 
     let fp1 = EmbedderFingerprint {
         provider_id: "mindfall-candle-bert".into(),
@@ -233,6 +233,14 @@ fn p05_embedder_fingerprint_persistence_and_truncation_audit() {
     assert!(!store
         .check_or_persist_embedder_fingerprint(&fp1, false)
         .unwrap());
+
+    // Mismatched dimension vs persisted schema fails closed even with allow_migrate=true (R10B P1-03).
+    let mut fp_wrong_dim = fp1.clone();
+    fp_wrong_dim.dimension = 16;
+    assert!(matches!(
+        store.check_or_persist_embedder_fingerprint(&fp_wrong_dim, true),
+        Err(MindfallError::Validation(_))
+    ));
 
     // Mismatch fails closed when allow_migrate=false.
     let mut fp2 = fp1.clone();
