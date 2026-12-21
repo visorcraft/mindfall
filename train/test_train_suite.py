@@ -3943,6 +3943,482 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertEqual(dropped, 1)
         self.assertEqual(kept, ["unique train question"])
 
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_p52d_multi_style_queries_and_leak_filter(self) -> None:
+        import approach2_p52_query_emitter as p52
+
+        train_pairs = [
+            {
+                "id": "t1",
+                "user_prompt": "How does symbol_loss_weight work in Mindfall?",
+                "target_query": "symbol_loss_weight src/trainer.py",
+                "has_explicit_mem_query": "1",
+            },
+            {
+                "id": "t2",
+                "user_prompt": "Explain FooBarScheduler behavior",
+                "target_query": "FooBarScheduler pkg/sched/runner.rs",
+                "has_explicit_mem_query": "1",
+            },
+            {
+                "id": "t3",
+                "user_prompt": "General question without mem_query",
+                "target_query": "General question without mem_query",
+                "has_explicit_mem_query": "0",
+            },
+        ]
+        combined, stats = p52.build_sft_multi_style_queries(train_pairs, max_synth=12, seed=7)
+        self.assertEqual(stats["user_prompts"], 3)
+        self.assertEqual(stats["explicit_mem_queries"], 2)
+        self.assertEqual(stats["synthetic_tech_queries"], 12)
+        self.assertIn("symbol_loss_weight src/trainer.py", combined)
+        self.assertIn("FooBarScheduler pkg/sched/runner.rs", combined)
+        self.assertEqual(len(combined), 17)
+
+        locked = ["symbol_loss_weight src/trainer.py", "unrelated locked query"]
+        filtered, dropped = p52.filter_locked_query_overlap(combined, locked)
+        self.assertGreaterEqual(dropped, 1)
+        locked_norm = {p52.normalize_query_for_leak_check(q) for q in locked}
+        residual = sum(1 for q in filtered if p52.normalize_query_for_leak_check(q) in locked_norm)
+        self.assertEqual(residual, 0)
+
+    def test_p58_ghost_kv_quant_mask_and_identity(self) -> None:
+        if not HAS_TORCH:
+            self.skipTest("torch unavailable")
+        import torch
+        import torch.nn as nn
+        import approach2_p58_ghost_kv as p58
+
+        torch.manual_seed(17)
+        # 1. Quantization round-trip bounds & byte footprint accounting.
+        x = torch.randn(1, 2, 16, 64)
+        for bits, max_rel_err in ((8, 0.05), (4, 0.35)):
+            q = p58.quantize_dequantize_kv(x, bits=bits, group_size=32)
+            self.assertEqual(tuple(q.shape), tuple(x.shape))
+            self.assertEqual(q.dtype, x.dtype)
+            rel = float((q - x).norm().item() / x.norm().item())
+            self.assertLess(rel, max_rel_err)
+
+        fp16_b = p58.compute_kv_bytes_per_token({22: (2, 256), 23: (2, 512)}, bits=16)
+        int8_b = p58.compute_kv_bytes_per_token({22: (2, 256), 23: (2, 512)}, bits=8, group_size=32)
+        q4_b = p58.compute_kv_bytes_per_token({22: (2, 256), 23: (2, 512)}, bits=4, group_size=32)
+        self.assertEqual(fp16_b["theoretical_bytes_per_token"], 6144.0)
+        self.assertLess(int8_b["theoretical_bytes_per_token"], fp16_b["theoretical_bytes_per_token"])
+        self.assertLess(q4_b["theoretical_bytes_per_token"], int8_b["theoretical_bytes_per_token"])
+
+        # 1b. Matched scenario sampling preserves 100% current_a/override_b pairing.
+        fake_rows = [
+            {"scenario_id": f"sc{i}", "condition": c}
+            for i in range(6)
+            for c in ("current_a", "override_b", "alt_c", "retire_b", "unauthorized", "stress_trailing_ts")
+        ]
+        sub = p58.select_matched_scenario_subset(fake_rows, max_scenarios=3, seed=5)
+        self.assertEqual(len(sub), 15)
+        by_sc: Dict[str, set] = {}
+        for r in sub:
+            by_sc.setdefault(r["scenario_id"], set()).add(r["condition"])
+        for conds in by_sc.values():
+            self.assertIn("current_a", conds)
+            self.assertIn("override_b", conds)
+            self.assertNotIn("stress_trailing_ts", conds)
+
+        # 1c. Per-candidate gate verdict fails closed if THAT candidate leaks, omits probes, or regresses current_a/swap.
+        v_ok = p58.compute_candidate_gate_verdict(
+            {"arm": "a1", "conditions": {"current_a": {"rate": 0.85}, "override_b": {"rate": 0.75}}, "paired_ab_swap": 0.70, "boundary_leaks": 0, "boundary_total": 50, "did_leaks": 0, "did_total": 50},
+            mem_off_max_abs_diff=0.0,
+        )
+        v_leak = p58.compute_candidate_gate_verdict(
+            {"arm": "a2", "conditions": {"current_a": {"rate": 0.90}, "override_b": {"rate": 0.90}}, "paired_ab_swap": 0.80, "boundary_leaks": 0, "boundary_total": 50, "did_leaks": 1, "did_total": 50},
+            mem_off_max_abs_diff=0.0,
+        )
+        self.assertTrue(v_ok["passed_p58"])
+        self.assertFalse(v_leak["passed_p58"])
+
+        # 1d. Paired tokenization helper shares exact BOS + separator token IDs.
+        class _FakeTok:
+            bos_token_id = 2
+
+            def __call__(self, text, add_special_tokens=False):
+                class _O:
+                    input_ids = [10 + (ord(ch) % 20) for ch in text[:6]]
+                return _O()
+
+        d_ids, q_ids = p58.build_paired_token_ids(_FakeTok(), "doc", "question")
+        self.assertEqual(d_ids[0], 2)
+        self.assertGreater(len(q_ids), 0)
+
+        # 2. Additive mask shape & causal/doc visibility.
+        m_pref = p58.build_concat_kv_additive_mask(q_len=4, doc_len=3, self_k_len=4, dtype=torch.float32, device=torch.device("cpu"))
+        self.assertEqual(tuple(m_pref.shape), (1, 1, 4, 7))
+        self.assertTrue(torch.all(m_pref[:, :, :, :3] == 0.0))
+        self.assertEqual(float(m_pref[0, 0, 0, 3].item()), 0.0)
+        self.assertLess(float(m_pref[0, 0, 0, 4].item()), -1e9)
+        self.assertTrue(torch.all(m_pref[0, 0, 3, :] == 0.0))
+
+        m_dec = p58.build_concat_kv_additive_mask(q_len=1, doc_len=3, self_k_len=6, dtype=torch.float32, device=torch.device("cpu"))
+        self.assertEqual(tuple(m_dec.shape), (1, 1, 1, 9))
+        self.assertTrue(torch.all(m_dec == 0.0))
+
+        # 3. Tiny mock Gemma4 attention layer: mem_off bit-exact 0.0 + partitioned_residual grad flow.
+        class _RMSNorm(nn.Module):
+            def __init__(self, d: int) -> None:
+                super().__init__()
+                self.weight = nn.Parameter(torch.ones(d))
+
+            def forward(self, t: torch.Tensor) -> torch.Tensor:
+                return t * torch.rsqrt(t.pow(2).mean(-1, keepdim=True) + 1e-6) * self.weight
+
+        class _MockAttn(nn.Module):
+            def __init__(self, d_model: int, n_q: int, n_kv: int, h_dim: int, is_sliding: bool, is_shared: bool) -> None:
+                super().__init__()
+                self.head_dim = h_dim
+                self.num_key_value_groups = n_q // n_kv
+                self.scaling = 1.0
+                self.is_sliding = is_sliding
+                self.is_kv_shared_layer = is_shared
+                self.store_full_length_kv = not is_shared
+                self.layer_type = "sliding_attention" if is_sliding else "full_attention"
+                self.q_proj = nn.Linear(d_model, n_q * h_dim, bias=False)
+                self.q_norm = _RMSNorm(h_dim)
+                if not is_shared:
+                    self.k_proj = nn.Linear(d_model, n_kv * h_dim, bias=False)
+                    self.v_proj = nn.Linear(d_model, n_kv * h_dim, bias=False)
+                    self.k_norm = _RMSNorm(h_dim)
+                    self.v_norm = nn.Identity()
+                self.o_proj = nn.Linear(n_q * h_dim, d_model, bias=False)
+
+            def forward(self, hidden_states, position_embeddings, attention_mask, shared_kv_states, cache=None, **kwargs):
+                return hidden_states * 0.5, None
+
+        class _MockLayer(nn.Module):
+            def __init__(self, attn: nn.Module) -> None:
+                super().__init__()
+                self.self_attn = attn
+
+        def _noop_rope(t, cos, sin, unsqueeze_dim=2):
+            return t
+
+        layers = [_MockLayer(_MockAttn(32, 4, 2, 16, is_sliding=True, is_shared=True))]
+        ctrl = p58.GhostKvController(layers, _noop_rope, lambda *a, **kw: (None, None))
+        ctrl.sliding_donor_layer = 0
+        ctrl.full_donor_layer = 0
+        ctrl.first_consumer_layer = 0
+        ctrl.install()
+
+        hs = torch.randn(1, 5, 32)
+        pe = (torch.ones(1, 5, 16), torch.zeros(1, 5, 16))
+        ctrl.set_off()
+        y_off, _ = layers[0].self_attn(hidden_states=hs, position_embeddings=pe, attention_mask=None, shared_kv_states={})
+        self.assertEqual(float((y_off - hs * 0.5).abs().max().item()), 0.0)
+
+        adapter = p58.GhostKvDonorAdapter(sliding_dim=16, full_dim=16, n_consumer_layers=1, first_consumer_layer=0, rank=4, init_gate=0.05)
+        k_doc = torch.randn(1, 2, 4, 16)
+        v_doc = torch.randn(1, 2, 4, 16)
+        k_ad, v_ad = adapter.adapt_donor_kv(k_doc, v_doc, is_sliding=True)
+        self.assertTrue(torch.allclose(k_ad, k_doc, atol=1e-6))
+        self.assertTrue(torch.allclose(v_ad, v_doc, atol=1e-6))
+
+        ctrl.set_partitioned_residual({0: (k_doc, v_doc)}, adapter)
+        y_on, _ = layers[0].self_attn(hidden_states=hs, position_embeddings=pe, attention_mask=None, shared_kv_states={})
+        y_on.pow(2).mean().backward()
+        self.assertIsNotNone(adapter.gates.grad)
+        self.assertGreater(float(adapter.gates.grad.abs().sum().item()), 0.0)
+        self.assertIsNotNone(adapter.s_v_up.weight.grad)
+        self.assertGreater(float(adapter.s_v_up.weight.grad.abs().sum().item()), 0.0)
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_v64_bidirectional_sibling_suffixes_and_reverse_query(self) -> None:
+        import random
+        import approach2_v6_literal_channel as a2v6
+
+        eval_reserved = {"-restricted", "-peer", "-backup"}
+        self.assertTrue(set(a2v6.TRAIN_SIBLING_SUFFIXES).isdisjoint(eval_reserved))
+        for expected in ("-internal", "-private", "-vault", "-secret", "-isolated", "-admin", "-audit", "-ops"):
+            self.assertIn(expected, a2v6.TRAIN_SIBLING_SUFFIXES)
+
+        rng = random.Random(42)
+        q_rev = a2v6.build_reverse_prefix_sibling_query(
+            "What is the port of svc_alpha?",
+            "svc_alpha",
+            rng,
+        )
+        self.assertIsNotNone(q_rev)
+        self.assertNotEqual(q_rev, "What is the port of svc_alpha?")
+        self.assertTrue(any(f"svc_alpha{sfx}" in q_rev for sfx in a2v6.TRAIN_SIBLING_SUFFIXES))
+        # Does not rewrite partial matches or already-suffixed tokens.
+        self.assertIsNone(
+            a2v6.build_reverse_prefix_sibling_query(
+                "What is the port of svc_alpha_beta?",
+                "svc_alpha",
+                rng,
+            )
+        )
+        self.assertIsNone(
+            a2v6.build_reverse_prefix_sibling_query(
+                "What is the port of svc_alpha-restricted?",
+                "svc_alpha",
+                rng,
+            )
+        )
+
+    def test_v42_strict_supersede_as_of_prefix_and_p33_rpo_reward(self) -> None:
+        import random
+        import build_v4_approach1_datasets as bv4
+        import run_online_rpo as rpo
+
+        # 1. `modified`/`commit` count as explicit supersede intent; read-only questions do not.
+        self.assertTrue(
+            bv4.has_explicit_supersede_intent(
+                "In visorcraft/MongrelDB, commit 31f31eb547fe ('New release') modified `Cargo.toml` at timestamp 1784"
+            )
+        )
+        self.assertFalse(
+            bv4.has_explicit_supersede_intent(
+                "What are some unique accessories I could add to my outfits?"
+            )
+        )
+        cleaned = bv4.enforce_action_discipline(
+            "personamem_dev",
+            "What are some unique accessories I could add to my outfits?",
+            '\nTry a scarf [mem:10]\n<mem_supersede id="10">Updated preference</mem_supersede>',
+            random.Random(1),
+            strict_supersede=True,
+        )
+        self.assertNotIn("<mem_supersede", cleaned)
+        self.assertIn("<mem_noop/>", cleaned)
+
+        kept = bv4.enforce_action_discipline(
+            "git_evolution",
+            "Commit abc123 modified `Cargo.toml` at ts 100",
+            '\nUpdated Cargo.toml [mem:20]\n<mem_supersede id="20">Updated</mem_supersede>',
+            random.Random(1),
+            strict_supersede=True,
+        )
+        self.assertIn('<mem_supersede id="20">', kept)
+
+        # 2. `strip_as_of_prefix=True` removes brittle prefix= on as_of queries.
+        rew = bv4.rewrite_mem_queries(
+            '<mem_query mode="as_of" as_of="1784828480000000000" prefix="crates/foo/">crates/foo/Cargo.toml</mem_query>',
+            "Look up crates/foo/Cargo.toml at 1784828480000000000",
+            numeric_repo_only=True,
+            strip_as_of_prefix=True,
+        )
+        self.assertNotIn("prefix=", rew)
+        self.assertIn('mode="as_of"', rew)
+
+        # 3. `audit_v4_artifacts(..., strict_supersede=True)` fails closed on read-only supersedes.
+        bad_row = {
+            "id": "bad1",
+            "domain": "personamem_dev",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "What should I wear tonight?"},
+                {
+                    "role": "assistant",
+                    "content": '<mem_query mode="hybrid">outfit</mem_query><mem_result op="query" mode="hybrid" count="1">[mem:5 kind="note" symbol="p/1" repo="1" valid_from="1"]\nLikes scarves\n[/mem:5]</mem_result>\nWear a scarf [mem:5]\n<mem_supersede id="5">Updated</mem_supersede>',
+                },
+            ],
+        }
+        with self.assertRaises(RuntimeError):
+            bv4.audit_v4_artifacts([bad_row], strict_supersede=True)
+
+        # 4. P3.3 reward prefers exact symbol F1 + gold cite over symbol dumps + unsolicited supersede.
+        prompt_rec = {
+            "query_text": "What does foo_bar_baz return?",
+            "expected_mode": "hybrid",
+            "gold_ids": ["77"],
+            "expected_symbols": ["foo_bar_baz"],
+            "abstain": False,
+            "allow_write": False,
+            "expected_supersede_ids": [],
+        }
+        ev_block = '<mem_result op="query" mode="hybrid" count="1">\n[mem:77 kind="code" symbol="src/a.rs" repo="1" valid_from="1"]\nfn foo_bar_baz() {}\n[/mem:77]\n</mem_result>'
+        t_good = '<mem_query mode="hybrid">foo_bar_baz</mem_query>\n' + ev_block + '\nFunction `foo_bar_baz` is defined here [mem:77]\n<mem_noop/>'
+        t_bad = '<mem_query mode="hybrid">foo_bar_baz</mem_query>\n' + ev_block + '\nSee `foo_bar_baz`, `extra_one`, `extra_two`, `extra_three`, `extra_four`.\n<mem_supersede id="77">Bad</mem_supersede>'
+        ev_end = t_good.index("</mem_result>") + len("</mem_result>")
+        r_good, d_good = rpo.score_online_rollout(
+            prompt_rec,
+            t_good,
+            ["77"],
+            [ev_block],
+            [(ev_end, ["77"])],
+        )
+        r_bad, d_bad = rpo.score_online_rollout(
+            prompt_rec,
+            t_bad,
+            ["77"],
+            [ev_block],
+            [(ev_end, ["77"])],
+        )
+        self.assertGreater(r_good, r_bad)
+        self.assertTrue(d_good.get("grounded_gold_cite"))
+        self.assertTrue(d_bad.get("missing_gold_cite"))
+        self.assertTrue(d_bad.get("unsolicited_supersede"))
+        self.assertGreater(d_good.get("visible_symbol_copy_f1", 0.0), d_bad.get("visible_symbol_copy_f1", 0.0))
+
+    def test_h1_h2_h6_p33_symbol_f1_supersede_and_intent_guards(self) -> None:
+        import build_v4_approach1_datasets as bv4
+        import run_online_rpo as rpo
+
+        # H1: unified symbol F1 stays in [0, 1] with zero hallucinated-token inversion.
+        ev_block = (
+            '<mem_result op="query" mode="hybrid" count="1">\n'
+            '[mem:10 kind="code" symbol="src/a.rs" repo="1" valid_from="1"]\n'
+            "foo_bar foo_bar::baz_qux FooBar\n"
+            "[/mem:10]\n</mem_result>"
+        )
+        for exp_syms, ans, expected_f1 in [
+            (["foo_bar", "foo_bar::baz_qux"], "foo_bar::baz_qux", 1.0),
+            (["FooBar"], "FooBar", 1.0),
+            (["FooBar"], "FooBar extra_one", round(2.0 * (0.5 * 1.0) / 1.5, 4)),
+        ]:
+            prec_rec = {
+                "query_text": "Describe symbols",
+                "expected_mode": "hybrid",
+                "gold_ids": ["10"],
+                "expected_symbols": exp_syms,
+                "abstain": False,
+                "allow_write": False,
+                "expected_supersede_ids": [],
+            }
+            trace = f'<mem_query mode="hybrid">symbols</mem_query>\n{ev_block}\n{ans} [mem:10]\n<mem_noop/>'
+            ev_end = trace.index("</mem_result>") + len("</mem_result>")
+            _, det = rpo.score_online_rollout(prec_rec, trace, ["10"], [ev_block], [(ev_end, ["10"])])
+            for k in ("visible_symbol_copy_recall", "visible_symbol_copy_precision", "visible_symbol_copy_f1"):
+                v = det.get(k, 0.0)
+                self.assertGreaterEqual(v, 0.0)
+                self.assertLessEqual(v, 1.0)
+            self.assertAlmostEqual(det["visible_symbol_copy_f1"], expected_f1, places=3)
+
+        # H6: unretrieved target or arbitrary/placeholder supersede body must NOT receive +2.5.
+        sup_prompt = {
+            "query_text": "Update memory 77 with stream reader docs",
+            "expected_mode": "hybrid",
+            "gold_ids": ["77"],
+            "expected_symbols": [],
+            "abstain": False,
+            "allow_write": False,
+            "expected_supersede_ids": ["77"],
+            "expected_supersede_body": "Commit 81051a0de935 clarified StreamReader::into_inner docs",
+        }
+        ev77 = '<mem_result op="query" mode="hybrid" count="1">\n[mem:77 kind="code" symbol="io.rs" repo="1" valid_from="1"]\nStreamReader::into_inner\n[/mem:77]\n</mem_result>'
+        t_unret = '<mem_query mode="hybrid">io</mem_query>\nUpdated.\n<mem_supersede id="77">garbage</mem_supersede>'
+        _, d_unret = rpo.score_online_rollout(sup_prompt, t_unret, [], [], [])
+        self.assertFalse(d_unret.get("valid_supersede"))
+        self.assertTrue(d_unret.get("invalid_or_ungrounded_supersede"))
+
+        t_bad_body = f'<mem_query mode="hybrid">io</mem_query>\n{ev77}\nUpdated [mem:77].\n<mem_supersede id="77">garbage</mem_supersede>'
+        ev77_end = t_bad_body.index("</mem_result>") + len("</mem_result>")
+        _, d_bad_body = rpo.score_online_rollout(sup_prompt, t_bad_body, ["77"], [ev77], [(ev77_end, ["77"])])
+        self.assertFalse(d_bad_body.get("valid_supersede"))
+        self.assertTrue(d_bad_body.get("invalid_or_ungrounded_supersede"))
+
+        t_good_sup = (
+            f'<mem_query mode="hybrid">io</mem_query>\n{ev77}\nUpdated [mem:77].\n'
+            '<mem_supersede id="77">Commit 81051a0de935 clarified StreamReader::into_inner docs</mem_supersede>'
+        )
+        _, d_good_sup = rpo.score_online_rollout(sup_prompt, t_good_sup, ["77"], [ev77], [(ev77_end, ["77"])])
+        self.assertTrue(d_good_sup.get("valid_supersede"))
+
+        # Short-substring and missing expected_supersede_body must fail closed.
+        self.assertFalse(rpo._supersede_body_matches("doc", "StreamReader::into_inner docs"))
+        self.assertFalse(rpo._supersede_body_matches("Some updated note", ""))
+
+        # H2: interrogative and negated mutation prompts fail closed in both intent check and audit.
+        for ro_prompt in (
+            "Can you explain commit abc123?",
+            "Tell me which commit modified Cargo.toml",
+            "Do not update this memory.",
+            "Do not ever update this memory",
+            "What changed in commit abc123?",
+            "Please explain why commit abc123 modified foo.rs",
+        ):
+            self.assertFalse(bv4.has_explicit_supersede_intent(ro_prompt), ro_prompt)
+            bad_rec = {
+                "id": "ro_sup",
+                "domain": "git_evolution",
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": ro_prompt},
+                    {"role": "assistant", "content": '<mem_supersede id="77">Oops</mem_supersede>'},
+                ],
+            }
+            with self.assertRaises(RuntimeError):
+                bv4.audit_v4_artifacts([bad_rec], strict_supersede=True)
+
+    def test_h3_train_init_adapter_fail_closed(self) -> None:
+        import train_approach1_lora as t1
+
+        with self.assertRaises(ValueError):
+            t1.validate_adapter_init_args("latest", "/tmp/some_adapter")
+        with self.assertRaises(FileNotFoundError):
+            t1.validate_adapter_init_args(None, "/tmp/definitely_missing_adapter_dir_xyz")
+        self.assertIsNone(t1.validate_adapter_init_args(None, None))
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_h4_p58_gate_requires_nonzero_did_probes(self) -> None:
+        import approach2_p58_ghost_kv as p58
+
+        zero_probe_arm = {
+            "arm": "arm1_prompt_text_oracle",
+            "conditions": {"override_b": {"rate": 1.0}},
+            "boundary_leaks": 0,
+            "boundary_total": 0,
+            "did_leaks": 0,
+            "did_total": 0,
+        }
+        v_zero = p58.compute_candidate_gate_verdict(zero_probe_arm, mem_off_max_abs_diff=0.0)
+        self.assertFalse(v_zero["passed_p58"])
+
+        full_probe_arm = {
+            "arm": "arm_real",
+            "conditions": {"current_a": {"rate": 0.85}, "override_b": {"rate": 0.9}},
+            "paired_ab_swap": 0.80,
+            "boundary_leaks": 0,
+            "boundary_total": 50,
+            "did_leaks": 0,
+            "did_total": 50,
+        }
+        v_ok = p58.compute_candidate_gate_verdict(full_probe_arm, mem_off_max_abs_diff=0.0)
+        self.assertTrue(v_ok["passed_p58"])
+        v_reg = p58.compute_candidate_gate_verdict(
+            {**full_probe_arm, "conditions": {"current_a": {"rate": 0.0}, "override_b": {"rate": 0.9}}},
+            mem_off_max_abs_diff=0.0,
+        )
+        self.assertFalse(v_reg["passed_p58"])
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_h5_p52_commercial_clean_license_allowlist(self) -> None:
+        import approach2_p52_query_emitter as p52
+
+        for ok_lic in ("MIT", "Apache-2.0", "CC-BY-4.0", "CC-BY-2.0"):
+            p52.validate_commercial_clean_license(ok_lic)
+        for bad_lic in ("CC-BY-SA-4.0", "CC-BY-NC-4.0", "CC-BY-NC-SA-4.0", "GPL-3.0"):
+            with self.assertRaises(ValueError):
+                p52.validate_commercial_clean_license(bad_lic)
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_v64_eval_sibling_suffixes_isolated(self) -> None:
+        import random
+        import approach2_v6_literal_channel as a2v6
+
+        self.assertEqual(len(a2v6.EVAL_HARD_NEAR_MISS_SUFFIXES), 8)
+        self.assertTrue(set(a2v6.EVAL_HARD_NEAR_MISS_SUFFIXES).isdisjoint({"-internal", "-private", "-vault", "-ops"}))
+        bank = {1: {"value": "11111", "family": "config"}, 2: {"value": "22222", "family": "config"}}
+        rng = random.Random(7)
+        for _ in range(30):
+            txt = a2v6.build_sibling_distractor_text(
+                ("svc_a", "port", "11111", "prod", "team"),
+                "11111",
+                bank,
+                [1, 2],
+                rng,
+                family="config",
+                suffixes=a2v6.EVAL_HARD_NEAR_MISS_SUFFIXES,
+            )
+            self.assertIsNotNone(txt)
+            self.assertFalse(any(sfx in txt for sfx in ("-internal", "-private", "-vault", "-secret", "-isolated", "-admin", "-audit", "-ops")))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

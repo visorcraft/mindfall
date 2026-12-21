@@ -268,6 +268,7 @@ def rewrite_mem_queries(
     user_prompt: str,
     *,
     numeric_repo_only: bool = False,
+    strip_as_of_prefix: bool = False,
 ) -> str:
     """Sanitize attributes and distill bodies of every `<mem_query>` in assistant_text."""
 
@@ -278,6 +279,8 @@ def rewrite_mem_queries(
         )
         if "mode" not in clean_attrs:
             clean_attrs["mode"] = "hybrid"
+        if strip_as_of_prefix and clean_attrs.get("mode") == "as_of":
+            clean_attrs.pop("prefix", None)
         clean_body = distill_query_body(match.group("body"), user_prompt, max_words=MAX_QUERY_WORDS)
         return _format_query_tag(clean_attrs, clean_body)
 
@@ -366,17 +369,23 @@ def enforce_action_discipline(
     user_prompt: str,
     after_text: str,
     rng: random.Random,
+    *,
+    strict_supersede: bool = False,
 ) -> str:
-    """Convert generic read-only `personamem_dev` `<mem_write>` to `<mem_noop/>`, keeping genuine fact writes."""
+    """Convert generic read-only `<mem_write>` / bogus `<mem_supersede>` to `<mem_noop/>`."""
+    out = after_text
+    if strict_supersede and "<mem_supersede" in out:
+        if not has_explicit_supersede_intent(user_prompt):
+            out = MEM_SUPERSEDE_FULL_RE.sub("<mem_noop/>", out)
     if domain != "personamem_dev":
-        return after_text
-    if "<mem_write" not in after_text:
-        return after_text
+        return out
+    if "<mem_write" not in out:
+        return out
     # Keep writes grounded in first-person user fact disclosures; convert generic advice questions to <mem_noop/>
     has_user_fact = bool(FIRST_PERSON_FACT_RE.search(user_prompt))
     if not has_user_fact:
-        return MEM_WRITE_FULL_RE.sub("<mem_noop/>", after_text)
-    return after_text
+        return MEM_WRITE_FULL_RE.sub("<mem_noop/>", out)
+    return out
 
 
 def _build_distractor_result_block(
@@ -924,13 +933,23 @@ def _synthesize_hybrid_unscoped_rows(
 
 
 _READ_ONLY_Q_PREFIX_RE = re.compile(
-    r"^\s*(?:what|how|why|when|where|which|who|show|describe|explain)\b",
+    r"^\s*(?:what|how|why|when|where|which|who|show|describe|explain|"
+    r"tell\s+me|list|can\s+you|could\s+you|would\s+you|will\s+you|"
+    r"please\s+(?:explain|describe|show|tell)|"
+    r"is|are|was|were|does|did|do\s+you|have\s+you|has)\b",
+    re.IGNORECASE,
+)
+
+_NEGATED_MUTATION_RE = re.compile(
+    r"\b(?:do\s+not|don't|never|avoid|without)\s+"
+    r"(?:(?:ever|just|actually|simply)\s+)*"
+    r"(?:update|updated|replace|change|correct|supersede|modify|overwrite|edit|write|store|save)\b",
     re.IGNORECASE,
 )
 
 EXPLICIT_SUPERSEDE_INTENT_RE = re.compile(
     r"\b(?:update|updated|replace|replaced|change|changed|correct|corrected|"
-    r"supersede|superseded|moved\s+to|switched\s+to|renamed|overwrite|deprecate|"
+    r"supersede|superseded|modified|modify|commit|moved\s+to|switched\s+to|renamed|overwrite|deprecate|"
     r"no\s+longer|actually\s+it'?s|i\s+now\s+(?:use|prefer|run|live|work)|"
     r"now\s+(?:is|uses|runs|lives|prefers)|set\s+\S+\s+to)\b",
     re.IGNORECASE,
@@ -938,18 +957,19 @@ EXPLICIT_SUPERSEDE_INTENT_RE = re.compile(
 
 
 def has_explicit_supersede_intent(text: str) -> bool:
-    """Return True iff text states an explicit mutation intent (excluding read-only questions)."""
-    return not _READ_ONLY_Q_PREFIX_RE.match(text) and bool(
-        EXPLICIT_SUPERSEDE_INTENT_RE.search(text)
-    )
+    """Return True iff text states an explicit non-negated mutation intent (excluding questions)."""
+    if _READ_ONLY_Q_PREFIX_RE.match(text) or _NEGATED_MUTATION_RE.search(text):
+        return False
+    return bool(EXPLICIT_SUPERSEDE_INTENT_RE.search(text))
 
 
 def audit_v4_artifacts(
     sft_rows: Sequence[Dict[str, Any]],
     *,
     numeric_repo_only: bool = False,
+    strict_supersede: bool = False,
 ) -> Dict[str, Any]:
-    """Fail-closed post-build audit for Approach 1 v4/v4.1 SFT dataset."""
+    """Fail-closed post-build audit for Approach 1 v4/v4.1/v4.2 SFT dataset."""
     base_audit = audit_v2_artifacts(list(sft_rows), [])
 
     unprompted_mem_repo = 0
@@ -959,6 +979,7 @@ def audit_v4_artifacts(
     max_q_words = 0
     overlong_queries = 0
     lazy_answers = 0
+    read_only_supersedes = 0
     action_counts: Counter = Counter()
 
     for rec in sft_rows:
@@ -966,6 +987,9 @@ def audit_v4_artifacts(
         user_msg = next((str(m.get("content", "")) for m in msgs if m.get("role") == "user"), "")
         asst_msg = next((str(m.get("content", "")) for m in msgs if m.get("role") == "assistant"), "")
         user_low = user_msg.lower()
+        prose_only = MEM_RESULT_FULL_RE.sub(" ", asst_msg)
+        if strict_supersede and parse_mem_supersedes(prose_only) and not has_explicit_supersede_intent(user_msg):
+            read_only_supersedes += 1
 
         for q in parse_mem_queries(asst_msg):
             if not q.valid:
@@ -987,7 +1011,6 @@ def audit_v4_artifacts(
                 unprompted_mem_prefix += 1
 
         # Check answer prose outside <mem_result> for lazy pointer boilerplate
-        prose_only = MEM_RESULT_FULL_RE.sub(" ", asst_msg)
         if LAZY_POINTER_RE.search(prose_only):
             lazy_answers += 1
 
@@ -1013,6 +1036,8 @@ def audit_v4_artifacts(
         errors.append(f"overlong_queries={overlong_queries} (max={max_q_words})")
     if lazy_answers > 0:
         errors.append(f"lazy_pointer_answers={lazy_answers}")
+    if strict_supersede and read_only_supersedes > 0:
+        errors.append(f"read_only_supersedes={read_only_supersedes}")
     if errors:
         raise RuntimeError("V4 AUDIT FAILED: " + ", ".join(errors))
 
@@ -1026,6 +1051,7 @@ def audit_v4_artifacts(
         "max_query_words": max_q_words,
         "overlong_queries": overlong_queries,
         "lazy_pointer_answers": lazy_answers,
+        "read_only_supersedes": read_only_supersedes,
         "action_counts": dict(action_counts),
     }
 
@@ -1042,10 +1068,11 @@ def build_v4_approach1_datasets(
     max_rpo_prompts: int = 1000,
     profile: str = "v4",
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
-    """Build v4/v4.1 SFT rows, train-only retrieval bank, and Online-RPO prompt set."""
-    if profile not in {"v4", "v4.1"}:
-        raise ValueError(f"Unknown dataset profile: {profile!r} (expected 'v4' or 'v4.1')")
-    is_v41 = profile == "v4.1"
+    """Build v4/v4.1/v4.2 SFT rows, train-only retrieval bank, and Online-RPO prompt set."""
+    if profile not in {"v4", "v4.1", "v4.2"}:
+        raise ValueError(f"Unknown dataset profile: {profile!r} (expected 'v4', 'v4.1', or 'v4.2')")
+    is_v41 = profile in {"v4.1", "v4.2"}
+    is_v42 = profile == "v4.2"
     numeric_repo_only = is_v41
     if is_v41:
         n_exact_lookup = 260 if n_exact_lookup == 400 else n_exact_lookup
@@ -1129,7 +1156,9 @@ def build_v4_approach1_datasets(
             continue
 
         # Fix 1 & 2: sanitize repo/prefix & distill query bodies
-        asst_msg = rewrite_mem_queries(asst_msg, user_msg, numeric_repo_only=numeric_repo_only)
+        asst_msg = rewrite_mem_queries(
+            asst_msg, user_msg, numeric_repo_only=numeric_repo_only, strip_as_of_prefix=is_v42
+        )
 
         res_m = MEM_RESULT_FULL_RE.search(asst_msg)
         copied_syms: List[str] = []
@@ -1144,8 +1173,8 @@ def build_v4_approach1_datasets(
 
             # Fix 3: eliminate lazy pointers
             after = rewrite_lazy_answer_if_needed(dom, user_msg, gold_id, gold_body, after)
-            # Fix 5: action discipline on read-only personamem writes
-            after = enforce_action_discipline(dom, user_msg, after, rng)
+            # Fix 5: action discipline on read-only writes & (v4.2) bogus read-only supersedes
+            after = enforce_action_discipline(dom, user_msg, after, rng, strict_supersede=is_v42)
 
             # Guarantee grounded [mem:<gold_id>] citation in answer outside <mem_result>
             if gold_id not in extract_citations(after):
@@ -1188,6 +1217,9 @@ def build_v4_approach1_datasets(
                     "default_repo": train_bank_by_id[gold_id]["repo_id"] if gold_id in train_bank_by_id else None,
                 }
             )
+        else:
+            # Ensure non-result rows cannot bypass action discipline.
+            asst_msg = enforce_action_discipline(dom, user_msg, asst_msg, rng, strict_supersede=is_v42)
 
         base_v4_rows.append(
             {
@@ -1208,15 +1240,27 @@ def build_v4_approach1_datasets(
     if numeric_repo_only:
         for lr in long_rows:
             u = lr["messages"][1]["content"]
-            lr["messages"][2]["content"] = rewrite_mem_queries(
-                lr["messages"][2]["content"], u, numeric_repo_only=True
+            a_rew = rewrite_mem_queries(
+                lr["messages"][2]["content"],
+                u,
+                numeric_repo_only=True,
+                strip_as_of_prefix=is_v42,
             )
+            if is_v42 and "<mem_supersede" in a_rew and not has_explicit_supersede_intent(u):
+                a_rew = MEM_SUPERSEDE_FULL_RE.sub("<mem_noop/>", a_rew)
+            lr["messages"][2]["content"] = a_rew
     exact_rows = _synthesize_exact_copy_lookup_rows(
         code_bank, distractor_pool, n_exact_lookup, rng, numeric_repo_only=numeric_repo_only
     )
     asof_rows = _synthesize_temporal_as_of_rows(
         code_bank, distractor_pool, n_temporal_as_of, rng, numeric_repo_only=numeric_repo_only
     )
+    if is_v42:
+        for ar in asof_rows:
+            u = ar["messages"][1]["content"]
+            ar["messages"][2]["content"] = rewrite_mem_queries(
+                ar["messages"][2]["content"], u, numeric_repo_only=True, strip_as_of_prefix=True
+            )
     err_rows = _synthesize_error_and_empty_rows(
         base_v4_rows, n_error_empty, rng, error_retry_prob=(0.75 if is_v41 else 0.50)
     )
@@ -1237,6 +1281,15 @@ def build_v4_approach1_datasets(
     contrast_noop_rows: List[Dict[str, Any]] = []
     if is_v41:
         hybrid_unscoped_rows = _synthesize_hybrid_unscoped_rows(base_v4_rows, 200, rng)
+        if is_v42:
+            for hr in hybrid_unscoped_rows:
+                u = hr["messages"][1]["content"]
+                a_h = rewrite_mem_queries(
+                    hr["messages"][2]["content"], u, numeric_repo_only=True, strip_as_of_prefix=True
+                )
+                if "<mem_supersede" in a_h and not has_explicit_supersede_intent(u):
+                    a_h = MEM_SUPERSEDE_FULL_RE.sub("<mem_noop/>", a_h)
+                hr["messages"][2]["content"] = a_h
         sup_domains: Set[str] = set()
         for r in base_v4_rows:
             u = r["messages"][1]["content"]
@@ -1246,16 +1299,20 @@ def build_v4_approach1_datasets(
                 dup = dict(r)
                 dup["id"] = f"{r['id']}_supdup"
                 supersede_upsample_rows.append(dup)
+        noop_target_doms = (
+            {"personamem_dev", "memoryagentbench_dev", "longmemeval_dev"} if is_v42 else sup_domains
+        )
         noop_cands = [
             r
             for r in base_v4_rows
             if "<mem_noop/>" in r["messages"][2]["content"]
             and "<mem_supersede" not in r["messages"][2]["content"]
-            and (not sup_domains or str(r.get("domain") or "") in sup_domains)
+            and (not noop_target_doms or str(r.get("domain") or "") in noop_target_doms)
         ]
         if noop_cands:
             rng.shuffle(noop_cands)
-            for idx_n, nr in enumerate(noop_cands[:120]):
+            n_noop_ctr = 300 if is_v42 else 120
+            for idx_n, nr in enumerate(noop_cands[:n_noop_ctr]):
                 nc = dict(nr)
                 nc["id"] = f"{nr['id']}_noopctr_{idx_n}"
                 contrast_noop_rows.append(nc)
@@ -1317,7 +1374,9 @@ def build_v4_approach1_datasets(
         exp_m = qs[0].mode if qs and qs[0].valid else "hybrid"
         exp_a = int(qs[0].as_of) if qs and qs[0].as_of and qs[0].as_of.isdigit() else None
         has_w = "<mem_write" in a
-        has_s = "<mem_supersede" in a
+        parsed_sups = [s for s in parse_mem_supersedes(a) if s.valid and s.target_id]
+        has_s = bool(parsed_sups)
+        exp_sup_body = parsed_sups[0].body if parsed_sups and parsed_sups[0].body else None
         rpo_prompt_candidates.append(
             {
                 "id": r["id"],
@@ -1331,6 +1390,7 @@ def build_v4_approach1_datasets(
                 "abstain": False,
                 "allow_write": has_w,
                 "expected_supersede_ids": [gid] if has_s else [],
+                "expected_supersede_body": exp_sup_body,
                 "default_repo": train_bank_by_id[gid]["repo_id"],
             }
         )
@@ -1394,7 +1454,9 @@ def build_v4_approach1_datasets(
     train_bank_records = list(train_bank_by_id.values())
 
     # Mandatory fail-closed audit before returning!
-    audit = audit_v4_artifacts(sft_v4_rows, numeric_repo_only=numeric_repo_only)
+    audit = audit_v4_artifacts(
+        sft_v4_rows, numeric_repo_only=numeric_repo_only, strict_supersede=is_v42
+    )
     audit["profile"] = profile
     audit["base_v4_rows"] = len(base_v4_rows)
     audit["sft_with_copied_symbols"] = with_copied_syms + len(exact_rows) + len(asof_rows)
@@ -1422,7 +1484,7 @@ def main() -> int:
     p.add_argument("--output-dir", type=Path, required=True)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--max-rpo-prompts", type=int, default=1000)
-    p.add_argument("--profile", choices=["v4", "v4.1"], default="v4")
+    p.add_argument("--profile", choices=["v4", "v4.1", "v4.2"], default="v4")
     args = p.parse_args()
 
     args.output_dir.mkdir(parents=True, exist_ok=True)

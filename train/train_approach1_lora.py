@@ -610,6 +610,43 @@ def resolve_model_name(args: argparse.Namespace) -> str:
     return str(MODEL_PRESETS[args.model_preset]["model_name"])
 
 
+def validate_adapter_init_args(
+    resume: Optional[str],
+    init_adapter: Optional[str],
+) -> Optional[Path]:
+    """Validate `--resume` / `--init-adapter` fail-closed before model load."""
+    if resume and init_adapter:
+        raise ValueError("--resume and --init-adapter are mutually exclusive")
+    if not init_adapter:
+        return None
+    init_path = Path(init_adapter)
+    if not (init_path / "adapter_config.json").exists():
+        raise FileNotFoundError(
+            f"Requested --init-adapter missing adapter_config.json: {init_path}"
+        )
+    if not (init_path / "adapter_model.safetensors").exists():
+        raise FileNotFoundError(
+            f"Requested --init-adapter missing adapter_model.safetensors: {init_path}"
+        )
+    return init_path
+
+
+def _adapter_fingerprint_sha256(adapter_dir: Optional[Path]) -> Optional[str]:
+    if adapter_dir is None:
+        return None
+    import hashlib
+
+    for name in ("adapter_model.safetensors", "adapter_config.json"):
+        p = adapter_dir / name
+        if p.exists():
+            h = hashlib.sha256()
+            with p.open("rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            return h.hexdigest()
+    return None
+
+
 def train(args: argparse.Namespace) -> Dict[str, Any]:
     import torch
     import torch.nn as nn
@@ -679,9 +716,14 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         tokenizer = CharOffsetSmokeTokenizer()
         model: Any = TinyCausalLM().to(device)
         raw_records = build_synthetic_sft_examples(n=max(8, cfg.batch_size * 2))
+        init_adapter: Optional[Path] = None
+        init_adapter_sha256: Optional[str] = None
     else:
         from peft import LoraConfig, PeftModel, get_peft_model
         from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+        init_adapter = validate_adapter_init_args(args.resume, getattr(args, "init_adapter", None))
+        init_adapter_sha256 = _adapter_fingerprint_sha256(init_adapter)
 
         tokenizer = AutoTokenizer.from_pretrained(cfg.model_name, use_fast=True)
         if tokenizer.pad_token_id is None:
@@ -727,6 +769,9 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         if resume_ckpt is not None and (resume_ckpt / "adapter_config.json").exists():
             print(f"[resume] Loading LoRA adapter from {resume_ckpt}", flush=True)
             model = PeftModel.from_pretrained(base_model, str(resume_ckpt), is_trainable=True)
+        elif init_adapter is not None:
+            print(f"[init-adapter] Warm-starting trainable LoRA adapter from {init_adapter}", flush=True)
+            model = PeftModel.from_pretrained(base_model, str(init_adapter), is_trainable=True)
         else:
             target_modules = resolve_lora_target_modules(base_model, preset)
             lora_cfg = LoraConfig(
@@ -1123,6 +1168,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         "final_loss": losses[-1] if losses else None,
         "dpo_metrics": dpo_metrics,
         "masking_stats": asdict(agg_stats),
+        "init_adapter": str(init_adapter) if init_adapter is not None else None,
+        "init_adapter_sha256": init_adapter_sha256,
         "adapter_dir": str(adapter_dir),
         "merged_dir": str(merged_dir) if args.merge_lora else None,
         "gguf_script": str(gguf_script_path),
@@ -1177,6 +1224,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-grad-checkpointing", dest="grad_checkpointing", action="store_false")
     p.add_argument("--cpu", action="store_true")
     p.add_argument("--resume", type=str, default=None, help="'latest' or checkpoint path")
+    p.add_argument("--init-adapter", type=str, default=None, help="Warm-start trainable LoRA adapter from an earlier stage (fresh optimizer/schedule)")
     p.add_argument("--merge-lora", action="store_true", help="Merge LoRA weights after training")
     p.add_argument("--gguf-quant", type=str, default="Q4_K_M")
     p.add_argument("--symbol-loss-weight", type=float, default=1.0, help="Exact-copy symbol token loss multiplier during SFT (e.g. 2.5 for v3)")

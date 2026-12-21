@@ -1594,9 +1594,9 @@ SPLIT_SEED_OFFSETS: Dict[str, int] = {
 }
 
 
-# Train-only near-entity sibling suffixes and templates strictly disjoint from
-# eval's `-peer` / `-backup` stress distractors (Approach 2 v6.2).
-TRAIN_SIBLING_SUFFIXES: Tuple[str, ...] = (
+# Frozen pre-v6.4 suffix list kept isolated for reproducible eval comparisons
+# (`hard_near_miss_k5` in `approach2_v63_set_reader.py`).
+EVAL_HARD_NEAR_MISS_SUFFIXES: Tuple[str, ...] = (
     "-shadow",
     "-worker",
     "-staging",
@@ -1606,6 +1606,44 @@ TRAIN_SIBLING_SUFFIXES: Tuple[str, ...] = (
     "-canary",
     "-node2",
 )
+
+# Train-only near-entity sibling suffixes and templates strictly disjoint from
+# eval's `-peer` / `-backup` / `-restricted` distractors (Approach 2 v6.2 + v6.4).
+TRAIN_SIBLING_SUFFIXES: Tuple[str, ...] = EVAL_HARD_NEAR_MISS_SUFFIXES + (
+    "-internal",
+    "-private",
+    "-vault",
+    "-secret",
+    "-isolated",
+    "-admin",
+    "-audit",
+    "-ops",
+)
+
+
+def build_reverse_prefix_sibling_query(
+    question: str,
+    entity: str,
+    rng: random.Random,
+    *,
+    suffixes: Sequence[str] = TRAIN_SIBLING_SUFFIXES,
+) -> Optional[str]:
+    """Rewrite `question` to ask about `entity-<train_suffix>` instead of `entity`.
+
+    Used to generate bidirectional prefix-boundary abstention pairs: the query
+    names a longer suffixed entity while the presented active document describes
+    only the shorter base `entity` (exact mirror of `did_forbidden_k5` active
+    sibling false positives). Returns None if `entity` does not appear verbatim
+    with clean token boundaries in `question`.
+    """
+    if not question or not entity or not suffixes:
+        return None
+    pat = re.compile(rf"(?<![A-Za-z0-9_\-]){re.escape(entity)}(?![A-Za-z0-9_\-])")
+    if not pat.search(question):
+        return None
+    sfx = str(rng.choice(list(suffixes)))
+    suffixed = f"{entity}{sfx}"
+    return pat.sub(suffixed, question, count=1)
 
 TRAIN_SIBLING_TEMPLATES: Tuple[str, ...] = (
     "Note: sibling {entity} uses {attr}={val} in {env}.",
@@ -1624,8 +1662,9 @@ def build_sibling_distractor_text(
     *,
     family: Optional[str] = None,
     forbidden_values: Optional[Set[str]] = None,
+    suffixes: Optional[Sequence[str]] = None,
 ) -> Optional[str]:
-    """Build a train-only same-entity-prefix sibling distractor using a disjoint value."""
+    """Build a same-entity-prefix sibling distractor using a disjoint value."""
     entity, attr, _val, env, _owner = fields
     forb: Set[str] = {str(orig_val)}
     if forbidden_values:
@@ -1647,7 +1686,8 @@ def build_sibling_distractor_text(
     if not cand_vals:
         return None
     dist_val = rng.choice(cand_vals)
-    sib_entity = f"{entity}{rng.choice(TRAIN_SIBLING_SUFFIXES)}"
+    sfx_pool = list(suffixes) if suffixes is not None else list(TRAIN_SIBLING_SUFFIXES)
+    sib_entity = f"{entity}{rng.choice(sfx_pool)}"
     tmpl = rng.choice(TRAIN_SIBLING_TEMPLATES)
     return tmpl.format(entity=sib_entity, attr=attr, val=dist_val, env=env)
 
@@ -1988,6 +2028,7 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
     neg_rng = random.Random(args.seed + 101)
     hard_neg_hits = 0
     hard_neg_attempts = 0
+    rev_prefix_hits = 0
     ob_sup_idx = 0
     for r in train_rows:
         cond = str(r.get("condition") or "")
@@ -2129,13 +2170,30 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
                     # Reworded near-miss negative too so wording shift never overrides entity check.
                     if fields_p := _extract_doc_fields(rec):
                         e_p, a_p, v_p, env_p, own_p = fields_p
-                        sfx_p = neg_rng.choice(("-canary", "-shadow", "-v2", "-dr", "-staging", "-replica"))
+                        sfx_p = neg_rng.choice(TRAIN_SIBLING_SUFFIXES)
                         r_tmpl = neg_rng.choice(TRAIN_WORDING_TEMPLATES)
                         r_pert, _, _ = _render_template_with_exact_span(r_tmpl, f"{e_p}{sfx_p}", a_p, v_p, env_p, own_p)
                         pkr = f"neg_pert_rw:{r['id']}"
                         w_pr, _ = wrap_doc_with_meta(r_pert, doc_tenant=int(rec.get("tenant_id", 1)), doc_status="active", char_span=None)
                         texts_to_encode[pkr] = (w_pr, None)
                         train_buckets["neg_pert"].append({"q": q_str, "q_key": _q_cache_key(q_str, 1), "doc_key": pkr, "is_null": True})
+                        # Bidirectional prefix-boundary negative (v6.4): query asks for
+                        # `entity-<train_suffix>` while presented active doc is base `entity`.
+                        if (ob_sup_idx % 2 == 0):
+                            q_rev = build_reverse_prefix_sibling_query(q_str, e_p, neg_rng)
+                            if q_rev is not None and q_rev != q_str:
+                                needed_q_pairs.add((q_rev, 1))
+                                rev_doc_k = f"doc:{did_i}"
+                                if rev_doc_k not in texts_to_encode:
+                                    _reg_doc_view(
+                                        rev_doc_k,
+                                        rec["content"],
+                                        int(rec.get("tenant_id", 1)),
+                                        "active",
+                                        (int(rec["value_char_start"]), int(rec["value_char_end"])),
+                                    )
+                                train_buckets["neg_pert"].append({"q": q_rev, "q_key": _q_cache_key(q_rev, 1), "doc_key": rev_doc_k, "is_null": True})
+                                rev_prefix_hits += 1
                 if (ob_sup_idx % 3 == 0) and (sc_id in train_reva_by_sc):
                     did_a = train_reva_by_sc[sc_id]
                     rec_a = bank[did_a]
@@ -2710,6 +2768,7 @@ def run_trial2_v6(args: argparse.Namespace) -> Dict[str, Any]:
         "dropped_unrepresentable_positives": dropped_unrepresentable_positives,
         "hard_neg_hits": hard_neg_hits,
         "hard_neg_attempts": hard_neg_attempts,
+        "rev_prefix_hits": rev_prefix_hits,
         "train_bucket_counts": bucket_counts,
         "train_planned_proportions": planned_proportions,
         "train_observed_proportions": observed_proportions,

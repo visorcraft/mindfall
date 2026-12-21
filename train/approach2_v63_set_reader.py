@@ -47,6 +47,8 @@ try:
         _extract_doc_fields,
         _inject_forged_header,
         build_sibling_distractor_text as _v6_build_sibling,
+        EVAL_HARD_NEAR_MISS_SUFFIXES as _EVAL_SIBLING_SUFFIXES,
+        TRAIN_SIBLING_SUFFIXES as _TRAIN_SIBLING_SUFFIXES,
         compute_alignment_features,
         compute_body_align_mask,
         decode_span_index,
@@ -67,6 +69,8 @@ except ImportError:
         _extract_doc_fields,
         _inject_forged_header,
         build_sibling_distractor_text as _v6_build_sibling,
+        EVAL_HARD_NEAR_MISS_SUFFIXES as _EVAL_SIBLING_SUFFIXES,
+        TRAIN_SIBLING_SUFFIXES as _TRAIN_SIBLING_SUFFIXES,
         compute_alignment_features,
         compute_body_align_mask,
         decode_span_index,
@@ -801,6 +805,7 @@ def build_sibling_distractor_text(
     pool = [d for d in all_ids if str(bank[d].get("split")) == split and d != int(rec.get("id", -1))]
     fields = _extract_doc_fields(rec)
     if fields is not None and pool:
+        sfx = _TRAIN_SIBLING_SUFFIXES if split == "train" else _EVAL_SIBLING_SUFFIXES
         txt = _v6_build_sibling(
             fields,
             str(rec.get("value") or ""),
@@ -808,6 +813,7 @@ def build_sibling_distractor_text(
             pool[:64],
             rng,
             family=str(rec.get("family") or ""),
+            suffixes=sfx,
         )
         if txt:
             return txt, "v6_sibling"

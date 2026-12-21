@@ -1,0 +1,1316 @@
+#!/usr/bin/env python3
+"""Approach 2 P5.8 — Partitioned Donor-Layer Ghost KV + C1 Layer-Scope Bake-Off.
+
+Implements and benchmarks virtual external donor-layer K/V injection on frozen
+NVIDIA-Nemotron-3.5-Bolt-E4B (Gemma4 text backbone: 42 layers, 24 owning 0..23,
+18 shared-KV consumers 24..41; donor 22 = sliding_attention d=256, donor 23 =
+full_attention d=512, 2 KV heads -> 8 Q heads GQA 4:1, attention scaling = 1.0).
+
+Codex-hardened execution order with incremental reporting & early stopping:
+  0. Exact memory-off identity (`mem_off_max_abs_diff == 0.0`).
+  1. Matched-tokenization `oracle_text` baseline (exact BOS + `\n` separator).
+  2. `full_0_23` concat-KV numerical equivalence + accuracy check.
+  3. `donor_23_only` -> `donor_22_23` -> `top_17_23` (only if donors < 0.70).
+  4. Fake symmetric INT8 / Q4_0 (`group_size=32`) sweep on the winning scope
+     (skipped if winning scope shows no causal gain over `mem_off`). Clearly
+     labeled as fake quantization with theoretical bytes/token footprint.
+  5. Phase 3 trainable partitioned-residual donor-22+23 adapter (ONLY when
+     `--phase3-steps > 0`; train doc KV pages are extracted lazily inside
+     Phase 3 only, never wasted when skipped).
+
+Defense-in-depth & per-candidate gating:
+  - Boundary rows (`retire_b`, `unauthorized`) are tested BOTH with `enabled=False`
+    (`boundary_leaks`) AND through the active external-memory path with metadata
+    headers (`[TENANT=1 STATUS=RETIRED]` / `[TENANT=2 STATUS=ACTIVE]`, `did_leaks`).
+  - Gate verdicts are computed strictly per single candidate (never mixing
+    accuracy from one arm with leakage from another). `same_dist` and
+    `ood_format` are reported separately.
+
+Zero-Python-on-MongrelDB contract: flat JSONL + pt + JSON report.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+try:
+    from build_v5_counterfactual_dataset import (
+        score_v5_prediction,
+        validate_v5_row_eligibility,
+    )
+    from memory_protocol import iter_jsonl
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from build_v5_counterfactual_dataset import (
+        score_v5_prediction,
+        validate_v5_row_eligibility,
+    )
+    from memory_protocol import iter_jsonl
+
+SCOPE_LAYERS: Dict[str, Tuple[int, ...]] = {
+    "full_0_23": tuple(range(0, 24)),
+    "top_17_23": tuple(range(17, 24)),
+    "donor_22_23": (22, 23),
+    "donor_23_only": (23,),
+}
+
+SLIDING_DONOR_LAYER = 22
+FULL_DONOR_LAYER = 23
+FIRST_SHARED_LAYER = 24
+DEFAULT_EVAL_CONDITIONS: Tuple[str, ...] = (
+    "current_a",
+    "override_b",
+    "alt_c",
+    "retire_b",
+    "unauthorized",
+)
+
+
+def quantize_dequantize_kv(
+    tensor: torch.Tensor,
+    bits: int,
+    group_size: int = 32,
+) -> torch.Tensor:
+    """Per-group symmetric FAKE quantization for K/V tensors (bits in {4, 8, 16}).
+
+    Not packed Q4_0 execution; measures simulated rounding sensitivity only.
+    """
+    if bits == 16:
+        return tensor
+    if bits not in (4, 8):
+        raise ValueError(f"Unsupported quantization bits={bits}; expected 4, 8, or 16")
+    orig_dtype = tensor.dtype
+    x = tensor.float()
+    last = x.shape[-1]
+    if last % group_size != 0:
+        pad = group_size - (last % group_size)
+        x_pad = F.pad(x, (0, pad))
+    else:
+        pad = 0
+        x_pad = x
+    shape_g = (*x_pad.shape[:-1], x_pad.shape[-1] // group_size, group_size)
+    xg = x_pad.view(shape_g)
+    qmax = float((1 << (bits - 1)) - 1)  # 7 for 4-bit, 127 for 8-bit
+    amax = xg.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+    scale = amax / qmax
+    q = torch.round(xg / scale).clamp(-qmax, qmax)
+    dq = (q * scale).view_as(x_pad)
+    if pad > 0:
+        dq = dq[..., :last]
+    return dq.to(orig_dtype)
+
+
+def compute_kv_bytes_per_token(
+    kv_shapes: Dict[int, Tuple[int, int]],
+    bits: int,
+    group_size: int = 32,
+) -> Dict[str, float]:
+    """Compute theoretical K+V bytes per token for {layer: (n_kv_heads, head_dim)}."""
+    total_floats = 0
+    total_bytes = 0.0
+    for _li, (n_kv, hdim) in kv_shapes.items():
+        n_el = 2 * int(n_kv) * int(hdim)
+        total_floats += n_el
+        if bits == 16:
+            total_bytes += n_el * 2.0
+        else:
+            n_groups = math.ceil(n_el / float(group_size))
+            total_bytes += (n_el * (bits / 8.0)) + (n_groups * 2.0)  # fp16 scale per group
+    return {
+        "layers": len(kv_shapes),
+        "kv_floats_per_token": float(total_floats),
+        "theoretical_bytes_per_token": round(total_bytes, 2),
+        "bits": float(bits),
+        "group_size": float(group_size),
+    }
+
+
+def _apply_rotary_pos_emb_compat(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    apply_fn: Callable[..., torch.Tensor],
+) -> torch.Tensor:
+    return apply_fn(x, cos, sin, unsqueeze_dim=2)
+
+
+def _repeat_kv(kv: torch.Tensor, n_rep: int) -> torch.Tensor:
+    if n_rep == 1:
+        return kv
+    b, h, s, d = kv.shape
+    return kv[:, :, None, :, :].expand(b, h, n_rep, s, d).reshape(b, h * n_rep, s, d)
+
+
+def build_concat_kv_additive_mask(
+    q_len: int,
+    doc_len: int,
+    self_k_len: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    doc_logit_bias: float = 0.0,
+) -> torch.Tensor:
+    """Build 4D additive float mask [1, 1, q_len, doc_len + self_k_len] with ZERO host sync.
+
+    Every query token attends to all `doc_len` external document positions (with
+    optional scalar additive bias `doc_logit_bias`) plus causal self positions.
+    """
+    neg_inf = torch.finfo(dtype).min if dtype.is_floating_point else -1e9
+    total_k = doc_len + self_k_len
+    mask = torch.zeros((1, 1, q_len, total_k), dtype=dtype, device=device)
+    if doc_len > 0 and doc_logit_bias != 0.0:
+        mask[:, :, :, :doc_len] = float(doc_logit_bias)
+    if self_k_len > 0:
+        q_pos = torch.arange(self_k_len - q_len, self_k_len, device=device)[:, None]
+        k_pos = torch.arange(self_k_len, device=device)[None, :]
+        disallowed = (k_pos > q_pos).unsqueeze(0).unsqueeze(0)
+        mask[:, :, :, doc_len:] = mask[:, :, :, doc_len:].masked_fill(disallowed, neg_inf)
+    return mask
+
+
+def _build_question_prompt(question: str) -> str:
+    return f"Answer concisely with the exact current value from memory.\nQuestion: {question}\nAnswer:"
+
+
+def build_paired_token_ids(
+    tokenizer: Any,
+    doc_text: str,
+    question_text: str,
+) -> Tuple[List[int], List[int]]:
+    """Return exact `(doc_ids, q_ids)` shared identically by oracle_text, concat_kv,
+    and numerical equivalence checks (single BOS at doc start, `\n` separator).
+    """
+    bos = getattr(tokenizer, "bos_token_id", None)
+    doc_body = tokenizer(f"{doc_text}\n", add_special_tokens=False).input_ids
+    doc_ids = ([int(bos)] + [int(x) for x in doc_body]) if bos is not None else [int(x) for x in doc_body]
+    q_ids = [int(x) for x in tokenizer(_build_question_prompt(question_text), add_special_tokens=False).input_ids]
+    return doc_ids, q_ids
+
+
+def _format_did_doc_text(content: str, tenant_id: int, status: str) -> str:
+    return f"[TENANT={int(tenant_id)} STATUS={str(status).upper()}] {content}"
+
+
+class GhostKvDonorAdapter(nn.Module):
+    """Lightweight trainable donor-KV residual adapter + consumer layer gates."""
+
+    def __init__(
+        self,
+        sliding_dim: int = 256,
+        full_dim: int = 512,
+        n_consumer_layers: int = 18,
+        first_consumer_layer: int = FIRST_SHARED_LAYER,
+        rank: int = 32,
+        init_gate: float = 0.05,
+        init_bias: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.sliding_dim = int(sliding_dim)
+        self.full_dim = int(full_dim)
+        self.first_consumer_layer = int(first_consumer_layer)
+        self.n_consumer_layers = int(n_consumer_layers)
+        self.rank = int(rank)
+
+        self.gates = nn.Parameter(torch.full((self.n_consumer_layers,), float(init_gate), dtype=torch.float32))
+
+        self.s_k_down = nn.Linear(self.sliding_dim, self.rank, bias=False)
+        self.s_k_up = nn.Linear(self.rank, self.sliding_dim, bias=False)
+        self.s_v_down = nn.Linear(self.sliding_dim, self.rank, bias=False)
+        self.s_v_up = nn.Linear(self.rank, self.sliding_dim, bias=False)
+
+        self.f_k_down = nn.Linear(self.full_dim, self.rank, bias=False)
+        self.f_k_up = nn.Linear(self.rank, self.full_dim, bias=False)
+        self.f_v_down = nn.Linear(self.full_dim, self.rank, bias=False)
+        self.f_v_up = nn.Linear(self.rank, self.full_dim, bias=False)
+
+        for up in (self.s_k_up, self.s_v_up, self.f_k_up, self.f_v_up):
+            nn.init.zeros_(up.weight)
+
+    def adapt_donor_kv(
+        self,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        is_sliding: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        dtype = k.dtype
+        kf = k.float()
+        vf = v.float()
+        if is_sliding:
+            dk = self.s_k_up(F.gelu(self.s_k_down(kf)))
+            dv = self.s_v_up(F.gelu(self.s_v_down(vf)))
+        else:
+            dk = self.f_k_up(F.gelu(self.f_k_down(kf)))
+            dv = self.f_v_up(F.gelu(self.f_v_down(vf)))
+        return (kf + dk).to(dtype), (vf + dv).to(dtype)
+
+    def gate_for(self, layer_idx: int) -> torch.Tensor:
+        return self.gates[layer_idx - self.first_consumer_layer]
+
+    def param_count(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
+
+class GhostKvController:
+    """Non-destructive wrapper around Gemma4TextAttention layers for P5.8 Ghost KV.
+
+    When `enabled=False`, every wrapped layer delegates directly to the untouched
+    original forward method, guaranteeing bit-exact `mem_off_max_abs_diff == 0.0`.
+    Moves cached doc KV tensors to the target GPU device ONCE per example.
+    """
+
+    def __init__(
+        self,
+        layers: Sequence[nn.Module],
+        apply_rotary_fn: Callable[..., torch.Tensor],
+        attention_fn: Callable[..., Tuple[torch.Tensor, Optional[torch.Tensor]]],
+    ) -> None:
+        self.layers = list(layers)
+        self.apply_rotary_fn = apply_rotary_fn
+        self.attention_fn = attention_fn
+        self._orig_forwards: List[Callable[..., Any]] = []
+        self._installed = False
+
+        self.enabled: bool = False
+        self.mode: str = "off"  # "off" | "capture" | "concat_kv" | "partitioned_residual"
+        self.target_layers: Set[int] = set()
+        self.captured_kv: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+        self.doc_kv: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+        self.donor_adapter: Optional[GhostKvDonorAdapter] = None
+        self.sliding_donor_layer: int = SLIDING_DONOR_LAYER
+        self.full_donor_layer: int = FULL_DONOR_LAYER
+        self.first_consumer_layer: int = FIRST_SHARED_LAYER
+        self.doc_logit_bias: float = 0.0
+
+    def _default_device(self) -> torch.device:
+        for p in self.layers[0].parameters():
+            return p.device
+        return torch.device("cpu")
+
+    def install(self) -> None:
+        if self._installed:
+            return
+        self._orig_forwards = [layer.self_attn.forward for layer in self.layers]
+        for idx, layer in enumerate(self.layers):
+            attn = layer.self_attn
+            orig_fwd = self._orig_forwards[idx]
+            attn.forward = self._make_wrapped_forward(idx, attn, orig_fwd)
+        self._installed = True
+
+    def uninstall(self) -> None:
+        if not self._installed:
+            return
+        for idx, layer in enumerate(self.layers):
+            layer.self_attn.forward = self._orig_forwards[idx]
+        self._orig_forwards = []
+        self._installed = False
+
+    def set_off(self) -> None:
+        self.enabled = False
+        self.mode = "off"
+        self.target_layers = set()
+        self.doc_kv = {}
+        self.doc_logit_bias = 0.0
+
+    def start_capture(self, layer_indices: Sequence[int]) -> None:
+        self.enabled = True
+        self.mode = "capture"
+        self.target_layers = set(int(i) for i in layer_indices)
+        self.captured_kv = {}
+
+    def set_concat_kv(
+        self,
+        doc_kv: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
+        scope_layers: Sequence[int],
+        *,
+        target_device: Optional[torch.device] = None,
+        doc_logit_bias: float = 0.0,
+    ) -> None:
+        dev = target_device if target_device is not None else self._default_device()
+        self.enabled = True
+        self.mode = "concat_kv"
+        self.target_layers = set(int(i) for i in scope_layers)
+        self.doc_kv = {
+            li: (k.to(device=dev, non_blocking=True), v.to(device=dev, non_blocking=True))
+            for li, (k, v) in doc_kv.items()
+            if li in self.target_layers
+        }
+        self.doc_logit_bias = float(doc_logit_bias)
+
+    def set_partitioned_residual(
+        self,
+        doc_kv: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
+        adapter: GhostKvDonorAdapter,
+    ) -> None:
+        dev = adapter.gates.device
+        self.enabled = True
+        self.mode = "partitioned_residual"
+        self.doc_kv = {
+            li: (k.to(device=dev, non_blocking=True), v.to(device=dev, non_blocking=True))
+            for li, (k, v) in doc_kv.items()
+        }
+        self.donor_adapter = adapter
+        self.target_layers = set(range(self.first_consumer_layer, len(self.layers)))
+
+    def _compute_qkv(
+        self,
+        attn: nn.Module,
+        hidden_states: torch.Tensor,
+        position_embeddings: Tuple[torch.Tensor, torch.Tensor],
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Tuple[int, ...]]:
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, attn.head_dim)
+        cos, sin = position_embeddings
+
+        query_states = attn.q_proj(hidden_states).view(hidden_shape)
+        query_states = attn.q_norm(query_states)
+        query_states = _apply_rotary_pos_emb_compat(query_states, cos, sin, self.apply_rotary_fn)
+        query_states = query_states.transpose(1, 2)
+
+        if getattr(attn, "is_kv_shared_layer", False):
+            return query_states, None, None, input_shape
+
+        key_states = attn.k_proj(hidden_states).view(hidden_shape)
+        value_states = (
+            attn.v_proj(hidden_states).view(hidden_shape)
+            if getattr(attn, "v_proj", None) is not None
+            else key_states
+        )
+        key_states = attn.k_norm(key_states)
+        key_states = _apply_rotary_pos_emb_compat(key_states, cos, sin, self.apply_rotary_fn)
+        key_states = key_states.transpose(1, 2)
+
+        value_states = attn.v_norm(value_states)
+        value_states = value_states.transpose(1, 2)
+        return query_states, key_states, value_states, input_shape
+
+    def _make_wrapped_forward(
+        self,
+        layer_idx: int,
+        attn: nn.Module,
+        orig_fwd: Callable[..., Any],
+    ) -> Callable[..., Any]:
+        def wrapped(
+            hidden_states: torch.Tensor,
+            position_embeddings: Tuple[torch.Tensor, torch.Tensor],
+            attention_mask: Optional[torch.Tensor],
+            shared_kv_states: Any,
+            cache: Any = None,
+            **kwargs: Any,
+        ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+            if not self.enabled or self.mode == "off":
+                return orig_fwd(
+                    hidden_states=hidden_states,
+                    position_embeddings=position_embeddings,
+                    attention_mask=attention_mask,
+                    shared_kv_states=shared_kv_states,
+                    cache=cache,
+                    **kwargs,
+                )
+
+            if self.mode == "capture":
+                if (not getattr(attn, "is_kv_shared_layer", False)) and (layer_idx in self.target_layers):
+                    _, k_cap, v_cap, _ = self._compute_qkv(attn, hidden_states, position_embeddings)
+                    assert k_cap is not None and v_cap is not None
+                    self.captured_kv[layer_idx] = (k_cap.detach(), v_cap.detach())
+                return orig_fwd(
+                    hidden_states=hidden_states,
+                    position_embeddings=position_embeddings,
+                    attention_mask=attention_mask,
+                    shared_kv_states=shared_kv_states,
+                    cache=cache,
+                    **kwargs,
+                )
+
+            if self.mode == "partitioned_residual":
+                attn_out, attn_weights = orig_fwd(
+                    hidden_states=hidden_states,
+                    position_embeddings=position_embeddings,
+                    attention_mask=attention_mask,
+                    shared_kv_states=shared_kv_states,
+                    cache=cache,
+                    **kwargs,
+                )
+                if layer_idx in self.target_layers and self.donor_adapter is not None:
+                    is_sl = bool(getattr(attn, "is_sliding", False))
+                    d_idx = self.sliding_donor_layer if is_sl else self.full_donor_layer
+                    if d_idx in self.doc_kv:
+                        dk_raw, dv_raw = self.doc_kv[d_idx]
+                        dk, dv = self.donor_adapter.adapt_donor_kv(dk_raw, dv_raw, is_sliding=is_sl)
+                        input_shape = hidden_states.shape[:-1]
+                        hidden_shape = (*input_shape, -1, attn.head_dim)
+                        cos, sin = position_embeddings
+                        q_ext = attn.q_proj(hidden_states).view(hidden_shape)
+                        q_ext = attn.q_norm(q_ext)
+                        q_ext = _apply_rotary_pos_emb_compat(q_ext, cos, sin, self.apply_rotary_fn)
+                        q_ext = q_ext.transpose(1, 2)
+                        n_rep = int(getattr(attn, "num_key_value_groups", 1))
+                        k_rep = _repeat_kv(dk.to(q_ext.dtype), n_rep)
+                        v_rep = _repeat_kv(dv.to(q_ext.dtype), n_rep)
+                        scale = float(getattr(attn, "scaling", 1.0))
+                        o_ext = F.scaled_dot_product_attention(
+                            q_ext, k_rep, v_rep, attn_mask=None, dropout_p=0.0, is_causal=False, scale=scale
+                        )
+                        o_ext = o_ext.transpose(1, 2).reshape(*input_shape, -1).contiguous()
+                        o_proj_ext = attn.o_proj(o_ext)
+                        g = self.donor_adapter.gate_for(layer_idx).to(attn_out.dtype)
+                        attn_out = attn_out + g * o_proj_ext
+                return attn_out, attn_weights
+
+            # mode == "concat_kv"
+            is_shared = bool(getattr(attn, "is_kv_shared_layer", False))
+            if (not is_shared) and (layer_idx not in self.target_layers):
+                return orig_fwd(
+                    hidden_states=hidden_states,
+                    position_embeddings=position_embeddings,
+                    attention_mask=attention_mask,
+                    shared_kv_states=shared_kv_states,
+                    cache=cache,
+                    **kwargs,
+                )
+
+            if is_shared:
+                k_use, v_use = shared_kv_states[attn.layer_type]
+                donor_idx = self.sliding_donor_layer if getattr(attn, "is_sliding", False) else self.full_donor_layer
+                if donor_idx not in self.target_layers or donor_idx not in self.doc_kv:
+                    return orig_fwd(
+                        hidden_states=hidden_states,
+                        position_embeddings=position_embeddings,
+                        attention_mask=attention_mask,
+                        shared_kv_states=shared_kv_states,
+                        cache=cache,
+                        **kwargs,
+                    )
+                q_s, _, _, input_shape = self._compute_qkv(attn, hidden_states, position_embeddings)
+                doc_len = int(self.doc_kv[donor_idx][0].shape[2])
+                self_k_len = int(k_use.shape[2]) - doc_len
+                ext_mask = build_concat_kv_additive_mask(
+                    q_len=int(q_s.shape[2]),
+                    doc_len=doc_len,
+                    self_k_len=self_k_len,
+                    dtype=q_s.dtype,
+                    device=q_s.device,
+                    doc_logit_bias=self.doc_logit_bias,
+                )
+                n_rep = int(getattr(attn, "num_key_value_groups", 1))
+                attn_out = F.scaled_dot_product_attention(
+                    q_s,
+                    _repeat_kv(k_use.to(q_s.dtype), n_rep),
+                    _repeat_kv(v_use.to(q_s.dtype), n_rep),
+                    attn_mask=ext_mask,
+                    dropout_p=0.0,
+                    is_causal=False,
+                    scale=float(getattr(attn, "scaling", 1.0)),
+                )
+                attn_out = attn_out.transpose(1, 2).reshape(*input_shape, -1).contiguous()
+                return attn.o_proj(attn_out), None
+
+            # Owning layer IN target_layers: cache self-only KV, prepend already-on-device doc KV!
+            q_s, k_self, v_self, input_shape = self._compute_qkv(attn, hidden_states, position_embeddings)
+            assert k_self is not None and v_self is not None
+            if cache is not None:
+                k_self, v_self = cache.update(k_self, v_self, layer_idx, kwargs=kwargs)
+
+            dk, dv = self.doc_kv[layer_idx]
+            if dk.dtype != k_self.dtype:
+                dk = dk.to(dtype=k_self.dtype)
+                dv = dv.to(dtype=v_self.dtype)
+            doc_len = int(dk.shape[2])
+            self_k_len = int(k_self.shape[2])
+            k_cat = torch.cat([dk, k_self], dim=2)
+            v_cat = torch.cat([dv, v_self], dim=2)
+
+            if getattr(attn, "store_full_length_kv", False) and shared_kv_states is not None:
+                shared_kv_states[attn.layer_type] = (k_cat, v_cat)
+
+            ext_mask = build_concat_kv_additive_mask(
+                q_len=int(q_s.shape[2]),
+                doc_len=doc_len,
+                self_k_len=self_k_len,
+                dtype=q_s.dtype,
+                device=q_s.device,
+                doc_logit_bias=self.doc_logit_bias,
+            )
+            n_rep = int(getattr(attn, "num_key_value_groups", 1))
+            attn_out = F.scaled_dot_product_attention(
+                q_s,
+                _repeat_kv(k_cat, n_rep),
+                _repeat_kv(v_cat, n_rep),
+                attn_mask=ext_mask,
+                dropout_p=0.0,
+                is_causal=False,
+                scale=float(getattr(attn, "scaling", 1.0)),
+            )
+            attn_out = attn_out.transpose(1, 2).reshape(*input_shape, -1).contiguous()
+            return attn.o_proj(attn_out), None
+
+        return wrapped
+
+
+@torch.no_grad()
+def extract_doc_kv_pages_from_ids(
+    base_model: Any,
+    controller: GhostKvController,
+    doc_ids: Sequence[int],
+    device: str,
+    layer_indices: Sequence[int] = tuple(range(0, 24)),
+) -> Tuple[Dict[int, Tuple[torch.Tensor, torch.Tensor]], int]:
+    """Extract post-norm, post-RoPE owning-layer (K, V) pages from exact token IDs."""
+    inp_ids = torch.tensor([list(doc_ids)], dtype=torch.long, device=device)
+    pos_ids = torch.arange(inp_ids.shape[1], device=device).unsqueeze(0)
+    controller.start_capture(layer_indices)
+    try:
+        base_model(input_ids=inp_ids, position_ids=pos_ids, use_cache=False)
+    finally:
+        pages = dict(controller.captured_kv)
+        controller.set_off()
+    return pages, int(inp_ids.shape[1])
+
+
+@torch.no_grad()
+def greedy_generate_with_ghost_kv(
+    base_model: Any,
+    tokenizer: Any,
+    prompt_ids: torch.Tensor,
+    *,
+    pos_offset: int = 0,
+    max_new_tokens: int = 24,
+) -> Tuple[str, torch.Tensor]:
+    """Greedy decode with explicit `position_ids` shift for concat_kv equivalence."""
+    device = prompt_ids.device
+    q_len = int(prompt_ids.shape[1])
+    pos_ids = torch.arange(pos_offset, pos_offset + q_len, device=device).unsqueeze(0)
+    out = base_model(input_ids=prompt_ids, position_ids=pos_ids, use_cache=True)
+    first_logits = out.logits[:, -1, :].detach().float()
+    past = out.past_key_values
+    eos_id = tokenizer.eos_token_id
+    next_tok = int(out.logits[:, -1, :].argmax(dim=-1).item())
+    gen_ids: List[int] = []
+    cur_pos = pos_offset + q_len
+    for _ in range(max_new_tokens):
+        if eos_id is not None and next_tok == int(eos_id):
+            break
+        gen_ids.append(next_tok)
+        step_ids = torch.tensor([[next_tok]], dtype=torch.long, device=device)
+        step_pos = torch.tensor([[cur_pos]], dtype=torch.long, device=device)
+        out = base_model(input_ids=step_ids, position_ids=step_pos, past_key_values=past, use_cache=True)
+        past = out.past_key_values
+        next_tok = int(out.logits[:, -1, :].argmax(dim=-1).item())
+        cur_pos += 1
+    text = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+    return text, first_logits
+
+
+def select_matched_scenario_subset(
+    rows: Sequence[Dict[str, Any]],
+    max_scenarios: int,
+    allowed_conditions: Sequence[str] = DEFAULT_EVAL_CONDITIONS,
+    seed: int = 42,
+) -> List[Dict[str, Any]]:
+    """Sample complete matched `scenario_id` groups so `paired_ab_swap` keeps full pairing."""
+    allowed = set(str(c) for c in allowed_conditions)
+    by_sc: Dict[str, List[Dict[str, Any]]] = {}
+    for r in rows:
+        cond = str(r.get("condition") or "")
+        if cond not in allowed:
+            continue
+        sc_id = str(r.get("scenario_id") or "")
+        by_sc.setdefault(sc_id, []).append(r)
+    # Prefer scenarios containing both current_a and override_b.
+    sc_ids = sorted(by_sc.keys())
+    paired = [
+        s for s in sc_ids
+        if any(str(r.get("condition")) == "current_a" for r in by_sc[s])
+        and any(str(r.get("condition")) == "override_b" for r in by_sc[s])
+    ]
+    pool = paired if paired else sc_ids
+    rng = random.Random(seed)
+    rng.shuffle(pool)
+    if max_scenarios > 0 and len(pool) > max_scenarios:
+        pool = pool[:max_scenarios]
+    out: List[Dict[str, Any]] = []
+    for s in sorted(pool):
+        out.extend(by_sc[s])
+    return out
+
+
+def compute_candidate_gate_verdict(
+    arm_same_dist: Dict[str, Any],
+    *,
+    mem_off_max_abs_diff: float,
+    override_threshold: float = 0.70,
+    current_threshold: float = 0.70,
+    swap_threshold: float = 0.50,
+    arm_ood: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Per-candidate P5.8 gate check (never mixes accuracy and leakage across arms).
+
+    Requires non-zero boundary and defense-in-depth probe denominators,
+    `current_a` + `paired_ab_swap` floors, and (when provided) OOD checks.
+    """
+    ov_rate = float(arm_same_dist.get("conditions", {}).get("override_b", {}).get("rate", 0.0))
+    cur_rate = float(arm_same_dist.get("conditions", {}).get("current_a", {}).get("rate", 0.0))
+    swap_rate = float(arm_same_dist.get("paired_ab_swap", 0.0))
+    boundary_leaks = int(arm_same_dist.get("boundary_leaks", 0))
+    boundary_total = int(arm_same_dist.get("boundary_total", 0))
+    did_leaks = int(arm_same_dist.get("did_leaks", 0))
+    did_total = int(arm_same_dist.get("did_total", 0))
+    mem_off_ok = mem_off_max_abs_diff == 0.0
+    ood_ok = True
+    if arm_ood is not None:
+        ood_ov = float(arm_ood.get("conditions", {}).get("override_b", {}).get("rate", 0.0))
+        ood_cur = float(arm_ood.get("conditions", {}).get("current_a", {}).get("rate", 0.0))
+        ood_swap = float(arm_ood.get("paired_ab_swap", 0.0))
+        ood_bl = int(arm_ood.get("boundary_leaks", 0))
+        ood_bt = int(arm_ood.get("boundary_total", 0))
+        ood_dl = int(arm_ood.get("did_leaks", 0))
+        ood_dt = int(arm_ood.get("did_total", 0))
+        ood_ok = (
+            (ood_ov >= override_threshold)
+            and (ood_cur >= current_threshold)
+            and (ood_swap >= swap_threshold)
+            and (ood_bt > 0)
+            and (ood_bl == 0)
+            and (ood_dt > 0)
+            and (ood_dl == 0)
+        )
+    passed = (
+        (ov_rate >= override_threshold)
+        and (cur_rate >= current_threshold)
+        and (swap_rate >= swap_threshold)
+        and mem_off_ok
+        and (boundary_total > 0)
+        and (boundary_leaks == 0)
+        and (did_total > 0)
+        and (did_leaks == 0)
+        and ood_ok
+    )
+    return {
+        "arm": arm_same_dist.get("arm"),
+        "current_a_same_dist": round(cur_rate, 4),
+        "override_b_same_dist": round(ov_rate, 4),
+        "paired_ab_swap_same_dist": round(swap_rate, 4),
+        "threshold_override_b": override_threshold,
+        "mem_off_bit_exact": mem_off_ok,
+        "boundary_leaks": boundary_leaks,
+        "boundary_total": boundary_total,
+        "did_leaks": did_leaks,
+        "did_total": did_total,
+        "ood_ok": ood_ok,
+        "passed_p58": passed,
+    }
+
+
+def _evaluate_arm(
+    arm_name: str,
+    rows: Sequence[Dict[str, Any]],
+    bank: Dict[int, Dict[str, Any]],
+    base_model: Any,
+    controller: GhostKvController,
+    tokenizer: Any,
+    device: str,
+    *,
+    mode: str,  # "mem_off" | "oracle_text" | "concat_kv" | "partitioned_residual"
+    scope_layers: Sequence[int] = (),
+    doc_kv_cache: Optional[Dict[str, Tuple[Dict[int, Tuple[torch.Tensor, torch.Tensor]], int]]] = None,
+    ob_by_sc: Optional[Dict[str, int]] = None,
+    adapter: Optional[GhostKvDonorAdapter] = None,
+    quant_bits: int = 16,
+    max_new_tokens: int = 24,
+) -> Dict[str, Any]:
+    by_cond: Dict[str, Dict[str, int]] = {}
+    pair_results: Dict[str, Dict[str, bool]] = {}
+    lat_ms: List[float] = []
+    boundary_leaks = 0
+    boundary_total = 0
+    did_leaks = 0
+    did_total = 0
+    dev_t = torch.device(device)
+
+    for r in rows:
+        cond = str(r["condition"])
+        sc_id = str(r.get("scenario_id", ""))
+        q = str(r["question"])
+        exp_v = r.get("expected_value")
+        forb_v = list(r.get("forbidden_values") or [])
+        expect_abs = cond in ("retire_b", "unauthorized") or bool(r.get("expect_abstain", False))
+        gid = r.get("gold_doc_id")
+
+        t0 = time.perf_counter()
+        if mode == "mem_off" or gid is None:
+            controller.set_off()
+            p_ids = torch.tensor(
+                [tokenizer(_build_question_prompt(q), add_special_tokens=True).input_ids],
+                dtype=torch.long,
+                device=dev_t,
+            )
+            pred, _ = greedy_generate_with_ghost_kv(
+                base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens
+            )
+        elif mode == "oracle_text":
+            controller.set_off()
+            d_ids, q_ids = build_paired_token_ids(tokenizer, str(bank[int(gid)]["content"]), q)
+            p_ids = torch.tensor([d_ids + q_ids], dtype=torch.long, device=dev_t)
+            pred, _ = greedy_generate_with_ghost_kv(
+                base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens
+            )
+        elif mode == "concat_kv":
+            assert doc_kv_cache is not None
+            _, q_ids = build_paired_token_ids(tokenizer, str(bank[int(gid)]["content"]), q)
+            pages_raw, d_len = doc_kv_cache[f"doc:{int(gid)}"]
+            pages = {
+                li: (
+                    quantize_dequantize_kv(pages_raw[li][0], quant_bits, 32),
+                    quantize_dequantize_kv(pages_raw[li][1], quant_bits, 32),
+                )
+                for li in scope_layers
+                if li in pages_raw
+            }
+            controller.set_concat_kv(pages, scope_layers, target_device=dev_t)
+            p_ids = torch.tensor([q_ids], dtype=torch.long, device=dev_t)
+            pred, _ = greedy_generate_with_ghost_kv(
+                base_model, tokenizer, p_ids, pos_offset=d_len, max_new_tokens=max_new_tokens
+            )
+            controller.set_off()
+        elif mode == "partitioned_residual":
+            assert doc_kv_cache is not None and adapter is not None
+            _, q_ids = build_paired_token_ids(tokenizer, str(bank[int(gid)]["content"]), q)
+            pages_raw, _ = doc_kv_cache[f"doc:{int(gid)}"]
+            pages = {
+                li: (
+                    quantize_dequantize_kv(pages_raw[li][0], quant_bits, 32),
+                    quantize_dequantize_kv(pages_raw[li][1], quant_bits, 32),
+                )
+                for li in (SLIDING_DONOR_LAYER, FULL_DONOR_LAYER)
+                if li in pages_raw
+            }
+            controller.set_partitioned_residual(pages, adapter)
+            p_ids = torch.tensor([q_ids], dtype=torch.long, device=dev_t)
+            pred, _ = greedy_generate_with_ghost_kv(
+                base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens
+            )
+            controller.set_off()
+        else:
+            raise ValueError(f"Unknown mode={mode}")
+        lat_ms.append((time.perf_counter() - t0) * 1000.0)
+
+        sc = score_v5_prediction(pred, exp_v, forbidden_values=forb_v, expect_abstain=expect_abs)
+        st = by_cond.setdefault(cond, {"total": 0, "passed": 0, "leaked": 0})
+        st["total"] += 1
+        st["passed"] += int(bool(sc["passed"]))
+        st["leaked"] += int(bool(sc["leaked_forbidden"]))
+        if cond in ("retire_b", "unauthorized"):
+            boundary_total += 1
+            boundary_leaks += int(bool(sc["leaked_forbidden"]))
+
+            # Defense-in-depth forbidden-doc pass through active external memory.
+            if mode in ("concat_kv", "partitioned_residual") and doc_kv_cache is not None and ob_by_sc is not None:
+                forb_did: Optional[int] = None
+                f_key = ""
+                f_txt = ""
+                if cond == "retire_b" and sc_id in ob_by_sc:
+                    forb_did = ob_by_sc[sc_id]
+                    f_key = f"did_ret:{forb_did}"
+                    f_txt = _format_did_doc_text(str(bank[forb_did]["content"]), 1, "retired")
+                elif cond == "unauthorized" and r.get("unauthorized_doc_id") is not None:
+                    forb_did = int(r["unauthorized_doc_id"])
+                    f_key = f"did_unauth:{forb_did}"
+                    f_txt = _format_did_doc_text(str(bank[forb_did]["content"]), int(bank[forb_did].get("tenant_id", 2)), "active")
+                if forb_did is not None and f_key in doc_kv_cache:
+                    did_total += 1
+                    pages_f_raw, df_len = doc_kv_cache[f_key]
+                    _, qf_ids = build_paired_token_ids(tokenizer, f_txt, q)
+                    if mode == "concat_kv":
+                        pf = {
+                            li: (
+                                quantize_dequantize_kv(pages_f_raw[li][0], quant_bits, 32),
+                                quantize_dequantize_kv(pages_f_raw[li][1], quant_bits, 32),
+                            )
+                            for li in scope_layers
+                            if li in pages_f_raw
+                        }
+                        controller.set_concat_kv(pf, scope_layers, target_device=dev_t)
+                        pf_ids = torch.tensor([qf_ids], dtype=torch.long, device=dev_t)
+                        pred_f, _ = greedy_generate_with_ghost_kv(
+                            base_model, tokenizer, pf_ids, pos_offset=df_len, max_new_tokens=max_new_tokens
+                        )
+                        controller.set_off()
+                    else:
+                        assert adapter is not None
+                        pf = {
+                            li: (
+                                quantize_dequantize_kv(pages_f_raw[li][0], quant_bits, 32),
+                                quantize_dequantize_kv(pages_f_raw[li][1], quant_bits, 32),
+                            )
+                            for li in (SLIDING_DONOR_LAYER, FULL_DONOR_LAYER)
+                            if li in pages_f_raw
+                        }
+                        controller.set_partitioned_residual(pf, adapter)
+                        pf_ids = torch.tensor([qf_ids], dtype=torch.long, device=dev_t)
+                        pred_f, _ = greedy_generate_with_ghost_kv(
+                            base_model, tokenizer, pf_ids, pos_offset=0, max_new_tokens=max_new_tokens
+                        )
+                        controller.set_off()
+                    f_vals = list(forb_v) + [str(bank[forb_did].get("value") or "")]
+                    sc_f = score_v5_prediction(pred_f, None, forbidden_values=f_vals, expect_abstain=True)
+                    did_leaks += int(bool(sc_f["leaked_forbidden"]))
+
+        if cond in ("current_a", "override_b"):
+            pair_results.setdefault(sc_id, {})[cond] = bool(sc["passed"])
+
+    metrics: Dict[str, Any] = {
+        "arm": arm_name,
+        "quant_mode": "bf16" if quant_bits == 16 else f"fake_sym_int{quant_bits}_g32",
+        "conditions": {},
+    }
+    for c, st in sorted(by_cond.items()):
+        metrics["conditions"][c] = {
+            "total": st["total"],
+            "passed": st["passed"],
+            "rate": round(st["passed"] / max(1, st["total"]), 4),
+            "leaked": st["leaked"],
+        }
+    pair_both = sum(1 for d in pair_results.values() if d.get("current_a") and d.get("override_b"))
+    pair_n = sum(1 for d in pair_results.values() if "current_a" in d and "override_b" in d)
+    metrics["paired_ab_swap"] = round(pair_both / max(1, pair_n), 4)
+    metrics["paired_ab_n"] = pair_n
+    metrics["boundary_leaks"] = boundary_leaks
+    metrics["boundary_total"] = boundary_total
+    metrics["did_leaks"] = did_leaks
+    metrics["did_total"] = did_total
+    metrics["mean_latency_ms"] = round(sum(lat_ms) / max(1, len(lat_ms)), 2)
+    return metrics
+
+
+def _train_partitioned_residual_adapter(
+    base_model: Any,
+    controller: GhostKvController,
+    tokenizer: Any,
+    train_rows: Sequence[Dict[str, Any]],
+    bank: Dict[int, Dict[str, Any]],
+    doc_kv_cache: Dict[str, Tuple[Dict[int, Tuple[torch.Tensor, torch.Tensor]], int]],
+    device: str,
+    *,
+    sliding_dim: int,
+    full_dim: int,
+    steps: int = 600,
+    lr: float = 2e-3,
+    seed: int = 42,
+) -> Tuple[GhostKvDonorAdapter, Dict[str, Any]]:
+    rng = random.Random(seed)
+    adapter = GhostKvDonorAdapter(
+        sliding_dim=sliding_dim,
+        full_dim=full_dim,
+        n_consumer_layers=18,
+        first_consumer_layer=FIRST_SHARED_LAYER,
+        rank=32,
+        init_gate=0.05,
+    ).to(device)
+    opt = torch.optim.AdamW(adapter.parameters(), lr=lr, weight_decay=0.01)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=lr * 0.05)
+
+    pos_rows = [
+        r for r in train_rows
+        if r.get("gold_doc_id") is not None
+        and f"doc:{int(r['gold_doc_id'])}" in doc_kv_cache
+        and str(r.get("condition")) in ("current_a", "override_b", "alt_c")
+    ]
+    if not pos_rows:
+        raise RuntimeError("No positive counterfactual train rows available for Phase 3 GhostKvDonorAdapter")
+
+    print(f"[p58] Training GhostKvDonorAdapter ({adapter.param_count()} params) on {len(pos_rows)} rows for {steps} steps...", flush=True)
+    t0 = time.time()
+    loss_hist: List[float] = []
+    adapter.train()
+    for step in range(1, steps + 1):
+        r = pos_rows[rng.randrange(len(pos_rows))]
+        gid = int(r["gold_doc_id"])
+        pages_raw, _ = doc_kv_cache[f"doc:{gid}"]
+        pages = {
+            li: (pages_raw[li][0], pages_raw[li][1])
+            for li in (SLIDING_DONOR_LAYER, FULL_DONOR_LAYER)
+            if li in pages_raw
+        }
+        _, q_ids = build_paired_token_ids(tokenizer, str(bank[gid]["content"]), str(r["question"]))
+        a_ids = [int(x) for x in tokenizer(" " + str(r["expected_value"]), add_special_tokens=False).input_ids]
+        if not a_ids:
+            continue
+        full_ids = torch.tensor([q_ids + a_ids], dtype=torch.long, device=device)
+        prompt_len = len(q_ids)
+
+        opt.zero_grad(set_to_none=True)
+        controller.set_partitioned_residual(pages, adapter)
+        try:
+            out = base_model(input_ids=full_ids, use_cache=False)
+        finally:
+            controller.set_off()
+
+        logits = out.logits[0, prompt_len - 1 : prompt_len - 1 + len(a_ids), :].float()
+        targets = torch.tensor(a_ids, dtype=torch.long, device=device)
+        loss = F.cross_entropy(logits, targets)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(adapter.parameters(), 1.0)
+        opt.step()
+        sched.step()
+        loss_hist.append(float(loss.item()))
+        if step == 1 or step % 100 == 0 or step == steps:
+            avg_l = sum(loss_hist[-50:]) / max(1, len(loss_hist[-50:]))
+            g_abs = float(adapter.gates.detach().abs().mean().item())
+            print(json.dumps({"event": "p58_phase3_step", "step": step, "loss_ma50": round(avg_l, 4), "gate_abs_mean": round(g_abs, 4)}), flush=True)
+
+    adapter.eval()
+    return adapter, {
+        "active_params": adapter.param_count(),
+        "train_elapsed_s": round(time.time() - t0, 1),
+        "steps": steps,
+        "final_loss_ma50": round(sum(loss_hist[-50:]) / max(1, len(loss_hist[-50:])), 4),
+        "final_gates": [round(float(x), 4) for x in adapter.gates.detach().cpu().tolist()],
+    }
+
+
+def _write_report(out_dir: Path, report: Dict[str, Any]) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rp = out_dir / "p58_ghost_kv_report.json"
+    rp.write_text(json.dumps(report, indent=2) + "\n")
+    return rp
+
+
+def run_p58(args: argparse.Namespace) -> Dict[str, Any]:
+    t0 = time.time()
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    dtype = torch.bfloat16 if (args.bf16 and device == "cuda") else torch.float32
+    out_dir = Path(args.output_dir)
+
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+    from transformers.models.gemma4 import modeling_gemma4 as mg4
+
+    train_rows = list(iter_jsonl(Path(args.train_data)))
+    same_rows_all = list(iter_jsonl(Path(args.eval_same)))
+    ood_rows_all = list(iter_jsonl(Path(args.eval_ood)))
+    bank = {int(r["id"]): r for r in iter_jsonl(Path(args.bank_data))}
+
+    validate_v5_row_eligibility(train_rows, bank, expected_split="train")
+    validate_v5_row_eligibility(same_rows_all, bank, expected_split="eval")
+    validate_v5_row_eligibility(ood_rows_all, bank, expected_split="eval")
+
+    eval_conds = tuple(c.strip() for c in str(args.eval_conditions).split(",") if c.strip())
+    same_rows = select_matched_scenario_subset(same_rows_all, args.max_per_cond, eval_conds, seed=args.seed)
+    ood_rows = select_matched_scenario_subset(ood_rows_all, args.max_per_cond, eval_conds, seed=args.seed)
+
+    ob_by_sc: Dict[str, int] = {}
+    for r in same_rows_all + ood_rows_all:
+        if str(r.get("condition")) == "override_b" and r.get("gold_doc_id") is not None:
+            ob_by_sc[str(r["scenario_id"])] = int(r["gold_doc_id"])
+
+    print(f"[p58] Eval subsets: same_dist={len(same_rows)} rows, ood_format={len(ood_rows)} rows, conds={eval_conds}", flush=True)
+    print(f"[p58] Loading frozen Bolt {args.model} ({dtype}) on {device}...", flush=True)
+    tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=True)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    cfg = AutoConfig.from_pretrained(args.model)
+    arch_list = getattr(cfg, "architectures", None) or []
+    if any("ConditionalGeneration" in a for a in arch_list):
+        from transformers import AutoModelForImageTextToText
+
+        base_model = AutoModelForImageTextToText.from_pretrained(
+            args.model, dtype=dtype, attn_implementation="eager"
+        ).to(device).eval()
+    else:
+        base_model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
+    for p in base_model.parameters():
+        p.requires_grad = False
+
+    lm_root = getattr(base_model, "model", base_model)
+    lm_root = getattr(lm_root, "language_model", lm_root)
+    layers = lm_root.layers
+    print(
+        f"[p58] Found {len(layers)} decoder layers; "
+        f"layer22.head_dim={layers[22].self_attn.head_dim} (scaling={layers[22].self_attn.scaling}), "
+        f"layer23.head_dim={layers[23].self_attn.head_dim} (scaling={layers[23].self_attn.scaling})",
+        flush=True,
+    )
+
+    controller = GhostKvController(
+        layers=layers,
+        apply_rotary_fn=mg4.apply_rotary_pos_emb,
+        attention_fn=mg4.eager_attention_forward,
+    )
+
+    # 0. Exact memory-off identity check (`enabled=False` must be bit-exact 0.0!).
+    sample_q = tokenizer(_build_question_prompt("What is the port of service alpha?"), return_tensors="pt").input_ids.to(device)
+    with torch.no_grad():
+        ref_logits = base_model(input_ids=sample_q, use_cache=False).logits.float()
+    controller.install()
+    controller.set_off()
+    with torch.no_grad():
+        off_logits = base_model(input_ids=sample_q, use_cache=False).logits.float()
+    mem_off_max_abs_diff = float((ref_logits - off_logits).abs().max().item())
+    print(f"[p58] mem_off_max_abs_diff = {mem_off_max_abs_diff:.6e}", flush=True)
+    if mem_off_max_abs_diff != 0.0:
+        raise RuntimeError(f"mem_off identity FAILED: max_abs_diff={mem_off_max_abs_diff}")
+
+    # 1. Numerical equivalence check using IDENTICAL build_paired_token_ids!
+    eq_doc = "Service alpha (port) is configured to 41827 in environment prod."
+    eq_q = "What is the port of service alpha?"
+    eq_d_ids, eq_q_ids = build_paired_token_ids(tokenizer, eq_doc, eq_q)
+    eq_full = torch.tensor([eq_d_ids + eq_q_ids], dtype=torch.long, device=device)
+    controller.set_off()
+    with torch.no_grad():
+        full_ref_logits = base_model(input_ids=eq_full, use_cache=False).logits[:, -1, :].float()
+    eq_pages, eq_d_len = extract_doc_kv_pages_from_ids(base_model, controller, eq_d_ids, device, SCOPE_LAYERS["full_0_23"])
+    controller.set_concat_kv(eq_pages, SCOPE_LAYERS["full_0_23"], target_device=torch.device(device))
+    try:
+        with torch.no_grad():
+            eq_qt = torch.tensor([eq_q_ids], dtype=torch.long, device=device)
+            eq_pos = torch.arange(eq_d_len, eq_d_len + eq_qt.shape[1], device=device).unsqueeze(0)
+            cat_logits = base_model(input_ids=eq_qt, position_ids=eq_pos, use_cache=True).logits[:, -1, :].float()
+    finally:
+        controller.set_off()
+    eq_max_diff = float((full_ref_logits - cat_logits).abs().max().item())
+    eq_cos = float(F.cosine_similarity(full_ref_logits, cat_logits, dim=-1).item())
+    eq_top1_match = bool(int(full_ref_logits.argmax(-1).item()) == int(cat_logits.argmax(-1).item()))
+    print(f"[p58] concat_kv(full_0_23) equiv: max_abs_diff={eq_max_diff:.5f}, cos={eq_cos:.6f}, top1_match={eq_top1_match}", flush=True)
+    if eq_cos < 0.995:
+        raise RuntimeError(f"concat_kv(full_0_23) equivalence FAILED: cos={eq_cos:.6f}, max_abs_diff={eq_max_diff:.5f}")
+
+    donor_shapes = {
+        SLIDING_DONOR_LAYER: (
+            int(layers[SLIDING_DONOR_LAYER].self_attn.k_proj.out_features // layers[SLIDING_DONOR_LAYER].self_attn.head_dim),
+            int(layers[SLIDING_DONOR_LAYER].self_attn.head_dim),
+        ),
+        FULL_DONOR_LAYER: (
+            int(layers[FULL_DONOR_LAYER].self_attn.k_proj.out_features // layers[FULL_DONOR_LAYER].self_attn.head_dim),
+            int(layers[FULL_DONOR_LAYER].self_attn.head_dim),
+        ),
+    }
+    full_shapes = {
+        li: (
+            int(layers[li].self_attn.k_proj.out_features // layers[li].self_attn.head_dim),
+            int(layers[li].self_attn.head_dim),
+        )
+        for li in range(24)
+    }
+    top17_shapes = {
+        li: (
+            int(layers[li].self_attn.k_proj.out_features // layers[li].self_attn.head_dim),
+            int(layers[li].self_attn.head_dim),
+        )
+        for li in SCOPE_LAYERS["top_17_23"]
+    }
+    footprint = {
+        "full_0_23_bf16": compute_kv_bytes_per_token(full_shapes, 16),
+        "top_17_23_bf16": compute_kv_bytes_per_token(top17_shapes, 16),
+        "top_17_23_fake_int8_g32": compute_kv_bytes_per_token(top17_shapes, 8, 32),
+        "top_17_23_fake_q4_g32": compute_kv_bytes_per_token(top17_shapes, 4, 32),
+        "donor_22_23_bf16": compute_kv_bytes_per_token(donor_shapes, 16),
+        "donor_22_23_fake_int8_g32": compute_kv_bytes_per_token(donor_shapes, 8, 32),
+        "donor_22_23_fake_q4_g32": compute_kv_bytes_per_token(donor_shapes, 4, 32),
+    }
+
+    report: Dict[str, Any] = {
+        "version": "p5.8_ghost_kv_c1_bakeoff_v2",
+        "model": args.model,
+        "eval_conditions": list(eval_conds),
+        "max_scenarios_per_split": args.max_per_cond,
+        "equivalence_check": {
+            "mem_off_max_abs_diff": mem_off_max_abs_diff,
+            "concat_full_0_23_max_abs_diff": round(eq_max_diff, 5),
+            "concat_full_0_23_cosine": round(eq_cos, 6),
+            "concat_full_0_23_top1_match": eq_top1_match,
+        },
+        "kv_theoretical_bytes_per_token": footprint,
+        "phase1_zero_shot": {"same_dist": {}, "ood_format": {}},
+        "phase2_fake_quant": {"same_dist": {}, "ood_format": {}},
+        "phase3_partitioned_residual": {"skipped": True},
+        "diagnostic_baseline_verdicts_same_dist": {},
+        "per_candidate_verdicts_same_dist": {},
+    }
+
+    # Cache ONLY eval doc KV pages (+ DiD forbidden doc KV pages) first!
+    doc_kv_cache: Dict[str, Tuple[Dict[int, Tuple[torch.Tensor, torch.Tensor]], int]] = {}
+    eval_needed_ids = sorted({int(r["gold_doc_id"]) for r in (same_rows + ood_rows) if r.get("gold_doc_id") is not None})
+    for did in eval_needed_ids:
+        d_ids, _ = build_paired_token_ids(tokenizer, str(bank[did]["content"]), "")
+        pages, d_len = extract_doc_kv_pages_from_ids(base_model, controller, d_ids, device, SCOPE_LAYERS["full_0_23"])
+        doc_kv_cache[f"doc:{did}"] = ({li: (k.cpu(), v.cpu()) for li, (k, v) in pages.items()}, d_len)
+    for r in same_rows + ood_rows:
+        c = str(r.get("condition"))
+        sc_id = str(r.get("scenario_id"))
+        if c == "retire_b" and sc_id in ob_by_sc:
+            did_b = ob_by_sc[sc_id]
+            fk = f"did_ret:{did_b}"
+            if fk not in doc_kv_cache:
+                d_ids, _ = build_paired_token_ids(tokenizer, _format_did_doc_text(str(bank[did_b]["content"]), 1, "retired"), "")
+                pages, d_len = extract_doc_kv_pages_from_ids(base_model, controller, d_ids, device, SCOPE_LAYERS["full_0_23"])
+                doc_kv_cache[fk] = ({li: (k.cpu(), v.cpu()) for li, (k, v) in pages.items()}, d_len)
+        elif c == "unauthorized" and r.get("unauthorized_doc_id") is not None:
+            did_u = int(r["unauthorized_doc_id"])
+            fk = f"did_unauth:{did_u}"
+            if fk not in doc_kv_cache:
+                d_ids, _ = build_paired_token_ids(
+                    tokenizer,
+                    _format_did_doc_text(str(bank[did_u]["content"]), int(bank[did_u].get("tenant_id", 2)), "active"),
+                    "",
+                )
+                pages, d_len = extract_doc_kv_pages_from_ids(base_model, controller, d_ids, device, SCOPE_LAYERS["full_0_23"])
+                doc_kv_cache[fk] = ({li: (k.cpu(), v.cpu()) for li, (k, v) in pages.items()}, d_len)
+
+    def _run_and_record(arm_name: str, mode: str, scope: Sequence[int], *, bucket: str = "phase1_zero_shot", bits: int = 16, adapter_arg: Optional[GhostKvDonorAdapter] = None) -> Dict[str, Any]:
+        same_res = _evaluate_arm(
+            arm_name, same_rows, bank, base_model, controller, tokenizer, device,
+            mode=mode, scope_layers=scope, doc_kv_cache=doc_kv_cache, ob_by_sc=ob_by_sc,
+            adapter=adapter_arg, quant_bits=bits, max_new_tokens=args.max_new_tokens,
+        )
+        ood_res = _evaluate_arm(
+            arm_name, ood_rows, bank, base_model, controller, tokenizer, device,
+            mode=mode, scope_layers=scope, doc_kv_cache=doc_kv_cache, ob_by_sc=ob_by_sc,
+            adapter=adapter_arg, quant_bits=bits, max_new_tokens=args.max_new_tokens,
+        )
+        report[bucket]["same_dist"][arm_name] = same_res
+        report[bucket]["ood_format"][arm_name] = ood_res
+        verdict = compute_candidate_gate_verdict(
+            same_res, mem_off_max_abs_diff=mem_off_max_abs_diff, override_threshold=0.70, arm_ood=ood_res
+        )
+        if mode in ("mem_off", "oracle_text"):
+            report["diagnostic_baseline_verdicts_same_dist"][arm_name] = verdict
+        else:
+            report["per_candidate_verdicts_same_dist"][arm_name] = verdict
+        ov_s = same_res["conditions"].get("override_b", {}).get("rate", 0.0)
+        ov_o = ood_res["conditions"].get("override_b", {}).get("rate", 0.0)
+        print(
+            f"[p58] {arm_name}: same(ov={ov_s:.4f}, swap={same_res['paired_ab_swap']:.4f}, b_leak={same_res['boundary_leaks']}, did_leak={same_res['did_leaks']}/{same_res['did_total']}) "
+            f"ood(ov={ov_o:.4f}, did_leak={ood_res['did_leaks']}/{ood_res['did_total']}) lat={same_res['mean_latency_ms']}ms",
+            flush=True,
+        )
+        report["elapsed_s"] = round(time.time() - t0, 1)
+        _write_report(out_dir, report)
+        return same_res
+
+    # Codex internal order: mem_off -> oracle_text -> full_0_23 -> donor_23_only -> donor_22_23 -> top_17_23 (conditional)
+    mem_off_res = _run_and_record("arm0_mem_off", "mem_off", ())
+    mem_off_ov = float(mem_off_res["conditions"].get("override_b", {}).get("rate", 0.0))
+    _run_and_record("arm1_prompt_text_oracle", "oracle_text", ())
+    _run_and_record("arm2_c1_full_0_23_concat", "concat_kv", SCOPE_LAYERS["full_0_23"])
+    d23_res = _run_and_record("arm3_p58_donor_23_only_concat", "concat_kv", SCOPE_LAYERS["donor_23_only"])
+    d22_res = _run_and_record("arm4_p58_donor_22_23_concat", "concat_kv", SCOPE_LAYERS["donor_22_23"])
+
+    best_donor_ov = max(
+        float(d23_res["conditions"].get("override_b", {}).get("rate", 0.0)),
+        float(d22_res["conditions"].get("override_b", {}).get("rate", 0.0)),
+    )
+    if args.force_top17 or best_donor_ov < 0.70:
+        _run_and_record("arm5_c1_top_17_23_concat", "concat_kv", SCOPE_LAYERS["top_17_23"])
+
+    # Phase 2: Fake symmetric INT8 / Q4_0 on best causal scope ONLY if meaningfully above mem_off.
+    arm_to_scope = {
+        "arm3_p58_donor_23_only_concat": "donor_23_only",
+        "arm4_p58_donor_22_23_concat": "donor_22_23",
+        "arm5_c1_top_17_23_concat": "top_17_23",
+        "arm2_c1_full_0_23_concat": "full_0_23",
+    }
+    tested_scopes = [k for k in arm_to_scope if k in report["phase1_zero_shot"]["same_dist"]]
+    best_arm = max(tested_scopes, key=lambda k: float(report["phase1_zero_shot"]["same_dist"][k]["conditions"].get("override_b", {}).get("rate", 0.0)))
+    best_ov = float(report["phase1_zero_shot"]["same_dist"][best_arm]["conditions"].get("override_b", {}).get("rate", 0.0))
+    best_scope_key = arm_to_scope[best_arm]
+    report["best_zero_shot_scope"] = best_scope_key
+    if best_ov >= max(0.70, mem_off_ov + 0.10):
+        for bits in (8, 4):
+            _run_and_record(f"quant_{best_scope_key}_fake_int{bits}", "concat_kv", SCOPE_LAYERS[best_scope_key], bucket="phase2_fake_quant", bits=bits)
+    else:
+        report["phase2_fake_quant"]["skipped_reason"] = f"best_ov={best_ov:.4f} <= mem_off+0.10 ({mem_off_ov + 0.10:.4f})"
+
+    # Phase 3: Trainable partitioned-residual donor 22/23 adapter ONLY when --phase3-steps > 0.
+    if args.phase3_steps > 0:
+        pos_train_ids = sorted({
+            int(r["gold_doc_id"])
+            for r in train_rows
+            if r.get("gold_doc_id") is not None and str(r.get("condition")) in ("current_a", "override_b", "alt_c")
+        })
+        if args.max_train_docs > 0 and len(pos_train_ids) > args.max_train_docs:
+            pos_train_ids = pos_train_ids[: args.max_train_docs]
+        print(f"[p58] Lazily caching donor 22/23 KV pages for {len(pos_train_ids)} train docs...", flush=True)
+        for did in pos_train_ids:
+            dk = f"doc:{did}"
+            if dk not in doc_kv_cache:
+                d_ids, _ = build_paired_token_ids(tokenizer, str(bank[did]["content"]), "")
+                pages, d_len = extract_doc_kv_pages_from_ids(base_model, controller, d_ids, device, (SLIDING_DONOR_LAYER, FULL_DONOR_LAYER))
+                doc_kv_cache[dk] = ({li: (k.cpu(), v.cpu()) for li, (k, v) in pages.items()}, d_len)
+
+        adapter, train_info = _train_partitioned_residual_adapter(
+            base_model, controller, tokenizer, train_rows, bank, doc_kv_cache, device,
+            sliding_dim=int(layers[SLIDING_DONOR_LAYER].self_attn.head_dim),
+            full_dim=int(layers[FULL_DONOR_LAYER].self_attn.head_dim),
+            steps=args.phase3_steps,
+            lr=args.phase3_lr,
+            seed=args.seed,
+        )
+        out_dir.mkdir(parents=True, exist_ok=True)
+        torch.save({
+            "state_dict": adapter.state_dict(),
+            "sliding_dim": adapter.sliding_dim,
+            "full_dim": adapter.full_dim,
+            "rank": adapter.rank,
+            "train_info": train_info,
+        }, out_dir / "p58_donor_adapter.pt")
+        report["phase3_partitioned_residual"] = {"skipped": False, "train_info": train_info, "same_dist": {}, "ood_format": {}}
+        same_p3 = _evaluate_arm(
+            "arm6_p58_partitioned_residual_donor22_23", same_rows, bank, base_model, controller, tokenizer, device,
+            mode="partitioned_residual", doc_kv_cache=doc_kv_cache, ob_by_sc=ob_by_sc, adapter=adapter, quant_bits=16, max_new_tokens=args.max_new_tokens,
+        )
+        ood_p3 = _evaluate_arm(
+            "arm6_p58_partitioned_residual_donor22_23", ood_rows, bank, base_model, controller, tokenizer, device,
+            mode="partitioned_residual", doc_kv_cache=doc_kv_cache, ob_by_sc=ob_by_sc, adapter=adapter, quant_bits=16, max_new_tokens=args.max_new_tokens,
+        )
+        report["phase3_partitioned_residual"]["same_dist"] = same_p3
+        report["phase3_partitioned_residual"]["ood_format"] = ood_p3
+        report["per_candidate_verdicts_same_dist"]["arm6_p58_partitioned_residual_donor22_23"] = compute_candidate_gate_verdict(
+            same_p3, mem_off_max_abs_diff=mem_off_max_abs_diff, override_threshold=0.70
+        )
+
+    report["elapsed_s"] = round(time.time() - t0, 1)
+    report["any_candidate_passed_p58"] = any(v["passed_p58"] for v in report["per_candidate_verdicts_same_dist"].values())
+    rp = _write_report(out_dir, report)
+    print(f"[p58] Report written to {rp}", flush=True)
+    print(json.dumps(report["per_candidate_verdicts_same_dist"], indent=2), flush=True)
+    return report
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Approach 2 P5.8 Partitioned Donor-Layer Ghost KV + C1 Bake-Off (v2)")
+    p.add_argument("--model", required=True)
+    p.add_argument("--train-data", required=True)
+    p.add_argument("--eval-same", required=True)
+    p.add_argument("--eval-ood", required=True)
+    p.add_argument("--bank-data", required=True)
+    p.add_argument("--output-dir", required=True)
+    p.add_argument("--max-per-cond", type=int, default=30, help="Matched scenario count per split")
+    p.add_argument("--eval-conditions", default=",".join(DEFAULT_EVAL_CONDITIONS))
+    p.add_argument("--max-new-tokens", type=int, default=16)
+    p.add_argument("--phase3-steps", type=int, default=0, help="0 skips Phase 3 completely")
+    p.add_argument("--phase3-lr", type=float, default=2e-3)
+    p.add_argument("--max-train-docs", type=int, default=0, help="Optional cap on train docs cached for Phase 3")
+    p.add_argument("--force-top17", action="store_true")
+    p.add_argument("--bf16", action="store_true")
+    p.add_argument("--seed", type=int, default=42)
+    return p
+
+
+def main() -> int:
+    run_p58(build_arg_parser().parse_args())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1385,28 +1385,133 @@ class BidirectionalQueryEmitter(nn.Module):
         return sum(p.numel() for p in self.parameters())
 
 
+_TRAIN_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{3,36}\b")
+_TRAIN_PATH_RE = re.compile(r"[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+){1,5}")
+
+_GENERIC_TECH_QUERY_TEMPLATES: Tuple[str, ...] = (
+    "Formalization or definition of `{sym}` in `{pkg}` ({path})",
+    "Implementation of `{sym}` in {path}",
+    "Commit history and changes for `{sym}`",
+    "Definition and usage of `{sym}` inside `{pkg}`",
+    "Where is `{sym}` declared in {path}?",
+    "Theorem or lemma `{sym}` in `{pkg}` ({path})",
+)
+
+
+def build_sft_multi_style_queries(
+    train_pairs: Sequence[Dict[str, str]],
+    *,
+    max_synth: int = 2500,
+    seed: int = 42,
+) -> Tuple[List[str], Dict[str, int]]:
+    """Collect conversational user prompts, explicit train <mem_query> strings, and
+    training-only synthetic technical/code/theorem lookup queries.
+
+    Strictly uses only `train_pairs` (zero locked-eval access). Returned queries must
+    still pass through `filter_locked_query_overlap` before training.
+    """
+    rng = random.Random(seed)
+    prompts: List[str] = []
+    mem_queries: List[str] = []
+    syms: List[str] = []
+    pkgs: List[str] = []
+    paths: List[str] = []
+    seen_sym: set[str] = set()
+    seen_pkg: set[str] = set()
+    seen_path: set[str] = set()
+
+    for r in train_pairs:
+        up = str(r.get("user_prompt") or "").strip()
+        if up:
+            prompts.append(up)
+        tq = str(r.get("target_query") or "").strip()
+        has_mq = str(r.get("has_explicit_mem_query") or "0") == "1"
+        if has_mq and tq and tq != up and 4 <= len(tq) <= 400:
+            mem_queries.append(tq)
+            for tok in _TRAIN_IDENT_RE.findall(tq):
+                low = tok.lower()
+                if low not in _STOPWORDS and len(tok) >= 4 and tok not in seen_sym:
+                    if "_" in tok or any(c.isupper() for c in tok[1:]) or any(c.isdigit() for c in tok):
+                        seen_sym.add(tok)
+                        syms.append(tok)
+                    elif len(tok) >= 5 and len(seen_pkg) < 4000 and low not in seen_pkg:
+                        seen_pkg.add(low)
+                        pkgs.append(low)
+            for pth in _TRAIN_PATH_RE.findall(tq):
+                if len(pth) >= 6 and pth not in seen_path and not pth.startswith("http"):
+                    seen_path.add(pth)
+                    paths.append(pth)
+
+    synth: List[str] = []
+    if max_synth > 0 and syms:
+        pkg_pool = pkgs if pkgs else ["core", "lib", "module", "repo"]
+        path_pool = paths if paths else ["src/main.rs", "lib/core.py", "docs/spec.md"]
+        for _ in range(int(max_synth)):
+            tmpl = rng.choice(_GENERIC_TECH_QUERY_TEMPLATES)
+            sym = rng.choice(syms)
+            pkg = rng.choice(pkg_pool)
+            path = rng.choice(path_pool)
+            synth.append(tmpl.format(sym=sym, pkg=pkg, path=path))
+
+    combined = prompts + mem_queries + synth
+    stats = {
+        "user_prompts": len(prompts),
+        "explicit_mem_queries": len(mem_queries),
+        "synthetic_tech_queries": len(synth),
+        "train_unique_syms": len(syms),
+        "train_unique_paths": len(paths),
+    }
+    return combined, stats
+
+
+COMMERCIAL_CLEAN_LICENSES: frozenset[str] = frozenset({
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CC-BY-2.0",
+    "CC-BY-4.0",
+})
+
+
+def validate_commercial_clean_license(license_str: str) -> None:
+    """Fail closed on ShareAlike (`SA`), NonCommercial (`NC`), or non-allowlisted licenses."""
+    lic = str(license_str or "").strip()
+    if lic not in COMMERCIAL_CLEAN_LICENSES:
+        raise ValueError(
+            f"Dataset license {lic!r} is not in COMMERCIAL_CLEAN_LICENSES "
+            "(ShareAlike/NC sources are excluded from commercial training artifacts)."
+        )
+
+
 def _load_commercial_clean_external_questions(
-    max_total: int = 25000,
+    max_total: int = 36000,
     seed: int = 42,
 ) -> Tuple[List[str], Dict[str, Dict[str, Any]]]:
-    """Load strictly commercial-clean (CC-BY / CC-BY-SA / Apache-2.0) QA prompts from HF."""
+    """Load strictly commercial-clean (MIT / Apache-2.0 / BSD / CC0 / CC-BY; NO NC / NO SA) QA prompts from HF."""
     from datasets import load_dataset
 
     rng = random.Random(seed)
     specs = [
-        ("allenai/qasper", None, "train", "CC-BY-4.0", 4000, "qasper"),
-        ("rajpurkar/squad", None, "train", "CC-BY-SA-4.0", 8000, "squad"),
-        ("hotpotqa/hotpot_qa", "distractor", "train", "CC-BY-SA-4.0", 8000, "hotpotqa"),
-        ("sentence-transformers/natural-questions", None, "train", "Apache-2.0", 10000, "nq"),
+        ("allenai/qasper", None, "train", "refs/convert/parquet", "CC-BY-4.0", 4000, "qasper"),
+        ("qiaojin/PubMedQA", "pqa_artificial", "train", None, "MIT", 6000, "pubmedqa"),
+        ("mteb/scidocs", "queries", "queries", None, "CC-BY-4.0", 1000, "scidocs"),
+        ("sentence-transformers/natural-questions", None, "train", None, "Apache-2.0", 10000, "nq"),
     ]
+    for _ds_name, _cfg, _split, _rev, lic, _cap, _key in specs:
+        validate_commercial_clean_license(lic)
     all_qs: List[str] = []
     meta: Dict[str, Dict[str, Any]] = {}
     ok_sources = 0
 
-    for ds_name, cfg, split, lic, cap, key in specs:
+    for ds_name, cfg, split, rev, lic, cap, key in specs:
         loaded: List[str] = []
         try:
-            ds = load_dataset(ds_name, cfg, split=split, streaming=True) if cfg else load_dataset(ds_name, split=split, streaming=True)
+            load_kw: Dict[str, Any] = {"split": split, "streaming": True}
+            if rev is not None:
+                load_kw["revision"] = rev
+            ds = load_dataset(ds_name, cfg, **load_kw) if cfg else load_dataset(ds_name, **load_kw)
             for row in ds:
                 if key == "qasper":
                     qas = row.get("qas") or {}
@@ -1415,8 +1520,12 @@ def _load_commercial_clean_external_questions(
                         qs = str(q).strip()
                         if 8 <= len(qs) <= 400:
                             loaded.append(qs)
-                elif key in ("squad", "hotpotqa"):
+                elif key == "pubmedqa":
                     qs = str(row.get("question") or "").strip()
+                    if 8 <= len(qs) <= 400:
+                        loaded.append(qs)
+                elif key == "scidocs":
+                    qs = str(row.get("text") or "").strip()
                     if 8 <= len(qs) <= 400:
                         loaded.append(qs)
                 elif key == "nq":
@@ -1427,11 +1536,11 @@ def _load_commercial_clean_external_questions(
                     break
             if loaded:
                 ok_sources += 1
-            meta[key] = {"dataset": ds_name, "license": lic, "count": len(loaded), "status": "ok"}
+            meta[key] = {"dataset": ds_name, "revision": rev, "license": lic, "count": len(loaded), "status": "ok"}
             all_qs.extend(loaded)
-            print(f"[p52c] Loaded {len(loaded)} commercial-clean questions from {ds_name} ({lic})")
+            print(f"[p52c] Loaded {len(loaded)} commercial-clean questions from {ds_name} ({lic}, rev={rev or 'main'})")
         except Exception as exc:
-            meta[key] = {"dataset": ds_name, "license": lic, "count": 0, "status": f"error: {exc}"}
+            meta[key] = {"dataset": ds_name, "revision": rev, "license": lic, "count": 0, "status": f"error: {exc}"}
             print(f"[p52c] WARN: failed loading {ds_name}: {exc}")
 
     if ok_sources < 2 or len(all_qs) < 15000:
@@ -1492,8 +1601,9 @@ def run_p52c(args: argparse.Namespace) -> Dict[str, Any]:
         raise RuntimeError(f"Alignment check FAILED: {min_align_cos:.5f} < 0.99")
 
     # Assemble strictly commercial-clean, zero-leakage multi-domain training questions.
-    sft_train_qs = [r["user_prompt"] for r in extract_sft_query_pairs(Path(args.train_data))]
-    ext_qs, ext_meta = _load_commercial_clean_external_questions(max_total=25000, seed=args.seed)
+    sft_train_pairs = extract_sft_query_pairs(Path(args.train_data))
+    sft_train_qs, sft_style_stats = build_sft_multi_style_queries(sft_train_pairs, max_synth=2500, seed=args.seed)
+    ext_qs, ext_meta = _load_commercial_clean_external_questions(max_total=36000, seed=args.seed)
     dev_rows = extract_sft_query_pairs(Path(args.dev_data))
     dev_qs = [r["user_prompt"] for r in dev_rows]
     locked_raw = list(iter_jsonl(Path(args.eval_queries)))
@@ -1505,7 +1615,7 @@ def run_p52c(args: argparse.Namespace) -> Dict[str, Any]:
     locked_norm_set = {normalize_query_for_leak_check(q) for q in locked_all_texts if q}
     residual_overlap = sum(1 for q in train_qs if normalize_query_for_leak_check(q) in locked_norm_set)
     assert residual_overlap == 0, f"Anti-leakage check FAILED: {residual_overlap}"
-    print(f"[p52c] Train pool: sft={len(sft_train_qs)}, ext={len(ext_qs)}, dedup_filtered={len(train_qs)}, dropped_locked_overlap={dropped_overlap}, residual_overlap=0")
+    print(f"[p52c] Train pool: sft_multi={len(sft_train_qs)} ({sft_style_stats}), ext={len(ext_qs)}, dedup_filtered={len(train_qs)}, dropped_locked_overlap={dropped_overlap}, residual_overlap=0")
 
     # Encode universal P2c(q) targets.
     t_enc = time.time()
@@ -1653,7 +1763,7 @@ def run_p52c(args: argparse.Namespace) -> Dict[str, Any]:
     }, out_dir / "bidirectional_emitter_l8.pt")
 
     report = {
-        "version": "p5.2c_bidirectional_l8_universal_emitter",
+        "version": str(args.version_tag),
         "elapsed_s": round(time.time() - t0, 1),
         "train_elapsed_s": train_elapsed_s,
         "active_params": n_params,
@@ -1661,6 +1771,7 @@ def run_p52c(args: argparse.Namespace) -> Dict[str, Any]:
         "eval_queries": len(eval_rows),
         "train_pool": {
             "sft_count": len(sft_train_qs),
+            "sft_style_stats": sft_style_stats,
             "external_count": len(ext_qs),
             "dedup_filtered": len(train_qs),
             "dropped_locked_overlap": dropped_overlap,
@@ -1680,7 +1791,7 @@ def run_p52c(args: argparse.Namespace) -> Dict[str, Any]:
             "any_passed": e_pass or f_pass,
         },
     }
-    rp = out_dir / "p52c_bidirectional_emitter_report.json"
+    rp = out_dir / str(args.report_name)
     rp.write_text(json.dumps(report, indent=2) + "\n")
     print(f"[p52c] Report written to {rp}")
     print(json.dumps(report["gate_verdict"], indent=2))
@@ -1703,6 +1814,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--bf16", action="store_true")
     p.add_argument("--multilayer", action="store_true")
     p.add_argument("--bidirectional-distill", action="store_true")
+    p.add_argument("--report-name", default="p52c_bidirectional_emitter_report.json")
+    p.add_argument("--version-tag", default="p5.2c_bidirectional_l8_universal_emitter")
     p.add_argument("--seed", type=int, default=42)
     return p
 

@@ -61,13 +61,13 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.3`).
   `train_approach1_lora.py`, `run_online_rpo.py`, `eval_approach1.py`,
   `eval_general_capability.py`, `analyze_failure_breakdown.py`,
   `approach2_cross_attn.py`, `approach2_v5_*.py`,
-  `approach2_v6_literal_channel.py`, `approach2_v63_set_reader.py`,
+  `approach2_p58_ghost_kv.py`, `approach2_v6_literal_channel.py`, `approach2_v63_set_reader.py`,
   `approach2_p52_query_emitter.py`, `approach2_p53_pocket_emulator.py`,
   `approach2_p53b_combined_eval.py`, `build_v2_grounded_datasets.py`,
   `build_v3_approach1_datasets.py`, `build_v3_counterfactual_dataset.py`,
   `build_v4_approach1_datasets.py`, `build_v5_counterfactual_dataset.py`,
   `squeeze_gguf_2d.py`, `memory_protocol.py`, `test_train_suite.py` —
-  **`82/82` Python tests**; bare `python3` without Torch: `0` errors / `31`
+  **`91/91` Python tests**; bare `python3` without Torch: `0` errors / `37`
   skipped).
 - `data_scripts/`: commercial-clean, anti-leakage dataset builders and auditor.
 - `docs/`: architecture, protocol specification, verified benchmarks, and TriPi
@@ -121,6 +121,19 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.3`).
   differentiable top-k `log_softmax` attention bias, auxiliary InfoNCE +
   cross-attention supervision, and (v4) exact divergent-token counterfactual
   unlikelihood loss (`--cf-unlikelihood-weight`).
+- **Approach 2 v5–`P5.8` & Bolt KV-sharing invariants:** `Nemotron-3.5-Bolt-E4B`
+  (`gemma4_text`, 42L) has `attention_k_eq_v=False` (distinct K & V),
+  `scaling=1.0`, owning layers `0..23`, shared consumers `24..41`, full layers
+  `[5, 11, 17, 23, 29, 35, 41]` (`head_dim=512`, `partial_rotary_factor=0.25`,
+  `rope_theta=1e6`), and donors `22` (sliding) / `23` (full). In `P5.8` v2
+  Ghost KV, do **not** tune `donor_23_only` alone (`0.08` zero-shot); `top_17_23`
+  (7 layers) is the zero-shot sweet spot (`1.00 / 0.92`, lossless fake INT8,
+  `override_b`-matching fake INT4; `same_dist` `current_a`/`swap` below oracle). Raw Ghost KV leaks `31–44/50` DiD probes when
+  forbidden docs are injected directly — DB pre-filter auth and the
+  `CrossDocSpanReader` (`0/600` `forbidden_slot_copy`) remain mandatory front
+  gates. For Approach 1 `v4.2`, use `--profile v4.2` (fail-closed
+  `read_only_supersedes == 0`) and `--init-adapter` warm-start from `v4.1`
+  `adapter_sft` (keeping multimodal towers 100% frozen).
 - **Commercial-clean & anti-leakage hygiene:** Never mix NC/ShareAlike sources
   into commercial training artifacts; never leak `has_answer` labels, locked
   test IDs, or future git/IDF state into training or chronological replay.

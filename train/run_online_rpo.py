@@ -48,6 +48,7 @@ try:
         _exact_symbol_present,
         _extract_citations_with_offsets,
         build_retriever_embedder,
+        compute_exact_symbol_metrics,
         extract_expected_symbols,
         extract_final_answer_text,
         run_closed_loop_single,
@@ -97,6 +98,7 @@ except ImportError:
         _exact_symbol_present,
         _extract_citations_with_offsets,
         build_retriever_embedder,
+        compute_exact_symbol_metrics,
         extract_expected_symbols,
         extract_final_answer_text,
         run_closed_loop_single,
@@ -123,6 +125,40 @@ except ImportError:
         freeze_multimodal_towers,
         render_sft_example,
         tokenize_and_mask_example,
+    )
+
+
+REWARD_VERSION = "p3.3_symf1_grounded_sup_v2"
+
+_SUPERSEDE_STOP_WORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "was", "are", "not",
+    "has", "have", "into", "were", "been", "commit", "updated", "file",
+})
+_SUPERSEDE_PLACEHOLDERS = frozenset({
+    "updated fact", "updated value", "placeholder", "...", "n/a", "todo", "tbd",
+})
+
+
+def _supersede_body_matches(pred_body: str, expected_body: str) -> bool:
+    """Verify `<mem_supersede>` body is non-placeholder and grounded in `expected_body`."""
+    pred = (pred_body or "").strip()
+    if len(pred) < 3 or pred.lower() in _SUPERSEDE_PLACEHOLDERS:
+        return False
+    exp = (expected_body or "").strip()
+    if not exp:
+        return False
+    pred_low = pred.lower()
+    exp_low = exp.lower()
+    if exp_low in pred_low:
+        return True
+    tok_re = re.compile(r"[a-z0-9_./:-]{3,}")
+    pred_tokens = {t for t in tok_re.findall(pred_low) if t not in _SUPERSEDE_STOP_WORDS}
+    exp_tokens = {t for t in tok_re.findall(exp_low) if t not in _SUPERSEDE_STOP_WORDS}
+    if not exp_tokens:
+        return False
+    overlap = len(pred_tokens & exp_tokens)
+    return overlap >= max(1, min(3, len(exp_tokens))) and (
+        overlap / max(1, min(len(exp_tokens), 6)) >= 0.25
     )
 
 
@@ -261,12 +297,16 @@ def score_online_rollout(
     if not should_abstain and not retrieval_miss:
         if grounded_cites and not hallucinated_cites:
             if not gold_ids or any(c in gold_ids for c in grounded_cites):
-                reward += 1.5
+                reward += 2.0
                 details["grounded_gold_cite"] = True
             else:
                 reward += 0.3
+        elif gold_ids and not detect_abstention(model_only):
+            # Penalize omitting grounded gold citations when evidence was retrieved.
+            reward -= 0.5
+            details["missing_gold_cite"] = True
 
-    # 3. Answer extraction: exact-symbol copy & lazy-pointer check
+    # 3. Answer extraction: exact-symbol F1 (precision + recall) & lazy-pointer check
     answer_prose = extract_final_answer_text(model_only).strip()
     if LAZY_POINTER_RE.search(answer_prose):
         reward -= 2.0
@@ -275,10 +315,11 @@ def score_online_rollout(
     if not should_abstain and not retrieval_miss and exp_symbols:
         visible_syms = {s for s in exp_symbols if _exact_symbol_present(s, joined_evidence)}
         if visible_syms:
-            copied = sum(1 for s in visible_syms if _exact_symbol_present(s, answer_prose))
-            copy_rec = copied / len(visible_syms)
-            reward += 2.0 * copy_rec
+            copy_rec, copy_prec, copy_f1 = compute_exact_symbol_metrics(visible_syms, answer_prose)
+            reward += 2.5 * copy_f1
             details["visible_symbol_copy_recall"] = round(copy_rec, 4)
+            details["visible_symbol_copy_precision"] = round(copy_prec, 4)
+            details["visible_symbol_copy_f1"] = round(copy_f1, 4)
 
     # 4. Abstention calibration: ONLY reward abstention on genuine gold abstains.
     # On answerable retrieval misses, reward 2-hop refinement instead of abstention.
@@ -314,17 +355,24 @@ def score_online_rollout(
     if supersedes:
         valid_sup_ids = {s.target_id for s in supersedes if s.valid and s.target_id}
         extra_sup_ids = valid_sup_ids - exp_sup_ids
+        exp_sup_body = str(prompt_rec.get("expected_supersede_body") or "")
+        all_valid = all(s.valid for s in supersedes)
+        no_dupes = len(supersedes) == len(valid_sup_ids) == len(exp_sup_ids)
+        has_authoritative_retrieval = (injection_events is not None) or (retrieved_ids is not None)
+        targets_retrieved = has_authoritative_retrieval and (not retrieval_miss) and exp_sup_ids.issubset(all_injected_ids)
+        bodies_ok = all(_supersede_body_matches(s.body, exp_sup_body) for s in supersedes)
         if not exp_sup_ids:
-            reward -= 2.5
+            reward -= 3.0
             details["unsolicited_supersede"] = True
         elif extra_sup_ids:
             reward -= 2.0
             details["unauthorized_extra_supersede"] = sorted(extra_sup_ids)
-        elif valid_sup_ids == exp_sup_ids:
-            reward += 1.5
+        elif all_valid and no_dupes and valid_sup_ids == exp_sup_ids and targets_retrieved and bodies_ok:
+            reward += 2.5
             details["valid_supersede"] = True
         else:
-            reward -= 1.0
+            reward -= 1.5
+            details["invalid_or_ungrounded_supersede"] = True
     elif exp_sup_ids and not should_abstain and not retrieval_miss:
         reward -= 1.0
         details["missed_supersede"] = True
@@ -1072,6 +1120,7 @@ def run_online_rpo(args: argparse.Namespace) -> Dict[str, Any]:
     )
     summary = {
         "status": "ok",
+        "reward_version": REWARD_VERSION,
         "prompts_evaluated": len(prompts) if not args.pairs_jsonl else len({str(p.get("id")) for p in online_pairs}),
         "reloaded_from_pairs_jsonl": bool(args.pairs_jsonl),
         "pairs_built": len(online_pairs),
