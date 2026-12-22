@@ -1174,7 +1174,7 @@ def _synthesize_v43_read_after_write_rows(
             valid_from=t_new,
             state="active",
             score=14.6,
-            content=f'{svc_name} {key_name} = "{new_val}" (supersedes [mem:{old_id}])',
+            content=f'{svc_name} {key_name} = "{new_val}" (replaces record #{old_id})',
         )
         old_block = _format_runtime_mem_block(
             old_id,
