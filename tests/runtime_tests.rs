@@ -3746,7 +3746,128 @@ fn tier1_scip_compact_evidence_and_mkkv_v2_backend_hook() {
     tripi.ensure_capabilities_discovered();
     let _ = srv.join();
     assert_eq!(tripi.discovered_supports_mongrel_kv_v2(), Some(true));
-    // Codex R16 P1: Until TriPiBackend::inject_mongrel_kv_page() performs real HTTP injection,
-    // supports_mongrel_kv_v2() stays fail-closed false even when /health advertises capability.
-    assert!(!tripi.supports_mongrel_kv_v2());
+    assert!(tripi.supports_mongrel_kv_v2());
+
+    // (d) TriPiBackend::inject_mongrel_kv_page sends base64 payload once, verifies
+    //     mongrel_kv_injected: true, and fails closed if server omits confirmation.
+    fn read_http_request(s: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut content_len: Option<usize> = None;
+        let mut header_end: Option<usize> = None;
+        loop {
+            let n = s.read(&mut tmp).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let hdr = String::from_utf8_lossy(&buf[..pos]);
+                    for line in hdr.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse::<usize>().ok();
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(he) = header_end {
+                if buf.len() >= he + content_len.unwrap_or(0) {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port2 = listener2.local_addr().unwrap().port();
+    let srv2 = thread::spawn(move || {
+        let mut post_reqs = Vec::new();
+        let mut post_idx = 0usize;
+        while post_idx < 3 {
+            let (mut s, _) = listener2.accept().unwrap();
+            let req = read_http_request(&mut s);
+            let body = if req.starts_with("GET /v1/models") {
+                r#"{"data":[{"id":"bolt-e4b"}]}"#
+            } else if req.starts_with("GET /health") {
+                r#"{"status":"ok","model":"bolt-e4b","arch":"gemma4","supports_mongrel_kv_v2":true}"#
+            } else {
+                post_reqs.push(req.clone());
+                let b = if post_idx == 0 {
+                    // First POST: confirms mongrel_kv_injected: true
+                    r#"{"choices":[{"message":{"content":"injected-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2},"mongrel_kv_injected":true}"#
+                } else if post_idx == 1 {
+                    // Second POST: plain follow-up (must NOT resend mongrel_kv_v2_b64)
+                    r#"{"choices":[{"message":{"content":"plain-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#
+                } else {
+                    // Third POST: omits mongrel_kv_injected -> client MUST fail closed
+                    r#"{"choices":[{"message":{"content":"bad"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#
+                };
+                post_idx += 1;
+                b
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+        post_reqs
+    });
+
+    let mut tripi2 = TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: "127.0.0.1".into(),
+            port: port2,
+            model_name: String::new(),
+        },
+        server_endpoint: TriPiServerEndpoint::ChatCompletions,
+        system_prompt: None,
+        pin_prefix: true,
+        conversation_id: None,
+        drafter_path: None,
+        drafter_k: None,
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: None,
+        max_tokens_per_step: 64,
+        repeat_penalty: None,
+        effective_context_window: None,
+        extra_cli_args: Vec::new(),
+    });
+    tripi2.ensure_capabilities_discovered();
+    assert!(tripi2.supports_mongrel_kv_v2());
+    assert!(tripi2.inject_mongrel_kv_page(&fresh_page).unwrap());
+    tripi2.ingest_tokens(&[1, 2]).unwrap();
+    let mut out1 = String::new();
+    while let Some(tok) = tripi2.sample_next_token().unwrap() {
+        out1.push((tok - 1) as u8 as char);
+    }
+    assert_eq!(out1, "injected-ok");
+
+    // Second turn without inject_mongrel_kv_page must NOT resend mongrel_kv_v2_b64.
+    tripi2.set_chat_history(&[], None);
+    tripi2.ingest_tokens(&[3, 4]).unwrap();
+    let mut out2 = String::new();
+    while let Some(tok) = tripi2.sample_next_token().unwrap() {
+        out2.push((tok - 1) as u8 as char);
+    }
+    assert_eq!(out2, "plain-ok");
+
+    // Third turn with inject_mongrel_kv_page where server omits confirmation -> Err.
+    tripi2.set_chat_history(&[], None);
+    assert!(tripi2.inject_mongrel_kv_page(&fresh_page).unwrap());
+    tripi2.ingest_tokens(&[5, 6]).unwrap();
+    assert!(tripi2.sample_next_token().is_err());
+
+    let post_reqs = srv2.join().unwrap();
+    assert!(post_reqs[0].contains("\"mongrel_kv_v2_b64\""));
+    assert!(!post_reqs[1].contains("\"mongrel_kv_v2_b64\""));
+    assert!(post_reqs[2].contains("\"mongrel_kv_v2_b64\""));
 }

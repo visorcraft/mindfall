@@ -506,6 +506,8 @@ pub struct TriPiBackend {
     kv_pos: usize,
     step_count: usize,
     turn_max_tokens_override: Option<usize>,
+    pending_mkkv_v2_b64: Option<String>,
+    pending_mkkv_pos_offset: usize,
 }
 
 impl TriPiBackend {
@@ -547,6 +549,8 @@ impl TriPiBackend {
             kv_pos: 0,
             step_count: 0,
             turn_max_tokens_override: None,
+            pending_mkkv_v2_b64: None,
+            pending_mkkv_pos_offset: 0,
         }
     }
 
@@ -718,7 +722,7 @@ impl TriPiBackend {
                     );
                 }
 
-                let (path, payload_obj) = if use_assistant_prefill {
+                let (path, mut payload_obj) = if use_assistant_prefill {
                     let msgs: Vec<serde_json::Value> = self
                         .base_chat_messages
                         .iter()
@@ -833,6 +837,17 @@ impl TriPiBackend {
                     }
                 };
 
+                let pending_mkkv_b64 = self.pending_mkkv_v2_b64.take();
+                let pending_mkkv_off = self.pending_mkkv_pos_offset;
+                self.pending_mkkv_pos_offset = 0;
+                let mkkv_sent = pending_mkkv_b64.is_some();
+                if let Some(b64) = pending_mkkv_b64 {
+                    payload_obj["mongrel_kv_v2_b64"] = serde_json::Value::String(b64);
+                    if pending_mkkv_off > 0 {
+                        payload_obj["mongrel_kv_pos_offset"] = serde_json::json!(pending_mkkv_off);
+                    }
+                }
+
                 let addr = format!("{host}:{port}");
                 let mut stream = connect_with_timeout(&host, port, Duration::from_secs(10))
                     .map_err(|e| {
@@ -858,6 +873,14 @@ impl TriPiBackend {
                 })?;
                 let body = extract_http_body(&raw)?;
                 let parsed: serde_json::Value = serde_json::from_slice(body)?;
+                if mkkv_sent
+                    && parsed.get("mongrel_kv_injected").and_then(|v| v.as_bool()) != Some(true)
+                {
+                    return Err(MindfallError::Runtime(
+                        "tripi-server did not confirm mongrel_kv_injected=true for MKKV v2 request"
+                            .into(),
+                    ));
+                }
                 let step_usage = parsed.get("usage").and_then(|usage| {
                     let pt = usage.get("prompt_tokens")?.as_u64()? as usize;
                     let ct = usage.get("completion_tokens")?.as_u64()? as usize;
@@ -1300,6 +1323,8 @@ impl LlamaBackend for TriPiBackend {
         self.needs_generation = false;
         self.kv_pos = 0;
         self.step_count = 0;
+        self.pending_mkkv_v2_b64 = None;
+        self.pending_mkkv_pos_offset = 0;
         Ok(())
     }
 
@@ -1325,6 +1350,8 @@ impl LlamaBackend for TriPiBackend {
         self.needs_generation = false;
         self.kv_pos = 0;
         self.step_count = 0;
+        self.pending_mkkv_v2_b64 = None;
+        self.pending_mkkv_pos_offset = 0;
         if let Some(cid) = conversation_id.filter(|s| !s.is_empty()) {
             self.session_conversation_id = cid.to_string();
         }
@@ -1372,11 +1399,50 @@ impl LlamaBackend for TriPiBackend {
     }
 
     fn supports_mongrel_kv_v2(&self) -> bool {
-        // Codex R16 P1: Do not advertise live latent KV injection until inject_mongrel_kv_page()
-        // performs actual backend injection instead of returning Ok(false).
-        // Server capability advertisement remains readable via discovered_supports_mongrel_kv_v2().
-        false
+        self.discovered_supports_mongrel_kv_v2 == Some(true)
     }
+
+    fn inject_mongrel_kv_page(
+        &mut self,
+        page: &crate::memory_page::PreparedKvPage,
+    ) -> Result<bool> {
+        if !self.supports_mongrel_kv_v2() {
+            return Ok(false);
+        }
+        let raw = page.raw_mkkv_bytes();
+        if raw.is_empty() {
+            return Err(MindfallError::Validation(
+                "PreparedKvPage has empty raw_mkkv_bytes; cannot inject over HTTP".into(),
+            ));
+        }
+        self.pending_mkkv_v2_b64 = Some(encode_base64_rfc4648(raw));
+        self.pending_mkkv_pos_offset = page.pos_offset();
+        Ok(true)
+    }
+}
+
+fn encode_base64_rfc4648(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 /// Configuration for `MindfallRuntime`.

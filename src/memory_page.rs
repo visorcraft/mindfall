@@ -3490,6 +3490,8 @@ pub struct PreparedKvPage {
     pub blob_bytes: usize,
     pub layers_k_f32: Arc<Vec<Vec<f32>>>,
     pub layers_v_f32: Arc<Vec<Vec<f32>>>,
+    raw_mkkv_bytes: Arc<Vec<u8>>,
+    pos_offset: usize,
     session_id: u64,
     memory_id: i64,
     tenant_id: i64,
@@ -3523,6 +3525,12 @@ impl PreparedKvPage {
     }
     pub fn is_mixed_v2(&self) -> bool {
         self.is_mixed_v2
+    }
+    pub fn raw_mkkv_bytes(&self) -> &[u8] {
+        self.raw_mkkv_bytes.as_slice()
+    }
+    pub fn pos_offset(&self) -> usize {
+        self.pos_offset
     }
 }
 
@@ -3580,14 +3588,16 @@ struct CachedDecodedKv {
     lru_seq: u64,
     layers_k_f32: Arc<Vec<Vec<f32>>>,
     layers_v_f32: Arc<Vec<Vec<f32>>>,
+    raw_mkkv_bytes: Arc<Vec<u8>>,
 }
 
 impl CachedDecodedKv {
-    fn estimate_bytes(layers_k: &[Vec<f32>], layers_v: &[Vec<f32>]) -> usize {
+    fn estimate_bytes(layers_k: &[Vec<f32>], layers_v: &[Vec<f32>], raw_bytes_len: usize) -> usize {
         let k_el: usize = layers_k.iter().map(Vec::len).sum();
         let v_el: usize = layers_v.iter().map(Vec::len).sum();
         k_el.saturating_add(v_el)
             .saturating_mul(std::mem::size_of::<f32>())
+            .saturating_add(raw_bytes_len)
     }
 }
 
@@ -4028,6 +4038,8 @@ impl MongrelKvPageSession {
                             blob_bytes: cached.blob_bytes,
                             layers_k_f32: Arc::clone(&cached.layers_k_f32),
                             layers_v_f32: Arc::clone(&cached.layers_v_f32),
+                            raw_mkkv_bytes: Arc::clone(&cached.raw_mkkv_bytes),
+                            pos_offset: cached.target_pos_offset,
                             session_id: self.session_id,
                             memory_id: cached.memory_id,
                             tenant_id: cached.tenant_id,
@@ -4154,6 +4166,8 @@ impl MongrelKvPageSession {
                         blob_bytes: cached.blob_bytes,
                         layers_k_f32: Arc::clone(&cached.layers_k_f32),
                         layers_v_f32: Arc::clone(&cached.layers_v_f32),
+                        raw_mkkv_bytes: Arc::clone(&cached.raw_mkkv_bytes),
+                        pos_offset: cached.target_pos_offset,
                         session_id: self.session_id,
                         memory_id: cached.memory_id,
                         tenant_id: cached.tenant_id,
@@ -4249,9 +4263,11 @@ impl MongrelKvPageSession {
 
         let ws_key = PrefixKvCacheIndex::ws_cache_key(req_tenant, req_repo, &prefix_key);
         let quant_label = meta.effective_quant_str().to_string();
-        let decoded_bytes = CachedDecodedKv::estimate_bytes(&layers_k_f32, &layers_v_f32);
+        let raw_len = lat_bytes.len();
+        let decoded_bytes = CachedDecodedKv::estimate_bytes(&layers_k_f32, &layers_v_f32, raw_len);
         let layers_k_arc = Arc::new(layers_k_f32);
         let layers_v_arc = Arc::new(layers_v_f32);
+        let raw_mkkv_arc = Arc::new(lat_bytes);
         if decoded_bytes <= self.max_decoded_cache_bytes {
             self.evict_decoded_lru_to_cap(decoded_bytes);
             self.lru_seq = self.lru_seq.saturating_add(1);
@@ -4279,11 +4295,12 @@ impl MongrelKvPageSession {
                     valid_from_ts: manifest.valid_from_ts,
                     valid_to_ts: manifest.valid_to_ts,
                     n_tokens: meta.n_tokens,
-                    blob_bytes: lat_bytes.len(),
+                    blob_bytes: raw_len,
                     decoded_bytes,
                     lru_seq: self.lru_seq,
                     layers_k_f32: Arc::clone(&layers_k_arc),
                     layers_v_f32: Arc::clone(&layers_v_arc),
+                    raw_mkkv_bytes: Arc::clone(&raw_mkkv_arc),
                 },
             );
             self.decoded_cache_bytes = self.decoded_cache_bytes.saturating_add(decoded_bytes);
@@ -4299,9 +4316,11 @@ impl MongrelKvPageSession {
             scope: meta.scope,
             quant_label,
             n_tokens: meta.n_tokens,
-            blob_bytes: lat_bytes.len(),
+            blob_bytes: raw_len,
             layers_k_f32: layers_k_arc,
             layers_v_f32: layers_v_arc,
+            raw_mkkv_bytes: raw_mkkv_arc,
+            pos_offset: target_pos_offset,
             session_id: self.session_id,
             memory_id: manifest.memory_id,
             tenant_id: req_tenant,
