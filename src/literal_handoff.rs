@@ -328,4 +328,143 @@ mod tests {
         assert_eq!(empty.recall_of_needs, None);
         assert_eq!(empty.precision_of_refreshes, None);
     }
+
+    #[test]
+    fn test_authorized_span_trie_bounded_bias_and_miss() {
+        let mut trie = AuthorizedSpanTrie::new();
+        trie.insert_span("reconcile_store_kv_cache_invalidations");
+        trie.insert_span("COBALT-XR7729");
+        trie.insert_span("9473");
+
+        let conts = trie.continuations_for_prefix("COBALT-");
+        assert!(conts.iter().any(|s| s.starts_with('X')));
+        let biases = trie.bounded_bias(
+            "COBALT-",
+            SpanTrieConfig {
+                gate_strength: 10.0,
+                max_bias: 2.0,
+            },
+        );
+        assert!(!biases.is_empty());
+        assert!(biases.iter().all(|(_, b)| *b <= 2.0 && *b > 0.0));
+        assert!(trie
+            .bounded_bias("ordinary_prose_miss", SpanTrieConfig::default())
+            .is_empty());
+
+        let sources = vec![AuthorizedLiteralSource {
+            memory_id: 7,
+            revision_ts: 1,
+            tenant_id: 1,
+            repo_id: 1,
+            content: "pub const PORT_BIND: u16 = 9473; // COBALT-XR7729".into(),
+            content_sha256: String::new(),
+        }];
+        let built = AuthorizedSpanTrie::from_authorized_sources(&sources, 1, 1);
+        assert!(!built.continuations_for_prefix("PORT_").is_empty());
+        assert!(built.continuations_for_prefix("UNAUTH").is_empty());
+        let wrong_tenant = AuthorizedSpanTrie::from_authorized_sources(&sources, 2, 1);
+        assert!(wrong_tenant.is_empty());
+    }
+}
+
+/// Configuration for bounded conditional logit biasing over an `AuthorizedSpanTrie`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SpanTrieConfig {
+    pub gate_strength: f32,
+    pub max_bias: f32,
+}
+
+impl Default for SpanTrieConfig {
+    fn default() -> Self {
+        Self {
+            gate_strength: 1.25,
+            max_bias: 2.0,
+        }
+    }
+}
+
+/// Character-prefix trie built strictly from authorized source spans (zero prompt text injection).
+#[derive(Debug, Clone, Default)]
+pub struct AuthorizedSpanTrie {
+    spans: Vec<String>,
+}
+
+impl AuthorizedSpanTrie {
+    pub fn new() -> Self {
+        Self { spans: Vec::new() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    pub fn insert_span(&mut self, span: &str) {
+        let s = span.trim();
+        if s.len() < 3 || s.len() > 128 {
+            return;
+        }
+        if !self.spans.iter().any(|existing| existing == s) {
+            self.spans.push(s.to_string());
+        }
+    }
+
+    /// Build strictly from active, tenant- and repo-authorized `AuthorizedLiteralSource` entries.
+    pub fn from_authorized_sources(
+        sources: &[AuthorizedLiteralSource],
+        req_tenant: i64,
+        req_repo: i64,
+    ) -> Self {
+        let mut trie = Self::new();
+        for src in sources {
+            if src.tenant_id != req_tenant || src.repo_id != req_repo {
+                continue;
+            }
+            for raw_tok in src.content.split(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`'
+                    )
+            }) {
+                let tok = raw_tok.trim_matches(|c: char| matches!(c, ':' | '.' | '=' | ','));
+                if tok.len() >= 3
+                    && (tok.contains('_')
+                        || tok.contains('/')
+                        || tok.contains('-')
+                        || tok.chars().any(|c| c.is_ascii_digit()))
+                {
+                    trie.insert_span(tok);
+                }
+            }
+        }
+        trie
+    }
+
+    pub fn continuations_for_prefix(&self, prefix: &str) -> Vec<&str> {
+        if prefix.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for sp in &self.spans {
+            if let Some(rest) = sp.strip_prefix(prefix) {
+                if !rest.is_empty() {
+                    out.push(rest);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn bounded_bias(&self, prefix: &str, cfg: SpanTrieConfig) -> Vec<(String, f32)> {
+        let conts = self.continuations_for_prefix(prefix);
+        if conts.is_empty() || conts.len() > 8 {
+            return Vec::new();
+        }
+        let cap = cfg.max_bias.clamp(0.0, 2.5);
+        let bias = cfg.gate_strength.clamp(0.0, cap);
+        if bias <= 0.0 || !bias.is_finite() {
+            return Vec::new();
+        }
+        conts.into_iter().map(|c| (c.to_string(), bias)).collect()
+    }
 }

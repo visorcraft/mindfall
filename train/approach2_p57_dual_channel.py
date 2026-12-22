@@ -712,6 +712,7 @@ def _generate_with_scope_kv(
     sliding_doc_logit_bias: Optional[float] = None,
     layer_bits_override: Optional[Dict[int, int]] = None,
     value_permutation: Optional[Sequence[int]] = None,
+    logit_bias_fn: Optional[Callable[[Sequence[int]], Dict[int, float]]] = None,
 ) -> Any:
     from approach2_p58_mongrel_kv import quantize_pages_per_layer, shuffle_kv_values
 
@@ -736,6 +737,7 @@ def _generate_with_scope_kv(
             pos_offset=doc_len,
             max_new_tokens=max_new_tokens,
             return_details=return_details,
+            logit_bias_fn=logit_bias_fn,
         )
     finally:
         controller.set_off()
@@ -1825,6 +1827,7 @@ def _run_locked_120_suite(
     micro_manifest_tokens: Optional[Sequence[int]] = None,
     micro_manifest_controls: bool = False,
     shuffle_kv_values_control: bool = False,
+    span_trie_bias: float = 0.0,
     seed: int = 42,
     report_provenance: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
@@ -1999,6 +2002,7 @@ def _run_locked_120_suite(
         "use_chat_template": bool(use_chat_template),
         "greedy": True,
         "shuffle_kv_values_control": bool(shuffle_kv_values_control),
+        "span_trie_bias": float(span_trie_bias),
         "seed": int(seed),
         "arm_configs": arm_configs_meta,
     }
@@ -2021,6 +2025,7 @@ def _run_locked_120_suite(
         "micro_manifest_tokens": mm_budgets,
         "micro_manifest_controls": bool(micro_manifest_controls),
         "shuffle_kv_values_control": bool(shuffle_kv_values_control),
+        "span_trie_bias": float(span_trie_bias),
         "provenance": provenance_obj,
         "mean_retrieval_ms": round(sum(x["retrieval_ms"] for x in prepared) / max(1, len(prepared)), 2),
         "mean_original_doc_tokens": round(sum(x["original_doc_tokens"] for x in prepared) / max(1, len(prepared)), 1),
@@ -2143,6 +2148,15 @@ def _run_locked_120_suite(
         kv_ms_by_scope: Dict[str, float] = {}
         d_len = 0
         cached_mkv_bf16: Optional[Tuple[str, float, Dict[str, Any]]] = None
+        item_span_bias_fn: Optional[Callable[[Sequence[int]], Dict[int, float]]] = None
+        if float(span_trie_bias) > 0.0 and doc_txt:
+            try:
+                from authorized_span_trie import AuthorizedSpanTrie
+            except ImportError:
+                from train.authorized_span_trie import AuthorizedSpanTrie
+            _trie = AuthorizedSpanTrie.from_authorized_doc(doc_txt, tokenizer)
+            _sb = float(span_trie_bias)
+            item_span_bias_fn = lambda recent, _t=_trie, _g=_sb: _t.next_token_biases(recent, gate_strength=_g)
 
         if doc_txt:
             if use_chat_template:
@@ -2249,6 +2263,7 @@ def _run_locked_120_suite(
                     return_details=True,
                     sliding_doc_logit_bias=arm_sliding_bias,
                     layer_bits_override=arm_layer_bits,
+                    logit_bias_fn=item_span_bias_fn,
                 )
                 _sync_cuda_if_needed(device)
                 gen_ms = (time.perf_counter() - t_g0) * 1000.0
@@ -2866,6 +2881,7 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             micro_manifest_tokens=_parse_positive_int_list(args.suite2_micro_manifest_tokens),
             micro_manifest_controls=bool(args.suite2_micro_manifest_controls),
             shuffle_kv_values_control=bool(args.suite2_shuffle_kv_values),
+            span_trie_bias=float(args.suite2_span_trie_bias),
             seed=int(args.seed),
             report_provenance={
                 "model": args.model,
@@ -3066,6 +3082,7 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             micro_manifest_tokens=_parse_positive_int_list(args.suite2_micro_manifest_tokens),
             micro_manifest_controls=bool(args.suite2_micro_manifest_controls),
             shuffle_kv_values_control=bool(args.suite2_shuffle_kv_values),
+            span_trie_bias=float(args.suite2_span_trie_bias),
             seed=int(args.seed),
             report_provenance={
                 "model": args.model,
@@ -3143,6 +3160,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite2-micro-manifest-tokens", default="", help="Comma-separated Idea #1 exact-symbol micro-manifest token budgets (e.g. '32,64')")
     p.add_argument("--suite2-micro-manifest-controls", action="store_true", help="Add header-only and irrelevant-header causal control arms for the largest --suite2-micro-manifest-tokens budget")
     p.add_argument("--suite2-shuffle-kv-values", action="store_true", help="Add opt-in causal shuffled-V KV association negative control arm (INT8 primary scope)")
+    p.add_argument("--suite2-span-trie-bias", type=float, default=0.0, help="Opt-in AuthorizedSpanTrie conditional next-token literal bias strength (0.0 disables)")
     p.add_argument("--suite2-max-examples", type=int, default=0, help="Optional cap on Suite 2 queries (0 = all)")
     p.add_argument("--suite2-checkpoint-every", type=int, default=20, help="Write atomic partial report/traces every N queries (0 disables)")
     p.add_argument("--suite2-hf-oracle", action="store_true", help="Add native HF model.generate parity oracle arm in Suite 2")

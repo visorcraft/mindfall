@@ -510,6 +510,7 @@ pub struct TriPiBackend {
     discovered_supports_assistant_prefill: Option<bool>,
     discovered_supports_mongrel_kv_v2: Option<bool>,
     discovered_supports_mongrel_kv_page_cache: Option<bool>,
+    discovered_supports_mkkv_kv_min_pos: Option<bool>,
     discovered_supports_literal_hints: Option<bool>,
     capabilities_discovered: bool,
     health_discovered: bool,
@@ -561,6 +562,7 @@ impl TriPiBackend {
             discovered_supports_assistant_prefill: None,
             discovered_supports_mongrel_kv_v2: None,
             discovered_supports_mongrel_kv_page_cache: None,
+            discovered_supports_mkkv_kv_min_pos: None,
             discovered_supports_literal_hints: None,
             capabilities_discovered: false,
             health_discovered: false,
@@ -664,6 +666,9 @@ impl TriPiBackend {
         }
         if self.discovered_supports_mongrel_kv_page_cache.is_none() {
             self.discovered_supports_mongrel_kv_page_cache = disc.supports_mongrel_kv_page_cache;
+        }
+        if self.discovered_supports_mkkv_kv_min_pos.is_none() {
+            self.discovered_supports_mkkv_kv_min_pos = disc.supports_mkkv_kv_min_pos;
         }
         if self.discovered_supports_literal_hints.is_none() {
             self.discovered_supports_literal_hints = disc.supports_literal_hints;
@@ -1292,6 +1297,7 @@ struct ServerDiscovery {
     supports_assistant_prefill: Option<bool>,
     supports_mongrel_kv_v2: Option<bool>,
     supports_mongrel_kv_page_cache: Option<bool>,
+    supports_mkkv_kv_min_pos: Option<bool>,
     supports_literal_hints: Option<bool>,
 }
 
@@ -1304,6 +1310,7 @@ impl ServerDiscovery {
             || self.supports_assistant_prefill.is_some()
             || self.supports_mongrel_kv_v2.is_some()
             || self.supports_mongrel_kv_page_cache.is_some()
+            || self.supports_mkkv_kv_min_pos.is_some()
             || self.supports_literal_hints.is_some()
     }
 }
@@ -1348,6 +1355,9 @@ fn discover_server_info(host: &str, port: u16) -> ServerDiscovery {
             .and_then(|v| v.as_bool());
         disc.supports_mongrel_kv_page_cache = health
             .get("supports_mongrel_kv_page_cache")
+            .and_then(|v| v.as_bool());
+        disc.supports_mkkv_kv_min_pos = health
+            .get("supports_mkkv_kv_min_pos")
             .and_then(|v| v.as_bool());
         disc.supports_literal_hints = health
             .get("supports_literal_hints")
@@ -1607,6 +1617,16 @@ impl LlamaBackend for TriPiBackend {
             return Err(MindfallError::Validation(format!(
                 "PreparedKvPage has nonzero cached_pos_offset={}; HTTP MKKV v2 wire requires zero-origin pages until source+dest offsets are supported",
                 page.cached_pos_offset()
+            )));
+        }
+        if self.discovered_supports_mkkv_kv_min_pos == Some(false)
+            && (!matches!(page.scope, crate::kv_economics::MongrelKvScope::Full0To23)
+                || page.pos_offset() > 0)
+        {
+            return Err(MindfallError::Validation(format!(
+                "Connected tripi-server advertises supports_mkkv_kv_min_pos=false (legacy 16-word .tnpu bundle); refusing partial-scope ({:?}) or offset ({}) MKKV page — rebuild bundle with tripi >= 91b7923",
+                page.scope,
+                page.pos_offset()
             )));
         }
         let raw = page.raw_mkkv_bytes();

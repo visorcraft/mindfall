@@ -942,6 +942,7 @@ def aggregate_metrics(per_example: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     return {
         "scorer_version": "v2_consistent_symbols_and_answer_cites",
         "examples": len(per_example),
+        "domain_counts": dict(sorted(Counter(str(r.get("domain", "unknown")) for r in per_example).items())),
         "mem_query_total": total_q,
         "queries_present_examples": queries_present_n,
         "two_hop_examples": two_hop_n,

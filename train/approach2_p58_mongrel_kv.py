@@ -935,8 +935,9 @@ def greedy_generate_with_mongrel_kv(
     stop_token_ids: Optional[Sequence[int]] = None,
     stop_strings: Optional[Sequence[str]] = None,
     return_details: bool = False,
+    logit_bias_fn: Optional[Callable[[Sequence[int]], Dict[int, float]]] = None,
 ) -> Any:
-    """Greedy decode with explicit `position_ids` shift and full multi-EOS stopping."""
+    """Greedy decode with explicit `position_ids` shift, full multi-EOS stopping, and optional sparse trie bias."""
     device = prompt_ids.device
     q_len = int(prompt_ids.shape[1])
     pos_ids = torch.arange(pos_offset, pos_offset + q_len, device=device).unsqueeze(0)
@@ -952,7 +953,20 @@ def greedy_generate_with_mongrel_kv(
     gen_ids: List[int] = []
     stop_reason = "max_new_tokens" if max_new_tokens > 0 else "zero_budget"
     stop_token_id: Optional[int] = None
-    next_tok = int(out.logits[:, -1, :].argmax(dim=-1).item())
+
+    def _pick_next(logits_row: torch.Tensor) -> int:
+        if logit_bias_fn is not None and gen_ids:
+            biases = logit_bias_fn(gen_ids)
+            if biases:
+                biased = logits_row.float().clone()
+                vsz = int(biased.shape[-1])
+                for tid, val in biases.items():
+                    if 0 <= int(tid) < vsz:
+                        biased[int(tid)] = biased[int(tid)] + float(val)
+                return int(biased.argmax(dim=-1).item())
+        return int(logits_row.argmax(dim=-1).item())
+
+    next_tok = _pick_next(out.logits[0, -1, :])
     cur_pos = pos_offset + q_len
     for step in range(max_new_tokens):
         if next_tok in stop_ids:
@@ -976,7 +990,7 @@ def greedy_generate_with_mongrel_kv(
         step_pos = torch.tensor([[cur_pos]], dtype=torch.long, device=device)
         out = base_model(input_ids=step_ids, position_ids=step_pos, past_key_values=past, use_cache=True)
         past = out.past_key_values
-        next_tok = int(out.logits[:, -1, :].argmax(dim=-1).item())
+        next_tok = _pick_next(out.logits[0, -1, :])
         cur_pos += 1
     raw_text = tokenizer.decode(gen_ids, skip_special_tokens=False)
     if stop_reason == "stop_string" and active_stop_strings:

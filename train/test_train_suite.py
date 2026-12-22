@@ -10116,6 +10116,32 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertEqual(rep["counts"]["retrieval_miss"], 1)
         self.assertEqual(rep["counts"]["abstain_tp"], 1)
 
+    def test_r30_authorized_span_trie_conditional_bias(self) -> None:
+        import authorized_span_trie as ast_mod
+
+        class _FakeTok:
+            def __call__(self, text: str, add_special_tokens: bool = False):
+                # Deterministic char-bigram-ish toy tokenization splitting on punctuation/digits.
+                import re
+
+                parts = re.findall(r"[A-Za-z]+|\d+|[_/.-]+", text.strip())
+                return {"input_ids": [100 + (hash(p) % 500) for p in parts]}
+
+        tok = _FakeTok()
+        doc = "pub const PORT_BIND: u16 = 9473; // COBALT-XR7729 reconcile_store_kv_cache"
+        trie = ast_mod.AuthorizedSpanTrie.from_authorized_doc(doc, tok)
+        self.assertGreater(trie.n_spans, 0)
+        # Prefix matching "COBALT-" should bias toward the next token of "COBALT-XR7729".
+        seq = tok("COBALT-XR7729")["input_ids"]
+        biases = trie.next_token_biases(seq[:2], gate_strength=5.0, max_bias=2.0)
+        self.assertIn(seq[2], biases)
+        self.assertLessEqual(biases[seq[2]], 2.0)
+        # Unmatched ordinary prose returns empty bias.
+        self.assertEqual(trie.next_token_biases([99991, 99992]), {})
+        # Empty doc returns empty trie.
+        empty_trie = ast_mod.AuthorizedSpanTrie.from_authorized_doc("", tok)
+        self.assertEqual(empty_trie.next_token_biases(seq[:2]), {})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
