@@ -3351,15 +3351,15 @@ fn tier1_scip_compact_evidence_and_mkkv_v2_backend_hook() {
         h.update(&wire);
         let checksum: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
         let man = MemoryPageManifest {
-            memory_id: 1,
+            memory_id: mid,
             revision_id: 1,
             parent_id: None,
             lineage_id: 1,
             principal_scope: (tenant_id, 1),
             policy_generation: 2,
             transaction_generation: 1,
-            valid_from_ts: 1,
-            valid_to_ts: i64::MAX,
+            valid_from_ts: 100,
+            valid_to_ts: VALID_OPEN_END,
             content_hash: sha256_bytes_hex(&raw),
             source_byte_ranges: vec![(0, raw.len())],
             tokenizer_fingerprint: "tok-rt".into(),
@@ -3635,11 +3635,11 @@ fn tier1_scip_compact_evidence_and_mkkv_v2_backend_hook() {
 
     // Codex R15B P2-01: Overflow fallback on a 2nd query MUST NOT wipe prior query's evidence/aliases.
     let mut rt_multi = MindfallRuntime::new(
-        store,
+        store.clone(),
         ScriptedLlamaBackend::from_script(&format!(
             "<mem_query mode=\"exact\">compute_token_budget</mem_query><mem_query mode=\"hybrid\">compute_token_budget</mem_query>See [mem:{mid}]."
         )),
-        Some(embedder),
+        Some(embedder.clone()),
         RuntimeConfig {
             scip_compile_evidence: true,
             compact_evidence_budget: 1,
@@ -3654,6 +3654,57 @@ fn tier1_scip_compact_evidence_and_mkkv_v2_backend_hook() {
     let mtrie = out_multi.citation_trie_audit.expect("citation_trie_audit");
     assert_eq!(mtrie.valid_citations, vec![mid]);
     assert!(mtrie.unauthorized_citations.is_empty());
+
+    // Codex R16 P0 #2: Retiring `mid` in the DB MUST reject an already-prepared page against
+    // the new turn snapshot even when the in-memory kv_page_session has NOT been invalidated.
+    let kv_session_stale = Arc::new(std::sync::Mutex::new(MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 4 * 1024 * 1024,
+            max_entries: 8,
+        },
+        128,
+        1_000_000.0,
+    )));
+    let fresh_page = kv_session_stale
+        .lock()
+        .unwrap()
+        .prepare_page(
+            &page_store,
+            "p_v2_t1",
+            1,
+            1,
+            1,
+            1,
+            500,
+            "tok-rt",
+            "bolt-rt",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            16,
+        )
+        .unwrap();
+    store.retire_memory(mid, 1_500).unwrap();
+    let mut rt_stale = MindfallRuntime::new(
+        store,
+        MockMkkvBackend {
+            inner: ScriptedLlamaBackend::from_script("ok"),
+            supports_v2: true,
+            inject_returns: true,
+            inject_calls: 0,
+        },
+        Some(embedder),
+        RuntimeConfig {
+            now_ns: 2_000,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(kv_session_stale));
+    assert!(rt_stale
+        .run_turn_with_kv_page("hi", None, Some(&fresh_page))
+        .is_err());
+    assert_eq!(rt_stale.backend().inject_calls, 0);
 
     // (c) TriPiBackend /health discovery parses supports_mongrel_kv_v2: true.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3695,5 +3746,7 @@ fn tier1_scip_compact_evidence_and_mkkv_v2_backend_hook() {
     tripi.ensure_capabilities_discovered();
     let _ = srv.join();
     assert_eq!(tripi.discovered_supports_mongrel_kv_v2(), Some(true));
-    assert!(tripi.supports_mongrel_kv_v2());
+    // Codex R16 P1: Until TriPiBackend::inject_mongrel_kv_page() performs real HTTP injection,
+    // supports_mongrel_kv_v2() stays fail-closed false even when /health advertises capability.
+    assert!(!tripi.supports_mongrel_kv_v2());
 }

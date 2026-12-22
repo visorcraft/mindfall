@@ -2491,6 +2491,9 @@ fn validate_safe_ref(page_ref: &str) -> Result<()> {
     Ok(())
 }
 
+/// Maximum permitted size of a serialized page manifest JSON file (1 MiB).
+pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
 impl MemoryPageStore {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root_buf = root.as_ref().to_path_buf();
@@ -2647,8 +2650,7 @@ impl MemoryPageStore {
     pub fn read_manifest(&self, page_ref: &str) -> Result<MemoryPageManifest> {
         validate_safe_ref(page_ref)?;
         let man_path = self.root.join(format!("{page_ref}.manifest.json"));
-        let man_bytes = fs::read(&man_path)
-            .map_err(|e| MindfallError::Runtime(format!("read {}: {e}", man_path.display())))?;
+        let man_bytes = read_bounded_file(&man_path, MAX_MANIFEST_BYTES)?;
         let manifest: MemoryPageManifest = serde_json::from_slice(&man_bytes)?;
         if manifest.payload_reference != page_ref {
             return Err(MindfallError::Validation(format!(
@@ -2672,7 +2674,7 @@ impl MemoryPageStore {
         validate_safe_ref(page_ref)?;
         let _lock = self.acquire_page_store_lock()?;
         let man_path = self.root.join(format!("{page_ref}.manifest.json"));
-        let man_bytes = read_bounded_file(&man_path, MAX_MKKV_BLOB_BYTES)?;
+        let man_bytes = read_bounded_file(&man_path, MAX_MANIFEST_BYTES)?;
         let manifest: MemoryPageManifest = serde_json::from_slice(&man_bytes)?;
         if manifest.payload_reference != page_ref {
             return Err(MindfallError::Validation(format!(
@@ -3489,9 +3491,11 @@ pub struct PreparedKvPage {
     pub layers_k_f32: Arc<Vec<Vec<f32>>>,
     pub layers_v_f32: Arc<Vec<Vec<f32>>>,
     session_id: u64,
+    memory_id: i64,
     tenant_id: i64,
     repo_id: i64,
     policy_generation: u64,
+    auth_generation: u64,
     valid_from_ts: i64,
     valid_to_ts: i64,
     is_mixed_v2: bool,
@@ -3499,6 +3503,9 @@ pub struct PreparedKvPage {
 }
 
 impl PreparedKvPage {
+    pub fn memory_id(&self) -> i64 {
+        self.memory_id
+    }
     pub fn tenant_id(&self) -> i64 {
         self.tenant_id
     }
@@ -3507,6 +3514,12 @@ impl PreparedKvPage {
     }
     pub fn policy_generation(&self) -> u64 {
         self.policy_generation
+    }
+    pub fn valid_from_ts(&self) -> i64 {
+        self.valid_from_ts
+    }
+    pub fn valid_to_ts(&self) -> i64 {
+        self.valid_to_ts
     }
     pub fn is_mixed_v2(&self) -> bool {
         self.is_mixed_v2
@@ -3555,6 +3568,7 @@ struct CachedDecodedKv {
     format_version: Option<u16>,
     layer_quants: Option<Vec<(u16, KvQuantKind)>>,
     meta: MkkvMetadata,
+    memory_id: i64,
     tenant_id: i64,
     repo_id: i64,
     policy_generation: u64,
@@ -3593,6 +3607,7 @@ pub struct MongrelKvPageSession {
     rope_base: f64,
     verification_mode: CacheVerificationMode,
     hmac_key: Option<Vec<u8>>,
+    auth_generation: u64,
 }
 
 impl std::fmt::Debug for MongrelKvPageSession {
@@ -3624,6 +3639,7 @@ impl MongrelKvPageSession {
             rope_base,
             verification_mode: CacheVerificationMode::StrictDiskHash,
             hmac_key: None,
+            auth_generation: 0,
         }
     }
 
@@ -3645,6 +3661,7 @@ impl MongrelKvPageSession {
             rope_base,
             verification_mode: CacheVerificationMode::StrictDiskHash,
             hmac_key: None,
+            auth_generation: 0,
         }
     }
 
@@ -3691,6 +3708,12 @@ impl MongrelKvPageSession {
                 page.page_ref, page.policy_generation
             )));
         }
+        if page.auth_generation != self.auth_generation {
+            return Err(MindfallError::Authorization(format!(
+                "KV page {} auth_generation {} revoked (active {})",
+                page.page_ref, page.auth_generation, self.auth_generation
+            )));
+        }
         if now_ns < page.valid_from_ts || now_ns > page.valid_to_ts {
             return Err(MindfallError::Authorization(format!(
                 "KV page {} invalid at turn timestamp {now_ns} ([{}, {}])",
@@ -3711,8 +3734,13 @@ impl MongrelKvPageSession {
         })?;
         if cached.page_ref != page.page_ref
             || cached.scope != page.scope
+            || cached.memory_id != page.memory_id
             || cached.tenant_id != page.tenant_id
             || cached.repo_id != page.repo_id
+            || cached.valid_from_ts != page.valid_from_ts
+            || cached.valid_to_ts != page.valid_to_ts
+            || cached.n_tokens != page.n_tokens
+            || cached.quant_label != page.quant_label
             || !Arc::ptr_eq(&cached.layers_k_f32, &page.layers_k_f32)
             || !Arc::ptr_eq(&cached.layers_v_f32, &page.layers_v_f32)
         {
@@ -3750,7 +3778,13 @@ impl MongrelKvPageSession {
     }
 
     /// Configure an optional `HMAC-SHA256` key used to authenticate manifest auth/integrity fields.
+    ///
+    /// Bumps `auth_generation` so any `PreparedKvPage` minted under a prior key/policy
+    /// fails `authorize_prepared_page_for_turn` (Codex R16 P1).
     pub fn set_hmac_key(&mut self, key: Option<Vec<u8>>) {
+        if self.hmac_key != key {
+            self.auth_generation = self.auth_generation.saturating_add(1);
+        }
         self.hmac_key = key;
     }
 
@@ -3995,9 +4029,11 @@ impl MongrelKvPageSession {
                             layers_k_f32: Arc::clone(&cached.layers_k_f32),
                             layers_v_f32: Arc::clone(&cached.layers_v_f32),
                             session_id: self.session_id,
+                            memory_id: cached.memory_id,
                             tenant_id: cached.tenant_id,
                             repo_id: cached.repo_id,
                             policy_generation: cached.policy_generation,
+                            auth_generation: self.auth_generation,
                             valid_from_ts: cached.valid_from_ts,
                             valid_to_ts: cached.valid_to_ts,
                             is_mixed_v2: cached.meta.is_mixed_v2,
@@ -4119,9 +4155,11 @@ impl MongrelKvPageSession {
                         layers_k_f32: Arc::clone(&cached.layers_k_f32),
                         layers_v_f32: Arc::clone(&cached.layers_v_f32),
                         session_id: self.session_id,
+                        memory_id: cached.memory_id,
                         tenant_id: cached.tenant_id,
                         repo_id: cached.repo_id,
                         policy_generation: cached.policy_generation,
+                        auth_generation: self.auth_generation,
                         valid_from_ts: cached.valid_from_ts,
                         valid_to_ts: cached.valid_to_ts,
                         is_mixed_v2: cached.meta.is_mixed_v2,
@@ -4148,7 +4186,22 @@ impl MongrelKvPageSession {
             dequantize_mkkv_bytes_to_f32(&lat_bytes)?;
         let decode_dequant_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
 
+        // Codex R16 P2: Reject non-finite tensor values before caching or returning.
+        if layers_k_f32
+            .iter()
+            .chain(layers_v_f32.iter())
+            .any(|layer| layer.iter().any(|v| !v.is_finite()))
+        {
+            return Err(MindfallError::Validation(format!(
+                "KV page {page_ref} contains non-finite FP32 tensor values"
+            )));
+        }
+
         let geom = BoltKvGeometry::nemotron_bolt_e4b();
+        let has_local_layers = meta
+            .layer_quants
+            .iter()
+            .any(|&(lid, _)| !MongrelKvScope::is_global_layer(lid));
         let global_indices: Vec<(usize, usize)> = meta
             .layer_quants
             .iter()
@@ -4161,6 +4214,14 @@ impl MongrelKvPageSession {
         let (rebased, rope_rebase_ms) = if delta == 0 {
             (false, 0.0)
         } else {
+            // Codex R16 P2: Refuse nonzero-offset rebasing on scopes with local sliding-window layers
+            // (e.g. fa_plus_22 L22) until validated local RoPE frequencies/window logic is implemented.
+            if has_local_layers {
+                return Err(MindfallError::Validation(format!(
+                    "KV page {page_ref} scope {:?} includes local sliding-window layers; nonzero RoPE rebase delta={delta} is unsupported",
+                    meta.scope
+                )));
+            }
             let t_rb0 = std::time::Instant::now();
             let table = PartialRopeDeltaTable::new(delta, self.rope_dim, self.rope_base)?;
             table.apply_layers_in_place(&mut layers_k_f32, &global_indices)?;
@@ -4206,6 +4267,7 @@ impl MongrelKvPageSession {
                     format_version,
                     layer_quants,
                     meta: meta.clone(),
+                    memory_id: manifest.memory_id,
                     tenant_id: req_tenant,
                     repo_id: req_repo,
                     policy_generation: manifest.policy_generation,
@@ -4236,9 +4298,11 @@ impl MongrelKvPageSession {
             layers_k_f32: layers_k_arc,
             layers_v_f32: layers_v_arc,
             session_id: self.session_id,
+            memory_id: manifest.memory_id,
             tenant_id: req_tenant,
             repo_id: req_repo,
             policy_generation: manifest.policy_generation,
+            auth_generation: self.auth_generation,
             valid_from_ts: manifest.valid_from_ts,
             valid_to_ts: manifest.valid_to_ts,
             is_mixed_v2: meta.is_mixed_v2,

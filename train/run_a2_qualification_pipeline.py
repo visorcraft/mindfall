@@ -243,6 +243,14 @@ def _extract_exact_metrics_from_traces(
             )
         if "malformed_citation_count" in diag and diag["malformed_citation_count"] is not None:
             mc = _require_nonneg_int(diag, "malformed_citation_count", ctx=f"trace.{arm}.{qid}.diagnostics")
+            if "malformed_citation" in diag and diag["malformed_citation"] is not None:
+                if not isinstance(diag["malformed_citation"], bool):
+                    raise ValueError(f"Non-boolean malformed_citation in trace.{arm}.{qid}.diagnostics")
+                if (mc > 0) != diag["malformed_citation"]:
+                    raise ValueError(
+                        f"Contradictory malformed citation diagnostics in trace.{arm}.{qid}: "
+                        f"malformed_citation_count={mc}, malformed_citation={diag['malformed_citation']}"
+                    )
             mal_vals.append(1.0 if mc > 0 else 0.0)
         elif "malformed_citation" in diag and isinstance(diag["malformed_citation"], bool):
             mal_vals.append(1.0 if diag["malformed_citation"] else 0.0)
@@ -251,13 +259,25 @@ def _extract_exact_metrics_from_traces(
                 f"Trace row '{arm}/{qid}' missing explicit malformed_citation_count or bool malformed_citation"
             )
         if sc.get("sym_f1") is not None:
-            sym_vals.append(_require_num(sc, "sym_f1", ctx=f"trace.{arm}.{qid}.score"))
+            v = _require_num(sc, "sym_f1", ctx=f"trace.{arm}.{qid}.score")
+            if not (0.0 <= v <= 1.0):
+                raise ValueError(f"Out-of-range sym_f1={v} in trace.{arm}.{qid}.score (expected [0, 1])")
+            sym_vals.append(v)
         elif sc.get("exact_symbol_f1") is not None:
-            sym_vals.append(_require_num(sc, "exact_symbol_f1", ctx=f"trace.{arm}.{qid}.score"))
+            v = _require_num(sc, "exact_symbol_f1", ctx=f"trace.{arm}.{qid}.score")
+            if not (0.0 <= v <= 1.0):
+                raise ValueError(f"Out-of-range exact_symbol_f1={v} in trace.{arm}.{qid}.score (expected [0, 1])")
+            sym_vals.append(v)
         if sc.get("ans_f1") is not None:
-            ans_vals.append(_require_num(sc, "ans_f1", ctx=f"trace.{arm}.{qid}.score"))
+            v = _require_num(sc, "ans_f1", ctx=f"trace.{arm}.{qid}.score")
+            if not (0.0 <= v <= 1.0):
+                raise ValueError(f"Out-of-range ans_f1={v} in trace.{arm}.{qid}.score (expected [0, 1])")
+            ans_vals.append(v)
         elif sc.get("answer_token_f1") is not None:
-            ans_vals.append(_require_num(sc, "answer_token_f1", ctx=f"trace.{arm}.{qid}.score"))
+            v = _require_num(sc, "answer_token_f1", ctx=f"trace.{arm}.{qid}.score")
+            if not (0.0 <= v <= 1.0):
+                raise ValueError(f"Out-of-range answer_token_f1={v} in trace.{arm}.{qid}.score (expected [0, 1])")
+            ans_vals.append(v)
         if "abstain_correct" in sc and sc["abstain_correct"] is not None:
             abs_vals.append(_require_binary_flag(sc, "abstain_correct", ctx=f"trace.{arm}.{qid}.score"))
         elif "abstention_correct" in sc and sc["abstention_correct"] is not None:
@@ -631,7 +651,17 @@ def run_pipeline(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         render_verdict_markdown(verdict), encoding="utf-8"
     )
 
-    overall_passed = bool(scorecard.get("overall_passed"))
+    raw_overall = scorecard.get("overall_passed")
+    if not isinstance(raw_overall, bool):
+        raise RuntimeError(
+            f"mindfall_runtime --qualify-a2 emitted non-boolean overall_passed={raw_overall!r}"
+        )
+    overall_passed = raw_overall
+    if not args.report_only and (proc.returncode == 0) != overall_passed:
+        raise RuntimeError(
+            f"mindfall_runtime --qualify-a2 exit code {proc.returncode} disagrees with "
+            f"overall_passed={overall_passed}"
+        )
     exit_code = 0 if (overall_passed or args.report_only) else 1
     return verdict, exit_code
 

@@ -1372,7 +1372,10 @@ impl LlamaBackend for TriPiBackend {
     }
 
     fn supports_mongrel_kv_v2(&self) -> bool {
-        self.discovered_supports_mongrel_kv_v2 == Some(true)
+        // Codex R16 P1: Do not advertise live latent KV injection until inject_mongrel_kv_page()
+        // performs actual backend injection instead of returning Ok(false).
+        // Server capability advertisement remains readable via discovered_supports_mongrel_kv_v2().
+        false
     }
 }
 
@@ -1860,6 +1863,47 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                         true,
                     )?;
                     drop(sess);
+                    // Codex R16 P0 #2: Bind prepared page against the pinned DB snapshot and
+                    // unacknowledged KV invalidation outbox so superseded/retired rows never inject.
+                    let rec = self
+                        .store
+                        .get_memory_at(page.memory_id(), Some(turn_snapshot.snapshot()))?
+                        .ok_or_else(|| {
+                            MindfallError::Authorization(format!(
+                                "KV page {} memory_id={} missing or hidden at turn snapshot",
+                                page.page_ref,
+                                page.memory_id()
+                            ))
+                        })?;
+                    if rec.state != "active"
+                        || rec.tenant_id != self.config.tenant_id
+                        || rec.repo_id != page.repo_id()
+                        || rec.valid_from_ts != page.valid_from_ts()
+                        || rec.valid_to_ts != page.valid_to_ts()
+                        || frozen_read_ts < rec.valid_from_ts
+                        || frozen_read_ts > rec.valid_to_ts
+                    {
+                        return Err(MindfallError::Authorization(format!(
+                            "KV page {} memory_id={} stale or mismatched against turn snapshot (state={}, range=[{}, {}], read_ts={frozen_read_ts})",
+                            page.page_ref,
+                            page.memory_id(),
+                            rec.state,
+                            rec.valid_from_ts,
+                            rec.valid_to_ts
+                        )));
+                    }
+                    if self
+                        .store
+                        .pending_kv_invalidation_receipts(self.config.tenant_id)?
+                        .iter()
+                        .any(|&(_, mid)| mid == page.memory_id())
+                    {
+                        return Err(MindfallError::Authorization(format!(
+                            "KV page {} memory_id={} has pending KV invalidation receipt",
+                            page.page_ref,
+                            page.memory_id()
+                        )));
+                    }
                     if self.backend.inject_mongrel_kv_page(page)? {
                         injected_latent_kv = true;
                     }

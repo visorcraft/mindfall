@@ -7776,6 +7776,55 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
                 npu_report=npu_ok,
             )
 
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_mongrel_kv_lora_mix_telemetry_and_fill_grad_accum_flag(self) -> None:
+        import train_approach2_mongrel_kv_lora as mkv_lora
+
+        args_default = mkv_lora.build_arg_parser().parse_args(["--output-dir", "/tmp/o"])
+        self.assertFalse(args_default.fill_grad_accum)
+        args_fill = mkv_lora.build_arg_parser().parse_args(
+            ["--output-dir", "/tmp/o", "--fill-grad-accum"]
+        )
+        self.assertTrue(args_fill.fill_grad_accum)
+
+        # Reproduce Wave 3A v2 Pilot 1 telemetry (5% requested CF -> 8.83% effective, 41.5% skipped).
+        t_p1 = mkv_lora.compute_training_mix_telemetry(
+            kept_by_source={
+                "sft": 1280,
+                "cf:historical_a": 22,
+                "cf:alt_c": 24,
+                "cf:neg_unrelated_doc": 18,
+                "cf:override_b": 10,
+                "cf:unauthorized": 10,
+                "cf:retire_b": 26,
+                "cf:current_a": 14,
+            },
+            kept_abstain=86,
+            skip_reasons={"answer_truncated": 881, "question_too_long": 101, "doc_unfit": 14},
+            total_sampled=2400,
+            completed_steps=150,
+            requested_cf_mix_ratio=0.05,
+        )
+        self.assertEqual(t_p1["total_sampled"], 2400)
+        self.assertEqual(t_p1["total_kept"], 1404)
+        self.assertAlmostEqual(t_p1["skip_rate"], 996 / 2400, places=5)
+        self.assertAlmostEqual(t_p1["effective_cf_ratio"], 124 / 1404, places=5)
+        self.assertAlmostEqual(t_p1["effective_abstain_ratio"], 86 / 1404, places=5)
+        self.assertAlmostEqual(t_p1["avg_valid_per_step"], 1404 / 150, places=3)
+        self.assertTrue(any("skip_rate" in w for w in t_p1["warnings"]))
+        self.assertTrue(any("effective_cf_ratio" in w for w in t_p1["warnings"]))
+
+        # Clean run emits zero warnings.
+        t_clean = mkv_lora.compute_training_mix_telemetry(
+            kept_by_source={"sft": 1520, "cf:override_b": 80},
+            kept_abstain=64,
+            skip_reasons={"doc_unfit": 10},
+            total_sampled=1610,
+            completed_steps=100,
+            requested_cf_mix_ratio=0.05,
+        )
+        self.assertEqual(t_clean["warnings"], [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

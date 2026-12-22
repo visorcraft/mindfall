@@ -341,22 +341,38 @@ def resolve_supersede_active_head_target(
         return assistant_text, "no_supersede"
 
     rewritten_any = False
+    _I64_MIN = -(1 << 63)
+    _I64_MAX = (1 << 63) - 1
+
+    def _parse_strict_valid_to_from_header(hdr_text: str) -> Tuple[bool, Optional[int]]:
+        """Return (is_valid, value_or_none). Rejects unquoted, duplicate, non-int, or i64-overflow values."""
+        raw_hits = re.findall(r'\bvalid_to\s*=', hdr_text)
+        if not raw_hits:
+            return True, None
+        quoted_hits = re.findall(r'\bvalid_to="([^"]*)"', hdr_text)
+        if len(raw_hits) != 1 or len(quoted_hits) != 1:
+            return False, -1
+        val = quoted_hits[0]
+        if not re.fullmatch(r"-?[0-9]+", val):
+            return False, -1
+        parsed = int(val)
+        if parsed < _I64_MIN or parsed > _I64_MAX:
+            return False, -1
+        return True, parsed
+
     for s_op in sup_ops:
         tid = str(s_op.target_id)
         hdr_state, hdr_repo, hdr_sym = _extract_block_meta(res_xml, tid)
         hdr_m_vt = re.search(rf"\[mem:{re.escape(tid)}\b([^\]]*)\]", res_xml)
-        hdr_attrs_vt = parse_xml_attrs(hdr_m_vt.group(1))[0] if hdr_m_vt else {}
-        hdr_vt_raw = hdr_attrs_vt.get("valid_to")
-        if hdr_vt_raw is None:
-            hdr_vt_expired = False
-        else:
-            try:
-                hdr_vt_expired = int(str(hdr_vt_raw).strip()) < ((1 << 63) - 1)
-            except ValueError:
-                hdr_vt_expired = True
+        hdr_vt_ok, hdr_vt_val = (
+            _parse_strict_valid_to_from_header(hdr_m_vt.group(1))
+            if hdr_m_vt
+            else (True, None)
+        )
+        hdr_vt_expired = (not hdr_vt_ok) or (hdr_vt_val is not None and hdr_vt_val < _I64_MAX)
         bank_rec = train_bank_by_id.get(tid)
         bank_vt = bank_rec.get("valid_to_ts") if bank_rec else None
-        bank_vt_open = bank_vt is None or int(bank_vt) >= ((1 << 63) - 1)
+        bank_vt_open = bank_vt is None or (isinstance(bank_vt, int) and bank_vt == _I64_MAX)
         bank_active = (bank_rec is None) or (
             str(bank_rec.get("state") or "").lower() == "active" and bank_vt_open
         )
@@ -1406,14 +1422,15 @@ def build_v4_approach1_datasets(
             vf_ts = int(str(vf_raw).strip()) if vf_raw is not None else 0
         except ValueError:
             vf_ts = 0
-        vt_raw = hdr_attrs.get("valid_to")
-        if vt_raw is None:
+        vt_raw_eq = re.findall(r'\bvalid_to\s*=', hdr_line)
+        vt_quoted = re.findall(r'\bvalid_to="([^"]*)"', hdr_line)
+        if not vt_raw_eq:
             vt_ts = None
+        elif len(vt_raw_eq) != 1 or len(vt_quoted) != 1 or not re.fullmatch(r"-?[0-9]+", vt_quoted[0]):
+            vt_ts = -1
         else:
-            try:
-                vt_ts = int(str(vt_raw).strip())
-            except ValueError:
-                vt_ts = -1
+            vt_parsed = int(vt_quoted[0])
+            vt_ts = vt_parsed if (-(1 << 63) <= vt_parsed <= _OPEN_END_TS) else -1
         explicit_state_raw = hdr_attrs.get("state")
         explicit_state = (
             explicit_state_raw.strip().lower() if explicit_state_raw is not None else None
@@ -1464,6 +1481,8 @@ def build_v4_approach1_datasets(
             non_active = sorted(s for s in states if s and s != "active")
             if non_active:
                 rec_b["state"] = non_active[0]
+        if gid_s in valid_to_by_id and valid_to_by_id[gid_s] is not None:
+            rec_b["valid_to_ts"] = valid_to_by_id[gid_s]
         if is_v43 and not _is_verified_active(gid_s):
             continue
         sp_b = str(rec_b.get("symbol_path") or "").strip()

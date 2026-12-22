@@ -100,10 +100,10 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
 - `tests/`: 10-test P0 correctness suite (`p0_correctness.rs`), plus protocol,
   retrieval, runtime, embedder/ingest, Codex regression, `reranker_tests.rs`,
   and Phase 0–7 contract/sprint suites (`phase0_contract_tests.rs` through
-  `phase5_6_sprint2_tests.rs`, `phase7_codegraph_mcp_tests.rs` — **`171/171`
+  `phase5_6_sprint2_tests.rs`, `phase7_codegraph_mcp_tests.rs` — **`175/175`
   Rust tests** across `23` test targets, `+` 0-test doctest target;
-  `runtime_tests=34`, `phase4_sprint1_tests=10`, `phase5_6_sprint2_tests=7`,
-  `embedder_ingest_tests=5`, `memory_page=6`).
+  `lib=15`, `runtime_tests=34`, `phase4_sprint1_tests=10`,
+  `phase5_6_sprint2_tests=7`, `embedder_ingest_tests=5`).
 - `train/`: strictly offline GPU training, dataset preparation, evaluation,
   failure attribution, and GGUF export scripts (`train_retriever_150m.py`,
   `train_approach1_lora.py`, `run_online_rpo.py`, `eval_approach1.py`,
@@ -118,7 +118,7 @@ coupling LLMs directly with **MongrelDB** (`mongreldb-core 0.70.4`).
   `build_v3_approach1_datasets.py`, `build_v3_counterfactual_dataset.py`,
   `build_v4_approach1_datasets.py`, `build_v5_counterfactual_dataset.py`,
   `squeeze_gguf_2d.py`, `memory_protocol.py`, `test_train_suite.py` —
-  **`124` local Python tests OK (`skipped=55`, no local torch)**; A100 Wave 3 v2
+  **`125` local Python tests OK (`skipped=56`, no local torch)**; A100 Wave 3 v2
   Torch+PEFT `121/121` passed, `0` skipped, `0` errors).
 - `data_scripts/`: commercial-clean, anti-leakage dataset builders and auditor.
 - `docs/`: architecture, protocol specification, verified benchmarks, and TriPi

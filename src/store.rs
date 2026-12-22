@@ -1716,6 +1716,8 @@ impl MindfallStore {
             }
             let mut retire_updates: Vec<(RowId, Vec<(u16, Value)>)> =
                 Vec::with_capacity(source_ids.len());
+            self.ensure_kv_inv_outbox_table_locked()?;
+            let mut kv_inv_rows: Vec<Vec<(u16, Value)>> = Vec::with_capacity(source_ids.len());
             for &sid in &source_ids {
                 let row_id = self.find_memory_row_id(sid)?;
                 retire_updates.push((
@@ -1726,10 +1728,25 @@ impl MindfallStore {
                         (mem_col::SUPERSEDED_BY, Value::Int64(canonical_id)),
                     ],
                 ));
+                // Codex R16 P1: Emit transactional KV invalidation receipt for every retired episode.
+                kv_inv_rows.push(vec![
+                    (
+                        kv_inv_col::OUTBOX_ID,
+                        Value::Int64(self.next_kv_inv_id_locked()?),
+                    ),
+                    (kv_inv_col::TENANT_ID, Value::Int64(tenant_id)),
+                    (kv_inv_col::REPO_ID, Value::Int64(repo_id)),
+                    (kv_inv_col::MEMORY_ID, Value::Int64(sid)),
+                    (kv_inv_col::RECORDED_AT_NS, Value::Int64(effective_ts)),
+                    (kv_inv_col::FLUSHED, Value::Int64(0)),
+                ]);
             }
             let mut txn = self.db.begin();
             let canonical_cells = self.build_memory_cells(&canonical_input)?;
             txn.update_many(MEMORIES_TABLE, retire_updates)?;
+            for inv_cells in kv_inv_rows {
+                txn.put(KV_INVALIDATION_OUTBOX_TABLE, inv_cells)?;
+            }
             txn.put(MEMORIES_TABLE, canonical_cells)?;
             txn.put(
                 MEMORY_STATS_TABLE,
@@ -1810,8 +1827,25 @@ impl MindfallStore {
         Ok(())
     }
 
+    fn kv_inv_table_exists(&self) -> Result<bool> {
+        match self.db.table(KV_INVALIDATION_OUTBOX_TABLE) {
+            Ok(_) => Ok(true),
+            Err(e) => {
+                let msg = e.to_string().to_ascii_lowercase();
+                if msg.contains("not found")
+                    || msg.contains("unknown table")
+                    || msg.contains("does not exist")
+                {
+                    Ok(false)
+                } else {
+                    Err(e.into())
+                }
+            }
+        }
+    }
+
     fn ensure_kv_inv_outbox_table_locked(&self) -> Result<()> {
-        if self.db.table(KV_INVALIDATION_OUTBOX_TABLE).is_err() {
+        if !self.kv_inv_table_exists()? {
             self.db.create_table(
                 KV_INVALIDATION_OUTBOX_TABLE,
                 kv_invalidation_outbox_schema(),
@@ -1854,7 +1888,12 @@ impl MindfallStore {
     /// Return `(outbox_id, memory_id)` pairs for all unacknowledged `kv_invalidation_outbox`
     /// receipts belonging to `tenant_id`, ordered by `outbox_id`.
     pub fn pending_kv_invalidation_receipts(&self, tenant_id: i64) -> Result<Vec<(i64, i64)>> {
-        if self.db.table(KV_INVALIDATION_OUTBOX_TABLE).is_err() {
+        if tenant_id <= 0 {
+            return Err(MindfallError::Validation(format!(
+                "invalid tenant_id={tenant_id}: must be positive"
+            )));
+        }
+        if !self.kv_inv_table_exists()? {
             return Ok(Vec::new());
         }
         let rows = self.db.query_for_current_principal(
@@ -1881,13 +1920,20 @@ impl MindfallStore {
         )?;
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
-            if let (Some(Value::Int64(oid)), Some(Value::Int64(tid)), Some(Value::Int64(mid))) = (
+            match (
                 r.columns.get(&kv_inv_col::OUTBOX_ID),
                 r.columns.get(&kv_inv_col::TENANT_ID),
                 r.columns.get(&kv_inv_col::MEMORY_ID),
             ) {
-                if *tid == tenant_id {
+                (Some(Value::Int64(oid)), Some(Value::Int64(tid)), Some(Value::Int64(mid)))
+                    if *oid > 0 && *tid == tenant_id && *mid > 0 =>
+                {
                     out.push((*oid, *mid));
+                }
+                other => {
+                    return Err(MindfallError::Validation(format!(
+                        "malformed kv_invalidation_outbox pending row: {other:?}"
+                    )));
                 }
             }
         }
@@ -1898,8 +1944,20 @@ impl MindfallStore {
     /// Mark the specified `kv_invalidation_outbox` receipts flushed in one transaction
     /// after durable `PrefixKvCacheIndex` invalidation succeeds.
     pub fn ack_kv_invalidation_receipts(&self, outbox_ids: &[i64]) -> Result<()> {
-        if outbox_ids.is_empty() || self.db.table(KV_INVALIDATION_OUTBOX_TABLE).is_err() {
+        if outbox_ids.is_empty() {
             return Ok(());
+        }
+        for &oid in outbox_ids {
+            if oid <= 0 {
+                return Err(MindfallError::Validation(format!(
+                    "invalid outbox_id={oid}: must be positive"
+                )));
+            }
+        }
+        if !self.kv_inv_table_exists()? {
+            return Err(MindfallError::Validation(
+                "cannot acknowledge kv_invalidation_outbox receipts: table does not exist".into(),
+            ));
         }
         let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
         let id_set: HashSet<i64> = outbox_ids.iter().copied().collect();
@@ -1915,17 +1973,22 @@ impl MindfallStore {
             },
             Some(&[kv_inv_col::OUTBOX_ID]),
         )?;
+        let mut matched: HashSet<i64> = HashSet::new();
         let updates: Vec<(RowId, Vec<(u16, Value)>)> = rows
             .into_iter()
             .filter_map(|r| match r.columns.get(&kv_inv_col::OUTBOX_ID) {
                 Some(Value::Int64(oid)) if id_set.contains(oid) => {
+                    matched.insert(*oid);
                     Some((r.row_id, vec![(kv_inv_col::FLUSHED, Value::Int64(1))]))
                 }
                 _ => None,
             })
             .collect();
-        if updates.is_empty() {
-            return Ok(());
+        if matched.len() != id_set.len() {
+            let missing: Vec<i64> = id_set.difference(&matched).copied().collect();
+            return Err(MindfallError::Validation(format!(
+                "missing or already-flushed kv_invalidation_outbox receipt(s): {missing:?}"
+            )));
         }
         let mut txn = self.db.begin();
         txn.update_many(KV_INVALIDATION_OUTBOX_TABLE, updates)?;

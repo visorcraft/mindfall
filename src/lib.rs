@@ -87,8 +87,9 @@ pub use embedder::{
 };
 pub use error::{MindfallError, Result};
 pub use evidence_compress::{
-    compress_evidence_hits, CompressedEvidenceItem, CompressionReport, CompressionStrategy,
-    EvidenceSourceHit,
+    build_micro_literal_manifest, compress_evidence_hits, CompressedEvidenceItem,
+    CompressionReport, CompressionStrategy, EvidenceSourceHit, MicroLiteralEntry,
+    MicroLiteralManifest, DEFAULT_MICRO_LITERAL_TOKEN_BUDGET,
 };
 pub use evidence_ir::{EvidenceIr, EvidenceSpan, EvidenceTrie, TrieCheckpoint};
 pub use explore::{

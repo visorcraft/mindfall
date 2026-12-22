@@ -1101,6 +1101,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     consecutive_nonfinite_grad_windows = 0
     MAX_CONSECUTIVE_NONFINITE_GRAD_WINDOWS = 16
     completed_steps = 0
+    fill_grad_accum = bool(getattr(args, "fill_grad_accum", False))
+    max_attempts_per_window = grad_accum * 8 if fill_grad_accum else grad_accum
+    total_sampled = 0
 
     peft_model.train()
     while completed_steps < max_steps:
@@ -1113,8 +1116,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         accum_loss_val = 0.0
         accum_kl_val = 0.0
         accum_kl_count = 0
+        window_attempts = 0
 
-        for _ in range(grad_accum):
+        while window_attempts < max_attempts_per_window and valid_count < grad_accum:
+            window_attempts += 1
+            total_sampled += 1
             if ex_idx >= len(examples):
                 rng.shuffle(examples)
                 ex_idx = 0
@@ -1135,7 +1141,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 if safe_doc:
                     d_ids, q_ids = build_paired_chat_token_ids(tokenizer, safe_doc, ex["question"])
                 else:
-                    d_ids, q_ids = [], build_paired_chat_token_ids(tokenizer, "", ex["question"])[1]
+                    # Codex R16 P1: Preserve full no-memory chat prefix (system prompt + BOS + turn tags).
+                    p1, p2 = build_paired_chat_token_ids(tokenizer, "", ex["question"])
+                    d_ids, q_ids = [], p1 + p2
             except Exception as exc:
                 skip_reasons[f"tok_err:{type(exc).__name__}"] += 1
                 continue
@@ -1335,6 +1343,16 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     eff_lora_alpha = (
         getattr(eff_peft_cfg, "lora_alpha", args.lora_alpha) if eff_peft_cfg is not None else args.lora_alpha
     )
+    mix_telemetry = compute_training_mix_telemetry(
+        kept_by_source=dict(kept_by_source),
+        kept_abstain=kept_abstain,
+        skip_reasons=dict(skip_reasons),
+        total_sampled=total_sampled,
+        completed_steps=len(step_losses),
+        requested_cf_mix_ratio=float(args.cf_mix_ratio),
+    )
+    for warn_msg in mix_telemetry["warnings"]:
+        print(f"[mkv-lora] WARNING: {warn_msg}", file=sys.stderr, flush=True)
     final_meta = {
         "model": args.model,
         "scope": args.scope,
@@ -1342,6 +1360,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "steps": len(step_losses),
         "max_steps": max_steps,
         "grad_accum_steps": grad_accum,
+        "fill_grad_accum": fill_grad_accum,
         "lr": args.lr,
         "lora_r": eff_lora_r,
         "lora_alpha": eff_lora_alpha,
@@ -1359,6 +1378,13 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "kept_by_source": dict(kept_by_source),
         "kept_abstain": kept_abstain,
         "skip_reasons": dict(skip_reasons),
+        "total_sampled": mix_telemetry["total_sampled"],
+        "total_kept": mix_telemetry["total_kept"],
+        "skip_rate": mix_telemetry["skip_rate"],
+        "effective_cf_ratio": mix_telemetry["effective_cf_ratio"],
+        "effective_abstain_ratio": mix_telemetry["effective_abstain_ratio"],
+        "avg_valid_per_step": mix_telemetry["avg_valid_per_step"],
+        "mix_warnings": mix_telemetry["warnings"],
         "mem_off_max_abs_diff": mem_off_diff,
         "long_context_equiv_d_len": eq_d_len,
         "long_context_equiv_cos": round(eq_cos, 6),
@@ -1372,6 +1398,59 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         final_meta,
         summary_path=out_dir / "train_summary.json",
     )
+
+
+def compute_training_mix_telemetry(
+    *,
+    kept_by_source: Dict[str, int],
+    kept_abstain: int,
+    skip_reasons: Dict[str, int],
+    total_sampled: int,
+    completed_steps: int,
+    requested_cf_mix_ratio: float,
+) -> Dict[str, Any]:
+    """Compute effective kept/skip/CF/abstain ratios and drift warnings for train_summary.json."""
+    total_kept = int(sum(max(0, int(v)) for v in kept_by_source.values()))
+    cf_kept = int(
+        sum(max(0, int(v)) for k, v in kept_by_source.items() if str(k).startswith("cf:"))
+    )
+    eff_sampled = max(int(total_sampled), total_kept + int(sum(max(0, int(v)) for v in skip_reasons.values())))
+    skip_rate = float(eff_sampled - total_kept) / float(eff_sampled) if eff_sampled > 0 else 0.0
+    effective_cf_ratio = float(cf_kept) / float(total_kept) if total_kept > 0 else 0.0
+    effective_abstain_ratio = float(max(0, int(kept_abstain))) / float(total_kept) if total_kept > 0 else 0.0
+    avg_valid_per_step = (
+        float(total_kept) / float(completed_steps) if int(completed_steps) > 0 else 0.0
+    )
+    warnings: List[str] = []
+    if eff_sampled > 0 and skip_rate > 0.25:
+        warnings.append(
+            f"high skip_rate={skip_rate:.3f} ({eff_sampled - total_kept}/{eff_sampled} dropped; "
+            f"avg_valid_per_step={avg_valid_per_step:.2f})"
+        )
+    cf_warn_cap = max(0.15, 2.0 * float(requested_cf_mix_ratio))
+    if float(requested_cf_mix_ratio) >= 0.0 and total_kept > 0 and effective_cf_ratio > cf_warn_cap:
+        warnings.append(
+            f"effective_cf_ratio={effective_cf_ratio:.3f} exceeds cap {cf_warn_cap:.3f} "
+            f"(requested cf_mix_ratio={requested_cf_mix_ratio:.3f})"
+        )
+    elif (
+        float(requested_cf_mix_ratio) > 0.0
+        and total_kept > 0
+        and effective_cf_ratio > 1.5 * float(requested_cf_mix_ratio)
+    ):
+        warnings.append(
+            f"effective_cf_ratio={effective_cf_ratio:.3f} drifted >1.5x above requested "
+            f"cf_mix_ratio={requested_cf_mix_ratio:.3f} due to differential skipping"
+        )
+    return {
+        "total_sampled": eff_sampled,
+        "total_kept": total_kept,
+        "skip_rate": round(skip_rate, 6),
+        "effective_cf_ratio": round(effective_cf_ratio, 6),
+        "effective_abstain_ratio": round(effective_abstain_ratio, 6),
+        "avg_valid_per_step": round(avg_valid_per_step, 4),
+        "warnings": warnings,
+    }
 
 
 def _parse_quantize_kv_bits(raw: str) -> Tuple[int, ...]:
@@ -1418,6 +1497,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--max-steps", type=int, default=800)
     p.add_argument("--grad-accum-steps", type=int, default=16)
+    p.add_argument(
+        "--fill-grad-accum",
+        action="store_true",
+        default=False,
+        help="Continue drawing examples (up to 8x grad_accum_steps) until grad_accum_steps valid microbatches accumulate.",
+    )
     p.add_argument("--save-steps", type=int, default=200)
     p.add_argument("--log-steps", type=int, default=10)
     p.add_argument("--seed", type=int, default=42)

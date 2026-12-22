@@ -226,7 +226,9 @@ impl PartialRopeDeltaTable {
         })
     }
 
-    /// Apply rotation in-place to `key[..rope_dim]`, leaving `key[rope_dim..]` untouched.
+    /// Apply Gemma4 split-half rotation in-place to `key[..rope_dim]`, leaving `key[rope_dim..]` untouched.
+    ///
+    /// Matches HuggingFace Gemma4 `rotate_half`: pairs `(i, i + rope_dim / 2)` for `i in 0..rope_dim / 2`.
     pub fn apply_in_place(&self, key: &mut [f32]) -> Result<()> {
         if self.rope_dim > key.len() {
             return Err(MindfallError::Validation(format!(
@@ -238,18 +240,19 @@ impl PartialRopeDeltaTable {
         if self.delta_pos == 0 {
             return Ok(());
         }
-        for i in 0..self.cos.len() {
-            let x0 = key[2 * i] as f64;
-            let x1 = key[2 * i + 1] as f64;
+        let half = self.cos.len();
+        for i in 0..half {
+            let x0 = key[i] as f64;
+            let x1 = key[i + half] as f64;
             let cos_t = self.cos[i];
             let sin_t = self.sin[i];
-            key[2 * i] = (x0 * cos_t - x1 * sin_t) as f32;
-            key[2 * i + 1] = (x0 * sin_t + x1 * cos_t) as f32;
+            key[i] = (x0 * cos_t - x1 * sin_t) as f32;
+            key[i + half] = (x0 * sin_t + x1 * cos_t) as f32;
         }
         Ok(())
     }
 
-    /// Apply the rotation in-place across every `head_dim`-wide key vector in a contiguous
+    /// Apply Gemma4 split-half rotation in-place across every `head_dim`-wide key vector in a contiguous
     /// `[n_tokens, n_kv_heads, head_dim]` buffer. Zero-cost no-op when `delta_pos == 0`.
     pub fn apply_batch_in_place(&self, keys: &mut [f32], head_dim: usize) -> Result<()> {
         if head_dim == 0 || !keys.len().is_multiple_of(head_dim) {
@@ -269,18 +272,18 @@ impl PartialRopeDeltaTable {
         }
         let cos = &self.cos;
         let sin = &self.sin;
-        let rdim = self.rope_dim;
+        let half = cos.len();
         for chunk in keys.chunks_exact_mut(head_dim) {
-            for (pair, (&cos_t, &sin_t)) in chunk[..rdim]
-                .as_chunks_mut::<2>()
-                .0
+            let (first, rest) = chunk[..self.rope_dim].split_at_mut(half);
+            for ((x0_ref, x1_ref), (&cos_t, &sin_t)) in first
                 .iter_mut()
+                .zip(rest.iter_mut())
                 .zip(cos.iter().zip(sin.iter()))
             {
-                let x0 = pair[0] as f64;
-                let x1 = pair[1] as f64;
-                pair[0] = (x0 * cos_t - x1 * sin_t) as f32;
-                pair[1] = (x0 * sin_t + x1 * cos_t) as f32;
+                let x0 = *x0_ref as f64;
+                let x1 = *x1_ref as f64;
+                *x0_ref = (x0 * cos_t - x1 * sin_t) as f32;
+                *x1_ref = (x0 * sin_t + x1 * cos_t) as f32;
             }
         }
         Ok(())
@@ -485,5 +488,44 @@ mod tests {
         assert!(table
             .apply_layers_in_place(&mut par, &[(4, head_dim)])
             .is_err());
+    }
+
+    #[test]
+    fn partial_rope_uses_gemma4_split_half_layout() {
+        let key = vec![1.0f32, 2.0, 3.0, 4.0, 99.0, -77.0];
+        let rope_dim = 4usize;
+        let half = rope_dim / 2;
+        let rope_base = 10_000.0f64;
+        let delta = 17i128;
+        let rebased =
+            rebase_partial_rope_key(&key, 0, delta as usize, rope_dim, rope_base).unwrap();
+
+        // Tail beyond rope_dim is untouched bit-for-bit.
+        assert_eq!(rebased[4].to_bits(), key[4].to_bits());
+        assert_eq!(rebased[5].to_bits(), key[5].to_bits());
+
+        // Verify coordinate i pairs with i + half (Gemma4 rotate_half), NOT (2*i, 2*i+1).
+        for i in 0..half {
+            let theta = (delta as f64) * rope_base.powf(-(2.0 * (i as f64)) / (rope_dim as f64));
+            let (s, c) = theta.sin_cos();
+            let exp0 = (key[i] as f64 * c - key[i + half] as f64 * s) as f32;
+            let exp1 = (key[i] as f64 * s + key[i + half] as f64 * c) as f32;
+            assert!(
+                (rebased[i] - exp0).abs() < 1e-6,
+                "split-half coord {i}: got {} expected {exp0}",
+                rebased[i]
+            );
+            assert!(
+                (rebased[i + half] - exp1).abs() < 1e-6,
+                "split-half coord {}: got {} expected {exp1}",
+                i + half,
+                rebased[i + half]
+            );
+        }
+        // Round-trip back to position 0.
+        let rt = rebase_partial_rope_key(&rebased, delta as usize, 0, rope_dim, rope_base).unwrap();
+        for (a, b) in key.iter().zip(rt.iter()) {
+            assert!((a - b).abs() < 1e-5, "roundtrip mismatch: {a} vs {b}");
+        }
     }
 }
