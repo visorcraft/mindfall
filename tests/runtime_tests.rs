@@ -4670,7 +4670,7 @@ fn r20_runtime_tripi_mkkv_e2e_and_same_tenant_preservation() {
     let srv_sha = expected_sha.clone();
     let srv = thread::spawn(move || {
         let mut chat_calls = 0usize;
-        while chat_calls < 3 {
+        while chat_calls < 5 {
             let (mut s, _) = listener.accept().unwrap();
             let req = read_http_req_r20(&mut s);
             let first_line = req.lines().next().unwrap_or("").to_string();
@@ -4692,8 +4692,10 @@ fn r20_runtime_tripi_mkkv_e2e_and_same_tenant_preservation() {
                 let has_mkkv = body_part.contains("mongrel_kv_page_handle")
                     || body_part.contains("mongrel_kv_v2_b64");
                 log_srv.lock().unwrap().push(("CHAT".into(), body_part));
+                // Force false confirmation on call #5 to verify fail-closed error handling.
+                let confirmed = if chat_calls == 5 { false } else { has_mkkv };
                 serde_json::json!({
-                    "mongrel_kv_injected": has_mkkv,
+                    "mongrel_kv_injected": confirmed,
                     "choices": [{"message": {"content": "port 9473"}, "finish_reason": "stop"}],
                     "usage": {"prompt_tokens": 8, "completion_tokens": 2}
                 })
@@ -4709,7 +4711,7 @@ fn r20_runtime_tripi_mkkv_e2e_and_same_tenant_preservation() {
         }
     });
 
-    let mut tripi = TriPiBackend::new(TriPiConfig {
+    let tripi = TriPiBackend::new(TriPiConfig {
         mode: TriPiMode::Server {
             host: "127.0.0.1".into(),
             port,
@@ -4730,7 +4732,8 @@ fn r20_runtime_tripi_mkkv_e2e_and_same_tenant_preservation() {
         effective_context_window: None,
         extra_cli_args: Vec::new(),
     });
-    tripi.ensure_capabilities_discovered();
+    // Do NOT call tripi.ensure_capabilities_discovered() here: verify automatic first-turn
+    // capability discovery inside run_turn_with_kv_page (Codex R21-P2-01).
     let mut rt = MindfallRuntime::new(
         store,
         tripi,
@@ -4743,7 +4746,8 @@ fn r20_runtime_tripi_mkkv_e2e_and_same_tenant_preservation() {
     )
     .with_kv_page_session(Some(kv_session));
 
-    // Turn 1 (cold): full runtime path MUST register once, send handle, and confirm LatentKvInjection.
+    // Turn 1 (cold, fresh backend): auto-discovers capabilities, registers once, sends handle,
+    // and confirms LatentKvInjection.
     let out1 = rt
         .run_turn_with_kv_page("What port?", None, Some(&page))
         .unwrap();
@@ -4763,10 +4767,31 @@ fn r20_runtime_tripi_mkkv_e2e_and_same_tenant_preservation() {
         Some(ExecutionRoute::LatentKvInjection)
     );
 
-    // Turn 3 (tenant switch clears staged page; no page): confirmation MUST NOT leak from Turn 2.
+    // Zero-budget turn with page MUST NOT leak the unconsumed page into a subsequent same-tenant
+    // positive-budget turn with no supplied page (Codex R21-P1-01).
+    rt.backend_mut().set_chat_history(&[], None);
+    rt.backend_mut().set_max_tokens_per_step(Some(0));
+    let out_zero = rt
+        .run_turn_with_kv_page("Zero budget turn", None, Some(&page))
+        .unwrap();
+    assert_eq!(
+        out_zero.execution_route,
+        Some(ExecutionRoute::ExplicitAuditPath)
+    );
+    rt.backend_mut().set_max_tokens_per_step(None);
+    let out_after_zero = rt
+        .run_turn_with_kv_page("No page after zero budget", None, None)
+        .unwrap();
+    assert_eq!(
+        out_after_zero.execution_route,
+        Some(ExecutionRoute::ExplicitAuditPath)
+    );
+
+    // Turn 4 (tenant switch clears staged page; no page): confirmation MUST NOT leak.
     rt.backend_mut().set_chat_history(&[], None);
     rt.backend_mut().set_tenant_id("mf_t1".into());
     assert!(rt.backend_mut().inject_mongrel_kv_page(&page).unwrap());
+    rt.backend_mut().set_tenant_id("mf_t1".into());
     rt.backend_mut().set_tenant_id("mf_t2".into());
     let out3 = rt
         .run_turn_with_kv_page("Plain question?", None, None)
@@ -4776,10 +4801,21 @@ fn r20_runtime_tripi_mkkv_e2e_and_same_tenant_preservation() {
         Some(ExecutionRoute::ExplicitAuditPath)
     );
 
+    // Turn 5 (false server confirmation): MUST fail closed with explicit error.
+    rt.backend_mut().set_chat_history(&[], None);
+    let err_confirm = rt
+        .run_turn_with_kv_page("Unconfirmed?", None, Some(&page))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_confirm.contains("did not confirm mongrel_kv_injected=true"),
+        "unexpected error: {err_confirm}"
+    );
+
     srv.join().unwrap();
     let recorded = log.lock().unwrap();
     let ops: Vec<&str> = recorded.iter().map(|(op, _)| op.as_str()).collect();
-    assert_eq!(ops, vec!["PUT", "CHAT", "CHAT", "CHAT"]);
+    assert_eq!(ops, vec!["PUT", "CHAT", "CHAT", "CHAT", "CHAT", "CHAT"]);
     assert!(recorded[1]
         .1
         .contains(&format!("\"mongrel_kv_page_handle\":\"{expected_handle}\"")));
@@ -4787,4 +4823,8 @@ fn r20_runtime_tripi_mkkv_e2e_and_same_tenant_preservation() {
         .1
         .contains(&format!("\"mongrel_kv_page_handle\":\"{expected_handle}\"")));
     assert!(!recorded[3].1.contains("mongrel_kv_"));
+    assert!(!recorded[4].1.contains("mongrel_kv_"));
+    assert!(recorded[5]
+        .1
+        .contains(&format!("\"mongrel_kv_page_handle\":\"{expected_handle}\"")));
 }

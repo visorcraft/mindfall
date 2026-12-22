@@ -219,6 +219,9 @@ pub trait LlamaBackend: Send {
     fn confirmed_mongrel_kv_injection(&self) -> Option<bool> {
         None
     }
+    /// Clear any unconsumed staged `MKKV` v2 page and prior-turn injection confirmation
+    /// at a turn boundary without clearing tenant binding or cached server capabilities.
+    fn clear_pending_mongrel_kv_state(&mut self) {}
     /// Whether this backend supports per-request tenant-isolated `literal_hints` L2 PLD speculation.
     fn supports_literal_hints(&self) -> bool {
         false
@@ -700,6 +703,7 @@ impl TriPiBackend {
             None => self.config.max_tokens_per_step,
         };
         if self.turn_max_tokens_override.is_some() && effective_max_tokens == 0 {
+            self.clear_pending_mongrel_kv_state();
             return Ok(String::new());
         }
         self.step_count += 1;
@@ -1476,11 +1480,7 @@ impl LlamaBackend for TriPiBackend {
         self.needs_generation = false;
         self.kv_pos = 0;
         self.step_count = 0;
-        self.pending_mkkv_v2_b64 = None;
-        self.pending_mkkv_page_handle = None;
-        self.pending_mkkv_sha256 = None;
-        self.pending_mkkv_pos_offset = 0;
-        self.confirmed_mkkv_injected = false;
+        self.clear_pending_mongrel_kv_state();
         self.pending_literal_hints.clear();
         self.runtime_tenant_id = None;
         Ok(())
@@ -1508,11 +1508,7 @@ impl LlamaBackend for TriPiBackend {
         self.needs_generation = false;
         self.kv_pos = 0;
         self.step_count = 0;
-        self.pending_mkkv_v2_b64 = None;
-        self.pending_mkkv_page_handle = None;
-        self.pending_mkkv_sha256 = None;
-        self.pending_mkkv_pos_offset = 0;
-        self.confirmed_mkkv_injected = false;
+        self.clear_pending_mongrel_kv_state();
         self.pending_literal_hints.clear();
         if let Some(cid) = conversation_id.filter(|s| !s.is_empty()) {
             self.session_conversation_id = cid.to_string();
@@ -1619,6 +1615,14 @@ impl LlamaBackend for TriPiBackend {
         Some(self.confirmed_mkkv_injected)
     }
 
+    fn clear_pending_mongrel_kv_state(&mut self) {
+        self.pending_mkkv_v2_b64 = None;
+        self.pending_mkkv_page_handle = None;
+        self.pending_mkkv_sha256 = None;
+        self.pending_mkkv_pos_offset = 0;
+        self.confirmed_mkkv_injected = false;
+    }
+
     fn supports_literal_hints(&self) -> bool {
         self.discovered_supports_literal_hints == Some(true)
     }
@@ -1635,11 +1639,7 @@ impl LlamaBackend for TriPiBackend {
         };
         // Preserve staged/confirmed MKKV state on identical valid tenant reassignment (Codex R20-P1-01).
         if next.is_none() || self.runtime_tenant_id != next {
-            self.pending_mkkv_v2_b64 = None;
-            self.pending_mkkv_page_handle = None;
-            self.pending_mkkv_sha256 = None;
-            self.pending_mkkv_pos_offset = 0;
-            self.confirmed_mkkv_injected = false;
+            self.clear_pending_mongrel_kv_state();
         }
         self.runtime_tenant_id = next;
     }
@@ -2390,6 +2390,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         // validation/injection so authorization checks use the exact turn timestamp (Codex R15 P1-01).
         let mut turn_snapshot = self.store.begin_turn_snapshot();
         let mut frozen_read_ts = self.next_op_ts();
+        // Always clear any unconsumed staged MKKV page or confirmation from a prior turn
+        // before authorizing and staging the current turn (Codex R21-P1-01).
+        self.backend.clear_pending_mongrel_kv_state();
         if self.config.tenant_id > 0 {
             self.backend
                 .set_tenant_id(format!("mf_t{}", self.config.tenant_id));
@@ -2397,6 +2400,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let mut injected_latent_kv = false;
         if let Some(page) = prepared_page {
             if let Some(ref session_arc) = self.kv_page_session {
+                // Discover capabilities lazily before checking MKKV support so a fresh
+                // TriPiBackend injects on Turn 1 without manual pre-discovery (Codex R21-P2-01).
+                self.backend.ensure_capabilities_discovered();
                 if self.backend.supports_mongrel_kv_v2() {
                     let sess = session_arc.lock().map_err(|_| {
                         MindfallError::Runtime("kv_page_session mutex poisoned".into())
@@ -3015,6 +3021,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         } else {
             ExecutionRoute::ExplicitAuditPath
         });
+        // Ensure any unconsumed staged page (e.g., zero generation budget) cannot leak into
+        // subsequent turns or direct backend calls (Codex R21-P1-01).
+        self.backend.clear_pending_mongrel_kv_state();
         let verification = if self.config.verify_post_generation {
             Some(verify_answer(
                 &final_answer,
