@@ -213,6 +213,12 @@ pub trait LlamaBackend: Send {
     ) -> Result<bool> {
         Ok(false)
     }
+    /// For backends that stage `MKKV` v2 pages and inject them asynchronously during generation
+    /// (e.g. `TriPiBackend` over HTTP), returns `Some(true)` only after the backend confirms
+    /// genuine latent injection in the current turn. Eager backends keep the default `None`.
+    fn confirmed_mongrel_kv_injection(&self) -> Option<bool> {
+        None
+    }
     /// Whether this backend supports per-request tenant-isolated `literal_hints` L2 PLD speculation.
     fn supports_literal_hints(&self) -> bool {
         false
@@ -524,6 +530,7 @@ pub struct TriPiBackend {
     pending_mkkv_page_handle: Option<String>,
     pending_mkkv_sha256: Option<String>,
     pending_mkkv_pos_offset: usize,
+    confirmed_mkkv_injected: bool,
     registered_mkkv_handles: VecDeque<(String, String)>,
     pending_literal_hints: Vec<String>,
     runtime_tenant_id: Option<String>,
@@ -574,6 +581,7 @@ impl TriPiBackend {
             pending_mkkv_page_handle: None,
             pending_mkkv_sha256: None,
             pending_mkkv_pos_offset: 0,
+            confirmed_mkkv_injected: false,
             registered_mkkv_handles: VecDeque::new(),
             pending_literal_hints: Vec::new(),
             runtime_tenant_id: None,
@@ -1007,13 +1015,14 @@ impl TriPiBackend {
                     body_bytes
                 };
                 let parsed: serde_json::Value = serde_json::from_slice(&body_bytes)?;
-                if mkkv_sent
-                    && parsed.get("mongrel_kv_injected").and_then(|v| v.as_bool()) != Some(true)
-                {
-                    return Err(MindfallError::Runtime(
-                        "tripi-server did not confirm mongrel_kv_injected=true for MKKV v2 request"
-                            .into(),
-                    ));
+                if mkkv_sent {
+                    if parsed.get("mongrel_kv_injected").and_then(|v| v.as_bool()) != Some(true) {
+                        return Err(MindfallError::Runtime(
+                            "tripi-server did not confirm mongrel_kv_injected=true for MKKV v2 request"
+                                .into(),
+                        ));
+                    }
+                    self.confirmed_mkkv_injected = true;
                 }
                 let step_usage = parsed.get("usage").and_then(|usage| {
                     let pt = usage.get("prompt_tokens")?.as_u64()? as usize;
@@ -1471,6 +1480,7 @@ impl LlamaBackend for TriPiBackend {
         self.pending_mkkv_page_handle = None;
         self.pending_mkkv_sha256 = None;
         self.pending_mkkv_pos_offset = 0;
+        self.confirmed_mkkv_injected = false;
         self.pending_literal_hints.clear();
         self.runtime_tenant_id = None;
         Ok(())
@@ -1502,6 +1512,7 @@ impl LlamaBackend for TriPiBackend {
         self.pending_mkkv_page_handle = None;
         self.pending_mkkv_sha256 = None;
         self.pending_mkkv_pos_offset = 0;
+        self.confirmed_mkkv_injected = false;
         self.pending_literal_hints.clear();
         if let Some(cid) = conversation_id.filter(|s| !s.is_empty()) {
             self.session_conversation_id = cid.to_string();
@@ -1590,6 +1601,7 @@ impl LlamaBackend for TriPiBackend {
                 "PreparedKvPage has empty raw_mkkv_bytes; cannot inject over HTTP".into(),
             ));
         }
+        self.confirmed_mkkv_injected = false;
         self.pending_mkkv_v2_b64 = Some(encode_base64_rfc4648(raw));
         if self.supports_mongrel_kv_page_cache() {
             let (handle, sha256) = mkkv_page_handle_and_sha256(raw);
@@ -1603,6 +1615,10 @@ impl LlamaBackend for TriPiBackend {
         Ok(true)
     }
 
+    fn confirmed_mongrel_kv_injection(&self) -> Option<bool> {
+        Some(self.confirmed_mkkv_injected)
+    }
+
     fn supports_literal_hints(&self) -> bool {
         self.discovered_supports_literal_hints == Some(true)
     }
@@ -1612,16 +1628,20 @@ impl LlamaBackend for TriPiBackend {
     }
 
     fn set_tenant_id(&mut self, tenant_id: String) {
-        // Invalidate any staged MKKV page on tenant change or clear (Codex R19-P1-03).
-        self.pending_mkkv_v2_b64 = None;
-        self.pending_mkkv_page_handle = None;
-        self.pending_mkkv_sha256 = None;
-        self.pending_mkkv_pos_offset = 0;
-        if tenant_id.is_empty() || tenant_id.len() > 63 {
-            self.runtime_tenant_id = None;
+        let next = if tenant_id.is_empty() || tenant_id.len() > 63 {
+            None
         } else {
-            self.runtime_tenant_id = Some(tenant_id);
+            Some(tenant_id)
+        };
+        // Preserve staged/confirmed MKKV state on identical valid tenant reassignment (Codex R20-P1-01).
+        if next.is_none() || self.runtime_tenant_id != next {
+            self.pending_mkkv_v2_b64 = None;
+            self.pending_mkkv_page_handle = None;
+            self.pending_mkkv_sha256 = None;
+            self.pending_mkkv_pos_offset = 0;
+            self.confirmed_mkkv_injected = false;
         }
+        self.runtime_tenant_id = next;
     }
 }
 
@@ -1660,16 +1680,23 @@ fn parse_http_status_line(raw: &[u8]) -> Result<(u16, String)> {
     let line = std::str::from_utf8(&raw[..line_end]).map_err(|_| {
         MindfallError::Runtime("non-UTF8 HTTP status line from tripi-server".into())
     })?;
-    let mut parts = line.split_whitespace();
-    let proto = parts.next().unwrap_or("");
+    if line.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(MindfallError::Runtime(
+            "invalid control character in HTTP status line from tripi-server".into(),
+        ));
+    }
+    let (proto, rest) = line.split_once(' ').ok_or_else(|| {
+        MindfallError::Runtime("malformed HTTP status line from tripi-server".into())
+    })?;
     if proto != "HTTP/1.1" && proto != "HTTP/1.0" {
         return Err(MindfallError::Runtime(format!(
             "unsupported HTTP protocol from tripi-server: {proto}"
         )));
     }
-    let code_str = parts.next().ok_or_else(|| {
-        MindfallError::Runtime("missing HTTP status code from tripi-server".into())
-    })?;
+    let (code_str, reason) = match rest.split_once(' ') {
+        Some((c, r)) => (c, r),
+        None => (rest, ""),
+    };
     if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
         return Err(MindfallError::Runtime(format!(
             "invalid HTTP status code from tripi-server: {code_str}"
@@ -1678,11 +1705,10 @@ fn parse_http_status_line(raw: &[u8]) -> Result<(u16, String)> {
     let status = code_str
         .parse::<u16>()
         .map_err(|_| MindfallError::Runtime(format!("invalid HTTP status code: {code_str}")))?;
-    let reason = parts.collect::<Vec<_>>().join(" ");
     let status_text = if reason.is_empty() {
-        format!("{status}")
+        code_str.to_string()
     } else {
-        format!("{status} {reason}")
+        format!("{code_str} {reason}")
     };
     Ok((status, status_text))
 }
@@ -2444,10 +2470,6 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let prompt_mut_intent = prompt_has_write_intent(prompt);
         let prompt_temporal_or_mh = prompt_is_temporal_or_multi_hop(prompt);
         self.backend.set_literal_hints(Vec::new());
-        if self.config.tenant_id > 0 {
-            self.backend
-                .set_tenant_id(format!("mf_t{}", self.config.tenant_id));
-        }
         let prompt_audit_req =
             self.config.verify_post_generation || prompt_requires_audit_trail(prompt);
         let (init_top_prob, init_p_null) = match latent_signals {
@@ -2982,8 +3004,13 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             latent_top_span_prob: init_top_prob,
             literal_slots_detected: evidence_map.len(),
         }));
-        // Report LatentKvInjection ONLY when a verified MKKV v2 page was actually injected.
-        let execution_route = Some(if injected_latent_kv {
+        // Report LatentKvInjection ONLY when a verified MKKV v2 page was staged AND confirmed
+        // injected by asynchronous backends (Codex R20-P1-01).
+        let latent_kv_confirmed = self
+            .backend
+            .confirmed_mongrel_kv_injection()
+            .unwrap_or(injected_latent_kv);
+        let execution_route = Some(if injected_latent_kv && latent_kv_confirmed {
             ExecutionRoute::LatentKvInjection
         } else {
             ExecutionRoute::ExplicitAuditPath
@@ -3834,5 +3861,34 @@ pub mod llama_ffi {
             self.last_batch_len = 0;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_http_status_line;
+
+    #[test]
+    fn parse_http_status_line_strict_ascii_delimiters_and_reason_preservation() {
+        assert_eq!(
+            parse_http_status_line(b"HTTP/1.1 200 OK\r\n\r\n").unwrap(),
+            (200, "200 OK".to_string())
+        );
+        assert_eq!(
+            parse_http_status_line(b"HTTP/1.0 200\r\n\r\n").unwrap(),
+            (200, "200".to_string())
+        );
+        assert_eq!(
+            parse_http_status_line(b"HTTP/1.1 400 Bad   Request\r\n\r\n").unwrap(),
+            (400, "400 Bad   Request".to_string())
+        );
+        assert!(parse_http_status_line(b"INVALID 200 OK\r\n\r\n").is_err());
+        assert!(parse_http_status_line(b"HTTP/1.1 0200 OK\r\n\r\n").is_err());
+        assert!(parse_http_status_line(b"HTTP/1.1 20 OK\r\n\r\n").is_err());
+        assert!(parse_http_status_line(b"HTTP/1.1 20A OK\r\n\r\n").is_err());
+        assert!(parse_http_status_line(b"HTTP/1.1\n507 Insufficient Storage\r\n\r\n").is_err());
+        assert!(parse_http_status_line(b"HTTP/1.1\t200 OK\r\n\r\n").is_err());
+        assert!(parse_http_status_line(b" HTTP/1.1 200 OK\r\n\r\n").is_err());
+        assert!(parse_http_status_line("HTTP/1.1\u{00a0}200 OK\r\n\r\n".as_bytes()).is_err());
     }
 }

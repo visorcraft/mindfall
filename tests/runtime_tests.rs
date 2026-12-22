@@ -4473,3 +4473,318 @@ fn r18_resident_mkkv_page_cache_and_tenant_lifecycle() {
     assert!(!recorded[11].1.contains("\"tenant_id\""));
     assert!(!recorded[11].1.contains("\"mongrel_kv_"));
 }
+
+#[test]
+fn r20_runtime_tripi_mkkv_e2e_and_same_tenant_preservation() {
+    use mindfall::adaptive_router::ExecutionRoute;
+    use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
+    use mindfall::memory_page::{
+        encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv, sha256_bytes_hex, ExpectedPageQuant,
+        KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob, MongrelKvPageBlob,
+        MongrelKvPageSession, PagePayload,
+    };
+    use mindfall::schema::VALID_OPEN_END;
+    use mindfall::store::MemoryInput;
+    use mindfall::tokenizer::encode_boosted_sparse_terms;
+    use mindfall::working_set::WorkingSetBudget;
+    use sha2::{Digest, Sha256};
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{Arc as StdArc, Mutex};
+    use std::thread;
+    use tempfile::TempDir;
+
+    let db_dir = TempDir::new().unwrap();
+    let store = Arc::new(MindfallStore::create(db_dir.path(), 64).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(64));
+    let mid = store.next_memory_id();
+    store
+        .insert_memory(&MemoryInput {
+            id: mid,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "note".into(),
+            origin_lineage_id: mid,
+            symbol_path: "docs/cobalt.md".into(),
+            content: "Project Cobalt listens on port 9473.".into(),
+            dense_vec: Some(embedder.embed_one("cobalt port 9473")),
+            sparse_terms: encode_boosted_sparse_terms("cobalt port 9473", 2.5),
+            valid_from_ts: 100,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 100,
+            superseded_by: None,
+        })
+        .unwrap();
+
+    let page_dir = TempDir::new().unwrap();
+    let page_store = MemoryPageStore::open(page_dir.path()).unwrap();
+    let scope = MongrelKvScope::Fa5To23GlobalOnly;
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    let n_tokens = 16u32;
+    let mut layers = Vec::new();
+    for &lid in scope.layer_ids() {
+        let lq = if lid == 23 {
+            KvQuantKind::Int8Group32
+        } else {
+            KvQuantKind::Int4Group32
+        };
+        let n_el = (n_tokens as usize) * geom.global_nkv * geom.global_head_dim;
+        let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&vec![0.1f32; n_el], lq).unwrap();
+        let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&vec![0.2f32; n_el], lq).unwrap();
+        layers.push(MongrelKvLayerBlob {
+            layer_id: lid,
+            head_dim: geom.global_head_dim as u16,
+            is_global: true,
+            quant: Some(lq),
+            k_data,
+            v_data,
+            k_scales_f16,
+            v_scales_f16,
+        });
+    }
+    let wire = encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+        scope,
+        quant: KvQuantKind::Bf16,
+        group_size: 0,
+        n_tokens,
+        n_kv_heads: geom.global_nkv as u16,
+        is_mixed_v2: true,
+        layers,
+    })
+    .unwrap();
+    let expected_sha: String = Sha256::digest(&wire)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let expected_handle = format!("mkkv_{}", &expected_sha[..32]);
+    let raw = b"Project Cobalt listens on port 9473.".to_vec();
+    let mut ch = Sha256::new();
+    ch.update(&raw);
+    ch.update([0x01]);
+    ch.update(&wire);
+    let checksum: String = ch.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    page_store
+        .stage_and_publish(
+            &MemoryPageManifest {
+                memory_id: mid,
+                revision_id: 1,
+                parent_id: None,
+                lineage_id: 1,
+                principal_scope: (1, 1),
+                policy_generation: 2,
+                transaction_generation: 1,
+                valid_from_ts: 100,
+                valid_to_ts: VALID_OPEN_END,
+                content_hash: sha256_bytes_hex(&raw),
+                source_byte_ranges: vec![(0, raw.len())],
+                tokenizer_fingerprint: "tok-r20".into(),
+                token_ids: vec![1, 2],
+                byte_token_map: vec![],
+                embedder_fingerprint: "emb-r20".into(),
+                representation_kind: "mongrel_kv".into(),
+                model_fingerprint: "bolt-r20".into(),
+                adapter_fingerprint: None,
+                layer_set: scope.layer_ids().to_vec(),
+                shape: vec![4, n_tokens as usize, geom.global_nkv],
+                dtype: "mixed_v2".into(),
+                quantization: "mixed_v2".into(),
+                position_contract: "abs_rope_sw512".into(),
+                payload_reference: "p_r20_t1".into(),
+                checksum,
+                manifest_hmac_hex: None,
+            },
+            &PagePayload {
+                raw_bytes: raw,
+                latent_blob: Some(wire),
+            },
+        )
+        .unwrap();
+    let kv_session = Arc::new(std::sync::Mutex::new(MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 16 * 1024 * 1024,
+            max_entries: 8,
+        },
+        128,
+        1_000_000.0,
+    )));
+    let page = kv_session
+        .lock()
+        .unwrap()
+        .prepare_page(
+            &page_store,
+            "p_r20_t1",
+            1,
+            1,
+            1,
+            1,
+            500,
+            "tok-r20",
+            "bolt-r20",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            0,
+        )
+        .unwrap();
+
+    fn read_http_req_r20(s: &mut std::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut content_len: Option<usize> = None;
+        let mut header_end: Option<usize> = None;
+        loop {
+            let n = s.read(&mut tmp).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let hdr = String::from_utf8_lossy(&buf[..pos]);
+                    for line in hdr.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse::<usize>().ok();
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(he) = header_end {
+                if buf.len() >= he + content_len.unwrap_or(0) {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log: StdArc<Mutex<Vec<(String, String)>>> = StdArc::new(Mutex::new(Vec::new()));
+    let log_srv = StdArc::clone(&log);
+    let srv_handle = expected_handle.clone();
+    let srv_sha = expected_sha.clone();
+    let srv = thread::spawn(move || {
+        let mut chat_calls = 0usize;
+        while chat_calls < 3 {
+            let (mut s, _) = listener.accept().unwrap();
+            let req = read_http_req_r20(&mut s);
+            let first_line = req.lines().next().unwrap_or("").to_string();
+            let body_part = req
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b)
+                .unwrap_or("")
+                .to_string();
+            let resp_body = if first_line.starts_with("GET /health") {
+                r#"{"status":"ok","model":"bolt-e4b","arch":"gemma4","supports_mongrel_kv_v2":true,"supports_mongrel_kv_page_cache":true,"supports_literal_hints":true}"#.to_string()
+            } else if first_line.starts_with("GET /v1/models") {
+                r#"{"data":[{"id":"bolt-e4b"}]}"#.to_string()
+            } else if first_line.starts_with("POST /v1/mkkv/pages") {
+                log_srv.lock().unwrap().push(("PUT".into(), body_part));
+                serde_json::json!({"stored":true,"page_handle":srv_handle,"sha256":srv_sha})
+                    .to_string()
+            } else if first_line.starts_with("POST /v1/chat/completions") {
+                chat_calls += 1;
+                let has_mkkv = body_part.contains("mongrel_kv_page_handle")
+                    || body_part.contains("mongrel_kv_v2_b64");
+                log_srv.lock().unwrap().push(("CHAT".into(), body_part));
+                serde_json::json!({
+                    "mongrel_kv_injected": has_mkkv,
+                    "choices": [{"message": {"content": "port 9473"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 8, "completion_tokens": 2}
+                })
+                .to_string()
+            } else {
+                panic!("unexpected mock HTTP route: {first_line}");
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    let mut tripi = TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: "127.0.0.1".into(),
+            port,
+            model_name: String::new(),
+        },
+        server_endpoint: TriPiServerEndpoint::ChatCompletions,
+        system_prompt: None,
+        pin_prefix: true,
+        conversation_id: None,
+        drafter_path: None,
+        drafter_k: None,
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: None,
+        max_tokens_per_step: 64,
+        repeat_penalty: None,
+        effective_context_window: None,
+        extra_cli_args: Vec::new(),
+    });
+    tripi.ensure_capabilities_discovered();
+    let mut rt = MindfallRuntime::new(
+        store,
+        tripi,
+        Some(embedder),
+        RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(kv_session));
+
+    // Turn 1 (cold): full runtime path MUST register once, send handle, and confirm LatentKvInjection.
+    let out1 = rt
+        .run_turn_with_kv_page("What port?", None, Some(&page))
+        .unwrap();
+    assert_eq!(
+        out1.execution_route,
+        Some(ExecutionRoute::LatentKvInjection)
+    );
+
+    // Turn 2 (warm): reset per-turn continuation via set_chat_history; reuses resident handle
+    // (0 extra PUTs) and confirms LatentKvInjection even across same-tenant set_tenant_id.
+    rt.backend_mut().set_chat_history(&[], None);
+    let out2 = rt
+        .run_turn_with_kv_page("What port again?", None, Some(&page))
+        .unwrap();
+    assert_eq!(
+        out2.execution_route,
+        Some(ExecutionRoute::LatentKvInjection)
+    );
+
+    // Turn 3 (tenant switch clears staged page; no page): confirmation MUST NOT leak from Turn 2.
+    rt.backend_mut().set_chat_history(&[], None);
+    rt.backend_mut().set_tenant_id("mf_t1".into());
+    assert!(rt.backend_mut().inject_mongrel_kv_page(&page).unwrap());
+    rt.backend_mut().set_tenant_id("mf_t2".into());
+    let out3 = rt
+        .run_turn_with_kv_page("Plain question?", None, None)
+        .unwrap();
+    assert_eq!(
+        out3.execution_route,
+        Some(ExecutionRoute::ExplicitAuditPath)
+    );
+
+    srv.join().unwrap();
+    let recorded = log.lock().unwrap();
+    let ops: Vec<&str> = recorded.iter().map(|(op, _)| op.as_str()).collect();
+    assert_eq!(ops, vec!["PUT", "CHAT", "CHAT", "CHAT"]);
+    assert!(recorded[1]
+        .1
+        .contains(&format!("\"mongrel_kv_page_handle\":\"{expected_handle}\"")));
+    assert!(recorded[2]
+        .1
+        .contains(&format!("\"mongrel_kv_page_handle\":\"{expected_handle}\"")));
+    assert!(!recorded[3].1.contains("mongrel_kv_"));
+}

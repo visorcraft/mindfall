@@ -806,3 +806,39 @@ Measured against live `tripi-server 1.7.3` (`mindfall-v3-nemotron-bolt-e4b-Q4_K_
   - **TriPi Host Sanitizers:** `test_mkkv_unit` (incl. reserved `mkkv_` + mixed-pin `507` preserve), `test_sched_unit` (16/16 ASan+UBSan, 40/40 seed sweep, TSan zero data races), `test_wire_models` (4/4 ASan+UBSan+LSan), `test_abi_smoke` (release + ASan) — **ALL PASS (`TRIPI_R19_HOST_OK`)**.
   - **TriPi Live Zhouyi V3 NPU (`agent-orange`, `build/tripi-server`, `TNPU0004` + `DFlash`):** ARM64 `test_mkkv_unit` PASS; **`R19_LIVE_NPU_SECURITY_OK: dup_hdr=400 overlong_auth=400 reserved_mismatch=409 valid_ca=200`**; resident `MKKV` page cache re-bench (`bench_tripi_mkkv_cache_r18.py`, `fa_5_11_17_23` INT8): `512` tok `569.88 → 304.53 ms` (**`1.87×`, `-265.35 ms`**), `1,536` tok `1,095.12 → 362.25 ms` (**`3.02×`, `-732.87 ms`**), `1,984` tok `1,219.43 → 359.21 ms` (**`3.39×`, `-860.22 ms`**) — **ALL PASS**.
   - **Mindfall Host & ARM64:** `runtime_tests 36/36` on both x86_64 host and ARM64 `+fp16` `agent-orange` (`2.93 s`, `ZERO_STRAY_PROCS`, using a real `MongrelKvPageSession` verified page in `r18_resident_mkkv_page_cache_and_tenant_lifecycle`), `cargo fmt --check`, both `clippy` passes (`0` warnings).
+
+### 5.8 Codex Round-20 Closures & Live Zhouyi V3 NPU Layer-17 / `4,120`-Tok E2E Benchmarks (`2026-12-22`)
+- **Codex Round-20 Findings Closed (`0 P0, 1 P1, 3 P2`; Mindfall `src/runtime.rs` + `tests/runtime_tests.rs`; TriPi local uncommitted edits in `csrc/tripi_server_http.c`, `csrc/tripi_mkkv_cache.{h,c}`, `csrc/tripi_server.c` pending approval):**
+  - **R20-P1-01 (`mindfall` `src/runtime.rs`):** Added `LlamaBackend::confirmed_mongrel_kv_injection()` + `TriPiBackend::confirmed_mkkv_injected`, removed redundant second `set_tenant_id` in `run_turn_with_kv_page` (after `ingest_tokens`), preserved staged/confirmed MKKV state on identical valid tenant reassignment, and gated `ExecutionRoute::LatentKvInjection` on actual backend confirmation (`r20_runtime_tripi_mkkv_e2e_and_same_tenant_preservation`).
+  - **R20-P2-01 (`tripi` `csrc/tripi_server_http.c`):** Changed header length checks from `>` to `>=` so empty-first and empty-last duplicate `Authorization:` / `X-Tenant-Id:` headers are rejected with HTTP `400`.
+  - **R20-P2-02 (`mindfall` `src/runtime.rs`):** Rewrote `parse_http_status_line` to reject ASCII control chars and split strictly on ASCII `' '` while preserving exact reason-phrase substrings (unit-tested for `\n`, `\t`, leading space, NBSP, multi-space reason, bad proto, bad code).
+  - **R20-P2-03 (`tripi` `csrc/tripi_mkkv_cache.{h,c}`, `csrc/tripi_server.c`):** Added `TRIPI_MKKV_CACHE_ERR_OOM` (`-4`) and mapped `CONFLICT`→`409`, `FULL`→`507`, `OOM`→`500`, `INVALID`→`400` so allocation failures never trigger HTTP `507` inline fallback.
+  - **TriPi R20 Verification:** Host sanitizers `TRIPI_R20_HOST_OK` (all 4 suites ASan/UBSan/LSan/TSan + ABI smoke); ARM64 `test_mkkv_unit` & `build/tripi-server` PASS; live HTTP security **`R20_P2_01_LIVE_SECURITY_OK: all 5 empty/dup header cases returned 400`**.
+  - **Mindfall R20 Host & ARM64 `+fp16` Verification:** **`179/179` PASS** across all `23` test targets (`+` 0-test doctest target) on BOTH x86_64 host and ARM64 `agent-orange` (`+fp16`), `cargo fmt --check`, both `clippy` passes (`0` warnings incl. `--features llama-ffi`), `ZERO_STRAY_PROCS`. ARM64 release `--bench-a2-e2e` (`2,048` tok, `fa_5_11_17_23`): `int8_g32` (`17.83 MB`, `8,704.05 B/tok`) cold `37.626 ms` / strict warm `20.084 ms` / **`warm_trusted=0.098 ms`** (`cite=35 µs`); `l23q8_restq4` (`11.53 MB`, `5,632.06 B/tok`) cold `29.974 ms` / strict warm `12.061 ms` / **`warm_trusted=0.083 ms`** (`cite=11 µs`); `l23bf16` (`21.76 MB`, `10,624.06 B/tok`) cold `39.206 ms` / strict warm `20.752 ms` / **`warm_trusted=0.082 ms`** (`cite=10 µs`).
+- **Part 1A — Live Zhouyi V3 NPU Layer-17 Precision Matrix (stock Bolt E4B `TNPU0004`, `n_doc=127`, `fa_5_11_17_23`):**
+  - `arm0_mem_off`: `ttft=176.86 ms`, `port=0, tok=0`. `arm1_prompt_text_rag`: `ttft=745.75 ms`, exact `"Port 9473 and authorization token COBALT-XR7729"`.
+  - `bf16` (`2,080,884 B`): `deq=0.57 / inj=1.79 ms`, `ttft=175.13 ms`, **`port=1, tok=1`**.
+  - `int8` (`1,105,524 B`): `deq=0.63 / inj=1.72 ms`, `ttft=169.97 ms`, **`port=1, tok=1`**.
+  - **`l17_23q8_l5_11q4` (`845,428 B`, `-23.5%` vs INT8):** `deq=5.39 / inj=7.72 ms`, `ttft=172.44 ms`, **`port=1, tok=1`** (exact match).
+  - `l5_11q8_l17_23q4` / `l5_23q8_l11_17q4` (`845,428 B`): `ttft=166.20 / 166.89 ms`, **`port=1, tok=1`** (exact match).
+  - `l23q8_restq4` (`715,380 B`): `ttft=166.58 ms`, **`port=1, tok=0`** (`"COBALT-XR คือ"` — truncated). Zero-shot Bolt E4B requires **at least two INT8 global layers**.
+- **Part 1B — Live Zhouyi V3 NPU Long-Context Scaling (`mindfall_v41` `npu-q4t-w8192`, `tmax=8192`, `522..4,120` real doc tokens; untrained for MKKV — pure silicon latency/capacity telemetry):**
+
+  | Doc Tokens | `arm1_rag` TTFT | `fa4_int8` (`B` / `inj ms` / TTFT) | `l17_23q8_l5_11q4` (`B` / `inj ms` / TTFT) | TTFT Speedup vs RAG |
+  |---:|---:|---:|---:|---:|
+  | `522` | `3,193.81 ms` | `4.54 MB` / `4.32 ms` / **`228.25 ms`** | `3.47 MB` / `4.76 ms` / `238.44 ms` | **`14.0×`** |
+  | `1,554` | `9,819.74 ms` | `13.53 MB` / `10.83 ms` / `252.77 ms` | `10.34 MB` / `10.53 ms` / **`245.41 ms`** | **`40.0×`** |
+  | `2,064` | `13,256.33 ms` | `17.97 MB` / `14.01 ms` / **`253.96 ms`** | `13.74 MB` / `13.67 ms` / `272.02 ms` | **`52.2×`** |
+  | `4,120` | **`30,273.97 ms`** | `35.86 MB` / `26.75 ms` / **`294.69 ms`** | `27.42 MB` / `26.26 ms` / `324.20 ms` | **`102.7×`** (`104.3×` on `l5_23q8`: `290.12 ms`) |
+
+  *At `2,064` tok, live NEON RoPE rebase `int8_off64` (`pos_offset=64`): `deq=99.99 ms, inj=103.17 ms, ttft=278.95 ms`. Zero OOMs across all lengths.*
+- **Part 3B — Live HTTP E2E Wall-Clock Benchmark (`tripi-server` R20 build, `mindfall_v41` `npu-q4t-w8192` + `DFlash k=3`, `--max-body-mb 64 --tmax 8192`, cross-tenant `404` verified on every profile, `ZERO_STRAY_PROCS`):**
+
+  | Doc Tokens | Cold RAG Wall | Inline `int8` / `l17_23q8` | Warm Resident `int8` / `l17_23q8` | Warm+Hints `int8` / `l17_23q8` | Peak Speedup vs RAG |
+  |---:|---:|---:|---:|---:|---:|
+  | `522` | `6,096.82 ms` | `2,118.16 / 3,946.42 ms` | `1,851.53 / 3,689.47 ms` | **`1,605.61`** / `2,413.87 ms` | **`3.80×`** |
+  | `1,554` | `12,888.23 ms` | `3,250.15 / 3,073.65 ms` | `2,469.30 / 2,449.83 ms` | **`2,224.58`** / `2,247.77 ms` | **`5.79×`** |
+  | `2,064` | `16,434.93 ms` | `3,757.38 / 3,840.94 ms` | `2,684.45 / 3,019.75 ms` | **`1,861.25`** / `2,311.86 ms` | **`8.83×`** |
+  | `4,120` | **`33,258.69 ms`** | `4,290.37 / 3,918.86 ms` | `2,101.95 / 1,993.27 ms` | `2,794.66` / **`1,965.15 ms`** | **`16.92×`** |
+
+  *Untrained `mindfall_v41` (no MKKV QAT) hit `[9473, COBALT-XR7729]` on both `int8` and `l17_23q8_l5_11q4` at `1,554` tok and on `l17_23q8_l5_11q4` at `2,064` tok (`13.1 MiB`), while `rag_cold` hit all 3 needles (`reconcile_store_kv_cache_invalidations`) across all lengths — reinforcing why Wave 4/5's QAT-trained Approach 2 GGUF is the critical next milestone to combine full exact-copy accuracy with this `16.9×` wall-clock / `104×` TTFT edge speedup.*
