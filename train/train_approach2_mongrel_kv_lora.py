@@ -683,6 +683,102 @@ def _compute_weighted_ce_loss_with_offsets(
     return ce_loss, kl_val
 
 
+def validate_anchor_args(
+    empty_anchor_weight: float,
+    irrel_anchor_weight: float,
+    anchor_prob: float,
+) -> None:
+    """Fail closed on negative, non-finite, or out-of-range Eq. 11 anchor settings."""
+    if not math.isfinite(empty_anchor_weight) or empty_anchor_weight < 0.0:
+        raise ValueError(f"--empty-anchor-weight must be finite >= 0 (got {empty_anchor_weight!r})")
+    if not math.isfinite(irrel_anchor_weight) or irrel_anchor_weight < 0.0:
+        raise ValueError(f"--irrel-anchor-weight must be finite >= 0 (got {irrel_anchor_weight!r})")
+    if not math.isfinite(anchor_prob) or anchor_prob < 0.0 or anchor_prob > 1.0:
+        raise ValueError(f"--anchor-prob must be finite in [0, 1] (got {anchor_prob!r})")
+
+
+def _compute_prior_anchor_kl(
+    torch_mod: Any,
+    student_logits: Any,
+    teacher_logits: Any,
+    active_mask: Any,
+    temp: float = 1.0,
+) -> Tuple[Any, Optional[float]]:
+    """Forward KL `D_KL(p_teacher || p_student)` over supervised answer positions only (FWEM Eq. 11)."""
+    if student_logits is None or teacher_logits is None or active_mask is None:
+        return None, None
+    ans_idx = active_mask[0].nonzero(as_tuple=False).squeeze(-1)
+    if ans_idx.numel() == 0:
+        return None, None
+    t_val = max(1e-3, float(temp))
+    s_shift = student_logits[:, :-1, :].float()
+    t_shift = teacher_logits[:, :-1, :].float()
+    s_log_p = torch_mod.nn.functional.log_softmax(s_shift[0, ans_idx, :] / t_val, dim=-1)
+    t_p = torch_mod.nn.functional.softmax(t_shift[0, ans_idx, :] / t_val, dim=-1)
+    kl_per_tok = torch_mod.nn.functional.kl_div(s_log_p, t_p, reduction="none").sum(dim=-1) * (
+        t_val * t_val
+    )
+    kl_loss = kl_per_tok.mean()
+    return kl_loss, float(kl_loss.detach())
+
+
+def _is_abstention_example(ex: Dict[str, Any]) -> bool:
+    """Return True for counterfactual or abstention-labeled examples (never no-memory anchored)."""
+    if str(ex.get("source") or "").startswith("cf:"):
+        return True
+    ans_s = str(ex.get("answer") or "")
+    ans_low = ans_s.lower()
+    return (
+        ans_s.strip() == ABSTAIN_ANSWER
+        or "not found" in ans_low
+        or "insufficient evidence" in ans_low
+        or "cannot determine" in ans_low
+    )
+
+
+def _sample_irrelevant_authorized_doc(
+    examples: Sequence[Dict[str, Any]],
+    cur_idx: int,
+    rng: random.Random,
+    *,
+    max_attempts: int = 24,
+) -> Optional[str]:
+    """Sample a disjoint authorized `doc_txt` strictly from another non-CF, non-abstention SFT row."""
+    n = len(examples)
+    if n <= 1:
+        return None
+    cur = examples[cur_idx]
+    cur_q = str(cur.get("question") or "").strip().lower()
+    cur_id = cur.get("id")
+    cur_syms = {
+        tok.lower()
+        for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", f"{cur.get('question', '')} {cur.get('answer', '')}")
+    }
+    fallback_doc: Optional[str] = None
+    for _ in range(max_attempts):
+        cand_idx = rng.randrange(n)
+        if cand_idx == cur_idx:
+            continue
+        cand = examples[cand_idx]
+        if _is_abstention_example(cand):
+            continue
+        if cur_id is not None and cand.get("id") == cur_id:
+            continue
+        if str(cand.get("question") or "").strip().lower() == cur_q:
+            continue
+        doc_txt = str(cand.get("doc_txt") or "").strip()
+        if not doc_txt:
+            continue
+        cand_syms = {
+            tok.lower() for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", doc_txt[:1000])
+        }
+        if not (cur_syms & cand_syms):
+            return doc_txt
+        if fallback_doc is None:
+            fallback_doc = doc_txt
+    return fallback_doc
+
+
 def _find_decoder_layers(model: Any) -> Any:
     candidates = [
         model,
@@ -982,6 +1078,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         raise ValueError(f"--quantize-kv-layer-bits must specify at least one layer:bits pair (got {raw_q_layer_bits!r})")
     teacher_kl_weight = float(getattr(args, "teacher_kl_weight", 0.0) or 0.0)
     teacher_kl_temp = float(getattr(args, "teacher_kl_temp", 1.0) or 1.0)
+    empty_anchor_weight = float(getattr(args, "empty_anchor_weight", 0.0) or 0.0)
+    irrel_anchor_weight = float(getattr(args, "irrel_anchor_weight", 0.0) or 0.0)
+    anchor_prob = float(getattr(args, "anchor_prob", 0.25))
     teacher_uses_adapter = False
     teacher_adapter_meta: Dict[str, Any] = {}
     if (
@@ -991,10 +1090,14 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         or teacher_kl_temp <= 0.0
     ):
         raise ValueError("--teacher-kl-weight must be finite >= 0 and --teacher-kl-temp must be finite > 0")
+    validate_anchor_args(empty_anchor_weight, irrel_anchor_weight, anchor_prob)
+    need_teacher = (
+        teacher_kl_weight > 0.0 or empty_anchor_weight > 0.0 or irrel_anchor_weight > 0.0
+    )
     teacher_src = (getattr(args, "teacher_adapter", "") or "").strip() or init_adapter_meta.get(
         "init_adapter", ""
     )
-    if teacher_kl_weight > 0.0 and teacher_src:
+    if need_teacher and teacher_src:
         from approach2_p57_dual_channel import validate_and_hash_adapter_dir
 
         t_ap, t_w_sha, t_c_sha = validate_and_hash_adapter_dir(teacher_src)
@@ -1011,13 +1114,16 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             "teacher_adapter_config_sha256": t_c_sha,
         }
         print(
-            f"[mkv-lora] Cross-scope teacher KL enabled: weight={teacher_kl_weight}, temp={teacher_kl_temp}, "
+            f"[mkv-lora] Frozen teacher enabled: rag_kl={teacher_kl_weight}, empty_anchor={empty_anchor_weight}, "
+            f"irrel_anchor={irrel_anchor_weight}, anchor_prob={anchor_prob}, temp={teacher_kl_temp}, "
             f"teacher={t_ap} (weights_sha256={t_w_sha[:12]}...)",
             flush=True,
         )
-    elif teacher_kl_weight > 0.0:
+    elif need_teacher:
         print(
-            f"[mkv-lora] Cross-scope teacher KL enabled: weight={teacher_kl_weight}, temp={teacher_kl_temp}, teacher=disabled_base_model",
+            f"[mkv-lora] Frozen teacher enabled (disabled_base_model): rag_kl={teacher_kl_weight}, "
+            f"empty_anchor={empty_anchor_weight}, irrel_anchor={irrel_anchor_weight}, "
+            f"anchor_prob={anchor_prob}, temp={teacher_kl_temp}",
             flush=True,
         )
 
@@ -1093,6 +1199,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     ex_idx = 0
     step_losses: List[float] = []
     step_kl_losses: List[float] = []
+    step_empty_anchor_kls: List[float] = []
+    step_irrel_anchor_kls: List[float] = []
+    anchor_applied_count = 0
     skip_reasons: Counter[str] = Counter()
     kept_by_source: Counter[str] = Counter()
     kept_abstain = 0
@@ -1116,6 +1225,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         accum_loss_val = 0.0
         accum_kl_val = 0.0
         accum_kl_count = 0
+        accum_empty_kl_val = 0.0
+        accum_empty_kl_count = 0
+        accum_irrel_kl_val = 0.0
+        accum_irrel_kl_count = 0
         window_attempts = 0
 
         while window_attempts < max_attempts_per_window and valid_count < grad_accum:
@@ -1124,7 +1237,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             if ex_idx >= len(examples):
                 rng.shuffle(examples)
                 ex_idx = 0
-            ex = examples[ex_idx]
+            cur_ex_idx = ex_idx
+            ex = examples[cur_ex_idx]
             ex_idx += 1
 
             try:
@@ -1253,14 +1367,121 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 loss.backward()
                 valid_count += 1
                 kept_by_source[ex["source"]] += 1
-                ans_low = ex["answer"].lower()
-                if (
-                    ex["answer"].strip() == ABSTAIN_ANSWER
-                    or "not found" in ans_low
-                    or "insufficient evidence" in ans_low
-                    or "cannot determine" in ans_low
-                ):
+                is_abstain_ex = _is_abstention_example(ex)
+                if is_abstain_ex:
                     kept_abstain += 1
+
+                # Opt-in FWEM Eq. 11 dual prior anchoring (empty-memory + irrelevant-authorized-memory KL).
+                # NEVER apply no-memory anchoring to abstention/CF rows (avoids teaching hallucination).
+                if (
+                    not is_abstain_ex
+                    and (empty_anchor_weight > 0.0 or irrel_anchor_weight > 0.0)
+                    and rng.random() < anchor_prob
+                ):
+                    ep1, ep2 = build_paired_chat_token_ids(tokenizer, "", ex["question"])
+                    empty_q_ids = ep1 + ep2
+                    empty_qa_ids = empty_q_ids + ans_ids
+                    if len(empty_qa_ids) <= args.max_qa_tokens:
+                        t_empty_logits = None
+                        anc_applied_here = False
+                        try:
+                            controller.set_off()
+                            peft_model.eval()
+                            e_labels = [-100] * len(empty_q_ids) + list(ans_ids)
+                            e_labels_t = torch.tensor([e_labels], dtype=torch.long, device=device)
+                            e_active_mask = e_labels_t[:, 1:] != -100
+                            e_input_ids = torch.tensor([empty_qa_ids], dtype=torch.long, device=device)
+                            try:
+                                with torch.no_grad():
+                                    if teacher_uses_adapter:
+                                        peft_model.set_adapter("teacher")
+                                        te_out = peft_model(input_ids=e_input_ids, use_cache=False)
+                                    else:
+                                        with peft_model.disable_adapter():
+                                            te_out = peft_model(input_ids=e_input_ids, use_cache=False)
+                                    t_empty_logits = te_out.logits.detach()
+                                    del te_out
+                            finally:
+                                if teacher_uses_adapter:
+                                    peft_model.set_adapter("default")
+                                    for p in trainable_params:
+                                        p.requires_grad_(True)
+                                    for pname, param in peft_model.named_parameters():
+                                        if ".teacher." in pname and param.requires_grad:
+                                            param.requires_grad_(False)
+                                peft_model.train()
+
+                            if empty_anchor_weight > 0.0:
+                                controller.set_off()
+                                s_empty_out = peft_model(input_ids=e_input_ids, use_cache=False)
+                                ek_loss, ek_val = _compute_prior_anchor_kl(
+                                    torch, s_empty_out.logits, t_empty_logits, e_active_mask, temp=teacher_kl_temp
+                                )
+                                if ek_loss is not None and ek_val is not None and math.isfinite(ek_val):
+                                    (float(empty_anchor_weight) * ek_loss).backward()
+                                    accum_empty_kl_val += ek_val
+                                    accum_empty_kl_count += 1
+                                    anc_applied_here = True
+                                del s_empty_out, ek_loss
+
+                            if irrel_anchor_weight > 0.0:
+                                irrel_doc = _sample_irrelevant_authorized_doc(examples, cur_ex_idx, rng)
+                                if irrel_doc:
+                                    safe_irrel = _pack_doc_txt_safely(
+                                        tokenizer, irrel_doc, args.max_doc_tokens, answer=""
+                                    )
+                                    if safe_irrel:
+                                        ir_d_ids, ir_q_ids = build_paired_chat_token_ids(
+                                            tokenizer, safe_irrel, ex["question"]
+                                        )
+                                        ir_qa_ids = ir_q_ids + ans_ids
+                                        if ir_d_ids and len(ir_qa_ids) <= args.max_qa_tokens:
+                                            peft_model.eval()
+                                            with torch.no_grad():
+                                                ir_kv, ir_d_len = extract_doc_kv_pages_from_ids(
+                                                    peft_model, controller, ir_d_ids, str(device), scope_layers
+                                                )
+                                            peft_model.train()
+                                            if args.quantize_kv_prob > 0.0 and rng.random() < args.quantize_kv_prob:
+                                                iq_bits = rng.choice(q_bits_pool)
+                                                if q_layer_bits_override:
+                                                    ir_kv = quantize_pages_per_layer(
+                                                        ir_kv, scope_layers, default_bits=iq_bits, layer_bits_override=q_layer_bits_override
+                                                    )
+                                                else:
+                                                    ir_kv = _quantize_pages(ir_kv, scope_layers, iq_bits)
+                                            controller.set_concat_kv(ir_kv, scope_layers, target_device=device)
+                                            ir_in = torch.tensor([ir_qa_ids], dtype=torch.long, device=device)
+                                            ir_pos = torch.arange(ir_d_len, ir_d_len + len(ir_qa_ids), dtype=torch.long, device=device).unsqueeze(0)
+                                            ir_cpos = torch.arange(0, len(ir_qa_ids), dtype=torch.long, device=device)
+                                            ir_labels = [-100] * len(ir_q_ids) + list(ans_ids)
+                                            ir_active = torch.tensor([ir_labels], dtype=torch.long, device=device)[:, 1:] != -100
+                                            s_ir_out = peft_model(
+                                                input_ids=ir_in,
+                                                position_ids=ir_pos,
+                                                cache_position=ir_cpos,
+                                                use_cache=False,
+                                            )
+                                            # Align teacher & student answer logits strictly by slicing answer tail.
+                                            n_ans_shift = len(ans_ids)
+                                            ik_loss, ik_val = _compute_prior_anchor_kl(
+                                                torch,
+                                                s_ir_out.logits[:, -(n_ans_shift + 1) :, :],
+                                                t_empty_logits[:, -(n_ans_shift + 1) :, :],
+                                                ir_active[:, -n_ans_shift:],
+                                                temp=teacher_kl_temp,
+                                            )
+                                            if ik_loss is not None and ik_val is not None and math.isfinite(ik_val):
+                                                (float(irrel_anchor_weight) * ik_loss).backward()
+                                                accum_irrel_kl_val += ik_val
+                                                accum_irrel_kl_count += 1
+                                                anc_applied_here = True
+                                            del s_ir_out, ik_loss, ir_kv, ir_in, ir_pos, ir_cpos, ir_active
+                            if anc_applied_here:
+                                anchor_applied_count += 1
+                        finally:
+                            controller.set_off()
+                            del t_empty_logits
             finally:
                 controller.set_off()
                 del out, loss, teacher_logits
@@ -1304,6 +1525,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         step_losses.append(mean_loss)
         if accum_kl_count > 0:
             step_kl_losses.append(accum_kl_val / float(accum_kl_count))
+        if accum_empty_kl_count > 0:
+            step_empty_anchor_kls.append(accum_empty_kl_val / float(accum_empty_kl_count))
+        if accum_irrel_kl_count > 0:
+            step_irrel_anchor_kls.append(accum_irrel_kl_val / float(accum_irrel_kl_count))
         if completed_steps % args.log_steps == 0 or completed_steps == 1 or completed_steps == max_steps:
             elapsed = time.time() - t_start
             print(
@@ -1329,6 +1554,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     "symbol_loss_weight": args.symbol_loss_weight,
                     "teacher_kl_weight": teacher_kl_weight,
                     "teacher_kl_temp": teacher_kl_temp,
+                    "empty_anchor_weight": empty_anchor_weight,
+                    "irrel_anchor_weight": irrel_anchor_weight,
+                    "anchor_prob": anchor_prob,
+                    "anchor_applied_count": anchor_applied_count,
                 },
                 summary_path=ckpt_dir / "checkpoint_summary.json",
             )
@@ -1372,6 +1601,12 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "teacher_kl_weight": teacher_kl_weight,
         "teacher_kl_temp": teacher_kl_temp,
         "mean_kl_loss": round(sum(step_kl_losses) / len(step_kl_losses), 6) if step_kl_losses else None,
+        "empty_anchor_weight": empty_anchor_weight,
+        "irrel_anchor_weight": irrel_anchor_weight,
+        "anchor_prob": anchor_prob,
+        "mean_empty_anchor_kl": round(sum(step_empty_anchor_kls) / len(step_empty_anchor_kls), 6) if step_empty_anchor_kls else None,
+        "mean_irrel_anchor_kl": round(sum(step_irrel_anchor_kls) / len(step_irrel_anchor_kls), 6) if step_irrel_anchor_kls else None,
+        "anchor_applied_count": anchor_applied_count,
         **init_adapter_meta,
         **teacher_adapter_meta,
         "examples_loaded": len(examples),
@@ -1488,6 +1723,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--teacher-kl-weight", type=float, default=0.0, help="Optional cross-scope text-RAG teacher KL distillation weight (Codex R11 Idea #3)")
     p.add_argument("--teacher-kl-temp", type=float, default=1.0, help="Temperature for teacher KL distillation")
     p.add_argument("--teacher-adapter", default="", help="Optional explicit frozen teacher adapter dir for --teacher-kl-weight > 0 (defaults to --init-adapter)")
+    p.add_argument("--empty-anchor-weight", type=float, default=0.0, help="Optional FWEM Eq. 11 empty-memory prior anchor KL weight (default 0.0)")
+    p.add_argument("--irrel-anchor-weight", type=float, default=0.0, help="Optional FWEM Eq. 11 irrelevant-authorized-memory prior anchor KL weight (default 0.0)")
+    p.add_argument("--anchor-prob", type=float, default=0.25, help="Probability of applying Eq. 11 anchor terms on eligible non-abstention examples")
     p.add_argument("--lora-r", type=int, default=16)
     p.add_argument("--lora-alpha", type=int, default=32)
     p.add_argument("--lora-dropout", type=float, default=0.05)

@@ -139,8 +139,14 @@ _SUPERSEDE_PLACEHOLDERS = frozenset({
 })
 
 
+_SUP_NEG_PREFIX_RE = re.compile(
+    r"(?:\b(?:instead\s+of|rather\s+than|not|no\s+longer|was|formerly|deprecated|old\s*(?:=|:)?)\s*|(?<![a-z0-9_])-)$",
+    re.IGNORECASE,
+)
+
+
 def _supersede_body_matches(pred_body: str, expected_body: str) -> bool:
-    """Verify `<mem_supersede>` body is non-placeholder and grounded in `expected_body`."""
+    """Verify `<mem_supersede>` body is non-placeholder, preserves exact literals, and matches `expected_body`."""
     pred = (pred_body or "").strip()
     if len(pred) < 3 or pred.lower() in _SUPERSEDE_PLACEHOLDERS:
         return False
@@ -149,11 +155,35 @@ def _supersede_body_matches(pred_body: str, expected_body: str) -> bool:
         return False
     pred_low = pred.lower()
     exp_low = exp.lower()
-    if exp_low in pred_low:
+    # Exact normalized match (stripping trailing sentence punctuation only).
+    if pred_low.rstrip(".,;:!") == exp_low.rstrip(".,;:!"):
         return True
+    # Every standalone numeric/version/unit literal in `expected_body` must match positively
+    # with exact sign, unit, and non-negated context in `pred_body`.
+    exp_nums = re.findall(r"(?<![a-z0-9_])-?\d+(?:\.\d+)*(?:[a-z]+)?(?![a-z0-9_])", exp_low)
+    for num in exp_nums:
+        # Match boundedly and check that the match isn't negated or sign-flipped.
+        matches = list(
+            re.finditer(rf"(?<![a-z0-9_])(?<!\d\.){re.escape(num)}(?!\.\d)(?![a-z0-9_])", pred_low)
+        )
+        if not matches:
+            return False
+        for m in matches:
+            prefix = pred_low[max(0, m.start() - 24) : m.start()]
+            if not num.startswith("-") and _SUP_NEG_PREFIX_RE.search(prefix):
+                return False
+    # Every extracted code/identifier symbol in `expected_body` must appear bounded in `pred_body`.
+    for sym in extract_expected_symbols(exp):
+        sym_low = sym.lower()
+        if not re.search(rf"(?<![a-z0-9_]){re.escape(sym_low)}(?![a-z0-9_])", pred_low):
+            return False
     tok_re = re.compile(r"[a-z0-9_./:-]{3,}")
-    pred_tokens = {t for t in tok_re.findall(pred_low) if t not in _SUPERSEDE_STOP_WORDS}
-    exp_tokens = {t for t in tok_re.findall(exp_low) if t not in _SUPERSEDE_STOP_WORDS}
+    pred_tokens = {
+        t.rstrip(".,;:!") for t in tok_re.findall(pred_low) if t.rstrip(".,;:!") and t.rstrip(".,;:!") not in _SUPERSEDE_STOP_WORDS
+    }
+    exp_tokens = {
+        t.rstrip(".,;:!") for t in tok_re.findall(exp_low) if t.rstrip(".,;:!") and t.rstrip(".,;:!") not in _SUPERSEDE_STOP_WORDS
+    }
     if not exp_tokens:
         return False
     overlap = len(pred_tokens & exp_tokens)
@@ -356,11 +386,18 @@ def score_online_rollout(
         valid_sup_ids = {s.target_id for s in supersedes if s.valid and s.target_id}
         extra_sup_ids = valid_sup_ids - exp_sup_ids
         exp_sup_body = str(prompt_rec.get("expected_supersede_body") or "")
+        exp_sup_bodies = prompt_rec.get("expected_supersede_bodies")
         all_valid = all(s.valid for s in supersedes)
         no_dupes = len(supersedes) == len(valid_sup_ids) == len(exp_sup_ids)
         has_authoritative_retrieval = (injection_events is not None) or (retrieved_ids is not None)
         targets_retrieved = has_authoritative_retrieval and (not retrieval_miss) and exp_sup_ids.issubset(all_injected_ids)
-        bodies_ok = all(_supersede_body_matches(s.body, exp_sup_body) for s in supersedes)
+        if isinstance(exp_sup_bodies, dict) and exp_sup_bodies:
+            bodies_ok = all(
+                _supersede_body_matches(s.body, str(exp_sup_bodies.get(str(s.target_id), "")))
+                for s in supersedes
+            )
+        else:
+            bodies_ok = all(_supersede_body_matches(s.body, exp_sup_body) for s in supersedes)
         if not exp_sup_ids:
             reward -= 3.0
             details["unsolicited_supersede"] = True

@@ -49,6 +49,7 @@ try:
         detect_abstention,
         extract_citations,
         extract_result_memory_ids,
+        find_mem_result_char_spans,
         format_error_result,
         format_mem_result,
         iter_jsonl,
@@ -72,6 +73,7 @@ except ImportError:
         detect_abstention,
         extract_citations,
         extract_result_memory_ids,
+        find_mem_result_char_spans,
         format_error_result,
         format_mem_result,
         iter_jsonl,
@@ -418,7 +420,9 @@ class FlatFileMemoryBank:
             if not (vf <= as_of_ts <= vt):
                 return False
         else:
-            if str(rec.get("state", "active")) != "active":
+            if rec.get("state") != "active":
+                return False
+            if int(rec.get("valid_to_ts", (1 << 63) - 1)) != (1 << 63) - 1:
                 return False
         return True
 
@@ -1057,6 +1061,8 @@ def run_closed_loop_single_detailed(
     transcript = prompt
     generated_trace = ""
     model_generated_parts: List[str] = []
+    sanitized_model_parts: List[str] = []
+    fabricated_mem_result_count = 0
     retrieved_ids: List[str] = []
     injection_events: List[Tuple[int, List[str]]] = []
     low_confidence_hops = 0
@@ -1070,7 +1076,10 @@ def run_closed_loop_single_detailed(
         generated_trace += chunk
         model_generated_parts.append(chunk)
         # Scan STRICTLY model-generated text outside complete, self-closing, and truncated <mem_result> blocks!
+        if find_mem_result_char_spans(chunk):
+            fabricated_mem_result_count += 1
         chunk_model_only = mask_mem_result_spans_preserve_offsets(chunk)
+        sanitized_model_parts.append(chunk_model_only)
         chunk_queries = parse_mem_queries(chunk_model_only)
         if not chunk_queries:
             ended_after_injection = False
@@ -1141,11 +1150,16 @@ def run_closed_loop_single_detailed(
         transcript += final_chunk
         generated_trace += final_chunk
         model_generated_parts.append(final_chunk)
+        if find_mem_result_char_spans(final_chunk):
+            fabricated_mem_result_count += 1
+        sanitized_model_parts.append(mask_mem_result_spans_preserve_offsets(final_chunk))
 
     latency_ms = (time.perf_counter() - t0) * 1000.0
     return {
         "generated_trace": generated_trace,
         "model_generated_text": "".join(model_generated_parts),
+        "sanitized_model_text": "".join(sanitized_model_parts),
+        "fabricated_mem_result_count": fabricated_mem_result_count,
         "latency_ms": latency_ms,
         "retrieved_ids": retrieved_ids,
         "injection_events": injection_events,
@@ -1765,6 +1779,9 @@ def run_multi_turn_session(
     tenant_id: str = "1",
     top_k: int = 5,
     max_hops: int = 3,
+    embed_query_fn: Optional[Callable[[str], np.ndarray]] = None,
+    format_prompt: Optional[Callable[[str, Optional[str]], str]] = None,
+    system_prompt: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Stateful multi-turn closed-loop evaluation harness mirroring Rust REPL provenance.
 
@@ -1773,7 +1790,7 @@ def run_multi_turn_session(
     `[turn_provenance ...]` trailers across turns (without replaying bloated raw `<mem_result>` XML).
     """
     from memory_protocol import (
-        MEM_RESULT_FULL_RE,
+        find_mem_result_char_spans,
         format_error_result,
         parse_mem_retires,
         parse_mem_supersedes,
@@ -1802,23 +1819,55 @@ def run_multi_turn_session(
         now_ns += 100
         user_msg = str(turn.get("user") or "")
         history_parts.append(f"User: {user_msg}")
-        prompt = "\n".join(history_parts) + "\nAssistant:\n"
+        if format_prompt is not None and t_idx == 0 and len(turns) == 1:
+            prompt = format_prompt(user_msg, system_prompt)
+        else:
+            prompt = "\n".join(history_parts) + "\nAssistant:\n"
 
-        # 1. Run query hops (scanning strictly model-generated text)
+        # 1. Run query hops (strictly separating evidence visible at generation start
+        #    from evidence retrieved during the current hop!).
         retrieved_ids: List[str] = []
+        active_retrieved_ids: List[str] = []
+        visible_retrieved_ids: Set[str] = set()
+        visible_active_ids: Set[str] = set()
         written_ids: List[str] = []
         superseded_pairs: List[str] = []
         retired_ids: List[str] = []
         errors: List[str] = []
+        hop_events: List[Dict[str, Any]] = []
+        hop_records: List[Dict[str, Any]] = []
+        injection_events: List[Tuple[int, List[str]]] = []
+        generated_trace_parts: List[str] = []
+        trace_len = 0
+        fabricated_mem_result_count = 0
         retires_this_turn = 0
         running_prompt = prompt
         model_gen_parts: List[str] = []
         raw_out = ""
+        open_end_ts = (1 << 63) - 1
 
         for _hop in range(max_hops):
             raw_out = str(generate_fn(running_prompt))
+            if find_mem_result_char_spans(raw_out):
+                fabricated_mem_result_count += 1
             clean_hop = _strip_mem_result_opaque(raw_out)
             model_gen_parts.append(clean_hop)
+            generated_trace_parts.append(clean_hop)
+            trace_len += len(clean_hop)
+
+            hop_prose = extract_final_answer_text(clean_hop).strip()
+            hop_grounded_cites = [
+                c for c in extract_citations(hop_prose) if c in visible_retrieved_ids
+            ]
+            hop_records.append(
+                {
+                    "hop": _hop,
+                    "clean_hop": clean_hop,
+                    "answer_prose": hop_prose,
+                    "visible_retrieved_ids": sorted(visible_retrieved_ids),
+                    "grounded_cited_ids": hop_grounded_cites,
+                }
+            )
 
             qs = parse_mem_queries(clean_hop)
             ws = parse_mem_writes(clean_hop)
@@ -1836,18 +1885,24 @@ def run_multi_turn_session(
             hop_ops.sort(key=lambda item: item[0])
 
             hop_feedback: List[str] = []
+            hop_hit_ids: List[str] = []
+            hop_active_hit_ids: List[str] = []
             saw_query = False
+            saw_actionable_error = False
             for _, kind, op in hop_ops:
                 if kind == "write":
                     if not allow_mutations:
                         err_xml = format_error_result("unauthorized", "read-only mode")
                         errors.append(err_xml)
                         hop_feedback.append(err_xml)
+                        hop_events.append({"hop": _hop, "kind": "write", "ok": False, "code": "unauthorized"})
                         continue
                     if not op.valid:
                         err_xml = format_error_result("protocol_error", "; ".join(op.errors))
                         errors.append(err_xml)
                         hop_feedback.append(err_xml)
+                        saw_actionable_error = True
+                        hop_events.append({"hop": _hop, "kind": "write", "ok": False, "code": "protocol_error"})
                         continue
                     try:
                         resolved_repo = resolve_repo(
@@ -1859,6 +1914,9 @@ def run_multi_turn_session(
                         err_xml = format_error_result(exc.code, exc.message)
                         errors.append(err_xml)
                         hop_feedback.append(err_xml)
+                        hop_events.append({"hop": _hop, "kind": "write", "ok": False, "code": exc.code})
+                        if exc.code != "authorization_error":
+                            saw_actionable_error = True
                         continue
                     now_ns += 1
                     rec_id = next_id
@@ -1877,7 +1935,7 @@ def run_multi_turn_session(
                         "symbol_path": op.attrs.get("symbol", ""),
                         "content": op.body,
                         "valid_from_ts": now_ns,
-                        "valid_to_ts": (1 << 63) - 1,
+                        "valid_to_ts": open_end_ts,
                     }
                     bank.records.append(new_rec)
                     bank._distinct_tenants.add(str(tenant_id))
@@ -1888,28 +1946,144 @@ def run_multi_turn_session(
                     bank.doc_lengths.append(sum(cnt.values()))
                     bank._scope_stats_cache.clear()
                     written_ids.append(str(rec_id))
+                    hop_events.append({"hop": _hop, "kind": "write", "id": str(rec_id), "ok": True})
                 elif kind == "supersede":
                     if not allow_mutations:
                         err_xml = format_error_result("unauthorized", "read-only mode")
                         errors.append(err_xml)
                         hop_feedback.append(err_xml)
+                        hop_events.append({
+                            "hop": _hop,
+                            "kind": "supersede",
+                            "target_id": str(op.target_id or ""),
+                            "body": op.body,
+                            "ok": False,
+                            "code": "unauthorized",
+                            "active_retrieved_before": str(op.target_id or "") in visible_active_ids,
+                        })
                         continue
                     if not op.valid or not op.target_id:
                         err_xml = format_error_result("protocol_error", "; ".join(op.errors))
                         errors.append(err_xml)
                         hop_feedback.append(err_xml)
+                        saw_actionable_error = True
+                        hop_events.append({
+                            "hop": _hop,
+                            "kind": "supersede",
+                            "target_id": str(op.target_id or ""),
+                            "body": op.body,
+                            "ok": False,
+                            "code": "protocol_error",
+                            "active_retrieved_before": False,
+                        })
                         continue
                     old_rec = next((r for r in bank.records if str(r.get("id")) == str(op.target_id)), None)
-                    if old_rec is None or str(old_rec.get("state", "active")) != "active":
+                    if old_rec is None:
                         err_xml = format_error_result("not_found", f"active memory {op.target_id} not found")
                         errors.append(err_xml)
                         hop_feedback.append(err_xml)
+                        hop_events.append({
+                            "hop": _hop,
+                            "kind": "supersede",
+                            "target_id": str(op.target_id),
+                            "body": op.body,
+                            "ok": False,
+                            "code": "not_found",
+                            "active_retrieved_before": str(op.target_id) in visible_active_ids,
+                        })
                         continue
+                    # Fail closed: enforce tenant/repo authorization BEFORE inspecting/reporting state!
                     if str(old_rec.get("tenant_id", "")) != str(tenant_id) or str(old_rec.get("repo_id", "")) != str(default_repo):
                         err_xml = format_error_result("unauthorized", "cross-tenant/repo supersede denied")
                         errors.append(err_xml)
                         hop_feedback.append(err_xml)
+                        hop_events.append({
+                            "hop": _hop,
+                            "kind": "supersede",
+                            "target_id": str(op.target_id),
+                            "body": op.body,
+                            "ok": False,
+                            "code": "unauthorized",
+                            "active_retrieved_before": False,
+                        })
                         continue
+                    old_state_raw = old_rec.get("state")
+                    if old_state_raw is None or str(old_state_raw) == "":
+                        err_xml = format_error_result(
+                            "validation_error",
+                            f"cannot supersede memory {op.target_id} with missing state",
+                        )
+                        errors.append(err_xml)
+                        hop_feedback.append(err_xml)
+                        saw_actionable_error = True
+                        hop_events.append({
+                            "hop": _hop,
+                            "kind": "supersede",
+                            "target_id": str(op.target_id),
+                            "body": op.body,
+                            "ok": False,
+                            "code": "validation_error",
+                            "active_retrieved_before": str(op.target_id) in visible_active_ids,
+                        })
+                        continue
+                    old_state = str(old_state_raw)
+                    old_vt_open = int(old_rec.get("valid_to_ts", open_end_ts)) == open_end_ts
+                    if old_state != "active" or not old_vt_open:
+                        visited_ids: Set[str] = {str(old_rec.get("id"))}
+                        next_sup = old_rec.get("superseded_by")
+                        head_id: Optional[str] = None
+                        for _ in range(64):
+                            if next_sup is None:
+                                break
+                            ns = str(next_sup)
+                            if ns in visited_ids:
+                                break
+                            visited_ids.add(ns)
+                            succ = next((r for r in bank.records if str(r.get("id")) == ns), None)
+                            if succ is None:
+                                break
+                            if (
+                                str(succ.get("tenant_id", "")) != str(old_rec.get("tenant_id", ""))
+                                or str(succ.get("tenant_id", "")) != str(tenant_id)
+                                or str(succ.get("repo_id", "")) != str(old_rec.get("repo_id", ""))
+                                or str(succ.get("repo_id", "")) != str(default_repo)
+                            ):
+                                break
+                            s_state_raw = succ.get("state")
+                            if s_state_raw is None or str(s_state_raw) == "":
+                                break
+                            s_state = str(s_state_raw)
+                            s_vt_open = int(succ.get("valid_to_ts", open_end_ts)) == open_end_ts
+                            if s_state == "active" and s_vt_open:
+                                head_id = ns
+                                break
+                            if s_state != "superseded":
+                                break
+                            next_sup = succ.get("superseded_by")
+                        if head_id is not None:
+                            msg = (
+                                f"cannot supersede non-active memory {op.target_id} (state='{old_state}'); "
+                                f"active head is id={head_id}; verify with <mem_query> before "
+                                f'<mem_supersede id="{head_id}">'
+                            )
+                        else:
+                            msg = f"cannot supersede non-active memory {op.target_id} (state='{old_state}')"
+                        err_xml = format_error_result("validation_error", msg)
+                        errors.append(err_xml)
+                        hop_feedback.append(err_xml)
+                        saw_actionable_error = True
+                        hop_events.append({
+                            "hop": _hop,
+                            "kind": "supersede",
+                            "target_id": str(op.target_id),
+                            "body": op.body,
+                            "ok": False,
+                            "code": "validation_error",
+                            "hint_active_head": head_id,
+                            "active_retrieved_before": str(op.target_id) in visible_active_ids,
+                        })
+                        continue
+                    was_active_retrieved = str(op.target_id) in visible_active_ids
                     now_ns += 1
                     old_rec["state"] = "superseded"
                     old_rec["valid_to_ts"] = now_ns - 1
@@ -1925,7 +2099,7 @@ def run_multi_turn_session(
                         "symbol_path": op.attrs.get("symbol", old_rec.get("symbol_path", "")),
                         "content": op.body,
                         "valid_from_ts": now_ns,
-                        "valid_to_ts": (1 << 63) - 1,
+                        "valid_to_ts": open_end_ts,
                     }
                     bank.records.append(new_rec)
                     bank._distinct_tenants.add(str(new_rec["tenant_id"]))
@@ -1936,32 +2110,60 @@ def run_multi_turn_session(
                     bank.doc_lengths.append(sum(cnt.values()))
                     bank._scope_stats_cache.clear()
                     superseded_pairs.append(f"{op.target_id}->{rec_id}")
+                    hop_events.append({
+                        "hop": _hop,
+                        "kind": "supersede",
+                        "target_id": str(op.target_id),
+                        "new_id": str(rec_id),
+                        "body": op.body,
+                        "ok": True,
+                        "active_retrieved_before": was_active_retrieved,
+                    })
                 elif kind == "retire":
                     if not allow_mutations or not allow_retire:
                         err_xml = format_error_result("unauthorized", "memory retirement is disabled")
                         errors.append(err_xml)
                         hop_feedback.append(err_xml)
+                        hop_events.append({"hop": _hop, "kind": "retire", "target_id": str(op.target_id or ""), "ok": False, "code": "unauthorized"})
                         continue
                     if retires_this_turn >= max_retires_per_turn:
                         err_xml = format_error_result("unauthorized", "exceeded max_retires_per_turn")
                         errors.append(err_xml)
                         hop_feedback.append(err_xml)
+                        hop_events.append({"hop": _hop, "kind": "retire", "target_id": str(op.target_id or ""), "ok": False, "code": "unauthorized"})
                         continue
                     if not op.valid or not op.target_id:
                         err_xml = format_error_result("protocol_error", "; ".join(op.errors))
                         errors.append(err_xml)
                         hop_feedback.append(err_xml)
+                        saw_actionable_error = True
+                        hop_events.append({"hop": _hop, "kind": "retire", "target_id": str(op.target_id or ""), "ok": False, "code": "protocol_error"})
                         continue
                     old_rec = next((r for r in bank.records if str(r.get("id")) == str(op.target_id)), None)
-                    if old_rec is None or str(old_rec.get("state", "active")) != "active":
+                    if old_rec is None:
                         err_xml = format_error_result("not_found", f"active memory {op.target_id} not found")
                         errors.append(err_xml)
                         hop_feedback.append(err_xml)
+                        hop_events.append({"hop": _hop, "kind": "retire", "target_id": str(op.target_id), "ok": False, "code": "not_found"})
                         continue
+                    # Enforce tenant/repo authorization BEFORE inspecting/reporting state!
                     if str(old_rec.get("tenant_id", "")) != str(tenant_id) or str(old_rec.get("repo_id", "")) != str(default_repo):
                         err_xml = format_error_result("unauthorized", "cross-tenant/repo retire denied")
                         errors.append(err_xml)
                         hop_feedback.append(err_xml)
+                        hop_events.append({"hop": _hop, "kind": "retire", "target_id": str(op.target_id), "ok": False, "code": "unauthorized"})
+                        continue
+                    r_state_raw = old_rec.get("state")
+                    r_vt_open = int(old_rec.get("valid_to_ts", open_end_ts)) == open_end_ts
+                    if r_state_raw is None or str(r_state_raw) != "active" or not r_vt_open:
+                        err_xml = format_error_result(
+                            "validation_error",
+                            f"cannot retire non-active memory {op.target_id} (state={r_state_raw!r})",
+                        )
+                        errors.append(err_xml)
+                        hop_feedback.append(err_xml)
+                        saw_actionable_error = True
+                        hop_events.append({"hop": _hop, "kind": "retire", "target_id": str(op.target_id), "ok": False, "code": "validation_error"})
                         continue
                     now_ns += 1
                     old_rec["state"] = "superseded"
@@ -1969,20 +2171,24 @@ def run_multi_turn_session(
                     bank._scope_stats_cache.clear()
                     retired_ids.append(str(op.target_id))
                     retires_this_turn += 1
+                    hop_events.append({"hop": _hop, "kind": "retire", "target_id": str(op.target_id), "ok": True})
                 elif kind == "query":
                     saw_query = True
                     if not op.valid:
                         err_xml = format_error_result("protocol_error", "; ".join(op.errors))
                         errors.append(err_xml)
                         hop_feedback.append(err_xml)
+                        saw_actionable_error = True
                         continue
                     try:
+                        q_vec = embed_query_fn(op.body) if embed_query_fn is not None else None
                         hits = bank.search(
                             query_text=op.body,
                             mode=op.mode or "hybrid",
                             repo=op.repo,
                             as_of=op.as_of,
                             prefix=op.prefix,
+                            query_vec=q_vec,
                             top_k=op.limit or top_k,
                             default_repo=default_repo,
                             tenant_id=tenant_id,
@@ -1991,21 +2197,55 @@ def run_multi_turn_session(
                         err_xml = format_error_result(exc.code, exc.message)
                         errors.append(err_xml)
                         hop_feedback.append(err_xml)
+                        if exc.code != "authorization_error":
+                            saw_actionable_error = True
                         continue
+                    step_ids: List[str] = []
                     for h in hits:
                         hid = str(h.get("id", ""))
-                        if hid not in retrieved_ids:
-                            retrieved_ids.append(hid)
+                        if hid:
+                            step_ids.append(hid)
+                            if hid not in hop_hit_ids:
+                                hop_hit_ids.append(hid)
+                            if hid not in retrieved_ids:
+                                retrieved_ids.append(hid)
+                            if (op.mode or "hybrid") in ("hybrid", "exact") and h.get("state") == "active":
+                                if hid not in hop_active_hit_ids:
+                                    hop_active_hit_ids.append(hid)
+                                if hid not in active_retrieved_ids:
+                                    active_retrieved_ids.append(hid)
                     res_xml = format_mem_result(hits, mode=op.mode or "hybrid", query=op.body, symbols=op.symbols)
                     hop_feedback.append(res_xml)
+                    hop_events.append({
+                        "hop": _hop,
+                        "kind": "query",
+                        "mode": op.mode or "hybrid",
+                        "as_of": op.as_of,
+                        "hit_ids": step_ids,
+                        "ok": True,
+                    })
 
-            if not saw_query:
+            if hop_feedback:
+                joined_fb = "\n" + "\n".join(hop_feedback) + "\n"
+                generated_trace_parts.append(joined_fb)
+                trace_len += len(joined_fb)
+                # Record ONLY IDs retrieved during THIS hop (never inheriting earlier hops on error-only feedback!).
+                injection_events.append((trace_len, list(hop_hit_ids)))
+            # Expose THIS hop's retrieved IDs strictly to subsequent hops (_hop + 1 ...).
+            visible_retrieved_ids.update(hop_hit_ids)
+            visible_active_ids.update(hop_active_hit_ids)
+            if not (saw_query or saw_actionable_error):
                 break
             running_prompt = running_prompt + clean_hop + "\n" + "\n".join(hop_feedback) + "\n"
 
         model_text = "\n".join(model_gen_parts)
+        generated_trace = "".join(generated_trace_parts)
         clean_answer = extract_final_answer_text(_strip_mem_result_opaque(model_text)).strip()
-        cited = [c for c in extract_citations(clean_answer) if c in retrieved_ids]
+        cited: List[str] = []
+        for hr in hop_records:
+            for cid in hr["grounded_cited_ids"]:
+                if cid not in cited:
+                    cited.append(cid)
         prov_parts: List[str] = []
         if cited:
             prov_parts.append(f"cited={','.join(cited[:16])}")
@@ -2021,8 +2261,15 @@ def run_multi_turn_session(
             {
                 "turn": t_idx,
                 "final_answer": clean_answer,
+                "sanitized_model_text": model_text,
+                "generated_trace": generated_trace,
+                "fabricated_mem_result_count": fabricated_mem_result_count,
+                "injection_events": injection_events,
+                "hop_events": hop_events,
+                "hop_records": hop_records,
                 "provenance": prov_line,
                 "retrieved_ids": retrieved_ids,
+                "active_retrieved_ids": active_retrieved_ids,
                 "cited_ids": cited,
                 "written_ids": written_ids,
                 "superseded": superseded_pairs,

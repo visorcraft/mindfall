@@ -13,6 +13,7 @@ non-integer counts, non-positive timings, and ambiguous rounded thresholds.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import statistics
@@ -331,6 +332,339 @@ def _check_rounded_boundary_ambiguity(
         )
 
 
+_VERIFIED_INJECTION_ROUTES = frozenset({"mongrel_kv_injected", "latent_kv_injected"})
+_VALID_CACHE_STATES = frozenset({"cold", "warm"})
+
+
+def sha256_file(path: Path) -> str:
+    """Compute hex SHA-256 of a file using streaming 1 MiB reads."""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def canonical_query_ids_sha256(query_ids: Sequence[Any]) -> str:
+    """Hash canonical UTF-8 JSON of sorted unique string query IDs."""
+    canon = sorted({str(qid) for qid in query_ids})
+    encoded = json.dumps(canon, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _normalize_layer_bits_map(raw: Any, *, ctx: str) -> Dict[str, int]:
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(f"{ctx} must be a non-empty mapping of layer->bits")
+    out: Dict[str, int] = {}
+    for k, v in raw.items():
+        if isinstance(v, bool) or not isinstance(v, int) or v not in (4, 8, 16):
+            raise ValueError(f"Invalid bitwidth {v!r} for layer {k!r} in {ctx} (expected int in {{4,8,16}})")
+        out[str(int(k))] = int(v)
+    return out
+
+
+def _trace_gold_abstain_label(row: Dict[str, Any]) -> Optional[bool]:
+    sc = row.get("score") if isinstance(row.get("score"), dict) else {}
+    for container in (row, sc):
+        if "gold_abstain" in container and container["gold_abstain"] is not None:
+            val = container["gold_abstain"]
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, int) and val in (0, 1):
+                return bool(val)
+    return None
+
+
+def _trace_eligibility(row: Dict[str, Any]) -> Tuple[bool, bool]:
+    sc = row.get("score") if isinstance(row.get("score"), dict) else {}
+    has_sym = sc.get("sym_f1") is not None or sc.get("exact_symbol_f1") is not None
+    has_ans = sc.get("ans_f1") is not None or sc.get("answer_token_f1") is not None
+    return has_sym, has_ans
+
+
+def validate_qualification_manifest(
+    manifest: Dict[str, Any],
+    *,
+    suite2_report: Dict[str, Any],
+    traces_by_arm: Dict[str, Dict[str, Dict[str, Any]]],
+    candidate_arm: str,
+    baseline_arm: str,
+) -> Dict[str, Any]:
+    """Validate Suite 2 artifact identity, query-set pinning, and arm config provenance.
+
+    Note: checksums verify internal identity against the pinned manifest, not
+    tamper-proofing if the caller controls both outputs and the manifest.
+    """
+    if not isinstance(manifest, dict):
+        raise ValueError("Qualification manifest must be a JSON object")
+    if manifest.get("schema_version") != 1:
+        raise ValueError(
+            f"Unsupported qualification manifest schema_version={manifest.get('schema_version')!r} (expected 1)"
+        )
+    if candidate_arm.startswith("locked_control_"):
+        raise ValueError(
+            f"Control arm '{candidate_arm}' is never eligible for qualification"
+        )
+    if candidate_arm not in traces_by_arm:
+        raise ValueError(f"Candidate arm '{candidate_arm}' missing from traces_jsonl")
+    if baseline_arm not in traces_by_arm:
+        raise ValueError(f"Baseline arm '{baseline_arm}' missing from traces_jsonl")
+
+    cand_rows = traces_by_arm[candidate_arm]
+    base_rows = traces_by_arm[baseline_arm]
+    cand_qids = set(cand_rows.keys())
+    base_qids = set(base_rows.keys())
+    if cand_qids != base_qids:
+        raise ValueError(
+            f"Candidate vs baseline query-ID set mismatch: "
+            f"only_cand={sorted(cand_qids - base_qids)[:5]}, only_base={sorted(base_qids - cand_qids)[:5]}"
+        )
+
+    for qid in sorted(cand_qids):
+        c_row = cand_rows[qid]
+        b_row = base_rows[qid]
+        if _trace_gold_abstain_label(c_row) != _trace_gold_abstain_label(b_row):
+            raise ValueError(f"Gold abstention label mismatch between candidate and baseline for query '{qid}'")
+        if c_row.get("domain") != b_row.get("domain"):
+            raise ValueError(f"Domain mismatch between candidate and baseline for query '{qid}'")
+        if _trace_eligibility(c_row) != _trace_eligibility(b_row):
+            raise ValueError(
+                f"Metric eligibility mismatch between candidate and baseline for query '{qid}': "
+                f"cand={_trace_eligibility(c_row)} vs base={_trace_eligibility(b_row)}"
+            )
+
+    s2_container, _s2_arm = _extract_suite2_arm(suite2_report, candidate_arm)
+    prov = s2_container.get("provenance") if isinstance(s2_container.get("provenance"), dict) else {}
+    arm_cfgs = prov.get("arm_configs") if isinstance(prov.get("arm_configs"), dict) else {}
+    cand_cfg = arm_cfgs.get(candidate_arm) if isinstance(arm_cfgs.get(candidate_arm), dict) else {}
+
+    checked: Dict[str, Any] = {
+        "schema_version": 1,
+        "candidate_arm": candidate_arm,
+        "baseline_arm": baseline_arm,
+        "query_count": len(cand_qids),
+        "actual_query_ids_sha256": canonical_query_ids_sha256(list(cand_qids)),
+    }
+
+    s2_pin = manifest.get("suite2")
+    if isinstance(s2_pin, dict):
+        if "expected_queries" in s2_pin and s2_pin["expected_queries"] is not None:
+            exp_q = _require_nonneg_int(s2_pin, "expected_queries", ctx="manifest.suite2")
+            if len(cand_qids) != exp_q:
+                raise ValueError(
+                    f"Locked query count mismatch: actual={len(cand_qids)} != manifest.suite2.expected_queries={exp_q}"
+                )
+            checked["expected_queries"] = exp_q
+        if "query_ids_sha256" in s2_pin and s2_pin["query_ids_sha256"]:
+            exp_qsha = str(s2_pin["query_ids_sha256"])
+            if checked["actual_query_ids_sha256"] != exp_qsha:
+                raise ValueError(
+                    f"Locked query_ids_sha256 mismatch: actual={checked['actual_query_ids_sha256']} != expected={exp_qsha}"
+                )
+            checked["query_ids_sha256"] = exp_qsha
+        for hash_key in ("dataset_sha256", "corpus_sha256"):
+            if hash_key in s2_pin and s2_pin[hash_key]:
+                exp_val = str(s2_pin[hash_key])
+                act_val = prov.get(hash_key) or suite2_report.get(hash_key)
+                if not act_val:
+                    raise ValueError(
+                        f"Report provenance missing required field '{hash_key}' pinned by manifest.suite2"
+                    )
+                if str(act_val) != exp_val:
+                    raise ValueError(
+                        f"Manifest suite2.{hash_key} mismatch: actual={act_val} != expected={exp_val}"
+                    )
+                checked[hash_key] = str(act_val)
+
+    cand_pin = manifest.get("candidate")
+    if isinstance(cand_pin, dict):
+        if cand_pin.get("model_revision") or cand_pin.get("model"):
+            exp_model = str(cand_pin.get("model_revision") or cand_pin.get("model"))
+            act_model = prov.get("model_revision") or prov.get("model") or suite2_report.get("model_revision") or suite2_report.get("model")
+            if not act_model:
+                raise ValueError("Report provenance missing model/model_revision pinned by manifest.candidate")
+            if str(act_model) != exp_model:
+                raise ValueError(f"Model identity mismatch: actual={act_model} != expected={exp_model}")
+            checked["model_identity"] = str(act_model)
+        if cand_pin.get("tokenizer_sha256"):
+            exp_tok = str(cand_pin["tokenizer_sha256"])
+            act_tok = prov.get("tokenizer_sha256") or suite2_report.get("tokenizer_sha256")
+            if not act_tok:
+                raise ValueError("Report provenance missing tokenizer_sha256 pinned by manifest.candidate")
+            if str(act_tok) != exp_tok:
+                raise ValueError(f"tokenizer_sha256 mismatch: actual={act_tok} != expected={exp_tok}")
+            checked["tokenizer_sha256"] = str(act_tok)
+        if cand_pin.get("adapter_sha256"):
+            exp_ad = str(cand_pin["adapter_sha256"])
+            act_ad = prov.get("adapter_sha256") or suite2_report.get("adapter_sha256")
+            if not act_ad:
+                raise ValueError("Report provenance missing adapter_sha256 pinned by manifest.candidate")
+            if str(act_ad) != exp_ad:
+                raise ValueError(f"adapter_sha256 mismatch: actual={act_ad} != expected={exp_ad}")
+            checked["adapter_sha256"] = str(act_ad)
+        if cand_pin.get("scope"):
+            exp_scope = str(cand_pin["scope"])
+            act_scope = cand_cfg.get("scope") or prov.get("scope") or suite2_report.get("scope")
+            if not act_scope:
+                raise ValueError("Report provenance missing scope pinned by manifest.candidate")
+            if str(act_scope) != exp_scope:
+                raise ValueError(f"Scope mismatch: actual={act_scope} != expected={exp_scope}")
+            checked["scope"] = str(act_scope)
+        if cand_pin.get("layer_bits") is not None:
+            exp_lb = _normalize_layer_bits_map(cand_pin["layer_bits"], ctx="manifest.candidate.layer_bits")
+            act_lb_raw = cand_cfg.get("layer_bits")
+            if act_lb_raw is None:
+                raise ValueError(
+                    f"Report provenance missing arm_configs['{candidate_arm}'].layer_bits pinned by manifest.candidate"
+                )
+            act_lb = _normalize_layer_bits_map(act_lb_raw, ctx=f"report.arm_configs.{candidate_arm}.layer_bits")
+            if act_lb != exp_lb:
+                raise ValueError(f"Precision profile layer_bits mismatch: actual={act_lb} != expected={exp_lb}")
+            checked["layer_bits"] = act_lb
+
+    gen_pin = manifest.get("generation")
+    if isinstance(gen_pin, dict):
+        if "max_new_tokens" in gen_pin and gen_pin["max_new_tokens"] is not None:
+            exp_mnt = _require_nonneg_int(gen_pin, "max_new_tokens", ctx="manifest.generation")
+            act_mnt = prov.get("max_new_tokens", s2_container.get("max_new_tokens"))
+            if act_mnt is None:
+                raise ValueError("Report provenance missing max_new_tokens pinned by manifest.generation")
+            if int(act_mnt) != exp_mnt:
+                raise ValueError(f"max_new_tokens mismatch: actual={act_mnt} != expected={exp_mnt}")
+            checked["max_new_tokens"] = exp_mnt
+        if "chat_template" in gen_pin and gen_pin["chat_template"] is not None:
+            exp_ct = bool(gen_pin["chat_template"])
+            act_ct = prov.get("use_chat_template", s2_container.get("use_chat_template"))
+            if act_ct is None:
+                raise ValueError("Report provenance missing use_chat_template pinned by manifest.generation")
+            if bool(act_ct) != exp_ct:
+                raise ValueError(f"chat_template mismatch: actual={act_ct} != expected={exp_ct}")
+            checked["chat_template"] = exp_ct
+        if "greedy" in gen_pin and gen_pin["greedy"] is not None:
+            exp_gr = bool(gen_pin["greedy"])
+            act_gr = prov.get("greedy")
+            if act_gr is None:
+                raise ValueError("Report provenance missing greedy flag pinned by manifest.generation")
+            if bool(act_gr) != exp_gr:
+                raise ValueError(f"greedy mismatch: actual={act_gr} != expected={exp_gr}")
+            checked["greedy"] = exp_gr
+
+    return checked
+
+
+def validate_injected_npu_measurements(
+    report: Dict[str, Any],
+    *,
+    candidate_case: str,
+    expected_scope: str,
+    expected_profile: str,
+) -> Dict[str, Any]:
+    """Require real injected MongrelKV NPU measurements (reject query-only/proxy rows)."""
+    cases = (
+        report["npu_calib"].get("cases")
+        if isinstance(report.get("npu_calib"), dict)
+        else report.get("cases")
+    )
+    if not isinstance(cases, dict):
+        raise ValueError("NPU report missing 'npu_calib.cases' (or top-level 'cases')")
+    if candidate_case not in cases or not cases[candidate_case]:
+        raise ValueError(f"NPU candidate case '{candidate_case}' missing or empty")
+    if "query_only" in candidate_case.lower():
+        raise ValueError(
+            f"NPU candidate case '{candidate_case}' is a query-only proxy, not verified injected MongrelKV evidence"
+        )
+
+    rows = cases[candidate_case]
+    model_ids: set[str] = set()
+    cache_states: set[str] = set()
+    inj_tokens: List[int] = []
+    for idx, r in enumerate(rows):
+        ctx = f"npu.{candidate_case}[{idx}]"
+        if not isinstance(r, dict):
+            raise ValueError(f"{ctx} is not an object")
+        stats = r.get("tripi_stats")
+        if not isinstance(stats, dict):
+            raise ValueError(f"Missing tripi_stats in {ctx}")
+        _require_pos_finite_float(stats, "ttft_ms", ctx=f"{ctx}.tripi_stats")
+        _require_pos_finite_float(stats, "decode_tps", ctx=f"{ctx}.tripi_stats")
+        if r.get("injection_ok") is not True:
+            raise ValueError(f"{ctx} missing injection_ok=true (cannot verify latent injection)")
+        route = str(r.get("execution_route") or "")
+        if route not in _VERIFIED_INJECTION_ROUTES:
+            raise ValueError(
+                f"{ctx} execution_route={route!r} is not a verified injection route "
+                f"(expected one of {sorted(_VERIFIED_INJECTION_ROUTES)})"
+            )
+        if str(r.get("scope") or "") != expected_scope:
+            raise ValueError(f"{ctx} scope={r.get('scope')!r} != expected '{expected_scope}'")
+        if str(r.get("profile") or "") != expected_profile:
+            raise ValueError(f"{ctx} profile={r.get('profile')!r} != expected '{expected_profile}'")
+        n_tok = _require_nonneg_int(r, "injected_tokens", ctx=ctx)
+        if n_tok <= 0:
+            raise ValueError(f"{ctx}.injected_tokens must be > 0, got {n_tok}")
+        inj_tokens.append(n_tok)
+        cstate = str(r.get("cache_state") or "")
+        if cstate not in _VALID_CACHE_STATES:
+            raise ValueError(f"{ctx} cache_state={cstate!r} must be in {sorted(_VALID_CACHE_STATES)}")
+        cache_states.add(cstate)
+        mid = str(r.get("model_identity") or "").strip()
+        if not mid:
+            raise ValueError(f"{ctx} missing non-empty model_identity")
+        model_ids.add(mid)
+
+    return {
+        "status": "verified_injected",
+        "candidate_case": candidate_case,
+        "scope": expected_scope,
+        "profile": expected_profile,
+        "n_rows": len(rows),
+        "injected_tokens_min": min(inj_tokens),
+        "injected_tokens_max": max(inj_tokens),
+        "cache_states": sorted(cache_states),
+        "model_identities": sorted(model_ids),
+    }
+
+
+def _classify_npu_evidence_status(
+    npu_report: Optional[Dict[str, Any]],
+    *,
+    candidate_case: str,
+    has_override: bool,
+) -> str:
+    if has_override:
+        return "manual_override"
+    if npu_report is None:
+        return "missing"
+    if "query_only" in candidate_case.lower():
+        return "proxy_only"
+    cases = (
+        npu_report["npu_calib"].get("cases")
+        if isinstance(npu_report.get("npu_calib"), dict)
+        else npu_report.get("cases")
+    )
+    rows = cases.get(candidate_case) if isinstance(cases, dict) else None
+    if not isinstance(rows, list) or not rows:
+        return "unverified"
+    for r in rows:
+        if not isinstance(r, dict):
+            return "unverified"
+        if r.get("execution_route") == "query_only":
+            return "proxy_only"
+        if (
+            r.get("injection_ok") is not True
+            or str(r.get("execution_route") or "") not in _VERIFIED_INJECTION_ROUTES
+            or not r.get("scope")
+            or not r.get("profile")
+            or not isinstance(r.get("injected_tokens"), int)
+            or isinstance(r.get("injected_tokens"), bool)
+            or int(r.get("injected_tokens", 0)) <= 0
+            or str(r.get("cache_state") or "") not in _VALID_CACHE_STATES
+            or not str(r.get("model_identity") or "").strip()
+        ):
+            return "unverified"
+    return "verified_injected"
+
+
 def build_qualification_input(
     *,
     candidate_name: str,
@@ -348,6 +682,10 @@ def build_qualification_input(
     report_only: bool = False,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Build `A2QualificationInput` JSON dict + extraction provenance metadata."""
+    if suite2_arm.startswith("locked_control_"):
+        raise ValueError(
+            f"Control arm '{suite2_arm}' is never eligible for qualification"
+        )
     s2_container, s2 = _extract_suite2_arm(suite2_report, suite2_arm)
     n_queries = _require_nonneg_int(s2, "n_queries", ctx=f"suite2.{suite2_arm}")
     if n_queries <= 0:
@@ -504,6 +842,12 @@ def build_qualification_input(
         "warm_ttft_speedup": float(warm_ttft_speedup),
         "greedy_tps": float(greedy_tps),
     }
+    has_npu_override = (warm_ttft_speedup_override is not None) or (greedy_tps_override is not None)
+    npu_ev_status = _classify_npu_evidence_status(
+        npu_report,
+        candidate_case=candidate_npu_case,
+        has_override=has_npu_override,
+    )
     meta = {
         "suite2_arm": suite2_arm,
         "suite2_n_queries": n_queries,
@@ -512,6 +856,7 @@ def build_qualification_input(
         "invalid_citations_source": inv_source,
         "baseline_npu_case": baseline_npu_case if npu_report is not None else None,
         "candidate_npu_case": candidate_npu_case if npu_report is not None else None,
+        "npu_evidence_status": npu_ev_status,
     }
     return payload, meta
 
@@ -545,6 +890,8 @@ def render_verdict_markdown(verdict: Dict[str, Any]) -> str:
         f"- **Suite 1 Arm:** `{verdict['provenance']['suite1_arm']}`",
         f"- **Metrics Source:** `{verdict['provenance']['metrics_source']}`",
         f"- **Invalid Citations Source:** `{verdict['provenance']['invalid_citations_source']}`",
+        f"- **Evidence Status:** `{verdict['provenance'].get('evidence_status', 'legacy_unmanifested')}`",
+        f"- **NPU Evidence Status:** `{verdict['provenance'].get('npu_evidence_status', 'unknown')}`",
         "",
         "| Gate | Passed | Actual | Threshold |",
         "| --- | --- | --- | --- |",
@@ -577,6 +924,13 @@ def run_pipeline(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     gencap_report = json.loads(args.gencap_report.read_text(encoding="utf-8"))
     npu_report = json.loads(args.npu_report.read_text(encoding="utf-8")) if args.npu_report else None
 
+    manifest_verification: Optional[Dict[str, Any]] = None
+    npu_verification: Optional[Dict[str, Any]] = None
+    qual_manifest_path = getattr(args, "qualification_manifest", None)
+    require_verified_npu = bool(getattr(args, "require_verified_npu", False))
+
+    if qual_manifest_path is not None and not args.traces_jsonl:
+        raise ValueError("--qualification-manifest requires --traces-jsonl for identity & eligibility checks")
     if args.strict_promotion and not args.traces_jsonl:
         raise ValueError("--strict-promotion requires --traces-jsonl for bootstrap participation checks")
     traces_by_arm = None
@@ -606,6 +960,43 @@ def run_pipeline(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                     f"Strict promotion trace alignment failed for '{args.suite2_arm}': {comp}"
                 )
 
+    if qual_manifest_path is not None:
+        manifest = json.loads(qual_manifest_path.read_text(encoding="utf-8"))
+        assert traces_by_arm is not None
+        manifest_verification = validate_qualification_manifest(
+            manifest,
+            suite2_report=suite2_report,
+            traces_by_arm=traces_by_arm,
+            candidate_arm=args.suite2_arm,
+            baseline_arm=args.baseline_arm,
+        )
+        npu_pin = manifest.get("npu")
+        if isinstance(npu_pin, dict) or require_verified_npu:
+            if args.warm_ttft_speedup is not None or args.greedy_tps is not None:
+                raise ValueError(
+                    "Manual --warm-ttft-speedup / --greedy-tps overrides are forbidden for verified NPU promotion"
+                )
+            if npu_report is None:
+                raise ValueError("--npu-report is required for verified NPU promotion")
+            exp_scope = str(
+                (npu_pin or {}).get("scope")
+                or (manifest.get("candidate") or {}).get("scope")
+                or ""
+            )
+            exp_profile = str((npu_pin or {}).get("profile") or "")
+            if not exp_scope or not exp_profile:
+                raise ValueError(
+                    "Manifest must specify npu.scope (or candidate.scope) and npu.profile for verified NPU promotion"
+                )
+            npu_verification = validate_injected_npu_measurements(
+                npu_report,
+                candidate_case=args.candidate_npu_case,
+                expected_scope=exp_scope,
+                expected_profile=exp_profile,
+            )
+    elif require_verified_npu:
+        raise ValueError("--require-verified-npu requires --qualification-manifest specifying expected scope and profile")
+
     qual_input, provenance = build_qualification_input(
         candidate_name=args.candidate_name,
         suite2_report=suite2_report,
@@ -621,6 +1012,18 @@ def run_pipeline(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         traces_by_arm=traces_by_arm,
         report_only=args.report_only,
     )
+    if manifest_verification is not None:
+        provenance["manifest_verification"] = manifest_verification
+        provenance["evidence_status"] = (
+            "evidence_verified_with_npu"
+            if npu_verification is not None
+            else "manifest_verified_legacy_npu"
+        )
+    else:
+        provenance["evidence_status"] = "legacy_unmanifested"
+    if npu_verification is not None:
+        provenance["npu_verification"] = npu_verification
+        provenance["npu_evidence_status"] = "verified_injected"
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     input_path = args.output_dir / "a2_qualification_input.json"
@@ -682,6 +1085,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--traces-jsonl", type=Path, action="append", default=[])
     p.add_argument("--baseline-arm", default="locked_arm1_prompt_text_rag")
     p.add_argument("--strict-promotion", action="store_true")
+    p.add_argument("--qualification-manifest", type=Path, default=None)
+    p.add_argument("--require-verified-npu", action="store_true")
     p.add_argument("--mindfall-runtime", type=Path, default=None)
     p.add_argument("--report-only", action="store_true")
     p.add_argument("--output-dir", type=Path, required=True)

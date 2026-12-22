@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import json
 import math
 import re
@@ -710,13 +711,16 @@ def _generate_with_scope_kv(
     return_details: bool = False,
     sliding_doc_logit_bias: Optional[float] = None,
     layer_bits_override: Optional[Dict[int, int]] = None,
+    value_permutation: Optional[Sequence[int]] = None,
 ) -> Any:
-    from approach2_p58_mongrel_kv import quantize_pages_per_layer
+    from approach2_p58_mongrel_kv import quantize_pages_per_layer, shuffle_kv_values
 
     if layer_bits_override:
         pages = quantize_pages_per_layer(pages_raw, scope_layers, quant_bits, layer_bits_override)
     else:
         pages = _quantize_pages(pages_raw, scope_layers, quant_bits)
+    if value_permutation is not None:
+        pages = shuffle_kv_values(pages, scope_layers, value_permutation)
     controller.set_concat_kv(
         pages,
         scope_layers,
@@ -1816,6 +1820,9 @@ def _run_locked_120_suite(
     checkpoint_every: int = 20,
     micro_manifest_tokens: Optional[Sequence[int]] = None,
     micro_manifest_controls: bool = False,
+    shuffle_kv_values_control: bool = False,
+    seed: int = 42,
+    report_provenance: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     resolved_scopes: List[str] = []
     for raw_sk in (suite2_scopes if suite2_scopes else [scope_name]):
@@ -1861,6 +1868,8 @@ def _run_locked_120_suite(
         max_mm = max(mm_budgets)
         arms_cfg.append((f"locked_arm6_header_only_mm{max_mm}", f"header_only_mm:{max_mm}", 16, primary_scope_key, None, None))
         arms_cfg.append((f"locked_arm6_mkv_{primary_scope_key}_irrel_mm{max_mm}_bf16", f"mongrel_kv_irrel_mm:{max_mm}", 16, primary_scope_key, None, None))
+    if shuffle_kv_values_control:
+        arms_cfg.append((f"locked_control_mongrel_kv_{primary_scope_key}_int8_shuffled_v", "mongrel_kv_shuffled_v", 8, primary_scope_key, None, None))
     arm_names_seen: set[str] = set()
     for a_entry in arms_cfg:
         if a_entry[0] in arm_names_seen:
@@ -1949,6 +1958,49 @@ def _run_locked_120_suite(
         if dev.type == "cuda" and torch.cuda.is_available():
             torch.cuda.synchronize(dev)
 
+    def _sha256_path_if_exists(p: Path) -> Optional[str]:
+        if not p.is_file():
+            return None
+        h = hashlib.sha256()
+        with p.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    canonical_qids = sorted({str(item["id"]) for item in prepared})
+    query_ids_sha256 = hashlib.sha256(
+        json.dumps(canonical_qids, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    arm_configs_meta: Dict[str, Dict[str, Any]] = {}
+    for a_name, a_mode, a_bits, a_sk, _a_bias, a_lb in arms_cfg:
+        s_layers = SCOPE_LAYERS[a_sk]
+        l_bits = (
+            {str(int(li)): int(a_lb.get(int(li), a_bits)) for li in s_layers}
+            if a_lb
+            else {str(int(li)): int(a_bits) for li in s_layers}
+        )
+        arm_configs_meta[a_name] = {
+            "scope": a_sk,
+            "quant_bits": int(a_bits),
+            "layer_bits": l_bits,
+            "is_control": bool(a_name.startswith("locked_control_")),
+            "arm_mode": a_mode,
+        }
+    provenance_obj: Dict[str, Any] = {
+        "query_ids_sha256": query_ids_sha256,
+        "expected_queries": len(prepared),
+        "corpus_sha256": _sha256_path_if_exists(corpus_path),
+        "scope": primary_scope_key,
+        "max_new_tokens": int(max_new_tokens),
+        "use_chat_template": bool(use_chat_template),
+        "greedy": True,
+        "shuffle_kv_values_control": bool(shuffle_kv_values_control),
+        "seed": int(seed),
+        "arm_configs": arm_configs_meta,
+    }
+    if report_provenance:
+        provenance_obj.update(report_provenance)
+
     stop_ids_used = sorted(resolve_eos_token_ids(base_model, tokenizer))
     out: Dict[str, Any] = {
         "top_k": top_k,
@@ -1964,12 +2016,16 @@ def _run_locked_120_suite(
         "constrain_citations": bool(constrain_citations),
         "micro_manifest_tokens": mm_budgets,
         "micro_manifest_controls": bool(micro_manifest_controls),
+        "shuffle_kv_values_control": bool(shuffle_kv_values_control),
+        "provenance": provenance_obj,
         "mean_retrieval_ms": round(sum(x["retrieval_ms"] for x in prepared) / max(1, len(prepared)), 2),
         "mean_original_doc_tokens": round(sum(x["original_doc_tokens"] for x in prepared) / max(1, len(prepared)), 1),
         "mean_retained_doc_tokens": round(sum(x["retained_doc_tokens"] for x in prepared) / max(1, len(prepared)), 1),
         "truncated_query_count": sum(1 for x in prepared if x["was_truncated"]),
         "arms": {},
     }
+
+    acc_kv_ctrl_skipped: Dict[str, int] = {a[0]: 0 for a in arms_cfg}
 
     acc_scores: Dict[str, List[Dict[str, Any]]] = {a[0]: [] for a in arms_cfg}
     acc_diags: Dict[str, List[Dict[str, Any]]] = {a[0]: [] for a in arms_cfg}
@@ -2007,6 +2063,8 @@ def _run_locked_120_suite(
                 2,
             )
             summ["channel_counts"] = dict(acc_channels[a_name])
+            if a_name.startswith("locked_control_") and acc_kv_ctrl_skipped.get(a_name, 0) > 0:
+                summ["kv_control_skipped_short_doc_count"] = int(acc_kv_ctrl_skipped[a_name])
             if constrain_citations and acc_scores_raw[a_name]:
                 raw_s = _summarize_locked_scores(
                     a_name,
@@ -2111,6 +2169,7 @@ def _run_locked_120_suite(
             routing_reason = arm_mode
             gate_diag: Optional[Dict[str, Any]] = None
             gen_details: Dict[str, Any] = {}
+            kv_control_meta: Optional[Dict[str, Any]] = None
             if arm_mode == "mem_off":
                 controller.set_off()
                 if use_chat_template:
@@ -2192,6 +2251,62 @@ def _run_locked_120_suite(
                 if q_bits == 16 and arm_scope_key == primary_scope_key and arm_sliding_bias is None and arm_layer_bits is None:
                     cached_mkv_bf16 = (pred, gen_ms, gen_details)
                 ch = arm_name.removeprefix("locked_")
+            elif arm_mode == "mongrel_kv_shuffled_v":
+                from approach2_p58_mongrel_kv import build_kv_value_permutation
+
+                assert pages_raw is not None
+                if d_len < 2:
+                    controller.set_off()
+                    if use_chat_template:
+                        _, raw_ids = build_paired_chat_token_ids(tokenizer, "", q_txt)
+                    else:
+                        raw_ids = tokenizer(_build_question_prompt(q_txt), add_special_tokens=True).input_ids
+                    p_ids = torch.tensor([raw_ids], dtype=torch.long, device=device)
+                    _sync_cuda_if_needed(device)
+                    t_g0 = time.perf_counter()
+                    pred, _logits, gen_details = greedy_generate_with_mongrel_kv(
+                        base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens, return_details=True
+                    )
+                    _sync_cuda_if_needed(device)
+                    gen_ms = (time.perf_counter() - t_g0) * 1000.0
+                    ch = "shuffled_v_skipped_short_doc"
+                    routing_reason = "doc_len_lt_2"
+                    acc_kv_ctrl_skipped[arm_name] += 1
+                    kv_control_meta = {
+                        "kv_control": "shuffled_v",
+                        "kv_control_skipped_short_doc": True,
+                        "kv_control_seed": int(seed),
+                        "kv_control_doc_len": int(d_len),
+                    }
+                else:
+                    kv_ms = kv_ms_by_scope.get(arm_scope_key, 0.0)
+                    v_perm = build_kv_value_permutation(d_len, query_id=str(item["id"]), seed=int(seed))
+                    _sync_cuda_if_needed(device)
+                    t_g0 = time.perf_counter()
+                    pred, gen_details = _generate_with_scope_kv(
+                        base_model=base_model,
+                        controller=controller,
+                        tokenizer=tokenizer,
+                        pages_raw=pages_raw,
+                        doc_len=d_len,
+                        q_ids=paired_q_ids,
+                        scope_layers=arm_scope_layers,
+                        quant_bits=q_bits,
+                        device=device,
+                        max_new_tokens=max_new_tokens,
+                        return_details=True,
+                        value_permutation=v_perm,
+                    )
+                    _sync_cuda_if_needed(device)
+                    gen_ms = (time.perf_counter() - t_g0) * 1000.0
+                    ch = "control_shuffled_v"
+                    routing_reason = "kv_value_derangement"
+                    kv_control_meta = {
+                        "kv_control": "shuffled_v",
+                        "kv_control_seed": int(seed),
+                        "kv_control_doc_len": int(d_len),
+                        "kv_control_fixed_points": 0,
+                    }
             elif arm_mode.startswith("mongrel_kv_mm:") or arm_mode.startswith("mongrel_kv_irrel_mm:") or arm_mode.startswith("header_only_mm:"):
                 mm_tag, mm_tok_s = arm_mode.split(":", 1)
                 mm_budget = int(mm_tok_s)
@@ -2403,6 +2518,8 @@ def _run_locked_120_suite(
                 "prediction": pred_out,
                 "score": sc,
             }
+            if kv_control_meta is not None:
+                tr_row.update(kv_control_meta)
             if constrain_citations:
                 tr_row["prediction_raw"] = pred
                 tr_row["diagnostics_raw"] = diag_raw
@@ -2744,6 +2861,17 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             checkpoint_every=int(args.suite2_checkpoint_every),
             micro_manifest_tokens=_parse_positive_int_list(args.suite2_micro_manifest_tokens),
             micro_manifest_controls=bool(args.suite2_micro_manifest_controls),
+            shuffle_kv_values_control=bool(args.suite2_shuffle_kv_values),
+            seed=int(args.seed),
+            report_provenance={
+                "model": args.model,
+                "adapter_sha256": adapter_meta["adapter_sha256"] if adapter_meta else None,
+                "dataset_sha256": (
+                    hashlib.sha256(Path(args.locked_eval).read_bytes()).hexdigest()
+                    if Path(args.locked_eval).is_file()
+                    else None
+                ),
+            },
         )
         report["status"] = "ok"
         report["elapsed_s"] = round(time.time() - t0, 1)
@@ -2933,6 +3061,17 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             checkpoint_every=int(args.suite2_checkpoint_every),
             micro_manifest_tokens=_parse_positive_int_list(args.suite2_micro_manifest_tokens),
             micro_manifest_controls=bool(args.suite2_micro_manifest_controls),
+            shuffle_kv_values_control=bool(args.suite2_shuffle_kv_values),
+            seed=int(args.seed),
+            report_provenance={
+                "model": args.model,
+                "adapter_sha256": adapter_meta["adapter_sha256"] if adapter_meta else None,
+                "dataset_sha256": (
+                    hashlib.sha256(Path(args.locked_eval).read_bytes()).hexdigest()
+                    if Path(args.locked_eval).is_file()
+                    else None
+                ),
+            },
         )
         report["elapsed_s"] = round(time.time() - t0, 1)
         _write_report_atomic(out_dir, report)
@@ -2999,6 +3138,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite2-constrain-citations", action="store_true", help="Apply fail-closed comma-group & attribute-header citation constraint against retained authorized IDs, logging raw & constrained metrics")
     p.add_argument("--suite2-micro-manifest-tokens", default="", help="Comma-separated Idea #1 exact-symbol micro-manifest token budgets (e.g. '32,64')")
     p.add_argument("--suite2-micro-manifest-controls", action="store_true", help="Add header-only and irrelevant-header causal control arms for the largest --suite2-micro-manifest-tokens budget")
+    p.add_argument("--suite2-shuffle-kv-values", action="store_true", help="Add opt-in causal shuffled-V KV association negative control arm (INT8 primary scope)")
     p.add_argument("--suite2-max-examples", type=int, default=0, help="Optional cap on Suite 2 queries (0 = all)")
     p.add_argument("--suite2-checkpoint-every", type=int, default=20, help="Write atomic partial report/traces every N queries (0 disables)")
     p.add_argument("--suite2-hf-oracle", action="store_true", help="Add native HF model.generate parity oracle arm in Suite 2")

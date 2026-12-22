@@ -32,6 +32,7 @@ Zero-Python-on-MongrelDB contract: flat JSONL + pt + JSON report.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import random
@@ -145,6 +146,81 @@ def parse_layer_bits_spec(spec: str) -> Dict[int, int]:
         if bits not in (4, 8, 16):
             raise ValueError(f"Layer {lid} bits={bits} must be in {{4, 8, 16}}")
         out[lid] = bits
+    return out
+
+
+def build_kv_value_permutation(
+    doc_len: int,
+    *,
+    query_id: str,
+    seed: int,
+) -> List[int]:
+    """Build a deterministic SHA-256-seeded derangement over document positions.
+
+    Never touches Python's global RNG. For `doc_len >= 2`, constructs a single
+    shuffled cycle so every position moves (0 fixed points).
+    """
+    n = int(doc_len)
+    if n < 0:
+        raise ValueError(f"doc_len must be >= 0, got {n}")
+    if n == 0:
+        return []
+    if n == 1:
+        return [0]
+    digest = hashlib.sha256(
+        f"mindfall_kv_shuffle_v1:{int(seed)}:{query_id}".encode("utf-8")
+    ).digest()
+    local_rng = random.Random(int.from_bytes(digest[:8], "big"))
+    order = list(range(n))
+    local_rng.shuffle(order)
+    perm = [0] * n
+    for i in range(n):
+        perm[order[i]] = order[(i + 1) % n]
+    return perm
+
+
+def shuffle_kv_values(
+    pages: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
+    scope_layers: Sequence[int],
+    permutation: Sequence[int],
+) -> Dict[int, Tuple[torch.Tensor, torch.Tensor]]:
+    """Permute V along the document sequence axis (`dim=-2`) while leaving K fixed.
+
+    Preserves K, post-RoPE positions, value multisets, and attention workload
+    while destroying key/value association. Does not mutate `pages` or tensors.
+    """
+    perm_list = [int(p) for p in permutation]
+    n = len(perm_list)
+    if n < 2:
+        raise ValueError(f"KV value derangement requires length >= 2, got {n}")
+    if sorted(perm_list) != list(range(n)):
+        raise ValueError("KV value permutation must be a bijection over [0, doc_len)")
+    if any(p == i for i, p in enumerate(perm_list)):
+        raise ValueError("KV value permutation must be a derangement (0 fixed points)")
+
+    scope_set = {int(li) for li in scope_layers}
+    missing = [li for li in sorted(scope_set) if li not in pages]
+    if missing:
+        raise ValueError(f"Missing scope layers in KV pages for shuffle_kv_values: {missing}")
+
+    out: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+    for li, (k_t, v_t) in pages.items():
+        li_i = int(li)
+        if li_i not in scope_set:
+            out[li_i] = (k_t, v_t)
+            continue
+        if k_t.ndim != 4 or v_t.ndim != 4:
+            raise ValueError(
+                f"Expected 4D [B, H, S, D] KV tensors for layer {li_i}, got K={tuple(k_t.shape)}, V={tuple(v_t.shape)}"
+            )
+        if int(k_t.shape[-2]) != n or int(v_t.shape[-2]) != n:
+            raise ValueError(
+                f"KV seq_len mismatch for layer {li_i}: K={int(k_t.shape[-2])}, V={int(v_t.shape[-2])}, perm={n}"
+            )
+        if not torch.isfinite(k_t).all() or not torch.isfinite(v_t).all():
+            raise ValueError(f"Non-finite KV tensor encountered in layer {li_i}")
+        perm_t = torch.tensor(perm_list, dtype=torch.long, device=v_t.device)
+        out[li_i] = (k_t, v_t.index_select(-2, perm_t))
     return out
 
 

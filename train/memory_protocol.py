@@ -764,6 +764,11 @@ def format_mem_result(
         kind = xml_escape_attr(item.get("memory_kind", ""))
         repo = xml_escape_attr(item.get("repo_id", ""))
         valid_from = xml_escape_attr(item.get("valid_from_ts", 0))
+        if "state" not in item or item["state"] is None:
+            raw_state = ""
+        else:
+            raw_state = str(item["state"])
+        state = xml_escape_attr(raw_state)
         score = float(item.get("_score", item.get("score", 0.0)))
         content = str(item.get("content", "")).strip()
         if compact_tokens > 0:
@@ -773,7 +778,7 @@ def format_mem_result(
         content = sanitize_evidence_body(content)
         header = (
             f'[mem:{mid} kind="{kind}" symbol="{symbol}" '
-            f'repo="{repo}" valid_from="{valid_from}" score="{score:.4f}"]'
+            f'repo="{repo}" valid_from="{valid_from}" state="{state}" score="{score:.4f}"]'
         )
         lines.append(f"{header}\n{content}\n[/mem:{mid}]")
     lines.append("</mem_result>")

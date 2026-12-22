@@ -475,6 +475,7 @@ pub struct QueryTraceMetrics {
 pub struct CitedHit {
     pub id: i64,
     pub repo_id: i64,
+    pub state: String,
     pub memory_kind: String,
     pub symbol_path: String,
     pub valid_from_ts: i64,
@@ -559,12 +560,13 @@ impl ProtocolOutcome {
                     }
                     let _ = writeln!(
                         out,
-                        "[mem:{} kind=\"{}\" symbol=\"{}\" repo=\"{}\" valid_from=\"{}\" score=\"{:.4}\"]",
+                        "[mem:{} kind=\"{}\" symbol=\"{}\" repo=\"{}\" valid_from=\"{}\" state=\"{}\" score=\"{:.4}\"]",
                         hit.id,
                         xml_escape_attr(&hit.memory_kind),
                         xml_escape_attr(&hit.symbol_path),
                         hit.repo_id,
                         hit.valid_from_ts,
+                        xml_escape_attr(&hit.state),
                         hit.score
                     );
                     if let Some(ref gs) = hit.graph_summary {
@@ -2555,6 +2557,39 @@ impl<'a> ProtocolExecutor<'a> {
         Ok(outcome)
     }
 
+    fn resolve_authorized_active_head(&self, existing: &MemoryRecord) -> Result<Option<i64>> {
+        let mut visited = HashSet::new();
+        visited.insert(existing.id);
+        let mut next_opt = existing.superseded_by;
+        for _ in 0..64 {
+            let Some(next_id) = next_opt else {
+                break;
+            };
+            if !visited.insert(next_id) {
+                break;
+            }
+            let Some(rec) = self.store.get_memory(next_id)? else {
+                break;
+            };
+            // Fail closed: never leak successor IDs across tenants, unauthorized repos,
+            // or even another authorized repo crossing the original record's lineage.
+            if rec.tenant_id != self.ctx.tenant_id
+                || rec.repo_id != existing.repo_id
+                || !self.ctx.is_repo_authorized(rec.repo_id)
+            {
+                break;
+            }
+            if rec.state == "active" {
+                return Ok(Some(rec.id));
+            }
+            if rec.state != "superseded" {
+                break;
+            }
+            next_opt = rec.superseded_by;
+        }
+        Ok(None)
+    }
+
     fn exec_supersede(&self, s: &MemSupersedeOp) -> Result<ProtocolOutcome> {
         let existing = self
             .store
@@ -2572,6 +2607,19 @@ impl<'a> ProtocolExecutor<'a> {
             return Err(MindfallError::Authorization(format!(
                 "repository {} is not authorized to supersede memory {}",
                 existing.repo_id, s.target_id
+            )));
+        }
+
+        if existing.state != "active" {
+            if let Some(head_id) = self.resolve_authorized_active_head(&existing)? {
+                return Err(MindfallError::Validation(format!(
+                    "cannot supersede non-active memory {} (state='{}'); active head is id={head_id}; verify with <mem_query> before <mem_supersede id=\"{head_id}\">",
+                    s.target_id, existing.state
+                )));
+            }
+            return Err(MindfallError::Validation(format!(
+                "cannot supersede non-active memory {} (state='{}')",
+                s.target_id, existing.state
             )));
         }
 
@@ -2679,6 +2727,7 @@ fn cited_from_record(rec: &MemoryRecord, score: f64) -> CitedHit {
     CitedHit {
         id: rec.id,
         repo_id: rec.repo_id,
+        state: rec.state.clone(),
         memory_kind: rec.memory_kind.clone(),
         symbol_path: rec.symbol_path.clone(),
         valid_from_ts: rec.valid_from_ts,
@@ -3050,4 +3099,65 @@ pub fn format_match_centered_excerpt(
     }
 
     out_lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use tempfile::tempdir;
+
+    #[test]
+    fn resolve_authorized_active_head_refuses_cross_repo_link_even_if_both_repos_authorized() {
+        let dir = tempdir().unwrap();
+        let store = MindfallStore::create(dir.path(), 8).unwrap();
+        let id_repo1 = store.next_memory_id();
+        let id_repo2 = store.next_memory_id();
+        store
+            .insert_memory(&MemoryInput {
+                id: id_repo2,
+                tenant_id: 1,
+                repo_id: 2,
+                state: "active".into(),
+                memory_kind: "note".into(),
+                origin_lineage_id: 2,
+                symbol_path: "other".into(),
+                content: "repo2 head".into(),
+                dense_vec: None,
+                sparse_terms: vec![(1, 1.0)],
+                valid_from_ts: 20,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 20,
+                superseded_by: None,
+            })
+            .unwrap();
+        let mut ctx = ProtocolContext {
+            tenant_id: 1,
+            default_repo_id: 1,
+            allowed_repos: Some(HashSet::from([1, 2])),
+            now_ns: 30,
+            ..ProtocolContext::default()
+        };
+        ctx.allowed_repos = Some(HashSet::from([1, 2]));
+        let exec = ProtocolExecutor::new(&store, None, ctx);
+        let stale_repo1 = MemoryRecord {
+            id: id_repo1,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "superseded".into(),
+            memory_kind: "note".into(),
+            origin_lineage_id: 1,
+            symbol_path: "p".into(),
+            content: "old".into(),
+            valid_from_ts: 10,
+            valid_to_ts: 19,
+            ingested_at: 10,
+            superseded_by: Some(id_repo2),
+        };
+        assert_eq!(
+            exec.resolve_authorized_active_head(&stale_repo1).unwrap(),
+            None,
+            "cross-repo successor must NOT be hinted even when both repos are authorized"
+        );
+    }
 }

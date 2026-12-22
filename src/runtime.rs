@@ -3232,22 +3232,47 @@ pub fn interval_overlap_us(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -
 /// Conservative word-boundary detector for explicit memory-mutation intent in a user prompt.
 /// Used by `RuntimeConfig::strict_write_intent` to block spurious `<mem_write>`,
 /// `<mem_supersede>`, and `<mem_retire>` emissions on pure read/lookup prompts.
-pub fn prompt_has_write_intent(prompt: &str) -> bool {
-    let words: Vec<String> = prompt
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '\''))
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
-    if words.is_empty() {
-        return false;
+fn split_intent_clauses(prompt: &str) -> Vec<&str> {
+    let mut clauses = Vec::new();
+    let bytes = prompt.as_bytes();
+    let mut start = 0usize;
+    for (idx, ch) in prompt.char_indices() {
+        let is_split = match ch {
+            '?' | '!' | '\n' | ';' => true,
+            '.' => match bytes.get(idx + 1) {
+                None => true,
+                Some(&b) if b.is_ascii_whitespace() => true,
+                Some(b')' | b']' | b'"' | b'\'') => {
+                    bytes.get(idx + 2).is_none_or(|b2| b2.is_ascii_whitespace())
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if is_split {
+            clauses.push(&prompt[start..idx]);
+            start = idx + ch.len_utf8();
+        }
     }
+    if start < prompt.len() {
+        clauses.push(&prompt[start..]);
+    }
+    clauses
+}
 
+pub fn prompt_has_write_intent(prompt: &str) -> bool {
     const NEGATIONS: &[&str] = &["not", "don't", "dont", "never", "without", "no", "avoid"];
     const NOUN_MODIFIERS: &[&str] = &[
         "the", "a", "an", "any", "this", "that", "old", "previous", "prior", "stored", "saved",
         "latest", "active", "existing", "last", "new",
     ];
-    const EXPLICIT_VERBS: &[&str] = &[
+    const INFO_STARTERS: &[&str] = &[
+        "what", "how", "why", "when", "where", "which", "who", "did", "does", "do", "is", "are",
+        "was", "were", "can", "could", "would", "will", "should", "have", "has", "show", "explain",
+        "describe", "list", "tell", "find", "search", "read",
+    ];
+    const POLITE_AUX: &[&str] = &["can", "could", "would", "will"];
+    const POLITE_MUT_VERBS: &[&str] = &[
         "remember",
         "save",
         "store",
@@ -3261,57 +3286,186 @@ pub fn prompt_has_write_intent(prompt: &str) -> bool {
         "forget",
         "retire",
         "delete",
+        "record",
+        "correct",
+        "change",
+        "switch",
+        "deprecate",
+        "modify",
+        "set",
+        "add",
+        "keep",
+        "note",
+    ];
+    const DIRECT_MUT_VERBS: &[&str] = &[
+        "remember",
+        "save",
+        "store",
+        "persist",
+        "memorize",
+        "write",
+        "update",
+        "supersede",
+        "replace",
+        "overwrite",
+        "forget",
+        "retire",
+        "delete",
+        "record",
+        "correct",
+        "correction",
+        "change",
+        "switch",
+        "deprecate",
+        "modify",
+    ];
+    const PAST_CHANGE_VERBS: &[&str] = &[
+        "changed",
+        "moved",
+        "switched",
+        "updated",
+        "replaced",
+        "renamed",
+        "modified",
+        "corrected",
+        "superseded",
     ];
 
-    for (i, word) in words.iter().enumerate() {
-        let is_verb = EXPLICIT_VERBS.contains(&word.as_str());
-        let is_record_cmd = word == "record";
-        let is_note_phrase = word == "note"
-            && words
-                .get(i + 1)
-                .is_some_and(|next| matches!(next.as_str(), "that" | "this"));
-        let is_keep_in_mind = word == "keep"
-            && words.get(i + 1).map(String::as_str) == Some("in")
-            && words.get(i + 2).map(String::as_str) == Some("mind");
-        let is_add_memory = word == "add"
-            && words
-                .get(i + 1)
-                .is_some_and(|n| matches!(n.as_str(), "a" | "to" | "this"))
-            && words
-                .get(i + 2)
-                .is_some_and(|n| matches!(n.as_str(), "memory" | "note" | "fact"));
-
-        if !(is_verb || is_record_cmd || is_note_phrase || is_keep_in_mind || is_add_memory) {
+    let norm_prompt = prompt.replace('\u{2019}', "'");
+    for raw_seg in split_intent_clauses(&norm_prompt) {
+        let words: Vec<String> = raw_seg
+            .split(|c: char| {
+                !(c.is_ascii_alphanumeric()
+                    || c == '_'
+                    || c == '\''
+                    || c == '/'
+                    || c == '.'
+                    || c == '-')
+            })
+            .map(|s| s.trim_matches('.'))
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        if words.is_empty() {
             continue;
         }
 
-        // Skip negated phrases like "do not save", "don't write", "never store".
-        let prev_window_start = i.saturating_sub(2);
-        if words[prev_window_start..i]
-            .iter()
-            .any(|p| NEGATIONS.contains(&p.as_str()))
+        // Unwrap leading "please" when inspecting the clause starter.
+        let eff_start = if words[0] == "please" && words.len() > 1 {
+            1
+        } else {
+            0
+        };
+        let eff_words = &words[eff_start..];
+        let mut is_polite_request = false;
+        let mut scan_start = 0usize;
+        if eff_words.len() >= 3
+            && POLITE_AUX.contains(&eff_words[0].as_str())
+            && eff_words[1] == "you"
         {
+            let verb_idx = if eff_words[2] == "please" && eff_words.len() >= 4 {
+                3
+            } else {
+                2
+            };
+            if POLITE_MUT_VERBS.contains(&eff_words[verb_idx].as_str()) {
+                is_polite_request = true;
+                scan_start = eff_start + verb_idx;
+            }
+        }
+
+        if !is_polite_request && INFO_STARTERS.contains(&eff_words[0].as_str()) {
             continue;
         }
 
-        // Skip "how to <verb>" / "how do i <verb>" instructional questions.
-        if i >= 2 && words[i - 2] == "how" && matches!(words[i - 1].as_str(), "to" | "do") {
-            continue;
-        }
-        if i >= 3 && words[i - 3] == "how" && words[i - 2] == "do" && words[i - 1] == "i" {
-            continue;
-        }
+        let has_mem_framing = words.iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "correction" | "stored" | "saved" | "preference" | "note" | "supersede" | "commit"
+            )
+        }) || words.windows(2).any(|w| w[0] == "in" && w[1] == "memory");
 
-        // Skip noun uses of "record" / "update" / "write" preceded by articles/modifiers
-        // (e.g., "the latest record", "the update loop").
-        if matches!(word.as_str(), "record" | "update" | "write" | "store")
-            && i > 0
-            && NOUN_MODIFIERS.contains(&words[i - 1].as_str())
-        {
-            continue;
-        }
+        for (i, word) in words.iter().enumerate().skip(scan_start) {
+            let is_direct = DIRECT_MUT_VERBS.contains(&word.as_str());
+            let is_past_change = PAST_CHANGE_VERBS.contains(&word.as_str());
+            let is_set_to = word == "set" && words.get(i + 2).map(String::as_str) == Some("to");
+            let is_note_phrase = word == "note"
+                && words
+                    .get(i + 1)
+                    .is_some_and(|next| matches!(next.as_str(), "that" | "this"));
+            let is_keep_in_mind = word == "keep"
+                && words.get(i + 1).map(String::as_str) == Some("in")
+                && words.get(i + 2).map(String::as_str) == Some("mind");
+            let is_add_memory = word == "add"
+                && words
+                    .get(i + 1)
+                    .is_some_and(|n| matches!(n.as_str(), "a" | "to" | "this"))
+                && words
+                    .get(i + 2)
+                    .is_some_and(|n| matches!(n.as_str(), "memory" | "note" | "fact"));
 
-        return true;
+            if !(is_direct
+                || is_past_change
+                || is_set_to
+                || is_note_phrase
+                || is_keep_in_mind
+                || is_add_memory)
+            {
+                continue;
+            }
+
+            // Skip discussion/copula subjects (e.g., "Delete is a dangerous operation.", "Overwrite is a dangerous operation.").
+            const COPULA_FOLLOWERS: &[&str] = &[
+                "is", "are", "was", "were", "can", "could", "would", "should", "may", "might",
+                "means", "causes",
+            ];
+            if is_direct
+                && words
+                    .get(i + 1)
+                    .is_some_and(|nxt| COPULA_FOLLOWERS.contains(&nxt.as_str()))
+            {
+                continue;
+            }
+
+            // Clause-wide negation scope (unless separated by a contrastive pivot like "but"/"instead").
+            const CONTRAST_PIVOTS: &[&str] = &["but", "instead", "rather"];
+            let mut negated = false;
+            for prev_w in &words[..i] {
+                if CONTRAST_PIVOTS.contains(&prev_w.as_str()) {
+                    negated = false;
+                } else if NEGATIONS.contains(&prev_w.as_str()) {
+                    negated = true;
+                }
+            }
+            if negated {
+                continue;
+            }
+
+            // Skip "how to <verb>" / "how do i <verb>" instructional questions.
+            if i >= 2 && words[i - 2] == "how" && matches!(words[i - 1].as_str(), "to" | "do") {
+                continue;
+            }
+            if i >= 3 && words[i - 3] == "how" && words[i - 2] == "do" && words[i - 1] == "i" {
+                continue;
+            }
+
+            // Past-tense state changes require explicit memory/correction framing in the same clause.
+            if is_past_change && !is_direct && !has_mem_framing {
+                continue;
+            }
+
+            // Skip noun uses preceded by articles/modifiers (e.g., "the latest record", "the latest change").
+            if matches!(
+                word.as_str(),
+                "record" | "update" | "write" | "store" | "change" | "correction" | "switch"
+            ) && i > 0
+                && NOUN_MODIFIERS.contains(&words[i - 1].as_str())
+            {
+                continue;
+            }
+
+            return true;
+        }
     }
     false
 }

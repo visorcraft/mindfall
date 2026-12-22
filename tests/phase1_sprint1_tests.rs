@@ -436,6 +436,7 @@ fn p14_session_store_isolation_warm_cold_ttl_lru_and_policy() {
 fn hit(id: i64, sym: &str, content: &str) -> CitedHit {
     CitedHit {
         id,
+        state: "active".into(),
         memory_kind: "code".into(),
         symbol_path: sym.into(),
         repo_id: 1,

@@ -1310,6 +1310,7 @@ fn p7_r9_regression_suite_legacy_repo_scip_guards_explore_budget_and_mcp() {
     let mut hits = vec![CitedHit {
         id: 2,
         repo_id: 2,
+        state: "active".into(),
         memory_kind: "code".into(),
         symbol_path: "src/a.rs".into(),
         valid_from_ts: 100,

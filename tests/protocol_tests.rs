@@ -289,6 +289,7 @@ fn test_evidence_body_sanitization_neutralizes_prompt_injection() {
         low_confidence: false,
         hits: vec![CitedHit {
             id: 7,
+            state: "active".into(),
             memory_kind: "note".into(),
             symbol_path: "src/evil.rs".into(),
             repo_id: 1,
@@ -316,5 +317,142 @@ fn test_evidence_body_sanitization_neutralizes_prompt_injection() {
     assert!(!xml.contains("<mem_noop"));
     assert!(!xml.contains("[mem:999]"));
     assert!(!xml.contains("[mem:77]"));
+    assert!(xml.contains("state=\"active\""));
     assert!(xml.contains("fn foo<T>(v: Vec<T>) -> bool { v.len() < 10 && arr[0] > 0 }"));
+}
+
+#[test]
+fn supersede_stale_target_hints_active_head_only_when_authorized() {
+    use mindfall::protocol::{parse_control_span, ProtocolContext, ProtocolExecutor};
+    use mindfall::schema::VALID_OPEN_END;
+    use mindfall::store::{MemoryInput, MindfallStore};
+    use mongreldb_core::EmbeddingProvider;
+    use std::collections::HashSet;
+
+    let dir = tempdir().unwrap();
+    let store = MindfallStore::create(dir.path(), 32).unwrap();
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+
+    let mk_input = |id: i64, tenant_id: i64, repo_id: i64, sym: &str, text: &str, ts: i64| {
+        let control = mongreldb_core::ExecutionControl::new(None);
+        let vec = embedder
+            .embed(mongreldb_core::EmbeddingRequest {
+                texts: &[text],
+                control: &control,
+                trace_id: "protocol-test",
+            })
+            .unwrap()
+            .vectors
+            .into_iter()
+            .next()
+            .unwrap();
+        MemoryInput {
+            id,
+            tenant_id,
+            repo_id,
+            state: "active".into(),
+            memory_kind: "config".into(),
+            origin_lineage_id: 1,
+            symbol_path: sym.into(),
+            content: text.into(),
+            dense_vec: Some(vec),
+            sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms(text, 1.0),
+            valid_from_ts: ts,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: ts,
+            superseded_by: None,
+        }
+    };
+
+    // 2-hop active chain: 1 -> 2 -> 3
+    let id1 = store.next_memory_id();
+    store
+        .insert_memory(&mk_input(id1, 1, 1, "cfg/port", "port=8080", 100))
+        .unwrap();
+    let id2 = store.next_memory_id();
+    store
+        .supersede_memory(id1, &mk_input(id2, 1, 1, "cfg/port", "port=8081", 200), 200)
+        .unwrap();
+    let id3 = store.next_memory_id();
+    store
+        .supersede_memory(id2, &mk_input(id3, 1, 1, "cfg/port", "port=9090", 300), 300)
+        .unwrap();
+
+    // Historical as_of hit emits state="superseded"; active query hit emits state="active".
+    let ctx_active = ProtocolContext {
+        tenant_id: 1,
+        default_repo_id: 1,
+        now_ns: 400,
+        ..ProtocolContext::default()
+    };
+    let exec_active = ProtocolExecutor::new(&store, Some(embedder.clone()), ctx_active.clone());
+    let active_op = parse_control_span("<mem_query mode=\"hybrid\">port</mem_query>").unwrap();
+    let active_xml = exec_active.execute(&active_op).unwrap().to_xml();
+    assert!(active_xml.contains("state=\"active\""));
+    let hist_op =
+        parse_control_span("<mem_query mode=\"as_of\" as_of=\"150\">port</mem_query>").unwrap();
+    let hist_xml = exec_active.execute(&hist_op).unwrap().to_xml();
+    assert!(hist_xml.contains("state=\"superseded\""));
+
+    // Stale target 1 -> hints active head 3 across 2 hops.
+    let sup1 = parse_control_span(&format!(
+        "<mem_supersede id=\"{id1}\">port=9999</mem_supersede>"
+    ))
+    .unwrap();
+    let err = exec_active.execute(&sup1).unwrap_err().to_string();
+    assert!(
+        err.contains(&format!("active head is id={id3}")),
+        "expected active head hint for {id3}, got: {err}"
+    );
+    assert!(err.contains(&format!("<mem_supersede id=\"{id3}\">")));
+
+    // Retired head omits active head hint.
+    store.retire_memory(id3, 350).unwrap();
+    let err_ret = exec_active.execute(&sup1).unwrap_err().to_string();
+    assert!(err_ret.contains("cannot supersede non-active memory"));
+    assert!(!err_ret.contains("active head is id="));
+
+    // Unauthorized repo must NOT leak successor ID.
+    let r2_old = store.next_memory_id();
+    store
+        .insert_memory(&mk_input(r2_old, 1, 9, "cfg/r", "v1", 700))
+        .unwrap();
+    let r2_new = store.next_memory_id();
+    store
+        .supersede_memory(r2_old, &mk_input(r2_new, 1, 9, "cfg/r", "v2", 800), 800)
+        .unwrap();
+    let mut ctx_restricted = ctx_active;
+    ctx_restricted.allowed_repos = Some(HashSet::from([1]));
+    let exec_restricted = ProtocolExecutor::new(&store, Some(embedder), ctx_restricted);
+    let sup_r2 = parse_control_span(&format!(
+        "<mem_supersede id=\"{r2_old}\">v3</mem_supersede>"
+    ))
+    .unwrap();
+    let err_unauth = exec_restricted.execute(&sup_r2).unwrap_err().to_string();
+    assert!(err_unauth.to_lowercase().contains("not authorized"));
+    assert!(!err_unauth.contains(&r2_new.to_string()));
+
+    // Hostile XML state attribute escaping matches canonical Python xml_escape_attr (P2-04).
+    let hostile_xml = ProtocolOutcome::Query {
+        mode: QueryMode::Hybrid,
+        low_confidence: false,
+        hits: vec![mindfall::protocol::CitedHit {
+            id: 42,
+            repo_id: 1,
+            state: "active\" ' < > & \n\r".into(),
+            memory_kind: "note".into(),
+            symbol_path: "s".into(),
+            valid_from_ts: 1,
+            valid_to_ts: VALID_OPEN_END,
+            score: 1.0,
+            content: "body".into(),
+            neighbors: Vec::new(),
+            graph_summary: None,
+        }],
+    }
+    .to_xml();
+    assert!(
+        hostile_xml.contains("state=\"active&quot; &apos; &lt; &gt; &amp; &#10;&#13;\""),
+        "unexpected escaped state XML: {hostile_xml}"
+    );
 }
