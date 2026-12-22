@@ -1,34 +1,69 @@
 #!/usr/bin/env python3
-"""Zero-GPU evidence-coverage and failure-attribution analyzer for Approach 2 Suite 2.
+"""Zero-GPU, pure-stdlib evidence-coverage and failure-attribution analyzer.
 
-Separates missed symbols/answers into:
+Separates missed symbols/answers in saved Suite 2 traces or JSONL archives into:
 - retrieval_miss: target symbol/value absent from retrieved docs
 - copy_or_selection_miss: target symbol/value present in retrieved docs but omitted in prediction
 - abstention_fp: answerable question incorrectly abstained
 - abstention_fn: unanswerable question failed to abstain
-- exact_or_hit: target symbol matched in prediction
+- full_symbol_hit: all expected symbols matched in prediction
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import tarfile
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
-try:
-    from approach2_p57_dual_channel import compute_exact_symbol_metrics, detect_abstention, extract_expected_symbols
-except ImportError:
-    import sys
+_ABSTAIN_PATTERNS = (
+    "insufficient evidence",
+    "not found in",
+    "cannot determine",
+    "not present in",
+    "no evidence",
+    "does not contain",
+    "abstain",
+    "i cannot answer",
+)
+_SYM_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]{3,}|[A-Za-z_][A-Za-z0-9_]*::[A-Za-z0-9_]+)(?![A-Za-z0-9_])")
+_STOP = {"this", "that", "with", "from", "have", "were", "will", "would", "could", "should", "there", "their", "which", "about", "using", "into", "when", "what", "where", "does", "also", "more", "than", "then", "only", "used", "uses"}
 
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from approach2_p57_dual_channel import compute_exact_symbol_metrics, detect_abstention, extract_expected_symbols
+
+def _detect_abstention(text: str) -> bool:
+    low = (text or "").strip().lower()
+    if not low:
+        return True
+    return any(p in low for p in _ABSTAIN_PATTERNS)
+
+
+def _extract_symbols(text: str) -> Set[str]:
+    out: Set[str] = set()
+    for m in _SYM_RE.findall(text or ""):
+        if m.lower() in _STOP:
+            continue
+        if "_" in m or "::" in m or any(c.isupper() for c in m[1:]) or any(c.isdigit() for c in m):
+            out.add(m)
+    return out
+
+
+def _symbol_recall(expected: Set[str], pred: str) -> float:
+    if not expected:
+        return 0.0
+    p_low = pred or ""
+    hits = 0
+    for s in expected:
+        pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(s)}(?![A-Za-z0-9_])")
+        if pat.search(p_low):
+            hits += 1
+    return hits / len(expected)
 
 
 def _iter_records_from_path(path: Path) -> Iterable[Dict[str, Any]]:
-    if path.suffix in {".jsonl"}:
+    if path.suffix == ".jsonl":
         with path.open("r", encoding="utf-8") as fh:
             for line in fh:
                 s = line.strip()
@@ -63,7 +98,7 @@ def analyze_predictions(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
         exp_ans = str(rec.get("expected_answer") or "")
         doc_txt = str(rec.get("doc_txt") or rec.get("context") or "")
         should_abs = bool(rec.get("abstain", False))
-        pred_abs = bool(detect_abstention(pred))
+        pred_abs = bool(_detect_abstention(pred))
 
         if should_abs:
             bucket = "abstain_tp" if pred_abs else "abstain_fn"
@@ -76,7 +111,7 @@ def analyze_predictions(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
             continue
 
         exp_syms = rec.get("expected_symbols")
-        syms = set(exp_syms) if exp_syms else (extract_expected_symbols(exp_ans) if exp_ans else set())
+        syms = set(exp_syms) if exp_syms else (_extract_symbols(exp_ans) if exp_ans else set())
         if not syms:
             counts["no_symbol_ref"] += 1
             ac["no_symbol_ref"] += 1
@@ -86,7 +121,7 @@ def analyze_predictions(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
         sym_total += len(syms)
         in_doc = {s for s in syms if doc_low and s.lower() in doc_low}
         sym_present_in_doc += len(in_doc)
-        rec_val, _, _ = compute_exact_symbol_metrics(syms, pred)
+        rec_val = _symbol_recall(syms, pred)
         if rec_val >= 0.999:
             counts["full_symbol_hit"] += 1
             ac["full_symbol_hit"] += 1

@@ -1268,7 +1268,7 @@ def _synthesize_v43_supersede_hard_neg_rows(
             )
             q_tag = _format_query_tag({"mode": "hybrid"}, f"{sym_path} {target_sym}")
             res_xml, _ = _build_distractor_result_block(
-                gid, gold_block, [target_sym], distractor_pool, rng, n_near_miss=1, total_distractors=3, id_alloc=id_alloc, mode=q_mode
+                gid, gold_block, [target_sym], distractor_pool, rng, n_near_miss=1, total_distractors=3, id_alloc=id_alloc, mode="hybrid"
             )
             excerpt = _extract_verbatim_excerpt(raw_content, target_sym, 280)
             asst = (
@@ -1280,7 +1280,7 @@ def _synthesize_v43_supersede_hard_neg_rows(
             user_msg = f"Do not update `{sym_path}` — just show its current value for `{target_sym}`."
             q_tag = _format_query_tag({"mode": "hybrid"}, f"{sym_path} {target_sym}")
             res_xml, _ = _build_distractor_result_block(
-                gid, gold_block, [target_sym], distractor_pool, rng, n_near_miss=1, total_distractors=3, id_alloc=id_alloc, mode=q_mode
+                gid, gold_block, [target_sym], distractor_pool, rng, n_near_miss=1, total_distractors=3, id_alloc=id_alloc, mode="hybrid"
             )
             excerpt = _extract_verbatim_excerpt(raw_content, target_sym, 280)
             asst = (

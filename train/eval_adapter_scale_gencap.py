@@ -43,16 +43,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     from transformers import AutoModelForImageTextToText, AutoTokenizer
 
     try:
-        from eval_general_capability import DEFAULT_BENCH_ITEMS, score_response
+        from eval_general_capability import PLAIN_SYSTEM_PROMPT, build_benchmark_items, score_outputs
     except ImportError:
         import sys
 
         sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from eval_general_capability import DEFAULT_BENCH_ITEMS, score_response
+        from eval_general_capability import PLAIN_SYSTEM_PROMPT, build_benchmark_items, score_outputs
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     scales = [float(x.strip()) for x in args.scales.split(",") if x.strip()]
+    items = build_benchmark_items()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if args.bf16 else torch.float32
@@ -66,12 +67,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     results: List[Dict[str, Any]] = []
     for sc in scales:
         n_mod = _set_peft_lora_scale(model, sc)
-        passed = 0
-        total = len(DEFAULT_BENCH_ITEMS)
+        outputs_by_id: Dict[str, str] = {}
         with torch.no_grad():
-            for item in DEFAULT_BENCH_ITEMS:
+            for item in items:
                 prompt = tok.apply_chat_template(
-                    [{"role": "user", "content": item["prompt"]}],
+                    [
+                        {"role": "system", "content": PLAIN_SYSTEM_PROMPT},
+                        {"role": "user", "content": item["prompt"]},
+                    ],
                     tokenize=False,
                     add_generation_prompt=True,
                 )
@@ -82,12 +85,23 @@ def main(argv: Optional[List[str]] = None) -> int:
                     do_sample=False,
                     pad_token_id=tok.eos_token_id,
                 )
-                resp = tok.decode(gen[0, enc.input_ids.shape[1] :], skip_special_tokens=True)
-                ok = bool(score_response(item, resp))
-                passed += int(ok)
-        entry = {"scale": sc, "modules_scaled": n_mod, "passed": passed, "total": total}
+                outputs_by_id[str(item["id"])] = tok.decode(
+                    gen[0, enc.input_ids.shape[1] :], skip_special_tokens=True
+                )
+        scored = score_outputs(items, outputs_by_id)
+        entry = {
+            "scale": sc,
+            "modules_scaled": n_mod,
+            "passed": int(scored["passed"]),
+            "total": int(scored["total"]),
+            "pass_rate": scored.get("pass_rate"),
+            "by_category": scored.get("by_category"),
+        }
         results.append(entry)
-        print(f"[adapter-scale] scale={sc:.2f} passed={passed}/{total} (modules={n_mod})", flush=True)
+        print(
+            f"[adapter-scale] scale={sc:.2f} passed={entry['passed']}/{entry['total']} (modules={n_mod})",
+            flush=True,
+        )
 
     report = {
         "status": "ok",

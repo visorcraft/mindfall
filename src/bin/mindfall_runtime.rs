@@ -1252,7 +1252,8 @@ fn build_synthetic_mkkv_blob(
         "lateq8" | "l17_23q8_l5_11q4" => Some("lateq8"),
         _ => None,
     };
-    if matches!(mixed_preset, Some("l23q8_restq4" | "l23bf16")) && !scope.layer_ids().contains(&23) {
+    if matches!(mixed_preset, Some("l23q8_restq4" | "l23bf16")) && !scope.layer_ids().contains(&23)
+    {
         return Err(mindfall::MindfallError::Validation(format!(
             "mixed preset '{qtrim}' requires layer 23 in scope '{}'",
             scope.as_str()
@@ -4570,9 +4571,9 @@ mod tests {
     #[test]
     fn test_earlyq8_and_lateq8_equal_byte_mixed_v2_presets() {
         let (early_page, early_wire, early_kind, early_label) =
-            build_synthetic_mkkv_blob(MongrelKvScope::Fa5_11_17_23, "earlyq8", 32).unwrap();
+            build_synthetic_mkkv_blob(MongrelKvScope::Fa5To23GlobalOnly, "earlyq8", 32).unwrap();
         let (late_page, late_wire, late_kind, late_label) =
-            build_synthetic_mkkv_blob(MongrelKvScope::Fa5_11_17_23, "lateq8", 32).unwrap();
+            build_synthetic_mkkv_blob(MongrelKvScope::Fa5To23GlobalOnly, "lateq8", 32).unwrap();
         assert_eq!(early_kind, ExpectedPageQuant::MixedV2);
         assert_eq!(late_kind, ExpectedPageQuant::MixedV2);
         assert_eq!(early_label, "earlyq8");
@@ -4606,7 +4607,7 @@ mod tests {
                 (23, Some(KvQuantKind::Int8Group32)),
             ]
         );
-        assert!(build_synthetic_mkkv_blob(MongrelKvScope::Layer23, "earlyq8", 32).is_err());
-        assert!(build_synthetic_mkkv_blob(MongrelKvScope::Layer23, "lateq8", 32).is_err());
+        assert!(build_synthetic_mkkv_blob(MongrelKvScope::Donor23Only, "earlyq8", 32).is_err());
+        assert!(build_synthetic_mkkv_blob(MongrelKvScope::Donor23Only, "lateq8", 32).is_err());
     }
 }

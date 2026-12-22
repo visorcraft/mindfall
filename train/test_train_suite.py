@@ -10022,7 +10022,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
 
         # 2. _build_distractor_result_block emits attributed <mem_result op="query" mode="..." count="..."> when mode set.
         res_xml, _ = bv4._build_distractor_result_block(
-            "42", '[mem:42 kind="symbol" state="active"]\nfn foo() {}\n[/mem:42]', ["foo"], [], random.Random(3), mode="hybrid"
+            "42", '[mem:42 kind="symbol" state="active"]\nfn foo() {}\n[/mem:42]', ["foo"], [], random.Random(3), n_near_miss=0, total_distractors=0, mode="hybrid"
         )
         self.assertTrue(res_xml.startswith('<mem_result op="query" mode="hybrid" count="1">\n'))
 
@@ -10047,6 +10047,17 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
     def test_r30_strict_disjoint_irrel_and_debiased_interference_and_binding(self) -> None:
         import random
         import eval_kv_interference as eki
+
+        pair = eki.build_debiased_interference_suite(k_values=(1, 4), n_per_family=2, seed=9)
+        self.assertEqual(len(pair), 10)
+        for item in pair:
+            self.assertNotIn("// authoritative", item["gold_doc"])
+            self.assertNotIn("pool = primary", item["gold_doc"])
+            self.assertEqual(len(item["same_len_irrel_docs"]), 3)
+
+        if not HAS_TORCH:
+            self.skipTest("torch unavailable for train_approach2_mongrel_kv_lora binding test")
+        import torch
         import train_approach2_mongrel_kv_lora as t2
 
         # 1. Strict disjoint sampler returns None when every candidate overlaps.
@@ -10064,13 +10075,6 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertEqual(picked, "[mem:99] galaxy orbit telemetry nominal")
 
         # 2. Counterfactual sibling pair builder swaps shared literal cleanly.
-        pair = eki.build_debiased_interference_suite(k_values=(1, 4), n_per_family=2, seed=9)
-        self.assertEqual(len(pair), 10)
-        for item in pair:
-            self.assertNotIn("// authoritative", item["gold_doc"])
-            self.assertNotIn("pool = primary", item["gold_doc"])
-            self.assertEqual(len(item["same_len_irrel_docs"]), 3)
-
         cb = t2.build_counterfactual_sibling_pair(
             "service alpha uses port 41827 in prod", "The configured port is 41827.", random.Random(11)
         )
@@ -10083,22 +10087,19 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertIn(lit_b, ans_neg)
         self.assertNotIn(lit_a, doc_neg)
 
-        if HAS_TORCH:
-            import torch
-
-            pos = torch.tensor([3.0, 0.5, 0.1], requires_grad=True)
-            neg = torch.tensor([0.2, 2.8, 0.1], requires_grad=True)
-            shuf = torch.tensor([0.4, 0.4, 0.1], requires_grad=True)
-            loss, mp_v, mn_v, ms_v = t2.compute_contrastive_binding_loss(
-                torch, pos, neg, 0, 1, margin=1.5, shuf_logits_at_div=shuf, shuf_weight=0.05
-            )
-            self.assertGreater(mp_v, 2.0)
-            self.assertLess(mn_v, -2.0)
-            self.assertAlmostEqual(ms_v, 0.0, places=5)
-            loss.backward()
-            self.assertIsNotNone(pos.grad)
-            self.assertIsNotNone(neg.grad)
-            self.assertIsNotNone(shuf.grad)
+        pos = torch.tensor([3.0, 0.5, 0.1], requires_grad=True)
+        neg = torch.tensor([0.2, 2.8, 0.1], requires_grad=True)
+        shuf = torch.tensor([0.4, 0.4, 0.1], requires_grad=True)
+        loss, mp_v, mn_v, ms_v = t2.compute_contrastive_binding_loss(
+            torch, pos, neg, 0, 1, margin=1.5, shuf_logits_at_div=shuf, shuf_weight=0.05
+        )
+        self.assertGreater(mp_v, 2.0)
+        self.assertLess(mn_v, -2.0)
+        self.assertAlmostEqual(ms_v, 0.0, places=5)
+        loss.backward()
+        self.assertIsNotNone(pos.grad)
+        self.assertIsNotNone(neg.grad)
+        self.assertIsNotNone(shuf.grad)
 
     def test_r30_analyze_a2_evidence_coverage(self) -> None:
         import analyze_a2_evidence_coverage as aec

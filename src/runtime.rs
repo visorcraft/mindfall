@@ -4075,13 +4075,13 @@ mod tests {
 
     #[test]
     fn tripi_backend_clears_pending_raw_mkkv_state_lazily() {
-        use super::{GenerationBackend, TriPiBackend, TriPiConfig, TriPiMode};
-        let mut backend = TriPiBackend::new(TriPiConfig {
-            mode: TriPiMode::Http {
-                base_url: "http://127.0.0.1:1".into(),
-            },
-            ..TriPiConfig::default()
-        });
+        use super::{LlamaBackend, TriPiBackend, TriPiConfig};
+        let mut backend = TriPiBackend::new(TriPiConfig::nemotron_bolt_e4b_accel_spec(
+            "tripi-cli",
+            "model.gguf",
+            "drafter.gguf",
+            None,
+        ));
         backend.pending_mkkv_v2_raw = Some(vec![1u8, 2, 3, 4]);
         backend.pending_mkkv_page_handle = Some("h_test".into());
         backend.pending_mkkv_sha256 = Some("sha_test".into());
