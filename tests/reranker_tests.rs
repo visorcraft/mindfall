@@ -386,6 +386,173 @@ fn two_hop_low_confidence_hint_and_idle_consolidation_preserve_provenance() {
 }
 
 #[test]
+fn consolidate_episodes_preserves_unique_hard_literals_without_reembedding() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let emb = Arc::new(HashEmbeddingProvider::new(32));
+
+    let pairs: &[(&str, &str, &str)] = &[
+        (
+            "ops/port",
+            "Gateway service listener bind configuration updated for port 8080 in cluster",
+            "Gateway service listener bind configuration updated for port 9090 in cluster",
+        ),
+        (
+            "ops/sha",
+            "Hotfix release commit deployed for billing gateway issue a1b2c3d today",
+            "Hotfix release commit deployed for billing gateway issue f9e8d7c today",
+        ),
+        (
+            "ops/err",
+            "Upstream RPC handler repeatedly crashed with fatal error ECONNREFUSED during sync",
+            "Upstream RPC handler repeatedly crashed with fatal error ETIMEDOUT during sync",
+        ),
+        (
+            "ops/ver",
+            "Production worker runtime binary pinned to exact release version v1.2.3 here",
+            "Production worker runtime binary pinned to exact release version v1.2.4 here",
+        ),
+        (
+            "ops/path",
+            "Primary daemon loads TLS certificate config strictly from /etc/app/prod.toml now",
+            "Primary daemon loads TLS certificate config strictly from /etc/app/staging.toml now",
+        ),
+    ];
+
+    let mut next_id = 1i64;
+    for &(sym, body_a, body_b) in pairs {
+        for body in [body_a, body_b] {
+            store
+                .insert_memory(&MemoryInput {
+                    id: next_id,
+                    tenant_id: 1,
+                    repo_id: 1,
+                    state: "active".into(),
+                    memory_kind: "bug".into(),
+                    origin_lineage_id: next_id,
+                    symbol_path: sym.into(),
+                    content: body.into(),
+                    dense_vec: Some(emb.embed_one(body)),
+                    sparse_terms: encode_boosted_sparse_terms(body, 2.5),
+                    valid_from_ts: 100 + next_id,
+                    valid_to_ts: VALID_OPEN_END,
+                    ingested_at: 100 + next_id,
+                    superseded_by: None,
+                })
+                .unwrap();
+            next_id += 1;
+        }
+    }
+
+    // All 5 pairs differ only by a unique hard technical literal: zero episodes may be retired.
+    let rep_pairs = store.consolidate_episodes(1, 1, 0.55, 2, 500).unwrap();
+    assert_eq!(rep_pairs.clusters_consolidated, 0);
+    assert_eq!(rep_pairs.episodes_superseded, 0);
+    assert!(rep_pairs.episodes_preserved_for_unique_literals >= 5);
+    for id in 1..next_id {
+        assert_eq!(
+            store.get_memory(id).unwrap().unwrap().state,
+            "active",
+            "episode {id} with unique literal was wrongly retired"
+        );
+    }
+
+    // 3-episode cluster: two share identical literals (port=8080, v1.2.3); the third has unique port=9090.
+    let base_id = next_id;
+    let m_short = "Service restart note for gateway port=8080 on v1.2.3";
+    let m_long =
+        "Service restart note for gateway port=8080 on v1.2.3 after rolling deploy verified";
+    let m_unique = "Service restart note for gateway port=9090 on v1.2.3 after rolling deploy";
+    for (off, body) in [m_short, m_long, m_unique].into_iter().enumerate() {
+        let id = base_id + off as i64;
+        store
+            .insert_memory(&MemoryInput {
+                id,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "note".into(),
+                origin_lineage_id: id,
+                symbol_path: "ops/mixed".into(),
+                content: body.into(),
+                dense_vec: Some(emb.embed_one(body)),
+                sparse_terms: encode_boosted_sparse_terms(body, 2.5),
+                valid_from_ts: 100 + id,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 100 + id,
+                superseded_by: None,
+            })
+            .unwrap();
+    }
+
+    let rep_mixed = store.consolidate_episodes(1, 1, 0.55, 2, 700).unwrap();
+    assert_eq!(rep_mixed.clusters_consolidated, 1);
+    assert_eq!(rep_mixed.episodes_superseded, 2);
+    assert!(rep_mixed.episodes_preserved_for_unique_literals >= 1);
+
+    let cid = rep_mixed.canonical_ids[0];
+    let canonical = store.get_memory(cid).unwrap().unwrap();
+    assert!(canonical.content.contains("port=8080"));
+    assert!(canonical.content.contains("v1.2.3"));
+    assert_eq!(
+        store.get_memory(base_id).unwrap().unwrap().state,
+        "superseded"
+    );
+    assert_eq!(
+        store.get_memory(base_id + 1).unwrap().unwrap().state,
+        "superseded"
+    );
+    assert_eq!(
+        store.get_memory(base_id + 2).unwrap().unwrap().state,
+        "active",
+        "episode with unique port=9090 must stay active"
+    );
+
+    // Re-running consolidation is idempotent.
+    let rep_idem = store.consolidate_episodes(1, 1, 0.55, 2, 800).unwrap();
+    assert_eq!(rep_idem.clusters_consolidated, 0);
+
+    // Ordinary uppercase prose words (ERROR/EVENT/ENABLE/EMAIL) must NOT trigger the errno guard.
+    let w1 = store.next_memory_id();
+    let w2 = store.next_memory_id();
+    for (id, body) in [
+        (
+            w1,
+            "Scheduler logged an uppercase ERROR notification during startup check now",
+        ),
+        (
+            w2,
+            "Scheduler logged an uppercase EVENT notification during startup check now",
+        ),
+    ] {
+        store
+            .insert_memory(&MemoryInput {
+                id,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "note".into(),
+                origin_lineage_id: id,
+                symbol_path: "ops/prose_upper".into(),
+                content: body.into(),
+                dense_vec: Some(emb.embed_one(body)),
+                sparse_terms: encode_boosted_sparse_terms(body, 2.5),
+                valid_from_ts: 100 + id,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 100 + id,
+                superseded_by: None,
+            })
+            .unwrap();
+    }
+    let rep_prose = store.consolidate_episodes(1, 1, 0.55, 2, 900).unwrap();
+    assert_eq!(
+        rep_prose.clusters_consolidated, 1,
+        "ERROR vs EVENT must not be blocked as POSIX errno"
+    );
+    assert_eq!(rep_prose.episodes_superseded, 2);
+}
+
+#[test]
 fn candle_cross_encoder_scores_real_minilm_checkpoint_when_present() {
     use mindfall::reranker::{CandleCrossEncoderReranker, RerankCandidate};
     let dir = std::path::Path::new("/tmp/mindfall_reranker/ms-marco-MiniLM-L-6-v2");

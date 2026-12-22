@@ -5893,3 +5893,335 @@ fn codex_audit_hint_tenant_clear_and_multistep_telemetry_preservation() {
         rec[0]
     );
 }
+
+#[test]
+fn a3_compact_scip_grounds_and_hints_only_presented_evidence() {
+    use mindfall::runtime::LlamaToken;
+    use mindfall::schema::VALID_OPEN_END;
+    use mindfall::store::MemoryInput;
+    use mindfall::tokenizer::encode_boosted_sparse_terms;
+    use mindfall::verifier::VerificationOutcome;
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+
+    struct HintRecordingBackend {
+        inner: ScriptedLlamaBackend,
+        captured_hints: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+    impl LlamaBackend for HintRecordingBackend {
+        fn tokenize(&self, text: &str, add_special: bool) -> mindfall::Result<Vec<LlamaToken>> {
+            self.inner.tokenize(text, add_special)
+        }
+        fn detokenize(&self, token: LlamaToken) -> mindfall::Result<String> {
+            self.inner.detokenize(token)
+        }
+        fn ingest_tokens(&mut self, tokens: &[LlamaToken]) -> mindfall::Result<()> {
+            self.inner.ingest_tokens(tokens)
+        }
+        fn sample_next_token(&mut self) -> mindfall::Result<Option<LlamaToken>> {
+            self.inner.sample_next_token()
+        }
+        fn kv_position(&self) -> usize {
+            self.inner.kv_position()
+        }
+        fn reset_kv(&mut self) -> mindfall::Result<()> {
+            self.inner.reset_kv()
+        }
+        fn supports_literal_hints(&self) -> bool {
+            true
+        }
+        fn set_literal_hints(&mut self, hints: Vec<String>) {
+            self.captured_hints.lock().unwrap().push(hints);
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 64).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(64));
+
+    let m1_body = "pub fn compute_alpha() -> u32 {\n    let a = \"OMITTED_BODY_TOKEN_9981\";\n    let b = \"secret_body_val_7742\";\n    let c = \"https://omitted.example.invalid/v1\";\n    let _ = (a, b, c);\n    42\n}\n".repeat(4);
+    let m1 = store.next_memory_id();
+    store
+        .insert_memory(&MemoryInput {
+            id: m1,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "code".into(),
+            origin_lineage_id: m1,
+            symbol_path: "src/budget.rs#chunk0".into(),
+            content: m1_body,
+            dense_vec: Some(embedder.embed_one("compute_alpha budget")),
+            sparse_terms: encode_boosted_sparse_terms("compute_alpha budget", 2.5),
+            valid_from_ts: 100,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 100,
+            superseded_by: None,
+        })
+        .unwrap();
+
+    // Adjacent chunk neighbor: expand_parent_window attaches it to m1.neighbors,
+    // but compact SCIP rendering never prints it.
+    let m2 = store.next_memory_id();
+    let m2_body = "pub fn neighbor_only(arg: &str) -> &'static str { let _ = arg; /* padding to ensure compact budget retains only m1 block while expand_parent_window still attaches m2 as a neighbor */ \"NEIGHBOR_ONLY_LITERAL_4455\" }";
+    store
+        .insert_memory(&MemoryInput {
+            id: m2,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "code".into(),
+            origin_lineage_id: m2,
+            symbol_path: "src/budget.rs#chunk1".into(),
+            content: m2_body.into(),
+            dense_vec: Some(embedder.embed_one("unrelated helper")),
+            sparse_terms: encode_boosted_sparse_terms("unrelated helper", 1.0),
+            valid_from_ts: 100,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 100,
+            superseded_by: None,
+        })
+        .unwrap();
+
+    let cfg = RuntimeConfig {
+        scip_compile_evidence: true,
+        compact_evidence_budget: 60,
+        expand_parent_window: true,
+        enable_ordinal_aliases: true,
+        verify_post_generation: true,
+        ..Default::default()
+    };
+
+    // Case 1: valid presented claim succeeds and literal hints exclude omitted/neighbor tokens.
+    let hints_1 = Arc::new(Mutex::new(Vec::new()));
+    let mut rt1 = MindfallRuntime::new(
+        store.clone(),
+        HintRecordingBackend {
+            inner: ScriptedLlamaBackend::from_script(&format!(
+                "<mem_query mode=\"hybrid\">compute_alpha</mem_query>Function `compute_alpha` is declared in [mem:{m1}]."
+            )),
+            captured_hints: hints_1.clone(),
+        },
+        Some(embedder.clone()),
+        cfg.clone(),
+    );
+    let out1 = rt1.run_turn("show compute_alpha").unwrap();
+    let xml1 = &out1.events[0].injected_xml;
+    assert!(xml1.contains("compact=\"scip\""), "got: {xml1}");
+    assert!(xml1.contains("compute_alpha"), "got: {xml1}");
+    assert!(!xml1.contains("OMITTED_BODY_TOKEN_9981"), "got: {xml1}");
+    assert!(!xml1.contains("NEIGHBOR_ONLY_LITERAL_4455"), "got: {xml1}");
+    assert!(!xml1.contains(&format!("[mem:{m2}")), "got: {xml1}");
+    assert!(
+        matches!(
+            out1.verification.as_ref().map(|r| &r.outcome),
+            Some(VerificationOutcome::Verified)
+        ),
+        "expected Verified for presented symbol, got {:?}",
+        out1.verification
+    );
+    let recorded_hints: Vec<String> = hints_1.lock().unwrap().iter().flatten().cloned().collect();
+    for forbidden in [
+        "OMITTED_BODY_TOKEN_9981",
+        "secret_body_val_7742",
+        "omitted.example.invalid",
+        "NEIGHBOR_ONLY_LITERAL_4455",
+    ] {
+        assert!(
+            recorded_hints.iter().all(|h| !h.contains(forbidden)),
+            "unpresented literal '{forbidden}' leaked into hints: {recorded_hints:?}"
+        );
+    }
+    assert!(
+        !out1.alias_map.values().any(|&id| id == m2),
+        "unrendered neighbor {m2} must not receive an alias: {:?}",
+        out1.alias_map
+    );
+
+    // Case 2: omitted body literal must fail closed as Unsupported.
+    let mut rt2 = MindfallRuntime::new(
+        store.clone(),
+        ScriptedLlamaBackend::from_script(&format!(
+            "<mem_query mode=\"hybrid\">compute_alpha</mem_query>Value is `OMITTED_BODY_TOKEN_9981` [mem:{m1}]."
+        )),
+        Some(embedder.clone()),
+        cfg.clone(),
+    );
+    let out2 = rt2.run_turn("show compute_alpha").unwrap();
+    assert!(out2.events[0].injected_xml.contains("compact=\"scip\""));
+    assert!(
+        matches!(
+            out2.verification.as_ref().map(|r| &r.outcome),
+            Some(VerificationOutcome::Unsupported { .. })
+        ),
+        "omitted body literal must be Unsupported, got {:?}",
+        out2.verification
+    );
+
+    // Case 3: unrendered neighbor citation must be unauthorized and fail closed.
+    let mut rt3 = MindfallRuntime::new(
+        store.clone(),
+        ScriptedLlamaBackend::from_script(&format!(
+            "<mem_query mode=\"hybrid\">compute_alpha</mem_query>Helper is in [mem:{m2}]."
+        )),
+        Some(embedder.clone()),
+        cfg,
+    );
+    let out3 = rt3.run_turn("show compute_alpha").unwrap();
+    assert!(out3.events[0].injected_xml.contains("compact=\"scip\""));
+    let trie3 = out3.citation_trie_audit.expect("citation_trie_audit");
+    assert!(
+        trie3.unauthorized_citations.contains(&m2),
+        "expected unrendered neighbor {m2} in unauthorized_citations, got {:?}",
+        trie3
+    );
+    assert!(
+        matches!(
+            out3.verification.as_ref().map(|r| &r.outcome),
+            Some(VerificationOutcome::Unsupported { .. })
+        ),
+        "unrendered neighbor citation must be Unsupported, got {:?}",
+        out3.verification
+    );
+
+    // Case 4: compile_evidence_bundle strictly respects candidate_ids allowlist,
+    // and compact_evidence_budget=1 fails closed to count="0" without leaking full bodies.
+    let empty_bundle = mindfall::explore::compile_evidence_bundle(
+        &store,
+        Some(embedder.clone()),
+        &mindfall::explore::EvidenceCompileRequest {
+            query: "compute_alpha".into(),
+            tenant_id: 1,
+            repo_id: Some(1),
+            candidate_ids: Some(vec![999_999]),
+            token_budget: 256,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(empty_bundle.blocks.is_empty());
+    assert!(empty_bundle.retained_ids.is_empty());
+
+    let mut rt4 = MindfallRuntime::new(
+        store,
+        ScriptedLlamaBackend::from_script(
+            "<mem_query mode=\"hybrid\">compute_alpha</mem_query>No evidence.",
+        ),
+        Some(embedder),
+        RuntimeConfig {
+            scip_compile_evidence: true,
+            compact_evidence_budget: 1,
+            ..Default::default()
+        },
+    );
+    let out4 = rt4.run_turn("show compute_alpha").unwrap();
+    let xml4 = &out4.events[0].injected_xml;
+    assert!(
+        xml4.contains("count=\"0\""),
+        "expected fail-closed empty XML, got: {xml4}"
+    );
+    assert!(
+        !xml4.contains("OMITTED_BODY_TOKEN_9981"),
+        "leaked body in: {xml4}"
+    );
+}
+
+#[test]
+fn a2_presentation_aware_stats_touch_only_presented_hits() {
+    use mindfall::schema::VALID_OPEN_END;
+    use mindfall::store::MemoryInput;
+    use mindfall::tokenizer::encode_boosted_sparse_terms;
+    use tempfile::TempDir;
+
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 64).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(64));
+
+    let m_kept = store.next_memory_id();
+    let body_kept = "fn alpha_primary_handler() { /* query_target_a2 */ let x = 1; }\n".repeat(4);
+    store
+        .insert_memory(&MemoryInput {
+            id: m_kept,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "code".into(),
+            origin_lineage_id: m_kept,
+            symbol_path: "src/a2.rs::alpha_primary_handler".into(),
+            content: body_kept,
+            dense_vec: Some(embedder.embed_one("query_target_a2 alpha_primary_handler")),
+            sparse_terms: encode_boosted_sparse_terms("query_target_a2 alpha_primary_handler", 4.0),
+            valid_from_ts: 100,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 100,
+            superseded_by: None,
+        })
+        .unwrap();
+
+    let m_dropped = store.next_memory_id();
+    let body_dropped =
+        "fn beta_dropped_handler() { /* query_target_a2 padding padding padding padding */ let y = 2; }\n"
+            .repeat(8);
+    store
+        .insert_memory(&MemoryInput {
+            id: m_dropped,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "code".into(),
+            origin_lineage_id: m_dropped,
+            symbol_path: "src/a2.rs::beta_dropped_handler".into(),
+            content: body_dropped,
+            dense_vec: Some(embedder.embed_one("query_target_a2 beta_dropped_handler")),
+            sparse_terms: encode_boosted_sparse_terms("query_target_a2 beta_dropped_handler", 2.0),
+            valid_from_ts: 100,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 100,
+            superseded_by: None,
+        })
+        .unwrap();
+
+    // Case 1: compact fallback budget=1 clears ALL hits -> neither hit may receive an access bump.
+    let mut rt_empty = MindfallRuntime::new(
+        store.clone(),
+        ScriptedLlamaBackend::from_script(
+            "<mem_query mode=\"hybrid\">query_target_a2</mem_query>No evidence.",
+        ),
+        Some(embedder.clone()),
+        RuntimeConfig {
+            scip_compile_evidence: true,
+            compact_evidence_budget: 1,
+            ..Default::default()
+        },
+    );
+    let out_empty = rt_empty.run_turn("find query_target_a2").unwrap();
+    assert!(out_empty.events[0].injected_xml.contains("count=\"0\""));
+    assert_eq!(store.read_stats(m_kept).unwrap().unwrap().0, 0);
+    assert_eq!(store.read_stats(m_dropped).unwrap().unwrap().0, 0);
+
+    // Case 2: compact budget fits m_kept only -> m_kept increments to 1, dropped m_dropped stays 0.
+    let mut rt_one = MindfallRuntime::new(
+        store.clone(),
+        ScriptedLlamaBackend::from_script(&format!(
+            "<mem_query mode=\"hybrid\">query_target_a2</mem_query>Found in [mem:{m_kept}]."
+        )),
+        Some(embedder),
+        RuntimeConfig {
+            scip_compile_evidence: true,
+            compact_evidence_budget: 80,
+            ..Default::default()
+        },
+    );
+    let out_one = rt_one.run_turn("find query_target_a2").unwrap();
+    let xml_one = &out_one.events[0].injected_xml;
+    assert!(
+        xml_one.contains(&format!("[mem:{m_kept}")),
+        "got: {xml_one}"
+    );
+    assert!(
+        !xml_one.contains(&format!("[mem:{m_dropped}")),
+        "expected dropped hit {m_dropped} absent from: {xml_one}"
+    );
+    assert_eq!(store.read_stats(m_kept).unwrap().unwrap().0, 1);
+    assert_eq!(store.read_stats(m_dropped).unwrap().unwrap().0, 0);
+}

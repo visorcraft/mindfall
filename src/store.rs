@@ -360,7 +360,134 @@ pub struct ConsolidationReport {
     pub active_episodes_scanned: usize,
     pub clusters_consolidated: usize,
     pub episodes_superseded: usize,
+    #[serde(default)]
+    pub episodes_preserved_for_unique_literals: usize,
     pub canonical_ids: Vec<i64>,
+}
+
+fn is_known_posix_errno(tok: &str) -> bool {
+    matches!(
+        tok,
+        "EACCES"
+            | "EADDRINUSE"
+            | "EADDRNOTAVAIL"
+            | "EAGAIN"
+            | "EBADF"
+            | "EBUSY"
+            | "ECONNABORTED"
+            | "ECONNREFUSED"
+            | "ECONNRESET"
+            | "EDEADLK"
+            | "EEXIST"
+            | "EFAULT"
+            | "EHOSTUNREACH"
+            | "EINTR"
+            | "EINVAL"
+            | "EIO"
+            | "EISDIR"
+            | "ELOOP"
+            | "EMFILE"
+            | "ENETUNREACH"
+            | "ENOENT"
+            | "ENOMEM"
+            | "ENOSPC"
+            | "ENOTDIR"
+            | "EPERM"
+            | "EPIPE"
+            | "ERANGE"
+            | "EROFS"
+            | "ETIMEDOUT"
+            | "EWOULDBLOCK"
+    )
+}
+
+fn extract_hard_consolidation_literals(text: &str) -> HashSet<String> {
+    use crate::literal_vm::{extract_write_side_literals, LiteralSlotKind};
+
+    let mut lits = HashSet::new();
+    for lit in extract_write_side_literals(text) {
+        match lit.kind {
+            LiteralSlotKind::Port => {
+                lits.insert(format!("port:{}", lit.text));
+            }
+            LiteralSlotKind::HexHash => {
+                lits.insert(format!("hex:{}", lit.text.to_ascii_lowercase()));
+            }
+            LiteralSlotKind::Version => {
+                lits.insert(format!("ver:{}", lit.text));
+            }
+            LiteralSlotKind::Path => {
+                lits.insert(format!("path:{}", lit.text));
+            }
+            LiteralSlotKind::EnvVar => {
+                lits.insert(format!("env:{}", lit.text));
+            }
+            LiteralSlotKind::NumericUnit => {
+                lits.insert(format!("num:{}", lit.text));
+            }
+            // Do not block consolidation on routine dates or URLs.
+            LiteralSlotKind::IsoDate | LiteralSlotKind::Url => {}
+        }
+    }
+
+    let tokens: Vec<&str> = text
+        .split(|c: char| {
+            c.is_ascii_whitespace()
+                || matches!(
+                    c,
+                    ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\''
+                )
+        })
+        .map(|t| t.trim_end_matches(['.', '?', '!', ':']))
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    for (i, tok) in tokens.iter().enumerate() {
+        let lower = tok.to_ascii_lowercase();
+        if let Some(hex) = lower.strip_prefix("0x") {
+            if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                lits.insert(format!("hex_const:{hex}"));
+            }
+        }
+        // Compiler / diagnostic codes like E0308 or E1042.
+        if tok.starts_with('E')
+            && (4..=6).contains(&tok.len())
+            && tok[1..].bytes().all(|b| b.is_ascii_digit())
+        {
+            lits.insert(format!("err:{tok}"));
+        }
+        // Explicit error codes (ERR_*) and known POSIX errno symbols (never plain prose words
+        // like ERROR, EVENT, ENABLE, or EMAIL).
+        let is_err_code = tok.starts_with("ERR_")
+            && tok.len() >= 5
+            && tok
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+        if is_err_code || is_known_posix_errno(tok) {
+            lits.insert(format!("err:{tok}"));
+        }
+        // Standalone `port <1..=65535>` and `http|status|code|err|error <3-5 digits>` pairs.
+        if i + 1 < tokens.len() {
+            let next = tokens[i + 1];
+            if lower == "port"
+                && !next.is_empty()
+                && next.len() <= 5
+                && next.bytes().all(|b| b.is_ascii_digit())
+            {
+                if let Ok(p) = next.parse::<u16>() {
+                    if p >= 1 {
+                        lits.insert(format!("port:{p}"));
+                    }
+                }
+            } else if matches!(lower.as_str(), "http" | "status" | "code" | "err" | "error")
+                && (3..=5).contains(&next.len())
+                && next.bytes().all(|b| b.is_ascii_digit())
+            {
+                lits.insert(format!("code:{next}"));
+            }
+        }
+    }
+    lits
 }
 
 /// Human-readable repository registry record stored in `repos`.
@@ -1616,6 +1743,7 @@ impl MindfallStore {
             })
             .collect();
         let mut assigned = vec![false; episodes.len()];
+        let mut preserved_indices: HashSet<usize> = HashSet::new();
 
         for i in 0..episodes.len() {
             if assigned[i] {
@@ -1643,9 +1771,32 @@ impl MindfallStore {
             if cluster_indices.len() < min_group {
                 continue;
             }
+            // Keep the newest/most detailed episode as the canonical body, retaining all IDs.
+            // Guard against silent information loss: leave any non-selected episode carrying
+            // unique hard technical literals active and out of the retired cluster.
+            let best_idx = *cluster_indices
+                .iter()
+                .max_by_key(|&&idx| (episodes[idx].0.content.len(), episodes[idx].0.id))
+                .unwrap();
+            let canonical_lits = extract_hard_consolidation_literals(&episodes[best_idx].0.content);
+            let mut safe_cluster = Vec::with_capacity(cluster_indices.len());
             for &idx in &cluster_indices {
+                if idx == best_idx
+                    || extract_hard_consolidation_literals(&episodes[idx].0.content)
+                        .is_subset(&canonical_lits)
+                {
+                    safe_cluster.push(idx);
+                } else {
+                    preserved_indices.insert(idx);
+                }
+            }
+            if safe_cluster.len() < min_group {
+                continue;
+            }
+            for &idx in &safe_cluster {
                 assigned[idx] = true;
             }
+            let cluster_indices = safe_cluster;
 
             let source_ids: Vec<i64> = cluster_indices
                 .iter()
@@ -1670,11 +1821,6 @@ impl MindfallStore {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
-            // Keep the newest/most detailed episode as the canonical body, retaining all IDs
-            let best_idx = *cluster_indices
-                .iter()
-                .max_by_key(|&&idx| (episodes[idx].0.content.len(), episodes[idx].0.id))
-                .unwrap();
             let canonical_symbol = episodes[best_idx].0.symbol_path.clone();
             let canonical_content = format!(
                 "[consolidated_from:{}] {}",
@@ -1765,6 +1911,7 @@ impl MindfallStore {
             report.episodes_superseded += source_ids.len();
             report.canonical_ids.push(canonical_id);
         }
+        report.episodes_preserved_for_unique_literals = preserved_indices.len();
         Ok(report)
     }
 
@@ -2931,6 +3078,53 @@ impl MindfallStore {
             insert_cells,
             UpsertAction::DoUpdate(update_cells),
         )?;
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Increment `memory_stats.access_count` for a deduplicated batch of IDs in a single
+    /// `stats_lock` acquisition and single database transaction (zero re-embedding).
+    pub fn touch_memory_stats_batch(&self, memory_ids: &[i64], now_ns: i64) -> Result<()> {
+        if memory_ids.is_empty() {
+            return Ok(());
+        }
+        let mut seen: HashSet<i64> = HashSet::with_capacity(memory_ids.len());
+        let unique_ids: Vec<i64> = memory_ids
+            .iter()
+            .copied()
+            .filter(|id| seen.insert(*id))
+            .collect();
+        if unique_ids.is_empty() {
+            return Ok(());
+        }
+
+        let _guard = self.stats_lock.lock().expect("stats lock poisoned");
+        let mut txn = self.db.begin();
+        for memory_id in unique_ids {
+            let existing = self.read_stats_row(memory_id)?;
+            let (next_count, next_utility, next_feedback) = match existing {
+                Some((count, utility, feedback)) => (count + 1, utility, feedback),
+                None => (1, 0.0, 0),
+            };
+            let insert_cells = vec![
+                (stats_col::MEMORY_ID, Value::Int64(memory_id)),
+                (stats_col::ACCESS_COUNT, Value::Int64(next_count)),
+                (stats_col::LAST_ACCESSED_AT, Value::Int64(now_ns)),
+                (stats_col::EPISODIC_UTILITY, Value::Float64(next_utility)),
+                (stats_col::FEEDBACK_COUNT, Value::Int64(next_feedback)),
+            ];
+            let update_cells = vec![
+                (stats_col::ACCESS_COUNT, Value::Int64(next_count)),
+                (stats_col::LAST_ACCESSED_AT, Value::Int64(now_ns)),
+                (stats_col::EPISODIC_UTILITY, Value::Float64(next_utility)),
+                (stats_col::FEEDBACK_COUNT, Value::Int64(next_feedback)),
+            ];
+            txn.upsert(
+                MEMORY_STATS_TABLE,
+                insert_cells,
+                UpsertAction::DoUpdate(update_cells),
+            )?;
+        }
         txn.commit()?;
         Ok(())
     }

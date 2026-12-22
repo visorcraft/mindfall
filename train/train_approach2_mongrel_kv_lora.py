@@ -1369,9 +1369,39 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
 
     q_bits_pool = _parse_quantize_kv_bits(getattr(args, "quantize_kv_bits", "8"))
     raw_q_layer_bits = str(getattr(args, "quantize_kv_layer_bits", "") or "").strip()
-    q_layer_bits_override = parse_layer_bits_spec(raw_q_layer_bits) if raw_q_layer_bits else {}
+    raw_q_profile_menu = str(getattr(args, "quantize_kv_profile_menu", "") or "").strip()
+    if raw_q_layer_bits and raw_q_profile_menu:
+        raise ValueError(
+            "--quantize-kv-layer-bits and --quantize-kv-profile-menu are mutually exclusive"
+        )
+    q_layer_bits_override = (
+        parse_layer_bits_spec(
+            raw_q_layer_bits, allowed_layers=scope_layers, require_all_layers=True
+        )
+        if raw_q_layer_bits
+        else {}
+    )
+    q_profile_menu: List[Tuple[str, Dict[int, int]]] = (
+        _parse_quantize_kv_profile_menu(raw_q_profile_menu, scope_layers)
+        if raw_q_profile_menu
+        else []
+    )
     if raw_q_layer_bits and not q_layer_bits_override:
-        raise ValueError(f"--quantize-kv-layer-bits must specify at least one layer:bits pair (got {raw_q_layer_bits!r})")
+        raise ValueError(
+            f"--quantize-kv-layer-bits must specify at least one layer:bits pair (got {raw_q_layer_bits!r})"
+        )
+    resolved_q_profiles: Dict[str, Dict[str, int]] = {}
+    if q_profile_menu:
+        resolved_q_profiles = {
+            pname: {str(k): int(v) for k, v in sorted(pmap.items())}
+            for pname, pmap in q_profile_menu
+        }
+    elif q_layer_bits_override:
+        resolved_q_profiles = {
+            "fixed_layer_bits": {
+                str(k): int(v) for k, v in sorted(q_layer_bits_override.items())
+            }
+        }
     teacher_kl_weight = float(getattr(args, "teacher_kl_weight", 0.0) or 0.0)
     teacher_kl_temp = float(getattr(args, "teacher_kl_temp", 1.0) or 1.0)
     empty_anchor_weight = float(getattr(args, "empty_anchor_weight", 0.0) or 0.0)
@@ -1698,13 +1728,20 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     )
                 peft_model.train()
                 if args.quantize_kv_prob > 0.0 and rng.random() < args.quantize_kv_prob:
-                    q_bits = rng.choice(q_bits_pool)
-                    if q_layer_bits_override:
+                    if q_profile_menu:
+                        prof_name, prof_map = rng.choice(q_profile_menu)
+                        doc_kv = quantize_pages_per_layer(
+                            doc_kv, scope_layers, default_bits=8, layer_bits_override=prof_map
+                        )
+                        quantize_kv_bit_counts[f"profile:{prof_name}"] += 1
+                    elif q_layer_bits_override:
+                        q_bits = rng.choice(q_bits_pool)
                         doc_kv = quantize_pages_per_layer(
                             doc_kv, scope_layers, default_bits=q_bits, layer_bits_override=q_layer_bits_override
                         )
                         quantize_kv_bit_counts[f"mixed_d{q_bits}"] += 1
                     else:
+                        q_bits = rng.choice(q_bits_pool)
                         doc_kv = _quantize_pages(doc_kv, scope_layers, q_bits)
                         quantize_kv_bit_counts[f"int{q_bits}"] += 1
                 else:
@@ -1818,12 +1855,18 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                             )
                                         peft_model.train()
                                         if args.quantize_kv_prob > 0.0 and rng.random() < args.quantize_kv_prob:
-                                            bq_bits = rng.choice(q_bits_pool)
-                                            if q_layer_bits_override:
+                                            if q_profile_menu:
+                                                _, bprof_map = rng.choice(q_profile_menu)
+                                                neg_kv = quantize_pages_per_layer(
+                                                    neg_kv, scope_layers, default_bits=8, layer_bits_override=bprof_map
+                                                )
+                                            elif q_layer_bits_override:
+                                                bq_bits = rng.choice(q_bits_pool)
                                                 neg_kv = quantize_pages_per_layer(
                                                     neg_kv, scope_layers, default_bits=bq_bits, layer_bits_override=q_layer_bits_override
                                                 )
                                             else:
+                                                bq_bits = rng.choice(q_bits_pool)
                                                 neg_kv = _quantize_pages(neg_kv, scope_layers, bq_bits)
                                         b_pos_n = torch.arange(neg_d_len, neg_d_len + len(neg_qa_ids), dtype=torch.long, device=device).unsqueeze(0)
                                         controller.set_concat_kv(doc_kv, scope_layers, target_device=device)
@@ -1935,12 +1978,18 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                                 )
                                             peft_model.train()
                                             if args.quantize_kv_prob > 0.0 and rng.random() < args.quantize_kv_prob:
-                                                iq_bits = rng.choice(q_bits_pool)
-                                                if q_layer_bits_override:
+                                                if q_profile_menu:
+                                                    _, iprof_map = rng.choice(q_profile_menu)
+                                                    ir_kv = quantize_pages_per_layer(
+                                                        ir_kv, scope_layers, default_bits=8, layer_bits_override=iprof_map
+                                                    )
+                                                elif q_layer_bits_override:
+                                                    iq_bits = rng.choice(q_bits_pool)
                                                     ir_kv = quantize_pages_per_layer(
                                                         ir_kv, scope_layers, default_bits=iq_bits, layer_bits_override=q_layer_bits_override
                                                     )
                                                 else:
+                                                    iq_bits = rng.choice(q_bits_pool)
                                                     ir_kv = _quantize_pages(ir_kv, scope_layers, iq_bits)
                                             controller.set_concat_kv(ir_kv, scope_layers, target_device=device)
                                             ir_in = torch.tensor([ir_qa_ids], dtype=torch.long, device=device)
@@ -2101,6 +2150,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     "quantize_kv_prob": args.quantize_kv_prob,
                     "quantize_kv_bits": list(q_bits_pool),
                     "quantize_kv_layer_bits": raw_q_layer_bits or None,
+                    "quantize_kv_profile_menu": raw_q_profile_menu or None,
+                    "quantize_kv_resolved_profiles": resolved_q_profiles or None,
                     "quantize_kv_bit_counts": dict(quantize_kv_bit_counts),
                     "symbol_loss_weight": args.symbol_loss_weight,
                     "teacher_kl_weight": teacher_kl_weight,
@@ -2147,6 +2198,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "quantize_kv_prob": args.quantize_kv_prob,
         "quantize_kv_bits": list(q_bits_pool),
         "quantize_kv_layer_bits": raw_q_layer_bits or None,
+        "quantize_kv_profile_menu": raw_q_profile_menu or None,
+        "quantize_kv_resolved_profiles": resolved_q_profiles or None,
         "quantize_kv_bit_counts": dict(quantize_kv_bit_counts),
         "symbol_loss_weight": args.symbol_loss_weight,
         "teacher_kl_weight": teacher_kl_weight,
@@ -2273,6 +2326,40 @@ def _parse_quantize_kv_bits(raw: str) -> Tuple[int, ...]:
     return tuple(vals)
 
 
+def _parse_quantize_kv_profile_menu(
+    raw: str,
+    scope_layers: Sequence[int],
+) -> List[Tuple[str, Dict[int, int]]]:
+    """Parse semicolon-separated per-layer QAT profile menu for bit-dropout training.
+
+    Format: ``'l23q8_restq4=23:8,5:4,11:4,17:4;l5_11q8_l17_23q4=5:8,11:8,17:4,23:4;int8=5:8,11:8,17:8,23:8'``.
+    Every profile must explicitly cover every layer in `scope_layers` with no
+    out-of-scope or duplicate entries.
+    """
+    out: List[Tuple[str, Dict[int, int]]] = []
+    seen_names: set[str] = set()
+    for part in str(raw or "").split(";"):
+        entry = part.strip()
+        if not entry:
+            continue
+        if "=" not in entry:
+            raise ValueError(f"Invalid profile menu entry {entry!r}; expected 'name=L:bits,...'")
+        name, spec = entry.split("=", 1)
+        name = name.strip()
+        if not name:
+            raise ValueError(f"Empty profile name in {entry!r}")
+        if name in seen_names:
+            raise ValueError(f"Duplicate profile name {name!r} in --quantize-kv-profile-menu")
+        seen_names.add(name)
+        pmap = parse_layer_bits_spec(
+            spec.strip(), allowed_layers=scope_layers, require_all_layers=True
+        )
+        out.append((name, pmap))
+    if not out:
+        raise ValueError(f"--quantize-kv-profile-menu must contain at least one profile (got {raw!r})")
+    return out
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Train MongrelKV-native QAT LoRA adapter.")
     p.add_argument("--model", default=DEFAULT_PRIMARY_MODEL)
@@ -2287,7 +2374,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-qa-tokens", type=int, default=512)
     p.add_argument("--quantize-kv-prob", type=float, default=0.5)
     p.add_argument("--quantize-kv-bits", default="8", help="Comma-separated QAT bitwidths from {8,4}, e.g. '8,4'")
-    p.add_argument("--quantize-kv-layer-bits", default="", help="Optional per-layer QAT bitwidth overrides, e.g. '23:8,5:4,11:4,17:4'")
+    p.add_argument("--quantize-kv-layer-bits", default="", help="Optional per-layer QAT bitwidth overrides covering every scope layer, e.g. '23:8,5:4,11:4,17:4'")
+    p.add_argument("--quantize-kv-profile-menu", default="", help="Optional semicolon-separated per-layer QAT profile menu for bit-dropout training (mutually exclusive with --quantize-kv-layer-bits)")
     p.add_argument("--symbol-loss-weight", type=float, default=2.5)
     p.add_argument("--teacher-kl-weight", type=float, default=0.0, help="Optional cross-scope text-RAG teacher KL distillation weight (Codex R11 Idea #3)")
     p.add_argument("--teacher-kl-temp", type=float, default=1.0, help="Temperature for teacher KL distillation")

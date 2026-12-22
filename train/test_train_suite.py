@@ -10393,6 +10393,55 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
                 bad, phase="kv_warm_trusted", expected_scope="fa_5_11_17_23", expected_profile="l5_11q8_l17_23q4"
             )
 
+    def test_qat_layer_bits_and_profile_menu_fail_closed(self):
+        try:
+            import approach2_p58_mongrel_kv as p58
+            import train_approach2_mongrel_kv_lora as t_mkv
+        except ModuleNotFoundError as exc:
+            if exc.name == "torch":
+                self.skipTest("torch not installed locally")
+            raise
+
+        fa4 = (5, 11, 17, 23)
+        # Valid exact coverage succeeds.
+        parsed = p58.parse_layer_bits_spec(
+            "23:8,5:4,11:4,17:4", allowed_layers=fa4, require_all_layers=True
+        )
+        self.assertEqual(parsed, {5: 4, 11: 4, 17: 4, 23: 8})
+
+        # Missing scope layer fails closed (no silent fallback to default_bits).
+        with self.assertRaisesRegex(ValueError, "missing scope layers"):
+            p58.parse_layer_bits_spec(
+                "5:8,11:8,23:4", allowed_layers=fa4, require_all_layers=True
+            )
+
+        # Out-of-scope layer ID fails closed.
+        with self.assertRaisesRegex(ValueError, "outside scope layers"):
+            p58.parse_layer_bits_spec(
+                "5:8,11:8,17:4,22:4,23:4", allowed_layers=fa4, require_all_layers=True
+            )
+
+        # Duplicate layer ID fails closed.
+        with self.assertRaisesRegex(ValueError, "Duplicate layer"):
+            p58.parse_layer_bits_spec(
+                "5:8,5:4,11:8,17:4,23:4", allowed_layers=fa4, require_all_layers=True
+            )
+
+        # Valid bit-dropout profile menu parses cleanly.
+        menu = t_mkv._parse_quantize_kv_profile_menu(
+            "l23q8_restq4=23:8,5:4,11:4,17:4;l5_11q8_l17_23q4=5:8,11:8,17:4,23:4;int8=5:8,11:8,17:8,23:8",
+            fa4,
+        )
+        self.assertEqual([n for n, _ in menu], ["l23q8_restq4", "l5_11q8_l17_23q4", "int8"])
+        self.assertEqual(menu[0][1][23], 8)
+        self.assertEqual(menu[0][1][5], 4)
+
+        # Under-specified profile inside menu fails closed.
+        with self.assertRaisesRegex(ValueError, "missing scope layers"):
+            t_mkv._parse_quantize_kv_profile_menu(
+                "good=5:8,11:8,17:8,23:8;bad=5:8,11:8,17:4", fa4
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

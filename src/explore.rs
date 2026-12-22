@@ -819,6 +819,10 @@ pub struct EvidenceCompileRequest {
     pub max_blast_radius: usize,
     pub token_budget: usize,
     pub read_snapshot: Option<Snapshot>,
+    /// Optional allowlist of candidate `memory_id`s; when `Some`, compiled blocks,
+    /// `original_tokens`, `retained_ids`, and `prefix_fingerprint` are restricted
+    /// strictly to these IDs.
+    pub candidate_ids: Option<Vec<i64>>,
 }
 
 impl Default for EvidenceCompileRequest {
@@ -837,6 +841,7 @@ impl Default for EvidenceCompileRequest {
             max_blast_radius: 12,
             token_budget: DEFAULT_EVIDENCE_TOKEN_BUDGET,
             read_snapshot: None,
+            candidate_ids: None,
         }
     }
 }
@@ -962,6 +967,12 @@ pub fn compile_evidence_bundle(
         read_snapshot: snap,
     };
     let mut bundle = explore_codebase(store, embedder, &explore_req)?;
+    if let Some(ref allowed) = req.candidate_ids {
+        let allowed_set: HashSet<i64> = allowed.iter().copied().collect();
+        bundle
+            .entries
+            .retain(|e| allowed_set.contains(&e.memory_id));
+    }
 
     let original_tokens: usize = bundle
         .entries

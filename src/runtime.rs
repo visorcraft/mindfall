@@ -2924,7 +2924,10 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             repo_map: self.config.repo_map.clone(),
                             default_limit: self.config.default_query_limit,
                             candidate_k: self.config.candidate_k,
-                            touch_stats_on_query: true,
+                            // A2 (presentation-aware accounting): MindfallRuntime touches
+                            // `memory_stats` ONLY for hits retained and actually presented
+                            // after budgeting / compact SCIP compilation (never dropped hits).
+                            touch_stats_on_query: false,
                             expand_parent_window: self.config.expand_parent_window,
                             expand_graph_neighbors: self.config.expand_graph_neighbors,
                             guarded_supersede: self.config.guarded_supersede,
@@ -3169,29 +3172,44 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                                 max_entries: hits.len().clamp(1, 20),
                                                 token_budget: budget,
                                                 read_snapshot: Some(turn_snapshot.snapshot()),
+                                                candidate_ids: Some(
+                                                    hits.iter().map(|h| h.id).collect(),
+                                                ),
                                                 ..Default::default()
                                             };
-                                            if let Ok(bundle) =
-                                                crate::explore::compile_evidence_bundle(
-                                                    &self.store,
-                                                    self.embedder.clone(),
-                                                    &req,
-                                                )
-                                            {
-                                                if !bundle.blocks.is_empty() {
+                                            match crate::explore::compile_evidence_bundle(
+                                                &self.store,
+                                                self.embedder.clone(),
+                                                &req,
+                                            ) {
+                                                Ok(bundle) if !bundle.blocks.is_empty() => {
                                                     let hit_by_id: BTreeMap<i64, _> = hits
                                                         .iter()
                                                         .map(|h| (h.id, h.clone()))
                                                         .collect();
-                                                    let retained_hits: Vec<_> = bundle
-                                                        .retained_ids
-                                                        .iter()
-                                                        .filter_map(|id| hit_by_id.get(id).cloned())
-                                                        .collect();
-                                                    if !retained_hits.is_empty() {
-                                                        *hits = retained_hits;
+                                                    let mut presented_hits = Vec::new();
+                                                    for block in &bundle.blocks {
+                                                        if let Some(orig) =
+                                                            hit_by_id.get(&block.memory_id)
+                                                        {
+                                                            let mut h = orig.clone();
+                                                            h.symbol_path =
+                                                                block.symbol_path.clone();
+                                                            h.memory_kind =
+                                                                block.memory_kind.clone();
+                                                            h.content =
+                                                                render_scip_block_presented_body(
+                                                                    block,
+                                                                );
+                                                            h.neighbors.clear();
+                                                            h.graph_summary = None;
+                                                            presented_hits.push(h);
+                                                        }
+                                                    }
+                                                    if !presented_hits.is_empty() {
+                                                        *hits = presented_hits;
                                                         evidence_map.register_hits(hits);
-                                                        let retained_set: HashSet<i64> =
+                                                        let rendered_ids: HashSet<i64> =
                                                             hits.iter().map(|h| h.id).collect();
                                                         let aliases =
                                                             if self.config.enable_ordinal_aliases {
@@ -3202,10 +3220,35 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                                         compact_xml_override =
                                                             Some(render_scip_mem_result_xml(
                                                                 &bundle.blocks,
-                                                                &retained_set,
+                                                                &rendered_ids,
                                                                 aliases,
                                                             ));
+                                                    } else {
+                                                        // A3 fail-closed: never fall back to full bodies
+                                                        // when compact SCIP compilation yields no overlap.
+                                                        hits.clear();
+                                                        compact_xml_override = Some(
+                                                            ProtocolOutcome::Query {
+                                                                mode: q.mode,
+                                                                hits: Vec::new(),
+                                                                low_confidence: *low_confidence,
+                                                            }
+                                                            .to_xml(),
+                                                        );
                                                     }
+                                                }
+                                                Ok(_) | Err(_) => {
+                                                    // A3 fail-closed: empty bundle or compile error
+                                                    // must not silently degrade to uncompacted full bodies.
+                                                    hits.clear();
+                                                    compact_xml_override = Some(
+                                                        ProtocolOutcome::Query {
+                                                            mode: q.mode,
+                                                            hits: Vec::new(),
+                                                            low_confidence: *low_confidence,
+                                                        }
+                                                        .to_xml(),
+                                                    );
                                                 }
                                             }
                                         }
@@ -3252,6 +3295,14 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                         }
                                     }
                                     evidence_map.register_hits(hits);
+                                }
+                                // A2: Record access updates in a single batch transaction
+                                // only for primary hits actually presented after budgeting,
+                                // compact SCIP selection, or empty fallback (zero re-embedding).
+                                if !hits.is_empty() {
+                                    let presented_ids: Vec<i64> =
+                                        hits.iter().map(|h| h.id).collect();
+                                    self.store.touch_memory_stats_batch(&presented_ids, op_ts)?;
                                 }
                                 if self.backend.supports_literal_hints() {
                                     self.backend.set_literal_hints(
@@ -3436,6 +3487,40 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
     }
 }
 
+fn render_scip_block_presented_body(block: &crate::explore::CompiledEvidenceBlock) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    if !block.declaration.is_empty() {
+        lines.push(format!(
+            "decl: {}",
+            crate::protocol::sanitize_evidence_body(&block.declaration)
+        ));
+    }
+    let mut rels = Vec::new();
+    if !block.callers.is_empty() {
+        let cs: Vec<String> = block
+            .callers
+            .iter()
+            .map(|r| format!("id={}({}:{})", r.memory_id, r.edge_kind, r.symbol_path))
+            .collect();
+        rels.push(format!("callers={}", cs.join(",")));
+    }
+    if !block.callees.is_empty() {
+        let cs: Vec<String> = block
+            .callees
+            .iter()
+            .map(|r| format!("id={}({}:{})", r.memory_id, r.edge_kind, r.symbol_path))
+            .collect();
+        rels.push(format!("callees={}", cs.join(",")));
+    }
+    if !rels.is_empty() {
+        lines.push(format!(
+            "graph: {}",
+            crate::protocol::sanitize_evidence_body(&rels.join(" | "))
+        ));
+    }
+    lines.join("\n")
+}
+
 fn render_scip_mem_result_xml(
     blocks: &[crate::explore::CompiledEvidenceBlock],
     retained_ids: &HashSet<i64>,
@@ -3464,36 +3549,9 @@ fn render_scip_mem_result_xml(
             crate::protocol::sanitize_evidence_body(&b.symbol_path),
             crate::protocol::sanitize_evidence_body(&b.provenance),
         );
-        if !b.declaration.is_empty() {
-            let _ = writeln!(
-                out,
-                "decl: {}",
-                crate::protocol::sanitize_evidence_body(&b.declaration)
-            );
-        }
-        let mut rels = Vec::new();
-        if !b.callers.is_empty() {
-            let cs: Vec<String> = b
-                .callers
-                .iter()
-                .map(|r| format!("id={}({}:{})", r.memory_id, r.edge_kind, r.symbol_path))
-                .collect();
-            rels.push(format!("callers={}", cs.join(",")));
-        }
-        if !b.callees.is_empty() {
-            let cs: Vec<String> = b
-                .callees
-                .iter()
-                .map(|r| format!("id={}({}:{})", r.memory_id, r.edge_kind, r.symbol_path))
-                .collect();
-            rels.push(format!("callees={}", cs.join(",")));
-        }
-        if !rels.is_empty() {
-            let _ = writeln!(
-                out,
-                "graph: {}",
-                crate::protocol::sanitize_evidence_body(&rels.join(" | "))
-            );
+        let body = render_scip_block_presented_body(b);
+        if !body.is_empty() {
+            let _ = writeln!(out, "{body}");
         }
         let _ = writeln!(out, "[/mem:{}]", b.memory_id);
     }

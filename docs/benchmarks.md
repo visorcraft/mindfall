@@ -1009,3 +1009,40 @@ Following the NexKV transferability review (`arXiv:2612.33383`), closed the in-r
   - **`l5_11q8_l17_23q4` (`27.4 MB`):** `register_ms` `2,575.88 → 300.24 ms` (**`8.58×`**, **`-88.3%`**), `kv_cold_strict total_wall_ms` `4,403.08 → 2,128.35 ms` (**`2.07×`**), `kv_warm_trusted` **`1,727.46 ms`** (`16.67×` vs RAG, `warm_ttft_speedup=0.9852`, `24.76–24.89 tok/s`, `pld=16`, `[T,T,T]`).
   - **`int8` (`35.9 MB`):** `register_ms` `2,988.27 → 456.36 ms` (**`6.55×`**, **`-84.7%`**), `kv_cold_strict total_wall_ms` `4,834.46 → 2,304.80 ms` (**`2.10×`**), `kv_warm_trusted` **`1,722.76 ms`** (`16.72×` vs RAG, `warm_ttft_speedup=0.9852`, `24.84–24.99 tok/s`, `pld=16`, `[T,T,T]`).
 - **Verification counts (`mindfall v0.3.2`):** x86_64 **`186/186`** Rust tests PASS (`23` test targets + 0-test doctest; `lib=20`, `mindfall_runtime=5`, `runtime_tests=38`), ARM64 `+fp16` release **`63/63`** targeted tests PASS (`lib=20`, `mindfall_runtime=5`, `runtime_tests=38`), `cargo fmt --check` + `cargo clippy --all-targets -- -D warnings` `0` warnings, Python **`167`** tests OK (`skipped=67`, `0` failures, `0` errors).
+
+### 5.14 Binary MKKV PUT, Qualification Dry-Run, MemKernel A1/A2/A3 Hardening & A4/A5 Offline Ablations (`2026-12-23`)
+
+- **Binary `POST /v1/mkkv/pages` (`tripi b4f3fd3` + `mindfall 88e9bec`):** Zero-copy `application/octet-stream` page upload with `X-TriPi-Mkkv-Handle`/`X-TriPi-Model` headers (eliminating JSON parsing & base64 encode/decode on cold misses; automatic JSON fallback when server omits `/health` `supports_mkkv_binary_put: true`) plus RFC 4648 canonical base64 padding rejection (`AB==`/`AAB=`). Host-verified on TriPi (`test-http-framing-unit` 11/11, `test-mkkv-unit`, `test-mkkv-route-unit` 10/10, `test-server-models-unit` 482/480 under ASan+UBSan+LSan & TSan, 80-entry manifest OK) and Mindfall (`88e9bec`: `188/188` Rust, `168` Python).
+- **Qualification dry-run with real 4,120-tok NPU report (`--rust-kv-turn-report`, `mindfall 88e9bec`):** Ingested harvested `bench_kv_turn_4120_l5_11q8_l17_23q4.json` + Run #1 `a2_final_champ_kl` Suite 2/1/gencap reports under `--report-only`. **Overall promotion verdict: `FAIL` (`overall_passed: false`, `5/9` gates passed):**
+  - `5` PASS (hardware/safety/throughput): `warm_ttft_speedup=0.9852 >= 0.40`, `greedy_tps=24.76 >= 21.0`, `unauthorized_leaks=0`, `invalid_citations=0`, `malformed_rate <= 0.030`.
+  - `4` FAIL (Run #1 model quality): `sym_f1 >= 0.280`, `ans_f1 >= 0.315`, `abstention >= 0.950`, `gencap` (`34/40` vs `>= 36/40`).
+- **A1 / A2 / A3 Hardening + `mcode` Audit Fixes:**
+  - **A3 (`src/explore.rs`, `src/runtime.rs`):** Compact SCIP mode now restricts `EvidenceCompileRequest::candidate_ids` to `hits` **before** compilation/fingerprinting, registers only actually rendered `decl:`/`graph:` block bodies (no omitted body literals or unrendered neighbor IDs/hints), and fails closed (`hits.clear()` + `count="0"`) on empty overlap or compile error (eliminating the full-body fail-open caught by `mcode`).
+  - **A1 (`src/store.rs`):** `--consolidate` preserves non-selected episodes carrying unique hard technical literals (namespaced `port:`, `hex:`, `hex_const:`, `ver:`, `path:`, `env:`, `num:`, `err:`, `code:` with an explicit POSIX errno allowlist so ordinary prose words like `ERROR`/`EVENT` still consolidate; routine `IsoDate`/`Url` excluded; `<mem_supersede>` untouched; zero re-embedding).
+  - **A2 (`src/store.rs`, `src/runtime.rs`):** Moved `touch_stats_on_query` out of `ProtocolExecutor` in `MindfallRuntime::run_turn` and replaced per-hit writes with single-lock, single-transaction `touch_memory_stats_batch` invoked **only** for actually presented primary hits.
+  - **Training QAT hygiene (`train/approach2_p58_mongrel_kv.py`, `train/train_approach2_mongrel_kv_lora.py`):** Added fail-closed `allowed_layers`/`require_all_layers` checks on `--quantize-kv-layer-bits` (no silent fallback to `default_bits`) plus `--quantize-kv-profile-menu` per-step bit-dropout QAT with resolved maps persisted in checkpoints and `train_summary.json`.
+- **A5-1 Run #1 Suite 2 abstention error anatomy (`suite2_traces.jsonl`, `n=120`):**
+
+| Arm | `tp` | `fp` | `tn` | `fn` | `fp` w/ `gold` retained | `fp` w/ `gold` missed | Abstention Acc |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `arm1_prompt_text_rag` | 2 | 16 | 102 | 0 | **0** | **16** | 0.8667 |
+| `arm2_bf16` | 1 | 8 | 110 | 1 | **0** | **8** | 0.9250 |
+| `arm3_int8` | 1 | 8 | 110 | 1 | **0** | **8** | 0.9250 |
+| `arm5_l5_11q8_l17_23q4` | 1 | 9 | 109 | 1 | **0** | **9** | 0.9167 |
+| `arm5_l23q8_restq4` | 1 | 8 | 110 | 1 | **0** | **8** | 0.9250 |
+
+- **A5-2 Stage-2 cross-encoder zero-inject sweep (`CandleCrossEncoderReranker` `ms-marco-MiniLM-L-6-v2`, `319` queries / `3,145` pairs, `n=21` `abstain=True`, `n=298` answerable):** `AUROC` = `0.7175` (all), `0.8355` (`gold_in_top5`), `0.8046` (`longmemeval` only). `top5_max_cross_prob` medians: `abstain=0.0569` (`p75=0.1853, max=0.9476`), `gold_in_top5=0.9548` (`p25=0.1946`), `gold_missed=0.0311`. **Verdict: DO NOT WIRE unconditional `tau` gate** — `tau=0.05` catches `10/21` (`47.6%`) abstains while dropping `93/298` (`31.2%`) answerable queries (`27/172 = 15.7%` `gold_in_top5`); `tau=0.20` catches `17/21` (`80.9%`) while dropping `119/298` (`39.9%`, `44/172 = 25.6%` `gold_in_top5`); `tau=0.50` catches `19/21` (`90.5%`) while dropping `137/298` (`46.0%`, `55/172 = 32.0%` `gold_in_top5`).
+- **A4 `select_coverage_under_budget` ablation (`120` locked queries, equal token budgets; Stage-2 reranked top-20):**
+
+| Budget | Mode | `gold_any` | `gold_all` | `top1_kept` | Lineages | Pairwise Jaccard | Hits | Mean Tok |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| **512** | `ranked_top5` | **0.3417** | **0.2500** | **1.0000** | 1.02 | 0.1966 | 1.03 | 436 |
+| 512 | `coverage_existing` / `pos_stop` | 0.2083 (`-13.34 pts`) | 0.1750 | 0.4167 | 1.16 | 0.1638 | 1.18 | 404 |
+| **1,024** | `ranked_top5` | **0.4250** | **0.3250** | **1.0000** | 1.88 | 0.2475 | 2.15 | 910 |
+| 1,024 | `coverage_existing` / `pos_stop` | 0.3417 (`-8.33 pts`) | 0.2750 | 0.6500 | 2.32 | 0.1533 | 2.39 | 898 |
+| **2,048** | `ranked_top5` | **0.5000** | **0.4083** | **1.0000** | 3.61 | 0.2522 | 4.31 | 1,848 |
+| 2,048 | `coverage_existing` / `pos_stop` | 0.4667 (`-3.33 pts`) | 0.3583 | 0.8000 | 4.56 | 0.1508 | 4.72 | 1,881 |
+
+  *(BM25 top-20 showed the same loss: `0.3917 → 0.2250` at 512, `0.4833 → 0.3500` at 1,024, `0.5500 → 0.4833` at 2,048.)* **Verdict: DO NOT WIRE** `select_coverage_under_budget` — `marginal / token_cost` density sacrifices `top1` recall for shorter chunks.
+- **Wave 6A `R2-3e` live `80/120` checkpoint (`a2_v6a_eq11_kl`, `quantize_kv_bit_counts={"int8": 2493}`):** `l23q8_restq4` leads (`sym=0.2994, ans=0.2166, abs=0.8875, inv=0.0`, `12.4×` Shuffled-V `0.0241`), beating `BF16` (`0.2765/0.2036/0.8875`), `INT8` (`0.2820/0.2128/0.8750`), `Early-Q8` (`0.2698/0.2086/0.8625`), and beating RAG on `ans` (`0.2099`) & `abs` (`0.8125`).
+

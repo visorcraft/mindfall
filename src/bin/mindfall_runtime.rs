@@ -4482,6 +4482,7 @@ fn main() {
             max_blast_radius: 12,
             token_budget: cli.budget_tokens,
             read_snapshot: None,
+            candidate_ids: None,
         };
         match compile_evidence_bundle(&store, Some(embedder.clone()), &req) {
             Ok(bundle) => {

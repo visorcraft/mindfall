@@ -126,12 +126,27 @@ def quantize_dequantize_kv(
     return dq.to(orig_dtype)
 
 
-def parse_layer_bits_spec(spec: str) -> Dict[int, int]:
-    """Parse per-layer bitwidth overrides like `'23:16,5:8,11:8,17:8'`."""
+def parse_layer_bits_spec(
+    spec: str,
+    *,
+    allowed_layers: Optional[Sequence[int]] = None,
+    require_all_layers: bool = False,
+) -> Dict[int, int]:
+    """Parse per-layer bitwidth overrides like `'23:16,5:8,11:8,17:8'`.
+
+    When `allowed_layers` is provided, rejects any layer ID outside that scope.
+    When `require_all_layers` is True (requires `allowed_layers`), also fails
+    closed unless every layer in `allowed_layers` is explicitly specified.
+    """
     out: Dict[int, int] = {}
     s = str(spec or "").strip()
     if not s:
+        if require_all_layers and allowed_layers:
+            raise ValueError(
+                f"Layer bits spec is empty; must explicitly specify all scope layers {list(allowed_layers)}"
+            )
         return out
+    allowed_set = set(int(x) for x in allowed_layers) if allowed_layers is not None else None
     for part in s.split(","):
         tok = part.strip()
         if not tok:
@@ -145,7 +160,20 @@ def parse_layer_bits_spec(spec: str) -> Dict[int, int]:
             raise ValueError(f"Layer index {lid} out of range [0, 41] in {spec!r}")
         if bits not in (4, 8, 16):
             raise ValueError(f"Layer {lid} bits={bits} must be in {{4, 8, 16}}")
+        if allowed_set is not None and lid not in allowed_set:
+            raise ValueError(
+                f"Layer {lid} in {spec!r} is outside scope layers {sorted(allowed_set)}"
+            )
+        if lid in out:
+            raise ValueError(f"Duplicate layer {lid} in {spec!r}")
         out[lid] = bits
+    if require_all_layers and allowed_set is not None:
+        missing = sorted(allowed_set - set(out.keys()))
+        if missing:
+            raise ValueError(
+                f"Layer bits spec {spec!r} is missing scope layers {missing}; "
+                f"required={sorted(allowed_set)}"
+            )
     return out
 
 
