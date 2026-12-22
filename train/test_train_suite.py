@@ -10209,15 +10209,33 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         g = torch.Generator().manual_seed(17)
         q = torch.randn(8, 12, 512, generator=g) * 0.25
         k = torch.randn(2, 512, 512, generator=g) * 0.25
-        # Verify inverse-RoPE query rotation orthogonality q.(R_d k) == (R_d^T q).k.
+        # Verify inverse-RoPE query rotation orthogonality q.(R_d k) == (R_d^T q).k
+        # and that non-rotary slices [64:256] and [320:512] remain untouched bit-for-bit (Codex P1-05).
         k_rot = ekp.inverse_rotate_query_split_half(k, -64.0)
         q_inv = ekp.inverse_rotate_query_split_half(q, 64.0)
         self.assertLess(abs(float((q[0, 0] @ k_rot[0, 10] - q_inv[0, 0] @ k[0, 10]).item())), 1e-4)
+        self.assertTrue(torch.equal(q_inv[..., 64:256], q[..., 64:256]))
+        self.assertTrue(torch.equal(q_inv[..., 320:512], q[..., 320:512]))
 
         for bits in (8, 16):
             sm = ekp.build_minmax_summaries(k, 64, quant_bits=bits)
             chk = ekp.verify_interval_containment(q, k, sm)
             self.assertTrue(chk["ok"], f"bits={bits} containment failed: {chk}")
+
+        # NaN input must fail containment verification (Codex P2-02).
+        sm8 = ekp.build_minmax_summaries(k, 64, quant_bits=8)
+        q_nan = q.clone()
+        q_nan[0, 0, 0] = float("nan")
+        self.assertFalse(ekp.verify_interval_containment(q_nan, k, sm8)["ok"])
+
+        # Cross-boundary protected literal must protect both intersecting pages (Codex P2-06).
+        toks = ["x"] * 128
+        toks[62] = "COBALT-"
+        toks[63] = "XR"
+        toks[64] = "7729"
+        t1 = ekp.identify_tier1_protected_pages(2, toks, 64, protected_spans=["COBALT-XR7729"])
+        self.assertIn(0, t1)
+        self.assertIn(1, t1)
 
         with tempfile.TemporaryDirectory() as td:
             args = type("A", (), {"seed": 42, "out_dir": td})()
@@ -10227,6 +10245,152 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             self.assertEqual(
                 rep["result"]["by_budget"]["0.25"]["tier1_plus_tier2_hybrid"]["gold_page_recall"],
                 1.0,
+            )
+
+    def test_qualification_consumes_rust_kv_turn_report_and_fails_closed(self) -> None:
+        import json
+        import tempfile
+        import run_a2_qualification_pipeline as rqp
+
+        cand, base, traces, s2, s1, manifest = self._make_qual_fixtures()
+        # Align manifest npu profile to mixed_v2 layers matching fixture candidate.layer_bits.
+        manifest["npu"] = {"scope": "fa_5_11_17_23", "profile": "l5_11q8_l17_23q4"}
+        rust_rep = {
+            "schema": "mindfall.bench_kv_turn.v1",
+            "server_model": "mindfall-a2-champ-Q4_K_M-tripi2d.gguf",
+            "scope": "fa_5_11_17_23",
+            "quant": "mixed_v2",
+            "layer_quants": {"5": 8, "11": 8, "17": 4, "23": 4},
+            "n_tokens": 4120,
+            "decoded_cache_bytes": 162426996,
+            "decoded_cache_len": 1,
+            "max_decoded_cache_bytes": 268435456,
+            "rag_cold": {"kv_telemetry": {"ttft_ms": 26649.41, "decode_tps": 14.71}},
+            "runs": [
+                {
+                    "label": "kv_warm_trusted",
+                    "cache_hit": True,
+                    "execution_route": "LatentKvInjection",
+                    "kv_telemetry": {
+                        "mkkv_injected": True,
+                        "used_resident_handle": True,
+                        "used_inline_fallback": False,
+                        "b64_encode_ms": 0.0,
+                        "register_ms": 0.0,
+                        "ttft_ms": 392.01,
+                        "decode_tps": 24.76,
+                    },
+                }
+            ],
+            "warm_ttft_speedup": round((26649.41 - 392.01) / 26649.41, 4),
+        }
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            s2_p = td_p / "s2.json"
+            s1_p = td_p / "s1.json"
+            gc_p = td_p / "gc.json"
+            tr_p = td_p / "traces.jsonl"
+            mf_p = td_p / "manifest.json"
+            rk_p = td_p / "rust_kv.json"
+            s2_p.write_text(json.dumps(s2), encoding="utf-8")
+            s1_p.write_text(json.dumps(s1), encoding="utf-8")
+            gc_p.write_text(json.dumps({"passed": 38, "total": 40}), encoding="utf-8")
+            mf_p.write_text(json.dumps(manifest), encoding="utf-8")
+            rk_p.write_text(json.dumps(rust_rep), encoding="utf-8")
+            lines = []
+            for arm_name, rows in traces.items():
+                for qid, row in rows.items():
+                    rec = dict(row)
+                    rec["arm"] = arm_name
+                    rec["query_id"] = qid
+                    lines.append(json.dumps(rec))
+            tr_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            # (a) --rust-kv-turn-report works end-to-end with --require-verified-npu
+            args = rqp.argparse.Namespace(
+                candidate_name="rust_kv_ok",
+                suite2_report=s2_p,
+                suite2_arm=cand,
+                suite1_report=s1_p,
+                suite1_arm=None,
+                gencap_report=gc_p,
+                npu_report=None,
+                rust_kv_turn_report=rk_p,
+                rust_kv_turn_phase="kv_warm_trusted",
+                baseline_npu_case="cold_rag_2048",
+                candidate_npu_case="a2_query_only_80",
+                warm_ttft_speedup=None,
+                greedy_tps=None,
+                traces_jsonl=[tr_p],
+                baseline_arm=base,
+                strict_promotion=True,
+                qualification_manifest=mf_p,
+                require_verified_npu=True,
+                mindfall_runtime=None,
+                report_only=True,
+                output_dir=td_p / "out_rust",
+            )
+            try:
+                verdict, rc = rqp.run_pipeline(args)
+            except FileNotFoundError:
+                self.skipTest("mindfall_runtime binary not built")
+            self.assertEqual(rc, 0)
+            self.assertEqual(verdict["provenance"]["npu_evidence_status"], "verified_injected")
+            self.assertEqual(verdict["provenance"]["npu_report_source"], "in_repo_rust_bench_kv_turn")
+            self.assertAlmostEqual(
+                verdict["qualification_input"]["warm_ttft_speedup"],
+                (26649.41 - 392.01) / 26649.41,
+                places=6,
+            )
+            self.assertAlmostEqual(verdict["qualification_input"]["greedy_tps"], 24.76, places=6)
+
+            # (b) Auto-detect via --npu-report works identically.
+            args.npu_report = rk_p
+            args.rust_kv_turn_report = None
+            args.output_dir = td_p / "out_auto"
+            verdict_auto, rc_auto = rqp.run_pipeline(args)
+            self.assertEqual(rc_auto, 0)
+            self.assertEqual(verdict_auto["provenance"]["npu_report_source"], "in_repo_rust_bench_kv_turn")
+
+            # (c) Both --npu-report and --rust-kv-turn-report fails closed.
+            args.rust_kv_turn_report = rk_p
+            with self.assertRaisesRegex(ValueError, "not both"):
+                rqp.run_pipeline(args)
+
+        # Fail-closed validation checks
+        bad = json.loads(json.dumps(rust_rep))
+        bad["runs"][0]["kv_telemetry"]["mkkv_injected"] = False
+        with self.assertRaisesRegex(ValueError, "mkkv_injected must be true"):
+            rqp.validate_rust_kv_turn_measurements(
+                bad, phase="kv_warm_trusted", expected_scope="fa_5_11_17_23", expected_profile="l5_11q8_l17_23q4"
+            )
+        bad = json.loads(json.dumps(rust_rep))
+        bad["runs"][0]["kv_telemetry"]["b64_encode_ms"] = 12.5
+        with self.assertRaisesRegex(ValueError, "b64_encode_ms must be 0.0"):
+            rqp.validate_rust_kv_turn_measurements(
+                bad, phase="kv_warm_trusted", expected_scope="fa_5_11_17_23", expected_profile="l5_11q8_l17_23q4"
+            )
+        bad = json.loads(json.dumps(rust_rep))
+        bad["layer_quants"]["17"] = 8
+        with self.assertRaisesRegex(ValueError, "layer_quants mismatch"):
+            rqp.validate_rust_kv_turn_measurements(
+                bad,
+                phase="kv_warm_trusted",
+                expected_scope="fa_5_11_17_23",
+                expected_profile="l5_11q8_l17_23q4",
+                expected_layer_bits={"5": 8, "11": 8, "17": 4, "23": 4},
+            )
+        bad = json.loads(json.dumps(rust_rep))
+        bad["scope"] = "full_0_23"
+        with self.assertRaisesRegex(ValueError, "scope="):
+            rqp.validate_rust_kv_turn_measurements(
+                bad, phase="kv_warm_trusted", expected_scope="fa_5_11_17_23", expected_profile="l5_11q8_l17_23q4"
+            )
+        bad = json.loads(json.dumps(rust_rep))
+        bad["warm_ttft_speedup"] = 0.5
+        with self.assertRaisesRegex(ValueError, "warm_ttft_speedup mismatch"):
+            rqp.validate_rust_kv_turn_measurements(
+                bad, phase="kv_warm_trusted", expected_scope="fa_5_11_17_23", expected_profile="l5_11q8_l17_23q4"
             )
 
 

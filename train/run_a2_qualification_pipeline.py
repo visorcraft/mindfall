@@ -334,6 +334,140 @@ def _check_rounded_boundary_ambiguity(
 
 _VERIFIED_INJECTION_ROUTES = frozenset({"mongrel_kv_injected", "latent_kv_injected"})
 _VALID_CACHE_STATES = frozenset({"cold", "warm"})
+_RUST_KV_TURN_SCHEMA = "mindfall.bench_kv_turn.v1"
+_RUST_KV_TURN_PHASES = ("kv_warm_trusted", "kv_warm_strict", "kv_cold_strict")
+
+
+def _is_rust_kv_turn_report(report: Optional[Dict[str, Any]]) -> bool:
+    return isinstance(report, dict) and report.get("schema") == _RUST_KV_TURN_SCHEMA
+
+
+def _extract_rust_kv_turn_perf(
+    report: Dict[str, Any],
+    *,
+    phase: str = "kv_warm_trusted",
+) -> Tuple[float, float, Dict[str, Any]]:
+    if not _is_rust_kv_turn_report(report):
+        raise ValueError(
+            f"Expected schema={_RUST_KV_TURN_SCHEMA!r}, got {report.get('schema')!r}"
+        )
+    if phase not in _RUST_KV_TURN_PHASES:
+        raise ValueError(f"Unsupported --rust-kv-turn-phase {phase!r}; expected {_RUST_KV_TURN_PHASES}")
+    n_tokens = _require_nonneg_int(report, "n_tokens", ctx="rust_kv_turn")
+    if n_tokens <= 0:
+        raise ValueError(f"rust_kv_turn.n_tokens must be > 0, got {n_tokens}")
+    cache_len = _require_nonneg_int(report, "decoded_cache_len", ctx="rust_kv_turn")
+    if cache_len < 1:
+        raise ValueError(f"rust_kv_turn.decoded_cache_len must be >= 1, got {cache_len}")
+    cache_bytes = _require_nonneg_int(report, "decoded_cache_bytes", ctx="rust_kv_turn")
+    max_cache_bytes = _require_nonneg_int(report, "max_decoded_cache_bytes", ctx="rust_kv_turn")
+    if cache_bytes > max_cache_bytes:
+        raise ValueError(
+            f"rust_kv_turn.decoded_cache_bytes={cache_bytes} exceeds max_decoded_cache_bytes={max_cache_bytes}"
+        )
+    rag = report.get("rag_cold")
+    rag_tel = rag.get("kv_telemetry") if isinstance(rag, dict) else None
+    if not isinstance(rag_tel, dict):
+        raise ValueError("rust_kv_turn missing rag_cold.kv_telemetry")
+    rag_ttft = _require_pos_finite_float(rag_tel, "ttft_ms", ctx="rust_kv_turn.rag_cold.kv_telemetry")
+
+    runs = report.get("runs")
+    if not isinstance(runs, list):
+        raise ValueError("rust_kv_turn missing 'runs' list")
+    matches = [r for r in runs if isinstance(r, dict) and r.get("label") == phase]
+    if len(matches) != 1:
+        raise ValueError(
+            f"rust_kv_turn expected exactly 1 run with label={phase!r}, found {len(matches)}"
+        )
+    run = matches[0]
+    ctx = f"rust_kv_turn.runs[{phase}]"
+    if run.get("execution_route") != "LatentKvInjection":
+        raise ValueError(
+            f"{ctx}.execution_route={run.get('execution_route')!r} != 'LatentKvInjection'"
+        )
+    tel = run.get("kv_telemetry")
+    if not isinstance(tel, dict):
+        raise ValueError(f"{ctx} missing kv_telemetry")
+    if tel.get("mkkv_injected") is not True:
+        raise ValueError(f"{ctx}.kv_telemetry.mkkv_injected must be true")
+    cand_ttft = _require_pos_finite_float(tel, "ttft_ms", ctx=f"{ctx}.kv_telemetry")
+    cand_tps = _require_pos_finite_float(tel, "decode_tps", ctx=f"{ctx}.kv_telemetry")
+
+    if phase.startswith("kv_warm_"):
+        if run.get("cache_hit") is not True:
+            raise ValueError(f"{ctx}.cache_hit must be true for warm phase")
+        if tel.get("used_resident_handle") is not True:
+            raise ValueError(f"{ctx}.kv_telemetry.used_resident_handle must be true for warm phase")
+        if tel.get("used_inline_fallback") is not False:
+            raise ValueError(f"{ctx}.kv_telemetry.used_inline_fallback must be false for warm phase")
+        b64_ms = _require_num(tel, "b64_encode_ms", ctx=f"{ctx}.kv_telemetry")
+        reg_ms = _require_num(tel, "register_ms", ctx=f"{ctx}.kv_telemetry")
+        if b64_ms != 0.0:
+            raise ValueError(f"{ctx}.kv_telemetry.b64_encode_ms must be 0.0 on warm phase, got {b64_ms}")
+        if reg_ms != 0.0:
+            raise ValueError(f"{ctx}.kv_telemetry.register_ms must be 0.0 on warm phase, got {reg_ms}")
+
+    speedup = (rag_ttft - cand_ttft) / rag_ttft
+    if phase == "kv_warm_trusted" and report.get("warm_ttft_speedup") is not None:
+        rep_spd = _require_num(report, "warm_ttft_speedup", ctx="rust_kv_turn")
+        if abs(speedup - rep_spd) > 0.0002:
+            raise ValueError(
+                f"rust_kv_turn warm_ttft_speedup mismatch: computed={speedup:.6f} vs reported={rep_spd:.6f}"
+            )
+    return speedup, cand_tps, tel
+
+
+def validate_rust_kv_turn_measurements(
+    report: Dict[str, Any],
+    *,
+    phase: str,
+    expected_scope: str,
+    expected_profile: str,
+    expected_layer_bits: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Validate an in-repo `mindfall.bench_kv_turn.v1` JSON report against pinned expectations."""
+    speedup, cand_tps, tel = _extract_rust_kv_turn_perf(report, phase=phase)
+    act_scope = str(report.get("scope") or "")
+    if act_scope != expected_scope:
+        raise ValueError(f"rust_kv_turn scope={act_scope!r} != expected '{expected_scope}'")
+    act_quant = str(report.get("quant") or "")
+    uniform_bits = {"bf16": 16, "int8": 8, "int4": 4}
+    if expected_profile in uniform_bits:
+        exp_b = uniform_bits[expected_profile]
+        if act_quant == "mixed_v2" and report.get("layer_quants") is not None:
+            act_lb = _normalize_layer_bits_map(report["layer_quants"], ctx="rust_kv_turn.layer_quants")
+            if not all(b == exp_b for b in act_lb.values()):
+                raise ValueError(
+                    f"rust_kv_turn layer_quants={act_lb} not uniform {exp_b}-bit for profile '{expected_profile}'"
+                )
+        elif act_quant != expected_profile:
+            raise ValueError(
+                f"rust_kv_turn quant={act_quant!r} != expected uniform profile '{expected_profile}'"
+            )
+    else:
+        if act_quant != "mixed_v2":
+            raise ValueError(
+                f"rust_kv_turn quant={act_quant!r} != 'mixed_v2' for profile '{expected_profile}'"
+            )
+    if report.get("layer_quants") is not None and expected_layer_bits is not None:
+        act_lb = _normalize_layer_bits_map(report["layer_quants"], ctx="rust_kv_turn.layer_quants")
+        exp_lb = _normalize_layer_bits_map(expected_layer_bits, ctx="manifest.candidate.layer_bits")
+        if act_lb != exp_lb:
+            raise ValueError(
+                f"rust_kv_turn layer_quants mismatch: actual={act_lb} != expected={exp_lb}"
+            )
+    return {
+        "status": "verified_injected",
+        "npu_report_source": "in_repo_rust_bench_kv_turn",
+        "phase": phase,
+        "scope": expected_scope,
+        "profile": expected_profile,
+        "n_tokens": int(report["n_tokens"]),
+        "server_model": report.get("server_model"),
+        "computed_ttft_speedup": speedup,
+        "decode_tps": cand_tps,
+        "telemetry": tel,
+    }
 
 
 def sha256_file(path: Path) -> str:
@@ -630,11 +764,18 @@ def _classify_npu_evidence_status(
     *,
     candidate_case: str,
     has_override: bool,
+    rust_kv_turn_phase: str = "kv_warm_trusted",
 ) -> str:
     if has_override:
         return "manual_override"
     if npu_report is None:
         return "missing"
+    if _is_rust_kv_turn_report(npu_report):
+        try:
+            _extract_rust_kv_turn_perf(npu_report, phase=rust_kv_turn_phase)
+            return "verified_injected"
+        except ValueError:
+            return "unverified"
     if "query_only" in candidate_case.lower():
         return "proxy_only"
     cases = (
@@ -676,6 +817,7 @@ def build_qualification_input(
     npu_report: Optional[Dict[str, Any]] = None,
     baseline_npu_case: str = "cold_rag_2048",
     candidate_npu_case: str = "a2_query_only_80",
+    rust_kv_turn_phase: str = "kv_warm_trusted",
     warm_ttft_speedup_override: Optional[float] = None,
     greedy_tps_override: Optional[float] = None,
     traces_by_arm: Optional[Dict[str, Dict[str, Dict[str, Any]]]] = None,
@@ -814,12 +956,22 @@ def build_qualification_input(
 
     npu_speedup = None
     npu_tps = None
+    npu_report_source = None
+    rust_kv_tel = None
     if npu_report is not None:
-        npu_speedup, npu_tps = _extract_npu_perf(
-            npu_report,
-            baseline_case=baseline_npu_case,
-            candidate_case=candidate_npu_case,
-        )
+        if _is_rust_kv_turn_report(npu_report):
+            npu_speedup, npu_tps, rust_kv_tel = _extract_rust_kv_turn_perf(
+                npu_report,
+                phase=rust_kv_turn_phase,
+            )
+            npu_report_source = "in_repo_rust_bench_kv_turn"
+        else:
+            npu_speedup, npu_tps = _extract_npu_perf(
+                npu_report,
+                baseline_case=baseline_npu_case,
+                candidate_case=candidate_npu_case,
+            )
+            npu_report_source = "external_npu_report"
     warm_ttft_speedup = (
         warm_ttft_speedup_override if warm_ttft_speedup_override is not None else npu_speedup
     )
@@ -847,6 +999,7 @@ def build_qualification_input(
         npu_report,
         candidate_case=candidate_npu_case,
         has_override=has_npu_override,
+        rust_kv_turn_phase=rust_kv_turn_phase,
     )
     meta = {
         "suite2_arm": suite2_arm,
@@ -854,8 +1007,11 @@ def build_qualification_input(
         "suite1_arm": resolved_s1_arm,
         "metrics_source": metrics_source,
         "invalid_citations_source": inv_source,
-        "baseline_npu_case": baseline_npu_case if npu_report is not None else None,
-        "candidate_npu_case": candidate_npu_case if npu_report is not None else None,
+        "baseline_npu_case": baseline_npu_case if (npu_report is not None and npu_report_source == "external_npu_report") else None,
+        "candidate_npu_case": candidate_npu_case if (npu_report is not None and npu_report_source == "external_npu_report") else None,
+        "npu_report_source": npu_report_source,
+        "rust_kv_turn_phase": rust_kv_turn_phase if npu_report_source == "in_repo_rust_bench_kv_turn" else None,
+        "rust_kv_turn_telemetry": rust_kv_tel,
         "npu_evidence_status": npu_ev_status,
     }
     return payload, meta
@@ -892,6 +1048,7 @@ def render_verdict_markdown(verdict: Dict[str, Any]) -> str:
         f"- **Invalid Citations Source:** `{verdict['provenance']['invalid_citations_source']}`",
         f"- **Evidence Status:** `{verdict['provenance'].get('evidence_status', 'legacy_unmanifested')}`",
         f"- **NPU Evidence Status:** `{verdict['provenance'].get('npu_evidence_status', 'unknown')}`",
+        f"- **NPU Report Source:** `{verdict['provenance'].get('npu_report_source', 'none')}`",
         "",
         "| Gate | Passed | Actual | Threshold |",
         "| --- | --- | --- | --- |",
@@ -922,7 +1079,12 @@ def run_pipeline(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     suite2_report = json.loads(args.suite2_report.read_text(encoding="utf-8"))
     suite1_report = json.loads(args.suite1_report.read_text(encoding="utf-8"))
     gencap_report = json.loads(args.gencap_report.read_text(encoding="utf-8"))
-    npu_report = json.loads(args.npu_report.read_text(encoding="utf-8")) if args.npu_report else None
+    rust_kv_turn_report_path = getattr(args, "rust_kv_turn_report", None)
+    rust_kv_turn_phase = str(getattr(args, "rust_kv_turn_phase", "kv_warm_trusted"))
+    if args.npu_report is not None and rust_kv_turn_report_path is not None:
+        raise ValueError("Pass either --npu-report or --rust-kv-turn-report, not both")
+    effective_npu_path = rust_kv_turn_report_path if rust_kv_turn_report_path is not None else args.npu_report
+    npu_report = json.loads(effective_npu_path.read_text(encoding="utf-8")) if effective_npu_path else None
 
     manifest_verification: Optional[Dict[str, Any]] = None
     npu_verification: Optional[Dict[str, Any]] = None
@@ -977,7 +1139,7 @@ def run_pipeline(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                     "Manual --warm-ttft-speedup / --greedy-tps overrides are forbidden for verified NPU promotion"
                 )
             if npu_report is None:
-                raise ValueError("--npu-report is required for verified NPU promotion")
+                raise ValueError("--npu-report or --rust-kv-turn-report is required for verified NPU promotion")
             exp_scope = str(
                 (npu_pin or {}).get("scope")
                 or (manifest.get("candidate") or {}).get("scope")
@@ -988,12 +1150,21 @@ def run_pipeline(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                 raise ValueError(
                     "Manifest must specify npu.scope (or candidate.scope) and npu.profile for verified NPU promotion"
                 )
-            npu_verification = validate_injected_npu_measurements(
-                npu_report,
-                candidate_case=args.candidate_npu_case,
-                expected_scope=exp_scope,
-                expected_profile=exp_profile,
-            )
+            if _is_rust_kv_turn_report(npu_report):
+                npu_verification = validate_rust_kv_turn_measurements(
+                    npu_report,
+                    phase=rust_kv_turn_phase,
+                    expected_scope=exp_scope,
+                    expected_profile=exp_profile,
+                    expected_layer_bits=(manifest.get("candidate") or {}).get("layer_bits"),
+                )
+            else:
+                npu_verification = validate_injected_npu_measurements(
+                    npu_report,
+                    candidate_case=args.candidate_npu_case,
+                    expected_scope=exp_scope,
+                    expected_profile=exp_profile,
+                )
     elif require_verified_npu:
         raise ValueError("--require-verified-npu requires --qualification-manifest specifying expected scope and profile")
 
@@ -1007,6 +1178,7 @@ def run_pipeline(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         npu_report=npu_report,
         baseline_npu_case=args.baseline_npu_case,
         candidate_npu_case=args.candidate_npu_case,
+        rust_kv_turn_phase=rust_kv_turn_phase,
         warm_ttft_speedup_override=args.warm_ttft_speedup,
         greedy_tps_override=args.greedy_tps,
         traces_by_arm=traces_by_arm,
@@ -1078,6 +1250,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--suite1-arm", default=None)
     p.add_argument("--gencap-report", type=Path, required=True)
     p.add_argument("--npu-report", type=Path, default=None)
+    p.add_argument("--rust-kv-turn-report", type=Path, default=None)
+    p.add_argument(
+        "--rust-kv-turn-phase",
+        default="kv_warm_trusted",
+        choices=_RUST_KV_TURN_PHASES,
+    )
     p.add_argument("--baseline-npu-case", default="cold_rag_2048")
     p.add_argument("--candidate-npu-case", default="a2_query_only_80")
     p.add_argument("--warm-ttft-speedup", type=float, default=None)

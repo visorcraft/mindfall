@@ -34,6 +34,7 @@ DEFAULT_BUDGETS: Tuple[float, ...] = (0.25, 0.50, 0.75, 1.0)
 DEFAULT_SUBPAGE_SIZES: Tuple[int, ...] = (16, 32, 64, 128)
 DEFAULT_ROPE_DIM = 128
 DEFAULT_ROPE_THETA = 1_000_000.0
+DEFAULT_ATTN_SCALE = 1.0  # Gemma-4 / Nemotron Bolt uses scaling=1.0 (not 1/sqrt(head_dim)).
 _MEM_HEADER_RE = re.compile(r"\[/?mem:\d+")
 
 
@@ -50,31 +51,33 @@ def inverse_rotate_query_split_half(
     rope_dim: int = DEFAULT_ROPE_DIM,
     rope_theta: float = DEFAULT_ROPE_THETA,
 ) -> Any:
-    """Apply transpose split-half RoPE rotation `R_delta^T q` so `q . (R_delta k) == (R_delta^T q) . k`.
+    """Apply transpose Gemma-4 proportional split-half RoPE `R_delta^T q` so `q . (R_d k) == (R_d^T q) . k`.
 
-    `q` has shape `[..., head_dim]`. Only the first `rope_dim` dimensions are rotated using
-    Gemma-4's split-half layout (`[0..half]` paired with `[half..rope_dim]`).
+    Matches `src/kv_economics.rs` and `tripi_mkkv.c`: pairs `(j, j + head_dim // 2)` for
+    `j in 0..(rope_dim // 2)` with frequency exponent `-(2.0 * j) / head_dim`.
     """
     torch = _require_torch()
     if delta == 0.0 or rope_dim <= 0:
         return q
-    half = rope_dim // 2
-    if rope_dim % 2 != 0 or rope_dim > q.shape[-1]:
-        raise ValueError(f"Invalid rope_dim={rope_dim} for head_dim={q.shape[-1]}")
+    head_dim = int(q.shape[-1])
+    half = head_dim // 2
+    pairs = rope_dim // 2
+    if head_dim % 2 != 0 or rope_dim % 2 != 0 or rope_dim > head_dim:
+        raise ValueError(f"Invalid rope_dim={rope_dim} for head_dim={head_dim}")
 
     q_f = q.float()
     out = q_f.clone()
-    idx = torch.arange(0, half, device=q_f.device, dtype=torch.float32)
-    inv_freq = 1.0 / (rope_theta ** (idx / float(half)))
+    idx = torch.arange(0, pairs, device=q_f.device, dtype=torch.float64)
+    inv_freq = float(rope_theta) ** (-(2.0 * idx) / float(head_dim))
     ang = float(delta) * inv_freq
-    cos = torch.cos(ang)
-    sin = torch.sin(ang)
+    cos = torch.cos(ang).to(torch.float32)
+    sin = torch.sin(ang).to(torch.float32)
 
-    x0 = q_f[..., :half]
-    x1 = q_f[..., half:rope_dim]
+    x0 = q_f[..., :pairs]
+    x1 = q_f[..., half : half + pairs]
     # Forward R_d: (x0*c - x1*s, x1*c + x0*s); transpose R_d^T negates sin.
-    out[..., :half] = x0 * cos + x1 * sin
-    out[..., half:rope_dim] = x1 * cos - x0 * sin
+    out[..., :pairs] = x0 * cos + x1 * sin
+    out[..., half : half + pairs] = x1 * cos - x0 * sin
     return out.to(dtype=q.dtype)
 
 
@@ -110,24 +113,30 @@ def build_minmax_summaries(
     hi = torch.stack(hi_pages, dim=1)
 
     if quant_bits == 16:
+        # True serialized BF16 outward rounding (no hidden FP32 repair tensor).
         lo_q = lo.to(torch.bfloat16)
         hi_q = hi.to(torch.bfloat16)
-        # Outward widen by 1 ULP in float32 around BF16 quantization error (conservative bound).
-        lo_rec = torch.minimum(lo_q.float(), lo)
-        hi_rec = torch.maximum(hi_q.float(), hi)
+        neg_inf = torch.full_like(lo_q, float("-inf"))
+        pos_inf = torch.full_like(hi_q, float("inf"))
+        lo_q = torch.where(lo_q.float() > lo, torch.nextafter(lo_q, neg_inf), lo_q)
+        hi_q = torch.where(hi_q.float() < hi, torch.nextafter(hi_q, pos_inf), hi_q)
+        lo_rec = lo_q.float()
+        hi_rec = hi_q.float()
         bytes_per_page = 2 * n_kvh * hd * 2
         summary_bytes = n_pages * bytes_per_page
     elif quant_bits == 8:
-        # Per-(kv_head, page) symmetric INT8 with outward floor(lo)/ceil(hi) guaranteeing containment.
-        max_abs = torch.maximum(lo.abs(), hi.abs()).amax(dim=-1, keepdim=True).clamp_min(1e-8)
-        scale = max_abs / 127.0
-        lo_i8 = torch.floor(lo / scale).clamp(-127.0, 127.0)
-        hi_i8 = torch.ceil(hi / scale).clamp(-127.0, 127.0)
-        lo_rec = lo_i8 * scale
-        hi_rec = hi_i8 * scale
-        # Check exact containment in float32; absorb rare float rounding ulp cleanly.
-        lo_rec = torch.minimum(lo_rec, lo)
-        hi_rec = torch.maximum(hi_rec, hi)
+        # True serialized FP16 scale + INT8 outward floor(lo)/ceil(hi) (no hidden FP32 repair).
+        max_abs = torch.maximum(lo.abs(), hi.abs()).amax(dim=-1, keepdim=True).clamp_min(1e-6)
+        scale_raw = max_abs / 127.0
+        scale_f16 = scale_raw.to(torch.float16)
+        # Round serialized FP16 scale upward if rounding reduced it below scale_raw.
+        pos_inf_h = torch.full_like(scale_f16, float("inf"))
+        scale_f16 = torch.where(scale_f16.float() < scale_raw, torch.nextafter(scale_f16, pos_inf_h), scale_f16)
+        scale_ser = scale_f16.float().clamp_min(1e-6)
+        lo_i8 = torch.floor(lo / scale_ser).clamp(-128.0, 127.0).to(torch.int8)
+        hi_i8 = torch.ceil(hi / scale_ser).clamp(-128.0, 127.0).to(torch.int8)
+        lo_rec = lo_i8.float() * scale_ser
+        hi_rec = hi_i8.float() * scale_ser
         bytes_per_page = 2 * n_kvh * hd + n_kvh * 2  # INT8 min+max + FP16 scale
         summary_bytes = n_pages * bytes_per_page
     else:
@@ -152,7 +161,7 @@ def verify_interval_containment(
     *,
     atol: float = 1e-4,
 ) -> Dict[str, Any]:
-    """Assert `upper_bound >= max_t <q, K_t> - atol` for every `(q_head, page)`."""
+    """Assert `upper_bound >= max_t <q, K_t> - atol` for every `(q_head, page)` (fail-closed on NaN/Inf)."""
     torch = _require_torch()
     n_qh, _q_tok, hd = q.shape
     n_kvh, n_tok, _ = k.shape
@@ -163,6 +172,19 @@ def verify_interval_containment(
     hi = summary["hi"].float()
     qf = q.float().mean(dim=1)  # [H_q, D] for fixed-q check
     kf = k.float()
+
+    if not (
+        bool(torch.isfinite(qf).all().item())
+        and bool(torch.isfinite(kf).all().item())
+        and bool(torch.isfinite(lo).all().item())
+        and bool(torch.isfinite(hi).all().item())
+    ):
+        return {
+            "ok": False,
+            "max_violation": float("inf"),
+            "checked_pairs": 0,
+            "error": "non_finite_input",
+        }
 
     max_violation = 0.0
     checked = 0
@@ -176,11 +198,18 @@ def verify_interval_containment(
             e = min(n_tok, s + sp)
             exact_max = (kf[kvh, s:e, :] @ qv).max()
             viol = float((exact_max - bounds[p]).item())
+            if not math.isfinite(viol):
+                return {
+                    "ok": False,
+                    "max_violation": float("inf"),
+                    "checked_pairs": checked,
+                    "error": "non_finite_violation",
+                }
             if viol > max_violation:
                 max_violation = viol
             checked += 1
     return {
-        "ok": max_violation <= atol,
+        "ok": checked > 0 and math.isfinite(max_violation) and max_violation <= atol,
         "max_violation": max_violation,
         "checked_pairs": checked,
     }
@@ -220,27 +249,32 @@ def score_subpages_per_qhead_max(q: Any, summary: Dict[str, Any]) -> List[float]
     return [float(x) for x in stacked.max(dim=0).values.tolist()]
 
 
-def exact_subpage_attention_mass(q: Any, k: Any, subpage_tokens: int) -> List[float]:
-    """Compute ground-truth softmax attention mass falling on each sub-page."""
+def exact_subpage_attention_mass(
+    q: Any,
+    k: Any,
+    subpage_tokens: int,
+    *,
+    attn_scale: float = DEFAULT_ATTN_SCALE,
+) -> List[float]:
+    """Compute ground-truth softmax attention mass per sub-page (per-position softmax averaged)."""
     torch = _require_torch()
-    n_qh, _q_tok, hd = q.shape
+    n_qh, q_tok, _hd = q.shape
     n_kvh, n_tok, _ = k.shape
     gqa = n_qh // n_kvh
     sp = max(1, int(subpage_tokens))
     n_pages = (n_tok + sp - 1) // sp
-    scale = 1.0 / math.sqrt(float(hd))
-    qf = q.float().mean(dim=1)  # [H_q, D]
-    kf = k.float()
+    qf = q.float()  # [H_q, Q_tok, D]
+    kf = k.float()  # [H_kv, N_tok, D]
     mass = torch.zeros(n_pages, dtype=torch.float32)
     for qh in range(n_qh):
         kvh = qh // gqa
-        logits = (kf[kvh] @ qf[qh]) * scale
-        probs = torch.softmax(logits, dim=0)
+        logits = (qf[qh] @ kf[kvh].transpose(0, 1)) * float(attn_scale)  # [Q_tok, N_tok]
+        probs = torch.softmax(logits, dim=-1).mean(dim=0)  # avg per-position softmax
         for p in range(n_pages):
             s = p * sp
             e = min(n_tok, s + sp)
             mass[p] += probs[s:e].sum()
-    mass = mass / float(n_qh)
+    mass = mass / float(max(1, n_qh))
     return [float(x) for x in mass.tolist()]
 
 
@@ -252,23 +286,44 @@ def identify_tier1_protected_pages(
     protected_spans: Optional[Sequence[str]] = None,
     sink_pages: int = 1,
 ) -> List[int]:
-    """Identify Tier-1 protected sub-pages (sinks + `[mem:...]` headers + literal spans)."""
+    """Identify Tier-1 protected sub-pages across the FULL joined text (catches boundary-spanning literals)."""
     prot = set()
     for i in range(min(sink_pages, n_pages)):
         prot.add(i)
     if n_pages > 0:
         prot.add(n_pages - 1)
-    if token_texts:
-        span_set = set(protected_spans or ())
-        for p in range(n_pages):
-            s = p * subpage_tokens
-            e = min(len(token_texts), s + subpage_tokens)
-            joined = "".join(token_texts[s:e])
-            if _MEM_HEADER_RE.search(joined):
-                prot.add(p)
+    if token_texts and n_pages > 0:
+        # Build token char-span table and map full-sequence matches onto every intersecting page.
+        chunks: List[str] = []
+        tok_page_ranges: List[Tuple[int, int, int]] = []
+        pos = 0
+        for ti, tok_s in enumerate(token_texts):
+            p_idx = min(n_pages - 1, ti // subpage_tokens)
+            chunks.append(tok_s)
+            tok_page_ranges.append((pos, pos + len(tok_s), p_idx))
+            pos += len(tok_s)
+        full_text = "".join(chunks)
+
+        def _mark_char_range(cs: int, ce: int) -> None:
+            for ts, te, pidx in tok_page_ranges:
+                if te <= cs:
+                    continue
+                if ts >= ce:
+                    break
+                prot.add(pidx)
+
+        for m in _MEM_HEADER_RE.finditer(full_text):
+            _mark_char_range(m.start(), m.end())
+        for sp in protected_spans or ():
+            if not sp:
                 continue
-            if any(sp in joined for sp in span_set):
-                prot.add(p)
+            start = 0
+            while True:
+                idx = full_text.find(sp, start)
+                if idx < 0:
+                    break
+                _mark_char_range(idx, idx + len(sp))
+                start = idx + 1
     return sorted(prot)
 
 
@@ -299,12 +354,22 @@ def select_pages_for_policy(
         return sorted(ranked[:k_keep])
     if policy == "tier1_plus_tier2_hybrid":
         t1_set = set(tier1_pages)
-        # Keep Tier-1 up to budget (prioritizing sinks & ranked Tier-1), fill rest by Tier-2 max.
-        t1_ranked = sorted(tier1_pages, key=lambda i: (-scores_qhead_max[i], i))
-        chosen = list(t1_ranked[:k_keep])
+        # Always reserve mandatory sinks (page 0 and last page) before ranking other Tier-1 pages.
+        sinks = [i for i in (0, n_pages - 1) if i in t1_set]
+        sinks = list(dict.fromkeys(sinks))
+        chosen = sinks[:k_keep]
+        chosen_set = set(chosen)
+        if len(chosen) < k_keep:
+            t1_rest = sorted(
+                (i for i in tier1_pages if i not in chosen_set),
+                key=lambda i: (-scores_qhead_max[i], i),
+            )
+            take = t1_rest[: k_keep - len(chosen)]
+            chosen.extend(take)
+            chosen_set.update(take)
         if len(chosen) < k_keep:
             rest = sorted(
-                (i for i in range(n_pages) if i not in t1_set),
+                (i for i in range(n_pages) if i not in chosen_set),
                 key=lambda i: (-scores_qhead_max[i], i),
             )
             chosen.extend(rest[: k_keep - len(chosen)])
@@ -438,8 +503,10 @@ def run_model_eval(args: argparse.Namespace) -> Dict[str, Any]:
     from peft import PeftModel
     from transformers import AutoModelForImageTextToText, AutoTokenizer
     import approach2_p57_dual_channel as p57
-    from approach2_p58_mongrel_kv import SCOPE_GLOBAL_LAYERS
+    from approach2_p58_mongrel_kv import SCOPE_LAYERS
 
+    if args.scope not in SCOPE_LAYERS:
+        raise ValueError(f"Unknown scope {args.scope!r}; available: {sorted(SCOPE_LAYERS)}")
     t0 = time.time()
     tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=True)
     dtype = torch.bfloat16 if args.bf16 else torch.float32
@@ -454,7 +521,7 @@ def run_model_eval(args: argparse.Namespace) -> Dict[str, Any]:
         if args.adapter_path
         else base.eval()
     )
-    scope_layers = list(SCOPE_GLOBAL_LAYERS[args.scope])
+    scope_layers = list(SCOPE_LAYERS[args.scope])
     rows = [json.loads(ln) for ln in Path(args.locked_eval).read_text().splitlines() if ln.strip()]
     if args.max_queries > 0:
         rows = rows[: args.max_queries]
@@ -467,13 +534,17 @@ def run_model_eval(args: argparse.Namespace) -> Dict[str, Any]:
         }
         contain_ok = 0
         contain_tot = 0
+        evaluated_samples = 0
+        skipped_samples = 0
         for row in rows:
             doc_txt = str(row.get("doc_txt") or row.get("gold_context") or "")
             q_txt = str(row.get("question") or row.get("query") or "")
             if not doc_txt or not q_txt:
+                skipped_samples += 1
                 continue
             d_ids, q_ids = p57.build_paired_chat_token_ids(tokenizer, doc_txt, q_txt)
             if len(d_ids) < 64 or not q_ids:
+                skipped_samples += 1
                 continue
             d_ids = d_ids[: args.max_doc_tokens]
             full_ids = torch.tensor([d_ids + q_ids], dtype=torch.long, device=device)
@@ -534,12 +605,23 @@ def run_model_eval(args: argparse.Namespace) -> Dict[str, Any]:
                     seed=args.seed,
                 )
                 contain_tot += 1
+                evaluated_samples += 1
                 if res["containment"]["ok"]:
                     contain_ok += 1
                 for bk, pmap in res["by_budget"].items():
                     for pn, pv in pmap.items():
                         agg[bk][pn].append(pv["attention_mass_retained"])
+        if evaluated_samples == 0 or contain_tot == 0:
+            raise RuntimeError(
+                f"eval_kv_page_selection produced 0 evaluated samples at subpage_tokens={sp} (skipped={skipped_samples})"
+            )
+        if contain_ok != contain_tot:
+            raise RuntimeError(
+                f"eval_kv_page_selection containment check failed at subpage_tokens={sp}: {contain_ok}/{contain_tot}"
+            )
         per_size[str(sp)] = {
+            "evaluated_samples": evaluated_samples,
+            "skipped_samples": skipped_samples,
             "containment_ok": f"{contain_ok}/{contain_tot}",
             "mean_attention_mass": {
                 bk: {

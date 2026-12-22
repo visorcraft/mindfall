@@ -1639,23 +1639,84 @@ fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
+const MAX_BENCH_MKKV_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_BENCH_PROMPT_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_bounded_bytes(path: &PathBuf, max_bytes: u64) -> mindfall::Result<Vec<u8>> {
+    let meta = std::fs::metadata(path).map_err(|e| {
+        mindfall::error::MindfallError::Runtime(format!("failed to stat {}: {e}", path.display()))
+    })?;
+    if meta.len() > max_bytes {
+        return Err(mindfall::error::MindfallError::Validation(format!(
+            "file {} ({} bytes) exceeds max allowed {} bytes",
+            path.display(),
+            meta.len(),
+            max_bytes
+        )));
+    }
+    let f = std::fs::File::open(path).map_err(|e| {
+        mindfall::error::MindfallError::Runtime(format!("failed to open {}: {e}", path.display()))
+    })?;
+    let mut out = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    f.take(max_bytes + 1).read_to_end(&mut out).map_err(|e| {
+        mindfall::error::MindfallError::Runtime(format!("failed to read {}: {e}", path.display()))
+    })?;
+    if out.len() as u64 > max_bytes {
+        return Err(mindfall::error::MindfallError::Validation(format!(
+            "file {} grew past max allowed {} bytes during read",
+            path.display(),
+            max_bytes
+        )));
+    }
+    Ok(out)
+}
+
+fn create_private_temp_dir(prefix: &str) -> mindfall::Result<PathBuf> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for attempt in 0..32u32 {
+        let candidate = base.join(format!("{prefix}_{pid}_{}_{attempt}", default_now_ns()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(mindfall::error::MindfallError::Runtime(format!(
+                    "failed to create private temp dir {}: {e}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+    Err(mindfall::error::MindfallError::Runtime(
+        "failed to create unique private temp directory after 32 attempts".into(),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_bench_kv_turn(
     mkkv_path: &PathBuf,
     tripi_addr: &str,
     endpoint: TriPiServerEndpoint,
+    tenant_id: i64,
     query_prompt: &str,
     rag_prompt: Option<&str>,
     literal_hints: &[String],
     max_tokens: usize,
     max_decoded_cache_bytes: usize,
 ) -> mindfall::Result<serde_json::Value> {
-    let mkkv_bytes = std::fs::read(mkkv_path).map_err(|e| {
-        mindfall::error::MindfallError::Runtime(format!(
-            "failed to read {}: {e}",
-            mkkv_path.display()
-        ))
-    })?;
+    if tenant_id <= 0 {
+        return Err(mindfall::error::MindfallError::Validation(format!(
+            "invalid --tenant ({tenant_id}): must be > 0"
+        )));
+    }
+    let mkkv_bytes = read_bounded_bytes(mkkv_path, MAX_BENCH_MKKV_BYTES)?;
+    let raw_mkkv_len = mkkv_bytes.len();
     let meta = inspect_mkkv_metadata(&mkkv_bytes)?;
     let scope = meta.scope;
     let exp_quant = if meta.is_mixed_v2 {
@@ -1669,21 +1730,17 @@ fn run_bench_kv_turn(
         ExpectedPageQuant::UniformV1(KvQuantKind::Int8Group32) => ("int8", "int8_g32"),
         ExpectedPageQuant::UniformV1(KvQuantKind::Int4Group32) => ("int4", "int4_g32"),
     };
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "mindfall_bench_kv_turn_{}_{}",
-        std::process::id(),
-        default_now_ns()
-    ));
+    let tmp_dir = create_private_temp_dir("mindfall_bench_kv_turn")?;
     let _cleanup = TempDirGuard(tmp_dir.clone());
     let db_dir = tmp_dir.join("db");
     let page_dir = tmp_dir.join("pages");
-    std::fs::create_dir_all(&db_dir).map_err(|e| {
+    std::fs::create_dir(&db_dir).map_err(|e| {
         mindfall::error::MindfallError::Runtime(format!(
             "failed to create {}: {e}",
             db_dir.display()
         ))
     })?;
-    std::fs::create_dir_all(&page_dir).map_err(|e| {
+    std::fs::create_dir(&page_dir).map_err(|e| {
         mindfall::error::MindfallError::Runtime(format!(
             "failed to create {}: {e}",
             page_dir.display()
@@ -1694,7 +1751,7 @@ fn run_bench_kv_turn(
     let now_ns = default_now_ns();
     store.insert_memory(&MemoryInput {
         id: 1,
-        tenant_id: 1,
+        tenant_id,
         repo_id: 1,
         state: "active".into(),
         memory_kind: "doc".into(),
@@ -1727,7 +1784,7 @@ fn run_bench_kv_turn(
         revision_id: 1,
         parent_id: None,
         lineage_id: 1,
-        principal_scope: (1, 1),
+        principal_scope: (tenant_id, 1),
         policy_generation: 1,
         transaction_generation: 1,
         valid_from_ts: 1,
@@ -1758,14 +1815,14 @@ fn run_bench_kv_turn(
         &manifest,
         &PagePayload {
             raw_bytes: raw,
-            latent_blob: Some(mkkv_bytes.clone()),
+            latent_blob: Some(mkkv_bytes),
         },
     )?;
 
     let kv_session = Arc::new(Mutex::new(
         MongrelKvPageSession::new(
             WorkingSetBudget {
-                max_bytes: mkkv_bytes.len().saturating_mul(4).max(1024 * 1024),
+                max_bytes: raw_mkkv_len.saturating_mul(4).max(1024 * 1024),
                 max_entries: 16,
             },
             128,
@@ -1806,7 +1863,7 @@ fn run_bench_kv_turn(
         tripi,
         None,
         RuntimeConfig {
-            tenant_id: 1,
+            tenant_id,
             default_repo_id: 1,
             now_ns: now_ns.max(100),
             use_wall_clock: false,
@@ -1856,7 +1913,7 @@ fn run_bench_kv_turn(
             sess.prepare_page(
                 &page_store,
                 "kv_turn_p1",
-                1,
+                tenant_id,
                 1,
                 1,
                 1,
@@ -1878,6 +1935,15 @@ fn run_bench_kv_turn(
         let out = rt.run_turn_with_kv_page_and_hints(query_prompt, None, Some(&page), hints_opt)?;
         let turn_wall_ms = t_turn.elapsed().as_secs_f64() * 1000.0;
         let total_wall_ms = prepare_ms + turn_wall_ms;
+        // Fail closed if the server did not actually perform latent KV injection (Codex P2-03).
+        if out.execution_route != Some(mindfall::adaptive_router::ExecutionRoute::LatentKvInjection)
+            || out.kv_telemetry.as_ref().is_none_or(|t| !t.mkkv_injected)
+        {
+            return Err(mindfall::error::MindfallError::Runtime(format!(
+                "KV benchmark arm '{label}' did not confirm LatentKvInjection with mkkv_injected=true (route={:?})",
+                out.execution_route
+            )));
+        }
         if label == "kv_warm_trusted" {
             warm_ttft_ms = out.kv_telemetry.as_ref().and_then(|t| t.ttft_ms);
             warm_wall_ms = Some(total_wall_ms);
@@ -1910,24 +1976,42 @@ fn run_bench_kv_turn(
         (Some(b), Some(w)) if b > 0.0 => Some(((b - w) / b * 10000.0).round() / 10000.0),
         _ => None,
     };
+    let warm_ttft_ratio = match (rag_ttft_ms, warm_ttft_ms) {
+        (Some(b), Some(w)) if w > 0.0 => Some(((b / w) * 100.0).round() / 100.0),
+        _ => None,
+    };
     let warm_wall_speedup = match (rag_wall_ms, warm_wall_ms) {
         (Some(b), Some(w)) if w > 0.0 => Some(((b / w) * 100.0).round() / 100.0),
         _ => None,
     };
 
+    let mut layer_quants_map = serde_json::Map::new();
+    for &(lid, q) in &meta.layer_quants {
+        let bits = match q {
+            KvQuantKind::Bf16 => 16u64,
+            KvQuantKind::Int8Group32 => 8u64,
+            KvQuantKind::Int4Group32 => 4u64,
+        };
+        layer_quants_map.insert(lid.to_string(), serde_json::json!(bits));
+    }
     Ok(serde_json::json!({
         "schema": "mindfall.bench_kv_turn.v1",
         "mkkv_path": mkkv_path.display().to_string(),
+        "tenant_id": tenant_id,
+        "server_model": rt.backend().discovered_model_id(),
         "scope": scope.as_str(),
         "quant": meta.effective_quant_str(),
+        "layer_quants": serde_json::Value::Object(layer_quants_map),
         "n_tokens": meta.n_tokens,
-        "raw_mkkv_bytes": mkkv_bytes.len(),
+        "raw_mkkv_bytes": raw_mkkv_len,
         "decoded_cache_bytes": decoded_cache_bytes,
         "decoded_cache_len": decoded_cache_len,
         "max_decoded_cache_bytes": cap_bytes,
         "rag_cold": rag_json,
         "runs": runs,
         "warm_ttft_speedup": warm_ttft_speedup,
+        "warm_ttft_reduction_fraction": warm_ttft_speedup,
+        "warm_ttft_ratio": warm_ttft_ratio,
         "warm_wall_speedup": warm_wall_speedup,
     }))
 }
@@ -3335,7 +3419,14 @@ fn main() {
             process::exit(2);
         };
         let query_prompt = if let Some(ref pf) = cli.prompt_file {
-            match std::fs::read_to_string(pf) {
+            match read_bounded_bytes(pf, MAX_BENCH_PROMPT_BYTES).and_then(|b| {
+                String::from_utf8(b).map_err(|e| {
+                    mindfall::error::MindfallError::Validation(format!(
+                        "prompt file {} not UTF-8: {e}",
+                        pf.display()
+                    ))
+                })
+            }) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("error reading --prompt-file {}: {e}", pf.display());
@@ -3346,7 +3437,14 @@ fn main() {
             cli.prompt.clone()
         };
         let rag_prompt = if let Some(ref rf) = cli.rag_prompt_file {
-            match std::fs::read_to_string(rf) {
+            match read_bounded_bytes(rf, MAX_BENCH_PROMPT_BYTES).and_then(|b| {
+                String::from_utf8(b).map_err(|e| {
+                    mindfall::error::MindfallError::Validation(format!(
+                        "rag prompt file {} not UTF-8: {e}",
+                        rf.display()
+                    ))
+                })
+            }) {
                 Ok(s) => Some(s),
                 Err(e) => {
                     eprintln!("error reading --rag-prompt-file {}: {e}", rf.display());
@@ -3360,6 +3458,7 @@ fn main() {
             mkkv_path,
             tripi_addr,
             cli.tripi_endpoint,
+            cli.tenant_id,
             &query_prompt,
             rag_prompt.as_deref(),
             &cli.literal_hints,

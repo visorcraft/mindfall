@@ -535,6 +535,7 @@ pub struct TriPiBackend {
     discovered_supports_assistant_prefill: Option<bool>,
     discovered_supports_mongrel_kv_v2: Option<bool>,
     discovered_supports_mongrel_kv_page_cache: Option<bool>,
+    discovered_supports_mkkv_binary_put: Option<bool>,
     discovered_supports_mkkv_kv_min_pos: Option<bool>,
     discovered_supports_literal_hints: Option<bool>,
     capabilities_discovered: bool,
@@ -589,6 +590,7 @@ impl TriPiBackend {
             discovered_supports_assistant_prefill: None,
             discovered_supports_mongrel_kv_v2: None,
             discovered_supports_mongrel_kv_page_cache: None,
+            discovered_supports_mkkv_binary_put: None,
             discovered_supports_mkkv_kv_min_pos: None,
             discovered_supports_literal_hints: None,
             capabilities_discovered: false,
@@ -634,6 +636,10 @@ impl TriPiBackend {
         self.discovered_arch.as_deref()
     }
 
+    pub fn discovered_model_id(&self) -> Option<&str> {
+        self.resolved_model_name.as_deref()
+    }
+
     pub fn discovered_effective_context_window(&self) -> Option<usize> {
         self.discovered_effective_context_window
     }
@@ -652,6 +658,14 @@ impl TriPiBackend {
 
     pub fn discovered_supports_mongrel_kv_page_cache(&self) -> Option<bool> {
         self.discovered_supports_mongrel_kv_page_cache
+    }
+
+    pub fn discovered_supports_mkkv_binary_put(&self) -> Option<bool> {
+        self.discovered_supports_mkkv_binary_put
+    }
+
+    fn supports_mkkv_binary_put(&self) -> bool {
+        self.discovered_supports_mkkv_binary_put == Some(true)
     }
 
     pub fn discovered_supports_literal_hints(&self) -> Option<bool> {
@@ -695,6 +709,9 @@ impl TriPiBackend {
         }
         if self.discovered_supports_mongrel_kv_page_cache.is_none() {
             self.discovered_supports_mongrel_kv_page_cache = disc.supports_mongrel_kv_page_cache;
+        }
+        if self.discovered_supports_mkkv_binary_put.is_none() {
+            self.discovered_supports_mkkv_binary_put = disc.supports_mkkv_binary_put;
         }
         if self.discovered_supports_mkkv_kv_min_pos.is_none() {
             self.discovered_supports_mkkv_kv_min_pos = disc.supports_mkkv_kv_min_pos;
@@ -978,10 +995,29 @@ impl TriPiBackend {
                         if is_warm {
                             used_handle = Some(handle.clone());
                         } else if let Some(ref exp_sha) = pending_mkkv_sha256 {
-                            if let Some(b64) = get_mkkv_b64(&mut lazy_mkkv_b64, &mut b64_encode_ms)
+                            let use_bin = self.supports_mkkv_binary_put();
+                            let reg_out_opt = if use_bin {
+                                if let Some(raw_bytes) = pending_mkkv_raw.as_deref() {
+                                    let t_reg = std::time::Instant::now();
+                                    let out = register_mkkv_page_binary_http(
+                                        &host,
+                                        port,
+                                        handle,
+                                        exp_sha,
+                                        raw_bytes.as_slice(),
+                                        self.runtime_tenant_id.as_deref(),
+                                        effective_model.as_deref(),
+                                    )?;
+                                    register_ms += t_reg.elapsed().as_secs_f64() * 1000.0;
+                                    Some(out)
+                                } else {
+                                    None
+                                }
+                            } else if let Some(b64) =
+                                get_mkkv_b64(&mut lazy_mkkv_b64, &mut b64_encode_ms)
                             {
                                 let t_reg = std::time::Instant::now();
-                                let reg_out = register_mkkv_page_http(
+                                let out = register_mkkv_page_http(
                                     &host,
                                     port,
                                     handle,
@@ -990,6 +1026,11 @@ impl TriPiBackend {
                                     self.runtime_tenant_id.as_deref(),
                                 )?;
                                 register_ms += t_reg.elapsed().as_secs_f64() * 1000.0;
+                                Some(out)
+                            } else {
+                                None
+                            };
+                            if let Some(reg_out) = reg_out_opt {
                                 match reg_out {
                                     MkkvRegisterOutcome::Registered => {
                                         self.remember_mkkv_handle(key);
@@ -1032,22 +1073,40 @@ impl TriPiBackend {
                         let key = (tenant_key.clone(), h.clone());
                         self.registered_mkkv_handles.retain(|k| k != &key);
                         if let Some(ref exp_sha) = pending_mkkv_sha256 {
-                            if let Some(b64) = get_mkkv_b64(&mut lazy_mkkv_b64, &mut b64_encode_ms)
-                            {
+                            if pending_mkkv_raw.is_some() {
                                 let mut retry_obj = payload_obj.clone();
                                 retry_obj
                                     .as_object_mut()
                                     .map(|m| m.remove("mongrel_kv_page_handle"));
-                                let t_reg = std::time::Instant::now();
-                                let reg_out = register_mkkv_page_http(
-                                    &host,
-                                    port,
-                                    h,
-                                    exp_sha,
-                                    &b64,
-                                    self.runtime_tenant_id.as_deref(),
-                                )?;
-                                register_ms += t_reg.elapsed().as_secs_f64() * 1000.0;
+                                let reg_out = if self.supports_mkkv_binary_put() {
+                                    let raw_bytes = pending_mkkv_raw.as_deref().unwrap();
+                                    let t_reg = std::time::Instant::now();
+                                    let out = register_mkkv_page_binary_http(
+                                        &host,
+                                        port,
+                                        h,
+                                        exp_sha,
+                                        raw_bytes.as_slice(),
+                                        self.runtime_tenant_id.as_deref(),
+                                        effective_model.as_deref(),
+                                    )?;
+                                    register_ms += t_reg.elapsed().as_secs_f64() * 1000.0;
+                                    out
+                                } else {
+                                    let b64 = get_mkkv_b64(&mut lazy_mkkv_b64, &mut b64_encode_ms)
+                                        .expect("pending_mkkv_raw checked Some");
+                                    let t_reg = std::time::Instant::now();
+                                    let out = register_mkkv_page_http(
+                                        &host,
+                                        port,
+                                        h,
+                                        exp_sha,
+                                        &b64,
+                                        self.runtime_tenant_id.as_deref(),
+                                    )?;
+                                    register_ms += t_reg.elapsed().as_secs_f64() * 1000.0;
+                                    out
+                                };
                                 match reg_out {
                                     MkkvRegisterOutcome::Registered => {
                                         self.remember_mkkv_handle(key);
@@ -1055,6 +1114,9 @@ impl TriPiBackend {
                                             serde_json::Value::String(h.clone());
                                     }
                                     MkkvRegisterOutcome::CacheFullFallback => {
+                                        let b64 =
+                                            get_mkkv_b64(&mut lazy_mkkv_b64, &mut b64_encode_ms)
+                                                .expect("pending_mkkv_raw checked Some");
                                         retry_obj["mongrel_kv_v2_b64"] =
                                             serde_json::Value::String(b64);
                                         used_inline_fallback = true;
@@ -1125,7 +1187,7 @@ impl TriPiBackend {
                         .and_then(|v| v.as_bool())
                         .or_else(|| ts_obj.and_then(|t| t.get(k)).and_then(|v| v.as_bool()))
                 };
-                self.last_kv_telemetry = Some(KvTurnTelemetry {
+                let step_tel = KvTurnTelemetry {
                     stage_hash_ms,
                     b64_encode_ms,
                     register_ms,
@@ -1142,7 +1204,16 @@ impl TriPiBackend {
                     mkkv_inject_ms: num_opt("mkkv_inject_ms"),
                     pld_l2_accepted: u64_opt("pld_l2_accepted"),
                     prefix_hit: bool_opt("prefix_hit"),
-                });
+                };
+                // Preserve first-step MKKV injection metrics and TTFT across multi-step
+                // continuation turns while accumulating total HTTP roundtrip latency (Codex P2-04).
+                self.last_kv_telemetry = match self.last_kv_telemetry.take() {
+                    Some(mut prev) if prev.mkkv_injected && !step_tel.mkkv_injected => {
+                        prev.http_roundtrip_ms += step_tel.http_roundtrip_ms;
+                        Some(prev)
+                    }
+                    _ => Some(step_tel),
+                };
                 let step_usage = parsed.get("usage").and_then(|usage| {
                     let pt = usage.get("prompt_tokens")?.as_u64()? as usize;
                     let ct = usage.get("completion_tokens")?.as_u64()? as usize;
@@ -1366,6 +1437,21 @@ fn connect_with_timeout(host: &str, port: u16, timeout: Duration) -> std::io::Re
     Err(last_err)
 }
 
+const MAX_HTTP_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_bounded_http_response(stream: &mut impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    let mut limited = stream.take(MAX_HTTP_RESPONSE_BYTES + 1);
+    limited.read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_HTTP_RESPONSE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("HTTP response exceeded {MAX_HTTP_RESPONSE_BYTES} byte limit"),
+        ));
+    }
+    Ok(raw)
+}
+
 fn http_get_json(host: &str, port: u16, path: &str) -> Option<serde_json::Value> {
     let addr = format!("{host}:{port}");
     let mut stream = connect_with_timeout(host, port, Duration::from_secs(5)).ok()?;
@@ -1373,8 +1459,7 @@ fn http_get_json(host: &str, port: u16, path: &str) -> Option<serde_json::Value>
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).ok()?;
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).ok()?;
+    let raw = read_bounded_http_response(&mut stream).ok()?;
     let body = extract_http_body(&raw).ok()?;
     serde_json::from_slice(body).ok()
 }
@@ -1389,6 +1474,7 @@ struct ServerDiscovery {
     supports_assistant_prefill: Option<bool>,
     supports_mongrel_kv_v2: Option<bool>,
     supports_mongrel_kv_page_cache: Option<bool>,
+    supports_mkkv_binary_put: Option<bool>,
     supports_mkkv_kv_min_pos: Option<bool>,
     supports_literal_hints: Option<bool>,
 }
@@ -1402,6 +1488,7 @@ impl ServerDiscovery {
             || self.supports_assistant_prefill.is_some()
             || self.supports_mongrel_kv_v2.is_some()
             || self.supports_mongrel_kv_page_cache.is_some()
+            || self.supports_mkkv_binary_put.is_some()
             || self.supports_mkkv_kv_min_pos.is_some()
             || self.supports_literal_hints.is_some()
     }
@@ -1447,6 +1534,9 @@ fn discover_server_info(host: &str, port: u16) -> ServerDiscovery {
             .and_then(|v| v.as_bool());
         disc.supports_mongrel_kv_page_cache = health
             .get("supports_mongrel_kv_page_cache")
+            .and_then(|v| v.as_bool());
+        disc.supports_mkkv_binary_put = health
+            .get("supports_mkkv_binary_put")
             .and_then(|v| v.as_bool());
         disc.supports_mkkv_kv_min_pos = health
             .get("supports_mkkv_kv_min_pos")
@@ -1761,6 +1851,7 @@ impl LlamaBackend for TriPiBackend {
         self.pending_mkkv_stage_ms = 0.0;
         self.confirmed_mkkv_injected = false;
         self.last_kv_telemetry = None;
+        self.pending_literal_hints.clear();
     }
 
     fn last_kv_turn_telemetry(&self) -> Option<KvTurnTelemetry> {
@@ -1877,9 +1968,7 @@ fn post_json_http_raw(
     stream
         .write_all(req.as_bytes())
         .map_err(|e| MindfallError::Runtime(format!("tripi-server write failed: {e}")))?;
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
+    let raw = read_bounded_http_response(&mut stream)
         .map_err(|e| MindfallError::Runtime(format!("tripi-server read failed: {e}")))?;
     let (status, status_text) = parse_http_status_line(&raw)?;
     let sep = raw
@@ -1889,6 +1978,107 @@ fn post_json_http_raw(
             MindfallError::Runtime("malformed HTTP response from tripi-server".into())
         })?;
     Ok((status, status_text, raw[sep + 4..].to_vec()))
+}
+
+fn post_binary_http_raw(
+    host: &str,
+    port: u16,
+    path: &str,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<(u16, String, Vec<u8>)> {
+    let addr = format!("{host}:{port}");
+    let mut stream = connect_with_timeout(host, port, Duration::from_secs(10)).map_err(|e| {
+        MindfallError::Runtime(format!("failed to connect to tripi-server {addr}: {e}"))
+    })?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
+    let mut hdr = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        hdr.push_str(&format!("{k}: {v}\r\n"));
+    }
+    hdr.push_str("Connection: close\r\n\r\n");
+    stream
+        .write_all(hdr.as_bytes())
+        .and_then(|_| stream.write_all(body))
+        .map_err(|e| MindfallError::Runtime(format!("tripi-server write failed: {e}")))?;
+    let raw = read_bounded_http_response(&mut stream)
+        .map_err(|e| MindfallError::Runtime(format!("tripi-server read failed: {e}")))?;
+    let (status, status_text) = parse_http_status_line(&raw)?;
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| {
+            MindfallError::Runtime("malformed HTTP response from tripi-server".into())
+        })?;
+    Ok((status, status_text, raw[sep + 4..].to_vec()))
+}
+
+fn parse_mkkv_register_response(
+    handle: &str,
+    expected_sha256: &str,
+    status: u16,
+    status_text: &str,
+    resp_bytes: &[u8],
+) -> Result<MkkvRegisterOutcome> {
+    if status == 507 {
+        return Ok(MkkvRegisterOutcome::CacheFullFallback);
+    }
+    if !(200..300).contains(&status) {
+        return Err(MindfallError::Runtime(format!(
+            "tripi-server resident MKKV registration failed HTTP {status_text}: {}",
+            String::from_utf8_lossy(resp_bytes)
+        )));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(resp_bytes).map_err(|e| {
+        MindfallError::Runtime(format!(
+            "malformed JSON in resident MKKV registration response: {e}"
+        ))
+    })?;
+    let stored = parsed.get("stored").and_then(|v| v.as_bool()) == Some(true);
+    let ret_handle = parsed
+        .get("page_handle")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let ret_sha = parsed.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
+    if !stored || ret_handle != handle || ret_sha != expected_sha256 {
+        return Err(MindfallError::Runtime(format!(
+            "resident MKKV registration identity mismatch (stored={stored}, handle={ret_handle} expected={handle}, sha256={ret_sha} expected={expected_sha256})"
+        )));
+    }
+    Ok(MkkvRegisterOutcome::Registered)
+}
+
+fn register_mkkv_page_binary_http(
+    host: &str,
+    port: u16,
+    handle: &str,
+    expected_sha256: &str,
+    raw_bytes: &[u8],
+    tenant_id: Option<&str>,
+    model_name: Option<&str>,
+) -> Result<MkkvRegisterOutcome> {
+    let mut headers: Vec<(&str, &str)> = Vec::with_capacity(3);
+    headers.push(("X-TriPi-Mkkv-Handle", handle));
+    if let Some(tid) = tenant_id.filter(|s| !s.is_empty()) {
+        headers.push(("X-Tenant-Id", tid));
+    }
+    if let Some(m) = model_name.filter(|s| !s.is_empty()) {
+        headers.push(("X-TriPi-Model", m));
+    }
+    let (status, status_text, resp_bytes) = post_binary_http_raw(
+        host,
+        port,
+        "/v1/mkkv/pages",
+        "application/octet-stream",
+        &headers,
+        raw_bytes,
+    )?;
+    parse_mkkv_register_response(handle, expected_sha256, status, &status_text, &resp_bytes)
 }
 
 fn register_mkkv_page_http(
@@ -1908,32 +2098,7 @@ fn register_mkkv_page_http(
     }
     let (status, status_text, resp_bytes) =
         post_json_http_raw(host, port, "/v1/mkkv/pages", &body.to_string())?;
-    if status == 507 {
-        return Ok(MkkvRegisterOutcome::CacheFullFallback);
-    }
-    if !(200..300).contains(&status) {
-        return Err(MindfallError::Runtime(format!(
-            "tripi-server resident MKKV registration failed HTTP {status_text}: {}",
-            String::from_utf8_lossy(&resp_bytes)
-        )));
-    }
-    let parsed: serde_json::Value = serde_json::from_slice(&resp_bytes).map_err(|e| {
-        MindfallError::Runtime(format!(
-            "malformed JSON in resident MKKV registration response: {e}"
-        ))
-    })?;
-    let stored = parsed.get("stored").and_then(|v| v.as_bool()) == Some(true);
-    let ret_handle = parsed
-        .get("page_handle")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let ret_sha = parsed.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
-    if !stored || ret_handle != handle || ret_sha != expected_sha256 {
-        return Err(MindfallError::Runtime(format!(
-            "resident MKKV registration identity mismatch (stored={stored}, handle={ret_handle} expected={handle}, sha256={ret_sha} expected={expected_sha256})"
-        )));
-    }
-    Ok(MkkvRegisterOutcome::Registered)
+    parse_mkkv_register_response(handle, expected_sha256, status, &status_text, &resp_bytes)
 }
 
 const MAX_LITERAL_HINTS: usize = 64;
@@ -2428,6 +2593,25 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
     /// authorized and staged (`injected_latent_kv == true`) and the backend advertises
     /// `supports_literal_hints() == true`.
     pub fn run_turn_with_kv_page_and_hints(
+        &mut self,
+        prompt: &str,
+        latent_signals: Option<(f64, f64)>,
+        prepared_page: Option<&crate::memory_page::PreparedKvPage>,
+        literal_hints: Option<&[String]>,
+    ) -> Result<RuntimeTurnOutput> {
+        let res = self.run_turn_with_kv_page_and_hints_inner(
+            prompt,
+            latent_signals,
+            prepared_page,
+            literal_hints,
+        );
+        // Guarantee pending MKKV state and literal hints are cleared on EVERY turn exit,
+        // including early validation/protocol/generation errors (Codex P1-01).
+        self.backend.clear_pending_mongrel_kv_state();
+        res
+    }
+
+    fn run_turn_with_kv_page_and_hints_inner(
         &mut self,
         prompt: &str,
         latent_signals: Option<(f64, f64)>,
