@@ -4670,7 +4670,7 @@ fn r20_runtime_tripi_mkkv_e2e_and_same_tenant_preservation() {
     let srv_sha = expected_sha.clone();
     let srv = thread::spawn(move || {
         let mut chat_calls = 0usize;
-        while chat_calls < 5 {
+        while chat_calls < 6 {
             let (mut s, _) = listener.accept().unwrap();
             let req = read_http_req_r20(&mut s);
             let first_line = req.lines().next().unwrap_or("").to_string();
@@ -4694,9 +4694,14 @@ fn r20_runtime_tripi_mkkv_e2e_and_same_tenant_preservation() {
                 log_srv.lock().unwrap().push(("CHAT".into(), body_part));
                 // Force false confirmation on call #5 to verify fail-closed error handling.
                 let confirmed = if chat_calls == 5 { false } else { has_mkkv };
+                let content = if chat_calls == 6 {
+                    "<mem_query mode=\"hybrid\">cobalt</mem_query>"
+                } else {
+                    "port 9473"
+                };
                 serde_json::json!({
                     "mongrel_kv_injected": confirmed,
-                    "choices": [{"message": {"content": "port 9473"}, "finish_reason": "stop"}],
+                    "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
                     "usage": {"prompt_tokens": 8, "completion_tokens": 2}
                 })
                 .to_string()
@@ -4812,10 +4817,27 @@ fn r20_runtime_tripi_mkkv_e2e_and_same_tenant_preservation() {
         "unexpected error: {err_confirm}"
     );
 
+    // Turn 6 (mid-turn budget exhaustion after confirmed Step 1 <mem_query>): MUST NOT fire
+    // a Step 2 HTTP call and MUST preserve LatentKvInjection attribution (Codex R22-P2-01).
+    rt.backend_mut().set_chat_history(&[], None);
+    rt.backend_mut().set_max_tokens_per_step(Some(2));
+    let out_exhausted = rt
+        .run_turn_with_kv_page("Query exhausting budget?", None, Some(&page))
+        .unwrap();
+    assert_eq!(out_exhausted.events.len(), 1);
+    assert_eq!(
+        out_exhausted.execution_route,
+        Some(ExecutionRoute::LatentKvInjection)
+    );
+    rt.backend_mut().set_max_tokens_per_step(None);
+
     srv.join().unwrap();
     let recorded = log.lock().unwrap();
     let ops: Vec<&str> = recorded.iter().map(|(op, _)| op.as_str()).collect();
-    assert_eq!(ops, vec!["PUT", "CHAT", "CHAT", "CHAT", "CHAT", "CHAT"]);
+    assert_eq!(
+        ops,
+        vec!["PUT", "CHAT", "CHAT", "CHAT", "CHAT", "CHAT", "CHAT"]
+    );
     assert!(recorded[1]
         .1
         .contains(&format!("\"mongrel_kv_page_handle\":\"{expected_handle}\"")));
@@ -4825,6 +4847,9 @@ fn r20_runtime_tripi_mkkv_e2e_and_same_tenant_preservation() {
     assert!(!recorded[3].1.contains("mongrel_kv_"));
     assert!(!recorded[4].1.contains("mongrel_kv_"));
     assert!(recorded[5]
+        .1
+        .contains(&format!("\"mongrel_kv_page_handle\":\"{expected_handle}\"")));
+    assert!(recorded[6]
         .1
         .contains(&format!("\"mongrel_kv_page_handle\":\"{expected_handle}\"")));
 }

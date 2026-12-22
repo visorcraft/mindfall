@@ -703,7 +703,12 @@ impl TriPiBackend {
             None => self.config.max_tokens_per_step,
         };
         if self.turn_max_tokens_override.is_some() && effective_max_tokens == 0 {
-            self.clear_pending_mongrel_kv_state();
+            // Discard any unconsumed staged page without erasing an already-confirmed
+            // injection from an earlier step in this same turn (Codex R22-P2-01).
+            self.pending_mkkv_v2_b64 = None;
+            self.pending_mkkv_page_handle = None;
+            self.pending_mkkv_sha256 = None;
+            self.pending_mkkv_pos_offset = 0;
             return Ok(String::new());
         }
         self.step_count += 1;
