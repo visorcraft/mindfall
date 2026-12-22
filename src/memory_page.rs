@@ -3536,6 +3536,41 @@ impl PreparedKvPage {
     pub fn pos_offset(&self) -> usize {
         self.pos_offset
     }
+    #[doc(hidden)]
+    pub fn for_http_cache_test(
+        memory_id: i64,
+        cached_pos_offset: usize,
+        pos_offset: usize,
+        raw_mkkv_bytes: Vec<u8>,
+    ) -> Self {
+        Self {
+            page_ref: "test-page".into(),
+            prefix_key: "test-prefix".into(),
+            cache_hit: false,
+            rebased: false,
+            decode_dequant_ms: 0.0,
+            rope_rebase_ms: 0.0,
+            scope: MongrelKvScope::Top17To23,
+            quant_label: "bf16".into(),
+            n_tokens: 1,
+            blob_bytes: raw_mkkv_bytes.len(),
+            layers_k_f32: Arc::new(Vec::new()),
+            layers_v_f32: Arc::new(Vec::new()),
+            raw_mkkv_bytes: Arc::new(raw_mkkv_bytes),
+            cached_pos_offset,
+            pos_offset,
+            session_id: 1,
+            memory_id,
+            tenant_id: 42,
+            repo_id: 1,
+            policy_generation: 1,
+            auth_generation: 1,
+            valid_from_ts: 100,
+            valid_to_ts: 200,
+            is_mixed_v2: true,
+            _sealed: (),
+        }
+    }
 }
 
 /// Default decoded FP32 tensor cache budget inside `MongrelKvPageSession` (128 MiB).
