@@ -30,10 +30,11 @@ use mindfall::memory_os::{
 };
 use mindfall::memory_page::{
     decode_mongrel_kv_blob, dequantize_mkkv_bytes_to_f32, dequantize_mkkv_layer_to_f32,
-    encode_mongrel_kv_blob, encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv,
-    reconcile_store_kv_cache_invalidations, sha256_bytes_hex, CacheVerificationMode,
-    ExpectedPageQuant, KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob,
-    MongrelKvPageBlob, MongrelKvPageSession, PagePayload, PrefixKvCacheIndex,
+    encode_mongrel_kv_blob, encode_mongrel_kv_blob_v2, inspect_mkkv_metadata,
+    quantize_tensor_to_mkkv, reconcile_store_kv_cache_invalidations, sha256_bytes_hex,
+    CacheVerificationMode, ExpectedPageQuant, KvQuantKind, MemoryPageManifest, MemoryPageStore,
+    MongrelKvLayerBlob, MongrelKvPageBlob, MongrelKvPageSession, PagePayload, PrefixKvCacheIndex,
+    DEFAULT_DECODED_CACHE_BYTES,
 };
 use mindfall::multimodal_evidence::{
     archive_multimodal_evidence, query_multimodal_evidence_filtered, MediaModality,
@@ -50,7 +51,7 @@ use mindfall::runtime::{
 };
 use mindfall::scip::import_scip_file;
 use mindfall::session::{ReuseDecision, SessionKey, SessionStore};
-use mindfall::store::{MindfallStore, RepoRegistration};
+use mindfall::store::{MemoryInput, MindfallStore, RepoRegistration};
 use mindfall::verifier::CitationAllowlistTrie;
 use mindfall::working_set::WorkingSetBudget;
 use mongreldb_core::EmbeddingProvider;
@@ -120,6 +121,22 @@ fn print_usage() {
     );
     println!(
         "  --bench-a2-e2e <SCOPE> <QUANT> <N_TOKENS>    Benchmark cold vs warm zero-rebase MongrelKvPageSession + CitationAllowlistTrie audit"
+    );
+    println!(
+        "  --max-decoded-cache-mb <N>  Override MongrelKvPageSession decoded cache cap (default: 256 MiB)"
+    );
+    println!(
+        "  --bench-kv-turn <MKKV_FILE> Run real end-to-end MindfallRuntime::run_turn_with_kv_page benchmark against --tripi-server"
+    );
+    println!("  --prompt-file <PATH>  Read query prompt text from file (for --bench-kv-turn)");
+    println!(
+        "  --rag-prompt-file <PATH>  Optional full prompt-text RAG baseline file (for --bench-kv-turn)"
+    );
+    println!(
+        "  --literal-hints <CSV> Optional comma-separated literal hints (for --bench-kv-turn)"
+    );
+    println!(
+        "  --kv-bench-max-tokens <N> Max completion tokens per --bench-kv-turn call (default: 48)"
     );
     println!(
         "  --compile-evidence <QUERY>  Compile SCIP-guided compact evidence bundle as JSON (bounded by --budget-tokens)"
@@ -305,6 +322,12 @@ struct CliArgs {
     verify_mkkv_parity: Option<PathBuf>,
     bench_mkkv_arm: Option<(String, String, u32)>,
     bench_a2_e2e: Option<(String, String, u32)>,
+    max_decoded_cache_mb: Option<usize>,
+    bench_kv_turn: Option<PathBuf>,
+    prompt_file: Option<PathBuf>,
+    rag_prompt_file: Option<PathBuf>,
+    literal_hints: Vec<String>,
+    kv_bench_max_tokens: usize,
     compile_evidence: Option<String>,
     budget_tokens: usize,
     pack_cartridge: Option<(PathBuf, PathBuf)>,
@@ -407,6 +430,12 @@ fn parse_args() -> Result<CliArgs, String> {
         verify_mkkv_parity: None,
         bench_mkkv_arm: None,
         bench_a2_e2e: None,
+        max_decoded_cache_mb: None,
+        bench_kv_turn: None,
+        prompt_file: None,
+        rag_prompt_file: None,
+        literal_hints: Vec::new(),
+        kv_bench_max_tokens: 48,
         compile_evidence: None,
         budget_tokens: DEFAULT_EVIDENCE_TOKEN_BUDGET,
         pack_cartridge: None,
@@ -612,6 +641,57 @@ fn parse_args() -> Result<CliArgs, String> {
                     return Err("--bench-a2-e2e N_TOKENS must be >= 1".into());
                 }
                 cli.bench_a2_e2e = Some((scope, quant, nt));
+            }
+            "--max-decoded-cache-mb" => {
+                let v = args
+                    .next()
+                    .ok_or("--max-decoded-cache-mb requires a MiB integer")?;
+                let mb: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --max-decoded-cache-mb '{v}'"))?;
+                if mb == 0 {
+                    return Err("--max-decoded-cache-mb must be >= 1".into());
+                }
+                cli.max_decoded_cache_mb = Some(mb);
+            }
+            "--bench-kv-turn" => {
+                let v = args
+                    .next()
+                    .ok_or("--bench-kv-turn requires a .mkkv file path")?;
+                cli.bench_kv_turn = Some(PathBuf::from(v));
+            }
+            "--prompt-file" => {
+                let v = args.next().ok_or("--prompt-file requires a file path")?;
+                cli.prompt_file = Some(PathBuf::from(v));
+            }
+            "--rag-prompt-file" => {
+                let v = args
+                    .next()
+                    .ok_or("--rag-prompt-file requires a file path")?;
+                cli.rag_prompt_file = Some(PathBuf::from(v));
+            }
+            "--literal-hints" => {
+                let v = args
+                    .next()
+                    .ok_or("--literal-hints requires a comma-separated string")?;
+                cli.literal_hints = v
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+            "--kv-bench-max-tokens" => {
+                let v = args
+                    .next()
+                    .ok_or("--kv-bench-max-tokens requires a positive integer")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --kv-bench-max-tokens '{v}'"))?;
+                if n == 0 {
+                    return Err("--kv-bench-max-tokens must be >= 1".into());
+                }
+                cli.kv_bench_max_tokens = n;
             }
             "--compile-evidence" => {
                 let v = args
@@ -1379,6 +1459,7 @@ fn run_bench_a2_e2e(
     scope_s: &str,
     quant_s: &str,
     n_tokens: u32,
+    max_decoded_cache_bytes: usize,
 ) -> mindfall::Result<serde_json::Value> {
     let scope = parse_mkkv_scope_arg(scope_s)?;
     let (page, wire, exp_quant, quant_label) = build_synthetic_mkkv_blob(scope, quant_s, n_tokens)?;
@@ -1451,7 +1532,8 @@ fn run_bench_a2_e2e(
         },
         128,
         1_000_000.0,
-    );
+    )
+    .with_max_decoded_cache_bytes(max_decoded_cache_bytes);
     let t_cold0 = std::time::Instant::now();
     let cold = session.prepare_page(
         &store,
@@ -1542,11 +1624,311 @@ fn run_bench_a2_e2e(
         "prefix_misses": stats.misses,
         "working_set_bytes": session.working_set.used_bytes(),
         "working_set_entries": session.working_set.len(),
+        "decoded_cache_bytes": session.decoded_cache_bytes(),
+        "decoded_cache_len": session.decoded_cache_len(),
+        "max_decoded_cache_bytes": session.max_decoded_cache_bytes(),
         "citation_audit_us": cite_audit_us,
         "citation_repaired_text": repaired_text,
         "citation_repaired_groups": audit.repaired_groups.len(),
         "citation_unauthorized": audit.unauthorized_citations,
         "citation_malformed_count": audit.malformed_count,
+    }))
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bench_kv_turn(
+    mkkv_path: &PathBuf,
+    tripi_addr: &str,
+    endpoint: TriPiServerEndpoint,
+    query_prompt: &str,
+    rag_prompt: Option<&str>,
+    literal_hints: &[String],
+    max_tokens: usize,
+    max_decoded_cache_bytes: usize,
+) -> mindfall::Result<serde_json::Value> {
+    let mkkv_bytes = std::fs::read(mkkv_path).map_err(|e| {
+        mindfall::error::MindfallError::Runtime(format!(
+            "failed to read {}: {e}",
+            mkkv_path.display()
+        ))
+    })?;
+    let meta = inspect_mkkv_metadata(&mkkv_bytes)?;
+    let scope = meta.scope;
+    let exp_quant = if meta.is_mixed_v2 {
+        ExpectedPageQuant::MixedV2
+    } else {
+        ExpectedPageQuant::UniformV1(meta.quant)
+    };
+    let (m_dtype, m_quant) = match exp_quant {
+        ExpectedPageQuant::MixedV2 => ("mixed_v2", "mixed_v2"),
+        ExpectedPageQuant::UniformV1(KvQuantKind::Bf16) => ("bf16", "none"),
+        ExpectedPageQuant::UniformV1(KvQuantKind::Int8Group32) => ("int8", "int8_g32"),
+        ExpectedPageQuant::UniformV1(KvQuantKind::Int4Group32) => ("int4", "int4_g32"),
+    };
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "mindfall_bench_kv_turn_{}_{}",
+        std::process::id(),
+        default_now_ns()
+    ));
+    let _cleanup = TempDirGuard(tmp_dir.clone());
+    let db_dir = tmp_dir.join("db");
+    let page_dir = tmp_dir.join("pages");
+    std::fs::create_dir_all(&db_dir).map_err(|e| {
+        mindfall::error::MindfallError::Runtime(format!(
+            "failed to create {}: {e}",
+            db_dir.display()
+        ))
+    })?;
+    std::fs::create_dir_all(&page_dir).map_err(|e| {
+        mindfall::error::MindfallError::Runtime(format!(
+            "failed to create {}: {e}",
+            page_dir.display()
+        ))
+    })?;
+
+    let store = Arc::new(MindfallStore::create(&db_dir, 64)?);
+    let now_ns = default_now_ns();
+    store.insert_memory(&MemoryInput {
+        id: 1,
+        tenant_id: 1,
+        repo_id: 1,
+        state: "active".into(),
+        memory_kind: "doc".into(),
+        origin_lineage_id: 1,
+        symbol_path: "bench/kv_turn".into(),
+        content: "bench kv turn backing record".into(),
+        dense_vec: None,
+        sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms(
+            "bench kv turn backing record",
+            1.0,
+        ),
+        valid_from_ts: 1,
+        valid_to_ts: i64::MAX,
+        ingested_at: now_ns,
+        superseded_by: None,
+    })?;
+
+    let page_store = MemoryPageStore::open(&page_dir)?;
+    let raw = b"bench kv turn authorized evidence body".to_vec();
+    let mut hasher = Sha256::new();
+    hasher.update(&raw);
+    hasher.update([0x01]);
+    hasher.update(&mkkv_bytes);
+    let mut checksum = String::with_capacity(64);
+    for b in hasher.finalize() {
+        checksum.push_str(&format!("{b:02x}"));
+    }
+    let manifest = MemoryPageManifest {
+        memory_id: 1,
+        revision_id: 1,
+        parent_id: None,
+        lineage_id: 1,
+        principal_scope: (1, 1),
+        policy_generation: 1,
+        transaction_generation: 1,
+        valid_from_ts: 1,
+        valid_to_ts: i64::MAX,
+        content_hash: sha256_bytes_hex(&raw),
+        source_byte_ranges: vec![(0, raw.len())],
+        tokenizer_fingerprint: "tok-kv-bench".into(),
+        token_ids: vec![1, 2],
+        byte_token_map: vec![],
+        embedder_fingerprint: "emb-kv-bench".into(),
+        representation_kind: "mongrel_kv".into(),
+        model_fingerprint: "bolt-kv-bench".into(),
+        adapter_fingerprint: None,
+        layer_set: meta.layer_quants.iter().map(|&(lid, _)| lid).collect(),
+        shape: vec![
+            meta.layer_quants.len(),
+            meta.n_tokens as usize,
+            meta.n_kv_heads as usize,
+        ],
+        dtype: m_dtype.into(),
+        quantization: m_quant.into(),
+        position_contract: "abs_rope_sw512".into(),
+        payload_reference: "kv_turn_p1".into(),
+        checksum,
+        manifest_hmac_hex: None,
+    };
+    page_store.stage_and_publish(
+        &manifest,
+        &PagePayload {
+            raw_bytes: raw,
+            latent_blob: Some(mkkv_bytes.clone()),
+        },
+    )?;
+
+    let kv_session = Arc::new(Mutex::new(
+        MongrelKvPageSession::new(
+            WorkingSetBudget {
+                max_bytes: mkkv_bytes.len().saturating_mul(4).max(1024 * 1024),
+                max_entries: 16,
+            },
+            128,
+            1_000_000.0,
+        )
+        .with_max_decoded_cache_bytes(max_decoded_cache_bytes),
+    ));
+
+    let (host, port_str) = tripi_addr.rsplit_once(':').unwrap_or((tripi_addr, "18131"));
+    let port: u16 = port_str.parse().map_err(|_| {
+        mindfall::error::MindfallError::Validation(format!(
+            "invalid --tripi-server port '{port_str}'"
+        ))
+    })?;
+    let tripi = TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: host.to_string(),
+            port,
+            model_name: String::new(),
+        },
+        server_endpoint: endpoint,
+        system_prompt: None,
+        pin_prefix: true,
+        conversation_id: Some(format!("kvbench-{}", now_ns)),
+        drafter_path: None,
+        drafter_k: None,
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: None,
+        max_tokens_per_step: max_tokens,
+        repeat_penalty: Some(1.0),
+        effective_context_window: None,
+        extra_cli_args: Vec::new(),
+    });
+    let mut rt = MindfallRuntime::new(
+        store,
+        tripi,
+        None,
+        RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: now_ns.max(100),
+            use_wall_clock: false,
+            speculative_prefetch: false,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(Arc::clone(&kv_session)));
+    rt.backend_mut().ensure_capabilities_discovered();
+
+    let mut rag_json = serde_json::Value::Null;
+    let mut rag_ttft_ms: Option<f64> = None;
+    let mut rag_wall_ms: Option<f64> = None;
+    if let Some(rp) = rag_prompt {
+        rt.backend_mut()
+            .set_chat_history(&[], Some(&format!("kvbench-rag-{now_ns}")));
+        let t0 = std::time::Instant::now();
+        let out = rt.run_turn_with_kv_page_and_hints(rp, None, None, None)?;
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        rag_ttft_ms = out.kv_telemetry.as_ref().and_then(|t| t.ttft_ms);
+        rag_wall_ms = Some(wall_ms);
+        rag_json = serde_json::json!({
+            "wall_ms": round3(wall_ms),
+            "execution_route": out.execution_route,
+            "final_answer": out.final_answer,
+            "kv_telemetry": out.kv_telemetry,
+        });
+    }
+
+    let mut runs = Vec::new();
+    let mut warm_ttft_ms: Option<f64> = None;
+    let mut warm_wall_ms: Option<f64> = None;
+    for (label, mode) in [
+        ("kv_cold_strict", CacheVerificationMode::StrictDiskHash),
+        ("kv_warm_strict", CacheVerificationMode::StrictDiskHash),
+        (
+            "kv_warm_trusted",
+            CacheVerificationMode::SessionPinnedTrusted,
+        ),
+    ] {
+        let t_prep = std::time::Instant::now();
+        let page = {
+            let mut sess = kv_session.lock().map_err(|_| {
+                mindfall::error::MindfallError::Runtime("kv_page_session mutex poisoned".into())
+            })?;
+            sess.set_verification_mode(mode);
+            sess.prepare_page(
+                &page_store,
+                "kv_turn_p1",
+                1,
+                1,
+                1,
+                1,
+                now_ns.max(100),
+                "tok-kv-bench",
+                "bolt-kv-bench",
+                None,
+                scope,
+                exp_quant,
+                0,
+                0,
+            )?
+        };
+        let prepare_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
+        rt.backend_mut()
+            .set_chat_history(&[], Some(&format!("kvbench-{label}-{now_ns}")));
+        let hints_opt = (!literal_hints.is_empty()).then_some(literal_hints);
+        let t_turn = std::time::Instant::now();
+        let out = rt.run_turn_with_kv_page_and_hints(query_prompt, None, Some(&page), hints_opt)?;
+        let turn_wall_ms = t_turn.elapsed().as_secs_f64() * 1000.0;
+        let total_wall_ms = prepare_ms + turn_wall_ms;
+        if label == "kv_warm_trusted" {
+            warm_ttft_ms = out.kv_telemetry.as_ref().and_then(|t| t.ttft_ms);
+            warm_wall_ms = Some(total_wall_ms);
+        }
+        runs.push(serde_json::json!({
+            "label": label,
+            "cache_hit": page.cache_hit,
+            "prepare_ms": round3(prepare_ms),
+            "decode_dequant_ms": round3(page.decode_dequant_ms),
+            "rope_rebase_ms": round3(page.rope_rebase_ms),
+            "turn_wall_ms": round3(turn_wall_ms),
+            "total_wall_ms": round3(total_wall_ms),
+            "execution_route": out.execution_route,
+            "final_answer": out.final_answer,
+            "kv_telemetry": out.kv_telemetry,
+        }));
+    }
+
+    let (decoded_cache_bytes, decoded_cache_len, cap_bytes) = {
+        let sess = kv_session.lock().map_err(|_| {
+            mindfall::error::MindfallError::Runtime("kv_page_session mutex poisoned".into())
+        })?;
+        (
+            sess.decoded_cache_bytes(),
+            sess.decoded_cache_len(),
+            sess.max_decoded_cache_bytes(),
+        )
+    };
+    let warm_ttft_speedup = match (rag_ttft_ms, warm_ttft_ms) {
+        (Some(b), Some(w)) if b > 0.0 => Some(((b - w) / b * 10000.0).round() / 10000.0),
+        _ => None,
+    };
+    let warm_wall_speedup = match (rag_wall_ms, warm_wall_ms) {
+        (Some(b), Some(w)) if w > 0.0 => Some(((b / w) * 100.0).round() / 100.0),
+        _ => None,
+    };
+
+    Ok(serde_json::json!({
+        "schema": "mindfall.bench_kv_turn.v1",
+        "mkkv_path": mkkv_path.display().to_string(),
+        "scope": scope.as_str(),
+        "quant": meta.effective_quant_str(),
+        "n_tokens": meta.n_tokens,
+        "raw_mkkv_bytes": mkkv_bytes.len(),
+        "decoded_cache_bytes": decoded_cache_bytes,
+        "decoded_cache_len": decoded_cache_len,
+        "max_decoded_cache_bytes": cap_bytes,
+        "rag_cold": rag_json,
+        "runs": runs,
+        "warm_ttft_speedup": warm_ttft_speedup,
+        "warm_wall_speedup": warm_wall_speedup,
     }))
 }
 
@@ -2824,6 +3206,7 @@ fn main() {
             || cli.verify_mkkv_parity.is_some()
             || cli.bench_mkkv_arm.is_some()
             || cli.bench_a2_e2e.is_some()
+            || cli.bench_kv_turn.is_some()
             || cli.compile_evidence.is_some()
             || cli.pack_cartridge.is_some()
             || cli.verify_cartridge.is_some()
@@ -2914,8 +3297,13 @@ fn main() {
         }
     }
 
+    let max_decoded_cache_bytes = cli
+        .max_decoded_cache_mb
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .unwrap_or(DEFAULT_DECODED_CACHE_BYTES);
+
     if let Some((ref scope_s, ref quant_s, n_tokens)) = cli.bench_a2_e2e {
-        match run_bench_a2_e2e(scope_s, quant_s, n_tokens) {
+        match run_bench_a2_e2e(scope_s, quant_s, n_tokens, max_decoded_cache_bytes) {
             Ok(summary) => {
                 println!(
                     "{}",
@@ -2925,6 +3313,7 @@ fn main() {
                     && cli.sweep_orphan_pages.is_none()
                     && cli.verify_mkkv_parity.is_none()
                     && cli.bench_mkkv_arm.is_none()
+                    && cli.bench_kv_turn.is_none()
                     && cli.pack_cartridge.is_none()
                     && cli.verify_cartridge.is_none()
                     && cli.sleep_maintenance.is_none()
@@ -2935,6 +3324,57 @@ fn main() {
             }
             Err(e) => {
                 eprintln!("bench-a2-e2e error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
+    if let Some(ref mkkv_path) = cli.bench_kv_turn {
+        let Some(ref tripi_addr) = cli.tripi_server else {
+            eprintln!("error: --bench-kv-turn requires --tripi-server <HOST:PORT>");
+            process::exit(2);
+        };
+        let query_prompt = if let Some(ref pf) = cli.prompt_file {
+            match std::fs::read_to_string(pf) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error reading --prompt-file {}: {e}", pf.display());
+                    process::exit(2);
+                }
+            }
+        } else {
+            cli.prompt.clone()
+        };
+        let rag_prompt = if let Some(ref rf) = cli.rag_prompt_file {
+            match std::fs::read_to_string(rf) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    eprintln!("error reading --rag-prompt-file {}: {e}", rf.display());
+                    process::exit(2);
+                }
+            }
+        } else {
+            None
+        };
+        match run_bench_kv_turn(
+            mkkv_path,
+            tripi_addr,
+            cli.tripi_endpoint,
+            &query_prompt,
+            rag_prompt.as_deref(),
+            &cli.literal_hints,
+            cli.kv_bench_max_tokens,
+            max_decoded_cache_bytes,
+        ) {
+            Ok(summary) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).unwrap_or_default()
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("bench-kv-turn error: {e}");
                 process::exit(1);
             }
         }

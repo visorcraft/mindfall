@@ -10200,6 +10200,35 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         empty_trie = ast_mod.AuthorizedSpanTrie.from_authorized_doc("", tok)
         self.assertEqual(empty_trie.next_token_biases(seq[:2]), {})
 
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_nexkv_page_selection_containment_rope_and_policies(self) -> None:
+        import tempfile
+        import eval_kv_page_selection as ekp
+        import torch
+
+        g = torch.Generator().manual_seed(17)
+        q = torch.randn(8, 12, 512, generator=g) * 0.25
+        k = torch.randn(2, 512, 512, generator=g) * 0.25
+        # Verify inverse-RoPE query rotation orthogonality q.(R_d k) == (R_d^T q).k.
+        k_rot = ekp.inverse_rotate_query_split_half(k, -64.0)
+        q_inv = ekp.inverse_rotate_query_split_half(q, 64.0)
+        self.assertLess(abs(float((q[0, 0] @ k_rot[0, 10] - q_inv[0, 0] @ k[0, 10]).item())), 1e-4)
+
+        for bits in (8, 16):
+            sm = ekp.build_minmax_summaries(k, 64, quant_bits=bits)
+            chk = ekp.verify_interval_containment(q, k, sm)
+            self.assertTrue(chk["ok"], f"bits={bits} containment failed: {chk}")
+
+        with tempfile.TemporaryDirectory() as td:
+            args = type("A", (), {"seed": 42, "out_dir": td})()
+            rep = ekp.run_synthetic_smoke(args)
+            self.assertEqual(rep["mode"], "synthetic_smoke")
+            self.assertTrue(rep["result"]["containment"]["ok"])
+            self.assertEqual(
+                rep["result"]["by_budget"]["0.25"]["tier1_plus_tier2_hybrid"]["gold_page_recall"],
+                1.0,
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

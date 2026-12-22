@@ -3491,6 +3491,7 @@ pub struct PreparedKvPage {
     pub layers_k_f32: Arc<Vec<Vec<f32>>>,
     pub layers_v_f32: Arc<Vec<Vec<f32>>>,
     raw_mkkv_bytes: Arc<Vec<u8>>,
+    raw_mkkv_sha256: String,
     cached_pos_offset: usize,
     pos_offset: usize,
     session_id: u64,
@@ -3530,6 +3531,12 @@ impl PreparedKvPage {
     pub fn raw_mkkv_bytes(&self) -> &[u8] {
         self.raw_mkkv_bytes.as_slice()
     }
+    pub fn raw_mkkv_bytes_arc(&self) -> Arc<Vec<u8>> {
+        Arc::clone(&self.raw_mkkv_bytes)
+    }
+    pub fn raw_mkkv_sha256(&self) -> &str {
+        &self.raw_mkkv_sha256
+    }
     pub fn cached_pos_offset(&self) -> usize {
         self.cached_pos_offset
     }
@@ -3538,8 +3545,10 @@ impl PreparedKvPage {
     }
 }
 
-/// Default decoded FP32 tensor cache budget inside `MongrelKvPageSession` (128 MiB).
-pub const DEFAULT_DECODED_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// Default decoded FP32 tensor cache budget inside `MongrelKvPageSession` (256 MiB).
+/// Sized to retain a full 4,120-token `fa_5_11_17_23` page in every precision (150.9–163.0 MiB)
+/// with headroom for metadata and working-set transitions.
+pub const DEFAULT_DECODED_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Cache verification policy for `MongrelKvPageSession::prepare_page`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -3593,6 +3602,7 @@ struct CachedDecodedKv {
     layers_k_f32: Arc<Vec<Vec<f32>>>,
     layers_v_f32: Arc<Vec<Vec<f32>>>,
     raw_mkkv_bytes: Arc<Vec<u8>>,
+    raw_mkkv_sha256: String,
 }
 
 impl CachedDecodedKv {
@@ -3806,6 +3816,16 @@ impl MongrelKvPageSession {
     pub fn set_max_decoded_cache_bytes(&mut self, max_bytes: usize) {
         self.max_decoded_cache_bytes = max_bytes;
         self.evict_decoded_lru_to_cap(0);
+    }
+
+    /// Builder-style override for the decoded FP32 tensor cache byte cap.
+    pub fn with_max_decoded_cache_bytes(mut self, max_bytes: usize) -> Self {
+        self.set_max_decoded_cache_bytes(max_bytes);
+        self
+    }
+
+    pub fn max_decoded_cache_bytes(&self) -> usize {
+        self.max_decoded_cache_bytes
     }
 
     pub fn decoded_cache_bytes(&self) -> usize {
@@ -4043,6 +4063,7 @@ impl MongrelKvPageSession {
                             layers_k_f32: Arc::clone(&cached.layers_k_f32),
                             layers_v_f32: Arc::clone(&cached.layers_v_f32),
                             raw_mkkv_bytes: Arc::clone(&cached.raw_mkkv_bytes),
+                            raw_mkkv_sha256: cached.raw_mkkv_sha256.clone(),
                             cached_pos_offset: cached.cached_pos_offset,
                             pos_offset: cached.target_pos_offset,
                             session_id: self.session_id,
@@ -4172,6 +4193,7 @@ impl MongrelKvPageSession {
                         layers_k_f32: Arc::clone(&cached.layers_k_f32),
                         layers_v_f32: Arc::clone(&cached.layers_v_f32),
                         raw_mkkv_bytes: Arc::clone(&cached.raw_mkkv_bytes),
+                        raw_mkkv_sha256: cached.raw_mkkv_sha256.clone(),
                         cached_pos_offset: cached.cached_pos_offset,
                         pos_offset: cached.target_pos_offset,
                         session_id: self.session_id,
@@ -4273,6 +4295,7 @@ impl MongrelKvPageSession {
         let decoded_bytes = CachedDecodedKv::estimate_bytes(&layers_k_f32, &layers_v_f32, raw_len);
         let layers_k_arc = Arc::new(layers_k_f32);
         let layers_v_arc = Arc::new(layers_v_f32);
+        let raw_mkkv_sha256 = sha256_bytes_hex(&lat_bytes);
         let raw_mkkv_arc = Arc::new(lat_bytes);
         if decoded_bytes <= self.max_decoded_cache_bytes {
             self.evict_decoded_lru_to_cap(decoded_bytes);
@@ -4307,6 +4330,7 @@ impl MongrelKvPageSession {
                     layers_k_f32: Arc::clone(&layers_k_arc),
                     layers_v_f32: Arc::clone(&layers_v_arc),
                     raw_mkkv_bytes: Arc::clone(&raw_mkkv_arc),
+                    raw_mkkv_sha256: raw_mkkv_sha256.clone(),
                 },
             );
             self.decoded_cache_bytes = self.decoded_cache_bytes.saturating_add(decoded_bytes);
@@ -4326,6 +4350,7 @@ impl MongrelKvPageSession {
             layers_k_f32: layers_k_arc,
             layers_v_f32: layers_v_arc,
             raw_mkkv_bytes: raw_mkkv_arc,
+            raw_mkkv_sha256,
             cached_pos_offset,
             pos_offset: target_pos_offset,
             session_id: self.session_id,
@@ -5258,6 +5283,182 @@ mod tests {
         std::fs::write(dir.path().join("p_hmac_signed.lat"), swapped).unwrap();
         assert!(store
             .load_verified_for_cartridge("p_hmac_signed", Some(key_c))
+            .is_err());
+    }
+
+    #[test]
+    fn default_decoded_cache_holds_4120_token_champion_page_and_caches_sha256() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryPageStore::open(dir.path()).unwrap();
+        let geom = BoltKvGeometry::nemotron_bolt_e4b();
+        let scope = MongrelKvScope::Fa5To23GlobalOnly;
+        let n_tokens: u32 = 4120;
+        let raw = b"champion 4120-token synthetic evidence body".to_vec();
+        let layer_ids = scope.layer_ids();
+        let mut layers = Vec::with_capacity(layer_ids.len());
+        for &lid in layer_ids {
+            let q = if lid == 23 {
+                KvQuantKind::Int8Group32
+            } else {
+                KvQuantKind::Int4Group32
+            };
+            let elems = (n_tokens as usize) * geom.global_nkv * geom.global_head_dim;
+            let k_f32 = vec![0.125f32; elems];
+            let v_f32 = vec![-0.125f32; elems];
+            let (kq, ks) = quantize_tensor_to_mkkv(&k_f32, q).unwrap();
+            let (vq, vs) = quantize_tensor_to_mkkv(&v_f32, q).unwrap();
+            layers.push(MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim: geom.global_head_dim as u16,
+                is_global: true,
+                quant: Some(q),
+                k_data: kq,
+                k_scales_f16: ks,
+                v_data: vq,
+                v_scales_f16: vs,
+            });
+        }
+        let blob = MongrelKvPageBlob {
+            scope,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens,
+            n_kv_heads: geom.global_nkv as u16,
+            is_mixed_v2: true,
+            layers,
+        };
+        let wire = encode_mongrel_kv_blob_v2(&blob).unwrap();
+        let expected_raw_sha = sha256_bytes_hex(&wire);
+        let manifest = MemoryPageManifest {
+            memory_id: 42,
+            revision_id: 1,
+            parent_id: None,
+            lineage_id: 42,
+            principal_scope: (1, 1),
+            policy_generation: 3,
+            transaction_generation: 1,
+            valid_from_ts: 1,
+            valid_to_ts: i64::MAX,
+            content_hash: sha256_bytes_hex(&raw),
+            source_byte_ranges: vec![(0, raw.len())],
+            tokenizer_fingerprint: "tok-4120".into(),
+            token_ids: vec![1, 2],
+            byte_token_map: vec![],
+            embedder_fingerprint: "emb-4120".into(),
+            representation_kind: "mongrel_kv".into(),
+            model_fingerprint: "bolt-4120".into(),
+            adapter_fingerprint: None,
+            layer_set: layer_ids.to_vec(),
+            shape: vec![layer_ids.len(), n_tokens as usize, geom.global_nkv],
+            dtype: "mixed_v2".into(),
+            quantization: "mixed_v2".into(),
+            position_contract: "abs_rope_sw512".into(),
+            payload_reference: "p4120".into(),
+            checksum: compute_combined_checksum(&raw, Some(&wire)),
+            manifest_hmac_hex: None,
+        };
+        store
+            .stage_and_publish(
+                &manifest,
+                &PagePayload {
+                    raw_bytes: raw,
+                    latent_blob: Some(wire.clone()),
+                },
+            )
+            .unwrap();
+
+        let mut sess = MongrelKvPageSession::new(
+            WorkingSetBudget {
+                max_bytes: 64 * 1024 * 1024,
+                max_entries: 16,
+            },
+            128,
+            1_000_000.0,
+        );
+        assert_eq!(sess.max_decoded_cache_bytes(), 256 * 1024 * 1024);
+        let cold = sess
+            .prepare_page(
+                &store,
+                "p4120",
+                1,
+                1,
+                1,
+                3,
+                100,
+                "tok-4120",
+                "bolt-4120",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+            )
+            .unwrap();
+        assert!(!cold.cache_hit);
+        assert_eq!(sess.decoded_cache_len(), 1);
+        assert!(sess.decoded_cache_bytes() > 150 * 1024 * 1024);
+        assert_eq!(cold.raw_mkkv_sha256(), expected_raw_sha);
+        assert!(sess
+            .authorize_prepared_page_for_turn(&cold, 1, None, 1, 3, 100, true)
+            .is_ok());
+
+        let warm = sess
+            .prepare_page(
+                &store,
+                "p4120",
+                1,
+                1,
+                1,
+                3,
+                100,
+                "tok-4120",
+                "bolt-4120",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+            )
+            .unwrap();
+        assert!(warm.cache_hit);
+        assert_eq!(warm.raw_mkkv_sha256(), expected_raw_sha);
+        assert!(Arc::ptr_eq(
+            &cold.raw_mkkv_bytes_arc(),
+            &warm.raw_mkkv_bytes_arc()
+        ));
+
+        // Shrinking the cap below the page footprint still fails closed on authorization.
+        let mut small_sess = MongrelKvPageSession::new(
+            WorkingSetBudget {
+                max_bytes: 64 * 1024 * 1024,
+                max_entries: 16,
+            },
+            128,
+            1_000_000.0,
+        )
+        .with_max_decoded_cache_bytes(64 * 1024 * 1024);
+        assert_eq!(small_sess.max_decoded_cache_bytes(), 64 * 1024 * 1024);
+        let uncached = small_sess
+            .prepare_page(
+                &store,
+                "p4120",
+                1,
+                1,
+                1,
+                3,
+                100,
+                "tok-4120",
+                "bolt-4120",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+            )
+            .unwrap();
+        assert_eq!(small_sess.decoded_cache_len(), 0);
+        assert!(small_sess
+            .authorize_prepared_page_for_turn(&uncached, 1, None, 1, 3, 100, true)
             .is_err());
     }
 }

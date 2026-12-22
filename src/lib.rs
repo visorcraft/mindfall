@@ -169,9 +169,9 @@ pub use retrieval::{
     UtilityReplayReport,
 };
 pub use runtime::{
-    format_turn_provenance, HashEmbeddingProvider, LlamaBackend, LlamaToken, MindfallRuntime,
-    RuntimeConfig, RuntimeTurnOutput, ScriptedLlamaBackend, TriPiBackend, TriPiConfig,
-    TriPiContinuationMode, TriPiMode, TriPiServerEndpoint,
+    format_turn_provenance, HashEmbeddingProvider, KvTurnTelemetry, LlamaBackend, LlamaToken,
+    MindfallRuntime, RuntimeConfig, RuntimeTurnOutput, ScriptedLlamaBackend, TriPiBackend,
+    TriPiConfig, TriPiContinuationMode, TriPiMode, TriPiServerEndpoint,
 };
 pub use scip::{
     decode_scip_index, encode_scip_index, import_scip_bytes, import_scip_file, import_scip_index,
