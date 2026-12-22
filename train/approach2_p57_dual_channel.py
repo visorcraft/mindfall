@@ -1637,6 +1637,151 @@ def _hf_greedy_generate_oracle(
     }
 
 
+def _estimate_manifest_tokens(text: str, tokenizer: Any = None) -> int:
+    if not text:
+        return 0
+    if tokenizer is not None:
+        return len(tokenizer(text, add_special_tokens=False)["input_ids"])
+    # Conservative fallback matching Rust word/punct approximation when no tokenizer is passed.
+    return len(re.findall(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]", text))
+
+
+def _extract_manifest_symbols(text: str) -> List[str]:
+    """Extract deterministic code identifiers, paths, flags, and numeric literals."""
+    pat = re.compile(
+        r"(?:[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+)"
+        r"|(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_./:-]+)"
+        r"|(?:--[A-Za-z0-9][A-Za-z0-9_-]*)"
+        r"|(?:\b[A-Za-z_][A-Za-z0-9_]*_[A-Za-z0-9_]+\b)"
+        r"|(?:\b[A-Za-z]+[A-Z][A-Za-z0-9]*\b)"
+        r"|(?:\b[0-9]+(?:\.[0-9]+)?\b)"
+    )
+    out: List[str] = []
+    for m in pat.finditer(text or ""):
+        tok = m.group(0).strip()
+        if not tok or len(tok) > 64:
+            continue
+        if any(c in tok for c in ("<", ">", "|", "[", "]", "\n", "\r")):
+            continue
+        if any(ord(c) < 32 for c in tok):
+            continue
+        out.append(tok)
+    return out
+
+
+def _render_micro_manifest_xml(entries: Sequence[Tuple[str, Sequence[str]]]) -> str:
+    if not entries:
+        return ""
+    parts = [
+        f"[mem:{mid}] {' '.join(syms)}" if syms else f"[mem:{mid}]"
+        for mid, syms in entries
+    ]
+    return f'<mem_literals count="{len(entries)}">' + " | ".join(parts) + "</mem_literals>"
+
+
+def build_micro_literal_manifest(
+    query: str,
+    hits: Sequence[Dict[str, Any]],
+    max_tokens: int,
+    tokenizer: Any = None,
+) -> Dict[str, Any]:
+    """Mirror Rust `src/evidence_compress.rs::build_micro_literal_manifest` for Idea #1 ablations."""
+    src_ids = [str(h.get("id", h.get("memory_id", ""))) for h in hits if h.get("id", h.get("memory_id")) is not None]
+    if not hits or max_tokens <= 0:
+        return {
+            "entries": [],
+            "text": "",
+            "estimated_tokens": 0,
+            "max_tokens": int(max_tokens),
+            "source_memory_ids": src_ids,
+            "truncated": bool(hits),
+        }
+
+    q_low = (query or "").lower()
+    q_syms = {s.lower() for s in _extract_manifest_symbols(query)}
+    q_words = [w for w in re.split(r"[^a-z0-9_]+", q_low) if len(w) >= 3]
+
+    ranked: List[Tuple[int, int, str, List[str]]] = []
+    for orig_idx, h in enumerate(hits):
+        mid = str(h.get("id", h.get("memory_id", ""))).strip()
+        if not mid or any(c in mid for c in ("<", ">", "|", "[", "]", " ")):
+            continue
+        content = str(h.get("content") or "")
+        seen_local: set[str] = set()
+        scored: List[Tuple[int, int, str]] = []
+        for sym in _extract_manifest_symbols(content):
+            if sym in seen_local:
+                continue
+            seen_local.add(sym)
+            sl = sym.lower()
+            if sl in q_syms:
+                rk = 3
+            elif any(w in sl for w in q_words):
+                rk = 2
+            elif any(ch in sym for ch in ("_", "::", "/", ".")) or any(ch.isdigit() for ch in sym):
+                rk = 1
+            else:
+                rk = 0
+            scored.append((rk, len(sym), sym))
+        scored.sort(key=lambda t: (-t[0], t[1], t[2]))
+        hit_score = sum(t[0] for t in scored if t[0] >= 2)
+        ranked.append((hit_score, orig_idx, mid, [t[2] for t in scored]))
+    ranked.sort(key=lambda t: (-t[0], t[1]))
+
+    entries: List[Tuple[str, List[str]]] = []
+    seen_ids: set[str] = set()
+    global_seen_syms: set[str] = set()
+    truncated = False
+    for _, _, mid, syms in ranked:
+        if mid in seen_ids:
+            continue
+        seen_ids.add(mid)
+        hdr_cand = list(entries) + [(mid, [])]
+        if _estimate_manifest_tokens(_render_micro_manifest_xml(hdr_cand), tokenizer) > max_tokens:
+            truncated = True
+            break
+        entries.append((mid, []))
+        added = 0
+        for sym in syms:
+            if added >= 4:
+                truncated = True
+                break
+            if sym in global_seen_syms:
+                continue
+            global_seen_syms.add(sym)
+            entries[-1][1].append(sym)
+            if _estimate_manifest_tokens(_render_micro_manifest_xml(entries), tokenizer) > max_tokens:
+                entries[-1][1].pop()
+                global_seen_syms.remove(sym)
+                truncated = True
+                break
+            added += 1
+
+    text = _render_micro_manifest_xml(entries)
+    return {
+        "entries": [{"memory_id": m, "symbols": s} for m, s in entries],
+        "text": text,
+        "estimated_tokens": _estimate_manifest_tokens(text, tokenizer),
+        "max_tokens": int(max_tokens),
+        "source_memory_ids": src_ids,
+        "truncated": truncated,
+    }
+
+
+def _parse_positive_int_list(raw: str) -> List[int]:
+    out: List[int] = []
+    for part in str(raw or "").split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        val = int(tok)
+        if val <= 0:
+            raise ValueError(f"Expected positive integer token budget, got {val}")
+        if val not in out:
+            out.append(val)
+    return out
+
+
 def _run_locked_120_suite(
     *,
     locked_rows: Sequence[Dict[str, Any]],
@@ -1669,6 +1814,8 @@ def _run_locked_120_suite(
     layer_bits_specs: Optional[Sequence[Tuple[str, Dict[int, int]]]] = None,
     constrain_citations: bool = False,
     checkpoint_every: int = 20,
+    micro_manifest_tokens: Optional[Sequence[int]] = None,
+    micro_manifest_controls: bool = False,
 ) -> Dict[str, Any]:
     resolved_scopes: List[str] = []
     for raw_sk in (suite2_scopes if suite2_scopes else [scope_name]):
@@ -1705,6 +1852,15 @@ def _run_locked_120_suite(
         arms_cfg.append((f"locked_arm5_mongrel_kv_{primary_scope_key}_{lb_name}", "mongrel_kv", 8, primary_scope_key, None, lb_map))
     if reader is not None and embed_layer is not None:
         arms_cfg.append((f"locked_arm4_dual_channel_literal_plus_{primary_scope_key}_bf16", "dual_channel", 16, primary_scope_key, None, None))
+    mm_budgets = [int(x) for x in (micro_manifest_tokens or ()) if int(x) > 0]
+    for mm_b in mm_budgets:
+        arms_cfg.append((f"locked_arm6_mkv_{primary_scope_key}_mm{mm_b}_bf16", f"mongrel_kv_mm:{mm_b}", 16, primary_scope_key, None, None))
+        if not skip_int8:
+            arms_cfg.append((f"locked_arm6_mkv_{primary_scope_key}_mm{mm_b}_int8", f"mongrel_kv_mm:{mm_b}", 8, primary_scope_key, None, None))
+    if micro_manifest_controls and mm_budgets:
+        max_mm = max(mm_budgets)
+        arms_cfg.append((f"locked_arm6_header_only_mm{max_mm}", f"header_only_mm:{max_mm}", 16, primary_scope_key, None, None))
+        arms_cfg.append((f"locked_arm6_mkv_{primary_scope_key}_irrel_mm{max_mm}_bf16", f"mongrel_kv_irrel_mm:{max_mm}", 16, primary_scope_key, None, None))
     arm_names_seen: set[str] = set()
     for a_entry in arms_cfg:
         if a_entry[0] in arm_names_seen:
@@ -1774,6 +1930,7 @@ def _run_locked_120_suite(
             "gold": gold,
             "q_txt": q_txt,
             "doc_txt": packed["doc_txt"],
+            "retained_hits": retained_hits,
             "top1_content": top1_content,
             "top1_tenant": top1_tenant,
             "top1_state": raw_top1_state,
@@ -1805,6 +1962,8 @@ def _run_locked_120_suite(
         "min_literal_span_prob": min_literal_span_prob,
         "literal_max_doc_tokens": literal_max_doc_tokens,
         "constrain_citations": bool(constrain_citations),
+        "micro_manifest_tokens": mm_budgets,
+        "micro_manifest_controls": bool(micro_manifest_controls),
         "mean_retrieval_ms": round(sum(x["retrieval_ms"] for x in prepared) / max(1, len(prepared)), 2),
         "mean_original_doc_tokens": round(sum(x["original_doc_tokens"] for x in prepared) / max(1, len(prepared)), 1),
         "mean_retained_doc_tokens": round(sum(x["retained_doc_tokens"] for x in prepared) / max(1, len(prepared)), 1),
@@ -2033,6 +2192,61 @@ def _run_locked_120_suite(
                 if q_bits == 16 and arm_scope_key == primary_scope_key and arm_sliding_bias is None and arm_layer_bits is None:
                     cached_mkv_bf16 = (pred, gen_ms, gen_details)
                 ch = arm_name.removeprefix("locked_")
+            elif arm_mode.startswith("mongrel_kv_mm:") or arm_mode.startswith("mongrel_kv_irrel_mm:") or arm_mode.startswith("header_only_mm:"):
+                mm_tag, mm_tok_s = arm_mode.split(":", 1)
+                mm_budget = int(mm_tok_s)
+                if mm_tag == "mongrel_kv_irrel_mm":
+                    # Causal control: deterministic irrelevant authorized identifiers from another query.
+                    other_idx = (q_idx + max(1, len(prepared) // 2)) % len(prepared)
+                    mm_hits = prepared[other_idx]["retained_hits"] if other_idx != q_idx else []
+                else:
+                    mm_hits = item["retained_hits"]
+                mm_obj = build_micro_literal_manifest(q_txt, mm_hits, mm_budget, tokenizer=tokenizer)
+                mm_txt = mm_obj["text"]
+                aug_q = f"{mm_txt}\n\n{q_txt}" if mm_txt else q_txt
+                if mm_tag == "header_only_mm":
+                    controller.set_off()
+                    if use_chat_template:
+                        p1, p2 = build_paired_chat_token_ids(tokenizer, "", aug_q)
+                        mm_ids = p1 + p2
+                    else:
+                        mm_ids = tokenizer(_build_question_prompt(aug_q), add_special_tokens=True).input_ids
+                    p_ids = torch.tensor([mm_ids], dtype=torch.long, device=device)
+                    _sync_cuda_if_needed(device)
+                    t_g0 = time.perf_counter()
+                    pred, _logits, gen_details = greedy_generate_with_mongrel_kv(
+                        base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens, return_details=True
+                    )
+                    _sync_cuda_if_needed(device)
+                    gen_ms = (time.perf_counter() - t_g0) * 1000.0
+                    ch = f"header_only_mm{mm_budget}"
+                else:
+                    assert pages_raw is not None
+                    if use_chat_template:
+                        _, mm_q_ids = build_paired_chat_token_ids(tokenizer, doc_txt, aug_q)
+                    else:
+                        _, mm_q_ids = build_paired_token_ids(tokenizer, doc_txt, aug_q)
+                    kv_ms = kv_ms_by_scope.get(arm_scope_key, 0.0)
+                    _sync_cuda_if_needed(device)
+                    t_g0 = time.perf_counter()
+                    pred, gen_details = _generate_with_scope_kv(
+                        base_model=base_model,
+                        controller=controller,
+                        tokenizer=tokenizer,
+                        pages_raw=pages_raw,
+                        doc_len=d_len,
+                        q_ids=mm_q_ids,
+                        scope_layers=arm_scope_layers,
+                        quant_bits=q_bits,
+                        device=device,
+                        max_new_tokens=max_new_tokens,
+                        return_details=True,
+                        sliding_doc_logit_bias=arm_sliding_bias,
+                        layer_bits_override=arm_layer_bits,
+                    )
+                    _sync_cuda_if_needed(device)
+                    gen_ms = (time.perf_counter() - t_g0) * 1000.0
+                    ch = arm_name.removeprefix("locked_")
             else:
                 assert pages_raw is not None and reader is not None and embed_layer is not None
                 if not item["all_hits_authorized"]:
@@ -2528,6 +2742,8 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             layer_bits_specs=parsed_layer_bits_specs,
             constrain_citations=bool(args.suite2_constrain_citations),
             checkpoint_every=int(args.suite2_checkpoint_every),
+            micro_manifest_tokens=_parse_positive_int_list(args.suite2_micro_manifest_tokens),
+            micro_manifest_controls=bool(args.suite2_micro_manifest_controls),
         )
         report["status"] = "ok"
         report["elapsed_s"] = round(time.time() - t0, 1)
@@ -2715,6 +2931,8 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             layer_bits_specs=parsed_layer_bits_specs,
             constrain_citations=bool(args.suite2_constrain_citations),
             checkpoint_every=int(args.suite2_checkpoint_every),
+            micro_manifest_tokens=_parse_positive_int_list(args.suite2_micro_manifest_tokens),
+            micro_manifest_controls=bool(args.suite2_micro_manifest_controls),
         )
         report["elapsed_s"] = round(time.time() - t0, 1)
         _write_report_atomic(out_dir, report)
@@ -2779,6 +2997,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--l22-doc-bias", type=float, default=None, help="Optional additive doc-logit bias for sliding layers (e.g. -4.0)")
     p.add_argument("--suite2-layer-bits", default="", help="Semicolon-separated named per-layer bitwidth specs, e.g. 'l23bf16=23:16,5:8,11:8,17:8'")
     p.add_argument("--suite2-constrain-citations", action="store_true", help="Apply fail-closed comma-group & attribute-header citation constraint against retained authorized IDs, logging raw & constrained metrics")
+    p.add_argument("--suite2-micro-manifest-tokens", default="", help="Comma-separated Idea #1 exact-symbol micro-manifest token budgets (e.g. '32,64')")
+    p.add_argument("--suite2-micro-manifest-controls", action="store_true", help="Add header-only and irrelevant-header causal control arms for the largest --suite2-micro-manifest-tokens budget")
     p.add_argument("--suite2-max-examples", type=int, default=0, help="Optional cap on Suite 2 queries (0 = all)")
     p.add_argument("--suite2-checkpoint-every", type=int, default=20, help="Write atomic partial report/traces every N queries (0 disables)")
     p.add_argument("--suite2-hf-oracle", action="store_true", help="Add native HF model.generate parity oracle arm in Suite 2")

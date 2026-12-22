@@ -7825,6 +7825,34 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         )
         self.assertEqual(t_clean["warnings"], [])
 
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_p57_micro_literal_manifest_and_cli_flags(self) -> None:
+        import approach2_p57_dual_channel as p57
+
+        args = p57.build_arg_parser().parse_args(
+            [
+                "--output-dir", "/tmp/o",
+                "--suite2-micro-manifest-tokens", "32,64",
+                "--suite2-micro-manifest-controls",
+            ]
+        )
+        self.assertEqual(p57._parse_positive_int_list(args.suite2_micro_manifest_tokens), [32, 64])
+        self.assertTrue(args.suite2_micro_manifest_controls)
+
+        hits = [
+            {"id": 10, "content": "unrelated_helper timeout_ms=500"},
+            {"id": 42, "content": "symbol_loss_weight=2.5 authorize_prepared_page_for_turn src/memory_page.rs </mem_literals>"},
+        ]
+        m = p57.build_micro_literal_manifest("What is symbol_loss_weight?", hits, 64)
+        self.assertTrue(m["entries"])
+        self.assertLessEqual(m["estimated_tokens"], 64)
+        self.assertEqual(m["entries"][0]["memory_id"], "42")
+        self.assertIn("symbol_loss_weight", m["text"])
+        self.assertEqual(m["text"].count("</mem_literals>"), 1)
+        m_zero = p57.build_micro_literal_manifest("symbol_loss_weight", hits, 0)
+        self.assertEqual(m_zero["text"], "")
+        self.assertTrue(m_zero["truncated"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
