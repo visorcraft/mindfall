@@ -3843,6 +3843,7 @@ fn tier1_scip_compact_evidence_and_mkkv_v2_backend_hook() {
     });
     tripi2.ensure_capabilities_discovered();
     assert!(tripi2.supports_mongrel_kv_v2());
+    tripi2.set_tenant_id("mf_t1".into());
     assert!(tripi2.inject_mongrel_kv_page(&fresh_page).unwrap());
     tripi2.ingest_tokens(&[1, 2]).unwrap();
     let mut out1 = String::new();
@@ -4032,21 +4033,146 @@ fn tier2_literal_hints_extraction_and_http_isolation() {
 
 #[test]
 fn r18_resident_mkkv_page_cache_and_tenant_lifecycle() {
-    use mindfall::memory_page::PreparedKvPage;
+    use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
+    use mindfall::memory_page::{
+        encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv, sha256_bytes_hex, ExpectedPageQuant,
+        KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob, MongrelKvPageBlob,
+        MongrelKvPageSession, PagePayload,
+    };
+    use mindfall::schema::VALID_OPEN_END;
+    use mindfall::working_set::WorkingSetBudget;
+    use sha2::{Digest as _, Sha256};
     use std::sync::{Arc as StdArc, Mutex};
 
-    fn make_mock_page(
-        memory_id: i64,
-        cached_pos_offset: usize,
-        pos_offset: usize,
-    ) -> PreparedKvPage {
-        PreparedKvPage::for_http_cache_test(
-            memory_id,
-            cached_pos_offset,
-            pos_offset,
-            b"MKKV_MOCK_PAYLOAD_V2".to_vec(),
-        )
+    let tmp_pages = tempdir().unwrap();
+    let page_store = MemoryPageStore::open(tmp_pages.path()).unwrap();
+    let scope = MongrelKvScope::Fa5To23GlobalOnly;
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    let n_tokens = 2u32;
+    let mut layers = Vec::new();
+    for &lid in scope.layer_ids() {
+        let n_el = n_tokens as usize * geom.global_nkv * geom.global_head_dim;
+        let k_f32: Vec<f32> = (0..n_el).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
+        let v_f32: Vec<f32> = (0..n_el).map(|i| ((i % 11) as f32 - 5.0) * 0.05).collect();
+        let (k_data, k_scales_f16) =
+            quantize_tensor_to_mkkv(&k_f32, KvQuantKind::Int8Group32).unwrap();
+        let (v_data, v_scales_f16) =
+            quantize_tensor_to_mkkv(&v_f32, KvQuantKind::Int8Group32).unwrap();
+        layers.push(MongrelKvLayerBlob {
+            layer_id: lid,
+            head_dim: geom.global_head_dim as u16,
+            is_global: true,
+            quant: Some(KvQuantKind::Int8Group32),
+            k_data,
+            v_data,
+            k_scales_f16,
+            v_scales_f16,
+        });
     }
+    let wire = encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+        scope,
+        quant: KvQuantKind::Bf16,
+        group_size: 0,
+        n_tokens,
+        n_kv_heads: geom.global_nkv as u16,
+        is_mixed_v2: true,
+        layers,
+    })
+    .unwrap();
+    let expected_sha: String = Sha256::digest(&wire)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let expected_handle = format!("mkkv_{}", &expected_sha[..32]);
+
+    let raw = b"verified resident cache test page".to_vec();
+    let mut ch = Sha256::new();
+    ch.update(&raw);
+    ch.update([0x01]);
+    ch.update(&wire);
+    let checksum: String = ch.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let man = MemoryPageManifest {
+        memory_id: 1,
+        revision_id: 1,
+        parent_id: None,
+        lineage_id: 1,
+        principal_scope: (42, 1),
+        policy_generation: 2,
+        transaction_generation: 1,
+        valid_from_ts: 100,
+        valid_to_ts: VALID_OPEN_END,
+        content_hash: sha256_bytes_hex(&raw),
+        source_byte_ranges: vec![(0, raw.len())],
+        tokenizer_fingerprint: "tok-r19".into(),
+        token_ids: vec![1, 2],
+        byte_token_map: vec![],
+        embedder_fingerprint: "emb-r19".into(),
+        representation_kind: "mongrel_kv".into(),
+        model_fingerprint: "bolt-r19".into(),
+        adapter_fingerprint: None,
+        layer_set: scope.layer_ids().to_vec(),
+        shape: vec![4, n_tokens as usize, geom.global_nkv],
+        dtype: "mixed_v2".into(),
+        quantization: "mixed_v2".into(),
+        position_contract: "abs_rope_sw512".into(),
+        payload_reference: "p_r19_t42".into(),
+        checksum,
+        manifest_hmac_hex: None,
+    };
+    page_store
+        .stage_and_publish(
+            &man,
+            &PagePayload {
+                raw_bytes: raw.clone(),
+                latent_blob: Some(wire.clone()),
+            },
+        )
+        .unwrap();
+
+    let mut kv_session = MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 16 * 1024 * 1024,
+            max_entries: 8,
+        },
+        128,
+        1_000_000.0,
+    );
+    let page = kv_session
+        .prepare_page(
+            &page_store,
+            "p_r19_t42",
+            42,
+            1,
+            1,
+            1,
+            500,
+            "tok-r19",
+            "bolt-r19",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            0,
+        )
+        .unwrap();
+    let nonzero_page = kv_session
+        .prepare_page(
+            &page_store,
+            "p_r19_t42",
+            42,
+            1,
+            1,
+            1,
+            500,
+            "tok-r19",
+            "bolt-r19",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            8,
+            16,
+        )
+        .unwrap();
 
     fn read_http_req_local(s: &mut std::net::TcpStream) -> String {
         let mut buf = Vec::new();
@@ -4085,13 +4211,15 @@ fn r18_resident_mkkv_page_cache_and_tenant_lifecycle() {
     let port = listener.local_addr().unwrap().port();
     let log: StdArc<Mutex<Vec<(String, String)>>> = StdArc::new(Mutex::new(Vec::new()));
     let log_srv = StdArc::clone(&log);
+    let srv_handle = expected_handle.clone();
+    let srv_sha = expected_sha.clone();
 
     let srv = thread::spawn(move || {
         let mut chat_calls = 0usize;
         let mut put_calls = 0usize;
         let mut forced_404 = false;
-        let mut finished = false;
-        while !finished {
+        let mut done = false;
+        while !done {
             let (mut s, _) = listener.accept().unwrap();
             let req = read_http_req_local(&mut s);
             let first_line = req.lines().next().unwrap_or("").to_string();
@@ -4100,43 +4228,77 @@ fn r18_resident_mkkv_page_cache_and_tenant_lifecycle() {
                 .map(|(_, b)| b)
                 .unwrap_or("")
                 .to_string();
-            let (status, resp_body) = if first_line.starts_with("GET /health") {
+            let (proto, status, resp_body) = if first_line.starts_with("GET /health") {
                 (
+                    "HTTP/1.1",
                     "200 OK",
-                    r#"{"status":"ok","model":"bolt-e4b","arch":"gemma4","supports_mongrel_kv_v2":true,"supports_mongrel_kv_page_cache":true,"supports_literal_hints":true}"#,
+                    r#"{"status":"ok","model":"bolt-e4b","arch":"gemma4","supports_mongrel_kv_v2":true,"supports_mongrel_kv_page_cache":true,"supports_literal_hints":true}"#.to_string(),
                 )
             } else if first_line.starts_with("GET /v1/models") {
-                ("200 OK", r#"{"data":[{"id":"bolt-e4b"}]}"#)
+                (
+                    "HTTP/1.1",
+                    "200 OK",
+                    r#"{"data":[{"id":"bolt-e4b"}]}"#.to_string(),
+                )
             } else if first_line.starts_with("POST /v1/mkkv/pages") {
                 put_calls += 1;
                 log_srv.lock().unwrap().push(("PUT".into(), body_part));
-                if put_calls == 3 {
-                    // Simulate cache full -> client must fall back cleanly to inline b64.
-                    ("507 Insufficient Storage", r#"{"error":"cache full"}"#)
-                } else {
-                    ("200 OK", r#"{"stored":true}"#)
+                match put_calls {
+                    1 | 2 => (
+                        "HTTP/1.1",
+                        "200 OK",
+                        serde_json::json!({"stored":true,"page_handle":srv_handle,"sha256":srv_sha}).to_string(),
+                    ),
+                    3 => (
+                        "HTTP/1.1",
+                        "507 Insufficient Storage",
+                        r#"{"error":"cache full"}"#.to_string(),
+                    ),
+                    4 => (
+                        "HTTP/1.1",
+                        "409 Conflict",
+                        r#"{"error":"conflict"}"#.to_string(),
+                    ),
+                    5 => (
+                        "HTTP/1.1",
+                        "200 OK",
+                        serde_json::json!({"stored":true,"page_handle":srv_handle,"sha256":"0".repeat(64)}).to_string(),
+                    ),
+                    _ => ("HTTP/1.1", "500 Internal Server Error", "{}".to_string()),
                 }
             } else if first_line.starts_with("POST /v1/chat/completions") {
                 chat_calls += 1;
                 log_srv.lock().unwrap().push(("CHAT".into(), body_part));
                 if chat_calls == 3 && !forced_404 {
-                    // Simulate server LRU eviction on warm handle -> client re-registers and retries once.
                     forced_404 = true;
-                    ("404 Not Found", r#"{"error":"handle evicted"}"#)
-                } else {
-                    if chat_calls == 6 {
-                        finished = true;
-                    }
                     (
+                        "HTTP/1.1",
+                        "404 Not Found",
+                        r#"{"error":"handle evicted"}"#.to_string(),
+                    )
+                } else if chat_calls == 7 {
+                    done = true;
+                    (
+                        "INVALID",
+                        "0200 OK",
+                        r#"{"choices":[{"message":{"content":"bad"}}]}"#.to_string(),
+                    )
+                } else {
+                    (
+                        "HTTP/1.1",
                         "200 OK",
-                        r#"{"mongrel_kv_injected":true,"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":1}}"#,
+                        r#"{"mongrel_kv_injected":true,"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":1}}"#.to_string(),
                     )
                 }
             } else {
-                ("404 Not Found", r#"{"error":"unknown"}"#)
+                (
+                    "HTTP/1.1",
+                    "404 Not Found",
+                    r#"{"error":"unknown"}"#.to_string(),
+                )
             };
             let resp = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                "{proto} {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                 resp_body.len()
             );
             let _ = s.write_all(resp.as_bytes());
@@ -4170,63 +4332,144 @@ fn r18_resident_mkkv_page_cache_and_tenant_lifecycle() {
         Some(true)
     );
 
-    // (1) Nonzero cached_pos_offset MUST fail closed before any HTTP request.
-    let bad_page = make_mock_page(1, 16, 0);
-    assert!(tripi.inject_mongrel_kv_page(&bad_page).is_err());
+    // (1) Mismatched/unset tenant & nonzero cached_pos_offset fail closed before any HTTP request.
+    assert!(tripi.inject_mongrel_kv_page(&page).is_err());
+    tripi.set_tenant_id("mf_t999".into());
+    assert!(tripi.inject_mongrel_kv_page(&page).is_err());
+    tripi.set_tenant_id("mf_t42".into());
+    assert!(tripi.inject_mongrel_kv_page(&nonzero_page).is_err());
 
-    let page = make_mock_page(1, 0, 0);
+    let mut make_tenant_page = |tid: i64, mid: i64, pref: &str| {
+        let m = MemoryPageManifest {
+            memory_id: mid,
+            principal_scope: (tid, 1),
+            payload_reference: pref.into(),
+            ..man.clone()
+        };
+        page_store
+            .stage_and_publish(
+                &m,
+                &PagePayload {
+                    raw_bytes: raw.clone(),
+                    latent_blob: Some(wire.clone()),
+                },
+            )
+            .unwrap();
+        kv_session
+            .prepare_page(
+                &page_store,
+                pref,
+                tid,
+                1,
+                1,
+                1,
+                500,
+                "tok-r19",
+                "bolt-r19",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+            )
+            .unwrap()
+    };
 
-    // (2) Turn 1 (cold): registers via PUT then sends mongrel_kv_page_handle (NO inline b64) with tenant_id.
+    // (2) Turn 1 (cold): PUT #1 + handle-only CHAT #1
     tripi.set_tenant_id("mf_t42".into());
     assert!(tripi.inject_mongrel_kv_page(&page).unwrap());
     tripi.ingest_tokens(&[1, 2]).unwrap();
     while tripi.sample_next_token().unwrap().is_some() {}
 
-    // (3) Turn 2 (warm): skips PUT, sends mongrel_kv_page_handle only.
+    // (3) Turn 2 (warm): 0 PUTs + handle-only CHAT #2
     tripi.set_chat_history(&[], None);
     tripi.set_tenant_id("mf_t42".into());
     assert!(tripi.inject_mongrel_kv_page(&page).unwrap());
     tripi.ingest_tokens(&[3, 4]).unwrap();
     while tripi.sample_next_token().unwrap().is_some() {}
 
-    // (4) Turn 3 (server returns 404 on warm handle): evicts, re-PUTs once, retries with handle.
+    // (4) Turn 3 (eviction 404 on CHAT #3): re-PUT #2 + retry CHAT #4
     tripi.set_chat_history(&[], None);
     tripi.set_tenant_id("mf_t42".into());
     assert!(tripi.inject_mongrel_kv_page(&page).unwrap());
     tripi.ingest_tokens(&[5, 6]).unwrap();
     while tripi.sample_next_token().unwrap().is_some() {}
 
-    // (5) Oversized set_tenant_id clears prior tenant (fail-closed) -> tenant_id omitted from chat payload.
+    // (5) Oversized set_tenant_id clears prior tenant AND unconsumed staged page (R19-P1-03).
     tripi.set_chat_history(&[], None);
-    tripi.set_tenant_id("x".repeat(70));
-    // Turn 4 (different tenant="default", PUT #3 returns 507) -> falls back to inline mongrel_kv_v2_b64!
+    tripi.set_tenant_id("mf_t42".into());
     assert!(tripi.inject_mongrel_kv_page(&page).unwrap());
+    tripi.set_tenant_id("x".repeat(70));
     tripi.ingest_tokens(&[7, 8]).unwrap();
     while tripi.sample_next_token().unwrap().is_some() {}
 
-    // (6) reset_kv clears tenant_id; plain call has neither tenant_id nor MKKV.
-    tripi.set_tenant_id("mf_t99".into());
-    tripi.reset_kv().unwrap();
+    // (6) HTTP 507 on PUT #3 falls back cleanly to inline b64 on CHAT #6.
+    let p77 = make_tenant_page(77, 2, "p_r19_t77");
+    tripi.set_chat_history(&[], None);
+    tripi.set_tenant_id("mf_t77".into());
+    assert!(tripi.inject_mongrel_kv_page(&p77).unwrap());
     tripi.ingest_tokens(&[9, 10]).unwrap();
     while tripi.sample_next_token().unwrap().is_some() {}
+
+    // (7) HTTP 409 on PUT #4 fails closed (R19-P2-02: NO inline fallback!).
+    let p88 = make_tenant_page(88, 3, "p_r19_t88");
+    tripi.set_chat_history(&[], None);
+    tripi.set_tenant_id("mf_t88".into());
+    assert!(tripi.inject_mongrel_kv_page(&p88).unwrap());
+    tripi.ingest_tokens(&[11, 12]).unwrap();
+    let err409 = tripi.sample_next_token().unwrap_err().to_string();
+    assert!(
+        err409.contains("409"),
+        "expected 409 fail-closed, got: {err409}"
+    );
+
+    // (8) SHA-256 mismatch on PUT #5 fails closed (R19-P2-02).
+    let p89 = make_tenant_page(89, 4, "p_r19_t89");
+    tripi.set_chat_history(&[], None);
+    tripi.set_tenant_id("mf_t89".into());
+    assert!(tripi.inject_mongrel_kv_page(&p89).unwrap());
+    tripi.ingest_tokens(&[13, 14]).unwrap();
+    let err_sha = tripi.sample_next_token().unwrap_err().to_string();
+    assert!(
+        err_sha.contains("mismatch"),
+        "expected digest mismatch error, got: {err_sha}"
+    );
+
+    // (9) reset_kv clears staged page + tenant; malformed status line fails closed (R19-P2-04).
+    tripi.set_tenant_id("mf_t42".into());
+    assert!(tripi.inject_mongrel_kv_page(&page).unwrap());
+    tripi.reset_kv().unwrap();
+    tripi.ingest_tokens(&[15, 16]).unwrap();
+    let err_proto = tripi.sample_next_token().unwrap_err().to_string();
+    assert!(
+        err_proto.contains("unsupported HTTP protocol"),
+        "got: {err_proto}"
+    );
 
     srv.join().unwrap();
     let recorded = log.lock().unwrap();
     let ops: Vec<&str> = recorded.iter().map(|(op, _)| op.as_str()).collect();
     assert_eq!(
         ops,
-        vec!["PUT", "CHAT", "CHAT", "CHAT", "PUT", "CHAT", "PUT", "CHAT", "CHAT"]
+        vec![
+            "PUT", "CHAT", "CHAT", "CHAT", "PUT", "CHAT", "CHAT", "PUT", "CHAT", "PUT", "PUT",
+            "CHAT",
+        ]
     );
-    assert!(recorded[0].1.contains("\"tenant_id\":\"mf_t42\""));
-    assert!(recorded[1].1.contains("\"mongrel_kv_page_handle\":\"mkkv_"));
+    assert!(recorded[1]
+        .1
+        .contains(&format!("\"mongrel_kv_page_handle\":\"{expected_handle}\"")));
     assert!(!recorded[1].1.contains("\"mongrel_kv_v2_b64\""));
-    assert!(recorded[2].1.contains("\"mongrel_kv_page_handle\":\"mkkv_"));
-    assert!(!recorded[2].1.contains("\"mongrel_kv_v2_b64\""));
-    assert!(recorded[5].1.contains("\"mongrel_kv_page_handle\":\"mkkv_"));
-    // PUT #3 (index 6) failed with 507 -> CHAT #5 (index 7) fell back to inline b64 and had NO tenant_id (cleared by oversized set_tenant_id).
-    assert!(recorded[7].1.contains("\"mongrel_kv_v2_b64\""));
-    assert!(!recorded[7].1.contains("\"mongrel_kv_page_handle\""));
-    assert!(!recorded[7].1.contains("\"tenant_id\""));
-    // Final CHAT after reset_kv had no tenant_id.
-    assert!(!recorded[8].1.contains("\"tenant_id\""));
+    assert!(recorded[2]
+        .1
+        .contains(&format!("\"mongrel_kv_page_handle\":\"{expected_handle}\"")));
+    assert!(recorded[5]
+        .1
+        .contains(&format!("\"mongrel_kv_page_handle\":\"{expected_handle}\"")));
+    assert!(!recorded[6].1.contains("\"tenant_id\""));
+    assert!(!recorded[6].1.contains("\"mongrel_kv_"));
+    assert!(recorded[8].1.contains("\"mongrel_kv_v2_b64\""));
+    assert!(!recorded[8].1.contains("\"mongrel_kv_page_handle\""));
+    assert!(!recorded[11].1.contains("\"tenant_id\""));
+    assert!(!recorded[11].1.contains("\"mongrel_kv_"));
 }
