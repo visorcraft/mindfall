@@ -3999,10 +3999,12 @@ fn tier2_literal_hints_extraction_and_http_isolation() {
     assert_eq!(tripi.discovered_supports_literal_hints(), Some(true));
     assert!(tripi.supports_literal_hints());
 
-    // Request 1: hints attached (and sanitized).
+    // Request 1: hints attached (and sanitized; control chars and markup rejected per R17 P2-03).
     tripi.set_literal_hints(vec![
         String::new(),
         "x".repeat(257),
+        "bad\nline".into(),
+        "<mem_write>bad</mem_write>".into(),
         "[mem:9473]".into(),
         "COBALT-XR7729".into(),
         "COBALT-XR7729".into(),

@@ -215,6 +215,8 @@ pub trait LlamaBackend: Send {
     }
     /// Replace per-request authorized literal hints for subsequent decode calls in this turn.
     fn set_literal_hints(&mut self, _hints: Vec<String>) {}
+    /// Bind an explicit tenant namespace for backend prefix-cache isolation.
+    fn set_tenant_id(&mut self, _tenant_id: String) {}
 }
 
 fn current_wall_clock_ns() -> i64 {
@@ -516,6 +518,7 @@ pub struct TriPiBackend {
     pending_mkkv_v2_b64: Option<String>,
     pending_mkkv_pos_offset: usize,
     pending_literal_hints: Vec<String>,
+    runtime_tenant_id: Option<String>,
 }
 
 impl TriPiBackend {
@@ -561,6 +564,7 @@ impl TriPiBackend {
             pending_mkkv_v2_b64: None,
             pending_mkkv_pos_offset: 0,
             pending_literal_hints: Vec::new(),
+            runtime_tenant_id: None,
         }
     }
 
@@ -866,6 +870,11 @@ impl TriPiBackend {
                 }
                 if self.supports_literal_hints() && !self.pending_literal_hints.is_empty() {
                     payload_obj["literal_hints"] = serde_json::json!(self.pending_literal_hints);
+                }
+                if let Some(ref tid) = self.runtime_tenant_id {
+                    if !tid.is_empty() {
+                        payload_obj["tenant_id"] = serde_json::Value::String(tid.clone());
+                    }
                 }
 
                 let addr = format!("{host}:{port}");
@@ -1436,6 +1445,12 @@ impl LlamaBackend for TriPiBackend {
         if !self.supports_mongrel_kv_v2() {
             return Ok(false);
         }
+        if page.cached_pos_offset() != 0 {
+            return Err(MindfallError::Validation(format!(
+                "PreparedKvPage has nonzero cached_pos_offset={}; HTTP MKKV v2 wire requires zero-origin pages until source+dest offsets are supported",
+                page.cached_pos_offset()
+            )));
+        }
         let raw = page.raw_mkkv_bytes();
         if raw.is_empty() {
             return Err(MindfallError::Validation(
@@ -1454,16 +1469,30 @@ impl LlamaBackend for TriPiBackend {
     fn set_literal_hints(&mut self, hints: Vec<String>) {
         self.pending_literal_hints = sanitize_literal_hints(hints);
     }
+
+    fn set_tenant_id(&mut self, tenant_id: String) {
+        if tenant_id.len() <= 63 {
+            self.runtime_tenant_id = Some(tenant_id);
+        }
+    }
 }
 
 const MAX_LITERAL_HINTS: usize = 64;
 const MAX_LITERAL_HINT_BYTES: usize = 256;
 
+fn is_valid_literal_hint(h: &str) -> bool {
+    !h.is_empty()
+        && h.len() <= MAX_LITERAL_HINT_BYTES
+        && !h.bytes().any(|b| b < 0x20 || b == 0x7F)
+        && !h.contains('<')
+        && !h.contains('>')
+}
+
 fn sanitize_literal_hints(hints: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for h in hints {
-        if h.is_empty() || h.len() > MAX_LITERAL_HINT_BYTES {
+        if !is_valid_literal_hint(&h) {
             continue;
         }
         if seen.insert(h.clone()) {
@@ -1486,7 +1515,7 @@ pub fn extract_authorized_literal_hints(evidence_map: &TurnEvidenceMap) -> Vec<S
         if out.len() >= MAX_LITERAL_HINTS {
             return false;
         }
-        if cand.is_empty() || cand.len() > MAX_LITERAL_HINT_BYTES {
+        if !is_valid_literal_hint(cand) {
             return true;
         }
         if seen.insert(cand.to_string()) {
@@ -2122,6 +2151,10 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let prompt_mut_intent = prompt_has_write_intent(prompt);
         let prompt_temporal_or_mh = prompt_is_temporal_or_multi_hop(prompt);
         self.backend.set_literal_hints(Vec::new());
+        if self.config.tenant_id > 0 {
+            self.backend
+                .set_tenant_id(format!("mf_t{}", self.config.tenant_id));
+        }
         let prompt_audit_req =
             self.config.verify_post_generation || prompt_requires_audit_trail(prompt);
         let (init_top_prob, init_p_null) = match latent_signals {

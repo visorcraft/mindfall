@@ -3491,6 +3491,7 @@ pub struct PreparedKvPage {
     pub layers_k_f32: Arc<Vec<Vec<f32>>>,
     pub layers_v_f32: Arc<Vec<Vec<f32>>>,
     raw_mkkv_bytes: Arc<Vec<u8>>,
+    cached_pos_offset: usize,
     pos_offset: usize,
     session_id: u64,
     memory_id: i64,
@@ -3528,6 +3529,9 @@ impl PreparedKvPage {
     }
     pub fn raw_mkkv_bytes(&self) -> &[u8] {
         self.raw_mkkv_bytes.as_slice()
+    }
+    pub fn cached_pos_offset(&self) -> usize {
+        self.cached_pos_offset
     }
     pub fn pos_offset(&self) -> usize {
         self.pos_offset
@@ -4039,6 +4043,7 @@ impl MongrelKvPageSession {
                             layers_k_f32: Arc::clone(&cached.layers_k_f32),
                             layers_v_f32: Arc::clone(&cached.layers_v_f32),
                             raw_mkkv_bytes: Arc::clone(&cached.raw_mkkv_bytes),
+                            cached_pos_offset: cached.cached_pos_offset,
                             pos_offset: cached.target_pos_offset,
                             session_id: self.session_id,
                             memory_id: cached.memory_id,
@@ -4167,6 +4172,7 @@ impl MongrelKvPageSession {
                         layers_k_f32: Arc::clone(&cached.layers_k_f32),
                         layers_v_f32: Arc::clone(&cached.layers_v_f32),
                         raw_mkkv_bytes: Arc::clone(&cached.raw_mkkv_bytes),
+                        cached_pos_offset: cached.cached_pos_offset,
                         pos_offset: cached.target_pos_offset,
                         session_id: self.session_id,
                         memory_id: cached.memory_id,
@@ -4320,6 +4326,7 @@ impl MongrelKvPageSession {
             layers_k_f32: layers_k_arc,
             layers_v_f32: layers_v_arc,
             raw_mkkv_bytes: raw_mkkv_arc,
+            cached_pos_offset,
             pos_offset: target_pos_offset,
             session_id: self.session_id,
             memory_id: manifest.memory_id,
