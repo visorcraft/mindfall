@@ -1248,11 +1248,23 @@ fn build_synthetic_mkkv_blob(
     let mixed_preset: Option<&'static str> = match qtrim {
         "l23q8_restq4" => Some("l23q8_restq4"),
         "l23bf16" => Some("l23bf16"),
+        "earlyq8" | "l5_11q8_l17_23q4" => Some("earlyq8"),
+        "lateq8" | "l17_23q8_l5_11q4" => Some("lateq8"),
         _ => None,
     };
-    if mixed_preset.is_some() && !scope.layer_ids().contains(&23) {
+    if matches!(mixed_preset, Some("l23q8_restq4" | "l23bf16")) && !scope.layer_ids().contains(&23) {
         return Err(mindfall::MindfallError::Validation(format!(
             "mixed preset '{qtrim}' requires layer 23 in scope '{}'",
+            scope.as_str()
+        )));
+    }
+    if matches!(mixed_preset, Some("earlyq8" | "lateq8"))
+        && ![5u16, 11, 17, 23]
+            .iter()
+            .all(|lid| scope.layer_ids().contains(lid))
+    {
+        return Err(mindfall::MindfallError::Validation(format!(
+            "mixed preset '{qtrim}' requires layers [5, 11, 17, 23] in scope '{}'",
             scope.as_str()
         )));
     }
@@ -1292,6 +1304,20 @@ fn build_synthetic_mkkv_blob(
                     KvQuantKind::Bf16
                 } else {
                     KvQuantKind::Int8Group32
+                }
+            }
+            Some("earlyq8") => {
+                if lid == 5 || lid == 11 {
+                    KvQuantKind::Int8Group32
+                } else {
+                    KvQuantKind::Int4Group32
+                }
+            }
+            Some("lateq8") => {
+                if lid == 17 || lid == 23 {
+                    KvQuantKind::Int8Group32
+                } else {
+                    KvQuantKind::Int4Group32
                 }
             }
             _ => uniform_quant,
@@ -4539,5 +4565,48 @@ mod tests {
         assert!(parse_request_max_tokens(&serde_json::json!({"max_tokens": -5})).is_err());
         assert!(parse_request_max_tokens(&serde_json::json!({"max_tokens": 16385})).is_err());
         assert!(parse_request_max_tokens(&serde_json::json!({"max_tokens": "abc"})).is_err());
+    }
+
+    #[test]
+    fn test_earlyq8_and_lateq8_equal_byte_mixed_v2_presets() {
+        let (early_page, early_wire, early_kind, early_label) =
+            build_synthetic_mkkv_blob(MongrelKvScope::Fa5_11_17_23, "earlyq8", 32).unwrap();
+        let (late_page, late_wire, late_kind, late_label) =
+            build_synthetic_mkkv_blob(MongrelKvScope::Fa5_11_17_23, "lateq8", 32).unwrap();
+        assert_eq!(early_kind, ExpectedPageQuant::MixedV2);
+        assert_eq!(late_kind, ExpectedPageQuant::MixedV2);
+        assert_eq!(early_label, "earlyq8");
+        assert_eq!(late_label, "lateq8");
+        assert_eq!(early_wire.len(), late_wire.len());
+        let early_map: Vec<(u16, Option<KvQuantKind>)> = early_page
+            .layers
+            .iter()
+            .map(|l| (l.layer_id, l.quant))
+            .collect();
+        let late_map: Vec<(u16, Option<KvQuantKind>)> = late_page
+            .layers
+            .iter()
+            .map(|l| (l.layer_id, l.quant))
+            .collect();
+        assert_eq!(
+            early_map,
+            vec![
+                (5, Some(KvQuantKind::Int8Group32)),
+                (11, Some(KvQuantKind::Int8Group32)),
+                (17, Some(KvQuantKind::Int4Group32)),
+                (23, Some(KvQuantKind::Int4Group32)),
+            ]
+        );
+        assert_eq!(
+            late_map,
+            vec![
+                (5, Some(KvQuantKind::Int4Group32)),
+                (11, Some(KvQuantKind::Int4Group32)),
+                (17, Some(KvQuantKind::Int8Group32)),
+                (23, Some(KvQuantKind::Int8Group32)),
+            ]
+        );
+        assert!(build_synthetic_mkkv_blob(MongrelKvScope::Layer23, "earlyq8", 32).is_err());
+        assert!(build_synthetic_mkkv_blob(MongrelKvScope::Layer23, "lateq8", 32).is_err());
     }
 }

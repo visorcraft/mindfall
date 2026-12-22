@@ -1293,7 +1293,26 @@ def build_retriever_embedder(retriever_dir: str, max_seq_len: int = 384) -> Call
     device = "cuda" if torch.cuda.is_available() else "cpu"
     tok = AutoTokenizer.from_pretrained(str(rdir), use_fast=True)
     if (rdir / "config.json").exists():
-        enc = AutoModel.from_pretrained(str(rdir)).to(device).eval()
+        enc, loading_info = AutoModel.from_pretrained(str(rdir), output_loading_info=True)
+        missing = list((loading_info or {}).get("missing_keys") or [])
+        if len(missing) > 5 and (rdir / "model.safetensors").exists():
+            from safetensors.torch import load_file
+
+            enc = AutoModel.from_pretrained(base_name)
+            sd = load_file(str(rdir / "model.safetensors"))
+            cleaned = {}
+            for k, v in sd.items():
+                for pfx in ("backbone.", "encoder.", "bert."):
+                    if k.startswith(pfx):
+                        k = k[len(pfx) :]
+                        break
+                cleaned[k] = v
+            incompatible = enc.load_state_dict(cleaned, strict=False)
+            if len(incompatible.missing_keys) > 5:
+                raise RuntimeError(
+                    f"Retriever weight load mismatch after prefix stripping: missing={incompatible.missing_keys[:5]}"
+                )
+        enc = enc.to(device).eval()
     else:
         from safetensors.torch import load_file
 
@@ -2241,6 +2260,8 @@ def run_multi_turn_session(
         model_text = "\n".join(model_gen_parts)
         generated_trace = "".join(generated_trace_parts)
         clean_answer = extract_final_answer_text(_strip_mem_result_opaque(model_text)).strip()
+        stripped_eot = re.sub(r"(?:<turn\|>|<end_of_turn>|<\|im_end\|>|</s>|\s)+", "", clean_answer)
+        immediate_eos = bool(injection_events) and (len(stripped_eot) == 0)
         cited: List[str] = []
         for hr in hop_records:
             for cid in hr["grounded_cited_ids"]:
@@ -2261,6 +2282,7 @@ def run_multi_turn_session(
             {
                 "turn": t_idx,
                 "final_answer": clean_answer,
+                "immediate_eos": immediate_eos,
                 "sanitized_model_text": model_text,
                 "generated_trace": generated_trace,
                 "fabricated_mem_result_count": fabricated_mem_result_count,

@@ -1559,6 +1559,8 @@ def _summarize_locked_scores(
     summary: Dict[str, Any] = {
         "arm": arm_name,
         "n_queries": n_q,
+        "n_sym": n_sym,
+        "n_ans": n_ans,
         "n_symbol_scored": n_sym,
         "n_answer_scored": n_ans,
         "n_gold_abstain": n_gold_abs,
@@ -1577,6 +1579,8 @@ def _summarize_locked_scores(
         "by_domain": {
             d: {
                 "n": len(vs),
+                "n_sym": sum(1 for v in vs if v["sym_f1"] is not None),
+                "n_ans": sum(1 for v in vs if v["ans_f1"] is not None),
                 "exact_symbol_recall": _mean([v["sym_recall"] for v in vs]),
                 "exact_symbol_precision": _mean([v["sym_precision"] for v in vs]),
                 "exact_symbol_f1": _mean([v["sym_f1"] for v in vs]),

@@ -736,25 +736,41 @@ def _is_abstention_example(ex: Dict[str, Any]) -> bool:
     )
 
 
+_MEM_ID_TAG_RE = re.compile(r"\[mem:([A-Za-z0-9_.:-]+)")
+_ANSWER_VALUE_RE = re.compile(r"(?:\b\d+(?:\.\d+)*\b|[A-Za-z_][A-Za-z0-9_]{3,})")
+
+
 def _sample_irrelevant_authorized_doc(
     examples: Sequence[Dict[str, Any]],
     cur_idx: int,
     rng: random.Random,
     *,
-    max_attempts: int = 24,
+    max_attempts: int = 32,
 ) -> Optional[str]:
-    """Sample a disjoint authorized `doc_txt` strictly from another non-CF, non-abstention SFT row."""
+    """Sample a strictly disjoint authorized `doc_txt` from another non-CF, non-abstention row.
+
+    Checks complete `doc_txt` (never truncated), `[mem:ID]` identifiers, symbol tokens, and
+    normalized answer values. Returns `None` if strict disjointness cannot be established
+    (never falls back to an overlapping candidate).
+    """
     n = len(examples)
     if n <= 1:
         return None
     cur = examples[cur_idx]
     cur_q = str(cur.get("question") or "").strip().lower()
     cur_id = cur.get("id")
+    cur_doc = str(cur.get("doc_txt") or "")
+    cur_ans = str(cur.get("answer") or "")
+    cur_mem_ids = {m.lower() for m in _MEM_ID_TAG_RE.findall(f"{cur_doc} {cur_ans}")}
     cur_syms = {
         tok.lower()
-        for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", f"{cur.get('question', '')} {cur.get('answer', '')}")
+        for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", f"{cur.get('question', '')} {cur_ans}")
     }
-    fallback_doc: Optional[str] = None
+    cur_vals = {
+        tok.lower()
+        for tok in _ANSWER_VALUE_RE.findall(cur_ans)
+        if any(ch.isdigit() for ch in tok) or "_" in tok or len(tok) >= 6
+    }
     for _ in range(max_attempts):
         cand_idx = rng.randrange(n)
         if cand_idx == cur_idx:
@@ -769,14 +785,139 @@ def _sample_irrelevant_authorized_doc(
         doc_txt = str(cand.get("doc_txt") or "").strip()
         if not doc_txt:
             continue
-        cand_syms = {
-            tok.lower() for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", doc_txt[:1000])
-        }
-        if not (cur_syms & cand_syms):
-            return doc_txt
-        if fallback_doc is None:
-            fallback_doc = doc_txt
-    return fallback_doc
+        cand_mem_ids = {m.lower() for m in _MEM_ID_TAG_RE.findall(doc_txt)}
+        if cur_mem_ids & cand_mem_ids:
+            continue
+        cand_syms = {tok.lower() for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", doc_txt)}
+        if cur_syms & cand_syms:
+            continue
+        if cur_vals:
+            doc_low = doc_txt.lower()
+            if any(v in doc_low for v in cur_vals):
+                continue
+        return doc_txt
+    return None
+
+
+_BINDING_LITERAL_RE = re.compile(r"(?<![A-Za-z0-9_])(\d{2,}|[A-Za-z][A-Za-z0-9_]*_\d+)(?![A-Za-z0-9_])")
+
+
+def _mutate_sibling_literal(lit: str, rng: random.Random) -> Optional[str]:
+    """Generate a plausible distinct sibling literal preserving shape/length."""
+    if lit.isdigit():
+        val = int(lit)
+        delta = rng.choice((1, 2, 3, 7, 11, 13, 17, 29))
+        sign = 1 if rng.random() < 0.7 else -1
+        cand = max(0, val + sign * delta)
+        if cand == val:
+            cand = val + 1
+        return str(cand).zfill(len(lit)) if lit.startswith("0") else str(cand)
+    m = re.match(r"^(.*_)(\d+)$", lit)
+    if m:
+        prefix, num_s = m.group(1), m.group(2)
+        val = int(num_s)
+        cand = val + rng.choice((1, 2, 3, 5, 9))
+        return f"{prefix}{str(cand).zfill(len(num_s))}"
+    return None
+
+
+def build_counterfactual_sibling_pair(
+    doc_txt: str,
+    answer: str,
+    rng: random.Random,
+) -> Optional[Tuple[str, str, str, str]]:
+    """Construct `(doc_neg, ans_neg, lit_a, lit_b)` swapping one shared literal `a -> b`.
+
+    Returns `None` when no unambiguous shared literal appears in both `doc_txt` and `answer`.
+    """
+    if not doc_txt or not answer:
+        return None
+    doc_lits = set(_BINDING_LITERAL_RE.findall(doc_txt))
+    ans_lits = [lit for lit in _BINDING_LITERAL_RE.findall(answer) if lit in doc_lits]
+    if not ans_lits:
+        return None
+    # Prefer the longest shared literal so swaps carry high semantic specificity.
+    lit_a = max(ans_lits, key=len)
+    lit_b = _mutate_sibling_literal(lit_a, rng)
+    if not lit_b or lit_b == lit_a:
+        return None
+    pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(lit_a)}(?![A-Za-z0-9_])")
+    doc_neg, n_doc = pat.subn(lit_b, doc_txt)
+    ans_neg, n_ans = pat.subn(lit_b, answer)
+    if n_doc == 0 or n_ans == 0 or doc_neg == doc_txt or ans_neg == answer:
+        return None
+    return doc_neg, ans_neg, lit_a, lit_b
+
+
+def find_first_divergent_token_ids(
+    tokenizer: Any,
+    ans_a: str,
+    ans_b: str,
+) -> Optional[Tuple[int, int, int]]:
+    """Return `(prefix_len, tok_a, tok_b)` at the first token where `ans_a` and `ans_b` diverge."""
+    ids_a = [int(x) for x in tokenizer(ans_a, add_special_tokens=False)["input_ids"]]
+    ids_b = [int(x) for x in tokenizer(ans_b, add_special_tokens=False)["input_ids"]]
+    lim = min(len(ids_a), len(ids_b))
+    for i in range(lim):
+        if ids_a[i] != ids_b[i]:
+            return i, ids_a[i], ids_b[i]
+    return None
+
+
+def compute_contrastive_binding_loss(
+    torch_mod: Any,
+    pos_logits_at_div: Any,
+    neg_logits_at_div: Any,
+    tok_a: int,
+    tok_b: int,
+    *,
+    margin: float = 1.5,
+    shuf_logits_at_div: Any = None,
+    shuf_weight: float = 0.0,
+) -> Tuple[Any, float, float, float]:
+    """Contrastive evidence-dependent binding loss over `(K+, K-, optional K^pi)`.
+
+    Define `m(K) = z_a(K) - z_b(K)` at the first divergent token:
+        L_bind = softplus(margin - m(K+)) + softplus(margin + m(K-))
+                 [+ shuf_weight * softplus(0.5 - (m(K+) - m(K^pi)))]
+    Returns `(loss_tensor, m_pos_val, m_neg_val, m_shuf_val)`.
+    """
+    import torch.nn.functional as F_local
+
+    p = pos_logits_at_div.float()
+    n = neg_logits_at_div.float()
+    m_pos = p[tok_a] - p[tok_b]
+    m_neg = n[tok_a] - n[tok_b]
+    loss = F_local.softplus(float(margin) - m_pos) + F_local.softplus(float(margin) + m_neg)
+    m_shuf_val = 0.0
+    if shuf_logits_at_div is not None and float(shuf_weight) > 0.0:
+        s = shuf_logits_at_div.float()
+        m_shuf = s[tok_a] - s[tok_b]
+        loss = loss + float(shuf_weight) * F_local.softplus(0.5 - (m_pos - m_shuf))
+        m_shuf_val = float(m_shuf.detach())
+    return loss, float(m_pos.detach()), float(m_neg.detach()), m_shuf_val
+
+
+def _shuffle_kv_pages_values(pages: Dict[Any, Any], seed: int) -> Dict[Any, Any]:
+    """Permute value vectors along the token dimension per layer for K^pi binding control."""
+    import torch as _torch
+
+    out: Dict[Any, Any] = {}
+    for lid, kv in pages.items():
+        if not isinstance(kv, (tuple, list)) or len(kv) != 2:
+            out[lid] = kv
+            continue
+        k, v = kv
+        t_len = int(v.shape[2]) if v.ndim == 4 else int(v.shape[1])
+        if t_len <= 1:
+            out[lid] = (k, v)
+            continue
+        gen = _torch.Generator(device=v.device)
+        gen.manual_seed((int(seed) * 131 + int(lid) * 31) & 0x7FFFFFFF)
+        perm = _torch.randperm(t_len, generator=gen, device=v.device)
+        v_shuf = v.index_select(2 if v.ndim == 4 else 1, perm)
+        out[lid] = (k, v_shuf)
+    return out
 
 
 def _find_decoder_layers(model: Any) -> Any:
@@ -1081,6 +1222,21 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     empty_anchor_weight = float(getattr(args, "empty_anchor_weight", 0.0) or 0.0)
     irrel_anchor_weight = float(getattr(args, "irrel_anchor_weight", 0.0) or 0.0)
     anchor_prob = float(getattr(args, "anchor_prob", 0.25))
+    empty_anchor_base_teacher = bool(getattr(args, "empty_anchor_base_teacher", False))
+    contrastive_binding_weight = float(getattr(args, "contrastive_binding_weight", 0.0) or 0.0)
+    contrastive_binding_margin = float(getattr(args, "contrastive_binding_margin", 1.5))
+    contrastive_binding_prob = float(getattr(args, "contrastive_binding_prob", 0.30))
+    contrastive_shuffled_v_weight = float(getattr(args, "contrastive_shuffled_v_weight", 0.05) or 0.0)
+    if (
+        not math.isfinite(contrastive_binding_weight)
+        or contrastive_binding_weight < 0.0
+        or not math.isfinite(contrastive_binding_margin)
+        or contrastive_binding_margin <= 0.0
+        or not (0.0 <= contrastive_binding_prob <= 1.0)
+        or not math.isfinite(contrastive_shuffled_v_weight)
+        or contrastive_shuffled_v_weight < 0.0
+    ):
+        raise ValueError("Invalid contrastive binding hyperparameters")
     teacher_uses_adapter = False
     teacher_adapter_meta: Dict[str, Any] = {}
     if (
@@ -1201,7 +1357,14 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     step_kl_losses: List[float] = []
     step_empty_anchor_kls: List[float] = []
     step_irrel_anchor_kls: List[float] = []
+    step_binding_losses: List[float] = []
     anchor_applied_count = 0
+    empty_anchor_applied = 0
+    irrel_anchor_applied = 0
+    irrel_sample_hits = 0
+    irrel_sample_misses = 0
+    binding_applied_count = 0
+    total_valid_microbatches = 0
     skip_reasons: Counter[str] = Counter()
     kept_by_source: Counter[str] = Counter()
     kept_abstain = 0
@@ -1229,6 +1392,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         accum_empty_kl_count = 0
         accum_irrel_kl_val = 0.0
         accum_irrel_kl_count = 0
+        accum_binding_val = 0.0
+        accum_binding_count = 0
         window_attempts = 0
 
         while window_attempts < max_attempts_per_window and valid_count < grad_accum:
@@ -1366,10 +1531,89 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     accum_kl_count += 1
                 loss.backward()
                 valid_count += 1
+                total_valid_microbatches += 1
                 kept_by_source[ex["source"]] += 1
                 is_abstain_ex = _is_abstention_example(ex)
                 if is_abstain_ex:
                     kept_abstain += 1
+
+                # Opt-in Wave 7A contrastive evidence-dependent binding loss over (K+, K-, optional K^pi).
+                if (
+                    contrastive_binding_weight > 0.0
+                    and d_ids
+                    and not is_abstain_ex
+                    and rng.random() < contrastive_binding_prob
+                ):
+                    cb_pair = build_counterfactual_sibling_pair(safe_doc, ex["answer"], rng)
+                    if cb_pair is not None:
+                        doc_neg, ans_neg, lit_a, lit_b = cb_pair
+                        div_info = find_first_divergent_token_ids(tokenizer, ex["answer"], ans_neg)
+                        if div_info is not None:
+                            prefix_len, tok_a, tok_b = div_info
+                            pref_ids = ans_ids[:prefix_len]
+                            bind_qa_ids = q_ids + pref_ids
+                            if len(bind_qa_ids) >= 1 and len(bind_qa_ids) <= args.max_qa_tokens:
+                                neg_d_ids, neg_q_ids = build_paired_chat_token_ids(
+                                    tokenizer, doc_neg, ex["question"]
+                                )
+                                neg_qa_ids = neg_q_ids + pref_ids
+                                if neg_d_ids and len(neg_qa_ids) <= args.max_qa_tokens:
+                                    b_in_p = torch.tensor([bind_qa_ids], dtype=torch.long, device=device)
+                                    b_pos_p = torch.arange(d_len, d_len + len(bind_qa_ids), dtype=torch.long, device=device).unsqueeze(0)
+                                    b_cp_p = torch.arange(0, len(bind_qa_ids), dtype=torch.long, device=device)
+                                    b_in_n = torch.tensor([neg_qa_ids], dtype=torch.long, device=device)
+                                    b_cp_n = torch.arange(0, len(neg_qa_ids), dtype=torch.long, device=device)
+                                    neg_kv = None
+                                    shuf_kv = None
+                                    try:
+                                        peft_model.eval()
+                                        with torch.no_grad():
+                                            neg_kv, neg_d_len = extract_doc_kv_pages_from_ids(
+                                                peft_model, controller, neg_d_ids, str(device), scope_layers
+                                            )
+                                        peft_model.train()
+                                        if args.quantize_kv_prob > 0.0 and rng.random() < args.quantize_kv_prob:
+                                            bq_bits = rng.choice(q_bits_pool)
+                                            if q_layer_bits_override:
+                                                neg_kv = quantize_pages_per_layer(
+                                                    neg_kv, scope_layers, default_bits=bq_bits, layer_bits_override=q_layer_bits_override
+                                                )
+                                            else:
+                                                neg_kv = _quantize_pages(neg_kv, scope_layers, bq_bits)
+                                        b_pos_n = torch.arange(neg_d_len, neg_d_len + len(neg_qa_ids), dtype=torch.long, device=device).unsqueeze(0)
+                                        controller.set_concat_kv(doc_kv, scope_layers, target_device=device)
+                                        out_pos = peft_model(input_ids=b_in_p, position_ids=b_pos_p, cache_position=b_cp_p, use_cache=False)
+                                        pos_div = out_pos.logits[0, -1, :]
+                                        controller.set_concat_kv(neg_kv, scope_layers, target_device=device)
+                                        out_neg = peft_model(input_ids=b_in_n, position_ids=b_pos_n, cache_position=b_cp_n, use_cache=False)
+                                        neg_div = out_neg.logits[0, -1, :]
+                                        shuf_div = None
+                                        out_shuf = None
+                                        if contrastive_shuffled_v_weight > 0.0:
+                                            shuf_kv = _shuffle_kv_pages_values(doc_kv, args.seed + completed_steps * 31 + valid_count)
+                                            controller.set_concat_kv(shuf_kv, scope_layers, target_device=device)
+                                            out_shuf = peft_model(input_ids=b_in_p, position_ids=b_pos_p, cache_position=b_cp_p, use_cache=False)
+                                            shuf_div = out_shuf.logits[0, -1, :]
+                                        cb_loss, _, _, _ = compute_contrastive_binding_loss(
+                                            torch,
+                                            pos_div,
+                                            neg_div,
+                                            tok_a,
+                                            tok_b,
+                                            margin=contrastive_binding_margin,
+                                            shuf_logits_at_div=shuf_div,
+                                            shuf_weight=contrastive_shuffled_v_weight,
+                                        )
+                                        cb_val = float(cb_loss.detach())
+                                        if math.isfinite(cb_val):
+                                            (contrastive_binding_weight * cb_loss).backward()
+                                            accum_binding_val += cb_val
+                                            accum_binding_count += 1
+                                            binding_applied_count += 1
+                                        del cb_loss, out_pos, out_neg, out_shuf
+                                    finally:
+                                        controller.set_off()
+                                        del neg_kv, shuf_kv, b_in_p, b_pos_p, b_cp_p, b_in_n, b_cp_n
 
                 # Opt-in FWEM Eq. 11 dual prior anchoring (empty-memory + irrelevant-authorized-memory KL).
                 # NEVER apply no-memory anchoring to abstention/CF rows (avoids teaching hallucination).
@@ -1391,9 +1635,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             e_labels_t = torch.tensor([e_labels], dtype=torch.long, device=device)
                             e_active_mask = e_labels_t[:, 1:] != -100
                             e_input_ids = torch.tensor([empty_qa_ids], dtype=torch.long, device=device)
+                            use_adapter_for_empty = teacher_uses_adapter and (not empty_anchor_base_teacher)
                             try:
                                 with torch.no_grad():
-                                    if teacher_uses_adapter:
+                                    if use_adapter_for_empty:
                                         peft_model.set_adapter("teacher")
                                         te_out = peft_model(input_ids=e_input_ids, use_cache=False)
                                     else:
@@ -1402,7 +1647,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                     t_empty_logits = te_out.logits.detach()
                                     del te_out
                             finally:
-                                if teacher_uses_adapter:
+                                if use_adapter_for_empty:
                                     peft_model.set_adapter("default")
                                     for p in trainable_params:
                                         p.requires_grad_(True)
@@ -1421,12 +1666,14 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                     (float(empty_anchor_weight) * ek_loss).backward()
                                     accum_empty_kl_val += ek_val
                                     accum_empty_kl_count += 1
+                                    empty_anchor_applied += 1
                                     anc_applied_here = True
                                 del s_empty_out, ek_loss
 
                             if irrel_anchor_weight > 0.0:
                                 irrel_doc = _sample_irrelevant_authorized_doc(examples, cur_ex_idx, rng)
                                 if irrel_doc:
+                                    irrel_sample_hits += 1
                                     safe_irrel = _pack_doc_txt_safely(
                                         tokenizer, irrel_doc, args.max_doc_tokens, answer=""
                                     )
@@ -1475,8 +1722,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                                 (float(irrel_anchor_weight) * ik_loss).backward()
                                                 accum_irrel_kl_val += ik_val
                                                 accum_irrel_kl_count += 1
+                                                irrel_anchor_applied += 1
                                                 anc_applied_here = True
                                             del s_ir_out, ik_loss, ir_kv, ir_in, ir_pos, ir_cpos, ir_active
+                                else:
+                                    irrel_sample_misses += 1
                             if anc_applied_here:
                                 anchor_applied_count += 1
                         finally:
@@ -1529,12 +1779,16 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             step_empty_anchor_kls.append(accum_empty_kl_val / float(accum_empty_kl_count))
         if accum_irrel_kl_count > 0:
             step_irrel_anchor_kls.append(accum_irrel_kl_val / float(accum_irrel_kl_count))
+        if accum_binding_count > 0:
+            step_binding_losses.append(accum_binding_val / float(accum_binding_count))
         if completed_steps % args.log_steps == 0 or completed_steps == 1 or completed_steps == max_steps:
             elapsed = time.time() - t_start
+            spmb = elapsed / float(max(1, total_valid_microbatches))
             print(
                 f"[mkv-lora] step {completed_steps}/{max_steps} loss={mean_loss:.4f} "
-                f"lr={cur_lr:.2e} valid={valid_count}/{grad_accum} "
-                f"skips={dict(skip_reasons.most_common(3))} elapsed={elapsed:.1f}s"
+                f"lr={cur_lr:.2e} valid={valid_count}/{grad_accum} spmb={spmb:.2f}s "
+                f"anc(e={empty_anchor_applied},i={irrel_anchor_applied},miss={irrel_sample_misses}) "
+                f"bind={binding_applied_count} skips={dict(skip_reasons.most_common(3))} elapsed={elapsed:.1f}s"
             )
         if args.save_steps > 0 and completed_steps % args.save_steps == 0 and completed_steps < max_steps:
             ckpt_dir = out_dir / f"checkpoint-{completed_steps}"
@@ -1604,9 +1858,21 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "empty_anchor_weight": empty_anchor_weight,
         "irrel_anchor_weight": irrel_anchor_weight,
         "anchor_prob": anchor_prob,
+        "empty_anchor_base_teacher": empty_anchor_base_teacher,
         "mean_empty_anchor_kl": round(sum(step_empty_anchor_kls) / len(step_empty_anchor_kls), 6) if step_empty_anchor_kls else None,
         "mean_irrel_anchor_kl": round(sum(step_irrel_anchor_kls) / len(step_irrel_anchor_kls), 6) if step_irrel_anchor_kls else None,
         "anchor_applied_count": anchor_applied_count,
+        "empty_anchor_applied": empty_anchor_applied,
+        "irrel_anchor_applied": irrel_anchor_applied,
+        "irrel_sample_hits": irrel_sample_hits,
+        "irrel_sample_misses": irrel_sample_misses,
+        "contrastive_binding_weight": contrastive_binding_weight,
+        "contrastive_binding_margin": contrastive_binding_margin,
+        "contrastive_binding_prob": contrastive_binding_prob,
+        "contrastive_shuffled_v_weight": contrastive_shuffled_v_weight,
+        "binding_applied_count": binding_applied_count,
+        "mean_binding_loss": round(sum(step_binding_losses) / len(step_binding_losses), 6) if step_binding_losses else None,
+        "sec_per_valid_microbatch": round((time.time() - t_start) / float(max(1, total_valid_microbatches)), 4),
         **init_adapter_meta,
         **teacher_adapter_meta,
         "examples_loaded": len(examples),
@@ -1726,6 +1992,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--empty-anchor-weight", type=float, default=0.0, help="Optional FWEM Eq. 11 empty-memory prior anchor KL weight (default 0.0)")
     p.add_argument("--irrel-anchor-weight", type=float, default=0.0, help="Optional FWEM Eq. 11 irrelevant-authorized-memory prior anchor KL weight (default 0.0)")
     p.add_argument("--anchor-prob", type=float, default=0.25, help="Probability of applying Eq. 11 anchor terms on eligible non-abstention examples")
+    p.add_argument("--empty-anchor-base-teacher", action="store_true", default=False, help="Use disabled frozen base model as empty-memory Eq. 11 anchor teacher while RAG KL keeps --teacher-adapter")
+    p.add_argument("--contrastive-binding-weight", type=float, default=0.0, help="Wave 7A contrastive evidence-binding loss weight (default 0.0)")
+    p.add_argument("--contrastive-binding-margin", type=float, default=1.5, help="Margin gamma for contrastive evidence-binding loss")
+    p.add_argument("--contrastive-binding-prob", type=float, default=0.30, help="Probability of applying contrastive binding per eligible microbatch")
+    p.add_argument("--contrastive-shuffled-v-weight", type=float, default=0.05, help="Relative weight for shuffled-V dependence control inside contrastive binding")
     p.add_argument("--lora-r", type=int, default=16)
     p.add_argument("--lora-alpha", type=int, default=32)
     p.add_argument("--lora-dropout", type=float, default=0.05)

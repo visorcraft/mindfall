@@ -194,6 +194,114 @@ def compute_profile_bytes_per_tok(
     return total
 
 
+def build_debiased_interference_suite(
+    k_values: Sequence[int] = (1, 2, 4, 8, 16),
+    n_per_family: int = 8,
+    seed: int = 42,
+) -> List[Dict[str, Any]]:
+    """Build debiased, randomized near-miss interference cases (Codex Round-30).
+
+    Removes lexical answer shortcuts (`// authoritative`, `pool = primary` vs `replica`),
+    randomizes identifiers/values across `n_per_family` instances per family, uses identical
+    formatting across gold and distractors, balances target positions across start/middle/end,
+    and attaches a same-length irrelevant-document control per instance.
+    """
+    rng = random.Random(seed)
+    max_k = max(int(k) for k in k_values)
+    n_dist = max(0, max_k - 1)
+    n_pf = max(1, int(n_per_family))
+    items: List[Dict[str, Any]] = []
+    pos_cycle = ("start", "middle", "end")
+
+    for fi, fam in enumerate(FAMILIES):
+        for ri in range(n_pf):
+            tag_num = 100 + fi * 97 + ri * 17
+            base_val = rng.randint(1200, 8900)
+            target_pos = pos_cycle[(fi + ri) % 3]
+            sib_vals: List[str] = []
+            distractors: List[str] = []
+            if fam == "one_char_symbol":
+                sym_stem = f"sym_{tag_num}_"
+                target_sym = f"{sym_stem}a"
+                gold_val = str(base_val)
+                gold_doc = f"[doc] pub const {target_sym}: usize = {gold_val};"
+                question = f"What exact integer value is assigned to `{target_sym}`? Reply with ONLY the exact value."
+                for i in range(n_dist):
+                    suffix = chr(ord("b") + (i % 24)) if i < 24 else f"x{i}"
+                    alt_val = str(base_val + (i + 1) * 11)
+                    sib_vals.append(alt_val)
+                    distractors.append(f"[doc] pub const {sym_stem}{suffix}: usize = {alt_val};")
+            elif fam == "numeric_suffix":
+                slot_g = (ri * 3 + 1) % 30
+                target_sym = f"worker_{tag_num}_{slot_g:02d}"
+                gold_val = str(base_val)
+                gold_doc = f"[doc] {target_sym}: port = {gold_val}, pool = shard"
+                question = f"What exact port number is configured for `{target_sym}`? Reply with ONLY the exact value."
+                used_slots = {slot_g}
+                for i in range(n_dist):
+                    slot_d = (slot_g + i + 1) % 100
+                    while slot_d in used_slots:
+                        slot_d = (slot_d + 1) % 100
+                    used_slots.add(slot_d)
+                    alt_val = str(base_val + (i + 1) * 13)
+                    sib_vals.append(alt_val)
+                    distractors.append(f"[doc] worker_{tag_num}_{slot_d:02d}: port = {alt_val}, pool = shard")
+            elif fam == "similar_path":
+                target_path = f"src/net/mod_{tag_num}/frame_v2.rs"
+                gold_val = str(base_val * 8)
+                gold_doc = f"[doc] file={target_path} MAX_FRAME_BYTES = {gold_val}"
+                question = f"What is `MAX_FRAME_BYTES` in `{target_path}`? Reply with ONLY the exact value."
+                for i in range(n_dist):
+                    alt_path = f"src/net/mod_{tag_num}/frame_v2_p{i}.rs"
+                    alt_val = str((base_val + (i + 1) * 17) * 8)
+                    sib_vals.append(alt_val)
+                    distractors.append(f"[doc] file={alt_path} MAX_FRAME_BYTES = {alt_val}")
+            elif fam == "competing_version":
+                target_pkg = f"pkg_alpha_{tag_num}"
+                gold_val = f"{2 + (ri % 3)}.{1 + (ri % 5)}.{1 + (ri % 7)}"
+                gold_doc = f"[doc] package={target_pkg} active_release = {gold_val}"
+                question = f"What is the exact active release version of `{target_pkg}`? Reply with ONLY the exact value."
+                for i in range(n_dist):
+                    alt_val = f"{2 + ((ri + i + 1) % 4)}.{(i + 2) % 7}.{(i + 3) % 9}"
+                    if alt_val == gold_val:
+                        alt_val = f"{5 + (i % 3)}.{i % 6}.{(i + 1) % 8}"
+                    sib_vals.append(alt_val)
+                    distractors.append(f"[doc] package={target_pkg}_alt_{i} active_release = {alt_val}")
+            else:
+                target_thm = f"lemma_inv_{tag_num}"
+                gold_val = f"W_b_{base_val}"
+                gold_doc = f"[doc] theorem {target_thm} uses bound_witness = {gold_val}"
+                question = f"Which exact `bound_witness` identifier is used by `{target_thm}`? Reply with ONLY the exact value."
+                for i in range(n_dist):
+                    alt_thm = f"lemma_inv_{tag_num}_aux_{i}"
+                    alt_val = f"W_b_{base_val + (i + 1) * 7}"
+                    sib_vals.append(alt_val)
+                    distractors.append(f"[doc] theorem {alt_thm} uses bound_witness = {alt_val}")
+
+            pairs = list(zip(distractors, sib_vals, strict=True))
+            rng.shuffle(pairs)
+            distractors = [doc for doc, _ in pairs]
+            sib_vals = [val for _, val in pairs]
+            irrel_pad = [
+                f"[doc] unrelated_note_{tag_num}_{i}: status = nominal, checksum = {10000 + i * 37}"
+                for i in range(n_dist)
+            ]
+            items.append(
+                {
+                    "id": f"debiased_{fi:02d}_{fam}_{ri:02d}",
+                    "family": fam,
+                    "target_position": target_pos,
+                    "question": question,
+                    "gold_doc": gold_doc,
+                    "distractor_docs": distractors,
+                    "same_len_irrel_docs": irrel_pad,
+                    "gold_value": gold_val,
+                    "sibling_values": sib_vals,
+                }
+            )
+    return items
+
+
 def build_interference_suite(
     k_values: Sequence[int] = (1, 2, 4, 8, 16),
     seed: int = 42,
@@ -406,8 +514,21 @@ def _run_real_profile(
             active_sib_docs = list(item["distractor_docs"][: max(0, k_i - 1)])
             active_sib_vals = list(item["sibling_values"][: max(0, k_i - 1)])
             docs = [item["gold_doc"]] + active_sib_docs
-            rng = _deterministic_doc_order_rng(seed, str(item["id"]), k_i)
-            rng.shuffle(docs)
+            tpos = str(item.get("target_position") or "")
+            if tpos in ("start", "middle", "end"):
+                rng = _deterministic_doc_order_rng(seed, str(item["id"]), k_i)
+                shuffled_d = list(active_sib_docs)
+                rng.shuffle(shuffled_d)
+                if tpos == "start":
+                    docs = [item["gold_doc"]] + shuffled_d
+                elif tpos == "end":
+                    docs = shuffled_d + [item["gold_doc"]]
+                else:
+                    mid = len(shuffled_d) // 2
+                    docs = shuffled_d[:mid] + [item["gold_doc"]] + shuffled_d[mid:]
+            else:
+                rng = _deterministic_doc_order_rng(seed, str(item["id"]), k_i)
+                rng.shuffle(docs)
             doc_txt = "\n".join(docs)
             d_ids, q_ids = build_paired_chat_token_ids(tokenizer, doc_txt, item["question"])
             gold_ids = tokenizer(item["gold_value"], add_special_tokens=False)["input_ids"]
@@ -536,6 +657,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--profiles", default=",".join(INTERFERENCE_PROFILES.keys()))
     p.add_argument("--k-values", default="1,2,4,8,16")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--debiased", action="store_true", default=False, help="Use randomized debiased suite without lexical answer markers")
+    p.add_argument("--n-per-family", type=int, default=None, help="Instances per family (default 1 legacy, 8 with --debiased)")
     p.add_argument("--bf16", action="store_true", default=False)
     p.add_argument("--out-dir", required=True)
     p.add_argument("--synthetic-smoke", action="store_true")
@@ -546,9 +669,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     scope_layers = SCOPE_GLOBAL_LAYERS[args.scope]
     profile_names = [x.strip() for x in args.profiles.split(",") if x.strip()]
     k_values = tuple(int(x.strip()) for x in args.k_values.split(",") if x.strip())
-    suite = build_interference_suite(k_values=k_values, seed=args.seed)
+    if args.debiased:
+        n_pf = int(args.n_per_family) if args.n_per_family is not None else 8
+        suite = build_debiased_interference_suite(k_values=k_values, n_per_family=n_pf, seed=args.seed)
+    else:
+        suite = build_interference_suite(k_values=k_values, seed=args.seed)
 
     results_profiles: Dict[str, Any] = {}
+    per_item_rows: List[Dict[str, Any]] = []
     if args.synthetic_smoke:
         exec_mode = "synthetic_smoke"
         model_dtype_str = "synthetic"
@@ -556,6 +684,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for pname in profile_names:
             lbits = INTERFERENCE_PROFILES[pname]
             per_k = _run_synthetic_smoke_profile(pname, lbits, suite, k_values)
+            for k_val, recs in per_k.items():
+                for rec in recs:
+                    per_item_rows.append({"profile": pname, "k": int(k_val), **rec})
             metrics = compute_interference_metrics(per_k)
             results_profiles[pname] = {
                 "bytes_per_tok": compute_profile_bytes_per_tok(scope_layers, lbits),
@@ -608,6 +739,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     device,
                     seed=args.seed,
                 )
+                for k_val, recs in per_k.items():
+                    for rec in recs:
+                        per_item_rows.append({"profile": pname, "k": int(k_val), **rec})
                 metrics = compute_interference_metrics(per_k)
                 results_profiles[pname] = {
                     "bytes_per_tok": compute_profile_bytes_per_tok(scope_layers, lbits),
@@ -620,15 +754,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     report = {
         "status": "ok",
         "execution_mode": exec_mode,
+        "debiased": bool(args.debiased),
         "scope": args.scope,
         "model_dtype": model_dtype_str,
         "captured_kv_dtype": captured_kv_dtype_str,
         "k_values": list(k_values),
-        "n_families": len(suite),
+        "n_families": len(FAMILIES),
+        "n_items": len(suite),
         "profiles": results_profiles,
     }
     (out_dir / "interference_report.json").write_text(
         json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    )
+    (out_dir / "interference_per_item.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in per_item_rows), encoding="utf-8"
     )
     (out_dir / "interference_report.md").write_text(
         _format_report_md(report), encoding="utf-8"

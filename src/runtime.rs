@@ -529,7 +529,7 @@ pub struct TriPiBackend {
     kv_pos: usize,
     step_count: usize,
     turn_max_tokens_override: Option<usize>,
-    pending_mkkv_v2_b64: Option<String>,
+    pending_mkkv_v2_raw: Option<Vec<u8>>,
     pending_mkkv_page_handle: Option<String>,
     pending_mkkv_sha256: Option<String>,
     pending_mkkv_pos_offset: usize,
@@ -580,7 +580,7 @@ impl TriPiBackend {
             kv_pos: 0,
             step_count: 0,
             turn_max_tokens_override: None,
-            pending_mkkv_v2_b64: None,
+            pending_mkkv_v2_raw: None,
             pending_mkkv_page_handle: None,
             pending_mkkv_sha256: None,
             pending_mkkv_pos_offset: 0,
@@ -705,7 +705,7 @@ impl TriPiBackend {
         if self.turn_max_tokens_override.is_some() && effective_max_tokens == 0 {
             // Discard any unconsumed staged page without erasing an already-confirmed
             // injection from an earlier step in this same turn (Codex R22-P2-01).
-            self.pending_mkkv_v2_b64 = None;
+            self.pending_mkkv_v2_raw = None;
             self.pending_mkkv_page_handle = None;
             self.pending_mkkv_sha256 = None;
             self.pending_mkkv_pos_offset = 0;
@@ -894,12 +894,21 @@ impl TriPiBackend {
                     }
                 };
 
-                let pending_mkkv_b64 = self.pending_mkkv_v2_b64.take();
+                let pending_mkkv_raw = self.pending_mkkv_v2_raw.take();
                 let pending_mkkv_handle = self.pending_mkkv_page_handle.take();
                 let pending_mkkv_sha256 = self.pending_mkkv_sha256.take();
                 let pending_mkkv_off = self.pending_mkkv_pos_offset;
                 self.pending_mkkv_pos_offset = 0;
-                let mkkv_sent = pending_mkkv_b64.is_some() || pending_mkkv_handle.is_some();
+                let mkkv_sent = pending_mkkv_raw.is_some() || pending_mkkv_handle.is_some();
+                // Lazily base64-encode raw MKKV bytes ONLY on cold register, inline fallback, or 404 retry
+                // so warm-handle hits avoid encoding ~34 MiB -> ~45 MiB per request (Codex R30 P2-01).
+                let mut lazy_mkkv_b64: Option<String> = None;
+                let get_mkkv_b64 = |slot: &mut Option<String>| -> Option<String> {
+                    if slot.is_none() {
+                        *slot = pending_mkkv_raw.as_deref().map(encode_base64_rfc4648);
+                    }
+                    slot.clone()
+                };
                 if self.supports_literal_hints() && !self.pending_literal_hints.is_empty() {
                     payload_obj["literal_hints"] = serde_json::json!(self.pending_literal_hints);
                 }
@@ -922,30 +931,30 @@ impl TriPiBackend {
                         let is_warm = self.registered_mkkv_handles.iter().any(|k| k == &key);
                         if is_warm {
                             used_handle = Some(handle.clone());
-                        } else if let (Some(ref b64), Some(ref exp_sha)) =
-                            (&pending_mkkv_b64, &pending_mkkv_sha256)
-                        {
-                            match register_mkkv_page_http(
-                                &host,
-                                port,
-                                handle,
-                                exp_sha,
-                                b64,
-                                self.runtime_tenant_id.as_deref(),
-                            )? {
-                                MkkvRegisterOutcome::Registered => {
-                                    self.remember_mkkv_handle(key);
-                                    used_handle = Some(handle.clone());
-                                }
-                                MkkvRegisterOutcome::CacheFullFallback => {
-                                    used_inline_fallback = true;
+                        } else if let Some(ref exp_sha) = pending_mkkv_sha256 {
+                            if let Some(b64) = get_mkkv_b64(&mut lazy_mkkv_b64) {
+                                match register_mkkv_page_http(
+                                    &host,
+                                    port,
+                                    handle,
+                                    exp_sha,
+                                    &b64,
+                                    self.runtime_tenant_id.as_deref(),
+                                )? {
+                                    MkkvRegisterOutcome::Registered => {
+                                        self.remember_mkkv_handle(key);
+                                        used_handle = Some(handle.clone());
+                                    }
+                                    MkkvRegisterOutcome::CacheFullFallback => {
+                                        used_inline_fallback = true;
+                                    }
                                 }
                             }
                         }
                     } else {
                         used_inline_fallback = true;
                     }
-                } else if pending_mkkv_b64.is_some() {
+                } else if pending_mkkv_raw.is_some() {
                     used_inline_fallback = true;
                 }
 
@@ -955,8 +964,8 @@ impl TriPiBackend {
                         payload_obj["mongrel_kv_pos_offset"] = serde_json::json!(pending_mkkv_off);
                     }
                 } else if used_inline_fallback {
-                    if let Some(ref b64) = pending_mkkv_b64 {
-                        payload_obj["mongrel_kv_v2_b64"] = serde_json::Value::String(b64.clone());
+                    if let Some(b64) = get_mkkv_b64(&mut lazy_mkkv_b64) {
+                        payload_obj["mongrel_kv_v2_b64"] = serde_json::Value::String(b64);
                         if pending_mkkv_off > 0 {
                             payload_obj["mongrel_kv_pos_offset"] =
                                 serde_json::json!(pending_mkkv_off);
@@ -970,43 +979,47 @@ impl TriPiBackend {
                     if let Some(ref h) = used_handle {
                         let key = (tenant_key.clone(), h.clone());
                         self.registered_mkkv_handles.retain(|k| k != &key);
-                        if let (Some(ref b64), Some(ref exp_sha)) =
-                            (&pending_mkkv_b64, &pending_mkkv_sha256)
-                        {
-                            let mut retry_obj = payload_obj.clone();
-                            retry_obj
-                                .as_object_mut()
-                                .map(|m| m.remove("mongrel_kv_page_handle"));
-                            match register_mkkv_page_http(
-                                &host,
-                                port,
-                                h,
-                                exp_sha,
-                                b64,
-                                self.runtime_tenant_id.as_deref(),
-                            )? {
-                                MkkvRegisterOutcome::Registered => {
-                                    self.remember_mkkv_handle(key);
-                                    retry_obj["mongrel_kv_page_handle"] =
-                                        serde_json::Value::String(h.clone());
+                        if let Some(ref exp_sha) = pending_mkkv_sha256 {
+                            if let Some(b64) = get_mkkv_b64(&mut lazy_mkkv_b64) {
+                                let mut retry_obj = payload_obj.clone();
+                                retry_obj
+                                    .as_object_mut()
+                                    .map(|m| m.remove("mongrel_kv_page_handle"));
+                                match register_mkkv_page_http(
+                                    &host,
+                                    port,
+                                    h,
+                                    exp_sha,
+                                    &b64,
+                                    self.runtime_tenant_id.as_deref(),
+                                )? {
+                                    MkkvRegisterOutcome::Registered => {
+                                        self.remember_mkkv_handle(key);
+                                        retry_obj["mongrel_kv_page_handle"] =
+                                            serde_json::Value::String(h.clone());
+                                    }
+                                    MkkvRegisterOutcome::CacheFullFallback => {
+                                        retry_obj["mongrel_kv_v2_b64"] =
+                                            serde_json::Value::String(b64);
+                                    }
                                 }
-                                MkkvRegisterOutcome::CacheFullFallback => {
-                                    retry_obj["mongrel_kv_v2_b64"] =
-                                        serde_json::Value::String(b64.clone());
+                                let (retry_status, retry_status_text, retry_body) =
+                                    post_json_http_raw(&host, port, path, &retry_obj.to_string())?;
+                                if !(200..300).contains(&retry_status) {
+                                    return Err(MindfallError::Runtime(format!(
+                                        "tripi-server HTTP {retry_status_text} after resident MKKV re-register: {}",
+                                        String::from_utf8_lossy(&retry_body)
+                                    )));
                                 }
-                            }
-                            let (retry_status, retry_status_text, retry_body) =
-                                post_json_http_raw(&host, port, path, &retry_obj.to_string())?;
-                            if !(200..300).contains(&retry_status) {
+                                retry_body
+                            } else {
                                 return Err(MindfallError::Runtime(format!(
-                                    "tripi-server HTTP {retry_status_text} after resident MKKV re-register: {}",
-                                    String::from_utf8_lossy(&retry_body)
+                                    "tripi-server HTTP 404 for resident MKKV handle {h} with no fallback bytes"
                                 )));
                             }
-                            retry_body
                         } else {
                             return Err(MindfallError::Runtime(format!(
-                                "tripi-server HTTP 404 for resident MKKV handle {h} with no fallback bytes"
+                                "tripi-server HTTP 404 for resident MKKV handle {h} with no fallback sha256"
                             )));
                         }
                     } else {
@@ -1603,7 +1616,7 @@ impl LlamaBackend for TriPiBackend {
             ));
         }
         self.confirmed_mkkv_injected = false;
-        self.pending_mkkv_v2_b64 = Some(encode_base64_rfc4648(raw));
+        self.pending_mkkv_v2_raw = Some(raw.to_vec());
         if self.supports_mongrel_kv_page_cache() {
             let (handle, sha256) = mkkv_page_handle_and_sha256(raw);
             self.pending_mkkv_page_handle = Some(handle);
@@ -1621,7 +1634,7 @@ impl LlamaBackend for TriPiBackend {
     }
 
     fn clear_pending_mongrel_kv_state(&mut self) {
-        self.pending_mkkv_v2_b64 = None;
+        self.pending_mkkv_v2_raw = None;
         self.pending_mkkv_page_handle = None;
         self.pending_mkkv_sha256 = None;
         self.pending_mkkv_pos_offset = 0;
@@ -4058,5 +4071,23 @@ mod tests {
         assert!(parse_http_status_line(b"HTTP/1.1\t200 OK\r\n\r\n").is_err());
         assert!(parse_http_status_line(b" HTTP/1.1 200 OK\r\n\r\n").is_err());
         assert!(parse_http_status_line("HTTP/1.1\u{00a0}200 OK\r\n\r\n".as_bytes()).is_err());
+    }
+
+    #[test]
+    fn tripi_backend_clears_pending_raw_mkkv_state_lazily() {
+        use super::{GenerationBackend, TriPiBackend, TriPiConfig, TriPiMode};
+        let mut backend = TriPiBackend::new(TriPiConfig {
+            mode: TriPiMode::Http {
+                base_url: "http://127.0.0.1:1".into(),
+            },
+            ..TriPiConfig::default()
+        });
+        backend.pending_mkkv_v2_raw = Some(vec![1u8, 2, 3, 4]);
+        backend.pending_mkkv_page_handle = Some("h_test".into());
+        backend.pending_mkkv_sha256 = Some("sha_test".into());
+        backend.clear_pending_mongrel_kv_state();
+        assert!(backend.pending_mkkv_v2_raw.is_none());
+        assert!(backend.pending_mkkv_page_handle.is_none());
+        assert!(backend.pending_mkkv_sha256.is_none());
     }
 }

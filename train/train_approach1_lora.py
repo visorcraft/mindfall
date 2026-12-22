@@ -32,6 +32,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import sys
 import time
@@ -371,6 +372,21 @@ def _compute_symbol_token_weights(
     return weights
 
 
+_REJECTED_MEM_OP_BEFORE_ERROR_RE = re.compile(
+    r"(?is)(<mem_(?:supersede|write)\b[^>]*>.*?</mem_(?:supersede|write)>|<mem_retire\b[^>]*/>)(\s*<mem_result\b[^>]*\bop\s*=\s*[\"']error[\"'])"
+)
+
+
+def find_rejected_op_char_spans(text: str) -> List[Tuple[int, int]]:
+    """Return char spans for mutating memory ops immediately followed by `<mem_result op="error">`.
+
+    Recovery trajectories intentionally show a rejected attempt followed by a validation error
+    and then a corrected operation. Masking the rejected op ensures the model never receives
+    positive supervision for issuing an invalid/stale mutation.
+    """
+    return [(m.start(1), m.end(1)) for m in _REJECTED_MEM_OP_BEFORE_ERROR_RE.finditer(text)]
+
+
 def tokenize_and_mask_example(
     text: str,
     prompt_end_char: int,
@@ -380,8 +396,10 @@ def tokenize_and_mask_example(
     copied_symbols: Sequence[str] = (),
     symbol_loss_weight: float = 1.0,
 ) -> Tuple[Dict[str, Any], MaskingStats]:
-    """Tokenize a rendered example and mask prompt + all <mem_result>...</mem_result> tokens."""
+    """Tokenize a rendered example and mask prompt, <mem_result>, and rejected-op tokens."""
     mem_spans = find_mem_result_char_spans(text)
+    rejected_spans = find_rejected_op_char_spans(text)
+    masked_spans = sorted(mem_spans + rejected_spans)
 
     if getattr(tokenizer, "is_fast", False) or getattr(
         tokenizer, "supports_offsets", False
@@ -406,7 +424,7 @@ def tokenize_and_mask_example(
     labels, stats = mask_labels_for_char_spans(
         input_ids=input_ids,
         offset_mapping=offsets,
-        masked_char_spans=mem_spans,
+        masked_char_spans=masked_spans,
         prompt_end_char=prompt_end_char,
         ignore_index=ignore_index,
     )

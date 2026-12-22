@@ -10003,6 +10003,118 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         ]
         self.assertGreaterEqual(len(sha256_calls), 2)
 
+    def test_r30_rejected_op_masking_and_v43_raw_and_repo1(self) -> None:
+        import random
+        import build_v4_approach1_datasets as bv4
+        import train_approach1_lora as t1
+
+        # 1. Rejected stale supersede immediately before <mem_result op="error"> is masked.
+        txt = (
+            '<mem_query mode="as_of" as_of="100">x</mem_query>\n'
+            '<mem_result op="query" mode="as_of" count="1">[mem:10]old[/mem:10]</mem_result>\n'
+            '<mem_supersede id="10">k = "new"</mem_supersede>\n'
+            '<mem_result op="error" code="validation_error" message="non-active"/>\n'
+            '<mem_supersede id="20">k = "new"</mem_supersede>'
+        )
+        rej = t1.find_rejected_op_char_spans(txt)
+        self.assertEqual(len(rej), 1)
+        self.assertEqual(txt[rej[0][0] : rej[0][1]], '<mem_supersede id="10">k = "new"</mem_supersede>')
+
+        # 2. _build_distractor_result_block emits attributed <mem_result op="query" mode="..." count="..."> when mode set.
+        res_xml, _ = bv4._build_distractor_result_block(
+            "42", '[mem:42 kind="symbol" state="active"]\nfn foo() {}\n[/mem:42]', ["foo"], [], random.Random(3), mode="hybrid"
+        )
+        self.assertTrue(res_xml.startswith('<mem_result op="query" mode="hybrid" count="1">\n'))
+
+        # 3. _synthesize_v43_short_repo_lookup_rows guarantees explicit repo="1" even when numeric_bank lacks repo="1".
+        code_bank_no_r1 = [
+            {"id": "5", "repo": "2", "symbol_path": "src/a.rs", "content": "pub fn kestrel_fn() -> u32 { 7 }", "valid_from_ts": 1_790_000_000_000_000_000},
+            {"id": "6", "repo": "3", "symbol_path": "src/b.rs", "content": "pub fn sparrow_fn() -> u32 { 9 }", "valid_from_ts": 1_790_000_000_000_000_000},
+        ]
+        sl_rows = bv4._synthesize_v43_short_repo_lookup_rows(code_bank_no_r1, [], 12, random.Random(5))
+        self.assertTrue(any('repo="1"' in r["messages"][2]["content"] for r in sl_rows))
+        self.assertTrue(all('<mem_result op="query" mode="exact"' in r["messages"][2]["content"] for r in sl_rows))
+
+        # 4. _synthesize_v43_read_after_write_rows produces grounded prose + attributed envelope + <mem_noop/>.
+        raw_rows = bv4._synthesize_v43_read_after_write_rows(code_bank_no_r1, [], 6, random.Random(7))
+        self.assertEqual(len(raw_rows), 6)
+        for rr in raw_rows:
+            a = rr["messages"][2]["content"]
+            self.assertIn('<mem_result op="query" mode="hybrid" count="2">', a)
+            self.assertIn(f"[mem:{rr['gold_id']}]", a)
+            self.assertTrue(a.rstrip().endswith("<mem_noop/>"))
+
+    def test_r30_strict_disjoint_irrel_and_debiased_interference_and_binding(self) -> None:
+        import random
+        import eval_kv_interference as eki
+        import train_approach2_mongrel_kv_lora as t2
+
+        # 1. Strict disjoint sampler returns None when every candidate overlaps.
+        overlapping = [
+            {"id": "1", "question": "What is kestrel_port?", "answer": "8443", "doc_txt": "[mem:10] kestrel_port = 8443"},
+            {"id": "2", "question": "Other?", "answer": "ok", "doc_txt": "long prefix " + ("x " * 600) + "kestrel_port = 9999"},
+            {"id": "3", "question": "Same id?", "answer": "ok", "doc_txt": "[mem:10] unrelated words only"},
+        ]
+        self.assertIsNone(t2._sample_irrelevant_authorized_doc(overlapping, 0, random.Random(1), max_attempts=20))
+
+        disjoint = list(overlapping) + [
+            {"id": "4", "question": "Unrelated?", "answer": "blue", "doc_txt": "[mem:99] galaxy orbit telemetry nominal"}
+        ]
+        picked = t2._sample_irrelevant_authorized_doc(disjoint, 0, random.Random(2), max_attempts=64)
+        self.assertEqual(picked, "[mem:99] galaxy orbit telemetry nominal")
+
+        # 2. Counterfactual sibling pair builder swaps shared literal cleanly.
+        pair = eki.build_debiased_interference_suite(k_values=(1, 4), n_per_family=2, seed=9)
+        self.assertEqual(len(pair), 10)
+        for item in pair:
+            self.assertNotIn("// authoritative", item["gold_doc"])
+            self.assertNotIn("pool = primary", item["gold_doc"])
+            self.assertEqual(len(item["same_len_irrel_docs"]), 3)
+
+        cb = t2.build_counterfactual_sibling_pair(
+            "service alpha uses port 41827 in prod", "The configured port is 41827.", random.Random(11)
+        )
+        self.assertIsNotNone(cb)
+        assert cb is not None
+        doc_neg, ans_neg, lit_a, lit_b = cb
+        self.assertEqual(lit_a, "41827")
+        self.assertNotEqual(lit_a, lit_b)
+        self.assertIn(lit_b, doc_neg)
+        self.assertIn(lit_b, ans_neg)
+        self.assertNotIn(lit_a, doc_neg)
+
+        if HAS_TORCH:
+            import torch
+
+            pos = torch.tensor([3.0, 0.5, 0.1], requires_grad=True)
+            neg = torch.tensor([0.2, 2.8, 0.1], requires_grad=True)
+            shuf = torch.tensor([0.4, 0.4, 0.1], requires_grad=True)
+            loss, mp_v, mn_v, ms_v = t2.compute_contrastive_binding_loss(
+                torch, pos, neg, 0, 1, margin=1.5, shuf_logits_at_div=shuf, shuf_weight=0.05
+            )
+            self.assertGreater(mp_v, 2.0)
+            self.assertLess(mn_v, -2.0)
+            self.assertAlmostEqual(ms_v, 0.0, places=5)
+            loss.backward()
+            self.assertIsNotNone(pos.grad)
+            self.assertIsNotNone(neg.grad)
+            self.assertIsNotNone(shuf.grad)
+
+    def test_r30_analyze_a2_evidence_coverage(self) -> None:
+        import analyze_a2_evidence_coverage as aec
+
+        rows = [
+            {"arm": "a", "expected_answer": "val = foo_bar", "expected_symbols": ["foo_bar"], "doc_txt": "def foo_bar(): pass", "prediction": "It is foo_bar."},
+            {"arm": "a", "expected_answer": "val = baz_qux", "expected_symbols": ["baz_qux"], "doc_txt": "def baz_qux(): pass", "prediction": "It is something else."},
+            {"arm": "a", "expected_answer": "val = miss_sym", "expected_symbols": ["miss_sym"], "doc_txt": "completely unrelated", "prediction": "Not sure."},
+            {"arm": "a", "abstain": True, "prediction": "Insufficient evidence."},
+        ]
+        rep = aec.analyze_predictions(rows)
+        self.assertEqual(rep["counts"]["full_symbol_hit"], 1)
+        self.assertEqual(rep["counts"]["copy_or_selection_miss"], 1)
+        self.assertEqual(rep["counts"]["retrieval_miss"], 1)
+        self.assertEqual(rep["counts"]["abstain_tp"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

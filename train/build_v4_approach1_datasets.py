@@ -810,7 +810,7 @@ def _synthesize_v43_active_head_supersede_rows(
             content=raw_content,
         )
         res_xml, _ = _build_distractor_result_block(
-            gid, gold_block, [target_sym], distractor_pool, rng, n_near_miss=1, total_distractors=3, id_alloc=id_alloc
+            gid, gold_block, [target_sym], distractor_pool, rng, n_near_miss=1, total_distractors=3, id_alloc=id_alloc, mode="hybrid"
         )
         asst = (
             f"{q_tag}\n{res_xml}\n"
@@ -856,23 +856,25 @@ def _synthesize_v43_short_repo_lookup_rows(
         for item in code_bank
         if re.fullmatch(r"[1-9][0-9]*", str(item.get("repo") or "").strip())
     ]
+    has_repo_1 = any(str(item.get("repo") or "").strip() == "1" for item in numeric_bank)
     use_synthetic = not numeric_bank
     pool = code_bank if use_synthetic else numeric_bank
     repo_cycle = ("1", "2", "3")
     local_alloc = id_alloc if id_alloc is not None else SynthIdAllocator()
     out: List[Dict[str, Any]] = []
     for idx in range(count):
-        item = rng.choice(pool)
+        force_repo_1 = (not use_synthetic) and (not has_repo_1) and (idx % 3 == 0)
+        item = rng.choice(code_bank if force_repo_1 else pool)
         sym_path = item["symbol_path"] or "src/lib.rs"
         raw_content = item["content"]
         syms = sorted(extract_expected_symbols(raw_content))
         if not syms:
             continue
         target_sym = rng.choice(syms[: min(6, len(syms))])
-        if use_synthetic:
+        if use_synthetic or force_repo_1:
             gid = local_alloc.alloc()
             out_gold_id: Optional[str] = None
-            repo_id = repo_cycle[idx % len(repo_cycle)]
+            repo_id = "1" if force_repo_1 else repo_cycle[idx % len(repo_cycle)]
         else:
             gid = str(item["id"])
             out_gold_id = gid
@@ -901,7 +903,7 @@ def _synthesize_v43_short_repo_lookup_rows(
         answer = f"From [mem:{gid}] (`{sym_path}`), `{target_sym}` is:\n```\n{excerpt}\n```\n<mem_noop/>"
         copied = sorted(extract_expected_symbols(raw_content) & extract_expected_symbols(answer))
         res_xml, _ = _build_distractor_result_block(
-            gid, gold_block, copied, distractor_pool, rng, n_near_miss=1, total_distractors=3, id_alloc=local_alloc
+            gid, gold_block, copied, distractor_pool, rng, n_near_miss=1, total_distractors=3, id_alloc=local_alloc, mode="exact"
         )
         out.append(
             {
@@ -971,7 +973,7 @@ def _synthesize_v43_diverse_supersede_rows(
                 content=raw_content,
             )
             res_xml, _ = _build_distractor_result_block(
-                gid, gold_block, [target_sym], distractor_pool, rng, n_near_miss=1, total_distractors=3, id_alloc=id_alloc
+                gid, gold_block, [target_sym], distractor_pool, rng, n_near_miss=1, total_distractors=3, id_alloc=id_alloc, mode=q_mode
             )
             q_tag = _format_query_tag({"mode": q_mode}, q_body)
             asst = (
@@ -1004,7 +1006,7 @@ def _synthesize_v43_diverse_supersede_rows(
                 content=raw_content,
             )
             res_xml, _ = _build_distractor_result_block(
-                gid, gold_block, [], distractor_pool, rng, n_near_miss=1, total_distractors=3, id_alloc=id_alloc
+                gid, gold_block, [], distractor_pool, rng, n_near_miss=1, total_distractors=3, id_alloc=id_alloc, mode="hybrid"
             )
             asst = (
                 f"{q_tag}\n{res_xml}\n"
@@ -1081,7 +1083,7 @@ def _synthesize_v43_stale_supersede_recovery_rows(
             content=raw_content,
         )
         act_res, _ = _build_distractor_result_block(
-            act_id, act_block, [target_sym], distractor_pool, rng, n_near_miss=1, total_distractors=3, id_alloc=local_alloc
+            act_id, act_block, [target_sym], distractor_pool, rng, n_near_miss=1, total_distractors=3, id_alloc=local_alloc, mode="hybrid"
         )
         q_hist = _format_query_tag({"mode": "as_of", "as_of": str(as_of_ts)}, f"{sym_path} {target_sym}")
         q_act = _format_query_tag({"mode": "hybrid"}, f"{sym_path} {target_sym}")
@@ -1134,6 +1136,101 @@ def _synthesize_v43_stale_supersede_recovery_rows(
     return out
 
 
+def _synthesize_v43_read_after_write_rows(
+    code_bank_active: Sequence[Dict[str, Any]],
+    distractor_pool: Sequence[Tuple[str, str, str]],
+    count: int,
+    rng: random.Random,
+    *,
+    id_alloc: Optional[SynthIdAllocator] = None,
+) -> List[Dict[str, Any]]:
+    """Synthesize fresh-session read-after-write lookup rows with attributed `<mem_result>`.
+
+    Protects post-retrieval grounded prose generation after a supersede: every row shows a
+    newly active replacement record (with underscores, numerals, and punctuation) alongside
+    historical/sibling decoys inside `<mem_result op="query" mode="hybrid" count="...">` and
+    always answers with a cited value plus `<mem_noop/>` (never an immediate end-of-turn).
+    """
+    if not code_bank_active or count <= 0:
+        return []
+    local_alloc = id_alloc if id_alloc is not None else SynthIdAllocator()
+    out: List[Dict[str, Any]] = []
+    keys = ("auth_token", "api_endpoint", "retry_limit", "cache_prefix", "worker_port")
+    for idx in range(count):
+        item = rng.choice(code_bank_active)
+        sym_path = item["symbol_path"] or "config/service.toml"
+        old_id = local_alloc.alloc()
+        new_id = local_alloc.alloc()
+        key_name = keys[idx % len(keys)]
+        svc_name = f"svc_{idx % 17:02d}_node"
+        old_val = f"old_tok_{100 + idx}_v1"
+        new_val = f"tok_{idx + 3}_rev-{400 + idx * 7}.cfg"
+        t_old = 1_790_000_000_000_000_000 + idx * NS_PER_SEC
+        t_new = t_old + 600 * NS_PER_SEC
+        new_block = _format_runtime_mem_block(
+            new_id,
+            kind="config",
+            symbol_path=sym_path,
+            valid_from=t_new,
+            state="active",
+            score=14.6,
+            content=f'{svc_name} {key_name} = "{new_val}" (supersedes [mem:{old_id}])',
+        )
+        old_block = _format_runtime_mem_block(
+            old_id,
+            kind="config",
+            symbol_path=sym_path,
+            valid_from=t_old,
+            state="superseded",
+            score=8.1,
+            content=f'{svc_name} {key_name} = "{old_val}"',
+        )
+        res_xml, _ = _build_distractor_result_block(
+            new_id,
+            new_block,
+            [svc_name, key_name],
+            distractor_pool,
+            rng,
+            n_near_miss=0,
+            total_distractors=2,
+            id_alloc=local_alloc,
+            extra_existing_ids=(old_id,),
+            mode="hybrid",
+        )
+        # Inject the historical decoy inside the same attributed envelope while keeping count accurate.
+        count_m = re.search(r'count="(\d+)"', res_xml)
+        if count_m:
+            new_count = int(count_m.group(1)) + 1
+            res_xml = re.sub(r'count="\d+"', f'count="{new_count}"', res_xml, count=1)
+        res_xml = res_xml.replace("</mem_result>", f"\n{old_block}\n</mem_result>", 1)
+        phr = idx % 3
+        if phr == 0:
+            user_msg = f"What is the current `{key_name}` for `{svc_name}` in `{sym_path}`?"
+        elif phr == 1:
+            user_msg = f"Check memory: what value does `{svc_name}` currently use for `{key_name}`?"
+        else:
+            user_msg = f"Look up the latest active `{key_name}` configured for `{svc_name}` (`{sym_path}`)."
+        q_tag = _format_query_tag({"mode": "hybrid"}, f"{sym_path} {svc_name} {key_name}")
+        answer = (
+            f"The current active `{key_name}` for `{svc_name}` in `{sym_path}` is "
+            f"`{new_val}` [mem:{new_id}].\n<mem_noop/>"
+        )
+        out.append(
+            {
+                "id": f"v43_raw_{idx}",
+                "domain": "v43_read_after_write",
+                "gold_id": new_id,
+                "copied_symbols": [svc_name, key_name],
+                "messages": [
+                    {"role": "system", "content": DEFAULT_MINDFALL_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_msg},
+                    {"role": "assistant", "content": f"{q_tag}\n{res_xml}\n{answer}"},
+                ],
+            }
+        )
+    return out
+
+
 def _synthesize_v43_supersede_hard_neg_rows(
     code_bank_active: Sequence[Dict[str, Any]],
     distractor_pool: Sequence[Tuple[str, str, str]],
@@ -1171,7 +1268,7 @@ def _synthesize_v43_supersede_hard_neg_rows(
             )
             q_tag = _format_query_tag({"mode": "hybrid"}, f"{sym_path} {target_sym}")
             res_xml, _ = _build_distractor_result_block(
-                gid, gold_block, [target_sym], distractor_pool, rng, n_near_miss=1, total_distractors=3, id_alloc=id_alloc
+                gid, gold_block, [target_sym], distractor_pool, rng, n_near_miss=1, total_distractors=3, id_alloc=id_alloc, mode=q_mode
             )
             excerpt = _extract_verbatim_excerpt(raw_content, target_sym, 280)
             asst = (
@@ -1183,7 +1280,7 @@ def _synthesize_v43_supersede_hard_neg_rows(
             user_msg = f"Do not update `{sym_path}` — just show its current value for `{target_sym}`."
             q_tag = _format_query_tag({"mode": "hybrid"}, f"{sym_path} {target_sym}")
             res_xml, _ = _build_distractor_result_block(
-                gid, gold_block, [target_sym], distractor_pool, rng, n_near_miss=1, total_distractors=3, id_alloc=id_alloc
+                gid, gold_block, [target_sym], distractor_pool, rng, n_near_miss=1, total_distractors=3, id_alloc=id_alloc, mode=q_mode
             )
             excerpt = _extract_verbatim_excerpt(raw_content, target_sym, 280)
             asst = (
@@ -1372,6 +1469,7 @@ def _build_distractor_result_block(
     *,
     id_alloc: Optional[SynthIdAllocator] = None,
     extra_existing_ids: Sequence[str] = (),
+    mode: Optional[str] = None,
 ) -> Tuple[str, List[str]]:
     """Build structured `<mem_result>` containing gold + near-miss + real train-only distractors."""
     existing_ids = {str(gold_id)} | {str(x) for x in extra_existing_ids if x}
@@ -1448,7 +1546,11 @@ def _build_distractor_result_block(
     safe_gold = _sanitize_mem_block_body(gold_body)
     entries = [safe_gold] + dist_blocks
     rng.shuffle(entries)
-    out_xml = "<mem_result>\n" + "\n\n".join(entries) + "\n</mem_result>"
+    if mode:
+        open_tag = f'<mem_result op="query" mode="{xml_escape_attr(mode)}" count="{len(entries)}">'
+    else:
+        open_tag = "<mem_result>"
+    out_xml = open_tag + "\n" + "\n\n".join(entries) + "\n</mem_result>"
     if out_xml.lower().count("</mem_result>") != 1:
         raise ValueError("unsanitized </mem_result> tag leaked into distractor result block")
     return out_xml, dist_ids
@@ -2842,6 +2944,7 @@ def build_v4_approach1_datasets(
     v43_diverse_sup_rows: List[Dict[str, Any]] = []
     v43_stale_recovery_rows: List[Dict[str, Any]] = []
     v43_sup_hard_neg_rows: List[Dict[str, Any]] = []
+    v43_read_after_write_rows: List[Dict[str, Any]] = []
     if is_v43:
         v43_active_sup_rows = _synthesize_v43_active_head_supersede_rows(
             code_bank_active, distractor_pool, 40, rng, id_alloc=id_alloc
@@ -2857,6 +2960,9 @@ def build_v4_approach1_datasets(
         )
         v43_sup_hard_neg_rows = _synthesize_v43_supersede_hard_neg_rows(
             code_bank_active, distractor_pool, n_v43_supersede_hard_neg, rng, id_alloc=id_alloc
+        )
+        v43_read_after_write_rows = _synthesize_v43_read_after_write_rows(
+            code_bank_active, distractor_pool, 60, rng, id_alloc=id_alloc
         )
 
     sft_v4_rows = (
@@ -2875,6 +2981,7 @@ def build_v4_approach1_datasets(
         + v43_diverse_sup_rows
         + v43_stale_recovery_rows
         + v43_sup_hard_neg_rows
+        + v43_read_after_write_rows
     )
     rng.shuffle(sft_v4_rows)
 
