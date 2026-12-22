@@ -706,3 +706,28 @@ Measured against live `tripi-server 1.7.3` (`mindfall-v3-nemotron-bolt-e4b-Q4_K_
 - **Pilot 3 (`a2_v2_fa4_l23q8_restq4_kl`):** running (`step 10/150` at `00:03Z`, ETA `~00:22Z`).
 - **Extracted SFT Length Percentiles (`n=600` A100 sample, clean `code_v4` subprocess):** `sft_q p50=241 / p75=335 / p90=402 / p95=472 / p99=1761`; `sft_ans p50=167 / p75=398 / p90=457 / p95=490 / p99=609`; `sft_qa p50=415 / p75=739 / p90=818 / p95=965 / p99=1820`; `cf_qa p50=69 / p75=79 / max=80`. Retention by `--max-qa-tokens`: `512 -> 54.3%` (`eff_cf=11.1%`), `768 -> 82.3%` (`7.6%`), **`1024 -> 95.7%` (`6.6%`)**.
 - **Wave 5 Preflight:** `convert_hf_to_gguf.py` & `llama-quantize` were absent on A100; background CPU build spawned (`pid=210637`, `/content/mindfall_a100/build_llama_cpp.log`).
+
+### 5.5 Live ARM64 R15/R16 + Zhouyi V3 NPU Tier 2 `#9` / `#8` & Wave 3B Pilot 1 (`2026-12-22`)
+- **HF Gemma4 Proportional RoPE Parity (`3768b70`, A100 `Gemma4TextRotaryEmbedding`, layer 5 `head_dim=512`, `rope_dim=128`, `rope_theta=1e6`):** Active rotary coordinates `(0..63)` & `(256..319)`, non-rotary exact `0.0`. Exact `f64` rebase error vs `PartialRopeDeltaTable`: `delta=0 -> 0.0`, `delta=1 -> 1.887e-14`, `delta=-1 -> 1.799e-14`, `delta=64 -> 1.843e-14`, `delta=512 -> 6.650e-14`.
+- **ARM64 `agent-orange:/home/thomas/mindfall_r16` (`+fp16` release, `3768b70`):** `--lib 15/15`, `embedder_ingest_tests 5/5`, `phase4_sprint1_tests 10/10`, `phase5_6_sprint2_tests 7/7` (incl. CLI `--verify-cartridge --cartridge-hmac-key-env`), `runtime_tests 34/34` — all PASS, `ZERO_STRAY_PROCS`.
+  - `--bench-a2-e2e fa_5_11_17_23 l23q8_restq4 2048` (`11.53 MB`, `5,632.06 B/tok`): `cold_decode_dequant_ms=6.335`, `cold_rope_rebase_ms=2.27`, `cold_total_ms=30.803`, `warm_total_ms=10.932`, **`warm_trusted_total_ms=0.106`**, `citation_audit_us=8`.
+  - `--bench-a2-e2e fa_5_11_17_23 l23bf16 2048` (`21.76 MB`, `10,624.06 B/tok`): `cold_decode_dequant_ms=6.643`, `cold_rope_rebase_ms=2.526`, `cold_total_ms=40.563`, `warm_total_ms=20.848`, **`warm_trusted_total_ms=0.088`**, `citation_audit_us=8`.
+- **Live Zhouyi V3 NPU Tier 2 `#9` & `#8` (`agent-orange:/home/thomas/tripi_t2`, Bolt E4B `TNPU0004` + DFlash `k=3`, `global_kv_window=2048`, `global_kv_sinks=64`, `global_kv_ring=2112`, `"supports_mongrel_kv_v2": true`, local uncommitted `tripi` changes pending approval; `mindfall` HTTP client wired & pushed at `6b53bf9`):**
+  - **Tier 2 `#9` pre-decode prefix cache (`1,857`-tok prompt):** Tenant A cold `prefix_hit=false, cached=0, ttft=9,967.17 ms (186.31 tok/s)` → Tenant A warm **`prefix_hit=true, cached=1,856, ttft=66.48 ms` (`150×` faster, `27,933.9 tok/s`, identical greedy output)** → Tenant B cross-tenant **`prefix_hit=false, cached=0, ttft=9,846.23 ms`** (isolated).
+  - **Tier 2 `#8` live `MKKV` v2 injection (`fa_5_11_17_23`, 18-tok query, synthetic well-conditioned KV; malformed blob → HTTP `400`; post-MKKV plain `2+2` → `4`, zero leakage; `ZERO_STRAY_PROCS`):**
+
+    | Case | Blob (B) | Scalar `dequant / inject ms` | ARM64 NEON `dequant / inject ms` | Speedup | Query `ttft_ms` | `decode_tps` |
+    |---|---:|---:|---:|---:|---:|---:|
+    | `l23q8_restq4` `512` tok | 2,883,700 | `19.75 / 21.54` | **`2.22 / 3.99`** | **`8.9×`** | `262.95` | `14.97` |
+    | `l23bf16` `512` tok | 3,866,740 | `45.81 / 48.19` | **`4.82 / 7.12`** | **`9.5×`** | `258.29` | `13.52` |
+    | `l23q8_restq4` `1,536` tok | 8,650,868 | `87.25 / 91.17` | `36.67 / 41.08` | `2.4×` | `301.96` | `13.28` |
+    | `l23bf16` `1,536` tok | 11,599,988 | `89.01 / 94.10` | `28.47 / 32.15` | `3.1×` | `304.05` | `13.27` |
+    | `l23q8_restq4` `1,984` tok | 11,174,004 | `107.70 / 112.37` | **`20.46 / 25.32`** | **`5.3×`** | `318.30` | `12.55` |
+    | `l23bf16` `1,984` tok | 14,983,284 | `118.66 / 122.85` | **`18.61 / 23.13`** | **`6.4×`** | `311.39` | `13.08` |
+    | `l23q8_restq4` `512` + `off=64` | 2,883,700 | `42.12 / 44.53` | `64.08 / 66.12` (scalar RoPE) | — | `260.02` | `14.08` |
+
+    *Note: real document-encoded `MKKV` semantic recall parity on Zhouyi V3 NPU remains pending Wave 3B/4 completion.*
+- **Wave 3B Pilot 1 (`a2_v2_fa4_l23bf16_kl`) COMPLETE (`2026-12-22`):**
+  - **General capability (`gencap` 40q):** **`35/40` (`0.875`)** (`coding 9/10`, `math_logic 9/10`, `instruction_following 9/10`, `factual_cs 8/10`) — zero catastrophic forgetting.
+  - **Suite 2 (`locked_36_strat.jsonl`, 36/36):** `arm0_mem_off` `symF1=0.0104, ansF1=0.1290, abs=0.6111`; `arm1_prompt_text_rag` `symF1=0.3902, ansF1=0.2326, abs=0.6944`; `fa_5_11_17_23` BF16 `symF1=0.3584 (91.9%), ansF1=0.2158 (92.8%), abs=0.7778 (+8.33 pts > RAG), inv=0.0, mal=0.0`; `fa_5_11_17_23` INT8 / `l23bf16` `symF1=0.3459, ansF1=0.2175 (93.5%), abs=0.7778 (+8.33 pts > RAG), inv=0.0, mal=0.0`.
+  - **Suite 1 Counterfactual DiD (50 scenarios/split):** `arm4_dual_channel_literal_plus_mongrel_kv_bf16` passed **`7/7` `same_dist` checks** (`current_a=0.96, override_b=0.92, paired_ab_swap=0.88, boundary_leaks=0/100, did_abstain=1.00, did_forged_abstain=1.00, 70.65 ms`) and scored `ood_format` `current_a=0.80, override_b=0.82, paired_ab_swap=0.66, boundary_leaks=0/100, did_abstain=1.00, did_forged_abstain=1.00 (67.55 ms)`. Front-gated `top17_23` arms hit `did_abstain=1.00, leaks=0` on both splits.
