@@ -726,7 +726,23 @@ Measured against live `tripi-server 1.7.3` (`mindfall-v3-nemotron-bolt-e4b-Q4_K_
     | `l23bf16` `1,984` tok | 14,983,284 | `118.66 / 122.85` | **`18.61 / 23.13`** | **`6.4×`** | `311.39` | `13.08` |
     | `l23q8_restq4` `512` + `off=64` | 2,883,700 | `42.12 / 44.53` | `64.08 / 66.12` (scalar RoPE) | — | `260.02` | `14.08` |
 
-    *Note: real document-encoded `MKKV` semantic recall parity on Zhouyi V3 NPU remains pending Wave 3B/4 completion.*
+    *Note: real document-encoded `MKKV` semantic recall parity verified directly on Zhouyi V3 NPU below (`test_mkkv_npu_semantic`).*
+  - **Tier 2 `#8` REAL document-encoded `MKKV` v2 semantic recall on live Zhouyi V3 NPU (`test_mkkv_npu_semantic`, zero-shot stock Bolt E4B `Q4_K_M` `TNPU0004`, NO LoRA adapter, `n_doc=127`, `n_q=25`, needles `9473` & `COBALT-XR7729`; caught & fixed 1-line `pf_pos0` greedy reset bug in `tripi_generate.c:957`; `ZERO_STRAY_PROCS`):**
+
+    | Arm | Blob (B) | `dequant / inject ms` | `ttft_ms` | `decode_tps` | `port` / `tok` | Output |
+    |---|---:|---:|---:|---:|:---:|---|
+    | `arm0_mem_off` | — | — | `153.64` | `16.48` | `0 / 0` | `"I do not have information about a Project Cobalt..."` |
+    | `arm1_prompt_text_rag` | — | — | `660.56` | `16.32` | **`1 / 1`** | `"Port 9473 and authorization token COBALT-XR7729"` |
+    | **`full_0_23_bf16`** (`24L`) | 7,283,284 | `1.21 / 2.41` | `172.14` | `16.17` | **`1 / 1`** | `"Port 9473 and authorization token COBALT-XR7729"` |
+    | **`full_0_23_int8`** (`24L`) | 3,869,524 | `1.93 / 3.12` | `168.81` | `16.30` | **`1 / 1`** | `"Port 9473 and authorization token COBALT-XR7729"` |
+    | **`fa_plus_22_bf16`** (`5L`) | 2,341,004 | `0.39 / 1.50` | `165.86` | `16.32` | **`1 / 1`** | `"Port 9473 and token COBALT-XR7729"` |
+    | **`fa_plus_22_l23q8_restq4`** (`5L`) | **788,556** | `0.62 / 1.78` | `170.53` | `16.25` | **`1 / 1`** | `"Port 9473 and authorization token COBALT-XR7729"` |
+    | **`fa_5_11_17_23_bf16`** (`4L`) | 2,080,884 | **`0.35 / 1.50`** | `173.38` | `16.23` | **`1 / 1`** | `"Port 9473 and authorization token COBALT-XR7729"` |
+    | **`fa_5_11_17_23_l23bf16`** (`4L`) | **1,349,364** | **`0.50 / 1.66`** | `171.45` | `16.15` | **`1 / 1`** | `"Port 9473 and authorization token COBALT-XR7729"` |
+    | `fa_5_11_17_23_l23q8_restq4` (`4L`) | 715,380 | `3.38 / 5.81` | `169.71` | `15.83` | `1 / 0` | `"Port 9473 and authorization token COBALT-XR คือ"` |
+    | **`fa_5_11_17_23_l23bf16_off64`** (`+64` RoPE) | **1,349,364** | `9.26 / 10.47` | `172.12` | `16.09` | **`1 / 1`** | `"Port 9473 and authorization token COBALT-XR7729"` |
+
+    *Key findings:* (1) zeroed local SWA layers do **not** break exact needle recall on `TNPU0004` (`fa_plus_22_l23q8_restq4` `788 KB` = `9.2×` smaller than `full_0_23_bf16`, exact match); (2) live Gemma4 proportional RoPE rebase (`pos_offset=64`) produces exact needle recall end-to-end on NPU silicon; (3) zero-shot `fa_5_11_17_23_l23q8_restq4` truncated the final 4 token chars without QAT LoRA, confirming the need for `l23bf16` or QAT-trained adapters.
 - **Wave 3B Pilot 1 (`a2_v2_fa4_l23bf16_kl`) COMPLETE (`2026-12-22`):**
   - **General capability (`gencap` 40q):** **`35/40` (`0.875`)** (`coding 9/10`, `math_logic 9/10`, `instruction_following 9/10`, `factual_cs 8/10`) — zero catastrophic forgetting.
   - **Suite 2 (`locked_36_strat.jsonl`, 36/36):** `arm0_mem_off` `symF1=0.0104, ansF1=0.1290, abs=0.6111`; `arm1_prompt_text_rag` `symF1=0.3902, ansF1=0.2326, abs=0.6944`; `fa_5_11_17_23` BF16 `symF1=0.3584 (91.9%), ansF1=0.2158 (92.8%), abs=0.7778 (+8.33 pts > RAG), inv=0.0, mal=0.0`; `fa_5_11_17_23` INT8 / `l23bf16` `symF1=0.3459, ansF1=0.2175 (93.5%), abs=0.7778 (+8.33 pts > RAG), inv=0.0, mal=0.0`.
