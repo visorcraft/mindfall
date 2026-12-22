@@ -176,3 +176,28 @@ In `v0.2.0+`, `mindfall_runtime` provides opt-in pure-Rust flags (compiled with 
   --embedder-dir /path/to/p2_retriever/final \
   --archive-tool-json /path/to/tool_invocation.json
 ```
+
+---
+
+## 7. Approach 2 (`MongrelKV` v2) Edge Deployment (`tripi >= 91b7923`)
+
+Deploying trained Approach 2 GGUFs (e.g., `mindfall-a2-champ-Q4_K_M-tripi2d.gguf`) with partial latent KV scopes such as `fa_5_11_17_23` **requires `tripi >= 91b7923` and a rebuilt `.tnpu` bundle** so the persistent `posb` buffer allocates `64` `int32` words (`kv_min_pos[32]` at words `[16..47]`) and `gattn_part_f16` masks out zero-filled non-injected local SWA rings instead of diluting softmax:
+
+```bash
+# Rebuild TNPU0004 with tripi >= 91b7923 (legacy 16-word .tnpu bundles fail closed for partial/offset MKKV)
+/path/to/tripi/build/tripi-build-tnpu \
+  --mode gemma4 --split --global-win 8192 \
+  --cache /path/to/mindfall-a2-npu-q4t-w8192
+
+# Serve with MKKV v2 + DFlash (pass --drafter to enable supports_literal_hints and >=21 tok/s decode)
+/path/to/tripi/build/tripi-server \
+  -m /path/to/mindfall-a2-champ-Q4_K_M-tripi2d.gguf \
+  --npu-cache /path/to/mindfall-a2-npu-q4t-w8192 \
+  --drafter /path/to/Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf \
+  --tmax 8192 --max-body-mb 64 --npu-force --eager-npu --threads 7
+```
+
+**Important runtime contracts:**
+- **Keep query tokens strictly in `q_ids`:** Never include the question inside `doc_ids` for partial scopes (`fa_5_11_17_23`, `fa_plus_22`), because non-injected local SWA rings only attend to tokens at `[total_pos .. cur_pos]`.
+- **Fail-closed legacy check:** Injecting a partial or nonzero-offset `MKKV` v2 page against a pre-`91b7923` 16-word `.tnpu` bundle returns an explicit error (`"requires rebuilt .tnpu bundle with per-layer kv_min_pos support"`).
+- **Verified live Zhouyi V3 NPU baseline (`91b7923`, without `--drafter`):** `21/21` direct-C `128..4,096`-tok exact `[1,1,1]`, `65/65` HTTP E2E exact `[T,T,T]` (`inline 20/20`, `warm_handle 20/20`, `warm_hints 20/20`, `20/20` cross-tenant `HTTP 404`), and at `4,120` tok **`456.6 ms` TTFT (`66.5×` vs `30,380.6 ms` RAG) / `2,681.1 ms` wall (`12.23×` vs `32,777.9 ms` RAG)**. See [docs/benchmarks.md](benchmarks.md) §5.11 for full tables.
