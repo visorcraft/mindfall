@@ -815,7 +815,23 @@ Measured against live `tripi-server 1.7.3` (`mindfall-v3-nemotron-bolt-e4b-Q4_K_
   - **R20-P2-03 (`tripi` `csrc/tripi_mkkv_cache.{h,c}`, `csrc/tripi_server.c`):** Added `TRIPI_MKKV_CACHE_ERR_OOM` (`-4`) and mapped `CONFLICT`→`409`, `FULL`→`507`, `OOM`→`500`, `INVALID`→`400` so allocation failures never trigger HTTP `507` inline fallback.
   - **TriPi R20 Verification:** Host sanitizers `TRIPI_R20_HOST_OK` (all 4 suites ASan/UBSan/LSan/TSan + ABI smoke); ARM64 `test_mkkv_unit` & `build/tripi-server` PASS; live HTTP security **`R20_P2_01_LIVE_SECURITY_OK: all 5 empty/dup header cases returned 400`**.
   - **Mindfall R20 Host & ARM64 `+fp16` Verification:** **`179/179` PASS** across all `23` test targets (`+` 0-test doctest target) on BOTH x86_64 host and ARM64 `agent-orange` (`+fp16`), `cargo fmt --check`, both `clippy` passes (`0` warnings incl. `--features llama-ffi`), `ZERO_STRAY_PROCS`. ARM64 release `--bench-a2-e2e` (`2,048` tok, `fa_5_11_17_23`): `int8_g32` (`17.83 MB`, `8,704.05 B/tok`) cold `37.626 ms` / strict warm `20.084 ms` / **`warm_trusted=0.098 ms`** (`cite=35 µs`); `l23q8_restq4` (`11.53 MB`, `5,632.06 B/tok`) cold `29.974 ms` / strict warm `12.061 ms` / **`warm_trusted=0.083 ms`** (`cite=11 µs`); `l23bf16` (`21.76 MB`, `10,624.06 B/tok`) cold `39.206 ms` / strict warm `20.752 ms` / **`warm_trusted=0.082 ms`** (`cite=10 µs`).
-  - **Codex Round-21 & Round-22 Closures (`R21-P1-01`, `R21-P2-01`, `R22-P2-01`):** All 4 Round-20 and both Round-21 findings confirmed Fixed (0 TriPi findings remaining). Added `LlamaBackend::clear_pending_mongrel_kv_state()` called at turn entry and exit, preserved `confirmed_mkkv_injected` when `fetch_next_chunk` hits mid-turn zero remaining budget after an earlier confirmed `<mem_query>` (`R22-P2-01`), and called `ensure_capabilities_discovered()` before checking `supports_mongrel_kv_v2()` for fresh-backend first-turn injection.
+  - **Codex Round-21, Round-22 & Round-23 Sign-Off (`READY — 0 P0, 0 P1, 0 P2`):** Round-21 verified 4/4 Round-20 closures (0 TriPi findings remaining); added `LlamaBackend::clear_pending_mongrel_kv_state()` at turn entry/exit (`R21-P1-01`), called `ensure_capabilities_discovered()` before checking `supports_mongrel_kv_v2()` (`R21-P2-01`), and preserved `confirmed_mkkv_injected` on mid-turn budget exhaustion after an earlier confirmed `<mem_query>` (`R22-P2-01`). **Codex Round-23 returned `READY` (`0 P0, 0 P1, 0 P2`)** on `56d552f` + TriPi `v1.15.1` 4-file working tree.
+
+### 5.9 Wave 4.0 Final Idea #1 Micro-Manifest Causal Ablation (`locked_36_strat.jsonl`, `360/360`, `2026-12-22`)
+Evaluated Wave 3B champion **`a2_v2_fa4_int8_kl`** (`fa_5_11_17_23`, `elapsed_s=4523.8`, `status="ok"`, zero invalid/malformed citations across all 10 arms):
+
+| Arm | `symF1` | `ansF1` | `abs` | vs Pure INT8 (`symF1`) |
+|---|---:|---:|---:|---:|
+| `arm0_mem_off` | `0.0104` | `0.1239` | `0.5278` | `-0.3932` |
+| `arm1_prompt_text_rag` (`2,048` doc tok) | `0.3590` | `0.2144` | `0.6667` | `-0.0446` |
+| **`fa_5_11_17_23` BF16 (0 doc tok)** | **`0.4036`** | `0.2392` | **`0.7778`** | `0.0000` |
+| **`fa_5_11_17_23` INT8 (0 doc tok)** | **`0.4036`** | **`0.2463`** | **`0.7778`** | baseline |
+| `mm32` BF16 / INT8 | `0.2810 / 0.2810` | `0.2391 / 0.2200` | `0.7778 / 0.7778` | **`-0.1226`** |
+| `mm64` BF16 / INT8 | `0.2914 / 0.3491` | `0.2181 / 0.2420` | `0.7500 / 0.6944` | **`-0.1122 / -0.0545`** |
+| `header_only_mm64` | `0.1220` | `0.1010` | `0.4444` | `-0.2816` |
+| `irrel_mm64` BF16 | `0.3600` | `0.2609` | `0.6944` | `-0.0436` |
+
+- **Do-Not-Repeat Guardrail:** Prepending text micro-manifests (`mm32`/`mm64`) to QAT-trained `fa_5_11_17_23` **HURTS `symF1` by `-5.45` to `-12.26 pts`** (and even `irrel_mm64` beat `mm64` BF16, indicating prompt-prefix disruption rather than literal copy gain). Keep **`fa_5_11_17_23` INT8 pure zero-prompt-token**; Wave 4B and Wave 6 drop `--suite2-micro-manifest-tokens` to save ~2+ GPU hours on the A100.
 - **Part 1A — Live Zhouyi V3 NPU Layer-17 Precision Matrix (stock Bolt E4B `TNPU0004`, `n_doc=127`, `fa_5_11_17_23`):**
   - `arm0_mem_off`: `ttft=176.86 ms`, `port=0, tok=0`. `arm1_prompt_text_rag`: `ttft=745.75 ms`, exact `"Port 9473 and authorization token COBALT-XR7729"`.
   - `bf16` (`2,080,884 B`): `deq=0.57 / inj=1.79 ms`, `ttft=175.13 ms`, **`port=1, tok=1`**.
