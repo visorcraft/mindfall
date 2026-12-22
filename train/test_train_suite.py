@@ -10409,6 +10409,10 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         )
         self.assertEqual(parsed, {5: 4, 11: 4, 17: 4, 23: 8})
 
+        # require_all_layers=True without allowed_layers must fail closed.
+        with self.assertRaisesRegex(ValueError, "requires explicit allowed_layers"):
+            p58.parse_layer_bits_spec("", allowed_layers=None, require_all_layers=True)
+
         # Missing scope layer fails closed (no silent fallback to default_bits).
         with self.assertRaisesRegex(ValueError, "missing scope layers"):
             p58.parse_layer_bits_spec(

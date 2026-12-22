@@ -1856,10 +1856,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                         peft_model.train()
                                         if args.quantize_kv_prob > 0.0 and rng.random() < args.quantize_kv_prob:
                                             if q_profile_menu:
-                                                _, bprof_map = rng.choice(q_profile_menu)
+                                                bprof_name, bprof_map = rng.choice(q_profile_menu)
                                                 neg_kv = quantize_pages_per_layer(
                                                     neg_kv, scope_layers, default_bits=8, layer_bits_override=bprof_map
                                                 )
+                                                quantize_kv_bit_counts[f"neg_profile:{bprof_name}"] += 1
                                             elif q_layer_bits_override:
                                                 bq_bits = rng.choice(q_bits_pool)
                                                 neg_kv = quantize_pages_per_layer(
@@ -1979,10 +1980,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                             peft_model.train()
                                             if args.quantize_kv_prob > 0.0 and rng.random() < args.quantize_kv_prob:
                                                 if q_profile_menu:
-                                                    _, iprof_map = rng.choice(q_profile_menu)
+                                                    iprof_name, iprof_map = rng.choice(q_profile_menu)
                                                     ir_kv = quantize_pages_per_layer(
                                                         ir_kv, scope_layers, default_bits=8, layer_bits_override=iprof_map
                                                     )
+                                                    quantize_kv_bit_counts[f"irrel_profile:{iprof_name}"] += 1
                                                 elif q_layer_bits_override:
                                                     iq_bits = rng.choice(q_bits_pool)
                                                     ir_kv = quantize_pages_per_layer(

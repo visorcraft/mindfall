@@ -408,10 +408,18 @@ fn extract_hard_consolidation_literals(text: &str) -> HashSet<String> {
     for lit in extract_write_side_literals(text) {
         match lit.kind {
             LiteralSlotKind::Port => {
-                lits.insert(format!("port:{}", lit.text));
+                if let Ok(p) = lit.text.trim().parse::<u16>() {
+                    if p >= 1 {
+                        lits.insert(format!("port:{p}"));
+                    }
+                } else {
+                    lits.insert(format!("port:{}", lit.text));
+                }
             }
             LiteralSlotKind::HexHash => {
-                lits.insert(format!("hex:{}", lit.text.to_ascii_lowercase()));
+                let norm = lit.text.to_ascii_lowercase();
+                let norm = norm.strip_prefix("0x").unwrap_or(&norm);
+                lits.insert(format!("hex:{norm}"));
             }
             LiteralSlotKind::Version => {
                 lits.insert(format!("ver:{}", lit.text));
@@ -446,7 +454,7 @@ fn extract_hard_consolidation_literals(text: &str) -> HashSet<String> {
         let lower = tok.to_ascii_lowercase();
         if let Some(hex) = lower.strip_prefix("0x") {
             if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                lits.insert(format!("hex_const:{hex}"));
+                lits.insert(format!("hex:{hex}"));
             }
         }
         // Compiler / diagnostic codes like E0308 or E1042.
@@ -3101,21 +3109,23 @@ impl MindfallStore {
         let _guard = self.stats_lock.lock().expect("stats lock poisoned");
         let mut txn = self.db.begin();
         for memory_id in unique_ids {
-            let existing = self.read_stats_row(memory_id)?;
-            let (next_count, next_utility, next_feedback) = match existing {
-                Some((count, utility, feedback)) => (count + 1, utility, feedback),
-                None => (1, 0.0, 0),
+            let existing = self.read_stats(memory_id)?;
+            let (next_count, next_last, next_utility, next_feedback) = match existing {
+                Some((count, last, utility, feedback)) => {
+                    (count + 1, last.max(now_ns), utility, feedback)
+                }
+                None => (1, now_ns, 0.0, 0),
             };
             let insert_cells = vec![
                 (stats_col::MEMORY_ID, Value::Int64(memory_id)),
                 (stats_col::ACCESS_COUNT, Value::Int64(next_count)),
-                (stats_col::LAST_ACCESSED_AT, Value::Int64(now_ns)),
+                (stats_col::LAST_ACCESSED_AT, Value::Int64(next_last)),
                 (stats_col::EPISODIC_UTILITY, Value::Float64(next_utility)),
                 (stats_col::FEEDBACK_COUNT, Value::Int64(next_feedback)),
             ];
             let update_cells = vec![
                 (stats_col::ACCESS_COUNT, Value::Int64(next_count)),
-                (stats_col::LAST_ACCESSED_AT, Value::Int64(now_ns)),
+                (stats_col::LAST_ACCESSED_AT, Value::Int64(next_last)),
                 (stats_col::EPISODIC_UTILITY, Value::Float64(next_utility)),
                 (stats_col::FEEDBACK_COUNT, Value::Int64(next_feedback)),
             ];

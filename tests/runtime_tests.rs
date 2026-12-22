@@ -6124,6 +6124,69 @@ fn a3_compact_scip_grounds_and_hints_only_presented_evidence() {
         !xml4.contains("OMITTED_BODY_TOKEN_9981"),
         "leaked body in: {xml4}"
     );
+
+    // Case 5: empty-body SCIP block (whitespace-only content, no graph edges) must be skipped,
+    // never emitted as an empty [mem:...] block, aliased, or stat-touched.
+    let dir5 = TempDir::new().unwrap();
+    let store5 = Arc::new(MindfallStore::create(dir5.path(), 64).unwrap());
+    let emb5 = Arc::new(HashEmbeddingProvider::new(64));
+    let m_empty = store5.next_memory_id();
+    store5
+        .insert_memory(&MemoryInput {
+            id: m_empty,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "code".into(),
+            origin_lineage_id: m_empty,
+            symbol_path: "src/empty_scip.rs#blank".into(),
+            content: "   \n\t  ".into(),
+            dense_vec: Some(emb5.embed_one("empty_scip_marker")),
+            sparse_terms: encode_boosted_sparse_terms("empty_scip_marker", 2.5),
+            valid_from_ts: 100,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 100,
+            superseded_by: None,
+        })
+        .unwrap();
+    let mut rt5 = MindfallRuntime::new(
+        store5.clone(),
+        ScriptedLlamaBackend::from_script(
+            "<mem_query mode=\"hybrid\">empty_scip_marker</mem_query>Nothing found.",
+        ),
+        Some(emb5),
+        RuntimeConfig {
+            scip_compile_evidence: true,
+            compact_evidence_budget: 200,
+            expand_parent_window: false,
+            enable_ordinal_aliases: true,
+            verify_post_generation: true,
+            ..Default::default()
+        },
+    );
+    let out5 = rt5.run_turn("find empty_scip_marker").unwrap();
+    assert!(
+        !out5.events[0]
+            .injected_xml
+            .contains(&format!("[mem:{m_empty}")),
+        "empty SCIP block must not be emitted: {}",
+        out5.events[0].injected_xml
+    );
+    assert!(
+        out5.events[0].injected_xml.contains("count=\"0\""),
+        "expected empty fail-closed result, got: {}",
+        out5.events[0].injected_xml
+    );
+    assert!(
+        !out5.alias_map.values().any(|&id| id == m_empty),
+        "empty SCIP block must not receive an alias: {:?}",
+        out5.alias_map
+    );
+    assert_eq!(
+        store5.read_stats(m_empty).unwrap().map(|r| r.0),
+        Some(0),
+        "empty SCIP block must not increment access_count"
+    );
 }
 
 #[test]

@@ -139,6 +139,8 @@ def parse_layer_bits_spec(
     closed unless every layer in `allowed_layers` is explicitly specified.
     """
     out: Dict[int, int] = {}
+    if require_all_layers and allowed_layers is None:
+        raise ValueError("require_all_layers=True requires explicit allowed_layers")
     s = str(spec or "").strip()
     if not s:
         if require_all_layers and allowed_layers:

@@ -550,6 +550,56 @@ fn consolidate_episodes_preserves_unique_hard_literals_without_reembedding() {
         "ERROR vs EVENT must not be blocked as POSIX errno"
     );
     assert_eq!(rep_prose.episodes_superseded, 2);
+
+    // Hex and port namespaces normalize across 0x-prefix and leading zeros so identical literals consolidate.
+    let h1 = store.next_memory_id();
+    let h2 = store.next_memory_id();
+    for (id, body) in [
+        (
+            h1,
+            "Kernel panic dump referenced address 0xdeadbeef on service port 00080 during boot",
+        ),
+        (
+            h2,
+            "Kernel panic dump referenced address deadbeef on service port 80 during boot",
+        ),
+    ] {
+        store
+            .insert_memory(&MemoryInput {
+                id,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "note".into(),
+                origin_lineage_id: id,
+                symbol_path: "ops/norm".into(),
+                content: body.into(),
+                dense_vec: Some(emb.embed_one(body)),
+                sparse_terms: encode_boosted_sparse_terms(body, 2.5),
+                valid_from_ts: 100 + id,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 100 + id,
+                superseded_by: None,
+            })
+            .unwrap();
+    }
+    let rep_norm = store.consolidate_episodes(1, 1, 0.55, 2, 1000).unwrap();
+    assert_eq!(
+        rep_norm.clusters_consolidated, 1,
+        "0xdeadbeef/00080 vs deadbeef/80 must normalize into one namespace"
+    );
+    assert_eq!(rep_norm.episodes_superseded, 2);
+
+    // Monotonic last_accessed_at under historical as_of replay in touch_memory_stats_batch.
+    let stat_id = rep_norm.canonical_ids[0];
+    store.touch_memory_stats_batch(&[stat_id], 5_000).unwrap();
+    store.touch_memory_stats_batch(&[stat_id], 1_234).unwrap();
+    let (count, last_ts, _util, _fb) = store.read_stats(stat_id).unwrap().expect("stats row");
+    assert_eq!(count, 2);
+    assert_eq!(
+        last_ts, 5_000,
+        "older as_of replay must not rewind last_accessed_at"
+    );
 }
 
 #[test]

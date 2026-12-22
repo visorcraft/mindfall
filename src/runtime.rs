@@ -3192,15 +3192,19 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                                         if let Some(orig) =
                                                             hit_by_id.get(&block.memory_id)
                                                         {
+                                                            let presented_body =
+                                                                render_scip_block_presented_body(
+                                                                    block,
+                                                                );
+                                                            if presented_body.is_empty() {
+                                                                continue;
+                                                            }
                                                             let mut h = orig.clone();
                                                             h.symbol_path =
                                                                 block.symbol_path.clone();
                                                             h.memory_kind =
                                                                 block.memory_kind.clone();
-                                                            h.content =
-                                                                render_scip_block_presented_body(
-                                                                    block,
-                                                                );
+                                                            h.content = presented_body;
                                                             h.neighbors.clear();
                                                             h.graph_summary = None;
                                                             presented_hits.push(h);
