@@ -215,14 +215,19 @@ fn p45_bolt_kv_arithmetic_exact_ratio_and_partial_rope_rebase_invertibility() {
     assert_eq!(est.donor_fp16_bytes, 1_000_000u128 * 200 * 3_072 * 2);
     assert_eq!(est.donor_q4_bytes, 1_000_000u128 * 200 * 3_072 / 2);
 
-    // Partial RoPE rebase must rotate only [0..rope_dim] and invert cleanly.
+    // Gemma4 proportional partial RoPE rebase must rotate only (j, j + head_dim/2) for j < rope_dim/2
+    // and invert cleanly, preserving non-rotary dimensions bit-for-bit.
     let key: Vec<f32> = (0..16).map(|i| (i as f32 + 1.0) * 0.25).collect();
     let rope_dim = 8;
+    let half = key.len() / 2;
+    let pairs = rope_dim / 2;
     let rebased = rebase_partial_rope_key(&key, 5, 42, rope_dim, 10_000.0).unwrap();
-    // Unrotated tail preserved bit-for-bit.
-    assert_eq!(&rebased[rope_dim..], &key[rope_dim..]);
-    // Rotated head changed and inverts back accurately.
-    assert_ne!(&rebased[..rope_dim], &key[..rope_dim]);
+    // Unrotated middle/tail preserved bit-for-bit.
+    assert_eq!(&rebased[pairs..half], &key[pairs..half]);
+    assert_eq!(&rebased[half + pairs..], &key[half + pairs..]);
+    // Rotated pairs changed and invert back accurately.
+    assert_ne!(&rebased[..pairs], &key[..pairs]);
+    assert_ne!(&rebased[half..half + pairs], &key[half..half + pairs]);
     let roundtrip = rebase_partial_rope_key(&rebased, 42, 5, rope_dim, 10_000.0).unwrap();
     for i in 0..key.len() {
         assert!((roundtrip[i] - key[i]).abs() < 1e-5);
@@ -1145,12 +1150,15 @@ fn p45_partial_rope_delta_table_mixed_v2_session_zero_rebase_and_cli() {
     let orig = keys.clone();
     let ref_first =
         rebase_partial_rope_key(&orig[..head_dim], 0, 64, rope_dim, 1_000_000.0).unwrap();
-    let fwd = PartialRopeDeltaTable::new(64, rope_dim, 1_000_000.0).unwrap();
+    let fwd = PartialRopeDeltaTable::new(64, head_dim, rope_dim, 1_000_000.0).unwrap();
     fwd.apply_batch_in_place(&mut keys, head_dim).unwrap();
     assert_eq!(&keys[..head_dim], ref_first.as_slice());
-    // Unrotated tail preserved bit-for-bit.
-    assert_eq!(&keys[rope_dim..head_dim], &orig[rope_dim..head_dim]);
-    let inv = PartialRopeDeltaTable::new(-64, rope_dim, 1_000_000.0).unwrap();
+    // Unrotated proportional slices [64..256) and [320..512) preserved bit-for-bit.
+    let half = head_dim / 2;
+    let pairs = rope_dim / 2;
+    assert_eq!(&keys[pairs..half], &orig[pairs..half]);
+    assert_eq!(&keys[half + pairs..head_dim], &orig[half + pairs..head_dim]);
+    let inv = PartialRopeDeltaTable::new(-64, head_dim, rope_dim, 1_000_000.0).unwrap();
     inv.apply_batch_in_place(&mut keys, head_dim).unwrap();
     let max_rt = keys
         .iter()

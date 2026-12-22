@@ -184,22 +184,34 @@ pub fn estimate_kv_storage(
     }
 }
 
-/// Precomputed `(cos, sin)` rotation table for a fixed `(delta_pos, rope_dim, rope_base)`
-/// reused across all KV heads and layers sharing that position delta.
+/// Precomputed `(cos, sin)` rotation table for a fixed `(delta_pos, head_dim, rope_dim, rope_base)`
+/// using Gemma4 proportional split-half RoPE, reused across all KV heads and layers sharing that
+/// position delta.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PartialRopeDeltaTable {
     pub delta_pos: i128,
+    pub head_dim: usize,
     pub rope_dim: usize,
     pub cos: Vec<f64>,
     pub sin: Vec<f64>,
 }
 
 impl PartialRopeDeltaTable {
-    /// Precompute `(cos, sin)` tables once for `(delta_pos, rope_dim, rope_base)`.
-    pub fn new(delta_pos: i128, rope_dim: usize, rope_base: f64) -> Result<Self> {
-        if !rope_dim.is_multiple_of(2) {
+    /// Precompute `(cos, sin)` tables once for `(delta_pos, head_dim, rope_dim, rope_base)`.
+    ///
+    /// Matches Gemma4 proportional RoPE (HuggingFace `Gemma4TextRotaryEmbedding` and TriPi
+    /// `tripi_gemma4.c` / `tripi_cix.c`):
+    /// - pairs `(j, j + head_dim / 2)` for `j in 0..(rope_dim / 2)`
+    /// - frequency `rope_base ** (-(2 * j) / head_dim)` (uses full `head_dim` denominator).
+    pub fn new(delta_pos: i128, head_dim: usize, rope_dim: usize, rope_base: f64) -> Result<Self> {
+        if head_dim == 0 || !head_dim.is_multiple_of(2) {
             return Err(MindfallError::Validation(format!(
-                "invalid partial rope_dim={rope_dim}: must be even"
+                "invalid head_dim={head_dim}: must be non-zero and even"
+            )));
+        }
+        if !rope_dim.is_multiple_of(2) || rope_dim > head_dim {
+            return Err(MindfallError::Validation(format!(
+                "invalid partial rope_dim={rope_dim} for head_dim={head_dim}: must be even and <= head_dim"
             )));
         }
         if !rope_base.is_finite() || rope_base <= 1.0 {
@@ -211,8 +223,8 @@ impl PartialRopeDeltaTable {
         let mut cos = Vec::with_capacity(pairs);
         let mut sin = Vec::with_capacity(pairs);
         let dp = delta_pos as f64;
-        for i in 0..pairs {
-            let exponent = -(2.0 * (i as f64)) / (rope_dim as f64);
+        for j in 0..pairs {
+            let exponent = -(2.0 * (j as f64)) / (head_dim as f64);
             let theta = dp * rope_base.powf(exponent);
             let (sin_t, cos_t) = theta.sin_cos();
             cos.push(cos_t);
@@ -220,40 +232,45 @@ impl PartialRopeDeltaTable {
         }
         Ok(Self {
             delta_pos,
+            head_dim,
             rope_dim,
             cos,
             sin,
         })
     }
 
-    /// Apply Gemma4 split-half rotation in-place to `key[..rope_dim]`, leaving `key[rope_dim..]` untouched.
+    /// Apply Gemma4 proportional split-half rotation in-place to a single `head_dim`-wide key.
     ///
-    /// Matches HuggingFace Gemma4 `rotate_half`: pairs `(i, i + rope_dim / 2)` for `i in 0..rope_dim / 2`.
+    /// Pairs `(j, j + head_dim / 2)` for `j in 0..(rope_dim / 2)`; all remaining coordinates
+    /// (`rope_dim/2 .. head_dim/2` and `head_dim/2 + rope_dim/2 .. head_dim`) are preserved
+    /// bit-for-bit.
     pub fn apply_in_place(&self, key: &mut [f32]) -> Result<()> {
-        if self.rope_dim > key.len() {
+        if key.len() != self.head_dim {
             return Err(MindfallError::Validation(format!(
-                "invalid partial rope_dim={} for key len {}",
-                self.rope_dim,
-                key.len()
+                "key len {} does not match table head_dim {}",
+                key.len(),
+                self.head_dim
             )));
         }
         if self.delta_pos == 0 {
             return Ok(());
         }
-        let half = self.cos.len();
-        for i in 0..half {
-            let x0 = key[i] as f64;
-            let x1 = key[i + half] as f64;
-            let cos_t = self.cos[i];
-            let sin_t = self.sin[i];
-            key[i] = (x0 * cos_t - x1 * sin_t) as f32;
-            key[i + half] = (x0 * sin_t + x1 * cos_t) as f32;
+        let half = self.head_dim / 2;
+        let pairs = self.cos.len();
+        for j in 0..pairs {
+            let x0 = key[j] as f64;
+            let x1 = key[j + half] as f64;
+            let cos_t = self.cos[j];
+            let sin_t = self.sin[j];
+            key[j] = (x0 * cos_t - x1 * sin_t) as f32;
+            key[j + half] = (x0 * sin_t + x1 * cos_t) as f32;
         }
         Ok(())
     }
 
-    /// Apply Gemma4 split-half rotation in-place across every `head_dim`-wide key vector in a contiguous
-    /// `[n_tokens, n_kv_heads, head_dim]` buffer. Zero-cost no-op when `delta_pos == 0`.
+    /// Apply Gemma4 proportional split-half rotation in-place across every `head_dim`-wide key
+    /// vector in a contiguous `[n_tokens, n_kv_heads, head_dim]` buffer. Zero-cost no-op when
+    /// `delta_pos == 0`.
     pub fn apply_batch_in_place(&self, keys: &mut [f32], head_dim: usize) -> Result<()> {
         if head_dim == 0 || !keys.len().is_multiple_of(head_dim) {
             return Err(MindfallError::Validation(format!(
@@ -261,10 +278,10 @@ impl PartialRopeDeltaTable {
                 keys.len()
             )));
         }
-        if self.rope_dim > head_dim {
+        if head_dim != self.head_dim {
             return Err(MindfallError::Validation(format!(
-                "invalid partial rope_dim={} for head_dim {head_dim}",
-                self.rope_dim
+                "head_dim {head_dim} does not match table head_dim {}",
+                self.head_dim
             )));
         }
         if self.delta_pos == 0 {
@@ -272,12 +289,13 @@ impl PartialRopeDeltaTable {
         }
         let cos = &self.cos;
         let sin = &self.sin;
-        let half = cos.len();
+        let half = self.head_dim / 2;
+        let pairs = cos.len();
         for chunk in keys.chunks_exact_mut(head_dim) {
-            let (first, rest) = chunk[..self.rope_dim].split_at_mut(half);
-            for ((x0_ref, x1_ref), (&cos_t, &sin_t)) in first
+            let (lo, hi) = chunk.split_at_mut(half);
+            for ((x0_ref, x1_ref), (&cos_t, &sin_t)) in lo[..pairs]
                 .iter_mut()
-                .zip(rest.iter_mut())
+                .zip(hi[..pairs].iter_mut())
                 .zip(cos.iter().zip(sin.iter()))
             {
                 let x0 = *x0_ref as f64;
@@ -321,10 +339,10 @@ impl PartialRopeDeltaTable {
                     layers_k[idx].len()
                 )));
             }
-            if self.rope_dim > head_dim {
+            if head_dim != self.head_dim {
                 return Err(MindfallError::Validation(format!(
-                    "invalid partial rope_dim={} for head_dim {head_dim}",
-                    self.rope_dim
+                    "layer {idx} head_dim {head_dim} does not match table head_dim {}",
+                    self.head_dim
                 )));
             }
             total_elements = total_elements.saturating_add(layers_k[idx].len());
@@ -401,10 +419,11 @@ impl PartialRopeDeltaTable {
     }
 }
 
-/// Rebase a cached key vector from `old_pos` to `new_pos` using exact partial RoPE
-/// rotation `R(new_pos) R(old_pos)^{-1}` on `key[..rope_dim]` only (P4.5).
+/// Rebase a cached key vector from `old_pos` to `new_pos` using exact Gemma4 proportional
+/// partial RoPE rotation `R(new_pos) R(old_pos)^{-1}` on pairs `(j, j + head_dim / 2)` for
+/// `j in 0..(rope_dim / 2)` with `head_dim = key.len()` denominator.
 ///
-/// Unrotated dimensions `key[rope_dim..]` are preserved bit-for-bit.
+/// Unrotated dimensions are preserved bit-for-bit.
 pub fn rebase_partial_rope_key(
     key: &[f32],
     old_pos: usize,
@@ -412,10 +431,15 @@ pub fn rebase_partial_rope_key(
     rope_dim: usize,
     rope_base: f64,
 ) -> Result<Vec<f32>> {
-    if !rope_dim.is_multiple_of(2) || rope_dim > key.len() {
+    let head_dim = key.len();
+    if head_dim == 0 || !head_dim.is_multiple_of(2) {
         return Err(MindfallError::Validation(format!(
-            "invalid partial rope_dim={rope_dim} for key len {}",
-            key.len()
+            "invalid key head_dim={head_dim}: must be non-zero and even"
+        )));
+    }
+    if !rope_dim.is_multiple_of(2) || rope_dim > head_dim {
+        return Err(MindfallError::Validation(format!(
+            "invalid partial rope_dim={rope_dim} for key len {head_dim}"
         )));
     }
     if !rope_base.is_finite() || rope_base <= 1.0 {
@@ -428,7 +452,7 @@ pub fn rebase_partial_rope_key(
     if delta_pos == 0 {
         return Ok(out);
     }
-    let table = PartialRopeDeltaTable::new(delta_pos, rope_dim, rope_base)?;
+    let table = PartialRopeDeltaTable::new(delta_pos, head_dim, rope_dim, rope_base)?;
     table.apply_in_place(&mut out)?;
     Ok(out)
 }
@@ -460,7 +484,7 @@ mod tests {
                 })
                 .collect()
         };
-        let table = PartialRopeDeltaTable::new(64, 128, 1_000_000.0).unwrap();
+        let table = PartialRopeDeltaTable::new(64, head_dim, 128, 1_000_000.0).unwrap();
         let mut seq = make_layers();
         let mut par = make_layers();
         let specs = [(0usize, head_dim), (2usize, head_dim), (3usize, head_dim)];
@@ -492,40 +516,57 @@ mod tests {
 
     #[test]
     fn partial_rope_uses_gemma4_split_half_layout() {
-        let key = vec![1.0f32, 2.0, 3.0, 4.0, 99.0, -77.0];
-        let rope_dim = 4usize;
-        let half = rope_dim / 2;
-        let rope_base = 10_000.0f64;
+        // Exact Gemma4 global geometry: head_dim=512, partial_rotary_factor=0.25 => rope_dim=128.
+        let head_dim = 512usize;
+        let rope_dim = 128usize;
+        let half = head_dim / 2; // 256
+        let pairs = rope_dim / 2; // 64
+        let rope_base = 1_000_000.0f64;
         let delta = 17i128;
+        let key: Vec<f32> = (0..head_dim)
+            .map(|i| ((i as f32) * 0.137).sin() * 2.0 + (i as f32) * 0.01)
+            .collect();
         let rebased =
             rebase_partial_rope_key(&key, 0, delta as usize, rope_dim, rope_base).unwrap();
 
-        // Tail beyond rope_dim is untouched bit-for-bit.
-        assert_eq!(rebased[4].to_bits(), key[4].to_bits());
-        assert_eq!(rebased[5].to_bits(), key[5].to_bits());
+        // Non-rotary slices [64..256) and [320..512) are untouched bit-for-bit.
+        for j in pairs..half {
+            assert_eq!(rebased[j].to_bits(), key[j].to_bits(), "untouched lo[{j}]");
+            assert_eq!(
+                rebased[j + half].to_bits(),
+                key[j + half].to_bits(),
+                "untouched hi[{}]",
+                j + half
+            );
+        }
 
-        // Verify coordinate i pairs with i + half (Gemma4 rotate_half), NOT (2*i, 2*i+1).
-        for i in 0..half {
-            let theta = (delta as f64) * rope_base.powf(-(2.0 * (i as f64)) / (rope_dim as f64));
+        // Verify coordinate j pairs with j + head_dim/2 (256), with head_dim=512 denominator.
+        for j in 0..pairs {
+            let theta = (delta as f64) * rope_base.powf(-(2.0 * (j as f64)) / (head_dim as f64));
             let (s, c) = theta.sin_cos();
-            let exp0 = (key[i] as f64 * c - key[i + half] as f64 * s) as f32;
-            let exp1 = (key[i] as f64 * s + key[i + half] as f64 * c) as f32;
+            let exp0 = (key[j] as f64 * c - key[j + half] as f64 * s) as f32;
+            let exp1 = (key[j] as f64 * s + key[j + half] as f64 * c) as f32;
             assert!(
-                (rebased[i] - exp0).abs() < 1e-6,
-                "split-half coord {i}: got {} expected {exp0}",
-                rebased[i]
+                (rebased[j] - exp0).abs() < 1e-5,
+                "proportional split-half coord {j}: got {} expected {exp0}",
+                rebased[j]
             );
             assert!(
-                (rebased[i + half] - exp1).abs() < 1e-6,
-                "split-half coord {}: got {} expected {exp1}",
-                i + half,
-                rebased[i + half]
+                (rebased[j + half] - exp1).abs() < 1e-5,
+                "proportional split-half coord {}: got {} expected {exp1}",
+                j + half,
+                rebased[j + half]
             );
         }
         // Round-trip back to position 0.
         let rt = rebase_partial_rope_key(&rebased, delta as usize, 0, rope_dim, rope_base).unwrap();
         for (a, b) in key.iter().zip(rt.iter()) {
-            assert!((a - b).abs() < 1e-5, "roundtrip mismatch: {a} vs {b}");
+            assert!((a - b).abs() < 1e-4, "roundtrip mismatch: {a} vs {b}");
         }
+        // Mismatched head_dim rejected fail closed.
+        let table = PartialRopeDeltaTable::new(delta, head_dim, rope_dim, rope_base).unwrap();
+        let mut short_key = key[..256].to_vec();
+        assert!(table.apply_in_place(&mut short_key).is_err());
+        assert!(table.apply_batch_in_place(&mut short_key, 256).is_err());
     }
 }

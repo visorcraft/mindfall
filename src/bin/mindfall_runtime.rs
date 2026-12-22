@@ -1200,7 +1200,7 @@ fn run_bench_mkkv_arm(
         .map(|(idx, _)| (idx, geom.global_head_dim))
         .collect();
     let t_rb0 = std::time::Instant::now();
-    let rope_table = PartialRopeDeltaTable::new(64, 128, 1_000_000.0)?;
+    let rope_table = PartialRopeDeltaTable::new(64, geom.global_head_dim, 128, 1_000_000.0)?;
     rope_table.apply_layers_in_place(&mut layers_k_f32, &global_specs)?;
     let mut rope_checksum = 0.0f64;
     for &(idx, _hd) in &global_specs {

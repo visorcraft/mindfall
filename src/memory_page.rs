@@ -4223,7 +4223,12 @@ impl MongrelKvPageSession {
                 )));
             }
             let t_rb0 = std::time::Instant::now();
-            let table = PartialRopeDeltaTable::new(delta, self.rope_dim, self.rope_base)?;
+            let table = PartialRopeDeltaTable::new(
+                delta,
+                geom.global_head_dim,
+                self.rope_dim,
+                self.rope_base,
+            )?;
             table.apply_layers_in_place(&mut layers_k_f32, &global_indices)?;
             (true, t_rb0.elapsed().as_secs_f64() * 1000.0)
         };
