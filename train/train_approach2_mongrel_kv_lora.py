@@ -683,10 +683,159 @@ def _compute_weighted_ce_loss_with_offsets(
     return ce_loss, kl_val
 
 
+PLAIN_ANCHOR_SYSTEM_PROMPT = (
+    "You are a concise, accurate assistant. Follow formatting instructions exactly."
+)
+
+# 48 diverse, strictly disjoint non-memory general-assistant prompts for True FWEM Eq. 11
+# prior anchoring under PLAIN_ANCHOR_SYSTEM_PROMPT (zero overlap with eval_general_capability.py).
+BUILTIN_PLAIN_ANCHOR_PROMPTS: Tuple[str, ...] = (
+    # --- 16 angle-bracket FINAL placeholder prompts (unrelated CS/net/Python/Rust/SQL/math) ---
+    "What is the default TCP port for SSH? End with `FINAL: <port>`.",
+    "What is the default UDP port for DNS? End with `FINAL: <port>`.",
+    "Which HTTP status code means 'Service Unavailable'? End with `FINAL: <status>`.",
+    "Which HTTP status code means 'Created' after a successful POST? End with `FINAL: <status>`.",
+    "Which HTTP status code means 'OK'? End with `FINAL: <status>`.",
+    "In SQL, which keyword removes duplicate rows from a SELECT result? End with `FINAL: <keyword>`.",
+    "In SQL, which clause sorts query output rows? End with `FINAL: <clause>`.",
+    "In Python, what built-in function pairs elements from two iterables element-wise? End with `FINAL: <name>`.",
+    "What does Python `[1, 2, 3][::-1]` evaluate to? End with `FINAL: <answer>`.",
+    "What does `len('hello')` return in Python? End with `FINAL: <number>`.",
+    "In Rust, which enum represents an optional value that is either `Some(T)` or `None`? End with `FINAL: <type>`.",
+    "In Rust, which growable heap-allocated array type is standard? End with `FINAL: <type>`.",
+    "What is the worst-case time complexity of mergesort on n elements? End with `FINAL: <complexity>`.",
+    "What is the average-case lookup time complexity of a hash table? End with `FINAL: <complexity>`.",
+    "Compute `13 * 19`. End with `FINAL: <number>`.",
+    "Solve for y: `4y - 5 = 23`. End with `FINAL: <number>`.",
+    # --- 16 strict instruction-following format prompts (disjoint counts/keys/letters/tags) ---
+    'Output ONLY a valid JSON object with exact keys `"host"` and `"port"`.',
+    'Output ONLY a valid JSON object with exact keys `"lang"`, `"year"`, and `"typed"`.',
+    "Provide four seasonal names using a dash-bulleted list only, omitting any preamble or summary.",
+    "Name five common polygons as separate `- ` list entries with zero extra prose.",
+    "Compose a crisp declarative headline made of strictly five space-separated terms.",
+    "Produce one complete proverb or observation spanning precisely seven words.",
+    "Draft a warm brief hello (four+ words) completely avoiding the vowel `a`.",
+    "Shout a five-or-more-word description of an alpine peak using strictly capital letters.",
+    "Return three mammals comma-delimited on one standalone row without commentary.",
+    "Print five solar-system bodies joined by commas on a single unadorned row.",
+    "Write exactly 3 non-empty lines explaining how DNS resolves domain names.",
+    "Output ONLY the integer result of `18 + 29`, with no words or punctuation.",
+    "Give one concise remark opening with `START:` and closing with `:STOP`.",
+    "Evaluate the factorial of five and append `FINAL: <result>`.",
+    "Compute `2^8`. End with `FINAL: <number>`.",
+    "Craft a vivid weather caption consisting of exactly four tokens.",
+    # --- 16 general coding/CS/systems Q&A prompts ---
+    "Briefly explain what the TCP three-way handshake accomplishes.",
+    "What data structure follows Last-In First-Out (LIFO) order?",
+    "What data structure follows First-In First-Out (FIFO) order?",
+    "What is the difference between a process and a thread in operating systems?",
+    "In Git, which command shows the working tree status and staged changes?",
+    "In POSIX systems, what command changes file permission bits?",
+    "In Python, what does `dict.get(key, default)` do when `key` is missing?",
+    "In Rust, which keyword defines methods associated with a struct or enum?",
+    "Why are B-trees widely used for on-disk relational database indexes?",
+    "What is the difference between symmetric and asymmetric encryption?",
+    "In HTTP, which request method is normally used to replace an entire resource idempotently?",
+    "What does virtual memory paging prevent between separate user processes?",
+    "In Python, what is the difference between a list and a tuple?",
+    "What is the purpose of a foreign key constraint in a relational table?",
+    "Briefly explain what exponential backoff does during network retries.",
+    "In Unix shells, what does the pipe operator `|` do between two commands?",
+)
+
+_FORBIDDEN_GENCAP_PHRASES: Tuple[str, ...] = (
+    "not found",
+    "too many requests",
+    "1000 mod 37",
+    "write-ahead",
+    "exactly 6 words",
+    "15 + 27",
+    "17 * 23",
+    "3x + 7",
+    "git checkout -b feat",
+    "git switch -c feat",
+    "&mut t",
+    "begin:",
+    ":end",
+    "primary colors",
+    "c(6, 2)",
+    "180 km",
+    "2^10",
+    "first 20 positive",
+    "0b1100",
+    "abcdef",
+    "temp_c",
+    "6!",
+)
+
+_FORBIDDEN_GENCAP_WORDS: Tuple[str, ...] = (
+    "404",
+    "429",
+    "443",
+    "https",
+    "bloops",
+    "razzies",
+    "lazzies",
+    "acid",
+    "wal",
+    "sstable",
+    "enumerate",
+    "having",
+    "subsets",
+)
+
+
+def _content_words(text: str) -> set[str]:
+    stop = {
+        "the", "a", "an", "of", "in", "on", "to", "for", "with", "and", "or",
+        "is", "are", "what", "which", "does", "end", "final", "output", "write",
+    }
+    return {w for w in re.findall(r"[a-z0-9_]+", text.lower()) if len(w) >= 2 and w not in stop}
+
+
+def assert_plain_anchor_disjoint_from_gencap(prompts: Sequence[str]) -> None:
+    """Fail closed if any plain-anchor prompt overlaps locked eval_general_capability.py items."""
+    locked_norms: List[str] = []
+    locked_words: List[set[str]] = []
+    try:
+        from eval_general_capability import build_benchmark_items
+
+        for it in build_benchmark_items():
+            p_norm = " ".join(str(it["prompt"]).strip().lower().split())
+            locked_norms.append(p_norm)
+            locked_words.append(_content_words(p_norm))
+    except ImportError:
+        pass
+
+    for raw in prompts:
+        norm = " ".join(str(raw).strip().lower().split())
+        if not norm:
+            raise ValueError("Plain anchor prompt must be non-empty")
+        for phrase in _FORBIDDEN_GENCAP_PHRASES:
+            if phrase in norm:
+                raise ValueError(f"Plain anchor prompt contains forbidden locked-gencap phrase {phrase!r}: {raw!r}")
+        for word in _FORBIDDEN_GENCAP_WORDS:
+            if re.search(rf"(?<![a-z0-9_]){re.escape(word)}(?![a-z0-9_])", norm):
+                raise ValueError(f"Plain anchor prompt contains forbidden locked-gencap word {word!r}: {raw!r}")
+        for lp, lw in zip(locked_norms, locked_words):
+            if norm == lp:
+                raise ValueError(f"Plain anchor prompt duplicates locked gencap item: {raw!r}")
+            cw = _content_words(norm)
+            if cw and lw:
+                jacc = len(cw & lw) / float(len(cw | lw))
+                if jacc > 0.60:
+                    raise ValueError(
+                        f"Plain anchor prompt too similar (Jaccard={jacc:.2f}) to locked gencap item: {raw!r}"
+                    )
+
+
 def validate_anchor_args(
     empty_anchor_weight: float,
     irrel_anchor_weight: float,
     anchor_prob: float,
+    plain_anchor_weight: float = 0.0,
+    plain_anchor_prob: float = 0.35,
+    plain_anchor_teacher: str = "auto",
 ) -> None:
     """Fail closed on negative, non-finite, or out-of-range Eq. 11 anchor settings."""
     if not math.isfinite(empty_anchor_weight) or empty_anchor_weight < 0.0:
@@ -695,6 +844,12 @@ def validate_anchor_args(
         raise ValueError(f"--irrel-anchor-weight must be finite >= 0 (got {irrel_anchor_weight!r})")
     if not math.isfinite(anchor_prob) or anchor_prob < 0.0 or anchor_prob > 1.0:
         raise ValueError(f"--anchor-prob must be finite in [0, 1] (got {anchor_prob!r})")
+    if not math.isfinite(plain_anchor_weight) or plain_anchor_weight < 0.0:
+        raise ValueError(f"--plain-anchor-weight must be finite >= 0 (got {plain_anchor_weight!r})")
+    if not math.isfinite(plain_anchor_prob) or plain_anchor_prob < 0.0 or plain_anchor_prob > 1.0:
+        raise ValueError(f"--plain-anchor-prob must be finite in [0, 1] (got {plain_anchor_prob!r})")
+    if plain_anchor_teacher not in ("auto", "adapter", "base"):
+        raise ValueError(f"--plain-anchor-teacher must be auto|adapter|base (got {plain_anchor_teacher!r})")
 
 
 def _compute_prior_anchor_kl(
@@ -1223,6 +1378,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     irrel_anchor_weight = float(getattr(args, "irrel_anchor_weight", 0.0) or 0.0)
     anchor_prob = float(getattr(args, "anchor_prob", 0.25))
     empty_anchor_base_teacher = bool(getattr(args, "empty_anchor_base_teacher", False))
+    plain_anchor_weight = float(getattr(args, "plain_anchor_weight", 0.0) or 0.0)
+    plain_anchor_prob = float(getattr(args, "plain_anchor_prob", 0.35))
+    plain_anchor_teacher = str(getattr(args, "plain_anchor_teacher", "auto") or "auto")
+    plain_anchor_max_new_tokens = max(8, int(getattr(args, "plain_anchor_max_new_tokens", 48)))
     contrastive_binding_weight = float(getattr(args, "contrastive_binding_weight", 0.0) or 0.0)
     contrastive_binding_margin = float(getattr(args, "contrastive_binding_margin", 1.5))
     contrastive_binding_prob = float(getattr(args, "contrastive_binding_prob", 0.30))
@@ -1246,9 +1405,19 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         or teacher_kl_temp <= 0.0
     ):
         raise ValueError("--teacher-kl-weight must be finite >= 0 and --teacher-kl-temp must be finite > 0")
-    validate_anchor_args(empty_anchor_weight, irrel_anchor_weight, anchor_prob)
+    validate_anchor_args(
+        empty_anchor_weight,
+        irrel_anchor_weight,
+        anchor_prob,
+        plain_anchor_weight=plain_anchor_weight,
+        plain_anchor_prob=plain_anchor_prob,
+        plain_anchor_teacher=plain_anchor_teacher,
+    )
     need_teacher = (
-        teacher_kl_weight > 0.0 or empty_anchor_weight > 0.0 or irrel_anchor_weight > 0.0
+        teacher_kl_weight > 0.0
+        or empty_anchor_weight > 0.0
+        or irrel_anchor_weight > 0.0
+        or plain_anchor_weight > 0.0
     )
     teacher_src = (getattr(args, "teacher_adapter", "") or "").strip() or init_adapter_meta.get(
         "init_adapter", ""
@@ -1357,13 +1526,87 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     step_kl_losses: List[float] = []
     step_empty_anchor_kls: List[float] = []
     step_irrel_anchor_kls: List[float] = []
+    step_plain_anchor_kls: List[float] = []
     step_binding_losses: List[float] = []
     anchor_applied_count = 0
     empty_anchor_applied = 0
     irrel_anchor_applied = 0
+    plain_anchor_applied = 0
     irrel_sample_hits = 0
     irrel_sample_misses = 0
     binding_applied_count = 0
+    eff_plain_teacher = (
+        ("adapter" if teacher_uses_adapter else "base")
+        if plain_anchor_teacher == "auto"
+        else plain_anchor_teacher
+    )
+    if eff_plain_teacher == "adapter" and not teacher_uses_adapter:
+        raise ValueError("--plain-anchor-teacher adapter requires --teacher-adapter or --init-adapter")
+    plain_anchor_cache: List[Tuple[List[int], List[int]]] = []
+    if plain_anchor_weight > 0.0:
+        assert_plain_anchor_disjoint_from_gencap(BUILTIN_PLAIN_ANCHOR_PROMPTS)
+        print(
+            f"[mkv-lora] Pre-caching {len(BUILTIN_PLAIN_ANCHOR_PROMPTS)} plain-assistant Eq. 11 anchor rollouts "
+            f"(teacher={eff_plain_teacher}, max_new={plain_anchor_max_new_tokens})...",
+            flush=True,
+        )
+        t_pa0 = time.time()
+        controller.set_off()
+        peft_model.eval()
+        use_pa_adapter = (eff_plain_teacher == "adapter") and teacher_uses_adapter
+        try:
+            with torch.no_grad():
+                for pa_prompt in BUILTIN_PLAIN_ANCHOR_PROMPTS:
+                    pa_msgs = [
+                        {"role": "system", "content": PLAIN_ANCHOR_SYSTEM_PROMPT},
+                        {"role": "user", "content": pa_prompt},
+                    ]
+                    try:
+                        pa_txt = tokenizer.apply_chat_template(
+                            pa_msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False
+                        )
+                    except TypeError:
+                        pa_txt = tokenizer.apply_chat_template(
+                            pa_msgs, tokenize=False, add_generation_prompt=True
+                        )
+                    pa_ids = [int(x) for x in tokenizer(pa_txt, add_special_tokens=False).input_ids]
+                    pa_in = torch.tensor([pa_ids], dtype=torch.long, device=device)
+                    pa_mask = torch.ones_like(pa_in)
+                    if use_pa_adapter:
+                        peft_model.set_adapter("teacher")
+                        gen_out = peft_model.generate(
+                            input_ids=pa_in,
+                            attention_mask=pa_mask,
+                            max_new_tokens=plain_anchor_max_new_tokens,
+                            do_sample=False,
+                            pad_token_id=tokenizer.eos_token_id,
+                        )
+                    else:
+                        with peft_model.disable_adapter():
+                            gen_out = peft_model.generate(
+                                input_ids=pa_in,
+                                attention_mask=pa_mask,
+                                max_new_tokens=plain_anchor_max_new_tokens,
+                                do_sample=False,
+                                pad_token_id=tokenizer.eos_token_id,
+                            )
+                    resp_ids = [int(x) for x in gen_out[0, len(pa_ids) :].tolist()]
+                    if resp_ids:
+                        plain_anchor_cache.append((pa_ids, resp_ids))
+        finally:
+            if use_pa_adapter:
+                peft_model.set_adapter("default")
+                for p in trainable_params:
+                    p.requires_grad_(True)
+                for pname, param in peft_model.named_parameters():
+                    if ".teacher." in pname and param.requires_grad:
+                        param.requires_grad_(False)
+            controller.set_off()
+        print(
+            f"[mkv-lora] Pre-cached {len(plain_anchor_cache)}/{len(BUILTIN_PLAIN_ANCHOR_PROMPTS)} "
+            f"plain-anchor rollouts in {time.time() - t_pa0:.1f}s",
+            flush=True,
+        )
     total_valid_microbatches = 0
     skip_reasons: Counter[str] = Counter()
     kept_by_source: Counter[str] = Counter()
@@ -1392,6 +1635,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         accum_empty_kl_count = 0
         accum_irrel_kl_val = 0.0
         accum_irrel_kl_count = 0
+        accum_plain_kl_val = 0.0
+        accum_plain_kl_count = 0
         accum_binding_val = 0.0
         accum_binding_count = 0
         window_attempts = 0
@@ -1732,6 +1977,56 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         finally:
                             controller.set_off()
                             del t_empty_logits
+
+                # True FWEM Eq. 11 plain-assistant general prior anchor (D_general under PLAIN_ANCHOR_SYSTEM_PROMPT).
+                if (
+                    plain_anchor_weight > 0.0
+                    and plain_anchor_cache
+                    and rng.random() < plain_anchor_prob
+                ):
+                    pa_p_ids, pa_r_ids = rng.choice(plain_anchor_cache)
+                    pa_full = pa_p_ids + pa_r_ids
+                    pa_in = torch.tensor([pa_full], dtype=torch.long, device=device)
+                    pa_labels = [-100] * len(pa_p_ids) + list(pa_r_ids)
+                    pa_active = torch.tensor([pa_labels], dtype=torch.long, device=device)[:, 1:] != -100
+                    t_plain_logits = None
+                    use_pa_adapter = (eff_plain_teacher == "adapter") and teacher_uses_adapter
+                    try:
+                        controller.set_off()
+                        peft_model.eval()
+                        try:
+                            with torch.no_grad():
+                                if use_pa_adapter:
+                                    peft_model.set_adapter("teacher")
+                                    tp_out = peft_model(input_ids=pa_in, use_cache=False)
+                                else:
+                                    with peft_model.disable_adapter():
+                                        tp_out = peft_model(input_ids=pa_in, use_cache=False)
+                                t_plain_logits = tp_out.logits.detach()
+                                del tp_out
+                        finally:
+                            if use_pa_adapter:
+                                peft_model.set_adapter("default")
+                                for p in trainable_params:
+                                    p.requires_grad_(True)
+                                for pname, param in peft_model.named_parameters():
+                                    if ".teacher." in pname and param.requires_grad:
+                                        param.requires_grad_(False)
+                        peft_model.train()
+                        controller.set_off()
+                        s_plain_out = peft_model(input_ids=pa_in, use_cache=False)
+                        pk_loss, pk_val = _compute_prior_anchor_kl(
+                            torch, s_plain_out.logits, t_plain_logits, pa_active, temp=teacher_kl_temp
+                        )
+                        if pk_loss is not None and pk_val is not None and math.isfinite(pk_val):
+                            (float(plain_anchor_weight) * pk_loss).backward()
+                            accum_plain_kl_val += pk_val
+                            accum_plain_kl_count += 1
+                            plain_anchor_applied += 1
+                        del s_plain_out, pk_loss
+                    finally:
+                        controller.set_off()
+                        del t_plain_logits, pa_in, pa_active
             finally:
                 controller.set_off()
                 del out, loss, teacher_logits
@@ -1779,6 +2074,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             step_empty_anchor_kls.append(accum_empty_kl_val / float(accum_empty_kl_count))
         if accum_irrel_kl_count > 0:
             step_irrel_anchor_kls.append(accum_irrel_kl_val / float(accum_irrel_kl_count))
+        if accum_plain_kl_count > 0:
+            step_plain_anchor_kls.append(accum_plain_kl_val / float(accum_plain_kl_count))
         if accum_binding_count > 0:
             step_binding_losses.append(accum_binding_val / float(accum_binding_count))
         if completed_steps % args.log_steps == 0 or completed_steps == 1 or completed_steps == max_steps:
@@ -1787,7 +2084,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             print(
                 f"[mkv-lora] step {completed_steps}/{max_steps} loss={mean_loss:.4f} "
                 f"lr={cur_lr:.2e} valid={valid_count}/{grad_accum} spmb={spmb:.2f}s "
-                f"anc(e={empty_anchor_applied},i={irrel_anchor_applied},miss={irrel_sample_misses}) "
+                f"anc(e={empty_anchor_applied},i={irrel_anchor_applied},p={plain_anchor_applied},miss={irrel_sample_misses}) "
                 f"bind={binding_applied_count} skips={dict(skip_reasons.most_common(3))} elapsed={elapsed:.1f}s"
             )
         if args.save_steps > 0 and completed_steps % args.save_steps == 0 and completed_steps < max_steps:
@@ -1864,6 +2161,12 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "anchor_applied_count": anchor_applied_count,
         "empty_anchor_applied": empty_anchor_applied,
         "irrel_anchor_applied": irrel_anchor_applied,
+        "plain_anchor_weight": plain_anchor_weight,
+        "plain_anchor_prob": plain_anchor_prob,
+        "plain_anchor_teacher": eff_plain_teacher if plain_anchor_weight > 0.0 else None,
+        "plain_anchor_cache_size": len(plain_anchor_cache),
+        "plain_anchor_applied": plain_anchor_applied,
+        "mean_plain_anchor_kl": round(sum(step_plain_anchor_kls) / len(step_plain_anchor_kls), 6) if step_plain_anchor_kls else None,
         "irrel_sample_hits": irrel_sample_hits,
         "irrel_sample_misses": irrel_sample_misses,
         "contrastive_binding_weight": contrastive_binding_weight,
@@ -1993,6 +2296,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--irrel-anchor-weight", type=float, default=0.0, help="Optional FWEM Eq. 11 irrelevant-authorized-memory prior anchor KL weight (default 0.0)")
     p.add_argument("--anchor-prob", type=float, default=0.25, help="Probability of applying Eq. 11 anchor terms on eligible non-abstention examples")
     p.add_argument("--empty-anchor-base-teacher", action="store_true", default=False, help="Use disabled frozen base model as empty-memory Eq. 11 anchor teacher while RAG KL keeps --teacher-adapter")
+    p.add_argument("--plain-anchor-weight", type=float, default=0.0, help="True FWEM Eq. 11 plain-assistant general prior anchor KL weight (default 0.0)")
+    p.add_argument("--plain-anchor-prob", type=float, default=0.35, help="Probability of applying plain-assistant Eq. 11 anchor per valid microbatch")
+    p.add_argument("--plain-anchor-teacher", choices=("auto", "adapter", "base"), default="auto", help="Teacher for plain-assistant Eq. 11 anchor (auto uses adapter when --teacher-adapter is set else base)")
+    p.add_argument("--plain-anchor-max-new-tokens", type=int, default=48, help="Max new tokens when pre-caching plain-assistant Eq. 11 anchor rollouts")
     p.add_argument("--contrastive-binding-weight", type=float, default=0.0, help="Wave 7A contrastive evidence-binding loss weight (default 0.0)")
     p.add_argument("--contrastive-binding-margin", type=float, default=1.5, help="Margin gamma for contrastive evidence-binding loss")
     p.add_argument("--contrastive-binding-prob", type=float, default=0.30, help="Probability of applying contrastive binding per eligible microbatch")

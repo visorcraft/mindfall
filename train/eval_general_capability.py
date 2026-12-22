@@ -455,6 +455,50 @@ def bootstrap_ci(values: List[float], n_boot: int = 1000, seed: int = 42) -> Dic
     }
 
 
+_XML_WRAPPER_RE = re.compile(r"^<([a-zA-Z][a-zA-Z0-9_-]*)>(.*?)</\1>$", flags=re.DOTALL)
+
+
+def analyze_format_only_misses(
+    items: List[Dict[str, Any]],
+    per_item: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Read-only diagnostic checking whether failed outputs pass after stripping one HTML/XML tag wrapper.
+
+    Does NOT alter strict pass/fail scores.
+    """
+    by_id = {it["id"]: it for it in items}
+    xml_miss_ids: List[str] = []
+    strict_passed = 0
+    for row in per_item:
+        if row.get("passed"):
+            strict_passed += 1
+            continue
+        iid = row["id"]
+        it = by_id.get(iid)
+        if it is None:
+            continue
+        out = str(row.get("output", ""))
+        m_list = list(re.finditer(r"(FINAL\s*:\s*)([^\n]+)", out, flags=re.IGNORECASE))
+        if m_list:
+            m = m_list[-1]
+            val = m.group(2).strip().strip("`").strip(".").strip()
+            wm = _XML_WRAPPER_RE.fullmatch(val)
+            if wm:
+                unwrapped = out[: m.start(2)] + wm.group(2).strip() + out[m.end(2) :]
+                if bool(it["grader"](unwrapped)):
+                    xml_miss_ids.append(iid)
+                    continue
+        wm_whole = _XML_WRAPPER_RE.fullmatch(out.strip())
+        if wm_whole and bool(it["grader"](wm_whole.group(2).strip())):
+            xml_miss_ids.append(iid)
+    return {
+        "xml_wrapper_miss_count": len(xml_miss_ids),
+        "xml_wrapper_miss_ids": xml_miss_ids,
+        "strict_passed": strict_passed,
+        "strict_plus_xml_wrapper_passed": strict_passed + len(xml_miss_ids),
+    }
+
+
 def score_outputs(items: List[Dict[str, Any]], outputs_by_id: Dict[str, str]) -> Dict[str, Any]:
     per_item: List[Dict[str, Any]] = []
     cat_hits: Counter = Counter()
@@ -485,6 +529,7 @@ def score_outputs(items: List[Dict[str, Any]], outputs_by_id: Dict[str, str]) ->
         "total": len(per_item),
         "by_category": by_category,
         "by_category_counts": {c: f"{cat_hits[c]}/{cat_tot[c]}" for c in sorted(cat_tot.keys())},
+        "diagnostic_format_only_misses": analyze_format_only_misses(items, per_item),
         "per_item": per_item,
     }
 

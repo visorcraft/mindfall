@@ -9287,6 +9287,64 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             self.assertIsNone(k_none)
             self.assertIsNone(v_none)
 
+    def test_gencap_diagnostic_format_only_misses_keeps_strict_score(self) -> None:
+        import eval_general_capability as egc
+
+        items = egc.build_benchmark_items()
+        outputs = {it["id"]: it["sample_good"] for it in items}
+        outputs["cs_02"] = "404\nFINAL: <code>404</code>"
+        outputs["math_02"] = "FINAL: 15"
+        res = egc.score_outputs(items, outputs)
+        # Strict grading is completely unchanged: both cs_02 and math_02 fail.
+        self.assertEqual(res["passed"], 38)
+        self.assertEqual(res["total"], 40)
+        by_id = {r["id"]: r["passed"] for r in res["per_item"]}
+        self.assertFalse(by_id["cs_02"])
+        self.assertFalse(by_id["math_02"])
+        diag = res["diagnostic_format_only_misses"]
+        self.assertEqual(diag["xml_wrapper_miss_count"], 1)
+        self.assertEqual(diag["xml_wrapper_miss_ids"], ["cs_02"])
+        self.assertEqual(diag["strict_passed"], 38)
+        self.assertEqual(diag["strict_plus_xml_wrapper_passed"], 39)
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_plain_anchor_disjoint_from_gencap_and_rejects_leak(self) -> None:
+        import train_approach2_mongrel_kv_lora as t2
+
+        self.assertGreaterEqual(len(t2.BUILTIN_PLAIN_ANCHOR_PROMPTS), 40)
+        t2.assert_plain_anchor_disjoint_from_gencap(t2.BUILTIN_PLAIN_ANCHOR_PROMPTS)
+
+        for leaked in (
+            "Which HTTP status code means 'Not Found'? End with `FINAL: <code>`.",
+            "Write a sentence containing exactly 6 words.",
+            "What is the default TCP port for HTTPS?",
+            "Compute `17 * 23`.",
+        ):
+            with self.assertRaises(ValueError):
+                t2.assert_plain_anchor_disjoint_from_gencap([leaked])
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_plain_anchor_arg_validation(self) -> None:
+        import train_approach2_mongrel_kv_lora as t2
+
+        args = t2.build_arg_parser().parse_args(["--output-dir", "/tmp/unused_mkv"])
+        self.assertEqual(args.plain_anchor_weight, 0.0)
+        self.assertEqual(args.plain_anchor_prob, 0.35)
+        self.assertEqual(args.plain_anchor_teacher, "auto")
+        self.assertEqual(args.plain_anchor_max_new_tokens, 48)
+
+        t2.validate_anchor_args(0.0, 0.0, 0.25, plain_anchor_weight=0.75, plain_anchor_prob=0.5, plain_anchor_teacher="adapter")
+        t2.validate_anchor_args(0.0, 0.0, 0.25, plain_anchor_weight=0.75, plain_anchor_prob=0.5, plain_anchor_teacher="base")
+        for bad in (
+            dict(plain_anchor_weight=-0.1, plain_anchor_prob=0.5, plain_anchor_teacher="auto"),
+            dict(plain_anchor_weight=float("nan"), plain_anchor_prob=0.5, plain_anchor_teacher="auto"),
+            dict(plain_anchor_weight=0.5, plain_anchor_prob=1.2, plain_anchor_teacher="auto"),
+            dict(plain_anchor_weight=0.5, plain_anchor_prob=-0.01, plain_anchor_teacher="auto"),
+            dict(plain_anchor_weight=0.5, plain_anchor_prob=0.5, plain_anchor_teacher="invalid"),
+        ):
+            with self.assertRaises(ValueError):
+                t2.validate_anchor_args(0.0, 0.0, 0.25, **bad)
+
     def test_fwem_fig7_kv_interference_diagnostic(self) -> None:
         import eval_kv_interference as eki
 
