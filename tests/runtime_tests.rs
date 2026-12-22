@@ -3871,3 +3871,159 @@ fn tier1_scip_compact_evidence_and_mkkv_v2_backend_hook() {
     assert!(!post_reqs[1].contains("\"mongrel_kv_v2_b64\""));
     assert!(post_reqs[2].contains("\"mongrel_kv_v2_b64\""));
 }
+
+#[test]
+fn tier2_literal_hints_extraction_and_http_isolation() {
+    use mindfall::protocol::CitedHit;
+    use mindfall::runtime::{extract_authorized_literal_hints, LlamaToken};
+    use mindfall::verifier::TurnEvidenceMap;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::thread;
+
+    // (a) Unit check: deterministic priority, XML skip, >256B skip, <=64 cap.
+    let mut ev = TurnEvidenceMap::new();
+    let long_tok = "a".repeat(300);
+    let mut content = format!(
+        "<mem_result> COBALT-XR7729 authorize_prepared_page_for_turn port 9473 {long_tok} </mem_result>"
+    );
+    for i in 0..80 {
+        content.push_str(&format!(" sym_extra_{i:02}"));
+    }
+    ev.register_hits(&[CitedHit {
+        id: 9473,
+        repo_id: 1,
+        memory_kind: "code".into(),
+        symbol_path: "src/memory_page.rs::authorize_prepared_page_for_turn".into(),
+        valid_from_ts: 100,
+        valid_to_ts: i64::MAX,
+        score: 1.0,
+        content,
+        neighbors: Vec::new(),
+        graph_summary: None,
+    }]);
+    let hints = extract_authorized_literal_hints(&ev);
+    assert_eq!(hints.len(), 64, "must cap at 64 entries");
+    assert_eq!(hints[0], "[mem:9473]");
+    assert_eq!(
+        hints[1],
+        "src/memory_page.rs::authorize_prepared_page_for_turn"
+    );
+    assert!(hints.contains(&"authorize_prepared_page_for_turn".to_string()));
+    assert!(hints.contains(&"memory_page.rs".to_string()));
+    assert!(hints.contains(&"COBALT-XR7729".to_string()));
+    assert!(hints.contains(&"9473".to_string()));
+    assert!(!hints.iter().any(|h| h.starts_with('<') || h.len() > 256));
+
+    // (b) Mock HTTP TriPiBackend: discovers supports_literal_hints, attaches hints, clears on reset/set_chat_history.
+    fn read_http_req(s: &mut std::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut content_len: Option<usize> = None;
+        let mut header_end: Option<usize> = None;
+        loop {
+            let n = s.read(&mut tmp).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let hdr = String::from_utf8_lossy(&buf[..pos]);
+                    for line in hdr.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse::<usize>().ok();
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(he) = header_end {
+                if buf.len() >= he + content_len.unwrap_or(0) {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = thread::spawn(move || {
+        let mut posts = Vec::new();
+        while posts.len() < 3 {
+            let (mut s, _) = listener.accept().unwrap();
+            let req = read_http_req(&mut s);
+            let body = if req.starts_with("GET /v1/models") {
+                r#"{"data":[{"id":"bolt-e4b"}]}"#
+            } else if req.starts_with("GET /health") {
+                r#"{"status":"ok","model":"bolt-e4b","arch":"gemma4","supports_literal_hints":true}"#
+            } else {
+                posts.push(req);
+                r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":1}}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+        posts
+    });
+
+    let mut tripi = TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: "127.0.0.1".into(),
+            port,
+            model_name: String::new(),
+        },
+        server_endpoint: TriPiServerEndpoint::ChatCompletions,
+        system_prompt: None,
+        pin_prefix: true,
+        conversation_id: None,
+        drafter_path: None,
+        drafter_k: None,
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: None,
+        max_tokens_per_step: 64,
+        repeat_penalty: None,
+        effective_context_window: None,
+        extra_cli_args: Vec::new(),
+    });
+    assert!(!tripi.supports_literal_hints());
+    tripi.ensure_capabilities_discovered();
+    assert_eq!(tripi.discovered_supports_literal_hints(), Some(true));
+    assert!(tripi.supports_literal_hints());
+
+    // Request 1: hints attached (and sanitized).
+    tripi.set_literal_hints(vec![
+        String::new(),
+        "x".repeat(257),
+        "[mem:9473]".into(),
+        "COBALT-XR7729".into(),
+        "COBALT-XR7729".into(),
+    ]);
+    tripi.ingest_tokens(&[1 as LlamaToken, 2]).unwrap();
+    while tripi.sample_next_token().unwrap().is_some() {}
+
+    // Request 2: after set_chat_history(), hints MUST be cleared (zero cross-tenant leakage).
+    tripi.set_chat_history(&[], None);
+    tripi.ingest_tokens(&[3, 4]).unwrap();
+    while tripi.sample_next_token().unwrap().is_some() {}
+
+    // Request 3: set hints then reset_kv() -> hints MUST be cleared.
+    tripi.set_literal_hints(vec!["SECRET-LEAK-TEST".into()]);
+    tripi.reset_kv().unwrap();
+    tripi.ingest_tokens(&[5, 6]).unwrap();
+    while tripi.sample_next_token().unwrap().is_some() {}
+
+    let posts = srv.join().unwrap();
+    assert!(posts[0].contains("\"literal_hints\":[\"[mem:9473]\",\"COBALT-XR7729\"]"));
+    assert!(!posts[1].contains("\"literal_hints\""));
+    assert!(!posts[2].contains("\"literal_hints\""));
+    assert!(!posts[2].contains("SECRET-LEAK-TEST"));
+}

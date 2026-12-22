@@ -209,6 +209,12 @@ pub trait LlamaBackend: Send {
     ) -> Result<bool> {
         Ok(false)
     }
+    /// Whether this backend supports per-request tenant-isolated `literal_hints` L2 PLD speculation.
+    fn supports_literal_hints(&self) -> bool {
+        false
+    }
+    /// Replace per-request authorized literal hints for subsequent decode calls in this turn.
+    fn set_literal_hints(&mut self, _hints: Vec<String>) {}
 }
 
 fn current_wall_clock_ns() -> i64 {
@@ -488,6 +494,7 @@ pub struct TriPiBackend {
     discovered_has_fused_topk: Option<bool>,
     discovered_supports_assistant_prefill: Option<bool>,
     discovered_supports_mongrel_kv_v2: Option<bool>,
+    discovered_supports_literal_hints: Option<bool>,
     capabilities_discovered: bool,
     health_discovered: bool,
     discovery_attempted_this_turn: bool,
@@ -508,6 +515,7 @@ pub struct TriPiBackend {
     turn_max_tokens_override: Option<usize>,
     pending_mkkv_v2_b64: Option<String>,
     pending_mkkv_pos_offset: usize,
+    pending_literal_hints: Vec<String>,
 }
 
 impl TriPiBackend {
@@ -531,6 +539,7 @@ impl TriPiBackend {
             discovered_has_fused_topk: None,
             discovered_supports_assistant_prefill: None,
             discovered_supports_mongrel_kv_v2: None,
+            discovered_supports_literal_hints: None,
             capabilities_discovered: false,
             health_discovered: false,
             discovery_attempted_this_turn: false,
@@ -551,6 +560,7 @@ impl TriPiBackend {
             turn_max_tokens_override: None,
             pending_mkkv_v2_b64: None,
             pending_mkkv_pos_offset: 0,
+            pending_literal_hints: Vec::new(),
         }
     }
 
@@ -580,6 +590,10 @@ impl TriPiBackend {
 
     pub fn discovered_supports_mongrel_kv_v2(&self) -> Option<bool> {
         self.discovered_supports_mongrel_kv_v2
+    }
+
+    pub fn discovered_supports_literal_hints(&self) -> Option<bool> {
+        self.discovered_supports_literal_hints
     }
 
     fn discover_capabilities_once(&mut self) {
@@ -616,6 +630,9 @@ impl TriPiBackend {
         }
         if self.discovered_supports_mongrel_kv_v2.is_none() {
             self.discovered_supports_mongrel_kv_v2 = disc.supports_mongrel_kv_v2;
+        }
+        if self.discovered_supports_literal_hints.is_none() {
+            self.discovered_supports_literal_hints = disc.supports_literal_hints;
         }
     }
 
@@ -846,6 +863,9 @@ impl TriPiBackend {
                     if pending_mkkv_off > 0 {
                         payload_obj["mongrel_kv_pos_offset"] = serde_json::json!(pending_mkkv_off);
                     }
+                }
+                if self.supports_literal_hints() && !self.pending_literal_hints.is_empty() {
+                    payload_obj["literal_hints"] = serde_json::json!(self.pending_literal_hints);
                 }
 
                 let addr = format!("{host}:{port}");
@@ -1126,6 +1146,7 @@ struct ServerDiscovery {
     has_fused_topk: Option<bool>,
     supports_assistant_prefill: Option<bool>,
     supports_mongrel_kv_v2: Option<bool>,
+    supports_literal_hints: Option<bool>,
 }
 
 impl ServerDiscovery {
@@ -1136,6 +1157,7 @@ impl ServerDiscovery {
             || self.has_fused_topk.is_some()
             || self.supports_assistant_prefill.is_some()
             || self.supports_mongrel_kv_v2.is_some()
+            || self.supports_literal_hints.is_some()
     }
 }
 
@@ -1176,6 +1198,9 @@ fn discover_server_info(host: &str, port: u16) -> ServerDiscovery {
             .and_then(|v| v.as_bool());
         disc.supports_mongrel_kv_v2 = health
             .get("supports_mongrel_kv_v2")
+            .and_then(|v| v.as_bool());
+        disc.supports_literal_hints = health
+            .get("supports_literal_hints")
             .and_then(|v| v.as_bool());
     }
     if disc.model_id.is_none() {
@@ -1325,6 +1350,7 @@ impl LlamaBackend for TriPiBackend {
         self.step_count = 0;
         self.pending_mkkv_v2_b64 = None;
         self.pending_mkkv_pos_offset = 0;
+        self.pending_literal_hints.clear();
         Ok(())
     }
 
@@ -1352,6 +1378,7 @@ impl LlamaBackend for TriPiBackend {
         self.step_count = 0;
         self.pending_mkkv_v2_b64 = None;
         self.pending_mkkv_pos_offset = 0;
+        self.pending_literal_hints.clear();
         if let Some(cid) = conversation_id.filter(|s| !s.is_empty()) {
             self.session_conversation_id = cid.to_string();
         }
@@ -1419,6 +1446,113 @@ impl LlamaBackend for TriPiBackend {
         self.pending_mkkv_pos_offset = page.pos_offset();
         Ok(true)
     }
+
+    fn supports_literal_hints(&self) -> bool {
+        self.discovered_supports_literal_hints == Some(true)
+    }
+
+    fn set_literal_hints(&mut self, hints: Vec<String>) {
+        self.pending_literal_hints = sanitize_literal_hints(hints);
+    }
+}
+
+const MAX_LITERAL_HINTS: usize = 64;
+const MAX_LITERAL_HINT_BYTES: usize = 256;
+
+fn sanitize_literal_hints(hints: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for h in hints {
+        if h.is_empty() || h.len() > MAX_LITERAL_HINT_BYTES {
+            continue;
+        }
+        if seen.insert(h.clone()) {
+            out.push(h);
+            if out.len() >= MAX_LITERAL_HINTS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Extract deterministic, authorized literal hints (citations, paths, and exact technical
+/// identifiers) strictly from the turn-local authorized `TurnEvidenceMap` for L2 PLD
+/// speculative decoding on capable backends (`tripi-server`).
+pub fn extract_authorized_literal_hints(evidence_map: &TurnEvidenceMap) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut push = |cand: &str| -> bool {
+        if out.len() >= MAX_LITERAL_HINTS {
+            return false;
+        }
+        if cand.is_empty() || cand.len() > MAX_LITERAL_HINT_BYTES {
+            return true;
+        }
+        if seen.insert(cand.to_string()) {
+            out.push(cand.to_string());
+        }
+        out.len() < MAX_LITERAL_HINTS
+    };
+
+    // 1. Exact [mem:<id>] citation tags first.
+    for entry in evidence_map.entries() {
+        let cite = format!("[mem:{}]", entry.memory_id);
+        if !push(&cite) {
+            return out;
+        }
+    }
+    // 2. Authorized symbol_path (and trailing basename/symbol segment if distinct).
+    for entry in evidence_map.entries() {
+        let sp = entry.symbol_path.trim();
+        if !sp.is_empty() {
+            if !push(sp) {
+                return out;
+            }
+            if let Some(tail) = sp.rsplit("::").next().filter(|t| *t != sp && !t.is_empty()) {
+                if !push(tail) {
+                    return out;
+                }
+            }
+            if let Some(file_part) = sp
+                .split("::")
+                .next()
+                .and_then(|p| p.rsplit('/').next())
+                .filter(|f| *f != sp && !f.is_empty())
+            {
+                if !push(file_part) {
+                    return out;
+                }
+            }
+        }
+    }
+    // 3. Exact technical symbols/identifiers from authorized entry content.
+    for entry in evidence_map.entries() {
+        for raw_tok in entry.content.split_whitespace() {
+            // Skip XML/control tags like <mem_result>, </mem_query>.
+            if raw_tok.starts_with('<') || raw_tok.ends_with('>') {
+                continue;
+            }
+            let tok = raw_tok.trim_matches(|c: char| {
+                !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '/' | '.'))
+            });
+            let tok = tok.trim_end_matches(['.', ':', '-', '/']);
+            let tok = tok.trim_start_matches(['.', ':', '-', '/']);
+            if tok.len() < 4 || tok.len() > 128 {
+                continue;
+            }
+            let has_alpha = tok.bytes().any(|b| b.is_ascii_alphabetic());
+            let has_digit = tok.bytes().any(|b| b.is_ascii_digit());
+            let all_digits = tok.bytes().all(|b| b.is_ascii_digit());
+            let has_sep =
+                tok.contains('_') || tok.contains('-') || tok.contains("::") || tok.contains('/');
+            if (has_sep || (has_alpha && has_digit) || (all_digits && tok.len() >= 4)) && !push(tok)
+            {
+                return out;
+            }
+        }
+    }
+    out
 }
 
 fn encode_base64_rfc4648(input: &[u8]) -> String {
@@ -1987,6 +2121,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let has_write_intent = !self.config.strict_write_intent || prompt_has_write_intent(prompt);
         let prompt_mut_intent = prompt_has_write_intent(prompt);
         let prompt_temporal_or_mh = prompt_is_temporal_or_multi_hop(prompt);
+        self.backend.set_literal_hints(Vec::new());
         let prompt_audit_req =
             self.config.verify_post_generation || prompt_requires_audit_trail(prompt);
         let (init_top_prob, init_p_null) = match latent_signals {
@@ -2411,6 +2546,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                         }
                                     }
                                     evidence_map.register_hits(hits);
+                                }
+                                if self.backend.supports_literal_hints() {
+                                    self.backend.set_literal_hints(
+                                        extract_authorized_literal_hints(&evidence_map),
+                                    );
                                 }
                                 let xml = compact_xml_override.unwrap_or_else(|| {
                                     if self.config.enable_ordinal_aliases {
