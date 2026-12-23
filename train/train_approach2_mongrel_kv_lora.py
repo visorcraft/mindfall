@@ -1139,6 +1139,9 @@ def apply_distractor_page_dropout(
     joined = "\n".join(kept_blocks)
     if "<mem_result" in doc_txt.lower():
         spans = find_mem_result_char_spans(doc_txt)
+        if len(spans) > 1:
+            # Fail closed on multi-envelope documents rather than folding later envelopes into spans[0].
+            return doc_txt, 0
         if spans:
             s0, e0 = spans[0]
             env = doc_txt[s0:e0]
@@ -1249,8 +1252,11 @@ def build_counterfactual_sibling_pair(
     """
     if not doc_txt or not answer:
         return None
-    doc_lits = set(_BINDING_LITERAL_RE.findall(doc_txt))
-    ans_lits = [lit for lit in _BINDING_LITERAL_RE.findall(answer) if lit in doc_lits]
+    strip_tags_re = re.compile(r"\[/?mem:[^\]]*\]")
+    doc_body = strip_tags_re.sub(" ", doc_txt)
+    ans_body = strip_tags_re.sub(" ", answer)
+    doc_lits = set(_BINDING_LITERAL_RE.findall(doc_body))
+    ans_lits = [lit for lit in _BINDING_LITERAL_RE.findall(ans_body) if lit in doc_lits]
     if not ans_lits:
         return None
     # Prefer the longest shared literal so swaps carry high semantic specificity.
@@ -1259,8 +1265,24 @@ def build_counterfactual_sibling_pair(
     if not lit_b or lit_b == lit_a:
         return None
     pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(lit_a)}(?![A-Za-z0-9_])")
-    doc_neg, n_doc = pat.subn(lit_b, doc_txt)
-    ans_neg, n_ans = pat.subn(lit_b, answer)
+    # Never mutate digits inside [mem:ID] / [/mem:ID] headers or citations.
+    def _sub_outside_mem_tags(text: str) -> Tuple[str, int]:
+        parts: List[str] = []
+        last = 0
+        count = 0
+        for m in strip_tags_re.finditer(text):
+            seg, n = pat.subn(lit_b, text[last : m.start()])
+            parts.append(seg)
+            parts.append(m.group(0))
+            count += n
+            last = m.end()
+        tail, n = pat.subn(lit_b, text[last:])
+        parts.append(tail)
+        count += n
+        return "".join(parts), count
+
+    doc_neg, n_doc = _sub_outside_mem_tags(doc_txt)
+    ans_neg, n_ans = _sub_outside_mem_tags(answer)
     if n_doc == 0 or n_ans == 0 or doc_neg == doc_txt or ans_neg == answer:
         return None
     return doc_neg, ans_neg, lit_a, lit_b

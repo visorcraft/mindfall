@@ -11653,6 +11653,46 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertEqual(bple.parse_args([]).corpus_version, "v1")
         self.assertEqual(bple.parse_args(["--corpus-version", "v2"]).corpus_version, "v2")
 
+    def test_r4_t3_multi_envelope_and_cf_mem_tag_protection(self) -> None:
+        """R4 audit fixes: T3 fails closed on multi-envelope docs; CF swaps never mutate [mem:ID] tags."""
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("torch not installed")
+        import random
+        import train_approach2_mongrel_kv_lora as mkv
+
+        multi_env = (
+            '<mem_result count="2">\n'
+            "[mem:10] alpha fact [/mem:10]\n"
+            "[mem:20] beta distractor [/mem:20]\n"
+            "</mem_result>\n"
+            '<mem_result count="1">\n'
+            "[mem:30] gamma distractor [/mem:30]\n"
+            "</mem_result>"
+        )
+        out_doc, dropped = mkv.apply_distractor_page_dropout(
+            multi_env, "Answer per [mem:10]: alpha fact", random.Random(0), 1.0
+        )
+        self.assertEqual(dropped, 0)
+        self.assertEqual(out_doc, multi_env)
+
+        id_only_doc = "[mem:61099] The widget color is crimson [/mem:61099]"
+        id_only_ans = "According to [mem:61099], the widget color is crimson."
+        self.assertIsNone(mkv.build_counterfactual_sibling_pair(id_only_doc, id_only_ans, random.Random(7)))
+
+        val_doc = "[mem:61099] Server port is 61099 [/mem:61099]"
+        val_ans = "Per [mem:61099], the port is 61099."
+        pair = mkv.build_counterfactual_sibling_pair(val_doc, val_ans, random.Random(7))
+        self.assertIsNotNone(pair)
+        doc_neg, ans_neg, lit_a, lit_b = pair
+        self.assertEqual(lit_a, "61099")
+        self.assertIn("[mem:61099]", doc_neg)
+        self.assertIn("[/mem:61099]", doc_neg)
+        self.assertIn(f"port is {lit_b}", doc_neg)
+        self.assertIn("[mem:61099]", ans_neg)
+        self.assertIn(f"port is {lit_b}", ans_neg)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
