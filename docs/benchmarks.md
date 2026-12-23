@@ -1271,4 +1271,37 @@ Following the NexKV transferability review (`arXiv:2612.33383`), closed the in-r
 - **`opencode` Runtime/Training Fixes Landed (`T1`, `T4`, `E1`, `R5`, `M5`, `X2`, `R6`, `R4`, `R2`, `R3`, `R10`) + Open Critical Finding `C1`:**
   - Training/eval: **`T4`** added 4 missing abstention phrases to `_is_abstention_example`; **`T1`** `apply_distractor_page_dropout` protects uncited blocks sharing `>= 2` answer tokens and updates `<mem_result count="...">`; **`E1`** fail-closed `--suite2-layer-bits` scope check (`183` Python tests OK, `skipped=74`).
   - Runtime: **`R5`** non-fatal `touch_memory_stats_batch` warning; **`M5`** fail-closed oversized `prepare_page` before `prefix_index.insert` + text-retrieval fallback for auto-resolve only; **`X2`** `resolve_kv_page_from_store` uses `extract_last_user_query_for_retrieval(prompt)`; **`R6`** write-intent and temporal/multi-hop routing evaluate latest user turn; **`R4`** `TriPiBackend.last_finish_reason` propagated via `RuntimeTurnOutput.finish_reason` into `--serve`; **`R2`** `conv_id` scoped as `p{principal_id}:{cid}`; **`R3`** `--kv-expected-{model,tokenizer,adapter}-fp` wired into all 4 runtime builders; **`R10`** `"enable_thinking": false` on `TriPiMode::Server` `/v1/completions` only (`LlamaServer` stays clean). Verified `cargo fmt --check`, both `clippy` passes (`-D warnings`), `cargo test --all-targets` (`lib 39/39`, `mindfall_bench_retrieval 12/12`, `runtime_tests 49/49`, `trust_ring_tests 10/10`).
-  - **Open critical `C1` (not modified yet — awaits user decision before rebuilding locked corpus):** `data_scripts/p2_common.py:174-197` truncates every window at `1,800` chars without continuation, silently dropping most of long `LongMemEval` / `MemoryAgentBench` sessions before indexing. Rebuilding the locked corpus resets all baselines.
+  - **Open critical `C1` (not modified yet — awaits user decision before rebuilding locked corpus):** `data_scripts/p2_common.py:174-197` truncates every window at `1,800` chars without continuation (`52,102/59,327 = 87.8%` of `longmemeval_s`, `1,470/1,704 = 86.3%` of `memoryagentbench`, `703/720 = 97.6%` of `formal_papers`, `712/812 = 87.7%` of `git_evolution`). Rebuilding the locked corpus resets all baselines.
+
+### 5.21 G4 `W9B_2` Layer-23-Q8 Breakthrough (`0.2917`), 4-CLI Root Causes, Wave 10A & Lineage-Hop Ablation (`2026-12-23`)
+
+- **Colab 96 GB Blackwell G4 `w9b_2_w7b_l23q8_t1_t3` (`eval_suite2_120q_tiered`, `120/120` FINAL, `gencap=36/40`, `Suite 1` `0` leaks, `inv=0.0`):**
+
+| Arm (`w9b_2`, `120/120` `tiered_v1`) | `sym_f1` | `ans_f1` | `abs` (`fp / fn`) |
+|---|---:|---:|---|
+| `arm0_mem_off` | `0.0099` | `0.1334` | `0.6667` (`39 / 1`) |
+| `arm1_prompt_text_rag` | `0.2680` | `0.2807` | `0.9417` (`7 / 0`) |
+| `arm2_bf16` / `arm4_dual_channel` | `0.2736` | `0.2855` | `0.9667` (`3 / 1`) |
+| `arm5_l5_11q8_l17_23q4` (old Q4-L23) | `0.2913` | `0.2775` | `0.9667` (`3 / 1`) |
+| `arm5_l23q8_restq4` | `0.2794` | `0.2863` | `0.9750` (`2 / 1`) |
+| `arm5_l17_23q8_l5_11q4` | `0.2735` | `0.2900` | `0.9667` (`3 / 1`) |
+| **`arm5_l5_23q8_l11_17q4` (L23-Q8 equal-byte)** | `0.2794` | **`0.2917`** | **`0.9667`** (`3 / 1`) |
+
+  - Protecting Layer 23 at Q8 at identical `5,632 B/tok` lifted `ans_f1` **`+0.0142`** over `l5_11q8_l17_23q4` (`0.2775 -> 0.2917`), beating both **`bf16` (`+0.0062`)** and **prompt-text RAG (`+0.0110`)**.
+- **Trace-grounded 4-CLI root-cause audit (`mcode`, `opencode`, `kimi`, `grok`):**
+  1. **Self-inflicted SFT preamble tax:** `data_scripts/build_p2_approach1_sft.py:648-659` CE-supervises `"According to [mem:X], the answer is: {a}"` and `"Resolving conflicting facts from [mem:X], the latest valid answer is: {a}"` (`396/396` matched in `p4_approach1_sft_v4_train.jsonl.gz`: `320` `pat1`, `76` `pat2`, `0` unmatched). On bag-F1 precision, 1-word answers drop from `1.000 -> 0.2857` (and `id=74` dropped `1.000 -> 0.762`). Fixed opt-in for MongrelKV only via `--concise-answer-targets` (`6181db5`, verified on real H100 `SFT_TRAIN`: `concise_targets_applied=396`) + `--suite2-ban-verbose-preamble` + position-0 `logit_bias_fn` fix (`approach2_p58_mongrel_kv.py:1113`).
+  2. **Single-row Layer-23 glitch:** On `W9A_2` `memoryagentbench`, `id=72` alone scored `bf16=1.000`, `l23q8=1.000`, `l5_11q8=0.000` (bare `[mem:61099]`), costing `-0.050` on `memoryagentbench` (`-0.0083` overall).
+  3. **`Conflict_Resolution` 1-doc bug & `14/20` MAB `FALLBK` `gold_ids`:** `build_p2_approach1_sft.py:644-646` constructs `Conflict_Resolution` rows with only 1 document (`_fmt_result([one_doc])`), and `build_p2_locked_eval.py:577` fell back to chunk `0` (`L1-45`) on `14/20` `memoryagentbench` rows (`id=73` `'Zamenhof'` actually sits in `61259`, `id=61` `'Walloon'` in `61161`).
+  4. **Offline sanitizer gap & `swe` cap hits:** Rust `sanitize_kv_turn_output` (`src/literal_handoff.rs:829-848`) is not called in `train/`, and `swe` hits `cap256` on `14–15/20` queries (`avg_gen = 245.7` tok, `-0.109` vs RAG on oracle).
+- **Offline pure-Rust `--lineage-hop 0/1/2` ablation (`R5_excerpt_win_3`, `reuse-db`, `tiered_budget=2048`) — `NO-GO` for default `hop > 0`:**
+
+| Run | `gold_in_2048` | `ans_tok` | `sym_vis` | `h1/2-8/m` | `ovf` | `for/git/lme/mab/per/swe` |
+|---|---:|---:|---:|---|---:|---|
+| **`r5_lin_hop0` (keep)** | **`79/118`** | **`0.7496`** | **`0.6600`** | `49/30/39` | `0` | `20/20/ 9/ 5/13/12` |
+| `r5_lin_hop1` | `73/118` (`-6`) | `0.7493` | `0.6544` | `49/24/45` | `0` | `20/20/ 5/ 5/13/10` |
+| `r5_lin_hop2` | `72/118` (`-7`) | `0.7504` | `0.6562` | `49/23/46` | `0` | `20/20/ 5/ 5/13/ 9` |
+
+  - Displacing ranks `#5..#8` with adjacent lineage siblings hurt `longmemeval_s` (`9 -> 5`) and `swe` (`12 -> 10/9`) while recovering `0` `memoryagentbench` rows (`5 -> 5`). Keep default `--lineage-hop 0`.
+- **Dual-GPU Wave 10A queues live (zero interruption to active jobs):**
+  - **Nebius H100:** `wave9c_h100` (`eval120_f2_r5win3` → `W9A_4`/`W9A_5`) → `wave10a_h100` (`eval120_w9a2_ng6_nopre` → `w10a_1_concise_l5_23q8_t1_t3`, `r5`, `r5_ng6`, `r5_rev`).
+  - **Colab G4:** `w9b_2` `eval120_sharp` → `w9b_3` → `run_g4_wave10a_after_w9b.sh` (`eval120_w9b2_ng6_nopre` → `w10a_g4_concise_w9b2` warm-started from `w9b_2` `0.2917`).

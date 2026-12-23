@@ -99,7 +99,7 @@ struct EvalQuery {
     expected_answer: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct ExportedHit {
     id: i64,
     tenant_id: i64,
@@ -1180,6 +1180,8 @@ fn main() {
     let mut passage_rrf = false;
     let mut max_excerpt_windows: usize = 1;
     let mut adaptive_excerpt_budget = false;
+    let mut lineage_hop: usize = 0;
+    let mut pack_order: String = "forward".to_string();
 
     let mut i = 1;
     while i < args.len() {
@@ -1322,6 +1324,27 @@ fn main() {
             "--adaptive-excerpt-budget" => {
                 adaptive_excerpt_budget = true;
             }
+            "--lineage-hop" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --lineage-hop");
+                    process::exit(2);
+                }
+                lineage_hop = args[i].parse().expect("invalid --lineage-hop");
+                assert!(lineage_hop <= 2, "--lineage-hop must be in 0..=2");
+            }
+            "--pack-order" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --pack-order");
+                    process::exit(2);
+                }
+                pack_order = args[i].clone();
+                assert!(
+                    matches!(pack_order.as_str(), "forward" | "boundary_last" | "u_shape"),
+                    "--pack-order must be forward|boundary_last|u_shape"
+                );
+            }
             other => {
                 eprintln!("unknown arg: {other}");
                 process::exit(2);
@@ -1412,6 +1435,11 @@ fn main() {
             .filter(|r| r.id > 0)
             .map(|r| (r.id, r))
             .collect();
+        let (lineage_seqs, id_to_lineage) = if lineage_hop > 0 {
+            build_lineage_index(&corpus)
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
         let base_weights = RetrieverWeights {
             dense: dense_weight,
             sparse: sparse_weight,
@@ -1670,6 +1698,21 @@ fn main() {
                     .take(export_top_k)
                     .collect(),
             };
+            let ranked_pairs: Vec<(i64, f64)> = if lineage_hop > 0 {
+                expand_ranked_with_lineage_hops(
+                    ranked_pairs,
+                    &lineage_seqs,
+                    &id_to_lineage,
+                    &corpus_by_id,
+                    q.tenant_id.unwrap_or(1),
+                    q.repo_id,
+                    q.as_of_ts,
+                    lineage_hop,
+                    export_top_k,
+                )
+            } else {
+                ranked_pairs
+            };
             let sharp_pruned =
                 should_prune_sharp_top_k(&q.query_text, &ranked_pairs, &corpus_by_id, sharp_top_k);
             let ranked_pairs: Vec<(i64, f64)> = if sharp_pruned {
@@ -1785,6 +1828,9 @@ fn main() {
                         score: score_map.get(&id).copied().unwrap_or(sc),
                     });
                 }
+            }
+            if pack_order != "forward" {
+                reorder_packed_hits(&mut hits, &mut hit_ids, &pack_order);
             }
             let domain = q.domain.clone().unwrap_or_else(|| "unknown".into());
             let is_answerable = !q.abstain.unwrap_or(false) && !q.gold_ids.is_empty();
@@ -2063,6 +2109,8 @@ fn main() {
             "passage_rrf": passage_rrf,
             "max_excerpt_windows": max_excerpt_windows,
             "adaptive_excerpt_budget": adaptive_excerpt_budget,
+            "lineage_hop": lineage_hop,
+            "pack_order": pack_order,
             "queries": queries.len(),
             "top_k": export_top_k,
             "compact_hit_tokens": compact_hit_tokens,
@@ -2512,6 +2560,159 @@ fn bench_fresh_reads(db_path: &Path, corpus: &[CorpusRow]) -> Vec<FreshReadBench
     out
 }
 
+fn lineage_prefix_key(symbol_path: &str) -> &str {
+    symbol_path
+        .split_once(":L")
+        .map_or(symbol_path, |(prefix, _)| prefix)
+}
+
+type LineageKey = (i64, i64, String);
+type LineageIndex = (HashMap<LineageKey, Vec<i64>>, HashMap<i64, LineageKey>);
+
+fn build_lineage_index(corpus: &[CorpusRow]) -> LineageIndex {
+    let mut seqs: HashMap<(i64, i64, String), Vec<i64>> = HashMap::new();
+    let mut rev: HashMap<i64, (i64, i64, String)> = HashMap::new();
+    for r in corpus {
+        if r.id <= 0 {
+            continue;
+        }
+        let lin = lineage_prefix_key(&r.symbol_path);
+        if lin.is_empty() {
+            continue;
+        }
+        let key = (r.tenant_id, r.repo_id, lin.to_string());
+        seqs.entry(key.clone()).or_default().push(r.id);
+        rev.insert(r.id, key);
+    }
+    for ids in seqs.values_mut() {
+        ids.sort_unstable();
+        ids.dedup();
+    }
+    (seqs, rev)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_ranked_with_lineage_hops(
+    ranked: Vec<(i64, f64)>,
+    seqs: &HashMap<LineageKey, Vec<i64>>,
+    id_to_lineage: &HashMap<i64, LineageKey>,
+    corpus_by_id: &HashMap<i64, &CorpusRow>,
+    tenant_id: i64,
+    repo_id: Option<i64>,
+    as_of_ts: Option<i64>,
+    hop: usize,
+    top_k: usize,
+) -> Vec<(i64, f64)> {
+    if hop == 0 || ranked.is_empty() || top_k <= 2 {
+        return ranked;
+    }
+    let keep_head = ranked.len().min(4).min(top_k);
+    let mut seen: HashSet<i64> = ranked.iter().take(keep_head).map(|(id, _)| *id).collect();
+    let mut out: Vec<(i64, f64)> = ranked.iter().take(keep_head).copied().collect();
+    let mut neighbors: Vec<(i64, f64)> = Vec::new();
+    for (seed_idx, &(seed_id, seed_sc)) in ranked.iter().take(keep_head).enumerate() {
+        let Some(key) = id_to_lineage.get(&seed_id) else {
+            continue;
+        };
+        if key.0 != tenant_id || repo_id.is_some_and(|rid| key.1 != rid) {
+            continue;
+        }
+        let Some(seq) = seqs.get(key) else {
+            continue;
+        };
+        if seq.len() <= 1 {
+            continue;
+        }
+        let Ok(pos) = seq.binary_search(&seed_id) else {
+            continue;
+        };
+        for dist in 1..=hop {
+            for cand_pos in [pos.checked_sub(dist), pos.checked_add(dist)]
+                .into_iter()
+                .flatten()
+            {
+                if cand_pos >= seq.len() {
+                    continue;
+                }
+                let nid = seq[cand_pos];
+                if seen.contains(&nid) {
+                    continue;
+                }
+                let Some(rec) = corpus_by_id.get(&nid) else {
+                    continue;
+                };
+                if rec.tenant_id != tenant_id
+                    || repo_id.is_some_and(|rid| rec.repo_id != rid)
+                    || rec.state != "active"
+                {
+                    continue;
+                }
+                if let Some(ts) = as_of_ts {
+                    if rec.valid_from_ts > ts || rec.valid_to_ts <= ts {
+                        continue;
+                    }
+                }
+                seen.insert(nid);
+                let dec = seed_sc * (0.95 - 0.05 * ((dist + seed_idx).min(6) as f64));
+                neighbors.push((nid, dec));
+            }
+        }
+    }
+    // Insert up to (top_k - keep_head) lineage neighbors first, then backfill from remaining originals.
+    for (nid, sc) in neighbors {
+        if out.len() >= top_k {
+            break;
+        }
+        out.push((nid, sc));
+    }
+    for (id, sc) in ranked.into_iter().skip(keep_head) {
+        if out.len() >= top_k {
+            break;
+        }
+        if seen.insert(id) {
+            out.push((id, sc));
+        }
+    }
+    out
+}
+
+fn reorder_packed_hits(hits: &mut Vec<ExportedHit>, hit_ids: &mut Vec<i64>, pack_order: &str) {
+    match pack_order {
+        "boundary_last" => {
+            hits.reverse();
+            hit_ids.reverse();
+        }
+        "u_shape" => {
+            let mut ordered_hits = Vec::with_capacity(hits.len());
+            let mut ordered_ids = Vec::with_capacity(hit_ids.len());
+            let mut idx = 1usize;
+            while idx < hits.len() {
+                ordered_hits.push(hits[idx].clone());
+                ordered_ids.push(hit_ids[idx]);
+                idx += 2;
+            }
+            let mut odd_idx = if hits.len().is_multiple_of(2) {
+                hits.len().saturating_sub(2)
+            } else {
+                hits.len().saturating_sub(1)
+            };
+            if !hits.is_empty() {
+                loop {
+                    ordered_hits.push(hits[odd_idx].clone());
+                    ordered_ids.push(hit_ids[odd_idx]);
+                    if odd_idx < 2 {
+                        break;
+                    }
+                    odd_idx -= 2;
+                }
+            }
+            *hits = ordered_hits;
+            *hit_ids = ordered_ids;
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2787,5 +2988,97 @@ mod tests {
             "miss"
         );
         assert_eq!(classify_gold_hit_rank(&[1, 2, 3], &gold), "miss");
+    }
+
+    #[test]
+    fn lineage_hop_and_pack_order_preserve_top_hits_and_auth() {
+        let mk = |id: i64, tenant_id: i64, repo_id: i64, sp: &str| CorpusRow {
+            id,
+            tenant_id,
+            repo_id,
+            state: "active".into(),
+            memory_kind: "note".into(),
+            origin_lineage_id: Some(id),
+            symbol_path: sp.into(),
+            content: format!("body {id}"),
+            valid_from_ts: 100,
+            valid_to_ts: i64::MAX,
+            ingested_at: 100,
+            superseded_by: None,
+        };
+        let corpus = vec![
+            mk(10, 1, 1, "docA:L1-40"),
+            mk(11, 1, 1, "docA:L35-75"),
+            mk(12, 1, 1, "docA:L70-110"),
+            mk(13, 2, 1, "docA:L110-150"), // wrong tenant must never expand
+            mk(20, 1, 1, "docB:L1-40"),
+            mk(21, 1, 1, "docC:L1-40"),
+            mk(22, 1, 1, "docD:L1-40"),
+            mk(23, 1, 1, "docE:L1-40"),
+        ];
+        let by_id: HashMap<i64, &CorpusRow> = corpus.iter().map(|r| (r.id, r)).collect();
+        let (seqs, rev) = build_lineage_index(&corpus);
+        let ranked = vec![(10, 1.0), (20, 0.9), (21, 0.8), (22, 0.7), (23, 0.6)];
+        let exp1 = expand_ranked_with_lineage_hops(
+            ranked.clone(),
+            &seqs,
+            &rev,
+            &by_id,
+            1,
+            Some(1),
+            Some(200),
+            1,
+            6,
+        );
+        let ids1: Vec<i64> = exp1.iter().map(|(id, _)| *id).collect();
+        assert_eq!(&ids1[..4], &[10, 20, 21, 22]);
+        assert!(
+            ids1.contains(&11),
+            "hop=1 must include docA sibling 11: {ids1:?}"
+        );
+        assert!(
+            !ids1.contains(&12),
+            "hop=1 must not jump 2 hops to 12: {ids1:?}"
+        );
+        assert!(
+            !ids1.contains(&13),
+            "cross-tenant 13 must never leak: {ids1:?}"
+        );
+
+        let exp2 = expand_ranked_with_lineage_hops(
+            ranked,
+            &seqs,
+            &rev,
+            &by_id,
+            1,
+            Some(1),
+            Some(200),
+            2,
+            6,
+        );
+        let ids2: Vec<i64> = exp2.iter().map(|(id, _)| *id).collect();
+        assert!(ids2.contains(&11) && ids2.contains(&12));
+        assert!(!ids2.contains(&13));
+
+        let mut hit_ids = vec![1, 2, 3, 4, 5];
+        let mut hits: Vec<ExportedHit> = hit_ids
+            .iter()
+            .map(|&id| ExportedHit {
+                id,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                symbol_path: format!("s{id}"),
+                content: format!("c{id}"),
+                valid_from_ts: 1,
+                valid_to_ts: i64::MAX,
+                score: 1.0,
+            })
+            .collect();
+        reorder_packed_hits(&mut hits, &mut hit_ids, "boundary_last");
+        assert_eq!(hit_ids, vec![5, 4, 3, 2, 1]);
+        reorder_packed_hits(&mut hits, &mut hit_ids, "boundary_last");
+        reorder_packed_hits(&mut hits, &mut hit_ids, "u_shape");
+        assert_eq!(hit_ids, vec![2, 4, 5, 3, 1]);
     }
 }

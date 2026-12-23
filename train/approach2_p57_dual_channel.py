@@ -3211,6 +3211,7 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
     rep_pen = float(getattr(args, "suite2_repetition_penalty", 1.0))
     no_rep_ngram = int(getattr(args, "suite2_no_repeat_ngram_size", 0) or 0)
     ban_proto_echo = bool(getattr(args, "suite2_ban_protocol_echo", False))
+    ban_verbose_preamble = bool(getattr(args, "suite2_ban_verbose_preamble", False))
     try:
         from approach2_p58_mongrel_kv import (
             set_default_ban_protocol_echo_prefix_ids,
@@ -3226,14 +3227,18 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
         )
     set_default_repetition_penalty(rep_pen)
     set_default_no_repeat_ngram_size(no_rep_ngram)
+    banned_prefixes: List[List[int]] = []
     if ban_proto_echo:
-        echo_seqs = [
+        banned_prefixes.extend(
             tokenizer(pfx, add_special_tokens=False).input_ids
             for pfx in ("<mem_result", "<mem_query", "\n<mem_result", "\n<mem_query")
-        ]
-        set_default_ban_protocol_echo_prefix_ids([s for s in echo_seqs if s])
-    else:
-        set_default_ban_protocol_echo_prefix_ids(())
+        )
+    if ban_verbose_preamble:
+        for pfx in ("According", " According", "Resolving", " Resolving"):
+            ids = tokenizer(pfx, add_special_tokens=False).input_ids
+            if ids:
+                banned_prefixes.append([int(ids[0])])
+    set_default_ban_protocol_echo_prefix_ids([s for s in banned_prefixes if s])
     for p in base_model.parameters():
         p.requires_grad_(False)
     d_model = int(getattr(getattr(cfg, "text_config", cfg), "hidden_size", 2560))
@@ -3409,6 +3414,7 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
                 "repetition_penalty": rep_pen,
                 "no_repeat_ngram_size": no_rep_ngram,
                 "ban_protocol_echo": ban_proto_echo,
+                "ban_verbose_preamble": ban_verbose_preamble,
                 "dataset_sha256": (
                     hashlib.sha256(Path(args.locked_eval).read_bytes()).hexdigest()
                     if Path(args.locked_eval).is_file()
@@ -3622,6 +3628,7 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
                 "repetition_penalty": rep_pen,
                 "no_repeat_ngram_size": no_rep_ngram,
                 "ban_protocol_echo": ban_proto_echo,
+                "ban_verbose_preamble": ban_verbose_preamble,
                 "dataset_sha256": (
                     hashlib.sha256(Path(args.locked_eval).read_bytes()).hexdigest()
                     if Path(args.locked_eval).is_file()
@@ -3672,6 +3679,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite2-repetition-penalty", type=float, default=1.0, help="Opt-in greedy repetition penalty over generated tokens (1.0 = disabled; recorded in provenance)")
     p.add_argument("--suite2-no-repeat-ngram-size", type=int, default=0, help="Opt-in greedy no-repeat n-gram size (0 = disabled, or >= 2; recorded in provenance)")
     p.add_argument("--suite2-ban-protocol-echo", action="store_true", help="Opt-in ban on <mem_result / <mem_query echo prefixes at turn start (recorded in provenance)")
+    p.add_argument("--suite2-ban-verbose-preamble", action="store_true", help="Opt-in Wave 10 ban on verbose position-0 preambles (According / Resolving) during Suite 2 greedy decode (recorded in provenance)")
     p.add_argument("--retrieval-manifest", default="", help="Optional Rust-exported JSONL retrieval manifest from mindfall_bench_retrieval --export-manifest (skips Python BM25/embedder)")
     p.add_argument("--pocket-ckpt", default="")
     p.add_argument("--reader-ckpt", default="")

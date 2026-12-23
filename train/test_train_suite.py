@@ -11426,6 +11426,28 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
                 [a.option_strings[0] for a in t_mkv.build_arg_parser()._actions if a.option_strings],
             )
 
+    def test_position0_banned_prefix_and_verbose_preamble_cli_flag(self) -> None:
+        """Wave 10 unit test: length-1 prefix bans at gen_ids == [] and p57 CLI flag defaults False."""
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed")
+        import approach2_p57_dual_channel as p57
+        import approach2_p58_mongrel_kv as p58
+
+        logits = torch.zeros(32)
+        logits[7] = 5.0
+        masked = p58.apply_banned_prefix_mask(logits, [], [[7], [11, 12]])
+        self.assertEqual(float(masked[7].item()), float("-inf"))
+        self.assertEqual(float(masked[11].item()), 0.0)
+        self.assertEqual(float(masked[0].item()), 0.0)
+
+        p = p57.build_arg_parser()
+        a_def = p.parse_args(["--output-dir", "/tmp/x"])
+        self.assertFalse(a_def.suite2_ban_verbose_preamble)
+        a_on = p.parse_args(["--output-dir", "/tmp/x", "--suite2-ban-verbose-preamble"])
+        self.assertTrue(a_on.suite2_ban_verbose_preamble)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
