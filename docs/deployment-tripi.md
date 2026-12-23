@@ -1,6 +1,6 @@
 # Deploying Mindfall on Orange Pi 6 Plus (TriPi ARM64 + Zhouyi V3 NPU)
 
-Mindfall's Approach 1 v2 (`v0.1.1`: `mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf`), v3 (`v0.2.0`: `mindfall-v3-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf`, `+54.6%` exact-symbol fidelity), and v4.1 (`v0.3.0`: `mindfall-nemotron-bolt-e4b-v41-Q4_K_M-tripi2d.gguf`) weights and pure-Rust `CandleBertEmbeddingProvider` (`Mindfall-P2c-768d`) run natively on `aarch64` Linux (Orange Pi 6 Plus with CIX P1 Zhouyi V3 NPU + Mali-G720 GPU) with zero Python dependencies. All exported GGUFs use identical `tripi-pack-npu --mode gemma4-q4t --gsq-clip` packing (`--global-win 8192` recommended for uncompacted code retrieval) and remain 100% drop-in compatible with NVIDIA's official `DFlash` drafter and `mmproj` vision projector on **TriPi `v1.11.3`** and **MongrelDB `0.70.4`**.
+Mindfall's Approach 1 v2 (`v0.1.1`: `mindfall-v2-nemotron-bolt-e4b-Q4_K_M.gguf`), v3 (`v0.2.0`: `mindfall-v3-nemotron-bolt-e4b-Q4_K_M.gguf`, `+54.6%` exact-symbol fidelity), and v4.1 (`v0.3.0`: `mindfall-nemotron-bolt-e4b-v41-Q4_K_M.gguf`) weights and pure-Rust `CandleBertEmbeddingProvider` (`Mindfall-P2c-768d`) run natively on `aarch64` Linux (Orange Pi 6 Plus with CIX P1 Zhouyi V3 NPU + Mali-G720 GPU) with zero Python dependencies. All exported GGUFs use identical `tripi-pack-npu --mode gemma4-q4t --gsq-clip` packing (`--global-win 8192` recommended for uncompacted code retrieval) and remain 100% drop-in compatible with NVIDIA's official `DFlash` drafter and `mmproj` vision projector on **TriPi `v1.11.3`** and **MongrelDB `0.70.4`**.
 
 ---
 
@@ -8,12 +8,12 @@ Mindfall's Approach 1 v2 (`v0.1.1`: `mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2
 
 `llama-quantize` pads tensor descriptors to 4D (e.g. `[2560, 10240, 1, 1]`), whereas `tripi-pack-npu` strictly expects squeezed 2D/1D descriptors (`[2560, 10240]`).
 
-> **Pre-squeezed exports:** Mindfall's exported `*-tripi2d.gguf` artifacts (both Approach 1 v2 and v3) are **already pre-squeezed during export** and can be passed directly to `tripi-pack-npu` in Section 2. Only run `train/squeeze_gguf_2d.py` below if you are converting a freshly quantized raw `llama-quantize` GGUF yourself:
+> **Pre-squeezed exports:** Mindfall's exported `*.gguf` artifacts (both Approach 1 v2 and v3) are **already pre-squeezed during export** and can be passed directly to `tripi-pack-npu` in Section 2. Only run `train/squeeze_gguf_2d.py` below if you are converting a freshly quantized raw `llama-quantize` GGUF yourself:
 
 ```bash
 python3 train/squeeze_gguf_2d.py \
   mindfall-v2-nemotron-bolt-e4b-Q4_K_M.gguf \
-  mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf
+  mindfall-v2-nemotron-bolt-e4b-Q4_K_M.gguf
 ```
 
 This rewrites only the GGUF v3 header metadata while preserving every tensor payload byte-for-bit.
@@ -28,7 +28,7 @@ Using your TriPi build (`nemotron-bolt-e4b-accel-spec` profile):
 # Pack Q4T NPU weights (~87s on Orange Pi 6 Plus)
 /path/to/tripi/build/tripi-pack-npu \
   --mode gemma4-q4t --gsq-clip \
-  -m /path/to/mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf \
+  -m /path/to/mindfall-v2-nemotron-bolt-e4b-Q4_K_M.gguf \
   -o /path/to/mindfall-v2-npu-q4t
 
 # Build and validate TNPU0004 graph bundle (74.45 MiB, 29 graphs, 2,476 steps)
@@ -87,7 +87,7 @@ This produces a standalone ~18 MB static Rust binary linking `mongreldb-core 0.7
   --db /path/to/mindfall.db \
   --embedder-dir /path/to/p2_retriever/final \
   --tripi-cli /path/to/tripi/build/tripi-cli \
-  --model /path/to/mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf \
+  --model /path/to/mindfall-v2-nemotron-bolt-e4b-Q4_K_M.gguf \
   --npu-cache /path/to/mindfall-v2-npu-q4t \
   --drafter /path/to/Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf \
   --drafter-k 3 \
@@ -181,7 +181,7 @@ In `v0.2.0+`, `mindfall_runtime` provides opt-in pure-Rust flags (compiled with 
 
 ## 7. Approach 2 (`MongrelKV` v2) Edge Deployment (`tripi >= 91b7923`)
 
-Deploying trained Approach 2 GGUFs (e.g., `mindfall-a2-champ-Q4_K_M-tripi2d.gguf`) with partial latent KV scopes such as `fa_5_11_17_23` **requires `tripi >= 91b7923` and a rebuilt `.tnpu` bundle** so the persistent `posb` buffer allocates `64` `int32` words (`kv_min_pos[32]` at words `[16..47]`) and `gattn_part_f16` masks out zero-filled non-injected local SWA rings instead of diluting softmax:
+Deploying trained Approach 2 GGUFs (e.g., `mindfall-a2-champ-Q4_K_M.gguf`) with partial latent KV scopes such as `fa_5_11_17_23` **requires `tripi >= 91b7923` and a rebuilt `.tnpu` bundle** so the persistent `posb` buffer allocates `64` `int32` words (`kv_min_pos[32]` at words `[16..47]`) and `gattn_part_f16` masks out zero-filled non-injected local SWA rings instead of diluting softmax:
 
 ```bash
 # Rebuild TNPU0004 with tripi >= 91b7923 (legacy 16-word .tnpu bundles fail closed for partial/offset MKKV)
@@ -191,7 +191,7 @@ Deploying trained Approach 2 GGUFs (e.g., `mindfall-a2-champ-Q4_K_M-tripi2d.gguf
 
 # Serve with MKKV v2 + DFlash (pass --drafter to enable supports_literal_hints and >=21 tok/s decode)
 /path/to/tripi/build/tripi-server \
-  -m /path/to/mindfall-a2-champ-Q4_K_M-tripi2d.gguf \
+  -m /path/to/mindfall-a2-champ-Q4_K_M.gguf \
   --npu-cache /path/to/mindfall-a2-npu-q4t-w8192 \
   --drafter /path/to/Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf \
   --tmax 8192 --max-body-mb 64 --npu-force --eager-npu --threads 7
@@ -212,9 +212,9 @@ Deploying trained Approach 2 GGUFs (e.g., `mindfall-a2-champ-Q4_K_M-tripi2d.gguf
 
 | Mode | Command / Endpoint | Route / Result | Verified Timings & Telemetry |
 |---|---|---|---|
-| `--prompt` | `--kv-page fa4_l5_11q8_l17_23q4.mkkv --kv-max-decoded-bytes 536870912` | `route=LatentKvInjection`, exact answer | `POST /v1/mkkv/pages 200` `123.769 ms`, `POST /v1/completions 200` `2,749.119 ms` |
+| `--prompt` | `--kv-page fa4_l5_11q8_l17_23q4.mkkv --kv-max-decoded-bytes 536870912` | `route=LatentKvInjection`, exact answer | `POST /v1/mongrelkv/pages 200` `123.769 ms`, `POST /v1/completions 200` `2,749.119 ms` |
 | `--serve` | `POST /v1/chat/completions` (`127.0.0.1:18203`) | `mindfall_execution_route: "LatentKvInjection"`, `mkkv_injected=true`, `used_resident_handle=true` | `dequant=59.71 ms`, `inject=66.72 ms`, `reg=125.32 ms`, `ttft=3,048.66 ms`, `decode_tps=14.34` |
-| `--repl` | 1-turn pipe with `--kv-page` | Surfaced `port 9473, authorization token COBALT-XR7729` | `POST /v1/mkkv/pages 200` `140.630 ms`, `POST /v1/completions 200` `7,373.053 ms` |
+| `--repl` | 1-turn pipe with `--kv-page` | Surfaced `port 9473, authorization token COBALT-XR7729` | `POST /v1/mongrelkv/pages 200` `140.630 ms`, `POST /v1/completions 200` `7,373.053 ms` |
 | Negative | Missing file / invalid blob `--kv-page` | Fail-closed `rc=2` (`No such file or directory` / `MKKV magic mismatch (expected 'MKKV')`) | Zero fallback to silent corruption |
 
 - **Per-request `lora_scale` capability gating (`tripi >= 7ab0dab`, `v1.16.1`):** `TriPiBackend` discovers `supports_per_request_lora_scale`, `lora_memory_scale`, and `lora_plain_scale` from `GET /health` and (`with_lora_memory_scale` / `set_lora_memory_scale`) attaches `"lora_scale"` (finite `[0.0, 16.0]`) **only** when `supports_per_request_lora_scale == Some(true)` and memory context is active (`<mem_result>` injected or `MKKV` page attached). Gemma-4 `TNPU0003/TNPU0004` fused graphs do not support runtime `--lora` scaling and report `supports_per_request_lora_scale: false`, so `TriPiBackend` omits `"lora_scale"` fail-closed (never triggering HTTP `400`). See [docs/benchmarks.md](benchmarks.md) §5.17–§5.19.

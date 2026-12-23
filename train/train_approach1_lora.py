@@ -510,8 +510,9 @@ python3 "${{LLAMA_CPP_DIR}}/convert_hf_to_gguf.py" \\
   "{q_path}" \\
   "{quant}"
 
-# 3. Multimodal compatibility:
-python3 "$(dirname "$0")/squeeze_gguf_2d.py" "{q_path}" "{q_path.with_name(q_path.stem + '-tripi2d.gguf')}"
+# 3. Normalize trailing 1-dims in GGUF tensor descriptors in-place so the same
+#    portable GGUF works directly on both llama.cpp and CIX P1 tripi-pack-npu:
+python3 "$(dirname "$0")/squeeze_gguf_2d.py" "{q_path}" "{q_path}"
 
 # Because vision_tower, audio_tower, and multi_modal_projector stay 100% frozen
 # during LoRA SFT, store NVIDIA's official companion mmproj alongside this GGUF:

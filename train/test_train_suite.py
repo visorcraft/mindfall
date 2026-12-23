@@ -10501,7 +10501,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         manifest["npu"] = {"scope": "fa_5_11_17_23", "profile": "l5_11q8_l17_23q4"}
         rust_rep = {
             "schema": "mindfall.bench_kv_turn.v1",
-            "server_model": "mindfall-a2-champ-Q4_K_M-tripi2d.gguf",
+            "server_model": "mindfall-a2-champ-Q4_K_M.gguf",
             "scope": "fa_5_11_17_23",
             "quant": "mixed_v2",
             "layer_quants": {"5": 8, "11": 8, "17": 4, "23": 4},
@@ -11198,6 +11198,33 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             )
             self.assertFalse(rb["gate_authorized"])
             self.assertFalse(rb["literal_confident"])
+
+    def test_gencap_dtype_and_adapter_scale_pass_rate(self) -> None:
+        """Pure-stdlib regression test for eval_adapter_scale_gencap pass_rate and eval_general_capability dtype."""
+        import eval_adapter_scale_gencap as easg
+        import eval_general_capability as egc
+
+        # 1. _extract_pass_rate resolves overall['mean'] or passed/total (never None).
+        items = egc.build_benchmark_items()
+        dummy_out = {it["id"]: "" for it in items}
+        scored = egc.score_outputs(items, dummy_out)
+        pr = easg._extract_pass_rate(scored)
+        self.assertIsInstance(pr, float)
+        self.assertAlmostEqual(pr, float(scored["overall"]["mean"]))
+        self.assertAlmostEqual(easg._extract_pass_rate({"passed": 3, "total": 4}), 0.75)
+        self.assertEqual(easg._extract_pass_rate({"passed": 0, "total": 0}), 0.0)
+
+        # 2. eval_general_capability records resolved dtype next to adapter_scale / adapter_sha256.
+        with tempfile.TemporaryDirectory() as td:
+            args = egc.build_arg_parser().parse_args(["--synthetic-smoke", "--out-dir", td, "--label", "dtype_test"])
+            res = egc.run_eval(args)
+            self.assertEqual(res.get("dtype"), "synthetic_smoke")
+            saved = json.loads((Path(td) / "general_capability_results.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved.get("dtype"), "synthetic_smoke")
+            self.assertIn("adapter_scale", saved)
+            self.assertIn("adapter_sha256", saved)
+        egc_src = (TRAIN_DIR / "eval_general_capability.py").read_text(encoding="utf-8")
+        self.assertIn('resolved_dtype = str(dtype).removeprefix("torch.")', egc_src)
 
     def test_phase_c_wave9_counterfactual_bare_cite_anti_refusal_and_length_eos_torch(self) -> None:
         """Torch-gated Wave 9 unit test: counterfactual bare-cite UL, T1 anti-refusal (skipping tok 0), T2 EOS."""

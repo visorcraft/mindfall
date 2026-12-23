@@ -13,9 +13,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use mindfall::embedder::CandleBertEmbeddingProvider;
+use mindfall::evidence_compress::{merge_window_byte_ranges, plan_candidate_windows};
 use mindfall::protocol::{
-    format_match_centered_excerpt, EvidenceFormat, MemQueryOp, ProtocolContext, ProtocolExecutor,
-    ProtocolOutcome, QueryMode,
+    extract_exact_atoms, format_match_centered_excerpt, EvidenceFormat, ExactQueryKind, MemQueryOp,
+    ProtocolContext, ProtocolExecutor, ProtocolOutcome, QueryMode,
 };
 use mindfall::reranker::{
     AdaptiveHybridReranker, CandleCrossEncoderReranker, LexicalSymbolReranker, RerankCandidate,
@@ -879,6 +880,227 @@ fn compute_answer_and_sym_vis(
     (ans_rec, sym_hits, syms.len())
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+struct GoldStageCounts {
+    candidate_miss: usize,
+    fusion_miss: usize,
+    selection_miss: usize,
+    packing_miss: usize,
+    visible: usize,
+}
+
+fn classify_gold_stage(
+    gold_id: i64,
+    dense_ids: &HashSet<i64>,
+    sparse_ids: &HashSet<i64>,
+    hybrid_ids: &HashSet<i64>,
+    selected_ids: &HashSet<i64>,
+    packed_and_full_lens: Option<(usize, usize)>,
+    within_budget: bool,
+) -> &'static str {
+    if !dense_ids.contains(&gold_id)
+        && !sparse_ids.contains(&gold_id)
+        && !hybrid_ids.contains(&gold_id)
+    {
+        "candidate_miss"
+    } else if !hybrid_ids.contains(&gold_id) {
+        "fusion_miss"
+    } else if !selected_ids.contains(&gold_id) {
+        "selection_miss"
+    } else {
+        let (packed_len, full_len) = packed_and_full_lens.unwrap_or((0, 0));
+        if within_budget && packed_len > 0 && packed_len >= full_len.min(1) {
+            "visible"
+        } else {
+            "packing_miss"
+        }
+    }
+}
+
+fn extract_typed_exact_atoms(query: &str) -> Vec<String> {
+    let syms = extract_exact_symbols(query);
+    extract_exact_atoms(query, &syms)
+        .into_iter()
+        .filter(|a| a.kind != ExactQueryKind::RawPhrase && !a.text.is_empty())
+        .map(|a| a.text)
+        .collect()
+}
+
+fn bm25_idf_weight(bm25: Option<&CutoffBm25Index>, token: &str, cutoff_ts: i64) -> f64 {
+    match bm25 {
+        Some(idx) => {
+            let df = idx.doc_freq_at(token, cutoff_ts) as f64;
+            (1.0 + (10_000.0 / (1.0 + df)).ln()).max(0.5)
+        }
+        None => (token.len() as f64 * 0.25).max(0.5),
+    }
+}
+
+fn extract_query_facets(
+    query: &str,
+    bm25: Option<&CutoffBm25Index>,
+    max_facets: usize,
+) -> Vec<String> {
+    if max_facets == 0 || query.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(String, f64)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for clause in query.split([',', ';', '?', '!', '.', '\n']) {
+        let toks: Vec<String> = tokenize_code(clause)
+            .into_iter()
+            .filter(|t| !is_english_stopword(t) && t.len() >= 2)
+            .collect();
+        for win_sz in [3usize, 2usize] {
+            for win in toks.windows(win_sz) {
+                let phrase = win.join(" ");
+                if !seen.insert(phrase.clone()) {
+                    continue;
+                }
+                let score: f64 = win.iter().map(|t| bm25_idf_weight(bm25, t, i64::MAX)).sum();
+                scored.push((phrase, score));
+            }
+        }
+        if toks.len() >= 2 && toks.len() <= 5 {
+            let clause_phrase = toks.join(" ");
+            if seen.insert(clause_phrase.clone()) {
+                let score: f64 = toks
+                    .iter()
+                    .map(|t| bm25_idf_weight(bm25, t, i64::MAX))
+                    .sum();
+                scored.push((clause_phrase, score));
+            }
+        }
+    }
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored
+        .into_iter()
+        .take(max_facets)
+        .map(|(p, _)| p)
+        .collect()
+}
+
+fn fuse_tail_preserving_top1(
+    base_ranked: &[(i64, f64)],
+    extra_bonuses: &HashMap<i64, f64>,
+) -> Vec<(i64, f64)> {
+    if base_ranked.is_empty() || extra_bonuses.is_empty() {
+        return base_ranked.to_vec();
+    }
+    let mut out = Vec::with_capacity(base_ranked.len() + extra_bonuses.len());
+    let top1_id = base_ranked[0].0;
+    out.push(base_ranked[0]);
+    let mut seen: HashSet<i64> = HashSet::from([top1_id]);
+    let mut tail: Vec<(i64, f64)> = Vec::new();
+    for &(id, sc) in &base_ranked[1..] {
+        seen.insert(id);
+        tail.push((id, sc + extra_bonuses.get(&id).copied().unwrap_or(0.0)));
+    }
+    for (&id, &bonus) in extra_bonuses {
+        if seen.insert(id) {
+            tail.push((id, bonus));
+        }
+    }
+    tail.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out.extend(tail);
+    out
+}
+
+fn pack_multi_window_excerpt(
+    content: &str,
+    query: &str,
+    idf_terms: &[(String, f64)],
+    exact_atoms: &[String],
+    facets: &[String],
+    cap_tokens: usize,
+    max_windows: usize,
+) -> (String, bool) {
+    if max_windows <= 1 || approx_tokens(content) <= cap_tokens {
+        let ex = if approx_tokens(content) <= cap_tokens {
+            content.to_string()
+        } else {
+            format_match_centered_excerpt(content, query, &[], cap_tokens)
+        };
+        let anchored = exact_atoms.iter().any(|a| ex.contains(a.as_str()))
+            || facets
+                .iter()
+                .any(|f| ex.to_ascii_lowercase().contains(&f.to_ascii_lowercase()));
+        return (ex, anchored);
+    }
+    let plans = plan_candidate_windows(content, idf_terms, exact_atoms, facets);
+    if plans.is_empty() {
+        return (
+            format_match_centered_excerpt(content, query, &[], cap_tokens),
+            false,
+        );
+    }
+    let primary = &plans[0];
+    let p_slice = &content[primary.byte_range.0..primary.byte_range.1];
+    let uncovered_atom = exact_atoms.iter().any(|a| !p_slice.contains(a.as_str()));
+    let uncovered_facet = facets.iter().any(|f| {
+        !p_slice
+            .to_ascii_lowercase()
+            .contains(&f.to_ascii_lowercase())
+    });
+
+    let mut chosen_ranges = vec![primary.byte_range];
+    let mut anchored = primary.has_exact_atom || primary.has_facet;
+    if (uncovered_atom || uncovered_facet) && plans.len() > 1 {
+        if let Some(comp) = plans[1..].iter().find(|w| {
+            let ws = &content[w.byte_range.0..w.byte_range.1];
+            (uncovered_atom
+                && exact_atoms
+                    .iter()
+                    .any(|a| !p_slice.contains(a.as_str()) && ws.contains(a.as_str())))
+                || (uncovered_facet
+                    && facets.iter().any(|f| {
+                        let fl = f.to_ascii_lowercase();
+                        !p_slice.to_ascii_lowercase().contains(&fl)
+                            && ws.to_ascii_lowercase().contains(&fl)
+                    }))
+        }) {
+            // Allocate ~65% to primary and ~35% to complementary window.
+            let max_chars = cap_tokens.saturating_mul(4);
+            let p_budget = (max_chars * 65) / 100;
+            let c_budget = max_chars.saturating_sub(p_budget).max(64);
+            let p_end = primary
+                .byte_range
+                .1
+                .min(primary.byte_range.0.saturating_add(p_budget));
+            let c_end = comp
+                .byte_range
+                .1
+                .min(comp.byte_range.0.saturating_add(c_budget));
+            let mut p_adj = p_end;
+            while p_adj > primary.byte_range.0 && !content.is_char_boundary(p_adj) {
+                p_adj -= 1;
+            }
+            let mut c_adj = c_end;
+            while c_adj > comp.byte_range.0 && !content.is_char_boundary(c_adj) {
+                c_adj -= 1;
+            }
+            chosen_ranges = vec![(primary.byte_range.0, p_adj), (comp.byte_range.0, c_adj)];
+            anchored = anchored || comp.has_exact_atom || comp.has_facet;
+        }
+    }
+    let merged = merge_window_byte_ranges(&chosen_ranges);
+    let mut joined = String::new();
+    for (idx, (s, e)) in merged.iter().enumerate() {
+        if idx > 0 {
+            joined.push_str("\n...\n");
+        }
+        joined.push_str(&content[*s..*e]);
+    }
+    if approx_tokens(&joined) > cap_tokens {
+        let mut end = cap_tokens.saturating_mul(4).min(joined.len());
+        while end > 0 && !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        joined.truncate(end);
+    }
+    (joined, anchored)
+}
+
 #[derive(Default)]
 struct DomainExportStats {
     n: usize,
@@ -921,6 +1143,11 @@ fn main() {
     let mut persona_prior_weight: f64 = 0.0;
     let mut tiered_budget: Option<usize> = None;
     let mut sharp_top_k: usize = 0;
+    let mut exact_fm_union = false;
+    let mut query_facets: usize = 0;
+    let mut passage_rrf = false;
+    let mut max_excerpt_windows: usize = 1;
+    let mut adaptive_excerpt_budget = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -1032,6 +1259,36 @@ fn main() {
                     process::exit(2);
                 }
                 sharp_top_k = args[i].parse().expect("invalid --sharp-top-k");
+            }
+            "--exact-fm-union" => {
+                exact_fm_union = true;
+            }
+            "--query-facets" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --query-facets");
+                    process::exit(2);
+                }
+                query_facets = args[i].parse().expect("invalid --query-facets");
+                assert!(query_facets <= 16, "--query-facets must be <= 16");
+            }
+            "--passage-rrf" => {
+                passage_rrf = true;
+            }
+            "--max-excerpt-windows" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --max-excerpt-windows");
+                    process::exit(2);
+                }
+                max_excerpt_windows = args[i].parse().expect("invalid --max-excerpt-windows");
+                assert!(
+                    (1..=8).contains(&max_excerpt_windows),
+                    "--max-excerpt-windows must be in 1..=8"
+                );
+            }
+            "--adaptive-excerpt-budget" => {
+                adaptive_excerpt_budget = true;
             }
             other => {
                 eprintln!("unknown arg: {other}");
@@ -1181,6 +1438,7 @@ fn main() {
         //                               raw2048_gold_in, raw2048_gold_truncated, raw2048_gold_beyond,
         //                               mc5_380_hits, mc8_240_hits]
         let mut audit_dom: BTreeMap<String, [usize; 21]> = BTreeMap::new();
+        let mut audit_gold_stages: BTreeMap<String, GoldStageCounts> = BTreeMap::new();
         let mut miss_details: Vec<serde_json::Value> = Vec::new();
 
         for (q, qvec) in queries.iter().zip(query_vecs.iter()) {
@@ -1224,6 +1482,82 @@ fn main() {
                 .search_weighted(&req, q_weights)
                 .expect("export search");
             let pairs = extract_hit_ids(&raw_hits);
+            let typed_atoms = if exact_fm_union
+                || passage_rrf
+                || max_excerpt_windows > 1
+                || adaptive_excerpt_budget
+            {
+                extract_typed_exact_atoms(&q.query_text)
+            } else {
+                Vec::new()
+            };
+            let facets = if query_facets > 0 {
+                extract_query_facets(&q.query_text, bm25_index.as_ref(), query_facets)
+            } else {
+                Vec::new()
+            };
+            let idf_terms: Vec<(String, f64)> =
+                if passage_rrf || max_excerpt_windows > 1 || adaptive_excerpt_budget {
+                    tokenize_code(&q.query_text)
+                        .into_iter()
+                        .filter(|t| !is_english_stopword(t) && t.len() >= 2)
+                        .map(|t| {
+                            let w = bm25_idf_weight(
+                                bm25_index.as_ref(),
+                                &t,
+                                q.as_of_ts.unwrap_or(i64::MAX),
+                            );
+                            (t, w)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            let pairs = if exact_fm_union && !typed_atoms.is_empty() && !pairs.is_empty() {
+                let mut atom_cov: HashMap<i64, usize> = HashMap::new();
+                for atom in &typed_atoms {
+                    if let Ok(recs) = store_exp.find_exact_fm_candidates(
+                        q.tenant_id.unwrap_or(1),
+                        q.repo_id,
+                        q.as_of_ts,
+                        req.symbol_prefix.as_deref(),
+                        atom,
+                    ) {
+                        for r in recs {
+                            *atom_cov.entry(r.id).or_insert(0) += 1;
+                        }
+                    }
+                }
+                let bonuses: HashMap<i64, f64> = atom_cov
+                    .into_iter()
+                    .map(|(id, cov)| (id, (cov as f64) / (typed_atoms.len() as f64) * 0.25))
+                    .collect();
+                fuse_tail_preserving_top1(&pairs, &bonuses)
+            } else {
+                pairs
+            };
+            let pairs = if passage_rrf && !pairs.is_empty() {
+                let mut win_scores: Vec<(i64, f64)> = pairs
+                    .iter()
+                    .take(32)
+                    .filter_map(|(id, _)| {
+                        let rec = corpus_by_id.get(id)?;
+                        let plans =
+                            plan_candidate_windows(&rec.content, &idf_terms, &typed_atoms, &facets);
+                        Some((*id, plans.first().map_or(0.0, |p| p.score)))
+                    })
+                    .collect();
+                win_scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let bonuses: HashMap<i64, f64> = win_scores
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, (_, sc))| *sc > 0.0)
+                    .map(|(rank, (id, _))| (id, 0.50 / (10.0 + rank as f64)))
+                    .collect();
+                fuse_tail_preserving_top1(&pairs, &bonuses)
+            } else {
+                pairs
+            };
             let score_map: BTreeMap<i64, f64> = pairs.iter().copied().collect();
             let full_ranked: Vec<(i64, f64)> = if let Some(rr) = adaptive_rr.as_deref() {
                 let cands: Vec<RerankCandidate> = pairs
@@ -1308,20 +1642,49 @@ fn main() {
             let mut tier_budget_left = tiered_budget
                 .map(|b| b.saturating_sub(16 + 24 * n_ranked))
                 .unwrap_or(0);
+            let mut packed_items: Vec<(i64, f64, String, bool)> = Vec::with_capacity(n_ranked);
             for (rank_idx, (id, sc)) in ranked_pairs.into_iter().enumerate() {
                 if let Some(rec) = corpus_by_id.get(&id) {
-                    let content = if let Some(total_b) = tiered_budget {
-                        pack_tiered_excerpt(
-                            &rec.content,
-                            &q.query_text,
-                            rank_idx,
-                            n_ranked,
-                            total_b,
-                            &mut tier_budget_left,
-                            sharp_pruned,
-                        )
+                    let (content, anchored) = if let Some(total_b) = tiered_budget {
+                        if max_excerpt_windows > 1 {
+                            const TIER_CAPS: &[usize] = &[520, 460, 220, 180, 140, 120, 100, 100];
+                            const SHARP_TIER_CAPS: &[usize] = &[640, 560, 480, 360, 280];
+                            let caps = if sharp_pruned {
+                                SHARP_TIER_CAPS
+                            } else {
+                                TIER_CAPS
+                            };
+                            let tier_cap = caps.get(rank_idx).copied().unwrap_or(100);
+                            let remaining_after = n_ranked.saturating_sub(rank_idx + 1);
+                            let reserve_tail = remaining_after.saturating_mul(72);
+                            let max_allowed = tier_budget_left.saturating_sub(reserve_tail).max(64);
+                            let cap = tier_cap.min(max_allowed).min(total_b);
+                            let (ex, anc) = pack_multi_window_excerpt(
+                                &rec.content,
+                                &q.query_text,
+                                &idf_terms,
+                                &typed_atoms,
+                                &facets,
+                                cap,
+                                max_excerpt_windows,
+                            );
+                            tier_budget_left = tier_budget_left.saturating_sub(approx_tokens(&ex));
+                            (ex, anc)
+                        } else {
+                            let ex = pack_tiered_excerpt(
+                                &rec.content,
+                                &q.query_text,
+                                rank_idx,
+                                n_ranked,
+                                total_b,
+                                &mut tier_budget_left,
+                                sharp_pruned,
+                            );
+                            let anc = typed_atoms.iter().any(|a| ex.contains(a.as_str()));
+                            (ex, anc)
+                        }
                     } else {
-                        match compact_hit_tokens {
+                        let ex = match compact_hit_tokens {
                             Some(max_tok) => format_match_centered_excerpt(
                                 &rec.content,
                                 &q.query_text,
@@ -1329,8 +1692,44 @@ fn main() {
                                 max_tok,
                             ),
                             None => rec.content.clone(),
-                        }
+                        };
+                        (ex, true)
                     };
+                    packed_items.push((id, sc, content, anchored));
+                }
+            }
+            if adaptive_excerpt_budget && tiered_budget.is_some() && !sharp_pruned {
+                let mut reclaimed = 0usize;
+                for item in &mut packed_items {
+                    if !item.3 && approx_tokens(&item.2) > 64 {
+                        let mut cut = 64 * 4;
+                        while cut > 0 && !item.2.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        let old_tok = approx_tokens(&item.2);
+                        item.2.truncate(cut);
+                        reclaimed += old_tok.saturating_sub(approx_tokens(&item.2));
+                    }
+                }
+                let spare = tier_budget_left + reclaimed;
+                if spare > 0 {
+                    let mut left = spare;
+                    for item in &mut packed_items {
+                        if item.3 && left > 0 {
+                            if let Some(rec) = corpus_by_id.get(&item.0) {
+                                let cur_tok = approx_tokens(&item.2);
+                                let full_tok = approx_tokens(&rec.content);
+                                if full_tok > cur_tok && full_tok - cur_tok <= left {
+                                    left -= full_tok - cur_tok;
+                                    item.2 = rec.content.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (id, sc, content, _) in packed_items {
+                if let Some(rec) = corpus_by_id.get(&id) {
                     hit_ids.push(id);
                     hits.push(ExportedHit {
                         id: rec.id,
@@ -1511,6 +1910,33 @@ fn main() {
                     if h8_any && mc8_tot <= 2048 {
                         a[20] += 1;
                     }
+                    let d_set: HashSet<i64> = d_ids.iter().copied().collect();
+                    let s_set: HashSet<i64> = s_ids.iter().copied().collect();
+                    let h_set: HashSet<i64> = h_ids.iter().copied().collect();
+                    let packed_len_by_id: HashMap<i64, usize> =
+                        hits.iter().map(|h| (h.id, h.content.len())).collect();
+                    let gs = audit_gold_stages.entry(domain.clone()).or_default();
+                    for &gid in &q.gold_ids {
+                        let lens = packed_len_by_id
+                            .get(&gid)
+                            .copied()
+                            .map(|pl| (pl, corpus_by_id.get(&gid).map_or(0, |r| r.content.len())));
+                        match classify_gold_stage(
+                            gid,
+                            &d_set,
+                            &s_set,
+                            &h_set,
+                            &got,
+                            lens,
+                            packed_toks <= 2048,
+                        ) {
+                            "candidate_miss" => gs.candidate_miss += 1,
+                            "fusion_miss" => gs.fusion_miss += 1,
+                            "selection_miss" => gs.selection_miss += 1,
+                            "packing_miss" => gs.packing_miss += 1,
+                            _ => gs.visible += 1,
+                        }
+                    }
                     if any_hit == 0 {
                         miss_details.push(serde_json::json!({
                             "query_id": q.query_id,
@@ -1552,6 +1978,11 @@ fn main() {
             "persona_prior_weight": persona_prior_weight,
             "tiered_budget": tiered_budget,
             "sharp_top_k": sharp_top_k,
+            "exact_fm_union": exact_fm_union,
+            "query_facets": query_facets,
+            "passage_rrf": passage_rrf,
+            "max_excerpt_windows": max_excerpt_windows,
+            "adaptive_excerpt_budget": adaptive_excerpt_budget,
             "queries": queries.len(),
             "top_k": export_top_k,
             "compact_hit_tokens": compact_hit_tokens,
@@ -1605,6 +2036,18 @@ fn main() {
                 "mc8_240_gold_in_2048": tot_a[20],
             });
             summary["audit_per_domain"] = serde_json::json!(per_dom_audit);
+            let mut tot_gs = GoldStageCounts::default();
+            for gs in audit_gold_stages.values() {
+                tot_gs.candidate_miss += gs.candidate_miss;
+                tot_gs.fusion_miss += gs.fusion_miss;
+                tot_gs.selection_miss += gs.selection_miss;
+                tot_gs.packing_miss += gs.packing_miss;
+                tot_gs.visible += gs.visible;
+            }
+            summary["audit_gold_stages"] = serde_json::json!({
+                "total": tot_gs,
+                "per_domain": audit_gold_stages,
+            });
             summary["misses_count"] = serde_json::json!(miss_details.len());
             let miss_path = manifest_path.with_extension("misses.json");
             std::fs::write(
@@ -2167,5 +2610,75 @@ mod tests {
         let out_r2_full =
             pack_tiered_excerpt(&doc, "foo_bar_baz", 2, 8, 2048, &mut left_full, false);
         assert!(out_r2_full.len() < doc.len());
+    }
+
+    #[test]
+    fn sharp_v2_facets_fusion_and_multi_window_excerpt() {
+        let facets = extract_query_facets(
+            "Where is retry_backoff configured, and what about timeout_ms?",
+            None,
+            4,
+        );
+        assert!(!facets.is_empty() && facets.len() <= 4);
+
+        let base = vec![(10, 0.9), (20, 0.5), (30, 0.4)];
+        let bonuses = HashMap::from([(20, 0.0), (30, 0.25), (99, 0.85)]);
+        let fused = fuse_tail_preserving_top1(&base, &bonuses);
+        assert_eq!(fused[0].0, 10);
+        assert_eq!(fused[1].0, 99);
+
+        let mut doc = String::new();
+        for i in 0..80 {
+            if i == 5 {
+                doc.push_str("alpha_sym_target initialized here\n");
+            } else if i == 65 {
+                doc.push_str("beta_facet_anchor handled down here\n");
+            } else {
+                doc.push_str(&format!("filler line {i:02} padding tokens\n"));
+            }
+        }
+        let (ex, anchored) = pack_multi_window_excerpt(
+            &doc,
+            "alpha_sym_target beta_facet_anchor",
+            &[("beta_facet_anchor".into(), 3.0)],
+            &["alpha_sym_target".into()],
+            &["beta_facet_anchor".into()],
+            240,
+            2,
+        );
+        assert!(anchored);
+        assert!(ex.contains("alpha_sym_target"));
+        assert!(ex.contains("beta_facet_anchor"));
+    }
+
+    #[test]
+    fn audit_gold_stages_classifies_all_five_buckets() {
+        let rows = [mk_row(1, "s1"), mk_row(2, "s2")];
+        let d = HashSet::from([2, 3]);
+        let s = HashSet::from([4]);
+        let h = HashSet::from([2, 4, 5]);
+        let sel = HashSet::from([2, 5]);
+        let full2 = rows[1].content.len();
+
+        assert_eq!(
+            classify_gold_stage(99, &d, &s, &h, &sel, None, true),
+            "candidate_miss"
+        );
+        assert_eq!(
+            classify_gold_stage(3, &d, &s, &h, &sel, None, true),
+            "fusion_miss"
+        );
+        assert_eq!(
+            classify_gold_stage(4, &d, &s, &h, &sel, None, true),
+            "selection_miss"
+        );
+        assert_eq!(
+            classify_gold_stage(5, &d, &s, &h, &sel, Some((1, 100)), false),
+            "packing_miss"
+        );
+        assert_eq!(
+            classify_gold_stage(2, &d, &s, &h, &sel, Some((full2, full2)), true),
+            "visible"
+        );
     }
 }

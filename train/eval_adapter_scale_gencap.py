@@ -29,6 +29,15 @@ def _set_peft_lora_scale(peft_model: Any, scale: float) -> int:
     return touched
 
 
+def _extract_pass_rate(scored: Dict[str, Any]) -> float:
+    """Resolve scalar pass rate from `score_outputs()` (`overall['mean']` or `passed/total`)."""
+    ov = scored.get("overall")
+    if isinstance(ov, dict) and ov.get("mean") is not None:
+        return float(ov["mean"])
+    total = int(scored.get("total", 0) or 0)
+    return float(int(scored.get("passed", 0) or 0)) / float(total) if total > 0 else 0.0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(description="Sweep LoRA adapter scale on general capability.")
     p.add_argument("--model", default=DEFAULT_MODEL)
@@ -89,7 +98,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "modules_scaled": n_mod,
             "passed": int(scored["passed"]),
             "total": int(scored["total"]),
-            "pass_rate": scored.get("pass_rate"),
+            "pass_rate": _extract_pass_rate(scored),
             "by_category": scored.get("by_category"),
         }
         results.append(entry)

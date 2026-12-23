@@ -381,6 +381,50 @@ pub enum TriPiMode {
         port: u16,
         model_name: String,
     },
+    /// Talk clean OpenAI-compatible HTTP/1.1 to a stock `llama.cpp` `llama-server`
+    /// (`GET /props` + `GET /v1/models`, `cache_prompt: true`, zero TriPi-only fields).
+    LlamaServer {
+        host: String,
+        port: u16,
+        model_name: String,
+    },
+}
+
+/// Configuration for connecting to a stock `llama.cpp` `llama-server` instance.
+#[derive(Debug, Clone)]
+pub struct LlamaServerConfig {
+    pub host: String,
+    pub port: u16,
+    /// Optional explicit model name; auto-discovered from `GET /v1/models` when empty.
+    pub model_name: String,
+    /// HTTP endpoint mode (`ChatCompletions` by default).
+    pub server_endpoint: TriPiServerEndpoint,
+    /// Optional system prompt sent as the initial `system` message in `ChatCompletions` mode.
+    pub system_prompt: Option<String>,
+    /// Forward `llama-server`'s `cache_prompt` flag for KV prefix reuse (default `true`).
+    pub cache_prompt: bool,
+    /// Max tokens requested per generation step.
+    pub max_tokens_per_step: usize,
+    /// Optional repetition penalty forwarded to `llama-server`.
+    pub repeat_penalty: Option<f32>,
+    /// Optional context window override for evidence budgeting (auto-discovered from `GET /props` when `None`).
+    pub effective_context_window: Option<usize>,
+}
+
+impl Default for LlamaServerConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".into(),
+            port: 8080,
+            model_name: String::new(),
+            server_endpoint: TriPiServerEndpoint::ChatCompletions,
+            system_prompt: None,
+            cache_prompt: true,
+            max_tokens_per_step: 512,
+            repeat_penalty: None,
+            effective_context_window: None,
+        }
+    }
 }
 
 /// Configuration for `TriPiBackend` (targeting TriPi on Orange Pi / ARM64 or x86-64).
@@ -574,6 +618,31 @@ pub struct TriPiBackend {
 }
 
 impl TriPiBackend {
+    /// Construct a backend speaking clean OpenAI / `llama.cpp` HTTP/1.1 to `llama-server`.
+    pub fn llama_server(cfg: LlamaServerConfig) -> Self {
+        Self::new(TriPiConfig {
+            mode: TriPiMode::LlamaServer {
+                host: cfg.host,
+                port: cfg.port,
+                model_name: cfg.model_name,
+            },
+            server_endpoint: cfg.server_endpoint,
+            system_prompt: cfg.system_prompt,
+            pin_prefix: cfg.cache_prompt,
+            conversation_id: None,
+            drafter_path: None,
+            drafter_k: None,
+            mmproj_path: None,
+            image_path: None,
+            npu_cache_path: None,
+            profile: None,
+            max_tokens_per_step: cfg.max_tokens_per_step,
+            repeat_penalty: cfg.repeat_penalty,
+            effective_context_window: cfg.effective_context_window,
+            extra_cli_args: Vec::new(),
+        })
+    }
+
     pub fn new(config: TriPiConfig) -> Self {
         let session_conversation_id = config
             .conversation_id
@@ -706,6 +775,26 @@ impl TriPiBackend {
     }
 
     fn discover_capabilities_once(&mut self) {
+        if let TriPiMode::LlamaServer { host, port, .. } = self.config.mode.clone() {
+            if self.capabilities_discovered || self.discovery_attempted_this_turn {
+                return;
+            }
+            self.discovery_attempted_this_turn = true;
+            let disc = discover_llama_server_info(&host, port);
+            if disc.health_ok {
+                self.health_discovered = true;
+            }
+            if disc.has_any() || disc.model_id.is_some() {
+                self.capabilities_discovered = true;
+            }
+            if self.resolved_model_name.is_none() {
+                self.resolved_model_name = disc.model_id;
+            }
+            if self.discovered_effective_context_window.is_none() {
+                self.discovered_effective_context_window = disc.effective_context_window;
+            }
+            return;
+        }
         let TriPiMode::Server { host, port, .. } = self.config.mode.clone() else {
             return;
         };
@@ -764,8 +853,15 @@ impl TriPiBackend {
     }
 
     pub fn continuation_mode(&self) -> TriPiContinuationMode {
-        if matches!(self.config.mode, TriPiMode::Cli { .. }) {
-            return TriPiContinuationMode::Cli;
+        match self.config.mode {
+            TriPiMode::Cli { .. } => return TriPiContinuationMode::Cli,
+            TriPiMode::LlamaServer { .. } => {
+                return match self.config.server_endpoint {
+                    TriPiServerEndpoint::Completions => TriPiContinuationMode::RawCompletions,
+                    TriPiServerEndpoint::ChatCompletions => TriPiContinuationMode::ChatUserFallback,
+                };
+            }
+            TriPiMode::Server { .. } => {}
         }
         match self.config.server_endpoint {
             TriPiServerEndpoint::Completions => TriPiContinuationMode::RawCompletions,
@@ -826,6 +922,129 @@ impl TriPiBackend {
                     )));
                 }
                 Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+            }
+            TriPiMode::LlamaServer {
+                host,
+                port,
+                model_name,
+            } => {
+                self.discover_capabilities_once();
+                let effective_model = if !model_name.is_empty() {
+                    Some(model_name)
+                } else {
+                    self.resolved_model_name.clone()
+                };
+                let (path, payload_obj) = match self.config.server_endpoint {
+                    TriPiServerEndpoint::ChatCompletions => {
+                        let msgs: Vec<serde_json::Value> = if !self.chat_messages.is_empty() {
+                            self.chat_messages
+                                .iter()
+                                .map(|(role, content)| {
+                                    serde_json::json!({
+                                        "role": role,
+                                        "content": content
+                                    })
+                                })
+                                .collect()
+                        } else {
+                            vec![serde_json::json!({
+                                "role": "user",
+                                "content": self.context
+                            })]
+                        };
+                        let mut obj = serde_json::json!({
+                            "messages": msgs,
+                            "max_tokens": effective_max_tokens,
+                            "temperature": 0.0,
+                            "stream": false,
+                            "cache_prompt": self.config.pin_prefix,
+                            "stop": ["</mem_query>"]
+                        });
+                        if let Some(rp) = self.config.repeat_penalty {
+                            obj["repeat_penalty"] = serde_json::json!(rp);
+                        }
+                        if let Some(m) = effective_model.as_deref().filter(|s| !s.is_empty()) {
+                            obj["model"] = serde_json::Value::String(m.to_string());
+                        }
+                        ("/v1/chat/completions", obj)
+                    }
+                    TriPiServerEndpoint::Completions => {
+                        let mut obj = serde_json::json!({
+                            "prompt": self.context,
+                            "max_tokens": effective_max_tokens,
+                            "temperature": 0.0,
+                            "stream": false,
+                            "cache_prompt": self.config.pin_prefix,
+                            "stop": ["</mem_query>"]
+                        });
+                        if let Some(rp) = self.config.repeat_penalty {
+                            obj["repeat_penalty"] = serde_json::json!(rp);
+                        }
+                        if let Some(m) = effective_model.as_deref().filter(|s| !s.is_empty()) {
+                            obj["model"] = serde_json::Value::String(m.to_string());
+                        }
+                        ("/v1/completions", obj)
+                    }
+                };
+                let (status_code, status_text, body_bytes) =
+                    post_json_http_raw(&host, port, path, &payload_obj.to_string())?;
+                if !(200..300).contains(&status_code) {
+                    return Err(MindfallError::Runtime(format!(
+                        "llama-server HTTP {status_text}: {}",
+                        String::from_utf8_lossy(&body_bytes)
+                    )));
+                }
+                let parsed: serde_json::Value = serde_json::from_slice(&body_bytes)?;
+                let step_usage = parsed.get("usage").and_then(|usage| {
+                    let pt = usize::try_from(usage.get("prompt_tokens")?.as_u64()?).ok()?;
+                    let ct = usize::try_from(usage.get("completion_tokens")?.as_u64()?).ok()?;
+                    Some((pt, ct))
+                });
+                if let Some((p, c)) = step_usage {
+                    self.accum_prompt_tokens = self.accum_prompt_tokens.saturating_add(p);
+                    self.accum_completion_tokens = self.accum_completion_tokens.saturating_add(c);
+                    self.latest_prompt_tokens = Some(p);
+                    self.latest_completion_tokens = Some(c);
+                    self.usage_steps += 1;
+                } else {
+                    self.latest_prompt_tokens = None;
+                    self.latest_completion_tokens = None;
+                    self.usage_complete = false;
+                }
+                let choice = parsed
+                    .get("choices")
+                    .and_then(|c| c.as_array())
+                    .and_then(|a| a.first())
+                    .ok_or_else(|| {
+                        MindfallError::Runtime("llama-server response missing choices[0]".into())
+                    })?;
+                let finish_reason = choice
+                    .get("finish_reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let content_val = choice
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .or_else(|| choice.get("text"));
+                let text = match content_val {
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    Some(serde_json::Value::Null) => String::new(),
+                    _ => {
+                        return Err(MindfallError::Runtime(
+                            "llama-server response missing choices[0].message.content / choices[0].text"
+                                .into(),
+                        ))
+                    }
+                };
+                let matched_stop = choice
+                    .get("matched_stop")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| choice.get("stop_reason").and_then(|v| v.as_str()));
+                if finish_reason == "stop" {
+                    Ok(reappend_stripped_control_closing_tag(&text, matched_stop))
+                } else {
+                    Ok(text)
+                }
             }
             TriPiMode::Server {
                 host,
@@ -1633,6 +1852,30 @@ fn discover_server_info(host: &str, port: u16) -> ServerDiscovery {
     disc
 }
 
+fn discover_llama_server_info(host: &str, port: u16) -> ServerDiscovery {
+    let mut disc = ServerDiscovery::default();
+    if let Some(props) = http_get_json(host, port, "/props") {
+        disc.health_ok = true;
+        disc.effective_context_window = props
+            .get("default_generation_settings")
+            .and_then(|s| s.get("n_ctx"))
+            .and_then(|v| v.as_u64())
+            .filter(|&v| v > 0)
+            .map(|v| v as usize);
+    }
+    if let Some(models) = http_get_json(host, port, "/v1/models") {
+        disc.model_id = models
+            .get("data")
+            .and_then(|d| d.as_array())
+            .and_then(|a| a.first())
+            .and_then(|m| m.get("id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+    }
+    disc
+}
+
 fn extract_http_body(raw: &[u8]) -> Result<&[u8]> {
     let sep = raw
         .windows(4)
@@ -2152,7 +2395,7 @@ fn register_mkkv_page_binary_http(
     let (status, status_text, resp_bytes) = post_binary_http_raw(
         host,
         port,
-        "/v1/mkkv/pages",
+        "/v1/mongrelkv/pages",
         "application/octet-stream",
         &headers,
         raw_bytes,
@@ -2176,7 +2419,7 @@ fn register_mkkv_page_http(
         body["tenant_id"] = serde_json::Value::String(tid.to_string());
     }
     let (status, status_text, resp_bytes) =
-        post_json_http_raw(host, port, "/v1/mkkv/pages", &body.to_string())?;
+        post_json_http_raw(host, port, "/v1/mongrelkv/pages", &body.to_string())?;
     parse_mkkv_register_response(handle, expected_sha256, status, &status_text, &resp_bytes)
 }
 

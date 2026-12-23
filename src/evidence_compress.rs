@@ -22,6 +22,187 @@ impl CompressionStrategy {
     }
 }
 
+/// Planned line/paragraph-aligned candidate window inside a document with exact byte coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CandidateWindowPlan {
+    pub byte_range: (usize, usize),
+    pub score: f64,
+    pub approx_tokens: usize,
+    pub has_exact_atom: bool,
+    pub has_facet: bool,
+}
+
+fn approx_tokens_chars(byte_len: usize) -> usize {
+    byte_len.div_ceil(4)
+}
+
+/// Partition `content` into up to 8 line/paragraph-aligned ~160-token windows with ~32-token
+/// overlap, scoring each window by `0.45*idf + 0.35*exact_atom + 0.20*best_facet`.
+pub fn plan_candidate_windows(
+    content: &str,
+    idf_terms: &[(String, f64)],
+    exact_atoms: &[String],
+    facets: &[String],
+) -> Vec<CandidateWindowPlan> {
+    const TARGET_CHARS: usize = 640; // ~160 tokens
+    const OVERLAP_CHARS: usize = 128; // ~32 tokens
+    const MAX_WINDOWS: usize = 8;
+
+    if content.is_empty() {
+        return Vec::new();
+    }
+
+    let mut line_spans: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    for chunk in content.split_inclusive('\n') {
+        let end = pos + chunk.len();
+        if chunk.len() <= TARGET_CHARS {
+            line_spans.push((pos, end));
+        } else {
+            let mut sub_start = pos;
+            while sub_start < end {
+                let mut sub_end = floor_char_boundary(content, (sub_start + TARGET_CHARS).min(end));
+                if sub_end <= sub_start {
+                    sub_end = ceil_char_boundary(content, sub_start + 1).min(end);
+                }
+                line_spans.push((sub_start, sub_end));
+                sub_start = sub_end;
+            }
+        }
+        pos = end;
+    }
+    if line_spans.is_empty() {
+        line_spans.push((0, content.len()));
+    }
+
+    let mut raw_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut start_idx = 0usize;
+    while start_idx < line_spans.len() && raw_ranges.len() < MAX_WINDOWS {
+        let win_start = line_spans[start_idx].0;
+        let mut end_idx = start_idx;
+        let mut win_end = line_spans[end_idx].1;
+        while end_idx + 1 < line_spans.len()
+            && line_spans[end_idx + 1].1.saturating_sub(win_start) <= TARGET_CHARS
+        {
+            end_idx += 1;
+            win_end = line_spans[end_idx].1;
+        }
+        raw_ranges.push((win_start, win_end));
+        if end_idx + 1 >= line_spans.len() {
+            break;
+        }
+        let target_next_start = win_end.saturating_sub(OVERLAP_CHARS);
+        let mut next_idx = end_idx + 1;
+        while next_idx > start_idx + 1 && line_spans[next_idx - 1].0 >= target_next_start {
+            next_idx -= 1;
+        }
+        start_idx = next_idx.max(start_idx + 1);
+    }
+
+    let total_idf: f64 = idf_terms.iter().map(|(_, w)| w.max(0.0)).sum();
+    let idf_lower: Vec<(String, f64)> = idf_terms
+        .iter()
+        .filter(|(t, w)| !t.is_empty() && *w > 0.0)
+        .map(|(t, w)| (t.to_ascii_lowercase(), *w))
+        .collect();
+
+    let mut plans: Vec<CandidateWindowPlan> = raw_ranges
+        .into_iter()
+        .map(|(s, e)| {
+            let slice = &content[s..e];
+            let slice_lower = slice.to_ascii_lowercase();
+
+            let idf_score = if total_idf > 0.0 {
+                let matched_idf: f64 = idf_lower
+                    .iter()
+                    .filter(|(t, _)| find_word_boundary_match(&slice_lower, t).is_some())
+                    .map(|(_, w)| *w)
+                    .sum();
+                (matched_idf / total_idf).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+
+            let (exact_atom_score, has_exact_atom) = if exact_atoms.is_empty() {
+                (0.0, false)
+            } else {
+                let matched = exact_atoms
+                    .iter()
+                    .filter(|a| !a.is_empty() && slice.contains(a.as_str()))
+                    .count();
+                (
+                    (matched as f64 / exact_atoms.len() as f64).clamp(0.0, 1.0),
+                    matched > 0,
+                )
+            };
+
+            let (best_facet_score, has_facet) = if facets.is_empty() {
+                (0.0, false)
+            } else {
+                let mut best = 0.0f64;
+                for facet in facets {
+                    let fl = facet.to_ascii_lowercase();
+                    if fl.is_empty() {
+                        continue;
+                    }
+                    if slice_lower.contains(&fl) {
+                        best = 1.0;
+                        break;
+                    }
+                    let ftoks: Vec<&str> = fl
+                        .split(|c: char| !c.is_alphanumeric() && c != '_')
+                        .filter(|t| t.len() >= 2)
+                        .collect();
+                    if !ftoks.is_empty() {
+                        let hits = ftoks
+                            .iter()
+                            .filter(|t| find_word_boundary_match(&slice_lower, t).is_some())
+                            .count();
+                        best = best.max(hits as f64 / ftoks.len() as f64);
+                    }
+                }
+                (best.clamp(0.0, 1.0), best >= 0.5)
+            };
+
+            let score = 0.45 * idf_score + 0.35 * exact_atom_score + 0.20 * best_facet_score;
+            CandidateWindowPlan {
+                byte_range: (s, e),
+                score,
+                approx_tokens: approx_tokens_chars(e.saturating_sub(s)),
+                has_exact_atom,
+                has_facet,
+            }
+        })
+        .collect();
+
+    plans.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.byte_range.0.cmp(&b.byte_range.0))
+    });
+    plans
+}
+
+/// Merge overlapping or nearby (`<= 32` bytes apart) byte ranges into sorted disjoint spans.
+pub fn merge_window_byte_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted: Vec<(usize, usize)> = ranges.iter().copied().filter(|(s, e)| s < e).collect();
+    sorted.sort_by_key(|&(s, e)| (s, e));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+    for (s, e) in sorted {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1.saturating_add(32) {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    merged
+}
+
 /// Source evidence record supplied to Stage-3 compression (P3.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceSourceHit {
@@ -653,6 +834,35 @@ mod tests {
             m20.text.contains(long_sym),
             "20-token symbol must not be truncated: {}",
             m20.text
+        );
+    }
+
+    #[test]
+    fn plan_candidate_windows_aligns_lines_caps_at_8_and_scores_atoms_and_facets() {
+        let mut doc = String::new();
+        for i in 0..80 {
+            if i == 55 {
+                doc.push_str("line 55 invokes exact_target_fn for retry backoff\n");
+            } else {
+                doc.push_str(&format!("line {i:02}: routine filler words in paragraph\n"));
+            }
+        }
+        let plans = plan_candidate_windows(
+            &doc,
+            &[("retry".into(), 3.0), ("backoff".into(), 2.5)],
+            &["exact_target_fn".into()],
+            &["retry backoff".into()],
+        );
+        assert!(!plans.is_empty() && plans.len() <= 8);
+        let top = &plans[0];
+        let slice = &doc[top.byte_range.0..top.byte_range.1];
+        assert!(slice.contains("exact_target_fn"));
+        assert!(top.has_exact_atom);
+        assert!(top.has_facet);
+        assert!(top.score > 0.9);
+        assert_eq!(
+            merge_window_byte_ranges(&[(10, 50), (40, 90), (110, 140), (200, 230)]),
+            vec![(10, 140), (200, 230)]
         );
     }
 }

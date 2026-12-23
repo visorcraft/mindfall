@@ -575,6 +575,7 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
     items = build_benchmark_items()
 
     t0 = time.perf_counter()
+    resolved_dtype = "synthetic_smoke"
     if args.synthetic_smoke:
         outputs = {it["id"]: it["sample_good"] for it in items}
     else:
@@ -592,6 +593,7 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
         cfg = AutoConfig.from_pretrained(args.model)
         arch_list = getattr(cfg, "architectures", None) or []
         dtype = torch.bfloat16 if (args.bf16 and device == "cuda") else torch.float32
+        resolved_dtype = str(dtype).removeprefix("torch.")
         if any("ConditionalGeneration" in a for a in arch_list):
             from transformers import AutoModelForImageTextToText
 
@@ -643,6 +645,7 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
         "adapter_path": args.adapter_path,
         "adapter_sha256": _adapter_weights_sha256(args.adapter_path),
         "adapter_scale": float(args.adapter_scale) if args.adapter_path else None,
+        "dtype": resolved_dtype,
         "generation": {
             "max_new_tokens": int(args.max_new_tokens),
             "enable_thinking": False,

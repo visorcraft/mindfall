@@ -31,7 +31,7 @@ Native Rust persistent neural memory substrate, controlled retrieval benchmark h
 | **R7** (Dense + Sparse RRF) | 0.476 | **0.529** (`+0.053`) | 0.825 | 0.615 | **0.000** | 4.17 / 69.42 |
 | **R1** (Normalized Hybrid + Recency) | 0.482 | **0.544** (`+0.062`) | **0.874** | **0.659** | **0.000** | 4.17 / 69.42 |
 
-### Approach 1 (`NVIDIA-Nemotron-3.5-Bolt-E4B-BF16` → `Q4_K_M-tripi2d.gguf`, Closed-Loop Eval on `63,508` Unseen Chunks)
+### Approach 1 (`NVIDIA-Nemotron-3.5-Bolt-E4B-BF16` → `Q4_K_M.gguf`, Closed-Loop Eval on `63,508` Unseen Chunks)
 
 | Metric (`locked_120_chat` unless noted) | v1 (`r=16`) | v2 Clean (`v0.1.1`) | **v3 (`adapter_sft`, `w_sym=2.5`)** | v2 Clean `dev_120` | v3 `dev_120` |
 |---|---:|---:|---:|---:|---:|
@@ -45,7 +45,7 @@ Native Rust persistent neural memory substrate, controlled retrieval benchmark h
 
 *v3 trade-off note: Exact-copy symbol weighting (`--symbol-loss-weight 2.5`) delivers large gains on exact-symbol fidelity (`+54.6%`), Answer F1 (`+13.1%`), and unseen mode routing (`+7.50 pts`), with small dips relative to v2 Clean on citation grounding (`0.9800 -> 0.9652`), query syntax (`0.9917 -> 0.9583`), and memory recall (`0.7008 -> 0.6921`).*
 
-- **Approach 1 v4.1 SFT & Fixed Phase A Online RPO (`v0.3.0` released at `064048c`, dual-NAS + live ARM64 verified, see [docs/benchmarks.md](docs/benchmarks.md) §3.9–§3.10):** Zero `default_prefix`, zero alias fallback over the `63,508`-chunk unseen corpus (`459` steps, `final_loss=0.2979`). Decisively beat uniform-BM25 `base_external_rag`: Exact-symbol F1 **`0.2523–0.2537`** vs `0.1639` (`+54%–55%`), Answer F1 **`0.2870–0.2933`** vs `0.1850` (`+55%–59%`), **`1.0000`** citation grounding (`295/295`, `0` hallucinations), gold citation recall **`0.3024–0.3190`** vs `0.2686`, abstention **`0.9500–0.9583`** vs `0.5000`, temporal `as_of` **`1.0000`** (`13/13` locked, `8/8` dev), and **`gencap_v41_sft 36/40` (`0.9000`)**. Fixed Phase A Online RPO (`500` prompts, `187` pairs, ReDoS fixed) tied `gencap 36/40` while regressing `dev_full` abstention (`-0.0917`) and `c200` `symF1` (`-0.0202`), so **`v41_sft` is retained** and exported as **`mindfall-nemotron-bolt-e4b-v41-Q4_K_M-tripi2d.gguf`** (`5,302,275,936 B`, `666/666` squeezed tensors, `sha256: 01a0e7d67d6cb7f567c2a8c81d4ff7b5d8fd68f3204ede6a4fea736b56c21849`; SHA-256 verified on `huahin`, `nas`, and `agent-orange`). **Approach 1 `v4.2`** (`--profile v4.2`, warm-start 1 full epoch at `lr=5e-5`, `loss=0.0692`) eliminated locked supersede FPs (`21 -> 0`) and pushed `v42_rpo_locked_full` to `symF1=0.2606 / syntax=1.0000 / mode=0.8583 / grounding=1.0000`, **but** degraded abstention (`0.9500 -> 0.9083` SFT / `0.8583` RPO; `dev_full=0.8167`) and `gencap 35/40`, so **`v4.1 SFT` remains our active champion** (see [docs/benchmarks.md](docs/benchmarks.md) §3.12).
+- **Approach 1 v4.1 SFT & Fixed Phase A Online RPO (`v0.3.0` released at `064048c`, dual-NAS + live ARM64 verified, see [docs/benchmarks.md](docs/benchmarks.md) §3.9–§3.10):** Zero `default_prefix`, zero alias fallback over the `63,508`-chunk unseen corpus (`459` steps, `final_loss=0.2979`). Decisively beat uniform-BM25 `base_external_rag`: Exact-symbol F1 **`0.2523–0.2537`** vs `0.1639` (`+54%–55%`), Answer F1 **`0.2870–0.2933`** vs `0.1850` (`+55%–59%`), **`1.0000`** citation grounding (`295/295`, `0` hallucinations), gold citation recall **`0.3024–0.3190`** vs `0.2686`, abstention **`0.9500–0.9583`** vs `0.5000`, temporal `as_of` **`1.0000`** (`13/13` locked, `8/8` dev), and **`gencap_v41_sft 36/40` (`0.9000`)**. Fixed Phase A Online RPO (`500` prompts, `187` pairs, ReDoS fixed) tied `gencap 36/40` while regressing `dev_full` abstention (`-0.0917`) and `c200` `symF1` (`-0.0202`), so **`v41_sft` is retained** and exported as **`mindfall-nemotron-bolt-e4b-v41-Q4_K_M.gguf`** (`5,302,275,936 B`, `666/666` squeezed tensors, `sha256: 01a0e7d67d6cb7f567c2a8c81d4ff7b5d8fd68f3204ede6a4fea736b56c21849`; SHA-256 verified on `huahin`, `nas`, and `agent-orange`). **Approach 1 `v4.2`** (`--profile v4.2`, warm-start 1 full epoch at `lr=5e-5`, `loss=0.0692`) eliminated locked supersede FPs (`21 -> 0`) and pushed `v42_rpo_locked_full` to `symF1=0.2606 / syntax=1.0000 / mode=0.8583 / grounding=1.0000`, **but** degraded abstention (`0.9500 -> 0.9083` SFT / `0.8583` RPO; `dev_full=0.8167`) and `gencap 35/40`, so **`v4.1 SFT` remains our active champion** (see [docs/benchmarks.md](docs/benchmarks.md) §3.12).
 
 ### Approach 2 (Mid-Layer Cross-Attention Fusion over Frozen `7.94B` Decoder)
 - **v2 (Single 768d CLS vector, `top_k=8`):** Broke out of v1 bank collapse (`0.0542` live Recall@8 on 63.5K unseen chunks, `0.1207` F1 vs `0.1045` frozen base), but `learned` did not beat `shuffled` (`0.1266` F1).
@@ -67,7 +67,7 @@ Native Rust persistent neural memory substrate, controlled retrieval benchmark h
     - **Live Zhouyi V3 NPU (`tripi v1.16.1`, `agent-orange`) & ARM64 `+fp16`:** `4,120`-tok `l23q8_restq4` hits **`16.74×–16.87×` warm wall / `52.6×` TTFT** (`1,963.6 ms` / `1,948.5 ms` vs `32,877.4 ms` RAG; `DFlash k=3 --mkkv-auto-route` `74.82 pp_tps`, `18.06 decode_tps`, `454.42 ms` TTFT). Via production `MindfallRuntime::run_turn_with_kv_page` (now wired across `run_turn` and `--prompt`/`--repl`/`--serve` via `--kv-page`, `--kv-page-dir`, `--kv-max-decoded-bytes`, `0` stray procs, negative missing/corrupt `--kv-page` `rc=2` fail-closed), **`l5_11q8_l17_23q4` (`earlyq8`) hits `15.58×` warm wall / `53.74×` warm TTFT** (`2,161.5 ms` / `572.77 ms`, `--serve` `LatentKvInjection` `14.34 decode_tps`, `--repl` exact-answer parity) vs `l23q8_restq4` (`15.62×` / `53.32×`). On ARM64 `+fp16` (`212/212` Rust tests PASS), `2,048`-tok `MKKV` v2 `l5_11q8_l17_23q4` runs in **`8.902 ms`** (`bf16` direct-load NEON `9.212 ms` / `9.70 GB/s`).
     - **`a2_w7b` Discriminators (`W7B-GOLD-ORACLE-120q` & `W7B-TIERED-V1-120q`, `120/120`, exact `2048`/`256`, `rp=1.08` retired):** Under 100% gold-page oracle retrieval (`118/118`), **all 3 `MongrelKV` arms clear `ans_f1 >= 0.315`** (`bf16 0.4463 / 0.3343`, **`l5_11q8_l17_23q4` `0.4259 / 0.3169`**, **`l23q8_restq4` `0.3987 / 0.3195`**), isolating `15/16` `"I cannot determine..."` FPs + `5` bare `[mem:ID]` rows. On `W7B-TIERED-V1-120q`, the `#262` `208`/multi-hit fix cured `arm4_dual_channel` (`abs 0.3333 fp=80 -> 0.9000 fp=11`, 100% parity with `bf16`); `rp=1.08` is permanently retired (`W8-0` `-0.1057 sym_f1` / `-0.0470 ans_f1`), and isolated **Wave 9A** (`W9A_1..3` from `a2_w7b`) is live on H100.
     - **`W7-0f` Exact-Span Survival (`120q`, `480/480` containment) & Query-Ranked Atomic Eviction:** `21.6%` (`850/3,940`) of authorized spans are `11–20` tokens (validating `max_span_len=20`); `tier1_protected_span` beats NexKV `tier2` by **`+24% to +39%`** at `512`-tok budget (`0.6564`–`0.7386`, **`0.8636`** at `sp=128, b=0.50`), whereas unranked token-level eviction collapses to `2.16%`–`8.52%`. Under real Bolt `GemmaTokenizer` subwords, **`select_tokens_query_ranked_dedup_atomic`** jumps exact-span survival **`10.0×` at 256 tok (`0.0216 -> 0.2167`)** and **`8.5×` at 512 tok (`0.0852 -> 0.7234`)**.
-- **Verification Status:** **`v0.3.5` + Tier 1 `#1–#7` + Tier 2 `#8–#10` + Codex Rounds 16–30 + binary `POST /v1/mkkv/pages` (`88e9bec`, live-verified on Zhouyi V3 NPU) + MemKernel A1/A2/A3 + pure-Rust tiered & `--sharp-top-k` `sharp_v1` retrieval (`79/118`, `78/118` restoring `formal_papers`/`git_evolution` budget) + query-driven `run_turn` / `<db_dir>/memory_pages` auto-discovery `MongrelKV` wiring (live `--prompt`/`--repl`/`--serve` NPU verified) + `memory_page.rs` zero-alloc hex/NEON BF16/`checked_mul` + `p57` `208`/windowed multi-hit span-reader routing (fail-closed hit auth) + store-enforced 5-tier `MemoryTrustRing` (`mem_col::TRUST_RING = 16`, normalized rule kinds, non-disclosing replay) + Codex-hardened T3 + Q16 atomic span eviction** on `master` (prior `v0.3.1` released at `c4ff9c7`, GPG-signed tag, 4 assets verified; reserving `v0.4.0` for the proven Approach 2 champion). **`W7-2e` FINAL (`a2_w7b_base_plain_anchor_bitdrop`, `120/120`, 7/9 gates green)** cleared `gencap 36/40` at `scale=1.0`, `W8-4` Suite 1 `arm4 1.000` / `0/100` leaks on `same_dist` & `ood_format`, debiased interference `0.0`, and `sym_f1=0.3005` on `l5_11q8_l17_23q4` (`ans=0.2491, abs=0.8583`), while `W7B-GOLD-ORACLE-120q` proved `ans_f1 >= 0.315` (`0.3169–0.3343`) and `Wave 9A` (`W9A_1..3` from `a2_w7b`, `rp=1.08` retired; `W9A_1` passed `gencap 36/40` & `suite1` `1.000 / 0/100` leaks) is active on H100. Verified: **`226/226` x86_64 Rust tests**, **`182` Python tests (`108` local OK, `74` torch-gated)**, and **ARM64 `agent-orange:/home/thomas/mindfall_r16`** (`+fp16` release: **`226/226` Rust tests**, `runtime_tests 46/46`, `memory_page::tests 7/7`, `l5_11q8_l17_23q4` `8.902 ms` / `bf16` direct-load NEON `9.212 ms` @ `9.70 GB/s`). *Zero catastrophic forgetting across Approach 1 checkpoints (`gencap_base 34/40`, `v3 35/40`, `v4 36/40`, `v4.1 36/40`, `v4.2 35/40`) and Approach 2 Wave 3B Pilots 1–2 (`35/40`), Wave 6B (`35/40`), and Wave 7B / Wave 8 / Wave 9A_1 (`36/40`).*
+- **Verification Status:** **`v0.3.6` + Tier 1 `#1–#7` + Tier 2 `#8–#10` + Codex Rounds 16–30 + canonical `POST /v1/mongrelkv/pages` (`88e9bec`, `tripi v1.16.2`, live-verified on Zhouyi V3 NPU) + `--llama-server` dedicated `llama.cpp` backend + clean GGUF naming (in-place 2D normalization) + opt-in `sharp_v2` retrieval flags + MemKernel A1/A2/A3 + pure-Rust tiered & `--sharp-top-k` `sharp_v1` retrieval (`79/118`, `78/118` restoring `formal_papers`/`git_evolution` budget) + query-driven `run_turn` / `<db_dir>/memory_pages` auto-discovery `MongrelKV` wiring (live `--prompt`/`--repl`/`--serve` NPU verified) + `memory_page.rs` zero-alloc hex/NEON BF16/`checked_mul` + `p57` `208`/windowed multi-hit span-reader routing (fail-closed hit auth) + store-enforced 5-tier `MemoryTrustRing` (`mem_col::TRUST_RING = 16`, normalized rule kinds, non-disclosing replay) + Codex-hardened T3 + Q16 atomic span eviction** on `master` (prior `v0.3.1` released at `c4ff9c7`, GPG-signed tag, 4 assets verified; reserving `v0.4.0` for the proven Approach 2 champion). **`W7-2e` FINAL (`a2_w7b_base_plain_anchor_bitdrop`, `120/120`, 7/9 gates green)** cleared `gencap 36/40` at `scale=1.0`, `W8-4` Suite 1 `arm4 1.000` / `0/100` leaks on `same_dist` & `ood_format`, debiased interference `0.0`, and `sym_f1=0.3005` on `l5_11q8_l17_23q4` (`ans=0.2491, abs=0.8583`), while `W7B-GOLD-ORACLE-120q` proved `ans_f1 >= 0.315` (`0.3169–0.3343`) and `Wave 9A` (`W9A_1..3` from `a2_w7b`, `rp=1.08` retired; `W9A_1` passed `gencap 36/40` & `suite1` `1.000 / 0/100` leaks) is active on H100. Verified: **`231/231` x86_64 Rust tests**, **`183` Python tests (`109` local OK, `74` torch-gated)**, and **ARM64 `agent-orange:/home/thomas/mindfall_r16`** (`+fp16` release: **`226/226` Rust tests**, `runtime_tests 46/46`, `memory_page::tests 7/7`, `l5_11q8_l17_23q4` `8.902 ms` / `bf16` direct-load NEON `9.212 ms` @ `9.70 GB/s`). *Zero catastrophic forgetting across Approach 1 checkpoints (`gencap_base 34/40`, `v3 35/40`, `v4 36/40`, `v4.1 36/40`, `v4.2 35/40`) and Approach 2 Wave 3B Pilots 1–2 (`35/40`), Wave 6B (`35/40`), and Wave 7B / Wave 8 / Wave 9A_1 (`36/40`).*
 - **Offline Approach 2 Breakthrough Replay & SCIP Compression (`train/replay_approach2_ideas.py`, `train/eval_scip_evidence_compression.py`, real A100 traces):**
   - **Wave 1A (`120/120`, `1,080` rows):** Idea #2 `malformed_citation_rate` `0.1917–0.2917 -> 0.0000`, `inv` max `0.0083 -> 0.0000` (`22–36` comma-grouped brackets expanded/arm); Idea #4 `28.43%` doc-slot reuse (`428/598`, `11.67%` exact prefix-1 hit, `369.53 MiB` / `106.04 MiB` saved on `fa_5_11_17_23 l23q8_restq4`); Idea #7 `14.15%–16.76%` symbol-like diff tokens; SCIP `512`-tok compact evidence **`74.41%` token reduction** (`2,000.7 -> 512.0`, **`959.49 MiB` saved** on `l23q8_restq4`).
   - **Wave 2A (`60/120`, `300` rows):** Idea #2 `malformed_citation_rate` `0.1000–0.1667 -> 0.0000` (`4–8` attribute headers/arm + `0–5` truncated tails), `inv` `0.0167 -> 0.0000`; Idea #4 `29.19%` doc-slot reuse (`211/298`, `11.67%` exact prefix-1 hit, `192.30 MiB` / `48.02 MiB` saved); Idea #7 `23.63%–27.17%` symbol-like diff tokens (`15.32%–17.57%` identifiers, `5.36%–6.78%` numbers, `1.89%–2.82%` citations); SCIP `512`-tok compact evidence **`74.53%` token reduction** (`2,010.5 -> 512.0`, **`482.93 MiB` saved** on `l23q8_restq4`).
@@ -95,10 +95,10 @@ Native Rust persistent neural memory substrate, controlled retrieval benchmark h
 
 - **Engine Release `v0.3.1` (`c4ff9c7`, GPG-signed tag, 4 assets verified):** Bug-fix and R12 hardening release (no model weight change — continues pairing with `v4.1` GGUF and `Mindfall-P2c-768d`): wires `CitationAllowlistTrie` into `RuntimeTurnOutput::citation_trie_audit` and `--serve` JSON (`mindfall_citation_trie_audit`) with fail-closed comma-group and attribute-header repair, adds opt-in `--strict-write-intent` (3-refusal anti-loop breaker, rejected in `--mcp`), ships the **`MKKV` v2** mixed-precision codec (`l23q8_restq4`, `5,632.06 B/tok`, bit-exact 7-page / 31-layer Python→Rust parity across x86_64 and ARM64 `+fp16` at `max_abs_diff = 0.0`), adds `PrefixKvCacheIndex` (fail-closed `tenant_id > 0`, atomic persistence, eager atomic `WorkingSetController::remove` eviction), adds SCIP-guided `compile_evidence_bundle`, fixes Wave 3/4 R11 `_run_locked_120_suite` 6-tuple unpack and upfront validation ordering, and adds `--quantize-kv-layer-bits` plus offline `replay_approach2_ideas.py`. *Phase 2+3 commits (17/17 live-wired Phase 4–6 modules, ARM64 `3.95×` load speedup, live Gate 13C PASS, Codex R12D & R13C `0/0/0`) target `master`, keeping `v0.3.1` intact and reserving `v0.4.0` for the proven Approach 2 champion.*
 - **GitHub Releases (`v0.1.1+`):** Attach standalone `mindfall_runtime-linux-x86_64`, `mindfall_runtime-linux-aarch64`, `mindfall-p2c-768d.tar.gz` (`165 MB` compressed, `model.safetensors` SHA-256 `041b59016ae773f5c6d30d632a0ea182d5ba5b3d410c24eb27a3439ed416771a`), and `SHA256SUMS.txt`.
-- **Approach 1 v2 Model GGUF (`v0.1.1`):** `mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf` (`5.30 GB`, SHA-256 `591ca8c0b57b976567bf8061167938c699b067ad3e54189f58cdd71f5f0891d7`), paired with NVIDIA's official companion files (`Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf` and `Nemotron-3.5-Bolt-E4B-mmproj-BF16.gguf`).
-- **Approach 1 v3 Model GGUF (`v0.2.0`):** `mindfall-v3-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf` (`5.30 GB`, `666/666` tensors auto-squeezed to 2D, SHA-256 `b37bd040effa8551cb23847b74415be6687a3ac7c304d5934c4418fc9fb1e284`), drop-in compatible with the same official `DFlash` and `mmproj` companions.
-- **Approach 1 v4.1 Model GGUF (`v0.3.0`):** `mindfall-nemotron-bolt-e4b-v41-Q4_K_M-tripi2d.gguf` (`5,302,275,936 B`, `666/666` tensors auto-squeezed to 2D, `gemma4`, SHA-256 `01a0e7d67d6cb7f567c2a8c81d4ff7b5d8fd68f3204ede6a4fea736b56c21849`), drop-in compatible with the same official `DFlash` and `mmproj` companions.
-- **Approach 2 Champion Model GGUF (Wave 5B, staged for Zhouyi V3 NPU):** `mindfall-a2-champ-Q4_K_M-tripi2d.gguf` (`5,302,275,968 B`, `666/666` tensors auto-squeezed to 2D, SHA-256 `6cef3b218bbf91919d317a038a9dd8b9569ca5d0e30cdfb701c5f4be50ef70ee`, packaged in `a2_final_champ_gguf.tar.gz`, `5,223,385,841 B`, SHA-256 `387d61efc2c4a2c50104335d5be290533460584b659d31662d7ae81b8a180719`), drop-in compatible with the same official `DFlash` and `mmproj` companions.
+- **Approach 1 v2 Model GGUF (`v0.1.1`):** `mindfall-v2-nemotron-bolt-e4b-Q4_K_M.gguf` (`5.30 GB`, SHA-256 `591ca8c0b57b976567bf8061167938c699b067ad3e54189f58cdd71f5f0891d7`), paired with NVIDIA's official companion files (`Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf` and `Nemotron-3.5-Bolt-E4B-mmproj-BF16.gguf`).
+- **Approach 1 v3 Model GGUF (`v0.2.0`):** `mindfall-v3-nemotron-bolt-e4b-Q4_K_M.gguf` (`5.30 GB`, `666/666` tensors auto-squeezed to 2D, SHA-256 `b37bd040effa8551cb23847b74415be6687a3ac7c304d5934c4418fc9fb1e284`), drop-in compatible with the same official `DFlash` and `mmproj` companions.
+- **Approach 1 v4.1 Model GGUF (`v0.3.0`):** `mindfall-nemotron-bolt-e4b-v41-Q4_K_M.gguf` (`5,302,275,936 B`, `666/666` tensors auto-squeezed to 2D, `gemma4`, SHA-256 `01a0e7d67d6cb7f567c2a8c81d4ff7b5d8fd68f3204ede6a4fea736b56c21849`), drop-in compatible with the same official `DFlash` and `mmproj` companions.
+- **Approach 2 Champion Model GGUF (Wave 5B, staged for Zhouyi V3 NPU):** `mindfall-a2-champ-Q4_K_M.gguf` (`5,302,275,968 B`, `666/666` tensors auto-squeezed to 2D, SHA-256 `6cef3b218bbf91919d317a038a9dd8b9569ca5d0e30cdfb701c5f4be50ef70ee`, packaged in `a2_final_champ_gguf.tar.gz`, `5,223,385,841 B`, SHA-256 `387d61efc2c4a2c50104335d5be290533460584b659d31662d7ae81b8a180719`), drop-in compatible with the same official `DFlash` and `mmproj` companions.
 - **Opt-In Stage-2 Reranker (`v0.2.0`):** `cross-encoder/ms-marco-MiniLM-L-6-v2` (`87 MB`, Apache-2.0), loaded natively in Rust via Candle when `--reranker-dir` is passed.
 
 ## Release `v0.3.2` + Tier 1 `#1–#7` (Hardened; Tier 2 Kept in Backlog)
@@ -112,10 +112,162 @@ Native Rust persistent neural memory substrate, controlled retrieval benchmark h
 - **Tier 1 #7 (Verification & Audits):** **`175/175` Rust tests** (`23` test targets + 0-test doctests), `cargo fmt --check`, both `clippy` passes (`0` warnings), **`125` local Python tests OK (`skipped=56`, `0` failures)**, Codex Round-15 → 15D & **Round-16** (both P0s + P1/P2 fixes verified; `R16_QUAL_REPROS_OK` + all 3 `valid_to` repros blocked). *R15/R16 ARM64 release re-verification on `agent-orange` is deferred until `08:00` local.*
 - **Tier 2 (`#8–#10` live-verified on Zhouyi V3 NPU):** C11 `MKKV` v2 KV-cache injection (`#8`), pre-decode prefix checkpointing (`#9`, `9,967 → 66.48 ms`, `150×` TTFT), and memory-aware speculative decoding (`#10`, per-request tenant-isolated `literal_hints` L2-only PLD + `DFlash k=3`) verified live on `agent-orange:/home/thomas/tripi_t2` (shipped in `tripi v1.15.0` `8cb9b49` & `v1.15.1` `53effd4`): real document-encoded `MKKV` v2 semantic needle recall (`test_mkkv_npu_semantic`, zero-shot stock Bolt E4B `TNPU0004`) achieved exact `"Port 9473 and authorization token COBALT-XR7729"` recall on `fa_plus_22_l23q8_restq4` (`788 KB`), `fa_5_11_17_23_bf16`, `fa_5_11_17_23_l23bf16`, and `fa_5_11_17_23_l23bf16_off64` (ARM64 NEON RoPE `+64`: `9.26/10.47 → 5.80/6.94 ms`, `1.60×`/`1.51×`), and `literal_hints` boosted exact-symbol decode from `15.43 → 30.77 tok/s` (`1.99×`, `tpp 1.006 → 2.419`, `94` L2 accepted) and combined `MKKV` v2 from `14.58 → 23.85 tok/s` (`1.64×`, `51` L2 accepted) with 100% greedy parity and zero cross-tenant leakage.
 
-## Quick Start
+## Quick Start: Using the Mindfall GGUF with `llama.cpp`
+
+Loading the GGUF by itself in `llama-cli` or Ollama gives you a normal 4B chat model — **no memory database is listening**, so any `<mem_query>` tag it emits goes unanswered. To get Mindfall's persistent memory, grounding citations, trust-ring enforcement, and temporal queries, you run **two small pieces together**:
+
+```text
+  Your terminal / app / curl / IDE
+                │
+                ▼
+     ┌─────────────────────────┐
+     │    mindfall_runtime     │◄── MongrelDB (--db ./mindfall.db)
+     │  (intercepts <mem_*>)   │◄── Candle embedder (--embedder-dir)
+     └──────────┬──────────────┘
+                │ OpenAI-compatible HTTP (/v1/chat/completions)
+                ▼
+     ┌─────────────────────────┐
+     │  llama-server (stock    │◄── mindfall-nemotron-bolt-e4b-v41-Q4_K_M.gguf
+     │  llama.cpp) or tripi    │
+     └─────────────────────────┘
+```
+
+### What You Need
+
+1. **`mindfall_runtime` binary** — grab a prebuilt binary from GitHub Releases or build from source (`cargo build --release --bin mindfall_runtime`).
+2. **`Mindfall-P2c-768d` embedder** — download `mindfall-p2c-768d.tar.gz` from GitHub Releases and unpack it to `./models/mindfall-p2c-768d/`. *(For quick offline smoke tests only, you can pass `--allow-hash-embedder` instead — non-semantic.)*
+3. **Finalized Approach 1 GGUF** — `mindfall-nemotron-bolt-e4b-v41-Q4_K_M.gguf` (`5.30 GB`, SHA-256 `01a0e7d67d6cb7f567c2a8c81d4ff7b5d8fd68f3204ede6a4fea736b56c21849`).
+   - *Why ``?* `llama-quantize` pads tensor descriptors with trailing `1`s (e.g. `[2560, 10240, 1, 1]`). `squeeze_gguf_2d.py` trims only those trailing `1`s in the header while keeping all tensor weights and alignments bit-for-bit identical. It is a **standard portable `Q4_K_M` GGUF v3** that runs on CPU, CUDA, Metal, Vulkan, ROCm, **and** packs straight into CIX P1 `tripi-pack-npu`.
+4. **Recent `llama.cpp` (`llama-server`) with Gemma-4 (`gemma4`) support** — older builds without `gemma4` will not recognize the architecture.
+
+### Step 1 — Index Your Repo or Docs into MongrelDB (No LLM Needed)
 
 ```bash
-# Build & verify
+./target/release/mindfall_runtime \
+  --db ./mindfall.db \
+  --embedder-dir ./models/mindfall-p2c-768d \
+  --sync-repo /path/to/your/repo \
+  --structural
+```
+
+Re-running `--sync-repo` later skips unchanged chunks (zero re-embedding), bi-temporally supersedes edited chunks, and retires deleted files.
+
+### Step 2 — Start Stock `llama-server` (`llama.cpp`)
+
+```bash
+llama-server \
+  -m /path/to/mindfall-nemotron-bolt-e4b-v41-Q4_K_M.gguf \
+  --host 127.0.0.1 \
+  --port 8080 \
+  -c 8192 \
+  -ngl 99
+```
+
+Use `-ngl 0` for CPU-only, or `-ngl 99` for CUDA / Metal / Vulkan / ROCm GPU offload.
+
+### Step 3 — Run `mindfall_runtime` Pointed at `llama-server`
+
+`--llama-server <HOST:PORT>` is the dedicated backend flag for stock `llama.cpp` `llama-server` — it auto-discovers `n_ctx` via `GET /props` and the model ID via `GET /v1/models`, sends clean OpenAI-compatible payloads with `cache_prompt: true` (zero TriPi-only fields), and injects `<mem_result>` via standard chat messages. Use `--tripi-server` instead when targeting `tripi-server` (`assistant_prefill`, `DFlash`, Zhouyi V3 NPU, and `POST /v1/mongrelkv/pages`).
+
+**A. One-shot prompt (`--prompt`)** — add `--show-trace` to inspect the raw `<mem_query>` / `<mem_result>` XML spans:
+
+```bash
+./target/release/mindfall_runtime \
+  --db ./mindfall.db \
+  --embedder-dir ./models/mindfall-p2c-768d \
+  --llama-server 127.0.0.1:8080 \
+  --context-window 8192 \
+  --verify-answer \
+  --prompt "Where is trust-ring enforcement implemented? Cite [mem:<id>]."
+```
+
+**B. Interactive multi-turn terminal chat (`--repl`):**
+
+```bash
+./target/release/mindfall_runtime \
+  --db ./mindfall.db \
+  --embedder-dir ./models/mindfall-p2c-768d \
+  --llama-server 127.0.0.1:8080 \
+  --context-window 8192 \
+  --verify-answer \
+  --repl
+```
+
+**C. OpenAI-compatible HTTP proxy (`--serve`)** — read-only by default; add `--allow-writes --strict-write-intent` only if you want the model to persist new memories, and `--api-key <SECRET>` (or `MINDFALL_API_KEY`) whenever binding a non-loopback address:
+
+```bash
+./target/release/mindfall_runtime \
+  --db ./mindfall.db \
+  --embedder-dir ./models/mindfall-p2c-768d \
+  --llama-server 127.0.0.1:8080 \
+  --context-window 8192 \
+  --verify-answer \
+  --serve 127.0.0.1:8090
+```
+
+Send any standard OpenAI chat request to `mindfall_runtime` on port `8090` (not directly to `llama-server` on `8080`):
+
+```bash
+curl -s http://127.0.0.1:8090/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "mindfall",
+    "messages": [{"role": "user", "content": "What port does our API listen on? Cite [mem:<id>]."}]
+  }'
+```
+
+**D. MCP server for IDEs / coding agents (`--mcp`)** — queries and writes MongrelDB directly over stdio JSON-RPC 2.0 (no `llama-server` needed; add `--allow-writes` to enable `mindfall_write`):
+
+```bash
+./target/release/mindfall_runtime \
+  --db ./mindfall.db \
+  --embedder-dir ./models/mindfall-p2c-768d \
+  --mcp
+```
+
+### Alternative Backends
+
+- **In-process `llama.cpp` C FFI (`--features llama-ffi`, single process):** When compiled against `llama.h`/`libllama`, you can skip `llama-server` and run:
+  ```bash
+  cargo run --release --features llama-ffi --bin mindfall_runtime -- \
+    --db ./mindfall.db \
+    --embedder-dir ./models/mindfall-p2c-768d \
+    --model /path/to/mindfall-nemotron-bolt-e4b-v41-Q4_K_M.gguf \
+    --n-ctx 8192 \
+    --n-gpu-layers 99 \
+    --repl
+  ```
+  *For most users, running stock `llama-server` + `--llama-server` is simpler to set up and upgrade.*
+
+- **`tripi-cli` / `tripi-server` (native `assistant_prefill`, `DFlash` + `mmproj`, and Zhouyi V3 NPU):**
+  ```bash
+  ./target/release/mindfall_runtime \
+    --db ./mindfall.db \
+    --embedder-dir ./models/mindfall-p2c-768d \
+    --tripi-cli /path/to/tripi-cli \
+    --model /path/to/mindfall-nemotron-bolt-e4b-v41-Q4_K_M.gguf \
+    --drafter /path/to/Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf \
+    --drafter-k 3 \
+    --mmproj /path/to/Nemotron-3.5-Bolt-E4B-mmproj-BF16.gguf \
+    --repl
+  ```
+  Or start `tripi-server` on `127.0.0.1:8000` (see [docs/deployment-tripi.md](docs/deployment-tripi.md)) and point `--tripi-server 127.0.0.1:8000` at it.
+
+### Backend Comparison
+
+| Feature | Stock `llama-server` (`llama.cpp`) | `tripi-server` (CPU / GPU) | `tripi-server` (CIX P1 / Zhouyi V3 NPU) |
+|---|---|---|---|
+| Runs `v41` `.gguf` as-is | Yes (`gemma4` build, `--llama-server`) | Yes (`--tripi-server`) | Yes (`tripi-pack-npu`, `--tripi-server`) |
+| Approach 1 (`<mem_query>` / `<mem_result>`) | Yes | Yes | Yes |
+| Portable across x86_64 / ARM64 / CUDA / Metal / Vulkan | Yes | Yes | NPU bundle is CIX P1-specific |
+| Native `assistant_prefill` continuation | No (auto chat fallback) | Yes | Yes |
+| `DFlash` speculative drafts + `mmproj` | No | Yes | Yes |
+| Approach 2 `MongrelKV` KV-page injection | No | Yes (when enabled) | Yes (`~16×` wall / `~53×` TTFT) |
+
+### Build & Verify from Source
+
+```bash
+# Build & verify Rust crate
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo clippy --lib --features llama-ffi -- -D warnings
@@ -124,28 +276,4 @@ cargo test
 # Offline trainer unit tests
 python3 -m py_compile train/*.py data_scripts/*.py
 python3 -m unittest discover -s train -p 'test_*.py'
-
-# Ingest or incrementally sync a git repository with Mindfall-P2c-768d
-cargo run --release --bin mindfall_runtime -- \
-  --db /path/to/mindfall.db \
-  --embedder-dir /path/to/p2_retriever/final \
-  --sync-repo /path/to/your/repo
-
-# Interactive REPL or OpenAI-compatible HTTP proxy backed by TriPi (DFlash + mmproj)
-cargo run --release --bin mindfall_runtime -- \
-  --db /path/to/mindfall.db \
-  --embedder-dir /path/to/p2_retriever/final \
-  --tripi-cli /path/to/tripi-cli \
-  --model /path/to/mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf \
-  --drafter /path/to/Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf \
-  --drafter-k 3 \
-  --mmproj /path/to/Nemotron-3.5-Bolt-E4B-mmproj-BF16.gguf \
-  --repl
-
-# Or drive a running tripi-server directly (auto-discovers served model via GET /v1/models)
-cargo run --release --bin mindfall_runtime -- \
-  --db /path/to/mindfall.db \
-  --embedder-dir /path/to/p2_retriever/final \
-  --tripi-server 127.0.0.1:8000 \
-  --prompt "Query your memory for DFlash settings and cite [mem:<id>]."
 ```

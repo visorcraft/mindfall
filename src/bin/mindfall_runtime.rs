@@ -46,8 +46,8 @@ use mindfall::recall_bridge::{
 };
 use mindfall::reranker::{CandleCrossEncoderReranker, Reranker};
 use mindfall::runtime::{
-    HashEmbeddingProvider, LlamaBackend, MindfallRuntime, RuntimeConfig, ScriptedLlamaBackend,
-    TriPiBackend, TriPiConfig, TriPiMode, TriPiServerEndpoint,
+    HashEmbeddingProvider, LlamaBackend, LlamaServerConfig, MindfallRuntime, RuntimeConfig,
+    ScriptedLlamaBackend, TriPiBackend, TriPiConfig, TriPiMode, TriPiServerEndpoint,
 };
 use mindfall::scip::import_scip_file;
 use mindfall::session::{ReuseDecision, SessionKey, SessionStore};
@@ -291,6 +291,12 @@ fn print_usage() {
         "  --tripi-endpoint <E>  TriPi server endpoint: chat (/v1/chat/completions, default) or completions"
     );
     println!(
+        "  --llama-server <H:P>  Drive stock llama.cpp llama-server via clean OpenAI HTTP/1.1 (default port 8080)"
+    );
+    println!(
+        "  --llama-endpoint <E>  Alias for --tripi-endpoint: chat (/v1/chat/completions, default) or completions"
+    );
+    println!(
         "  --profile <NAME>      Optional TriPi profile label (e.g. nemotron-bolt-e4b-accel-spec)"
     );
     println!("  --n-ctx <N>           Context window size for llama-ffi (default: 4096)");
@@ -407,6 +413,7 @@ struct CliArgs {
     npu_cache: Option<PathBuf>,
     tripi_cli: Option<PathBuf>,
     tripi_server: Option<String>,
+    llama_server: Option<String>,
     tripi_endpoint: TriPiServerEndpoint,
     profile: Option<String>,
     n_ctx: u32,
@@ -529,6 +536,7 @@ where
         npu_cache: None,
         tripi_cli: None,
         tripi_server: None,
+        llama_server: None,
         tripi_endpoint: TriPiServerEndpoint::ChatCompletions,
         profile: None,
         n_ctx: 4096,
@@ -1087,10 +1095,13 @@ where
             "--tripi-server" => {
                 cli.tripi_server = Some(args.next().ok_or("--tripi-server requires HOST:PORT")?);
             }
-            "--tripi-endpoint" => {
+            "--llama-server" => {
+                cli.llama_server = Some(args.next().ok_or("--llama-server requires HOST:PORT")?);
+            }
+            "--tripi-endpoint" | "--llama-endpoint" => {
                 let v = args
                     .next()
-                    .ok_or("--tripi-endpoint requires 'chat' or 'completions'")?;
+                    .ok_or_else(|| format!("{flag} requires 'chat' or 'completions'"))?;
                 cli.tripi_endpoint = match v.as_str() {
                     "chat" | "chat_completions" | "/v1/chat/completions" => {
                         TriPiServerEndpoint::ChatCompletions
@@ -1098,7 +1109,7 @@ where
                     "completions" | "text" | "/v1/completions" => TriPiServerEndpoint::Completions,
                     _ => {
                         return Err(format!(
-                            "invalid --tripi-endpoint '{v}' (expected 'chat' or 'completions')"
+                            "invalid {flag} '{v}' (expected 'chat' or 'completions')"
                         ))
                     }
                 };
@@ -3528,6 +3539,19 @@ fn main() {
         process::exit(2);
     }
 
+    if cli.llama_server.is_some()
+        && (cli.tripi_server.is_some()
+            || cli.tripi_cli.is_some()
+            || cli.kv_page.is_some()
+            || cli.kv_page_dir.is_some()
+            || cli.bench_kv_turn.is_some())
+    {
+        eprintln!(
+            "error: --llama-server cannot be combined with --tripi-server, --tripi-cli, --kv-page, --kv-page-dir, or --bench-kv-turn"
+        );
+        process::exit(2);
+    }
+
     if cli.mcp && cli.strict_write_intent {
         eprintln!("error: --strict-write-intent is not applicable in --mcp mode");
         process::exit(2);
@@ -3554,6 +3578,19 @@ fn main() {
 
     if cli.structural && cli.sync_repo.is_none() && cli.ingest_repo.is_none() {
         eprintln!("error: --structural requires --sync-repo or --ingest-repo");
+        process::exit(2);
+    }
+
+    if cli.llama_server.is_some()
+        && (cli.tripi_server.is_some()
+            || cli.tripi_cli.is_some()
+            || cli.kv_page.is_some()
+            || cli.kv_page_dir.is_some()
+            || cli.bench_kv_turn.is_some())
+    {
+        eprintln!(
+            "error: --llama-server cannot be combined with --tripi-server, --tripi-cli, --kv-page, --kv-page-dir, or --bench-kv-turn"
+        );
         process::exit(2);
     }
 
@@ -3753,6 +3790,19 @@ fn main() {
                 process::exit(1);
             }
         }
+    }
+
+    if cli.llama_server.is_some()
+        && (cli.tripi_server.is_some()
+            || cli.tripi_cli.is_some()
+            || cli.kv_page.is_some()
+            || cli.kv_page_dir.is_some()
+            || cli.bench_kv_turn.is_some())
+    {
+        eprintln!(
+            "error: --llama-server cannot be combined with --tripi-server, --tripi-cli, --kv-page, --kv-page-dir, or --bench-kv-turn"
+        );
+        process::exit(2);
     }
 
     if cli.mcp && (cli.cartridge_hmac_key_env.is_some() || cli.page_hmac_key_env.is_some()) {
@@ -4084,6 +4134,19 @@ fn main() {
         || cli.exec_span.is_some()
         || cli.archive_tool_json.is_some()
         || cli.batch_exec_jsonl;
+    if cli.llama_server.is_some()
+        && (cli.tripi_server.is_some()
+            || cli.tripi_cli.is_some()
+            || cli.kv_page.is_some()
+            || cli.kv_page_dir.is_some()
+            || cli.bench_kv_turn.is_some())
+    {
+        eprintln!(
+            "error: --llama-server cannot be combined with --tripi-server, --tripi-cli, --kv-page, --kv-page-dir, or --bench-kv-turn"
+        );
+        process::exit(2);
+    }
+
     if cli.mcp && has_stdout_cli_action {
         eprintln!(
             "error: --mcp cannot be combined with stdout-producing CLI actions (stdout must remain pure JSON-RPC 2.0)"
@@ -4819,6 +4882,19 @@ fn main() {
         }
     }
 
+    if cli.llama_server.is_some()
+        && (cli.tripi_server.is_some()
+            || cli.tripi_cli.is_some()
+            || cli.kv_page.is_some()
+            || cli.kv_page_dir.is_some()
+            || cli.bench_kv_turn.is_some())
+    {
+        eprintln!(
+            "error: --llama-server cannot be combined with --tripi-server, --tripi-cli, --kv-page, --kv-page-dir, or --bench-kv-turn"
+        );
+        process::exit(2);
+    }
+
     if cli.mcp {
         let mcp_ledger = if cli.allow_writes {
             let anchor_key = match parse_ledger_hmac_key() {
@@ -5185,6 +5261,50 @@ fn main() {
         return;
     }
 
+    if let Some(ref addr) = cli.llama_server {
+        let (host, port_str) = addr.rsplit_once(':').unwrap_or((addr.as_str(), "8080"));
+        let port: u16 = match port_str.parse() {
+            Ok(p) => p,
+            Err(_) => {
+                eprintln!("error: invalid --llama-server port '{port_str}'");
+                process::exit(2);
+            }
+        };
+        let model_name = cli
+            .model
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let system_prompt = if !cli.repl
+            && cli.serve.is_none()
+            && cli.tripi_endpoint != TriPiServerEndpoint::Completions
+        {
+            Some(DEFAULT_SYSTEM_PROMPT.to_string())
+        } else {
+            None
+        };
+        let backend = TriPiBackend::llama_server(LlamaServerConfig {
+            host: host.to_string(),
+            port,
+            model_name,
+            server_endpoint: cli.tripi_endpoint,
+            system_prompt,
+            cache_prompt: true,
+            max_tokens_per_step: cli.max_tokens_per_step,
+            repeat_penalty: cli.repeat_penalty,
+            effective_context_window: cli.context_window,
+        });
+        let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
+            .with_reranker(reranker)
+            .with_turn_ledger(runtime_turn_ledger);
+        if let Err(e) = dispatch_backend(&cli, rt) {
+            eprintln!("llama-server runtime error: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     if let Some(ref addr) = cli.tripi_server {
         let (host, port_str) = addr.rsplit_once(':').unwrap_or((addr.as_str(), "8000"));
         let port: u16 = match port_str.parse() {
@@ -5321,14 +5441,14 @@ fn main() {
         {
             let _ = (model_path, cli.n_ctx, cli.n_gpu_layers);
             eprintln!(
-                "error: --model requires --tripi-cli, --tripi-server, or compiling with `--features llama-ffi`"
+                "error: --model requires --llama-server, --tripi-cli, --tripi-server, or compiling with `--features llama-ffi`"
             );
             process::exit(2);
         }
     }
 
     eprintln!(
-        "error: specify one of --ingest-repo, --sync-repo, --consolidate, --canary, --verify-ledger, --archive-tool-json, --exec-span, --scripted, --tripi-cli, --tripi-server, or --model"
+        "error: specify one of --ingest-repo, --sync-repo, --consolidate, --canary, --verify-ledger, --archive-tool-json, --exec-span, --scripted, --llama-server, --tripi-cli, --tripi-server, or --model"
     );
     print_usage();
     process::exit(2);
@@ -5531,8 +5651,9 @@ mod tests {
             64 * 1024 * 1024
         );
 
-        // Without --tripi-server, auto-discovery stays off.
+        // Without --tripi-server, auto-discovery stays off (including for --llama-server).
         cli.tripi_server = None;
+        cli.llama_server = Some("127.0.0.1:8080".into());
         let no_srv_att = build_runtime_kv_attachments(
             &cli,
             &db_dir,
@@ -5544,5 +5665,23 @@ mod tests {
         )
         .unwrap();
         assert!(no_srv_att.session.is_none());
+    }
+
+    #[test]
+    fn parses_llama_server_and_endpoint_alias() {
+        let cli = parse_args_from(
+            [
+                "--llama-server",
+                "127.0.0.1:8080",
+                "--llama-endpoint",
+                "completions",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(cli.llama_server.as_deref(), Some("127.0.0.1:8080"));
+        assert!(cli.tripi_server.is_none());
+        assert_eq!(cli.tripi_endpoint, TriPiServerEndpoint::Completions);
     }
 }

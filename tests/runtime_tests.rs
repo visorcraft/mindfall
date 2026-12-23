@@ -270,7 +270,7 @@ fn tripi_backend_chat_completions_auto_discovers_model_and_injects_mem_results()
             );
             let resp_body = serde_json::json!({
                 "object": "list",
-                "data": [{ "id": "mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf", "object": "model" }]
+                "data": [{ "id": "mindfall-v2-nemotron-bolt-e4b-Q4_K_M.gguf", "object": "model" }]
             })
             .to_string();
             let resp = format!(
@@ -302,7 +302,7 @@ fn tripi_backend_chat_completions_auto_discovers_model_and_injects_mem_results()
             let body: serde_json::Value = serde_json::from_str(&req[idx + 4..]).unwrap();
             assert_eq!(
                 body["model"].as_str(),
-                Some("mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf")
+                Some("mindfall-v2-nemotron-bolt-e4b-Q4_K_M.gguf")
             );
             assert_eq!(body["enable_thinking"].as_bool(), Some(false));
             let stops = body["stop"].as_array().expect("expected stop array");
@@ -551,7 +551,7 @@ fn tripi_backend_uses_gemma4_inline_continuation_and_reports_real_usage() {
             assert!(req.starts_with("GET /health "));
             let body = serde_json::json!({
                 "status": "ok",
-                "model": "mindfall-v2-nemotron-bolt-e4b-Q4_K_M-tripi2d.gguf",
+                "model": "mindfall-v2-nemotron-bolt-e4b-Q4_K_M.gguf",
                 "arch": "gemma4"
             })
             .to_string();
@@ -4295,7 +4295,7 @@ fn r18_resident_mkkv_page_cache_and_tenant_lifecycle() {
                     "200 OK",
                     r#"{"data":[{"id":"bolt-e4b"}]}"#.to_string(),
                 )
-            } else if first_line.starts_with("POST /v1/mkkv/pages") {
+            } else if first_line.starts_with("POST /v1/mongrelkv/pages") {
                 put_calls += 1;
                 log_srv.lock().unwrap().push(("PUT".into(), body_part));
                 match put_calls {
@@ -4739,7 +4739,7 @@ fn r20_runtime_tripi_mkkv_e2e_and_same_tenant_preservation() {
                 r#"{"status":"ok","model":"bolt-e4b","arch":"gemma4","supports_mongrel_kv_v2":true,"supports_mongrel_kv_page_cache":true,"supports_literal_hints":true}"#.to_string()
             } else if first_line.starts_with("GET /v1/models") {
                 r#"{"data":[{"id":"bolt-e4b"}]}"#.to_string()
-            } else if first_line.starts_with("POST /v1/mkkv/pages") {
+            } else if first_line.starts_with("POST /v1/mongrelkv/pages") {
                 log_srv.lock().unwrap().push(("PUT".into(), body_part));
                 serde_json::json!({"stored":true,"page_handle":srv_handle,"sha256":srv_sha})
                     .to_string()
@@ -5144,7 +5144,7 @@ fn kv_page_turn_attaches_authorized_literal_hints_and_fails_closed() {
                 r#"{"status":"ok","model":"bolt-e4b","arch":"gemma4","supports_mongrel_kv_v2":true,"supports_mongrel_kv_page_cache":true,"supports_literal_hints":true}"#.to_string()
             } else if first_line.starts_with("GET /v1/models") {
                 r#"{"data":[{"id":"bolt-e4b"}]}"#.to_string()
-            } else if first_line.starts_with("POST /v1/mkkv/pages") {
+            } else if first_line.starts_with("POST /v1/mongrelkv/pages") {
                 serde_json::json!({"stored":true,"page_handle":srv_handle,"sha256":srv_sha})
                     .to_string()
             } else if first_line.starts_with("POST /v1/chat/completions") {
@@ -5477,7 +5477,7 @@ fn r20_binary_mkkv_page_registration_skips_base64_and_falls_back_cleanly() {
                     )
                 } else if first_line.starts_with("GET /v1/models") {
                     (200, "OK", r#"{"data":[{"id":"bolt-e4b"}]}"#.to_string())
-                } else if first_line.starts_with("POST /v1/mkkv/pages") {
+                } else if first_line.starts_with("POST /v1/mongrelkv/pages") {
                     puts_srv.lock().unwrap().push((hdr, body));
                     if put_status == 507 {
                         (
@@ -5811,7 +5811,7 @@ fn codex_audit_hint_tenant_clear_and_multistep_telemetry_preservation() {
                 r#"{"status":"ok","model":"bolt-e4b","arch":"gemma4","supports_mongrel_kv_v2":true,"supports_mongrel_kv_page_cache":true,"supports_literal_hints":true}"#.to_string()
             } else if first.starts_with("GET /v1/models") {
                 r#"{"data":[{"id":"bolt-e4b"}]}"#.to_string()
-            } else if first.starts_with("POST /v1/mkkv/pages") {
+            } else if first.starts_with("POST /v1/mongrelkv/pages") {
                 serde_json::json!({"stored":true,"page_handle":srv_handle,"sha256":srv_sha})
                     .to_string()
             } else if first.starts_with("POST /v1/chat/completions")
@@ -7239,4 +7239,164 @@ fn run_turn_query_driven_selects_matching_page_over_newer_unrelated_page() {
         Some(ExecutionRoute::ExplicitAuditPath)
     );
     assert_eq!(rt.backend().injected_refs, vec!["p_mem_b".to_string()]);
+}
+
+#[test]
+fn llama_server_backend_uses_props_and_clean_openai_payload() {
+    use mindfall::runtime::{LlamaServerConfig, TriPiBackend, TriPiContinuationMode};
+    use mindfall::schema::VALID_OPEN_END;
+    use mindfall::store::MemoryInput;
+    use mindfall::tokenizer::encode_boosted_sparse_terms;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured_bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured_bodies);
+    let saw_props = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_props_clone = Arc::clone(&saw_props);
+
+    let srv = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = std::str::from_utf8(&buf[..pos]).unwrap();
+                    let cl = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let lower = l.to_ascii_lowercase();
+                            lower
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            let pos = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let hdr = std::str::from_utf8(&buf[..pos]).unwrap();
+            let first = hdr.lines().next().unwrap_or("");
+            let body = &buf[pos + 4..];
+
+            let resp_json = if first.starts_with("GET /props") {
+                saw_props_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                serde_json::json!({
+                    "default_generation_settings": { "n_ctx": 8192 }
+                })
+            } else if first.starts_with("GET /v1/models") {
+                serde_json::json!({
+                    "data": [{ "id": "mindfall-nemotron-bolt-e4b-v41-Q4_K_M.gguf" }]
+                })
+            } else if first.starts_with("POST /v1/chat/completions") {
+                let parsed: serde_json::Value = serde_json::from_slice(body).unwrap();
+                let step = {
+                    let mut guard = captured_clone.lock().unwrap();
+                    let idx = guard.len();
+                    guard.push(parsed);
+                    idx
+                };
+                let text = if step == 0 {
+                    "<mem_query mode=\"hybrid\">API port</mem_query>"
+                } else {
+                    "According to [mem:1], the API listens on port 9473."
+                };
+                serde_json::json!({
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": { "role": "assistant", "content": text }
+                    }],
+                    "usage": { "prompt_tokens": 12, "completion_tokens": 8 }
+                })
+            } else {
+                panic!("unexpected llama-server request: {first}");
+            };
+            let payload = resp_json.to_string();
+            let raw_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            sock.write_all(raw_resp.as_bytes()).unwrap();
+        }
+    });
+
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 64).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(64));
+    store
+        .insert_memory(&MemoryInput {
+            id: 1,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "config".into(),
+            origin_lineage_id: 1,
+            symbol_path: "config/api.toml".into(),
+            content: "API listens on port 9473.".into(),
+            dense_vec: Some(embedder.embed_one("API listens on port 9473")),
+            sparse_terms: encode_boosted_sparse_terms("API listens on port 9473", 2.5),
+            valid_from_ts: 100,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 100,
+            superseded_by: None,
+            trust_ring: Default::default(),
+        })
+        .unwrap();
+
+    let backend = TriPiBackend::llama_server(LlamaServerConfig {
+        host: "127.0.0.1".into(),
+        port,
+        ..Default::default()
+    });
+    assert_eq!(
+        backend.continuation_mode(),
+        TriPiContinuationMode::ChatUserFallback
+    );
+
+    let mut rt = MindfallRuntime::new(store, backend, Some(embedder), RuntimeConfig::default());
+    let out = rt.run_turn("What port does the API use?").unwrap();
+    srv.join().unwrap();
+
+    assert!(saw_props.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(out.final_answer.contains("9473"));
+    assert!(out.final_answer.contains("[mem:1]"));
+    assert_eq!(
+        rt.backend().discovered_effective_context_window(),
+        Some(8192)
+    );
+
+    let bodies = captured_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    for b in bodies.iter() {
+        assert_eq!(b.get("cache_prompt").and_then(|v| v.as_bool()), Some(true));
+        for forbidden in [
+            "include_tripi_stats",
+            "pin_prefix",
+            "conversation_id",
+            "enable_thinking",
+            "tenant_id",
+            "mongrel_kv_page_handle",
+            "mongrel_kv_v2_b64",
+            "literal_hints",
+            "lora_scale",
+        ] {
+            assert!(
+                b.get(forbidden).is_none(),
+                "llama-server payload leaked TriPi field '{forbidden}': {b}"
+            );
+        }
+    }
 }
