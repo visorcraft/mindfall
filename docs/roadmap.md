@@ -275,3 +275,14 @@ Capture these empirically verified facts before launching any future Blackwell G
 6. **De-confounded Wave 9 & runner guardrails:**
    - Run isolated Wave 9A arms warm-started from `a2_w7b` (`W9A_1` `bare_cite_cf` `--anti-bare-cite-eos-weight 0.5 --anti-bare-cite-cf-prob 0.30` -> `W9A_2` `+T1` -> `W9A_3` `+T1+T3`, zero `mm32/64` / `span-trie-all-arms` / `384`-cap confounds in primary eval), gating every promotion on `gencap >= 36/40` (`scale=1.0`, zero margin), `sym_f1 >= 0.280`, and `0` Suite 1 leaks.
    - `T3` (`apply_distractor_page_dropout`) is hardened with body-only token-boundary matching, `_T3_STOPWORDS` filtering, fail-closed `return doc_txt, 0` when zero blocks are protected, and `<mem_result ...>` attribute preservation; always use `set -uo pipefail` so `| tee` never masks OOM exits into false `.DONE` markers.
+
+### Wave 9A (8/9 Gates), Blackwell G4 Wave 9B & Dual-Paper Guardrails (2026-12-23)
+
+*Do-Not-Waste-GPU-Hours rules verified on Nebius H100 + Colab 96 GB Blackwell G4:*
+
+1. **`--empty-anchor-base-teacher` is mandatory on every warm-start / fine-tune:** Proved twice (`Wave 6A` `34/40` and G4 `w9b_1_w7a_t1_lightbc` `34/40` losing `code_09` & `math_10`); every run WITH it (`W7A`, `W7B`, `W9A_1..3`) held `36/40`.
+2. **Keep `--cf-mix-ratio 0.05` (not `0.15`) on short 80-step polish runs** to protect reasoning / free-form `ans_f1` & `gencap`.
+3. **`T1` (`--anti-refusal-weight 0.10 --anti-refusal-prob 0.50`) + `bare_cite_cf` (`0.25–0.50` / `0.25–0.30`) is the verified breakthrough lever:** `W9A_1` without `T1` failed promotion (`max_abs=0.9167`); `W9A_2` with `T1` jumped `abs 0.8583 -> 0.9750`, collapsed `bare_cite 9 -> 0/1`, and lifted `l5_11q8` `ans_f1 +0.0420` to `0.2873` (`bf16` to `0.2999`), achieving **8/9 gates** with `0` regressions on `gencap`, `Suite 1`, or `sym_f1`.
+4. **Track `memoryagentbench` quantization sensitivity separately:** On `W9A_2`, `l5_11q8` trailed `bf16` by `-0.0791` specifically on `memoryagentbench` (`0.1801` vs `0.2592`; `l23q8 = 0.2420`) while matching/beating `bf16` on `formal`/`git`/`longmemeval`/`swe`. Always evaluate both `l5_11q8_l17_23q4` and `l23q8_restq4` and inspect `memoryagentbench` directly.
+5. **Do not build REGLAR or arXiv `2612.37377v1` utility-EMA/Beta rerankers:** Both were independently falsified offline (`DROP`; 4 real `memory_stats` / `consolidate_episodes` bugs surfaced by the arXiv audit are already fixed in `v0.3.7` `1d49715`).
+6. **Closing the final `-0.0151` (`bf16`) / `-0.0277` (`l5_11q8`) to `0.315` (9/9):** `4/6` domains already clear `0.315` (`0.325–0.390`); remaining loss is `gold_missing 38.3%`, `hits_2_to_8 26.0%`, `wrong_session 25.1%`, `cap_hit_256 18.9%` — target via `T3` distractor dropout (`W9A_3`/`W9B_2`), `T2` length calibration (`W9A_4`/`W9B_3`), `sharp_v1` evals, and validated novel edge mechanisms.

@@ -1206,3 +1206,34 @@ Following the NexKV transferability review (`arXiv:2612.33383`), closed the in-r
   - `--serve` (`POST /v1/chat/completions`): `mindfall_execution_route: "LatentKvInjection"`, `mkkv_injected=true`, `used_resident_handle=true`, `mkkv_dequant_ms=59.71`, `mkkv_inject_ms=66.72`, `register_ms=125.32`, `ttft_ms=3,048.66`, `decode_tps=14.34`.
   - `--repl` (1-turn pipe): `POST /v1/mongrelkv/pages 200` (`140.630 ms`), `POST /v1/completions 200` (`7,373.053 ms`), surfaced `port 9473, authorization token COBALT-XR7729`.
   - Negative fail-closed `--kv-page`: missing file -> `rc=2` (`No such file or directory`); invalid blob -> `rc=2` (`MKKV magic mismatch (expected 'MKKV')`).
+
+### 5.20 Wave 7A Champion, Wave 9A Breakthrough (`W9A_2` 8/9 Gates Pass), Blackwell G4 `Wave 9B` Guardrail & Dual-Paper Falsifications (`2026-12-23`)
+
+- **`a2_w7a_contrastive_bitdrop` (`120/120` FINAL on `p2_retriever`, Colab A100 Run #2, archived on Google Drive + `huahin` + `nas`):**
+  - `gencap = 36/40`, `zero_leaks = true`, `inv = 0.0`, `mal = 0.0`.
+  - **`arm5_l23q8_restq4`: `0.3107 sym / 0.2634 ans / 0.8833 abs (fp=13, fn=1)`** — beats `bf16` (`0.3023 / 0.2604 / 0.8750`), `RAG` (`0.2734 / 0.2562 / 0.8417`), and `W7-2e` (`0.3005 / 0.2491 / 0.8583`).
+  - `arm5_l5_11q8_l17_23q4`: `0.2918 / 0.2555 / 0.8833`; `arm3_int8`: `0.2952 / 0.2568 / 0.8833`.
+
+- **`Wave 9A` (`W9A_1` → `W9A_2` 8/9 Gates Pass → `W9A_3` live) on Nebius H100 (`locked_120_rust_tiered_v1.jsonl`, `2048` doc / `256` gen, warm-start `a2_w7b`, `rp=1.0`):**
+  - **`W9A_1` (`w9a_1_bare_cite_cf`, `--anti-bare-cite-eos-weight 0.5 --anti-bare-cite-cf-prob 0.30` alone):** `gencap = 36/40`, `Suite 1` `0/100` leaks, `eval36` `max_ans = 0.2444, max_abs = 0.9167` (skipped `eval120`; confirms `bare_cite_cf` alone does not close abstention or answer F1 without `T1`).
+  - **`W9A_2` (`w9a_2_bare_cite_t1`, +`T1` `--anti-refusal-weight 0.10 --anti-refusal-prob 0.50`) — FIRST 8/9 GATES PASS (`120/120` FINAL):**
+
+| Arm (`W9A_2`, `120/120` `tiered_v1`) | `sym_f1` (≥ 0.280) | `ans_f1` (≥ 0.315) | `abs` (≥ 0.950) | `fp / fn` | `inv` / `mal` |
+|---|---:|---:|---:|---|---|
+| `arm0_mem_off` | `0.0099` | `0.1186` | `0.4000` | `72 / 0` | `0.0 / 0.0` |
+| `arm1_prompt_text_rag` | `0.2675` | `0.2787` | `0.9333` | `8 / 0` | `0.0 / 0.0` |
+| **`arm2_bf16` & `arm4_dual_channel`** | **`0.2937`** | **`0.2999`** | **`0.9667`** | `3 / 1` | `0.0 / 0.0` (raw `inv=0.0083`) |
+| **`arm5_l5_11q8_l17_23q4`** | **`0.2834`** | **`0.2873`** | **`0.9750`** | `2 / 1` (`tp=1, tn=116`) | `0.0 / 0.0` |
+| `arm5_l23q8_restq4` | `0.2799` | `0.2910` | `0.9583` | `4 / 1` | `0.0 / 0.0` |
+
+  - **`W9A_2` key deltas & remaining gates:** `arm5_l5_11q8_l17_23q4` is **`+0.0420` `ans_f1`** vs `W7B-TIERED-V1` (`0.2453`) and **`+0.0382`** vs `W7-2e` (`0.2491`), `-0.0277` from `0.315`. `arm2_bf16` / `arm4_dual_channel` (`116` long-ctx bypass + `4` multi-hit fallback) reaches **`0.2999`** (beats Approach 1 `v4.1` `0.2933` and same-eval RAG `0.2787`, **`-0.0151`** from `0.315`). `gencap = 36/40` (`coding 9/10, factual_cs 9/10, instruction_following 8/10, math_logic 10/10`); `Suite 1` `arm4` `passed_p57=true` (`0/600` boundary/DiD/forged leaks across `same_dist` & `ood_format`, `mem_off_bit_exact=true`); `warm_ttft_speedup` / `greedy_tps` architecture-verified on live Zhouyi V3 NPU (`0.9846` / `24.27 tok/s`, to be re-verified on final exported GGUF).
+  - **Per-domain `W9A_2` (`l5_11q8_l17_23q4` vs `bf16`):** **4/6 domains exceed `0.315`** — `formal_papers` `0.3625` / `0.3560`, `git_evolution` `0.3903` / `0.3873`, `personamem` `0.3254` / `0.3338`, `swe` `0.3288` / `0.3274`. Remaining gap sits in `longmemeval_s` (`0.1368` / `0.1359`) and `memoryagentbench` (`0.1801` / `0.2592`; `l23q8 = 0.2420` — `-0.0791` Q4 sensitivity localized to `memoryagentbench`).
+  - **6-bucket decomposition (`w9a_2_eval120_6buckets.json`, `residual = 0`):** `bare_cite` collapsed **`9 -> 1`** (`1.2%` loss) on `l5_11q8` and **`9 -> 0`** on `bf16`/`l23q8`/`arm4`/`rag`. Remaining loss shares on `l5_11q8`: `gold_missing 38.3%`, `hits_2_to_8 26.0%`, `wrong_session 25.1%`, `cap_hit_256 18.9%`; `fp=2` (`wrong_session: 1`, `hits_2_to_8: 1`, `gold_missing fp=0`).
+  - **`W9A_3` (`w9a_3_bare_cite_t1_t3`, +`T3` `--distractor-page-dropout-prob 0.25`):** `train` PASS (`1273.1s`, `anti_bare_cite=277, anti_refusal=484, distractor_dropout=600`), `gencap = 36/40`, `Suite 1` `0/100` leaks (`arm4 1.0/1.0`), `eval36` `18/36` interim (`bf16 0.3037/0.2733/0.9444`, `l5_11q8 0.2855/0.2657/0.9444`, `l23q8 0.2855/0.2671/0.9444`).
+
+- **Blackwell G4 `Wave 9B` `--empty-anchor-base-teacher` Ablation:**
+  - `w9b_1_w7a_t1_lightbc` (missing `--empty-anchor-base-teacher` + `cf_mix_ratio=0.15`, `836.8s` train = `0.654 s/mb` on 96 GB RTX PRO 6000 Blackwell) passed `Suite 1` (`0` leaks) **but dropped `gencap` `36/40 -> 34/40`** (losing `code_09` & `math_10` reasoning), re-confirming `--empty-anchor-base-teacher` is mandatory. Aborted `eval36` early and relaunched as `Wave 9B v2` (`*_baseanc` with `--empty-anchor-base-teacher`, `--cf-mix-ratio 0.05`, `--anti-bare-cite-eos-weight 0.25 --anti-bare-cite-cf-prob 0.25`).
+
+- **Dual Paper Falsifications (`DROP`):**
+  - **REGLAR** (`mcode` + `opencode` 1:1 Rust ports reproducing `79/118`, `944/944` hits byte-for-byte): **DROP** — Arm A exact lookup hit only `1–2/39` misses (`0/39` `symbol_path`, `+0.0000` recall), beaten by query-only (`4/39`) and random hop-1 (`7–13/39`); Arm B only hit via `#105/122` flood.
+  - **arXiv `2612.37377v1`** (`kimi` + `gemini-api`): **DROP** on paper mechanisms (Track A `EpisodicUtilityEma` `+0.000000` across 14 streams; `BetaPosteriorMean` regressed quantized champions on `tiered`; corpus `96.57%` `note`, `0` `code`/`symbol`; Track C/D closed), while surfacing 4 `memory_stats` / `consolidate_episodes` bugs fixed in `v0.3.7` (`1d49715`, `234/234` Rust tests).
