@@ -660,7 +660,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--debiased", action="store_true", default=False, help="Use randomized debiased suite without lexical answer markers")
     p.add_argument("--n-per-family", type=int, default=None, help="Instances per family (default 1 legacy, 8 with --debiased)")
     p.add_argument("--bf16", action="store_true", default=False)
-    p.add_argument("--out-dir", required=True)
+    p.add_argument("--out-dir", "--output-dir", dest="out_dir", required=True)
     p.add_argument("--synthetic-smoke", action="store_true")
     args = p.parse_args(argv)
 

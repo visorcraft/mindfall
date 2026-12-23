@@ -682,7 +682,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--label", type=str, default="base")
     p.add_argument("--max-new-tokens", type=int, default=192)
     p.add_argument("--bf16", action="store_true", default=True)
-    p.add_argument("--out-dir", type=str, required=True)
+    p.add_argument("--out-dir", "--output-dir", dest="out_dir", type=str, required=True)
     p.add_argument("--synthetic-smoke", action="store_true")
     return p
 
