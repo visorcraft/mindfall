@@ -2206,6 +2206,13 @@ def _run_locked_120_suite(
         if not skip_int8:
             arms_cfg.append((f"locked_arm3b_mongrel_kv_{primary_scope_key}_l22bias_{bias_tag}_int8", "mongrel_kv", 8, primary_scope_key, float(l22_doc_bias), None))
     for lb_name, lb_map in (layer_bits_specs or ()):
+        req_layers = {int(x) for x in SCOPE_LAYERS[primary_scope_key]}
+        got_layers = {int(x) for x in lb_map.keys()}
+        if got_layers != req_layers:
+            raise ValueError(
+                f"Suite 2 layer_bits spec {lb_name!r} for scope {primary_scope_key!r} must specify "
+                f"exact layers {sorted(req_layers)}, got {sorted(got_layers)}"
+            )
         arms_cfg.append((f"locked_arm5_mongrel_kv_{primary_scope_key}_{lb_name}", "mongrel_kv", 8, primary_scope_key, None, lb_map))
     if reader is not None and embed_layer is not None:
         arms_cfg.append((f"locked_arm4_dual_channel_literal_plus_{primary_scope_key}_bf16", "dual_channel", 16, primary_scope_key, None, None))
@@ -3113,6 +3120,15 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
     device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
     dtype = torch.bfloat16 if (args.bf16 and device.type == "cuda") else torch.float32
     scope_layers = SCOPE_LAYERS[args.scope]
+    if parsed_layer_bits_specs:
+        req_set = {int(x) for x in scope_layers}
+        for lb_name, lb_map in parsed_layer_bits_specs:
+            got_set = {int(x) for x in lb_map.keys()}
+            if got_set != req_set:
+                raise ValueError(
+                    f"--suite2-layer-bits spec {lb_name!r} for scope {args.scope!r} must specify "
+                    f"exact layers {sorted(req_set)}, got {sorted(got_set)}"
+                )
 
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
     from transformers.models.gemma4 import modeling_gemma4 as mg4

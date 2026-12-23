@@ -1107,10 +1107,42 @@ struct DomainExportStats {
     gold_any: usize,
     gold_all: usize,
     gold_in_2048: usize,
+    hit_1: usize,
+    hits_2_to_8: usize,
+    miss: usize,
     ans_rec_sum: f64,
     ans_rec_n: usize,
     sym_hits: usize,
     sym_total: usize,
+}
+
+fn validate_reuse_db_args(
+    reuse_db: bool,
+    has_export_manifest: bool,
+    db_export_dir_exists: bool,
+) -> std::result::Result<bool, String> {
+    if !reuse_db {
+        return Ok(false);
+    }
+    if !has_export_manifest {
+        return Err(
+            "--reuse-db requires --export-manifest (refusing to wipe work_dir)".to_string(),
+        );
+    }
+    if !db_export_dir_exists {
+        return Err(
+            "--reuse-db requested but expected export DB directory does not exist".to_string(),
+        );
+    }
+    Ok(true)
+}
+
+fn classify_gold_hit_rank(hit_ids: &[i64], gold: &HashSet<i64>) -> &'static str {
+    match hit_ids.iter().position(|id| gold.contains(id)) {
+        Some(0) => "hit_1",
+        Some(idx) if idx < 8 => "hits_2_to_8",
+        _ => "miss",
+    }
 }
 
 fn main() {
@@ -1344,7 +1376,14 @@ fn main() {
     } else {
         work_dir.join("db_export")
     };
-    let can_reuse = reuse_db && export_manifest.is_some() && db_export_dir.exists();
+    let can_reuse =
+        match validate_reuse_db_args(reuse_db, export_manifest.is_some(), db_export_dir.exists()) {
+            Ok(v) => v,
+            Err(msg) => {
+                eprintln!("[bench] ERROR: {msg} ({})", db_export_dir.display());
+                std::process::exit(2);
+            }
+        };
     if !can_reuse {
         let _ = std::fs::remove_dir_all(&work_dir);
     }
@@ -1417,6 +1456,9 @@ fn main() {
         let mut tot_all = 0usize;
         let mut tot_in_2048 = 0usize;
         let mut tot_over_2048 = 0usize;
+        let mut tot_hit_1 = 0usize;
+        let mut tot_hits_2_to_8 = 0usize;
+        let mut tot_miss = 0usize;
         let mut tot_ans_rec_sum = 0.0f64;
         let mut tot_ans_rec_n = 0usize;
         let mut tot_sym_hits = 0usize;
@@ -1775,6 +1817,20 @@ fn main() {
                 entry.gold_any += any_hit;
                 entry.gold_all += all_hit;
                 entry.gold_in_2048 += in_2048;
+                match classify_gold_hit_rank(&hit_ids, &gold) {
+                    "hit_1" => {
+                        entry.hit_1 += 1;
+                        tot_hit_1 += 1;
+                    }
+                    "hits_2_to_8" => {
+                        entry.hits_2_to_8 += 1;
+                        tot_hits_2_to_8 += 1;
+                    }
+                    _ => {
+                        entry.miss += 1;
+                        tot_miss += 1;
+                    }
+                }
                 if let Some(ar) = ans_rec_opt {
                     entry.ans_rec_sum += ar;
                     entry.ans_rec_n += 1;
@@ -1963,6 +2019,30 @@ fn main() {
         let mut f = File::create(&manifest_path).expect("create manifest file");
         f.write_all(&out_bytes).expect("write manifest file");
         let sha = sha256_bytes_hex(&out_bytes);
+        let per_dom_export: BTreeMap<String, serde_json::Value> = dom_stats
+            .into_iter()
+            .map(|(d, st)| {
+                let rank_counts = serde_json::json!({
+                    "hit_1": st.hit_1,
+                    "hits_2_to_8": st.hits_2_to_8,
+                    "miss": st.miss,
+                });
+                (
+                    d,
+                    serde_json::json!({
+                        "n": st.n,
+                        "gold_any": st.gold_any,
+                        "gold_all": st.gold_all,
+                        "gold_in_2048": st.gold_in_2048,
+                        "gold_hit_rank_counts": rank_counts,
+                        "expected_answer_token_recall": if st.ans_rec_n > 0 { st.ans_rec_sum / st.ans_rec_n as f64 } else { 0.0 },
+                        "expected_answer_token_recall_n": st.ans_rec_n,
+                        "sym_vis": if st.sym_total > 0 { st.sym_hits as f64 / st.sym_total as f64 } else { 0.0 },
+                        "sym_vis_counts": [st.sym_hits, st.sym_total],
+                    }),
+                )
+            })
+            .collect();
         let mut summary = serde_json::json!({
             "manifest_path": manifest_path.display().to_string(),
             "manifest_sha256": sha,
@@ -1991,20 +2071,16 @@ fn main() {
             "gold_all_at_k": if tot_n > 0 { tot_all as f64 / tot_n as f64 } else { 0.0 },
             "gold_in_2048_count": tot_in_2048,
             "over_2048_count": tot_over_2048,
+            "gold_hit_rank_counts": {
+                "hit_1": tot_hit_1,
+                "hits_2_to_8": tot_hits_2_to_8,
+                "miss": tot_miss,
+            },
             "expected_answer_token_recall": if tot_ans_rec_n > 0 { tot_ans_rec_sum / tot_ans_rec_n as f64 } else { 0.0 },
+            "expected_answer_token_recall_n": tot_ans_rec_n,
             "sym_vis": if tot_sym_total > 0 { tot_sym_hits as f64 / tot_sym_total as f64 } else { 0.0 },
             "sym_vis_counts": [tot_sym_hits, tot_sym_total],
-            "per_domain": dom_stats.into_iter().map(|(d, st)| {
-                (d, serde_json::json!({
-                    "n": st.n,
-                    "gold_any": st.gold_any,
-                    "gold_all": st.gold_all,
-                    "gold_in_2048": st.gold_in_2048,
-                    "expected_answer_token_recall": if st.ans_rec_n > 0 { st.ans_rec_sum / st.ans_rec_n as f64 } else { 0.0 },
-                    "sym_vis": if st.sym_total > 0 { st.sym_hits as f64 / st.sym_total as f64 } else { 0.0 },
-                    "sym_vis_counts": [st.sym_hits, st.sym_total],
-                }))
-            }).collect::<BTreeMap<_, _>>(),
+            "per_domain": per_dom_export,
         });
         if audit_misses {
             let mut tot_a = [0usize; 21];
@@ -2044,8 +2120,15 @@ fn main() {
                 tot_gs.packing_miss += gs.packing_miss;
                 tot_gs.visible += gs.visible;
             }
+            let gold_doc_stage_den = tot_gs.candidate_miss
+                + tot_gs.fusion_miss
+                + tot_gs.selection_miss
+                + tot_gs.packing_miss
+                + tot_gs.visible;
+            summary["gold_doc_stage_denominator_total"] = serde_json::json!(gold_doc_stage_den);
             summary["audit_gold_stages"] = serde_json::json!({
                 "total": tot_gs,
+                "denominator_total": gold_doc_stage_den,
                 "per_domain": audit_gold_stages,
             });
             summary["misses_count"] = serde_json::json!(miss_details.len());
@@ -2680,5 +2763,29 @@ mod tests {
             classify_gold_stage(2, &d, &s, &h, &sel, Some((full2, full2)), true),
             "visible"
         );
+    }
+
+    #[test]
+    fn validate_reuse_db_args_fails_closed_without_manifest_or_db() {
+        assert_eq!(validate_reuse_db_args(false, false, false), Ok(false));
+        assert!(validate_reuse_db_args(true, false, true).is_err());
+        assert!(validate_reuse_db_args(true, true, false).is_err());
+        assert_eq!(validate_reuse_db_args(true, true, true), Ok(true));
+    }
+
+    #[test]
+    fn classify_gold_hit_rank_buckets_rank1_rank2to8_and_miss() {
+        let gold = HashSet::from([42, 99]);
+        assert_eq!(classify_gold_hit_rank(&[42, 1, 2], &gold), "hit_1");
+        assert_eq!(classify_gold_hit_rank(&[1, 99, 2], &gold), "hits_2_to_8");
+        assert_eq!(
+            classify_gold_hit_rank(&[1, 2, 3, 4, 5, 6, 7, 42], &gold),
+            "hits_2_to_8"
+        );
+        assert_eq!(
+            classify_gold_hit_rank(&[1, 2, 3, 4, 5, 6, 7, 8, 42], &gold),
+            "miss"
+        );
+        assert_eq!(classify_gold_hit_rank(&[1, 2, 3], &gold), "miss");
     }
 }

@@ -181,6 +181,10 @@ pub trait LlamaBackend: Send {
     fn last_usage(&self) -> Option<(usize, usize)> {
         None
     }
+    /// Optional `finish_reason` reported by the backend for the latest completion step.
+    fn last_finish_reason(&self) -> Option<&str> {
+        None
+    }
     /// Optional per-turn override for `max_tokens` per generation step (used by `--serve`).
     fn set_max_tokens_per_step(&mut self, _max_tokens: Option<usize>) {}
     /// Optional effective model context window (tokens) used for aggregate `<mem_result>` budgeting.
@@ -615,6 +619,7 @@ pub struct TriPiBackend {
     runtime_tenant_id: Option<String>,
     lora_memory_scale_override: Option<f32>,
     has_injected_memory_this_turn: bool,
+    last_finish_reason: Option<String>,
 }
 
 impl TriPiBackend {
@@ -700,6 +705,7 @@ impl TriPiBackend {
             runtime_tenant_id: None,
             lora_memory_scale_override: None,
             has_injected_memory_this_turn: false,
+            last_finish_reason: None,
         }
     }
 
@@ -1022,6 +1028,8 @@ impl TriPiBackend {
                     .get("finish_reason")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                self.last_finish_reason =
+                    (!finish_reason.is_empty()).then(|| finish_reason.to_string());
                 let content_val = choice
                     .get("message")
                     .and_then(|m| m.get("content"))
@@ -1133,6 +1141,7 @@ impl TriPiBackend {
                         "max_tokens": effective_max_tokens,
                         "temperature": 0.0,
                         "stream": false,
+                        "enable_thinking": false,
                         "pin_prefix": self.config.pin_prefix,
                         "conversation_id": self.session_conversation_id,
                         "stop": [
@@ -1192,6 +1201,7 @@ impl TriPiBackend {
                                 "max_tokens": effective_max_tokens,
                                 "temperature": 0.0,
                                 "stream": false,
+                                "enable_thinking": false,
                                 "pin_prefix": self.config.pin_prefix,
                                 "conversation_id": self.session_conversation_id,
                                 "stop": ["</mem_query>"]
@@ -1514,6 +1524,8 @@ impl TriPiBackend {
                     .get("finish_reason")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                self.last_finish_reason =
+                    (!finish_reason.is_empty()).then(|| finish_reason.to_string());
                 let content_val = choice
                     .get("message")
                     .and_then(|m| m.get("content"))
@@ -2014,6 +2026,7 @@ impl LlamaBackend for TriPiBackend {
         self.pending_literal_hints.clear();
         self.runtime_tenant_id = None;
         self.has_injected_memory_this_turn = false;
+        self.last_finish_reason = None;
         Ok(())
     }
 
@@ -2042,6 +2055,7 @@ impl LlamaBackend for TriPiBackend {
         self.clear_pending_mongrel_kv_state();
         self.pending_literal_hints.clear();
         self.has_injected_memory_this_turn = false;
+        self.last_finish_reason = None;
         if let Some(cid) = conversation_id.filter(|s| !s.is_empty()) {
             self.session_conversation_id = cid.to_string();
         }
@@ -2053,6 +2067,10 @@ impl LlamaBackend for TriPiBackend {
         } else {
             None
         }
+    }
+
+    fn last_finish_reason(&self) -> Option<&str> {
+        self.last_finish_reason.as_deref()
     }
 
     fn set_max_tokens_per_step(&mut self, max_tokens: Option<usize>) {
@@ -2697,6 +2715,8 @@ pub struct RuntimeTurnOutput {
     pub alias_map: BTreeMap<u32, i64>,
     /// Optional per-phase latency and server telemetry from `TriPiBackend` HTTP turns.
     pub kv_telemetry: Option<KvTurnTelemetry>,
+    /// Backend completion finish reason for the final step of this turn (`"stop"`, `"length"`, etc.).
+    pub finish_reason: String,
 }
 
 /// Unified single-binary native runtime linking `mongreldb-core` in-process,
@@ -3120,17 +3140,18 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     Some(_) => None,
                     None => Some(self.config.default_repo_id),
                 };
+                let retrieval_query = extract_last_user_query_for_retrieval(prompt);
                 let dense = self.embedder.as_ref().and_then(|p| {
                     let ctrl = ExecutionControl::new(None);
                     p.embed(EmbeddingRequest {
-                        texts: &[prompt],
+                        texts: &[retrieval_query],
                         control: &ctrl,
                         trace_id: "mindfall-kv-page-resolve",
                     })
                     .ok()
                     .and_then(|r| r.vectors.into_iter().next())
                 });
-                let sparse = encode_query_sparse_terms(prompt, 2.5);
+                let sparse = encode_query_sparse_terms(retrieval_query, 2.5);
                 let req = MindfallSearch {
                     tenant_id: self.config.tenant_id,
                     repo_id: repo_filter,
@@ -3445,21 +3466,32 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                         injected_latent_kv = true;
                     }
                 } else if let Some(page_store) = self.kv_page_store.clone() {
-                    if let Some(page) = self.resolve_kv_page_from_store(
+                    match self.resolve_kv_page_from_store(
                         prompt,
                         &page_store,
                         &session_arc,
                         turn_snapshot.snapshot(),
                         frozen_read_ts,
-                    )? {
-                        if self.authorize_and_stage_kv_page(
-                            &page,
-                            &session_arc,
-                            turn_snapshot.snapshot(),
-                            frozen_read_ts,
-                        )? {
-                            injected_latent_kv = true;
+                    ) {
+                        Ok(Some(page)) => {
+                            if self.authorize_and_stage_kv_page(
+                                &page,
+                                &session_arc,
+                                turn_snapshot.snapshot(),
+                                frozen_read_ts,
+                            )? {
+                                injected_latent_kv = true;
+                            }
                         }
+                        Ok(None) => {}
+                        Err(MindfallError::Validation(msg))
+                            if msg.contains("exceeds session decoded cache cap") =>
+                        {
+                            eprintln!(
+                                "[mindfall] warning: skipping oversized KV page auto-injection, falling back to text retrieval: {msg}"
+                            );
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
             }
@@ -3472,9 +3504,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let turn_id = format!("rt-{}-{}-{}", std::process::id(), turn_seq, frozen_read_ts);
         let turn_op_ordinal = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let mut evidence_map = TurnEvidenceMap::new();
-        let has_write_intent = !self.config.strict_write_intent || prompt_has_write_intent(prompt);
-        let prompt_mut_intent = prompt_has_write_intent(prompt);
-        let prompt_temporal_or_mh = prompt_is_temporal_or_multi_hop(prompt);
+        let last_user_query = extract_last_user_query_for_retrieval(prompt);
+        let has_write_intent =
+            !self.config.strict_write_intent || prompt_has_write_intent(last_user_query);
+        let prompt_mut_intent = prompt_has_write_intent(last_user_query);
+        let prompt_temporal_or_mh = prompt_is_temporal_or_multi_hop(last_user_query);
         self.backend.set_literal_hints(Vec::new());
         if injected_latent_kv && self.backend.supports_literal_hints() {
             let effective_hints = literal_hints.filter(|h| !h.is_empty()).or_else(|| {
@@ -3963,7 +3997,13 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                 if !hits.is_empty() {
                                     let presented_ids: Vec<i64> =
                                         hits.iter().map(|h| h.id).collect();
-                                    self.store.touch_memory_stats_batch(&presented_ids, op_ts)?;
+                                    if let Err(e) =
+                                        self.store.touch_memory_stats_batch(&presented_ids, op_ts)
+                                    {
+                                        eprintln!(
+                                            "[mindfall] warning: touch_memory_stats_batch skipped: {e}"
+                                        );
+                                    }
                                 }
                                 if self.backend.supports_literal_hints() {
                                     self.backend.set_literal_hints(
@@ -4133,6 +4173,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             None
         };
 
+        let finish_reason = self
+            .backend
+            .last_finish_reason()
+            .unwrap_or("stop")
+            .to_string();
         Ok(RuntimeTurnOutput {
             full_transcript,
             final_answer,
@@ -4148,6 +4193,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             pipeline_overlap,
             alias_map,
             kv_telemetry,
+            finish_reason,
         })
     }
 }
@@ -5143,9 +5189,57 @@ pub mod llama_ffi {
     }
 }
 
+/// Extract the newest user turn from a flattened multi-turn transcript for page
+/// retrieval so dense embedder truncation never drops the latest question (X2).
+fn extract_last_user_query_for_retrieval(prompt: &str) -> &str {
+    const MARKERS: [&str; 3] = ["<|turn>user\n", "\nUser:", "\nuser:"];
+    let mut best_start: Option<usize> = None;
+    for marker in MARKERS {
+        if let Some(idx) = prompt.rfind(marker) {
+            let content_start = idx + marker.len();
+            if best_start.is_none_or(|prev| content_start > prev) {
+                best_start = Some(content_start);
+            }
+        }
+    }
+    let Some(start) = best_start else {
+        return prompt;
+    };
+    let mut slice = &prompt[start..];
+    for stop in ["<|turn>model", "<turn|>", "\nAssistant:", "\nassistant:"] {
+        if let Some(end) = slice.find(stop) {
+            slice = &slice[..end];
+        }
+    }
+    let trimmed = slice.trim();
+    if trimmed.is_empty() {
+        prompt
+    } else {
+        trimmed
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_http_status_line;
+    use super::{extract_last_user_query_for_retrieval, parse_http_status_line};
+
+    #[test]
+    fn extract_last_user_query_handles_single_and_multiturn_transcripts() {
+        assert_eq!(
+            extract_last_user_query_for_retrieval("Where is foo defined?"),
+            "Where is foo defined?"
+        );
+        let flat = "System: rules\nUser: First question about alpha\nAssistant: Alpha is 1.\nUser: Latest question about beta?\nAssistant:";
+        assert_eq!(
+            extract_last_user_query_for_retrieval(flat),
+            "Latest question about beta?"
+        );
+        let chat_tpl = "<|turn>system\nSys<turn|>\n<|turn>user\nTurn 1<turn|>\n<|turn>model\nResp 1<turn|>\n<|turn>user\nTurn 2 question?<turn|>\n<|turn>model\n";
+        assert_eq!(
+            extract_last_user_query_for_retrieval(chat_tpl),
+            "Turn 2 question?"
+        );
+    }
 
     #[test]
     fn parse_http_status_line_strict_ascii_delimiters_and_reason_preservation() {

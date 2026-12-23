@@ -10996,8 +10996,25 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         multi_doc = '<mem_result count="3" mode="hybrid">\n[mem:10] distractor one [/mem:10]\n[mem:42] gold answer [/mem:42]\n[mem:99] distractor two [/mem:99]\n</mem_result>'
         dropped_doc, n_dropped = drop_fn(multi_doc, "gold answer [mem:42]", random.Random(0), 1.0)
         self.assertEqual(n_dropped, 2)
-        self.assertIn('<mem_result count="3" mode="hybrid">', dropped_doc)
+        self.assertIn('<mem_result count="1" mode="hybrid">', dropped_doc)
         self.assertIn("[mem:42]", dropped_doc)
+        # Wave 9 T1: When answer cites [mem:1] AND uses >=2 content tokens from uncited [mem:2],
+        # protect [mem:2], drop unrelated distractor [mem:3], and update count="3" -> count="2".
+        multi_t1 = (
+            '<mem_result count="3" mode="hybrid">\n'
+            '[mem:1] alpha beta gamma primary fact [/mem:1]\n'
+            '[mem:2] supporting delta epsilon detail [/mem:2]\n'
+            '[mem:3] unrelated distractor noise [/mem:3]\n'
+            '</mem_result>'
+        )
+        dropped_t1, n_dropped_t1 = drop_fn(
+            multi_t1, "alpha fact with delta epsilon detail [mem:1]", random.Random(0), 1.0
+        )
+        self.assertEqual(n_dropped_t1, 1)
+        self.assertIn('<mem_result count="2" mode="hybrid">', dropped_t1)
+        self.assertIn("[mem:1]", dropped_t1)
+        self.assertIn("[mem:2]", dropped_t1)
+        self.assertNotIn("[mem:3]", dropped_t1)
         self.assertNotIn("[mem:10]", dropped_doc)
         self.assertNotIn("[mem:99]", dropped_doc)
 
@@ -11249,6 +11266,16 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         }
         self.assertFalse(t_mkv._is_abstention_example(ex_ans))
         self.assertTrue(t_mkv._is_abstention_example(ex_abs))
+        for phrase in (
+            "I do not know based on the retrieved memories.",
+            "I don't know.",
+            "Unable to answer from this context.",
+            "The memory does not mention the release date.",
+        ):
+            self.assertTrue(
+                t_mkv._is_abstention_example({"source": "sft", "answer": phrase}),
+                f"Expected abstention=True for {phrase!r}",
+            )
         self.assertEqual(t_mkv.extract_first_mem_id_from_doc(ex_ans["doc_txt"]), "777")
 
         # 2. T1 anti-refusal skips token 0 ("I") and only penalizes tokens 1..len-1.

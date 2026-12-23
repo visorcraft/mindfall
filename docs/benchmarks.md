@@ -1229,7 +1229,37 @@ Following the NexKV transferability review (`arXiv:2612.33383`), closed the in-r
   - **`W9A_2` key deltas & remaining gates:** `arm5_l5_11q8_l17_23q4` is **`+0.0420` `ans_f1`** vs `W7B-TIERED-V1` (`0.2453`) and **`+0.0382`** vs `W7-2e` (`0.2491`), `-0.0277` from `0.315`. `arm2_bf16` / `arm4_dual_channel` (`116` long-ctx bypass + `4` multi-hit fallback) reaches **`0.2999`** (beats Approach 1 `v4.1` `0.2933` and same-eval RAG `0.2787`, **`-0.0151`** from `0.315`). `gencap = 36/40` (`coding 9/10, factual_cs 9/10, instruction_following 8/10, math_logic 10/10`); `Suite 1` `arm4` `passed_p57=true` (`0/600` boundary/DiD/forged leaks across `same_dist` & `ood_format`, `mem_off_bit_exact=true`); `warm_ttft_speedup` / `greedy_tps` architecture-verified on live Zhouyi V3 NPU (`0.9846` / `24.27 tok/s`, to be re-verified on final exported GGUF).
   - **Per-domain `W9A_2` (`l5_11q8_l17_23q4` vs `bf16`):** **4/6 domains exceed `0.315`** — `formal_papers` `0.3625` / `0.3560`, `git_evolution` `0.3903` / `0.3873`, `personamem` `0.3254` / `0.3338`, `swe` `0.3288` / `0.3274`. Remaining gap sits in `longmemeval_s` (`0.1368` / `0.1359`) and `memoryagentbench` (`0.1801` / `0.2592`; `l23q8 = 0.2420` — `-0.0791` Q4 sensitivity localized to `memoryagentbench`).
   - **6-bucket decomposition (`w9a_2_eval120_6buckets.json`, `residual = 0`):** `bare_cite` collapsed **`9 -> 1`** (`1.2%` loss) on `l5_11q8` and **`9 -> 0`** on `bf16`/`l23q8`/`arm4`/`rag`. Remaining loss shares on `l5_11q8`: `gold_missing 38.3%`, `hits_2_to_8 26.0%`, `wrong_session 25.1%`, `cap_hit_256 18.9%`; `fp=2` (`wrong_session: 1`, `hits_2_to_8: 1`, `gold_missing fp=0`).
-  - **`W9A_3` (`w9a_3_bare_cite_t1_t3`, +`T3` `--distractor-page-dropout-prob 0.25`):** `train` PASS (`1273.1s`, `anti_bare_cite=277, anti_refusal=484, distractor_dropout=600`), `gencap = 36/40`, `Suite 1` `0/100` leaks (`arm4 1.0/1.0`), `eval36` `18/36` interim (`bf16 0.3037/0.2733/0.9444`, `l5_11q8 0.2855/0.2657/0.9444`, `l23q8 0.2855/0.2671/0.9444`).
+  - **`W9A_3` (`w9a_3_bare_cite_t1_t3`, +`T3` `--distractor-page-dropout-prob 0.25`) — `120/120` FINAL (`w9a_all.DONE`, 8/9 gates PASS, new `l5_11q8` high!):** `train` PASS (`80` steps, `final_loss=0.4613`, `anti_bare_cite=277, distractor_dropout=600`), `gencap = 36/40`, `Suite 1` `0/100` leaks (`any_candidate_passed_p57=true`), **`bare_cite = 0` across all arms** (`bf16`, `l5_11q8`, `l23q8`, `arm4`, `arm1_rag`):
+    - `arm0_mem_off`: `sym=0.0099, ans=0.1148, abs=0.4167 (tp=2, fp=70, fn=0, tn=48)`
+    - `arm1_prompt_text_rag`: `sym=0.2690, ans=0.2769, abs=0.9417 (tp=2, fp=7, fn=0, tn=111)`
+    - `arm2_bf16` & `arm4_dual_channel`: `sym=0.2881, ans=0.2938, abs=0.9583 (tp=1, fp=4, fn=1, tn=114), inv=0.0, mal=0.0`
+    - **`arm5_l5_11q8_l17_23q4`:** **`sym=0.2870, ans=0.2896, abs=0.9750 (tp=1, fp=2, fn=1, tn=116), inv=0.0, mal=0.0`** (`+0.0023 ans_f1` vs `W9A_2` `0.2873`, `+0.0443` vs `W7B-TIERED-V1` `0.2453`). Remaining `l5_11q8` losses (`residual=0`): `gold_missing 38.2%`, `hits_2_to_8 26.5%`, `wrong_session 25.6%`, `cap_hit_256 17.8%`, `bare_cite 0%`; `fp=2` (`wrong_session: 1, hits_2_to_8: 1`).
+    - `arm5_l23q8_restq4`: `sym=0.2738, ans=0.2798, abs=0.9667 (tp=0, fp=2, fn=2, tn=116), inv=0.0, mal=0.0`.
+  - **Wave 9C (`wave9c_h100`) & Blackwell G4 `w9b_2` live:** `wave9c_h100` launched Stage 1 zero-training `eval120_f2_r5win3` (`w9a_2` on `locked_120_rust_r5_win3.jsonl` across 5 fan-out layouts) immediately after `w9a_all.DONE`, followed by patched `W9A_4`/`W9A_5` (`T1`+`T4`+`E1`). On G4, `w9b_2_w7b_l23q8_t1_t3` cleared `gencap=36/40`, `Suite 1`, and `eval36` (`l5_23q8_l11_17q4=0.2506`, `bf16/arm4=0.2515`, `abs=0.9722`), promoting to `eval_suite2_120q_tiered`.
+
+- **Track 2A `sharp_v2` Single-Flag & Leave-One-Out Retrieval Ablation (`locked_120`, `tiered_budget=2048`, `reuse-db`, `bm25_idf_rrf`):**
+
+| Run ID | `gold_in_2048` | `ans_tok` | `sym_vis` | `h1/2-8/m` | `ovf` | `for/git/lme/mab/per/swe` | `sel_m` |
+|---|---:|---:|---:|---|---:|---|---:|
+| `R0_tiered_v1` | `79/118` | `0.7460` | `0.6515` | `49/30/39` | `0` | `20/20/9/5/13/12` | `32` |
+| **`R5_excerpt_win_3` (winner)** | **`79/118`** | **`0.7496` (`+0.0036`)** | **`0.6600` (`+0.0085`)** | `49/30/39` | `0` | `20/20/9/5/13/12` | `32` |
+| `R3_query_facets_4` | `79/118` | `0.7460` | `0.6515` | `49/30/39` | `0` | `20/20/9/5/13/12` | `32` |
+| `R1_sharp_top5` | `78/118` | `0.7437` | `0.6477` | `49/29/40` | `0` | `19/20/9/5/13/12` | `33` |
+| `R4_passage_rrf` | `77/118` | `0.7318` | `0.6439` | `49/28/41` | `0` | `20/20/9/5/12/11` | `33` |
+| `R6_adaptive_budget` | `79/118` | `0.6862` (`-0.0598`) | `0.6468` | `49/30/39` | `0` | `20/20/9/5/13/12` | `32` |
+| `R2_exact_fm_union` | `69/118` (`-10`) | `0.7387` | `0.6544` | `47/22/49` | `0` | `20/20/7/5/6/11` | `77` |
+| `L2_no_exact_fm_union` | `76/118` | `0.7175` | `0.6506` | `49/27/42` | `0` | `19/20/9/5/12/11` | `35` |
+
+- **Step 2B `extract_exact_symbols` (`is_camel`) Audit & 2-Fresh-Store A/B (`R5_excerpt_win_3`, `DO NOT PROMOTE Rule B`):**
+  - Read-only audit of `5,000` / `63,507` corpus chunks (`frozen_rule_a_gold_symbols.json` = `1,053` gold symbols) found `96.4%` (`90,659 / 94,002`) of `is_camel` corpus hits are TitleCase-only English words (`DF>=50: 206` vs `1` for strict internal-uppercase CamelCase).
+  - Controlled 2-fresh-store A/B (separate fresh DB ingests on identical corpus/embeddings, scoring **frozen Rule-A `sym_vis`** so denominator stays identical):
+
+| Rule (`R5_excerpt_win_3`) | `gold_in_2048` | `ans_tok` | Frozen Rule-A `sym_vis` | Per-Domain Frozen `sym_vis` (`for/git/lme/mab/per/swe`) | Verdict |
+|---|---:|---:|---:|---|---|
+| **Rule A (current `src/tokenizer.rs`)** | **`79/118`** | **`0.7496`** | **`681/1053` (`0.6467`)** | `253/263 · 190/194 · 6/19 · 27/212 · 6/40 · 199/325` | **KEEP** |
+| Rule B (strict internal-uppercase `skip(1)`) | `78/118` (`-1`) | `0.7255` (`-0.0241`) | `651/1053` (`0.6182`, `-30`) | `231/263 · 188/194 · 5/19 · 26/212 · 5/40 · 196/325` | **REJECT** |
+
+  - Rule B lost on **every metric and every domain** (`formal_papers` `ans_tok 0.9714 -> 0.9111`, frozen `sym_vis 253 -> 231`; `longmemeval_s` `ans_tok 0.7134 -> 0.6524`; `personamem` `gold 13 -> 12`). Keep Rule A `is_camel` untouched (single-word capitalized identifiers like `Measure`, `Kernel`, `Theorem`, `Blackwell`, and proper nouns carry real recall signal).
 
 - **Blackwell G4 `Wave 9B` `--empty-anchor-base-teacher` Ablation:**
   - `w9b_1_w7a_t1_lightbc` (missing `--empty-anchor-base-teacher` + `cf_mix_ratio=0.15`, `836.8s` train = `0.654 s/mb` on 96 GB RTX PRO 6000 Blackwell) passed `Suite 1` (`0` leaks) **but dropped `gencap` `36/40 -> 34/40`** (losing `code_09` & `math_10` reasoning), re-confirming `--empty-anchor-base-teacher` is mandatory. Aborted `eval36` early and relaunched as `Wave 9B v2` (`*_baseanc` with `--empty-anchor-base-teacher`, `--cf-mix-ratio 0.05`, `--anti-bare-cite-eos-weight 0.25 --anti-bare-cite-cf-prob 0.25`).
@@ -1237,3 +1267,8 @@ Following the NexKV transferability review (`arXiv:2612.33383`), closed the in-r
 - **Dual Paper Falsifications (`DROP`):**
   - **REGLAR** (`mcode` + `opencode` 1:1 Rust ports reproducing `79/118`, `944/944` hits byte-for-byte): **DROP** — Arm A exact lookup hit only `1–2/39` misses (`0/39` `symbol_path`, `+0.0000` recall), beaten by query-only (`4/39`) and random hop-1 (`7–13/39`); Arm B only hit via `#105/122` flood.
   - **arXiv `2612.37377v1`** (`kimi` + `gemini-api`): **DROP** on paper mechanisms (Track A `EpisodicUtilityEma` `+0.000000` across 14 streams; `BetaPosteriorMean` regressed quantized champions on `tiered`; corpus `96.57%` `note`, `0` `code`/`symbol`; Track C/D closed), while surfacing 4 `memory_stats` / `consolidate_episodes` bugs fixed in `v0.3.7` (`1d49715`, `234/234` Rust tests).
+
+- **`opencode` Runtime/Training Fixes Landed (`T1`, `T4`, `E1`, `R5`, `M5`, `X2`, `R6`, `R4`, `R2`, `R3`, `R10`) + Open Critical Finding `C1`:**
+  - Training/eval: **`T4`** added 4 missing abstention phrases to `_is_abstention_example`; **`T1`** `apply_distractor_page_dropout` protects uncited blocks sharing `>= 2` answer tokens and updates `<mem_result count="...">`; **`E1`** fail-closed `--suite2-layer-bits` scope check (`183` Python tests OK, `skipped=74`).
+  - Runtime: **`R5`** non-fatal `touch_memory_stats_batch` warning; **`M5`** fail-closed oversized `prepare_page` before `prefix_index.insert` + text-retrieval fallback for auto-resolve only; **`X2`** `resolve_kv_page_from_store` uses `extract_last_user_query_for_retrieval(prompt)`; **`R6`** write-intent and temporal/multi-hop routing evaluate latest user turn; **`R4`** `TriPiBackend.last_finish_reason` propagated via `RuntimeTurnOutput.finish_reason` into `--serve`; **`R2`** `conv_id` scoped as `p{principal_id}:{cid}`; **`R3`** `--kv-expected-{model,tokenizer,adapter}-fp` wired into all 4 runtime builders; **`R10`** `"enable_thinking": false` on `TriPiMode::Server` `/v1/completions` only (`LlamaServer` stays clean). Verified `cargo fmt --check`, both `clippy` passes (`-D warnings`), `cargo test --all-targets` (`lib 39/39`, `mindfall_bench_retrieval 12/12`, `runtime_tests 49/49`, `trust_ring_tests 10/10`).
+  - **Open critical `C1` (not modified yet — awaits user decision before rebuilding locked corpus):** `data_scripts/p2_common.py:174-197` truncates every window at `1,800` chars without continuation, silently dropping most of long `LongMemEval` / `MemoryAgentBench` sessions before indexing. Rebuilding the locked corpus resets all baselines.

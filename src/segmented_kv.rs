@@ -136,3 +136,72 @@ pub fn build_segmented_attention_mask_with_window(
     }
     Ok(mask)
 }
+
+/// Materialize per-layer causal segmented attention masks so mixed scopes can keep
+/// global attention layers unbounded (`None`) while enforcing sliding windows on local
+/// layers (`Some(win)`). Rejects empty or duplicate layer specs fail-closed.
+pub fn build_segmented_attention_masks_by_layer(
+    segments: &[KvSegmentSpan],
+    req_principal: i64,
+    layer_windows: &[(usize, Option<usize>)],
+) -> Result<std::collections::BTreeMap<usize, Vec<Vec<bool>>>> {
+    if layer_windows.is_empty() {
+        return Err(MindfallError::Validation(
+            "layer_windows must not be empty".to_string(),
+        ));
+    }
+    let mut out = std::collections::BTreeMap::new();
+    for &(layer_id, window) in layer_windows {
+        if out.contains_key(&layer_id) {
+            return Err(MindfallError::Validation(format!(
+                "duplicate layer_id {layer_id} in layer_windows"
+            )));
+        }
+        let mask = build_segmented_attention_mask_with_window(segments, req_principal, window)?;
+        out.insert(layer_id, mask);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_segmented_attention_masks_by_layer_separates_global_and_local_windows() {
+        let segments = vec![
+            KvSegmentSpan {
+                kind: KvSegmentKind::System,
+                token_start: 0,
+                token_len: 2,
+            },
+            KvSegmentSpan {
+                kind: KvSegmentKind::EvidenceBlock {
+                    memory_id: 1,
+                    principal_id: 1,
+                },
+                token_start: 2,
+                token_len: 4,
+            },
+            KvSegmentSpan {
+                kind: KvSegmentKind::Generation,
+                token_start: 6,
+                token_len: 1,
+            },
+        ];
+        let masks =
+            build_segmented_attention_masks_by_layer(&segments, 1, &[(5, None), (22, Some(3))])
+                .unwrap();
+        assert!(masks[&5][6][0]);
+        assert!(masks[&5][6][2]);
+        assert!(!masks[&22][6][0]);
+        assert!(!masks[&22][6][3]);
+        assert!(masks[&22][6][4]);
+        assert!(masks[&22][6][6]);
+        assert!(
+            build_segmented_attention_masks_by_layer(&segments, 1, &[(5, None), (5, Some(3))],)
+                .is_err()
+        );
+        assert!(build_segmented_attention_masks_by_layer(&segments, 1, &[]).is_err());
+    }
+}

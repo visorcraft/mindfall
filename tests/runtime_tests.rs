@@ -1679,6 +1679,7 @@ fn test_audit_sanitize_final_answer_tag_boundary_and_provenance_budget() {
         pipeline_overlap: None,
         alias_map: std::collections::BTreeMap::new(),
         kv_telemetry: None,
+        finish_reason: "stop".into(),
     };
     let prov = format_turn_provenance(&fake_out).expect("provenance");
     assert!(!prov.contains("100"), "dedup write must be skipped: {prov}");
@@ -1864,6 +1865,11 @@ fn tripi_backend_repeat_penalty_and_per_turn_max_tokens_budget() {
     let bodies = captured_bodies.lock().unwrap();
     assert_eq!(bodies.len(), 2);
     assert_eq!(bodies[0]["max_tokens"].as_u64(), Some(20));
+    assert_eq!(
+        bodies[0]["enable_thinking"].as_bool(),
+        Some(false),
+        "TriPiServer /v1/completions must pass enable_thinking=false"
+    );
     assert!((bodies[0]["repeat_penalty"].as_f64().unwrap() - 1.08).abs() < 1e-4);
     assert_eq!(
         bodies[1]["max_tokens"].as_u64(),
@@ -7399,4 +7405,110 @@ fn llama_server_backend_uses_props_and_clean_openai_payload() {
             );
         }
     }
+}
+
+#[test]
+fn tripi_server_finish_reason_length_propagates_and_resets() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = thread::spawn(move || {
+        let mut idx = 0usize;
+        let replies = [
+            serde_json::json!({
+                "choices": [{"text": "Truncated answer", "finish_reason": "length"}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 16}
+            }),
+            serde_json::json!({
+                "choices": [{"text": "Complete answer.", "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+            }),
+        ];
+        while idx < replies.len() {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_full_http_request(&mut stream);
+            let resp_body = if req.starts_with("GET /health ") {
+                r#"{"status":"ok"}"#.to_string()
+            } else if req.starts_with("GET /v1/models ") {
+                r#"{"data":[{"id":"bolt"}]}"#.to_string()
+            } else {
+                let out = replies[idx].to_string();
+                idx += 1;
+                out
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    let backend = TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: "127.0.0.1".into(),
+            port,
+            model_name: "bolt".into(),
+        },
+        server_endpoint: TriPiServerEndpoint::Completions,
+        system_prompt: None,
+        pin_prefix: false,
+        conversation_id: None,
+        drafter_path: None,
+        drafter_k: None,
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: None,
+        max_tokens_per_step: 16,
+        repeat_penalty: None,
+        effective_context_window: None,
+        extra_cli_args: Vec::new(),
+    });
+    let mut rt = MindfallRuntime::new(store, backend, Some(embedder), RuntimeConfig::default());
+    let out1 = rt.run_turn("Explain everything").unwrap();
+    assert_eq!(out1.finish_reason, "length");
+
+    rt.backend_mut()
+        .set_chat_history(&[("user".into(), "Hi".into())], Some("c-2"));
+    assert_eq!(rt.backend().last_finish_reason(), None);
+
+    let out2 = rt.run_turn("Hi").unwrap();
+    assert_eq!(out2.finish_reason, "stop");
+    srv.join().unwrap();
+}
+
+#[test]
+fn strict_write_intent_uses_latest_user_turn_not_stale_history() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    let script = r#"<mem_write kind="note" symbol="stale">should not write</mem_write>Done."#;
+    let backend = ScriptedLlamaBackend::from_script(script);
+    let mut rt = MindfallRuntime::new(
+        store,
+        backend,
+        Some(embedder),
+        RuntimeConfig {
+            allow_mutations: true,
+            strict_write_intent: true,
+            ..Default::default()
+        },
+    );
+    let multi_turn = "<|turn>user\nRemember this rule: always use TLS.<turn|>\n<|turn>model\nSaved.<turn|>\n<|turn>user\nWhat port does the server use?<turn|>\n<|turn>model\n";
+    let out = rt.run_turn(multi_turn).unwrap();
+    assert_eq!(
+        out.events.len(),
+        1,
+        "expected exactly one refused write event"
+    );
+    assert!(
+        out.events[0].injected_xml.contains("write_intent_denied")
+            || out.events[0].outcome.is_none(),
+        "stale history write verb must NOT grant write intent on read-only latest user turn; got: {:?}",
+        out.events[0]
+    );
 }

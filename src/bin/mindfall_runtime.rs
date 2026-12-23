@@ -135,6 +135,15 @@ fn print_usage() {
         "  --kv-page-dir <DIR>         Attach a MemoryPageStore dir for automatic LatentKvInjection (--prompt/--repl/--serve)"
     );
     println!(
+        "  --kv-expected-model-fp <FP> Expected model fingerprint for --kv-page-dir auto-resolution"
+    );
+    println!(
+        "  --kv-expected-tokenizer-fp <FP> Expected tokenizer fingerprint for --kv-page-dir auto-resolution"
+    );
+    println!(
+        "  --kv-expected-adapter-fp <FP> Expected adapter fingerprint for --kv-page-dir auto-resolution"
+    );
+    println!(
         "  --bench-kv-turn <MKKV_FILE> Run real end-to-end MindfallRuntime::run_turn_with_kv_page benchmark against --tripi-server"
     );
     println!("  --prompt-file <PATH>  Read query prompt text from file (for --bench-kv-turn)");
@@ -341,6 +350,9 @@ struct CliArgs {
     kv_max_decoded_bytes: Option<usize>,
     kv_page: Option<PathBuf>,
     kv_page_dir: Option<PathBuf>,
+    kv_expected_model_fp: Option<String>,
+    kv_expected_tokenizer_fp: Option<String>,
+    kv_expected_adapter_fp: Option<String>,
     bench_kv_turn: Option<PathBuf>,
     prompt_file: Option<PathBuf>,
     rag_prompt_file: Option<PathBuf>,
@@ -459,6 +471,9 @@ where
         kv_max_decoded_bytes: None,
         kv_page: None,
         kv_page_dir: None,
+        kv_expected_model_fp: None,
+        kv_expected_tokenizer_fp: None,
+        kv_expected_adapter_fp: None,
         bench_kv_turn: None,
         prompt_file: None,
         rag_prompt_file: None,
@@ -704,6 +719,33 @@ where
                     .next()
                     .ok_or("--kv-page-dir requires a MemoryPageStore directory")?;
                 cli.kv_page_dir = Some(PathBuf::from(v));
+            }
+            "--kv-expected-model-fp" => {
+                let v = args
+                    .next()
+                    .ok_or("--kv-expected-model-fp requires a fingerprint string")?;
+                if v.trim().is_empty() {
+                    return Err("--kv-expected-model-fp must be non-empty".into());
+                }
+                cli.kv_expected_model_fp = Some(v);
+            }
+            "--kv-expected-tokenizer-fp" => {
+                let v = args
+                    .next()
+                    .ok_or("--kv-expected-tokenizer-fp requires a fingerprint string")?;
+                if v.trim().is_empty() {
+                    return Err("--kv-expected-tokenizer-fp must be non-empty".into());
+                }
+                cli.kv_expected_tokenizer_fp = Some(v);
+            }
+            "--kv-expected-adapter-fp" => {
+                let v = args
+                    .next()
+                    .ok_or("--kv-expected-adapter-fp requires a fingerprint string")?;
+                if v.trim().is_empty() {
+                    return Err("--kv-expected-adapter-fp must be non-empty".into());
+                }
+                cli.kv_expected_adapter_fp = Some(v);
             }
             "--bench-kv-turn" => {
                 let v = args
@@ -1384,6 +1426,7 @@ fn build_synthetic_mkkv_blob(
         "l23bf16" => Some("l23bf16"),
         "earlyq8" | "l5_11q8_l17_23q4" => Some("earlyq8"),
         "lateq8" | "l17_23q8_l5_11q4" => Some("lateq8"),
+        "l5_23q8_l11_17q4" | "donor_splitq8" => Some("l5_23q8_l11_17q4"),
         _ => None,
     };
     if matches!(mixed_preset, Some("l23q8_restq4" | "l23bf16")) && !scope.layer_ids().contains(&23)
@@ -1393,10 +1436,12 @@ fn build_synthetic_mkkv_blob(
             scope.as_str()
         )));
     }
-    if matches!(mixed_preset, Some("earlyq8" | "lateq8"))
-        && ![5u16, 11, 17, 23]
-            .iter()
-            .all(|lid| scope.layer_ids().contains(lid))
+    if matches!(
+        mixed_preset,
+        Some("earlyq8" | "lateq8" | "l5_23q8_l11_17q4")
+    ) && ![5u16, 11, 17, 23]
+        .iter()
+        .all(|lid| scope.layer_ids().contains(lid))
     {
         return Err(mindfall::MindfallError::Validation(format!(
             "mixed preset '{qtrim}' requires layers [5, 11, 17, 23] in scope '{}'",
@@ -1450,6 +1495,13 @@ fn build_synthetic_mkkv_blob(
             }
             Some("lateq8") => {
                 if lid == 17 || lid == 23 {
+                    KvQuantKind::Int8Group32
+                } else {
+                    KvQuantKind::Int4Group32
+                }
+            }
+            Some("l5_23q8_l11_17q4") => {
+                if lid == 5 || lid == 23 {
                     KvQuantKind::Int8Group32
                 } else {
                     KvQuantKind::Int4Group32
@@ -3003,6 +3055,9 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
                         } else {
                             state.rt.reset_backend()
                         };
+                        let scoped_conv_id = conv_id
+                            .as_deref()
+                            .map(|cid| format!("p{principal_id}:{cid}"));
                         let res = if let Err(e) = reset_res {
                             Err(e)
                         } else {
@@ -3014,7 +3069,7 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
                             cap_guard
                                 .0
                                 .backend_mut()
-                                .set_chat_history(&chat_msgs, conv_id.as_deref());
+                                .set_chat_history(&chat_msgs, scoped_conv_id.as_deref());
                             cap_guard
                                 .0
                                 .run_turn(&flat_prompt)
@@ -3073,7 +3128,7 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
                                         "role": "assistant",
                                         "content": content,
                                     },
-                                    "finish_reason": "stop"
+                                    "finish_reason": out.finish_reason
                                 }],
                                 "usage": {
                                     "prompt_tokens": prompt_tokens,
@@ -5253,6 +5308,11 @@ fn main() {
             .with_kv_page_session(kv_session)
             .with_kv_page_store(kv_page_store)
             .with_kv_page_ref(kv_page_ref)
+            .with_kv_expected_fingerprints(
+                cli.kv_expected_tokenizer_fp.clone(),
+                cli.kv_expected_model_fp.clone(),
+                cli.kv_expected_adapter_fp.clone(),
+            )
             .with_kv_literal_hints(cli.literal_hints.clone());
         if let Err(e) = dispatch_backend(&cli, rt) {
             eprintln!("runtime error: {e}");
@@ -5356,6 +5416,11 @@ fn main() {
             .with_kv_page_session(kv_session)
             .with_kv_page_store(kv_page_store)
             .with_kv_page_ref(kv_page_ref)
+            .with_kv_expected_fingerprints(
+                cli.kv_expected_tokenizer_fp.clone(),
+                cli.kv_expected_model_fp.clone(),
+                cli.kv_expected_adapter_fp.clone(),
+            )
             .with_kv_literal_hints(cli.literal_hints.clone());
         if let Err(e) = dispatch_backend(&cli, rt) {
             eprintln!("tripi-server runtime error: {e}");
@@ -5398,6 +5463,11 @@ fn main() {
             .with_kv_page_session(kv_session)
             .with_kv_page_store(kv_page_store)
             .with_kv_page_ref(kv_page_ref)
+            .with_kv_expected_fingerprints(
+                cli.kv_expected_tokenizer_fp.clone(),
+                cli.kv_expected_model_fp.clone(),
+                cli.kv_expected_adapter_fp.clone(),
+            )
             .with_kv_literal_hints(cli.literal_hints.clone());
         if let Err(e) = dispatch_backend(&cli, rt) {
             eprintln!("tripi-cli runtime error: {e}");
@@ -5430,6 +5500,11 @@ fn main() {
                 .with_kv_page_session(kv_session)
                 .with_kv_page_store(kv_page_store)
                 .with_kv_page_ref(kv_page_ref)
+                .with_kv_expected_fingerprints(
+                    cli.kv_expected_tokenizer_fp.clone(),
+                    cli.kv_expected_model_fp.clone(),
+                    cli.kv_expected_adapter_fp.clone(),
+                )
                 .with_kv_literal_hints(cli.literal_hints.clone());
             if let Err(e) = dispatch_backend(&cli, rt) {
                 eprintln!("llama-ffi runtime error: {e}");
@@ -5683,5 +5758,45 @@ mod tests {
         assert_eq!(cli.llama_server.as_deref(), Some("127.0.0.1:8080"));
         assert!(cli.tripi_server.is_none());
         assert_eq!(cli.tripi_endpoint, TriPiServerEndpoint::Completions);
+    }
+
+    #[test]
+    fn parses_kv_expected_fingerprints_and_rejects_blank() {
+        let cli = parse_args_from(
+            [
+                "--tripi-server",
+                "127.0.0.1:18000",
+                "--kv-expected-model-fp",
+                "m-fp-1",
+                "--kv-expected-tokenizer-fp",
+                "t-fp-2",
+                "--kv-expected-adapter-fp",
+                "a-fp-3",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(cli.kv_expected_model_fp.as_deref(), Some("m-fp-1"));
+        assert_eq!(cli.kv_expected_tokenizer_fp.as_deref(), Some("t-fp-2"));
+        assert_eq!(cli.kv_expected_adapter_fp.as_deref(), Some("a-fp-3"));
+        assert!(parse_args_from(
+            ["--kv-expected-model-fp", "   "]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
+        assert!(parse_args_from(
+            ["--kv-expected-tokenizer-fp", ""]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
+        assert!(parse_args_from(
+            ["--kv-expected-adapter-fp", "\t"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
     }
 }

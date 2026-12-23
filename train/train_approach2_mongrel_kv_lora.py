@@ -951,6 +951,10 @@ def _is_abstention_example(ex: Dict[str, Any]) -> bool:
         or "not found" in ans_low
         or "insufficient evidence" in ans_low
         or "cannot determine" in ans_low
+        or "i do not know" in ans_low
+        or "i don't know" in ans_low
+        or "unable to answer" in ans_low
+        or "does not mention" in ans_low
     )
 
 
@@ -1026,9 +1030,10 @@ def apply_distractor_page_dropout(
         if mid in cited_ids:
             protected_indices.add(idx)
             continue
-        if not cited_ids and ans_toks:
+        if ans_toks:
             body = _T3_BLOCK_BODY_CLOSE_RE.sub("", _T3_BLOCK_BODY_OPEN_RE.sub("", blk))
-            if ans_toks & _extract_t3_content_tokens(body):
+            overlap = ans_toks & _extract_t3_content_tokens(body)
+            if (not cited_ids and overlap) or (cited_ids and len(overlap) >= 2):
                 protected_indices.add(idx)
     if not protected_indices:
         return doc_txt, 0
@@ -1050,10 +1055,15 @@ def apply_distractor_page_dropout(
             gt = env.find(">")
             close_pos = env.lower().rfind("</mem_result>")
             if gt >= 0 and close_pos > gt:
-                prefix = doc_txt[:s0] + env[: gt + 1]
+                open_tag = re.sub(
+                    r'\bcount="(\d+)"',
+                    f'count="{len(kept_blocks)}"',
+                    env[: gt + 1],
+                )
+                prefix = doc_txt[:s0] + open_tag
                 suffix = env[close_pos:] + doc_txt[e0:]
                 return f"{prefix}\n{joined}\n{suffix}", dropped
-        return f"<mem_result>\n{joined}\n</mem_result>", dropped
+        return f'<mem_result count="{len(kept_blocks)}">\n{joined}\n</mem_result>', dropped
     return joined, dropped
 
 
@@ -1954,11 +1964,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         )
                         quantize_kv_bit_counts[f"profile:{prof_name}"] += 1
                     elif q_layer_bits_override:
-                        q_bits = rng.choice(q_bits_pool)
                         doc_kv = quantize_pages_per_layer(
-                            doc_kv, scope_layers, default_bits=q_bits, layer_bits_override=q_layer_bits_override
+                            doc_kv, scope_layers, default_bits=8, layer_bits_override=q_layer_bits_override
                         )
-                        quantize_kv_bit_counts[f"mixed_d{q_bits}"] += 1
+                        quantize_kv_bit_counts["mixed_explicit"] += 1
                     else:
                         q_bits = rng.choice(q_bits_pool)
                         doc_kv = _quantize_pages(doc_kv, scope_layers, q_bits)

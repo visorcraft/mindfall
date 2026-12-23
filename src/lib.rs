@@ -181,8 +181,8 @@ pub use scip::{
     ScipRelationship, ScipSymbolInfo, SCIP_EDGE_KINDS, SCIP_ROLE_DEFINITION, SCIP_ROLE_IMPORT,
 };
 pub use segmented_kv::{
-    build_segmented_attention_mask, can_attend, validate_segmented_layout, KvSegmentKind,
-    KvSegmentSpan,
+    build_segmented_attention_mask, build_segmented_attention_masks_by_layer, can_attend,
+    validate_segmented_layout, KvSegmentKind, KvSegmentSpan,
 };
 pub use session::{PrefixCheckpoint, ReuseDecision, SessionEntry, SessionKey, SessionStore};
 pub use sovereign::{
