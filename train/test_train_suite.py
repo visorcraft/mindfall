@@ -10962,8 +10962,25 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             ],
             "_MEM_ID_TAG_RE": _re.compile(r"\[mem:([A-Za-z0-9_.:-]+)"),
             "_MEM_CITE_ID_RE": _re.compile(r"\[mem:(\d+)\]"),
+            "_T3_STOPWORDS": frozenset(
+                {
+                    "that", "with", "this", "from", "have", "were", "they", "them", "then",
+                    "than", "when", "what", "where", "which", "while", "will", "would",
+                    "could", "should", "into", "about", "there", "their", "these", "those",
+                }
+            ),
+            "_T3_BLOCK_BODY_OPEN_RE": _re.compile(r"^\s*\[mem:[^\]]+\]\s*"),
+            "_T3_BLOCK_BODY_CLOSE_RE": _re.compile(r"\s*\[/mem:[^\]]+\]\s*$"),
+            "find_mem_result_char_spans": lambda s: [
+                (m.start(), m.end()) for m in _re.finditer(r"<mem_result\b[^>]*>.*?</mem_result>", s, _re.S | _re.I)
+            ],
         }
-        for want_fn in ("extract_first_mem_id_from_doc", "apply_distractor_page_dropout", "build_arg_parser"):
+        for want_fn in (
+            "extract_first_mem_id_from_doc",
+            "_extract_t3_content_tokens",
+            "apply_distractor_page_dropout",
+            "build_arg_parser",
+        ):
             node = next(n for n in tmkv_tree.body if isinstance(n, ast.FunctionDef) and n.name == want_fn)
             exec(compile(ast.Module(body=[node], type_ignores=[]), f"<tmkv_{want_fn}>", "exec"), tmkv_ns)
 
@@ -10973,14 +10990,29 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertIsNone(extract_mid("plain text without mem tags"))
         self.assertIsNone(extract_mid(""))
 
-        # 2b. Wave 9 T3 distractor-page dropout keeps cited block and drops uncited distractors.
+        # 2b. Wave 9 T3 distractor-page dropout: cited block, numeric/date token-boundary (42 != 1420),
+        # stopword-only fail-closed, and <mem_result attr=...> preservation.
         drop_fn = tmkv_ns["apply_distractor_page_dropout"]
-        multi_doc = "<mem_result>\n[mem:10] distractor one [/mem:10]\n[mem:42] gold answer [/mem:42]\n[mem:99] distractor two [/mem:99]\n</mem_result>"
+        multi_doc = '<mem_result count="3" mode="hybrid">\n[mem:10] distractor one [/mem:10]\n[mem:42] gold answer [/mem:42]\n[mem:99] distractor two [/mem:99]\n</mem_result>'
         dropped_doc, n_dropped = drop_fn(multi_doc, "gold answer [mem:42]", random.Random(0), 1.0)
         self.assertEqual(n_dropped, 2)
+        self.assertIn('<mem_result count="3" mode="hybrid">', dropped_doc)
         self.assertIn("[mem:42]", dropped_doc)
         self.assertNotIn("[mem:10]", dropped_doc)
         self.assertNotIn("[mem:99]", dropped_doc)
+
+        # Token-boundary numeric check: "42" MUST NOT match "1420" or header "[mem:42]"!
+        num_doc = "<mem_result>\n[mem:10] port 1420 username alpha [/mem:10]\n[mem:99] port 42 deployed 2025-03-14 [/mem:99]\n</mem_result>"
+        dropped_num, n_dropped_num = drop_fn(num_doc, "42", random.Random(0), 1.0)
+        self.assertEqual(n_dropped_num, 1)
+        self.assertIn("[mem:99]", dropped_num)
+        self.assertNotIn("[mem:10]", dropped_num)
+
+        # Stopword-only answer ("that with this") MUST fail closed (0 dropped).
+        stop_doc = "<mem_result>\n[mem:10] that with this distractor [/mem:10]\n[mem:99] real evidence [/mem:99]\n</mem_result>"
+        dropped_stop, n_dropped_stop = drop_fn(stop_doc, "that with this", random.Random(0), 1.0)
+        self.assertEqual(n_dropped_stop, 0)
+        self.assertEqual(dropped_stop, stop_doc)
 
         # 3. Wave 9 CLI flags parse cleanly with defaults and explicit values.
         parser = tmkv_ns["build_arg_parser"]()

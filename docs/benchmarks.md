@@ -1172,3 +1172,37 @@ Following the NexKV transferability review (`arXiv:2612.33383`), closed the in-r
 - **ARM64 `src/memory_page.rs` Hardening & Speedups:**
   - Replaced all 5 per-byte `format!("{b:02x}")` loops with zero-alloc `digest_to_hex`, eliminated redundant `memset(0)` + 16B `tmp` copy in `dequantize_mkkv_bf16_neon` (direct unaligned `vld1q_u8` load), added `.checked_mul(2)` on BF16/INT8/INT4 capacity math, and preserved fail-closed `StrictDiskHash` verification (`memory_page::tests` `7/7 PASS` bit-exact locally and on ARM64 `+fp16`).
   - ARM64 `+fp16` `2,048`-tok `--bench-mkkv-arm`: `bf16` `decode_dequant = 6.915 ms` (`9.70 GB/s`, `rope_rebase = 2.297 ms`, `total_load = 9.212 ms`); `l5_11q8_l17_23q4` `decode_dequant = 7.393 ms` (`9.08 GB/s`, vs `7.529 ms` @ `8.91 GB/s` before).
+
+### 5.19 Wave 8 Final (`W8-3b`/`W8-TIERED-V1`/`W8-0`), `a2_w7b` Discriminators (`W7B-TIERED-V1` & `W7B-GOLD-ORACLE`), Overlap-Aware 6-Bucket Anatomy & Live `v0.3.4` All-Modes NPU Verification (`2026-12-23`)
+
+- **Controlled `120/120` Suite 2 Discriminator Matrix (`2048` doc / `256` gen tokens, `inv = 0.0` across all KV arms):**
+
+| Run (`120/120`) | Adapter / Manifest / `rp` | `arm1_rag` (`sym/ans/abs`) | `arm2_bf16` | `arm5_l5_11q8_l17_23q4` | `arm5_l23q8_restq4` | `arm4_dual_channel` |
+|---|---|---|---|---|---|---|
+| `W7-2e` (baseline) | `a2_w7b` / Python `64/118` / `1.0` | `0.2415 / 0.2272 / 0.8250` | `0.2920 / 0.2461 / 0.8667` | **`0.3005 / 0.2491 / 0.8583`** (`fp=16`) | `0.2897 / 0.2441 / 0.8667` (`fp=15`) | — |
+| `W8-3b` | `a2_w8` / Rust `base` / `1.0` | `0.2533 / 0.2318 / 0.8083` | `0.2233 / 0.2291 / 0.9000` | `0.1989 / 0.2161 / 0.8917` (`fp=12`) | `0.2643 / 0.2489 / 0.9000` (`fp=11`) | `0.1573 / 0.1003 / 0.3333` (`fp=80`, old `512`) |
+| `W8-TIERED-V1` | `a2_w8` / `tiered_v1` / `1.08` | `0.1739 / 0.2019 / 0.8583` | `0.1747 / 0.2139 / 0.9333` | `0.1735 / 0.2064 / 0.9333` (`fp=7`) | `0.1682 / 0.2073 / 0.9250` (`fp=8`) | `0.0931 / 0.0770 / 0.3583` (`fp=77`, old `512`) |
+| `W8-0` (`rp=1.08` proof) | `a2_w7b` / Rust `base` / `1.08` | `0.1789 / 0.1971 / 0.8083` | `0.1946 / 0.2082 / 0.8833` | `0.1948 / 0.2021 / 0.8833` (`fp=13`) | `0.2074 / 0.2137 / 0.8583` (`fp=17`) | `0.1527 / 0.0916 / 0.3333` (`fp=80`, old `512`) |
+| `W7B-TIERED-V1` | `a2_w7b` / `tiered_v1` / `1.0` | `0.2521 / 0.2335 / 0.8583` | `0.2746 / 0.2507 / 0.9000` | `0.2649 / 0.2453 / 0.8917` (`fp=13`) | `0.2720 / 0.2554 / 0.9167` (`fp=10`) | **`0.2746 / 0.2507 / 0.9000`** (`fp=11`, `208` fix) |
+| **`W7B-GOLD-ORACLE`** | `a2_w7b` / `118/118` oracle / `1.0` | `0.4868 / 0.3449 / 0.8250` | **`0.4463 / 0.3343 / 0.8583`** | **`0.4259 / 0.3169 / 0.8667`** (`fp=16`) | **`0.3987 / 0.3195 / 0.8750`** (`fp=15`) | `0.4463 / 0.3178 / 0.8333` (`fp=19`) |
+
+- **Key controlled takeaways:**
+  - **`rp=1.08` permanently retired:** `W8-0` vs `W7-2e` (same `a2_w7b` adapter) proved `rp=1.08` alone dropped `l5_11q8` `sym_f1` `-0.1057` (`0.3005 -> 0.1948`) and `ans_f1` `-0.0470` (`0.2491 -> 0.2021`), and dropped `arm1_rag` `sym_f1` (`0.2415 -> 0.1789`).
+  - **`p57` `208`-tok / multi-hit fix empirically verified:** `W7B-TIERED-V1` `arm4_dual_channel` hit 100% parity with `arm2_bf16` (`0.2746 / 0.2507 / 0.9000`, `116` long-ctx bypass + `4` multi-hit fallback, curing `W8-3b`'s `0.3333` `fp=80` collapse).
+  - **Oracle ceiling clears `0.315` on all 3 `MongrelKV` arms (`W7B-GOLD-ORACLE`):** `bf16 = 0.3343`, `l23q8_restq4 = 0.3195` (`fn = 0`), `l5_11q8_l17_23q4 = 0.3169` (`sym = 0.4259`, `fn = 0`, `swe = 0.6620`, `git = 0.3949`, `personamem = 0.3427`, `formal = 0.2534`, `mab = 0.1725`, `lme = 0.0757`). Of `l5_11q8`'s `21` self-inflicted `0.000` rows on 100% pure gold, **`15/16` (`93.8%`) FPs start with `"I cannot determine..."`** (`12` `"the answer because..."`, `3` `"this value because..."`) and **`5` single-chunk pure-gold rows emitted bare `[mem:ID]`** (`id = 11, 71, 72, 74, 80`).
+  - **Per-domain `W7B-TIERED-V1` vs `W7-2e` (`l5_11q8_l17_23q4`):** `tiered_v1` boosted `longmemeval_s` (`0.0718 -> 0.1146`, `fp 8 -> 5`), `personamem` (`0.2847 -> 0.3205`), and `swe` (`0.3055 -> 0.3116`, `fp 4 -> 3`), while water-filling + 3 tail distractors lowered `formal_papers` (`0.3703/0.3807 -> 0.2960/0.3159`) and `git_evolution` (`0.3560/0.3735 -> 0.3196/0.3484`). Offline domain-agnostic `tiered_v1_sharp_top5` prototype (`78/118`, `ans_tok = 0.7455`, `sym_vis = 314/381` 100% parity with `tiered_v1`) prunes those 3 tail distractors on `20/20` `formal_papers` + `19/20` `git_evolution` and `0` on the other 4 domains.
+- **Overlap-Aware 6-Bucket Anatomy (`analyze_suite2_6buckets.py`, `l5_11q8_l17_23q4`, `residual = 0` across all 5 runs):**
+
+| Run (`l5_11q8`) | `mean_ans_f1` | `fp` | `fp_refusal_intersections` | `gold_missing` loss | `hits_2_to_8` loss | `wrong_session` loss | `cap_hit_256` loss | `bare_cite` (`n` / loss) |
+|---|---:|---:|---|---:|---:|---:|---:|---:|
+| `W7-2e` | `0.2491` | `16` | `gold_missing: 11, hits_2_to_8: 5, hit_1: 0` | `54.2%` (`n=56`) | `16.5%` (`n=19`) | `13.5%` (`n=16`) | `26.1%` (`n=39`) | `9` / `10.0%` |
+| `W8-3b` | `0.2161` | `12` | `gold_missing: 7, hits_2_to_8: 3, wrong_session: 2` | `47.5%` (`n=52`) | `16.2%` (`n=17`) | `21.1%` (`n=25`) | `26.4%` (`n=36`) | `10` / `10.6%` |
+| `W8-TIERED-V1` | `0.2064` | `7` | `gold_missing: 4, hits_2_to_8: 2, wrong_session: 1` | `37.3%` (`n=41`) | `25.8%` (`n=29`) | `27.0%` (`n=33`) | `8.1%` (`n=12`) | `11` / `11.6%` |
+| `W7B-TIERED-V1` | `0.2453` | `13` | `hits_2_to_8: 5, gold_missing: 5, wrong_session: 3` | `38.5%` (`n=41`) | `26.4%` (`n=29`) | `22.9%` (`n=26`) | `15.9%` (`n=24`) | `9` / `9.9%` |
+| `W7B-GOLD-ORACLE` | **`0.3169`** | `16` | `wrong_session: 16` (`15/16` `"I cannot determine..."`) | `4.2%` (`n=4`) | — | `68.3%` (`n=65`) | `15.0%` (`n=29`) | `5` / `6.1%` |
+
+- **Live `v0.3.4` ARM64 All-3-Modes NPU Verification (`agent-orange`, `tripi v1.16.1`, `fa4_l5_11q8_l17_23q4.mkkv`, `27,422,836` B, `ZERO_STRAY_PROCS`):**
+  - `--prompt`: `route=LatentKvInjection`, `POST /v1/mkkv/pages 200` (`123.769 ms`), `POST /v1/completions 200` (`2,749.119 ms`), exact answer (`Port: 9473, authorization token: COBALT-XR7729, function: reconcile_store_kv_cache_invalidations`).
+  - `--serve` (`POST /v1/chat/completions`): `mindfall_execution_route: "LatentKvInjection"`, `mkkv_injected=true`, `used_resident_handle=true`, `mkkv_dequant_ms=59.71`, `mkkv_inject_ms=66.72`, `register_ms=125.32`, `ttft_ms=3,048.66`, `decode_tps=14.34`.
+  - `--repl` (1-turn pipe): `POST /v1/mkkv/pages 200` (`140.630 ms`), `POST /v1/completions 200` (`7,373.053 ms`), surfaced `port 9473, authorization token COBALT-XR7729`.
+  - Negative fail-closed `--kv-page`: missing file -> `rc=2` (`No such file or directory`); invalid blob -> `rc=2` (`MKKV magic mismatch (expected 'MKKV')`).

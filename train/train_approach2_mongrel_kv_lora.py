@@ -975,6 +975,31 @@ def extract_first_mem_id_from_doc(doc_txt: str) -> Optional[str]:
     return None
 
 
+_T3_STOPWORDS = frozenset(
+    {
+        "that", "with", "this", "from", "have", "were", "they", "them", "then",
+        "than", "when", "what", "where", "which", "while", "will", "would",
+        "could", "should", "into", "about", "there", "their", "these", "those",
+        "been", "being", "does", "done", "also", "only", "very", "more", "most",
+        "some", "such", "each", "other", "both", "after", "before", "under",
+        "over", "between", "through", "during", "without", "within", "because",
+    }
+)
+_T3_BLOCK_BODY_OPEN_RE = re.compile(r"^\s*\[mem:[^\]]+\]\s*")
+_T3_BLOCK_BODY_CLOSE_RE = re.compile(r"\s*\[/mem:[^\]]+\]\s*$")
+
+
+def _extract_t3_content_tokens(text: str) -> set[str]:
+    """Extract lowercase token-boundary content words (>=4 chars, non-stopword) and numeric/date tokens."""
+    toks = {
+        w.lower()
+        for w in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", text or "")
+        if w.lower() not in _T3_STOPWORDS
+    }
+    toks.update(m.lower() for m in re.findall(r"(?<![A-Za-z0-9_])\d[\d.,:/-]*(?![A-Za-z0-9_])", text or ""))
+    return toks
+
+
 def apply_distractor_page_dropout(
     doc_txt: str,
     answer: str,
@@ -983,7 +1008,10 @@ def apply_distractor_page_dropout(
 ) -> Tuple[str, int]:
     """Wave 9 T3: Drop uncited/distractor `[mem:ID]` blocks with probability `drop_prob`.
 
-    Never drops any block whose ID is cited in `answer`, and always keeps at least one block.
+    Protects any block whose ID is cited in `answer`, or (when uncited) any block whose body
+    (excluding `[mem:ID]` headers) shares a token-boundary content word (non-stopword) or
+    numeric/date token with `answer`. Preserves original `<mem_result ...>` wrapper attributes
+    and surrounding text. Fails closed (`return doc_txt, 0`) whenever zero blocks are protected.
     Returns `(updated_doc_txt, num_blocks_dropped)`.
     """
     if not doc_txt or drop_prob <= 0.0:
@@ -992,24 +1020,39 @@ def apply_distractor_page_dropout(
     if len(blocks) < 2:
         return doc_txt, 0
     cited_ids = set(_MEM_CITE_ID_RE.findall(answer or ""))
-    ans_syms = {w.lower() for w in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", answer or "")}
-    kept: List[Tuple[str, str]] = []
-    dropped = 0
+    ans_toks = _extract_t3_content_tokens(answer or "")
+    protected_indices: set[int] = set()
     for idx, (mid, blk) in enumerate(blocks):
-        is_protected = (mid in cited_ids) or (
-            not cited_ids and bool(ans_syms) and any(s in blk.lower() for s in ans_syms)
-        )
-        if not is_protected and rng.random() < drop_prob:
+        if mid in cited_ids:
+            protected_indices.add(idx)
+            continue
+        if not cited_ids and ans_toks:
+            body = _T3_BLOCK_BODY_CLOSE_RE.sub("", _T3_BLOCK_BODY_OPEN_RE.sub("", blk))
+            if ans_toks & _extract_t3_content_tokens(body):
+                protected_indices.add(idx)
+    if not protected_indices:
+        return doc_txt, 0
+    kept_blocks: List[str] = []
+    dropped = 0
+    for idx, (_mid, blk) in enumerate(blocks):
+        if idx not in protected_indices and rng.random() < drop_prob:
             dropped += 1
             continue
-        kept.append((mid, blk))
-    if not kept:
-        kept.append(blocks[0])
-        dropped = max(0, dropped - 1)
+        kept_blocks.append(blk)
     if dropped == 0:
         return doc_txt, 0
-    joined = "\n".join(blk for _, blk in kept)
+    joined = "\n".join(kept_blocks)
     if "<mem_result" in doc_txt.lower():
+        spans = find_mem_result_char_spans(doc_txt)
+        if spans:
+            s0, e0 = spans[0]
+            env = doc_txt[s0:e0]
+            gt = env.find(">")
+            close_pos = env.lower().rfind("</mem_result>")
+            if gt >= 0 and close_pos > gt:
+                prefix = doc_txt[:s0] + env[: gt + 1]
+                suffix = env[close_pos:] + doc_txt[e0:]
+                return f"{prefix}\n{joined}\n{suffix}", dropped
         return f"<mem_result>\n{joined}\n</mem_result>", dropped
     return joined, dropped
 
