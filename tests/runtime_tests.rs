@@ -6288,3 +6288,239 @@ fn a2_presentation_aware_stats_touch_only_presented_hits() {
     assert_eq!(store.read_stats(m_kept).unwrap().unwrap().0, 1);
     assert_eq!(store.read_stats(m_dropped).unwrap().unwrap().0, 0);
 }
+
+#[test]
+fn latent_kv_turn_applies_output_hygiene_without_touching_explicit_audit_path() {
+    use mindfall::adaptive_router::ExecutionRoute;
+    use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
+    use mindfall::memory_page::{
+        encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv, sha256_bytes_hex, ExpectedPageQuant,
+        KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob, MongrelKvPageBlob,
+        MongrelKvPageSession, PagePayload, PreparedKvPage,
+    };
+    use mindfall::runtime::{LlamaBackend, LlamaToken, MindfallRuntime, RuntimeConfig};
+    use mindfall::schema::VALID_OPEN_END;
+    use mindfall::store::MemoryInput;
+    use mindfall::tokenizer::encode_boosted_sparse_terms;
+    use mindfall::working_set::WorkingSetBudget;
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    struct MockMkkvBackend {
+        inner: ScriptedLlamaBackend,
+        supports_v2: bool,
+        inject_returns: bool,
+        inject_calls: usize,
+    }
+    impl LlamaBackend for MockMkkvBackend {
+        fn tokenize(&self, text: &str, add_special: bool) -> mindfall::Result<Vec<LlamaToken>> {
+            self.inner.tokenize(text, add_special)
+        }
+        fn detokenize(&self, token: LlamaToken) -> mindfall::Result<String> {
+            self.inner.detokenize(token)
+        }
+        fn ingest_tokens(&mut self, tokens: &[LlamaToken]) -> mindfall::Result<()> {
+            self.inner.ingest_tokens(tokens)
+        }
+        fn sample_next_token(&mut self) -> mindfall::Result<Option<LlamaToken>> {
+            self.inner.sample_next_token()
+        }
+        fn kv_position(&self) -> usize {
+            self.inner.kv_position()
+        }
+        fn reset_kv(&mut self) -> mindfall::Result<()> {
+            self.inner.reset_kv()
+        }
+        fn supports_mongrel_kv_v2(&self) -> bool {
+            self.supports_v2
+        }
+        fn inject_mongrel_kv_page(&mut self, _page: &PreparedKvPage) -> mindfall::Result<bool> {
+            self.inject_calls += 1;
+            Ok(self.inject_returns)
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    let mid = store.next_memory_id();
+    store
+        .insert_memory(&MemoryInput {
+            id: mid,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "note".into(),
+            origin_lineage_id: mid,
+            symbol_path: "music/track".into(),
+            content: "Lucy Rose sang the track.".into(),
+            dense_vec: Some(embedder.embed_one("Lucy Rose")),
+            sparse_terms: encode_boosted_sparse_terms("Lucy Rose", 2.5),
+            valid_from_ts: 100,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 100,
+            superseded_by: None,
+        })
+        .unwrap();
+
+    let page_dir = TempDir::new().unwrap();
+    let page_store = MemoryPageStore::open(page_dir.path()).unwrap();
+    let scope = MongrelKvScope::Fa5To23GlobalOnly;
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    let n_tokens = 16u32;
+    let mut layers = Vec::new();
+    for &lid in scope.layer_ids() {
+        let lq = if lid == 23 {
+            KvQuantKind::Int8Group32
+        } else {
+            KvQuantKind::Int4Group32
+        };
+        let n_el = (n_tokens as usize) * geom.global_nkv * geom.global_head_dim;
+        let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&vec![0.1f32; n_el], lq).unwrap();
+        let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&vec![0.2f32; n_el], lq).unwrap();
+        layers.push(MongrelKvLayerBlob {
+            layer_id: lid,
+            head_dim: geom.global_head_dim as u16,
+            is_global: true,
+            quant: Some(lq),
+            k_data,
+            v_data,
+            k_scales_f16,
+            v_scales_f16,
+        });
+    }
+    let wire = encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+        scope,
+        quant: KvQuantKind::Bf16,
+        group_size: 0,
+        n_tokens,
+        n_kv_heads: geom.global_nkv as u16,
+        is_mixed_v2: true,
+        layers,
+    })
+    .unwrap();
+    let raw = b"sealed hygiene test page".to_vec();
+    let mut h = Sha256::new();
+    h.update(&raw);
+    h.update([0x01]);
+    h.update(&wire);
+    let checksum: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let man = MemoryPageManifest {
+        memory_id: mid,
+        revision_id: 1,
+        parent_id: None,
+        lineage_id: 1,
+        principal_scope: (1, 1),
+        policy_generation: 2,
+        transaction_generation: 1,
+        valid_from_ts: 100,
+        valid_to_ts: VALID_OPEN_END,
+        content_hash: sha256_bytes_hex(&raw),
+        source_byte_ranges: vec![(0, raw.len())],
+        tokenizer_fingerprint: "tok-rt".into(),
+        token_ids: vec![1, 2],
+        byte_token_map: vec![],
+        embedder_fingerprint: "emb-rt".into(),
+        representation_kind: "mongrel_kv".into(),
+        model_fingerprint: "bolt-rt".into(),
+        adapter_fingerprint: None,
+        layer_set: scope.layer_ids().to_vec(),
+        shape: vec![4, n_tokens as usize, geom.global_nkv],
+        dtype: "mixed_v2".into(),
+        quantization: "mixed_v2".into(),
+        position_contract: "abs_rope_sw512".into(),
+        payload_reference: "p_hygiene".into(),
+        checksum,
+        manifest_hmac_hex: None,
+    };
+    page_store
+        .stage_and_publish(
+            &man,
+            &PagePayload {
+                raw_bytes: raw,
+                latent_blob: Some(wire),
+            },
+        )
+        .unwrap();
+
+    let kv_session = Arc::new(std::sync::Mutex::new(MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 4 * 1024 * 1024,
+            max_entries: 8,
+        },
+        128,
+        1_000_000.0,
+    )));
+    let valid_page = kv_session
+        .lock()
+        .unwrap()
+        .prepare_page(
+            &page_store,
+            "p_hygiene",
+            1,
+            1,
+            1,
+            1,
+            500,
+            "tok-rt",
+            "bolt-rt",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            16,
+        )
+        .unwrap();
+
+    let echoed = format!(
+        "<mem_result op=\"query\" mode=\"hybrid\" count=\"5\">\nAccording to [mem:{mid}], the answer is: Lucy Rose; Lucy Rose; Lucy Rose\n</mem_result>"
+    );
+    let mut rt_kv = MindfallRuntime::new(
+        store.clone(),
+        MockMkkvBackend {
+            inner: ScriptedLlamaBackend::from_script(&echoed),
+            supports_v2: true,
+            inject_returns: true,
+            inject_calls: 0,
+        },
+        Some(embedder.clone()),
+        RuntimeConfig::default(),
+    )
+    .with_kv_page_session(Some(kv_session));
+    let out_kv = rt_kv
+        .run_turn_with_kv_page("who sang?", None, Some(&valid_page))
+        .unwrap();
+    assert_eq!(
+        out_kv.execution_route,
+        Some(ExecutionRoute::LatentKvInjection)
+    );
+    assert_eq!(rt_kv.backend().inject_calls, 1);
+    assert_eq!(
+        out_kv.final_answer,
+        format!("According to [mem:{mid}], the answer is: Lucy Rose")
+    );
+
+    let raw_repeat =
+        format!("According to [mem:{mid}], the answer is: Lucy Rose; Lucy Rose; Lucy Rose");
+    let mut rt_explicit = MindfallRuntime::new(
+        store,
+        MockMkkvBackend {
+            inner: ScriptedLlamaBackend::from_script(&raw_repeat),
+            supports_v2: true,
+            inject_returns: true,
+            inject_calls: 0,
+        },
+        Some(embedder),
+        RuntimeConfig::default(),
+    );
+    let out_explicit = rt_explicit
+        .run_turn_with_kv_page("who sang?", None, None)
+        .unwrap();
+    assert_eq!(
+        out_explicit.execution_route,
+        Some(ExecutionRoute::ExplicitAuditPath)
+    );
+    assert_eq!(rt_explicit.backend().inject_calls, 0);
+    assert_eq!(out_explicit.final_answer, raw_repeat);
+}

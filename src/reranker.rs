@@ -693,3 +693,193 @@ pub fn rerank_domain_safe(
     out.extend_from_slice(&candidates[pool_len..]);
     Ok((domain, out))
 }
+
+/// Returns `true` when a query is symbol-dense code, Lean, or formal math where
+/// Stage-1 MongrelDB RRF should be preserved instead of cross-encoder reordering.
+pub fn is_symbol_dense_code_or_math_query(query: &str, query_symbols: &[String]) -> bool {
+    if query_symbols.len() >= 2 || extract_exact_symbols(query).len() >= 2 {
+        return true;
+    }
+    const MARKERS: &[&str] = &[
+        "::", "->", ":=", "∀", "∃", "↦", "ℝ", "ℕ", "≤", "≥", "theorem ", "lemma ", "def ", "fn ",
+        "struct ", "impl ",
+    ];
+    MARKERS.iter().any(|m| query.contains(m))
+}
+
+/// Domain-adaptive Stage-2 reranker: bypasses the inner reranker on symbol-dense
+/// code/Lean/math queries (preserving Stage-1 `base_score` order with zero latency
+/// overhead or formal-paper regression) and applies Reciprocal Rank Fusion between
+/// Stage-1 `base_score` and the inner reranker on conversational / NL queries.
+#[derive(Debug, Clone)]
+pub struct AdaptiveHybridReranker<R: Reranker> {
+    pub inner: R,
+    pub rrf_k: f64,
+    pub base_rrf_weight: f64,
+    pub inner_rrf_weight: f64,
+    name: String,
+}
+
+impl<R: Reranker> AdaptiveHybridReranker<R> {
+    pub fn new(inner: R) -> Self {
+        let name = format!("adaptive_hybrid({})", inner.name());
+        Self {
+            inner,
+            rrf_k: 20.0,
+            base_rrf_weight: 1.0,
+            inner_rrf_weight: 1.0,
+            name,
+        }
+    }
+}
+
+impl<R: Reranker> Reranker for AdaptiveHybridReranker<R> {
+    fn score(
+        &self,
+        query: &str,
+        query_symbols: &[String],
+        candidates: &[RerankCandidate],
+    ) -> Result<Vec<f64>> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        if is_symbol_dense_code_or_math_query(query, query_symbols) {
+            return Ok(candidates.iter().map(|c| c.base_score).collect());
+        }
+        let inner_scores = self.inner.score(query, query_symbols, candidates)?;
+        if inner_scores.len() != candidates.len() {
+            return Err(MindfallError::Runtime(format!(
+                "adaptive_hybrid inner reranker '{}' returned {} scores for {} candidates",
+                self.inner.name(),
+                inner_scores.len(),
+                candidates.len()
+            )));
+        }
+        let n = candidates.len();
+        let mut base_order: Vec<usize> = (0..n).collect();
+        base_order.sort_by(|&a, &b| {
+            candidates[b]
+                .base_score
+                .total_cmp(&candidates[a].base_score)
+                .then_with(|| a.cmp(&b))
+        });
+        let mut inner_order: Vec<usize> = (0..n).collect();
+        inner_order.sort_by(|&a, &b| {
+            let sa = if inner_scores[a].is_finite() {
+                inner_scores[a]
+            } else {
+                f64::NEG_INFINITY
+            };
+            let sb = if inner_scores[b].is_finite() {
+                inner_scores[b]
+            } else {
+                f64::NEG_INFINITY
+            };
+            sb.total_cmp(&sa).then_with(|| a.cmp(&b))
+        });
+        let mut base_rank = vec![0usize; n];
+        let mut inner_rank = vec![0usize; n];
+        for (pos, &idx) in base_order.iter().enumerate() {
+            base_rank[idx] = pos + 1;
+        }
+        for (pos, &idx) in inner_order.iter().enumerate() {
+            inner_rank[idx] = pos + 1;
+        }
+        let k = self.rrf_k.max(1.0);
+        let mut out = vec![0.0f64; n];
+        for i in 0..n {
+            out[i] = self.base_rrf_weight / (k + base_rank[i] as f64)
+                + self.inner_rrf_weight / (k + inner_rank[i] as f64);
+        }
+        Ok(out)
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+#[cfg(test)]
+mod adaptive_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct MockReranker {
+        calls: Arc<AtomicUsize>,
+        scores: Vec<f64>,
+    }
+
+    impl Reranker for MockReranker {
+        fn score(
+            &self,
+            _query: &str,
+            _query_symbols: &[String],
+            _candidates: &[RerankCandidate],
+        ) -> Result<Vec<f64>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(self.scores.clone())
+        }
+
+        fn name(&self) -> &str {
+            "mock"
+        }
+    }
+
+    #[test]
+    fn adaptive_hybrid_bypasses_symbol_dense_and_fuses_nl_via_rrf() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reranker = AdaptiveHybridReranker::new(MockReranker {
+            calls: Arc::clone(&calls),
+            scores: vec![0.1, 0.9, 0.2],
+        });
+        let cands = vec![
+            RerankCandidate {
+                id: 1,
+                symbol_path: "a".into(),
+                content: "first".into(),
+                base_score: 0.9,
+            },
+            RerankCandidate {
+                id: 2,
+                symbol_path: "b".into(),
+                content: "second".into(),
+                base_score: 0.85,
+            },
+            RerankCandidate {
+                id: 3,
+                symbol_path: "c".into(),
+                content: "third".into(),
+                base_score: 0.1,
+            },
+        ];
+
+        // Lean / formal math query bypasses inner reranker completely.
+        let math_q = "theorem abs_posteriorExpectedLoss_le {x : ℝ} : True";
+        assert!(is_symbol_dense_code_or_math_query(math_q, &[]));
+        let math_scores = reranker.score(math_q, &[], &cands).unwrap();
+        assert_eq!(math_scores, vec![0.9, 0.85, 0.1]);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        // Two explicit symbols bypass inner reranker completely.
+        let sym_scores = reranker
+            .score(
+                "compare these",
+                &["Foo::bar".into(), "baz_qux".into()],
+                &cands,
+            )
+            .unwrap();
+        assert_eq!(sym_scores, vec![0.9, 0.85, 0.1]);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        // Natural-language query invokes inner reranker and fuses via RRF:
+        // idx 0: base=1, inner=3 -> 1/21 + 1/23 = 0.0911
+        // idx 1: base=2, inner=1 -> 1/22 + 1/21 = 0.0931  (#1!)
+        // idx 2: base=3, inner=2 -> 1/23 + 1/22 = 0.0889
+        let nl_q = "What restaurant did we agree to try last weekend?";
+        assert!(!is_symbol_dense_code_or_math_query(nl_q, &[]));
+        let nl_scores = reranker.score(nl_q, &[], &cands).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(nl_scores[1] > nl_scores[0] && nl_scores[0] > nl_scores[2]);
+    }
+}

@@ -113,8 +113,9 @@ pub use ledger::{
     OpIdentity, TurnLedger, TURN_LEDGER_FILENAME, TURN_LEDGER_HEAD_FILENAME,
 };
 pub use literal_handoff::{
-    decide_multi_hop_refresh, execute_literal_handoff, verify_post_handoff_prefix,
-    LiteralHandoffPlan, LiteralHandoffState, RefreshDecision, RefreshPolicy, RefreshSignals,
+    decide_multi_hop_refresh, execute_literal_handoff, sanitize_kv_turn_output,
+    verify_post_handoff_prefix, KvOutputHygieneReport, LiteralHandoffPlan, LiteralHandoffState,
+    RefreshDecision, RefreshPolicy, RefreshSignals,
 };
 pub use literal_vm::{
     execute_literal_vm, extract_write_side_literals, AuthorizedLiteralSource, ExtractedLiteral,
@@ -158,9 +159,9 @@ pub use recall_bridge::{
     RecallBridgeResponse,
 };
 pub use reranker::{
-    classify_query_domain, rerank_domain_safe, select_dynamic_rerank_pool,
-    CandleCrossEncoderReranker, DomainSafeRerankerConfig, LexicalSymbolReranker, QueryDomain,
-    RerankCandidate, Reranker,
+    classify_query_domain, is_symbol_dense_code_or_math_query, rerank_domain_safe,
+    select_dynamic_rerank_pool, AdaptiveHybridReranker, CandleCrossEncoderReranker,
+    DomainSafeRerankerConfig, LexicalSymbolReranker, QueryDomain, RerankCandidate, Reranker,
 };
 pub use retrieval::{
     compare_quantizers, evaluate_utility_replay, expand_bounded_ppr, expand_one_hop, rrf_fuse,

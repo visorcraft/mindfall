@@ -152,6 +152,172 @@ pub fn extract_exact_symbols(text: &str) -> Vec<String> {
     out
 }
 
+/// High-frequency English conversational stopwords filtered from **query-side**
+/// sparse BM25 vectors when at least one non-stopword token remains. Exact code
+/// symbols from `extract_exact_symbols` (e.g. `is_some`, `for_each`, paths, flags)
+/// are never dropped.
+pub fn is_english_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "a" | "an"
+            | "the"
+            | "and"
+            | "or"
+            | "but"
+            | "of"
+            | "in"
+            | "on"
+            | "to"
+            | "for"
+            | "with"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "being"
+            | "by"
+            | "at"
+            | "from"
+            | "as"
+            | "that"
+            | "this"
+            | "these"
+            | "those"
+            | "it"
+            | "its"
+            | "i"
+            | "my"
+            | "me"
+            | "you"
+            | "your"
+            | "we"
+            | "our"
+            | "they"
+            | "their"
+            | "what"
+            | "when"
+            | "where"
+            | "who"
+            | "why"
+            | "how"
+            | "do"
+            | "does"
+            | "did"
+            | "can"
+            | "could"
+            | "would"
+            | "should"
+            | "have"
+            | "has"
+            | "had"
+            | "not"
+            | "no"
+            | "if"
+            | "then"
+            | "else"
+            | "about"
+            | "into"
+            | "over"
+            | "after"
+            | "before"
+            | "between"
+            | "during"
+            | "there"
+            | "here"
+            | "just"
+            | "also"
+            | "very"
+            | "some"
+            | "any"
+            | "more"
+            | "most"
+            | "much"
+            | "many"
+            | "all"
+            | "both"
+            | "each"
+            | "than"
+            | "such"
+            | "only"
+            | "same"
+            | "so"
+            | "too"
+            | "up"
+            | "down"
+            | "out"
+            | "off"
+    )
+}
+
+/// Encode query text into canonical `term_id`-keyed sparse terms with stopword
+/// suppression (only when at least one non-stopword token remains) and exact-symbol
+/// boosting. Document indexing continues using `encode_boosted_sparse_terms` so
+/// existing MongrelDB stores stay 100% compatible without re-indexing.
+pub fn encode_query_sparse_terms(text: &str, symbol_boost: f32) -> Vec<(u32, f32)> {
+    let raw_tokens = tokenize_code(text);
+    let symbols = extract_exact_symbols(text);
+    let filtered: Vec<String> = raw_tokens
+        .iter()
+        .filter(|t| !is_english_stopword(t.as_str()))
+        .cloned()
+        .collect();
+    let has_content_tokens = !filtered.is_empty();
+    let tokens = if filtered.is_empty() && symbols.is_empty() {
+        raw_tokens
+    } else {
+        filtered
+    };
+    if tokens.is_empty() && symbols.is_empty() {
+        return vec![(1, 1.0)];
+    }
+    let mut tf: BTreeMap<u32, f32> = BTreeMap::new();
+    let mut raw_counts: BTreeMap<u32, u32> = BTreeMap::new();
+    for tok in tokens {
+        *raw_counts.entry(term_id(&tok)).or_insert(0) += 1;
+    }
+    for (tid, cnt) in &raw_counts {
+        tf.insert(*tid, 1.0 + (*cnt as f32).ln());
+    }
+    let boost = symbol_boost.max(1.0);
+    let mut exact_sym_counts: BTreeMap<String, u32> = BTreeMap::new();
+    for raw in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '"' | '\'' | '<' | '>' | '`' | '='
+            )
+    }) {
+        for sym in extract_exact_symbols(raw) {
+            *exact_sym_counts.entry(sym).or_insert(0) += 1;
+        }
+    }
+    let mut boosted_lower_tids: HashSet<u32> = HashSet::new();
+    for sym in symbols {
+        let sym_lower = sym.to_ascii_lowercase();
+        let is_plain_titlecase_stopword = has_content_tokens
+            && is_english_stopword(&sym_lower)
+            && sym.bytes().all(|b| b.is_ascii_alphabetic())
+            && !sym.bytes().skip(1).any(|b| b.is_ascii_uppercase());
+        if is_plain_titlecase_stopword {
+            continue;
+        }
+        let sym_cnt = exact_sym_counts.get(&sym).copied().unwrap_or(1).max(1);
+        let sym_tf = 1.0 + (sym_cnt as f32).ln();
+        let exact_tid = term_id(&format!("sym:{sym}"));
+        tf.entry(exact_tid)
+            .and_modify(|w| *w = w.max(sym_tf * boost))
+            .or_insert(sym_tf * boost);
+        let lower_tid = term_id(&sym_lower);
+        if boosted_lower_tids.insert(lower_tid) {
+            let base_w = tf.get(&lower_tid).copied().unwrap_or(sym_tf);
+            tf.insert(lower_tid, base_w * boost);
+        }
+    }
+    tf.into_iter().collect()
+}
+
 /// Encode text into canonical `term_id`-keyed sparse terms with an explicit
 /// boost weight on extracted exact symbols, paths, flags, and constants.
 pub fn encode_boosted_sparse_terms(text: &str, symbol_boost: f32) -> Vec<(u32, f32)> {
@@ -400,5 +566,38 @@ mod tests {
         idx.add_document(1_500, "late_arrival_tok");
         assert_eq!(idx.doc_freq_at("late_arrival_tok", 1_500), 1);
         assert_eq!(idx.doc_freq_at("late_arrival_tok", 1_499), 0);
+    }
+
+    #[test]
+    fn query_sparse_filters_stopwords_preserves_symbols_and_falls_back() {
+        let nl = "What is the best way to configure retrieval timeout for the server";
+        let q_vec = encode_query_sparse_terms(nl, 2.5);
+        let q_map: HashMap<u32, f32> = q_vec.into_iter().collect();
+        for sw in ["what", "is", "the", "to", "for"] {
+            assert!(
+                !q_map.contains_key(&term_id(sw)),
+                "stopword '{sw}' should be filtered from NL query"
+            );
+        }
+        for keep in ["best", "way", "configure", "retrieval", "timeout", "server"] {
+            assert!(
+                q_map.contains_key(&term_id(keep)),
+                "content token '{keep}' should remain in query"
+            );
+        }
+
+        // Exact code symbols containing stopword segments must stay boosted.
+        let code_q = "How does Database::apply_staged_txn_writes handle is_some?";
+        let c_map: HashMap<u32, f32> = encode_query_sparse_terms(code_q, 2.5).into_iter().collect();
+        assert!(!c_map.contains_key(&term_id("how")));
+        assert!(!c_map.contains_key(&term_id("does")));
+        assert!(c_map.contains_key(&term_id("sym:Database::apply_staged_txn_writes")));
+        assert!(c_map.contains_key(&term_id("sym:is_some")));
+        assert!(c_map[&term_id("is_some")] >= 2.5);
+
+        // Pure-stopword query never collapses to empty.
+        let all_sw = encode_query_sparse_terms("what is the", 2.5);
+        assert!(!all_sw.is_empty());
+        assert!(all_sw.iter().any(|(tid, _)| *tid == term_id("what")));
     }
 }

@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::sync::Arc;
@@ -17,11 +17,15 @@ use mindfall::protocol::{
     EvidenceFormat, MemQueryOp, ProtocolContext, ProtocolExecutor, ProtocolOutcome, QueryMode,
 };
 use mindfall::reranker::{
-    CandleCrossEncoderReranker, LexicalSymbolReranker, RerankCandidate, Reranker,
+    AdaptiveHybridReranker, CandleCrossEncoderReranker, LexicalSymbolReranker, RerankCandidate,
+    Reranker,
 };
 use mindfall::schema::{mem_col, VALID_OPEN_END};
+use mindfall::sha256_bytes_hex;
 use mindfall::store::{MemoryInput, MindfallSearch, MindfallStore};
-use mindfall::tokenizer::{encode_boosted_sparse_terms, term_id, tokenize_code};
+use mindfall::tokenizer::{
+    encode_boosted_sparse_terms, encode_query_sparse_terms, term_id, tokenize_code,
+};
 use mongreldb_core::query::VectorMetric;
 use mongreldb_core::{EmbeddingProvider, EmbeddingRequest, ExecutionControl, RowId, Value};
 use serde::{Deserialize, Serialize};
@@ -72,14 +76,46 @@ fn default_open_end() -> i64 {
 struct EvalQuery {
     query_id: i64,
     #[serde(default)]
+    tenant_id: Option<i64>,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(default)]
     repo_id: Option<i64>,
     #[serde(default)]
     as_of_ts: Option<i64>,
+    #[serde(default)]
+    symbol_prefix: Option<String>,
+    #[serde(default)]
+    abstain: Option<bool>,
     query_text: String,
     #[serde(default)]
     gold_ids: Vec<i64>,
     #[serde(default)]
     stale_ids: Vec<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ExportedHit {
+    id: i64,
+    tenant_id: i64,
+    repo_id: i64,
+    state: String,
+    symbol_path: String,
+    content: String,
+    valid_from_ts: i64,
+    valid_to_ts: i64,
+    #[serde(rename = "_score")]
+    score: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct ExportedManifestRow {
+    query_id: i64,
+    domain: String,
+    rust_retriever_mode: String,
+    retrieval_ms: f64,
+    hit_ids: Vec<i64>,
+    hits: Vec<ExportedHit>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -401,6 +437,9 @@ fn main() {
     let mut bench_get_memories = false;
     let mut parent_window = false;
     let mut compact_tokens: Option<usize> = None;
+    let mut export_manifest: Option<PathBuf> = None;
+    let mut export_mode = String::from("stopword_rrf");
+    let mut export_top_k: usize = 5;
 
     let mut i = 1;
     while i < args.len() {
@@ -441,6 +480,19 @@ fn main() {
             "--compact-tokens" => {
                 i += 1;
                 compact_tokens = Some(args[i].parse().expect("invalid --compact-tokens"));
+            }
+            "--export-manifest" => {
+                i += 1;
+                export_manifest = Some(PathBuf::from(&args[i]));
+            }
+            "--export-mode" => {
+                i += 1;
+                export_mode = args[i].clone();
+            }
+            "--top-k" => {
+                i += 1;
+                export_top_k = args[i].parse().expect("invalid --top-k");
+                assert!(export_top_k >= 1, "--top-k must be >= 1");
             }
             other => {
                 eprintln!("unknown arg: {other}");
@@ -492,6 +544,183 @@ fn main() {
 
     let _ = std::fs::remove_dir_all(&work_dir);
     std::fs::create_dir_all(&work_dir).expect("create work_dir");
+
+    if let Some(manifest_path) = export_manifest {
+        let use_boosted = export_mode != "v011";
+        let store_exp = ingest_store(
+            &work_dir.join("db_export"),
+            &corpus,
+            &embs,
+            dim,
+            use_boosted,
+        );
+        let adaptive_rr: Option<Box<dyn Reranker>> = match export_mode.as_str() {
+            "v011" | "stopword_rrf" => None,
+            "adaptive_rerank" => {
+                let rr_dir = reranker_dir
+                    .as_ref()
+                    .expect("--reranker-dir required for --export-mode adaptive_rerank");
+                let inner =
+                    CandleCrossEncoderReranker::from_dir(rr_dir).expect("load cross-encoder");
+                Some(Box::new(AdaptiveHybridReranker::new(inner)))
+            }
+            other => {
+                eprintln!(
+                    "invalid --export-mode: {other} (expected v011|stopword_rrf|adaptive_rerank)"
+                );
+                process::exit(2);
+            }
+        };
+        if let Some(parent) = manifest_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).expect("create manifest parent dir");
+            }
+        }
+        let mut out_bytes: Vec<u8> = Vec::new();
+        let mut dom_stats: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+        let mut tot_n = 0usize;
+        let mut tot_any = 0usize;
+        let mut tot_all = 0usize;
+        let stage1_limit = if adaptive_rr.is_some() {
+            30.max(export_top_k)
+        } else {
+            export_top_k
+        };
+
+        for (q, qvec) in queries.iter().zip(query_vecs.iter()) {
+            let t0 = Instant::now();
+            let sparse_query = if export_mode == "v011" {
+                encode_plain_sparse(&q.query_text)
+            } else {
+                encode_query_sparse_terms(&q.query_text, 2.5)
+            };
+            let req = MindfallSearch {
+                tenant_id: q.tenant_id.unwrap_or(1),
+                repo_id: q.repo_id,
+                as_of_ts: q.as_of_ts,
+                symbol_prefix: q.symbol_prefix.clone(),
+                use_fm_for_symbol_prefix: false,
+                content_contains: None,
+                dense_query: Some(qvec.clone()),
+                sparse_query: Some(sparse_query),
+                minhash_members: None,
+                rerank_exact_vector: true,
+                rerank_metric: VectorMetric::Cosine,
+                rerank_weight: 1.0,
+                fusion_constant: 60,
+                limit: stage1_limit,
+                candidate_k: 64.max(stage1_limit),
+            };
+            let raw_hits = store_exp.search(&req).expect("export search");
+            let pairs: Vec<(i64, f64)> = raw_hits
+                .iter()
+                .filter_map(|h| {
+                    let id = h.cells.iter().find_map(|(cid, val)| {
+                        if *cid == mem_col::ID {
+                            match val {
+                                Value::Int64(id) => Some(*id),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    })?;
+                    Some((id, h.final_score))
+                })
+                .collect();
+            let ids: Vec<i64> = pairs.iter().map(|(id, _)| *id).collect();
+            let recs = store_exp.get_memories(&ids).expect("export get_memories");
+            let score_map: BTreeMap<i64, f64> = pairs.iter().copied().collect();
+            let ranked_pairs: Vec<(i64, f64)> = if let Some(rr) = adaptive_rr.as_deref() {
+                let cands: Vec<RerankCandidate> = pairs
+                    .iter()
+                    .filter_map(|(id, base)| {
+                        let rec = recs.get(id)?;
+                        Some(RerankCandidate {
+                            id: *id,
+                            symbol_path: rec.symbol_path.clone(),
+                            content: rec.content.clone(),
+                            base_score: *base,
+                        })
+                    })
+                    .collect();
+                let scores = rr
+                    .score(&q.query_text, &[], &cands)
+                    .expect("adaptive rerank score");
+                let mut scored: Vec<(i64, f64)> =
+                    cands.iter().zip(scores).map(|(c, s)| (c.id, s)).collect();
+                scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                scored.into_iter().take(export_top_k).collect()
+            } else {
+                pairs.into_iter().take(export_top_k).collect()
+            };
+            let retrieval_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let mut hit_ids = Vec::with_capacity(ranked_pairs.len());
+            let mut hits = Vec::with_capacity(ranked_pairs.len());
+            for (id, sc) in ranked_pairs {
+                if let Some(rec) = recs.get(&id) {
+                    hit_ids.push(id);
+                    hits.push(ExportedHit {
+                        id: rec.id,
+                        tenant_id: rec.tenant_id,
+                        repo_id: rec.repo_id,
+                        state: rec.state.clone(),
+                        symbol_path: rec.symbol_path.clone(),
+                        content: rec.content.clone(),
+                        valid_from_ts: rec.valid_from_ts,
+                        valid_to_ts: rec.valid_to_ts,
+                        score: score_map.get(&id).copied().unwrap_or(sc),
+                    });
+                }
+            }
+            let domain = q.domain.clone().unwrap_or_else(|| "unknown".into());
+            if !q.abstain.unwrap_or(false) && !q.gold_ids.is_empty() {
+                let gold: HashSet<i64> = q.gold_ids.iter().copied().collect();
+                let got: HashSet<i64> = hit_ids.iter().copied().collect();
+                let any_hit = usize::from(gold.iter().any(|g| got.contains(g)));
+                let all_hit = usize::from(gold.iter().all(|g| got.contains(g)));
+                let entry = dom_stats.entry(domain.clone()).or_insert((0, 0, 0));
+                entry.0 += 1;
+                entry.1 += any_hit;
+                entry.2 += all_hit;
+                tot_n += 1;
+                tot_any += any_hit;
+                tot_all += all_hit;
+            }
+            let row = ExportedManifestRow {
+                query_id: q.query_id,
+                domain,
+                rust_retriever_mode: export_mode.clone(),
+                retrieval_ms,
+                hit_ids,
+                hits,
+            };
+            serde_json::to_writer(&mut out_bytes, &row).expect("serialize manifest row");
+            out_bytes.push(b'\n');
+        }
+        let mut f = File::create(&manifest_path).expect("create manifest file");
+        f.write_all(&out_bytes).expect("write manifest file");
+        let sha = sha256_bytes_hex(&out_bytes);
+        let summary = serde_json::json!({
+            "manifest_path": manifest_path.display().to_string(),
+            "manifest_sha256": sha,
+            "rust_retriever_mode": export_mode,
+            "queries": queries.len(),
+            "top_k": export_top_k,
+            "answerable_queries": tot_n,
+            "gold_any_at_k": if tot_n > 0 { tot_any as f64 / tot_n as f64 } else { 0.0 },
+            "gold_all_at_k": if tot_n > 0 { tot_all as f64 / tot_n as f64 } else { 0.0 },
+            "per_domain": dom_stats.into_iter().map(|(d, (n, a, al))| {
+                (d, serde_json::json!({
+                    "n": n,
+                    "gold_any": a,
+                    "gold_all": al,
+                }))
+            }).collect::<BTreeMap<_, _>>(),
+        });
+        println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+        return;
+    }
 
     eprintln!("[bench] Ingesting v0.1.1 baseline store (plain sparse)...");
     let store_v1 = ingest_store(&work_dir.join("db_v011"), &corpus, &embs, dim, false);

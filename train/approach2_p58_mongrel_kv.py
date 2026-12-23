@@ -954,9 +954,11 @@ def resolve_eos_token_ids(base_model: Any, tokenizer: Any) -> Set[int]:
     return stop_ids
 
 
-# Opt-in repetition penalty for greedy MongrelKV decoding (1.0 = disabled, the historical default).
-# Set once per process via `set_default_repetition_penalty` so every call site stays unchanged.
+# Opt-in repetition penalty & anti-loop / anti-echo controls for greedy MongrelKV decoding
+# (defaults disabled so every historical call site stays byte-identical).
 _DEFAULT_REPETITION_PENALTY = 1.0
+_DEFAULT_NO_REPEAT_NGRAM_SIZE = 0
+_DEFAULT_BAN_PROTOCOL_ECHO_PREFIX_IDS: Tuple[Tuple[int, ...], ...] = ()
 
 
 def set_default_repetition_penalty(value: float) -> None:
@@ -970,6 +972,34 @@ def set_default_repetition_penalty(value: float) -> None:
 
 def get_default_repetition_penalty() -> float:
     return float(_DEFAULT_REPETITION_PENALTY)
+
+
+def set_default_no_repeat_ngram_size(value: int) -> None:
+    """Set the process-wide default no-repeat n-gram size (0 = disabled, or >= 2)."""
+    global _DEFAULT_NO_REPEAT_NGRAM_SIZE
+    v = int(value)
+    if v != 0 and v < 2:
+        raise ValueError(f"no_repeat_ngram_size must be 0 or >= 2 (got {value!r})")
+    _DEFAULT_NO_REPEAT_NGRAM_SIZE = v
+
+
+def get_default_no_repeat_ngram_size() -> int:
+    return int(_DEFAULT_NO_REPEAT_NGRAM_SIZE)
+
+
+def set_default_ban_protocol_echo_prefix_ids(token_seqs: Sequence[Sequence[int]]) -> None:
+    """Set banned token-ID prefix sequences (matched at turn start against generated tokens)."""
+    global _DEFAULT_BAN_PROTOCOL_ECHO_PREFIX_IDS
+    cleaned: List[Tuple[int, ...]] = []
+    for seq in token_seqs or ():
+        tup = tuple(int(t) for t in seq)
+        if tup:
+            cleaned.append(tup)
+    _DEFAULT_BAN_PROTOCOL_ECHO_PREFIX_IDS = tuple(cleaned)
+
+
+def get_default_ban_protocol_echo_prefix_ids() -> Tuple[Tuple[int, ...], ...]:
+    return _DEFAULT_BAN_PROTOCOL_ECHO_PREFIX_IDS
 
 
 def apply_repetition_penalty(logits_row: torch.Tensor, prev_ids: Sequence[int], penalty: float) -> torch.Tensor:
@@ -986,6 +1016,53 @@ def apply_repetition_penalty(logits_row: torch.Tensor, prev_ids: Sequence[int], 
     return out
 
 
+def apply_no_repeat_ngram_mask(logits_row: torch.Tensor, prev_ids: Sequence[int], ngram_size: int) -> torch.Tensor:
+    """Mask (`-inf`) any candidate token that would repeat an `ngram_size`-gram already in `prev_ids`."""
+    n = int(ngram_size)
+    if n < 2 or len(prev_ids) < n - 1:
+        return logits_row
+    prefix = tuple(int(t) for t in prev_ids[-(n - 1) :])
+    banned: set[int] = set()
+    limit = len(prev_ids) - n + 1
+    for i in range(limit):
+        if tuple(int(t) for t in prev_ids[i : i + n - 1]) == prefix:
+            banned.add(int(prev_ids[i + n - 1]))
+    if not banned:
+        return logits_row
+    out = logits_row.float().clone()
+    vsz = int(out.shape[-1])
+    for tid in banned:
+        if 0 <= tid < vsz:
+            out[tid] = float("-inf")
+    return out
+
+
+def apply_banned_prefix_mask(
+    logits_row: torch.Tensor,
+    prev_ids: Sequence[int],
+    banned_seqs: Sequence[Sequence[int]],
+) -> torch.Tensor:
+    """Mask (`-inf`) the final token of any banned prefix sequence whose leading tokens match `prev_ids`."""
+    if not banned_seqs:
+        return logits_row
+    plen = len(prev_ids)
+    banned: set[int] = set()
+    for seq in banned_seqs:
+        if not seq:
+            continue
+        slen = len(seq)
+        if plen == slen - 1 and (slen == 1 or tuple(int(t) for t in prev_ids) == tuple(int(t) for t in seq[:-1])):
+            banned.add(int(seq[-1]))
+    if not banned:
+        return logits_row
+    out = logits_row.float().clone()
+    vsz = int(out.shape[-1])
+    for tid in banned:
+        if 0 <= tid < vsz:
+            out[tid] = float("-inf")
+    return out
+
+
 @torch.no_grad()
 def greedy_generate_with_mongrel_kv(
     base_model: Any,
@@ -999,9 +1076,17 @@ def greedy_generate_with_mongrel_kv(
     return_details: bool = False,
     logit_bias_fn: Optional[Callable[[Sequence[int]], Dict[int, float]]] = None,
     repetition_penalty: Optional[float] = None,
+    no_repeat_ngram_size: Optional[int] = None,
+    ban_protocol_echo_prefix_ids: Optional[Sequence[Sequence[int]]] = None,
 ) -> Any:
-    """Greedy decode with explicit `position_ids` shift, full multi-EOS stopping, and optional sparse trie bias."""
+    """Greedy decode with explicit `position_ids` shift, full multi-EOS stopping, and optional anti-loop/trie controls."""
     rep_pen = float(_DEFAULT_REPETITION_PENALTY if repetition_penalty is None else repetition_penalty)
+    no_rep_n = int(_DEFAULT_NO_REPEAT_NGRAM_SIZE if no_repeat_ngram_size is None else no_repeat_ngram_size)
+    banned_prefixes = (
+        _DEFAULT_BAN_PROTOCOL_ECHO_PREFIX_IDS
+        if ban_protocol_echo_prefix_ids is None
+        else ban_protocol_echo_prefix_ids
+    )
     device = prompt_ids.device
     q_len = int(prompt_ids.shape[1])
     pos_ids = torch.arange(pos_offset, pos_offset + q_len, device=device).unsqueeze(0)
@@ -1021,6 +1106,10 @@ def greedy_generate_with_mongrel_kv(
     def _pick_next(logits_row: torch.Tensor) -> int:
         if rep_pen > 1.0 and gen_ids:
             logits_row = apply_repetition_penalty(logits_row, gen_ids, rep_pen)
+        if no_rep_n >= 2 and len(gen_ids) >= no_rep_n - 1:
+            logits_row = apply_no_repeat_ngram_mask(logits_row, gen_ids, no_rep_n)
+        if banned_prefixes:
+            logits_row = apply_banned_prefix_mask(logits_row, gen_ids, banned_prefixes)
         if logit_bias_fn is not None and gen_ids:
             biases = logit_bias_fn(gen_ids)
             if biases:

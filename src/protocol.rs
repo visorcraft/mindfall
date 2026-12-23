@@ -12,7 +12,7 @@ use crate::ledger::TurnLedger;
 use crate::reranker::{LexicalSymbolReranker, RerankCandidate, Reranker};
 use crate::schema::VALID_OPEN_END;
 use crate::store::{MemoryInput, MemoryRecord, MindfallSearch, MindfallStore};
-use crate::tokenizer::encode_boosted_sparse_terms;
+use crate::tokenizer::encode_query_sparse_terms;
 
 const MAX_QUERY_LIMIT: usize = 50;
 const MAX_COUNT_GROUPS: usize = 64;
@@ -1694,7 +1694,7 @@ impl<'a> ProtocolExecutor<'a> {
     }
 
     fn sparse_terms_for(text: &str) -> Vec<(u32, f32)> {
-        encode_boosted_sparse_terms(text, 2.5)
+        encode_query_sparse_terms(text, 2.5)
     }
 
     fn exec_query(&self, q: &MemQueryOp) -> Result<ProtocolOutcome> {

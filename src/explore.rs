@@ -11,7 +11,7 @@ use crate::memory_page::sha256_bytes_hex;
 use crate::protocol::sanitize_evidence_body;
 use crate::schema::{edge_col, mem_col, MEMORIES_TABLE, MEMORY_EDGES_TABLE, VALID_OPEN_END};
 use crate::store::{MemoryRecord, MindfallSearch, MindfallStore};
-use crate::tokenizer::encode_boosted_sparse_terms;
+use crate::tokenizer::encode_query_sparse_terms;
 
 const DEFAULT_EXPLORE_LIMIT: usize = 5;
 const MAX_EXPLORE_LIMIT: usize = 20;
@@ -609,7 +609,7 @@ pub fn explore_codebase(
     } else {
         format!("{} {}", req.query, req.symbols.join(" "))
     };
-    let sparse_terms = encode_boosted_sparse_terms(&combined_text, 2.5);
+    let sparse_terms = encode_query_sparse_terms(&combined_text, 2.5);
     let sparse_query = if sparse_terms.is_empty() {
         None
     } else {

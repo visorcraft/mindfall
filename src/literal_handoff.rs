@@ -468,3 +468,239 @@ impl AuthorizedSpanTrie {
         conts.into_iter().map(|c| (c.to_string(), bias)).collect()
     }
 }
+
+/// Summary of deterministic hygiene repairs applied to a `LatentKvInjection` turn output.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvOutputHygieneReport {
+    pub stripped_protocol_echo: bool,
+    pub trimmed_tail_loop: bool,
+    pub trimmed_semicolon_repeat: bool,
+    pub original_bytes: usize,
+    pub sanitized_bytes: usize,
+}
+
+fn strip_leading_xml_envelope(text: &str) -> (String, bool) {
+    let trimmed = text.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("<mem_result") && !lower.starts_with("<mem_query") {
+        return (text.to_string(), false);
+    }
+    let mut rest = trimmed;
+    let mut changed = false;
+    loop {
+        let rlow = rest.to_ascii_lowercase();
+        if rlow.starts_with("<mem_result") || rlow.starts_with("<mem_query") {
+            if let Some(gt) = rest.find('>') {
+                rest = rest[gt + 1..].trim_start();
+                changed = true;
+                continue;
+            }
+            // Unclosed echoed header (e.g. truncated at max_new_tokens).
+            return (String::new(), true);
+        }
+        if rlow.starts_with("</mem_result>") {
+            rest = rest["</mem_result>".len()..].trim_start();
+            changed = true;
+            continue;
+        }
+        if rlow.starts_with("</mem_query>") {
+            rest = rest["</mem_query>".len()..].trim_start();
+            changed = true;
+            continue;
+        }
+        break;
+    }
+    // Strip trailing stray closing envelope tags left behind after header removal.
+    let mut out = rest.to_string();
+    for tag in ["</mem_result>", "</mem_query>"] {
+        if out.trim_end().to_ascii_lowercase().ends_with(tag) {
+            let trimmed_len = out.trim_end().len();
+            out.truncate(trimmed_len - tag.len());
+            out = out.trim_end().to_string();
+            changed = true;
+        }
+    }
+    (out, changed)
+}
+
+fn collapse_trailing_semicolon_repeats(text: &str) -> (String, bool) {
+    if !text.contains(';') {
+        return (text.to_string(), false);
+    }
+    let raw_parts: Vec<&str> = text.split(';').collect();
+    if raw_parts.len() < 2 {
+        return (text.to_string(), false);
+    }
+    let last_norm = raw_parts[raw_parts.len() - 1].trim();
+    if last_norm.is_empty() {
+        return (text.to_string(), false);
+    }
+    let mut keep_end = raw_parts.len();
+    while keep_end >= 2 {
+        let prev = raw_parts[keep_end - 2].trim();
+        let curr = raw_parts[keep_end - 1].trim();
+        if prev == curr {
+            keep_end -= 1;
+        } else if curr.len() >= 6 && prev.len() > curr.len() && prev.ends_with(curr) {
+            let prefix = &prev[..prev.len() - curr.len()];
+            let boundary_ok = prefix.chars().next_back().is_some_and(|c| {
+                c.is_whitespace() || matches!(c, ':' | ',' | '-' | '(' | '[' | '"' | '\'')
+            });
+            if boundary_ok {
+                keep_end -= 1;
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+    if keep_end == raw_parts.len() {
+        return (text.to_string(), false);
+    }
+    let kept = raw_parts[..keep_end].join(";").trim_end().to_string();
+    (kept, true)
+}
+
+fn collapse_periodic_tail_loop(text: &str) -> (String, bool) {
+    let bytes = text.as_bytes();
+    let total = bytes.len();
+    if total < 12 {
+        return (text.to_string(), false);
+    }
+    let max_period = 160.min(total / 3);
+    // Find the earliest cut point where a period `L` in [4, max_period] repeats >= 3 consecutive
+    // times up to the end of `text` (allowing an optional partial prefix of the same period).
+    let mut best: Option<(usize, usize)> = None; // (cut_end_exclusive, reps)
+    for period in 4..=max_period {
+        // Test partial tail remainder `rem` in [0, period)
+        let max_rem = period.min(total.saturating_sub(3 * period));
+        for rem in 0..=max_rem {
+            let aligned_end = total - rem;
+            if aligned_end < 3 * period {
+                break;
+            }
+            if !text.is_char_boundary(aligned_end) || !text.is_char_boundary(aligned_end - period) {
+                continue;
+            }
+            let unit = &bytes[aligned_end - period..aligned_end];
+            if rem > 0 && bytes[aligned_end..total] != unit[..rem] {
+                continue;
+            }
+            let mut reps = 1usize;
+            let mut pos = aligned_end - period;
+            while pos >= period && &bytes[pos - period..pos] == unit {
+                pos -= period;
+                reps += 1;
+            }
+            if reps >= 3 && text.is_char_boundary(pos + period) {
+                let cut_end = pos + period;
+                if best.is_none_or(|(b_end, b_reps)| {
+                    cut_end < b_end || (cut_end == b_end && reps > b_reps)
+                }) {
+                    best = Some((cut_end, reps));
+                }
+            }
+        }
+    }
+    if let Some((cut_end, _)) = best {
+        (text[..cut_end].to_string(), true)
+    } else {
+        (text.to_string(), false)
+    }
+}
+
+/// Deterministic output hygiene strictly for `ExecutionRoute::LatentKvInjection` turns:
+/// strips echoed `<mem_result>` / `<mem_query>` headers, collapses consecutive trailing
+/// semicolon-clause repeats, and trims exact periodic tail loops (`>= 3` consecutive repeats).
+/// Clean code, Lean proofs, and unified git diffs pass through unchanged.
+pub fn sanitize_kv_turn_output(text: &str) -> (String, KvOutputHygieneReport) {
+    let original_bytes = text.len();
+    let (after_echo, stripped_protocol_echo) = strip_leading_xml_envelope(text);
+    let (after_semi, trimmed_semicolon_repeat) = collapse_trailing_semicolon_repeats(&after_echo);
+    let (after_loop, trimmed_tail_loop) = collapse_periodic_tail_loop(&after_semi);
+    let sanitized_bytes = after_loop.len();
+    (
+        after_loop,
+        KvOutputHygieneReport {
+            stripped_protocol_echo,
+            trimmed_tail_loop,
+            trimmed_semicolon_repeat,
+            original_bytes,
+            sanitized_bytes,
+        },
+    )
+}
+
+#[cfg(test)]
+mod kv_hygiene_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_strips_wave6a_echoes_semicolon_repeats_and_tail_loops() {
+        // Wave 6A id=107/110: pure echoed `<mem_result>` header
+        let (s1, r1) =
+            sanitize_kv_turn_output("<mem_result op=\"query\" mode=\"hybrid\" count=\"5\">");
+        assert_eq!(s1, "");
+        assert!(r1.stripped_protocol_echo);
+        assert!(!r1.trimmed_tail_loop);
+
+        // Echoed header followed by real answer preserves the answer.
+        let (s1b, r1b) = sanitize_kv_turn_output(
+            "<mem_result op=\"query\" mode=\"hybrid\" count=\"5\">\nAccording to [mem:7], the answer is: 42\n</mem_result>",
+        );
+        assert_eq!(s1b, "According to [mem:7], the answer is: 42");
+        assert!(r1b.stripped_protocol_echo);
+
+        // Wave 6A id=58: repeated semicolon answer clauses
+        let (s2, r2) = sanitize_kv_turn_output(
+            "According to [mem:42439], the answer is: Lucy Rose; Lucy Rose; Lucy Rose",
+        );
+        assert_eq!(s2, "According to [mem:42439], the answer is: Lucy Rose");
+        assert!(r2.trimmed_semicolon_repeat);
+
+        // Wave 6A id=73: embedded trailing repeated clause
+        let (s3, r3) = sanitize_kv_turn_output(
+            "Resolving conflicting facts from [mem:61203], the latest valid answer is: Conrad Black; the latest valid answer is: Conrad Black",
+        );
+        assert_eq!(
+            s3,
+            "Resolving conflicting facts from [mem:61203], the latest valid answer is: Conrad Black"
+        );
+        assert!(r3.trimmed_semicolon_repeat);
+
+        // Wave 6A id=13: periodic `have`, loop with partial tail
+        let mut looped = "[mem:62794] By `exact`,".to_string();
+        for _ in 0..20 {
+            looped.push_str(" `have`,");
+        }
+        looped.push_str(" `ha");
+        let (s4, r4) = sanitize_kv_turn_output(&looped);
+        assert!(r4.trimmed_tail_loop);
+        // Earliest repeating period is ", `have" (immediately after "`exact`").
+        assert_eq!(s4, "[mem:62794] By `exact`, `have");
+
+        // Clean Lean proof and unified git diff pass through byte-identically.
+        let lean =
+            "theorem abs_posteriorExpectedLoss_le {x : ℝ} :\n  |x| ≤ |x| := by\n  exact le_rfl";
+        let (sl, rl) = sanitize_kv_turn_output(lean);
+        assert_eq!(sl, lean);
+        assert!(
+            !rl.stripped_protocol_echo && !rl.trimmed_semicolon_repeat && !rl.trimmed_tail_loop
+        );
+
+        let diff = "Based on [mem:60305]:\n```diff\ndiff --git a/foo.py b/foo.py\n--- a/foo.py\n+++ b/foo.py\n@@ -1,2 +1,2 @@\n-old = 1\n+new = 2\n```";
+        let (sd, rd) = sanitize_kv_turn_output(diff);
+        assert_eq!(sd, diff);
+        assert!(
+            !rd.stripped_protocol_echo && !rd.trimmed_semicolon_repeat && !rd.trimmed_tail_loop
+        );
+
+        // Identifier-suffix code must pass through unchanged.
+        let code_semi = "let x = something_long; long";
+        let (sc, rc) = sanitize_kv_turn_output(code_semi);
+        assert_eq!(sc, code_semi);
+        assert!(
+            !rc.stripped_protocol_echo && !rc.trimmed_semicolon_repeat && !rc.trimmed_tail_loop
+        );
+    }
+}

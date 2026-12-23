@@ -1794,12 +1794,66 @@ def _parse_positive_int_list(raw: str) -> List[int]:
     return out
 
 
+def load_rust_retrieval_manifest(
+    manifest_path: Path,
+    locked_rows: Sequence[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], str, str]:
+    """Load and validate a Rust-exported JSONL retrieval manifest fail-closed.
+
+    Returns `(aligned_entries, manifest_sha256, rust_retriever_mode)` where
+    `aligned_entries[i]` matches `locked_rows[i]`.
+    """
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Rust retrieval manifest not found: {manifest_path}")
+    raw_bytes = manifest_path.read_bytes()
+    manifest_sha = hashlib.sha256(raw_bytes).hexdigest()
+    by_qid: Dict[str, Dict[str, Any]] = {}
+    rows_list: List[Dict[str, Any]] = []
+    modes: set[str] = set()
+    for line_no, raw_line in enumerate(raw_bytes.decode("utf-8").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        obj = json.loads(line)
+        if not isinstance(obj, dict):
+            raise ValueError(f"Invalid manifest row at line {line_no}: expected JSON object")
+        if "hits" not in obj or not isinstance(obj["hits"], list):
+            raise ValueError(f"Invalid manifest row at line {line_no}: missing 'hits' list")
+        mode_val = str(obj.get("rust_retriever_mode") or "rust_manifest")
+        modes.add(mode_val)
+        rows_list.append(obj)
+        if "query_id" in obj and obj["query_id"] is not None:
+            qid_key = str(obj["query_id"])
+            if qid_key in by_qid:
+                raise ValueError(f"Duplicate query_id={qid_key!r} in retrieval manifest at line {line_no}")
+            by_qid[qid_key] = obj
+
+    aligned: List[Dict[str, Any]] = []
+    for idx, gold in enumerate(locked_rows):
+        entry: Optional[Dict[str, Any]] = None
+        if gold.get("query_id") is not None:
+            entry = by_qid.get(str(gold["query_id"]))
+        elif gold.get("id") is not None:
+            entry = by_qid.get(str(gold["id"]))
+        if entry is None and len(rows_list) == len(locked_rows) and gold.get("query_id") is None:
+            entry = rows_list[idx]
+        if entry is None:
+            raise ValueError(
+                f"Retrieval manifest {manifest_path} missing entry for locked row idx={idx} "
+                f"(query_id={gold.get('query_id')!r}, id={gold.get('id')!r})"
+            )
+        aligned.append(entry)
+    eff_mode = next(iter(modes)) if len(modes) == 1 else "mixed:" + ",".join(sorted(modes))
+    return aligned, manifest_sha, eff_mode
+
+
 def _run_locked_120_suite(
     *,
     locked_rows: Sequence[Dict[str, Any]],
-    corpus_path: Path,
-    corpus_emb_path: Path,
-    retriever_dir: Path,
+    corpus_path: Optional[Path] = None,
+    corpus_emb_path: Optional[Path] = None,
+    retriever_dir: Optional[Path] = None,
+    retrieval_manifest_path: Optional[Path] = None,
     base_model: Any,
     controller: MongrelKvController,
     tokenizer: Any,
@@ -1885,10 +1939,24 @@ def _run_locked_120_suite(
             raise ValueError(f"Duplicate Suite 2 arm name {a_entry[0]!r}; check --suite2-scopes and --suite2-layer-bits")
         arm_names_seen.add(a_entry[0])
 
-    corpus_recs = list(iter_jsonl(corpus_path))
-    emb = read_f32_matrix(corpus_emb_path, dim=768, expected_rows=len(corpus_recs))
-    bank = FlatFileMemoryBank(corpus_recs, embeddings=emb)
-    embed_fn = build_retriever_embedder(str(retriever_dir))
+    manifest_entries: Optional[List[Dict[str, Any]]] = None
+    manifest_sha256: Optional[str] = None
+    rust_retriever_mode: Optional[str] = None
+    bank: Optional[FlatFileMemoryBank] = None
+    embed_fn = None
+    if retrieval_manifest_path is not None:
+        manifest_entries, manifest_sha256, rust_retriever_mode = load_rust_retrieval_manifest(
+            retrieval_manifest_path, locked_rows
+        )
+    else:
+        if corpus_path is None or corpus_emb_path is None or retriever_dir is None:
+            raise ValueError(
+                "Either --retrieval-manifest or all of --corpus, --corpus-emb, and --retriever-dir must be provided."
+            )
+        corpus_recs = list(iter_jsonl(corpus_path))
+        emb = read_f32_matrix(corpus_emb_path, dim=768, expected_rows=len(corpus_recs))
+        bank = FlatFileMemoryBank(corpus_recs, embeddings=emb)
+        embed_fn = build_retriever_embedder(str(retriever_dir))
 
     # Retrieve strict NO-PREFIX top-K once per query so all arms share identical evidence!
     prepared: List[Dict[str, Any]] = []
@@ -1899,23 +1967,29 @@ def _run_locked_120_suite(
                 if m.get("role") == "user":
                     q_txt = str(m.get("content") or "")
                     break
-        t_ret0 = time.perf_counter()
-        q_vec = embed_fn(q_txt)
         def_repo = str(gold["repo_id"]) if gold.get("repo_id") is not None else None
         q_tenant = str(gold["tenant_id"]) if gold.get("tenant_id") is not None else None
         q_asof = str(gold["as_of_ts"]) if gold.get("as_of_ts") is not None else None
         q_mode = "as_of" if q_asof is not None else "hybrid"
-        hits = bank.search(
-            query_text=q_txt,
-            mode=q_mode,
-            as_of=q_asof,
-            query_vec=q_vec,
-            top_k=top_k,
-            default_repo=def_repo,
-            prefix=None,
-            tenant_id=q_tenant,
-        )
-        ret_ms = (time.perf_counter() - t_ret0) * 1000.0
+        if manifest_entries is not None:
+            m_entry = manifest_entries[idx]
+            hits = list(m_entry["hits"])
+            ret_ms = float(m_entry.get("retrieval_ms") or 0.0)
+        else:
+            assert bank is not None and embed_fn is not None
+            t_ret0 = time.perf_counter()
+            q_vec = embed_fn(q_txt)
+            hits = bank.search(
+                query_text=q_txt,
+                mode=q_mode,
+                as_of=q_asof,
+                query_vec=q_vec,
+                top_k=top_k,
+                default_repo=def_repo,
+                prefix=None,
+                tenant_id=q_tenant,
+            )
+            ret_ms = (time.perf_counter() - t_ret0) * 1000.0
         # Enforce deterministic tenant/repo/temporal authorization BEFORE packing or KV extraction (Codex R8 P1-04).
         auth_hits = [
             h
@@ -2009,6 +2083,9 @@ def _run_locked_120_suite(
         "greedy": True,
         "shuffle_kv_values_control": bool(shuffle_kv_values_control),
         "span_trie_bias": float(span_trie_bias),
+        "retrieval_manifest_path": str(retrieval_manifest_path) if retrieval_manifest_path is not None else None,
+        "retrieval_manifest_sha256": manifest_sha256,
+        "rust_retriever_mode": rust_retriever_mode,
         "seed": int(seed),
         "arm_configs": arm_configs_meta,
     }
@@ -2675,9 +2752,16 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
     from transformers.models.gemma4 import modeling_gemma4 as mg4
 
     if args.suite2_only:
+        has_manifest = bool(args.retrieval_manifest)
         locked_args = [args.locked_eval, args.corpus, args.corpus_emb, args.retriever_dir]
-        if not all(locked_args):
-            raise ValueError("--suite2-only requires --locked-eval, --corpus, --corpus-emb, and --retriever-dir.")
+        if has_manifest:
+            if not args.locked_eval:
+                raise ValueError("--suite2-only with --retrieval-manifest requires --locked-eval.")
+        elif not all(locked_args):
+            raise ValueError(
+                "--suite2-only requires --locked-eval plus either --retrieval-manifest or all of "
+                "--corpus, --corpus-emb, and --retriever-dir."
+            )
         same_rows: List[Dict[str, Any]] = []
         ood_rows: List[Dict[str, Any]] = []
         bank: Dict[int, Dict[str, Any]] = {}
@@ -2743,12 +2827,31 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             "adapter_scale": adapter_scale,
         }
     rep_pen = float(getattr(args, "suite2_repetition_penalty", 1.0))
+    no_rep_ngram = int(getattr(args, "suite2_no_repeat_ngram_size", 0) or 0)
+    ban_proto_echo = bool(getattr(args, "suite2_ban_protocol_echo", False))
     try:
-        from approach2_p58_mongrel_kv import set_default_repetition_penalty
+        from approach2_p58_mongrel_kv import (
+            set_default_ban_protocol_echo_prefix_ids,
+            set_default_no_repeat_ngram_size,
+            set_default_repetition_penalty,
+        )
     except ImportError:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from approach2_p58_mongrel_kv import set_default_repetition_penalty
+        from approach2_p58_mongrel_kv import (
+            set_default_ban_protocol_echo_prefix_ids,
+            set_default_no_repeat_ngram_size,
+            set_default_repetition_penalty,
+        )
     set_default_repetition_penalty(rep_pen)
+    set_default_no_repeat_ngram_size(no_rep_ngram)
+    if ban_proto_echo:
+        echo_seqs = [
+            tokenizer(pfx, add_special_tokens=False).input_ids
+            for pfx in ("<mem_result", "<mem_query", "\n<mem_result", "\n<mem_query")
+        ]
+        set_default_ban_protocol_echo_prefix_ids([s for s in echo_seqs if s])
+    else:
+        set_default_ban_protocol_echo_prefix_ids(())
     for p in base_model.parameters():
         p.requires_grad_(False)
     d_model = int(getattr(getattr(cfg, "text_config", cfg), "hidden_size", 2560))
@@ -2878,9 +2981,10 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             locked_rows = locked_rows[: int(args.suite2_max_examples)]
         report["suite2_locked_120_chat"] = _run_locked_120_suite(
             locked_rows=locked_rows,
-            corpus_path=Path(args.corpus),
-            corpus_emb_path=Path(args.corpus_emb),
-            retriever_dir=Path(args.retriever_dir),
+            corpus_path=Path(args.corpus) if args.corpus else None,
+            corpus_emb_path=Path(args.corpus_emb) if args.corpus_emb else None,
+            retriever_dir=Path(args.retriever_dir) if args.retriever_dir else None,
+            retrieval_manifest_path=Path(args.retrieval_manifest) if args.retrieval_manifest else None,
             base_model=base_model,
             controller=controller,
             tokenizer=tokenizer,
@@ -2917,6 +3021,8 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
                 "adapter_sha256": adapter_meta["adapter_sha256"] if adapter_meta else None,
                 "adapter_scale": adapter_meta["adapter_scale"] if adapter_meta else None,
                 "repetition_penalty": rep_pen,
+                "no_repeat_ngram_size": no_rep_ngram,
+                "ban_protocol_echo": ban_proto_echo,
                 "dataset_sha256": (
                     hashlib.sha256(Path(args.locked_eval).read_bytes()).hexdigest()
                     if Path(args.locked_eval).is_file()
@@ -3065,25 +3171,29 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
         _write_report_atomic(out_dir, report)
 
     locked_args = [args.locked_eval, args.corpus, args.corpus_emb, args.retriever_dir]
-    if any(locked_args) and not all(locked_args):
+    has_manifest = bool(args.retrieval_manifest)
+    if has_manifest and not args.locked_eval:
+        raise ValueError("--retrieval-manifest requires --locked-eval.")
+    if not has_manifest and any(locked_args) and not all(locked_args):
         raise ValueError(
-            "Partial Suite 2 arguments provided; specify all four of "
-            "--locked-eval, --corpus, --corpus-emb, and --retriever-dir."
+            "Partial Suite 2 arguments provided; specify --locked-eval plus either "
+            "--retrieval-manifest or all of --corpus, --corpus-emb, and --retriever-dir."
         )
 
     # Free Suite 1 host RAM caches before loading 63.5K Suite 2 corpus.
     del doc_kv_cache, gate_cache
     gc.collect()
 
-    if all(locked_args):
+    if (has_manifest and args.locked_eval) or all(locked_args):
         locked_rows = list(iter_jsonl(Path(args.locked_eval)))
         if int(args.suite2_max_examples) > 0:
             locked_rows = locked_rows[: int(args.suite2_max_examples)]
         report["suite2_locked_120_chat"] = _run_locked_120_suite(
             locked_rows=locked_rows,
-            corpus_path=Path(args.corpus),
-            corpus_emb_path=Path(args.corpus_emb),
-            retriever_dir=Path(args.retriever_dir),
+            corpus_path=Path(args.corpus) if args.corpus else None,
+            corpus_emb_path=Path(args.corpus_emb) if args.corpus_emb else None,
+            retriever_dir=Path(args.retriever_dir) if args.retriever_dir else None,
+            retrieval_manifest_path=Path(args.retrieval_manifest) if args.retrieval_manifest else None,
             base_model=base_model,
             controller=controller,
             tokenizer=tokenizer,
@@ -3120,6 +3230,8 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
                 "adapter_sha256": adapter_meta["adapter_sha256"] if adapter_meta else None,
                 "adapter_scale": adapter_meta["adapter_scale"] if adapter_meta else None,
                 "repetition_penalty": rep_pen,
+                "no_repeat_ngram_size": no_rep_ngram,
+                "ban_protocol_echo": ban_proto_echo,
                 "dataset_sha256": (
                     hashlib.sha256(Path(args.locked_eval).read_bytes()).hexdigest()
                     if Path(args.locked_eval).is_file()
@@ -3168,6 +3280,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--adapter-path", default="", help="Optional PEFT LoRA adapter dir merged into base model before MongrelKV hook installation")
     p.add_argument("--adapter-scale", type=float, default=1.0, help="LoRA scale applied before merging --adapter-path (1.0 = full adapter; recorded in provenance)")
     p.add_argument("--suite2-repetition-penalty", type=float, default=1.0, help="Opt-in greedy repetition penalty over generated tokens (1.0 = disabled; recorded in provenance)")
+    p.add_argument("--suite2-no-repeat-ngram-size", type=int, default=0, help="Opt-in greedy no-repeat n-gram size (0 = disabled, or >= 2; recorded in provenance)")
+    p.add_argument("--suite2-ban-protocol-echo", action="store_true", help="Opt-in ban on <mem_result / <mem_query echo prefixes at turn start (recorded in provenance)")
+    p.add_argument("--retrieval-manifest", default="", help="Optional Rust-exported JSONL retrieval manifest from mindfall_bench_retrieval --export-manifest (skips Python BM25/embedder)")
     p.add_argument("--pocket-ckpt", default="")
     p.add_argument("--reader-ckpt", default="")
     p.add_argument("--eval-same", default="")

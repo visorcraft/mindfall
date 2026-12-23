@@ -118,6 +118,69 @@ def _strip_control_spans(text: str) -> str:
     return cleaned.strip()
 
 
+def _strip_mem_result_envelope(doc_txt: str) -> str:
+    """Convert `<mem_result ...>[mem:ID]...[/mem:ID]</mem_result>` into plain external-RAG blocks."""
+    if not doc_txt:
+        return ""
+    blocks = _split_mem_result_blocks(doc_txt)
+    if blocks:
+        return "\n\n".join(blk.strip() for _, blk in blocks if blk.strip())
+    stripped = re.sub(r"</?mem_result\b[^>]*>", "", doc_txt, flags=re.IGNORECASE)
+    stripped = re.sub(r"\n{3,}", "\n\n", stripped)
+    return stripped.strip()
+
+
+def _leading_cite_close_token_pos(
+    answer_text: str,
+    ans_offsets: Sequence[Tuple[int, int]],
+) -> Optional[int]:
+    """Return the token index of the end of a leading `[mem:ID]` citation when substantial answer text follows."""
+    if not answer_text or not ans_offsets:
+        return None
+    m = re.match(r"^\s*\[mem:\d+\]", answer_text)
+    if not m:
+        return None
+    tail = answer_text[m.end() :].strip()
+    if len(tail) < 4:
+        return None
+    cite_end_char = m.end()
+    last_idx: Optional[int] = None
+    for idx, (st, en) in enumerate(ans_offsets):
+        if int(en) <= int(st):
+            continue
+        if int(st) < cite_end_char:
+            last_idx = idx
+        else:
+            break
+    return last_idx
+
+
+def resolve_protocol_echo_token_ids(tokenizer: Any) -> List[int]:
+    """Return unique leading token IDs produced by `<mem_result` and `<mem_query`."""
+    ids: List[int] = []
+    seen: set[int] = set()
+    for probe in ("<mem_result", "<mem_query"):
+        toks = tokenizer(probe, add_special_tokens=False).input_ids
+        if toks:
+            tid = int(toks[0])
+            if tid not in seen:
+                seen.add(tid)
+                ids.append(tid)
+    return ids
+
+
+def compute_unlikelihood_term(torch_mod: Any, logits_row: Any, banned_token_ids: Sequence[int]) -> Any:
+    """Compute mean `-log(clamp(1 - softmax(logits_row)[tid], min=1e-6))` over valid banned IDs."""
+    vsz = int(logits_row.shape[-1])
+    valid = sorted({int(t) for t in banned_token_ids if 0 <= int(t) < vsz})
+    if not valid:
+        return logits_row.sum() * 0.0
+    probs = torch_mod.softmax(logits_row.float(), dim=-1)
+    idx = torch_mod.tensor(valid, dtype=torch_mod.long, device=logits_row.device)
+    banned_probs = probs.index_select(-1, idx)
+    return -torch_mod.log(torch_mod.clamp(1.0 - banned_probs, min=1e-6)).mean()
+
+
 def _extract_from_sft_row(row: Dict[str, Any]) -> Optional[Dict[str, str]]:
     """Extract `(question, doc_txt, answer)` using protocol-aware `<mem_result>` span parsing (P1-09)."""
     user_txt = ""
@@ -1416,6 +1479,15 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     contrastive_binding_margin = float(getattr(args, "contrastive_binding_margin", 1.5))
     contrastive_binding_prob = float(getattr(args, "contrastive_binding_prob", 0.30))
     contrastive_shuffled_v_weight = float(getattr(args, "contrastive_shuffled_v_weight", 0.05) or 0.0)
+    external_rag_plain_doc_prob = float(getattr(args, "external_rag_plain_doc_prob", 0.0) or 0.0)
+    anti_echo_weight = float(getattr(args, "anti_echo_weight", 0.0) or 0.0)
+    anti_bare_cite_eos_weight = float(getattr(args, "anti_bare_cite_eos_weight", 0.0) or 0.0)
+    if not math.isfinite(external_rag_plain_doc_prob) or not (0.0 <= external_rag_plain_doc_prob <= 1.0):
+        raise ValueError(f"--external-rag-plain-doc-prob must be in [0, 1] (got {external_rag_plain_doc_prob!r})")
+    if not math.isfinite(anti_echo_weight) or anti_echo_weight < 0.0:
+        raise ValueError(f"--anti-echo-weight must be finite >= 0 (got {anti_echo_weight!r})")
+    if not math.isfinite(anti_bare_cite_eos_weight) or anti_bare_cite_eos_weight < 0.0:
+        raise ValueError(f"--anti-bare-cite-eos-weight must be finite >= 0 (got {anti_bare_cite_eos_weight!r})")
     if (
         not math.isfinite(contrastive_binding_weight)
         or contrastive_binding_weight < 0.0
@@ -1531,6 +1603,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
 
     eos_ids = sorted(resolve_eos_token_ids(peft_model, tokenizer))
     eos_tok = eos_ids[0] if eos_ids else (tokenizer.eos_token_id or 1)
+    echo_tok_ids = resolve_protocol_echo_token_ids(tokenizer) if anti_echo_weight > 0.0 else []
+    plain_doc_draws = 0
+    anti_echo_applied = 0
+    anti_bare_cite_applied = 0
 
     trainable_params = [p for p in peft_model.parameters() if p.requires_grad]
     if not trainable_params:
@@ -1693,7 +1769,13 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     skip_reasons["cited_block_truncated"] += 1
                     continue
                 if safe_doc:
-                    d_ids, q_ids = build_paired_chat_token_ids(tokenizer, safe_doc, ex["question"])
+                    doc_for_prompt = safe_doc
+                    if external_rag_plain_doc_prob > 0.0 and rng.random() < external_rag_plain_doc_prob:
+                        stripped_doc = _strip_mem_result_envelope(safe_doc)
+                        if stripped_doc:
+                            doc_for_prompt = stripped_doc
+                            plain_doc_draws += 1
+                    d_ids, q_ids = build_paired_chat_token_ids(tokenizer, doc_for_prompt, ex["question"])
                 else:
                     # Codex R16 P1: Preserve full no-memory chat prefix (system prompt + BOS + turn tags).
                     p1, p2 = build_paired_chat_token_ids(tokenizer, "", ex["question"])
@@ -1806,6 +1888,18 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 if loss is None or not math.isfinite(float(loss.detach())):
                     skip_reasons["non_finite_or_empty_loss"] += 1
                     continue
+                if anti_echo_weight > 0.0 and d_ids and echo_tok_ids and not ex["answer"].lstrip().startswith("<"):
+                    ul_echo = compute_unlikelihood_term(torch, out.logits[0, len(q_ids) - 1, :], echo_tok_ids)
+                    if math.isfinite(float(ul_echo.detach())):
+                        loss = loss + anti_echo_weight * ul_echo
+                        anti_echo_applied += 1
+                if anti_bare_cite_eos_weight > 0.0 and d_ids:
+                    cite_end_idx = _leading_cite_close_token_pos(ex["answer"], ans_offsets)
+                    if cite_end_idx is not None and (len(q_ids) + cite_end_idx) < int(out.logits.shape[1]):
+                        ul_cite = compute_unlikelihood_term(torch, out.logits[0, len(q_ids) + cite_end_idx, :], eos_ids)
+                        if math.isfinite(float(ul_cite.detach())):
+                            loss = loss + anti_bare_cite_eos_weight * ul_cite
+                            anti_bare_cite_applied += 1
                 # P0-01: Immediate backward frees this microbatch graph before next forward!
                 accum_loss_val += float(loss.detach())
                 if kl_val is not None and math.isfinite(kl_val):
@@ -2230,6 +2324,12 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "contrastive_shuffled_v_weight": contrastive_shuffled_v_weight,
         "binding_applied_count": binding_applied_count,
         "mean_binding_loss": round(sum(step_binding_losses) / len(step_binding_losses), 6) if step_binding_losses else None,
+        "external_rag_plain_doc_prob": external_rag_plain_doc_prob,
+        "anti_echo_weight": anti_echo_weight,
+        "anti_bare_cite_eos_weight": anti_bare_cite_eos_weight,
+        "plain_doc_draws": plain_doc_draws,
+        "anti_echo_applied": anti_echo_applied,
+        "anti_bare_cite_applied": anti_bare_cite_applied,
         "sec_per_valid_microbatch": round((time.time() - t_start) / float(max(1, total_valid_microbatches)), 4),
         **init_adapter_meta,
         **teacher_adapter_meta,
@@ -2394,6 +2494,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--contrastive-binding-margin", type=float, default=1.5, help="Margin gamma for contrastive evidence-binding loss")
     p.add_argument("--contrastive-binding-prob", type=float, default=0.30, help="Probability of applying contrastive binding per eligible microbatch")
     p.add_argument("--contrastive-shuffled-v-weight", type=float, default=0.05, help="Relative weight for shuffled-V dependence control inside contrastive binding")
+    p.add_argument("--external-rag-plain-doc-prob", type=float, default=0.0, help="Probability of stripping <mem_result> XML wrapper on training docs to match external-RAG format (default 0.0)")
+    p.add_argument("--anti-echo-weight", type=float, default=0.0, help="Unlikelihood weight penalizing echoed <mem_result/<mem_query starter tokens at assistant pos 0 (default 0.0)")
+    p.add_argument("--anti-bare-cite-eos-weight", type=float, default=0.0, help="Unlikelihood weight penalizing premature EOS right after a leading [mem:ID] tag when answer text follows (default 0.0)")
     p.add_argument("--lora-r", type=int, default=16)
     p.add_argument("--lora-alpha", type=int, default=32)
     p.add_argument("--lora-dropout", type=float, default=0.05)

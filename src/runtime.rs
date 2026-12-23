@@ -43,7 +43,7 @@ use crate::time_travel::{
     compare_revisions_from_candidates, explain_temporal_selection, query_temporal_candidates,
     TimeTravelAudit,
 };
-use crate::tokenizer::{encode_boosted_sparse_terms, tokenize_code};
+use crate::tokenizer::{encode_query_sparse_terms, tokenize_code};
 use crate::verifier::{
     verify_answer, CitationAllowlistTrie, CitationTrieAudit, TurnEvidenceMap, VerificationReport,
     VerifierPolicy,
@@ -2678,7 +2678,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                         if cancel_bg.load(Ordering::Acquire) {
                             return;
                         }
-                        let sparse = encode_boosted_sparse_terms(&prompt_bg, 2.5);
+                        let sparse = encode_query_sparse_terms(&prompt_bg, 2.5);
                         let req = MindfallSearch {
                             tenant_id,
                             repo_id: Some(repo_id),
@@ -3391,7 +3391,17 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         if !pending.is_empty() {
             final_answer.push_str(&pending);
         }
-        let mut final_answer = sanitize_final_answer(&final_answer);
+        let latent_kv_confirmed = self
+            .backend
+            .confirmed_mongrel_kv_injection()
+            .unwrap_or(injected_latent_kv);
+        let mut final_answer = if injected_latent_kv && latent_kv_confirmed {
+            let (sanitized, _hygiene) =
+                crate::literal_handoff::sanitize_kv_turn_output(&final_answer);
+            sanitize_final_answer(&sanitized)
+        } else {
+            sanitize_final_answer(&final_answer)
+        };
         let audit_triggered = self.config.verify_post_generation
             || !evidence_map.is_empty()
             || final_answer.contains("[mem:");
@@ -3417,12 +3427,6 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             latent_top_span_prob: init_top_prob,
             literal_slots_detected: evidence_map.len(),
         }));
-        // Report LatentKvInjection ONLY when a verified MKKV v2 page was staged AND confirmed
-        // injected by asynchronous backends (Codex R20-P1-01).
-        let latent_kv_confirmed = self
-            .backend
-            .confirmed_mongrel_kv_injection()
-            .unwrap_or(injected_latent_kv);
         let execution_route = Some(if injected_latent_kv && latent_kv_confirmed {
             ExecutionRoute::LatentKvInjection
         } else {

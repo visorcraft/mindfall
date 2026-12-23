@@ -10555,6 +10555,80 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
                 "good=5:8,11:8,17:8,23:8;bad=5:8,11:8,17:4", fa4
             )
 
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_rust_retrieval_manifest_loader(self):
+        import tempfile
+        import approach2_p57_dual_channel as p57
+
+        # Manifest loader aligns by query_id and fails closed on missing / duplicate entries.
+        locked = [{"query_id": 10, "domain": "d1"}, {"query_id": 20, "domain": "d2"}]
+        with tempfile.TemporaryDirectory() as td:
+            mp = Path(td) / "manifest.jsonl"
+            rows = [
+                {"query_id": 20, "domain": "d2", "rust_retriever_mode": "stopword_rrf", "retrieval_ms": 1.2, "hits": [{"id": 2}]},
+                {"query_id": 10, "domain": "d1", "rust_retriever_mode": "stopword_rrf", "retrieval_ms": 0.9, "hits": [{"id": 1}]},
+            ]
+            mp.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            aligned, sha, mode = p57.load_rust_retrieval_manifest(mp, locked)
+            self.assertEqual([r["query_id"] for r in aligned], [10, 20])
+            self.assertEqual(mode, "stopword_rrf")
+            self.assertEqual(len(sha), 64)
+
+            # Missing entry fails closed.
+            mp_miss = Path(td) / "miss.jsonl"
+            mp_miss.write_text(json.dumps(rows[0]) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing entry"):
+                p57.load_rust_retrieval_manifest(mp_miss, locked)
+
+            # Duplicate query_id fails closed.
+            mp_dup = Path(td) / "dup.jsonl"
+            mp_dup.write_text(json.dumps(rows[0]) + "\n" + json.dumps(rows[0]) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Duplicate query_id"):
+                p57.load_rust_retrieval_manifest(mp_dup, locked)
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_external_rag_envelope_strip_and_leading_cite_helper(self):
+        import train_approach2_mongrel_kv_lora as t_mkv
+
+        # Envelope stripping preserves [mem:ID] blocks and removes <mem_result> wrapper.
+        wrapped = '<mem_result op="query" mode="hybrid" count="2">\n[mem:1] foo\n[/mem:1]\n[mem:2] bar\n[/mem:2]\n</mem_result>'
+        plain = t_mkv._strip_mem_result_envelope(wrapped)
+        self.assertNotIn("<mem_result", plain)
+        self.assertIn("[mem:1] foo", plain)
+        self.assertIn("[mem:2] bar", plain)
+
+        # Leading citation close token pos finds token right before answer body.
+        ans = "[mem:42] The answer is 7."
+        offsets = [(0, 1), (1, 4), (4, 5), (5, 7), (7, 8), (8, 12)]
+        self.assertEqual(t_mkv._leading_cite_close_token_pos(ans, offsets), 4)
+        self.assertIsNone(t_mkv._leading_cite_close_token_pos("[mem:42]", [(0, 8)]))
+        self.assertIsNone(t_mkv._leading_cite_close_token_pos("No cite here", [(0, 2), (3, 7)]))
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_no_repeat_ngram_and_banned_prefix_and_unlikelihood(self):
+        import torch
+        import approach2_p58_mongrel_kv as p58
+        import train_approach2_mongrel_kv_lora as t_mkv
+
+        logits = torch.tensor([1.0, 5.0, 3.0, 2.0])
+        # For ngram=3 and prev=[10, 11, 1, 10, 11], token 1 would repeat (10, 11, 1).
+        masked = p58.apply_no_repeat_ngram_mask(logits, [10, 11, 1, 10, 11], 3)
+        self.assertEqual(float(masked[1].item()), float("-inf"))
+        self.assertEqual(int(masked.argmax().item()), 2)
+
+        # Banned prefix sequence [7, 8]: at prev=[] nothing banned; at prev=[7], token 8 banned.
+        l2 = torch.tensor([0.1] * 10)
+        l2[8] = 9.0
+        self.assertEqual(int(p58.apply_banned_prefix_mask(l2, [], [(7, 8)]).argmax().item()), 8)
+        m2 = p58.apply_banned_prefix_mask(l2, [7], [(7, 8)])
+        self.assertEqual(float(m2[8].item()), float("-inf"))
+
+        # Unlikelihood term is finite, positive, and shrinks when banned logit decreases.
+        hi = t_mkv.compute_unlikelihood_term(torch, torch.tensor([4.0, 0.0, 0.0]), [0])
+        lo = t_mkv.compute_unlikelihood_term(torch, torch.tensor([-4.0, 0.0, 0.0]), [0])
+        self.assertGreater(float(hi.item()), float(lo.item()))
+        self.assertGreater(float(lo.item()), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
