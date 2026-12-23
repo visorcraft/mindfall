@@ -725,7 +725,7 @@ fn collapse_periodic_tail_loop(text: &str) -> (String, bool) {
     let max_period = 160.min(total / 3);
     // Find the earliest cut point where a period `L` in [4, max_period] repeats >= 3 consecutive
     // times up to the end of `text` (allowing an optional partial prefix of the same period).
-    let mut best: Option<(usize, usize)> = None; // (cut_end_exclusive, reps)
+    let mut best: Option<(usize, usize, usize)> = None; // (cut_end_exclusive, reps, period)
     for period in 4..=max_period {
         // Test partial tail remainder `rem` in [0, period)
         let max_rem = period.min(total.saturating_sub(3 * period));
@@ -765,15 +765,15 @@ fn collapse_periodic_tail_loop(text: &str) -> (String, bool) {
                 if total - cut_end < MIN_LOOPED_REGION_BYTES {
                     continue;
                 }
-                if best.is_none_or(|(b_end, b_reps)| {
+                if best.is_none_or(|(b_end, b_reps, _)| {
                     cut_end < b_end || (cut_end == b_end && reps > b_reps)
                 }) {
-                    best = Some((cut_end, reps));
+                    best = Some((cut_end, reps, period));
                 }
             }
         }
     }
-    if let Some((mut cut_end, _)) = best {
+    if let Some((mut cut_end, _, period)) = best {
         // Snap mid-backtick/mid-word cuts to a clean delimiter boundary so we never emit
         // unclosed `` `have `` tails (Wave 6A id=13).
         if text[cut_end..].starts_with('`') {
@@ -790,6 +790,31 @@ fn collapse_periodic_tail_loop(text: &str) -> (String, bool) {
             }
             if text[cut_end..].starts_with('`') {
                 cut_end += 1;
+            }
+        }
+        // Snap mid-sentence dialogue/line cuts (e.g. Wave 6B id=68 `"Good day, sir."\n"Good day`)
+        // forward within <= `period` bytes to the first sentence end or newline.
+        let ends_clean_sentence = text[..cut_end].ends_with(['\n', '.', '!', '?', '`'])
+            || (text[..cut_end].ends_with(['"', '\''])
+                && text[..cut_end - 1].ends_with(['.', '!', '?']));
+        if !ends_clean_sentence && cut_end < total {
+            let mut scan_limit = total.min(cut_end + period);
+            while scan_limit > cut_end && !text.is_char_boundary(scan_limit) {
+                scan_limit -= 1;
+            }
+            let mut offset = cut_end;
+            for ch in text[cut_end..scan_limit].chars() {
+                offset += ch.len_utf8();
+                if matches!(ch, '\n' | '.' | '!' | '?') {
+                    if ch != '\n'
+                        && offset < total
+                        && matches!(text.as_bytes()[offset], b'"' | b'\'')
+                    {
+                        offset += 1;
+                    }
+                    cut_end = offset;
+                    break;
+                }
             }
         }
         let cleaned = text[..cut_end]
@@ -876,6 +901,21 @@ mod kv_hygiene_tests {
         );
         assert_eq!(st, "According to [mem:44606], the answer is: 1 month");
         assert!(rt.trimmed_semicolon_repeat);
+
+        // Wave 6B id=68 dialogue loop snaps cleanly to sentence end rather than mid-clause.
+        let dialogue = "He said: \"I shall wait for you.\"\n\"Good day, sir.\"\n\"Good day, Pascal.\"\n\"Good day, sir.\"\n\"Good day, Pascal.\"\n\"Good day, sir.\"\n\"Good day, Pascal.\"";
+        let (sd68, rd68) = sanitize_kv_turn_output(dialogue);
+        assert!(rd68.trimmed_tail_loop);
+        assert!(
+            sd68.ends_with("\"Good day, sir.\"") || sd68.ends_with("\"Good day, Pascal.\""),
+            "expected clean sentence boundary, got: {sd68:?}"
+        );
+
+        // Multibyte UTF-8 chars (`ℕ`, `↦`) near `cut_end + period` must never panic.
+        let lean_loop = format!("Intro: {}", "fun x : ℕ ↦ x + 1, ".repeat(10));
+        let (s_utf8, r_utf8) = sanitize_kv_turn_output(&lean_loop);
+        assert!(r_utf8.trimmed_tail_loop);
+        assert!(s_utf8.contains("fun x : ℕ ↦ x + 1"));
 
         // Whitespace indentation, punctuation separators, and long literals pass through unchanged.
         for literal in [

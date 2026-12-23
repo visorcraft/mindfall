@@ -10790,5 +10790,248 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertGreater(float(lo.item()), 0.0)
 
 
+    def test_w7_0f_manifest_loading_exact_span_survival_and_max_span_len_20_vs_12(self) -> None:
+        """Pure-stdlib W7-0f tests: manifest loader, boundary-spanning strictness, max_span_len=20 vs 12."""
+        import eval_kv_page_selection as ekps
+        import authorized_span_trie as ast_mod
+
+        # 1. Manifest loader + query_text resolution (the exact W7-0f bug).
+        with tempfile.TemporaryDirectory() as td:
+            mp = Path(td) / "manifest.jsonl"
+            mp.write_text(
+                json.dumps({"query_id": 101, "hits": [{"id": 1, "content": "foo"}]}) + "\n"
+                + json.dumps({"query_id": 202, "hits": [{"id": 2, "content": "bar"}]}) + "\n",
+                encoding="utf-8",
+            )
+            by_q = ekps.load_manifest_by_query_id(mp)
+            self.assertEqual(sorted(by_q.keys()), ["101", "202"])
+            self.assertEqual(ekps.extract_row_query_text({"query_text": "hello world"}), "hello world")
+            self.assertEqual(
+                ekps.extract_row_query_text({"messages": [{"role": "user", "content": "from msg"}]}),
+                "from msg",
+            )
+            mp_dup = Path(td) / "dup.jsonl"
+            mp_dup.write_text(
+                json.dumps({"query_id": 101, "hits": []}) + "\n"
+                + json.dumps({"query_id": 101, "hits": []}) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Duplicate query_id"):
+                ekps.load_manifest_by_query_id(mp_dup)
+
+        # 2. Boundary-spanning full-identifier strictness:
+        # 16-token identifier spanning tokens 60..76 (crosses page boundary 63|64 at subpage=64).
+        toks = [" x"] * 128
+        parts16 = [f"p{i:02d}_" for i in range(15)] + ["end"]
+        ident16 = "".join(parts16)
+        for offset, piece in enumerate(parts16):
+            toks[60 + offset] = piece
+        intervals = ekps.locate_token_spans(toks, [ident16])
+        self.assertEqual(intervals, [(ident16, [(60, 76)])])
+
+        # Keeping only page 0 (0..64) drops tokens 64..75 -> exact_span_survival MUST be 0.0.
+        surv_p0 = ekps.compute_exact_span_survival(intervals, set(range(0, 64)))
+        self.assertEqual(surv_p0["exact_span_survival_rate"], 0.0)
+        self.assertFalse(surv_p0["all_spans_survived"])
+
+        # Keeping both page 0 and page 1 (0..128) keeps all 16 tokens -> 1.0.
+        surv_both = ekps.compute_exact_span_survival(intervals, set(range(0, 128)))
+        self.assertEqual(surv_both["exact_span_survival_rate"], 1.0)
+        self.assertTrue(surv_both["all_spans_survived"])
+
+        # 3. Span length histogram bins 16-token span into "11..20".
+        hist = ekps.compute_span_length_histogram(intervals)
+        self.assertEqual(hist["bins"], {"1..10": 0, "11..20": 1, ">20": 0})
+        self.assertEqual(hist["max_len"], 16)
+
+        # 4. Token-level protected-span eviction: max_span_len=20 protects the 16-token identifier,
+        # whereas max_span_len=12 drops it under a tight budget with low scores on tokens 60..75.
+        scores = [10.0 if t < 50 else 0.0 for t in range(128)]
+        kept_20 = set(
+            ekps.select_tokens_protected_span_eviction(
+                128,
+                toks,
+                budget_tokens=48,
+                protected_spans=[ident16],
+                max_span_len=20,
+                sink_tokens=8,
+                tail_tokens=8,
+                token_scores=scores,
+            )
+        )
+        kept_12 = set(
+            ekps.select_tokens_protected_span_eviction(
+                128,
+                toks,
+                budget_tokens=48,
+                protected_spans=[ident16],
+                max_span_len=12,
+                sink_tokens=8,
+                tail_tokens=8,
+                token_scores=scores,
+            )
+        )
+        self.assertTrue(ekps.compute_exact_span_survival(intervals, kept_20)["all_spans_survived"])
+        self.assertFalse(ekps.compute_exact_span_survival(intervals, kept_12)["all_spans_survived"])
+
+        # 5. AuthorizedSpanTrie requires >= 2-token matched suffix before biasing.
+        trie = ast_mod.AuthorizedSpanTrie()
+        trie.insert_ids([10, 20, 30])
+        self.assertEqual(trie.next_token_biases([10], gate_strength=1.25), {})
+        self.assertEqual(trie.next_token_biases([99, 10], gate_strength=1.25), {})
+        self.assertEqual(trie.next_token_biases([10, 20], gate_strength=1.25), {30: 1.25})
+
+    def test_phase_c_wave9_pure_stdlib_helpers_and_cli_parsing(self) -> None:
+        """Pure-stdlib Phase C / Wave 9 tests: domain token caps, mem-id extraction, CLI flags, quantized mm arms."""
+        import argparse
+        import ast
+        import random
+        import re as _re
+        from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+        # 1. Domain-specific max_new_tokens parser (AST-extracted so it runs without torch).
+        p57_src = (TRAIN_DIR / "approach2_p57_dual_channel.py").read_text(encoding="utf-8")
+        p57_tree = ast.parse(p57_src)
+        fn_node = next(
+            n for n in p57_tree.body if isinstance(n, ast.FunctionDef) and n.name == "_parse_max_new_tokens_by_domain"
+        )
+        ns: Dict[str, Any] = {"Optional": Optional, "Sequence": Sequence, "Dict": Dict}
+        exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "<p57_ast>", "exec"), ns)
+        parse_dom_caps = ns["_parse_max_new_tokens_by_domain"]
+        self.assertEqual(parse_dom_caps(None), {})
+        self.assertEqual(
+            parse_dom_caps(["code=128,formal_papers=192", "longmemeval_s=64"]),
+            {"code": 128, "formal_papers": 192, "longmemeval_s": 64},
+        )
+        with self.assertRaises(ValueError):
+            parse_dom_caps(["code=0"])
+        with self.assertRaises(ValueError):
+            parse_dom_caps(["malformed_entry"])
+
+        # 2. First authorized [mem:ID] extraction + Wave 9 CLI parser (AST-extracted so it runs without torch).
+        tmkv_src = (TRAIN_DIR / "train_approach2_mongrel_kv_lora.py").read_text(encoding="utf-8")
+        tmkv_tree = ast.parse(tmkv_src)
+        tmkv_ns: Dict[str, Any] = {
+            "argparse": argparse,
+            "random": random,
+            "re": _re,
+            "Optional": Optional,
+            "List": List,
+            "Tuple": Tuple,
+            "Dict": Dict,
+            "Any": Any,
+            "Sequence": Sequence,
+            "DEFAULT_PRIMARY_MODEL": "google/gemma-4-E2B-it",
+            "SCOPE_LAYERS": {"fa_5_11_17_23": [5, 11, 17, 23], "fa_plus_22": [5, 11, 17, 22, 23]},
+            "_split_mem_result_blocks": lambda s: [
+                (m.group(1), m.group(0)) for m in _re.finditer(r"\[mem:(\d+)\].*?\[/mem:\1\]", s, _re.S)
+            ],
+            "_MEM_ID_TAG_RE": _re.compile(r"\[mem:([A-Za-z0-9_.:-]+)"),
+            "_MEM_CITE_ID_RE": _re.compile(r"\[mem:(\d+)\]"),
+        }
+        for want_fn in ("extract_first_mem_id_from_doc", "apply_distractor_page_dropout", "build_arg_parser"):
+            node = next(n for n in tmkv_tree.body if isinstance(n, ast.FunctionDef) and n.name == want_fn)
+            exec(compile(ast.Module(body=[node], type_ignores=[]), f"<tmkv_{want_fn}>", "exec"), tmkv_ns)
+
+        extract_mid = tmkv_ns["extract_first_mem_id_from_doc"]
+        self.assertEqual(extract_mid("<mem_result>[mem:42] alpha [/mem:42]</mem_result>"), "42")
+        self.assertEqual(extract_mid("[mem:99] plain external rag snippet"), "99")
+        self.assertIsNone(extract_mid("plain text without mem tags"))
+        self.assertIsNone(extract_mid(""))
+
+        # 2b. Wave 9 T3 distractor-page dropout keeps cited block and drops uncited distractors.
+        drop_fn = tmkv_ns["apply_distractor_page_dropout"]
+        multi_doc = "<mem_result>\n[mem:10] distractor one [/mem:10]\n[mem:42] gold answer [/mem:42]\n[mem:99] distractor two [/mem:99]\n</mem_result>"
+        dropped_doc, n_dropped = drop_fn(multi_doc, "gold answer [mem:42]", random.Random(0), 1.0)
+        self.assertEqual(n_dropped, 2)
+        self.assertIn("[mem:42]", dropped_doc)
+        self.assertNotIn("[mem:10]", dropped_doc)
+        self.assertNotIn("[mem:99]", dropped_doc)
+
+        # 3. Wave 9 CLI flags parse cleanly with defaults and explicit values.
+        parser = tmkv_ns["build_arg_parser"]()
+        a_def = parser.parse_args(["--output-dir", "/tmp/w9_def"])
+        self.assertEqual(a_def.anti_bare_cite_cf_prob, 0.25)
+        self.assertEqual(a_def.anti_refusal_weight, 0.0)
+        self.assertEqual(a_def.anti_refusal_prob, 0.50)
+        self.assertEqual(a_def.short_qa_eos_weight, 0.0)
+        self.assertEqual(a_def.long_ans_anti_eos_weight, 0.0)
+        self.assertEqual(a_def.distractor_page_dropout_prob, 0.0)
+
+        a_w9 = parser.parse_args([
+            "--output-dir", "/tmp/w9_cfg",
+            "--anti-bare-cite-eos-weight", "0.2",
+            "--anti-bare-cite-cf-prob", "0.35",
+            "--anti-refusal-weight", "0.10",
+            "--anti-refusal-prob", "0.50",
+            "--short-qa-eos-weight", "0.15",
+            "--long-ans-anti-eos-weight", "0.10",
+            "--distractor-page-dropout-prob", "0.25",
+        ])
+        self.assertAlmostEqual(a_w9.anti_bare_cite_cf_prob, 0.35)
+        self.assertAlmostEqual(a_w9.anti_refusal_weight, 0.10)
+        self.assertAlmostEqual(a_w9.short_qa_eos_weight, 0.15)
+        self.assertAlmostEqual(a_w9.long_ans_anti_eos_weight, 0.10)
+        self.assertAlmostEqual(a_w9.distractor_page_dropout_prob, 0.25)
+
+        # 4. Quantized micro-manifest arm & matched irrel control specs are wired in p57.
+        self.assertIn("locked_arm6_mkv_{primary_scope_key}_mm{mm_b}_{lb_name}", p57_src)
+        self.assertIn("locked_arm6_mkv_{primary_scope_key}_irrel_mm{max_mm}_{lb_name}", p57_src)
+        self.assertIn("--suite2-span-trie-all-arms", p57_src)
+        self.assertIn("--max-new-tokens-by-domain", p57_src)
+        self.assertIn("peft_model.train()\n            controller.set_off()", tmkv_src)
+
+    def test_phase_c_wave9_counterfactual_bare_cite_anti_refusal_and_length_eos_torch(self) -> None:
+        """Torch-gated Wave 9 unit test: counterfactual bare-cite UL, T1 anti-refusal (skipping tok 0), T2 EOS."""
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed")
+        import train_approach2_mongrel_kv_lora as t_mkv
+
+        # 1. Non-[mem:ID]-leading gold answer misses direct leading-cite check, but triggers counterfactual [mem:ID].
+        ex_ans = {
+            "source": "code_qa",
+            "doc_txt": "<mem_result>[mem:777] fn compute_hash() -> u64 [/mem:777]</mem_result>",
+            "question": "What does compute_hash return?",
+            "answer": "u64 [mem:777]",
+        }
+        ex_abs = {
+            "source": "cf:abstain",
+            "doc_txt": "<mem_result>[mem:777] fn compute_hash() -> u64 [/mem:777]</mem_result>",
+            "question": "What is the secret key?",
+            "answer": "I cannot determine the answer from the provided memory.",
+        }
+        self.assertFalse(t_mkv._is_abstention_example(ex_ans))
+        self.assertTrue(t_mkv._is_abstention_example(ex_abs))
+        self.assertEqual(t_mkv.extract_first_mem_id_from_doc(ex_ans["doc_txt"]), "777")
+
+        # 2. T1 anti-refusal skips token 0 ("I") and only penalizes tokens 1..len-1.
+        refusal_prefix_ids = [10, 20, 30, 40]  # tok 0 = "I", toks 1..3 = " cannot", " determine", " the"
+        q_len = 3
+        logits = torch.zeros((1, q_len + len(refusal_prefix_ids) - 1, 64), requires_grad=True)
+        ref_ul_terms = [
+            t_mkv.compute_unlikelihood_term(torch, logits[0, q_len + k, :], [refusal_prefix_ids[k + 1]])
+            for k in range(len(refusal_prefix_ids) - 1)
+        ]
+        ul_ref = torch.stack(ref_ul_terms).mean()
+        self.assertTrue(torch.isfinite(ul_ref))
+        ul_ref.backward()
+        # Position q_len - 1 (predicting token 0 "I") must receive ZERO gradient!
+        self.assertEqual(float(logits.grad[0, q_len - 1, :].abs().max().item()), 0.0)
+        # Position q_len + 0 (predicting token 1 " cannot") must receive non-zero gradient on token 20!
+        self.assertGreater(float(logits.grad[0, q_len, 20].abs().item()), 0.0)
+
+        # 3. T2 short-QA EOS UL suppresses top-8 non-EOS logits when p(EOS) < 0.5.
+        short_logits = torch.zeros(32, requires_grad=True)
+        eos_ids = [1]
+        masked = short_logits.detach().clone()
+        masked[1] = float("-inf")
+        top8 = [int(x) for x in torch.topk(masked, k=8).indices.tolist()]
+        ul_short = t_mkv.compute_unlikelihood_term(torch, short_logits, top8)
+        self.assertTrue(torch.isfinite(ul_short))
+        self.assertGreater(float(ul_short.item()), 0.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

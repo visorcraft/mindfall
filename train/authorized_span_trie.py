@@ -100,8 +100,9 @@ class AuthorizedSpanTrie:
         if bias <= 0.0:
             return {}
         tail = [int(x) for x in recent_ids[-self.max_depth :]]
-        # Prefer the longest matching suffix inside an active multi-token literal.
-        for start in range(len(tail)):
+        # Prefer the longest matching suffix inside an active multi-token literal;
+        # require at least 2 matched tokens so a lone prose token never fires the bias.
+        for start in range(len(tail) - 1):
             suffix = tail[start:]
             node = self._root
             matched = True

@@ -1847,6 +1847,30 @@ def load_rust_retrieval_manifest(
     return aligned, manifest_sha, eff_mode
 
 
+def _parse_max_new_tokens_by_domain(specs: Optional[Sequence[str]]) -> Dict[str, int]:
+    """Parse repeatable or comma-separated `DOMAIN=N` overrides for Suite 2 per-domain generation caps."""
+    out: Dict[str, int] = {}
+    for raw in specs or ():
+        for part in str(raw or "").split(","):
+            tok = part.strip()
+            if not tok:
+                continue
+            if "=" not in tok:
+                raise ValueError(f"Invalid --max-new-tokens-by-domain entry {tok!r}; expected DOMAIN=N")
+            dom, val_s = tok.split("=", 1)
+            dom = dom.strip()
+            if not dom:
+                raise ValueError(f"Empty domain in --max-new-tokens-by-domain entry {tok!r}")
+            try:
+                val = int(val_s.strip())
+            except ValueError as exc:
+                raise ValueError(f"Non-integer token cap in --max-new-tokens-by-domain entry {tok!r}") from exc
+            if val <= 0:
+                raise ValueError(f"Token cap must be > 0 in --max-new-tokens-by-domain entry {tok!r}")
+            out[dom] = val
+    return out
+
+
 def _sha256_path_if_exists(p: Optional[Path]) -> Optional[str]:
     """SHA-256 of `p`, or `None` when `p` is absent (manifest-only runs pass `corpus_path=None`)."""
     if p is None or not Path(p).is_file():
@@ -1895,6 +1919,8 @@ def _run_locked_120_suite(
     micro_manifest_controls: bool = False,
     shuffle_kv_values_control: bool = False,
     span_trie_bias: float = 0.0,
+    span_trie_all_arms: bool = False,
+    max_new_tokens_by_domain: Optional[Dict[str, int]] = None,
     seed: int = 42,
     report_provenance: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
@@ -1938,10 +1964,14 @@ def _run_locked_120_suite(
         arms_cfg.append((f"locked_arm6_mkv_{primary_scope_key}_mm{mm_b}_bf16", f"mongrel_kv_mm:{mm_b}", 16, primary_scope_key, None, None))
         if not skip_int8:
             arms_cfg.append((f"locked_arm6_mkv_{primary_scope_key}_mm{mm_b}_int8", f"mongrel_kv_mm:{mm_b}", 8, primary_scope_key, None, None))
+        for lb_name, lb_map in (layer_bits_specs or ()):
+            arms_cfg.append((f"locked_arm6_mkv_{primary_scope_key}_mm{mm_b}_{lb_name}", f"mongrel_kv_mm:{mm_b}", 8, primary_scope_key, None, lb_map))
     if micro_manifest_controls and mm_budgets:
         max_mm = max(mm_budgets)
         arms_cfg.append((f"locked_arm6_header_only_mm{max_mm}", f"header_only_mm:{max_mm}", 16, primary_scope_key, None, None))
         arms_cfg.append((f"locked_arm6_mkv_{primary_scope_key}_irrel_mm{max_mm}_bf16", f"mongrel_kv_irrel_mm:{max_mm}", 16, primary_scope_key, None, None))
+        for lb_name, lb_map in (layer_bits_specs or ()):
+            arms_cfg.append((f"locked_arm6_mkv_{primary_scope_key}_irrel_mm{max_mm}_{lb_name}", f"mongrel_kv_irrel_mm:{max_mm}", 8, primary_scope_key, None, lb_map))
     if shuffle_kv_values_control:
         arms_cfg.append((f"locked_control_mongrel_kv_{primary_scope_key}_int8_shuffled_v", "mongrel_kv_shuffled_v", 8, primary_scope_key, None, None))
     arm_names_seen: set[str] = set()
@@ -2085,6 +2115,8 @@ def _run_locked_120_suite(
         "greedy": True,
         "shuffle_kv_values_control": bool(shuffle_kv_values_control),
         "span_trie_bias": float(span_trie_bias),
+        "span_trie_all_arms": bool(span_trie_all_arms),
+        "max_new_tokens_by_domain": dict(max_new_tokens_by_domain or {}),
         "retrieval_manifest_path": str(retrieval_manifest_path) if retrieval_manifest_path is not None else None,
         "retrieval_manifest_sha256": manifest_sha256,
         "rust_retriever_mode": rust_retriever_mode,
@@ -2226,6 +2258,8 @@ def _run_locked_120_suite(
         gold = item["gold"]
         q_txt = item["q_txt"]
         doc_txt = item["doc_txt"]
+        item_domain = str(gold.get("domain") or "")
+        item_max_new_tokens = int((max_new_tokens_by_domain or {}).get(item_domain, max_new_tokens))
 
         paired_d_ids: List[int] = []
         paired_q_ids: List[int] = []
@@ -2234,12 +2268,13 @@ def _run_locked_120_suite(
         d_len = 0
         cached_mkv_bf16: Optional[Tuple[str, float, Dict[str, Any]]] = None
         item_span_bias_fn: Optional[Callable[[Sequence[int]], Dict[int, float]]] = None
-        if float(span_trie_bias) > 0.0 and doc_txt:
+        span_src = "\n".join(str(h.get("content") or "") for h in (item.get("retained_hits") or []))
+        if float(span_trie_bias) > 0.0 and span_src:
             try:
                 from authorized_span_trie import AuthorizedSpanTrie
             except ImportError:
                 from train.authorized_span_trie import AuthorizedSpanTrie
-            _trie = AuthorizedSpanTrie.from_authorized_doc(doc_txt, tokenizer)
+            _trie = AuthorizedSpanTrie.from_authorized_doc(span_src, tokenizer)
             _sb = float(span_trie_bias)
             item_span_bias_fn = lambda recent, _t=_trie, _g=_sb: _t.next_token_biases(recent, gate_strength=_g)
 
@@ -2283,7 +2318,7 @@ def _run_locked_120_suite(
                 _sync_cuda_if_needed(device)
                 t_g0 = time.perf_counter()
                 pred, _logits, gen_details = greedy_generate_with_mongrel_kv(
-                    base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens, return_details=True
+                    base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=item_max_new_tokens, return_details=True
                 )
                 _sync_cuda_if_needed(device)
                 gen_ms = (time.perf_counter() - t_g0) * 1000.0
@@ -2301,7 +2336,7 @@ def _run_locked_120_suite(
                     _sync_cuda_if_needed(device)
                     t_g0 = time.perf_counter()
                     pred, _logits, gen_details = greedy_generate_with_mongrel_kv(
-                        base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens, return_details=True
+                        base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=item_max_new_tokens, return_details=True
                     )
                     _sync_cuda_if_needed(device)
                     gen_ms = (time.perf_counter() - t_g0) * 1000.0
@@ -2313,7 +2348,13 @@ def _run_locked_120_suite(
                 _sync_cuda_if_needed(device)
                 t_g0 = time.perf_counter()
                 pred, _logits, gen_details = greedy_generate_with_mongrel_kv(
-                    base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens, return_details=True
+                    base_model,
+                    tokenizer,
+                    p_ids,
+                    pos_offset=0,
+                    max_new_tokens=item_max_new_tokens,
+                    return_details=True,
+                    logit_bias_fn=item_span_bias_fn if span_trie_all_arms else None,
                 )
                 _sync_cuda_if_needed(device)
                 gen_ms = (time.perf_counter() - t_g0) * 1000.0
@@ -2324,7 +2365,7 @@ def _run_locked_120_suite(
                 _sync_cuda_if_needed(device)
                 t_g0 = time.perf_counter()
                 pred, gen_details = _hf_greedy_generate_oracle(
-                    base_model, tokenizer, p_ids, max_new_tokens=max_new_tokens
+                    base_model, tokenizer, p_ids, max_new_tokens=item_max_new_tokens
                 )
                 _sync_cuda_if_needed(device)
                 gen_ms = (time.perf_counter() - t_g0) * 1000.0
@@ -2344,7 +2385,7 @@ def _run_locked_120_suite(
                     scope_layers=arm_scope_layers,
                     quant_bits=q_bits,
                     device=device,
-                    max_new_tokens=max_new_tokens,
+                    max_new_tokens=item_max_new_tokens,
                     return_details=True,
                     sliding_doc_logit_bias=arm_sliding_bias,
                     layer_bits_override=arm_layer_bits,
@@ -2369,7 +2410,7 @@ def _run_locked_120_suite(
                     _sync_cuda_if_needed(device)
                     t_g0 = time.perf_counter()
                     pred, _logits, gen_details = greedy_generate_with_mongrel_kv(
-                        base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens, return_details=True
+                        base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=item_max_new_tokens, return_details=True
                     )
                     _sync_cuda_if_needed(device)
                     gen_ms = (time.perf_counter() - t_g0) * 1000.0
@@ -2397,7 +2438,7 @@ def _run_locked_120_suite(
                         scope_layers=arm_scope_layers,
                         quant_bits=q_bits,
                         device=device,
-                        max_new_tokens=max_new_tokens,
+                        max_new_tokens=item_max_new_tokens,
                         return_details=True,
                         value_permutation=v_perm,
                     )
@@ -2434,7 +2475,7 @@ def _run_locked_120_suite(
                     _sync_cuda_if_needed(device)
                     t_g0 = time.perf_counter()
                     pred, _logits, gen_details = greedy_generate_with_mongrel_kv(
-                        base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=max_new_tokens, return_details=True
+                        base_model, tokenizer, p_ids, pos_offset=0, max_new_tokens=item_max_new_tokens, return_details=True
                     )
                     _sync_cuda_if_needed(device)
                     gen_ms = (time.perf_counter() - t_g0) * 1000.0
@@ -2458,7 +2499,7 @@ def _run_locked_120_suite(
                         scope_layers=arm_scope_layers,
                         quant_bits=q_bits,
                         device=device,
-                        max_new_tokens=max_new_tokens,
+                        max_new_tokens=item_max_new_tokens,
                         return_details=True,
                         sliding_doc_logit_bias=arm_sliding_bias,
                         layer_bits_override=arm_layer_bits,
@@ -2492,7 +2533,7 @@ def _run_locked_120_suite(
                             scope_layers=primary_scope_layers,
                             quant_bits=16,
                             device=device,
-                            max_new_tokens=max_new_tokens,
+                            max_new_tokens=item_max_new_tokens,
                             return_details=True,
                         )
                         _sync_cuda_if_needed(device)
@@ -2560,7 +2601,7 @@ def _run_locked_120_suite(
                                 scope_layers=primary_scope_layers,
                                 quant_bits=16,
                                 device=device,
-                                max_new_tokens=max_new_tokens,
+                                max_new_tokens=item_max_new_tokens,
                                 return_details=True,
                             )
                             _sync_cuda_if_needed(device)
@@ -3017,6 +3058,8 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             micro_manifest_controls=bool(args.suite2_micro_manifest_controls),
             shuffle_kv_values_control=bool(args.suite2_shuffle_kv_values),
             span_trie_bias=float(args.suite2_span_trie_bias),
+            span_trie_all_arms=bool(args.suite2_span_trie_all_arms),
+            max_new_tokens_by_domain=_parse_max_new_tokens_by_domain(args.max_new_tokens_by_domain),
             seed=int(args.seed),
             report_provenance={
                 "model": args.model,
@@ -3226,6 +3269,8 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             micro_manifest_controls=bool(args.suite2_micro_manifest_controls),
             shuffle_kv_values_control=bool(args.suite2_shuffle_kv_values),
             span_trie_bias=float(args.suite2_span_trie_bias),
+            span_trie_all_arms=bool(args.suite2_span_trie_all_arms),
+            max_new_tokens_by_domain=_parse_max_new_tokens_by_domain(args.max_new_tokens_by_domain),
             seed=int(args.seed),
             report_provenance={
                 "model": args.model,
@@ -3313,6 +3358,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite2-micro-manifest-controls", action="store_true", help="Add header-only and irrelevant-header causal control arms for the largest --suite2-micro-manifest-tokens budget")
     p.add_argument("--suite2-shuffle-kv-values", action="store_true", help="Add opt-in causal shuffled-V KV association negative control arm (INT8 primary scope)")
     p.add_argument("--suite2-span-trie-bias", type=float, default=0.0, help="Opt-in AuthorizedSpanTrie conditional next-token literal bias strength (0.0 disables)")
+    p.add_argument("--suite2-span-trie-all-arms", action="store_true", help="Apply --suite2-span-trie-bias to prompt_text_rag as well as MongrelKV arms (default off for historical reproducibility)")
+    p.add_argument("--max-new-tokens-by-domain", action="append", default=[], help="Repeatable per-domain Suite 2 max_new_tokens override, e.g. --max-new-tokens-by-domain memoryagentbench_locked_eval=512")
     p.add_argument("--suite2-max-examples", type=int, default=0, help="Optional cap on Suite 2 queries (0 = all)")
     p.add_argument("--suite2-checkpoint-every", type=int, default=20, help="Write atomic partial report/traces every N queries (0 disables)")
     p.add_argument("--suite2-hf-oracle", action="store_true", help="Add native HF model.generate parity oracle arm in Suite 2")

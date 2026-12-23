@@ -6526,3 +6526,120 @@ fn latent_kv_turn_applies_output_hygiene_without_touching_explicit_audit_path() 
     assert_eq!(rt_explicit.backend().inject_calls, 0);
     assert_eq!(out_explicit.final_answer, raw_repeat);
 }
+
+#[test]
+fn tripi_backend_per_request_lora_scale_capability_gating() {
+    let run_mock = |supports: Option<bool>, override_scale: Option<f32>| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen);
+
+        let srv = thread::spawn(move || {
+            let mut post_idx = 0usize;
+            while post_idx < 2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let req = read_full_http_request(&mut s);
+                let body = if req.starts_with("GET /health ") {
+                    let mut h = serde_json::json!({
+                        "status": "ok",
+                        "model": "mock-lora",
+                        "arch": "qwen3.5",
+                        "supports_assistant_prefill": true,
+                        "lora_memory_scale": 1.0,
+                        "lora_plain_scale": 0.5,
+                    });
+                    if let Some(sup) = supports {
+                        h["supports_per_request_lora_scale"] = serde_json::json!(sup);
+                    }
+                    h.to_string()
+                } else {
+                    let bstr = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                    let parsed: serde_json::Value = serde_json::from_str(bstr).unwrap();
+                    seen_srv.lock().unwrap().push(parsed);
+                    let reply = if post_idx == 0 {
+                        serde_json::json!({
+                            "choices": [{
+                                "message": { "role": "assistant", "content": "<mem_query mode=\"exact\">alpha</mem_query>" },
+                                "finish_reason": "stop"
+                            }]
+                        })
+                    } else {
+                        serde_json::json!({
+                            "choices": [{
+                                "message": { "role": "assistant", "content": "Done." },
+                                "finish_reason": "stop"
+                            }]
+                        })
+                    };
+                    post_idx += 1;
+                    reply.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                s.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+        let embedder = Arc::new(HashEmbeddingProvider::new(32));
+        let backend = TriPiBackend::new(TriPiConfig {
+            mode: TriPiMode::Server {
+                host: "127.0.0.1".into(),
+                port,
+                model_name: "mock-lora".into(),
+            },
+            server_endpoint: TriPiServerEndpoint::ChatCompletions,
+            system_prompt: None,
+            pin_prefix: true,
+            conversation_id: None,
+            drafter_path: None,
+            drafter_k: None,
+            mmproj_path: None,
+            image_path: None,
+            npu_cache_path: None,
+            profile: None,
+            max_tokens_per_step: 64,
+            repeat_penalty: None,
+            effective_context_window: None,
+            extra_cli_args: Vec::new(),
+        })
+        .with_lora_memory_scale(override_scale);
+        let mut rt = MindfallRuntime::new(store, backend, Some(embedder), RuntimeConfig::default());
+        let out = rt.run_turn("check alpha").unwrap();
+        srv.join().unwrap();
+        assert_eq!(out.final_answer, "Done.");
+        let reqs = seen.lock().unwrap().clone();
+        (
+            reqs,
+            rt.backend().discovered_supports_per_request_lora_scale(),
+            rt.backend().discovered_lora_memory_scale(),
+            rt.backend().discovered_lora_plain_scale(),
+        )
+    };
+
+    // 1. supports_per_request_lora_scale=true: plain step 0 omits lora_scale; mid-turn <mem_result> step 1 sends it.
+    let (reqs_ok, sup_ok, mem_s, plain_s) = run_mock(Some(true), Some(1.25));
+    assert_eq!(sup_ok, Some(true));
+    assert_eq!(mem_s, Some(1.0));
+    assert_eq!(plain_s, Some(0.5));
+    assert!(reqs_ok[0].get("lora_scale").is_none());
+    assert_eq!(
+        reqs_ok[1].get("lora_scale").and_then(|v| v.as_f64()),
+        Some(1.25)
+    );
+
+    // 2. supports_per_request_lora_scale=false (e.g. Gemma-4 TNPU): NEVER sends lora_scale.
+    let (reqs_no, sup_no, _, _) = run_mock(Some(false), Some(1.0));
+    assert_eq!(sup_no, Some(false));
+    assert!(reqs_no[0].get("lora_scale").is_none());
+    assert!(reqs_no[1].get("lora_scale").is_none());
+
+    // 3. Out-of-range override (17.0) falls back? No: .or() preserves override and .filter() rejects >16.0 fail-closed.
+    let (reqs_oob, _, _, _) = run_mock(Some(true), Some(17.0));
+    assert!(reqs_oob[1].get("lora_scale").is_none());
+}

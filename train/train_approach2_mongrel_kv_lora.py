@@ -958,6 +958,62 @@ _MEM_ID_TAG_RE = re.compile(r"\[mem:([A-Za-z0-9_.:-]+)")
 _ANSWER_VALUE_RE = re.compile(r"(?:\b\d+(?:\.\d+)*\b|[A-Za-z_][A-Za-z0-9_]{3,})")
 
 
+def extract_first_mem_id_from_doc(doc_txt: str) -> Optional[str]:
+    """Return the first authorized `[mem:ID]` identifier present in `doc_txt`, or None."""
+    if not doc_txt:
+        return None
+    blocks = _split_mem_result_blocks(doc_txt)
+    if blocks:
+        mid = str(blocks[0][0]).strip()
+        if mid:
+            return mid
+    m = _MEM_ID_TAG_RE.search(doc_txt)
+    if m:
+        mid = m.group(1).rstrip("]")
+        if mid:
+            return mid
+    return None
+
+
+def apply_distractor_page_dropout(
+    doc_txt: str,
+    answer: str,
+    rng: random.Random,
+    drop_prob: float,
+) -> Tuple[str, int]:
+    """Wave 9 T3: Drop uncited/distractor `[mem:ID]` blocks with probability `drop_prob`.
+
+    Never drops any block whose ID is cited in `answer`, and always keeps at least one block.
+    Returns `(updated_doc_txt, num_blocks_dropped)`.
+    """
+    if not doc_txt or drop_prob <= 0.0:
+        return doc_txt, 0
+    blocks = _split_mem_result_blocks(doc_txt)
+    if len(blocks) < 2:
+        return doc_txt, 0
+    cited_ids = set(_MEM_CITE_ID_RE.findall(answer or ""))
+    ans_syms = {w.lower() for w in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", answer or "")}
+    kept: List[Tuple[str, str]] = []
+    dropped = 0
+    for idx, (mid, blk) in enumerate(blocks):
+        is_protected = (mid in cited_ids) or (
+            not cited_ids and bool(ans_syms) and any(s in blk.lower() for s in ans_syms)
+        )
+        if not is_protected and rng.random() < drop_prob:
+            dropped += 1
+            continue
+        kept.append((mid, blk))
+    if not kept:
+        kept.append(blocks[0])
+        dropped = max(0, dropped - 1)
+    if dropped == 0:
+        return doc_txt, 0
+    joined = "\n".join(blk for _, blk in kept)
+    if "<mem_result" in doc_txt.lower():
+        return f"<mem_result>\n{joined}\n</mem_result>", dropped
+    return joined, dropped
+
+
 def _sample_irrelevant_authorized_doc(
     examples: Sequence[Dict[str, Any]],
     cur_idx: int,
@@ -1482,12 +1538,30 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     external_rag_plain_doc_prob = float(getattr(args, "external_rag_plain_doc_prob", 0.0) or 0.0)
     anti_echo_weight = float(getattr(args, "anti_echo_weight", 0.0) or 0.0)
     anti_bare_cite_eos_weight = float(getattr(args, "anti_bare_cite_eos_weight", 0.0) or 0.0)
+    anti_bare_cite_cf_prob = float(getattr(args, "anti_bare_cite_cf_prob", 0.25) or 0.0)
+    anti_refusal_weight = float(getattr(args, "anti_refusal_weight", 0.0) or 0.0)
+    anti_refusal_prob = float(getattr(args, "anti_refusal_prob", 0.50) or 0.0)
+    short_qa_eos_weight = float(getattr(args, "short_qa_eos_weight", 0.0) or 0.0)
+    long_ans_anti_eos_weight = float(getattr(args, "long_ans_anti_eos_weight", 0.0) or 0.0)
+    distractor_page_dropout_prob = float(getattr(args, "distractor_page_dropout_prob", 0.0) or 0.0)
     if not math.isfinite(external_rag_plain_doc_prob) or not (0.0 <= external_rag_plain_doc_prob <= 1.0):
         raise ValueError(f"--external-rag-plain-doc-prob must be in [0, 1] (got {external_rag_plain_doc_prob!r})")
     if not math.isfinite(anti_echo_weight) or anti_echo_weight < 0.0:
         raise ValueError(f"--anti-echo-weight must be finite >= 0 (got {anti_echo_weight!r})")
     if not math.isfinite(anti_bare_cite_eos_weight) or anti_bare_cite_eos_weight < 0.0:
         raise ValueError(f"--anti-bare-cite-eos-weight must be finite >= 0 (got {anti_bare_cite_eos_weight!r})")
+    if not math.isfinite(anti_bare_cite_cf_prob) or not (0.0 <= anti_bare_cite_cf_prob <= 1.0):
+        raise ValueError(f"--anti-bare-cite-cf-prob must be in [0, 1] (got {anti_bare_cite_cf_prob!r})")
+    if not math.isfinite(anti_refusal_weight) or anti_refusal_weight < 0.0:
+        raise ValueError(f"--anti-refusal-weight must be finite >= 0 (got {anti_refusal_weight!r})")
+    if not math.isfinite(anti_refusal_prob) or not (0.0 <= anti_refusal_prob <= 1.0):
+        raise ValueError(f"--anti-refusal-prob must be in [0, 1] (got {anti_refusal_prob!r})")
+    if not math.isfinite(short_qa_eos_weight) or short_qa_eos_weight < 0.0:
+        raise ValueError(f"--short-qa-eos-weight must be finite >= 0 (got {short_qa_eos_weight!r})")
+    if not math.isfinite(long_ans_anti_eos_weight) or long_ans_anti_eos_weight < 0.0:
+        raise ValueError(f"--long-ans-anti-eos-weight must be finite >= 0 (got {long_ans_anti_eos_weight!r})")
+    if not math.isfinite(distractor_page_dropout_prob) or not (0.0 <= distractor_page_dropout_prob <= 1.0):
+        raise ValueError(f"--distractor-page-dropout-prob must be in [0, 1] (got {distractor_page_dropout_prob!r})")
     if (
         not math.isfinite(contrastive_binding_weight)
         or contrastive_binding_weight < 0.0
@@ -1604,9 +1678,20 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     eos_ids = sorted(resolve_eos_token_ids(peft_model, tokenizer))
     eos_tok = eos_ids[0] if eos_ids else (tokenizer.eos_token_id or 1)
     echo_tok_ids = resolve_protocol_echo_token_ids(tokenizer) if anti_echo_weight > 0.0 else []
+    refusal_prefix_ids = (
+        [int(x) for x in tokenizer("I cannot determine the answer because", add_special_tokens=False).input_ids[:12]]
+        if anti_refusal_weight > 0.0
+        else []
+    )
     plain_doc_draws = 0
     anti_echo_applied = 0
     anti_bare_cite_applied = 0
+    anti_bare_cite_cf_applied = 0
+    anti_refusal_applied = 0
+    short_qa_eos_applied = 0
+    long_ans_anti_eos_applied = 0
+    distractor_dropout_applied = 0
+    distractor_blocks_dropped = 0
 
     trainable_params = [p for p in peft_model.parameters() if p.requires_grad]
     if not trainable_params:
@@ -1707,6 +1792,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 for pname, param in peft_model.named_parameters():
                     if ".teacher." in pname and param.requires_grad:
                         param.requires_grad_(False)
+            peft_model.train()
             controller.set_off()
         print(
             f"[mkv-lora] Pre-cached {len(plain_anchor_cache)}/{len(BUILTIN_PLAIN_ANCHOR_PROMPTS)} "
@@ -1769,6 +1855,14 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     skip_reasons["cited_block_truncated"] += 1
                     continue
                 if safe_doc:
+                    if distractor_page_dropout_prob > 0.0 and not _is_abstention_example(ex):
+                        dropped_doc, n_dropped = apply_distractor_page_dropout(
+                            safe_doc, ex["answer"], rng, distractor_page_dropout_prob
+                        )
+                        if n_dropped > 0 and _all_cited_ids_retained(dropped_doc, ex["answer"]):
+                            safe_doc = dropped_doc
+                            distractor_dropout_applied += 1
+                            distractor_blocks_dropped += n_dropped
                     doc_for_prompt = safe_doc
                     if external_rag_plain_doc_prob > 0.0 and rng.random() < external_rag_plain_doc_prob:
                         stripped_doc = _strip_mem_result_envelope(safe_doc)
@@ -1888,11 +1982,19 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 if loss is None or not math.isfinite(float(loss.detach())):
                     skip_reasons["non_finite_or_empty_loss"] += 1
                     continue
-                if anti_echo_weight > 0.0 and d_ids and echo_tok_ids and not ex["answer"].lstrip().startswith("<"):
+                is_abstain_ex = _is_abstention_example(ex)
+                if (
+                    anti_echo_weight > 0.0
+                    and d_ids
+                    and echo_tok_ids
+                    and not ex["answer"].lstrip().startswith("<")
+                    and ans_ids[0] not in echo_tok_ids
+                ):
                     ul_echo = compute_unlikelihood_term(torch, out.logits[0, len(q_ids) - 1, :], echo_tok_ids)
                     if math.isfinite(float(ul_echo.detach())):
                         loss = loss + anti_echo_weight * ul_echo
                         anti_echo_applied += 1
+                bare_cite_direct_hit = False
                 if anti_bare_cite_eos_weight > 0.0 and d_ids:
                     cite_end_idx = _leading_cite_close_token_pos(ex["answer"], ans_offsets)
                     if cite_end_idx is not None and (len(q_ids) + cite_end_idx) < int(out.logits.shape[1]):
@@ -1900,6 +2002,40 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         if math.isfinite(float(ul_cite.detach())):
                             loss = loss + anti_bare_cite_eos_weight * ul_cite
                             anti_bare_cite_applied += 1
+                            bare_cite_direct_hit = True
+                gold_words = len(str(ex.get("answer") or "").split())
+                if short_qa_eos_weight > 0.0 and d_ids and not is_abstain_ex and 1 <= gold_words <= 20:
+                    eos_pred_pos = len(qa_ids) - 2
+                    if eos_pred_pos >= len(q_ids) - 1 and eos_pred_pos < int(out.logits.shape[1]):
+                        logits_eos = out.logits[0, eos_pred_pos, :].float()
+                        probs_eos = F.softmax(logits_eos, dim=-1)
+                        p_eos_val = float(probs_eos[eos_ids].sum().detach())
+                        if math.isfinite(p_eos_val) and p_eos_val < 0.5:
+                            masked_logits = logits_eos.detach().clone()
+                            for eid in eos_ids:
+                                if 0 <= int(eid) < masked_logits.numel():
+                                    masked_logits[int(eid)] = float("-inf")
+                            k_top = min(8, int(masked_logits.numel()))
+                            if k_top > 0:
+                                top_non_eos = [int(x) for x in torch.topk(masked_logits, k=k_top).indices.tolist()]
+                                ul_short = compute_unlikelihood_term(torch, out.logits[0, eos_pred_pos, :], top_non_eos)
+                                if math.isfinite(float(ul_short.detach())):
+                                    loss = loss + short_qa_eos_weight * ul_short
+                                    short_qa_eos_applied += 1
+                if long_ans_anti_eos_weight > 0.0 and d_ids and not is_abstain_ex and gold_words >= 200:
+                    start_p = len(q_ids)
+                    end_p = min(len(qa_ids) - 2, int(out.logits.shape[1]))
+                    if end_p > start_p:
+                        n_int = end_p - start_p
+                        if n_int <= 8:
+                            pos_list = list(range(start_p, end_p))
+                        else:
+                            pos_list = [start_p + int(round(i * (n_int - 1) / 7.0)) for i in range(8)]
+                        ul_terms = [compute_unlikelihood_term(torch, out.logits[0, p_idx, :], eos_ids) for p_idx in pos_list]
+                        ul_long = torch.stack(ul_terms).mean()
+                        if math.isfinite(float(ul_long.detach())):
+                            loss = loss + long_ans_anti_eos_weight * ul_long
+                            long_ans_anti_eos_applied += 1
                 # P0-01: Immediate backward frees this microbatch graph before next forward!
                 accum_loss_val += float(loss.detach())
                 if kl_val is not None and math.isfinite(kl_val):
@@ -1909,9 +2045,76 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 valid_count += 1
                 total_valid_microbatches += 1
                 kept_by_source[ex["source"]] += 1
-                is_abstain_ex = _is_abstention_example(ex)
                 if is_abstain_ex:
                     kept_abstain += 1
+
+                # Counterfactual `[mem:ID]` bare-cite EOS UL when gold answer does not start with `[mem:ID]`.
+                if (
+                    anti_bare_cite_eos_weight > 0.0
+                    and not bare_cite_direct_hit
+                    and d_ids
+                    and not is_abstain_ex
+                    and anti_bare_cite_cf_prob > 0.0
+                    and rng.random() < anti_bare_cite_cf_prob
+                ):
+                    cf_mem_id = extract_first_mem_id_from_doc(safe_doc)
+                    if cf_mem_id:
+                        cite_prefix_ids = [
+                            int(x) for x in tokenizer(f"[mem:{cf_mem_id}]", add_special_tokens=False).input_ids
+                        ]
+                        cf_qa_ids = q_ids + cite_prefix_ids
+                        if cite_prefix_ids and len(cf_qa_ids) <= args.max_qa_tokens:
+                            cf_in = torch.tensor([cf_qa_ids], dtype=torch.long, device=device)
+                            cf_pos = torch.arange(d_len, d_len + len(cf_qa_ids), dtype=torch.long, device=device).unsqueeze(0)
+                            cf_cp = torch.arange(0, len(cf_qa_ids), dtype=torch.long, device=device)
+                            cf_out = peft_model(
+                                input_ids=cf_in,
+                                position_ids=cf_pos,
+                                cache_position=cf_cp,
+                                use_cache=False,
+                            )
+                            ul_cf_cite = anti_bare_cite_eos_weight * compute_unlikelihood_term(
+                                torch, cf_out.logits[0, -1, :], eos_ids
+                            )
+                            if math.isfinite(float(ul_cf_cite.detach())):
+                                ul_cf_cite.backward()
+                                anti_bare_cite_applied += 1
+                                anti_bare_cite_cf_applied += 1
+                            del cf_out, ul_cf_cite, cf_in, cf_pos, cf_cp
+
+                # Wave 9 T1: Prefix-conditioned refusal-template UL on answerable rows (skipping token 0 "I").
+                if (
+                    anti_refusal_weight > 0.0
+                    and d_ids
+                    and not is_abstain_ex
+                    and len(refusal_prefix_ids) >= 2
+                    and anti_refusal_prob > 0.0
+                    and rng.random() < anti_refusal_prob
+                ):
+                    ref_qa_ids = q_ids + refusal_prefix_ids[:-1]
+                    if len(ref_qa_ids) <= args.max_qa_tokens:
+                        ref_in = torch.tensor([ref_qa_ids], dtype=torch.long, device=device)
+                        ref_pos = torch.arange(d_len, d_len + len(ref_qa_ids), dtype=torch.long, device=device).unsqueeze(0)
+                        ref_cp = torch.arange(0, len(ref_qa_ids), dtype=torch.long, device=device)
+                        ref_out = peft_model(
+                            input_ids=ref_in,
+                            position_ids=ref_pos,
+                            cache_position=ref_cp,
+                            use_cache=False,
+                        )
+                        ref_ul_terms = [
+                            compute_unlikelihood_term(
+                                torch,
+                                ref_out.logits[0, len(q_ids) + k, :],
+                                [refusal_prefix_ids[k + 1]],
+                            )
+                            for k in range(len(refusal_prefix_ids) - 1)
+                        ]
+                        ul_ref = anti_refusal_weight * torch.stack(ref_ul_terms).mean()
+                        if math.isfinite(float(ul_ref.detach())):
+                            ul_ref.backward()
+                            anti_refusal_applied += 1
+                        del ref_out, ref_ul_terms, ul_ref, ref_in, ref_pos, ref_cp
 
                 # Opt-in Wave 7A contrastive evidence-dependent binding loss over (K+, K-, optional K^pi).
                 if (
@@ -2327,9 +2530,21 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "external_rag_plain_doc_prob": external_rag_plain_doc_prob,
         "anti_echo_weight": anti_echo_weight,
         "anti_bare_cite_eos_weight": anti_bare_cite_eos_weight,
+        "anti_bare_cite_cf_prob": anti_bare_cite_cf_prob,
+        "anti_refusal_weight": anti_refusal_weight,
+        "anti_refusal_prob": anti_refusal_prob,
+        "short_qa_eos_weight": short_qa_eos_weight,
+        "long_ans_anti_eos_weight": long_ans_anti_eos_weight,
+        "distractor_page_dropout_prob": distractor_page_dropout_prob,
         "plain_doc_draws": plain_doc_draws,
         "anti_echo_applied": anti_echo_applied,
         "anti_bare_cite_applied": anti_bare_cite_applied,
+        "anti_bare_cite_cf_applied": anti_bare_cite_cf_applied,
+        "anti_refusal_applied": anti_refusal_applied,
+        "short_qa_eos_applied": short_qa_eos_applied,
+        "long_ans_anti_eos_applied": long_ans_anti_eos_applied,
+        "distractor_dropout_applied": distractor_dropout_applied,
+        "distractor_blocks_dropped": distractor_blocks_dropped,
         "sec_per_valid_microbatch": round((time.time() - t_start) / float(max(1, total_valid_microbatches)), 4),
         **init_adapter_meta,
         **teacher_adapter_meta,
@@ -2497,6 +2712,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--external-rag-plain-doc-prob", type=float, default=0.0, help="Probability of stripping <mem_result> XML wrapper on training docs to match external-RAG format (default 0.0)")
     p.add_argument("--anti-echo-weight", type=float, default=0.0, help="Unlikelihood weight penalizing echoed <mem_result/<mem_query starter tokens at assistant pos 0 (default 0.0)")
     p.add_argument("--anti-bare-cite-eos-weight", type=float, default=0.0, help="Unlikelihood weight penalizing premature EOS right after a leading [mem:ID] tag when answer text follows (default 0.0)")
+    p.add_argument("--anti-bare-cite-cf-prob", type=float, default=0.25, help="Probability of counterfactual [mem:ID] bare-cite EOS UL on non-leading-cite answerable rows when --anti-bare-cite-eos-weight > 0 (default 0.25)")
+    p.add_argument("--anti-refusal-weight", type=float, default=0.0, help="Wave 9 T1 refusal-template UL weight on answerable rows, skipping token 0 'I' (default 0.0)")
+    p.add_argument("--anti-refusal-prob", type=float, default=0.50, help="Probability of applying Wave 9 T1 refusal-template UL on eligible answerable rows (default 0.50)")
+    p.add_argument("--short-qa-eos-weight", type=float, default=0.0, help="Wave 9 T2 UL weight suppressing top-8 non-EOS continuations at final EOS on short gold answers (1..20 words) when p(EOS) < 0.5 (default 0.0)")
+    p.add_argument("--long-ans-anti-eos-weight", type=float, default=0.0, help="Wave 9 T2 UL weight suppressing interior EOS on long gold answers (>=200 words) (default 0.0)")
+    p.add_argument("--distractor-page-dropout-prob", type=float, default=0.0, help="Wave 9 T3 probability of dropping each uncited distractor [mem:ID] block on answerable training docs (default 0.0)")
     p.add_argument("--lora-r", type=int, default=16)
     p.add_argument("--lora-alpha", type=int, default=32)
     p.add_argument("--lora-dropout", type=float, default=0.05)

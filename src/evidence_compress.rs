@@ -376,7 +376,7 @@ fn sanitize_manifest_symbol(raw: &str) -> Option<String> {
         return None;
     }
     let escaped = trimmed.replace('<', "&lt;").replace('>', "&gt;");
-    if escaped.len() > 64 {
+    if escaped.len() > 128 {
         return None;
     }
     Some(escaped)
@@ -645,5 +645,14 @@ mod tests {
         // Multibyte boundary-advance must never panic on UTF-8 needles.
         assert_eq!(find_word_boundary_match("xℕat ℕat_y", "ℕat"), None);
         assert_eq!(find_word_boundary_match("xℕat ℕat", "ℕat"), Some(7));
+
+        // 20-token compound symbol survives without any 12-token truncation (<= 128 chars).
+        let long_sym = "a1_b2_c3_d4_e5_f6_g7_h8_i9_j0_k1_l2_m3_n4";
+        let m20 = build_micro_literal_manifest(long_sym, &[mk_hit(9, long_sym)], 64);
+        assert!(
+            m20.text.contains(long_sym),
+            "20-token symbol must not be truncated: {}",
+            m20.text
+        );
     }
 }

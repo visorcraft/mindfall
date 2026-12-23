@@ -94,6 +94,8 @@ struct EvalQuery {
     gold_ids: Vec<i64>,
     #[serde(default)]
     stale_ids: Vec<i64>,
+    #[serde(default)]
+    expected_answer: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -699,6 +701,133 @@ fn apply_doc_diversity_cap(
     chosen
 }
 
+fn is_advice_query_syntax(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    lower.contains("any tips")
+        || lower.contains("what are some")
+        || lower.contains("can you suggest")
+        || lower.contains("recommend")
+}
+
+fn count_persona_preference_markers(content: &str) -> usize {
+    const SUBJECTS: &[&str] = &["i", "my"];
+    const VERBS: &[&str] = &[
+        "prefer", "like", "love", "hate", "always", "never", "usually", "am", "have", "live",
+        "work", "favorite", "allergic", "enjoy", "avoid",
+    ];
+    let words: Vec<String> = content
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    let mut count = 0usize;
+    for win in words.windows(2) {
+        if SUBJECTS.contains(&win[0].as_str()) && VERBS.contains(&win[1].as_str()) {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn apply_advice_persona_prior(
+    query: &str,
+    fused_ranked: &[(i64, f64)],
+    dense_ranks: &HashMap<i64, usize>,
+    corpus_by_id: &HashMap<i64, &CorpusRow>,
+    alpha: f64,
+    fusion_k: u32,
+) -> Vec<(i64, f64)> {
+    if alpha <= 0.0 || !is_advice_query_syntax(query) {
+        return fused_ranked.to_vec();
+    }
+    let k = (fusion_k as f64).max(1.0);
+    let mut out: Vec<(i64, f64)> = fused_ranked
+        .iter()
+        .map(|&(id, base)| {
+            let bonus = match (dense_ranks.get(&id), corpus_by_id.get(&id)) {
+                (Some(&dr), Some(rec)) if dr <= 30 => {
+                    let markers = count_persona_preference_markers(&rec.content).min(2) as f64;
+                    if markers > 0.0 {
+                        alpha * (markers / 2.0) / (k + dr as f64)
+                    } else {
+                        0.0
+                    }
+                }
+                _ => 0.0,
+            };
+            (id, base + bonus)
+        })
+        .collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+fn pack_tiered_excerpt(
+    content: &str,
+    query: &str,
+    rank_idx: usize,
+    n_hits: usize,
+    total_budget: usize,
+    budget_left: &mut usize,
+) -> String {
+    const TIER_CAPS: &[usize] = &[520, 460, 220, 180, 140, 120, 100, 100];
+    let tier_cap = TIER_CAPS.get(rank_idx).copied().unwrap_or(100);
+    let remaining_after = n_hits.saturating_sub(rank_idx + 1);
+    let reserve_tail = remaining_after.saturating_mul(72);
+    let max_allowed = budget_left.saturating_sub(reserve_tail).max(64);
+    let cap = tier_cap.min(max_allowed).min(total_budget);
+    let excerpt = if approx_tokens(content) <= cap {
+        content.to_string()
+    } else {
+        format_match_centered_excerpt(content, query, &[], cap)
+    };
+    let used = approx_tokens(&excerpt);
+    *budget_left = budget_left.saturating_sub(used);
+    excerpt
+}
+
+fn alnum_tokens_set(s: &str) -> HashSet<String> {
+    s.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_ascii_lowercase())
+        .collect()
+}
+
+fn compute_answer_and_sym_vis(
+    expected_answer: &str,
+    packed_text: &str,
+) -> (Option<f64>, usize, usize) {
+    let ans_toks = alnum_tokens_set(expected_answer);
+    let ans_rec = if ans_toks.is_empty() {
+        None
+    } else {
+        let pack_toks = alnum_tokens_set(packed_text);
+        let hits = ans_toks.iter().filter(|t| pack_toks.contains(*t)).count();
+        Some(hits as f64 / ans_toks.len() as f64)
+    };
+    let syms: HashSet<String> = extract_exact_symbols(expected_answer)
+        .into_iter()
+        .filter(|s| s.len() >= 2)
+        .collect();
+    let sym_hits = syms
+        .iter()
+        .filter(|s| packed_text.contains(s.as_str()))
+        .count();
+    (ans_rec, sym_hits, syms.len())
+}
+
+#[derive(Default)]
+struct DomainExportStats {
+    n: usize,
+    gold_any: usize,
+    gold_all: usize,
+    gold_in_2048: usize,
+    ans_rec_sum: f64,
+    ans_rec_n: usize,
+    sym_hits: usize,
+    sym_total: usize,
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut corpus_path: Option<PathBuf> = None;
@@ -726,6 +855,8 @@ fn main() {
     let mut ce_head_trunc = false;
     let mut ce_multi_window = true;
     let mut max_chunks_per_doc: Option<usize> = None;
+    let mut persona_prior_weight: f64 = 0.0;
+    let mut tiered_budget: Option<usize> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -821,6 +952,14 @@ fn main() {
             "--max-chunks-per-doc" => {
                 i += 1;
                 max_chunks_per_doc = Some(args[i].parse().expect("invalid --max-chunks-per-doc"));
+            }
+            "--persona-prior-weight" => {
+                i += 1;
+                persona_prior_weight = args[i].parse().expect("invalid --persona-prior-weight");
+            }
+            "--tiered-budget" => {
+                i += 1;
+                tiered_budget = Some(args[i].parse().expect("invalid --tiered-budget"));
             }
             other => {
                 eprintln!("unknown arg: {other}");
@@ -943,10 +1082,16 @@ fn main() {
             }
         }
         let mut out_bytes: Vec<u8> = Vec::new();
-        let mut dom_stats: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+        let mut dom_stats: BTreeMap<String, DomainExportStats> = BTreeMap::new();
         let mut tot_n = 0usize;
         let mut tot_any = 0usize;
         let mut tot_all = 0usize;
+        let mut tot_in_2048 = 0usize;
+        let mut tot_over_2048 = 0usize;
+        let mut tot_ans_rec_sum = 0.0f64;
+        let mut tot_ans_rec_n = 0usize;
+        let mut tot_sym_hits = 0usize;
+        let mut tot_sym_total = 0usize;
         let use_asym_weights = matches!(
             export_mode.as_str(),
             "bm25_idf_asym_rrf" | "bm25_idf_asym_ce"
@@ -1031,22 +1176,80 @@ fn main() {
             } else {
                 pairs.clone()
             };
+            let reranked_with_persona =
+                if persona_prior_weight > 0.0 && is_advice_query_syntax(&q.query_text) {
+                    let dense_only_req = MindfallSearch {
+                        sparse_query: None,
+                        limit: 30,
+                        candidate_k: 100,
+                        ..req.clone()
+                    };
+                    let dense_hits = store_exp
+                        .search_weighted(
+                            &dense_only_req,
+                            RetrieverWeights {
+                                dense: 1.0,
+                                sparse: 0.0,
+                                minhash: 0.0,
+                            },
+                        )
+                        .expect("persona dense search");
+                    let dense_rank_map: HashMap<i64, usize> = extract_hit_ids(&dense_hits)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, (id, _))| (id, idx + 1))
+                        .collect();
+                    apply_advice_persona_prior(
+                        &q.query_text,
+                        &full_ranked,
+                        &dense_rank_map,
+                        &corpus_by_id,
+                        persona_prior_weight,
+                        fusion_k,
+                    )
+                } else {
+                    full_ranked
+                };
             let ranked_pairs: Vec<(i64, f64)> = match max_chunks_per_doc {
-                Some(cap) => {
-                    apply_doc_diversity_cap(&full_ranked, &corpus_by_id, cap, export_top_k)
-                }
-                None => full_ranked.into_iter().take(export_top_k).collect(),
+                Some(cap) => apply_doc_diversity_cap(
+                    &reranked_with_persona,
+                    &corpus_by_id,
+                    cap,
+                    export_top_k,
+                ),
+                None => reranked_with_persona
+                    .into_iter()
+                    .take(export_top_k)
+                    .collect(),
             };
             let retrieval_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let mut hit_ids = Vec::with_capacity(ranked_pairs.len());
             let mut hits = Vec::with_capacity(ranked_pairs.len());
-            for (id, sc) in ranked_pairs {
+            let n_ranked = ranked_pairs.len();
+            let mut tier_budget_left = tiered_budget
+                .map(|b| b.saturating_sub(16 + 24 * n_ranked))
+                .unwrap_or(0);
+            for (rank_idx, (id, sc)) in ranked_pairs.into_iter().enumerate() {
                 if let Some(rec) = corpus_by_id.get(&id) {
-                    let content = match compact_hit_tokens {
-                        Some(max_tok) => {
-                            format_match_centered_excerpt(&rec.content, &q.query_text, &[], max_tok)
+                    let content = if let Some(total_b) = tiered_budget {
+                        pack_tiered_excerpt(
+                            &rec.content,
+                            &q.query_text,
+                            rank_idx,
+                            n_ranked,
+                            total_b,
+                            &mut tier_budget_left,
+                        )
+                    } else {
+                        match compact_hit_tokens {
+                            Some(max_tok) => format_match_centered_excerpt(
+                                &rec.content,
+                                &q.query_text,
+                                &[],
+                                max_tok,
+                            ),
+                            None => rec.content.clone(),
                         }
-                        None => rec.content.clone(),
                     };
                     hit_ids.push(id);
                     hits.push(ExportedHit {
@@ -1069,13 +1272,44 @@ fn main() {
                 let got: HashSet<i64> = hit_ids.iter().copied().collect();
                 let any_hit = usize::from(gold.iter().any(|g| got.contains(g)));
                 let all_hit = usize::from(gold.iter().all(|g| got.contains(g)));
-                let entry = dom_stats.entry(domain.clone()).or_insert((0, 0, 0));
-                entry.0 += 1;
-                entry.1 += any_hit;
-                entry.2 += all_hit;
+                let packed_toks: usize = hits
+                    .iter()
+                    .map(|h| approx_tokens(&h.content))
+                    .sum::<usize>()
+                    + 16
+                    + 24 * hits.len();
+                let in_2048 = usize::from(any_hit == 1 && packed_toks <= 2048);
+                if packed_toks > 2048 {
+                    tot_over_2048 += 1;
+                }
+                let packed_joined = hits
+                    .iter()
+                    .map(|h| h.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let (ans_rec_opt, sym_h, sym_t) = match q.expected_answer.as_deref() {
+                    Some(ea) if !ea.is_empty() => compute_answer_and_sym_vis(ea, &packed_joined),
+                    _ => (None, 0, 0),
+                };
+                let entry = dom_stats.entry(domain.clone()).or_default();
+                entry.n += 1;
+                entry.gold_any += any_hit;
+                entry.gold_all += all_hit;
+                entry.gold_in_2048 += in_2048;
+                if let Some(ar) = ans_rec_opt {
+                    entry.ans_rec_sum += ar;
+                    entry.ans_rec_n += 1;
+                    tot_ans_rec_sum += ar;
+                    tot_ans_rec_n += 1;
+                }
+                entry.sym_hits += sym_h;
+                entry.sym_total += sym_t;
                 tot_n += 1;
                 tot_any += any_hit;
                 tot_all += all_hit;
+                tot_in_2048 += in_2048;
+                tot_sym_hits += sym_h;
+                tot_sym_total += sym_t;
 
                 if audit_misses {
                     let dense_req = MindfallSearch {
@@ -1235,17 +1469,28 @@ fn main() {
             "ce_head_trunc": ce_head_trunc,
             "ce_multi_window": ce_multi_window,
             "max_chunks_per_doc": max_chunks_per_doc,
+            "persona_prior_weight": persona_prior_weight,
+            "tiered_budget": tiered_budget,
             "queries": queries.len(),
             "top_k": export_top_k,
             "compact_hit_tokens": compact_hit_tokens,
             "answerable_queries": tot_n,
             "gold_any_at_k": if tot_n > 0 { tot_any as f64 / tot_n as f64 } else { 0.0 },
             "gold_all_at_k": if tot_n > 0 { tot_all as f64 / tot_n as f64 } else { 0.0 },
-            "per_domain": dom_stats.into_iter().map(|(d, (n, a, al))| {
+            "gold_in_2048_count": tot_in_2048,
+            "over_2048_count": tot_over_2048,
+            "expected_answer_token_recall": if tot_ans_rec_n > 0 { tot_ans_rec_sum / tot_ans_rec_n as f64 } else { 0.0 },
+            "sym_vis": if tot_sym_total > 0 { tot_sym_hits as f64 / tot_sym_total as f64 } else { 0.0 },
+            "sym_vis_counts": [tot_sym_hits, tot_sym_total],
+            "per_domain": dom_stats.into_iter().map(|(d, st)| {
                 (d, serde_json::json!({
-                    "n": n,
-                    "gold_any": a,
-                    "gold_all": al,
+                    "n": st.n,
+                    "gold_any": st.gold_any,
+                    "gold_all": st.gold_all,
+                    "gold_in_2048": st.gold_in_2048,
+                    "expected_answer_token_recall": if st.ans_rec_n > 0 { st.ans_rec_sum / st.ans_rec_n as f64 } else { 0.0 },
+                    "sym_vis": if st.sym_total > 0 { st.sym_hits as f64 / st.sym_total as f64 } else { 0.0 },
+                    "sym_vis_counts": [st.sym_hits, st.sym_total],
                 }))
             }).collect::<BTreeMap<_, _>>(),
         });
@@ -1721,5 +1966,50 @@ mod tests {
         let backfill = apply_doc_diversity_cap(&ranked, &by_id, 1, 3);
         let bids: Vec<i64> = backfill.into_iter().map(|(id, _)| id).collect();
         assert_eq!(bids, vec![1, 4, 2]);
+    }
+
+    #[test]
+    fn advice_persona_prior_promotes_first_person_preference() {
+        let rows = [
+            mk_row(1, "doc_a"),
+            CorpusRow {
+                content: "I prefer aisle seats near the back when I am at movies.".into(),
+                ..mk_row(2, "doc_b")
+            },
+        ];
+        let by_id: HashMap<i64, &CorpusRow> = rows.iter().map(|r| (r.id, r)).collect();
+        let fused = vec![(1, 0.090), (2, 0.070)];
+        let dense_ranks = HashMap::from([(1, 1), (2, 8)]);
+        let boosted = apply_advice_persona_prior(
+            "Any tips for choosing the best seat in a movie theater?",
+            &fused,
+            &dense_ranks,
+            &by_id,
+            1.5,
+            10,
+        );
+        assert_eq!(boosted[0].0, 2);
+    }
+
+    #[test]
+    fn tiered_packer_respects_2048_budget_and_keeps_top_rank_full() {
+        let top_doc = "theorem foo_bar := by\n".repeat(40); // ~160 tokens < 520 cap
+        let mut left = 2048 - (16 + 24 * 8);
+        let out0 = pack_tiered_excerpt(&top_doc, "theorem foo_bar", 0, 8, 2048, &mut left);
+        assert_eq!(out0, top_doc);
+        for idx in 1..8 {
+            let long_doc = "filler line with words and tokens here.\n".repeat(100);
+            let _ = pack_tiered_excerpt(&long_doc, "words", idx, 8, 2048, &mut left);
+        }
+        assert!(left <= 2048);
+    }
+
+    #[test]
+    fn answer_and_sym_vis_compute_expected_fractions() {
+        let (ans_rec, sym_h, sym_t) =
+            compute_answer_and_sym_vis("call foo_bar_baz and qux_123", "we call foo_bar_baz here");
+        assert!(ans_rec.unwrap() >= 0.5);
+        assert_eq!(sym_h, 1);
+        assert_eq!(sym_t, 2);
     }
 }

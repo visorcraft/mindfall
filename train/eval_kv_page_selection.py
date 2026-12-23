@@ -23,19 +23,237 @@ import random
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 try:
     from authorized_span_trie import extract_authorized_literal_spans
 except ImportError:
     from train.authorized_span_trie import extract_authorized_literal_spans  # type: ignore
 
-DEFAULT_BUDGETS: Tuple[float, ...] = (0.25, 0.50, 0.75, 1.0)
+DEFAULT_BUDGETS: Tuple[float, ...] = (0.125, 0.25, 0.50, 0.75, 1.0)
 DEFAULT_SUBPAGE_SIZES: Tuple[int, ...] = (16, 32, 64, 128)
+DEFAULT_TOKEN_EVICTION_BUDGETS: Tuple[int, ...] = (256, 512)
+DEFAULT_MAX_SPAN_LENS: Tuple[int, ...] = (20, 12)
 DEFAULT_ROPE_DIM = 128
 DEFAULT_ROPE_THETA = 1_000_000.0
 DEFAULT_ATTN_SCALE = 1.0  # Gemma-4 / Nemotron Bolt uses scaling=1.0 (not 1/sqrt(head_dim)).
-_MEM_HEADER_RE = re.compile(r"\[/?mem:\d+")
+_MEM_HEADER_RE = re.compile(r"\[/?mem:\d+[^\]]*\]?")
+
+
+def load_manifest_by_query_id(manifest_path: Path) -> Dict[str, Dict[str, Any]]:
+    """Load a Rust retrieval manifest JSONL keyed by `str(query_id)` (fail-closed on duplicates)."""
+    by_qid: Dict[str, Dict[str, Any]] = {}
+    for line_no, raw in enumerate(manifest_path.read_text(encoding="utf-8").splitlines(), start=1):
+        s = raw.strip()
+        if not s:
+            continue
+        obj = json.loads(s)
+        qid = obj.get("query_id")
+        if qid is None:
+            raise ValueError(f"Manifest {manifest_path} line {line_no} missing query_id")
+        key = str(qid)
+        if key in by_qid:
+            raise ValueError(f"Duplicate query_id={key!r} in manifest {manifest_path} at line {line_no}")
+        if not isinstance(obj.get("hits"), list):
+            raise ValueError(f"Manifest {manifest_path} line {line_no} missing 'hits' list")
+        by_qid[key] = obj
+    return by_qid
+
+
+def extract_row_query_text(row: Dict[str, Any]) -> str:
+    """Resolve query text from `query_text`, `question`, `query`, or `messages` user turn."""
+    for key in ("query_text", "question", "query"):
+        val = row.get(key)
+        if val is not None and str(val).strip():
+            return str(val)
+    for msg in row.get("messages") or ():
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            c = str(msg.get("content") or "").strip()
+            if c:
+                return c
+    return ""
+
+
+def locate_token_spans(
+    token_texts: Sequence[str],
+    target_spans: Sequence[str],
+) -> List[Tuple[str, List[Tuple[int, int]]]]:
+    """Map each unique target span string to all exact contiguous token intervals `(t_start, t_end_excl)`.
+
+    Intervals span EVERY token intersecting the character match, so boundary-spanning spans
+    strictly require every overlapping token/page to survive.
+    """
+    if not token_texts or not target_spans:
+        return []
+    chunks: List[str] = []
+    tok_ranges: List[Tuple[int, int, int]] = []
+    pos = 0
+    for ti, tok_s in enumerate(token_texts):
+        s = str(tok_s)
+        chunks.append(s)
+        tok_ranges.append((pos, pos + len(s), ti))
+        pos += len(s)
+    full_text = "".join(chunks)
+
+    out: List[Tuple[str, List[Tuple[int, int]]]] = []
+    seen: Set[str] = set()
+    for raw_sp in target_spans:
+        sp = str(raw_sp or "").strip()
+        if not sp or sp in seen:
+            continue
+        seen.add(sp)
+        occs: List[Tuple[int, int]] = []
+        start = 0
+        while True:
+            idx = full_text.find(sp, start)
+            if idx < 0:
+                break
+            end = idx + len(sp)
+            t_first: Optional[int] = None
+            t_last: Optional[int] = None
+            for cs, ce, ti in tok_ranges:
+                if ce <= idx:
+                    continue
+                if cs >= end:
+                    break
+                if t_first is None:
+                    t_first = ti
+                t_last = ti
+            if t_first is not None and t_last is not None:
+                occs.append((t_first, t_last + 1))
+            start = idx + 1
+        if occs:
+            out.append((sp, occs))
+    return out
+
+
+def compute_exact_span_survival(
+    span_token_intervals: Sequence[Tuple[str, Sequence[Tuple[int, int]]]],
+    kept_token_indices: Set[int],
+) -> Dict[str, Any]:
+    """Strict full-identifier survival: a span survives iff >=1 occurrence has EVERY token kept."""
+    total = len(span_token_intervals)
+    if total == 0:
+        return {
+            "survived_spans": 0,
+            "total_present_spans": 0,
+            "exact_span_survival_rate": None,
+            "all_spans_survived": None,
+        }
+    survived = 0
+    for _sp, occs in span_token_intervals:
+        if any(all(t in kept_token_indices for t in range(ts, te)) for ts, te in occs):
+            survived += 1
+    return {
+        "survived_spans": survived,
+        "total_present_spans": total,
+        "exact_span_survival_rate": round(survived / float(total), 6),
+        "all_spans_survived": bool(survived == total),
+    }
+
+
+def compute_span_length_histogram(
+    span_token_intervals: Sequence[Tuple[str, Sequence[Tuple[int, int]]]],
+) -> Dict[str, Any]:
+    """Bucket span token lengths (min occurrence length per span) into 1..10, 11..20, >20."""
+    bins = {"1..10": 0, "11..20": 0, ">20": 0}
+    max_len = 0
+    for _sp, occs in span_token_intervals:
+        if not occs:
+            continue
+        slen = min(te - ts for ts, te in occs)
+        if slen > max_len:
+            max_len = slen
+        if slen <= 10:
+            bins["1..10"] += 1
+        elif slen <= 20:
+            bins["11..20"] += 1
+        else:
+            bins[">20"] += 1
+    return {"count": len(span_token_intervals), "max_len": max_len, "bins": bins}
+
+
+def select_tokens_protected_span_eviction(
+    n_tokens: int,
+    token_texts: Sequence[str],
+    budget_tokens: int,
+    *,
+    protected_spans: Sequence[str] = (),
+    max_span_len: int = 20,
+    sink_tokens: int = 16,
+    tail_tokens: int = 16,
+    token_scores: Optional[Sequence[float]] = None,
+) -> List[int]:
+    """Token-level protected-span eviction keeping original token positions (no attention-kernel change).
+
+    Protects:
+      1. Attention sinks `[0..sink_tokens)` and tail `[n_tokens - tail_tokens..n_tokens)`
+      2. `[mem:...]` / `[/mem:...]` header token intervals
+      3. Authorized literal span intervals whose token length `<= max_span_len`
+    Remaining budget is filled by descending `token_scores` (or earliest-first fallback).
+    """
+    n_tok = max(0, int(n_tokens))
+    k_keep = max(1, min(n_tok, int(budget_tokens))) if n_tok > 0 else 0
+    if k_keep >= n_tok:
+        return list(range(n_tok))
+
+    # Build char-span table once.
+    chunks: List[str] = []
+    tok_ranges: List[Tuple[int, int, int]] = []
+    pos = 0
+    for ti, tok_s in enumerate(token_texts[:n_tok]):
+        s = str(tok_s)
+        chunks.append(s)
+        tok_ranges.append((pos, pos + len(s), ti))
+        pos += len(s)
+    full_text = "".join(chunks)
+
+    # Priority tiers: (1) sinks+tail, (2) [mem:...] headers, (3) protected spans <= max_span_len.
+    tier_sinks: List[int] = list(range(min(sink_tokens, n_tok)))
+    for t in range(max(0, n_tok - tail_tokens), n_tok):
+        if t not in tier_sinks:
+            tier_sinks.append(t)
+
+    header_set: Set[int] = set()
+    for m in _MEM_HEADER_RE.finditer(full_text):
+        for cs, ce, ti in tok_ranges:
+            if ce <= m.start():
+                continue
+            if cs >= m.end():
+                break
+            header_set.add(ti)
+
+    span_intervals = locate_token_spans(token_texts[:n_tok], protected_spans)
+    span_tok_set: Set[int] = set()
+    for _sp, occs in span_intervals:
+        for ts, te in occs:
+            if (te - ts) <= int(max_span_len):
+                span_tok_set.update(range(ts, te))
+
+    scores = (
+        [float(x) for x in token_scores[:n_tok]]
+        if token_scores is not None and len(token_scores) >= n_tok
+        else [0.0] * n_tok
+    )
+
+    chosen: List[int] = []
+    chosen_set: Set[int] = set()
+
+    def _add_ordered(cands: Sequence[int]) -> None:
+        for t in cands:
+            if len(chosen) >= k_keep:
+                break
+            if t not in chosen_set:
+                chosen.append(t)
+                chosen_set.add(t)
+
+    _add_ordered(tier_sinks)
+    _add_ordered(sorted(header_set, key=lambda t: (-scores[t], t)))
+    _add_ordered(sorted(span_tok_set, key=lambda t: (-scores[t], t)))
+    if len(chosen) < k_keep:
+        rest = sorted((t for t in range(n_tok) if t not in chosen_set), key=lambda t: (-scores[t], t))
+        _add_ordered(rest)
+    return sorted(chosen)
 
 
 def _require_torch() -> Any:
@@ -249,6 +467,28 @@ def score_subpages_per_qhead_max(q: Any, summary: Dict[str, Any]) -> List[float]
     return [float(x) for x in stacked.max(dim=0).values.tolist()]
 
 
+def exact_token_attention_mass(
+    q: Any,
+    k: Any,
+    *,
+    attn_scale: float = DEFAULT_ATTN_SCALE,
+) -> List[float]:
+    """Compute ground-truth per-token softmax attention mass (averaged over Q heads & Q positions)."""
+    torch = _require_torch()
+    n_qh, _q_tok, _hd = q.shape
+    n_kvh, n_tok, _ = k.shape
+    gqa = n_qh // n_kvh
+    qf = q.float()
+    kf = k.float()
+    tok_mass = torch.zeros(n_tok, dtype=torch.float32)
+    for qh in range(n_qh):
+        kvh = qh // gqa
+        logits = (qf[qh] @ kf[kvh].transpose(0, 1)) * float(attn_scale)
+        tok_mass += torch.softmax(logits, dim=-1).mean(dim=0)
+    tok_mass = tok_mass / float(max(1, n_qh))
+    return [float(x) for x in tok_mass.tolist()]
+
+
 def exact_subpage_attention_mass(
     q: Any,
     k: Any,
@@ -402,12 +642,14 @@ def evaluate_layer_selection(
     token_texts: Optional[Sequence[str]] = None,
     gold_pages: Optional[Sequence[int]] = None,
     protected_spans: Optional[Sequence[str]] = None,
+    gold_target_spans: Optional[Sequence[str]] = None,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Run all 6 matched-budget policies on one `(Q, K)` pair."""
+    """Run all 6 matched-budget policies on one `(Q, K)` pair, incl. strict full-identifier survival."""
     summary = build_minmax_summaries(k, subpage_tokens, quant_bits=quant_bits)
     contain = verify_interval_containment(q, k, summary)
     n_pages = summary["n_pages"]
+    n_tokens = summary["n_tokens"]
     scores_pooled = score_subpages_nexkv_pooled(q, summary)
     scores_qmax = score_subpages_per_qhead_max(q, summary)
     mass = exact_subpage_attention_mass(q, k, subpage_tokens)
@@ -415,9 +657,14 @@ def evaluate_layer_selection(
         n_pages, token_texts, subpage_tokens, protected_spans=protected_spans
     )
     gold_set = set(gold_pages or ())
+    gold_intervals = (
+        locate_token_spans(token_texts[:n_tokens], gold_target_spans)
+        if (token_texts and gold_target_spans)
+        else []
+    )
     results: Dict[str, Dict[str, Any]] = {}
     for b in budgets:
-        b_key = f"{b:.2f}"
+        b_key = f"{b:.3f}" if b == 0.125 else f"{b:.2f}"
         k_keep = max(1, int(math.ceil(n_pages * float(b))))
         results[b_key] = {}
         for pol in POLICIES:
@@ -436,21 +683,28 @@ def evaluate_layer_selection(
                 if gold_set
                 else None
             )
+            kept_toks: Set[int] = set()
+            for p_idx in sel:
+                kept_toks.update(range(p_idx * subpage_tokens, min(n_tokens, (p_idx + 1) * subpage_tokens)))
+            span_surv = compute_exact_span_survival(gold_intervals, kept_toks)
             results[b_key][pol] = {
                 "kept_pages": len(sel),
                 "total_pages": n_pages,
-                "kept_tokens_approx": min(summary["n_tokens"], len(sel) * subpage_tokens),
+                "kept_tokens_approx": min(n_tokens, len(sel) * subpage_tokens),
                 "attention_mass_retained": round(sel_mass, 6),
                 "gold_page_recall": round(gold_rec, 6) if gold_rec is not None else None,
+                "exact_span_survival_rate": span_surv["exact_span_survival_rate"],
+                "all_spans_survived": span_surv["all_spans_survived"],
+                "present_gold_spans": span_surv["total_present_spans"],
             }
     return {
-        "n_tokens": summary["n_tokens"],
+        "n_tokens": n_tokens,
         "n_pages": n_pages,
         "subpage_tokens": subpage_tokens,
         "quant_bits": quant_bits,
         "summary_bytes": summary["summary_bytes"],
         "summary_overhead_vs_int8_page_pct": round(
-            100.0 * summary["summary_bytes"] / float(max(1, summary["n_tokens"] * 2176)), 3
+            100.0 * summary["summary_bytes"] / float(max(1, n_tokens * 2176)), 3
         ),
         "tier1_protected_count": len(t1_pages),
         "containment": contain,
@@ -498,12 +752,13 @@ def run_synthetic_smoke(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def run_model_eval(args: argparse.Namespace) -> Dict[str, Any]:
-    """Extract real post-RoPE Q & K via MongrelKvController across locked queries."""
+    """Extract real post-RoPE Q & K once per query and evaluate subpage + token-level exact-span survival."""
     import torch
     from peft import PeftModel
     from transformers import AutoModelForImageTextToText, AutoTokenizer
     import approach2_p57_dual_channel as p57
     from approach2_p58_mongrel_kv import SCOPE_LAYERS
+    from eval_approach1 import extract_expected_symbols
 
     if args.scope not in SCOPE_LAYERS:
         raise ValueError(f"Unknown scope {args.scope!r}; available: {sorted(SCOPE_LAYERS)}")
@@ -522,78 +777,159 @@ def run_model_eval(args: argparse.Namespace) -> Dict[str, Any]:
         else base.eval()
     )
     scope_layers = list(SCOPE_LAYERS[args.scope])
-    rows = [json.loads(ln) for ln in Path(args.locked_eval).read_text().splitlines() if ln.strip()]
+    rows = [json.loads(ln) for ln in Path(args.locked_eval).read_text(encoding="utf-8").splitlines() if ln.strip()]
     if args.max_queries > 0:
         rows = rows[: args.max_queries]
 
+    manifest_by_qid: Optional[Dict[str, Dict[str, Any]]] = None
+    if getattr(args, "retrieval_manifest", ""):
+        manifest_by_qid = load_manifest_by_query_id(Path(args.retrieval_manifest))
+
+    corpus_by_id: Optional[Dict[str, Dict[str, Any]]] = None
+    if getattr(args, "corpus", ""):
+        from memory_protocol import iter_jsonl
+
+        corpus_by_id = {str(c.get("id")): c for c in iter_jsonl(Path(args.corpus)) if c.get("id") is not None}
+
     dec_layers = model.model.language_model.layers
-    per_size: Dict[str, Any] = {}
-    for sp in (16, 32, 64, 128):
-        agg: Dict[str, Dict[str, List[float]]] = {
-            f"{b:.2f}": {p: [] for p in POLICIES} for b in DEFAULT_BUDGETS
-        }
-        contain_ok = 0
-        contain_tot = 0
-        evaluated_samples = 0
-        skipped_samples = 0
-        for row in rows:
-            doc_txt = str(row.get("doc_txt") or row.get("gold_context") or "")
-            q_txt = str(row.get("question") or row.get("query") or "")
-            if not doc_txt or not q_txt:
-                skipped_samples += 1
-                continue
-            d_ids, q_ids = p57.build_paired_chat_token_ids(tokenizer, doc_txt, q_txt)
-            if len(d_ids) < 64 or not q_ids:
-                skipped_samples += 1
-                continue
-            d_ids = d_ids[: args.max_doc_tokens]
-            full_ids = torch.tensor([d_ids + q_ids], dtype=torch.long, device=device)
-            captured_qk: Dict[int, Tuple[Any, Any]] = {}
-            hooks = []
+    b_keys = [f"{b:.3f}" if b == 0.125 else f"{b:.2f}" for b in DEFAULT_BUDGETS]
+    agg_mass: Dict[int, Dict[str, Dict[str, List[float]]]] = {
+        sp: {bk: {p: [] for p in POLICIES} for bk in b_keys} for sp in DEFAULT_SUBPAGE_SIZES
+    }
+    agg_span_surv: Dict[int, Dict[str, Dict[str, List[float]]]] = {
+        sp: {bk: {p: [] for p in POLICIES} for bk in b_keys} for sp in DEFAULT_SUBPAGE_SIZES
+    }
+    agg_all_surv: Dict[int, Dict[str, Dict[str, List[float]]]] = {
+        sp: {bk: {p: [] for p in POLICIES} for bk in b_keys} for sp in DEFAULT_SUBPAGE_SIZES
+    }
+    contain_ok = {sp: 0 for sp in DEFAULT_SUBPAGE_SIZES}
+    contain_tot = {sp: 0 for sp in DEFAULT_SUBPAGE_SIZES}
 
-            def _make_hook(li: int):
-                def _hook(_mod, _inp, out):
-                    return out
+    # Token-level protected-span eviction baseline (max_span_len=20 vs 12 at budgets 256, 512).
+    tok_evict_mass: Dict[str, Dict[str, List[float]]] = {
+        str(msl): {str(tb): [] for tb in DEFAULT_TOKEN_EVICTION_BUDGETS} for msl in DEFAULT_MAX_SPAN_LENS
+    }
+    tok_evict_surv: Dict[str, Dict[str, List[float]]] = {
+        str(msl): {str(tb): [] for tb in DEFAULT_TOKEN_EVICTION_BUDGETS} for msl in DEFAULT_MAX_SPAN_LENS
+    }
+    tok_evict_all: Dict[str, Dict[str, List[float]]] = {
+        str(msl): {str(tb): [] for tb in DEFAULT_TOKEN_EVICTION_BUDGETS} for msl in DEFAULT_MAX_SPAN_LENS
+    }
 
-                return _hook
+    auth_hist_bins = {"1..10": 0, "11..20": 0, ">20": 0}
+    auth_hist_max = 0
+    auth_hist_total = 0
+    gold_hist_bins = {"1..10": 0, "11..20": 0, ">20": 0}
+    gold_hist_max = 0
+    gold_hist_total = 0
 
-            for li in scope_layers:
-                attn = dec_layers[li].self_attn
-                captured_qk[li] = (None, None)
+    evaluated_queries = 0
+    queries_with_gold_spans = 0
+    skipped_queries = 0
 
-                def _pre_hook(mod, args_t, kwargs_t, _li=li):
-                    hs = kwargs_t.get("hidden_states", args_t[0] if args_t else None)
-                    pe = kwargs_t.get("position_embeddings", args_t[1] if len(args_t) > 1 else None)
-                    if hs is None or pe is None:
-                        return
-                    with torch.no_grad():
-                        sh = (*hs.shape[:-1], -1, mod.head_dim)
-                        cos, sin = pe
-                        q_s = mod.q_norm(mod.q_proj(hs).view(sh))
-                        k_s = mod.k_norm(mod.k_proj(hs).view(sh))
-                        from transformers.models.gemma4.modeling_gemma4 import apply_rotary_pos_emb
+    for row in rows:
+        q_txt = extract_row_query_text(row)
+        doc_txt = str(row.get("doc_txt") or row.get("gold_context") or "")
+        q_asof = str(row["as_of_ts"]) if row.get("as_of_ts") is not None else None
+        q_mode = "as_of" if q_asof is not None else "hybrid"
+        if not doc_txt and manifest_by_qid is not None and row.get("query_id") is not None:
+            m_entry = manifest_by_qid.get(str(row["query_id"]))
+            if m_entry is not None and m_entry.get("hits"):
+                packed = p57._pack_evidence_hits_within_budget(
+                    list(m_entry["hits"]),
+                    tokenizer,
+                    mode=q_mode,
+                    query=q_txt,
+                    max_doc_tokens=args.max_doc_tokens,
+                    use_chat_template=True,
+                )
+                doc_txt = str(packed.get("doc_txt") or "")
+        if not doc_txt and corpus_by_id is not None and row.get("gold_ids"):
+            gold_hits = [corpus_by_id[str(gid)] for gid in row["gold_ids"] if str(gid) in corpus_by_id]
+            if gold_hits:
+                packed = p57._pack_evidence_hits_within_budget(
+                    gold_hits,
+                    tokenizer,
+                    mode=q_mode,
+                    query=q_txt,
+                    max_doc_tokens=args.max_doc_tokens,
+                    use_chat_template=True,
+                )
+                doc_txt = str(packed.get("doc_txt") or "")
+        if not doc_txt or not q_txt:
+            skipped_queries += 1
+            continue
 
-                        q_s = apply_rotary_pos_emb(q_s, cos, sin, unsqueeze_dim=2).transpose(1, 2)
-                        k_s = apply_rotary_pos_emb(k_s, cos, sin, unsqueeze_dim=2).transpose(1, 2)
-                        captured_qk[_li] = (
-                            q_s[0, :, len(d_ids) :, :].detach().cpu(),
-                            k_s[0, :, : len(d_ids), :].detach().cpu(),
-                        )
+        d_ids, q_ids = p57.build_paired_chat_token_ids(tokenizer, doc_txt, q_txt)
+        if len(d_ids) < 64 or not q_ids:
+            skipped_queries += 1
+            continue
+        d_ids = d_ids[: args.max_doc_tokens]
+        full_ids = torch.tensor([d_ids + q_ids], dtype=torch.long, device=device)
+        captured_qk: Dict[int, Tuple[Any, Any]] = {}
+        hooks = []
 
-                hooks.append(attn.register_forward_pre_hook(_pre_hook, with_kwargs=True))
-            try:
+        for li in scope_layers:
+            attn = dec_layers[li].self_attn
+            captured_qk[li] = (None, None)
+
+            def _pre_hook(mod, args_t, kwargs_t, _li=li):
+                hs = kwargs_t.get("hidden_states", args_t[0] if args_t else None)
+                pe = kwargs_t.get("position_embeddings", args_t[1] if len(args_t) > 1 else None)
+                if hs is None or pe is None:
+                    return
                 with torch.no_grad():
-                    model(input_ids=full_ids, use_cache=False)
-            finally:
-                for h in hooks:
-                    h.remove()
+                    sh = (*hs.shape[:-1], -1, mod.head_dim)
+                    cos, sin = pe
+                    q_s = mod.q_norm(mod.q_proj(hs).view(sh))
+                    k_s = mod.k_norm(mod.k_proj(hs).view(sh))
+                    from transformers.models.gemma4.modeling_gemma4 import apply_rotary_pos_emb
 
-            doc_tok_strs = [tokenizer.decode([tid]) for tid in d_ids]
-            spans = extract_authorized_literal_spans(doc_txt)
-            for li in scope_layers:
-                qt, kt = captured_qk[li]
-                if qt is None or kt is None:
-                    continue
+                    q_s = apply_rotary_pos_emb(q_s, cos, sin, unsqueeze_dim=2).transpose(1, 2)
+                    k_s = apply_rotary_pos_emb(k_s, cos, sin, unsqueeze_dim=2).transpose(1, 2)
+                    captured_qk[_li] = (
+                        q_s[0, :, len(d_ids) :, :].detach().cpu(),
+                        k_s[0, :, : len(d_ids), :].detach().cpu(),
+                    )
+
+            hooks.append(attn.register_forward_pre_hook(_pre_hook, with_kwargs=True))
+        try:
+            with torch.no_grad():
+                model(input_ids=full_ids, use_cache=False)
+        finally:
+            for h in hooks:
+                h.remove()
+
+        doc_tok_strs = [tokenizer.decode([tid]) for tid in d_ids]
+        spans = extract_authorized_literal_spans(doc_txt)
+        exp_ans = str(row.get("expected_answer") or "")
+        raw_gold_syms = list(row.get("expected_symbols") or ())
+        if not raw_gold_syms and exp_ans:
+            raw_gold_syms = sorted(extract_expected_symbols(exp_ans))
+        present_gold_syms = [s for s in raw_gold_syms if s and s in doc_txt]
+
+        auth_intervals = locate_token_spans(doc_tok_strs, spans)
+        ah = compute_span_length_histogram(auth_intervals)
+        auth_hist_total += ah["count"]
+        auth_hist_max = max(auth_hist_max, ah["max_len"])
+        for k_b, v_b in ah["bins"].items():
+            auth_hist_bins[k_b] += v_b
+
+        gold_intervals = locate_token_spans(doc_tok_strs, present_gold_syms)
+        gh = compute_span_length_histogram(gold_intervals)
+        gold_hist_total += gh["count"]
+        gold_hist_max = max(gold_hist_max, gh["max_len"])
+        for k_b, v_b in gh["bins"].items():
+            gold_hist_bins[k_b] += v_b
+        if gold_intervals:
+            queries_with_gold_spans += 1
+        evaluated_queries += 1
+
+        for li in scope_layers:
+            qt, kt = captured_qk[li]
+            if qt is None or kt is None:
+                continue
+            for sp in DEFAULT_SUBPAGE_SIZES:
                 res = evaluate_layer_selection(
                     qt,
                     kt,
@@ -602,41 +938,97 @@ def run_model_eval(args: argparse.Namespace) -> Dict[str, Any]:
                     budgets=DEFAULT_BUDGETS,
                     token_texts=doc_tok_strs,
                     protected_spans=spans,
+                    gold_target_spans=present_gold_syms,
                     seed=args.seed,
                 )
-                contain_tot += 1
-                evaluated_samples += 1
+                contain_tot[sp] += 1
                 if res["containment"]["ok"]:
-                    contain_ok += 1
+                    contain_ok[sp] += 1
                 for bk, pmap in res["by_budget"].items():
                     for pn, pv in pmap.items():
-                        agg[bk][pn].append(pv["attention_mass_retained"])
-        if evaluated_samples == 0 or contain_tot == 0:
+                        agg_mass[sp][bk][pn].append(pv["attention_mass_retained"])
+                        if pv["exact_span_survival_rate"] is not None:
+                            agg_span_surv[sp][bk][pn].append(float(pv["exact_span_survival_rate"]))
+                        if pv["all_spans_survived"] is not None:
+                            agg_all_surv[sp][bk][pn].append(1.0 if pv["all_spans_survived"] else 0.0)
+
+            # Token-level protected-span eviction baseline (original position semantics).
+            tok_mass = exact_token_attention_mass(qt, kt)
+            for msl in DEFAULT_MAX_SPAN_LENS:
+                for tb in DEFAULT_TOKEN_EVICTION_BUDGETS:
+                    kept_toks = select_tokens_protected_span_eviction(
+                        len(d_ids),
+                        doc_tok_strs,
+                        tb,
+                        protected_spans=spans,
+                        max_span_len=msl,
+                        token_scores=tok_mass,
+                    )
+                    kept_set = set(kept_toks)
+                    tok_evict_mass[str(msl)][str(tb)].append(sum(tok_mass[t] for t in kept_toks))
+                    if gold_intervals:
+                        sv = compute_exact_span_survival(gold_intervals, kept_set)
+                        if sv["exact_span_survival_rate"] is not None:
+                            tok_evict_surv[str(msl)][str(tb)].append(float(sv["exact_span_survival_rate"]))
+                        if sv["all_spans_survived"] is not None:
+                            tok_evict_all[str(msl)][str(tb)].append(1.0 if sv["all_spans_survived"] else 0.0)
+
+    if evaluated_queries == 0:
+        raise RuntimeError(f"eval_kv_page_selection produced 0 evaluated queries (skipped={skipped_queries})")
+
+    def _mean(xs: Sequence[float]) -> Optional[float]:
+        return round(sum(xs) / len(xs), 5) if xs else None
+
+    per_size: Dict[str, Any] = {}
+    for sp in DEFAULT_SUBPAGE_SIZES:
+        if contain_ok[sp] != contain_tot[sp]:
             raise RuntimeError(
-                f"eval_kv_page_selection produced 0 evaluated samples at subpage_tokens={sp} (skipped={skipped_samples})"
-            )
-        if contain_ok != contain_tot:
-            raise RuntimeError(
-                f"eval_kv_page_selection containment check failed at subpage_tokens={sp}: {contain_ok}/{contain_tot}"
+                f"eval_kv_page_selection containment check failed at subpage_tokens={sp}: {contain_ok[sp]}/{contain_tot[sp]}"
             )
         per_size[str(sp)] = {
-            "evaluated_samples": evaluated_samples,
-            "skipped_samples": skipped_samples,
-            "containment_ok": f"{contain_ok}/{contain_tot}",
+            "evaluated_layer_samples": contain_tot[sp],
+            "containment_ok": f"{contain_ok[sp]}/{contain_tot[sp]}",
             "mean_attention_mass": {
-                bk: {
-                    pn: round(sum(vals) / len(vals), 5) if vals else None
-                    for pn, vals in pmap.items()
-                }
-                for bk, pmap in agg.items()
+                bk: {pn: _mean(vals) for pn, vals in pmap.items()}
+                for bk, pmap in agg_mass[sp].items()
+            },
+            "mean_exact_span_survival_rate": {
+                bk: {pn: _mean(vals) for pn, vals in pmap.items()}
+                for bk, pmap in agg_span_surv[sp].items()
+            },
+            "mean_all_spans_survived_rate": {
+                bk: {pn: _mean(vals) for pn, vals in pmap.items()}
+                for bk, pmap in agg_all_surv[sp].items()
             },
         }
+
+    tok_evict_out: Dict[str, Any] = {}
+    for msl in DEFAULT_MAX_SPAN_LENS:
+        msl_k = str(msl)
+        tok_evict_out[f"max_span_len_{msl}"] = {
+            str(tb): {
+                "mean_attention_mass": _mean(tok_evict_mass[msl_k][str(tb)]),
+                "mean_exact_span_survival_rate": _mean(tok_evict_surv[msl_k][str(tb)]),
+                "mean_all_spans_survived_rate": _mean(tok_evict_all[msl_k][str(tb)]),
+            }
+            for tb in DEFAULT_TOKEN_EVICTION_BUDGETS
+        }
+
     return {
-        "schema": "mindfall.eval_kv_page_selection.v1",
+        "schema": "mindfall.eval_kv_page_selection.v2",
         "mode": "model",
         "scope": args.scope,
+        "evaluated_queries": evaluated_queries,
+        "queries_with_gold_spans": queries_with_gold_spans,
+        "skipped_queries": skipped_queries,
+        "retrieval_manifest": str(args.retrieval_manifest) if getattr(args, "retrieval_manifest", "") else None,
         "elapsed_s": round(time.time() - t0, 2),
+        "span_token_length_histogram": {
+            "authorized_spans": {"count": auth_hist_total, "max_len": auth_hist_max, "bins": auth_hist_bins},
+            "present_gold_spans": {"count": gold_hist_total, "max_len": gold_hist_max, "bins": gold_hist_bins},
+        },
         "by_subpage_tokens": per_size,
+        "token_level_protected_span_eviction": tok_evict_out,
     }
 
 
@@ -646,8 +1038,10 @@ def main() -> int:
     ap.add_argument("--model", default="nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16")
     ap.add_argument("--adapter-path", default="")
     ap.add_argument("--locked-eval", default="")
+    ap.add_argument("--retrieval-manifest", default="", help="Optional Rust retrieval manifest JSONL matched by query_id")
+    ap.add_argument("--corpus", default="", help="Optional corpus JSONL fallback when --retrieval-manifest is omitted")
     ap.add_argument("--scope", default="fa_5_11_17_23")
-    ap.add_argument("--max-queries", type=int, default=16)
+    ap.add_argument("--max-queries", type=int, default=36)
     ap.add_argument("--max-doc-tokens", type=int, default=2048)
     ap.add_argument("--bf16", action="store_true")
     ap.add_argument("--seed", type=int, default=42)

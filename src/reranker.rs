@@ -279,8 +279,12 @@ fn truncate_query_for_ce(query: &str, max_bytes: usize) -> String {
     }
     let mut tail_start = ceil_char_boundary_idx(query, query.len().saturating_sub(tail_budget));
     if let Some(ws) = query[tail_start..].find(char::is_whitespace) {
-        if tail_start + ws + 1 < query.len() {
-            tail_start += ws + 1;
+        let ch_len = query[tail_start + ws..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        if tail_start + ws + ch_len < query.len() {
+            tail_start += ws + ch_len;
         }
     }
     if tail_start <= head_end {
@@ -1256,5 +1260,14 @@ mod adaptive_tests {
         assert!(t.len() <= 185);
         assert!(t.starts_with("What date"));
         assert!(t.contains("ZX-9042"));
+
+        // Regression for multi-byte Unicode whitespace (U+00A0, U+3000) near tail_start.
+        let nbsp_q = format!(
+            "Head question prefix {}\u{00A0}\u{3000}tail constraint ZX-7788?",
+            "padding ".repeat(40)
+        );
+        let t2 = truncate_query_for_ce(&nbsp_q, 120);
+        assert!(t2.starts_with("Head question"));
+        assert!(t2.contains("ZX-7788"));
     }
 }

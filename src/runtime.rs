@@ -533,6 +533,9 @@ pub struct TriPiBackend {
     discovered_effective_context_window: Option<usize>,
     discovered_has_fused_topk: Option<bool>,
     discovered_supports_assistant_prefill: Option<bool>,
+    discovered_supports_per_request_lora_scale: Option<bool>,
+    discovered_lora_memory_scale: Option<f32>,
+    discovered_lora_plain_scale: Option<f32>,
     discovered_supports_mongrel_kv_v2: Option<bool>,
     discovered_supports_mongrel_kv_page_cache: Option<bool>,
     discovered_supports_mkkv_binary_put: Option<bool>,
@@ -566,6 +569,8 @@ pub struct TriPiBackend {
     registered_mkkv_handles: VecDeque<(String, String)>,
     pending_literal_hints: Vec<String>,
     runtime_tenant_id: Option<String>,
+    lora_memory_scale_override: Option<f32>,
+    has_injected_memory_this_turn: bool,
 }
 
 impl TriPiBackend {
@@ -588,6 +593,9 @@ impl TriPiBackend {
             discovered_effective_context_window: None,
             discovered_has_fused_topk: None,
             discovered_supports_assistant_prefill: None,
+            discovered_supports_per_request_lora_scale: None,
+            discovered_lora_memory_scale: None,
+            discovered_lora_plain_scale: None,
             discovered_supports_mongrel_kv_v2: None,
             discovered_supports_mongrel_kv_page_cache: None,
             discovered_supports_mkkv_binary_put: None,
@@ -621,6 +629,8 @@ impl TriPiBackend {
             registered_mkkv_handles: VecDeque::new(),
             pending_literal_hints: Vec::new(),
             runtime_tenant_id: None,
+            lora_memory_scale_override: None,
+            has_injected_memory_this_turn: false,
         }
     }
 
@@ -650,6 +660,29 @@ impl TriPiBackend {
 
     pub fn discovered_supports_assistant_prefill(&self) -> Option<bool> {
         self.discovered_supports_assistant_prefill
+    }
+
+    pub fn discovered_supports_per_request_lora_scale(&self) -> Option<bool> {
+        self.discovered_supports_per_request_lora_scale
+    }
+
+    pub fn discovered_lora_memory_scale(&self) -> Option<f32> {
+        self.discovered_lora_memory_scale
+    }
+
+    pub fn discovered_lora_plain_scale(&self) -> Option<f32> {
+        self.discovered_lora_plain_scale
+    }
+
+    /// Configure an explicit memory-turn `lora_scale` override (`[0.0, 16.0]`).
+    /// Sent ONLY when `/health` advertises `supports_per_request_lora_scale: true`.
+    pub fn with_lora_memory_scale(mut self, scale: Option<f32>) -> Self {
+        self.lora_memory_scale_override = scale;
+        self
+    }
+
+    pub fn set_lora_memory_scale(&mut self, scale: Option<f32>) {
+        self.lora_memory_scale_override = scale;
     }
 
     pub fn discovered_supports_mongrel_kv_v2(&self) -> Option<bool> {
@@ -703,6 +736,15 @@ impl TriPiBackend {
         }
         if self.discovered_supports_assistant_prefill.is_none() {
             self.discovered_supports_assistant_prefill = disc.supports_assistant_prefill;
+        }
+        if self.discovered_supports_per_request_lora_scale.is_none() {
+            self.discovered_supports_per_request_lora_scale = disc.supports_per_request_lora_scale;
+        }
+        if self.discovered_lora_memory_scale.is_none() {
+            self.discovered_lora_memory_scale = disc.lora_memory_scale;
+        }
+        if self.discovered_lora_plain_scale.is_none() {
+            self.discovered_lora_plain_scale = disc.lora_plain_scale;
         }
         if self.discovered_supports_mongrel_kv_v2.is_none() {
             self.discovered_supports_mongrel_kv_v2 = disc.supports_mongrel_kv_v2;
@@ -1061,6 +1103,18 @@ impl TriPiBackend {
                             payload_obj["mongrel_kv_pos_offset"] =
                                 serde_json::json!(pending_mkkv_off);
                         }
+                    }
+                }
+                let has_memory_ctx = self.has_injected_memory_this_turn
+                    || used_handle.is_some()
+                    || used_inline_fallback;
+                if self.discovered_supports_per_request_lora_scale == Some(true) && has_memory_ctx {
+                    if let Some(scale) = self
+                        .lora_memory_scale_override
+                        .or(self.discovered_lora_memory_scale)
+                        .filter(|s| s.is_finite() && (0.0..=16.0).contains(s))
+                    {
+                        payload_obj["lora_scale"] = serde_json::json!(scale);
                     }
                 }
 
@@ -1472,6 +1526,9 @@ struct ServerDiscovery {
     effective_context_window: Option<usize>,
     has_fused_topk: Option<bool>,
     supports_assistant_prefill: Option<bool>,
+    supports_per_request_lora_scale: Option<bool>,
+    lora_memory_scale: Option<f32>,
+    lora_plain_scale: Option<f32>,
     supports_mongrel_kv_v2: Option<bool>,
     supports_mongrel_kv_page_cache: Option<bool>,
     supports_mkkv_binary_put: Option<bool>,
@@ -1486,6 +1543,9 @@ impl ServerDiscovery {
             || self.effective_context_window.is_some()
             || self.has_fused_topk.is_some()
             || self.supports_assistant_prefill.is_some()
+            || self.supports_per_request_lora_scale.is_some()
+            || self.lora_memory_scale.is_some()
+            || self.lora_plain_scale.is_some()
             || self.supports_mongrel_kv_v2.is_some()
             || self.supports_mongrel_kv_page_cache.is_some()
             || self.supports_mkkv_binary_put.is_some()
@@ -1529,6 +1589,19 @@ fn discover_server_info(host: &str, port: u16) -> ServerDiscovery {
         disc.supports_assistant_prefill = health
             .get("supports_assistant_prefill")
             .and_then(|v| v.as_bool());
+        disc.supports_per_request_lora_scale = health
+            .get("supports_per_request_lora_scale")
+            .and_then(|v| v.as_bool());
+        disc.lora_memory_scale = health
+            .get("lora_memory_scale")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite() && (0.0..=16.0).contains(v));
+        disc.lora_plain_scale = health
+            .get("lora_plain_scale")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite() && (0.0..=16.0).contains(v));
         disc.supports_mongrel_kv_v2 = health
             .get("supports_mongrel_kv_v2")
             .and_then(|v| v.as_bool());
@@ -1620,6 +1693,7 @@ impl LlamaBackend for TriPiBackend {
             self.inline_assistant_turn.clear();
             self.in_mid_turn_continuation = false;
             self.discovery_attempted_this_turn = false;
+            self.has_injected_memory_this_turn = false;
         } else {
             let asst = std::mem::take(&mut self.pending_assistant);
             if !asst.is_empty() {
@@ -1632,6 +1706,9 @@ impl LlamaBackend for TriPiBackend {
             }
             self.inline_assistant_turn.push_str(&segment);
             self.inline_assistant_turn.push('\n');
+            if segment.contains("<mem_result") {
+                self.has_injected_memory_this_turn = true;
+            }
             self.chat_messages.push(("user".into(), segment));
             self.in_mid_turn_continuation = true;
         }
@@ -1693,6 +1770,7 @@ impl LlamaBackend for TriPiBackend {
         self.clear_pending_mongrel_kv_state();
         self.pending_literal_hints.clear();
         self.runtime_tenant_id = None;
+        self.has_injected_memory_this_turn = false;
         Ok(())
     }
 
@@ -1720,6 +1798,7 @@ impl LlamaBackend for TriPiBackend {
         self.step_count = 0;
         self.clear_pending_mongrel_kv_state();
         self.pending_literal_hints.clear();
+        self.has_injected_memory_this_turn = false;
         if let Some(cid) = conversation_id.filter(|s| !s.is_empty()) {
             self.session_conversation_id = cid.to_string();
         }
