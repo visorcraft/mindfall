@@ -11415,12 +11415,21 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
                 [p], concise_answer_targets=True, stats_out=stats_on
             )
             self.assertEqual(stats_on["concise_targets_applied"], 2)
+            self.assertEqual(len(exs_on), 3)
             self.assertIn("[mem:1] bike", [e["answer"] for e in exs_on])
             self.assertIn("[mem:2] Walloon", [e["answer"] for e in exs_on])
             self.assertIn(
                 "I cannot determine the answer because no evidence is available.",
                 [e["answer"] for e in exs_on],
             )
+            stats_up = {}
+            exs_up = t_mkv.build_mongrel_kv_sft_examples(
+                [p], concise_answer_targets=True, concise_target_upsample=4, stats_out=stats_up
+            )
+            self.assertEqual(stats_up["concise_targets_applied"], 2)
+            self.assertEqual(len(exs_up), 9)  # 2*4 + 1 abstain
+            with self.assertRaises(ValueError):
+                t_mkv.build_mongrel_kv_sft_examples([p], concise_target_upsample=0)
             self.assertIn(
                 "--concise-answer-targets",
                 [a.option_strings[0] for a in t_mkv.build_arg_parser()._actions if a.option_strings],

@@ -383,9 +383,14 @@ def build_mongrel_kv_sft_examples(
     max_examples: Optional[int] = None,
     seed: int = 42,
     concise_answer_targets: bool = False,
+    concise_target_upsample: int = 1,
     stats_out: Optional[Dict[str, int]] = None,
 ) -> List[Dict[str, str]]:
     """Load and deterministically mix Approach 1 SFT + optional counterfactual rows."""
+    if concise_target_upsample < 1 or concise_target_upsample > 8:
+        raise ValueError(
+            f"concise_target_upsample must be in 1..=8 (got {concise_target_upsample})"
+        )
     rng = random.Random(seed)
     sft_rows: List[Dict[str, str]] = []
     concise_applied = 0
@@ -398,9 +403,13 @@ def build_mongrel_kv_sft_examples(
                     if changed:
                         ex["answer"] = new_ans
                         concise_applied += 1
+                        for _ in range(concise_target_upsample):
+                            sft_rows.append(dict(ex))
+                        continue
                 sft_rows.append(ex)
     if stats_out is not None:
         stats_out["concise_targets_applied"] = concise_applied
+        stats_out["concise_target_upsample"] = concise_target_upsample
     rng.shuffle(sft_rows)
 
     cf_rows: List[Dict[str, str]] = []
@@ -1525,6 +1534,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     cf_train = Path(args.cf_train_data) if args.cf_train_data else None
     cf_bank = Path(args.cf_bank_data) if args.cf_bank_data else None
     concise_answer_targets = bool(getattr(args, "concise_answer_targets", False))
+    concise_target_upsample = int(getattr(args, "concise_target_upsample", 1) or 1)
     sft_build_stats: Dict[str, int] = {}
     examples = build_mongrel_kv_sft_examples(
         sft_paths=sft_paths,
@@ -1534,6 +1544,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         max_examples=args.max_examples,
         seed=args.seed,
         concise_answer_targets=concise_answer_targets,
+        concise_target_upsample=concise_target_upsample,
         stats_out=sft_build_stats,
     )
     concise_targets_applied = int(sft_build_stats.get("concise_targets_applied", 0))
@@ -1541,7 +1552,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         raise RuntimeError("No valid training examples extracted for MongrelKV LoRA SFT.")
     print(
         f"[mkv-lora] Loaded {len(examples)} examples | scope={args.scope} layers={scope_layers}"
-        + (f" | concise_targets_applied={concise_targets_applied}" if concise_answer_targets else "")
+        + (
+            f" | concise_targets_applied={concise_targets_applied} (upsample={concise_target_upsample}x)"
+            if concise_answer_targets
+            else ""
+        )
     )
 
     tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=True)
@@ -2641,6 +2656,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "long_ans_anti_eos_weight": long_ans_anti_eos_weight,
         "distractor_page_dropout_prob": distractor_page_dropout_prob,
         "concise_answer_targets": concise_answer_targets,
+        "concise_target_upsample": concise_target_upsample,
         "concise_targets_applied": concise_targets_applied,
         "plain_doc_draws": plain_doc_draws,
         "anti_echo_applied": anti_echo_applied,
@@ -2825,6 +2841,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--long-ans-anti-eos-weight", type=float, default=0.0, help="Wave 9 T2 UL weight suppressing interior EOS on long gold answers (>=200 words) (default 0.0)")
     p.add_argument("--distractor-page-dropout-prob", type=float, default=0.0, help="Wave 9 T3 probability of dropping each uncited distractor [mem:ID] block on answerable training docs (default 0.0)")
     p.add_argument("--concise-answer-targets", action="store_true", default=False, help="Wave 10 opt-in: rewrite verbose SFT preambles (According to / Resolving conflicting facts) into canonical [mem:ID] <answer> during MongrelKV SFT only")
+    p.add_argument("--concise-target-upsample", type=int, default=1, help="Wave 10 opt-in: repeat rewritten concise preamble rows N times (1..8, default 1) so short warm-starts override learned preamble reflexes")
     p.add_argument("--lora-r", type=int, default=16)
     p.add_argument("--lora-alpha", type=int, default=32)
     p.add_argument("--lora-dropout", type=float, default=0.05)
