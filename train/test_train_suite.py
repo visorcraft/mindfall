@@ -11304,6 +11304,128 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertTrue(torch.isfinite(ul_short))
         self.assertGreater(float(ul_short.item()), 0.0)
 
+    def test_concise_answer_targets_canonicalization_and_counter(self) -> None:
+        """Wave 10 unit test: --concise-answer-targets strips only exact verbose preambles."""
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("torch not installed")
+        import train_approach2_mongrel_kv_lora as t_mkv
+
+        cases = [
+            (
+                "According to [mem:61084], the answer is: Edie Arkadyevitch called his children to come inside.",
+                "[mem:61084] Edie Arkadyevitch called his children to come inside.",
+                True,
+            ),
+            (
+                "According to [mem:42] (src/main.rs:L1-L20), the answer is: 9473",
+                "[mem:42] 9473",
+                True,
+            ),
+            (
+                "Resolving conflicting facts from [mem:61172], the latest valid answer is: Walloon",
+                "[mem:61172] Walloon",
+                True,
+            ),
+            (
+                "According to [mem:7], the latest valid answer is: cobalt",
+                "[mem:7] cobalt",
+                True,
+            ),
+            (
+                "[mem:61084] Edie Arkadyevitch called his children to come inside.",
+                "[mem:61084] Edie Arkadyevitch called his children to come inside.",
+                False,
+            ),
+            (
+                "I cannot determine the answer because no evidence is available.",
+                "I cannot determine the answer because no evidence is available.",
+                False,
+            ),
+            (
+                "The daemon listens on port 9473 [mem:12].",
+                "The daemon listens on port 9473 [mem:12].",
+                False,
+            ),
+            (
+                "According to [mem:9], the answer is:   ",
+                "According to [mem:9], the answer is:   ",
+                False,
+            ),
+        ]
+        for raw, exp_txt, exp_changed in cases:
+            got_txt, got_changed = t_mkv.canonicalize_concise_answer_target(raw)
+            self.assertEqual(got_txt, exp_txt, f"raw={raw!r}")
+            self.assertEqual(got_changed, exp_changed, f"raw={raw!r}")
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "sft.jsonl"
+            rows = [
+                {
+                    "messages": [
+                        {"role": "user", "content": "Q1?"},
+                        {
+                            "role": "assistant",
+                            "content": (
+                                '<mem_query mode="hybrid">Q1</mem_query>\n'
+                                '<mem_result count="1">[mem:1] bike [/mem:1]</mem_result>\n'
+                                "According to [mem:1], the answer is: bike\n<mem_noop/>"
+                            ),
+                        },
+                    ]
+                },
+                {
+                    "messages": [
+                        {"role": "user", "content": "Q2?"},
+                        {
+                            "role": "assistant",
+                            "content": (
+                                '<mem_query mode="hybrid">Q2</mem_query>\n'
+                                '<mem_result count="1">[mem:2] Walloon [/mem:2]</mem_result>\n'
+                                "Resolving conflicting facts from [mem:2], the latest valid answer is: Walloon\n<mem_noop/>"
+                            ),
+                        },
+                    ]
+                },
+                {
+                    "messages": [
+                        {"role": "user", "content": "Q3?"},
+                        {
+                            "role": "assistant",
+                            "content": (
+                                '<mem_query mode="hybrid">Q3</mem_query>\n'
+                                '<mem_result count="0"></mem_result>\n'
+                                "I cannot determine the answer because no evidence is available.\n<mem_noop/>"
+                            ),
+                        },
+                    ]
+                },
+            ]
+            p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            stats_off = {}
+            exs_off = t_mkv.build_mongrel_kv_sft_examples(
+                [p], concise_answer_targets=False, stats_out=stats_off
+            )
+            self.assertEqual(stats_off["concise_targets_applied"], 0)
+            self.assertTrue(any("According to [mem:1]" in e["answer"] for e in exs_off))
+
+            stats_on = {}
+            exs_on = t_mkv.build_mongrel_kv_sft_examples(
+                [p], concise_answer_targets=True, stats_out=stats_on
+            )
+            self.assertEqual(stats_on["concise_targets_applied"], 2)
+            self.assertIn("[mem:1] bike", [e["answer"] for e in exs_on])
+            self.assertIn("[mem:2] Walloon", [e["answer"] for e in exs_on])
+            self.assertIn(
+                "I cannot determine the answer because no evidence is available.",
+                [e["answer"] for e in exs_on],
+            )
+            self.assertIn(
+                "--concise-answer-targets",
+                [a.option_strings[0] for a in t_mkv.build_arg_parser()._actions if a.option_strings],
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

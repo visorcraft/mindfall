@@ -1110,7 +1110,7 @@ def greedy_generate_with_mongrel_kv(
             logits_row = apply_no_repeat_ngram_mask(logits_row, gen_ids, no_rep_n)
         if banned_prefixes:
             logits_row = apply_banned_prefix_mask(logits_row, gen_ids, banned_prefixes)
-        if logit_bias_fn is not None and gen_ids:
+        if logit_bias_fn is not None:
             biases = logit_bias_fn(gen_ids)
             if biases:
                 biased = logits_row.float().clone()

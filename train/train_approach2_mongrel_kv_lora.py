@@ -181,6 +181,40 @@ def compute_unlikelihood_term(torch_mod: Any, logits_row: Any, banned_token_ids:
     return -torch_mod.log(torch_mod.clamp(1.0 - banned_probs, min=1e-6)).mean()
 
 
+_CONCISE_PREAMBLE_PATTERNS = (
+    re.compile(
+        r"^\s*According to (\[mem:\d+\])(?:\s*\([^)]{1,160}\))?,\s*the answer is:\s*(.+)$",
+        re.S | re.I,
+    ),
+    re.compile(
+        r"^\s*Resolving conflicting facts from (\[mem:\d+\]),\s*the latest valid answer is:\s*(.+)$",
+        re.S | re.I,
+    ),
+    re.compile(
+        r"^\s*According to (\[mem:\d+\]),\s*the latest valid answer is:\s*(.+)$",
+        re.S | re.I,
+    ),
+)
+
+
+def canonicalize_concise_answer_target(answer: str) -> Tuple[str, bool]:
+    """Strip exact verbose SFT preambles into canonical `[mem:ID] <answer>` form.
+
+    Leaves abstentions, already-concise `[mem:ID] <answer>` outputs, and arbitrary
+    prose untouched (`changed=False`), and never returns an empty answer.
+    """
+    if not answer or not answer.strip():
+        return answer, False
+    for pat in _CONCISE_PREAMBLE_PATTERNS:
+        m = pat.match(answer)
+        if m:
+            cite = m.group(1)
+            rest = m.group(2).strip()
+            if rest:
+                return f"{cite} {rest}", True
+    return answer, False
+
+
 def _extract_from_sft_row(row: Dict[str, Any]) -> Optional[Dict[str, str]]:
     """Extract `(question, doc_txt, answer)` using protocol-aware `<mem_result>` span parsing (P1-09)."""
     user_txt = ""
@@ -348,15 +382,25 @@ def build_mongrel_kv_sft_examples(
     cf_mix_ratio: float = 0.15,
     max_examples: Optional[int] = None,
     seed: int = 42,
+    concise_answer_targets: bool = False,
+    stats_out: Optional[Dict[str, int]] = None,
 ) -> List[Dict[str, str]]:
     """Load and deterministically mix Approach 1 SFT + optional counterfactual rows."""
     rng = random.Random(seed)
     sft_rows: List[Dict[str, str]] = []
+    concise_applied = 0
     for p in sft_paths:
         for row in iter_jsonl(p):
             ex = _extract_from_sft_row(row)
             if ex is not None:
+                if concise_answer_targets:
+                    new_ans, changed = canonicalize_concise_answer_target(ex["answer"])
+                    if changed:
+                        ex["answer"] = new_ans
+                        concise_applied += 1
                 sft_rows.append(ex)
+    if stats_out is not None:
+        stats_out["concise_targets_applied"] = concise_applied
     rng.shuffle(sft_rows)
 
     cf_rows: List[Dict[str, str]] = []
@@ -1480,6 +1524,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     sft_paths = [Path(p) for p in args.train_data]
     cf_train = Path(args.cf_train_data) if args.cf_train_data else None
     cf_bank = Path(args.cf_bank_data) if args.cf_bank_data else None
+    concise_answer_targets = bool(getattr(args, "concise_answer_targets", False))
+    sft_build_stats: Dict[str, int] = {}
     examples = build_mongrel_kv_sft_examples(
         sft_paths=sft_paths,
         cf_train_path=cf_train,
@@ -1487,10 +1533,16 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         cf_mix_ratio=args.cf_mix_ratio,
         max_examples=args.max_examples,
         seed=args.seed,
+        concise_answer_targets=concise_answer_targets,
+        stats_out=sft_build_stats,
     )
+    concise_targets_applied = int(sft_build_stats.get("concise_targets_applied", 0))
     if not examples:
         raise RuntimeError("No valid training examples extracted for MongrelKV LoRA SFT.")
-    print(f"[mkv-lora] Loaded {len(examples)} examples | scope={args.scope} layers={scope_layers}")
+    print(
+        f"[mkv-lora] Loaded {len(examples)} examples | scope={args.scope} layers={scope_layers}"
+        + (f" | concise_targets_applied={concise_targets_applied}" if concise_answer_targets else "")
+    )
 
     tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=True)
     if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
@@ -2588,6 +2640,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "short_qa_eos_weight": short_qa_eos_weight,
         "long_ans_anti_eos_weight": long_ans_anti_eos_weight,
         "distractor_page_dropout_prob": distractor_page_dropout_prob,
+        "concise_answer_targets": concise_answer_targets,
+        "concise_targets_applied": concise_targets_applied,
         "plain_doc_draws": plain_doc_draws,
         "anti_echo_applied": anti_echo_applied,
         "anti_bare_cite_applied": anti_bare_cite_applied,
@@ -2770,6 +2824,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--short-qa-eos-weight", type=float, default=0.0, help="Wave 9 T2 UL weight suppressing top-8 non-EOS continuations at final EOS on short gold answers (1..20 words) when p(EOS) < 0.5 (default 0.0)")
     p.add_argument("--long-ans-anti-eos-weight", type=float, default=0.0, help="Wave 9 T2 UL weight suppressing interior EOS on long gold answers (>=200 words) (default 0.0)")
     p.add_argument("--distractor-page-dropout-prob", type=float, default=0.0, help="Wave 9 T3 probability of dropping each uncited distractor [mem:ID] block on answerable training docs (default 0.0)")
+    p.add_argument("--concise-answer-targets", action="store_true", default=False, help="Wave 10 opt-in: rewrite verbose SFT preambles (According to / Resolving conflicting facts) into canonical [mem:ID] <answer> during MongrelKV SFT only")
     p.add_argument("--lora-r", type=int, default=16)
     p.add_argument("--lora-alpha", type=int, default=32)
     p.add_argument("--lora-dropout", type=float, default=0.05)
