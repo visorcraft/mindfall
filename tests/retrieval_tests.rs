@@ -38,6 +38,7 @@ fn make_mem(
         valid_to_ts,
         ingested_at: valid_from_ts,
         superseded_by: None,
+        trust_ring: Default::default(),
     }
 }
 

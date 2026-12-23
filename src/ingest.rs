@@ -483,6 +483,7 @@ where
                 valid_to_ts: VALID_OPEN_END,
                 ingested_at: now_ns,
                 superseded_by: None,
+                trust_ring: Default::default(),
             });
         }
         store.insert_memory_batch(&batch_inputs)?;
@@ -526,6 +527,7 @@ where
                 valid_to_ts: VALID_OPEN_END,
                 ingested_at: now_ns,
                 superseded_by: None,
+                trust_ring: Default::default(),
             };
             store.supersede_memory(old.id, &replacement, now_ns)?;
             mutated_memory_ids.push(old.id);
@@ -558,6 +560,7 @@ where
             valid_to_ts: VALID_OPEN_END,
             ingested_at: now_ns,
             superseded_by: None,
+            trust_ring: Default::default(),
         };
         store.supersede_memory(old.id, &replacement, now_ns)?;
         mutated_memory_ids.push(old.id);
@@ -947,6 +950,7 @@ pub fn sync_repo_structural_with_edges(
                 valid_to_ts: VALID_OPEN_END,
                 ingested_at: now_ns,
                 superseded_by: None,
+                trust_ring: Default::default(),
             })?;
             file_node_ids.insert(rel_str, fid);
         }
@@ -1033,6 +1037,7 @@ pub fn sync_repo_structural_with_edges(
                 valid_to_ts: VALID_OPEN_END,
                 ingested_at: now_ns,
                 superseded_by: None,
+                trust_ring: Default::default(),
             };
             if let Some(prev) = prev_opt {
                 store.supersede_memory(prev.id, &input, now_ns)?;

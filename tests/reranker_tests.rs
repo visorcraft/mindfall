@@ -111,6 +111,7 @@ fn mem_query_symbols_attr_stage2_rerank_and_parent_window_expansion() {
                 valid_to_ts: VALID_OPEN_END,
                 ingested_at: 100,
                 superseded_by: None,
+                trust_ring: Default::default(),
             })
             .unwrap();
     }
@@ -216,6 +217,7 @@ fn speculative_prefetch_fuses_candidates_and_never_resurrects_superseded_memorie
                 valid_to_ts: VALID_OPEN_END,
                 ingested_at: 100,
                 superseded_by: None,
+                trust_ring: Default::default(),
             })
             .unwrap();
     }
@@ -344,6 +346,7 @@ fn two_hop_low_confidence_hint_and_idle_consolidation_preserve_provenance() {
                 valid_to_ts: VALID_OPEN_END,
                 ingested_at: 100 + id,
                 superseded_by: None,
+                trust_ring: Default::default(),
             })
             .unwrap();
     }
@@ -438,6 +441,7 @@ fn consolidate_episodes_preserves_unique_hard_literals_without_reembedding() {
                     valid_to_ts: VALID_OPEN_END,
                     ingested_at: 100 + next_id,
                     superseded_by: None,
+                    trust_ring: Default::default(),
                 })
                 .unwrap();
             next_id += 1;
@@ -481,6 +485,7 @@ fn consolidate_episodes_preserves_unique_hard_literals_without_reembedding() {
                 valid_to_ts: VALID_OPEN_END,
                 ingested_at: 100 + id,
                 superseded_by: None,
+                trust_ring: Default::default(),
             })
             .unwrap();
     }
@@ -541,6 +546,7 @@ fn consolidate_episodes_preserves_unique_hard_literals_without_reembedding() {
                 valid_to_ts: VALID_OPEN_END,
                 ingested_at: 100 + id,
                 superseded_by: None,
+                trust_ring: Default::default(),
             })
             .unwrap();
     }
@@ -580,6 +586,7 @@ fn consolidate_episodes_preserves_unique_hard_literals_without_reembedding() {
                 valid_to_ts: VALID_OPEN_END,
                 ingested_at: 100 + id,
                 superseded_by: None,
+                trust_ring: Default::default(),
             })
             .unwrap();
     }
@@ -687,6 +694,7 @@ fn sprint1_opt_in_stage2_prefetch_invariance_and_exact_mode() {
                 valid_to_ts: VALID_OPEN_END,
                 ingested_at: 100,
                 superseded_by: None,
+                trust_ring: Default::default(),
             })
             .unwrap();
     }
@@ -838,6 +846,7 @@ fn sprint1_fresh_read_parity_source_attributed_parent_window_and_compact_evidenc
                 valid_to_ts: vt,
                 ingested_at: vf,
                 superseded_by: None,
+                trust_ring: Default::default(),
             })
             .unwrap();
     }
@@ -965,6 +974,7 @@ fn sprint1_regression_matrix_candidate_limits_from_cells_fail_closed_and_as_of_r
                     valid_to_ts: VALID_OPEN_END,
                     ingested_at: 1_000,
                     superseded_by: None,
+                    trust_ring: Default::default(),
                 })
                 .unwrap();
         }
@@ -988,6 +998,7 @@ fn sprint1_regression_matrix_candidate_limits_from_cells_fail_closed_and_as_of_r
                     valid_to_ts: VALID_OPEN_END,
                     ingested_at: 2_000,
                     superseded_by: None,
+                    trust_ring: Default::default(),
                 },
                 2_000,
             )

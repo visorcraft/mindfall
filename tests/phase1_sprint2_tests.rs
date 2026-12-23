@@ -52,6 +52,7 @@ fn insert_mem(
             valid_to_ts: vt,
             ingested_at: vf,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
 }
@@ -1022,6 +1023,7 @@ fn p111_canary_pinned_snapshot_isolates_concurrent_supersession() {
         valid_to_ts: VALID_OPEN_END,
         ingested_at: 200,
         superseded_by: None,
+        trust_ring: Default::default(),
     };
     store
         .supersede_memory(10, &replacement, 200)
@@ -1259,6 +1261,7 @@ fn p111_canary_auto_pin_barrier_concurrency() {
             valid_to_ts: VALID_OPEN_END,
             ingested_at: 200,
             superseded_by: None,
+            trust_ring: Default::default(),
         };
         let _ = s_bg.supersede_memory(101, &rep, 200);
     });
@@ -1450,6 +1453,7 @@ fn p13_ledger_failure_after_commit_still_enforces_retire_cap_and_refreshes_snaps
                 valid_to_ts: VALID_OPEN_END,
                 ingested_at: 100,
                 superseded_by: None,
+                trust_ring: Default::default(),
             })
             .unwrap();
         ids.push(id);
@@ -1578,6 +1582,7 @@ fn p13_atomic_outbox_write_and_hmac_crash_recovery() {
                     valid_to_ts: VALID_OPEN_END,
                     ingested_at: 500,
                     superseded_by: None,
+                    trust_ring: Default::default(),
                 },
                 Some(&receipt),
             )
@@ -1733,6 +1738,7 @@ fn p13_append_before_head_recovery_and_digest_mismatch_fail_closed() {
                 valid_to_ts: VALID_OPEN_END,
                 ingested_at: 20,
                 superseded_by: None,
+                trust_ring: Default::default(),
             },
             Some(&receipt),
         )
@@ -1794,6 +1800,7 @@ fn p13_append_before_head_recovery_and_digest_mismatch_fail_closed() {
                 valid_to_ts: VALID_OPEN_END,
                 ingested_at: 30,
                 superseded_by: None,
+                trust_ring: Default::default(),
             },
             Some(&bad_receipt),
         )
@@ -1853,6 +1860,7 @@ fn p2_01_02_outbox_id_allocated_in_mutation_lock_and_untrusted_principal_fails_c
         valid_to_ts: VALID_OPEN_END,
         ingested_at: 100,
         superseded_by: None,
+        trust_ring: Default::default(),
     };
     store
         .insert_memory_with_outbox(&m1, Some(&make_deferred_receipt("t1", 1, "write", b"w1")))
@@ -1916,6 +1924,7 @@ fn p2_01_02_outbox_id_allocated_in_mutation_lock_and_untrusted_principal_fails_c
             valid_to_ts: VALID_OPEN_END,
             ingested_at: 200,
             superseded_by: None,
+            trust_ring: Default::default(),
         },
         Some(&make_deferred_receipt("t2", 1, "write", b"wb")),
     );
@@ -1942,6 +1951,7 @@ fn p2_01_02_outbox_id_allocated_in_mutation_lock_and_untrusted_principal_fails_c
             valid_to_ts: VALID_OPEN_END,
             ingested_at: 210,
             superseded_by: None,
+            trust_ring: Default::default(),
         },
         Some(&explicit),
     );

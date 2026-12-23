@@ -691,6 +691,7 @@ fn p66_archive_and_query_media_cli_redaction_auth_and_header_guard() {
                 valid_to_ts: mindfall::schema::VALID_OPEN_END,
                 ingested_at: 100 + i,
                 superseded_by: None,
+                trust_ring: Default::default(),
             })
             .unwrap();
     }

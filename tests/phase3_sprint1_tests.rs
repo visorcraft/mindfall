@@ -33,6 +33,7 @@ fn make_input(id: i64, sym: &str, content: &str, emb: &HashEmbeddingProvider) ->
         valid_to_ts: VALID_OPEN_END,
         ingested_at: 100,
         superseded_by: None,
+        trust_ring: Default::default(),
     }
 }
 

@@ -153,6 +153,7 @@ pub fn archive_multimodal_evidence(
         valid_to_ts: VALID_OPEN_END,
         ingested_at: input.captured_at_ns,
         superseded_by: None,
+        trust_ring: Default::default(),
     };
     store.insert_memory(&rec)?;
 

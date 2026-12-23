@@ -190,9 +190,9 @@ pub use sovereign::{
     OfflineJournalEntry, ReconcileConflict, ReconcileReport, RedactionReport,
 };
 pub use store::{
-    validate_repo_slug, ConflictKind, MemoryInput, MemoryRecord, MindfallSearch, MindfallStore,
-    MutationConflict, RepoRecord, RepoRegistration, TurnSnapshot, EMBEDDER_FP_FILENAME,
-    ID_SEQ_FILENAME,
+    validate_repo_slug, ConflictKind, MemoryInput, MemoryRecord, MemoryTrustRing, MindfallSearch,
+    MindfallStore, MutationConflict, RepoRecord, RepoRegistration, TurnSnapshot,
+    EMBEDDER_FP_FILENAME, ID_SEQ_FILENAME,
 };
 pub use structural::{
     certify_exact_atom_coverage, plan_selectivity_order, score_structural_candidates,

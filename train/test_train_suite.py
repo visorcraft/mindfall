@@ -11106,6 +11106,99 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             ("abstain", "auth_rejected_abstain", "deterministic_auth_rejected"),
         )
 
+        # 6. Opt-in sliding-window multi-hit front-gate reader (<=208 tok per wrapped window):
+        # discovers literal at token ~300 of hit #1 AND literal inside hit #2, picks highest best_span_prob.
+        wm_ns: Dict[str, Any] = {
+            "Optional": Optional,
+            "Dict": Dict,
+            "Any": Any,
+            "List": List,
+            "Sequence": Sequence,
+            "Tuple": Tuple,
+            "run_front_gate_single": None,
+        }
+        for fn_nm in ("_slice_doc_windows_for_reader", "run_front_gate_windowed_multihit"):
+            nd = next(n for n in p57_tree.body if isinstance(n, ast.FunctionDef) and n.name == fn_nm)
+            exec(compile(ast.Module(body=[nd], type_ignores=[]), f"<p57_{fn_nm}>", "exec"), wm_ns)
+
+        class _WsTok:
+            def __call__(self, text: str, add_special_tokens: bool = False, return_offsets_mapping: bool = False):
+                ids: List[int] = []
+                offs: List[Tuple[int, int]] = []
+                for m in _re.finditer(r"\S+", text):
+                    ids.append(len(ids) + 1)
+                    offs.append((m.start(), m.end()))
+                return {"input_ids": ids, "offset_mapping": offs} if return_offsets_mapping else {"input_ids": ids}
+
+        ws_tok = _WsTok()
+        long_hit1 = " ".join(f"w{i}" for i in range(300)) + " COBALT-XR7729 " + " ".join(f"t{i}" for i in range(40))
+        hit2 = "secondary chunk containing TITAN-9988 value"
+        seen_wrapped_lens: List[int] = []
+
+        def _fake_gate(**kw):
+            w_doc = f"[meta tenant={kw['doc_tenant']} status={kw['doc_status']}]\n{kw['doc_text']}"
+            w_len = len(ws_tok(w_doc)["input_ids"])
+            seen_wrapped_lens.append(w_len)
+            if "TITAN-9988" in kw["doc_text"]:
+                return {
+                    "gate_authorized": True, "literal_confident": True, "literal_span": "TITAN-9988",
+                    "null_prob": 0.02, "best_span_prob": 0.94, "best_span_margin": 0.80,
+                    "reader_input_tokens": w_len, "reader_truncated": w_len > 208,
+                    "selected_span_start": 3, "selected_span_end": 4, "gate_latency_ms": 1.2,
+                }
+            if "COBALT-XR7729" in kw["doc_text"]:
+                return {
+                    "gate_authorized": True, "literal_confident": True, "literal_span": "COBALT-XR7729",
+                    "null_prob": 0.05, "best_span_prob": 0.88, "best_span_margin": 0.70,
+                    "reader_input_tokens": w_len, "reader_truncated": w_len > 208,
+                    "selected_span_start": 5, "selected_span_end": 6, "gate_latency_ms": 1.0,
+                }
+            return {
+                "gate_authorized": False, "literal_confident": False, "literal_span": "",
+                "null_prob": 0.95, "best_span_prob": 0.04, "best_span_margin": 0.0,
+                "reader_input_tokens": w_len, "reader_truncated": w_len > 208,
+                "selected_span_start": -1, "selected_span_end": -1, "gate_latency_ms": 0.8,
+            }
+
+        # (a) Token 300 of hit #1 discovered with stride=128 and every wrapped window <= 208 tokens.
+        r1 = wm_ns["run_front_gate_windowed_multihit"](
+            question="token?", req_tenant=1, hits=[{"content": long_hit1, "tenant_id": 1, "state": "active"}],
+            tokenizer=ws_tok, base_model=None, embed_layer=None, emulator=None, reader=None, device="cpu",
+            window_stride=128, max_hits=1, single_gate_fn=_fake_gate,
+        )
+        self.assertTrue(r1["literal_confident"])
+        self.assertEqual(r1["literal_span"], "COBALT-XR7729")
+        self.assertGreaterEqual(r1["windows_evaluated"], 2)
+        self.assertTrue(all(x <= 208 for x in seen_wrapped_lens))
+
+        # (b) Multi-hit (max_hits=2): hit #2 higher best_span_prob (0.94 > 0.88) wins.
+        r2 = wm_ns["run_front_gate_windowed_multihit"](
+            question="token?", req_tenant=1,
+            hits=[{"content": long_hit1, "tenant_id": 1, "state": "active"}, {"content": hit2, "tenant_id": 1, "state": "active"}],
+            tokenizer=ws_tok, base_model=None, embed_layer=None, emulator=None, reader=None, device="cpu",
+            window_stride=128, max_hits=2, single_gate_fn=_fake_gate,
+        )
+        self.assertEqual(r2["literal_span"], "TITAN-9988")
+        self.assertEqual(r2["selected_hit_idx"], 1)
+
+        # (c) CLI defaults preserve existing single-doc 208 path.
+        self.assertIn('"--literal-window-stride", type=int, default=0', p57_src)
+        self.assertIn('"--literal-max-hits", type=int, default=1', p57_src)
+
+        # (d) Missing tenant_id or state fails closed inside the windowed helper.
+        for bad_hit in (
+            {"content": hit2, "state": "active"},
+            {"content": hit2, "tenant_id": 1},
+            {"content": hit2, "tenant_id": 1, "state": ""},
+        ):
+            rb = wm_ns["run_front_gate_windowed_multihit"](
+                question="token?", req_tenant=1, hits=[bad_hit],
+                tokenizer=ws_tok, base_model=None, embed_layer=None, emulator=None, reader=None, device="cpu",
+                window_stride=128, max_hits=1, single_gate_fn=_fake_gate,
+            )
+            self.assertFalse(rb["gate_authorized"])
+            self.assertFalse(rb["literal_confident"])
+
     def test_phase_c_wave9_counterfactual_bare_cite_anti_refusal_and_length_eos_torch(self) -> None:
         """Torch-gated Wave 9 unit test: counterfactual bare-cite UL, T1 anti-refusal (skipping tok 0), T2 EOS."""
         try:

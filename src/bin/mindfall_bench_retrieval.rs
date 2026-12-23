@@ -259,6 +259,7 @@ fn ingest_store(
                 valid_to_ts: row.valid_to_ts,
                 ingested_at: row.ingested_at,
                 superseded_by: row.superseded_by,
+                trust_ring: Default::default(),
             });
         }
         if !batch.is_empty() {
@@ -342,6 +343,7 @@ fn ingest_store_bm25(
                 valid_to_ts: row.valid_to_ts,
                 ingested_at: row.ingested_at,
                 superseded_by: row.superseded_by,
+                trust_ring: Default::default(),
             });
         }
         if !batch.is_empty() {
@@ -769,9 +771,16 @@ fn pack_tiered_excerpt(
     n_hits: usize,
     total_budget: usize,
     budget_left: &mut usize,
+    use_sharp_caps: bool,
 ) -> String {
     const TIER_CAPS: &[usize] = &[520, 460, 220, 180, 140, 120, 100, 100];
-    let tier_cap = TIER_CAPS.get(rank_idx).copied().unwrap_or(100);
+    const SHARP_TIER_CAPS: &[usize] = &[640, 560, 480, 360, 280];
+    let caps = if use_sharp_caps && n_hits <= 5 {
+        SHARP_TIER_CAPS
+    } else {
+        TIER_CAPS
+    };
+    let tier_cap = caps.get(rank_idx).copied().unwrap_or(100);
     let remaining_after = n_hits.saturating_sub(rank_idx + 1);
     let reserve_tail = remaining_after.saturating_mul(72);
     let max_allowed = budget_left.saturating_sub(reserve_tail).max(64);
@@ -784,6 +793,60 @@ fn pack_tiered_excerpt(
     let used = approx_tokens(&excerpt);
     *budget_left = budget_left.saturating_sub(used);
     excerpt
+}
+
+fn is_code_or_identifier_symbol(sym: &str) -> bool {
+    sym.len() >= 4
+        && (sym.contains('_')
+            || sym.contains("::")
+            || sym.contains('/')
+            || sym.contains('.')
+            || sym.contains('-')
+            || sym.chars().any(|c| c.is_ascii_digit())
+            || (sym.chars().any(|c| c.is_ascii_lowercase())
+                && sym.chars().skip(1).any(|c| c.is_ascii_uppercase())))
+}
+
+fn should_prune_sharp_top_k(
+    query: &str,
+    ranked: &[(i64, f64)],
+    corpus_by_id: &HashMap<i64, &CorpusRow>,
+    sharp_top_k: usize,
+) -> bool {
+    if sharp_top_k == 0 || ranked.len() <= sharp_top_k || query.len() >= 600 {
+        return false;
+    }
+    let syms: HashSet<String> = extract_exact_symbols(query)
+        .into_iter()
+        .filter(|s| is_code_or_identifier_symbol(s))
+        .collect();
+    if syms.is_empty() {
+        return false;
+    }
+    let top3: Vec<&CorpusRow> = ranked
+        .iter()
+        .take(3)
+        .filter_map(|(id, _)| corpus_by_id.get(id).copied())
+        .collect();
+    let exact_syms_in_top3 = syms
+        .iter()
+        .filter(|sym| {
+            top3.iter().any(|rec| {
+                rec.content.contains(sym.as_str()) || rec.symbol_path.contains(sym.as_str())
+            })
+        })
+        .count();
+    if exact_syms_in_top3 == 0 {
+        return false;
+    }
+    let margin_ok = if ranked.len() >= 4 {
+        let s0 = ranked[0].1;
+        let s3 = ranked[3].1;
+        (s0 - s3) / s0.max(1e-9) >= 0.08
+    } else {
+        false
+    };
+    exact_syms_in_top3 >= 2 || margin_ok
 }
 
 fn alnum_tokens_set(s: &str) -> HashSet<String> {
@@ -857,6 +920,7 @@ fn main() {
     let mut max_chunks_per_doc: Option<usize> = None;
     let mut persona_prior_weight: f64 = 0.0;
     let mut tiered_budget: Option<usize> = None;
+    let mut sharp_top_k: usize = 0;
 
     let mut i = 1;
     while i < args.len() {
@@ -960,6 +1024,14 @@ fn main() {
             "--tiered-budget" => {
                 i += 1;
                 tiered_budget = Some(args[i].parse().expect("invalid --tiered-budget"));
+            }
+            "--sharp-top-k" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --sharp-top-k");
+                    process::exit(2);
+                }
+                sharp_top_k = args[i].parse().expect("invalid --sharp-top-k");
             }
             other => {
                 eprintln!("unknown arg: {other}");
@@ -1222,6 +1294,13 @@ fn main() {
                     .take(export_top_k)
                     .collect(),
             };
+            let sharp_pruned =
+                should_prune_sharp_top_k(&q.query_text, &ranked_pairs, &corpus_by_id, sharp_top_k);
+            let ranked_pairs: Vec<(i64, f64)> = if sharp_pruned {
+                ranked_pairs.into_iter().take(sharp_top_k).collect()
+            } else {
+                ranked_pairs
+            };
             let retrieval_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let mut hit_ids = Vec::with_capacity(ranked_pairs.len());
             let mut hits = Vec::with_capacity(ranked_pairs.len());
@@ -1239,6 +1318,7 @@ fn main() {
                             n_ranked,
                             total_b,
                             &mut tier_budget_left,
+                            sharp_pruned,
                         )
                     } else {
                         match compact_hit_tokens {
@@ -1471,6 +1551,7 @@ fn main() {
             "max_chunks_per_doc": max_chunks_per_doc,
             "persona_prior_weight": persona_prior_weight,
             "tiered_budget": tiered_budget,
+            "sharp_top_k": sharp_top_k,
             "queries": queries.len(),
             "top_k": export_top_k,
             "compact_hit_tokens": compact_hit_tokens,
@@ -1995,11 +2076,11 @@ mod tests {
     fn tiered_packer_respects_2048_budget_and_keeps_top_rank_full() {
         let top_doc = "theorem foo_bar := by\n".repeat(40); // ~160 tokens < 520 cap
         let mut left = 2048 - (16 + 24 * 8);
-        let out0 = pack_tiered_excerpt(&top_doc, "theorem foo_bar", 0, 8, 2048, &mut left);
+        let out0 = pack_tiered_excerpt(&top_doc, "theorem foo_bar", 0, 8, 2048, &mut left, false);
         assert_eq!(out0, top_doc);
         for idx in 1..8 {
             let long_doc = "filler line with words and tokens here.\n".repeat(100);
-            let _ = pack_tiered_excerpt(&long_doc, "words", idx, 8, 2048, &mut left);
+            let _ = pack_tiered_excerpt(&long_doc, "words", idx, 8, 2048, &mut left, false);
         }
         assert!(left <= 2048);
     }
@@ -2011,5 +2092,80 @@ mod tests {
         assert!(ans_rec.unwrap() >= 0.5);
         assert_eq!(sym_h, 1);
         assert_eq!(sym_t, 2);
+    }
+
+    #[test]
+    fn sharp_top_k_triggers_for_short_symbol_query_and_skips_long_or_nl_query() {
+        let rows = [
+            CorpusRow {
+                content: "fn alpha_beta_gamma() { delta_eps(); }".into(),
+                ..mk_row(1, "src/lib.rs")
+            },
+            mk_row(2, "src/a.rs"),
+            mk_row(3, "src/b.rs"),
+            mk_row(4, "src/c.rs"),
+            mk_row(5, "src/d.rs"),
+            mk_row(6, "src/e.rs"),
+        ];
+        let by_id: HashMap<i64, &CorpusRow> = rows.iter().map(|r| (r.id, r)).collect();
+        let ranked = vec![
+            (1, 0.20),
+            (2, 0.18),
+            (3, 0.17),
+            (4, 0.16),
+            (5, 0.15),
+            (6, 0.14),
+        ];
+        // 2 exact symbols in top-3 -> triggers even with close RRF margin.
+        assert!(should_prune_sharp_top_k(
+            "where is alpha_beta_gamma calling delta_eps?",
+            &ranked,
+            &by_id,
+            5,
+        ));
+        // Long query (>= 600 chars) -> does not trigger.
+        let long_q = format!("alpha_beta_gamma delta_eps {}", "x ".repeat(320));
+        assert!(!should_prune_sharp_top_k(&long_q, &ranked, &by_id, 5));
+        // Natural-language query with no exact symbol match -> does not trigger.
+        assert!(!should_prune_sharp_top_k(
+            "what did the user say about dinner plans?",
+            &ranked,
+            &by_id,
+            5,
+        ));
+        // Single exact symbol + >= 0.08 top-to-4th RRF margin -> triggers.
+        let sharp_margin = vec![
+            (1, 0.20),
+            (2, 0.18),
+            (3, 0.17),
+            (4, 0.15),
+            (5, 0.14),
+            (6, 0.13),
+        ];
+        assert!(should_prune_sharp_top_k(
+            "explain alpha_beta_gamma",
+            &sharp_margin,
+            &by_id,
+            5,
+        ));
+    }
+
+    #[test]
+    fn tiered_packer_flows_freed_budget_into_top_ranks_when_sharp_pruned() {
+        let doc = "theorem foo_bar_baz := by simp\n".repeat(45); // ~349 tokens (> 220, <= 480)
+        let mut left_sharp = 2048 - (16 + 24 * 5);
+        let out_r2_sharp =
+            pack_tiered_excerpt(&doc, "foo_bar_baz", 2, 5, 2048, &mut left_sharp, true);
+        assert_eq!(out_r2_sharp, doc);
+
+        let mut left_unpruned_5 = 2048 - (16 + 24 * 5);
+        let out_r2_unpruned_5 =
+            pack_tiered_excerpt(&doc, "foo_bar_baz", 2, 5, 2048, &mut left_unpruned_5, false);
+        assert!(out_r2_unpruned_5.len() < doc.len());
+
+        let mut left_full = 2048 - (16 + 24 * 8);
+        let out_r2_full =
+            pack_tiered_excerpt(&doc, "foo_bar_baz", 2, 8, 2048, &mut left_full, false);
+        assert!(out_r2_full.len() < doc.len());
     }
 }

@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use crate::error::{MindfallError, Result};
 use crate::schema::{mem_col, MEMORIES_TABLE, VALID_OPEN_END};
 use crate::sovereign::redact_secrets;
-use crate::store::{MemoryInput, MemoryRecord, MindfallStore};
+use crate::store::{MemoryInput, MemoryRecord, MemoryTrustRing, MindfallStore};
 use crate::tokenizer::encode_boosted_sparse_terms;
 
 /// Trust tier assigned to persisted tool outputs (P2.13).
@@ -205,6 +205,7 @@ pub fn archive_tool_output(
             valid_to_ts: VALID_OPEN_END,
             ingested_at: input.finished_at_ns,
             superseded_by: None,
+            trust_ring: MemoryTrustRing::from(input.trust_level),
         };
         memory_ids.push(id);
         batch.push(rec);

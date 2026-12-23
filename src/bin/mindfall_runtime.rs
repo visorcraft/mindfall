@@ -417,7 +417,13 @@ struct CliArgs {
 }
 
 fn parse_args() -> Result<CliArgs, String> {
-    let mut args = std::env::args().skip(1);
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I>(mut args: I) -> Result<CliArgs, String>
+where
+    I: Iterator<Item = String>,
+{
     let mut cli = CliArgs {
         db: None,
         embedder_dir: std::env::var_os("MINDFALL_EMBEDDER_DIR")
@@ -1804,6 +1810,7 @@ fn run_bench_kv_turn(
         valid_to_ts: i64::MAX,
         ingested_at: now_ns,
         superseded_by: None,
+        trust_ring: Default::default(),
     })?;
 
     let page_store = MemoryPageStore::open(&page_dir)?;
@@ -3235,23 +3242,24 @@ fn parse_tool_invocation_json(
     })
 }
 
-type RuntimeKvAttachments = (
-    Option<Arc<Mutex<MongrelKvPageSession>>>,
-    Option<Arc<MemoryPageStore>>,
-    Option<TempDirGuard>,
-);
+struct RuntimeKvAttachments {
+    session: Option<Arc<Mutex<MongrelKvPageSession>>>,
+    page_store: Option<Arc<MemoryPageStore>>,
+    page_ref: Option<String>,
+    _temp_guard: Option<TempDirGuard>,
+}
+
+const DEFAULT_AUTO_KV_DECODED_CACHE_BYTES: usize = 512 * 1024 * 1024;
 
 fn build_runtime_kv_attachments(
     cli: &CliArgs,
+    db_path: &std::path::Path,
     store: &Arc<MindfallStore>,
     tenant_id: i64,
     repo_id: i64,
     now_ns: i64,
     max_decoded_cache_bytes: usize,
 ) -> mindfall::Result<RuntimeKvAttachments> {
-    if cli.kv_page.is_none() && cli.kv_page_dir.is_none() {
-        return Ok((None, None, None));
-    }
     if cli.kv_page.is_some() && cli.kv_page_dir.is_some() {
         return Err(mindfall::error::MindfallError::Validation(
             "--kv-page and --kv-page-dir cannot be combined".into(),
@@ -3262,6 +3270,46 @@ fn build_runtime_kv_attachments(
         .as_deref()
         .map(|v| read_hmac_key_env("--page-hmac-key-env", v))
         .transpose()?;
+
+    if cli.kv_page.is_none() && cli.kv_page_dir.is_none() {
+        if cli.tripi_server.is_some() {
+            let auto_dir = db_path.join("memory_pages");
+            if auto_dir.is_dir() {
+                let auto_cap = cli
+                    .kv_max_decoded_bytes
+                    .or_else(|| {
+                        cli.max_decoded_cache_mb
+                            .map(|mb| mb.saturating_mul(1024 * 1024))
+                    })
+                    .unwrap_or(DEFAULT_AUTO_KV_DECODED_CACHE_BYTES);
+                let page_store = Arc::new(MemoryPageStore::open(&auto_dir)?);
+                let mut sess = MongrelKvPageSession::new(
+                    WorkingSetBudget {
+                        max_bytes: auto_cap.max(1024 * 1024),
+                        max_entries: 64,
+                    },
+                    128,
+                    1_000_000.0,
+                )
+                .with_max_decoded_cache_bytes(auto_cap);
+                if hmac_key.is_some() {
+                    sess.set_hmac_key(hmac_key);
+                }
+                return Ok(RuntimeKvAttachments {
+                    session: Some(Arc::new(Mutex::new(sess))),
+                    page_store: Some(page_store),
+                    page_ref: None,
+                    _temp_guard: None,
+                });
+            }
+        }
+        return Ok(RuntimeKvAttachments {
+            session: None,
+            page_store: None,
+            page_ref: None,
+            _temp_guard: None,
+        });
+    }
 
     if let Some(ref page_dir) = cli.kv_page_dir {
         let page_store = Arc::new(MemoryPageStore::open(page_dir)?);
@@ -3277,7 +3325,12 @@ fn build_runtime_kv_attachments(
         if hmac_key.is_some() {
             sess.set_hmac_key(hmac_key);
         }
-        return Ok((Some(Arc::new(Mutex::new(sess))), Some(page_store), None));
+        return Ok(RuntimeKvAttachments {
+            session: Some(Arc::new(Mutex::new(sess))),
+            page_store: Some(page_store),
+            page_ref: None,
+            _temp_guard: None,
+        });
     }
 
     let mkkv_path = cli.kv_page.as_ref().expect("checked is_some above");
@@ -3319,6 +3372,7 @@ fn build_runtime_kv_attachments(
             valid_to_ts: i64::MAX,
             ingested_at: now_ns.max(100),
             superseded_by: None,
+            trust_ring: Default::default(),
         })?;
     }
 
@@ -3389,11 +3443,12 @@ fn build_runtime_kv_attachments(
     if hmac_key.is_some() {
         sess.set_hmac_key(hmac_key);
     }
-    Ok((
-        Some(Arc::new(Mutex::new(sess))),
-        Some(page_store),
-        Some(cleanup),
-    ))
+    Ok(RuntimeKvAttachments {
+        session: Some(Arc::new(Mutex::new(sess))),
+        page_store: Some(page_store),
+        page_ref: Some("cli_kv_page".into()),
+        _temp_guard: Some(cleanup),
+    })
 }
 
 fn dispatch_backend<B: LlamaBackend + 'static>(
@@ -5094,8 +5149,9 @@ fn main() {
         None
     };
 
-    let (kv_session, kv_page_store, _kv_temp_guard) = match build_runtime_kv_attachments(
+    let kv_attachments = match build_runtime_kv_attachments(
         &cli,
+        &db_path,
         &store,
         cfg.tenant_id,
         cfg.default_repo_id,
@@ -5108,6 +5164,10 @@ fn main() {
             process::exit(2);
         }
     };
+    let kv_session = kv_attachments.session;
+    let kv_page_store = kv_attachments.page_store;
+    let kv_page_ref = kv_attachments.page_ref;
+    let _kv_temp_guard = kv_attachments._temp_guard;
 
     if let Some(ref script) = cli.scripted {
         let backend = ScriptedLlamaBackend::from_script(script);
@@ -5116,6 +5176,7 @@ fn main() {
             .with_turn_ledger(runtime_turn_ledger)
             .with_kv_page_session(kv_session)
             .with_kv_page_store(kv_page_store)
+            .with_kv_page_ref(kv_page_ref)
             .with_kv_literal_hints(cli.literal_hints.clone());
         if let Err(e) = dispatch_backend(&cli, rt) {
             eprintln!("runtime error: {e}");
@@ -5174,6 +5235,7 @@ fn main() {
             .with_turn_ledger(runtime_turn_ledger)
             .with_kv_page_session(kv_session)
             .with_kv_page_store(kv_page_store)
+            .with_kv_page_ref(kv_page_ref)
             .with_kv_literal_hints(cli.literal_hints.clone());
         if let Err(e) = dispatch_backend(&cli, rt) {
             eprintln!("tripi-server runtime error: {e}");
@@ -5215,6 +5277,7 @@ fn main() {
             .with_turn_ledger(runtime_turn_ledger)
             .with_kv_page_session(kv_session)
             .with_kv_page_store(kv_page_store)
+            .with_kv_page_ref(kv_page_ref)
             .with_kv_literal_hints(cli.literal_hints.clone());
         if let Err(e) = dispatch_backend(&cli, rt) {
             eprintln!("tripi-cli runtime error: {e}");
@@ -5246,6 +5309,7 @@ fn main() {
                 .with_turn_ledger(runtime_turn_ledger)
                 .with_kv_page_session(kv_session)
                 .with_kv_page_store(kv_page_store)
+                .with_kv_page_ref(kv_page_ref)
                 .with_kv_literal_hints(cli.literal_hints.clone());
             if let Err(e) = dispatch_backend(&cli, rt) {
                 eprintln!("llama-ffi runtime error: {e}");
@@ -5401,5 +5465,84 @@ mod tests {
         );
         assert!(build_synthetic_mkkv_blob(MongrelKvScope::Donor23Only, "earlyq8", 32).is_err());
         assert!(build_synthetic_mkkv_blob(MongrelKvScope::Donor23Only, "lateq8", 32).is_err());
+    }
+
+    #[test]
+    fn auto_discovers_db_memory_pages_for_tripi_server() {
+        let dir = create_private_temp_dir("auto_kv_pages").unwrap();
+        let _guard = TempDirGuard(dir.clone());
+        let db_dir = dir.join("db");
+        let store = Arc::new(MindfallStore::create(&db_dir, 64).unwrap());
+
+        let mut cli = parse_args_from(
+            ["--tripi-server", "127.0.0.1:18000"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+
+        // Without <db_dir>/memory_pages, auto-discovery stays off.
+        let none_att = build_runtime_kv_attachments(
+            &cli,
+            &db_dir,
+            &store,
+            1,
+            1,
+            100,
+            DEFAULT_DECODED_CACHE_BYTES,
+        )
+        .unwrap();
+        assert!(none_att.session.is_none());
+        assert!(none_att.page_store.is_none());
+
+        // With <db_dir>/memory_pages present, --tripi-server auto-attaches with 512 MiB cap.
+        let pages_dir = db_dir.join("memory_pages");
+        std::fs::create_dir_all(&pages_dir).unwrap();
+        let auto_att = build_runtime_kv_attachments(
+            &cli,
+            &db_dir,
+            &store,
+            1,
+            1,
+            100,
+            DEFAULT_DECODED_CACHE_BYTES,
+        )
+        .unwrap();
+        assert!(auto_att.page_store.is_some());
+        assert!(auto_att.page_ref.is_none());
+        let sess = auto_att.session.unwrap();
+        assert_eq!(
+            sess.lock().unwrap().max_decoded_cache_bytes(),
+            512 * 1024 * 1024
+        );
+
+        // --kv-max-decoded-bytes overrides the 512 MiB auto-discovery default.
+        cli.kv_max_decoded_bytes = Some(64 * 1024 * 1024);
+        let override_att =
+            build_runtime_kv_attachments(&cli, &db_dir, &store, 1, 1, 100, 64 * 1024 * 1024)
+                .unwrap();
+        assert_eq!(
+            override_att
+                .session
+                .unwrap()
+                .lock()
+                .unwrap()
+                .max_decoded_cache_bytes(),
+            64 * 1024 * 1024
+        );
+
+        // Without --tripi-server, auto-discovery stays off.
+        cli.tripi_server = None;
+        let no_srv_att = build_runtime_kv_attachments(
+            &cli,
+            &db_dir,
+            &store,
+            1,
+            1,
+            100,
+            DEFAULT_DECODED_CACHE_BYTES,
+        )
+        .unwrap();
+        assert!(no_srv_att.session.is_none());
     }
 }

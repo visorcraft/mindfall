@@ -918,6 +918,7 @@ fn test_tripi_truncated_write_and_supersede_never_auto_close_at_eos() {
         valid_to_ts: i64::MAX,
         ingested_at: 1,
         superseded_by: None,
+        trust_ring: Default::default(),
     })
     .unwrap();
     let mut rt2 = MindfallRuntime::new(
@@ -1178,6 +1179,7 @@ fn test_read_only_mode_rejects_write_and_supersede() {
             valid_to_ts: i64::MAX,
             ingested_at: 1,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
 
@@ -1232,6 +1234,7 @@ fn test_mem_retire_fail_closed_by_default_cross_tenant_and_cap() {
                 valid_to_ts: i64::MAX,
                 ingested_at: 1,
                 superseded_by: None,
+                trust_ring: Default::default(),
             })
             .unwrap();
     }
@@ -1309,6 +1312,7 @@ fn test_mem_retire_sanitized_in_retrieved_evidence() {
             valid_to_ts: i64::MAX,
             ingested_at: 1,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
 
@@ -1481,6 +1485,7 @@ fn test_audit_protocol_executor_retire_and_empty_reason_and_sanitize() {
             valid_to_ts: i64::MAX,
             ingested_at: 1,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
 
@@ -2173,6 +2178,7 @@ fn mindfall_runtime_budgets_aggregate_code_evidence_before_register_and_ingest()
                 valid_to_ts: i64::MAX,
                 ingested_at: 1,
                 superseded_by: None,
+                trust_ring: Default::default(),
             })
             .unwrap();
     }
@@ -2249,6 +2255,7 @@ fn citation_trie_repairs_authorized_comma_group_and_wires_audit_in_run_turn() {
                 valid_to_ts: i64::MAX,
                 ingested_at: 1,
                 superseded_by: None,
+                trust_ring: Default::default(),
             })
             .unwrap();
     }
@@ -2320,6 +2327,7 @@ fn citation_trie_fails_closed_on_unauthorized_comma_group_and_direct_verify() {
             valid_to_ts: i64::MAX,
             ingested_at: 1,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
 
@@ -2541,6 +2549,7 @@ fn strict_write_intent_blocks_spurious_mutations_and_breaks_loops() {
             valid_to_ts: i64::MAX,
             ingested_at: 1,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
 
@@ -2675,6 +2684,7 @@ fn citation_trie_normalizes_authorized_attr_header_and_rejects_bad_headers() {
             valid_to_ts: i64::MAX,
             ingested_at: 1,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
     let script = r#"<mem_query mode="hybrid">retry_limit</mem_query>Retry limit is 5 [mem:42 repo="1" kind="code"]."#;
@@ -2739,6 +2749,7 @@ fn runtime_adaptive_router_routes_latent_hybrid_and_fail_closed_explicit() {
             valid_to_ts: i64::MAX,
             ingested_at: 1,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
 
@@ -2881,6 +2892,7 @@ fn runtime_attribution_audit_tracks_grounded_and_unauthorized_citations() {
                 valid_to_ts: i64::MAX,
                 ingested_at: 100,
                 superseded_by: None,
+                trust_ring: Default::default(),
             })
             .unwrap();
     }
@@ -3010,6 +3022,7 @@ fn runtime_explain_as_of_traces_bitemporal_selection_diff_and_repo_auth() {
                 valid_to_ts: to_ts,
                 ingested_at: from_ts,
                 superseded_by: sup,
+                trust_ring: Default::default(),
             })
             .unwrap();
     }
@@ -3082,6 +3095,7 @@ fn runtime_pipeline_scheduler_records_overlap_and_cancels_on_mutation() {
             valid_to_ts: i64::MAX,
             ingested_at: 1,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
 
@@ -3233,6 +3247,7 @@ fn tier1_scip_compact_evidence_and_mkkv_v2_backend_hook() {
             valid_to_ts: VALID_OPEN_END,
             ingested_at: 100,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
 
@@ -4554,6 +4569,7 @@ fn r20_runtime_tripi_mkkv_e2e_and_same_tenant_preservation() {
             valid_to_ts: VALID_OPEN_END,
             ingested_at: 100,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
 
@@ -4958,6 +4974,7 @@ fn kv_page_turn_attaches_authorized_literal_hints_and_fails_closed() {
             valid_to_ts: VALID_OPEN_END,
             ingested_at: 100,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
 
@@ -5312,6 +5329,7 @@ fn r20_binary_mkkv_page_registration_skips_base64_and_falls_back_cleanly() {
             valid_to_ts: VALID_OPEN_END,
             ingested_at: 100,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
 
@@ -5663,6 +5681,7 @@ fn codex_audit_hint_tenant_clear_and_multistep_telemetry_preservation() {
             valid_to_ts: VALID_OPEN_END,
             ingested_at: 100,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
 
@@ -5959,6 +5978,7 @@ fn a3_compact_scip_grounds_and_hints_only_presented_evidence() {
             valid_to_ts: VALID_OPEN_END,
             ingested_at: 100,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
 
@@ -5982,6 +6002,7 @@ fn a3_compact_scip_grounds_and_hints_only_presented_evidence() {
             valid_to_ts: VALID_OPEN_END,
             ingested_at: 100,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
 
@@ -6149,6 +6170,7 @@ fn a3_compact_scip_grounds_and_hints_only_presented_evidence() {
             valid_to_ts: VALID_OPEN_END,
             ingested_at: 100,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
     let mut rt5 = MindfallRuntime::new(
@@ -6220,6 +6242,7 @@ fn a2_presentation_aware_stats_touch_only_presented_hits() {
             valid_to_ts: VALID_OPEN_END,
             ingested_at: 100,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
 
@@ -6243,6 +6266,7 @@ fn a2_presentation_aware_stats_touch_only_presented_hits() {
             valid_to_ts: VALID_OPEN_END,
             ingested_at: 100,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
 
@@ -6363,6 +6387,7 @@ fn latent_kv_turn_applies_output_hygiene_without_touching_explicit_audit_path() 
             valid_to_ts: VALID_OPEN_END,
             ingested_at: 100,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
 
@@ -6698,7 +6723,12 @@ fn run_turn_resolves_kv_page_from_store_and_fails_closed() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(MindfallStore::create(dir.path().join("db"), 64).unwrap());
     let embedder: Arc<dyn EmbeddingProvider> = Arc::new(HashEmbeddingProvider::new(64));
-    for (id, tenant_id, state) in [(1, 1, "active"), (2, 2, "active"), (3, 1, "superseded")] {
+    for (id, tenant_id, state, content) in [
+        (1, 1, "active", "cobalt beacon port 9473"),
+        (2, 2, "active", "cross tenant memory"),
+        (3, 1, "superseded", "superseded legacy token"),
+        (4, 1, "active", "uncompiled amber delta"),
+    ] {
         store
             .insert_memory(&MemoryInput {
                 id,
@@ -6708,13 +6738,14 @@ fn run_turn_resolves_kv_page_from_store_and_fails_closed() {
                 memory_kind: "doc".into(),
                 origin_lineage_id: id,
                 symbol_path: format!("auto_kv/{id}"),
-                content: format!("auto kv body {id}"),
+                content: content.into(),
                 dense_vec: None,
-                sparse_terms: vec![(1, 1.0)],
+                sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms(content, 1.0),
                 valid_from_ts: 1,
                 valid_to_ts: 10_000,
                 ingested_at: 100,
                 superseded_by: if state == "superseded" { Some(1) } else { None },
+                trust_ring: Default::default(),
             })
             .unwrap();
     }
@@ -6834,7 +6865,7 @@ fn run_turn_resolves_kv_page_from_store_and_fails_closed() {
     )
     .with_kv_page_session(Some(make_session()))
     .with_kv_page_store(Some(valid_dir.clone()));
-    let out_ok = rt_ok.run_turn("hi").unwrap();
+    let out_ok = rt_ok.run_turn("cobalt beacon port 9473").unwrap();
     assert_eq!(
         out_ok.execution_route,
         Some(ExecutionRoute::LatentKvInjection)
@@ -6859,7 +6890,7 @@ fn run_turn_resolves_kv_page_from_store_and_fails_closed() {
     )
     .with_kv_page_session(Some(make_session()))
     .with_kv_page_store(Some(empty_dir));
-    let out_empty = rt_empty.run_turn("hi").unwrap();
+    let out_empty = rt_empty.run_turn("cobalt beacon port 9473").unwrap();
     assert_eq!(
         out_empty.execution_route,
         Some(ExecutionRoute::ExplicitAuditPath)
@@ -6884,7 +6915,7 @@ fn run_turn_resolves_kv_page_from_store_and_fails_closed() {
     .with_kv_page_session(Some(make_session()))
     .with_kv_page_store(Some(valid_dir.clone()))
     .with_kv_page_ref(Some("nonexistent_ref".into()));
-    let out_missing = rt_missing_ref.run_turn("hi").unwrap();
+    let out_missing = rt_missing_ref.run_turn("cobalt beacon port 9473").unwrap();
     assert_eq!(
         out_missing.execution_route,
         Some(ExecutionRoute::ExplicitAuditPath)
@@ -6907,13 +6938,37 @@ fn run_turn_resolves_kv_page_from_store_and_fails_closed() {
         },
     )
     .with_kv_page_session(Some(make_session()))
-    .with_kv_page_store(Some(valid_dir));
-    let out_no_v2 = rt_no_v2.run_turn("hi").unwrap();
+    .with_kv_page_store(Some(valid_dir.clone()));
+    let out_no_v2 = rt_no_v2.run_turn("cobalt beacon port 9473").unwrap();
     assert_eq!(
         out_no_v2.execution_route,
         Some(ExecutionRoute::ExplicitAuditPath)
     );
     assert_eq!(rt_no_v2.backend().inject_calls, 0);
+
+    // (b4) Uncompiled memory retrieved when another memory's page is in store -> ExplicitAuditPath
+    let mut rt_uncompiled = MindfallRuntime::new(
+        store.clone(),
+        AutoKvMockBackend {
+            inner: ScriptedLlamaBackend::from_script("ok"),
+            supports_v2: true,
+            inject_calls: 0,
+        },
+        Some(embedder.clone()),
+        RuntimeConfig {
+            now_ns: 500,
+            use_wall_clock: false,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(make_session()))
+    .with_kv_page_store(Some(valid_dir));
+    let out_uncompiled = rt_uncompiled.run_turn("uncompiled amber delta").unwrap();
+    assert_eq!(
+        out_uncompiled.execution_route,
+        Some(ExecutionRoute::ExplicitAuditPath)
+    );
+    assert_eq!(rt_uncompiled.backend().inject_calls, 0);
 
     // (c1) Stale page (valid_to_ts=100 < frozen_read_ts=500) -> fails closed
     let stale_dir = Arc::new(MemoryPageStore::open(dir.path().join("stale_pages")).unwrap());
@@ -6934,7 +6989,7 @@ fn run_turn_resolves_kv_page_from_store_and_fails_closed() {
     )
     .with_kv_page_session(Some(make_session()))
     .with_kv_page_store(Some(stale_dir));
-    assert!(rt_stale.run_turn("hi").is_err());
+    assert!(rt_stale.run_turn("cobalt beacon port 9473").is_err());
     assert_eq!(rt_stale.backend().inject_calls, 0);
 
     // (c2) Superseded DB record (memory_id=3, state="superseded") -> fails closed
@@ -6956,12 +7011,12 @@ fn run_turn_resolves_kv_page_from_store_and_fails_closed() {
     )
     .with_kv_page_session(Some(make_session()))
     .with_kv_page_store(Some(sup_dir));
-    assert!(rt_sup.run_turn("hi").is_err());
+    assert!(rt_sup.run_turn("superseded legacy token").is_err());
     assert_eq!(rt_sup.backend().inject_calls, 0);
 
-    // (c3) Cross-tenant page (tenant_id=2 vs runtime tenant_id=1) -> fails closed
+    // (c3) Cross-tenant page claiming retrieved memory_id=1 (tenant_id=2 vs runtime tenant_id=1) -> fails closed
     let xt_dir = Arc::new(MemoryPageStore::open(dir.path().join("xt_pages")).unwrap());
-    publish_into(&xt_dir, "p_xt", 2, 2, 10_000);
+    publish_into(&xt_dir, "p_xt", 1, 2, 10_000);
     let mut rt_xt = MindfallRuntime::new(
         store,
         AutoKvMockBackend {
@@ -6978,6 +7033,210 @@ fn run_turn_resolves_kv_page_from_store_and_fails_closed() {
     )
     .with_kv_page_session(Some(make_session()))
     .with_kv_page_store(Some(xt_dir));
-    assert!(rt_xt.run_turn("hi").is_err());
+    assert!(rt_xt.run_turn("cobalt beacon port 9473").is_err());
     assert_eq!(rt_xt.backend().inject_calls, 0);
+}
+
+#[test]
+fn run_turn_query_driven_selects_matching_page_over_newer_unrelated_page() {
+    use mindfall::adaptive_router::ExecutionRoute;
+    use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
+    use mindfall::memory_page::{
+        encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv, sha256_bytes_hex, KvQuantKind,
+        MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob, MongrelKvPageBlob,
+        MongrelKvPageSession, PagePayload,
+    };
+    use mindfall::store::MemoryInput;
+    use mindfall::working_set::WorkingSetBudget;
+    use mongreldb_core::EmbeddingProvider;
+    use sha2::{Digest, Sha256};
+
+    struct CapturingKvMockBackend {
+        inner: ScriptedLlamaBackend,
+        injected_refs: Vec<String>,
+    }
+
+    impl LlamaBackend for CapturingKvMockBackend {
+        fn tokenize(&self, text: &str, add_special: bool) -> mindfall::Result<Vec<i32>> {
+            self.inner.tokenize(text, add_special)
+        }
+        fn detokenize(&self, token: i32) -> mindfall::Result<String> {
+            self.inner.detokenize(token)
+        }
+        fn ingest_tokens(&mut self, tokens: &[i32]) -> mindfall::Result<()> {
+            self.inner.ingest_tokens(tokens)
+        }
+        fn sample_next_token(&mut self) -> mindfall::Result<Option<i32>> {
+            self.inner.sample_next_token()
+        }
+        fn kv_position(&self) -> usize {
+            self.inner.kv_position()
+        }
+        fn reset_kv(&mut self) -> mindfall::Result<()> {
+            self.inner.reset_kv()
+        }
+        fn supports_mongrel_kv_v2(&self) -> bool {
+            true
+        }
+        fn inject_mongrel_kv_page(
+            &mut self,
+            page: &mindfall::memory_page::PreparedKvPage,
+        ) -> mindfall::Result<bool> {
+            self.injected_refs.push(page.page_ref.clone());
+            Ok(true)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path().join("db"), 64).unwrap());
+    let embedder: Arc<dyn EmbeddingProvider> = Arc::new(HashEmbeddingProvider::new(64));
+
+    for (id, content) in [
+        (10, "obsidian cipher vault"),
+        (20, "zephyr helix protocol"),
+        (30, "uncompiled quartz matrix"),
+    ] {
+        store
+            .insert_memory(&MemoryInput {
+                id,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "doc".into(),
+                origin_lineage_id: id,
+                symbol_path: format!("qd/{id}"),
+                content: content.into(),
+                dense_vec: None,
+                sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms(content, 1.0),
+                valid_from_ts: 1,
+                valid_to_ts: 10_000,
+                ingested_at: 100,
+                superseded_by: None,
+                trust_ring: Default::default(),
+            })
+            .unwrap();
+    }
+
+    let scope = MongrelKvScope::Fa5To23GlobalOnly;
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    let n_tokens = 2u32;
+    let elems = (n_tokens as usize) * geom.global_nkv * geom.global_head_dim;
+    let vals: Vec<f32> = (0..elems).map(|i| ((i % 13) as f32) * 0.05).collect();
+    let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&vals, KvQuantKind::Int8Group32).unwrap();
+    let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&vals, KvQuantKind::Int8Group32).unwrap();
+    let layers: Vec<MongrelKvLayerBlob> = scope
+        .layer_ids()
+        .iter()
+        .map(|&layer_id| MongrelKvLayerBlob {
+            layer_id,
+            head_dim: geom.global_head_dim as u16,
+            is_global: true,
+            quant: Some(KvQuantKind::Int8Group32),
+            k_data: k_data.clone(),
+            v_data: v_data.clone(),
+            k_scales_f16: k_scales_f16.clone(),
+            v_scales_f16: v_scales_f16.clone(),
+        })
+        .collect();
+    let wire = encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+        scope,
+        quant: KvQuantKind::Int8Group32,
+        group_size: 0,
+        n_tokens,
+        n_kv_heads: geom.global_nkv as u16,
+        is_mixed_v2: true,
+        layers,
+    })
+    .unwrap();
+
+    let page_store = Arc::new(MemoryPageStore::open(dir.path().join("pages")).unwrap());
+    let publish = |pref: &str, memory_id: i64, rev: i64, policy_gen: u64| {
+        let raw = format!("raw-{pref}").into_bytes();
+        let mut h = Sha256::new();
+        h.update(&raw);
+        h.update([0x01]);
+        h.update(&wire);
+        let checksum: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let man = MemoryPageManifest {
+            memory_id,
+            revision_id: rev,
+            parent_id: None,
+            lineage_id: memory_id,
+            principal_scope: (1, 1),
+            policy_generation: policy_gen,
+            transaction_generation: 1,
+            valid_from_ts: 1,
+            valid_to_ts: 10_000,
+            content_hash: sha256_bytes_hex(&raw),
+            source_byte_ranges: vec![(0, raw.len())],
+            tokenizer_fingerprint: "tok-qd".into(),
+            token_ids: vec![1, 2],
+            byte_token_map: vec![],
+            embedder_fingerprint: "emb-qd".into(),
+            representation_kind: "mongrel_kv".into(),
+            model_fingerprint: "bolt-qd".into(),
+            adapter_fingerprint: None,
+            layer_set: scope.layer_ids().to_vec(),
+            shape: vec![4, n_tokens as usize, geom.global_nkv],
+            dtype: "mixed_v2".into(),
+            quantization: "mixed_v2".into(),
+            position_contract: "abs_rope_sw512".into(),
+            payload_reference: pref.into(),
+            checksum,
+            manifest_hmac_hex: None,
+        };
+        page_store
+            .stage_and_publish(
+                &man,
+                &PagePayload {
+                    raw_bytes: raw,
+                    latent_blob: Some(wire.clone()),
+                },
+            )
+            .unwrap();
+    };
+    // mem A (id=10) has higher policy_generation/revision_id than mem B (id=20).
+    publish("p_mem_a", 10, 5, 5);
+    publish("p_mem_b", 20, 1, 1);
+
+    let kv_session = Arc::new(std::sync::Mutex::new(MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 4 * 1024 * 1024,
+            max_entries: 8,
+        },
+        128,
+        1_000_000.0,
+    )));
+    let mut rt = MindfallRuntime::new(
+        store,
+        CapturingKvMockBackend {
+            inner: ScriptedLlamaBackend::from_script("ok"),
+            injected_refs: Vec::new(),
+        },
+        Some(embedder),
+        RuntimeConfig {
+            now_ns: 500,
+            use_wall_clock: false,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(kv_session))
+    .with_kv_page_store(Some(page_store));
+
+    // (a) Querying mem B must inject p_mem_b (NOT newer p_mem_a).
+    let out_b = rt.run_turn("zephyr helix protocol").unwrap();
+    assert_eq!(
+        out_b.execution_route,
+        Some(ExecutionRoute::LatentKvInjection)
+    );
+    assert_eq!(rt.backend().injected_refs, vec!["p_mem_b".to_string()]);
+
+    // (b) Querying uncompiled mem C (id=30) must fall back to ExplicitAuditPath without injecting.
+    rt.backend_mut().reset_kv().unwrap();
+    let out_c = rt.run_turn("uncompiled quartz matrix").unwrap();
+    assert_eq!(
+        out_c.execution_route,
+        Some(ExecutionRoute::ExplicitAuditPath)
+    );
+    assert_eq!(rt.backend().injected_refs, vec!["p_mem_b".to_string()]);
 }

@@ -154,6 +154,7 @@ fn p04_shared_exact_mode_fixtures_match_rust_protocol() {
                 valid_to_ts: row.valid_to_ts,
                 ingested_at: row.valid_from_ts,
                 superseded_by: None,
+                trust_ring: Default::default(),
             })
             .unwrap();
     }
@@ -334,6 +335,7 @@ fn p08_capability_threat_model_and_interval_closure() {
         valid_to_ts: 600,
         ingested_at: 100,
         superseded_by: Some(2),
+        trust_ring: Default::default(),
     };
     assert!(check_row_eligibility(&good_rec, &auth, 1_000, 3).is_ok());
 

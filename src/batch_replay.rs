@@ -152,14 +152,29 @@ pub fn execute_batch_replay_request(
                     .as_deref()
                     .and_then(|r| r.parse::<i64>().ok())
                     .unwrap_or(repo_id);
-                let conflicts = match store.detect_active_conflicts(
+                let caller_trust = crate::store::MemoryTrustRing::AssistantDerived;
+                let mut conflicts = Vec::new();
+                if crate::store::MemoryTrustRing::is_user_rule_kind(&w.kind) {
+                    conflicts.push(MutationConflict {
+                        kind: ConflictKind::TrustRingViolation,
+                        existing_id: 0,
+                        symbol_path: w.symbol.clone(),
+                        detail: format!(
+                            "trust ring '{}' (rank {}) cannot write protected memory_kind '{}'",
+                            caller_trust.as_str(),
+                            caller_trust.rank(),
+                            w.kind
+                        ),
+                    });
+                }
+                match store.detect_active_conflicts(
                     tenant_id,
                     target_repo,
                     &w.symbol,
                     &w.content,
                     None,
                 ) {
-                    Ok(c) => c,
+                    Ok(c) => conflicts.extend(c),
                     Err(e) => {
                         return err_response(
                             req.request_id.clone(),
@@ -170,7 +185,7 @@ pub fn execute_batch_replay_request(
                             e.to_string(),
                         );
                     }
-                };
+                }
                 let would_commit = conflicts.is_empty();
                 return BatchReplayResponse {
                     request_id: req.request_id.clone(),
@@ -194,23 +209,8 @@ pub fn execute_batch_replay_request(
                 };
             }
             MemoryControlOp::Supersede(s) => {
-                let base_sym = match s.symbol.clone() {
-                    Some(sym) => sym,
-                    None => store
-                        .get_memory(s.target_id)
-                        .ok()
-                        .flatten()
-                        .map(|r| r.symbol_path)
-                        .unwrap_or_default(),
-                };
-                let conflicts = match store.detect_active_conflicts(
-                    tenant_id,
-                    repo_id,
-                    &base_sym,
-                    &s.content,
-                    Some(s.target_id),
-                ) {
-                    Ok(c) => c,
+                let target_rec = match store.get_memory(s.target_id) {
+                    Ok(rec) => rec,
                     Err(e) => {
                         return err_response(
                             req.request_id.clone(),
@@ -222,6 +222,56 @@ pub fn execute_batch_replay_request(
                         );
                     }
                 };
+                let base_sym = match s.symbol.clone() {
+                    Some(sym) => sym,
+                    None => target_rec
+                        .as_ref()
+                        .map(|r| r.symbol_path.clone())
+                        .unwrap_or_default(),
+                };
+                let mut conflicts = Vec::new();
+                let caller_trust = crate::store::MemoryTrustRing::AssistantDerived;
+                if let Some(ref rec) = target_rec {
+                    if rec.tenant_id == tenant_id
+                        && rec.repo_id == repo_id
+                        && rec.trust_ring > caller_trust
+                    {
+                        conflicts.push(MutationConflict {
+                            kind: ConflictKind::TrustRingViolation,
+                            existing_id: s.target_id,
+                            symbol_path: rec.symbol_path.clone(),
+                            detail: format!(
+                                "trust ring '{}' (rank {}) cannot supersede memory {} with higher trust ring '{}' (rank {})",
+                                caller_trust.as_str(),
+                                caller_trust.rank(),
+                                s.target_id,
+                                rec.trust_ring.as_str(),
+                                rec.trust_ring.rank()
+                            ),
+                        });
+                    }
+                }
+                if conflicts.is_empty() {
+                    match store.detect_active_conflicts(
+                        tenant_id,
+                        repo_id,
+                        &base_sym,
+                        &s.content,
+                        Some(s.target_id),
+                    ) {
+                        Ok(c) => conflicts = c,
+                        Err(e) => {
+                            return err_response(
+                                req.request_id.clone(),
+                                canonical,
+                                snapshot_epoch,
+                                start.elapsed().as_micros() as u64,
+                                embedder_model_id,
+                                e.to_string(),
+                            );
+                        }
+                    }
+                }
                 let would_commit = conflicts.is_empty();
                 return BatchReplayResponse {
                     request_id: req.request_id.clone(),
@@ -277,6 +327,24 @@ pub fn execute_batch_replay_request(
                                 detail: format!(
                                     "target memory {} not active in scope (state='{}')",
                                     r.target_id, rec.state
+                                ),
+                            });
+                        }
+                        Ok(Some(rec))
+                            if rec.trust_ring > crate::store::MemoryTrustRing::AssistantDerived =>
+                        {
+                            let caller_trust = crate::store::MemoryTrustRing::AssistantDerived;
+                            conflicts.push(MutationConflict {
+                                kind: ConflictKind::TrustRingViolation,
+                                existing_id: r.target_id,
+                                symbol_path: rec.symbol_path,
+                                detail: format!(
+                                    "trust ring '{}' (rank {}) cannot retire memory {} with higher trust ring '{}' (rank {})",
+                                    caller_trust.as_str(),
+                                    caller_trust.rank(),
+                                    r.target_id,
+                                    rec.trust_ring.as_str(),
+                                    rec.trust_ring.rank()
                                 ),
                             });
                         }

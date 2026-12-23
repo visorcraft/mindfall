@@ -9,7 +9,7 @@ use mongreldb_core::query::{
     SetMember, VectorMetric,
 };
 use mongreldb_core::retention::OwnedSnapshotGuard;
-use mongreldb_core::schema::{AnnQuantization, TypeId};
+use mongreldb_core::schema::{AnnQuantization, ColumnFlags, TypeId};
 use mongreldb_core::{
     Database, EmbeddingProvider, GeneratedEmbeddingSpec, Row, RowId, Snapshot, UpsertAction, Value,
 };
@@ -57,6 +57,87 @@ use crate::schema::{
 };
 use crate::tokenizer::shingle_members;
 
+/// Ordered trust ring for stored memories. Lower-ranked writers cannot supersede,
+/// retire, consolidate, or forge higher-ranked memories.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[repr(i64)]
+pub enum MemoryTrustRing {
+    ExternalUntrusted = 10,
+    SandboxedTool = 20,
+    VerifiedLocalTool = 30,
+    #[default]
+    AssistantDerived = 40,
+    UserAsserted = 50,
+}
+
+impl MemoryTrustRing {
+    pub fn rank(self) -> i64 {
+        self as i64
+    }
+
+    pub fn from_rank(rank: i64) -> Option<Self> {
+        match rank {
+            10 => Some(Self::ExternalUntrusted),
+            20 => Some(Self::SandboxedTool),
+            30 => Some(Self::VerifiedLocalTool),
+            40 => Some(Self::AssistantDerived),
+            50 => Some(Self::UserAsserted),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ExternalUntrusted => "external_untrusted",
+            Self::SandboxedTool => "sandboxed_tool",
+            Self::VerifiedLocalTool => "verified_local_tool",
+            Self::AssistantDerived => "assistant_derived",
+            Self::UserAsserted => "user_asserted",
+        }
+    }
+
+    pub fn is_user_rule_kind(kind: &str) -> bool {
+        let normalized = kind.trim().to_ascii_lowercase().replace('-', "_");
+        matches!(
+            normalized.as_str(),
+            "user_rule" | "policy" | "user_preference"
+        )
+    }
+
+    /// Infer trust ring for legacy rows written before `mem_col::TRUST_RING` existed.
+    pub fn infer_legacy(memory_kind: &str, content: &str) -> Self {
+        if Self::is_user_rule_kind(memory_kind) {
+            return Self::UserAsserted;
+        }
+        if memory_kind == "tool_output" {
+            let header = content.lines().next().unwrap_or("");
+            for part in header.split_whitespace() {
+                if let Some(level) = part.strip_prefix("trust_level=") {
+                    return match level {
+                        "verified_local" => Self::VerifiedLocalTool,
+                        "sandboxed_tool" => Self::SandboxedTool,
+                        _ => Self::ExternalUntrusted,
+                    };
+                }
+            }
+            return Self::ExternalUntrusted;
+        }
+        Self::AssistantDerived
+    }
+}
+
+impl From<crate::tool_archive::ToolTrustLevel> for MemoryTrustRing {
+    fn from(level: crate::tool_archive::ToolTrustLevel) -> Self {
+        match level {
+            crate::tool_archive::ToolTrustLevel::VerifiedLocal => Self::VerifiedLocalTool,
+            crate::tool_archive::ToolTrustLevel::SandboxedTool => Self::SandboxedTool,
+            crate::tool_archive::ToolTrustLevel::ExternalUntrusted => Self::ExternalUntrusted,
+        }
+    }
+}
+
 /// Materialized memory row read from the `memories` table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryRecord {
@@ -72,6 +153,7 @@ pub struct MemoryRecord {
     pub valid_to_ts: i64,
     pub ingested_at: i64,
     pub superseded_by: Option<i64>,
+    pub trust_ring: MemoryTrustRing,
 }
 
 impl MemoryRecord {
@@ -124,6 +206,11 @@ impl MemoryRecord {
             Some(Value::Int64(v)) => Some(*v),
             _ => None,
         };
+        let trust_ring = match row.columns.get(&mem_col::TRUST_RING) {
+            Some(Value::Int64(v)) => MemoryTrustRing::from_rank(*v)?,
+            None | Some(Value::Null) => MemoryTrustRing::infer_legacy(&memory_kind, &content),
+            Some(_) => return None,
+        };
         Some(Self {
             id,
             tenant_id,
@@ -137,6 +224,7 @@ impl MemoryRecord {
             valid_to_ts,
             ingested_at,
             superseded_by,
+            trust_ring,
         })
     }
 
@@ -158,6 +246,7 @@ impl MemoryRecord {
         let mut valid_to_ts = None;
         let mut ingested_at = 0i64;
         let mut superseded_by = None;
+        let mut trust_ring_cell: Option<&Value> = None;
 
         for (cid, val) in cells {
             match (*cid, val) {
@@ -181,9 +270,16 @@ impl MemoryRecord {
                 (mem_col::VALID_TO_TS, Value::Int64(v)) => valid_to_ts = Some(*v),
                 (mem_col::INGESTED_AT, Value::Int64(v)) => ingested_at = *v,
                 (mem_col::SUPERSEDED_BY, Value::Int64(v)) => superseded_by = Some(*v),
+                (mem_col::TRUST_RING, val) => trust_ring_cell = Some(val),
                 _ => {}
             }
         }
+
+        let trust_ring = match trust_ring_cell {
+            Some(Value::Int64(v)) => MemoryTrustRing::from_rank(*v)?,
+            None | Some(Value::Null) => MemoryTrustRing::infer_legacy(&memory_kind, &content),
+            Some(_) => return None,
+        };
 
         let id = id?;
         Some(Self {
@@ -199,6 +295,7 @@ impl MemoryRecord {
             valid_to_ts: valid_to_ts?,
             ingested_at,
             superseded_by,
+            trust_ring,
         })
     }
 }
@@ -222,6 +319,7 @@ pub struct MemoryInput {
     pub valid_to_ts: i64,
     pub ingested_at: i64,
     pub superseded_by: Option<i64>,
+    pub trust_ring: MemoryTrustRing,
 }
 
 /// High-level search request translated into fail-closed single-table
@@ -364,6 +462,7 @@ pub struct MindfallStore {
     rowid_cache_hits: AtomicU64,
     rowid_fallback_scans: AtomicU64,
     has_generated_embeddings: bool,
+    has_trust_ring_column: AtomicBool,
 }
 
 /// Outcome of an atomic write-time deduplication check + insert.
@@ -382,6 +481,7 @@ pub enum ConflictKind {
     StaleBaseRevision,
     DuplicateActiveSymbol,
     ContentContradiction,
+    TrustRingViolation,
 }
 
 /// Structured conflict descriptor returned by `MindfallStore::detect_active_conflicts` (P2.8).
@@ -686,6 +786,7 @@ impl MindfallStore {
             rowid_cache_hits: AtomicU64::new(0),
             rowid_fallback_scans: AtomicU64::new(0),
             has_generated_embeddings,
+            has_trust_ring_column: AtomicBool::new(true),
         })
     }
 
@@ -713,6 +814,31 @@ impl MindfallStore {
                 Err(e) => return Err(e.into()),
             }
         }
+        let has_trust_ring_column = {
+            let has_col = db
+                .table(MEMORIES_TABLE)?
+                .lock()
+                .schema()
+                .columns
+                .iter()
+                .any(|c| c.id == mem_col::TRUST_RING);
+            if has_col {
+                true
+            } else {
+                match db.add_column_with_id(
+                    MEMORIES_TABLE,
+                    "trust_ring",
+                    TypeId::Int64,
+                    ColumnFlags::empty().with(ColumnFlags::NULLABLE),
+                    None,
+                    Some(mem_col::TRUST_RING),
+                ) {
+                    Ok(_) => true,
+                    Err(mongreldb_core::MongrelError::PermissionDenied { .. }) => false,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
         let next_outbox_id = max_outbox_id.checked_add(1).ok_or_else(|| {
             MindfallError::Validation("turn_ledger_outbox ID sequence overflow on open".to_string())
         })?;
@@ -741,6 +867,7 @@ impl MindfallStore {
             rowid_cache_hits: AtomicU64::new(0),
             rowid_fallback_scans: AtomicU64::new(0),
             has_generated_embeddings: false,
+            has_trust_ring_column: AtomicBool::new(has_trust_ring_column),
         })
     }
 
@@ -1759,6 +1886,7 @@ impl MindfallStore {
             .filter_map(|row| {
                 let rec = MemoryRecord::from_row(row)?;
                 if (rec.memory_kind == "note" || rec.memory_kind == "bug")
+                    && rec.trust_ring <= MemoryTrustRing::AssistantDerived
                     && !rec.content.starts_with("[consolidated_from:")
                 {
                     let dense = match row.columns.get(&mem_col::DENSE_VEC) {
@@ -1803,6 +1931,7 @@ impl MindfallStore {
                 }
                 if episodes[i].0.memory_kind != episodes[j].0.memory_kind
                     || episodes[i].0.symbol_path != episodes[j].0.symbol_path
+                    || episodes[i].0.trust_ring != episodes[j].0.trust_ring
                 {
                     continue;
                 }
@@ -1893,6 +2022,7 @@ impl MindfallStore {
                 valid_to_ts: VALID_OPEN_END,
                 ingested_at: effective_ts,
                 superseded_by: None,
+                trust_ring: episodes[best_idx].0.trust_ring,
             };
 
             // Atomically revalidate all source episodes and commit retirements + canonical summary in ONE txn
@@ -2845,10 +2975,21 @@ impl MindfallStore {
         outbox: Option<&OutboxReceipt>,
     ) -> Result<()> {
         let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
-        let existing_sym = self
+        Self::validate_trust_ring_on_write(new_input)?;
+        let existing = self
             .get_memory(expected_base_id)?
-            .map(|r| r.symbol_path)
-            .unwrap_or_default();
+            .ok_or(MindfallError::NotFound(expected_base_id))?;
+        if new_input.trust_ring < existing.trust_ring {
+            return Err(MindfallError::Authorization(format!(
+                "trust ring '{}' (rank {}) cannot supersede memory {} with higher trust ring '{}' (rank {})",
+                new_input.trust_ring.as_str(),
+                new_input.trust_ring.rank(),
+                expected_base_id,
+                existing.trust_ring.as_str(),
+                existing.trust_ring.rank(),
+            )));
+        }
+        let existing_sym = existing.symbol_path;
         let mut conflicts = self.detect_active_conflicts(
             new_input.tenant_id,
             new_input.repo_id,
@@ -2909,9 +3050,19 @@ impl MindfallStore {
         ts_ns: i64,
         outbox: Option<&OutboxReceipt>,
     ) -> Result<()> {
+        Self::validate_trust_ring_on_write(new_input)?;
         let existing = self
             .get_memory(old_id)?
             .ok_or(MindfallError::NotFound(old_id))?;
+        if new_input.trust_ring < existing.trust_ring {
+            return Err(MindfallError::Authorization(format!(
+                "trust ring '{}' (rank {}) cannot supersede memory {old_id} with higher trust ring '{}' (rank {})",
+                new_input.trust_ring.as_str(),
+                new_input.trust_ring.rank(),
+                existing.trust_ring.as_str(),
+                existing.trust_ring.rank(),
+            )));
+        }
         if existing.state != "active" {
             return Err(MindfallError::Validation(format!(
                 "cannot supersede non-active memory {old_id} (state='{}')",
@@ -3008,7 +3159,12 @@ impl MindfallStore {
     /// Atomically retire an active memory (`state = "superseded"`, `valid_to_ts = effective_ts - 1`)
     /// without inserting any active replacement or open-ended tombstone row.
     pub fn retire_memory(&self, old_id: i64, ts_ns: i64) -> Result<()> {
-        self.retire_memory_with_outbox(old_id, ts_ns, None)
+        self.retire_memory_with_trust_and_outbox(
+            old_id,
+            MemoryTrustRing::AssistantDerived,
+            ts_ns,
+            None,
+        )
     }
 
     /// Retire variant that commits an optional pending `turn_ledger_outbox` receipt
@@ -3019,10 +3175,46 @@ impl MindfallStore {
         ts_ns: i64,
         outbox: Option<&OutboxReceipt>,
     ) -> Result<()> {
+        self.retire_memory_with_trust_and_outbox(
+            old_id,
+            MemoryTrustRing::AssistantDerived,
+            ts_ns,
+            outbox,
+        )
+    }
+
+    /// Retire an active memory while enforcing that `caller_trust >= existing.trust_ring`.
+    pub fn retire_memory_with_trust(
+        &self,
+        old_id: i64,
+        caller_trust: MemoryTrustRing,
+        ts_ns: i64,
+    ) -> Result<()> {
+        self.retire_memory_with_trust_and_outbox(old_id, caller_trust, ts_ns, None)
+    }
+
+    /// Retire an active memory with explicit `caller_trust` and optional `turn_ledger_outbox`
+    /// receipt committed in the same transaction.
+    pub fn retire_memory_with_trust_and_outbox(
+        &self,
+        old_id: i64,
+        caller_trust: MemoryTrustRing,
+        ts_ns: i64,
+        outbox: Option<&OutboxReceipt>,
+    ) -> Result<()> {
         let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
         let existing = self
             .get_memory(old_id)?
             .ok_or(MindfallError::NotFound(old_id))?;
+        if caller_trust < existing.trust_ring {
+            return Err(MindfallError::Authorization(format!(
+                "trust ring '{}' (rank {}) cannot retire memory {old_id} with higher trust ring '{}' (rank {})",
+                caller_trust.as_str(),
+                caller_trust.rank(),
+                existing.trust_ring.as_str(),
+                existing.trust_ring.rank(),
+            )));
+        }
         if existing.state != "active" {
             return Err(MindfallError::Validation(format!(
                 "cannot retire non-active memory {old_id} (state='{}')",
@@ -3447,7 +3639,12 @@ impl MindfallStore {
         req: &MindfallSearch,
         snapshot: Option<Snapshot>,
     ) -> Result<Vec<(MemoryRecord, RowId, f64)>> {
-        let search_req = build_search_request_with_content(req)?;
+        let mut search_req = build_search_request_with_content(req)?;
+        if !self.has_trust_ring_column.load(Ordering::Acquire) {
+            if let Some(proj) = search_req.projection.as_mut() {
+                proj.retain(|&cid| cid != mem_col::TRUST_RING);
+            }
+        }
         let hits = match snapshot {
             None => self
                 .db
@@ -3514,7 +3711,22 @@ impl MindfallStore {
         Err(MindfallError::NotFound(id))
     }
 
+    pub fn validate_trust_ring_on_write(input: &MemoryInput) -> Result<()> {
+        if MemoryTrustRing::is_user_rule_kind(&input.memory_kind)
+            && input.trust_ring < MemoryTrustRing::UserAsserted
+        {
+            return Err(MindfallError::Authorization(format!(
+                "trust ring '{}' (rank {}) cannot write protected memory_kind '{}'",
+                input.trust_ring.as_str(),
+                input.trust_ring.rank(),
+                input.memory_kind,
+            )));
+        }
+        Ok(())
+    }
+
     fn build_memory_cells(&self, input: &MemoryInput) -> Result<Vec<(u16, Value)>> {
+        Self::validate_trust_ring_on_write(input)?;
         let sparse_bytes = bincode::serialize(&input.sparse_terms)?;
         let shingles = shingle_members(&input.content);
         let shingles_bytes = serde_json::to_vec(&shingles)?;
@@ -3563,6 +3775,18 @@ impl MindfallStore {
                 None => Value::Null,
             };
             cells.push((mem_col::DENSE_VEC, dense_val));
+        }
+
+        if self.has_trust_ring_column.load(Ordering::Acquire) {
+            cells.push((mem_col::TRUST_RING, Value::Int64(input.trust_ring.rank())));
+        } else if input.trust_ring
+            != MemoryTrustRing::infer_legacy(&input.memory_kind, &input.content)
+        {
+            return Err(MindfallError::Authorization(format!(
+                "legacy store without trust_ring column cannot persist non-inferred trust ring '{}' on '{}'",
+                input.trust_ring.as_str(),
+                input.memory_kind,
+            )));
         }
 
         Ok(cells)
@@ -3739,6 +3963,7 @@ pub fn build_search_request_with_content(req: &MindfallSearch) -> Result<SearchR
         mem_col::VALID_TO_TS,
         mem_col::INGESTED_AT,
         mem_col::SUPERSEDED_BY,
+        mem_col::TRUST_RING,
     ]);
     Ok(search_req)
 }

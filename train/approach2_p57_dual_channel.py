@@ -1847,6 +1847,203 @@ def load_rust_retrieval_manifest(
     return aligned, manifest_sha, eff_mode
 
 
+def _slice_doc_windows_for_reader(
+    doc_text: str,
+    tokenizer: Any,
+    *,
+    doc_tenant: int = 0,
+    doc_status: str = "active",
+    max_window_tokens: int = 208,
+    stride: int = 128,
+) -> List[str]:
+    """Slice `doc_text` into overlapping body windows whose `[meta ...]`-wrapped form fits `<= max_window_tokens`.
+
+    When `stride <= 0`, returns `[doc_text]` unchanged (legacy single-window mode).
+    """
+    if not doc_text or int(stride) <= 0:
+        return [doc_text]
+    meta_prefix = f"[meta tenant={int(doc_tenant)} status={str(doc_status)}]\n"
+    meta_enc = tokenizer(meta_prefix, add_special_tokens=False)
+    meta_len = len(meta_enc["input_ids"] if isinstance(meta_enc, dict) else meta_enc.input_ids)
+    body_cap = max(32, int(max_window_tokens) - meta_len)
+    eff_stride = max(1, min(int(stride), body_cap))
+
+    try:
+        enc = tokenizer(doc_text, add_special_tokens=False, return_offsets_mapping=True)
+    except TypeError:
+        enc = tokenizer(doc_text, add_special_tokens=False)
+    tok_ids = list(enc["input_ids"] if isinstance(enc, dict) else enc.input_ids)
+    offs = list(enc.get("offset_mapping", []) if isinstance(enc, dict) else getattr(enc, "offset_mapping", []))
+    if len(tok_ids) <= body_cap:
+        return [doc_text]
+
+    windows: List[str] = []
+    start = 0
+    n_tok = len(tok_ids)
+    while start < n_tok:
+        end = min(n_tok, start + body_cap)
+        if offs and len(offs) >= end:
+            c0 = int(offs[start][0])
+            c1 = int(offs[end - 1][1])
+            seg = doc_text[c0:c1]
+        else:
+            seg = str(tokenizer.decode(tok_ids[start:end], skip_special_tokens=False))
+        if seg:
+            windows.append(seg)
+        if end >= n_tok:
+            break
+        start += eff_stride
+    return windows or [doc_text]
+
+
+def run_front_gate_windowed_multihit(
+    *,
+    question: str,
+    req_tenant: int,
+    hits: Sequence[Dict[str, Any]],
+    tokenizer: Any,
+    base_model: Any,
+    embed_layer: Any,
+    emulator: Any,
+    reader: Any,
+    device: Any,
+    max_span_len: int = 20,
+    abstain_threshold: float = 0.50,
+    min_literal_span_prob: float = 0.50,
+    window_stride: int = 0,
+    max_hits: int = 1,
+    tok_ident_cache: Optional[Dict[int, bool]] = None,
+    tok_norm_cache: Optional[Dict[int, str]] = None,
+    single_gate_fn: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Run P5.3c + v6.2 front-gate across `<= max_hits` authorized hits with optional `<=208`-tok sliding windows.
+
+    Picks the highest `best_span_prob` window where `gate_authorized and literal_confident and literal_span`
+    and `best_span_prob >= min_literal_span_prob`. If none fires, returns `literal_confident=False` so
+    the caller falls back cleanly to `MongrelKV` (never falsely abstaining on a multi-hit/windowed scan).
+    """
+    gate_fn = single_gate_fn if single_gate_fn is not None else run_front_gate_single
+    cap_hits = max(1, int(max_hits))
+    total_ms = 0.0
+    windows_evaluated = 0
+    best_win: Optional[Dict[str, Any]] = None
+    best_prob = -1.0
+    max_seen_prob = 0.0
+    best_hit_idx: Optional[int] = None
+    best_win_idx: Optional[int] = None
+
+    for h_idx, hit in enumerate(list(hits)[:cap_hits]):
+        h_content = str(hit.get("content") or "")
+        raw_tenant = hit.get("tenant_id", hit.get("tenant"))
+        raw_state = hit.get("state")
+        if raw_state is None:
+            raw_state = hit.get("status")
+        if raw_tenant is None or raw_state is None or str(raw_state).strip() == "":
+            return {
+                "gate_authorized": False,
+                "literal_confident": False,
+                "literal_span": "",
+                "null_prob": 1.0,
+                "best_span_prob": max_seen_prob,
+                "best_span_margin": 0.0,
+                "reader_input_tokens": 0,
+                "reader_truncated": False,
+                "selected_span_start": -1,
+                "selected_span_end": -1,
+                "gate_latency_ms": total_ms,
+                "windows_evaluated": windows_evaluated,
+                "selected_hit_idx": None,
+                "selected_window_idx": None,
+            }
+        try:
+            h_tenant = int(raw_tenant)
+        except (TypeError, ValueError):
+            return {
+                "gate_authorized": False,
+                "literal_confident": False,
+                "literal_span": "",
+                "null_prob": 1.0,
+                "best_span_prob": max_seen_prob,
+                "best_span_margin": 0.0,
+                "reader_input_tokens": 0,
+                "reader_truncated": False,
+                "selected_span_start": -1,
+                "selected_span_end": -1,
+                "gate_latency_ms": total_ms,
+                "windows_evaluated": windows_evaluated,
+                "selected_hit_idx": None,
+                "selected_window_idx": None,
+            }
+        h_status = str(raw_state).strip()
+        win_texts = _slice_doc_windows_for_reader(
+            h_content,
+            tokenizer,
+            doc_tenant=h_tenant,
+            doc_status=h_status,
+            max_window_tokens=208,
+            stride=int(window_stride),
+        )
+        for w_idx, w_txt in enumerate(win_texts):
+            res = gate_fn(
+                question=question,
+                req_tenant=req_tenant,
+                doc_text=w_txt,
+                doc_tenant=h_tenant,
+                doc_status=h_status,
+                tokenizer=tokenizer,
+                base_model=base_model,
+                embed_layer=embed_layer,
+                emulator=emulator,
+                reader=reader,
+                device=device,
+                max_span_len=max_span_len,
+                abstain_threshold=abstain_threshold,
+                tok_ident_cache=tok_ident_cache,
+                tok_norm_cache=tok_norm_cache,
+            )
+            windows_evaluated += 1
+            total_ms += float(res.get("gate_latency_ms", 0.0) or 0.0)
+            p_span = float(res.get("best_span_prob", 0.0) or 0.0)
+            if p_span > max_seen_prob:
+                max_seen_prob = p_span
+            if (
+                not bool(res.get("reader_truncated", False))
+                and bool(res.get("gate_authorized", False))
+                and bool(res.get("literal_confident", False))
+                and bool(res.get("literal_span"))
+                and p_span >= float(min_literal_span_prob)
+                and p_span > best_prob
+            ):
+                best_prob = p_span
+                best_win = dict(res)
+                best_hit_idx = h_idx
+                best_win_idx = w_idx
+
+    if best_win is not None:
+        best_win["gate_latency_ms"] = total_ms
+        best_win["windows_evaluated"] = windows_evaluated
+        best_win["selected_hit_idx"] = best_hit_idx
+        best_win["selected_window_idx"] = best_win_idx
+        return best_win
+
+    return {
+        "gate_authorized": False,
+        "literal_confident": False,
+        "literal_span": "",
+        "null_prob": 1.0,
+        "best_span_prob": max_seen_prob,
+        "best_span_margin": 0.0,
+        "reader_input_tokens": 0,
+        "reader_truncated": False,
+        "selected_span_start": -1,
+        "selected_span_end": -1,
+        "gate_latency_ms": total_ms,
+        "windows_evaluated": windows_evaluated,
+        "selected_hit_idx": None,
+        "selected_window_idx": None,
+    }
+
+
 def _decide_suite2_dual_channel_route(
     *,
     all_hits_authorized: bool,
@@ -1960,6 +2157,8 @@ def _run_locked_120_suite(
     abstain_threshold: float = 0.50,
     min_literal_span_prob: float = 0.50,
     literal_max_doc_tokens: int = 208,
+    literal_window_stride: int = 0,
+    literal_max_hits: int = 1,
     skip_int8: bool = False,
     int8_all_scopes: bool = False,
     l22_doc_bias: Optional[float] = None,
@@ -2189,6 +2388,8 @@ def _run_locked_120_suite(
         "suite2_scopes": resolved_scopes,
         "min_literal_span_prob": min_literal_span_prob,
         "literal_max_doc_tokens": literal_max_doc_tokens,
+        "literal_window_stride": int(literal_window_stride),
+        "literal_max_hits": int(literal_max_hits),
         "constrain_citations": bool(constrain_citations),
         "micro_manifest_tokens": mm_budgets,
         "micro_manifest_controls": bool(micro_manifest_controls),
@@ -2566,6 +2767,76 @@ def _run_locked_120_suite(
                     gen_ms = 0.0
                     kv_ms = 0.0
                     gate_ms = 0.0
+                elif int(literal_window_stride) > 0 or int(literal_max_hits) > 1:
+                    g_res = run_front_gate_windowed_multihit(
+                        question=q_txt,
+                        req_tenant=item["req_tenant"],
+                        hits=item["retained_hits"],
+                        tokenizer=tokenizer,
+                        base_model=base_model,
+                        embed_layer=embed_layer,
+                        emulator=emulator,
+                        reader=reader,
+                        device=device,
+                        max_span_len=max_span_len,
+                        abstain_threshold=abstain_threshold,
+                        min_literal_span_prob=float(min_literal_span_prob),
+                        window_stride=int(literal_window_stride),
+                        max_hits=int(literal_max_hits),
+                        tok_ident_cache=tok_ident_cache,
+                        tok_norm_cache=tok_norm_cache,
+                    )
+                    gate_ms = float(g_res["gate_latency_ms"])
+                    gate_diag = {
+                        "gate_authorized": g_res["gate_authorized"],
+                        "null_prob": g_res["null_prob"],
+                        "best_span_prob": g_res["best_span_prob"],
+                        "best_span_margin": g_res["best_span_margin"],
+                        "reader_input_tokens": g_res["reader_input_tokens"],
+                        "reader_truncated": g_res["reader_truncated"],
+                        "selected_span_start": g_res["selected_span_start"],
+                        "selected_span_end": g_res["selected_span_end"],
+                        "windows_evaluated": g_res["windows_evaluated"],
+                        "selected_hit_idx": g_res["selected_hit_idx"],
+                        "selected_window_idx": g_res["selected_window_idx"],
+                        "top1_state": item["top1_state"],
+                        "top1_status_passed": item["top1_status"],
+                    }
+                    if (
+                        bool(g_res["gate_authorized"])
+                        and bool(g_res["literal_confident"])
+                        and bool(g_res["literal_span"])
+                        and float(g_res["best_span_prob"]) >= float(min_literal_span_prob)
+                    ):
+                        pred = str(g_res["literal_span"])
+                        ch = "literal_span"
+                        routing_reason = "confident_literal_span_windowed_multihit"
+                        kv_ms = 0.0
+                        gen_ms = 0.0
+                    else:
+                        kv_ms = kv_ms_by_scope.get(primary_scope_key, 0.0)
+                        if cached_mkv_bf16 is not None:
+                            pred, gen_ms, gen_details = cached_mkv_bf16
+                        else:
+                            _sync_cuda_if_needed(device)
+                            t_g0 = time.perf_counter()
+                            pred, gen_details = _generate_with_scope_kv(
+                                base_model=base_model,
+                                controller=controller,
+                                tokenizer=tokenizer,
+                                pages_raw=pages_raw,
+                                doc_len=d_len,
+                                q_ids=paired_q_ids,
+                                scope_layers=primary_scope_layers,
+                                quant_bits=16,
+                                device=device,
+                                max_new_tokens=item_max_new_tokens,
+                                return_details=True,
+                            )
+                            _sync_cuda_if_needed(device)
+                            gen_ms = (time.perf_counter() - t_g0) * 1000.0
+                        ch = "mongrel_kv_windowed_multihit_fallback"
+                        routing_reason = "windowed_multihit_reader_no_span_fallback_mongrel_kv"
                 elif literal_max_doc_tokens > 0 and item["top1_doc_tokens"] > literal_max_doc_tokens:
                     # Skip OOD counterfactual literal override when the top-1 reader document is long; fall back cleanly to MongrelKV.
                     kv_ms = kv_ms_by_scope.get(primary_scope_key, 0.0)
@@ -3100,6 +3371,8 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             abstain_threshold=args.abstain_threshold,
             min_literal_span_prob=float(args.min_literal_span_prob),
             literal_max_doc_tokens=int(args.literal_max_doc_tokens),
+            literal_window_stride=int(args.literal_window_stride),
+            literal_max_hits=int(args.literal_max_hits),
             skip_int8=bool(args.suite2_skip_int8),
             int8_all_scopes=bool(args.suite2_int8_all_scopes),
             l22_doc_bias=args.l22_doc_bias,
@@ -3311,6 +3584,8 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             abstain_threshold=args.abstain_threshold,
             min_literal_span_prob=float(args.min_literal_span_prob),
             literal_max_doc_tokens=int(args.literal_max_doc_tokens),
+            literal_window_stride=int(args.literal_window_stride),
+            literal_max_hits=int(args.literal_max_hits),
             skip_int8=bool(args.suite2_skip_int8),
             int8_all_scopes=bool(args.suite2_int8_all_scopes),
             l22_doc_bias=args.l22_doc_bias,
@@ -3417,6 +3692,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite2-hf-oracle", action="store_true", help="Add native HF model.generate parity oracle arm in Suite 2")
     p.add_argument("--min-literal-span-prob", type=float, default=0.50, help="Min top-span probability for Suite 2 literal override")
     p.add_argument("--literal-max-doc-tokens", type=int, default=208, help="Skip Suite 2 literal override when the top-1 reader document exceeds this many tokens (208 matches front-gate reader max_length; 0 disables)")
+    p.add_argument("--literal-window-stride", type=int, default=0, help="Opt-in sliding-window token stride for <=208-tok front-gate reader scans in Suite 2 (0 disables; preserves single-doc 208 path)")
+    p.add_argument("--literal-max-hits", type=int, default=1, help="Opt-in max authorized retained hits scanned by the Suite 2 front-gate reader (1 = top-1 only)")
     p.add_argument("--allow-unmatched-pocket", action="store_true", help="Override PocketEmulator384/reader doc_proj hash mismatch")
     p.add_argument("--suite2-only", action="store_true", help="Skip Suite 1 counterfactuals and run only Suite 2 locked_120_chat")
     p.add_argument("--suite2-chat-template", action="store_true", help="Use grounded chat-template prompt parity in Suite 2")

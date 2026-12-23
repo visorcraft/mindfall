@@ -47,6 +47,7 @@ fn make_mem(
         valid_to_ts: VALID_OPEN_END,
         ingested_at: 100,
         superseded_by: None,
+        trust_ring: Default::default(),
     }
 }
 

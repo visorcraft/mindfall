@@ -63,6 +63,7 @@ fn make_mem(
         valid_to_ts,
         ingested_at: valid_from_ts,
         superseded_by: None,
+        trust_ring: Default::default(),
     }
 }
 
@@ -686,6 +687,7 @@ fn p0_08_chronological_replay_strictly_blocks_future_docs_and_future_idf() {
             valid_to_ts: VALID_OPEN_END,
             ingested_at: 1_000,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
     store
@@ -704,6 +706,7 @@ fn p0_08_chronological_replay_strictly_blocks_future_docs_and_future_idf() {
             valid_to_ts: VALID_OPEN_END,
             ingested_at: 5_000,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
 

@@ -630,6 +630,7 @@ fn main() {
                 valid_to_ts: r.valid_to_ts,
                 ingested_at: r.ingested_at,
                 superseded_by: r.superseded_by,
+                trust_ring: Default::default(),
             }
         })
         .collect();

@@ -1466,6 +1466,8 @@ pub struct ProtocolContext {
     pub allow_mutations: bool,
     /// When `false` (default), `<mem_retire>` fails closed with `Authorization` even if `allow_mutations` is `true`.
     pub allow_retire: bool,
+    /// Trust ring of the caller executing protocol mutations (defaults to `AssistantDerived`).
+    pub caller_trust_ring: crate::store::MemoryTrustRing,
     /// Optional MVCC snapshot pinning all reads within a turn to one consistent view (P1.2).
     pub read_snapshot: Option<mongreldb_core::Snapshot>,
 }
@@ -1489,6 +1491,7 @@ impl Default for ProtocolContext {
             remaining_memory_ops: 0,
             allow_mutations: true,
             allow_retire: false,
+            caller_trust_ring: crate::store::MemoryTrustRing::AssistantDerived,
             read_snapshot: None,
         }
     }
@@ -2484,6 +2487,7 @@ impl<'a> ProtocolExecutor<'a> {
             valid_to_ts: VALID_OPEN_END,
             ingested_at: self.ctx.now_ns,
             superseded_by: None,
+            trust_ring: self.ctx.caller_trust_ring,
         };
         if self.ctx.dedup_on_write {
             match self
@@ -2644,6 +2648,7 @@ impl<'a> ProtocolExecutor<'a> {
             valid_to_ts: VALID_OPEN_END,
             ingested_at: self.ctx.now_ns,
             superseded_by: None,
+            trust_ring: self.ctx.caller_trust_ring,
         };
         let outcome = ProtocolOutcome::Supersede {
             old_id: s.target_id,
@@ -2714,8 +2719,12 @@ impl<'a> ProtocolExecutor<'a> {
             vec![(r.target_id, existing.valid_from_ts)],
             &outcome,
         )?;
-        self.store
-            .retire_memory_with_outbox(r.target_id, self.ctx.now_ns, receipt.as_ref())?;
+        self.store.retire_memory_with_trust_and_outbox(
+            r.target_id,
+            self.ctx.caller_trust_ring,
+            self.ctx.now_ns,
+            receipt.as_ref(),
+        )?;
         self.committed_mutations.fetch_add(1, Ordering::Relaxed);
         self.committed_retires.fetch_add(1, Ordering::Relaxed);
         self.flush_outbox_if_enabled()?;
@@ -3259,6 +3268,7 @@ mod tests {
                 valid_to_ts: VALID_OPEN_END,
                 ingested_at: 20,
                 superseded_by: None,
+                trust_ring: Default::default(),
             })
             .unwrap();
         let mut ctx = ProtocolContext {
@@ -3283,6 +3293,7 @@ mod tests {
             valid_to_ts: 19,
             ingested_at: 10,
             superseded_by: Some(id_repo2),
+            trust_ring: Default::default(),
         };
         assert_eq!(
             exec.resolve_authorized_active_head(&stale_repo1).unwrap(),

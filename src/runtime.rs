@@ -2843,6 +2843,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
 
     fn resolve_kv_page_from_store(
         &self,
+        prompt: &str,
         page_store: &crate::memory_page::MemoryPageStore,
         session_arc: &Arc<std::sync::Mutex<crate::memory_page::MongrelKvPageSession>>,
         snapshot: mongreldb_core::Snapshot,
@@ -2860,11 +2861,85 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             return Ok(None);
         }
 
+        let rank_by_memory_id: Option<std::collections::HashMap<i64, usize>> =
+            if self.kv_page_ref.is_some() {
+                None
+            } else {
+                if prompt.trim().is_empty()
+                    || self.config.tenant_id <= 0
+                    || self.config.default_repo_id <= 0
+                {
+                    return Ok(None);
+                }
+                let repo_filter = match self.config.allowed_repos.as_ref() {
+                    Some(set) if set.is_empty() => return Ok(None),
+                    Some(set) if set.len() == 1 => set.iter().next().copied(),
+                    Some(_) => None,
+                    None => Some(self.config.default_repo_id),
+                };
+                let dense = self.embedder.as_ref().and_then(|p| {
+                    let ctrl = ExecutionControl::new(None);
+                    p.embed(EmbeddingRequest {
+                        texts: &[prompt],
+                        control: &ctrl,
+                        trace_id: "mindfall-kv-page-resolve",
+                    })
+                    .ok()
+                    .and_then(|r| r.vectors.into_iter().next())
+                });
+                let sparse = encode_query_sparse_terms(prompt, 2.5);
+                let req = MindfallSearch {
+                    tenant_id: self.config.tenant_id,
+                    repo_id: repo_filter,
+                    as_of_ts: Some(frozen_read_ts),
+                    symbol_prefix: None,
+                    use_fm_for_symbol_prefix: false,
+                    content_contains: None,
+                    dense_query: dense.clone(),
+                    sparse_query: Some(sparse),
+                    minhash_members: None,
+                    rerank_exact_vector: dense.is_some(),
+                    rerank_metric: VectorMetric::Cosine,
+                    rerank_weight: 1.0,
+                    fusion_constant: 60,
+                    limit: 15,
+                    candidate_k: self.config.candidate_k.max(32),
+                };
+                let hits = self.store.search_with_records_at(&req, Some(snapshot))?;
+                let mut rank_map = std::collections::HashMap::new();
+                let mut rank_idx = 0usize;
+                for (rec, _, _) in hits {
+                    if rec.tenant_id != self.config.tenant_id {
+                        continue;
+                    }
+                    let repo_ok = match self.config.allowed_repos.as_ref() {
+                        Some(set) => set.contains(&rec.repo_id),
+                        None => rec.repo_id == self.config.default_repo_id,
+                    };
+                    if !repo_ok {
+                        continue;
+                    }
+                    if let std::collections::hash_map::Entry::Vacant(e) = rank_map.entry(rec.id) {
+                        e.insert(rank_idx);
+                        rank_idx += 1;
+                    }
+                }
+                if rank_map.is_empty() {
+                    return Ok(None);
+                }
+                Some(rank_map)
+            };
+
         let mut candidates = Vec::new();
         for page_ref in refs {
             let manifest = page_store.read_manifest(&page_ref)?;
             if manifest.representation_kind != "mongrel_kv" || manifest.quantization != "mixed_v2" {
                 continue;
+            }
+            if let Some(ref rank_map) = rank_by_memory_id {
+                if !rank_map.contains_key(&manifest.memory_id) {
+                    continue;
+                }
             }
             candidates.push((page_ref, manifest));
         }
@@ -2872,8 +2947,16 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             return Ok(None);
         }
         candidates.sort_by(|a, b| {
-            b.1.policy_generation
-                .cmp(&a.1.policy_generation)
+            let rank_cmp = match rank_by_memory_id.as_ref() {
+                Some(rank_map) => rank_map
+                    .get(&a.1.memory_id)
+                    .copied()
+                    .unwrap_or(usize::MAX)
+                    .cmp(&rank_map.get(&b.1.memory_id).copied().unwrap_or(usize::MAX)),
+                None => std::cmp::Ordering::Equal,
+            };
+            rank_cmp
+                .then_with(|| b.1.policy_generation.cmp(&a.1.policy_generation))
                 .then_with(|| b.1.revision_id.cmp(&a.1.revision_id))
                 .then_with(|| b.1.valid_from_ts.cmp(&a.1.valid_from_ts))
                 .then_with(|| a.0.cmp(&b.0))
@@ -3120,6 +3203,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     }
                 } else if let Some(page_store) = self.kv_page_store.clone() {
                     if let Some(page) = self.resolve_kv_page_from_store(
+                        prompt,
                         &page_store,
                         &session_arc,
                         turn_snapshot.snapshot(),
@@ -3265,6 +3349,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             remaining_memory_ops,
                             allow_mutations: self.config.allow_mutations,
                             allow_retire: self.config.allow_retire,
+                            caller_trust_ring: crate::store::MemoryTrustRing::AssistantDerived,
                             read_snapshot: if is_query {
                                 Some(turn_snapshot.snapshot())
                             } else {

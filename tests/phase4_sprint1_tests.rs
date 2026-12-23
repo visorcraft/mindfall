@@ -2205,6 +2205,7 @@ fn p41_p44_recall_bridge_and_route_shards_cli_fail_closed() {
             valid_to_ts: VALID_OPEN_END,
             ingested_at: 100,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
     store
@@ -2223,6 +2224,7 @@ fn p41_p44_recall_bridge_and_route_shards_cli_fail_closed() {
             valid_to_ts: VALID_OPEN_END,
             ingested_at: 100,
             superseded_by: None,
+            trust_ring: Default::default(),
         })
         .unwrap();
     drop(store);

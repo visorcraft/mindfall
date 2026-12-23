@@ -31,6 +31,7 @@ pub mod mem_col {
     pub const VALID_TO_TS: u16 = 13;
     pub const INGESTED_AT: u16 = 14;
     pub const SUPERSEDED_BY: u16 = 15;
+    pub const TRUST_RING: u16 = 16;
 }
 
 pub mod stats_col {
@@ -291,6 +292,7 @@ pub fn memories_schema_with_options(
                 TypeId::Int64,
                 nullable,
             ),
+            col_def(mem_col::TRUST_RING, "trust_ring", TypeId::Int64, nullable),
         ],
         indexes,
         colocation: vec![],

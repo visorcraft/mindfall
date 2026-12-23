@@ -361,6 +361,7 @@ fn supersede_stale_target_hints_active_head_only_when_authorized() {
             valid_to_ts: VALID_OPEN_END,
             ingested_at: ts,
             superseded_by: None,
+            trust_ring: Default::default(),
         }
     };
 
