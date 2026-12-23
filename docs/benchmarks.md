@@ -1353,3 +1353,18 @@ Following the NexKV transferability review (`arXiv:2612.33383`), closed the in-r
   - Fixed real `approach2_p57_dual_channel.py` bug where pre-reordered `boundary_last`/`u_shape` manifests could head-truncate rank-1 under Gemma-4 token-budget packing and feed rank-8 (`retained_hits[0]`) to the top-1 literal reader — added `--suite2-pack-order {forward,boundary_last,u_shape}` (applied *after* budget fitting) and `_select_top_scored_hit`. Verified `--suite2-no-repeat-ngram-size` and `--suite2-ban-verbose-preamble` apply symmetrically to `arm1_prompt_text_rag` and all `MongrelKV` arms.
   - Added standalone `train/build_multidoc_conflict_slice.py` (`240` deterministic zero-leak concise rows: `80/80/80`, `2–4` docs/row, zero preambles, zero overlap with `locked_120_chat.jsonl`), fail-closed `--extra-sft-jsonl` / `--extra-sft-upsample` in `train/train_approach2_mongrel_kv_lora.py`, `train/analyze_suite2_6buckets.py --check-rust-sanitizer-parity` shadow mirror of `src/literal_handoff.rs:sanitize_kv_turn_output`, and `l5_11_23q8_l17q4` preset in `src/bin/mindfall_runtime.rs`. All 5 new/modified Python tests passed with real PyTorch on H100 `code_w10b/` (`Ran 5 tests in 1.070s — OK`).
   - Regenerated aligned `R5_excerpt_win_3` pack-order manifests (`query_id=1363`): `locked_120_rust_r5_win3_rev.jsonl` (`boundary_last`) and `locked_120_rust_r5_win3_ushape.jsonl` (`u_shape`) both preserve **`79/118` `gold_in_2048`, `ans_tok=0.7496`, `sym_vis=0.6600`, `over_2048=0`**.
+- **H100 `w9a_2` `eval120_f2_r5win3` (`120/120` FINAL) — `r5_win3` (`--max-excerpt-windows 3`) = `NO-GO` for generation:**
+
+| Arm (`w9a_2`, `120/120`) | `tiered_v1` (contiguous) | `r5_win3` (3-window `...`) FINAL | Delta (`ans_f1`) |
+|---|---:|---:|---:|
+| `arm1_prompt_text_rag` | `0.2675 / 0.2787 / 0.9333` | `0.2530 / 0.2473 / 0.9083` | `-0.0314` |
+| `arm2_bf16` / `arm4_dual_channel` | **`0.2937 / 0.2999 / 0.9667`** | `0.2583 / 0.2652 / 0.9500` | `-0.0347` |
+| `arm5_l5_11q8_l17_23q4` | `0.2834 / 0.2873 / 0.9750` | `0.2563 / 0.2715 / 0.9667` | `-0.0158` |
+| `arm5_l23q8_restq4` | `0.2799 / 0.2910 / 0.9583` | `0.2560 / 0.2731 / 0.9417` | `-0.0179` |
+| `arm5_l5_11_23q8_l17q4` | *(not in old W9A_2)* | `0.2555 / 0.2636 / 0.9417` | — |
+| `arm5_l17_23q8_l5_11q4` | *(not in old W9A_2)* | `0.2600 / 0.2751 / 0.9417` | — |
+| **`arm5_l5_23q8_l11_17q4`** | *(not in old W9A_2)* | **`0.2555 / 0.2796 / 0.9500`** | **#1 across all 3 manifests** |
+
+  - Per-domain `bf16` regressions (`tiered_v1 -> r5_win3`): `memoryagentbench 0.2592 -> 0.1421 (-0.1171)`, `git_evolution 0.3873 -> 0.3385 (-0.0488)`, `formal_papers 0.3560 -> 0.3170 (-0.0390)`, `longmemeval_s 0.1359 -> 0.1227 (-0.0132)`, `personamem 0.3338 -> 0.3189 (-0.0149)`, `swe 0.3274 -> 0.3522 (+0.0248)`. Disjoint 3-window `...` excerpting breaks coherence for both RAG and `MongrelKV` despite `+0.0036` offline `ans_tok` / `+0.0085` `sym_vis`.
+  - **Action taken:** Skipped remaining redundant `wave9c_h100` (`w9a_3 r5_win3` / `w9a_4` / `w9a_5`), repointed **all** Wave 10A/10B queues on both H100 and G4 back to contiguous **`locked_120_rust_tiered_v1.jsonl`** (`code_w10b/` with post-pack `--suite2-pack-order`), and launched H100 `wave10a_h100` immediately.
+- **Colab G4 `w9b_3_w7b_l23q8_t1_t2_t3_100step` (`T1+T2+T3`, `tiered_v1`):** Cleared `gencap = 36/40` (`coding 9, factual_cs 9, instr 8, math 10`), `Suite 1` `0/100` leaks (`arm4 1.000`, front-gated `arm2/3` `ov 0.74 / swap 0.62`), and `eval36` (`arm2_bf16`/`arm4` `0.3113 sym / 0.2492 ans / 0.9444 abs`, **`l5_23q8_l11_17q4` `0.2996 / 0.2501 / 0.9444`** vs `RAG 0.2363`).
