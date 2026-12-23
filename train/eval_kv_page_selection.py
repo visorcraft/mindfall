@@ -256,6 +256,128 @@ def select_tokens_protected_span_eviction(
     return sorted(chosen)
 
 
+_MEM_OPEN_HDR_RE = re.compile(r"\[mem:\d+[^\]]*\]")
+
+
+def select_tokens_query_ranked_dedup_atomic(
+    n_tokens: int,
+    token_texts: Sequence[str],
+    budget_tokens: int,
+    query_text: str,
+    *,
+    protected_spans: Sequence[str] = (),
+    max_span_len: int = 20,
+    sink_tokens: int = 16,
+    tail_tokens: int = 16,
+    top_header_hits: int = 2,
+    token_scores: Optional[Sequence[float]] = None,
+) -> List[int]:
+    """Query-ranked, hit-rank-gated, deduplicated atomic protected-span eviction (integer Q16 tie-breaking).
+
+    Combines deduplicated atomic hit-rank/query-overlap admission with
+    `HRG-Evict`'s integer-only Q16 scoring so Python and Rust produce bit-identical tie-breaking:
+      1. Reserves sinks `[0..sink_tokens)` + tail `[n_tokens - tail_tokens..n_tokens)`.
+      2. Reserves `[mem:...]` / `[/mem:...]` headers for top `top_header_hits` ranks.
+      3. Scores each authorized span occurrence `(ts, te)` (`te - ts <= max_span_len`) in Q16 integers:
+           `rank_q = (65536 * 5) // (5 + 4 * r_idx)`  (exact integer equivalent of `1 / (1 + 0.8 * r_idx)`)
+           `spec_q = (52429 if has_ident_sep else 26214) + (26214 * min(len(sp), 24)) // 24`
+           `base_q = 65536 + 262144 * q_ov + 32768 * min(ctx_ov, 6) + spec_q`
+           `score_q = (rank_q * base_q) >> 16`
+      4. Sorts by total order `(-score_q, te - ts, r_idx, ts, te, sp)`, deduplicates per unique
+         span string `sp`, and admits `[ts..te)` atomically (all-or-nothing, never partial-fills).
+      5. Fills remaining budget by descending `token_scores` (or earliest-first).
+    """
+    n_tok = max(0, int(n_tokens))
+    k_keep = max(1, min(n_tok, int(budget_tokens))) if n_tok > 0 else 0
+    if k_keep >= n_tok:
+        return list(range(n_tok))
+
+    chunks: List[str] = []
+    tok_ranges: List[Tuple[int, int, int]] = []
+    pos = 0
+    for ti, tok_s in enumerate(token_texts[:n_tok]):
+        s = str(tok_s)
+        chunks.append(s)
+        tok_ranges.append((pos, pos + len(s), ti))
+        pos += len(s)
+    full_text = "".join(chunks)
+
+    open_starts = [m.start() for m in _MEM_OPEN_HDR_RE.finditer(full_text)]
+    hit_char_ranges: List[Tuple[int, int, int]] = []
+    for r_idx, st in enumerate(open_starts):
+        en = open_starts[r_idx + 1] if r_idx + 1 < len(open_starts) else len(full_text)
+        hit_char_ranges.append((st, en, r_idx))
+    if not hit_char_ranges:
+        hit_char_ranges.append((0, len(full_text), 0))
+
+    def _hit_rank_at(char_pos: int) -> int:
+        for cs, ce, r_idx in hit_char_ranges:
+            if cs <= char_pos < ce:
+                return r_idx
+        return len(hit_char_ranges) - 1
+
+    kept_set: Set[int] = set(range(min(sink_tokens, n_tok))) | set(
+        range(max(0, n_tok - tail_tokens), n_tok)
+    )
+    if len(kept_set) >= k_keep:
+        return sorted(kept_set)[:k_keep]
+
+    hdr_by_hit: Dict[int, List[int]] = {}
+    for m in _MEM_HEADER_RE.finditer(full_text):
+        r_idx = _hit_rank_at(m.start())
+        hdr_by_hit.setdefault(r_idx, []).extend(
+            ti for cs, ce, ti in tok_ranges if ce > m.start() and cs < m.end()
+        )
+    for r_idx in range(min(int(top_header_hits), len(hit_char_ranges))):
+        for ti in hdr_by_hit.get(r_idx, ()):
+            if len(kept_set) < k_keep:
+                kept_set.add(ti)
+
+    q_terms = {t for t in re.findall(r"[a-z0-9]+", (query_text or "").lower()) if len(t) >= 2}
+    iv_list = locate_token_spans(token_texts[:n_tok], protected_spans)
+    scored_occs: List[Tuple[int, int, int, int, int, str]] = []
+    for sp, occs in iv_list:
+        sp_parts = set(re.findall(r"[a-z0-9]+", sp.lower()))
+        q_ov = len(sp_parts & q_terms)
+        has_sep = ("_" in sp) or ("::" in sp) or ("." in sp) or ("-" in sp)
+        spec_q = (52429 if has_sep else 26214) + (26214 * min(len(sp), 24)) // 24
+        for ts, te in occs:
+            span_len = te - ts
+            if span_len <= 0 or span_len > int(max_span_len):
+                continue
+            ch_start = tok_ranges[ts][0]
+            r_idx = _hit_rank_at(ch_start)
+            ctx = full_text[max(0, ch_start - 80) : min(len(full_text), ch_start + 120)].lower()
+            ctx_ov = sum(1 for qt in q_terms if qt in ctx)
+            rank_q = (65536 * 5) // (5 + 4 * r_idx)
+            base_q = 65536 + 262144 * q_ov + 32768 * min(ctx_ov, 6) + spec_q
+            score_q = (rank_q * base_q) >> 16
+            scored_occs.append((-score_q, span_len, r_idx, ts, te, sp))
+
+    scored_occs.sort()
+    seen_sp: Set[str] = set()
+    for _neg_sc, _slen, _r_idx, ts, te, sp in scored_occs:
+        if sp in seen_sp:
+            continue
+        need = [t for t in range(ts, te) if t not in kept_set]
+        if len(kept_set) + len(need) <= k_keep:
+            kept_set.update(need)
+            seen_sp.add(sp)
+
+    if len(kept_set) < k_keep:
+        scores = (
+            [float(x) for x in token_scores[:n_tok]]
+            if token_scores is not None and len(token_scores) >= n_tok
+            else [0.0] * n_tok
+        )
+        for ti in sorted((t for t in range(n_tok) if t not in kept_set), key=lambda t: (-scores[t], t)):
+            if len(kept_set) >= k_keep:
+                break
+            kept_set.add(ti)
+
+    return sorted(kept_set)
+
+
 def _require_torch() -> Any:
     import torch
 
@@ -815,6 +937,15 @@ def run_model_eval(args: argparse.Namespace) -> Dict[str, Any]:
     tok_evict_all: Dict[str, Dict[str, List[float]]] = {
         str(msl): {str(tb): [] for tb in DEFAULT_TOKEN_EVICTION_BUDGETS} for msl in DEFAULT_MAX_SPAN_LENS
     }
+    tok_qr_mass: Dict[str, Dict[str, List[float]]] = {
+        str(msl): {str(tb): [] for tb in DEFAULT_TOKEN_EVICTION_BUDGETS} for msl in DEFAULT_MAX_SPAN_LENS
+    }
+    tok_qr_surv: Dict[str, Dict[str, List[float]]] = {
+        str(msl): {str(tb): [] for tb in DEFAULT_TOKEN_EVICTION_BUDGETS} for msl in DEFAULT_MAX_SPAN_LENS
+    }
+    tok_qr_all: Dict[str, Dict[str, List[float]]] = {
+        str(msl): {str(tb): [] for tb in DEFAULT_TOKEN_EVICTION_BUDGETS} for msl in DEFAULT_MAX_SPAN_LENS
+    }
 
     auth_hist_bins = {"1..10": 0, "11..20": 0, ">20": 0}
     auth_hist_max = 0
@@ -973,6 +1104,24 @@ def run_model_eval(args: argparse.Namespace) -> Dict[str, Any]:
                         if sv["all_spans_survived"] is not None:
                             tok_evict_all[str(msl)][str(tb)].append(1.0 if sv["all_spans_survived"] else 0.0)
 
+                    kept_qr = select_tokens_query_ranked_dedup_atomic(
+                        len(d_ids),
+                        doc_tok_strs,
+                        tb,
+                        q_txt,
+                        protected_spans=spans,
+                        max_span_len=msl,
+                        token_scores=tok_mass,
+                    )
+                    kept_qr_set = set(kept_qr)
+                    tok_qr_mass[str(msl)][str(tb)].append(sum(tok_mass[t] for t in kept_qr))
+                    if gold_intervals:
+                        sv_qr = compute_exact_span_survival(gold_intervals, kept_qr_set)
+                        if sv_qr["exact_span_survival_rate"] is not None:
+                            tok_qr_surv[str(msl)][str(tb)].append(float(sv_qr["exact_span_survival_rate"]))
+                        if sv_qr["all_spans_survived"] is not None:
+                            tok_qr_all[str(msl)][str(tb)].append(1.0 if sv_qr["all_spans_survived"] else 0.0)
+
     if evaluated_queries == 0:
         raise RuntimeError(f"eval_kv_page_selection produced 0 evaluated queries (skipped={skipped_queries})")
 
@@ -1003,6 +1152,7 @@ def run_model_eval(args: argparse.Namespace) -> Dict[str, Any]:
         }
 
     tok_evict_out: Dict[str, Any] = {}
+    tok_qr_out: Dict[str, Any] = {}
     for msl in DEFAULT_MAX_SPAN_LENS:
         msl_k = str(msl)
         tok_evict_out[f"max_span_len_{msl}"] = {
@@ -1010,6 +1160,14 @@ def run_model_eval(args: argparse.Namespace) -> Dict[str, Any]:
                 "mean_attention_mass": _mean(tok_evict_mass[msl_k][str(tb)]),
                 "mean_exact_span_survival_rate": _mean(tok_evict_surv[msl_k][str(tb)]),
                 "mean_all_spans_survived_rate": _mean(tok_evict_all[msl_k][str(tb)]),
+            }
+            for tb in DEFAULT_TOKEN_EVICTION_BUDGETS
+        }
+        tok_qr_out[f"max_span_len_{msl}"] = {
+            str(tb): {
+                "mean_attention_mass": _mean(tok_qr_mass[msl_k][str(tb)]),
+                "mean_exact_span_survival_rate": _mean(tok_qr_surv[msl_k][str(tb)]),
+                "mean_all_spans_survived_rate": _mean(tok_qr_all[msl_k][str(tb)]),
             }
             for tb in DEFAULT_TOKEN_EVICTION_BUDGETS
         }
@@ -1029,6 +1187,7 @@ def run_model_eval(args: argparse.Namespace) -> Dict[str, Any]:
         },
         "by_subpage_tokens": per_size,
         "token_level_protected_span_eviction": tok_evict_out,
+        "token_level_query_ranked_atomic_eviction": tok_qr_out,
     }
 
 

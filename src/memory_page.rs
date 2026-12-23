@@ -1294,7 +1294,10 @@ pub fn f32_to_f16(val: f32) -> u16 {
 pub fn quantize_tensor_to_mkkv(values: &[f32], quant: KvQuantKind) -> Result<(Vec<u8>, Vec<u8>)> {
     match quant {
         KvQuantKind::Bf16 => {
-            let mut data = Vec::with_capacity(values.len() * 2);
+            let cap = values.len().checked_mul(2).ok_or_else(|| {
+                MindfallError::Validation("MKKV bf16 byte length overflow".into())
+            })?;
+            let mut data = Vec::with_capacity(cap);
             for &v in values {
                 data.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
             }
@@ -1444,23 +1447,23 @@ pub(crate) fn dequantize_mkkv_tensor_to_f32_scalar(
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 fn dequantize_mkkv_bf16_neon(data: &[u8], n_elements: usize) -> Vec<f32> {
     use std::arch::aarch64::*;
-    let mut out = vec![0.0f32; n_elements];
+    let mut out = Vec::<f32>::with_capacity(n_elements);
     let chunks8 = n_elements / 8;
     let out_ptr = out.as_mut_ptr();
     let in_ptr = data.as_ptr();
     unsafe {
         for i in 0..chunks8 {
-            let mut tmp = [0u16; 8];
-            std::ptr::copy_nonoverlapping(in_ptr.add(i * 16), tmp.as_mut_ptr() as *mut u8, 16);
-            let v16 = vld1q_u16(tmp.as_ptr());
+            let v16 = vreinterpretq_u16_u8(vld1q_u8(in_ptr.add(i * 16)));
             let lo32 = vshlq_n_u32::<16>(vmovl_u16(vget_low_u16(v16)));
             let hi32 = vshlq_n_u32::<16>(vmovl_high_u16(v16));
             vst1q_f32(out_ptr.add(i * 8), vreinterpretq_f32_u32(lo32));
             vst1q_f32(out_ptr.add(i * 8 + 4), vreinterpretq_f32_u32(hi32));
         }
-    }
-    for i in (chunks8 * 8)..n_elements {
-        out[i] = bf16_to_f32(u16::from_le_bytes([data[i * 2], data[i * 2 + 1]]));
+        for i in (chunks8 * 8)..n_elements {
+            let val = bf16_to_f32(u16::from_le_bytes([data[i * 2], data[i * 2 + 1]]));
+            out_ptr.add(i).write(val);
+        }
+        out.set_len(n_elements);
     }
     out
 }
@@ -1625,13 +1628,16 @@ pub fn dequantize_mkkv_tensor_to_f32(
                     ));
                 }
                 let n_groups = n_elements / 32;
-                if data.len() != n_elements || scales_f16.len() != n_groups * 2 {
+                let expected_scales = n_groups.checked_mul(2).ok_or_else(|| {
+                    MindfallError::Validation("MKKV int8_g32 scale byte length overflow".into())
+                })?;
+                if data.len() != n_elements || scales_f16.len() != expected_scales {
                     return Err(MindfallError::Validation(format!(
                         "MKKV int8_g32 buffer length mismatch (data={}, scales={}, expected {}/{})",
                         data.len(),
                         scales_f16.len(),
                         n_elements,
-                        n_groups * 2
+                        expected_scales
                     )));
                 }
                 return Ok(dequantize_mkkv_int8_g32_neon(data, scales_f16, n_elements));
@@ -1643,13 +1649,16 @@ pub fn dequantize_mkkv_tensor_to_f32(
                     ));
                 }
                 let n_groups = n_elements / 32;
-                if data.len() != n_elements / 2 || scales_f16.len() != n_groups * 2 {
+                let expected_scales = n_groups.checked_mul(2).ok_or_else(|| {
+                    MindfallError::Validation("MKKV int4_g32 scale byte length overflow".into())
+                })?;
+                if data.len() != n_elements / 2 || scales_f16.len() != expected_scales {
                     return Err(MindfallError::Validation(format!(
                         "MKKV int4_g32 buffer length mismatch (data={}, scales={}, expected {}/{})",
                         data.len(),
                         scales_f16.len(),
                         n_elements / 2,
-                        n_groups * 2
+                        expected_scales
                     )));
                 }
                 return Ok(dequantize_mkkv_int4_g32_neon(data, scales_f16, n_elements));
@@ -2193,6 +2202,17 @@ fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+fn digest_to_hex(digest: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = Vec::with_capacity(digest.len() * 2);
+    for &b in digest {
+        buf.push(HEX[(b >> 4) as usize]);
+        buf.push(HEX[(b & 0x0F) as usize]);
+    }
+    // SAFETY: `HEX` contains only ASCII hex bytes.
+    unsafe { String::from_utf8_unchecked(buf) }
+}
+
 fn compute_combined_checksum(raw_bytes: &[u8], latent_opt: Option<&[u8]>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(raw_bytes);
@@ -2202,11 +2222,7 @@ fn compute_combined_checksum(raw_bytes: &[u8], latent_opt: Option<&[u8]>) -> Str
     } else {
         hasher.update([0x00]);
     }
-    let mut out = String::with_capacity(64);
-    for b in hasher.finalize() {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
+    digest_to_hex(&hasher.finalize())
 }
 
 /// Authorize, verify, lay out, and admit ordered `MKKV` v1 or mixed `v2` (`"mixed_v2"`)
@@ -2470,12 +2486,7 @@ pub struct MemoryPageStore {
 pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
+    digest_to_hex(&hasher.finalize())
 }
 
 fn validate_safe_ref(page_ref: &str) -> Result<()> {
@@ -2617,19 +2628,8 @@ impl MemoryPageStore {
                 manifest.payload_reference, manifest.content_hash
             )));
         }
-        let mut combined_hasher = Sha256::new();
-        combined_hasher.update(&payload.raw_bytes);
-        if let Some(ref latent) = payload.latent_blob {
-            combined_hasher.update([0x01]);
-            combined_hasher.update(latent);
-        } else {
-            combined_hasher.update([0x00]);
-        }
-        let checksum_digest = combined_hasher.finalize();
-        let mut computed_checksum = String::with_capacity(64);
-        for b in checksum_digest {
-            computed_checksum.push_str(&format!("{b:02x}"));
-        }
+        let computed_checksum =
+            compute_combined_checksum(&payload.raw_bytes, payload.latent_blob.as_deref());
         if computed_checksum != manifest.checksum {
             return Err(MindfallError::Validation(format!(
                 "page {} checksum mismatch: computed {computed_checksum}, manifest {}",
@@ -2757,18 +2757,7 @@ impl MemoryPageStore {
                 None
             };
 
-        let mut combined_hasher = Sha256::new();
-        combined_hasher.update(&raw_bytes);
-        if let Some(ref latent) = latent_opt {
-            combined_hasher.update([0x01]);
-            combined_hasher.update(latent);
-        } else {
-            combined_hasher.update([0x00]);
-        }
-        let mut computed_checksum = String::with_capacity(64);
-        for b in combined_hasher.finalize() {
-            computed_checksum.push_str(&format!("{b:02x}"));
-        }
+        let computed_checksum = compute_combined_checksum(&raw_bytes, latent_opt.as_deref());
         if computed_checksum != manifest.checksum {
             return Err(MindfallError::Validation(format!(
                 "page {page_ref} corrupted combined payload (checksum mismatch)"
@@ -2997,18 +2986,7 @@ impl MemoryPageStore {
             None
         };
 
-        let mut combined_hasher = Sha256::new();
-        combined_hasher.update(&raw_bytes);
-        if let Some(ref latent) = latent_opt {
-            combined_hasher.update([0x01]);
-            combined_hasher.update(latent);
-        } else {
-            combined_hasher.update([0x00]);
-        }
-        let mut computed_checksum = String::with_capacity(64);
-        for b in combined_hasher.finalize() {
-            computed_checksum.push_str(&format!("{b:02x}"));
-        }
+        let computed_checksum = compute_combined_checksum(&raw_bytes, latent_opt.as_deref());
         if computed_checksum != manifest.checksum {
             return fail(entry, "combined payload checksum mismatch".into());
         }

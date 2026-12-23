@@ -10881,6 +10881,40 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertEqual(trie.next_token_biases([99, 10], gate_strength=1.25), {})
         self.assertEqual(trie.next_token_biases([10, 20], gate_strength=1.25), {30: 1.25})
 
+        # 6. Query-ranked deduplicated atomic protected-span eviction (Q16 integer tie-breaking):
+        # Distractor spans in rank-1..rank-3 have high dummy token_scores, while gold span in rank-0
+        # matches the query ("reconcile_kv_cache") and has 0.0 token_scores -> query-ranked MUST preserve it atomically!
+        qr_toks = [" sink"] * 8 + ["[mem:1]", " fn ", "reconcile", "_", "kv", "_", "cache", "()", "[/mem:1]"]
+        distractor_spans = []
+        for idx_d in range(12):
+            ds = f"distractor_ident_{idx_d:02d}"
+            distractor_spans.append(ds)
+            qr_toks.extend([f"[mem:{idx_d + 2}]", " ", f"distractor_", f"ident_", f"{idx_d:02d}", f"[/mem:{idx_d + 2}]"])
+        qr_toks.extend([" tail"] * 8)
+        qr_scores = [0.0] * len(qr_toks)
+        for ti, tk in enumerate(qr_toks):
+            if "distractor" in tk or "ident" in tk:
+                qr_scores[ti] = 50.0
+        gold_sp = "reconcile_kv_cache"
+        all_sp = [gold_sp] + distractor_spans
+        gold_iv = ekps.locate_token_spans(qr_toks, [gold_sp])
+        kept_qr = set(
+            ekps.select_tokens_query_ranked_dedup_atomic(
+                len(qr_toks),
+                qr_toks,
+                budget_tokens=28,
+                query_text="What does reconcile_kv_cache do?",
+                protected_spans=all_sp,
+                max_span_len=20,
+                sink_tokens=8,
+                tail_tokens=8,
+                top_header_hits=2,
+                token_scores=qr_scores,
+            )
+        )
+        self.assertTrue(ekps.compute_exact_span_survival(gold_iv, kept_qr)["all_spans_survived"])
+        self.assertLessEqual(len(kept_qr), 28)
+
     def test_phase_c_wave9_pure_stdlib_helpers_and_cli_parsing(self) -> None:
         """Pure-stdlib Phase C / Wave 9 tests: domain token caps, mem-id extraction, CLI flags, quantized mm arms."""
         import argparse
@@ -10980,6 +11014,65 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertIn("--suite2-span-trie-all-arms", p57_src)
         self.assertIn("--max-new-tokens-by-domain", p57_src)
         self.assertIn("peft_model.train()\n            controller.set_off()", tmkv_src)
+
+        # 5. Suite 2 dual-channel 208-token window & reader_truncated fallback (fail-closed single-doc preserved).
+        self.assertIn("literal_max_doc_tokens: int = 208", p57_src)
+        self.assertIn('"--literal-max-doc-tokens", type=int, default=208', p57_src)
+        route_node = next(
+            n for n in p57_tree.body if isinstance(n, ast.FunctionDef) and n.name == "_decide_suite2_dual_channel_route"
+        )
+        r_ns: Dict[str, Any] = {"Optional": Optional, "Dict": Dict, "Any": Any, "Tuple": Tuple}
+        exec(compile(ast.Module(body=[route_node], type_ignores=[]), "<p57_route>", "exec"), r_ns)
+        decide_route = r_ns["_decide_suite2_dual_channel_route"]
+
+        # 250-tok reader_truncated=True on authorized doc MUST fall back to MongrelKV (never reader_rejected_abstain).
+        self.assertEqual(
+            decide_route(
+                all_hits_authorized=True,
+                top1_doc_tokens=200,
+                literal_max_doc_tokens=208,
+                num_retained_hits=1,
+                g_res={"reader_truncated": True, "gate_authorized": False, "literal_confident": False},
+                min_literal_span_prob=0.50,
+            ),
+            ("mongrel_kv", "mongrel_kv_reader_truncated_fallback", "reader_truncated_fallback_mongrel_kv"),
+        )
+        # Multi-hit (num_retained_hits > 1) untrimmed hit #1 reject on authorized context falls back to MongrelKV.
+        self.assertEqual(
+            decide_route(
+                all_hits_authorized=True,
+                top1_doc_tokens=150,
+                literal_max_doc_tokens=208,
+                num_retained_hits=4,
+                g_res={"reader_truncated": False, "gate_authorized": False, "literal_confident": False},
+                min_literal_span_prob=0.50,
+            ),
+            ("mongrel_kv", "mongrel_kv_multihit_reader_fallback", "multihit_top1_reader_no_span_fallback_mongrel_kv"),
+        )
+        # Untrimmed single-doc rejection stays strictly fail-closed (ABSTAIN_ANSWER, Codex R8 P1-05).
+        self.assertEqual(
+            decide_route(
+                all_hits_authorized=True,
+                top1_doc_tokens=150,
+                literal_max_doc_tokens=208,
+                num_retained_hits=1,
+                g_res={"reader_truncated": False, "gate_authorized": False, "literal_confident": False},
+                min_literal_span_prob=0.50,
+            ),
+            ("abstain", "reader_rejected_abstain", "front_gate_reader_rejected"),
+        )
+        # Any unauthorized hit ALWAYS fails closed (ABSTAIN_ANSWER).
+        self.assertEqual(
+            decide_route(
+                all_hits_authorized=False,
+                top1_doc_tokens=100,
+                literal_max_doc_tokens=208,
+                num_retained_hits=4,
+                g_res={"reader_truncated": False, "gate_authorized": True, "literal_confident": True, "literal_span": "x", "best_span_prob": 0.99},
+                min_literal_span_prob=0.50,
+            ),
+            ("abstain", "auth_rejected_abstain", "deterministic_auth_rejected"),
+        )
 
     def test_phase_c_wave9_counterfactual_bare_cite_anti_refusal_and_length_eos_torch(self) -> None:
         """Torch-gated Wave 9 unit test: counterfactual bare-cite UL, T1 anti-refusal (skipping tok 0), T2 EOS."""

@@ -1141,3 +1141,34 @@ Following the NexKV transferability review (`arXiv:2612.33383`), closed the in-r
   - Live `4,120`-tok `l23q8_restq4` on Zhouyi V3 NPU: `kv_cold_strict` `2,191.2 ms` (`15.00×` vs `rag_cold 32,877.4 ms`), `kv_warm_strict` **`1,963.6 ms` (`16.74×` / `52.6×` TTFT)**, `kv_warm_trusted` **`1,948.5 ms` (`16.87×`, `reg = 180.50 ms`)**.
   - Live `DFlash k=3 --mkkv-auto-route` probe (`tripi-server 1.16.1`): `pp_tps = 74.82`, `decode_tps = 18.06`, `ttft_ms = 454.42`, `toks_per_pass = 1.625`.
   - ARM64 `+fp16` `2,048`-tok `MKKV` v2 (`fa_5_11_17_23`): **`l5_11q8_l17_23q4` `8.902 ms` total** (`decode+dequant 7.529 ms` @ `8.91 GB/s`, `rope_rebase 1.373 ms`, `13,631,604 B`, `6,656.06 B/tok`) vs `l23q8_restq4` `9.982 ms` total (`decode+dequant 6.236 ms` @ `10.76 GB/s`, `rope_rebase 3.746 ms`, `11,534,452 B`, `5,632.06 B/tok`); **`211/211` ARM64 tests PASS**.
+
+### 5.18 Locked-120 Reader Census, Live Zhouyi V3 NPU EarlyQ8 E2E, Query-Ranked Atomic Eviction & ARM64 Memory-Page Hardening (`2026-12-23`)
+
+- **Live `agent-orange` Zhouyi V3 NPU `l5_11q8_l17_23q4` (`earlyq8`) vs `l23q8_restq4` E2E (`MindfallRuntime::run_turn_with_kv_page` via `--bench-kv-turn`, `tripi-server 1.16.1`, `mindfall-a2-champ-Q4_K_M-tripi2d.gguf` + `npu-q4t-w8192` + `DFlash k=3` + `--mkkv-auto-route`, `4,120` tok):**
+  - 100% byte-identical exact-answer parity across all 8 runs (`rag_cold`, `kv_cold_strict`, `kv_warm_strict`, `kv_warm_trusted` for both profiles): `"Port: 9473, Authorization Token: COBALT-XR7729, Function: reconcile_store_kv_cache_invalidations"` (`pld_l2_accepted = 15`, `toks_per_pass = 2.062`).
+
+| Profile (`.mkkv` bytes) | Mode | Reg (ms) | Wall (ms) | TTFT (ms) | Decode TPS | Speedup vs `rag_cold` |
+|---|---|---:|---:|---:|---:|---|
+| **`l5_11q8_l17_23q4`** (`27,422,836` B) | `rag_cold` | — | 33,681.6 | 30,782.26 | — | 1.00× |
+| **`l5_11q8_l17_23q4`** | `kv_cold_strict` | 237.58 | 2,693.9 | 629.93 | — | 12.50× wall / 48.87× TTFT |
+| **`l5_11q8_l17_23q4`** | `kv_warm_strict` | 0.00 | 2,215.6 | 579.54 | 20.70 | 15.20× wall / 53.12× TTFT |
+| **`l5_11q8_l17_23q4`** | `kv_warm_trusted` | 0.00 | **2,161.5** | **572.77** | — | **15.58× wall / 53.74× TTFT** |
+| **`l23q8_restq4`** (`23,203,956` B) | `rag_cold` | — | 33,566.1 | 30,701.54 | — | 1.00× |
+| **`l23q8_restq4`** | `kv_cold_strict` | 158.62 | 2,475.1 | 571.50 | — | 13.56× wall / 53.72× TTFT |
+| **`l23q8_restq4`** | `kv_warm_strict` | 0.00 | 2,242.6 | 605.31 | — | 14.97× wall / 50.72× TTFT |
+| **`l23q8_restq4`** | `kv_warm_trusted` | 0.00 | **2,148.6** | **575.79** | 21.02 | **15.62× wall / 53.32× TTFT** |
+
+- **Locked-120 Reader Window Census (exact `nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16` `GemmaTokenizer`, `window = 208` wrapped tokens, `n = 120`):**
+  - `96.7%–98.3%` (`116–118/120`) of wrapped top-1 chunks exceed the `208`-token front-gate reader window, and `58.3%–60.8%` (`70–73/120`) sat inside the old `209..512` silent-truncation trap; in `tiered_v1`, `30/79` (`38.0%`) of retrieved gold chunks live in hits `#2..#8` (`formal=13/7/0`, `git=17/3/0`, `lme=4/5/11`, `mab=3/2/15`, `persona=4/9/7`, `swe=8/4/8` for `hit_1 / 2..8 / miss`).
+
+| Manifest (`n = 120`) | Top-1 `<=208` | `209..512` | `>512` | `min / p50 / p90 / max` | Gold `hit_1 / 2..8 / miss` | Span Vis `top1 0..208 / >208 / hits 2..8 / miss / abstain` |
+|---|---:|---:|---:|---|---:|---:|
+| `locked_120_rust_best.jsonl` (`base`) | 2 | 73 | 45 | `39 / 486.5 / 701.6 / 900` | `50 / 18 / 52` | `38 / 6 / 18 / 56 / 2` |
+| `locked_120_rust_tiered_v1.jsonl` (`tiered_v1`) | 4 | 70 | 46 | `39 / 490.0 / 707.2 / 1011` | `49 / 30 / 41` | `37 / 5 / 17 / 59 / 2` |
+
+- **Query-Ranked, Hit-Rank-Gated, Deduplicated Atomic Span Eviction under Real Bolt `GemmaTokenizer` (`locked_120_chat.jsonl` + `locked_120_rust_tiered_v1.jsonl`, `120` queries, `44` with gold spans, `33.92` mean authorized spans/query, `max_span_len = 20`):**
+  - `unranked_attn_tok` (`select_tokens_protected_span_eviction`): `256` tok `exact_span = 0.02159` (`all_spans = 0.0`), `512` tok `exact_span = 0.08523` (`all_spans = 0.04545`).
+  - **`query_ranked_dedup_atomic`** (`select_tokens_query_ranked_dedup_atomic`, Q16 integer scoring & total-order tie-breaking): `256` tok **`exact_span = 0.21672` (`10.0×`)** (`all_spans = 0.09091`), `512` tok **`exact_span = 0.72336` (`8.5×`)** (`all_spans = 0.54545`).
+- **ARM64 `src/memory_page.rs` Hardening & Speedups:**
+  - Replaced all 5 per-byte `format!("{b:02x}")` loops with zero-alloc `digest_to_hex`, eliminated redundant `memset(0)` + 16B `tmp` copy in `dequantize_mkkv_bf16_neon` (direct unaligned `vld1q_u8` load), added `.checked_mul(2)` on BF16/INT8/INT4 capacity math, and preserved fail-closed `StrictDiskHash` verification (`memory_page::tests` `7/7 PASS` bit-exact locally and on ARM64 `+fp16`).
+  - ARM64 `+fp16` `2,048`-tok `--bench-mkkv-arm`: `bf16` `decode_dequant = 6.915 ms` (`9.70 GB/s`, `rope_rebase = 2.297 ms`, `total_load = 9.212 ms`); `l5_11q8_l17_23q4` `decode_dequant = 7.393 ms` (`9.08 GB/s`, vs `7.529 ms` @ `8.91 GB/s` before).

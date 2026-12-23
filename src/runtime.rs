@@ -1269,13 +1269,13 @@ impl TriPiBackend {
                     _ => Some(step_tel),
                 };
                 let step_usage = parsed.get("usage").and_then(|usage| {
-                    let pt = usage.get("prompt_tokens")?.as_u64()? as usize;
-                    let ct = usage.get("completion_tokens")?.as_u64()? as usize;
+                    let pt = usize::try_from(usage.get("prompt_tokens")?.as_u64()?).ok()?;
+                    let ct = usize::try_from(usage.get("completion_tokens")?.as_u64()?).ok()?;
                     Some((pt, ct))
                 });
                 if let Some((p, c)) = step_usage {
-                    self.accum_prompt_tokens += p;
-                    self.accum_completion_tokens += c;
+                    self.accum_prompt_tokens = self.accum_prompt_tokens.saturating_add(p);
+                    self.accum_completion_tokens = self.accum_completion_tokens.saturating_add(c);
                     self.latest_prompt_tokens = Some(p);
                     self.latest_completion_tokens = Some(c);
                     self.usage_steps += 1;
@@ -2465,6 +2465,13 @@ pub struct MindfallRuntime<B: LlamaBackend> {
     reranker: Option<Arc<dyn Reranker>>,
     turn_ledger: Option<Arc<std::sync::Mutex<TurnLedger>>>,
     kv_page_session: Option<Arc<std::sync::Mutex<crate::memory_page::MongrelKvPageSession>>>,
+    kv_page_store: Option<Arc<crate::memory_page::MemoryPageStore>>,
+    active_kv_page: Option<crate::memory_page::PreparedKvPage>,
+    kv_page_ref: Option<String>,
+    kv_expected_tokenizer_fp: Option<String>,
+    kv_expected_model_fp: Option<String>,
+    kv_expected_adapter_fp: Option<String>,
+    kv_literal_hints: Vec<String>,
     turn_seq: std::sync::atomic::AtomicU64,
     config: RuntimeConfig,
 }
@@ -2483,6 +2490,13 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             reranker: None,
             turn_ledger: None,
             kv_page_session: None,
+            kv_page_store: None,
+            active_kv_page: None,
+            kv_page_ref: None,
+            kv_expected_tokenizer_fp: None,
+            kv_expected_model_fp: None,
+            kv_expected_adapter_fp: None,
+            kv_literal_hints: Vec::new(),
             turn_seq: std::sync::atomic::AtomicU64::new(0),
             config,
         }
@@ -2507,6 +2521,50 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         session: Option<Arc<std::sync::Mutex<crate::memory_page::MongrelKvPageSession>>>,
     ) -> Self {
         self.kv_page_session = session;
+        self
+    }
+
+    /// Attach an optional `MemoryPageStore` for automatic fail-closed `MKKV` v2 page
+    /// resolution in `run_turn` when no explicit `PreparedKvPage` is passed.
+    pub fn with_kv_page_store(
+        mut self,
+        store: Option<Arc<crate::memory_page::MemoryPageStore>>,
+    ) -> Self {
+        self.kv_page_store = store;
+        self
+    }
+
+    /// Bind an optional active `PreparedKvPage` for automatic fail-closed `MKKV` v2
+    /// validation and injection in `run_turn`.
+    pub fn with_active_kv_page(mut self, page: Option<crate::memory_page::PreparedKvPage>) -> Self {
+        self.active_kv_page = page;
+        self
+    }
+
+    /// Restrict automatic `MemoryPageStore` resolution to a specific `payload_reference`.
+    pub fn with_kv_page_ref(mut self, page_ref: Option<String>) -> Self {
+        self.kv_page_ref = page_ref;
+        self
+    }
+
+    /// Configure expected tokenizer, model, and optional adapter fingerprints for
+    /// automatic `MemoryPageStore` resolution.
+    pub fn with_kv_expected_fingerprints(
+        mut self,
+        tokenizer_fp: Option<String>,
+        model_fp: Option<String>,
+        adapter_fp: Option<String>,
+    ) -> Self {
+        self.kv_expected_tokenizer_fp = tokenizer_fp;
+        self.kv_expected_model_fp = model_fp;
+        self.kv_expected_adapter_fp = adapter_fp;
+        self
+    }
+
+    /// Configure default literal hints forwarded only when a `PreparedKvPage` is
+    /// authorized and staged for latent KV injection.
+    pub fn with_kv_literal_hints(mut self, hints: Vec<String>) -> Self {
+        self.kv_literal_hints = hints;
         self
     }
 
@@ -2690,6 +2748,219 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         res
     }
 
+    fn infer_mkkv_scope_from_layer_set(
+        layer_set: &[u16],
+    ) -> Option<crate::kv_economics::MongrelKvScope> {
+        use crate::kv_economics::MongrelKvScope;
+        [
+            MongrelKvScope::Fa5To23GlobalOnly,
+            MongrelKvScope::Full0To23,
+            MongrelKvScope::Top17To23,
+            MongrelKvScope::Donor22To23,
+            MongrelKvScope::Donor23Only,
+            MongrelKvScope::FaPlus22,
+            MongrelKvScope::FaPlusTop17,
+            MongrelKvScope::Top11To23,
+        ]
+        .into_iter()
+        .find(|scope| scope.layer_ids() == layer_set)
+    }
+
+    fn verify_kv_page_against_snapshot(
+        &self,
+        page: &crate::memory_page::PreparedKvPage,
+        snapshot: mongreldb_core::Snapshot,
+        frozen_read_ts: i64,
+    ) -> Result<()> {
+        // Codex R16 P0 #2: Bind prepared page against the pinned DB snapshot and
+        // unacknowledged KV invalidation outbox so superseded/retired rows never inject.
+        let rec = self
+            .store
+            .get_memory_at(page.memory_id(), Some(snapshot))?
+            .ok_or_else(|| {
+                MindfallError::Authorization(format!(
+                    "KV page {} memory_id={} missing or hidden at turn snapshot",
+                    page.page_ref,
+                    page.memory_id()
+                ))
+            })?;
+        if rec.state != "active"
+            || rec.tenant_id != self.config.tenant_id
+            || rec.repo_id != page.repo_id()
+            || rec.valid_from_ts != page.valid_from_ts()
+            || rec.valid_to_ts != page.valid_to_ts()
+            || frozen_read_ts < rec.valid_from_ts
+            || frozen_read_ts > rec.valid_to_ts
+        {
+            return Err(MindfallError::Authorization(format!(
+                "KV page {} memory_id={} stale or mismatched against turn snapshot (state={}, range=[{}, {}], read_ts={frozen_read_ts})",
+                page.page_ref,
+                page.memory_id(),
+                rec.state,
+                rec.valid_from_ts,
+                rec.valid_to_ts
+            )));
+        }
+        if self
+            .store
+            .pending_kv_invalidation_receipts(self.config.tenant_id)?
+            .iter()
+            .any(|&(_, mid)| mid == page.memory_id())
+        {
+            return Err(MindfallError::Authorization(format!(
+                "KV page {} memory_id={} has pending KV invalidation receipt",
+                page.page_ref,
+                page.memory_id()
+            )));
+        }
+        Ok(())
+    }
+
+    fn authorize_and_stage_kv_page(
+        &mut self,
+        page: &crate::memory_page::PreparedKvPage,
+        session_arc: &Arc<std::sync::Mutex<crate::memory_page::MongrelKvPageSession>>,
+        snapshot: mongreldb_core::Snapshot,
+        frozen_read_ts: i64,
+    ) -> Result<bool> {
+        {
+            let sess = session_arc
+                .lock()
+                .map_err(|_| MindfallError::Runtime("kv_page_session mutex poisoned".into()))?;
+            sess.authorize_prepared_page_for_turn(
+                page,
+                self.config.tenant_id,
+                self.config.allowed_repos.as_ref(),
+                self.config.default_repo_id,
+                self.config.min_policy_generation,
+                frozen_read_ts,
+                true,
+            )?;
+        }
+        self.verify_kv_page_against_snapshot(page, snapshot, frozen_read_ts)?;
+        self.backend.inject_mongrel_kv_page(page)
+    }
+
+    fn resolve_kv_page_from_store(
+        &self,
+        page_store: &crate::memory_page::MemoryPageStore,
+        session_arc: &Arc<std::sync::Mutex<crate::memory_page::MongrelKvPageSession>>,
+        snapshot: mongreldb_core::Snapshot,
+        frozen_read_ts: i64,
+    ) -> Result<Option<crate::memory_page::PreparedKvPage>> {
+        let mut refs: Vec<String> = page_store.list_manifest_refs()?.into_iter().collect();
+        refs.sort();
+        if let Some(ref target_ref) = self.kv_page_ref {
+            if !refs.iter().any(|r| r == target_ref) {
+                return Ok(None);
+            }
+            refs = vec![target_ref.clone()];
+        }
+        if refs.is_empty() {
+            return Ok(None);
+        }
+
+        let mut candidates = Vec::new();
+        for page_ref in refs {
+            let manifest = page_store.read_manifest(&page_ref)?;
+            if manifest.representation_kind != "mongrel_kv" || manifest.quantization != "mixed_v2" {
+                continue;
+            }
+            candidates.push((page_ref, manifest));
+        }
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        candidates.sort_by(|a, b| {
+            b.1.policy_generation
+                .cmp(&a.1.policy_generation)
+                .then_with(|| b.1.revision_id.cmp(&a.1.revision_id))
+                .then_with(|| b.1.valid_from_ts.cmp(&a.1.valid_from_ts))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut first_err: Option<MindfallError> = None;
+        for (page_ref, manifest) in candidates {
+            let Some(scope) = Self::infer_mkkv_scope_from_layer_set(&manifest.layer_set) else {
+                if first_err.is_none() {
+                    first_err = Some(MindfallError::Validation(format!(
+                        "KV page {page_ref} has unrecognized layer_set {:?}",
+                        manifest.layer_set
+                    )));
+                }
+                continue;
+            };
+            let req_repo = manifest.principal_scope.1;
+            let repo_ok = match self.config.allowed_repos.as_ref() {
+                Some(set) => set.contains(&req_repo),
+                None => req_repo == self.config.default_repo_id,
+            };
+            if !repo_ok {
+                if first_err.is_none() {
+                    first_err = Some(MindfallError::Authorization(format!(
+                        "KV page {page_ref} repo {req_repo} not authorized for runtime turn"
+                    )));
+                }
+                continue;
+            }
+            let expected_tok = self
+                .kv_expected_tokenizer_fp
+                .as_deref()
+                .unwrap_or(&manifest.tokenizer_fingerprint);
+            let expected_model = self
+                .kv_expected_model_fp
+                .as_deref()
+                .unwrap_or(&manifest.model_fingerprint);
+            let expected_adapter = self
+                .kv_expected_adapter_fp
+                .as_deref()
+                .or(manifest.adapter_fingerprint.as_deref());
+
+            let prep_res = {
+                let mut sess = session_arc
+                    .lock()
+                    .map_err(|_| MindfallError::Runtime("kv_page_session mutex poisoned".into()))?;
+                sess.prepare_page(
+                    page_store,
+                    &page_ref,
+                    self.config.tenant_id,
+                    req_repo,
+                    manifest.transaction_generation.max(1),
+                    self.config.min_policy_generation,
+                    frozen_read_ts,
+                    expected_tok,
+                    expected_model,
+                    expected_adapter,
+                    scope,
+                    crate::memory_page::ExpectedPageQuant::MixedV2,
+                    0,
+                    0,
+                )
+            };
+            match prep_res {
+                Ok(page) => {
+                    match self.verify_kv_page_against_snapshot(&page, snapshot, frozen_read_ts) {
+                        Ok(()) => return Ok(Some(page)),
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(None)
+    }
+
     fn run_turn_with_kv_page_and_hints_inner(
         &mut self,
         prompt: &str,
@@ -2824,68 +3095,44 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 .set_tenant_id(format!("mf_t{}", self.config.tenant_id));
         }
         let mut injected_latent_kv = false;
-        if let Some(page) = prepared_page {
-            if let Some(ref session_arc) = self.kv_page_session {
-                // Discover capabilities lazily before checking MKKV support so a fresh
-                // TriPiBackend injects on Turn 1 without manual pre-discovery (Codex R21-P2-01).
-                self.backend.ensure_capabilities_discovered();
-                if self.backend.supports_mongrel_kv_v2() {
-                    let sess = session_arc.lock().map_err(|_| {
-                        MindfallError::Runtime("kv_page_session mutex poisoned".into())
-                    })?;
-                    sess.authorize_prepared_page_for_turn(
+        if let Some(session_arc) = self.kv_page_session.clone() {
+            // Discover capabilities lazily before checking MKKV support so a fresh
+            // TriPiBackend injects on Turn 1 without manual pre-discovery (Codex R21-P2-01).
+            self.backend.ensure_capabilities_discovered();
+            if self.backend.supports_mongrel_kv_v2() {
+                if let Some(page) = prepared_page {
+                    if self.authorize_and_stage_kv_page(
                         page,
-                        self.config.tenant_id,
-                        self.config.allowed_repos.as_ref(),
-                        self.config.default_repo_id,
-                        self.config.min_policy_generation,
+                        &session_arc,
+                        turn_snapshot.snapshot(),
                         frozen_read_ts,
-                        true,
-                    )?;
-                    drop(sess);
-                    // Codex R16 P0 #2: Bind prepared page against the pinned DB snapshot and
-                    // unacknowledged KV invalidation outbox so superseded/retired rows never inject.
-                    let rec = self
-                        .store
-                        .get_memory_at(page.memory_id(), Some(turn_snapshot.snapshot()))?
-                        .ok_or_else(|| {
-                            MindfallError::Authorization(format!(
-                                "KV page {} memory_id={} missing or hidden at turn snapshot",
-                                page.page_ref,
-                                page.memory_id()
-                            ))
-                        })?;
-                    if rec.state != "active"
-                        || rec.tenant_id != self.config.tenant_id
-                        || rec.repo_id != page.repo_id()
-                        || rec.valid_from_ts != page.valid_from_ts()
-                        || rec.valid_to_ts != page.valid_to_ts()
-                        || frozen_read_ts < rec.valid_from_ts
-                        || frozen_read_ts > rec.valid_to_ts
-                    {
-                        return Err(MindfallError::Authorization(format!(
-                            "KV page {} memory_id={} stale or mismatched against turn snapshot (state={}, range=[{}, {}], read_ts={frozen_read_ts})",
-                            page.page_ref,
-                            page.memory_id(),
-                            rec.state,
-                            rec.valid_from_ts,
-                            rec.valid_to_ts
-                        )));
-                    }
-                    if self
-                        .store
-                        .pending_kv_invalidation_receipts(self.config.tenant_id)?
-                        .iter()
-                        .any(|&(_, mid)| mid == page.memory_id())
-                    {
-                        return Err(MindfallError::Authorization(format!(
-                            "KV page {} memory_id={} has pending KV invalidation receipt",
-                            page.page_ref,
-                            page.memory_id()
-                        )));
-                    }
-                    if self.backend.inject_mongrel_kv_page(page)? {
+                    )? {
                         injected_latent_kv = true;
+                    }
+                } else if let Some(page) = self.active_kv_page.clone() {
+                    if self.authorize_and_stage_kv_page(
+                        &page,
+                        &session_arc,
+                        turn_snapshot.snapshot(),
+                        frozen_read_ts,
+                    )? {
+                        injected_latent_kv = true;
+                    }
+                } else if let Some(page_store) = self.kv_page_store.clone() {
+                    if let Some(page) = self.resolve_kv_page_from_store(
+                        &page_store,
+                        &session_arc,
+                        turn_snapshot.snapshot(),
+                        frozen_read_ts,
+                    )? {
+                        if self.authorize_and_stage_kv_page(
+                            &page,
+                            &session_arc,
+                            turn_snapshot.snapshot(),
+                            frozen_read_ts,
+                        )? {
+                            injected_latent_kv = true;
+                        }
                     }
                 }
             }
@@ -2903,7 +3150,10 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let prompt_temporal_or_mh = prompt_is_temporal_or_multi_hop(prompt);
         self.backend.set_literal_hints(Vec::new());
         if injected_latent_kv && self.backend.supports_literal_hints() {
-            if let Some(hints) = literal_hints.filter(|h| !h.is_empty()) {
+            let effective_hints = literal_hints.filter(|h| !h.is_empty()).or_else(|| {
+                (!self.kv_literal_hints.is_empty()).then_some(self.kv_literal_hints.as_slice())
+            });
+            if let Some(hints) = effective_hints {
                 self.backend.set_literal_hints(hints.to_vec());
             }
         }
@@ -4398,6 +4648,9 @@ pub mod llama_ffi {
                 .map_err(|_| MindfallError::Runtime("text exceeds i32 length".into()))?;
             let mut cap = bytes.len().saturating_add(16).max(32);
             loop {
+                let cap_i32 = i32::try_from(cap).map_err(|_| {
+                    MindfallError::Runtime("tokenize buffer exceeds i32::MAX".into())
+                })?;
                 let mut buf = vec![0 as LlamaToken; cap];
                 let n = unsafe {
                     llama_tokenize(
@@ -4405,52 +4658,87 @@ pub mod llama_ffi {
                         bytes.as_ptr().cast::<c_char>(),
                         text_len,
                         buf.as_mut_ptr(),
-                        cap as i32,
+                        cap_i32,
                         add_special,
                         true,
                     )
                 };
                 if n >= 0 {
-                    buf.truncate(n as usize);
+                    let n_usize = n as usize;
+                    if n_usize > buf.len() {
+                        cap = n_usize.checked_add(8).ok_or_else(|| {
+                            MindfallError::Runtime("tokenize buffer capacity overflow".into())
+                        })?;
+                        continue;
+                    }
+                    buf.truncate(n_usize);
                     return Ok(buf);
                 }
-                cap = (-n) as usize + 8;
+                let need = n
+                    .checked_neg()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| {
+                        MindfallError::Runtime(
+                            "llama_tokenize returned invalid negative length".into(),
+                        )
+                    })?;
+                cap = need.checked_add(8).ok_or_else(|| {
+                    MindfallError::Runtime("tokenize buffer capacity overflow".into())
+                })?;
             }
         }
 
         fn detokenize(&self, token: LlamaToken) -> Result<String> {
             let mut buf = vec![0u8; 128];
+            let buf_len_i32 = i32::try_from(buf.len())
+                .map_err(|_| MindfallError::Runtime("detokenize buffer exceeds i32::MAX".into()))?;
             let n = unsafe {
                 llama_token_to_piece(
                     self.vocab,
                     token,
                     buf.as_mut_ptr().cast::<c_char>(),
-                    buf.len() as i32,
+                    buf_len_i32,
                     0,
                     true,
                 )
             };
             if n < 0 {
-                let need = (-n) as usize;
+                let need = n
+                    .checked_neg()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| {
+                        MindfallError::Runtime(format!(
+                            "llama_token_to_piece failed for token {token}"
+                        ))
+                    })?;
                 buf.resize(need, 0);
+                let need_i32 = i32::try_from(buf.len()).map_err(|_| {
+                    MindfallError::Runtime("detokenize buffer exceeds i32::MAX".into())
+                })?;
                 let n2 = unsafe {
                     llama_token_to_piece(
                         self.vocab,
                         token,
                         buf.as_mut_ptr().cast::<c_char>(),
-                        buf.len() as i32,
+                        need_i32,
                         0,
                         true,
                     )
                 };
-                if n2 < 0 {
+                if n2 < 0 || (n2 as usize) > buf.len() {
                     return Err(MindfallError::Runtime(format!(
                         "llama_token_to_piece failed for token {token}"
                     )));
                 }
                 buf.truncate(n2 as usize);
             } else {
-                buf.truncate(n as usize);
+                let n_usize = n as usize;
+                if n_usize > buf.len() {
+                    return Err(MindfallError::Runtime(format!(
+                        "llama_token_to_piece overflow for token {token}"
+                    )));
+                }
+                buf.truncate(n_usize);
             }
             Ok(String::from_utf8_lossy(&buf).into_owned())
         }

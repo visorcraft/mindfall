@@ -126,6 +126,15 @@ fn print_usage() {
         "  --max-decoded-cache-mb <N>  Override MongrelKvPageSession decoded cache cap (default: 256 MiB)"
     );
     println!(
+        "  --kv-max-decoded-bytes <N>  Override MongrelKvPageSession decoded cache cap in bytes"
+    );
+    println!(
+        "  --kv-page <MKKV_FILE>       Stage an MKKV v2 page file for automatic LatentKvInjection (--prompt/--repl/--serve)"
+    );
+    println!(
+        "  --kv-page-dir <DIR>         Attach a MemoryPageStore dir for automatic LatentKvInjection (--prompt/--repl/--serve)"
+    );
+    println!(
         "  --bench-kv-turn <MKKV_FILE> Run real end-to-end MindfallRuntime::run_turn_with_kv_page benchmark against --tripi-server"
     );
     println!("  --prompt-file <PATH>  Read query prompt text from file (for --bench-kv-turn)");
@@ -323,6 +332,9 @@ struct CliArgs {
     bench_mkkv_arm: Option<(String, String, u32)>,
     bench_a2_e2e: Option<(String, String, u32)>,
     max_decoded_cache_mb: Option<usize>,
+    kv_max_decoded_bytes: Option<usize>,
+    kv_page: Option<PathBuf>,
+    kv_page_dir: Option<PathBuf>,
     bench_kv_turn: Option<PathBuf>,
     prompt_file: Option<PathBuf>,
     rag_prompt_file: Option<PathBuf>,
@@ -431,6 +443,9 @@ fn parse_args() -> Result<CliArgs, String> {
         bench_mkkv_arm: None,
         bench_a2_e2e: None,
         max_decoded_cache_mb: None,
+        kv_max_decoded_bytes: None,
+        kv_page: None,
+        kv_page_dir: None,
         bench_kv_turn: None,
         prompt_file: None,
         rag_prompt_file: None,
@@ -653,6 +668,28 @@ fn parse_args() -> Result<CliArgs, String> {
                     return Err("--max-decoded-cache-mb must be >= 1".into());
                 }
                 cli.max_decoded_cache_mb = Some(mb);
+            }
+            "--kv-max-decoded-bytes" => {
+                let v = args
+                    .next()
+                    .ok_or("--kv-max-decoded-bytes requires a byte count")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --kv-max-decoded-bytes '{v}'"))?;
+                if n == 0 {
+                    return Err("--kv-max-decoded-bytes must be >= 1".into());
+                }
+                cli.kv_max_decoded_bytes = Some(n);
+            }
+            "--kv-page" => {
+                let v = args.next().ok_or("--kv-page requires a .mkkv file path")?;
+                cli.kv_page = Some(PathBuf::from(v));
+            }
+            "--kv-page-dir" => {
+                let v = args
+                    .next()
+                    .ok_or("--kv-page-dir requires a MemoryPageStore directory")?;
+                cli.kv_page_dir = Some(PathBuf::from(v));
             }
             "--bench-kv-turn" => {
                 let v = args
@@ -3059,6 +3096,11 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
                                     serde_json::to_value(&out.alias_map)
                                         .unwrap_or(serde_json::Value::Null);
                             }
+                            if let Some(ref kv_tel) = out.kv_telemetry {
+                                resp_json["mindfall_kv_telemetry"] =
+                                    serde_json::to_value(kv_tel)
+                                        .unwrap_or(serde_json::Value::Null);
+                            }
                             write_http_json(&mut stream, "200 OK", &resp_json.to_string());
                         }
                         Err(e) => {
@@ -3193,6 +3235,167 @@ fn parse_tool_invocation_json(
     })
 }
 
+type RuntimeKvAttachments = (
+    Option<Arc<Mutex<MongrelKvPageSession>>>,
+    Option<Arc<MemoryPageStore>>,
+    Option<TempDirGuard>,
+);
+
+fn build_runtime_kv_attachments(
+    cli: &CliArgs,
+    store: &Arc<MindfallStore>,
+    tenant_id: i64,
+    repo_id: i64,
+    now_ns: i64,
+    max_decoded_cache_bytes: usize,
+) -> mindfall::Result<RuntimeKvAttachments> {
+    if cli.kv_page.is_none() && cli.kv_page_dir.is_none() {
+        return Ok((None, None, None));
+    }
+    if cli.kv_page.is_some() && cli.kv_page_dir.is_some() {
+        return Err(mindfall::error::MindfallError::Validation(
+            "--kv-page and --kv-page-dir cannot be combined".into(),
+        ));
+    }
+    let hmac_key = cli
+        .page_hmac_key_env
+        .as_deref()
+        .map(|v| read_hmac_key_env("--page-hmac-key-env", v))
+        .transpose()?;
+
+    if let Some(ref page_dir) = cli.kv_page_dir {
+        let page_store = Arc::new(MemoryPageStore::open(page_dir)?);
+        let mut sess = MongrelKvPageSession::new(
+            WorkingSetBudget {
+                max_bytes: max_decoded_cache_bytes.max(1024 * 1024),
+                max_entries: 64,
+            },
+            128,
+            1_000_000.0,
+        )
+        .with_max_decoded_cache_bytes(max_decoded_cache_bytes);
+        if hmac_key.is_some() {
+            sess.set_hmac_key(hmac_key);
+        }
+        return Ok((Some(Arc::new(Mutex::new(sess))), Some(page_store), None));
+    }
+
+    let mkkv_path = cli.kv_page.as_ref().expect("checked is_some above");
+    let mkkv_bytes = read_bounded_bytes(mkkv_path, MAX_BENCH_MKKV_BYTES)?;
+    let raw_mkkv_len = mkkv_bytes.len();
+    let meta = inspect_mkkv_metadata(&mkkv_bytes)?;
+    if !meta.is_mixed_v2 {
+        return Err(mindfall::error::MindfallError::Validation(format!(
+            "--kv-page {} is not an MKKV v2 blob (required for LatentKvInjection)",
+            mkkv_path.display()
+        )));
+    }
+    let tmp_dir = create_private_temp_dir("mindfall_kv_page")?;
+    let cleanup = TempDirGuard(tmp_dir.clone());
+    let page_store = Arc::new(MemoryPageStore::open(&tmp_dir)?);
+
+    let mut backing_id = 1i64;
+    if let Some(rec) = store.get_memory_at(backing_id, None)? {
+        if rec.state != "active" || rec.tenant_id != tenant_id || rec.repo_id != repo_id {
+            backing_id = (now_ns.max(2) % 1_000_000_000).saturating_add(10_000);
+        }
+    }
+    if store.get_memory_at(backing_id, None)?.is_none() {
+        store.insert_memory(&MemoryInput {
+            id: backing_id,
+            tenant_id,
+            repo_id,
+            state: "active".into(),
+            memory_kind: "doc".into(),
+            origin_lineage_id: backing_id,
+            symbol_path: "runtime/kv_page".into(),
+            content: "runtime kv page backing record".into(),
+            dense_vec: None,
+            sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms(
+                "runtime kv page backing record",
+                1.0,
+            ),
+            valid_from_ts: 1,
+            valid_to_ts: i64::MAX,
+            ingested_at: now_ns.max(100),
+            superseded_by: None,
+        })?;
+    }
+
+    let raw = b"runtime kv page authorized evidence body".to_vec();
+    let mut hasher = Sha256::new();
+    hasher.update(&raw);
+    hasher.update([0x01]);
+    hasher.update(&mkkv_bytes);
+    let mut checksum = String::with_capacity(64);
+    for b in hasher.finalize() {
+        checksum.push_str(&format!("{b:02x}"));
+    }
+    let mut manifest = MemoryPageManifest {
+        memory_id: backing_id,
+        revision_id: 1,
+        parent_id: None,
+        lineage_id: backing_id,
+        principal_scope: (tenant_id, repo_id),
+        policy_generation: 1,
+        transaction_generation: 1,
+        valid_from_ts: 1,
+        valid_to_ts: i64::MAX,
+        content_hash: sha256_bytes_hex(&raw),
+        source_byte_ranges: vec![(0, raw.len())],
+        tokenizer_fingerprint: "tok-runtime-kv".into(),
+        token_ids: vec![1, 2],
+        byte_token_map: vec![],
+        embedder_fingerprint: "emb-runtime-kv".into(),
+        representation_kind: "mongrel_kv".into(),
+        model_fingerprint: "bolt-runtime-kv".into(),
+        adapter_fingerprint: None,
+        layer_set: meta.layer_quants.iter().map(|&(lid, _)| lid).collect(),
+        shape: vec![
+            meta.layer_quants.len(),
+            meta.n_tokens as usize,
+            meta.n_kv_heads as usize,
+        ],
+        dtype: "mixed_v2".into(),
+        quantization: "mixed_v2".into(),
+        position_contract: "abs_rope_sw512".into(),
+        payload_reference: "cli_kv_page".into(),
+        checksum,
+        manifest_hmac_hex: None,
+    };
+    if let Some(ref key) = hmac_key {
+        manifest.sign_hmac(key)?;
+    }
+    page_store.stage_and_publish(
+        &manifest,
+        &PagePayload {
+            raw_bytes: raw,
+            latent_blob: Some(mkkv_bytes),
+        },
+    )?;
+
+    let mut sess = MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: raw_mkkv_len
+                .saturating_mul(4)
+                .max(max_decoded_cache_bytes)
+                .max(1024 * 1024),
+            max_entries: 16,
+        },
+        128,
+        1_000_000.0,
+    )
+    .with_max_decoded_cache_bytes(max_decoded_cache_bytes);
+    if hmac_key.is_some() {
+        sess.set_hmac_key(hmac_key);
+    }
+    Ok((
+        Some(Arc::new(Mutex::new(sess))),
+        Some(page_store),
+        Some(cleanup),
+    ))
+}
+
 fn dispatch_backend<B: LlamaBackend + 'static>(
     cli: &CliArgs,
     mut rt: MindfallRuntime<B>,
@@ -3203,12 +3406,27 @@ fn dispatch_backend<B: LlamaBackend + 'static>(
     if cli.repl {
         return run_repl_loop(&mut rt, cli.show_trace);
     }
-    let out = rt.run_turn(&cli.prompt)?;
+    let prompt_text = if let Some(ref pf) = cli.prompt_file {
+        let bytes = read_bounded_bytes(pf, MAX_BENCH_PROMPT_BYTES)?;
+        String::from_utf8(bytes).map_err(|e| {
+            mindfall::error::MindfallError::Validation(format!(
+                "prompt file {} not UTF-8: {e}",
+                pf.display()
+            ))
+        })?
+    } else {
+        cli.prompt.clone()
+    };
+    let out = rt.run_turn(&prompt_text)?;
     if cli.show_trace {
         println!("{}", out.full_transcript);
     } else {
         println!("{}", out.final_answer);
     }
+    let route_suffix = out
+        .execution_route
+        .map(|r| format!(" route={r:?}"))
+        .unwrap_or_default();
     let verify_suffix = out
         .verification
         .as_ref()
@@ -3220,7 +3438,7 @@ fn dispatch_backend<B: LlamaBackend + 'static>(
         .unwrap_or("");
     if let Some((prompt_tokens, completion_tokens)) = rt.backend().last_usage() {
         eprintln!(
-            "[mindfall_runtime] events={} prompt_tokens={} completion_tokens={} stream_chars={} kv_ingested={} kv_pos={}{verify_suffix}",
+            "[mindfall_runtime] events={} prompt_tokens={} completion_tokens={} stream_chars={} kv_ingested={} kv_pos={}{route_suffix}{verify_suffix}",
             out.events.len(),
             prompt_tokens,
             completion_tokens,
@@ -3230,7 +3448,7 @@ fn dispatch_backend<B: LlamaBackend + 'static>(
         );
     } else {
         eprintln!(
-            "[mindfall_runtime] events={} stream_chars={} kv_ingested={} kv_pos={}{verify_suffix}",
+            "[mindfall_runtime] events={} stream_chars={} kv_ingested={} kv_pos={}{route_suffix}{verify_suffix}",
             out.events.len(),
             out.tokens_generated,
             out.kv_tokens_ingested,
@@ -3382,8 +3600,11 @@ fn main() {
     }
 
     let max_decoded_cache_bytes = cli
-        .max_decoded_cache_mb
-        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .kv_max_decoded_bytes
+        .or_else(|| {
+            cli.max_decoded_cache_mb
+                .map(|mb| mb.saturating_mul(1024 * 1024))
+        })
         .unwrap_or(DEFAULT_DECODED_CACHE_BYTES);
 
     if let Some((ref scope_s, ref quant_s, n_tokens)) = cli.bench_a2_e2e {
@@ -4873,11 +5094,29 @@ fn main() {
         None
     };
 
+    let (kv_session, kv_page_store, _kv_temp_guard) = match build_runtime_kv_attachments(
+        &cli,
+        &store,
+        cfg.tenant_id,
+        cfg.default_repo_id,
+        cfg.now_ns,
+        max_decoded_cache_bytes,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("kv page setup error: {e}");
+            process::exit(2);
+        }
+    };
+
     if let Some(ref script) = cli.scripted {
         let backend = ScriptedLlamaBackend::from_script(script);
         let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
             .with_reranker(reranker)
-            .with_turn_ledger(runtime_turn_ledger);
+            .with_turn_ledger(runtime_turn_ledger)
+            .with_kv_page_session(kv_session)
+            .with_kv_page_store(kv_page_store)
+            .with_kv_literal_hints(cli.literal_hints.clone());
         if let Err(e) = dispatch_backend(&cli, rt) {
             eprintln!("runtime error: {e}");
             process::exit(1);
@@ -4900,7 +5139,11 @@ fn main() {
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let system_prompt = if !cli.repl && cli.serve.is_none() {
+        let system_prompt = if !cli.repl
+            && cli.serve.is_none()
+            && cli.kv_page.is_none()
+            && cli.tripi_endpoint != TriPiServerEndpoint::Completions
+        {
             Some(DEFAULT_SYSTEM_PROMPT.to_string())
         } else {
             None
@@ -4928,7 +5171,10 @@ fn main() {
         });
         let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
             .with_reranker(reranker)
-            .with_turn_ledger(runtime_turn_ledger);
+            .with_turn_ledger(runtime_turn_ledger)
+            .with_kv_page_session(kv_session)
+            .with_kv_page_store(kv_page_store)
+            .with_kv_literal_hints(cli.literal_hints.clone());
         if let Err(e) = dispatch_backend(&cli, rt) {
             eprintln!("tripi-server runtime error: {e}");
             process::exit(1);
@@ -4966,7 +5212,10 @@ fn main() {
         });
         let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
             .with_reranker(reranker)
-            .with_turn_ledger(runtime_turn_ledger);
+            .with_turn_ledger(runtime_turn_ledger)
+            .with_kv_page_session(kv_session)
+            .with_kv_page_store(kv_page_store)
+            .with_kv_literal_hints(cli.literal_hints.clone());
         if let Err(e) = dispatch_backend(&cli, rt) {
             eprintln!("tripi-cli runtime error: {e}");
             process::exit(1);
@@ -4994,7 +5243,10 @@ fn main() {
             };
             let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
                 .with_reranker(reranker)
-                .with_turn_ledger(runtime_turn_ledger);
+                .with_turn_ledger(runtime_turn_ledger)
+                .with_kv_page_session(kv_session)
+                .with_kv_page_store(kv_page_store)
+                .with_kv_literal_hints(cli.literal_hints.clone());
             if let Err(e) = dispatch_backend(&cli, rt) {
                 eprintln!("llama-ffi runtime error: {e}");
                 process::exit(1);

@@ -1847,6 +1847,57 @@ def load_rust_retrieval_manifest(
     return aligned, manifest_sha, eff_mode
 
 
+def _decide_suite2_dual_channel_route(
+    *,
+    all_hits_authorized: bool,
+    top1_doc_tokens: int,
+    literal_max_doc_tokens: int,
+    num_retained_hits: int,
+    g_res: Optional[Dict[str, Any]],
+    min_literal_span_prob: float,
+) -> Tuple[str, str, str]:
+    """Decide Suite 2 dual-channel action `(action, channel, routing_reason)`.
+
+    Actions: `"abstain"`, `"literal"`, `"mongrel_kv"`.
+    Invariants:
+    - Any unauthorized retained hit (`all_hits_authorized=False`) ALWAYS fails closed (`abstain`).
+    - When `top1_doc_tokens > literal_max_doc_tokens` (default `208`, matching `run_front_gate_single`'s
+      `max_length=208` window) or `g_res["reader_truncated"]` is True on an authorized context,
+      fall back cleanly to `MongrelKV` instead of falsely abstaining on a truncated doc.
+    - When `g_res["gate_authorized"]` is False on an untrimmed authorized context:
+      * Single-hit (`num_retained_hits <= 1`): fail closed (`reader_rejected_abstain`, Codex R8 P1-05).
+      * Multi-hit (`num_retained_hits > 1`): the front-gate reader only inspected hit #1 while gold
+        evidence may reside in authorized hits `#2..#8`, so fall back cleanly to `MongrelKV`.
+    """
+    if not all_hits_authorized:
+        return "abstain", "auth_rejected_abstain", "deterministic_auth_rejected"
+    if literal_max_doc_tokens > 0 and top1_doc_tokens > literal_max_doc_tokens:
+        return (
+            "mongrel_kv",
+            "mongrel_kv_experimental_long_ctx_fallback",
+            "doc_exceeds_literal_budget_reader_bypass_fallback",
+        )
+    if g_res is None:
+        return "mongrel_kv", "mongrel_kv_fallback", "no_front_gate_result_fallback"
+    if bool(g_res.get("reader_truncated", False)):
+        return "mongrel_kv", "mongrel_kv_reader_truncated_fallback", "reader_truncated_fallback_mongrel_kv"
+    if not bool(g_res.get("gate_authorized", False)):
+        if int(num_retained_hits) > 1:
+            return (
+                "mongrel_kv",
+                "mongrel_kv_multihit_reader_fallback",
+                "multihit_top1_reader_no_span_fallback_mongrel_kv",
+            )
+        return "abstain", "reader_rejected_abstain", "front_gate_reader_rejected"
+    if (
+        bool(g_res.get("literal_confident", False))
+        and bool(g_res.get("literal_span"))
+        and float(g_res.get("best_span_prob", 0.0)) >= float(min_literal_span_prob)
+    ):
+        return "literal", "literal_span", "confident_literal_span"
+    return "mongrel_kv", "mongrel_kv_fallback", "no_confident_literal_fallback"
+
+
 def _parse_max_new_tokens_by_domain(specs: Optional[Sequence[str]]) -> Dict[str, int]:
     """Parse repeatable or comma-separated `DOMAIN=N` overrides for Suite 2 per-domain generation caps."""
     out: Dict[str, int] = {}
@@ -1908,7 +1959,7 @@ def _run_locked_120_suite(
     max_span_len: int = 20,
     abstain_threshold: float = 0.50,
     min_literal_span_prob: float = 0.50,
-    literal_max_doc_tokens: int = 512,
+    literal_max_doc_tokens: int = 208,
     skip_int8: bool = False,
     int8_all_scopes: bool = False,
     l22_doc_bias: Optional[float] = None,
@@ -2571,17 +2622,20 @@ def _run_locked_120_suite(
                         "top1_state": item["top1_state"],
                         "top1_status_passed": item["top1_status"],
                     }
-                    if not g_res["gate_authorized"]:
-                        # Fail closed when the authorized front-gate reader explicitly rejects the doc (Codex R8 P1-05).
-                        pred, ch, routing_reason = ABSTAIN_ANSWER, "reader_rejected_abstain", "front_gate_reader_rejected"
+                    route_action, ch, routing_reason = _decide_suite2_dual_channel_route(
+                        all_hits_authorized=bool(item["all_hits_authorized"]),
+                        top1_doc_tokens=int(item["top1_doc_tokens"]),
+                        literal_max_doc_tokens=int(literal_max_doc_tokens),
+                        num_retained_hits=len(item["retained_hits"]),
+                        g_res=g_res,
+                        min_literal_span_prob=float(min_literal_span_prob),
+                    )
+                    if route_action == "abstain":
+                        pred = ABSTAIN_ANSWER
                         kv_ms = 0.0
                         gen_ms = 0.0
-                    elif (
-                        g_res["literal_confident"]
-                        and g_res["literal_span"]
-                        and float(g_res["best_span_prob"]) >= float(min_literal_span_prob)
-                    ):
-                        pred, ch, routing_reason = g_res["literal_span"], "literal_span", "confident_literal_span"
+                    elif route_action == "literal":
+                        pred = str(g_res["literal_span"])
                         kv_ms = 0.0
                         gen_ms = 0.0
                     else:
@@ -2606,8 +2660,6 @@ def _run_locked_120_suite(
                             )
                             _sync_cuda_if_needed(device)
                             gen_ms = (time.perf_counter() - t_g0) * 1000.0
-                        ch = "mongrel_kv_fallback"
-                        routing_reason = "no_confident_literal_fallback"
 
             loop_ms = (time.perf_counter() - t0) * 1000.0
             standalone_ms = kv_ms + gate_ms + gen_ms
@@ -3364,7 +3416,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite2-checkpoint-every", type=int, default=20, help="Write atomic partial report/traces every N queries (0 disables)")
     p.add_argument("--suite2-hf-oracle", action="store_true", help="Add native HF model.generate parity oracle arm in Suite 2")
     p.add_argument("--min-literal-span-prob", type=float, default=0.50, help="Min top-span probability for Suite 2 literal override")
-    p.add_argument("--literal-max-doc-tokens", type=int, default=512, help="Skip Suite 2 literal override when the top-1 reader document exceeds this many tokens (0 disables)")
+    p.add_argument("--literal-max-doc-tokens", type=int, default=208, help="Skip Suite 2 literal override when the top-1 reader document exceeds this many tokens (208 matches front-gate reader max_length; 0 disables)")
     p.add_argument("--allow-unmatched-pocket", action="store_true", help="Override PocketEmulator384/reader doc_proj hash mismatch")
     p.add_argument("--suite2-only", action="store_true", help="Skip Suite 1 counterfactuals and run only Suite 2 locked_120_chat")
     p.add_argument("--suite2-chat-template", action="store_true", help="Use grounded chat-template prompt parity in Suite 2")
