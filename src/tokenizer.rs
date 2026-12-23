@@ -429,6 +429,24 @@ impl CutoffBm25Index {
         self.compiled = OnceLock::new();
     }
 
+    /// Add a document while also tracking exact `sym:{symbol}` terms from
+    /// `extract_exact_symbols` so rare identifiers receive true cutoff-safe IDF.
+    pub fn add_document_boosted(&mut self, ts_ns: i64, text: &str) {
+        let tokens = tokenize_code(text);
+        let len = tokens.len();
+        let mut uniq: Vec<u32> = tokens.iter().map(|t| term_id(t)).collect();
+        for sym in extract_exact_symbols(text) {
+            uniq.push(term_id(&format!("sym:{sym}")));
+        }
+        uniq.sort_unstable();
+        uniq.dedup();
+        self.docs.push((ts_ns, len));
+        for tid in uniq {
+            self.term_docs.entry(tid).or_default().push(ts_ns);
+        }
+        self.compiled = OnceLock::new();
+    }
+
     fn compiled(&self) -> &CompiledCutoffStats {
         self.compiled.get_or_init(|| {
             let mut sorted_docs = self.docs.clone();
@@ -527,6 +545,138 @@ impl CutoffBm25Index {
         out
     }
 
+    /// Encode a document's BM25 length-normalized TF vector (`k1=1.5, b=0.75`)
+    /// with exact-symbol boosting on `sym:{sym}` and lowercased symbol tokens.
+    pub fn encode_doc_boosted_at(
+        &self,
+        text: &str,
+        cutoff_ts_ns: i64,
+        symbol_boost: f32,
+    ) -> Vec<(u32, f32)> {
+        let (n_docs, avg_dl) = self.doc_stats_at(cutoff_ts_ns);
+        let tokens = tokenize_code(text);
+        let symbols = extract_exact_symbols(text);
+        if tokens.is_empty() && symbols.is_empty() {
+            return vec![(1, 1.0)];
+        }
+        let dl = tokens.len() as f32;
+        let avg_dl = if n_docs > 0 && avg_dl > 0.0 {
+            avg_dl
+        } else {
+            dl.max(1.0)
+        };
+        let k1 = 1.5_f32;
+        let b = 0.75_f32;
+        let mut raw_counts: BTreeMap<u32, u32> = BTreeMap::new();
+        for tok in &tokens {
+            *raw_counts.entry(term_id(tok)).or_insert(0) += 1;
+        }
+        let mut out: BTreeMap<u32, f32> = BTreeMap::new();
+        for (tid, count) in raw_counts {
+            let f = count as f32;
+            let w = (f * (k1 + 1.0)) / (f + k1 * (1.0 - b + b * (dl / avg_dl)));
+            out.insert(tid, w);
+        }
+        let boost = symbol_boost.max(1.0);
+        for sym in symbols {
+            let exact_tid = term_id(&format!("sym:{sym}"));
+            out.entry(exact_tid)
+                .and_modify(|w| *w = w.max(boost))
+                .or_insert(boost);
+            let lower_tid = term_id(&sym.to_ascii_lowercase());
+            let base = out.get(&lower_tid).copied().unwrap_or(1.0);
+            out.insert(lower_tid, base.max(boost));
+        }
+        out.into_iter().collect()
+    }
+
+    /// Encode a query's stopword-filtered, cutoff-safe BM25-IDF sparse vector
+    /// with exact-symbol boosting (`sym:{sym}` weighted by `symbol_boost * idf`).
+    /// Plain TitleCase English stopwords are excluded from `sym:` boosting.
+    pub fn encode_query_boosted_at(
+        &self,
+        query: &str,
+        cutoff_ts_ns: i64,
+        symbol_boost: f32,
+    ) -> Vec<(u32, f32)> {
+        let c = self.compiled();
+        let n_docs = c.sorted_ts.partition_point(|&t| t <= cutoff_ts_ns);
+        let raw_tokens = tokenize_code(query);
+        let symbols = extract_exact_symbols(query);
+        let filtered: Vec<String> = raw_tokens
+            .iter()
+            .filter(|t| !is_english_stopword(t.as_str()))
+            .cloned()
+            .collect();
+        let has_content_tokens = !filtered.is_empty();
+        let tokens = if filtered.is_empty() && symbols.is_empty() {
+            raw_tokens
+        } else {
+            filtered
+        };
+        if tokens.is_empty() && symbols.is_empty() {
+            return vec![(1, 1.0)];
+        }
+        let mut qtf: BTreeMap<u32, u32> = BTreeMap::new();
+        for tok in &tokens {
+            *qtf.entry(term_id(tok)).or_insert(0) += 1;
+        }
+        let n = (n_docs.max(1)) as f32;
+        let mut out: BTreeMap<u32, f32> = BTreeMap::new();
+        for (tid, count) in qtf {
+            let df = c
+                .sorted_term_ts
+                .get(&tid)
+                .map_or(0, |ts| ts.partition_point(|&t| t <= cutoff_ts_ns))
+                as f32;
+            if n_docs > 0 && df == 0.0 {
+                continue;
+            }
+            let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.01);
+            out.insert(tid, idf * (count as f32));
+        }
+        let boost = symbol_boost.max(1.0);
+        for sym in symbols {
+            let sym_lower = sym.to_ascii_lowercase();
+            let is_plain_titlecase_stopword = has_content_tokens
+                && is_english_stopword(&sym_lower)
+                && sym.bytes().all(|b| b.is_ascii_alphabetic())
+                && !sym.bytes().skip(1).any(|b| b.is_ascii_uppercase());
+            if is_plain_titlecase_stopword {
+                continue;
+            }
+            let exact_tid = term_id(&format!("sym:{sym}"));
+            let df_exact = c
+                .sorted_term_ts
+                .get(&exact_tid)
+                .map_or(0, |ts| ts.partition_point(|&t| t <= cutoff_ts_ns))
+                as f32;
+            if !(n_docs > 0 && df_exact == 0.0) {
+                let idf_exact = ((n - df_exact + 0.5) / (df_exact + 0.5) + 1.0)
+                    .ln()
+                    .max(0.01);
+                out.entry(exact_tid)
+                    .and_modify(|w| *w = w.max(boost * idf_exact))
+                    .or_insert(boost * idf_exact);
+            }
+            let lower_tid = term_id(&sym_lower);
+            let df_lower = c
+                .sorted_term_ts
+                .get(&lower_tid)
+                .map_or(0, |ts| ts.partition_point(|&t| t <= cutoff_ts_ns))
+                as f32;
+            if !(n_docs > 0 && df_lower == 0.0) {
+                let idf_lower = ((n - df_lower + 0.5) / (df_lower + 0.5) + 1.0)
+                    .ln()
+                    .max(0.01);
+                out.entry(lower_tid)
+                    .and_modify(|w| *w = w.max(boost * idf_lower))
+                    .or_insert(boost * idf_lower);
+            }
+        }
+        out.into_iter().collect()
+    }
+
     pub fn doc_freq_at(&self, token: &str, cutoff_ts_ns: i64) -> usize {
         let tid = term_id(token);
         let c = self.compiled();
@@ -599,5 +749,45 @@ mod tests {
         let all_sw = encode_query_sparse_terms("what is the", 2.5);
         assert!(!all_sw.is_empty());
         assert!(all_sw.iter().any(|(tid, _)| *tid == term_id("what")));
+    }
+
+    #[test]
+    fn cutoff_bm25_boosted_idf_elevates_rare_symbols_over_boilerplate() {
+        let mut idx = CutoffBm25Index::new();
+        for i in 0..20 {
+            idx.add_document_boosted(
+                100 + i,
+                "module arxiv paper formalization theorem proof boilerplate",
+            );
+        }
+        idx.add_document_boosted(
+            200,
+            "module arxiv paper formalization theorem takeOnlineSample proof",
+        );
+        let q: HashMap<u32, f32> = idx
+            .encode_query_boosted_at("What theorem takeOnlineSample in paper", 300, 2.5)
+            .into_iter()
+            .collect();
+        let sym_w = q[&term_id("sym:takeOnlineSample")];
+        let common_w = q[&term_id("theorem")];
+        assert!(
+            sym_w > common_w * 5.0,
+            "rare boosted symbol ({sym_w}) must dominate common boilerplate ({common_w})"
+        );
+        assert!(!q.contains_key(&term_id("sym:What")));
+        assert!(!q.contains_key(&term_id("in")));
+
+        let doc: HashMap<u32, f32> = idx
+            .encode_doc_boosted_at("theorem takeOnlineSample proof", 300, 2.5)
+            .into_iter()
+            .collect();
+        assert!(doc[&term_id("sym:takeOnlineSample")] >= 2.5);
+
+        // Future unseen symbol gets zero weight before its timestamp.
+        let q_early: HashMap<u32, f32> = idx
+            .encode_query_boosted_at("theorem takeOnlineSample", 150, 2.5)
+            .into_iter()
+            .collect();
+        assert!(!q_early.contains_key(&term_id("sym:takeOnlineSample")));
     }
 }

@@ -3,7 +3,7 @@
 //!   (B) v0.2.0 exact-symbol 2.5x sparse boost + LexicalSymbolReranker (top-30 -> top-10)
 //!   (C) v0.2.0 exact-symbol 2.5x sparse boost + CandleCrossEncoderReranker (top-30 -> top-10)
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -14,7 +14,8 @@ use std::time::Instant;
 
 use mindfall::embedder::CandleBertEmbeddingProvider;
 use mindfall::protocol::{
-    EvidenceFormat, MemQueryOp, ProtocolContext, ProtocolExecutor, ProtocolOutcome, QueryMode,
+    format_match_centered_excerpt, EvidenceFormat, MemQueryOp, ProtocolContext, ProtocolExecutor,
+    ProtocolOutcome, QueryMode,
 };
 use mindfall::reranker::{
     AdaptiveHybridReranker, CandleCrossEncoderReranker, LexicalSymbolReranker, RerankCandidate,
@@ -24,7 +25,8 @@ use mindfall::schema::{mem_col, VALID_OPEN_END};
 use mindfall::sha256_bytes_hex;
 use mindfall::store::{MemoryInput, MindfallSearch, MindfallStore};
 use mindfall::tokenizer::{
-    encode_boosted_sparse_terms, encode_query_sparse_terms, term_id, tokenize_code,
+    encode_boosted_sparse_terms, encode_query_sparse_terms, is_english_stopword, term_id,
+    tokenize_code, CutoffBm25Index,
 };
 use mongreldb_core::query::VectorMetric;
 use mongreldb_core::{EmbeddingProvider, EmbeddingRequest, ExecutionControl, RowId, Value};
@@ -219,10 +221,15 @@ fn ingest_store(
     )
     .expect("create bench store");
     let batch_size = 512;
+    let mut skipped_non_positive = 0usize;
     for chunk_start in (0..corpus.len()).step_by(batch_size) {
         let chunk_end = (chunk_start + batch_size).min(corpus.len());
         let mut batch = Vec::with_capacity(chunk_end - chunk_start);
         for (offset, row) in corpus[chunk_start..chunk_end].iter().enumerate() {
+            if row.id <= 0 {
+                skipped_non_positive += 1;
+                continue;
+            }
             let idx = chunk_start + offset;
             let vec_slice = &embs[idx * dim..(idx + 1) * dim];
             let sparse_text = if row.symbol_path.is_empty() {
@@ -252,10 +259,155 @@ fn ingest_store(
                 superseded_by: row.superseded_by,
             });
         }
-        store.insert_memory_batch(&batch).expect("insert batch");
+        if !batch.is_empty() {
+            store.insert_memory_batch(&batch).expect("insert batch");
+        }
+    }
+    if skipped_non_positive > 0 {
+        eprintln!(
+            "[bench] skipped {skipped_non_positive} corpus row(s) with non-positive id (preserving existing ids)"
+        );
     }
     store.flush_all().expect("flush bench store");
     store
+}
+
+fn build_boosted_bm25_index(corpus: &[CorpusRow]) -> CutoffBm25Index {
+    let t0 = Instant::now();
+    let mut bm25 = CutoffBm25Index::new();
+    for row in corpus {
+        if row.id <= 0 {
+            continue;
+        }
+        let sparse_text = if row.symbol_path.is_empty() {
+            row.content.clone()
+        } else {
+            format!("{} {}", row.symbol_path, row.content)
+        };
+        bm25.add_document_boosted(row.ingested_at, &sparse_text);
+    }
+    eprintln!(
+        "[bench] Built CutoffBm25Index (boosted sym: terms) over {} docs in {:.2}s",
+        corpus.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    bm25
+}
+
+fn ingest_store_bm25(
+    db_dir: &Path,
+    corpus: &[CorpusRow],
+    embs: &[f32],
+    dim: usize,
+    bm25: &CutoffBm25Index,
+) -> MindfallStore {
+    let store = MindfallStore::create_for_bench(
+        db_dir,
+        dim as u32,
+        mongreldb_core::schema::AnnQuantization::Dense,
+    )
+    .expect("create bm25 bench store");
+    let batch_size = 512;
+    let mut skipped_non_positive = 0usize;
+    for chunk_start in (0..corpus.len()).step_by(batch_size) {
+        let chunk_end = (chunk_start + batch_size).min(corpus.len());
+        let mut batch = Vec::with_capacity(chunk_end - chunk_start);
+        for (offset, row) in corpus[chunk_start..chunk_end].iter().enumerate() {
+            if row.id <= 0 {
+                skipped_non_positive += 1;
+                continue;
+            }
+            let idx = chunk_start + offset;
+            let vec_slice = &embs[idx * dim..(idx + 1) * dim];
+            let sparse_text = if row.symbol_path.is_empty() {
+                row.content.clone()
+            } else {
+                format!("{} {}", row.symbol_path, row.content)
+            };
+            let sparse_terms = bm25.encode_doc_boosted_at(&sparse_text, i64::MAX, 2.5);
+            batch.push(MemoryInput {
+                id: row.id,
+                tenant_id: row.tenant_id,
+                repo_id: row.repo_id,
+                state: row.state.clone(),
+                memory_kind: row.memory_kind.clone(),
+                origin_lineage_id: row.origin_lineage_id.unwrap_or(row.id),
+                symbol_path: row.symbol_path.clone(),
+                content: row.content.clone(),
+                dense_vec: Some(vec_slice.to_vec()),
+                sparse_terms,
+                valid_from_ts: row.valid_from_ts,
+                valid_to_ts: row.valid_to_ts,
+                ingested_at: row.ingested_at,
+                superseded_by: row.superseded_by,
+            });
+        }
+        if !batch.is_empty() {
+            store
+                .insert_memory_batch(&batch)
+                .expect("insert bm25 batch");
+        }
+    }
+    if skipped_non_positive > 0 {
+        eprintln!(
+            "[bench] skipped {skipped_non_positive} corpus row(s) with non-positive id (preserving existing ids)"
+        );
+    }
+    store.flush_all().expect("flush bm25 bench store");
+    store
+}
+
+fn approx_tokens(text: &str) -> usize {
+    // Conservative approximation matching SentencePiece/BPE ratio on code + prose.
+    text.split_whitespace().count().max(text.len() / 4)
+}
+
+fn best_query_window_offset_tokens(content: &str, query_terms: &HashSet<String>) -> usize {
+    if query_terms.is_empty() {
+        return 0;
+    }
+    let words: Vec<&str> = content.split_whitespace().collect();
+    if words.len() <= 200 {
+        return 0;
+    }
+    let win = 160usize.min(words.len());
+    let mut best_start = 0usize;
+    let mut best_hits = 0usize;
+    for start in (0..words.len()).step_by(40) {
+        let end = (start + win).min(words.len());
+        let mut hits = 0usize;
+        for w in &words[start..end] {
+            let norm = w
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '_')
+                .to_ascii_lowercase();
+            if query_terms.contains(&norm) {
+                hits += 1;
+            }
+        }
+        if hits > best_hits {
+            best_hits = hits;
+            best_start = start;
+        }
+    }
+    best_start
+}
+
+fn extract_hit_ids(hits: &[mongreldb_core::query::SearchHit]) -> Vec<(i64, f64)> {
+    hits.iter()
+        .filter_map(|h| {
+            let id = h.cells.iter().find_map(|(cid, val)| {
+                if *cid == mem_col::ID {
+                    match val {
+                        Value::Int64(id) => Some(*id),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            })?;
+            Some((id, h.final_score))
+        })
+        .collect()
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -440,6 +592,10 @@ fn main() {
     let mut export_manifest: Option<PathBuf> = None;
     let mut export_mode = String::from("stopword_rrf");
     let mut export_top_k: usize = 5;
+    let mut export_use_symbol_prefix = false;
+    let mut reuse_db = false;
+    let mut compact_hit_tokens: Option<usize> = None;
+    let mut audit_misses = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -494,6 +650,19 @@ fn main() {
                 export_top_k = args[i].parse().expect("invalid --top-k");
                 assert!(export_top_k >= 1, "--top-k must be >= 1");
             }
+            "--use-symbol-prefix" => {
+                export_use_symbol_prefix = true;
+            }
+            "--reuse-db" => {
+                reuse_db = true;
+            }
+            "--compact-hit-tokens" => {
+                i += 1;
+                compact_hit_tokens = Some(args[i].parse().expect("invalid --compact-hit-tokens"));
+            }
+            "--audit-misses" => {
+                audit_misses = true;
+            }
             other => {
                 eprintln!("unknown arg: {other}");
                 process::exit(2);
@@ -542,31 +711,55 @@ fn main() {
         query_vecs.extend(resp.vectors);
     }
 
-    let _ = std::fs::remove_dir_all(&work_dir);
+    let is_bm25_mode = export_mode.starts_with("bm25_idf_");
+    let db_export_dir = if is_bm25_mode {
+        work_dir.join("db_export_bm25")
+    } else {
+        work_dir.join("db_export")
+    };
+    let can_reuse = reuse_db && export_manifest.is_some() && db_export_dir.exists();
+    if !can_reuse {
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
     std::fs::create_dir_all(&work_dir).expect("create work_dir");
 
     if let Some(manifest_path) = export_manifest {
-        let use_boosted = export_mode != "v011";
-        let store_exp = ingest_store(
-            &work_dir.join("db_export"),
-            &corpus,
-            &embs,
-            dim,
-            use_boosted,
-        );
+        let bm25_index = if is_bm25_mode {
+            Some(build_boosted_bm25_index(&corpus))
+        } else {
+            None
+        };
+        let store_exp = if can_reuse {
+            eprintln!(
+                "[bench] Reusing existing DB at {}...",
+                db_export_dir.display()
+            );
+            MindfallStore::open(&db_export_dir).expect("reuse export db")
+        } else if let Some(bm25) = bm25_index.as_ref() {
+            ingest_store_bm25(&db_export_dir, &corpus, &embs, dim, bm25)
+        } else {
+            let use_boosted = export_mode != "v011";
+            ingest_store(&db_export_dir, &corpus, &embs, dim, use_boosted)
+        };
+        let corpus_by_id: HashMap<i64, &CorpusRow> = corpus
+            .iter()
+            .filter(|r| r.id > 0)
+            .map(|r| (r.id, r))
+            .collect();
         let adaptive_rr: Option<Box<dyn Reranker>> = match export_mode.as_str() {
-            "v011" | "stopword_rrf" => None,
-            "adaptive_rerank" => {
+            "v011" | "stopword_rrf" | "bm25_idf_rrf" => None,
+            "lexical_rrf" | "bm25_idf_lexical" => Some(Box::new(LexicalSymbolReranker::default())),
+            "adaptive_rerank" | "bm25_idf_adaptive" => {
                 let rr_dir = reranker_dir
                     .as_ref()
-                    .expect("--reranker-dir required for --export-mode adaptive_rerank");
+                    .expect("--reranker-dir required for adaptive rerank export");
                 let inner =
                     CandleCrossEncoderReranker::from_dir(rr_dir).expect("load cross-encoder");
                 Some(Box::new(AdaptiveHybridReranker::new(inner)))
             }
             other => {
                 eprintln!(
-                    "invalid --export-mode: {other} (expected v011|stopword_rrf|adaptive_rerank)"
+                    "invalid --export-mode: {other} (expected v011|stopword_rrf|lexical_rrf|adaptive_rerank|bm25_idf_rrf|bm25_idf_lexical|bm25_idf_adaptive)"
                 );
                 process::exit(2);
             }
@@ -581,15 +774,23 @@ fn main() {
         let mut tot_n = 0usize;
         let mut tot_any = 0usize;
         let mut tot_all = 0usize;
-        let stage1_limit = if adaptive_rr.is_some() {
-            30.max(export_top_k)
+        let stage1_limit = if adaptive_rr.is_some() || audit_misses {
+            50.max(export_top_k)
         } else {
             export_top_k
         };
 
+        // Audit accumulators: domain -> [n, d5,d8,d10,d20,d50, s5,s8,s10,s20,s50, h5,h8,h10,h20,h50,
+        //                               raw2048_gold_in, raw2048_gold_truncated, raw2048_gold_beyond,
+        //                               mc5_380_hits, mc8_240_hits]
+        let mut audit_dom: BTreeMap<String, [usize; 21]> = BTreeMap::new();
+        let mut miss_details: Vec<serde_json::Value> = Vec::new();
+
         for (q, qvec) in queries.iter().zip(query_vecs.iter()) {
             let t0 = Instant::now();
-            let sparse_query = if export_mode == "v011" {
+            let sparse_query = if let Some(bm25) = bm25_index.as_ref() {
+                bm25.encode_query_boosted_at(&q.query_text, q.as_of_ts.unwrap_or(i64::MAX), 2.5)
+            } else if export_mode == "v011" {
                 encode_plain_sparse(&q.query_text)
             } else {
                 encode_query_sparse_terms(&q.query_text, 2.5)
@@ -598,44 +799,31 @@ fn main() {
                 tenant_id: q.tenant_id.unwrap_or(1),
                 repo_id: q.repo_id,
                 as_of_ts: q.as_of_ts,
-                symbol_prefix: q.symbol_prefix.clone(),
-                use_fm_for_symbol_prefix: false,
+                symbol_prefix: if export_use_symbol_prefix {
+                    q.symbol_prefix.clone()
+                } else {
+                    None
+                },
+                use_fm_for_symbol_prefix: export_use_symbol_prefix,
                 content_contains: None,
                 dense_query: Some(qvec.clone()),
-                sparse_query: Some(sparse_query),
+                sparse_query: Some(sparse_query.clone()),
                 minhash_members: None,
-                rerank_exact_vector: true,
+                rerank_exact_vector: export_mode == "v011",
                 rerank_metric: VectorMetric::Cosine,
-                rerank_weight: 1.0,
+                rerank_weight: if export_mode == "v011" { 1.0 } else { 0.0 },
                 fusion_constant: 60,
                 limit: stage1_limit,
-                candidate_k: 64.max(stage1_limit),
+                candidate_k: 100.max(stage1_limit),
             };
             let raw_hits = store_exp.search(&req).expect("export search");
-            let pairs: Vec<(i64, f64)> = raw_hits
-                .iter()
-                .filter_map(|h| {
-                    let id = h.cells.iter().find_map(|(cid, val)| {
-                        if *cid == mem_col::ID {
-                            match val {
-                                Value::Int64(id) => Some(*id),
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        }
-                    })?;
-                    Some((id, h.final_score))
-                })
-                .collect();
-            let ids: Vec<i64> = pairs.iter().map(|(id, _)| *id).collect();
-            let recs = store_exp.get_memories(&ids).expect("export get_memories");
+            let pairs = extract_hit_ids(&raw_hits);
             let score_map: BTreeMap<i64, f64> = pairs.iter().copied().collect();
             let ranked_pairs: Vec<(i64, f64)> = if let Some(rr) = adaptive_rr.as_deref() {
                 let cands: Vec<RerankCandidate> = pairs
                     .iter()
                     .filter_map(|(id, base)| {
-                        let rec = recs.get(id)?;
+                        let rec = corpus_by_id.get(id)?;
                         Some(RerankCandidate {
                             id: *id,
                             symbol_path: rec.symbol_path.clone(),
@@ -652,13 +840,19 @@ fn main() {
                 scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 scored.into_iter().take(export_top_k).collect()
             } else {
-                pairs.into_iter().take(export_top_k).collect()
+                pairs.iter().copied().take(export_top_k).collect()
             };
             let retrieval_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let mut hit_ids = Vec::with_capacity(ranked_pairs.len());
             let mut hits = Vec::with_capacity(ranked_pairs.len());
             for (id, sc) in ranked_pairs {
-                if let Some(rec) = recs.get(&id) {
+                if let Some(rec) = corpus_by_id.get(&id) {
+                    let content = match compact_hit_tokens {
+                        Some(max_tok) => {
+                            format_match_centered_excerpt(&rec.content, &q.query_text, &[], max_tok)
+                        }
+                        None => rec.content.clone(),
+                    };
                     hit_ids.push(id);
                     hits.push(ExportedHit {
                         id: rec.id,
@@ -666,7 +860,7 @@ fn main() {
                         repo_id: rec.repo_id,
                         state: rec.state.clone(),
                         symbol_path: rec.symbol_path.clone(),
-                        content: rec.content.clone(),
+                        content,
                         valid_from_ts: rec.valid_from_ts,
                         valid_to_ts: rec.valid_to_ts,
                         score: score_map.get(&id).copied().unwrap_or(sc),
@@ -674,7 +868,8 @@ fn main() {
                 }
             }
             let domain = q.domain.clone().unwrap_or_else(|| "unknown".into());
-            if !q.abstain.unwrap_or(false) && !q.gold_ids.is_empty() {
+            let is_answerable = !q.abstain.unwrap_or(false) && !q.gold_ids.is_empty();
+            if is_answerable {
                 let gold: HashSet<i64> = q.gold_ids.iter().copied().collect();
                 let got: HashSet<i64> = hit_ids.iter().copied().collect();
                 let any_hit = usize::from(gold.iter().any(|g| got.contains(g)));
@@ -686,6 +881,138 @@ fn main() {
                 tot_n += 1;
                 tot_any += any_hit;
                 tot_all += all_hit;
+
+                if audit_misses {
+                    let dense_req = MindfallSearch {
+                        tenant_id: q.tenant_id.unwrap_or(1),
+                        repo_id: q.repo_id,
+                        as_of_ts: q.as_of_ts,
+                        symbol_prefix: None,
+                        use_fm_for_symbol_prefix: false,
+                        content_contains: None,
+                        dense_query: Some(qvec.clone()),
+                        sparse_query: None,
+                        minhash_members: None,
+                        rerank_exact_vector: false,
+                        rerank_metric: VectorMetric::Cosine,
+                        rerank_weight: 0.0,
+                        fusion_constant: 60,
+                        limit: 50,
+                        candidate_k: 100,
+                    };
+                    let sparse_req = MindfallSearch {
+                        dense_query: None,
+                        sparse_query: Some(sparse_query.clone()),
+                        ..dense_req.clone()
+                    };
+                    let d_ids: Vec<i64> =
+                        extract_hit_ids(&store_exp.search(&dense_req).expect("audit dense"))
+                            .into_iter()
+                            .map(|(id, _)| id)
+                            .collect();
+                    let s_ids: Vec<i64> =
+                        extract_hit_ids(&store_exp.search(&sparse_req).expect("audit sparse"))
+                            .into_iter()
+                            .map(|(id, _)| id)
+                            .collect();
+                    let h_ids: Vec<i64> = pairs.iter().map(|(id, _)| *id).collect();
+                    let best_rank = |lst: &[i64]| -> Option<usize> {
+                        lst.iter().position(|id| gold.contains(id)).map(|p| p + 1)
+                    };
+                    let d_rank = best_rank(&d_ids);
+                    let s_rank = best_rank(&s_ids);
+                    let h_rank = best_rank(&h_ids);
+                    let a = audit_dom.entry(domain.clone()).or_insert([0; 21]);
+                    a[0] += 1;
+                    for (ci, &k) in [5usize, 8, 10, 20, 50].iter().enumerate() {
+                        if d_rank.is_some_and(|r| r <= k) {
+                            a[1 + ci] += 1;
+                        }
+                        if s_rank.is_some_and(|r| r <= k) {
+                            a[6 + ci] += 1;
+                        }
+                        if h_rank.is_some_and(|r| r <= k) {
+                            a[11 + ci] += 1;
+                        }
+                    }
+                    // Truncation / MatchCentered audit on final top-5 and Stage-1 top-8.
+                    let q_terms: HashSet<String> = tokenize_code(&q.query_text)
+                        .into_iter()
+                        .filter(|t| !is_english_stopword(t) && t.len() >= 2)
+                        .collect();
+                    let mut cum_tok = 0usize;
+                    let mut saw_gold_raw = false;
+                    let mut saw_gold_trunc = false;
+                    let mut saw_gold_beyond = false;
+                    for &hid in &hit_ids {
+                        if let Some(rec) = corpus_by_id.get(&hid) {
+                            let htok = approx_tokens(&rec.content);
+                            if gold.contains(&hid) {
+                                if cum_tok >= 2048 {
+                                    saw_gold_beyond = true;
+                                } else {
+                                    let win_tok =
+                                        best_query_window_offset_tokens(&rec.content, &q_terms);
+                                    if cum_tok + win_tok + 40 >= 2048 {
+                                        saw_gold_trunc = true;
+                                    } else {
+                                        saw_gold_raw = true;
+                                    }
+                                }
+                            }
+                            cum_tok += htok;
+                        }
+                    }
+                    if saw_gold_raw {
+                        a[16] += 1;
+                    } else if saw_gold_trunc {
+                        a[17] += 1;
+                    } else if saw_gold_beyond {
+                        a[18] += 1;
+                    }
+                    let mc5_tot: usize = hit_ids
+                        .iter()
+                        .filter_map(|id| corpus_by_id.get(id))
+                        .map(|r| {
+                            approx_tokens(&format_match_centered_excerpt(
+                                &r.content,
+                                &q.query_text,
+                                &[],
+                                380,
+                            ))
+                        })
+                        .sum();
+                    if any_hit == 1 && mc5_tot <= 2048 {
+                        a[19] += 1;
+                    }
+                    let h8_any = h_ids.iter().take(8).any(|id| gold.contains(id));
+                    let mc8_tot: usize = h_ids
+                        .iter()
+                        .take(8)
+                        .filter_map(|id| corpus_by_id.get(id))
+                        .map(|r| {
+                            approx_tokens(&format_match_centered_excerpt(
+                                &r.content,
+                                &q.query_text,
+                                &[],
+                                240,
+                            ))
+                        })
+                        .sum();
+                    if h8_any && mc8_tot <= 2048 {
+                        a[20] += 1;
+                    }
+                    if any_hit == 0 {
+                        miss_details.push(serde_json::json!({
+                            "query_id": q.query_id,
+                            "domain": domain,
+                            "gold_ids": q.gold_ids,
+                            "dense_rank": d_rank,
+                            "bm25_idf_rank": s_rank,
+                            "hybrid_rank": h_rank,
+                        }));
+                    }
+                }
             }
             let row = ExportedManifestRow {
                 query_id: q.query_id,
@@ -701,12 +1028,13 @@ fn main() {
         let mut f = File::create(&manifest_path).expect("create manifest file");
         f.write_all(&out_bytes).expect("write manifest file");
         let sha = sha256_bytes_hex(&out_bytes);
-        let summary = serde_json::json!({
+        let mut summary = serde_json::json!({
             "manifest_path": manifest_path.display().to_string(),
             "manifest_sha256": sha,
             "rust_retriever_mode": export_mode,
             "queries": queries.len(),
             "top_k": export_top_k,
+            "compact_hit_tokens": compact_hit_tokens,
             "answerable_queries": tot_n,
             "gold_any_at_k": if tot_n > 0 { tot_any as f64 / tot_n as f64 } else { 0.0 },
             "gold_all_at_k": if tot_n > 0 { tot_all as f64 / tot_n as f64 } else { 0.0 },
@@ -718,6 +1046,45 @@ fn main() {
                 }))
             }).collect::<BTreeMap<_, _>>(),
         });
+        if audit_misses {
+            let mut tot_a = [0usize; 21];
+            let mut per_dom_audit = BTreeMap::new();
+            for (d, a) in &audit_dom {
+                for i in 0..21 {
+                    tot_a[i] += a[i];
+                }
+                per_dom_audit.insert(
+                    d.clone(),
+                    serde_json::json!({
+                        "n": a[0],
+                        "dense_at_5_8_10_20_50": [a[1], a[2], a[3], a[4], a[5]],
+                        "bm25_idf_at_5_8_10_20_50": [a[6], a[7], a[8], a[9], a[10]],
+                        "hybrid_at_5_8_10_20_50": [a[11], a[12], a[13], a[14], a[15]],
+                        "raw2048_gold_ok_trunc_beyond": [a[16], a[17], a[18]],
+                        "mc5_380_gold_in_2048": a[19],
+                        "mc8_240_gold_in_2048": a[20],
+                    }),
+                );
+            }
+            summary["audit_total"] = serde_json::json!({
+                "n": tot_a[0],
+                "dense_at_5_8_10_20_50": [tot_a[1], tot_a[2], tot_a[3], tot_a[4], tot_a[5]],
+                "bm25_idf_at_5_8_10_20_50": [tot_a[6], tot_a[7], tot_a[8], tot_a[9], tot_a[10]],
+                "hybrid_at_5_8_10_20_50": [tot_a[11], tot_a[12], tot_a[13], tot_a[14], tot_a[15]],
+                "raw2048_gold_ok_trunc_beyond": [tot_a[16], tot_a[17], tot_a[18]],
+                "mc5_380_gold_in_2048": tot_a[19],
+                "mc8_240_gold_in_2048": tot_a[20],
+            });
+            summary["audit_per_domain"] = serde_json::json!(per_dom_audit);
+            summary["misses_count"] = serde_json::json!(miss_details.len());
+            let miss_path = manifest_path.with_extension("misses.json");
+            std::fs::write(
+                &miss_path,
+                serde_json::to_string_pretty(&miss_details).unwrap(),
+            )
+            .expect("write miss audit json");
+            summary["misses_path"] = serde_json::json!(miss_path.display().to_string());
+        }
         println!("{}", serde_json::to_string_pretty(&summary).unwrap());
         return;
     }

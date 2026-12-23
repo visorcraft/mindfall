@@ -694,10 +694,32 @@ pub fn rerank_domain_safe(
     Ok((domain, out))
 }
 
+/// Returns `true` when an extracted token looks like a genuine code/math
+/// symbol rather than a capitalized English proper noun (e.g. `Alice`, `Paris`, `What`).
+fn is_real_code_or_math_symbol(s: &str) -> bool {
+    if s.starts_with("--")
+        || s.contains("::")
+        || s.contains('/')
+        || s.contains('_')
+        || (s.len() >= 4 && s.contains('.') && !s.starts_with('.') && !s.ends_with('.'))
+    {
+        return true;
+    }
+    let has_internal_upper = s.bytes().skip(1).any(|b| b.is_ascii_uppercase());
+    let has_alpha = s.bytes().any(|b| b.is_ascii_alphabetic());
+    let has_digit = s.bytes().any(|b| b.is_ascii_digit());
+    has_internal_upper || (has_alpha && has_digit)
+}
+
 /// Returns `true` when a query is symbol-dense code, Lean, or formal math where
-/// Stage-1 MongrelDB RRF should be preserved instead of cross-encoder reordering.
+/// `LexicalSymbolReranker` should be used instead of a conversational cross-encoder.
 pub fn is_symbol_dense_code_or_math_query(query: &str, query_symbols: &[String]) -> bool {
-    if query_symbols.len() >= 2 || extract_exact_symbols(query).len() >= 2 {
+    if query_symbols.len() >= 2
+        || query_symbols.iter().any(|s| is_real_code_or_math_symbol(s))
+        || extract_exact_symbols(query)
+            .iter()
+            .any(|s| is_real_code_or_math_symbol(s))
+    {
         return true;
     }
     const MARKERS: &[&str] = &[
@@ -707,10 +729,10 @@ pub fn is_symbol_dense_code_or_math_query(query: &str, query_symbols: &[String])
     MARKERS.iter().any(|m| query.contains(m))
 }
 
-/// Domain-adaptive Stage-2 reranker: bypasses the inner reranker on symbol-dense
-/// code/Lean/math queries (preserving Stage-1 `base_score` order with zero latency
-/// overhead or formal-paper regression) and applies Reciprocal Rank Fusion between
-/// Stage-1 `base_score` and the inner reranker on conversational / NL queries.
+/// Domain-adaptive Stage-2 reranker: delegates symbol-dense code/Lean/math queries
+/// to `LexicalSymbolReranker` (zero cross-encoder latency or formal-paper regression,
+/// exact symbol promotion) and applies Reciprocal Rank Fusion between Stage-1
+/// `base_score` and the inner reranker on conversational / NL queries.
 #[derive(Debug, Clone)]
 pub struct AdaptiveHybridReranker<R: Reranker> {
     pub inner: R,
@@ -744,7 +766,7 @@ impl<R: Reranker> Reranker for AdaptiveHybridReranker<R> {
             return Ok(Vec::new());
         }
         if is_symbol_dense_code_or_math_query(query, query_symbols) {
-            return Ok(candidates.iter().map(|c| c.base_score).collect());
+            return LexicalSymbolReranker::default().score(query, query_symbols, candidates);
         }
         let inner_scores = self.inner.score(query, query_symbols, candidates)?;
         if inner_scores.len() != candidates.len() {
@@ -854,11 +876,25 @@ mod adaptive_tests {
             },
         ];
 
-        // Lean / formal math query bypasses inner reranker completely.
+        // Lean / formal math query bypasses inner reranker and boosts exact symbol match.
         let math_q = "theorem abs_posteriorExpectedLoss_le {x : ℝ} : True";
         assert!(is_symbol_dense_code_or_math_query(math_q, &[]));
-        let math_scores = reranker.score(math_q, &[], &cands).unwrap();
-        assert_eq!(math_scores, vec![0.9, 0.85, 0.1]);
+        let math_cands = vec![
+            RerankCandidate {
+                id: 1,
+                symbol_path: "a".into(),
+                content: "unrelated lemma".into(),
+                base_score: 0.9,
+            },
+            RerankCandidate {
+                id: 2,
+                symbol_path: "b".into(),
+                content: "theorem abs_posteriorExpectedLoss_le := by rfl".into(),
+                base_score: 0.5,
+            },
+        ];
+        let math_scores = reranker.score(math_q, &[], &math_cands).unwrap();
+        assert!(math_scores[1] > math_scores[0]);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
 
         // Two explicit symbols bypass inner reranker completely.
@@ -869,14 +905,14 @@ mod adaptive_tests {
                 &cands,
             )
             .unwrap();
-        assert_eq!(sym_scores, vec![0.9, 0.85, 0.1]);
+        assert_eq!(sym_scores.len(), cands.len());
         assert_eq!(calls.load(Ordering::Relaxed), 0);
 
-        // Natural-language query invokes inner reranker and fuses via RRF:
+        // Natural-language query with TitleCase proper nouns still invokes inner reranker via RRF:
         // idx 0: base=1, inner=3 -> 1/21 + 1/23 = 0.0911
         // idx 1: base=2, inner=1 -> 1/22 + 1/21 = 0.0931  (#1!)
         // idx 2: base=3, inner=2 -> 1/23 + 1/22 = 0.0889
-        let nl_q = "What restaurant did we agree to try last weekend?";
+        let nl_q = "What did Alice tell Bob in Paris last weekend?";
         assert!(!is_symbol_dense_code_or_math_query(nl_q, &[]));
         let nl_scores = reranker.score(nl_q, &[], &cands).unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 1);
