@@ -384,12 +384,18 @@ def build_mongrel_kv_sft_examples(
     seed: int = 42,
     concise_answer_targets: bool = False,
     concise_target_upsample: int = 1,
+    extra_sft_paths: Optional[Sequence[Path]] = None,
+    extra_sft_upsample: int = 1,
     stats_out: Optional[Dict[str, int]] = None,
 ) -> List[Dict[str, str]]:
-    """Load and deterministically mix Approach 1 SFT + optional counterfactual rows."""
+    """Load and deterministically mix Approach 1 SFT + optional extra SFT + counterfactual rows."""
     if concise_target_upsample < 1 or concise_target_upsample > 8:
         raise ValueError(
             f"concise_target_upsample must be in 1..=8 (got {concise_target_upsample})"
+        )
+    if extra_sft_upsample < 1 or extra_sft_upsample > 8:
+        raise ValueError(
+            f"extra_sft_upsample must be in 1..=8 (got {extra_sft_upsample})"
         )
     rng = random.Random(seed)
     sft_rows: List[Dict[str, str]] = []
@@ -407,9 +413,40 @@ def build_mongrel_kv_sft_examples(
                             sft_rows.append(dict(ex))
                         continue
                 sft_rows.append(ex)
+    extra_loaded = 0
+    extra_used = 0
+    if extra_sft_paths:
+        for ep in extra_sft_paths:
+            if not ep.is_file():
+                raise FileNotFoundError(f"Extra SFT file does not exist: {ep}")
+            file_rows = 0
+            for row in iter_jsonl(ep):
+                ex = _extract_from_sft_row(row)
+                if ex is None and isinstance(row, dict):
+                    q = str(row.get("question", "")).strip()
+                    a = str(row.get("answer", "")).strip()
+                    d = str(row.get("doc_txt", "")).strip()
+                    src = str(row.get("source", "extra_sft")).strip() or "extra_sft"
+                    if q and a and d:
+                        ex = {"question": q, "doc_txt": d, "answer": a, "source": src}
+                if ex is not None:
+                    file_rows += 1
+                    extra_loaded += 1
+                    if concise_answer_targets:
+                        new_ans, changed = canonicalize_concise_answer_target(ex["answer"])
+                        if changed:
+                            ex["answer"] = new_ans
+                    for _ in range(extra_sft_upsample):
+                        sft_rows.append(dict(ex))
+                        extra_used += 1
+            if file_rows == 0:
+                raise ValueError(f"Extra SFT file yielded zero usable rows: {ep}")
     if stats_out is not None:
         stats_out["concise_targets_applied"] = concise_applied
         stats_out["concise_target_upsample"] = concise_target_upsample
+        stats_out["extra_sft_rows_loaded"] = extra_loaded
+        stats_out["extra_sft_rows_used"] = extra_used
+        stats_out["extra_sft_upsample"] = extra_sft_upsample
     rng.shuffle(sft_rows)
 
     cf_rows: List[Dict[str, str]] = []
@@ -1535,6 +1572,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     cf_bank = Path(args.cf_bank_data) if args.cf_bank_data else None
     concise_answer_targets = bool(getattr(args, "concise_answer_targets", False))
     concise_target_upsample = int(getattr(args, "concise_target_upsample", 1) or 1)
+    extra_sft_paths = [Path(p) for p in (getattr(args, "extra_sft_jsonl", None) or []) if str(p).strip()]
+    extra_sft_upsample = int(getattr(args, "extra_sft_upsample", 1) or 1)
     sft_build_stats: Dict[str, int] = {}
     examples = build_mongrel_kv_sft_examples(
         sft_paths=sft_paths,
@@ -1545,9 +1584,13 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         seed=args.seed,
         concise_answer_targets=concise_answer_targets,
         concise_target_upsample=concise_target_upsample,
+        extra_sft_paths=extra_sft_paths or None,
+        extra_sft_upsample=extra_sft_upsample,
         stats_out=sft_build_stats,
     )
     concise_targets_applied = int(sft_build_stats.get("concise_targets_applied", 0))
+    extra_sft_rows_loaded = int(sft_build_stats.get("extra_sft_rows_loaded", 0))
+    extra_sft_rows_used = int(sft_build_stats.get("extra_sft_rows_used", 0))
     if not examples:
         raise RuntimeError("No valid training examples extracted for MongrelKV LoRA SFT.")
     print(
@@ -1555,6 +1598,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         + (
             f" | concise_targets_applied={concise_targets_applied} (upsample={concise_target_upsample}x)"
             if concise_answer_targets
+            else ""
+        )
+        + (
+            f" | extra_sft_loaded={extra_sft_rows_loaded} used={extra_sft_rows_used} ({extra_sft_upsample}x)"
+            if extra_sft_paths
             else ""
         )
     )
@@ -2658,6 +2706,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "concise_answer_targets": concise_answer_targets,
         "concise_target_upsample": concise_target_upsample,
         "concise_targets_applied": concise_targets_applied,
+        "extra_sft_jsonl": [str(p) for p in extra_sft_paths],
+        "extra_sft_upsample": extra_sft_upsample,
+        "extra_sft_rows_loaded": extra_sft_rows_loaded,
+        "extra_sft_rows_used": extra_sft_rows_used,
         "plain_doc_draws": plain_doc_draws,
         "anti_echo_applied": anti_echo_applied,
         "anti_bare_cite_applied": anti_bare_cite_applied,
@@ -2842,6 +2894,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--distractor-page-dropout-prob", type=float, default=0.0, help="Wave 9 T3 probability of dropping each uncited distractor [mem:ID] block on answerable training docs (default 0.0)")
     p.add_argument("--concise-answer-targets", action="store_true", default=False, help="Wave 10 opt-in: rewrite verbose SFT preambles (According to / Resolving conflicting facts) into canonical [mem:ID] <answer> during MongrelKV SFT only")
     p.add_argument("--concise-target-upsample", type=int, default=1, help="Wave 10 opt-in: repeat rewritten concise preamble rows N times (1..8, default 1) so short warm-starts override learned preamble reflexes")
+    p.add_argument("--extra-sft-jsonl", action="append", default=[], help="Wave 10B opt-in: append verified standalone SFT JSONL slice (e.g. build_multidoc_conflict_slice.py output); fails closed if missing/empty")
+    p.add_argument("--extra-sft-upsample", type=int, default=1, help="Wave 10B opt-in: repeat --extra-sft-jsonl rows N times (1..8, default 1)")
     p.add_argument("--lora-r", type=int, default=16)
     p.add_argument("--lora-alpha", type=int, default=32)
     p.add_argument("--lora-dropout", type=float, default=0.05)

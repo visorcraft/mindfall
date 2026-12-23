@@ -1066,6 +1066,47 @@ def constrain_and_normalize_citations(
     return cur, stats
 
 
+def _reorder_packed_hits(
+    hits: Sequence[Dict[str, Any]],
+    pack_order: str,
+) -> List[Dict[str, Any]]:
+    """Reorder budget-retained hits after truncation so rank-1 is never head-truncated."""
+    items = list(hits)
+    if pack_order == "forward" or len(items) <= 1:
+        return items
+    if pack_order == "boundary_last":
+        items.reverse()
+        return items
+    if pack_order == "u_shape":
+        out: List[Dict[str, Any]] = []
+        idx = 1
+        while idx < len(items):
+            out.append(items[idx])
+            idx += 2
+        odd_idx = len(items) - 2 if (len(items) % 2 == 0) else len(items) - 1
+        while odd_idx >= 0:
+            out.append(items[odd_idx])
+            odd_idx -= 2
+        return out
+    raise ValueError(
+        f"pack_order must be one of forward|boundary_last|u_shape, got {pack_order!r}"
+    )
+
+
+def _select_top_scored_hit(hits: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Select the highest-scored hit (ties keep earliest position) for the top-1 literal reader."""
+    if not hits:
+        return None
+    best = hits[0]
+    best_sc = float(best.get("score", 0.0) or 0.0)
+    for h in hits[1:]:
+        sc = float(h.get("score", 0.0) or 0.0)
+        if sc > best_sc:
+            best = h
+            best_sc = sc
+    return best
+
+
 def _pack_evidence_hits_within_budget(
     hits: Sequence[Dict[str, Any]],
     tokenizer: Any,
@@ -1074,8 +1115,17 @@ def _pack_evidence_hits_within_budget(
     query: str,
     max_doc_tokens: int,
     use_chat_template: bool,
+    pack_order: str = "forward",
 ) -> Dict[str, Any]:
-    """Pack retrieved hits into `<= max_doc_tokens` without ever breaking XML wrappers."""
+    """Pack retrieved hits into `<= max_doc_tokens` without ever breaking XML wrappers.
+
+    When `pack_order != 'forward'`, hits are truncated/compacted in retrieval-rank order first
+    and reordered only *after* budget fitting so rank-1 is never dropped or chopped at the tail.
+    """
+    if pack_order not in ("forward", "boundary_last", "u_shape"):
+        raise ValueError(
+            f"pack_order must be one of forward|boundary_last|u_shape, got {pack_order!r}"
+        )
     orig_ids = [h.get("id") for h in hits]
     if not hits:
         return {
@@ -1113,19 +1163,22 @@ def _pack_evidence_hits_within_budget(
     full_doc = _fmt(hits, compact_words=0)
     orig_toks = _tok_len(full_doc)
     if max_doc_tokens <= 0 or orig_toks <= max_doc_tokens:
+        ordered_hits = _reorder_packed_hits(hits, pack_order)
+        ordered_doc = full_doc if pack_order == "forward" else _fmt(ordered_hits, compact_words=0)
         return {
-            "doc_txt": full_doc,
+            "doc_txt": ordered_doc,
             "original_hit_ids": orig_ids,
-            "retained_hit_ids": list(orig_ids),
-            "retained_hits": list(hits),
+            "retained_hit_ids": [h.get("id") for h in ordered_hits],
+            "retained_hits": ordered_hits,
             "original_doc_tokens": orig_toks,
-            "retained_doc_tokens": orig_toks,
+            "retained_doc_tokens": _tok_len(ordered_doc) if pack_order != "forward" else orig_toks,
             "was_truncated": False,
         }
 
     best_doc = ""
     best_kept: List[Dict[str, Any]] = []
     best_toks = orig_toks
+    best_mid = 0
     for k_keep in range(len(hits), 0, -1):
         cand_hits = list(hits[:k_keep])
         lo, hi = 1, max(16, int(max_doc_tokens))
@@ -1140,7 +1193,7 @@ def _pack_evidence_hits_within_budget(
             else:
                 hi = mid - 1
         if found_for_k is not None:
-            _mid, best_doc, best_toks = found_for_k
+            best_mid, best_doc, best_toks = found_for_k
             best_kept = cand_hits
             break
 
@@ -1164,6 +1217,10 @@ def _pack_evidence_hits_within_budget(
             "budget_exceeded": True,
         }
 
+    if pack_order != "forward":
+        best_kept = _reorder_packed_hits(best_kept, pack_order)
+        best_doc = _fmt(best_kept, compact_words=best_mid)
+        best_toks = _tok_len(best_doc)
     assert best_toks <= max_doc_tokens, (
         f"Packed evidence exceeded max_doc_tokens: {best_toks} > {max_doc_tokens}"
     )
@@ -2171,9 +2228,12 @@ def _run_locked_120_suite(
     span_trie_bias: float = 0.0,
     span_trie_all_arms: bool = False,
     max_new_tokens_by_domain: Optional[Dict[str, int]] = None,
+    pack_order: str = "forward",
     seed: int = 42,
     report_provenance: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
+    if pack_order not in ("forward", "boundary_last", "u_shape"):
+        raise ValueError(f"pack_order must be one of forward|boundary_last|u_shape, got {pack_order!r}")
     resolved_scopes: List[str] = []
     for raw_sk in (suite2_scopes if suite2_scopes else [scope_name]):
         s_key = str(raw_sk).strip()
@@ -2306,16 +2366,19 @@ def _run_locked_120_suite(
             query=q_txt,
             max_doc_tokens=max_doc_tokens,
             use_chat_template=use_chat_template,
+            pack_order=pack_order,
         )
-        # Codex R11 P2-04: align literal reader evidence with the exact budget-retained hits.
+        # Codex R11 P2-04: align literal reader evidence with the exact budget-retained hits,
+        # selecting the highest-scored hit even when `pack_order` reorders the packed XML.
         retained_hits = packed.get("retained_hits") or []
-        top1_content = str(retained_hits[0].get("content") or "") if retained_hits else ""
+        top1_hit = _select_top_scored_hit(retained_hits)
+        top1_content = str(top1_hit.get("content") or "") if top1_hit else ""
         # The literal reader consumes only the top-1 document, so its admission budget is keyed to
         # top-1 size rather than the aggregate multi-hit context.
         top1_doc_tokens = len(tokenizer(top1_content, add_special_tokens=False).input_ids) if top1_content else 0
-        top1_tenant = int(retained_hits[0].get("tenant_id", 1) or 1) if retained_hits else 1
-        raw_top1_state = str(retained_hits[0].get("state") or "active").strip().lower() if retained_hits else "missing"
-        top1_status = "active" if (raw_top1_state == "active" or (retained_hits and q_asof is not None)) else "retired"
+        top1_tenant = int(top1_hit.get("tenant_id", 1) or 1) if top1_hit else 1
+        raw_top1_state = str(top1_hit.get("state") or "active").strip().lower() if top1_hit else "missing"
+        top1_status = "active" if (raw_top1_state == "active" or (top1_hit is not None and q_asof is not None)) else "retired"
         req_tenant = int(gold.get("tenant_id", 1) or 1)
         all_hits_authorized = bool(auth_hits) and (len(auth_hits) == len(hits))
         prepared.append({
@@ -3406,6 +3469,7 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             span_trie_bias=float(args.suite2_span_trie_bias),
             span_trie_all_arms=bool(args.suite2_span_trie_all_arms),
             max_new_tokens_by_domain=_parse_max_new_tokens_by_domain(args.max_new_tokens_by_domain),
+            pack_order=str(getattr(args, "suite2_pack_order", "forward")),
             seed=int(args.seed),
             report_provenance={
                 "model": args.model,
@@ -3415,6 +3479,7 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
                 "no_repeat_ngram_size": no_rep_ngram,
                 "ban_protocol_echo": ban_proto_echo,
                 "ban_verbose_preamble": ban_verbose_preamble,
+                "pack_order": str(getattr(args, "suite2_pack_order", "forward")),
                 "dataset_sha256": (
                     hashlib.sha256(Path(args.locked_eval).read_bytes()).hexdigest()
                     if Path(args.locked_eval).is_file()
@@ -3620,6 +3685,7 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             span_trie_bias=float(args.suite2_span_trie_bias),
             span_trie_all_arms=bool(args.suite2_span_trie_all_arms),
             max_new_tokens_by_domain=_parse_max_new_tokens_by_domain(args.max_new_tokens_by_domain),
+            pack_order=str(getattr(args, "suite2_pack_order", "forward")),
             seed=int(args.seed),
             report_provenance={
                 "model": args.model,
@@ -3629,6 +3695,7 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
                 "no_repeat_ngram_size": no_rep_ngram,
                 "ban_protocol_echo": ban_proto_echo,
                 "ban_verbose_preamble": ban_verbose_preamble,
+                "pack_order": str(getattr(args, "suite2_pack_order", "forward")),
                 "dataset_sha256": (
                     hashlib.sha256(Path(args.locked_eval).read_bytes()).hexdigest()
                     if Path(args.locked_eval).is_file()
@@ -3711,6 +3778,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite2-span-trie-bias", type=float, default=0.0, help="Opt-in AuthorizedSpanTrie conditional next-token literal bias strength (0.0 disables)")
     p.add_argument("--suite2-span-trie-all-arms", action="store_true", help="Apply --suite2-span-trie-bias to prompt_text_rag as well as MongrelKV arms (default off for historical reproducibility)")
     p.add_argument("--max-new-tokens-by-domain", action="append", default=[], help="Repeatable per-domain Suite 2 max_new_tokens override, e.g. --max-new-tokens-by-domain memoryagentbench_locked_eval=512")
+    p.add_argument("--suite2-pack-order", choices=("forward", "boundary_last", "u_shape"), default="forward", help="Reorder retained Suite 2 hits *after* Gemma-4 token-budget packing (preserves rank-1 and literal-reader selection)")
     p.add_argument("--suite2-max-examples", type=int, default=0, help="Optional cap on Suite 2 queries (0 = all)")
     p.add_argument("--suite2-checkpoint-every", type=int, default=20, help="Write atomic partial report/traces every N queries (0 disables)")
     p.add_argument("--suite2-hf-oracle", action="store_true", help="Add native HF model.generate parity oracle arm in Suite 2")

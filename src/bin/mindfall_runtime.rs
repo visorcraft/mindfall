@@ -1427,6 +1427,7 @@ fn build_synthetic_mkkv_blob(
         "earlyq8" | "l5_11q8_l17_23q4" => Some("earlyq8"),
         "lateq8" | "l17_23q8_l5_11q4" => Some("lateq8"),
         "l5_23q8_l11_17q4" | "donor_splitq8" => Some("l5_23q8_l11_17q4"),
+        "l5_11_23q8_l17q4" | "keep_l17q4" => Some("l5_11_23q8_l17q4"),
         _ => None,
     };
     if matches!(mixed_preset, Some("l23q8_restq4" | "l23bf16")) && !scope.layer_ids().contains(&23)
@@ -1438,7 +1439,7 @@ fn build_synthetic_mkkv_blob(
     }
     if matches!(
         mixed_preset,
-        Some("earlyq8" | "lateq8" | "l5_23q8_l11_17q4")
+        Some("earlyq8" | "lateq8" | "l5_23q8_l11_17q4" | "l5_11_23q8_l17q4")
     ) && ![5u16, 11, 17, 23]
         .iter()
         .all(|lid| scope.layer_ids().contains(lid))
@@ -1502,6 +1503,13 @@ fn build_synthetic_mkkv_blob(
             }
             Some("l5_23q8_l11_17q4") => {
                 if lid == 5 || lid == 23 {
+                    KvQuantKind::Int8Group32
+                } else {
+                    KvQuantKind::Int4Group32
+                }
+            }
+            Some("l5_11_23q8_l17q4") => {
+                if lid == 5 || lid == 11 || lid == 23 {
                     KvQuantKind::Int8Group32
                 } else {
                     KvQuantKind::Int4Group32
@@ -5660,6 +5668,64 @@ mod tests {
         );
         assert!(build_synthetic_mkkv_blob(MongrelKvScope::Donor23Only, "earlyq8", 32).is_err());
         assert!(build_synthetic_mkkv_blob(MongrelKvScope::Donor23Only, "lateq8", 32).is_err());
+    }
+
+    #[test]
+    fn test_l23q8_protected_mixed_v2_presets() {
+        let (early_page, early_wire, _, _) =
+            build_synthetic_mkkv_blob(MongrelKvScope::Fa5To23GlobalOnly, "earlyq8", 32).unwrap();
+        let (p5_23, w5_23, k5_23, l5_23) =
+            build_synthetic_mkkv_blob(MongrelKvScope::Fa5To23GlobalOnly, "l5_23q8_l11_17q4", 32)
+                .unwrap();
+        let (p5_11_23, w5_11_23, k5_11_23, l5_11_23) =
+            build_synthetic_mkkv_blob(MongrelKvScope::Fa5To23GlobalOnly, "l5_11_23q8_l17q4", 32)
+                .unwrap();
+        assert_eq!(k5_23, ExpectedPageQuant::MixedV2);
+        assert_eq!(k5_11_23, ExpectedPageQuant::MixedV2);
+        assert_eq!(l5_23, "l5_23q8_l11_17q4");
+        assert_eq!(l5_11_23, "l5_11_23q8_l17q4");
+        // l5_23q8_l11_17q4 has identical byte footprint to earlyq8 (two Q8 + two Q4 layers).
+        assert_eq!(w5_23.len(), early_wire.len());
+        // l5_11_23q8_l17q4 has one extra Q8 layer vs Q4 (32 tok * 2 kv_heads * 512 hd * 17/32 B).
+        assert!(w5_11_23.len() > w5_23.len());
+        assert_eq!(early_page.layers.len(), 4);
+        assert_eq!(
+            p5_23
+                .layers
+                .iter()
+                .map(|l| (l.layer_id, l.quant))
+                .collect::<Vec<_>>(),
+            vec![
+                (5, Some(KvQuantKind::Int8Group32)),
+                (11, Some(KvQuantKind::Int4Group32)),
+                (17, Some(KvQuantKind::Int4Group32)),
+                (23, Some(KvQuantKind::Int8Group32)),
+            ]
+        );
+        assert_eq!(
+            p5_11_23
+                .layers
+                .iter()
+                .map(|l| (l.layer_id, l.quant))
+                .collect::<Vec<_>>(),
+            vec![
+                (5, Some(KvQuantKind::Int8Group32)),
+                (11, Some(KvQuantKind::Int8Group32)),
+                (17, Some(KvQuantKind::Int4Group32)),
+                (23, Some(KvQuantKind::Int8Group32)),
+            ]
+        );
+        // Round-trip decode verifies wire descriptors match declared per-layer quant_ids.
+        let dec_5_23 = decode_mongrel_kv_blob(&w5_23).unwrap();
+        let dec_5_11_23 = decode_mongrel_kv_blob(&w5_11_23).unwrap();
+        assert_eq!(dec_5_23.layers.len(), 4);
+        assert_eq!(dec_5_11_23.layers.len(), 4);
+        assert!(
+            build_synthetic_mkkv_blob(MongrelKvScope::Donor23Only, "l5_23q8_l11_17q4", 32).is_err()
+        );
+        assert!(
+            build_synthetic_mkkv_blob(MongrelKvScope::Donor23Only, "l5_11_23q8_l17q4", 32).is_err()
+        );
     }
 
     #[test]

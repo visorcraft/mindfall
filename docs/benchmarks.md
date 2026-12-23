@@ -1287,7 +1287,7 @@ Following the NexKV transferability review (`arXiv:2612.33383`), closed the in-r
 | `arm5_l17_23q8_l5_11q4` | `0.2735` | `0.2900` | `0.9667` (`3 / 1`) |
 | **`arm5_l5_23q8_l11_17q4` (L23-Q8 equal-byte)** | `0.2794` | **`0.2917`** | **`0.9667`** (`3 / 1`) |
 
-  - Protecting Layer 23 at Q8 at identical `5,632 B/tok` lifted `ans_f1` **`+0.0142`** over `l5_11q8_l17_23q4` (`0.2775 -> 0.2917`), beating both **`bf16` (`+0.0062`)** and **prompt-text RAG (`+0.0110`)**.
+  - Protecting Layer 23 at Q8 at identical `6,656.06 B/tok` (`13,631,604 B` at `2,048` tok; `l23q8_restq4` is `5,632.06 B/tok` / `11,534,452 B`, `l5_11_23q8_l17q4` is `7,680.06 B/tok` / `15,728,756 B`) lifted `ans_f1` **`+0.0142`** over `l5_11q8_l17_23q4` (`0.2775 -> 0.2917`), beating both **`bf16` (`+0.0062`)** and **prompt-text RAG (`+0.0110`)**.
 - **Trace-grounded 4-CLI root-cause audit (`mcode`, `opencode`, `kimi`, `grok`):**
   1. **Self-inflicted SFT preamble tax (EXACT 9/9 proof!):** `data_scripts/build_p2_approach1_sft.py:648-659` CE-supervises `"According to [mem:X], the answer is: {a}"` and `"Resolving conflicting facts from [mem:X], the latest valid answer is: {a}"` (`396/396` matched in `p4_approach1_sft_v4_train.jsonl.gz`: `320` `pat1`, `76` `pat2`, `0` unmatched). On bag-F1 precision, 1-word answers drop `1.000 -> 0.2857` (`id=42` `bike`, `id=55` `Fissionator`, `id=56` `10%`, `id=51` `3 weeks` `0.444`, `id=54` `nine months` `0.444`, `id=74` `0.762`). Counterfactual exact preamble-strip gain on existing predictions pushes **5/5 arms above `0.315`**:
      - `W9A_2` `arm2_bf16`: `0.2999 + 0.0272 = 0.3272` (`18` rows)
@@ -1309,5 +1309,47 @@ Following the NexKV transferability review (`arXiv:2612.33383`), closed the in-r
 
   - Displacing ranks `#5..#8` with adjacent lineage siblings hurt `longmemeval_s` (`9 -> 5`) and `swe` (`12 -> 10/9`) while recovering `0` `memoryagentbench` rows (`5 -> 5`). Keep default `--lineage-hop 0`.
 - **Dual-GPU Wave 10A queues live (zero interruption to active jobs):**
-  - **Nebius H100:** `wave9c_h100` (`eval120_f2_r5win3` → `W9A_4`/`W9A_5`) → `wave10a_h100` (`eval120_w9a2_ng6_nopre` → `w10a_1_concise_l5_23q8_t1_t3`, `r5`, `r5_ng6`, `r5_rev`).
-  - **Colab G4:** `w9b_2` `eval120_sharp` → `w9b_3` → `run_g4_wave10a_after_w9b.sh` (`eval120_w9b2_ng6_nopre` → `w10a_g4_concise_w9b2` warm-started from `w9b_2` `0.2917`).
+  - **Nebius H100:** `wave9c_h100` (`eval120_f2_r5win3` live — `100/120` prefix led by `l5_23q8_l11_17q4` `0.2693` vs `bf16 0.2478`, `RAG 0.2363` → `W9A_4`/`W9A_5`) → `wave10a_h100` (`eval120_w9a2_ng6_nopre` → `w10a_1_concise_l5_23q8_t1_t3`, `r5`, `r5_ng6`, `r5_rev`) → `wave10b_h100` (`code_w10b/`: auto Wave 10A winner check → `w10b_1_concise_multidoc_l5_23q8` w/ `--extra-sft-jsonl multidoc_conflict_sft.jsonl`, `forward` / `boundary_last` / `u_shape`).
+  - **Colab G4:** `w9b_2` `eval120_sharp` **FINAL** → `w9b_3` (live training) → `run_g4_wave10a_after_w9b.sh` (`eval120_w9b2_ng6_nopre` → `w10a_g4_concise_w9b2`) → `run_g4_wave10b_after_w10a.sh` (local-`/tmp` Drive backup + `w10b_g4_concise_multidoc_t2_100step`).
+
+### 5.22 G4 `W9B_2` Sharp Final, `agent-orange` L23-Q8 Silicon Verification (`tripi v1.16.2` `b62d287`), Multi-Doc Conflict Tooling & R3 Audit Fixes (`2026-12-23`)
+
+- **Colab G4 `w9b_2_w7b_l23q8_t1_t3` (`eval_suite2_120q_sharp`, `120/120` FINAL, `inv=0.0`):**
+
+| Arm (`w9b_2`, `120/120` `sharp_v1`) | `sym_f1` | `ans_f1` | `abs` (`fp / fn`) | `low_div` |
+|---|---:|---:|---|---:|
+| `arm0_mem_off` | `0.0099` | `0.1334` | `0.6667` (`39 / 1`) | `0.0417` |
+| `arm1_prompt_text_rag` | `0.2620` | `0.2687` | `0.9333` (`8 / 0`) | `0.1083` |
+| `arm2_bf16` / `arm4_dual_channel` | `0.2771` | `0.2799` | `0.9667` (`3 / 1`) | `0.1000` |
+| `arm5_l5_11q8_l17_23q4` | `0.2774` | `0.2698` | `0.9583` (`4 / 1`) | `0.1083` |
+| `arm5_l23q8_restq4` | `0.2726` | `0.2847` | `0.9750` (`2 / 1`) | `0.1083` |
+| `arm5_l17_23q8_l5_11q4` | `0.2767` | `0.2874` | `0.9667` (`3 / 1`) | `0.0917` |
+| **`arm5_l5_23q8_l11_17q4`** | `0.2706` | **`0.2901`** | **`0.9667`** (`3 / 1`) | `0.1083` |
+
+  - `l5_23q8_l11_17q4` (`6,656.06 B/tok`) beat `l5_11q8_l17_23q4` (`+0.0203`), prompt-text RAG (`+0.0214`), and **`bf16` (`+0.0102`)** at full `120/120` on a second manifest (`sharp_v1`), confirming Layer-23 Q8 protection generalizes.
+
+- **`agent-orange` ARM64 `+fp16` 5-Preset `--bench-mkkv-arm` (`2,048` tok, `fa_5_11_17_23`, `247/247` ARM64 Rust tests PASS, `--register-repo` / `--list-repos` / `--mcp` JSON-RPC 2.0 `v0.3.7` smoke PASS):**
+
+| Preset (`MKKV` v2, `2,048` tok) | Blob (B) | B/tok | `decode_dequant_ms` | `dequant_gb_s` | `rope_rebase_ms` | `total_load_ms` |
+|---|---:|---:|---:|---:|---:|---:|
+| **`l5_11q8_l17_23q4` (`earlyq8`)** | `13,631,604` | `6,656.06` | **`6.877`** | **`9.76`** | `2.264` | **`9.141`** |
+| **`l5_23q8_l11_17q4`** | `13,631,604` | `6,656.06` | `7.229` | `9.28` | `2.167` | **`9.396`** |
+| **`l5_11_23q8_l17q4`** | `15,728,756` | `7,680.06` | `7.290` | `9.21` | `2.131` | **`9.421`** |
+| **`l23q8_restq4`** | `11,534,452` | `5,632.06` | `7.706` | `8.71` | `2.141` | `9.847` |
+| **`l17_23q8_l5_11q4` (`lateq8`)** | `13,631,604` | `6,656.06` | `10.571` | `6.35` | `2.204` | `12.775` |
+
+  - `l5_23q8_l11_17q4` loads **`3.38 ms` faster** than equal-byte `l17_23q8_l5_11q4` on ARM64 `+fp16` NEON (`9.396` vs `12.775 ms`).
+
+- **Live Zhouyi V3 NPU `--bench-kv-turn` (`4,120` tok, `tripi-server v1.16.2` `b62d287`, `--max-body-mb 128 --mongrelkv-auto-route --threads 7 --tmax 8192`, `mindfall-a2-champ` `TNPU0004` `w8192`, `perf_mode.sh on/off`, `ZERO_STRAY_PROCS`, 100% exact-answer parity across all 4 modes, `b64=0.0 ms`, `pld=16, tpp=1.941`):**
+
+| Preset (`4,120` tok `.mkkv`) | Raw Bytes | `rag_cold` wall / TTFT (ms) | `kv_cold_strict` wall / reg (ms) | `kv_warm_trusted` wall / TTFT (ms) | `decode_tps` | `warm_ttft_speedup` | `warm_wall_speedup` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`l5_23q8_l11_17q4`** | `27,422,836` | `29,261.23` / `26,739.20` | `2,344.40` / `251.00` | `1,898.18` / `571.51` | **`24.92`** | **`0.9786` (`46.79×`)** | **`15.42×`** |
+| **`l17_23q8_l5_11q4`** | `27,422,836` | `29,144.55` / `26,669.25` | `2,175.65` / `205.09` | **`1,867.13` / `535.55`** | `24.83` | **`0.9799` (`49.80×`)** | **`15.61×`** |
+| **`l5_11_23q8_l17q4`** | `31,641,716` | `28,902.83` / `26,397.54` | `2,636.71` / `568.05` | `1,890.84` / `562.05` | `24.88` | **`0.9787` (`46.97×`)** | **`15.29×`** |
+
+- **TriPi `b62d287` (`v1.16.2`, `0e343c4`) Track 3A CIX P1 Hardware Gate PASS:** GitHub Actions Portable CI Gate (`17m15s` green), ARM64 `WERROR=1` `0` warnings, `strict-test 79/79`, `sanitize 55/55`, live NPU capture `1,371.524 ms` (`FULL_0_23 INT8_G32 128t`), `POST /v1/mkkv/pages` `404`, binary `POST /v1/mongrelkv/pages` `200`, idempotent `DELETE` `200`, recall `6.277 ms`.
+- **R3 Review Audit & Backlog Tooling (`opencode` trace audit; `mcode` hung 600s w/ 0 B):**
+  - Fixed real `approach2_p57_dual_channel.py` bug where pre-reordered `boundary_last`/`u_shape` manifests could head-truncate rank-1 under Gemma-4 token-budget packing and feed rank-8 (`retained_hits[0]`) to the top-1 literal reader — added `--suite2-pack-order {forward,boundary_last,u_shape}` (applied *after* budget fitting) and `_select_top_scored_hit`. Verified `--suite2-no-repeat-ngram-size` and `--suite2-ban-verbose-preamble` apply symmetrically to `arm1_prompt_text_rag` and all `MongrelKV` arms.
+  - Added standalone `train/build_multidoc_conflict_slice.py` (`240` deterministic zero-leak concise rows: `80/80/80`, `2–4` docs/row, zero preambles, zero overlap with `locked_120_chat.jsonl`), fail-closed `--extra-sft-jsonl` / `--extra-sft-upsample` in `train/train_approach2_mongrel_kv_lora.py`, `train/analyze_suite2_6buckets.py --check-rust-sanitizer-parity` shadow mirror of `src/literal_handoff.rs:sanitize_kv_turn_output`, and `l5_11_23q8_l17q4` preset in `src/bin/mindfall_runtime.rs`. All 5 new/modified Python tests passed with real PyTorch on H100 `code_w10b/` (`Ran 5 tests in 1.070s — OK`).
+  - Regenerated aligned `R5_excerpt_win_3` pack-order manifests (`query_id=1363`): `locked_120_rust_r5_win3_rev.jsonl` (`boundary_last`) and `locked_120_rust_r5_win3_ushape.jsonl` (`u_shape`) both preserve **`79/118` `gold_in_2048`, `ans_tok=0.7496`, `sym_vis=0.6600`, `over_2048=0`**.

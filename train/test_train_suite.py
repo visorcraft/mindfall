@@ -11435,6 +11435,136 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
                 [a.option_strings[0] for a in t_mkv.build_arg_parser()._actions if a.option_strings],
             )
 
+    def test_multidoc_conflict_slice_and_extra_sft_jsonl(self) -> None:
+        """Wave 10B unit test: deterministic multi-doc conflict slice + fail-closed --extra-sft-jsonl."""
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("torch not installed")
+        import build_multidoc_conflict_slice as mdc
+        import train_approach2_mongrel_kv_lora as t_mkv
+
+        rows = mdc.generate_multidoc_conflict_rows(n_rows=12, seed=7)
+        self.assertEqual(len(rows), 12)
+        for r in rows:
+            self.assertGreaterEqual(r["doc_txt"].count("[mem:"), 2)
+            self.assertNotIn("According to [mem:", r["answer"])
+            self.assertNotIn("Resolving conflicting facts", r["answer"])
+            self.assertTrue(r["answer"].startswith("[mem:"))
+
+        with tempfile.TemporaryDirectory() as td:
+            base_p = Path(td) / "base.jsonl"
+            extra_p = Path(td) / "extra.jsonl"
+            empty_p = Path(td) / "empty.jsonl"
+            base_p.write_text(
+                json.dumps(
+                    {
+                        "messages": [
+                            {"role": "user", "content": "q0"},
+                            {"role": "tool", "content": '<mem_result count="1">[mem:1] a [/mem:1]</mem_result>'},
+                            {"role": "assistant", "content": "[mem:1] a"},
+                        ]
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            extra_p.write_text("\n".join(json.dumps(r) for r in rows[:3]) + "\n", encoding="utf-8")
+            empty_p.write_text("", encoding="utf-8")
+
+            stats = {}
+            mixed = t_mkv.build_mongrel_kv_sft_examples(
+                [base_p],
+                extra_sft_paths=[extra_p],
+                extra_sft_upsample=2,
+                stats_out=stats,
+            )
+            self.assertEqual(stats["extra_sft_rows_loaded"], 3)
+            self.assertEqual(stats["extra_sft_rows_used"], 6)
+            self.assertEqual(len(mixed), 7)
+            with self.assertRaises(FileNotFoundError):
+                t_mkv.build_mongrel_kv_sft_examples([base_p], extra_sft_paths=[Path(td) / "missing.jsonl"])
+            with self.assertRaises(ValueError):
+                t_mkv.build_mongrel_kv_sft_examples([base_p], extra_sft_paths=[empty_p])
+            with self.assertRaises(ValueError):
+                t_mkv.build_mongrel_kv_sft_examples([base_p], extra_sft_paths=[extra_p], extra_sft_upsample=9)
+            self.assertIn(
+                "--extra-sft-jsonl",
+                [a.option_strings[0] for a in t_mkv.build_arg_parser()._actions if a.option_strings],
+            )
+
+    def test_analyze_suite2_6buckets_rust_sanitizer_shadow(self) -> None:
+        """Wave 10B unit test: shadow Rust-sanitizer mirror matches key edge cases without mutating primary ans_f1."""
+        import analyze_suite2_6buckets as a6
+
+        cleaned, rep = a6.sanitize_kv_turn_output_py('<mem_result op="query" count="5">\n[mem:1] 42')
+        self.assertEqual(cleaned, "[mem:1] 42")
+        self.assertTrue(rep["stripped_protocol_echo"])
+        untouched, rep2 = a6.sanitize_kv_turn_output_py("0xFFFFFFFFFFFFFFFF")
+        self.assertEqual(untouched, "0xFFFFFFFFFFFFFFFF")
+        self.assertFalse(rep2["trimmed_tail_loop"])
+        with tempfile.TemporaryDirectory() as td:
+            tr_p = Path(td) / "traces.jsonl"
+            lk_p = Path(td) / "locked.jsonl"
+            lk_p.write_text(
+                json.dumps({"query_id": 1, "expected_answer": "42", "gold_ids": ["1"], "domain": "d"}) + "\n",
+                encoding="utf-8",
+            )
+            tr_p.write_text(
+                json.dumps(
+                    {
+                        "arm": "arm5",
+                        "query_id": 1,
+                        "prediction": '<mem_result op="query">\n42',
+                        "retained_hit_ids": ["1"],
+                        "score": {"ans_f1": 0.5, "domain": "d"},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out = a6.analyze_traces(tr_p, lk_p, check_rust_sanitizer_parity=True)
+            arm = out["arms"]["arm5"]
+            self.assertEqual(arm["mean_ans_f1"], 0.5)
+            self.assertEqual(arm["rust_sanitizer_shadow"]["rows_modified"], 1)
+            self.assertEqual(arm["rust_sanitizer_shadow"]["stripped_protocol_echo"], 1)
+            self.assertGreater(arm["rust_sanitizer_shadow"]["shadow_delta"], 0.0)
+
+    def test_suite2_post_pack_reorder_and_top_scored_hit(self) -> None:
+        """Wave 10B R3 fix: reorder retained hits *after* budget fitting and pick highest-scored hit for literal reader."""
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("torch not installed")
+        import types
+        import approach2_p57_dual_channel as p57
+
+        class _WS:
+            def __call__(self, text: str, add_special_tokens: bool = False):
+                return types.SimpleNamespace(input_ids=list(range(len(text.split()))))
+
+        hits = [
+            {"id": 101, "score": 0.9, "content": "alpha beta gamma delta epsilon"},
+            {"id": 102, "score": 0.7, "content": "one two three four five"},
+            {"id": 103, "score": 0.5, "content": "red green blue yellow cyan"},
+            {"id": 104, "score": 0.3, "content": "north south east west up"},
+        ]
+        packed_rev = p57._pack_evidence_hits_within_budget(
+            hits, _WS(), mode="hybrid", query="q", max_doc_tokens=16, use_chat_template=False, pack_order="boundary_last"
+        )
+        # Rank-1 (101) survives compaction and lands LAST; top-scored selector still picks 101.
+        self.assertEqual(packed_rev["retained_hit_ids"][-1], 101)
+        self.assertEqual(p57._select_top_scored_hit(packed_rev["retained_hits"])["id"], 101)
+
+        u_order = [h["id"] for h in p57._reorder_packed_hits(hits, "u_shape")]
+        self.assertEqual(u_order, [102, 104, 103, 101])
+        self.assertEqual(p57._select_top_scored_hit(p57._reorder_packed_hits(hits, "u_shape"))["id"], 101)
+
+        a_def = p57.build_arg_parser().parse_args(["--output-dir", "/tmp/x"])
+        a_u = p57.build_arg_parser().parse_args(["--output-dir", "/tmp/x", "--suite2-pack-order", "u_shape"])
+        self.assertEqual(a_def.suite2_pack_order, "forward")
+        self.assertEqual(a_u.suite2_pack_order, "u_shape")
+
     def test_position0_banned_prefix_and_verbose_preamble_cli_flag(self) -> None:
         """Wave 10 unit test: length-1 prefix bans at gen_ids == [] and p57 CLI flag defaults False."""
         try:
