@@ -498,15 +498,24 @@ def _normalize_layer_bits_map(raw: Any, *, ctx: str) -> Dict[str, int]:
 
 
 def _trace_gold_abstain_label(row: Dict[str, Any]) -> Optional[bool]:
+    """Gold abstention label: explicit `gold_abstain` (row or score) or Suite 2's `score.abstain`."""
     sc = row.get("score") if isinstance(row.get("score"), dict) else {}
-    for container in (row, sc):
-        if "gold_abstain" in container and container["gold_abstain"] is not None:
-            val = container["gold_abstain"]
+    for container, key in ((row, "gold_abstain"), (sc, "gold_abstain"), (sc, "abstain")):
+        if key in container and container[key] is not None:
+            val = container[key]
             if isinstance(val, bool):
                 return val
             if isinstance(val, int) and val in (0, 1):
                 return bool(val)
     return None
+
+
+def _trace_domain(row: Dict[str, Any]) -> Optional[str]:
+    """Query domain from a top-level `domain` or Suite 2's `score.domain`."""
+    if row.get("domain") is not None:
+        return str(row["domain"])
+    sc = row.get("score") if isinstance(row.get("score"), dict) else {}
+    return str(sc["domain"]) if sc.get("domain") is not None else None
 
 
 def _trace_eligibility(row: Dict[str, Any]) -> Tuple[bool, bool]:
@@ -559,7 +568,7 @@ def validate_qualification_manifest(
         b_row = base_rows[qid]
         if _trace_gold_abstain_label(c_row) != _trace_gold_abstain_label(b_row):
             raise ValueError(f"Gold abstention label mismatch between candidate and baseline for query '{qid}'")
-        if c_row.get("domain") != b_row.get("domain"):
+        if _trace_domain(c_row) != _trace_domain(b_row):
             raise ValueError(f"Domain mismatch between candidate and baseline for query '{qid}'")
         if _trace_eligibility(c_row) != _trace_eligibility(b_row):
             raise ValueError(
@@ -806,6 +815,43 @@ def _classify_npu_evidence_status(
     return "verified_injected"
 
 
+def _check_gencap_identity(gencap_report: Dict[str, Any], suite2_report: Dict[str, Any]) -> Dict[str, Any]:
+    """Fail closed when the gencap artifact demonstrably belongs to a different adapter or scale.
+
+    Older gencap artifacts only carry `adapter_path`; newer ones also carry `adapter_sha256`
+    and `adapter_scale`. Every field present on both sides must agree.
+    """
+    s2_prov = suite2_report.get("provenance") if isinstance(suite2_report.get("provenance"), dict) else {}
+
+    def _s2(key: str) -> Any:
+        val = suite2_report.get(key)
+        return val if val is not None else s2_prov.get(key)
+
+    checked: Dict[str, Any] = {}
+    g_sha, s_sha = gencap_report.get("adapter_sha256"), _s2("adapter_sha256")
+    if g_sha and s_sha:
+        if str(g_sha) != str(s_sha):
+            raise ValueError(f"gencap adapter_sha256 {g_sha} != suite2 adapter_sha256 {s_sha}")
+        checked["adapter_sha256"] = str(g_sha)
+    g_path, s_path = gencap_report.get("adapter_path"), _s2("adapter_path")
+    if g_path and s_path:
+        if Path(str(g_path)).resolve().as_posix().rstrip("/") != Path(str(s_path)).resolve().as_posix().rstrip("/"):
+            raise ValueError(f"gencap adapter_path {g_path!r} != suite2 adapter_path {s_path!r}")
+        checked["adapter_path"] = str(g_path)
+    elif bool(g_path) != bool(s_path) and (g_path or s_path):
+        raise ValueError(
+            f"gencap/suite2 adapter mismatch: one side has no adapter (gencap={g_path!r}, suite2={s_path!r})"
+        )
+    g_scale = gencap_report.get("adapter_scale")
+    s_scale = _s2("adapter_scale")
+    g_eff = 1.0 if g_scale is None else float(g_scale)
+    s_eff = 1.0 if s_scale is None else float(s_scale)
+    if (g_path or s_path) and abs(g_eff - s_eff) > 1e-9:
+        raise ValueError(f"gencap adapter_scale {g_eff} != suite2 adapter_scale {s_eff}")
+    checked["adapter_scale"] = g_eff if (g_path or s_path) else None
+    return checked
+
+
 def build_qualification_input(
     *,
     candidate_name: str,
@@ -953,6 +999,7 @@ def build_qualification_input(
     gencap_total = _require_nonneg_int(gencap_report, "total", ctx="gencap")
     if gencap_total <= 0 or gencap_passed > gencap_total:
         raise ValueError(f"Invalid gencap ratio {gencap_passed}/{gencap_total}")
+    gencap_identity = _check_gencap_identity(gencap_report, suite2_report)
 
     npu_speedup = None
     npu_tps = None
@@ -1005,6 +1052,7 @@ def build_qualification_input(
         "suite2_arm": suite2_arm,
         "suite2_n_queries": n_queries,
         "suite1_arm": resolved_s1_arm,
+        "gencap_identity": gencap_identity,
         "metrics_source": metrics_source,
         "invalid_citations_source": inv_source,
         "baseline_npu_case": baseline_npu_case if (npu_report is not None and npu_report_source == "external_npu_report") else None,
@@ -1112,6 +1160,11 @@ def run_pipeline(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                 )
             _, s2_arm_obj = _extract_suite2_arm(suite2_report, args.suite2_arm)
             exp_n = _require_nonneg_int(s2_arm_obj, "n_queries", ctx=f"suite2.{args.suite2_arm}")
+            req_n = int(getattr(args, "expected_queries", 120))
+            if exp_n != req_n:
+                raise ValueError(
+                    f"Strict promotion requires the full locked set: suite2.{args.suite2_arm}.n_queries={exp_n} != expected {req_n}"
+                )
             comp = comps[args.suite2_arm]
             if (
                 comp.get("n_shared_queries") != exp_n
@@ -1263,6 +1316,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--traces-jsonl", type=Path, action="append", default=[])
     p.add_argument("--baseline-arm", default="locked_arm1_prompt_text_rag")
     p.add_argument("--strict-promotion", action="store_true")
+    p.add_argument("--expected-queries", type=int, default=120, help="Locked query count required for --strict-promotion (true 6-domain locked_120_chat)")
     p.add_argument("--qualification-manifest", type=Path, default=None)
     p.add_argument("--require-verified-npu", action="store_true")
     p.add_argument("--mindfall-runtime", type=Path, default=None)

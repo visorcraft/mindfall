@@ -36,6 +36,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--scales", default="0.0,0.25,0.50,0.75,1.0")
     p.add_argument("--bf16", action="store_true", default=False)
     p.add_argument("--out-dir", required=True)
+    p.add_argument("--max-new-tokens", type=int, default=192, help="Generation budget; matches eval_general_capability.py default (192)")
     args = p.parse_args(argv)
 
     import torch
@@ -43,12 +44,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     from transformers import AutoModelForImageTextToText, AutoTokenizer
 
     try:
-        from eval_general_capability import PLAIN_SYSTEM_PROMPT, build_benchmark_items, score_outputs
+        from eval_general_capability import build_benchmark_items, render_gencap_prompt, score_outputs
     except ImportError:
         import sys
 
         sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from eval_general_capability import PLAIN_SYSTEM_PROMPT, build_benchmark_items, score_outputs
+        from eval_general_capability import build_benchmark_items, render_gencap_prompt, score_outputs
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -70,18 +71,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         outputs_by_id: Dict[str, str] = {}
         with torch.no_grad():
             for item in items:
-                prompt = tok.apply_chat_template(
-                    [
-                        {"role": "system", "content": PLAIN_SYSTEM_PROMPT},
-                        {"role": "user", "content": item["prompt"]},
-                    ],
-                    tokenize=False,
-                    add_generation_prompt=True,
-                )
+                # Identical prompt rendering and token budget to the official gencap evaluation.
+                prompt = render_gencap_prompt(tok, item["prompt"])
                 enc = tok(prompt, return_tensors="pt").to(device)
                 gen = model.generate(
                     **enc,
-                    max_new_tokens=int(item.get("max_new_tokens", 128)),
+                    max_new_tokens=int(args.max_new_tokens),
                     do_sample=False,
                     pad_token_id=tok.eos_token_id,
                 )
@@ -107,6 +102,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "status": "ok",
         "model": args.model,
         "adapter_path": args.adapter_path,
+        "generation": {"max_new_tokens": int(args.max_new_tokens), "enable_thinking": False, "do_sample": False},
         "results": results,
     }
     (out_dir / "adapter_scale_gencap.json").write_text(

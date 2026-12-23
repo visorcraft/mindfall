@@ -9287,6 +9287,43 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             self.assertIsNone(k_none)
             self.assertIsNone(v_none)
 
+    def test_gencap_prompts_avoid_html_tag_placeholders(self) -> None:
+        """A literal `<code>` placeholder invites `<code>404</code>` wrappers; prompts must not use HTML tag names."""
+        import eval_general_capability as egc
+
+        html_like = re.compile(r"<(code|pre|b|i|em|strong|tt|kbd|samp|span|div|p)>", re.IGNORECASE)
+        for it in egc.build_benchmark_items():
+            self.assertIsNone(html_like.search(it["prompt"]), f"{it['id']} prompt uses an HTML tag placeholder")
+
+    def test_gencap_shared_prompt_renderer_disables_thinking(self) -> None:
+        import eval_general_capability as egc
+
+        calls = []
+
+        class _Tok:
+            chat_template = "x"
+
+            def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, enable_thinking=None):
+                calls.append(enable_thinking)
+                return "|".join(m["content"] for m in msgs)
+
+        out = egc.render_gencap_prompt(_Tok(), "Q?")
+        self.assertEqual(out, f"{egc.PLAIN_SYSTEM_PROMPT}|Q?")
+        self.assertEqual(calls, [False])
+
+    def test_symbol_regex_ignores_pure_digit_runs(self) -> None:
+        import analyze_failure_breakdown as afb
+        import eval_approach1 as ea
+
+        for rx in (ea.SYMBOL_TOKEN_RE, afb.SYMBOL_TOKEN_RE):
+            found = set(rx.findall("ts 1796302564000000000 oid 0000000000 commit a1b2c3d fix_bug deadbee"))
+            self.assertNotIn("1796302564000000000", found)
+            self.assertNotIn("0000000000", found)
+            self.assertIn("a1b2c3d", found)
+            self.assertIn("deadbee", found)
+            self.assertIn("fix_bug", found)
+        self.assertEqual(ea.SYMBOL_TOKEN_RE.pattern, afb.SYMBOL_TOKEN_RE.pattern)
+
     def test_gencap_diagnostic_format_only_misses_keeps_strict_score(self) -> None:
         import eval_general_capability as egc
 
@@ -9315,7 +9352,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         t2.assert_plain_anchor_disjoint_from_gencap(t2.BUILTIN_PLAIN_ANCHOR_PROMPTS)
 
         for leaked in (
-            "Which HTTP status code means 'Not Found'? End with `FINAL: <code>`.",
+            "Which HTTP status code means 'Not Found'? End with `FINAL: <number>`.",
             "Write a sentence containing exactly 6 words.",
             "What is the default TCP port for HTTPS?",
             "Compute `17 * 23`.",
@@ -9835,6 +9872,52 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         }
         return cand_arm, base_arm, traces, suite2_report, suite1_report, manifest
 
+    def test_qualification_manifest_reads_real_suite2_score_fields(self) -> None:
+        """Real Suite 2 traces carry the gold label/domain only under `score`; mismatches must fail closed."""
+        import run_a2_qualification_pipeline as rqp
+
+        real = {"id": 7, "score": {"domain": "swe", "abstain": False, "sym_f1": 0.5, "ans_f1": 0.4}}
+        self.assertIs(rqp._trace_gold_abstain_label(real), False)
+        self.assertEqual(rqp._trace_domain(real), "swe")
+        self.assertIs(rqp._trace_gold_abstain_label({"score": {"abstain": True}}), True)
+        self.assertIsNone(rqp._trace_domain({"score": {}}))
+
+        cand, base, traces, s2, _s1, manifest = self._make_qual_fixtures()
+        for arm in (cand, base):
+            for row in traces[arm].values():
+                row["score"]["domain"] = row.pop("domain")
+                row["score"]["abstain"] = row["score"].pop("gold_abstain")
+        traces[base]["q1"]["score"]["abstain"] = True
+        with self.assertRaisesRegex(ValueError, "Gold abstention label mismatch"):
+            rqp.validate_qualification_manifest(
+                manifest, suite2_report=s2, traces_by_arm=traces, candidate_arm=cand, baseline_arm=base
+            )
+        traces[base]["q1"]["score"]["abstain"] = False
+        traces[base]["q1"]["score"]["domain"] = "other"
+        with self.assertRaisesRegex(ValueError, "Domain mismatch"):
+            rqp.validate_qualification_manifest(
+                manifest, suite2_report=s2, traces_by_arm=traces, candidate_arm=cand, baseline_arm=base
+            )
+
+    def test_gencap_identity_must_match_suite2_adapter_and_scale(self) -> None:
+        import run_a2_qualification_pipeline as rqp
+
+        s2 = {"adapter_path": "/x/a2/adapter_final", "adapter_sha256": "aa", "adapter_scale": 0.5}
+        ok = rqp._check_gencap_identity(
+            {"adapter_path": "/x/a2/adapter_final", "adapter_sha256": "aa", "adapter_scale": 0.5}, s2
+        )
+        self.assertEqual(ok["adapter_scale"], 0.5)
+        # Legacy artifacts without sha/scale default to scale 1.0 on both sides.
+        rqp._check_gencap_identity({"adapter_path": "/x/a2/adapter_final"}, {"adapter_path": "/x/a2/adapter_final"})
+        with self.assertRaisesRegex(ValueError, "adapter_sha256"):
+            rqp._check_gencap_identity({"adapter_path": "/x/a2/adapter_final", "adapter_sha256": "bb"}, s2)
+        with self.assertRaisesRegex(ValueError, "adapter_path"):
+            rqp._check_gencap_identity({"adapter_path": "/x/other/adapter_final"}, s2)
+        with self.assertRaisesRegex(ValueError, "adapter_scale"):
+            rqp._check_gencap_identity({"adapter_path": "/x/a2/adapter_final", "adapter_scale": 1.0}, s2)
+        with self.assertRaisesRegex(ValueError, "one side has no adapter"):
+            rqp._check_gencap_identity({"adapter_path": None}, s2)
+
     def test_qualification_rejects_wrong_locked_query_set(self) -> None:
         import run_a2_qualification_pipeline as rqp
 
@@ -9970,6 +10053,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
                 traces_jsonl=[tdp / "traces.jsonl"],
                 baseline_arm=base,
                 strict_promotion=True,
+                expected_queries=2,
                 qualification_manifest=tdp / "manifest.json",
                 require_verified_npu=True,
                 mindfall_runtime=None,
@@ -10324,6 +10408,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
                 traces_jsonl=[tr_p],
                 baseline_arm=base,
                 strict_promotion=True,
+                expected_queries=2,
                 qualification_manifest=mf_p,
                 require_verified_npu=True,
                 mindfall_runtime=None,
@@ -10392,6 +10477,30 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             rqp.validate_rust_kv_turn_measurements(
                 bad, phase="kv_warm_trusted", expected_scope="fa_5_11_17_23", expected_profile="l5_11q8_l17_23q4"
             )
+
+    def test_repetition_penalty_defaults_off_and_penalizes_repeats(self):
+        try:
+            import torch
+            import approach2_p58_mongrel_kv as p58
+        except ModuleNotFoundError as exc:
+            if exc.name == "torch":
+                self.skipTest("torch not installed locally")
+            raise
+
+        self.assertEqual(p58.get_default_repetition_penalty(), 1.0)
+        logits = torch.tensor([2.0, -2.0, 1.0, 0.5])
+        out = p58.apply_repetition_penalty(logits, [0, 1], 2.0)
+        self.assertAlmostEqual(float(out[0]), 1.0)
+        self.assertAlmostEqual(float(out[1]), -4.0)
+        self.assertAlmostEqual(float(out[2]), 1.0)
+        self.assertTrue(torch.equal(p58.apply_repetition_penalty(logits, [0], 1.0), logits))
+        with self.assertRaises(ValueError):
+            p58.set_default_repetition_penalty(0.9)
+        p58.set_default_repetition_penalty(1.1)
+        try:
+            self.assertAlmostEqual(p58.get_default_repetition_penalty(), 1.1)
+        finally:
+            p58.set_default_repetition_penalty(1.0)
 
     def test_qat_layer_bits_and_profile_menu_fail_closed(self):
         try:

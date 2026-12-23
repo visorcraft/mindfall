@@ -89,7 +89,9 @@ SYMBOL_TOKEN_RE = re.compile(
     r"\b(?:[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+|"
     r"[a-z]+[A-Z][A-Za-z0-9_]*|"
     r"[A-Za-z_][A-Za-z0-9_]*_[A-Za-z0-9_]+|"
-    r"[0-9a-f]{7,40})\b"
+    # Commit-like hashes must contain at least one hex letter so pure-digit runs
+    # (timestamps, null OIDs like 0000000) are never scored as symbols.
+    r"(?=[0-9a-f]*[a-f])[0-9a-f]{7,40})\b"
 )
 
 

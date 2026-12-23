@@ -954,6 +954,38 @@ def resolve_eos_token_ids(base_model: Any, tokenizer: Any) -> Set[int]:
     return stop_ids
 
 
+# Opt-in repetition penalty for greedy MongrelKV decoding (1.0 = disabled, the historical default).
+# Set once per process via `set_default_repetition_penalty` so every call site stays unchanged.
+_DEFAULT_REPETITION_PENALTY = 1.0
+
+
+def set_default_repetition_penalty(value: float) -> None:
+    """Set the process-wide default repetition penalty (must be finite and >= 1.0)."""
+    global _DEFAULT_REPETITION_PENALTY
+    v = float(value)
+    if not math.isfinite(v) or v < 1.0:
+        raise ValueError(f"repetition_penalty must be finite and >= 1.0 (got {value!r})")
+    _DEFAULT_REPETITION_PENALTY = v
+
+
+def get_default_repetition_penalty() -> float:
+    return float(_DEFAULT_REPETITION_PENALTY)
+
+
+def apply_repetition_penalty(logits_row: torch.Tensor, prev_ids: Sequence[int], penalty: float) -> torch.Tensor:
+    """HF/llama.cpp-style penalty over previously generated token ids (positive logits divided, negative multiplied)."""
+    if penalty <= 1.0 or not prev_ids:
+        return logits_row
+    out = logits_row.float().clone()
+    vsz = int(out.shape[-1])
+    idx = torch.tensor(sorted({int(t) for t in prev_ids if 0 <= int(t) < vsz}), dtype=torch.long, device=out.device)
+    if idx.numel() == 0:
+        return out
+    vals = out.index_select(-1, idx)
+    out.index_copy_(-1, idx, torch.where(vals > 0, vals / penalty, vals * penalty))
+    return out
+
+
 @torch.no_grad()
 def greedy_generate_with_mongrel_kv(
     base_model: Any,
@@ -966,8 +998,10 @@ def greedy_generate_with_mongrel_kv(
     stop_strings: Optional[Sequence[str]] = None,
     return_details: bool = False,
     logit_bias_fn: Optional[Callable[[Sequence[int]], Dict[int, float]]] = None,
+    repetition_penalty: Optional[float] = None,
 ) -> Any:
     """Greedy decode with explicit `position_ids` shift, full multi-EOS stopping, and optional sparse trie bias."""
+    rep_pen = float(_DEFAULT_REPETITION_PENALTY if repetition_penalty is None else repetition_penalty)
     device = prompt_ids.device
     q_len = int(prompt_ids.shape[1])
     pos_ids = torch.arange(pos_offset, pos_offset + q_len, device=device).unsqueeze(0)
@@ -985,6 +1019,8 @@ def greedy_generate_with_mongrel_kv(
     stop_token_id: Optional[int] = None
 
     def _pick_next(logits_row: torch.Tensor) -> int:
+        if rep_pen > 1.0 and gen_ids:
+            logits_row = apply_repetition_penalty(logits_row, gen_ids, rep_pen)
         if logit_bias_fn is not None and gen_ids:
             biases = logit_bias_fn(gen_ids)
             if biases:

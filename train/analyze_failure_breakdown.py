@@ -110,7 +110,8 @@ SYMBOL_TOKEN_RE = re.compile(
     r"\b(?:[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+|"
     r"[a-z]+[A-Z][A-Za-z0-9_]*|"
     r"[A-Za-z_][A-Za-z0-9_]*_[A-Za-z0-9_]+|"
-    r"[0-9a-f]{7,40})\b"
+    # Keep identical to eval_approach1.SYMBOL_TOKEN_RE: hashes need at least one hex letter.
+    r"(?=[0-9a-f]*[a-f])[0-9a-f]{7,40})\b"
 )
 CONTROL_SPAN_RE = re.compile(
     r"<mem_(?:query|result|write|supersede)\b[^>]*>.*?</mem_(?:query|result|write|supersede)>"

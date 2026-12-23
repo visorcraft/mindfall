@@ -218,3 +218,9 @@ Capture these empirically verified facts before launching any future Blackwell G
      - **Keep:** Per-query/per-domain layout routing (Wave 6A oracle `+3.97 pts sym / +3.16 pts ans` — cross-validate non-oracle router on paired Wave 6A+6B `120/120`); per-head (not per-layer) KV bitwidth masks; saliency-masked KV ("evidence-only pages"); cross-turn decoded KV-page LRU reuse; bi-temporal delta KV pages.
      - **Drop:** Abstention-triggered precision escalation (`+0.0000` BF16 / `+0.0009` RAG on Wave 6A; false abstentions are retrieval misses, not quantization loss).
 
+8. **Gate audit lessons (`2026-12-23`):**
+   - **Check adapter scale before retraining for gencap.** The Run #1 adapter scores `34/40` at full strength but `37/40` at `0.25–0.75` scale (`W7-0d`). Measure Suite 2 at a reduced `--adapter-scale` before spending A100 hours on new anchor recipes; a deployable candidate needs gencap and Suite 2 measured at the *same* scale (the qualification pipeline now enforces this).
+   - **Abstention is a retrieval problem.** `8/11` Wave 6A false refusals had no gold document retrieved; the rest needed sessions that were never retrieved. Do not spend GPU time on refusal phrasing or doc-budget increases for this gate.
+   - **Partial Suite 2 checkpoints are not results.** Wave 6B's `100/120` sym_f1 (`0.2865`) fell to `0.2582` at `120/120` because the last 20 queries are `swe`.
+   - **Verify AI-review claims against data before acting.** Two of three tools confidently named the wrong gates; every claim needs a trace- or tokenizer-level check.
+   - **Open training item:** add external-RAG-format SFT rows so the model stops answering with bare `[mem:N]` or echoing `<mem_result>` headers.

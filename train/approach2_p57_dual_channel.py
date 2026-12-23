@@ -1620,6 +1620,8 @@ def _hf_greedy_generate_oracle(
         "do_sample": False,
         "pad_token_id": tokenizer.eos_token_id,
     }
+    # Note: HF `repetition_penalty` also penalizes prompt tokens, so the parity oracle intentionally
+    # stays unpenalized; parity is only meaningful when --suite2-repetition-penalty is 1.0.
     if stop_ids:
         gen_kwargs["eos_token_id"] = stop_ids if len(stop_ids) > 1 else stop_ids[0]
     with torch.no_grad():
@@ -1936,6 +1938,9 @@ def _run_locked_120_suite(
         # Codex R11 P2-04: align literal reader evidence with the exact budget-retained hits.
         retained_hits = packed.get("retained_hits") or []
         top1_content = str(retained_hits[0].get("content") or "") if retained_hits else ""
+        # The literal reader consumes only the top-1 document, so its admission budget is keyed to
+        # top-1 size rather than the aggregate multi-hit context.
+        top1_doc_tokens = len(tokenizer(top1_content, add_special_tokens=False).input_ids) if top1_content else 0
         top1_tenant = int(retained_hits[0].get("tenant_id", 1) or 1) if retained_hits else 1
         raw_top1_state = str(retained_hits[0].get("state") or "active").strip().lower() if retained_hits else "missing"
         top1_status = "active" if (raw_top1_state == "active" or (retained_hits and q_asof is not None)) else "retired"
@@ -1948,6 +1953,7 @@ def _run_locked_120_suite(
             "doc_txt": packed["doc_txt"],
             "retained_hits": retained_hits,
             "top1_content": top1_content,
+            "top1_doc_tokens": top1_doc_tokens,
             "top1_tenant": top1_tenant,
             "top1_state": raw_top1_state,
             "top1_status": top1_status,
@@ -2389,8 +2395,8 @@ def _run_locked_120_suite(
                     gen_ms = 0.0
                     kv_ms = 0.0
                     gate_ms = 0.0
-                elif literal_max_doc_tokens > 0 and item["retained_doc_tokens"] > literal_max_doc_tokens:
-                    # Skip OOD counterfactual literal override on long multi-hit context; fall back cleanly to MongrelKV.
+                elif literal_max_doc_tokens > 0 and item["top1_doc_tokens"] > literal_max_doc_tokens:
+                    # Skip OOD counterfactual literal override when the top-1 reader document is long; fall back cleanly to MongrelKV.
                     kv_ms = kv_ms_by_scope.get(primary_scope_key, 0.0)
                     if cached_mkv_bf16 is not None:
                         pred, gen_ms, gen_details = cached_mkv_bf16
@@ -2707,13 +2713,26 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
     adapter_meta: Optional[Dict[str, str]] = None
     if args.adapter_path:
         ap, adapter_sha256, adapter_cfg_sha256 = validate_and_hash_adapter_dir(args.adapter_path)
+        adapter_scale = float(getattr(args, "adapter_scale", 1.0))
+        if not math.isfinite(adapter_scale) or adapter_scale < 0.0:
+            raise ValueError(f"--adapter-scale must be finite and >= 0 (got {adapter_scale!r})")
         print(
-            f"[p57] Merging PEFT adapter {ap} (weights_sha256={adapter_sha256[:16]}..., cfg_sha256={adapter_cfg_sha256[:16]}...) into base model...",
+            f"[p57] Merging PEFT adapter {ap} (weights_sha256={adapter_sha256[:16]}..., cfg_sha256={adapter_cfg_sha256[:16]}..., scale={adapter_scale}) into base model...",
             flush=True,
         )
         from peft import PeftModel
 
-        base_model = PeftModel.from_pretrained(base_model, str(ap)).merge_and_unload().to(device).eval()
+        peft_wrapped = PeftModel.from_pretrained(base_model, str(ap))
+        if adapter_scale != 1.0:
+            try:
+                from eval_adapter_scale_gencap import _set_peft_lora_scale
+            except ImportError:
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                from eval_adapter_scale_gencap import _set_peft_lora_scale
+            n_scaled = _set_peft_lora_scale(peft_wrapped, adapter_scale)
+            if n_scaled <= 0:
+                raise RuntimeError("--adapter-scale requested but no LoRA modules were found to scale")
+        base_model = peft_wrapped.merge_and_unload().to(device).eval()
         for pname, param in base_model.named_parameters():
             if not torch.isfinite(param).all():
                 raise RuntimeError(f"Merged model parameter {pname!r} contains non-finite values")
@@ -2721,7 +2740,15 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             "adapter_path": str(ap),
             "adapter_sha256": adapter_sha256,
             "adapter_config_sha256": adapter_cfg_sha256,
+            "adapter_scale": adapter_scale,
         }
+    rep_pen = float(getattr(args, "suite2_repetition_penalty", 1.0))
+    try:
+        from approach2_p58_mongrel_kv import set_default_repetition_penalty
+    except ImportError:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from approach2_p58_mongrel_kv import set_default_repetition_penalty
+    set_default_repetition_penalty(rep_pen)
     for p in base_model.parameters():
         p.requires_grad_(False)
     d_model = int(getattr(getattr(cfg, "text_config", cfg), "hidden_size", 2560))
@@ -2830,6 +2857,8 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
         "adapter_path": adapter_meta["adapter_path"] if adapter_meta else None,
         "adapter_sha256": adapter_meta["adapter_sha256"] if adapter_meta else None,
         "adapter_config_sha256": adapter_meta["adapter_config_sha256"] if adapter_meta else None,
+        "adapter_scale": adapter_meta["adapter_scale"] if adapter_meta else None,
+        "repetition_penalty": rep_pen,
         "pocket_ckpt": str(args.pocket_ckpt) if args.pocket_ckpt else None,
         "reader_ckpt": str(args.reader_ckpt),
         "pocket_reader_compat": pocket_reader_compat,
@@ -2886,6 +2915,8 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             report_provenance={
                 "model": args.model,
                 "adapter_sha256": adapter_meta["adapter_sha256"] if adapter_meta else None,
+                "adapter_scale": adapter_meta["adapter_scale"] if adapter_meta else None,
+                "repetition_penalty": rep_pen,
                 "dataset_sha256": (
                     hashlib.sha256(Path(args.locked_eval).read_bytes()).hexdigest()
                     if Path(args.locked_eval).is_file()
@@ -3087,6 +3118,8 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             report_provenance={
                 "model": args.model,
                 "adapter_sha256": adapter_meta["adapter_sha256"] if adapter_meta else None,
+                "adapter_scale": adapter_meta["adapter_scale"] if adapter_meta else None,
+                "repetition_penalty": rep_pen,
                 "dataset_sha256": (
                     hashlib.sha256(Path(args.locked_eval).read_bytes()).hexdigest()
                     if Path(args.locked_eval).is_file()
@@ -3133,6 +3166,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Approach 2 P5.7 End-to-End Front-Gated Dual-Channel Eval")
     p.add_argument("--model", default="nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16")
     p.add_argument("--adapter-path", default="", help="Optional PEFT LoRA adapter dir merged into base model before MongrelKV hook installation")
+    p.add_argument("--adapter-scale", type=float, default=1.0, help="LoRA scale applied before merging --adapter-path (1.0 = full adapter; recorded in provenance)")
+    p.add_argument("--suite2-repetition-penalty", type=float, default=1.0, help="Opt-in greedy repetition penalty over generated tokens (1.0 = disabled; recorded in provenance)")
     p.add_argument("--pocket-ckpt", default="")
     p.add_argument("--reader-ckpt", default="")
     p.add_argument("--eval-same", default="")
@@ -3165,7 +3200,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite2-checkpoint-every", type=int, default=20, help="Write atomic partial report/traces every N queries (0 disables)")
     p.add_argument("--suite2-hf-oracle", action="store_true", help="Add native HF model.generate parity oracle arm in Suite 2")
     p.add_argument("--min-literal-span-prob", type=float, default=0.50, help="Min top-span probability for Suite 2 literal override")
-    p.add_argument("--literal-max-doc-tokens", type=int, default=512, help="Skip Suite 2 literal override when retained_doc_tokens exceeds this (0 disables)")
+    p.add_argument("--literal-max-doc-tokens", type=int, default=512, help="Skip Suite 2 literal override when the top-1 reader document exceeds this many tokens (0 disables)")
     p.add_argument("--allow-unmatched-pocket", action="store_true", help="Override PocketEmulator384/reader doc_proj hash mismatch")
     p.add_argument("--suite2-only", action="store_true", help="Skip Suite 1 counterfactuals and run only Suite 2 locked_120_chat")
     p.add_argument("--suite2-chat-template", action="store_true", help="Use grounded chat-template prompt parity in Suite 2")

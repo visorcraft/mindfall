@@ -366,14 +366,14 @@ def build_benchmark_items() -> List[Dict[str, Any]]:
         {
             "id": "cs_01",
             "category": "factual_cs",
-            "prompt": "Which HTTP status code means 'Too Many Requests'? End with `FINAL: <code>`.",
+            "prompt": "Which HTTP status code means 'Too Many Requests'? End with `FINAL: <number>`.",
             "sample_good": "FINAL: 429",
             "grader": _grade_exact_final("429"),
         },
         {
             "id": "cs_02",
             "category": "factual_cs",
-            "prompt": "Which HTTP status code means 'Not Found'? End with `FINAL: <code>`.",
+            "prompt": "Which HTTP status code means 'Not Found'? End with `FINAL: <number>`.",
             "sample_good": "FINAL: 404",
             "grader": _grade_exact_final("404"),
         },
@@ -499,6 +499,41 @@ def analyze_format_only_misses(
     }
 
 
+def _adapter_weights_sha256(adapter_path: Optional[str]) -> Optional[str]:
+    """SHA-256 of the adapter weights file (matches Suite 2 `adapter_sha256` provenance), or None."""
+    if not adapter_path:
+        return None
+    import hashlib
+
+    for name in ("adapter_model.safetensors", "adapter_model.bin"):
+        fp = Path(adapter_path) / name
+        if fp.is_file():
+            h = hashlib.sha256()
+            with open(fp, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            return h.hexdigest()
+    return None
+
+
+def render_gencap_prompt(tokenizer: Any, user_prompt: str) -> str:
+    """Render one gencap item exactly as the official evaluation does (plain system prompt, thinking off)."""
+    msgs = [
+        {"role": "system", "content": PLAIN_SYSTEM_PROMPT},
+        {"role": "user", "content": user_prompt},
+    ]
+    if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
+        try:
+            return str(
+                tokenizer.apply_chat_template(
+                    msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False
+                )
+            )
+        except TypeError:
+            return str(tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True))
+    return f"{PLAIN_SYSTEM_PROMPT}\n\nUser: {user_prompt}\nAssistant: "
+
+
 def score_outputs(items: List[Dict[str, Any]], outputs_by_id: Dict[str, str]) -> Dict[str, Any]:
     per_item: List[Dict[str, Any]] = []
     cat_hits: Counter = Counter()
@@ -569,30 +604,25 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
             from peft import PeftModel
 
             model = PeftModel.from_pretrained(model, args.adapter_path)
+            adapter_scale = float(args.adapter_scale)
+            if not np.isfinite(adapter_scale) or adapter_scale < 0.0:
+                raise ValueError(f"--adapter-scale must be finite and >= 0 (got {adapter_scale!r})")
+            if adapter_scale != 1.0:
+                try:
+                    from eval_adapter_scale_gencap import _set_peft_lora_scale
+                except ImportError:
+                    import sys
+
+                    sys.path.insert(0, str(Path(__file__).resolve().parent))
+                    from eval_adapter_scale_gencap import _set_peft_lora_scale
+                if _set_peft_lora_scale(model, adapter_scale) <= 0:
+                    raise RuntimeError("--adapter-scale requested but no LoRA modules were found to scale")
             model = model.merge_and_unload()
         model = model.to(device).eval()
 
         outputs: Dict[str, str] = {}
         for it in items:
-            msgs = [
-                {"role": "system", "content": PLAIN_SYSTEM_PROMPT},
-                {"role": "user", "content": it["prompt"]},
-            ]
-            if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
-                try:
-                    prompt_str = str(
-                        tokenizer.apply_chat_template(
-                            msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False
-                        )
-                    )
-                except TypeError:
-                    prompt_str = str(
-                        tokenizer.apply_chat_template(
-                            msgs, tokenize=False, add_generation_prompt=True
-                        )
-                    )
-            else:
-                prompt_str = f"{PLAIN_SYSTEM_PROMPT}\n\nUser: {it['prompt']}\nAssistant: "
+            prompt_str = render_gencap_prompt(tokenizer, it["prompt"])
             inputs = tokenizer(prompt_str, return_tensors="pt").to(device)
             with torch.no_grad():
                 out = model.generate(
@@ -611,6 +641,13 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
         "label": args.label,
         "model": args.model,
         "adapter_path": args.adapter_path,
+        "adapter_sha256": _adapter_weights_sha256(args.adapter_path),
+        "adapter_scale": float(args.adapter_scale) if args.adapter_path else None,
+        "generation": {
+            "max_new_tokens": int(args.max_new_tokens),
+            "enable_thinking": False,
+            "do_sample": False,
+        },
         "elapsed_s": elapsed_s,
         **scored,
     }
@@ -638,6 +675,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Mindfall General-Capability Retention Suite")
     p.add_argument("--model", type=str, default=DEFAULT_PRIMARY_MODEL)
     p.add_argument("--adapter-path", type=str, default=None)
+    p.add_argument("--adapter-scale", type=float, default=1.0, help="LoRA scale applied before merging --adapter-path (1.0 = full adapter)")
     p.add_argument("--label", type=str, default="base")
     p.add_argument("--max-new-tokens", type=int, default=192)
     p.add_argument("--bf16", action="store_true", default=True)
