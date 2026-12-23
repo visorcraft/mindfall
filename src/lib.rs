@@ -165,9 +165,9 @@ pub use reranker::{
 };
 pub use retrieval::{
     compare_quantizers, evaluate_utility_replay, expand_bounded_ppr, expand_one_hop, rrf_fuse,
-    select_coverage_under_budget, CodeBm25Index, CoverageCandidate, CoverageParams, EdgeInput,
-    GraphAuthFilter, GraphHit, PprParams, RaBitQIndex, ReplayEvent, UtilityPolicy,
-    UtilityReplayReport,
+    select_coverage_under_budget, update_utility_ema, CodeBm25Index, CoverageCandidate,
+    CoverageParams, EdgeInput, GraphAuthFilter, GraphHit, PprParams, RaBitQIndex, ReplayEvent,
+    UtilityPolicy, UtilityReplayReport,
 };
 pub use runtime::{
     format_turn_provenance, HashEmbeddingProvider, KvTurnTelemetry, LlamaBackend,

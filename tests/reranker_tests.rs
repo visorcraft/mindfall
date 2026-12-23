@@ -1112,3 +1112,238 @@ fn sprint1_regression_matrix_candidate_limits_from_cells_fail_closed_and_as_of_r
     let o_on = rt_on.run_turn("shared_matrix_term").unwrap();
     assert_eq!(o_off.events[0].injected_xml, o_on.events[0].injected_xml);
 }
+
+#[test]
+fn memory_stats_monotonic_last_accessed_and_unified_ema() {
+    let dir = tempdir().unwrap();
+    let store = MindfallStore::create(dir.path(), 16).unwrap();
+    let emb = HashEmbeddingProvider::new(16);
+    let id = store.next_memory_id();
+    store
+        .insert_memory(&MemoryInput {
+            id,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "note".into(),
+            origin_lineage_id: id,
+            symbol_path: "ops/ema".into(),
+            content: "Unified EMA and monotonic timestamp check".into(),
+            dense_vec: Some(emb.embed_one("Unified EMA")),
+            sparse_terms: encode_boosted_sparse_terms("Unified EMA", 2.0),
+            valid_from_ts: 1_000,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 1_000,
+            superseded_by: None,
+            trust_ring: Default::default(),
+        })
+        .unwrap();
+
+    // First touch at 5_000 with no feedback -> access_count=1, last=5_000, utility=0.0, feedback=0.
+    store.touch_memory_stats(id, 5_000, None).unwrap();
+    let (c0, l0, u0, f0) = store.read_stats(id).unwrap().unwrap();
+    assert_eq!((c0, l0, f0), (1, 5_000, 0));
+    assert!((u0 - 0.0).abs() < 1e-12);
+
+    // Out-of-order touch at 2_000 with first feedback 1.0:
+    // - last_accessed_at MUST stay 5_000 (monotonic)
+    // - utility MUST initialize to 1.0 (NOT 0.2 from 0.0-decayed attenuation)
+    store.touch_memory_stats(id, 2_000, Some(1.0)).unwrap();
+    let (c1, l1, u1, f1) = store.read_stats(id).unwrap().unwrap();
+    assert_eq!((c1, l1, f1), (2, 5_000, 1));
+    assert!((u1 - 1.0).abs() < 1e-12);
+
+    // Out-of-order record_citation_feedback at 1_500 with 0.0:
+    // - last_accessed_at MUST stay 5_000
+    // - access_count MUST stay 2 (P1.10)
+    // - utility = 0.8 * 1.0 + 0.2 * 0.0 = 0.8
+    store.record_citation_feedback(id, 1_500, 0.0).unwrap();
+    let (c2, l2, u2, f2) = store.read_stats(id).unwrap().unwrap();
+    assert_eq!((c2, l2, f2), (2, 5_000, 2));
+    assert!((u2 - 0.8).abs() < 1e-12);
+
+    // Over-range observation 5.0 is clamped to 1.0 -> 0.8 * 0.8 + 0.2 * 1.0 = 0.84, last advances to 6_000.
+    store.touch_memory_stats(id, 6_000, Some(5.0)).unwrap();
+    let (c3, l3, u3, f3) = store.read_stats(id).unwrap().unwrap();
+    assert_eq!((c3, l3, f3), (3, 6_000, 3));
+    assert!((u3 - 0.84).abs() < 1e-12);
+
+    // Replay parity: first feedback initializes directly to clamped observation (1.0), not alpha * 1.0.
+    assert!((mindfall::update_utility_ema(0.0, 0, 1.0, 0.2) - 1.0).abs() < 1e-12);
+    assert!((mindfall::update_utility_ema(0.0, 0, 3.0, 0.2) - 1.0).abs() < 1e-12);
+    assert!((mindfall::update_utility_ema(1.0, 1, 0.0, 0.2) - 0.8).abs() < 1e-12);
+
+    // With feedback_count=0 initializing utility directly to 1.0 (not 0.25), step 1 immediately
+    // outranks distractor 10 (0.82 < 0.78 + 0.20 * 1.0 = 0.98) while step 0 still sees zero leakage.
+    let events = vec![
+        mindfall::ReplayEvent {
+            timestamp_ns: 1_000,
+            query_id: 0,
+            candidates: vec![(10, 0.82), (20, 0.78)],
+            gold_ids: vec![20],
+            outcome_rewards: vec![(10, 0.0), (20, 1.0)],
+        },
+        mindfall::ReplayEvent {
+            timestamp_ns: 2_000,
+            query_id: 1,
+            candidates: vec![(10, 0.82), (20, 0.78)],
+            gold_ids: vec![20],
+            outcome_rewards: vec![],
+        },
+    ];
+    let rep = mindfall::evaluate_utility_replay(
+        &events,
+        &[mindfall::UtilityPolicy::EpisodicUtilityEma {
+            alpha: 0.10,
+            weight: 0.20,
+        }],
+        2,
+    )
+    .unwrap();
+    // Step 0 MRR = 0.5 (no leakage), step 1 MRR = 1.0 (direct 1.0 init beats 0.82 even with small alpha=0.10).
+    assert!((rep[0].mrr_at_k - 0.75).abs() < 1e-12);
+}
+
+#[test]
+fn memory_stats_batch_uses_rowid_cache_without_per_id_scans() {
+    let dir = tempdir().unwrap();
+    let store = MindfallStore::create(dir.path(), 16).unwrap();
+    let emb = HashEmbeddingProvider::new(16);
+    let mut ids = Vec::with_capacity(64);
+    for i in 0..64i64 {
+        let id = store.next_memory_id();
+        ids.push(id);
+        store
+            .insert_memory(&MemoryInput {
+                id,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "note".into(),
+                origin_lineage_id: id,
+                symbol_path: format!("ops/batch_{i}"),
+                content: format!("batch stats item {i}"),
+                dense_vec: Some(emb.embed_one(&format!("batch {i}"))),
+                sparse_terms: encode_boosted_sparse_terms(&format!("batch {i}"), 2.0),
+                valid_from_ts: 100 + i,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 100 + i,
+                superseded_by: None,
+                trust_ring: Default::default(),
+            })
+            .unwrap();
+    }
+
+    // First batch hydrates all 64 rows in ONE fallback scan (not 64 scans).
+    store.touch_memory_stats_batch(&ids, 5_000).unwrap();
+    // Subsequent batches across subsets hit the RowId cache with zero extra fallback scans.
+    store.touch_memory_stats_batch(&ids[..32], 4_000).unwrap();
+    store.touch_memory_stats_batch(&ids[16..], 6_000).unwrap();
+    store.touch_memory_stats_batch(&ids[..16], 3_000).unwrap();
+
+    let (hits, fallbacks) = store.stats_rowid_cache_stats();
+    assert!(
+        fallbacks <= 2,
+        "expected O(1) bulk hydration, got {fallbacks} fallback scans"
+    );
+    assert!(
+        hits >= 96,
+        "expected >= 96 cache hits across repeated batches, got {hits}"
+    );
+
+    let (c0, l0, _, _) = store.read_stats(ids[0]).unwrap().unwrap();
+    assert_eq!((c0, l0), (3, 5_000));
+    let (c20, l20, _, _) = store.read_stats(ids[20]).unwrap().unwrap();
+    assert_eq!((c20, l20), (3, 6_000));
+    let (c63, l63, _, _) = store.read_stats(ids[63]).unwrap().unwrap();
+    assert_eq!((c63, l63), (2, 6_000));
+}
+
+#[test]
+fn consolidate_episodes_skips_ingested_chunk_paths_and_unique_buckets() {
+    let dir = tempdir().unwrap();
+    let store = MindfallStore::create(dir.path(), 16).unwrap();
+    let emb = HashEmbeddingProvider::new(16);
+
+    let rows: &[(&str, &str)] = &[
+        // Duplicate ingested file chunk paths (#chunk0) — MUST be ignored.
+        (
+            "docs/spec.md#chunk0",
+            "Repeated benchmark note paragraph about gateway retries and backoff policy",
+        ),
+        (
+            "docs/spec.md#chunk0",
+            "Repeated benchmark note paragraph about gateway retries and backoff policy",
+        ),
+        // Duplicate corpus line-range chunk paths (:L1-45) — MUST be ignored.
+        (
+            "lme_test/e47becba/sharegpt_yywfIrx_0:L1-45",
+            "User discussed museum tickets and transit passes on Saturday morning",
+        ),
+        (
+            "lme_test/e47becba/sharegpt_yywfIrx_0:L1-45",
+            "User discussed museum tickets and transit passes on Saturday morning",
+        ),
+        // Genuine duplicate episodic notes — MUST be consolidated.
+        (
+            "ops/dup",
+            "Restart worker after changing queue prefetch buffer size in staging",
+        ),
+        (
+            "ops/dup",
+            "Restart worker after changing queue prefetch buffer size in staging now",
+        ),
+        // Singleton bucket — skipped without consolidating.
+        (
+            "ops/singleton",
+            "Unrelated standalone operational note about DNS cache invalidation",
+        ),
+    ];
+
+    let mut ids = Vec::with_capacity(rows.len());
+    for (i, (sym, body)) in rows.iter().enumerate() {
+        let id = store.next_memory_id();
+        ids.push(id);
+        store
+            .insert_memory(&MemoryInput {
+                id,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "note".into(),
+                origin_lineage_id: id,
+                symbol_path: (*sym).into(),
+                content: (*body).into(),
+                dense_vec: Some(emb.embed_one(body)),
+                sparse_terms: encode_boosted_sparse_terms(body, 2.0),
+                valid_from_ts: 100 + i as i64,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 100 + i as i64,
+                superseded_by: None,
+                trust_ring: Default::default(),
+            })
+            .unwrap();
+    }
+
+    let report = store.consolidate_episodes(1, 1, 0.55, 2, 1_000).unwrap();
+    assert_eq!(report.active_episodes_scanned, 3);
+    assert_eq!(report.clusters_consolidated, 1);
+    assert_eq!(report.episodes_superseded, 2);
+
+    for &chunk_id in &ids[..4] {
+        assert_eq!(
+            store.get_memory(chunk_id).unwrap().unwrap().state,
+            "active",
+            "ingested corpus chunk {chunk_id} must never be retired by consolidate_episodes"
+        );
+    }
+    assert_eq!(
+        store.get_memory(ids[4]).unwrap().unwrap().state,
+        "superseded"
+    );
+    assert_eq!(
+        store.get_memory(ids[5]).unwrap().unwrap().state,
+        "superseded"
+    );
+    assert_eq!(store.get_memory(ids[6]).unwrap().unwrap().state, "active");
+}

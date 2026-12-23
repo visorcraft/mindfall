@@ -1091,11 +1091,25 @@ struct ReplayMemoryState {
     access_count: u64,
     last_accessed_at: Option<i64>,
     episodic_utility: f64,
+    feedback_count: u64,
 }
 
 /// Pure EMA update rule: `U_{t+1} = U_t + alpha * (r - U_t)`.
 pub fn ema_update(current: f64, reward: f64, alpha: f64) -> f64 {
     current + alpha * (reward - current)
+}
+
+/// Unified bounded EMA update used by both `memory_stats` storage writers
+/// and chronological utility replay (`alpha` in `(0, 1]`, observations clamped
+/// to `[-1.0, 1.0]`). First observation (`feedback_count == 0`) initializes
+/// utility directly to the clamped observation rather than decaying from `0.0`.
+pub fn update_utility_ema(current: f64, feedback_count: u64, obs: f64, alpha: f64) -> f64 {
+    let clamped = obs.clamp(-1.0, 1.0);
+    if feedback_count == 0 {
+        clamped
+    } else {
+        ema_update(current, clamped, alpha).clamp(-1.0, 1.0)
+    }
 }
 
 /// Evaluate `episodic_utility` EMA against recency, frequency, and no-update
@@ -1231,7 +1245,9 @@ fn run_single_policy_replay(
         if let UtilityPolicy::EpisodicUtilityEma { alpha, .. } = policy {
             for &(id, reward) in &ev.outcome_rewards {
                 let entry = state.entry(id).or_default();
-                entry.episodic_utility = ema_update(entry.episodic_utility, reward, alpha);
+                entry.episodic_utility =
+                    update_utility_ema(entry.episodic_utility, entry.feedback_count, reward, alpha);
+                entry.feedback_count += 1;
             }
         }
     }

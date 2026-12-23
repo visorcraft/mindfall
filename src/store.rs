@@ -11,7 +11,8 @@ use mongreldb_core::query::{
 use mongreldb_core::retention::OwnedSnapshotGuard;
 use mongreldb_core::schema::{AnnQuantization, ColumnFlags, TypeId};
 use mongreldb_core::{
-    Database, EmbeddingProvider, GeneratedEmbeddingSpec, Row, RowId, Snapshot, UpsertAction, Value,
+    Database, EmbeddingProvider, GeneratedEmbeddingSpec, Row, RowId, Snapshot, UpsertAction,
+    UpsertActionKind, Value,
 };
 use serde::{Deserialize, Serialize};
 
@@ -461,6 +462,9 @@ pub struct MindfallStore {
     id_to_rowid: Mutex<HashMap<i64, RowId>>,
     rowid_cache_hits: AtomicU64,
     rowid_fallback_scans: AtomicU64,
+    stats_id_to_rowid: Mutex<HashMap<i64, RowId>>,
+    stats_rowid_cache_hits: AtomicU64,
+    stats_rowid_fallback_scans: AtomicU64,
     has_generated_embeddings: bool,
     has_trust_ring_column: AtomicBool,
 }
@@ -785,6 +789,9 @@ impl MindfallStore {
             id_to_rowid: Mutex::new(HashMap::new()),
             rowid_cache_hits: AtomicU64::new(0),
             rowid_fallback_scans: AtomicU64::new(0),
+            stats_id_to_rowid: Mutex::new(HashMap::new()),
+            stats_rowid_cache_hits: AtomicU64::new(0),
+            stats_rowid_fallback_scans: AtomicU64::new(0),
             has_generated_embeddings,
             has_trust_ring_column: AtomicBool::new(true),
         })
@@ -866,6 +873,9 @@ impl MindfallStore {
             id_to_rowid: Mutex::new(HashMap::new()),
             rowid_cache_hits: AtomicU64::new(0),
             rowid_fallback_scans: AtomicU64::new(0),
+            stats_id_to_rowid: Mutex::new(HashMap::new()),
+            stats_rowid_cache_hits: AtomicU64::new(0),
+            stats_rowid_fallback_scans: AtomicU64::new(0),
             has_generated_embeddings: false,
             has_trust_ring_column: AtomicBool::new(has_trust_ring_column),
         })
@@ -1143,6 +1153,45 @@ impl MindfallStore {
             self.rowid_cache_hits.load(Ordering::Relaxed),
             self.rowid_fallback_scans.load(Ordering::Relaxed),
         )
+    }
+
+    /// Return `(cache_hits, fallback_scans)` for the in-process `memory_stats`
+    /// `memory_id -> RowId` cache.
+    pub fn stats_rowid_cache_stats(&self) -> (u64, u64) {
+        (
+            self.stats_rowid_cache_hits.load(Ordering::Relaxed),
+            self.stats_rowid_fallback_scans.load(Ordering::Relaxed),
+        )
+    }
+
+    fn invalidate_stats_row_id(&self, memory_id: i64) {
+        if let Ok(mut cache) = self.stats_id_to_rowid.lock() {
+            cache.remove(&memory_id);
+        }
+    }
+
+    fn parse_stats_row(row: &mongreldb_core::Row) -> Option<(i64, i64, i64, f64, i64)> {
+        let memory_id = match row.columns.get(&stats_col::MEMORY_ID) {
+            Some(Value::Int64(v)) => *v,
+            _ => return None,
+        };
+        let count = match row.columns.get(&stats_col::ACCESS_COUNT) {
+            Some(Value::Int64(v)) => *v,
+            _ => 0,
+        };
+        let last = match row.columns.get(&stats_col::LAST_ACCESSED_AT) {
+            Some(Value::Int64(v)) => *v,
+            _ => 0,
+        };
+        let util = match row.columns.get(&stats_col::EPISODIC_UTILITY) {
+            Some(Value::Float64(v)) => *v,
+            _ => 0.0,
+        };
+        let fb = match row.columns.get(&stats_col::FEEDBACK_COUNT) {
+            Some(Value::Int64(v)) => *v,
+            _ => 0,
+        };
+        Some((memory_id, count, last, util, fb))
     }
 
     fn record_row_id_mapping(&self, id: i64, row_id: RowId) {
@@ -1888,6 +1937,7 @@ impl MindfallStore {
                 if (rec.memory_kind == "note" || rec.memory_kind == "bug")
                     && rec.trust_ring <= MemoryTrustRing::AssistantDerived
                     && !rec.content.starts_with("[consolidated_from:")
+                    && !is_ingested_corpus_chunk_path(&rec.symbol_path)
                 {
                     let dense = match row.columns.get(&mem_col::DENSE_VEC) {
                         Some(Value::Embedding(v)) => Some(v.clone()),
@@ -1909,184 +1959,201 @@ impl MindfallStore {
             return Ok(report);
         }
 
-        let token_sets: Vec<HashSet<String>> = episodes
-            .iter()
-            .map(|(r, _)| {
-                tokenize_code(&format!("{} {}", r.symbol_path, r.content))
-                    .into_iter()
-                    .collect()
-            })
-            .collect();
+        // Partition deterministically by (memory_kind, symbol_path, trust_ring) before
+        // tokenizing or running pairwise Jaccard so unique-path buckets skip in O(1).
+        let mut buckets: BTreeMap<(String, String, i64), Vec<usize>> = BTreeMap::new();
+        for (idx, (rec, _)) in episodes.iter().enumerate() {
+            buckets
+                .entry((
+                    rec.memory_kind.clone(),
+                    rec.symbol_path.clone(),
+                    rec.trust_ring.rank(),
+                ))
+                .or_default()
+                .push(idx);
+        }
         let mut assigned = vec![false; episodes.len()];
         let mut preserved_indices: HashSet<usize> = HashSet::new();
 
-        for i in 0..episodes.len() {
-            if assigned[i] {
+        for bucket_indices in buckets.into_values() {
+            if bucket_indices.len() < min_group {
                 continue;
             }
-            let mut cluster_indices = vec![i];
-            for j in (i + 1)..episodes.len() {
-                if assigned[j] {
-                    continue;
-                }
-                if episodes[i].0.memory_kind != episodes[j].0.memory_kind
-                    || episodes[i].0.symbol_path != episodes[j].0.symbol_path
-                    || episodes[i].0.trust_ring != episodes[j].0.trust_ring
-                {
-                    continue;
-                }
-                let a = &token_sets[i];
-                let b = &token_sets[j];
-                let inter = a.intersection(b).count() as f64;
-                let union = a.union(b).count() as f64;
-                let jaccard = if union > 0.0 { inter / union } else { 0.0 };
-                if jaccard >= thresh {
-                    cluster_indices.push(j);
-                }
-            }
-            if cluster_indices.len() < min_group {
-                continue;
-            }
-            // Keep the newest/most detailed episode as the canonical body, retaining all IDs.
-            // Guard against silent information loss: leave any non-selected episode carrying
-            // unique hard technical literals active and out of the retired cluster.
-            let best_idx = *cluster_indices
+            let bucket_tokens: Vec<HashSet<String>> = bucket_indices
                 .iter()
-                .max_by_key(|&&idx| (episodes[idx].0.content.len(), episodes[idx].0.id))
-                .unwrap();
-            let canonical_lits = extract_hard_consolidation_literals(&episodes[best_idx].0.content);
-            let mut safe_cluster = Vec::with_capacity(cluster_indices.len());
-            for &idx in &cluster_indices {
-                if idx == best_idx
-                    || extract_hard_consolidation_literals(&episodes[idx].0.content)
-                        .is_subset(&canonical_lits)
-                {
-                    safe_cluster.push(idx);
-                } else {
-                    preserved_indices.insert(idx);
-                }
-            }
-            if safe_cluster.len() < min_group {
-                continue;
-            }
-            for &idx in &safe_cluster {
-                assigned[idx] = true;
-            }
-            let cluster_indices = safe_cluster;
-
-            let source_ids: Vec<i64> = cluster_indices
-                .iter()
-                .map(|&idx| episodes[idx].0.id)
+                .map(|&idx| {
+                    let r = &episodes[idx].0;
+                    tokenize_code(&format!("{} {}", r.symbol_path, r.content))
+                        .into_iter()
+                        .collect()
+                })
                 .collect();
-            let max_source_valid_from = cluster_indices
-                .iter()
-                .map(|&idx| episodes[idx].0.valid_from_ts)
-                .max()
-                .unwrap_or(now_ns);
-            let effective_ts = now_ns.max(
-                max_source_valid_from
-                    .checked_add(1)
-                    .ok_or_else(|| MindfallError::Runtime("timestamp overflow".into()))?,
-            );
-            let old_valid_to = effective_ts
-                .checked_sub(1)
-                .ok_or_else(|| MindfallError::Runtime("timestamp underflow".into()))?;
 
-            let source_ids_str = source_ids
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            let canonical_symbol = episodes[best_idx].0.symbol_path.clone();
-            let canonical_content = format!(
-                "[consolidated_from:{}] {}",
-                source_ids_str, episodes[best_idx].0.content
-            );
-            let canonical_id = self.next_memory_id();
-            let sparse_terms = encode_boosted_sparse_terms(
-                &format!("{} {}", canonical_symbol, canonical_content),
-                2.5,
-            );
-            let canonical_input = MemoryInput {
-                id: canonical_id,
-                tenant_id,
-                repo_id,
-                state: "active".into(),
-                memory_kind: "summary".into(),
-                origin_lineage_id: episodes[cluster_indices[0]].0.origin_lineage_id,
-                symbol_path: canonical_symbol,
-                content: canonical_content,
-                dense_vec: episodes[best_idx].1.clone(),
-                sparse_terms,
-                valid_from_ts: effective_ts,
-                valid_to_ts: VALID_OPEN_END,
-                ingested_at: effective_ts,
-                superseded_by: None,
-                trust_ring: episodes[best_idx].0.trust_ring,
-            };
+            for pos_i in 0..bucket_indices.len() {
+                let i = bucket_indices[pos_i];
+                if assigned[i] {
+                    continue;
+                }
+                let mut cluster_indices = vec![i];
+                for pos_j in (pos_i + 1)..bucket_indices.len() {
+                    let j = bucket_indices[pos_j];
+                    if assigned[j] {
+                        continue;
+                    }
+                    let a = &bucket_tokens[pos_i];
+                    let b = &bucket_tokens[pos_j];
+                    let inter = a.intersection(b).count() as f64;
+                    let union = a.union(b).count() as f64;
+                    let jaccard = if union > 0.0 { inter / union } else { 0.0 };
+                    if jaccard >= thresh {
+                        cluster_indices.push(j);
+                    }
+                }
+                if cluster_indices.len() < min_group {
+                    continue;
+                }
+                // Keep the newest/most detailed episode as the canonical body, retaining all IDs.
+                // Guard against silent information loss: leave any non-selected episode carrying
+                // unique hard technical literals active and out of the retired cluster.
+                let best_idx = *cluster_indices
+                    .iter()
+                    .max_by_key(|&&idx| (episodes[idx].0.content.len(), episodes[idx].0.id))
+                    .unwrap();
+                let canonical_lits =
+                    extract_hard_consolidation_literals(&episodes[best_idx].0.content);
+                let mut safe_cluster = Vec::with_capacity(cluster_indices.len());
+                for &idx in &cluster_indices {
+                    if idx == best_idx
+                        || extract_hard_consolidation_literals(&episodes[idx].0.content)
+                            .is_subset(&canonical_lits)
+                    {
+                        safe_cluster.push(idx);
+                    } else {
+                        preserved_indices.insert(idx);
+                    }
+                }
+                if safe_cluster.len() < min_group {
+                    continue;
+                }
+                for &idx in &safe_cluster {
+                    assigned[idx] = true;
+                }
+                let cluster_indices = safe_cluster;
 
-            // Atomically revalidate all source episodes and commit retirements + canonical summary in ONE txn
-            let _guard = self
-                .mutation_lock
-                .lock()
-                .map_err(|_| MindfallError::Runtime("mutation_lock poisoned".into()))?;
-            let fresh = self.get_memories(&source_ids)?;
-            if source_ids
-                .iter()
-                .any(|sid| fresh.get(sid).is_none_or(|r| r.state != "active"))
-            {
-                continue;
-            }
-            let mut retire_updates: Vec<(RowId, Vec<(u16, Value)>)> =
-                Vec::with_capacity(source_ids.len());
-            self.ensure_kv_inv_outbox_table_locked()?;
-            let mut kv_inv_rows: Vec<Vec<(u16, Value)>> = Vec::with_capacity(source_ids.len());
-            for &sid in &source_ids {
-                let row_id = self.find_memory_row_id(sid)?;
-                retire_updates.push((
-                    row_id,
+                let source_ids: Vec<i64> = cluster_indices
+                    .iter()
+                    .map(|&idx| episodes[idx].0.id)
+                    .collect();
+                let max_source_valid_from = cluster_indices
+                    .iter()
+                    .map(|&idx| episodes[idx].0.valid_from_ts)
+                    .max()
+                    .unwrap_or(now_ns);
+                let effective_ts = now_ns.max(
+                    max_source_valid_from
+                        .checked_add(1)
+                        .ok_or_else(|| MindfallError::Runtime("timestamp overflow".into()))?,
+                );
+                let old_valid_to = effective_ts
+                    .checked_sub(1)
+                    .ok_or_else(|| MindfallError::Runtime("timestamp underflow".into()))?;
+
+                let source_ids_str = source_ids
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let canonical_symbol = episodes[best_idx].0.symbol_path.clone();
+                let canonical_content = format!(
+                    "[consolidated_from:{}] {}",
+                    source_ids_str, episodes[best_idx].0.content
+                );
+                let canonical_id = self.next_memory_id();
+                let sparse_terms = encode_boosted_sparse_terms(
+                    &format!("{} {}", canonical_symbol, canonical_content),
+                    2.5,
+                );
+                let canonical_input = MemoryInput {
+                    id: canonical_id,
+                    tenant_id,
+                    repo_id,
+                    state: "active".into(),
+                    memory_kind: "summary".into(),
+                    origin_lineage_id: episodes[cluster_indices[0]].0.origin_lineage_id,
+                    symbol_path: canonical_symbol,
+                    content: canonical_content,
+                    dense_vec: episodes[best_idx].1.clone(),
+                    sparse_terms,
+                    valid_from_ts: effective_ts,
+                    valid_to_ts: VALID_OPEN_END,
+                    ingested_at: effective_ts,
+                    superseded_by: None,
+                    trust_ring: episodes[best_idx].0.trust_ring,
+                };
+
+                // Atomically revalidate all source episodes and commit retirements + canonical summary in ONE txn
+                let _guard = self
+                    .mutation_lock
+                    .lock()
+                    .map_err(|_| MindfallError::Runtime("mutation_lock poisoned".into()))?;
+                let fresh = self.get_memories(&source_ids)?;
+                if source_ids
+                    .iter()
+                    .any(|sid| fresh.get(sid).is_none_or(|r| r.state != "active"))
+                {
+                    continue;
+                }
+                let mut retire_updates: Vec<(RowId, Vec<(u16, Value)>)> =
+                    Vec::with_capacity(source_ids.len());
+                self.ensure_kv_inv_outbox_table_locked()?;
+                let mut kv_inv_rows: Vec<Vec<(u16, Value)>> = Vec::with_capacity(source_ids.len());
+                for &sid in &source_ids {
+                    let row_id = self.find_memory_row_id(sid)?;
+                    retire_updates.push((
+                        row_id,
+                        vec![
+                            (mem_col::STATE, Value::Bytes(b"superseded".to_vec())),
+                            (mem_col::VALID_TO_TS, Value::Int64(old_valid_to)),
+                            (mem_col::SUPERSEDED_BY, Value::Int64(canonical_id)),
+                        ],
+                    ));
+                    // Codex R16 P1: Emit transactional KV invalidation receipt for every retired episode.
+                    kv_inv_rows.push(vec![
+                        (
+                            kv_inv_col::OUTBOX_ID,
+                            Value::Int64(self.next_kv_inv_id_locked()?),
+                        ),
+                        (kv_inv_col::TENANT_ID, Value::Int64(tenant_id)),
+                        (kv_inv_col::REPO_ID, Value::Int64(repo_id)),
+                        (kv_inv_col::MEMORY_ID, Value::Int64(sid)),
+                        (kv_inv_col::RECORDED_AT_NS, Value::Int64(effective_ts)),
+                        (kv_inv_col::FLUSHED, Value::Int64(0)),
+                    ]);
+                }
+                let mut txn = self.db.begin();
+                let canonical_cells = self.build_memory_cells(&canonical_input)?;
+                txn.update_many(MEMORIES_TABLE, retire_updates)?;
+                for inv_cells in kv_inv_rows {
+                    txn.put(KV_INVALIDATION_OUTBOX_TABLE, inv_cells)?;
+                }
+                txn.put(MEMORIES_TABLE, canonical_cells)?;
+                txn.put(
+                    MEMORY_STATS_TABLE,
                     vec![
-                        (mem_col::STATE, Value::Bytes(b"superseded".to_vec())),
-                        (mem_col::VALID_TO_TS, Value::Int64(old_valid_to)),
-                        (mem_col::SUPERSEDED_BY, Value::Int64(canonical_id)),
+                        (stats_col::MEMORY_ID, Value::Int64(canonical_id)),
+                        (stats_col::ACCESS_COUNT, Value::Int64(0)),
+                        (stats_col::LAST_ACCESSED_AT, Value::Int64(effective_ts)),
+                        (stats_col::EPISODIC_UTILITY, Value::Float64(0.0)),
+                        (stats_col::FEEDBACK_COUNT, Value::Int64(0)),
                     ],
-                ));
-                // Codex R16 P1: Emit transactional KV invalidation receipt for every retired episode.
-                kv_inv_rows.push(vec![
-                    (
-                        kv_inv_col::OUTBOX_ID,
-                        Value::Int64(self.next_kv_inv_id_locked()?),
-                    ),
-                    (kv_inv_col::TENANT_ID, Value::Int64(tenant_id)),
-                    (kv_inv_col::REPO_ID, Value::Int64(repo_id)),
-                    (kv_inv_col::MEMORY_ID, Value::Int64(sid)),
-                    (kv_inv_col::RECORDED_AT_NS, Value::Int64(effective_ts)),
-                    (kv_inv_col::FLUSHED, Value::Int64(0)),
-                ]);
-            }
-            let mut txn = self.db.begin();
-            let canonical_cells = self.build_memory_cells(&canonical_input)?;
-            txn.update_many(MEMORIES_TABLE, retire_updates)?;
-            for inv_cells in kv_inv_rows {
-                txn.put(KV_INVALIDATION_OUTBOX_TABLE, inv_cells)?;
-            }
-            txn.put(MEMORIES_TABLE, canonical_cells)?;
-            txn.put(
-                MEMORY_STATS_TABLE,
-                vec![
-                    (stats_col::MEMORY_ID, Value::Int64(canonical_id)),
-                    (stats_col::ACCESS_COUNT, Value::Int64(0)),
-                    (stats_col::LAST_ACCESSED_AT, Value::Int64(effective_ts)),
-                    (stats_col::EPISODIC_UTILITY, Value::Float64(0.0)),
-                    (stats_col::FEEDBACK_COUNT, Value::Int64(0)),
-                ],
-            )?;
-            txn.commit()?;
-            self.bump_next_id(canonical_id)?;
+                )?;
+                txn.commit()?;
+                self.bump_next_id(canonical_id)?;
 
-            report.clusters_consolidated += 1;
-            report.episodes_superseded += source_ids.len();
-            report.canonical_ids.push(canonical_id);
+                report.clusters_consolidated += 1;
+                report.episodes_superseded += source_ids.len();
+                report.canonical_ids.push(canonical_id);
+            }
         }
         report.episodes_preserved_for_unique_literals = preserved_indices.len();
         Ok(report)
@@ -3271,6 +3338,7 @@ impl MindfallStore {
 
     /// Increment `memory_stats` ONLY (never touches `memories` — zero re-embedding).
     /// Serialized via `stats_lock` so concurrent callers never lose RMW increments.
+    /// Enforces monotonic `last_accessed_at` and unified bounded EMA semantics.
     pub fn touch_memory_stats(
         &self,
         memory_id: i64,
@@ -3278,21 +3346,28 @@ impl MindfallStore {
         utility_observation: Option<f64>,
     ) -> Result<()> {
         let _guard = self.stats_lock.lock().expect("stats lock poisoned");
-        let existing = self.read_stats_row(memory_id)?;
-        let (next_count, next_utility, next_feedback) = match existing {
-            Some((count, utility, feedback)) => {
+        let existing = self.read_stats(memory_id)?;
+        let (next_count, next_last, next_utility, next_feedback) = match existing {
+            Some((count, last, utility, feedback)) => {
+                let next_last = last.max(now_ns);
                 if let Some(obs) = utility_observation {
-                    let alpha = 0.2;
-                    (count + 1, utility + alpha * (obs - utility), feedback + 1)
+                    let next_u = crate::retrieval::update_utility_ema(
+                        utility,
+                        feedback.max(0) as u64,
+                        obs,
+                        0.2,
+                    );
+                    (count + 1, next_last, next_u, feedback + 1)
                 } else {
-                    (count + 1, utility, feedback)
+                    (count + 1, next_last, utility, feedback)
                 }
             }
             None => {
                 if let Some(obs) = utility_observation {
-                    (1, obs, 1)
+                    let next_u = crate::retrieval::update_utility_ema(0.0, 0, obs, 0.2);
+                    (1, now_ns, next_u, 1)
                 } else {
-                    (1, 0.0, 0)
+                    (1, now_ns, 0.0, 0)
                 }
             }
         };
@@ -3300,24 +3375,30 @@ impl MindfallStore {
         let insert_cells = vec![
             (stats_col::MEMORY_ID, Value::Int64(memory_id)),
             (stats_col::ACCESS_COUNT, Value::Int64(next_count)),
-            (stats_col::LAST_ACCESSED_AT, Value::Int64(now_ns)),
+            (stats_col::LAST_ACCESSED_AT, Value::Int64(next_last)),
             (stats_col::EPISODIC_UTILITY, Value::Float64(next_utility)),
             (stats_col::FEEDBACK_COUNT, Value::Int64(next_feedback)),
         ];
         let update_cells = vec![
             (stats_col::ACCESS_COUNT, Value::Int64(next_count)),
-            (stats_col::LAST_ACCESSED_AT, Value::Int64(now_ns)),
+            (stats_col::LAST_ACCESSED_AT, Value::Int64(next_last)),
             (stats_col::EPISODIC_UTILITY, Value::Float64(next_utility)),
             (stats_col::FEEDBACK_COUNT, Value::Int64(next_feedback)),
         ];
 
         let mut txn = self.db.begin();
-        txn.upsert(
+        let res = txn.upsert(
             MEMORY_STATS_TABLE,
             insert_cells,
             UpsertAction::DoUpdate(update_cells),
         )?;
-        txn.commit()?;
+        let staged_ids = if res.action != UpsertActionKind::Unchanged {
+            vec![memory_id]
+        } else {
+            Vec::new()
+        };
+        let (_epoch, committed_rids) = txn.commit_with_row_ids()?;
+        self.apply_stats_rowid_updates(&staged_ids, &committed_rids);
         Ok(())
     }
 
@@ -3338,15 +3419,17 @@ impl MindfallStore {
         }
 
         let _guard = self.stats_lock.lock().expect("stats lock poisoned");
+        let existing_map = self.read_stats_batch(&unique_ids)?;
         let mut txn = self.db.begin();
+        let mut staged_ids = Vec::with_capacity(unique_ids.len());
         for memory_id in unique_ids {
-            let existing = self.read_stats(memory_id)?;
-            let (next_count, next_last, next_utility, next_feedback) = match existing {
-                Some((count, last, utility, feedback)) => {
-                    (count + 1, last.max(now_ns), utility, feedback)
-                }
-                None => (1, now_ns, 0.0, 0),
-            };
+            let (next_count, next_last, next_utility, next_feedback) =
+                match existing_map.get(&memory_id).copied() {
+                    Some((count, last, utility, feedback)) => {
+                        (count + 1, last.max(now_ns), utility, feedback)
+                    }
+                    None => (1, now_ns, 0.0, 0),
+                };
             let insert_cells = vec![
                 (stats_col::MEMORY_ID, Value::Int64(memory_id)),
                 (stats_col::ACCESS_COUNT, Value::Int64(next_count)),
@@ -3360,19 +3443,23 @@ impl MindfallStore {
                 (stats_col::EPISODIC_UTILITY, Value::Float64(next_utility)),
                 (stats_col::FEEDBACK_COUNT, Value::Int64(next_feedback)),
             ];
-            txn.upsert(
+            let res = txn.upsert(
                 MEMORY_STATS_TABLE,
                 insert_cells,
                 UpsertAction::DoUpdate(update_cells),
             )?;
+            if res.action != UpsertActionKind::Unchanged {
+                staged_ids.push(memory_id);
+            }
         }
-        txn.commit()?;
+        let (_epoch, committed_rids) = txn.commit_with_row_ids()?;
+        self.apply_stats_rowid_updates(&staged_ids, &committed_rids);
         Ok(())
     }
 
     /// Record citation/verification utility feedback via bounded EMA (`alpha = 0.2`)
     /// WITHOUT incrementing `access_count` (P1.10). Updates `memory_stats` only
-    /// (zero re-embedding).
+    /// (zero re-embedding) and enforces monotonic `last_accessed_at`.
     pub fn record_citation_feedback(
         &self,
         memory_id: i64,
@@ -3380,66 +3467,143 @@ impl MindfallStore {
         utility_observation: f64,
     ) -> Result<()> {
         let _guard = self.stats_lock.lock().expect("stats lock poisoned");
-        let obs = utility_observation.clamp(-1.0, 1.0);
-        let existing = self.read_stats_row(memory_id)?;
-        let (access_count, next_utility, next_feedback) = match existing {
-            Some((count, utility, feedback)) => {
-                let next_u = if feedback == 0 {
-                    obs
-                } else {
-                    let alpha = 0.2;
-                    ((1.0 - alpha) * utility + alpha * obs).clamp(-1.0, 1.0)
-                };
-                (count, next_u, feedback + 1)
+        let existing = self.read_stats(memory_id)?;
+        let (access_count, next_last, next_utility, next_feedback) = match existing {
+            Some((count, last, utility, feedback)) => {
+                let next_u = crate::retrieval::update_utility_ema(
+                    utility,
+                    feedback.max(0) as u64,
+                    utility_observation,
+                    0.2,
+                );
+                (count, last.max(now_ns), next_u, feedback + 1)
             }
-            None => (0, obs, 1),
+            None => {
+                let next_u = crate::retrieval::update_utility_ema(0.0, 0, utility_observation, 0.2);
+                (0, now_ns, next_u, 1)
+            }
         };
         let insert_cells = vec![
             (stats_col::MEMORY_ID, Value::Int64(memory_id)),
             (stats_col::ACCESS_COUNT, Value::Int64(access_count)),
-            (stats_col::LAST_ACCESSED_AT, Value::Int64(now_ns)),
+            (stats_col::LAST_ACCESSED_AT, Value::Int64(next_last)),
             (stats_col::EPISODIC_UTILITY, Value::Float64(next_utility)),
             (stats_col::FEEDBACK_COUNT, Value::Int64(next_feedback)),
         ];
         let update_cells = vec![
             (stats_col::ACCESS_COUNT, Value::Int64(access_count)),
-            (stats_col::LAST_ACCESSED_AT, Value::Int64(now_ns)),
+            (stats_col::LAST_ACCESSED_AT, Value::Int64(next_last)),
             (stats_col::EPISODIC_UTILITY, Value::Float64(next_utility)),
             (stats_col::FEEDBACK_COUNT, Value::Int64(next_feedback)),
         ];
         let mut txn = self.db.begin();
-        txn.upsert(
+        let res = txn.upsert(
             MEMORY_STATS_TABLE,
             insert_cells,
             UpsertAction::DoUpdate(update_cells),
         )?;
-        txn.commit()?;
+        let staged_ids = if res.action != UpsertActionKind::Unchanged {
+            vec![memory_id]
+        } else {
+            Vec::new()
+        };
+        let (_epoch, committed_rids) = txn.commit_with_row_ids()?;
+        self.apply_stats_rowid_updates(&staged_ids, &committed_rids);
         Ok(())
     }
 
-    pub fn read_stats(&self, memory_id: i64) -> Result<Option<(i64, i64, f64, i64)>> {
-        for row in self.db.rows_for(MEMORY_STATS_TABLE, None)? {
-            if row.columns.get(&stats_col::MEMORY_ID) == Some(&Value::Int64(memory_id)) {
-                let count = match row.columns.get(&stats_col::ACCESS_COUNT) {
-                    Some(Value::Int64(v)) => *v,
-                    _ => 0,
-                };
-                let last = match row.columns.get(&stats_col::LAST_ACCESSED_AT) {
-                    Some(Value::Int64(v)) => *v,
-                    _ => 0,
-                };
-                let util = match row.columns.get(&stats_col::EPISODIC_UTILITY) {
-                    Some(Value::Float64(v)) => *v,
-                    _ => 0.0,
-                };
-                let fb = match row.columns.get(&stats_col::FEEDBACK_COUNT) {
-                    Some(Value::Int64(v)) => *v,
-                    _ => 0,
-                };
-                return Ok(Some((count, last, util, fb)));
+    fn apply_stats_rowid_updates(&self, staged_ids: &[i64], committed_rids: &[RowId]) {
+        if staged_ids.is_empty() {
+            return;
+        }
+        if let Ok(mut cache) = self.stats_id_to_rowid.lock() {
+            if committed_rids.len() == staged_ids.len() {
+                for (&mid, &rid) in staged_ids.iter().zip(committed_rids.iter()) {
+                    cache.insert(mid, rid);
+                }
+            } else {
+                for mid in staged_ids {
+                    cache.remove(mid);
+                }
             }
         }
-        Ok(None)
+    }
+
+    pub fn read_stats(&self, memory_id: i64) -> Result<Option<(i64, i64, f64, i64)>> {
+        let cached_rid = self
+            .stats_id_to_rowid
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&memory_id).copied());
+        if let Some(rid) = cached_rid {
+            if let Some(row) = self.db.get_for_current_principal(MEMORY_STATS_TABLE, rid)? {
+                if let Some((mid, count, last, util, fb)) = Self::parse_stats_row(&row) {
+                    if mid == memory_id {
+                        self.stats_rowid_cache_hits.fetch_add(1, Ordering::Relaxed);
+                        return Ok(Some((count, last, util, fb)));
+                    }
+                }
+            }
+            self.invalidate_stats_row_id(memory_id);
+        }
+        self.stats_rowid_fallback_scans
+            .fetch_add(1, Ordering::Relaxed);
+        let mut found = None;
+        let rows = self.db.rows_for(MEMORY_STATS_TABLE, None)?;
+        let mut cache = self.stats_id_to_rowid.lock().ok();
+        for row in rows {
+            if let Some((mid, count, last, util, fb)) = Self::parse_stats_row(&row) {
+                if let Some(ref mut map) = cache {
+                    map.insert(mid, row.row_id);
+                }
+                if mid == memory_id {
+                    found = Some((count, last, util, fb));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn read_stats_batch(&self, memory_ids: &[i64]) -> Result<HashMap<i64, (i64, i64, f64, i64)>> {
+        let mut out = HashMap::with_capacity(memory_ids.len());
+        let mut missing: HashSet<i64> = HashSet::new();
+        for &memory_id in memory_ids {
+            let cached_rid = self
+                .stats_id_to_rowid
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&memory_id).copied());
+            if let Some(rid) = cached_rid {
+                if let Some(row) = self.db.get_for_current_principal(MEMORY_STATS_TABLE, rid)? {
+                    if let Some((mid, count, last, util, fb)) = Self::parse_stats_row(&row) {
+                        if mid == memory_id {
+                            self.stats_rowid_cache_hits.fetch_add(1, Ordering::Relaxed);
+                            out.insert(mid, (count, last, util, fb));
+                            continue;
+                        }
+                    }
+                }
+                self.invalidate_stats_row_id(memory_id);
+            }
+            missing.insert(memory_id);
+        }
+        if !missing.is_empty() {
+            self.stats_rowid_fallback_scans
+                .fetch_add(1, Ordering::Relaxed);
+            let rows = self.db.rows_for(MEMORY_STATS_TABLE, None)?;
+            let mut cache = self.stats_id_to_rowid.lock().ok();
+            for row in rows {
+                if let Some((mid, count, last, util, fb)) = Self::parse_stats_row(&row) {
+                    if let Some(ref mut map) = cache {
+                        map.insert(mid, row.row_id);
+                    }
+                    if missing.contains(&mid) {
+                        out.insert(mid, (count, last, util, fb));
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Execute an authorized hybrid search against `memories` with symmetric weights.
@@ -3678,12 +3842,6 @@ impl MindfallStore {
             outbox.lock().flush()?;
         }
         Ok(())
-    }
-
-    fn read_stats_row(&self, memory_id: i64) -> Result<Option<(i64, f64, i64)>> {
-        Ok(self
-            .read_stats(memory_id)?
-            .map(|(count, _last, util, fb)| (count, util, fb)))
     }
 
     fn find_memory_row_id(&self, id: i64) -> Result<RowId> {
@@ -3966,6 +4124,26 @@ pub fn build_search_request_with_content(req: &MindfallSearch) -> Result<SearchR
         mem_col::TRUST_RING,
     ]);
     Ok(search_req)
+}
+
+fn is_ingested_corpus_chunk_path(symbol_path: &str) -> bool {
+    if let Some((_, tail)) = symbol_path.rsplit_once("#chunk") {
+        if tail.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    if let Some((_, tail)) = symbol_path.rsplit_once(":L") {
+        if let Some((start, end)) = tail.split_once('-') {
+            if !start.is_empty()
+                && !end.is_empty()
+                && start.bytes().all(|b| b.is_ascii_digit())
+                && end.bytes().all(|b| b.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
