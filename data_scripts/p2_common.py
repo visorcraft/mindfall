@@ -172,13 +172,77 @@ def assert_no_has_answer(line: str, context: str = "") -> None:
         raise AssertionError(f"ANTI-LEAKAGE VIOLATION: 'has_answer' found in {context}")
 
 
+def split_overflow_text(
+    body: str,
+    max_chars: int = 2000,
+    char_overlap: int = 200,
+) -> list[str]:
+    """Split an overflowing window into overlapping character-bounded chunks.
+
+    Guarantees:
+    - Returns `[body]` untouched when `len(body) <= max_chars`.
+    - Validates `max_chars >= 1` and `0 <= char_overlap < max_chars`.
+    - Prefers newline, then whitespace, boundaries strictly inside `[min_end, max_end)`
+      where `min_end = start + max(char_overlap + 1, min(max_chars, max(1, max_chars // 4)))`
+      so `next_start = max(start + 1, end - char_overlap)` strictly advances with zero gaps.
+    - Preserves every non-empty continuation tail instead of silently dropping short tails.
+    """
+    if max_chars < 1:
+        raise ValueError(f"max_chars must be >= 1, got {max_chars}")
+    if char_overlap < 0 or char_overlap >= max_chars:
+        raise ValueError(
+            f"char_overlap must be in [0, max_chars), got {char_overlap} for max_chars={max_chars}"
+        )
+    if not body:
+        return []
+    if len(body) <= max_chars:
+        return [body]
+
+    pieces: list[str] = []
+    n = len(body)
+    start = 0
+    min_span = max(char_overlap + 1, min(max_chars, max(1, max_chars // 4)))
+    while start < n:
+        max_end = min(n, start + max_chars)
+        if max_end == n:
+            tail = body[start:n]
+            if tail.strip():
+                pieces.append(tail)
+            break
+        min_end = min(max_end, start + min_span)
+        cut = body.rfind("\n", min_end, max_end)
+        if cut < min_end:
+            cut = max(
+                body.rfind(" ", min_end, max_end),
+                body.rfind("\t", min_end, max_end),
+            )
+        end = (cut + 1) if cut >= min_end else max_end
+        piece = body[start:end]
+        if piece.strip():
+            pieces.append(piece)
+        next_start = end - char_overlap
+        if next_start <= start:
+            next_start = start + 1
+        start = next_start
+    return pieces
+
+
 def chunk_lines(
     text: str,
     win: int = 50,
     overlap: int = 10,
     max_chars: int = 2000,
     min_chars: int = 60,
+    split_overflow: bool = False,
+    char_overlap: int = 200,
 ) -> list[tuple[int, int, str]]:
+    """Chunk text by line windows.
+
+    With the default `split_overflow=False`, behavior is 100% byte-identical to frozen
+    `p2_locked_eval_v1` (windows exceeding `max_chars` are truncated via `body[:max_chars]`).
+    With `split_overflow=True`, overflowing windows are split via `split_overflow_text`
+    keeping the same `(start_line, end_line, body)` return shape.
+    """
     lines = text.splitlines()
     if not lines:
         return []
@@ -188,10 +252,15 @@ def chunk_lines(
     while i < len(lines):
         j = min(len(lines), i + win)
         body = "\n".join(lines[i:j]).strip()
-        if len(body) > max_chars:
-            body = body[:max_chars]
-        if len(body) >= min_chars:
-            out.append((i + 1, j, body))
+        if split_overflow and len(body) > max_chars:
+            for piece in split_overflow_text(body, max_chars=max_chars, char_overlap=char_overlap):
+                if piece.strip():
+                    out.append((i + 1, j, piece))
+        else:
+            if len(body) > max_chars:
+                body = body[:max_chars]
+            if len(body) >= min_chars:
+                out.append((i + 1, j, body))
         if j >= len(lines):
             break
         i += step

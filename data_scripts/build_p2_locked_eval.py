@@ -22,6 +22,7 @@ Outputs under `/work/runs/mindfall/manifests/p2_locked_eval_v1/`:
 
 from __future__ import annotations
 
+import argparse
 import ast
 import collections
 import csv
@@ -44,17 +45,88 @@ from p2_common import (
     iter_files,
     load_p1_exclusions,
     safe_read,
+    split_overflow_text,
     strip_has_answer_from_turn,
     write_jsonl,
     write_jsonl_gz,
 )
 
 
-def main() -> None:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Build evaluator-only P2 locked eval bundle.")
+    parser.add_argument(
+        "--corpus-version",
+        choices=("v1", "v2"),
+        default="v1",
+        help="v1 (default): frozen byte-identical baseline; v2: opt-in C1 overflow splitting into p2_locked_eval_v2.",
+    )
+    parser.add_argument(
+        "--char-overlap",
+        type=int,
+        default=200,
+        help="Character overlap for overflowing window splits when --corpus-version=v2 (default: 200).",
+    )
+    return parser.parse_args(argv)
+
+
+def _expand_windows(
+    text: str,
+    *,
+    win: int,
+    overlap: int,
+    max_chars: int,
+    min_chars: int = 60,
+    max_windows: int | None = None,
+    use_v2: bool = False,
+    char_overlap: int = 200,
+) -> list[tuple[int, int, int, str]]:
+    """Return `(start_line, end_line, part_idx, body)` tuples.
+
+    Caps windows *before* splitting overflow so a single huge window never
+    starves later windows under `[:max_windows]` caps.
+    """
+    if not use_v2:
+        raw = chunk_lines(text, win=win, overlap=overlap, max_chars=max_chars, min_chars=min_chars)
+        if max_windows is not None:
+            raw = raw[:max_windows]
+        return [(s, e, 0, b) for s, e, b in raw]
+
+    lines = text.splitlines()
+    if not lines:
+        return []
+    out: list[tuple[int, int, int, str]] = []
+    step = max(1, win - overlap)
+    i = 0
+    emitted_windows = 0
+    while i < len(lines):
+        if max_windows is not None and emitted_windows >= max_windows:
+            break
+        j = min(len(lines), i + win)
+        body = "\n".join(lines[i:j]).strip()
+        if len(body) >= min_chars:
+            parts = split_overflow_text(body, max_chars=max_chars, char_overlap=char_overlap)
+            for p_idx, piece in enumerate(parts):
+                out.append((i + 1, j, p_idx, piece))
+            emitted_windows += 1
+        if j >= len(lines):
+            break
+        i += step
+    return out
+
+
+def _part_symbol_path(base_path: str, part_idx: int) -> str:
+    return base_path if part_idx == 0 else f"{base_path}#p{part_idx}"
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    use_v2 = args.corpus_version == "v2"
+    char_overlap = args.char_overlap
     rng = random.Random(SEED + 2)
     work = os.environ.get("MINDFALL_WORK", "/work")
     export_dir = os.path.join(work, "runs/mindfall/manifests/_p2_git_export")
-    out_dir = os.path.join(work, "runs/mindfall/manifests/p2_locked_eval_v1")
+    manifest_name = "p2_locked_eval_v2" if use_v2 else "p2_locked_eval_v1"
+    out_dir = os.path.join(work, "runs/mindfall/manifests", manifest_name)
     os.makedirs(out_dir, exist_ok=True)
 
     p1_manifest = os.path.join(work, "runs/mindfall/manifests/p1_v1/p1_manifest.json")
@@ -71,6 +143,10 @@ def main() -> None:
     queries_by_domain = collections.Counter()
     lineage_counter = 1
     stripped_has_answer = 0
+    continuation_chunks_added = 0
+    mab_gold_fallback_count = 0
+    mab_ctx_char_cap = 120_000
+    mab_window_cap = 256 if use_v2 else 40
 
     def add_chunk(
         *,
@@ -170,14 +246,23 @@ def main() -> None:
                     clean_lines.append(f"{role}: {txt}")
             sess_text = "\n".join(clean_lines)
             sess_ts = lme_base_ts + (q_idx * 1000 + s_idx) * 1_000_000_000
-            for s_line, e_line, body in chunk_lines(sess_text, win=45, overlap=8, max_chars=1800):
+            for s_line, e_line, part_idx, body in _expand_windows(
+                sess_text,
+                win=45,
+                overlap=8,
+                max_chars=1800,
+                use_v2=use_v2,
+                char_overlap=char_overlap,
+            ):
+                if part_idx > 0:
+                    continuation_chunks_added += 1
                 cid = add_chunk(
                     repo_id=101,
                     domain="longmemeval_s_locked_test",
                     state="active",
                     memory_kind="note",
                     origin_lineage_id=lin,
-                    symbol_path=f"lme_test/{qid}/{sid}:L{s_line}-{e_line}",
+                    symbol_path=_part_symbol_path(f"lme_test/{qid}/{sid}:L{s_line}-{e_line}", part_idx),
                     content=body,
                     valid_from_ts=sess_ts,
                     valid_to_ts=VALID_OPEN_END,
@@ -296,18 +381,28 @@ def main() -> None:
     swe_locked_count = 0
 
     def _index_locked_swe(iid: str, repo: str, prob: str, patch: str, src_name: str) -> None:
-        nonlocal lineage_counter, swe_locked_count
+        nonlocal lineage_counter, swe_locked_count, continuation_chunks_added
         lin = lineage_counter
         lineage_counter += 1
         gold_cids: list[int] = []
-        for s_line, e_line, body in chunk_lines(patch, win=45, overlap=8, max_chars=1800)[:4]:
+        for s_line, e_line, part_idx, body in _expand_windows(
+            patch,
+            win=45,
+            overlap=8,
+            max_chars=1800,
+            max_windows=4,
+            use_v2=use_v2,
+            char_overlap=char_overlap,
+        ):
+            if part_idx > 0:
+                continuation_chunks_added += 1
             cid = add_chunk(
                 repo_id=106,
                 domain="swe_locked_eval",
                 state="active",
                 memory_kind="bug",
                 origin_lineage_id=lin,
-                symbol_path=f"swe_eval/{iid}:L{s_line}-{e_line}",
+                symbol_path=_part_symbol_path(f"swe_eval/{iid}:L{s_line}-{e_line}", part_idx),
                 content=body,
                 valid_from_ts=1790000000000000000,
                 valid_to_ts=VALID_OPEN_END,
@@ -547,15 +642,25 @@ def main() -> None:
             lin = lineage_counter
             lineage_counter += 1
             row_cids: list[tuple[int, str]] = []
-            # Index bounded chunks from this row's context
-            for s_line, e_line, body in chunk_lines(ctx[:120_000], win=45, overlap=8, max_chars=1800)[:40]:
+            # Index bounded chunks from this row's context (cap windows before splitting in v2)
+            for s_line, e_line, part_idx, body in _expand_windows(
+                ctx[:mab_ctx_char_cap],
+                win=45,
+                overlap=8,
+                max_chars=1800,
+                max_windows=mab_window_cap,
+                use_v2=use_v2,
+                char_overlap=char_overlap,
+            ):
+                if part_idx > 0:
+                    continuation_chunks_added += 1
                 cid = add_chunk(
                     repo_id=108,
                     domain="memoryagentbench_locked_eval",
                     state="active",
                     memory_kind="note",
                     origin_lineage_id=lin,
-                    symbol_path=f"mab_eval/{split_name}/r{row_idx}:L{s_line}-{e_line}",
+                    symbol_path=_part_symbol_path(f"mab_eval/{split_name}/r{row_idx}:L{s_line}-{e_line}", part_idx),
                     content=body,
                     valid_from_ts=1792000000000000000 + row_idx * 1_000_000_000,
                     valid_to_ts=VALID_OPEN_END,
@@ -572,9 +677,18 @@ def main() -> None:
                 if len(q_s) < 12 or not a_s:
                     continue
                 needle = a_s.split(";")[0].strip().lower()[:32]
-                g_cids = [cid for cid, low_body in row_cids if needle and needle in low_body][:5]
-                if not g_cids:
+                matched = [cid for cid, low_body in row_cids if needle and needle in low_body]
+                if use_v2:
+                    g_cids = sorted(set(matched))
+                else:
+                    g_cids = matched[:5]
+                gold_fallback = not g_cids
+                if gold_fallback:
                     g_cids = [row_cids[0][0]]
+                    mab_gold_fallback_count += 1
+                meta_out = {"mab_split": split_name, "row_idx": row_idx, "source": src}
+                if use_v2:
+                    meta_out["gold_fallback"] = gold_fallback
                 add_query(
                     domain="memoryagentbench_locked_eval",
                     repo_id=108,
@@ -585,7 +699,7 @@ def main() -> None:
                     expected_mode="hybrid",
                     question_type=split_name,
                     symbol_prefix=f"mab_eval/{split_name}/r{row_idx}",
-                    metadata={"mab_split": split_name, "row_idx": row_idx, "source": src},
+                    metadata=meta_out,
                 )
                 split_q_added += 1
                 if split_q_added >= 60:
@@ -606,40 +720,53 @@ def main() -> None:
                 continue
             lin = lineage_counter
             lineage_counter += 1
-            for s_line, e_line, body in chunk_lines(txt, win=50, overlap=8, max_chars=1800)[:4]:
+            for s_line, e_line, part_idx, body in _expand_windows(
+                txt,
+                win=50,
+                overlap=8,
+                max_chars=1800,
+                max_windows=4,
+                use_v2=use_v2,
+                char_overlap=char_overlap,
+            ):
+                if part_idx > 0:
+                    continuation_chunks_added += 1
                 cid = add_chunk(
                     repo_id=109,
                     domain="formal_papers_2023_locked_eval",
                     state="active",
                     memory_kind="theorem",
                     origin_lineage_id=lin,
-                    symbol_path=f"fp2023/{rel}:L{s_line}-{e_line}",
+                    symbol_path=_part_symbol_path(f"fp2023/{rel}:L{s_line}-{e_line}", part_idx),
                     content=body,
                     valid_from_ts=1793000000000000000,
                     valid_to_ts=VALID_OPEN_END,
                     ingested_at=1793000000000000000,
                 )
-                syms = extract_symbols(body, limit=2)
-                if syms and fp_q_added < 50:
-                    add_query(
-                        domain="formal_papers_2023_locked_eval",
-                        repo_id=109,
-                        as_of_ts=None,
-                        query_text=f"Lean 4 formalization of theorem or lemma `{syms[0]}` in `formal-papers-2023` ({rel})",
-                        gold_ids=[cid],
-                        expected_answer=body[:400],
-                        expected_mode="exact",
-                        question_type="lean_theorem",
-                        symbol_prefix="fp2023/",
-                        metadata={"file": rel, "symbol": syms[0]},
-                    )
-                    fp_q_added += 1
+                # Keep the 50-query selection anchored to part_idx == 0 so v2 preserves v1's query identities.
+                if part_idx == 0:
+                    syms = extract_symbols(body, limit=2)
+                    if syms and fp_q_added < 50:
+                        add_query(
+                            domain="formal_papers_2023_locked_eval",
+                            repo_id=109,
+                            as_of_ts=None,
+                            query_text=f"Lean 4 formalization of theorem or lemma `{syms[0]}` in `formal-papers-2023` ({rel})",
+                            gold_ids=[cid],
+                            expected_answer=body[:400],
+                            expected_mode="exact",
+                            question_type="lean_theorem",
+                            symbol_prefix="fp2023/",
+                            metadata={"file": rel, "symbol": syms[0]},
+                        )
+                        fp_q_added += 1
 
     corpus_info = write_jsonl_gz(os.path.join(out_dir, "corpus.jsonl.gz"), chunks, check_has_answer=True)
     queries_info = write_jsonl(os.path.join(out_dir, "queries_eval.jsonl"), queries, check_has_answer=True)
 
     manifest = {
-        "manifest_version": "p2_locked_eval_v1",
+        "manifest_version": manifest_name,
+        "corpus_version": args.corpus_version,
         "evaluator_only": True,
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "seed": SEED + 2,
@@ -649,6 +776,15 @@ def main() -> None:
         "total_queries": len(queries),
         "chunks_by_domain": dict(chunks_by_domain),
         "queries_by_domain": dict(queries_by_domain),
+        "chunking_policy": {
+            "split_overflow": use_v2,
+            "char_overlap": char_overlap if use_v2 else 0,
+            "continuation_chunks_added": continuation_chunks_added,
+            "mab_window_cap": mab_window_cap,
+            "mab_ctx_char_cap": mab_ctx_char_cap,
+            "mab_gold_fallback_count": mab_gold_fallback_count,
+            "git_evolution_note": "git_evolution keeps direct [:1800] slicing with superseded_by semantics (20/20, sym_vis=1.0)",
+        },
         "anti_leakage": {
             "p1_manifest_sha256": excl["p1_manifest_sha256"],
             "longmemeval_locked_test_questions_indexed": len(lme_locked_found),

@@ -11587,6 +11587,72 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         a_on = p.parse_args(["--output-dir", "/tmp/x", "--suite2-ban-verbose-preamble"])
         self.assertTrue(a_on.suite2_ban_verbose_preamble)
 
+    def test_c1_opt_in_overflow_splitting_and_corpus_version_cli(self) -> None:
+        """C1 opt-in overflow splitting preserves v1 byte-identity and handles all v2 edge cases."""
+        import sys
+
+        ds_dir = str(Path(__file__).resolve().parent.parent / "data_scripts")
+        added = ds_dir not in sys.path
+        if added:
+            sys.path.insert(0, ds_dir)
+        try:
+            import p2_common
+            import build_p2_locked_eval as bple
+        finally:
+            if added and ds_dir in sys.path:
+                sys.path.remove(ds_dir)
+
+        # 1. Default split_overflow=False is byte-identical to hard [:max_chars] truncation.
+        long_single_line = "alpha " * 1000 + "TAIL_NEEDLE_XYZ123"
+        v1_chunks = p2_common.chunk_lines(long_single_line, win=45, overlap=8, max_chars=1800)
+        self.assertEqual(len(v1_chunks), 1)
+        self.assertEqual(len(v1_chunks[0][2]), 1800)
+        self.assertNotIn("TAIL_NEEDLE_XYZ123", v1_chunks[0][2])
+
+        # 2. 10k-char single-line + multi-line needle preservation with overlap and zero gaps.
+        v2_chunks = p2_common.chunk_lines(
+            long_single_line, win=45, overlap=8, max_chars=1800, split_overflow=True, char_overlap=200
+        )
+        self.assertGreater(len(v2_chunks), 3)
+        self.assertTrue(all(len(body) <= 1800 for _, _, body in v2_chunks))
+        self.assertIn("TAIL_NEEDLE_XYZ123", v2_chunks[-1][2])
+
+        multiline = "\n".join(f"line {i}: " + ("word " * 40) for i in range(60)) + "\nFINAL_MULTILINE_NEEDLE"
+        v2_multi = p2_common.chunk_lines(
+            multiline, win=45, overlap=8, max_chars=1800, split_overflow=True, char_overlap=200
+        )
+        self.assertTrue(any("FINAL_MULTILINE_NEEDLE" in body for _, _, body in v2_multi))
+
+        # 3. Unspaced input and clamped overlap terminate cleanly with zero dropped bytes.
+        unspaced = "X" * 10_000
+        parts = p2_common.split_overflow_text(unspaced, max_chars=1800, char_overlap=200)
+        self.assertGreaterEqual(len(parts), 6)
+        self.assertTrue(all(len(p) <= 1800 for p in parts))
+        self.assertEqual(sum(len(p) for p in parts) - 200 * (len(parts) - 1), 10_000)
+
+        tight = p2_common.split_overflow_text("A" * 25, max_chars=10, char_overlap=9)
+        self.assertEqual(len(tight), 16)
+        self.assertTrue(all(len(p) <= 10 for p in tight))
+
+        with self.assertRaises(ValueError):
+            p2_common.split_overflow_text("abc", max_chars=10, char_overlap=10)
+        with self.assertRaises(ValueError):
+            p2_common.split_overflow_text("abc", max_chars=0, char_overlap=0)
+
+        # 4. Window cap applies BEFORE splitting so 1 huge window doesn't consume all [:4] slots.
+        four_huge = "\n".join(("w" * 2500) for _ in range(4))
+        expanded = bple._expand_windows(
+            four_huge, win=1, overlap=0, max_chars=1800, max_windows=4, use_v2=True, char_overlap=200
+        )
+        line_windows = {(s, e) for s, e, _, _ in expanded}
+        self.assertEqual(len(line_windows), 4)
+        self.assertEqual(bple._part_symbol_path("swe_eval/x:L1-1", 0), "swe_eval/x:L1-1")
+        self.assertEqual(bple._part_symbol_path("swe_eval/x:L1-1", 2), "swe_eval/x:L1-1#p2")
+
+        # 5. CLI defaults to frozen v1.
+        self.assertEqual(bple.parse_args([]).corpus_version, "v1")
+        self.assertEqual(bple.parse_args(["--corpus-version", "v2"]).corpus_version, "v2")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
