@@ -8,7 +8,8 @@ use candle_transformers::models::bert::{BertModel, Config as BertConfig, HiddenA
 use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
 
 use crate::error::{MindfallError, Result};
-use crate::tokenizer::{extract_exact_symbols, tokenize_code};
+use crate::protocol::format_match_centered_excerpt;
+use crate::tokenizer::{extract_exact_symbols, is_english_stopword, tokenize_code};
 
 /// Candidate record passed from Stage-1 MongrelDB hybrid retrieval into a Stage-2 reranker.
 #[derive(Debug, Clone)]
@@ -240,6 +241,217 @@ fn detect_cross_encoder_prefix(safetensors_path: &Path) -> Result<(Option<String
     Ok((prefix, has_pooler))
 }
 
+fn floor_char_boundary_idx(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary_idx(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn truncate_header_bytes(symbol_path: &str, max_bytes: usize) -> &str {
+    if symbol_path.len() <= max_bytes {
+        return symbol_path;
+    }
+    let end = floor_char_boundary_idx(symbol_path, max_bytes);
+    &symbol_path[..end]
+}
+
+fn truncate_query_for_ce(query: &str, max_bytes: usize) -> String {
+    if query.len() <= max_bytes {
+        return query.to_string();
+    }
+    let head_budget = (max_bytes * 35) / 100;
+    let tail_budget = max_bytes.saturating_sub(head_budget + 5);
+    let mut head_end = floor_char_boundary_idx(query, head_budget);
+    if let Some(ws) = query[..head_end].rfind(char::is_whitespace) {
+        if ws >= head_budget / 2 {
+            head_end = ws;
+        }
+    }
+    let mut tail_start = ceil_char_boundary_idx(query, query.len().saturating_sub(tail_budget));
+    if let Some(ws) = query[tail_start..].find(char::is_whitespace) {
+        if tail_start + ws + 1 < query.len() {
+            tail_start += ws + 1;
+        }
+    }
+    if tail_start <= head_end {
+        return query[..floor_char_boundary_idx(query, max_bytes)].to_string();
+    }
+    format!(
+        "{} ... {}",
+        query[..head_end].trim_end(),
+        query[tail_start..].trim_start()
+    )
+}
+
+fn collect_anchor_terms(query: &str, query_symbols: &[String]) -> HashSet<String> {
+    let mut terms: HashSet<String> = tokenize_code(query)
+        .into_iter()
+        .filter(|t| !is_english_stopword(t) && t.len() >= 2)
+        .collect();
+    for s in extract_exact_symbols(query) {
+        let lower = s.to_ascii_lowercase();
+        if lower.len() >= 2 {
+            terms.insert(lower);
+        }
+    }
+    for s in query_symbols {
+        let lower = s.trim().to_ascii_lowercase();
+        if lower.len() >= 2 {
+            terms.insert(lower);
+        }
+    }
+    terms
+}
+
+fn score_window_bytes(slice: &str, anchor_terms: &HashSet<String>) -> usize {
+    if anchor_terms.is_empty() {
+        return 0;
+    }
+    let toks: HashSet<String> = tokenize_code(slice).into_iter().collect();
+    let mut score = 0usize;
+    for t in anchor_terms {
+        if toks.contains(t) {
+            // Favor longer / more specific identifiers and numeric literals.
+            score += if t.bytes().any(|b| b.is_ascii_digit()) || t.contains('_') {
+                3
+            } else {
+                1
+            };
+        }
+    }
+    score
+}
+
+fn slice_centered_byte_window(content: &str, center_byte: usize, win_bytes: usize) -> String {
+    let half = win_bytes / 2;
+    let mut start = center_byte.saturating_sub(half);
+    let mut end = start.saturating_add(win_bytes).min(content.len());
+    if end == content.len() {
+        start = content.len().saturating_sub(win_bytes);
+    }
+    start = floor_char_boundary_idx(content, start);
+    end = ceil_char_boundary_idx(content, end);
+    if start > 0 {
+        if let Some(rel_ws) = content[start..end].find(char::is_whitespace) {
+            if rel_ws < 48 {
+                start = ceil_char_boundary_idx(content, start + rel_ws + 1);
+            }
+        }
+    }
+    if end < content.len() {
+        if let Some(rel_ws) = content[start..end].rfind(char::is_whitespace) {
+            if end.saturating_sub(start + rel_ws) < 48 {
+                end = floor_char_boundary_idx(content, start + rel_ws);
+            }
+        }
+    }
+    content[start..end].trim().to_string()
+}
+
+/// Build 1 (or 2 when `multi_window` is enabled on long chunks) MatchCentered
+/// passage strings safe for a 512-token BERT cross-encoder (MiniLM-L-6-v2).
+///
+/// Prevents head-truncation from dropping deep exact matches while keeping
+/// `symbol_path` headers bounded and preserving valid UTF-8 boundaries.
+pub fn build_match_centered_ce_passages(
+    symbol_path: &str,
+    content: &str,
+    query: &str,
+    query_symbols: &[String],
+    body_max_tokens: usize,
+    multi_window: bool,
+) -> Vec<String> {
+    let header = truncate_header_bytes(symbol_path, 128);
+    let wrap = |body: &str| -> String {
+        if header.is_empty() {
+            body.to_string()
+        } else {
+            format!("{header} | {body}")
+        }
+    };
+    let primary_body =
+        format_match_centered_excerpt(content, query, query_symbols, body_max_tokens);
+    let primary_body = if primary_body.is_empty() && !content.is_empty() {
+        let cap = body_max_tokens.saturating_mul(4).max(64);
+        content[..floor_char_boundary_idx(content, cap)].to_string()
+    } else {
+        primary_body
+    };
+    let mut passages = vec![wrap(&primary_body)];
+
+    let win_bytes = body_max_tokens.saturating_mul(4).max(256);
+    if !multi_window || content.len() <= win_bytes {
+        return passages;
+    }
+
+    let anchor_terms = collect_anchor_terms(query, query_symbols);
+    if anchor_terms.is_empty() {
+        return passages;
+    }
+
+    let primary_toks: HashSet<String> = tokenize_code(&primary_body).into_iter().collect();
+    let uncovered_terms: HashSet<String> = anchor_terms
+        .iter()
+        .filter(|t| !primary_toks.contains(*t))
+        .cloned()
+        .collect();
+
+    // Locate the best complementary window on a fixed byte stride: strongly prefer
+    // windows that cover query terms absent from Window 1.
+    let stride = (win_bytes / 2).max(128);
+    let mut best_win: Option<(usize, String)> = None;
+    let mut pos = 0usize;
+    while pos < content.len() {
+        let start = floor_char_boundary_idx(content, pos);
+        let end = ceil_char_boundary_idx(content, pos.saturating_add(win_bytes));
+        if end > start {
+            let slice = &content[start..end];
+            let new_sc = if uncovered_terms.is_empty() {
+                0
+            } else {
+                score_window_bytes(slice, &uncovered_terms)
+            };
+            let sc = if new_sc > 0 {
+                new_sc * 10 + score_window_bytes(slice, &anchor_terms)
+            } else {
+                0
+            };
+            if sc > 0 {
+                let center = start + (end - start) / 2;
+                let cand = slice_centered_byte_window(content, center, win_bytes);
+                if !cand.is_empty()
+                    && cand != primary_body
+                    && score_window_bytes(&cand, &uncovered_terms) > 0
+                    && best_win.as_ref().is_none_or(|(b, _)| sc > *b)
+                {
+                    best_win = Some((sc, cand));
+                }
+            }
+        }
+        if end >= content.len() {
+            break;
+        }
+        pos = pos.saturating_add(stride);
+    }
+    if let Some((_, sec_body)) = best_win {
+        let wrapped = wrap(&sec_body);
+        if wrapped != passages[0] {
+            passages.push(wrapped);
+        }
+    }
+    passages
+}
+
 /// Pure-Rust `candle-transformers` BERT Cross-Encoder Stage-2 Reranker.
 ///
 /// Supports standard HuggingFace BERT sequence-classification rerankers such as
@@ -254,6 +466,8 @@ pub struct CandleCrossEncoderReranker {
     device: Device,
     lexical: LexicalSymbolReranker,
     cross_weight: f64,
+    match_centered_max_tokens: Option<usize>,
+    multi_window: bool,
     model_dir: PathBuf,
 }
 
@@ -261,6 +475,8 @@ impl std::fmt::Debug for CandleCrossEncoderReranker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CandleCrossEncoderReranker")
             .field("cross_weight", &self.cross_weight)
+            .field("match_centered_max_tokens", &self.match_centered_max_tokens)
+            .field("multi_window", &self.multi_window)
             .field("model_dir", &self.model_dir)
             .finish()
     }
@@ -368,8 +584,28 @@ impl CandleCrossEncoderReranker {
             device,
             lexical: LexicalSymbolReranker::default(),
             cross_weight: 0.30,
+            match_centered_max_tokens: Some(380),
+            multi_window: true,
             model_dir: dir,
         })
+    }
+
+    /// Override the cross-encoder blend weight against `LexicalSymbolReranker`.
+    pub fn with_cross_weight(mut self, cross_weight: f64) -> Self {
+        self.cross_weight = cross_weight.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Enable or disable MatchCentered passage windowing (`None` = legacy head-truncation).
+    pub fn with_match_centered_max_tokens(mut self, max_tokens: Option<usize>) -> Self {
+        self.match_centered_max_tokens = max_tokens;
+        self
+    }
+
+    /// Enable or disable 2-window max-pooling for long chunks under MatchCentered CE.
+    pub fn with_multi_window(mut self, enabled: bool) -> Self {
+        self.multi_window = enabled;
+        self
     }
 
     fn score_pairs_batch(&self, query: &str, passages: &[String]) -> Result<Vec<f64>> {
@@ -459,17 +695,49 @@ impl Reranker for CandleCrossEncoderReranker {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        let passages: Vec<String> = candidates
-            .iter()
-            .map(|c| {
-                if c.symbol_path.is_empty() {
-                    c.content.clone()
-                } else {
-                    format!("{} | {}", c.symbol_path, c.content)
-                }
-            })
-            .collect();
-        let cross_scores = self.score_pairs_batch(query, &passages)?;
+        let cross_scores = if let Some(max_tok) = self.match_centered_max_tokens {
+            let ce_query = truncate_query_for_ce(query, 360);
+            let mut flat_passages: Vec<String> = Vec::with_capacity(candidates.len());
+            let mut spans: Vec<(usize, usize)> = Vec::with_capacity(candidates.len());
+            for c in candidates {
+                let start = flat_passages.len();
+                let wins = build_match_centered_ce_passages(
+                    &c.symbol_path,
+                    &c.content,
+                    query,
+                    query_symbols,
+                    max_tok,
+                    self.multi_window,
+                );
+                flat_passages.extend(wins);
+                spans.push((start, flat_passages.len()));
+            }
+            let flat_scores = self.score_pairs_batch(&ce_query, &flat_passages)?;
+            spans
+                .into_iter()
+                .map(|(s, e)| {
+                    flat_scores[s..e]
+                        .iter()
+                        .copied()
+                        .fold(f64::NEG_INFINITY, f64::max)
+                })
+                .collect()
+        } else {
+            let passages: Vec<String> = candidates
+                .iter()
+                .map(|c| {
+                    if c.symbol_path.is_empty() {
+                        c.content.clone()
+                    } else {
+                        format!("{} | {}", c.symbol_path, c.content)
+                    }
+                })
+                .collect();
+            self.score_pairs_batch(query, &passages)?
+        };
+        if (self.cross_weight - 1.0).abs() < 1e-12 {
+            return Ok(cross_scores);
+        }
         let lex_scores = self.lexical.score(query, query_symbols, candidates)?;
         // Fuse neural Stage-1 + exact-symbol lexical score with calibrated cross-encoder probability
         Ok(cross_scores
@@ -917,5 +1185,76 @@ mod adaptive_tests {
         let nl_scores = reranker.score(nl_q, &[], &cands).unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert!(nl_scores[1] > nl_scores[0] && nl_scores[0] > nl_scores[2]);
+    }
+
+    #[test]
+    fn match_centered_ce_passages_recovers_deep_match_and_is_utf8_safe() {
+        let filler = "background boilerplate sentence with α→β and 日本語 padding tokens.\n";
+        let mut content = String::new();
+        for _ in 0..80 {
+            content.push_str(filler);
+        }
+        content.push_str("critical finding: ERR_CONNECTION_RESET_4291 occurs during replay\n");
+        for _ in 0..20 {
+            content.push_str(filler);
+        }
+        let long_sym = format!("{}::{}", "mod_alpha_日本語".repeat(12), "handler");
+        let passages = build_match_centered_ce_passages(
+            &long_sym,
+            &content,
+            "why does ERR_CONNECTION_RESET_4291 happen?",
+            &[],
+            380,
+            true,
+        );
+        assert!(!passages.is_empty());
+        assert!(passages[0].contains("ERR_CONNECTION_RESET_4291"));
+        assert!(passages[0].len() < content.len());
+        // Header stays bounded and valid UTF-8.
+        let header_part = passages[0].split(" | ").next().unwrap();
+        assert!(header_part.len() <= 128);
+    }
+
+    #[test]
+    fn match_centered_ce_passages_multi_window_captures_second_anchor() {
+        let mut content = String::new();
+        content.push_str("primary_anchor_token appears right at the start of the document.\n");
+        for _ in 0..90 {
+            content.push_str("unrelated filler text padding line for distance separation.\n");
+        }
+        content.push_str("secondary_anchor_9876 appears deep past the 512 token boundary.\n");
+        let single = build_match_centered_ce_passages(
+            "doc.md",
+            &content,
+            "explain primary_anchor_token and secondary_anchor_9876",
+            &[],
+            240,
+            false,
+        );
+        assert_eq!(single.len(), 1);
+        let multi = build_match_centered_ce_passages(
+            "doc.md",
+            &content,
+            "explain primary_anchor_token and secondary_anchor_9876",
+            &[],
+            240,
+            true,
+        );
+        assert_eq!(multi.len(), 2);
+        let joined = multi.join("\n");
+        assert!(joined.contains("primary_anchor_token"));
+        assert!(joined.contains("secondary_anchor_9876"));
+    }
+
+    #[test]
+    fn truncate_query_for_ce_preserves_head_and_tail_safely() {
+        let q = format!(
+            "What date did {} mention the contract renewal code ZX-9042?",
+            "conversational context αβγ ".repeat(30)
+        );
+        let t = truncate_query_for_ce(&q, 180);
+        assert!(t.len() <= 185);
+        assert!(t.starts_with("What date"));
+        assert!(t.contains("ZX-9042"));
     }
 }

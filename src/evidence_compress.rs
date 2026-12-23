@@ -78,6 +78,50 @@ fn ceil_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
+fn needle_rarity_weight(needle: &str) -> usize {
+    if needle.contains('_')
+        || needle.contains("::")
+        || needle.contains('/')
+        || needle.contains('.')
+        || needle.bytes().any(|b| b.is_ascii_digit())
+    {
+        4
+    } else if needle.len() >= 8 {
+        3
+    } else if needle.len() >= 5 {
+        2
+    } else {
+        1
+    }
+}
+
+fn find_word_boundary_match(haystack_lower: &str, needle_lower: &str) -> Option<usize> {
+    if needle_lower.is_empty() {
+        return None;
+    }
+    let hb = haystack_lower.as_bytes();
+    let nb = needle_lower.as_bytes();
+    let mut from = 0usize;
+    while from + nb.len() <= hb.len() {
+        let Some(rel) = haystack_lower[from..].find(needle_lower) else {
+            break;
+        };
+        let pos = from + rel;
+        let left_ok = pos == 0 || !(hb[pos - 1].is_ascii_alphanumeric() || hb[pos - 1] == b'_');
+        let end = pos + nb.len();
+        let right_ok = end == hb.len() || !(hb[end].is_ascii_alphanumeric() || hb[end] == b'_');
+        if left_ok && right_ok {
+            return Some(pos);
+        }
+        from = pos
+            + haystack_lower[pos..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
+    }
+    None
+}
+
 fn slice_query_lexical(
     content: &str,
     needles: &[String],
@@ -90,14 +134,30 @@ fn slice_query_lexical(
 
     let lower = content.to_ascii_lowercase();
     let mut best_pos: Option<usize> = None;
+    let mut best_weight = 0usize;
     for needle in needles {
         let nl = needle.to_ascii_lowercase();
         if nl.len() < 2 {
             continue;
         }
-        if let Some(pos) = lower.find(&nl) {
-            best_pos = Some(pos);
-            break;
+        let w = needle_rarity_weight(&nl);
+        if let Some(pos) = find_word_boundary_match(&lower, &nl) {
+            if w > best_weight || (w == best_weight && best_pos.is_none_or(|bp| pos < bp)) {
+                best_weight = w;
+                best_pos = Some(pos);
+            }
+        }
+    }
+    if best_pos.is_none() {
+        for needle in needles {
+            let nl = needle.to_ascii_lowercase();
+            if nl.len() < 2 {
+                continue;
+            }
+            if let Some(pos) = lower.find(&nl) {
+                best_pos = Some(pos);
+                break;
+            }
         }
     }
 
@@ -146,26 +206,35 @@ fn slice_declaration_parent(
     }
 
     let header = lines[0];
-    let lower_needles: Vec<String> = needles
+    let weighted_needles: Vec<(String, usize)> = needles
         .iter()
         .filter(|n| n.len() >= 2)
-        .map(|n| n.to_ascii_lowercase())
+        .map(|n| {
+            let nl = n.to_ascii_lowercase();
+            let w = needle_rarity_weight(&nl);
+            (nl, w)
+        })
         .collect();
 
-    let mut best_idx = 0usize;
-    let mut best_hits = 0usize;
-    for (idx, line) in lines.iter().enumerate().skip(1) {
+    let mut best_idx: Option<usize> = None;
+    let mut best_score = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
         let ll = line.to_ascii_lowercase();
-        let hits = lower_needles
+        let score: usize = weighted_needles
             .iter()
-            .filter(|n| ll.contains(n.as_str()))
-            .count();
-        if hits > best_hits {
-            best_hits = hits;
-            best_idx = idx;
+            .filter(|(n, _)| find_word_boundary_match(&ll, n.as_str()).is_some())
+            .map(|(_, w)| *w)
+            .sum();
+        if score > best_score {
+            best_score = score;
+            best_idx = Some(idx);
         }
     }
 
+    let Some(best_idx) = best_idx else {
+        let end = floor_char_boundary(content, cap);
+        return ((0, end), content[..end].to_string(), end < content.len());
+    };
     if best_idx == 0 {
         let end = floor_char_boundary(content, cap);
         return ((0, end), content[..end].to_string(), end < content.len());
@@ -297,15 +366,20 @@ pub struct MicroLiteralManifest {
 
 fn sanitize_manifest_symbol(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
+    if trimmed.is_empty() {
         return None;
     }
-    if trimmed.chars().any(|c| {
-        c.is_control() || c == '<' || c == '>' || c == '|' || c == '[' || c == ']' || c == '\n'
-    }) {
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c == '|' || c == '[' || c == ']' || c == '\n')
+    {
         return None;
     }
-    Some(trimmed.to_string())
+    let escaped = trimmed.replace('<', "&lt;").replace('>', "&gt;");
+    if escaped.len() > 64 {
+        return None;
+    }
+    Some(escaped)
 }
 
 fn render_micro_manifest(entries: &[MicroLiteralEntry]) -> String {
@@ -415,7 +489,7 @@ pub fn build_micro_literal_manifest(
     let mut global_seen_syms = std::collections::BTreeSet::new();
     let mut truncated = false;
 
-    for (_, _, mem_id, syms) in ranked_hits {
+    for (hit_score, _, mem_id, syms) in ranked_hits {
         if !seen_ids.insert(mem_id) {
             continue;
         }
@@ -435,9 +509,10 @@ pub fn build_micro_literal_manifest(
             symbols: Vec::new(),
         });
 
+        let per_hit_cap = if hit_score >= 2 { 8 } else { 4 };
         let mut per_hit_added = 0usize;
         for sym in syms {
-            if per_hit_added >= 4 {
+            if per_hit_added >= per_hit_cap {
                 truncated = true;
                 break;
             }
@@ -541,5 +616,34 @@ mod tests {
         assert_eq!(m.entries[0].memory_id, 5);
         assert_eq!(m.text.matches("</mem_literals>").count(), 1);
         assert!(!m.text.contains("<mem_write>"));
+    }
+
+    #[test]
+    fn query_lexical_window_prefers_word_boundary_and_rare_identifier() {
+        let filler = "x ".repeat(120);
+        let doc = format!(
+            "interval evaluation value {filler}\nlet val = symbol_loss_weight;\n{}",
+            "y ".repeat(120)
+        );
+        let rep = compress_evidence_hits(
+            "val symbol_loss_weight",
+            &["symbol_loss_weight".to_string()],
+            &[mk_hit(1, &doc)],
+            CompressionStrategy::QueryLexicalWindow { max_chars: 64 },
+        );
+        assert!(rep.items[0].text.contains("symbol_loss_weight"));
+        assert_eq!(rep.preserved_literals, 1);
+
+        // Generics are safely XML-escaped rather than silently dropped.
+        assert_eq!(
+            sanitize_manifest_symbol("Vec<T>").as_deref(),
+            Some("Vec&lt;T&gt;")
+        );
+        assert!(sanitize_manifest_symbol("a|b").is_none());
+        assert!(sanitize_manifest_symbol("[mem:1]").is_none());
+
+        // Multibyte boundary-advance must never panic on UTF-8 needles.
+        assert_eq!(find_word_boundary_match("xℕat ℕat_y", "ℕat"), None);
+        assert_eq!(find_word_boundary_match("xℕat ℕat", "ℕat"), Some(7));
     }
 }

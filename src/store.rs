@@ -271,6 +271,45 @@ impl Default for MindfallSearch {
     }
 }
 
+/// Per-retriever weights for asymmetric Reciprocal Rank Fusion.
+///
+/// Defaults to symmetric `(1.0, 1.0, 1.0)` matching legacy `build_search_request`.
+/// A weight of `0.0` omits that retriever so it does not affect fused rankings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RetrieverWeights {
+    pub dense: f64,
+    pub sparse: f64,
+    pub minhash: f64,
+}
+
+impl Default for RetrieverWeights {
+    fn default() -> Self {
+        Self {
+            dense: 1.0,
+            sparse: 1.0,
+            minhash: 1.0,
+        }
+    }
+}
+
+impl RetrieverWeights {
+    /// Validate that all retriever weights are finite and non-negative.
+    pub fn validate(self) -> Result<Self> {
+        for (name, w) in [
+            ("dense", self.dense),
+            ("sparse", self.sparse),
+            ("minhash", self.minhash),
+        ] {
+            if !w.is_finite() || w < 0.0 {
+                return Err(MindfallError::Validation(format!(
+                    "{name} retriever weight must be finite and >= 0.0, got {w}"
+                )));
+            }
+        }
+        Ok(self)
+    }
+}
+
 /// Pending durable receipt committed atomically inside `turn_ledger_outbox`
 /// alongside a memory mutation (Codex R7 P1-01).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3211,9 +3250,18 @@ impl MindfallStore {
         Ok(None)
     }
 
-    /// Execute an authorized hybrid search against `memories`.
+    /// Execute an authorized hybrid search against `memories` with symmetric weights.
     pub fn search(&self, req: &MindfallSearch) -> Result<Vec<SearchHit>> {
-        self.search_at(req, None)
+        self.search_weighted_at(req, RetrieverWeights::default(), None)
+    }
+
+    /// Execute an authorized hybrid search with explicit per-retriever RRF weights.
+    pub fn search_weighted(
+        &self,
+        req: &MindfallSearch,
+        weights: RetrieverWeights,
+    ) -> Result<Vec<SearchHit>> {
+        self.search_weighted_at(req, weights, None)
     }
 
     /// Execute an authorized hybrid search optionally pinned to an explicit MVCC `Snapshot` (P1.2).
@@ -3222,7 +3270,18 @@ impl MindfallStore {
         req: &MindfallSearch,
         snapshot: Option<Snapshot>,
     ) -> Result<Vec<SearchHit>> {
-        let search_req = build_search_request(req)?;
+        self.search_weighted_at(req, RetrieverWeights::default(), snapshot)
+    }
+
+    /// Execute an authorized hybrid search with explicit per-retriever RRF weights,
+    /// optionally pinned to an explicit MVCC `Snapshot`.
+    pub fn search_weighted_at(
+        &self,
+        req: &MindfallSearch,
+        weights: RetrieverWeights,
+        snapshot: Option<Snapshot>,
+    ) -> Result<Vec<SearchHit>> {
+        let search_req = build_search_request_weighted(req, weights)?;
         match snapshot {
             None => Ok(self
                 .db
@@ -3510,8 +3569,19 @@ impl MindfallStore {
     }
 }
 
-/// Build the raw `mongreldb_core::query::SearchRequest` for a `MindfallSearch`.
+/// Build the raw `mongreldb_core::query::SearchRequest` for a `MindfallSearch`
+/// using symmetric `(1.0, 1.0, 1.0)` retriever weights.
 pub fn build_search_request(req: &MindfallSearch) -> Result<SearchRequest> {
+    build_search_request_weighted(req, RetrieverWeights::default())
+}
+
+/// Build the raw `mongreldb_core::query::SearchRequest` for a `MindfallSearch`
+/// with explicit per-retriever RRF weights.
+pub fn build_search_request_weighted(
+    req: &MindfallSearch,
+    weights: RetrieverWeights,
+) -> Result<SearchRequest> {
+    let weights = weights.validate()?;
     let mut must = vec![Condition::BitmapEq {
         column_id: mem_col::TENANT_ID,
         value: req.tenant_id.to_be_bytes().to_vec(),
@@ -3568,21 +3638,23 @@ pub fn build_search_request(req: &MindfallSearch) -> Result<SearchRequest> {
 
     let mut retrievers = Vec::new();
     if let Some(query) = &req.dense_query {
-        retrievers.push(NamedRetriever {
-            name: "dense".into(),
-            weight: 1.0,
-            retriever: Retriever::Ann {
-                column_id: mem_col::DENSE_VEC,
-                query: query.clone(),
-                k: req.candidate_k,
-            },
-        });
+        if weights.dense > 0.0 {
+            retrievers.push(NamedRetriever {
+                name: "dense".into(),
+                weight: weights.dense,
+                retriever: Retriever::Ann {
+                    column_id: mem_col::DENSE_VEC,
+                    query: query.clone(),
+                    k: req.candidate_k,
+                },
+            });
+        }
     }
     if let Some(query) = &req.sparse_query {
-        if !query.is_empty() {
+        if !query.is_empty() && weights.sparse > 0.0 {
             retrievers.push(NamedRetriever {
                 name: "sparse".into(),
-                weight: 1.0,
+                weight: weights.sparse,
                 retriever: Retriever::Sparse {
                     column_id: mem_col::SPARSE_TERMS,
                     query: query.clone(),
@@ -3592,10 +3664,10 @@ pub fn build_search_request(req: &MindfallSearch) -> Result<SearchRequest> {
         }
     }
     if let Some(members) = &req.minhash_members {
-        if !members.is_empty() {
+        if !members.is_empty() && weights.minhash > 0.0 {
             retrievers.push(NamedRetriever {
                 name: "minhash".into(),
-                weight: 1.0,
+                weight: weights.minhash,
                 retriever: Retriever::MinHash {
                     column_id: mem_col::SHINGLES,
                     members: members
@@ -3669,4 +3741,77 @@ pub fn build_search_request_with_content(req: &MindfallSearch) -> Result<SearchR
         mem_col::SUPERSEDED_BY,
     ]);
     Ok(search_req)
+}
+
+#[cfg(test)]
+mod weight_tests {
+    use super::*;
+
+    #[test]
+    fn default_weights_match_symmetric_request() {
+        let req = MindfallSearch {
+            dense_query: Some(vec![1.0, 0.0]),
+            sparse_query: Some(vec![(7, 1.5)]),
+            minhash_members: Some(vec!["tok".into()]),
+            ..Default::default()
+        };
+        let built = build_search_request(&req).unwrap();
+        assert_eq!(built.retrievers.len(), 3);
+        for r in &built.retrievers {
+            assert_eq!(r.weight, 1.0);
+        }
+    }
+
+    #[test]
+    fn asymmetric_weights_and_zero_omission() {
+        let req = MindfallSearch {
+            dense_query: Some(vec![1.0, 0.0]),
+            sparse_query: Some(vec![(7, 1.5)]),
+            minhash_members: Some(vec!["tok".into()]),
+            ..Default::default()
+        };
+        let built = build_search_request_weighted(
+            &req,
+            RetrieverWeights {
+                dense: 1.75,
+                sparse: 0.65,
+                minhash: 0.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(built.retrievers.len(), 2);
+        assert_eq!(built.retrievers[0].name, "dense");
+        assert_eq!(built.retrievers[0].weight, 1.75);
+        assert_eq!(built.retrievers[1].name, "sparse");
+        assert_eq!(built.retrievers[1].weight, 0.65);
+
+        let err = build_search_request_weighted(
+            &req,
+            RetrieverWeights {
+                dense: 0.0,
+                sparse: 0.0,
+                minhash: 0.0,
+            },
+        );
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_weights() {
+        let req = MindfallSearch {
+            dense_query: Some(vec![1.0, 0.0]),
+            ..Default::default()
+        };
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1] {
+            assert!(build_search_request_weighted(
+                &req,
+                RetrieverWeights {
+                    dense: bad,
+                    sparse: 1.0,
+                    minhash: 1.0,
+                }
+            )
+            .is_err());
+        }
+    }
 }

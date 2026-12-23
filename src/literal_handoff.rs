@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::error::{MindfallError, Result};
 use crate::literal_vm::{
@@ -351,19 +352,70 @@ mod tests {
             .bounded_bias("ordinary_prose_miss", SpanTrieConfig::default())
             .is_empty());
 
-        let sources = vec![AuthorizedLiteralSource {
-            memory_id: 7,
-            revision_ts: 1,
-            tenant_id: 1,
-            repo_id: 1,
-            content: "pub const PORT_BIND: u16 = 9473; // COBALT-XR7729".into(),
-            content_sha256: String::new(),
-        }];
+        let content_str = "pub const PORT_BIND: u16 = 9473; // COBALT-XR7729";
+        let content_sha: String = Sha256::digest(content_str.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let sources = vec![
+            AuthorizedLiteralSource {
+                memory_id: 7,
+                revision_ts: 1,
+                tenant_id: 1,
+                repo_id: 1,
+                content: format!(
+                    "{content_str} ContinuousMap posteriorExpectedLoss Hello Config 42"
+                ),
+                content_sha256: {
+                    let full = format!(
+                        "{content_str} ContinuousMap posteriorExpectedLoss Hello Config 42"
+                    );
+                    Sha256::digest(full.as_bytes())
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect()
+                },
+            },
+            AuthorizedLiteralSource {
+                memory_id: 8,
+                revision_ts: 1,
+                tenant_id: 1,
+                repo_id: 1,
+                content: "TAMPERED_SECRET_999".into(),
+                content_sha256: content_sha, // mismatched SHA-256 must fail closed
+            },
+            AuthorizedLiteralSource {
+                memory_id: 9,
+                revision_ts: 1,
+                tenant_id: 1,
+                repo_id: 1,
+                content: "MISSING_HASH_888".into(),
+                content_sha256: String::new(), // empty SHA-256 must fail closed
+            },
+        ];
         let built = AuthorizedSpanTrie::from_authorized_sources(&sources, 1, 1);
         assert!(!built.continuations_for_prefix("PORT_").is_empty());
+        assert!(!built.continuations_for_prefix("Continuous").is_empty());
+        assert!(!built.continuations_for_prefix("posterior").is_empty());
+        assert!(built.continuations_for_prefix("Hell").is_empty()); // plain English capitalized word rejected
+        assert!(built.continuations_for_prefix("Conf").is_empty()); // plain English capitalized word rejected
+        assert!(built.continuations_for_prefix("TAMPER").is_empty()); // bad sha256 rejected
+        assert!(built.continuations_for_prefix("MISSING").is_empty()); // empty sha256 rejected
         assert!(built.continuations_for_prefix("UNAUTH").is_empty());
         let wrong_tenant = AuthorizedSpanTrie::from_authorized_sources(&sources, 2, 1);
         assert!(wrong_tenant.is_empty());
+
+        // Deterministically narrow >8 continuations and emit telemetry.
+        let mut wide = AuthorizedSpanTrie::new();
+        for i in 0..12 {
+            wide.insert_span(&format!("sym_val_{i:02}"));
+        }
+        let res = wide.bounded_bias_with_telemetry("sym_val_", SpanTrieConfig::default());
+        assert_eq!(res.telemetry.total_matches, 12);
+        assert!(res.telemetry.narrowed);
+        assert_eq!(res.biases.len(), 8);
+        assert_eq!(res.biases[0].0, "00");
+        assert!(res.telemetry.skipped_reason.is_none());
     }
 }
 
@@ -383,6 +435,48 @@ impl Default for SpanTrieConfig {
     }
 }
 
+/// Telemetry emitted alongside `AuthorizedSpanTrie::bounded_bias_with_telemetry`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpanTrieBiasTelemetry {
+    pub total_matches: usize,
+    pub narrowed: bool,
+    pub skipped_reason: Option<String>,
+}
+
+/// Result of bounded conditional logit biasing with narrowing/skip telemetry.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SpanTrieBiasResult {
+    pub biases: Vec<(String, f32)>,
+    pub telemetry: SpanTrieBiasTelemetry,
+}
+
+fn sha256_hex_matches(content: &str, expected_hex: &str) -> bool {
+    if expected_hex.len() != 64 || !expected_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let digest = Sha256::digest(content.as_bytes());
+    let computed: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    computed.eq_ignore_ascii_case(expected_hex)
+}
+
+fn has_internal_case_transition(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    if bytes.len() < 4 || !bytes.iter().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    // Lowercase -> uppercase transition anywhere (e.g. `camelCase`, `congrArg`, `ContinuousMap`).
+    if bytes
+        .windows(2)
+        .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+    {
+        return true;
+    }
+    // Acronym-to-word internal transition (e.g. `HTTPServer`).
+    bytes.windows(3).any(|w| {
+        w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase() && w[2].is_ascii_lowercase()
+    })
+}
+
 /// Character-prefix trie built strictly from authorized source spans (zero prompt text injection).
 #[derive(Debug, Clone, Default)]
 pub struct AuthorizedSpanTrie {
@@ -400,7 +494,9 @@ impl AuthorizedSpanTrie {
 
     pub fn insert_span(&mut self, span: &str) {
         let s = span.trim();
-        if s.len() < 3 || s.len() > 128 {
+        let valid_len =
+            (3..=128).contains(&s.len()) || (s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit()));
+        if !valid_len {
             return;
         }
         if !self.spans.iter().any(|existing| existing == s) {
@@ -408,7 +504,8 @@ impl AuthorizedSpanTrie {
         }
     }
 
-    /// Build strictly from active, tenant- and repo-authorized `AuthorizedLiteralSource` entries.
+    /// Build strictly from active, tenant-, repo-, and SHA-256-verified
+    /// `AuthorizedLiteralSource` entries. Fails closed on missing or mismatched `content_sha256`.
     pub fn from_authorized_sources(
         sources: &[AuthorizedLiteralSource],
         req_tenant: i64,
@@ -419,6 +516,9 @@ impl AuthorizedSpanTrie {
             if src.tenant_id != req_tenant || src.repo_id != req_repo {
                 continue;
             }
+            if !sha256_hex_matches(&src.content, &src.content_sha256) {
+                continue;
+            }
             for raw_tok in src.content.split(|c: char| {
                 c.is_whitespace()
                     || matches!(
@@ -427,12 +527,14 @@ impl AuthorizedSpanTrie {
                     )
             }) {
                 let tok = raw_tok.trim_matches(|c: char| matches!(c, ':' | '.' | '=' | ','));
-                if tok.len() >= 3
+                let is_structured = tok.len() >= 3
                     && (tok.contains('_')
                         || tok.contains('/')
                         || tok.contains('-')
-                        || tok.chars().any(|c| c.is_ascii_digit()))
-                {
+                        || tok.chars().any(|c| c.is_ascii_digit()));
+                let is_camel_or_pascal = has_internal_case_transition(tok);
+                let is_two_digit_num = tok.len() == 2 && tok.bytes().all(|b| b.is_ascii_digit());
+                if is_structured || is_camel_or_pascal || is_two_digit_num {
                     trie.insert_span(tok);
                 }
             }
@@ -455,17 +557,53 @@ impl AuthorizedSpanTrie {
         out
     }
 
-    pub fn bounded_bias(&self, prefix: &str, cfg: SpanTrieConfig) -> Vec<(String, f32)> {
-        let conts = self.continuations_for_prefix(prefix);
-        if conts.is_empty() || conts.len() > 8 {
-            return Vec::new();
+    /// Deterministically narrow continuations to top 8 (shortest-first, then lexicographic)
+    /// and emit structured narrowing/skip telemetry.
+    pub fn bounded_bias_with_telemetry(
+        &self,
+        prefix: &str,
+        cfg: SpanTrieConfig,
+    ) -> SpanTrieBiasResult {
+        const MAX_BIAS_CANDIDATES: usize = 8;
+        let mut conts = self.continuations_for_prefix(prefix);
+        let total_matches = conts.len();
+        if total_matches == 0 {
+            return SpanTrieBiasResult {
+                biases: Vec::new(),
+                telemetry: SpanTrieBiasTelemetry {
+                    total_matches: 0,
+                    narrowed: false,
+                    skipped_reason: Some("no_matching_continuations".to_string()),
+                },
+            };
         }
         let cap = cfg.max_bias.clamp(0.0, 2.5);
         let bias = cfg.gate_strength.clamp(0.0, cap);
         if bias <= 0.0 || !bias.is_finite() {
-            return Vec::new();
+            return SpanTrieBiasResult {
+                biases: Vec::new(),
+                telemetry: SpanTrieBiasTelemetry {
+                    total_matches,
+                    narrowed: false,
+                    skipped_reason: Some("non_positive_or_non_finite_bias".to_string()),
+                },
+            };
         }
-        conts.into_iter().map(|c| (c.to_string(), bias)).collect()
+        conts.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        let narrowed = total_matches > MAX_BIAS_CANDIDATES;
+        conts.truncate(MAX_BIAS_CANDIDATES);
+        SpanTrieBiasResult {
+            biases: conts.into_iter().map(|c| (c.to_string(), bias)).collect(),
+            telemetry: SpanTrieBiasTelemetry {
+                total_matches,
+                narrowed,
+                skipped_reason: None,
+            },
+        }
+    }
+
+    pub fn bounded_bias(&self, prefix: &str, cfg: SpanTrieConfig) -> Vec<(String, f32)> {
+        self.bounded_bias_with_telemetry(prefix, cfg).biases
     }
 }
 
@@ -536,10 +674,20 @@ fn collapse_trailing_semicolon_repeats(text: &str) -> (String, bool) {
         return (text.to_string(), false);
     }
     let mut keep_end = raw_parts.len();
+    let mut embedded_long_repeat = false;
     while keep_end >= 2 {
         let prev = raw_parts[keep_end - 2].trim();
         let curr = raw_parts[keep_end - 1].trim();
         if prev == curr {
+            keep_end -= 1;
+        } else if keep_end == raw_parts.len()
+            && curr.len() >= 4
+            && prev.len() > curr.len()
+            && prev
+                .to_ascii_lowercase()
+                .starts_with(&curr.to_ascii_lowercase())
+        {
+            // Truncated final repeat (e.g. "1 month; 1 month; 1 mo").
             keep_end -= 1;
         } else if curr.len() >= 6 && prev.len() > curr.len() && prev.ends_with(curr) {
             let prefix = &prev[..prev.len() - curr.len()];
@@ -548,13 +696,19 @@ fn collapse_trailing_semicolon_repeats(text: &str) -> (String, bool) {
             });
             if boundary_ok {
                 keep_end -= 1;
+                if curr.len() >= 12 {
+                    embedded_long_repeat = true;
+                }
             }
             break;
         } else {
             break;
         }
     }
-    if keep_end == raw_parts.len() {
+    let removed = raw_parts.len() - keep_end;
+    // Require >= 2 removed repeats (3 total clauses) for exact repeats so valid
+    // duplicated code statements like `x += 1; x += 1` are never collapsed.
+    if removed == 0 || (removed < 2 && !embedded_long_repeat) {
         return (text.to_string(), false);
     }
     let kept = raw_parts[..keep_end].join(";").trim_end().to_string();
@@ -562,9 +716,10 @@ fn collapse_trailing_semicolon_repeats(text: &str) -> (String, bool) {
 }
 
 fn collapse_periodic_tail_loop(text: &str) -> (String, bool) {
+    const MIN_LOOPED_REGION_BYTES: usize = 48;
     let bytes = text.as_bytes();
     let total = bytes.len();
-    if total < 12 {
+    if total < 12 + MIN_LOOPED_REGION_BYTES {
         return (text.to_string(), false);
     }
     let max_period = 160.min(total / 3);
@@ -583,6 +738,17 @@ fn collapse_periodic_tail_loop(text: &str) -> (String, bool) {
                 continue;
             }
             let unit = &bytes[aligned_end - period..aligned_end];
+            // Only collapse multi-token loops: require BOTH an ASCII alphanumeric char AND
+            // a separator (whitespace or non-underscore punctuation) so literals like
+            // `1000000000000`, `0xFFFFFFFFFFFFFFFF`, `abababababababab`, `----`, or spaces
+            // are never corrupted.
+            let has_alnum = unit.iter().any(|b| b.is_ascii_alphanumeric());
+            let has_sep = unit
+                .iter()
+                .any(|b| b.is_ascii_whitespace() || (b.is_ascii_punctuation() && *b != b'_'));
+            if !has_alnum || !has_sep {
+                continue;
+            }
             if rem > 0 && bytes[aligned_end..total] != unit[..rem] {
                 continue;
             }
@@ -594,6 +760,11 @@ fn collapse_periodic_tail_loop(text: &str) -> (String, bool) {
             }
             if reps >= 3 && text.is_char_boundary(pos + period) {
                 let cut_end = pos + period;
+                // Real generation loops run for hundreds of bytes; short separated literals
+                // (`255.255.255.255`, `ff:ff:ff:ff:ff:ff`, `0x00, 0x00, 0x00, 0x00`) stay intact.
+                if total - cut_end < MIN_LOOPED_REGION_BYTES {
+                    continue;
+                }
                 if best.is_none_or(|(b_end, b_reps)| {
                     cut_end < b_end || (cut_end == b_end && reps > b_reps)
                 }) {
@@ -602,8 +773,29 @@ fn collapse_periodic_tail_loop(text: &str) -> (String, bool) {
             }
         }
     }
-    if let Some((cut_end, _)) = best {
-        (text[..cut_end].to_string(), true)
+    if let Some((mut cut_end, _)) = best {
+        // Snap mid-backtick/mid-word cuts to a clean delimiter boundary so we never emit
+        // unclosed `` `have `` tails (Wave 6A id=13).
+        if text[cut_end..].starts_with('`') {
+            cut_end += 1;
+        } else if cut_end < total
+            && text.as_bytes()[cut_end - 1].is_ascii_alphanumeric()
+            && text.as_bytes()[cut_end].is_ascii_alphanumeric()
+        {
+            while cut_end < total
+                && (text.as_bytes()[cut_end].is_ascii_alphanumeric()
+                    || text.as_bytes()[cut_end] == b'_')
+            {
+                cut_end += 1;
+            }
+            if text[cut_end..].starts_with('`') {
+                cut_end += 1;
+            }
+        }
+        let cleaned = text[..cut_end]
+            .trim_end_matches(|c: char| c.is_whitespace() || c == ',')
+            .to_string();
+        (cleaned, true)
     } else {
         (text.to_string(), false)
     }
@@ -668,7 +860,7 @@ mod kv_hygiene_tests {
         );
         assert!(r3.trimmed_semicolon_repeat);
 
-        // Wave 6A id=13: periodic `have`, loop with partial tail
+        // Wave 6A id=13: periodic `have`, loop with partial tail cuts cleanly at closing backtick.
         let mut looped = "[mem:62794] By `exact`,".to_string();
         for _ in 0..20 {
             looped.push_str(" `have`,");
@@ -676,8 +868,31 @@ mod kv_hygiene_tests {
         looped.push_str(" `ha");
         let (s4, r4) = sanitize_kv_turn_output(&looped);
         assert!(r4.trimmed_tail_loop);
-        // Earliest repeating period is ", `have" (immediately after "`exact`").
-        assert_eq!(s4, "[mem:62794] By `exact`, `have");
+        assert_eq!(s4, "[mem:62794] By `exact`, `have`");
+
+        // Truncated final semicolon repeat collapses cleanly.
+        let (st, rt) = sanitize_kv_turn_output(
+            "According to [mem:44606], the answer is: 1 month; 1 month; 1 mo",
+        );
+        assert_eq!(st, "According to [mem:44606], the answer is: 1 month");
+        assert!(rt.trimmed_semicolon_repeat);
+
+        // Whitespace indentation, punctuation separators, and long literals pass through unchanged.
+        for literal in [
+            "answer is 1000000000000",
+            "mask = 0xFFFFFFFFFFFFFFFF",
+            "the hash is abababababababab",
+            "------------",
+            "Section A\n----------------\n            ",
+            "x += 1; x += 1",
+            "IPv4 broadcast is 255.255.255.255",
+            "mac = ff:ff:ff:ff:ff:ff",
+            "padding bytes: 0x00, 0x00, 0x00, 0x00",
+        ] {
+            let (slit, rlit) = sanitize_kv_turn_output(literal);
+            assert_eq!(slit, literal, "must not corrupt literal: {literal:?}");
+            assert!(!rlit.trimmed_tail_loop && !rlit.trimmed_semicolon_repeat);
+        }
 
         // Clean Lean proof and unified git diff pass through byte-identically.
         let lean =

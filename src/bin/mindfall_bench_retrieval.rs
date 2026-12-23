@@ -23,10 +23,10 @@ use mindfall::reranker::{
 };
 use mindfall::schema::{mem_col, VALID_OPEN_END};
 use mindfall::sha256_bytes_hex;
-use mindfall::store::{MemoryInput, MindfallSearch, MindfallStore};
+use mindfall::store::{MemoryInput, MindfallSearch, MindfallStore, RetrieverWeights};
 use mindfall::tokenizer::{
-    encode_boosted_sparse_terms, encode_query_sparse_terms, is_english_stopword, term_id,
-    tokenize_code, CutoffBm25Index,
+    encode_boosted_sparse_terms, encode_query_sparse_terms, extract_exact_symbols,
+    is_english_stopword, term_id, tokenize_code, CutoffBm25Index,
 };
 use mongreldb_core::query::VectorMetric;
 use mongreldb_core::{EmbeddingProvider, EmbeddingRequest, ExecutionControl, RowId, Value};
@@ -577,6 +577,128 @@ fn eval_mode(
     }
 }
 
+fn is_valid_export_mode(mode: &str) -> bool {
+    matches!(
+        mode,
+        "v011"
+            | "stopword_rrf"
+            | "lexical_rrf"
+            | "adaptive_rerank"
+            | "bm25_idf_rrf"
+            | "bm25_idf_lexical"
+            | "bm25_idf_adaptive"
+            | "bm25_idf_asym_rrf"
+            | "bm25_idf_asym_ce"
+    )
+}
+
+/// Domain-agnostic query-time RRF weight routing (no domain labels).
+///
+/// Shifts weight toward sparse BM25-IDF when lexical specificity is high (digits,
+/// dates, exact code symbols, flags, quoted literals) and toward dense retrieval
+/// on conversational / paraphrase queries.
+fn compute_adaptive_rrf_weights(query: &str, base: RetrieverWeights) -> RetrieverWeights {
+    let toks: Vec<&str> = query.split_whitespace().collect();
+    if toks.is_empty() {
+        return base;
+    }
+    let non_stop = toks
+        .iter()
+        .filter(|t| {
+            let clean = t.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+            !clean.is_empty() && !is_english_stopword(&clean.to_ascii_lowercase())
+        })
+        .count()
+        .max(1);
+    let exact_syms = extract_exact_symbols(query);
+    let specific_toks = toks
+        .iter()
+        .filter(|t| {
+            t.contains('_')
+                || t.contains("::")
+                || t.contains('/')
+                || t.starts_with("--")
+                || t.bytes().any(|b| b.is_ascii_digit())
+                || (t.len() >= 3
+                    && t.bytes().skip(1).any(|b| b.is_ascii_uppercase())
+                    && t.bytes().any(|b| b.is_ascii_lowercase()))
+        })
+        .count()
+        .max(
+            exact_syms
+                .iter()
+                .filter(|s| {
+                    s.contains('_')
+                        || s.contains("::")
+                        || s.contains('/')
+                        || s.bytes().any(|b| b.is_ascii_digit())
+                })
+                .count(),
+        );
+    let rho = (specific_toks as f64) / (non_stop as f64);
+    if rho >= 0.35 {
+        RetrieverWeights {
+            dense: base.dense * 0.70,
+            sparse: base.sparse * 1.35,
+            minhash: base.minhash,
+        }
+    } else if rho < 0.15 {
+        RetrieverWeights {
+            dense: base.dense * 1.45,
+            sparse: base.sparse * 0.70,
+            minhash: base.minhash,
+        }
+    } else {
+        base
+    }
+}
+
+fn doc_group_key(symbol_path: &str, id: i64) -> String {
+    if symbol_path.is_empty() {
+        return format!("id:{id}");
+    }
+    if let Some((prefix, _)) = symbol_path.split_once('#') {
+        if !prefix.is_empty() {
+            return prefix.to_string();
+        }
+    }
+    symbol_path.to_string()
+}
+
+fn apply_doc_diversity_cap(
+    ranked: &[(i64, f64)],
+    corpus_by_id: &HashMap<i64, &CorpusRow>,
+    max_per_doc: usize,
+    top_k: usize,
+) -> Vec<(i64, f64)> {
+    if max_per_doc == 0 {
+        return ranked.iter().copied().take(top_k).collect();
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut chosen = Vec::with_capacity(top_k.min(ranked.len()));
+    let mut deferred = Vec::new();
+    for &(id, sc) in ranked {
+        let key = corpus_by_id
+            .get(&id)
+            .map(|r| doc_group_key(&r.symbol_path, id))
+            .unwrap_or_else(|| format!("id:{id}"));
+        let cnt = counts.entry(key).or_insert(0);
+        if *cnt < max_per_doc && chosen.len() < top_k {
+            *cnt += 1;
+            chosen.push((id, sc));
+        } else {
+            deferred.push((id, sc));
+        }
+    }
+    for pair in deferred {
+        if chosen.len() >= top_k {
+            break;
+        }
+        chosen.push(pair);
+    }
+    chosen
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut corpus_path: Option<PathBuf> = None;
@@ -596,6 +718,14 @@ fn main() {
     let mut reuse_db = false;
     let mut compact_hit_tokens: Option<usize> = None;
     let mut audit_misses = false;
+    let mut dense_weight: f64 = 1.0;
+    let mut sparse_weight: f64 = 1.0;
+    let mut fusion_k: u32 = 60;
+    let mut adaptive_rrf = false;
+    let mut ce_weight: f64 = 0.30;
+    let mut ce_head_trunc = false;
+    let mut ce_multi_window = true;
+    let mut max_chunks_per_doc: Option<usize> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -662,6 +792,35 @@ fn main() {
             }
             "--audit-misses" => {
                 audit_misses = true;
+            }
+            "--dense-weight" => {
+                i += 1;
+                dense_weight = args[i].parse().expect("invalid --dense-weight");
+            }
+            "--sparse-weight" => {
+                i += 1;
+                sparse_weight = args[i].parse().expect("invalid --sparse-weight");
+            }
+            "--fusion-k" => {
+                i += 1;
+                fusion_k = args[i].parse().expect("invalid --fusion-k");
+            }
+            "--adaptive-rrf" => {
+                adaptive_rrf = true;
+            }
+            "--ce-weight" => {
+                i += 1;
+                ce_weight = args[i].parse().expect("invalid --ce-weight");
+            }
+            "--ce-head-trunc" => {
+                ce_head_trunc = true;
+            }
+            "--ce-no-multi-window" => {
+                ce_multi_window = false;
+            }
+            "--max-chunks-per-doc" => {
+                i += 1;
+                max_chunks_per_doc = Some(args[i].parse().expect("invalid --max-chunks-per-doc"));
             }
             other => {
                 eprintln!("unknown arg: {other}");
@@ -746,23 +905,37 @@ fn main() {
             .filter(|r| r.id > 0)
             .map(|r| (r.id, r))
             .collect();
+        let base_weights = RetrieverWeights {
+            dense: dense_weight,
+            sparse: sparse_weight,
+            minhash: 1.0,
+        }
+        .validate()
+        .expect("invalid retriever weights");
+        if !is_valid_export_mode(&export_mode) {
+            eprintln!(
+                "invalid --export-mode: {export_mode} (expected v011|stopword_rrf|lexical_rrf|adaptive_rerank|bm25_idf_rrf|bm25_idf_lexical|bm25_idf_adaptive|bm25_idf_asym_rrf|bm25_idf_asym_ce)"
+            );
+            process::exit(2);
+        }
         let adaptive_rr: Option<Box<dyn Reranker>> = match export_mode.as_str() {
-            "v011" | "stopword_rrf" | "bm25_idf_rrf" => None,
+            "v011" | "stopword_rrf" | "bm25_idf_rrf" | "bm25_idf_asym_rrf" => None,
             "lexical_rrf" | "bm25_idf_lexical" => Some(Box::new(LexicalSymbolReranker::default())),
-            "adaptive_rerank" | "bm25_idf_adaptive" => {
+            "adaptive_rerank" | "bm25_idf_adaptive" | "bm25_idf_asym_ce" => {
                 let rr_dir = reranker_dir
                     .as_ref()
                     .expect("--reranker-dir required for adaptive rerank export");
-                let inner =
+                let mut inner =
                     CandleCrossEncoderReranker::from_dir(rr_dir).expect("load cross-encoder");
+                inner = inner
+                    .with_cross_weight(ce_weight)
+                    .with_multi_window(ce_multi_window);
+                if ce_head_trunc {
+                    inner = inner.with_match_centered_max_tokens(None);
+                }
                 Some(Box::new(AdaptiveHybridReranker::new(inner)))
             }
-            other => {
-                eprintln!(
-                    "invalid --export-mode: {other} (expected v011|stopword_rrf|lexical_rrf|adaptive_rerank|bm25_idf_rrf|bm25_idf_lexical|bm25_idf_adaptive)"
-                );
-                process::exit(2);
-            }
+            _ => unreachable!("validated above"),
         };
         if let Some(parent) = manifest_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -774,7 +947,14 @@ fn main() {
         let mut tot_n = 0usize;
         let mut tot_any = 0usize;
         let mut tot_all = 0usize;
-        let stage1_limit = if adaptive_rr.is_some() || audit_misses {
+        let use_asym_weights = matches!(
+            export_mode.as_str(),
+            "bm25_idf_asym_rrf" | "bm25_idf_asym_ce"
+        ) || adaptive_rrf
+            || (dense_weight - 1.0).abs() > 1e-12
+            || (sparse_weight - 1.0).abs() > 1e-12;
+        let stage1_limit = if adaptive_rr.is_some() || audit_misses || max_chunks_per_doc.is_some()
+        {
             50.max(export_top_k)
         } else {
             export_top_k
@@ -812,14 +992,23 @@ fn main() {
                 rerank_exact_vector: export_mode == "v011",
                 rerank_metric: VectorMetric::Cosine,
                 rerank_weight: if export_mode == "v011" { 1.0 } else { 0.0 },
-                fusion_constant: 60,
+                fusion_constant: fusion_k,
                 limit: stage1_limit,
                 candidate_k: 100.max(stage1_limit),
             };
-            let raw_hits = store_exp.search(&req).expect("export search");
+            let q_weights = if use_asym_weights && adaptive_rrf {
+                compute_adaptive_rrf_weights(&q.query_text, base_weights)
+            } else if use_asym_weights {
+                base_weights
+            } else {
+                RetrieverWeights::default()
+            };
+            let raw_hits = store_exp
+                .search_weighted(&req, q_weights)
+                .expect("export search");
             let pairs = extract_hit_ids(&raw_hits);
             let score_map: BTreeMap<i64, f64> = pairs.iter().copied().collect();
-            let ranked_pairs: Vec<(i64, f64)> = if let Some(rr) = adaptive_rr.as_deref() {
+            let full_ranked: Vec<(i64, f64)> = if let Some(rr) = adaptive_rr.as_deref() {
                 let cands: Vec<RerankCandidate> = pairs
                     .iter()
                     .filter_map(|(id, base)| {
@@ -838,9 +1027,15 @@ fn main() {
                 let mut scored: Vec<(i64, f64)> =
                     cands.iter().zip(scores).map(|(c, s)| (c.id, s)).collect();
                 scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                scored.into_iter().take(export_top_k).collect()
+                scored
             } else {
-                pairs.iter().copied().take(export_top_k).collect()
+                pairs.clone()
+            };
+            let ranked_pairs: Vec<(i64, f64)> = match max_chunks_per_doc {
+                Some(cap) => {
+                    apply_doc_diversity_cap(&full_ranked, &corpus_by_id, cap, export_top_k)
+                }
+                None => full_ranked.into_iter().take(export_top_k).collect(),
             };
             let retrieval_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let mut hit_ids = Vec::with_capacity(ranked_pairs.len());
@@ -1032,6 +1227,14 @@ fn main() {
             "manifest_path": manifest_path.display().to_string(),
             "manifest_sha256": sha,
             "rust_retriever_mode": export_mode,
+            "dense_weight": dense_weight,
+            "sparse_weight": sparse_weight,
+            "fusion_k": fusion_k,
+            "adaptive_rrf": adaptive_rrf,
+            "ce_weight": ce_weight,
+            "ce_head_trunc": ce_head_trunc,
+            "ce_multi_window": ce_multi_window,
+            "max_chunks_per_doc": max_chunks_per_doc,
             "queries": queries.len(),
             "top_k": export_top_k,
             "compact_hit_tokens": compact_hit_tokens,
@@ -1455,4 +1658,68 @@ fn bench_fresh_reads(db_path: &Path, corpus: &[CorpusRow]) -> Vec<FreshReadBench
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_row(id: i64, symbol_path: &str) -> CorpusRow {
+        CorpusRow {
+            id,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "note".into(),
+            origin_lineage_id: Some(id),
+            symbol_path: symbol_path.into(),
+            content: "body".into(),
+            valid_from_ts: 1,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 1,
+            superseded_by: None,
+        }
+    }
+
+    #[test]
+    fn export_mode_validation_accepts_asym_modes() {
+        assert!(is_valid_export_mode("bm25_idf_asym_rrf"));
+        assert!(is_valid_export_mode("bm25_idf_asym_ce"));
+        assert!(is_valid_export_mode("bm25_idf_rrf"));
+        assert!(!is_valid_export_mode("nonexistent_mode"));
+    }
+
+    #[test]
+    fn adaptive_rrf_weights_route_sparse_vs_dense() {
+        let base = RetrieverWeights::default();
+        let sym =
+            compute_adaptive_rrf_weights("fix err_conn_reset in src/net/io.rs --retry 3", base);
+        assert!(sym.sparse > sym.dense);
+
+        let nl = compute_adaptive_rrf_weights(
+            "why did the user decide to switch careers last spring?",
+            base,
+        );
+        assert!(nl.dense > nl.sparse);
+    }
+
+    #[test]
+    fn doc_diversity_cap_promotes_distinct_doc_and_backfills() {
+        let rows = [
+            mk_row(1, "doc_a#0"),
+            mk_row(2, "doc_a#1"),
+            mk_row(3, "doc_a#2"),
+            mk_row(4, "doc_b#0"),
+        ];
+        let by_id: HashMap<i64, &CorpusRow> = rows.iter().map(|r| (r.id, r)).collect();
+        let ranked = vec![(1, 0.9), (2, 0.8), (3, 0.7), (4, 0.6)];
+        let capped = apply_doc_diversity_cap(&ranked, &by_id, 2, 3);
+        let ids: Vec<i64> = capped.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec![1, 2, 4]);
+
+        // Backfills from deferred if distinct docs do not fill top_k.
+        let backfill = apply_doc_diversity_cap(&ranked, &by_id, 1, 3);
+        let bids: Vec<i64> = backfill.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(bids, vec![1, 4, 2]);
+    }
 }

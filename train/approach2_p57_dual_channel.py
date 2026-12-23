@@ -1847,6 +1847,17 @@ def load_rust_retrieval_manifest(
     return aligned, manifest_sha, eff_mode
 
 
+def _sha256_path_if_exists(p: Optional[Path]) -> Optional[str]:
+    """SHA-256 of `p`, or `None` when `p` is absent (manifest-only runs pass `corpus_path=None`)."""
+    if p is None or not Path(p).is_file():
+        return None
+    h = hashlib.sha256()
+    with Path(p).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _run_locked_120_suite(
     *,
     locked_rows: Sequence[Dict[str, Any]],
@@ -2044,15 +2055,6 @@ def _run_locked_120_suite(
     def _sync_cuda_if_needed(dev: torch.device) -> None:
         if dev.type == "cuda" and torch.cuda.is_available():
             torch.cuda.synchronize(dev)
-
-    def _sha256_path_if_exists(p: Path) -> Optional[str]:
-        if not p.is_file():
-            return None
-        h = hashlib.sha256()
-        with p.open("rb") as fh:
-            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                h.update(chunk)
-        return h.hexdigest()
 
     canonical_qids = sorted({str(item["id"]) for item in prepared})
     query_ids_sha256 = hashlib.sha256(

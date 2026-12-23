@@ -7165,6 +7165,166 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             self.assertIn("score_rust_trie", rag_tr)
             self.assertIn("citation_constraint_stats", rag_tr)
 
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_p57_manifest_only_suite_without_corpus_builds_report(self) -> None:
+        """W8-3a crash regression: `--retrieval-manifest` without `--corpus` (corpus_path=None)."""
+        import hashlib
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+        import approach2_p57_dual_channel as p57
+        import approach2_p58_mongrel_kv as p58
+
+        self.assertIsNone(p57._sha256_path_if_exists(None))
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            self.assertIsNone(p57._sha256_path_if_exists(td_p / "missing.jsonl"))
+            blob = td_p / "blob.bin"
+            blob.write_bytes(b"mindfall")
+            self.assertEqual(p57._sha256_path_if_exists(blob), hashlib.sha256(b"mindfall").hexdigest())
+
+        class _MiniAttn(nn.Module):
+            def __init__(self, d: int, is_sliding: bool) -> None:
+                super().__init__()
+                self.head_dim = d
+                self.is_sliding = is_sliding
+                self.layer_type = "sliding_attention" if is_sliding else "full_attention"
+                self.sliding_window = 512 if is_sliding else None
+                self.is_kv_shared_layer = False
+                self.store_full_length_kv = True
+                self.num_key_value_groups = 1
+                self.scaling = 1.0
+                self.q_proj = nn.Linear(d, d, bias=False)
+                self.k_proj = nn.Linear(d, d, bias=False)
+                self.v_proj = nn.Linear(d, d, bias=False)
+                self.o_proj = nn.Linear(d, d, bias=False)
+                self.q_norm = nn.Identity()
+                self.k_norm = nn.Identity()
+                self.v_norm = nn.Identity()
+
+            def forward(self, hidden_states, position_embeddings, attention_mask=None, shared_kv_states=None, cache=None, **kwargs):
+                q = self.q_proj(hidden_states).unsqueeze(1)
+                k = self.k_proj(hidden_states).unsqueeze(1)
+                v = self.v_proj(hidden_states).unsqueeze(1)
+                out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+                return self.o_proj(out.squeeze(1)), None
+
+        class _MiniLayer(nn.Module):
+            def __init__(self, d: int, is_sliding: bool) -> None:
+                super().__init__()
+                self.self_attn = _MiniAttn(d, is_sliding)
+
+        class _MiniModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.embed = nn.Embedding(256, 32)
+                self.layers = nn.ModuleList([_MiniLayer(32, is_sliding=(i not in (5, 11, 17, 23))) for i in range(24)])
+                self.lm_head = nn.Linear(32, 256, bias=False)
+
+            def forward(self, input_ids, position_ids=None, use_cache=False, past_key_values=None, **_kw):
+                h = self.embed(input_ids)
+                pe = (torch.ones(1, h.shape[1], 32), torch.zeros(1, h.shape[1], 32))
+                for layer in self.layers:
+                    out, _ = layer.self_attn(h, pe, None, {})
+                    h = h + out
+
+                class _O:
+                    pass
+
+                o = _O()
+                o.logits = self.lm_head(h)
+                o.past_key_values = None
+                return o
+
+        class _MiniTok:
+            bos_token_id = 1
+            eos_token_id = 2
+
+            def __call__(self, text, add_special_tokens=False):
+                class _O:
+                    input_ids = [3 + (ord(c) % 100) for c in (text or "a")[:8]]
+                return _O()
+
+            def decode(self, ids, skip_special_tokens=True):
+                return "alpha_sym 42 [mem:10]"
+
+        mini_model = _MiniModel().eval()
+        ctrl = p58.MongrelKvController(
+            mini_model.layers,
+            lambda t, c, s, unsqueeze_dim=2: t,
+            lambda *a, **kw: (None, None),
+            sliding_window=512,
+        )
+        ctrl.install()
+        orig_read = p57.read_f32_matrix
+        orig_build = p57.build_retriever_embedder
+
+        def _must_not_load(*_a, **_kw):
+            raise AssertionError("manifest-only run must not touch corpus embeddings or the retriever")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            manifest = td_p / "locked_120_rust_manifest.jsonl"
+            manifest.write_text(
+                json.dumps({
+                    "query_id": 7,
+                    "rust_retriever_mode": "bm25_idf_asym_rrf",
+                    "retrieval_ms": 1.5,
+                    "hits": [{
+                        "id": 10,
+                        "repo_id": 1,
+                        "tenant_id": 1,
+                        "state": "active",
+                        "valid_from_ts": 0,
+                        "valid_to_ts": 10**18,
+                        "symbol_path": "alpha_sym",
+                        "memory_kind": "symbol",
+                        "content": "alpha_sym value is 42",
+                    }],
+                }) + "\n",
+                encoding="utf-8",
+            )
+            p57.read_f32_matrix = _must_not_load
+            p57.build_retriever_embedder = _must_not_load
+            try:
+                res = p57._run_locked_120_suite(
+                    locked_rows=[{
+                        "query_id": 7,
+                        "domain": "code",
+                        "query_text": "alpha_sym",
+                        "repo_id": 1,
+                        "tenant_id": 1,
+                        "expected_answer": "alpha_sym 42",
+                        "abstain": False,
+                    }],
+                    corpus_path=None,
+                    corpus_emb_path=None,
+                    retriever_dir=None,
+                    retrieval_manifest_path=manifest,
+                    base_model=mini_model,
+                    controller=ctrl,
+                    tokenizer=_MiniTok(),
+                    device=torch.device("cpu"),
+                    scope_layers=p58.SCOPE_LAYERS["fa_5_11_17_23"],
+                    scope_name="fa_5_11_17_23",
+                    suite2_scopes=["fa_5_11_17_23"],
+                    max_new_tokens=2,
+                    trace_out_dir=td_p / "out",
+                    skip_int8=True,
+                    checkpoint_every=1,
+                )
+            finally:
+                p57.read_f32_matrix = orig_read
+                p57.build_retriever_embedder = orig_build
+                ctrl.uninstall()
+
+            self.assertIn("locked_arm1_prompt_text_rag", res["arms"])
+            prov = res["provenance"]
+            self.assertIsNone(prov["corpus_sha256"])
+            self.assertEqual(prov["retrieval_manifest_sha256"], hashlib.sha256(manifest.read_bytes()).hexdigest())
+            self.assertEqual(prov["rust_retriever_mode"], "bm25_idf_asym_rrf")
+            self.assertTrue((td_p / "out" / "suite2_traces.jsonl").exists())
+
     def test_tier1_v43_active_head_resolution_and_short_lookup(self) -> None:
         import build_v4_approach1_datasets as bv4
 

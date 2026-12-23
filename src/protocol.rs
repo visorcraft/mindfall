@@ -2934,6 +2934,107 @@ pub fn budget_query_hits(
     }
 }
 
+fn is_excerpt_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "the"
+            | "and"
+            | "for"
+            | "with"
+            | "from"
+            | "that"
+            | "this"
+            | "what"
+            | "does"
+            | "into"
+            | "have"
+            | "been"
+            | "were"
+            | "when"
+            | "your"
+            | "are"
+            | "not"
+            | "but"
+            | "can"
+            | "use"
+            | "how"
+            | "was"
+            | "has"
+            | "had"
+            | "its"
+            | "our"
+            | "out"
+            | "per"
+            | "may"
+            | "you"
+            | "who"
+            | "why"
+            | "which"
+            | "where"
+            | "about"
+            | "doesnt"
+            | "using"
+    )
+}
+
+fn excerpt_needle_weight(needle: &str) -> usize {
+    if is_excerpt_stopword(needle) {
+        return 0;
+    }
+    if needle.contains('_')
+        || needle.contains("::")
+        || needle.contains('/')
+        || needle.contains('.')
+        || needle.bytes().any(|b| b.is_ascii_digit())
+    {
+        return 4;
+    }
+    if needle.len() >= 8 {
+        return 3;
+    }
+    if needle.len() >= 5 {
+        return 2;
+    }
+    1
+}
+
+fn trim_str_to_model_tokens(text: &str, max_tokens: usize, focus_needles: &[String]) -> String {
+    if max_tokens == 0 || text.is_empty() {
+        return String::new();
+    }
+    if estimate_model_tokens(text) <= max_tokens {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    let center_char = focus_needles.iter().find_map(|n| {
+        let lower = text.to_ascii_lowercase();
+        lower
+            .find(n)
+            .map(|pos| text[..pos].chars().count() + n.len() / 2)
+    });
+    let mut cap = chars.len().min(max_tokens.saturating_mul(4).max(1));
+    while cap > 0 {
+        let (start_c, end_c) = if let Some(center) = center_char {
+            let start = center
+                .saturating_sub(cap / 2)
+                .min(chars.len().saturating_sub(cap));
+            (start, (start + cap).min(chars.len()))
+        } else {
+            (0, cap.min(chars.len()))
+        };
+        let cand: String = chars[start_c..end_c].iter().collect();
+        if estimate_model_tokens(&cand) <= max_tokens {
+            return cand;
+        }
+        let next_cap = if cap > 16 { cap * 3 / 4 } else { cap - 1 };
+        cap = next_cap.min(cap - 1);
+    }
+    String::new()
+}
+
 pub fn format_match_centered_excerpt(
     content: &str,
     query: &str,
@@ -2961,11 +3062,7 @@ pub fn format_match_centered_excerpt(
     let header_tokens = header_line.map(estimate_model_tokens).unwrap_or(0);
     if header_tokens >= max_tokens {
         return match header_line {
-            Some(h) => {
-                // Keep header tightly bounded to max_tokens chars*3 when budget is smaller than header.
-                let char_cap = max_tokens.saturating_mul(3).max(1);
-                h.chars().take(char_cap).collect()
-            }
+            Some(h) => trim_str_to_model_tokens(h, max_tokens, &[]),
             None => String::new(),
         };
     }
@@ -2977,24 +3074,49 @@ pub fn format_match_centered_excerpt(
         .map(|l| estimate_model_tokens(l).max(1))
         .collect();
     let total_body_toks: usize = line_tok_counts.iter().sum();
-    if total_body_toks <= body_budget {
+    if total_body_toks <= body_budget && estimate_model_tokens(content) <= max_tokens {
         return content.to_string();
     }
 
-    // Collect lowercase query + explicit symbol terms for line scoring.
+    // Collect lowercase query + explicit symbol terms for specificity-weighted line scoring.
     let (_, mut needles) = crate::reranker::extract_boundary_tokens(query);
     for s in symbols {
         needles.insert(s.to_ascii_lowercase());
     }
     needles.retain(|t| t.len() >= 2);
+    let mut weighted_needles: Vec<(String, usize)> = needles
+        .iter()
+        .map(|n| {
+            let mut w = excerpt_needle_weight(n);
+            if symbols.iter().any(|s| s.eq_ignore_ascii_case(n)) {
+                w = w.max(4);
+            }
+            (n.clone(), w)
+        })
+        .collect();
+    weighted_needles.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let focus_needles: Vec<String> = weighted_needles
+        .iter()
+        .filter(|(_, w)| *w > 0)
+        .map(|(n, _)| n.clone())
+        .collect();
 
-    // Find best matching line (deterministic tie-break: earliest line).
+    // Find best matching line by rarity-weighted score (tie-break: unique hits, then earliest line).
     let mut best_line_idx: Option<usize> = None;
+    let mut best_score = 0usize;
     let mut best_hits = 0usize;
     for (idx, line) in body_lines.iter().enumerate() {
         let (_, line_toks) = crate::reranker::extract_boundary_tokens(line);
-        let hits = needles.iter().filter(|n| line_toks.contains(*n)).count();
-        if hits > best_hits {
+        let mut score = 0usize;
+        let mut hits = 0usize;
+        for (n, w) in &weighted_needles {
+            if line_toks.contains(n) {
+                hits += 1;
+                score += *w;
+            }
+        }
+        if score > best_score || (score == best_score && score == 0 && hits > best_hits) {
+            best_score = score;
             best_hits = hits;
             best_line_idx = Some(idx);
         }
@@ -3040,26 +3162,44 @@ pub fn format_match_centered_excerpt(
         (0, hi)
     };
 
-    if start_line > 0 {
+    let ellipsis_toks = estimate_model_tokens("...");
+    let reserve_lead = if start_line > 0 { ellipsis_toks } else { 0 };
+    let reserve_trail = if end_line + 1 < body_lines.len() {
+        ellipsis_toks
+    } else {
+        0
+    };
+    let mut remaining = body_budget.saturating_sub(reserve_lead + reserve_trail);
+    if start_line > 0 && remaining > 0 {
         out_lines.push("...".to_string());
     }
-    let mut remaining = body_budget;
     for line in &body_lines[start_line..=end_line] {
         let line_toks = estimate_model_tokens(line).max(1);
         if line_toks <= remaining {
             out_lines.push((*line).to_string());
             remaining = remaining.saturating_sub(line_toks);
         } else {
-            // Center oversized line around the first matched needle so target identifiers survive.
+            // Center oversized line around the highest-specificity matched needle,
+            // then strictly enforce `estimate_model_tokens(snippet) <= remaining`.
             let words: Vec<&str> = line.split_whitespace().collect();
-            if words.is_empty() {
+            if words.is_empty() || remaining == 0 {
                 break;
             }
             let take = remaining.max(1).min(words.len());
-            let match_idx = words.iter().position(|w| {
-                let (_, toks) = crate::reranker::extract_boundary_tokens(w);
-                needles.iter().any(|n| toks.contains(n))
-            });
+            let match_idx = focus_needles
+                .iter()
+                .find_map(|n| {
+                    words.iter().position(|w| {
+                        let (_, toks) = crate::reranker::extract_boundary_tokens(w);
+                        toks.contains(n)
+                    })
+                })
+                .or_else(|| {
+                    words.iter().position(|w| {
+                        let (_, toks) = crate::reranker::extract_boundary_tokens(w);
+                        needles.iter().any(|n| toks.contains(n))
+                    })
+                });
             let start_w = match match_idx {
                 Some(idx) => idx
                     .saturating_sub(take / 2)
@@ -3070,35 +3210,25 @@ pub fn format_match_centered_excerpt(
             let prefix = if start_w > 0 { "... " } else { "" };
             let suffix = if end_w < words.len() { " ..." } else { "" };
             let mut snippet = format!("{prefix}{}{suffix}", words[start_w..end_w].join(" "));
-            // If even the word slice exceeds remaining model tokens, trim cleanly on char boundary.
-            if estimate_model_tokens(&snippet) > remaining.max(1)
-                && snippet.len() > remaining.saturating_mul(4)
-            {
-                let char_cap = remaining.saturating_mul(3).max(1);
-                if let Some(m) = needles.iter().find_map(|n| {
-                    let lower = line.to_ascii_lowercase();
-                    lower.find(n).map(|pos| (pos, n.len()))
-                }) {
-                    let chars: Vec<char> = line.chars().collect();
-                    let center = line[..m.0].chars().count();
-                    let start_c = center
-                        .saturating_sub(char_cap / 2)
-                        .min(chars.len().saturating_sub(char_cap));
-                    let end_c = (start_c + char_cap).min(chars.len());
-                    snippet = chars[start_c..end_c].iter().collect();
-                } else {
-                    snippet = snippet.chars().take(char_cap).collect();
-                }
+            if estimate_model_tokens(&snippet) > remaining {
+                snippet = trim_str_to_model_tokens(line, remaining, &focus_needles);
             }
-            out_lines.push(snippet);
+            if !snippet.is_empty() {
+                out_lines.push(snippet);
+            }
             break;
         }
     }
-    if end_line + 1 < body_lines.len() {
+    if end_line + 1 < body_lines.len() && reserve_trail > 0 && remaining > 0 {
         out_lines.push("...".to_string());
     }
 
-    out_lines.join("\n")
+    let mut out = out_lines.join("\n");
+    // Hard invariant: never exceed `max_tokens` even with dense code/LaTeX or newline tokens.
+    if estimate_model_tokens(&out) > max_tokens {
+        out = trim_str_to_model_tokens(&out, max_tokens, &focus_needles);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -3158,6 +3288,33 @@ mod tests {
             exec.resolve_authorized_active_head(&stale_repo1).unwrap(),
             None,
             "cross-repo successor must NOT be hinted even when both repos are authorized"
+        );
+    }
+
+    #[test]
+    fn match_centered_excerpt_enforces_hard_token_cap_on_dense_code_and_prefers_rare_symbol() {
+        // Dense LaTeX / Rust line (< 4 bytes/token) must never exceed max_tokens.
+        let dense_latex = "x_{i,j}::f<T>(a[k],b[m])+".repeat(40);
+        let excerpt = format_match_centered_excerpt(&dense_latex, "f", &[], 32);
+        let est = estimate_model_tokens(&excerpt);
+        assert!(est <= 32, "expected <= 32 tokens for dense line, got {est}");
+        assert!(!excerpt.is_empty());
+
+        // Single line containing rare identifier beats earlier line matching 3 common stopwords.
+        let pad = "filler padding line with extra text here\n".repeat(12);
+        let doc = format!(
+            "file: src/train.rs\nthe and for with from that\n{pad}pub const symbol_loss_weight: f32 = 2.5;\n{pad}"
+        );
+        let focused =
+            format_match_centered_excerpt(&doc, "what is the symbol_loss_weight for that", &[], 48);
+        assert!(
+            focused.contains("symbol_loss_weight"),
+            "expected rare symbol line to win, got: {focused}"
+        );
+        assert!(
+            estimate_model_tokens(&focused) <= 48,
+            "expected <= 48 tokens, got {}",
+            estimate_model_tokens(&focused)
         );
     }
 }

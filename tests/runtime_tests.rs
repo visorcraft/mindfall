@@ -2176,11 +2176,13 @@ fn mindfall_runtime_budgets_aggregate_code_evidence_before_register_and_ingest()
             })
             .unwrap();
     }
+    // Use a tight 700-token window so Stage-3 tail shedding triggers cleanly even with
+    // `format_match_centered_excerpt` strictly obeying per-hit token caps.
     let backend = WindowedScriptedBackend {
         inner: ScriptedLlamaBackend::from_script(
             "<mem_query mode=\"hybrid\" limit=\"5\">special</mem_query> Answer [mem:1] and [mem:5].",
         ),
-        win: 2048,
+        win: 700,
     };
     let mut rt = MindfallRuntime::new(
         store,
@@ -2196,8 +2198,8 @@ fn mindfall_runtime_budgets_aggregate_code_evidence_before_register_and_ingest()
     let xml = &out.events[0].injected_xml;
     assert!(xml.starts_with("<mem_result ") && xml.ends_with("</mem_result>"));
     assert!(
-        estimate_model_tokens(xml) < 2048,
-        "injected XML must fit inside 2048-token window (got {})",
+        estimate_model_tokens(xml) < 700,
+        "injected XML must fit inside 700-token window (got {})",
         estimate_model_tokens(xml)
     );
     // Evidence map must match the exact retained hits in outcome.
