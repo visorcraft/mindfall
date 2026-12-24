@@ -11562,8 +11562,85 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
 
         a_def = p57.build_arg_parser().parse_args(["--output-dir", "/tmp/x"])
         a_u = p57.build_arg_parser().parse_args(["--output-dir", "/tmp/x", "--suite2-pack-order", "u_shape"])
+        a_r0 = p57.build_arg_parser().parse_args(["--output-dir", "/tmp/x", "--suite2-pack-order", "u_shape_r0_first"])
         self.assertEqual(a_def.suite2_pack_order, "forward")
         self.assertEqual(a_u.suite2_pack_order, "u_shape")
+        self.assertEqual(a_r0.suite2_pack_order, "u_shape_r0_first")
+
+        # Wave 13: u_shape_r0_first keeps rank #1 at position 0 while placing #2/#3 at the end.
+        expected_r0 = {
+            1: [0],
+            2: [0, 1],
+            3: [0, 2, 1],
+            4: [0, 2, 3, 1],
+            5: [0, 2, 4, 3, 1],
+            8: [0, 2, 4, 6, 7, 5, 3, 1],
+        }
+        for n, exp in expected_r0.items():
+            seq = [{"id": i, "score": float(n - i), "content": f"tok{i}"} for i in range(n)]
+            got = [h["id"] for h in p57._reorder_packed_hits(seq, "u_shape_r0_first")]
+            self.assertEqual(got, exp)
+            self.assertEqual(p57._select_top_scored_hit(p57._reorder_packed_hits(seq, "u_shape_r0_first"))["id"], 0)
+
+        packed_r0 = p57._pack_evidence_hits_within_budget(
+            hits, _WS(), mode="hybrid", query="q", max_doc_tokens=16, use_chat_template=False, pack_order="u_shape_r0_first"
+        )
+        self.assertEqual(packed_r0["retained_hit_ids"][0], 101)
+        self.assertEqual(p57._select_top_scored_hit(packed_r0["retained_hits"])["id"], 101)
+
+    def test_trainer_apply_pack_order_to_doc_and_cli(self) -> None:
+        """Wave 13 unit test: training-time doc pack-order augmentation mirrors eval order and fails closed."""
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("torch not installed")
+        import train_approach2_mongrel_kv_lora as tr
+
+        def _make_doc(n: int) -> str:
+            body = "\n".join(f"[mem:{i}] fact_{i} [/mem:{i}]" for i in range(n))
+            return f'<mem_result op="query" mode="hybrid" count="{n}">\n{body}\n</mem_result>'
+
+        doc8 = _make_doc(8)
+        same, changed = tr.apply_pack_order_to_doc(doc8, "forward")
+        self.assertFalse(changed)
+        self.assertEqual(same, doc8)
+
+        u_doc, changed_u = tr.apply_pack_order_to_doc(doc8, "u_shape")
+        self.assertTrue(changed_u)
+        self.assertEqual(
+            [mid for mid, _ in tr._split_mem_result_blocks(u_doc)],
+            ["1", "3", "5", "7", "6", "4", "2", "0"],
+        )
+
+        r0_doc, changed_r0 = tr.apply_pack_order_to_doc(doc8, "u_shape_r0_first")
+        self.assertTrue(changed_r0)
+        self.assertEqual(
+            [mid for mid, _ in tr._split_mem_result_blocks(r0_doc)],
+            ["0", "2", "4", "6", "7", "5", "3", "1"],
+        )
+
+        # Single-block no-op
+        doc1 = _make_doc(1)
+        s1, c1 = tr.apply_pack_order_to_doc(doc1, "u_shape")
+        self.assertFalse(c1)
+        self.assertEqual(s1, doc1)
+
+        # Multi-envelope fails closed
+        multi = _make_doc(2) + "\n" + _make_doc(2)
+        sm, cm = tr.apply_pack_order_to_doc(multi, "u_shape")
+        self.assertFalse(cm)
+        self.assertEqual(sm, multi)
+
+        # CLI defaults and explicit overrides
+        a_def = tr.build_arg_parser().parse_args(["--output-dir", "/tmp/y"])
+        self.assertEqual(a_def.doc_pack_order, "forward")
+        self.assertIsNone(a_def.doc_pack_order_prob)
+        a_u = tr.build_arg_parser().parse_args(["--output-dir", "/tmp/y", "--doc-pack-order", "u_shape"])
+        self.assertEqual(a_u.doc_pack_order, "u_shape")
+        self.assertIsNone(a_u.doc_pack_order_prob)
+        a_p = tr.build_arg_parser().parse_args(["--output-dir", "/tmp/y", "--doc-pack-order", "u_shape_r0_first", "--doc-pack-order-prob", "0.65"])
+        self.assertEqual(a_p.doc_pack_order, "u_shape_r0_first")
+        self.assertAlmostEqual(a_p.doc_pack_order_prob, 0.65)
 
     def test_position0_banned_prefix_and_verbose_preamble_cli_flag(self) -> None:
         """Wave 10 unit test: length-1 prefix bans at gen_ids == [] and p57 CLI flag defaults False."""

@@ -1088,8 +1088,15 @@ def _reorder_packed_hits(
             out.append(items[odd_idx])
             odd_idx -= 2
         return out
+    if pack_order == "u_shape_r0_first":
+        out = [items[i] for i in range(0, len(items), 2)]
+        odd_idx = len(items) - 1 if (len(items) % 2 == 0) else len(items) - 2
+        while odd_idx >= 1:
+            out.append(items[odd_idx])
+            odd_idx -= 2
+        return out
     raise ValueError(
-        f"pack_order must be one of forward|boundary_last|u_shape, got {pack_order!r}"
+        f"pack_order must be one of forward|boundary_last|u_shape|u_shape_r0_first, got {pack_order!r}"
     )
 
 
@@ -1122,9 +1129,9 @@ def _pack_evidence_hits_within_budget(
     When `pack_order != 'forward'`, hits are truncated/compacted in retrieval-rank order first
     and reordered only *after* budget fitting so rank-1 is never dropped or chopped at the tail.
     """
-    if pack_order not in ("forward", "boundary_last", "u_shape"):
+    if pack_order not in ("forward", "boundary_last", "u_shape", "u_shape_r0_first"):
         raise ValueError(
-            f"pack_order must be one of forward|boundary_last|u_shape, got {pack_order!r}"
+            f"pack_order must be one of forward|boundary_last|u_shape|u_shape_r0_first, got {pack_order!r}"
         )
     orig_ids = [h.get("id") for h in hits]
     if not hits:
@@ -2232,8 +2239,8 @@ def _run_locked_120_suite(
     seed: int = 42,
     report_provenance: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    if pack_order not in ("forward", "boundary_last", "u_shape"):
-        raise ValueError(f"pack_order must be one of forward|boundary_last|u_shape, got {pack_order!r}")
+    if pack_order not in ("forward", "boundary_last", "u_shape", "u_shape_r0_first"):
+        raise ValueError(f"pack_order must be one of forward|boundary_last|u_shape|u_shape_r0_first, got {pack_order!r}")
     resolved_scopes: List[str] = []
     for raw_sk in (suite2_scopes if suite2_scopes else [scope_name]):
         s_key = str(raw_sk).strip()
@@ -3778,7 +3785,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite2-span-trie-bias", type=float, default=0.0, help="Opt-in AuthorizedSpanTrie conditional next-token literal bias strength (0.0 disables)")
     p.add_argument("--suite2-span-trie-all-arms", action="store_true", help="Apply --suite2-span-trie-bias to prompt_text_rag as well as MongrelKV arms (default off for historical reproducibility)")
     p.add_argument("--max-new-tokens-by-domain", action="append", default=[], help="Repeatable per-domain Suite 2 max_new_tokens override, e.g. --max-new-tokens-by-domain memoryagentbench_locked_eval=512")
-    p.add_argument("--suite2-pack-order", choices=("forward", "boundary_last", "u_shape"), default="forward", help="Reorder retained Suite 2 hits *after* Gemma-4 token-budget packing (preserves rank-1 and literal-reader selection)")
+    p.add_argument("--suite2-pack-order", choices=("forward", "boundary_last", "u_shape", "u_shape_r0_first"), default="forward", help="Reorder retained Suite 2 hits *after* Gemma-4 token-budget packing (preserves rank-1 and literal-reader selection)")
     p.add_argument("--suite2-max-examples", type=int, default=0, help="Optional cap on Suite 2 queries (0 = all)")
     p.add_argument("--suite2-checkpoint-every", type=int, default=20, help="Write atomic partial report/traces every N queries (0 disables)")
     p.add_argument("--suite2-hf-oracle", action="store_true", help="Add native HF model.generate parity oracle arm in Suite 2")

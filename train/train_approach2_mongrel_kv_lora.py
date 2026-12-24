@@ -1160,6 +1160,56 @@ def apply_distractor_page_dropout(
     return joined, dropped
 
 
+def apply_pack_order_to_doc(doc_txt: str, pack_order: str) -> Tuple[str, bool]:
+    """Reorder `[mem:ID]` blocks inside a packed `<mem_result>` document to match eval pack order.
+
+    Permutations mirror `approach2_p57_dual_channel._reorder_packed_hits`:
+    - `forward`: no-op.
+    - `u_shape`: odds ascending (`1, 3, 5, ...`), then evens descending (`..., 2, 0`).
+    - `u_shape_r0_first`: evens ascending (`0, 2, 4, ...`), then odds descending (`..., 3, 1`).
+    Fails closed (`return doc_txt, False`) on multi-envelope docs or < 2 blocks.
+    """
+    if pack_order not in ("forward", "u_shape", "u_shape_r0_first"):
+        raise ValueError(
+            f"pack_order must be one of forward|u_shape|u_shape_r0_first, got {pack_order!r}"
+        )
+    if not doc_txt or pack_order == "forward":
+        return doc_txt, False
+    blocks = _split_mem_result_blocks(doc_txt)
+    if len(blocks) < 2:
+        return doc_txt, False
+    if "<mem_result" in doc_txt.lower():
+        spans = find_mem_result_char_spans(doc_txt)
+        if len(spans) > 1:
+            return doc_txt, False
+    else:
+        spans = []
+
+    n = len(blocks)
+    if pack_order == "u_shape":
+        order = list(range(1, n, 2)) + list(range(n - 2 if (n % 2 == 0) else n - 1, -1, -2))
+    else:
+        order = list(range(0, n, 2)) + list(range(n - 1 if (n % 2 == 0) else n - 2, 0, -2))
+    reordered = [blocks[i][1] for i in order]
+    orig = [blk for _, blk in blocks]
+    if reordered == orig:
+        return doc_txt, False
+
+    joined = "\n".join(reordered)
+    if "<mem_result" in doc_txt.lower():
+        if spans:
+            s0, e0 = spans[0]
+            env = doc_txt[s0:e0]
+            gt = env.find(">")
+            close_pos = env.lower().rfind("</mem_result>")
+            if gt >= 0 and close_pos > gt:
+                prefix = doc_txt[:s0] + env[: gt + 1]
+                suffix = env[close_pos:] + doc_txt[e0:]
+                return f"{prefix}\n{joined}\n{suffix}", True
+        return f'<mem_result count="{len(reordered)}">\n{joined}\n</mem_result>', True
+    return joined, True
+
+
 def _sample_irrelevant_authorized_doc(
     examples: Sequence[Dict[str, Any]],
     cur_idx: int,
@@ -1734,6 +1784,15 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     short_qa_eos_weight = float(getattr(args, "short_qa_eos_weight", 0.0) or 0.0)
     long_ans_anti_eos_weight = float(getattr(args, "long_ans_anti_eos_weight", 0.0) or 0.0)
     distractor_page_dropout_prob = float(getattr(args, "distractor_page_dropout_prob", 0.0) or 0.0)
+    doc_pack_order = str(getattr(args, "doc_pack_order", "forward") or "forward")
+    raw_pack_prob = getattr(args, "doc_pack_order_prob", None)
+    if doc_pack_order not in ("forward", "u_shape", "u_shape_r0_first"):
+        raise ValueError(f"--doc-pack-order must be one of forward|u_shape|u_shape_r0_first (got {doc_pack_order!r})")
+    doc_pack_order_prob = (
+        (1.0 if doc_pack_order != "forward" else 0.0) if raw_pack_prob is None else float(raw_pack_prob)
+    )
+    if not math.isfinite(doc_pack_order_prob) or not (0.0 <= doc_pack_order_prob <= 1.0):
+        raise ValueError(f"--doc-pack-order-prob must be in [0, 1] (got {doc_pack_order_prob!r})")
     if not math.isfinite(external_rag_plain_doc_prob) or not (0.0 <= external_rag_plain_doc_prob <= 1.0):
         raise ValueError(f"--external-rag-plain-doc-prob must be in [0, 1] (got {external_rag_plain_doc_prob!r})")
     if not math.isfinite(anti_echo_weight) or anti_echo_weight < 0.0:
@@ -1882,6 +1941,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     long_ans_anti_eos_applied = 0
     distractor_dropout_applied = 0
     distractor_blocks_dropped = 0
+    doc_pack_order_applied = 0
 
     trainable_params = [p for p in peft_model.parameters() if p.requires_grad]
     if not trainable_params:
@@ -2053,6 +2113,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             safe_doc = dropped_doc
                             distractor_dropout_applied += 1
                             distractor_blocks_dropped += n_dropped
+                    if doc_pack_order != "forward" and doc_pack_order_prob > 0.0 and rng.random() < doc_pack_order_prob:
+                        reordered_doc, did_reorder = apply_pack_order_to_doc(safe_doc, doc_pack_order)
+                        if did_reorder and _all_cited_ids_retained(reordered_doc, ex["answer"]):
+                            safe_doc = reordered_doc
+                            doc_pack_order_applied += 1
                     doc_for_prompt = safe_doc
                     if external_rag_plain_doc_prob > 0.0 and rng.random() < external_rag_plain_doc_prob:
                         stripped_doc = _strip_mem_result_envelope(safe_doc)
@@ -2725,6 +2790,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "short_qa_eos_weight": short_qa_eos_weight,
         "long_ans_anti_eos_weight": long_ans_anti_eos_weight,
         "distractor_page_dropout_prob": distractor_page_dropout_prob,
+        "doc_pack_order": doc_pack_order,
+        "doc_pack_order_prob": doc_pack_order_prob,
         "concise_answer_targets": concise_answer_targets,
         "concise_target_upsample": concise_target_upsample,
         "concise_targets_applied": concise_targets_applied,
@@ -2741,6 +2808,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "long_ans_anti_eos_applied": long_ans_anti_eos_applied,
         "distractor_dropout_applied": distractor_dropout_applied,
         "distractor_blocks_dropped": distractor_blocks_dropped,
+        "doc_pack_order_applied": doc_pack_order_applied,
         "sec_per_valid_microbatch": round((time.time() - t_start) / float(max(1, total_valid_microbatches)), 4),
         **init_adapter_meta,
         **teacher_adapter_meta,
@@ -2914,6 +2982,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--short-qa-eos-weight", type=float, default=0.0, help="Wave 9 T2 UL weight suppressing top-8 non-EOS continuations at final EOS on short gold answers (1..20 words) when p(EOS) < 0.5 (default 0.0)")
     p.add_argument("--long-ans-anti-eos-weight", type=float, default=0.0, help="Wave 9 T2 UL weight suppressing interior EOS on long gold answers (>=200 words) (default 0.0)")
     p.add_argument("--distractor-page-dropout-prob", type=float, default=0.0, help="Wave 9 T3 probability of dropping each uncited distractor [mem:ID] block on answerable training docs (default 0.0)")
+    p.add_argument("--doc-pack-order", choices=("forward", "u_shape", "u_shape_r0_first"), default="forward", help="Wave 13 opt-in: reorder [mem:ID] blocks in training docs to match eval pack order (default forward)")
+    p.add_argument("--doc-pack-order-prob", type=float, default=None, help="Wave 13 opt-in: probability of applying --doc-pack-order per example (default: 1.0 when non-forward, else 0.0)")
     p.add_argument("--concise-answer-targets", action="store_true", default=False, help="Wave 10 opt-in: rewrite verbose SFT preambles (According to / Resolving conflicting facts) into canonical [mem:ID] <answer> during MongrelKV SFT only")
     p.add_argument("--concise-target-upsample", type=int, default=1, help="Wave 10 opt-in: repeat rewritten concise preamble rows N times (1..8, default 1) so short warm-starts override learned preamble reflexes")
     p.add_argument("--extra-sft-jsonl", action="append", default=[], help="Wave 10B opt-in: append verified standalone SFT JSONL slice (e.g. build_multidoc_conflict_slice.py output); fails closed if missing/empty")
