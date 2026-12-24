@@ -821,6 +821,7 @@ fn tier1_signed_cartridge_and_cli_hmac_fail_closed() {
         payload_reference: "ps1".into(),
         checksum: combined_checksum,
         manifest_hmac_hex: None,
+        ..Default::default()
     };
     man.sign_hmac(key).unwrap();
     store

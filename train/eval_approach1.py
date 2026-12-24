@@ -1425,11 +1425,19 @@ DEFAULT_MINDFALL_SYSTEM_PROMPT = (
 )
 
 
+EVAL_FAMILY = "bolt"
+EVAL_REASONING_EFFORT: Optional[str] = None
+EVAL_CONTRACT: Optional[Dict[str, Any]] = None
+EVAL_CONTRACT_PATH: Optional[str] = None
+
+
 def build_hf_generator(
     model_path: str,
     max_new_tokens: int,
     bf16: bool,
     adapter_path: Optional[str] = None,
+    family: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
 ):
     import torch
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
@@ -1442,6 +1450,35 @@ def build_hf_generator(
     ):
         tok_src = adapter_path
     tokenizer = AutoTokenizer.from_pretrained(tok_src, use_fast=True)
+    try:
+        from train_approach1_lora import (
+            FAIL_CLOSED_THINKING_FAMILIES,
+            apply_contract_token_policy,
+            contract_fixture_renderer,
+            resolve_generation_pad_token_id,
+            verify_family_contract_fixtures,
+        )
+    except ImportError:  # pragma: no cover - path fallback for direct script runs
+        import sys as _sys
+
+        _sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from train_approach1_lora import (
+            FAIL_CLOSED_THINKING_FAMILIES,
+            apply_contract_token_policy,
+            contract_fixture_renderer,
+            resolve_generation_pad_token_id,
+            verify_family_contract_fixtures,
+        )
+    policy = apply_contract_token_policy(tokenizer, EVAL_CONTRACT)
+    if EVAL_CONTRACT is not None and EVAL_CONTRACT_PATH is not None:
+        verify_family_contract_fixtures(
+            EVAL_CONTRACT_PATH,
+            contract_fixture_renderer(
+                tokenizer,
+                family=str(family or EVAL_FAMILY),
+                reasoning_effort=EVAL_REASONING_EFFORT,
+            ),
+        )
     cfg = AutoConfig.from_pretrained(model_path)
     arch_list = getattr(cfg, "architectures", None) or []
     dtype = torch.bfloat16 if (bf16 and device == "cuda") else torch.float32
@@ -1470,35 +1507,49 @@ def build_hf_generator(
         msgs.append({"role": "user", "content": user_query})
         if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
             try:
-                return str(
-                    tokenizer.apply_chat_template(
-                        msgs,
-                        tokenize=False,
-                        add_generation_prompt=True,
-                        enable_thinking=False,
-                    )
+                from train_approach1_lora import apply_chat_template_thinking_off
+            except ImportError:  # pragma: no cover - path fallback for direct script runs
+                import sys as _sys
+
+                _sys.path.insert(0, str(Path(__file__).resolve().parent))
+                from train_approach1_lora import apply_chat_template_thinking_off
+            return str(
+                apply_chat_template_thinking_off(
+                    tokenizer,
+                    msgs,
+                    add_generation_prompt=True,
+                    family=str(family or EVAL_FAMILY),
+                    enable_thinking=False,
+                    reasoning_effort=(
+                        reasoning_effort if reasoning_effort is not None else EVAL_REASONING_EFFORT
+                    ),
                 )
-            except TypeError:
-                return str(
-                    tokenizer.apply_chat_template(
-                        msgs, tokenize=False, add_generation_prompt=True
-                    )
-                )
+            )
+        if str(family or EVAL_FAMILY) in FAIL_CLOSED_THINKING_FAMILIES:
+            raise ValueError(
+                f"family '{family or EVAL_FAMILY}' requires a pinned chat template; refusing "
+                "to fall back to ChatML (Cascade is tekken, not ChatML)"
+            )
         return f"<|im_start|>user\n{user_query}<|im_end|>\n<|im_start|>assistant\n"
 
     def generate(prompt_text: str) -> str:
-        inputs = tokenizer(prompt_text, return_tensors="pt").to(device)
+        inputs = tokenizer(
+            prompt_text,
+            return_tensors="pt",
+            add_special_tokens=bool(policy["add_special_tokens"]),
+        ).to(device)
         gen_kwargs: Dict[str, Any] = {
             "max_new_tokens": max_new_tokens,
             "do_sample": False,
-            "pad_token_id": tokenizer.eos_token_id,
+            "pad_token_id": resolve_generation_pad_token_id(tokenizer, policy),
         }
+        stop_strings = list((EVAL_CONTRACT or {}).get("stop") or ["</mem_query>"])
         with torch.no_grad():
             try:
-                # Stop immediately when </mem_query> closes so closed-loop latency isn't inflated
+                # Stop on the recorded contract stop list (family EOS / turn closer included)
                 out = model.generate(
                     **inputs,
-                    stop_strings=["</mem_query>"],
+                    stop_strings=stop_strings,
                     tokenizer=tokenizer,
                     **gen_kwargs,
                 )
@@ -1564,8 +1615,82 @@ def main() -> None:
         help="Offline mode only: allow duplicate or missing prediction IDs instead of failing closed",
     )
     p.add_argument("--bf16", action="store_true", default=True)
+    p.add_argument(
+        "--synthetic-smoke",
+        action="store_true",
+        help="Skip live tokenizer / contract-fixture verification (offline smoke runs)",
+    )
     p.add_argument("--out-dir", type=str, required=True)
+    p.add_argument(
+        "--model-preset",
+        type=str,
+        default=None,
+        help="Explicit model preset (cascade-3-30b-a3b / qwen4-35b-a3b must be explicit)",
+    )
+    p.add_argument(
+        "--family-contract",
+        type=str,
+        default=None,
+        help="Recorded serving-contract JSON; required for Cascade 3 / Qwen4",
+    )
     args = p.parse_args()
+
+    global EVAL_FAMILY, EVAL_REASONING_EFFORT, EVAL_CONTRACT, EVAL_CONTRACT_PATH
+    try:
+        from train_approach1_lora import (
+            FAIL_CLOSED_THINKING_FAMILIES,
+            assert_contract_matches_family,
+            contract_fixture_renderer,
+            detect_model_family,
+            load_family_contract,
+            preset_family,
+            verify_family_contract_fixtures,
+        )
+    except ImportError:  # pragma: no cover - path fallback for direct script runs
+        import sys as _sys
+
+        _sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from train_approach1_lora import (
+            FAIL_CLOSED_THINKING_FAMILIES,
+            assert_contract_matches_family,
+            contract_fixture_renderer,
+            detect_model_family,
+            load_family_contract,
+            preset_family,
+            verify_family_contract_fixtures,
+        )
+
+    if args.model_preset:
+        EVAL_FAMILY = str(preset_family(args.model_preset))
+    else:
+        detected_family = detect_model_family(args.model)
+        if detected_family is not None:
+            raise ValueError(
+                f"--model {args.model!r} targets family '{detected_family}'; pass an explicit "
+                "--model-preset (no silent Bolt fall-back)"
+            )
+        EVAL_FAMILY = "bolt"
+    if not args.family_contract:
+        if EVAL_FAMILY in FAIL_CLOSED_THINKING_FAMILIES:
+            raise ValueError(
+                f"--family-contract is required for family '{EVAL_FAMILY}'; "
+                "there is no default contract path"
+            )
+    else:
+        EVAL_CONTRACT = load_family_contract(args.family_contract)
+        assert_contract_matches_family(EVAL_CONTRACT, EVAL_FAMILY)
+        EVAL_CONTRACT_PATH = str(args.family_contract)
+        EVAL_REASONING_EFFORT = EVAL_CONTRACT.get("reasoning_effort")
+        if not args.synthetic_smoke:
+            from transformers import AutoTokenizer
+
+            _tok = AutoTokenizer.from_pretrained(args.model, use_fast=True)
+            verify_family_contract_fixtures(
+                args.family_contract,
+                contract_fixture_renderer(
+                    _tok, family=EVAL_FAMILY, reasoning_effort=EVAL_REASONING_EFFORT
+                ),
+            )
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)

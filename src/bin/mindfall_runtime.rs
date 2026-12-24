@@ -21,6 +21,7 @@ use mindfall::explore::{
     DEFAULT_EVIDENCE_TOKEN_BUDGET,
 };
 use mindfall::hierarchical_route::{route_authorized_shards, NamespaceShard, ShardRouteQuery};
+use mindfall::hybrid_state_page::{detect_hybrid_family, HybridFamily, MAX_HYBRID_PAGE_BYTES};
 use mindfall::ingest::{sync_repo_structural_with_edges, sync_repo_with_progress, IngestProgress};
 use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope, PartialRopeDeltaTable};
 use mindfall::ledger::TurnLedger;
@@ -36,6 +37,7 @@ use mindfall::memory_page::{
     MongrelKvLayerBlob, MongrelKvPageBlob, MongrelKvPageSession, PagePayload, PrefixKvCacheIndex,
     DEFAULT_DECODED_CACHE_BYTES,
 };
+use mindfall::model_family::{FamilyContract, ModelFamily};
 use mindfall::multimodal_evidence::{
     archive_multimodal_evidence, query_multimodal_evidence_filtered, MediaModality,
     MultimodalEvidenceInput,
@@ -57,12 +59,28 @@ use mindfall::working_set::WorkingSetBudget;
 use mongreldb_core::EmbeddingProvider;
 use sha2::{Digest, Sha256};
 
+/// Hard ceiling for `--max-hybrid-page-bytes` (256 MiB).
+const MAX_CLI_HYBRID_PAGE_BYTES: usize = 268_435_456;
+
 const DEFAULT_SYSTEM_PROMPT: &str = "You are Mindfall, a coding and reasoning assistant coupled directly to an in-process MongrelDB bi-temporal neural memory engine. Use native memory-control spans when needed:\n\
 - Query memory: <mem_query mode=\"hybrid|exact|as_of\" repo=\"...\" as_of=\"...\" prefix=\"...\">query</mem_query>\n\
 - Read returned context inside <mem_result>...</mem_result> and ground answers with [mem:<id>] citations.\n\
 - Persist new durable facts: <mem_write kind=\"symbol|diff|bug|note|summary\" symbol=\"...\">...</mem_write>\n\
 - Supersede outdated facts: <mem_supersede id=\"...\">...</mem_supersede>\n\
 - When no memory write is warranted (or information must not be stored), emit <mem_noop/>.";
+
+fn attach_family_contract(backend: TriPiBackend, cli: &CliArgs) -> TriPiBackend {
+    let Some(path) = cli.family_contract.as_deref() else {
+        return backend;
+    };
+    match FamilyContract::load(path) {
+        Ok(contract) => backend.with_family_contract(Some(contract)),
+        Err(e) => {
+            eprintln!("error: invalid --family-contract {}: {e}", path.display());
+            process::exit(2);
+        }
+    }
+}
 
 fn print_usage() {
     println!("mindfall_runtime {}", env!("CARGO_PKG_VERSION"));
@@ -145,6 +163,12 @@ fn print_usage() {
     );
     println!(
         "  --bench-kv-turn <MKKV_FILE> Run real end-to-end MindfallRuntime::run_turn_with_kv_page benchmark against --tripi-server"
+    );
+    println!(
+        "  --max-hybrid-page-bytes <BYTES>  Cap one hybrid-state page transport (1..=268435456; default: --family-contract max_hybrid_page_bytes)"
+    );
+    println!(
+        "  --capture-hybrid-state  Capture, verify, and publish one schema-2 hybrid-state page for --prompt (never generates an answer)"
     );
     println!("  --prompt-file <PATH>  Read query prompt text from file (for --bench-kv-turn)");
     println!(
@@ -306,6 +330,9 @@ fn print_usage() {
         "  --llama-endpoint <E>  Alias for --tripi-endpoint: chat (/v1/chat/completions, default) or completions"
     );
     println!(
+        "  --family-contract <PATH>  Load a recorded Cascade 3 / Qwen4 serving contract (no default path; rejected with --mcp)"
+    );
+    println!(
         "  --profile <NAME>      Optional TriPi profile label (e.g. nemotron-bolt-e4b-accel-spec)"
     );
     println!("  --n-ctx <N>           Context window size for llama-ffi (default: 4096)");
@@ -433,6 +460,13 @@ struct CliArgs {
     n_gpu_layers: i32,
     max_tokens_per_step: usize,
     repeat_penalty: Option<f32>,
+    family_contract: Option<PathBuf>,
+    /// Explicit `--max-hybrid-page-bytes` cap (1..=256 MiB).
+    max_hybrid_page_bytes: Option<usize>,
+    /// `--capture-hybrid-state`: capture + publish one page, never generate an answer.
+    capture_hybrid_state: bool,
+    /// Evidence/question separator taken from the loaded `--family-contract`.
+    hybrid_separator: Option<String>,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -559,6 +593,10 @@ where
         n_gpu_layers: 0,
         max_tokens_per_step: 512,
         repeat_penalty: None,
+        family_contract: None,
+        max_hybrid_page_bytes: None,
+        capture_hybrid_state: false,
+        hybrid_separator: None,
     };
 
     while let Some(flag) = args.next() {
@@ -719,6 +757,23 @@ where
                     .next()
                     .ok_or("--kv-page-dir requires a MemoryPageStore directory")?;
                 cli.kv_page_dir = Some(PathBuf::from(v));
+            }
+            "--max-hybrid-page-bytes" => {
+                let v = args
+                    .next()
+                    .ok_or("--max-hybrid-page-bytes requires a byte count")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --max-hybrid-page-bytes '{v}'"))?;
+                if n == 0 || n > MAX_CLI_HYBRID_PAGE_BYTES {
+                    return Err(format!(
+                        "--max-hybrid-page-bytes must be in 1..={MAX_CLI_HYBRID_PAGE_BYTES}"
+                    ));
+                }
+                cli.max_hybrid_page_bytes = Some(n);
+            }
+            "--capture-hybrid-state" => {
+                cli.capture_hybrid_state = true;
             }
             "--kv-expected-model-fp" => {
                 let v = args
@@ -1203,10 +1258,134 @@ where
                 }
                 cli.repeat_penalty = Some(rp);
             }
+            "--family-contract" => {
+                let v = args
+                    .next()
+                    .ok_or("--family-contract requires a JSON file path")?;
+                if v.trim().is_empty() {
+                    return Err("--family-contract cannot be empty".into());
+                }
+                cli.family_contract = Some(PathBuf::from(v));
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
+    if cli.mcp {
+        if cli.capture_hybrid_state {
+            return Err("--capture-hybrid-state cannot be combined with --mcp".into());
+        }
+        if cli.max_hybrid_page_bytes.is_some() {
+            return Err("--max-hybrid-page-bytes cannot be combined with --mcp".into());
+        }
+        if cli.family_contract.is_some() {
+            return Err("--family-contract cannot be combined with --mcp".into());
+        }
+    }
+    if cli.capture_hybrid_state && cli.serve.is_some() {
+        return Err("--capture-hybrid-state cannot be combined with --serve".into());
+    }
+    if let Some(ref path) = cli.family_contract {
+        if cli.mcp {
+            return Err("--family-contract cannot be combined with --mcp".into());
+        }
+        let contract = FamilyContract::load(path)
+            .map_err(|e| format!("invalid --family-contract '{}': {e}", path.display()))?;
+        let family = contract
+            .family()
+            .map_err(|e| format!("invalid --family-contract '{}': {e}", path.display()))?;
+        if cli.max_hybrid_page_bytes.is_none() && contract.max_hybrid_page_bytes > 0 {
+            let capped = contract
+                .max_hybrid_page_bytes
+                .min(MAX_CLI_HYBRID_PAGE_BYTES as u64);
+            cli.max_hybrid_page_bytes = Some(capped as usize);
+        }
+        cli.hybrid_separator = Some(contract.separator.clone());
+        if family.requires_family_contract() {
+            if cli.tripi_endpoint != TriPiServerEndpoint::ChatCompletions {
+                return Err(format!(
+                    "--family-contract family '{}' requires --tripi-endpoint chat (/v1/chat/completions); completions is rejected",
+                    family.as_str()
+                ));
+            }
+            if cli.tripi_cli.is_some() {
+                return Err(format!(
+                    "--family-contract family '{}' cannot be combined with --tripi-cli",
+                    family.as_str()
+                ));
+            }
+            if cli.llama_server.is_some() {
+                return Err(format!(
+                    "--family-contract family '{}' cannot be combined with --llama-server",
+                    family.as_str()
+                ));
+            }
+        }
+    }
     Ok(cli)
+}
+
+/// Family-aware summary of every schema-2 hybrid-state page in a page store.
+///
+/// Uses `MemoryPageStore::inspect_hybrid_page` (magic dispatch over `CHSP`/`MHSP`) and never
+/// touches Bolt `MKKV` pages.
+fn inspect_hybrid_pages(
+    ps: &MemoryPageStore,
+    contract: Option<&FamilyContract>,
+) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    let Ok(refs) = ps.list_manifest_refs() else {
+        return out;
+    };
+    let mut refs: Vec<String> = refs.into_iter().collect();
+    refs.sort();
+    for page_ref in refs {
+        let Ok(manifest) = ps.read_manifest(&page_ref) else {
+            continue;
+        };
+        if !manifest.is_composite() || manifest.hybrid_family().is_none() {
+            continue;
+        }
+        let mut entry = serde_json::json!({
+            "page_ref": page_ref,
+            "manifest_schema": manifest.manifest_schema,
+            "representation_kind": manifest.representation_kind,
+            "declared_family": manifest.hybrid_family().map(|f| f.as_str()),
+            "model_fingerprint": manifest.model_fingerprint,
+            "tokenizer_fingerprint": manifest.tokenizer_fingerprint,
+            "ordered_memory_ids": manifest
+                .ordered_revisions
+                .iter()
+                .map(|r| r.memory_id)
+                .collect::<Vec<_>>(),
+        });
+        match ps.inspect_hybrid_page(&page_ref) {
+            Ok(summary) => {
+                entry["family"] = serde_json::json!(summary.family.as_str());
+                entry["magic"] =
+                    serde_json::json!(String::from_utf8_lossy(&summary.family.magic()));
+                entry["n_pos"] = serde_json::json!(summary.n_pos);
+                entry["tmax"] = serde_json::json!(summary.tmax);
+                entry["prefix_token_sha256"] = serde_json::json!(summary.prefix_token_sha256_hex);
+                entry["ordered_memory_ids"] = serde_json::json!(summary.ordered_memory_ids);
+                entry["codec_verified"] = serde_json::json!(true);
+                // Null when no --family-contract was supplied: fingerprints are unverifiable.
+                entry["fingerprint_match"] = match contract {
+                    Some(c) => serde_json::json!(
+                        manifest.model_fingerprint == c.model_fingerprint
+                            && manifest.tokenizer_fingerprint == c.tokenizer_fingerprint
+                    ),
+                    None => serde_json::Value::Null,
+                };
+            }
+            Err(e) => {
+                entry["codec_verified"] = serde_json::json!(false);
+                entry["fingerprint_match"] = serde_json::json!(false);
+                entry["error"] = serde_json::json!(e.to_string());
+            }
+        }
+        out.push(entry);
+    }
+    out
 }
 
 fn parse_mkkv_scope_arg(s: &str) -> mindfall::Result<MongrelKvScope> {
@@ -1630,6 +1809,7 @@ fn run_bench_a2_e2e(
         payload_reference: "bench_p1".into(),
         checksum,
         manifest_hmac_hex: None,
+        ..Default::default()
     };
     store.stage_and_publish(
         &manifest,
@@ -1925,6 +2105,7 @@ fn run_bench_kv_turn(
         payload_reference: "kv_turn_p1".into(),
         checksum,
         manifest_hmac_hex: None,
+        ..Default::default()
     };
     page_store.stage_and_publish(
         &manifest,
@@ -2689,7 +2870,7 @@ fn run_repl_loop<B: LlamaBackend>(
         rt.reset_backend()?;
         rt.backend_mut()
             .set_chat_history(&chat_history, Some(&repl_conv_id));
-        let out = rt.run_turn(&flat_history)?;
+        let out = rt.run_turn_with_hybrid_routing(&flat_history)?;
         if show_trace {
             println!("{}", out.full_transcript);
         } else {
@@ -3080,7 +3261,7 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
                                 .set_chat_history(&chat_msgs, scoped_conv_id.as_deref());
                             cap_guard
                                 .0
-                                .run_turn(&flat_prompt)
+                                .run_turn_with_hybrid_routing(&flat_prompt)
                                 .map(|out| (out, cap_guard.0.backend().last_usage()))
                         };
                         if let Ok((ref out, _)) = res {
@@ -3325,6 +3506,76 @@ struct RuntimeKvAttachments {
 
 const DEFAULT_AUTO_KV_DECODED_CACHE_BYTES: usize = 512 * 1024 * 1024;
 
+/// Family-scoped hybrid-state route owned by a loaded serving contract, if any.
+fn hybrid_family_for_contract(contract: &FamilyContract) -> Option<HybridFamily> {
+    match contract.family().ok()? {
+        ModelFamily::Cascade3 => Some(HybridFamily::Cascade),
+        ModelFamily::Qwen4 => Some(HybridFamily::Qwen4),
+        ModelFamily::Bolt => None,
+    }
+}
+
+/// Attach an explicit `--kv-page` hybrid-state page.
+///
+/// The path must name a published `<page_ref>.lat` blob inside a `MemoryPageStore` directory;
+/// the sibling schema-2 manifest is validated against the page bytes, and a wrong-family page
+/// fails closed instead of silently degrading to the Approach 1 text path.
+fn build_hybrid_kv_page_attachment(
+    page_path: &PathBuf,
+    family: HybridFamily,
+    max_page_bytes: Option<usize>,
+) -> mindfall::Result<RuntimeKvAttachments> {
+    if page_path.extension().and_then(|e| e.to_str()) != Some("lat") {
+        return Err(mindfall::error::MindfallError::Validation(format!(
+            "--kv-page {} must name a published <page_ref>.lat hybrid-state blob",
+            page_path.display()
+        )));
+    }
+    let cap = u64::try_from(max_page_bytes.unwrap_or(MAX_HYBRID_PAGE_BYTES)).unwrap_or(u64::MAX);
+    let bytes = read_bounded_bytes(page_path, cap)?;
+    let page_family = detect_hybrid_family(&bytes)?;
+    if page_family != family {
+        return Err(mindfall::error::MindfallError::Validation(format!(
+            "--kv-page {} carries '{}' hybrid-state bytes but the serving contract route is '{}'",
+            page_path.display(),
+            page_family.as_str(),
+            family.as_str()
+        )));
+    }
+    let page_ref = page_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| {
+            mindfall::error::MindfallError::Validation(format!(
+                "--kv-page {} has no usable page reference file stem",
+                page_path.display()
+            ))
+        })?
+        .to_string();
+    let dir = page_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let page_store = Arc::new(MemoryPageStore::open(&dir)?);
+    let manifest = page_store.read_manifest(&page_ref)?;
+    manifest.validate_composite_schema()?;
+    if manifest.hybrid_family() != Some(family) {
+        return Err(mindfall::error::MindfallError::Validation(format!(
+            "--kv-page {page_ref} manifest representation_kind '{}' is not a '{}' hybrid-state page",
+            manifest.representation_kind,
+            family.as_str()
+        )));
+    }
+    mindfall::memory_page::verify_manifest_and_hybrid_blob(&manifest, &bytes)?;
+    Ok(RuntimeKvAttachments {
+        session: None,
+        page_store: Some(page_store),
+        page_ref: Some(page_ref),
+        _temp_guard: None,
+    })
+}
+
 fn build_runtime_kv_attachments(
     cli: &CliArgs,
     db_path: &std::path::Path,
@@ -3344,6 +3595,16 @@ fn build_runtime_kv_attachments(
         .as_deref()
         .map(|v| read_hmac_key_env("--page-hmac-key-env", v))
         .transpose()?;
+
+    if let (Some(page_path), Some(family)) = (
+        cli.kv_page.as_ref(),
+        cli.family_contract
+            .as_deref()
+            .and_then(|path| FamilyContract::load(path).ok())
+            .and_then(|contract| hybrid_family_for_contract(&contract)),
+    ) {
+        return build_hybrid_kv_page_attachment(page_path, family, cli.max_hybrid_page_bytes);
+    }
 
     if cli.kv_page.is_none() && cli.kv_page_dir.is_none() {
         if cli.tripi_server.is_some() {
@@ -3490,6 +3751,7 @@ fn build_runtime_kv_attachments(
         payload_reference: "cli_kv_page".into(),
         checksum,
         manifest_hmac_hex: None,
+        ..Default::default()
     };
     if let Some(ref key) = hmac_key {
         manifest.sign_hmac(key)?;
@@ -3525,10 +3787,85 @@ fn build_runtime_kv_attachments(
     })
 }
 
+fn run_hybrid_capture<B: LlamaBackend + 'static>(
+    cli: &CliArgs,
+    rt: &mut MindfallRuntime<B>,
+    kv_page_store: Option<Arc<MemoryPageStore>>,
+) -> mindfall::Result<()> {
+    let Some(path) = cli.family_contract.as_deref() else {
+        return Err(mindfall::error::MindfallError::Validation(
+            "--capture-hybrid-state requires --family-contract".into(),
+        ));
+    };
+    let contract = FamilyContract::load(path)?;
+    if contract.max_hybrid_page_bytes == 0 {
+        return Err(mindfall::error::MindfallError::Validation(
+            "--capture-hybrid-state requires a serving contract with a non-zero max_hybrid_page_bytes"
+                .into(),
+        ));
+    }
+    let Some(page_store) = kv_page_store else {
+        return Err(mindfall::error::MindfallError::Validation(
+            "--capture-hybrid-state requires --kv-page-dir".into(),
+        ));
+    };
+    let question = if let Some(ref pf) = cli.prompt_file {
+        let bytes = read_bounded_bytes(pf, MAX_BENCH_PROMPT_BYTES)?;
+        String::from_utf8(bytes).map_err(|e| {
+            mindfall::error::MindfallError::Validation(format!(
+                "prompt file {} not UTF-8: {e}",
+                pf.display()
+            ))
+        })?
+    } else {
+        cli.prompt.clone()
+    };
+    let outcome = rt.capture_hybrid_state_for_question(
+        &question,
+        contract.system_prompt.as_deref(),
+        Some(contract.separator.as_str()),
+        cli.n_ctx,
+        // Capture never continues a turn; the context-budget gate needs an explicit
+        // continuation (0) plus the generation budget reserved for the restore turn.
+        Some(0),
+        Some(u64::try_from(cli.max_tokens_per_step).unwrap_or(u64::MAX)),
+        None,
+        &page_store,
+        None,
+    )?;
+    let report = match outcome {
+        mindfall::runtime::HybridCaptureOutcome::Published {
+            page_ref,
+            n_pos,
+            ordered_revisions,
+        } => serde_json::json!({
+            "captured": true,
+            "page_ref": page_ref,
+            "n_pos": n_pos,
+            "ordered_revisions": ordered_revisions,
+            "family": contract.family,
+        }),
+        mindfall::runtime::HybridCaptureOutcome::NoHits => serde_json::json!({
+            "captured": false,
+            "reason": "no_authorized_hits",
+            "family": contract.family,
+        }),
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).unwrap_or_default()
+    );
+    Ok(())
+}
+
 fn dispatch_backend<B: LlamaBackend + 'static>(
     cli: &CliArgs,
     mut rt: MindfallRuntime<B>,
+    kv_page_store: Option<Arc<MemoryPageStore>>,
 ) -> mindfall::Result<()> {
+    if cli.capture_hybrid_state {
+        return run_hybrid_capture(cli, &mut rt, kv_page_store);
+    }
     if let Some(ref bind_addr) = cli.serve {
         return run_http_proxy(bind_addr, rt, cli.show_trace, cli.api_key.clone());
     }
@@ -3546,7 +3883,7 @@ fn dispatch_backend<B: LlamaBackend + 'static>(
     } else {
         cli.prompt.clone()
     };
-    let out = rt.run_turn(&prompt_text)?;
+    let out = rt.run_turn_with_hybrid_routing(&prompt_text)?;
     if cli.show_trace {
         println!("{}", out.full_transcript);
     } else {
@@ -4038,13 +4375,54 @@ fn main() {
         }
     }
 
+    let inspect_contract: Option<FamilyContract> = match cli.family_contract.as_deref() {
+        Some(path) => match FamilyContract::load(path) {
+            Ok(contract) => Some(contract),
+            Err(e) => {
+                eprintln!("error: invalid --family-contract {}: {e}", path.display());
+                process::exit(2);
+            }
+        },
+        None => None,
+    };
+
     if let Some(ref pages_dir) = cli.inspect_pages {
-        match MemoryPageStore::open(pages_dir).and_then(|ps| ps.inspect_all_pages()) {
-            Ok(report) => {
+        match MemoryPageStore::open(pages_dir).and_then(|ps| {
+            let mut report = ps.inspect_all_pages()?;
+            let hybrid = inspect_hybrid_pages(&ps, inspect_contract.as_ref());
+            // Schema-2 hybrid pages are verified by the CHSP/MHSP codec, not by the MKKV
+            // inspector: reclassify every hybrid page that verified through magic dispatch.
+            let verified: std::collections::HashSet<String> = hybrid
+                .iter()
+                .filter(|e| e["codec_verified"] == serde_json::json!(true))
+                .filter_map(|e| e["page_ref"].as_str().map(str::to_string))
+                .collect();
+            let mut reclassified = 0usize;
+            for entry in report.pages.iter_mut() {
+                if !entry.ok && verified.contains(&entry.page_ref) {
+                    entry.ok = true;
+                    entry.error = None;
+                    reclassified += 1;
+                }
+            }
+            report.valid_pages += reclassified;
+            report.invalid_pages = report.invalid_pages.saturating_sub(reclassified);
+            Ok((report, hybrid))
+        }) {
+            Ok((report, hybrid)) => {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&report).unwrap_or_default()
                 );
+                if !hybrid.is_empty() {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "hybrid_pages": hybrid,
+                        }))
+                        .unwrap_or_default()
+                    );
+                }
                 if report.invalid_pages > 0 {
                     process::exit(1);
                 }
@@ -4060,18 +4438,38 @@ fn main() {
     }
 
     if let Some(ref pages_dir) = cli.sweep_orphan_pages {
-        let res = MemoryPageStore::open(pages_dir).and_then(|ps| ps.sweep_orphan_files_locked());
+        let res = MemoryPageStore::open(pages_dir).and_then(|ps| {
+            let manifests_before = ps.list_manifest_refs()?.len();
+            let (removed, retained_manifests) = ps.sweep_orphan_files_locked()?;
+            let manifests_after = ps.list_manifest_refs()?.len();
+            // Family-aware classification of every retained page via magic dispatch; a raw
+            // .lat without a manifest was already removed as an orphan by the sweep.
+            let hybrid = inspect_hybrid_pages(&ps, inspect_contract.as_ref());
+            Ok((
+                removed,
+                retained_manifests,
+                hybrid,
+                manifests_before,
+                manifests_after,
+            ))
+        });
         match res {
-            Ok((removed, retained_manifests)) => {
+            Ok((removed, retained_manifests, hybrid, manifests_before, manifests_after)) => {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "root": pages_dir.display().to_string(),
                         "removed": removed,
                         "retained_manifests": retained_manifests,
+                        "hybrid_pages": hybrid,
+                        "manifests_deleted": manifests_before.saturating_sub(manifests_after),
                     }))
                     .unwrap_or_default()
                 );
+                if manifests_after != manifests_before {
+                    eprintln!("sweep-orphan-pages error: sweep deleted manifests");
+                    process::exit(1);
+                }
                 if cli.db.is_none() {
                     return;
                 }
@@ -5229,6 +5627,17 @@ fn main() {
         }
     }
 
+    let page_hmac_key = match cli.page_hmac_key_env.as_deref() {
+        Some(var) => match read_hmac_key_env("--page-hmac-key-env", var) {
+            Ok(key) => Some(mindfall::runtime::PageHmacKey::new(key)),
+            Err(e) => {
+                eprintln!("page hmac key error: {e}");
+                process::exit(2);
+            }
+        },
+        None => None,
+    };
+
     let cfg = RuntimeConfig {
         tenant_id: cli.tenant_id,
         default_repo_id: cli.repo_id,
@@ -5253,6 +5662,9 @@ fn main() {
         record_utility_feedback: cli.record_utility,
         scip_compile_evidence: cli.scip_compile_evidence,
         compact_evidence_budget: cli.compact_evidence_budget,
+        max_hybrid_page_bytes: cli.max_hybrid_page_bytes,
+        hybrid_separator: cli.hybrid_separator.clone(),
+        page_hmac_key,
         ..Default::default()
     };
 
@@ -5314,7 +5726,7 @@ fn main() {
             .with_reranker(reranker)
             .with_turn_ledger(runtime_turn_ledger)
             .with_kv_page_session(kv_session)
-            .with_kv_page_store(kv_page_store)
+            .with_kv_page_store(kv_page_store.clone())
             .with_kv_page_ref(kv_page_ref)
             .with_kv_expected_fingerprints(
                 cli.kv_expected_tokenizer_fp.clone(),
@@ -5322,7 +5734,7 @@ fn main() {
                 cli.kv_expected_adapter_fp.clone(),
             )
             .with_kv_literal_hints(cli.literal_hints.clone());
-        if let Err(e) = dispatch_backend(&cli, rt) {
+        if let Err(e) = dispatch_backend(&cli, rt, kv_page_store) {
             eprintln!("runtime error: {e}");
             process::exit(1);
         }
@@ -5366,7 +5778,7 @@ fn main() {
         let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
             .with_reranker(reranker)
             .with_turn_ledger(runtime_turn_ledger);
-        if let Err(e) = dispatch_backend(&cli, rt) {
+        if let Err(e) = dispatch_backend(&cli, rt, kv_page_store) {
             eprintln!("llama-server runtime error: {e}");
             process::exit(1);
         }
@@ -5418,11 +5830,16 @@ fn main() {
             effective_context_window: cli.context_window,
             extra_cli_args: Vec::new(),
         });
+        let backend = attach_family_contract(backend, &cli);
+        let backend = match cli.max_hybrid_page_bytes {
+            Some(cap) => backend.with_max_hybrid_page_bytes(cap),
+            None => backend,
+        };
         let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
             .with_reranker(reranker)
             .with_turn_ledger(runtime_turn_ledger)
             .with_kv_page_session(kv_session)
-            .with_kv_page_store(kv_page_store)
+            .with_kv_page_store(kv_page_store.clone())
             .with_kv_page_ref(kv_page_ref)
             .with_kv_expected_fingerprints(
                 cli.kv_expected_tokenizer_fp.clone(),
@@ -5430,7 +5847,7 @@ fn main() {
                 cli.kv_expected_adapter_fp.clone(),
             )
             .with_kv_literal_hints(cli.literal_hints.clone());
-        if let Err(e) = dispatch_backend(&cli, rt) {
+        if let Err(e) = dispatch_backend(&cli, rt, kv_page_store) {
             eprintln!("tripi-server runtime error: {e}");
             process::exit(1);
         }
@@ -5469,7 +5886,7 @@ fn main() {
             .with_reranker(reranker)
             .with_turn_ledger(runtime_turn_ledger)
             .with_kv_page_session(kv_session)
-            .with_kv_page_store(kv_page_store)
+            .with_kv_page_store(kv_page_store.clone())
             .with_kv_page_ref(kv_page_ref)
             .with_kv_expected_fingerprints(
                 cli.kv_expected_tokenizer_fp.clone(),
@@ -5477,7 +5894,7 @@ fn main() {
                 cli.kv_expected_adapter_fp.clone(),
             )
             .with_kv_literal_hints(cli.literal_hints.clone());
-        if let Err(e) = dispatch_backend(&cli, rt) {
+        if let Err(e) = dispatch_backend(&cli, rt, kv_page_store) {
             eprintln!("tripi-cli runtime error: {e}");
             process::exit(1);
         }
@@ -5506,7 +5923,7 @@ fn main() {
                 .with_reranker(reranker)
                 .with_turn_ledger(runtime_turn_ledger)
                 .with_kv_page_session(kv_session)
-                .with_kv_page_store(kv_page_store)
+                .with_kv_page_store(kv_page_store.clone())
                 .with_kv_page_ref(kv_page_ref)
                 .with_kv_expected_fingerprints(
                     cli.kv_expected_tokenizer_fp.clone(),
@@ -5514,7 +5931,7 @@ fn main() {
                     cli.kv_expected_adapter_fp.clone(),
                 )
                 .with_kv_literal_hints(cli.literal_hints.clone());
-            if let Err(e) = dispatch_backend(&cli, rt) {
+            if let Err(e) = dispatch_backend(&cli, rt, kv_page_store) {
                 eprintln!("llama-ffi runtime error: {e}");
                 process::exit(1);
             }
@@ -5864,5 +6281,220 @@ mod tests {
                 .map(String::from)
         )
         .is_err());
+    }
+
+    fn test_chsp_page(n_pos: u32, tmax: u32) -> Vec<u8> {
+        use mindfall::cascade_state_page::{
+            CascadeAttnLayer, CascadeHeader, CascadeKvType, CascadeMambaLayer, CascadeStatePage,
+        };
+        use mindfall::hybrid_state_page::HybridEnvelope;
+        let h = CascadeHeader {
+            hidden: 8,
+            n_mamba: 1,
+            n_attn: 1,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 64,
+            rope_dim: 32,
+            ssm_conv_kernel: 3,
+            ssm_inner_size: 6,
+            ssm_n_groups: 1,
+            ssm_state_size: 2,
+            ssm_n_heads: 2,
+            ssm_head_dim: 2,
+            kv_type: CascadeKvType::from_u8(0).unwrap(),
+            last_hidden_valid: 1,
+            position_contract: b"engine_post_rope".to_vec(),
+            layer_pattern: b"MA".to_vec(),
+        };
+        let conv_el = h.conv_elements().unwrap();
+        let ssm_el = h.ssm_elements().unwrap();
+        let tensor = h.attn_tensor_bytes(n_pos).unwrap();
+        CascadeStatePage {
+            envelope: HybridEnvelope::new(
+                HybridFamily::Cascade,
+                n_pos,
+                tmax,
+                [0x11u8; 32],
+                [0x22u8; 32],
+                [0u8; 32],
+                [0xABu8; 32],
+            ),
+            mamba_layers: (0..h.n_mamba)
+                .map(|i| CascadeMambaLayer {
+                    conv_state: (0..conv_el).map(|v| v as f32 + i as f32).collect(),
+                    ssm_state: (0..ssm_el).map(|v| -(v as f32)).collect(),
+                })
+                .collect(),
+            attn_layers: (0..h.n_attn)
+                .map(|_| CascadeAttnLayer {
+                    k_bytes: vec![0x11; tensor],
+                    v_bytes: vec![0x22; tensor],
+                })
+                .collect(),
+            last_hidden: vec![0.5; h.hidden as usize],
+            header: h,
+        }
+        .encode()
+        .unwrap()
+    }
+
+    fn test_composite_manifest(page_ref: &str, raw: &[u8], lat: &[u8]) -> MemoryPageManifest {
+        MemoryPageManifest {
+            memory_id: 1,
+            revision_id: 1,
+            parent_id: None,
+            lineage_id: 1,
+            principal_scope: (1, 1),
+            policy_generation: 1,
+            transaction_generation: 1,
+            valid_from_ts: 1,
+            valid_to_ts: 10_000_000,
+            content_hash: sha256_bytes_hex(raw),
+            source_byte_ranges: vec![(0, raw.len())],
+            tokenizer_fingerprint: "22".repeat(32),
+            token_ids: Vec::new(),
+            byte_token_map: Vec::new(),
+            embedder_fingerprint: "emb-test".into(),
+            representation_kind: "cascade_hybrid_state".into(),
+            model_fingerprint: "11".repeat(32),
+            adapter_fingerprint: Some("00".repeat(32)),
+            layer_set: vec![0, 1],
+            shape: vec![8, 2, 64],
+            dtype: "f16".into(),
+            quantization: "none".into(),
+            position_contract: "engine_post_rope:n_pos=8:tmax=4096".into(),
+            payload_reference: page_ref.to_string(),
+            checksum: mindfall::memory_page::compute_combined_checksum(raw, Some(lat)),
+            manifest_hmac_hex: None,
+            manifest_schema: Some(2),
+            ordered_revisions: vec![mindfall::memory_page::OrderedRevision {
+                memory_id: 1,
+                revision_id: 1,
+                lineage_id: 1,
+                content_hash: sha256_bytes_hex(b"row-content"),
+                valid_from_ts: 1,
+                valid_to_ts: 10_000_000,
+                repo_id: 1,
+            }],
+            prefix_token_sha256: Some("ab".repeat(32)),
+            n_pos: Some(8),
+            tmax: Some(4096),
+            enable_thinking: Some(false),
+            separator: Some("\u{241F}MINDFALL-SPLIT\u{241F}".into()),
+            family: Some("cascade".into()),
+            question_sha256: Some(sha256_bytes_hex(b"q")),
+            system_prompt_sha256: Some(sha256_bytes_hex(b"")),
+        }
+    }
+
+    fn test_contract_json() -> String {
+        let model_fp = "11".repeat(32);
+        let tok_fp = "22".repeat(32);
+        serde_json::json!({
+            "family": "cascade3",
+            "arch": "nemotron_h_moe",
+            "tripi_version": "1.16.2",
+            "gguf_sha256": "gguf-sha",
+            "tokenizer_sha256": "tok-sha",
+            "renderer": "recorded-live",
+            "use_jinja": false,
+            "enable_thinking": false,
+            "reasoning_effort": null,
+            "separator": "\u{241f}MINDFALL-SPLIT\u{241f}",
+            "model_fingerprint": model_fp,
+            "tokenizer_fingerprint": tok_fp,
+            "tripi_model_fp": "tripi-fast-fp",
+            "max_hybrid_page_bytes": 8_388_608u64,
+            "renderer_digest": "digest-1",
+            "user_content_verbatim": true,
+            "add_special": false,
+            "add_generation_prompt": true,
+            "system_prompt": null,
+            "stop": ["</mem_query>", "<|im_end|>"],
+            "assistant_prefix_utf8": "<|im_start|>assistant",
+            "assistant_prefix_sha256": "prefix-sha",
+            "continuation_sha256": "continuation-sha",
+            "prompt_matrix": [
+                {"name": "user_thinking_off", "sha256": "a", "utf8_path": "/tmp/a.txt"}
+            ]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn inspect_hybrid_pages_compares_contract_fingerprints() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryPageStore::open(dir.path()).unwrap();
+        let lat = test_chsp_page(8, 4096);
+        let raw = b"packed-prefix-bytes".to_vec();
+        let page_ref = "hs_cascade_testpage";
+        let manifest = test_composite_manifest(page_ref, &raw, &lat);
+        store
+            .stage_and_publish(
+                &manifest,
+                &PagePayload {
+                    raw_bytes: raw,
+                    latent_blob: Some(lat),
+                },
+            )
+            .unwrap();
+
+        let contract = FamilyContract::from_json_str(&test_contract_json()).unwrap();
+        let matched = inspect_hybrid_pages(&store, Some(&contract));
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0]["codec_verified"], serde_json::json!(true));
+        assert_eq!(matched[0]["fingerprint_match"], serde_json::json!(true));
+
+        let unverified = inspect_hybrid_pages(&store, None);
+        assert!(
+            unverified[0]["fingerprint_match"].is_null(),
+            "without a contract the fingerprints are unverifiable"
+        );
+
+        let mut other = contract.clone();
+        other.model_fingerprint = "ff".repeat(32);
+        let mismatched = inspect_hybrid_pages(&store, Some(&other));
+        assert_eq!(mismatched[0]["fingerprint_match"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn hybrid_kv_page_attachment_validates_and_fails_closed_on_wrong_family() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryPageStore::open(dir.path()).unwrap();
+        let lat = test_chsp_page(8, 4096);
+        let raw = b"packed-prefix-bytes".to_vec();
+        let page_ref = "hs_cascade_testpage";
+        let manifest = test_composite_manifest(page_ref, &raw, &lat);
+        store
+            .stage_and_publish(
+                &manifest,
+                &PagePayload {
+                    raw_bytes: raw,
+                    latent_blob: Some(lat),
+                },
+            )
+            .unwrap();
+
+        let page_path = dir.path().join(format!("{page_ref}.lat"));
+        let attached =
+            build_hybrid_kv_page_attachment(&page_path, HybridFamily::Cascade, None).unwrap();
+        assert_eq!(attached.page_ref.as_deref(), Some(page_ref));
+        assert!(attached.page_store.is_some());
+        assert!(attached.session.is_none());
+
+        let err = build_hybrid_kv_page_attachment(&page_path, HybridFamily::Qwen4, None)
+            .err()
+            .expect("a wrong-family --kv-page must fail closed");
+        assert!(err.to_string().contains("hybrid-state bytes"), "{err}");
+
+        let err = build_hybrid_kv_page_attachment(
+            &dir.path().join("page.mkkv"),
+            HybridFamily::Cascade,
+            None,
+        )
+        .err()
+        .expect("a non-.lat --kv-page must fail closed");
+        assert!(err.to_string().contains(".lat"), "{err}");
     }
 }

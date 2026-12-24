@@ -28,6 +28,7 @@ weights / GGUF export scripts. Never imports or connects to MongrelDB.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -135,7 +136,852 @@ MODEL_PRESETS: Dict[str, Dict[str, Any]] = {
         "default_max_seq_len": 4096,
         "enable_thinking": False,
     },
+    "cascade-3-30b-a3b": {
+        "model_name": "nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
+        "family": "cascade3",
+        "arch": "nemotron_h_moe",
+        "license": "OpenMDW-1.1",
+        # C3 module list: attention projections + Mamba-2 in_proj / out_proj + MoE router gate.
+        "lora_target_modules": [
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj",
+            "in_proj",
+            "out_proj",
+            "gate",
+        ],
+        "language_model_lora_regex": r".*language_model.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj|in_proj|out_proj|gate)$",
+        "default_max_seq_len": 4096,
+        "enable_thinking": False,
+        "reasoning_effort": None,
+        "requires_explicit_preset": True,
+        "requires_family_contract": True,
+    },
+    "qwen4-35b-a3b": {
+        "model_name": "Qwen/Qwen4-35B-A3B",
+        "family": "qwen4",
+        "arch": "qwen4exp",
+        "license": "Apache-2.0",
+        # Q2 module list: QSA q/k/v/o + GDN in_proj / out_proj + shared-expert gate/up/down.
+        "lora_target_modules": [
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "in_proj",
+            "out_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj",
+        ],
+        "language_model_lora_regex": r".*language_model.*\.(q_proj|k_proj|v_proj|o_proj|in_proj|out_proj|gate_proj|up_proj|down_proj)$",
+        "default_max_seq_len": 4096,
+        "enable_thinking": False,
+        "reasoning_effort": "off",
+        "requires_explicit_preset": True,
+        "requires_family_contract": True,
+    },
 }
+
+DEFAULT_PRESET = "nemotron-bolt-e4b"
+
+# Presets that must never be selected implicitly and never warm-start from Bolt.
+NEW_FAMILY_PRESETS = ("cascade-3-30b-a3b", "qwen4-35b-a3b")
+
+PRESET_FAMILY: Dict[str, str] = {
+    "nemotron-bolt-e4b": "bolt",
+    "qwen3-4b": "legacy",
+    "gemma4-e4b": "legacy",
+    "gemma4-e2b": "legacy",
+    "cascade-3-30b-a3b": "cascade3",
+    "qwen4-35b-a3b": "qwen4",
+}
+
+# Families whose thinking-off control must fail closed (no silent kwarg drop).
+FAIL_CLOSED_THINKING_FAMILIES = frozenset({"cascade3", "qwen4"})
+
+DEFAULT_LORA_TARGET_LEAVES = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
+
+DEFAULT_LANGUAGE_MODEL_LORA_REGEX = (
+    r".*language_model.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$"
+)
+
+# GGUF tensor names for Cascade SSM state projections. LoRA target discovery must
+# never resolve against GGUF tensor names.
+GGUF_SSM_MODULE_NAMES = ("ssm_in", "ssm_out")
+
+PROTOCOL_TAG_RE = re.compile(r"</?mem_(?:result|query)\b[^>]*>")
+
+_CASCADE_MODEL_ID_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:cascade(?:[-_. ]?3)?|nemotron[_-]?h(?:[_-]?moe)?)(?:[^a-z0-9]|$)",
+    re.IGNORECASE,
+)
+_QWEN4_MODEL_ID_RE = re.compile(r"qwen[-_.]?4", re.IGNORECASE)
+
+
+class ThinkingControlError(RuntimeError):
+    """Raised when a family tokenizer rejects a required thinking-off control."""
+
+
+def detect_model_family(model_id: Optional[str]) -> Optional[str]:
+    """Detect a new-family backbone from a model id / path. None when unrecognized."""
+    if not model_id:
+        return None
+    text = str(model_id)
+    if _QWEN4_MODEL_ID_RE.search(text):
+        return "qwen4"
+    if _CASCADE_MODEL_ID_RE.search(text):
+        return "cascade3"
+    return None
+
+
+def preset_family(preset_name: Optional[str]) -> str:
+    return PRESET_FAMILY.get(str(preset_name), "bolt")
+
+
+def module_names_from_model(model: Any) -> List[str]:
+    """Collect actual module names from a loaded checkpoint (parameters as fallback)."""
+    if hasattr(model, "named_modules"):
+        names = [str(n) for n, _ in model.named_modules() if str(n)]
+        if names:
+            return names
+    return [str(n) for n, _ in model.named_parameters()]
+
+
+def discover_lora_target_modules(
+    module_names: Sequence[str],
+    preset: Optional[Dict[str, Any]] = None,
+    *,
+    source: str = "checkpoint",
+) -> Dict[str, Any]:
+    """Resolve LoRA targets from actual module names, language-model modules only.
+
+    Fails closed when the resolved target set is empty, when a target would land on a
+    vision/audio/merger tower, or when GGUF SSM tensor names (ssm_in / ssm_out) appear.
+    """
+    preset = preset or {}
+    allowed = set(preset.get("lora_target_modules") or DEFAULT_LORA_TARGET_LEAVES)
+    targets: List[str] = []
+    leaves: set = set()
+    frozen: List[str] = []
+    seen: set = set()
+    names = [str(n) for n in module_names]
+    for name in names:
+        path = name
+        for suffix in (".weight", ".bias"):
+            if path.endswith(suffix):
+                path = path[: -len(suffix)]
+        parts = [p for p in path.split(".") if p]
+        leaf = parts[-1] if parts else path
+        if leaf in GGUF_SSM_MODULE_NAMES:
+            raise ValueError(
+                f"LoRA target discovery refused GGUF SSM tensor name {name!r} from {source}: "
+                "resolve targets from HF checkpoint module names, never from GGUF tensor names"
+            )
+        if is_multimodal_param_name(path):
+            frozen.append(name)
+            if leaf in allowed:
+                raise ValueError(
+                    f"LoRA target discovery resolved unintended multimodal module {name!r} "
+                    f"from {source}: vision/audio/merger towers must stay frozen"
+                )
+            continue
+        if leaf in allowed and name not in seen:
+            seen.add(name)
+            targets.append(name)
+            leaves.add(leaf)
+    if not targets:
+        raise ValueError(
+            f"LoRA target discovery resolved an EMPTY target set from {source}; "
+            f"inspected {len(names)} module names"
+        )
+    regex = None
+    if any("language_model" in t for t in targets):
+        regex = str(preset.get("language_model_lora_regex", DEFAULT_LANGUAGE_MODEL_LORA_REGEX))
+    return {
+        "target_modules": sorted(targets),
+        "target_leaf_names": sorted(leaves),
+        "language_model_regex": regex,
+        "frozen_multimodal_modules": sorted(frozen),
+        "source": source,
+    }
+
+
+def build_thinking_off_kwargs(
+    family: str,
+    *,
+    enable_thinking: bool = False,
+    reasoning_effort: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build the thinking-off kwargs for a family, rejecting conflicting controls."""
+    if enable_thinking and reasoning_effort is not None and str(reasoning_effort).lower() == "off":
+        raise ThinkingControlError(
+            "conflicting thinking controls: enable_thinking=True with reasoning_effort='off'"
+        )
+    kwargs: Dict[str, Any] = {"enable_thinking": bool(enable_thinking)}
+    if family == "qwen4":
+        effort = "off" if reasoning_effort is None else str(reasoning_effort)
+        if effort.lower() != "off":
+            raise ThinkingControlError(
+                f"qwen4 requires reasoning_effort='off' (thinking-off serving contract), got {reasoning_effort!r}"
+            )
+        if not enable_thinking:
+            kwargs["reasoning_effort"] = "off"
+    elif reasoning_effort is not None:
+        raise ThinkingControlError(
+            f"reasoning_effort is only defined for the qwen4 family (got family '{family}')"
+        )
+    return kwargs
+
+
+def apply_chat_template_thinking_off(
+    tokenizer: Any,
+    messages: Sequence[Dict[str, Any]],
+    *,
+    add_generation_prompt: bool,
+    family: str = "bolt",
+    enable_thinking: bool = False,
+    reasoning_effort: Optional[str] = None,
+    fail_closed: Optional[bool] = None,
+    continue_final_message: Optional[bool] = None,
+) -> str:
+    """Render messages with thinking off. Cascade/Qwen4 fail closed on kwarg rejection."""
+    if fail_closed is None:
+        fail_closed = family in FAIL_CLOSED_THINKING_FAMILIES
+    kwargs = build_thinking_off_kwargs(
+        family, enable_thinking=enable_thinking, reasoning_effort=reasoning_effort
+    )
+
+    def _call(extra: Dict[str, Any]) -> str:
+        call_kwargs = dict(extra)
+        if continue_final_message is not None:
+            call_kwargs["continue_final_message"] = bool(continue_final_message)
+        return str(
+            tokenizer.apply_chat_template(
+                list(messages),
+                tokenize=False,
+                add_generation_prompt=add_generation_prompt,
+                **call_kwargs,
+            )
+        )
+
+    if "reasoning_effort" in kwargs:
+        try:
+            return _call(kwargs)
+        except TypeError as exc:
+            if fail_closed:
+                # Qwen4 defaults to thinking-on unless reasoning_effort is forced off, so a
+                # template that rejects it must fail closed instead of silently dropping it.
+                raise ThinkingControlError(
+                    f"tokenizer rejected the thinking-off controls {kwargs} for family "
+                    f"'{family}': {exc}"
+                ) from exc
+            # Legacy families may retry without reasoning_effort but NEVER drop enable_thinking.
+            reduced = {"enable_thinking": kwargs["enable_thinking"]}
+            try:
+                return _call(reduced)
+            except TypeError as exc2:
+                return str(
+                    tokenizer.apply_chat_template(
+                        list(messages), tokenize=False, add_generation_prompt=add_generation_prompt
+                    )
+                )
+    try:
+        return _call(kwargs)
+    except TypeError as exc:
+        if fail_closed:
+            raise ThinkingControlError(
+                f"tokenizer rejected enable_thinking={kwargs['enable_thinking']} for family "
+                f"'{family}': {exc}"
+            ) from exc
+        return str(
+            tokenizer.apply_chat_template(
+                list(messages), tokenize=False, add_generation_prompt=add_generation_prompt
+            )
+        )
+
+
+# ---------------------------------------------------------------------------
+# Serving contract (Rust FamilyContract schema, src/model_family.rs:114-285)
+# ---------------------------------------------------------------------------
+
+MEM_QUERY_STOP = "</mem_query>"
+
+CONTRACT_FAMILIES = ("bolt", "cascade3", "qwen4")
+CONTRACT_ARCH_FAMILY: Dict[str, str] = {
+    "gemma4": "bolt",
+    "nemotron_h": "cascade3",
+    "nemotron_h_moe": "cascade3",
+    "qwen4exp": "qwen4",
+}
+
+# Required non-empty string fields of the Rust FamilyContract (serde, no default).
+_CONTRACT_REQUIRED_STRINGS = (
+    "family",
+    "arch",
+    "tripi_version",
+    "gguf_sha256",
+    "tokenizer_sha256",
+    "renderer",
+    "separator",
+    "model_fingerprint",
+    "tokenizer_fingerprint",
+    "tripi_model_fp",
+    "renderer_digest",
+    "assistant_prefix_utf8",
+    "assistant_prefix_sha256",
+    "continuation_sha256",
+)
+_CONTRACT_REQUIRED_BOOLS = (
+    "use_jinja",
+    "enable_thinking",
+    "user_content_verbatim",
+    "add_special",
+    "add_generation_prompt",
+)
+# Optional Python-side token policy recorded alongside the Rust schema.
+_CONTRACT_OPTIONAL_BOOLS = ("add_bos_token",)
+_CONTRACT_OPTIONAL_INTS = ("bos_token_id", "eos_token_id", "pad_token_id")
+_CONTRACT_OPTIONAL_STRINGS = ("chat_template_sha256", "eos_token", "turn_closer")
+
+
+def _contract_bool(contract: Dict[str, Any], field: str) -> bool:
+    value = contract.get(field)
+    if not isinstance(value, bool):
+        raise ValueError(f"family contract field '{field}' must be a boolean")
+    return value
+
+
+def _contract_int(contract: Dict[str, Any], field: str, *, minimum: int = 0) -> int:
+    value = contract.get(field)
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"family contract field '{field}' must be an integer >= {minimum}")
+    return value
+
+
+def load_family_contract(path: Any) -> Dict[str, Any]:
+    """Load and validate a recorded serving contract (--family-contract PATH).
+
+    Mirrors the Rust `FamilyContract` schema (`src/model_family.rs:114-285`), including
+    every fail-closed rule of `FamilyContract::validate` and the family/arch agreement
+    check. Fails closed on any missing or malformed field.
+    """
+    contract_path = Path(path)
+    if not contract_path.is_file():
+        raise FileNotFoundError(f"family contract not found: {contract_path}")
+    contract = json.loads(contract_path.read_text(encoding="utf-8"))
+    if not isinstance(contract, dict):
+        raise ValueError(f"family contract must be a JSON object: {contract_path}")
+    return validate_family_contract(contract)
+
+
+def validate_family_contract(contract: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate one serving-contract object against the Rust `FamilyContract` schema."""
+    for field in _CONTRACT_REQUIRED_STRINGS:
+        value = contract.get(field)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"family contract field '{field}' must be a non-empty string")
+    for field in _CONTRACT_REQUIRED_BOOLS:
+        _contract_bool(contract, field)
+    _contract_int(contract, "max_hybrid_page_bytes", minimum=0)
+
+    if contract["enable_thinking"] is not False:
+        raise ValueError(
+            "family contract field 'enable_thinking' must be false (thinking-off serving contract)"
+        )
+    if contract["separator"] == "\n\n":
+        raise ValueError(
+            'family contract separator "\\n\\n" is not legal: sanitize_evidence_body leaves blank lines unchanged'
+        )
+
+    stop = contract.get("stop")
+    if not isinstance(stop, list) or not stop:
+        raise ValueError("family contract field 'stop' must be a non-empty list")
+    if any(not isinstance(s, str) or not s for s in stop):
+        raise ValueError("family contract field 'stop' must not contain empty entries")
+    if MEM_QUERY_STOP not in stop:
+        raise ValueError(f"family contract field 'stop' must include '{MEM_QUERY_STOP}'")
+    if not [entry for entry in stop if entry != MEM_QUERY_STOP]:
+        raise ValueError(
+            "family contract field 'stop' must record the family EOS / turn closer "
+            f"besides '{MEM_QUERY_STOP}'"
+        )
+    for field in ("eos_token", "turn_closer"):
+        recorded = contract.get(field)
+        if recorded is None:
+            continue
+        if not isinstance(recorded, str) or not recorded:
+            raise ValueError(f"family contract field '{field}' must be a non-empty string or null")
+        if recorded not in stop:
+            raise ValueError(
+                f"family contract field 'stop' must include the recorded {field} {recorded!r}"
+            )
+
+    matrix = contract.get("prompt_matrix")
+    if not isinstance(matrix, list) or not matrix:
+        raise ValueError("family contract field 'prompt_matrix' must be a non-empty list")
+    for entry in matrix:
+        if not isinstance(entry, dict):
+            raise ValueError("family contract prompt_matrix entries must be objects")
+        for field in ("name", "sha256", "utf8_path"):
+            value = entry.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(
+                    f"family contract prompt_matrix entry field '{field}' must be a non-empty string"
+                )
+
+    family = str(contract["family"]).strip()
+    if family not in CONTRACT_FAMILIES:
+        raise ValueError(
+            f"unknown family-contract family '{family}' (expected bolt, cascade3, or qwen4)"
+        )
+    arch_family = CONTRACT_ARCH_FAMILY.get(str(contract["arch"]).strip().lower())
+    if arch_family is None:
+        raise ValueError(
+            f"unknown family contract arch '{contract['arch']}'; failing closed "
+            "(no Bolt fall-through)"
+        )
+    if arch_family != family:
+        raise ValueError(
+            f"family contract arch '{contract['arch']}' maps to family '{arch_family}' "
+            f"but family field is '{family}'"
+        )
+
+    effort = contract.get("reasoning_effort")
+    if family == "qwen4":
+        if effort != "off":
+            raise ValueError(
+                'family contract reasoning_effort must be "off" for qwen4exp '
+                f"(got {effort!r}); Qwen4 defaults to thinking-on otherwise"
+            )
+    elif effort is not None:
+        raise ValueError(
+            f"family contract reasoning_effort is only defined for qwen4 (got {effort!r})"
+        )
+
+    system_prompt = contract.get("system_prompt")
+    if system_prompt is not None and not isinstance(system_prompt, str):
+        raise ValueError("family contract field 'system_prompt' must be a string or null")
+
+    for field in _CONTRACT_OPTIONAL_BOOLS:
+        if contract.get(field) is not None:
+            _contract_bool(contract, field)
+    for field in _CONTRACT_OPTIONAL_INTS:
+        if contract.get(field) is not None:
+            _contract_int(contract, field, minimum=0)
+    for field in _CONTRACT_OPTIONAL_STRINGS:
+        value = contract.get(field)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError(f"family contract field '{field}' must be a non-empty string or null")
+    return contract
+
+
+def assert_contract_matches_family(
+    contract: Optional[Dict[str, Any]],
+    family: str,
+    *,
+    source: str = "--family-contract",
+) -> None:
+    """Fail closed when a contract records a family other than the resolved preset family."""
+    if not contract:
+        return
+    recorded = str(contract.get("family", "")).strip()
+    if recorded != str(family):
+        raise ValueError(
+            f"{source} records family '{recorded}' but the resolved family is '{family}'; "
+            "refusing to train or evaluate against a foreign serving contract"
+        )
+
+
+def resolve_contract_token_policy(contract: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Resolve the recorded tokenizer / generation policy (Bolt defaults without a contract)."""
+    policy: Dict[str, Any] = {
+        "add_special_tokens": True,
+        "add_bos_token": None,
+        "bos_token_id": None,
+        "eos_token_id": None,
+        "pad_token_id": None,
+        "chat_template_sha256": None,
+        "contract_bound": False,
+    }
+    if not contract:
+        return policy
+    policy["contract_bound"] = True
+    policy["add_special_tokens"] = bool(contract["add_special"])
+    if contract.get("add_bos_token") is not None:
+        policy["add_bos_token"] = bool(contract["add_bos_token"])
+    for field in ("bos_token_id", "eos_token_id", "pad_token_id"):
+        if contract.get(field) is not None:
+            policy[field] = int(contract[field])
+    if contract.get("chat_template_sha256") is not None:
+        policy["chat_template_sha256"] = str(contract["chat_template_sha256"])
+    return policy
+
+
+def apply_contract_token_policy(
+    tokenizer: Any,
+    contract: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Bind a loaded tokenizer to the recorded contract policy. Fails closed on divergence."""
+    policy = resolve_contract_token_policy(contract)
+    if not contract:
+        return policy
+
+    recorded_sha = policy["chat_template_sha256"]
+    if recorded_sha is not None:
+        template = getattr(tokenizer, "chat_template", None)
+        if not isinstance(template, str) or not template:
+            raise ValueError(
+                "family contract records chat_template_sha256 but the tokenizer exposes "
+                "no chat template"
+            )
+        actual_sha = hashlib.sha256(template.encode("utf-8")).hexdigest()
+        if actual_sha != recorded_sha:
+            raise ValueError(
+                f"family contract chat_template_sha256 mismatch: contract {recorded_sha} "
+                f"!= tokenizer {actual_sha}"
+            )
+
+    if policy["add_bos_token"] is not None:
+        tokenizer.add_bos_token = bool(policy["add_bos_token"])
+
+    for field in ("bos_token_id", "eos_token_id", "pad_token_id"):
+        recorded = policy[field]
+        if recorded is None:
+            continue
+        actual = getattr(tokenizer, field, None)
+        if actual is None or int(actual) != recorded:
+            raise ValueError(
+                f"family contract records {field}={recorded} but the tokenizer reports {actual}"
+            )
+
+    eos_token = getattr(tokenizer, "eos_token", None)
+    if isinstance(eos_token, str) and eos_token and eos_token not in list(contract.get("stop") or []):
+        raise ValueError(
+            f"family contract field 'stop' must include the tokenizer EOS token {eos_token!r}"
+        )
+    return policy
+
+
+def resolve_generation_pad_token_id(
+    tokenizer: Any,
+    policy: Optional[Dict[str, Any]] = None,
+) -> Optional[int]:
+    """Resolve the generation pad id; never clobbers a recorded PAD id with EOS.
+
+    Without a contract the legacy Bolt behavior (EOS as PAD) is preserved.
+    """
+    policy = policy or {}
+    recorded = policy.get("pad_token_id")
+    if recorded is not None:
+        return int(recorded)
+    if policy.get("contract_bound"):
+        pad_token_id = getattr(tokenizer, "pad_token_id", None)
+        if pad_token_id is not None:
+            return int(pad_token_id)
+    eos_token_id = getattr(tokenizer, "eos_token_id", None)
+    return int(eos_token_id) if eos_token_id is not None else None
+
+
+def verify_family_contract_fixtures(
+    contract_path: Any,
+    render_fixture: Any,
+) -> Dict[str, Any]:
+    """Assert the Python prompt renderer reproduces every UTF-8 fixture byte-for-byte.
+
+    render_fixture(name, contract, recorded_bytes) must return the rendered prompt
+    (str or bytes). Fails closed on a missing fixture, a recorded-hash mismatch, or any
+    byte divergence.
+    """
+    contract = load_family_contract(contract_path)
+    base_dir = Path(contract_path).resolve().parent
+    checked: List[str] = []
+    for entry in contract["prompt_matrix"]:
+        name = entry["name"]
+        fixture_path = Path(entry["utf8_path"])
+        if not fixture_path.is_absolute():
+            fixture_path = base_dir / fixture_path
+        if not fixture_path.is_file():
+            raise FileNotFoundError(
+                f"family contract fixture '{name}' missing recorded bytes: {fixture_path}"
+            )
+        recorded = fixture_path.read_bytes()
+        digest = hashlib.sha256(recorded).hexdigest()
+        if digest != entry["sha256"]:
+            raise ValueError(
+                f"family contract fixture '{name}' sha256 mismatch: recorded "
+                f"{entry['sha256']} != actual {digest}"
+            )
+        rendered = render_fixture(name, contract, recorded)
+        rendered_bytes = (
+            rendered.encode("utf-8") if isinstance(rendered, str) else bytes(rendered)
+        )
+        if rendered_bytes != recorded:
+            offset = next(
+                (i for i, (a, b) in enumerate(zip(rendered_bytes, recorded)) if a != b),
+                min(len(rendered_bytes), len(recorded)),
+            )
+            raise ValueError(
+                f"family contract fixture '{name}' diverges at byte {offset}: "
+                f"renderer produced {len(rendered_bytes)} bytes, contract recorded "
+                f"{len(recorded)} bytes"
+            )
+        checked.append(name)
+    return {
+        "status": "ok",
+        "family": contract.get("family"),
+        "arch": contract.get("arch"),
+        "fixtures": checked,
+    }
+
+
+def verify_protocol_tag_masking(
+    text: str,
+    labels: Sequence[int],
+    offset_mapping: Sequence[Tuple[int, int]],
+    ignore_index: int = -100,
+) -> Dict[str, Any]:
+    """Verify protocol-tag masking integrity after tokenizing with a family tokenizer.
+
+    Every mem_result span must stay fully masked, and no protocol tag (mem_result,
+    /mem_result, mem_query, /mem_query) may split into an unmasked interior token.
+    Fails closed on violation.
+    """
+    mem_spans = find_mem_result_char_spans(text)
+    for idx, (t_start, t_end) in enumerate(offset_mapping):
+        if labels[idx] == ignore_index:
+            continue
+        for s_start, s_end in mem_spans:
+            overlaps = (
+                s_start < t_start < s_end
+                if t_start == t_end
+                else (t_start < s_end and t_end > s_start)
+            )
+            if overlaps:
+                raise AssertionError(
+                    f"protocol tag masking violation: token idx={idx} span=({t_start},{t_end}) "
+                    f"text={text[t_start:t_end]!r} overlaps <mem_result> ({s_start},{s_end}) "
+                    f"but has label={labels[idx]} != {ignore_index}"
+                )
+
+    tags_checked = 0
+    for match in PROTOCOL_TAG_RE.finditer(text):
+        tags_checked += 1
+        g_start, g_end = match.start(), match.end()
+        inside_mem = any(
+            s_start <= g_start and g_end <= s_end for s_start, s_end in mem_spans
+        )
+        masked_flags: List[bool] = []
+        for idx, (t_start, t_end) in enumerate(offset_mapping):
+            overlaps = (
+                g_start < t_start < g_end
+                if t_start == t_end
+                else (t_start < g_end and t_end > g_start)
+            )
+            if overlaps:
+                masked_flags.append(labels[idx] == ignore_index)
+        if not masked_flags:
+            continue
+        if inside_mem and not all(masked_flags):
+            raise AssertionError(
+                f"protocol tag {match.group(0)!r} at ({g_start},{g_end}) has an unmasked "
+                "interior token inside a masked <mem_result> span"
+            )
+        # A tag splits into an unmasked interior token when an unmasked token sits
+        # strictly between masked tokens of the same tag.
+        for pos, is_masked in enumerate(masked_flags):
+            if is_masked:
+                continue
+            if any(masked_flags[:pos]) and any(masked_flags[pos + 1 :]):
+                raise AssertionError(
+                    f"protocol tag {match.group(0)!r} at ({g_start},{g_end}) splits into an "
+                    "unmasked interior token"
+                )
+    return {
+        "mem_result_spans": len(mem_spans),
+        "protocol_tags_checked": tags_checked,
+    }
+
+
+FIXTURE_PROBE_SENTINEL = "\u241fMINDFALL-FIXTURE-PROBE\u241f"
+
+
+def _recover_fixture_messages(
+    tokenizer: Any,
+    name: str,
+    contract: Dict[str, Any],
+    recorded: Any,
+    *,
+    family: str,
+    reasoning_effort: Optional[str],
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """Recover the message list that produced one recorded prompt-matrix row.
+
+    Returns (messages, continue_final_message). The Rust FamilyContract records rendered
+    bytes only, so the row's user content is recovered by decomposing the recorded bytes
+    into this renderer's frame (a sentinel probe render). Any divergence fails closed.
+    """
+    recorded_inputs = contract.get("fixture_inputs")
+    if isinstance(recorded_inputs, dict) and name in recorded_inputs:
+        messages = recorded_inputs[name]
+        if not isinstance(messages, list) or not messages:
+            raise ValueError(
+                f"family contract fixture_inputs['{name}'] must be a non-empty message list"
+            )
+        return messages, False
+
+    if isinstance(recorded, str):
+        recorded_text = recorded
+    else:
+        try:
+            recorded_text = bytes(recorded).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                f"family contract fixture '{name}' is not valid UTF-8: {exc}"
+            ) from exc
+
+    system_prompt = contract.get("system_prompt")
+    prefix_messages: List[Dict[str, Any]] = []
+    if isinstance(system_prompt, str) and system_prompt:
+        prefix_messages.append({"role": "system", "content": system_prompt})
+    probe_messages = prefix_messages + [{"role": "user", "content": FIXTURE_PROBE_SENTINEL}]
+    add_generation_prompt = bool(contract.get("add_generation_prompt", True))
+    probe = apply_chat_template_thinking_off(
+        tokenizer,
+        probe_messages,
+        add_generation_prompt=add_generation_prompt,
+        family=family,
+        enable_thinking=False,
+        reasoning_effort=reasoning_effort,
+    )
+    if probe.count(FIXTURE_PROBE_SENTINEL) != 1:
+        raise ValueError(
+            f"family contract fixture '{name}' cannot be verified: the renderer probe did "
+            "not place the sentinel exactly once"
+        )
+    head, tail = probe.split(FIXTURE_PROBE_SENTINEL, 1)
+    if not recorded_text.startswith(head):
+        raise ValueError(
+            f"family contract fixture '{name}' diverges from the renderer prefix: the "
+            "recorded bytes do not start with the rendered frame"
+        )
+    if tail:
+        index = recorded_text.find(tail, len(head))
+        if index == -1:
+            raise ValueError(
+                f"family contract fixture '{name}' diverges from the renderer assistant "
+                f"prefix: {tail!r} is missing from the recorded bytes"
+            )
+        user_content = recorded_text[len(head) : index]
+        continuation = recorded_text[index + len(tail) :]
+    else:
+        user_content = recorded_text[len(head) :]
+        continuation = ""
+
+    messages = prefix_messages + [{"role": "user", "content": user_content}]
+    if continuation:
+        messages.append({"role": "assistant", "content": continuation})
+    return messages, bool(continuation)
+
+
+def contract_fixture_renderer(
+    tokenizer: Any,
+    *,
+    family: str = "bolt",
+    reasoning_effort: Optional[str] = None,
+) -> Any:
+    """Return a render_fixture(name, contract, recorded_bytes) callable for the prompt matrix.
+
+    Verification works against the schema fields only (prompt_matrix utf8_path + sha256):
+    the row's messages are recovered from the recorded bytes, re-rendered, and compared
+    byte-for-byte by verify_family_contract_fixtures. A contract that additionally records
+    fixture_inputs is rendered from those recorded messages instead.
+    """
+
+    def _render(name: str, contract: Dict[str, Any], recorded: Any) -> str:
+        messages, continue_final_message = _recover_fixture_messages(
+            tokenizer,
+            name,
+            contract,
+            recorded,
+            family=family,
+            reasoning_effort=reasoning_effort,
+        )
+        return apply_chat_template_thinking_off(
+            tokenizer,
+            messages,
+            add_generation_prompt=bool(contract.get("add_generation_prompt", True))
+            and not continue_final_message,
+            family=family,
+            enable_thinking=False,
+            reasoning_effort=reasoning_effort,
+            continue_final_message=True if continue_final_message else None,
+        )
+
+    return _render
+
+
+def build_gguf_export_metadata(
+    preset_name: str,
+    *,
+    quant: str = "Q4_K_M",
+    model_tag: Optional[str] = None,
+    split_e: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Parameterized GGUF export metadata (model tag, quant, pack flags, companion files)."""
+    family = preset_family(preset_name)
+    tag = model_tag or f"mindfall-{preset_name}"
+    meta: Dict[str, Any] = {
+        "preset": str(preset_name),
+        "family": family,
+        "model_tag": tag,
+        "quant": quant,
+        "pack_flags": [],
+        "companion_files": [],
+        "squeeze_gguf_2d": False,
+        "engine_load_path": None,
+        "requires_family_contract": family in FAIL_CLOSED_THINKING_FAMILIES,
+        "census_pending": False,
+    }
+    if family == "bolt":
+        meta["companion_files"] = ["Nemotron-3.5-Bolt-E4B-mmproj-BF16.gguf"]
+        meta["squeeze_gguf_2d"] = True
+        meta["engine_load_path"] = (
+            "cargo run --release --features llama-ffi --bin mindfall_runtime -- "
+            "--model {gguf} --db <path>"
+        )
+    elif family == "cascade3":
+        meta["engine_load_path"] = (
+            "native engine load path: mindfall_runtime --model {gguf} "
+            "--family-contract <PATH> (native Nemotron-H MoE engine)"
+        )
+    elif family == "qwen4":
+        meta["pack_flags"] = [
+            "tripi-pack-npu",
+            "--mode",
+            "moe-q4m",
+            "--split-e",
+            str(split_e) if split_e is not None else "<N>",
+        ]
+        meta["census_pending"] = split_e is None
+        meta["engine_load_path"] = (
+            "mindfall_runtime --model {gguf} --family-contract <PATH> "
+            "(packed with tripi-pack-npu --mode moe-q4m --split-e <N>)"
+        )
+    return meta
+
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are Mindfall, a native neural-memory assistant backed by MongrelDB. "
@@ -220,6 +1066,8 @@ def render_sft_example(
     record: Dict[str, Any],
     tokenizer: Any = None,
     enable_thinking: bool = False,
+    family: str = "bolt",
+    reasoning_effort: Optional[str] = None,
 ) -> Tuple[str, int]:
     """Render an SFT record into (full_text, prompt_end_char).
 
@@ -244,35 +1092,33 @@ def render_sft_example(
                 len(messages),
             )
             prompt_msgs = messages[:first_asst]
-            try:
-                full_text = tokenizer.apply_chat_template(
-                    messages,
-                    tokenize=False,
-                    add_generation_prompt=False,
+            full_text = apply_chat_template_thinking_off(
+                tokenizer,
+                messages,
+                add_generation_prompt=False,
+                family=family,
+                enable_thinking=enable_thinking,
+                reasoning_effort=reasoning_effort,
+            )
+            prompt_text = (
+                apply_chat_template_thinking_off(
+                    tokenizer,
+                    prompt_msgs,
+                    add_generation_prompt=True,
+                    family=family,
                     enable_thinking=enable_thinking,
+                    reasoning_effort=reasoning_effort,
                 )
-                prompt_text = (
-                    tokenizer.apply_chat_template(
-                        prompt_msgs,
-                        tokenize=False,
-                        add_generation_prompt=True,
-                        enable_thinking=enable_thinking,
-                    )
-                    if prompt_msgs
-                    else ""
-                )
-            except TypeError:
-                full_text = tokenizer.apply_chat_template(
-                    messages, tokenize=False, add_generation_prompt=False
-                )
-                prompt_text = (
-                    tokenizer.apply_chat_template(
-                        prompt_msgs, tokenize=False, add_generation_prompt=True
-                    )
-                    if prompt_msgs
-                    else ""
-                )
+                if prompt_msgs
+                else ""
+            )
             return str(full_text), len(str(prompt_text))
+
+        if family in FAIL_CLOSED_THINKING_FAMILIES:
+            raise ThinkingControlError(
+                f"family '{family}' requires a pinned chat template; refusing to fall back "
+                "to ChatML (Cascade is tekken, not ChatML)"
+            )
 
         parts: List[str] = []
         prompt_end_char = 0
@@ -395,8 +1241,13 @@ def tokenize_and_mask_example(
     ignore_index: int = -100,
     copied_symbols: Sequence[str] = (),
     symbol_loss_weight: float = 1.0,
+    add_special_tokens: bool = True,
 ) -> Tuple[Dict[str, Any], MaskingStats]:
-    """Tokenize a rendered example and mask prompt, <mem_result>, and rejected-op tokens."""
+    """Tokenize a rendered example and mask prompt, <mem_result>, and rejected-op tokens.
+
+    `add_special_tokens` follows the recorded serving contract (`add_special`); the
+    offset-less segment fallback never adds special tokens.
+    """
     mem_spans = find_mem_result_char_spans(text)
     rejected_spans = find_rejected_op_char_spans(text)
     masked_spans = sorted(mem_spans + rejected_spans)
@@ -409,7 +1260,7 @@ def tokenize_and_mask_example(
             truncation=True,
             max_length=max_seq_len,
             return_offsets_mapping=True,
-            add_special_tokens=True,
+            add_special_tokens=add_special_tokens,
         )
         input_ids = list(enc["input_ids"])
         attention_mask = list(enc["attention_mask"])
@@ -429,6 +1280,7 @@ def tokenize_and_mask_example(
         ignore_index=ignore_index,
     )
     verify_mem_result_masking(text, labels, offsets, ignore_index=ignore_index)
+    verify_protocol_tag_masking(text, labels, offsets, ignore_index=ignore_index)
     token_weights = _compute_symbol_token_weights(
         text=text,
         labels=labels,
@@ -484,43 +1336,71 @@ def generate_gguf_export_instructions(
     gguf_out_dir: Path,
     quant: str = "Q4_K_M",
     model_tag: str = "mindfall-nemotron-bolt-e4b",
+    *,
+    preset_name: str = DEFAULT_PRESET,
+    split_e: Optional[int] = None,
 ) -> str:
-    """Return shell commands to convert merged HF weights to GGUF for llama.cpp runtime."""
+    """Return shell commands to convert merged HF weights to GGUF for the family runtime.
+
+    Model tag, quant, pack flags, and companion files are parameterized per family:
+    Cascade 3 records its native engine load path and Qwen4 records the census-selected
+    tripi-pack-npu flags. Neither new family attaches Bolt mmproj or DFlash companions.
+    """
+    meta = build_gguf_export_metadata(
+        preset_name, quant=quant, model_tag=model_tag, split_e=split_e
+    )
     f16_path = gguf_out_dir / f"{model_tag}-bf16.gguf"
     q_path = gguf_out_dir / f"{model_tag}-{quant}.gguf"
-    return f"""#!/usr/bin/env bash
-set -euo pipefail
-
-# Mindfall Approach 1 — GGUF Conversion & Quantization for native Rust llama.h runtime
-# Prerequisite: llama.cpp built locally (or on g4) with LLAMA_CPP_DIR set.
-LLAMA_CPP_DIR="${{LLAMA_CPP_DIR:-/content/llama.cpp}}"
-MERGED_DIR="{merged_dir}"
-GGUF_OUT_DIR="{gguf_out_dir}"
-mkdir -p "${{GGUF_OUT_DIR}}"
-
-# 1. Convert merged HuggingFace safetensors to BF16 GGUF
-python3 "${{LLAMA_CPP_DIR}}/convert_hf_to_gguf.py" \\
-  "${{MERGED_DIR}}" \\
-  --outtype bf16 \\
-  --outfile "{f16_path}"
-
-# 2. Quantize to {quant} (recommended: Q4_K_M for Nemotron-3.5-Bolt-E4B, or Q8_0 for lossless)
-"${{LLAMA_CPP_DIR}}/build/bin/llama-quantize" \\
-  "{f16_path}" \\
-  "{q_path}" \\
-  "{quant}"
-
-# 3. Normalize trailing 1-dims in GGUF tensor descriptors in-place so the same
-#    portable GGUF works directly on both llama.cpp and CIX P1 tripi-pack-npu:
-python3 "$(dirname "$0")/squeeze_gguf_2d.py" "{q_path}" "{q_path}"
-
-# Because vision_tower, audio_tower, and multi_modal_projector stay 100% frozen
-# during LoRA SFT, store NVIDIA's official companion mmproj alongside this GGUF:
-#   Nemotron-3.5-Bolt-E4B-mmproj-BF16.gguf (from nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB)
-echo "GGUF ready: {q_path}"
-echo "Run with native Rust runtime:"
-echo "  cargo run --release --features llama-ffi --bin mindfall_runtime -- --model {q_path} --db <path>"
-"""
+    parts: List[str] = [
+        "#!/usr/bin/env bash\n",
+        "set -euo pipefail\n",
+        "\n",
+        "# Mindfall Approach 1 - GGUF Conversion & Quantization for native Rust llama.h runtime\n",
+        f"# Family: {meta['family']} (preset {meta['preset']})\n",
+        "# Prerequisite: llama.cpp built locally (or on g4) with LLAMA_CPP_DIR set.\n",
+        'LLAMA_CPP_DIR="${LLAMA_CPP_DIR:-/content/llama.cpp}"\n',
+        f'MERGED_DIR="{merged_dir}"\n',
+        f'GGUF_OUT_DIR="{gguf_out_dir}"\n',
+        'mkdir -p "${GGUF_OUT_DIR}"\n',
+        "\n",
+        "# 1. Convert merged HuggingFace safetensors to BF16 GGUF\n",
+        'python3 "${LLAMA_CPP_DIR}/convert_hf_to_gguf.py" \\\n',
+        '  "${MERGED_DIR}" \\\n',
+        "  --outtype bf16 \\\n",
+        f'  --outfile "{f16_path}"\n',
+        "\n",
+        f"# 2. Quantize to {quant} (recommended: Q4_K_M, or Q8_0 for lossless)\n",
+        '"${LLAMA_CPP_DIR}/build/bin/llama-quantize" \\\n',
+        f'  "{f16_path}" \\\n',
+        f'  "{q_path}" \\\n',
+        f"  {quant}\n",
+    ]
+    if meta["squeeze_gguf_2d"]:
+        parts.append(
+            "\n# 3. Normalize trailing 1-dims in GGUF tensor descriptors in-place so the same\n"
+            "#    portable GGUF works directly on both llama.cpp and CIX P1 tripi-pack-npu:\n"
+            'python3 "$(dirname "$0")/squeeze_gguf_2d.py" '
+            f'"{q_path}" "{q_path}"\n'
+        )
+    if meta["companion_files"]:
+        parts.append(
+            "\n# Because vision_tower, audio_tower, and multi_modal_projector stay 100% frozen\n"
+            "# during LoRA SFT, store NVIDIA's official companion mmproj alongside this GGUF:\n"
+        )
+        parts.extend(f"#   {name}\n" for name in meta["companion_files"])
+    if meta["pack_flags"]:
+        parts.append(
+            "\n# Pack for the NPU with the census-selected flags:\n"
+            f"#   {' '.join(meta['pack_flags'])}\n"
+        )
+    parts.append(f'\necho "GGUF ready: {q_path}"\n')
+    parts.append('echo "Run with the native runtime:"\n')
+    parts.append(
+        'echo "  '
+        + str(meta["engine_load_path"]).replace("{gguf}", str(q_path))
+        + '"\n'
+    )
+    return "".join(parts)
 
 
 class CharOffsetSmokeTokenizer:
@@ -622,18 +1502,49 @@ def build_synthetic_sft_examples(n: int = 16) -> List[Dict[str, Any]]:
     return examples
 
 
+def resolve_model_preset(args: argparse.Namespace) -> str:
+    """Resolve the effective preset name (Bolt stays the default)."""
+    return str(getattr(args, "model_preset", None) or DEFAULT_PRESET)
+
+
 def resolve_model_name(args: argparse.Namespace) -> str:
-    """Resolve effective HF model ID from --model override or --model-preset."""
-    if getattr(args, "model", None):
-        return str(args.model)
-    return str(MODEL_PRESETS[args.model_preset]["model_name"])
+    """Resolve effective HF model ID from --model override or --model-preset.
+
+    Fails closed when a Cascade 3 / Qwen4 model id is passed without an explicit
+    --model-preset: there is no silent fall-back to the Bolt preset.
+    """
+    explicit_preset = getattr(args, "model_preset", None)
+    model = getattr(args, "model", None)
+    if model:
+        detected = detect_model_family(model)
+        if detected is not None:
+            if not explicit_preset:
+                raise ValueError(
+                    f"--model {model!r} targets family '{detected}'; an explicit "
+                    "--model-preset is required (no silent fall-back to nemotron-bolt-e4b)"
+                )
+            chosen = preset_family(explicit_preset)
+            if chosen != detected:
+                raise ValueError(
+                    f"--model {model!r} targets family '{detected}' but --model-preset "
+                    f"{explicit_preset!r} is family '{chosen}'"
+                )
+        return str(model)
+    return str(MODEL_PRESETS[resolve_model_preset(args)]["model_name"])
 
 
 def validate_adapter_init_args(
     resume: Optional[str],
     init_adapter: Optional[str],
+    *,
+    preset_name: Optional[str] = None,
+    model_name: Optional[str] = None,
 ) -> Optional[Path]:
-    """Validate `--resume` / `--init-adapter` fail-closed before model load."""
+    """Validate --resume / --init-adapter fail-closed before model load.
+
+    Cascade 3 and Qwen4 adapters must never be warm-started from Bolt: the adapter
+    family is detected from adapter_config.json and a mismatch fails closed.
+    """
     if resume and init_adapter:
         raise ValueError("--resume and --init-adapter are mutually exclusive")
     if not init_adapter:
@@ -647,6 +1558,30 @@ def validate_adapter_init_args(
         raise FileNotFoundError(
             f"Requested --init-adapter missing adapter_model.safetensors: {init_path}"
         )
+    target_family = preset_family(preset_name) if preset_name else None
+    if target_family is None and model_name:
+        target_family = detect_model_family(model_name)
+    if target_family in FAIL_CLOSED_THINKING_FAMILIES:
+        try:
+            adapter_cfg = json.loads(
+                (init_path / "adapter_config.json").read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError) as exc:
+            raise ValueError(
+                f"Requested --init-adapter has an unreadable adapter_config.json: {init_path} ({exc})"
+            ) from exc
+        base_id = str(adapter_cfg.get("base_model_name_or_path") or "")
+        source_family = detect_model_family(base_id)
+        if source_family is None and base_id:
+            lowered = base_id.lower()
+            if "bolt" in lowered or "nemotron-3.5" in lowered:
+                source_family = "bolt"
+        if source_family != target_family:
+            raise ValueError(
+                f"refusing to warm-start a '{target_family}' adapter from --init-adapter "
+                f"{init_path} (detected source family '{source_family}', "
+                f"base_model_name_or_path={base_id!r})"
+            )
     return init_path
 
 
@@ -671,10 +1606,24 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     import torch.nn as nn
     import torch.nn.functional as F
 
-    preset = MODEL_PRESETS[args.model_preset]
+    preset_name = resolve_model_preset(args)
+    preset = MODEL_PRESETS[preset_name]
     model_name = resolve_model_name(args)
+    family = preset_family(preset_name)
+    if family in FAIL_CLOSED_THINKING_FAMILIES and not getattr(args, "family_contract", None):
+        raise ValueError(
+            f"--family-contract is required for preset '{preset_name}' (family '{family}'); "
+            "there is no default contract path"
+        )
+    family_contract = (
+        load_family_contract(args.family_contract)
+        if getattr(args, "family_contract", None)
+        else None
+    )
+    assert_contract_matches_family(family_contract, family)
+    token_policy = resolve_contract_token_policy(family_contract)
     cfg = LoRATrainConfig(
-        model_preset=args.model_preset,
+        model_preset=preset_name,
         model_name=model_name,
         enable_thinking=False,
         max_seq_len=args.max_seq_len or preset["default_max_seq_len"],
@@ -705,6 +1654,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     drive_dir = Path(args.drive_dir) if args.drive_dir else None
+    lora_target_discovery: Optional[Dict[str, Any]] = None
 
     if args.synthetic_smoke:
         class TinyCausalLM(nn.Module):
@@ -741,11 +1691,27 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         from peft import LoraConfig, PeftModel, get_peft_model
         from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
-        init_adapter = validate_adapter_init_args(args.resume, getattr(args, "init_adapter", None))
+        init_adapter = validate_adapter_init_args(
+            args.resume,
+            getattr(args, "init_adapter", None),
+            preset_name=preset_name,
+            model_name=cfg.model_name,
+        )
         init_adapter_sha256 = _adapter_fingerprint_sha256(init_adapter)
 
         tokenizer = AutoTokenizer.from_pretrained(cfg.model_name, use_fast=True)
-        if tokenizer.pad_token_id is None:
+        if family_contract is not None:
+            token_policy = apply_contract_token_policy(tokenizer, family_contract)
+            verify_family_contract_fixtures(
+                args.family_contract,
+                contract_fixture_renderer(
+                    tokenizer,
+                    family=family,
+                    reasoning_effort=family_contract.get("reasoning_effort"),
+                ),
+            )
+        elif tokenizer.pad_token_id is None:
+            # Bolt default: no contract, so the legacy EOS-as-PAD fallback stays.
             tokenizer.pad_token = tokenizer.eos_token
 
         model_cfg = AutoConfig.from_pretrained(cfg.model_name)
@@ -777,6 +1743,15 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         # Freeze vision_tower, audio_tower, and multimodal projectors before LoRA wrapping
         freeze_multimodal_towers(base_model)
 
+        # New families resolve LoRA targets from the ACTUAL checkpoint module names.
+        lora_target_discovery = (
+            discover_lora_target_modules(
+                module_names_from_model(base_model), preset, source=cfg.model_name
+            )
+            if family in FAIL_CLOSED_THINKING_FAMILIES
+            else None
+        )
+
         resume_ckpt = None
         if args.resume:
             resume_ckpt = (
@@ -804,7 +1779,12 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                 )
             model = PeftModel.from_pretrained(base_model, str(init_adapter), is_trainable=True)
         else:
-            target_modules = resolve_lora_target_modules(base_model, preset)
+            target_modules = (
+                lora_target_discovery["language_model_regex"]
+                or lora_target_discovery["target_leaf_names"]
+                if lora_target_discovery is not None
+                else resolve_lora_target_modules(base_model, preset)
+            )
             lora_cfg = LoraConfig(
                 r=cfg.lora_r,
                 lora_alpha=cfg.lora_alpha,
@@ -834,7 +1814,15 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     agg_stats = MaskingStats()
     for rec in raw_records:
         text, prompt_end = render_sft_example(
-            rec, tokenizer=tokenizer, enable_thinking=cfg.enable_thinking
+            rec,
+            tokenizer=tokenizer,
+            enable_thinking=cfg.enable_thinking,
+            family=family,
+            reasoning_effort=(
+                family_contract.get("reasoning_effort")
+                if family_contract is not None
+                else preset.get("reasoning_effort")
+            ),
         )
         item, st = tokenize_and_mask_example(
             text=text,
@@ -843,6 +1831,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             max_seq_len=cfg.max_seq_len,
             copied_symbols=rec.get("copied_symbols") or (),
             symbol_loss_weight=sym_w,
+            add_special_tokens=bool(token_policy["add_special_tokens"]),
         )
         if st.supervised_tokens == 0:
             continue
@@ -1118,10 +2107,18 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                     ]
                 }
                 c_text, c_pe = render_sft_example(
-                    chosen_rec, tokenizer=tokenizer, enable_thinking=cfg.enable_thinking
+                    chosen_rec,
+                    tokenizer=tokenizer,
+                    enable_thinking=cfg.enable_thinking,
+                    family=family,
+                    reasoning_effort=preset.get("reasoning_effort"),
                 )
                 r_text, r_pe = render_sft_example(
-                    rejected_rec, tokenizer=tokenizer, enable_thinking=cfg.enable_thinking
+                    rejected_rec,
+                    tokenizer=tokenizer,
+                    enable_thinking=cfg.enable_thinking,
+                    family=family,
+                    reasoning_effort=preset.get("reasoning_effort"),
                 )
                 pi_c = _seq_logp(model, c_text, c_pe)
                 pi_r = _seq_logp(model, r_text, r_pe)
@@ -1195,6 +2192,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         gguf_out_dir=output_dir / "gguf",
         quant=args.gguf_quant,
         model_tag=f"mindfall-{cfg.model_preset}",
+        preset_name=preset_name,
+        split_e=getattr(args, "split_e", None),
     )
     gguf_script_path.write_text(gguf_script, encoding="utf-8")
     os.chmod(gguf_script_path, 0o755)
@@ -1203,6 +2202,11 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         "status": "ok",
         "model_preset": cfg.model_preset,
         "model_name": cfg.model_name,
+        "family": family,
+        "family_contract": str(args.family_contract) if getattr(args, "family_contract", None) else None,
+        "family_contract_family": (family_contract or {}).get("family"),
+        "token_policy": token_policy,
+        "lora_target_discovery": lora_target_discovery,
         "steps": global_step,
         "final_loss": losses[-1] if losses else None,
         "dpo_metrics": dpo_metrics,
@@ -1237,8 +2241,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--model-preset",
         choices=sorted(MODEL_PRESETS.keys()),
-        default="nemotron-bolt-e4b",
-        help="Primary nemotron-bolt-e4b (OpenMDW-1.1) or qwen3-4b / gemma4-e4b / gemma4-e2b",
+        default=None,
+        help=(
+            "Model preset; defaults to nemotron-bolt-e4b. cascade-3-30b-a3b and "
+            "qwen4-35b-a3b MUST be selected explicitly (never inferred from --model)"
+        ),
+    )
+    p.add_argument(
+        "--family-contract",
+        type=str,
+        default=None,
+        help="Recorded serving-contract JSON (required for cascade-3-30b-a3b / qwen4-35b-a3b)",
+    )
+    p.add_argument(
+        "--split-e",
+        type=int,
+        default=None,
+        help="Census-selected tripi-pack-npu --split-e value for the Qwen4 MoE pack",
     )
     p.add_argument(
         "--model",

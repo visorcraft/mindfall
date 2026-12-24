@@ -7,10 +7,13 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::cascade_state_page::CascadeStatePage;
 use crate::error::{MindfallError, Result};
+use crate::hybrid_state_page::{detect_hybrid_family, HybridEnvelope, HybridFamily};
 use crate::kv_economics::{BoltKvGeometry, MongrelKvScope, PartialRopeDeltaTable};
 use crate::ledger::{constant_time_eq, hmac_sha256_hex};
 use crate::page_lifecycle::{validate_header_before_map, PageSecurityHeader};
+use crate::qwen4_state_page::Qwen4StatePage;
 use crate::segmented_kv::{validate_segmented_layout, KvSegmentKind, KvSegmentSpan};
 use crate::working_set::{WorkingSetBudget, WorkingSetController};
 
@@ -1096,7 +1099,7 @@ pub enum PageTransport {
 }
 
 /// Versioned logical memory-page manifest uniting Text, Literal, and Latent transports (P4.3).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryPageManifest {
     pub memory_id: i64,
     pub revision_id: i64,
@@ -1127,6 +1130,37 @@ pub struct MemoryPageManifest {
     /// fingerprint, and integrity fields (closing Codex R14 P1 #1 when keyed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest_hmac_hex: Option<String>,
+    /// Composite manifest schema version. `None` for pre-existing Bolt pages, `Some(2)` for
+    /// composite hybrid pages. Skipped when absent so frozen Bolt HMAC bytes are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_schema: Option<u32>,
+    /// Ordered constituent revisions bound by a schema-2 composite page.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ordered_revisions: Vec<OrderedRevision>,
+    /// SHA-256 of the prefix token IDs encoded as little-endian `u32`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_token_sha256: Option<String>,
+    /// Prefix token count captured in the page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_pos: Option<u32>,
+    /// Served `tmax` the page was captured against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmax: Option<u32>,
+    /// Must be `Some(false)` / `None`; a thinking-on page fails closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_thinking: Option<bool>,
+    /// Census-recorded evidence/question separator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub separator: Option<String>,
+    /// Owning family label (`cascade` / `qwen4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    /// Audit-only SHA-256 of the continuation question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_sha256: Option<String>,
+    /// SHA-256 of the capture system prompt, or of the empty string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_sha256: Option<String>,
 }
 
 impl MemoryPageManifest {
@@ -2261,7 +2295,7 @@ fn digest_to_hex(digest: &[u8]) -> String {
     unsafe { String::from_utf8_unchecked(buf) }
 }
 
-fn compute_combined_checksum(raw_bytes: &[u8], latent_opt: Option<&[u8]>) -> String {
+pub fn compute_combined_checksum(raw_bytes: &[u8], latent_opt: Option<&[u8]>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(raw_bytes);
     if let Some(latent) = latent_opt {
@@ -4716,6 +4750,7 @@ mod tests {
             payload_reference: "p_arc".into(),
             checksum,
             manifest_hmac_hex: None,
+            ..Default::default()
         };
         let dir = tempfile::tempdir().unwrap();
         let store = MemoryPageStore::open(dir.path()).unwrap();
@@ -5075,6 +5110,7 @@ mod tests {
             payload_reference: "p_hmac".into(),
             checksum,
             manifest_hmac_hex: None,
+            ..Default::default()
         };
         let dir = tempfile::tempdir().unwrap();
         let store = MemoryPageStore::open(dir.path()).unwrap();
@@ -5431,6 +5467,7 @@ mod tests {
             payload_reference: "p4120".into(),
             checksum: compute_combined_checksum(&raw, Some(&wire)),
             manifest_hmac_hex: None,
+            ..Default::default()
         };
         store
             .stage_and_publish(
@@ -5670,6 +5707,7 @@ mod tests {
             payload_reference: "p_hmac".into(),
             checksum: compute_combined_checksum(&raw, Some(&wire)),
             manifest_hmac_hex: None,
+            ..Default::default()
         };
         store
             .stage_and_publish(
@@ -5821,6 +5859,7 @@ mod tests {
             payload_reference: "p_oversized".into(),
             checksum: compute_combined_checksum(&raw, Some(&wire)),
             manifest_hmac_hex: None,
+            ..Default::default()
         };
         store
             .stage_and_publish(
@@ -5864,5 +5903,666 @@ mod tests {
             "unexpected error: {err:?}"
         );
         assert!(sess.prefix_index.state.entries.is_empty());
+    }
+}
+
+/// Composite manifest schema version used by Cascade / Qwen4 hybrid pages.
+pub const COMPOSITE_MANIFEST_SCHEMA: u32 = 2;
+
+/// One ordered constituent revision bound by a schema-2 composite hybrid page.
+///
+/// `revision_id` is frozen to `memories.id`; a per-lineage ordinal or counter is never used.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderedRevision {
+    pub memory_id: i64,
+    pub revision_id: i64,
+    pub lineage_id: i64,
+    pub content_hash: String,
+    pub valid_from_ts: i64,
+    pub valid_to_ts: i64,
+    pub repo_id: i64,
+}
+
+impl OrderedRevision {
+    /// Fail closed unless `revision_id == memory_id`.
+    pub fn validate_identity(&self) -> Result<()> {
+        if self.revision_id != self.memory_id {
+            return Err(MindfallError::Authorization(format!(
+                "composite revision_id {} does not equal memory_id {}",
+                self.revision_id, self.memory_id
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// One stored `memories` row re-read at the turn snapshot for composite authorization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstituentRevisionRow {
+    pub id: i64,
+    pub origin_lineage_id: i64,
+    pub content: String,
+    pub repo_id: i64,
+    pub valid_from_ts: i64,
+    pub valid_to_ts: i64,
+    pub pending_invalidation: bool,
+}
+
+/// Decoded `.lat` summary of a hybrid-state page used by inspect and candidate scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HybridPageSummary {
+    pub family: HybridFamily,
+    pub n_pos: u32,
+    pub tmax: u32,
+    pub prefix_token_sha256_hex: String,
+    pub ordered_memory_ids: Vec<i64>,
+}
+
+/// Result of a family-aware candidate scan over the shared page store.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HybridCandidateScan {
+    pub candidates: Vec<String>,
+    pub foreign_family_skipped: usize,
+    pub stale_skipped: usize,
+}
+
+impl MemoryPageManifest {
+    /// Whether this manifest declares the schema-2 composite layout.
+    pub fn is_composite(&self) -> bool {
+        self.manifest_schema == Some(COMPOSITE_MANIFEST_SCHEMA)
+    }
+
+    /// Declared hybrid family, if any.
+    pub fn hybrid_family(&self) -> Option<HybridFamily> {
+        HybridFamily::from_representation_kind(&self.representation_kind)
+    }
+
+    /// Fail closed on any schema-2 manifest invariant.
+    pub fn validate_composite_schema(&self) -> Result<()> {
+        if !self.is_composite() {
+            return Ok(());
+        }
+        if self.ordered_revisions.is_empty() {
+            return Err(MindfallError::Validation(
+                "schema-2 composite manifest requires a non-empty ordered_revisions list".into(),
+            ));
+        }
+        if self.hybrid_family().is_none() {
+            return Err(MindfallError::Validation(format!(
+                "schema-2 composite manifest has unsupported representation_kind '{}'",
+                self.representation_kind
+            )));
+        }
+        if self.enable_thinking == Some(true) {
+            return Err(MindfallError::Validation(
+                "schema-2 composite manifest must record enable_thinking == false".into(),
+            ));
+        }
+        for rev in &self.ordered_revisions {
+            rev.validate_identity()?;
+        }
+        Ok(())
+    }
+}
+
+/// Decode and cross-check a hybrid-state `.lat` blob against its manifest.
+///
+/// A present `.lat` that is neither `MKKV` nor the manifest's declared family codec fails closed.
+pub fn verify_manifest_and_hybrid_blob(
+    manifest: &MemoryPageManifest,
+    latent: &[u8],
+) -> Result<HybridPageSummary> {
+    manifest.validate_composite_schema()?;
+    let magic_family = detect_hybrid_family(latent)?;
+    let declared = manifest.hybrid_family().ok_or_else(|| {
+        MindfallError::Validation(format!(
+            "page {} carries {} hybrid magic but manifest representation_kind is '{}'",
+            manifest.payload_reference,
+            magic_family.as_str(),
+            manifest.representation_kind
+        ))
+    })?;
+    if declared != magic_family {
+        return Err(MindfallError::Validation(format!(
+            "page {} declares family {} but its .lat magic is {}",
+            manifest.payload_reference,
+            declared.as_str(),
+            magic_family.as_str()
+        )));
+    }
+    let envelope = HybridEnvelope::decode(latent)?;
+    match magic_family {
+        HybridFamily::Cascade => {
+            CascadeStatePage::decode(latent)?;
+        }
+        HybridFamily::Qwen4 => {
+            Qwen4StatePage::decode(latent)?;
+        }
+    }
+    if let Some(n_pos) = manifest.n_pos {
+        if n_pos != envelope.n_pos {
+            return Err(MindfallError::Validation(format!(
+                "page {} manifest n_pos {n_pos} != page header {}",
+                manifest.payload_reference, envelope.n_pos
+            )));
+        }
+    }
+    if let Some(tmax) = manifest.tmax {
+        if tmax != envelope.tmax {
+            return Err(MindfallError::Validation(format!(
+                "page {} manifest tmax {tmax} != page header {}",
+                manifest.payload_reference, envelope.tmax
+            )));
+        }
+    }
+    if let Some(ref prefix) = manifest.prefix_token_sha256 {
+        let hex = envelope
+            .prefix_token_sha256
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        if !prefix.eq_ignore_ascii_case(&hex) {
+            return Err(MindfallError::Validation(format!(
+                "page {} manifest prefix_token_sha256 does not match the page header",
+                manifest.payload_reference
+            )));
+        }
+    }
+    Ok(HybridPageSummary {
+        family: magic_family,
+        n_pos: envelope.n_pos,
+        tmax: envelope.tmax,
+        prefix_token_sha256_hex: envelope
+            .prefix_token_sha256
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        ordered_memory_ids: manifest
+            .ordered_revisions
+            .iter()
+            .map(|r| r.memory_id)
+            .collect(),
+    })
+}
+
+/// Authorize every ordered constituent revision of a schema-2 composite page.
+///
+/// Fails closed unless each tuple matches the re-read row exactly, its repo is authorized, it is
+/// visible at `as_of_ts` (or at `now_ts` when no explicit `as_of` is requested), and no pending
+/// invalidation receipt exists.
+pub fn authorize_composite_revisions(
+    manifest: &MemoryPageManifest,
+    rows: &[ConstituentRevisionRow],
+    authorized_repos: &HashSet<i64>,
+    as_of_ts: Option<i64>,
+    now_ts: i64,
+) -> Result<()> {
+    manifest.validate_composite_schema()?;
+    if !manifest.is_composite() {
+        return Err(MindfallError::Validation(
+            "composite authorization requires a schema-2 manifest".into(),
+        ));
+    }
+    if rows.len() != manifest.ordered_revisions.len() {
+        return Err(MindfallError::Authorization(format!(
+            "composite page {} expects {} constituent rows, got {}",
+            manifest.payload_reference,
+            manifest.ordered_revisions.len(),
+            rows.len()
+        )));
+    }
+    for (idx, (rev, row)) in manifest
+        .ordered_revisions
+        .iter()
+        .zip(rows.iter())
+        .enumerate()
+    {
+        rev.validate_identity()?;
+        if row.id != rev.revision_id || row.id != rev.memory_id {
+            return Err(MindfallError::Authorization(format!(
+                "composite revision[{idx}] stored row id {} != revision_id {}",
+                row.id, rev.revision_id
+            )));
+        }
+        if row.origin_lineage_id != rev.lineage_id {
+            return Err(MindfallError::Authorization(format!(
+                "composite revision[{idx}] lineage {} != row origin_lineage_id {}",
+                rev.lineage_id, row.origin_lineage_id
+            )));
+        }
+        let content_hash = sha256_bytes_hex(row.content.as_bytes());
+        if content_hash != rev.content_hash {
+            return Err(MindfallError::Authorization(format!(
+                "composite revision[{idx}] content SHA-256 mismatch for memory {}",
+                rev.memory_id
+            )));
+        }
+        if row.repo_id != rev.repo_id {
+            return Err(MindfallError::Authorization(format!(
+                "composite revision[{idx}] repo {} != row repo_id {}",
+                rev.repo_id, row.repo_id
+            )));
+        }
+        if !authorized_repos.contains(&rev.repo_id) {
+            return Err(MindfallError::Authorization(format!(
+                "composite revision[{idx}] repo {} is not authorized for this turn",
+                rev.repo_id
+            )));
+        }
+        if row.valid_from_ts != rev.valid_from_ts || row.valid_to_ts != rev.valid_to_ts {
+            return Err(MindfallError::Authorization(format!(
+                "composite revision[{idx}] validity window does not match the stored row"
+            )));
+        }
+        // Without an explicit as_of the row must still be visible *now*: an expired row
+        // (now > valid_to) is never authorized.
+        let ts = as_of_ts.unwrap_or(now_ts);
+        if ts < row.valid_from_ts || (row.valid_to_ts != 0 && ts >= row.valid_to_ts) {
+            return Err(MindfallError::Authorization(format!(
+                "composite revision[{idx}] memory {} is not visible at ts {ts}",
+                rev.memory_id
+            )));
+        }
+        if row.pending_invalidation {
+            return Err(MindfallError::Authorization(format!(
+                "composite revision[{idx}] memory {} has a pending invalidation receipt",
+                rev.memory_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `memory_id -> [page_ref]` index used to mark composite pages stale on invalidation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompositePageIndex {
+    by_memory: BTreeMap<i64, Vec<String>>,
+    stale: HashSet<String>,
+}
+
+/// File name of the durable composite invalidation index inside a page store.
+pub const COMPOSITE_INDEX_FILENAME: &str = "_mindfall_composite_index.json";
+
+impl CompositePageIndex {
+    /// Build the index from every published manifest in `store`.
+    pub fn build(store: &MemoryPageStore) -> Result<Self> {
+        let mut index = Self::default();
+        for page_ref in store.list_manifest_refs()? {
+            let Ok(manifest) = store.read_manifest(&page_ref) else {
+                continue;
+            };
+            if !manifest.is_composite() {
+                continue;
+            }
+            for rev in &manifest.ordered_revisions {
+                index
+                    .by_memory
+                    .entry(rev.memory_id)
+                    .or_default()
+                    .push(page_ref.clone());
+            }
+        }
+        Ok(index)
+    }
+
+    /// Register one published composite page.
+    pub fn insert_page(&mut self, manifest: &MemoryPageManifest) {
+        if !manifest.is_composite() {
+            return;
+        }
+        for rev in &manifest.ordered_revisions {
+            let entry = self.by_memory.entry(rev.memory_id).or_default();
+            if !entry.iter().any(|r| r == &manifest.payload_reference) {
+                entry.push(manifest.payload_reference.clone());
+            }
+        }
+    }
+
+    /// Page refs bound to `memory_id`.
+    pub fn pages_for_memory(&self, memory_id: i64) -> &[String] {
+        self.by_memory
+            .get(&memory_id)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Mark every composite page bound to `memory_id` stale; returns the number marked.
+    pub fn mark_stale_for_memory(&mut self, memory_id: i64) -> usize {
+        let mut marked = 0usize;
+        if let Some(refs) = self.by_memory.get(&memory_id) {
+            for r in refs {
+                if self.stale.insert(r.clone()) {
+                    marked += 1;
+                }
+            }
+        }
+        marked
+    }
+
+    /// Whether `page_ref` was marked stale.
+    pub fn is_stale(&self, page_ref: &str) -> bool {
+        self.stale.contains(page_ref)
+    }
+
+    /// Every stale page ref.
+    pub fn stale_refs(&self) -> &HashSet<String> {
+        &self.stale
+    }
+
+    /// Re-apply every stale mark recorded in a persisted snapshot of this index.
+    fn merge_persisted_stale(&mut self, persisted: &CompositePageIndex) {
+        for page_ref in &persisted.stale {
+            self.stale.insert(page_ref.clone());
+        }
+    }
+}
+
+impl MemoryPageStore {
+    /// Rebuild the composite index from published manifests and re-apply every stale mark
+    /// persisted by a previous process, so invalidations survive a restart.
+    pub fn load_composite_index(&self) -> Result<CompositePageIndex> {
+        let mut index = CompositePageIndex::build(self)?;
+        let path = self.root.join(COMPOSITE_INDEX_FILENAME);
+        if !path.exists() {
+            return Ok(index);
+        }
+        let bytes = read_bounded_file(&path, MAX_MANIFEST_BYTES)?;
+        let persisted: CompositePageIndex = serde_json::from_slice(&bytes)?;
+        index.merge_persisted_stale(&persisted);
+        Ok(index)
+    }
+
+    /// Persist the composite invalidation index atomically under the exclusive page-store lock.
+    pub fn persist_composite_index(&self, index: &CompositePageIndex) -> Result<()> {
+        let _lock = self.acquire_page_store_lock()?;
+        let path = self.root.join(COMPOSITE_INDEX_FILENAME);
+        let json = serde_json::to_vec_pretty(index)?;
+        Self::write_atomic(&path, &json)
+    }
+
+    /// Decode and validate the hybrid `.lat` blob of one published page.
+    pub fn inspect_hybrid_page(&self, page_ref: &str) -> Result<HybridPageSummary> {
+        let manifest = self.read_manifest(page_ref)?;
+        let lat_path = self.root.join(format!("{page_ref}.lat"));
+        let latent = fs::read(&lat_path)
+            .map_err(|e| MindfallError::Runtime(format!("read {}: {e}", lat_path.display())))?;
+        verify_manifest_and_hybrid_blob(&manifest, &latent)
+    }
+
+    /// Family-aware candidate scan: foreign-family pages are skipped and counted, never fatal.
+    pub fn scan_hybrid_page_candidates(
+        &self,
+        family: HybridFamily,
+        stale: &CompositePageIndex,
+    ) -> Result<HybridCandidateScan> {
+        let mut scan = HybridCandidateScan::default();
+        let mut refs: Vec<String> = self.list_manifest_refs()?.into_iter().collect();
+        refs.sort();
+        for page_ref in refs {
+            let Ok(manifest) = self.read_manifest(&page_ref) else {
+                continue;
+            };
+            match manifest.hybrid_family() {
+                Some(f) if f == family => {}
+                _ => {
+                    scan.foreign_family_skipped += 1;
+                    continue;
+                }
+            }
+            if stale.is_stale(&page_ref) {
+                scan.stale_skipped += 1;
+                continue;
+            }
+            scan.candidates.push(page_ref);
+        }
+        Ok(scan)
+    }
+}
+
+#[cfg(test)]
+mod hybrid_composite_tests {
+    use super::*;
+
+    /// Frozen pre-change Bolt manifest JSON, in canonical field order, with no composite fields.
+    const FROZEN_BOLT_MANIFEST_JSON: &str = r#"{"memory_id":7,"revision_id":7,"parent_id":null,"lineage_id":3,"principal_scope":[1,2],"policy_generation":4,"transaction_generation":5,"valid_from_ts":100,"valid_to_ts":0,"content_hash":"abc","source_byte_ranges":[[0,10]],"tokenizer_fingerprint":"tok","token_ids":[1,2],"byte_token_map":[],"embedder_fingerprint":"emb","representation_kind":"mongrel_kv","model_fingerprint":"bolt","adapter_fingerprint":null,"layer_set":[0,1],"shape":[2,3,4],"dtype":"bf16","quantization":"none","position_contract":"rope","payload_reference":"p_frozen","checksum":"sum"}"#;
+
+    fn frozen_bolt_manifest() -> MemoryPageManifest {
+        serde_json::from_str(FROZEN_BOLT_MANIFEST_JSON).expect("frozen manifest parses")
+    }
+
+    #[test]
+    fn frozen_bolt_manifest_signs_and_verifies_byte_for_byte() {
+        let manifest = frozen_bolt_manifest();
+        assert!(manifest.manifest_schema.is_none());
+        assert!(manifest.ordered_revisions.is_empty());
+        // New optional fields must not appear in canonical bytes.
+        assert_eq!(
+            serde_json::to_vec(&manifest).expect("serialize"),
+            FROZEN_BOLT_MANIFEST_JSON.as_bytes().to_vec()
+        );
+        let mut signed = manifest.clone();
+        signed.sign_hmac(b"frozen-key").expect("sign");
+        signed.verify_hmac(b"frozen-key").expect("verify");
+        assert!(signed.verify_hmac(b"other-key").is_err());
+        let mut tampered = signed.clone();
+        tampered.memory_id = 8;
+        assert!(tampered.verify_hmac(b"frozen-key").is_err());
+    }
+
+    #[test]
+    fn composite_schema_requires_ordered_revisions_and_matching_ids() {
+        let mut m = frozen_bolt_manifest();
+        m.manifest_schema = Some(COMPOSITE_MANIFEST_SCHEMA);
+        m.representation_kind = "cascade_hybrid_state".into();
+        let err = m
+            .validate_composite_schema()
+            .expect_err("empty ordered_revisions must fail");
+        assert!(err.to_string().contains("ordered_revisions"), "{err}");
+
+        m.ordered_revisions.push(OrderedRevision {
+            memory_id: 11,
+            revision_id: 12,
+            lineage_id: 3,
+            content_hash: "h".into(),
+            valid_from_ts: 0,
+            valid_to_ts: 0,
+            repo_id: 2,
+        });
+        assert!(m.validate_composite_schema().is_err(), "id mismatch");
+
+        m.ordered_revisions[0].revision_id = 11;
+        m.enable_thinking = Some(true);
+        assert!(m.validate_composite_schema().is_err(), "thinking must fail");
+        m.enable_thinking = Some(false);
+        m.validate_composite_schema().expect("valid composite");
+    }
+
+    fn composite_manifest() -> MemoryPageManifest {
+        let mut m = frozen_bolt_manifest();
+        m.manifest_schema = Some(COMPOSITE_MANIFEST_SCHEMA);
+        m.representation_kind = "qwen4_hybrid_state".into();
+        m.ordered_revisions = vec![OrderedRevision {
+            memory_id: 11,
+            revision_id: 11,
+            lineage_id: 3,
+            content_hash: sha256_bytes_hex(b"row-content"),
+            valid_from_ts: 100,
+            valid_to_ts: 0,
+            repo_id: 2,
+        }];
+        m
+    }
+
+    fn row() -> ConstituentRevisionRow {
+        ConstituentRevisionRow {
+            id: 11,
+            origin_lineage_id: 3,
+            content: "row-content".into(),
+            repo_id: 2,
+            valid_from_ts: 100,
+            valid_to_ts: 0,
+            pending_invalidation: false,
+        }
+    }
+
+    /// Turn timestamp used by the composite authorization tests.
+    const COMPOSITE_NOW: i64 = 150;
+
+    #[test]
+    fn composite_authorization_revalidates_every_revision() {
+        let m = composite_manifest();
+        let repos: HashSet<i64> = [2].into_iter().collect();
+        authorize_composite_revisions(&m, &[row()], &repos, None, COMPOSITE_NOW)
+            .expect("authorized");
+
+        let mut bad = row();
+        bad.id = 12;
+        assert!(
+            authorize_composite_revisions(&m, &[bad.clone()], &repos, None, COMPOSITE_NOW).is_err()
+        );
+
+        let mut bad = row();
+        bad.origin_lineage_id = 9;
+        assert!(
+            authorize_composite_revisions(&m, &[bad.clone()], &repos, None, COMPOSITE_NOW).is_err()
+        );
+
+        let mut bad = row();
+        bad.content = "mutated".into();
+        assert!(
+            authorize_composite_revisions(&m, &[bad.clone()], &repos, None, COMPOSITE_NOW).is_err()
+        );
+
+        let mut bad = row();
+        bad.repo_id = 5;
+        assert!(
+            authorize_composite_revisions(&m, &[bad.clone()], &repos, None, COMPOSITE_NOW).is_err()
+        );
+
+        let mut bad = row();
+        bad.pending_invalidation = true;
+        assert!(
+            authorize_composite_revisions(&m, &[bad.clone()], &repos, None, COMPOSITE_NOW).is_err()
+        );
+
+        let other_repo: HashSet<i64> = [9].into_iter().collect();
+        assert!(
+            authorize_composite_revisions(&m, &[row()], &other_repo, None, COMPOSITE_NOW).is_err()
+        );
+
+        // as_of before valid_from hides the revision.
+        assert!(
+            authorize_composite_revisions(&m, &[row()], &repos, Some(50), COMPOSITE_NOW).is_err()
+        );
+    }
+
+    #[test]
+    fn composite_authorization_rejects_pending_kv_invalidation_outbox_receipt() {
+        let m = composite_manifest();
+        let repos: HashSet<i64> = [2].into_iter().collect();
+        let mut pending = row();
+        pending.pending_invalidation = true;
+        let err = authorize_composite_revisions(&m, &[pending], &repos, None, COMPOSITE_NOW)
+            .expect_err("a pending kv_invalidation_outbox receipt must deny the page");
+        assert!(
+            err.to_string().contains("pending invalidation receipt"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn composite_authorization_enforces_as_of_and_now_boundaries() {
+        let repos: HashSet<i64> = [2].into_iter().collect();
+        let mut m = composite_manifest();
+        m.ordered_revisions[0].valid_to_ts = 200;
+        let mut bounded = row();
+        bounded.valid_to_ts = 200;
+
+        // Explicit as_of boundaries over the half-open [valid_from, valid_to) window.
+        authorize_composite_revisions(&m, &[bounded.clone()], &repos, Some(100), COMPOSITE_NOW)
+            .expect("as_of == valid_from is visible");
+        assert!(
+            authorize_composite_revisions(&m, &[bounded.clone()], &repos, Some(99), COMPOSITE_NOW)
+                .is_err(),
+            "as_of < valid_from must fail closed"
+        );
+        authorize_composite_revisions(&m, &[bounded.clone()], &repos, Some(199), COMPOSITE_NOW)
+            .expect("as_of == valid_to - 1 is visible");
+        assert!(
+            authorize_composite_revisions(&m, &[bounded.clone()], &repos, Some(200), COMPOSITE_NOW)
+                .is_err(),
+            "as_of == valid_to must fail closed"
+        );
+
+        // Without as_of the row must still be visible now: now > valid_to denies.
+        authorize_composite_revisions(&m, &[bounded.clone()], &repos, None, 199)
+            .expect("now inside the window is visible");
+        assert!(
+            authorize_composite_revisions(&m, &[bounded.clone()], &repos, None, 200).is_err(),
+            "now == valid_to must fail closed"
+        );
+        assert!(
+            authorize_composite_revisions(&m, &[bounded.clone()], &repos, None, 201).is_err(),
+            "now > valid_to must fail closed"
+        );
+        assert!(
+            authorize_composite_revisions(&m, &[bounded.clone()], &repos, None, 99).is_err(),
+            "now < valid_from must fail closed"
+        );
+
+        // An open-ended row (valid_to_ts == 0) stays visible at any now >= valid_from.
+        authorize_composite_revisions(&composite_manifest(), &[row()], &repos, None, i64::MAX)
+            .expect("open-ended row stays visible");
+    }
+
+    #[test]
+    fn composite_index_persists_stale_marks_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = b"composite raw body".to_vec();
+        let lat = b"composite latent blob".to_vec();
+        let mut m = composite_manifest();
+        m.payload_reference = "hs_qwen4_persist".into();
+        m.content_hash = sha256_bytes_hex(&raw);
+        m.checksum = compute_combined_checksum(&raw, Some(&lat));
+        let store = MemoryPageStore::open(dir.path()).unwrap();
+        store
+            .stage_and_publish(
+                &m,
+                &PagePayload {
+                    raw_bytes: raw,
+                    latent_blob: Some(lat),
+                },
+            )
+            .unwrap();
+
+        let mut index = store.load_composite_index().unwrap();
+        assert!(!index.is_stale("hs_qwen4_persist"));
+        assert_eq!(index.mark_stale_for_memory(11), 1);
+        store.persist_composite_index(&index).unwrap();
+
+        // A fresh store handle (new process) must still observe the invalidation.
+        let reopened = MemoryPageStore::open(dir.path()).unwrap();
+        let loaded = reopened.load_composite_index().unwrap();
+        assert!(
+            loaded.is_stale("hs_qwen4_persist"),
+            "stale marks must survive a restart"
+        );
+        assert_eq!(
+            loaded.pages_for_memory(11),
+            ["hs_qwen4_persist".to_string()]
+        );
+    }
+
+    #[test]
+    fn composite_index_marks_pages_stale_per_memory() {
+        let mut index = CompositePageIndex::default();
+        let mut m = composite_manifest();
+        m.payload_reference = "hs_qwen4_abc".into();
+        index.insert_page(&m);
+        assert_eq!(index.pages_for_memory(11), ["hs_qwen4_abc".to_string()]);
+        assert!(!index.is_stale("hs_qwen4_abc"));
+        assert_eq!(index.mark_stale_for_memory(11), 1);
+        assert!(index.is_stale("hs_qwen4_abc"));
+        assert_eq!(index.mark_stale_for_memory(999), 0);
     }
 }
