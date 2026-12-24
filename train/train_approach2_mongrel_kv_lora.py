@@ -1185,6 +1185,25 @@ def apply_pack_order_to_doc(doc_txt: str, pack_order: str) -> Tuple[str, bool]:
     else:
         spans = []
 
+    # Fail closed if non-whitespace prose exists outside parsed [mem:ID] blocks.
+    if spans:
+        s0, e0 = spans[0]
+        env = doc_txt[s0:e0]
+        gt = env.find(">")
+        close_pos = env.lower().rfind("</mem_result>")
+        if gt < 0 or close_pos <= gt:
+            return doc_txt, False
+        remainder = env[gt + 1 : close_pos]
+    else:
+        remainder = doc_txt
+    for _mid, blk in blocks:
+        pos = remainder.find(blk)
+        if pos < 0:
+            return doc_txt, False
+        remainder = remainder[:pos] + remainder[pos + len(blk) :]
+    if remainder.strip():
+        return doc_txt, False
+
     n = len(blocks)
     if pack_order == "u_shape":
         order = list(range(1, n, 2)) + list(range(n - 2 if (n % 2 == 0) else n - 1, -1, -2))

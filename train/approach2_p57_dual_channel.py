@@ -1172,27 +1172,31 @@ def _pack_evidence_hits_within_budget(
     if max_doc_tokens <= 0 or orig_toks <= max_doc_tokens:
         ordered_hits = _reorder_packed_hits(hits, pack_order)
         ordered_doc = full_doc if pack_order == "forward" else _fmt(ordered_hits, compact_words=0)
-        return {
-            "doc_txt": ordered_doc,
-            "original_hit_ids": orig_ids,
-            "retained_hit_ids": [h.get("id") for h in ordered_hits],
-            "retained_hits": ordered_hits,
-            "original_doc_tokens": orig_toks,
-            "retained_doc_tokens": _tok_len(ordered_doc) if pack_order != "forward" else orig_toks,
-            "was_truncated": False,
-        }
+        ordered_toks = _tok_len(ordered_doc) if pack_order != "forward" else orig_toks
+        if max_doc_tokens <= 0 or ordered_toks <= max_doc_tokens:
+            return {
+                "doc_txt": ordered_doc,
+                "original_hit_ids": orig_ids,
+                "retained_hit_ids": [h.get("id") for h in ordered_hits],
+                "retained_hits": ordered_hits,
+                "retained_hits_rank_order": list(hits),
+                "original_doc_tokens": orig_toks,
+                "retained_doc_tokens": ordered_toks,
+                "was_truncated": False,
+            }
 
     best_doc = ""
     best_kept: List[Dict[str, Any]] = []
+    best_kept_rank_order: List[Dict[str, Any]] = []
     best_toks = orig_toks
-    best_mid = 0
     for k_keep in range(len(hits), 0, -1):
         cand_hits = list(hits[:k_keep])
+        ordered_cand = _reorder_packed_hits(cand_hits, pack_order) if pack_order != "forward" else cand_hits
         lo, hi = 1, max(16, int(max_doc_tokens))
         found_for_k: Optional[Tuple[int, str, int]] = None
         while lo <= hi:
             mid = (lo + hi) // 2
-            cand_doc = _fmt(cand_hits, compact_words=mid)
+            cand_doc = _fmt(ordered_cand, compact_words=mid)
             cand_toks = _tok_len(cand_doc)
             if cand_toks <= max_doc_tokens:
                 found_for_k = (mid, cand_doc, cand_toks)
@@ -1200,8 +1204,9 @@ def _pack_evidence_hits_within_budget(
             else:
                 hi = mid - 1
         if found_for_k is not None:
-            best_mid, best_doc, best_toks = found_for_k
-            best_kept = cand_hits
+            _best_mid, best_doc, best_toks = found_for_k
+            best_kept = ordered_cand
+            best_kept_rank_order = cand_hits
             break
 
     if not best_doc:
@@ -1218,16 +1223,13 @@ def _pack_evidence_hits_within_budget(
             "original_hit_ids": orig_ids,
             "retained_hit_ids": [],
             "retained_hits": [],
+            "retained_hits_rank_order": [],
             "original_doc_tokens": orig_toks,
             "retained_doc_tokens": empty_toks,
             "was_truncated": True,
             "budget_exceeded": True,
         }
 
-    if pack_order != "forward":
-        best_kept = _reorder_packed_hits(best_kept, pack_order)
-        best_doc = _fmt(best_kept, compact_words=best_mid)
-        best_toks = _tok_len(best_doc)
     assert best_toks <= max_doc_tokens, (
         f"Packed evidence exceeded max_doc_tokens: {best_toks} > {max_doc_tokens}"
     )
@@ -1240,6 +1242,7 @@ def _pack_evidence_hits_within_budget(
         "original_hit_ids": orig_ids,
         "retained_hit_ids": [h.get("id") for h in best_kept],
         "retained_hits": list(best_kept),
+        "retained_hits_rank_order": list(best_kept_rank_order),
         "original_doc_tokens": orig_toks,
         "retained_doc_tokens": best_toks,
         "was_truncated": True,
@@ -2378,7 +2381,8 @@ def _run_locked_120_suite(
         # Codex R11 P2-04: align literal reader evidence with the exact budget-retained hits,
         # selecting the highest-scored hit even when `pack_order` reorders the packed XML.
         retained_hits = packed.get("retained_hits") or []
-        top1_hit = _select_top_scored_hit(retained_hits)
+        retained_hits_rank_order = packed.get("retained_hits_rank_order") or retained_hits
+        top1_hit = _select_top_scored_hit(retained_hits_rank_order)
         top1_content = str(top1_hit.get("content") or "") if top1_hit else ""
         # The literal reader consumes only the top-1 document, so its admission budget is keyed to
         # top-1 size rather than the aggregate multi-hit context.
@@ -2394,6 +2398,7 @@ def _run_locked_120_suite(
             "q_txt": q_txt,
             "doc_txt": packed["doc_txt"],
             "retained_hits": retained_hits,
+            "retained_hits_rank_order": retained_hits_rank_order,
             "top1_content": top1_content,
             "top1_doc_tokens": top1_doc_tokens,
             "top1_tenant": top1_tenant,
@@ -2848,7 +2853,7 @@ def _run_locked_120_suite(
                     g_res = run_front_gate_windowed_multihit(
                         question=q_txt,
                         req_tenant=item["req_tenant"],
-                        hits=item["retained_hits"],
+                        hits=item.get("retained_hits_rank_order") or item["retained_hits"],
                         tokenizer=tokenizer,
                         base_model=base_model,
                         embed_layer=embed_layer,

@@ -11588,6 +11588,27 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertEqual(packed_r0["retained_hit_ids"][0], 101)
         self.assertEqual(p57._select_top_scored_hit(packed_r0["retained_hits"])["id"], 101)
 
+        # kimi_a2 bug fix: tokenizer whose length jumps +2 under u_shape_r0_first at exact budget boundary.
+        class _OrderSensitiveTok:
+            def __call__(self, text, add_special_tokens=False):
+                from types import SimpleNamespace
+                base = len(text.split())
+                if "[mem:101]" in text and "[mem:103]" in text and text.find("[mem:101]") < text.find("[mem:103]"):
+                    base += 2
+                return SimpleNamespace(input_ids=[1] * base)
+
+        fwd_len = len(_OrderSensitiveTok()(p57._pack_evidence_hits_within_budget(
+            hits, _WS(), mode="hybrid", query="q", max_doc_tokens=0, use_chat_template=False, pack_order="forward"
+        )["doc_txt"]).input_ids)
+        packed_b = p57._pack_evidence_hits_within_budget(
+            hits, _OrderSensitiveTok(), mode="hybrid", query="q", max_doc_tokens=fwd_len, use_chat_template=False, pack_order="u_shape_r0_first"
+        )
+        self.assertLessEqual(packed_b["retained_doc_tokens"], fwd_len)
+        self.assertEqual(
+            [h["id"] for h in packed_b["retained_hits_rank_order"]],
+            sorted([h["id"] for h in packed_b["retained_hits"]]),
+        )
+
     def test_trainer_apply_pack_order_to_doc_and_cli(self) -> None:
         """Wave 13 unit test: training-time doc pack-order augmentation mirrors eval order and fails closed."""
         try:
@@ -11630,6 +11651,16 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         sm, cm = tr.apply_pack_order_to_doc(multi, "u_shape")
         self.assertFalse(cm)
         self.assertEqual(sm, multi)
+
+        # Non-whitespace prose between/outside blocks fails closed (kimi_a2 fix)
+        prose_in = '<mem_result op="query" mode="hybrid" count="2">\nNote:\n[mem:0] a [/mem:0]\n[mem:1] b [/mem:1]\n</mem_result>'
+        sp, cp = tr.apply_pack_order_to_doc(prose_in, "u_shape")
+        self.assertFalse(cp)
+        self.assertEqual(sp, prose_in)
+        prose_bare = "Intro\n[mem:0] a [/mem:0]\n[mem:1] b [/mem:1]"
+        sb, cb = tr.apply_pack_order_to_doc(prose_bare, "u_shape")
+        self.assertFalse(cb)
+        self.assertEqual(sb, prose_bare)
 
         # CLI defaults and explicit overrides
         a_def = tr.build_arg_parser().parse_args(["--output-dir", "/tmp/y"])
