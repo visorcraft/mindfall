@@ -446,6 +446,12 @@ pub enum HitPackOrder {
     UShape,
     /// Rank-0-pinned U-shape `[0, 2, 4, 6, 7, 5, 3, 1]`, keeping rank 0 at slot 0 and ranks 1/2 near the tail.
     UShapeR0First,
+    /// Sandwich `[r0_head_stub, 2, 4, 6, ..., 1, ..., 7, 5, 3, 0]`, placing a compact 36-word
+    /// prefix of rank 0 at slot 0, burying rank 1 in the trough, and keeping full rank 0 at the tail.
+    UShapeSandwich,
+    /// Frozen deterministic query-syntax router: theorem/paper -> `UShape`,
+    /// code/diff/traceback/symbol syntax -> `Forward`, default -> `UShape`.
+    AutoSyntax,
 }
 
 impl HitPackOrder {
@@ -454,6 +460,8 @@ impl HitPackOrder {
             Self::Forward => "forward",
             Self::UShape => "u_shape",
             Self::UShapeR0First => "u_shape_r0_first",
+            Self::UShapeSandwich => "u_shape_sandwich",
+            Self::AutoSyntax => "auto_syntax",
         }
     }
 
@@ -462,21 +470,176 @@ impl HitPackOrder {
             "forward" => Ok(Self::Forward),
             "u_shape" => Ok(Self::UShape),
             "u_shape_r0_first" => Ok(Self::UShapeR0First),
+            "u_shape_sandwich" => Ok(Self::UShapeSandwich),
+            "auto_syntax" => Ok(Self::AutoSyntax),
             other => Err(MindfallError::Validation(format!(
-                "invalid pack_order '{other}' (expected forward|u_shape|u_shape_r0_first)"
+                "invalid pack_order '{other}' (expected forward|u_shape|u_shape_r0_first|u_shape_sandwich|auto_syntax)"
             ))),
         }
     }
 }
 
+/// Default word budget for the rank-0 head stub used by `HitPackOrder::UShapeSandwich`.
+pub const U_SHAPE_SANDWICH_STUB_WORDS: usize = 36;
+
+/// Frozen deterministic query-syntax router matching Python
+/// `approach2_p57_dual_channel.resolve_effective_pack_order`.
+/// Never inspects suite/domain IDs, gold answers, or corpus metadata.
+pub fn classify_pack_order_from_query(query: &str) -> HitPackOrder {
+    let lower = query.to_ascii_lowercase();
+    const THEOREM_WORDS: &[&str] = &[
+        "theorem",
+        "lemma",
+        "proof",
+        "proposition",
+        "corollary",
+        "conjecture",
+        "definition",
+        "equation",
+        "axiom",
+        "arxiv",
+        "paper",
+        "section",
+        "appendix",
+    ];
+    let has_word = |hay: &str, needle: &str| {
+        hay.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|tok| tok == needle)
+    };
+    if THEOREM_WORDS.iter().any(|w| has_word(&lower, w)) {
+        return HitPackOrder::UShape;
+    }
+
+    const CODE_WORDS: &[&str] = &[
+        "traceback",
+        "stacktrace",
+        "exception",
+        "segfault",
+        "panic",
+        "commit",
+        "diff",
+        "patch",
+        "issue",
+        "bug",
+        "regression",
+        "refactor",
+        "compile",
+        "compiler",
+        "linker",
+        "pytest",
+        "cargo",
+        "rustc",
+        "git",
+    ];
+    if CODE_WORDS.iter().any(|w| has_word(&lower, w))
+        || lower.contains("stack trace")
+        || lower.contains("pull request")
+        || lower.contains("error code")
+        || query.contains("::")
+        || query.contains("->")
+    {
+        return HitPackOrder::Forward;
+    }
+    // Backtick code span (`...`)
+    if let Some(first) = query.find('`') {
+        if query[first + 1..].contains('`') {
+            return HitPackOrder::Forward;
+        }
+    }
+    // `line <digits>` or `pr #<digits>`
+    let lower_tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '#')
+        .filter(|t| !t.is_empty())
+        .collect();
+    for pair in lower_tokens.windows(2) {
+        if pair[0] == "line" && pair[1].chars().all(|c| c.is_ascii_digit()) {
+            return HitPackOrder::Forward;
+        }
+        if pair[0] == "pr" {
+            let num = pair[1].strip_prefix('#').unwrap_or(pair[1]);
+            if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                return HitPackOrder::Forward;
+            }
+        }
+    }
+    // File paths / code extensions / call parens / snake_case / camelCase / PascalCase
+    const CODE_EXTS: &[&str] = &[
+        "py", "rs", "ts", "tsx", "js", "jsx", "go", "c", "cc", "cpp", "h", "hpp", "java", "kt",
+        "toml", "json", "yaml", "yml", "md", "sh", "sql",
+    ];
+    for raw_tok in query.split_whitespace() {
+        let tok = raw_tok.trim_matches(|c: char| {
+            matches!(
+                c,
+                ',' | ';' | ':' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}'
+            )
+        });
+        if tok.contains('/') {
+            let parts: Vec<&str> = tok.split('/').filter(|p| !p.is_empty()).collect();
+            if parts.len() >= 2 {
+                return HitPackOrder::Forward;
+            }
+        }
+        if let Some((stem, ext)) = tok.rsplit_once('.') {
+            if !stem.is_empty() && CODE_EXTS.contains(&ext.to_ascii_lowercase().as_str()) {
+                return HitPackOrder::Forward;
+            }
+        }
+        if raw_tok.contains("()") {
+            let before = raw_tok.split("()").next().unwrap_or("");
+            if let Some(ch) = before.chars().next_back() {
+                if ch.is_ascii_alphanumeric() || ch == '_' {
+                    return HitPackOrder::Forward;
+                }
+            }
+        }
+        let ident = tok.trim_end_matches(['.', '?', '!']);
+        if ident.contains('_') {
+            let parts: Vec<&str> = ident.split('_').collect();
+            if parts.len() >= 2
+                && parts.iter().all(|p| {
+                    !p.is_empty()
+                        && p.chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                })
+            {
+                return HitPackOrder::Forward;
+            }
+        }
+        if ident.len() >= 3
+            && ident.chars().all(|c| c.is_ascii_alphanumeric())
+            && ident.chars().any(|c| c.is_ascii_lowercase())
+            && ident.chars().any(|c| c.is_ascii_uppercase())
+        {
+            let bytes = ident.as_bytes();
+            let has_lower_to_upper = bytes
+                .windows(2)
+                .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase());
+            if has_lower_to_upper {
+                return HitPackOrder::Forward;
+            }
+        }
+    }
+    HitPackOrder::UShape
+}
+
+/// Resolve `HitPackOrder::AutoSyntax` for a given query; leaves other orders unchanged.
+pub fn resolve_effective_pack_order(order: HitPackOrder, query: &str) -> HitPackOrder {
+    match order {
+        HitPackOrder::AutoSyntax => classify_pack_order_from_query(query),
+        other => other,
+    }
+}
+
 /// Compute the permutation of `0..n` matching Python `approach2_p57_dual_channel._reorder_packed_hits`.
+/// For `UShapeSandwich`, index `0` appears twice (first slot = compact head stub, last slot = full hit).
 pub fn pack_order_indices(n: usize, order: HitPackOrder) -> Vec<usize> {
-    if order == HitPackOrder::Forward || n <= 1 {
+    if order == HitPackOrder::Forward || order == HitPackOrder::AutoSyntax || n <= 1 {
         return (0..n).collect();
     }
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(n + usize::from(order == HitPackOrder::UShapeSandwich));
     match order {
-        HitPackOrder::Forward => unreachable!(),
+        HitPackOrder::Forward | HitPackOrder::AutoSyntax => unreachable!(),
         HitPackOrder::UShape => {
             let mut idx = 1usize;
             while idx < n {
@@ -509,19 +672,85 @@ pub fn pack_order_indices(n: usize, order: HitPackOrder) -> Vec<usize> {
                 odd -= 2;
             }
         }
+        HitPackOrder::UShapeSandwich => {
+            // [r0_head_stub, r2, r4, r6, ..., r1, ..., r7, r5, r3, r0_full]
+            out.push(0);
+            let mut idx = 2usize;
+            while idx < n {
+                out.push(idx);
+                idx += 2;
+            }
+            out.push(1);
+            let mut odd = if n.is_multiple_of(2) {
+                n as isize - 1
+            } else {
+                n as isize - 2
+            };
+            while odd >= 3 {
+                out.push(odd as usize);
+                odd -= 2;
+            }
+            out.push(0);
+        }
     }
     out
 }
 
 /// Return a reordered clone of `hits` according to `order`.
 pub fn reorder_hits<T: Clone>(hits: &[T], order: HitPackOrder) -> Vec<T> {
-    if order == HitPackOrder::Forward || hits.len() <= 1 {
+    if order == HitPackOrder::Forward || order == HitPackOrder::AutoSyntax || hits.len() <= 1 {
         return hits.to_vec();
     }
     pack_order_indices(hits.len(), order)
         .into_iter()
         .map(|i| hits[i].clone())
         .collect()
+}
+
+/// Truncate a hit body to at most `stub_words` whitespace-delimited words for the sandwich head stub.
+fn make_cited_hit_head_stub(hit: &CitedHit, stub_words: usize) -> CitedHit {
+    let mut stub = hit.clone();
+    stub.neighbors.clear();
+    let trimmed = hit.content.trim();
+    if stub_words > 0 && !trimmed.is_empty() {
+        let words: Vec<&str> = trimmed.split_whitespace().collect();
+        if words.len() > stub_words {
+            stub.content = format!("{} ...", words[..stub_words].join(" "));
+        } else {
+            stub.content = trimmed.to_string();
+        }
+    }
+    stub
+}
+
+/// Reorder budget-retained `CitedHit`s strictly for serialized `<mem_result>` presentation.
+/// Resolves `AutoSyntax` from `query` and compacts slot 0 into a 36-word RBAC-filtered stub
+/// when `UShapeSandwich` is active.
+pub fn reorder_cited_hits_for_presentation(
+    hits: &[CitedHit],
+    order: HitPackOrder,
+    query: &str,
+) -> Vec<CitedHit> {
+    let eff = resolve_effective_pack_order(order, query);
+    if eff == HitPackOrder::Forward || hits.len() <= 1 {
+        return hits.to_vec();
+    }
+    if eff == HitPackOrder::UShapeSandwich {
+        let indices = pack_order_indices(hits.len(), eff);
+        let mut out = Vec::with_capacity(indices.len());
+        for (pos, idx) in indices.into_iter().enumerate() {
+            if pos == 0 && idx == 0 {
+                out.push(make_cited_hit_head_stub(
+                    &hits[0],
+                    U_SHAPE_SANDWICH_STUB_WORDS,
+                ));
+            } else {
+                out.push(hits[idx].clone());
+            }
+        }
+        return out;
+    }
+    reorder_hits(hits, eff)
 }
 
 /// Evidence formatting mode for `<mem_result>` hit bodies.
@@ -3475,5 +3704,100 @@ mod tests {
             reorder_hits(&items, HitPackOrder::UShapeR0First),
             vec!["r0", "r2", "r4", "r6", "r7", "r5", "r3", "r1"]
         );
+
+        // Wave 14: u_shape_sandwich and auto_syntax exact parity with Python p57.
+        assert_eq!(
+            pack_order_indices(0, HitPackOrder::UShapeSandwich),
+            Vec::<usize>::new()
+        );
+        assert_eq!(pack_order_indices(1, HitPackOrder::UShapeSandwich), vec![0]);
+        assert_eq!(
+            pack_order_indices(2, HitPackOrder::UShapeSandwich),
+            vec![0, 1, 0]
+        );
+        assert_eq!(
+            pack_order_indices(3, HitPackOrder::UShapeSandwich),
+            vec![0, 2, 1, 0]
+        );
+        assert_eq!(
+            pack_order_indices(5, HitPackOrder::UShapeSandwich),
+            vec![0, 2, 4, 1, 3, 0]
+        );
+        assert_eq!(
+            pack_order_indices(8, HitPackOrder::UShapeSandwich),
+            vec![0, 2, 4, 6, 1, 7, 5, 3, 0]
+        );
+        assert_eq!(
+            HitPackOrder::parse_str("u_shape_sandwich").unwrap(),
+            HitPackOrder::UShapeSandwich
+        );
+        assert_eq!(
+            HitPackOrder::parse_str("auto_syntax").unwrap(),
+            HitPackOrder::AutoSyntax
+        );
+        assert_eq!(
+            classify_pack_order_from_query(
+                "According to Theorem 3.2, what bound holds for foo_bar?"
+            ),
+            HitPackOrder::UShape
+        );
+        assert_eq!(
+            classify_pack_order_from_query("Why does parse_args panic in src/lib.rs?"),
+            HitPackOrder::Forward
+        );
+        assert_eq!(
+            classify_pack_order_from_query("Which commit updated FooBar?"),
+            HitPackOrder::Forward
+        );
+        assert_eq!(
+            classify_pack_order_from_query("What coffee does the user prefer in the morning?"),
+            HitPackOrder::UShape
+        );
+
+        let long_body = (0..50)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let sample_hits: Vec<CitedHit> = (0..4)
+            .map(|i| CitedHit {
+                id: 10 + i,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "note".into(),
+                symbol_path: format!("s{i}"),
+                valid_from_ts: i,
+                valid_to_ts: 0,
+                score: 1.0 - (i as f64) * 0.1,
+                content: if i == 0 {
+                    long_body.clone()
+                } else {
+                    format!("hit {i}")
+                },
+                neighbors: if i == 0 {
+                    vec![NeighborSpan {
+                        id: 99,
+                        symbol_path: "nb".into(),
+                        valid_from_ts: i,
+                        content: "neighbor".into(),
+                    }]
+                } else {
+                    vec![]
+                },
+                graph_summary: None,
+            })
+            .collect();
+        let sandwiched = reorder_cited_hits_for_presentation(
+            &sample_hits,
+            HitPackOrder::UShapeSandwich,
+            "plain query",
+        );
+        assert_eq!(
+            sandwiched.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![10, 12, 11, 13, 10]
+        );
+        assert!(sandwiched[0].content.ends_with(" ..."));
+        assert!(sandwiched[0].neighbors.is_empty());
+        assert_eq!(sandwiched[4].content, long_body);
+        assert_eq!(sandwiched[4].neighbors.len(), 1);
     }
 }

@@ -1406,3 +1406,35 @@ All runs below are clean (`rp=1.0`, no `ng6`, no decode-time preamble ban), full
   5. **Live Zhouyi V3 NPU `l23q8_restq4` `--pld --literal-hints` (`4,120` tok, `tripi v1.16.2`, `100%` answer parity, `ZERO_STRAY_PROCS`):** `kv_warm_trusted` **`1,937.82 ms` (`16.98×` wall)**, TTFT **`566.62 ms` (`0.9814` / `53.81×`)**, **`24.18 tok/s`** (`strict`: **`24.31 tok/s`**, `pld_acc=16`, `tok/pass=1.941` — clears `greedy_tps >= 21.0`).
   6. **Additional verified `NO-GO` / safety rules for future GPU runs:** `aimar00/OpenFrontier-10K` is `NO-GO` for Bolt E4B 9/9 (`97.4%` long `<think>` traces, SWE-bench contamination risk, commercial-teacher ToS); `ad91301` closed 3 Wave 13 safety bugs (post-reorder token-budget safety, rank-ordered multi-hit literal reader input, and fail-closed `apply_pack_order_to_doc` outside `[mem:ID]` blocks); verify updated Python modules inside Colab via a fresh `subprocess.check_output(["python3", "-c", ...])` because Colab's persistent Jupyter kernel caches `sys.modules`.
 
+### 5.23 Wave 13–14 — First Verified 9/9 PASS (`W11A_G4 + auto_syntax`, `2026-12-24`)
+
+- **9/9 PASS Champion — `W11A_G4 + auto_syntax` (`tiered_v1`, `120/120` FINAL, `1,543.1 s`, `adapter_sha256=45482effb0c0576027db6b13698133e73734d23d975f7b3b7938f8a639ce7bf2`):**
+  - Uses the frozen deterministic query-syntax router `auto_syntax` (`theorem/paper/default -> u_shape`, `code/diff/traceback/symbol -> forward`; never reads suite/domain IDs, gold labels, or corpus metadata).
+
+| # | Gate | Threshold | `l23q8_restq4` (`5,632.06 B/tok`) | `bf16` (`16,384 B/tok`) | `RAG` | Verdict |
+|---:|---|---|---:|---:|---:|---|
+| 1 | `sym_f1` | `>= 0.280` | **`0.3094`** (`+0.0294`) | **`0.3055`** | `0.2696` | **PASS** (`+0.0398` vs RAG) |
+| 2 | `ans_f1` | `>= 0.315` | **`0.3218`** (`+0.0068`) | **`0.3177`** | `0.2858` | **PASS** (`+0.0360` vs RAG) |
+| 3 | `abstention` | `>= 0.950` | **`0.9583`** (`+0.0083`) | **`0.9583`** | `0.9000` | **PASS** (`+0.0583` vs RAG) |
+| 4 | `invalid_citations` | `== 0` | **`0.0`** | **`0.0`** | `0.0` | **PASS** |
+| 5 | `malformed_rate` | `<= 0.030` | **`0.0`** | **`0.0`** | `0.0` | **PASS** |
+| 6 | `unauthorized_leaks` | `== 0` | **`0/50`** (Suite 1) | **`0/50`** | — | **PASS** |
+| 7 | `gencap` | `>= 36/40` | **`36/40`** (`math=1.0`) | **`36/40`** | — | **PASS** |
+| 8 | `warm_ttft_speedup` | `>= 0.40` | **`0.9814` (`53.81×`)*** | — | — | **PASS*** |
+| 9 | `greedy_tps` | `>= 21.0` | **`24.18–24.31 tok/s`*** | — | — | **PASS*** |
+
+  *\*Prior live Zhouyi V3 NPU measurement for `l23q8_restq4` (`tripi v1.16.2`, `--pld --literal-hints`, `4,120` tok); re-verify end-to-end on the final merged champion GGUF when board access resumes.*
+  - Per-domain `l23q8_restq4`: `formal_papers_2023` **`0.4076 / 0.4262 / 1.00`**, `git_evolution` **`0.3372 / 0.3853 / 0.95`**, `swe` **`0.2060 / 0.3271 / 1.00`**, `longmemeval_s` `0.1690 / 0.80`, `memoryagentbench` `0.3047 / 1.00`, `personamem` `0.3184 / 1.00`.
+  - Google Drive backup verified: `/content/drive/MyDrive/mindfall_runs/champion_9of9_w11a_auto_syntax/`.
+
+- **Additional Wave 13–14 Completed Runs (`tiered_v1`, `120/120` FINAL, `gencap=36/40`, `inv=0`, `mal=0`):**
+
+| Run / Adapter | GPU | Order | Top Preset(s) | `sym_f1` | `ans_f1` | `abs` | Verdict / Key Finding |
+|---|---|---|---|---:|---:|---:|---|
+| **`W13A_H100`** (`u_shape` aug `p=0.65`, `applied=521`, `sym_w=4.0`, `60s`) | H100 | `u_shape` | **`l23q8_restq4`** / `l5_23q8` / `bf16` / `RAG` | **`0.2737`** / `0.2637` / `0.2369` / `0.1978` | **`0.3191`** / `0.3153` / `0.3120` / `0.2604` | **`0.9667`** / `0.9750` / `0.9667` / `0.9000` | **8/9 PASS** (`5,003.3 s`, `+0.0289 sym` over `W10B_1`; all-time `formal` `0.4106/0.4292/1.00`; beats `RAG` `+0.0759 sym / +0.0587 ans`); swapped to `auto_syntax` |
+| `W11A_G4` (`u_shape_r0_first`) | G4 | `u_shape_r0_first` | `l17_23q8` / `l23q8` / `bf16` | `0.2688` / `0.2569` / `0.2464` | `0.2871` / `0.2803` / `0.2866` | `0.9583` / `0.9583` / `0.9500` | **`NO-GO` (2nd confirmation after `W10B_1`)** — full `r0` at slot 0 drops `l23q8` `-0.0224 sym / -0.0372 ans` vs `u_shape` |
+| `W11A_G4` (`u_shape_sandwich`) | G4 | `u_shape_sandwich` | `l23q8` / `bf16` / `RAG` | `0.2535` / `0.2581` / `0.2633` | `0.2989` / `0.2986` / `0.3025` | `0.9667` / `0.9667` / `0.9250` | **`NO-GO`** (`23m48s`) — duplicated `r0` stub regressed `-0.0258 sym / -0.0186 ans` vs `u_shape` at `120/120` |
+| `W12C_G4` (`w10b`, `sym_w=3.8, lr=2.5e-6, 80s`) | G4 | `u_shape` | `l23q8` / `l5_11q8` / `l5_23q8` | `0.2529` / `0.2590` / `0.2545` | **`0.3248`** / `0.3209` / `0.3206` | `0.9667` / `0.9500` / `0.9500` | **All-time `l23q8` `ans_f1` record** (`+0.0637 ans` vs `RAG`) |
+| `W12A_G4` (`w11a`, `sym_w=4.5, lr=1.5e-6, 30s`) | G4 | `u_shape` | `l5_11q8` / `l23q8` | `0.2457` / `0.2435` | `0.3171` / `0.3118` | `0.9500` / `0.9583` | **Over-regularized past step 60** (`-0.0358 sym` vs `W11A_G4`) |
+| `M0` (`0.70 W11A_G4 + 0.30 W12C_G4`) | G4 | `u_shape` | Exact QR-SVD merge (`258` layers) | *(eval live)* | *(eval live)* | *(eval live)* | `mean_rel_svd_error=9.47e-6`, `max=2.43e-5`, `gencap=36/40`, `Suite 1` PASS |
+

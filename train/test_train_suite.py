@@ -11657,6 +11657,56 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             sorted([h["id"] for h in packed_b["retained_hits"]]),
         )
 
+        # Wave 14: u_shape_sandwich exact permutations, deduped retained_hit_ids, and auto_syntax routing.
+        expected_sw = {
+            1: [0],
+            2: [0, 1, 0],
+            3: [0, 2, 1, 0],
+            5: [0, 2, 4, 1, 3, 0],
+            8: [0, 2, 4, 6, 1, 7, 5, 3, 0],
+        }
+        for n, exp in expected_sw.items():
+            seq = [
+                {"id": i, "score": float(n - i), "content": " ".join(f"tok{i}_{w}" for w in range(50))}
+                for i in range(n)
+            ]
+            got_hits = p57._reorder_packed_hits(seq, "u_shape_sandwich")
+            self.assertEqual([h["id"] for h in got_hits], exp)
+            if n >= 2:
+                self.assertTrue(got_hits[0].get("_is_head_stub"))
+                self.assertTrue(got_hits[0]["content"].endswith(" ..."))
+                self.assertFalse(got_hits[-1].get("_is_head_stub"))
+                self.assertEqual(len(got_hits[-1]["content"].split()), 50)
+        packed_sw = p57._pack_evidence_hits_within_budget(
+            hits, _WS(), mode="hybrid", query="plain question", max_doc_tokens=40, use_chat_template=False, pack_order="u_shape_sandwich"
+        )
+        self.assertEqual(packed_sw["retained_hit_ids"].count(101), 1)
+        self.assertLessEqual(packed_sw["retained_doc_tokens"], 40)
+        self.assertEqual(packed_sw["effective_pack_order"], "u_shape_sandwich")
+        self.assertTrue(packed_sw["doc_txt"].startswith("[mem:101]"))
+        self.assertEqual(packed_sw["doc_txt"].count("[mem:101]"), 2)
+
+        self.assertEqual(
+            p57.resolve_effective_pack_order("auto_syntax", "According to Theorem 3.2, what bound holds for foo_bar?"),
+            "u_shape",
+        )
+        self.assertEqual(
+            p57.resolve_effective_pack_order("auto_syntax", "Why does parse_args panic in src/lib.rs?"),
+            "forward",
+        )
+        self.assertEqual(
+            p57.resolve_effective_pack_order("auto_syntax", "Which commit updated FooBar?"),
+            "forward",
+        )
+        self.assertEqual(
+            p57.resolve_effective_pack_order("auto_syntax", "What coffee does the user prefer in the morning?"),
+            "u_shape",
+        )
+        a_sw = p57.build_arg_parser().parse_args(["--output-dir", "/tmp/x", "--suite2-pack-order", "u_shape_sandwich"])
+        a_as = p57.build_arg_parser().parse_args(["--output-dir", "/tmp/x", "--suite2-pack-order", "auto_syntax"])
+        self.assertEqual(a_sw.suite2_pack_order, "u_shape_sandwich")
+        self.assertEqual(a_as.suite2_pack_order, "auto_syntax")
+
     def test_trainer_apply_pack_order_to_doc_and_cli(self) -> None:
         """Wave 13 unit test: training-time doc pack-order augmentation mirrors eval order and fails closed."""
         try:
@@ -11720,6 +11770,94 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         a_p = tr.build_arg_parser().parse_args(["--output-dir", "/tmp/y", "--doc-pack-order", "u_shape_r0_first", "--doc-pack-order-prob", "0.65"])
         self.assertEqual(a_p.doc_pack_order, "u_shape_r0_first")
         self.assertAlmostEqual(a_p.doc_pack_order_prob, 0.65)
+        a_m3 = tr.build_arg_parser().parse_args(["--output-dir", "/tmp/y", "--doc-pack-order", "mix_3way"])
+        self.assertEqual(a_m3.doc_pack_order, "mix_3way")
+
+        # Wave 14: mix_3way produces forward, u_shape, and random shuffle branches deterministically.
+        import random as _rnd
+        rng = _rnd.Random(12345)
+        seen_kinds = set()
+        for _ in range(120):
+            out_m3, ch_m3 = tr.apply_pack_order_to_doc(doc8, "mix_3way", rng=rng)
+            ids_m3 = [mid for mid, _ in tr._split_mem_result_blocks(out_m3)]
+            if not ch_m3:
+                seen_kinds.add("forward")
+            elif ids_m3 == ["1", "3", "5", "7", "6", "4", "2", "0"]:
+                seen_kinds.add("u_shape")
+            else:
+                self.assertEqual(sorted(ids_m3), ["0", "1", "2", "3", "4", "5", "6", "7"])
+                seen_kinds.add("shuffle")
+        self.assertEqual(seen_kinds, {"forward", "u_shape", "shuffle"})
+
+    def test_merge_lora_adapters_qr_svd(self) -> None:
+        """Wave 14 unit test: exact QR-reduced rank-r SVD LoRA merge matches full ΔW Eckart-Young."""
+        try:
+            import torch
+            from safetensors.torch import load_file, save_file
+        except ImportError:
+            self.skipTest("torch or safetensors not installed")
+        import json
+        import tempfile
+        from pathlib import Path
+        import merge_lora_adapters as mla
+
+        torch.manual_seed(0)
+        d_out, d_in, rank = 24, 18, 4
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = {
+                "peft_type": "LORA",
+                "r": rank,
+                "lora_alpha": 8,
+                "target_modules": ["q_proj"],
+                "use_rslora": False,
+                "use_dora": False,
+                "modules_to_save": None,
+                "bias": "none",
+            }
+            a1 = torch.randn(rank, d_in)
+            b1 = torch.randn(d_out, rank)
+            a2 = torch.randn(rank, d_in)
+            b2 = torch.randn(d_out, rank)
+            for idx, (a, b) in enumerate(((a1, b1), (a2, b2))):
+                p = root / f"ad{idx}"
+                p.mkdir()
+                (p / "adapter_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+                save_file(
+                    {
+                        "base_model.model.q_proj.lora_A.default.weight": a,
+                        "base_model.model.q_proj.lora_B.default.weight": b,
+                    },
+                    str(p / "adapter_model.safetensors"),
+                )
+            out_dir = root / "merged"
+            summary = mla.merge_adapters([(root / "ad0", 0.7), (root / "ad1", 0.3)], out_dir)
+            self.assertEqual(summary["num_layers_merged"], 1)
+            merged = load_file(str(out_dir / "adapter_model.safetensors"))
+            a_m = merged["base_model.model.q_proj.lora_A.default.weight"]
+            b_m = merged["base_model.model.q_proj.lora_B.default.weight"]
+            target = 0.7 * (b1 @ a1) + 0.3 * (b2 @ a2)
+            u, s, vh = torch.linalg.svd(target, full_matrices=False)
+            eckart = (u[:, :rank] * s[:rank]) @ vh[:rank, :]
+            self.assertTrue(torch.allclose(b_m @ a_m, eckart, atol=1e-4, rtol=1e-4))
+            expected_err = float(torch.linalg.norm(target - eckart) / torch.linalg.norm(target))
+            self.assertAlmostEqual(summary["mean_rel_svd_error"], expected_err, places=5)
+
+            # Fail closed on rank mismatch
+            bad = root / "ad_bad"
+            bad.mkdir()
+            bad_cfg = dict(cfg)
+            bad_cfg["r"] = 8
+            (bad / "adapter_config.json").write_text(json.dumps(bad_cfg), encoding="utf-8")
+            save_file(
+                {
+                    "base_model.model.q_proj.lora_A.default.weight": torch.randn(8, d_in),
+                    "base_model.model.q_proj.lora_B.default.weight": torch.randn(d_out, 8),
+                },
+                str(bad / "adapter_model.safetensors"),
+            )
+            with self.assertRaises(ValueError):
+                mla.merge_adapters([(root / "ad0", 0.7), (bad, 0.3)], root / "bad_out")
 
     def test_position0_banned_prefix_and_verbose_preamble_cli_flag(self) -> None:
         """Wave 10 unit test: length-1 prefix bans at gen_ids == [] and p57 CLI flag defaults False."""

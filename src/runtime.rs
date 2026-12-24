@@ -4077,7 +4077,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                         != crate::protocol::HitPackOrder::Forward
                                         && hits.len() > 1
                                     {
-                                        crate::protocol::reorder_hits(hits, self.config.pack_order)
+                                        crate::protocol::reorder_cited_hits_for_presentation(
+                                            hits,
+                                            self.config.pack_order,
+                                            &q.query,
+                                        )
                                     } else {
                                         hits.clone()
                                     };

@@ -1067,9 +1067,65 @@ def constrain_and_normalize_citations(
     return cur, stats
 
 
+_VALID_PACK_ORDERS = (
+    "forward",
+    "boundary_last",
+    "u_shape",
+    "u_shape_r0_first",
+    "u_shape_sandwich",
+    "auto_syntax",
+)
+_AUTO_SYNTAX_THEOREM_RE = re.compile(
+    r"\b(?:theorem|lemma|proof|proposition|corollary|conjecture|definition|equation|axiom|arxiv|paper|section|appendix)\b",
+    re.IGNORECASE,
+)
+_AUTO_SYNTAX_CODE_RE = re.compile(
+    r"(?i:\b(?:traceback|stack\s*trace|exception|segfault|panic|commit|diff|patch|pull\s*request|issue|bug|regression|refactor|compile|compiler|linker|pytest|cargo|rustc|git|pr\s*#?\d+|error\s+code|line\s+\d+)\b)"
+    r"|(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+"
+    r"|\b[A-Za-z0-9_.-]+\.(?:py|rs|ts|tsx|js|jsx|go|c|cc|cpp|h|hpp|java|kt|toml|json|yaml|yml|md|sh|sql)\b"
+    r"|`[^`]+`|::|->|\b[A-Za-z_][A-Za-z0-9_]*\(\)"
+    r"|\b[a-z0-9]+_[a-z0-9_]+\b"
+    r"|\b[a-z]+[A-Z][A-Za-z0-9]*\b"
+    r"|\b[A-Z][a-z]+[A-Z][A-Za-z0-9]*\b"
+)
+
+
+def resolve_effective_pack_order(pack_order: str, query: str = "") -> str:
+    """Resolve `auto_syntax` using a frozen deterministic query-syntax router.
+
+    Never inspects suite/domain identifiers, gold answers, or corpus metadata:
+    theorem/paper prose -> `u_shape`; code/diff/traceback/symbol syntax -> `forward`;
+    everything else -> `u_shape`.
+    """
+    if pack_order != "auto_syntax":
+        return pack_order
+    q = str(query or "")
+    if _AUTO_SYNTAX_THEOREM_RE.search(q):
+        return "u_shape"
+    if _AUTO_SYNTAX_CODE_RE.search(q):
+        return "forward"
+    return "u_shape"
+
+
+def _make_r0_head_stub(hit: Dict[str, Any], stub_words: int = 36) -> Dict[str, Any]:
+    """Create a compact RBAC-filtered content prefix stub of rank #1 preserving its exact `[mem:ID]`."""
+    stub = dict(hit)
+    stub["_is_head_stub"] = True
+    raw_content = str(hit.get("content") or "").strip()
+    if stub_words > 0 and raw_content:
+        words = raw_content.split()
+        if len(words) > stub_words:
+            stub["content"] = " ".join(words[:stub_words]) + " ..."
+        else:
+            stub["content"] = raw_content
+    return stub
+
+
 def _reorder_packed_hits(
     hits: Sequence[Dict[str, Any]],
     pack_order: str,
+    *,
+    stub_words: int = 36,
 ) -> List[Dict[str, Any]]:
     """Reorder budget-retained hits after truncation so rank-1 is never head-truncated."""
     items = list(hits)
@@ -1096,8 +1152,20 @@ def _reorder_packed_hits(
             out.append(items[odd_idx])
             odd_idx -= 2
         return out
+    if pack_order == "u_shape_sandwich":
+        # [r0_head_stub, r2, r4, r6, ..., r1, ..., r7, r5, r3, r0_full]
+        n = len(items)
+        out = [_make_r0_head_stub(items[0], stub_words=stub_words)]
+        out.extend(items[i] for i in range(2, n, 2))
+        out.append(items[1])
+        odd_idx = n - 1 if (n % 2 == 0) else n - 2
+        while odd_idx >= 3:
+            out.append(items[odd_idx])
+            odd_idx -= 2
+        out.append(items[0])
+        return out
     raise ValueError(
-        f"pack_order must be one of forward|boundary_last|u_shape|u_shape_r0_first, got {pack_order!r}"
+        f"pack_order must be one of {'|'.join(_VALID_PACK_ORDERS)}, got {pack_order!r}"
     )
 
 
@@ -1130,10 +1198,11 @@ def _pack_evidence_hits_within_budget(
     When `pack_order != 'forward'`, hits are truncated/compacted in retrieval-rank order first
     and reordered only *after* budget fitting so rank-1 is never dropped or chopped at the tail.
     """
-    if pack_order not in ("forward", "boundary_last", "u_shape", "u_shape_r0_first"):
+    if pack_order not in _VALID_PACK_ORDERS:
         raise ValueError(
-            f"pack_order must be one of forward|boundary_last|u_shape|u_shape_r0_first, got {pack_order!r}"
+            f"pack_order must be one of {'|'.join(_VALID_PACK_ORDERS)}, got {pack_order!r}"
         )
+    eff_order = resolve_effective_pack_order(pack_order, query)
     orig_ids = [h.get("id") for h in hits]
     if not hits:
         return {
@@ -1141,9 +1210,11 @@ def _pack_evidence_hits_within_budget(
             "original_hit_ids": orig_ids,
             "retained_hit_ids": [],
             "retained_hits": [],
+            "retained_hits_rank_order": [],
             "original_doc_tokens": 0,
             "retained_doc_tokens": 0,
             "was_truncated": False,
+            "effective_pack_order": eff_order,
         }
 
     def _tok_len(txt: str) -> int:
@@ -1171,19 +1242,21 @@ def _pack_evidence_hits_within_budget(
     full_doc = _fmt(hits, compact_words=0)
     orig_toks = _tok_len(full_doc)
     if max_doc_tokens <= 0 or orig_toks <= max_doc_tokens:
-        ordered_hits = _reorder_packed_hits(hits, pack_order)
-        ordered_doc = full_doc if pack_order == "forward" else _fmt(ordered_hits, compact_words=0)
-        ordered_toks = _tok_len(ordered_doc) if pack_order != "forward" else orig_toks
+        ordered_hits = _reorder_packed_hits(hits, eff_order)
+        ordered_doc = full_doc if eff_order == "forward" else _fmt(ordered_hits, compact_words=0)
+        ordered_toks = _tok_len(ordered_doc) if eff_order != "forward" else orig_toks
         if max_doc_tokens <= 0 or ordered_toks <= max_doc_tokens:
+            dedup_retained = [h for h in ordered_hits if not h.get("_is_head_stub")]
             return {
                 "doc_txt": ordered_doc,
                 "original_hit_ids": orig_ids,
-                "retained_hit_ids": [h.get("id") for h in ordered_hits],
-                "retained_hits": ordered_hits,
+                "retained_hit_ids": [h.get("id") for h in dedup_retained],
+                "retained_hits": dedup_retained,
                 "retained_hits_rank_order": list(hits),
                 "original_doc_tokens": orig_toks,
                 "retained_doc_tokens": ordered_toks,
                 "was_truncated": False,
+                "effective_pack_order": eff_order,
             }
 
     best_doc = ""
@@ -1192,7 +1265,7 @@ def _pack_evidence_hits_within_budget(
     best_toks = orig_toks
     for k_keep in range(len(hits), 0, -1):
         cand_hits = list(hits[:k_keep])
-        ordered_cand = _reorder_packed_hits(cand_hits, pack_order) if pack_order != "forward" else cand_hits
+        ordered_cand = _reorder_packed_hits(cand_hits, eff_order) if eff_order != "forward" else cand_hits
         lo, hi = 1, max(16, int(max_doc_tokens))
         found_for_k: Optional[Tuple[int, str, int]] = None
         while lo <= hi:
@@ -1206,7 +1279,7 @@ def _pack_evidence_hits_within_budget(
                 hi = mid - 1
         if found_for_k is not None:
             _best_mid, best_doc, best_toks = found_for_k
-            best_kept = ordered_cand
+            best_kept = [h for h in ordered_cand if not h.get("_is_head_stub")]
             best_kept_rank_order = cand_hits
             break
 
@@ -1229,6 +1302,7 @@ def _pack_evidence_hits_within_budget(
             "retained_doc_tokens": empty_toks,
             "was_truncated": True,
             "budget_exceeded": True,
+            "effective_pack_order": eff_order,
         }
 
     assert best_toks <= max_doc_tokens, (
@@ -1248,6 +1322,7 @@ def _pack_evidence_hits_within_budget(
         "retained_doc_tokens": best_toks,
         "was_truncated": True,
         "budget_exceeded": False,
+        "effective_pack_order": eff_order,
     }
 
 
@@ -2244,8 +2319,8 @@ def _run_locked_120_suite(
     seed: int = 42,
     report_provenance: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    if pack_order not in ("forward", "boundary_last", "u_shape", "u_shape_r0_first"):
-        raise ValueError(f"pack_order must be one of forward|boundary_last|u_shape|u_shape_r0_first, got {pack_order!r}")
+    if pack_order not in _VALID_PACK_ORDERS:
+        raise ValueError(f"pack_order must be one of {'|'.join(_VALID_PACK_ORDERS)}, got {pack_order!r}")
     resolved_scopes: List[str] = []
     for raw_sk in (suite2_scopes if suite2_scopes else [scope_name]):
         s_key = str(raw_sk).strip()
@@ -2413,6 +2488,7 @@ def _run_locked_120_suite(
             "original_doc_tokens": packed["original_doc_tokens"],
             "retained_doc_tokens": packed["retained_doc_tokens"],
             "was_truncated": packed["was_truncated"],
+            "effective_pack_order": packed.get("effective_pack_order", pack_order),
             "retrieval_ms": ret_ms,
         })
 
@@ -3792,7 +3868,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite2-span-trie-bias", type=float, default=0.0, help="Opt-in AuthorizedSpanTrie conditional next-token literal bias strength (0.0 disables)")
     p.add_argument("--suite2-span-trie-all-arms", action="store_true", help="Apply --suite2-span-trie-bias to prompt_text_rag as well as MongrelKV arms (default off for historical reproducibility)")
     p.add_argument("--max-new-tokens-by-domain", action="append", default=[], help="Repeatable per-domain Suite 2 max_new_tokens override, e.g. --max-new-tokens-by-domain memoryagentbench_locked_eval=512")
-    p.add_argument("--suite2-pack-order", choices=("forward", "boundary_last", "u_shape", "u_shape_r0_first"), default="forward", help="Reorder retained Suite 2 hits *after* Gemma-4 token-budget packing (preserves rank-1 and literal-reader selection)")
+    p.add_argument("--suite2-pack-order", choices=_VALID_PACK_ORDERS, default="forward", help="Reorder retained Suite 2 hits *after* Gemma-4 token-budget packing (preserves rank-1 and literal-reader selection)")
     p.add_argument("--suite2-max-examples", type=int, default=0, help="Optional cap on Suite 2 queries (0 = all)")
     p.add_argument("--suite2-checkpoint-every", type=int, default=20, help="Write atomic partial report/traces every N queries (0 disables)")
     p.add_argument("--suite2-hf-oracle", action="store_true", help="Add native HF model.generate parity oracle arm in Suite 2")

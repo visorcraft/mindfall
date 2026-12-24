@@ -83,7 +83,7 @@ fn print_usage() {
     );
     println!("  --parent-window       Expand retrieved #chunkK hits with adjacent sibling chunks");
     println!(
-        "  --pack-order <ORDER>  Hit presentation order after budgeting: forward|u_shape|u_shape_r0_first (default: forward)"
+        "  --pack-order <ORDER>  Hit presentation order after budgeting: forward|u_shape|u_shape_r0_first|u_shape_sandwich|auto_syntax (default: forward)"
     );
     println!(
         "  --graph-expand        Expand non-exact queries with up to 4 authorized 1-hop memory_edges neighbors"
@@ -1043,9 +1043,9 @@ where
                 cli.compact_evidence_budget = n;
             }
             "--pack-order" => {
-                let v = args
-                    .next()
-                    .ok_or("--pack-order requires forward|u_shape|u_shape_r0_first")?;
+                let v = args.next().ok_or(
+                    "--pack-order requires forward|u_shape|u_shape_r0_first|u_shape_sandwich|auto_syntax",
+                )?;
                 cli.pack_order =
                     mindfall::protocol::HitPackOrder::parse_str(&v).map_err(|e| e.to_string())?;
             }
@@ -5825,6 +5825,26 @@ mod tests {
         assert_eq!(
             cli.pack_order,
             mindfall::protocol::HitPackOrder::UShapeR0First
+        );
+        let cli_sw = parse_args_from(
+            ["--pack-order", "u_shape_sandwich"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(
+            cli_sw.pack_order,
+            mindfall::protocol::HitPackOrder::UShapeSandwich
+        );
+        let cli_as = parse_args_from(
+            ["--pack-order", "auto_syntax"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(
+            cli_as.pack_order,
+            mindfall::protocol::HitPackOrder::AutoSyntax
         );
         assert!(parse_args_from(["--pack-order", "bogus"].into_iter().map(String::from)).is_err());
     }
