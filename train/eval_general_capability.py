@@ -516,22 +516,99 @@ def _adapter_weights_sha256(adapter_path: Optional[str]) -> Optional[str]:
     return None
 
 
-def render_gencap_prompt(tokenizer: Any, user_prompt: str) -> str:
-    """Render one gencap item exactly as the official evaluation does (plain system prompt, thinking off)."""
+def render_gencap_prompt(
+    tokenizer: Any,
+    user_prompt: str,
+    *,
+    family: str = "bolt",
+    reasoning_effort: Optional[str] = None,
+) -> str:
+    """Render one gencap item exactly as the official evaluation does (plain system prompt, thinking off).
+
+    Cascade 3 / Qwen4 fail closed when the tokenizer rejects the thinking-off controls;
+    Bolt default behavior is unchanged.
+    """
     msgs = [
         {"role": "system", "content": PLAIN_SYSTEM_PROMPT},
         {"role": "user", "content": user_prompt},
     ]
+    tools = _family_tools()
     if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
-        try:
-            return str(
-                tokenizer.apply_chat_template(
-                    msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False
-                )
-            )
-        except TypeError:
-            return str(tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True))
+        return tools["apply_chat_template_thinking_off"](
+            tokenizer,
+            msgs,
+            add_generation_prompt=True,
+            family=family,
+            enable_thinking=False,
+            reasoning_effort=reasoning_effort,
+        )
+    if family in tools["FAIL_CLOSED_THINKING_FAMILIES"]:
+        raise ValueError(
+            f"family '{family}' requires a pinned chat template; refusing to fall back to "
+            "the plain 'User:' / 'Assistant:' prompt"
+        )
     return f"{PLAIN_SYSTEM_PROMPT}\n\nUser: {user_prompt}\nAssistant: "
+
+
+def _family_tools() -> Dict[str, Any]:
+    """Lazily import the shared family helpers from the Approach 1 trainer."""
+    try:
+        import train_approach1_lora as tal
+    except ImportError:  # pragma: no cover - path fallback for direct script runs
+        import sys as _sys
+
+        _sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import train_approach1_lora as tal
+    return {
+        "apply_chat_template_thinking_off": tal.apply_chat_template_thinking_off,
+        "load_family_contract": tal.load_family_contract,
+        "assert_contract_matches_family": tal.assert_contract_matches_family,
+        "verify_family_contract_fixtures": tal.verify_family_contract_fixtures,
+        "contract_fixture_renderer": tal.contract_fixture_renderer,
+        "apply_contract_token_policy": tal.apply_contract_token_policy,
+        "resolve_generation_pad_token_id": tal.resolve_generation_pad_token_id,
+        "preset_family": tal.preset_family,
+        "detect_model_family": tal.detect_model_family,
+        "FAIL_CLOSED_THINKING_FAMILIES": tal.FAIL_CLOSED_THINKING_FAMILIES,
+        "MODEL_PRESETS": tal.MODEL_PRESETS,
+    }
+
+
+def resolve_eval_family(args: argparse.Namespace) -> str:
+    """Resolve the served family from --model-preset / --model (Bolt stays the default)."""
+    tools = _family_tools()
+    preset = getattr(args, "model_preset", None)
+    if preset:
+        return str(tools["preset_family"](preset))
+    detected = tools["detect_model_family"](getattr(args, "model", None))
+    if detected is not None:
+        raise ValueError(
+            f"--model {args.model!r} targets family '{detected}'; pass an explicit "
+            "--model-preset (no silent Bolt fall-back)"
+        )
+    return "bolt"
+
+
+def enforce_family_contract(args: argparse.Namespace, family: str, tokenizer: Any = None) -> Optional[Dict[str, Any]]:
+    """Require --family-contract for Cascade/Qwen4 and verify prompt bytes against its fixtures."""
+    tools = _family_tools()
+    path = getattr(args, "family_contract", None)
+    if not path:
+        if family in tools["FAIL_CLOSED_THINKING_FAMILIES"]:
+            raise ValueError(
+                f"--family-contract is required for family '{family}'; there is no default contract path"
+            )
+        return None
+    contract = tools["load_family_contract"](path)
+    tools["assert_contract_matches_family"](contract, family)
+    if tokenizer is not None:
+        tools["verify_family_contract_fixtures"](
+            path,
+            tools["contract_fixture_renderer"](
+                tokenizer, family=family, reasoning_effort=contract.get("reasoning_effort")
+            ),
+        )
+    return contract
 
 
 def score_outputs(items: List[Dict[str, Any]], outputs_by_id: Dict[str, str]) -> Dict[str, Any]:
@@ -574,6 +651,8 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     items = build_benchmark_items()
 
+    family = resolve_eval_family(args)
+    contract = enforce_family_contract(args, family, tokenizer=None)
     t0 = time.perf_counter()
     resolved_dtype = "synthetic_smoke"
     if args.synthetic_smoke:
@@ -590,6 +669,9 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
         ):
             tok_src = args.adapter_path
         tokenizer = AutoTokenizer.from_pretrained(tok_src, use_fast=True)
+        # S2: the prompt-byte fixtures must be re-verified against the tokenizer actually used.
+        contract = enforce_family_contract(args, family, tokenizer=tokenizer)
+        token_policy = _family_tools()["apply_contract_token_policy"](tokenizer, contract)
         cfg = AutoConfig.from_pretrained(args.model)
         arch_list = getattr(cfg, "architectures", None) or []
         dtype = torch.bfloat16 if (args.bf16 and device == "cuda") else torch.float32
@@ -624,14 +706,25 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
 
         outputs: Dict[str, str] = {}
         for it in items:
-            prompt_str = render_gencap_prompt(tokenizer, it["prompt"])
-            inputs = tokenizer(prompt_str, return_tensors="pt").to(device)
+            prompt_str = render_gencap_prompt(
+                tokenizer,
+                it["prompt"],
+                family=family,
+                reasoning_effort=(contract or {}).get("reasoning_effort"),
+            )
+            inputs = tokenizer(
+                prompt_str,
+                return_tensors="pt",
+                add_special_tokens=bool(token_policy["add_special_tokens"]),
+            ).to(device)
             with torch.no_grad():
                 out = model.generate(
                     **inputs,
                     max_new_tokens=args.max_new_tokens,
                     do_sample=False,
-                    pad_token_id=tokenizer.eos_token_id,
+                    pad_token_id=_family_tools()["resolve_generation_pad_token_id"](
+                        tokenizer, token_policy
+                    ),
                 )
             gen = out[0, inputs["input_ids"].shape[1] :]
             outputs[it["id"]] = tokenizer.decode(gen, skip_special_tokens=True).strip()
@@ -684,6 +777,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--bf16", action="store_true", default=True)
     p.add_argument("--out-dir", "--output-dir", dest="out_dir", type=str, required=True)
     p.add_argument("--synthetic-smoke", action="store_true")
+    p.add_argument(
+        "--model-preset",
+        type=str,
+        default=None,
+        help="Explicit model preset (cascade-3-30b-a3b / qwen4-35b-a3b must be explicit)",
+    )
+    p.add_argument(
+        "--family-contract",
+        type=str,
+        default=None,
+        help="Recorded serving-contract JSON; required for Cascade 3 / Qwen4",
+    )
     return p
 
 

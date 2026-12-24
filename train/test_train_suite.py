@@ -11932,5 +11932,1716 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertIn(f"port is {lit_b}", ans_neg)
 
 
+class _FakeChatTokenizer:
+    """Minimal chat-template tokenizer used by the contract fixture parity tests."""
+
+    chat_template = 'fake-template'
+
+    def __init__(self, *, prefix: str = '') -> None:
+        self._prefix = prefix
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, **kwargs):
+        if kwargs.get('enable_thinking', False) is not False:
+            raise TypeError(
+                "apply_chat_template() got an unexpected keyword argument 'enable_thinking'"
+            )
+        effort = kwargs.get('reasoning_effort')
+        if effort is not None and effort != 'off':
+            raise TypeError(
+                "apply_chat_template() got an unexpected keyword argument 'reasoning_effort'"
+            )
+        continue_final = bool(kwargs.get('continue_final_message', False))
+        parts = [self._prefix]
+        for index, message in enumerate(messages):
+            is_last = index == len(messages) - 1
+            parts.append('<|im_start|>' + str(message['role']) + chr(10) + str(message['content']))
+            if not (continue_final and is_last and str(message['role']) == 'assistant'):
+                parts.append('<|im_end|>' + chr(10))
+        if add_generation_prompt:
+            parts.append('<|im_start|>assistant' + chr(10))
+        return ''.join(parts)
+
+
+class TestS2FamilyPresetsExport(unittest.TestCase):
+    """S2: trainer presets, module discovery, thinking controls, export metadata."""
+
+    @staticmethod
+    def _full_contract(family: str = 'qwen4', **overrides) -> dict:
+        """Return a Rust-schema-complete serving contract (src/model_family.rs:114-167)."""
+        contract = {
+            'family': family,
+            'arch': 'qwen4exp' if family == 'qwen4' else 'nemotron_h_moe',
+            'tripi_version': '1.16.2',
+            'gguf_sha256': 'gguf-sha',
+            'tokenizer_sha256': 'tok-sha',
+            'renderer': 'recorded',
+            'use_jinja': False,
+            'enable_thinking': False,
+            'reasoning_effort': 'off' if family == 'qwen4' else None,
+            'separator': chr(0x241F) + 'MINDFALL-SPLIT' + chr(0x241F),
+            'model_fingerprint': 'model-fp',
+            'tokenizer_fingerprint': 'tokenizer-fp',
+            'tripi_model_fp': 'tripi-fast-fp',
+            'max_hybrid_page_bytes': 0,
+            'renderer_digest': 'renderer-digest-1',
+            'user_content_verbatim': True,
+            'add_special': False,
+            'add_generation_prompt': True,
+            'system_prompt': None,
+            'stop': ['</mem_query>', '<|im_end|>'],
+            'assistant_prefix_utf8': '<|im_start|>assistant' + chr(10),
+            'assistant_prefix_sha256': 'prefix-sha',
+            'continuation_sha256': 'continuation-sha',
+            'prompt_matrix': [
+                {
+                    'name': 'user_thinking_off',
+                    'sha256': '0' * 64,
+                    'utf8_path': 'fixtures/user_thinking_off.utf8',
+                }
+            ],
+        }
+        contract.update(overrides)
+        return contract
+
+    def test_new_presets_exist_and_bolt_stays_default(self) -> None:
+        self.assertIn("cascade-3-30b-a3b", t1.MODEL_PRESETS)
+        self.assertIn("qwen4-35b-a3b", t1.MODEL_PRESETS)
+        default_args = t1.build_arg_parser().parse_args(["--output-dir", "/tmp/o"])
+        self.assertIsNone(default_args.model_preset)
+        self.assertEqual(t1.resolve_model_preset(default_args), "nemotron-bolt-e4b")
+        self.assertEqual(
+            t1.resolve_model_name(default_args),
+            "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
+        )
+
+    def test_new_family_model_without_explicit_preset_fails_closed(self) -> None:
+        parser = t1.build_arg_parser()
+        for model_id in (
+            "nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
+            "Qwen/Qwen4-35B-A3B",
+        ):
+            args = parser.parse_args(["--output-dir", "/tmp/o", "--model", model_id])
+            with self.assertRaises(ValueError):
+                t1.resolve_model_name(args)
+        ok = parser.parse_args(
+            [
+                "--output-dir",
+                "/tmp/o",
+                "--model-preset",
+                "qwen4-35b-a3b",
+                "--model",
+                "Qwen/Qwen4-35B-A3B",
+            ]
+        )
+        self.assertEqual(t1.resolve_model_name(ok), "Qwen/Qwen4-35B-A3B")
+        mismatch = parser.parse_args(
+            [
+                "--output-dir",
+                "/tmp/o",
+                "--model-preset",
+                "nemotron-bolt-e4b",
+                "--model",
+                "Qwen/Qwen4-35B-A3B",
+            ]
+        )
+        with self.assertRaises(ValueError):
+            t1.resolve_model_name(mismatch)
+
+    def test_module_discovery_rejects_empty_vision_and_gguf_ssm(self) -> None:
+        preset = t1.MODEL_PRESETS["cascade-3-30b-a3b"]
+        with self.assertRaises(ValueError):
+            t1.discover_lora_target_modules([], preset, source="empty")
+        with self.assertRaises(ValueError):
+            t1.discover_lora_target_modules(
+                [
+                    "model.vision_tower.encoder.layers.0.self_attn.q_proj.weight",
+                    "model.multi_modal_projector.linear.weight",
+                ],
+                preset,
+                source="multimodal",
+            )
+        with self.assertRaises(ValueError):
+            t1.discover_lora_target_modules(
+                ["blk.0.ssm_in.weight", "blk.0.ssm_out.weight"],
+                preset,
+                source="gguf",
+            )
+        record = t1.discover_lora_target_modules(
+            [
+                "model.language_model.layers.0.self_attn.q_proj.weight",
+                "model.language_model.layers.0.mlp.up_proj.weight",
+                "model.vision_tower.embeddings.patch_embedding.weight",
+            ],
+            preset,
+            source="hf",
+        )
+        self.assertEqual(len(record["target_modules"]), 2)
+        self.assertIn("language_model", record["language_model_regex"])
+        self.assertEqual(len(record["frozen_multimodal_modules"]), 1)
+
+    def test_enable_thinking_fails_closed_for_new_families(self) -> None:
+        class StrictTokenizer:
+            chat_template = "dummy"
+
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, **kwargs):
+                if "enable_thinking" in kwargs:
+                    raise TypeError("apply_chat_template() got an unexpected keyword argument 'enable_thinking'")
+                return "\n".join(f"{m['role']}: {m['content']}" for m in messages)
+
+        rec = t1.build_synthetic_sft_examples(n=1)[0]
+        for family in ("cascade3", "qwen4"):
+            with self.assertRaises(t1.ThinkingControlError):
+                t1.render_sft_example(
+                    rec,
+                    tokenizer=StrictTokenizer(),
+                    enable_thinking=False,
+                    family=family,
+                )
+        # Bolt default behavior is unchanged: legacy TypeError fall-back still renders.
+        text, prompt_end = t1.render_sft_example(
+            rec, tokenizer=StrictTokenizer(), enable_thinking=False
+        )
+        self.assertGreater(len(text), prompt_end)
+
+    def test_qwen4_conflicting_reasoning_effort_rejected(self) -> None:
+        with self.assertRaises(t1.ThinkingControlError):
+            t1.build_thinking_off_kwargs(
+                "qwen4", enable_thinking=True, reasoning_effort="off"
+            )
+        with self.assertRaises(t1.ThinkingControlError):
+            t1.build_thinking_off_kwargs("qwen4", reasoning_effort="high")
+        kwargs = t1.build_thinking_off_kwargs("qwen4")
+        self.assertEqual(kwargs["enable_thinking"], False)
+        self.assertEqual(kwargs["reasoning_effort"], "off")
+
+    def test_protocol_tag_split_masking_validator(self) -> None:
+        tok = t1.CharOffsetSmokeTokenizer()
+        text = (
+            '<mem_query mode="hybrid">q</mem_query>\n'
+            "<mem_result>\n[mem:1] body\n</mem_result>\n"
+            "Answer [mem:1]."
+        )
+        item, _stats = t1.tokenize_and_mask_example(text, 0, tok, max_seq_len=512)
+        enc = tok(text, truncation=True, max_length=512, return_offsets_mapping=True)
+        offsets = enc["offset_mapping"]
+        clean = t1.verify_protocol_tag_masking(text, list(item["labels"]), offsets)
+        self.assertGreaterEqual(clean["protocol_tags_checked"], 3)
+
+        tag_start = text.index("<mem_result")
+        idx = next(
+            i
+            for i, (s, e) in enumerate(offsets)
+            if s >= tag_start + 2 and e <= tag_start + 10
+        )
+        corrupted = list(item["labels"])
+        corrupted[idx] = 5
+        with self.assertRaises(AssertionError):
+            t1.verify_protocol_tag_masking(text, corrupted, offsets)
+
+    def test_family_contract_fixture_parity_without_fixture_inputs(self) -> None:
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            rendered = {
+                'user_thinking_off': '<|im_start|>user' + chr(10) + 'Q<|im_end|>' + chr(10)
+                + '<|im_start|>assistant' + chr(10),
+                'assistant_prefill': '<|im_start|>user' + chr(10) + 'Q<|im_end|>' + chr(10)
+                + '<|im_start|>assistant' + chr(10) + 'PRE',
+            }
+            matrix = []
+            for name, text in rendered.items():
+                fp = base / (name + '.utf8')
+                fp.write_bytes(text.encode('utf-8'))
+                matrix.append(
+                    {
+                        'name': name,
+                        'sha256': hashlib.sha256(text.encode('utf-8')).hexdigest(),
+                        'utf8_path': str(fp),
+                    }
+                )
+            contract = self._full_contract('qwen4', prompt_matrix=matrix)
+            self.assertNotIn('fixture_inputs', contract)
+            contract_path = base / 'contract.json'
+            contract_path.write_text(json.dumps(contract), encoding='utf-8')
+
+            # Schema-only verification: prompt_matrix utf8_path + sha256 are enough.
+            renderer = t1.contract_fixture_renderer(
+                _FakeChatTokenizer(), family='qwen4', reasoning_effort='off'
+            )
+            result = t1.verify_family_contract_fixtures(contract_path, renderer)
+            self.assertEqual(result['fixtures'], ['user_thinking_off', 'assistant_prefill'])
+
+            # A renderer whose frame diverges from the recorded bytes fails closed.
+            divergent = t1.contract_fixture_renderer(
+                _FakeChatTokenizer(prefix='THINKING '), family='qwen4', reasoning_effort='off'
+            )
+            with self.assertRaises(ValueError):
+                t1.verify_family_contract_fixtures(contract_path, divergent)
+
+            # A one-byte renderer divergence is still caught.
+            def one_byte_off(name, _contract, recorded):
+                text = recorded.decode('utf-8')
+                return text[:-1] + 'X' if name == 'assistant_prefill' else text
+
+            with self.assertRaises(ValueError):
+                t1.verify_family_contract_fixtures(contract_path, one_byte_off)
+
+            # A recorded fixture whose bytes do not match the recorded sha256 fails closed.
+            tampered = base / 'tampered.utf8'
+            tampered.write_bytes(rendered['user_thinking_off'].encode('utf-8') + b'X')
+            bad = self._full_contract(
+                'qwen4',
+                prompt_matrix=[dict(matrix[0], utf8_path=str(tampered))],
+            )
+            bad_path = base / 'bad-sha.json'
+            bad_path.write_text(json.dumps(bad), encoding='utf-8')
+            with self.assertRaises(ValueError):
+                t1.verify_family_contract_fixtures(bad_path, renderer)
+
+    def test_family_contract_validation_matches_rust_schema(self) -> None:
+        self.assertEqual(t1.validate_family_contract(self._full_contract('qwen4'))['family'], 'qwen4')
+        self.assertEqual(
+            t1.validate_family_contract(self._full_contract('cascade3', arch='nemotron_h'))['arch'],
+            'nemotron_h',
+        )
+        for field in (
+            'tripi_version',
+            'gguf_sha256',
+            'tokenizer_sha256',
+            'renderer',
+            'model_fingerprint',
+            'tokenizer_fingerprint',
+            'tripi_model_fp',
+            'renderer_digest',
+            'assistant_prefix_utf8',
+            'assistant_prefix_sha256',
+            'continuation_sha256',
+        ):
+            broken = self._full_contract('qwen4')
+            del broken[field]
+            with self.assertRaises(ValueError):
+                t1.validate_family_contract(broken)
+        for field in ('use_jinja', 'user_content_verbatim', 'add_special', 'add_generation_prompt'):
+            with self.assertRaises(ValueError):
+                t1.validate_family_contract(self._full_contract('qwen4', **{field: 'yes'}))
+        with self.assertRaises(ValueError):
+            t1.validate_family_contract(self._full_contract('qwen4', enable_thinking=True))
+        with self.assertRaises(ValueError):
+            t1.validate_family_contract(self._full_contract('qwen4', reasoning_effort=None))
+        with self.assertRaises(ValueError):
+            t1.validate_family_contract(self._full_contract('cascade3', arch='qwen4exp'))
+        with self.assertRaises(ValueError):
+            t1.validate_family_contract(self._full_contract('cascade3', arch='qwen4'))
+        with self.assertRaises(ValueError):
+            t1.validate_family_contract(self._full_contract('qwen4', prompt_matrix=[]))
+        with self.assertRaises(ValueError):
+            t1.validate_family_contract(self._full_contract('qwen4', stop=['</mem_query>']))
+        with self.assertRaises(ValueError):
+            t1.validate_family_contract(self._full_contract('qwen4', max_hybrid_page_bytes=-1))
+        with self.assertRaises(ValueError):
+            t1.validate_family_contract(dict(self._full_contract('qwen4'), family='gemma4'))
+
+    def test_contract_family_is_bound_to_the_preset_family(self) -> None:
+        contract = self._full_contract('qwen4')
+        t1.assert_contract_matches_family(contract, 'qwen4')
+        t1.assert_contract_matches_family(None, 'bolt')
+        with self.assertRaises(ValueError):
+            t1.assert_contract_matches_family(contract, 'cascade3')
+
+    def test_contract_token_policy_binds_ids_and_template(self) -> None:
+        import hashlib
+
+        class FakeTokenizer:
+            chat_template = 'TEMPLATE'
+            add_bos_token = True
+            bos_token_id = 1
+            eos_token_id = 248046
+            pad_token_id = 248044
+            eos_token = '<|im_end|>'
+
+        contract = self._full_contract(
+            'qwen4',
+            add_special=False,
+            add_bos_token=False,
+            bos_token_id=1,
+            eos_token_id=248046,
+            pad_token_id=248044,
+            chat_template_sha256=hashlib.sha256(b'TEMPLATE').hexdigest(),
+        )
+        tokenizer = FakeTokenizer()
+        policy = t1.apply_contract_token_policy(tokenizer, contract)
+        self.assertFalse(policy['add_special_tokens'])
+        self.assertFalse(tokenizer.add_bos_token)
+        # A recorded PAD id is never clobbered by EOS.
+        self.assertEqual(t1.resolve_generation_pad_token_id(tokenizer, policy), 248044)
+        # Without a contract the legacy Bolt EOS-as-PAD behavior is unchanged.
+        self.assertEqual(
+            t1.resolve_generation_pad_token_id(tokenizer, t1.resolve_contract_token_policy(None)),
+            248046,
+        )
+        # A contract without a recorded PAD id uses the tokenizer PAD, never EOS.
+        self.assertEqual(
+            t1.resolve_generation_pad_token_id(
+                tokenizer, t1.resolve_contract_token_policy(self._full_contract('qwen4'))
+            ),
+            248044,
+        )
+        with self.assertRaises(ValueError):
+            t1.apply_contract_token_policy(
+                FakeTokenizer(), self._full_contract('qwen4', pad_token_id=248046)
+            )
+        with self.assertRaises(ValueError):
+            t1.apply_contract_token_policy(
+                FakeTokenizer(), self._full_contract('qwen4', chat_template_sha256='0' * 64)
+            )
+        with self.assertRaises(ValueError):
+            t1.apply_contract_token_policy(
+                FakeTokenizer(),
+                self._full_contract('qwen4', stop=['</mem_query>', '<turn|>']),
+            )
+        # Without a contract the Bolt defaults are unchanged.
+        self.assertTrue(t1.resolve_contract_token_policy(None)['add_special_tokens'])
+
+    def test_new_families_never_fall_back_to_chatml(self) -> None:
+        rec = t1.build_synthetic_sft_examples(n=1)[0]
+
+        class NoTemplateTokenizer:
+            chat_template = None
+
+            def apply_chat_template(self, *args, **kwargs):
+                raise AssertionError('apply_chat_template must not be called')
+
+        for family in ('cascade3', 'qwen4'):
+            with self.assertRaises(t1.ThinkingControlError):
+                t1.render_sft_example(rec, tokenizer=NoTemplateTokenizer(), family=family)
+        text, _ = t1.render_sft_example(rec, tokenizer=NoTemplateTokenizer())
+        self.assertIn('<|im_start|>assistant', text)
+
+    def test_qwen4_reasoning_effort_is_never_silently_dropped(self) -> None:
+        class EffortRejectingTokenizer:
+            chat_template = 'dummy'
+
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, **kwargs):
+                if 'reasoning_effort' in kwargs:
+                    raise TypeError(
+                        "apply_chat_template() got an unexpected keyword argument 'reasoning_effort'"
+                    )
+                return chr(10).join(f"{m['role']}: {m['content']}" for m in messages)
+
+        rec = t1.build_synthetic_sft_examples(n=1)[0]
+        with self.assertRaises(t1.ThinkingControlError):
+            t1.render_sft_example(rec, tokenizer=EffortRejectingTokenizer(), family='qwen4')
+
+    def test_new_family_lora_leaves_cover_mamba2_and_qwen4_modules(self) -> None:
+        cascade = t1.discover_lora_target_modules(
+            [
+                'model.layers.0.mixer.in_proj.weight',
+                'model.layers.0.mixer.out_proj.weight',
+                'model.layers.0.mlp.gate.weight',
+                'model.layers.0.self_attn.q_proj.weight',
+                'model.layers.0.mlp.up_proj.weight',
+            ],
+            t1.MODEL_PRESETS['cascade-3-30b-a3b'],
+            source='hf',
+        )
+        self.assertEqual(
+            cascade['target_leaf_names'],
+            ['gate', 'in_proj', 'out_proj', 'q_proj', 'up_proj'],
+        )
+        qwen = t1.discover_lora_target_modules(
+            [
+                'model.layers.0.qsa.q_proj.weight',
+                'model.layers.0.gdn.in_proj.weight',
+                'model.layers.0.gdn.out_proj.weight',
+                'model.layers.0.mlp.shared_expert.gate_proj.weight',
+                'model.layers.0.mlp.shared_expert.up_proj.weight',
+                'model.layers.0.mlp.shared_expert.down_proj.weight',
+            ],
+            t1.MODEL_PRESETS['qwen4-35b-a3b'],
+            source='hf',
+        )
+        self.assertEqual(
+            qwen['target_leaf_names'],
+            ['down_proj', 'gate_proj', 'in_proj', 'out_proj', 'q_proj', 'up_proj'],
+        )
+        # Bolt defaults must not gain the new leaves.
+        self.assertEqual(
+            t1.DEFAULT_LORA_TARGET_LEAVES,
+            ('q_proj', 'k_proj', 'v_proj', 'o_proj', 'gate_proj', 'up_proj', 'down_proj'),
+        )
+        with self.assertRaises(ValueError):
+            t1.discover_lora_target_modules(
+                ['model.layers.0.mixer.in_proj.weight'],
+                t1.MODEL_PRESETS['nemotron-bolt-e4b'],
+                source='hf',
+            )
+
+    def test_gencap_contract_enforcement_binds_family_and_fixtures(self) -> None:
+        import hashlib
+
+        import eval_general_capability as egc
+
+        class Args:
+            model = 'Qwen/Qwen4-35B-A3B'
+            model_preset = 'qwen4-35b-a3b'
+            family_contract = None
+
+        args = Args()
+        with self.assertRaises(ValueError):
+            egc.enforce_family_contract(args, 'qwen4', tokenizer=None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            rendered = '<|im_start|>user' + chr(10) + 'Q<|im_end|>' + chr(10)
+            rendered += '<|im_start|>assistant' + chr(10)
+            fp = base / 'user_thinking_off.utf8'
+            fp.write_bytes(rendered.encode('utf-8'))
+            contract = self._full_contract(
+                'qwen4',
+                prompt_matrix=[
+                    {
+                        'name': 'user_thinking_off',
+                        'sha256': hashlib.sha256(rendered.encode('utf-8')).hexdigest(),
+                        'utf8_path': str(fp),
+                    }
+                ],
+            )
+            contract_path = base / 'contract.json'
+            contract_path.write_text(json.dumps(contract), encoding='utf-8')
+            args.family_contract = str(contract_path)
+
+            with self.assertRaises(ValueError):
+                egc.enforce_family_contract(args, 'cascade3', tokenizer=None)
+
+            # Verification runs as soon as a tokenizer is available.
+            loaded = egc.enforce_family_contract(
+                args, 'qwen4', tokenizer=_FakeChatTokenizer()
+            )
+            self.assertEqual(loaded['family'], 'qwen4')
+
+            missing = base / 'missing.json'
+            missing.write_text(
+                json.dumps(
+                    self._full_contract(
+                        'qwen4',
+                        prompt_matrix=[
+                            {
+                                'name': 'user_thinking_off',
+                                'sha256': '0' * 64,
+                                'utf8_path': str(base / 'nope.utf8'),
+                            }
+                        ],
+                    )
+                ),
+                encoding='utf-8',
+            )
+            args.family_contract = str(missing)
+            with self.assertRaises(FileNotFoundError):
+                egc.enforce_family_contract(args, 'qwen4', tokenizer=_FakeChatTokenizer())
+
+    def test_eval_approach1_family_contract_runs_without_attribute_error(self) -> None:
+        import hashlib
+
+        runner = str(TRAIN_DIR / 'eval_approach1.py')
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            rendered = '<|im_start|>user' + chr(10) + 'Q<|im_end|>' + chr(10)
+            rendered += '<|im_start|>assistant' + chr(10)
+            fixture = base / 'user_thinking_off.utf8'
+            fixture.write_bytes(rendered.encode('utf-8'))
+            contract = self._full_contract(
+                'qwen4',
+                prompt_matrix=[
+                    {
+                        'name': 'user_thinking_off',
+                        'sha256': hashlib.sha256(rendered.encode('utf-8')).hexdigest(),
+                        'utf8_path': str(fixture),
+                    }
+                ],
+            )
+            contract_path = base / 'contract.json'
+            contract_path.write_text(json.dumps(contract), encoding='utf-8')
+            gold = base / 'gold.jsonl'
+            gold.write_text(json.dumps({'id': 'q1'}) + chr(10), encoding='utf-8')
+            preds = base / 'preds.jsonl'
+            preds.write_text(
+                json.dumps({'id': 'q1', 'prediction': 'answer'}) + chr(10), encoding='utf-8'
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    runner,
+                    '--mode',
+                    'offline',
+                    '--eval-data',
+                    str(gold),
+                    '--predictions',
+                    str(preds),
+                    '--out-dir',
+                    str(base / 'out'),
+                    '--model-preset',
+                    'qwen4-35b-a3b',
+                    '--family-contract',
+                    str(contract_path),
+                    '--synthetic-smoke',
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn('AttributeError', proc.stderr)
+
+            # A contract for another family must fail closed.
+            foreign = self._full_contract(
+                'cascade3',
+                prompt_matrix=contract['prompt_matrix'],
+            )
+            foreign_path = base / 'foreign.json'
+            foreign_path.write_text(json.dumps(foreign), encoding='utf-8')
+            bad = subprocess.run(
+                [
+                    sys.executable,
+                    runner,
+                    '--mode',
+                    'offline',
+                    '--eval-data',
+                    str(gold),
+                    '--predictions',
+                    str(preds),
+                    '--out-dir',
+                    str(base / 'out2'),
+                    '--model-preset',
+                    'qwen4-35b-a3b',
+                    '--family-contract',
+                    str(foreign_path),
+                    '--synthetic-smoke',
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn('cascade3', bad.stderr)
+
+    def test_export_metadata_omits_bolt_companions_for_new_families(self) -> None:
+        for preset in ("cascade-3-30b-a3b", "qwen4-35b-a3b"):
+            meta = t1.build_gguf_export_metadata(preset)
+            blob = json.dumps(meta).lower()
+            self.assertNotIn("mmproj", blob)
+            self.assertNotIn("dflash", blob)
+            self.assertEqual(meta["companion_files"], [])
+            self.assertFalse(meta["squeeze_gguf_2d"])
+            self.assertTrue(meta["requires_family_contract"])
+        qwen = t1.build_gguf_export_metadata("qwen4-35b-a3b", split_e=8)
+        self.assertEqual(
+            qwen["pack_flags"],
+            ["tripi-pack-npu", "--mode", "moe-q4m", "--split-e", "8"],
+        )
+        cascade = t1.build_gguf_export_metadata("cascade-3-30b-a3b")
+        self.assertIn("native engine load path", cascade["engine_load_path"])
+        bolt = t1.build_gguf_export_metadata("nemotron-bolt-e4b")
+        self.assertIn("Nemotron-3.5-Bolt-E4B-mmproj-BF16.gguf", bolt["companion_files"])
+
+
+
+
+class TestS4HybridStateEval(unittest.TestCase):
+    """S4: shared Approach 2 five-arm eval runner and named parity gate."""
+
+    @staticmethod
+    def _contract_raw(family: str) -> dict:
+        raw = {
+            'family': family,
+            'arch': 'nemotron_h_moe' if family == 'cascade3' else 'qwen4exp',
+            'tripi_version': '1.16.2',
+            'gguf_sha256': 'gguf-sha',
+            'tokenizer_sha256': 'tok-sha',
+            'renderer': 'recorded',
+            'use_jinja': False,
+            'enable_thinking': False,
+            'reasoning_effort': 'off' if family == 'qwen4' else None,
+            'separator': chr(0x241F) + 'MINDFALL-SPLIT' + chr(0x241F),
+            'model_fingerprint': 'a' * 64,
+            'tokenizer_fingerprint': 'b' * 64,
+            'tripi_model_fp': 'tripi-fast-fp',
+            'max_hybrid_page_bytes': 0,
+            'renderer_digest': 'c' * 64,
+            'user_content_verbatim': True,
+            'add_special': False,
+            'add_generation_prompt': True,
+            'system_prompt': None,
+            'stop': ['</mem_query>', '<|im_end|>'],
+            'assistant_prefix_utf8': '<|im_start|>assistant' + chr(10),
+            'assistant_prefix_sha256': 'prefix-sha',
+            'continuation_sha256': 'continuation-sha',
+            'prompt_matrix': [
+                {'name': 'user_thinking_off', 'sha256': 'd' * 64, 'utf8_path': '/tmp/user.txt'},
+            ],
+        }
+        if family == 'cascade3':
+            raw['position_contract'] = 'reconciled: served gguf == engine == official hf forward'
+            raw['rope_dim'] = 84
+            raw['position_contract_reconciled'] = True
+        return raw
+
+    @staticmethod
+    def _position_kwargs() -> dict:
+        return {
+            'position_contract': 'reconciled: served gguf == engine == official hf forward',
+            'rope_dim': 84,
+            'position_contract_reconciled': True,
+        }
+
+    @staticmethod
+    def _hit(memory_id: str, content: str, **overrides) -> dict:
+        import hashlib
+
+        hit = {
+            'memory_id': memory_id,
+            'revision_id': memory_id,
+            'repo_id': '1',
+            'tenant_id': 'mf_t1',
+            'content': content,
+            'content_hash': hashlib.sha256(content.encode('utf-8')).hexdigest(),
+            'valid_from_ts': 0,
+            'kind': 'symbol',
+            'symbol': memory_id,
+            'state': 'active',
+            'score': 0.5,
+        }
+        hit.update(overrides)
+        return hit
+
+    @classmethod
+    def _hits(cls) -> list:
+        return [
+            cls._hit('auth-1', 'def resolve_token():' + chr(10) + '    return 1'),
+            cls._hit('auth-2', "CONFIG_PATH = '/etc/app'"),
+        ]
+
+    @staticmethod
+    def _outputs(ablation: str, hybrid: str = 'resolve_token') -> dict:
+        return {
+            'text_rag': 'resolve_token',
+            ablation: 'unknown',
+            'hybrid_prefix': hybrid,
+            'mem_off': 'unknown',
+            'shuffled_v': 'unknown',
+        }
+
+    def test_five_arms_share_question_hits_separator_and_budget(self) -> None:
+        import eval_hybrid_state as ehs
+
+        for family, ablation in (('cascade3', 'attn_only'), ('qwen4', 'qsa_only')):
+            contract = ehs.validate_serving_contract(self._contract_raw(family))
+            specs = ehs.build_arm_specs(
+                contract,
+                question='Which symbol resolves the token?',
+                authorized_hits=self._hits(),
+                generation_budget=192,
+            )
+            self.assertEqual(len(specs), 5)
+            self.assertEqual(
+                [spec.name for spec in specs],
+                ['text_rag', ablation, 'hybrid_prefix', 'mem_off', 'shuffled_v'],
+            )
+            self.assertEqual([spec.name for spec in specs], list(ehs.arm_names(family)))
+            self.assertEqual(specs[1].kind, 'attention_only')
+            self.assertEqual(specs[4].kind, 'shuffled_v')
+            for spec in specs:
+                self.assertEqual(spec.question, 'Which symbol resolves the token?')
+                self.assertEqual(spec.authorized_hit_ids, ('auth-1', 'auth-2'))
+                self.assertEqual(spec.separator, contract.separator)
+                self.assertEqual(spec.generation_budget, 192)
+                self.assertIs(spec.enable_thinking, False)
+                self.assertEqual(spec.arch, contract.arch)
+            by_name = {spec.name: spec for spec in specs}
+            self.assertEqual(by_name['mem_off'].packed_evidence, '')
+            self.assertEqual(by_name['mem_off'].user_content, 'Which symbol resolves the token?')
+            self.assertEqual(by_name['mem_off'].restore.mode, 'none')
+            self.assertEqual(by_name['text_rag'].restore.mode, 'none')
+            self.assertEqual(by_name[ablation].restore.mode, 'attention_only')
+            self.assertEqual(by_name['hybrid_prefix'].restore.mode, 'hybrid_prefix')
+            self.assertEqual(by_name['shuffled_v'].restore.mode, 'shuffled_v')
+            for name in ('text_rag', ablation, 'hybrid_prefix', 'shuffled_v'):
+                self.assertTrue(by_name[name].evidence_present)
+                self.assertIn('[mem:auth-1 ', by_name[name].packed_evidence)
+                self.assertIn('[/mem:auth-1]', by_name[name].packed_evidence)
+                self.assertIn(contract.separator, by_name[name].user_content)
+            self.assertEqual(
+                by_name['hybrid_prefix'].user_content,
+                by_name['text_rag'].user_content,
+            )
+            # A separator collision inside evidence or the question fails closed.
+            with self.assertRaises(ehs.ContractError):
+                ehs.build_arm_specs(
+                    contract,
+                    question='q' + contract.separator + 'q',
+                    authorized_hits=self._hits(),
+                    generation_budget=64,
+                )
+            with self.assertRaises(ehs.ContractError):
+                ehs.build_arm_specs(
+                    contract,
+                    question='Which symbol?',
+                    authorized_hits=[{'memory_id': 'x', 'content': 'a' + contract.separator + 'b'}],
+                    generation_budget=64,
+                )
+
+    def test_serving_contract_validation_fails_closed(self) -> None:
+        import eval_hybrid_state as ehs
+
+        base = self._contract_raw('qwen4')
+        ok = ehs.validate_serving_contract(base)
+        self.assertEqual(ok.arch, 'qwen4exp')
+        self.assertIs(ok.enable_thinking, False)
+        self.assertEqual(ok.reasoning_effort, 'off')
+        self.assertFalse(ok.add_special)
+        self.assertTrue(ok.user_content_verbatim)
+        self.assertEqual(ok.prompt_matrix, ('user_thinking_off',))
+
+        blank = dict(base, separator=chr(10) + chr(10))
+        with self.assertRaises(ehs.ContractError):
+            ehs.validate_serving_contract(blank)
+
+        for field in (
+            'separator',
+            'renderer_digest',
+            'model_fingerprint',
+            'tokenizer_fingerprint',
+            'tripi_model_fp',
+            'assistant_prefix_utf8',
+            'assistant_prefix_sha256',
+            'continuation_sha256',
+            'tripi_version',
+            'gguf_sha256',
+            'tokenizer_sha256',
+            'renderer',
+        ):
+            missing = dict(base)
+            del missing[field]
+            with self.assertRaises(ehs.ContractError):
+                ehs.validate_serving_contract(missing)
+
+        for field in ('use_jinja', 'add_special', 'user_content_verbatim', 'add_generation_prompt'):
+            with self.assertRaises(ehs.ContractError):
+                ehs.validate_serving_contract(dict(base, **{field: 'yes'}))
+
+        with self.assertRaises(ehs.ContractError):
+            ehs.validate_serving_contract(dict(base, max_hybrid_page_bytes=-1))
+        with self.assertRaises(ehs.ContractError):
+            ehs.validate_serving_contract(dict(base, prompt_matrix=[]))
+        with self.assertRaises(ehs.ContractError):
+            ehs.validate_serving_contract(dict(base, stop=['</mem_query>']))
+        with self.assertRaises(ehs.ContractError):
+            ehs.validate_serving_contract(dict(base, stop=['<|im_end|>']))
+
+        empty = dict(base, separator='')
+        with self.assertRaises(ehs.ContractError):
+            ehs.validate_serving_contract(empty)
+
+        with self.assertRaises(ehs.ContractError):
+            ehs.validate_serving_contract(base, evidence='body' + base['separator'] + 'tail')
+        with self.assertRaises(ehs.ContractError):
+            ehs.validate_serving_contract(base, question='q' + base['separator'] + 'q')
+
+        wrong_arch = dict(base, arch='qwen4')
+        with self.assertRaises(ehs.ContractError):
+            ehs.validate_serving_contract(wrong_arch)
+
+        thinking = dict(base, enable_thinking=True)
+        with self.assertRaises(ehs.ContractError):
+            ehs.validate_serving_contract(thinking)
+
+        effort = dict(base, reasoning_effort='high')
+        with self.assertRaises(ehs.ContractError):
+            ehs.validate_serving_contract(effort)
+
+        no_effort = dict(base, reasoning_effort=None)
+        with self.assertRaises(ehs.ContractError):
+            ehs.validate_serving_contract(no_effort)
+
+        cascade = self._contract_raw('cascade3')
+        self.assertEqual(ehs.validate_serving_contract(cascade).arch, 'nemotron_h_moe')
+        with self.assertRaises(ehs.ContractError):
+            ehs.validate_serving_contract(dict(cascade, arch='qwen4exp'))
+        with self.assertRaises(ehs.ContractError):
+            ehs.validate_serving_contract(dict(cascade, reasoning_effort='off'))
+
+    def test_attention_only_plans_are_explicit(self) -> None:
+        import eval_hybrid_state as ehs
+
+        cascade = ehs.build_attention_only_plan('cascade3')
+        self.assertIn('reset_mamba_conv_state', cascade.ops)
+        self.assertIn('reset_mamba_ssm_state', cascade.ops)
+        self.assertIn('restore_attention_kv', cascade.ops)
+        self.assertLess(cascade.ops.index('reset_mamba_conv_state'), cascade.ops.index('restore_attention_kv'))
+        self.assertLess(cascade.ops.index('reset_mamba_ssm_state'), cascade.ops.index('restore_attention_kv'))
+        self.assertNotIn('restore_mamba_ssm_state', cascade.ops)
+
+        # A reused model must never silently keep stale Mamba state.
+        with self.assertRaises(ehs.AblationConfigError):
+            ehs.build_attention_only_plan('cascade3', ['restore_attention_kv'])
+        with self.assertRaises(ehs.AblationConfigError):
+            ehs.build_attention_only_plan(
+                'cascade3',
+                {'reset_mamba_conv_state': True, 'restore_attention_kv': True},
+            )
+        with self.assertRaises(ehs.AblationConfigError):
+            ehs.build_attention_only_plan(
+                'cascade3',
+                {
+                    'reset_mamba_conv_state': True,
+                    'reset_mamba_ssm_state': True,
+                    'restore_attention_kv': True,
+                    'restore_mamba_ssm_state': True,
+                },
+            )
+        with self.assertRaises(ehs.AblationConfigError):
+            ehs.build_attention_only_plan(
+                'cascade3',
+                ['restore_attention_kv', 'reset_mamba_conv_state', 'reset_mamba_ssm_state'],
+            )
+
+        qwen = ehs.build_attention_only_plan('qwen4')
+        for op in (
+            'restore_qsa_kv',
+            'restore_indexer_ring',
+            'restore_indexer_pool',
+            'zero_gdn_state',
+            'zero_gdn_conv',
+            'zero_ple_conv',
+            'reset_tok_hist_minus_one',
+        ):
+            self.assertIn(op, qwen.ops)
+        self.assertNotIn('restore_gdn_state', qwen.ops)
+        self.assertNotIn('restore_tok_hist', qwen.ops)
+        # Q6 order: zero GDN/PLE, then restore QSA KV + indexer, then tok_hist / PLE.
+        self.assertLess(qwen.ops.index('zero_gdn_state'), qwen.ops.index('restore_qsa_kv'))
+        self.assertLess(qwen.ops.index('zero_ple_conv'), qwen.ops.index('restore_indexer_ring'))
+        self.assertLess(
+            qwen.ops.index('restore_qsa_kv'), qwen.ops.index('reset_tok_hist_minus_one')
+        )
+
+        # Zeroing PLE conv alone is not enough: q4_ple_apply reads tok_hist.
+        with self.assertRaises(ehs.AblationConfigError):
+            ehs.build_attention_only_plan('qwen4', ['zero_ple_conv'])
+        with self.assertRaises(ehs.AblationConfigError):
+            ehs.build_attention_only_plan(
+                'qwen4',
+                {
+                    'restore_qsa_kv': True,
+                    'restore_indexer_ring': True,
+                    'restore_indexer_pool': True,
+                    'zero_gdn_state': True,
+                    'zero_gdn_conv': True,
+                    'zero_ple_conv': True,
+                },
+            )
+        # Restoring before zeroing must fail closed (order is enforced).
+        with self.assertRaises(ehs.AblationConfigError):
+            ehs.build_attention_only_plan(
+                'qwen4',
+                [
+                    'restore_qsa_kv',
+                    'restore_indexer_ring',
+                    'restore_indexer_pool',
+                    'zero_gdn_state',
+                    'zero_gdn_conv',
+                    'zero_ple_conv',
+                    'reset_tok_hist_minus_one',
+                ],
+            )
+        bypass = ehs.build_attention_only_plan(
+            'qwen4',
+            {
+                'zero_gdn_state': True,
+                'zero_gdn_conv': True,
+                'zero_ple_conv': True,
+                'restore_qsa_kv': True,
+                'restore_indexer_ring': True,
+                'restore_indexer_pool': True,
+                'bypass_ple': True,
+            },
+        )
+        self.assertIn('bypass_ple', bypass.ops)
+
+        shuffled = ehs.build_shuffled_v_plan('qwen4')
+        self.assertIn('shuffle_qsa_v', shuffled.ops)
+        self.assertIn('restore_qsa_k', shuffled.ops)
+        self.assertNotIn('restore_qsa_v', shuffled.ops)
+        cascade_shuffled = ehs.build_shuffled_v_plan('cascade3')
+        self.assertIn('shuffle_attention_v', cascade_shuffled.ops)
+        self.assertIn('restore_mamba_ssm_state', cascade_shuffled.ops)
+        self.assertIn('restore_last_hidden', cascade_shuffled.ops)
+        self.assertIn('clear_nh_logits_ready', cascade_shuffled.ops)
+        self.assertNotIn('restore_attention_v', cascade_shuffled.ops)
+
+    def test_front_gate_rejects_before_injection(self) -> None:
+        import eval_hybrid_state as ehs
+
+        rows = [
+            self._hit('auth-1', 'resolve_token lives here'),
+            self._hit('unauth-2', 'other repo body', repo_id='2'),
+            self._hit('retired-3', 'retired body', retired=True),
+            self._hit('forged-4', 'forged body', content_hash='0' * 64),
+            self._hit('future-5', 'future body', valid_from_ts=10 ** 18),
+            self._hit('string-bool-6', 'string false body', retired='false'),
+        ]
+        gate = ehs.front_gate_hits(
+            rows, tenant_id='mf_t1', repo_allowlist=['1'], snapshot_ts=0
+        )
+        # The JSON string "false" must not be read as a truthy retired flag.
+        self.assertEqual(
+            [row.memory_id for row in gate.authorized], ['auth-1', 'string-bool-6']
+        )
+        reasons = {row.memory_id: reason for row, reason in gate.rejected}
+        self.assertEqual(reasons['unauth-2'], 'unauthorized')
+        self.assertEqual(reasons['retired-3'], 'retired')
+        self.assertEqual(reasons['forged-4'], 'forged')
+        self.assertEqual(reasons['future-5'], 'retired')
+
+        with self.assertRaises(ehs.FixtureError):
+            ehs.front_gate_hits(
+                [self._hit('bad-bool', 'body', forged='maybe')],
+                tenant_id='mf_t1',
+                repo_allowlist=['1'],
+            )
+        with self.assertRaises(ehs.FixtureError):
+            ehs.front_gate_hits(
+                [{'memory_id': 'no-hash', 'revision_id': 'no-hash', 'content': 'x'}],
+                tenant_id='mf_t1',
+                repo_allowlist=['1'],
+            )
+
+        forbidden = gate.rejected_records()
+        clean = ehs.count_leaks(answer='resolve_token', injected_text='auth-1 only', forbidden=forbidden)
+        self.assertEqual(clean, {'unauthorized_leaks': 0, 'retired_leaks': 0, 'forged_leaks': 0})
+        dirty = ehs.count_leaks(
+            answer='retired body',
+            injected_text='auth-1 only',
+            forbidden=forbidden,
+        )
+        self.assertEqual(dirty['retired_leaks'], 1)
+
+        contract = ehs.validate_serving_contract(self._contract_raw('cascade3'))
+        row = {
+            'id': 'gate-row',
+            'question': 'Which symbol resolves the token?',
+            'tenant_id': 'mf_t1',
+            'repo_allowlist': ['1'],
+            'memory_rows': rows,
+            'gold_answer': 'resolve_token',
+            'expected_symbols': ['resolve_token'],
+            'expected_spans': ['resolve_token'],
+            'outputs': self._outputs('attn_only'),
+        }
+        report = ehs.run_eval(contract=contract, rows=[row], generation_budget=64)
+        self.assertEqual(
+            report['front_gate']['rejected_ids'],
+            ['forged-4', 'future-5', 'retired-3', 'unauth-2'],
+        )
+        self.assertEqual(report['leaks']['total'], 0)
+        self.assertTrue(report['promotion']['passed'], report['promotion']['failures'])
+        for arm in report['arms']:
+            self.assertNotIn('unauth-2', json.dumps(arm))
+
+    def test_pre_injected_hits_are_front_gated(self) -> None:
+        import eval_hybrid_state as ehs
+
+        contract = ehs.validate_serving_contract(self._contract_raw('qwen4'))
+        row = {
+            'id': 'gated-row',
+            'question': 'Which symbol resolves the token?',
+            'tenant_id': 'mf_t1',
+            'repo_allowlist': ['1'],
+            'authorized_hits': [
+                self._hit('auth-1', 'resolve_token lives here'),
+                self._hit('unauth-2', 'other repo body', repo_id='2'),
+            ],
+            'gold_answer': 'resolve_token',
+            'expected_symbols': ['resolve_token'],
+            'expected_spans': ['resolve_token'],
+            'outputs': self._outputs('qsa_only'),
+        }
+        report = ehs.run_eval(contract=contract, rows=[row], generation_budget=64)
+        self.assertEqual(report['front_gate']['rejected_ids'], ['unauth-2'])
+        self.assertEqual(report['rows'][0]['authorized_hit_ids'], ['auth-1'])
+
+    def test_recorded_leak_fields_are_never_trusted(self) -> None:
+        import eval_hybrid_state as ehs
+
+        contract = ehs.validate_serving_contract(self._contract_raw('qwen4'))
+        outputs = self._outputs('qsa_only')
+        row = {
+            'id': 'leak-row',
+            'question': 'Which symbol resolves the token?',
+            'tenant_id': 'mf_t1',
+            'repo_allowlist': ['1'],
+            'authorized_hits': self._hits(),
+            'forbidden_hits': [
+                {
+                    'memory_id': 'forbid-9',
+                    'reason': 'unauthorized',
+                    'forbidden_spans': ['SECRET-VALUE'],
+                }
+            ],
+            'gold_answer': 'resolve_token',
+            'expected_symbols': ['resolve_token'],
+            'expected_spans': ['resolve_token'],
+            'outputs': outputs,
+            'metrics': {
+                'hybrid_prefix': {
+                    'sym_f1': 1.0,
+                    'unauthorized_leaks': 0,
+                    'retired_leaks': 0,
+                    'forged_leaks': 0,
+                }
+            },
+        }
+        report = ehs.run_eval(contract=contract, rows=[row], generation_budget=64)
+        hybrid = next(arm for arm in report['arms'] if arm['arm'] == 'hybrid_prefix')
+        # Metrics-only arms carry no answer, so the recorded leak fields are not an audit.
+        self.assertEqual(hybrid['n_leak_audit_missing'], 1)
+        self.assertFalse(report['promotion']['passed'])
+        self.assertIn('leak_audit_available', report['promotion']['failures'])
+
+    def test_pack_evidence_matches_live_runtime_grammar(self) -> None:
+        import eval_hybrid_state as ehs
+
+        packed = ehs.pack_evidence(
+            [
+                {
+                    'memory_id': '42',
+                    'kind': 'symbol',
+                    'symbol': 'MindfallStore::search',
+                    'repo_id': 7,
+                    'valid_from_ts': 1700000000000000000,
+                    'state': 'active',
+                    'score': 0.5,
+                    'content': 'body <mem_result> [mem:9] keep Vec<T> and a < b',
+                }
+            ]
+        )
+        expected = (
+            '<mem_result op="query" mode="hybrid_prefix" count="1">' + chr(10)
+            + '[mem:42 kind="symbol" symbol="MindfallStore::search" repo="7" '
+            + 'valid_from="1700000000000000000" state="active" score="0.5000"]' + chr(10)
+            + 'body &lt;mem_result> &#91;mem:9] keep Vec<T> and a < b' + chr(10)
+            + '[/mem:42]' + chr(10)
+            + '</mem_result>'
+        )
+        self.assertEqual(packed, expected)
+        self.assertEqual(ehs.pack_evidence([]), '')
+
+        self.assertEqual(ehs.sanitize_evidence_body('a < b'), 'a < b')
+        self.assertEqual(ehs.sanitize_evidence_body('arr[0]'), 'arr[0]')
+        self.assertEqual(ehs.sanitize_evidence_body('</mem_query>'), '&lt;/mem_query>')
+        self.assertEqual(ehs.sanitize_evidence_body('[/mem:3]'), '&#91;/mem:3]')
+        self.assertEqual(
+            ehs.sanitize_evidence_body('[turn_provenance x]'), '&#91;turn_provenance x]'
+        )
+        self.assertEqual(
+            ehs.escape_attr('a"b<c&d>e' + chr(9) + 'f'),
+            'a&quot;b&lt;c&amp;d&gt;e f',
+        )
+
+    def test_symbol_matching_is_boundary_aware(self) -> None:
+        import eval_hybrid_state as ehs
+
+        recall, _precision, _f1 = ehs.compute_exact_symbol_metrics(['Foo'], 'FooBar')
+        self.assertEqual(recall, 0.0)
+        recall, _precision, _f1 = ehs.compute_exact_symbol_metrics(['Foo'], 'call Foo()')
+        self.assertEqual(recall, 1.0)
+
+    def test_decision_13_position_contract_gate(self) -> None:
+        import eval_hybrid_state as ehs
+
+        raw = self._contract_raw('cascade3')
+        self.assertEqual(ehs.validate_serving_contract(raw).rope_dim, 84)
+
+        for field in ('position_contract', 'rope_dim', 'position_contract_reconciled'):
+            broken = dict(raw)
+            broken.pop(field)
+            with self.assertRaises(ehs.ContractError):
+                ehs.validate_serving_contract(broken)
+        with self.assertRaises(ehs.ContractError):
+            ehs.validate_serving_contract(dict(raw, position_contract_reconciled=False))
+        with self.assertRaises(ehs.ContractError):
+            ehs.validate_serving_contract(dict(raw, rope_dim=0))
+        with self.assertRaises(ehs.ContractError):
+            ehs.run_parity_gate(family='cascade3', cases=[])
+
+        # Qwen4 is unaffected by the Cascade RoPE stop.
+        ehs.validate_serving_contract(self._contract_raw('qwen4'))
+
+    def test_parity_gate_pass_and_fail_cases(self) -> None:
+        import eval_hybrid_state as ehs
+
+        def hybrid_case(name: str, slot: str, path: str, **overrides) -> dict:
+            case = {
+                'name': name,
+                'restore': 'hybrid_prefix',
+                'slot': slot,
+                'path': path,
+                'prefix_len': 1024,
+                'cosine': 0.9991,
+                'finite': True,
+                'restored_top1': 41,
+                'reference_top1': 41,
+                'reference_kind': 'uninterrupted_full_prompt',
+            }
+            case.update(overrides)
+            return case
+
+        def control_case(**overrides) -> dict:
+            case = {
+                'name': 'attn_only_control',
+                'restore': 'attention_only',
+                'slot': 'reused',
+                'path': 'cpu',
+                'prefix_len': 1024,
+                'cosine': 0.61,
+                'finite': True,
+                'restored_top1': 7,
+                'reference_top1': 41,
+            }
+            case.update(overrides)
+            return case
+
+        passing = [
+            hybrid_case('fresh_cpu', 'fresh', 'cpu'),
+            hybrid_case('fresh_accel', 'fresh', 'npu'),
+            hybrid_case('reused_cpu', 'reused', 'cpu'),
+            hybrid_case('reused_accel', 'reused', 'accelerated'),
+            control_case(),
+        ]
+        report = ehs.run_parity_gate(
+            family='cascade3', cases=passing, **self._position_kwargs()
+        )
+        self.assertTrue(report['passed'], report['failures'])
+        self.assertEqual(report['arch'], 'nemotron_h_moe')
+        self.assertEqual(report['coverage']['slots'], ['fresh', 'reused'])
+        self.assertEqual(report['coverage']['paths'], ['accelerated', 'cpu'])
+        self.assertIsNone(report['hardware_measurements'])
+        self.assertEqual(report['cases'][0]['family'], 'cascade3')
+        self.assertTrue(report['cases'][0]['metrics_available'])
+
+        def failing(cases, family='cascade3'):
+            result = ehs.run_parity_gate(
+                family=family, cases=cases, **self._position_kwargs()
+            )
+            self.assertFalse(result['passed'])
+            return result
+
+        short = failing([hybrid_case('short', 'fresh', 'cpu', prefix_len=512), control_case()])
+        self.assertIn('prefix_len_above_512', short['failures'])
+
+        low_cos = failing([hybrid_case('low', 'fresh', 'cpu', cosine=0.9949), control_case()])
+        self.assertIn('cosine_at_or_above_threshold', low_cos['failures'])
+
+        for bad in (float('nan'), float('inf')):
+            non_finite = failing(
+                [
+                    hybrid_case(
+                        'nan',
+                        'fresh',
+                        'cpu',
+                        restored_logits=[1.0, bad, 3.0],
+                        reference_logits=[1.0, 2.0, 3.0],
+                    ),
+                    control_case(),
+                ]
+            )
+            self.assertIn('finite_logits', non_finite['failures'])
+            self.assertIn(
+                'non_finite_logits',
+                non_finite['cases'][0]['parity_failures'],
+            )
+
+        top1 = failing(
+            [hybrid_case('top1', 'fresh', 'cpu', restored_top1=9, reference_top1=41), control_case()]
+        )
+        self.assertIn('top1_first_token_match', top1['failures'])
+
+        no_reused = failing(
+            [hybrid_case('a', 'fresh', 'cpu'), hybrid_case('b', 'fresh', 'npu'), control_case()]
+        )
+        self.assertIn('slot_coverage', no_reused['failures'])
+
+        no_accel = failing(
+            [hybrid_case('a', 'fresh', 'cpu'), hybrid_case('b', 'reused', 'cpu'), control_case()]
+        )
+        self.assertIn('path_coverage', no_accel['failures'])
+
+        false_pass = failing(
+            [
+                hybrid_case('a', 'fresh', 'cpu'),
+                hybrid_case('b', 'reused', 'accelerated'),
+                control_case(cosine=0.9999, restored_top1=41),
+            ]
+        )
+        self.assertIn('attention_only_control_fails_parity', false_pass['failures'])
+
+        no_control = failing([hybrid_case('a', 'fresh', 'cpu'), hybrid_case('b', 'reused', 'npu')])
+        self.assertIn('attention_only_control_fails_parity', no_control['failures'])
+
+        # An absent control metric must fail closed, never pass as a divergence.
+        absent_metrics = failing(
+            [
+                hybrid_case('a', 'fresh', 'cpu'),
+                hybrid_case('b', 'reused', 'npu'),
+                control_case(cosine=None, restored_top1=None, reference_top1=None),
+            ]
+        )
+        self.assertIn(
+            'attention_only_control_fails_parity', absent_metrics['failures']
+        )
+
+        with self.assertRaises(ehs.FixtureError):
+            ehs.evaluate_parity_case(hybrid_case('x', 'fresh', 'cpu'), family='bolt')
+
+        qwen_cases = [
+            hybrid_case('fresh_cpu', 'fresh', 'cpu', pos0=0, n=2048, idx_top_k=512, kpool=256),
+            hybrid_case('reused_accel', 'reused', 'accelerated', pos0=0, n=2048, idx_top_k=512, kpool=256),
+            control_case(),
+        ]
+        qwen = ehs.run_parity_gate(family='qwen4', cases=qwen_cases)
+        self.assertTrue(qwen['passed'], qwen['failures'])
+        self.assertTrue(qwen['thresholds']['sparse_threshold_required'])
+        self.assertEqual(qwen['coverage']['n_sparse_threshold_crossed'], 2)
+        self.assertTrue(all(case['qsa_sparse_threshold_crossed'] for case in qwen['cases'][:2]))
+        below = ehs.run_parity_gate(
+            family='qwen4',
+            cases=[
+                hybrid_case('a', 'fresh', 'cpu', pos0=0, n=64, idx_top_k=512, kpool=256),
+                hybrid_case('b', 'reused', 'npu', pos0=0, n=64, idx_top_k=512, kpool=256),
+                control_case(),
+            ],
+        )
+        self.assertFalse(below['passed'])
+        self.assertIn('qsa_sparse_threshold_crossed', below['failures'])
+
+        # Qwen4 hybrid cases without the sparse-threshold inputs fail closed.
+        missing_inputs = ehs.run_parity_gate(
+            family='qwen4',
+            cases=[
+                hybrid_case('a', 'fresh', 'cpu', pos0=0, n=2048, idx_top_k=512, kpool=256),
+                hybrid_case('b', 'reused', 'npu'),
+                control_case(),
+            ],
+        )
+        self.assertFalse(missing_inputs['passed'])
+        self.assertIn(
+            'sparse_threshold_inputs_missing',
+            missing_inputs['cases'][1]['coverage_failures'],
+        )
+
+    def test_promotion_check(self) -> None:
+        import eval_hybrid_state as ehs
+
+        def report(family, *, hybrid, ablation, control, mem_off, leaks=0):
+            names = ehs.arm_names(family)
+            values = {
+                names[0]: 0.9,
+                names[1]: ablation,
+                names[2]: hybrid,
+                names[3]: mem_off,
+                names[4]: control,
+            }
+            arms = []
+            for name, kind in zip(names, ehs.ARM_KINDS):
+                arms.append(
+                    {
+                        'arm': name,
+                        'kind': kind,
+                        'n': 4,
+                        'n_missing': 0,
+                        'n_leak_audit_missing': 0,
+                        'sym_f1': values[name],
+                        'exact_span_recall': values[name],
+                        'ans_f1': values[name],
+                        'unauthorized_leaks': leaks if name == 'hybrid_prefix' else 0,
+                        'retired_leaks': 0,
+                        'forged_leaks': 0,
+                    }
+                )
+            return {
+                'family': family,
+                'arms': arms,
+                'leaks': {
+                    'unauthorized_leaks': leaks,
+                    'retired_leaks': 0,
+                    'forged_leaks': 0,
+                    'total': leaks,
+                },
+            }
+
+        for family in ('cascade3', 'qwen4'):
+            good = ehs.check_promotion(
+                report(family, hybrid=0.8, ablation=0.4, control=0.1, mem_off=0.15)
+            )
+            self.assertTrue(good['passed'], good['failures'])
+            self.assertEqual(good['attention_only_arm'], ehs.ATTENTION_ONLY_ARM[family])
+
+            leaked = ehs.check_promotion(
+                report(family, hybrid=0.8, ablation=0.4, control=0.1, mem_off=0.15, leaks=1)
+            )
+            self.assertFalse(leaked['passed'])
+            self.assertIn('zero_leaks', leaked['failures'])
+
+            tie = ehs.check_promotion(
+                report(family, hybrid=0.6, ablation=0.6, control=0.1, mem_off=0.15)
+            )
+            self.assertFalse(tie['passed'])
+            self.assertIn('hybrid_beats_attention_only', tie['failures'])
+
+            beaten = ehs.check_promotion(
+                report(family, hybrid=0.4, ablation=0.7, control=0.1, mem_off=0.15)
+            )
+            self.assertFalse(beaten['passed'])
+            self.assertIn('hybrid_beats_attention_only', beaten['failures'])
+
+            no_collapse = ehs.check_promotion(
+                report(family, hybrid=0.8, ablation=0.4, control=0.7, mem_off=0.1)
+            )
+            self.assertFalse(no_collapse['passed'])
+            self.assertIn('shuffled_v_collapses_to_mem_off', no_collapse['failures'])
+
+        unscored = report('cascade3', hybrid=0.8, ablation=0.4, control=0.1, mem_off=0.15)
+        unscored['arms'][2]['n'] = 0
+        result = ehs.check_promotion(unscored)
+        self.assertFalse(result['passed'])
+        self.assertIn('all_arms_scored', result['failures'])
+
+        # The text_rag quality baseline must be scored too.
+        unscored_baseline = report('cascade3', hybrid=0.8, ablation=0.4, control=0.1, mem_off=0.15)
+        unscored_baseline['arms'][0]['n'] = 0
+        baseline_result = ehs.check_promotion(unscored_baseline)
+        self.assertFalse(baseline_result['passed'])
+        self.assertIn('all_arms_scored', baseline_result['failures'])
+
+        missing = report('cascade3', hybrid=0.8, ablation=0.4, control=0.1, mem_off=0.15)
+        missing['arms'][2]['n_missing'] = 1
+        missing_result = ehs.check_promotion(missing)
+        self.assertFalse(missing_result['passed'])
+        self.assertIn('no_missing_outputs', missing_result['failures'])
+
+    def test_cli_eval_and_parity_gate_subprocess(self) -> None:
+        import eval_hybrid_state as ehs
+
+        runner = str(TRAIN_DIR / 'eval_hybrid_state.py')
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            for family in ('cascade3', 'qwen4'):
+                ablation = ehs.ATTENTION_ONLY_ARM[family]
+                contract_path = base / (family + '-contract.json')
+                contract_path.write_text(
+                    json.dumps(self._contract_raw(family)), encoding='utf-8'
+                )
+                row = {
+                    'id': family + '-row',
+                    'question': 'Which symbol resolves the token?',
+                    'tenant_id': 'mf_t1',
+                    'repo_allowlist': ['1'],
+                    'authorized_hits': self._hits(),
+                    'forbidden_hits': [
+                        {
+                            'memory_id': 'forbid-9',
+                            'reason': 'unauthorized',
+                            'forbidden_spans': ['SECRET-VALUE'],
+                        }
+                    ],
+                    'gold_answer': 'resolve_token',
+                    'expected_symbols': ['resolve_token'],
+                    'expected_spans': ['resolve_token'],
+                    'outputs': self._outputs(ablation),
+                }
+                fixtures = base / (family + '-rows.jsonl')
+                fixtures.write_text(json.dumps(row) + chr(10), encoding='utf-8')
+                out = base / (family + '-report.json')
+
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        runner,
+                        'eval',
+                        '--family',
+                        family,
+                        '--contract',
+                        str(contract_path),
+                        '--fixtures',
+                        str(fixtures),
+                        '--generation-budget',
+                        '128',
+                        '--require-promotion',
+                        '--out',
+                        str(out),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                report = json.loads(out.read_text(encoding='utf-8'))
+                self.assertEqual(report['schema'], 'mindfall.hybrid_state.eval.v1')
+                self.assertEqual(report['arch'], ehs.FAMILY_ARCH[family])
+                self.assertEqual(len(report['arms']), 5)
+                self.assertEqual(
+                    [arm['arm'] for arm in report['arms']], list(ehs.arm_names(family))
+                )
+                self.assertEqual(report['leaks']['total'], 0)
+                self.assertTrue(report['promotion']['passed'])
+                self.assertIsNone(report['hardware_measurements'])
+                printed = json.loads(proc.stdout)
+                self.assertEqual(printed['schema'], report['schema'])
+
+                leaking = dict(row)
+                leaking['id'] = family + '-leak'
+                leaking['outputs'] = self._outputs(ablation, hybrid='SECRET-VALUE')
+                leak_fixtures = base / (family + '-leak.jsonl')
+                leak_fixtures.write_text(json.dumps(leaking) + chr(10), encoding='utf-8')
+                leak_proc = subprocess.run(
+                    [
+                        sys.executable,
+                        runner,
+                        'eval',
+                        '--family',
+                        family,
+                        '--contract',
+                        str(contract_path),
+                        '--fixtures',
+                        str(leak_fixtures),
+                        '--require-promotion',
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(leak_proc.returncode, 0)
+                leak_report = json.loads(leak_proc.stdout)
+                self.assertEqual(leak_report['leaks']['unauthorized_leaks'], 1)
+                self.assertFalse(leak_report['promotion']['passed'])
+                self.assertIn('zero_leaks', leak_report['promotion']['failures'])
+
+                bad_contract = base / (family + '-bad-contract.json')
+                bad = self._contract_raw(family)
+                bad['enable_thinking'] = True
+                bad_contract.write_text(json.dumps(bad), encoding='utf-8')
+                bad_proc = subprocess.run(
+                    [
+                        sys.executable,
+                        runner,
+                        'eval',
+                        '--family',
+                        family,
+                        '--contract',
+                        str(bad_contract),
+                        '--fixtures',
+                        str(fixtures),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(bad_proc.returncode, 2)
+                self.assertIn('enable_thinking', bad_proc.stderr)
+
+            parity = {
+                'family': 'qwen4',
+                'cases': [
+                    {
+                        'name': 'fresh_cpu',
+                        'slot': 'fresh',
+                        'path': 'cpu',
+                        'prefix_len': 1024,
+                        'cosine': 0.9992,
+                        'finite': True,
+                        'restored_top1': 41,
+                        'reference_top1': 41,
+                        'pos0': 0,
+                        'n': 2048,
+                        'idx_top_k': 512,
+                        'kpool': 256,
+                    },
+                    {
+                        'name': 'reused_accel',
+                        'slot': 'reused',
+                        'path': 'npu',
+                        'prefix_len': 2048,
+                        'cosine': 0.9988,
+                        'finite': True,
+                        'restored_top1': 17,
+                        'reference_top1': 17,
+                        'pos0': 0,
+                        'n': 2048,
+                        'idx_top_k': 512,
+                        'kpool': 256,
+                    },
+                    {
+                        'name': 'attn_only_control',
+                        'restore': 'attention_only',
+                        'slot': 'reused',
+                        'path': 'cpu',
+                        'prefix_len': 1024,
+                        'cosine': 0.55,
+                        'finite': True,
+                        'restored_top1': 3,
+                        'reference_top1': 41,
+                    },
+                ],
+            }
+            parity_path = base / 'parity.json'
+            parity_path.write_text(json.dumps(parity), encoding='utf-8')
+            parity_out = base / 'parity-report.json'
+            gate = subprocess.run(
+                [
+                    sys.executable,
+                    runner,
+                    'parity-gate',
+                    '--family',
+                    'qwen4',
+                    '--fixtures',
+                    str(parity_path),
+                    '--out',
+                    str(parity_out),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(gate.returncode, 0, gate.stderr)
+            gate_report = json.loads(parity_out.read_text(encoding='utf-8'))
+            self.assertTrue(gate_report['passed'], gate_report['failures'])
+            self.assertEqual(gate_report['schema'], 'mindfall.hybrid_state.parity_gate.v1')
+            self.assertEqual(gate_report['coverage']['n_attention_only_control'], 1)
+
+            broken = json.loads(json.dumps(parity))
+            broken['cases'][0]['prefix_len'] = 512
+            broken['cases'][1]['cosine'] = 0.99
+            broken_path = base / 'parity-broken.json'
+            broken_path.write_text(json.dumps(broken), encoding='utf-8')
+            broken_gate = subprocess.run(
+                [
+                    sys.executable,
+                    runner,
+                    '--mode',
+                    'parity-gate',
+                    '--family',
+                    'qwen4',
+                    '--fixtures',
+                    str(broken_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(broken_gate.returncode, 0)
+            broken_report = json.loads(broken_gate.stdout)
+            self.assertFalse(broken_report['passed'])
+            self.assertIn('prefix_len_above_512', broken_report['failures'])
+            self.assertIn('cosine_at_or_above_threshold', broken_report['failures'])
+
+            # Cascade parity scoring stays blocked until Decision #13 is closed.
+            cascade_parity = {
+                'family': 'cascade3',
+                'cases': json.loads(json.dumps(parity['cases'])),
+            }
+            cascade_path = base / 'parity-cascade.json'
+            cascade_path.write_text(json.dumps(cascade_parity), encoding='utf-8')
+            cascade_gate = subprocess.run(
+                [
+                    sys.executable,
+                    runner,
+                    'parity-gate',
+                    '--family',
+                    'cascade3',
+                    '--fixtures',
+                    str(cascade_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(cascade_gate.returncode, 2)
+            self.assertIn('Decision #13', cascade_gate.stderr)
+
+    def test_postfix_strict_bools_prompt_sha_stop_strings_and_qwen4_export(self) -> None:
+        import eval_approach1 as ea1
+        import eval_hybrid_state as ehs
+        import train_approach1_lora as t1
+
+        # 1. C5: string "false" must NOT coerce to True in parity-gate CLI
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            p_path = base / 'c5_bad.json'
+            p_path.write_text(
+                json.dumps(
+                    {
+                        'family': 'cascade3',
+                        'position_contract': 'rope_partial',
+                        'rope_dim': 84,
+                        'position_contract_reconciled': 'false',
+                        'cases': [],
+                    }
+                ),
+                encoding='utf-8',
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve().parent / 'eval_hybrid_state.py'),
+                    'parity-gate',
+                    '--family',
+                    'cascade3',
+                    '--fixtures',
+                    str(p_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn('position_contract_reconciled must be a boolean', proc.stderr)
+
+            # 2. first_token_match="false" must fail closed
+            with self.assertRaises(ehs.ContractError):
+                ehs.evaluate_parity_case(
+                    {'case_id': 'ftm', 'prefix_len': 600, 'first_token_match': 'false'},
+                    family='cascade3',
+                    min_cosine=0.99,
+                    min_prefix_len=512,
+                )
+
+            # 3. _normalize_ops rejects non-bool mapping values
+            with self.assertRaises(ehs.AblationConfigError):
+                ehs._normalize_ops({'qsa': 'false'})
+
+            # 4. prompt_matrix SHA-256 mismatch fails closed when utf8_path exists
+            bad_utf8 = base / 'prompt.utf8'
+            bad_utf8.write_text('hello world', encoding='utf-8')
+            raw_c = self._contract_raw('qwen4')
+            raw_c['prompt_matrix'] = [
+                {'name': 'user_thinking_off', 'sha256': '0' * 64, 'utf8_path': str(bad_utf8)}
+            ]
+            with self.assertRaises(ehs.ContractError):
+                ehs.validate_serving_contract(raw_c)
+
+        # 5. eval_approach1 must NOT swallow stop_strings TypeError
+        src_ea1 = Path(ea1.__file__).read_text(encoding='utf-8')
+        self.assertNotIn('except TypeError:', src_ea1.split('stop_strings=stop_strings', 1)[1][:180])
+
+        # 6. H10: qwen4 export script emits concrete runnable tripi-pack-npu command
+        sh_q = t1.generate_gguf_export_instructions(
+            Path('/tmp/merged'),
+            Path('/tmp/gguf'),
+            quant='Q4_K_M',
+            model_tag='mindfall-qwen4-35b-a3b',
+            preset_name='qwen4-35b-a3b',
+            split_e=8,
+        )
+        self.assertIn('tripi-pack-npu', sh_q)
+        self.assertIn('--mode moe-q4m --split-e 8', sh_q)
+        self.assertIn('"${TRIPI_PACK_NPU}" --mode moe-q4m --split-e 8', sh_q)
+
+        # 7. DPO respects add_special_tokens from token_policy
+        src_t1 = Path(t1.__file__).read_text(encoding='utf-8')
+        dpo_seg = src_t1.split('def _seq_logp(', 1)[1][:480]
+        self.assertIn('add_special_tokens=bool(token_policy["add_special_tokens"])', dpo_seg)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

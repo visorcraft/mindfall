@@ -1086,18 +1086,21 @@ fn test_tripi_continuation_mode_inline_vs_fallback() {
         TriPiContinuationMode::PendingDiscovery
     );
 
-    for (health_body, expected_mode) in [
+    for (health_body, expected_mode, fail_closed) in [
         (
             r#"{"status":"ok","arch":"gemma4"}"#,
             TriPiContinuationMode::InlineCompletions,
+            false,
         ),
         (
             r#"{"status":"ok"}"#,
             TriPiContinuationMode::ChatUserFallback,
+            false,
         ),
         (
             r#"{"status":"ok","arch":"unknown_arch"}"#,
             TriPiContinuationMode::ChatUserFallback,
+            true,
         ),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1150,8 +1153,16 @@ fn test_tripi_continuation_mode_inline_vs_fallback() {
             extra_cli_args: Vec::new(),
         });
         let mut rt = MindfallRuntime::new(store, backend, Some(embedder), RuntimeConfig::default());
-        let _ = rt.run_turn("hi").unwrap();
-        h.join().unwrap();
+        let turn = rt.run_turn("hi");
+        if fail_closed {
+            assert!(
+                turn.is_err(),
+                "unknown architecture must fail closed instead of falling through"
+            );
+        } else {
+            turn.unwrap();
+            h.join().unwrap();
+        }
         assert_eq!(rt.backend().continuation_mode(), expected_mode);
     }
 }
@@ -3439,6 +3450,7 @@ fn tier1_scip_compact_evidence_and_mongrel_kv_v2_backend_hook() {
             payload_reference: pref.into(),
             checksum,
             manifest_hmac_hex: None,
+            ..Default::default()
         };
         page_store
             .stage_and_publish(
@@ -4181,6 +4193,7 @@ fn r18_resident_mongrel_kv_page_cache_and_tenant_lifecycle() {
         payload_reference: "p_r19_t42".into(),
         checksum,
         manifest_hmac_hex: None,
+        ..Default::default()
     };
     page_store
         .stage_and_publish(
@@ -4659,6 +4672,7 @@ fn r20_runtime_tripi_mongrel_kv_e2e_and_same_tenant_preservation() {
                 payload_reference: "p_r20_t1".into(),
                 checksum,
                 manifest_hmac_hex: None,
+                ..Default::default()
             },
             &PagePayload {
                 raw_bytes: raw,
@@ -5070,6 +5084,7 @@ fn kv_page_turn_attaches_authorized_literal_hints_and_fails_closed() {
                 payload_reference: "p_hints_t1".into(),
                 checksum,
                 manifest_hmac_hex: None,
+                ..Default::default()
             },
             &PagePayload {
                 raw_bytes: raw,
@@ -5427,6 +5442,7 @@ fn r20_binary_mongrel_kv_page_registration_skips_base64_and_falls_back_cleanly()
                 payload_reference: "p_bin_t1".into(),
                 checksum,
                 manifest_hmac_hex: None,
+                ..Default::default()
             },
             &PagePayload {
                 raw_bytes: raw,
@@ -5777,6 +5793,7 @@ fn codex_audit_hint_tenant_clear_and_multistep_telemetry_preservation() {
                 payload_reference: "p_cx_t1".into(),
                 checksum,
                 manifest_hmac_hex: None,
+                ..Default::default()
             },
             &PagePayload {
                 raw_bytes: raw,
@@ -6482,6 +6499,7 @@ fn latent_kv_turn_applies_output_hygiene_without_touching_explicit_audit_path() 
         payload_reference: "p_hygiene".into(),
         checksum,
         manifest_hmac_hex: None,
+        ..Default::default()
     };
     page_store
         .stage_and_publish(
@@ -6608,7 +6626,7 @@ fn tripi_backend_per_request_lora_scale_capability_gating() {
                     let mut h = serde_json::json!({
                         "status": "ok",
                         "model": "mock-lora",
-                        "arch": "qwen3.5",
+                        "arch": null,
                         "supports_assistant_prefill": true,
                         "lora_memory_scale": 1.0,
                         "lora_plain_scale": 0.5,
@@ -6864,6 +6882,7 @@ fn run_turn_resolves_kv_page_from_store_and_fails_closed() {
             payload_reference: pref.into(),
             checksum,
             manifest_hmac_hex: None,
+            ..Default::default()
         };
         page_store
             .stage_and_publish(
@@ -7227,6 +7246,7 @@ fn run_turn_query_driven_selects_matching_page_over_newer_unrelated_page() {
             payload_reference: pref.into(),
             checksum,
             manifest_hmac_hex: None,
+            ..Default::default()
         };
         page_store
             .stage_and_publish(
@@ -7713,6 +7733,7 @@ fn resolve_kv_page_from_store_composes_multipages_with_pack_order_and_registers_
             payload_reference: pref,
             checksum: combined_checksum(&raw, &wire),
             manifest_hmac_hex: None,
+            ..Default::default()
         };
         page_store
             .stage_and_publish(
@@ -8016,6 +8037,7 @@ fn strict_kv_fingerprints_fails_closed_without_explicit_expected_fps() {
                 payload_reference: "strict_p1".into(),
                 checksum: combined_checksum(&raw, &wire),
                 manifest_hmac_hex: None,
+                ..Default::default()
             },
             &PagePayload {
                 raw_bytes: raw,
@@ -8076,4 +8098,1977 @@ fn strict_kv_fingerprints_fails_closed_without_explicit_expected_fps() {
         .run_turn("<|turn>user\ncobalt beacon<turn|>\n<|turn>model\n")
         .unwrap();
     assert_eq!(rt_ok.backend().inject_calls, 1);
+}
+
+fn s1_contract_json(family: &str, arch: &str, renderer_digest: &str) -> String {
+    serde_json::json!({
+        "family": family,
+        "arch": arch,
+        "tripi_version": "1.16.2",
+        "gguf_sha256": "gguf-sha",
+        "tokenizer_sha256": "tok-sha",
+        "renderer": "recorded-live",
+        "use_jinja": false,
+        "enable_thinking": false,
+        "reasoning_effort": null,
+        "separator": "␟MINDFALL-SPLIT␟",
+        "model_fingerprint": "model-fp",
+        "tokenizer_fingerprint": "tokenizer-fp",
+        "tripi_model_fp": "tripi-fast-fp",
+        "max_hybrid_page_bytes": 0,
+        "renderer_digest": renderer_digest,
+        "user_content_verbatim": true,
+        "add_special": false,
+        "add_generation_prompt": true,
+        "system_prompt": null,
+        "stop": ["</mem_query>", "<|im_end|>"],
+        "assistant_prefix_utf8": "<|im_start|>assistant
+    ",
+        "assistant_prefix_sha256": "prefix-sha",
+        "continuation_sha256": "continuation-sha",
+        "prompt_matrix": [
+            {"name": "user_thinking_off", "sha256": "a", "utf8_path": "/tmp/a.txt"},
+            {"name": "assistant_prefill", "sha256": "b", "utf8_path": "/tmp/b.txt"}
+        ]
+    })
+    .to_string()
+}
+
+fn s1_write_contract(dir: &std::path::Path, family: &str, arch: &str, digest: &str) -> PathBuf {
+    let path = dir.join(format!("{family}-serving.json"));
+    std::fs::write(&path, s1_contract_json(family, arch, digest)).unwrap();
+    path
+}
+
+fn s1_fake_tripi(health_body: String, chat_body: String) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_bg = Arc::clone(&seen);
+    thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok((mut s, _)) = listener.accept() else {
+                return;
+            };
+            let req = read_full_http_request(&mut s);
+            let first = req.lines().next().unwrap_or("").to_string();
+            seen_bg.lock().unwrap().push(req.clone());
+            let body = if first.starts_with("GET /health") {
+                health_body.clone()
+            } else if first.starts_with("GET /v1/models") {
+                r#"{"data":[{"id":"mock-model"}]}"#.to_string()
+            } else {
+                chat_body.clone()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+    (port, seen)
+}
+
+fn s1_health(arch: &str) -> String {
+    serde_json::json!({
+        "status": "ok",
+        "model": "mock-model",
+        "arch": arch,
+        "supports_assistant_prefill": true,
+        "supports_mongrel_kv_v2": false,
+        "supports_mongrel_kv_page_cache": false,
+        "supports_cascade_hybrid_state": false,
+        "supports_qwen4_hybrid_state": false
+    })
+    .to_string()
+}
+
+fn s1_chat_body(renderer_digest: Option<&str>) -> String {
+    let mut stats = serde_json::json!({"prompt_sha256": "prompt-sha"});
+    if let Some(d) = renderer_digest {
+        stats["renderer_digest"] = serde_json::json!(d);
+    }
+    serde_json::json!({
+        "choices": [{"message": {"role": "assistant", "content": "Ok."}, "finish_reason": "stop"}],
+        "tripi_stats": stats
+    })
+    .to_string()
+}
+
+fn s1_backend(port: u16, contract: Option<mindfall::model_family::FamilyContract>) -> TriPiBackend {
+    s1_backend_with(port, contract, TriPiServerEndpoint::ChatCompletions)
+}
+
+fn s1_backend_with(
+    port: u16,
+    contract: Option<mindfall::model_family::FamilyContract>,
+    server_endpoint: TriPiServerEndpoint,
+) -> TriPiBackend {
+    let backend = TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: "127.0.0.1".into(),
+            port,
+            model_name: String::new(),
+        },
+        server_endpoint,
+        system_prompt: None,
+        pin_prefix: true,
+        conversation_id: None,
+        drafter_path: None,
+        drafter_k: None,
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: None,
+        max_tokens_per_step: 64,
+        repeat_penalty: None,
+        effective_context_window: None,
+        extra_cli_args: Vec::new(),
+    });
+    backend.with_family_contract(contract)
+}
+
+fn s1_runtime(backend: TriPiBackend) -> MindfallRuntime<TriPiBackend> {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    MindfallRuntime::new(store, backend, Some(embedder), RuntimeConfig::default())
+}
+
+#[test]
+fn s1_cascade_and_qwen4_turns_succeed_with_contract_and_matching_renderer_digest() {
+    for (family, arch) in [("cascade3", "nemotron_h_moe"), ("qwen4", "qwen4exp")] {
+        let dir = tempdir().unwrap();
+        let path = s1_write_contract(dir.path(), family, arch, "digest-1");
+        let contract = mindfall::model_family::FamilyContract::load(&path).unwrap();
+        let (port, seen) = s1_fake_tripi(s1_health(arch), s1_chat_body(Some("digest-1")));
+        let mut rt = s1_runtime(s1_backend(port, Some(contract)));
+        rt.run_turn("hi").unwrap();
+
+        assert_eq!(rt.backend().discovered_arch(), Some(arch));
+        assert!(!rt.backend().supports_mongrel_kv_v2());
+        assert_eq!(
+            rt.backend().discovered_supports_cascade_hybrid_state(),
+            Some(false)
+        );
+        assert_eq!(
+            rt.backend().discovered_supports_qwen4_hybrid_state(),
+            Some(false)
+        );
+        assert_eq!(rt.backend().last_renderer_digest(), Some("digest-1"));
+        assert_eq!(rt.backend().last_prompt_sha256(), Some("prompt-sha"));
+
+        let reqs = seen.lock().unwrap().clone();
+        assert!(
+            !reqs.iter().any(|r| r.contains("/v1/mongrelkv")),
+            "no MKKV POST may happen on {family}"
+        );
+        let chat = reqs
+            .iter()
+            .find(|r| r.starts_with("POST /v1/chat/completions"))
+            .expect("chat request");
+        let body = chat.split("\r\n\r\n").nth(1).unwrap_or("");
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["enable_thinking"], serde_json::json!(false));
+        assert!(v.get("tools").is_none());
+        assert!(v.get("mongrel_kv_v2_b64").is_none());
+        assert!(v.get("mongrel_kv_page_handle").is_none());
+        assert_eq!(v["stop"], serde_json::json!(["</mem_query>", "<|im_end|>"]));
+    }
+}
+
+#[test]
+fn s1_cascade_and_qwen4_turns_fail_closed_without_contract_or_on_mismatch() {
+    // Missing --family-contract on a Cascade 3 / Qwen4 arch.
+    for arch in ["nemotron_h", "nemotron_h_moe", "qwen4exp"] {
+        let (port, _) = s1_fake_tripi(s1_health(arch), s1_chat_body(Some("digest-1")));
+        let mut rt = s1_runtime(s1_backend(port, None));
+        let err = rt.run_turn("hi").unwrap_err().to_string();
+        assert!(err.contains("--family-contract"), "arch {arch}: {err}");
+    }
+
+    let dir = tempdir().unwrap();
+    let path = s1_write_contract(dir.path(), "cascade3", "nemotron_h_moe", "digest-1");
+
+    // Mismatched /health arch.
+    let contract = mindfall::model_family::FamilyContract::load(&path).unwrap();
+    let (port, _) = s1_fake_tripi(s1_health("qwen4exp"), s1_chat_body(Some("digest-1")));
+    let mut rt = s1_runtime(s1_backend(port, Some(contract)));
+    assert!(rt.run_turn("hi").is_err());
+
+    // Absent renderer_digest.
+    let contract = mindfall::model_family::FamilyContract::load(&path).unwrap();
+    let (port, _) = s1_fake_tripi(s1_health("nemotron_h_moe"), s1_chat_body(None));
+    let mut rt = s1_runtime(s1_backend(port, Some(contract)));
+    let err = rt.run_turn("hi").unwrap_err().to_string();
+    assert!(err.contains("renderer_digest"), "{err}");
+
+    // Mismatched renderer_digest.
+    let contract = mindfall::model_family::FamilyContract::load(&path).unwrap();
+    let (port, _) = s1_fake_tripi(s1_health("nemotron_h_moe"), s1_chat_body(Some("other")));
+    let mut rt = s1_runtime(s1_backend(port, Some(contract)));
+    let err = rt.run_turn("hi").unwrap_err().to_string();
+    assert!(err.contains("renderer_digest"), "{err}");
+
+    // Rejected arch string and unknown arch fail closed.
+    for arch in ["qwen4", "unknown_arch"] {
+        let (port, _) = s1_fake_tripi(s1_health(arch), s1_chat_body(Some("digest-1")));
+        let mut rt = s1_runtime(s1_backend(port, None));
+        assert!(rt.run_turn("hi").is_err(), "arch {arch} must fail closed");
+    }
+}
+
+#[test]
+fn s1_cli_rejects_family_contract_combinations_at_exit_2() {
+    let dir = tempdir().unwrap();
+    let path = s1_write_contract(dir.path(), "cascade3", "nemotron_h_moe", "digest-1");
+    let qwen = s1_write_contract(dir.path(), "qwen4", "qwen4exp", "digest-1");
+    let bin = env!("CARGO_BIN_EXE_mindfall_runtime");
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["--family-contract", path.to_str().unwrap(), "--mcp"],
+        vec![
+            "--family-contract",
+            path.to_str().unwrap(),
+            "--tripi-server",
+            "127.0.0.1:1",
+            "--tripi-endpoint",
+            "completions",
+        ],
+        vec![
+            "--family-contract",
+            qwen.to_str().unwrap(),
+            "--tripi-server",
+            "127.0.0.1:1",
+            "--tripi-endpoint",
+            "completions",
+        ],
+        vec![
+            "--family-contract",
+            path.to_str().unwrap(),
+            "--tripi-cli",
+            "/bin/true",
+            "--model",
+            "m.gguf",
+        ],
+        vec![
+            "--family-contract",
+            qwen.to_str().unwrap(),
+            "--llama-server",
+            "127.0.0.1:8080",
+        ],
+    ];
+    for args in cases {
+        let out = std::process::Command::new(bin)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args {args:?} must exit 2: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// S3 Milestone 3D: hybrid-state CLI flag validation + Bolt E4B regression.
+// ---------------------------------------------------------------------------
+
+fn s3_contract_json(family: &str, arch: &str, max_hybrid_page_bytes: u64) -> String {
+    serde_json::json!({
+        "family": family,
+        "arch": arch,
+        "tripi_version": "1.16.2",
+        "gguf_sha256": "gguf-sha",
+        "tokenizer_sha256": "tok-sha",
+        "renderer": "recorded-live",
+        "use_jinja": false,
+        "enable_thinking": false,
+        "reasoning_effort": null,
+        "separator": "␟MINDFALL-SPLIT␟",
+        "model_fingerprint": "11".repeat(32),
+        "tokenizer_fingerprint": "22".repeat(32),
+        "tripi_model_fp": "tripi-fast-fp",
+        "max_hybrid_page_bytes": max_hybrid_page_bytes,
+        "renderer_digest": "digest-1",
+        "user_content_verbatim": true,
+        "add_special": false,
+        "add_generation_prompt": true,
+        "system_prompt": null,
+        "stop": ["</mem_query>", "<|im_end|>"],
+        "assistant_prefix_utf8": "<|im_start|>assistant
+    ",
+        "assistant_prefix_sha256": "prefix-sha",
+        "continuation_sha256": "continuation-sha",
+        "prompt_matrix": [
+            {"name": "user_thinking_off", "sha256": "a", "utf8_path": "/tmp/a.txt"},
+            {"name": "assistant_prefill", "sha256": "b", "utf8_path": "/tmp/b.txt"}
+        ]
+    })
+    .to_string()
+}
+
+#[test]
+fn s3_cli_rejects_hybrid_flag_combinations_at_exit_2() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("cascade3-serving.json");
+    std::fs::write(
+        &path,
+        s3_contract_json("cascade3", "nemotron_h_moe", 1 << 20),
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_mindfall_runtime");
+    let p = path.to_str().unwrap();
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["--mcp", "--capture-hybrid-state"],
+        vec!["--mcp", "--max-hybrid-page-bytes", "1048576"],
+        vec!["--mcp", "--family-contract", p],
+        vec!["--serve", "127.0.0.1:0", "--capture-hybrid-state"],
+        vec!["--max-hybrid-page-bytes", "268435457"],
+        vec!["--max-hybrid-page-bytes", "0"],
+        vec!["--max-hybrid-page-bytes", "not-a-number"],
+        vec!["--kv-page", "a.mkkv", "--kv-page-dir", "pages"],
+    ];
+    for args in cases {
+        let out = std::process::Command::new(bin)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args {args:?} must exit 2: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn s3_bolt_mkkv_staging_and_stop_lists_are_unchanged() {
+    use mindfall::model_family::ModelFamily;
+    assert_eq!(
+        ModelFamily::bolt_chat_stop_sequences(),
+        vec!["</mem_query>".to_string()]
+    );
+    assert_eq!(
+        ModelFamily::bolt_inline_completions_stop_sequences(),
+        vec![
+            "</mem_query>".to_string(),
+            "<turn|>".to_string(),
+            "<eos>".to_string(),
+            "<|im_end|>".to_string()
+        ]
+    );
+    assert!(ModelFamily::Bolt.allows_mongrel_kv_staging());
+    assert!(!ModelFamily::Cascade3.allows_mongrel_kv_staging());
+    assert!(!ModelFamily::Qwen4.allows_mongrel_kv_staging());
+    // Bolt never gets a family-scoped hybrid-state route.
+    assert_eq!(mindfall::runtime::hybrid_family_for_arch("gemma4"), None);
+    assert_eq!(
+        mindfall::runtime::hybrid_family_for_arch("nemotron_h_moe"),
+        Some(mindfall::hybrid_state_page::HybridFamily::Cascade)
+    );
+    // Arch strings are matched case-insensitively after trimming.
+    assert_eq!(
+        mindfall::runtime::hybrid_family_for_arch("  NEMOTRON_H  "),
+        Some(mindfall::hybrid_state_page::HybridFamily::Cascade)
+    );
+    assert_eq!(
+        mindfall::runtime::hybrid_family_for_arch("Qwen4Exp"),
+        Some(mindfall::hybrid_state_page::HybridFamily::Qwen4)
+    );
+    assert_eq!(mindfall::runtime::hybrid_family_for_arch(" GEMMA4 "), None);
+}
+// ---------------------------------------------------------------------------
+// S3 Milestone 3D: hybrid-state capture -> publish -> load -> restore -> DELETE,
+// transport / fallback / reuse / authorization fail-closed guards.
+// ---------------------------------------------------------------------------
+
+const S3_SYS_PROMPT: &str = "You are Mindfall.";
+
+fn s3_hybrid_contract(dir: &std::path::Path, family: &str, arch: &str, cap: u64) -> PathBuf {
+    let mut v: serde_json::Value =
+        serde_json::from_str(&s3_contract_json(family, arch, cap)).unwrap();
+    v["system_prompt"] = serde_json::json!(S3_SYS_PROMPT);
+    let path = dir.join(format!("{family}-hybrid-serving.json"));
+    std::fs::write(&path, v.to_string()).unwrap();
+    path
+}
+
+fn s3_hybrid_health(arch: &str) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(&s1_health(arch)).unwrap();
+    v["supports_cascade_hybrid_state"] = serde_json::json!(arch.starts_with("nemotron_h"));
+    v["supports_qwen4_hybrid_state"] = serde_json::json!(arch == "qwen4exp");
+    v.to_string()
+}
+
+fn s3_chsp_page(n_pos: u32, tmax: u32) -> Vec<u8> {
+    use mindfall::cascade_state_page::{
+        CascadeAttnLayer, CascadeHeader, CascadeKvType, CascadeMambaLayer, CascadeStatePage,
+    };
+    use mindfall::hybrid_state_page::{HybridEnvelope, HybridFamily};
+    let h = CascadeHeader {
+        hidden: 8,
+        n_mamba: 2,
+        n_attn: 1,
+        n_heads: 4,
+        n_kv_heads: 2,
+        head_dim: 64,
+        rope_dim: 32,
+        ssm_conv_kernel: 3,
+        ssm_inner_size: 6,
+        ssm_n_groups: 1,
+        ssm_state_size: 2,
+        ssm_n_heads: 2,
+        ssm_head_dim: 2,
+        kv_type: CascadeKvType::from_u8(0).unwrap(),
+        last_hidden_valid: 1,
+        position_contract: b"engine_post_rope".to_vec(),
+        layer_pattern: b"MMA".to_vec(),
+    };
+    let conv_el = h.conv_elements().unwrap();
+    let ssm_el = h.ssm_elements().unwrap();
+    let tensor = h.attn_tensor_bytes(n_pos).unwrap();
+    CascadeStatePage {
+        envelope: HybridEnvelope::new(
+            HybridFamily::Cascade,
+            n_pos,
+            tmax,
+            [0x11u8; 32],
+            [0x22u8; 32],
+            [0u8; 32],
+            [0xABu8; 32],
+        ),
+        mamba_layers: (0..h.n_mamba)
+            .map(|i| CascadeMambaLayer {
+                conv_state: (0..conv_el).map(|v| v as f32 + i as f32).collect(),
+                ssm_state: (0..ssm_el).map(|v| -(v as f32)).collect(),
+            })
+            .collect(),
+        attn_layers: (0..h.n_attn)
+            .map(|_| CascadeAttnLayer {
+                k_bytes: vec![0x11; tensor],
+                v_bytes: vec![0x22; tensor],
+            })
+            .collect(),
+        last_hidden: vec![0.5; h.hidden as usize],
+        header: h,
+    }
+    .encode()
+    .unwrap()
+}
+
+fn s3_mhsp_page(n_pos: u32, tmax: u32) -> Vec<u8> {
+    use mindfall::hybrid_state_page::{HybridEnvelope, HybridFamily};
+    use mindfall::qwen4_state_page::{
+        Qwen4GdnState, Qwen4Header, Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState,
+        Qwen4StatePage, MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN, MHSP_PRESENCE_INDEXER,
+        MHSP_PRESENCE_KV,
+    };
+    let h = Qwen4Header {
+        hidden: 4,
+        n_layers: 2,
+        n_qsa: 1,
+        n_gdn: 1,
+        n_kv_heads: 2,
+        head_dim: 64,
+        idx_hd: 2,
+        idx_kpool: 2,
+        ple_index: 0,
+        hc: 2,
+        gdn_nk: 1,
+        gdn_nv: 1,
+        gdn_dk: 2,
+        gdn_dv: 2,
+        gdn_dconv: 3,
+        ple_conv_k: 2,
+        ple_ngram: 2,
+        vocab: 100,
+        kv_type: Qwen4KvType::from_u8(0).unwrap(),
+        has_mtp: 1,
+        enable_thinking: 0,
+        reserved: 0,
+    };
+    let kv_bytes = h.kv_tensor_bytes(n_pos).unwrap();
+    let ring_el = h.indexer_ring_elements().unwrap();
+    let conv_el = h.gdn_conv_elements().unwrap();
+    let state_el = h.gdn_state_elements().unwrap();
+    let pool_stride = 2u32;
+    let n_pool = n_pos / pool_stride;
+    let pooled_el = n_pool as usize * h.idx_hd as usize;
+    Qwen4StatePage {
+        envelope: HybridEnvelope::new(
+            HybridFamily::Qwen4,
+            n_pos,
+            tmax,
+            [0x11u8; 32],
+            [0x22u8; 32],
+            [0u8; 32],
+            [0xABu8; 32],
+        ),
+        layers: vec![
+            Qwen4LayerState {
+                row: Qwen4LayerRow {
+                    layer_id: 0,
+                    layer_type: 2,
+                    presence: MHSP_PRESENCE_KV | MHSP_PRESENCE_INDEXER,
+                    pool_stride,
+                    n_pool,
+                    reserved: 0,
+                },
+                k_bytes: Some(vec![0xAA; kv_bytes]),
+                v_bytes: Some(vec![0xBB; kv_bytes]),
+                indexer: Some(Qwen4IndexerState {
+                    ring: vec![0.25; ring_el],
+                    pooled_keys: vec![0.5; pooled_el],
+                }),
+                gdn: None,
+            },
+            Qwen4LayerState {
+                row: Qwen4LayerRow {
+                    layer_id: 1,
+                    layer_type: 1,
+                    presence: MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN,
+                    pool_stride: 1,
+                    n_pool: n_pos,
+                    reserved: 0,
+                },
+                k_bytes: None,
+                v_bytes: None,
+                indexer: None,
+                gdn: Some(Qwen4GdnState {
+                    conv_state: Some(vec![1.0; conv_el]),
+                    state: Some(vec![-1.0; state_el]),
+                }),
+            },
+            Qwen4LayerState {
+                row: Qwen4LayerRow {
+                    layer_id: 2,
+                    layer_type: 3,
+                    presence: MHSP_PRESENCE_KV,
+                    pool_stride: 1,
+                    n_pool: n_pos,
+                    reserved: 0,
+                },
+                k_bytes: Some(vec![0xCC; kv_bytes]),
+                v_bytes: Some(vec![0xDD; kv_bytes]),
+                indexer: None,
+                gdn: None,
+            },
+        ],
+        ple_conv: vec![0.125; h.ple_conv_elements().unwrap()],
+        tok_hist: (0..n_pos as i32).collect(),
+        last_h_nextn: vec![2.0; h.nextn_elements().unwrap()],
+        header: h,
+    }
+    .encode()
+    .unwrap()
+}
+
+#[derive(Clone)]
+struct S3MockCfg {
+    arch: &'static str,
+    route: &'static str,
+    capture_mode: u8,
+    load_status: u16,
+    chat_status: u16,
+    chat_content: String,
+    n_pos: u32,
+    conns: usize,
+    /// 0 = contract-matching renderer digest, 1 = no tripi_stats, 2 = mismatched digest.
+    digest_mode: u8,
+}
+
+type S3Seen = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
+
+fn s3_read_request(s: &mut std::net::TcpStream) -> Option<(String, String, Vec<u8>)> {
+    let mut head: Vec<u8> = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match s.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    let head_text = String::from_utf8_lossy(&head).to_string();
+    let mut len = 0usize;
+    for line in head_text.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = vec![0u8; len];
+    if len > 0 {
+        s.read_exact(&mut body).ok()?;
+    }
+    let first = head_text.lines().next().unwrap_or("").to_string();
+    Some((first, head_text, body))
+}
+
+fn s3_header(head: &str, name: &str) -> Option<String> {
+    head.lines().skip(1).find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case(name) {
+            Some(v.trim().to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn s3_write_resp(
+    s: &mut std::net::TcpStream,
+    status: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) {
+    let mut out = format!("HTTP/1.1 {status}\r\n");
+    for (k, v) in headers {
+        out.push_str(&format!("{k}: {v}\r\n"));
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    let _ = s.write_all(out.as_bytes());
+    let _ = s.write_all(body);
+}
+
+fn s3_json_resp(s: &mut std::net::TcpStream, status: &str, body: &str) {
+    s3_write_resp(
+        s,
+        status,
+        &[
+            ("Content-Type".into(), "application/json".into()),
+            ("Content-Length".into(), body.len().to_string()),
+        ],
+        body.as_bytes(),
+    );
+}
+
+fn s3_spawn_mock(cfg: S3MockCfg) -> (u16, S3Seen) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen: S3Seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_bg = Arc::clone(&seen);
+    thread::spawn(move || {
+        let health = s3_hybrid_health(cfg.arch);
+        for _ in 0..cfg.conns {
+            let Ok((mut s, _)) = listener.accept() else {
+                return;
+            };
+            let Some((first, head, body)) = s3_read_request(&mut s) else {
+                continue;
+            };
+            seen_bg
+                .lock()
+                .unwrap()
+                .push((first.clone(), head.clone(), body.clone()));
+            if first.starts_with("GET /health") {
+                s3_json_resp(&mut s, "200 OK", &health);
+            } else if first.starts_with("GET /v1/models") {
+                s3_json_resp(&mut s, "200 OK", r#"{"data":[{"id":"mock-model"}]}"#);
+            } else if first.contains("/capture") {
+                let tmax = serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("tmax").and_then(|t| t.as_u64()))
+                    .unwrap_or(4096) as u32;
+                let mut page = if cfg.route == "cascade" {
+                    s3_chsp_page(cfg.n_pos, tmax)
+                } else {
+                    s3_mhsp_page(cfg.n_pos, tmax)
+                };
+                if cfg.capture_mode == 1 {
+                    page.extend(std::iter::repeat_n(0u8, 128 * 1024));
+                }
+                let sha = mindfall::memory_page::sha256_bytes_hex(&page);
+                let mut hdrs: Vec<(String, String)> = vec![
+                    ("Content-Type".into(), "application/octet-stream".into()),
+                    ("Content-Length".into(), page.len().to_string()),
+                    ("X-TriPi-Hybrid-Family".into(), cfg.route.to_string()),
+                    ("X-TriPi-Hybrid-Model".into(), "mock-model".into()),
+                    ("X-TriPi-Hybrid-Sha256".into(), sha.clone()),
+                    ("X-TriPi-Hybrid-N-Pos".into(), cfg.n_pos.to_string()),
+                    ("X-TriPi-Hybrid-Prefix-Sha256".into(), "ab".repeat(32)),
+                ];
+                match cfg.capture_mode {
+                    2 => hdrs.retain(|(k, _)| k != "Content-Length"),
+                    3 => {
+                        for (k, v) in hdrs.iter_mut() {
+                            if k == "Content-Length" {
+                                *v = (page.len() + 1).to_string();
+                            }
+                        }
+                    }
+                    4 => hdrs.retain(|(k, _)| k != "X-TriPi-Hybrid-N-Pos"),
+                    5 => {
+                        for (k, v) in hdrs.iter_mut() {
+                            if k == "X-TriPi-Hybrid-Sha256" {
+                                *v = "00".repeat(32);
+                            }
+                        }
+                    }
+                    6 => {
+                        for (k, v) in hdrs.iter_mut() {
+                            if k == "X-TriPi-Hybrid-Family" {
+                                *v = "qwen4".to_string();
+                            }
+                        }
+                    }
+                    7 => {
+                        for (k, v) in hdrs.iter_mut() {
+                            if k == "X-TriPi-Hybrid-Model" {
+                                *v = "other-model".to_string();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                s3_write_resp(&mut s, "200 OK", &hdrs, &page);
+            } else if first.contains("/load") {
+                if cfg.load_status == 507 {
+                    s3_json_resp(
+                        &mut s,
+                        "507 Insufficient Storage",
+                        r#"{"error":"cache full"}"#,
+                    );
+                } else {
+                    let handle = s3_header(&head, "x-tripi-hybrid-handle").unwrap_or_default();
+                    let sha = mindfall::memory_page::sha256_bytes_hex(&body);
+                    s3_json_resp(
+                        &mut s,
+                        "200 OK",
+                        &serde_json::json!({
+                            "stored": true,
+                            "page_handle": handle,
+                            "sha256": sha,
+                            "n_pos": cfg.n_pos
+                        })
+                        .to_string(),
+                    );
+                }
+            } else if first.starts_with("DELETE") {
+                s3_json_resp(&mut s, "200 OK", r#"{"deleted":true}"#);
+            } else {
+                let status = if cfg.chat_status == 200 {
+                    "200 OK"
+                } else {
+                    "500 Internal Server Error"
+                };
+                let mut body = serde_json::json!({
+                    "choices": [{
+                        "message": {"role": "assistant", "content": cfg.chat_content},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 8, "completion_tokens": 4}
+                });
+                match cfg.digest_mode {
+                    1 => {}
+                    2 => {
+                        body["tripi_stats"] = serde_json::json!({
+                            "prompt_sha256": "prompt-sha",
+                            "renderer_digest": "digest-2"
+                        });
+                    }
+                    _ => {
+                        body["tripi_stats"] = serde_json::json!({
+                            "prompt_sha256": "prompt-sha",
+                            "renderer_digest": "digest-1"
+                        });
+                    }
+                }
+                s3_json_resp(&mut s, status, &body.to_string());
+            }
+        }
+    });
+    (port, seen)
+}
+
+struct S3Fixture {
+    rt: MindfallRuntime<TriPiBackend>,
+    store: Arc<MindfallStore>,
+    seen: S3Seen,
+    pages: Arc<mindfall::memory_page::MemoryPageStore>,
+    port: u16,
+    contract_path: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+/// Per-fixture knobs for the hybrid-state tests.
+#[derive(Default)]
+struct S3FixtureOpts {
+    cap: Option<usize>,
+    page_hmac_key: Option<Vec<u8>>,
+    adapter_fp: Option<String>,
+    chat_endpoint: Option<TriPiServerEndpoint>,
+    min_policy_generation: Option<u64>,
+}
+
+fn s3_fixture(cfg: S3MockCfg, cap: Option<usize>) -> S3Fixture {
+    s3_fixture_with(
+        cfg,
+        S3FixtureOpts {
+            cap,
+            ..Default::default()
+        },
+    )
+}
+
+fn s3_fixture_with(cfg: S3MockCfg, opts: S3FixtureOpts) -> S3Fixture {
+    use mindfall::memory_page::MemoryPageStore;
+    use mindfall::store::MemoryInput;
+    let dir = tempdir().unwrap();
+    let (family, arch) = if cfg.route == "cascade" {
+        ("cascade3", "nemotron_h_moe")
+    } else {
+        ("qwen4", "qwen4exp")
+    };
+    let contract_path = s3_hybrid_contract(dir.path(), family, arch, 8 << 20);
+    let contract = mindfall::model_family::FamilyContract::load(&contract_path).unwrap();
+    let (port, seen) = s3_spawn_mock(cfg);
+    let store = Arc::new(MindfallStore::create(dir.path().join("db"), 32).unwrap());
+    let store_keep = Arc::clone(&store);
+    for (id, content) in [
+        (1i64, "cobalt beacon port 9473 hybrid prefix"),
+        (2i64, "amber delta hybrid prefix neighbour"),
+    ] {
+        store
+            .insert_memory(&MemoryInput {
+                id,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "doc".into(),
+                origin_lineage_id: id,
+                symbol_path: format!("hybrid/{id}"),
+                content: content.into(),
+                dense_vec: None,
+                sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms(content, 1.0),
+                valid_from_ts: 1,
+                valid_to_ts: 10_000_000,
+                ingested_at: 100,
+                superseded_by: None,
+                trust_ring: Default::default(),
+            })
+            .unwrap();
+    }
+    let mut config = RuntimeConfig {
+        max_hybrid_page_bytes: opts.cap,
+        page_hmac_key: opts.page_hmac_key.map(mindfall::runtime::PageHmacKey::new),
+        ..Default::default()
+    };
+    if let Some(floor) = opts.min_policy_generation {
+        config.min_policy_generation = floor;
+    }
+    let pages = Arc::new(MemoryPageStore::open(dir.path().join("pages")).unwrap());
+    let rt = MindfallRuntime::new(
+        store,
+        s1_backend_with(
+            port,
+            Some(contract),
+            opts.chat_endpoint
+                .unwrap_or(TriPiServerEndpoint::ChatCompletions),
+        ),
+        Some(Arc::new(HashEmbeddingProvider::new(32))),
+        config,
+    )
+    .with_kv_page_store(Some(pages.clone()))
+    .with_kv_expected_fingerprints(None, None, opts.adapter_fp);
+    S3Fixture {
+        rt,
+        store: store_keep,
+        seen,
+        pages,
+        port,
+        contract_path,
+        _dir: dir,
+    }
+}
+
+fn s3_ok_cfg(route: &'static str) -> S3MockCfg {
+    S3MockCfg {
+        arch: if route == "cascade" {
+            "nemotron_h_moe"
+        } else {
+            "qwen4exp"
+        },
+        route,
+        capture_mode: 0,
+        load_status: 200,
+        chat_status: 200,
+        chat_content: "restored answer".into(),
+        n_pos: 8,
+        conns: 64,
+        digest_mode: 0,
+    }
+}
+
+const S3_Q: &str = "what is the cobalt beacon port hybrid prefix";
+
+fn s3_requests(seen: &S3Seen) -> Vec<(String, String, Vec<u8>)> {
+    seen.lock().unwrap().clone()
+}
+
+fn s3_no_injection(seen: &S3Seen) {
+    let reqs = s3_requests(seen);
+    assert!(
+        !reqs.iter().any(|(first, _, _)| first.contains("/load")),
+        "no hybrid /load may happen: {:?}",
+        reqs.iter().map(|(f, _, _)| f.clone()).collect::<Vec<_>>()
+    );
+    for (first, _, body) in &reqs {
+        if first.starts_with("POST /v1/chat/completions") {
+            let text = String::from_utf8_lossy(body);
+            assert!(
+                !text.contains("hybrid_state_page_handle"),
+                "no hybrid handle may be injected"
+            );
+        }
+    }
+}
+
+#[test]
+fn s3_hybrid_capture_publish_load_restore_and_turn_end_delete() {
+    use mindfall::runtime::HybridCaptureOutcome;
+    let mut fx = s3_fixture(s3_ok_cfg("cascade"), None);
+    fx.rt.backend_mut().ensure_capabilities_discovered();
+
+    let outcome = fx
+        .rt
+        .capture_hybrid_state_for_question(
+            S3_Q,
+            Some(S3_SYS_PROMPT),
+            None,
+            4096,
+            None,
+            None,
+            None,
+            &fx.pages,
+            None,
+        )
+        .unwrap();
+    let page_ref = match outcome {
+        HybridCaptureOutcome::Published { page_ref, .. } => page_ref,
+        other => panic!("expected a published page, got {other:?}"),
+    };
+
+    // Published artifacts: schema-2 manifest + .raw + .lat, ref = hs_<family>_<sha256(lat)[:32]>.
+    let root = fx.pages.root().to_path_buf();
+    assert!(root.join(format!("{page_ref}.manifest.json")).exists());
+    assert!(root.join(format!("{page_ref}.raw")).exists());
+    assert!(root.join(format!("{page_ref}.lat")).exists());
+    let lat = std::fs::read(root.join(format!("{page_ref}.lat"))).unwrap();
+    let expected_ref = format!(
+        "hs_cascade_{}",
+        &mindfall::memory_page::sha256_bytes_hex(&lat)[..32]
+    );
+    assert_eq!(page_ref, expected_ref);
+    let manifest = fx.pages.read_manifest(&page_ref).unwrap();
+    assert!(manifest.is_composite());
+    assert_eq!(manifest.manifest_schema, Some(2));
+    assert_eq!(manifest.enable_thinking, Some(false));
+    assert_eq!(manifest.family.as_deref(), Some("cascade"));
+    assert_eq!(manifest.n_pos, Some(8));
+    assert_eq!(manifest.tmax, Some(4096));
+    assert!(!manifest.ordered_revisions.is_empty());
+
+    // Capture request shape.
+    let reqs = s3_requests(&fx.seen);
+    let (first, _head, body) = reqs
+        .iter()
+        .find(|(f, _, _)| f.contains("/v1/hybridstate/cascade/capture"))
+        .expect("capture request")
+        .clone();
+    assert!(first.starts_with("POST /v1/hybridstate/cascade/capture"));
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["enable_thinking"], serde_json::json!(false));
+    assert_eq!(v["speculation"], serde_json::json!(false));
+    assert_eq!(v["tenant_id"], serde_json::json!("mf_t1"));
+    let msgs = v["messages"].as_array().unwrap();
+    assert_eq!(msgs[0]["role"], serde_json::json!("system"));
+    assert_eq!(msgs[0]["content"], serde_json::json!(S3_SYS_PROMPT));
+    assert_eq!(msgs[1]["role"], serde_json::json!("user"));
+    let user = msgs[1]["content"].as_str().unwrap();
+    let sep = v["separator"].as_str().unwrap();
+    let packed = v["packed_evidence"].as_str().unwrap();
+    assert_eq!(user, format!("{packed}{sep}{S3_Q}"));
+
+    // Turn: load -> chat restore -> DELETE.
+    let out = fx.rt.run_turn_with_hybrid_state(S3_Q).unwrap();
+    assert_eq!(out.final_answer.trim(), "restored answer");
+    assert!(fx.rt.backend().pending_hybrid_handle().is_none());
+
+    let reqs = s3_requests(&fx.seen);
+    let (load_first, load_head, load_body) = reqs
+        .iter()
+        .find(|(f, _, _)| f.contains("/load"))
+        .expect("load request")
+        .clone();
+    assert!(load_first.starts_with("POST /v1/hybridstate/cascade/load"));
+    assert_eq!(load_body, lat, "load body must be the raw page bytes");
+    let wire_handle = s3_header(&load_head, "x-tripi-hybrid-handle").expect("handle header");
+    assert_eq!(
+        wire_handle,
+        mindfall::runtime::hybrid_page_handle(&lat),
+        "wire handle must be hs_<sha256(lat)[:32]>"
+    );
+    assert!(load_head.contains("X-Tenant-Id: mf_t1"));
+    let chat = reqs
+        .iter()
+        .find(|(f, _, _)| f.starts_with("POST /v1/chat/completions"))
+        .expect("chat request");
+    let cv: serde_json::Value = serde_json::from_slice(&chat.2).unwrap();
+    assert_eq!(
+        cv["hybrid_state_page_handle"],
+        serde_json::json!(wire_handle)
+    );
+    assert_eq!(cv["pin_prefix"], serde_json::json!(false));
+    assert!(cv.get("mongrel_kv_page_handle").is_none());
+    assert_eq!(cv["messages"].as_array().unwrap().len(), 2);
+    let deletes = reqs
+        .iter()
+        .filter(|(f, _, _)| f.starts_with("DELETE /v1/hybridstate/cascade/pages/"))
+        .count();
+    assert_eq!(deletes, 1, "exactly one turn-end DELETE");
+    let del = reqs
+        .iter()
+        .find(|(f, _, _)| f.starts_with("DELETE"))
+        .unwrap();
+    assert!(del.1.contains("X-Tenant-Id: mf_t1"));
+    assert!(
+        del.0.contains(&format!("/pages/{wire_handle} ")),
+        "DELETE must target this turn's handle: {}",
+        del.0
+    );
+
+    // A subsequent turn carries no leftover handle from the previous turn.
+    assert!(fx.rt.backend().pending_hybrid_handle().is_none());
+    fx.rt.run_turn_with_hybrid_state(S3_Q).unwrap();
+    let reqs = s3_requests(&fx.seen);
+    assert_eq!(
+        reqs.iter()
+            .filter(|(f, _, _)| f.starts_with("DELETE /v1/hybridstate/cascade/pages/"))
+            .count(),
+        2,
+        "every turn must DELETE its own handle"
+    );
+    for (f, _, b) in reqs
+        .iter()
+        .filter(|(f, _, _)| f.starts_with("POST /v1/chat/completions"))
+    {
+        let cv: serde_json::Value = serde_json::from_slice(b).unwrap();
+        assert_eq!(
+            cv["hybrid_state_page_handle"],
+            serde_json::json!(wire_handle),
+            "handle must come from this turn's own load, never a leftover ({f})"
+        );
+    }
+}
+
+#[test]
+fn s3_hybrid_delete_and_field_clear_run_when_chat_returns_500() {
+    let mut cfg = s3_ok_cfg("qwen4");
+    cfg.chat_status = 500;
+    let mut fx = s3_fixture(cfg, None);
+    fx.rt.backend_mut().ensure_capabilities_discovered();
+    fx.rt
+        .capture_hybrid_state_for_question(
+            S3_Q,
+            Some(S3_SYS_PROMPT),
+            None,
+            4096,
+            None,
+            None,
+            None,
+            &fx.pages,
+            None,
+        )
+        .unwrap();
+    let err = fx
+        .rt
+        .run_turn_with_hybrid_state(S3_Q)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("500") || err.to_lowercase().contains("restore"),
+        "{err}"
+    );
+    assert!(fx.rt.backend().pending_hybrid_handle().is_none());
+    let reqs = s3_requests(&fx.seen);
+    assert_eq!(
+        reqs.iter()
+            .filter(|(f, _, _)| f.starts_with("DELETE /v1/hybridstate/qwen4/pages/"))
+            .count(),
+        1,
+        "DELETE must still run on an error exit"
+    );
+}
+
+#[test]
+fn s3_capture_transport_guards_fail_closed() {
+    // 1 oversized, 2 missing Content-Length, 3 mismatched Content-Length,
+    // 4 missing header, 5 mismatched SHA-256 header, 6 mismatched family header,
+    // 7 mismatched X-TriPi-Hybrid-Model header.
+    for mode in 1u8..=7 {
+        let mut cfg = s3_ok_cfg("cascade");
+        cfg.capture_mode = mode;
+        let cap = if mode == 1 { Some(4096) } else { None };
+        let mut fx = s3_fixture(cfg, cap);
+        fx.rt.backend_mut().ensure_capabilities_discovered();
+        let res = fx.rt.capture_hybrid_state_for_question(
+            S3_Q,
+            Some(S3_SYS_PROMPT),
+            None,
+            4096,
+            None,
+            None,
+            None,
+            &fx.pages,
+            None,
+        );
+        assert!(res.is_err(), "capture mode {mode} must fail closed");
+        let refs = fx.pages.list_manifest_refs().unwrap();
+        assert!(
+            refs.is_empty(),
+            "capture mode {mode} must never publish (found {refs:?})"
+        );
+    }
+}
+
+#[test]
+fn s3_load_507_and_unmatched_retrieval_fall_back_to_text_path() {
+    // HTTP 507 cache-full -> clean Approach 1 fallback.
+    let mut cfg = s3_ok_cfg("cascade");
+    cfg.load_status = 507;
+    cfg.chat_content = "text path answer".into();
+    let mut fx = s3_fixture(cfg, None);
+    fx.rt.backend_mut().ensure_capabilities_discovered();
+    fx.rt
+        .capture_hybrid_state_for_question(
+            S3_Q,
+            Some(S3_SYS_PROMPT),
+            None,
+            4096,
+            None,
+            None,
+            None,
+            &fx.pages,
+            None,
+        )
+        .unwrap();
+    let out = fx.rt.run_turn_with_hybrid_state(S3_Q).unwrap();
+    assert_eq!(out.final_answer.trim(), "text path answer");
+    let reqs = s3_requests(&fx.seen);
+    assert!(reqs.iter().any(|(f, _, _)| f.contains("/load")));
+    for (f, _, b) in reqs
+        .iter()
+        .filter(|(f, _, _)| f.starts_with("POST /v1/chat/completions"))
+    {
+        let cv: serde_json::Value = serde_json::from_slice(b).unwrap();
+        assert!(cv.get("hybrid_state_page_handle").is_none(), "{f}");
+    }
+    assert!(fx.rt.backend().pending_hybrid_handle().is_none());
+
+    // Unmatched retrieval (different revision set) -> clean Approach 1 fallback, no /load.
+    let mut cfg = s3_ok_cfg("cascade");
+    cfg.chat_content = "text path answer".into();
+    let mut fx = s3_fixture(cfg, None);
+    fx.rt.backend_mut().ensure_capabilities_discovered();
+    fx.rt
+        .capture_hybrid_state_for_question(
+            S3_Q,
+            Some(S3_SYS_PROMPT),
+            None,
+            4096,
+            None,
+            None,
+            None,
+            &fx.pages,
+            None,
+        )
+        .unwrap();
+    let out = fx
+        .rt
+        .run_turn_with_hybrid_state("completely unrelated zzqq question about nothing")
+        .unwrap();
+    assert_eq!(out.final_answer.trim(), "text path answer");
+    s3_no_injection(&fx.seen);
+}
+
+#[test]
+fn s3_question_sha256_is_audit_only_and_page_is_reused() {
+    let mut cfg = s3_ok_cfg("cascade");
+    cfg.chat_content = "reused answer".into();
+    let mut fx = s3_fixture(cfg, None);
+    fx.rt.backend_mut().ensure_capabilities_discovered();
+    let published = fx
+        .rt
+        .capture_hybrid_state_for_question(
+            S3_Q,
+            Some(S3_SYS_PROMPT),
+            None,
+            4096,
+            None,
+            None,
+            None,
+            &fx.pages,
+            None,
+        )
+        .unwrap();
+    let page_ref = match published {
+        mindfall::runtime::HybridCaptureOutcome::Published { page_ref, .. } => page_ref,
+        other => panic!("expected publish, got {other:?}"),
+    };
+    let manifest = fx.pages.read_manifest(&page_ref).unwrap();
+    let question_b = "which port does the cobalt beacon hybrid prefix use";
+    assert_ne!(
+        manifest.question_sha256.as_deref().unwrap(),
+        mindfall::memory_page::sha256_bytes_hex(question_b.as_bytes()),
+        "question B must differ from the captured question"
+    );
+    let out = fx.rt.run_turn_with_hybrid_state(question_b).unwrap();
+    assert_eq!(out.final_answer.trim(), "reused answer");
+    let reqs = s3_requests(&fx.seen);
+    assert!(
+        reqs.iter().any(|(f, _, _)| f.contains("/load")),
+        "the page captured for question A must be reused for question B"
+    );
+}
+
+#[test]
+fn s3_authorization_validation_and_security_guards_fail_closed() {
+    use mindfall::hybrid_state_page::HybridFamily;
+    use mindfall::memory_page::{CompositePageIndex, MemoryPageStore};
+    use mindfall::store::MemoryInput;
+
+    // --- Separator guards (validation, before any transport) ---
+    let mut fx = s3_fixture(s3_ok_cfg("cascade"), None);
+    fx.rt.backend_mut().ensure_capabilities_discovered();
+    for sep in ["\n\n", "beacon", "[/mem:"] {
+        let res = fx.rt.capture_hybrid_state_for_question(
+            S3_Q,
+            Some(S3_SYS_PROMPT),
+            Some(sep),
+            4096,
+            None,
+            None,
+            None,
+            &fx.pages,
+            None,
+        );
+        assert!(res.is_err(), "separator {sep:?} must fail closed");
+    }
+    assert!(fx.pages.list_manifest_refs().unwrap().is_empty());
+
+    // --- Stale / hidden constituent revision denies injection ---
+    let mut fx = s3_fixture(s3_ok_cfg("cascade"), None);
+    fx.rt.backend_mut().ensure_capabilities_discovered();
+    fx.rt
+        .capture_hybrid_state_for_question(
+            S3_Q,
+            Some(S3_SYS_PROMPT),
+            None,
+            4096,
+            None,
+            None,
+            None,
+            &fx.pages,
+            None,
+        )
+        .unwrap();
+    let store = Arc::clone(&fx.store);
+    store
+        .supersede_memory(
+            1,
+            &MemoryInput {
+                id: 900,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "doc".into(),
+                origin_lineage_id: 1,
+                symbol_path: "hybrid/900".into(),
+                content: "cobalt beacon port 9473 hybrid prefix revised".into(),
+                dense_vec: None,
+                sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms(
+                    "cobalt beacon port 9473 hybrid prefix revised",
+                    1.0,
+                ),
+                valid_from_ts: 2,
+                valid_to_ts: 10_000_000,
+                ingested_at: 200,
+                superseded_by: None,
+                trust_ring: Default::default(),
+            },
+            2,
+        )
+        .unwrap();
+    let _ = fx.rt.run_turn_with_hybrid_state(S3_Q);
+    s3_no_injection(&fx.seen);
+
+    // --- Manifest with revision_id != memory_id denies injection ---
+    let mut fx = s3_fixture(s3_ok_cfg("cascade"), None);
+    fx.rt.backend_mut().ensure_capabilities_discovered();
+    let published = fx
+        .rt
+        .capture_hybrid_state_for_question(
+            S3_Q,
+            Some(S3_SYS_PROMPT),
+            None,
+            4096,
+            None,
+            None,
+            None,
+            &fx.pages,
+            None,
+        )
+        .unwrap();
+    let page_ref = match published {
+        mindfall::runtime::HybridCaptureOutcome::Published { page_ref, .. } => page_ref,
+        other => panic!("expected publish, got {other:?}"),
+    };
+    let root = fx.pages.root().to_path_buf();
+    let man_path = root.join(format!("{page_ref}.manifest.json"));
+    let mut man: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&man_path).unwrap()).unwrap();
+    man["ordered_revisions"][0]["revision_id"] = serde_json::json!(777_777);
+    std::fs::write(&man_path, serde_json::to_vec(&man).unwrap()).unwrap();
+    let _ = fx.rt.run_turn_with_hybrid_state(S3_Q);
+    s3_no_injection(&fx.seen);
+
+    // --- Unauthorized constituent repo denies injection ---
+    let mut fx = s3_fixture(s3_ok_cfg("cascade"), None);
+    fx.rt.backend_mut().ensure_capabilities_discovered();
+    fx.rt
+        .capture_hybrid_state_for_question(
+            S3_Q,
+            Some(S3_SYS_PROMPT),
+            None,
+            4096,
+            None,
+            None,
+            None,
+            &fx.pages,
+            None,
+        )
+        .unwrap();
+    fx.rt.config_mut().allowed_repos = Some(std::collections::HashSet::from([4242i64]));
+    let _ = fx.rt.run_turn_with_hybrid_state(S3_Q);
+    s3_no_injection(&fx.seen);
+
+    // --- Cross-family explicit --kv-page (MHSP on a Cascade backend) fails closed ---
+    let mut fx = s3_fixture(s3_ok_cfg("cascade"), None);
+    fx.rt.backend_mut().ensure_capabilities_discovered();
+    let qwen_dir = MemoryPageStore::open(fx._dir.path().join("qwen_pages")).unwrap();
+    let qwen_lat = s3_mhsp_page(8, 4096);
+    let qwen_raw = b"raw-qwen".to_vec();
+    let qwen_ref = format!(
+        "hs_qwen4_{}",
+        &mindfall::memory_page::sha256_bytes_hex(&qwen_lat)[..32]
+    );
+    let qwen_manifest = mindfall::memory_page::MemoryPageManifest {
+        memory_id: 1,
+        revision_id: 1,
+        parent_id: None,
+        lineage_id: 1,
+        principal_scope: (1, 1),
+        policy_generation: 1,
+        transaction_generation: 0,
+        valid_from_ts: 1,
+        valid_to_ts: 10_000_000,
+        content_hash: mindfall::memory_page::sha256_bytes_hex(&qwen_raw),
+        source_byte_ranges: Vec::new(),
+        tokenizer_fingerprint: "22".repeat(32),
+        token_ids: Vec::new(),
+        byte_token_map: Vec::new(),
+        embedder_fingerprint: String::new(),
+        representation_kind: "qwen4_hybrid_state".into(),
+        model_fingerprint: "11".repeat(32),
+        adapter_fingerprint: None,
+        layer_set: Vec::new(),
+        shape: Vec::new(),
+        dtype: "hybrid_state".into(),
+        quantization: "none".into(),
+        position_contract: "prefix_restore".into(),
+        payload_reference: qwen_ref.clone(),
+        checksum: mindfall::memory_page::compute_combined_checksum(&qwen_raw, Some(&qwen_lat)),
+        manifest_hmac_hex: None,
+        manifest_schema: Some(2),
+        ordered_revisions: vec![mindfall::memory_page::OrderedRevision {
+            memory_id: 1,
+            revision_id: 1,
+            lineage_id: 1,
+            content_hash: mindfall::memory_page::sha256_bytes_hex(
+                b"cobalt beacon port 9473 hybrid prefix",
+            ),
+            valid_from_ts: 1,
+            valid_to_ts: 10_000_000,
+            repo_id: 1,
+        }],
+        prefix_token_sha256: Some("ab".repeat(32)),
+        n_pos: Some(8),
+        tmax: Some(4096),
+        enable_thinking: Some(false),
+        separator: Some("\u{241F}MINDFALL-SPLIT\u{241F}".into()),
+        family: Some("qwen4".into()),
+        question_sha256: Some(mindfall::memory_page::sha256_bytes_hex(S3_Q.as_bytes())),
+        system_prompt_sha256: Some(mindfall::memory_page::sha256_bytes_hex(
+            S3_SYS_PROMPT.as_bytes(),
+        )),
+    };
+    qwen_dir
+        .stage_and_publish(
+            &qwen_manifest,
+            &mindfall::memory_page::PagePayload {
+                raw_bytes: qwen_raw,
+                latent_blob: Some(qwen_lat),
+            },
+        )
+        .unwrap();
+    // Foreign-family page in the shared dir is skipped and counted, never fatal.
+    let foreign_root = fx.pages.root().to_path_buf();
+    std::fs::copy(
+        fx._dir
+            .path()
+            .join("qwen_pages")
+            .join(format!("{qwen_ref}.manifest.json")),
+        foreign_root.join(format!("{qwen_ref}.manifest.json")),
+    )
+    .unwrap();
+    std::fs::copy(
+        fx._dir
+            .path()
+            .join("qwen_pages")
+            .join(format!("{qwen_ref}.raw")),
+        foreign_root.join(format!("{qwen_ref}.raw")),
+    )
+    .unwrap();
+    std::fs::copy(
+        fx._dir
+            .path()
+            .join("qwen_pages")
+            .join(format!("{qwen_ref}.lat")),
+        foreign_root.join(format!("{qwen_ref}.lat")),
+    )
+    .unwrap();
+    let index = CompositePageIndex::build(&fx.pages).unwrap();
+    let scan = fx
+        .pages
+        .scan_hybrid_page_candidates(HybridFamily::Cascade, &index)
+        .unwrap();
+    assert!(
+        scan.foreign_family_skipped >= 1,
+        "foreign family must be skipped and counted"
+    );
+    assert!(
+        scan.candidates.is_empty(),
+        "no Cascade page is published yet"
+    );
+
+    // Explicit --kv-page pointing at the MHSP page must fail closed.
+    let mut rt = fx.rt;
+    rt = rt.with_kv_page_ref(Some(qwen_ref.clone()));
+    let _ = rt.run_turn_with_hybrid_state(S3_Q);
+    s3_no_injection(&fx.seen);
+
+    // --- Raw .lat without a published schema-2 manifest fails closed ---
+    let mut fx = s3_fixture(s3_ok_cfg("cascade"), None);
+    fx.rt.backend_mut().ensure_capabilities_discovered();
+    let orphan_ref = "hs_cascade_orphanpage";
+    std::fs::write(
+        fx.pages.root().join(format!("{orphan_ref}.lat")),
+        s3_chsp_page(8, 4096),
+    )
+    .unwrap();
+    let mut rt = fx.rt;
+    rt = rt.with_kv_page_ref(Some(orphan_ref.to_string()));
+    let _ = rt.run_turn_with_hybrid_state(S3_Q);
+    s3_no_injection(&fx.seen);
+
+    // --- <mem_query> emitted during a hybrid turn fails closed ---
+    let mut cfg = s3_ok_cfg("cascade");
+    cfg.chat_content = "prefix <mem_query op=\"query\">leak</mem_query>".into();
+    let mut fx = s3_fixture(cfg, None);
+    fx.rt.backend_mut().ensure_capabilities_discovered();
+    fx.rt
+        .capture_hybrid_state_for_question(
+            S3_Q,
+            Some(S3_SYS_PROMPT),
+            None,
+            4096,
+            None,
+            None,
+            None,
+            &fx.pages,
+            None,
+        )
+        .unwrap();
+    let err = fx
+        .rt
+        .run_turn_with_hybrid_state(S3_Q)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("mem_query"), "{err}");
+    let reqs = s3_requests(&fx.seen);
+    let chats = reqs
+        .iter()
+        .filter(|(f, _, _)| f.starts_with("POST /v1/chat/completions"))
+        .count();
+    assert_eq!(chats, 1, "no second evidence channel may be injected");
+    assert!(fx.rt.backend().pending_hybrid_handle().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// S3 follow-ups: restore gate + digests, signed schema-2 pages, adapter
+// fingerprints, policy floor, S3.1.6 metadata, hybrid routing, CLI wiring.
+// ---------------------------------------------------------------------------
+
+fn s3_capture(fx: &mut S3Fixture) -> String {
+    use mindfall::runtime::HybridCaptureOutcome;
+    fx.rt.backend_mut().ensure_capabilities_discovered();
+    let outcome = fx
+        .rt
+        .capture_hybrid_state_for_question(
+            S3_Q,
+            Some(S3_SYS_PROMPT),
+            None,
+            4096,
+            None,
+            None,
+            None,
+            &fx.pages,
+            None,
+        )
+        .expect("capture publishes");
+    match outcome {
+        HybridCaptureOutcome::Published { page_ref, .. } => page_ref,
+        other => panic!("expected a published page, got {other:?}"),
+    }
+}
+
+#[test]
+fn s3_hybrid_restore_enforces_renderer_digest_and_requests_stats() {
+    // Absent tripi_stats (mode 1) and a mismatched renderer_digest (mode 2) both fail closed.
+    for digest_mode in [1u8, 2] {
+        let mut cfg = s3_ok_cfg("cascade");
+        cfg.digest_mode = digest_mode;
+        let mut fx = s3_fixture(cfg, None);
+        s3_capture(&mut fx);
+        let err = fx
+            .rt
+            .run_turn_with_hybrid_state(S3_Q)
+            .expect_err("a missing or mismatched renderer_digest must fail closed")
+            .to_string();
+        assert!(
+            err.contains("renderer_digest"),
+            "digest mode {digest_mode}: {err}"
+        );
+        assert!(fx.rt.backend().pending_hybrid_handle().is_none());
+        let reqs = s3_requests(&fx.seen);
+        let chat = reqs
+            .iter()
+            .find(|(f, _, _)| f.starts_with("POST /v1/chat/completions"))
+            .expect("restore chat request");
+        let cv: serde_json::Value = serde_json::from_slice(&chat.2).unwrap();
+        assert_eq!(cv["include_tripi_stats"], serde_json::json!(true));
+        assert_eq!(
+            reqs.iter()
+                .filter(|(f, _, _)| f.starts_with("DELETE /v1/hybridstate/cascade/pages/"))
+                .count(),
+            1,
+            "the turn-end DELETE must still run"
+        );
+    }
+}
+
+#[test]
+fn s3_hybrid_restore_fails_closed_before_post_when_family_gate_fails() {
+    let mut fx = s3_fixture_with(
+        s3_ok_cfg("cascade"),
+        S3FixtureOpts {
+            chat_endpoint: Some(TriPiServerEndpoint::Completions),
+            ..Default::default()
+        },
+    );
+    s3_capture(&mut fx);
+    let err = fx
+        .rt
+        .run_turn_with_hybrid_state(S3_Q)
+        .expect_err("the family gate must fail closed on a non-chat endpoint")
+        .to_string();
+    assert!(err.contains("chat"), "{err}");
+    let reqs = s3_requests(&fx.seen);
+    assert!(
+        !reqs
+            .iter()
+            .any(|(f, _, _)| f.starts_with("POST /v1/chat/completions")),
+        "no restore POST may leave the process when the family gate fails"
+    );
+}
+
+#[test]
+fn s3_schema2_pages_are_signed_and_tampering_fails_closed() {
+    let mut fx = s3_fixture_with(
+        s3_ok_cfg("cascade"),
+        S3FixtureOpts {
+            page_hmac_key: Some(b"mindfall-test-page-hmac-key".to_vec()),
+            ..Default::default()
+        },
+    );
+    let page_ref = s3_capture(&mut fx);
+    let manifest = fx.pages.read_manifest(&page_ref).unwrap();
+    assert!(
+        manifest.manifest_hmac_hex.is_some(),
+        "a configured store key must sign schema-2 pages on publish"
+    );
+
+    // A signed page still restores.
+    let out = fx.rt.run_turn_with_hybrid_state(S3_Q).unwrap();
+    assert_eq!(out.final_answer.trim(), "restored answer");
+
+    // Tampering with the signed manifest fails closed before any /load.
+    let man_path = fx.pages.root().join(format!("{page_ref}.manifest.json"));
+    let mut man: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&man_path).unwrap()).unwrap();
+    man["policy_generation"] = serde_json::json!(99);
+    std::fs::write(&man_path, serde_json::to_vec(&man).unwrap()).unwrap();
+    let err = fx
+        .rt
+        .run_turn_with_hybrid_state(S3_Q)
+        .expect_err("a tampered signed manifest must fail closed")
+        .to_string();
+    assert!(
+        err.to_lowercase().contains("hmac") || err.contains("authentication"),
+        "{err}"
+    );
+    let loads = s3_requests(&fx.seen)
+        .iter()
+        .filter(|(f, _, _)| f.contains("/load"))
+        .count();
+    assert_eq!(loads, 1, "the tampered page must never reach /load");
+}
+
+#[test]
+fn s3_unsigned_schema2_page_fails_closed_when_a_key_is_configured() {
+    let mut fx = s3_fixture(s3_ok_cfg("cascade"), None);
+    let page_ref = s3_capture(&mut fx);
+    assert!(fx
+        .pages
+        .read_manifest(&page_ref)
+        .unwrap()
+        .manifest_hmac_hex
+        .is_none());
+    let err = fx
+        .pages
+        .load_verified_for_cartridge(&page_ref, Some(b"mindfall-test-page-hmac-key"))
+        .expect_err("an unsigned schema-2 manifest must fail closed when a key is configured");
+    assert!(err.to_string().contains("manifest_hmac_hex"), "{err}");
+}
+
+#[test]
+fn s3_hybrid_adapter_fingerprint_is_enforced_and_recorded() {
+    // No adapter loaded: the manifest records the all-zero envelope adapter fingerprint.
+    let mut fx = s3_fixture(s3_ok_cfg("cascade"), None);
+    let page_ref = s3_capture(&mut fx);
+    let manifest = fx.pages.read_manifest(&page_ref).unwrap();
+    assert_eq!(
+        manifest.adapter_fingerprint.as_deref(),
+        Some("00".repeat(32).as_str()),
+        "the manifest adapter fingerprint must be derived from the page envelope"
+    );
+
+    // A loaded adapter whose fingerprint disagrees with the page fails closed on capture.
+    let mut fx = s3_fixture_with(
+        s3_ok_cfg("cascade"),
+        S3FixtureOpts {
+            adapter_fp: Some("aa".repeat(32)),
+            ..Default::default()
+        },
+    );
+    fx.rt.backend_mut().ensure_capabilities_discovered();
+    let res = fx.rt.capture_hybrid_state_for_question(
+        S3_Q,
+        Some(S3_SYS_PROMPT),
+        None,
+        4096,
+        None,
+        None,
+        None,
+        &fx.pages,
+        None,
+    );
+    assert!(
+        res.is_err(),
+        "a page whose adapter_fp disagrees with the loaded adapter must fail closed"
+    );
+    assert!(fx.pages.list_manifest_refs().unwrap().is_empty());
+}
+
+#[test]
+fn s3_policy_generation_floor_is_enforced_and_explicit_targets_fail_closed() {
+    // Directory mode: a page below the enforced floor is skipped, never injected.
+    let mut fx = s3_fixture(s3_ok_cfg("cascade"), None);
+    s3_capture(&mut fx);
+    fx.rt.config_mut().min_policy_generation = 2;
+    let out = fx.rt.run_turn_with_hybrid_state(S3_Q).unwrap();
+    assert_eq!(out.final_answer.trim(), "restored answer");
+    s3_no_injection(&fx.seen);
+
+    // An explicit target below the floor is a hard error, never a silent fallback.
+    let mut fx = s3_fixture(s3_ok_cfg("cascade"), None);
+    let page_ref = s3_capture(&mut fx);
+    let mut rt = fx.rt;
+    rt = rt.with_kv_page_ref(Some(page_ref));
+    rt.config_mut().min_policy_generation = 2;
+    let err = rt
+        .run_turn_with_hybrid_state(S3_Q)
+        .expect_err("an explicit target below the policy floor must fail closed")
+        .to_string();
+    assert!(err.contains("policy_generation"), "{err}");
+}
+
+#[test]
+fn s3_run_turn_routes_into_hybrid_state_only_when_enabled() {
+    // Enabled: contract + advertised family + attached page store -> /load + restore.
+    let mut fx = s3_fixture(s3_ok_cfg("cascade"), None);
+    s3_capture(&mut fx);
+    let out = fx.rt.run_turn_with_hybrid_routing(S3_Q).unwrap();
+    assert_eq!(out.final_answer.trim(), "restored answer");
+    assert!(s3_requests(&fx.seen)
+        .iter()
+        .any(|(f, _, _)| f.contains("/load")));
+
+    // Disabled (no page store attached): Approach 1, never a hybrid /load.
+    let fx = s3_fixture(s3_ok_cfg("cascade"), None);
+    let mut rt = fx.rt;
+    rt = rt.with_kv_page_store(None);
+    let out = rt.run_turn_with_hybrid_routing(S3_Q).unwrap();
+    assert_eq!(out.final_answer.trim(), "restored answer");
+    assert!(
+        !s3_requests(&fx.seen)
+            .iter()
+            .any(|(f, _, _)| f.contains("/load")),
+        "without an attached page store the turn must stay on the Approach 1 path"
+    );
+}
+
+#[test]
+fn s3_composite_manifest_records_s316_metadata() {
+    let mut fx = s3_fixture(s3_ok_cfg("cascade"), None);
+    let page_ref = s3_capture(&mut fx);
+    let manifest = fx.pages.read_manifest(&page_ref).unwrap();
+    assert_eq!(manifest.source_byte_ranges.len(), 1);
+    assert!(manifest.source_byte_ranges[0].1 > 0);
+    assert!(!manifest.embedder_fingerprint.is_empty());
+    assert_eq!(manifest.layer_set, vec![0u16, 1, 2], "CHSP layer ids");
+    assert_eq!(manifest.shape, vec![8usize, 2, 64]);
+    assert_eq!(manifest.dtype, "f16");
+    assert_eq!(manifest.quantization, "none");
+    assert!(manifest.position_contract.contains("engine_post_rope"));
+    assert!(manifest.position_contract.contains("n_pos=8"));
+    assert_eq!(
+        manifest.valid_from_ts,
+        manifest.ordered_revisions[0].valid_from_ts
+    );
+    assert_eq!(
+        manifest.valid_to_ts,
+        manifest.ordered_revisions[0].valid_to_ts
+    );
+    assert_eq!(manifest.policy_generation, 1);
+    assert!(manifest.transaction_generation >= 1);
+}
+
+#[test]
+fn s3_max_hybrid_page_bytes_cap_applies_to_load() {
+    let mut fx = s3_fixture(s3_ok_cfg("cascade"), None);
+    let page_ref = s3_capture(&mut fx);
+    let lat = std::fs::read(fx.pages.root().join(format!("{page_ref}.lat"))).unwrap();
+    let mut backend = fx.rt.backend().clone().with_max_hybrid_page_bytes(64);
+    let err = backend
+        .load_hybrid_state(
+            mindfall::hybrid_state_page::HybridFamily::Cascade,
+            &lat,
+            "mf_t1",
+            None,
+        )
+        .expect_err("a page above the configured transport cap must fail closed on load");
+    assert!(err.to_string().contains("cap"), "{err}");
+}
+
+#[test]
+fn s3_capture_rejects_mismatched_hybrid_model_header() {
+    let mut cfg = s3_ok_cfg("cascade");
+    cfg.capture_mode = 7;
+    let mut fx = s3_fixture(cfg, None);
+    fx.rt.backend_mut().ensure_capabilities_discovered();
+    let err = fx
+        .rt
+        .capture_hybrid_state_for_question(
+            S3_Q,
+            Some(S3_SYS_PROMPT),
+            None,
+            4096,
+            None,
+            None,
+            None,
+            &fx.pages,
+            None,
+        )
+        .expect_err("a mismatched X-TriPi-Hybrid-Model header must fail closed")
+        .to_string();
+    assert!(err.contains("X-TriPi-Hybrid-Model"), "{err}");
+    assert!(fx.pages.list_manifest_refs().unwrap().is_empty());
+}
+
+#[test]
+fn s3_cli_prompt_turn_routes_into_hybrid_state() {
+    let mut fx = s3_fixture(s3_ok_cfg("cascade"), None);
+    s3_capture(&mut fx);
+    let db = fx._dir.path().join("db");
+    let pages_dir = fx.pages.root().to_path_buf();
+    let contract = fx.contract_path.clone();
+    let port = fx.port;
+    let seen = Arc::clone(&fx.seen);
+    // Release the in-process store handles before the binary opens the same directory.
+    drop(fx.rt);
+    drop(fx.store);
+    drop(fx.pages);
+
+    let bin = env!("CARGO_BIN_EXE_mindfall_runtime");
+    let out = std::process::Command::new(bin)
+        .args([
+            "--db",
+            db.to_str().unwrap(),
+            "--kv-page-dir",
+            pages_dir.to_str().unwrap(),
+            "--tripi-server",
+            &format!("127.0.0.1:{port}"),
+            "--family-contract",
+            contract.to_str().unwrap(),
+            "--prompt",
+            S3_Q,
+            "--allow-hash-embedder",
+            "--dim",
+            "32",
+            "--allow-embedder-migrate",
+            "--now-ns",
+            "1000",
+            "--max-hybrid-page-bytes",
+            "8388608",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert!(stdout.contains("restored answer"), "stdout: {stdout}");
+    let reqs = s3_requests(&seen);
+    assert!(
+        reqs.iter()
+            .any(|(f, _, _)| f.contains("/v1/hybridstate/cascade/load")),
+        "the shipped CLI prompt path must load the hybrid page: {:?}",
+        reqs.iter().map(|(f, _, _)| f.clone()).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn s3_capture_context_budget_gate_is_live() {
+    let mut fx = s3_fixture(s3_ok_cfg("cascade"), None);
+    fx.rt.backend_mut().ensure_capabilities_discovered();
+    // n_pos (8) + continuation (0) + generation (4096) exceeds min(tmax, ctx) = 4096.
+    let err = fx
+        .rt
+        .capture_hybrid_state_for_question(
+            S3_Q,
+            Some(S3_SYS_PROMPT),
+            None,
+            4096,
+            Some(0),
+            Some(4096),
+            None,
+            &fx.pages,
+            None,
+        )
+        .expect_err("an over-budget capture must fail closed")
+        .to_string();
+    assert!(err.contains("budget"), "{err}");
+    assert!(fx.pages.list_manifest_refs().unwrap().is_empty());
+
+    // A budget that fits still publishes.
+    let published = fx.rt.capture_hybrid_state_for_question(
+        S3_Q,
+        Some(S3_SYS_PROMPT),
+        None,
+        4096,
+        Some(0),
+        Some(16),
+        None,
+        &fx.pages,
+        None,
+    );
+    assert!(published.is_ok(), "an in-budget capture must publish");
+}
+
+#[test]
+fn s3_cli_capture_enforces_the_context_budget_gate() {
+    let fx = s3_fixture(s3_ok_cfg("cascade"), None);
+    let db = fx._dir.path().join("db");
+    let pages_dir = fx.pages.root().to_path_buf();
+    let contract = fx.contract_path.clone();
+    let port = fx.port;
+    drop(fx.rt);
+    drop(fx.store);
+    drop(fx.pages);
+
+    let bin = env!("CARGO_BIN_EXE_mindfall_runtime");
+    let out = std::process::Command::new(bin)
+        .args([
+            "--db",
+            db.to_str().unwrap(),
+            "--kv-page-dir",
+            pages_dir.to_str().unwrap(),
+            "--tripi-server",
+            &format!("127.0.0.1:{port}"),
+            "--family-contract",
+            contract.to_str().unwrap(),
+            "--prompt",
+            S3_Q,
+            "--capture-hybrid-state",
+            "--max-tokens",
+            "4096",
+            "--n-ctx",
+            "4096",
+            "--allow-hash-embedder",
+            "--dim",
+            "32",
+            "--allow-embedder-migrate",
+            "--now-ns",
+            "1000",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "stdout: {stdout} stderr: {stderr}"
+    );
+    assert!(stderr.contains("budget"), "{stderr}");
+    let refs = mindfall::memory_page::MemoryPageStore::open(&pages_dir)
+        .unwrap()
+        .list_manifest_refs()
+        .unwrap();
+    assert!(
+        refs.is_empty(),
+        "an over-budget capture must never publish: {refs:?}"
+    );
 }

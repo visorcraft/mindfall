@@ -1,0 +1,521 @@
+//! Model-family registry and serving-contract loader (S1).
+//!
+//! The registry owns architecture recognition and family-level request semantics.
+//! It does not duplicate tokenizer IDs and does not reimplement TriPi chat templates.
+
+use std::path::Path;
+
+use crate::error::{MindfallError, Result};
+
+/// Control-span stop sequence that every Approach 1 turn must keep.
+pub const MEM_QUERY_STOP: &str = "</mem_query>";
+
+/// Bolt inline `/v1/completions` stop list, preserved byte-for-byte.
+pub const BOLT_INLINE_COMPLETIONS_STOP: [&str; 4] =
+    ["</mem_query>", "<turn|>", "<eos>", "<|im_end|>"];
+
+/// Supported Mindfall model families.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModelFamily {
+    /// Bolt E4B (`gemma4`) — the unchanged default edge model.
+    Bolt,
+    /// Cascade 3 (`nemotron_h`, `nemotron_h_moe`).
+    Cascade3,
+    /// Qwen4 (`qwen4exp`).
+    Qwen4,
+}
+
+impl ModelFamily {
+    /// Resolve a family from a `/health` (or serving-contract) `arch` string.
+    ///
+    /// Fails closed on any unknown architecture: there is no fall-through to the
+    /// Gemma-4 inline continuation path.
+    pub fn from_arch(arch: &str) -> Result<Self> {
+        let normalized = arch.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "gemma4" => Ok(ModelFamily::Bolt),
+            "nemotron_h" | "nemotron_h_moe" => Ok(ModelFamily::Cascade3),
+            "qwen4exp" => Ok(ModelFamily::Qwen4),
+            "qwen4" => Err(MindfallError::Validation(
+                "arch 'qwen4' is not a recognized Mindfall arch string; the Qwen4 backbone arch is 'qwen4exp'"
+                    .to_string(),
+            )),
+            other => Err(MindfallError::Validation(format!(
+                "unknown architecture '{other}'; failing closed (no Gemma-4 inline continuation fall-through)"
+            ))),
+        }
+    }
+
+    /// Resolve a family from the serving-contract `family` field.
+    pub fn from_contract_family(family: &str) -> Result<Self> {
+        match family.trim() {
+            "bolt" => Ok(ModelFamily::Bolt),
+            "cascade3" => Ok(ModelFamily::Cascade3),
+            "qwen4" => Ok(ModelFamily::Qwen4),
+            other => Err(MindfallError::Validation(format!(
+                "unknown family-contract family '{other}' (expected bolt, cascade3, or qwen4)"
+            ))),
+        }
+    }
+
+    /// Stable family label used by the serving contract.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ModelFamily::Bolt => "bolt",
+            ModelFamily::Cascade3 => "cascade3",
+            ModelFamily::Qwen4 => "qwen4",
+        }
+    }
+
+    /// Arch strings owned by this family.
+    pub fn arch_strings(&self) -> &'static [&'static str] {
+        match self {
+            ModelFamily::Bolt => &["gemma4"],
+            ModelFamily::Cascade3 => &["nemotron_h", "nemotron_h_moe"],
+            ModelFamily::Qwen4 => &["qwen4exp"],
+        }
+    }
+
+    /// Whether a turn on this family requires `--family-contract`.
+    pub fn requires_family_contract(&self) -> bool {
+        !matches!(self, ModelFamily::Bolt)
+    }
+
+    /// Whether Bolt MongrelKV v1/v2 staging is permitted on this family.
+    pub fn allows_mongrel_kv_staging(&self) -> bool {
+        matches!(self, ModelFamily::Bolt)
+    }
+
+    /// Bolt chat stop list, preserved byte-for-byte.
+    pub fn bolt_chat_stop_sequences() -> Vec<String> {
+        vec![MEM_QUERY_STOP.to_string()]
+    }
+
+    /// Bolt inline `/v1/completions` stop list, preserved byte-for-byte.
+    pub fn bolt_inline_completions_stop_sequences() -> Vec<String> {
+        BOLT_INLINE_COMPLETIONS_STOP
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    }
+}
+
+/// One recorded prompt-matrix row of the serving contract.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct PromptMatrixEntry {
+    /// Matrix row name (e.g. `user_thinking_off`).
+    pub name: String,
+    /// SHA-256 of the recorded rendered prompt bytes.
+    pub sha256: String,
+    /// Path of the recorded rendered UTF-8 bytes.
+    pub utf8_path: String,
+}
+
+/// Recorded live TriPi serving contract for one family (`--family-contract`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct FamilyContract {
+    /// Family label (`bolt`, `cascade3`, `qwen4`).
+    pub family: String,
+    /// Served architecture string.
+    pub arch: String,
+    /// TriPi `VERSION` that recorded this contract.
+    pub tripi_version: String,
+    /// SHA-256 of the served GGUF bytes.
+    pub gguf_sha256: String,
+    /// SHA-256 of the census tokenizer.
+    pub tokenizer_sha256: String,
+    /// Recorded live renderer label.
+    pub renderer: String,
+    /// Whether the live renderer is Jinja-based.
+    pub use_jinja: bool,
+    /// Thinking flag recorded by the live path (must be `false`).
+    pub enable_thinking: bool,
+    /// Optional recorded reasoning effort (`"off"` only for `qwen4exp`).
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// Recorded evidence/question separator sentinel.
+    pub separator: String,
+    /// Full GGUF SHA-256 model fingerprint.
+    pub model_fingerprint: String,
+    /// Census tokenizer SHA-256 fingerprint.
+    pub tokenizer_fingerprint: String,
+    /// Existing TriPi fast `model_fp`.
+    pub tripi_model_fp: String,
+    /// Measured hybrid page size; stays `0` until the census records it.
+    pub max_hybrid_page_bytes: u64,
+    /// Recorded live renderer digest.
+    pub renderer_digest: String,
+    /// Whether user content is copied verbatim by the live renderer.
+    pub user_content_verbatim: bool,
+    /// Tokenizer `add_special` policy.
+    pub add_special: bool,
+    /// Renderer `add_generation_prompt` policy.
+    pub add_generation_prompt: bool,
+    /// Optional recorded system prompt.
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    /// Recorded stop list (must include `</mem_query>`).
+    pub stop: Vec<String>,
+    /// Recorded thinking-off assistant prefix bytes.
+    pub assistant_prefix_utf8: String,
+    /// SHA-256 of `assistant_prefix_utf8`.
+    pub assistant_prefix_sha256: String,
+    /// SHA-256 of the recorded live `assistant_prefill` continuation bytes.
+    pub continuation_sha256: String,
+    /// Recorded prompt matrix.
+    pub prompt_matrix: Vec<PromptMatrixEntry>,
+}
+
+impl FamilyContract {
+    /// Load and validate a serving contract from disk.
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            MindfallError::Validation(format!(
+                "family contract '{}' could not be read: {e}",
+                path.display()
+            ))
+        })?;
+        Self::from_json_str(&raw)
+    }
+
+    /// Parse and validate a serving contract from JSON text.
+    pub fn from_json_str(raw: &str) -> Result<Self> {
+        let contract: FamilyContract = serde_json::from_str(raw)
+            .map_err(|e| MindfallError::Validation(format!("invalid family contract JSON: {e}")))?;
+        contract.validate()?;
+        Ok(contract)
+    }
+
+    /// Validate every fail-closed rule of the serving contract.
+    pub fn validate(&self) -> Result<()> {
+        let required: [(&str, &str); 14] = [
+            ("family", &self.family),
+            ("arch", &self.arch),
+            ("tripi_version", &self.tripi_version),
+            ("gguf_sha256", &self.gguf_sha256),
+            ("tokenizer_sha256", &self.tokenizer_sha256),
+            ("renderer", &self.renderer),
+            ("separator", &self.separator),
+            ("model_fingerprint", &self.model_fingerprint),
+            ("tokenizer_fingerprint", &self.tokenizer_fingerprint),
+            ("tripi_model_fp", &self.tripi_model_fp),
+            ("renderer_digest", &self.renderer_digest),
+            ("assistant_prefix_utf8", &self.assistant_prefix_utf8),
+            ("assistant_prefix_sha256", &self.assistant_prefix_sha256),
+            ("continuation_sha256", &self.continuation_sha256),
+        ];
+        for (field, value) in required {
+            if value.trim().is_empty() {
+                return Err(MindfallError::Validation(format!(
+                    "family contract field '{field}' must be a non-empty string"
+                )));
+            }
+        }
+
+        if self.enable_thinking {
+            return Err(MindfallError::Validation(
+                "family contract field 'enable_thinking' must be false (thinking-off serving contract)"
+                    .into(),
+            ));
+        }
+
+        if self.separator == "\n\n" {
+            return Err(MindfallError::Validation(
+                "family contract separator \"\\n\\n\" is not legal: sanitize_evidence_body leaves blank lines unchanged"
+                    .into(),
+            ));
+        }
+
+        if self.stop.is_empty() {
+            return Err(MindfallError::Validation(
+                "family contract field 'stop' must be non-empty".into(),
+            ));
+        }
+        if self.stop.iter().any(|s| s.is_empty()) {
+            return Err(MindfallError::Validation(
+                "family contract field 'stop' must not contain empty entries".into(),
+            ));
+        }
+        if !self.stop.iter().any(|s| s == MEM_QUERY_STOP) {
+            return Err(MindfallError::Validation(format!(
+                "family contract field 'stop' must include '{MEM_QUERY_STOP}'"
+            )));
+        }
+
+        if self.prompt_matrix.is_empty() {
+            return Err(MindfallError::Validation(
+                "family contract field 'prompt_matrix' must be non-empty".into(),
+            ));
+        }
+        for entry in &self.prompt_matrix {
+            for (field, value) in [
+                ("name", &entry.name),
+                ("sha256", &entry.sha256),
+                ("utf8_path", &entry.utf8_path),
+            ] {
+                if value.trim().is_empty() {
+                    return Err(MindfallError::Validation(format!(
+                        "family contract prompt_matrix entry field '{field}' must be a non-empty string"
+                    )));
+                }
+            }
+        }
+
+        let family = ModelFamily::from_contract_family(&self.family)?;
+        let arch_family = ModelFamily::from_arch(&self.arch)?;
+        if family != arch_family {
+            return Err(MindfallError::Validation(format!(
+                "family contract arch '{}' maps to family '{}' but family field is '{}'",
+                self.arch,
+                arch_family.as_str(),
+                family.as_str()
+            )));
+        }
+
+        if family == ModelFamily::Qwen4 {
+            if let Some(effort) = self.reasoning_effort.as_deref() {
+                if effort != "off" {
+                    return Err(MindfallError::Validation(format!(
+                        "family contract reasoning_effort must be \"off\" for qwen4exp (got '{effort}')"
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Family resolved from the contract `family` field.
+    pub fn family(&self) -> Result<ModelFamily> {
+        ModelFamily::from_contract_family(&self.family)
+    }
+
+    /// Served arch string.
+    pub fn arch(&self) -> &str {
+        &self.arch
+    }
+
+    /// Recorded live renderer digest.
+    pub fn renderer_digest(&self) -> &str {
+        &self.renderer_digest
+    }
+
+    /// Recorded stop list (starting point for Cascade 3 / Qwen4 chat stops).
+    pub fn stop_sequences(&self) -> &[String] {
+        &self.stop
+    }
+
+    /// Recorded reasoning effort, if any.
+    pub fn reasoning_effort(&self) -> Option<&str> {
+        self.reasoning_effort.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_contract_json(family: &str, arch: &str) -> String {
+        serde_json::json!({
+            "family": family,
+            "arch": arch,
+            "tripi_version": "1.16.2",
+            "gguf_sha256": "gguf-sha",
+            "tokenizer_sha256": "tok-sha",
+            "renderer": "qwen4-builtin",
+            "use_jinja": false,
+            "enable_thinking": false,
+            "reasoning_effort": null,
+            "separator": "\u{241f}MINDFALL-SPLIT\u{241f}",
+            "model_fingerprint": "model-fp",
+            "tokenizer_fingerprint": "tokenizer-fp",
+            "tripi_model_fp": "tripi-fast-fp",
+            "max_hybrid_page_bytes": 0,
+            "renderer_digest": "renderer-digest-1",
+            "user_content_verbatim": true,
+            "add_special": false,
+            "add_generation_prompt": true,
+            "system_prompt": null,
+            "stop": ["</mem_query>", "<|im_end|>"],
+            "assistant_prefix_utf8": "<|im_start|>assistant\n",
+            "assistant_prefix_sha256": "prefix-sha",
+            "continuation_sha256": "continuation-sha",
+            "prompt_matrix": [
+                {"name": "user_thinking_off", "sha256": "a", "utf8_path": "/tmp/a.txt"},
+                {"name": "assistant_prefill", "sha256": "b", "utf8_path": "/tmp/b.txt"}
+            ]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn registry_recognizes_bolt_cascade_and_qwen4_archs() {
+        assert_eq!(ModelFamily::from_arch("gemma4").unwrap(), ModelFamily::Bolt);
+        assert_eq!(
+            ModelFamily::from_arch("nemotron_h").unwrap(),
+            ModelFamily::Cascade3
+        );
+        assert_eq!(
+            ModelFamily::from_arch("nemotron_h_moe").unwrap(),
+            ModelFamily::Cascade3
+        );
+        assert_eq!(
+            ModelFamily::from_arch("qwen4exp").unwrap(),
+            ModelFamily::Qwen4
+        );
+        assert!(!ModelFamily::Bolt.requires_family_contract());
+        assert!(ModelFamily::Cascade3.requires_family_contract());
+        assert!(ModelFamily::Qwen4.requires_family_contract());
+        assert!(ModelFamily::Bolt.allows_mongrel_kv_staging());
+        assert!(!ModelFamily::Cascade3.allows_mongrel_kv_staging());
+        assert!(!ModelFamily::Qwen4.allows_mongrel_kv_staging());
+    }
+
+    #[test]
+    fn registry_rejects_qwen4_arch_string_and_unknown_archs() {
+        let err = ModelFamily::from_arch("qwen4").unwrap_err();
+        assert!(err.to_string().contains("qwen4exp"));
+        for arch in ["", "unknown_arch", "gemma3n", "llama3", "qwen3"] {
+            assert!(
+                ModelFamily::from_arch(arch).is_err(),
+                "arch '{arch}' must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn bolt_stop_lists_are_preserved_byte_for_byte() {
+        assert_eq!(
+            ModelFamily::bolt_chat_stop_sequences(),
+            vec!["</mem_query>".to_string()]
+        );
+        assert_eq!(
+            ModelFamily::bolt_inline_completions_stop_sequences(),
+            vec![
+                "</mem_query>".to_string(),
+                "<turn|>".to_string(),
+                "<eos>".to_string(),
+                "<|im_end|>".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn contract_loads_and_validates_for_cascade_and_qwen4() {
+        let cascade =
+            FamilyContract::from_json_str(&valid_contract_json("cascade3", "nemotron_h_moe"))
+                .unwrap();
+        assert_eq!(cascade.family().unwrap(), ModelFamily::Cascade3);
+        assert_eq!(cascade.arch(), "nemotron_h_moe");
+        assert_eq!(cascade.renderer_digest(), "renderer-digest-1");
+        assert_eq!(cascade.stop_sequences().len(), 2);
+        assert!(cascade
+            .stop_sequences()
+            .contains(&MEM_QUERY_STOP.to_string()));
+
+        let qwen =
+            FamilyContract::from_json_str(&valid_contract_json("qwen4", "qwen4exp")).unwrap();
+        assert_eq!(qwen.family().unwrap(), ModelFamily::Qwen4);
+        assert_eq!(qwen.reasoning_effort(), None);
+    }
+
+    #[test]
+    fn contract_rejects_blank_line_separator() {
+        let mut v: serde_json::Value =
+            serde_json::from_str(&valid_contract_json("cascade3", "nemotron_h_moe")).unwrap();
+        v["separator"] = serde_json::json!("\n\n");
+        let err = FamilyContract::from_json_str(&v.to_string()).unwrap_err();
+        assert!(err.to_string().contains("separator"));
+    }
+
+    #[test]
+    fn contract_rejects_empty_separator() {
+        let mut v: serde_json::Value =
+            serde_json::from_str(&valid_contract_json("qwen4", "qwen4exp")).unwrap();
+        v["separator"] = serde_json::json!("   ");
+        assert!(FamilyContract::from_json_str(&v.to_string()).is_err());
+    }
+
+    #[test]
+    fn contract_rejects_enable_thinking_true() {
+        let mut v: serde_json::Value =
+            serde_json::from_str(&valid_contract_json("qwen4", "qwen4exp")).unwrap();
+        v["enable_thinking"] = serde_json::json!(true);
+        let err = FamilyContract::from_json_str(&v.to_string()).unwrap_err();
+        assert!(err.to_string().contains("enable_thinking"));
+    }
+
+    #[test]
+    fn contract_rejects_missing_required_fields() {
+        for field in [
+            "family",
+            "arch",
+            "tripi_version",
+            "gguf_sha256",
+            "tokenizer_sha256",
+            "renderer",
+            "separator",
+            "model_fingerprint",
+            "tokenizer_fingerprint",
+            "tripi_model_fp",
+            "renderer_digest",
+            "assistant_prefix_utf8",
+            "assistant_prefix_sha256",
+            "continuation_sha256",
+            "stop",
+            "prompt_matrix",
+        ] {
+            let mut v: serde_json::Value =
+                serde_json::from_str(&valid_contract_json("cascade3", "nemotron_h_moe")).unwrap();
+            v.as_object_mut().unwrap().remove(field);
+            assert!(
+                FamilyContract::from_json_str(&v.to_string()).is_err(),
+                "missing field '{field}' must be rejected"
+            );
+        }
+        // Empty required string values fail closed too.
+        let mut v: serde_json::Value =
+            serde_json::from_str(&valid_contract_json("cascade3", "nemotron_h_moe")).unwrap();
+        v["renderer_digest"] = serde_json::json!("");
+        assert!(FamilyContract::from_json_str(&v.to_string()).is_err());
+    }
+
+    #[test]
+    fn contract_rejects_stop_without_mem_query() {
+        let mut v: serde_json::Value =
+            serde_json::from_str(&valid_contract_json("cascade3", "nemotron_h_moe")).unwrap();
+        v["stop"] = serde_json::json!(["<|im_end|>"]);
+        let err = FamilyContract::from_json_str(&v.to_string()).unwrap_err();
+        assert!(err.to_string().contains("</mem_query>"));
+
+        v["stop"] = serde_json::json!([]);
+        assert!(FamilyContract::from_json_str(&v.to_string()).is_err());
+    }
+
+    #[test]
+    fn contract_rejects_arch_family_mismatch() {
+        let err = FamilyContract::from_json_str(&valid_contract_json("cascade3", "qwen4exp"))
+            .unwrap_err();
+        assert!(err.to_string().contains("maps to family"));
+        assert!(FamilyContract::from_json_str(&valid_contract_json("qwen4", "qwen4")).is_err());
+    }
+
+    #[test]
+    fn contract_rejects_conflicting_qwen4_reasoning_effort() {
+        let mut v: serde_json::Value =
+            serde_json::from_str(&valid_contract_json("qwen4", "qwen4exp")).unwrap();
+        v["reasoning_effort"] = serde_json::json!("high");
+        let err = FamilyContract::from_json_str(&v.to_string()).unwrap_err();
+        assert!(err.to_string().contains("reasoning_effort"));
+
+        v["reasoning_effort"] = serde_json::json!("off");
+        let ok = FamilyContract::from_json_str(&v.to_string()).unwrap();
+        assert_eq!(ok.reasoning_effort(), Some("off"));
+    }
+
+    #[test]
+    fn contract_load_fails_closed_on_missing_file() {
+        let err = FamilyContract::load(Path::new("/nonexistent/family-contract.json")).unwrap_err();
+        assert!(err.to_string().contains("could not be read"));
+    }
+}
