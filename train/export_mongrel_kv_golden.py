@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Canonical `MKKV` v1/v2 binary MongrelKV page encoder/decoder & cross-language golden exporter.
+"""Canonical `MongrelKV` v1/v2 binary MongrelKV page encoder/decoder & cross-language golden exporter.
 
 Matches `src/memory_page.rs` byte-for-byte:
-- Fixed 20-byte LE header: `<4sHBBHHIHH` (`MKKV`, version=1|2, scope_id, quant_id,
+- Fixed 20-byte LE header: `<4sHBBHHIHH` (`MongrelKV`, version=1|2, scope_id, quant_id,
   group_size, n_kv_heads, n_tokens, n_layers, flags=0).
-- `MKKV` v1: `quant_id` in `{0=bf16, 1=int8_g32, 2=int4_g32}`, per-layer descriptor
+- `MongrelKV` v1: `quant_id` in `{0=bf16, 1=int8_g32, 2=int4_g32}`, per-layer descriptor
   (22 bytes LE, `<HHBBIIII`: `layer_id, head_dim, is_global, reserved=0, k_len,
   v_len, ks_len, vs_len`).
-- `MKKV` v2 (mixed per-layer precision): `version=2`, header `quant_id=0xFF`,
+- `MongrelKV` v2 (mixed per-layer precision): `version=2`, header `quant_id=0xFF`,
   `group_size=0`, per-layer descriptor (24 bytes LE, `<HHBBBBIIII`: `layer_idx,
   head_dim, layer_quant_id, layer_group_size, reserved0=0, reserved1=0, k_len,
   v_len, ks_len, vs_len`). Note that v2 `layer_quant_id` uses `1=bf16, 2=int8_g32,
@@ -31,17 +31,17 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-MKKV_MAGIC = b"MKKV"
-MKKV_VERSION = 1
-MKKV_VERSION_V2 = 2
-MKKV_QUANT_MIXED_V2 = 0xFF
-MAX_MKKV_BLOB_BYTES = 256 * 1024 * 1024
-MKKV_HEADER_FMT = "<4sHBBHHIHH"
-MKKV_HEADER_BYTES = struct.calcsize(MKKV_HEADER_FMT)  # 20
-MKKV_LAYER_DESC_FMT = "<HHBBIIII"
-MKKV_LAYER_DESC_BYTES = struct.calcsize(MKKV_LAYER_DESC_FMT)  # 22
-MKKV_V2_LAYER_DESC_FMT = "<HHBBBBIIII"
-MKKV_V2_LAYER_DESC_BYTES = struct.calcsize(MKKV_V2_LAYER_DESC_FMT)  # 24
+MONGREL_KV_MAGIC = b"MKKV"  # TriPi v1.16.2 wire-protocol literal (4-byte binary header magic).
+MONGREL_KV_VERSION = 1
+MONGREL_KV_VERSION_V2 = 2
+MONGREL_KV_QUANT_MIXED_V2 = 0xFF
+MAX_MONGREL_KV_BLOB_BYTES = 256 * 1024 * 1024
+MONGREL_KV_HEADER_FMT = "<4sHBBHHIHH"
+MONGREL_KV_HEADER_BYTES = struct.calcsize(MONGREL_KV_HEADER_FMT)  # 20
+MONGREL_KV_LAYER_DESC_FMT = "<HHBBIIII"
+MONGREL_KV_LAYER_DESC_BYTES = struct.calcsize(MONGREL_KV_LAYER_DESC_FMT)  # 22
+MONGREL_KV_V2_LAYER_DESC_FMT = "<HHBBBBIIII"
+MONGREL_KV_V2_LAYER_DESC_BYTES = struct.calcsize(MONGREL_KV_V2_LAYER_DESC_FMT)  # 24
 BOLT_KV_HEADS = 2
 
 GLOBAL_LAYERS = frozenset({5, 11, 17, 23, 29, 35, 41})
@@ -76,7 +76,7 @@ QUANT_TO_WIRE_ID: Dict[str, int] = {
 }
 WIRE_ID_TO_QUANT: Dict[int, str] = {v: k for k, v in QUANT_TO_WIRE_ID.items()}
 
-# MKKV v2 per-layer descriptor quant IDs are intentionally 1/2/3 (so 0 fails closed).
+# MongrelKV v2 per-layer descriptor quant IDs are intentionally 1/2/3 (so 0 fails closed).
 V2_QUANT_TO_WIRE_ID: Dict[str, int] = {
     "bf16": 1,
     "int8_g32": 2,
@@ -205,7 +205,7 @@ def unpack_quantized_tensor(
     raise ValueError(f"Unsupported quant kind: {quant}")
 
 
-def encode_mkkv_v1(
+def encode_mongrel_kv_v1(
     *,
     scope: str,
     quant: str,
@@ -213,7 +213,7 @@ def encode_mkkv_v1(
     layers_kv: Dict[int, Tuple[np.ndarray, np.ndarray]],
     n_kv_heads: int = BOLT_KV_HEADS,
 ) -> bytes:
-    """Encode layer KV dict `{layer_id: (k_arr, v_arr)}` into `MKKV` v1 bytes.
+    """Encode layer KV dict `{layer_id: (k_arr, v_arr)}` into `MongrelKV` v1 bytes.
 
     Each `k_arr`/`v_arr` has shape `(n_tokens, n_kv_heads, head_dim)`.
     """
@@ -231,9 +231,9 @@ def encode_mkkv_v1(
     out = bytearray()
     out.extend(
         struct.pack(
-            MKKV_HEADER_FMT,
-            MKKV_MAGIC,
-            MKKV_VERSION,
+            MONGREL_KV_HEADER_FMT,
+            MONGREL_KV_MAGIC,
+            MONGREL_KV_VERSION,
             SCOPE_TO_WIRE_ID[scope],
             QUANT_TO_WIRE_ID[quant],
             gs,
@@ -258,7 +258,7 @@ def encode_mkkv_v1(
         v_data, v_scales = pack_quantized_tensor(v_arr, quant)
         out.extend(
             struct.pack(
-                MKKV_LAYER_DESC_FMT,
+                MONGREL_KV_LAYER_DESC_FMT,
                 lid,
                 exp_hd,
                 1 if is_glob else 0,
@@ -273,26 +273,26 @@ def encode_mkkv_v1(
         out.extend(v_data)
         out.extend(k_scales)
         out.extend(v_scales)
-        if len(out) > MAX_MKKV_BLOB_BYTES:
-            raise ValueError(f"MKKV encoded blob exceeds {MAX_MKKV_BLOB_BYTES} bytes")
+        if len(out) > MAX_MONGREL_KV_BLOB_BYTES:
+            raise ValueError(f"MongrelKV encoded blob exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes")
     return bytes(out)
 
 
-def decode_mkkv_v1(blob: bytes) -> Dict[str, Any]:
-    """Decode and validate an `MKKV` v1 binary payload into float32 numpy arrays."""
-    if len(blob) > MAX_MKKV_BLOB_BYTES:
-        raise ValueError(f"MKKV blob length {len(blob)} exceeds {MAX_MKKV_BLOB_BYTES} bytes")
-    if len(blob) < MKKV_HEADER_BYTES:
-        raise ValueError("MKKV blob truncated before header")
+def decode_mongrel_kv_v1(blob: bytes) -> Dict[str, Any]:
+    """Decode and validate an `MongrelKV` v1 binary payload into float32 numpy arrays."""
+    if len(blob) > MAX_MONGREL_KV_BLOB_BYTES:
+        raise ValueError(f"MongrelKV blob length {len(blob)} exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes")
+    if len(blob) < MONGREL_KV_HEADER_BYTES:
+        raise ValueError("MongrelKV blob truncated before header")
     magic, ver, scope_id, quant_id, gs, n_kv_heads, n_tokens, n_layers, flags = struct.unpack_from(
-        MKKV_HEADER_FMT, blob, 0
+        MONGREL_KV_HEADER_FMT, blob, 0
     )
-    if magic != MKKV_MAGIC:
-        raise ValueError(f"Invalid MKKV magic: {magic!r}")
-    if ver != MKKV_VERSION:
-        raise ValueError(f"Unsupported MKKV version: {ver}")
+    if magic != MONGREL_KV_MAGIC:
+        raise ValueError(f"Invalid MongrelKV magic: {magic!r}")
+    if ver != MONGREL_KV_VERSION:
+        raise ValueError(f"Unsupported MongrelKV version: {ver}")
     if flags != 0:
-        raise ValueError(f"Unsupported non-zero MKKV flags: {flags}")
+        raise ValueError(f"Unsupported non-zero MongrelKV flags: {flags}")
     if scope_id not in WIRE_ID_TO_SCOPE:
         raise ValueError(f"Unknown scope_id: {scope_id}")
     if quant_id not in WIRE_ID_TO_QUANT:
@@ -307,15 +307,15 @@ def decode_mkkv_v1(blob: bytes) -> Dict[str, Any]:
     if n_tokens == 0 or n_kv_heads != BOLT_KV_HEADS:
         raise ValueError(f"Invalid geometry n_tokens={n_tokens}, n_kv_heads={n_kv_heads}")
 
-    pos = MKKV_HEADER_BYTES
+    pos = MONGREL_KV_HEADER_BYTES
     layers: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
     for exp_lid in exp_layers:
-        if pos + MKKV_LAYER_DESC_BYTES > len(blob):
-            raise ValueError("Truncated MKKV layer descriptor")
+        if pos + MONGREL_KV_LAYER_DESC_BYTES > len(blob):
+            raise ValueError("Truncated MongrelKV layer descriptor")
         lid, hd, is_glob, res, k_len, v_len, ks_len, vs_len = struct.unpack_from(
-            MKKV_LAYER_DESC_FMT, blob, pos
+            MONGREL_KV_LAYER_DESC_FMT, blob, pos
         )
-        pos += MKKV_LAYER_DESC_BYTES
+        pos += MONGREL_KV_LAYER_DESC_BYTES
         if lid != exp_lid or res != 0:
             raise ValueError(f"Unexpected layer descriptor lid={lid} (exp {exp_lid}), res={res}")
         exp_glob = 1 if exp_lid in GLOBAL_LAYERS else 0
@@ -325,15 +325,15 @@ def decode_mkkv_v1(blob: bytes) -> Dict[str, Any]:
         exp_data_len, exp_scales_len = _expected_layer_lengths(quant, n_tokens, n_kv_heads, hd)
         if k_len != exp_data_len or v_len != exp_data_len:
             raise ValueError(
-                f"MKKV layer {lid} k/v byte length ({k_len}/{v_len}) != expected {exp_data_len}"
+                f"MongrelKV layer {lid} k/v byte length ({k_len}/{v_len}) != expected {exp_data_len}"
             )
         if ks_len != exp_scales_len or vs_len != exp_scales_len:
             raise ValueError(
-                f"MKKV layer {lid} k/v scale byte length ({ks_len}/{vs_len}) != expected {exp_scales_len}"
+                f"MongrelKV layer {lid} k/v scale byte length ({ks_len}/{vs_len}) != expected {exp_scales_len}"
             )
         need = k_len + v_len + ks_len + vs_len
         if pos + need > len(blob):
-            raise ValueError(f"Truncated MKKV layer {lid} payload")
+            raise ValueError(f"Truncated MongrelKV layer {lid} payload")
         k_data = blob[pos : pos + k_len]; pos += k_len
         v_data = blob[pos : pos + v_len]; pos += v_len
         k_sc = blob[pos : pos + ks_len]; pos += ks_len
@@ -344,7 +344,7 @@ def decode_mkkv_v1(blob: bytes) -> Dict[str, Any]:
             unpack_quantized_tensor(v_data, v_sc, quant, shape),
         )
     if pos != len(blob):
-        raise ValueError(f"MKKV trailing bytes: {len(blob) - pos}")
+        raise ValueError(f"MongrelKV trailing bytes: {len(blob) - pos}")
     return {
         "scope": scope,
         "quant": quant,
@@ -355,7 +355,7 @@ def decode_mkkv_v1(blob: bytes) -> Dict[str, Any]:
     }
 
 
-def encode_mkkv_v2(
+def encode_mongrel_kv_v2(
     *,
     scope: str,
     n_tokens: int,
@@ -363,7 +363,7 @@ def encode_mkkv_v2(
     layer_quants: Dict[int, str],
     n_kv_heads: int = BOLT_KV_HEADS,
 ) -> bytes:
-    """Encode mixed per-layer precision KV dict into canonical `MKKV` v2 bytes.
+    """Encode mixed per-layer precision KV dict into canonical `MongrelKV` v2 bytes.
 
     Uses 20-byte header (`version=2, quant_id=0xFF, group_size=0, flags=0`) and
     24-byte per-layer descriptors (`<HHBBBBIIII`, `layer_quant_id` in `{1=bf16,
@@ -387,11 +387,11 @@ def encode_mkkv_v2(
     out = bytearray()
     out.extend(
         struct.pack(
-            MKKV_HEADER_FMT,
-            MKKV_MAGIC,
-            MKKV_VERSION_V2,
+            MONGREL_KV_HEADER_FMT,
+            MONGREL_KV_MAGIC,
+            MONGREL_KV_VERSION_V2,
             SCOPE_TO_WIRE_ID[scope],
-            MKKV_QUANT_MIXED_V2,
+            MONGREL_KV_QUANT_MIXED_V2,
             0,  # group_size
             n_kv_heads,
             n_tokens,
@@ -406,7 +406,7 @@ def encode_mkkv_v2(
             raise KeyError(f"Missing layer {lid} quant spec for scope '{scope}'")
         l_quant = layer_quants[lid]
         if l_quant not in V2_QUANT_TO_WIRE_ID:
-            raise ValueError(f"Unsupported MKKV v2 quant '{l_quant}' for layer {lid}")
+            raise ValueError(f"Unsupported MongrelKV v2 quant '{l_quant}' for layer {lid}")
         l_qid = V2_QUANT_TO_WIRE_ID[l_quant]
         l_gs = QUANT_GROUP_SIZE[l_quant]
         k_arr, v_arr = layers_kv[lid]
@@ -421,7 +421,7 @@ def encode_mkkv_v2(
         v_data, v_scales = pack_quantized_tensor(v_arr, l_quant)
         out.extend(
             struct.pack(
-                MKKV_V2_LAYER_DESC_FMT,
+                MONGREL_KV_V2_LAYER_DESC_FMT,
                 lid,
                 exp_hd,
                 l_qid,
@@ -438,82 +438,82 @@ def encode_mkkv_v2(
         out.extend(v_data)
         out.extend(k_scales)
         out.extend(v_scales)
-        if len(out) > MAX_MKKV_BLOB_BYTES:
-            raise ValueError(f"MKKV v2 encoded blob exceeds {MAX_MKKV_BLOB_BYTES} bytes")
+        if len(out) > MAX_MONGREL_KV_BLOB_BYTES:
+            raise ValueError(f"MongrelKV v2 encoded blob exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes")
     return bytes(out)
 
 
-def decode_mkkv_v2(blob: bytes) -> Dict[str, Any]:
-    """Decode and validate an `MKKV` v2 mixed-precision binary payload."""
-    if len(blob) > MAX_MKKV_BLOB_BYTES:
-        raise ValueError(f"MKKV v2 blob length {len(blob)} exceeds {MAX_MKKV_BLOB_BYTES} bytes")
-    if len(blob) < MKKV_HEADER_BYTES:
-        raise ValueError("MKKV v2 blob truncated before header")
+def decode_mongrel_kv_v2(blob: bytes) -> Dict[str, Any]:
+    """Decode and validate an `MongrelKV` v2 mixed-precision binary payload."""
+    if len(blob) > MAX_MONGREL_KV_BLOB_BYTES:
+        raise ValueError(f"MongrelKV v2 blob length {len(blob)} exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes")
+    if len(blob) < MONGREL_KV_HEADER_BYTES:
+        raise ValueError("MongrelKV v2 blob truncated before header")
     magic, ver, scope_id, quant_id, gs, n_kv_heads, n_tokens, n_layers, flags = struct.unpack_from(
-        MKKV_HEADER_FMT, blob, 0
+        MONGREL_KV_HEADER_FMT, blob, 0
     )
-    if magic != MKKV_MAGIC:
-        raise ValueError(f"Invalid MKKV magic: {magic!r}")
-    if ver != MKKV_VERSION_V2:
-        raise ValueError(f"Unsupported MKKV v2 version: {ver}")
+    if magic != MONGREL_KV_MAGIC:
+        raise ValueError(f"Invalid MongrelKV magic: {magic!r}")
+    if ver != MONGREL_KV_VERSION_V2:
+        raise ValueError(f"Unsupported MongrelKV v2 version: {ver}")
     if flags != 0:
-        raise ValueError(f"Unsupported non-zero MKKV v2 flags: {flags}")
+        raise ValueError(f"Unsupported non-zero MongrelKV v2 flags: {flags}")
     if scope_id not in WIRE_ID_TO_SCOPE:
         raise ValueError(f"Unknown scope_id: {scope_id}")
-    if quant_id != MKKV_QUANT_MIXED_V2:
+    if quant_id != MONGREL_KV_QUANT_MIXED_V2:
         raise ValueError(
-            f"Invalid MKKV v2 header quant_id={quant_id:#x} (expected {MKKV_QUANT_MIXED_V2:#x})"
+            f"Invalid MongrelKV v2 header quant_id={quant_id:#x} (expected {MONGREL_KV_QUANT_MIXED_V2:#x})"
         )
     if gs != 0:
-        raise ValueError(f"Invalid MKKV v2 header group_size={gs} (expected 0)")
+        raise ValueError(f"Invalid MongrelKV v2 header group_size={gs} (expected 0)")
     scope = WIRE_ID_TO_SCOPE[scope_id]
     exp_layers = SCOPE_LAYERS_MAP[scope]
     if n_layers != len(exp_layers):
-        raise ValueError(f"MKKV v2 n_layers {n_layers} != expected {len(exp_layers)}")
+        raise ValueError(f"MongrelKV v2 n_layers {n_layers} != expected {len(exp_layers)}")
     if n_tokens == 0 or n_kv_heads != BOLT_KV_HEADS:
-        raise ValueError(f"Invalid MKKV v2 geometry n_tokens={n_tokens}, n_kv_heads={n_kv_heads}")
+        raise ValueError(f"Invalid MongrelKV v2 geometry n_tokens={n_tokens}, n_kv_heads={n_kv_heads}")
 
-    pos = MKKV_HEADER_BYTES
+    pos = MONGREL_KV_HEADER_BYTES
     layers: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
     layer_quants: Dict[int, str] = {}
     for exp_lid in exp_layers:
-        if pos + MKKV_V2_LAYER_DESC_BYTES > len(blob):
-            raise ValueError("Truncated MKKV v2 layer descriptor")
+        if pos + MONGREL_KV_V2_LAYER_DESC_BYTES > len(blob):
+            raise ValueError("Truncated MongrelKV v2 layer descriptor")
         lid, hd, l_qid, l_gs, res0, res1, k_len, v_len, ks_len, vs_len = struct.unpack_from(
-            MKKV_V2_LAYER_DESC_FMT, blob, pos
+            MONGREL_KV_V2_LAYER_DESC_FMT, blob, pos
         )
-        pos += MKKV_V2_LAYER_DESC_BYTES
+        pos += MONGREL_KV_V2_LAYER_DESC_BYTES
         if lid != exp_lid:
-            raise ValueError(f"Unexpected MKKV v2 layer_idx={lid} (expected {exp_lid})")
+            raise ValueError(f"Unexpected MongrelKV v2 layer_idx={lid} (expected {exp_lid})")
         if res0 != 0 or res1 != 0:
             raise ValueError(
-                f"MKKV v2 layer {lid} non-zero reserved bytes ({res0}, {res1})"
+                f"MongrelKV v2 layer {lid} non-zero reserved bytes ({res0}, {res1})"
             )
         if l_qid not in WIRE_ID_TO_V2_QUANT:
             raise ValueError(
-                f"Invalid MKKV v2 layer {lid} layer_quant_id={l_qid} (expected 1=bf16, 2=int8_g32, 3=int4_g32)"
+                f"Invalid MongrelKV v2 layer {lid} layer_quant_id={l_qid} (expected 1=bf16, 2=int8_g32, 3=int4_g32)"
             )
         l_quant = WIRE_ID_TO_V2_QUANT[l_qid]
         exp_gs = QUANT_GROUP_SIZE[l_quant]
         if l_gs != exp_gs:
             raise ValueError(
-                f"MKKV v2 layer {lid} layer_group_size={l_gs} mismatch for {l_quant} (expected {exp_gs})"
+                f"MongrelKV v2 layer {lid} layer_group_size={l_gs} mismatch for {l_quant} (expected {exp_gs})"
             )
         exp_hd = 512 if exp_lid in GLOBAL_LAYERS else 256
         if hd != exp_hd:
-            raise ValueError(f"MKKV v2 layer {lid} head_dim={hd} mismatch (expected {exp_hd})")
+            raise ValueError(f"MongrelKV v2 layer {lid} head_dim={hd} mismatch (expected {exp_hd})")
         exp_data_len, exp_scales_len = _expected_layer_lengths(l_quant, n_tokens, n_kv_heads, hd)
         if k_len != exp_data_len or v_len != exp_data_len:
             raise ValueError(
-                f"MKKV v2 layer {lid} k/v byte length ({k_len}/{v_len}) != expected {exp_data_len}"
+                f"MongrelKV v2 layer {lid} k/v byte length ({k_len}/{v_len}) != expected {exp_data_len}"
             )
         if ks_len != exp_scales_len or vs_len != exp_scales_len:
             raise ValueError(
-                f"MKKV v2 layer {lid} k/v scale byte length ({ks_len}/{vs_len}) != expected {exp_scales_len}"
+                f"MongrelKV v2 layer {lid} k/v scale byte length ({ks_len}/{vs_len}) != expected {exp_scales_len}"
             )
         need = k_len + v_len + ks_len + vs_len
         if pos + need > len(blob):
-            raise ValueError(f"Truncated MKKV v2 layer {lid} payload")
+            raise ValueError(f"Truncated MongrelKV v2 layer {lid} payload")
         k_data = blob[pos : pos + k_len]; pos += k_len
         v_data = blob[pos : pos + v_len]; pos += v_len
         k_sc = blob[pos : pos + ks_len]; pos += ks_len
@@ -525,9 +525,9 @@ def decode_mkkv_v2(blob: bytes) -> Dict[str, Any]:
         )
         layer_quants[lid] = l_quant
     if pos != len(blob):
-        raise ValueError(f"MKKV v2 trailing bytes: {len(blob) - pos}")
+        raise ValueError(f"MongrelKV v2 trailing bytes: {len(blob) - pos}")
     return {
-        "version": MKKV_VERSION_V2,
+        "version": MONGREL_KV_VERSION_V2,
         "scope": scope,
         "quant": "mixed_v2",
         "group_size": 0,
@@ -538,20 +538,20 @@ def decode_mkkv_v2(blob: bytes) -> Dict[str, Any]:
     }
 
 
-def decode_mkkv(blob: bytes) -> Dict[str, Any]:
-    """Decode an `MKKV` v1 or v2 binary payload by inspecting its header version."""
-    if len(blob) > MAX_MKKV_BLOB_BYTES:
-        raise ValueError(f"MKKV blob length {len(blob)} exceeds {MAX_MKKV_BLOB_BYTES} bytes")
-    if len(blob) < MKKV_HEADER_BYTES:
-        raise ValueError("MKKV blob truncated before header")
+def decode_mongrel_kv(blob: bytes) -> Dict[str, Any]:
+    """Decode an `MongrelKV` v1 or v2 binary payload by inspecting its header version."""
+    if len(blob) > MAX_MONGREL_KV_BLOB_BYTES:
+        raise ValueError(f"MongrelKV blob length {len(blob)} exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes")
+    if len(blob) < MONGREL_KV_HEADER_BYTES:
+        raise ValueError("MongrelKV blob truncated before header")
     magic, ver = struct.unpack_from("<4sH", blob, 0)
-    if magic != MKKV_MAGIC:
-        raise ValueError(f"Invalid MKKV magic: {magic!r}")
-    if ver == MKKV_VERSION:
-        return decode_mkkv_v1(blob)
-    if ver == MKKV_VERSION_V2:
-        return decode_mkkv_v2(blob)
-    raise ValueError(f"Unsupported MKKV version: {ver}")
+    if magic != MONGREL_KV_MAGIC:
+        raise ValueError(f"Invalid MongrelKV magic: {magic!r}")
+    if ver == MONGREL_KV_VERSION:
+        return decode_mongrel_kv_v1(blob)
+    if ver == MONGREL_KV_VERSION_V2:
+        return decode_mongrel_kv_v2(blob)
+    raise ValueError(f"Unsupported MongrelKV version: {ver}")
 
 
 def write_memory_page(
@@ -631,8 +631,8 @@ def run_synthetic_self_test(out_dir: Path) -> Dict[str, Any]:
             else:
                 page_ref = f"golden_synth_{scope}_{quant}"
                 raw = f"synthetic mongrelkv {scope} {quant} page\n".encode("utf-8")
-            blob = encode_mkkv_v1(scope=scope, quant=quant, n_tokens=n_tok, layers_kv=layers_kv)
-            decoded = decode_mkkv_v1(blob)
+            blob = encode_mongrel_kv_v1(scope=scope, quant=quant, n_tokens=n_tok, layers_kv=layers_kv)
+            decoded = decode_mongrel_kv_v1(blob)
             assert decoded["scope"] == scope and decoded["quant"] == quant and decoded["n_tokens"] == n_tok
             if page_ref == "golden_synth_fa_plus_22_int8":
                 primary_blob_bytes = len(blob)
@@ -671,20 +671,20 @@ def run_synthetic_self_test(out_dir: Path) -> Dict[str, Any]:
                 "layers": layer_checks,
             })
 
-    # 7th synthetic golden page: MKKV v2 mixed per-layer precision (L23=int8_g32, L5/11/17=int4_g32).
+    # 7th synthetic golden page: MongrelKV v2 mixed per-layer precision (L23=int8_g32, L5/11/17=int4_g32).
     v2_scope = "fa_5_11_17_23"
     v2_page_ref = "golden_synth_fa_5_11_17_23_l23q8_restq4"
     v2_layer_quants = {5: "int4_g32", 11: "int4_g32", 17: "int4_g32", 23: "int8_g32"}
     v2_raw = b"synthetic mongrelkv fa_5_11_17_23 l23q8_restq4 mixed_v2 page\n"
-    v2_blob = encode_mkkv_v2(
+    v2_blob = encode_mongrel_kv_v2(
         scope=v2_scope,
         n_tokens=n_tok,
         layers_kv=fa4_layers_kv,
         layer_quants=v2_layer_quants,
     )
-    v2_decoded = decode_mkkv(v2_blob)
+    v2_decoded = decode_mongrel_kv(v2_blob)
     assert (
-        v2_decoded["version"] == MKKV_VERSION_V2
+        v2_decoded["version"] == MONGREL_KV_VERSION_V2
         and v2_decoded["scope"] == v2_scope
         and v2_decoded["quant"] == "mixed_v2"
         and v2_decoded["n_tokens"] == n_tok
@@ -721,27 +721,27 @@ def run_synthetic_self_test(out_dir: Path) -> Dict[str, Any]:
         "page_ref": v2_page_ref,
         "scope": v2_scope,
         "quant": "mixed_v2",
-        "mkkv_version": MKKV_VERSION_V2,
+        "mongrel_kv_version": MONGREL_KV_VERSION_V2,
         "layer_quants": {str(k): v for k, v in sorted(v2_layer_quants.items())},
         "n_tokens": n_tok,
         "blob_bytes": len(v2_blob),
         "layers": v2_layer_checks,
     })
 
-    # 8th synthetic golden page: MKKV v2 l23bf16 (L23=bf16, L5/11/17=int8_g32).
+    # 8th synthetic golden page: MongrelKV v2 l23bf16 (L23=bf16, L5/11/17=int8_g32).
     v2b_scope = "fa_5_11_17_23"
     v2b_page_ref = "golden_synth_fa_5_11_17_23_l23bf16"
     v2b_layer_quants = {5: "int8_g32", 11: "int8_g32", 17: "int8_g32", 23: "bf16"}
     v2b_raw = b"synthetic mongrelkv fa_5_11_17_23 l23bf16 mixed_v2 page\n"
-    v2b_blob = encode_mkkv_v2(
+    v2b_blob = encode_mongrel_kv_v2(
         scope=v2b_scope,
         n_tokens=n_tok,
         layers_kv=fa4_layers_kv,
         layer_quants=v2b_layer_quants,
     )
-    v2b_decoded = decode_mkkv(v2b_blob)
+    v2b_decoded = decode_mongrel_kv(v2b_blob)
     assert (
-        v2b_decoded["version"] == MKKV_VERSION_V2
+        v2b_decoded["version"] == MONGREL_KV_VERSION_V2
         and v2b_decoded["scope"] == v2b_scope
         and v2b_decoded["quant"] == "mixed_v2"
         and v2b_decoded["n_tokens"] == n_tok
@@ -778,7 +778,7 @@ def run_synthetic_self_test(out_dir: Path) -> Dict[str, Any]:
         "page_ref": v2b_page_ref,
         "scope": v2b_scope,
         "quant": "mixed_v2",
-        "mkkv_version": MKKV_VERSION_V2,
+        "mongrel_kv_version": MONGREL_KV_VERSION_V2,
         "layer_quants": {str(k): v for k, v in sorted(v2b_layer_quants.items())},
         "n_tokens": n_tok,
         "blob_bytes": len(v2b_blob),
@@ -835,19 +835,19 @@ def _encode_and_decode_golden_blob(
     n_tokens: int,
     layers_np: Dict[int, Tuple[np.ndarray, np.ndarray]],
 ) -> Tuple[bytes, Dict[str, Any], str, Optional[Dict[int, str]]]:
-    """Encode a golden page (MKKV v1 uniform or v2 mixed) and decode the serialized bytes."""
+    """Encode a golden page (MongrelKV v1 uniform or v2 mixed) and decode the serialized bytes."""
     if qname in ("l23q8_restq4", "l23bf16"):
         lq_map = resolve_layer_quants_for_named_spec(scope, qname)
-        blob = encode_mkkv_v2(
+        blob = encode_mongrel_kv_v2(
             scope=scope,
             n_tokens=n_tokens,
             layers_kv=layers_np,
             layer_quants=lq_map,
         )
-        decoded = decode_mkkv(blob)
+        decoded = decode_mongrel_kv(blob)
         return blob, decoded, "mixed_v2", lq_map
-    blob = encode_mkkv_v1(scope=scope, quant=qname, n_tokens=n_tokens, layers_kv=layers_np)
-    decoded = decode_mkkv(blob)
+    blob = encode_mongrel_kv_v1(scope=scope, quant=qname, n_tokens=n_tokens, layers_kv=layers_np)
+    decoded = decode_mongrel_kv(blob)
     return blob, decoded, qname, None
 
 
@@ -995,7 +995,7 @@ def export_model_golden(args: argparse.Namespace) -> Dict[str, Any]:
         }
 
         for qname in quants:
-            # Export canonical MKKV v1 (uniform) or v2 (mixed `l23q8_restq4`) page blob from real layer KV tensors.
+            # Export canonical MongrelKV v1 (uniform) or v2 (mixed `l23q8_restq4`) page blob from real layer KV tensors.
             layers_np: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
             for lid in scope_layers:
                 k_t, v_t = pages_raw[lid]
@@ -1003,7 +1003,7 @@ def export_model_golden(args: argparse.Namespace) -> Dict[str, Any]:
                 k_np = k_t[0].permute(1, 0, 2).float().cpu().numpy()
                 v_np = v_t[0].permute(1, 0, 2).float().cpu().numpy()
                 layers_np[lid] = (k_np, v_np)
-            # Codex R10B P1-01: compute golden logits from the DECODED serialized MKKV blob.
+            # Codex R10B P1-01: compute golden logits from the DECODED serialized MongrelKV blob.
             blob, decoded_blob, manifest_quant, lq_map = _encode_and_decode_golden_blob(
                 scope=scope,
                 qname=qname,
@@ -1044,14 +1044,14 @@ def export_model_golden(args: argparse.Namespace) -> Dict[str, Any]:
                 controller.set_off()
             arm_rec: Dict[str, Any] = {
                 "page_ref": page_ref,
-                "mkkv_bytes": len(blob),
+                "mongrel_kv_bytes": len(blob),
                 "bytes_per_token": round(len(blob) / float(d_len), 2),
                 "top32_next": _topk_next(kv_first_logits[0]),
                 "greedy_text": kv_text,
                 "greedy_ids": [int(x) for x in kv_det["raw_token_ids"]],
             }
             if lq_map is not None:
-                arm_rec["mkkv_version"] = MKKV_VERSION_V2
+                arm_rec["mongrel_kv_version"] = MONGREL_KV_VERSION_V2
                 arm_rec["quant"] = manifest_quant
                 arm_rec["layer_quants"] = {str(k): v for k, v in sorted(lq_map.items())}
             case_entry["arms"][f"{scope}_{qname}"] = arm_rec
@@ -1065,7 +1065,7 @@ def export_model_golden(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Export canonical MKKV v1/v2 golden MongrelKV pages & logits.")
+    p = argparse.ArgumentParser(description="Export canonical MongrelKV v1/v2 golden MongrelKV pages & logits.")
     p.add_argument("--self-test-synthetic", default="", help="Write zero-Torch synthetic v1+v2 golden pages to DIR")
     p.add_argument("--model", default="")
     p.add_argument("--adapter-path", default="")

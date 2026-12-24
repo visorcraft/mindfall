@@ -19,7 +19,7 @@ For each precision profile and document count `K`, computes:
   - `n_margin_scored` (number of items with at least one comparable sibling)
   - `mean_gold_logp` (teacher-forced sequence log-probability)
   - `interference_drop_nats = gold_logp(K=1) - gold_logp(K)`
-  - `bytes_per_tok` (exact theoretical MKKV v2 encoded bytes/tok for Bolt global layers)
+  - `bytes_per_tok` (exact theoretical MongrelKV v2 encoded bytes/tok for Bolt global layers)
 
 Supports `--synthetic-smoke` (deterministic offline plumbing mode with explicit banner)
 and real HF/PEFT Bolt evaluation reusing `approach2_p57_dual_channel.py` and
@@ -179,7 +179,7 @@ def compute_profile_bytes_per_tok(
     scope_layers: Sequence[int],
     layer_bits: Dict[int, int],
 ) -> int:
-    """Exact theoretical MKKV v2 bytes/tok for Bolt global layers (`head_dim=512, n_kv_heads=2, g32`)."""
+    """Exact theoretical MongrelKV v2 bytes/tok for Bolt global layers (`head_dim=512, n_kv_heads=2, g32`)."""
     total = 0
     for li in scope_layers:
         bits = int(layer_bits.get(int(li), 8))

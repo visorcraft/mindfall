@@ -3212,11 +3212,11 @@ fn runtime_pipeline_scheduler_records_overlap_and_cancels_on_mutation() {
 }
 
 #[test]
-fn tier1_scip_compact_evidence_and_mkkv_v2_backend_hook() {
+fn tier1_scip_compact_evidence_and_mongrel_kv_v2_backend_hook() {
     use mindfall::adaptive_router::ExecutionRoute;
     use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
     use mindfall::memory_page::{
-        encode_mongrel_kv_blob, encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv,
+        encode_mongrel_kv_blob, encode_mongrel_kv_blob_v2, quantize_tensor_to_mongrel_kv,
         sha256_bytes_hex, ExpectedPageQuant, KvQuantKind, MemoryPageManifest, MemoryPageStore,
         MongrelKvLayerBlob, MongrelKvPageBlob, MongrelKvPageSession, PagePayload, PreparedKvPage,
     };
@@ -3316,14 +3316,14 @@ fn tier1_scip_compact_evidence_and_mkkv_v2_backend_hook() {
     );
     assert!(!tiny_xml.contains("saturating_sub"));
 
-    // (b) Prepare real sealed MKKV v2 + v1 pages via MongrelKvPageSession (Codex R15 P1-01).
-    struct MockMkkvBackend {
+    // (b) Prepare real sealed MongrelKV v2 + v1 pages via MongrelKvPageSession (Codex R15 P1-01).
+    struct MockMongrelKvBackend {
         inner: ScriptedLlamaBackend,
         supports_v2: bool,
         inject_returns: bool,
         inject_calls: usize,
     }
-    impl LlamaBackend for MockMkkvBackend {
+    impl LlamaBackend for MockMongrelKvBackend {
         fn tokenize(&self, text: &str, add_special: bool) -> mindfall::Result<Vec<LlamaToken>> {
             self.inner.tokenize(text, add_special)
         }
@@ -3368,8 +3368,10 @@ fn tier1_scip_compact_evidence_and_mkkv_v2_backend_hook() {
                 KvQuantKind::Bf16
             };
             let n_el = (n_tokens as usize) * geom.global_nkv * geom.global_head_dim;
-            let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&vec![0.1f32; n_el], lq).unwrap();
-            let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&vec![0.2f32; n_el], lq).unwrap();
+            let (k_data, k_scales_f16) =
+                quantize_tensor_to_mongrel_kv(&vec![0.1f32; n_el], lq).unwrap();
+            let (v_data, v_scales_f16) =
+                quantize_tensor_to_mongrel_kv(&vec![0.2f32; n_el], lq).unwrap();
             layers.push(MongrelKvLayerBlob {
                 layer_id: lid,
                 head_dim: geom.global_head_dim as u16,
@@ -3533,7 +3535,7 @@ fn tier1_scip_compact_evidence_and_mkkv_v2_backend_hook() {
     // Capable backend + authorized sealed v2 page -> LatentKvInjection
     let mut rt_ok = MindfallRuntime::new(
         store.clone(),
-        MockMkkvBackend {
+        MockMongrelKvBackend {
             inner: ScriptedLlamaBackend::from_script("ok"),
             supports_v2: true,
             inject_returns: true,
@@ -3555,7 +3557,7 @@ fn tier1_scip_compact_evidence_and_mkkv_v2_backend_hook() {
     // Cross-tenant page MUST fail closed (Err) before inject is called.
     let mut rt_xt = MindfallRuntime::new(
         store.clone(),
-        MockMkkvBackend {
+        MockMongrelKvBackend {
             inner: ScriptedLlamaBackend::from_script("ok"),
             supports_v2: true,
             inject_returns: true,
@@ -3573,7 +3575,7 @@ fn tier1_scip_compact_evidence_and_mkkv_v2_backend_hook() {
     // Cross-session page MUST fail closed (Err).
     let mut rt_xs = MindfallRuntime::new(
         store.clone(),
-        MockMkkvBackend {
+        MockMongrelKvBackend {
             inner: ScriptedLlamaBackend::from_script("ok"),
             supports_v2: true,
             inject_returns: true,
@@ -3591,7 +3593,7 @@ fn tier1_scip_compact_evidence_and_mkkv_v2_backend_hook() {
     // v1 page MUST fail closed on v2 latent injection path.
     let mut rt_v1 = MindfallRuntime::new(
         store.clone(),
-        MockMkkvBackend {
+        MockMongrelKvBackend {
             inner: ScriptedLlamaBackend::from_script("ok"),
             supports_v2: true,
             inject_returns: true,
@@ -3609,7 +3611,7 @@ fn tier1_scip_compact_evidence_and_mkkv_v2_backend_hook() {
     // Without session -> ExplicitAuditPath (inject never called)
     let mut rt_no_sess = MindfallRuntime::new(
         store.clone(),
-        MockMkkvBackend {
+        MockMongrelKvBackend {
             inner: ScriptedLlamaBackend::from_script("ok"),
             supports_v2: true,
             inject_returns: true,
@@ -3630,7 +3632,7 @@ fn tier1_scip_compact_evidence_and_mkkv_v2_backend_hook() {
     // Inject returning Ok(false) -> ExplicitAuditPath
     let mut rt_declined = MindfallRuntime::new(
         store.clone(),
-        MockMkkvBackend {
+        MockMongrelKvBackend {
             inner: ScriptedLlamaBackend::from_script("ok"),
             supports_v2: true,
             inject_returns: false,
@@ -3653,7 +3655,7 @@ fn tier1_scip_compact_evidence_and_mkkv_v2_backend_hook() {
     // and index-only invalidation MUST reject the already-prepared page.
     let mut rt_pol = MindfallRuntime::new(
         store.clone(),
-        MockMkkvBackend {
+        MockMongrelKvBackend {
             inner: ScriptedLlamaBackend::from_script("ok"),
             supports_v2: true,
             inject_returns: true,
@@ -3678,7 +3680,7 @@ fn tier1_scip_compact_evidence_and_mkkv_v2_backend_hook() {
         .invalidate_repo(1, 1);
     let mut rt_inv = MindfallRuntime::new(
         store.clone(),
-        MockMkkvBackend {
+        MockMongrelKvBackend {
             inner: ScriptedLlamaBackend::from_script("ok"),
             supports_v2: true,
             inject_returns: true,
@@ -3748,7 +3750,7 @@ fn tier1_scip_compact_evidence_and_mkkv_v2_backend_hook() {
     store.retire_memory(mid, 1_500).unwrap();
     let mut rt_stale = MindfallRuntime::new(
         store,
-        MockMkkvBackend {
+        MockMongrelKvBackend {
             inner: ScriptedLlamaBackend::from_script("ok"),
             supports_v2: true,
             inject_returns: true,
@@ -4093,12 +4095,12 @@ fn tier2_literal_hints_extraction_and_http_isolation() {
 }
 
 #[test]
-fn r18_resident_mkkv_page_cache_and_tenant_lifecycle() {
+fn r18_resident_mongrel_kv_page_cache_and_tenant_lifecycle() {
     use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
     use mindfall::memory_page::{
-        encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv, sha256_bytes_hex, ExpectedPageQuant,
-        KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob, MongrelKvPageBlob,
-        MongrelKvPageSession, PagePayload,
+        encode_mongrel_kv_blob_v2, quantize_tensor_to_mongrel_kv, sha256_bytes_hex,
+        ExpectedPageQuant, KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob,
+        MongrelKvPageBlob, MongrelKvPageSession, PagePayload,
     };
     use mindfall::schema::VALID_OPEN_END;
     use mindfall::working_set::WorkingSetBudget;
@@ -4116,9 +4118,9 @@ fn r18_resident_mkkv_page_cache_and_tenant_lifecycle() {
         let k_f32: Vec<f32> = (0..n_el).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
         let v_f32: Vec<f32> = (0..n_el).map(|i| ((i % 11) as f32 - 5.0) * 0.05).collect();
         let (k_data, k_scales_f16) =
-            quantize_tensor_to_mkkv(&k_f32, KvQuantKind::Int8Group32).unwrap();
+            quantize_tensor_to_mongrel_kv(&k_f32, KvQuantKind::Int8Group32).unwrap();
         let (v_data, v_scales_f16) =
-            quantize_tensor_to_mkkv(&v_f32, KvQuantKind::Int8Group32).unwrap();
+            quantize_tensor_to_mongrel_kv(&v_f32, KvQuantKind::Int8Group32).unwrap();
         layers.push(MongrelKvLayerBlob {
             layer_id: lid,
             head_dim: geom.global_head_dim as u16,
@@ -4536,13 +4538,13 @@ fn r18_resident_mkkv_page_cache_and_tenant_lifecycle() {
 }
 
 #[test]
-fn r20_runtime_tripi_mkkv_e2e_and_same_tenant_preservation() {
+fn r20_runtime_tripi_mongrel_kv_e2e_and_same_tenant_preservation() {
     use mindfall::adaptive_router::ExecutionRoute;
     use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
     use mindfall::memory_page::{
-        encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv, sha256_bytes_hex, ExpectedPageQuant,
-        KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob, MongrelKvPageBlob,
-        MongrelKvPageSession, PagePayload,
+        encode_mongrel_kv_blob_v2, quantize_tensor_to_mongrel_kv, sha256_bytes_hex,
+        ExpectedPageQuant, KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob,
+        MongrelKvPageBlob, MongrelKvPageSession, PagePayload,
     };
     use mindfall::schema::VALID_OPEN_END;
     use mindfall::store::MemoryInput;
@@ -4592,8 +4594,10 @@ fn r20_runtime_tripi_mkkv_e2e_and_same_tenant_preservation() {
             KvQuantKind::Int4Group32
         };
         let n_el = (n_tokens as usize) * geom.global_nkv * geom.global_head_dim;
-        let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&vec![0.1f32; n_el], lq).unwrap();
-        let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&vec![0.2f32; n_el], lq).unwrap();
+        let (k_data, k_scales_f16) =
+            quantize_tensor_to_mongrel_kv(&vec![0.1f32; n_el], lq).unwrap();
+        let (v_data, v_scales_f16) =
+            quantize_tensor_to_mongrel_kv(&vec![0.2f32; n_el], lq).unwrap();
         layers.push(MongrelKvLayerBlob {
             layer_id: lid,
             head_dim: geom.global_head_dim as u16,
@@ -4751,11 +4755,15 @@ fn r20_runtime_tripi_mkkv_e2e_and_same_tenant_preservation() {
                     .to_string()
             } else if first_line.starts_with("POST /v1/chat/completions") {
                 chat_calls += 1;
-                let has_mkkv = body_part.contains("mongrel_kv_page_handle")
+                let has_mongrel_kv = body_part.contains("mongrel_kv_page_handle")
                     || body_part.contains("mongrel_kv_v2_b64");
                 log_srv.lock().unwrap().push(("CHAT".into(), body_part));
                 // Force false confirmation on call #5 to verify fail-closed error handling.
-                let confirmed = if chat_calls == 5 { false } else { has_mkkv };
+                let confirmed = if chat_calls == 5 {
+                    false
+                } else {
+                    has_mongrel_kv
+                };
                 let content = if chat_calls == 6 {
                     "<mem_query mode=\"hybrid\">cobalt</mem_query>"
                 } else {
@@ -4835,11 +4843,11 @@ fn r20_runtime_tripi_mkkv_e2e_and_same_tenant_preservation() {
     let t1 = out1.kv_telemetry.as_ref().expect("turn 1 kv_telemetry");
     assert!(t1.used_resident_handle);
     assert!(!t1.used_inline_fallback);
-    assert!(t1.mkkv_injected);
+    assert!(t1.mongrel_kv_injected);
     assert!(t1.register_ms >= 0.0);
     assert_eq!(t1.ttft_ms, Some(244.1));
     assert_eq!(t1.decode_tps, Some(29.76));
-    assert_eq!(t1.mkkv_inject_ms, Some(3.8));
+    assert_eq!(t1.mongrel_kv_inject_ms, Some(3.8));
     assert_eq!(t1.pld_l2_accepted, Some(16));
 
     // Turn 2 (warm): reset per-turn continuation via set_chat_history; reuses resident handle
@@ -4854,7 +4862,7 @@ fn r20_runtime_tripi_mkkv_e2e_and_same_tenant_preservation() {
     );
     let t2 = out2.kv_telemetry.as_ref().expect("turn 2 kv_telemetry");
     assert!(t2.used_resident_handle);
-    assert!(t2.mkkv_injected);
+    assert!(t2.mongrel_kv_injected);
     assert_eq!(t2.b64_encode_ms, 0.0);
     assert_eq!(t2.register_ms, 0.0);
 
@@ -4945,9 +4953,9 @@ fn kv_page_turn_attaches_authorized_literal_hints_and_fails_closed() {
     use mindfall::adaptive_router::ExecutionRoute;
     use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
     use mindfall::memory_page::{
-        encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv, sha256_bytes_hex, ExpectedPageQuant,
-        KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob, MongrelKvPageBlob,
-        MongrelKvPageSession, PagePayload,
+        encode_mongrel_kv_blob_v2, quantize_tensor_to_mongrel_kv, sha256_bytes_hex,
+        ExpectedPageQuant, KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob,
+        MongrelKvPageBlob, MongrelKvPageSession, PagePayload,
     };
     use mindfall::schema::VALID_OPEN_END;
     use mindfall::store::MemoryInput;
@@ -4997,8 +5005,10 @@ fn kv_page_turn_attaches_authorized_literal_hints_and_fails_closed() {
             KvQuantKind::Int4Group32
         };
         let n_el = (n_tokens as usize) * geom.global_nkv * geom.global_head_dim;
-        let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&vec![0.1f32; n_el], lq).unwrap();
-        let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&vec![0.2f32; n_el], lq).unwrap();
+        let (k_data, k_scales_f16) =
+            quantize_tensor_to_mongrel_kv(&vec![0.1f32; n_el], lq).unwrap();
+        let (v_data, v_scales_f16) =
+            quantize_tensor_to_mongrel_kv(&vec![0.2f32; n_el], lq).unwrap();
         layers.push(MongrelKvLayerBlob {
             layer_id: lid,
             head_dim: geom.global_head_dim as u16,
@@ -5155,11 +5165,11 @@ fn kv_page_turn_attaches_authorized_literal_hints_and_fails_closed() {
                     .to_string()
             } else if first_line.starts_with("POST /v1/chat/completions") {
                 chat_calls += 1;
-                let has_mkkv = body_part.contains("mongrel_kv_page_handle")
+                let has_mongrel_kv = body_part.contains("mongrel_kv_page_handle")
                     || body_part.contains("mongrel_kv_v2_b64");
                 bodies_srv.lock().unwrap().push(body_part);
                 serde_json::json!({
-                    "mongrel_kv_injected": has_mkkv,
+                    "mongrel_kv_injected": has_mongrel_kv,
                     "choices": [{"message": {"content": "port 9473 COBALT-XR7729"}, "finish_reason": "stop"}],
                     "usage": {"prompt_tokens": 8, "completion_tokens": 4}
                 })
@@ -5260,13 +5270,13 @@ fn kv_page_turn_attaches_authorized_literal_hints_and_fails_closed() {
 }
 
 #[test]
-fn r20_binary_mkkv_page_registration_skips_base64_and_falls_back_cleanly() {
+fn r20_binary_mongrel_kv_page_registration_skips_base64_and_falls_back_cleanly() {
     use mindfall::adaptive_router::ExecutionRoute;
     use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
     use mindfall::memory_page::{
-        encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv, sha256_bytes_hex, ExpectedPageQuant,
-        KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob, MongrelKvPageBlob,
-        MongrelKvPageSession, PagePayload,
+        encode_mongrel_kv_blob_v2, quantize_tensor_to_mongrel_kv, sha256_bytes_hex,
+        ExpectedPageQuant, KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob,
+        MongrelKvPageBlob, MongrelKvPageSession, PagePayload,
     };
     use mindfall::schema::VALID_OPEN_END;
     use mindfall::store::MemoryInput;
@@ -5352,8 +5362,10 @@ fn r20_binary_mkkv_page_registration_skips_base64_and_falls_back_cleanly() {
             KvQuantKind::Int4Group32
         };
         let n_el = (n_tokens as usize) * geom.global_nkv * geom.global_head_dim;
-        let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&vec![0.1f32; n_el], lq).unwrap();
-        let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&vec![0.2f32; n_el], lq).unwrap();
+        let (k_data, k_scales_f16) =
+            quantize_tensor_to_mongrel_kv(&vec![0.1f32; n_el], lq).unwrap();
+        let (v_data, v_scales_f16) =
+            quantize_tensor_to_mongrel_kv(&vec![0.2f32; n_el], lq).unwrap();
         layers.push(MongrelKvLayerBlob {
             layer_id: lid,
             head_dim: geom.global_head_dim as u16,
@@ -5502,13 +5514,13 @@ fn r20_binary_mkkv_page_registration_skips_base64_and_falls_back_cleanly() {
                 } else if first_line.starts_with("POST /v1/chat/completions") {
                     chat_calls += 1;
                     let bstr = String::from_utf8_lossy(&body);
-                    let has_mkkv = bstr.contains("mongrel_kv_page_handle")
+                    let has_mongrel_kv = bstr.contains("mongrel_kv_page_handle")
                         || bstr.contains("mongrel_kv_v2_b64");
                     (
                         200,
                         "OK",
                         serde_json::json!({
-                            "mongrel_kv_injected": has_mkkv,
+                            "mongrel_kv_injected": has_mongrel_kv,
                             "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
                             "usage": {"prompt_tokens": 4, "completion_tokens": 1}
                         })
@@ -5573,7 +5585,7 @@ fn r20_binary_mkkv_page_registration_skips_base64_and_falls_back_cleanly() {
     let ta = out_a.kv_telemetry.expect("telemetry a");
     assert!(ta.used_resident_handle);
     assert!(!ta.used_inline_fallback);
-    assert!(ta.mkkv_injected);
+    assert!(ta.mongrel_kv_injected);
     assert_eq!(ta.b64_encode_ms, 0.0);
     assert_eq!(puts_a.len(), 1);
     assert!(puts_a[0]
@@ -5607,7 +5619,7 @@ fn r20_binary_mkkv_page_registration_skips_base64_and_falls_back_cleanly() {
     let tc = out_c.kv_telemetry.expect("telemetry c");
     assert!(!tc.used_resident_handle);
     assert!(tc.used_inline_fallback);
-    assert!(tc.mkkv_injected);
+    assert!(tc.mongrel_kv_injected);
     assert_eq!(puts_c.len(), 1);
     assert!(puts_c[0]
         .0
@@ -5619,9 +5631,9 @@ fn codex_audit_hint_tenant_clear_and_multistep_telemetry_preservation() {
     use mindfall::adaptive_router::ExecutionRoute;
     use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
     use mindfall::memory_page::{
-        encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv, sha256_bytes_hex, ExpectedPageQuant,
-        KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob, MongrelKvPageBlob,
-        MongrelKvPageSession, PagePayload,
+        encode_mongrel_kv_blob_v2, quantize_tensor_to_mongrel_kv, sha256_bytes_hex,
+        ExpectedPageQuant, KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob,
+        MongrelKvPageBlob, MongrelKvPageSession, PagePayload,
     };
     use mindfall::schema::VALID_OPEN_END;
     use mindfall::store::MemoryInput;
@@ -5700,8 +5712,10 @@ fn codex_audit_hint_tenant_clear_and_multistep_telemetry_preservation() {
     for &lid in scope.layer_ids() {
         let lq = KvQuantKind::Int8Group32;
         let n_el = (n_tokens as usize) * geom.global_nkv * geom.global_head_dim;
-        let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&vec![0.1f32; n_el], lq).unwrap();
-        let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&vec![0.2f32; n_el], lq).unwrap();
+        let (k_data, k_scales_f16) =
+            quantize_tensor_to_mongrel_kv(&vec![0.1f32; n_el], lq).unwrap();
+        let (v_data, v_scales_f16) =
+            quantize_tensor_to_mongrel_kv(&vec![0.2f32; n_el], lq).unwrap();
         layers.push(MongrelKvLayerBlob {
             layer_id: lid,
             head_dim: geom.global_head_dim as u16,
@@ -5888,7 +5902,7 @@ fn codex_audit_hint_tenant_clear_and_multistep_telemetry_preservation() {
         .unwrap();
     let _ = tripi.sample_next_token().unwrap();
 
-    // (b) Multi-step turn MUST preserve Step-1 MKKV injection telemetry and TTFT (Codex P2-04).
+    // (b) Multi-step turn MUST preserve Step-1 MongrelKV injection telemetry and TTFT (Codex P2-04).
     let mut rt = MindfallRuntime::new(
         store,
         tripi,
@@ -5905,10 +5919,10 @@ fn codex_audit_hint_tenant_clear_and_multistep_telemetry_preservation() {
         .unwrap();
     assert_eq!(out.execution_route, Some(ExecutionRoute::LatentKvInjection));
     let tel = out.kv_telemetry.expect("multi-step kv_telemetry");
-    assert!(tel.mkkv_injected);
+    assert!(tel.mongrel_kv_injected);
     assert!(tel.used_resident_handle);
     assert_eq!(tel.ttft_ms, Some(391.5));
-    assert_eq!(tel.mkkv_inject_ms, Some(19.9));
+    assert_eq!(tel.mongrel_kv_inject_ms, Some(19.9));
     assert_eq!(tel.pld_l2_accepted, Some(16));
 
     srv.join().unwrap();
@@ -6326,9 +6340,9 @@ fn latent_kv_turn_applies_output_hygiene_without_touching_explicit_audit_path() 
     use mindfall::adaptive_router::ExecutionRoute;
     use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
     use mindfall::memory_page::{
-        encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv, sha256_bytes_hex, ExpectedPageQuant,
-        KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob, MongrelKvPageBlob,
-        MongrelKvPageSession, PagePayload, PreparedKvPage,
+        encode_mongrel_kv_blob_v2, quantize_tensor_to_mongrel_kv, sha256_bytes_hex,
+        ExpectedPageQuant, KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob,
+        MongrelKvPageBlob, MongrelKvPageSession, PagePayload, PreparedKvPage,
     };
     use mindfall::runtime::{LlamaBackend, LlamaToken, MindfallRuntime, RuntimeConfig};
     use mindfall::schema::VALID_OPEN_END;
@@ -6339,13 +6353,13 @@ fn latent_kv_turn_applies_output_hygiene_without_touching_explicit_audit_path() 
     use std::sync::Arc;
     use tempfile::TempDir;
 
-    struct MockMkkvBackend {
+    struct MockMongrelKvBackend {
         inner: ScriptedLlamaBackend,
         supports_v2: bool,
         inject_returns: bool,
         inject_calls: usize,
     }
-    impl LlamaBackend for MockMkkvBackend {
+    impl LlamaBackend for MockMongrelKvBackend {
         fn tokenize(&self, text: &str, add_special: bool) -> mindfall::Result<Vec<LlamaToken>> {
             self.inner.tokenize(text, add_special)
         }
@@ -6410,8 +6424,10 @@ fn latent_kv_turn_applies_output_hygiene_without_touching_explicit_audit_path() 
             KvQuantKind::Int4Group32
         };
         let n_el = (n_tokens as usize) * geom.global_nkv * geom.global_head_dim;
-        let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&vec![0.1f32; n_el], lq).unwrap();
-        let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&vec![0.2f32; n_el], lq).unwrap();
+        let (k_data, k_scales_f16) =
+            quantize_tensor_to_mongrel_kv(&vec![0.1f32; n_el], lq).unwrap();
+        let (v_data, v_scales_f16) =
+            quantize_tensor_to_mongrel_kv(&vec![0.2f32; n_el], lq).unwrap();
         layers.push(MongrelKvLayerBlob {
             layer_id: lid,
             head_dim: geom.global_head_dim as u16,
@@ -6511,7 +6527,7 @@ fn latent_kv_turn_applies_output_hygiene_without_touching_explicit_audit_path() 
     );
     let mut rt_kv = MindfallRuntime::new(
         store.clone(),
-        MockMkkvBackend {
+        MockMongrelKvBackend {
             inner: ScriptedLlamaBackend::from_script(&echoed),
             supports_v2: true,
             inject_returns: true,
@@ -6538,7 +6554,7 @@ fn latent_kv_turn_applies_output_hygiene_without_touching_explicit_audit_path() 
         format!("According to [mem:{mid}], the answer is: Lucy Rose; Lucy Rose; Lucy Rose");
     let mut rt_explicit = MindfallRuntime::new(
         store,
-        MockMkkvBackend {
+        MockMongrelKvBackend {
             inner: ScriptedLlamaBackend::from_script(&raw_repeat),
             supports_v2: true,
             inject_returns: true,
@@ -6680,7 +6696,7 @@ fn run_turn_resolves_kv_page_from_store_and_fails_closed() {
     use mindfall::adaptive_router::ExecutionRoute;
     use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
     use mindfall::memory_page::{
-        encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv, sha256_bytes_hex, KvQuantKind,
+        encode_mongrel_kv_blob_v2, quantize_tensor_to_mongrel_kv, sha256_bytes_hex, KvQuantKind,
         MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob, MongrelKvPageBlob,
         MongrelKvPageSession, PagePayload,
     };
@@ -6761,8 +6777,10 @@ fn run_turn_resolves_kv_page_from_store_and_fails_closed() {
     let n_tokens = 2u32;
     let elems = (n_tokens as usize) * geom.global_nkv * geom.global_head_dim;
     let vals: Vec<f32> = (0..elems).map(|i| ((i % 13) as f32) * 0.05).collect();
-    let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&vals, KvQuantKind::Int8Group32).unwrap();
-    let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&vals, KvQuantKind::Int8Group32).unwrap();
+    let (k_data, k_scales_f16) =
+        quantize_tensor_to_mongrel_kv(&vals, KvQuantKind::Int8Group32).unwrap();
+    let (v_data, v_scales_f16) =
+        quantize_tensor_to_mongrel_kv(&vals, KvQuantKind::Int8Group32).unwrap();
     let layers: Vec<MongrelKvLayerBlob> = scope
         .layer_ids()
         .iter()
@@ -7048,7 +7066,7 @@ fn run_turn_query_driven_selects_matching_page_over_newer_unrelated_page() {
     use mindfall::adaptive_router::ExecutionRoute;
     use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
     use mindfall::memory_page::{
-        encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv, sha256_bytes_hex, KvQuantKind,
+        encode_mongrel_kv_blob_v2, quantize_tensor_to_mongrel_kv, sha256_bytes_hex, KvQuantKind,
         MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob, MongrelKvPageBlob,
         MongrelKvPageSession, PagePayload,
     };
@@ -7128,8 +7146,10 @@ fn run_turn_query_driven_selects_matching_page_over_newer_unrelated_page() {
     let n_tokens = 2u32;
     let elems = (n_tokens as usize) * geom.global_nkv * geom.global_head_dim;
     let vals: Vec<f32> = (0..elems).map(|i| ((i % 13) as f32) * 0.05).collect();
-    let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&vals, KvQuantKind::Int8Group32).unwrap();
-    let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&vals, KvQuantKind::Int8Group32).unwrap();
+    let (k_data, k_scales_f16) =
+        quantize_tensor_to_mongrel_kv(&vals, KvQuantKind::Int8Group32).unwrap();
+    let (v_data, v_scales_f16) =
+        quantize_tensor_to_mongrel_kv(&vals, KvQuantKind::Int8Group32).unwrap();
     let layers: Vec<MongrelKvLayerBlob> = scope
         .layer_ids()
         .iter()

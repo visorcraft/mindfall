@@ -91,7 +91,7 @@ def quantize_dequantize_kv(
 ) -> torch.Tensor:
     """Per-group symmetric FAKE quantization for K/V tensors (bits in {4, 8, 16}).
 
-    Matches canonical `MKKV` v1 wire codec (`export_mongrel_kv_golden.py` /
+    Matches canonical `MongrelKV` v1 wire codec (`export_mongrel_kv_golden.py` /
     `src/memory_page.rs`) bit-for-bit:
     - `bits=16`: round-to-nearest-even BF16 precision.
     - `bits in {4, 8}`: FP16-rounded per-group scale (`amax / qmax`, fallback `1.0`),
@@ -261,7 +261,7 @@ def quantize_pages_per_layer(
     layer_bits_override: Optional[Dict[int, int]] = None,
     group_size: int = 32,
 ) -> Dict[int, Tuple[torch.Tensor, torch.Tensor]]:
-    """Quantize each scope layer's `(K, V)` pair using exact MKKV v1 fake-quant."""
+    """Quantize each scope layer's `(K, V)` pair using exact MongrelKV v1 fake-quant."""
     ovr = layer_bits_override or {}
     out: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
     for li in scope_layers:

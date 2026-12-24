@@ -393,7 +393,7 @@ def inverse_rotate_query_split_half(
 ) -> Any:
     """Apply transpose Gemma-4 proportional split-half RoPE `R_delta^T q` so `q . (R_d k) == (R_d^T q) . k`.
 
-    Matches `src/kv_economics.rs` and `tripi_mkkv.c`: pairs `(j, j + head_dim // 2)` for
+    Matches `src/kv_economics.rs` and `TriPi MongrelKV RoPE implementation`: pairs `(j, j + head_dim // 2)` for
     `j in 0..(rope_dim // 2)` with frequency exponent `-(2.0 * j) / head_dim`.
     """
     torch = _require_torch()

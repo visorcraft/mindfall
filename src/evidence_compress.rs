@@ -523,7 +523,7 @@ pub fn compress_evidence_hits(
 }
 
 /// Default token budget for the compact exact-symbol / ID micro-literal manifest
-/// paired with latent `MKKV` v2 pages (hybrid latent + micro-literal mode).
+/// paired with latent `MongrelKV` v2 pages (hybrid latent + micro-literal mode).
 pub const DEFAULT_MICRO_LITERAL_TOKEN_BUDGET: usize = 64;
 
 /// Single source-attributed literal entry inside a `MicroLiteralManifest`.

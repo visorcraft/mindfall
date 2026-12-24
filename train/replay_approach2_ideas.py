@@ -348,7 +348,7 @@ _DIV_TOKEN_RE = re.compile(
 )
 _CAMEL_OR_UPPER_RE = re.compile(r"(?:[a-z][A-Z]|[A-Z]{2,})")
 
-# Bolt E4B KV bytes per token (2 KV heads, group_size=32; matches MKKV v1/v2).
+# Bolt E4B KV bytes per token (2 KV heads, group_size=32; matches MongrelKV v1/v2).
 BOLT_KV_BYTES_PER_TOKEN: Dict[str, float] = {
     "fa_plus_22_bf16": 18432.0,
     "fa_plus_22_int8_g32": 9792.0,

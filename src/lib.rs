@@ -131,7 +131,7 @@ pub use memory_os::{
     ResidencyWeights, SleepBudget, SleepPlan,
 };
 pub use memory_page::{
-    dequantize_mkkv_bytes_to_f32, invalidate_sync_report_kv_cache,
+    dequantize_mongrel_kv_bytes_to_f32, invalidate_sync_report_kv_cache,
     reconcile_store_kv_cache_invalidations, sha256_bytes_hex, CacheVerificationMode,
     MemoryPageManifest, MemoryPageStore, PagePayload, PageTransport,
 };

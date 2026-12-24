@@ -5570,7 +5570,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         with self.assertRaises(ValueError):
             bci.paired_bootstrap_delta([1.0, 0.0], [0.0, 1.0], n_boot=-5)
 
-    def test_mkkv_v1_python_codec_roundtrip_and_negative_checks(self) -> None:
+    def test_mongrel_kv_v1_python_codec_roundtrip_and_negative_checks(self) -> None:
         import numpy as np
         import export_mongrel_kv_golden as eg
 
@@ -5584,15 +5584,15 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             v = rng.normal(0.0, 0.5, size=(n_tok, eg.BOLT_KV_HEADS, hd)).astype(np.float32)
             layers_kv[lid] = (k, v)
 
-        overhead = eg.MKKV_HEADER_BYTES + len(eg.SCOPE_LAYERS_MAP[scope]) * eg.MKKV_LAYER_DESC_BYTES
+        overhead = eg.MONGREL_KV_HEADER_BYTES + len(eg.SCOPE_LAYERS_MAP[scope]) * eg.MONGREL_KV_LAYER_DESC_BYTES
         for quant, exp_bpt, tol in [
             ("bf16", 18432, 0.02),
             ("int8_g32", 9792, 0.03),
             ("int4_g32", 5184, 0.45),
         ]:
-            blob = eg.encode_mkkv_v1(scope=scope, quant=quant, n_tokens=n_tok, layers_kv=layers_kv)
+            blob = eg.encode_mongrel_kv_v1(scope=scope, quant=quant, n_tokens=n_tok, layers_kv=layers_kv)
             self.assertEqual(len(blob), overhead + n_tok * exp_bpt)
-            dec = eg.decode_mkkv_v1(blob)
+            dec = eg.decode_mongrel_kv_v1(blob)
             self.assertEqual(dec["scope"], scope)
             self.assertEqual(dec["quant"], quant)
             self.assertEqual(dec["n_tokens"], n_tok)
@@ -5601,25 +5601,25 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
                 self.assertLess(float(np.max(np.abs(k_orig - k_dec))), tol)
                 self.assertLess(float(np.max(np.abs(v_orig - v_dec))), tol)
             with self.assertRaises(ValueError):
-                eg.decode_mkkv_v1(blob[:-1])
+                eg.decode_mongrel_kv_v1(blob[:-1])
             with self.assertRaises(ValueError):
-                eg.decode_mkkv_v1(blob + b"\x00")
+                eg.decode_mongrel_kv_v1(blob + b"\x00")
             with self.assertRaises(ValueError):
-                eg.decode_mkkv_v1(b"BAD!" + blob[4:])
+                eg.decode_mongrel_kv_v1(b"BAD!" + blob[4:])
 
         # Codex R10B P2-01: forged descriptor lengths (e.g. 1-byte INT4 K payload) must fail closed.
-        int4_blob = bytearray(eg.encode_mkkv_v1(scope=scope, quant="int4_g32", n_tokens=n_tok, layers_kv=layers_kv))
+        int4_blob = bytearray(eg.encode_mongrel_kv_v1(scope=scope, quant="int4_g32", n_tokens=n_tok, layers_kv=layers_kv))
         # Layer 0 desc sits right after 20-byte header: <HHBBIIII (k_len at offset +6, v_len at +10).
         import struct
         orig_lid, orig_hd, orig_g, orig_r, orig_kl, orig_vl, orig_ksl, orig_vsl = struct.unpack_from(
-            eg.MKKV_LAYER_DESC_FMT, int4_blob, eg.MKKV_HEADER_BYTES
+            eg.MONGREL_KV_LAYER_DESC_FMT, int4_blob, eg.MONGREL_KV_HEADER_BYTES
         )
         struct.pack_into(
-            eg.MKKV_LAYER_DESC_FMT, int4_blob, eg.MKKV_HEADER_BYTES,
+            eg.MONGREL_KV_LAYER_DESC_FMT, int4_blob, eg.MONGREL_KV_HEADER_BYTES,
             orig_lid, orig_hd, orig_g, orig_r, 1, orig_vl, orig_ksl, orig_vsl
         )
         with self.assertRaises(ValueError):
-            eg.decode_mkkv_v1(bytes(int4_blob))
+            eg.decode_mongrel_kv_v1(bytes(int4_blob))
 
         with tempfile.TemporaryDirectory() as td:
             res = eg.run_synthetic_self_test(Path(td))
@@ -5683,7 +5683,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             mkv_lora._extract_copied_symbols('[mem:1 kind="doc"]\nval 42\n[/mem:1]', "val 42"),
         )
 
-    def test_r11_bootstrap_strict_mode_and_mkkv_expected_f32_manifest(self) -> None:
+    def test_r11_bootstrap_strict_mode_and_mongrel_kv_expected_f32_manifest(self) -> None:
         import compute_p57_bootstrap_ci as bci
         import export_mongrel_kv_golden as eg
 
@@ -5714,14 +5714,14 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             v2_entry = man["pages"][6]
             self.assertEqual(v2_entry["page_ref"], "golden_synth_fa_5_11_17_23_l23q8_restq4")
             self.assertEqual(v2_entry["quant"], "mixed_v2")
-            self.assertEqual(v2_entry["mkkv_version"], 2)
+            self.assertEqual(v2_entry["mongrel_kv_version"], 2)
             v2b_entry = man["pages"][7]
             self.assertEqual(v2b_entry["page_ref"], "golden_synth_fa_5_11_17_23_l23bf16")
             self.assertEqual(v2b_entry["quant"], "mixed_v2")
-            self.assertEqual(v2b_entry["mkkv_version"], 2)
+            self.assertEqual(v2b_entry["mongrel_kv_version"], 2)
 
     @unittest.skipUnless(HAS_TORCH, "requires torch")
-    def test_r11_fake_quant_matches_mkkv_v1_codec_exact_and_new_knobs(self) -> None:
+    def test_r11_fake_quant_matches_mongrel_kv_v1_codec_exact_and_new_knobs(self) -> None:
         import numpy as np
         import torch
         import approach2_p57_dual_channel as p57
@@ -5729,7 +5729,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         import export_mongrel_kv_golden as eg
         import train_approach2_mongrel_kv_lora as mkv_lora
 
-        # P1-02: bit-exact parity between P5.8 fake quantizer and canonical MKKV v1 codec.
+        # P1-02: bit-exact parity between P5.8 fake quantizer and canonical MongrelKV v1 codec.
         rng = np.random.default_rng(99)
         arr = rng.normal(0.0, 0.7, size=(3, 2, 256)).astype(np.float32)
         t_in = torch.from_numpy(arr.copy())
@@ -6023,7 +6023,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         import approach2_p58_mongrel_kv as p58
         import export_mongrel_kv_golden as eg
 
-        # 1. Verify quantize_pages_per_layer matches canonical MKKV pack/unpack for l23bf16 & l23q8_restq4.
+        # 1. Verify quantize_pages_per_layer matches canonical MongrelKV pack/unpack for l23bf16 & l23q8_restq4.
         rng = np.random.default_rng(2026)
         scope = (5, 11, 17, 23)
         raw_pages = {}
@@ -6285,13 +6285,13 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         ])
         self.assertEqual(args_lb.quantize_kv_layer_bits, "23:8,5:4,11:4,17:4")
 
-    def test_r12_mkkv_v2_mixed_precision_codec_and_7th_golden_page(self) -> None:
+    def test_r12_mongrel_kv_v2_mixed_precision_codec_and_7th_golden_page(self) -> None:
         import struct
         import numpy as np
         import export_mongrel_kv_golden as eg
 
-        self.assertEqual(eg.MKKV_HEADER_BYTES, 20)
-        self.assertEqual(eg.MKKV_V2_LAYER_DESC_BYTES, 24)
+        self.assertEqual(eg.MONGREL_KV_HEADER_BYTES, 20)
+        self.assertEqual(eg.MONGREL_KV_V2_LAYER_DESC_BYTES, 24)
         self.assertEqual(eg.V2_QUANT_TO_WIRE_ID, {"bf16": 1, "int8_g32": 2, "int4_g32": 3})
 
         rng = np.random.default_rng(314)
@@ -6305,10 +6305,10 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             )
             for lid in eg.SCOPE_LAYERS_MAP[scope]
         }
-        blob = eg.encode_mkkv_v2(scope=scope, n_tokens=n_tok, layers_kv=layers_kv, layer_quants=layer_quants)
+        blob = eg.encode_mongrel_kv_v2(scope=scope, n_tokens=n_tok, layers_kv=layers_kv, layer_quants=layer_quants)
         self.assertEqual(len(blob), 20 + 4 * 24 + n_tok * (2176 + 3 * 1152))
 
-        dec = eg.decode_mkkv(blob)
+        dec = eg.decode_mongrel_kv(blob)
         self.assertEqual(dec["version"], 2)
         self.assertEqual(dec["scope"], scope)
         self.assertEqual(dec["quant"], "mixed_v2")
@@ -6321,26 +6321,26 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
 
         # Negative fail-closed checks on v2 header & descriptors.
         with self.assertRaises(ValueError):
-            eg.decode_mkkv_v2(blob[:-1])
+            eg.decode_mongrel_kv_v2(blob[:-1])
         with self.assertRaises(ValueError):
-            eg.decode_mkkv_v2(blob + b"\x00")
+            eg.decode_mongrel_kv_v2(blob + b"\x00")
         bad_q0 = bytearray(blob)
-        lid, hd, _qid, gs, r0, r1, kl, vl, ksl, vsl = struct.unpack_from(eg.MKKV_V2_LAYER_DESC_FMT, bad_q0, 20)
-        struct.pack_into(eg.MKKV_V2_LAYER_DESC_FMT, bad_q0, 20, lid, hd, 0, gs, r0, r1, kl, vl, ksl, vsl)
+        lid, hd, _qid, gs, r0, r1, kl, vl, ksl, vsl = struct.unpack_from(eg.MONGREL_KV_V2_LAYER_DESC_FMT, bad_q0, 20)
+        struct.pack_into(eg.MONGREL_KV_V2_LAYER_DESC_FMT, bad_q0, 20, lid, hd, 0, gs, r0, r1, kl, vl, ksl, vsl)
         with self.assertRaises(ValueError):
-            eg.decode_mkkv_v2(bytes(bad_q0))
+            eg.decode_mongrel_kv_v2(bytes(bad_q0))
         bad_res = bytearray(blob)
-        struct.pack_into(eg.MKKV_V2_LAYER_DESC_FMT, bad_res, 20, lid, hd, 3, gs, 1, r1, kl, vl, ksl, vsl)
+        struct.pack_into(eg.MONGREL_KV_V2_LAYER_DESC_FMT, bad_res, 20, lid, hd, 3, gs, 1, r1, kl, vl, ksl, vsl)
         with self.assertRaises(ValueError):
-            eg.decode_mkkv_v2(bytes(bad_res))
+            eg.decode_mongrel_kv_v2(bytes(bad_res))
         bad_hdr_q = bytearray(blob)
         bad_hdr_q[7] = 1
         with self.assertRaises(ValueError):
-            eg.decode_mkkv_v2(bytes(bad_hdr_q))
+            eg.decode_mongrel_kv_v2(bytes(bad_hdr_q))
         bad_hdr_gs = bytearray(blob)
         bad_hdr_gs[8] = 32
         with self.assertRaises(ValueError):
-            eg.decode_mkkv_v2(bytes(bad_hdr_gs))
+            eg.decode_mongrel_kv_v2(bytes(bad_hdr_gs))
 
         # 3-way mixed fa_plus_22 (bf16 + int8_g32 + int4_g32) roundtrip.
         lq_fa5 = {5: "int4_g32", 11: "int4_g32", 17: "int8_g32", 22: "int8_g32", 23: "bf16"}
@@ -6351,8 +6351,8 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             )
             for lid in eg.SCOPE_LAYERS_MAP["fa_plus_22"]
         }
-        b_fa5 = eg.encode_mkkv_v2(scope="fa_plus_22", n_tokens=2, layers_kv=kv_fa5, layer_quants=lq_fa5)
-        self.assertEqual(eg.decode_mkkv_v2(b_fa5)["layer_quants"], lq_fa5)
+        b_fa5 = eg.encode_mongrel_kv_v2(scope="fa_plus_22", n_tokens=2, layers_kv=kv_fa5, layer_quants=lq_fa5)
+        self.assertEqual(eg.decode_mongrel_kv_v2(b_fa5)["layer_quants"], lq_fa5)
 
         # Synthetic self-test writes 6 v1 pages + 2 v2 pages (l23q8_restq4 & l23bf16) with mixed_v2 manifest.
         with tempfile.TemporaryDirectory() as td:
@@ -6369,9 +6369,9 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             v1_blob = (Path(td) / "golden_synth_fa_plus_22_int8.lat").read_bytes()
             v2_blob = (Path(td) / "golden_synth_fa_5_11_17_23_l23q8_restq4.lat").read_bytes()
             v2b_blob = (Path(td) / "golden_synth_fa_5_11_17_23_l23bf16.lat").read_bytes()
-            self.assertEqual(eg.decode_mkkv(v1_blob)["quant"], "int8_g32")
-            self.assertEqual(eg.decode_mkkv(v2_blob)["quant"], "mixed_v2")
-            self.assertEqual(eg.decode_mkkv(v2b_blob)["layer_quants"], {5: "int8_g32", 11: "int8_g32", 17: "int8_g32", 23: "bf16"})
+            self.assertEqual(eg.decode_mongrel_kv(v1_blob)["quant"], "int8_g32")
+            self.assertEqual(eg.decode_mongrel_kv(v2_blob)["quant"], "mixed_v2")
+            self.assertEqual(eg.decode_mongrel_kv(v2b_blob)["layer_quants"], {5: "int8_g32", 11: "int8_g32", 17: "int8_g32", 23: "bf16"})
 
     def test_r12_export_l23q8_restq4_live_helper_and_manifest(self) -> None:
         import numpy as np
@@ -6423,14 +6423,14 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             scope="fa_5_11_17_23", qname="l23bf16", n_tokens=2, layers_np=layers_np
         )
         self.assertEqual(man_q_v2b, "mixed_v2")
-        self.assertEqual(dec_v2b["version"], eg.MKKV_VERSION_V2)
+        self.assertEqual(dec_v2b["version"], eg.MONGREL_KV_VERSION_V2)
         self.assertEqual(lq_map_v2b, {5: "int8_g32", 11: "int8_g32", 17: "int8_g32", 23: "bf16"})
         self.assertGreater(len(blob_v2b), 0)
         blob_v2, dec_v2, man_q_v2, lq_map = eg._encode_and_decode_golden_blob(
             scope="fa_5_11_17_23", qname="l23q8_restq4", n_tokens=2, layers_np=layers_np
         )
         self.assertEqual(man_q_v2, "mixed_v2")
-        self.assertEqual(dec_v2["version"], eg.MKKV_VERSION_V2)
+        self.assertEqual(dec_v2["version"], eg.MONGREL_KV_VERSION_V2)
         self.assertEqual(dec_v2["quant"], "mixed_v2")
         self.assertEqual(lq_map, {5: "int4_g32", 11: "int4_g32", 17: "int4_g32", 23: "int8_g32"})
         with tempfile.TemporaryDirectory() as td:
@@ -10516,7 +10516,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
                     "cache_hit": True,
                     "execution_route": "LatentKvInjection",
                     "kv_telemetry": {
-                        "mkkv_injected": True,
+                        "mongrel_kv_injected": True,
                         "used_resident_handle": True,
                         "used_inline_fallback": False,
                         "b64_encode_ms": 0.0,
@@ -10604,8 +10604,8 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
 
         # Fail-closed validation checks
         bad = json.loads(json.dumps(rust_rep))
-        bad["runs"][0]["kv_telemetry"]["mkkv_injected"] = False
-        with self.assertRaisesRegex(ValueError, "mkkv_injected must be true"):
+        bad["runs"][0]["kv_telemetry"]["mongrel_kv_injected"] = False
+        with self.assertRaisesRegex(ValueError, "mongrel_kv_injected must be true"):
             rqp.validate_rust_kv_turn_measurements(
                 bad, phase="kv_warm_trusted", expected_scope="fa_5_11_17_23", expected_profile="l5_11q8_l17_23q4"
             )

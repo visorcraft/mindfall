@@ -388,8 +388,9 @@ def _extract_rust_kv_turn_perf(
     tel = run.get("kv_telemetry")
     if not isinstance(tel, dict):
         raise ValueError(f"{ctx} missing kv_telemetry")
-    if tel.get("mkkv_injected") is not True:
-        raise ValueError(f"{ctx}.kv_telemetry.mkkv_injected must be true")
+    # Accept legacy mkkv_injected key for previously archived qualification JSONs.
+    if tel.get("mongrel_kv_injected") is not True and tel.get("mkkv_injected") is not True:
+        raise ValueError(f"{ctx}.kv_telemetry.mongrel_kv_injected must be true")
     cand_ttft = _require_pos_finite_float(tel, "ttft_ms", ctx=f"{ctx}.kv_telemetry")
     cand_tps = _require_pos_finite_float(tel, "decode_tps", ctx=f"{ctx}.kv_telemetry")
 

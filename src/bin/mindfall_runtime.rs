@@ -29,9 +29,9 @@ use mindfall::memory_os::{
     plan_sleep_maintenance, ArtifactTier, ResidencyEntry, ResidencyWeights, SleepBudget,
 };
 use mindfall::memory_page::{
-    decode_mongrel_kv_blob, dequantize_mkkv_bytes_to_f32, dequantize_mkkv_layer_to_f32,
-    encode_mongrel_kv_blob, encode_mongrel_kv_blob_v2, inspect_mkkv_metadata,
-    quantize_tensor_to_mkkv, reconcile_store_kv_cache_invalidations, sha256_bytes_hex,
+    decode_mongrel_kv_blob, dequantize_mongrel_kv_bytes_to_f32, dequantize_mongrel_kv_layer_to_f32,
+    encode_mongrel_kv_blob, encode_mongrel_kv_blob_v2, inspect_mongrel_kv_metadata,
+    quantize_tensor_to_mongrel_kv, reconcile_store_kv_cache_invalidations, sha256_bytes_hex,
     CacheVerificationMode, ExpectedPageQuant, KvQuantKind, MemoryPageManifest, MemoryPageStore,
     MongrelKvLayerBlob, MongrelKvPageBlob, MongrelKvPageSession, PagePayload, PrefixKvCacheIndex,
     DEFAULT_DECODED_CACHE_BYTES,
@@ -108,16 +108,16 @@ fn print_usage() {
         "  --allow-embedder-migrate  Explicitly update _mindfall_embedder_fp.json on embedder mismatch (P0.5)"
     );
     println!(
-        "  --inspect-pages <DIR> Verify manifests, checksums, and MKKV v1/v2 blobs in a MemoryPageStore dir"
+        "  --inspect-pages <DIR> Verify manifests, checksums, and MongrelKV v1/v2 blobs in a MemoryPageStore dir"
     );
     println!(
         "  --sweep-orphan-pages <DIR>  Remove orphan .tmp and unreferenced .raw/.lat files from a page store dir"
     );
     println!(
-        "  --verify-mkkv-parity <DIR>  Verify bit-exact Rust float32 MKKV v1/v2 dequant parity against golden_synth_expected_f32.json"
+        "  --verify-mongrelkv-parity <DIR>  Verify bit-exact Rust float32 MongrelKV v1/v2 dequant parity against golden_synth_expected_f32.json"
     );
     println!(
-        "  --bench-mkkv-arm <SCOPE> <QUANT> <N_TOKENS>  Benchmark MKKV v1/v2 encode/decode/dequant/RoPE-rebase latency (QUANT includes l23q8_restq4)"
+        "  --bench-mongrelkv-arm <SCOPE> <QUANT> <N_TOKENS>  Benchmark MongrelKV v1/v2 encode/decode/dequant/RoPE-rebase latency (QUANT includes l23q8_restq4)"
     );
     println!(
         "  --bench-a2-e2e <SCOPE> <QUANT> <N_TOKENS>    Benchmark cold vs warm zero-rebase MongrelKvPageSession + CitationAllowlistTrie audit"
@@ -129,7 +129,7 @@ fn print_usage() {
         "  --kv-max-decoded-bytes <N>  Override MongrelKvPageSession decoded cache cap in bytes"
     );
     println!(
-        "  --kv-page <MKKV_FILE>       Stage an MKKV v2 page file for automatic LatentKvInjection (--prompt/--repl/--serve)"
+        "  --kv-page <PAGE_FILE>       Stage an MongrelKV v2 page file for automatic LatentKvInjection (--prompt/--repl/--serve)"
     );
     println!(
         "  --kv-page-dir <DIR>         Attach a MemoryPageStore dir for automatic LatentKvInjection (--prompt/--repl/--serve)"
@@ -144,7 +144,7 @@ fn print_usage() {
         "  --kv-expected-adapter-fp <FP> Expected adapter fingerprint for --kv-page-dir auto-resolution"
     );
     println!(
-        "  --bench-kv-turn <MKKV_FILE> Run real end-to-end MindfallRuntime::run_turn_with_kv_page benchmark against --tripi-server"
+        "  --bench-kv-turn <PAGE_FILE> Run real end-to-end MindfallRuntime::run_turn_with_kv_page benchmark against --tripi-server"
     );
     println!("  --prompt-file <PATH>  Read query prompt text from file (for --bench-kv-turn)");
     println!(
@@ -343,8 +343,8 @@ struct CliArgs {
     allow_embedder_migrate: bool,
     inspect_pages: Option<PathBuf>,
     sweep_orphan_pages: Option<PathBuf>,
-    verify_mkkv_parity: Option<PathBuf>,
-    bench_mkkv_arm: Option<(String, String, u32)>,
+    verify_mongrel_kv_parity: Option<PathBuf>,
+    bench_mongrel_kv_arm: Option<(String, String, u32)>,
     bench_a2_e2e: Option<(String, String, u32)>,
     max_decoded_cache_mb: Option<usize>,
     kv_max_decoded_bytes: Option<usize>,
@@ -464,8 +464,8 @@ where
         allow_embedder_migrate: false,
         inspect_pages: None,
         sweep_orphan_pages: None,
-        verify_mkkv_parity: None,
-        bench_mkkv_arm: None,
+        verify_mongrel_kv_parity: None,
+        bench_mongrel_kv_arm: None,
         bench_a2_e2e: None,
         max_decoded_cache_mb: None,
         kv_max_decoded_bytes: None,
@@ -644,29 +644,29 @@ where
                     .ok_or("--sweep-orphan-pages requires a directory path")?;
                 cli.sweep_orphan_pages = Some(PathBuf::from(v));
             }
-            "--verify-mkkv-parity" => {
+            "--verify-mongrelkv-parity" => {
                 let v = args
                     .next()
-                    .ok_or("--verify-mkkv-parity requires a directory path")?;
-                cli.verify_mkkv_parity = Some(PathBuf::from(v));
+                    .ok_or("--verify-mongrelkv-parity requires a directory path")?;
+                cli.verify_mongrel_kv_parity = Some(PathBuf::from(v));
             }
-            "--bench-mkkv-arm" => {
+            "--bench-mongrelkv-arm" => {
                 let scope = args
                     .next()
-                    .ok_or("--bench-mkkv-arm requires <SCOPE> <QUANT> <N_TOKENS>")?;
+                    .ok_or("--bench-mongrelkv-arm requires <SCOPE> <QUANT> <N_TOKENS>")?;
                 let quant = args
                     .next()
-                    .ok_or("--bench-mkkv-arm requires <SCOPE> <QUANT> <N_TOKENS>")?;
+                    .ok_or("--bench-mongrelkv-arm requires <SCOPE> <QUANT> <N_TOKENS>")?;
                 let nt_s = args
                     .next()
-                    .ok_or("--bench-mkkv-arm requires <SCOPE> <QUANT> <N_TOKENS>")?;
+                    .ok_or("--bench-mongrelkv-arm requires <SCOPE> <QUANT> <N_TOKENS>")?;
                 let nt: u32 = nt_s
                     .parse()
-                    .map_err(|_| format!("invalid --bench-mkkv-arm N_TOKENS '{nt_s}'"))?;
+                    .map_err(|_| format!("invalid --bench-mongrelkv-arm N_TOKENS '{nt_s}'"))?;
                 if nt == 0 {
-                    return Err("--bench-mkkv-arm N_TOKENS must be >= 1".into());
+                    return Err("--bench-mongrelkv-arm N_TOKENS must be >= 1".into());
                 }
-                cli.bench_mkkv_arm = Some((scope, quant, nt));
+                cli.bench_mongrel_kv_arm = Some((scope, quant, nt));
             }
             "--bench-a2-e2e" => {
                 let scope = args
@@ -711,7 +711,9 @@ where
                 cli.kv_max_decoded_bytes = Some(n);
             }
             "--kv-page" => {
-                let v = args.next().ok_or("--kv-page requires a .mkkv file path")?;
+                let v = args
+                    .next()
+                    .ok_or("--kv-page requires a MongrelKV page file path")?;
                 cli.kv_page = Some(PathBuf::from(v));
             }
             "--kv-page-dir" => {
@@ -750,7 +752,7 @@ where
             "--bench-kv-turn" => {
                 let v = args
                     .next()
-                    .ok_or("--bench-kv-turn requires a .mkkv file path")?;
+                    .ok_or("--bench-kv-turn requires a MongrelKV page file path")?;
                 cli.bench_kv_turn = Some(PathBuf::from(v));
             }
             "--prompt-file" => {
@@ -1209,7 +1211,7 @@ where
     Ok(cli)
 }
 
-fn parse_mkkv_scope_arg(s: &str) -> mindfall::Result<MongrelKvScope> {
+fn parse_mongrel_kv_scope_arg(s: &str) -> mindfall::Result<MongrelKvScope> {
     match s.trim() {
         "full_0_23" => Ok(MongrelKvScope::Full0To23),
         "top_11_23" => Ok(MongrelKvScope::Top11To23),
@@ -1220,23 +1222,25 @@ fn parse_mkkv_scope_arg(s: &str) -> mindfall::Result<MongrelKvScope> {
         "donor_22_23" => Ok(MongrelKvScope::Donor22To23),
         "donor_23_only" => Ok(MongrelKvScope::Donor23Only),
         other => Err(mindfall::error::MindfallError::Validation(format!(
-            "unknown MKKV scope '{other}'"
+            "unknown MongrelKV scope '{other}'"
         ))),
     }
 }
 
-fn parse_mkkv_quant_arg(s: &str) -> mindfall::Result<KvQuantKind> {
+fn parse_mongrel_kv_quant_arg(s: &str) -> mindfall::Result<KvQuantKind> {
     match s.trim() {
         "bf16" => Ok(KvQuantKind::Bf16),
         "int8" | "int8_g32" => Ok(KvQuantKind::Int8Group32),
         "int4" | "int4_g32" => Ok(KvQuantKind::Int4Group32),
         other => Err(mindfall::error::MindfallError::Validation(format!(
-            "unknown MKKV quant '{other}'"
+            "unknown MongrelKV quant '{other}'"
         ))),
     }
 }
 
-fn run_verify_mkkv_parity(pages_dir: &std::path::Path) -> mindfall::Result<serde_json::Value> {
+fn run_verify_mongrel_kv_parity(
+    pages_dir: &std::path::Path,
+) -> mindfall::Result<serde_json::Value> {
     let store = MemoryPageStore::open(pages_dir)?;
     let insp = store.inspect_all_pages()?;
     if insp.invalid_pages > 0 {
@@ -1281,8 +1285,12 @@ fn run_verify_mkkv_parity(pages_dir: &std::path::Path) -> mindfall::Result<serde
         }
         let mut p_ok = true;
         for (l_blob, l_exp) in blob.layers.iter().zip(layers_exp.iter()) {
-            let (k_f32, v_f32) =
-                dequantize_mkkv_layer_to_f32(l_blob, blob.quant, blob.n_tokens, blob.n_kv_heads)?;
+            let (k_f32, v_f32) = dequantize_mongrel_kv_layer_to_f32(
+                l_blob,
+                blob.quant,
+                blob.n_tokens,
+                blob.n_kv_heads,
+            )?;
             let mut k_bytes = Vec::with_capacity(k_f32.len() * 4);
             for &x in &k_f32 {
                 k_bytes.extend_from_slice(&x.to_le_bytes());
@@ -1322,7 +1330,7 @@ fn run_verify_mkkv_parity(pages_dir: &std::path::Path) -> mindfall::Result<serde
         checked_pages += 1;
         page_results.push(serde_json::json!({
             "page_ref": pref,
-            "mkkv_version": if blob.is_mixed_v2 { 2 } else { 1 },
+            "mongrel_kv_version": if blob.is_mixed_v2 { 2 } else { 1 },
             "scope": blob.scope.as_str(),
             "quant": blob.effective_quant_str(),
             "blob_bytes": lat_bytes.len(),
@@ -1341,14 +1349,14 @@ fn run_verify_mkkv_parity(pages_dir: &std::path::Path) -> mindfall::Result<serde
     }))
 }
 
-fn run_bench_mkkv_arm(
+fn run_bench_mongrel_kv_arm(
     scope_s: &str,
     quant_s: &str,
     n_tokens: u32,
 ) -> mindfall::Result<serde_json::Value> {
-    let scope = parse_mkkv_scope_arg(scope_s)?;
+    let scope = parse_mongrel_kv_scope_arg(scope_s)?;
     let (page, wire, _exp_quant, quant_label) =
-        build_synthetic_mkkv_blob(scope, quant_s, n_tokens)?;
+        build_synthetic_mongrel_kv_blob(scope, quant_s, n_tokens)?;
     let total_elements: usize = page
         .layers
         .iter()
@@ -1364,7 +1372,8 @@ fn run_bench_mkkv_arm(
     let encode_ms = t_enc0.elapsed().as_secs_f64() * 1000.0;
 
     let t_dec0 = std::time::Instant::now();
-    let (decoded_meta, (mut layers_k_f32, _layers_v_f32)) = dequantize_mkkv_bytes_to_f32(&wire)?;
+    let (decoded_meta, (mut layers_k_f32, _layers_v_f32)) =
+        dequantize_mongrel_kv_bytes_to_f32(&wire)?;
     let decode_dequant_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
 
     let geom = BoltKvGeometry::nemotron_bolt_e4b();
@@ -1393,7 +1402,7 @@ fn run_bench_mkkv_arm(
     };
 
     Ok(serde_json::json!({
-        "mkkv_version": if decoded_meta.is_mixed_v2 { 2 } else { 1 },
+        "mongrel_kv_version": if decoded_meta.is_mixed_v2 { 2 } else { 1 },
         "scope": scope.as_str(),
         "quant": quant_label,
         "n_tokens": n_tokens,
@@ -1415,7 +1424,7 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn build_synthetic_mkkv_blob(
+fn build_synthetic_mongrel_kv_blob(
     scope: MongrelKvScope,
     quant_s: &str,
     n_tokens: u32,
@@ -1452,7 +1461,7 @@ fn build_synthetic_mkkv_blob(
     let uniform_quant = if mixed_preset.is_some() {
         KvQuantKind::Int4Group32
     } else {
-        parse_mkkv_quant_arg(quant_s)?
+        parse_mongrel_kv_quant_arg(quant_s)?
     };
     let geom = BoltKvGeometry::nemotron_bolt_e4b();
     let n_kv_heads = geom.global_nkv as u16;
@@ -1520,8 +1529,8 @@ fn build_synthetic_mkkv_blob(
         let n_el = (n_tokens as usize) * (n_kv_heads as usize) * (hd as usize);
         let k_src: Vec<f32> = (0..n_el).map(|_| next_f32()).collect();
         let v_src: Vec<f32> = (0..n_el).map(|_| next_f32()).collect();
-        let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&k_src, lq)?;
-        let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&v_src, lq)?;
+        let (k_data, k_scales_f16) = quantize_tensor_to_mongrel_kv(&k_src, lq)?;
+        let (v_data, v_scales_f16) = quantize_tensor_to_mongrel_kv(&v_src, lq)?;
         layers.push(MongrelKvLayerBlob {
             layer_id: lid,
             head_dim: hd,
@@ -1575,8 +1584,9 @@ fn run_bench_a2_e2e(
     n_tokens: u32,
     max_decoded_cache_bytes: usize,
 ) -> mindfall::Result<serde_json::Value> {
-    let scope = parse_mkkv_scope_arg(scope_s)?;
-    let (page, wire, exp_quant, quant_label) = build_synthetic_mkkv_blob(scope, quant_s, n_tokens)?;
+    let scope = parse_mongrel_kv_scope_arg(scope_s)?;
+    let (page, wire, exp_quant, quant_label) =
+        build_synthetic_mongrel_kv_blob(scope, quant_s, n_tokens)?;
     let tmp_dir = std::env::temp_dir().join(format!(
         "mindfall_bench_a2_e2e_{}_{}",
         std::process::id(),
@@ -1717,7 +1727,7 @@ fn run_bench_a2_e2e(
     Ok(serde_json::json!({
         "scope": scope.as_str(),
         "quant": quant_label,
-        "mkkv_version": if page.is_mixed_v2 { 2 } else { 1 },
+        "mongrel_kv_version": if page.is_mixed_v2 { 2 } else { 1 },
         "n_tokens": n_tokens,
         "blob_bytes": wire.len(),
         "bytes_per_token": ((wire.len() as f64) / (n_tokens as f64) * 100.0).round() / 100.0,
@@ -1753,7 +1763,7 @@ fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
-const MAX_BENCH_MKKV_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_BENCH_MONGREL_KV_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_BENCH_PROMPT_BYTES: u64 = 4 * 1024 * 1024;
 
 fn read_bounded_bytes(path: &PathBuf, max_bytes: u64) -> mindfall::Result<Vec<u8>> {
@@ -1814,7 +1824,7 @@ fn create_private_temp_dir(prefix: &str) -> mindfall::Result<PathBuf> {
 
 #[allow(clippy::too_many_arguments)]
 fn run_bench_kv_turn(
-    mkkv_path: &PathBuf,
+    mongrel_kv_path: &PathBuf,
     tripi_addr: &str,
     endpoint: TriPiServerEndpoint,
     tenant_id: i64,
@@ -1829,9 +1839,9 @@ fn run_bench_kv_turn(
             "invalid --tenant ({tenant_id}): must be > 0"
         )));
     }
-    let mkkv_bytes = read_bounded_bytes(mkkv_path, MAX_BENCH_MKKV_BYTES)?;
-    let raw_mkkv_len = mkkv_bytes.len();
-    let meta = inspect_mkkv_metadata(&mkkv_bytes)?;
+    let mongrel_kv_bytes = read_bounded_bytes(mongrel_kv_path, MAX_BENCH_MONGREL_KV_BYTES)?;
+    let raw_mongrel_kv_len = mongrel_kv_bytes.len();
+    let meta = inspect_mongrel_kv_metadata(&mongrel_kv_bytes)?;
     let scope = meta.scope;
     let exp_quant = if meta.is_mixed_v2 {
         ExpectedPageQuant::MixedV2
@@ -1889,7 +1899,7 @@ fn run_bench_kv_turn(
     let mut hasher = Sha256::new();
     hasher.update(&raw);
     hasher.update([0x01]);
-    hasher.update(&mkkv_bytes);
+    hasher.update(&mongrel_kv_bytes);
     let mut checksum = String::with_capacity(64);
     for b in hasher.finalize() {
         checksum.push_str(&format!("{b:02x}"));
@@ -1930,14 +1940,14 @@ fn run_bench_kv_turn(
         &manifest,
         &PagePayload {
             raw_bytes: raw,
-            latent_blob: Some(mkkv_bytes),
+            latent_blob: Some(mongrel_kv_bytes),
         },
     )?;
 
     let kv_session = Arc::new(Mutex::new(
         MongrelKvPageSession::new(
             WorkingSetBudget {
-                max_bytes: raw_mkkv_len.saturating_mul(4).max(1024 * 1024),
+                max_bytes: raw_mongrel_kv_len.saturating_mul(4).max(1024 * 1024),
                 max_entries: 16,
             },
             128,
@@ -2052,10 +2062,13 @@ fn run_bench_kv_turn(
         let total_wall_ms = prepare_ms + turn_wall_ms;
         // Fail closed if the server did not actually perform latent KV injection (Codex P2-03).
         if out.execution_route != Some(mindfall::adaptive_router::ExecutionRoute::LatentKvInjection)
-            || out.kv_telemetry.as_ref().is_none_or(|t| !t.mkkv_injected)
+            || out
+                .kv_telemetry
+                .as_ref()
+                .is_none_or(|t| !t.mongrel_kv_injected)
         {
             return Err(mindfall::error::MindfallError::Runtime(format!(
-                "KV benchmark arm '{label}' did not confirm LatentKvInjection with mkkv_injected=true (route={:?})",
+                "KV benchmark arm '{label}' did not confirm LatentKvInjection with mongrel_kv_injected=true (route={:?})",
                 out.execution_route
             )));
         }
@@ -2111,14 +2124,14 @@ fn run_bench_kv_turn(
     }
     Ok(serde_json::json!({
         "schema": "mindfall.bench_kv_turn.v1",
-        "mkkv_path": mkkv_path.display().to_string(),
+        "mongrel_kv_path": mongrel_kv_path.display().to_string(),
         "tenant_id": tenant_id,
         "server_model": rt.backend().discovered_model_id(),
         "scope": scope.as_str(),
         "quant": meta.effective_quant_str(),
         "layer_quants": serde_json::Value::Object(layer_quants_map),
         "n_tokens": meta.n_tokens,
-        "raw_mkkv_bytes": raw_mkkv_len,
+        "raw_mongrel_kv_bytes": raw_mongrel_kv_len,
         "decoded_cache_bytes": decoded_cache_bytes,
         "decoded_cache_len": decoded_cache_len,
         "max_decoded_cache_bytes": cap_bytes,
@@ -3407,14 +3420,14 @@ fn build_runtime_kv_attachments(
         });
     }
 
-    let mkkv_path = cli.kv_page.as_ref().expect("checked is_some above");
-    let mkkv_bytes = read_bounded_bytes(mkkv_path, MAX_BENCH_MKKV_BYTES)?;
-    let raw_mkkv_len = mkkv_bytes.len();
-    let meta = inspect_mkkv_metadata(&mkkv_bytes)?;
+    let mongrel_kv_path = cli.kv_page.as_ref().expect("checked is_some above");
+    let mongrel_kv_bytes = read_bounded_bytes(mongrel_kv_path, MAX_BENCH_MONGREL_KV_BYTES)?;
+    let raw_mongrel_kv_len = mongrel_kv_bytes.len();
+    let meta = inspect_mongrel_kv_metadata(&mongrel_kv_bytes)?;
     if !meta.is_mixed_v2 {
         return Err(mindfall::error::MindfallError::Validation(format!(
-            "--kv-page {} is not an MKKV v2 blob (required for LatentKvInjection)",
-            mkkv_path.display()
+            "--kv-page {} is not an MongrelKV v2 blob (required for LatentKvInjection)",
+            mongrel_kv_path.display()
         )));
     }
     let tmp_dir = create_private_temp_dir("mindfall_kv_page")?;
@@ -3454,7 +3467,7 @@ fn build_runtime_kv_attachments(
     let mut hasher = Sha256::new();
     hasher.update(&raw);
     hasher.update([0x01]);
-    hasher.update(&mkkv_bytes);
+    hasher.update(&mongrel_kv_bytes);
     let mut checksum = String::with_capacity(64);
     for b in hasher.finalize() {
         checksum.push_str(&format!("{b:02x}"));
@@ -3498,13 +3511,13 @@ fn build_runtime_kv_attachments(
         &manifest,
         &PagePayload {
             raw_bytes: raw,
-            latent_blob: Some(mkkv_bytes),
+            latent_blob: Some(mongrel_kv_bytes),
         },
     )?;
 
     let mut sess = MongrelKvPageSession::new(
         WorkingSetBudget {
-            max_bytes: raw_mkkv_len
+            max_bytes: raw_mongrel_kv_len
                 .saturating_mul(4)
                 .max(max_decoded_cache_bytes)
                 .max(1024 * 1024),
@@ -3660,8 +3673,8 @@ fn main() {
     if cli.mcp
         && (cli.inspect_pages.is_some()
             || cli.sweep_orphan_pages.is_some()
-            || cli.verify_mkkv_parity.is_some()
-            || cli.bench_mkkv_arm.is_some()
+            || cli.verify_mongrel_kv_parity.is_some()
+            || cli.bench_mongrel_kv_arm.is_some()
             || cli.bench_a2_e2e.is_some()
             || cli.bench_kv_turn.is_some()
             || cli.compile_evidence.is_some()
@@ -3675,7 +3688,7 @@ fn main() {
             || cli.route_shards.is_some())
     {
         eprintln!(
-            "error: --mcp cannot be combined with page/MKKV/cartridge/evidence/qualify/bridge/media/routing CLI flags (stdout must remain pure JSON-RPC 2.0)"
+            "error: --mcp cannot be combined with page/MongrelKV/cartridge/evidence/qualify/bridge/media/routing CLI flags (stdout must remain pure JSON-RPC 2.0)"
         );
         process::exit(2);
     }
@@ -3698,8 +3711,8 @@ fn main() {
                 );
                 if cli.inspect_pages.is_none()
                     && cli.sweep_orphan_pages.is_none()
-                    && cli.verify_mkkv_parity.is_none()
-                    && cli.bench_mkkv_arm.is_none()
+                    && cli.verify_mongrel_kv_parity.is_none()
+                    && cli.bench_mongrel_kv_arm.is_none()
                     && cli.bench_a2_e2e.is_none()
                     && cli.pack_cartridge.is_none()
                     && cli.verify_cartridge.is_none()
@@ -3736,8 +3749,8 @@ fn main() {
                 }
                 if cli.inspect_pages.is_none()
                     && cli.sweep_orphan_pages.is_none()
-                    && cli.verify_mkkv_parity.is_none()
-                    && cli.bench_mkkv_arm.is_none()
+                    && cli.verify_mongrel_kv_parity.is_none()
+                    && cli.bench_mongrel_kv_arm.is_none()
                     && cli.bench_a2_e2e.is_none()
                     && cli.pack_cartridge.is_none()
                     && cli.verify_cartridge.is_none()
@@ -3771,8 +3784,8 @@ fn main() {
                 );
                 if cli.inspect_pages.is_none()
                     && cli.sweep_orphan_pages.is_none()
-                    && cli.verify_mkkv_parity.is_none()
-                    && cli.bench_mkkv_arm.is_none()
+                    && cli.verify_mongrel_kv_parity.is_none()
+                    && cli.bench_mongrel_kv_arm.is_none()
                     && cli.bench_kv_turn.is_none()
                     && cli.pack_cartridge.is_none()
                     && cli.verify_cartridge.is_none()
@@ -3789,7 +3802,7 @@ fn main() {
         }
     }
 
-    if let Some(ref mkkv_path) = cli.bench_kv_turn {
+    if let Some(ref mongrel_kv_path) = cli.bench_kv_turn {
         let Some(ref tripi_addr) = cli.tripi_server else {
             eprintln!("error: --bench-kv-turn requires --tripi-server <HOST:PORT>");
             process::exit(2);
@@ -3831,7 +3844,7 @@ fn main() {
             None
         };
         match run_bench_kv_turn(
-            mkkv_path,
+            mongrel_kv_path,
             tripi_addr,
             cli.tripi_endpoint,
             cli.tenant_id,
@@ -3908,8 +3921,8 @@ fn main() {
                 );
                 if cli.inspect_pages.is_none()
                     && cli.sweep_orphan_pages.is_none()
-                    && cli.verify_mkkv_parity.is_none()
-                    && cli.bench_mkkv_arm.is_none()
+                    && cli.verify_mongrel_kv_parity.is_none()
+                    && cli.bench_mongrel_kv_arm.is_none()
                     && cli.verify_cartridge.is_none()
                     && cli.sleep_maintenance.is_none()
                     && cli.db.is_none()
@@ -3954,8 +3967,8 @@ fn main() {
                 );
                 if cli.inspect_pages.is_none()
                     && cli.sweep_orphan_pages.is_none()
-                    && cli.verify_mkkv_parity.is_none()
-                    && cli.bench_mkkv_arm.is_none()
+                    && cli.verify_mongrel_kv_parity.is_none()
+                    && cli.bench_mongrel_kv_arm.is_none()
                     && cli.sleep_maintenance.is_none()
                     && cli.db.is_none()
                 {
@@ -3978,8 +3991,8 @@ fn main() {
                 );
                 if cli.inspect_pages.is_none()
                     && cli.sweep_orphan_pages.is_none()
-                    && cli.verify_mkkv_parity.is_none()
-                    && cli.bench_mkkv_arm.is_none()
+                    && cli.verify_mongrel_kv_parity.is_none()
+                    && cli.bench_mongrel_kv_arm.is_none()
                     && cli.db.is_none()
                 {
                     return;
@@ -3992,8 +4005,8 @@ fn main() {
         }
     }
 
-    if let Some(ref pages_dir) = cli.verify_mkkv_parity {
-        match run_verify_mkkv_parity(pages_dir) {
+    if let Some(ref pages_dir) = cli.verify_mongrel_kv_parity {
+        match run_verify_mongrel_kv_parity(pages_dir) {
             Ok(summary) => {
                 println!(
                     "{}",
@@ -4004,21 +4017,21 @@ fn main() {
                 }
                 if cli.inspect_pages.is_none()
                     && cli.sweep_orphan_pages.is_none()
-                    && cli.bench_mkkv_arm.is_none()
+                    && cli.bench_mongrel_kv_arm.is_none()
                     && cli.db.is_none()
                 {
                     return;
                 }
             }
             Err(e) => {
-                eprintln!("verify-mkkv-parity error: {e}");
+                eprintln!("verify-mongrelkv-parity error: {e}");
                 process::exit(1);
             }
         }
     }
 
-    if let Some((ref scope_s, ref quant_s, n_tokens)) = cli.bench_mkkv_arm {
-        match run_bench_mkkv_arm(scope_s, quant_s, n_tokens) {
+    if let Some((ref scope_s, ref quant_s, n_tokens)) = cli.bench_mongrel_kv_arm {
+        match run_bench_mongrel_kv_arm(scope_s, quant_s, n_tokens) {
             Ok(summary) => {
                 println!(
                     "{}",
@@ -4032,7 +4045,7 @@ fn main() {
                 }
             }
             Err(e) => {
-                eprintln!("bench-mkkv-arm error: {e}");
+                eprintln!("bench-mongrelkv-arm error: {e}");
                 process::exit(1);
             }
         }
@@ -5630,9 +5643,11 @@ mod tests {
     #[test]
     fn test_earlyq8_and_lateq8_equal_byte_mixed_v2_presets() {
         let (early_page, early_wire, early_kind, early_label) =
-            build_synthetic_mkkv_blob(MongrelKvScope::Fa5To23GlobalOnly, "earlyq8", 32).unwrap();
+            build_synthetic_mongrel_kv_blob(MongrelKvScope::Fa5To23GlobalOnly, "earlyq8", 32)
+                .unwrap();
         let (late_page, late_wire, late_kind, late_label) =
-            build_synthetic_mkkv_blob(MongrelKvScope::Fa5To23GlobalOnly, "lateq8", 32).unwrap();
+            build_synthetic_mongrel_kv_blob(MongrelKvScope::Fa5To23GlobalOnly, "lateq8", 32)
+                .unwrap();
         assert_eq!(early_kind, ExpectedPageQuant::MixedV2);
         assert_eq!(late_kind, ExpectedPageQuant::MixedV2);
         assert_eq!(early_label, "earlyq8");
@@ -5666,20 +5681,31 @@ mod tests {
                 (23, Some(KvQuantKind::Int8Group32)),
             ]
         );
-        assert!(build_synthetic_mkkv_blob(MongrelKvScope::Donor23Only, "earlyq8", 32).is_err());
-        assert!(build_synthetic_mkkv_blob(MongrelKvScope::Donor23Only, "lateq8", 32).is_err());
+        assert!(
+            build_synthetic_mongrel_kv_blob(MongrelKvScope::Donor23Only, "earlyq8", 32).is_err()
+        );
+        assert!(
+            build_synthetic_mongrel_kv_blob(MongrelKvScope::Donor23Only, "lateq8", 32).is_err()
+        );
     }
 
     #[test]
     fn test_l23q8_protected_mixed_v2_presets() {
         let (early_page, early_wire, _, _) =
-            build_synthetic_mkkv_blob(MongrelKvScope::Fa5To23GlobalOnly, "earlyq8", 32).unwrap();
-        let (p5_23, w5_23, k5_23, l5_23) =
-            build_synthetic_mkkv_blob(MongrelKvScope::Fa5To23GlobalOnly, "l5_23q8_l11_17q4", 32)
+            build_synthetic_mongrel_kv_blob(MongrelKvScope::Fa5To23GlobalOnly, "earlyq8", 32)
                 .unwrap();
-        let (p5_11_23, w5_11_23, k5_11_23, l5_11_23) =
-            build_synthetic_mkkv_blob(MongrelKvScope::Fa5To23GlobalOnly, "l5_11_23q8_l17q4", 32)
-                .unwrap();
+        let (p5_23, w5_23, k5_23, l5_23) = build_synthetic_mongrel_kv_blob(
+            MongrelKvScope::Fa5To23GlobalOnly,
+            "l5_23q8_l11_17q4",
+            32,
+        )
+        .unwrap();
+        let (p5_11_23, w5_11_23, k5_11_23, l5_11_23) = build_synthetic_mongrel_kv_blob(
+            MongrelKvScope::Fa5To23GlobalOnly,
+            "l5_11_23q8_l17q4",
+            32,
+        )
+        .unwrap();
         assert_eq!(k5_23, ExpectedPageQuant::MixedV2);
         assert_eq!(k5_11_23, ExpectedPageQuant::MixedV2);
         assert_eq!(l5_23, "l5_23q8_l11_17q4");
@@ -5720,12 +5746,18 @@ mod tests {
         let dec_5_11_23 = decode_mongrel_kv_blob(&w5_11_23).unwrap();
         assert_eq!(dec_5_23.layers.len(), 4);
         assert_eq!(dec_5_11_23.layers.len(), 4);
-        assert!(
-            build_synthetic_mkkv_blob(MongrelKvScope::Donor23Only, "l5_23q8_l11_17q4", 32).is_err()
-        );
-        assert!(
-            build_synthetic_mkkv_blob(MongrelKvScope::Donor23Only, "l5_11_23q8_l17q4", 32).is_err()
-        );
+        assert!(build_synthetic_mongrel_kv_blob(
+            MongrelKvScope::Donor23Only,
+            "l5_23q8_l11_17q4",
+            32
+        )
+        .is_err());
+        assert!(build_synthetic_mongrel_kv_blob(
+            MongrelKvScope::Donor23Only,
+            "l5_11_23q8_l17q4",
+            32
+        )
+        .is_err());
     }
 
     #[test]

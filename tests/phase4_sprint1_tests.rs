@@ -413,10 +413,10 @@ fn p45_mongrel_kv_scope_parity_and_manifest_scope_validation() {
 }
 
 #[test]
-fn p43_mkkv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
+fn p43_mongrel_kv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
     use mindfall::memory_page::{
         decode_mongrel_kv_blob, encode_mongrel_kv_blob, KvQuantKind, MongrelKvLayerBlob,
-        MongrelKvPageBlob, MKKV_HEADER_BYTES, MKKV_LAYER_DESC_BYTES,
+        MongrelKvPageBlob, MONGREL_KV_HEADER_BYTES, MONGREL_KV_LAYER_DESC_BYTES,
     };
     use std::process::Command;
 
@@ -461,7 +461,8 @@ fn p43_mkkv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
             layers,
         };
         let encoded = encode_mongrel_kv_blob(&blob).unwrap();
-        let overhead = MKKV_HEADER_BYTES + scope.layer_ids().len() * MKKV_LAYER_DESC_BYTES;
+        let overhead =
+            MONGREL_KV_HEADER_BYTES + scope.layer_ids().len() * MONGREL_KV_LAYER_DESC_BYTES;
         assert_eq!(encoded.len(), overhead + (n_tokens as usize) * bpt);
         let decoded = decode_mongrel_kv_blob(&encoded).unwrap();
         assert_eq!(decoded, blob);
@@ -515,7 +516,7 @@ fn p43_mkkv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
         layers,
     })
     .unwrap();
-    let raw = b"mkkv page raw body".to_vec();
+    let raw = b"mongrelkv page raw body".to_vec();
     let manifest = MemoryPageManifest {
         memory_id: 10,
         revision_id: 1,
@@ -540,7 +541,7 @@ fn p43_mkkv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
         dtype: "int8".into(),
         quantization: "int8_g32".into(),
         position_contract: "abs_rope_sw512".into(),
-        payload_reference: "p_mkkv_1".into(),
+        payload_reference: "p_mongrel_kv_1".into(),
         checksum: combined_checksum(&raw, Some(&lat)),
         manifest_hmac_hex: None,
     };
@@ -569,8 +570,8 @@ fn p43_mkkv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
     assert_eq!(insp_json["valid_pages"], 1);
     assert_eq!(insp_json["invalid_pages"], 0);
     assert_eq!(insp_json["orphan_files"].as_array().unwrap().len(), 1);
-    assert_eq!(insp_json["pages"][0]["mkkv_scope"], "fa_plus_22");
-    assert_eq!(insp_json["pages"][0]["mkkv_quant"], "int8_g32");
+    assert_eq!(insp_json["pages"][0]["mongrel_kv_scope"], "fa_plus_22");
+    assert_eq!(insp_json["pages"][0]["mongrel_kv_quant"], "int8_g32");
 
     let swp = Command::new(bin)
         .args(["--sweep-orphan-pages", dir.path().to_str().unwrap()])
@@ -582,7 +583,7 @@ fn p43_mkkv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
     assert_eq!(swp_json["retained_manifests"], 1);
 
     // Corrupt 1 byte in .lat and verify --inspect-pages fails closed.
-    let lat_path = dir.path().join("p_mkkv_1.lat");
+    let lat_path = dir.path().join("p_mongrel_kv_1.lat");
     let mut bytes = fs::read(&lat_path).unwrap();
     bytes[25] ^= 0xFF;
     fs::write(&lat_path, &bytes).unwrap();
@@ -610,10 +611,10 @@ fn p43_mkkv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
     assert_eq!(store.sweep_orphan_files_locked().unwrap(), (0, 1));
 
     // Codex R11 P1-03: stage_and_publish enforces strict immutability (refuses overwrite).
-    let raw_p1 = fs::read(dir.path().join("p_mkkv_1.raw")).unwrap();
-    let lat_p1 = fs::read(dir.path().join("p_mkkv_1.lat")).unwrap();
+    let raw_p1 = fs::read(dir.path().join("p_mongrel_kv_1.raw")).unwrap();
+    let lat_p1 = fs::read(dir.path().join("p_mongrel_kv_1.lat")).unwrap();
     let man_p1: MemoryPageManifest =
-        serde_json::from_slice(&fs::read(dir.path().join("p_mkkv_1.manifest.json")).unwrap())
+        serde_json::from_slice(&fs::read(dir.path().join("p_mongrel_kv_1.manifest.json")).unwrap())
             .unwrap();
     assert!(store
         .stage_and_publish(
@@ -626,36 +627,45 @@ fn p43_mkkv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
         .is_err());
 
     // Codex R10B P2-02 & R11 P2-01: manifest metadata mismatch fails BOTH inspect AND load_verified.
-    let man_path = dir.path().join("p_mkkv_1.manifest.json");
+    let man_path = dir.path().join("p_mongrel_kv_1.manifest.json");
     let orig_man = fs::read_to_string(&man_path).unwrap();
     let mut bad_man: serde_json::Value = serde_json::from_str(&orig_man).unwrap();
     bad_man["quantization"] = serde_json::json!("int4_g32");
     fs::write(&man_path, serde_json::to_vec_pretty(&bad_man).unwrap()).unwrap();
     assert_eq!(store.inspect_all_pages().unwrap().invalid_pages, 1);
     assert!(store
-        .load_verified("p_mkkv_1", "tok-v1", "bolt-e4b", PageTransport::Latent)
+        .load_verified(
+            "p_mongrel_kv_1",
+            "tok-v1",
+            "bolt-e4b",
+            PageTransport::Latent
+        )
         .is_err());
     fs::write(&man_path, &orig_man).unwrap();
     // Missing .lat for representation_kind=mongrel_kv fails closed even with valid raw checksum.
-    let raw_bytes = fs::read(dir.path().join("p_mkkv_1.raw")).unwrap();
+    let raw_bytes = fs::read(dir.path().join("p_mongrel_kv_1.raw")).unwrap();
     let mut no_lat_man: serde_json::Value = serde_json::from_str(&orig_man).unwrap();
-    no_lat_man["payload_reference"] = serde_json::json!("p_mkkv_missing_lat");
+    no_lat_man["payload_reference"] = serde_json::json!("p_mongrel_kv_missing_lat");
     no_lat_man["checksum"] =
         serde_json::json!(sha256_bytes_hex(&[raw_bytes.as_slice(), &[0x00]].concat()));
-    fs::write(dir.path().join("p_mkkv_missing_lat.raw"), &raw_bytes).unwrap();
+    fs::write(dir.path().join("p_mongrel_kv_missing_lat.raw"), &raw_bytes).unwrap();
     fs::write(
-        dir.path().join("p_mkkv_missing_lat.manifest.json"),
+        dir.path().join("p_mongrel_kv_missing_lat.manifest.json"),
         serde_json::to_vec_pretty(&no_lat_man).unwrap(),
     )
     .unwrap();
     assert_eq!(store.inspect_all_pages().unwrap().invalid_pages, 1);
     // Sweep NEVER deletes .manifest.json files (Codex R10B P1-02).
     assert_eq!(store.sweep_orphan_files_locked().unwrap().1, 2);
-    assert!(dir.path().join("p_mkkv_missing_lat.manifest.json").exists());
+    assert!(dir
+        .path()
+        .join("p_mongrel_kv_missing_lat.manifest.json")
+        .exists());
 
-    // Backlog #1 & #2: Pure-Rust MKKV quant/dequant roundtrip + authorized exact-prefix KV injection plan.
+    // Backlog #1 & #2: Pure-Rust MongrelKV quant/dequant roundtrip + authorized exact-prefix KV injection plan.
     use mindfall::memory_page::{
-        dequantize_mkkv_tensor_to_f32, plan_authorized_kv_injection, quantize_tensor_to_mkkv,
+        dequantize_mongrel_kv_tensor_to_f32, plan_authorized_kv_injection,
+        quantize_tensor_to_mongrel_kv,
     };
     use mindfall::working_set::{WorkingSetBudget, WorkingSetController};
 
@@ -665,8 +675,8 @@ fn p43_mkkv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
         (KvQuantKind::Int8Group32, 0.03f32),
         (KvQuantKind::Int4Group32, 0.35f32),
     ] {
-        let (d, s) = quantize_tensor_to_mkkv(&vals, q).unwrap();
-        let rec = dequantize_mkkv_tensor_to_f32(&d, &s, q, vals.len()).unwrap();
+        let (d, s) = quantize_tensor_to_mongrel_kv(&vals, q).unwrap();
+        let rec = dequantize_mongrel_kv_tensor_to_f32(&d, &s, q, vals.len()).unwrap();
         let max_d = vals
             .iter()
             .zip(rec.iter())
@@ -682,7 +692,7 @@ fn p43_mkkv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
     let plan = plan_authorized_kv_injection(
         &store,
         &mut ws,
-        &["p_mkkv_1".to_string()],
+        &["p_mongrel_kv_1".to_string()],
         man_p1.principal_scope.0,
         man_p1.principal_scope.1,
         7,
@@ -704,7 +714,7 @@ fn p43_mkkv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
     assert!(plan_authorized_kv_injection(
         &store,
         &mut ws,
-        &["p_mkkv_1".to_string()],
+        &["p_mongrel_kv_1".to_string()],
         man_p1.principal_scope.0 + 99,
         man_p1.principal_scope.1,
         7,
@@ -722,7 +732,7 @@ fn p43_mkkv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
     assert!(plan_authorized_kv_injection(
         &store,
         &mut ws,
-        &["p_mkkv_1".to_string()],
+        &["p_mongrel_kv_1".to_string()],
         man_p1.principal_scope.0,
         man_p1.principal_scope.1,
         7,
@@ -740,12 +750,13 @@ fn p43_mkkv_v1_roundtrip_byte_parity_validation_and_cli_inspect() {
 }
 
 #[test]
-fn p43_mkkv_v2_mixed_precision_roundtrip_manifest_validation_and_bench_cli() {
+fn p43_mongrel_kv_v2_mixed_precision_roundtrip_manifest_validation_and_bench_cli() {
     use mindfall::memory_page::{
-        decode_mongrel_kv_blob, dequantize_mkkv_layer_to_f32, encode_mongrel_kv_blob,
-        encode_mongrel_kv_blob_v2, quantize_tensor_to_mkkv, verify_manifest_and_mkkv_blob,
-        KvQuantKind, MongrelKvLayerBlob, MongrelKvPageBlob, MKKV_HEADER_BYTES, MKKV_QUANT_MIXED_V2,
-        MKKV_V2_LAYER_DESC_BYTES, MKKV_VERSION_V2,
+        decode_mongrel_kv_blob, dequantize_mongrel_kv_layer_to_f32, encode_mongrel_kv_blob,
+        encode_mongrel_kv_blob_v2, quantize_tensor_to_mongrel_kv,
+        verify_manifest_and_mongrel_kv_blob, KvQuantKind, MongrelKvLayerBlob, MongrelKvPageBlob,
+        MONGREL_KV_HEADER_BYTES, MONGREL_KV_QUANT_MIXED_V2, MONGREL_KV_V2_LAYER_DESC_BYTES,
+        MONGREL_KV_VERSION_V2,
     };
     use std::process::Command;
 
@@ -768,8 +779,8 @@ fn p43_mkkv_v2_mixed_precision_roundtrip_manifest_validation_and_bench_cli() {
         let v_src: Vec<f32> = (0..n_el)
             .map(|i| ((i as f32) * 0.013 - lid as f32).cos() * 0.6)
             .collect();
-        let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&k_src, lq).unwrap();
-        let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&v_src, lq).unwrap();
+        let (k_data, k_scales_f16) = quantize_tensor_to_mongrel_kv(&k_src, lq).unwrap();
+        let (v_data, v_scales_f16) = quantize_tensor_to_mongrel_kv(&v_src, lq).unwrap();
         let layer_blob = MongrelKvLayerBlob {
             layer_id: lid,
             head_dim: hd,
@@ -781,7 +792,8 @@ fn p43_mkkv_v2_mixed_precision_roundtrip_manifest_validation_and_bench_cli() {
             v_scales_f16,
         };
         let (ek, ev) =
-            dequantize_mkkv_layer_to_f32(&layer_blob, KvQuantKind::Bf16, n_tokens, 2).unwrap();
+            dequantize_mongrel_kv_layer_to_f32(&layer_blob, KvQuantKind::Bf16, n_tokens, 2)
+                .unwrap();
         expected_f32.push((lid, lq, ek, ev));
         layers.push(layer_blob);
     }
@@ -803,19 +815,19 @@ fn p43_mkkv_v2_mixed_precision_roundtrip_manifest_validation_and_bench_cli() {
     // Header checks: version=2, quant_id=0xFF, group_size=0, flags=0.
     assert_eq!(
         u16::from_le_bytes([encoded[4], encoded[5]]),
-        MKKV_VERSION_V2
+        MONGREL_KV_VERSION_V2
     );
-    assert_eq!(encoded[7], MKKV_QUANT_MIXED_V2);
+    assert_eq!(encoded[7], MONGREL_KV_QUANT_MIXED_V2);
     assert_eq!(u16::from_le_bytes([encoded[8], encoded[9]]), 0);
     // Exact byte size: 20 B header + 4 * 24 B descriptors + 2 tokens * 5,632 B/tok.
-    let overhead = MKKV_HEADER_BYTES + 4 * MKKV_V2_LAYER_DESC_BYTES;
+    let overhead = MONGREL_KV_HEADER_BYTES + 4 * MONGREL_KV_V2_LAYER_DESC_BYTES;
     assert_eq!(encoded.len(), overhead + (n_tokens as usize) * 5_632);
 
     // Check first layer descriptor uses v2 quant ID (3 = int4_g32), group_size=32, reserved=0,0.
-    assert_eq!(encoded[MKKV_HEADER_BYTES + 4], 3);
-    assert_eq!(encoded[MKKV_HEADER_BYTES + 5], 32);
-    assert_eq!(encoded[MKKV_HEADER_BYTES + 6], 0);
-    assert_eq!(encoded[MKKV_HEADER_BYTES + 7], 0);
+    assert_eq!(encoded[MONGREL_KV_HEADER_BYTES + 4], 3);
+    assert_eq!(encoded[MONGREL_KV_HEADER_BYTES + 5], 32);
+    assert_eq!(encoded[MONGREL_KV_HEADER_BYTES + 6], 0);
+    assert_eq!(encoded[MONGREL_KV_HEADER_BYTES + 7], 0);
 
     // Auto-dispatching decode round-trips bit-identically and dequant respects per-layer quant.
     let decoded = decode_mongrel_kv_blob(&encoded).unwrap();
@@ -825,7 +837,8 @@ fn p43_mkkv_v2_mixed_precision_roundtrip_manifest_validation_and_bench_cli() {
         assert_eq!(l_blob.layer_id, *lid);
         assert_eq!(l_blob.quant, Some(*lq));
         let (dk, dv) =
-            dequantize_mkkv_layer_to_f32(l_blob, KvQuantKind::Bf16, decoded.n_tokens, 2).unwrap();
+            dequantize_mongrel_kv_layer_to_f32(l_blob, KvQuantKind::Bf16, decoded.n_tokens, 2)
+                .unwrap();
         assert_eq!(&dk, ek);
         assert_eq!(&dv, ev);
     }
@@ -833,11 +846,11 @@ fn p43_mkkv_v2_mixed_precision_roundtrip_manifest_validation_and_bench_cli() {
     // Fail-closed negative checks: layer_quant_id=0, non-zero reserved, bad header quant_id,
     // wrong group_size, trailing byte, truncation.
     let mut bad_q0 = encoded.clone();
-    bad_q0[MKKV_HEADER_BYTES + 4] = 0; // v2 forbids 0
+    bad_q0[MONGREL_KV_HEADER_BYTES + 4] = 0; // v2 forbids 0
     assert!(decode_mongrel_kv_blob(&bad_q0).is_err());
 
     let mut bad_res = encoded.clone();
-    bad_res[MKKV_HEADER_BYTES + 6] = 1;
+    bad_res[MONGREL_KV_HEADER_BYTES + 6] = 1;
     assert!(decode_mongrel_kv_blob(&bad_res).is_err());
 
     let mut bad_hdr_q = encoded.clone();
@@ -845,7 +858,7 @@ fn p43_mkkv_v2_mixed_precision_roundtrip_manifest_validation_and_bench_cli() {
     assert!(decode_mongrel_kv_blob(&bad_hdr_q).is_err());
 
     let mut bad_gs = encoded.clone();
-    bad_gs[MKKV_HEADER_BYTES + 5] = 0; // int4_g32 requires 32
+    bad_gs[MONGREL_KV_HEADER_BYTES + 5] = 0; // int4_g32 requires 32
     assert!(decode_mongrel_kv_blob(&bad_gs).is_err());
 
     let mut trailing = encoded.clone();
@@ -854,7 +867,7 @@ fn p43_mkkv_v2_mixed_precision_roundtrip_manifest_validation_and_bench_cli() {
     assert!(decode_mongrel_kv_blob(&encoded[..encoded.len() - 1]).is_err());
 
     // Manifest cross-check requires quantization="mixed_v2" and dtype="mixed_v2".
-    let raw = b"mkkv v2 mixed page body".to_vec();
+    let raw = b"mongrelkv v2 mixed page body".to_vec();
     let mut manifest = MemoryPageManifest {
         memory_id: 22,
         revision_id: 1,
@@ -879,21 +892,21 @@ fn p43_mkkv_v2_mixed_precision_roundtrip_manifest_validation_and_bench_cli() {
         dtype: "mixed_v2".into(),
         quantization: "mixed_v2".into(),
         position_contract: "abs_rope_sw512".into(),
-        payload_reference: "p_mkkv_v2".into(),
+        payload_reference: "p_mongrel_kv_v2".into(),
         checksum: combined_checksum(&raw, Some(&encoded)),
         manifest_hmac_hex: None,
     };
-    let checked = verify_manifest_and_mkkv_blob(&manifest, Some(&encoded))
+    let checked = verify_manifest_and_mongrel_kv_blob(&manifest, Some(&encoded))
         .unwrap()
         .unwrap();
     assert!(checked.is_mixed_v2);
     assert_eq!(checked.effective_quant_str(), "mixed_v2");
 
     manifest.quantization = "int4_g32".into();
-    assert!(verify_manifest_and_mkkv_blob(&manifest, Some(&encoded)).is_err());
+    assert!(verify_manifest_and_mongrel_kv_blob(&manifest, Some(&encoded)).is_err());
     manifest.quantization = "mixed_v2".into();
     manifest.dtype = "int4".into();
-    assert!(verify_manifest_and_mkkv_blob(&manifest, Some(&encoded)).is_err());
+    assert!(verify_manifest_and_mongrel_kv_blob(&manifest, Some(&encoded)).is_err());
     manifest.dtype = "mixed_v2".into();
 
     // Also verify page store publish + inspect reports mixed_v2 cleanly.
@@ -911,21 +924,29 @@ fn p43_mkkv_v2_mixed_precision_roundtrip_manifest_validation_and_bench_cli() {
     let report = store.inspect_all_pages().unwrap();
     assert_eq!(report.valid_pages, 1);
     assert_eq!(report.invalid_pages, 0);
-    assert_eq!(report.pages[0].mkkv_quant.as_deref(), Some("mixed_v2"));
+    assert_eq!(
+        report.pages[0].mongrel_kv_quant.as_deref(),
+        Some("mixed_v2")
+    );
 
-    // CLI --bench-mkkv-arm supports fa_5_11_17_23 l23q8_restq4 (~5,632 B/tok).
+    // CLI --bench-mongrelkv-arm supports fa_5_11_17_23 l23q8_restq4 (~5,632 B/tok).
     let bin = env!("CARGO_BIN_EXE_mindfall_runtime");
     let bench = Command::new(bin)
-        .args(["--bench-mkkv-arm", "fa_5_11_17_23", "l23q8_restq4", "64"])
+        .args([
+            "--bench-mongrelkv-arm",
+            "fa_5_11_17_23",
+            "l23q8_restq4",
+            "64",
+        ])
         .output()
         .unwrap();
     assert!(
         bench.status.success(),
-        "bench-mkkv-arm failed: {}",
+        "bench-mongrelkv-arm failed: {}",
         String::from_utf8_lossy(&bench.stderr)
     );
     let bj: serde_json::Value = serde_json::from_slice(&bench.stdout).unwrap();
-    assert_eq!(bj["mkkv_version"], 2);
+    assert_eq!(bj["mongrel_kv_version"], 2);
     assert_eq!(bj["quant"], "l23q8_restq4");
     assert_eq!(bj["rope_checksum_finite"], true);
     let bpt = bj["bytes_per_token"].as_f64().unwrap();
@@ -1133,7 +1154,7 @@ fn p43_prefix_kv_cache_index_persistence_invalidation_and_working_set() {
 fn p45_partial_rope_delta_table_mixed_v2_session_zero_rebase_and_cli() {
     use mindfall::kv_economics::PartialRopeDeltaTable;
     use mindfall::memory_page::{
-        encode_mongrel_kv_blob_v2, plan_authorized_kv_injection_any, quantize_tensor_to_mkkv,
+        encode_mongrel_kv_blob_v2, plan_authorized_kv_injection_any, quantize_tensor_to_mongrel_kv,
         ExpectedPageQuant, KvQuantKind, MongrelKvLayerBlob, MongrelKvPageBlob,
         MongrelKvPageSession,
     };
@@ -1184,8 +1205,8 @@ fn p45_partial_rope_delta_table_mixed_v2_session_zero_rebase_and_cli() {
         let v_src: Vec<f32> = (0..n_el)
             .map(|i| ((i as f32) * 0.013).cos() * 0.5)
             .collect();
-        let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&k_src, lq).unwrap();
-        let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&v_src, lq).unwrap();
+        let (k_data, k_scales_f16) = quantize_tensor_to_mongrel_kv(&k_src, lq).unwrap();
+        let (v_data, v_scales_f16) = quantize_tensor_to_mongrel_kv(&v_src, lq).unwrap();
         layers.push(MongrelKvLayerBlob {
             layer_id: lid,
             head_dim: 512,
@@ -1394,9 +1415,9 @@ fn p45_partial_rope_delta_table_mixed_v2_session_zero_rebase_and_cli() {
             .map(|i| ((i as f32) * 0.023).cos() * 0.5)
             .collect();
         let (k_data, k_scales_f16) =
-            quantize_tensor_to_mkkv(&k_src, KvQuantKind::Int8Group32).unwrap();
+            quantize_tensor_to_mongrel_kv(&k_src, KvQuantKind::Int8Group32).unwrap();
         let (v_data, v_scales_f16) =
-            quantize_tensor_to_mkkv(&v_src, KvQuantKind::Int8Group32).unwrap();
+            quantize_tensor_to_mongrel_kv(&v_src, KvQuantKind::Int8Group32).unwrap();
         v1_layers.push(MongrelKvLayerBlob {
             layer_id: lid,
             head_dim: 512,
@@ -1586,8 +1607,8 @@ fn p45_partial_rope_delta_table_mixed_v2_session_zero_rebase_and_cli() {
     )
     .unwrap();
     assert!(two_ws.get("unrelated_hot").is_none());
-    let e1 = two_ws.get("mkkv:1:1:p_sess_v2:3").unwrap();
-    let e2 = two_ws.get("mkkv:1:1:p_sess_v2_b:3").unwrap();
+    let e1 = two_ws.get("mongrelkv:1:1:p_sess_v2:3").unwrap();
+    let e2 = two_ws.get("mongrelkv:1:1:p_sess_v2_b:3").unwrap();
     assert_eq!(e1.pin_count, 0);
     assert_eq!(e2.pin_count, 0);
 
@@ -1609,8 +1630,8 @@ fn p45_partial_rope_delta_table_mixed_v2_session_zero_rebase_and_cli() {
         let v_src: Vec<f32> = (0..n_el)
             .map(|i| ((i as f32) * 0.037).sin() * 0.7)
             .collect();
-        let (k_data, k_scales_f16) = quantize_tensor_to_mkkv(&k_src, lq).unwrap();
-        let (v_data, v_scales_f16) = quantize_tensor_to_mkkv(&v_src, lq).unwrap();
+        let (k_data, k_scales_f16) = quantize_tensor_to_mongrel_kv(&k_src, lq).unwrap();
+        let (v_data, v_scales_f16) = quantize_tensor_to_mongrel_kv(&v_src, lq).unwrap();
         b_layers.push(MongrelKvLayerBlob {
             layer_id: lid,
             head_dim: 512,
@@ -1828,7 +1849,7 @@ fn p45_partial_rope_delta_table_mixed_v2_session_zero_rebase_and_cli() {
     };
     let v2_real = mindfall::memory_page::MongrelKvPrefixKeyInput {
         position_contract: "abs".into(),
-        format_version: Some(mindfall::memory_page::MKKV_VERSION_V2),
+        format_version: Some(mindfall::memory_page::MONGREL_KV_VERSION_V2),
         layer_quants: Some(vec![
             (5, KvQuantKind::Int4Group32),
             (11, KvQuantKind::Int4Group32),
@@ -1982,16 +2003,16 @@ fn p45_partial_rope_delta_table_mixed_v2_session_zero_rebase_and_cli() {
 
     // First-class l23bf16 mixed_v2 preset CLI checks.
     let bm = Command::new(bin)
-        .args(["--bench-mkkv-arm", "fa_5_11_17_23", "l23bf16", "64"])
+        .args(["--bench-mongrelkv-arm", "fa_5_11_17_23", "l23bf16", "64"])
         .output()
         .unwrap();
     assert!(
         bm.status.success(),
-        "bench-mkkv-arm l23bf16 failed: {}",
+        "bench-mongrelkv-arm l23bf16 failed: {}",
         String::from_utf8_lossy(&bm.stderr)
     );
     let bmj: serde_json::Value = serde_json::from_slice(&bm.stdout).unwrap();
-    assert_eq!(bmj["mkkv_version"], 2);
+    assert_eq!(bmj["mongrel_kv_version"], 2);
     assert_eq!(bmj["quant"], "l23bf16");
     assert_eq!(bmj["rope_checksum_finite"], true);
 
@@ -2005,14 +2026,14 @@ fn p45_partial_rope_delta_table_mixed_v2_session_zero_rebase_and_cli() {
         String::from_utf8_lossy(&e2e_b.stderr)
     );
     let ejb: serde_json::Value = serde_json::from_slice(&e2e_b.stdout).unwrap();
-    assert_eq!(ejb["mkkv_version"], 2);
+    assert_eq!(ejb["mongrel_kv_version"], 2);
     assert_eq!(ejb["quant"], "l23bf16");
     assert_eq!(ejb["warm_cache_hit"], true);
     assert_eq!(ejb["warm_rope_rebase_ms"], 0.0);
 
     // Unsupported scope string with mixed preset fails closed.
     let bad_l23 = Command::new(bin)
-        .args(["--bench-mkkv-arm", "donor_22_only", "l23bf16", "64"])
+        .args(["--bench-mongrelkv-arm", "donor_22_only", "l23bf16", "64"])
         .output()
         .unwrap();
     assert!(!bad_l23.status.success());

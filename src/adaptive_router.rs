@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 pub enum ExecutionRoute {
     /// High-confidence read-only literal answered via zero-token latent reader / Literal VM.
     LatentFastPath,
-    /// Verified `MKKV` v2 latent KV page injected directly into a capable backend.
+    /// Verified `MongrelKV` v2 latent KV page injected directly into a capable backend.
     LatentKvInjection,
     /// Full Approach 1 XML `<mem_query>` / audit trail / mutation executor.
     ExplicitAuditPath,
