@@ -1545,16 +1545,13 @@ def build_hf_generator(
         }
         stop_strings = list((EVAL_CONTRACT or {}).get("stop") or ["</mem_query>"])
         with torch.no_grad():
-            try:
-                # Stop on the recorded contract stop list (family EOS / turn closer included)
-                out = model.generate(
-                    **inputs,
-                    stop_strings=stop_strings,
-                    tokenizer=tokenizer,
-                    **gen_kwargs,
-                )
-            except TypeError:
-                out = model.generate(**inputs, **gen_kwargs)
+            # Always pass contract stop_strings directly; never silently bypass them on TypeError.
+            out = model.generate(
+                **inputs,
+                stop_strings=stop_strings,
+                tokenizer=tokenizer,
+                **gen_kwargs,
+            )
         new_tokens = out[0, inputs["input_ids"].shape[1] :]
         text = tokenizer.decode(new_tokens, skip_special_tokens=False)
         end_tag = "</mem_query>"

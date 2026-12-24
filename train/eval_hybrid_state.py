@@ -275,6 +275,7 @@ def validate_serving_contract(
     *,
     question: Optional[str] = None,
     evidence: Optional[str] = None,
+    contract_path: Optional[Union[str, Path]] = None,
 ) -> ServingContract:
     """Validate a family serving contract against the Rust FamilyContract schema. Fails closed."""
     if not isinstance(raw, Mapping):
@@ -330,6 +331,7 @@ def validate_serving_contract(
     matrix = raw.get('prompt_matrix')
     if not isinstance(matrix, Sequence) or isinstance(matrix, str) or not matrix:
         raise ContractError('prompt_matrix must be a non-empty list')
+    contract_parent = Path(contract_path).resolve().parent if contract_path is not None else None
     matrix_names: List[str] = []
     for entry in matrix:
         if not isinstance(entry, Mapping):
@@ -339,6 +341,15 @@ def validate_serving_contract(
             if not isinstance(value, str) or not value.strip():
                 raise ContractError(
                     'prompt_matrix entry field ' + field + ' must be a non-empty string'
+                )
+        raw_path = Path(str(entry['utf8_path']))
+        resolved = raw_path if raw_path.is_absolute() or contract_parent is None else (contract_parent / raw_path)
+        if resolved.is_file():
+            digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+            expected = str(entry['sha256']).strip().lower()
+            if digest != expected:
+                raise ContractError(
+                    f"prompt_matrix entry {entry['name']!r} sha256 mismatch: expected {expected}, got {digest}"
                 )
         matrix_names.append(str(entry['name']))
 
@@ -387,7 +398,7 @@ def load_serving_contract(path: Path) -> ServingContract:
         raise ContractError('serving contract not found: ' + str(path)) from exc
     except json.JSONDecodeError as exc:
         raise ContractError('serving contract is not valid JSON: ' + str(exc)) from exc
-    return validate_serving_contract(raw)
+    return validate_serving_contract(raw, contract_path=path)
 
 
 # ---------------------------------------------------------------------------
@@ -638,7 +649,12 @@ def _family_check(family: str) -> None:
 
 def _normalize_ops(config: Any) -> Tuple[str, ...]:
     if isinstance(config, Mapping):
-        ops = tuple(str(key) for key, value in config.items() if bool(value))
+        for key, value in config.items():
+            if not isinstance(value, bool):
+                raise AblationConfigError(
+                    f'restore config value for {key!r} must be a boolean, got {type(value).__name__}'
+                )
+        ops = tuple(str(key) for key, value in config.items() if value)
     elif isinstance(config, str):
         ops = (config,)
     elif isinstance(config, Sequence):
@@ -1779,7 +1795,10 @@ def evaluate_parity_case(
     if restored_top1 is not None and reference_top1 is not None:
         top1_match = restored_top1 == reference_top1
     elif raw.get('first_token_match') is not None:
-        top1_match = bool(raw.get('first_token_match'))
+        ftm = raw.get('first_token_match')
+        if not isinstance(ftm, bool):
+            raise ContractError('first_token_match must be a boolean')
+        top1_match = ftm
     elif (
         isinstance(restored_logits, Sequence)
         and isinstance(reference_logits, Sequence)
@@ -2116,6 +2135,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         meta, cases = load_parity_cases(args.fixtures)
         family = args.family or str(meta.get('family', ''))
+        reconciled_raw = meta.get('position_contract_reconciled', False)
+        if not isinstance(reconciled_raw, bool):
+            raise ContractError('position_contract_reconciled must be a boolean')
         report = run_parity_gate(
             family=family,
             cases=cases,
@@ -2124,7 +2146,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             require_sparse_threshold=args.require_sparse_threshold,
             position_contract=meta.get('position_contract'),
             rope_dim=meta.get('rope_dim'),
-            position_contract_reconciled=bool(meta.get('position_contract_reconciled', False)),
+            position_contract_reconciled=reconciled_raw,
         )
         _emit(report, args.out, args.indent)
         return 0 if report['passed'] else 1

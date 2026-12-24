@@ -1389,10 +1389,25 @@ def generate_gguf_export_instructions(
         )
         parts.extend(f"#   {name}\n" for name in meta["companion_files"])
     if meta["pack_flags"]:
-        parts.append(
-            "\n# Pack for the NPU with the census-selected flags:\n"
-            f"#   {' '.join(meta['pack_flags'])}\n"
-        )
+        pack_cmd = " ".join(meta["pack_flags"])
+        parts.append('\nTRIPI_PACK_NPU="${TRIPI_PACK_NPU:-tripi-pack-npu}"\n')
+        if meta.get("census_pending"):
+            parts.append(
+                f"# Census split-e pending; set SPLIT_E before packing with: {pack_cmd}\n"
+                'if [[ -n "${RUN_NPU_PACK:-}" ]]; then\n'
+                '  : "${SPLIT_E:?set SPLIT_E to the census-selected expert split count}"\n'
+                '  "${TRIPI_PACK_NPU}" --mode moe-q4m --split-e "${SPLIT_E}" '
+                f'"{q_path}" "{gguf_out_dir}/npu-pack"\n'
+                "fi\n"
+            )
+        else:
+            pack_args = " ".join(meta["pack_flags"][1:])
+            parts.append(
+                f"# Pack for the NPU with the census-selected flags:\n"
+                'if [[ -n "${RUN_NPU_PACK:-}" ]]; then\n'
+                f'  "${{TRIPI_PACK_NPU}}" {pack_args} "{q_path}" "{gguf_out_dir}/npu-pack"\n'
+                "fi\n"
+            )
     parts.append(f'\necho "GGUF ready: {q_path}"\n')
     parts.append('echo "Run with the native runtime:"\n')
     parts.append(
@@ -1893,7 +1908,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             global_step = int(st["step"])
             start_epoch = int(st["epoch"])
 
-    pad_id = int(getattr(tokenizer, "pad_token_id", 0) or 0)
+    pad_id = resolve_generation_pad_token_id(tokenizer, token_policy)
     losses: List[float] = []
     t0 = time.time()
     model.train()
@@ -2067,6 +2082,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                     prompt_end_char=prompt_end_char,
                     tokenizer=tokenizer,
                     max_seq_len=cfg.max_seq_len,
+                    add_special_tokens=bool(token_policy["add_special_tokens"]),
                 )
                 ids = torch.tensor([item["input_ids"]], dtype=torch.long, device=device)
                 mask = torch.tensor([item["attention_mask"]], dtype=torch.long, device=device)

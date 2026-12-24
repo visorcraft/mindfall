@@ -3572,6 +3572,7 @@ pub fn reconcile_store_kv_cache_invalidations(
     let outbox_ids: Vec<i64> = pending.iter().map(|&(oid, _)| oid).collect();
     let memory_ids: Vec<i64> = pending.iter().map(|&(_, mid)| mid).collect();
     let evicted = invalidate_sync_report_kv_cache(page_store, tenant_id, &memory_ids)?;
+    let _ = page_store.mark_composite_pages_stale_for_memories(&memory_ids)?;
     store.ack_kv_invalidation_receipts(&outbox_ids)?;
     Ok((outbox_ids.len(), evicted))
 }
@@ -6154,14 +6155,22 @@ pub fn authorize_composite_revisions(
                 "composite revision[{idx}] validity window does not match the stored row"
             )));
         }
-        // Without an explicit as_of the row must still be visible *now*: an expired row
-        // (now > valid_to) is never authorized.
-        let ts = as_of_ts.unwrap_or(now_ts);
-        if ts < row.valid_from_ts || (row.valid_to_ts != 0 && ts >= row.valid_to_ts) {
+        // Current expiry is always enforced: even with an explicit historical `as_of`,
+        // a row that is expired (now >= valid_to) or not yet valid (now < valid_from)
+        // is never authorized for injection.
+        if now_ts < row.valid_from_ts || (row.valid_to_ts != 0 && now_ts >= row.valid_to_ts) {
             return Err(MindfallError::Authorization(format!(
-                "composite revision[{idx}] memory {} is not visible at ts {ts}",
+                "composite revision[{idx}] memory {} is not visible at now_ts {now_ts}",
                 rev.memory_id
             )));
+        }
+        if let Some(as_of) = as_of_ts {
+            if as_of < row.valid_from_ts || (row.valid_to_ts != 0 && as_of >= row.valid_to_ts) {
+                return Err(MindfallError::Authorization(format!(
+                    "composite revision[{idx}] memory {} is not visible at as_of_ts {as_of}",
+                    rev.memory_id
+                )));
+            }
         }
         if row.pending_invalidation {
             return Err(MindfallError::Authorization(format!(
@@ -6278,6 +6287,30 @@ impl MemoryPageStore {
         let path = self.root.join(COMPOSITE_INDEX_FILENAME);
         let json = serde_json::to_vec_pretty(index)?;
         Self::write_atomic(&path, &json)
+    }
+
+    /// Atomically load, merge pre-existing stale marks, mark every composite page referencing
+    /// any id in `memory_ids` stale, and persist `_mindfall_composite_index.json` while holding
+    /// the exclusive page-store lock across the entire read-modify-write.
+    pub fn mark_composite_pages_stale_for_memories(&self, memory_ids: &[i64]) -> Result<usize> {
+        if memory_ids.is_empty() {
+            return Ok(0);
+        }
+        let _lock = self.acquire_page_store_lock()?;
+        let mut index = CompositePageIndex::build(self)?;
+        let path = self.root.join(COMPOSITE_INDEX_FILENAME);
+        if path.exists() {
+            let bytes = read_bounded_file(&path, MAX_MANIFEST_BYTES)?;
+            let persisted: CompositePageIndex = serde_json::from_slice(&bytes)?;
+            index.merge_persisted_stale(&persisted);
+        }
+        let mut marked = 0usize;
+        for &mid in memory_ids {
+            marked += index.mark_stale_for_memory(mid);
+        }
+        let json = serde_json::to_vec_pretty(&index)?;
+        Self::write_atomic(&path, &json)?;
+        Ok(marked)
     }
 
     /// Decode and validate the hybrid `.lat` blob of one published page.
@@ -6564,5 +6597,125 @@ mod hybrid_composite_tests {
         assert_eq!(index.mark_stale_for_memory(11), 1);
         assert!(index.is_stale("hs_qwen4_abc"));
         assert_eq!(index.mark_stale_for_memory(999), 0);
+    }
+
+    #[test]
+    fn m6b_explicit_as_of_still_enforces_current_expiry() {
+        let m = composite_manifest();
+        let mut bounded = row();
+        bounded.valid_from_ts = 50;
+        bounded.valid_to_ts = 200;
+        let mut m2 = m.clone();
+        m2.ordered_revisions[0].valid_from_ts = 50;
+        m2.ordered_revisions[0].valid_to_ts = 200;
+        let repos: HashSet<i64> = [2i64].into_iter().collect();
+        let err = authorize_composite_revisions(&m2, &[bounded], &repos, Some(100), 201)
+            .expect_err(
+                "expired row must fail closed even when historical as_of_ts is inside window",
+            );
+        assert!(
+            matches!(err, MindfallError::Authorization(_)),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn m6c_mark_composite_pages_stale_preserves_existing_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryPageStore::open(dir.path()).unwrap();
+        for (name, mid) in [("hs_qwen4_m11", 11i64), ("hs_qwen4_m22", 22i64)] {
+            let raw = format!("raw {name}").into_bytes();
+            let lat = format!("lat {name}").into_bytes();
+            let mut m = composite_manifest();
+            m.payload_reference = name.into();
+            m.memory_id = mid;
+            m.ordered_revisions[0].memory_id = mid;
+            m.content_hash = sha256_bytes_hex(&raw);
+            m.checksum = compute_combined_checksum(&raw, Some(&lat));
+            store
+                .stage_and_publish(
+                    &m,
+                    &PagePayload {
+                        raw_bytes: raw,
+                        latent_blob: Some(lat),
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .mark_composite_pages_stale_for_memories(&[11])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .mark_composite_pages_stale_for_memories(&[22])
+                .unwrap(),
+            1
+        );
+        let loaded = store.load_composite_index().unwrap();
+        assert!(loaded.is_stale("hs_qwen4_m11"));
+        assert!(loaded.is_stale("hs_qwen4_m22"));
+    }
+
+    #[test]
+    fn m6a_reconcile_marks_composite_pages_stale_before_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let pages = dir.path().join("pages");
+        let store = crate::store::MindfallStore::create(&db, 4).unwrap();
+        let id = 11i64;
+        let mk_input = |mem_id: i64, content: &str, ts: i64| crate::store::MemoryInput {
+            id: mem_id,
+            tenant_id: 1,
+            repo_id: 2,
+            state: "active".into(),
+            memory_kind: "code".into(),
+            origin_lineage_id: 11,
+            symbol_path: "composite_sym".into(),
+            content: content.into(),
+            dense_vec: Some(vec![0.1, 0.2, 0.3, 0.4]),
+            sparse_terms: vec![(1, 1.0)],
+            valid_from_ts: ts,
+            valid_to_ts: crate::schema::VALID_OPEN_END,
+            ingested_at: ts,
+            superseded_by: None,
+            trust_ring: crate::MemoryTrustRing::default(),
+        };
+        store.insert_memory(&mk_input(id, "body v1", 100)).unwrap();
+        store
+            .supersede_memory(id, &mk_input(12, "body v2", 200), 200)
+            .unwrap();
+        let ps = MemoryPageStore::open(&pages).unwrap();
+        let raw = b"raw comp".to_vec();
+        let lat = b"lat comp".to_vec();
+        let mut m = composite_manifest();
+        m.payload_reference = "hs_qwen4_reconcile".into();
+        m.memory_id = id;
+        m.ordered_revisions[0].memory_id = id;
+        m.content_hash = sha256_bytes_hex(&raw);
+        m.checksum = compute_combined_checksum(&raw, Some(&lat));
+        ps.stage_and_publish(
+            &m,
+            &PagePayload {
+                raw_bytes: raw,
+                latent_blob: Some(lat),
+            },
+        )
+        .unwrap();
+        let pending = store.pending_kv_invalidation_receipts(1).unwrap();
+        assert!(
+            pending.iter().any(|&(_, mid)| mid == id),
+            "supersede must enqueue kv_invalidation_outbox receipt for {id}: {pending:?}"
+        );
+        let (acked, _) = reconcile_store_kv_cache_invalidations(&store, &ps, 1).unwrap();
+        assert!(acked >= 1);
+        assert!(store
+            .pending_kv_invalidation_receipts(1)
+            .unwrap()
+            .is_empty());
+        let loaded = ps.load_composite_index().unwrap();
+        assert!(loaded.is_stale("hs_qwen4_reconcile"));
     }
 }

@@ -13282,6 +13282,88 @@ class TestS4HybridStateEval(unittest.TestCase):
             self.assertEqual(cascade_gate.returncode, 2)
             self.assertIn('Decision #13', cascade_gate.stderr)
 
+    def test_postfix_strict_bools_prompt_sha_stop_strings_and_qwen4_export(self) -> None:
+        import eval_approach1 as ea1
+        import eval_hybrid_state as ehs
+        import train_approach1_lora as t1
+
+        # 1. C5: string "false" must NOT coerce to True in parity-gate CLI
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            p_path = base / 'c5_bad.json'
+            p_path.write_text(
+                json.dumps(
+                    {
+                        'family': 'cascade3',
+                        'position_contract': 'rope_partial',
+                        'rope_dim': 84,
+                        'position_contract_reconciled': 'false',
+                        'cases': [],
+                    }
+                ),
+                encoding='utf-8',
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve().parent / 'eval_hybrid_state.py'),
+                    'parity-gate',
+                    '--family',
+                    'cascade3',
+                    '--fixtures',
+                    str(p_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn('position_contract_reconciled must be a boolean', proc.stderr)
+
+            # 2. first_token_match="false" must fail closed
+            with self.assertRaises(ehs.ContractError):
+                ehs.evaluate_parity_case(
+                    {'case_id': 'ftm', 'prefix_len': 600, 'first_token_match': 'false'},
+                    family='cascade3',
+                    min_cosine=0.99,
+                    min_prefix_len=512,
+                )
+
+            # 3. _normalize_ops rejects non-bool mapping values
+            with self.assertRaises(ehs.AblationConfigError):
+                ehs._normalize_ops({'qsa': 'false'})
+
+            # 4. prompt_matrix SHA-256 mismatch fails closed when utf8_path exists
+            bad_utf8 = base / 'prompt.utf8'
+            bad_utf8.write_text('hello world', encoding='utf-8')
+            raw_c = self._contract_raw('qwen4')
+            raw_c['prompt_matrix'] = [
+                {'name': 'user_thinking_off', 'sha256': '0' * 64, 'utf8_path': str(bad_utf8)}
+            ]
+            with self.assertRaises(ehs.ContractError):
+                ehs.validate_serving_contract(raw_c)
+
+        # 5. eval_approach1 must NOT swallow stop_strings TypeError
+        src_ea1 = Path(ea1.__file__).read_text(encoding='utf-8')
+        self.assertNotIn('except TypeError:', src_ea1.split('stop_strings=stop_strings', 1)[1][:180])
+
+        # 6. H10: qwen4 export script emits concrete runnable tripi-pack-npu command
+        sh_q = t1.generate_gguf_export_instructions(
+            Path('/tmp/merged'),
+            Path('/tmp/gguf'),
+            quant='Q4_K_M',
+            model_tag='mindfall-qwen4-35b-a3b',
+            preset_name='qwen4-35b-a3b',
+            split_e=8,
+        )
+        self.assertIn('tripi-pack-npu', sh_q)
+        self.assertIn('--mode moe-q4m --split-e 8', sh_q)
+        self.assertIn('"${TRIPI_PACK_NPU}" --mode moe-q4m --split-e 8', sh_q)
+
+        # 7. DPO respects add_special_tokens from token_policy
+        src_t1 = Path(t1.__file__).read_text(encoding='utf-8')
+        dpo_seg = src_t1.split('def _seq_logp(', 1)[1][:480]
+        self.assertIn('add_special_tokens=bool(token_policy["add_special_tokens"])', dpo_seg)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

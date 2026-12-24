@@ -5763,6 +5763,7 @@ pub struct HybridCaptureRequest<'a> {
     pub separator: &'a str,
     pub question: &'a str,
     pub tmax: u32,
+    pub generation_budget: Option<u64>,
 }
 
 /// One verified hybrid page returned by the family capture route.
@@ -6330,6 +6331,9 @@ impl TriPiBackend {
         });
         if let Some(model) = request.model.filter(|m| !m.is_empty()) {
             body["model"] = serde_json::Value::String(model.to_string());
+        }
+        if let Some(gb) = request.generation_budget {
+            body["generation_budget"] = serde_json::json!(gb);
         }
         let payload = body.to_string();
         let path = format!("/v1/hybridstate/{}/capture", family.route_segment());
@@ -7393,6 +7397,12 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             .config
             .max_hybrid_page_bytes
             .unwrap_or(MAX_HYBRID_PAGE_BYTES);
+        let expected_adapter = self.expected_hybrid_adapter_fp()?;
+        if family == HybridFamily::Cascade && expected_adapter != [0u8; 32] {
+            return Err(MindfallError::Validation(
+                "cascade hybrid capture requires zero adapter fingerprint".into(),
+            ));
+        }
         let request = HybridCaptureRequest {
             family,
             model,
@@ -7402,18 +7412,32 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             separator: packed.separator.as_str(),
             question: packed.question.as_str(),
             tmax,
+            generation_budget,
         };
-        let expected_adapter = self.expected_hybrid_adapter_fp()?;
         self.backend
             .set_expected_hybrid_adapter_fingerprint(Some(expected_adapter));
         let page = self.backend.capture_hybrid_state(&request, cap)?;
+        if page.envelope.tmax == 0 {
+            return Err(MindfallError::Validation(
+                "hybrid capture returned envelope with tmax == 0".into(),
+            ));
+        }
+        let effective_tmax = page.envelope.tmax;
 
         if let (Some(continuation), Some(generation)) = (continuation_tokens, generation_budget) {
             let ceiling = match self.backend.effective_context_window() {
-                Some(ctx) => u64::from(tmax).min(u64::try_from(ctx).unwrap_or(u64::MAX)),
-                None => u64::from(tmax),
+                Some(ctx) => u64::from(effective_tmax).min(u64::try_from(ctx).unwrap_or(u64::MAX)),
+                None => u64::from(effective_tmax),
             };
-            let total = u64::from(page.n_pos) + continuation + generation;
+            let total = u64::from(page.n_pos)
+                .checked_add(continuation)
+                .and_then(|v| v.checked_add(generation))
+                .ok_or_else(|| {
+                    MindfallError::Validation(format!(
+                        "hybrid capture budget overflow: n_pos {} + continuation {continuation} + generation {generation} overflows u64",
+                        page.n_pos
+                    ))
+                })?;
             if total > ceiling {
                 return Err(MindfallError::Validation(format!(
                     "hybrid capture budget overflow: n_pos {} + continuation {continuation} + generation {generation} = {total} > min(tmax, effective_context) = {ceiling}",
@@ -7471,7 +7495,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             ordered_revisions: packed.ordered_revisions.clone(),
             prefix_token_sha256: Some(page.prefix_token_sha256.clone()),
             n_pos: Some(page.n_pos),
-            tmax: Some(tmax),
+            tmax: Some(effective_tmax),
             enable_thinking: Some(false),
             separator: Some(packed.separator.clone()),
             family: Some(family.as_str().to_string()),
@@ -7781,5 +7805,29 @@ mod hybrid_state_transport_tests {
         let oversized = vec![7u8; HYBRID_RESPONSE_HEADER_SLACK + 4096];
         let mut cursor = std::io::Cursor::new(oversized);
         assert!(read_bounded_hybrid_http_response(&mut cursor, 1024).is_err());
+    }
+
+    #[test]
+    fn m1_capture_request_serializes_generation_budget_and_checked_add_overflow() {
+        let req = HybridCaptureRequest {
+            family: HybridFamily::Cascade,
+            model: Some("cascade-3"),
+            tenant_id: "mf_t1",
+            system_prompt: Some("sys"),
+            packed_evidence: "ev",
+            separator: "\u{241f}SEP",
+            question: "q",
+            tmax: 4096,
+            generation_budget: Some(64),
+        };
+        assert_eq!(req.generation_budget, Some(64));
+        // Checked overflow mirrors capture_and_publish_hybrid_page budget check.
+        let n_pos = 10u32;
+        let cont = u64::MAX - 5;
+        let gen = 16u64;
+        assert!(u64::from(n_pos)
+            .checked_add(cont)
+            .and_then(|v| v.checked_add(gen))
+            .is_none());
     }
 }
