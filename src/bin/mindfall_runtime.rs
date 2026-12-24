@@ -83,6 +83,9 @@ fn print_usage() {
     );
     println!("  --parent-window       Expand retrieved #chunkK hits with adjacent sibling chunks");
     println!(
+        "  --pack-order <ORDER>  Hit presentation order after budgeting: forward|u_shape|u_shape_r0_first (default: forward)"
+    );
+    println!(
         "  --graph-expand        Expand non-exact queries with up to 4 authorized 1-hop memory_edges neighbors"
     );
     println!(
@@ -401,6 +404,7 @@ struct CliArgs {
     pages_dir: Option<PathBuf>,
     scip_compile_evidence: bool,
     compact_evidence_budget: usize,
+    pack_order: mindfall::protocol::HitPackOrder,
     structural: bool,
     canary: bool,
     canary_file: Option<PathBuf>,
@@ -522,6 +526,7 @@ where
         pages_dir: None,
         scip_compile_evidence: false,
         compact_evidence_budget: DEFAULT_EVIDENCE_TOKEN_BUDGET,
+        pack_order: mindfall::protocol::HitPackOrder::Forward,
         structural: false,
         canary: false,
         canary_file: None,
@@ -1037,6 +1042,13 @@ where
                 }
                 cli.compact_evidence_budget = n;
             }
+            "--pack-order" => {
+                let v = args
+                    .next()
+                    .ok_or("--pack-order requires forward|u_shape|u_shape_r0_first")?;
+                cli.pack_order =
+                    mindfall::protocol::HitPackOrder::parse_str(&v).map_err(|e| e.to_string())?;
+            }
             "--structural" => {
                 cli.structural = true;
             }
@@ -1437,6 +1449,7 @@ fn build_synthetic_mongrel_kv_blob(
         "lateq8" | "l17_23q8_l5_11q4" => Some("lateq8"),
         "l5_23q8_l11_17q4" | "donor_splitq8" => Some("l5_23q8_l11_17q4"),
         "l5_11_23q8_l17q4" | "keep_l17q4" => Some("l5_11_23q8_l17q4"),
+        "l5_17_23q8_l11q4" | "keep_l11q4" => Some("l5_17_23q8_l11q4"),
         _ => None,
     };
     if matches!(mixed_preset, Some("l23q8_restq4" | "l23bf16")) && !scope.layer_ids().contains(&23)
@@ -1448,7 +1461,7 @@ fn build_synthetic_mongrel_kv_blob(
     }
     if matches!(
         mixed_preset,
-        Some("earlyq8" | "lateq8" | "l5_23q8_l11_17q4" | "l5_11_23q8_l17q4")
+        Some("earlyq8" | "lateq8" | "l5_23q8_l11_17q4" | "l5_11_23q8_l17q4" | "l5_17_23q8_l11q4")
     ) && ![5u16, 11, 17, 23]
         .iter()
         .all(|lid| scope.layer_ids().contains(lid))
@@ -1519,6 +1532,13 @@ fn build_synthetic_mongrel_kv_blob(
             }
             Some("l5_11_23q8_l17q4") => {
                 if lid == 5 || lid == 11 || lid == 23 {
+                    KvQuantKind::Int8Group32
+                } else {
+                    KvQuantKind::Int4Group32
+                }
+            }
+            Some("l5_17_23q8_l11q4") => {
+                if lid == 5 || lid == 17 || lid == 23 {
                     KvQuantKind::Int8Group32
                 } else {
                     KvQuantKind::Int4Group32
@@ -5253,6 +5273,7 @@ fn main() {
         expand_graph_neighbors: cli.graph_expand,
         guarded_supersede: cli.guarded_supersede,
         evidence_format,
+        pack_order: cli.pack_order,
         allow_mutations: if cli.serve.is_some() {
             cli.allow_writes
         } else {
@@ -5758,6 +5779,54 @@ mod tests {
             32
         )
         .is_err());
+        let (p5_17_23, w5_17_23, k5_17_23, l5_17_23) = build_synthetic_mongrel_kv_blob(
+            MongrelKvScope::Fa5To23GlobalOnly,
+            "l5_17_23q8_l11q4",
+            32,
+        )
+        .unwrap();
+        assert_eq!(k5_17_23, ExpectedPageQuant::MixedV2);
+        assert_eq!(l5_17_23, "l5_17_23q8_l11q4");
+        assert_eq!(w5_17_23.len(), w5_11_23.len());
+        assert_eq!(
+            p5_17_23
+                .layers
+                .iter()
+                .map(|l| (l.layer_id, l.quant))
+                .collect::<Vec<_>>(),
+            vec![
+                (5, Some(KvQuantKind::Int8Group32)),
+                (11, Some(KvQuantKind::Int4Group32)),
+                (17, Some(KvQuantKind::Int8Group32)),
+                (23, Some(KvQuantKind::Int8Group32)),
+            ]
+        );
+        let (_, w_alias, _, l_alias) =
+            build_synthetic_mongrel_kv_blob(MongrelKvScope::Fa5To23GlobalOnly, "keep_l11q4", 32)
+                .unwrap();
+        assert_eq!(l_alias, "l5_17_23q8_l11q4");
+        assert_eq!(w_alias.len(), w5_17_23.len());
+        assert!(build_synthetic_mongrel_kv_blob(
+            MongrelKvScope::Donor23Only,
+            "l5_17_23q8_l11q4",
+            32
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parses_pack_order_flag_and_rejects_invalid() {
+        let cli = parse_args_from(
+            ["--pack-order", "u_shape_r0_first"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(
+            cli.pack_order,
+            mindfall::protocol::HitPackOrder::UShapeR0First
+        );
+        assert!(parse_args_from(["--pack-order", "bogus"].into_iter().map(String::from)).is_err());
     }
 
     #[test]

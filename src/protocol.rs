@@ -434,6 +434,96 @@ pub struct SpanMatch {
     pub op: MemoryControlOp,
 }
 
+/// Deterministic ordering applied to budget-retained `<mem_result>` hits for presentation.
+/// Always applied *after* token-budget fitting and alias/literal-hint registration so rank-1
+/// is never truncated and top-1 literal extraction stays rank-ordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HitPackOrder {
+    /// Original retrieval rank order `[0, 1, 2, ...]`.
+    #[default]
+    Forward,
+    /// Interleaved U-shape `[1, 3, 5, ..., 6, 4, 2, 0]`, placing rank 0 at the tail near the query.
+    UShape,
+    /// Rank-0-pinned U-shape `[0, 2, 4, 6, 7, 5, 3, 1]`, keeping rank 0 at slot 0 and ranks 1/2 near the tail.
+    UShapeR0First,
+}
+
+impl HitPackOrder {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Forward => "forward",
+            Self::UShape => "u_shape",
+            Self::UShapeR0First => "u_shape_r0_first",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Result<Self> {
+        match s.trim() {
+            "forward" => Ok(Self::Forward),
+            "u_shape" => Ok(Self::UShape),
+            "u_shape_r0_first" => Ok(Self::UShapeR0First),
+            other => Err(MindfallError::Validation(format!(
+                "invalid pack_order '{other}' (expected forward|u_shape|u_shape_r0_first)"
+            ))),
+        }
+    }
+}
+
+/// Compute the permutation of `0..n` matching Python `approach2_p57_dual_channel._reorder_packed_hits`.
+pub fn pack_order_indices(n: usize, order: HitPackOrder) -> Vec<usize> {
+    if order == HitPackOrder::Forward || n <= 1 {
+        return (0..n).collect();
+    }
+    let mut out = Vec::with_capacity(n);
+    match order {
+        HitPackOrder::Forward => unreachable!(),
+        HitPackOrder::UShape => {
+            let mut idx = 1usize;
+            while idx < n {
+                out.push(idx);
+                idx += 2;
+            }
+            let mut rev = if n.is_multiple_of(2) {
+                n as isize - 2
+            } else {
+                n as isize - 1
+            };
+            while rev >= 0 {
+                out.push(rev as usize);
+                rev -= 2;
+            }
+        }
+        HitPackOrder::UShapeR0First => {
+            let mut idx = 0usize;
+            while idx < n {
+                out.push(idx);
+                idx += 2;
+            }
+            let mut odd = if n.is_multiple_of(2) {
+                n as isize - 1
+            } else {
+                n as isize - 2
+            };
+            while odd >= 1 {
+                out.push(odd as usize);
+                odd -= 2;
+            }
+        }
+    }
+    out
+}
+
+/// Return a reordered clone of `hits` according to `order`.
+pub fn reorder_hits<T: Clone>(hits: &[T], order: HitPackOrder) -> Vec<T> {
+    if order == HitPackOrder::Forward || hits.len() <= 1 {
+        return hits.to_vec();
+    }
+    pack_order_indices(hits.len(), order)
+        .into_iter()
+        .map(|i| hits[i].clone())
+        .collect()
+}
+
 /// Evidence formatting mode for `<mem_result>` hit bodies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EvidenceFormat {
@@ -3326,6 +3416,64 @@ mod tests {
             estimate_model_tokens(&focused) <= 48,
             "expected <= 48 tokens, got {}",
             estimate_model_tokens(&focused)
+        );
+    }
+
+    #[test]
+    fn hit_pack_order_matches_python_p57_exact_permutations() {
+        assert_eq!(
+            pack_order_indices(0, HitPackOrder::UShape),
+            Vec::<usize>::new()
+        );
+        assert_eq!(pack_order_indices(1, HitPackOrder::UShape), vec![0]);
+        assert_eq!(pack_order_indices(2, HitPackOrder::UShape), vec![1, 0]);
+        assert_eq!(pack_order_indices(3, HitPackOrder::UShape), vec![1, 2, 0]);
+        assert_eq!(
+            pack_order_indices(5, HitPackOrder::UShape),
+            vec![1, 3, 4, 2, 0]
+        );
+        assert_eq!(
+            pack_order_indices(8, HitPackOrder::UShape),
+            vec![1, 3, 5, 7, 6, 4, 2, 0]
+        );
+
+        assert_eq!(
+            pack_order_indices(0, HitPackOrder::UShapeR0First),
+            Vec::<usize>::new()
+        );
+        assert_eq!(pack_order_indices(1, HitPackOrder::UShapeR0First), vec![0]);
+        assert_eq!(
+            pack_order_indices(2, HitPackOrder::UShapeR0First),
+            vec![0, 1]
+        );
+        assert_eq!(
+            pack_order_indices(3, HitPackOrder::UShapeR0First),
+            vec![0, 2, 1]
+        );
+        assert_eq!(
+            pack_order_indices(5, HitPackOrder::UShapeR0First),
+            vec![0, 2, 4, 3, 1]
+        );
+        assert_eq!(
+            pack_order_indices(8, HitPackOrder::UShapeR0First),
+            vec![0, 2, 4, 6, 7, 5, 3, 1]
+        );
+
+        assert_eq!(
+            pack_order_indices(4, HitPackOrder::Forward),
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(
+            HitPackOrder::parse_str("u_shape_r0_first").unwrap(),
+            HitPackOrder::UShapeR0First
+        );
+        assert_eq!(HitPackOrder::UShape.as_str(), "u_shape");
+        assert!(HitPackOrder::parse_str("boundary_last").is_err());
+
+        let items = vec!["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7"];
+        assert_eq!(
+            reorder_hits(&items, HitPackOrder::UShapeR0First),
+            vec!["r0", "r2", "r4", "r6", "r7", "r5", "r3", "r1"]
         );
     }
 }

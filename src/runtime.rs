@@ -2640,6 +2640,8 @@ pub struct RuntimeConfig {
     pub guarded_supersede: bool,
     /// Evidence body formatting mode (`Full` by default; `MatchCentered` for compact-evidence experiments).
     pub evidence_format: crate::protocol::EvidenceFormat,
+    /// Post-budget hit presentation order (`Forward` by default; `UShape` / `UShapeR0First` for Approach 2 parity).
+    pub pack_order: crate::protocol::HitPackOrder,
     /// When `true`, deduplicate exact `<mem_write>` repeats and emit collision hints.
     pub dedup_on_write: bool,
     /// When `false`, model-emitted `<mem_write>` and `<mem_supersede>` ops fail
@@ -2691,6 +2693,7 @@ impl Default for RuntimeConfig {
             expand_graph_neighbors: false,
             guarded_supersede: false,
             evidence_format: crate::protocol::EvidenceFormat::Full,
+            pack_order: crate::protocol::HitPackOrder::Forward,
             dedup_on_write: true,
             allow_mutations: true,
             allow_retire: false,
@@ -3065,7 +3068,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         page: &crate::memory_page::PreparedKvPage,
         snapshot: mongreldb_core::Snapshot,
         frozen_read_ts: i64,
-    ) -> Result<()> {
+    ) -> Result<crate::store::MemoryRecord> {
         // Codex R16 P0 #2: Bind prepared page against the pinned DB snapshot and
         // unacknowledged KV invalidation outbox so superseded/retired rows never inject.
         let rec = self
@@ -3107,7 +3110,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 page.memory_id()
             )));
         }
-        Ok(())
+        Ok(rec)
     }
 
     fn authorize_and_stage_kv_page(
@@ -3116,7 +3119,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         session_arc: &Arc<std::sync::Mutex<crate::memory_page::MongrelKvPageSession>>,
         snapshot: mongreldb_core::Snapshot,
         frozen_read_ts: i64,
-    ) -> Result<bool> {
+    ) -> Result<Option<crate::store::MemoryRecord>> {
         {
             let sess = session_arc
                 .lock()
@@ -3131,8 +3134,12 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 true,
             )?;
         }
-        self.verify_kv_page_against_snapshot(page, snapshot, frozen_read_ts)?;
-        self.backend.inject_mongrel_kv_page(page)
+        let rec = self.verify_kv_page_against_snapshot(page, snapshot, frozen_read_ts)?;
+        if self.backend.inject_mongrel_kv_page(page)? {
+            Ok(Some(rec))
+        } else {
+            Ok(None)
+        }
     }
 
     fn resolve_kv_page_from_store(
@@ -3319,7 +3326,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             match prep_res {
                 Ok(page) => {
                     match self.verify_kv_page_against_snapshot(&page, snapshot, frozen_read_ts) {
-                        Ok(()) => return Ok(Some(page)),
+                        Ok(_) => return Ok(Some(page)),
                         Err(e) => {
                             if first_err.is_none() {
                                 first_err = Some(e);
@@ -3474,28 +3481,31 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 .set_tenant_id(format!("mf_t{}", self.config.tenant_id));
         }
         let mut injected_latent_kv = false;
+        let mut injected_kv_record: Option<crate::store::MemoryRecord> = None;
         if let Some(session_arc) = self.kv_page_session.clone() {
             // Discover capabilities lazily before checking MongrelKV support so a fresh
             // TriPiBackend injects on Turn 1 without manual pre-discovery (Codex R21-P2-01).
             self.backend.ensure_capabilities_discovered();
             if self.backend.supports_mongrel_kv_v2() {
                 if let Some(page) = prepared_page {
-                    if self.authorize_and_stage_kv_page(
+                    if let Some(rec) = self.authorize_and_stage_kv_page(
                         page,
                         &session_arc,
                         turn_snapshot.snapshot(),
                         frozen_read_ts,
                     )? {
                         injected_latent_kv = true;
+                        injected_kv_record = Some(rec);
                     }
                 } else if let Some(page) = self.active_kv_page.clone() {
-                    if self.authorize_and_stage_kv_page(
+                    if let Some(rec) = self.authorize_and_stage_kv_page(
                         &page,
                         &session_arc,
                         turn_snapshot.snapshot(),
                         frozen_read_ts,
                     )? {
                         injected_latent_kv = true;
+                        injected_kv_record = Some(rec);
                     }
                 } else if let Some(page_store) = self.kv_page_store.clone() {
                     match self.resolve_kv_page_from_store(
@@ -3506,13 +3516,14 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                         frozen_read_ts,
                     ) {
                         Ok(Some(page)) => {
-                            if self.authorize_and_stage_kv_page(
+                            if let Some(rec) = self.authorize_and_stage_kv_page(
                                 &page,
                                 &session_arc,
                                 turn_snapshot.snapshot(),
                                 frozen_read_ts,
                             )? {
                                 injected_latent_kv = true;
+                                injected_kv_record = Some(rec);
                             }
                         }
                         Ok(None) => {}
@@ -3536,6 +3547,23 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let turn_id = format!("rt-{}-{}-{}", std::process::id(), turn_seq, frozen_read_ts);
         let turn_op_ordinal = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let mut evidence_map = TurnEvidenceMap::new();
+        // Register the verified latent MongrelKV record so citation/attribution/verification
+        // recognize `[mem:<id>]` citations and auto-extract literal hints when caller omits them.
+        if let Some(rec) = injected_kv_record {
+            evidence_map.register_hits(&[crate::protocol::CitedHit {
+                id: rec.id,
+                repo_id: rec.repo_id,
+                state: rec.state,
+                memory_kind: rec.memory_kind,
+                symbol_path: rec.symbol_path,
+                valid_from_ts: rec.valid_from_ts,
+                valid_to_ts: rec.valid_to_ts,
+                score: 1.0,
+                content: rec.content,
+                neighbors: Vec::new(),
+                graph_summary: None,
+            }]);
+        }
         let last_user_query = extract_last_user_query_for_retrieval(prompt);
         let has_write_intent =
             !self.config.strict_write_intent || prompt_has_write_intent(last_user_query);
@@ -4043,10 +4071,26 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                     );
                                 }
                                 let xml = compact_xml_override.unwrap_or_else(|| {
-                                    if self.config.enable_ordinal_aliases {
-                                        out.to_xml_with_aliases(evidence_map.id_to_alias())
+                                    // Reorder only the serialized presentation after budget fitting,
+                                    // access stats, alias registration, and literal-hint extraction.
+                                    let ordered_hits = if self.config.pack_order
+                                        != crate::protocol::HitPackOrder::Forward
+                                        && hits.len() > 1
+                                    {
+                                        crate::protocol::reorder_hits(hits, self.config.pack_order)
                                     } else {
-                                        out.to_xml()
+                                        hits.clone()
+                                    };
+                                    let presentation_outcome = ProtocolOutcome::Query {
+                                        mode: q.mode,
+                                        hits: ordered_hits,
+                                        low_confidence: *low_confidence,
+                                    };
+                                    if self.config.enable_ordinal_aliases {
+                                        presentation_outcome
+                                            .to_xml_with_aliases(evidence_map.id_to_alias())
+                                    } else {
+                                        presentation_outcome.to_xml()
                                     }
                                 });
                                 (Some(out), xml)

@@ -6549,6 +6549,23 @@ fn latent_kv_turn_applies_output_hygiene_without_touching_explicit_audit_path() 
         out_kv.final_answer,
         format!("According to [mem:{mid}], the answer is: Lucy Rose")
     );
+    // Regression: latent MongrelKV turn registers the verified MemoryRecord in evidence_map
+    // so citing `[mem:<id>]` without emitting `<mem_query>` passes citation & attribution audits.
+    let kv_trie = out_kv
+        .citation_trie_audit
+        .as_ref()
+        .expect("expected citation_trie_audit on latent MongrelKV turn");
+    assert_eq!(kv_trie.valid_citations, vec![mid]);
+    assert!(kv_trie.unauthorized_citations.is_empty());
+    assert!(kv_trie.repaired_groups.is_empty());
+    assert_eq!(kv_trie.malformed_count, 0);
+    let kv_attr = out_kv
+        .attribution_audit
+        .as_ref()
+        .expect("expected attribution_audit on latent MongrelKV turn");
+    assert!(kv_attr.passed);
+    assert_eq!(kv_attr.unauthorized_spans, 0);
+    assert!((kv_attr.grounding_rate - 1.0).abs() < 1e-9);
 
     let raw_repeat =
         format!("According to [mem:{mid}], the answer is: Lucy Rose; Lucy Rose; Lucy Rose");

@@ -749,6 +749,7 @@ def _generate_with_scope_kv(
 
 
 _COMPLETE_MEM_CITE_RE = re.compile(r"\[mem:(\d+)\]")
+_COMPLETE_OR_NONE_MEM_CITE_RE = re.compile(r"\[mem:(?:\d+|none)\]")
 _WORD_RE = re.compile(r"\w+")
 _ATTR_KV_RE = re.compile(r'\b[a-zA-Z_][a-zA-Z0-9_]*=(?:"[^"]*"|[^\s\]]+)')
 _DIGITS_RE = re.compile(r"\d+")
@@ -1263,8 +1264,9 @@ def compute_prediction_diagnostics(
     id_counts = Counter(complete_ids)
     repeated_citation = any(cnt >= 3 for cnt in id_counts.values())
     invalid_citation = any(cid not in valid_ids for cid in complete_ids)
-    # Any `[mem:` occurrence not matched by a well-formed `[mem:<digits>]` is malformed.
-    malformed_citation = mem_cite_count > len(complete_matches)
+    # Any `[mem:` occurrence not matched by `[mem:<digits>]` or valid abstention `[mem:none]` is malformed.
+    well_formed_count = len(_COMPLETE_OR_NONE_MEM_CITE_RE.findall(pred))
+    malformed_citation = mem_cite_count > well_formed_count
     words = [w.lower() for w in _WORD_RE.findall(pred)]
     low_diversity = len(pred) > 100 and len(words) > 0 and (len(set(words)) / len(words)) < 0.55
     gd = gen_details or {}

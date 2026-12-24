@@ -6373,6 +6373,54 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             self.assertEqual(eg.decode_mongrel_kv(v2_blob)["quant"], "mixed_v2")
             self.assertEqual(eg.decode_mongrel_kv(v2b_blob)["layer_quants"], {5: "int8_g32", 11: "int8_g32", 17: "int8_g32", 23: "bf16"})
 
+    def test_mixed_v2_preset_parity_all_five_presets(self) -> None:
+        import numpy as np
+        import export_mongrel_kv_golden as eg
+
+        rng = np.random.default_rng(1337)
+        scope = "fa_5_11_17_23"
+        n_tok = 4
+        layers_kv = {
+            lid: (
+                rng.normal(0.0, 0.4, size=(n_tok, eg.BOLT_KV_HEADS, 512)).astype(np.float32),
+                rng.normal(0.0, 0.4, size=(n_tok, eg.BOLT_KV_HEADS, 512)).astype(np.float32),
+            )
+            for lid in eg.SCOPE_LAYERS_MAP[scope]
+        }
+        expected = {
+            "earlyq8": ({5: "int8_g32", 11: "int8_g32", 17: "int4_g32", 23: "int4_g32"}, 2),
+            "lateq8": ({5: "int4_g32", 11: "int4_g32", 17: "int8_g32", 23: "int8_g32"}, 2),
+            "l5_23q8_l11_17q4": ({5: "int8_g32", 11: "int4_g32", 17: "int4_g32", 23: "int8_g32"}, 2),
+            "l5_11_23q8_l17q4": ({5: "int8_g32", 11: "int8_g32", 17: "int4_g32", 23: "int8_g32"}, 3),
+            "l5_17_23q8_l11q4": ({5: "int8_g32", 11: "int4_g32", 17: "int8_g32", 23: "int8_g32"}, 3),
+            "keep_l11q4": ({5: "int8_g32", 11: "int4_g32", 17: "int8_g32", 23: "int8_g32"}, 3),
+        }
+        for name, (exp_map, n_q8) in expected.items():
+            qnorm = eg._normalize_quant_name(name)
+            blob, dec, label, lq_map = eg._encode_and_decode_golden_blob(
+                scope=scope, qname=qnorm, n_tokens=n_tok, layers_np=layers_kv
+            )
+            self.assertEqual(label, "mixed_v2")
+            self.assertEqual(lq_map, exp_map)
+            self.assertEqual(dec["layer_quants"], exp_map)
+            exp_len = 20 + 4 * 24 + n_tok * (n_q8 * 2176 + (4 - n_q8) * 1152)
+            self.assertEqual(len(blob), exp_len)
+            with self.assertRaises(ValueError):
+                eg.resolve_layer_quants_for_named_spec("donor_23_only", name)
+
+    @unittest.skipUnless(HAS_TORCH, "torch not installed locally")
+    def test_mem_none_abstention_not_marked_malformed_in_diagnostics(self) -> None:
+        import approach2_p57_dual_channel as p57
+
+        d_ok = p57.compute_prediction_diagnostics("I cannot determine that. [mem:none]", [42])
+        self.assertFalse(d_ok["malformed_citation"])
+        self.assertFalse(d_ok["invalid_citation"])
+        d_bad = p57.compute_prediction_diagnostics("Bad tag [mem:abc] and [mem:none]", [42])
+        self.assertTrue(d_bad["malformed_citation"])
+        d_mix = p57.compute_prediction_diagnostics("Grounded [mem:42] and [mem:none]", [42])
+        self.assertFalse(d_mix["malformed_citation"])
+        self.assertFalse(d_mix["invalid_citation"])
+
     def test_r12_export_l23q8_restq4_live_helper_and_manifest(self) -> None:
         import numpy as np
         import export_mongrel_kv_golden as eg

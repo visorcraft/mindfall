@@ -2177,21 +2177,26 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         peft_model, controller, d_ids, str(device), scope_layers
                     )
                 peft_model.train()
+                # Record the exact quantization mode applied to K+ so contrastive K- matches it.
+                doc_kv_quant_mode: Tuple[str, Any] = ("none", None)
                 if args.quantize_kv_prob > 0.0 and rng.random() < args.quantize_kv_prob:
                     if q_profile_menu:
                         prof_name, prof_map = rng.choice(q_profile_menu)
                         doc_kv = quantize_pages_per_layer(
                             doc_kv, scope_layers, default_bits=8, layer_bits_override=prof_map
                         )
+                        doc_kv_quant_mode = ("profile", (prof_name, prof_map))
                         quantize_kv_bit_counts[f"profile:{prof_name}"] += 1
                     elif q_layer_bits_override:
                         doc_kv = quantize_pages_per_layer(
                             doc_kv, scope_layers, default_bits=8, layer_bits_override=q_layer_bits_override
                         )
+                        doc_kv_quant_mode = ("mixed_explicit", q_layer_bits_override)
                         quantize_kv_bit_counts["mixed_explicit"] += 1
                     else:
                         q_bits = rng.choice(q_bits_pool)
                         doc_kv = _quantize_pages(doc_kv, scope_layers, q_bits)
+                        doc_kv_quant_mode = ("bits", q_bits)
                         quantize_kv_bit_counts[f"int{q_bits}"] += 1
                 else:
                     quantize_kv_bit_counts["bf16"] += 1
@@ -2424,21 +2429,21 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                                 peft_model, controller, neg_d_ids, str(device), scope_layers
                                             )
                                         peft_model.train()
-                                        if args.quantize_kv_prob > 0.0 and rng.random() < args.quantize_kv_prob:
-                                            if q_profile_menu:
-                                                bprof_name, bprof_map = rng.choice(q_profile_menu)
-                                                neg_kv = quantize_pages_per_layer(
-                                                    neg_kv, scope_layers, default_bits=8, layer_bits_override=bprof_map
-                                                )
-                                                quantize_kv_bit_counts[f"neg_profile:{bprof_name}"] += 1
-                                            elif q_layer_bits_override:
-                                                bq_bits = rng.choice(q_bits_pool)
-                                                neg_kv = quantize_pages_per_layer(
-                                                    neg_kv, scope_layers, default_bits=bq_bits, layer_bits_override=q_layer_bits_override
-                                                )
-                                            else:
-                                                bq_bits = rng.choice(q_bits_pool)
-                                                neg_kv = _quantize_pages(neg_kv, scope_layers, bq_bits)
+                                        # Apply the exact same quantization decision used on K+ (doc_kv) so
+                                        # contrastive binding loss cannot exploit BF16-vs-INT4 noise differences.
+                                        q_kind, q_val = doc_kv_quant_mode
+                                        if q_kind == "profile":
+                                            bprof_name, bprof_map = q_val
+                                            neg_kv = quantize_pages_per_layer(
+                                                neg_kv, scope_layers, default_bits=8, layer_bits_override=bprof_map
+                                            )
+                                            quantize_kv_bit_counts[f"neg_profile:{bprof_name}"] += 1
+                                        elif q_kind == "mixed_explicit":
+                                            neg_kv = quantize_pages_per_layer(
+                                                neg_kv, scope_layers, default_bits=8, layer_bits_override=q_val
+                                            )
+                                        elif q_kind == "bits":
+                                            neg_kv = _quantize_pages(neg_kv, scope_layers, q_val)
                                         b_pos_n = torch.arange(neg_d_len, neg_d_len + len(neg_qa_ids), dtype=torch.long, device=device).unsqueeze(0)
                                         controller.set_concat_kv(doc_kv, scope_layers, target_device=device)
                                         out_pos = peft_model(input_ids=b_in_p, position_ids=b_pos_p, cache_position=b_cp_p, use_cache=False)

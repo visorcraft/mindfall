@@ -809,7 +809,28 @@ def _normalize_quant_name(q: str) -> str:
         return "l23q8_restq4"
     if s in ("l23bf16", "mixed_l23bf16"):
         return "l23bf16"
+    if s in ("earlyq8", "l5_11q8_l17_23q4"):
+        return "l5_11q8_l17_23q4"
+    if s in ("lateq8", "l17_23q8_l5_11q4"):
+        return "l17_23q8_l5_11q4"
+    if s in ("l5_23q8_l11_17q4", "donor_splitq8"):
+        return "l5_23q8_l11_17q4"
+    if s in ("l5_11_23q8_l17q4", "keep_l17q4"):
+        return "l5_11_23q8_l17q4"
+    if s in ("l5_17_23q8_l11q4", "keep_l11q4"):
+        return "l5_17_23q8_l11q4"
     raise ValueError(f"Unsupported quant '{q}'")
+
+
+MIXED_V2_PRESETS = (
+    "l23q8_restq4",
+    "l23bf16",
+    "l5_11q8_l17_23q4",
+    "l17_23q8_l5_11q4",
+    "l5_23q8_l11_17q4",
+    "l5_11_23q8_l17q4",
+    "l5_17_23q8_l11q4",
+)
 
 
 def resolve_layer_quants_for_named_spec(scope: str, qname: str) -> Dict[int, str]:
@@ -817,14 +838,29 @@ def resolve_layer_quants_for_named_spec(scope: str, qname: str) -> Dict[int, str
     if scope not in SCOPE_LAYERS_MAP:
         raise ValueError(f"Unknown scope '{scope}'")
     layers = SCOPE_LAYERS_MAP[scope]
-    if qname == "l23q8_restq4":
+    qnorm = _normalize_quant_name(qname)
+    if qnorm == "l23q8_restq4":
         if 23 not in layers:
             raise ValueError(f"Mixed quant preset '{qname}' requires layer 23 in scope '{scope}' ({layers})")
         return {lid: ("int8_g32" if lid == 23 else "int4_g32") for lid in layers}
-    if qname == "l23bf16":
+    if qnorm == "l23bf16":
         if 23 not in layers:
             raise ValueError(f"Mixed quant preset '{qname}' requires layer 23 in scope '{scope}' ({layers})")
         return {lid: ("bf16" if lid == 23 else "int8_g32") for lid in layers}
+    q8_sets = {
+        "l5_11q8_l17_23q4": {5, 11},
+        "l17_23q8_l5_11q4": {17, 23},
+        "l5_23q8_l11_17q4": {5, 23},
+        "l5_11_23q8_l17q4": {5, 11, 23},
+        "l5_17_23q8_l11q4": {5, 17, 23},
+    }
+    if qnorm in q8_sets:
+        if not all(lid in layers for lid in (5, 11, 17, 23)):
+            raise ValueError(
+                f"Mixed quant preset '{qname}' requires layers [5, 11, 17, 23] in scope '{scope}' ({layers})"
+            )
+        q8_lids = q8_sets[qnorm]
+        return {lid: ("int8_g32" if lid in q8_lids else "int4_g32") for lid in layers}
     raise ValueError(f"Unknown mixed quant preset '{qname}'")
 
 
@@ -836,7 +872,7 @@ def _encode_and_decode_golden_blob(
     layers_np: Dict[int, Tuple[np.ndarray, np.ndarray]],
 ) -> Tuple[bytes, Dict[str, Any], str, Optional[Dict[int, str]]]:
     """Encode a golden page (MongrelKV v1 uniform or v2 mixed) and decode the serialized bytes."""
-    if qname in ("l23q8_restq4", "l23bf16"):
+    if qname in MIXED_V2_PRESETS:
         lq_map = resolve_layer_quants_for_named_spec(scope, qname)
         blob = encode_mongrel_kv_v2(
             scope=scope,
@@ -882,7 +918,7 @@ def export_model_golden(args: argparse.Namespace) -> Dict[str, Any]:
         raise ValueError("--quant must specify at least one quantization mode")
     # Fail closed on incompatible mixed presets before loading an 8B model.
     for qname in quants:
-        if qname in ("l23q8_restq4", "l23bf16"):
+        if qname in MIXED_V2_PRESETS:
             resolve_layer_quants_for_named_spec(scope, qname)
 
     tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=True)
@@ -1070,7 +1106,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--model", default="")
     p.add_argument("--adapter-path", default="")
     p.add_argument("--scope", default="fa_plus_22", choices=sorted(SCOPE_LAYERS_MAP))
-    p.add_argument("--quant", default="bf16,int8,int4", help="Comma-separated quants from bf16,int8,int4,l23bf16,l23q8_restq4")
+    p.add_argument("--quant", default="bf16,int8,int4", help="Comma-separated quants from bf16,int8,int4,l23bf16,l23q8_restq4,l5_11q8_l17_23q4,l17_23q8_l5_11q4,l5_23q8_l11_17q4,l5_11_23q8_l17q4,l5_17_23q8_l11q4")
     p.add_argument("--bf16", action="store_true")
     p.add_argument("--output-dir", default="")
     return p
