@@ -11610,38 +11610,24 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
 
         a_def = p57.build_arg_parser().parse_args(["--output-dir", "/tmp/x"])
         a_u = p57.build_arg_parser().parse_args(["--output-dir", "/tmp/x", "--suite2-pack-order", "u_shape"])
-        a_r0 = p57.build_arg_parser().parse_args(["--output-dir", "/tmp/x", "--suite2-pack-order", "u_shape_r0_first"])
+        a_as = p57.build_arg_parser().parse_args(["--output-dir", "/tmp/x", "--suite2-pack-order", "auto_syntax"])
         self.assertEqual(a_def.suite2_pack_order, "forward")
         self.assertEqual(a_u.suite2_pack_order, "u_shape")
-        self.assertEqual(a_r0.suite2_pack_order, "u_shape_r0_first")
+        self.assertEqual(a_as.suite2_pack_order, "auto_syntax")
 
-        # Wave 13: u_shape_r0_first keeps rank #1 at position 0 while placing #2/#3 at the end.
-        expected_r0 = {
-            1: [0],
-            2: [0, 1],
-            3: [0, 2, 1],
-            4: [0, 2, 3, 1],
-            5: [0, 2, 4, 3, 1],
-            8: [0, 2, 4, 6, 7, 5, 3, 1],
-        }
-        for n, exp in expected_r0.items():
-            seq = [{"id": i, "score": float(n - i), "content": f"tok{i}"} for i in range(n)]
-            got = [h["id"] for h in p57._reorder_packed_hits(seq, "u_shape_r0_first")]
-            self.assertEqual(got, exp)
-            self.assertEqual(p57._select_top_scored_hit(p57._reorder_packed_hits(seq, "u_shape_r0_first"))["id"], 0)
+        # Removed NO-GO pack orders must fail closed at CLI and helper boundaries.
+        for dead in ("u_shape_r0_first", "u_shape_sandwich"):
+            with self.assertRaises(SystemExit):
+                p57.build_arg_parser().parse_args(["--output-dir", "/tmp/x", "--suite2-pack-order", dead])
+            with self.assertRaises(ValueError):
+                p57._reorder_packed_hits(hits, dead)
 
-        packed_r0 = p57._pack_evidence_hits_within_budget(
-            hits, _WS(), mode="hybrid", query="q", max_doc_tokens=16, use_chat_template=False, pack_order="u_shape_r0_first"
-        )
-        self.assertEqual(packed_r0["retained_hit_ids"][0], 101)
-        self.assertEqual(p57._select_top_scored_hit(packed_r0["retained_hits"])["id"], 101)
-
-        # kimi_a2 bug fix: tokenizer whose length jumps +2 under u_shape_r0_first at exact budget boundary.
+        # Order-sensitive tokenizer boundary test under u_shape.
         class _OrderSensitiveTok:
             def __call__(self, text, add_special_tokens=False):
                 from types import SimpleNamespace
                 base = len(text.split())
-                if "[mem:101]" in text and "[mem:103]" in text and text.find("[mem:101]") < text.find("[mem:103]"):
+                if "[mem:101]" in text and "[mem:103]" in text and text.find("[mem:103]") < text.find("[mem:101]"):
                     base += 2
                 return SimpleNamespace(input_ids=[1] * base)
 
@@ -11649,7 +11635,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             hits, _WS(), mode="hybrid", query="q", max_doc_tokens=0, use_chat_template=False, pack_order="forward"
         )["doc_txt"]).input_ids)
         packed_b = p57._pack_evidence_hits_within_budget(
-            hits, _OrderSensitiveTok(), mode="hybrid", query="q", max_doc_tokens=fwd_len, use_chat_template=False, pack_order="u_shape_r0_first"
+            hits, _OrderSensitiveTok(), mode="hybrid", query="q", max_doc_tokens=fwd_len, use_chat_template=False, pack_order="u_shape"
         )
         self.assertLessEqual(packed_b["retained_doc_tokens"], fwd_len)
         self.assertEqual(
@@ -11657,55 +11643,15 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             sorted([h["id"] for h in packed_b["retained_hits"]]),
         )
 
-        # Wave 14: u_shape_sandwich exact permutations, deduped retained_hit_ids, and auto_syntax routing.
-        expected_sw = {
-            1: [0],
-            2: [0, 1, 0],
-            3: [0, 2, 1, 0],
-            5: [0, 2, 4, 1, 3, 0],
-            8: [0, 2, 4, 6, 1, 7, 5, 3, 0],
-        }
-        for n, exp in expected_sw.items():
-            seq = [
-                {"id": i, "score": float(n - i), "content": " ".join(f"tok{i}_{w}" for w in range(50))}
-                for i in range(n)
-            ]
-            got_hits = p57._reorder_packed_hits(seq, "u_shape_sandwich")
-            self.assertEqual([h["id"] for h in got_hits], exp)
-            if n >= 2:
-                self.assertTrue(got_hits[0].get("_is_head_stub"))
-                self.assertTrue(got_hits[0]["content"].endswith(" ..."))
-                self.assertFalse(got_hits[-1].get("_is_head_stub"))
-                self.assertEqual(len(got_hits[-1]["content"].split()), 50)
-        packed_sw = p57._pack_evidence_hits_within_budget(
-            hits, _WS(), mode="hybrid", query="plain question", max_doc_tokens=40, use_chat_template=False, pack_order="u_shape_sandwich"
-        )
-        self.assertEqual(packed_sw["retained_hit_ids"].count(101), 1)
-        self.assertLessEqual(packed_sw["retained_doc_tokens"], 40)
-        self.assertEqual(packed_sw["effective_pack_order"], "u_shape_sandwich")
-        self.assertTrue(packed_sw["doc_txt"].startswith("[mem:101]"))
-        self.assertEqual(packed_sw["doc_txt"].count("[mem:101]"), 2)
-
-        self.assertEqual(
-            p57.resolve_effective_pack_order("auto_syntax", "According to Theorem 3.2, what bound holds for foo_bar?"),
-            "u_shape",
-        )
-        self.assertEqual(
-            p57.resolve_effective_pack_order("auto_syntax", "Why does parse_args panic in src/lib.rs?"),
-            "forward",
-        )
-        self.assertEqual(
-            p57.resolve_effective_pack_order("auto_syntax", "Which commit updated FooBar?"),
-            "forward",
-        )
-        self.assertEqual(
-            p57.resolve_effective_pack_order("auto_syntax", "What coffee does the user prefer in the morning?"),
-            "u_shape",
-        )
-        a_sw = p57.build_arg_parser().parse_args(["--output-dir", "/tmp/x", "--suite2-pack-order", "u_shape_sandwich"])
-        a_as = p57.build_arg_parser().parse_args(["--output-dir", "/tmp/x", "--suite2-pack-order", "auto_syntax"])
-        self.assertEqual(a_sw.suite2_pack_order, "u_shape_sandwich")
-        self.assertEqual(a_as.suite2_pack_order, "auto_syntax")
+        # Shared Rust <-> Python auto_syntax parity fixture.
+        import json as _json
+        from pathlib import Path as _Path
+        fixture_path = _Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "auto_syntax_parity.json"
+        cases = _json.loads(fixture_path.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(cases), 40)
+        for case in cases:
+            got = p57.resolve_effective_pack_order("auto_syntax", case["query"])
+            self.assertEqual(got, case["expected"], msg=f"query={case['query']!r}")
 
     def test_trainer_apply_pack_order_to_doc_and_cli(self) -> None:
         """Wave 13 unit test: training-time doc pack-order augmentation mirrors eval order and fails closed."""
@@ -11731,12 +11677,8 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
             ["1", "3", "5", "7", "6", "4", "2", "0"],
         )
 
-        r0_doc, changed_r0 = tr.apply_pack_order_to_doc(doc8, "u_shape_r0_first")
-        self.assertTrue(changed_r0)
-        self.assertEqual(
-            [mid for mid, _ in tr._split_mem_result_blocks(r0_doc)],
-            ["0", "2", "4", "6", "7", "5", "3", "1"],
-        )
+        with self.assertRaises(ValueError):
+            tr.apply_pack_order_to_doc(doc8, "u_shape_r0_first")
 
         # Single-block no-op
         doc1 = _make_doc(1)
@@ -11767,9 +11709,11 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         a_u = tr.build_arg_parser().parse_args(["--output-dir", "/tmp/y", "--doc-pack-order", "u_shape"])
         self.assertEqual(a_u.doc_pack_order, "u_shape")
         self.assertIsNone(a_u.doc_pack_order_prob)
-        a_p = tr.build_arg_parser().parse_args(["--output-dir", "/tmp/y", "--doc-pack-order", "u_shape_r0_first", "--doc-pack-order-prob", "0.65"])
-        self.assertEqual(a_p.doc_pack_order, "u_shape_r0_first")
+        a_p = tr.build_arg_parser().parse_args(["--output-dir", "/tmp/y", "--doc-pack-order", "u_shape", "--doc-pack-order-prob", "0.65"])
+        self.assertEqual(a_p.doc_pack_order, "u_shape")
         self.assertAlmostEqual(a_p.doc_pack_order_prob, 0.65)
+        with self.assertRaises(SystemExit):
+            tr.build_arg_parser().parse_args(["--output-dir", "/tmp/y", "--doc-pack-order", "u_shape_r0_first"])
         a_m3 = tr.build_arg_parser().parse_args(["--output-dir", "/tmp/y", "--doc-pack-order", "mix_3way"])
         self.assertEqual(a_m3.doc_pack_order, "mix_3way")
 

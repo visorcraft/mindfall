@@ -53,6 +53,7 @@ use mindfall::scip::import_scip_file;
 use mindfall::session::{ReuseDecision, SessionKey, SessionStore};
 use mindfall::store::{MemoryInput, MindfallStore, RepoRegistration};
 use mindfall::verifier::CitationAllowlistTrie;
+use mindfall::watch::{spawn_repo_watcher, RepoWatchConfig, RepoWatcherGuard};
 use mindfall::working_set::WorkingSetBudget;
 use mongreldb_core::EmbeddingProvider;
 use sha2::{Digest, Sha256};
@@ -83,7 +84,7 @@ fn print_usage() {
     );
     println!("  --parent-window       Expand retrieved #chunkK hits with adjacent sibling chunks");
     println!(
-        "  --pack-order <ORDER>  Hit presentation order after budgeting: forward|u_shape|u_shape_r0_first|u_shape_sandwich|auto_syntax (default: forward)"
+        "  --pack-order <ORDER>  Hit presentation order after budgeting: forward|u_shape|auto_syntax (default: forward)"
     );
     println!(
         "  --graph-expand        Expand non-exact queries with up to 4 authorized 1-hop memory_edges neighbors"
@@ -240,6 +241,19 @@ fn print_usage() {
     println!("  --ingest-repo <PATH>  Bulk ingest a git repo or directory into MindfallStore");
     println!(
         "  --sync-repo <PATH>    Incrementally sync a repo with bi-temporal supersession on edits"
+    );
+    println!(
+        "  --watch-repo <PATH>   Watch a repo in the background during --repl/--serve/--mcp and sync edits live"
+    );
+    println!("  --no-watch            Disable automatic background repo watching");
+    println!(
+        "  --no-auto-repo        Disable automatic git repository discovery from the current working directory"
+    );
+    println!(
+        "  --watch-interval-ms <MS>  Background repo watcher poll interval in ms (default: 500, min: 50)"
+    );
+    println!(
+        "  --server-bin <PATH>   Explicit tripi-server or llama-server binary for standalone --model auto-spawn"
     );
     println!(
         "  --pages-dir <DIR>     With --sync-repo, invalidate persisted PrefixKvCacheIndex entries for mutated memory IDs"
@@ -401,6 +415,11 @@ struct CliArgs {
     use_wall_clock: bool,
     ingest_repo: Option<PathBuf>,
     sync_repo: Option<PathBuf>,
+    watch_repo: Option<PathBuf>,
+    no_watch: bool,
+    no_auto_repo: bool,
+    watch_interval_ms: u64,
+    server_bin: Option<PathBuf>,
     pages_dir: Option<PathBuf>,
     scip_compile_evidence: bool,
     compact_evidence_budget: usize,
@@ -414,6 +433,7 @@ struct CliArgs {
     batch_exec_jsonl: bool,
     scripted: Option<String>,
     prompt: String,
+    prompt_explicit: bool,
     repl: bool,
     serve: Option<String>,
     api_key: Option<String>,
@@ -523,6 +543,11 @@ where
         use_wall_clock: true,
         ingest_repo: None,
         sync_repo: None,
+        watch_repo: None,
+        no_watch: false,
+        no_auto_repo: false,
+        watch_interval_ms: 500,
+        server_bin: None,
         pages_dir: None,
         scip_compile_evidence: false,
         compact_evidence_budget: DEFAULT_EVIDENCE_TOKEN_BUDGET,
@@ -536,6 +561,7 @@ where
         batch_exec_jsonl: false,
         scripted: None,
         prompt: "Mindfall session".into(),
+        prompt_explicit: false,
         repl: false,
         serve: None,
         api_key: std::env::var("MINDFALL_API_KEY")
@@ -1023,6 +1049,32 @@ where
                 let v = args.next().ok_or("--sync-repo requires a path")?;
                 cli.sync_repo = Some(PathBuf::from(v));
             }
+            "--watch-repo" => {
+                let v = args.next().ok_or("--watch-repo requires a path")?;
+                cli.watch_repo = Some(PathBuf::from(v));
+            }
+            "--no-watch" => {
+                cli.no_watch = true;
+            }
+            "--no-auto-repo" => {
+                cli.no_auto_repo = true;
+            }
+            "--watch-interval-ms" => {
+                let v = args
+                    .next()
+                    .ok_or("--watch-interval-ms requires an integer >= 50")?;
+                let ms: u64 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --watch-interval-ms '{v}'"))?;
+                if ms < 50 {
+                    return Err("--watch-interval-ms must be >= 50".into());
+                }
+                cli.watch_interval_ms = ms;
+            }
+            "--server-bin" => {
+                let v = args.next().ok_or("--server-bin requires a binary path")?;
+                cli.server_bin = Some(PathBuf::from(v));
+            }
             "--pages-dir" => {
                 let v = args.next().ok_or("--pages-dir requires a directory path")?;
                 cli.pages_dir = Some(PathBuf::from(v));
@@ -1043,9 +1095,9 @@ where
                 cli.compact_evidence_budget = n;
             }
             "--pack-order" => {
-                let v = args.next().ok_or(
-                    "--pack-order requires forward|u_shape|u_shape_r0_first|u_shape_sandwich|auto_syntax",
-                )?;
+                let v = args
+                    .next()
+                    .ok_or("--pack-order requires forward|u_shape|auto_syntax")?;
                 cli.pack_order =
                     mindfall::protocol::HitPackOrder::parse_str(&v).map_err(|e| e.to_string())?;
             }
@@ -1085,6 +1137,7 @@ where
             }
             "--prompt" => {
                 cli.prompt = args.next().ok_or("--prompt requires text")?;
+                cli.prompt_explicit = true;
             }
             "--repl" => {
                 cli.repl = true;
@@ -4116,18 +4169,13 @@ fn main() {
         }
     }
 
-    let Some(db_path) = cli.db.clone() else {
-        eprintln!("error: --db <PATH> is required");
-        print_usage();
-        process::exit(2);
-    };
-
     let has_backend_action = cli.exec_span.is_some()
         || cli.archive_tool_json.is_some()
         || cli.batch_exec_jsonl
         || cli.scripted.is_some()
         || cli.tripi_cli.is_some()
         || cli.tripi_server.is_some()
+        || cli.llama_server.is_some()
         || cli.model.is_some()
         || cli.explore.is_some()
         || cli.compile_evidence.is_some()
@@ -4136,6 +4184,55 @@ fn main() {
         || cli.mcp
         || cli.repl
         || cli.serve.is_some();
+
+    let auto_repo_root = if is_interactive_session_mode(&cli)
+        && !cli.no_auto_repo
+        && cli.ingest_repo.is_none()
+        && cli.sync_repo.is_none()
+        && cli.watch_repo.is_none()
+        && cli.explore.is_none()
+        && cli.compile_evidence.is_none()
+        && cli.recall_bridge.is_none()
+    {
+        std::env::current_dir()
+            .ok()
+            .and_then(|cwd| discover_git_root(&cwd))
+    } else {
+        None
+    };
+
+    let db_path = match cli.db.clone() {
+        Some(p) => p,
+        None if has_backend_action
+            || cli.ingest_repo.is_some()
+            || cli.sync_repo.is_some()
+            || cli.watch_repo.is_some() =>
+        {
+            let repo_hint = cli
+                .ingest_repo
+                .as_deref()
+                .or(cli.sync_repo.as_deref())
+                .or(cli.watch_repo.as_deref())
+                .or(auto_repo_root.as_deref());
+            let Some(p) = resolve_default_db_path(repo_hint, None) else {
+                eprintln!(
+                    "error: --db <PATH> is required (could not determine XDG_DATA_HOME or HOME for default store)"
+                );
+                print_usage();
+                process::exit(2);
+            };
+            eprintln!(
+                "[mindfall] using store {} (override with --db)",
+                p.display()
+            );
+            p
+        }
+        None => {
+            eprintln!("error: --db <PATH> is required");
+            print_usage();
+            process::exit(2);
+        }
+    };
 
     let parse_ledger_hmac_key =
         || -> Result<Option<mindfall::capability::CapabilityKey>, String> {
@@ -4252,6 +4349,8 @@ fn main() {
 
     let needs_embedder = cli.ingest_repo.is_some()
         || cli.sync_repo.is_some()
+        || cli.watch_repo.is_some()
+        || auto_repo_root.is_some()
         || cli.consolidate
         || cli.canary
         || has_backend_action;
@@ -4407,10 +4506,26 @@ fn main() {
         return;
     }
 
+    let auto_embedder_dir = if cli.embedder_dir.is_none() && !cli.allow_hash_embedder {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+        let data_home = default_data_home();
+        discover_default_embedder_dir(exe_dir.as_deref(), data_home.as_deref())
+    } else {
+        None
+    };
+    let effective_embedder_dir = cli.embedder_dir.as_ref().or(auto_embedder_dir.as_ref());
+    if let Some(ref p) = auto_embedder_dir {
+        eprintln!(
+            "[mindfall] auto-discovered embedder {} (override with --embedder-dir)",
+            p.display()
+        );
+    }
     let (embedder, embedder_fp): (Arc<dyn EmbeddingProvider>, EmbedderFingerprint) = if let Some(
-        ref emb_dir,
+        emb_dir,
     ) =
-        cli.embedder_dir
+        effective_embedder_dir
     {
         match CandleBertEmbeddingProvider::from_dir(emb_dir) {
             Ok(p) => match p.fingerprint() {
@@ -4748,6 +4863,94 @@ fn main() {
             }
         }
     }
+
+    // Zero-config initial sync for --watch-repo or auto-discovered git root (logs to stderr only).
+    let watch_target: Option<PathBuf> = if cli.no_watch {
+        None
+    } else if let Some(ref w) = cli.watch_repo {
+        Some(w.clone())
+    } else if let Some(ref s) = cli.sync_repo {
+        Some(s.clone())
+    } else {
+        auto_repo_root.clone()
+    };
+    if cli.ingest_repo.is_none() && cli.sync_repo.is_none() {
+        let initial_sync_repo = cli.watch_repo.as_ref().or(auto_repo_root.as_ref());
+        if let Some(repo_path) = initial_sync_repo {
+            match sync_repo_structural_with_edges(
+                &store,
+                embedder.as_ref(),
+                repo_path,
+                cli.tenant_id,
+                cli.repo_id,
+                cli.now_ns,
+            ) {
+                Ok(rep) => {
+                    let changed = rep.chunks_inserted
+                        + rep.chunks_superseded
+                        + rep.chunks_renamed
+                        + rep.chunks_deleted;
+                    eprintln!(
+                        "[mindfall] synced repo {} (files={}, changed={}, unchanged={})",
+                        repo_path.display(),
+                        rep.files_scanned,
+                        changed,
+                        rep.chunks_unchanged
+                    );
+                }
+                Err(e) => {
+                    eprintln!("[mindfall] warning: initial repo sync failed: {e}");
+                }
+            }
+        }
+    }
+
+    let watch_pages_dir = cli
+        .pages_dir
+        .clone()
+        .or_else(|| cli.kv_page_dir.clone())
+        .or_else(|| {
+            let d = db_path.join("memory_pages");
+            d.is_dir().then_some(d)
+        });
+    let persistent_session = cli.repl
+        || cli.serve.is_some()
+        || cli.mcp
+        || (cli.model.is_some()
+            && cli.tripi_cli.is_none()
+            && cli.scripted.is_none()
+            && cli.exec_span.is_none()
+            && !cli.batch_exec_jsonl
+            && !cli.prompt_explicit);
+    let _repo_watcher: Option<RepoWatcherGuard> = if persistent_session {
+        if let Some(ref target) = watch_target {
+            if target.is_dir() {
+                let mut wcfg = RepoWatchConfig::new(target.clone(), cli.tenant_id, cli.repo_id);
+                wcfg.structural = true;
+                wcfg.pages_dir = watch_pages_dir;
+                wcfg.poll_interval = Duration::from_millis(cli.watch_interval_ms);
+                match spawn_repo_watcher(Arc::clone(&store), Arc::clone(&embedder), wcfg) {
+                    Ok(g) => {
+                        eprintln!(
+                            "[mindfall] watching {} for changes (disable with --no-watch)",
+                            target.display()
+                        );
+                        Some(g)
+                    }
+                    Err(e) => {
+                        eprintln!("[mindfall] warning: failed to start repo watcher: {e}");
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     if cli.list_repos {
         match store.list_repos(cli.tenant_id) {
@@ -5556,11 +5759,100 @@ fn main() {
         }
         #[cfg(not(feature = "llama-ffi"))]
         {
-            let _ = (model_path, cli.n_ctx, cli.n_gpu_layers);
-            eprintln!(
-                "error: --model requires --llama-server, --tripi-cli, --tripi-server, or compiling with `--features llama-ffi`"
-            );
-            process::exit(2);
+            let _ = (cli.n_ctx, cli.n_gpu_layers);
+            let prefer_tripi = cli.drafter_k.is_some()
+                || cli.draft_model.is_some()
+                || cli.npu_cache.is_some()
+                || cli.kv_page.is_some()
+                || cli.kv_page_dir.is_some();
+            let Some((kind, server_bin)) =
+                discover_local_server_bin(cli.server_bin.as_deref(), prefer_tripi)
+            else {
+                eprintln!(
+                    "error: --model <GGUF> could not find tripi-server or llama-server in PATH; pass --server-bin <PATH>, --llama-server <H:P>, or --tripi-server <H:P>"
+                );
+                process::exit(2);
+            };
+            let (guard, port) =
+                match spawn_managed_local_server(kind, &server_bin, model_path, &cli) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("failed to start managed {:?} server: {e}", kind);
+                        process::exit(1);
+                    }
+                };
+            let _server_guard = guard;
+            let model_name = model_path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let default_repl = !cli.repl && cli.serve.is_none() && !cli.prompt_explicit;
+            let system_prompt = if !cli.repl
+                && !default_repl
+                && cli.serve.is_none()
+                && cli.kv_page.is_none()
+                && cli.tripi_endpoint != TriPiServerEndpoint::Completions
+            {
+                Some(DEFAULT_SYSTEM_PROMPT.to_string())
+            } else {
+                None
+            };
+            let backend = match kind {
+                LocalServerKind::TriPi => TriPiBackend::new(TriPiConfig {
+                    mode: TriPiMode::Server {
+                        host: "127.0.0.1".into(),
+                        port,
+                        model_name,
+                    },
+                    server_endpoint: cli.tripi_endpoint,
+                    system_prompt,
+                    pin_prefix: true,
+                    conversation_id: None,
+                    drafter_path: cli.draft_model.clone(),
+                    drafter_k: cli.drafter_k.or(Some(3)),
+                    mmproj_path: cli.mmproj.clone(),
+                    image_path: cli.image.clone(),
+                    npu_cache_path: cli.npu_cache.clone(),
+                    profile: cli.profile.clone(),
+                    max_tokens_per_step: cli.max_tokens_per_step,
+                    repeat_penalty: cli.repeat_penalty,
+                    effective_context_window: cli.context_window,
+                    extra_cli_args: Vec::new(),
+                }),
+                LocalServerKind::Llama => TriPiBackend::llama_server(LlamaServerConfig {
+                    host: "127.0.0.1".into(),
+                    port,
+                    model_name,
+                    server_endpoint: cli.tripi_endpoint,
+                    system_prompt,
+                    cache_prompt: true,
+                    max_tokens_per_step: cli.max_tokens_per_step,
+                    repeat_penalty: cli.repeat_penalty,
+                    effective_context_window: cli.context_window,
+                }),
+            };
+            let mut rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
+                .with_reranker(reranker)
+                .with_turn_ledger(runtime_turn_ledger)
+                .with_kv_page_session(kv_session)
+                .with_kv_page_store(kv_page_store)
+                .with_kv_page_ref(kv_page_ref)
+                .with_kv_expected_fingerprints(
+                    cli.kv_expected_tokenizer_fp.clone(),
+                    cli.kv_expected_model_fp.clone(),
+                    cli.kv_expected_adapter_fp.clone(),
+                )
+                .with_kv_literal_hints(cli.literal_hints.clone());
+            let res = if default_repl {
+                run_repl_loop(&mut rt, cli.show_trace)
+            } else {
+                dispatch_backend(&cli, rt)
+            };
+            if let Err(e) = res {
+                eprintln!("managed server runtime error: {e}");
+                process::exit(1);
+            }
+            return;
         }
     }
 
@@ -5569,6 +5861,299 @@ fn main() {
     );
     print_usage();
     process::exit(2);
+}
+
+fn default_data_home() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".local").join("share"))
+}
+
+fn discover_git_root(start: &std::path::Path) -> Option<PathBuf> {
+    let mut cur = start;
+    loop {
+        if cur.join(".git").exists() {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
+}
+
+fn sanitize_store_slug(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "repo".into()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+fn resolve_default_db_path(
+    repo_root: Option<&std::path::Path>,
+    data_home_override: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    let base = data_home_override
+        .map(PathBuf::from)
+        .or_else(default_data_home)?
+        .join("mindfall")
+        .join("stores");
+    let Some(root) = repo_root else {
+        return Some(base.join("default"));
+    };
+    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+    let hash12: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    let slug = canonical
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(sanitize_store_slug)
+        .unwrap_or_else(|| "repo".into());
+    Some(base.join(format!("{slug}-{hash12}")))
+}
+
+fn is_valid_embedder_dir(dir: &std::path::Path) -> bool {
+    dir.join("config.json").is_file()
+        && dir.join("tokenizer.json").is_file()
+        && dir.join("model.safetensors").is_file()
+}
+
+fn discover_default_embedder_dir(
+    exe_dir: Option<&std::path::Path>,
+    data_home: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(ed) = exe_dir {
+        candidates.push(ed.join("mindfall-p2c-768d"));
+        candidates.push(ed.join("../share/mindfall/mindfall-p2c-768d"));
+    }
+    if let Some(dh) = data_home {
+        candidates.push(dh.join("mindfall/models/mindfall-p2c-768d"));
+    }
+    candidates.into_iter().find(|p| is_valid_embedder_dir(p))
+}
+
+fn is_interactive_session_mode(cli: &CliArgs) -> bool {
+    cli.repl
+        || cli.serve.is_some()
+        || cli.mcp
+        || (cli.model.is_some()
+            && cli.tripi_cli.is_none()
+            && cli.scripted.is_none()
+            && cli.exec_span.is_none()
+            && !cli.batch_exec_jsonl)
+}
+
+#[cfg(not(feature = "llama-ffi"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalServerKind {
+    TriPi,
+    Llama,
+}
+
+#[cfg(not(feature = "llama-ffi"))]
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(not(feature = "llama-ffi"))]
+fn discover_local_server_bin(
+    explicit: Option<&std::path::Path>,
+    _prefer_tripi: bool,
+) -> Option<(LocalServerKind, PathBuf)> {
+    if let Some(p) = explicit {
+        if !p.is_file() {
+            return None;
+        }
+        let fname = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let kind = if fname.contains("llama") {
+            LocalServerKind::Llama
+        } else {
+            LocalServerKind::TriPi
+        };
+        return Some((kind, p.to_path_buf()));
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    let order = [
+        (LocalServerKind::TriPi, "tripi-server"),
+        (LocalServerKind::Llama, "llama-server"),
+    ];
+    for (kind, name) in order {
+        if let Some(ref ed) = exe_dir {
+            let sib = ed.join(name);
+            if sib.is_file() {
+                return Some((kind, sib));
+            }
+        }
+        if let Some(found) = find_in_path(name) {
+            return Some((kind, found));
+        }
+    }
+    None
+}
+
+#[cfg(not(feature = "llama-ffi"))]
+struct ManagedServerGuard {
+    child: std::process::Child,
+}
+
+#[cfg(not(feature = "llama-ffi"))]
+impl Drop for ManagedServerGuard {
+    fn drop(&mut self) {
+        let pid = self.child.id().to_string();
+        let wait_for = |child: &mut std::process::Child, limit: Duration| -> bool {
+            let start = std::time::Instant::now();
+            while start.elapsed() < limit {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => return true,
+                    Ok(None) => thread::sleep(Duration::from_millis(50)),
+                }
+            }
+            false
+        };
+        if matches!(self.child.try_wait(), Ok(Some(_)) | Err(_)) {
+            return;
+        }
+        // Graceful SIGTERM first, then SIGINT — never SIGKILL.
+        let _ = process::Command::new("kill").args(["-TERM", &pid]).status();
+        if wait_for(&mut self.child, Duration::from_millis(5000)) {
+            return;
+        }
+        let _ = process::Command::new("kill").args(["-INT", &pid]).status();
+        let _ = wait_for(&mut self.child, Duration::from_millis(3000));
+    }
+}
+
+#[cfg(not(feature = "llama-ffi"))]
+fn probe_health_ok(port: u16) -> bool {
+    let addr = format!("127.0.0.1:{port}");
+    let Ok(sock_addr) = addr.parse() else {
+        return false;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(250)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    if stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    match stream.read(&mut buf) {
+        Ok(n) if n > 0 => {
+            let head = String::from_utf8_lossy(&buf[..n]);
+            head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+        }
+        _ => false,
+    }
+}
+
+#[cfg(not(feature = "llama-ffi"))]
+fn spawn_managed_local_server(
+    kind: LocalServerKind,
+    server_bin: &std::path::Path,
+    model_path: &std::path::Path,
+    cli: &CliArgs,
+) -> Result<(ManagedServerGuard, u16), String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("failed to allocate loopback port: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("failed to read allocated port: {e}"))?
+        .port();
+    drop(listener);
+
+    let mut cmd = process::Command::new(server_bin);
+    match kind {
+        LocalServerKind::TriPi => {
+            cmd.arg("--model")
+                .arg(model_path)
+                .arg("--host")
+                .arg("127.0.0.1")
+                .arg("--port")
+                .arg(port.to_string());
+            if let Some(ref d) = cli.draft_model {
+                cmd.arg("--drafter").arg(d);
+            }
+            if let Some(k) = cli.drafter_k {
+                cmd.arg("--drafter-k").arg(k.to_string());
+            }
+            if let Some(ref m) = cli.mmproj {
+                cmd.arg("--mmproj").arg(m);
+            }
+            if let Some(ref n) = cli.npu_cache {
+                cmd.arg("--npu-cache").arg(n);
+            }
+        }
+        LocalServerKind::Llama => {
+            cmd.arg("-m")
+                .arg(model_path)
+                .arg("--host")
+                .arg("127.0.0.1")
+                .arg("--port")
+                .arg(port.to_string())
+                .arg("-c")
+                .arg(cli.n_ctx.to_string())
+                .arg("-ngl")
+                .arg(cli.n_gpu_layers.to_string());
+            if let Some(ref m) = cli.mmproj {
+                cmd.arg("--mmproj").arg(m);
+            }
+        }
+    }
+    cmd.stdin(process::Stdio::null());
+    cmd.stdout(process::Stdio::null());
+    cmd.stderr(process::Stdio::inherit());
+
+    eprintln!(
+        "[mindfall] starting {} for {} on 127.0.0.1:{port}",
+        server_bin.display(),
+        model_path.display()
+    );
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn {}: {e}", server_bin.display()))?;
+    let mut guard = ManagedServerGuard { child };
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while std::time::Instant::now() < deadline {
+        if let Ok(Some(status)) = guard.child.try_wait() {
+            return Err(format!("server exited early with status {status}"));
+        }
+        if probe_health_ok(port) {
+            eprintln!("[mindfall] local model server ready on 127.0.0.1:{port}");
+            return Ok((guard, port));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err("timed out waiting for local model server /health after 60s".into())
 }
 
 #[cfg(test)]
@@ -5816,26 +6401,15 @@ mod tests {
 
     #[test]
     fn parses_pack_order_flag_and_rejects_invalid() {
-        let cli = parse_args_from(
-            ["--pack-order", "u_shape_r0_first"]
-                .into_iter()
-                .map(String::from),
-        )
-        .unwrap();
+        let cli_fwd =
+            parse_args_from(["--pack-order", "forward"].into_iter().map(String::from)).unwrap();
         assert_eq!(
-            cli.pack_order,
-            mindfall::protocol::HitPackOrder::UShapeR0First
+            cli_fwd.pack_order,
+            mindfall::protocol::HitPackOrder::Forward
         );
-        let cli_sw = parse_args_from(
-            ["--pack-order", "u_shape_sandwich"]
-                .into_iter()
-                .map(String::from),
-        )
-        .unwrap();
-        assert_eq!(
-            cli_sw.pack_order,
-            mindfall::protocol::HitPackOrder::UShapeSandwich
-        );
+        let cli_u =
+            parse_args_from(["--pack-order", "u_shape"].into_iter().map(String::from)).unwrap();
+        assert_eq!(cli_u.pack_order, mindfall::protocol::HitPackOrder::UShape);
         let cli_as = parse_args_from(
             ["--pack-order", "auto_syntax"]
                 .into_iter()
@@ -5846,6 +6420,18 @@ mod tests {
             cli_as.pack_order,
             mindfall::protocol::HitPackOrder::AutoSyntax
         );
+        assert!(parse_args_from(
+            ["--pack-order", "u_shape_r0_first"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
+        assert!(parse_args_from(
+            ["--pack-order", "u_shape_sandwich"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
         assert!(parse_args_from(["--pack-order", "bogus"].into_iter().map(String::from)).is_err());
     }
 
@@ -5985,5 +6571,87 @@ mod tests {
                 .map(String::from)
         )
         .is_err());
+    }
+
+    #[test]
+    fn zero_config_discovery_helpers_work_cleanly() {
+        let dir = create_private_temp_dir("zero_cfg").unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        // discover_git_root handles both .git dir and .git file (worktree).
+        let repo = dir.join("my_repo");
+        let nested = repo.join("src").join("deep");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(discover_git_root(&nested), Some(repo.clone()));
+
+        let wt = dir.join("wt_repo");
+        let wt_sub = wt.join("a");
+        std::fs::create_dir_all(&wt_sub).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: /tmp/somewhere\n").unwrap();
+        assert_eq!(discover_git_root(&wt_sub), Some(wt.clone()));
+        assert_eq!(discover_git_root(&dir), None);
+
+        // resolve_default_db_path is deterministic and isolates distinct repos.
+        let data_home = dir.join("xdg");
+        let p_a1 = resolve_default_db_path(Some(&repo), Some(&data_home)).unwrap();
+        let p_a2 = resolve_default_db_path(Some(&repo), Some(&data_home)).unwrap();
+        let p_b = resolve_default_db_path(Some(&wt), Some(&data_home)).unwrap();
+        let p_def = resolve_default_db_path(None, Some(&data_home)).unwrap();
+        assert_eq!(p_a1, p_a2);
+        assert_ne!(p_a1, p_b);
+        assert!(p_a1.starts_with(data_home.join("mindfall/stores")));
+        assert_eq!(p_def, data_home.join("mindfall/stores/default"));
+
+        // discover_default_embedder_dir requires all 3 Candle BERT files.
+        let emb = data_home.join("mindfall/models/mindfall-p2c-768d");
+        std::fs::create_dir_all(&emb).unwrap();
+        std::fs::write(emb.join("config.json"), "{}").unwrap();
+        assert_eq!(discover_default_embedder_dir(None, Some(&data_home)), None);
+        std::fs::write(emb.join("tokenizer.json"), "{}").unwrap();
+        assert_eq!(discover_default_embedder_dir(None, Some(&data_home)), None);
+        std::fs::write(emb.join("model.safetensors"), b"x").unwrap();
+        assert_eq!(
+            discover_default_embedder_dir(None, Some(&data_home)),
+            Some(emb)
+        );
+    }
+
+    #[test]
+    fn parses_watch_and_server_bin_flags() {
+        let cli = parse_args_from(
+            [
+                "--watch-repo",
+                "/tmp/r",
+                "--watch-interval-ms",
+                "250",
+                "--server-bin",
+                "/usr/local/bin/llama-server",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(cli.watch_repo, Some(PathBuf::from("/tmp/r")));
+        assert_eq!(cli.watch_interval_ms, 250);
+        assert_eq!(
+            cli.server_bin,
+            Some(PathBuf::from("/usr/local/bin/llama-server"))
+        );
+        assert!(!cli.no_watch);
+        assert!(!cli.no_auto_repo);
+
+        let cli_off = parse_args_from(
+            ["--no-watch", "--no-auto-repo"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert!(cli_off.no_watch);
+        assert!(cli_off.no_auto_repo);
+
+        assert!(
+            parse_args_from(["--watch-interval-ms", "10"].into_iter().map(String::from)).is_err()
+        );
     }
 }

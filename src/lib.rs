@@ -43,6 +43,7 @@ pub mod time_travel;
 pub mod tokenizer;
 pub mod tool_archive;
 pub mod verifier;
+pub mod watch;
 pub mod working_set;
 
 pub use adaptation_gate::{

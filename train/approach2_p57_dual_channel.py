@@ -1071,8 +1071,6 @@ _VALID_PACK_ORDERS = (
     "forward",
     "boundary_last",
     "u_shape",
-    "u_shape_r0_first",
-    "u_shape_sandwich",
     "auto_syntax",
 )
 _AUTO_SYNTAX_THEOREM_RE = re.compile(
@@ -1107,25 +1105,9 @@ def resolve_effective_pack_order(pack_order: str, query: str = "") -> str:
     return "u_shape"
 
 
-def _make_r0_head_stub(hit: Dict[str, Any], stub_words: int = 36) -> Dict[str, Any]:
-    """Create a compact RBAC-filtered content prefix stub of rank #1 preserving its exact `[mem:ID]`."""
-    stub = dict(hit)
-    stub["_is_head_stub"] = True
-    raw_content = str(hit.get("content") or "").strip()
-    if stub_words > 0 and raw_content:
-        words = raw_content.split()
-        if len(words) > stub_words:
-            stub["content"] = " ".join(words[:stub_words]) + " ..."
-        else:
-            stub["content"] = raw_content
-    return stub
-
-
 def _reorder_packed_hits(
     hits: Sequence[Dict[str, Any]],
     pack_order: str,
-    *,
-    stub_words: int = 36,
 ) -> List[Dict[str, Any]]:
     """Reorder budget-retained hits after truncation so rank-1 is never head-truncated."""
     items = list(hits)
@@ -1144,25 +1126,6 @@ def _reorder_packed_hits(
         while odd_idx >= 0:
             out.append(items[odd_idx])
             odd_idx -= 2
-        return out
-    if pack_order == "u_shape_r0_first":
-        out = [items[i] for i in range(0, len(items), 2)]
-        odd_idx = len(items) - 1 if (len(items) % 2 == 0) else len(items) - 2
-        while odd_idx >= 1:
-            out.append(items[odd_idx])
-            odd_idx -= 2
-        return out
-    if pack_order == "u_shape_sandwich":
-        # [r0_head_stub, r2, r4, r6, ..., r1, ..., r7, r5, r3, r0_full]
-        n = len(items)
-        out = [_make_r0_head_stub(items[0], stub_words=stub_words)]
-        out.extend(items[i] for i in range(2, n, 2))
-        out.append(items[1])
-        odd_idx = n - 1 if (n % 2 == 0) else n - 2
-        while odd_idx >= 3:
-            out.append(items[odd_idx])
-            odd_idx -= 2
-        out.append(items[0])
         return out
     raise ValueError(
         f"pack_order must be one of {'|'.join(_VALID_PACK_ORDERS)}, got {pack_order!r}"

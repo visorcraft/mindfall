@@ -444,11 +444,6 @@ pub enum HitPackOrder {
     Forward,
     /// Interleaved U-shape `[1, 3, 5, ..., 6, 4, 2, 0]`, placing rank 0 at the tail near the query.
     UShape,
-    /// Rank-0-pinned U-shape `[0, 2, 4, 6, 7, 5, 3, 1]`, keeping rank 0 at slot 0 and ranks 1/2 near the tail.
-    UShapeR0First,
-    /// Sandwich `[r0_head_stub, 2, 4, 6, ..., 1, ..., 7, 5, 3, 0]`, placing a compact 36-word
-    /// prefix of rank 0 at slot 0, burying rank 1 in the trough, and keeping full rank 0 at the tail.
-    UShapeSandwich,
     /// Frozen deterministic query-syntax router: theorem/paper -> `UShape`,
     /// code/diff/traceback/symbol syntax -> `Forward`, default -> `UShape`.
     AutoSyntax,
@@ -459,8 +454,6 @@ impl HitPackOrder {
         match self {
             Self::Forward => "forward",
             Self::UShape => "u_shape",
-            Self::UShapeR0First => "u_shape_r0_first",
-            Self::UShapeSandwich => "u_shape_sandwich",
             Self::AutoSyntax => "auto_syntax",
         }
     }
@@ -469,157 +462,270 @@ impl HitPackOrder {
         match s.trim() {
             "forward" => Ok(Self::Forward),
             "u_shape" => Ok(Self::UShape),
-            "u_shape_r0_first" => Ok(Self::UShapeR0First),
-            "u_shape_sandwich" => Ok(Self::UShapeSandwich),
             "auto_syntax" => Ok(Self::AutoSyntax),
             other => Err(MindfallError::Validation(format!(
-                "invalid pack_order '{other}' (expected forward|u_shape|u_shape_r0_first|u_shape_sandwich|auto_syntax)"
+                "invalid pack_order '{other}' (expected forward|u_shape|auto_syntax)"
             ))),
         }
     }
 }
 
-/// Default word budget for the rank-0 head stub used by `HitPackOrder::UShapeSandwich`.
-pub const U_SHAPE_SANDWICH_STUB_WORDS: usize = 36;
-
 /// Frozen deterministic query-syntax router matching Python
-/// `approach2_p57_dual_channel.resolve_effective_pack_order`.
+/// `approach2_p57_dual_channel.resolve_effective_pack_order` across all regex branches.
 /// Never inspects suite/domain IDs, gold answers, or corpus metadata.
 pub fn classify_pack_order_from_query(query: &str) -> HitPackOrder {
-    let lower = query.to_ascii_lowercase();
-    const THEOREM_WORDS: &[&str] = &[
-        "theorem",
-        "lemma",
-        "proof",
-        "proposition",
-        "corollary",
-        "conjecture",
-        "definition",
-        "equation",
-        "axiom",
-        "arxiv",
-        "paper",
-        "section",
-        "appendix",
-    ];
-    let has_word = |hay: &str, needle: &str| {
-        hay.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .any(|tok| tok == needle)
-    };
-    if THEOREM_WORDS.iter().any(|w| has_word(&lower, w)) {
-        return HitPackOrder::UShape;
-    }
+    let bytes = query.as_bytes();
+    let len = bytes.len();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let is_path = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-');
+    let left_wb = |s: usize| s == 0 || !is_word(bytes[s - 1]);
+    let right_wb = |e: usize| e == len || !is_word(bytes[e]);
+    let lower: Vec<u8> = bytes.iter().map(|b| b.to_ascii_lowercase()).collect();
 
-    const CODE_WORDS: &[&str] = &[
-        "traceback",
-        "stacktrace",
-        "exception",
-        "segfault",
-        "panic",
-        "commit",
-        "diff",
-        "patch",
-        "issue",
-        "bug",
-        "regression",
-        "refactor",
-        "compile",
-        "compiler",
-        "linker",
-        "pytest",
-        "cargo",
-        "rustc",
-        "git",
+    const THEOREM_WORDS: &[&[u8]] = &[
+        b"theorem",
+        b"lemma",
+        b"proof",
+        b"proposition",
+        b"corollary",
+        b"conjecture",
+        b"definition",
+        b"equation",
+        b"axiom",
+        b"arxiv",
+        b"paper",
+        b"section",
+        b"appendix",
     ];
-    if CODE_WORDS.iter().any(|w| has_word(&lower, w))
-        || lower.contains("stack trace")
-        || lower.contains("pull request")
-        || lower.contains("error code")
-        || query.contains("::")
-        || query.contains("->")
-    {
+    const CODE_WORDS: &[&[u8]] = &[
+        b"traceback",
+        b"exception",
+        b"segfault",
+        b"panic",
+        b"commit",
+        b"diff",
+        b"patch",
+        b"issue",
+        b"bug",
+        b"regression",
+        b"refactor",
+        b"compile",
+        b"compiler",
+        b"linker",
+        b"pytest",
+        b"cargo",
+        b"rustc",
+        b"git",
+    ];
+
+    // Scan maximal ASCII word runs once for theorem words and single-word code keywords.
+    let mut i = 0usize;
+    let mut code_word_hit = false;
+    while i < len {
+        if is_word(bytes[i]) {
+            let s = i;
+            while i < len && is_word(bytes[i]) {
+                i += 1;
+            }
+            let w_low = &lower[s..i];
+            if THEOREM_WORDS.contains(&w_low) {
+                return HitPackOrder::UShape;
+            }
+            if CODE_WORDS.contains(&w_low) {
+                code_word_hit = true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if code_word_hit {
         return HitPackOrder::Forward;
     }
-    // Backtick code span (`...`)
-    if let Some(first) = query.find('`') {
-        if query[first + 1..].contains('`') {
-            return HitPackOrder::Forward;
+
+    // Code Branch 1 multi-token patterns (case-insensitive, word-bounded).
+    let skip_ws = |mut p: usize| -> usize {
+        while p < len && bytes[p].is_ascii_whitespace() {
+            p += 1;
         }
-    }
-    // `line <digits>` or `pr #<digits>`
-    let lower_tokens: Vec<&str> = lower
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '#')
-        .filter(|t| !t.is_empty())
-        .collect();
-    for pair in lower_tokens.windows(2) {
-        if pair[0] == "line" && pair[1].chars().all(|c| c.is_ascii_digit()) {
-            return HitPackOrder::Forward;
-        }
-        if pair[0] == "pr" {
-            let num = pair[1].strip_prefix('#').unwrap_or(pair[1]);
-            if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
-                return HitPackOrder::Forward;
+        p
+    };
+    let mut p = 0usize;
+    while p < len {
+        if left_wb(p) {
+            if lower[p..].starts_with(b"stack") {
+                let q = skip_ws(p + 5);
+                let e = q + 5;
+                if e <= len && lower[q..].starts_with(b"trace") && right_wb(e) {
+                    return HitPackOrder::Forward;
+                }
             }
-        }
-    }
-    // File paths / code extensions / call parens / snake_case / camelCase / PascalCase
-    const CODE_EXTS: &[&str] = &[
-        "py", "rs", "ts", "tsx", "js", "jsx", "go", "c", "cc", "cpp", "h", "hpp", "java", "kt",
-        "toml", "json", "yaml", "yml", "md", "sh", "sql",
-    ];
-    for raw_tok in query.split_whitespace() {
-        let tok = raw_tok.trim_matches(|c: char| {
-            matches!(
-                c,
-                ',' | ';' | ':' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}'
-            )
-        });
-        if tok.contains('/') {
-            let parts: Vec<&str> = tok.split('/').filter(|p| !p.is_empty()).collect();
-            if parts.len() >= 2 {
-                return HitPackOrder::Forward;
+            if lower[p..].starts_with(b"pull") {
+                let q = skip_ws(p + 4);
+                let e = q + 7;
+                if e <= len && lower[q..].starts_with(b"request") && right_wb(e) {
+                    return HitPackOrder::Forward;
+                }
             }
-        }
-        if let Some((stem, ext)) = tok.rsplit_once('.') {
-            if !stem.is_empty() && CODE_EXTS.contains(&ext.to_ascii_lowercase().as_str()) {
-                return HitPackOrder::Forward;
+            if lower[p..].starts_with(b"error") {
+                let after = p + 5;
+                let q = skip_ws(after);
+                if q > after {
+                    let e = q + 4;
+                    if e <= len && lower[q..].starts_with(b"code") && right_wb(e) {
+                        return HitPackOrder::Forward;
+                    }
+                }
             }
-        }
-        if raw_tok.contains("()") {
-            let before = raw_tok.split("()").next().unwrap_or("");
-            if let Some(ch) = before.chars().next_back() {
-                if ch.is_ascii_alphanumeric() || ch == '_' {
+            if lower[p..].starts_with(b"line") {
+                let after = p + 4;
+                let q = skip_ws(after);
+                if q > after {
+                    let mut e = q;
+                    while e < len && bytes[e].is_ascii_digit() {
+                        e += 1;
+                    }
+                    if e > q && right_wb(e) {
+                        return HitPackOrder::Forward;
+                    }
+                }
+            }
+            if lower[p..].starts_with(b"pr") {
+                let mut q = skip_ws(p + 2);
+                if q < len && bytes[q] == b'#' {
+                    q += 1;
+                }
+                let mut e = q;
+                while e < len && bytes[e].is_ascii_digit() {
+                    e += 1;
+                }
+                if e > q && right_wb(e) {
                     return HitPackOrder::Forward;
                 }
             }
         }
-        let ident = tok.trim_end_matches(['.', '?', '!']);
-        if ident.contains('_') {
-            let parts: Vec<&str> = ident.split('_').collect();
-            if parts.len() >= 2
-                && parts.iter().all(|p| {
-                    !p.is_empty()
-                        && p.chars()
-                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-                })
-            {
-                return HitPackOrder::Forward;
-            }
+        p += 1;
+    }
+
+    // Code Branch 2: (?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+
+    for idx in 1..len.saturating_sub(1) {
+        if bytes[idx] == b'/' && is_path(bytes[idx - 1]) && is_path(bytes[idx + 1]) {
+            return HitPackOrder::Forward;
         }
-        if ident.len() >= 3
-            && ident.chars().all(|c| c.is_ascii_alphanumeric())
-            && ident.chars().any(|c| c.is_ascii_lowercase())
-            && ident.chars().any(|c| c.is_ascii_uppercase())
-        {
-            let bytes = ident.as_bytes();
-            let has_lower_to_upper = bytes
-                .windows(2)
-                .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase());
-            if has_lower_to_upper {
+    }
+
+    // Code Branch 3: \b[A-Za-z0-9_.-]+\.(?:ext)\b (case-sensitive, matching Python).
+    const CODE_EXTS: &[&[u8]] = &[
+        b"py", b"rs", b"ts", b"tsx", b"js", b"jsx", b"go", b"c", b"cc", b"cpp", b"h", b"hpp",
+        b"java", b"kt", b"toml", b"json", b"yaml", b"yml", b"md", b"sh", b"sql",
+    ];
+    for dot in 0..len {
+        if bytes[dot] != b'.' {
+            continue;
+        }
+        let rest = &bytes[dot + 1..];
+        let ext_ok = CODE_EXTS
+            .iter()
+            .any(|ext| rest.starts_with(ext) && right_wb(dot + 1 + ext.len()));
+        if !ext_ok {
+            continue;
+        }
+        let mut left = dot;
+        while left > 0 && is_path(bytes[left - 1]) {
+            left -= 1;
+        }
+        let has_leading_wb = (left..dot).any(|k| {
+            if k == 0 {
+                is_word(bytes[0])
+            } else {
+                is_word(bytes[k]) != is_word(bytes[k - 1])
+            }
+        });
+        if has_leading_wb {
+            return HitPackOrder::Forward;
+        }
+    }
+
+    // Code Branch 4: `[^`]+` (non-empty backtick span; empty `` does not match).
+    let mut bq = 0usize;
+    while bq < len {
+        if bytes[bq] == b'`' {
+            if let Some(rel) = bytes[bq + 1..].iter().position(|&b| b == b'`') {
+                let close = bq + 1 + rel;
+                if close > bq + 1 {
+                    return HitPackOrder::Forward;
+                }
+                bq = close;
+                continue;
+            }
+            break;
+        }
+        bq += 1;
+    }
+
+    // Code Branch 5: :: or ->
+    if query.contains("::") || query.contains("->") {
+        return HitPackOrder::Forward;
+    }
+
+    // Code Branch 6: \b[A-Za-z_][A-Za-z0-9_]*\(\)
+    for idx in 0..len.saturating_sub(1) {
+        if bytes[idx] == b'(' && bytes[idx + 1] == b')' {
+            let mut start = idx;
+            while start > 0 && is_word(bytes[start - 1]) {
+                start -= 1;
+            }
+            if start < idx && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_') {
                 return HitPackOrder::Forward;
             }
         }
     }
+
+    // Code Branches 7, 8, 9 over maximal ASCII word runs.
+    let mut wi = 0usize;
+    while wi < len {
+        if is_word(bytes[wi]) {
+            let s = wi;
+            while wi < len && is_word(bytes[wi]) {
+                wi += 1;
+            }
+            let w = &bytes[s..wi];
+            // Branch 7: \b[a-z0-9]+_[a-z0-9_]+\b
+            if w.iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+            {
+                if let Some(u) = w.iter().position(|&b| b == b'_') {
+                    if u > 0 && u + 1 < w.len() {
+                        return HitPackOrder::Forward;
+                    }
+                }
+            }
+            if w.iter().all(|b| b.is_ascii_alphanumeric()) {
+                // Branch 8: \b[a-z]+[A-Z][A-Za-z0-9]*\b
+                if w[0].is_ascii_lowercase() {
+                    let mut k = 0usize;
+                    while k < w.len() && w[k].is_ascii_lowercase() {
+                        k += 1;
+                    }
+                    if k < w.len() && w[k].is_ascii_uppercase() {
+                        return HitPackOrder::Forward;
+                    }
+                }
+                // Branch 9: \b[A-Z][a-z]+[A-Z][A-Za-z0-9]*\b
+                if w.len() >= 3 && w[0].is_ascii_uppercase() && w[1].is_ascii_lowercase() {
+                    let mut k = 1usize;
+                    while k < w.len() && w[k].is_ascii_lowercase() {
+                        k += 1;
+                    }
+                    if k < w.len() && w[k].is_ascii_uppercase() {
+                        return HitPackOrder::Forward;
+                    }
+                }
+            }
+        } else {
+            wi += 1;
+        }
+    }
+
     HitPackOrder::UShape
 }
 
@@ -632,12 +738,11 @@ pub fn resolve_effective_pack_order(order: HitPackOrder, query: &str) -> HitPack
 }
 
 /// Compute the permutation of `0..n` matching Python `approach2_p57_dual_channel._reorder_packed_hits`.
-/// For `UShapeSandwich`, index `0` appears twice (first slot = compact head stub, last slot = full hit).
 pub fn pack_order_indices(n: usize, order: HitPackOrder) -> Vec<usize> {
     if order == HitPackOrder::Forward || order == HitPackOrder::AutoSyntax || n <= 1 {
         return (0..n).collect();
     }
-    let mut out = Vec::with_capacity(n + usize::from(order == HitPackOrder::UShapeSandwich));
+    let mut out = Vec::with_capacity(n);
     match order {
         HitPackOrder::Forward | HitPackOrder::AutoSyntax => unreachable!(),
         HitPackOrder::UShape => {
@@ -656,42 +761,6 @@ pub fn pack_order_indices(n: usize, order: HitPackOrder) -> Vec<usize> {
                 rev -= 2;
             }
         }
-        HitPackOrder::UShapeR0First => {
-            let mut idx = 0usize;
-            while idx < n {
-                out.push(idx);
-                idx += 2;
-            }
-            let mut odd = if n.is_multiple_of(2) {
-                n as isize - 1
-            } else {
-                n as isize - 2
-            };
-            while odd >= 1 {
-                out.push(odd as usize);
-                odd -= 2;
-            }
-        }
-        HitPackOrder::UShapeSandwich => {
-            // [r0_head_stub, r2, r4, r6, ..., r1, ..., r7, r5, r3, r0_full]
-            out.push(0);
-            let mut idx = 2usize;
-            while idx < n {
-                out.push(idx);
-                idx += 2;
-            }
-            out.push(1);
-            let mut odd = if n.is_multiple_of(2) {
-                n as isize - 1
-            } else {
-                n as isize - 2
-            };
-            while odd >= 3 {
-                out.push(odd as usize);
-                odd -= 2;
-            }
-            out.push(0);
-        }
     }
     out
 }
@@ -707,25 +776,8 @@ pub fn reorder_hits<T: Clone>(hits: &[T], order: HitPackOrder) -> Vec<T> {
         .collect()
 }
 
-/// Truncate a hit body to at most `stub_words` whitespace-delimited words for the sandwich head stub.
-fn make_cited_hit_head_stub(hit: &CitedHit, stub_words: usize) -> CitedHit {
-    let mut stub = hit.clone();
-    stub.neighbors.clear();
-    let trimmed = hit.content.trim();
-    if stub_words > 0 && !trimmed.is_empty() {
-        let words: Vec<&str> = trimmed.split_whitespace().collect();
-        if words.len() > stub_words {
-            stub.content = format!("{} ...", words[..stub_words].join(" "));
-        } else {
-            stub.content = trimmed.to_string();
-        }
-    }
-    stub
-}
-
 /// Reorder budget-retained `CitedHit`s strictly for serialized `<mem_result>` presentation.
-/// Resolves `AutoSyntax` from `query` and compacts slot 0 into a 36-word RBAC-filtered stub
-/// when `UShapeSandwich` is active.
+/// Resolves `AutoSyntax` from `query`.
 pub fn reorder_cited_hits_for_presentation(
     hits: &[CitedHit],
     order: HitPackOrder,
@@ -734,21 +786,6 @@ pub fn reorder_cited_hits_for_presentation(
     let eff = resolve_effective_pack_order(order, query);
     if eff == HitPackOrder::Forward || hits.len() <= 1 {
         return hits.to_vec();
-    }
-    if eff == HitPackOrder::UShapeSandwich {
-        let indices = pack_order_indices(hits.len(), eff);
-        let mut out = Vec::with_capacity(indices.len());
-        for (pos, idx) in indices.into_iter().enumerate() {
-            if pos == 0 && idx == 0 {
-                out.push(make_cited_hit_head_stub(
-                    &hits[0],
-                    U_SHAPE_SANDWICH_STUB_WORDS,
-                ));
-            } else {
-                out.push(hits[idx].clone());
-            }
-        }
-        return out;
     }
     reorder_hits(hits, eff)
 }
@@ -3667,97 +3704,24 @@ mod tests {
         );
 
         assert_eq!(
-            pack_order_indices(0, HitPackOrder::UShapeR0First),
-            Vec::<usize>::new()
-        );
-        assert_eq!(pack_order_indices(1, HitPackOrder::UShapeR0First), vec![0]);
-        assert_eq!(
-            pack_order_indices(2, HitPackOrder::UShapeR0First),
-            vec![0, 1]
-        );
-        assert_eq!(
-            pack_order_indices(3, HitPackOrder::UShapeR0First),
-            vec![0, 2, 1]
-        );
-        assert_eq!(
-            pack_order_indices(5, HitPackOrder::UShapeR0First),
-            vec![0, 2, 4, 3, 1]
-        );
-        assert_eq!(
-            pack_order_indices(8, HitPackOrder::UShapeR0First),
-            vec![0, 2, 4, 6, 7, 5, 3, 1]
-        );
-
-        assert_eq!(
             pack_order_indices(4, HitPackOrder::Forward),
             vec![0, 1, 2, 3]
         );
-        assert_eq!(
-            HitPackOrder::parse_str("u_shape_r0_first").unwrap(),
-            HitPackOrder::UShapeR0First
-        );
         assert_eq!(HitPackOrder::UShape.as_str(), "u_shape");
-        assert!(HitPackOrder::parse_str("boundary_last").is_err());
-
-        let items = vec!["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7"];
-        assert_eq!(
-            reorder_hits(&items, HitPackOrder::UShapeR0First),
-            vec!["r0", "r2", "r4", "r6", "r7", "r5", "r3", "r1"]
-        );
-
-        // Wave 14: u_shape_sandwich and auto_syntax exact parity with Python p57.
-        assert_eq!(
-            pack_order_indices(0, HitPackOrder::UShapeSandwich),
-            Vec::<usize>::new()
-        );
-        assert_eq!(pack_order_indices(1, HitPackOrder::UShapeSandwich), vec![0]);
-        assert_eq!(
-            pack_order_indices(2, HitPackOrder::UShapeSandwich),
-            vec![0, 1, 0]
-        );
-        assert_eq!(
-            pack_order_indices(3, HitPackOrder::UShapeSandwich),
-            vec![0, 2, 1, 0]
-        );
-        assert_eq!(
-            pack_order_indices(5, HitPackOrder::UShapeSandwich),
-            vec![0, 2, 4, 1, 3, 0]
-        );
-        assert_eq!(
-            pack_order_indices(8, HitPackOrder::UShapeSandwich),
-            vec![0, 2, 4, 6, 1, 7, 5, 3, 0]
-        );
-        assert_eq!(
-            HitPackOrder::parse_str("u_shape_sandwich").unwrap(),
-            HitPackOrder::UShapeSandwich
-        );
         assert_eq!(
             HitPackOrder::parse_str("auto_syntax").unwrap(),
             HitPackOrder::AutoSyntax
         );
+        assert!(HitPackOrder::parse_str("boundary_last").is_err());
+        assert!(HitPackOrder::parse_str("u_shape_r0_first").is_err());
+        assert!(HitPackOrder::parse_str("u_shape_sandwich").is_err());
+
+        let items = vec!["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7"];
         assert_eq!(
-            classify_pack_order_from_query(
-                "According to Theorem 3.2, what bound holds for foo_bar?"
-            ),
-            HitPackOrder::UShape
-        );
-        assert_eq!(
-            classify_pack_order_from_query("Why does parse_args panic in src/lib.rs?"),
-            HitPackOrder::Forward
-        );
-        assert_eq!(
-            classify_pack_order_from_query("Which commit updated FooBar?"),
-            HitPackOrder::Forward
-        );
-        assert_eq!(
-            classify_pack_order_from_query("What coffee does the user prefer in the morning?"),
-            HitPackOrder::UShape
+            reorder_hits(&items, HitPackOrder::UShape),
+            vec!["r1", "r3", "r5", "r7", "r6", "r4", "r2", "r0"]
         );
 
-        let long_body = (0..50)
-            .map(|i| format!("w{i}"))
-            .collect::<Vec<_>>()
-            .join(" ");
         let sample_hits: Vec<CitedHit> = (0..4)
             .map(|i| CitedHit {
                 id: 10 + i,
@@ -3768,36 +3732,47 @@ mod tests {
                 valid_from_ts: i,
                 valid_to_ts: 0,
                 score: 1.0 - (i as f64) * 0.1,
-                content: if i == 0 {
-                    long_body.clone()
-                } else {
-                    format!("hit {i}")
-                },
-                neighbors: if i == 0 {
-                    vec![NeighborSpan {
-                        id: 99,
-                        symbol_path: "nb".into(),
-                        valid_from_ts: i,
-                        content: "neighbor".into(),
-                    }]
-                } else {
-                    vec![]
-                },
+                content: format!("hit {i}"),
+                neighbors: vec![],
                 graph_summary: None,
             })
             .collect();
-        let sandwiched = reorder_cited_hits_for_presentation(
+        let routed_prose = reorder_cited_hits_for_presentation(
             &sample_hits,
-            HitPackOrder::UShapeSandwich,
+            HitPackOrder::AutoSyntax,
             "plain query",
         );
         assert_eq!(
-            sandwiched.iter().map(|h| h.id).collect::<Vec<_>>(),
-            vec![10, 12, 11, 13, 10]
+            routed_prose.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![11, 13, 12, 10]
         );
-        assert!(sandwiched[0].content.ends_with(" ..."));
-        assert!(sandwiched[0].neighbors.is_empty());
-        assert_eq!(sandwiched[4].content, long_body);
-        assert_eq!(sandwiched[4].neighbors.len(), 1);
+        let routed_code = reorder_cited_hits_for_presentation(
+            &sample_hits,
+            HitPackOrder::AutoSyntax,
+            "Why does parse_args panic in src/lib.rs?",
+        );
+        assert_eq!(
+            routed_code.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![10, 11, 12, 13]
+        );
+    }
+
+    #[test]
+    fn auto_syntax_matches_shared_python_rust_parity_fixture() {
+        #[derive(serde::Deserialize)]
+        struct Case {
+            query: String,
+            expected: String,
+        }
+        let raw = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/auto_syntax_parity.json"
+        ));
+        let cases: Vec<Case> = serde_json::from_str(raw).expect("valid parity JSON");
+        assert!(cases.len() >= 40, "expected >= 40 parity cases");
+        for c in cases {
+            let got = classify_pack_order_from_query(&c.query).as_str();
+            assert_eq!(got, c.expected, "query={:?}", c.query);
+        }
     }
 }

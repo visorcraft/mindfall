@@ -2640,7 +2640,7 @@ pub struct RuntimeConfig {
     pub guarded_supersede: bool,
     /// Evidence body formatting mode (`Full` by default; `MatchCentered` for compact-evidence experiments).
     pub evidence_format: crate::protocol::EvidenceFormat,
-    /// Post-budget hit presentation order (`Forward` by default; `UShape` / `UShapeR0First` for Approach 2 parity).
+    /// Post-budget hit presentation order (`Forward` by default; `UShape` / `AutoSyntax` for Approach 2 parity).
     pub pack_order: crate::protocol::HitPackOrder,
     /// When `true`, deduplicate exact `<mem_write>` repeats and emit collision hints.
     pub dedup_on_write: bool,

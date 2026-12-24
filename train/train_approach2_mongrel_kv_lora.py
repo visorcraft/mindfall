@@ -1171,13 +1171,12 @@ def apply_pack_order_to_doc(
     Permutations mirror `approach2_p57_dual_channel._reorder_packed_hits`:
     - `forward`: no-op.
     - `u_shape`: odds ascending (`1, 3, 5, ...`), then evens descending (`..., 2, 0`).
-    - `u_shape_r0_first`: evens ascending (`0, 2, 4, ...`), then odds descending (`..., 3, 1`).
     - `mix_3way`: per-call draw `40% forward / 40% u_shape / 20% random shuffle`.
     Fails closed (`return doc_txt, False`) on multi-envelope docs or < 2 blocks.
     """
-    if pack_order not in ("forward", "u_shape", "u_shape_r0_first", "mix_3way"):
+    if pack_order not in ("forward", "u_shape", "mix_3way"):
         raise ValueError(
-            f"pack_order must be one of forward|u_shape|u_shape_r0_first|mix_3way, got {pack_order!r}"
+            f"pack_order must be one of forward|u_shape|mix_3way, got {pack_order!r}"
         )
     if not doc_txt or pack_order == "forward":
         return doc_txt, False
@@ -1227,8 +1226,6 @@ def apply_pack_order_to_doc(
             eff_order = "shuffle"
     if eff_order == "u_shape":
         order = list(range(1, n, 2)) + list(range(n - 2 if (n % 2 == 0) else n - 1, -1, -2))
-    elif eff_order == "u_shape_r0_first":
-        order = list(range(0, n, 2)) + list(range(n - 1 if (n % 2 == 0) else n - 2, 0, -2))
     reordered = [blocks[i][1] for i in order]
     orig = [blk for _, blk in blocks]
     if reordered == orig:
@@ -1825,8 +1822,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     distractor_page_dropout_prob = float(getattr(args, "distractor_page_dropout_prob", 0.0) or 0.0)
     doc_pack_order = str(getattr(args, "doc_pack_order", "forward") or "forward")
     raw_pack_prob = getattr(args, "doc_pack_order_prob", None)
-    if doc_pack_order not in ("forward", "u_shape", "u_shape_r0_first", "mix_3way"):
-        raise ValueError(f"--doc-pack-order must be one of forward|u_shape|u_shape_r0_first|mix_3way (got {doc_pack_order!r})")
+    if doc_pack_order not in ("forward", "u_shape", "mix_3way"):
+        raise ValueError(f"--doc-pack-order must be one of forward|u_shape|mix_3way (got {doc_pack_order!r})")
     doc_pack_order_prob = (
         (1.0 if doc_pack_order != "forward" else 0.0) if raw_pack_prob is None else float(raw_pack_prob)
     )
@@ -3026,7 +3023,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--short-qa-eos-weight", type=float, default=0.0, help="Wave 9 T2 UL weight suppressing top-8 non-EOS continuations at final EOS on short gold answers (1..20 words) when p(EOS) < 0.5 (default 0.0)")
     p.add_argument("--long-ans-anti-eos-weight", type=float, default=0.0, help="Wave 9 T2 UL weight suppressing interior EOS on long gold answers (>=200 words) (default 0.0)")
     p.add_argument("--distractor-page-dropout-prob", type=float, default=0.0, help="Wave 9 T3 probability of dropping each uncited distractor [mem:ID] block on answerable training docs (default 0.0)")
-    p.add_argument("--doc-pack-order", choices=("forward", "u_shape", "u_shape_r0_first", "mix_3way"), default="forward", help="Wave 13/14 opt-in: reorder [mem:ID] blocks in training docs to match eval pack order (default forward; mix_3way=40%% forward/40%% u_shape/20%% shuffle)")
+    p.add_argument("--doc-pack-order", choices=("forward", "u_shape", "mix_3way"), default="forward", help="Wave 13/14 opt-in: reorder [mem:ID] blocks in training docs to match eval pack order (default forward; mix_3way=40%% forward/40%% u_shape/20%% shuffle)")
     p.add_argument("--doc-pack-order-prob", type=float, default=None, help="Wave 13 opt-in: probability of applying --doc-pack-order per example (default: 1.0 when non-forward, else 0.0)")
     p.add_argument("--concise-answer-targets", action="store_true", default=False, help="Wave 10 opt-in: rewrite verbose SFT preambles (According to / Resolving conflicting facts) into canonical [mem:ID] <answer> during MongrelKV SFT only")
     p.add_argument("--concise-target-upsample", type=int, default=1, help="Wave 10 opt-in: repeat rewritten concise preamble rows N times (1..8, default 1) so short warm-starts override learned preamble reflexes")
