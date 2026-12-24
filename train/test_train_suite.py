@@ -13643,5 +13643,143 @@ class TestS4HybridStateEval(unittest.TestCase):
         self.assertIn('add_special_tokens=bool(token_policy["add_special_tokens"])', dpo_seg)
 
 
+class TestPackMindfallGguf(unittest.TestCase):
+    """Tests for train/pack_mindfall_gguf.py (lightweight mindfall.* GGUF metadata stamping)."""
+
+    @staticmethod
+    def _build_synthetic_gguf(path: Path, *, payload: bytes = b"TENSOR_PAYLOAD_0123456789abcdef!") -> None:
+        import struct
+
+        def _s(text: str) -> bytes:
+            raw = text.encode("utf-8")
+            return struct.pack("<Q", len(raw)) + raw
+
+        buf = bytearray()
+        buf.extend(b"GGUF")
+        buf.extend(struct.pack("<IQQ", 3, 1, 2))  # v3, 1 tensor, 2 kv
+        # KV 1: general.architecture = "gemma4"
+        buf.extend(_s("general.architecture"))
+        buf.extend(struct.pack("<I", 8))
+        buf.extend(_s("gemma4"))
+        # KV 2: general.alignment = 32
+        buf.extend(_s("general.alignment"))
+        buf.extend(struct.pack("<II", 4, 32))
+        # Tensor 0: blk.0.attn_q.weight [4, 2] F32 offset 0
+        buf.extend(_s("blk.0.attn_q.weight"))
+        buf.extend(struct.pack("<IQQIQ", 2, 4, 2, 0, 0))
+        rem = len(buf) % 32
+        if rem:
+            buf.extend(b"\x00" * (32 - rem))
+        buf.extend(payload)
+        path.write_bytes(bytes(buf))
+
+    def test_stamp_verify_idempotent_and_fail_closed(self) -> None:
+        import tempfile
+        import pack_mindfall_gguf as pmg
+
+        fake_emb_sha = "a" * 64
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "base.gguf"
+            dst1 = root / "stamped1.gguf"
+            dst2 = root / "stamped2.gguf"
+            self._build_synthetic_gguf(src)
+
+            res1 = pmg.pack_mindfall_gguf(
+                src,
+                dst1,
+                mode="mongrel_kv_v2",
+                kv_layers=[5, 11, 17, 23],
+                kv_preset="l23q8_restq4",
+                embedder_file="mindfall-p2c-768d-Q8_0.gguf",
+                embedder_sha256=fake_emb_sha,
+                family_contract={"arch": "gemma4", "enable_thinking": False},
+            )
+            self.assertEqual(res1["status"], "ok")
+            ver1 = pmg.verify_mindfall_gguf(dst1)
+            self.assertTrue(ver1["enabled"])
+            self.assertEqual(ver1["mode"], "mongrel_kv_v2")
+            self.assertEqual(ver1["kv_layers"], [5, 11, 17, 23])
+            self.assertEqual(ver1["embedder_file"], "mindfall-p2c-768d-Q8_0.gguf")
+            self.assertTrue(ver1["has_family_contract"])
+
+            # Idempotent re-stamp preserves canonical_tensor_sha256 identically
+            res2 = pmg.pack_mindfall_gguf(
+                dst1,
+                dst2,
+                mode="mongrel_kv_v2",
+                kv_layers=[5, 11, 17, 23],
+                kv_preset="l23q8_restq4",
+                embedder_file="mindfall-p2c-768d-Q8_0.gguf",
+                embedder_sha256=fake_emb_sha,
+            )
+            self.assertEqual(res1["canonical_tensor_sha256"], res2["canonical_tensor_sha256"])
+            self.assertEqual(res1["n_kv"] - 1, res2["n_kv"])  # family_contract dropped cleanly
+
+            # Tampering a single payload byte fails closed
+            tampered = bytearray(dst1.read_bytes())
+            tampered[-1] ^= 0xFF
+            bad_path = root / "tampered.gguf"
+            bad_path.write_bytes(bytes(tampered))
+            with self.assertRaises(ValueError):
+                pmg.verify_mindfall_gguf(bad_path)
+
+            # Path traversal embedder_file, bad SHA-256, bad mode, unpaired args rejected
+            for kwargs in (
+                {"embedder_file": "../evil.gguf", "embedder_sha256": fake_emb_sha},
+                {"embedder_file": "sub/emb.gguf", "embedder_sha256": fake_emb_sha},
+                {"embedder_file": "emb.gguf", "embedder_sha256": "not-a-sha"},
+                {"embedder_file": "emb.gguf"},
+                {"mode": "unknown_mode"},
+            ):
+                with self.assertRaises(ValueError):
+                    pmg.pack_mindfall_gguf(src, root / "bad.gguf", **kwargs)
+
+            # Oversized family_contract fails closed
+            with self.assertRaises(ValueError):
+                pmg.pack_mindfall_gguf(
+                    src,
+                    root / "huge.gguf",
+                    family_contract={"blob": "x" * (pmg.MAX_VALUE_BYTES + 10)},
+                )
+
+
+class TestWave16Slot0UnlikelihoodAndOddRank(unittest.TestCase):
+    """Tests for mcode B1 helpers (--slot0-distractor-ul-weight, --odd-rank-upsample)."""
+
+    def test_slot0_distractor_literals_and_odd_rank(self) -> None:
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("torch not installed")
+        import train_approach2_mongrel_kv_lora as mkv
+
+        doc = (
+            '<mem_result count="3">\n'
+            "[mem:10] decoy_alpha_fn uses port 8081 and shared_tok [/mem:10]\n"
+            "[mem:20] target_beta_fn uses port 9473 and shared_tok [/mem:20]\n"
+            "[mem:30] other_gamma_fn uses port 7000 [/mem:30]\n"
+            "</mem_result>"
+        )
+        ans_odd = "Per [mem:20], target_beta_fn uses port 9473 and shared_tok."
+        self.assertTrue(mkv._is_odd_rank_cited_example(doc, ans_odd))
+        lits = mkv._extract_slot0_distractor_literals(doc, ans_odd)
+        self.assertIn("decoy_alpha_fn", lits)
+        self.assertIn("8081", lits)
+        self.assertNotIn("shared_tok", lits)
+        self.assertNotIn("target_beta_fn", lits)
+        self.assertNotIn("9473", lits)
+
+        # When slot 0 IS cited, never penalize it and odd-rank is False
+        ans_slot0 = "Per [mem:10], decoy_alpha_fn uses port 8081."
+        self.assertFalse(mkv._is_odd_rank_cited_example(doc, ans_slot0))
+        self.assertEqual(mkv._extract_slot0_distractor_literals(doc, ans_slot0), [])
+
+        # CLI defaults stay zero-impact
+        a_def = mkv.build_arg_parser().parse_args(["--output-dir", "/tmp/w16"])
+        self.assertEqual(a_def.slot0_distractor_ul_weight, 0.0)
+        self.assertEqual(a_def.odd_rank_upsample, 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -2351,7 +2351,12 @@ fn run_bench_kv_turn(
         let prepare_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
         rt.backend_mut()
             .set_chat_history(&[], Some(&format!("kvbench-{label}-{now_ns}")));
-        let hints_opt = (!literal_hints.is_empty()).then_some(literal_hints);
+        let expanded_hints = if literal_hints.is_empty() {
+            Vec::new()
+        } else {
+            mindfall::runtime::expand_markdown_escaped_literal_hints(literal_hints)
+        };
+        let hints_opt = (!expanded_hints.is_empty()).then_some(expanded_hints.as_slice());
         let t_turn = std::time::Instant::now();
         let out = rt.run_turn_with_kv_page_and_hints(query_prompt, None, Some(&page), hints_opt)?;
         let turn_wall_ms = t_turn.elapsed().as_secs_f64() * 1000.0;

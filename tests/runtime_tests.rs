@@ -3991,6 +3991,43 @@ fn tier2_literal_hints_extraction_and_http_isolation() {
     assert!(hints.contains(&"9473".to_string()));
     assert!(!hints.iter().any(|h| h.starts_with('<') || h.len() > 256));
 
+    // (a2) Markdown-escaped underscore variants are appended strictly AFTER primary hints
+    //      and remain capped at MAX_LITERAL_HINTS (64).
+    let mut ev_md = TurnEvidenceMap::new();
+    ev_md.register_hits(&[CitedHit {
+        id: 1,
+        repo_id: 1,
+        state: "active".into(),
+        memory_kind: "code".into(),
+        symbol_path: "reconcile_store_kv_cache_invalidations".into(),
+        valid_from_ts: 100,
+        valid_to_ts: i64::MAX,
+        score: 1.0,
+        content: "COBALT-XR7729 9473".into(),
+        neighbors: Vec::new(),
+        graph_summary: None,
+    }]);
+    let md_hints = extract_authorized_literal_hints(&ev_md);
+    let raw_idx = md_hints
+        .iter()
+        .position(|h| h == "reconcile_store_kv_cache_invalidations")
+        .expect("raw snake_case hint must be present");
+    let esc_idx = md_hints
+        .iter()
+        .position(|h| h == r"reconcile\_store\_kv\_cache\_invalidations")
+        .expect("markdown-escaped snake_case variant must be appended");
+    assert!(
+        esc_idx > md_hints.iter().position(|h| h == "9473").unwrap() && esc_idx > raw_idx,
+        "escaped variants must follow all primary hints: {md_hints:?}"
+    );
+    let many: Vec<String> = (0..70).map(|i| format!("sym_item_{i:02}")).collect();
+    let expanded_many = mindfall::runtime::expand_markdown_escaped_literal_hints(&many);
+    assert_eq!(expanded_many.len(), 64);
+    assert!(
+        expanded_many.iter().all(|h| !h.contains(r"\_")),
+        "when primary hints already fill MAX_LITERAL_HINTS, none may be displaced"
+    );
+
     // (b) Mock HTTP TriPiBackend: discovers supports_literal_hints, attaches hints, clears on reset/set_chat_history.
     fn read_http_req(s: &mut std::net::TcpStream) -> String {
         let mut buf = Vec::new();

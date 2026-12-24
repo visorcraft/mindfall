@@ -375,6 +375,54 @@ def _extract_cf_examples(
     return examples
 
 
+def _is_odd_rank_cited_example(doc_txt: str, answer: str) -> bool:
+    """Return True iff `doc_txt` has >=2 `[mem:ID]` blocks and any cited ID sits at an odd index."""
+    blocks = _split_mem_result_blocks(doc_txt)
+    if len(blocks) < 2:
+        return False
+    cited = set(_MEM_CITE_ID_RE.findall(str(answer or "")))
+    if not cited:
+        return False
+    return any((idx % 2 == 1) and (bid in cited) for idx, (bid, _) in enumerate(blocks))
+
+
+def _extract_slot0_distractor_literals(
+    doc_txt: str,
+    answer: str,
+    max_literals: int = 8,
+) -> List[str]:
+    """Extract distinctive literal tokens from slot-0 when gold cited block is NOT slot 0.
+
+    Returns identifiers / >=4-digit numerics appearing in the slot-0 block body that are
+    absent from both the answer text and any cited block body (zero false penalties).
+    """
+    blocks = _split_mem_result_blocks(doc_txt)
+    if len(blocks) < 2:
+        return []
+    ans_str = str(answer or "")
+    cited = set(_MEM_CITE_ID_RE.findall(ans_str))
+    if not cited:
+        return []
+    slot0_id, slot0_blk = blocks[0]
+    if slot0_id in cited:
+        return []
+    gold_bodies = "\n".join(blk for bid, blk in blocks if bid in cited)
+    ans_syms = set(extract_expected_symbols(ans_str)) | set(_NUMERIC_LITERAL_RE.findall(ans_str))
+    gold_syms = set(extract_expected_symbols(gold_bodies)) | set(_NUMERIC_LITERAL_RE.findall(gold_bodies))
+    slot0_body = re.sub(r"^\[mem:[^\]]+\]\s*|\s*\[/mem:[^\]]+\]$", "", slot0_blk)
+    cands = sorted(set(extract_expected_symbols(slot0_body)) | set(_NUMERIC_LITERAL_RE.findall(slot0_body)))
+    out: List[str] = []
+    for tok in cands:
+        if len(tok) < 4 or tok in cited or tok in ans_syms or tok in gold_syms:
+            continue
+        if tok in ans_str:
+            continue
+        out.append(tok)
+        if len(out) >= max_literals:
+            break
+    return out
+
+
 def build_mongrel_kv_sft_examples(
     sft_paths: Sequence[Path],
     cf_train_path: Optional[Path] = None,
@@ -386,6 +434,7 @@ def build_mongrel_kv_sft_examples(
     concise_target_upsample: int = 1,
     extra_sft_paths: Optional[Sequence[Path]] = None,
     extra_sft_upsample: int = 1,
+    odd_rank_upsample: int = 1,
     stats_out: Optional[Dict[str, int]] = None,
 ) -> List[Dict[str, str]]:
     """Load and deterministically mix Approach 1 SFT + optional extra SFT + counterfactual rows."""
@@ -396,6 +445,10 @@ def build_mongrel_kv_sft_examples(
     if extra_sft_upsample < 1 or extra_sft_upsample > 8:
         raise ValueError(
             f"extra_sft_upsample must be in 1..=8 (got {extra_sft_upsample})"
+        )
+    if odd_rank_upsample < 1 or odd_rank_upsample > 8:
+        raise ValueError(
+            f"odd_rank_upsample must be in 1..=8 (got {odd_rank_upsample})"
         )
     rng = random.Random(seed)
     sft_rows: List[Dict[str, str]] = []
@@ -441,12 +494,23 @@ def build_mongrel_kv_sft_examples(
                         extra_used += 1
             if file_rows == 0:
                 raise ValueError(f"Extra SFT file yielded zero usable rows: {ep}")
+    odd_rank_upsampled = 0
+    if odd_rank_upsample > 1:
+        extra_odd: List[Dict[str, str]] = []
+        for ex in sft_rows:
+            if _is_odd_rank_cited_example(ex.get("doc_txt", ""), ex.get("answer", "")):
+                odd_rank_upsampled += 1
+                for _ in range(odd_rank_upsample - 1):
+                    extra_odd.append(dict(ex))
+        sft_rows.extend(extra_odd)
     if stats_out is not None:
         stats_out["concise_targets_applied"] = concise_applied
         stats_out["concise_target_upsample"] = concise_target_upsample
         stats_out["extra_sft_rows_loaded"] = extra_loaded
         stats_out["extra_sft_rows_used"] = extra_used
         stats_out["extra_sft_upsample"] = extra_sft_upsample
+        stats_out["odd_rank_upsampled"] = odd_rank_upsampled
+        stats_out["odd_rank_upsample"] = odd_rank_upsample
     rng.shuffle(sft_rows)
 
     cf_rows: List[Dict[str, str]] = []
@@ -789,6 +853,11 @@ def _compute_weighted_ce_loss_with_offsets(
     ans_len = len(qa_ids) - q_len
     if ans_len <= 0:
         return None, None
+    if len(ans_offsets) > ans_len or (ans_len - len(ans_offsets)) > 1:
+        raise ValueError(
+            f"ans_offsets length mismatch: len(ans_offsets)={len(ans_offsets)}, ans_len={ans_len} "
+            "(at most 1 trailing EOS token may lack an offset)"
+        )
     labels_list = [-100] * q_len + list(qa_ids[q_len:])
     tok_weights = _compute_symbol_token_weights(
         ans_text,
@@ -1682,6 +1751,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     concise_target_upsample = int(getattr(args, "concise_target_upsample", 1) or 1)
     extra_sft_paths = [Path(p) for p in (getattr(args, "extra_sft_jsonl", None) or []) if str(p).strip()]
     extra_sft_upsample = int(getattr(args, "extra_sft_upsample", 1) or 1)
+    odd_rank_upsample = int(getattr(args, "odd_rank_upsample", 1) or 1)
     sft_build_stats: Dict[str, int] = {}
     examples = build_mongrel_kv_sft_examples(
         sft_paths=sft_paths,
@@ -1694,6 +1764,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         concise_target_upsample=concise_target_upsample,
         extra_sft_paths=extra_sft_paths or None,
         extra_sft_upsample=extra_sft_upsample,
+        odd_rank_upsample=odd_rank_upsample,
         stats_out=sft_build_stats,
     )
     concise_targets_applied = int(sft_build_stats.get("concise_targets_applied", 0))
@@ -1819,6 +1890,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     anti_refusal_prob = float(getattr(args, "anti_refusal_prob", 0.50) or 0.0)
     short_qa_eos_weight = float(getattr(args, "short_qa_eos_weight", 0.0) or 0.0)
     long_ans_anti_eos_weight = float(getattr(args, "long_ans_anti_eos_weight", 0.0) or 0.0)
+    slot0_distractor_ul_weight = float(getattr(args, "slot0_distractor_ul_weight", 0.0) or 0.0)
     distractor_page_dropout_prob = float(getattr(args, "distractor_page_dropout_prob", 0.0) or 0.0)
     doc_pack_order = str(getattr(args, "doc_pack_order", "forward") or "forward")
     raw_pack_prob = getattr(args, "doc_pack_order_prob", None)
@@ -1845,6 +1917,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         raise ValueError(f"--short-qa-eos-weight must be finite >= 0 (got {short_qa_eos_weight!r})")
     if not math.isfinite(long_ans_anti_eos_weight) or long_ans_anti_eos_weight < 0.0:
         raise ValueError(f"--long-ans-anti-eos-weight must be finite >= 0 (got {long_ans_anti_eos_weight!r})")
+    if not math.isfinite(slot0_distractor_ul_weight) or slot0_distractor_ul_weight < 0.0:
+        raise ValueError(f"--slot0-distractor-ul-weight must be finite >= 0 (got {slot0_distractor_ul_weight!r})")
     if not math.isfinite(distractor_page_dropout_prob) or not (0.0 <= distractor_page_dropout_prob <= 1.0):
         raise ValueError(f"--distractor-page-dropout-prob must be in [0, 1] (got {distractor_page_dropout_prob!r})")
     if (
@@ -1975,6 +2049,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     anti_refusal_applied = 0
     short_qa_eos_applied = 0
     long_ans_anti_eos_applied = 0
+    slot0_distractor_ul_applied = 0
     distractor_dropout_applied = 0
     distractor_blocks_dropped = 0
     doc_pack_order_applied = 0
@@ -2331,6 +2406,36 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         if math.isfinite(float(ul_long.detach())):
                             loss = loss + long_ans_anti_eos_weight * ul_long
                             long_ans_anti_eos_applied += 1
+                if slot0_distractor_ul_weight > 0.0 and d_ids and not is_abstain_ex and safe_doc:
+                    bad_lits = _extract_slot0_distractor_literals(safe_doc, ex["answer"])
+                    if bad_lits:
+                        bad_tids: List[int] = []
+                        seen_bt: set[int] = set()
+                        for bl in bad_lits:
+                            for tid in tokenizer(bl, add_special_tokens=False).input_ids:
+                                itid = int(tid)
+                                if itid not in seen_bt and itid not in eos_ids:
+                                    seen_bt.add(itid)
+                                    bad_tids.append(itid)
+                        bad_tids = [t for t in bad_tids if t not in set(ans_ids)]
+                        if bad_tids:
+                            start_p = len(q_ids) - 1
+                            end_p = min(len(qa_ids) - 1, int(out.logits.shape[1]))
+                            if end_p > start_p:
+                                n_pos = end_p - start_p
+                                pos_list = (
+                                    list(range(start_p, end_p))
+                                    if n_pos <= 6
+                                    else [start_p + int(round(i * (n_pos - 1) / 5.0)) for i in range(6)]
+                                )
+                                ul_s0_terms = [
+                                    compute_unlikelihood_term(torch, out.logits[0, p_idx, :], bad_tids)
+                                    for p_idx in pos_list
+                                ]
+                                ul_s0 = torch.stack(ul_s0_terms).mean()
+                                if math.isfinite(float(ul_s0.detach())):
+                                    loss = loss + slot0_distractor_ul_weight * ul_s0
+                                    slot0_distractor_ul_applied += 1
                 # P0-01: Immediate backward frees this microbatch graph before next forward!
                 accum_loss_val += float(loss.detach())
                 if kl_val is not None and math.isfinite(kl_val):
@@ -2847,6 +2952,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "anti_refusal_applied": anti_refusal_applied,
         "short_qa_eos_applied": short_qa_eos_applied,
         "long_ans_anti_eos_applied": long_ans_anti_eos_applied,
+        "slot0_distractor_ul_applied": slot0_distractor_ul_applied,
+        "odd_rank_upsampled": int(sft_build_stats.get("odd_rank_upsampled", 0)),
+        "odd_rank_upsample": odd_rank_upsample,
+        "slot0_distractor_ul_weight": slot0_distractor_ul_weight,
         "distractor_dropout_applied": distractor_dropout_applied,
         "distractor_blocks_dropped": distractor_blocks_dropped,
         "doc_pack_order_applied": doc_pack_order_applied,
@@ -3029,6 +3138,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--concise-target-upsample", type=int, default=1, help="Wave 10 opt-in: repeat rewritten concise preamble rows N times (1..8, default 1) so short warm-starts override learned preamble reflexes")
     p.add_argument("--extra-sft-jsonl", action="append", default=[], help="Wave 10B opt-in: append verified standalone SFT JSONL slice (e.g. build_multidoc_conflict_slice.py output); fails closed if missing/empty")
     p.add_argument("--extra-sft-upsample", type=int, default=1, help="Wave 10B opt-in: repeat --extra-sft-jsonl rows N times (1..8, default 1)")
+    p.add_argument("--slot0-distractor-ul-weight", type=float, default=0.0, help="Wave 16 B1 opt-in: unlikelihood weight against slot-0 distractor literals when gold block is not slot 0 (default 0.0)")
+    p.add_argument("--odd-rank-upsample", type=int, default=1, help="Wave 16 B1 opt-in: repeat multi-block rows where a cited block sits at odd retrieval index (1..8, default 1)")
     p.add_argument("--lora-r", type=int, default=16)
     p.add_argument("--lora-alpha", type=int, default=32)
     p.add_argument("--lora-dropout", type=float, default=0.05)

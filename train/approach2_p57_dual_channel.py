@@ -2432,6 +2432,20 @@ def _run_locked_120_suite(
         top1_status = "active" if (raw_top1_state == "active" or (top1_hit is not None and q_asof is not None)) else "retired"
         req_tenant = int(gold.get("tenant_id", 1) or 1)
         all_hits_authorized = bool(auth_hits) and (len(auth_hits) == len(hits))
+        raw_auth_text = "\n".join(str(h.get("content") or "") for h in auth_hits)
+        exp_syms_raw = gold.get("expected_symbols")
+        exp_syms_check = (
+            set(str(s) for s in exp_syms_raw)
+            if exp_syms_raw
+            else (
+                set(extract_expected_symbols(str(gold.get("expected_answer") or "")))
+                if gold.get("expected_answer")
+                else set()
+            )
+        )
+        syms_in_raw = {s for s in exp_syms_check if s and s in raw_auth_text}
+        syms_in_packed = {s for s in syms_in_raw if s in packed["doc_txt"]}
+        gold_sym_chopped = bool(packed["was_truncated"] and len(syms_in_packed) < len(syms_in_raw))
         prepared.append({
             "id": gold.get("id", idx),
             "gold": gold,
@@ -2451,6 +2465,8 @@ def _run_locked_120_suite(
             "original_doc_tokens": packed["original_doc_tokens"],
             "retained_doc_tokens": packed["retained_doc_tokens"],
             "was_truncated": packed["was_truncated"],
+            "gold_sym_chopped": gold_sym_chopped,
+            "gold_sym_dropped_count": len(syms_in_raw) - len(syms_in_packed),
             "effective_pack_order": packed.get("effective_pack_order", pack_order),
             "retrieval_ms": ret_ms,
         })
@@ -2523,6 +2539,19 @@ def _run_locked_120_suite(
         "mean_original_doc_tokens": round(sum(x["original_doc_tokens"] for x in prepared) / max(1, len(prepared)), 1),
         "mean_retained_doc_tokens": round(sum(x["retained_doc_tokens"] for x in prepared) / max(1, len(prepared)), 1),
         "truncated_query_count": sum(1 for x in prepared if x["was_truncated"]),
+        "gold_sym_chopped_count": sum(1 for x in prepared if x.get("gold_sym_chopped")),
+        "gold_sym_chopped_by_domain": {
+            dom: sum(
+                1
+                for x in prepared
+                if x.get("gold_sym_chopped") and str(x["gold"].get("domain") or "unknown") == dom
+            )
+            for dom in sorted({str(x["gold"].get("domain") or "unknown") for x in prepared})
+            if any(
+                x.get("gold_sym_chopped") and str(x["gold"].get("domain") or "unknown") == dom
+                for x in prepared
+            )
+        },
         "arms": {},
     }
 

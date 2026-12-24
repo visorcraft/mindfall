@@ -2901,6 +2901,39 @@ fn sanitize_literal_hints(hints: Vec<String>) -> Vec<String> {
     out
 }
 
+/// Append Markdown-escaped underscore variants (`_` -> `\_`) strictly AFTER existing
+/// authorized hints so primary hints are never displaced, bounded by `MAX_LITERAL_HINTS`.
+/// Helps L2 PLD match identifiers when models emit Markdown-escaped snake_case symbols.
+pub fn expand_markdown_escaped_literal_hints(hints: &[String]) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(hints.len().min(MAX_LITERAL_HINTS));
+    for h in hints {
+        if out.len() >= MAX_LITERAL_HINTS {
+            break;
+        }
+        if is_valid_literal_hint(h) && seen.insert(h.clone()) {
+            out.push(h.clone());
+        }
+    }
+    if out.len() < MAX_LITERAL_HINTS {
+        let base_len = out.len();
+        for i in 0..base_len {
+            if out.len() >= MAX_LITERAL_HINTS {
+                break;
+            }
+            let src = &out[i];
+            if !src.contains('_') || src.contains(r"\_") {
+                continue;
+            }
+            let escaped = src.replace('_', r"\_");
+            if is_valid_literal_hint(&escaped) && seen.insert(escaped.clone()) {
+                out.push(escaped);
+            }
+        }
+    }
+    out
+}
+
 /// Extract deterministic, authorized literal hints (citations, paths, and exact technical
 /// identifiers) strictly from the turn-local authorized `TurnEvidenceMap` for L2 PLD
 /// speculative decoding on capable backends (`tripi-server`).
@@ -2977,7 +3010,8 @@ pub fn extract_authorized_literal_hints(evidence_map: &TurnEvidenceMap) -> Vec<S
             }
         }
     }
-    out
+    // 4. Markdown-escaped underscore variants strictly after primary hints.
+    expand_markdown_escaped_literal_hints(&out)
 }
 
 fn encode_base64_rfc4648(input: &[u8]) -> String {
