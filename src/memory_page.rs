@@ -3585,6 +3585,20 @@ pub fn reconcile_store_kv_cache_invalidations(
 
 static NEXT_KV_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Provenance entry for one source memory page within a `PreparedKvPage`
+/// (single-page or RoPE-rebased multi-page superpage).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedKvPageSource {
+    pub page_ref: String,
+    pub memory_id: i64,
+    pub repo_id: i64,
+    pub policy_generation: u64,
+    pub valid_from_ts: i64,
+    pub valid_to_ts: i64,
+    pub token_start: u32,
+    pub token_len: u32,
+}
+
 /// Decoded, security-validated KV page ready for execution, sealed to its originating
 /// `MongrelKvPageSession`, scope, policy generation, and validity window (Codex R15 P1-01).
 #[derive(Debug, Clone, PartialEq)]
@@ -3614,12 +3628,17 @@ pub struct PreparedKvPage {
     valid_from_ts: i64,
     valid_to_ts: i64,
     is_mixed_v2: bool,
+    sources: Vec<PreparedKvPageSource>,
+    source_prefix_keys: Vec<String>,
     _sealed: (),
 }
 
 impl PreparedKvPage {
     pub fn memory_id(&self) -> i64 {
         self.memory_id
+    }
+    pub fn sources(&self) -> &[PreparedKvPageSource] {
+        &self.sources
     }
     pub fn tenant_id(&self) -> i64 {
         self.tenant_id
@@ -3861,50 +3880,442 @@ impl MongrelKvPageSession {
                 page.page_ref
             )));
         }
-        let cached = self.decoded_cache.get(&page.prefix_key).ok_or_else(|| {
-            MindfallError::Authorization(format!(
-                "KV page {} evicted from session decoded cache",
-                page.page_ref
-            ))
-        })?;
-        if cached.page_ref != page.page_ref
-            || cached.scope != page.scope
-            || cached.memory_id != page.memory_id
-            || cached.tenant_id != page.tenant_id
-            || cached.repo_id != page.repo_id
-            || cached.valid_from_ts != page.valid_from_ts
-            || cached.valid_to_ts != page.valid_to_ts
-            || cached.n_tokens != page.n_tokens
-            || cached.quant_label != page.quant_label
-            || !Arc::ptr_eq(&cached.layers_k_f32, &page.layers_k_f32)
-            || !Arc::ptr_eq(&cached.layers_v_f32, &page.layers_v_f32)
-        {
+        if page.sources.is_empty() || page.sources.len() != page.source_prefix_keys.len() {
             return Err(MindfallError::Authorization(format!(
-                "KV page {} no longer matches resident session cache entry",
+                "KV page {} missing source provenance entries",
                 page.page_ref
             )));
         }
-        if self.working_set.get(&cached.ws_key).is_none() {
-            return Err(MindfallError::Authorization(format!(
-                "KV page {} no longer resident in session working set",
-                page.page_ref
-            )));
-        }
-        // Codex R15B P1-01: Require live prefix_index membership with matching page_ref and policy floor.
-        match self.prefix_index.state.entries.get(&page.prefix_key) {
-            Some(entry)
-                if entry.page_ref == page.page_ref
-                    && entry.tenant_id == page.tenant_id
-                    && entry.repo_id == page.repo_id
-                    && entry.policy_generation >= min_policy_gen => {}
-            _ => {
+        for src in &page.sources {
+            let src_repo_ok = match allowed_repos {
+                Some(set) => set.contains(&src.repo_id),
+                None => src.repo_id == default_repo_id,
+            };
+            if !src_repo_ok {
                 return Err(MindfallError::Authorization(format!(
-                    "KV page {} invalidated or absent in session prefix index",
-                    page.page_ref
+                    "KV page {} source {} repo {} not authorized for runtime turn",
+                    page.page_ref, src.page_ref, src.repo_id
+                )));
+            }
+            if src.policy_generation < min_policy_gen {
+                return Err(MindfallError::Authorization(format!(
+                    "KV page {} source {} policy_generation {} revoked (min {min_policy_gen})",
+                    page.page_ref, src.page_ref, src.policy_generation
+                )));
+            }
+            if now_ns < src.valid_from_ts || now_ns > src.valid_to_ts {
+                return Err(MindfallError::Authorization(format!(
+                    "KV page {} source {} invalid at turn timestamp {now_ns} ([{}, {}])",
+                    page.page_ref, src.page_ref, src.valid_from_ts, src.valid_to_ts
                 )));
             }
         }
+        if page.sources.len() == 1 {
+            let cached = self.decoded_cache.get(&page.prefix_key).ok_or_else(|| {
+                MindfallError::Authorization(format!(
+                    "KV page {} evicted from session decoded cache",
+                    page.page_ref
+                ))
+            })?;
+            if cached.page_ref != page.page_ref
+                || cached.scope != page.scope
+                || cached.memory_id != page.memory_id
+                || cached.tenant_id != page.tenant_id
+                || cached.repo_id != page.repo_id
+                || cached.valid_from_ts != page.valid_from_ts
+                || cached.valid_to_ts != page.valid_to_ts
+                || cached.n_tokens != page.n_tokens
+                || cached.quant_label != page.quant_label
+                || !Arc::ptr_eq(&cached.layers_k_f32, &page.layers_k_f32)
+                || !Arc::ptr_eq(&cached.layers_v_f32, &page.layers_v_f32)
+            {
+                return Err(MindfallError::Authorization(format!(
+                    "KV page {} no longer matches resident session cache entry",
+                    page.page_ref
+                )));
+            }
+            if self.working_set.get(&cached.ws_key).is_none() {
+                return Err(MindfallError::Authorization(format!(
+                    "KV page {} no longer resident in session working set",
+                    page.page_ref
+                )));
+            }
+            // Codex R15B P1-01: Require live prefix_index membership with matching page_ref and policy floor.
+            match self.prefix_index.state.entries.get(&page.prefix_key) {
+                Some(entry)
+                    if entry.page_ref == page.page_ref
+                        && entry.tenant_id == page.tenant_id
+                        && entry.repo_id == page.repo_id
+                        && entry.policy_generation >= min_policy_gen => {}
+                _ => {
+                    return Err(MindfallError::Authorization(format!(
+                        "KV page {} invalidated or absent in session prefix index",
+                        page.page_ref
+                    )));
+                }
+            }
+        } else {
+            // Superpage: verify every constituent source page remains resident & unrevoked.
+            for (src, src_pk) in page.sources.iter().zip(page.source_prefix_keys.iter()) {
+                let cached = self.decoded_cache.get(src_pk).ok_or_else(|| {
+                    MindfallError::Authorization(format!(
+                        "KV superpage {} source {} evicted from session decoded cache",
+                        page.page_ref, src.page_ref
+                    ))
+                })?;
+                if cached.page_ref != src.page_ref
+                    || cached.scope != page.scope
+                    || cached.memory_id != src.memory_id
+                    || cached.tenant_id != page.tenant_id
+                    || cached.repo_id != src.repo_id
+                    || cached.valid_from_ts != src.valid_from_ts
+                    || cached.valid_to_ts != src.valid_to_ts
+                    || cached.n_tokens != src.token_len
+                {
+                    return Err(MindfallError::Authorization(format!(
+                        "KV superpage {} source {} no longer matches resident session cache entry",
+                        page.page_ref, src.page_ref
+                    )));
+                }
+                if self.working_set.get(&cached.ws_key).is_none() {
+                    return Err(MindfallError::Authorization(format!(
+                        "KV superpage {} source {} no longer resident in session working set",
+                        page.page_ref, src.page_ref
+                    )));
+                }
+                match self.prefix_index.state.entries.get(src_pk) {
+                    Some(entry)
+                        if entry.page_ref == src.page_ref
+                            && entry.tenant_id == page.tenant_id
+                            && entry.repo_id == src.repo_id
+                            && entry.policy_generation >= min_policy_gen => {}
+                    _ => {
+                        return Err(MindfallError::Authorization(format!(
+                            "KV superpage {} source {} invalidated or absent in session prefix index",
+                            page.page_ref, src.page_ref
+                        )));
+                    }
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Compose multiple authorized, global-only `MongrelKV` v2 pages from this session
+    /// into a single RoPE-rebased superpage without re-quantizing V tensors or page 0's K tensors.
+    pub fn compose_superpage(
+        &self,
+        pages: &[PreparedKvPage],
+        max_total_tokens: u32,
+    ) -> Result<PreparedKvPage> {
+        if pages.is_empty() {
+            return Err(MindfallError::Validation(
+                "compose_superpage requires at least one page".into(),
+            ));
+        }
+        if max_total_tokens == 0 {
+            return Err(MindfallError::Validation(
+                "compose_superpage max_total_tokens must be >= 1".into(),
+            ));
+        }
+        if pages.len() == 1 {
+            let p = &pages[0];
+            if p.session_id != self.session_id || p.auth_generation != self.auth_generation {
+                return Err(MindfallError::Authorization(format!(
+                    "KV page {} does not belong to active MongrelKvPageSession generation",
+                    p.page_ref
+                )));
+            }
+            if p.n_tokens > max_total_tokens {
+                return Err(MindfallError::Validation(format!(
+                    "KV page {} token count {} exceeds max_total_tokens {max_total_tokens}",
+                    p.page_ref, p.n_tokens
+                )));
+            }
+            return Ok(p.clone());
+        }
+
+        let first = &pages[0];
+        if first
+            .scope
+            .layer_ids()
+            .iter()
+            .any(|&lid| !MongrelKvScope::is_global_layer(lid))
+        {
+            return Err(MindfallError::Validation(format!(
+                "compose_superpage refuses scope {:?} containing local sliding-window layers",
+                first.scope
+            )));
+        }
+
+        let mut decoded_blobs: Vec<MongrelKvPageBlob> = Vec::with_capacity(pages.len());
+        let mut seen_memory_ids = HashSet::new();
+        let mut total_tokens = 0u32;
+        let mut segments = Vec::new();
+
+        for p in pages {
+            if p.session_id != self.session_id || p.auth_generation != self.auth_generation {
+                return Err(MindfallError::Authorization(format!(
+                    "KV page {} does not belong to active MongrelKvPageSession generation",
+                    p.page_ref
+                )));
+            }
+            if p.tenant_id != first.tenant_id {
+                return Err(MindfallError::Authorization(format!(
+                    "KV page {} tenant {} != superpage tenant {}",
+                    p.page_ref, p.tenant_id, first.tenant_id
+                )));
+            }
+            if !p.is_mixed_v2 {
+                return Err(MindfallError::Validation(format!(
+                    "KV page {} is not MongrelKV v2",
+                    p.page_ref
+                )));
+            }
+            if p.scope != first.scope {
+                return Err(MindfallError::Validation(format!(
+                    "KV page {} scope {:?} != superpage scope {:?}",
+                    p.page_ref, p.scope, first.scope
+                )));
+            }
+            if p.cached_pos_offset != 0 || p.pos_offset != 0 {
+                return Err(MindfallError::Validation(format!(
+                    "KV page {} has nonzero offset (cached={}, target={}); superpage requires origin 0",
+                    p.page_ref, p.cached_pos_offset, p.pos_offset
+                )));
+            }
+            if p.n_tokens == 0 || p.sources.is_empty() {
+                return Err(MindfallError::Validation(format!(
+                    "KV page {} is empty or missing source provenance",
+                    p.page_ref
+                )));
+            }
+            if p.sources.len() != p.source_prefix_keys.len() {
+                return Err(MindfallError::Validation(format!(
+                    "KV page {} source provenance length mismatch",
+                    p.page_ref
+                )));
+            }
+            for src in &p.sources {
+                if !seen_memory_ids.insert(src.memory_id) {
+                    return Err(MindfallError::Validation(format!(
+                        "compose_superpage duplicate memory_id={} detected",
+                        src.memory_id
+                    )));
+                }
+            }
+            let blob = decode_mongrel_kv_blob(p.raw_mongrel_kv_bytes())?;
+            if !blob.is_mixed_v2 {
+                return Err(MindfallError::Validation(format!(
+                    "KV page {} decoded payload is not MongrelKV v2",
+                    p.page_ref
+                )));
+            }
+            if let Some(rb) = decoded_blobs.first() {
+                if blob.n_kv_heads != rb.n_kv_heads || blob.layers.len() != rb.layers.len() {
+                    return Err(MindfallError::Validation(format!(
+                        "KV page {} geometry mismatch against superpage base",
+                        p.page_ref
+                    )));
+                }
+                for (la, lb) in rb.layers.iter().zip(blob.layers.iter()) {
+                    if la.layer_id != lb.layer_id
+                        || la.quant != lb.quant
+                        || la.head_dim != lb.head_dim
+                        || la.is_global != lb.is_global
+                    {
+                        return Err(MindfallError::Validation(format!(
+                            "KV page {} layer descriptor mismatch at layer {}",
+                            p.page_ref, lb.layer_id
+                        )));
+                    }
+                }
+            }
+            let seg_start = total_tokens;
+            total_tokens = total_tokens.checked_add(p.n_tokens).ok_or_else(|| {
+                MindfallError::Validation("compose_superpage total token overflow".into())
+            })?;
+            if total_tokens > max_total_tokens {
+                return Err(MindfallError::Validation(format!(
+                    "compose_superpage total tokens {total_tokens} exceeds max_total_tokens {max_total_tokens}"
+                )));
+            }
+            segments.push(KvSegmentSpan {
+                kind: KvSegmentKind::EvidenceBlock {
+                    memory_id: p.memory_id,
+                    principal_id: first.tenant_id,
+                },
+                token_start: seg_start as usize,
+                token_len: p.n_tokens as usize,
+            });
+            decoded_blobs.push(blob);
+        }
+        validate_segmented_layout(&segments, first.tenant_id)?;
+
+        let n_layers = decoded_blobs[0].layers.len();
+        let n_kv_heads = decoded_blobs[0].n_kv_heads;
+        let geom = BoltKvGeometry::nemotron_bolt_e4b();
+        let global_indices: Vec<(usize, usize)> = (0..n_layers)
+            .map(|idx| (idx, geom.global_head_dim))
+            .collect();
+
+        let mut out_layers: Vec<MongrelKvLayerBlob> = decoded_blobs[0]
+            .layers
+            .iter()
+            .map(|l| MongrelKvLayerBlob {
+                layer_id: l.layer_id,
+                head_dim: l.head_dim,
+                is_global: l.is_global,
+                quant: l.quant,
+                k_data: Vec::new(),
+                k_scales_f16: Vec::new(),
+                v_data: Vec::new(),
+                v_scales_f16: Vec::new(),
+            })
+            .collect();
+        let mut out_k_f32: Vec<Vec<f32>> = vec![Vec::new(); n_layers];
+        let mut out_v_f32: Vec<Vec<f32>> = vec![Vec::new(); n_layers];
+        let mut out_sources = Vec::new();
+        let mut out_source_pks = Vec::new();
+        let mut token_offset = 0u32;
+        let mut rope_rebase_ms = 0.0f64;
+        let mut min_policy_gen = u64::MAX;
+        let mut max_valid_from = i64::MIN;
+        let mut min_valid_to = i64::MAX;
+
+        for (page, blob) in pages.iter().zip(decoded_blobs.iter()) {
+            for li in 0..n_layers {
+                out_v_f32[li].extend_from_slice(&page.layers_v_f32[li]);
+                out_layers[li]
+                    .v_data
+                    .extend_from_slice(&blob.layers[li].v_data);
+                out_layers[li]
+                    .v_scales_f16
+                    .extend_from_slice(&blob.layers[li].v_scales_f16);
+            }
+            if token_offset == 0 {
+                for li in 0..n_layers {
+                    out_k_f32[li].extend_from_slice(&page.layers_k_f32[li]);
+                    out_layers[li]
+                        .k_data
+                        .extend_from_slice(&blob.layers[li].k_data);
+                    out_layers[li]
+                        .k_scales_f16
+                        .extend_from_slice(&blob.layers[li].k_scales_f16);
+                }
+            } else {
+                let mut k_rebased = (*page.layers_k_f32).clone();
+                let t_rb0 = std::time::Instant::now();
+                let table = PartialRopeDeltaTable::new(
+                    token_offset as i128,
+                    geom.global_head_dim,
+                    self.rope_dim,
+                    self.rope_base,
+                )?;
+                table.apply_layers_in_place(&mut k_rebased, &global_indices)?;
+                rope_rebase_ms += t_rb0.elapsed().as_secs_f64() * 1000.0;
+                if k_rebased
+                    .iter()
+                    .any(|layer| layer.iter().any(|v| !v.is_finite()))
+                {
+                    return Err(MindfallError::Validation(format!(
+                        "compose_superpage non-finite K after RoPE rebase for page {}",
+                        page.page_ref
+                    )));
+                }
+                for li in 0..n_layers {
+                    let lq = blob.layers[li].quant.ok_or_else(|| {
+                        MindfallError::Validation(format!(
+                            "compose_superpage missing layer quant at layer {}",
+                            blob.layers[li].layer_id
+                        ))
+                    })?;
+                    let (k_data, k_scales) = quantize_tensor_to_mongrel_kv(&k_rebased[li], lq)?;
+                    out_layers[li].k_data.extend_from_slice(&k_data);
+                    out_layers[li].k_scales_f16.extend_from_slice(&k_scales);
+                    out_k_f32[li].extend_from_slice(&k_rebased[li]);
+                }
+            }
+            for (src, src_pk) in page.sources.iter().zip(page.source_prefix_keys.iter()) {
+                out_sources.push(PreparedKvPageSource {
+                    page_ref: src.page_ref.clone(),
+                    memory_id: src.memory_id,
+                    repo_id: src.repo_id,
+                    policy_generation: src.policy_generation,
+                    valid_from_ts: src.valid_from_ts,
+                    valid_to_ts: src.valid_to_ts,
+                    token_start: token_offset.saturating_add(src.token_start),
+                    token_len: src.token_len,
+                });
+                out_source_pks.push(src_pk.clone());
+                min_policy_gen = min_policy_gen.min(src.policy_generation);
+                max_valid_from = max_valid_from.max(src.valid_from_ts);
+                min_valid_to = min_valid_to.min(src.valid_to_ts);
+            }
+            token_offset = token_offset.saturating_add(page.n_tokens);
+        }
+
+        if max_valid_from > min_valid_to {
+            return Err(MindfallError::Authorization(format!(
+                "compose_superpage disjoint validity windows ([{max_valid_from}, {min_valid_to}])"
+            )));
+        }
+
+        let out_blob = MongrelKvPageBlob {
+            scope: first.scope,
+            quant: decoded_blobs[0].quant,
+            group_size: 0,
+            n_tokens: total_tokens,
+            n_kv_heads,
+            is_mixed_v2: true,
+            layers: out_layers,
+        };
+        let out_raw = encode_mongrel_kv_blob_v2(&out_blob)?;
+        if out_raw.len() > MAX_MONGREL_KV_BLOB_BYTES {
+            return Err(MindfallError::Validation(format!(
+                "compose_superpage blob size ({} B) exceeds MAX_MONGREL_KV_BLOB_BYTES ({MAX_MONGREL_KV_BLOB_BYTES} B)",
+                out_raw.len()
+            )));
+        }
+        let est_bytes = CachedDecodedKv::estimate_bytes(&out_k_f32, &out_v_f32, out_raw.len());
+        if est_bytes > self.max_decoded_cache_bytes {
+            return Err(MindfallError::Validation(format!(
+                "KV superpage decoded size ({est_bytes} B) exceeds session decoded cache cap ({} B)",
+                self.max_decoded_cache_bytes
+            )));
+        }
+        let raw_sha = sha256_bytes_hex(&out_raw);
+        let blob_bytes = out_raw.len();
+        Ok(PreparedKvPage {
+            page_ref: format!("superpage:{}:{}", pages.len(), &raw_sha[..16]),
+            prefix_key: format!("superpage:{raw_sha}"),
+            cache_hit: false,
+            rebased: true,
+            decode_dequant_ms: 0.0,
+            rope_rebase_ms,
+            scope: first.scope,
+            quant_label: first.quant_label.clone(),
+            n_tokens: total_tokens,
+            blob_bytes,
+            layers_k_f32: Arc::new(out_k_f32),
+            layers_v_f32: Arc::new(out_v_f32),
+            raw_mongrel_kv_bytes: Arc::new(out_raw),
+            raw_mongrel_kv_sha256: raw_sha,
+            cached_pos_offset: 0,
+            pos_offset: 0,
+            session_id: self.session_id,
+            memory_id: first.memory_id,
+            tenant_id: first.tenant_id,
+            repo_id: first.repo_id,
+            policy_generation: min_policy_gen,
+            auth_generation: self.auth_generation,
+            valid_from_ts: max_valid_from,
+            valid_to_ts: min_valid_to,
+            is_mixed_v2: true,
+            sources: out_sources,
+            source_prefix_keys: out_source_pks,
+            _sealed: (),
+        })
     }
 
     /// Select strict disk SHA-256 re-verification (default) or opt-in trusted session pinning.
@@ -4162,7 +4573,7 @@ impl MongrelKvPageSession {
                         cached.lru_seq = seq;
                         return Ok(PreparedKvPage {
                             page_ref: page_ref.to_string(),
-                            prefix_key: pk,
+                            prefix_key: pk.clone(),
                             cache_hit: true,
                             rebased: false,
                             decode_dequant_ms: 0.0,
@@ -4186,6 +4597,17 @@ impl MongrelKvPageSession {
                             valid_from_ts: cached.valid_from_ts,
                             valid_to_ts: cached.valid_to_ts,
                             is_mixed_v2: cached.meta.is_mixed_v2,
+                            sources: vec![PreparedKvPageSource {
+                                page_ref: page_ref.to_string(),
+                                memory_id: cached.memory_id,
+                                repo_id: cached.repo_id,
+                                policy_generation: cached.policy_generation,
+                                valid_from_ts: cached.valid_from_ts,
+                                valid_to_ts: cached.valid_to_ts,
+                                token_start: 0,
+                                token_len: cached.n_tokens,
+                            }],
+                            source_prefix_keys: vec![pk],
                             _sealed: (),
                         });
                     }
@@ -4292,7 +4714,7 @@ impl MongrelKvPageSession {
                     cached.lru_seq = seq;
                     return Ok(PreparedKvPage {
                         page_ref: page_ref.to_string(),
-                        prefix_key,
+                        prefix_key: prefix_key.clone(),
                         cache_hit: true,
                         rebased: false,
                         decode_dequant_ms: 0.0,
@@ -4316,6 +4738,17 @@ impl MongrelKvPageSession {
                         valid_from_ts: cached.valid_from_ts,
                         valid_to_ts: cached.valid_to_ts,
                         is_mixed_v2: cached.meta.is_mixed_v2,
+                        sources: vec![PreparedKvPageSource {
+                            page_ref: page_ref.to_string(),
+                            memory_id: cached.memory_id,
+                            repo_id: cached.repo_id,
+                            policy_generation: cached.policy_generation,
+                            valid_from_ts: cached.valid_from_ts,
+                            valid_to_ts: cached.valid_to_ts,
+                            token_start: 0,
+                            token_len: cached.n_tokens,
+                        }],
+                        source_prefix_keys: vec![prefix_key],
                         _sealed: (),
                     });
                 }
@@ -4454,7 +4887,7 @@ impl MongrelKvPageSession {
 
         Ok(PreparedKvPage {
             page_ref: page_ref.to_string(),
-            prefix_key,
+            prefix_key: prefix_key.clone(),
             cache_hit: false,
             rebased,
             decode_dequant_ms,
@@ -4478,6 +4911,17 @@ impl MongrelKvPageSession {
             valid_from_ts: manifest.valid_from_ts,
             valid_to_ts: manifest.valid_to_ts,
             is_mixed_v2: meta.is_mixed_v2,
+            sources: vec![PreparedKvPageSource {
+                page_ref: page_ref.to_string(),
+                memory_id: manifest.memory_id,
+                repo_id: req_repo,
+                policy_generation: manifest.policy_generation,
+                valid_from_ts: manifest.valid_from_ts,
+                valid_to_ts: manifest.valid_to_ts,
+                token_start: 0,
+                token_len: meta.n_tokens,
+            }],
+            source_prefix_keys: vec![prefix_key],
             _sealed: (),
         })
     }
@@ -5916,5 +6360,327 @@ mod tests {
             "unexpected error: {err:?}"
         );
         assert!(sess.prefix_index.state.entries.is_empty());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_test_v2_page(
+        store: &MemoryPageStore,
+        page_ref: &str,
+        memory_id: i64,
+        tenant_id: i64,
+        repo_id: i64,
+        scope: MongrelKvScope,
+        n_tokens: u32,
+        policy_generation: u64,
+        valid_from_ts: i64,
+        valid_to_ts: i64,
+        seed: f32,
+    ) -> (MongrelKvPageBlob, Vec<u8>) {
+        let geom = BoltKvGeometry::nemotron_bolt_e4b();
+        let layers: Vec<MongrelKvLayerBlob> = scope
+            .layer_ids()
+            .iter()
+            .enumerate()
+            .map(|(li, &lid)| {
+                let is_global = MongrelKvScope::is_global_layer(lid);
+                let head_dim = if is_global {
+                    geom.global_head_dim
+                } else {
+                    geom.local_head_dim
+                };
+                let n_el = (n_tokens as usize) * geom.global_nkv * head_dim;
+                let k_vals: Vec<f32> = (0..n_el)
+                    .map(|i| (((i + li * 7) % 19) as f32 - 9.0) * 0.04 + seed)
+                    .collect();
+                let v_vals: Vec<f32> = (0..n_el)
+                    .map(|i| (((i + li * 11) % 17) as f32 - 8.0) * 0.03 - seed)
+                    .collect();
+                let lq = if lid == 23 {
+                    KvQuantKind::Int8Group32
+                } else {
+                    KvQuantKind::Int4Group32
+                };
+                let (k_data, k_scales_f16) = quantize_tensor_to_mongrel_kv(&k_vals, lq).unwrap();
+                let (v_data, v_scales_f16) = quantize_tensor_to_mongrel_kv(&v_vals, lq).unwrap();
+                MongrelKvLayerBlob {
+                    layer_id: lid,
+                    head_dim: head_dim as u16,
+                    is_global,
+                    quant: Some(lq),
+                    k_data,
+                    k_scales_f16,
+                    v_data,
+                    v_scales_f16,
+                }
+            })
+            .collect();
+        let blob = MongrelKvPageBlob {
+            scope,
+            quant: KvQuantKind::Int8Group32,
+            group_size: 0,
+            n_tokens,
+            n_kv_heads: geom.global_nkv as u16,
+            is_mixed_v2: true,
+            layers,
+        };
+        let wire = encode_mongrel_kv_blob_v2(&blob).unwrap();
+        let raw = format!("raw-page-{page_ref}-mem-{memory_id}").into_bytes();
+        let manifest = MemoryPageManifest {
+            memory_id,
+            revision_id: 1,
+            parent_id: None,
+            lineage_id: memory_id,
+            principal_scope: (tenant_id, repo_id),
+            policy_generation,
+            transaction_generation: 1,
+            valid_from_ts,
+            valid_to_ts,
+            content_hash: sha256_bytes_hex(&raw),
+            source_byte_ranges: vec![(0, raw.len())],
+            tokenizer_fingerprint: "tok-v1-fp".into(),
+            token_ids: vec![1; n_tokens as usize],
+            byte_token_map: vec![],
+            embedder_fingerprint: "emb-v1-fp".into(),
+            representation_kind: "mongrel_kv".into(),
+            model_fingerprint: "bolt-e4b-fp".into(),
+            adapter_fingerprint: None,
+            layer_set: scope.layer_ids().to_vec(),
+            shape: vec![scope.layer_ids().len(), n_tokens as usize, geom.global_nkv],
+            dtype: "mixed_v2".into(),
+            quantization: "mixed_v2".into(),
+            position_contract: "abs_rope_sw512".into(),
+            payload_reference: page_ref.into(),
+            checksum: compute_combined_checksum(&raw, Some(&wire)),
+            manifest_hmac_hex: None,
+        };
+        store
+            .stage_and_publish(
+                &manifest,
+                &PagePayload {
+                    raw_bytes: raw,
+                    latent_blob: Some(wire.clone()),
+                },
+            )
+            .unwrap();
+        (blob, wire)
+    }
+
+    #[test]
+    fn compose_superpage_rebased_v2_preserves_page0_and_v_exact_and_shifts_k_rope() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryPageStore::open(dir.path().join("pages")).unwrap();
+        let scope = MongrelKvScope::Fa5To23GlobalOnly;
+        let (blob0, _) =
+            publish_test_v2_page(&store, "sp_p0", 10, 1, 1, scope, 3, 5, 10, 500, 0.05);
+        let (blob1, _) =
+            publish_test_v2_page(&store, "sp_p1", 11, 1, 1, scope, 2, 3, 20, 400, -0.07);
+
+        let mut sess = MongrelKvPageSession::new(
+            WorkingSetBudget {
+                max_bytes: 32 * 1024 * 1024,
+                max_entries: 16,
+            },
+            128,
+            1_000_000.0,
+        );
+        let p0 = sess
+            .prepare_page(
+                &store,
+                "sp_p0",
+                1,
+                1,
+                1,
+                3,
+                100,
+                "tok-v1-fp",
+                "bolt-e4b-fp",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+            )
+            .unwrap();
+        let p1 = sess
+            .prepare_page(
+                &store,
+                "sp_p1",
+                1,
+                1,
+                1,
+                3,
+                100,
+                "tok-v1-fp",
+                "bolt-e4b-fp",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+            )
+            .unwrap();
+
+        let sp = sess
+            .compose_superpage(&[p0.clone(), p1.clone()], 64)
+            .unwrap();
+        assert!(sp.is_mixed_v2());
+        assert_eq!(sp.n_tokens, 5);
+        assert_eq!(sp.policy_generation(), 3);
+        assert_eq!(sp.valid_from_ts(), 20);
+        assert_eq!(sp.valid_to_ts(), 400);
+        assert_eq!(sp.sources().len(), 2);
+        assert_eq!(sp.sources()[0].memory_id, 10);
+        assert_eq!(sp.sources()[0].token_start, 0);
+        assert_eq!(sp.sources()[0].token_len, 3);
+        assert_eq!(sp.sources()[1].memory_id, 11);
+        assert_eq!(sp.sources()[1].token_start, 3);
+        assert_eq!(sp.sources()[1].token_len, 2);
+
+        // Verify raw wire bytes preserve page 0 K and both pages' V verbatim.
+        let sp_blob = decode_mongrel_kv_blob(sp.raw_mongrel_kv_bytes()).unwrap();
+        assert_eq!(sp_blob.n_tokens, 5);
+        assert!(sp_blob.is_mixed_v2);
+        for li in 0..sp_blob.layers.len() {
+            let l0 = &blob0.layers[li];
+            let l1 = &blob1.layers[li];
+            let ls = &sp_blob.layers[li];
+            assert_eq!(&ls.k_data[..l0.k_data.len()], l0.k_data.as_slice());
+            assert_eq!(
+                &ls.k_scales_f16[..l0.k_scales_f16.len()],
+                l0.k_scales_f16.as_slice()
+            );
+            let mut exp_v_data = l0.v_data.clone();
+            exp_v_data.extend_from_slice(&l1.v_data);
+            assert_eq!(ls.v_data, exp_v_data);
+            let mut exp_v_scales = l0.v_scales_f16.clone();
+            exp_v_scales.extend_from_slice(&l1.v_scales_f16);
+            assert_eq!(ls.v_scales_f16, exp_v_scales);
+        }
+
+        // Verify page 1 K was shifted by exact delta = 3 tokens.
+        let geom = BoltKvGeometry::nemotron_bolt_e4b();
+        let mut exp_k1 = (*p1.layers_k_f32).clone();
+        let global_idx: Vec<(usize, usize)> = (0..exp_k1.len())
+            .map(|i| (i, geom.global_head_dim))
+            .collect();
+        PartialRopeDeltaTable::new(3, geom.global_head_dim, 128, 1_000_000.0)
+            .unwrap()
+            .apply_layers_in_place(&mut exp_k1, &global_idx)
+            .unwrap();
+        let p0_elems = p0.layers_k_f32[0].len();
+        for li in 0..exp_k1.len() {
+            assert_f32_bits_eq(
+                &sp.layers_k_f32[li][p0_elems..],
+                &exp_k1[li],
+                "rebased_page1_k",
+            );
+        }
+
+        // Session authorization accepts superpage when all sources are valid.
+        sess.authorize_prepared_page_for_turn(&sp, 1, None, 1, 3, 100, true)
+            .unwrap();
+    }
+
+    #[test]
+    fn compose_superpage_rejects_cross_tenant_local_scope_duplicate_and_revoked_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryPageStore::open(dir.path().join("pages")).unwrap();
+        let scope = MongrelKvScope::Fa5To23GlobalOnly;
+        publish_test_v2_page(&store, "neg_a", 1, 1, 1, scope, 2, 5, 10, 500, 0.02);
+        publish_test_v2_page(&store, "neg_b", 2, 2, 1, scope, 2, 5, 10, 500, 0.03);
+        publish_test_v2_page(&store, "neg_c", 3, 1, 1, scope, 2, 2, 10, 500, 0.04);
+        publish_test_v2_page(&store, "neg_disjoint", 4, 1, 1, scope, 2, 5, 600, 900, 0.05);
+        publish_test_v2_page(
+            &store,
+            "neg_local_0",
+            5,
+            1,
+            1,
+            MongrelKvScope::FaPlus22,
+            2,
+            5,
+            10,
+            500,
+            0.02,
+        );
+        publish_test_v2_page(
+            &store,
+            "neg_local_1",
+            6,
+            1,
+            1,
+            MongrelKvScope::FaPlus22,
+            2,
+            5,
+            10,
+            500,
+            0.03,
+        );
+
+        let mut sess = MongrelKvPageSession::new(
+            WorkingSetBudget {
+                max_bytes: 64 * 1024 * 1024,
+                max_entries: 16,
+            },
+            128,
+            1_000_000.0,
+        );
+        let prep = |s: &mut MongrelKvPageSession, r: &str, t: i64, sc: MongrelKvScope| {
+            s.prepare_page(
+                &store,
+                r,
+                t,
+                1,
+                1,
+                2,
+                if r == "neg_disjoint" { 700 } else { 100 },
+                "tok-v1-fp",
+                "bolt-e4b-fp",
+                None,
+                sc,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+            )
+            .unwrap()
+        };
+
+        let pa = prep(&mut sess, "neg_a", 1, scope);
+        let pb = prep(&mut sess, "neg_b", 2, scope);
+        let pc = prep(&mut sess, "neg_c", 1, scope);
+        let pd = prep(&mut sess, "neg_disjoint", 1, scope);
+        let pl0 = prep(&mut sess, "neg_local_0", 1, MongrelKvScope::FaPlus22);
+        let pl1 = prep(&mut sess, "neg_local_1", 1, MongrelKvScope::FaPlus22);
+
+        // Cross-tenant rejected
+        assert!(matches!(
+            sess.compose_superpage(&[pa.clone(), pb], 64),
+            Err(MindfallError::Authorization(_))
+        ));
+        // Local sliding-window scope rejected
+        assert!(matches!(
+            sess.compose_superpage(&[pl0, pl1], 64),
+            Err(MindfallError::Validation(_))
+        ));
+        // Duplicate memory_id rejected
+        assert!(matches!(
+            sess.compose_superpage(&[pa.clone(), pa.clone()], 64),
+            Err(MindfallError::Validation(_))
+        ));
+        // Disjoint validity windows rejected
+        assert!(matches!(
+            sess.compose_superpage(&[pa.clone(), pd], 64),
+            Err(MindfallError::Authorization(_))
+        ));
+        // Source with lower policy_generation causes turn authorization to fail closed
+        let sp = sess.compose_superpage(&[pa, pc], 64).unwrap();
+        assert_eq!(sp.policy_generation(), 2);
+        assert!(matches!(
+            sess.authorize_prepared_page_for_turn(&sp, 1, None, 1, 3, 100, true),
+            Err(MindfallError::Authorization(_))
+        ));
+        assert!(sess
+            .authorize_prepared_page_for_turn(&sp, 1, None, 1, 2, 100, true)
+            .is_ok());
     }
 }

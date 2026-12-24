@@ -148,6 +148,15 @@ fn print_usage() {
         "  --kv-expected-adapter-fp <FP> Expected adapter fingerprint for --kv-page-dir auto-resolution"
     );
     println!(
+        "  --strict-kv-fingerprints    Require explicit --kv-expected-model-fp and --kv-expected-tokenizer-fp for --kv-page-dir"
+    );
+    println!(
+        "  --kv-max-pages <N>          Max retrieved MongrelKV v2 pages composed into a superpage (default 8)"
+    );
+    println!(
+        "  --kv-max-tokens <N>         Max total tokens in a composed MongrelKV v2 superpage (default 2048)"
+    );
+    println!(
         "  --bench-kv-turn <PAGE_FILE> Run real end-to-end MindfallRuntime::run_turn_with_kv_page benchmark against --tripi-server"
     );
     println!("  --prompt-file <PATH>  Read query prompt text from file (for --bench-kv-turn)");
@@ -370,6 +379,9 @@ struct CliArgs {
     kv_expected_model_fp: Option<String>,
     kv_expected_tokenizer_fp: Option<String>,
     kv_expected_adapter_fp: Option<String>,
+    strict_kv_fingerprints: bool,
+    kv_max_pages: usize,
+    kv_max_tokens: u32,
     bench_kv_turn: Option<PathBuf>,
     prompt_file: Option<PathBuf>,
     rag_prompt_file: Option<PathBuf>,
@@ -498,6 +510,9 @@ where
         kv_expected_model_fp: None,
         kv_expected_tokenizer_fp: None,
         kv_expected_adapter_fp: None,
+        strict_kv_fingerprints: false,
+        kv_max_pages: 8,
+        kv_max_tokens: 2048,
         bench_kv_turn: None,
         prompt_file: None,
         rag_prompt_file: None,
@@ -779,6 +794,33 @@ where
                     return Err("--kv-expected-adapter-fp must be non-empty".into());
                 }
                 cli.kv_expected_adapter_fp = Some(v);
+            }
+            "--strict-kv-fingerprints" => {
+                cli.strict_kv_fingerprints = true;
+            }
+            "--kv-max-pages" => {
+                let v = args
+                    .next()
+                    .ok_or("--kv-max-pages requires a positive integer")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --kv-max-pages '{v}'"))?;
+                if n == 0 {
+                    return Err("--kv-max-pages must be >= 1".into());
+                }
+                cli.kv_max_pages = n;
+            }
+            "--kv-max-tokens" => {
+                let v = args
+                    .next()
+                    .ok_or("--kv-max-tokens requires a positive integer")?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --kv-max-tokens '{v}'"))?;
+                if n == 0 {
+                    return Err("--kv-max-tokens must be >= 1".into());
+                }
+                cli.kv_max_tokens = n;
             }
             "--bench-kv-turn" => {
                 let v = args
@@ -4185,15 +4227,7 @@ fn main() {
         || cli.repl
         || cli.serve.is_some();
 
-    let auto_repo_root = if is_interactive_session_mode(&cli)
-        && !cli.no_auto_repo
-        && cli.ingest_repo.is_none()
-        && cli.sync_repo.is_none()
-        && cli.watch_repo.is_none()
-        && cli.explore.is_none()
-        && cli.compile_evidence.is_none()
-        && cli.recall_bridge.is_none()
-    {
+    let auto_repo_root = if should_auto_discover_repo(&cli) {
         std::env::current_dir()
             .ok()
             .and_then(|cwd| discover_git_root(&cwd))
@@ -5490,6 +5524,9 @@ fn main() {
         record_utility_feedback: cli.record_utility,
         scip_compile_evidence: cli.scip_compile_evidence,
         compact_evidence_budget: cli.compact_evidence_budget,
+        strict_kv_fingerprints: cli.strict_kv_fingerprints,
+        kv_max_superpage_pages: cli.kv_max_pages,
+        kv_superpage_max_tokens: cli.kv_max_tokens,
         ..Default::default()
     };
 
@@ -5954,6 +5991,18 @@ fn is_interactive_session_mode(cli: &CliArgs) -> bool {
             && cli.scripted.is_none()
             && cli.exec_span.is_none()
             && !cli.batch_exec_jsonl)
+}
+
+fn should_auto_discover_repo(cli: &CliArgs) -> bool {
+    is_interactive_session_mode(cli)
+        && cli.db.is_none()
+        && !cli.no_auto_repo
+        && cli.ingest_repo.is_none()
+        && cli.sync_repo.is_none()
+        && cli.watch_repo.is_none()
+        && cli.explore.is_none()
+        && cli.compile_evidence.is_none()
+        && cli.recall_bridge.is_none()
 }
 
 #[cfg(not(feature = "llama-ffi"))]
@@ -6574,6 +6623,27 @@ mod tests {
     }
 
     #[test]
+    fn parses_strict_kv_and_superpage_limits_and_rejects_zero() {
+        let cli = parse_args_from(
+            [
+                "--strict-kv-fingerprints",
+                "--kv-max-pages",
+                "4",
+                "--kv-max-tokens",
+                "1024",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert!(cli.strict_kv_fingerprints);
+        assert_eq!(cli.kv_max_pages, 4);
+        assert_eq!(cli.kv_max_tokens, 1024);
+        assert!(parse_args_from(["--kv-max-pages", "0"].into_iter().map(String::from)).is_err());
+        assert!(parse_args_from(["--kv-max-tokens", "0"].into_iter().map(String::from)).is_err());
+    }
+
+    #[test]
     fn zero_config_discovery_helpers_work_cleanly() {
         let dir = create_private_temp_dir("zero_cfg").unwrap();
         let _guard = TempDirGuard(dir.clone());
@@ -6653,5 +6723,34 @@ mod tests {
         assert!(
             parse_args_from(["--watch-interval-ms", "10"].into_iter().map(String::from)).is_err()
         );
+    }
+
+    #[test]
+    fn auto_discover_repo_skips_explicit_db_and_keeps_zero_config() {
+        let zc_mcp = parse_args_from(["--mcp"].into_iter().map(String::from)).unwrap();
+        assert!(should_auto_discover_repo(&zc_mcp));
+
+        let zc_repl = parse_args_from(["--repl"].into_iter().map(String::from)).unwrap();
+        assert!(should_auto_discover_repo(&zc_repl));
+
+        let zc_serve =
+            parse_args_from(["--serve", "127.0.0.1:8080"].into_iter().map(String::from)).unwrap();
+        assert!(should_auto_discover_repo(&zc_serve));
+
+        let explicit_mcp = parse_args_from(
+            ["--db", "/tmp/explicit.db", "--mcp"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert!(!should_auto_discover_repo(&explicit_mcp));
+
+        let explicit_repl = parse_args_from(
+            ["--db", "/tmp/explicit.db", "--repl"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert!(!should_auto_discover_repo(&explicit_repl));
     }
 }

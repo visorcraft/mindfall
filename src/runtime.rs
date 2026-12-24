@@ -2672,6 +2672,13 @@ pub struct RuntimeConfig {
     pub compact_evidence_budget: usize,
     /// Minimum policy generation enforced on runtime latent KV-page authorization.
     pub min_policy_generation: u64,
+    /// When `true`, store-based KV auto-injection requires explicit expected model and
+    /// tokenizer fingerprints instead of falling back to manifest-declared values.
+    pub strict_kv_fingerprints: bool,
+    /// Maximum number of retrieved `MongrelKV` v2 pages composed into a single superpage.
+    pub kv_max_superpage_pages: usize,
+    /// Maximum total token count allowed in a composed `MongrelKV` v2 superpage.
+    pub kv_superpage_max_tokens: u32,
 }
 
 impl Default for RuntimeConfig {
@@ -2707,6 +2714,9 @@ impl Default for RuntimeConfig {
             scip_compile_evidence: false,
             compact_evidence_budget: crate::explore::DEFAULT_EVIDENCE_TOKEN_BUDGET,
             min_policy_generation: 1,
+            strict_kv_fingerprints: false,
+            kv_max_superpage_pages: 8,
+            kv_superpage_max_tokens: 2048,
         }
     }
 }
@@ -3068,49 +3078,69 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         page: &crate::memory_page::PreparedKvPage,
         snapshot: mongreldb_core::Snapshot,
         frozen_read_ts: i64,
-    ) -> Result<crate::store::MemoryRecord> {
-        // Codex R16 P0 #2: Bind prepared page against the pinned DB snapshot and
+    ) -> Result<Vec<crate::store::MemoryRecord>> {
+        // Codex R16 P0 #2: Bind every source page against the pinned DB snapshot and
         // unacknowledged KV invalidation outbox so superseded/retired rows never inject.
-        let rec = self
-            .store
-            .get_memory_at(page.memory_id(), Some(snapshot))?
-            .ok_or_else(|| {
-                MindfallError::Authorization(format!(
-                    "KV page {} memory_id={} missing or hidden at turn snapshot",
-                    page.page_ref,
-                    page.memory_id()
-                ))
-            })?;
-        if rec.state != "active"
-            || rec.tenant_id != self.config.tenant_id
-            || rec.repo_id != page.repo_id()
-            || rec.valid_from_ts != page.valid_from_ts()
-            || rec.valid_to_ts != page.valid_to_ts()
-            || frozen_read_ts < rec.valid_from_ts
-            || frozen_read_ts > rec.valid_to_ts
-        {
+        let sources = page.sources();
+        if sources.is_empty() {
             return Err(MindfallError::Authorization(format!(
-                "KV page {} memory_id={} stale or mismatched against turn snapshot (state={}, range=[{}, {}], read_ts={frozen_read_ts})",
-                page.page_ref,
-                page.memory_id(),
-                rec.state,
-                rec.valid_from_ts,
-                rec.valid_to_ts
+                "KV page {} missing source provenance entries",
+                page.page_ref
             )));
         }
-        if self
+        let invalidated_ids: HashSet<i64> = self
             .store
             .pending_kv_invalidation_receipts(self.config.tenant_id)?
-            .iter()
-            .any(|&(_, mid)| mid == page.memory_id())
-        {
-            return Err(MindfallError::Authorization(format!(
-                "KV page {} memory_id={} has pending KV invalidation receipt",
-                page.page_ref,
-                page.memory_id()
-            )));
+            .into_iter()
+            .map(|(_, mid)| mid)
+            .collect();
+        let mut records = Vec::with_capacity(sources.len());
+        for src in sources {
+            let repo_ok = match self.config.allowed_repos.as_ref() {
+                Some(set) => set.contains(&src.repo_id),
+                None => src.repo_id == self.config.default_repo_id,
+            };
+            if !repo_ok {
+                return Err(MindfallError::Authorization(format!(
+                    "KV page {} source {} repo {} not authorized for runtime turn",
+                    page.page_ref, src.page_ref, src.repo_id
+                )));
+            }
+            let rec = self
+                .store
+                .get_memory_at(src.memory_id, Some(snapshot))?
+                .ok_or_else(|| {
+                    MindfallError::Authorization(format!(
+                        "KV page {} memory_id={} missing or hidden at turn snapshot",
+                        page.page_ref, src.memory_id
+                    ))
+                })?;
+            if rec.state != "active"
+                || rec.tenant_id != self.config.tenant_id
+                || rec.repo_id != src.repo_id
+                || rec.valid_from_ts != src.valid_from_ts
+                || rec.valid_to_ts != src.valid_to_ts
+                || frozen_read_ts < rec.valid_from_ts
+                || frozen_read_ts > rec.valid_to_ts
+            {
+                return Err(MindfallError::Authorization(format!(
+                    "KV page {} memory_id={} stale or mismatched against turn snapshot (state={}, range=[{}, {}], read_ts={frozen_read_ts})",
+                    page.page_ref,
+                    src.memory_id,
+                    rec.state,
+                    rec.valid_from_ts,
+                    rec.valid_to_ts
+                )));
+            }
+            if invalidated_ids.contains(&src.memory_id) {
+                return Err(MindfallError::Authorization(format!(
+                    "KV page {} memory_id={} has pending KV invalidation receipt",
+                    page.page_ref, src.memory_id
+                )));
+            }
+            records.push(rec);
         }
-        Ok(rec)
+        Ok(records)
     }
 
     fn authorize_and_stage_kv_page(
@@ -3119,7 +3149,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         session_arc: &Arc<std::sync::Mutex<crate::memory_page::MongrelKvPageSession>>,
         snapshot: mongreldb_core::Snapshot,
         frozen_read_ts: i64,
-    ) -> Result<Option<crate::store::MemoryRecord>> {
+    ) -> Result<Vec<crate::store::MemoryRecord>> {
         {
             let sess = session_arc
                 .lock()
@@ -3134,11 +3164,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 true,
             )?;
         }
-        let rec = self.verify_kv_page_against_snapshot(page, snapshot, frozen_read_ts)?;
+        let recs = self.verify_kv_page_against_snapshot(page, snapshot, frozen_read_ts)?;
         if self.backend.inject_mongrel_kv_page(page)? {
-            Ok(Some(rec))
+            Ok(recs)
         } else {
-            Ok(None)
+            Ok(Vec::new())
         }
     }
 
@@ -3150,6 +3180,14 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         snapshot: mongreldb_core::Snapshot,
         frozen_read_ts: i64,
     ) -> Result<Option<crate::memory_page::PreparedKvPage>> {
+        if self.config.strict_kv_fingerprints
+            && (self.kv_expected_model_fp.is_none() || self.kv_expected_tokenizer_fp.is_none())
+        {
+            return Err(MindfallError::Authorization(
+                "strict_kv_fingerprints requires explicit expected model and tokenizer fingerprints"
+                    .into(),
+            ));
+        }
         let mut refs: Vec<String> = page_store.list_manifest_refs()?.into_iter().collect();
         refs.sort();
         if let Some(ref target_ref) = self.kv_page_ref {
@@ -3162,6 +3200,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             return Ok(None);
         }
 
+        let retrieval_query = extract_last_user_query_for_retrieval(prompt);
         let rank_by_memory_id: Option<std::collections::HashMap<i64, usize>> =
             if self.kv_page_ref.is_some() {
                 None
@@ -3178,7 +3217,6 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     Some(_) => None,
                     None => Some(self.config.default_repo_id),
                 };
-                let retrieval_query = extract_last_user_query_for_retrieval(prompt);
                 let dense = self.embedder.as_ref().and_then(|p| {
                     let ctrl = ExecutionControl::new(None);
                     p.embed(EmbeddingRequest {
@@ -3264,8 +3302,27 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 .then_with(|| a.0.cmp(&b.0))
         });
 
+        let single_page_mode =
+            self.kv_page_ref.is_some() || self.config.kv_max_superpage_pages <= 1;
+        let max_pages = if single_page_mode {
+            1
+        } else {
+            self.config.kv_max_superpage_pages
+        };
         let mut first_err: Option<MindfallError> = None;
+        let mut selected: Vec<crate::memory_page::PreparedKvPage> = Vec::new();
+        let mut selected_memory_ids = HashSet::new();
+        let mut running_tokens = 0u32;
+        let mut ref_layer_quants: Option<Vec<(u16, Option<crate::memory_page::KvQuantKind>, u16)>> =
+            None;
+
         for (page_ref, manifest) in candidates {
+            if selected.len() >= max_pages {
+                break;
+            }
+            if !single_page_mode && selected_memory_ids.contains(&manifest.memory_id) {
+                continue;
+            }
             let Some(scope) = Self::infer_mongrel_kv_scope_from_layer_set(&manifest.layer_set)
             else {
                 if first_err.is_none() {
@@ -3326,7 +3383,71 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             match prep_res {
                 Ok(page) => {
                     match self.verify_kv_page_against_snapshot(&page, snapshot, frozen_read_ts) {
-                        Ok(_) => return Ok(Some(page)),
+                        Ok(_) => {
+                            if single_page_mode {
+                                return Ok(Some(page));
+                            }
+                            if let Some(first) = selected.first() {
+                                if page.scope != first.scope
+                                    || page.quant_label != first.quant_label
+                                {
+                                    continue;
+                                }
+                                let Ok(blob) = crate::memory_page::decode_mongrel_kv_blob(
+                                    page.raw_mongrel_kv_bytes(),
+                                ) else {
+                                    continue;
+                                };
+                                let lq: Vec<(u16, Option<crate::memory_page::KvQuantKind>, u16)> =
+                                    blob.layers
+                                        .iter()
+                                        .map(|l| (l.layer_id, l.quant, l.head_dim))
+                                        .collect();
+                                if ref_layer_quants.as_deref() != Some(lq.as_slice()) {
+                                    continue;
+                                }
+                                let Some(next_total) = running_tokens.checked_add(page.n_tokens)
+                                else {
+                                    continue;
+                                };
+                                if next_total > self.config.kv_superpage_max_tokens {
+                                    continue;
+                                }
+                                running_tokens = next_total;
+                                selected_memory_ids.insert(page.memory_id());
+                                selected.push(page);
+                            } else {
+                                if page.n_tokens > self.config.kv_superpage_max_tokens {
+                                    if first_err.is_none() {
+                                        first_err = Some(MindfallError::Validation(format!(
+                                            "KV page {} token count {} exceeds kv_superpage_max_tokens {}",
+                                            page.page_ref, page.n_tokens, self.config.kv_superpage_max_tokens
+                                        )));
+                                    }
+                                    continue;
+                                }
+                                let has_local_layers = page.scope.layer_ids().iter().any(|&lid| {
+                                    !crate::kv_economics::MongrelKvScope::is_global_layer(lid)
+                                });
+                                if has_local_layers {
+                                    // Local sliding-window scopes stay single-page (fail-safe fallback).
+                                    return Ok(Some(page));
+                                }
+                                if let Ok(blob) = crate::memory_page::decode_mongrel_kv_blob(
+                                    page.raw_mongrel_kv_bytes(),
+                                ) {
+                                    ref_layer_quants = Some(
+                                        blob.layers
+                                            .iter()
+                                            .map(|l| (l.layer_id, l.quant, l.head_dim))
+                                            .collect(),
+                                    );
+                                }
+                                running_tokens = page.n_tokens;
+                                selected_memory_ids.insert(page.memory_id());
+                                selected.push(page);
+                            }
+                        }
                         Err(e) => {
                             if first_err.is_none() {
                                 first_err = Some(e);
@@ -3341,10 +3462,36 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 }
             }
         }
-        if let Some(err) = first_err {
-            return Err(err);
+        if selected.is_empty() {
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            return Ok(None);
         }
-        Ok(None)
+        if selected.len() == 1 {
+            return Ok(Some(selected.remove(0)));
+        }
+        let eff_order =
+            crate::protocol::resolve_effective_pack_order(self.config.pack_order, retrieval_query);
+        let ordered = crate::protocol::reorder_hits(&selected, eff_order);
+        let compose_res = {
+            let sess = session_arc
+                .lock()
+                .map_err(|_| MindfallError::Runtime("kv_page_session mutex poisoned".into()))?;
+            sess.compose_superpage(&ordered, self.config.kv_superpage_max_tokens)
+        };
+        match compose_res {
+            Ok(superpage) => Ok(Some(superpage)),
+            Err(MindfallError::Validation(msg))
+                if msg.contains("exceeds session decoded cache cap") =>
+            {
+                eprintln!(
+                    "[mindfall] warning: KV superpage exceeds session decoded cache cap; falling back to top-1 page: {msg}"
+                );
+                Ok(Some(selected.remove(0)))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn run_turn_with_kv_page_and_hints_inner(
@@ -3481,31 +3628,33 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 .set_tenant_id(format!("mf_t{}", self.config.tenant_id));
         }
         let mut injected_latent_kv = false;
-        let mut injected_kv_record: Option<crate::store::MemoryRecord> = None;
+        let mut injected_kv_records: Vec<crate::store::MemoryRecord> = Vec::new();
         if let Some(session_arc) = self.kv_page_session.clone() {
             // Discover capabilities lazily before checking MongrelKV support so a fresh
             // TriPiBackend injects on Turn 1 without manual pre-discovery (Codex R21-P2-01).
             self.backend.ensure_capabilities_discovered();
             if self.backend.supports_mongrel_kv_v2() {
                 if let Some(page) = prepared_page {
-                    if let Some(rec) = self.authorize_and_stage_kv_page(
+                    let recs = self.authorize_and_stage_kv_page(
                         page,
                         &session_arc,
                         turn_snapshot.snapshot(),
                         frozen_read_ts,
-                    )? {
+                    )?;
+                    if !recs.is_empty() {
                         injected_latent_kv = true;
-                        injected_kv_record = Some(rec);
+                        injected_kv_records = recs;
                     }
                 } else if let Some(page) = self.active_kv_page.clone() {
-                    if let Some(rec) = self.authorize_and_stage_kv_page(
+                    let recs = self.authorize_and_stage_kv_page(
                         &page,
                         &session_arc,
                         turn_snapshot.snapshot(),
                         frozen_read_ts,
-                    )? {
+                    )?;
+                    if !recs.is_empty() {
                         injected_latent_kv = true;
-                        injected_kv_record = Some(rec);
+                        injected_kv_records = recs;
                     }
                 } else if let Some(page_store) = self.kv_page_store.clone() {
                     match self.resolve_kv_page_from_store(
@@ -3516,14 +3665,15 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                         frozen_read_ts,
                     ) {
                         Ok(Some(page)) => {
-                            if let Some(rec) = self.authorize_and_stage_kv_page(
+                            let recs = self.authorize_and_stage_kv_page(
                                 &page,
                                 &session_arc,
                                 turn_snapshot.snapshot(),
                                 frozen_read_ts,
-                            )? {
+                            )?;
+                            if !recs.is_empty() {
                                 injected_latent_kv = true;
-                                injected_kv_record = Some(rec);
+                                injected_kv_records = recs;
                             }
                         }
                         Ok(None) => {}
@@ -3547,22 +3697,26 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let turn_id = format!("rt-{}-{}-{}", std::process::id(), turn_seq, frozen_read_ts);
         let turn_op_ordinal = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let mut evidence_map = TurnEvidenceMap::new();
-        // Register the verified latent MongrelKV record so citation/attribution/verification
-        // recognize `[mem:<id>]` citations and auto-extract literal hints when caller omits them.
-        if let Some(rec) = injected_kv_record {
-            evidence_map.register_hits(&[crate::protocol::CitedHit {
-                id: rec.id,
-                repo_id: rec.repo_id,
-                state: rec.state,
-                memory_kind: rec.memory_kind,
-                symbol_path: rec.symbol_path,
-                valid_from_ts: rec.valid_from_ts,
-                valid_to_ts: rec.valid_to_ts,
-                score: 1.0,
-                content: rec.content,
-                neighbors: Vec::new(),
-                graph_summary: None,
-            }]);
+        // Register all verified latent MongrelKV records so citation/attribution/verification
+        // recognize `[mem:<id>]` citations and auto-extract literal hints across composed pages.
+        if !injected_kv_records.is_empty() {
+            let hits: Vec<crate::protocol::CitedHit> = injected_kv_records
+                .into_iter()
+                .map(|rec| crate::protocol::CitedHit {
+                    id: rec.id,
+                    repo_id: rec.repo_id,
+                    state: rec.state,
+                    memory_kind: rec.memory_kind,
+                    symbol_path: rec.symbol_path,
+                    valid_from_ts: rec.valid_from_ts,
+                    valid_to_ts: rec.valid_to_ts,
+                    score: 1.0,
+                    content: rec.content,
+                    neighbors: Vec::new(),
+                    graph_summary: None,
+                })
+                .collect();
+            evidence_map.register_hits(&hits);
         }
         let last_user_query = extract_last_user_query_for_retrieval(prompt);
         let has_write_intent =

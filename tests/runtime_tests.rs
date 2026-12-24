@@ -7549,3 +7549,531 @@ fn strict_write_intent_uses_latest_user_turn_not_stale_history() {
         out.events[0]
     );
 }
+
+#[test]
+fn resolve_kv_page_from_store_composes_multipages_with_pack_order_and_registers_all_citations() {
+    use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
+    use mindfall::memory_page::{
+        encode_mongrel_kv_blob_v2, quantize_tensor_to_mongrel_kv, sha256_bytes_hex, KvQuantKind,
+        MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob, MongrelKvPageBlob,
+        MongrelKvPageSession, PagePayload,
+    };
+    use mindfall::protocol::HitPackOrder;
+    use mindfall::store::MemoryInput;
+    use mindfall::working_set::WorkingSetBudget;
+    use mongreldb_core::EmbeddingProvider;
+    use sha2::{Digest, Sha256};
+
+    let combined_checksum = |raw: &[u8], wire: &[u8]| -> String {
+        let mut h = Sha256::new();
+        h.update(raw);
+        h.update([0x01]);
+        h.update(wire);
+        let mut s = String::with_capacity(64);
+        for b in h.finalize() {
+            s.push_str(&format!("{b:02x}"));
+        }
+        s
+    };
+
+    struct CaptureSuperpageBackend {
+        inner: ScriptedLlamaBackend,
+        last_source_ids: Vec<i64>,
+        last_n_tokens: u32,
+        inject_calls: usize,
+    }
+
+    impl LlamaBackend for CaptureSuperpageBackend {
+        fn tokenize(&self, text: &str, add_special: bool) -> mindfall::Result<Vec<i32>> {
+            self.inner.tokenize(text, add_special)
+        }
+        fn detokenize(&self, token: i32) -> mindfall::Result<String> {
+            self.inner.detokenize(token)
+        }
+        fn ingest_tokens(&mut self, tokens: &[i32]) -> mindfall::Result<()> {
+            self.inner.ingest_tokens(tokens)
+        }
+        fn sample_next_token(&mut self) -> mindfall::Result<Option<i32>> {
+            self.inner.sample_next_token()
+        }
+        fn kv_position(&self) -> usize {
+            self.inner.kv_position()
+        }
+        fn reset_kv(&mut self) -> mindfall::Result<()> {
+            self.inner.reset_kv()
+        }
+        fn supports_mongrel_kv_v2(&self) -> bool {
+            true
+        }
+        fn inject_mongrel_kv_page(
+            &mut self,
+            page: &mindfall::memory_page::PreparedKvPage,
+        ) -> mindfall::Result<bool> {
+            self.last_source_ids = page.sources().iter().map(|s| s.memory_id).collect();
+            self.last_n_tokens = page.n_tokens;
+            self.inject_calls += 1;
+            Ok(true)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path().join("db"), 64).unwrap());
+    let embedder: Arc<dyn EmbeddingProvider> = Arc::new(HashEmbeddingProvider::new(64));
+    let page_store = Arc::new(MemoryPageStore::open(dir.path().join("pages")).unwrap());
+    let scope = MongrelKvScope::Fa5To23GlobalOnly;
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+
+    for (id, n_tok, content) in [
+        (1i64, 2u32, "quantum lemma proof alpha theorem sigma bound"),
+        (2i64, 3u32, "quantum lemma proof beta theorem bound"),
+        (3i64, 4u32, "quantum lemma proof gamma theorem"),
+    ] {
+        store
+            .insert_memory(&MemoryInput {
+                id,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "doc".into(),
+                origin_lineage_id: id,
+                symbol_path: format!("super/{id}"),
+                content: content.into(),
+                dense_vec: None,
+                sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms(content, 1.0),
+                valid_from_ts: 1,
+                valid_to_ts: 10_000,
+                ingested_at: 100 + id,
+                superseded_by: None,
+                trust_ring: Default::default(),
+            })
+            .unwrap();
+        let layers: Vec<MongrelKvLayerBlob> = scope
+            .layer_ids()
+            .iter()
+            .map(|&lid| {
+                let n_el = (n_tok as usize) * geom.global_nkv * geom.global_head_dim;
+                let vals: Vec<f32> = (0..n_el)
+                    .map(|i| (((i + id as usize) % 13) as f32 - 6.0) * 0.04)
+                    .collect();
+                let lq = if lid == 23 {
+                    KvQuantKind::Int8Group32
+                } else {
+                    KvQuantKind::Int4Group32
+                };
+                let (k_data, k_scales_f16) = quantize_tensor_to_mongrel_kv(&vals, lq).unwrap();
+                let (v_data, v_scales_f16) = quantize_tensor_to_mongrel_kv(&vals, lq).unwrap();
+                MongrelKvLayerBlob {
+                    layer_id: lid,
+                    head_dim: geom.global_head_dim as u16,
+                    is_global: true,
+                    quant: Some(lq),
+                    k_data,
+                    k_scales_f16,
+                    v_data,
+                    v_scales_f16,
+                }
+            })
+            .collect();
+        let blob = MongrelKvPageBlob {
+            scope,
+            quant: KvQuantKind::Int8Group32,
+            group_size: 0,
+            n_tokens: n_tok,
+            n_kv_heads: geom.global_nkv as u16,
+            is_mixed_v2: true,
+            layers,
+        };
+        let wire = encode_mongrel_kv_blob_v2(&blob).unwrap();
+        let raw = content.as_bytes().to_vec();
+        let pref = format!("sp_rt_{id}");
+        let manifest = MemoryPageManifest {
+            memory_id: id,
+            revision_id: 1,
+            parent_id: None,
+            lineage_id: id,
+            principal_scope: (1, 1),
+            policy_generation: 2,
+            transaction_generation: 1,
+            valid_from_ts: 1,
+            valid_to_ts: 10_000,
+            content_hash: sha256_bytes_hex(&raw),
+            source_byte_ranges: vec![(0, raw.len())],
+            tokenizer_fingerprint: "tok-sp-1".into(),
+            token_ids: vec![1; n_tok as usize],
+            byte_token_map: vec![],
+            embedder_fingerprint: "emb-sp-1".into(),
+            representation_kind: "mongrel_kv".into(),
+            model_fingerprint: "model-sp-1".into(),
+            adapter_fingerprint: None,
+            layer_set: scope.layer_ids().to_vec(),
+            shape: vec![scope.layer_ids().len(), n_tok as usize, geom.global_nkv],
+            dtype: "mixed_v2".into(),
+            quantization: "mixed_v2".into(),
+            position_contract: "abs_rope_sw512".into(),
+            payload_reference: pref,
+            checksum: combined_checksum(&raw, &wire),
+            manifest_hmac_hex: None,
+        };
+        page_store
+            .stage_and_publish(
+                &manifest,
+                &PagePayload {
+                    raw_bytes: raw,
+                    latent_blob: Some(wire),
+                },
+            )
+            .unwrap();
+    }
+
+    let make_session = || {
+        Arc::new(std::sync::Mutex::new(MongrelKvPageSession::new(
+            WorkingSetBudget {
+                max_bytes: 64 * 1024 * 1024,
+                max_entries: 16,
+            },
+            128,
+            1_000_000.0,
+        )))
+    };
+
+    // 1. Forward pack order preserves retrieval rank order and registers all 3 citations.
+    let script = "Answer synthesized from [mem:1] [mem:2] [mem:3].";
+    let mut rt_fwd = MindfallRuntime::new(
+        Arc::clone(&store),
+        CaptureSuperpageBackend {
+            inner: ScriptedLlamaBackend::from_script(script),
+            last_source_ids: Vec::new(),
+            last_n_tokens: 0,
+            inject_calls: 0,
+        },
+        Some(Arc::clone(&embedder)),
+        RuntimeConfig {
+            now_ns: 500,
+            pack_order: HitPackOrder::Forward,
+            strict_kv_fingerprints: true,
+            kv_max_superpage_pages: 8,
+            kv_superpage_max_tokens: 64,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(make_session()))
+    .with_kv_page_store(Some(Arc::clone(&page_store)))
+    .with_kv_expected_fingerprints(Some("tok-sp-1".into()), Some("model-sp-1".into()), None);
+    let out_fwd = rt_fwd
+        .run_turn("<|turn>user\nquantum lemma proof theorem<turn|>\n<|turn>model\n")
+        .unwrap();
+    let fwd_ids = rt_fwd.backend().last_source_ids.clone();
+    assert_eq!(fwd_ids.len(), 3, "expected 3 composed pages");
+    assert_eq!(rt_fwd.backend().last_n_tokens, 9);
+    let audit = out_fwd.citation_trie_audit.as_ref().unwrap();
+    assert_eq!(
+        audit.valid_citations.len(),
+        3,
+        "all 3 [mem:ID] citations must be registered: {audit:?}"
+    );
+    assert!(
+        audit.unauthorized_citations.is_empty() && audit.malformed_count == 0,
+        "zero unauthorized/malformed citations expected: {audit:?}"
+    );
+
+    // 2. UShape reorders [r0, r1, r2] -> [r1, r2, r0].
+    let mut rt_u = MindfallRuntime::new(
+        Arc::clone(&store),
+        CaptureSuperpageBackend {
+            inner: ScriptedLlamaBackend::from_script(script),
+            last_source_ids: Vec::new(),
+            last_n_tokens: 0,
+            inject_calls: 0,
+        },
+        Some(Arc::clone(&embedder)),
+        RuntimeConfig {
+            now_ns: 500,
+            pack_order: HitPackOrder::UShape,
+            strict_kv_fingerprints: true,
+            kv_max_superpage_pages: 8,
+            kv_superpage_max_tokens: 64,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(make_session()))
+    .with_kv_page_store(Some(Arc::clone(&page_store)))
+    .with_kv_expected_fingerprints(Some("tok-sp-1".into()), Some("model-sp-1".into()), None);
+    let _ = rt_u
+        .run_turn("<|turn>user\nquantum lemma proof theorem<turn|>\n<|turn>model\n")
+        .unwrap();
+    assert_eq!(
+        rt_u.backend().last_source_ids,
+        vec![fwd_ids[1], fwd_ids[2], fwd_ids[0]]
+    );
+
+    // 3. AutoSyntax chooses UShape for theorem prose and Forward for code syntax.
+    let mut rt_auto = MindfallRuntime::new(
+        Arc::clone(&store),
+        CaptureSuperpageBackend {
+            inner: ScriptedLlamaBackend::from_script(script),
+            last_source_ids: Vec::new(),
+            last_n_tokens: 0,
+            inject_calls: 0,
+        },
+        Some(Arc::clone(&embedder)),
+        RuntimeConfig {
+            now_ns: 500,
+            pack_order: HitPackOrder::AutoSyntax,
+            strict_kv_fingerprints: true,
+            kv_max_superpage_pages: 8,
+            kv_superpage_max_tokens: 64,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(make_session()))
+    .with_kv_page_store(Some(Arc::clone(&page_store)))
+    .with_kv_expected_fingerprints(Some("tok-sp-1".into()), Some("model-sp-1".into()), None);
+    let _ = rt_auto
+        .run_turn(
+            "<|turn>user\nExplain the quantum lemma proof theorem bound<turn|>\n<|turn>model\n",
+        )
+        .unwrap();
+    assert_eq!(
+        rt_auto.backend().last_source_ids,
+        vec![fwd_ids[1], fwd_ids[2], fwd_ids[0]]
+    );
+
+    // 4. Retiring memory #2 excludes it cleanly from composed superpage (zero leakage).
+    store.retire_memory(2, 600).unwrap();
+    let mut rt_ret = MindfallRuntime::new(
+        Arc::clone(&store),
+        CaptureSuperpageBackend {
+            inner: ScriptedLlamaBackend::from_script("From [mem:1] and [mem:3]."),
+            last_source_ids: Vec::new(),
+            last_n_tokens: 0,
+            inject_calls: 0,
+        },
+        Some(Arc::clone(&embedder)),
+        RuntimeConfig {
+            now_ns: 700,
+            pack_order: HitPackOrder::Forward,
+            strict_kv_fingerprints: true,
+            kv_max_superpage_pages: 8,
+            kv_superpage_max_tokens: 64,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(make_session()))
+    .with_kv_page_store(Some(Arc::clone(&page_store)))
+    .with_kv_expected_fingerprints(Some("tok-sp-1".into()), Some("model-sp-1".into()), None);
+    let _ = rt_ret
+        .run_turn("<|turn>user\nquantum lemma proof theorem<turn|>\n<|turn>model\n")
+        .unwrap();
+    assert_eq!(rt_ret.backend().last_source_ids.len(), 2);
+    assert!(!rt_ret.backend().last_source_ids.contains(&2));
+}
+
+#[test]
+fn strict_kv_fingerprints_fails_closed_without_explicit_expected_fps() {
+    use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
+    use mindfall::memory_page::{
+        encode_mongrel_kv_blob_v2, quantize_tensor_to_mongrel_kv, sha256_bytes_hex, KvQuantKind,
+        MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob, MongrelKvPageBlob,
+        MongrelKvPageSession, PagePayload,
+    };
+    use mindfall::store::MemoryInput;
+    use mindfall::working_set::WorkingSetBudget;
+    use mongreldb_core::EmbeddingProvider;
+    use sha2::{Digest, Sha256};
+
+    let combined_checksum = |raw: &[u8], wire: &[u8]| -> String {
+        let mut h = Sha256::new();
+        h.update(raw);
+        h.update([0x01]);
+        h.update(wire);
+        let mut s = String::with_capacity(64);
+        for b in h.finalize() {
+            s.push_str(&format!("{b:02x}"));
+        }
+        s
+    };
+
+    struct SimpleKvBackend {
+        inner: ScriptedLlamaBackend,
+        inject_calls: usize,
+    }
+    impl LlamaBackend for SimpleKvBackend {
+        fn tokenize(&self, text: &str, add_special: bool) -> mindfall::Result<Vec<i32>> {
+            self.inner.tokenize(text, add_special)
+        }
+        fn detokenize(&self, token: i32) -> mindfall::Result<String> {
+            self.inner.detokenize(token)
+        }
+        fn ingest_tokens(&mut self, tokens: &[i32]) -> mindfall::Result<()> {
+            self.inner.ingest_tokens(tokens)
+        }
+        fn sample_next_token(&mut self) -> mindfall::Result<Option<i32>> {
+            self.inner.sample_next_token()
+        }
+        fn kv_position(&self) -> usize {
+            self.inner.kv_position()
+        }
+        fn reset_kv(&mut self) -> mindfall::Result<()> {
+            self.inner.reset_kv()
+        }
+        fn supports_mongrel_kv_v2(&self) -> bool {
+            true
+        }
+        fn inject_mongrel_kv_page(
+            &mut self,
+            _page: &mindfall::memory_page::PreparedKvPage,
+        ) -> mindfall::Result<bool> {
+            self.inject_calls += 1;
+            Ok(true)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path().join("db"), 64).unwrap());
+    let embedder: Arc<dyn EmbeddingProvider> = Arc::new(HashEmbeddingProvider::new(64));
+    let page_store = Arc::new(MemoryPageStore::open(dir.path().join("pages")).unwrap());
+    store
+        .insert_memory(&MemoryInput {
+            id: 1,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "doc".into(),
+            origin_lineage_id: 1,
+            symbol_path: "strict/1".into(),
+            content: "strict fingerprint cobalt beacon".into(),
+            dense_vec: None,
+            sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms(
+                "strict fingerprint cobalt beacon",
+                1.0,
+            ),
+            valid_from_ts: 1,
+            valid_to_ts: 10_000,
+            ingested_at: 100,
+            superseded_by: None,
+            trust_ring: Default::default(),
+        })
+        .unwrap();
+    let scope = MongrelKvScope::Fa5To23GlobalOnly;
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    let n_el = 2usize * geom.global_nkv * geom.global_head_dim;
+    let vals = vec![0.1f32; n_el];
+    let layers: Vec<MongrelKvLayerBlob> = scope
+        .layer_ids()
+        .iter()
+        .map(|&lid| {
+            let (kd, ks) = quantize_tensor_to_mongrel_kv(&vals, KvQuantKind::Int8Group32).unwrap();
+            let (vd, vs) = quantize_tensor_to_mongrel_kv(&vals, KvQuantKind::Int8Group32).unwrap();
+            MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim: geom.global_head_dim as u16,
+                is_global: true,
+                quant: Some(KvQuantKind::Int8Group32),
+                k_data: kd,
+                k_scales_f16: ks,
+                v_data: vd,
+                v_scales_f16: vs,
+            }
+        })
+        .collect();
+    let wire = encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+        scope,
+        quant: KvQuantKind::Int8Group32,
+        group_size: 0,
+        n_tokens: 2,
+        n_kv_heads: geom.global_nkv as u16,
+        is_mixed_v2: true,
+        layers,
+    })
+    .unwrap();
+    let raw = b"strict fingerprint cobalt beacon".to_vec();
+    page_store
+        .stage_and_publish(
+            &MemoryPageManifest {
+                memory_id: 1,
+                revision_id: 1,
+                parent_id: None,
+                lineage_id: 1,
+                principal_scope: (1, 1),
+                policy_generation: 1,
+                transaction_generation: 1,
+                valid_from_ts: 1,
+                valid_to_ts: 10_000,
+                content_hash: sha256_bytes_hex(&raw),
+                source_byte_ranges: vec![(0, raw.len())],
+                tokenizer_fingerprint: "exp-tok".into(),
+                token_ids: vec![1, 2],
+                byte_token_map: vec![],
+                embedder_fingerprint: "emb-strict".into(),
+                representation_kind: "mongrel_kv".into(),
+                model_fingerprint: "exp-model".into(),
+                adapter_fingerprint: None,
+                layer_set: scope.layer_ids().to_vec(),
+                shape: vec![scope.layer_ids().len(), 2, geom.global_nkv],
+                dtype: "mixed_v2".into(),
+                quantization: "mixed_v2".into(),
+                position_contract: "abs_rope_sw512".into(),
+                payload_reference: "strict_p1".into(),
+                checksum: combined_checksum(&raw, &wire),
+                manifest_hmac_hex: None,
+            },
+            &PagePayload {
+                raw_bytes: raw,
+                latent_blob: Some(wire),
+            },
+        )
+        .unwrap();
+
+    let sess = Arc::new(std::sync::Mutex::new(MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 32 * 1024 * 1024,
+            max_entries: 8,
+        },
+        128,
+        1_000_000.0,
+    )));
+
+    // Missing expected fps fails closed when strict_kv_fingerprints is enabled.
+    let mut rt_missing = MindfallRuntime::new(
+        Arc::clone(&store),
+        SimpleKvBackend {
+            inner: ScriptedLlamaBackend::from_script("ok"),
+            inject_calls: 0,
+        },
+        Some(Arc::clone(&embedder)),
+        RuntimeConfig {
+            now_ns: 500,
+            strict_kv_fingerprints: true,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(Arc::clone(&sess)))
+    .with_kv_page_store(Some(Arc::clone(&page_store)));
+    let err = rt_missing
+        .run_turn("<|turn>user\ncobalt beacon<turn|>\n<|turn>model\n")
+        .unwrap_err();
+    assert!(matches!(err, mindfall::MindfallError::Authorization(_)));
+    assert_eq!(rt_missing.backend().inject_calls, 0);
+
+    // Explicit matching fps succeeds.
+    let mut rt_ok = MindfallRuntime::new(
+        Arc::clone(&store),
+        SimpleKvBackend {
+            inner: ScriptedLlamaBackend::from_script("ok [mem:1]"),
+            inject_calls: 0,
+        },
+        Some(embedder),
+        RuntimeConfig {
+            now_ns: 500,
+            strict_kv_fingerprints: true,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(sess))
+    .with_kv_page_store(Some(page_store))
+    .with_kv_expected_fingerprints(Some("exp-tok".into()), Some("exp-model".into()), None);
+    rt_ok
+        .run_turn("<|turn>user\ncobalt beacon<turn|>\n<|turn>model\n")
+        .unwrap();
+    assert_eq!(rt_ok.backend().inject_calls, 1);
+}
