@@ -386,6 +386,18 @@ def _is_odd_rank_cited_example(doc_txt: str, answer: str) -> bool:
     return any((idx % 2 == 1) and (bid in cited) for idx, (bid, _) in enumerate(blocks))
 
 
+def _is_symbol_substring_collision(cand: str, ref_syms: Sequence[str]) -> bool:
+    """Return True if `cand` is a case-insensitive substring or superstring of any ref symbol."""
+    cl = cand.lower()
+    for rs in ref_syms:
+        rl = str(rs or "").lower()
+        if not rl:
+            continue
+        if cl in rl or rl in cl:
+            return True
+    return False
+
+
 def _extract_slot0_distractor_literals(
     doc_txt: str,
     answer: str,
@@ -393,8 +405,10 @@ def _extract_slot0_distractor_literals(
 ) -> List[str]:
     """Extract distinctive literal tokens from slot-0 when gold cited block is NOT slot 0.
 
-    Returns identifiers / >=4-digit numerics appearing in the slot-0 block body that are
-    absent from both the answer text and any cited block body (zero false penalties).
+    Returns identifiers / >=4-digit numerics appearing in the slot-0 block body that:
+    - are absent from both the answer text and any cited block body,
+    - have zero substring/superstring collision with any gold or answer symbol, and
+    - are ranked by `(slot0_exclusive_vs_other_blocks, len(tok), tok)` rather than alphabetically.
     """
     blocks = _split_mem_result_blocks(doc_txt)
     if len(blocks) < 2:
@@ -407,20 +421,102 @@ def _extract_slot0_distractor_literals(
     if slot0_id in cited:
         return []
     gold_bodies = "\n".join(blk for bid, blk in blocks if bid in cited)
+    other_bodies = "\n".join(blk for _idx, (bid, blk) in enumerate(blocks[1:]) if bid not in cited)
     ans_syms = set(extract_expected_symbols(ans_str)) | set(_NUMERIC_LITERAL_RE.findall(ans_str))
     gold_syms = set(extract_expected_symbols(gold_bodies)) | set(_NUMERIC_LITERAL_RE.findall(gold_bodies))
+    other_syms = set(extract_expected_symbols(other_bodies)) | set(_NUMERIC_LITERAL_RE.findall(other_bodies))
+    protected_syms = list(ans_syms | gold_syms)
     slot0_body = re.sub(r"^\[mem:[^\]]+\]\s*|\s*\[/mem:[^\]]+\]$", "", slot0_blk)
-    cands = sorted(set(extract_expected_symbols(slot0_body)) | set(_NUMERIC_LITERAL_RE.findall(slot0_body)))
+    raw_cands = set(extract_expected_symbols(slot0_body)) | set(_NUMERIC_LITERAL_RE.findall(slot0_body))
+    ans_lower = ans_str.lower()
+    ranked_cands = sorted(
+        raw_cands,
+        key=lambda t: (0 if t not in other_syms else 1, -len(t), t),
+    )
     out: List[str] = []
-    for tok in cands:
+    for tok in ranked_cands:
         if len(tok) < 4 or tok in cited or tok in ans_syms or tok in gold_syms:
             continue
-        if tok in ans_str:
+        if tok in ans_str or tok.lower() in ans_lower:
+            continue
+        if _is_symbol_substring_collision(tok, protected_syms):
             continue
         out.append(tok)
         if len(out) >= max_literals:
             break
     return out
+
+
+def _extract_within_gold_sibling_literals(
+    doc_txt: str,
+    answer: str,
+    max_literals: int = 8,
+) -> List[str]:
+    """Extract non-answer sibling identifiers/numerics from the cited gold block(s) itself.
+
+    Targets Mechanism B (right chunk cited, wrong sibling/tail literal copied instead of
+    the requested header symbol). Strictly guards against substring/superstring collisions
+    with any answer symbol.
+    """
+    blocks = _split_mem_result_blocks(doc_txt)
+    if not blocks:
+        return []
+    ans_str = str(answer or "")
+    cited = set(_MEM_CITE_ID_RE.findall(ans_str))
+    if not cited:
+        return []
+    gold_bodies = "\n".join(
+        re.sub(r"^\[mem:[^\]]+\]\s*|\s*\[/mem:[^\]]+\]$", "", blk)
+        for bid, blk in blocks
+        if bid in cited
+    )
+    if not gold_bodies.strip():
+        return []
+    ans_syms = set(extract_expected_symbols(ans_str)) | set(_NUMERIC_LITERAL_RE.findall(ans_str))
+    if not ans_syms:
+        return []
+    gold_cands = set(extract_expected_symbols(gold_bodies)) | set(_NUMERIC_LITERAL_RE.findall(gold_bodies))
+    ans_lower = ans_str.lower()
+    ranked = sorted(gold_cands, key=lambda t: (-len(t), t))
+    out: List[str] = []
+    for tok in ranked:
+        if len(tok) < 4 or tok in cited or tok in ans_syms:
+            continue
+        if tok in ans_str or tok.lower() in ans_lower:
+            continue
+        if _is_symbol_substring_collision(tok, list(ans_syms)):
+            continue
+        out.append(tok)
+        if len(out) >= max_literals:
+            break
+    return out
+
+
+def _extract_slot0_cite_decoy_target(
+    doc_txt: str,
+    answer: str,
+) -> Optional[Tuple[int, int, str, str]]:
+    """When answer leads with `[mem:{gold_id}]` and `slot0_id` is an uncited decoy,
+    return `(id_char_start, id_char_end, gold_id, slot0_id)` so citation UL penalizes
+    ONLY the decoy-specific ID digit tokens (never the shared `[mem:` prefix).
+    """
+    blocks = _split_mem_result_blocks(doc_txt)
+    if len(blocks) < 2:
+        return None
+    ans_str = str(answer or "")
+    cited = set(_MEM_CITE_ID_RE.findall(ans_str))
+    if not cited:
+        return None
+    slot0_id = str(blocks[0][0])
+    if slot0_id in cited:
+        return None
+    m = re.match(r"^\s*\[mem:(\d+)\]", ans_str)
+    if not m:
+        return None
+    gold_id = m.group(1)
+    if gold_id == slot0_id:
+        return None
+    return (int(m.start(1)), int(m.end(1)), gold_id, slot0_id)
 
 
 def build_mongrel_kv_sft_examples(
@@ -1891,13 +1987,23 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     short_qa_eos_weight = float(getattr(args, "short_qa_eos_weight", 0.0) or 0.0)
     long_ans_anti_eos_weight = float(getattr(args, "long_ans_anti_eos_weight", 0.0) or 0.0)
     slot0_distractor_ul_weight = float(getattr(args, "slot0_distractor_ul_weight", 0.0) or 0.0)
+    slot0_cite_ul_weight = float(getattr(args, "slot0_cite_ul_weight", 0.0) or 0.0)
+    within_gold_sibling_ul_weight = float(getattr(args, "within_gold_sibling_ul_weight", 0.0) or 0.0)
     distractor_page_dropout_prob = float(getattr(args, "distractor_page_dropout_prob", 0.0) or 0.0)
     text_rag_only = bool(getattr(args, "text_rag_only", False))
     validate_text_rag_only_args(
         text_rag_only,
         contrastive_binding_weight,
         slot0_distractor_ul_weight,
+        slot0_cite_ul_weight=slot0_cite_ul_weight,
+        within_gold_sibling_ul_weight=within_gold_sibling_ul_weight,
     )
+    if text_rag_only:
+        # Neutralize KV-QAT config metadata when running Text-RAG-only control so summary
+        # never advertises quantization that did not run.
+        q_layer_bits_override = {}
+        q_profile_menu = []
+        resolved_q_profiles = {}
     doc_pack_order = str(getattr(args, "doc_pack_order", "forward") or "forward")
     raw_pack_prob = getattr(args, "doc_pack_order_prob", None)
     if doc_pack_order not in ("forward", "u_shape", "mix_3way"):
@@ -1925,6 +2031,19 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         raise ValueError(f"--long-ans-anti-eos-weight must be finite >= 0 (got {long_ans_anti_eos_weight!r})")
     if not math.isfinite(slot0_distractor_ul_weight) or slot0_distractor_ul_weight < 0.0:
         raise ValueError(f"--slot0-distractor-ul-weight must be finite >= 0 (got {slot0_distractor_ul_weight!r})")
+    if not math.isfinite(slot0_cite_ul_weight) or slot0_cite_ul_weight < 0.0:
+        raise ValueError(f"--slot0-cite-ul-weight must be finite >= 0 (got {slot0_cite_ul_weight!r})")
+    if not math.isfinite(within_gold_sibling_ul_weight) or within_gold_sibling_ul_weight < 0.0:
+        raise ValueError(
+            f"--within-gold-sibling-ul-weight must be finite >= 0 (got {within_gold_sibling_ul_weight!r})"
+        )
+    if (slot0_distractor_ul_weight > 0.0 or slot0_cite_ul_weight > 0.0) and doc_pack_order == "forward":
+        print(
+            "[mkv-lora] WARNING: slot0 UL enabled with --doc-pack-order forward (p=0.0): "
+            "block 0 is retrieval rank 0, NOT the u_shape rank-1 decoy. Use --doc-pack-order u_shape.",
+            file=sys.stderr,
+            flush=True,
+        )
     if not math.isfinite(distractor_page_dropout_prob) or not (0.0 <= distractor_page_dropout_prob <= 1.0):
         raise ValueError(f"--distractor-page-dropout-prob must be in [0, 1] (got {distractor_page_dropout_prob!r})")
     if (
@@ -2056,6 +2175,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     short_qa_eos_applied = 0
     long_ans_anti_eos_applied = 0
     slot0_distractor_ul_applied = 0
+    slot0_cite_ul_applied = 0
+    within_gold_sibling_ul_applied = 0
     distractor_dropout_applied = 0
     distractor_blocks_dropped = 0
     doc_pack_order_applied = 0
@@ -2079,6 +2200,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
     rng = random.Random(args.seed + 17)
+    # Independent RNG stream for KV quantization draws so --text-rag-only consumes the
+    # exact same `rng` draws for data/augmentation/anchors as MongrelKV under the same seed.
+    qat_rng = random.Random(int(args.seed) ^ 0x51A7BEEF)
     ex_idx = 0
     step_losses: List[float] = []
     step_kl_losses: List[float] = []
@@ -2283,9 +2407,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 peft_model.train()
                 # Record the exact quantization mode applied to K+ so contrastive K- matches it.
                 doc_kv_quant_mode: Tuple[str, Any] = ("none", None)
-                if args.quantize_kv_prob > 0.0 and rng.random() < args.quantize_kv_prob:
+                if args.quantize_kv_prob > 0.0 and qat_rng.random() < args.quantize_kv_prob:
                     if q_profile_menu:
-                        prof_name, prof_map = rng.choice(q_profile_menu)
+                        prof_name, prof_map = qat_rng.choice(q_profile_menu)
                         doc_kv = quantize_pages_per_layer(
                             doc_kv, scope_layers, default_bits=8, layer_bits_override=prof_map
                         )
@@ -2298,7 +2422,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         doc_kv_quant_mode = ("mixed_explicit", q_layer_bits_override)
                         quantize_kv_bit_counts["mixed_explicit"] += 1
                     else:
-                        q_bits = rng.choice(q_bits_pool)
+                        q_bits = qat_rng.choice(q_bits_pool)
                         doc_kv = _quantize_pages(doc_kv, scope_layers, q_bits)
                         doc_kv_quant_mode = ("bits", q_bits)
                         quantize_kv_bit_counts[f"int{q_bits}"] += 1
@@ -2431,15 +2555,19 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 if slot0_distractor_ul_weight > 0.0 and d_ids and not is_abstain_ex and safe_doc:
                     bad_lits = _extract_slot0_distractor_literals(safe_doc, ex["answer"])
                     if bad_lits:
+                        # Exclude every token ID appearing in ans_ids OR in any copied gold symbol.
+                        protected_tids: set[int] = set(ans_ids)
+                        for gsym in copied_syms:
+                            for gtid in tokenizer(gsym, add_special_tokens=False).input_ids:
+                                protected_tids.add(int(gtid))
                         bad_tids: List[int] = []
                         seen_bt: set[int] = set()
                         for bl in bad_lits:
                             for tid in tokenizer(bl, add_special_tokens=False).input_ids:
                                 itid = int(tid)
-                                if itid not in seen_bt and itid not in eos_ids:
+                                if itid not in seen_bt and itid not in eos_ids and itid not in protected_tids:
                                     seen_bt.add(itid)
                                     bad_tids.append(itid)
-                        bad_tids = [t for t in bad_tids if t not in set(ans_ids)]
                         if bad_tids:
                             start_p = len(q_ids) - 1
                             end_p = min(len(qa_ids) - 1, int(student_logits.shape[1]))
@@ -2458,6 +2586,69 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                 if math.isfinite(float(ul_s0.detach())):
                                     loss = loss + slot0_distractor_ul_weight * ul_s0
                                     slot0_distractor_ul_applied += 1
+                if slot0_cite_ul_weight > 0.0 and d_ids and not is_abstain_ex and safe_doc:
+                    cite_tgt = _extract_slot0_cite_decoy_target(safe_doc, ex["answer"])
+                    if cite_tgt is not None:
+                        c_st, c_en, gold_id_s, decoy_id_s = cite_tgt
+                        gold_digit_tids = [int(t) for t in tokenizer(gold_id_s, add_special_tokens=False).input_ids]
+                        decoy_digit_tids = [int(t) for t in tokenizer(decoy_id_s, add_special_tokens=False).input_ids]
+                        gold_id_pos = [
+                            ti for ti, (os_i, oe_i) in enumerate(ans_offsets) if oe_i > c_st and os_i < c_en
+                        ]
+                        cite_ul_terms = []
+                        for k_i, ti in enumerate(gold_id_pos):
+                            pred_pos = len(q_ids) + ti - 1
+                            if pred_pos < 0 or pred_pos >= int(student_logits.shape[1]):
+                                continue
+                            gold_tid = int(ans_ids[ti]) if ti < len(ans_ids) else -1
+                            decoy_cand = [
+                                dt for dt in (
+                                    [decoy_digit_tids[k_i]] if k_i < len(decoy_digit_tids) else decoy_digit_tids
+                                )
+                                if dt != gold_tid and dt not in eos_ids
+                            ]
+                            if decoy_cand:
+                                cite_ul_terms.append(
+                                    compute_unlikelihood_term(torch, student_logits[0, pred_pos, :], decoy_cand)
+                                )
+                        if cite_ul_terms:
+                            ul_c0 = torch.stack(cite_ul_terms).mean()
+                            if math.isfinite(float(ul_c0.detach())):
+                                loss = loss + slot0_cite_ul_weight * ul_c0
+                                slot0_cite_ul_applied += 1
+                if within_gold_sibling_ul_weight > 0.0 and d_ids and not is_abstain_ex and safe_doc:
+                    sib_lits = _extract_within_gold_sibling_literals(safe_doc, ex["answer"])
+                    if sib_lits:
+                        protected_tids_sib: set[int] = set(ans_ids)
+                        for gsym in copied_syms:
+                            for gtid in tokenizer(gsym, add_special_tokens=False).input_ids:
+                                protected_tids_sib.add(int(gtid))
+                        sib_tids: List[int] = []
+                        seen_st: set[int] = set()
+                        for sl in sib_lits:
+                            for tid in tokenizer(sl, add_special_tokens=False).input_ids:
+                                itid = int(tid)
+                                if itid not in seen_st and itid not in eos_ids and itid not in protected_tids_sib:
+                                    seen_st.add(itid)
+                                    sib_tids.append(itid)
+                        if sib_tids:
+                            start_p = len(q_ids) - 1
+                            end_p = min(len(qa_ids) - 1, int(student_logits.shape[1]))
+                            if end_p > start_p:
+                                n_pos = end_p - start_p
+                                pos_list = (
+                                    list(range(start_p, end_p))
+                                    if n_pos <= 6
+                                    else [start_p + int(round(i * (n_pos - 1) / 5.0)) for i in range(6)]
+                                )
+                                ul_sib_terms = [
+                                    compute_unlikelihood_term(torch, student_logits[0, p_idx, :], sib_tids)
+                                    for p_idx in pos_list
+                                ]
+                                ul_sib = torch.stack(ul_sib_terms).mean()
+                                if math.isfinite(float(ul_sib.detach())):
+                                    loss = loss + within_gold_sibling_ul_weight * ul_sib
+                                    within_gold_sibling_ul_applied += 1
                 # P0-01: Immediate backward frees this microbatch graph before next forward!
                 accum_loss_val += float(loss.detach())
                 if kl_val is not None and math.isfinite(kl_val):
@@ -2937,11 +3128,12 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "lr": args.lr,
         "lora_r": eff_lora_r,
         "lora_alpha": eff_lora_alpha,
-        "quantize_kv_prob": args.quantize_kv_prob,
-        "quantize_kv_bits": list(q_bits_pool),
-        "quantize_kv_layer_bits": raw_q_layer_bits or None,
-        "quantize_kv_profile_menu": raw_q_profile_menu or None,
-        "quantize_kv_resolved_profiles": resolved_q_profiles or None,
+        "quantize_kv_effective": not bool(text_rag_only),
+        "quantize_kv_prob": 0.0 if text_rag_only else args.quantize_kv_prob,
+        "quantize_kv_bits": [] if text_rag_only else list(q_bits_pool),
+        "quantize_kv_layer_bits": None if text_rag_only else (raw_q_layer_bits or None),
+        "quantize_kv_profile_menu": None if text_rag_only else (raw_q_profile_menu or None),
+        "quantize_kv_resolved_profiles": None if text_rag_only else (resolved_q_profiles or None),
         "quantize_kv_bit_counts": dict(quantize_kv_bit_counts),
         "symbol_loss_weight": args.symbol_loss_weight,
         "teacher_kl_weight": teacher_kl_weight,
@@ -2996,6 +3188,13 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "short_qa_eos_applied": short_qa_eos_applied,
         "long_ans_anti_eos_applied": long_ans_anti_eos_applied,
         "slot0_distractor_ul_applied": slot0_distractor_ul_applied,
+        "slot0_distractor_ul_fire_rate": round(
+            float(slot0_distractor_ul_applied) / float(max(1, mix_telemetry["total_kept"])), 4
+        ),
+        "slot0_cite_ul_weight": slot0_cite_ul_weight,
+        "slot0_cite_ul_applied": slot0_cite_ul_applied,
+        "within_gold_sibling_ul_weight": within_gold_sibling_ul_weight,
+        "within_gold_sibling_ul_applied": within_gold_sibling_ul_applied,
         "odd_rank_upsampled": int(sft_build_stats.get("odd_rank_upsampled", 0)),
         "odd_rank_upsample": odd_rank_upsample,
         "slot0_distractor_ul_weight": slot0_distractor_ul_weight,
@@ -3139,6 +3338,9 @@ def validate_text_rag_only_args(
     text_rag_only: bool,
     contrastive_binding_weight: float,
     slot0_distractor_ul_weight: float,
+    *,
+    slot0_cite_ul_weight: float = 0.0,
+    within_gold_sibling_ul_weight: float = 0.0,
 ) -> None:
     """Fail closed if --text-rag-only is combined with KV-only auxiliary losses."""
     if not text_rag_only:
@@ -3147,6 +3349,10 @@ def validate_text_rag_only_args(
         raise ValueError("--text-rag-only cannot be combined with --contrastive-binding-weight > 0")
     if slot0_distractor_ul_weight > 0.0:
         raise ValueError("--text-rag-only cannot be combined with --slot0-distractor-ul-weight > 0")
+    if slot0_cite_ul_weight > 0.0:
+        raise ValueError("--text-rag-only cannot be combined with --slot0-cite-ul-weight > 0")
+    if within_gold_sibling_ul_weight > 0.0:
+        raise ValueError("--text-rag-only cannot be combined with --within-gold-sibling-ul-weight > 0")
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -3197,6 +3403,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--extra-sft-jsonl", action="append", default=[], help="Wave 10B opt-in: append verified standalone SFT JSONL slice (e.g. build_multidoc_conflict_slice.py output); fails closed if missing/empty")
     p.add_argument("--extra-sft-upsample", type=int, default=1, help="Wave 10B opt-in: repeat --extra-sft-jsonl rows N times (1..8, default 1)")
     p.add_argument("--slot0-distractor-ul-weight", type=float, default=0.0, help="Wave 16 B1 opt-in: unlikelihood weight against slot-0 distractor literals when gold block is not slot 0 (default 0.0)")
+    p.add_argument("--slot0-cite-ul-weight", type=float, default=0.0, help="Mechanism A opt-in: unlikelihood weight against slot-0 decoy [mem:ID] digit tokens at aligned leading citation positions (default 0.0)")
+    p.add_argument("--within-gold-sibling-ul-weight", type=float, default=0.0, help="Mechanism B opt-in: unlikelihood weight against uncited sibling literals from the cited gold block itself (default 0.0)")
     p.add_argument("--odd-rank-upsample", type=int, default=1, help="Wave 16 B1 opt-in: repeat multi-block rows where a cited block sits at odd retrieval index (1..8, default 1)")
     p.add_argument("--text-rag-only", action="store_true", default=False, help="Control mode: run full [doc + query + answer] prompt-text RAG forward with KV injection off using the identical loss/data recipe")
     p.add_argument("--lora-r", type=int, default=16)

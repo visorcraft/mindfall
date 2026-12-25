@@ -260,18 +260,35 @@ def quantize_pages_per_layer(
     default_bits: int,
     layer_bits_override: Optional[Dict[int, int]] = None,
     group_size: int = 32,
+    token_bits_spans: Optional[Sequence[Tuple[int, int, int]]] = None,
 ) -> Dict[int, Tuple[torch.Tensor, torch.Tensor]]:
-    """Quantize each scope layer's `(K, V)` pair using exact MongrelKV v1 fake-quant."""
+    """Quantize each scope layer's `(K, V)` pair using exact MongrelKV v1 fake-quant.
+
+    When `token_bits_spans` is provided as a sequence of `(start_tok, end_tok, bits)`
+    intervals, those token positions are quantized at their span bitwidth (e.g., Q8 for
+    rank-0 chunk tokens) while all remaining tokens use the layer's base bitwidth.
+    """
     ovr = layer_bits_override or {}
     out: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
     for li in scope_layers:
         li_i = int(li)
         b = int(ovr.get(li_i, default_bits))
         k_t, v_t = pages[li_i]
-        out[li_i] = (
-            quantize_dequantize_kv(k_t, b, group_size=group_size),
-            quantize_dequantize_kv(v_t, b, group_size=group_size),
-        )
+        k_q = quantize_dequantize_kv(k_t, b, group_size=group_size)
+        v_q = quantize_dequantize_kv(v_t, b, group_size=group_size)
+        if token_bits_spans:
+            seq_len = int(k_t.shape[-2])
+            k_q = k_q.clone()
+            v_q = v_q.clone()
+            for sp_st, sp_en, sp_bits in token_bits_spans:
+                st = max(0, min(seq_len, int(sp_st)))
+                en = max(st, min(seq_len, int(sp_en)))
+                sb = int(sp_bits)
+                if en <= st or sb == b:
+                    continue
+                k_q[:, :, st:en, :] = quantize_dequantize_kv(k_t[:, :, st:en, :], sb, group_size=group_size)
+                v_q[:, :, st:en, :] = quantize_dequantize_kv(v_t[:, :, st:en, :], sb, group_size=group_size)
+        out[li_i] = (k_q, v_q)
     return out
 
 
@@ -324,6 +341,7 @@ def build_concat_kv_additive_mask(
     device: torch.device,
     doc_logit_bias: float = 0.0,
     *,
+    doc_logit_bias_vec: Optional[torch.Tensor] = None,
     sliding_window: Optional[int] = None,
     q_start_pos: Optional[int] = None,
     self_k_start_pos: Optional[int] = None,
@@ -332,7 +350,8 @@ def build_concat_kv_additive_mask(
 
     Enforces causality (k <= q) and, when `sliding_window` is provided, enforces the
     local sliding receptive field (k > q - sliding_window) across BOTH document keys
-    and self keys using absolute positions.
+    and self keys using absolute positions. Optionally adds a per-token additive bias
+    vector `doc_logit_bias_vec` (`[doc_len]`) across document key positions before masking.
     """
     if q_len < 0 or doc_len < 0 or self_k_len < 0:
         raise ValueError(
@@ -343,6 +362,13 @@ def build_concat_kv_additive_mask(
     mask = torch.zeros((1, 1, q_len, total_k), dtype=dtype, device=device)
     if doc_len > 0 and doc_logit_bias != 0.0:
         mask[:, :, :, :doc_len] = float(doc_logit_bias)
+    if doc_len > 0 and doc_logit_bias_vec is not None:
+        vec = doc_logit_bias_vec.reshape(-1)
+        if int(vec.numel()) != doc_len:
+            raise ValueError(
+                f"doc_logit_bias_vec length {int(vec.numel())} != doc_len {doc_len}"
+            )
+        mask[:, :, :, :doc_len] = mask[:, :, :, :doc_len] + vec.to(dtype=dtype, device=device).view(1, 1, 1, doc_len)
     if q_len == 0 or total_k == 0:
         return mask
 
@@ -489,6 +515,7 @@ class MongrelKvController:
         self.first_consumer_layer: int = FIRST_SHARED_LAYER
         self.doc_logit_bias: float = 0.0
         self.sliding_doc_logit_bias: Optional[float] = None
+        self.doc_logit_bias_vec: Optional[torch.Tensor] = None
         self.sliding_window: Optional[int] = (
             int(sliding_window) if sliding_window is not None else self._detect_sliding_window()
         )
@@ -598,6 +625,7 @@ class MongrelKvController:
         self.captured_kv = {}
         self.doc_logit_bias = 0.0
         self.sliding_doc_logit_bias = None
+        self.doc_logit_bias_vec = None
         self._reset_cache_tracking()
 
     def start_capture(self, layer_indices: Sequence[int]) -> None:
@@ -615,6 +643,7 @@ class MongrelKvController:
         target_device: Optional[torch.device] = None,
         doc_logit_bias: float = 0.0,
         sliding_doc_logit_bias: Optional[float] = None,
+        doc_logit_bias_vec: Optional[torch.Tensor] = None,
     ) -> None:
         dev = target_device if target_device is not None else self._default_device()
         req = sorted(set(int(i) for i in scope_layers))
@@ -638,6 +667,16 @@ class MongrelKvController:
                     f"doc_kv[{li}] doc_len={d_len} does not match expected doc_len={expected_doc_len}"
                 )
             staged[li] = (k_t.to(device=dev, non_blocking=True), v_t.to(device=dev, non_blocking=True))
+        staged_bias_vec: Optional[torch.Tensor] = None
+        if doc_logit_bias_vec is not None:
+            vec = doc_logit_bias_vec.reshape(-1)
+            if expected_doc_len is not None and int(vec.numel()) != expected_doc_len:
+                raise ValueError(
+                    f"doc_logit_bias_vec length {int(vec.numel())} != expected doc_len {expected_doc_len}"
+                )
+            if not torch.isfinite(vec).all():
+                raise ValueError("doc_logit_bias_vec contains non-finite values")
+            staged_bias_vec = vec.to(device=dev, dtype=torch.float32, non_blocking=True)
         self.enabled = True
         self.mode = "concat_kv"
         self.target_layers = set(req)
@@ -646,6 +685,7 @@ class MongrelKvController:
         self.sliding_doc_logit_bias = (
             float(sliding_doc_logit_bias) if sliding_doc_logit_bias is not None else None
         )
+        self.doc_logit_bias_vec = staged_bias_vec
         self._reset_cache_tracking()
 
     def set_partitioned_residual(
@@ -818,6 +858,7 @@ class MongrelKvController:
                     dtype=q_s.dtype,
                     device=q_s.device,
                     doc_logit_bias=eff_bias,
+                    doc_logit_bias_vec=self.doc_logit_bias_vec,
                     sliding_window=self._layer_sliding_window(attn),
                     q_start_pos=q_start_pos,
                     self_k_start_pos=self_k_start_pos,
@@ -896,6 +937,7 @@ class MongrelKvController:
                 dtype=q_s.dtype,
                 device=q_s.device,
                 doc_logit_bias=eff_bias_own,
+                doc_logit_bias_vec=self.doc_logit_bias_vec,
                 sliding_window=self._layer_sliding_window(attn),
                 q_start_pos=q_start_pos,
                 self_k_start_pos=self_k_start_pos,
@@ -923,10 +965,20 @@ def extract_doc_kv_pages_from_ids(
     doc_ids: Sequence[int],
     device: str,
     layer_indices: Sequence[int] = tuple(range(0, 24)),
+    pos_offset: int = 0,
+    position_ids_override: Optional[Sequence[int]] = None,
 ) -> Tuple[Dict[int, Tuple[torch.Tensor, torch.Tensor]], int]:
     """Extract post-norm, post-RoPE owning-layer (K, V) pages from exact token IDs."""
     inp_ids = torch.tensor([list(doc_ids)], dtype=torch.long, device=device)
-    pos_ids = torch.arange(inp_ids.shape[1], device=device).unsqueeze(0)
+    if position_ids_override is not None:
+        if len(position_ids_override) != int(inp_ids.shape[1]):
+            raise ValueError(
+                f"position_ids_override length {len(position_ids_override)} != doc_ids length {int(inp_ids.shape[1])}"
+            )
+        pos_ids = torch.tensor([list(int(p) for p in position_ids_override)], dtype=torch.long, device=device)
+    else:
+        start_pos = int(pos_offset)
+        pos_ids = torch.arange(start_pos, start_pos + inp_ids.shape[1], device=device).unsqueeze(0)
     controller.start_capture(layer_indices)
     try:
         base_model(input_ids=inp_ids, position_ids=pos_ids, use_cache=False)
@@ -934,6 +986,184 @@ def extract_doc_kv_pages_from_ids(
         pages = dict(controller.captured_kv)
         controller.set_off()
     return pages, int(inp_ids.shape[1])
+
+
+def extract_block_attention_kv_pages(
+    base_model: Any,
+    controller: MongrelKvController,
+    segment_ids_list: Sequence[Sequence[int]],
+    device: str,
+    layer_indices: Sequence[int] = tuple(range(0, 24)),
+    *,
+    prepend_shared_prefix: bool = True,
+) -> Tuple[Dict[int, Tuple[torch.Tensor, torch.Tensor]], int, List[Tuple[int, int]]]:
+    """Block-Attention baseline: encode each retrieved chunk independently with exact RoPE rebasing.
+
+    When `prepend_shared_prefix=True` (default, matching published Block-Attention), segment 0
+    (system prompt / `<bos>` / `<mem_result>` shared prefix) is prepended at positions `[0..P-1]`
+    during each subsequent chunk's forward pass and dropped from the captured KV before
+    concatenation, so every chunk stays in-distribution with zero cross-chunk attention and
+    exact `[offset .. offset + len - 1]` RoPE positions. Set `prepend_shared_prefix=False`
+    for strictly isolated per-segment encoding.
+    """
+    non_empty = [list(int(t) for t in seg) for seg in segment_ids_list if len(seg) > 0]
+    if not non_empty:
+        raise ValueError("extract_block_attention_kv_pages requires at least one non-empty token segment")
+    layers = [int(li) for li in layer_indices]
+    k_parts: Dict[int, List[torch.Tensor]] = {li: [] for li in layers}
+    v_parts: Dict[int, List[torch.Tensor]] = {li: [] for li in layers}
+    seg_spans: List[Tuple[int, int]] = []
+    prefix_ids = non_empty[0] if (prepend_shared_prefix and len(non_empty) >= 2) else []
+    p_len = len(prefix_ids)
+    offset = 0
+    for seg_idx, seg_ids in enumerate(non_empty):
+        seg_len = len(seg_ids)
+        if prepend_shared_prefix and seg_idx > 0 and p_len > 0:
+            comb_ids = prefix_ids + seg_ids
+            comb_pos = list(range(p_len)) + list(range(offset, offset + seg_len))
+            seg_pages, _ = extract_doc_kv_pages_from_ids(
+                base_model,
+                controller,
+                comb_ids,
+                device,
+                layers,
+                position_ids_override=comb_pos,
+            )
+            for li in layers:
+                k_t, v_t = seg_pages[li]
+                k_parts[li].append(k_t[:, :, p_len:, :])
+                v_parts[li].append(v_t[:, :, p_len:, :])
+        else:
+            seg_pages, _ = extract_doc_kv_pages_from_ids(
+                base_model,
+                controller,
+                seg_ids,
+                device,
+                layers,
+                pos_offset=offset,
+            )
+            for li in layers:
+                k_t, v_t = seg_pages[li]
+                k_parts[li].append(k_t)
+                v_parts[li].append(v_t)
+        seg_spans.append((offset, offset + seg_len))
+        offset += seg_len
+    pages_block: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {
+        li: (torch.cat(k_parts[li], dim=-2), torch.cat(v_parts[li], dim=-2))
+        for li in layers
+    }
+    return pages_block, offset, seg_spans
+
+
+def blend_cacheblend_kv_pages(
+    pages_block: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
+    pages_joint: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
+    seg_spans: Sequence[Tuple[int, int]],
+    scope_layers: Sequence[int],
+    *,
+    recompute_ratio: float = 0.15,
+    check_layer: int = 1,
+    chunk_seg_indices: Optional[Sequence[int]] = None,
+    exclude_end_pos: Optional[int] = None,
+) -> Tuple[Dict[int, Tuple[torch.Tensor, torch.Tensor]], Dict[str, Any]]:
+    """Oracle CacheBlend-style HKVD selective recomputation upper-bound baseline.
+
+    Starts from independently encoded Block-Attention KV pages (`pages_block`), ranks
+    all tokens after the shared prefix + first actual `[mem:ID]` chunk by their L2
+    value-deviation (HKVD) against full cross-chunk KV (`pages_joint`) at `check_layer`,
+    and splices the top `recompute_ratio` tokens across every layer in `scope_layers`
+    from `pages_joint`.
+
+    Note: Using exact `pages_joint` at the selected positions is an optimistic oracle
+    upper bound for CacheBlend's selective recomputation budget, NOT a measured
+    selective-recomputation runtime implementation.
+    """
+    ratio = float(recompute_ratio)
+    if not math.isfinite(ratio) or ratio < 0.0 or ratio > 1.0:
+        raise ValueError(f"recompute_ratio must be in [0.0, 1.0], got {recompute_ratio!r}")
+    layers = [int(li) for li in scope_layers]
+    if not layers:
+        raise ValueError("scope_layers must be non-empty for blend_cacheblend_kv_pages")
+    missing_b = [li for li in layers if li not in pages_block]
+    missing_j = [li for li in layers if li not in pages_joint]
+    if missing_b or missing_j:
+        raise ValueError(
+            f"Missing layers in blend_cacheblend_kv_pages: block_missing={missing_b}, joint_missing={missing_j}"
+        )
+    ref_li = layers[0]
+    total_len = int(pages_block[ref_li][0].shape[-2])
+    for li in layers:
+        kb, vb = pages_block[li]
+        kj, vj = pages_joint[li]
+        if kb.shape != kj.shape or vb.shape != vj.shape or int(kb.shape[-2]) != total_len:
+            raise ValueError(
+                f"Shape mismatch at layer {li}: block=({tuple(kb.shape)}, {tuple(vb.shape)}), "
+                f"joint=({tuple(kj.shape)}, {tuple(vj.shape)})"
+            )
+    eff_check = int(check_layer) if (int(check_layer) in pages_block and int(check_layer) in pages_joint) else min(layers)
+    v_b_chk = pages_block[eff_check][1].float()
+    v_j_chk = pages_joint[eff_check][1].float()
+    # Per-token L2 value deviation across (batch, heads, head_dim) -> [S]
+    diff_sq = (v_j_chk - v_b_chk).pow(2).sum(dim=(0, 1, 3))
+    hkvd_scores = diff_sq.sqrt().detach().cpu().tolist()
+
+    if exclude_end_pos is not None:
+        first_cand = int(exclude_end_pos)
+    elif chunk_seg_indices:
+        first_chunk_idx = int(chunk_seg_indices[0])
+        if 0 <= first_chunk_idx < len(seg_spans):
+            first_cand = int(seg_spans[first_chunk_idx][1])
+        else:
+            raise ValueError(
+                f"Invalid chunk_seg_indices[0]={first_chunk_idx} for len(seg_spans)={len(seg_spans)}"
+            )
+    else:
+        first_cand = int(seg_spans[0][1]) if len(seg_spans) > 1 else total_len
+    first_cand = max(0, min(first_cand, total_len))
+    cand_positions = list(range(first_cand, total_len))
+    n_cand = len(cand_positions)
+    if ratio <= 0.0 or n_cand == 0:
+        selected_pos: List[int] = []
+    else:
+        k_sel = min(n_cand, max(1, int(round(ratio * n_cand))))
+        ranked = sorted(cand_positions, key=lambda p: (-float(hkvd_scores[p]), p))
+        selected_pos = sorted(ranked[:k_sel])
+
+    sel_set = set(selected_pos)
+    unsel_pos = [p for p in cand_positions if p not in sel_set]
+    pages_cb: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+    for li in layers:
+        kb, vb = pages_block[li]
+        kj, vj = pages_joint[li]
+        k_out = kb.clone()
+        v_out = vb.clone()
+        if selected_pos:
+            sel_t = torch.tensor(selected_pos, dtype=torch.long, device=k_out.device)
+            k_out[:, :, sel_t, :] = kj[:, :, sel_t, :].to(dtype=k_out.dtype, device=k_out.device)
+            v_out[:, :, sel_t, :] = vj[:, :, sel_t, :].to(dtype=v_out.dtype, device=v_out.device)
+        pages_cb[li] = (k_out, v_out)
+
+    diag = {
+        "baseline": "oracle_cacheblend_hkvd_upper_bound",
+        "is_oracle_upper_bound": True,
+        "latency_is_analytical_estimate": True,
+        "recompute_ratio_target": round(ratio, 4),
+        "effective_recompute_ratio": round(len(selected_pos) / float(n_cand), 4) if n_cand > 0 else 0.0,
+        "n_segments": len(seg_spans),
+        "n_chunks": len(chunk_seg_indices) if chunk_seg_indices else len(seg_spans),
+        "excluded_prefix_and_chunk0_tokens": first_cand,
+        "total_tokens": total_len,
+        "n_candidate_tokens": n_cand,
+        "n_blended_tokens": len(selected_pos),
+        "check_layer": eff_check,
+        "mean_selected_hkvd_l2": round(
+            sum(hkvd_scores[p] for p in selected_pos) / max(1, len(selected_pos)), 4
+        ) if selected_pos else 0.0,
+        "mean_unselected_hkvd_l2": round(
+            sum(hkvd_scores[p] for p in unsel_pos) / max(1, len(unsel_pos)), 4
+        ) if unsel_pos else 0.0,
+    }
+    return pages_cb, diag
 
 
 def resolve_eos_token_ids(base_model: Any, tokenizer: Any) -> Set[int]:

@@ -13796,12 +13796,325 @@ class TestTextRagOnlyControl(unittest.TestCase):
         a_on = mkv.build_arg_parser().parse_args(["--output-dir", "/tmp/rag_ctrl", "--text-rag-only"])
         self.assertTrue(a_on.text_rag_only)
 
-        mkv.validate_text_rag_only_args(False, 0.5, 0.35)
+        mkv.validate_text_rag_only_args(False, 0.5, 0.35, slot0_cite_ul_weight=0.4, within_gold_sibling_ul_weight=0.2)
         mkv.validate_text_rag_only_args(True, 0.0, 0.0)
         with self.assertRaises(ValueError):
             mkv.validate_text_rag_only_args(True, 0.2, 0.0)
         with self.assertRaises(ValueError):
             mkv.validate_text_rag_only_args(True, 0.0, 0.35)
+        with self.assertRaises(ValueError):
+            mkv.validate_text_rag_only_args(True, 0.0, 0.0, slot0_cite_ul_weight=0.25)
+        with self.assertRaises(ValueError):
+            mkv.validate_text_rag_only_args(True, 0.0, 0.0, within_gold_sibling_ul_weight=0.25)
+
+        # Verify mcode #2/#3 + kimi #1/#2 slot-0 / citation / sibling UL helpers
+        doc_sub = (
+            "[mem:10] AlphaTarget Target ZZZ_UniqueSlot0DecoySymbol shared_sym [/mem:10]\n"
+            "[mem:20] DenoTargetPlugin SiblingTailHelper_v2 shared_sym [/mem:20]"
+        )
+        ans_sub = "[mem:20] DenoTargetPlugin is the plugin."
+        bad_s0 = mkv._extract_slot0_distractor_literals(doc_sub, ans_sub)
+        self.assertIn("ZZZ_UniqueSlot0DecoySymbol", bad_s0)
+        # Substring collision with gold `DenoTargetPlugin` must be excluded!
+        self.assertNotIn("Target", bad_s0)
+        self.assertNotIn("shared_sym", bad_s0)
+        # Slot-0 exclusive longest symbol ranks first (not alphabetical!)
+        self.assertEqual(bad_s0[0], "ZZZ_UniqueSlot0DecoySymbol")
+
+        cite_tgt = mkv._extract_slot0_cite_decoy_target(doc_sub, ans_sub)
+        self.assertIsNotNone(cite_tgt)
+        c_st, c_en, g_id, d_id = cite_tgt
+        self.assertEqual(ans_sub[c_st:c_en], "20")
+        self.assertEqual((g_id, d_id), ("20", "10"))
+
+        sibs = mkv._extract_within_gold_sibling_literals(doc_sub, ans_sub)
+        self.assertIn("SiblingTailHelper_v2", sibs)
+        self.assertNotIn("DenoTargetPlugin", sibs)
+
+
+class TestKvReuseBaselines(unittest.TestCase):
+    """Tests for shared-prefix Block-Attention, Oracle CacheBlend HKVD, sidecar, and rank0 bias/Q8."""
+
+    def test_block_attention_and_cacheblend_hkvd(self) -> None:
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed")
+        import approach2_p57_dual_channel as p57
+        import approach2_p58_mongrel_kv as p58
+
+        # 1. Verify CLI defaults are opt-in and zero-impact
+        args_def = p57.build_arg_parser().parse_args(["--output-dir", "/tmp/kv_reuse"])
+        self.assertFalse(args_def.suite2_kv_reuse_baselines)
+        self.assertAlmostEqual(args_def.suite2_cacheblend_ratio, 0.15)
+        self.assertEqual(args_def.suite2_symbol_sidecar, "off")
+        self.assertAlmostEqual(args_def.suite2_rank0_attn_bias, 0.0)
+        self.assertFalse(args_def.suite2_rank0_q8)
+        args_on = p57.build_arg_parser().parse_args(
+            [
+                "--output-dir", "/tmp/kv_reuse",
+                "--suite2-kv-reuse-baselines",
+                "--suite2-cacheblend-ratio", "0.2",
+                "--suite2-symbol-sidecar", "tail",
+                "--suite2-rank0-attn-bias", "1.0",
+                "--suite2-rank0-q8",
+            ]
+        )
+        self.assertTrue(args_on.suite2_kv_reuse_baselines)
+        self.assertAlmostEqual(args_on.suite2_cacheblend_ratio, 0.2)
+        self.assertEqual(args_on.suite2_symbol_sidecar, "tail")
+        self.assertAlmostEqual(args_on.suite2_rank0_attn_bias, 1.0)
+        self.assertTrue(args_on.suite2_rank0_q8)
+
+        # 2. Verify extract_block_attention_kv_pages supports BOTH shared-prefix (default) and isolated modes
+        seen_calls: list[tuple[list[int], list[int]]] = []
+
+        class _DummyCtrl:
+            def __init__(self) -> None:
+                self.captured_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+                self.layers: tuple[int, ...] = ()
+
+            def start_capture(self, layer_indices) -> None:
+                self.layers = tuple(int(x) for x in layer_indices)
+                self.captured_kv = {}
+
+            def set_off(self) -> None:
+                pass
+
+        ctrl = _DummyCtrl()
+
+        def _fake_model(*, input_ids, position_ids, use_cache=False):
+            ids_l = input_ids[0].tolist()
+            pos_l = position_ids[0].tolist()
+            seen_calls.append((ids_l, pos_l))
+            s = len(ids_l)
+            for li in ctrl.layers:
+                k = position_ids.float().view(1, 1, s, 1).expand(1, 2, s, 4).clone()
+                v = (input_ids.float() + float(li) * 100.0).view(1, 1, s, 1).expand(1, 2, s, 4).clone()
+                ctrl.captured_kv[li] = (k, v)
+
+        segs = [[10, 11], [20, 21, 22], [30, 31]]
+        pages_blk, total_len, spans = p58.extract_block_attention_kv_pages(
+            _fake_model, ctrl, segs, "cpu", layer_indices=(0, 1, 5), prepend_shared_prefix=True
+        )
+        self.assertEqual(total_len, 7)
+        self.assertEqual(spans, [(0, 2), (2, 5), (5, 7)])
+        # Segments 1..N prepend seg 0 at positions [0, 1] and slice it off before concat!
+        self.assertEqual(
+            seen_calls,
+            [
+                ([10, 11], [0, 1]),
+                ([10, 11, 20, 21, 22], [0, 1, 2, 3, 4]),
+                ([10, 11, 30, 31], [0, 1, 5, 6]),
+            ],
+        )
+        self.assertEqual(pages_blk[1][0][0, 0, :, 0].tolist(), [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+
+        # Isolated mode still works identically when explicitly requested
+        seen_calls.clear()
+        pages_iso, iso_len, _ = p58.extract_block_attention_kv_pages(
+            _fake_model, ctrl, segs, "cpu", layer_indices=(0, 1, 5), prepend_shared_prefix=False
+        )
+        self.assertEqual(iso_len, 7)
+        self.assertEqual(seen_calls, [([10, 11], [0, 1]), ([20, 21, 22], [2, 3, 4]), ([30, 31], [5, 6])])
+
+        # 3. Verify CacheBlend HKVD excludes BOTH boilerplate prefix AND chunk 0 when chunk_seg_indices given
+        pages_joint = {}
+        for li, (kb, vb) in pages_blk.items():
+            kj = kb.clone()
+            vj = vb.clone()
+            vj[:, :, 0, :] += 999.0  # prefix seg 0 -> excluded
+            vj[:, :, 3, :] += 888.0  # chunk 0 (seg 1, pos 2..4) -> excluded when chunk_seg_indices=[1, 2]
+            vj[:, :, 6, :] += 50.0   # chunk 1 (seg 2, pos 5..6) -> candidate
+            kj[:, :, 6, :] = -66.0
+            pages_joint[li] = (kj, vj)
+
+        # seg 0 is boilerplate prefix, seg 1 is chunk 0, seg 2 is chunk 1 -> only pos 5,6 are candidates!
+        pages_cb, diag = p58.blend_cacheblend_kv_pages(
+            pages_blk,
+            pages_joint,
+            spans,
+            (0, 1, 5),
+            recompute_ratio=0.50,
+            check_layer=1,
+            chunk_seg_indices=[1, 2],
+        )
+        self.assertEqual(diag["baseline"], "oracle_cacheblend_hkvd_upper_bound")
+        self.assertTrue(diag["is_oracle_upper_bound"])
+        self.assertEqual(diag["excluded_prefix_and_chunk0_tokens"], 5)
+        self.assertEqual(diag["n_candidate_tokens"], 2)
+        self.assertEqual(diag["n_blended_tokens"], 1)
+        self.assertEqual(pages_cb[5][0][0, 0, 3, 0].item(), 3.0)  # chunk 0 untouched
+        self.assertEqual(pages_cb[5][0][0, 0, 6, 0].item(), -66.0)  # chunk 1 pos 6 blended
+
+        with self.assertRaises(ValueError):
+            p58.blend_cacheblend_kv_pages(pages_blk, pages_joint, spans, (0, 1), recompute_ratio=1.5)
+
+        # 4. Verify per-token doc_logit_bias_vec and per-token rank0 Q8 promotion
+        bias_vec = torch.tensor([0.0, 0.0, 1.5, 1.5, 0.0, 0.0, 0.0])
+        m = p58.build_concat_kv_additive_mask(
+            q_len=2, doc_len=7, self_k_len=2, dtype=torch.float32, device=torch.device("cpu"), doc_logit_bias_vec=bias_vec
+        )
+        self.assertAlmostEqual(float(m[0, 0, 0, 2]), 1.5)
+        self.assertAlmostEqual(float(m[0, 0, 0, 0]), 0.0)
+        q_pages = p58.quantize_pages_per_layer(
+            pages_blk, [5], default_bits=4, token_bits_spans=[(2, 5, 8)]
+        )
+        self.assertEqual(tuple(q_pages[5][0].shape), tuple(pages_blk[5][0].shape))
+
+        # 5. Verify split_doc_ids_with_chunk_metadata distinguishes boilerplate vs [mem:ID] chunks
+        class _CharTok:
+            def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
+                ids = [ord(c) for c in text]
+                if return_offsets_mapping:
+                    return {"input_ids": ids, "offset_mapping": [(i, i + 1) for i in range(len(text))]}
+                return type("Enc", (), {"input_ids": ids})()
+
+        tok = _CharTok()
+        doc_txt = "<mem_result>\n[mem:101] alpha [/mem:101]\n[mem:202] beta [/mem:202]\n</mem_result>"
+        d_ids = [ord(c) for c in f"{doc_txt}\n"]
+        seg_out, chunk_idxs, seg_mids = p57.split_doc_ids_with_chunk_metadata(
+            tok, doc_txt, "q?", d_ids, use_chat_template=False
+        )
+        self.assertEqual([t for seg in seg_out for t in seg], d_ids)
+        # Segment 0 is `<mem_result>\n` prefix (mem_id=None); chunks are at chunk_idxs with IDs 101, 202
+        self.assertIsNone(seg_mids[0])
+        self.assertEqual([seg_mids[i] for i in chunk_idxs], ["101", "202"])
+
+        # 6. Verify tail-anchored symbol sidecar stays inside max_doc_tokens and uses [sym:ID] (never [mem:ID])
+        packed_tail = p57._pack_evidence_hits_within_budget(
+            [
+                {"id": 101, "symbol_path": "src/auth.rs", "content": "pub fn verify_token_hmac() {}", "score": 0.9},
+                {"id": 202, "symbol_path": "src/kv.rs", "content": "pub struct MongrelPage {}", "score": 0.8},
+            ],
+            tok,
+            mode="hybrid",
+            query="verify_token_hmac",
+            max_doc_tokens=500,
+            use_chat_template=False,
+            pack_order="u_shape",
+            symbol_sidecar="tail",
+        )
+        self.assertEqual(packed_tail["symbol_sidecar"], "tail")
+        self.assertIn("[sym:101]", packed_tail["doc_txt"])
+        self.assertTrue(packed_tail["doc_txt"].rstrip().endswith("MongrelPage"))
+        self.assertEqual(sorted(packed_tail["retained_hit_ids"]), [101, 202])
+
+
+class TestEvalLongMemEvalS(unittest.TestCase):
+    """Tests for unmodified LongMemEval-S (n=500) corpus_v2 chunking, retrieval, scoring, and CIs."""
+
+    def test_non_truncating_chunking_bm25_scoring_and_bootstrap(self) -> None:
+        import eval_longmemeval_s as lme
+
+        # 1. Zero silent truncation on long text (>1800 chars)
+        long_text = " ".join(f"token{i}" for i in range(600))
+        self.assertGreater(len(long_text), 1800)
+        parts = lme.split_overflow_non_truncating(long_text, max_chars=500, char_overlap=80)
+        self.assertGreaterEqual(len(parts), 4)
+        self.assertTrue(all(len(p) <= 500 for p in parts))
+        self.assertIn("token0", parts[0])
+        self.assertIn("token599", parts[-1])
+
+        # 2. has_answer stripped & per-question haystack retrieval finds answer session
+        item = {
+            "question_id": "q_101",
+            "question_type": "single-session-user",
+            "question": "What city did I move to?",
+            "answer": "Seattle",
+            "question_date": "2024/05/01",
+            "answer_session_ids": ["s2"],
+            "haystack_session_ids": ["s1", "s2"],
+            "haystack_dates": ["2024/01/10", "2024/03/15"],
+            "haystack_sessions": [
+                [{"role": "user", "content": "I like hiking and coffee.", "has_answer": False}],
+                [{"role": "user", "content": "Last month I moved to Seattle for my new job.", "has_answer": True}],
+            ],
+        }
+        chunks, stripped = lme.build_question_haystack_chunks(item)
+        self.assertEqual(stripped, 2)
+        self.assertEqual(len(chunks), 2)
+        self.assertFalse(any("has_answer" in c for c in chunks))
+        hits = lme.retrieve_top_k_bm25_rrf("What city did I move to?", chunks, top_k=1)
+        self.assertEqual(len(hits), 1)
+        self.assertTrue(hits[0]["is_answer_session"])
+
+        # 3. Tightened abstention & strictly separated _abs vs non-_abs scoring
+        self.assertFalse(lme.is_abstention_prediction("The author is unknown to the speaker, named Bob."))
+        self.assertFalse(lme.is_abstention_prediction("No record label was named; it was self-released."))
+        self.assertTrue(lme.is_abstention_prediction("I cannot determine that from the provided memories [mem:none]."))
+
+        sc_ok = lme.score_longmemeval_prediction("You moved to Seattle [mem:2].", "Seattle", is_abstention_item=False)
+        self.assertEqual(sc_ok["contains_gold"], 1.0)
+        self.assertEqual(sc_ok["false_abstain"], 0.0)
+        self.assertIsNone(sc_ok["abstain_recall"])
+        self.assertGreater(sc_ok["ans_f1"], 0.3)
+
+        sc_abs_ok = lme.score_longmemeval_prediction(
+            "I cannot determine that from the provided memories [mem:none].", "N/A", is_abstention_item=True
+        )
+        self.assertEqual(sc_abs_ok["abstain_recall"], 1.0)
+        self.assertIsNone(sc_abs_ok["ans_f1"])  # never folded into QA F1!
+        self.assertIsNone(sc_abs_ok["false_abstain"])
+
+        sc_abs_bad = lme.score_longmemeval_prediction("Seattle", "N/A", is_abstention_item=True)
+        self.assertEqual(sc_abs_bad["abstain_recall"], 0.0)
+
+        # 4. Stratified subsetting balances question types
+        synth_items = [
+            {"question_id": f"a{i}", "question_type": "multi-session"} for i in range(10)
+        ] + [
+            {"question_id": f"b{i}", "question_type": "temporal-reasoning"} for i in range(10)
+        ]
+        sub = lme.select_stratified_subset(synth_items, 6, seed=42)
+        self.assertEqual(len(sub), 6)
+        self.assertEqual(sum(1 for x in sub if x["question_type"] == "multi-session"), 3)
+        self.assertEqual(sum(1 for x in sub if x["question_type"] == "temporal-reasoning"), 3)
+
+        # 5. Stratified paired bootstrap CI (finite-sample p > 0) & cross-adapter trace comparison
+        fake_rows = []
+        for i in range(20):
+            qt = "single-session-user" if i < 10 else "multi-session"
+            fake_rows.append({
+                "question_id": f"q{i}",
+                "question_type": qt,
+                "is_abstention": False,
+                "retrieval_answer_session_hit": True,
+                "arms": {
+                    "prompt_text_rag": {
+                        "score": {"ans_f1": 0.2, "em": 0.0, "contains_gold": 0.2, "false_abstain": 0.0, "abstain_recall": None},
+                        "kv_build_ms": 0.0,
+                        "decode_ms": 100.0,
+                        "total_cold_ms": 100.0,
+                    },
+                    "mongrel_kv_l23q8_restq4": {
+                        "score": {"ans_f1": 0.5, "em": 0.4, "contains_gold": 0.6, "false_abstain": 0.0, "abstain_recall": None},
+                        "kv_build_ms": 40.0,
+                        "decode_ms": 30.0,
+                        "total_cold_ms": 70.0,
+                    },
+                },
+            })
+        summ = lme.summarize_longmemeval_traces(fake_rows, ["prompt_text_rag", "mongrel_kv_l23q8_restq4"], n_boot=500, seed=42)
+        self.assertEqual(summ["n_evaluated"], 20)
+        self.assertAlmostEqual(summ["arms"]["mongrel_kv_l23q8_restq4"]["mean_total_cold_ms"], 70.0)
+        ci = summ["paired_bootstrap_vs_rag"]["mongrel_kv_l23q8_restq4"]["non_abs_ans_f1"]
+        self.assertEqual(ci["n_paired"], 20)
+        self.assertAlmostEqual(ci["delta"], 0.3, places=3)
+        self.assertGreater(ci["ci95"][0], 0.0)
+        # Finite-sample p-value correction never returns exact 0.0
+        self.assertGreater(ci["p_two_sided"], 0.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            pa = Path(td) / "a.jsonl"
+            pb = Path(td) / "b.jsonl"
+            pa.write_text("\n".join(json.dumps(r) for r in fake_rows) + "\n", encoding="utf-8")
+            pb.write_text("\n".join(json.dumps(r) for r in fake_rows) + "\n", encoding="utf-8")
+            cmp_res = lme.compare_cross_adapter_traces(
+                pa, "mongrel_kv_l23q8_restq4", pb, "prompt_text_rag", n_boot=200, seed=42
+            )
+            self.assertEqual(cmp_res["n_paired_total"], 20)
+            self.assertAlmostEqual(cmp_res["non_abs_ans_f1"]["delta"], 0.3, places=3)
 
 
 if __name__ == "__main__":

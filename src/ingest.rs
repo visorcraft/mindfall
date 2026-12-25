@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use mongreldb_core::query::{Condition, Query};
@@ -12,6 +12,7 @@ use xxhash_rust::xxh3::xxh3_64;
 use crate::error::{MindfallError, Result};
 use crate::retrieval::{insert_edge_batch, EdgeInput};
 use crate::schema::{edge_col, mem_col, MEMORIES_TABLE, MEMORY_EDGES_TABLE, VALID_OPEN_END};
+use crate::sovereign::redact_secrets;
 use crate::store::{MemoryInput, MemoryRecord, MindfallStore};
 use crate::tokenizer::encode_boosted_sparse_terms;
 
@@ -113,14 +114,136 @@ fn is_probably_text(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok()
 }
 
-fn list_repo_files(repo_root: &Path) -> Result<(Vec<PathBuf>, bool)> {
-    // Prefer `git ls-files` for git repos. Treat a successful empty `git ls-files`
-    // as an empty tracked set rather than silently falling back to untracked files.
-    let git_out = Command::new("git")
+/// Fail-closed path denylist for secret/credential files, repository metadata, and build artifacts.
+/// Applied before read/chunk in BOTH repository ingest and background watching.
+pub fn is_denied_secret_rel_path(rel: &Path) -> bool {
+    let mut components: Vec<String> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(os) => components.push(os.to_string_lossy().to_ascii_lowercase()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return true,
+        }
+    }
+    if components.is_empty() {
+        return true;
+    }
+
+    for (idx, part) in components.iter().enumerate() {
+        let is_last = idx + 1 == components.len();
+        if !is_last
+            && matches!(
+                part.as_str(),
+                ".git"
+                    | ".mindfall"
+                    | ".ssh"
+                    | ".gnupg"
+                    | ".aws"
+                    | ".kube"
+                    | "target"
+                    | "node_modules"
+                    | "__pycache__"
+                    | ".venv"
+                    | "build"
+                    | "build-san"
+                    | "dist"
+            )
+        {
+            return true;
+        }
+        if is_last {
+            if part == ".env" || part.starts_with(".env.") {
+                return true;
+            }
+            if matches!(
+                part.as_str(),
+                "id_rsa"
+                    | "id_ed25519"
+                    | "id_ecdsa"
+                    | "id_dsa"
+                    | ".npmrc"
+                    | ".netrc"
+                    | ".pypirc"
+                    | ".dockercfg"
+                    | ".htpasswd"
+                    | ".git-credentials"
+                    | "kubeconfig"
+                    | "credentials"
+            ) && (part != "credentials"
+                || components
+                    .iter()
+                    .any(|c| c == ".aws" || c == ".gcloud" || c == ".config"))
+            {
+                return true;
+            }
+            if part.starts_with("id_rsa.")
+                || part.starts_with("id_ed25519.")
+                || part.starts_with("id_ecdsa.")
+                || part.starts_with("kubeconfig.")
+            {
+                return true;
+            }
+            if matches!(
+                Path::new(part).extension().and_then(|e| e.to_str()),
+                Some("pem" | "key" | "p12" | "pfx" | "jks" | "keystore" | "kdbx")
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Verify that `rel` is a non-denied regular file strictly contained inside `repo_root`
+/// with zero symlink traversal on any path component (`symlink_metadata` fail-closed).
+pub fn is_safe_repo_regular_file(repo_root: &Path, rel: &Path) -> bool {
+    if is_denied_secret_rel_path(rel) {
+        return false;
+    }
+    let mut cur = repo_root.to_path_buf();
+    let mut saw_any = false;
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(part) => {
+                saw_any = true;
+                cur.push(part);
+                let Ok(meta) = fs::symlink_metadata(&cur) else {
+                    return false;
+                };
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    if !saw_any {
+        return false;
+    }
+    fs::symlink_metadata(&cur)
+        .map(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+pub(crate) fn run_sanitized_git_ls_files(
+    repo_root: &Path,
+) -> std::io::Result<std::process::Output> {
+    Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .arg("--no-optional-locks")
         .arg("-C")
         .arg(repo_root)
         .args(["ls-files", "-z"])
-        .output();
+        .output()
+}
+
+fn list_repo_files(repo_root: &Path) -> Result<(Vec<PathBuf>, bool)> {
+    // Prefer `git --no-optional-locks ls-files` for git repos. Treat a successful empty
+    // `git ls-files` as an empty tracked set rather than silently falling back to untracked files.
+    let git_out = run_sanitized_git_ls_files(repo_root);
     if let Ok(out) = git_out {
         if out.status.success() {
             let mut paths = Vec::new();
@@ -130,10 +253,10 @@ fn list_repo_files(repo_root: &Path) -> Result<(Vec<PathBuf>, bool)> {
                     continue;
                 }
                 match std::str::from_utf8(slice) {
-                    Ok(rel) => {
-                        let full = repo_root.join(rel);
-                        if full.is_file() {
-                            paths.push(PathBuf::from(rel));
+                    Ok(rel_str) => {
+                        let rel = PathBuf::from(rel_str);
+                        if is_safe_repo_regular_file(repo_root, &rel) {
+                            paths.push(rel);
                         }
                     }
                     Err(_) => incomplete = true,
@@ -173,23 +296,28 @@ fn walk_dir_recursive(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, incomplet
         if name_str.starts_with('.')
             || matches!(
                 name_str.as_ref(),
-                "target" | "node_modules" | "__pycache__" | "build" | "dist"
+                "target" | "node_modules" | "__pycache__" | "build" | "build-san" | "dist"
             )
         {
             continue;
         }
-        let meta = match entry.metadata() {
+        let meta = match fs::symlink_metadata(&path) {
             Ok(m) => m,
             Err(_) => {
                 *incomplete = true;
                 continue;
             }
         };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         if meta.is_dir() {
             walk_dir_recursive(root, &path, out, incomplete);
         } else if meta.is_file() {
             if let Ok(rel) = path.strip_prefix(root) {
-                out.push(rel.to_path_buf());
+                if !is_denied_secret_rel_path(rel) {
+                    out.push(rel.to_path_buf());
+                }
             }
         }
     }
@@ -391,6 +519,9 @@ where
     let mut files_scanned = 0usize;
 
     for rel in &rel_files {
+        if !is_safe_repo_regular_file(repo_root, rel) {
+            continue;
+        }
         let full = repo_root.join(rel);
         let bytes = match fs::read(&full) {
             Ok(b) => b,
@@ -404,9 +535,10 @@ where
             continue;
         }
         files_scanned += 1;
-        let text = String::from_utf8_lossy(&bytes);
+        let raw_text = String::from_utf8_lossy(&bytes);
+        let redacted = redact_secrets(&raw_text);
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        for chunk in chunk_text_file(&rel_str, &text) {
+        for chunk in chunk_text_file(&rel_str, &redacted.redacted_text) {
             current_chunks.insert(chunk.symbol_path.clone(), chunk);
         }
     }
@@ -854,6 +986,9 @@ pub fn sync_repo_structural_with_edges(
     let mut sym_to_id: HashMap<String, i64> = HashMap::new();
 
     for rel in &rel_paths {
+        if !is_safe_repo_regular_file(repo_root, rel) {
+            continue;
+        }
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         let full = repo_root.join(rel);
         let bytes = match fs::read(&full) {
@@ -866,13 +1001,15 @@ pub fn sync_repo_structural_with_edges(
         if !is_probably_text(&bytes) {
             continue;
         }
-        let text = match std::str::from_utf8(&bytes) {
+        let raw_text = match std::str::from_utf8(&bytes) {
             Ok(s) => s,
             Err(_) => {
                 incomplete_scan = true;
                 continue;
             }
         };
+        let redacted = redact_secrets(raw_text);
+        let text = redacted.redacted_text.as_str();
         files_scanned += 1;
         let imports = extract_file_imports(&rel_str, text);
         if !imports.is_empty() {
@@ -1243,4 +1380,91 @@ pub fn sync_repo_structural_with_edges(
         edges_inserted,
         mutated_memory_ids,
     })
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use crate::runtime::HashEmbeddingProvider;
+    use tempfile::TempDir;
+
+    #[test]
+    fn secret_path_denylist_blocks_credentials_and_traversal() {
+        for denied in [
+            ".env",
+            ".env.local",
+            "config/.env.production",
+            "id_rsa",
+            "keys/id_ed25519",
+            "certs/server.pem",
+            "certs/private.key",
+            "certs/bundle.p12",
+            ".npmrc",
+            ".netrc",
+            ".aws/credentials",
+            ".ssh/config",
+            "kubeconfig",
+            ".git/config",
+            ".mindfall/store.db",
+            "../outside.rs",
+            "/etc/passwd",
+        ] {
+            assert!(
+                is_denied_secret_rel_path(Path::new(denied)),
+                "expected denied: {denied}"
+            );
+        }
+        for allowed in [
+            "src/lib.rs",
+            "README.md",
+            "docs/credentials.md",
+            "config/app.toml",
+            "src/env_parser.rs",
+        ] {
+            assert!(
+                !is_denied_secret_rel_path(Path::new(allowed)),
+                "expected allowed: {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn ingest_blocks_symlinks_denied_files_and_redacts_inline_secrets() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let outside = tmp.path().join("outside.txt");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(&outside, "OUTSIDE_SECRET_TOKEN_9999").unwrap();
+
+        fs::write(repo.join(".env"), "DATABASE_URL=postgres://u:pass@host/db").unwrap();
+        fs::write(repo.join("tls.pem"), "-----BEGIN PRIVATE KEY-----\nSECRET").unwrap();
+        fs::write(
+            repo.join("app.rs"),
+            "pub fn init() {\n    let api_key = \"sk-proj-1234567890abcdefghijklmnop\";\n    let port = 9473;\n}\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, repo.join("escape_link.rs")).unwrap();
+
+        let (files, _) = list_repo_files(&repo).unwrap();
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["app.rs".to_string()]);
+
+        let db_dir = tmp.path().join("db");
+        let store = MindfallStore::create(&db_dir, 64).unwrap();
+        let emb = HashEmbeddingProvider::new(64);
+        let rep = sync_repo(&store, &emb, &repo, 1, 1, 1000).unwrap();
+        assert_eq!(rep.files_scanned, 1);
+
+        let active = load_active_repo_records(&store, 1, 1).unwrap();
+        assert!(!active.is_empty());
+        for rec in active.values() {
+            assert!(!rec.rec.content.contains("sk-proj-1234567890"));
+            assert!(!rec.rec.content.contains("OUTSIDE_SECRET_TOKEN_9999"));
+            assert!(rec.rec.content.contains("9473"));
+        }
+    }
 }

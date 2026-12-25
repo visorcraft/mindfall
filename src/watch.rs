@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -10,7 +9,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mongreldb_core::EmbeddingProvider;
 
 use crate::error::{MindfallError, Result};
-use crate::ingest::{sync_repo_structural_with_edges, sync_repo_with_progress, IngestProgress};
+use crate::ingest::{
+    is_denied_secret_rel_path, is_safe_repo_regular_file, run_sanitized_git_ls_files,
+    sync_repo_structural_with_edges, sync_repo_with_progress, IngestProgress,
+};
 use crate::memory_page::{reconcile_store_kv_cache_invalidations, MemoryPageStore};
 use crate::store::MindfallStore;
 
@@ -141,23 +143,23 @@ fn walk_non_git(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, (u64, i128)
                 }
             }
         } else if ft.is_file() {
-            if let (Ok(rel), Some(sig)) = (path.strip_prefix(root), file_sig(&path)) {
-                out.insert(rel.to_path_buf(), sig);
+            if let Ok(rel) = path.strip_prefix(root) {
+                if !is_denied_secret_rel_path(rel) {
+                    if let Some(sig) = file_sig(&path) {
+                        out.insert(rel.to_path_buf(), sig);
+                    }
+                }
             }
         }
     }
 }
 
 /// Capture a lightweight `(size, mtime_ns)` fingerprint map of repository files.
-/// Uses `git ls-files -z` (plus `.git/HEAD` and `.git/index`) inside git repositories,
-/// falling back to a filtered directory walk outside git repositories.
+/// Uses `git --no-optional-locks ls-files -z` (plus `.git/HEAD` and `.git/index`) inside git
+/// repositories, falling back to a filtered directory walk outside git repositories.
 pub fn snapshot_repo_fingerprint(repo_root: &Path) -> BTreeMap<PathBuf, (u64, i128)> {
     let mut out = BTreeMap::new();
-    let git_out = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["ls-files", "-z"])
-        .output();
+    let git_out = run_sanitized_git_ls_files(repo_root);
     if let Ok(output) = git_out {
         if output.status.success() {
             for slice in output.stdout.split(|b| *b == 0) {
@@ -166,8 +168,10 @@ pub fn snapshot_repo_fingerprint(repo_root: &Path) -> BTreeMap<PathBuf, (u64, i1
                 }
                 if let Ok(rel_str) = std::str::from_utf8(slice) {
                     let rel = PathBuf::from(rel_str);
-                    if let Some(sig) = file_sig(&repo_root.join(&rel)) {
-                        out.insert(rel, sig);
+                    if is_safe_repo_regular_file(repo_root, &rel) {
+                        if let Some(sig) = file_sig(&repo_root.join(&rel)) {
+                            out.insert(rel, sig);
+                        }
                     }
                 }
             }

@@ -13,6 +13,7 @@ pub mod error;
 pub mod evidence_compress;
 pub mod evidence_ir;
 pub mod explore;
+pub mod gguf_contract;
 pub mod hierarchical_route;
 pub mod hybrid_state_page;
 pub mod ingest;
@@ -101,13 +102,16 @@ pub use explore::{
     explore_codebase, summarize_hit_graph, AuthorizedTypedGraph, CallPath, ExploreBundle,
     ExploreEntry, ExploreNodeRef, ExploreRequest, HitGraphInfo,
 };
+pub use gguf_contract::{
+    verify_mindfall_gguf_contract, SidecarFileIdentity, StampedMindfallGgufContract,
+};
 pub use hierarchical_route::{
     route_authorized_shards, HierarchicalRoutePlan, NamespaceShard, ShardRouteQuery,
 };
 pub use ingest::{
     chunk_source_declaration_aware, content_sha256_hex, extract_file_imports, ingest_repo,
-    sync_repo, sync_repo_structural_with_edges, IngestReport, StructuralChunk,
-    StructuralSyncReport,
+    is_denied_secret_rel_path, is_safe_repo_regular_file, sync_repo,
+    sync_repo_structural_with_edges, IngestReport, StructuralChunk, StructuralSyncReport,
 };
 pub use kv_economics::{
     estimate_kv_storage, rebase_partial_rope_key, BoltKvGeometry, KvParitySummary,
