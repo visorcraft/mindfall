@@ -610,10 +610,12 @@ def format_match_centered_excerpt(
     query: str,
     symbols: Sequence[str] = (),
     max_tokens: int = 120,
+    preserve_diff_header: bool = False,
 ) -> str:
     """Deterministic match-centered excerpt matching Rust `format_match_centered_excerpt`.
 
-    Preserves any leading `file:` header, complete UTF-8/identifier boundaries,
+    Preserves any leading `file:` header (and optional diff headers when
+    `preserve_diff_header=True`), complete UTF-8/identifier boundaries,
     centers on the highest-density query/symbol line (centering oversized lines
     around the matched token), and falls back to a deterministic leading excerpt
     when no term matches.
@@ -623,12 +625,26 @@ def format_match_centered_excerpt(
     lines = content.splitlines()
     if not lines:
         return ""
-    header_line = lines[0] if lines[0].startswith("file:") else None
-    body_lines = lines[1:] if header_line is not None else lines
-    header_toks = len(header_line.split()) if header_line else 0
+    header_lines: List[str] = []
+    if lines[0].startswith("file:"):
+        header_lines.append(lines[0])
+        body_lines = lines[1:]
+    elif preserve_diff_header:
+        idx_h = 0
+        while idx_h < min(5, len(lines)):
+            ln_s = lines[idx_h]
+            if ln_s.startswith(("diff --git ", "index ", "--- ", "+++ ", "@@ ")):
+                header_lines.append(ln_s)
+                idx_h += 1
+            else:
+                break
+        body_lines = lines[idx_h:]
+    else:
+        body_lines = lines
+    header_toks = sum(max(1, len(hl.split())) for hl in header_lines)
     body_budget = max(1, max_tokens - header_toks)
     line_counts = [max(1, len(l.split())) for l in body_lines]
-    if sum(line_counts) <= body_budget:
+    if not body_lines or sum(line_counts) <= body_budget:
         return content
 
     tok_re = re.compile(r"[A-Za-z0-9_.:/-]+")
@@ -646,7 +662,7 @@ def format_match_centered_excerpt(
             best_hits = hits
             best_idx = idx
 
-    out_lines: List[str] = [header_line] if header_line is not None else []
+    out_lines: List[str] = list(header_lines)
     if best_idx is not None:
         lo = hi = best_idx
         used = line_counts[best_idx]
@@ -745,6 +761,8 @@ def format_mem_result(
     query: str = "",
     symbols: Sequence[str] = (),
     compact_tokens: int = 0,
+    compact_tokens_per_item: Optional[Sequence[int]] = None,
+    preserve_diff_header: bool = False,
     low_confidence: bool = False,
 ) -> str:
     """Format retrieved memory items into a deterministic <mem_result> block matching Rust to_xml()."""
@@ -758,7 +776,7 @@ def format_mem_result(
             f'<mem_result op="query" mode="{xml_escape_attr(mode)}" count="{len(items)}">'
         )
     lines = [open_tag]
-    for item in items:
+    for i_idx, item in enumerate(items):
         mid = item.get("id", "")
         symbol = xml_escape_attr(item.get("symbol_path", ""))
         kind = xml_escape_attr(item.get("memory_kind", ""))
@@ -771,9 +789,18 @@ def format_mem_result(
         state = xml_escape_attr(raw_state)
         score = float(item.get("_score", item.get("score", 0.0)))
         content = str(item.get("content", "")).strip()
-        if compact_tokens > 0:
+        item_budget = (
+            int(compact_tokens_per_item[i_idx])
+            if (compact_tokens_per_item is not None and i_idx < len(compact_tokens_per_item))
+            else int(compact_tokens)
+        )
+        if item_budget > 0:
             content = format_match_centered_excerpt(
-                content, query=query, symbols=symbols, max_tokens=compact_tokens
+                content,
+                query=query,
+                symbols=symbols,
+                max_tokens=item_budget,
+                preserve_diff_header=preserve_diff_header,
             )
         content = sanitize_evidence_body(content)
         header = (

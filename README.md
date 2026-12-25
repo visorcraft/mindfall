@@ -13,6 +13,7 @@ Native Rust persistent neural memory substrate, controlled retrieval benchmark h
 ## Documentation
 
 - [docs/architecture.md](docs/architecture.md) — End-to-end architecture, 3-table bi-temporal schema, and Approach 1 v3–v4.1 / Approach 2 v3–v6.1 design.
+- [docs/gate_optimization_guide.md](docs/gate_optimization_guide.md) — **Gate-by-gate 9-gate optimal configurations, causal reasoning, Do-Not-Re-Investigate NO-GO ledger, and active investigation tracker** for both `auto_syntax` (`[GOAL ACHIEVED]`) and `zero-router / u_shape` (`[ACTIVE BREAKTHROUGH]`).
 - [docs/protocol.md](docs/protocol.md) — Native `<mem_query>` / `<mem_result>` / `<mem_write>` / `<mem_supersede>` / `<mem_retire>` / `<mem_noop/>` protocol, opaque `<mem_result>` handling, and `-100` SFT masking specification.
 - [docs/benchmarks.md](docs/benchmarks.md) — Verified P0, P1 → P2c retrieval ladder, `v0.2.0` 63.5K retrieval benchmark, Approach 1 v1–v4 + Phase B Stage 1 strict un-leaked baseline, live Orange Pi 6 Plus TriPi hardware results, and Approach 2 v1–v6 comparisons.
 - [docs/deployment-tripi.md](docs/deployment-tripi.md) — Packing `TNPU0004` and running `mindfall_runtime` + TriPi (`DFlash` + `mmproj`) natively on ARM64 / Zhouyi V3 NPU.

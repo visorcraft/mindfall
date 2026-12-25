@@ -688,6 +688,31 @@ class MongrelKvController:
         self.doc_logit_bias_vec = staged_bias_vec
         self._reset_cache_tracking()
 
+    def set_doc_logit_bias_vec(
+        self,
+        doc_logit_bias_vec: Optional[torch.Tensor],
+        *,
+        target_device: Optional[torch.device] = None,
+    ) -> None:
+        """Live-update per-doc-token additive logit bias without resetting staged doc_kv."""
+        if doc_logit_bias_vec is None:
+            self.doc_logit_bias_vec = None
+            return
+        vec = doc_logit_bias_vec.reshape(-1)
+        if self.doc_kv:
+            any_k = next(iter(self.doc_kv.values()))[0]
+            expected_doc_len = int(any_k.shape[2])
+            if int(vec.numel()) != expected_doc_len:
+                raise ValueError(
+                    f"doc_logit_bias_vec length {int(vec.numel())} != expected doc_len {expected_doc_len}"
+                )
+            dev = target_device if target_device is not None else any_k.device
+        else:
+            dev = target_device if target_device is not None else vec.device
+        if not torch.isfinite(vec).all():
+            raise ValueError("doc_logit_bias_vec contains non-finite values")
+        self.doc_logit_bias_vec = vec.to(device=dev, dtype=torch.float32, non_blocking=True)
+
     def set_partitioned_residual(
         self,
         doc_kv: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
@@ -986,6 +1011,118 @@ def extract_doc_kv_pages_from_ids(
         pages = dict(controller.captured_kv)
         controller.set_off()
     return pages, int(inp_ids.shape[1])
+
+
+def _rotate_half_exact(x: torch.Tensor) -> torch.Tensor:
+    half = x.shape[-1] // 2
+    return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+
+def _find_model_rotary_emb(base_model: Any) -> Any:
+    """Locate the HF rotary_emb module on Gemma-4 / Bolt or wrapped PEFT models."""
+    cur = base_model
+    for _ in range(6):
+        rot = getattr(cur, "rotary_emb", None)
+        if rot is not None:
+            return rot
+        nxt = None
+        for attr in ("language_model", "model", "base_model"):
+            cand = getattr(cur, attr, None)
+            if cand is not None and cand is not cur:
+                nxt = cand
+                break
+        if nxt is None:
+            break
+        cur = nxt
+    raise RuntimeError("Could not locate rotary_emb module on model for exact RoPE rebasing")
+
+
+def shift_rope_keys_with_model(
+    base_model: Any,
+    k_tensor: torch.Tensor,
+    old_positions: Sequence[int],
+    new_positions: Sequence[int],
+    *,
+    layer_type: str = "full_attention",
+) -> torch.Tensor:
+    """Exact closed-form un-RoPE + re-RoPE of post-RoPE keys `[B, H, S, D]` using model rotary_emb.
+
+    Handles full, partial, and Gemma-4 proportional RoPE identically because unrotated dims
+    have `(cos=1, sin=0)` so `k * cos - rotate_half(k) * sin == k` bit-exactly.
+    """
+    if len(old_positions) != int(k_tensor.shape[2]) or len(new_positions) != int(k_tensor.shape[2]):
+        raise ValueError(
+            f"Position lengths ({len(old_positions)}, {len(new_positions)}) must match k seq_len {int(k_tensor.shape[2])}"
+        )
+    rotary = _find_model_rotary_emb(base_model)
+    dev = k_tensor.device
+    orig_dtype = k_tensor.dtype
+    dummy = torch.zeros((1, int(k_tensor.shape[2]), int(k_tensor.shape[-1])), device=dev, dtype=torch.float32)
+    old_pos_t = torch.tensor([list(int(p) for p in old_positions)], dtype=torch.long, device=dev)
+    new_pos_t = torch.tensor([list(int(p) for p in new_positions)], dtype=torch.long, device=dev)
+    try:
+        cos_old, sin_old = rotary(dummy, old_pos_t, layer_type=layer_type)
+        cos_new, sin_new = rotary(dummy, new_pos_t, layer_type=layer_type)
+    except TypeError:
+        cos_old, sin_old = rotary(dummy, old_pos_t)
+        cos_new, sin_new = rotary(dummy, new_pos_t)
+    # Shapes: [1, 1, S, D] broadcast cleanly against [B, H, S, D].
+    co = cos_old.float().unsqueeze(1)
+    so = sin_old.float().unsqueeze(1)
+    cn = cos_new.float().unsqueeze(1)
+    sn = sin_new.float().unsqueeze(1)
+    kf = k_tensor.float()
+    denom = (co * co + so * so).clamp_min(1e-12)
+    k_un = (kf * co - _rotate_half_exact(kf) * so) / denom
+    k_re = k_un * cn + _rotate_half_exact(k_un) * sn
+    return k_re.to(dtype=orig_dtype)
+
+
+@torch.no_grad()
+def splice_clean_slot_kv_pages(
+    base_model: Any,
+    controller: MongrelKvController,
+    joint_pages: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
+    prefix_ids: Sequence[int],
+    slot_ids: Sequence[int],
+    slot_start_pos: int,
+    scope_layers: Sequence[int],
+    device: str,
+) -> Dict[int, Tuple[torch.Tensor, torch.Tensor]]:
+    """BOS-cloned contiguous prefill of one slot + global-layer exact RoPE rebase spliced into joint_pages.
+
+    Prefills `[prefix_ids + slot_ids]` at contiguous positions `[0 .. p_len + s_len - 1]` so all
+    local SWA layers see clean BOS + prefix context with zero cross-chunk contamination or RoPE gap,
+    then re-RoPEs ONLY the full-attention `scope_layers` keys from `[p_len .. p_len + s_len - 1]`
+    to `[slot_start_pos .. slot_start_pos + s_len - 1]` and splices them into a shallow copy of `joint_pages`.
+    """
+    p_len = len(prefix_ids)
+    s_len = len(slot_ids)
+    if s_len <= 0:
+        return joint_pages
+    comb_ids = list(int(t) for t in prefix_ids) + list(int(t) for t in slot_ids)
+    clean_pages, _ = extract_doc_kv_pages_from_ids(
+        base_model, controller, comb_ids, device, scope_layers, pos_offset=0
+    )
+    old_pos = list(range(p_len, p_len + s_len))
+    new_pos = list(range(int(slot_start_pos), int(slot_start_pos) + s_len))
+    out: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+    for li, (jk, jv) in joint_pages.items():
+        if li not in clean_pages:
+            out[li] = (jk, jv)
+            continue
+        ck, cv = clean_pages[li]
+        ck_body = ck[:, :, p_len : p_len + s_len, :].to(device=jk.device, dtype=jk.dtype)
+        cv_body = cv[:, :, p_len : p_len + s_len, :].to(device=jv.device, dtype=jv.dtype)
+        ck_rebased = shift_rope_keys_with_model(
+            base_model, ck_body, old_pos, new_pos, layer_type="full_attention"
+        )
+        nk = jk.clone()
+        nv = jv.clone()
+        nk[:, :, slot_start_pos : slot_start_pos + s_len, :] = ck_rebased
+        nv[:, :, slot_start_pos : slot_start_pos + s_len, :] = cv_body
+        out[li] = (nk, nv)
+    return out
 
 
 def extract_block_attention_kv_pages(
@@ -1305,6 +1442,7 @@ def greedy_generate_with_mongrel_kv(
     stop_strings: Optional[Sequence[str]] = None,
     return_details: bool = False,
     logit_bias_fn: Optional[Callable[[Sequence[int]], Dict[int, float]]] = None,
+    step_callback: Optional[Callable[[Sequence[int]], None]] = None,
     repetition_penalty: Optional[float] = None,
     no_repeat_ngram_size: Optional[int] = None,
     ban_protocol_echo_prefix_ids: Optional[Sequence[Sequence[int]]] = None,
@@ -1359,6 +1497,8 @@ def greedy_generate_with_mongrel_kv(
             stop_token_id = next_tok
             break
         gen_ids.append(next_tok)
+        if step_callback is not None:
+            step_callback(gen_ids)
         if active_stop_strings:
             raw_so_far = tokenizer.decode(gen_ids, skip_special_tokens=False)
             hit_pos = -1

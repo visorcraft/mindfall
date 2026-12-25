@@ -122,6 +122,8 @@ def _strip_mem_result_envelope(doc_txt: str) -> str:
     """Convert `<mem_result ...>[mem:ID]...[/mem:ID]</mem_result>` into plain external-RAG blocks."""
     if not doc_txt:
         return ""
+    if normalize_headers:
+        doc_txt = _normalize_mem_block_headers_to_eval_schema(doc_txt)
     blocks = _split_mem_result_blocks(doc_txt)
     if blocks:
         return "\n\n".join(blk.strip() for _, blk in blocks if blk.strip())
@@ -848,11 +850,78 @@ def _all_cited_ids_retained(safe_doc: str, answer: str) -> bool:
     return cited.issubset(retained)
 
 
+_NORM_HDR_RE = re.compile(r"^\[mem:(\d+)([^\]]*)\]")
+
+
+def _normalize_mem_block_headers_to_eval_schema(doc_txt: str) -> str:
+    """Normalize training `[mem:ID ...]` headers to uniform eval-matched attributes.
+
+    Eliminates 100% SFT schema leakage where gold blocks carried `repo=... valid_from=...`
+    while distractors carried `kind="note" source="near_miss"`.
+    """
+    if not doc_txt:
+        return doc_txt
+    blocks = _split_mem_result_blocks(doc_txt)
+    if not blocks:
+        return doc_txt
+    out_blocks: List[str] = []
+    for mid, blk in blocks:
+        lines = blk.splitlines()
+        if not lines:
+            continue
+        hdr = lines[0]
+        attrs = dict(re.findall(r'([A-Za-z_][A-Za-z0-9_-]*)="([^"]*)"', hdr))
+        kind = attrs.get("kind", "code")
+        symbol = attrs.get("symbol", "")
+        repo = attrs.get("repo", "workspace")
+        valid_from = attrs.get("valid_from", "1700000000000000000")
+        state = attrs.get("state", "active")
+        score = attrs.get("score", "0.1600")
+        new_hdr = (
+            f'[mem:{mid} kind="{kind}" symbol="{symbol}" '
+            f'repo="{repo}" valid_from="{valid_from}" state="{state}" score="{score}"]'
+        )
+        out_blocks.append("\n".join([new_hdr] + lines[1:]))
+    joined = "\n".join(out_blocks)
+    if "<mem_result" in doc_txt.lower():
+        return f'<mem_result op="query" mode="hybrid" count="{len(out_blocks)}">\n{joined}\n</mem_result>'
+    return joined
+
+
+def _move_cited_block_first(doc_txt: str, answer: str) -> str:
+    """Place the gold-cited `[mem:ID]` block at slot 0 for SWA-free 24L teacher distillation."""
+    if not doc_txt:
+        return doc_txt
+    blocks = _split_mem_result_blocks(doc_txt)
+    if len(blocks) < 2:
+        return doc_txt
+    cited_ids = set(_MEM_CITE_ID_RE.findall(answer or ""))
+    if not cited_ids:
+        return doc_txt
+    cited = [blk for mid, blk in blocks if mid in cited_ids]
+    rest = [blk for mid, blk in blocks if mid not in cited_ids]
+    if not cited:
+        return doc_txt
+    joined = "\n".join(cited + rest)
+    if "<mem_result" in doc_txt.lower():
+        spans = find_mem_result_char_spans(doc_txt)
+        if spans:
+            s0, e0 = spans[0]
+            env = doc_txt[s0:e0]
+            gt = env.find(">")
+            close_pos = env.lower().rfind("</mem_result>")
+            if gt >= 0 and close_pos > gt:
+                return f"{doc_txt[:s0]}{env[:gt + 1]}\n{joined}\n{env[close_pos:]}{doc_txt[e0:]}"
+        return f'<mem_result op="query" mode="hybrid" count="{len(blocks)}">\n{joined}\n</mem_result>'
+    return joined
+
+
 def _pack_doc_txt_safely(
     tokenizer: Any,
     doc_txt: str,
     max_doc_tokens: int,
     answer: str = "",
+    normalize_headers: bool = False,
 ) -> Optional[str]:
     """Normalize and pack `[mem:ID]...[/mem:ID]` blocks inside `<mem_result>...</mem_result>`.
 
@@ -862,6 +931,8 @@ def _pack_doc_txt_safely(
     """
     if not doc_txt:
         return ""
+    if normalize_headers:
+        doc_txt = _normalize_mem_block_headers_to_eval_schema(doc_txt)
     blocks = _split_mem_result_blocks(doc_txt)
     if not blocks:
         # Distinguish legitimate empty `<mem_result ...></mem_result>` from malformed garbage.
@@ -2037,13 +2108,17 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         raise ValueError(
             f"--within-gold-sibling-ul-weight must be finite >= 0 (got {within_gold_sibling_ul_weight!r})"
         )
-    if (slot0_distractor_ul_weight > 0.0 or slot0_cite_ul_weight > 0.0) and doc_pack_order == "forward":
+    if (slot0_distractor_ul_weight > 0.0 or slot0_cite_ul_weight > 0.0) and (
+        doc_pack_order == "forward" or doc_pack_order_prob <= 0.0
+    ):
         print(
-            "[mkv-lora] WARNING: slot0 UL enabled with --doc-pack-order forward (p=0.0): "
-            "block 0 is retrieval rank 0, NOT the u_shape rank-1 decoy. Use --doc-pack-order u_shape.",
+            "[mkv-lora] WARNING: slot0 UL enabled with forward or doc_pack_order_prob==0.0: "
+            "block 0 is retrieval rank 0, NOT the u_shape rank-1 decoy. Use --doc-pack-order u_shape with prob > 0.",
             file=sys.stderr,
             flush=True,
         )
+    teacher_gold_first = bool(getattr(args, "teacher_gold_first", False))
+    normalize_train_mem_headers = bool(getattr(args, "normalize_train_mem_headers", False))
     if not math.isfinite(distractor_page_dropout_prob) or not (0.0 <= distractor_page_dropout_prob <= 1.0):
         raise ValueError(f"--distractor-page-dropout-prob must be in [0, 1] (got {distractor_page_dropout_prob!r})")
     if (
@@ -2336,7 +2411,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
 
             try:
                 safe_doc = _pack_doc_txt_safely(
-                    tokenizer, ex["doc_txt"], args.max_doc_tokens, answer=ex["answer"]
+                    tokenizer,
+                    ex["doc_txt"],
+                    args.max_doc_tokens,
+                    answer=ex["answer"],
+                    normalize_headers=normalize_train_mem_headers,
                 )
                 if safe_doc is None:
                     skip_reasons["doc_unfit"] += 1
@@ -2345,6 +2424,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 if not _all_cited_ids_retained(safe_doc, ex["answer"]):
                     skip_reasons["cited_block_truncated"] += 1
                     continue
+                teacher_d_ids: Optional[List[int]] = None
                 if safe_doc:
                     if distractor_page_dropout_prob > 0.0 and not _is_abstention_example(ex):
                         dropped_doc, n_dropped = apply_distractor_page_dropout(
@@ -2354,18 +2434,28 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             safe_doc = dropped_doc
                             distractor_dropout_applied += 1
                             distractor_blocks_dropped += n_dropped
+                    pre_reorder_doc = safe_doc
                     if doc_pack_order != "forward" and doc_pack_order_prob > 0.0 and rng.random() < doc_pack_order_prob:
                         reordered_doc, did_reorder = apply_pack_order_to_doc(safe_doc, doc_pack_order, rng=rng)
                         if did_reorder and _all_cited_ids_retained(reordered_doc, ex["answer"]):
                             safe_doc = reordered_doc
                             doc_pack_order_applied += 1
                     doc_for_prompt = safe_doc
+                    use_plain_doc = False
                     if external_rag_plain_doc_prob > 0.0 and rng.random() < external_rag_plain_doc_prob:
                         stripped_doc = _strip_mem_result_envelope(safe_doc)
                         if stripped_doc:
                             doc_for_prompt = stripped_doc
                             plain_doc_draws += 1
+                            use_plain_doc = True
                     d_ids, q_ids = build_paired_chat_token_ids(tokenizer, doc_for_prompt, ex["question"])
+                    if teacher_gold_first and teacher_kl_weight > 0.0:
+                        t_doc = _move_cited_block_first(pre_reorder_doc, ex["answer"])
+                        if use_plain_doc:
+                            t_stripped = _strip_mem_result_envelope(t_doc)
+                            if t_stripped:
+                                t_doc = t_stripped
+                        teacher_d_ids, _ = build_paired_chat_token_ids(tokenizer, t_doc, ex["question"])
                 else:
                     # Codex R16 P1: Preserve full no-memory chat prefix (system prompt + BOS + turn tags).
                     p1, p2 = build_paired_chat_token_ids(tokenizer, "", ex["question"])
@@ -2446,7 +2536,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 if teacher_kl_weight > 0.0 and d_ids:
                     controller.set_off()
                     peft_model.eval()
-                    full_ids = torch.tensor([d_ids + qa_ids], dtype=torch.long, device=device)
+                    t_src_d_ids = teacher_d_ids if (teacher_d_ids is not None and len(teacher_d_ids) > 0) else d_ids
+                    full_ids = torch.tensor([t_src_d_ids + qa_ids], dtype=torch.long, device=device)
                     try:
                         with torch.no_grad():
                             if teacher_uses_adapter:
@@ -3406,6 +3497,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--slot0-cite-ul-weight", type=float, default=0.0, help="Mechanism A opt-in: unlikelihood weight against slot-0 decoy [mem:ID] digit tokens at aligned leading citation positions (default 0.0)")
     p.add_argument("--within-gold-sibling-ul-weight", type=float, default=0.0, help="Mechanism B opt-in: unlikelihood weight against uncited sibling literals from the cited gold block itself (default 0.0)")
     p.add_argument("--odd-rank-upsample", type=int, default=1, help="Wave 16 B1 opt-in: repeat multi-block rows where a cited block sits at odd retrieval index (1..8, default 1)")
+    p.add_argument("--teacher-gold-first", action="store_true", default=False, help="Cross-order teacher KL: place gold-cited block at slot 0 for 24L teacher forward to prevent SWA clipping during u_shape training")
+    p.add_argument("--normalize-train-mem-headers", action="store_true", default=False, help="Normalize all training [mem:ID ...] headers to uniform eval-matched schema (eliminates repo= vs kind=note leakage)")
     p.add_argument("--text-rag-only", action="store_true", default=False, help="Control mode: run full [doc + query + answer] prompt-text RAG forward with KV injection off using the identical loss/data recipe")
     p.add_argument("--lora-r", type=int, default=16)
     p.add_argument("--lora-alpha", type=int, default=32)

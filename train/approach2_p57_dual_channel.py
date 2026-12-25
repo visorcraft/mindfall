@@ -886,6 +886,8 @@ def _generate_with_scope_kv(
     token_bits_spans: Optional[Sequence[Tuple[int, int, int]]] = None,
     value_permutation: Optional[Sequence[int]] = None,
     logit_bias_fn: Optional[Callable[[Sequence[int]], Dict[int, float]]] = None,
+    step_callback: Optional[Callable[[Sequence[int]], None]] = None,
+    decode_pos_shift: int = 0,
 ) -> Any:
     from approach2_p58_mongrel_kv import quantize_pages_per_layer, shuffle_kv_values
 
@@ -914,10 +916,11 @@ def _generate_with_scope_kv(
             base_model,
             tokenizer,
             p_ids,
-            pos_offset=doc_len,
+            pos_offset=doc_len + int(decode_pos_shift),
             max_new_tokens=max_new_tokens,
             return_details=return_details,
             logit_bias_fn=logit_bias_fn,
+            step_callback=step_callback,
         )
     finally:
         controller.set_off()
@@ -1378,6 +1381,7 @@ def _pack_evidence_hits_within_budget(
     use_chat_template: bool,
     pack_order: str = "forward",
     symbol_sidecar: str = "off",
+    rank_weighted_compaction: bool = False,
 ) -> Dict[str, Any]:
     """Pack retrieved hits into `<= max_doc_tokens` without ever breaking XML wrappers.
 
@@ -1420,26 +1424,44 @@ def _pack_evidence_hits_within_budget(
         if not sc_txt:
             return doc_body
         if symbol_sidecar == "tail":
+            if use_chat_template and doc_body.rstrip().endswith("</mem_result>"):
+                idx_close = doc_body.rfind("</mem_result>")
+                return f"{doc_body[:idx_close].rstrip()}\n{sc_txt}\n{doc_body[idx_close:]}"
             return f"{doc_body}\n{sc_txt}"
         return f"{sc_txt}\n{doc_body}"
 
-    def _fmt(items: Sequence[Dict[str, Any]], compact_words: int = 0, rank_items: Optional[Sequence[Dict[str, Any]]] = None) -> str:
+    query_syms = sorted(extract_expected_symbols(query or ""))
+
+    def _fmt(
+        items: Sequence[Dict[str, Any]],
+        compact_words: int = 0,
+        rank_items: Optional[Sequence[Dict[str, Any]]] = None,
+        compact_per_item: Optional[Sequence[int]] = None,
+    ) -> str:
         if use_chat_template:
             base_doc = format_mem_result(
                 items,
                 mode=mode,
                 query=query,
+                symbols=query_syms if rank_weighted_compaction else (),
                 compact_tokens=compact_words,
+                compact_tokens_per_item=compact_per_item,
+                preserve_diff_header=bool(rank_weighted_compaction),
                 low_confidence=False,
             )
         else:
             parts = []
-            for h in items:
+            for ii, h in enumerate(items):
                 body = str(h.get("content") or "").strip()
-                if compact_words > 0:
+                cw = (
+                    int(compact_per_item[ii])
+                    if (compact_per_item is not None and ii < len(compact_per_item))
+                    else int(compact_words)
+                )
+                if cw > 0:
                     words = body.split()
-                    if len(words) > compact_words:
-                        body = " ".join(words[:compact_words]) + " ..."
+                    if len(words) > cw:
+                        body = " ".join(words[:cw]) + " ..."
                 parts.append(f"[mem:{h['id']}] {body}")
             base_doc = "\n\n".join(parts)
         return _attach_sidecar(base_doc, rank_items if rank_items is not None else items)
@@ -1471,17 +1493,32 @@ def _pack_evidence_hits_within_budget(
     for k_keep in range(len(hits), 0, -1):
         cand_hits = list(hits[:k_keep])
         ordered_cand = _reorder_packed_hits(cand_hits, eff_order) if eff_order != "forward" else cand_hits
-        lo, hi = 1, max(16, int(max_doc_tokens))
         found_for_k: Optional[Tuple[int, str, int]] = None
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            cand_doc = _fmt(ordered_cand, compact_words=mid, rank_items=cand_hits)
-            cand_toks = _tok_len(cand_doc)
-            if cand_toks <= max_doc_tokens:
-                found_for_k = (mid, cand_doc, cand_toks)
-                lo = mid + 1
-            else:
-                hi = mid - 1
+        if rank_weighted_compaction and len(cand_hits) >= 3:
+            # Keep top-2 ranked hits uncompacted (up to 450 words) while compacting ranks 2..k-1 first.
+            top2_ids = {h.get("id") for h in cand_hits[:2]}
+            lo_r, hi_r = 16, max(16, int(max_doc_tokens))
+            while lo_r <= hi_r:
+                mid_r = (lo_r + hi_r) // 2
+                per_item = [450 if h.get("id") in top2_ids else mid_r for h in ordered_cand]
+                cand_doc = _fmt(ordered_cand, compact_words=0, rank_items=cand_hits, compact_per_item=per_item)
+                cand_toks = _tok_len(cand_doc)
+                if cand_toks <= max_doc_tokens:
+                    found_for_k = (mid_r, cand_doc, cand_toks)
+                    lo_r = mid_r + 1
+                else:
+                    hi_r = mid_r - 1
+        if found_for_k is None:
+            lo, hi = 1, max(16, int(max_doc_tokens))
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand_doc = _fmt(ordered_cand, compact_words=mid, rank_items=cand_hits)
+                cand_toks = _tok_len(cand_doc)
+                if cand_toks <= max_doc_tokens:
+                    found_for_k = (mid, cand_doc, cand_toks)
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
         if found_for_k is not None:
             _best_mid, best_doc, best_toks = found_for_k
             best_kept = list(ordered_cand)
@@ -2521,7 +2558,19 @@ def _run_locked_120_suite(
     cacheblend_ratio: float = 0.15,
     symbol_sidecar: str = "off",
     rank0_attn_bias: float = 0.0,
+    rank0_head_ramp: float = 0.0,
+    head_ramp_tokens: int = 128,
+    slot0_damp: float = 0.0,
+    other_damp: float = 0.0,
+    cite_lock_head_ramp: float = 0.0,
+    cite_lock_noncite_damp: float = 0.0,
+    decode_pos_shift: int = 0,
+    clean_slot7_prefill: bool = False,
+    rank_weighted_compaction: bool = False,
     rank0_q8: bool = False,
+    top2_q8: bool = False,
+    query_ids_filter: Optional[Sequence[int]] = None,
+    fast_arms: bool = False,
     span_trie_bias: float = 0.0,
     span_trie_all_arms: bool = False,
     max_new_tokens_by_domain: Optional[Dict[str, int]] = None,
@@ -2551,14 +2600,17 @@ def _run_locked_120_suite(
 
     # Build & validate arm definitions before loading corpus, embeddings, or retriever.
     # Each tuple: (arm_name, arm_mode, quant_bits, scope_key, sliding_bias, layer_bits_override)
-    arms_cfg: List[Tuple[str, str, int, str, Optional[float], Optional[Dict[int, int]]]] = [
-        ("locked_arm0_mem_off", "mem_off", 16, primary_scope_key, None, None),
-        ("locked_arm1_prompt_text_rag", "prompt_text_rag", 16, primary_scope_key, None, None),
-    ]
+    arms_cfg: List[Tuple[str, str, int, str, Optional[float], Optional[Dict[int, int]]]] = []
+    if not fast_arms:
+        arms_cfg.extend([
+            ("locked_arm0_mem_off", "mem_off", 16, primary_scope_key, None, None),
+            ("locked_arm1_prompt_text_rag", "prompt_text_rag", 16, primary_scope_key, None, None),
+        ])
     if include_hf_oracle:
         arms_cfg.append(("locked_arm1b_hf_generate_oracle", "hf_oracle", 16, primary_scope_key, None, None))
-    for sk in resolved_scopes:
-        arms_cfg.append((f"locked_arm2_mongrel_kv_{sk}_bf16", "mongrel_kv", 16, sk, None, None))
+    if not fast_arms:
+        for sk in resolved_scopes:
+            arms_cfg.append((f"locked_arm2_mongrel_kv_{sk}_bf16", "mongrel_kv", 16, sk, None, None))
     if not skip_int8:
         int8_targets = resolved_scopes if int8_all_scopes else [primary_scope_key]
         for sk in int8_targets:
@@ -2577,7 +2629,7 @@ def _run_locked_120_suite(
                 f"exact layers {sorted(req_layers)}, got {sorted(got_layers)}"
             )
         arms_cfg.append((f"locked_arm5_mongrel_kv_{primary_scope_key}_{lb_name}", "mongrel_kv", 8, primary_scope_key, None, lb_map))
-    if reader is not None and embed_layer is not None:
+    if not fast_arms and reader is not None and embed_layer is not None:
         arms_cfg.append((f"locked_arm4_dual_channel_literal_plus_{primary_scope_key}_bf16", "dual_channel", 16, primary_scope_key, None, None))
     mm_budgets = [int(x) for x in (micro_manifest_tokens or ()) if int(x) > 0]
     for mm_b in mm_budgets:
@@ -2628,8 +2680,11 @@ def _run_locked_120_suite(
         embed_fn = build_retriever_embedder(str(retriever_dir))
 
     # Retrieve strict NO-PREFIX top-K once per query so all arms share identical evidence!
+    query_ids_set = {int(x) for x in query_ids_filter} if query_ids_filter else None
     prepared: List[Dict[str, Any]] = []
     for idx, gold in enumerate(locked_rows):
+        if query_ids_set is not None and idx not in query_ids_set:
+            continue
         q_txt = str(gold.get("query_text") or "")
         if not q_txt and gold.get("messages"):
             for m in gold["messages"]:
@@ -2679,6 +2734,7 @@ def _run_locked_120_suite(
             use_chat_template=use_chat_template,
             pack_order=pack_order,
             symbol_sidecar=symbol_sidecar,
+            rank_weighted_compaction=bool(rank_weighted_compaction),
         )
         # Codex R11 P2-04: align literal reader evidence with the exact budget-retained hits,
         # selecting the highest-scored hit even when `pack_order` reorders the packed XML.
@@ -2976,29 +3032,104 @@ def _run_locked_120_suite(
                 merged_pages.update(sk_pages)
             pages_raw = merged_pages
 
-            if (float(rank0_attn_bias) != 0.0 or bool(rank0_q8)) and d_len > 0:
+            need_chunk_meta = (
+                float(rank0_attn_bias) != 0.0
+                or float(rank0_head_ramp) != 0.0
+                or float(slot0_damp) != 0.0
+                or float(other_damp) != 0.0
+                or float(cite_lock_head_ramp) != 0.0
+                or float(cite_lock_noncite_damp) != 0.0
+                or bool(clean_slot7_prefill)
+                or bool(rank0_q8)
+                or bool(top2_q8)
+            )
+            chunk_intervals_by_id: Dict[str, List[Tuple[int, int]]] = {}
+            chunk_slot_intervals: List[Tuple[str, int, int]] = []
+            if need_chunk_meta and d_len > 0:
                 r0_hits = item.get("retained_hits_rank_order") or []
                 rank0_id = str(r0_hits[0].get("id")) if r0_hits and r0_hits[0].get("id") is not None else None
-                if rank0_id is not None:
-                    r_segs, r_cidx, r_mids = split_doc_ids_with_chunk_metadata(
-                        tokenizer, doc_txt, q_txt, paired_d_ids, use_chat_template=use_chat_template
-                    )
-                    r_spans: List[Tuple[int, int]] = []
-                    cur_pos = 0
-                    for sg in r_segs:
-                        r_spans.append((cur_pos, cur_pos + len(sg)))
-                        cur_pos += len(sg)
-                    r0_tok_intervals = [
-                        r_spans[si] for si in r_cidx if si < len(r_mids) and r_mids[si] == rank0_id
-                    ]
-                    if r0_tok_intervals:
-                        if float(rank0_attn_bias) != 0.0:
-                            vec = torch.zeros(d_len, dtype=torch.float32)
-                            for st_p, en_p in r0_tok_intervals:
-                                vec[st_p:en_p] = float(rank0_attn_bias)
-                            doc_bias_vec = vec
-                        if bool(rank0_q8):
-                            rank0_token_spans = [(st_p, en_p, 8) for st_p, en_p in r0_tok_intervals]
+                rank1_id = (
+                    str(r0_hits[1].get("id"))
+                    if len(r0_hits) >= 2 and r0_hits[1].get("id") is not None
+                    else None
+                )
+                r_segs, r_cidx, r_mids = split_doc_ids_with_chunk_metadata(
+                    tokenizer, doc_txt, q_txt, paired_d_ids, use_chat_template=use_chat_template
+                )
+                r_spans: List[Tuple[int, int]] = []
+                cur_pos = 0
+                for sg in r_segs:
+                    r_spans.append((cur_pos, cur_pos + len(sg)))
+                    cur_pos += len(sg)
+                for si in r_cidx:
+                    if si < len(r_mids) and r_mids[si]:
+                        cid_s = str(r_mids[si])
+                        st_p, en_p = r_spans[si]
+                        chunk_intervals_by_id.setdefault(cid_s, []).append((st_p, en_p))
+                        chunk_slot_intervals.append((cid_s, st_p, en_p))
+
+                if bool(clean_slot7_prefill) and rank0_id and rank0_id in chunk_intervals_by_id and len(r_segs) >= 2:
+                    from approach2_p58_mongrel_kv import splice_clean_slot_kv_pages
+
+                    prefix_toks = r_segs[0]
+                    r0_st, r0_en = chunk_intervals_by_id[rank0_id][-1]
+                    if r0_st > len(prefix_toks):
+                        _sync_cuda_if_needed(device)
+                        t_s7 = time.perf_counter()
+                        pages_raw = splice_clean_slot_kv_pages(
+                            base_model,
+                            controller,
+                            pages_raw,
+                            prefix_toks,
+                            paired_d_ids[r0_st:r0_en],
+                            r0_st,
+                            list(pages_raw.keys()),
+                            str(device),
+                        )
+                        _sync_cuda_if_needed(device)
+                        s7_ms = (time.perf_counter() - t_s7) * 1000.0
+                        for sk in kv_ms_by_scope:
+                            kv_ms_by_scope[sk] += s7_ms
+
+                has_static_bias = (
+                    float(rank0_attn_bias) != 0.0
+                    or float(rank0_head_ramp) != 0.0
+                    or float(slot0_damp) != 0.0
+                    or float(other_damp) != 0.0
+                )
+                if has_static_bias and chunk_slot_intervals:
+                    vec = torch.zeros(d_len, dtype=torch.float32)
+                    ramp_len = max(1, int(head_ramp_tokens))
+                    for slot_idx, (cid_s, st_p, en_p) in enumerate(chunk_slot_intervals):
+                        if rank0_id is not None and cid_s == rank0_id:
+                            if float(rank0_attn_bias) != 0.0:
+                                vec[st_p:en_p] += float(rank0_attn_bias)
+                            if float(rank0_head_ramp) != 0.0:
+                                span_len = en_p - st_p
+                                r_lim = min(span_len, ramp_len)
+                                ramp_vals = torch.linspace(
+                                    float(rank0_head_ramp),
+                                    0.0,
+                                    steps=r_lim,
+                                    dtype=torch.float32,
+                                )
+                                vec[st_p : st_p + r_lim] += ramp_vals
+                        elif slot_idx == 0 and len(chunk_slot_intervals) >= 2 and float(slot0_damp) != 0.0:
+                            vec[st_p:en_p] += float(slot0_damp)
+                        elif float(other_damp) != 0.0:
+                            vec[st_p:en_p] += float(other_damp)
+                    doc_bias_vec = vec
+
+                if bool(top2_q8) or bool(rank0_q8):
+                    q8_spans: List[Tuple[int, int, int]] = []
+                    if rank0_id and rank0_id in chunk_intervals_by_id:
+                        for st_p, en_p in chunk_intervals_by_id[rank0_id]:
+                            q8_spans.append((st_p, en_p, 8))
+                    if bool(top2_q8) and rank1_id and rank1_id in chunk_intervals_by_id:
+                        for st_p, en_p in chunk_intervals_by_id[rank1_id]:
+                            q8_spans.append((st_p, en_p, 8))
+                    if q8_spans:
+                        rank0_token_spans = q8_spans
 
         block_pages_full: Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor]]] = None
         block_seg_spans: List[Tuple[int, int]] = []
@@ -3119,6 +3250,45 @@ def _run_locked_120_suite(
             elif arm_mode == "mongrel_kv":
                 assert pages_raw is not None
                 kv_ms = kv_ms_by_scope.get(arm_scope_key, 0.0)
+                cite_lock_cb: Optional[Callable[[Sequence[int]], None]] = None
+                if (
+                    (float(cite_lock_head_ramp) != 0.0 or float(cite_lock_noncite_damp) != 0.0)
+                    and chunk_intervals_by_id
+                    and d_len > 0
+                ):
+                    _locked_state = {"cid": None}
+                    _ramp_len = max(1, int(head_ramp_tokens))
+
+                    def _on_decode_step(cur_gen_ids: Sequence[int]) -> None:
+                        if _locked_state["cid"] is not None or len(cur_gen_ids) > 48:
+                            return
+                        so_far = tokenizer.decode(cur_gen_ids, skip_special_tokens=False)
+                        m_cite = _COMPLETE_MEM_CITE_RE.search(so_far)
+                        if m_cite is None:
+                            return
+                        cited_id = m_cite.group(1)
+                        if cited_id not in chunk_intervals_by_id:
+                            return
+                        _locked_state["cid"] = cited_id
+                        dyn_vec = torch.zeros(d_len, dtype=torch.float32)
+                        for cid_k, ivals in chunk_intervals_by_id.items():
+                            for st_p, en_p in ivals:
+                                if cid_k == cited_id:
+                                    if float(cite_lock_head_ramp) != 0.0:
+                                        r_lim = min(en_p - st_p, _ramp_len)
+                                        dyn_vec[st_p : st_p + r_lim] = torch.linspace(
+                                            float(cite_lock_head_ramp),
+                                            0.0,
+                                            steps=r_lim,
+                                            dtype=torch.float32,
+                                        )
+                                else:
+                                    if float(cite_lock_noncite_damp) != 0.0:
+                                        dyn_vec[st_p:en_p] = float(cite_lock_noncite_damp)
+                        controller.set_doc_logit_bias_vec(dyn_vec, target_device=device)
+
+                    cite_lock_cb = _on_decode_step
+
                 _sync_cuda_if_needed(device)
                 t_g0 = time.perf_counter()
                 pred, gen_details = _generate_with_scope_kv(
@@ -3138,6 +3308,8 @@ def _run_locked_120_suite(
                     layer_bits_override=arm_layer_bits,
                     token_bits_spans=rank0_token_spans if (q_bits < 16 or arm_layer_bits) else None,
                     logit_bias_fn=item_span_bias_fn,
+                    step_callback=cite_lock_cb,
+                    decode_pos_shift=int(decode_pos_shift),
                 )
                 _sync_cuda_if_needed(device)
                 gen_ms = (time.perf_counter() - t_g0) * 1000.0
@@ -3970,7 +4142,23 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             cacheblend_ratio=float(getattr(args, "suite2_cacheblend_ratio", 0.15)),
             symbol_sidecar=str(getattr(args, "suite2_symbol_sidecar", "off")),
             rank0_attn_bias=float(getattr(args, "suite2_rank0_attn_bias", 0.0)),
+            rank0_head_ramp=float(getattr(args, "suite2_rank0_head_ramp", 0.0)),
+            head_ramp_tokens=int(getattr(args, "suite2_head_ramp_tokens", 128)),
+            slot0_damp=float(getattr(args, "suite2_slot0_damp", 0.0)),
+            other_damp=float(getattr(args, "suite2_other_damp", 0.0)),
+            cite_lock_head_ramp=float(getattr(args, "suite2_cite_lock_head_ramp", 0.0)),
+            cite_lock_noncite_damp=float(getattr(args, "suite2_cite_lock_noncite_damp", 0.0)),
+            decode_pos_shift=int(getattr(args, "suite2_decode_pos_shift", 0)),
+            clean_slot7_prefill=bool(getattr(args, "suite2_clean_slot7_prefill", False)),
+            rank_weighted_compaction=bool(getattr(args, "suite2_rank_weighted_compaction", False)),
             rank0_q8=bool(getattr(args, "suite2_rank0_q8", False)),
+            top2_q8=bool(getattr(args, "suite2_top2_q8", False)),
+            query_ids_filter=(
+                [int(x.strip()) for x in str(args.suite2_query_ids).split(",") if x.strip()]
+                if str(getattr(args, "suite2_query_ids", "") or "").strip()
+                else None
+            ),
+            fast_arms=bool(getattr(args, "suite2_fast_arms", False)),
             span_trie_bias=float(args.suite2_span_trie_bias),
             span_trie_all_arms=bool(args.suite2_span_trie_all_arms),
             max_new_tokens_by_domain=_parse_max_new_tokens_by_domain(args.max_new_tokens_by_domain),
@@ -4191,7 +4379,23 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             cacheblend_ratio=float(getattr(args, "suite2_cacheblend_ratio", 0.15)),
             symbol_sidecar=str(getattr(args, "suite2_symbol_sidecar", "off")),
             rank0_attn_bias=float(getattr(args, "suite2_rank0_attn_bias", 0.0)),
+            rank0_head_ramp=float(getattr(args, "suite2_rank0_head_ramp", 0.0)),
+            head_ramp_tokens=int(getattr(args, "suite2_head_ramp_tokens", 128)),
+            slot0_damp=float(getattr(args, "suite2_slot0_damp", 0.0)),
+            other_damp=float(getattr(args, "suite2_other_damp", 0.0)),
+            cite_lock_head_ramp=float(getattr(args, "suite2_cite_lock_head_ramp", 0.0)),
+            cite_lock_noncite_damp=float(getattr(args, "suite2_cite_lock_noncite_damp", 0.0)),
+            decode_pos_shift=int(getattr(args, "suite2_decode_pos_shift", 0)),
+            clean_slot7_prefill=bool(getattr(args, "suite2_clean_slot7_prefill", False)),
+            rank_weighted_compaction=bool(getattr(args, "suite2_rank_weighted_compaction", False)),
             rank0_q8=bool(getattr(args, "suite2_rank0_q8", False)),
+            top2_q8=bool(getattr(args, "suite2_top2_q8", False)),
+            query_ids_filter=(
+                [int(x.strip()) for x in str(args.suite2_query_ids).split(",") if x.strip()]
+                if str(getattr(args, "suite2_query_ids", "") or "").strip()
+                else None
+            ),
+            fast_arms=bool(getattr(args, "suite2_fast_arms", False)),
             span_trie_bias=float(args.suite2_span_trie_bias),
             span_trie_all_arms=bool(args.suite2_span_trie_all_arms),
             max_new_tokens_by_domain=_parse_max_new_tokens_by_domain(args.max_new_tokens_by_domain),
@@ -4289,7 +4493,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite2-cacheblend-ratio", type=float, default=0.15, help="Fraction of post-chunk-0 tokens recomputed in the Oracle CacheBlend HKVD upper-bound baseline (default: 0.15)")
     p.add_argument("--suite2-symbol-sidecar", choices=_VALID_SYMBOL_SIDECAR_MODES, default="off", help="Opt-in compact [sym:ID] symbol-header sidecar placement inside max_doc_tokens (off|tail|head; reported distinctly from KV-only)")
     p.add_argument("--suite2-rank0-attn-bias", type=float, default=0.0, help="Opt-in additive attention logit bias over rank-0 chunk KV tokens (0.0 disables)")
+    p.add_argument("--suite2-rank0-head-ramp", type=float, default=0.0, help="Opt-in linearly decaying additive attention logit bias over the first --suite2-head-ramp-tokens tokens of rank-0 chunk KV (0.0 disables)")
+    p.add_argument("--suite2-head-ramp-tokens", type=int, default=128, help="Token length of the leading head-ramp bias window (default: 128)")
+    p.add_argument("--suite2-slot0-damp", type=float, default=0.0, help="Opt-in additive attention logit bias (negative) on physical slot-0 chunk KV when slot 0 is not rank-0 (0.0 disables)")
+    p.add_argument("--suite2-other-damp", type=float, default=0.0, help="Opt-in additive attention logit bias (negative) on non-rank-0, non-slot-0 chunks (0.0 disables)")
+    p.add_argument("--suite2-cite-lock-head-ramp", type=float, default=0.0, help="Opt-in live decode phase-2 head-ramp bias applied to cited chunk [mem:X] immediately after citation closes (0.0 disables)")
+    p.add_argument("--suite2-cite-lock-noncite-damp", type=float, default=0.0, help="Opt-in live decode phase-2 soft damping applied to all chunks Y!=X immediately after [mem:X] closes (0.0 disables)")
+    p.add_argument("--suite2-decode-pos-shift", type=int, default=0, help="Opt-in virtual decode position offset added to doc_len (shifts slot-7 into flat far-field RoPE; 0 disables)")
+    p.add_argument("--suite2-clean-slot7-prefill", action="store_true", help="Opt-in BOS-cloned contiguous prefill for rank-0 chunk + global-only exact RoPE rebase spliced into joint KV")
+    p.add_argument("--suite2-rank-weighted-compaction", action="store_true", help="Opt-in rank-weighted budget compaction preserving top-2 hits + diff headers before compacting ranks 2..7")
     p.add_argument("--suite2-rank0-q8", action="store_true", help="Opt-in per-token Q8 precision promotion for rank-0 chunk tokens inside mixed-bit quantized KV arms")
+    p.add_argument("--suite2-top2-q8", action="store_true", help="Opt-in per-token Q8 precision promotion for both rank-0 and rank-1 chunk tokens inside mixed-bit quantized KV arms")
+    p.add_argument("--suite2-query-ids", default="", help="Optional comma-separated 0-based query indices to evaluate for rapid diagnostic probes (empty = all)")
+    p.add_argument("--suite2-fast-arms", action="store_true", help="Skip mem_off, prompt_text_rag, bf16, and dual_channel arms to run only explicit --suite2-layer-bits / int8 arms rapidly")
     p.add_argument("--suite2-span-trie-bias", type=float, default=0.0, help="Opt-in AuthorizedSpanTrie conditional next-token literal bias strength (0.0 disables)")
     p.add_argument("--suite2-span-trie-all-arms", action="store_true", help="Apply --suite2-span-trie-bias to prompt_text_rag as well as MongrelKV arms (default off for historical reproducibility)")
     p.add_argument("--max-new-tokens-by-domain", action="append", default=[], help="Repeatable per-domain Suite 2 max_new_tokens override, e.g. --max-new-tokens-by-domain memoryagentbench_locked_eval=512")
