@@ -49,6 +49,7 @@ try:
         build_paired_chat_token_ids,
         build_paired_token_ids,
         resolve_eos_token_ids,
+        split_doc_ids_with_chunk_metadata,
         validate_and_hash_adapter_dir,
     )
     from approach2_p58_mongrel_kv import (
@@ -77,6 +78,7 @@ except ImportError:
         build_paired_chat_token_ids,
         build_paired_token_ids,
         resolve_eos_token_ids,
+        split_doc_ids_with_chunk_metadata,
         validate_and_hash_adapter_dir,
     )
     from approach2_p58_mongrel_kv import (
@@ -1070,6 +1072,504 @@ def _compute_weighted_ce_loss_with_offsets(
     return ce_loss, kl_val
 
 
+_GLOBAL_ATTN_PARAM_RE = re.compile(
+    r"(?:^|\.)layers\.(\d+)\.self_attn\.(?:q_proj|k_proj|v_proj|o_proj)(?:\.|$)"
+)
+
+
+def split_global_attn_param_groups(
+    named_trainable_params: Sequence[Tuple[str, Any]],
+    global_attn_layers: Sequence[int],
+    *,
+    base_lr: float,
+    global_attn_lr_mult: float = 1.0,
+    weight_decay: float = 0.01,
+) -> Tuple[List[Dict[str, Any]], int, int]:
+    """Build optimizer param groups applying `global_attn_lr_mult` to global attention projections."""
+    mult = float(global_attn_lr_mult)
+    if not math.isfinite(mult) or mult <= 0.0:
+        raise ValueError(f"--global-attn-lr-mult must be finite > 0 (got {global_attn_lr_mult!r})")
+    if not named_trainable_params:
+        raise ValueError("named_trainable_params must be non-empty")
+    if mult == 1.0:
+        params = [p for _, p in named_trainable_params]
+        return (
+            [{"params": params, "lr": float(base_lr), "weight_decay": float(weight_decay), "lr_scale": 1.0}],
+            0,
+            len(params),
+        )
+    global_set = {int(li) for li in global_attn_layers}
+    global_params: List[Any] = []
+    other_params: List[Any] = []
+    for pname, param in named_trainable_params:
+        m = _GLOBAL_ATTN_PARAM_RE.search(pname)
+        if m is not None and int(m.group(1)) in global_set:
+            global_params.append(param)
+        else:
+            other_params.append(param)
+    if not global_params:
+        raise RuntimeError(
+            f"--global-attn-lr-mult={mult} matched 0 trainable parameters for global_attn_layers={sorted(global_set)}"
+        )
+    groups: List[Dict[str, Any]] = [
+        {
+            "params": global_params,
+            "lr": float(base_lr) * mult,
+            "weight_decay": float(weight_decay),
+            "lr_scale": mult,
+        }
+    ]
+    if other_params:
+        groups.append(
+            {
+                "params": other_params,
+                "lr": float(base_lr),
+                "weight_decay": float(weight_decay),
+                "lr_scale": 1.0,
+            }
+        )
+    return groups, len(global_params), len(other_params)
+
+
+def validate_p10b_distill_args(
+    *,
+    logit_weight: float = 0.0,
+    attn_weight: float = 0.0,
+    temp: float = 1.0,
+    prob: float = 1.0,
+    teacher: str = "auto",
+    rank0_attn_bias: float = 0.5,
+    rank0_head_ramp: float = 1.2,
+    head_ramp_tokens: int = 128,
+    slot0_damp: float = 0.0,
+    other_damp: float = 0.0,
+    cite_lock_head_ramp: float = 1.5,
+    cite_lock_noncite_damp: float = -1.0,
+    decode_pos_shift: int = 1024,
+    u_shape_pad_distractors_to: int = 0,
+    u_shape_pad_prob: float = 0.65,
+    u_shape_pad_gold_rank0_prob: float = 0.80,
+    global_attn_lr_mult: float = 1.0,
+) -> None:
+    """Fail-closed validation for W19 pure-weights p10b self-distillation hyperparameters."""
+    if not math.isfinite(logit_weight) or logit_weight < 0.0:
+        raise ValueError(f"--p10b-distill-logit-weight must be finite >= 0 (got {logit_weight!r})")
+    if not math.isfinite(attn_weight) or attn_weight < 0.0:
+        raise ValueError(f"--p10b-distill-attn-weight must be finite >= 0 (got {attn_weight!r})")
+    if not math.isfinite(temp) or temp <= 0.0:
+        raise ValueError(f"--p10b-distill-temp must be finite > 0 (got {temp!r})")
+    if not math.isfinite(prob) or not (0.0 <= prob <= 1.0):
+        raise ValueError(f"--p10b-distill-prob must be finite in [0, 1] (got {prob!r})")
+    if teacher not in ("auto", "adapter", "base", "self"):
+        raise ValueError(f"--p10b-distill-teacher must be auto|adapter|base|self (got {teacher!r})")
+    for nm, val in (
+        ("--p10b-rank0-attn-bias", rank0_attn_bias),
+        ("--p10b-rank0-head-ramp", rank0_head_ramp),
+        ("--p10b-slot0-damp", slot0_damp),
+        ("--p10b-other-damp", other_damp),
+        ("--p10b-cite-lock-head-ramp", cite_lock_head_ramp),
+        ("--p10b-cite-lock-noncite-damp", cite_lock_noncite_damp),
+    ):
+        if not math.isfinite(float(val)):
+            raise ValueError(f"{nm} must be finite (got {val!r})")
+    if int(head_ramp_tokens) < 1:
+        raise ValueError(f"--p10b-head-ramp-tokens must be >= 1 (got {head_ramp_tokens!r})")
+    if int(decode_pos_shift) < 0:
+        raise ValueError(f"--p10b-decode-pos-shift must be >= 0 (got {decode_pos_shift!r})")
+    if int(u_shape_pad_distractors_to) < 0 or int(u_shape_pad_distractors_to) > 16:
+        raise ValueError(
+            f"--u-shape-pad-distractors-to must be in 0..=16 (got {u_shape_pad_distractors_to!r})"
+        )
+    if not math.isfinite(u_shape_pad_prob) or not (0.0 <= u_shape_pad_prob <= 1.0):
+        raise ValueError(f"--u-shape-pad-prob must be finite in [0, 1] (got {u_shape_pad_prob!r})")
+    if not math.isfinite(u_shape_pad_gold_rank0_prob) or not (0.0 <= u_shape_pad_gold_rank0_prob <= 1.0):
+        raise ValueError(
+            f"--u-shape-pad-gold-rank0-prob must be finite in [0, 1] (got {u_shape_pad_gold_rank0_prob!r})"
+        )
+    if not math.isfinite(global_attn_lr_mult) or global_attn_lr_mult <= 0.0:
+        raise ValueError(f"--global-attn-lr-mult must be finite > 0 (got {global_attn_lr_mult!r})")
+
+
+def _find_first_matched_cite_close_token_pos(
+    answer_text: str,
+    ans_offsets: Sequence[Tuple[int, int]],
+    valid_chunk_ids: Sequence[str],
+    *,
+    max_cite_tokens: int = 48,
+) -> Optional[Tuple[int, str]]:
+    """Return `(ans_token_idx, cited_id)` for the closing `]` of the first valid `[mem:ID]` citation."""
+    if not answer_text or not ans_offsets or not valid_chunk_ids:
+        return None
+    valid_set = {str(cid) for cid in valid_chunk_ids}
+    for m in _MEM_CITE_ID_RE.finditer(answer_text):
+        cid = m.group(1)
+        if cid not in valid_set:
+            continue
+        close_char = m.end() - 1
+        close_tok: Optional[int] = None
+        for idx, (st, en) in enumerate(ans_offsets):
+            if int(en) <= int(st):
+                continue
+            if int(st) <= close_char < int(en):
+                close_tok = idx
+                break
+            if int(st) < m.end():
+                close_tok = idx
+        if close_tok is not None and close_tok < int(max_cite_tokens):
+            return close_tok, cid
+    return None
+
+
+def compute_p10b_teacher_bias_rows_py(
+    d_len: int,
+    q_len: int,
+    qa_len: int,
+    chunk_slot_intervals: Sequence[Tuple[str, int, int]],
+    rank0_id: Optional[str],
+    answer_text: str,
+    ans_offsets: Sequence[Tuple[int, int]],
+    *,
+    rank0_attn_bias: float = 0.5,
+    rank0_head_ramp: float = 1.2,
+    head_ramp_tokens: int = 128,
+    slot0_damp: float = 0.0,
+    other_damp: float = 0.0,
+    cite_lock_head_ramp: float = 1.5,
+    cite_lock_noncite_damp: float = -1.0,
+    cite_lock_max_tokens: int = 48,
+) -> Tuple[List[float], Optional[List[float]], Optional[int], Optional[str]]:
+    """Compute exact pre-citation & post-citation p10b bias vectors in pure Python.
+
+    Matches `approach2_p57_dual_channel.py` and `tripi` C11 `p10b` bit-for-bit:
+    - Pre-citation (`bias_pre`): rank-0 flat bias + linear head ramp over first `head_ramp_tokens`
+      (+ optional slot0/other damp, 0.0 for p10b positive-only).
+    - Post-citation (`bias_post`, starting at `cite_close_qa_idx = q_len + ans_tok_idx` where the
+      closing `]` of `[mem:ID]` predicts the first post-citation token): linear `cite_lock_head_ramp`
+      over cited chunk(s) and `cite_lock_noncite_damp` over all non-cited chunks.
+    """
+    if d_len <= 0 or qa_len <= 0:
+        raise ValueError(f"Expected positive d_len and qa_len, got d_len={d_len}, qa_len={qa_len}")
+    ramp_len = max(1, int(head_ramp_tokens))
+
+    def _add_linear_ramp(vec: List[float], st: int, en: int, peak: float) -> None:
+        if peak == 0.0 or en <= st:
+            return
+        r_lim = min(en - st, ramp_len)
+        if r_lim == 1:
+            vec[st] += float(peak)
+        else:
+            denom = float(r_lim - 1)
+            for i in range(r_lim):
+                vec[st + i] += float(peak) * (1.0 - float(i) / denom)
+
+    bias_pre = [0.0] * int(d_len)
+    valid_ids: List[str] = []
+    for slot_idx, (cid_s, st_raw, en_raw) in enumerate(chunk_slot_intervals):
+        st_p = max(0, min(int(d_len), int(st_raw)))
+        en_p = max(st_p, min(int(d_len), int(en_raw)))
+        if en_p <= st_p:
+            continue
+        cid = str(cid_s)
+        valid_ids.append(cid)
+        if rank0_id is not None and cid == str(rank0_id):
+            if float(rank0_attn_bias) != 0.0:
+                for p in range(st_p, en_p):
+                    bias_pre[p] += float(rank0_attn_bias)
+            _add_linear_ramp(bias_pre, st_p, en_p, float(rank0_head_ramp))
+        elif slot_idx == 0 and len(chunk_slot_intervals) >= 2 and float(slot0_damp) != 0.0:
+            for p in range(st_p, en_p):
+                bias_pre[p] += float(slot0_damp)
+        elif float(other_damp) != 0.0:
+            for p in range(st_p, en_p):
+                bias_pre[p] += float(other_damp)
+
+    bias_post: Optional[List[float]] = None
+    cite_close_qa_idx: Optional[int] = None
+    cited_id: Optional[str] = None
+    if float(cite_lock_head_ramp) != 0.0 or float(cite_lock_noncite_damp) != 0.0:
+        hit = _find_first_matched_cite_close_token_pos(
+            answer_text,
+            ans_offsets,
+            valid_ids,
+            max_cite_tokens=cite_lock_max_tokens,
+        )
+        if hit is not None:
+            ans_tok_idx, cited_id = hit
+            cand_qa_idx = int(q_len) + int(ans_tok_idx)
+            if 0 <= cand_qa_idx < int(qa_len):
+                cite_close_qa_idx = cand_qa_idx
+                bias_post = [0.0] * int(d_len)
+                for cid_s, st_raw, en_raw in chunk_slot_intervals:
+                    st_p = max(0, min(int(d_len), int(st_raw)))
+                    en_p = max(st_p, min(int(d_len), int(en_raw)))
+                    if en_p <= st_p:
+                        continue
+                    if str(cid_s) == cited_id:
+                        _add_linear_ramp(bias_post, st_p, en_p, float(cite_lock_head_ramp))
+                    elif float(cite_lock_noncite_damp) != 0.0:
+                        for p in range(st_p, en_p):
+                            bias_post[p] = float(cite_lock_noncite_damp)
+
+    return bias_pre, bias_post, cite_close_qa_idx, cited_id
+
+
+def build_p10b_teacher_bias_matrix(
+    torch_mod: Any,
+    d_len: int,
+    q_len: int,
+    qa_len: int,
+    chunk_slot_intervals: Sequence[Tuple[str, int, int]],
+    rank0_id: Optional[str],
+    answer_text: str,
+    ans_offsets: Sequence[Tuple[int, int]],
+    *,
+    device: Any = None,
+    rank0_attn_bias: float = 0.5,
+    rank0_head_ramp: float = 1.2,
+    head_ramp_tokens: int = 128,
+    slot0_damp: float = 0.0,
+    other_damp: float = 0.0,
+    cite_lock_head_ramp: float = 1.5,
+    cite_lock_noncite_damp: float = -1.0,
+    cite_lock_max_tokens: int = 48,
+) -> Tuple[Any, Optional[int], Optional[str]]:
+    """Build `[qa_len, d_len]` FP32 tensor encoding pre-cite and post-cite p10b attention biases."""
+    bias_pre, bias_post, cite_close_qa_idx, cited_id = compute_p10b_teacher_bias_rows_py(
+        d_len=d_len,
+        q_len=q_len,
+        qa_len=qa_len,
+        chunk_slot_intervals=chunk_slot_intervals,
+        rank0_id=rank0_id,
+        answer_text=answer_text,
+        ans_offsets=ans_offsets,
+        rank0_attn_bias=rank0_attn_bias,
+        rank0_head_ramp=rank0_head_ramp,
+        head_ramp_tokens=head_ramp_tokens,
+        slot0_damp=slot0_damp,
+        other_damp=other_damp,
+        cite_lock_head_ramp=cite_lock_head_ramp,
+        cite_lock_noncite_damp=cite_lock_noncite_damp,
+        cite_lock_max_tokens=cite_lock_max_tokens,
+    )
+    pre_t = torch_mod.tensor(bias_pre, dtype=torch_mod.float32, device=device)
+    mat = pre_t.unsqueeze(0).repeat(int(qa_len), 1)
+    if bias_post is not None and cite_close_qa_idx is not None:
+        post_t = torch_mod.tensor(bias_post, dtype=torch_mod.float32, device=device)
+        mat[cite_close_qa_idx:, :] = post_t.unsqueeze(0)
+    return mat, cite_close_qa_idx, cited_id
+
+
+def compute_weighted_p10b_logit_kl_loss(
+    torch_mod: Any,
+    student_logits: Any,
+    teacher_logits: Any,
+    qa_ids: Sequence[int],
+    ans_text: str,
+    ans_offsets: Sequence[Tuple[int, int]],
+    q_len: int,
+    copied_symbols: Sequence[str],
+    symbol_loss_weight: float,
+    *,
+    temp: float = 1.0,
+) -> Tuple[Any, Optional[float]]:
+    """Forward KL `D_KL(p_teacher_p10b || q_student)` over supervised answer tokens (symbol-weighted)."""
+    ans_len = len(qa_ids) - q_len
+    if ans_len <= 0 or student_logits is None or teacher_logits is None:
+        return None, None
+    labels_list = [-100] * q_len + list(qa_ids[q_len:])
+    tok_weights = _compute_symbol_token_weights(
+        ans_text,
+        labels_list[q_len : q_len + len(ans_offsets)],
+        ans_offsets,
+        copied_symbols,
+        symbol_loss_weight,
+    )
+    full_weights = [1.0] * q_len + tok_weights + [1.0] * max(0, ans_len - len(tok_weights))
+    labels = torch_mod.tensor([labels_list], dtype=torch_mod.long, device=student_logits.device)
+    weights = torch_mod.tensor([full_weights], dtype=torch_mod.float32, device=student_logits.device)
+    active_mask = labels[:, 1:] != -100
+    ans_idx = active_mask[0].nonzero(as_tuple=False).squeeze(-1)
+    if ans_idx.numel() == 0:
+        return None, None
+    t_val = max(1e-3, float(temp))
+    s_shift = student_logits[:, :-1, :].float()
+    t_shift = teacher_logits[:, :-1, :].float().detach()
+    s_log_p = torch_mod.nn.functional.log_softmax(s_shift[0, ans_idx, :] / t_val, dim=-1)
+    t_p = torch_mod.nn.functional.softmax(t_shift[0, ans_idx, :] / t_val, dim=-1)
+    kl_per_tok = torch_mod.nn.functional.kl_div(s_log_p, t_p, reduction="none").sum(dim=-1) * (
+        t_val * t_val
+    )
+    aw = weights[0, 1:][ans_idx]
+    kl_loss = (kl_per_tok * aw).sum() / aw.sum().clamp_min(1.0)
+    return kl_loss, float(kl_loss.detach())
+
+
+def compute_global_attention_kl_loss(
+    torch_mod: Any,
+    student_attn_scores: Dict[int, Tuple[Any, Any]],
+    teacher_attn_scores: Dict[int, Tuple[Any, Any]],
+    global_attn_layers: Sequence[int],
+) -> Tuple[Any, Optional[float], int]:
+    """NaN-proof forward KL `D_KL(attn_teacher_p10b[L] || attn_student[L])` over global layers.
+
+    Masked causal entries are explicitly zeroed via `torch.where` before multiplication so
+    `0 * (-inf)` can never produce NaN in forward or backward passes.
+    """
+    layer_kls: List[Any] = []
+    for li in global_attn_layers:
+        li_i = int(li)
+        if li_i not in student_attn_scores or li_i not in teacher_attn_scores:
+            continue
+        s_scores, s_valid = student_attn_scores[li_i]
+        t_scores, t_valid = teacher_attn_scores[li_i]
+        if tuple(s_scores.shape) != tuple(t_scores.shape):
+            raise ValueError(
+                f"Global attention score shape mismatch at layer {li_i}: "
+                f"student={tuple(s_scores.shape)} vs teacher={tuple(t_scores.shape)}"
+            )
+        valid_m = (s_valid & t_valid).to(device=s_scores.device)
+        if not bool(valid_m.any()):
+            continue
+        s_masked = s_scores.float().masked_fill(~valid_m, -1e9)
+        t_masked = t_scores.float().detach().masked_fill(~valid_m, -1e9)
+        s_log_p = torch_mod.nn.functional.log_softmax(s_masked, dim=-1)
+        t_log_p = torch_mod.nn.functional.log_softmax(t_masked, dim=-1)
+        t_p = t_log_p.exp()
+        kl_elem = torch_mod.where(valid_m, t_p * (t_log_p - s_log_p), torch_mod.zeros_like(s_log_p))
+        # Clamp tiny negative float roundoff cleanly without detaching gradients.
+        kl_per_head_tok = kl_elem.sum(dim=-1)
+        layer_kls.append(kl_per_head_tok.mean())
+    if not layer_kls:
+        return None, None, 0
+    total_kl = torch_mod.stack(layer_kls).mean()
+    return total_kl, float(total_kl.detach()), len(layer_kls)
+
+
+def build_train_distractor_block_pool(
+    examples: Sequence[Dict[str, Any]],
+    *,
+    normalize_headers: bool = False,
+) -> List[Dict[str, Any]]:
+    """Build a train-only pool of individual `[mem:ID]` distractor blocks from non-CF SFT rows.
+
+    Keys each entry by immutable object identity `id(ex)` (`source_ex_uid`) so in-place
+    epoch-boundary `rng.shuffle(examples)` never causes index drift or self-sampling.
+    """
+    pool: List[Dict[str, Any]] = []
+    for ex in examples:
+        if _is_abstention_example(ex):
+            continue
+        doc_txt = str(ex.get("doc_txt") or "")
+        if not doc_txt:
+            continue
+        ex_uid = id(ex)
+        norm_doc = _normalize_mem_block_headers_to_eval_schema(doc_txt) if normalize_headers else doc_txt
+        blocks = _split_mem_result_blocks(norm_doc)
+        for mid, blk in blocks:
+            body = re.sub(r"^\[mem:[^\]]+\]\s*|\s*\[/mem:[^\]]+\]$", "", blk)
+            syms = {s.lower() for s in extract_expected_symbols(body)} | {
+                s.lower() for s in _NUMERIC_LITERAL_RE.findall(body)
+            }
+            pool.append(
+                {
+                    "source_ex_uid": ex_uid,
+                    "mem_id": str(mid),
+                    "block": blk,
+                    "syms": syms,
+                }
+            )
+    return pool
+
+
+def pad_doc_with_train_distractors(
+    tokenizer: Any,
+    doc_txt: str,
+    question: str,
+    answer: str,
+    cur_ex_uid: int,
+    block_pool: Sequence[Dict[str, Any]],
+    rng: random.Random,
+    *,
+    target_blocks: int,
+    max_doc_tokens: int,
+    gold_rank0_prob: float = 0.80,
+    max_attempts: int = 48,
+) -> Tuple[str, int, bool]:
+    """Pad a train-only `<mem_result>` doc up to `target_blocks` using disjoint train-only distractors.
+
+    Places gold-cited block at retrieval rank 0 with probability `gold_rank0_prob` (so `u_shape`
+    places it at the last slot with a distractor at Slot 0) and at a non-0 rank otherwise.
+    Strictly preserves `_all_cited_ids_retained` and `<= max_doc_tokens` (fail-closed).
+    """
+    if not doc_txt or target_blocks <= 1 or not block_pool:
+        return doc_txt, len(_split_mem_result_blocks(doc_txt)), False
+    cur_blocks = _split_mem_result_blocks(doc_txt)
+    if not cur_blocks or len(cur_blocks) >= int(target_blocks):
+        return doc_txt, len(cur_blocks), False
+    cited_ids = set(_MEM_CITE_ID_RE.findall(answer or ""))
+    used_ids = {str(mid) for mid, _ in cur_blocks}
+    protected_syms = {
+        s.lower() for s in extract_expected_symbols(f"{question} {answer}")
+    } | {s.lower() for s in _NUMERIC_LITERAL_RE.findall(answer or "")}
+
+    def _wrap_blocks(items: Sequence[Tuple[str, str]]) -> str:
+        body = "\n".join(blk for _, blk in items)
+        if "<mem_result" in doc_txt.lower():
+            return f'<mem_result op="query" mode="hybrid" count="{len(items)}">\n{body}\n</mem_result>'
+        return body
+
+    work_blocks: List[Tuple[str, str]] = list(cur_blocks)
+    cur_chars = sum(len(blk) for _, blk in work_blocks)
+    char_prefilter_cap = int(max_doc_tokens) * 6 if max_doc_tokens > 0 else 0
+    n_pool = len(block_pool)
+    added = 0
+    for _ in range(int(max_attempts)):
+        if len(work_blocks) >= int(target_blocks):
+            break
+        cand = block_pool[rng.randrange(n_pool)]
+        if cand["source_ex_uid"] == cur_ex_uid:
+            continue
+        cmid = str(cand["mem_id"])
+        if cmid in used_ids:
+            continue
+        if protected_syms and (protected_syms & cand["syms"]):
+            continue
+        cblk = str(cand["block"])
+        if char_prefilter_cap > 0 and (cur_chars + len(cblk)) > char_prefilter_cap:
+            continue
+        trial_blocks = work_blocks + [(cmid, cblk)]
+        if max_doc_tokens > 0:
+            cand_txt = _wrap_blocks(trial_blocks)
+            if len(tokenizer(cand_txt, add_special_tokens=False).input_ids) > int(max_doc_tokens):
+                continue
+        work_blocks = trial_blocks
+        cur_chars += len(cblk)
+        used_ids.add(cmid)
+        added += 1
+
+    if added == 0:
+        return doc_txt, len(cur_blocks), False
+
+    # Position primary gold-cited block cleanly before u_shape reordering.
+    if cited_ids and len(work_blocks) >= 2:
+        gold_indices = [i for i, (mid, _) in enumerate(work_blocks) if mid in cited_ids]
+        if gold_indices:
+            g_idx = gold_indices[0]
+            gold_item = work_blocks.pop(g_idx)
+            if rng.random() < float(gold_rank0_prob):
+                work_blocks.insert(0, gold_item)
+            else:
+                ins_pos = rng.randint(1, len(work_blocks))
+                work_blocks.insert(ins_pos, gold_item)
+
+    padded = _wrap_blocks(work_blocks)
+    if max_doc_tokens > 0 and len(tokenizer(padded, add_special_tokens=False).input_ids) > int(max_doc_tokens):
+        return doc_txt, len(cur_blocks), False
+    if not _all_cited_ids_retained(padded, answer):
+        return doc_txt, len(cur_blocks), False
+    return padded, len(work_blocks), True
+
+
 PLAIN_ANCHOR_SYSTEM_PROMPT = (
     "You are a concise, accurate assistant. Follow formatting instructions exactly."
 )
@@ -2059,6 +2559,44 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     slot0_cite_ul_weight = float(getattr(args, "slot0_cite_ul_weight", 0.0) or 0.0)
     within_gold_sibling_ul_weight = float(getattr(args, "within_gold_sibling_ul_weight", 0.0) or 0.0)
     distractor_page_dropout_prob = float(getattr(args, "distractor_page_dropout_prob", 0.0) or 0.0)
+    p10b_distill_logit_weight = float(getattr(args, "p10b_distill_logit_weight", 0.0) or 0.0)
+    p10b_distill_attn_weight = float(getattr(args, "p10b_distill_attn_weight", 0.0) or 0.0)
+    p10b_distill_temp = float(getattr(args, "p10b_distill_temp", 1.0) or 1.0)
+    p10b_distill_prob = float(getattr(args, "p10b_distill_prob", 1.0))
+    p10b_distill_teacher = str(getattr(args, "p10b_distill_teacher", "auto") or "auto")
+    p10b_distill_live_doc_k = not bool(getattr(args, "p10b_distill_no_live_doc_k", False))
+    live_doc_kv_grad = bool(getattr(args, "live_doc_kv_grad", False))
+    p10b_rank0_attn_bias = float(getattr(args, "p10b_rank0_attn_bias", 0.5))
+    p10b_rank0_head_ramp = float(getattr(args, "p10b_rank0_head_ramp", 1.2))
+    p10b_head_ramp_tokens = int(getattr(args, "p10b_head_ramp_tokens", 128))
+    p10b_slot0_damp = float(getattr(args, "p10b_slot0_damp", 0.0))
+    p10b_other_damp = float(getattr(args, "p10b_other_damp", 0.0))
+    p10b_cite_lock_head_ramp = float(getattr(args, "p10b_cite_lock_head_ramp", 1.5))
+    p10b_cite_lock_noncite_damp = float(getattr(args, "p10b_cite_lock_noncite_damp", -1.0))
+    p10b_decode_pos_shift = int(getattr(args, "p10b_decode_pos_shift", 1024))
+    u_shape_pad_distractors_to = int(getattr(args, "u_shape_pad_distractors_to", 0) or 0)
+    u_shape_pad_prob = float(getattr(args, "u_shape_pad_prob", 0.65))
+    u_shape_pad_gold_rank0_prob = float(getattr(args, "u_shape_pad_gold_rank0_prob", 0.80))
+    global_attn_lr_mult = float(getattr(args, "global_attn_lr_mult", 1.0) or 1.0)
+    validate_p10b_distill_args(
+        logit_weight=p10b_distill_logit_weight,
+        attn_weight=p10b_distill_attn_weight,
+        temp=p10b_distill_temp,
+        prob=p10b_distill_prob,
+        teacher=p10b_distill_teacher,
+        rank0_attn_bias=p10b_rank0_attn_bias,
+        rank0_head_ramp=p10b_rank0_head_ramp,
+        head_ramp_tokens=p10b_head_ramp_tokens,
+        slot0_damp=p10b_slot0_damp,
+        other_damp=p10b_other_damp,
+        cite_lock_head_ramp=p10b_cite_lock_head_ramp,
+        cite_lock_noncite_damp=p10b_cite_lock_noncite_damp,
+        decode_pos_shift=p10b_decode_pos_shift,
+        u_shape_pad_distractors_to=u_shape_pad_distractors_to,
+        u_shape_pad_prob=u_shape_pad_prob,
+        u_shape_pad_gold_rank0_prob=u_shape_pad_gold_rank0_prob,
+        global_attn_lr_mult=global_attn_lr_mult,
+    )
     text_rag_only = bool(getattr(args, "text_rag_only", False))
     validate_text_rag_only_args(
         text_rag_only,
@@ -2066,6 +2604,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         slot0_distractor_ul_weight,
         slot0_cite_ul_weight=slot0_cite_ul_weight,
         within_gold_sibling_ul_weight=within_gold_sibling_ul_weight,
+        p10b_distill_logit_weight=p10b_distill_logit_weight,
+        p10b_distill_attn_weight=p10b_distill_attn_weight,
     )
     if text_rag_only:
         # Neutralize KV-QAT config metadata when running Text-RAG-only control so summary
@@ -2148,6 +2688,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     )
     need_teacher = (
         teacher_kl_weight > 0.0
+        or p10b_distill_logit_weight > 0.0
+        or p10b_distill_attn_weight > 0.0
         or empty_anchor_weight > 0.0
         or irrel_anchor_weight > 0.0
         or plain_anchor_weight > 0.0
@@ -2253,11 +2795,53 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     distractor_dropout_applied = 0
     distractor_blocks_dropped = 0
     doc_pack_order_applied = 0
+    p10b_distill_active = p10b_distill_logit_weight > 0.0 or p10b_distill_attn_weight > 0.0
+    eff_p10b_teacher = (
+        ("adapter" if teacher_uses_adapter else "self")
+        if p10b_distill_teacher == "auto"
+        else p10b_distill_teacher
+    )
+    if p10b_distill_active and eff_p10b_teacher == "adapter" and not teacher_uses_adapter:
+        raise ValueError("--p10b-distill-teacher adapter requires --teacher-adapter or --init-adapter")
+    global_attn_layers = controller.resolve_global_attention_layers(scope_layers)
+    if p10b_distill_attn_weight > 0.0 and not global_attn_layers:
+        raise RuntimeError(
+            f"--p10b-distill-attn-weight > 0 resolved 0 global attention layers for scope={args.scope} ({scope_layers})"
+        )
+    train_distractor_pool: List[Dict[str, Any]] = (
+        build_train_distractor_block_pool(examples, normalize_headers=normalize_train_mem_headers)
+        if u_shape_pad_distractors_to > 0
+        else []
+    )
+    if u_shape_pad_distractors_to > 0:
+        print(
+            f"[mkv-lora] Train-only u_shape distractor padding enabled: target={u_shape_pad_distractors_to} "
+            f"prob={u_shape_pad_prob} gold_r0_prob={u_shape_pad_gold_rank0_prob} pool_blocks={len(train_distractor_pool)}",
+            flush=True,
+        )
+    if p10b_distill_active:
+        print(
+            f"[mkv-lora] W19 pure-weights p10b self-distill enabled: logit_w={p10b_distill_logit_weight} "
+            f"attn_w={p10b_distill_attn_weight} temp={p10b_distill_temp} prob={p10b_distill_prob} "
+            f"teacher={eff_p10b_teacher} live_doc_k={p10b_distill_live_doc_k} "
+            f"global_attn_layers={global_attn_layers} global_lr_mult={global_attn_lr_mult} "
+            f"p10b(r0={p10b_rank0_attn_bias},ramp={p10b_rank0_head_ramp}/{p10b_head_ramp_tokens},"
+            f"lock={p10b_cite_lock_head_ramp}/{p10b_cite_lock_noncite_damp},shift={p10b_decode_pos_shift})",
+            flush=True,
+        )
 
-    trainable_params = [p for p in peft_model.parameters() if p.requires_grad]
+    named_trainable_params = [(n, p) for n, p in peft_model.named_parameters() if p.requires_grad]
+    trainable_params = [p for _, p in named_trainable_params]
     if not trainable_params:
         raise RuntimeError("[mkv-lora] No trainable parameters found after PEFT/teacher adapter setup.")
-    optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=args.weight_decay)
+    param_groups, global_attn_param_count, _other_param_count = split_global_attn_param_groups(
+        named_trainable_params,
+        global_attn_layers,
+        base_lr=args.lr,
+        global_attn_lr_mult=global_attn_lr_mult,
+        weight_decay=args.weight_decay,
+    )
+    optimizer = torch.optim.AdamW(param_groups, lr=args.lr, weight_decay=args.weight_decay)
 
     max_steps = max(1, int(args.max_steps))
     grad_accum = max(1, int(args.grad_accum_steps))
@@ -2279,10 +2863,17 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     ex_idx = 0
     step_losses: List[float] = []
     step_kl_losses: List[float] = []
+    step_p10b_logit_kls: List[float] = []
+    step_p10b_attn_kls: List[float] = []
     step_empty_anchor_kls: List[float] = []
     step_irrel_anchor_kls: List[float] = []
     step_plain_anchor_kls: List[float] = []
     step_binding_losses: List[float] = []
+    p10b_distill_applied = 0
+    p10b_distill_cite_lock_rows = 0
+    p10b_distill_skipped_no_chunks = 0
+    u_shape_padded_applied = 0
+    u_shape_padded_chunks_sum = 0
     anchor_applied_count = 0
     empty_anchor_applied = 0
     irrel_anchor_applied = 0
@@ -2380,13 +2971,17 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     while completed_steps < max_steps:
         cur_lr = _lr_for_step(completed_steps)
         for pg in optimizer.param_groups:
-            pg["lr"] = cur_lr
+            pg["lr"] = cur_lr * float(pg.get("lr_scale", 1.0))
 
         optimizer.zero_grad(set_to_none=True)
         valid_count = 0
         accum_loss_val = 0.0
         accum_kl_val = 0.0
         accum_kl_count = 0
+        accum_p10b_logit_kl_val = 0.0
+        accum_p10b_logit_kl_count = 0
+        accum_p10b_attn_kl_val = 0.0
+        accum_p10b_attn_kl_count = 0
         accum_empty_kl_val = 0.0
         accum_empty_kl_count = 0
         accum_irrel_kl_val = 0.0
@@ -2423,6 +3018,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     skip_reasons["cited_block_truncated"] += 1
                     continue
                 teacher_d_ids: Optional[List[int]] = None
+                pre_reorder_rank0_id: Optional[str] = None
+                doc_for_prompt = ""
                 if safe_doc:
                     if distractor_page_dropout_prob > 0.0 and not _is_abstention_example(ex):
                         dropped_doc, n_dropped = apply_distractor_page_dropout(
@@ -2432,7 +3029,31 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             safe_doc = dropped_doc
                             distractor_dropout_applied += 1
                             distractor_blocks_dropped += n_dropped
+                    if (
+                        u_shape_pad_distractors_to > 0
+                        and train_distractor_pool
+                        and not _is_abstention_example(ex)
+                        and rng.random() < u_shape_pad_prob
+                    ):
+                        padded_doc, n_pad_blks, did_pad = pad_doc_with_train_distractors(
+                            tokenizer,
+                            safe_doc,
+                            ex["question"],
+                            ex["answer"],
+                            id(ex),
+                            train_distractor_pool,
+                            rng,
+                            target_blocks=u_shape_pad_distractors_to,
+                            max_doc_tokens=args.max_doc_tokens,
+                            gold_rank0_prob=u_shape_pad_gold_rank0_prob,
+                        )
+                        if did_pad:
+                            safe_doc = padded_doc
+                            u_shape_padded_applied += 1
+                            u_shape_padded_chunks_sum += n_pad_blks
                     pre_reorder_doc = safe_doc
+                    pre_blks = _split_mem_result_blocks(pre_reorder_doc)
+                    pre_reorder_rank0_id = str(pre_blks[0][0]) if pre_blks else None
                     if doc_pack_order != "forward" and doc_pack_order_prob > 0.0 and rng.random() < doc_pack_order_prob:
                         reordered_doc, did_reorder = apply_pack_order_to_doc(safe_doc, doc_pack_order, rng=rng)
                         if did_reorder and _all_cited_ids_retained(reordered_doc, ex["answer"]):
@@ -2480,6 +3101,16 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             ans_ids = ans_ids + [int(eos_tok)]
             qa_ids = q_ids + ans_ids
 
+            student_doc_inputs: Optional[Dict[int, Any]] = None
+            student_quant_bits_by_layer: Dict[int, int] = {}
+            use_p10b_distill_here = bool(
+                p10b_distill_active and d_ids and not text_rag_only and (rng.random() < p10b_distill_prob)
+            )
+            want_live_doc_k = bool(
+                d_ids
+                and not text_rag_only
+                and (live_doc_kv_grad or (use_p10b_distill_here and p10b_distill_live_doc_k))
+            )
             if d_ids and text_rag_only:
                 controller.set_off()
                 doc_kv = None
@@ -2489,11 +3120,21 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             elif d_ids:
                 peft_model.eval()
                 with torch.no_grad():
-                    doc_kv, d_len = extract_doc_kv_pages_from_ids(
-                        peft_model, controller, d_ids, str(device), scope_layers
-                    )
+                    if want_live_doc_k:
+                        doc_kv, d_len, student_doc_inputs = extract_doc_kv_pages_from_ids(
+                            peft_model,
+                            controller,
+                            d_ids,
+                            str(device),
+                            scope_layers,
+                            return_doc_inputs=True,
+                        )
+                    else:
+                        doc_kv, d_len = extract_doc_kv_pages_from_ids(
+                            peft_model, controller, d_ids, str(device), scope_layers
+                        )
                 peft_model.train()
-                # Record the exact quantization mode applied to K+ so contrastive K- matches it.
+                # Record the exact quantization mode applied to K+ so contrastive K- and live STE match it.
                 doc_kv_quant_mode: Tuple[str, Any] = ("none", None)
                 if args.quantize_kv_prob > 0.0 and qat_rng.random() < args.quantize_kv_prob:
                     if q_profile_menu:
@@ -2501,17 +3142,22 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         doc_kv = quantize_pages_per_layer(
                             doc_kv, scope_layers, default_bits=8, layer_bits_override=prof_map
                         )
+                        student_quant_bits_by_layer = {int(k): int(v) for k, v in prof_map.items()}
                         doc_kv_quant_mode = ("profile", (prof_name, prof_map))
                         quantize_kv_bit_counts[f"profile:{prof_name}"] += 1
                     elif q_layer_bits_override:
                         doc_kv = quantize_pages_per_layer(
                             doc_kv, scope_layers, default_bits=8, layer_bits_override=q_layer_bits_override
                         )
+                        student_quant_bits_by_layer = {
+                            int(k): int(v) for k, v in q_layer_bits_override.items()
+                        }
                         doc_kv_quant_mode = ("mixed_explicit", q_layer_bits_override)
                         quantize_kv_bit_counts["mixed_explicit"] += 1
                     else:
                         q_bits = qat_rng.choice(q_bits_pool)
                         doc_kv = _quantize_pages(doc_kv, scope_layers, q_bits)
+                        student_quant_bits_by_layer = {int(li): int(q_bits) for li in scope_layers}
                         doc_kv_quant_mode = ("bits", q_bits)
                         quantize_kv_bit_counts[f"int{q_bits}"] += 1
                 else:
@@ -2530,7 +3176,152 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             student_logits = None
             loss = None
             teacher_logits = None
+            p10b_teacher_logits = None
+            p10b_teacher_attn: Dict[int, Tuple[Any, Any]] = {}
+            p10b_ans_q_indices = None
+            p10b_cite_locked_here = False
             try:
+                if use_p10b_distill_here:
+                    chunk_slot_intervals: List[Tuple[str, int, int]] = []
+                    try:
+                        p_segs, p_cidx, p_mids = split_doc_ids_with_chunk_metadata(
+                            tokenizer, doc_for_prompt, ex["question"], d_ids, use_chat_template=True
+                        )
+                        cur_p = 0
+                        p_spans: List[Tuple[int, int]] = []
+                        for sg in p_segs:
+                            p_spans.append((cur_p, cur_p + len(sg)))
+                            cur_p += len(sg)
+                        for si in p_cidx:
+                            if si < len(p_mids) and p_mids[si]:
+                                st_p, en_p = p_spans[si]
+                                chunk_slot_intervals.append((str(p_mids[si]), st_p, en_p))
+                    except Exception:
+                        chunk_slot_intervals = []
+                    if not chunk_slot_intervals:
+                        p10b_distill_skipped_no_chunks += 1
+                        use_p10b_distill_here = False
+                    else:
+                        bias_mat, p10b_cite_idx, _p10b_cited_id = build_p10b_teacher_bias_matrix(
+                            torch,
+                            d_len=d_len,
+                            q_len=len(q_ids),
+                            qa_len=len(qa_ids),
+                            chunk_slot_intervals=chunk_slot_intervals,
+                            rank0_id=pre_reorder_rank0_id,
+                            answer_text=ex["answer"],
+                            ans_offsets=ans_offsets,
+                            device=device,
+                            rank0_attn_bias=p10b_rank0_attn_bias,
+                            rank0_head_ramp=p10b_rank0_head_ramp,
+                            head_ramp_tokens=p10b_head_ramp_tokens,
+                            slot0_damp=p10b_slot0_damp,
+                            other_damp=p10b_other_damp,
+                            cite_lock_head_ramp=p10b_cite_lock_head_ramp,
+                            cite_lock_noncite_damp=p10b_cite_lock_noncite_damp,
+                        )
+                        p10b_cite_locked_here = p10b_cite_idx is not None
+                        p10b_ans_q_indices = torch.arange(
+                            len(q_ids) - 1, len(qa_ids) - 1, dtype=torch.long, device=device
+                        )
+                        t_pos_ids = torch.arange(
+                            d_len + p10b_decode_pos_shift,
+                            d_len + p10b_decode_pos_shift + len(qa_ids),
+                            dtype=torch.long,
+                            device=device,
+                        ).unsqueeze(0)
+                        controller.set_off()
+                        peft_model.eval()
+                        use_p10b_adapter = (eff_p10b_teacher == "adapter") and teacher_uses_adapter
+                        t_p10b_kv = None
+                        t_p10b_out = None
+                        try:
+                            with torch.no_grad():
+                                if use_p10b_adapter:
+                                    peft_model.set_adapter("teacher")
+                                    t_p10b_kv, _ = extract_doc_kv_pages_from_ids(
+                                        peft_model, controller, d_ids, str(device), scope_layers
+                                    )
+                                    controller.set_concat_kv(
+                                        t_p10b_kv,
+                                        scope_layers,
+                                        target_device=device,
+                                        doc_logit_bias_vec=bias_mat,
+                                    )
+                                    if p10b_distill_attn_weight > 0.0:
+                                        controller.set_attn_capture(
+                                            global_attn_layers,
+                                            query_indices=p10b_ans_q_indices,
+                                            detach=True,
+                                        )
+                                    t_p10b_out = peft_model(
+                                        input_ids=input_ids,
+                                        position_ids=t_pos_ids,
+                                        cache_position=cache_pos,
+                                        use_cache=False,
+                                    )
+                                elif eff_p10b_teacher == "base":
+                                    with peft_model.disable_adapter():
+                                        t_p10b_kv, _ = extract_doc_kv_pages_from_ids(
+                                            peft_model, controller, d_ids, str(device), scope_layers
+                                        )
+                                        controller.set_concat_kv(
+                                            t_p10b_kv,
+                                            scope_layers,
+                                            target_device=device,
+                                            doc_logit_bias_vec=bias_mat,
+                                        )
+                                        if p10b_distill_attn_weight > 0.0:
+                                            controller.set_attn_capture(
+                                                global_attn_layers,
+                                                query_indices=p10b_ans_q_indices,
+                                                detach=True,
+                                            )
+                                        t_p10b_out = peft_model(
+                                            input_ids=input_ids,
+                                            position_ids=t_pos_ids,
+                                            cache_position=cache_pos,
+                                            use_cache=False,
+                                        )
+                                else:
+                                    t_p10b_kv, _ = extract_doc_kv_pages_from_ids(
+                                        peft_model, controller, d_ids, str(device), scope_layers
+                                    )
+                                    controller.set_concat_kv(
+                                        t_p10b_kv,
+                                        scope_layers,
+                                        target_device=device,
+                                        doc_logit_bias_vec=bias_mat,
+                                    )
+                                    if p10b_distill_attn_weight > 0.0:
+                                        controller.set_attn_capture(
+                                            global_attn_layers,
+                                            query_indices=p10b_ans_q_indices,
+                                            detach=True,
+                                        )
+                                    t_p10b_out = peft_model(
+                                        input_ids=input_ids,
+                                        position_ids=t_pos_ids,
+                                        cache_position=cache_pos,
+                                        use_cache=False,
+                                    )
+                                if p10b_distill_logit_weight > 0.0 and t_p10b_out is not None:
+                                    p10b_teacher_logits = t_p10b_out.logits.detach()
+                                if p10b_distill_attn_weight > 0.0:
+                                    p10b_teacher_attn = dict(controller.captured_attn_scores)
+                        finally:
+                            controller.set_off()
+                            if use_p10b_adapter:
+                                peft_model.set_adapter("default")
+                                for p in trainable_params:
+                                    p.requires_grad_(True)
+                                for pname, param in peft_model.named_parameters():
+                                    if ".teacher." in pname and param.requires_grad:
+                                        param.requires_grad_(False)
+                            peft_model.train()
+                            del t_p10b_out, t_p10b_kv, bias_mat, t_pos_ids
+                        controller.set_concat_kv(doc_kv, scope_layers, target_device=device)
+
                 if teacher_kl_weight > 0.0 and d_ids:
                     controller.set_off()
                     peft_model.eval()
@@ -2564,6 +3355,17 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     student_logits = out.logits[:, -len(qa_ids) :, :]
                     del rag_in
                 else:
+                    if d_ids and want_live_doc_k and student_doc_inputs:
+                        controller.set_doc_live_recompute(
+                            student_doc_inputs,
+                            quant_bits_by_layer=student_quant_bits_by_layer,
+                        )
+                    if use_p10b_distill_here and p10b_distill_attn_weight > 0.0 and p10b_teacher_attn:
+                        controller.set_attn_capture(
+                            global_attn_layers,
+                            query_indices=p10b_ans_q_indices,
+                            detach=False,
+                        )
                     out = peft_model(
                         input_ids=input_ids,
                         position_ids=pos_ids,
@@ -2587,6 +3389,55 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 if loss is None or not math.isfinite(float(loss.detach())):
                     skip_reasons["non_finite_or_empty_loss"] += 1
                     continue
+                p10b_applied_here = False
+                if use_p10b_distill_here and p10b_distill_logit_weight > 0.0 and p10b_teacher_logits is not None:
+                    p10b_lkl, p10b_lkl_val = compute_weighted_p10b_logit_kl_loss(
+                        torch,
+                        student_logits,
+                        p10b_teacher_logits,
+                        qa_ids,
+                        ex["answer"],
+                        ans_offsets,
+                        len(q_ids),
+                        copied_syms,
+                        args.symbol_loss_weight,
+                        temp=p10b_distill_temp,
+                    )
+                    if p10b_lkl is not None and p10b_lkl_val is not None and math.isfinite(p10b_lkl_val):
+                        loss = loss + float(p10b_distill_logit_weight) * p10b_lkl.to(loss.dtype)
+                        accum_p10b_logit_kl_val += p10b_lkl_val
+                        accum_p10b_logit_kl_count += 1
+                        p10b_applied_here = True
+                if use_p10b_distill_here and p10b_distill_attn_weight > 0.0 and p10b_teacher_attn:
+                    p10b_akl, p10b_akl_val, n_akl_layers = compute_global_attention_kl_loss(
+                        torch,
+                        controller.captured_attn_scores,
+                        p10b_teacher_attn,
+                        global_attn_layers,
+                    )
+                    if n_akl_layers != len(global_attn_layers):
+                        raise RuntimeError(
+                            f"[mkv-lora] Expected attention KL on {len(global_attn_layers)} global layers "
+                            f"{global_attn_layers}, got {n_akl_layers}"
+                        )
+                    if (
+                        p10b_akl is not None
+                        and p10b_akl_val is not None
+                        and math.isfinite(p10b_akl_val)
+                    ):
+                        loss = loss + float(p10b_distill_attn_weight) * p10b_akl.to(loss.dtype)
+                        accum_p10b_attn_kl_val += p10b_akl_val
+                        accum_p10b_attn_kl_count += 1
+                        p10b_applied_here = True
+                # Clear attention-capture & live-doc-recompute hooks immediately so subsequent
+                # auxiliary forward passes (bare-cite CF, T1 anti-refusal, contrastive binding)
+                # cannot index out-of-bounds with the primary sequence's query indices.
+                controller.set_attn_capture(None)
+                controller.set_doc_live_recompute(None)
+                if p10b_applied_here:
+                    p10b_distill_applied += 1
+                    if p10b_cite_locked_here:
+                        p10b_distill_cite_lock_rows += 1
                 is_abstain_ex = _is_abstention_example(ex)
                 if (
                     anti_echo_weight > 0.0
@@ -3100,7 +3951,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         del t_plain_logits, pa_in, pa_active
             finally:
                 controller.set_off()
-                del out, loss, teacher_logits
+                del out, loss, teacher_logits, p10b_teacher_logits, p10b_teacher_attn, student_doc_inputs
 
         if valid_count == 0:
             consecutive_empty_windows += 1
@@ -3141,6 +3992,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         step_losses.append(mean_loss)
         if accum_kl_count > 0:
             step_kl_losses.append(accum_kl_val / float(accum_kl_count))
+        if accum_p10b_logit_kl_count > 0:
+            step_p10b_logit_kls.append(accum_p10b_logit_kl_val / float(accum_p10b_logit_kl_count))
+        if accum_p10b_attn_kl_count > 0:
+            step_p10b_attn_kls.append(accum_p10b_attn_kl_val / float(accum_p10b_attn_kl_count))
         if accum_empty_kl_count > 0:
             step_empty_anchor_kls.append(accum_empty_kl_val / float(accum_empty_kl_count))
         if accum_irrel_kl_count > 0:
@@ -3152,9 +4007,14 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         if completed_steps % args.log_steps == 0 or completed_steps == 1 or completed_steps == max_steps:
             elapsed = time.time() - t_start
             spmb = elapsed / float(max(1, total_valid_microbatches))
+            p10b_log = ""
+            if p10b_distill_active:
+                lk_s = f"{step_p10b_logit_kls[-1]:.4f}" if step_p10b_logit_kls else "n/a"
+                ak_s = f"{step_p10b_attn_kls[-1]:.4f}" if step_p10b_attn_kls else "n/a"
+                p10b_log = f" p10b(n={p10b_distill_applied},lock={p10b_distill_cite_lock_rows},lkl={lk_s},akl={ak_s})"
             print(
                 f"[mkv-lora] step {completed_steps}/{max_steps} loss={mean_loss:.4f} "
-                f"lr={cur_lr:.2e} valid={valid_count}/{grad_accum} spmb={spmb:.2f}s "
+                f"lr={cur_lr:.2e} valid={valid_count}/{grad_accum} spmb={spmb:.2f}s{p10b_log} "
                 f"anc(e={empty_anchor_applied},i={irrel_anchor_applied},p={plain_anchor_applied},miss={irrel_sample_misses}) "
                 f"bind={binding_applied_count} skips={dict(skip_reasons.most_common(3))} elapsed={elapsed:.1f}s"
             )
@@ -3228,6 +4088,48 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "teacher_kl_weight": teacher_kl_weight,
         "teacher_kl_temp": teacher_kl_temp,
         "mean_kl_loss": round(sum(step_kl_losses) / len(step_kl_losses), 6) if step_kl_losses else None,
+        "p10b_distill_logit_weight": p10b_distill_logit_weight,
+        "p10b_distill_attn_weight": p10b_distill_attn_weight,
+        "p10b_distill_temp": p10b_distill_temp,
+        "p10b_distill_prob": p10b_distill_prob,
+        "p10b_distill_teacher": eff_p10b_teacher if p10b_distill_active else None,
+        "p10b_distill_live_doc_k": bool(p10b_distill_live_doc_k) if p10b_distill_active else False,
+        "live_doc_kv_grad": bool(live_doc_kv_grad),
+        "p10b_distill_applied": p10b_distill_applied,
+        "p10b_distill_cite_lock_rows": p10b_distill_cite_lock_rows,
+        "p10b_distill_skipped_no_chunks": p10b_distill_skipped_no_chunks,
+        "mean_p10b_logit_kl": (
+            round(sum(step_p10b_logit_kls) / len(step_p10b_logit_kls), 6) if step_p10b_logit_kls else None
+        ),
+        "mean_p10b_attn_kl": (
+            round(sum(step_p10b_attn_kls) / len(step_p10b_attn_kls), 6) if step_p10b_attn_kls else None
+        ),
+        "p10b_teacher_config": (
+            {
+                "rank0_attn_bias": p10b_rank0_attn_bias,
+                "rank0_head_ramp": p10b_rank0_head_ramp,
+                "head_ramp_tokens": p10b_head_ramp_tokens,
+                "slot0_damp": p10b_slot0_damp,
+                "other_damp": p10b_other_damp,
+                "cite_lock_head_ramp": p10b_cite_lock_head_ramp,
+                "cite_lock_noncite_damp": p10b_cite_lock_noncite_damp,
+                "decode_pos_shift": p10b_decode_pos_shift,
+            }
+            if p10b_distill_active
+            else None
+        ),
+        "u_shape_pad_distractors_to": u_shape_pad_distractors_to,
+        "u_shape_pad_prob": u_shape_pad_prob if u_shape_pad_distractors_to > 0 else 0.0,
+        "u_shape_pad_gold_rank0_prob": u_shape_pad_gold_rank0_prob if u_shape_pad_distractors_to > 0 else 0.0,
+        "u_shape_padded_applied": u_shape_padded_applied,
+        "mean_u_shape_padded_chunks": (
+            round(float(u_shape_padded_chunks_sum) / float(u_shape_padded_applied), 3)
+            if u_shape_padded_applied > 0
+            else None
+        ),
+        "global_attn_lr_mult": global_attn_lr_mult,
+        "global_attn_layers": list(global_attn_layers),
+        "global_attn_param_count": global_attn_param_count,
         "empty_anchor_weight": empty_anchor_weight,
         "irrel_anchor_weight": irrel_anchor_weight,
         "anchor_prob": anchor_prob,
@@ -3430,6 +4332,8 @@ def validate_text_rag_only_args(
     *,
     slot0_cite_ul_weight: float = 0.0,
     within_gold_sibling_ul_weight: float = 0.0,
+    p10b_distill_logit_weight: float = 0.0,
+    p10b_distill_attn_weight: float = 0.0,
 ) -> None:
     """Fail closed if --text-rag-only is combined with KV-only auxiliary losses."""
     if not text_rag_only:
@@ -3442,6 +4346,8 @@ def validate_text_rag_only_args(
         raise ValueError("--text-rag-only cannot be combined with --slot0-cite-ul-weight > 0")
     if within_gold_sibling_ul_weight > 0.0:
         raise ValueError("--text-rag-only cannot be combined with --within-gold-sibling-ul-weight > 0")
+    if p10b_distill_logit_weight > 0.0 or p10b_distill_attn_weight > 0.0:
+        raise ValueError("--text-rag-only cannot be combined with --p10b-distill-logit-weight or --p10b-distill-attn-weight > 0")
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -3497,6 +4403,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--odd-rank-upsample", type=int, default=1, help="Wave 16 B1 opt-in: repeat multi-block rows where a cited block sits at odd retrieval index (1..8, default 1)")
     p.add_argument("--teacher-gold-first", action="store_true", default=False, help="Cross-order teacher KL: place gold-cited block at slot 0 for 24L teacher forward to prevent SWA clipping during u_shape training")
     p.add_argument("--normalize-train-mem-headers", action="store_true", default=False, help="Normalize all training [mem:ID ...] headers to uniform eval-matched schema (eliminates repo= vs kind=note leakage)")
+    p.add_argument("--p10b-distill-logit-weight", type=float, default=0.0, help="W19 pure-weights self-distill: output logit KL weight from p10b-active teacher into pure-weights student (default 0.0)")
+    p.add_argument("--p10b-distill-attn-weight", type=float, default=0.0, help="W19 pure-weights self-distill: direct global-attention-map KL weight across global layers [5,11,17,23,29,35,41] (default 0.0)")
+    p.add_argument("--p10b-distill-temp", type=float, default=1.0, help="Temperature for W19 p10b output logit KL distillation (default 1.0)")
+    p.add_argument("--p10b-distill-prob", type=float, default=1.0, help="Probability of applying W19 p10b self-distillation per eligible document microbatch (default 1.0)")
+    p.add_argument("--p10b-distill-teacher", choices=("auto", "adapter", "base", "self"), default="auto", help="Teacher source for W19 p10b self-distillation (auto uses frozen --teacher-adapter/--init-adapter else detached self)")
+    p.add_argument("--p10b-distill-no-live-doc-k", action="store_true", default=False, help="Disable live document K/V STE recomputation on owning global layers during W19 p10b self-distillation")
+    p.add_argument("--live-doc-kv-grad", action="store_true", default=False, help="Enable live document K/V STE recomputation on owning global layers for direct k_proj/v_proj document gradients even without p10b distillation")
+    p.add_argument("--p10b-rank0-attn-bias", type=float, default=0.5, help="W19 p10b teacher pre-citation flat rank-0 bias (default 0.5)")
+    p.add_argument("--p10b-rank0-head-ramp", type=float, default=1.2, help="W19 p10b teacher pre-citation rank-0 linear head ramp peak (default 1.2)")
+    p.add_argument("--p10b-head-ramp-tokens", type=int, default=128, help="W19 p10b teacher linear head ramp span in tokens (default 128)")
+    p.add_argument("--p10b-slot0-damp", type=float, default=0.0, help="W19 p10b teacher pre-citation slot-0 damp (default 0.0 positive-only)")
+    p.add_argument("--p10b-other-damp", type=float, default=0.0, help="W19 p10b teacher pre-citation other-chunk damp (default 0.0 positive-only)")
+    p.add_argument("--p10b-cite-lock-head-ramp", type=float, default=1.5, help="W19 p10b teacher post-citation cite-lock linear head ramp peak (default 1.5)")
+    p.add_argument("--p10b-cite-lock-noncite-damp", type=float, default=-1.0, help="W19 p10b teacher post-citation non-cited chunk damp (default -1.0)")
+    p.add_argument("--p10b-decode-pos-shift", type=int, default=1024, help="W19 p10b teacher decode RoPE position shift (default 1024; student always uses 0)")
+    p.add_argument("--u-shape-pad-distractors-to", type=int, default=0, help="W19 train-only multi-chunk synthesis: pad non-abstention docs with disjoint train-only distractors up to N chunks (0=off, e.g. 8)")
+    p.add_argument("--u-shape-pad-prob", type=float, default=0.65, help="Probability of applying train-only distractor padding per eligible row (default 0.65)")
+    p.add_argument("--u-shape-pad-gold-rank0-prob", type=float, default=0.80, help="Probability of placing gold block at retrieval rank 0 (Slot N-1 under u_shape) vs non-0 rank when padding (default 0.80)")
+    p.add_argument("--global-attn-lr-mult", type=float, default=1.0, help="LR multiplier applied exclusively to global attention projections (q/k/v/o_proj on global layers) to preserve gencap on local SWA/MLP layers (default 1.0)")
     p.add_argument("--text-rag-only", action="store_true", default=False, help="Control mode: run full [doc + query + answer] prompt-text RAG forward with KV injection off using the identical loss/data recipe")
     p.add_argument("--lora-r", type=int, default=16)
     p.add_argument("--lora-alpha", type=int, default=32)

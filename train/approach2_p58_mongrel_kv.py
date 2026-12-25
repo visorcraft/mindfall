@@ -363,12 +363,26 @@ def build_concat_kv_additive_mask(
     if doc_len > 0 and doc_logit_bias != 0.0:
         mask[:, :, :, :doc_len] = float(doc_logit_bias)
     if doc_len > 0 and doc_logit_bias_vec is not None:
-        vec = doc_logit_bias_vec.reshape(-1)
-        if int(vec.numel()) != doc_len:
+        if doc_logit_bias_vec.ndim == 2:
+            if int(doc_logit_bias_vec.shape[0]) != q_len or int(doc_logit_bias_vec.shape[1]) != doc_len:
+                raise ValueError(
+                    f"2D doc_logit_bias_vec shape {tuple(doc_logit_bias_vec.shape)} != (q_len={q_len}, doc_len={doc_len})"
+                )
+            mask[:, :, :, :doc_len] = mask[:, :, :, :doc_len] + doc_logit_bias_vec.to(
+                dtype=dtype, device=device
+            ).view(1, 1, q_len, doc_len)
+        elif doc_logit_bias_vec.ndim == 1:
+            if int(doc_logit_bias_vec.numel()) != doc_len:
+                raise ValueError(
+                    f"doc_logit_bias_vec length {int(doc_logit_bias_vec.numel())} != doc_len {doc_len}"
+                )
+            mask[:, :, :, :doc_len] = mask[:, :, :, :doc_len] + doc_logit_bias_vec.to(
+                dtype=dtype, device=device
+            ).view(1, 1, 1, doc_len)
+        else:
             raise ValueError(
-                f"doc_logit_bias_vec length {int(vec.numel())} != doc_len {doc_len}"
+                f"doc_logit_bias_vec must be 1D [doc_len] or 2D [q_len, doc_len], got ndim={doc_logit_bias_vec.ndim}"
             )
-        mask[:, :, :, :doc_len] = mask[:, :, :, :doc_len] + vec.to(dtype=dtype, device=device).view(1, 1, 1, doc_len)
     if q_len == 0 or total_k == 0:
         return mask
 
@@ -516,6 +530,15 @@ class MongrelKvController:
         self.doc_logit_bias: float = 0.0
         self.sliding_doc_logit_bias: Optional[float] = None
         self.doc_logit_bias_vec: Optional[torch.Tensor] = None
+        self.capture_doc_inputs: bool = False
+        self.captured_doc_inputs: Dict[int, Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]] = {}
+        self.doc_kv_live_recompute: bool = False
+        self.doc_inputs_for_recompute: Dict[int, Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]] = {}
+        self.doc_kv_quant_bits_by_layer: Dict[int, int] = {}
+        self.capture_attn_layers: Set[int] = set()
+        self.capture_attn_query_indices: Optional[torch.Tensor] = None
+        self.capture_attn_detach: bool = True
+        self.captured_attn_scores: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
         self.sliding_window: Optional[int] = (
             int(sliding_window) if sliding_window is not None else self._detect_sliding_window()
         )
@@ -626,14 +649,79 @@ class MongrelKvController:
         self.doc_logit_bias = 0.0
         self.sliding_doc_logit_bias = None
         self.doc_logit_bias_vec = None
+        self.capture_doc_inputs = False
+        self.captured_doc_inputs = {}
+        self.doc_kv_live_recompute = False
+        self.doc_inputs_for_recompute = {}
+        self.doc_kv_quant_bits_by_layer = {}
+        self.capture_attn_layers = set()
+        self.capture_attn_query_indices = None
+        self.capture_attn_detach = True
+        self.captured_attn_scores = {}
         self._reset_cache_tracking()
 
-    def start_capture(self, layer_indices: Sequence[int]) -> None:
+    def start_capture(self, layer_indices: Sequence[int], *, capture_doc_inputs: bool = False) -> None:
         self.enabled = True
         self.mode = "capture"
         self.target_layers = set(int(i) for i in layer_indices)
         self.captured_kv = {}
+        self.capture_doc_inputs = bool(capture_doc_inputs)
+        self.captured_doc_inputs = {}
         self._reset_cache_tracking()
+
+    def set_doc_live_recompute(
+        self,
+        doc_inputs: Optional[Dict[int, Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]]],
+        *,
+        quant_bits_by_layer: Optional[Dict[int, int]] = None,
+    ) -> None:
+        """Enable live per-layer K/V recomputation from detached doc hidden states (with STE quant)."""
+        if not doc_inputs:
+            self.doc_kv_live_recompute = False
+            self.doc_inputs_for_recompute = {}
+            self.doc_kv_quant_bits_by_layer = {}
+            return
+        self.doc_kv_live_recompute = True
+        self.doc_inputs_for_recompute = dict(doc_inputs)
+        self.doc_kv_quant_bits_by_layer = {
+            int(k): int(v) for k, v in (quant_bits_by_layer or {}).items()
+        }
+
+    def set_attn_capture(
+        self,
+        layer_indices: Optional[Sequence[int]],
+        *,
+        query_indices: Optional[torch.Tensor] = None,
+        detach: bool = True,
+    ) -> None:
+        """Capture scaled attention scores `(scores_fp32, valid_mask)` on specified layers."""
+        if not layer_indices:
+            self.capture_attn_layers = set()
+            self.capture_attn_query_indices = None
+            self.capture_attn_detach = True
+            self.captured_attn_scores = {}
+            return
+        self.capture_attn_layers = {int(i) for i in layer_indices}
+        self.capture_attn_query_indices = query_indices
+        self.capture_attn_detach = bool(detach)
+        self.captured_attn_scores = {}
+
+    def resolve_global_attention_layers(self, scope_layers: Sequence[int]) -> List[int]:
+        """Return sorted owning + shared-consumer global (non-sliding) layers covered by `scope_layers`."""
+        scope_set = {int(i) for i in scope_layers}
+        out: List[int] = []
+        for idx, layer in enumerate(self.layers):
+            attn = layer.self_attn
+            if self._layer_is_sliding(attn):
+                continue
+            is_shared = bool(getattr(attn, "is_kv_shared_layer", False))
+            if not is_shared:
+                if idx in scope_set:
+                    out.append(idx)
+            else:
+                if self.full_donor_layer in scope_set:
+                    out.append(idx)
+        return out
 
     def set_concat_kv(
         self,
@@ -669,14 +757,26 @@ class MongrelKvController:
             staged[li] = (k_t.to(device=dev, non_blocking=True), v_t.to(device=dev, non_blocking=True))
         staged_bias_vec: Optional[torch.Tensor] = None
         if doc_logit_bias_vec is not None:
-            vec = doc_logit_bias_vec.reshape(-1)
-            if expected_doc_len is not None and int(vec.numel()) != expected_doc_len:
+            if doc_logit_bias_vec.ndim == 2:
+                if expected_doc_len is not None and int(doc_logit_bias_vec.shape[1]) != expected_doc_len:
+                    raise ValueError(
+                        f"2D doc_logit_bias_vec dim1 {int(doc_logit_bias_vec.shape[1])} != expected doc_len {expected_doc_len}"
+                    )
+                if not torch.isfinite(doc_logit_bias_vec).all():
+                    raise ValueError("doc_logit_bias_vec contains non-finite values")
+                staged_bias_vec = doc_logit_bias_vec.to(device=dev, dtype=torch.float32, non_blocking=True)
+            elif doc_logit_bias_vec.ndim == 1:
+                if expected_doc_len is not None and int(doc_logit_bias_vec.numel()) != expected_doc_len:
+                    raise ValueError(
+                        f"doc_logit_bias_vec length {int(doc_logit_bias_vec.numel())} != expected doc_len {expected_doc_len}"
+                    )
+                if not torch.isfinite(doc_logit_bias_vec).all():
+                    raise ValueError("doc_logit_bias_vec contains non-finite values")
+                staged_bias_vec = doc_logit_bias_vec.to(device=dev, dtype=torch.float32, non_blocking=True)
+            else:
                 raise ValueError(
-                    f"doc_logit_bias_vec length {int(vec.numel())} != expected doc_len {expected_doc_len}"
+                    f"doc_logit_bias_vec must be 1D [doc_len] or 2D [q_len, doc_len], got ndim={doc_logit_bias_vec.ndim}"
                 )
-            if not torch.isfinite(vec).all():
-                raise ValueError("doc_logit_bias_vec contains non-finite values")
-            staged_bias_vec = vec.to(device=dev, dtype=torch.float32, non_blocking=True)
         self.enabled = True
         self.mode = "concat_kv"
         self.target_layers = set(req)
@@ -686,6 +786,13 @@ class MongrelKvController:
             float(sliding_doc_logit_bias) if sliding_doc_logit_bias is not None else None
         )
         self.doc_logit_bias_vec = staged_bias_vec
+        self.doc_kv_live_recompute = False
+        self.doc_inputs_for_recompute = {}
+        self.doc_kv_quant_bits_by_layer = {}
+        self.capture_attn_layers = set()
+        self.capture_attn_query_indices = None
+        self.capture_attn_detach = True
+        self.captured_attn_scores = {}
         self._reset_cache_tracking()
 
     def set_doc_logit_bias_vec(
@@ -694,24 +801,28 @@ class MongrelKvController:
         *,
         target_device: Optional[torch.device] = None,
     ) -> None:
-        """Live-update per-doc-token additive logit bias without resetting staged doc_kv."""
+        """Live-update per-doc-token additive logit bias (1D [doc_len] or 2D [q_len, doc_len])."""
         if doc_logit_bias_vec is None:
             self.doc_logit_bias_vec = None
             return
-        vec = doc_logit_bias_vec.reshape(-1)
+        if doc_logit_bias_vec.ndim not in (1, 2):
+            raise ValueError(
+                f"doc_logit_bias_vec must be 1D [doc_len] or 2D [q_len, doc_len], got ndim={doc_logit_bias_vec.ndim}"
+            )
+        last_len = int(doc_logit_bias_vec.shape[-1])
         if self.doc_kv:
             any_k = next(iter(self.doc_kv.values()))[0]
             expected_doc_len = int(any_k.shape[2])
-            if int(vec.numel()) != expected_doc_len:
+            if last_len != expected_doc_len:
                 raise ValueError(
-                    f"doc_logit_bias_vec length {int(vec.numel())} != expected doc_len {expected_doc_len}"
+                    f"doc_logit_bias_vec doc dim {last_len} != expected doc_len {expected_doc_len}"
                 )
             dev = target_device if target_device is not None else any_k.device
         else:
-            dev = target_device if target_device is not None else vec.device
-        if not torch.isfinite(vec).all():
+            dev = target_device if target_device is not None else doc_logit_bias_vec.device
+        if not torch.isfinite(doc_logit_bias_vec).all():
             raise ValueError("doc_logit_bias_vec contains non-finite values")
-        self.doc_logit_bias_vec = vec.to(device=dev, dtype=torch.float32, non_blocking=True)
+        self.doc_logit_bias_vec = doc_logit_bias_vec.to(device=dev, dtype=torch.float32, non_blocking=True)
 
     def set_partitioned_residual(
         self,
@@ -761,6 +872,58 @@ class MongrelKvController:
         value_states = value_states.transpose(1, 2)
         return query_states, key_states, value_states, input_shape
 
+    def _compute_kv_only(
+        self,
+        attn: nn.Module,
+        hidden_states: torch.Tensor,
+        position_embeddings: Tuple[torch.Tensor, torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Project only (K, V) from cached document hidden states (with gradients into k_proj/v_proj)."""
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, attn.head_dim)
+        cos, sin = position_embeddings
+        key_states = attn.k_proj(hidden_states).view(hidden_shape)
+        value_states = (
+            attn.v_proj(hidden_states).view(hidden_shape)
+            if getattr(attn, "v_proj", None) is not None
+            else key_states
+        )
+        key_states = attn.k_norm(key_states)
+        key_states = _apply_rotary_pos_emb_compat(key_states, cos, sin, self.apply_rotary_fn)
+        key_states = key_states.transpose(1, 2)
+        value_states = attn.v_norm(value_states)
+        value_states = value_states.transpose(1, 2)
+        return key_states, value_states
+
+    def _maybe_record_attn_scores(
+        self,
+        layer_idx: int,
+        attn: nn.Module,
+        q_s: torch.Tensor,
+        k_rep: torch.Tensor,
+        ext_mask: torch.Tensor,
+    ) -> None:
+        if layer_idx not in self.capture_attn_layers:
+            return
+        q_idx = self.capture_attn_query_indices
+        if q_idx is not None:
+            q_idx_dev = q_idx.to(device=q_s.device, dtype=torch.long)
+            q_sub = q_s.index_select(2, q_idx_dev)
+            mask_sub = ext_mask.index_select(2, q_idx_dev)
+        else:
+            q_sub = q_s
+            mask_sub = ext_mask
+        scale = float(getattr(attn, "scaling", 1.0))
+        neg_thresh = (torch.finfo(mask_sub.dtype).min * 0.5) if mask_sub.dtype.is_floating_point else -1e8
+        valid_mask = torch.isfinite(mask_sub) & (mask_sub > neg_thresh)
+        raw_scores = torch.matmul(q_sub.float(), k_rep.float().transpose(-2, -1)) * scale
+        safe_bias = torch.where(valid_mask, mask_sub.float(), torch.zeros_like(mask_sub, dtype=torch.float32))
+        scores = torch.where(valid_mask, raw_scores + safe_bias, torch.full_like(raw_scores, -1e9))
+        if self.capture_attn_detach:
+            self.captured_attn_scores[layer_idx] = (scores.detach(), valid_mask.detach())
+        else:
+            self.captured_attn_scores[layer_idx] = (scores, valid_mask.detach())
+
     def _make_wrapped_forward(
         self,
         layer_idx: int,
@@ -790,6 +953,12 @@ class MongrelKvController:
                     _, k_cap, v_cap, _ = self._compute_qkv(attn, hidden_states, position_embeddings)
                     assert k_cap is not None and v_cap is not None
                     self.captured_kv[layer_idx] = (k_cap.detach(), v_cap.detach())
+                    if self.capture_doc_inputs:
+                        cos_c, sin_c = position_embeddings
+                        self.captured_doc_inputs[layer_idx] = (
+                            hidden_states.detach(),
+                            (cos_c.detach(), sin_c.detach()),
+                        )
                 return orig_fwd(
                     hidden_states=hidden_states,
                     position_embeddings=position_embeddings,
@@ -889,9 +1058,11 @@ class MongrelKvController:
                     self_k_start_pos=self_k_start_pos,
                 )
                 n_rep = int(getattr(attn, "num_key_value_groups", 1))
+                k_rep_sh = _repeat_kv(k_use.to(q_s.dtype), n_rep)
+                self._maybe_record_attn_scores(layer_idx, attn, q_s, k_rep_sh, ext_mask)
                 attn_out = F.scaled_dot_product_attention(
                     q_s,
-                    _repeat_kv(k_use.to(q_s.dtype), n_rep),
+                    k_rep_sh,
                     _repeat_kv(v_use.to(q_s.dtype), n_rep),
                     attn_mask=ext_mask,
                     dropout_p=0.0,
@@ -919,7 +1090,23 @@ class MongrelKvController:
                     except TypeError:
                         cache_seen = int(get_seq_len())
 
-            dk, dv = self.doc_kv[layer_idx]
+            if self.doc_kv_live_recompute and layer_idx in self.doc_inputs_for_recompute:
+                h_doc, (cos_doc, sin_doc) = self.doc_inputs_for_recompute[layer_idx]
+                h_doc_dev = h_doc.to(device=k_self.device, dtype=hidden_states.dtype)
+                pos_doc_dev = (
+                    cos_doc.to(device=k_self.device, dtype=position_embeddings[0].dtype),
+                    sin_doc.to(device=k_self.device, dtype=position_embeddings[1].dtype),
+                )
+                dk_live, dv_live = self._compute_kv_only(attn, h_doc_dev, pos_doc_dev)
+                q_bits_live = self.doc_kv_quant_bits_by_layer.get(layer_idx, 16)
+                if q_bits_live in (4, 8):
+                    # Straight-through estimator (STE): exact QAT values in forward, identity grad into k_proj/v_proj.
+                    dk = dk_live + (quantize_dequantize_kv(dk_live, q_bits_live) - dk_live).detach()
+                    dv = dv_live + (quantize_dequantize_kv(dv_live, q_bits_live) - dv_live).detach()
+                else:
+                    dk, dv = dk_live, dv_live
+            else:
+                dk, dv = self.doc_kv[layer_idx]
             if dk.dtype != k_self.dtype:
                 dk = dk.to(dtype=k_self.dtype)
                 dv = dv.to(dtype=v_self.dtype)
@@ -968,9 +1155,11 @@ class MongrelKvController:
                 self_k_start_pos=self_k_start_pos,
             )
             n_rep = int(getattr(attn, "num_key_value_groups", 1))
+            k_rep_own = _repeat_kv(k_cat, n_rep)
+            self._maybe_record_attn_scores(layer_idx, attn, q_s, k_rep_own, ext_mask)
             attn_out = F.scaled_dot_product_attention(
                 q_s,
-                _repeat_kv(k_cat, n_rep),
+                k_rep_own,
                 _repeat_kv(v_cat, n_rep),
                 attn_mask=ext_mask,
                 dropout_p=0.0,
@@ -992,8 +1181,15 @@ def extract_doc_kv_pages_from_ids(
     layer_indices: Sequence[int] = tuple(range(0, 24)),
     pos_offset: int = 0,
     position_ids_override: Optional[Sequence[int]] = None,
-) -> Tuple[Dict[int, Tuple[torch.Tensor, torch.Tensor]], int]:
-    """Extract post-norm, post-RoPE owning-layer (K, V) pages from exact token IDs."""
+    *,
+    return_doc_inputs: bool = False,
+) -> Any:
+    """Extract post-norm, post-RoPE owning-layer (K, V) pages from exact token IDs.
+
+    When `return_doc_inputs=True`, also returns detached `(hidden_states, (cos, sin))`
+    at each captured owning layer so W19 self-distillation can recompute live document
+    K/V with direct gradients into `k_proj`/`v_proj` without storing a 24-layer doc graph.
+    """
     inp_ids = torch.tensor([list(doc_ids)], dtype=torch.long, device=device)
     if position_ids_override is not None:
         if len(position_ids_override) != int(inp_ids.shape[1]):
@@ -1004,12 +1200,18 @@ def extract_doc_kv_pages_from_ids(
     else:
         start_pos = int(pos_offset)
         pos_ids = torch.arange(start_pos, start_pos + inp_ids.shape[1], device=device).unsqueeze(0)
-    controller.start_capture(layer_indices)
+    if return_doc_inputs:
+        controller.start_capture(layer_indices, capture_doc_inputs=True)
+    else:
+        controller.start_capture(layer_indices)
     try:
         base_model(input_ids=inp_ids, position_ids=pos_ids, use_cache=False)
     finally:
         pages = dict(controller.captured_kv)
+        doc_inputs = dict(controller.captured_doc_inputs) if return_doc_inputs else None
         controller.set_off()
+    if return_doc_inputs:
+        return pages, int(inp_ids.shape[1]), doc_inputs
     return pages, int(inp_ids.shape[1])
 
 

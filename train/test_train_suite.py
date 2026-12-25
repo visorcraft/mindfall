@@ -14219,5 +14219,600 @@ class TestApproach2EnvelopeStripRegression(unittest.TestCase):
         self.assertEqual(ns["_strip_mem_result_envelope"](""), "")
 
 
+class TestW19PureWeightsP10bSelfDistill(unittest.TestCase):
+    """CPU-only unit tests for W19 pure-weights p10b self-distillation (#446)."""
+
+    @staticmethod
+    def _load_pure_python_w19_helpers():
+        """Compile & execute W19 pure-Python helpers from train_approach2_mongrel_kv_lora.py
+        without requiring torch so all logic & fail-closed guards run unconditionally in CI."""
+        import argparse as _argparse
+        import ast
+        import math as _math
+        import random as _random
+        import re as _re
+        from typing import Any as _Any, Dict as _Dict, List as _List, Optional as _Optional, Sequence as _Sequence, Tuple as _Tuple
+        import memory_protocol as _mp
+
+        src_path = Path(__file__).resolve().parent / "train_approach2_mongrel_kv_lora.py"
+        src = src_path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(src_path))
+        needed_funcs = {
+            "_split_mem_result_blocks",
+            "_all_cited_ids_retained",
+            "_extract_complete_mem_block_ids",
+            "_normalize_mem_block_headers_to_eval_schema",
+            "_is_abstention_example",
+            "apply_pack_order_to_doc",
+            "split_global_attn_param_groups",
+            "validate_p10b_distill_args",
+            "validate_text_rag_only_args",
+            "_find_first_matched_cite_close_token_pos",
+            "compute_p10b_teacher_bias_rows_py",
+            "build_train_distractor_block_pool",
+            "pad_doc_with_train_distractors",
+            "build_arg_parser",
+        }
+        needed_assigns = {
+            "_MEM_CITE_ID_RE",
+            "_MEM_TAG_RE",
+            "_MEM_FENCE_RE",
+            "_MEM_LINE_CLOSE_RE",
+            "_MEM_LINE_ATTR_OPEN_RE",
+            "_NUMERIC_LITERAL_RE",
+            "_GLOBAL_ATTN_PARAM_RE",
+        }
+        mini_body = []
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in needed_funcs:
+                mini_body.append(node)
+            elif isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id in needed_assigns for t in node.targets
+            ):
+                mini_body.append(node)
+        mini_mod = ast.Module(body=mini_body, type_ignores=[])
+        ast.fix_missing_locations(mini_mod)
+
+        def _fake_extract_expected_symbols(text: str):
+            return sorted(set(_re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{3,}\b", text or "")))
+
+        ns = {
+            "argparse": _argparse,
+            "math": _math,
+            "random": _random,
+            "re": _re,
+            "Any": _Any,
+            "Dict": _Dict,
+            "List": _List,
+            "Optional": _Optional,
+            "Sequence": _Sequence,
+            "Tuple": _Tuple,
+            "ABSTAIN_ANSWER": "I do not know based on the provided evidence.",
+            "DEFAULT_PRIMARY_MODEL": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
+            "SCOPE_LAYERS": {"fa_5_11_17_23": (5, 11, 17, 23), "fa_plus_22": (5, 11, 17, 22, 23)},
+            "find_mem_result_char_spans": _mp.find_mem_result_char_spans,
+            "extract_expected_symbols": _fake_extract_expected_symbols,
+        }
+        exec(compile(mini_mod, str(src_path), "exec"), ns)
+        return ns, src_path, src
+
+    def test_w19_module_zero_undefined_globals_and_cli_backwards_compat(self) -> None:
+        """Static symtable audit across train_approach2_mongrel_kv_lora.py & approach2_p58_mongrel_kv.py
+        plus CLI defaults check confirming all W19 flags default cleanly OFF."""
+        import ast
+        import builtins
+        import symtable
+
+        for fname in ("train_approach2_mongrel_kv_lora.py", "approach2_p58_mongrel_kv.py"):
+            fpath = Path(__file__).resolve().parent / fname
+            src = fpath.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(fpath))
+            defined_top = set(dir(builtins)) | {
+                "__name__",
+                "__file__",
+                "__doc__",
+                "__package__",
+                "__conditional_annotations__",
+                "__annotate__",
+            }
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    defined_top.add(node.name)
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        defined_top.add(alias.asname or alias.name.split(".")[0])
+                elif isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        defined_top.add(alias.asname or alias.name)
+                elif isinstance(node, ast.Assign):
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name):
+                            defined_top.add(tgt.id)
+                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                    defined_top.add(node.target.id)
+                elif isinstance(node, ast.Try):
+                    for sub in node.body + node.orelse + node.finalbody:
+                        if isinstance(sub, ast.ImportFrom):
+                            for alias in sub.names:
+                                defined_top.add(alias.asname or alias.name)
+                        elif isinstance(sub, ast.Import):
+                            for alias in sub.names:
+                                defined_top.add(alias.asname or alias.name.split(".")[0])
+            st = symtable.symtable(src, str(fpath), "exec")
+
+            def _check_tbl(tbl, path_prefix: str = "") -> None:
+                cur_name = f"{path_prefix}.{tbl.get_name()}" if path_prefix else tbl.get_name()
+                for sym in tbl.get_symbols():
+                    if sym.is_global() and not sym.is_assigned() and sym.get_name() not in defined_top:
+                        self.fail(f"{fname} ({cur_name}): undefined global {sym.get_name()!r}")
+                for ch in tbl.get_children():
+                    _check_tbl(ch, cur_name)
+
+            _check_tbl(st)
+
+        ns, _, _ = self._load_pure_python_w19_helpers()
+        parser = ns["build_arg_parser"]()
+        args = parser.parse_args(["--output-dir", "/tmp/w19_test"])
+        self.assertEqual(args.p10b_distill_logit_weight, 0.0)
+        self.assertEqual(args.p10b_distill_attn_weight, 0.0)
+        self.assertEqual(args.u_shape_pad_distractors_to, 0)
+        self.assertEqual(args.global_attn_lr_mult, 1.0)
+        self.assertFalse(args.live_doc_kv_grad)
+        self.assertFalse(args.p10b_distill_no_live_doc_k)
+        self.assertEqual(args.p10b_decode_pos_shift, 1024)
+        self.assertEqual(args.p10b_slot0_damp, 0.0)
+        self.assertEqual(args.p10b_other_damp, 0.0)
+
+        # Fail-closed validation checks
+        ns["validate_p10b_distill_args"](logit_weight=1.0, attn_weight=1.5, global_attn_lr_mult=4.0)
+        with self.assertRaises(ValueError):
+            ns["validate_p10b_distill_args"](logit_weight=-0.1)
+        with self.assertRaises(ValueError):
+            ns["validate_p10b_distill_args"](attn_weight=float("nan"))
+        with self.assertRaises(ValueError):
+            ns["validate_p10b_distill_args"](decode_pos_shift=-1)
+        with self.assertRaises(ValueError):
+            ns["validate_p10b_distill_args"](global_attn_lr_mult=0.0)
+        with self.assertRaises(ValueError):
+            ns["validate_text_rag_only_args"](True, 0.0, 0.0, p10b_distill_attn_weight=1.0)
+        with self.assertRaises(ValueError):
+            ns["validate_text_rag_only_args"](True, 0.0, 0.0, p10b_distill_logit_weight=0.5)
+
+    def test_w19_p10b_bias_vectors_param_groups_and_train_only_padding_pure_py(self) -> None:
+        """Verify exact pre-cite/post-cite p10b bias math, global LR grouping, and train-only padding."""
+        import random as _random
+
+        ns, _, _ = self._load_pure_python_w19_helpers()
+
+        # 1. Pre-cite positive-only rank0 ramp + post-cite cite-lock trigger at closing ']'
+        # Chunks in u_shape order: slot 0 = decoy "60523" [10, 30), slot 1 = rank0 gold "59520" [30, 50)
+        spans = [("60523", 10, 30), ("59520", 30, 50)]
+        ans_txt = "[mem:59520] TS_TEXT_DECODER"
+        # Token 0="[mem:", Token 1="59520", Token 2="]", Token 3=" TS_TEXT_DECODER"
+        offsets = [(0, 5), (5, 10), (10, 11), (11, 27)]
+        pre, post, cite_qa_idx, cited_id = ns["compute_p10b_teacher_bias_rows_py"](
+            d_len=60,
+            q_len=12,
+            qa_len=17,
+            chunk_slot_intervals=spans,
+            rank0_id="59520",
+            answer_text=ans_txt,
+            ans_offsets=offsets,
+            rank0_attn_bias=0.5,
+            rank0_head_ramp=1.2,
+            head_ramp_tokens=10,
+            slot0_damp=0.0,
+            other_damp=0.0,
+            cite_lock_head_ramp=1.5,
+            cite_lock_noncite_damp=-1.0,
+        )
+        self.assertEqual(cited_id, "59520")
+        self.assertEqual(cite_qa_idx, 12 + 2)  # closing ']' token predicts first post-cite token
+        # Pre-cite: positive-only on rank0 [30, 50), 0.0 on decoy [10, 30) and boilerplate
+        self.assertAlmostEqual(pre[0], 0.0)
+        self.assertAlmostEqual(pre[10], 0.0)
+        self.assertAlmostEqual(pre[30], 0.5 + 1.2, places=5)
+        self.assertAlmostEqual(pre[39], 0.5 + 0.0, places=5)  # end of 10-token ramp
+        self.assertAlmostEqual(pre[45], 0.5, places=5)        # flat rank0 bias after ramp
+        # Post-cite: cite-lock head ramp on cited chunk [30, 50), -1.0 damp on decoy [10, 30)
+        self.assertIsNotNone(post)
+        self.assertAlmostEqual(post[0], 0.0)
+        self.assertAlmostEqual(post[10], -1.0, places=5)
+        self.assertAlmostEqual(post[29], -1.0, places=5)
+        self.assertAlmostEqual(post[30], 1.5, places=5)
+        self.assertAlmostEqual(post[39], 0.0, places=5)
+        self.assertAlmostEqual(post[45], 0.0, places=5)
+
+        # Abstention / uncited answer -> bias_post is None (only positive-only pre-cite active)
+        pre_abs, post_abs, idx_abs, cid_abs = ns["compute_p10b_teacher_bias_rows_py"](
+            d_len=60,
+            q_len=12,
+            qa_len=15,
+            chunk_slot_intervals=spans,
+            rank0_id="59520",
+            answer_text="I do not know based on the provided evidence.",
+            ans_offsets=[(0, 10), (10, 45)],
+        )
+        self.assertIsNone(post_abs)
+        self.assertIsNone(idx_abs)
+        self.assertIsNone(cid_abs)
+        self.assertAlmostEqual(pre_abs[10], 0.0)
+
+        # 2. Global attention LR multiplier splits ONLY global layers [5,11,17,23,29,35,41] self_attn.{q,k,v,o}_proj
+        fake_named = [
+            ("base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.default.weight", "p_l0_q"),
+            ("base_model.model.model.language_model.layers.5.self_attn.q_proj.lora_A.default.weight", "p_l5_q"),
+            ("base_model.model.model.language_model.layers.23.self_attn.k_proj.lora_B.default.weight", "p_l23_k"),
+            ("base_model.model.model.language_model.layers.23.mlp.gate_proj.lora_A.default.weight", "p_l23_mlp"),
+            ("base_model.model.model.language_model.layers.29.self_attn.q_proj.lora_A.default.weight", "p_l29_q"),
+            ("base_model.model.model.language_model.layers.41.self_attn.o_proj.lora_B.default.weight", "p_l41_o"),
+        ]
+        groups, n_glob, n_other = ns["split_global_attn_param_groups"](
+            fake_named,
+            [5, 11, 17, 23, 29, 35, 41],
+            base_lr=3e-6,
+            global_attn_lr_mult=4.0,
+            weight_decay=0.01,
+        )
+        self.assertEqual(n_glob, 4)
+        self.assertEqual(n_other, 2)
+        self.assertEqual(groups[0]["params"], ["p_l5_q", "p_l23_k", "p_l29_q", "p_l41_o"])
+        self.assertAlmostEqual(groups[0]["lr_scale"], 4.0)
+        self.assertAlmostEqual(groups[0]["lr"], 1.2e-5)
+        self.assertEqual(groups[1]["params"], ["p_l0_q", "p_l23_mlp"])
+        self.assertAlmostEqual(groups[1]["lr_scale"], 1.0)
+        with self.assertRaises(RuntimeError):
+            ns["split_global_attn_param_groups"](
+                [("layers.0.mlp.gate_proj.weight", "p0")],
+                [5, 11, 17, 23],
+                base_lr=3e-6,
+                global_attn_lr_mult=4.0,
+            )
+
+        # 3. Train-only distractor padding avoids symbol/ID collisions & places gold at rank 0 -> u_shape Slot N-1
+        class _FakeTok:
+            class _Enc:
+                def __init__(self, n: int):
+                    self.input_ids = list(range(n))
+
+            def __call__(self, text: str, add_special_tokens: bool = False):
+                return self._Enc(len(text.split()))
+
+        train_exs = [
+            {
+                "question": "What is AlphaSymbol?",
+                "doc_txt": '<mem_result op="query" mode="hybrid" count="2">\n[mem:101 kind="code"]\nAlphaSymbol = 9001\n[/mem:101]\n[mem:102 kind="code"]\nSameRowSibling = 7777\n[/mem:102]\n</mem_result>',
+                "answer": "[mem:101] AlphaSymbol = 9001",
+                "source": "sft",
+            },
+            {
+                "question": "Unrelated 1",
+                "doc_txt": '<mem_result op="query" mode="hybrid" count="1">\n[mem:201 kind="code"]\nBetaUnrelated = 1111\n[/mem:201]\n</mem_result>',
+                "answer": "[mem:201] BetaUnrelated = 1111",
+                "source": "sft",
+            },
+            {
+                "question": "Collision row",
+                "doc_txt": '<mem_result op="query" mode="hybrid" count="1">\n[mem:202 kind="code"]\nAlphaSymbol = 9999\n[/mem:202]\n</mem_result>',
+                "answer": "[mem:202] AlphaSymbol = 9999",
+                "source": "sft",
+            },
+            {
+                "question": "Unrelated 2",
+                "doc_txt": '<mem_result op="query" mode="hybrid" count="2">\n[mem:203 kind="code"]\nGammaSafe = 2222\n[/mem:203]\n[mem:204 kind="code"]\nDeltaSafe = 3333\n[/mem:204]\n</mem_result>',
+                "answer": "[mem:203] GammaSafe = 2222",
+                "source": "sft",
+            },
+        ]
+        target_ex = train_exs[0]
+        pool = ns["build_train_distractor_block_pool"](train_exs, normalize_headers=True)
+        # Shuffle `train_exs` in place (simulating epoch >= 2 wrap) and test with only the gold block
+        # retained after dropout — immutable `id(ex)` must still block SameRowSibling `[mem:102]`.
+        _random.Random(123).shuffle(train_exs)
+        dropped_single_doc = '<mem_result op="query" mode="hybrid" count="1">\n[mem:101 kind="code"]\nAlphaSymbol = 9001\n[/mem:101]\n</mem_result>'
+        padded, n_blks, did_pad = ns["pad_doc_with_train_distractors"](
+            _FakeTok(),
+            dropped_single_doc,
+            target_ex["question"],
+            target_ex["answer"],
+            cur_ex_uid=id(target_ex),
+            block_pool=pool,
+            rng=_random.Random(42),
+            target_blocks=4,
+            max_doc_tokens=512,
+            gold_rank0_prob=1.0,
+        )
+        self.assertTrue(did_pad)
+        self.assertEqual(n_blks, 4)
+        self.assertNotIn("[mem:202", padded)  # collided on AlphaSymbol -> skipped!
+        self.assertNotIn("[mem:102", padded)  # same-example sibling blocked even after in-place shuffle!
+        blks_before_u = ns["_split_mem_result_blocks"](padded)
+        self.assertEqual(blks_before_u[0][0], "101")  # gold placed at rank 0
+        u_doc, did_u = ns["apply_pack_order_to_doc"](padded, "u_shape")
+        self.assertTrue(did_u)
+        blks_after_u = ns["_split_mem_result_blocks"](u_doc)
+        self.assertEqual(blks_after_u[-1][0], "101")  # rank 0 lands at last slot under u_shape
+        self.assertNotEqual(blks_after_u[0][0], "101")  # disjoint distractor lands at Slot 0
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_w19_p10b_self_distill_forward_backward_gradient_flow_cpu(self) -> None:
+        """Real PyTorch CPU test verifying:
+        1. p10b teacher runs with torch.no_grad() + 2D bias matrix + decode_pos_shift.
+        2. Student runs with p10b OFF + decode_pos_shift=0 + live STE QAT doc K/V.
+        3. Global attention-map KL across owning + shared global layers is strictly finite,
+           > 0 when p10b != off, == 0 when identical, and backpropagates non-zero finite
+           gradients directly into q_proj (owning + shared) AND k_proj (owning, incl. doc tokens).
+        """
+        import math
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+        from approach2_p58_mongrel_kv import (
+            MongrelKvController,
+            build_concat_kv_additive_mask,
+            extract_doc_kv_pages_from_ids,
+        )
+        from train_approach2_mongrel_kv_lora import (
+            build_p10b_teacher_bias_matrix,
+            compute_global_attention_kl_loss,
+            compute_weighted_p10b_logit_kl_loss,
+        )
+
+        # 1. 2D additive mask parity vs 1D row-by-row mask
+        b2d = torch.tensor([[0.5, 1.0, 0.0], [-1.0, 1.5, -1.0]], dtype=torch.float32)
+        m2d = build_concat_kv_additive_mask(2, 3, 2, torch.float32, torch.device("cpu"), doc_logit_bias_vec=b2d)
+        m1d_0 = build_concat_kv_additive_mask(1, 3, 2, torch.float32, torch.device("cpu"), doc_logit_bias_vec=b2d[0], q_start_pos=3, self_k_start_pos=3)
+        m1d_1 = build_concat_kv_additive_mask(1, 3, 2, torch.float32, torch.device("cpu"), doc_logit_bias_vec=b2d[1], q_start_pos=4, self_k_start_pos=3)
+        self.assertTrue(torch.allclose(m2d[0, 0, 0], m1d_0[0, 0, 0]))
+        self.assertTrue(torch.allclose(m2d[0, 0, 1], m1d_1[0, 0, 0]))
+        with self.assertRaises(ValueError):
+            build_concat_kv_additive_mask(2, 3, 2, torch.float32, torch.device("cpu"), doc_logit_bias_vec=torch.zeros(3, 3))
+
+        # 2. Mini Bolt-like Gemma4 model: owning layers 0..5 (0,2,4 sliding; 1,3,5 full) + shared full layer 6
+        class _MiniAttn(nn.Module):
+            def __init__(self, d_model: int, head_dim: int, is_sliding: bool, is_shared: bool = False) -> None:
+                super().__init__()
+                self.head_dim = head_dim
+                self.is_sliding = is_sliding
+                self.layer_type = "sliding_attention" if is_sliding else "full_attention"
+                self.sliding_window = 512 if is_sliding else None
+                self.is_kv_shared_layer = is_shared
+                self.store_full_length_kv = not is_shared
+                self.num_key_value_groups = 2
+                self.scaling = 1.0
+                self.q_proj = nn.Linear(d_model, head_dim * 2, bias=False)
+                self.k_proj = None if is_shared else nn.Linear(d_model, head_dim, bias=False)
+                self.v_proj = None if is_shared else nn.Linear(d_model, head_dim, bias=False)
+                self.o_proj = nn.Linear(head_dim * 2, d_model, bias=False)
+                self.q_norm = nn.Identity()
+                self.k_norm = nn.Identity()
+                self.v_norm = nn.Identity()
+
+            def forward(self, hidden_states, position_embeddings, attention_mask=None, shared_kv_states=None, cache=None, **kwargs):
+                bsz, seq, _ = hidden_states.shape
+                q = self.q_proj(hidden_states).view(bsz, seq, 2, self.head_dim).transpose(1, 2)
+                if self.is_kv_shared_layer:
+                    k, v = shared_kv_states[self.layer_type]
+                else:
+                    k = self.k_proj(hidden_states).view(bsz, seq, 1, self.head_dim).transpose(1, 2)
+                    v = self.v_proj(hidden_states).view(bsz, seq, 1, self.head_dim).transpose(1, 2)
+                    if self.store_full_length_kv and shared_kv_states is not None:
+                        shared_kv_states[self.layer_type] = (k, v)
+                k_rep = k.expand(bsz, 2, k.shape[2], self.head_dim)
+                v_rep = v.expand(bsz, 2, v.shape[2], self.head_dim)
+                out = F.scaled_dot_product_attention(q, k_rep, v_rep, is_causal=True)
+                out = out.transpose(1, 2).reshape(bsz, seq, -1)
+                return self.o_proj(out), None
+
+        class _MiniLayer(nn.Module):
+            def __init__(self, d_model: int, head_dim: int, is_sliding: bool, is_shared: bool = False) -> None:
+                super().__init__()
+                self.self_attn = _MiniAttn(d_model, head_dim, is_sliding, is_shared=is_shared)
+
+            def forward(self, x, pos_emb, shared_kv):
+                out, _ = self.self_attn(x, pos_emb, None, shared_kv)
+                return x + out
+
+        class _MiniBolt(nn.Module):
+            def __init__(self, vocab: int = 128, d_model: int = 24, head_dim: int = 16) -> None:
+                super().__init__()
+                self.embed = nn.Embedding(vocab, d_model)
+                self.layers = nn.ModuleList(
+                    [_MiniLayer(d_model, head_dim, is_sliding=(i % 2 == 0)) for i in range(6)]
+                    + [_MiniLayer(d_model, head_dim, is_sliding=False, is_shared=True)]
+                )
+                self.lm_head = nn.Linear(d_model, vocab, bias=False)
+                self.head_dim = head_dim
+
+            def forward(self, input_ids, position_ids=None, **_kw):
+                h = self.embed(input_ids)
+                bsz, seq, _ = h.shape
+                pos = (
+                    position_ids.float()
+                    if position_ids is not None
+                    else torch.arange(seq, device=h.device, dtype=torch.float32).unsqueeze(0)
+                )
+                # Position-dependent RoPE so decode_pos_shift visibly changes teacher attention!
+                freqs = torch.arange(self.head_dim, device=h.device, dtype=torch.float32) * 0.01
+                ang = pos.unsqueeze(-1) * freqs.view(1, 1, -1)
+                cos = torch.cos(ang)
+                sin = torch.sin(ang)
+                shared = {}
+                for layer in self.layers:
+                    h = layer(h, (cos, sin), shared)
+
+                class _Out:
+                    pass
+
+                o = _Out()
+                o.logits = self.lm_head(h)
+                return o
+
+        def _rotary(x, cos, sin, unsqueeze_dim=2):
+            c = cos.unsqueeze(unsqueeze_dim)
+            s = sin.unsqueeze(unsqueeze_dim)
+            half = x.shape[-1] // 2
+            x_rot = torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+            return x * c + x_rot * s
+
+        torch.manual_seed(7)
+        model = _MiniBolt()
+        controller = MongrelKvController(
+            layers=model.layers,
+            apply_rotary_fn=_rotary,
+            attention_fn=lambda *a, **kw: (None, None),
+            sliding_window=512,
+        )
+        controller.sliding_donor_layer = 4
+        controller.full_donor_layer = 5
+        controller.first_consumer_layer = 6
+        controller.install()
+
+        scope = (1, 3, 5)
+        global_layers = controller.resolve_global_attention_layers(scope)
+        self.assertEqual(global_layers, [1, 3, 5, 6])
+
+        d_ids = list(range(10, 30))  # 20 doc tokens: decoy [2..10), gold rank0 [10..18)
+        q_ids = [40, 41, 42, 43]
+        ans_ids = [50, 51, 52, 53, 1]
+        qa_ids = q_ids + ans_ids
+        ans_q_idx = torch.arange(len(q_ids) - 1, len(qa_ids) - 1, dtype=torch.long)
+        bias_mat, cite_idx, cited_id = build_p10b_teacher_bias_matrix(
+            torch,
+            d_len=len(d_ids),
+            q_len=len(q_ids),
+            qa_len=len(qa_ids),
+            chunk_slot_intervals=[("60523", 2, 10), ("59520", 10, 18)],
+            rank0_id="59520",
+            answer_text="[mem:59520] sym",
+            ans_offsets=[(0, 5), (5, 10), (10, 11), (11, 15)],
+            head_ramp_tokens=6,
+        )
+        self.assertEqual(cited_id, "59520")
+        self.assertEqual(cite_idx, len(q_ids) + 2)
+
+        # Teacher pass: strictly torch.no_grad(), p10b bias + decode_pos_shift=64 ON
+        inp = torch.tensor([qa_ids], dtype=torch.long)
+        t_pos = torch.arange(len(d_ids) + 64, len(d_ids) + 64 + len(qa_ids), dtype=torch.long).unsqueeze(0)
+        model.eval()
+        with torch.no_grad():
+            t_kv, d_len = extract_doc_kv_pages_from_ids(model, controller, d_ids, "cpu", scope)
+            controller.set_concat_kv(t_kv, scope, target_device=torch.device("cpu"), doc_logit_bias_vec=bias_mat)
+            controller.set_attn_capture(global_layers, query_indices=ans_q_idx, detach=True)
+            t_out = model(input_ids=inp, position_ids=t_pos)
+            t_logits = t_out.logits.detach()
+            t_attn = dict(controller.captured_attn_scores)
+        controller.set_off()
+        self.assertFalse(t_logits.requires_grad)
+        for li in global_layers:
+            self.assertIn(li, t_attn)
+            self.assertFalse(t_attn[li][0].requires_grad)
+
+        # Zero-KL identity check when student == teacher
+        eq_kl, eq_val, eq_n = compute_global_attention_kl_loss(torch, t_attn, t_attn, global_layers)
+        self.assertEqual(eq_n, 4)
+        self.assertTrue(math.isfinite(eq_val))
+        self.assertLess(abs(eq_val), 1e-5)
+
+        # Student pass: p10b OFF, decode_pos_shift=0, live STE l23q8-like QAT doc K/V
+        model.train()
+        model.zero_grad()
+        with torch.no_grad():
+            s_kv, _, s_doc_inputs = extract_doc_kv_pages_from_ids(
+                model, controller, d_ids, "cpu", scope, return_doc_inputs=True
+            )
+        s_pos = torch.arange(len(d_ids), len(d_ids) + len(qa_ids), dtype=torch.long).unsqueeze(0)
+        controller.set_concat_kv(s_kv, scope, target_device=torch.device("cpu"), doc_logit_bias_vec=None)
+        controller.set_doc_live_recompute(s_doc_inputs, quant_bits_by_layer={1: 4, 3: 4, 5: 8})
+        controller.set_attn_capture(global_layers, query_indices=ans_q_idx, detach=False)
+        s_out = model(input_ids=inp, position_ids=s_pos)
+        s_attn = dict(controller.captured_attn_scores)
+        self.assertEqual(sorted(s_attn.keys()), global_layers)
+
+        akl, akl_val, n_layers = compute_global_attention_kl_loss(torch, s_attn, t_attn, global_layers)
+        self.assertEqual(n_layers, 4)
+        self.assertTrue(math.isfinite(akl_val) and akl_val > 1e-3)
+
+        # Verify pure attention-KL backprop gives non-zero finite grads on BOTH q_proj (all 4 global layers
+        # incl. shared layer 6) AND k_proj (all 3 owning global layers, incl. doc-token STE path)!
+        akl.backward(retain_graph=True)
+        for li in global_layers:
+            qg = model.layers[li].self_attn.q_proj.weight.grad
+            self.assertIsNotNone(qg, f"Layer {li} q_proj missing grad")
+            self.assertTrue(torch.isfinite(qg).all())
+            self.assertGreater(float(qg.abs().sum()), 0.0)
+        for li in scope:
+            kg = model.layers[li].self_attn.k_proj.weight.grad
+            self.assertIsNotNone(kg, f"Owning layer {li} k_proj missing grad")
+            self.assertTrue(torch.isfinite(kg).all())
+            self.assertGreater(float(kg.abs().sum()), 0.0)
+        # On a single layer's own attention scores (layer 5 without downstream layer 6), v_proj
+        # does not enter Q@K^T directly -> zero grad on layer 5's own v_proj.
+        model.zero_grad()
+        akl_l5_only, akl_l5_val, n_l5 = compute_global_attention_kl_loss(torch, s_attn, t_attn, [5])
+        self.assertEqual(n_l5, 1)
+        self.assertTrue(math.isfinite(akl_l5_val) and akl_l5_val > 1e-3)
+        akl_l5_only.backward(retain_graph=True)
+        vg5 = model.layers[5].self_attn.v_proj.weight.grad
+        self.assertTrue(vg5 is None or float(vg5.abs().sum()) == 0.0)
+
+        # Re-accumulate full 4-layer attn KL grad on layer 5 k_proj for live-doc STE delta proof
+        model.zero_grad()
+        akl.backward(retain_graph=True)
+
+        # Verify live doc K/V STE path specifically contributes non-zero document-token gradients to k_proj
+        kg_live_5 = model.layers[5].self_attn.k_proj.weight.grad.detach().clone()
+        model.zero_grad()
+        controller.set_concat_kv(s_kv, scope, target_device=torch.device("cpu"), doc_logit_bias_vec=None)
+        controller.set_doc_live_recompute(None)
+        controller.set_attn_capture(global_layers, query_indices=ans_q_idx, detach=False)
+        _ = model(input_ids=inp, position_ids=s_pos)
+        akl_nolive, _, _ = compute_global_attention_kl_loss(
+            torch, dict(controller.captured_attn_scores), t_attn, global_layers
+        )
+        akl_nolive.backward()
+        kg_nolive_5 = model.layers[5].self_attn.k_proj.weight.grad.detach().clone()
+        self.assertGreater(
+            float((kg_live_5 - kg_nolive_5).abs().sum()),
+            0.0,
+            "Live STE doc K/V recompute must contribute non-zero document-token gradients to k_proj",
+        )
+
+        # Output logit KL backprop activates v_proj & o_proj too
+        model.zero_grad()
+        controller.set_concat_kv(s_kv, scope, target_device=torch.device("cpu"), doc_logit_bias_vec=None)
+        controller.set_doc_live_recompute(s_doc_inputs, quant_bits_by_layer={1: 4, 3: 4, 5: 8})
+        s_out2 = model(input_ids=inp, position_ids=s_pos)
+        lkl, lkl_val = compute_weighted_p10b_logit_kl_loss(
+            torch,
+            s_out2.logits,
+            t_logits,
+            qa_ids,
+            "[mem:59520] sym",
+            [(0, 5), (5, 10), (10, 11), (11, 15)],
+            len(q_ids),
+            ["sym"],
+            3.5,
+            temp=1.0,
+        )
+        self.assertTrue(math.isfinite(lkl_val) and lkl_val > 0.0)
+        lkl.backward()
+        for li in scope:
+            vg = model.layers[li].self_attn.v_proj.weight.grad
+            self.assertIsNotNone(vg)
+            self.assertTrue(torch.isfinite(vg).all())
+            self.assertGreater(float(vg.abs().sum()), 0.0)
+
+        # Verify bit-exact mem_off identity after set_off()
+        controller.set_off()
+        model.eval()
+        with torch.no_grad():
+            off_logits = model(input_ids=inp).logits
+        controller.uninstall()
+        with torch.no_grad():
+            plain_logits = model(input_ids=inp).logits
+        self.assertEqual(float((off_logits - plain_logits).abs().max().item()), 0.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
