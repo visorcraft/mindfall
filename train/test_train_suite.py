@@ -14117,5 +14117,107 @@ class TestEvalLongMemEvalS(unittest.TestCase):
             self.assertAlmostEqual(cmp_res["non_abs_ans_f1"]["delta"], 0.3, places=3)
 
 
+class TestApproach2EnvelopeStripRegression(unittest.TestCase):
+    def test_strip_mem_result_envelope_no_undefined_globals_without_torch(self):
+        """Regression test (#399/#400): _strip_mem_result_envelope must have no undefined
+        globals (e.g. stray normalize_headers) and work cleanly even in CPU-only CI."""
+        import ast
+        import builtins
+        import re as _re
+        import symtable
+
+        src_path = Path(__file__).resolve().parent / "train_approach2_mongrel_kv_lora.py"
+        src = src_path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(src_path))
+
+        # 1. Verify zero undefined global references inside _strip_mem_result_envelope
+        #    (and across all top-level module definitions).
+        defined_top = set(dir(builtins)) | {"__name__", "__file__", "__doc__", "__package__"}
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defined_top.add(node.name)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    defined_top.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    defined_top.add(alias.asname or alias.name)
+            elif isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        defined_top.add(tgt.id)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                defined_top.add(node.target.id)
+            elif isinstance(node, ast.Try):
+                for sub in node.body + node.orelse + node.finalbody:
+                    if isinstance(sub, ast.ImportFrom):
+                        for alias in sub.names:
+                            defined_top.add(alias.asname or alias.name)
+                    elif isinstance(sub, ast.Import):
+                        for alias in sub.names:
+                            defined_top.add(alias.asname or alias.name.split(".")[0])
+
+        st = symtable.symtable(src, str(src_path), "exec")
+        strip_tbl = next(
+            (c for c in st.get_children() if c.get_name() == "_strip_mem_result_envelope"),
+            None,
+        )
+        self.assertIsNotNone(strip_tbl, "_strip_mem_result_envelope must exist")
+        undef = [
+            sym.get_name()
+            for sym in strip_tbl.get_symbols()
+            if sym.is_global() and sym.get_name() not in defined_top
+        ]
+        self.assertEqual(
+            undef,
+            [],
+            f"Undefined global(s) in _strip_mem_result_envelope: {undef}",
+        )
+
+        # 2. Directly compile & execute _split_mem_result_blocks + _strip_mem_result_envelope
+        #    without needing torch so NameError is caught unconditionally.
+        from typing import Optional as _Optional
+        import memory_protocol as _mp
+
+        needed_funcs = {"_split_mem_result_blocks", "_strip_mem_result_envelope"}
+        needed_assigns = {
+            "_MEM_TAG_RE",
+            "_MEM_FENCE_RE",
+            "_MEM_LINE_CLOSE_RE",
+            "_MEM_LINE_ATTR_OPEN_RE",
+        }
+        mini_body = []
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in needed_funcs:
+                mini_body.append(node)
+            elif isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id in needed_assigns for t in node.targets
+            ):
+                mini_body.append(node)
+        self.assertEqual(len(mini_body), len(needed_funcs) + len(needed_assigns))
+        mini_mod = ast.Module(body=mini_body, type_ignores=[])
+        ast.fix_missing_locations(mini_mod)
+        ns = {
+            "re": _re,
+            "List": list,
+            "Tuple": tuple,
+            "Optional": _Optional,
+            "find_mem_result_char_spans": _mp.find_mem_result_char_spans,
+        }
+        exec(compile(mini_mod, str(src_path), "exec"), ns)
+
+        wrapped = (
+            '<mem_result op="query" mode="hybrid" count="2">\n'
+            '[mem:10 kind="code" symbol="a"]\nfoo\n[/mem:10]\n'
+            '[mem:20 kind="code" symbol="b"]\nbar\n[/mem:20]\n'
+            "</mem_result>"
+        )
+        plain = ns["_strip_mem_result_envelope"](wrapped)
+        self.assertNotIn("<mem_result", plain)
+        self.assertIn("[mem:10 kind=\"code\" symbol=\"a\"]\nfoo\n[/mem:10]", plain)
+        self.assertIn("[mem:20 kind=\"code\" symbol=\"b\"]\nbar\n[/mem:20]", plain)
+        self.assertEqual(ns["_strip_mem_result_envelope"](""), "")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

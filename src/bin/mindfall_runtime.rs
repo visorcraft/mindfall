@@ -32,10 +32,12 @@ use mindfall::memory_os::{
 use mindfall::memory_page::{
     decode_mongrel_kv_blob, dequantize_mongrel_kv_bytes_to_f32, dequantize_mongrel_kv_layer_to_f32,
     encode_mongrel_kv_blob, encode_mongrel_kv_blob_v2, inspect_mongrel_kv_metadata,
+    parse_mongrel_kv_chunk_spans_csv, parse_mongrel_kv_chunk_spans_json,
     quantize_tensor_to_mongrel_kv, reconcile_store_kv_cache_invalidations, sha256_bytes_hex,
-    CacheVerificationMode, ExpectedPageQuant, KvQuantKind, MemoryPageManifest, MemoryPageStore,
-    MongrelKvLayerBlob, MongrelKvPageBlob, MongrelKvPageSession, PagePayload, PrefixKvCacheIndex,
-    DEFAULT_DECODED_CACHE_BYTES,
+    validate_mongrel_kv_chunk_id, validate_mongrel_kv_chunk_spans, CacheVerificationMode,
+    ExpectedPageQuant, KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvAttnSculptConfig,
+    MongrelKvChunkSpan, MongrelKvLayerBlob, MongrelKvPageBlob, MongrelKvPageSession, PagePayload,
+    PrefixKvCacheIndex, DEFAULT_DECODED_CACHE_BYTES,
 };
 use mindfall::model_family::{FamilyContract, ModelFamily};
 use mindfall::multimodal_evidence::{
@@ -173,6 +175,46 @@ fn print_usage() {
     );
     println!(
         "  --kv-max-tokens <N>         Max total tokens in a composed MongrelKV v2 superpage (default 2048)"
+    );
+    println!(
+        "  --kv-attn-sculpt <MODE>     Opt-in MongrelKV attention sculpting preset: off|p10b (default: off)"
+    );
+    println!(
+        "  --kv-rank0-attn-bias <F>    Override pre-citation additive attention bias on rank-0 chunk (p10b: 0.5)"
+    );
+    println!(
+        "  --kv-rank0-head-ramp <F>    Override pre-citation linear head ramp on rank-0 chunk (p10b: 1.2)"
+    );
+    println!(
+        "  --kv-head-ramp-tokens <N>   Override linear head-ramp token length (1..=4096, default: 128)"
+    );
+    println!("  --kv-slot0-damp <F>         Override pre-citation Slot-0 damping (p10b: 0.0)");
+    println!(
+        "  --kv-other-damp <F>         Override pre-citation non-rank0/non-slot0 damping (p10b: 0.0)"
+    );
+    println!(
+        "  --kv-cite-lock-head-ramp <F>      Override post-[mem:ID] cite-lock head ramp (p10b: 1.5)"
+    );
+    println!(
+        "  --kv-cite-lock-noncite-damp <F>   Override post-[mem:ID] non-cited chunk damp (p10b: -1.0)"
+    );
+    println!(
+        "  --kv-cite-lock-max-tokens <N>     Max decode tokens watched for cite-lock trigger (1..=512, default: 48)"
+    );
+    println!(
+        "  --kv-decode-pos-shift <N>   Decode RoPE position shift after injected doc KV (p10b: 1024, 0=off)"
+    );
+    println!(
+        "  --allow-kv-attn-sculpt-fallback   Allow degrading without sculpting if server lacks supports_mongrelkv_attn_sculpt"
+    );
+    println!(
+        "  --kv-chunk-spans <SPEC>     Explicit [mem:ID] chunk spans id:start:end,... for --kv-page / --bench-kv-turn"
+    );
+    println!(
+        "  --kv-chunk-spans-file <PATH>  JSON file with chunk_spans (+ optional rank0_id) for --kv-page / --bench-kv-turn"
+    );
+    println!(
+        "  --kv-rank0-id <ID>          Explicit numeric rank-0 chunk ID for --kv-page / --bench-kv-turn"
     );
     println!(
         "  --bench-kv-turn <PAGE_FILE> Run real end-to-end MindfallRuntime::run_turn_with_kv_page benchmark against --tripi-server"
@@ -409,6 +451,11 @@ struct CliArgs {
     strict_kv_fingerprints: bool,
     kv_max_pages: usize,
     kv_max_tokens: u32,
+    kv_attn_sculpt: Option<MongrelKvAttnSculptConfig>,
+    allow_kv_attn_sculpt_fallback: bool,
+    kv_chunk_spans: Option<Vec<MongrelKvChunkSpan>>,
+    kv_chunk_spans_file: Option<PathBuf>,
+    kv_rank0_id: Option<String>,
     bench_kv_turn: Option<PathBuf>,
     prompt_file: Option<PathBuf>,
     rag_prompt_file: Option<PathBuf>,
@@ -547,6 +594,11 @@ where
         strict_kv_fingerprints: false,
         kv_max_pages: 8,
         kv_max_tokens: 2048,
+        kv_attn_sculpt: None,
+        allow_kv_attn_sculpt_fallback: false,
+        kv_chunk_spans: None,
+        kv_chunk_spans_file: None,
+        kv_rank0_id: None,
         bench_kv_turn: None,
         prompt_file: None,
         rag_prompt_file: None,
@@ -644,6 +696,16 @@ where
         capture_hybrid_state: false,
         hybrid_separator: None,
     };
+    let mut kv_attn_sculpt_preset: Option<Option<MongrelKvAttnSculptConfig>> = None;
+    let mut kv_rank0_attn_bias_ovr: Option<f32> = None;
+    let mut kv_rank0_head_ramp_ovr: Option<f32> = None;
+    let mut kv_head_ramp_tokens_ovr: Option<u32> = None;
+    let mut kv_slot0_damp_ovr: Option<f32> = None;
+    let mut kv_other_damp_ovr: Option<f32> = None;
+    let mut kv_cite_lock_head_ramp_ovr: Option<f32> = None;
+    let mut kv_cite_lock_noncite_damp_ovr: Option<f32> = None;
+    let mut kv_cite_lock_max_tokens_ovr: Option<u32> = None;
+    let mut kv_decode_pos_shift_ovr: Option<u32> = None;
 
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -876,6 +938,116 @@ where
                     return Err("--kv-max-tokens must be >= 1".into());
                 }
                 cli.kv_max_tokens = n;
+            }
+            "--kv-attn-sculpt" => {
+                let v = args.next().ok_or("--kv-attn-sculpt requires off or p10b")?;
+                let parsed =
+                    MongrelKvAttnSculptConfig::from_preset(&v).map_err(|e| e.to_string())?;
+                kv_attn_sculpt_preset = Some(parsed);
+            }
+            "--kv-rank0-attn-bias" => {
+                let v = args
+                    .next()
+                    .ok_or("--kv-rank0-attn-bias requires a finite float")?;
+                let f: f32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --kv-rank0-attn-bias '{v}'"))?;
+                kv_rank0_attn_bias_ovr = Some(f);
+            }
+            "--kv-rank0-head-ramp" => {
+                let v = args
+                    .next()
+                    .ok_or("--kv-rank0-head-ramp requires a finite float")?;
+                let f: f32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --kv-rank0-head-ramp '{v}'"))?;
+                kv_rank0_head_ramp_ovr = Some(f);
+            }
+            "--kv-head-ramp-tokens" => {
+                let v = args
+                    .next()
+                    .ok_or("--kv-head-ramp-tokens requires a positive integer")?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --kv-head-ramp-tokens '{v}'"))?;
+                kv_head_ramp_tokens_ovr = Some(n);
+            }
+            "--kv-slot0-damp" => {
+                let v = args
+                    .next()
+                    .ok_or("--kv-slot0-damp requires a finite float")?;
+                let f: f32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --kv-slot0-damp '{v}'"))?;
+                kv_slot0_damp_ovr = Some(f);
+            }
+            "--kv-other-damp" => {
+                let v = args
+                    .next()
+                    .ok_or("--kv-other-damp requires a finite float")?;
+                let f: f32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --kv-other-damp '{v}'"))?;
+                kv_other_damp_ovr = Some(f);
+            }
+            "--kv-cite-lock-head-ramp" => {
+                let v = args
+                    .next()
+                    .ok_or("--kv-cite-lock-head-ramp requires a finite float")?;
+                let f: f32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --kv-cite-lock-head-ramp '{v}'"))?;
+                kv_cite_lock_head_ramp_ovr = Some(f);
+            }
+            "--kv-cite-lock-noncite-damp" => {
+                let v = args
+                    .next()
+                    .ok_or("--kv-cite-lock-noncite-damp requires a finite float")?;
+                let f: f32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --kv-cite-lock-noncite-damp '{v}'"))?;
+                kv_cite_lock_noncite_damp_ovr = Some(f);
+            }
+            "--kv-cite-lock-max-tokens" => {
+                let v = args
+                    .next()
+                    .ok_or("--kv-cite-lock-max-tokens requires a positive integer")?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --kv-cite-lock-max-tokens '{v}'"))?;
+                kv_cite_lock_max_tokens_ovr = Some(n);
+            }
+            "--kv-decode-pos-shift" => {
+                let v = args
+                    .next()
+                    .ok_or("--kv-decode-pos-shift requires a non-negative integer")?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --kv-decode-pos-shift '{v}'"))?;
+                kv_decode_pos_shift_ovr = Some(n);
+            }
+            "--allow-kv-attn-sculpt-fallback" => {
+                cli.allow_kv_attn_sculpt_fallback = true;
+            }
+            "--kv-chunk-spans" => {
+                let v = args
+                    .next()
+                    .ok_or("--kv-chunk-spans requires id:start:end,...")?;
+                let spans = parse_mongrel_kv_chunk_spans_csv(&v).map_err(|e| e.to_string())?;
+                cli.kv_chunk_spans = Some(spans);
+            }
+            "--kv-chunk-spans-file" => {
+                let v = args
+                    .next()
+                    .ok_or("--kv-chunk-spans-file requires a JSON file path")?;
+                cli.kv_chunk_spans_file = Some(PathBuf::from(v));
+            }
+            "--kv-rank0-id" => {
+                let v = args
+                    .next()
+                    .ok_or("--kv-rank0-id requires a numeric chunk ID")?;
+                validate_mongrel_kv_chunk_id(&v).map_err(|e| e.to_string())?;
+                cli.kv_rank0_id = Some(v);
             }
             "--bench-kv-turn" => {
                 let v = args
@@ -1392,6 +1564,115 @@ where
     }
     if cli.capture_hybrid_state && cli.serve.is_some() {
         return Err("--capture-hybrid-state cannot be combined with --serve".into());
+    }
+    let has_sculpt_overrides = kv_rank0_attn_bias_ovr.is_some()
+        || kv_rank0_head_ramp_ovr.is_some()
+        || kv_head_ramp_tokens_ovr.is_some()
+        || kv_slot0_damp_ovr.is_some()
+        || kv_other_damp_ovr.is_some()
+        || kv_cite_lock_head_ramp_ovr.is_some()
+        || kv_cite_lock_noncite_damp_ovr.is_some()
+        || kv_cite_lock_max_tokens_ovr.is_some()
+        || kv_decode_pos_shift_ovr.is_some();
+    match kv_attn_sculpt_preset {
+        Some(None) => {
+            if has_sculpt_overrides {
+                return Err(
+                    "--kv-attn-sculpt off cannot be combined with explicit --kv-* attention sculpting knobs"
+                        .into(),
+                );
+            }
+            cli.kv_attn_sculpt = None;
+        }
+        Some(Some(mut cfg)) => {
+            if let Some(v) = kv_rank0_attn_bias_ovr {
+                cfg.rank0_attn_bias = v;
+            }
+            if let Some(v) = kv_rank0_head_ramp_ovr {
+                cfg.rank0_head_ramp = v;
+            }
+            if let Some(v) = kv_head_ramp_tokens_ovr {
+                cfg.head_ramp_tokens = v;
+            }
+            if let Some(v) = kv_slot0_damp_ovr {
+                cfg.slot0_damp = v;
+            }
+            if let Some(v) = kv_other_damp_ovr {
+                cfg.other_damp = v;
+            }
+            if let Some(v) = kv_cite_lock_head_ramp_ovr {
+                cfg.cite_lock_head_ramp = v;
+            }
+            if let Some(v) = kv_cite_lock_noncite_damp_ovr {
+                cfg.cite_lock_noncite_damp = v;
+            }
+            if let Some(v) = kv_cite_lock_max_tokens_ovr {
+                cfg.cite_lock_max_tokens = v;
+            }
+            if let Some(v) = kv_decode_pos_shift_ovr {
+                cfg.decode_pos_shift = v;
+            }
+            cfg.validate().map_err(|e| e.to_string())?;
+            cli.kv_attn_sculpt = Some(cfg);
+        }
+        None if has_sculpt_overrides => {
+            let mut cfg = MongrelKvAttnSculptConfig::off();
+            if let Some(v) = kv_rank0_attn_bias_ovr {
+                cfg.rank0_attn_bias = v;
+            }
+            if let Some(v) = kv_rank0_head_ramp_ovr {
+                cfg.rank0_head_ramp = v;
+            }
+            if let Some(v) = kv_head_ramp_tokens_ovr {
+                cfg.head_ramp_tokens = v;
+            }
+            if let Some(v) = kv_slot0_damp_ovr {
+                cfg.slot0_damp = v;
+            }
+            if let Some(v) = kv_other_damp_ovr {
+                cfg.other_damp = v;
+            }
+            if let Some(v) = kv_cite_lock_head_ramp_ovr {
+                cfg.cite_lock_head_ramp = v;
+            }
+            if let Some(v) = kv_cite_lock_noncite_damp_ovr {
+                cfg.cite_lock_noncite_damp = v;
+            }
+            if let Some(v) = kv_cite_lock_max_tokens_ovr {
+                cfg.cite_lock_max_tokens = v;
+            }
+            if let Some(v) = kv_decode_pos_shift_ovr {
+                cfg.decode_pos_shift = v;
+            }
+            cfg.validate().map_err(|e| e.to_string())?;
+            cli.kv_attn_sculpt = Some(cfg);
+        }
+        None => {}
+    }
+    if cli.kv_chunk_spans.is_some() && cli.kv_chunk_spans_file.is_some() {
+        return Err("--kv-chunk-spans and --kv-chunk-spans-file cannot be combined".into());
+    }
+    if (cli.kv_chunk_spans.is_some()
+        || cli.kv_chunk_spans_file.is_some()
+        || cli.kv_rank0_id.is_some())
+        && (cli.kv_page_dir.is_some() || (cli.kv_page.is_none() && cli.bench_kv_turn.is_none()))
+    {
+        return Err(
+            "--kv-chunk-spans, --kv-chunk-spans-file, and --kv-rank0-id require --kv-page or --bench-kv-turn (and cannot be combined with --kv-page-dir)"
+                .into(),
+        );
+    }
+    if cli.llama_server.is_some()
+        && (cli.kv_attn_sculpt.is_some()
+            || cli.allow_kv_attn_sculpt_fallback
+            || cli.kv_chunk_spans.is_some()
+            || cli.kv_chunk_spans_file.is_some()
+            || cli.kv_rank0_id.is_some())
+    {
+        return Err(
+            "--llama-server cannot be combined with --kv-attn-sculpt, --allow-kv-attn-sculpt-fallback, --kv-chunk-spans, --kv-chunk-spans-file, or --kv-rank0-id"
+                .into(),
+        );
     }
     if let Some(ref path) = cli.family_contract {
         if cli.mcp {
@@ -2117,6 +2398,41 @@ fn create_private_temp_dir(prefix: &str) -> mindfall::Result<PathBuf> {
     ))
 }
 
+fn resolve_cli_chunk_spans(
+    cli_spans: Option<&[MongrelKvChunkSpan]>,
+    cli_spans_file: Option<&PathBuf>,
+    cli_rank0_id: Option<&str>,
+    n_doc_tokens: u32,
+) -> mindfall::Result<(Vec<MongrelKvChunkSpan>, Option<String>)> {
+    let (spans, file_rank0) = if let Some(path) = cli_spans_file {
+        let bytes = read_bounded_bytes(path, MAX_BENCH_PROMPT_BYTES)?;
+        let raw = String::from_utf8(bytes).map_err(|e| {
+            mindfall::error::MindfallError::Validation(format!(
+                "chunk spans file {} is not valid UTF-8: {e}",
+                path.display()
+            ))
+        })?;
+        parse_mongrel_kv_chunk_spans_json(&raw)?
+    } else if let Some(s) = cli_spans {
+        (s.to_vec(), None)
+    } else {
+        (Vec::new(), None)
+    };
+    if !spans.is_empty() {
+        validate_mongrel_kv_chunk_spans(&spans, n_doc_tokens)?;
+    }
+    let rank0_id = cli_rank0_id.map(str::to_string).or(file_rank0);
+    if let Some(ref r0) = rank0_id {
+        validate_mongrel_kv_chunk_id(r0)?;
+        if !spans.is_empty() && !spans.iter().any(|s| s.id == *r0) {
+            return Err(mindfall::error::MindfallError::Validation(format!(
+                "--kv-rank0-id '{r0}' is not present in provided chunk_spans"
+            )));
+        }
+    }
+    Ok((spans, rank0_id))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_bench_kv_turn(
     mongrel_kv_path: &PathBuf,
@@ -2128,15 +2444,29 @@ fn run_bench_kv_turn(
     literal_hints: &[String],
     max_tokens: usize,
     max_decoded_cache_bytes: usize,
+    kv_attn_sculpt: Option<MongrelKvAttnSculptConfig>,
+    allow_kv_attn_sculpt_fallback: bool,
+    cli_chunk_spans: Option<&[MongrelKvChunkSpan]>,
+    cli_chunk_spans_file: Option<&PathBuf>,
+    cli_rank0_id: Option<&str>,
 ) -> mindfall::Result<serde_json::Value> {
     if tenant_id <= 0 {
         return Err(mindfall::error::MindfallError::Validation(format!(
             "invalid --tenant ({tenant_id}): must be > 0"
         )));
     }
+    if let Some(ref cfg) = kv_attn_sculpt {
+        cfg.validate()?;
+    }
     let mongrel_kv_bytes = read_bounded_bytes(mongrel_kv_path, MAX_BENCH_MONGREL_KV_BYTES)?;
     let raw_mongrel_kv_len = mongrel_kv_bytes.len();
     let meta = inspect_mongrel_kv_metadata(&mongrel_kv_bytes)?;
+    let (bench_chunk_spans, bench_rank0_id) = resolve_cli_chunk_spans(
+        cli_chunk_spans,
+        cli_chunk_spans_file,
+        cli_rank0_id,
+        meta.n_tokens,
+    )?;
     let scope = meta.scope;
     let exp_quant = if meta.is_mixed_v2 {
         ExpectedPageQuant::MixedV2
@@ -2230,6 +2560,8 @@ fn run_bench_kv_turn(
         payload_reference: "kv_turn_p1".into(),
         checksum,
         manifest_hmac_hex: None,
+        chunk_spans: bench_chunk_spans,
+        rank0_chunk_id: bench_rank0_id,
         ..Default::default()
     };
     page_store.stage_and_publish(
@@ -2289,6 +2621,8 @@ fn run_bench_kv_turn(
             now_ns: now_ns.max(100),
             use_wall_clock: false,
             speculative_prefetch: false,
+            kv_attn_sculpt: kv_attn_sculpt.clone(),
+            allow_kv_attn_sculpt_fallback,
             ..Default::default()
         },
     )
@@ -2388,6 +2722,7 @@ fn run_bench_kv_turn(
             "execution_route": out.execution_route,
             "final_answer": out.final_answer,
             "kv_telemetry": out.kv_telemetry,
+            "kv_attn_sculpt": out.kv_attn_sculpt,
         }));
     }
 
@@ -2428,6 +2763,8 @@ fn run_bench_kv_turn(
         "mongrel_kv_path": mongrel_kv_path.display().to_string(),
         "tenant_id": tenant_id,
         "server_model": rt.backend().discovered_model_id(),
+        "supports_mongrelkv_attn_sculpt": rt.backend().discovered_supports_mongrel_kv_attn_sculpt(),
+        "kv_attn_sculpt_config": kv_attn_sculpt,
         "scope": scope.as_str(),
         "quant": meta.effective_quant_str(),
         "layer_quants": serde_json::Value::Object(layer_quants_map),
@@ -3496,6 +3833,11 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
                                     serde_json::to_value(kv_tel)
                                         .unwrap_or(serde_json::Value::Null);
                             }
+                            if let Some(ref sculpt) = out.kv_attn_sculpt {
+                                resp_json["mindfall_kv_attn_sculpt"] =
+                                    serde_json::to_value(sculpt)
+                                        .unwrap_or(serde_json::Value::Null);
+                            }
                             write_http_json(&mut stream, "200 OK", &resp_json.to_string());
                         }
                         Err(e) => {
@@ -3811,6 +4153,12 @@ fn build_runtime_kv_attachments(
             mongrel_kv_path.display()
         )));
     }
+    let (page_chunk_spans, page_rank0_id) = resolve_cli_chunk_spans(
+        cli.kv_chunk_spans.as_deref(),
+        cli.kv_chunk_spans_file.as_ref(),
+        cli.kv_rank0_id.as_deref(),
+        meta.n_tokens,
+    )?;
     let tmp_dir = create_private_temp_dir("mindfall_kv_page")?;
     let cleanup = TempDirGuard(tmp_dir.clone());
     let page_store = Arc::new(MemoryPageStore::open(&tmp_dir)?);
@@ -3884,6 +4232,8 @@ fn build_runtime_kv_attachments(
         payload_reference: "cli_kv_page".into(),
         checksum,
         manifest_hmac_hex: None,
+        chunk_spans: page_chunk_spans,
+        rank0_chunk_id: page_rank0_id,
         ..Default::default()
     };
     if let Some(ref key) = hmac_key {
@@ -4310,6 +4660,11 @@ fn main() {
             &cli.literal_hints,
             cli.kv_bench_max_tokens,
             max_decoded_cache_bytes,
+            cli.kv_attn_sculpt.clone(),
+            cli.allow_kv_attn_sculpt_fallback,
+            cli.kv_chunk_spans.as_deref(),
+            cli.kv_chunk_spans_file.as_ref(),
+            cli.kv_rank0_id.as_deref(),
         ) {
             Ok(summary) => {
                 println!(
@@ -5944,6 +6299,8 @@ fn main() {
         max_hybrid_page_bytes: cli.max_hybrid_page_bytes,
         hybrid_separator: cli.hybrid_separator.clone(),
         page_hmac_key,
+        kv_attn_sculpt: cli.kv_attn_sculpt.clone(),
+        allow_kv_attn_sculpt_fallback: cli.allow_kv_attn_sculpt_fallback,
         ..Default::default()
     };
 
@@ -7278,6 +7635,8 @@ mod tests {
             family: Some("cascade".into()),
             question_sha256: Some(sha256_bytes_hex(b"q")),
             system_prompt_sha256: Some(sha256_bytes_hex(b"")),
+            chunk_spans: Vec::new(),
+            rank0_chunk_id: None,
         }
     }
 
@@ -7389,5 +7748,388 @@ mod tests {
         .err()
         .expect("a non-.lat --kv-page must fail closed");
         assert!(err.to_string().contains(".lat"), "{err}");
+    }
+
+    #[test]
+    fn parses_kv_attn_sculpt_cli_flags_and_rejects_invalid() {
+        let default_cli = parse_args_from(std::iter::empty::<String>()).unwrap();
+        assert!(default_cli.kv_attn_sculpt.is_none());
+        assert!(!default_cli.allow_kv_attn_sculpt_fallback);
+
+        let off_cli =
+            parse_args_from(["--kv-attn-sculpt", "off"].into_iter().map(String::from)).unwrap();
+        assert!(off_cli.kv_attn_sculpt.is_none());
+
+        let p10b_cli =
+            parse_args_from(["--kv-attn-sculpt", "p10b"].into_iter().map(String::from)).unwrap();
+        assert_eq!(
+            p10b_cli.kv_attn_sculpt,
+            Some(MongrelKvAttnSculptConfig::p10b())
+        );
+
+        let ovr_cli = parse_args_from(
+            [
+                "--kv-page",
+                "/tmp/page.mkkv",
+                "--kv-attn-sculpt",
+                "p10b",
+                "--kv-rank0-attn-bias",
+                "0.75",
+                "--kv-decode-pos-shift",
+                "512",
+                "--kv-chunk-spans",
+                "10001:45:557,59520:3598:4110",
+                "--kv-rank0-id",
+                "59520",
+                "--allow-kv-attn-sculpt-fallback",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        let sc = ovr_cli.kv_attn_sculpt.unwrap();
+        assert_eq!(sc.rank0_attn_bias, 0.75);
+        assert_eq!(sc.decode_pos_shift, 512);
+        assert_eq!(sc.rank0_head_ramp, 1.2);
+        assert!(ovr_cli.allow_kv_attn_sculpt_fallback);
+        assert_eq!(ovr_cli.kv_rank0_id.as_deref(), Some("59520"));
+        assert_eq!(ovr_cli.kv_chunk_spans.as_ref().map(Vec::len), Some(2));
+
+        let standalone_knob = parse_args_from(
+            ["--kv-decode-pos-shift", "1024"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        let sc2 = standalone_knob.kv_attn_sculpt.unwrap();
+        assert_eq!(sc2.decode_pos_shift, 1024);
+        assert_eq!(sc2.rank0_attn_bias, 0.0);
+
+        // Fail-closed rejections.
+        assert!(
+            parse_args_from(["--kv-attn-sculpt", "bogus"].into_iter().map(String::from)).is_err()
+        );
+        assert!(parse_args_from(
+            ["--kv-attn-sculpt", "off", "--kv-decode-pos-shift", "1024"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
+        assert!(parse_args_from(
+            ["--kv-rank0-attn-bias", "99.0"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
+        assert!(
+            parse_args_from(["--kv-head-ramp-tokens", "0"].into_iter().map(String::from)).is_err()
+        );
+        assert!(parse_args_from(
+            ["--kv-cite-lock-max-tokens", "999"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
+        assert!(
+            parse_args_from(["--kv-rank0-id", "notdigits"].into_iter().map(String::from)).is_err()
+        );
+        assert!(parse_args_from(
+            [
+                "--kv-chunk-spans",
+                "1:0:10",
+                "--kv-chunk-spans-file",
+                "/tmp/spans.json"
+            ]
+            .into_iter()
+            .map(String::from)
+        )
+        .is_err());
+        assert!(parse_args_from(
+            [
+                "--llama-server",
+                "127.0.0.1:8080",
+                "--kv-attn-sculpt",
+                "p10b"
+            ]
+            .into_iter()
+            .map(String::from)
+        )
+        .is_err());
+        assert!(parse_args_from(
+            [
+                "--llama-server",
+                "127.0.0.1:8080",
+                "--allow-kv-attn-sculpt-fallback"
+            ]
+            .into_iter()
+            .map(String::from)
+        )
+        .is_err());
+        assert!(parse_args_from(
+            ["--kv-chunk-spans", "10001:0:10"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
+        assert!(parse_args_from(["--kv-rank0-id", "10001"].into_iter().map(String::from)).is_err());
+        assert!(parse_args_from(
+            [
+                "--kv-page-dir",
+                "/tmp/pages",
+                "--kv-chunk-spans",
+                "10001:0:10"
+            ]
+            .into_iter()
+            .map(String::from)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn bench_kv_turn_wires_p10b_on_and_off_against_mock_tripi_server() {
+        let dir = create_private_temp_dir("bench_kv_turn_p10b").unwrap();
+        let _guard = TempDirGuard(dir.clone());
+        let (_, wire, _, _) =
+            build_synthetic_mongrel_kv_blob(MongrelKvScope::Fa5To23GlobalOnly, "l23q8_restq4", 16)
+                .unwrap();
+        let page_path = dir.join("bench_16tok.mkkv");
+        std::fs::write(&page_path, &wire).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured: Arc<Mutex<Vec<(String, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cap_srv = Arc::clone(&captured);
+        let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_srv = Arc::clone(&done_flag);
+
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !done_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let mut raw = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        let mut content_len = 0usize;
+                        let mut hdr_end = None;
+                        loop {
+                            match stream.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    raw.extend_from_slice(&buf[..n]);
+                                    if hdr_end.is_none() {
+                                        if let Some(pos) =
+                                            raw.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            hdr_end = Some(pos + 4);
+                                            let hdrs = String::from_utf8_lossy(&raw[..pos]);
+                                            for line in hdrs.lines() {
+                                                if let Some((k, v)) = line.split_once(':') {
+                                                    if k.eq_ignore_ascii_case("content-length") {
+                                                        content_len = v.trim().parse().unwrap_or(0);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(he) = hdr_end {
+                                        if raw.len() >= he + content_len {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let he = hdr_end.unwrap_or(raw.len());
+                        let req_line = String::from_utf8_lossy(&raw[..he])
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        let body = &raw[he..raw.len().min(he + content_len)];
+                        let resp_body = if req_line.starts_with("GET /health ") {
+                            serde_json::json!({
+                                "status": "ok",
+                                "model": "bolt-e4b-mock",
+                                "arch": "gemma4",
+                                "supports_mongrel_kv_v2": true,
+                                "supports_mongrel_kv_page_cache": true,
+                                "supports_mongrel_kv_binary_put": true,
+                                "supports_mongrelkv_attn_sculpt": true,
+                                "supports_literal_hints": true
+                            })
+                            .to_string()
+                        } else if req_line.starts_with("POST /v1/mongrelkv/pages ") {
+                            let hdrs = String::from_utf8_lossy(&raw[..he]);
+                            let handle = hdrs
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("x-tripi-mkkv-handle")
+                                        .then(|| v.trim().to_string())
+                                })
+                                .unwrap_or_default();
+                            serde_json::json!({
+                                "stored": true,
+                                "page_handle": handle,
+                                "sha256": sha256_bytes_hex(body)
+                            })
+                            .to_string()
+                        } else {
+                            let parsed: serde_json::Value =
+                                serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+                            let has_kv = parsed.get("mongrel_kv_page_handle").is_some()
+                                || parsed.get("mongrel_kv_v2_b64").is_some();
+                            let has_sculpt = parsed.get("mongrel_kv_attn_sculpt").is_some();
+                            let shift = parsed
+                                .get("mongrel_kv_attn_sculpt")
+                                .and_then(|s| s.get("decode_pos_shift"))
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            cap_srv.lock().unwrap().push((req_line.clone(), parsed));
+                            let mut stats = serde_json::json!({
+                                "ttft_ms": if has_kv { 12.5 } else { 250.0 },
+                                "decode_tps": 25.0,
+                                "pld_l2_accepted": 3
+                            });
+                            if has_sculpt {
+                                stats["mkkv_attn_sculpt"] = serde_json::json!(true);
+                                stats["mkkv_decode_pos_shift"] = serde_json::json!(shift);
+                                stats["mkkv_cite_lock_triggered"] = serde_json::json!(true);
+                                stats["mkkv_cited_chunk_id"] = serde_json::json!("59520");
+                            }
+                            serde_json::json!({
+                                "mongrel_kv_injected": has_kv,
+                                "tripi_stats": stats,
+                                "choices": [{
+                                    "message": {"role": "assistant", "content": "[mem:59520] port 9473"},
+                                    "finish_reason": "stop"
+                                }],
+                                "usage": {"prompt_tokens": 20, "completion_tokens": 8}
+                            })
+                            .to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let addr = format!("127.0.0.1:{port}");
+        // 1. Run with p10b OFF -> mongrel_kv_attn_sculpt must be completely omitted.
+        let off_summary = run_bench_kv_turn(
+            &page_path,
+            &addr,
+            TriPiServerEndpoint::ChatCompletions,
+            1,
+            "What port?",
+            Some("Context: port 9473\nQuestion: What port?"),
+            &["9473".into()],
+            32,
+            DEFAULT_DECODED_CACHE_BYTES,
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            off_summary["supports_mongrelkv_attn_sculpt"],
+            serde_json::json!(true)
+        );
+        assert!(off_summary["kv_attn_sculpt_config"].is_null());
+        {
+            let cap = captured.lock().unwrap();
+            assert_eq!(cap.len(), 4, "1 rag_cold + 3 kv arms");
+            for (_, req) in cap.iter() {
+                assert!(
+                    req.get("mongrel_kv_attn_sculpt").is_none(),
+                    "p10b OFF must omit mongrel_kv_attn_sculpt: {req}"
+                );
+            }
+        }
+        captured.lock().unwrap().clear();
+
+        // 2. Run with p10b ON + multi-chunk spans -> rag_cold omits it, all 3 KV arms include exact payload.
+        let spans = vec![
+            MongrelKvChunkSpan {
+                id: "10001".into(),
+                start: 2,
+                end: 8,
+            },
+            MongrelKvChunkSpan {
+                id: "59520".into(),
+                start: 8,
+                end: 16,
+            },
+        ];
+        let on_summary = run_bench_kv_turn(
+            &page_path,
+            &addr,
+            TriPiServerEndpoint::ChatCompletions,
+            1,
+            "What port?",
+            Some("Context: port 9473\nQuestion: What port?"),
+            &["9473".into()],
+            32,
+            DEFAULT_DECODED_CACHE_BYTES,
+            Some(MongrelKvAttnSculptConfig::p10b()),
+            false,
+            Some(&spans),
+            None,
+            Some("59520"),
+        )
+        .unwrap();
+
+        done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        srv.join().unwrap();
+
+        let cap = captured.lock().unwrap();
+        assert_eq!(cap.len(), 4);
+        assert!(
+            cap[0].1.get("mongrel_kv_attn_sculpt").is_none(),
+            "rag_cold arm must NOT send mongrel_kv_attn_sculpt"
+        );
+        for i in 1..=3 {
+            let sc = cap[i]
+                .1
+                .get("mongrel_kv_attn_sculpt")
+                .expect("KV bench arm must send mongrel_kv_attn_sculpt");
+            assert_eq!(sc["rank0_id"], serde_json::json!("59520"));
+            assert_eq!(sc["decode_pos_shift"], serde_json::json!(1024));
+            assert_eq!(sc["head_ramp_tokens"], serde_json::json!(128));
+            assert_eq!(sc["cite_lock_max_tokens"], serde_json::json!(48));
+            assert_eq!(sc["chunk_spans"].as_array().unwrap().len(), 2);
+            assert!(sc.get("rank0_span").is_none());
+        }
+        let runs = on_summary["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 3);
+        for run in runs {
+            assert_eq!(run["kv_attn_sculpt"]["applied"], serde_json::json!(true));
+            assert_eq!(
+                run["kv_attn_sculpt"]["cite_lock_triggered"],
+                serde_json::json!(true)
+            );
+            assert_eq!(
+                run["kv_attn_sculpt"]["cited_chunk_id"],
+                serde_json::json!("59520")
+            );
+            assert_eq!(
+                run["kv_attn_sculpt"]["rank0_span"],
+                serde_json::json!([8, 16])
+            );
+        }
     }
 }

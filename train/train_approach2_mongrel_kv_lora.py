@@ -122,8 +122,6 @@ def _strip_mem_result_envelope(doc_txt: str) -> str:
     """Convert `<mem_result ...>[mem:ID]...[/mem:ID]</mem_result>` into plain external-RAG blocks."""
     if not doc_txt:
         return ""
-    if normalize_headers:
-        doc_txt = _normalize_mem_block_headers_to_eval_schema(doc_txt)
     blocks = _split_mem_result_blocks(doc_txt)
     if blocks:
         return "\n\n".join(blk.strip() for _, blk in blocks if blk.strip())

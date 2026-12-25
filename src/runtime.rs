@@ -311,6 +311,19 @@ pub trait LlamaBackend: Send {
     /// Clear any unconsumed staged `MongrelKV` v2 page and prior-turn injection confirmation
     /// at a turn boundary without clearing tenant binding or cached server capabilities.
     fn clear_pending_mongrel_kv_state(&mut self) {}
+    /// Whether this backend advertises `p10b` `MongrelKV` attention sculpting
+    /// (`supports_mongrelkv_attn_sculpt: true` on `/health`).
+    fn supports_mongrel_kv_attn_sculpt(&self) -> bool {
+        false
+    }
+    /// Stage an optional validated `MongrelKvAttnSculptRequest` alongside the currently
+    /// staged `MongrelKV` page. Backends without sculpting support default to a no-op.
+    fn set_mongrel_kv_attn_sculpt(
+        &mut self,
+        _sculpt: Option<crate::memory_page::MongrelKvAttnSculptRequest>,
+    ) -> Result<()> {
+        Ok(())
+    }
     /// Whether this backend supports per-request tenant-isolated `literal_hints` L2 PLD speculation.
     fn supports_literal_hints(&self) -> bool {
         false
@@ -348,6 +361,33 @@ pub struct KvTurnTelemetry {
     pub mongrel_kv_inject_ms: Option<f64>,
     pub pld_l2_accepted: Option<u64>,
     pub prefix_hit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mongrel_kv_attn_sculpt: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mongrel_kv_decode_pos_shift: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mongrel_kv_cite_lock_triggered: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mongrel_kv_cited_chunk_id: Option<String>,
+}
+
+/// Per-turn `MongrelKV` attention sculpting (`p10b`) report surfaced in `RuntimeTurnOutput`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct KvAttnSculptTurnReport {
+    pub requested: bool,
+    pub applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank0_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank0_span: Option<(u32, u32)>,
+    pub chunk_span_count: usize,
+    pub decode_pos_shift: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cite_lock_triggered: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cited_chunk_id: Option<String>,
 }
 
 fn current_wall_clock_ns() -> i64 {
@@ -677,6 +717,7 @@ pub struct TriPiBackend {
     discovered_supports_mongrel_kv_page_cache: Option<bool>,
     discovered_supports_mongrel_kv_binary_put: Option<bool>,
     discovered_supports_mongrel_kv_kv_min_pos: Option<bool>,
+    discovered_supports_mongrel_kv_attn_sculpt: Option<bool>,
     discovered_supports_literal_hints: Option<bool>,
     discovered_supports_cascade_hybrid_state: Option<bool>,
     discovered_supports_qwen4_hybrid_state: Option<bool>,
@@ -705,6 +746,8 @@ pub struct TriPiBackend {
     pending_mongrel_kv_page_handle: Option<String>,
     pending_mongrel_kv_sha256: Option<String>,
     pending_mongrel_kv_pos_offset: usize,
+    pending_mongrel_kv_n_tokens: u32,
+    pending_mongrel_kv_attn_sculpt: Option<crate::memory_page::MongrelKvAttnSculptRequest>,
     pending_mongrel_kv_stage_ms: f64,
     confirmed_mongrel_kv_injected: bool,
     last_kv_telemetry: Option<KvTurnTelemetry>,
@@ -782,6 +825,7 @@ impl TriPiBackend {
             discovered_supports_mongrel_kv_page_cache: None,
             discovered_supports_mongrel_kv_binary_put: None,
             discovered_supports_mongrel_kv_kv_min_pos: None,
+            discovered_supports_mongrel_kv_attn_sculpt: None,
             discovered_supports_literal_hints: None,
             discovered_supports_cascade_hybrid_state: None,
             discovered_supports_qwen4_hybrid_state: None,
@@ -810,6 +854,8 @@ impl TriPiBackend {
             pending_mongrel_kv_page_handle: None,
             pending_mongrel_kv_sha256: None,
             pending_mongrel_kv_pos_offset: 0,
+            pending_mongrel_kv_n_tokens: 0,
+            pending_mongrel_kv_attn_sculpt: None,
             pending_mongrel_kv_stage_ms: 0.0,
             confirmed_mongrel_kv_injected: false,
             last_kv_telemetry: None,
@@ -896,6 +942,10 @@ impl TriPiBackend {
 
     fn supports_mongrel_kv_binary_put(&self) -> bool {
         self.discovered_supports_mongrel_kv_binary_put == Some(true)
+    }
+
+    pub fn discovered_supports_mongrel_kv_attn_sculpt(&self) -> Option<bool> {
+        self.discovered_supports_mongrel_kv_attn_sculpt
     }
 
     pub fn discovered_supports_literal_hints(&self) -> Option<bool> {
@@ -1101,6 +1151,9 @@ impl TriPiBackend {
         if self.discovered_supports_mongrel_kv_kv_min_pos.is_none() {
             self.discovered_supports_mongrel_kv_kv_min_pos = disc.supports_mongrel_kv_kv_min_pos;
         }
+        if self.discovered_supports_mongrel_kv_attn_sculpt.is_none() {
+            self.discovered_supports_mongrel_kv_attn_sculpt = disc.supports_mongrel_kv_attn_sculpt;
+        }
         if self.discovered_supports_literal_hints.is_none() {
             self.discovered_supports_literal_hints = disc.supports_literal_hints;
         }
@@ -1158,6 +1211,8 @@ impl TriPiBackend {
             self.pending_mongrel_kv_page_handle = None;
             self.pending_mongrel_kv_sha256 = None;
             self.pending_mongrel_kv_pos_offset = 0;
+            self.pending_mongrel_kv_n_tokens = 0;
+            self.pending_mongrel_kv_attn_sculpt = None;
             self.pending_mongrel_kv_stage_ms = 0.0;
             return Ok(String::new());
         }
@@ -1504,8 +1559,10 @@ impl TriPiBackend {
                 let pending_mongrel_kv_handle = self.pending_mongrel_kv_page_handle.take();
                 let pending_mongrel_kv_sha256 = self.pending_mongrel_kv_sha256.take();
                 let pending_mongrel_kv_off = self.pending_mongrel_kv_pos_offset;
+                let pending_mongrel_kv_attn_sculpt = self.pending_mongrel_kv_attn_sculpt.take();
                 let stage_hash_ms = self.pending_mongrel_kv_stage_ms;
                 self.pending_mongrel_kv_pos_offset = 0;
+                self.pending_mongrel_kv_n_tokens = 0;
                 self.pending_mongrel_kv_stage_ms = 0.0;
                 let raw_mongrel_kv_bytes = pending_mongrel_kv_raw.as_ref().map_or(0, |b| b.len());
                 let mongrel_kv_sent =
@@ -1624,6 +1681,15 @@ impl TriPiBackend {
                 let has_memory_ctx = self.has_injected_memory_this_turn
                     || used_handle.is_some()
                     || used_inline_fallback;
+                let mut sculpt_sent = false;
+                if (used_handle.is_some() || used_inline_fallback)
+                    && self.supports_mongrel_kv_attn_sculpt()
+                {
+                    if let Some(ref sculpt) = pending_mongrel_kv_attn_sculpt {
+                        payload_obj["mongrel_kv_attn_sculpt"] = serde_json::to_value(sculpt)?;
+                        sculpt_sent = true;
+                    }
+                }
                 if self.discovered_supports_per_request_lora_scale == Some(true) && has_memory_ctx {
                     if let Some(scale) = self
                         .lora_memory_scale_override
@@ -1774,6 +1840,22 @@ impl TriPiBackend {
                         .and_then(|v| v.as_bool())
                         .or_else(|| ts_obj.and_then(|t| t.get(k)).and_then(|v| v.as_bool()))
                 };
+                let str_opt = |k: &str| {
+                    parsed
+                        .get(k)
+                        .and_then(|v| v.as_str())
+                        .or_else(|| ts_obj.and_then(|t| t.get(k)).and_then(|v| v.as_str()))
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                };
+                let mongrel_kv_attn_sculpt_resp =
+                    bool_opt("mongrel_kv_attn_sculpt").or_else(|| bool_opt("mkkv_attn_sculpt"));
+                if sculpt_sent && mongrel_kv_attn_sculpt_resp != Some(true) {
+                    return Err(MindfallError::Runtime(
+                        "tripi-server did not confirm mkkv_attn_sculpt=true for sculpted MongrelKV request"
+                            .into(),
+                    ));
+                }
                 let step_tel = KvTurnTelemetry {
                     stage_hash_ms,
                     b64_encode_ms,
@@ -1794,6 +1876,14 @@ impl TriPiBackend {
                         .or_else(|| num_opt("mkkv_inject_ms")),
                     pld_l2_accepted: u64_opt("pld_l2_accepted"),
                     prefix_hit: bool_opt("prefix_hit"),
+                    mongrel_kv_attn_sculpt: mongrel_kv_attn_sculpt_resp,
+                    mongrel_kv_decode_pos_shift: u64_opt("mongrel_kv_decode_pos_shift")
+                        .or_else(|| u64_opt("mkkv_decode_pos_shift"))
+                        .and_then(|v| u32::try_from(v).ok()),
+                    mongrel_kv_cite_lock_triggered: bool_opt("mongrel_kv_cite_lock_triggered")
+                        .or_else(|| bool_opt("mkkv_cite_lock_triggered")),
+                    mongrel_kv_cited_chunk_id: str_opt("mongrel_kv_cited_chunk_id")
+                        .or_else(|| str_opt("mkkv_cited_chunk_id")),
                 };
                 // Preserve first-step MongrelKV injection metrics and TTFT across multi-step
                 // continuation turns while accumulating total HTTP roundtrip latency (Codex P2-04).
@@ -2071,6 +2161,7 @@ struct ServerDiscovery {
     supports_mongrel_kv_page_cache: Option<bool>,
     supports_mongrel_kv_binary_put: Option<bool>,
     supports_mongrel_kv_kv_min_pos: Option<bool>,
+    supports_mongrel_kv_attn_sculpt: Option<bool>,
     supports_literal_hints: Option<bool>,
     supports_cascade_hybrid_state: Option<bool>,
     supports_qwen4_hybrid_state: Option<bool>,
@@ -2090,6 +2181,7 @@ impl ServerDiscovery {
             || self.supports_mongrel_kv_page_cache.is_some()
             || self.supports_mongrel_kv_binary_put.is_some()
             || self.supports_mongrel_kv_kv_min_pos.is_some()
+            || self.supports_mongrel_kv_attn_sculpt.is_some()
             || self.supports_literal_hints.is_some()
             || self.supports_cascade_hybrid_state.is_some()
             || self.supports_qwen4_hybrid_state.is_some()
@@ -2158,6 +2250,9 @@ fn discover_server_info(host: &str, port: u16) -> ServerDiscovery {
         disc.supports_mongrel_kv_kv_min_pos = health
             .get("supports_mongrel_kv_kv_min_pos")
             .or_else(|| health.get("supports_mkkv_kv_min_pos"))
+            .and_then(|v| v.as_bool());
+        disc.supports_mongrel_kv_attn_sculpt = health
+            .get("supports_mongrelkv_attn_sculpt")
             .and_then(|v| v.as_bool());
         disc.supports_literal_hints = health
             .get("supports_literal_hints")
@@ -2512,6 +2607,8 @@ impl LlamaBackend for TriPiBackend {
             self.pending_mongrel_kv_sha256 = None;
         }
         self.pending_mongrel_kv_pos_offset = page.pos_offset();
+        self.pending_mongrel_kv_n_tokens = page.n_tokens;
+        self.pending_mongrel_kv_attn_sculpt = None;
         self.pending_mongrel_kv_stage_ms = t_stage.elapsed().as_secs_f64() * 1000.0;
         Ok(true)
     }
@@ -2525,10 +2622,50 @@ impl LlamaBackend for TriPiBackend {
         self.pending_mongrel_kv_page_handle = None;
         self.pending_mongrel_kv_sha256 = None;
         self.pending_mongrel_kv_pos_offset = 0;
+        self.pending_mongrel_kv_n_tokens = 0;
+        self.pending_mongrel_kv_attn_sculpt = None;
         self.pending_mongrel_kv_stage_ms = 0.0;
         self.confirmed_mongrel_kv_injected = false;
         self.last_kv_telemetry = None;
         self.pending_literal_hints.clear();
+    }
+
+    fn supports_mongrel_kv_attn_sculpt(&self) -> bool {
+        matches!(self.config.mode, TriPiMode::Server { .. })
+            && self.discovered_supports_mongrel_kv_attn_sculpt == Some(true)
+            && self.allows_mongrel_kv_staging()
+    }
+
+    fn set_mongrel_kv_attn_sculpt(
+        &mut self,
+        sculpt: Option<crate::memory_page::MongrelKvAttnSculptRequest>,
+    ) -> Result<()> {
+        let Some(req) = sculpt else {
+            self.pending_mongrel_kv_attn_sculpt = None;
+            return Ok(());
+        };
+        if !matches!(self.config.mode, TriPiMode::Server { .. }) {
+            return Err(MindfallError::Validation(
+                "mongrel_kv_attn_sculpt is only supported in TriPiMode::Server".into(),
+            ));
+        }
+        if !self.supports_mongrel_kv_attn_sculpt() {
+            return Err(MindfallError::Validation(
+                "connected tripi-server does not advertise supports_mongrelkv_attn_sculpt=true"
+                    .into(),
+            ));
+        }
+        if (self.pending_mongrel_kv_v2_raw.is_none()
+            && self.pending_mongrel_kv_page_handle.is_none())
+            || self.pending_mongrel_kv_n_tokens == 0
+        {
+            return Err(MindfallError::Validation(
+                "mongrel_kv_attn_sculpt requires a staged MongrelKV page with n_tokens > 0".into(),
+            ));
+        }
+        req.validate(self.pending_mongrel_kv_n_tokens)?;
+        self.pending_mongrel_kv_attn_sculpt = Some(req);
+        Ok(())
     }
 
     fn supports_hybrid_state(&self) -> bool {
@@ -3145,6 +3282,13 @@ pub struct RuntimeConfig {
     /// Optional store HMAC key: schema-2 hybrid pages are signed on publish and every load
     /// fails closed on a missing or tampered signature.
     pub page_hmac_key: Option<PageHmacKey>,
+    /// Opt-in `MongrelKV` attention sculpting configuration (e.g. `p10b` zero-router preset).
+    /// `None` (default) omits all attention sculpting fields from HTTP payloads cleanly.
+    pub kv_attn_sculpt: Option<crate::memory_page::MongrelKvAttnSculptConfig>,
+    /// When `false` (default, fail-closed), enabling `kv_attn_sculpt` on a `MongrelKV` turn
+    /// against a backend lacking `supports_mongrelkv_attn_sculpt: true` returns a validation error.
+    /// Set `true` only to degrade gracefully without attention sculpting.
+    pub allow_kv_attn_sculpt_fallback: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -3186,6 +3330,8 @@ impl Default for RuntimeConfig {
             max_hybrid_page_bytes: None,
             hybrid_separator: None,
             page_hmac_key: None,
+            kv_attn_sculpt: None,
+            allow_kv_attn_sculpt_fallback: false,
         }
     }
 }
@@ -3228,6 +3374,8 @@ pub struct RuntimeTurnOutput {
     pub alias_map: BTreeMap<u32, i64>,
     /// Optional per-phase latency and server telemetry from `TriPiBackend` HTTP turns.
     pub kv_telemetry: Option<KvTurnTelemetry>,
+    /// Optional `MongrelKV` attention sculpting (`p10b`) report when sculpting was requested/active.
+    pub kv_attn_sculpt: Option<KvAttnSculptTurnReport>,
     /// Backend completion finish reason for the final step of this turn (`"stop"`, `"length"`, etc.).
     pub finish_reason: String,
 }
@@ -3940,6 +4088,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         if selected.len() == 1 {
             return Ok(Some(selected.remove(0)));
         }
+        let rank0_chunk_id = selected[0].resolved_rank0_id();
         let eff_order =
             crate::protocol::resolve_effective_pack_order(self.config.pack_order, retrieval_query);
         let ordered = crate::protocol::reorder_hits(&selected, eff_order);
@@ -3950,7 +4099,10 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             sess.compose_superpage(&ordered, self.config.kv_superpage_max_tokens)
         };
         match compose_res {
-            Ok(superpage) => Ok(Some(superpage)),
+            Ok(superpage) => {
+                let tagged = superpage.with_rank0_chunk_id(rank0_chunk_id)?;
+                Ok(Some(tagged))
+            }
             Err(MindfallError::Validation(msg))
                 if msg.contains("exceeds session decoded cache cap") =>
             {
@@ -4085,6 +4237,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 None
             };
 
+        // Fail closed immediately on malformed kv_attn_sculpt knobs before hitting the server.
+        if let Some(ref sculpt_cfg) = self.config.kv_attn_sculpt {
+            sculpt_cfg.validate()?;
+        }
+
         // P1.2: Pin one consistent MVCC read snapshot and frozen read clock BEFORE latent KV
         // validation/injection so authorization checks use the exact turn timestamp (Codex R15 P1-01).
         let mut turn_snapshot = self.store.begin_turn_snapshot();
@@ -4098,6 +4255,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         }
         let mut injected_latent_kv = false;
         let mut injected_kv_records: Vec<crate::store::MemoryRecord> = Vec::new();
+        let mut staged_page_for_sculpt: Option<(
+            u32,
+            Vec<crate::memory_page::MongrelKvChunkSpan>,
+            Option<String>,
+        )> = None;
         if let Some(session_arc) = self.kv_page_session.clone() {
             // Discover capabilities lazily before checking MongrelKV support so a fresh
             // TriPiBackend injects on Turn 1 without manual pre-discovery (Codex R21-P2-01).
@@ -4113,6 +4275,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     if !recs.is_empty() {
                         injected_latent_kv = true;
                         injected_kv_records = recs;
+                        staged_page_for_sculpt = Some((
+                            page.n_tokens,
+                            page.resolved_chunk_spans()?,
+                            page.resolved_rank0_id(),
+                        ));
                     }
                 } else if let Some(page) = self.active_kv_page.clone() {
                     let recs = self.authorize_and_stage_kv_page(
@@ -4124,6 +4291,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     if !recs.is_empty() {
                         injected_latent_kv = true;
                         injected_kv_records = recs;
+                        staged_page_for_sculpt = Some((
+                            page.n_tokens,
+                            page.resolved_chunk_spans()?,
+                            page.resolved_rank0_id(),
+                        ));
                     }
                 } else if let Some(page_store) = self.kv_page_store.clone() {
                     match self.resolve_kv_page_from_store(
@@ -4143,6 +4315,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             if !recs.is_empty() {
                                 injected_latent_kv = true;
                                 injected_kv_records = recs;
+                                staged_page_for_sculpt = Some((
+                                    page.n_tokens,
+                                    page.resolved_chunk_spans()?,
+                                    page.resolved_rank0_id(),
+                                ));
                             }
                         }
                         Ok(None) => {}
@@ -4154,6 +4331,49 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             );
                         }
                         Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+        let mut staged_attn_sculpt: Option<crate::memory_page::MongrelKvAttnSculptRequest> = None;
+        let mut attn_sculpt_fallback_report: Option<KvAttnSculptTurnReport> = None;
+        if injected_latent_kv {
+            if let Some(ref sculpt_cfg) = self.config.kv_attn_sculpt {
+                if sculpt_cfg.is_active() {
+                    let (n_doc_tokens, chunk_spans, rank0_id) =
+                        staged_page_for_sculpt.take().ok_or_else(|| {
+                            MindfallError::Runtime(
+                                "missing staged MongrelKV page metadata for kv_attn_sculpt".into(),
+                            )
+                        })?;
+                    let req =
+                        crate::memory_page::MongrelKvAttnSculptRequest::from_config_and_spans(
+                            sculpt_cfg,
+                            rank0_id,
+                            chunk_spans,
+                            n_doc_tokens,
+                        )?;
+                    if self.backend.supports_mongrel_kv_attn_sculpt() {
+                        self.backend.set_mongrel_kv_attn_sculpt(Some(req.clone()))?;
+                        staged_attn_sculpt = Some(req);
+                    } else if self.config.allow_kv_attn_sculpt_fallback {
+                        attn_sculpt_fallback_report = Some(KvAttnSculptTurnReport {
+                            requested: true,
+                            applied: false,
+                            fallback_reason: Some(
+                                "backend_lacks_supports_mongrelkv_attn_sculpt".into(),
+                            ),
+                            rank0_span: req.rank0_span(),
+                            rank0_id: req.rank0_id,
+                            chunk_span_count: req.chunk_spans.len(),
+                            decode_pos_shift: req.decode_pos_shift,
+                            cite_lock_triggered: None,
+                            cited_chunk_id: None,
+                        });
+                    } else {
+                        return Err(MindfallError::Validation(
+                            "kv_attn_sculpt is enabled but connected backend does not advertise supports_mongrelkv_attn_sculpt=true (set allow_kv_attn_sculpt_fallback / --allow-kv-attn-sculpt-fallback to degrade without sculpting)".into(),
+                        ));
                     }
                 }
             }
@@ -4833,6 +5053,33 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             ExecutionRoute::ExplicitAuditPath
         });
         let kv_telemetry = self.backend.last_kv_turn_telemetry();
+        let kv_attn_sculpt = if let Some(req) = staged_attn_sculpt {
+            let applied = injected_latent_kv
+                && latent_kv_confirmed
+                && kv_telemetry
+                    .as_ref()
+                    .is_none_or(|t| t.mongrel_kv_attn_sculpt == Some(true));
+            Some(KvAttnSculptTurnReport {
+                requested: true,
+                applied,
+                fallback_reason: None,
+                rank0_span: req.rank0_span(),
+                rank0_id: req.rank0_id,
+                chunk_span_count: req.chunk_spans.len(),
+                decode_pos_shift: kv_telemetry
+                    .as_ref()
+                    .and_then(|t| t.mongrel_kv_decode_pos_shift)
+                    .unwrap_or(req.decode_pos_shift),
+                cite_lock_triggered: kv_telemetry
+                    .as_ref()
+                    .and_then(|t| t.mongrel_kv_cite_lock_triggered),
+                cited_chunk_id: kv_telemetry
+                    .as_ref()
+                    .and_then(|t| t.mongrel_kv_cited_chunk_id.clone()),
+            })
+        } else {
+            attn_sculpt_fallback_report
+        };
         // Ensure any unconsumed staged page (e.g., zero generation budget) cannot leak into
         // subsequent turns or direct backend calls (Codex R21-P1-01).
         self.backend.clear_pending_mongrel_kv_state();
@@ -4896,6 +5143,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             pipeline_overlap,
             alias_map,
             kv_telemetry,
+            kv_attn_sculpt,
             finish_reason,
         })
     }
@@ -7598,6 +7846,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             pipeline_overlap: None,
             alias_map: BTreeMap::new(),
             kv_telemetry: self.backend.last_kv_turn_telemetry(),
+            kv_attn_sculpt: None,
             finish_reason: self
                 .backend
                 .last_finish_reason()
@@ -7769,6 +8018,8 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             family: Some(family.as_str().to_string()),
             question_sha256: Some(packed.question_sha256.clone()),
             system_prompt_sha256: Some(packed.system_prompt_sha256.clone()),
+            chunk_spans: Vec::new(),
+            rank0_chunk_id: None,
         };
         manifest.validate_composite_schema()?;
         crate::memory_page::verify_manifest_and_hybrid_blob(&manifest, &latent)?;

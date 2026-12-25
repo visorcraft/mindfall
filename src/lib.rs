@@ -140,9 +140,13 @@ pub use memory_os::{
     ResidencyWeights, SleepBudget, SleepPlan,
 };
 pub use memory_page::{
-    dequantize_mongrel_kv_bytes_to_f32, invalidate_sync_report_kv_cache,
-    reconcile_store_kv_cache_invalidations, sha256_bytes_hex, CacheVerificationMode,
-    MemoryPageManifest, MemoryPageStore, PagePayload, PageTransport,
+    compute_mem_chunk_token_spans_from_offsets, compute_mem_chunk_token_spans_with_tokenizer,
+    dequantize_mongrel_kv_bytes_to_f32, extract_mem_chunk_byte_spans,
+    invalidate_sync_report_kv_cache, parse_mongrel_kv_chunk_spans_csv,
+    parse_mongrel_kv_chunk_spans_json, reconcile_store_kv_cache_invalidations, sha256_bytes_hex,
+    validate_mongrel_kv_chunk_id, validate_mongrel_kv_chunk_spans, CacheVerificationMode,
+    MemoryPageManifest, MemoryPageStore, MongrelKvAttnSculptConfig, MongrelKvAttnSculptRequest,
+    MongrelKvChunkSpan, PagePayload, PageTransport,
 };
 pub use multi_vec::{
     compare_single_vs_multi_vector, l2_normalize, maxsim_score, rank_multi_vector_pool,
@@ -179,8 +183,8 @@ pub use retrieval::{
     UtilityPolicy, UtilityReplayReport,
 };
 pub use runtime::{
-    format_turn_provenance, HashEmbeddingProvider, KvTurnTelemetry, LlamaBackend,
-    LlamaServerConfig, LlamaToken, MindfallRuntime, RuntimeConfig, RuntimeTurnOutput,
+    format_turn_provenance, HashEmbeddingProvider, KvAttnSculptTurnReport, KvTurnTelemetry,
+    LlamaBackend, LlamaServerConfig, LlamaToken, MindfallRuntime, RuntimeConfig, RuntimeTurnOutput,
     ScriptedLlamaBackend, TriPiBackend, TriPiConfig, TriPiContinuationMode, TriPiMode,
     TriPiServerEndpoint,
 };

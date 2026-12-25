@@ -1110,6 +1110,543 @@ pub enum PageTransport {
     Latent,
 }
 
+/// Hard cap on `[mem:<id>]` chunk spans in a `mongrel_kv_attn_sculpt` request
+/// (byte-exact match with `tripi-server` HTTP 400 validation).
+pub const MAX_MONGREL_KV_ATTN_SCULPT_CHUNKS: usize = 64;
+/// Maximum absolute magnitude permitted on any `mongrel_kv_attn_sculpt` float knob.
+pub const MAX_MONGREL_KV_ATTN_SCULPT_BIAS_ABS: f32 = 64.0;
+/// Bounds and default for `head_ramp_tokens`.
+pub const MIN_MONGREL_KV_HEAD_RAMP_TOKENS: u32 = 1;
+pub const MAX_MONGREL_KV_HEAD_RAMP_TOKENS: u32 = 4096;
+pub const DEFAULT_MONGREL_KV_HEAD_RAMP_TOKENS: u32 = 128;
+/// Bounds and default for `cite_lock_max_tokens`.
+pub const MIN_MONGREL_KV_CITE_LOCK_MAX_TOKENS: u32 = 1;
+pub const MAX_MONGREL_KV_CITE_LOCK_MAX_TOKENS: u32 = 512;
+pub const DEFAULT_MONGREL_KV_CITE_LOCK_MAX_TOKENS: u32 = 48;
+/// Maximum ASCII digit length for a `chunk_spans[*].id` or `rank0_id`.
+pub const MAX_MONGREL_KV_CHUNK_ID_LEN: usize = 32;
+
+/// Token-offset span `[start, end)` for one `[mem:<id>]` chunk inside a packed `MongrelKV` page.
+/// Offsets are 0-based page-local token indices in `[0, n_doc_tokens]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MongrelKvChunkSpan {
+    pub id: String,
+    pub start: u32,
+    pub end: u32,
+}
+
+/// Validate that a chunk or rank-0 identifier is `1..=32` ASCII digits (`[0-9]+`).
+pub fn validate_mongrel_kv_chunk_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > MAX_MONGREL_KV_CHUNK_ID_LEN
+        || !id.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(MindfallError::Validation(format!(
+            "invalid MongrelKV chunk id '{id}': must be 1..={MAX_MONGREL_KV_CHUNK_ID_LEN} ASCII digits"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate chunk spans fail-closed against `n_doc_tokens`:
+/// - `len <= MAX_MONGREL_KV_ATTN_SCULPT_CHUNKS` (64)
+/// - every `id` is `1..=32` ASCII digits
+/// - every span satisfies `start < end <= n_doc_tokens`
+/// - spans are mutually non-overlapping
+pub fn validate_mongrel_kv_chunk_spans(
+    spans: &[MongrelKvChunkSpan],
+    n_doc_tokens: u32,
+) -> Result<()> {
+    if spans.len() > MAX_MONGREL_KV_ATTN_SCULPT_CHUNKS {
+        return Err(MindfallError::Validation(format!(
+            "too many MongrelKV chunk_spans ({} > max {MAX_MONGREL_KV_ATTN_SCULPT_CHUNKS})",
+            spans.len()
+        )));
+    }
+    let mut intervals: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
+    for (idx, span) in spans.iter().enumerate() {
+        validate_mongrel_kv_chunk_id(&span.id)?;
+        if span.start >= span.end {
+            return Err(MindfallError::Validation(format!(
+                "MongrelKV chunk_spans[{idx}] (id={}) has invalid range [{}, {}) (start must be < end)",
+                span.id, span.start, span.end
+            )));
+        }
+        if span.end > n_doc_tokens {
+            return Err(MindfallError::Validation(format!(
+                "MongrelKV chunk_spans[{idx}] (id={}) end {} exceeds n_doc_tokens {}",
+                span.id, span.end, n_doc_tokens
+            )));
+        }
+        intervals.push((span.start, span.end));
+    }
+    intervals.sort_unstable();
+    for pair in intervals.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(MindfallError::Validation(format!(
+                "overlapping MongrelKV chunk_spans: [{}, {}) overlaps [{}, {})",
+                pair[0].0, pair[0].1, pair[1].0, pair[1].1
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Opt-in `MongrelKV` attention sculpting configuration (e.g. `p10b` zero-router
+/// positive-only pre-citation ramp + live post-citation cite-lock + decode RoPE shift).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MongrelKvAttnSculptConfig {
+    pub rank0_attn_bias: f32,
+    pub rank0_head_ramp: f32,
+    pub head_ramp_tokens: u32,
+    pub slot0_damp: f32,
+    pub other_damp: f32,
+    pub cite_lock_head_ramp: f32,
+    pub cite_lock_noncite_damp: f32,
+    pub cite_lock_max_tokens: u32,
+    pub decode_pos_shift: u32,
+}
+
+impl Default for MongrelKvAttnSculptConfig {
+    fn default() -> Self {
+        Self::off()
+    }
+}
+
+impl MongrelKvAttnSculptConfig {
+    /// Disabled / no-op attention sculpting configuration.
+    pub fn off() -> Self {
+        Self {
+            rank0_attn_bias: 0.0,
+            rank0_head_ramp: 0.0,
+            head_ramp_tokens: DEFAULT_MONGREL_KV_HEAD_RAMP_TOKENS,
+            slot0_damp: 0.0,
+            other_damp: 0.0,
+            cite_lock_head_ramp: 0.0,
+            cite_lock_noncite_damp: 0.0,
+            cite_lock_max_tokens: DEFAULT_MONGREL_KV_CITE_LOCK_MAX_TOKENS,
+            decode_pos_shift: 0,
+        }
+    }
+
+    /// Verified zero-router 9/9 `p10b` preset (positive-only pre-citation ramp,
+    /// live post-citation cite-lock, and `+1024` decode RoPE position shift).
+    pub fn p10b() -> Self {
+        Self {
+            rank0_attn_bias: 0.5,
+            rank0_head_ramp: 1.2,
+            head_ramp_tokens: DEFAULT_MONGREL_KV_HEAD_RAMP_TOKENS,
+            slot0_damp: 0.0,
+            other_damp: 0.0,
+            cite_lock_head_ramp: 1.5,
+            cite_lock_noncite_damp: -1.0,
+            cite_lock_max_tokens: DEFAULT_MONGREL_KV_CITE_LOCK_MAX_TOKENS,
+            decode_pos_shift: 1024,
+        }
+    }
+
+    /// Parse a named preset (`"off"` | `"none"` -> `Ok(None)`, `"p10b"` -> `Ok(Some(Self::p10b()))`).
+    pub fn from_preset(preset: &str) -> Result<Option<Self>> {
+        match preset.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Ok(None),
+            "p10b" => Ok(Some(Self::p10b())),
+            other => Err(MindfallError::Validation(format!(
+                "invalid --kv-attn-sculpt preset '{other}' (expected off or p10b)"
+            ))),
+        }
+    }
+
+    /// Returns `true` if any attention-sculpting bias, ramp, cite-lock, or RoPE shift is active.
+    pub fn is_active(&self) -> bool {
+        self.rank0_attn_bias != 0.0
+            || self.rank0_head_ramp != 0.0
+            || self.slot0_damp != 0.0
+            || self.other_damp != 0.0
+            || self.cite_lock_head_ramp != 0.0
+            || self.cite_lock_noncite_damp != 0.0
+            || self.decode_pos_shift > 0
+    }
+
+    /// Fail-closed validation matching `tripi-server` HTTP 400 rules.
+    pub fn validate(&self) -> Result<()> {
+        for (name, val) in [
+            ("rank0_attn_bias", self.rank0_attn_bias),
+            ("rank0_head_ramp", self.rank0_head_ramp),
+            ("slot0_damp", self.slot0_damp),
+            ("other_damp", self.other_damp),
+            ("cite_lock_head_ramp", self.cite_lock_head_ramp),
+            ("cite_lock_noncite_damp", self.cite_lock_noncite_damp),
+        ] {
+            if !val.is_finite() || val.abs() > MAX_MONGREL_KV_ATTN_SCULPT_BIAS_ABS {
+                return Err(MindfallError::Validation(format!(
+                    "MongrelKV attn sculpt '{name}' ({val}) must be finite with |v| <= {MAX_MONGREL_KV_ATTN_SCULPT_BIAS_ABS}"
+                )));
+            }
+        }
+        if !(MIN_MONGREL_KV_HEAD_RAMP_TOKENS..=MAX_MONGREL_KV_HEAD_RAMP_TOKENS)
+            .contains(&self.head_ramp_tokens)
+        {
+            return Err(MindfallError::Validation(format!(
+                "MongrelKV attn sculpt 'head_ramp_tokens' ({}) must be in {MIN_MONGREL_KV_HEAD_RAMP_TOKENS}..={MAX_MONGREL_KV_HEAD_RAMP_TOKENS}",
+                self.head_ramp_tokens
+            )));
+        }
+        if !(MIN_MONGREL_KV_CITE_LOCK_MAX_TOKENS..=MAX_MONGREL_KV_CITE_LOCK_MAX_TOKENS)
+            .contains(&self.cite_lock_max_tokens)
+        {
+            return Err(MindfallError::Validation(format!(
+                "MongrelKV attn sculpt 'cite_lock_max_tokens' ({}) must be in {MIN_MONGREL_KV_CITE_LOCK_MAX_TOKENS}..={MAX_MONGREL_KV_CITE_LOCK_MAX_TOKENS}",
+                self.cite_lock_max_tokens
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Wire-ready `mongrel_kv_attn_sculpt` JSON payload matching `tripi-server`'s exact C11 contract.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MongrelKvAttnSculptRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank0_id: Option<String>,
+    pub rank0_attn_bias: f32,
+    pub rank0_head_ramp: f32,
+    pub head_ramp_tokens: u32,
+    pub slot0_damp: f32,
+    pub other_damp: f32,
+    pub cite_lock_head_ramp: f32,
+    pub cite_lock_noncite_damp: f32,
+    pub cite_lock_max_tokens: u32,
+    pub decode_pos_shift: u32,
+    pub chunk_spans: Vec<MongrelKvChunkSpan>,
+}
+
+impl MongrelKvAttnSculptRequest {
+    /// Construct and fail-closed validate a wire request from config knobs + page chunk spans.
+    pub fn from_config_and_spans(
+        cfg: &MongrelKvAttnSculptConfig,
+        rank0_id: Option<String>,
+        chunk_spans: Vec<MongrelKvChunkSpan>,
+        n_doc_tokens: u32,
+    ) -> Result<Self> {
+        let req = Self {
+            rank0_id,
+            rank0_attn_bias: cfg.rank0_attn_bias,
+            rank0_head_ramp: cfg.rank0_head_ramp,
+            head_ramp_tokens: cfg.head_ramp_tokens,
+            slot0_damp: cfg.slot0_damp,
+            other_damp: cfg.other_damp,
+            cite_lock_head_ramp: cfg.cite_lock_head_ramp,
+            cite_lock_noncite_damp: cfg.cite_lock_noncite_damp,
+            cite_lock_max_tokens: cfg.cite_lock_max_tokens,
+            decode_pos_shift: cfg.decode_pos_shift,
+            chunk_spans,
+        };
+        req.validate(n_doc_tokens)?;
+        Ok(req)
+    }
+
+    /// Validate all knobs, chunk spans, and `rank0_id` bounds against `n_doc_tokens`.
+    pub fn validate(&self, n_doc_tokens: u32) -> Result<()> {
+        if n_doc_tokens == 0 {
+            return Err(MindfallError::Validation(
+                "mongrel_kv_attn_sculpt requires n_doc_tokens > 0".into(),
+            ));
+        }
+        let cfg = MongrelKvAttnSculptConfig {
+            rank0_attn_bias: self.rank0_attn_bias,
+            rank0_head_ramp: self.rank0_head_ramp,
+            head_ramp_tokens: self.head_ramp_tokens,
+            slot0_damp: self.slot0_damp,
+            other_damp: self.other_damp,
+            cite_lock_head_ramp: self.cite_lock_head_ramp,
+            cite_lock_noncite_damp: self.cite_lock_noncite_damp,
+            cite_lock_max_tokens: self.cite_lock_max_tokens,
+            decode_pos_shift: self.decode_pos_shift,
+        };
+        cfg.validate()?;
+        validate_mongrel_kv_chunk_spans(&self.chunk_spans, n_doc_tokens)?;
+        if let Some(ref r0) = self.rank0_id {
+            validate_mongrel_kv_chunk_id(r0)?;
+            if !self.chunk_spans.iter().any(|s| s.id == *r0) {
+                return Err(MindfallError::Validation(format!(
+                    "MongrelKV attn sculpt rank0_id '{r0}' is not present in chunk_spans"
+                )));
+            }
+        } else if self.rank0_attn_bias != 0.0 || self.rank0_head_ramp != 0.0 {
+            return Err(MindfallError::Validation(
+                "MongrelKV attn sculpt rank0_id is required when rank0_attn_bias or rank0_head_ramp is non-zero".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Return the `[start, end)` token span of the first chunk matching `rank0_id`, if any.
+    pub fn rank0_span(&self) -> Option<(u32, u32)> {
+        let r0 = self.rank0_id.as_deref()?;
+        self.chunk_spans
+            .iter()
+            .find(|s| s.id == r0)
+            .map(|s| (s.start, s.end))
+    }
+}
+
+/// Extract non-overlapping `(byte_start, byte_end, id)` spans for `[mem:<id>]` blocks in `doc_txt`.
+///
+/// Matches Python `approach2_p57_dual_channel.split_doc_ids_with_chunk_metadata`:
+/// 1. Prefers paired `[mem:<digits>...]...[/mem:<digits>]` blocks with matching numeric IDs.
+/// 2. Falls back to plain `[mem:<digits>]` headers spanning up to the next header or EOF.
+pub fn extract_mem_chunk_byte_spans(doc_txt: &str) -> Vec<(usize, usize, String)> {
+    let bytes = doc_txt.as_bytes();
+    let n = bytes.len();
+    let mut paired = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < n {
+        let Some(rel) = doc_txt[cursor..].find("[mem:") else {
+            break;
+        };
+        let open_start = cursor + rel;
+        let id_start = open_start + 5;
+        let mut id_end = id_start;
+        while id_end < n && bytes[id_end].is_ascii_digit() {
+            id_end += 1;
+        }
+        let id_len = id_end - id_start;
+        if id_len == 0 || id_len > MAX_MONGREL_KV_CHUNK_ID_LEN {
+            cursor = open_start + 5;
+            continue;
+        }
+        let next_b = bytes.get(id_end).copied();
+        let boundary_ok = matches!(next_b, Some(b']' | b' ' | b'\t' | b'\n' | b'\r'));
+        if !boundary_ok {
+            cursor = open_start + 5;
+            continue;
+        }
+        let Some(rel_gt) = doc_txt[id_end..].find(']') else {
+            cursor = open_start + 5;
+            continue;
+        };
+        let open_end = id_end + rel_gt + 1;
+        let id = &doc_txt[id_start..id_end];
+        let close_tag = format!("[/mem:{id}]");
+        if let Some(rel_close) = doc_txt[open_end..].find(&close_tag) {
+            let block_end = open_end + rel_close + close_tag.len();
+            paired.push((open_start, block_end, id.to_string()));
+            cursor = block_end;
+        } else {
+            cursor = open_start + 5;
+        }
+    }
+    if !paired.is_empty() {
+        return paired;
+    }
+
+    let mut plain_starts: Vec<(usize, String)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < n {
+        let Some(rel) = doc_txt[pos..].find("[mem:") else {
+            break;
+        };
+        let st = pos + rel;
+        let id_start = st + 5;
+        let mut id_end = id_start;
+        while id_end < n && bytes[id_end].is_ascii_digit() {
+            id_end += 1;
+        }
+        let id_len = id_end - id_start;
+        if id_len > 0 && id_len <= MAX_MONGREL_KV_CHUNK_ID_LEN && bytes.get(id_end) == Some(&b']') {
+            plain_starts.push((st, doc_txt[id_start..id_end].to_string()));
+            pos = id_end + 1;
+        } else {
+            pos = st + 5;
+        }
+    }
+    let mut out = Vec::with_capacity(plain_starts.len());
+    for i in 0..plain_starts.len() {
+        let st = plain_starts[i].0;
+        let en = if i + 1 < plain_starts.len() {
+            plain_starts[i + 1].0
+        } else {
+            n
+        };
+        if en > st {
+            out.push((st, en, plain_starts[i].1.clone()));
+        }
+    }
+    out
+}
+
+/// Map `[mem:<id>]` chunks in `doc_txt` onto exact 0-based token spans `[start, end)` within
+/// `0..n_doc_tokens` using per-token `(byte_start, byte_end)` offsets (`(0, 0)` special tokens
+/// skipped). `doc_byte_offset` shifts byte coordinates when `doc_txt` sits inside a larger
+/// rendered prompt/template string.
+pub fn compute_mem_chunk_token_spans_from_offsets(
+    doc_txt: &str,
+    doc_byte_offset: usize,
+    token_offsets: &[(usize, usize)],
+    n_doc_tokens: u32,
+) -> Result<Vec<MongrelKvChunkSpan>> {
+    let byte_spans = extract_mem_chunk_byte_spans(doc_txt);
+    if byte_spans.is_empty() || n_doc_tokens == 0 {
+        return Ok(Vec::new());
+    }
+    let n = n_doc_tokens as usize;
+    let bos_shift = if token_offsets.len() + 1 == n {
+        1usize
+    } else {
+        0usize
+    };
+    if token_offsets.len() + bos_shift < n {
+        return Err(MindfallError::Validation(format!(
+            "token_offsets length ({}) + bos_shift ({bos_shift}) is shorter than n_doc_tokens ({n})",
+            token_offsets.len()
+        )));
+    }
+    let byte_to_tok = |b_pos: usize| -> usize {
+        for (ti, &(st, en)) in token_offsets.iter().enumerate() {
+            if st == 0 && en == 0 {
+                continue;
+            }
+            if en > b_pos {
+                return (ti + bos_shift).min(n);
+            }
+        }
+        n
+    };
+    let mut spans = Vec::with_capacity(byte_spans.len());
+    let mut cursor = 0usize;
+    for (b_st, b_en, id) in byte_spans {
+        let Some(abs_st) = doc_byte_offset.checked_add(b_st) else {
+            return Err(MindfallError::Validation(
+                "byte offset overflow computing chunk spans".into(),
+            ));
+        };
+        let Some(abs_en) = doc_byte_offset.checked_add(b_en) else {
+            return Err(MindfallError::Validation(
+                "byte offset overflow computing chunk spans".into(),
+            ));
+        };
+        let t_st = byte_to_tok(abs_st).min(n);
+        let t_en = byte_to_tok(abs_en).clamp(t_st, n);
+        let eff_st = cursor.max(t_st);
+        let eff_en = eff_st.max(t_en);
+        if eff_en > eff_st {
+            spans.push(MongrelKvChunkSpan {
+                id,
+                start: eff_st as u32,
+                end: eff_en as u32,
+            });
+            cursor = eff_en;
+        }
+    }
+    validate_mongrel_kv_chunk_spans(&spans, n_doc_tokens)?;
+    Ok(spans)
+}
+
+/// Compute exact `[mem:<id>]` chunk token spans for `doc_txt` inside `rendered_prefix` using a
+/// HuggingFace `tokenizers::Tokenizer`. Fails closed if `doc_txt` is absent from `rendered_prefix`.
+pub fn compute_mem_chunk_token_spans_with_tokenizer(
+    tokenizer: &tokenizers::Tokenizer,
+    rendered_prefix: &str,
+    doc_txt: &str,
+    n_doc_tokens: u32,
+) -> Result<Vec<MongrelKvChunkSpan>> {
+    if doc_txt.is_empty() || n_doc_tokens == 0 {
+        return Ok(Vec::new());
+    }
+    let Some(doc_byte_offset) = rendered_prefix.find(doc_txt) else {
+        return Err(MindfallError::Validation(
+            "doc_txt not found in rendered_prefix while computing MongrelKV chunk spans".into(),
+        ));
+    };
+    let encoding = tokenizer
+        .encode(rendered_prefix, false)
+        .map_err(|e| MindfallError::Runtime(format!("tokenizer encode failed: {e}")))?;
+    compute_mem_chunk_token_spans_from_offsets(
+        doc_txt,
+        doc_byte_offset,
+        encoding.get_offsets(),
+        n_doc_tokens,
+    )
+}
+
+/// Parse chunk spans JSON in either array form (`[{"id":"1","start":0,"end":100}]`) or
+/// object form (`{"chunk_spans":[...],"rank0_id":"1"}`), rejecting unknown keys fail-closed.
+pub fn parse_mongrel_kv_chunk_spans_json(
+    raw: &str,
+) -> Result<(Vec<MongrelKvChunkSpan>, Option<String>)> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SpansEnvelope {
+        chunk_spans: Vec<MongrelKvChunkSpan>,
+        #[serde(default)]
+        rank0_id: Option<String>,
+    }
+
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') {
+        let spans: Vec<MongrelKvChunkSpan> = serde_json::from_str(trimmed).map_err(|e| {
+            MindfallError::Validation(format!("invalid chunk_spans JSON array: {e}"))
+        })?;
+        validate_mongrel_kv_chunk_spans(&spans, u32::MAX)?;
+        Ok((spans, None))
+    } else if trimmed.starts_with('{') {
+        let env: SpansEnvelope = serde_json::from_str(trimmed).map_err(|e| {
+            MindfallError::Validation(format!("invalid chunk_spans JSON object: {e}"))
+        })?;
+        validate_mongrel_kv_chunk_spans(&env.chunk_spans, u32::MAX)?;
+        if let Some(ref r0) = env.rank0_id {
+            validate_mongrel_kv_chunk_id(r0)?;
+        }
+        Ok((env.chunk_spans, env.rank0_id))
+    } else {
+        Err(MindfallError::Validation(
+            "chunk_spans JSON must be an array or object".into(),
+        ))
+    }
+}
+
+/// Parse compact CLI chunk spans `id:start:end,id2:start2:end2` (fail-closed).
+pub fn parse_mongrel_kv_chunk_spans_csv(spec: &str) -> Result<Vec<MongrelKvChunkSpan>> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(MindfallError::Validation(
+            "chunk_spans spec must not be empty".into(),
+        ));
+    }
+    let mut out = Vec::new();
+    for entry in trimmed.split(',') {
+        let part = entry.trim();
+        let fields: Vec<&str> = part.split(':').collect();
+        if fields.len() != 3 {
+            return Err(MindfallError::Validation(format!(
+                "invalid chunk span '{part}': expected id:start:end"
+            )));
+        }
+        let id = fields[0].trim();
+        validate_mongrel_kv_chunk_id(id)?;
+        let start: u32 = fields[1].trim().parse().map_err(|_| {
+            MindfallError::Validation(format!("invalid chunk span start in '{part}'"))
+        })?;
+        let end: u32 = fields[2].trim().parse().map_err(|_| {
+            MindfallError::Validation(format!("invalid chunk span end in '{part}'"))
+        })?;
+        if start >= end {
+            return Err(MindfallError::Validation(format!(
+                "invalid chunk span '{part}': start ({start}) must be < end ({end})"
+            )));
+        }
+        out.push(MongrelKvChunkSpan {
+            id: id.to_string(),
+            start,
+            end,
+        });
+    }
+    validate_mongrel_kv_chunk_spans(&out, u32::MAX)?;
+    Ok(out)
+}
+
 /// Versioned logical memory-page manifest uniting Text, Literal, and Latent transports (P4.3).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryPageManifest {
@@ -1173,6 +1710,13 @@ pub struct MemoryPageManifest {
     /// SHA-256 of the capture system prompt, or of the empty string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt_sha256: Option<String>,
+    /// Optional explicit `[mem:<id>]` chunk token spans within a packed `MongrelKV` page.
+    /// Skipped when empty so frozen Bolt manifest canonical bytes / HMAC are unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunk_spans: Vec<MongrelKvChunkSpan>,
+    /// Optional retrieval rank-0 chunk ID within `chunk_spans` for attention sculpting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank0_chunk_id: Option<String>,
 }
 
 impl MemoryPageManifest {
@@ -2134,6 +2678,17 @@ pub fn verify_manifest_matches_mongrel_kv_metadata(
             "manifest shape {:?} != MongrelKV header {:?}",
             manifest.shape, exp_shape
         )));
+    }
+    if !manifest.chunk_spans.is_empty() {
+        validate_mongrel_kv_chunk_spans(&manifest.chunk_spans, meta.n_tokens)?;
+    }
+    if let Some(ref r0) = manifest.rank0_chunk_id {
+        validate_mongrel_kv_chunk_id(r0)?;
+        if !manifest.chunk_spans.is_empty() && !manifest.chunk_spans.iter().any(|s| s.id == *r0) {
+            return Err(MindfallError::Validation(format!(
+                "manifest rank0_chunk_id '{r0}' is not present in manifest.chunk_spans"
+            )));
+        }
     }
     Ok(())
 }
@@ -3665,6 +4220,8 @@ pub struct PreparedKvPage {
     is_mixed_v2: bool,
     sources: Vec<PreparedKvPageSource>,
     source_prefix_keys: Vec<String>,
+    chunk_spans: Vec<MongrelKvChunkSpan>,
+    rank0_chunk_id: Option<String>,
     _sealed: (),
 }
 
@@ -3674,6 +4231,94 @@ impl PreparedKvPage {
     }
     pub fn sources(&self) -> &[PreparedKvPageSource] {
         &self.sources
+    }
+    pub fn chunk_spans(&self) -> &[MongrelKvChunkSpan] {
+        &self.chunk_spans
+    }
+    pub fn rank0_chunk_id(&self) -> Option<&str> {
+        self.rank0_chunk_id.as_deref()
+    }
+    /// Resolve effective `[mem:<id>]` chunk token spans for this page.
+    /// Uses explicit `chunk_spans` when populated; otherwise derives spans from `sources()`.
+    pub fn resolved_chunk_spans(&self) -> Result<Vec<MongrelKvChunkSpan>> {
+        if !self.chunk_spans.is_empty() {
+            validate_mongrel_kv_chunk_spans(&self.chunk_spans, self.n_tokens)?;
+            return Ok(self.chunk_spans.clone());
+        }
+        let mut out = Vec::with_capacity(self.sources.len());
+        for src in &self.sources {
+            if src.memory_id < 0 {
+                return Err(MindfallError::Validation(format!(
+                    "KV page {} source has negative memory_id={}",
+                    self.page_ref, src.memory_id
+                )));
+            }
+            let end = src.token_start.checked_add(src.token_len).ok_or_else(|| {
+                MindfallError::Validation("KV page source token span overflow".into())
+            })?;
+            out.push(MongrelKvChunkSpan {
+                id: src.memory_id.to_string(),
+                start: src.token_start,
+                end,
+            });
+        }
+        validate_mongrel_kv_chunk_spans(&out, self.n_tokens)?;
+        Ok(out)
+    }
+    /// Resolve effective retrieval rank-0 chunk ID for this page.
+    pub fn resolved_rank0_id(&self) -> Option<String> {
+        if let Some(ref r0) = self.rank0_chunk_id {
+            return Some(r0.clone());
+        }
+        if self.chunk_spans.len() == 1 {
+            return Some(self.chunk_spans[0].id.clone());
+        }
+        if self.chunk_spans.is_empty() && self.memory_id >= 0 {
+            return Some(self.memory_id.to_string());
+        }
+        None
+    }
+    /// Return the `[start, end)` token span of the resolved rank-0 chunk, if any.
+    pub fn rank0_span(&self) -> Option<(u32, u32)> {
+        let r0 = self.resolved_rank0_id()?;
+        let spans = self.resolved_chunk_spans().ok()?;
+        spans
+            .into_iter()
+            .find(|s| s.id == r0)
+            .map(|s| (s.start, s.end))
+    }
+    /// Attach validated explicit chunk spans and optional rank-0 ID to this sealed page.
+    pub fn with_chunk_spans(
+        mut self,
+        chunk_spans: Vec<MongrelKvChunkSpan>,
+        rank0_chunk_id: Option<String>,
+    ) -> Result<Self> {
+        validate_mongrel_kv_chunk_spans(&chunk_spans, self.n_tokens)?;
+        if let Some(ref r0) = rank0_chunk_id {
+            validate_mongrel_kv_chunk_id(r0)?;
+            if !chunk_spans.is_empty() && !chunk_spans.iter().any(|s| s.id == *r0) {
+                return Err(MindfallError::Validation(format!(
+                    "rank0_chunk_id '{r0}' is not present in chunk_spans"
+                )));
+            }
+        }
+        self.chunk_spans = chunk_spans;
+        self.rank0_chunk_id = rank0_chunk_id;
+        Ok(self)
+    }
+    /// Override the retrieval rank-0 chunk ID after verifying it matches this page's spans.
+    pub fn with_rank0_chunk_id(mut self, rank0_chunk_id: Option<String>) -> Result<Self> {
+        if let Some(ref r0) = rank0_chunk_id {
+            validate_mongrel_kv_chunk_id(r0)?;
+            let spans = self.resolved_chunk_spans()?;
+            if !spans.iter().any(|s| s.id == *r0) {
+                return Err(MindfallError::Validation(format!(
+                    "rank0_chunk_id '{r0}' is not present in page chunk spans"
+                )));
+            }
+        }
+        self.rank0_chunk_id = rank0_chunk_id;
+        Ok(self)
     }
     pub fn tenant_id(&self) -> i64 {
         self.tenant_id
@@ -3768,9 +4413,19 @@ struct CachedDecodedKv {
     layers_v_f32: Arc<Vec<Vec<f32>>>,
     raw_mongrel_kv_bytes: Arc<Vec<u8>>,
     raw_mongrel_kv_sha256: String,
+    manifest_chunk_spans: Vec<MongrelKvChunkSpan>,
+    byte_token_map: Vec<(usize, usize)>,
+    chunk_spans: Vec<MongrelKvChunkSpan>,
+    rank0_chunk_id: Option<String>,
 }
 
 impl CachedDecodedKv {
+    fn matches_manifest_span_metadata(&self, manifest: &MemoryPageManifest) -> bool {
+        self.manifest_chunk_spans == manifest.chunk_spans
+            && self.rank0_chunk_id == manifest.rank0_chunk_id
+            && self.byte_token_map == manifest.byte_token_map
+    }
+
     fn estimate_bytes(layers_k: &[Vec<f32>], layers_v: &[Vec<f32>], raw_bytes_len: usize) -> usize {
         let k_el: usize = layers_k.iter().map(Vec::len).sum();
         let v_el: usize = layers_v.iter().map(Vec::len).sum();
@@ -4212,6 +4867,7 @@ impl MongrelKvPageSession {
         let mut out_v_f32: Vec<Vec<f32>> = vec![Vec::new(); n_layers];
         let mut out_sources = Vec::new();
         let mut out_source_pks = Vec::new();
+        let mut out_chunk_spans = Vec::new();
         let mut token_offset = 0u32;
         let mut rope_rebase_ms = 0.0f64;
         let mut min_policy_gen = u64::MAX;
@@ -4287,7 +4943,42 @@ impl MongrelKvPageSession {
                 max_valid_from = max_valid_from.max(src.valid_from_ts);
                 min_valid_to = min_valid_to.min(src.valid_to_ts);
             }
+            if !page.chunk_spans.is_empty() {
+                for sp in &page.chunk_spans {
+                    let st = token_offset.checked_add(sp.start).ok_or_else(|| {
+                        MindfallError::Validation(
+                            "compose_superpage chunk span start overflow".into(),
+                        )
+                    })?;
+                    let en = token_offset.checked_add(sp.end).ok_or_else(|| {
+                        MindfallError::Validation(
+                            "compose_superpage chunk span end overflow".into(),
+                        )
+                    })?;
+                    out_chunk_spans.push(MongrelKvChunkSpan {
+                        id: sp.id.clone(),
+                        start: st,
+                        end: en,
+                    });
+                }
+            } else {
+                for src in &page.sources {
+                    if src.memory_id >= 0 {
+                        let st = token_offset.saturating_add(src.token_start);
+                        let en = st.saturating_add(src.token_len);
+                        out_chunk_spans.push(MongrelKvChunkSpan {
+                            id: src.memory_id.to_string(),
+                            start: st,
+                            end: en,
+                        });
+                    }
+                }
+            }
             token_offset = token_offset.saturating_add(page.n_tokens);
+        }
+        if !out_chunk_spans.is_empty() && out_chunk_spans.len() <= MAX_MONGREL_KV_ATTN_SCULPT_CHUNKS
+        {
+            validate_mongrel_kv_chunk_spans(&out_chunk_spans, total_tokens)?;
         }
 
         if max_valid_from > min_valid_to {
@@ -4349,6 +5040,8 @@ impl MongrelKvPageSession {
             is_mixed_v2: true,
             sources: out_sources,
             source_prefix_keys: out_source_pks,
+            chunk_spans: out_chunk_spans,
+            rank0_chunk_id: None,
             _sealed: (),
         })
     }
@@ -4546,6 +5239,7 @@ impl MongrelKvPageSession {
                             && c.cached_pos_offset == cached_pos_offset
                             && c.target_pos_offset == target_pos_offset
                             && c.scope == expected_scope
+                            && c.matches_manifest_span_metadata(&manifest)
                             && match expected_quant {
                                 ExpectedPageQuant::MixedV2 => {
                                     c.format_version == Some(MONGREL_KV_VERSION_V2)
@@ -4590,6 +5284,7 @@ impl MongrelKvPageSession {
                                 && c.cached_pos_offset == cached_pos_offset
                                 && c.target_pos_offset == target_pos_offset
                                 && c.scope == expected_scope
+                                && c.matches_manifest_span_metadata(&manifest)
                         })
                     {
                         self.lru_seq = self.lru_seq.saturating_add(1);
@@ -4643,6 +5338,8 @@ impl MongrelKvPageSession {
                                 token_len: cached.n_tokens,
                             }],
                             source_prefix_keys: vec![pk],
+                            chunk_spans: cached.chunk_spans.clone(),
+                            rank0_chunk_id: cached.rank0_chunk_id.clone(),
                             _sealed: (),
                         });
                     }
@@ -4738,6 +5435,7 @@ impl MongrelKvPageSession {
                         && c.cached_pos_offset == cached_pos_offset
                         && c.target_pos_offset == target_pos_offset
                         && c.scope == expected_scope
+                        && c.matches_manifest_span_metadata(&manifest)
                 });
                 if is_exact_cached {
                     self.lru_seq = self.lru_seq.saturating_add(1);
@@ -4784,6 +5482,8 @@ impl MongrelKvPageSession {
                             token_len: cached.n_tokens,
                         }],
                         source_prefix_keys: vec![prefix_key],
+                        chunk_spans: cached.chunk_spans.clone(),
+                        rank0_chunk_id: cached.rank0_chunk_id.clone(),
                         _sealed: (),
                     });
                 }
@@ -4883,6 +5583,24 @@ impl MongrelKvPageSession {
         let layers_v_arc = Arc::new(layers_v_f32);
         let raw_mongrel_kv_sha256 = sha256_bytes_hex(&lat_bytes);
         let raw_mongrel_kv_arc = Arc::new(lat_bytes);
+        let resolved_chunk_spans = if !manifest.chunk_spans.is_empty() {
+            manifest.chunk_spans.clone()
+        } else if !manifest.byte_token_map.is_empty() {
+            if let Ok(raw_str) = std::str::from_utf8(&raw_bytes) {
+                compute_mem_chunk_token_spans_from_offsets(
+                    raw_str,
+                    0,
+                    &manifest.byte_token_map,
+                    meta.n_tokens,
+                )?
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let resolved_rank0_chunk_id = manifest.rank0_chunk_id.clone();
+
         self.evict_decoded_lru_to_cap(decoded_bytes);
         self.lru_seq = self.lru_seq.saturating_add(1);
         self.decoded_cache.insert(
@@ -4916,6 +5634,10 @@ impl MongrelKvPageSession {
                 layers_v_f32: Arc::clone(&layers_v_arc),
                 raw_mongrel_kv_bytes: Arc::clone(&raw_mongrel_kv_arc),
                 raw_mongrel_kv_sha256: raw_mongrel_kv_sha256.clone(),
+                manifest_chunk_spans: manifest.chunk_spans.clone(),
+                byte_token_map: manifest.byte_token_map.clone(),
+                chunk_spans: resolved_chunk_spans.clone(),
+                rank0_chunk_id: resolved_rank0_chunk_id.clone(),
             },
         );
         self.decoded_cache_bytes = self.decoded_cache_bytes.saturating_add(decoded_bytes);
@@ -4957,6 +5679,8 @@ impl MongrelKvPageSession {
                 token_len: meta.n_tokens,
             }],
             source_prefix_keys: vec![prefix_key],
+            chunk_spans: resolved_chunk_spans,
+            rank0_chunk_id: resolved_rank0_chunk_id,
             _sealed: (),
         })
     }
@@ -7536,5 +8260,630 @@ mod hybrid_composite_tests {
             .is_empty());
         let loaded = ps.load_composite_index().unwrap();
         assert!(loaded.is_stale("hs_qwen4_reconcile"));
+    }
+
+    #[test]
+    fn p10b_preset_and_config_validation_fail_closed() {
+        let off = MongrelKvAttnSculptConfig::off();
+        assert!(!off.is_active());
+        off.validate().unwrap();
+        assert_eq!(MongrelKvAttnSculptConfig::from_preset("off").unwrap(), None);
+        assert_eq!(
+            MongrelKvAttnSculptConfig::from_preset("NONE").unwrap(),
+            None
+        );
+
+        let p10b = MongrelKvAttnSculptConfig::p10b();
+        assert!(p10b.is_active());
+        p10b.validate().unwrap();
+        assert_eq!(p10b.rank0_attn_bias, 0.5);
+        assert_eq!(p10b.rank0_head_ramp, 1.2);
+        assert_eq!(p10b.head_ramp_tokens, 128);
+        assert_eq!(p10b.slot0_damp, 0.0);
+        assert_eq!(p10b.other_damp, 0.0);
+        assert_eq!(p10b.cite_lock_head_ramp, 1.5);
+        assert_eq!(p10b.cite_lock_noncite_damp, -1.0);
+        assert_eq!(p10b.cite_lock_max_tokens, 48);
+        assert_eq!(p10b.decode_pos_shift, 1024);
+        assert_eq!(
+            MongrelKvAttnSculptConfig::from_preset("p10b").unwrap(),
+            Some(p10b.clone())
+        );
+        assert!(MongrelKvAttnSculptConfig::from_preset("p09").is_err());
+
+        for bad in [
+            MongrelKvAttnSculptConfig {
+                rank0_attn_bias: f32::NAN,
+                ..p10b.clone()
+            },
+            MongrelKvAttnSculptConfig {
+                cite_lock_noncite_damp: f32::NEG_INFINITY,
+                ..p10b.clone()
+            },
+            MongrelKvAttnSculptConfig {
+                rank0_head_ramp: 64.5,
+                ..p10b.clone()
+            },
+            MongrelKvAttnSculptConfig {
+                head_ramp_tokens: 0,
+                ..p10b.clone()
+            },
+            MongrelKvAttnSculptConfig {
+                head_ramp_tokens: 4097,
+                ..p10b.clone()
+            },
+            MongrelKvAttnSculptConfig {
+                cite_lock_max_tokens: 0,
+                ..p10b.clone()
+            },
+            MongrelKvAttnSculptConfig {
+                cite_lock_max_tokens: 513,
+                ..p10b.clone()
+            },
+        ] {
+            assert!(
+                bad.validate().is_err(),
+                "expected validation failure: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn chunk_spans_validation_and_request_wire_schema_fail_closed() {
+        let p10b = MongrelKvAttnSculptConfig::p10b();
+        let spans = vec![
+            MongrelKvChunkSpan {
+                id: "10001".into(),
+                start: 10,
+                end: 60,
+            },
+            MongrelKvChunkSpan {
+                id: "59520".into(),
+                start: 60,
+                end: 120,
+            },
+            // Duplicate non-overlapping chunk ID is explicitly allowed (#398 item 6).
+            MongrelKvChunkSpan {
+                id: "59520".into(),
+                start: 120,
+                end: 140,
+            },
+        ];
+        let req = MongrelKvAttnSculptRequest::from_config_and_spans(
+            &p10b,
+            Some("59520".into()),
+            spans.clone(),
+            160,
+        )
+        .unwrap();
+        assert_eq!(req.rank0_span(), Some((60, 120)));
+
+        // Verify exact wire JSON schema matches #394 with zero unknown keys.
+        let v = serde_json::to_value(&req).unwrap();
+        let obj = v.as_object().unwrap();
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "chunk_spans",
+                "cite_lock_head_ramp",
+                "cite_lock_max_tokens",
+                "cite_lock_noncite_damp",
+                "decode_pos_shift",
+                "head_ramp_tokens",
+                "other_damp",
+                "rank0_attn_bias",
+                "rank0_head_ramp",
+                "rank0_id",
+                "slot0_damp",
+            ]
+        );
+        assert!(obj.get("rank0_span").is_none());
+
+        // Fail closed on OOB end > n_doc_tokens.
+        assert!(MongrelKvAttnSculptRequest::from_config_and_spans(
+            &p10b,
+            Some("59520".into()),
+            spans.clone(),
+            139
+        )
+        .is_err());
+        // Fail closed on zero n_doc_tokens.
+        assert!(MongrelKvAttnSculptRequest::from_config_and_spans(
+            &p10b,
+            Some("59520".into()),
+            spans.clone(),
+            0
+        )
+        .is_err());
+        // Fail closed on inverted / zero-length span.
+        assert!(validate_mongrel_kv_chunk_spans(
+            &[MongrelKvChunkSpan {
+                id: "1".into(),
+                start: 10,
+                end: 10,
+            }],
+            20
+        )
+        .is_err());
+        assert!(validate_mongrel_kv_chunk_spans(
+            &[MongrelKvChunkSpan {
+                id: "1".into(),
+                start: 12,
+                end: 10,
+            }],
+            20
+        )
+        .is_err());
+        // Fail closed on overlapping spans (even if passed unsorted).
+        assert!(validate_mongrel_kv_chunk_spans(
+            &[
+                MongrelKvChunkSpan {
+                    id: "2".into(),
+                    start: 15,
+                    end: 30,
+                },
+                MongrelKvChunkSpan {
+                    id: "1".into(),
+                    start: 10,
+                    end: 16,
+                },
+            ],
+            40
+        )
+        .is_err());
+        // Fail closed on > 64 spans.
+        let too_many: Vec<MongrelKvChunkSpan> = (0..65u32)
+            .map(|i| MongrelKvChunkSpan {
+                id: (i + 1).to_string(),
+                start: i * 2,
+                end: i * 2 + 1,
+            })
+            .collect();
+        assert!(validate_mongrel_kv_chunk_spans(&too_many, 200).is_err());
+        // Fail closed on non-digit / empty / >32-char IDs.
+        assert!(validate_mongrel_kv_chunk_id("").is_err());
+        assert!(validate_mongrel_kv_chunk_id("mem1").is_err());
+        assert!(validate_mongrel_kv_chunk_id(&"9".repeat(33)).is_err());
+        // Fail closed when rank0_id is absent from chunk_spans.
+        assert!(MongrelKvAttnSculptRequest::from_config_and_spans(
+            &p10b,
+            Some("99999".into()),
+            spans.clone(),
+            160
+        )
+        .is_err());
+        // Fail closed when rank0_id is None but rank0_attn_bias / rank0_head_ramp is non-zero (#398 item 6).
+        assert!(
+            MongrelKvAttnSculptRequest::from_config_and_spans(&p10b, None, spans.clone(), 160)
+                .is_err()
+        );
+        // Allowed when rank0_id is None and only decode_pos_shift / cite-lock is active.
+        let rope_only = MongrelKvAttnSculptConfig {
+            decode_pos_shift: 1024,
+            cite_lock_head_ramp: 1.5,
+            cite_lock_noncite_damp: -1.0,
+            ..MongrelKvAttnSculptConfig::off()
+        };
+        let req_no_r0 =
+            MongrelKvAttnSculptRequest::from_config_and_spans(&rope_only, None, spans, 160)
+                .unwrap();
+        assert!(serde_json::to_value(&req_no_r0)
+            .unwrap()
+            .get("rank0_id")
+            .is_none());
+    }
+
+    #[test]
+    fn extract_and_compute_mem_chunk_token_spans_and_parsers() {
+        let prefix = "<|turn>user\nContext:\n";
+        let doc =
+            "[mem:10001 kind=\"code\"]alpha[/mem:10001]\n[mem:59520 kind=\"code\"]beta[/mem:59520]";
+        let full = format!("{prefix}{doc}\n");
+        let bspans = extract_mem_chunk_byte_spans(doc);
+        assert_eq!(bspans.len(), 2);
+        assert_eq!(bspans[0].2, "10001");
+        assert_eq!(bspans[1].2, "59520");
+        assert_eq!(
+            &doc[bspans[0].0..bspans[0].1],
+            "[mem:10001 kind=\"code\"]alpha[/mem:10001]"
+        );
+
+        // Tokenize 1 byte per token plus leading (0, 0) BOS token.
+        let mut offsets = vec![(0usize, 0usize)];
+        for i in 0..full.len() {
+            offsets.push((i, i + 1));
+        }
+        let n_doc_tokens = offsets.len() as u32;
+        let tspans =
+            compute_mem_chunk_token_spans_from_offsets(doc, prefix.len(), &offsets, n_doc_tokens)
+                .unwrap();
+        assert_eq!(tspans.len(), 2);
+        assert_eq!(tspans[0].id, "10001");
+        assert_eq!(tspans[0].start as usize, 1 + prefix.len() + bspans[0].0);
+        assert_eq!(tspans[0].end as usize, 1 + prefix.len() + bspans[0].1);
+        assert_eq!(tspans[1].id, "59520");
+        assert_eq!(tspans[1].start as usize, 1 + prefix.len() + bspans[1].0);
+        assert_eq!(tspans[1].end as usize, 1 + prefix.len() + bspans[1].1);
+
+        // Plain [mem:ID] fallback without closing tags.
+        let plain_doc = "[mem:7] hello world [mem:8] goodbye";
+        let pb = extract_mem_chunk_byte_spans(plain_doc);
+        assert_eq!(pb.len(), 2);
+        assert_eq!(pb[0].2, "7");
+        assert_eq!(pb[1].2, "8");
+        assert_eq!(pb[0].1, pb[1].0);
+        assert_eq!(pb[1].1, plain_doc.len());
+
+        // CSV & JSON parsers.
+        let csv_spans = parse_mongrel_kv_chunk_spans_csv("10001:45:557, 59520:3598:4110").unwrap();
+        assert_eq!(csv_spans.len(), 2);
+        assert_eq!(csv_spans[1].id, "59520");
+        assert_eq!((csv_spans[1].start, csv_spans[1].end), (3598, 4110));
+        assert!(parse_mongrel_kv_chunk_spans_csv("10001:10:10").is_err());
+
+        let (js_spans, js_r0) = parse_mongrel_kv_chunk_spans_json(
+            r#"{"chunk_spans":[{"id":"10001","start":45,"end":557},{"id":"59520","start":3598,"end":4110}],"rank0_id":"59520"}"#,
+        )
+        .unwrap();
+        assert_eq!(js_spans, csv_spans);
+        assert_eq!(js_r0.as_deref(), Some("59520"));
+        assert!(parse_mongrel_kv_chunk_spans_json(r#"{"chunk_spans":[],"bogus":1}"#).is_err());
+    }
+
+    #[test]
+    fn superpage_propagates_chunk_spans_and_u_shape_rank0_span() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryPageStore::open(dir.path()).unwrap();
+        let scope = MongrelKvScope::Fa5To23GlobalOnly;
+        let geom = BoltKvGeometry::nemotron_bolt_e4b();
+        let n_tokens = 4u32;
+
+        let make_page = |mem_id: i64, pref: &str, seed: f32| {
+            let mut layers = Vec::new();
+            for &lid in scope.layer_ids() {
+                let n_el = n_tokens as usize * geom.global_nkv * geom.global_head_dim;
+                let k: Vec<f32> = (0..n_el).map(|i| ((i % 7) as f32 - 3.0) * seed).collect();
+                let v: Vec<f32> = (0..n_el).map(|i| ((i % 5) as f32 - 2.0) * seed).collect();
+                let q = if lid == 23 {
+                    KvQuantKind::Int8Group32
+                } else {
+                    KvQuantKind::Int4Group32
+                };
+                let (k_data, k_scales_f16) = quantize_tensor_to_mongrel_kv(&k, q).unwrap();
+                let (v_data, v_scales_f16) = quantize_tensor_to_mongrel_kv(&v, q).unwrap();
+                layers.push(MongrelKvLayerBlob {
+                    layer_id: lid,
+                    head_dim: geom.global_head_dim as u16,
+                    is_global: true,
+                    quant: Some(q),
+                    k_data,
+                    v_data,
+                    k_scales_f16,
+                    v_scales_f16,
+                });
+            }
+            let wire = encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+                scope,
+                quant: KvQuantKind::Bf16,
+                group_size: 0,
+                n_tokens,
+                n_kv_heads: geom.global_nkv as u16,
+                is_mixed_v2: true,
+                layers,
+            })
+            .unwrap();
+            let raw = format!("[mem:{mem_id}] content {mem_id} [/mem:{mem_id}]").into_bytes();
+            let manifest = MemoryPageManifest {
+                memory_id: mem_id,
+                revision_id: 1,
+                parent_id: None,
+                lineage_id: mem_id,
+                principal_scope: (1, 1),
+                policy_generation: 1,
+                transaction_generation: 1,
+                valid_from_ts: 1,
+                valid_to_ts: 1_000_000,
+                content_hash: sha256_bytes_hex(&raw),
+                source_byte_ranges: vec![(0, raw.len())],
+                tokenizer_fingerprint: "tok-sp".into(),
+                token_ids: vec![1, 2, 3, 4],
+                byte_token_map: vec![],
+                embedder_fingerprint: "emb-sp".into(),
+                representation_kind: "mongrel_kv".into(),
+                model_fingerprint: "bolt-sp".into(),
+                adapter_fingerprint: None,
+                layer_set: scope.layer_ids().to_vec(),
+                shape: vec![4, n_tokens as usize, geom.global_nkv],
+                dtype: "mixed_v2".into(),
+                quantization: "mixed_v2".into(),
+                position_contract: "abs_rope_sw512".into(),
+                payload_reference: pref.into(),
+                checksum: compute_combined_checksum(&raw, Some(&wire)),
+                manifest_hmac_hex: None,
+                ..Default::default()
+            };
+            store
+                .stage_and_publish(
+                    &manifest,
+                    &PagePayload {
+                        raw_bytes: raw,
+                        latent_blob: Some(wire),
+                    },
+                )
+                .unwrap();
+        };
+
+        make_page(10, "sp_m10", 0.05);
+        make_page(20, "sp_m20", 0.06);
+        make_page(30, "sp_m30", 0.07);
+
+        let mut sess = MongrelKvPageSession::new(
+            WorkingSetBudget {
+                max_bytes: 32 * 1024 * 1024,
+                max_entries: 16,
+            },
+            128,
+            1_000_000.0,
+        );
+        let prep = |s: &mut MongrelKvPageSession, pref: &str| {
+            s.prepare_page(
+                &store,
+                pref,
+                1,
+                1,
+                1,
+                1,
+                100,
+                "tok-sp",
+                "bolt-sp",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+            )
+            .unwrap()
+        };
+        let p10 = prep(&mut sess, "sp_m10");
+        let p20 = prep(&mut sess, "sp_m20");
+        let p30 = prep(&mut sess, "sp_m30");
+
+        // U-shape ordering for [p10 (rank0), p20 (rank1), p30 (rank2)] -> [p20, p30, p10].
+        let ordered =
+            crate::protocol::reorder_hits(&[p10, p20, p30], crate::protocol::HitPackOrder::UShape);
+        let superpage = sess
+            .compose_superpage(&ordered, 64)
+            .unwrap()
+            .with_rank0_chunk_id(Some("10".into()))
+            .unwrap();
+        let spans = superpage.resolved_chunk_spans().unwrap();
+        assert_eq!(
+            spans,
+            vec![
+                MongrelKvChunkSpan {
+                    id: "20".into(),
+                    start: 0,
+                    end: 4
+                },
+                MongrelKvChunkSpan {
+                    id: "30".into(),
+                    start: 4,
+                    end: 8
+                },
+                MongrelKvChunkSpan {
+                    id: "10".into(),
+                    start: 8,
+                    end: 12
+                },
+            ]
+        );
+        assert_eq!(superpage.resolved_rank0_id().as_deref(), Some("10"));
+        assert_eq!(superpage.rank0_span(), Some((8, 12)));
+    }
+
+    #[test]
+    fn prepare_page_invalidates_warm_cache_on_span_or_byte_token_map_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryPageStore::open(dir.path()).unwrap();
+        let scope = MongrelKvScope::Fa5To23GlobalOnly;
+        let geom = BoltKvGeometry::nemotron_bolt_e4b();
+        let n_tokens = 8u32;
+
+        let mut layers = Vec::new();
+        for &lid in scope.layer_ids() {
+            let n_el = n_tokens as usize * geom.global_nkv * geom.global_head_dim;
+            let k: Vec<f32> = vec![0.05; n_el];
+            let v: Vec<f32> = vec![0.05; n_el];
+            let (k_data, k_scales_f16) =
+                quantize_tensor_to_mongrel_kv(&k, KvQuantKind::Int8Group32).unwrap();
+            let (v_data, v_scales_f16) =
+                quantize_tensor_to_mongrel_kv(&v, KvQuantKind::Int8Group32).unwrap();
+            layers.push(MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim: geom.global_head_dim as u16,
+                is_global: true,
+                quant: Some(KvQuantKind::Int8Group32),
+                k_data,
+                v_data,
+                k_scales_f16,
+                v_scales_f16,
+            });
+        }
+        let wire = encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+            scope,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens,
+            n_kv_heads: geom.global_nkv as u16,
+            is_mixed_v2: true,
+            layers,
+        })
+        .unwrap();
+        let raw_text = "[mem:10]aaaa[/mem:10][mem:20]bbbb[/mem:20]";
+        let raw = raw_text.as_bytes().to_vec();
+        let mid = raw_text.find("[mem:20]").unwrap();
+
+        let mut manifest = MemoryPageManifest {
+            memory_id: 10,
+            revision_id: 1,
+            parent_id: None,
+            lineage_id: 10,
+            principal_scope: (1, 1),
+            policy_generation: 1,
+            transaction_generation: 1,
+            valid_from_ts: 1,
+            valid_to_ts: 1_000_000,
+            content_hash: sha256_bytes_hex(&raw),
+            source_byte_ranges: vec![(0, raw.len())],
+            tokenizer_fingerprint: "tok-span-cache".into(),
+            token_ids: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            // 4 tokens for chunk 10, 4 tokens for chunk 20.
+            byte_token_map: vec![
+                (0, 5),
+                (5, 10),
+                (10, 15),
+                (15, mid),
+                (mid, mid + 5),
+                (mid + 5, mid + 10),
+                (mid + 10, mid + 15),
+                (mid + 15, raw.len()),
+            ],
+            embedder_fingerprint: "emb-span-cache".into(),
+            representation_kind: "mongrel_kv".into(),
+            model_fingerprint: "bolt-span-cache".into(),
+            adapter_fingerprint: None,
+            layer_set: scope.layer_ids().to_vec(),
+            shape: vec![4, n_tokens as usize, geom.global_nkv],
+            dtype: "mixed_v2".into(),
+            quantization: "mixed_v2".into(),
+            position_contract: "abs_rope_sw512".into(),
+            payload_reference: "span_cache_p1".into(),
+            checksum: compute_combined_checksum(&raw, Some(&wire)),
+            manifest_hmac_hex: None,
+            ..Default::default()
+        };
+        store
+            .stage_and_publish(
+                &manifest,
+                &PagePayload {
+                    raw_bytes: raw.clone(),
+                    latent_blob: Some(wire.clone()),
+                },
+            )
+            .unwrap();
+
+        let mut sess = MongrelKvPageSession::new(
+            WorkingSetBudget {
+                max_bytes: 32 * 1024 * 1024,
+                max_entries: 16,
+            },
+            128,
+            1_000_000.0,
+        );
+        let prep = |s: &mut MongrelKvPageSession, mode: CacheVerificationMode| {
+            s.set_verification_mode(mode);
+            s.prepare_page(
+                &store,
+                "span_cache_p1",
+                1,
+                1,
+                1,
+                1,
+                100,
+                "tok-span-cache",
+                "bolt-span-cache",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+            )
+            .unwrap()
+        };
+
+        let p1 = prep(&mut sess, CacheVerificationMode::StrictDiskHash);
+        assert!(!p1.cache_hit);
+        assert_eq!(
+            p1.resolved_chunk_spans().unwrap(),
+            vec![
+                MongrelKvChunkSpan {
+                    id: "10".into(),
+                    start: 0,
+                    end: 4
+                },
+                MongrelKvChunkSpan {
+                    id: "20".into(),
+                    start: 4,
+                    end: 8
+                },
+            ]
+        );
+        // Identical manifest hits warm cache in SessionPinnedTrusted.
+        let p2 = prep(&mut sess, CacheVerificationMode::SessionPinnedTrusted);
+        assert!(p2.cache_hit);
+        assert_eq!(p2.chunk_spans(), p1.chunk_spans());
+
+        // Mutate byte_token_map on disk (2 tokens for chunk 10, 6 tokens for chunk 20)
+        // WITHOUT changing .raw/.lat files -> BOTH SessionPinnedTrusted & StrictDiskHash must miss & re-extract!
+        manifest.byte_token_map = vec![
+            (0, 10),
+            (10, mid),
+            (mid, mid + 3),
+            (mid + 3, mid + 6),
+            (mid + 6, mid + 9),
+            (mid + 9, mid + 12),
+            (mid + 12, mid + 15),
+            (mid + 15, raw.len()),
+        ];
+        let man_path = dir.path().join("span_cache_p1.manifest.json");
+        fs::write(&man_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        let p3 = prep(&mut sess, CacheVerificationMode::SessionPinnedTrusted);
+        assert!(
+            !p3.cache_hit,
+            "SessionPinnedTrusted must miss on byte_token_map edit"
+        );
+        assert_eq!(
+            p3.resolved_chunk_spans().unwrap(),
+            vec![
+                MongrelKvChunkSpan {
+                    id: "10".into(),
+                    start: 0,
+                    end: 2
+                },
+                MongrelKvChunkSpan {
+                    id: "20".into(),
+                    start: 2,
+                    end: 8
+                },
+            ]
+        );
+
+        // Mutate explicit chunk_spans & rank0_chunk_id -> StrictDiskHash must miss & reflect new spans!
+        manifest.chunk_spans = vec![
+            MongrelKvChunkSpan {
+                id: "10".into(),
+                start: 1,
+                end: 5,
+            },
+            MongrelKvChunkSpan {
+                id: "20".into(),
+                start: 5,
+                end: 8,
+            },
+        ];
+        manifest.rank0_chunk_id = Some("20".into());
+        fs::write(&man_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        let p4 = prep(&mut sess, CacheVerificationMode::StrictDiskHash);
+        assert!(
+            !p4.cache_hit,
+            "StrictDiskHash must miss on chunk_spans/rank0 edit"
+        );
+        assert_eq!(p4.resolved_chunk_spans().unwrap(), manifest.chunk_spans);
+        assert_eq!(p4.resolved_rank0_id().as_deref(), Some("20"));
+        assert_eq!(p4.rank0_span(), Some((5, 8)));
     }
 }

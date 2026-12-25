@@ -1690,6 +1690,7 @@ fn test_audit_sanitize_final_answer_tag_boundary_and_provenance_budget() {
         pipeline_overlap: None,
         alias_map: std::collections::BTreeMap::new(),
         kv_telemetry: None,
+        kv_attn_sculpt: None,
         finish_reason: "stop".into(),
     };
     let prov = format_turn_provenance(&fake_out).expect("provenance");
@@ -7490,6 +7491,7 @@ fn llama_server_backend_uses_props_and_clean_openai_payload() {
             "tenant_id",
             "mongrel_kv_page_handle",
             "mongrel_kv_v2_b64",
+            "mongrel_kv_attn_sculpt",
             "literal_hints",
             "lora_scale",
         ] {
@@ -9560,6 +9562,8 @@ fn s3_authorization_validation_and_security_guards_fail_closed() {
         system_prompt_sha256: Some(mindfall::memory_page::sha256_bytes_hex(
             S3_SYS_PROMPT.as_bytes(),
         )),
+        chunk_spans: Vec::new(),
+        rank0_chunk_id: None,
     };
     qwen_dir
         .stage_and_publish(
@@ -10108,4 +10112,793 @@ fn s3_cli_capture_enforces_the_context_budget_gate() {
         refs.is_empty(),
         "an over-budget capture must never publish: {refs:?}"
     );
+}
+
+#[test]
+fn tripi_server_p10b_attn_sculpt_chat_and_completions_exact_json_and_off_omits() {
+    use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
+    use mindfall::memory_page::{
+        compute_combined_checksum, encode_mongrel_kv_blob_v2, quantize_tensor_to_mongrel_kv,
+        sha256_bytes_hex, ExpectedPageQuant, KvQuantKind, MemoryPageManifest, MemoryPageStore,
+        MongrelKvAttnSculptConfig, MongrelKvChunkSpan, MongrelKvLayerBlob, MongrelKvPageBlob,
+        MongrelKvPageSession, PagePayload,
+    };
+    use mindfall::protocol::HitPackOrder;
+    use mindfall::schema::VALID_OPEN_END;
+    use mindfall::store::MemoryInput;
+    use mindfall::tokenizer::encode_boosted_sparse_terms;
+    use mindfall::working_set::WorkingSetBudget;
+    use std::sync::{Arc as StdArc, Mutex};
+    use std::time::Duration;
+
+    let tmp_db = tempdir().unwrap();
+    let store = StdArc::new(MindfallStore::create(tmp_db.path(), 64).unwrap());
+    for (id, body) in [
+        (10i64, "primary target symbol COBALT_ALPHA on port 9473"),
+        (20i64, "decoy sibling record COBALT_DECOY on port 8001"),
+    ] {
+        store
+            .insert_memory(&MemoryInput {
+                id,
+                tenant_id: 7,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "code".into(),
+                origin_lineage_id: id,
+                symbol_path: format!("src/mod_{id}.rs"),
+                content: body.into(),
+                dense_vec: None,
+                sparse_terms: encode_boosted_sparse_terms(body, 2.0),
+                valid_from_ts: 100,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 100,
+                superseded_by: None,
+                trust_ring: Default::default(),
+            })
+            .unwrap();
+    }
+
+    let tmp_pages = tempdir().unwrap();
+    let page_store = MemoryPageStore::open(tmp_pages.path()).unwrap();
+    let scope = MongrelKvScope::Fa5To23GlobalOnly;
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    let n_tokens = 4u32;
+    let publish_page = |mem_id: i64, pref: &str, scale: f32| {
+        let mut layers = Vec::new();
+        for &lid in scope.layer_ids() {
+            let n_el = n_tokens as usize * geom.global_nkv * geom.global_head_dim;
+            let k: Vec<f32> = (0..n_el).map(|i| ((i % 7) as f32 - 3.0) * scale).collect();
+            let v: Vec<f32> = (0..n_el).map(|i| ((i % 5) as f32 - 2.0) * scale).collect();
+            let q = if lid == 23 {
+                KvQuantKind::Int8Group32
+            } else {
+                KvQuantKind::Int4Group32
+            };
+            let (k_data, k_scales_f16) = quantize_tensor_to_mongrel_kv(&k, q).unwrap();
+            let (v_data, v_scales_f16) = quantize_tensor_to_mongrel_kv(&v, q).unwrap();
+            layers.push(MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim: geom.global_head_dim as u16,
+                is_global: true,
+                quant: Some(q),
+                k_data,
+                v_data,
+                k_scales_f16,
+                v_scales_f16,
+            });
+        }
+        let wire = encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+            scope,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens,
+            n_kv_heads: geom.global_nkv as u16,
+            is_mixed_v2: true,
+            layers,
+        })
+        .unwrap();
+        let raw = format!("[mem:{mem_id}] page {mem_id} [/mem:{mem_id}]").into_bytes();
+        let man = MemoryPageManifest {
+            memory_id: mem_id,
+            revision_id: 1,
+            parent_id: None,
+            lineage_id: mem_id,
+            principal_scope: (7, 1),
+            policy_generation: 1,
+            transaction_generation: 1,
+            valid_from_ts: 100,
+            valid_to_ts: VALID_OPEN_END,
+            content_hash: sha256_bytes_hex(&raw),
+            source_byte_ranges: vec![(0, raw.len())],
+            tokenizer_fingerprint: "tok-p10b".into(),
+            token_ids: vec![1, 2, 3, 4],
+            byte_token_map: vec![],
+            embedder_fingerprint: "emb-p10b".into(),
+            representation_kind: "mongrel_kv".into(),
+            model_fingerprint: "bolt-p10b".into(),
+            adapter_fingerprint: None,
+            layer_set: scope.layer_ids().to_vec(),
+            shape: vec![4, n_tokens as usize, geom.global_nkv],
+            dtype: "mixed_v2".into(),
+            quantization: "mixed_v2".into(),
+            position_contract: "abs_rope_sw512".into(),
+            payload_reference: pref.into(),
+            checksum: compute_combined_checksum(&raw, Some(&wire)),
+            manifest_hmac_hex: None,
+            ..Default::default()
+        };
+        page_store
+            .stage_and_publish(
+                &man,
+                &PagePayload {
+                    raw_bytes: raw,
+                    latent_blob: Some(wire),
+                },
+            )
+            .unwrap();
+    };
+    publish_page(10, "p10b_m10", 0.05);
+    publish_page(20, "p10b_m20", 0.06);
+
+    let kv_session = StdArc::new(Mutex::new(MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 32 * 1024 * 1024,
+            max_entries: 16,
+        },
+        128,
+        1_000_000.0,
+    )));
+    let superpage = {
+        let mut sess = kv_session.lock().unwrap();
+        let p10 = sess
+            .prepare_page(
+                &page_store,
+                "p10b_m10",
+                7,
+                1,
+                1,
+                1,
+                200,
+                "tok-p10b",
+                "bolt-p10b",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+            )
+            .unwrap();
+        let p20 = sess
+            .prepare_page(
+                &page_store,
+                "p10b_m20",
+                7,
+                1,
+                1,
+                1,
+                200,
+                "tok-p10b",
+                "bolt-p10b",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+            )
+            .unwrap();
+        // UShape puts rank-0 (p10) in last slot [4..8), rank-1 (p20) in Slot 0 [0..4).
+        let ordered = mindfall::protocol::reorder_hits(&[p10, p20], HitPackOrder::UShape);
+        sess.compose_superpage(&ordered, 64)
+            .unwrap()
+            .with_rank0_chunk_id(Some("10".into()))
+            .unwrap()
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let recorded: StdArc<Mutex<Vec<(String, serde_json::Value)>>> =
+        StdArc::new(Mutex::new(Vec::new()));
+    let rec_srv = StdArc::clone(&recorded);
+    let force_404_once = StdArc::new(std::sync::atomic::AtomicBool::new(false));
+    let f404_srv = StdArc::clone(&force_404_once);
+    let stop = StdArc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = StdArc::clone(&stop);
+
+    let srv = thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        while !stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let req = read_full_http_request(&mut stream);
+                    let first_line = req.lines().next().unwrap_or("").to_string();
+                    let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    if first_line.starts_with("GET /health ") {
+                        let resp_body = serde_json::json!({
+                            "status": "ok",
+                            "model": "bolt-e4b",
+                            "arch": "gemma4",
+                            "supports_mongrel_kv_v2": true,
+                            "supports_mongrel_kv_page_cache": true,
+                            "supports_mongrelkv_attn_sculpt": true
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if first_line.starts_with("POST /v1/mongrelkv/pages ") {
+                        let v: serde_json::Value = serde_json::from_str(body_part).unwrap();
+                        let handle = v["page_handle"].as_str().unwrap().to_string();
+                        let b64 = v["mongrel_kv_v2_b64"].as_str().unwrap();
+                        // Decode base64 len/sha from handle prefix isn't needed if we compute exact sha256.
+                        // Use simple RFC4648 decoder in test.
+                        let decoded = decode_test_b64(b64);
+                        let resp_body = serde_json::json!({
+                            "stored": true,
+                            "page_handle": handle,
+                            "sha256": sha256_bytes_hex(&decoded)
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else {
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(body_part).unwrap_or(serde_json::Value::Null);
+                        rec_srv
+                            .lock()
+                            .unwrap()
+                            .push((first_line.clone(), parsed.clone()));
+                        if f404_srv.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            let body404 = r#"{"error":"evicted"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body404.len(),
+                                body404
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            continue;
+                        }
+                        let has_kv = parsed.get("mongrel_kv_page_handle").is_some()
+                            || parsed.get("mongrel_kv_v2_b64").is_some();
+                        let has_sculpt = parsed.get("mongrel_kv_attn_sculpt").is_some();
+                        let mut stats = serde_json::json!({"ttft_ms": 11.0, "decode_tps": 26.0});
+                        if has_sculpt {
+                            stats["mkkv_attn_sculpt"] = serde_json::json!(true);
+                            stats["mkkv_decode_pos_shift"] = serde_json::json!(1024);
+                            stats["mkkv_cite_lock_triggered"] = serde_json::json!(true);
+                            stats["mkkv_cited_chunk_id"] = serde_json::json!("10");
+                        }
+                        let resp_body = if first_line.starts_with("POST /v1/completions ") {
+                            serde_json::json!({
+                                "mongrel_kv_injected": has_kv,
+                                "tripi_stats": stats,
+                                "choices": [{"text": "[mem:10] COBALT_ALPHA", "finish_reason": "stop"}],
+                                "usage": {"prompt_tokens": 12, "completion_tokens": 6}
+                            })
+                            .to_string()
+                        } else {
+                            serde_json::json!({
+                                "mongrel_kv_injected": has_kv,
+                                "tripi_stats": stats,
+                                "choices": [{"message": {"role": "assistant", "content": "[mem:10] COBALT_ALPHA"}, "finish_reason": "stop"}],
+                                "usage": {"prompt_tokens": 12, "completion_tokens": 6}
+                            })
+                            .to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // (1) ChatCompletions: OFF omits mongrel_kv_attn_sculpt completely.
+    let mk_rt = |ep: TriPiServerEndpoint, sculpt: Option<MongrelKvAttnSculptConfig>| {
+        let backend = TriPiBackend::new(TriPiConfig {
+            mode: TriPiMode::Server {
+                host: "127.0.0.1".into(),
+                port,
+                model_name: "bolt-e4b".into(),
+            },
+            server_endpoint: ep,
+            system_prompt: None,
+            pin_prefix: true,
+            conversation_id: Some("p10b-test".into()),
+            drafter_path: None,
+            drafter_k: None,
+            mmproj_path: None,
+            image_path: None,
+            npu_cache_path: None,
+            profile: None,
+            max_tokens_per_step: 32,
+            repeat_penalty: None,
+            effective_context_window: None,
+            extra_cli_args: Vec::new(),
+        });
+        MindfallRuntime::new(
+            StdArc::clone(&store),
+            backend,
+            None,
+            RuntimeConfig {
+                tenant_id: 7,
+                default_repo_id: 1,
+                now_ns: 200,
+                kv_attn_sculpt: sculpt,
+                ..Default::default()
+            },
+        )
+        .with_kv_page_session(Some(StdArc::clone(&kv_session)))
+    };
+
+    let mut rt_off = mk_rt(TriPiServerEndpoint::ChatCompletions, None);
+    let out_off = rt_off
+        .run_turn_with_kv_page("Which symbol?", None, Some(&superpage))
+        .unwrap();
+    assert!(out_off.kv_attn_sculpt.is_none());
+    assert_eq!(
+        rt_off
+            .backend()
+            .discovered_supports_mongrel_kv_attn_sculpt(),
+        Some(true)
+    );
+
+    // (2) ChatCompletions: p10b ON sends exact #394 JSON + surfaces telemetry; follow-up non-KV omits it.
+    let mut rt_chat = mk_rt(
+        TriPiServerEndpoint::ChatCompletions,
+        Some(MongrelKvAttnSculptConfig::p10b()),
+    );
+    let out_chat = rt_chat
+        .run_turn_with_kv_page("Which symbol?", None, Some(&superpage))
+        .unwrap();
+    let rep = out_chat.kv_attn_sculpt.as_ref().expect("sculpt report");
+    assert!(rep.requested && rep.applied);
+    assert!(rep.fallback_reason.is_none());
+    assert_eq!(rep.rank0_id.as_deref(), Some("10"));
+    assert_eq!(rep.rank0_span, Some((4, 8)));
+    assert_eq!(rep.chunk_span_count, 2);
+    assert_eq!(rep.decode_pos_shift, 1024);
+    assert_eq!(rep.cite_lock_triggered, Some(true));
+    assert_eq!(rep.cited_chunk_id.as_deref(), Some("10"));
+
+    // Plain follow-up turn without KV page must NOT leak mongrel_kv_attn_sculpt.
+    rt_chat.reset_backend().unwrap();
+    let out_plain = rt_chat.run_turn("Plain follow-up?").unwrap();
+    assert!(out_plain.kv_attn_sculpt.is_none());
+
+    // (3) Completions endpoint + 404 resident handle eviction retry preserves mongrel_kv_attn_sculpt!
+    let mut rt_comp = mk_rt(
+        TriPiServerEndpoint::Completions,
+        Some(MongrelKvAttnSculptConfig::p10b()),
+    );
+    force_404_once.store(true, std::sync::atomic::Ordering::SeqCst);
+    let out_comp = rt_comp
+        .run_turn_with_kv_page("Which symbol?", None, Some(&superpage))
+        .unwrap();
+    assert!(out_comp.kv_attn_sculpt.as_ref().is_some_and(|r| r.applied));
+
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    srv.join().unwrap();
+
+    let rec = recorded.lock().unwrap();
+    // 0: chat OFF, 1: chat ON, 2: plain follow-up, 3: completions ON (404), 4: completions ON (retry)
+    assert_eq!(rec.len(), 5, "recorded requests: {rec:?}");
+    assert!(rec[0].0.starts_with("POST /v1/chat/completions "));
+    assert!(rec[0].1.get("mongrel_kv_attn_sculpt").is_none());
+
+    assert!(rec[1].0.starts_with("POST /v1/chat/completions "));
+    let expected_sculpt = serde_json::json!({
+        "rank0_id": "10",
+        "rank0_attn_bias": 0.5f32,
+        "rank0_head_ramp": 1.2f32,
+        "head_ramp_tokens": 128,
+        "slot0_damp": 0.0f32,
+        "other_damp": 0.0f32,
+        "cite_lock_head_ramp": 1.5f32,
+        "cite_lock_noncite_damp": -1.0f32,
+        "cite_lock_max_tokens": 48,
+        "decode_pos_shift": 1024,
+        "chunk_spans": [
+            {"id": "20", "start": 0, "end": 4},
+            {"id": "10", "start": 4, "end": 8}
+        ]
+    });
+    assert_eq!(rec[1].1["mongrel_kv_attn_sculpt"], expected_sculpt);
+
+    assert!(rec[2].1.get("mongrel_kv_attn_sculpt").is_none());
+
+    assert!(rec[3].0.starts_with("POST /v1/completions "));
+    assert_eq!(rec[3].1["mongrel_kv_attn_sculpt"], expected_sculpt);
+    assert!(rec[4].0.starts_with("POST /v1/completions "));
+    assert_eq!(rec[4].1["mongrel_kv_attn_sculpt"], expected_sculpt);
+
+    // Unused import check guard
+    let _ = MongrelKvChunkSpan {
+        id: "1".into(),
+        start: 0,
+        end: 1,
+    };
+}
+
+fn decode_test_b64(input: &str) -> Vec<u8> {
+    let val = |b: u8| -> u8 {
+        match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => 0,
+        }
+    };
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let a = val(chunk[0]) as u32;
+        let b = val(chunk[1]) as u32;
+        let c = val(chunk[2]) as u32;
+        let d = val(chunk[3]) as u32;
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((n >> 16) & 0xFF) as u8);
+        if chunk[2] != b'=' {
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        if chunk[3] != b'=' {
+            out.push((n & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+#[test]
+fn tripi_server_p10b_fails_closed_without_capability_and_on_invalid_spans() {
+    use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
+    use mindfall::memory_page::{
+        compute_combined_checksum, encode_mongrel_kv_blob_v2, quantize_tensor_to_mongrel_kv,
+        sha256_bytes_hex, ExpectedPageQuant, KvQuantKind, MemoryPageManifest, MemoryPageStore,
+        MongrelKvAttnSculptConfig, MongrelKvAttnSculptRequest, MongrelKvChunkSpan,
+        MongrelKvLayerBlob, MongrelKvPageBlob, MongrelKvPageSession, PagePayload,
+    };
+    use mindfall::schema::VALID_OPEN_END;
+    use mindfall::store::MemoryInput;
+    use mindfall::tokenizer::encode_boosted_sparse_terms;
+    use mindfall::working_set::WorkingSetBudget;
+    use std::sync::{Arc as StdArc, Mutex};
+    use std::time::Duration;
+
+    let tmp_db = tempdir().unwrap();
+    let store = StdArc::new(MindfallStore::create(tmp_db.path(), 64).unwrap());
+    store
+        .insert_memory(&MemoryInput {
+            id: 1,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "doc".into(),
+            origin_lineage_id: 1,
+            symbol_path: "doc/a".into(),
+            content: "port 9473".into(),
+            dense_vec: None,
+            sparse_terms: encode_boosted_sparse_terms("port 9473", 2.0),
+            valid_from_ts: 1,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 1,
+            superseded_by: None,
+            trust_ring: Default::default(),
+        })
+        .unwrap();
+
+    let tmp_pages = tempdir().unwrap();
+    let page_store = MemoryPageStore::open(tmp_pages.path()).unwrap();
+    let scope = MongrelKvScope::Fa5To23GlobalOnly;
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    let n_tokens = 4u32;
+    let mut layers = Vec::new();
+    for &lid in scope.layer_ids() {
+        let n_el = n_tokens as usize * geom.global_nkv * geom.global_head_dim;
+        let k: Vec<f32> = vec![0.05; n_el];
+        let v: Vec<f32> = vec![0.05; n_el];
+        let (k_data, k_scales_f16) =
+            quantize_tensor_to_mongrel_kv(&k, KvQuantKind::Int8Group32).unwrap();
+        let (v_data, v_scales_f16) =
+            quantize_tensor_to_mongrel_kv(&v, KvQuantKind::Int8Group32).unwrap();
+        layers.push(MongrelKvLayerBlob {
+            layer_id: lid,
+            head_dim: geom.global_head_dim as u16,
+            is_global: true,
+            quant: Some(KvQuantKind::Int8Group32),
+            k_data,
+            v_data,
+            k_scales_f16,
+            v_scales_f16,
+        });
+    }
+    let wire = encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+        scope,
+        quant: KvQuantKind::Bf16,
+        group_size: 0,
+        n_tokens,
+        n_kv_heads: geom.global_nkv as u16,
+        is_mixed_v2: true,
+        layers,
+    })
+    .unwrap();
+    let raw = b"page body".to_vec();
+    let man = MemoryPageManifest {
+        memory_id: 1,
+        revision_id: 1,
+        parent_id: None,
+        lineage_id: 1,
+        principal_scope: (1, 1),
+        policy_generation: 1,
+        transaction_generation: 1,
+        valid_from_ts: 1,
+        valid_to_ts: VALID_OPEN_END,
+        content_hash: sha256_bytes_hex(&raw),
+        source_byte_ranges: vec![(0, raw.len())],
+        tokenizer_fingerprint: "tok-cap".into(),
+        token_ids: vec![1, 2, 3, 4],
+        byte_token_map: vec![],
+        embedder_fingerprint: "emb-cap".into(),
+        representation_kind: "mongrel_kv".into(),
+        model_fingerprint: "bolt-cap".into(),
+        adapter_fingerprint: None,
+        layer_set: scope.layer_ids().to_vec(),
+        shape: vec![4, n_tokens as usize, geom.global_nkv],
+        dtype: "mixed_v2".into(),
+        quantization: "mixed_v2".into(),
+        position_contract: "abs_rope_sw512".into(),
+        payload_reference: "cap_p1".into(),
+        checksum: compute_combined_checksum(&raw, Some(&wire)),
+        manifest_hmac_hex: None,
+        ..Default::default()
+    };
+    page_store
+        .stage_and_publish(
+            &man,
+            &PagePayload {
+                raw_bytes: raw,
+                latent_blob: Some(wire),
+            },
+        )
+        .unwrap();
+    let kv_session = StdArc::new(Mutex::new(MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 16 * 1024 * 1024,
+            max_entries: 8,
+        },
+        128,
+        1_000_000.0,
+    )));
+    let page = kv_session
+        .lock()
+        .unwrap()
+        .prepare_page(
+            &page_store,
+            "cap_p1",
+            1,
+            1,
+            1,
+            1,
+            100,
+            "tok-cap",
+            "bolt-cap",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            0,
+        )
+        .unwrap();
+
+    // Server advertises MongrelKV v2, but supports_mongrelkv_attn_sculpt: false!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let post_count = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pc_srv = StdArc::clone(&post_count);
+    let saw_sculpt_field = StdArc::new(std::sync::atomic::AtomicBool::new(false));
+    let ssf_srv = StdArc::clone(&saw_sculpt_field);
+    let stop = StdArc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = StdArc::clone(&stop);
+
+    let srv = thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        while !stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let req = read_full_http_request(&mut stream);
+                    let resp_body = if req.starts_with("GET /health ") {
+                        r#"{"status":"ok","model":"bolt","arch":"gemma4","supports_mongrel_kv_v2":true,"supports_mongrelkv_attn_sculpt":false}"#.to_string()
+                    } else {
+                        pc_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if req.contains("mongrel_kv_attn_sculpt") {
+                            ssf_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        r#"{"mongrel_kv_injected":true,"choices":[{"message":{"role":"assistant","content":"port 9473"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":4}}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mk_backend = || {
+        TriPiBackend::new(TriPiConfig {
+            mode: TriPiMode::Server {
+                host: "127.0.0.1".into(),
+                port,
+                model_name: "bolt".into(),
+            },
+            server_endpoint: TriPiServerEndpoint::ChatCompletions,
+            system_prompt: None,
+            pin_prefix: true,
+            conversation_id: Some("cap-test".into()),
+            drafter_path: None,
+            drafter_k: None,
+            mmproj_path: None,
+            image_path: None,
+            npu_cache_path: None,
+            profile: None,
+            max_tokens_per_step: 32,
+            repeat_penalty: None,
+            effective_context_window: None,
+            extra_cli_args: Vec::new(),
+        })
+    };
+
+    // (a) Default fail-closed: errors BEFORE sending any POST.
+    let mut rt_strict = MindfallRuntime::new(
+        StdArc::clone(&store),
+        mk_backend(),
+        None,
+        RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 100,
+            kv_attn_sculpt: Some(MongrelKvAttnSculptConfig::p10b()),
+            allow_kv_attn_sculpt_fallback: false,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(StdArc::clone(&kv_session)));
+    let err = rt_strict
+        .run_turn_with_kv_page("What port?", None, Some(&page))
+        .expect_err("must fail closed when server lacks supports_mongrelkv_attn_sculpt");
+    assert!(
+        err.to_string().contains("supports_mongrelkv_attn_sculpt"),
+        "{err}"
+    );
+    assert_eq!(post_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // (b) Explicit fallback allowed: succeeds WITHOUT sending mongrel_kv_attn_sculpt and reports fallback.
+    let mut rt_fb = MindfallRuntime::new(
+        StdArc::clone(&store),
+        mk_backend(),
+        None,
+        RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 100,
+            kv_attn_sculpt: Some(MongrelKvAttnSculptConfig::p10b()),
+            allow_kv_attn_sculpt_fallback: true,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(StdArc::clone(&kv_session)));
+    let out_fb = rt_fb
+        .run_turn_with_kv_page("What port?", None, Some(&page))
+        .unwrap();
+    let rep = out_fb.kv_attn_sculpt.as_ref().expect("fallback report");
+    assert!(rep.requested && !rep.applied);
+    assert_eq!(
+        rep.fallback_reason.as_deref(),
+        Some("backend_lacks_supports_mongrelkv_attn_sculpt")
+    );
+    assert_eq!(post_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(!saw_sculpt_field.load(std::sync::atomic::Ordering::SeqCst));
+
+    // (c) Invalid / OOB chunk spans and NaN knobs fail closed before any POST.
+    assert!(page
+        .clone()
+        .with_chunk_spans(
+            vec![MongrelKvChunkSpan {
+                id: "1".into(),
+                start: 0,
+                end: 5, // > n_tokens (4)
+            }],
+            Some("1".into())
+        )
+        .is_err());
+    let multi_no_r0 = page
+        .clone()
+        .with_chunk_spans(
+            vec![
+                MongrelKvChunkSpan {
+                    id: "1".into(),
+                    start: 0,
+                    end: 2,
+                },
+                MongrelKvChunkSpan {
+                    id: "2".into(),
+                    start: 2,
+                    end: 4,
+                },
+            ],
+            None,
+        )
+        .unwrap();
+    let err_no_r0 = rt_fb
+        .run_turn_with_kv_page("What port?", None, Some(&multi_no_r0))
+        .expect_err("multi-chunk page without rank0_id must fail closed under p10b");
+    assert!(err_no_r0.to_string().contains("rank0_id"), "{err_no_r0}");
+    assert_eq!(post_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let mut rt_nan = MindfallRuntime::new(
+        StdArc::clone(&store),
+        mk_backend(),
+        None,
+        RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 100,
+            kv_attn_sculpt: Some(MongrelKvAttnSculptConfig {
+                rank0_attn_bias: f32::NAN,
+                ..MongrelKvAttnSculptConfig::p10b()
+            }),
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(StdArc::clone(&kv_session)));
+    assert!(rt_nan
+        .run_turn_with_kv_page("What port?", None, Some(&page))
+        .is_err());
+    assert_eq!(post_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // (d) LlamaServer refuses set_mongrel_kv_attn_sculpt fail-closed.
+    let mut llama = TriPiBackend::llama_server(mindfall::runtime::LlamaServerConfig {
+        host: "127.0.0.1".into(),
+        port,
+        ..Default::default()
+    });
+    assert!(!llama.supports_mongrel_kv_attn_sculpt());
+    let valid_req = MongrelKvAttnSculptRequest::from_config_and_spans(
+        &MongrelKvAttnSculptConfig::p10b(),
+        Some("1".into()),
+        vec![MongrelKvChunkSpan {
+            id: "1".into(),
+            start: 0,
+            end: 4,
+        }],
+        4,
+    )
+    .unwrap();
+    assert!(llama.set_mongrel_kv_attn_sculpt(Some(valid_req)).is_err());
+
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    srv.join().unwrap();
 }
