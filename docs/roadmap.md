@@ -327,29 +327,39 @@ Capture these empirically verified facts before launching any future Blackwell G
 
 ### Zero-Router Priority & Do-Not-Waste-GPU-Hours Playbook (`2026-12-25`)
 
-*Policy:* **`auto_syntax` is GOAL ACHIEVED** (5 verified 9/9 PASS runs; `#1 W13A_H100` `0.3105/0.3257/0.9667`, `#2 w14b_a100_final` `0.3108/0.3240/0.9667`, plus in-flight final `w14b_a100_ckpt50` at `100/120`: `l23q8 0.3754/0.3196/0.9600`). **Do NOT spend any more GPU hours evaluating or tuning `auto_syntax`.** All future A100/H100/G4 runs are **zero-router (`u_shape`) ONLY**.
+*Policy:* **`auto_syntax` is GOAL ACHIEVED** (**6 verified 9/9 PASS runs**: `#1 W13A_H100` `0.3105/0.3257/0.9667` confirmed via live Zhouyi V3 NPU head-to-head vs `#2 w14b_a100_ckpt50` `0.3149/0.3207/0.9667` [`bf16 0.3159/0.3179/0.9667`], `#3 w14b_a100_final` `0.3108/0.3240/0.9667`, `#4 W11A_G4`, `#5 M2`, `#6 W15A`). **Do NOT spend any more GPU hours evaluating or tuning `auto_syntax`.** All future A100/H100/G4 runs are **zero-router (`u_shape`) ONLY** (aside from the explicit credibility controls below).
 
 - **Verified Zero-Router (`u_shape`) Frontier (all 8/9 PASS, missing `sym_f1 >= 0.280` only):**
   1. `W11A_G4` (`p=0.00, 60s`): `l23q8_restq4` **`0.2793 / 0.3175 / 0.9500`** (`0.0007` shy!)
   2. `w14b_a100_ckpt50` (`p=0.50, 50s`): **`0.2775 / 0.3207 / 0.9583`** (`0.0025` shy; `100/120` before `swe` was `0.3506 / 0.3248 / 0.9600`!)
   3. `M2` (`0.70 W11A_G4 + 0.30 W11A_CKPT30`): **`0.2773 / 0.3203 / 0.9583`** (`0.0027` shy)
-- **Live Dual-A100 Zero-Router Queues (24h saturation, all future `auto_syntax` pre-skipped):**
-  - **`a100_1` (40 GB):** finishes in-flight `w14b_a100_ckpt50 auto_syntax` (`100/120` → `120/120`) → `w14c_g4_2_ckpt50` (`u_shape`) → `m_soup_w11a_w14b` (`0.50 W11A_G4 + 0.50 w14b_final`, `u_shape`) → `m_soup_w11a_w14b_ckpt50` (`0.50 W11A_G4 + 0.50 w14b_ckpt50`, `u_shape`).
-  - **`a100_2` (80 GB):** finished `W15B` (`mix_3way p=0.40`, `u_shape` `120/120` FINAL: `l23q8 0.2390/0.3146/0.9583`, `bf16 0.2621/0.3206/0.9583` — **confirms `mix_3way` shuffle hurts `l23q8`**; skipped `W15B` `ckpt50`/`ckpt40` & `W15D_mix_peak`) → `W15C_peak` (`u_shape p=0.60, sym_w=3.8`, `u_shape`) → **`W16A_B1_slot0_ul`** (`code_w16/`, `p=0.00` frontier + `--slot0-distractor-ul-weight 0.35` + `--odd-rank-upsample 2`, `sym_w=3.8`, `60s` from `W10B_G4`, `u_shape` only).
+- **Completed Wave 14C–15 Zero-Router Diagnostic (`git_ev sym_f1 = 0.2468` slot-0 distractor wall):**
+  - `w14c_g4_2_ckpt50` (`p=0.75, step 50`): `l23q8 0.2570/0.3219/0.9417` (`FAIL` — confirms `p=0.75` over-push).
+  - `W15C_peak` (`p=0.60, sym_w=3.8`): `final` `0.2605/0.3233/0.9583` (`8/9`), `ckpt50` `0.2614/0.3221/0.9500` (`8/9`; `ckpt40` skipped).
+  - `m_soup_w11a_w14b` (`0.50 W11A_G4 + 0.50 w14b_final`): `0.2585/0.3221/0.9583` (`8/9`).
+  - **Key finding:** All 4 hit the **exact same `git_ev sym_f1 = 0.2468` slot-0 distractor wall** (and `swe = 0.13–0.17`), proving `u_shape`-aug probability / soup sweeps alone won't reliably clear `0.280` — direct slot-0 distractor suppression (`W16A_B1_slot0_ul` / `W16B_B1_ushape50`) is the right lever.
+- **Live Dual-A100 Zero-Router & Credibility Queues (24h saturation, all future `auto_syntax` pre-skipped):**
+  - **`a100_1` (40 GB):** running **`m_soup_w11a_w14b_ckpt50`** (`0.50 W11A_G4 + 0.50 w14b_ckpt50`, `u_shape`) → **Credibility Wave** (**Full 600-case Suite 1** on **both** `W13A_H100` and `w14b_a100_ckpt50` + **`Shuffled-V`** negative control + **frozen base Bolt** control).
+  - **`a100_2` (80 GB):** running **`W16A_B1_slot0_ul`** (`code_w16/`, `p=0.00` + `--slot0-distractor-ul-weight 0.35` + `--odd-rank-upsample 2`, `sym_w=3.8`, `60s`, `u_shape` only) → **`W16B_B1_ushape50`** (`code_w16b/`, same B1 + `u_shape p=0.50`, `final` & `ckpt50`, `u_shape` only) → **`W16_TextRAG_Only_Ctrl`** (`--text-rag-only`, exact same `W10B_G4`/concise/`T1`/`T3`/`sym_w=3.8` recipe, `auto_syntax` & `u_shape`).
+- **Statistical Rigor & Public-Benchmark Track (Approved):**
+  - **Published now:** 95% domain-stratified paired bootstrap CIs & exact McNemar tests (`train/compute_p57_bootstrap_ci.py`, `n_boot=10,000`) confirming statistically significant `MongrelKV` wins over same-adapter Text RAG (`ans_f1 p=0.0043–0.0464`, `abs McNemar p=0.0213–0.0490`), plus honest `pin_prefix: true` control (`cached_tokens: 0` on `tripi-server` `/v1/completions` Gemma-4 `TNPU0004`).
+  - **Queued (`#2`):** Dedicated 100%-Text-RAG-only LoRA control (`--text-rag-only`), frozen base Bolt RAG, `Shuffled-V`, and **full 600-case Suite 1** on both `W13A_H100` and `w14b_a100_ckpt50` (and later once on the locked zero-router 9/9 champion).
+  - **Tier 2 Public Benchmarks:** Unmodified **full `LongMemEval-S` (`n=500`)** on non-truncated `corpus_v2` (and/or **`LoCoMo`**) with official metrics + 95% CIs.
 - **Do-Not-Waste-GPU-Hours Summary (verified rules):**
-  1. Never run `auto_syntax` again unless explicitly requested (already 5+ verified 9/9 champions).
+  1. Never run `auto_syntax` again unless explicitly requested (already 6 verified 9/9 champions).
   2. Never use `mix_3way` random-shuffle branch for zero-router (`W15B` `l23q8` dropped to `0.2390`).
-  3. Never push `u_shape` aug `p >= 0.75` (`w14c_g4_2` dropped `abs` to `0.9250`) or `sym_w` polish past step 60 (`W12A` step 90 dropped `sym` to `0.2435`).
+  3. Never push `u_shape` aug `p >= 0.75` (`w14c_g4_2` & `ckpt50` dropped `abs` to `0.9250–0.9417`) or `sym_w` polish past step 60 (`W12A` step 90 dropped `sym` to `0.2435`).
   4. Never re-run `NO-GO` orders (`u_shape_r0_first`, `u_shape_sandwich`), linear merges on `W13A` (`M_H1`, `M_H2`), `M3`, `w14a`, `OpenFrontier-10K`, `--lineage-hop > 0`, `--exact-fm-union`, `--adaptive-excerpt-budget`, or Rule-B `is_camel`.
   5. Gate future sibling soups on a fast `eval36` / slot-0 grab-rate probe before full `eval120` when merging across different `p` (`mcode` A5).
   6. Keep `--empty-anchor-base-teacher`, `T1`, `L23=Q8`, framed standalone capture, joint multi-doc prefill capture (vs independent `compose_superpage`), ARM64 `+fp16`, and IPv4-forced Jupyter **kernel** WebSocket keepalives.
 - **Concurrent `mcode` (`rc=0`) + `kimi` (`rc=124` draft) Review — Resolved Fixes & Next Novel Zero-Router Ideas:**
   - *Resolved now:*
-    1. **Markdown-escaped `\_` PLD hint expansion (`kimi` + live Zhouyi V3 NPU):** `expand_markdown_escaped_literal_hints()` (`src/runtime.rs` Pass 4 + `run_bench_kv_turn`) cleared the **Gate 9 `†` asterisk** on `mindfall-w13a-h100-Q4_K_M.gguf` (`--pld` `kv_warm_trusted` **`24.84 tok/s`**, `pld_acc=16`, `47.61×` TTFT; `DFlash + --pld` **`21.84 tok/s`**, `pld_acc=15`, `50.66×` TTFT; clean unescaped answer, `ZERO_STRAY_PROCS=OK`). Confirmed `backslash_underscore=0` in Suite 2 traces (`w14b_ckpt50`).
+    1. **Markdown-escaped `\_` PLD hint expansion (`kimi` + live Zhouyi V3 NPU):** `expand_markdown_escaped_literal_hints()` (`src/runtime.rs` Pass 4 + `run_bench_kv_turn`) cleared the **Gate 9 `†` asterisk** on `mindfall-w13a-h100-Q4_K_M.gguf` (`--pld` `kv_warm_trusted` **`24.84 tok/s`**, `pld_acc=16`, `47.61×` TTFT; `DFlash + --pld` **`21.84 tok/s`**, `pld_acc=15`, `50.66×` TTFT; clean unescaped answer, `ZERO_STRAY_PROCS=OK`). Also verified on **`mindfall-w14b-ckpt50-Q4_K_M.gguf`** (`24.79` / `21.35 tok/s`, `47.67×` TTFT). Confirmed `backslash_underscore=0` in Suite 2 traces (`w14b_ckpt50`).
     2. **`gold_sym_chopped_count` / `gold_sym_chopped_by_domain` eval diagnostic (`mcode` A2):** added to `train/approach2_p57_dual_channel.py` right next to `truncated_query_count`.
     3. **Fail-closed `ans_offsets` bound check (`mcode` A6):** `train/train_approach2_mongrel_kv_lora.py` now raises `ValueError` if `len(ans_offsets) > ans_len` or `ans_len - len(ans_offsets) > 1` (allowing only the single trailing EOS token).
-    4. **Slot-0 distractor unlikelihood + odd-rank upsampling (`mcode` B1):** implemented opt-in `--slot0-distractor-ul-weight` and `--odd-rank-upsample` in `train/train_approach2_mongrel_kv_lora.py` (unit-tested, staged in `code_w16/`, queued on `a100_2` as `W16A_B1_slot0_ul`).
+    4. **Slot-0 distractor unlikelihood + odd-rank upsampling (`mcode` B1):** implemented opt-in `--slot0-distractor-ul-weight` and `--odd-rank-upsample` in `train/train_approach2_mongrel_kv_lora.py` (unit-tested, live in `W16A_B1_slot0_ul` & queued `W16B_B1_ushape50`).
     5. **Backlog GGUF stamper (`TODO.md` §1):** implemented zero-dep `train/pack_mindfall_gguf.py` (`stamp`/`verify` with canonical pre-stamp tensor-payload SHA-256 solving the self-referential hash paradox) + `TestPackMindfallGguf`.
+    6. **100%-Text-RAG-only LoRA control (`--text-rag-only`):** implemented fail-closed control mode in `train/train_approach2_mongrel_kv_lora.py` (keeping KV injection off across main, counterfactual bare-cite, refusal-UL, and irrelevant-anchor forwards) + `TestTextRagOnlyControl`.
   - *Next highest-leverage zero-router ideas (post-`W16A`):*
     1. **`mcode` B2 — Rank-0 Q8/BF16 precision promotion (ZERO training GPU):** promote only retrieval rank-0 page to Q8/BF16 while ranks 1..7 stay Q4 (`+6–12%` KV bytes, score-conditioned, zero router).
     2. **`mcode` A1 — Train/eval word-compaction alignment:** add eval's binary-searched `compact_words` (`" ..."`) to trainer's `_pack_doc_txt_safely` (keep truncated-gold rows instead of skipping).

@@ -13781,5 +13781,28 @@ class TestWave16Slot0UnlikelihoodAndOddRank(unittest.TestCase):
         self.assertEqual(a_def.odd_rank_upsample, 1)
 
 
+class TestTextRagOnlyControl(unittest.TestCase):
+    """Tests for --text-rag-only control mode arg parsing and fail-closed guards."""
+
+    def test_text_rag_only_cli_and_guards(self) -> None:
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("torch not installed")
+        import train_approach2_mongrel_kv_lora as mkv
+
+        a_def = mkv.build_arg_parser().parse_args(["--output-dir", "/tmp/rag_ctrl"])
+        self.assertFalse(a_def.text_rag_only)
+        a_on = mkv.build_arg_parser().parse_args(["--output-dir", "/tmp/rag_ctrl", "--text-rag-only"])
+        self.assertTrue(a_on.text_rag_only)
+
+        mkv.validate_text_rag_only_args(False, 0.5, 0.35)
+        mkv.validate_text_rag_only_args(True, 0.0, 0.0)
+        with self.assertRaises(ValueError):
+            mkv.validate_text_rag_only_args(True, 0.2, 0.0)
+        with self.assertRaises(ValueError):
+            mkv.validate_text_rag_only_args(True, 0.0, 0.35)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

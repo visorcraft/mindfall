@@ -1892,6 +1892,12 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     long_ans_anti_eos_weight = float(getattr(args, "long_ans_anti_eos_weight", 0.0) or 0.0)
     slot0_distractor_ul_weight = float(getattr(args, "slot0_distractor_ul_weight", 0.0) or 0.0)
     distractor_page_dropout_prob = float(getattr(args, "distractor_page_dropout_prob", 0.0) or 0.0)
+    text_rag_only = bool(getattr(args, "text_rag_only", False))
+    validate_text_rag_only_args(
+        text_rag_only,
+        contrastive_binding_weight,
+        slot0_distractor_ul_weight,
+    )
     doc_pack_order = str(getattr(args, "doc_pack_order", "forward") or "forward")
     raw_pack_prob = getattr(args, "doc_pack_order_prob", None)
     if doc_pack_order not in ("forward", "u_shape", "mix_3way"):
@@ -2262,7 +2268,13 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             ans_ids = ans_ids + [int(eos_tok)]
             qa_ids = q_ids + ans_ids
 
-            if d_ids:
+            if d_ids and text_rag_only:
+                controller.set_off()
+                doc_kv = None
+                d_len = len(d_ids)
+                doc_kv_quant_mode: Tuple[str, Any] = ("text_rag_only", None)
+                copied_syms = _extract_copied_symbols(safe_doc, ex["answer"])
+            elif d_ids:
                 peft_model.eval()
                 with torch.no_grad():
                     doc_kv, d_len = extract_doc_kv_pages_from_ids(
@@ -2303,6 +2315,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             input_ids = torch.tensor([qa_ids], dtype=torch.long, device=device)
             cache_pos = torch.arange(0, len(qa_ids), dtype=torch.long, device=device)
             out = None
+            student_logits = None
             loss = None
             teacher_logits = None
             try:
@@ -2329,16 +2342,25 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                 if ".teacher." in pname and param.requires_grad:
                                     param.requires_grad_(False)
                         peft_model.train()
-                    controller.set_concat_kv(doc_kv, scope_layers, target_device=device)
-                out = peft_model(
-                    input_ids=input_ids,
-                    position_ids=pos_ids,
-                    cache_position=cache_pos,
-                    use_cache=False,
-                )
+                    if not text_rag_only:
+                        controller.set_concat_kv(doc_kv, scope_layers, target_device=device)
+                if d_ids and text_rag_only:
+                    controller.set_off()
+                    rag_in = torch.tensor([d_ids + qa_ids], dtype=torch.long, device=device)
+                    out = peft_model(input_ids=rag_in, use_cache=False)
+                    student_logits = out.logits[:, -len(qa_ids) :, :]
+                    del rag_in
+                else:
+                    out = peft_model(
+                        input_ids=input_ids,
+                        position_ids=pos_ids,
+                        cache_position=cache_pos,
+                        use_cache=False,
+                    )
+                    student_logits = out.logits
                 loss, kl_val = _compute_weighted_ce_loss_with_offsets(
                     torch,
-                    out.logits,
+                    student_logits,
                     qa_ids,
                     ex["answer"],
                     ans_offsets,
@@ -2360,15 +2382,15 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     and not ex["answer"].lstrip().startswith("<")
                     and ans_ids[0] not in echo_tok_ids
                 ):
-                    ul_echo = compute_unlikelihood_term(torch, out.logits[0, len(q_ids) - 1, :], echo_tok_ids)
+                    ul_echo = compute_unlikelihood_term(torch, student_logits[0, len(q_ids) - 1, :], echo_tok_ids)
                     if math.isfinite(float(ul_echo.detach())):
                         loss = loss + anti_echo_weight * ul_echo
                         anti_echo_applied += 1
                 bare_cite_direct_hit = False
                 if anti_bare_cite_eos_weight > 0.0 and d_ids:
                     cite_end_idx = _leading_cite_close_token_pos(ex["answer"], ans_offsets)
-                    if cite_end_idx is not None and (len(q_ids) + cite_end_idx) < int(out.logits.shape[1]):
-                        ul_cite = compute_unlikelihood_term(torch, out.logits[0, len(q_ids) + cite_end_idx, :], eos_ids)
+                    if cite_end_idx is not None and (len(q_ids) + cite_end_idx) < int(student_logits.shape[1]):
+                        ul_cite = compute_unlikelihood_term(torch, student_logits[0, len(q_ids) + cite_end_idx, :], eos_ids)
                         if math.isfinite(float(ul_cite.detach())):
                             loss = loss + anti_bare_cite_eos_weight * ul_cite
                             anti_bare_cite_applied += 1
@@ -2376,8 +2398,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 gold_words = len(str(ex.get("answer") or "").split())
                 if short_qa_eos_weight > 0.0 and d_ids and not is_abstain_ex and 1 <= gold_words <= 20:
                     eos_pred_pos = len(qa_ids) - 2
-                    if eos_pred_pos >= len(q_ids) - 1 and eos_pred_pos < int(out.logits.shape[1]):
-                        logits_eos = out.logits[0, eos_pred_pos, :].float()
+                    if eos_pred_pos >= len(q_ids) - 1 and eos_pred_pos < int(student_logits.shape[1]):
+                        logits_eos = student_logits[0, eos_pred_pos, :].float()
                         probs_eos = F.softmax(logits_eos, dim=-1)
                         p_eos_val = float(probs_eos[eos_ids].sum().detach())
                         if math.isfinite(p_eos_val) and p_eos_val < 0.5:
@@ -2388,20 +2410,20 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             k_top = min(8, int(masked_logits.numel()))
                             if k_top > 0:
                                 top_non_eos = [int(x) for x in torch.topk(masked_logits, k=k_top).indices.tolist()]
-                                ul_short = compute_unlikelihood_term(torch, out.logits[0, eos_pred_pos, :], top_non_eos)
+                                ul_short = compute_unlikelihood_term(torch, student_logits[0, eos_pred_pos, :], top_non_eos)
                                 if math.isfinite(float(ul_short.detach())):
                                     loss = loss + short_qa_eos_weight * ul_short
                                     short_qa_eos_applied += 1
                 if long_ans_anti_eos_weight > 0.0 and d_ids and not is_abstain_ex and gold_words >= 200:
                     start_p = len(q_ids)
-                    end_p = min(len(qa_ids) - 2, int(out.logits.shape[1]))
+                    end_p = min(len(qa_ids) - 2, int(student_logits.shape[1]))
                     if end_p > start_p:
                         n_int = end_p - start_p
                         if n_int <= 8:
                             pos_list = list(range(start_p, end_p))
                         else:
                             pos_list = [start_p + int(round(i * (n_int - 1) / 7.0)) for i in range(8)]
-                        ul_terms = [compute_unlikelihood_term(torch, out.logits[0, p_idx, :], eos_ids) for p_idx in pos_list]
+                        ul_terms = [compute_unlikelihood_term(torch, student_logits[0, p_idx, :], eos_ids) for p_idx in pos_list]
                         ul_long = torch.stack(ul_terms).mean()
                         if math.isfinite(float(ul_long.detach())):
                             loss = loss + long_ans_anti_eos_weight * ul_long
@@ -2420,7 +2442,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         bad_tids = [t for t in bad_tids if t not in set(ans_ids)]
                         if bad_tids:
                             start_p = len(q_ids) - 1
-                            end_p = min(len(qa_ids) - 1, int(out.logits.shape[1]))
+                            end_p = min(len(qa_ids) - 1, int(student_logits.shape[1]))
                             if end_p > start_p:
                                 n_pos = end_p - start_p
                                 pos_list = (
@@ -2429,7 +2451,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                     else [start_p + int(round(i * (n_pos - 1) / 5.0)) for i in range(6)]
                                 )
                                 ul_s0_terms = [
-                                    compute_unlikelihood_term(torch, out.logits[0, p_idx, :], bad_tids)
+                                    compute_unlikelihood_term(torch, student_logits[0, p_idx, :], bad_tids)
                                     for p_idx in pos_list
                                 ]
                                 ul_s0 = torch.stack(ul_s0_terms).mean()
@@ -2464,15 +2486,21 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         ]
                         cf_qa_ids = q_ids + cite_prefix_ids
                         if cite_prefix_ids and len(cf_qa_ids) <= args.max_qa_tokens:
-                            cf_in = torch.tensor([cf_qa_ids], dtype=torch.long, device=device)
-                            cf_pos = torch.arange(d_len, d_len + len(cf_qa_ids), dtype=torch.long, device=device).unsqueeze(0)
-                            cf_cp = torch.arange(0, len(cf_qa_ids), dtype=torch.long, device=device)
-                            cf_out = peft_model(
-                                input_ids=cf_in,
-                                position_ids=cf_pos,
-                                cache_position=cf_cp,
-                                use_cache=False,
-                            )
+                            if text_rag_only:
+                                controller.set_off()
+                                cf_in = torch.tensor([d_ids + cf_qa_ids], dtype=torch.long, device=device)
+                                cf_out = peft_model(input_ids=cf_in, use_cache=False)
+                                cf_pos = cf_cp = None
+                            else:
+                                cf_in = torch.tensor([cf_qa_ids], dtype=torch.long, device=device)
+                                cf_pos = torch.arange(d_len, d_len + len(cf_qa_ids), dtype=torch.long, device=device).unsqueeze(0)
+                                cf_cp = torch.arange(0, len(cf_qa_ids), dtype=torch.long, device=device)
+                                cf_out = peft_model(
+                                    input_ids=cf_in,
+                                    position_ids=cf_pos,
+                                    cache_position=cf_cp,
+                                    use_cache=False,
+                                )
                             ul_cf_cite = anti_bare_cite_eos_weight * compute_unlikelihood_term(
                                 torch, cf_out.logits[0, -1, :], eos_ids
                             )
@@ -2493,19 +2521,27 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 ):
                     ref_qa_ids = q_ids + refusal_prefix_ids[:-1]
                     if len(ref_qa_ids) <= args.max_qa_tokens:
-                        ref_in = torch.tensor([ref_qa_ids], dtype=torch.long, device=device)
-                        ref_pos = torch.arange(d_len, d_len + len(ref_qa_ids), dtype=torch.long, device=device).unsqueeze(0)
-                        ref_cp = torch.arange(0, len(ref_qa_ids), dtype=torch.long, device=device)
-                        ref_out = peft_model(
-                            input_ids=ref_in,
-                            position_ids=ref_pos,
-                            cache_position=ref_cp,
-                            use_cache=False,
-                        )
+                        if text_rag_only:
+                            controller.set_off()
+                            ref_in = torch.tensor([d_ids + ref_qa_ids], dtype=torch.long, device=device)
+                            ref_out = peft_model(input_ids=ref_in, use_cache=False)
+                            ref_logits = ref_out.logits[:, -len(ref_qa_ids) :, :]
+                            ref_pos = ref_cp = None
+                        else:
+                            ref_in = torch.tensor([ref_qa_ids], dtype=torch.long, device=device)
+                            ref_pos = torch.arange(d_len, d_len + len(ref_qa_ids), dtype=torch.long, device=device).unsqueeze(0)
+                            ref_cp = torch.arange(0, len(ref_qa_ids), dtype=torch.long, device=device)
+                            ref_out = peft_model(
+                                input_ids=ref_in,
+                                position_ids=ref_pos,
+                                cache_position=ref_cp,
+                                use_cache=False,
+                            )
+                            ref_logits = ref_out.logits
                         ref_ul_terms = [
                             compute_unlikelihood_term(
                                 torch,
-                                ref_out.logits[0, len(q_ids) + k, :],
+                                ref_logits[0, len(q_ids) + k, :],
                                 [refusal_prefix_ids[k + 1]],
                             )
                             for k in range(len(refusal_prefix_ids) - 1)
@@ -2514,7 +2550,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         if math.isfinite(float(ul_ref.detach())):
                             ul_ref.backward()
                             anti_refusal_applied += 1
-                        del ref_out, ref_ul_terms, ul_ref, ref_in, ref_pos, ref_cp
+                        del ref_out, ref_logits, ref_ul_terms, ul_ref, ref_in, ref_pos, ref_cp
 
                 # Opt-in Wave 7A contrastive evidence-dependent binding loss over (K+, K-, optional K^pi).
                 if (
@@ -2669,39 +2705,46 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                         )
                                         ir_qa_ids = ir_q_ids + ans_ids
                                         if ir_d_ids and len(ir_qa_ids) <= args.max_qa_tokens:
-                                            peft_model.eval()
-                                            with torch.no_grad():
-                                                ir_kv, ir_d_len = extract_doc_kv_pages_from_ids(
-                                                    peft_model, controller, ir_d_ids, str(device), scope_layers
-                                                )
-                                            peft_model.train()
-                                            if args.quantize_kv_prob > 0.0 and rng.random() < args.quantize_kv_prob:
-                                                if q_profile_menu:
-                                                    iprof_name, iprof_map = rng.choice(q_profile_menu)
-                                                    ir_kv = quantize_pages_per_layer(
-                                                        ir_kv, scope_layers, default_bits=8, layer_bits_override=iprof_map
-                                                    )
-                                                    quantize_kv_bit_counts[f"irrel_profile:{iprof_name}"] += 1
-                                                elif q_layer_bits_override:
-                                                    iq_bits = rng.choice(q_bits_pool)
-                                                    ir_kv = quantize_pages_per_layer(
-                                                        ir_kv, scope_layers, default_bits=iq_bits, layer_bits_override=q_layer_bits_override
-                                                    )
-                                                else:
-                                                    iq_bits = rng.choice(q_bits_pool)
-                                                    ir_kv = _quantize_pages(ir_kv, scope_layers, iq_bits)
-                                            controller.set_concat_kv(ir_kv, scope_layers, target_device=device)
-                                            ir_in = torch.tensor([ir_qa_ids], dtype=torch.long, device=device)
-                                            ir_pos = torch.arange(ir_d_len, ir_d_len + len(ir_qa_ids), dtype=torch.long, device=device).unsqueeze(0)
-                                            ir_cpos = torch.arange(0, len(ir_qa_ids), dtype=torch.long, device=device)
                                             ir_labels = [-100] * len(ir_q_ids) + list(ans_ids)
                                             ir_active = torch.tensor([ir_labels], dtype=torch.long, device=device)[:, 1:] != -100
-                                            s_ir_out = peft_model(
-                                                input_ids=ir_in,
-                                                position_ids=ir_pos,
-                                                cache_position=ir_cpos,
-                                                use_cache=False,
-                                            )
+                                            ir_kv = None
+                                            ir_pos = ir_cpos = None
+                                            if text_rag_only:
+                                                controller.set_off()
+                                                ir_in = torch.tensor([ir_d_ids + ir_qa_ids], dtype=torch.long, device=device)
+                                                s_ir_out = peft_model(input_ids=ir_in, use_cache=False)
+                                            else:
+                                                peft_model.eval()
+                                                with torch.no_grad():
+                                                    ir_kv, ir_d_len = extract_doc_kv_pages_from_ids(
+                                                        peft_model, controller, ir_d_ids, str(device), scope_layers
+                                                    )
+                                                peft_model.train()
+                                                if args.quantize_kv_prob > 0.0 and rng.random() < args.quantize_kv_prob:
+                                                    if q_profile_menu:
+                                                        iprof_name, iprof_map = rng.choice(q_profile_menu)
+                                                        ir_kv = quantize_pages_per_layer(
+                                                            ir_kv, scope_layers, default_bits=8, layer_bits_override=iprof_map
+                                                        )
+                                                        quantize_kv_bit_counts[f"irrel_profile:{iprof_name}"] += 1
+                                                    elif q_layer_bits_override:
+                                                        iq_bits = rng.choice(q_bits_pool)
+                                                        ir_kv = quantize_pages_per_layer(
+                                                            ir_kv, scope_layers, default_bits=iq_bits, layer_bits_override=q_layer_bits_override
+                                                        )
+                                                    else:
+                                                        iq_bits = rng.choice(q_bits_pool)
+                                                        ir_kv = _quantize_pages(ir_kv, scope_layers, iq_bits)
+                                                controller.set_concat_kv(ir_kv, scope_layers, target_device=device)
+                                                ir_in = torch.tensor([ir_qa_ids], dtype=torch.long, device=device)
+                                                ir_pos = torch.arange(ir_d_len, ir_d_len + len(ir_qa_ids), dtype=torch.long, device=device).unsqueeze(0)
+                                                ir_cpos = torch.arange(0, len(ir_qa_ids), dtype=torch.long, device=device)
+                                                s_ir_out = peft_model(
+                                                    input_ids=ir_in,
+                                                    position_ids=ir_pos,
+                                                    cache_position=ir_cpos,
+                                                    use_cache=False,
+                                                )
                                             # Align teacher & student answer logits strictly by slicing answer tail.
                                             n_ans_shift = len(ans_ids)
                                             ik_loss, ik_val = _compute_prior_anchor_kl(
@@ -2956,6 +2999,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "odd_rank_upsampled": int(sft_build_stats.get("odd_rank_upsampled", 0)),
         "odd_rank_upsample": odd_rank_upsample,
         "slot0_distractor_ul_weight": slot0_distractor_ul_weight,
+        "text_rag_only": bool(text_rag_only),
         "distractor_dropout_applied": distractor_dropout_applied,
         "distractor_blocks_dropped": distractor_blocks_dropped,
         "doc_pack_order_applied": doc_pack_order_applied,
@@ -3091,6 +3135,20 @@ def _parse_quantize_kv_profile_menu(
     return out
 
 
+def validate_text_rag_only_args(
+    text_rag_only: bool,
+    contrastive_binding_weight: float,
+    slot0_distractor_ul_weight: float,
+) -> None:
+    """Fail closed if --text-rag-only is combined with KV-only auxiliary losses."""
+    if not text_rag_only:
+        return
+    if contrastive_binding_weight > 0.0:
+        raise ValueError("--text-rag-only cannot be combined with --contrastive-binding-weight > 0")
+    if slot0_distractor_ul_weight > 0.0:
+        raise ValueError("--text-rag-only cannot be combined with --slot0-distractor-ul-weight > 0")
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Train MongrelKV-native QAT LoRA adapter.")
     p.add_argument("--model", default=DEFAULT_PRIMARY_MODEL)
@@ -3140,6 +3198,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--extra-sft-upsample", type=int, default=1, help="Wave 10B opt-in: repeat --extra-sft-jsonl rows N times (1..8, default 1)")
     p.add_argument("--slot0-distractor-ul-weight", type=float, default=0.0, help="Wave 16 B1 opt-in: unlikelihood weight against slot-0 distractor literals when gold block is not slot 0 (default 0.0)")
     p.add_argument("--odd-rank-upsample", type=int, default=1, help="Wave 16 B1 opt-in: repeat multi-block rows where a cited block sits at odd retrieval index (1..8, default 1)")
+    p.add_argument("--text-rag-only", action="store_true", default=False, help="Control mode: run full [doc + query + answer] prompt-text RAG forward with KV injection off using the identical loss/data recipe")
     p.add_argument("--lora-r", type=int, default=16)
     p.add_argument("--lora-alpha", type=int, default=32)
     p.add_argument("--lora-dropout", type=float, default=0.05)
