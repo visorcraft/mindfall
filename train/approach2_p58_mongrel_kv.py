@@ -52,6 +52,7 @@ try:
     )
     from memory_protocol import (
         VALID_ATTN_IMPLEMENTATIONS,
+        hf_from_pretrained_attn_kwargs,
         iter_jsonl,
         resolve_hf_attn_implementation,
     )
@@ -63,6 +64,7 @@ except ImportError:
     )
     from memory_protocol import (
         VALID_ATTN_IMPLEMENTATIONS,
+        hf_from_pretrained_attn_kwargs,
         iter_jsonl,
         resolve_hf_attn_implementation,
     )
@@ -2342,12 +2344,24 @@ def extract_doc_kv_pages_from_ids(
         controller.start_capture(layer_indices, capture_doc_inputs=True)
     else:
         controller.start_capture(layer_indices)
+    saved_dropout_modes: List[Tuple[nn.Module, bool]] = []
+    for mod in base_model.modules():
+        if isinstance(mod, nn.Dropout) and mod.training:
+            saved_dropout_modes.append((mod, True))
+            mod.eval()
     try:
-        base_model(input_ids=inp_ids, position_ids=pos_ids, use_cache=False)
+        base_model(
+            input_ids=inp_ids,
+            position_ids=pos_ids,
+            cache_position=pos_ids[0],
+            use_cache=False,
+        )
     finally:
         pages = dict(controller.captured_kv)
         doc_inputs = dict(controller.captured_doc_inputs) if return_doc_inputs else None
         controller.set_off()
+        for mod, _ in saved_dropout_modes:
+            mod.train(True)
     if return_doc_inputs:
         return pages, int(inp_ids.shape[1]), doc_inputs
     return pages, int(inp_ids.shape[1])
@@ -2421,7 +2435,12 @@ def replay_doc_kv_vjp(
     captured: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
     try:
         try:
-            base_model(input_ids=inp_ids, position_ids=pos_ids, use_cache=False)
+            base_model(
+                input_ids=inp_ids,
+                position_ids=pos_ids,
+                cache_position=pos_ids[0],
+                use_cache=False,
+            )
         except _StopAfterMaxCaptureLayer:
             pass
         captured = dict(controller.captured_kv)
@@ -3722,8 +3741,13 @@ def run_p58(args: argparse.Namespace) -> Dict[str, Any]:
     if any("ConditionalGeneration" in a for a in arch_list):
         from transformers import AutoModelForImageTextToText
 
+        mm_attn_kw = hf_from_pretrained_attn_kwargs(
+            getattr(args, "attn_implementation", "auto"),
+            needs_output_attentions=False,
+            is_multimodal_conditional_gen=True,
+        )
         base_model = AutoModelForImageTextToText.from_pretrained(
-            args.model, dtype=dtype, attn_implementation=attn_impl
+            args.model, dtype=dtype, **mm_attn_kw
         ).to(device).eval()
     else:
         base_model = AutoModelForCausalLM.from_pretrained(

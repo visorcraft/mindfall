@@ -881,20 +881,25 @@ def run_model_eval(args: argparse.Namespace) -> Dict[str, Any]:
     import approach2_p57_dual_channel as p57
     from approach2_p58_mongrel_kv import SCOPE_LAYERS
     from eval_approach1 import extract_expected_symbols
-    from memory_protocol import resolve_hf_attn_implementation
+    from memory_protocol import hf_from_pretrained_attn_kwargs, resolve_hf_attn_implementation
 
     if args.scope not in SCOPE_LAYERS:
         raise ValueError(f"Unknown scope {args.scope!r}; available: {sorted(SCOPE_LAYERS)}")
     t0 = time.time()
-    attn_impl = resolve_hf_attn_implementation(
+    _attn_impl = resolve_hf_attn_implementation(
         getattr(args, "attn_implementation", "auto"),
         needs_output_attentions=False,
+    )
+    mm_attn_kw = hf_from_pretrained_attn_kwargs(
+        getattr(args, "attn_implementation", "auto"),
+        needs_output_attentions=False,
+        is_multimodal_conditional_gen=True,
     )
     tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=True)
     dtype = torch.bfloat16 if args.bf16 else torch.float32
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     base = AutoModelForImageTextToText.from_pretrained(
-        args.model, dtype=dtype, attn_implementation=attn_impl
+        args.model, dtype=dtype, **mm_attn_kw
     ).to(device)
     model = (
         PeftModel.from_pretrained(base, args.adapter_path, is_trainable=False)

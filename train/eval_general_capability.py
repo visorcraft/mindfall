@@ -27,12 +27,20 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 
 try:
-    from memory_protocol import VALID_ATTN_IMPLEMENTATIONS, resolve_hf_attn_implementation
+    from memory_protocol import (
+        VALID_ATTN_IMPLEMENTATIONS,
+        hf_from_pretrained_attn_kwargs,
+        resolve_hf_attn_implementation,
+    )
 except ImportError:
     import sys as _sys
 
     _sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from memory_protocol import VALID_ATTN_IMPLEMENTATIONS, resolve_hf_attn_implementation
+    from memory_protocol import (
+        VALID_ATTN_IMPLEMENTATIONS,
+        hf_from_pretrained_attn_kwargs,
+        resolve_hf_attn_implementation,
+    )
 
 DEFAULT_PRIMARY_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16"
 PLAIN_SYSTEM_PROMPT = (
@@ -691,8 +699,13 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
         if any("ConditionalGeneration" in a for a in arch_list):
             from transformers import AutoModelForImageTextToText
 
+            mm_attn_kw = hf_from_pretrained_attn_kwargs(
+                getattr(args, "attn_implementation", "auto"),
+                needs_output_attentions=False,
+                is_multimodal_conditional_gen=True,
+            )
             model = AutoModelForImageTextToText.from_pretrained(
-                args.model, torch_dtype=dtype, attn_implementation=attn_impl
+                args.model, torch_dtype=dtype, **mm_attn_kw
             )
         else:
             model = AutoModelForCausalLM.from_pretrained(

@@ -38,18 +38,20 @@ import sys
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 try:
     from memory_protocol import (
         VALID_ATTN_IMPLEMENTATIONS,
         find_mem_result_char_spans,
+        hf_from_pretrained_attn_kwargs,
         iter_jsonl,
         resolve_hf_attn_implementation,
     )
     from approach2_p57_dual_channel import (
         ABSTAIN_ANSWER,
         _build_question_prompt,
+        _pack_evidence_hits_within_budget,
         _quantize_pages,
         build_paired_chat_token_ids,
         build_paired_token_ids,
@@ -61,8 +63,11 @@ try:
         MongrelKvController,
         SCOPE_LAYERS,
         extract_doc_kv_pages_from_ids,
+        fit_oscar_scales_and_value_rotation,
+        fold_oscar_value_rotation_into_vo_weights,
         normalize_layer_kv_bits,
         parse_layer_bits_spec,
+        quantize_dequantize_kv,
         quantize_pages_per_layer,
         replay_doc_kv_vjp,
         verify_startup_concat_kv_equivalence,
@@ -81,12 +86,14 @@ except ImportError:
     from memory_protocol import (
         VALID_ATTN_IMPLEMENTATIONS,
         find_mem_result_char_spans,
+        hf_from_pretrained_attn_kwargs,
         iter_jsonl,
         resolve_hf_attn_implementation,
     )
     from approach2_p57_dual_channel import (
         ABSTAIN_ANSWER,
         _build_question_prompt,
+        _pack_evidence_hits_within_budget,
         _quantize_pages,
         build_paired_chat_token_ids,
         build_paired_token_ids,
@@ -98,8 +105,11 @@ except ImportError:
         MongrelKvController,
         SCOPE_LAYERS,
         extract_doc_kv_pages_from_ids,
+        fit_oscar_scales_and_value_rotation,
+        fold_oscar_value_rotation_into_vo_weights,
         normalize_layer_kv_bits,
         parse_layer_bits_spec,
+        quantize_dequantize_kv,
         quantize_pages_per_layer,
         replay_doc_kv_vjp,
         verify_startup_concat_kv_equivalence,
@@ -891,13 +901,61 @@ def _extract_complete_mem_block_ids(doc_txt: str) -> set[str]:
     return {mid for mid, _ in _split_mem_result_blocks(doc_txt)}
 
 
-def _all_cited_ids_retained(safe_doc: str, answer: str) -> bool:
-    """Codex R10B P1-06: ensure every `[mem:ID]` citation maps to a complete retained block."""
-    cited = set(_MEM_CITE_ID_RE.findall(answer or ""))
-    if not cited:
+def _collect_required_doc_ids(
+    answer: str,
+    bridge_doc_ids: Optional[Sequence[Any]] = None,
+) -> Set[str]:
+    """Return `S_required = S_cited U S_bridge` so hop-1 bridge docs are never dropped (P0-2)."""
+    req: Set[str] = {str(cid) for cid in _MEM_CITE_ID_RE.findall(answer or "") if str(cid).strip()}
+    if bridge_doc_ids:
+        for bid in bridge_doc_ids:
+            bs = str(bid).strip()
+            if bs:
+                req.add(bs)
+    return req
+
+
+def _all_cited_ids_retained(
+    safe_doc: str,
+    answer: str,
+    *,
+    required_doc_ids: Optional[Sequence[Any]] = None,
+) -> bool:
+    """Codex R10B P1-06 + P0-2: ensure every cited and bridge `[mem:ID]` maps to a complete retained block."""
+    req = {str(cid) for cid in _MEM_CITE_ID_RE.findall(answer or "") if str(cid).strip()}
+    if required_doc_ids:
+        req.update(str(b).strip() for b in required_doc_ids if str(b).strip())
+    if not req:
         return True
     retained = _extract_complete_mem_block_ids(safe_doc or "")
-    return cited.issubset(retained)
+    return req.issubset(retained)
+
+
+def _build_clean_support_only_doc(
+    doc_txt: str,
+    required_ids: Sequence[str],
+) -> Tuple[Optional[str], int]:
+    """Extract ONLY the required gold support `[mem:ID]` blocks (zero distractors) in original order.
+
+    Used by the privileged clean-support-only Text-RAG super-teacher (`#740` Rank 1).
+    Returns `(clean_doc_or_None, n_distractors_removed)`.
+    """
+    if not doc_txt:
+        return None, 0
+    req_set = {str(rid).strip() for rid in required_ids if str(rid).strip()}
+    if not req_set:
+        return None, 0
+    blocks = _split_mem_result_blocks(doc_txt)
+    if not blocks:
+        return None, 0
+    kept = [blk for mid, blk in blocks if str(mid) in req_set]
+    if not kept:
+        return None, 0
+    n_removed = len(blocks) - len(kept)
+    joined = "\n".join(kept)
+    if "<mem_result" in doc_txt.lower():
+        return f'<mem_result op="query" mode="hybrid" count="{len(kept)}">\n{joined}\n</mem_result>', n_removed
+    return joined, n_removed
 
 
 _NORM_HDR_RE = re.compile(r"^\[mem:(\d+)([^\]]*)\]")
@@ -968,21 +1026,132 @@ def _move_cited_block_first(doc_txt: str, answer: str) -> str:
     return joined
 
 
+def _pack_doc_txt_with_eval_packer(
+    tokenizer: Any,
+    doc_txt: str,
+    max_doc_tokens: int,
+    *,
+    question: str = "",
+    answer: str = "",
+    normalize_headers: bool = False,
+    required_doc_ids: Optional[Sequence[Any]] = None,
+) -> Optional[str]:
+    """Pack training `[mem:ID]` blocks through the exact eval packer (`_pack_evidence_hits_within_budget`).
+
+    Aligns training chunk compaction (`compact_words` + `...`) with `locked_120`, `LongMemEval-S`,
+    and `HotpotQA` evaluation while protecting `S_required = S_cited U S_bridge`.
+    """
+    if not doc_txt:
+        return ""
+    if normalize_headers:
+        doc_txt = _normalize_mem_block_headers_to_eval_schema(doc_txt)
+    blocks = _split_mem_result_blocks(doc_txt)
+    if not blocks:
+        return _pack_doc_txt_safely(
+            tokenizer,
+            doc_txt,
+            max_doc_tokens,
+            answer=answer,
+            normalize_headers=False,
+            required_doc_ids=required_doc_ids,
+            use_eval_packer=False,
+        )
+
+    req_ids = _collect_required_doc_ids(answer, bridge_doc_ids=required_doc_ids)
+    hits: List[Dict[str, Any]] = []
+    for mid, blk in blocks:
+        m_open = re.match(r"^\[mem:[^\]]+\]", blk)
+        hdr = m_open.group(0) if m_open else ""
+        attrs = dict(re.findall(r'([A-Za-z_][A-Za-z0-9_-]*)="([^"]*)"', hdr))
+        body = _T3_BLOCK_BODY_CLOSE_RE.sub("", _T3_BLOCK_BODY_OPEN_RE.sub("", blk)).strip()
+        try:
+            score_f = float(attrs.get("score", "0.1600"))
+        except ValueError:
+            score_f = 0.16
+        try:
+            vf_i = int(attrs.get("valid_from", "1700000000000000000"))
+        except ValueError:
+            vf_i = 1700000000000000000
+        hits.append(
+            {
+                "id": int(mid) if str(mid).isdigit() else str(mid),
+                "content": body,
+                "memory_kind": attrs.get("kind", "code"),
+                "symbol_path": attrs.get("symbol", ""),
+                "repo_id": attrs.get("repo", "workspace"),
+                "valid_from_ts": vf_i,
+                "state": attrs.get("state", "active"),
+                "score": score_f,
+            }
+        )
+
+    # Order required blocks first ONLY if eval packer must drop trailing hits under extreme budget,
+    # otherwise eval packer retains all blocks in their original order with uniform word compaction.
+    packed = _pack_evidence_hits_within_budget(
+        hits,
+        tokenizer,
+        mode="hybrid",
+        query=question or "",
+        max_doc_tokens=int(max_doc_tokens),
+        use_chat_template=True,
+        pack_order="forward",
+        rank_weighted_compaction=False,
+    )
+    packed_doc = str(packed.get("doc_txt") or "")
+    if packed_doc and _all_cited_ids_retained(packed_doc, answer, required_doc_ids=required_doc_ids):
+        return packed_doc
+    if req_ids:
+        req_first = [h for h in hits if str(h.get("id")) in req_ids] + [
+            h for h in hits if str(h.get("id")) not in req_ids
+        ]
+        packed_req = _pack_evidence_hits_within_budget(
+            req_first,
+            tokenizer,
+            mode="hybrid",
+            query=question or "",
+            max_doc_tokens=int(max_doc_tokens),
+            use_chat_template=True,
+            pack_order="forward",
+            rank_weighted_compaction=False,
+        )
+        packed_req_doc = str(packed_req.get("doc_txt") or "")
+        if packed_req_doc and _all_cited_ids_retained(
+            packed_req_doc, answer, required_doc_ids=required_doc_ids
+        ):
+            return packed_req_doc
+    return None
+
+
 def _pack_doc_txt_safely(
     tokenizer: Any,
     doc_txt: str,
     max_doc_tokens: int,
     answer: str = "",
     normalize_headers: bool = False,
+    *,
+    required_doc_ids: Optional[Sequence[Any]] = None,
+    use_eval_packer: bool = False,
+    question: str = "",
 ) -> Optional[str]:
     """Normalize and pack `[mem:ID]...[/mem:ID]` blocks inside `<mem_result>...</mem_result>`.
 
-    Uses cited-block-first packing when over `max_doc_tokens`, keeping gold-cited blocks first,
-    filling remaining budget with distractors, and sorting retained blocks back into original
-    relative order to avoid positional shortcuts. Returns `None` if malformed or nothing fits.
+    Uses cited+bridge-block-first packing (`S_required = S_cited U S_bridge`, P0-2) when over
+    `max_doc_tokens` (or exact eval-matched compaction when `use_eval_packer=True`), filling
+    remaining budget with distractors and sorting retained blocks back into original relative
+    order to avoid positional shortcuts. Returns `None` if malformed or nothing fits.
     """
     if not doc_txt:
         return ""
+    if use_eval_packer:
+        return _pack_doc_txt_with_eval_packer(
+            tokenizer,
+            doc_txt,
+            max_doc_tokens,
+            question=question,
+            answer=answer,
+            normalize_headers=normalize_headers,
+            required_doc_ids=required_doc_ids,
+        )
     if normalize_headers:
         doc_txt = _normalize_mem_block_headers_to_eval_schema(doc_txt)
     blocks = _split_mem_result_blocks(doc_txt)
@@ -1019,9 +1188,11 @@ def _pack_doc_txt_safely(
     if len(tokenizer(full_norm, add_special_tokens=False).input_ids) <= max_doc_tokens:
         return full_norm
 
-    cited_ids = set(_MEM_CITE_ID_RE.findall(answer or ""))
-    cited_first = [(i, mid, blk) for i, (mid, blk) in indexed if mid in cited_ids]
-    distractors = [(i, mid, blk) for i, (mid, blk) in indexed if mid not in cited_ids]
+    required_set = {str(cid) for cid in _MEM_CITE_ID_RE.findall(answer or "") if str(cid).strip()}
+    if required_doc_ids:
+        required_set.update(str(b).strip() for b in required_doc_ids if str(b).strip())
+    cited_first = [(i, mid, blk) for i, (mid, blk) in indexed if str(mid) in required_set]
+    distractors = [(i, mid, blk) for i, (mid, blk) in indexed if str(mid) not in required_set]
 
     kept: List[Tuple[int, str]] = []
     for i, _mid, blk in cited_first + distractors:
@@ -1195,6 +1366,52 @@ def _compute_weighted_ce_loss_with_offsets(
 _GLOBAL_ATTN_PARAM_RE = re.compile(
     r"(?:^|\.)layers\.(\d+)\.self_attn\.(?:q_proj|k_proj|v_proj|o_proj)(?:\.|$)"
 )
+_LAYER_KV_PROJ_PARAM_RE = re.compile(
+    r"(?:^|\.)layers\.(\d+)\.self_attn\.(?:k_proj|v_proj)(?:\.|$)"
+)
+
+
+def resolve_global_only_lora_target_regex(
+    model: Any,
+    layers: Sequence[Any],
+    scope_layers: Sequence[int],
+    *,
+    full_donor_layer: int = 23,
+) -> str:
+    """Build a PEFT `target_modules` regex strictly targeting global attention projections ONLY:
+    owning global layers (`q/k/v/o_proj`) + shared global KV consumers (`q/o_proj`).
+    Leaves 100% of SWA layers, MLPs, embeddings, multimodal towers, and LM head frozen (`W20G`/`W20H`).
+    """
+    scope_set = {int(i) for i in scope_layers}
+    owning: List[int] = []
+    shared: List[int] = []
+    for idx, lyr in enumerate(layers):
+        attn = lyr.self_attn
+        is_sl = bool(
+            getattr(attn, "is_sliding", False)
+            or getattr(attn, "layer_type", "") == "sliding_attention"
+        )
+        if is_sl:
+            continue
+        if bool(getattr(attn, "is_kv_shared_layer", False)):
+            if int(full_donor_layer) in scope_set:
+                shared.append(idx)
+        elif idx in scope_set:
+            owning.append(idx)
+    if not owning and not shared:
+        raise RuntimeError(
+            f"--global-only-lora matched 0 global attention layers for scope={sorted(scope_set)}"
+        )
+    param_names = [n for n, _ in model.named_parameters()]
+    prefix = r".*language_model.*\." if any("language_model" in n for n in param_names) else r"(?:^|.*\.)"
+    parts: List[str] = []
+    if owning:
+        own_alt = "|".join(str(i) for i in sorted(owning))
+        parts.append(rf"(?:{prefix}layers\.(?:{own_alt})\.self_attn\.(?:q_proj|k_proj|v_proj|o_proj))")
+    if shared:
+        sh_alt = "|".join(str(i) for i in sorted(shared))
+        parts.append(rf"(?:{prefix}layers\.(?:{sh_alt})\.self_attn\.(?:q_proj|o_proj))")
+    return r"^(?:" + "|".join(parts) + r")$"
 
 
 def split_global_attn_param_groups(
@@ -1203,15 +1420,25 @@ def split_global_attn_param_groups(
     *,
     base_lr: float,
     global_attn_lr_mult: float = 1.0,
+    l23_kv_lr_scale: float = 1.0,
+    kv_fanout_layer_idx: int = 23,
     weight_decay: float = 0.01,
 ) -> Tuple[List[Dict[str, Any]], int, int]:
-    """Build optimizer param groups applying `global_attn_lr_mult` to global attention projections."""
+    """Build optimizer param groups applying `global_attn_lr_mult` and optional `l23_kv_lr_scale`.
+
+    When `l23_kv_lr_scale != 1.0`, donor layer `kv_fanout_layer_idx` (default `23`, 4x fan-out
+    to `[23, 29, 35, 41]`) `k_proj`/`v_proj` LoRA tensors are scaled by `l23_kv_lr_scale` on
+    top of their base/global multiplier (`mcode` #2 + `kimi` #6).
+    """
     mult = float(global_attn_lr_mult)
     if not math.isfinite(mult) or mult <= 0.0:
         raise ValueError(f"--global-attn-lr-mult must be finite > 0 (got {global_attn_lr_mult!r})")
+    kv_scale = float(l23_kv_lr_scale)
+    if not math.isfinite(kv_scale) or kv_scale <= 0.0:
+        raise ValueError(f"--l23-kv-lr-scale must be finite > 0 (got {l23_kv_lr_scale!r})")
     if not named_trainable_params:
         raise ValueError("named_trainable_params must be non-empty")
-    if mult == 1.0:
+    if mult == 1.0 and kv_scale == 1.0:
         params = [p for _, p in named_trainable_params]
         return (
             [{"params": params, "lr": float(base_lr), "weight_decay": float(weight_decay), "lr_scale": 1.0}],
@@ -1219,26 +1446,52 @@ def split_global_attn_param_groups(
             len(params),
         )
     global_set = {int(li) for li in global_attn_layers}
+    fanout_idx = int(kv_fanout_layer_idx)
+    kv_proj_re = globals().get("_LAYER_KV_PROJ_PARAM_RE") or re.compile(
+        r"(?:^|\.)layers\.(\d+)\.self_attn\.(?:k_proj|v_proj)(?:\.|$)"
+    )
+    l23_kv_params: List[Any] = []
     global_params: List[Any] = []
     other_params: List[Any] = []
     for pname, param in named_trainable_params:
-        m = _GLOBAL_ATTN_PARAM_RE.search(pname)
-        if m is not None and int(m.group(1)) in global_set:
+        m_kv = kv_proj_re.search(pname) if kv_scale != 1.0 else None
+        if m_kv is not None and int(m_kv.group(1)) == fanout_idx:
+            l23_kv_params.append(param)
+            continue
+        m_g = _GLOBAL_ATTN_PARAM_RE.search(pname)
+        if mult != 1.0 and m_g is not None and int(m_g.group(1)) in global_set:
             global_params.append(param)
         else:
             other_params.append(param)
-    if not global_params:
+    if kv_scale != 1.0 and not l23_kv_params:
+        raise RuntimeError(
+            f"--l23-kv-lr-scale={kv_scale} matched 0 trainable k_proj/v_proj parameters on layer {fanout_idx}"
+        )
+    if mult != 1.0 and not (global_params or (l23_kv_params and fanout_idx in global_set)):
         raise RuntimeError(
             f"--global-attn-lr-mult={mult} matched 0 trainable parameters for global_attn_layers={sorted(global_set)}"
         )
-    groups: List[Dict[str, Any]] = [
-        {
-            "params": global_params,
-            "lr": float(base_lr) * mult,
-            "weight_decay": float(weight_decay),
-            "lr_scale": mult,
-        }
-    ]
+    groups: List[Dict[str, Any]] = []
+    if global_params:
+        groups.append(
+            {
+                "params": global_params,
+                "lr": float(base_lr) * mult,
+                "weight_decay": float(weight_decay),
+                "lr_scale": mult,
+            }
+        )
+    if l23_kv_params:
+        eff_kv_scale = (mult if fanout_idx in global_set else 1.0) * kv_scale
+        groups.append(
+            {
+                "params": l23_kv_params,
+                "lr": float(base_lr) * eff_kv_scale,
+                "weight_decay": float(weight_decay),
+                "lr_scale": eff_kv_scale,
+                "group_name": f"layer_{fanout_idx}_kv",
+            }
+        )
     if other_params:
         groups.append(
             {
@@ -1248,7 +1501,9 @@ def split_global_attn_param_groups(
                 "lr_scale": 1.0,
             }
         )
-    return groups, len(global_params), len(other_params)
+    global_count = len(global_params) + (len(l23_kv_params) if fanout_idx in global_set else 0)
+    other_count = len(other_params) + (len(l23_kv_params) if fanout_idx not in global_set else 0)
+    return groups, global_count, other_count
 
 
 def validate_p10b_distill_args(
@@ -1279,6 +1534,14 @@ def validate_p10b_distill_args(
     w20_multihop_interaction_tau: float = 0.5,
     w20_multihop_interaction_prob: float = 1.0,
     w20_abstention_brier_weight: float = 0.0,
+    w20_brier_post_cite_weight: float = 0.0,
+    w20_v_hidden_kd_weight: float = 0.0,
+    privileged_clean_support_kl_weight: float = 0.0,
+    same_path_rag_kl_weight: float = 0.0,
+    same_path_rag_kl_prob: float = 0.5,
+    l23_kv_lr_scale: float = 1.0,
+    pre_qat_oscar_rv_min_cos: float = 0.9995,
+    pre_qat_oscar_rv_calib_docs: int = 16,
     w20_two_pass_doc_vjp: bool = False,
     live_doc_kv_grad: bool = False,
     p10b_distill_no_live_doc_k: bool = False,
@@ -1325,6 +1588,40 @@ def validate_p10b_distill_args(
     if not math.isfinite(w20_abstention_brier_weight) or w20_abstention_brier_weight < 0.0:
         raise ValueError(
             f"--w20-abstention-brier-weight must be finite >= 0 (got {w20_abstention_brier_weight!r})"
+        )
+    if not math.isfinite(w20_brier_post_cite_weight) or w20_brier_post_cite_weight < 0.0:
+        raise ValueError(
+            f"--w20-brier-post-cite-weight must be finite >= 0 (got {w20_brier_post_cite_weight!r})"
+        )
+    if w20_brier_post_cite_weight > 0.0 and w20_abstention_brier_weight <= 0.0:
+        raise ValueError(
+            "--w20-brier-post-cite-weight > 0 requires --w20-abstention-brier-weight > 0"
+        )
+    if not math.isfinite(w20_v_hidden_kd_weight) or w20_v_hidden_kd_weight < 0.0:
+        raise ValueError(
+            f"--w20-v-hidden-kd-weight must be finite >= 0 (got {w20_v_hidden_kd_weight!r})"
+        )
+    if not math.isfinite(privileged_clean_support_kl_weight) or privileged_clean_support_kl_weight < 0.0:
+        raise ValueError(
+            f"--privileged-clean-support-kl-weight must be finite >= 0 (got {privileged_clean_support_kl_weight!r})"
+        )
+    if not math.isfinite(same_path_rag_kl_weight) or same_path_rag_kl_weight < 0.0:
+        raise ValueError(
+            f"--same-path-rag-kl-weight must be finite >= 0 (got {same_path_rag_kl_weight!r})"
+        )
+    if not math.isfinite(same_path_rag_kl_prob) or not (0.0 <= same_path_rag_kl_prob <= 1.0):
+        raise ValueError(
+            f"--same-path-rag-kl-prob must be finite in [0, 1] (got {same_path_rag_kl_prob!r})"
+        )
+    if not math.isfinite(l23_kv_lr_scale) or l23_kv_lr_scale <= 0.0:
+        raise ValueError(f"--l23-kv-lr-scale must be finite > 0 (got {l23_kv_lr_scale!r})")
+    if not math.isfinite(pre_qat_oscar_rv_min_cos) or not (0.9 <= pre_qat_oscar_rv_min_cos <= 1.0):
+        raise ValueError(
+            f"--pre-qat-oscar-rv-min-cos must be finite in [0.9, 1.0] (got {pre_qat_oscar_rv_min_cos!r})"
+        )
+    if int(pre_qat_oscar_rv_calib_docs) < 1:
+        raise ValueError(
+            f"--pre-qat-oscar-rv-calib-docs must be >= 1 (got {pre_qat_oscar_rv_calib_docs!r})"
         )
     if not math.isfinite(temp) or temp <= 0.0:
         raise ValueError(f"--p10b-distill-temp must be finite > 0 (got {temp!r})")
@@ -1430,6 +1727,7 @@ def compute_p10b_teacher_bias_rows_py(
     cite_lock_head_ramp: float = 1.5,
     cite_lock_noncite_damp: float = -1.0,
     cite_lock_max_tokens: int = 48,
+    required_doc_ids: Optional[Sequence[Any]] = None,
 ) -> Tuple[List[float], Optional[List[float]], Optional[int], Optional[str]]:
     """Compute exact pre-citation & post-citation p10b bias vectors in pure Python.
 
@@ -1479,25 +1777,32 @@ def compute_p10b_teacher_bias_rows_py(
     bias_post: Optional[List[float]] = None
     cite_close_qa_idx: Optional[int] = None
     cited_id: Optional[str] = None
-    if float(cite_lock_head_ramp) != 0.0 or float(cite_lock_noncite_damp) != 0.0:
-        hit = _find_first_matched_cite_close_token_pos(
-            answer_text,
-            ans_offsets,
-            valid_ids,
-            max_cite_tokens=cite_lock_max_tokens,
-        )
-        if hit is not None:
-            ans_tok_idx, cited_id = hit
-            cand_qa_idx = int(q_len) + int(ans_tok_idx)
-            if 0 <= cand_qa_idx < int(qa_len):
-                cite_close_qa_idx = cand_qa_idx
+    # P0-1: Decouple `cite_close_qa_idx` discovery from nonzero lock biases AND protect ALL
+    # required support/bridge chunks (`S_cited U S_bridge`) so hop-2 chunks are never damped.
+    hit = _find_first_matched_cite_close_token_pos(
+        answer_text,
+        ans_offsets,
+        valid_ids,
+        max_cite_tokens=cite_lock_max_tokens,
+    )
+    if hit is not None:
+        ans_tok_idx, cited_id = hit
+        cand_qa_idx = int(q_len) + int(ans_tok_idx)
+        if 0 <= cand_qa_idx < int(qa_len):
+            cite_close_qa_idx = cand_qa_idx
+            if float(cite_lock_head_ramp) != 0.0 or float(cite_lock_noncite_damp) != 0.0:
+                valid_id_set = set(valid_ids)
+                req_union = {str(cid) for cid in _MEM_CITE_ID_RE.findall(answer_text or "") if str(cid).strip()}
+                if required_doc_ids:
+                    req_union.update(str(b).strip() for b in required_doc_ids if str(b).strip())
+                protected_support_ids = {str(cited_id)} | (req_union & valid_id_set)
                 bias_post = [0.0] * int(d_len)
                 for cid_s, st_raw, en_raw in chunk_slot_intervals:
                     st_p = max(0, min(int(d_len), int(st_raw)))
                     en_p = max(st_p, min(int(d_len), int(en_raw)))
                     if en_p <= st_p:
                         continue
-                    if str(cid_s) == cited_id:
+                    if str(cid_s) in protected_support_ids:
                         _add_linear_ramp(bias_post, st_p, en_p, float(cite_lock_head_ramp))
                     elif float(cite_lock_noncite_damp) != 0.0:
                         for p in range(st_p, en_p):
@@ -1525,6 +1830,7 @@ def build_p10b_teacher_bias_matrix(
     cite_lock_head_ramp: float = 1.5,
     cite_lock_noncite_damp: float = -1.0,
     cite_lock_max_tokens: int = 48,
+    required_doc_ids: Optional[Sequence[Any]] = None,
 ) -> Tuple[Any, Optional[int], Optional[str]]:
     """Build `[qa_len, d_len]` FP32 tensor encoding pre-cite and post-cite p10b attention biases."""
     bias_pre, bias_post, cite_close_qa_idx, cited_id = compute_p10b_teacher_bias_rows_py(
@@ -1543,6 +1849,7 @@ def build_p10b_teacher_bias_matrix(
         cite_lock_head_ramp=cite_lock_head_ramp,
         cite_lock_noncite_damp=cite_lock_noncite_damp,
         cite_lock_max_tokens=cite_lock_max_tokens,
+        required_doc_ids=required_doc_ids,
     )
     pre_t = torch_mod.tensor(bias_pre, dtype=torch_mod.float32, device=device)
     mat = pre_t.unsqueeze(0).repeat(int(qa_len), 1)
@@ -2026,6 +2333,11 @@ def run_w20_multihop_interaction_step(
     q_len_b: Optional[int] = None,
     qa_ids_empty: Optional[Sequence[int]] = None,
     q_len_empty: Optional[int] = None,
+    two_pass_doc_vjp: bool = False,
+    doc_ids_ab: Optional[Sequence[int]] = None,
+    doc_ids_a: Optional[Sequence[int]] = None,
+    doc_ids_b: Optional[Sequence[int]] = None,
+    replay_vjp_fn: Optional[Callable[..., int]] = None,
 ) -> Tuple[Optional[float], Dict[str, float]]:
     """P1-1-immune 4-condition Lever #4 execution via exact per-condition chain-rule backward.
 
@@ -2035,6 +2347,11 @@ def run_w20_multihop_interaction_step(
     `controller` holds ONLY that condition's exact KV — producing exact gradients even under
     `gradient_checkpointing=True` with unequal KV lengths across `(AB, A, B, empty)` and
     holding only 1 forward graph in VRAM at a time.
+
+    When `two_pass_doc_vjp=True` (`grok` #2 + `kimi` #4), enables `requires_kv_grad=True` on
+    each active document condition `(AB, A, B)` (preserving `detach_empty=True` and RNG parity)
+    and immediately replays `replay_doc_kv_vjp` so `k_proj`/`v_proj` and layers `0..max(scope)`
+    receive exact multi-hop doc-writer gradients.
     """
     w_f = float(weight)
     tau_f = float(tau)
@@ -2044,6 +2361,11 @@ def run_w20_multihop_interaction_step(
         raise ValueError(f"tau must be finite >= 0 (got {tau!r})")
     if w_f == 0.0:
         return 0.0, {"interaction_i_ab": 0.0, "active_fraction": 0.0}
+    if two_pass_doc_vjp and (not doc_ids_ab or not doc_ids_a or not doc_ids_b):
+        raise ValueError(
+            "run_w20_multihop_interaction_step(two_pass_doc_vjp=True) requires non-empty "
+            "doc_ids_ab, doc_ids_a, and doc_ids_b"
+        )
 
     a_qa = list(qa_ids) if qa_ids_a is None else list(qa_ids_a)
     a_qlen = int(q_len) if q_len_a is None else int(q_len_a)
@@ -2069,11 +2391,16 @@ def run_w20_multihop_interaction_step(
         d_len_c: int,
         c_qa: Sequence[int],
         c_qlen: int,
+        *,
+        requires_kv_grad: bool = False,
     ) -> Tuple[Any, int]:
         inp = torch_mod.tensor([list(c_qa)], dtype=torch_mod.long, device=device)
         if kv_pages is not None:
             controller.set_concat_kv(
-                kv_pages, scope_layers, target_device=device, requires_kv_grad=False
+                kv_pages,
+                scope_layers,
+                target_device=device,
+                requires_kv_grad=bool(requires_kv_grad),
             )
             pos = torch_mod.arange(
                 int(d_len_c), int(d_len_c) + len(c_qa), dtype=torch_mod.long, device=device
@@ -2086,10 +2413,10 @@ def run_w20_multihop_interaction_step(
         return _mean_answer_logprob_from_logits(torch_mod, out.logits, c_qa, c_qlen)
 
     conds = [
-        ("ab", kv_ab, int(d_len_ab), list(qa_ids), int(q_len), -w_f),
-        ("a", kv_a, int(d_len_a), a_qa, a_qlen, +w_f),
-        ("b", kv_b, int(d_len_b), b_qa, b_qlen, +w_f),
-        ("empty", None, 0, e_qa, e_qlen, 0.0 if detach_empty else -w_f),
+        ("ab", kv_ab, int(d_len_ab), list(qa_ids), int(q_len), -w_f, doc_ids_ab),
+        ("a", kv_a, int(d_len_a), a_qa, a_qlen, +w_f, doc_ids_a),
+        ("b", kv_b, int(d_len_b), b_qa, b_qlen, +w_f, doc_ids_b),
+        ("empty", None, 0, e_qa, e_qlen, 0.0 if detach_empty else -w_f, None),
     ]
 
     rng_states: Dict[str, Tuple[Any, Optional[Any]]] = {}
@@ -2097,9 +2424,9 @@ def run_w20_multihop_interaction_step(
     n_toks: Dict[str, int] = {}
     try:
         with torch_mod.no_grad():
-            for cname, kv_p, dl_c, c_qa, c_ql, _coeff in conds:
+            for cname, kv_p, dl_c, c_qa, c_ql, _coeff, _c_doc_ids in conds:
                 rng_states[cname] = _capture_rng()
-                lp_t, n_t = _forward_logp(kv_p, dl_c, c_qa, c_ql)
+                lp_t, n_t = _forward_logp(kv_p, dl_c, c_qa, c_ql, requires_kv_grad=False)
                 vals[cname] = float(lp_t.item())
                 n_toks[cname] = int(n_t)
 
@@ -2119,6 +2446,8 @@ def run_w20_multihop_interaction_step(
                 "active_fraction": 0.0,
                 "nonfinite_skipped": 1.0,
                 "n_answer_tokens": float(n_toks["ab"]),
+                "vjp_replayed_conditions": 0.0,
+                "vjp_replayed_layers": 0.0,
             }
 
         hinge_val = max(0.0, tau_f - i_ab)
@@ -2131,23 +2460,43 @@ def run_w20_multihop_interaction_step(
             "active_fraction": 1.0 if hinge_val > 0.0 else 0.0,
             "nonfinite_skipped": 0.0,
             "n_answer_tokens": float(n_toks["ab"]),
+            "vjp_replayed_conditions": 0.0,
+            "vjp_replayed_layers": 0.0,
         }
         if not math.isfinite(hinge_val):
             return None, stats
         if hinge_val > 0.0:
             post_rng = _capture_rng()
+            eff_replay_fn = replay_vjp_fn if replay_vjp_fn is not None else replay_doc_kv_vjp
             try:
-                for cname, kv_p, dl_c, c_qa, c_ql, coeff in conds:
+                for cname, kv_p, dl_c, c_qa, c_ql, coeff, c_doc_ids in conds:
                     if coeff == 0.0:
                         continue
                     _restore_rng(rng_states[cname])
-                    lp_t, _ = _forward_logp(kv_p, dl_c, c_qa, c_ql)
+                    use_cond_vjp = bool(two_pass_doc_vjp and kv_p is not None and c_doc_ids is not None)
+                    lp_t, _ = _forward_logp(
+                        kv_p, dl_c, c_qa, c_ql, requires_kv_grad=use_cond_vjp
+                    )
                     if not bool(torch_mod.isfinite(lp_t).all()):
                         stats["nonfinite_skipped"] = 1.0
                         raise RuntimeError(
                             f"Non-finite Lever #4 replay log-prob on condition {cname!r}"
                         )
                     (float(coeff) * lp_t).backward()
+                    if use_cond_vjp:
+                        cond_kv_grads = controller.consume_doc_kv_grads()
+                        n_replayed = int(
+                            eff_replay_fn(
+                                model,
+                                controller,
+                                c_doc_ids,
+                                str(device),
+                                scope_layers,
+                                cond_kv_grads,
+                            )
+                        )
+                        stats["vjp_replayed_conditions"] += 1.0
+                        stats["vjp_replayed_layers"] += float(n_replayed)
             finally:
                 _restore_rng(post_rng)
         return hinge_val, stats
@@ -2199,6 +2548,45 @@ def resolve_abstention_first_token_ids(
     return sorted(tok_ids)
 
 
+def resolve_post_cite_abstention_first_token_ids(
+    tokenizer: Any,
+    opening_strings: Optional[Sequence[str]] = None,
+) -> List[int]:
+    """Resolve first-token IDs for refusal phrases immediately following `[mem:ID]`.
+
+    Includes both raw `phrase` and space-prefixed `" " + phrase` tokenizations (filtering out
+    bare whitespace and citation `'['`) so SentencePiece leading-space tokens (e.g. `▁I` in
+    `"[mem:59520] I cannot determine..."`) are always penalized by post-`]` Brier (`kimi` #3).
+    """
+    base_ids = set(
+        resolve_abstention_first_token_ids(
+            tokenizer,
+            opening_strings=opening_strings,
+            reject_citation_prefix_collision=True,
+        )
+    )
+    forbidden_ids: set[int] = set()
+    for probe in ("[mem:1]", "[mem:", "[", " ", "\n"):
+        enc = tokenizer(probe, add_special_tokens=False)
+        p_ids = enc.input_ids if hasattr(enc, "input_ids") else enc["input_ids"]
+        if p_ids and len(p_ids) == 1:
+            forbidden_ids.add(int(p_ids[0]))
+        elif p_ids and probe.startswith("["):
+            forbidden_ids.add(int(p_ids[0]))
+
+    phrases = DEFAULT_ABSTENTION_OPENING_STRINGS if opening_strings is None else opening_strings
+    for phrase in phrases:
+        if not phrase:
+            continue
+        enc_sp = tokenizer(" " + str(phrase), add_special_tokens=False)
+        sp_ids = enc_sp.input_ids if hasattr(enc_sp, "input_ids") else enc_sp["input_ids"]
+        if sp_ids:
+            tid = int(sp_ids[0])
+            if tid >= 0 and tid not in forbidden_ids:
+                base_ids.add(tid)
+    return sorted(base_ids)
+
+
 def is_hard_positive_sparse_needle_example(
     ex: Dict[str, Any],
     doc_txt: str,
@@ -2229,20 +2617,29 @@ def compute_w20_abstention_brier_loss(
     abstain_first_token_ids: Sequence[int],
     gold_first_token_id: Optional[int] = None,
     skip_on_positive_token_collision: bool = True,
+    post_cite_pos: Optional[int] = None,
+    post_cite_weight: float = 0.0,
+    post_cite_abstain_token_ids: Optional[Sequence[int]] = None,
+    post_cite_gold_token_id: Optional[int] = None,
 ) -> Tuple[Any, Optional[float], Dict[str, float]]:
-    """Pure-Weights Lever #5 (`#557` Idea 5): Proper-Scoring Abstention Brier Calibration.
+    """Pure-Weights Lever #5 (`#557` Idea 5) + Post-`]` Citation-Conditioned Brier (`kimi` #3).
 
     Computes exact first-token abstention probability mass over a fixed token set `A`:
         p_abstain = sum_{v in A} softmax(z_{pos0})_v = exp(LSE_{v in A}(z_v) - LSE_{v in V}(z_v))
         L_brier = (p_abstain - y_abstain)^2
+                  + post_cite_weight * 1[y=0] * p_abstain(z_{cite_close})^2
 
     Preserves strict proper scoring by keeping `A` fixed across `y=1` (insufficient) and `y=0`
     (hard-positive sparse-needle) rows; when `skip_on_positive_token_collision=True`, skips
-    ambiguous positive rows whose gold first token collides with `A` rather than distorting `A`.
+    ambiguous positive rows whose gold first token collides with `A` (e.g. `"No, it was Oslo."`,
+    `#739` P0-3) rather than distorting `A`.
     """
     y_f = float(y_abstain)
     if not math.isfinite(y_f) or not (0.0 <= y_f <= 1.0):
         raise ValueError(f"y_abstain must be finite in [0, 1] (got {y_abstain!r})")
+    pc_w = float(post_cite_weight)
+    if not math.isfinite(pc_w) or pc_w < 0.0:
+        raise ValueError(f"post_cite_weight must be finite >= 0 (got {post_cite_weight!r})")
 
     seq_len = int(student_logits.shape[1])
     vocab_size = int(student_logits.shape[2])
@@ -2252,30 +2649,52 @@ def compute_w20_abstention_brier_loss(
             f"First answer logit position q_len-1={pos0} out of bounds for seq_len={seq_len}"
         )
 
-    unique_ids: List[int] = []
-    seen_ids: set[int] = set()
-    for raw_tid in abstain_first_token_ids:
-        tid = int(raw_tid)
-        if tid < 0 or tid >= vocab_size:
-            raise ValueError(
-                f"abstain_first_token_id {tid} out of range for vocab_size={vocab_size}"
-            )
-        if tid not in seen_ids:
-            seen_ids.add(tid)
-            unique_ids.append(tid)
-    if not unique_ids:
-        raise ValueError("abstain_first_token_ids must be non-empty")
+    def _dedup_ids(raw_ids: Sequence[int]) -> Tuple[List[int], Set[int]]:
+        u_ids: List[int] = []
+        s_ids: Set[int] = set()
+        for raw_tid in raw_ids:
+            tid = int(raw_tid)
+            if tid < 0 or tid >= vocab_size:
+                raise ValueError(
+                    f"abstain_first_token_id {tid} out of range for vocab_size={vocab_size}"
+                )
+            if tid not in s_ids:
+                s_ids.add(tid)
+                u_ids.append(tid)
+        if not u_ids:
+            raise ValueError("abstain_first_token_ids must be non-empty")
+        return u_ids, s_ids
 
-    if (
+    unique_ids, seen_ids = _dedup_ids(abstain_first_token_ids)
+
+    pos0_collided = bool(
         skip_on_positive_token_collision
         and y_f == 0.0
         and gold_first_token_id is not None
         and int(gold_first_token_id) in seen_ids
-    ):
+    )
+    if pos0_collided:
         return None, None, {
             "skipped_token_collision": 1.0,
+            "skipped_abstain_opening_mismatch": 0.0,
             "y_abstain": y_f,
             "n_abstain_tokens": float(len(unique_ids)),
+            "post_cite_applied": 0.0,
+        }
+    # P1-2: Never create opposing CE-vs-Brier gradients on y=1 abstention rows whose gold
+    # opening token (e.g. "There" in "There is insufficient evidence...") lies outside A.
+    abstain_opening_mismatch = bool(
+        y_f == 1.0
+        and gold_first_token_id is not None
+        and int(gold_first_token_id) not in seen_ids
+    )
+    if abstain_opening_mismatch:
+        return None, None, {
+            "skipped_token_collision": 0.0,
+            "skipped_abstain_opening_mismatch": 1.0,
+            "y_abstain": y_f,
+            "n_abstain_tokens": float(len(unique_ids)),
+            "post_cite_applied": 0.0,
         }
 
     z0 = student_logits[0, pos0, :].float()
@@ -2286,6 +2705,37 @@ def compute_w20_abstention_brier_loss(
     p_abstain = torch_mod.exp(log_p_abstain.clamp_max(0.0))
     y_t = torch_mod.tensor(y_f, dtype=torch_mod.float32, device=z0.device)
     brier = (p_abstain - y_t) * (p_abstain - y_t)
+
+    post_cite_applied = 0.0
+    p_abstain_post_f = 0.0
+    if (
+        pc_w > 0.0
+        and y_f == 0.0
+        and post_cite_pos is not None
+        and 0 <= int(post_cite_pos) < seq_len
+    ):
+        pc_ids, pc_seen = (
+            _dedup_ids(post_cite_abstain_token_ids)
+            if post_cite_abstain_token_ids is not None
+            else (unique_ids, seen_ids)
+        )
+        pc_collided = bool(
+            skip_on_positive_token_collision
+            and post_cite_gold_token_id is not None
+            and int(post_cite_gold_token_id) in pc_seen
+        )
+        if not pc_collided:
+            z_pc = student_logits[0, int(post_cite_pos), :].float()
+            pc_idx_t = torch_mod.tensor(pc_ids, dtype=torch_mod.long, device=z_pc.device)
+            log_p_pc = (
+                torch_mod.logsumexp(z_pc.index_select(0, pc_idx_t), dim=0)
+                - torch_mod.logsumexp(z_pc, dim=0)
+            )
+            p_pc = torch_mod.exp(log_p_pc.clamp_max(0.0))
+            brier = brier + pc_w * (p_pc * p_pc)
+            p_abstain_post_f = float(p_pc.detach().item())
+            post_cite_applied = 1.0
+
     brier_f = float(brier.detach().item())
     stats = {
         "p_abstain": float(p_abstain.detach().item()),
@@ -2293,8 +2743,332 @@ def compute_w20_abstention_brier_loss(
         "brier": brier_f,
         "skipped_token_collision": 0.0,
         "n_abstain_tokens": float(len(unique_ids)),
+        "post_cite_applied": post_cite_applied,
+        "p_abstain_post_cite": p_abstain_post_f,
     }
     return brier, brier_f, stats
+
+
+def compute_v_hidden_kd_loss(
+    torch_mod: Any,
+    student_hidden_by_layer: Mapping[int, Any],
+    teacher_hidden_by_layer: Mapping[int, Any],
+    layer_indices: Sequence[int],
+    *,
+    eps: float = 1e-6,
+) -> Tuple[Any, Optional[float], int]:
+    """Answer-aligned normalized hidden-state / V-readout MSE KD (`kimi` #1, `#736`/`#740`).
+
+    Computes `mean_{l in L} mean_t ||h_hat^S_{l,t} - h_hat^T_{l,t}||_2^2` where
+    `h_hat = h / max(||h||_2, eps)`. Supervises content/value routing across global layers
+    `{5, 11, 17, 23, 29, 35, 41}` rather than QK attention weights alone.
+    """
+    terms: List[Any] = []
+    eps_f = max(1e-12, float(eps))
+    for li in sorted({int(i) for i in layer_indices}):
+        if li not in student_hidden_by_layer or li not in teacher_hidden_by_layer:
+            continue
+        hs = student_hidden_by_layer[li].float()
+        ht = teacher_hidden_by_layer[li].detach().to(device=hs.device, dtype=torch_mod.float32)
+        if tuple(hs.shape) != tuple(ht.shape):
+            raise ValueError(
+                f"V-hidden KD shape mismatch at layer {li}: student {tuple(hs.shape)} != teacher {tuple(ht.shape)}"
+            )
+        if hs.numel() == 0:
+            continue
+        hs_hat = hs / hs.norm(dim=-1, keepdim=True).clamp_min(eps_f)
+        ht_hat = ht / ht.norm(dim=-1, keepdim=True).clamp_min(eps_f)
+        mse = (hs_hat - ht_hat).pow(2).sum(dim=-1).mean()
+        if bool(torch_mod.isfinite(mse).all()):
+            terms.append(mse)
+    if not terms:
+        return None, None, 0
+    loss = torch_mod.stack(terms).mean()
+    return loss, float(loss.detach().item()), len(terms)
+
+
+def compute_privileged_clean_support_kl_loss(
+    torch_mod: Any,
+    student_logits: Any,
+    clean_teacher_logits: Any,
+    qa_ids: Sequence[int],
+    q_len: int,
+    *,
+    ans_offsets: Optional[Sequence[Tuple[int, int]]] = None,
+    answer_text: str = "",
+    valid_chunk_ids: Sequence[str] = (),
+    exclude_cite_prefix: bool = True,
+    temp: float = 1.0,
+    ce_safety_max_teacher_nll: float = 3.0,
+    ce_safety_margin: float = 1.0,
+) -> Tuple[Any, Optional[float], Dict[str, float]]:
+    """Rank-1 Privileged Clean-Support-Only Text-RAG Super-Teacher KL (`#739` / `#740`).
+
+    Distills the distractor-free gold-support-only Text-RAG teacher distribution into the
+    noisy 8-chunk `MongrelKV` student over answer-body tokens (excluding leading `[mem:ID]`
+    citation prefix tokens when `exclude_cite_prefix=True`). Includes a CE safety fallback
+    skipping KL on any row where the clean teacher assigns worse gold NLL than allowed.
+    """
+    ans_len = len(qa_ids) - int(q_len)
+    if ans_len <= 0 or student_logits is None or clean_teacher_logits is None:
+        return None, None, {"skipped": 1.0, "ce_fallback": 0.0, "n_tokens": 0.0}
+
+    start_pos = int(q_len) - 1
+    end_pos = min(len(qa_ids) - 1, int(student_logits.shape[1]), int(clean_teacher_logits.shape[1]))
+    if end_pos <= start_pos:
+        return None, None, {"skipped": 1.0, "ce_fallback": 0.0, "n_tokens": 0.0}
+
+    body_start_pos = start_pos
+    if exclude_cite_prefix and ans_offsets and answer_text and valid_chunk_ids:
+        hit = _find_first_matched_cite_close_token_pos(answer_text, ans_offsets, valid_chunk_ids)
+        if hit is not None:
+            cite_close_tok, _cid = hit
+            cand_start = int(q_len) + int(cite_close_tok)
+            if start_pos < cand_start < end_pos:
+                body_start_pos = cand_start
+
+    dev = student_logits.device
+    tgt = torch_mod.tensor(
+        [int(qa_ids[p + 1]) for p in range(body_start_pos, end_pos)],
+        dtype=torch_mod.long,
+        device=dev,
+    )
+    s_slice = student_logits[0, body_start_pos:end_pos, :].float()
+    t_slice = clean_teacher_logits[0, body_start_pos:end_pos, :].detach().to(
+        device=dev, dtype=torch_mod.float32
+    )
+
+    with torch_mod.no_grad():
+        t_nll = float(torch_mod.nn.functional.cross_entropy(t_slice, tgt, reduction="mean").item())
+        s_nll = float(torch_mod.nn.functional.cross_entropy(s_slice.detach(), tgt, reduction="mean").item())
+    if (
+        not math.isfinite(t_nll)
+        or (ce_safety_max_teacher_nll > 0.0 and t_nll > float(ce_safety_max_teacher_nll))
+        or (math.isfinite(s_nll) and ce_safety_margin > 0.0 and t_nll > s_nll + float(ce_safety_margin))
+    ):
+        return None, None, {
+            "skipped": 0.0,
+            "ce_fallback": 1.0,
+            "teacher_nll": t_nll,
+            "student_nll": s_nll,
+            "n_tokens": float(end_pos - body_start_pos),
+        }
+
+    t_val = max(1e-3, float(temp))
+    s_log_p = torch_mod.nn.functional.log_softmax(s_slice / t_val, dim=-1)
+    t_p = torch_mod.nn.functional.softmax(t_slice / t_val, dim=-1)
+    kl = torch_mod.nn.functional.kl_div(s_log_p, t_p, reduction="none").sum(dim=-1).mean() * (
+        t_val * t_val
+    )
+    kl_f = float(kl.detach().item())
+    if not math.isfinite(kl_f):
+        return None, None, {"skipped": 1.0, "ce_fallback": 0.0, "n_tokens": float(end_pos - body_start_pos)}
+    return kl, kl_f, {
+        "skipped": 0.0,
+        "ce_fallback": 0.0,
+        "teacher_nll": t_nll,
+        "student_nll": s_nll,
+        "n_tokens": float(end_pos - body_start_pos),
+    }
+
+
+def _register_layer_hidden_capture_hooks(
+    layers: Sequence[Any],
+    layer_indices: Sequence[int],
+    *,
+    slice_start: int,
+    slice_end: int,
+    tail_len: Optional[int] = None,
+    detach: bool = True,
+) -> Tuple[Dict[int, Any], List[Any]]:
+    """Register forward hooks on decoder layers (runs OUTSIDE gradient checkpointing!) to capture
+    answer-aligned hidden states for `--w20-v-hidden-kd-weight`. Caller must remove handles in `finally:`.
+    """
+    captured: Dict[int, Any] = {}
+    handles: List[Any] = []
+    for li in sorted({int(i) for i in layer_indices}):
+        if not (0 <= li < len(layers)):
+            continue
+
+        def _make_hook(idx: int) -> Callable[..., None]:
+            def _hook(_mod: Any, _inp: Any, out: Any) -> None:
+                h = out[0] if isinstance(out, tuple) else out
+                if tail_len is not None:
+                    h = h[:, -int(tail_len) :, :]
+                h_sub = h[:, int(slice_start) : int(slice_end), :]
+                captured[idx] = h_sub.detach() if detach else h_sub
+
+            return _hook
+
+        handles.append(layers[li].register_forward_hook(_make_hook(li)))
+    return captured, handles
+
+
+def apply_pre_qat_pure_orthogonal_oscar_rv_gate(
+    torch_mod: Any,
+    base_model: Any,
+    layers: Sequence[Any],
+    controller: Any,
+    calib_doc_ids_list: Sequence[Sequence[int]],
+    probe_input_ids: Any,
+    scope_layers: Sequence[int],
+    device: Any,
+    *,
+    min_cos: float = 0.9995,
+    strict: bool = False,
+) -> Dict[str, Any]:
+    """Pre-QAT pure-orthogonal OSCAR `R_V` fold (`use_channel_scales=False`) with atomic rollback gate.
+
+    Calibrates per-KV-head pure-orthogonal `R_V` strictly on train-only docs, folds into untied
+    `v_proj` + all KV-sharing consumer `o_proj` weights (e.g. Bolt `L23 -> [23, 29, 35, 41]`),
+    and verifies BF16 logit equivalence (`min_cos >= min_cos` and `all_top1_match == True`).
+    Atomically restores original weights on gate failure unless `strict=True` (which raises).
+    """
+    if not calib_doc_ids_list:
+        raise ValueError("apply_pre_qat_pure_orthogonal_oscar_rv_gate requires at least 1 calibration doc")
+    min_cos_f = float(min_cos)
+
+    # Resolve owning global layers in scope_layers and their KV-sharing consumer layers.
+    scope_set = {int(i) for i in scope_layers}
+    owning_global: List[int] = []
+    consumers_by_owner: Dict[int, List[int]] = {}
+    for idx, lyr in enumerate(layers):
+        attn = lyr.self_attn
+        if controller._layer_is_sliding(attn):
+            continue
+        is_shared = bool(getattr(attn, "is_kv_shared_layer", False))
+        if not is_shared and idx in scope_set:
+            owning_global.append(idx)
+            consumers_by_owner.setdefault(idx, [idx])
+        elif is_shared and int(controller.full_donor_layer) in scope_set:
+            consumers_by_owner.setdefault(int(controller.full_donor_layer), []).append(idx)
+    if not owning_global:
+        raise RuntimeError(f"Pre-QAT OSCAR R_V found 0 owning global layers in scope={sorted(scope_set)}")
+
+    # Snapshot original weights on CPU for guaranteed atomic rollback.
+    backup: Dict[Tuple[int, str], Tuple[Any, Any]] = {}
+    for owner in owning_global:
+        vp = layers[owner].self_attn.v_proj
+        backup[(owner, "v_weight")] = (vp.weight, vp.weight.detach().cpu().clone())
+        if getattr(vp, "bias", None) is not None:
+            backup[(owner, "v_bias")] = (vp.bias, vp.bias.detach().cpu().clone())
+        for c_idx in consumers_by_owner[owner]:
+            op = layers[c_idx].self_attn.o_proj
+            backup[(c_idx, "o_weight")] = (op.weight, op.weight.detach().cpu().clone())
+
+    def _rollback() -> None:
+        with torch_mod.no_grad():
+            for param, orig_cpu in backup.values():
+                param.data.copy_(orig_cpu.to(device=param.device, dtype=param.dtype))
+
+    base_model.eval()
+    controller.set_off()
+    with torch_mod.no_grad():
+        ref_logits = base_model(input_ids=probe_input_ids, use_cache=False).logits.float()
+
+    # Collect calibration V activations from train-only docs.
+    v_samples_by_layer: Dict[int, List[Any]] = {li: [] for li in owning_global}
+    with torch_mod.no_grad():
+        for doc_ids in calib_doc_ids_list:
+            if not doc_ids:
+                continue
+            pages, _ = extract_doc_kv_pages_from_ids(
+                base_model, controller, doc_ids, str(device), owning_global
+            )
+            for li in owning_global:
+                _k, v_t = pages[li]
+                # Shape [1, n_kv, L, D] -> [n_kv, L, D] on CPU FP32
+                v_samples_by_layer[li].append(v_t[0].detach().to(device="cpu", dtype=torch_mod.float32))
+
+    layer_reports: Dict[str, Any] = {}
+    try:
+        for li in owning_global:
+            if not v_samples_by_layer[li]:
+                raise RuntimeError(f"Pre-QAT OSCAR R_V collected 0 V samples for layer {li}")
+            v_cat = torch_mod.cat(v_samples_by_layer[li], dim=1)  # [n_kv, total_L, D]
+            attn = layers[li].self_attn
+            n_kv = int(v_cat.shape[0])
+            head_dim = int(v_cat.shape[-1])
+            n_q = int(attn.o_proj.weight.shape[1]) // head_dim
+
+            r_list: List[Any] = []
+            mse_before_sum = 0.0
+            mse_after_sum = 0.0
+            for h in range(n_kv):
+                vh = v_cat[h]  # [total_L, D]
+                rv_h, _s_none, _meta = fit_oscar_scales_and_value_rotation(
+                    vh, use_channel_scales=False
+                )
+                r_list.append(rv_h)
+                # Measure pre-fold vs post-fold Q4 MSE on calibration V activations.
+                vh_4d = vh.unsqueeze(0).unsqueeze(0)
+                q_pre = quantize_dequantize_kv(vh_4d, 4)
+                vh_rot = (vh @ rv_h).unsqueeze(0).unsqueeze(0)
+                q_post_rot = quantize_dequantize_kv(vh_rot, 4)
+                q_post = q_post_rot.squeeze(0).squeeze(0) @ rv_h.transpose(0, 1)
+                mse_before_sum += float((q_pre.squeeze(0).squeeze(0) - vh).pow(2).mean().item())
+                mse_after_sum += float((q_post - vh).pow(2).mean().item())
+
+            consumer_o_projs = [layers[c_idx].self_attn.o_proj for c_idx in consumers_by_owner[li]]
+            fold_meta = fold_oscar_value_rotation_into_vo_weights(
+                attn.v_proj,
+                consumer_o_projs,
+                r_list,
+                num_attention_heads=n_q,
+                num_key_value_heads=n_kv,
+                channel_scales_per_kv_head=None,
+                k_proj=getattr(attn, "k_proj", None),
+                q_proj=getattr(attn, "q_proj", None),
+                v_norm=getattr(attn, "v_norm", None),
+            )
+            red_pct = (
+                100.0 * (1.0 - (mse_after_sum / max(mse_before_sum, 1e-12)))
+                if mse_before_sum > 0.0
+                else 0.0
+            )
+            layer_reports[str(li)] = {
+                "consumers": list(consumers_by_owner[li]),
+                "v_q4_mse_before": round(mse_before_sum / float(n_kv), 8),
+                "v_q4_mse_after": round(mse_after_sum / float(n_kv), 8),
+                "v_q4_mse_reduction_pct": round(red_pct, 2),
+                "max_orthogonality_err": fold_meta["max_orthogonality_err"],
+            }
+
+        controller.set_off()
+        with torch_mod.no_grad():
+            post_logits = base_model(input_ids=probe_input_ids, use_cache=False).logits.float()
+
+        all_finite = bool(torch_mod.isfinite(post_logits).all())
+        cos_per_pos = torch_mod.nn.functional.cosine_similarity(
+            ref_logits.reshape(-1, ref_logits.shape[-1]),
+            post_logits.reshape(-1, post_logits.shape[-1]),
+            dim=-1,
+        )
+        measured_min_cos = float(cos_per_pos.min().item()) if all_finite else float("nan")
+        max_abs_diff = float((ref_logits - post_logits).abs().max().item()) if all_finite else float("inf")
+        all_top1 = bool((ref_logits.argmax(dim=-1) == post_logits.argmax(dim=-1)).all().item()) if all_finite else False
+        passed = bool(all_finite and all_top1 and math.isfinite(measured_min_cos) and measured_min_cos >= min_cos_f)
+
+        report = {
+            "applied": passed,
+            "min_cos_threshold": min_cos_f,
+            "measured_min_cos": round(measured_min_cos, 6) if math.isfinite(measured_min_cos) else None,
+            "max_abs_diff": round(max_abs_diff, 6) if math.isfinite(max_abs_diff) else None,
+            "all_top1_match": all_top1,
+            "calib_docs": len(calib_doc_ids_list),
+            "layers": layer_reports,
+        }
+        if not passed:
+            _rollback()
+            if strict:
+                raise RuntimeError(
+                    f"Pre-QAT pure-orthogonal OSCAR R_V gate FAILED (min_cos={measured_min_cos:.6f} < {min_cos_f}, "
+                    f"all_top1={all_top1}); weights rolled back."
+                )
+        return report
+    except Exception:
+        _rollback()
+        raise
 
 
 def compute_decomposed_memory_attn_loss(
@@ -2312,6 +3086,7 @@ def compute_decomposed_memory_attn_loss(
     cite_close_qa_idx: Optional[int] = None,
     q_start_offset: int = 0,
     head_ramp_tokens: int = 128,
+    gate_kl_evidence_only: bool = False,
 ) -> Tuple[Any, Optional[float], Optional[float]]:
     """W20 decomposed memory-gate Bernoulli KL + scale-invariant pairwise attention log-odds loss.
 
@@ -2354,9 +3129,14 @@ def compute_decomposed_memory_attn_loss(
         if float(gate_kl_weight) > 0.0 and int(s_f.shape[-1]) > d_len:
             # P1-6: Exact logit-space Bernoulli KL (`binary_cross_entropy_with_logits` - H(m_T))
             # over supported rows that have at least one valid doc key AND one valid self key.
-            # Keeps corrective gradients live even at extreme log-odds (|z_S| >= 20) where
-            # probability clamping kills dL/dz_S to 0, and stays exact at endpoints m_T in {0, 1}.
+            # P0-4: When `gate_kl_evidence_only=True` and valid evidence chunk intervals exist,
+            # restrict doc mass strictly to evidence chunk spans (excluding BOS/system/XML framing).
             doc_valid = valid_m[..., :d_len]
+            if gate_kl_evidence_only and valid_chunks:
+                ev_span_mask = torch_mod.zeros(d_len, dtype=torch_mod.bool, device=s_f.device)
+                for _cid_ev, st_ev, en_ev in valid_chunks:
+                    ev_span_mask[st_ev:en_ev] = True
+                doc_valid = doc_valid & ev_span_mask
             self_valid = valid_m[..., d_len:]
             row_supported = doc_valid.any(dim=-1) & self_valid.any(dim=-1)
             if bool(row_supported.any()):
@@ -2805,9 +3585,11 @@ _STRICT_ABSTAIN_ANSWER_RE = re.compile(
     r"^(?:\[mem:none\]\s*)?"
     r"(?:"
     r"i\s+(?:cannot|can't|do\s+not|don't|am\s+unable\s+to)\s+(?:determine|answer|know|find|confirm|verify)\b"
+    r"|there\s+is\s+(?:insufficient|no)\s+(?:relevant\s+)?(?:evidence|information|record|records|memory|memories)\b"
     r"|insufficient\s+(?:evidence|information)\b"
     r"|unable\s+to\s+(?:answer|determine)\b"
     r"|cannot\s+(?:determine|answer)\b"
+    r"|not\s+mentioned\b"
     r"|(?:the\s+)?(?:provided\s+|available\s+|retrieved\s+)?(?:memory|memories|records|context|documents|evidence)\s+(?:do(?:es)?\s+not|don't)\s+(?:mention|contain|specify|provide|include)\b"
     r"|not\s+found\s+in\s+(?:the\s+)?(?:provided\s+|available\s+|retrieved\s+)?(?:memory|memories|records|context|documents|evidence)\b"
     r"|no\s+(?:relevant\s+)?(?:evidence|information|record|memory)\s+(?:was\s+)?(?:found|provided|available)\b"
@@ -2893,11 +3675,13 @@ def apply_distractor_page_dropout(
     answer: str,
     rng: random.Random,
     drop_prob: float,
+    *,
+    required_doc_ids: Optional[Sequence[Any]] = None,
 ) -> Tuple[str, int]:
-    """Wave 9 T3: Drop uncited/distractor `[mem:ID]` blocks with probability `drop_prob`.
+    """Wave 9 T3 + P0-2: Drop uncited/distractor `[mem:ID]` blocks with probability `drop_prob`.
 
-    Protects any block whose ID is cited in `answer`, or (when uncited) any block whose body
-    (excluding `[mem:ID]` headers) shares a token-boundary content word (non-stopword) or
+    Protects any block in `S_required = S_cited U S_bridge`, or (when uncited) any block whose
+    body (excluding `[mem:ID]` headers) shares a token-boundary content word (non-stopword) or
     numeric/date token with `answer`. Preserves original `<mem_result ...>` wrapper attributes
     and surrounding text. Fails closed (`return doc_txt, 0`) whenever zero blocks are protected.
     Returns `(updated_doc_txt, num_blocks_dropped)`.
@@ -2907,11 +3691,13 @@ def apply_distractor_page_dropout(
     blocks = _split_mem_result_blocks(doc_txt)
     if len(blocks) < 2:
         return doc_txt, 0
-    cited_ids = set(_MEM_CITE_ID_RE.findall(answer or ""))
+    cited_ids = {str(cid) for cid in _MEM_CITE_ID_RE.findall(answer or "") if str(cid).strip()}
+    if required_doc_ids:
+        cited_ids.update(str(b).strip() for b in required_doc_ids if str(b).strip())
     ans_toks = _extract_t3_content_tokens(answer or "")
     protected_indices: set[int] = set()
     for idx, (mid, blk) in enumerate(blocks):
-        if mid in cited_ids:
+        if str(mid) in cited_ids:
             protected_indices.add(idx)
             continue
         if ans_toks:
@@ -3526,8 +4312,13 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     if any("ConditionalGeneration" in a for a in arch_list):
         from transformers import AutoModelForImageTextToText
 
+        mm_attn_kw = hf_from_pretrained_attn_kwargs(
+            getattr(args, "attn_implementation", "auto"),
+            needs_output_attentions=False,
+            is_multimodal_conditional_gen=True,
+        )
         base_model = AutoModelForImageTextToText.from_pretrained(
-            args.model, dtype=dtype, attn_implementation=attn_impl
+            args.model, dtype=dtype, **mm_attn_kw
         ).to(device)
     else:
         base_model = AutoModelForCausalLM.from_pretrained(
@@ -3535,9 +4326,107 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         ).to(device)
     base_model.config.use_cache = False
 
+    # Opt-in Pre-QAT pure-orthogonal OSCAR R_V fold (4-way panel convergence; must run on unadapted/merged base BEFORE LoRA).
+    pre_qat_oscar_rv = bool(getattr(args, "pre_qat_oscar_rv", False))
+    pre_qat_oscar_rv_min_cos = float(
+        0.9995
+        if getattr(args, "pre_qat_oscar_rv_min_cos", None) is None
+        else args.pre_qat_oscar_rv_min_cos
+    )
+    pre_qat_oscar_rv_calib_docs = int(
+        16
+        if getattr(args, "pre_qat_oscar_rv_calib_docs", None) is None
+        else args.pre_qat_oscar_rv_calib_docs
+    )
+    pre_qat_oscar_rv_strict = bool(getattr(args, "pre_qat_oscar_rv_strict", False))
+    pre_qat_oscar_rv_report: Optional[Dict[str, Any]] = None
+    folded_base_model_dir: Optional[str] = None
+    if pre_qat_oscar_rv:
+        if getattr(args, "init_adapter", ""):
+            raise ValueError(
+                "--pre-qat-oscar-rv cannot be combined with --init-adapter (unmerged LoRA cannot be folded); "
+                "merge your clean adapter into base_model first (e.g. W20G/W20H merged base) and omit --init-adapter"
+            )
+        if not math.isfinite(pre_qat_oscar_rv_min_cos) or not (0.9 <= pre_qat_oscar_rv_min_cos <= 1.0):
+            raise ValueError(
+                f"--pre-qat-oscar-rv-min-cos must be finite in [0.9, 1.0] (got {pre_qat_oscar_rv_min_cos!r})"
+            )
+        if pre_qat_oscar_rv_calib_docs < 1:
+            raise ValueError(
+                f"--pre-qat-oscar-rv-calib-docs must be >= 1 (got {pre_qat_oscar_rv_calib_docs!r})"
+            )
+        base_layers_pre = _find_decoder_layers(base_model)
+        oscar_ctrl = MongrelKvController(
+            layers=base_layers_pre,
+            apply_rotary_fn=mg4.apply_rotary_pos_emb,
+            attention_fn=mg4.eager_attention_forward,
+            sliding_window=512,
+        )
+        oscar_calib_ids: List[List[int]] = []
+        for ex_cal in examples:
+            if len(oscar_calib_ids) >= pre_qat_oscar_rv_calib_docs:
+                break
+            if not ex_cal.get("doc_txt") or _is_cf_or_abstention_example(ex_cal):
+                continue
+            packed_cal = _pack_doc_txt_safely(
+                tokenizer,
+                ex_cal["doc_txt"],
+                min(int(args.max_doc_tokens), 1024),
+                answer=ex_cal.get("answer", ""),
+                normalize_headers=bool(getattr(args, "normalize_train_mem_headers", False)),
+            )
+            if not packed_cal:
+                continue
+            try:
+                c_d_ids, _ = build_paired_chat_token_ids(tokenizer, packed_cal, ex_cal["question"])
+            except Exception:
+                continue
+            if c_d_ids:
+                oscar_calib_ids.append(c_d_ids)
+        probe_q_pre = tokenizer(
+            _build_question_prompt("What is the port of service alpha?"), return_tensors="pt"
+        ).input_ids.to(device)
+        oscar_ctrl.install()
+        try:
+            pre_qat_oscar_rv_report = apply_pre_qat_pure_orthogonal_oscar_rv_gate(
+                torch,
+                base_model,
+                base_layers_pre,
+                oscar_ctrl,
+                oscar_calib_ids,
+                probe_q_pre,
+                scope_layers,
+                device,
+                min_cos=pre_qat_oscar_rv_min_cos,
+                strict=pre_qat_oscar_rv_strict,
+            )
+        finally:
+            oscar_ctrl.uninstall()
+        if pre_qat_oscar_rv_report.get("applied"):
+            # P0-2: Persist the R_V-folded base model BEFORE LoRA attachment so the trained
+            # adapter is never silently loaded onto an unfolded base with mismatched basis!
+            folded_dir = Path(args.output_dir) / "folded_base_model"
+            folded_dir.mkdir(parents=True, exist_ok=True)
+            base_model.save_pretrained(str(folded_dir))
+            tokenizer.save_pretrained(str(folded_dir))
+            folded_base_model_dir = str(folded_dir)
+            pre_qat_oscar_rv_report["folded_base_model_dir"] = folded_base_model_dir
+        print(
+            f"[mkv-lora] Pre-QAT pure-orthogonal OSCAR R_V gate: applied={pre_qat_oscar_rv_report['applied']} "
+            f"min_cos={pre_qat_oscar_rv_report['measured_min_cos']} (thresh={pre_qat_oscar_rv_min_cos}) "
+            f"top1={pre_qat_oscar_rv_report['all_top1_match']} layers={list(pre_qat_oscar_rv_report['layers'].keys())}"
+            + (f" saved_base={folded_base_model_dir}" if folded_base_model_dir else ""),
+            flush=True,
+        )
+
     # Language-only LoRA targeting (or warm-start from --init-adapter).
+    global_only_lora = bool(getattr(args, "global_only_lora", False))
     init_adapter_meta: Dict[str, Any] = {}
     if getattr(args, "init_adapter", ""):
+        if global_only_lora:
+            raise ValueError(
+                "--global-only-lora cannot be combined with --init-adapter; merge your clean adapter into base_model first"
+            )
         from peft import PeftModel
         from approach2_p57_dual_channel import validate_and_hash_adapter_dir
 
@@ -3550,7 +4439,14 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             "init_adapter_config_sha256": c_sha,
         }
     else:
-        target_modules = resolve_lora_target_modules(base_model, MODEL_PRESETS["nemotron-bolt-e4b"])
+        if global_only_lora:
+            base_layers_gl = _find_decoder_layers(base_model)
+            target_modules = resolve_global_only_lora_target_regex(
+                base_model, base_layers_gl, scope_layers
+            )
+            print(f"[mkv-lora] Global-only LoRA target regex: {target_modules}", flush=True)
+        else:
+            target_modules = resolve_lora_target_modules(base_model, MODEL_PRESETS["nemotron-bolt-e4b"])
         lora_cfg = LoraConfig(
             r=args.lora_r,
             lora_alpha=args.lora_alpha,
@@ -3709,6 +4605,36 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     w20_abstention_brier_all_positives = bool(
         getattr(args, "w20_abstention_brier_all_positives", False)
     )
+    w20_brier_post_cite_weight = float(
+        0.0
+        if getattr(args, "w20_brier_post_cite_weight", None) is None
+        else args.w20_brier_post_cite_weight
+    )
+    w20_v_hidden_kd_weight = float(
+        0.0
+        if getattr(args, "w20_v_hidden_kd_weight", None) is None
+        else args.w20_v_hidden_kd_weight
+    )
+    privileged_clean_support_kl_weight = float(
+        0.0
+        if getattr(args, "privileged_clean_support_kl_weight", None) is None
+        else args.privileged_clean_support_kl_weight
+    )
+    same_path_rag_kl_weight = float(
+        0.0
+        if getattr(args, "same_path_rag_kl_weight", None) is None
+        else args.same_path_rag_kl_weight
+    )
+    same_path_rag_kl_prob = float(
+        0.5
+        if getattr(args, "same_path_rag_kl_prob", None) is None
+        else args.same_path_rag_kl_prob
+    )
+    w20_gate_kl_evidence_only = bool(getattr(args, "w20_gate_kl_evidence_only", False))
+    use_eval_packer = bool(getattr(args, "use_eval_packer", False))
+    l23_kv_lr_scale = float(
+        1.0 if getattr(args, "l23_kv_lr_scale", None) is None else args.l23_kv_lr_scale
+    )
     p10b_rank0_attn_bias = float(getattr(args, "p10b_rank0_attn_bias", 0.5))
     p10b_rank0_head_ramp = float(getattr(args, "p10b_rank0_head_ramp", 1.2))
     p10b_head_ramp_tokens = int(getattr(args, "p10b_head_ramp_tokens", 128))
@@ -3752,6 +4678,14 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         w20_multihop_interaction_tau=w20_multihop_interaction_tau,
         w20_multihop_interaction_prob=w20_multihop_interaction_prob,
         w20_abstention_brier_weight=w20_abstention_brier_weight,
+        w20_brier_post_cite_weight=w20_brier_post_cite_weight,
+        w20_v_hidden_kd_weight=w20_v_hidden_kd_weight,
+        privileged_clean_support_kl_weight=privileged_clean_support_kl_weight,
+        same_path_rag_kl_weight=same_path_rag_kl_weight,
+        same_path_rag_kl_prob=same_path_rag_kl_prob,
+        l23_kv_lr_scale=l23_kv_lr_scale,
+        pre_qat_oscar_rv_min_cos=pre_qat_oscar_rv_min_cos,
+        pre_qat_oscar_rv_calib_docs=pre_qat_oscar_rv_calib_docs,
         w20_two_pass_doc_vjp=w20_two_pass_doc_vjp,
         live_doc_kv_grad=live_doc_kv_grad,
         p10b_distill_no_live_doc_k=bool(getattr(args, "p10b_distill_no_live_doc_k", False)),
@@ -3772,6 +4706,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         w20_quant_margin_weight=w20_quant_margin_weight,
         w20_multihop_interaction_weight=w20_multihop_interaction_weight,
         w20_abstention_brier_weight=w20_abstention_brier_weight,
+        w20_brier_post_cite_weight=w20_brier_post_cite_weight,
+        w20_v_hidden_kd_weight=w20_v_hidden_kd_weight,
+        privileged_clean_support_kl_weight=privileged_clean_support_kl_weight,
+        same_path_rag_kl_weight=same_path_rag_kl_weight,
     )
     if w20_two_pass_doc_vjp:
         # Enable non-reentrant gradient checkpointing so Pass 2 full-document VJP replay
@@ -3864,6 +4802,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     )
     need_teacher = (
         teacher_kl_weight > 0.0
+        or w20_v_hidden_kd_weight > 0.0
+        or privileged_clean_support_kl_weight > 0.0
+        or same_path_rag_kl_weight > 0.0
         or p10b_distill_logit_weight > 0.0
         or p10b_distill_attn_weight > 0.0
         or w20_attn_gate_kl_weight > 0.0
@@ -4025,8 +4966,15 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         global_attn_layers,
         base_lr=args.lr,
         global_attn_lr_mult=global_attn_lr_mult,
+        l23_kv_lr_scale=l23_kv_lr_scale,
         weight_decay=args.weight_decay,
     )
+    if l23_kv_lr_scale != 1.0:
+        l23_n = sum(len(g["params"]) for g in param_groups if g.get("group_name") == "layer_23_kv")
+        print(
+            f"[mkv-lora] Applied --l23-kv-lr-scale={l23_kv_lr_scale} to {l23_n} L23 k/v LoRA tensors",
+            flush=True,
+        )
     optimizer = torch.optim.AdamW(param_groups, lr=args.lr, weight_decay=args.weight_decay)
 
     max_steps = max(1, int(args.max_steps))
@@ -4060,17 +5008,32 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     step_w20_multihop_losses: List[float] = []
     step_w20_multihop_i_abs: List[float] = []
     step_w20_abstain_brier_losses: List[float] = []
+    step_w20_v_hidden_kd_losses: List[float] = []
+    step_priv_clean_kl_losses: List[float] = []
+    step_same_path_rag_kls: List[float] = []
     w20_multihop_interaction_applied = 0
+    w20_multihop_vjp_replayed_conds = 0
     w20_abstain_brier_insufficient_applied = 0
     w20_abstain_brier_hard_pos_applied = 0
+    w20_abstain_brier_post_cite_applied = 0
     w20_abstain_brier_skipped_collision = 0
     w20_abstain_brier_insufficient_loss_sum = 0.0
     w20_abstain_brier_hard_pos_loss_sum = 0.0
     w20_abstain_p_insufficient_sum = 0.0
     w20_abstain_p_hard_pos_sum = 0.0
+    w20_v_hidden_kd_applied = 0
+    priv_clean_kl_applied = 0
+    priv_clean_kl_ce_fallback = 0
+    priv_clean_distractors_removed_sum = 0
+    same_path_rag_kl_applied = 0
     w20_abstain_first_token_ids: List[int] = (
         resolve_abstention_first_token_ids(tokenizer)
         if w20_abstention_brier_weight > 0.0
+        else []
+    )
+    w20_post_cite_abstain_token_ids: List[int] = (
+        resolve_post_cite_abstention_first_token_ids(tokenizer)
+        if w20_brier_post_cite_weight > 0.0
         else []
     )
     step_empty_anchor_kls: List[float] = []
@@ -4201,6 +5164,12 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         accum_w20_multihop_count = 0
         accum_w20_abstain_brier_val = 0.0
         accum_w20_abstain_brier_count = 0
+        accum_w20_v_hidden_kd_val = 0.0
+        accum_w20_v_hidden_kd_count = 0
+        accum_priv_clean_kl_val = 0.0
+        accum_priv_clean_kl_count = 0
+        accum_same_path_rag_kl_val = 0.0
+        accum_same_path_rag_kl_count = 0
         accum_empty_kl_val = 0.0
         accum_empty_kl_count = 0
         accum_irrel_kl_val = 0.0
@@ -4221,6 +5190,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             ex = examples[cur_ex_idx]
             ex_idx += 1
 
+            is_abstain_ex_pre = _is_abstention_example(ex)
+            req_doc_ids = sorted(
+                _collect_required_doc_ids(ex["answer"], bridge_doc_ids=ex.get("bridge_doc_ids"))
+            )
             try:
                 safe_doc = _pack_doc_txt_safely(
                     tokenizer,
@@ -4228,12 +5201,15 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     args.max_doc_tokens,
                     answer=ex["answer"],
                     normalize_headers=normalize_train_mem_headers,
+                    required_doc_ids=req_doc_ids,
+                    use_eval_packer=use_eval_packer,
+                    question=ex["question"],
                 )
                 if safe_doc is None:
                     skip_reasons["doc_unfit"] += 1
                     continue
-                # Codex R10B P1-06: always validate cited [mem:ID] blocks even when safe_doc is empty.
-                if not _all_cited_ids_retained(safe_doc, ex["answer"]):
+                # Codex R10B P1-06 + P0-2: validate all cited + bridge [mem:ID] blocks.
+                if not _all_cited_ids_retained(safe_doc, ex["answer"], required_doc_ids=req_doc_ids):
                     skip_reasons["cited_block_truncated"] += 1
                     continue
                 teacher_d_ids: Optional[List[int]] = None
@@ -4243,16 +5219,24 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 if safe_doc:
                     if distractor_page_dropout_prob > 0.0 and not _is_cf_or_abstention_example(ex):
                         dropped_doc, n_dropped = apply_distractor_page_dropout(
-                            safe_doc, ex["answer"], rng, distractor_page_dropout_prob
+                            safe_doc,
+                            ex["answer"],
+                            rng,
+                            distractor_page_dropout_prob,
+                            required_doc_ids=req_doc_ids,
                         )
-                        if n_dropped > 0 and _all_cited_ids_retained(dropped_doc, ex["answer"]):
+                        if n_dropped > 0 and _all_cited_ids_retained(
+                            dropped_doc, ex["answer"], required_doc_ids=req_doc_ids
+                        ):
                             safe_doc = dropped_doc
                             distractor_dropout_applied += 1
                             distractor_blocks_dropped += n_dropped
                     did_pad = False
+                    # P1 guard (#739): NEVER pad abstention rows with random answer-bearing distractors!
                     if (
                         u_shape_pad_distractors_to > 0
                         and train_distractor_pool
+                        and not is_abstain_ex_pre
                         and not str(ex.get("source") or "").startswith("cf:")
                         and p10b_rng.random() < u_shape_pad_prob
                     ):
@@ -4284,7 +5268,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         pre_reorder_rank0_id = None
                     if doc_pack_order != "forward" and doc_pack_order_prob > 0.0 and rng.random() < doc_pack_order_prob:
                         reordered_doc, did_reorder = apply_pack_order_to_doc(safe_doc, doc_pack_order, rng=rng)
-                        if did_reorder and _all_cited_ids_retained(reordered_doc, ex["answer"]):
+                        if did_reorder and _all_cited_ids_retained(
+                            reordered_doc, ex["answer"], required_doc_ids=req_doc_ids
+                        ):
                             safe_doc = reordered_doc
                             doc_pack_order_applied += 1
                     doc_for_prompt = safe_doc
@@ -4423,6 +5409,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             student_logits = None
             loss = None
             teacher_logits = None
+            priv_clean_teacher_logits = None
+            teacher_v_hidden: Dict[int, Any] = {}
+            teacher_v_hidden_from_priv = False
+            student_v_hidden: Dict[int, Any] = {}
             p10b_teacher_logits = None
             p10b_teacher_attn: Dict[int, Tuple[Any, Any]] = {}
             p10b_ans_q_indices = None
@@ -4430,6 +5420,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             p10b_cite_idx = None
             p10b_cited_id_here = None
             chunk_slot_intervals: List[Tuple[str, int, int]] = []
+            ans_h_start = max(0, len(q_ids) - 1)
+            ans_h_end = max(ans_h_start, len(qa_ids) - 1)
             try:
                 if use_p10b_distill_here:
                     try:
@@ -4468,6 +5460,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             other_damp=p10b_other_damp,
                             cite_lock_head_ramp=p10b_cite_lock_head_ramp,
                             cite_lock_noncite_damp=p10b_cite_lock_noncite_damp,
+                            required_doc_ids=req_doc_ids,
                         )
                         p10b_cite_locked_here = p10b_cite_idx is not None
                         p10b_ans_q_indices = torch.arange(
@@ -4576,12 +5569,105 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             requires_kv_grad=(use_two_pass_vjp_here or w20_quant_margin_weight > 0.0),
                         )
 
-                if teacher_kl_weight > 0.0 and d_ids:
+                # Rank-1 Privileged Clean-Support-Only Text-RAG Super-Teacher (#739 / #740):
+                # Frozen teacher reads ONLY gold support blocks (S_required, zero distractors!)
+                # while student reads full noisy u_shape MongrelKV page (S U N). Also supplies
+                # distractor-free global layer hidden states for --w20-v-hidden-kd-weight!
+                if (
+                    privileged_clean_support_kl_weight > 0.0
+                    and d_ids
+                    and not text_rag_only
+                    and not is_abstain_ex_pre
+                    and req_doc_ids
+                ):
+                    clean_sup_doc, n_dist_rm = _build_clean_support_only_doc(pre_reorder_doc, req_doc_ids)
+                    if clean_sup_doc:
+                        try:
+                            clean_d_ids, _ = build_paired_chat_token_ids(
+                                tokenizer, clean_sup_doc, ex["question"]
+                            )
+                        except Exception:
+                            clean_d_ids = []
+                        if clean_d_ids:
+                            controller.set_off()
+                            peft_model.eval()
+                            priv_full_ids = torch.tensor(
+                                [clean_d_ids + qa_ids], dtype=torch.long, device=device
+                            )
+                            priv_hooks: List[Any] = []
+                            try:
+                                if w20_v_hidden_kd_weight > 0.0 and ans_h_end > ans_h_start:
+                                    teacher_v_hidden, priv_hooks = _register_layer_hidden_capture_hooks(
+                                        layers,
+                                        global_attn_layers,
+                                        slice_start=ans_h_start,
+                                        slice_end=ans_h_end,
+                                        tail_len=len(qa_ids),
+                                        detach=True,
+                                    )
+                                with torch.no_grad():
+                                    if teacher_uses_adapter:
+                                        peft_model.set_adapter("teacher")
+                                        tp_out = peft_model(input_ids=priv_full_ids, use_cache=False)
+                                    else:
+                                        with peft_model.disable_adapter():
+                                            tp_out = peft_model(input_ids=priv_full_ids, use_cache=False)
+                                    priv_clean_teacher_logits = tp_out.logits[:, -len(qa_ids) :, :].detach()
+                                    if teacher_v_hidden:
+                                        teacher_v_hidden_from_priv = True
+                                    priv_clean_distractors_removed_sum += int(n_dist_rm)
+                                    del tp_out, priv_full_ids
+                            finally:
+                                for _hk in priv_hooks:
+                                    _hk.remove()
+                                if teacher_uses_adapter:
+                                    peft_model.set_adapter("default")
+                                    for p in trainable_params:
+                                        p.requires_grad_(True)
+                                    for pname, param in peft_model.named_parameters():
+                                        if ".teacher." in pname and param.requires_grad:
+                                            param.requires_grad_(False)
+                                peft_model.train()
+                            controller.set_concat_kv(
+                                doc_kv,
+                                scope_layers,
+                                target_device=device,
+                                requires_kv_grad=(use_two_pass_vjp_here or w20_quant_margin_weight > 0.0),
+                            )
+
+                want_full_rag_teacher = bool(
+                    d_ids
+                    and (
+                        teacher_kl_weight > 0.0
+                        or (
+                            w20_v_hidden_kd_weight > 0.0
+                            and not text_rag_only
+                            and not teacher_v_hidden
+                            and ans_h_end > ans_h_start
+                        )
+                    )
+                )
+                if want_full_rag_teacher:
                     controller.set_off()
                     peft_model.eval()
                     t_src_d_ids = teacher_d_ids if (teacher_d_ids is not None and len(teacher_d_ids) > 0) else d_ids
                     full_ids = torch.tensor([t_src_d_ids + qa_ids], dtype=torch.long, device=device)
+                    t_v_hooks: List[Any] = []
                     try:
+                        if (
+                            w20_v_hidden_kd_weight > 0.0
+                            and not text_rag_only
+                            and not teacher_v_hidden
+                            and ans_h_end > ans_h_start
+                        ):
+                            teacher_v_hidden, t_v_hooks = _register_layer_hidden_capture_hooks(
+                                layers,
+                                global_attn_layers,
+                                slice_start=ans_h_start,
+                                slice_end=ans_h_end,
+                                tail_len=len(qa_ids),
+                                detach=True,
+                            )
                         with torch.no_grad():
                             if teacher_uses_adapter:
                                 peft_model.set_adapter("teacher")
@@ -4589,9 +5675,14 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             else:
                                 with peft_model.disable_adapter():
                                     t_out = peft_model(input_ids=full_ids, use_cache=False)
-                            teacher_logits = t_out.logits[:, -len(qa_ids) :, :].detach()
+                            if teacher_kl_weight > 0.0 or (
+                                same_path_rag_kl_weight > 0.0 and not teacher_gold_first
+                            ):
+                                teacher_logits = t_out.logits[:, -len(qa_ids) :, :].detach()
                             del t_out, full_ids
                     finally:
+                        for _hk in t_v_hooks:
+                            _hk.remove()
                         if teacher_uses_adapter:
                             peft_model.set_adapter("default")
                             for p in trainable_params:
@@ -4625,12 +5716,30 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             query_indices=p10b_ans_q_indices,
                             detach=False,
                         )
-                    out = peft_model(
-                        input_ids=input_ids,
-                        position_ids=pos_ids,
-                        cache_position=cache_pos,
-                        use_cache=False,
-                    )
+                    s_v_hooks: List[Any] = []
+                    try:
+                        if (
+                            w20_v_hidden_kd_weight > 0.0
+                            and teacher_v_hidden
+                            and ans_h_end > ans_h_start
+                        ):
+                            student_v_hidden, s_v_hooks = _register_layer_hidden_capture_hooks(
+                                layers,
+                                global_attn_layers,
+                                slice_start=ans_h_start,
+                                slice_end=ans_h_end,
+                                tail_len=None,
+                                detach=False,
+                            )
+                        out = peft_model(
+                            input_ids=input_ids,
+                            position_ids=pos_ids,
+                            cache_position=cache_pos,
+                            use_cache=False,
+                        )
+                    finally:
+                        for _hk in s_v_hooks:
+                            _hk.remove()
                     student_logits = out.logits
                 loss, kl_val = _compute_weighted_ce_loss_with_offsets(
                     torch,
@@ -4648,6 +5757,57 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 if loss is None or not math.isfinite(float(loss.detach())):
                     skip_reasons["non_finite_or_empty_loss"] += 1
                     continue
+                priv_teacher_ce_fallback = False
+                if (
+                    privileged_clean_support_kl_weight > 0.0
+                    and priv_clean_teacher_logits is not None
+                    and not text_rag_only
+                ):
+                    priv_valid_ids = [str(mid) for mid, _ in _split_mem_result_blocks(pre_reorder_doc)]
+                    p_kl, p_kl_val, p_kl_stats = compute_privileged_clean_support_kl_loss(
+                        torch,
+                        student_logits,
+                        priv_clean_teacher_logits,
+                        qa_ids,
+                        len(q_ids),
+                        ans_offsets=ans_offsets,
+                        answer_text=ex["answer"],
+                        valid_chunk_ids=priv_valid_ids,
+                        exclude_cite_prefix=True,
+                        temp=teacher_kl_temp,
+                    )
+                    if p_kl_stats.get("ce_fallback", 0.0) > 0.0:
+                        priv_clean_kl_ce_fallback += 1
+                        priv_teacher_ce_fallback = True
+                    elif p_kl is not None and p_kl_val is not None and math.isfinite(p_kl_val):
+                        loss = loss + float(privileged_clean_support_kl_weight) * p_kl.to(loss.dtype)
+                        accum_priv_clean_kl_val += p_kl_val
+                        accum_priv_clean_kl_count += 1
+                        priv_clean_kl_applied += 1
+                # P1-1: Never distill hidden states from a privileged teacher rejected by ce_fallback.
+                if (
+                    w20_v_hidden_kd_weight > 0.0
+                    and student_v_hidden
+                    and teacher_v_hidden
+                    and not (teacher_v_hidden_from_priv and priv_teacher_ce_fallback)
+                    and not text_rag_only
+                ):
+                    v_kd_loss, v_kd_val, n_v_kd_layers = compute_v_hidden_kd_loss(
+                        torch,
+                        student_v_hidden,
+                        teacher_v_hidden,
+                        global_attn_layers,
+                    )
+                    if (
+                        v_kd_loss is not None
+                        and v_kd_val is not None
+                        and n_v_kd_layers > 0
+                        and math.isfinite(v_kd_val)
+                    ):
+                        loss = loss + float(w20_v_hidden_kd_weight) * v_kd_loss.to(loss.dtype)
+                        accum_w20_v_hidden_kd_val += v_kd_val
+                        accum_w20_v_hidden_kd_count += 1
+                        w20_v_hidden_kd_applied += 1
                 p10b_applied_here = False
                 if use_p10b_distill_here and p10b_distill_logit_weight > 0.0 and p10b_teacher_logits is not None:
                     p10b_lkl, p10b_lkl_val = compute_weighted_p10b_logit_kl_loss(
@@ -4707,6 +5867,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         cite_close_qa_idx=p10b_cite_idx,
                         q_start_offset=len(q_ids) - 1,
                         head_ramp_tokens=p10b_head_ramp_tokens,
+                        gate_kl_evidence_only=w20_gate_kl_evidence_only,
                     )
                     if decomp_l is not None and math.isfinite(float(decomp_l.detach())):
                         loss = loss + decomp_l.to(loss.dtype)
@@ -4937,6 +6098,24 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     )
                     if apply_brier:
                         y_abs_target = 1.0 if is_abstain_ex else 0.0
+                        brier_cite_pos: Optional[int] = None
+                        brier_post_cite_gold_tid: Optional[int] = None
+                        if w20_brier_post_cite_weight > 0.0 and not is_abstain_ex:
+                            if p10b_cite_idx is not None:
+                                brier_cite_pos = int(p10b_cite_idx)
+                            elif pre_reorder_doc:
+                                valid_brier_ids = [
+                                    str(mid) for mid, _ in _split_mem_result_blocks(pre_reorder_doc)
+                                ]
+                                b_hit = _find_first_matched_cite_close_token_pos(
+                                    ex["answer"], ans_offsets, valid_brier_ids
+                                )
+                                if b_hit is not None:
+                                    b_cand = len(q_ids) + int(b_hit[0])
+                                    if 0 <= b_cand < len(qa_ids):
+                                        brier_cite_pos = b_cand
+                            if brier_cite_pos is not None and (brier_cite_pos + 1) < len(qa_ids):
+                                brier_post_cite_gold_tid = int(qa_ids[brier_cite_pos + 1])
                         brier_loss, brier_val, brier_stats = compute_w20_abstention_brier_loss(
                             torch,
                             student_logits,
@@ -4945,6 +6124,14 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             abstain_first_token_ids=w20_abstain_first_token_ids,
                             gold_first_token_id=int(qa_ids[len(q_ids)]),
                             skip_on_positive_token_collision=True,
+                            post_cite_pos=brier_cite_pos,
+                            post_cite_weight=w20_brier_post_cite_weight,
+                            post_cite_abstain_token_ids=(
+                                w20_post_cite_abstain_token_ids
+                                if w20_post_cite_abstain_token_ids
+                                else None
+                            ),
+                            post_cite_gold_token_id=brier_post_cite_gold_tid,
                         )
                         if brier_stats.get("skipped_token_collision", 0.0) > 0.0:
                             w20_abstain_brier_skipped_collision += 1
@@ -4952,6 +6139,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             loss = loss + float(w20_abstention_brier_weight) * brier_loss.to(loss.dtype)
                             accum_w20_abstain_brier_val += brier_val
                             accum_w20_abstain_brier_count += 1
+                            if brier_stats.get("post_cite_applied", 0.0) > 0.0:
+                                w20_abstain_brier_post_cite_applied += 1
                             if is_abstain_ex:
                                 w20_abstain_brier_insufficient_applied += 1
                                 w20_abstain_brier_insufficient_loss_sum += brier_val
@@ -4986,11 +6175,66 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 elif controller.doc_kv_leaves:
                     controller.consume_doc_kv_grads()
                     controller.set_concat_kv(doc_kv, scope_layers, target_device=device)
+                del student_v_hidden, teacher_v_hidden, priv_clean_teacher_logits
                 valid_count += 1
                 total_valid_microbatches += 1
                 kept_by_source[ex["source"]] += 1
                 if is_abstain_ex:
                     kept_abstain += 1
+
+                # Opt-in Same-Path Text-RAG Preservation Anchor (`opencode` #1):
+                # Backprops through the student's OWN full Text-RAG forward anchored to frozen
+                # CleanRAG Text-RAG logits to preserve shared SWA/MLP in-context reading.
+                if (
+                    same_path_rag_kl_weight > 0.0
+                    and d_ids
+                    and not text_rag_only
+                    and not is_abstain_ex
+                    and same_path_rag_kl_prob > 0.0
+                    and rng.random() < same_path_rag_kl_prob
+                ):
+                    sp_full_ids = torch.tensor([d_ids + qa_ids], dtype=torch.long, device=device)
+                    sp_t_logits = teacher_logits if (teacher_logits is not None and not teacher_gold_first) else None
+                    try:
+                        controller.set_off()
+                        if sp_t_logits is None:
+                            peft_model.eval()
+                            try:
+                                with torch.no_grad():
+                                    if teacher_uses_adapter:
+                                        peft_model.set_adapter("teacher")
+                                        sp_t_out = peft_model(input_ids=sp_full_ids, use_cache=False)
+                                    else:
+                                        with peft_model.disable_adapter():
+                                            sp_t_out = peft_model(input_ids=sp_full_ids, use_cache=False)
+                                    sp_t_logits = sp_t_out.logits[:, -len(qa_ids) :, :].detach()
+                                    del sp_t_out
+                            finally:
+                                if teacher_uses_adapter:
+                                    peft_model.set_adapter("default")
+                                    for p in trainable_params:
+                                        p.requires_grad_(True)
+                                    for pname, param in peft_model.named_parameters():
+                                        if ".teacher." in pname and param.requires_grad:
+                                            param.requires_grad_(False)
+                                peft_model.train()
+                        sp_labels = [-100] * len(q_ids) + list(ans_ids)
+                        sp_active = torch.tensor([sp_labels], dtype=torch.long, device=device)[:, 1:] != -100
+                        sp_s_out = peft_model(input_ids=sp_full_ids, use_cache=False)
+                        sp_s_logits = sp_s_out.logits[:, -len(qa_ids) :, :]
+                        sp_kl, sp_kl_val = _compute_prior_anchor_kl(
+                            torch, sp_s_logits, sp_t_logits, sp_active, temp=teacher_kl_temp
+                        )
+                        if sp_kl is not None and sp_kl_val is not None and math.isfinite(sp_kl_val):
+                            (float(same_path_rag_kl_weight) * sp_kl).backward()
+                            accum_same_path_rag_kl_val += sp_kl_val
+                            accum_same_path_rag_kl_count += 1
+                            same_path_rag_kl_applied += 1
+                        del sp_s_out, sp_s_logits, sp_kl, sp_active
+                    finally:
+                        del sp_full_ids
+                        if doc_kv is not None:
+                            controller.set_concat_kv(doc_kv, scope_layers, target_device=device)
 
                 # Counterfactual `[mem:ID]` bare-cite EOS UL when gold answer does not start with `[mem:ID]`.
                 if (
@@ -5251,21 +6495,28 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                     q_len_b=len(b_q_ids),
                                     qa_ids_empty=mh_empty_qa,
                                     q_len_empty=len(mh_empty_q),
+                                    two_pass_doc_vjp=use_two_pass_vjp_here,
+                                    doc_ids_ab=ab_d_ids,
+                                    doc_ids_a=a_d_ids,
+                                    doc_ids_b=b_d_ids,
                                 )
                                 if mh_val is not None and math.isfinite(mh_val):
                                     accum_w20_multihop_val += mh_val
                                     accum_w20_multihop_i_ab_val += float(mh_stats.get("interaction_i_ab", 0.0))
                                     accum_w20_multihop_count += 1
                                     w20_multihop_interaction_applied += 1
+                                    w20_multihop_vjp_replayed_conds += int(
+                                        mh_stats.get("vjp_replayed_conditions", 0.0)
+                                    )
                             finally:
                                 peft_model.train()
                                 controller.set_off()
                                 del kv_ab, kv_a, kv_b
 
                 # Opt-in FWEM Eq. 11 dual prior anchoring (empty-memory + irrelevant-authorized-memory KL).
-                # NEVER apply no-memory anchoring to abstention/CF rows (avoids teaching hallucination).
+                # NEVER apply no-memory anchoring to abstention/CF rows (avoids teaching hallucination; #739 P1).
                 if (
-                    not is_abstain_ex
+                    not _is_cf_or_abstention_example(ex)
                     and (empty_anchor_weight > 0.0 or irrel_anchor_weight > 0.0)
                     and rng.random() < anchor_prob
                 ):
@@ -5509,6 +6760,18 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             step_w20_abstain_brier_losses.append(
                 accum_w20_abstain_brier_val / float(accum_w20_abstain_brier_count)
             )
+        if accum_w20_v_hidden_kd_count > 0:
+            step_w20_v_hidden_kd_losses.append(
+                accum_w20_v_hidden_kd_val / float(accum_w20_v_hidden_kd_count)
+            )
+        if accum_priv_clean_kl_count > 0:
+            step_priv_clean_kl_losses.append(
+                accum_priv_clean_kl_val / float(accum_priv_clean_kl_count)
+            )
+        if accum_same_path_rag_kl_count > 0:
+            step_same_path_rag_kls.append(
+                accum_same_path_rag_kl_val / float(accum_same_path_rag_kl_count)
+            )
         if accum_empty_kl_count > 0:
             step_empty_anchor_kls.append(accum_empty_kl_val / float(accum_empty_kl_count))
         if accum_irrel_kl_count > 0:
@@ -5557,6 +6820,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     "irrel_anchor_weight": irrel_anchor_weight,
                     "anchor_prob": anchor_prob,
                     "anchor_applied_count": anchor_applied_count,
+                    "folded_base_model_dir": folded_base_model_dir,
                 },
                 summary_path=ckpt_dir / "checkpoint_summary.json",
             )
@@ -5621,11 +6885,45 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "w20_multihop_interaction_prob": w20_multihop_interaction_prob,
         "w20_multihop_detach_empty": w20_multihop_detach_empty,
         "w20_multihop_interaction_applied": w20_multihop_interaction_applied,
+        "w20_multihop_vjp_replayed_conds": w20_multihop_vjp_replayed_conds,
         "w20_abstention_brier_weight": w20_abstention_brier_weight,
         "w20_abstention_brier_all_positives": w20_abstention_brier_all_positives,
+        "w20_brier_post_cite_weight": w20_brier_post_cite_weight,
+        "w20_abstention_brier_post_cite_applied": w20_abstain_brier_post_cite_applied,
         "w20_abstention_brier_insufficient_applied": w20_abstain_brier_insufficient_applied,
         "w20_abstention_brier_hard_pos_applied": w20_abstain_brier_hard_pos_applied,
         "w20_abstention_brier_skipped_collision": w20_abstain_brier_skipped_collision,
+        "w20_v_hidden_kd_weight": w20_v_hidden_kd_weight,
+        "w20_v_hidden_kd_applied": w20_v_hidden_kd_applied,
+        "mean_w20_v_hidden_kd_loss": (
+            round(sum(step_w20_v_hidden_kd_losses) / len(step_w20_v_hidden_kd_losses), 6)
+            if step_w20_v_hidden_kd_losses
+            else None
+        ),
+        "privileged_clean_support_kl_weight": privileged_clean_support_kl_weight,
+        "privileged_clean_support_kl_applied": priv_clean_kl_applied,
+        "privileged_clean_support_kl_ce_fallback": priv_clean_kl_ce_fallback,
+        "privileged_clean_support_distractors_removed_sum": priv_clean_distractors_removed_sum,
+        "mean_privileged_clean_support_kl": (
+            round(sum(step_priv_clean_kl_losses) / len(step_priv_clean_kl_losses), 6)
+            if step_priv_clean_kl_losses
+            else None
+        ),
+        "same_path_rag_kl_weight": same_path_rag_kl_weight,
+        "same_path_rag_kl_prob": same_path_rag_kl_prob,
+        "same_path_rag_kl_applied": same_path_rag_kl_applied,
+        "mean_same_path_rag_kl": (
+            round(sum(step_same_path_rag_kls) / len(step_same_path_rag_kls), 6)
+            if step_same_path_rag_kls
+            else None
+        ),
+        "w20_gate_kl_evidence_only": w20_gate_kl_evidence_only,
+        "use_eval_packer": use_eval_packer,
+        "l23_kv_lr_scale": l23_kv_lr_scale,
+        "global_only_lora": global_only_lora,
+        "pre_qat_oscar_rv": pre_qat_oscar_rv,
+        "pre_qat_oscar_rv_report": pre_qat_oscar_rv_report,
+        "folded_base_model_dir": folded_base_model_dir,
         "p10b_distill_applied": p10b_distill_applied,
         "p10b_distill_cite_lock_rows": p10b_distill_cite_lock_rows,
         "p10b_distill_skipped_no_chunks": p10b_distill_skipped_no_chunks,
@@ -5933,6 +7231,10 @@ def validate_text_rag_only_args(
     w20_quant_margin_weight: float = 0.0,
     w20_multihop_interaction_weight: float = 0.0,
     w20_abstention_brier_weight: float = 0.0,
+    w20_brier_post_cite_weight: float = 0.0,
+    w20_v_hidden_kd_weight: float = 0.0,
+    privileged_clean_support_kl_weight: float = 0.0,
+    same_path_rag_kl_weight: float = 0.0,
 ) -> None:
     """Fail closed if --text-rag-only is combined with KV-only auxiliary losses."""
     if not text_rag_only:
@@ -5953,9 +7255,14 @@ def validate_text_rag_only_args(
         or w20_quant_margin_weight > 0.0
         or w20_multihop_interaction_weight > 0.0
         or w20_abstention_brier_weight > 0.0
+        or w20_brier_post_cite_weight > 0.0
+        or w20_v_hidden_kd_weight > 0.0
+        or privileged_clean_support_kl_weight > 0.0
+        or same_path_rag_kl_weight > 0.0
     ):
         raise ValueError(
-            "--text-rag-only cannot be combined with --p10b-distill-* or --w20-* KV loss weights > 0"
+            "--text-rag-only cannot be combined with --p10b-distill-*, --w20-*, "
+            "--privileged-clean-support-kl-weight, or --same-path-rag-kl-weight > 0"
         )
     if w20_two_pass_doc_vjp:
         raise ValueError("--text-rag-only cannot be combined with --w20-two-pass-doc-vjp")
@@ -6041,6 +7348,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--w20-multihop-detach-empty", action=argparse.BooleanOptionalAction, default=True, help="W20 Lever #4 safety toggle (default True): detach l(empty) baseline so interaction margin cannot train mem_off hallucination shortcuts")
     p.add_argument("--w20-abstention-brier-weight", type=float, default=0.0, help="W20 Lever #5 opt-in: proper-scoring abstention Brier calibration (p_abstain - y_abstain)^2 over matched insufficient vs hard-positive rows (default 0.0)")
     p.add_argument("--w20-abstention-brier-all-positives", action="store_true", default=False, help="W20 Lever #5 opt-in: apply Brier y=0 calibration to all non-abstain rows instead of restricting to matched hard-positive sparse-needle rows")
+    p.add_argument("--w20-brier-post-cite-weight", type=float, default=0.0, help="W20H opt-in: post-']' citation-conditioned Brier penalty weight on positive rows suppressing refusal openings immediately after [mem:ID] (default 0.0)")
+    p.add_argument("--w20-v-hidden-kd-weight", type=float, default=0.0, help="W20H opt-in: answer-aligned normalized hidden-state / V-readout MSE KD weight across global layers {5,11,17,23,29,35,41} from frozen CleanRAG/privileged teacher (default 0.0)")
+    p.add_argument("--privileged-clean-support-kl-weight", type=float, default=0.0, help="W20H Rank-1 opt-in: privileged clean-support-only Text-RAG super-teacher answer-body KL weight (teacher reads gold S_required only with zero distractors; student reads noisy u_shape MongrelKV; default 0.0)")
+    p.add_argument("--same-path-rag-kl-weight", type=float, default=0.0, help="W20H opt-in: same-path Text-RAG preservation KL weight anchoring student's own Text-RAG forward to frozen CleanRAG (default 0.0)")
+    p.add_argument("--same-path-rag-kl-prob", type=float, default=0.50, help="W20H opt-in: probability of applying --same-path-rag-kl-weight per eligible positive document microbatch (default 0.50)")
+    p.add_argument("--w20-gate-kl-evidence-only", action="store_true", default=False, help="W20H P0-4 opt-in: restrict Bern(m) memory-gate KL mask strictly to evidence chunk spans, excluding BOS/system/XML framing (default False)")
+    p.add_argument("--use-eval-packer", action="store_true", default=False, help="W20H opt-in: route training document packing through exact eval packer _pack_evidence_hits_within_budget (default False)")
+    p.add_argument("--l23-kv-lr-scale", type=float, default=1.0, help="W20H opt-in: LR multiplier applied to donor L23 k_proj/v_proj LoRA params to counter 4x shared-KV fan-out (e.g. 0.25; default 1.0)")
+    p.add_argument("--global-only-lora", action="store_true", default=False, help="W20G/W20H opt-in: attach LoRA strictly to global KV-owning layers (q/k/v/o_proj) and global shared-KV consumers (q/o_proj), leaving 100%% of SWA layers and MLPs frozen (default False)")
+    p.add_argument("--pre-qat-oscar-rv", action="store_true", default=False, help="W20H opt-in: calibrate and fold pure-orthogonal OSCAR R_V (use_channel_scales=False) into base v_proj + consumer o_projs BEFORE LoRA/QAT, gated by BF16 cosine equivalence (default False)")
+    p.add_argument("--pre-qat-oscar-rv-min-cos", type=float, default=0.9995, help="Minimum BF16 logit cosine required for --pre-qat-oscar-rv gate (default 0.9995)")
+    p.add_argument("--pre-qat-oscar-rv-calib-docs", type=int, default=16, help="Number of train-only docs used to calibrate --pre-qat-oscar-rv (default 16)")
+    p.add_argument("--pre-qat-oscar-rv-strict", action="store_true", default=False, help="Raise instead of rolling back cleanly if --pre-qat-oscar-rv fails the BF16 equivalence gate")
     p.add_argument("--p10b-rank0-attn-bias", type=float, default=0.5, help="W19 p10b teacher pre-citation flat rank-0 bias (default 0.5)")
     p.add_argument("--p10b-rank0-head-ramp", type=float, default=1.2, help="W19 p10b teacher pre-citation rank-0 linear head ramp peak (default 1.2)")
     p.add_argument("--p10b-head-ramp-tokens", type=int, default=128, help="W19 p10b teacher linear head ramp span in tokens (default 128)")

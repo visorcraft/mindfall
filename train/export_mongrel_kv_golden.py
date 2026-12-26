@@ -32,10 +32,18 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 try:
-    from memory_protocol import VALID_ATTN_IMPLEMENTATIONS, resolve_hf_attn_implementation
+    from memory_protocol import (
+        VALID_ATTN_IMPLEMENTATIONS,
+        hf_from_pretrained_attn_kwargs,
+        resolve_hf_attn_implementation,
+    )
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from memory_protocol import VALID_ATTN_IMPLEMENTATIONS, resolve_hf_attn_implementation
+    from memory_protocol import (
+        VALID_ATTN_IMPLEMENTATIONS,
+        hf_from_pretrained_attn_kwargs,
+        resolve_hf_attn_implementation,
+    )
 
 MONGREL_KV_MAGIC = b"MKKV"  # TriPi v1.16.2 wire-protocol literal (4-byte binary header magic).
 MONGREL_KV_VERSION = 1
@@ -927,13 +935,18 @@ def export_model_golden(args: argparse.Namespace) -> Dict[str, Any]:
         if qname in MIXED_V2_PRESETS:
             resolve_layer_quants_for_named_spec(scope, qname)
 
-    attn_impl = resolve_hf_attn_implementation(
+    _attn_impl = resolve_hf_attn_implementation(
         getattr(args, "attn_implementation", "auto"),
         needs_output_attentions=False,
     )
+    mm_attn_kw = hf_from_pretrained_attn_kwargs(
+        getattr(args, "attn_implementation", "auto"),
+        needs_output_attentions=False,
+        is_multimodal_conditional_gen=True,
+    )
     tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=True)
     base_model = AutoModelForImageTextToText.from_pretrained(
-        args.model, dtype=dtype, attn_implementation=attn_impl
+        args.model, dtype=dtype, **mm_attn_kw
     ).to(device).eval()
 
     adapter_fp: Optional[str] = None

@@ -293,7 +293,7 @@ Use `-ngl 0` for CPU-only, or `-ngl 99` for CUDA / Metal / Vulkan / ROCm GPU off
 
 #### Step 3 — Run `mindfall_runtime` Pointed at `llama-server`
 
-`--llama-server <HOST:PORT>` auto-discovers `n_ctx` (plus optional `supports_mongrel_kv_*` capabilities) via `GET /props` and the model ID via `GET /v1/models`, sending clean OpenAI-compatible payloads with `cache_prompt: true` (zero TriPi-only fields) against stock `llama-server` while automatically enabling `MongrelKV` v2 page caching (`--kv-page-dir`, `--bench-kv-turn`) when connected to a `MongrelKV`-capable `llama-server` build (`feat/mongrelkv-v2-sparse-kv`).
+`--llama-server <HOST:PORT>` auto-discovers `n_ctx` (plus optional `supports_mongrel_kv_*` capabilities) via `GET /props` and the model ID via `GET /v1/models`, sending clean OpenAI-compatible payloads with `cache_prompt: true` (zero TriPi-only fields) against stock `llama-server` while automatically enabling `MongrelKV` v2 page caching (`--kv-page-dir`, `--bench-kv-turn`) when connected to our `MongrelKV`-capable `llama.cpp` fork ([visorcraft/llama.cpp](https://github.com/visorcraft/llama.cpp), branch `feat/mongrelkv-v2-sparse-kv`: `git clone -b feat/mongrelkv-v2-sparse-kv https://github.com/visorcraft/llama.cpp`).
 
 **A. One-shot prompt (`--prompt`)** — add `--show-trace` to inspect the raw `<mem_query>` / `<mem_result>` XML spans:
 

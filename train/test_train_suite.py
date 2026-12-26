@@ -21264,6 +21264,30 @@ class TestIncrementF1CodexR4Fixes(unittest.TestCase):
             mp.resolve_hf_attn_implementation("eager", needs_output_attentions=True),
             "eager",
         )
+        # #733 multimodal HF 5.27+ guard: omit attn_implementation when "sdpa" on AutoModelForImageTextToText
+        # so Gemma4TextModel uses sdpa while Gemma4AudioModel stays eager without raising ValueError.
+        self.assertEqual(
+            mp.hf_from_pretrained_attn_kwargs("auto", is_multimodal_conditional_gen=True),
+            {},
+        )
+        self.assertEqual(
+            mp.hf_from_pretrained_attn_kwargs("sdpa", is_multimodal_conditional_gen=True),
+            {},
+        )
+        self.assertEqual(
+            mp.hf_from_pretrained_attn_kwargs("eager", is_multimodal_conditional_gen=True),
+            {"attn_implementation": "eager"},
+        )
+        self.assertEqual(
+            mp.hf_from_pretrained_attn_kwargs(
+                "auto", needs_output_attentions=True, is_multimodal_conditional_gen=True
+            ),
+            {"attn_implementation": "eager"},
+        )
+        self.assertEqual(
+            mp.hf_from_pretrained_attn_kwargs("auto", is_multimodal_conditional_gen=False),
+            {"attn_implementation": "sdpa"},
+        )
         with self.assertRaisesRegex(ValueError, "cannot be combined"):
             mp.resolve_hf_attn_implementation("sdpa", needs_output_attentions=True)
         with self.assertRaisesRegex(ValueError, "Unsupported --attn-implementation"):
@@ -21280,7 +21304,8 @@ class TestIncrementF1CodexR4Fixes(unittest.TestCase):
         a_gc_s = gencap.build_arg_parser().parse_args(["--out-dir", "/tmp/gc_out", "--attn-implementation", "sdpa"])
         self.assertEqual(a_gc_s.attn_implementation, "sdpa")
 
-        # Static source guard: Bolt MongrelKV scripts must not hardcode attn_implementation="eager" in from_pretrained.
+        # Static source guard: Bolt MongrelKV scripts must not hardcode attn_implementation="eager"
+        # and must route AutoModelForImageTextToText through hf_from_pretrained_attn_kwargs (#733).
         train_dir = Path(__file__).resolve().parent
         for fname in (
             "approach2_p57_dual_channel.py",
@@ -21295,6 +21320,16 @@ class TestIncrementF1CodexR4Fixes(unittest.TestCase):
             self.assertNotIn('attn_implementation="eager"', src, f"{fname} still hardcodes eager attention")
             self.assertIn("--attn-implementation", src, f"{fname} missing --attn-implementation CLI option")
             self.assertIn("resolve_hf_attn_implementation", src, f"{fname} missing resolve_hf_attn_implementation call")
+            self.assertIn(
+                "hf_from_pretrained_attn_kwargs",
+                src,
+                f"{fname} missing hf_from_pretrained_attn_kwargs multimodal guard (#733)",
+            )
+            self.assertNotRegex(
+                src,
+                r"AutoModelForImageTextToText\.from_pretrained\([^)]*attn_implementation\s*=",
+                f"{fname} must not pass raw attn_implementation= directly to AutoModelForImageTextToText",
+            )
 
     @unittest.skipUnless(HAS_TORCH, "requires torch")
     def test_sdpa_p10b_4d_additive_bias_matches_eager_and_cli_parsers(self):
@@ -21343,6 +21378,591 @@ class TestIncrementF1CodexR4Fixes(unittest.TestCase):
             out_eager = torch.matmul(torch.softmax(scores, dim=-1), v)
             max_diff = float((out_sdpa - out_eager).abs().max().item())
             self.assertLess(max_diff, 1e-5, f"SDPA vs eager mismatch for bias ndim={bias_vec.ndim}: {max_diff}")
+
+    def test_w20h_p0_bugfixes_and_cli_contract_stdlib(self):
+        """Pure-stdlib verification of #736/#740 P0 bugfixes, param-group scaling, CLI defaults, and Rank-3 helper."""
+        import ast
+        import math
+        import random
+        import re
+        from typing import Any, Dict, List, Optional, Sequence, Tuple
+        import task_arithmetic_global_merge as tagm
+        from memory_protocol import find_mem_result_char_spans
+
+        # 1. Rank-3 task_arithmetic_global_merge CLI & regex checks (zero torch needed).
+        self.assertEqual(tagm.parse_global_layers("5, 11, 17, 23, 29, 35, 41"), (5, 11, 17, 23, 29, 35, 41))
+        gset = set(tagm.DEFAULT_GLOBAL_LAYERS)
+        self.assertTrue(tagm.is_global_attn_lora_module("base_model.model.language_model.layers.23.self_attn.v_proj", gset))
+        self.assertTrue(tagm.is_global_attn_lora_module("base_model.model.language_model.layers.41.self_attn.o_proj", gset))
+        self.assertFalse(tagm.is_global_attn_lora_module("base_model.model.language_model.layers.22.self_attn.v_proj", gset))
+        self.assertFalse(tagm.is_global_attn_lora_module("base_model.model.language_model.layers.23.mlp.gate_proj", gset))
+        ta_args = tagm.build_arg_parser().parse_args(
+            ["--clean-adapter", "/tmp/c", "--cand-adapter", "/tmp/x", "--output-dir", "/tmp/o", "--alpha", "0.75"]
+        )
+        self.assertAlmostEqual(ta_args.alpha, 0.75)
+        self.assertEqual(ta_args.mode, "exact")
+
+        # 2. Extract pure-Python helpers from train_approach2_mongrel_kv_lora.py so they run without torch.
+        train_dir = Path(__file__).resolve().parent
+        lora_src = (train_dir / "train_approach2_mongrel_kv_lora.py").read_text(encoding="utf-8")
+        p58_src = (train_dir / "approach2_p58_mongrel_kv.py").read_text(encoding="utf-8")
+
+        # Static source guards for P1 fixes (#739) and cache_position (#736 mcode #5).
+        self.assertIn("cache_position=pos_ids[0]", p58_src)
+        self.assertGreaterEqual(p58_src.count("cache_position=pos_ids[0]"), 2)
+        self.assertIn("not _is_cf_or_abstention_example(ex)", lora_src)
+        self.assertIn("and not is_abstain_ex_pre", lora_src)
+
+        tree = ast.parse(lora_src)
+        ns: Dict[str, Any] = {
+            "__builtins__": __builtins__,
+            "argparse": __import__("argparse"),
+            "math": math,
+            "random": random,
+            "re": re,
+            "Any": Any,
+            "Callable": Any,
+            "Dict": Dict,
+            "List": List,
+            "Mapping": Dict,
+            "Optional": Optional,
+            "Sequence": Sequence,
+            "Set": set,
+            "Tuple": Tuple,
+            "DEFAULT_PRIMARY_MODEL": "bolt",
+            "SCOPE_LAYERS": {"fa_5_11_17_23": (5, 11, 17, 23), "fa_plus_22": (5, 11, 17, 22, 23)},
+            "ABSTAIN_ANSWER": "I cannot determine the answer from the available memories.",
+            "find_mem_result_char_spans": find_mem_result_char_spans,
+        }
+        want_assigns = {
+            "_MEM_CITE_ID_RE",
+            "_MEM_FENCE_RE",
+            "_MEM_LINE_CLOSE_RE",
+            "_MEM_LINE_ATTR_OPEN_RE",
+            "_NORM_HDR_RE",
+            "_GLOBAL_ATTN_PARAM_RE",
+            "_LAYER_KV_PROJ_PARAM_RE",
+            "_STRICT_ABSTAIN_ANSWER_RE",
+            "_T3_STOPWORDS",
+            "_T3_BLOCK_BODY_OPEN_RE",
+            "_T3_BLOCK_BODY_CLOSE_RE",
+        }
+        want_funcs = {
+            "_split_mem_result_blocks",
+            "_extract_complete_mem_block_ids",
+            "_collect_required_doc_ids",
+            "_all_cited_ids_retained",
+            "_build_clean_support_only_doc",
+            "_normalize_mem_block_headers_to_eval_schema",
+            "_pack_doc_txt_with_eval_packer",
+            "_pack_doc_txt_safely",
+            "split_global_attn_param_groups",
+            "validate_p10b_distill_args",
+            "validate_text_rag_only_args",
+            "_find_first_matched_cite_close_token_pos",
+            "compute_p10b_teacher_bias_rows_py",
+            "_is_abstention_example",
+            "_extract_t3_content_tokens",
+            "apply_distractor_page_dropout",
+            "build_arg_parser",
+        }
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                names = {t.id for t in node.targets if isinstance(t, ast.Name)}
+                if names & want_assigns:
+                    exec(compile(ast.Module(body=[node], type_ignores=[]), "lora_ast", "exec"), ns)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id in want_assigns:
+                exec(compile(ast.Module(body=[node], type_ignores=[]), "lora_ast", "exec"), ns)
+            elif isinstance(node, ast.FunctionDef) and node.name in want_funcs:
+                exec(compile(ast.Module(body=[node], type_ignores=[]), "lora_ast", "exec"), ns)
+
+        # 2a. Verify all new CLI flags default off / neutral.
+        pa = ns["build_arg_parser"]().parse_args(["--output-dir", "/tmp/w20h_out"])
+        self.assertEqual(pa.l23_kv_lr_scale, 1.0)
+        self.assertEqual(pa.w20_brier_post_cite_weight, 0.0)
+        self.assertEqual(pa.w20_v_hidden_kd_weight, 0.0)
+        self.assertEqual(pa.privileged_clean_support_kl_weight, 0.0)
+        self.assertEqual(pa.same_path_rag_kl_weight, 0.0)
+        self.assertEqual(pa.same_path_rag_kl_prob, 0.5)
+        self.assertFalse(pa.w20_gate_kl_evidence_only)
+        self.assertFalse(pa.use_eval_packer)
+        self.assertFalse(pa.global_only_lora)
+        self.assertFalse(pa.pre_qat_oscar_rv)
+        self.assertAlmostEqual(pa.pre_qat_oscar_rv_min_cos, 0.9995)
+        self.assertEqual(pa.pre_qat_oscar_rv_calib_docs, 16)
+
+        # 2b. P0-1: hop-2 support chunk must NEVER be damped by -1.0 after first cite;
+        # cite_close_qa_idx discovery must be decoupled from nonzero lock biases.
+        ans_2hop = "[mem:10] Alpha links to Beta [mem:20]."
+        offsets_2hop = [(i, i + 1) for i in range(len(ans_2hop))]
+        spans = [("10", 4, 12), ("20", 12, 20), ("30", 20, 28)]
+        _bpre, bpost_zero, cidx_zero, cid_zero = ns["compute_p10b_teacher_bias_rows_py"](
+            d_len=30,
+            q_len=5,
+            qa_len=5 + len(ans_2hop),
+            chunk_slot_intervals=spans,
+            rank0_id="10",
+            answer_text=ans_2hop,
+            ans_offsets=offsets_2hop,
+            cite_lock_head_ramp=0.0,
+            cite_lock_noncite_damp=0.0,
+        )
+        self.assertIsNone(bpost_zero)
+        self.assertEqual(cid_zero, "10")
+        self.assertEqual(cidx_zero, 5 + 7)  # closing ']' of [mem:10]
+
+        _bpre2, bpost2, cidx2, cid2 = ns["compute_p10b_teacher_bias_rows_py"](
+            d_len=30,
+            q_len=5,
+            qa_len=5 + len(ans_2hop),
+            chunk_slot_intervals=spans,
+            rank0_id="10",
+            answer_text=ans_2hop,
+            ans_offsets=offsets_2hop,
+            cite_lock_head_ramp=1.5,
+            cite_lock_noncite_damp=-1.0,
+            required_doc_ids=["10", "20"],
+        )
+        self.assertIsNotNone(bpost2)
+        self.assertGreater(bpost2[4], 0.0)   # chunk 10 boosted
+        self.assertGreater(bpost2[12], 0.0)  # hop-2 chunk 20 ALSO boosted (never damped -1.0!)
+        self.assertEqual(bpost2[20], -1.0)   # distractor chunk 30 damped
+
+        # Also test uncited hop-1 bridge doc passed via required_doc_ids:
+        ans_1cite = "[mem:20] Beta is in Oslo."
+        offsets_1cite = [(i, i + 1) for i in range(len(ans_1cite))]
+        _, bpost_br, _, _ = ns["compute_p10b_teacher_bias_rows_py"](
+            d_len=30,
+            q_len=5,
+            qa_len=5 + len(ans_1cite),
+            chunk_slot_intervals=spans,
+            rank0_id="10",
+            answer_text=ans_1cite,
+            ans_offsets=offsets_1cite,
+            cite_lock_head_ramp=1.5,
+            cite_lock_noncite_damp=-1.0,
+            required_doc_ids=["10", "20"],
+        )
+        self.assertGreater(bpost_br[4], 0.0)   # uncited hop-1 bridge chunk 10 protected!
+        self.assertGreater(bpost_br[12], 0.0)  # cited chunk 20 boosted
+        self.assertEqual(bpost_br[20], -1.0)   # distractor 30 damped
+
+        # 2c. P0-2: bridge_doc_ids protected across _pack_doc_txt_safely, _all_cited_ids_retained,
+        # apply_distractor_page_dropout, and _build_clean_support_only_doc.
+        class _WordTok:
+            def __call__(self, text: str, add_special_tokens: bool = False):
+                return type("E", (), {"input_ids": text.split()})()
+
+        doc_3blk = (
+            '<mem_result op="query" mode="hybrid" count="3">\n'
+            "[mem:10]\nbridge hop1 alpha_key connects to beta_node\n[/mem:10]\n"
+            "[mem:30]\n" + " ".join(["distractor"] * 40) + "\n[/mem:30]\n"
+            "[mem:20]\nbeta_node runs on port 9473\n[/mem:20]\n"
+            "</mem_result>"
+        )
+        packed_p02 = ns["_pack_doc_txt_safely"](
+            _WordTok(),
+            doc_3blk,
+            max_doc_tokens=30,
+            answer="[mem:20] port 9473",
+            required_doc_ids=["10"],
+        )
+        self.assertIsNotNone(packed_p02)
+        self.assertIn("[mem:10]", packed_p02)
+        self.assertIn("[mem:20]", packed_p02)
+        self.assertNotIn("[mem:30]", packed_p02)
+        self.assertTrue(ns["_all_cited_ids_retained"](packed_p02, "[mem:20] port 9473", required_doc_ids=["10"]))
+
+        dropped_p02, n_drop = ns["apply_distractor_page_dropout"](
+            doc_3blk, "[mem:20] port 9473", random.Random(0), drop_prob=1.0, required_doc_ids=["10"]
+        )
+        self.assertEqual(n_drop, 1)
+        self.assertIn("[mem:10]", dropped_p02)
+        self.assertIn("[mem:20]", dropped_p02)
+        self.assertNotIn("[mem:30]", dropped_p02)
+
+        clean_sup, n_rm = ns["_build_clean_support_only_doc"](doc_3blk, ["10", "20"])
+        self.assertIsNotNone(clean_sup)
+        self.assertEqual(n_rm, 1)
+        self.assertIn("[mem:10]", clean_sup)
+        self.assertIn("[mem:20]", clean_sup)
+        self.assertNotIn("[mem:30]", clean_sup)
+
+        # 2c-ii. P0-1 regression: directly exercise _pack_doc_txt_with_eval_packer against the
+        # real _pack_evidence_hits_within_budget signature (hits, tokenizer, *, mode, query, ...).
+        from memory_protocol import format_mem_result
+        p57_src = (train_dir / "approach2_p57_dual_channel.py").read_text(encoding="utf-8")
+        p57_tree = ast.parse(p57_src)
+        p57_ns: Dict[str, Any] = {
+            "__builtins__": __builtins__,
+            "re": re,
+            "Any": Any,
+            "Dict": Dict,
+            "List": List,
+            "Optional": Optional,
+            "Sequence": Sequence,
+            "Tuple": Tuple,
+            "_VALID_PACK_ORDERS": ("forward", "u_shape", "auto_syntax"),
+            "_VALID_SYMBOL_SIDECAR_MODES": ("off", "tail", "head"),
+            "resolve_effective_pack_order": lambda order, _q: order,
+            "format_mem_result": format_mem_result,
+            "extract_expected_symbols": lambda _q: [],
+        }
+        p57_want_funcs = {"_reorder_packed_hits", "_pack_evidence_hits_within_budget"}
+        for node in p57_tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in p57_want_funcs:
+                exec(compile(ast.Module(body=[node], type_ignores=[]), "p57_ast", "exec"), p57_ns)
+        ns["_pack_evidence_hits_within_budget"] = p57_ns["_pack_evidence_hits_within_budget"]
+        packed_eval = ns["_pack_doc_txt_safely"](
+            _WordTok(),
+            doc_3blk,
+            max_doc_tokens=55,
+            answer="[mem:20] port 9473",
+            required_doc_ids=["10"],
+            use_eval_packer=True,
+            question="What port does beta_node use?",
+        )
+        self.assertIsNotNone(packed_eval)
+        self.assertIn("[mem:10", packed_eval)
+        self.assertIn("[mem:20", packed_eval)
+        self.assertIn('repo="workspace"', packed_eval)
+        self.assertIn('valid_from="1700000000000000000"', packed_eval)
+        self.assertIn("...", packed_eval)  # eval-packer word compaction exercised live!
+
+        # 2d. P0-3: _is_abstention_example fixes v4 "There is insufficient evidence..." inversion.
+        self.assertTrue(
+            ns["_is_abstention_example"](
+                {"answer": "There is insufficient evidence in the retrieved memories to answer this question."}
+            )
+        )
+        self.assertTrue(ns["_is_abstention_example"]({"answer": "Not mentioned in the context."}))
+        self.assertFalse(ns["_is_abstention_example"]({"answer": "No, it was Oslo."}))
+        self.assertFalse(
+            ns["_is_abstention_example"](
+                {"abstain": False, "answer": "There is insufficient evidence in the retrieved memories."}
+            )
+        )
+
+        # 2e. --l23-kv-lr-scale inside split_global_attn_param_groups (both mult=1.0 and mult=10.0).
+        fake_named = [
+            ("model.layers.5.self_attn.k_proj.lora_A", object()),
+            ("model.layers.23.self_attn.q_proj.lora_A", object()),
+            ("model.layers.23.self_attn.k_proj.lora_A", object()),
+            ("model.layers.23.self_attn.v_proj.lora_B", object()),
+            ("model.layers.2.self_attn.q_proj.lora_A", object()),
+        ]
+        grps_10, g_cnt, o_cnt = ns["split_global_attn_param_groups"](
+            fake_named, [5, 23], base_lr=1e-5, global_attn_lr_mult=10.0, l23_kv_lr_scale=0.25
+        )
+        self.assertEqual(g_cnt, 4)
+        self.assertEqual(o_cnt, 1)
+        scales_10 = {round(g["lr_scale"], 4): len(g["params"]) for g in grps_10}
+        self.assertEqual(scales_10, {10.0: 2, 2.5: 2, 1.0: 1})
+
+        grps_1, _, _ = ns["split_global_attn_param_groups"](
+            fake_named, [5, 23], base_lr=1e-5, global_attn_lr_mult=1.0, l23_kv_lr_scale=0.25
+        )
+        scales_1 = {round(g["lr_scale"], 4): len(g["params"]) for g in grps_1}
+        self.assertEqual(scales_1, {0.25: 2, 1.0: 3})
+
+        with self.assertRaisesRegex(RuntimeError, "matched 0 trainable k_proj/v_proj"):
+            ns["split_global_attn_param_groups"](
+                [("model.layers.5.self_attn.k_proj.lora_A", object())],
+                [5, 23],
+                base_lr=1e-5,
+                l23_kv_lr_scale=0.25,
+            )
+
+        # 2f. Fail-closed validations.
+        with self.assertRaisesRegex(ValueError, "requires --w20-abstention-brier-weight"):
+            ns["validate_p10b_distill_args"](w20_brier_post_cite_weight=0.15, w20_abstention_brier_weight=0.0)
+        with self.assertRaisesRegex(ValueError, "--text-rag-only"):
+            ns["validate_text_rag_only_args"](True, 0.0, 0.0, privileged_clean_support_kl_weight=0.3)
+        with self.assertRaisesRegex(ValueError, "--text-rag-only"):
+            ns["validate_text_rag_only_args"](True, 0.0, 0.0, w20_v_hidden_kd_weight=0.2)
+        with self.assertRaisesRegex(ValueError, "--text-rag-only"):
+            ns["validate_text_rag_only_args"](True, 0.0, 0.0, same_path_rag_kl_weight=0.2)
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_w20h_torch_levers_v_kd_post_cite_brier_priv_kl_vjp_and_task_arith(self):
+        """Torch verification of W20H levers: V-hidden KD under GC, post-']' Brier, privileged KL
+        CE fallback, evidence-only Bern(m), Lever #4 Two-Pass VJP replay, cache_position, and Rank-3 merge."""
+        import re
+        import torch
+        import torch.nn as nn
+        import torch.utils.checkpoint as ckpt
+        import approach2_p58_mongrel_kv as p58
+        import train_approach2_mongrel_kv_lora as lora
+        import task_arithmetic_global_merge as tagm
+
+        torch.manual_seed(7)
+
+        # 1. Post-']' Brier penalty on positive row + skip on "No, ..." collision + inactive on y=1.
+        logits = torch.zeros((1, 8, 16), dtype=torch.float32, requires_grad=True)
+        with torch.no_grad():
+            logits[0, 3, 5] = 4.0  # high refusal logit at post-cite pos=3
+        b_loss, b_val, b_stats = lora.compute_w20_abstention_brier_loss(
+            torch,
+            logits,
+            q_len=2,  # pos0=1
+            y_abstain=0.0,
+            abstain_first_token_ids=[5, 6],
+            gold_first_token_id=2,  # '[' not in {5,6}
+            post_cite_pos=3,
+            post_cite_weight=0.5,
+            post_cite_abstain_token_ids=[5, 6],
+            post_cite_gold_token_id=7,
+        )
+        self.assertEqual(b_stats["post_cite_applied"], 1.0)
+        self.assertGreater(b_stats["p_abstain_post_cite"], 0.7)
+        b_loss.backward()
+        self.assertGreater(float(logits.grad[0, 3, 5].abs().item()), 0.0)
+        # Positive row starting with "No" (token 5 in A) is cleanly skipped (P0-3):
+        b_skip, _, b_skip_st = lora.compute_w20_abstention_brier_loss(
+            torch,
+            logits.detach(),
+            q_len=2,
+            y_abstain=0.0,
+            abstain_first_token_ids=[5, 6],
+            gold_first_token_id=5,
+        )
+        self.assertIsNone(b_skip)
+        self.assertEqual(b_skip_st["skipped_token_collision"], 1.0)
+        # P1-2: Abstention row whose gold first token ("There", token 9) is outside A ({5,6})
+        # is skipped cleanly so CE and Brier never create opposing gradients:
+        b_mis, _, b_mis_st = lora.compute_w20_abstention_brier_loss(
+            torch,
+            logits.detach(),
+            q_len=2,
+            y_abstain=1.0,
+            abstain_first_token_ids=[5, 6],
+            gold_first_token_id=9,
+        )
+        self.assertIsNone(b_mis)
+        self.assertEqual(b_mis_st["skipped_abstain_opening_mismatch"], 1.0)
+
+        # 2. V-hidden KD under use_reentrant=False gradient checkpointing (hook on decoder layer!).
+        class _CkptLayer(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.proj = nn.Linear(8, 8, bias=False)
+
+            def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor]:
+                return (ckpt.checkpoint(self.proj, x, use_reentrant=False),)
+
+        lyr = _CkptLayer()
+        x_in = torch.randn(1, 6, 8, requires_grad=True)
+        t_h = {0: torch.randn(1, 3, 8)}
+        s_cap, hooks = lora._register_layer_hidden_capture_hooks(
+            [lyr], [0], slice_start=2, slice_end=5, detach=False
+        )
+        try:
+            _ = lyr(x_in)
+        finally:
+            for h in hooks:
+                h.remove()
+        self.assertTrue(s_cap[0].requires_grad)
+        vkd, vkd_val, n_lyrs = lora.compute_v_hidden_kd_loss(torch, s_cap, t_h, [0])
+        self.assertEqual(n_lyrs, 1)
+        self.assertGreater(vkd_val, 0.0)
+        vkd.backward()
+        self.assertIsNotNone(lyr.proj.weight.grad)
+        self.assertGreater(float(lyr.proj.weight.grad.abs().sum().item()), 0.0)
+
+        # 3. Privileged clean-support KL: excludes leading cite prefix & triggers CE safety fallback.
+        s_log = torch.zeros((1, 8, 12), dtype=torch.float32, requires_grad=True)
+        t_good = torch.zeros((1, 8, 12), dtype=torch.float32)
+        qa_ids = [1, 2, 3, 4, 5, 6, 7, 8]  # q_len=2 -> ans_ids=[3,4,5,6,7,8]
+        for p in range(1, 7):
+            t_good[0, p, qa_ids[p + 1]] = 6.0  # teacher confident on gold
+        ans_txt = "[mem:10] Oslo"
+        ans_off = [(0, 4), (4, 8), (8, 9), (9, 13), (13, 13), (13, 13)]
+        pkl, pkl_val, pkl_st = lora.compute_privileged_clean_support_kl_loss(
+            torch,
+            s_log,
+            t_good,
+            qa_ids,
+            q_len=2,
+            ans_offsets=ans_off,
+            answer_text=ans_txt,
+            valid_chunk_ids=["10"],
+            exclude_cite_prefix=True,
+        )
+        self.assertEqual(pkl_st["ce_fallback"], 0.0)
+        self.assertGreater(pkl_val, 0.0)
+        pkl.backward()
+        # Cite-prefix positions (1, 2, 3 before cite_close_tok=1 -> body_start_pos=2+1=3) have 0 grad!
+        self.assertEqual(float(s_log.grad[0, 1:3, :].abs().sum().item()), 0.0)
+        self.assertGreater(float(s_log.grad[0, 3:7, :].abs().sum().item()), 0.0)
+        # Bad teacher (high NLL on gold) triggers CE safety fallback:
+        t_bad = torch.full((1, 8, 12), 5.0)
+        for p in range(1, 7):
+            t_bad[0, p, qa_ids[p + 1]] = -5.0
+        pkl_bad, _, pkl_bad_st = lora.compute_privileged_clean_support_kl_loss(
+            torch, s_log.detach(), t_bad, qa_ids, q_len=2
+        )
+        self.assertIsNone(pkl_bad)
+        self.assertEqual(pkl_bad_st["ce_fallback"], 1.0)
+
+        # 4. P0-4 evidence-only Bern(m): mutating BOS/system tokens [0:4] must NOT change Bern(m).
+        d_len = 10
+        s_sc = torch.randn(1, 2, 3, d_len + 4)
+        t_sc = torch.randn(1, 2, 3, d_len + 4)
+        vm = torch.ones((1, 1, 3, d_len + 4), dtype=torch.bool)
+        s_sc_alt = s_sc.clone()
+        s_sc_alt[..., :4] += 10.0  # huge perturbation on BOS/system framing tokens
+        _, g_ev1, _ = lora.compute_decomposed_memory_attn_loss(
+            torch, {5: (s_sc, vm)}, {5: (t_sc, vm)}, [5],
+            doc_len=d_len, gate_kl_weight=1.0,
+            chunk_slot_intervals=[("10", 4, 10)], gate_kl_evidence_only=True,
+        )
+        _, g_ev2, _ = lora.compute_decomposed_memory_attn_loss(
+            torch, {5: (s_sc_alt, vm)}, {5: (t_sc, vm)}, [5],
+            doc_len=d_len, gate_kl_weight=1.0,
+            chunk_slot_intervals=[("10", 4, 10)], gate_kl_evidence_only=True,
+        )
+        self.assertAlmostEqual(g_ev1, g_ev2, places=6)
+
+        # 5. Lever #4 Two-Pass VJP replay fires for (ab, a, b) with live non-zero KV grads, skips empty.
+        class _ToyMH(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.w = nn.Parameter(torch.randn(1, 1, 1, 4))
+                self.cur_kv = None
+
+            def forward(self, input_ids, position_ids=None, cache_position=None, use_cache=False):
+                seq = int(input_ids.shape[1])
+                vocab_vec = torch.linspace(-1.0, 1.0, 8, dtype=torch.float32).view(1, 1, 8)
+                base = vocab_vec * (self.w.sum() * 0.01)
+                base = base.expand(1, seq, 8).clone()
+                if self.cur_kv is not None:
+                    k, v = self.cur_kv[5]
+                    # Project onto non-uniform vocab direction so log_softmax is sensitive to K and V.
+                    base = base + vocab_vec * ((k.mean() + v.mean()) * 0.25)
+                return type("O", (), {"logits": base})()
+
+        class _ToyCtrl:
+            def __init__(self, m: _ToyMH) -> None:
+                self.m = m
+                self.leaves = {}
+
+            def set_concat_kv(self, pages, scope, target_device=None, requires_kv_grad=False):
+                self.leaves = {}
+                staged = {}
+                for li, (k, v) in pages.items():
+                    if requires_kv_grad:
+                        kl = k.detach().clone().requires_grad_(True)
+                        vl = v.detach().clone().requires_grad_(True)
+                        staged[li] = (kl, vl)
+                        self.leaves[li] = (kl, vl)
+                    else:
+                        staged[li] = (k.detach(), v.detach())
+                self.m.cur_kv = staged
+
+            def set_off(self):
+                self.m.cur_kv = None
+
+            def consume_doc_kv_grads(self):
+                out = {li: (k.grad.detach().clone(), v.grad.detach().clone()) for li, (k, v) in self.leaves.items()}
+                self.leaves = {}
+                return out
+
+        mh_m = _ToyMH()
+        mh_c = _ToyCtrl(mh_m)
+        replayed_docs: List[List[int]] = []
+
+        def _fake_replay(_m, _c, doc_ids, _dev, _sc, kv_grads):
+            self.assertIn(5, kv_grads)
+            gk, gv = kv_grads[5]
+            self.assertIsNotNone(gk)
+            self.assertIsNotNone(gv)
+            self.assertGreater(float(gk.abs().sum().item()), 0.0)
+            self.assertGreater(float(gv.abs().sum().item()), 0.0)
+            replayed_docs.append(list(doc_ids))
+            return 1
+
+        kv_p = {5: (torch.ones(1, 1, 2, 4), torch.ones(1, 1, 2, 4))}
+        mh_val, mh_st = lora.run_w20_multihop_interaction_step(
+            torch, mh_m, mh_c, scope_layers=[5], device=torch.device("cpu"),
+            kv_ab=kv_p, d_len_ab=2, kv_a=kv_p, d_len_a=2, kv_b=kv_p, d_len_b=2,
+            qa_ids=[1, 2, 3, 4], q_len=2, weight=0.5, tau=2.0, detach_empty=True,
+            two_pass_doc_vjp=True, doc_ids_ab=[10, 20], doc_ids_a=[10], doc_ids_b=[20],
+            replay_vjp_fn=_fake_replay,
+        )
+        self.assertGreater(mh_val, 0.0)
+        self.assertEqual(mh_st["vjp_replayed_conditions"], 3.0)
+        self.assertEqual(replayed_docs, [[10, 20], [10], [20]])
+
+        # 6. cache_position=pos_ids[0] verified in extract_doc_kv_pages_from_ids.
+        seen_cp = []
+
+        class _CpModel(nn.Module):
+            def forward(self, input_ids, position_ids=None, cache_position=None, use_cache=False):
+                seen_cp.append((position_ids.tolist(), None if cache_position is None else cache_position.tolist()))
+                return None
+
+        class _NoopCtrl:
+            captured_kv = {5: (torch.zeros(1, 1, 3, 4), torch.zeros(1, 1, 3, 4))}
+            captured_doc_inputs = {}
+            def start_capture(self, *a, **kw): pass
+            def set_off(self): pass
+
+        p58.extract_doc_kv_pages_from_ids(_CpModel(), _NoopCtrl(), [11, 12, 13], "cpu", [5], pos_offset=17)
+        self.assertEqual(seen_cp[-1], ([[17, 18, 19]], [17, 18, 19]))
+
+        # 7. Rank-3 task_arithmetic_global_merge exact delta math (exact + svd + non-global preserved).
+        ac_g = torch.randn(4, 16)
+        bc_g = torch.randn(16, 4)
+        ax_g = torch.randn(4, 16)
+        bx_g = torch.randn(16, 4)
+        ac_s = torch.randn(4, 16)
+        bc_s = torch.randn(16, 4)
+        ax_s = torch.randn(4, 16)
+        bx_s = torch.randn(16, 4)
+        k_g = "base_model.model.language_model.layers.23.self_attn.v_proj"
+        k_s = "base_model.model.language_model.layers.22.self_attn.v_proj"
+        cfg_c = {"r": 4, "lora_alpha": 8}
+        cfg_x = {"r": 4, "lora_alpha": 8}
+        c_t = {f"{k_g}.lora_A.weight": ac_g, f"{k_g}.lora_B.weight": bc_g, f"{k_s}.lora_A.weight": ac_s, f"{k_s}.lora_B.weight": bc_s}
+        x_t = {f"{k_g}.lora_A.weight": ax_g, f"{k_g}.lora_B.weight": bx_g, f"{k_s}.lora_A.weight": ax_s, f"{k_s}.lora_B.weight": bx_s}
+        for mode_m in ("exact", "svd"):
+            mt, mcfg, mrep = tagm.merge_global_task_arithmetic_tensors(
+                c_t, cfg_c, x_t, cfg_x, alpha=0.75, global_layers=[23], mode=mode_m, svd_rank=8
+            )
+            self.assertLess(mrep["max_delta_rel_frobenius_err"], 1e-5)
+            self.assertTrue(torch.equal(mt[f"{k_s}.lora_A.weight"], ac_s))
+            self.assertTrue(torch.equal(mt[f"{k_s}.lora_B.weight"], bc_s))
+            self.assertEqual(mrep["global_modules_merged"], 1)
+            self.assertEqual(mrep["non_global_clean_modules_preserved"], 1)
+        # P2-1: rsLoRA clean_cfg preserves exact effective alpha/sqrt(r) scale on non-global modules.
+        mt_rs, mcfg_rs, _ = tagm.merge_global_task_arithmetic_tensors(
+            c_t, {"r": 4, "lora_alpha": 8, "use_rslora": True}, x_t, cfg_x, alpha=1.0, global_layers=[23]
+        )
+        self.assertFalse(mcfg_rs["use_rslora"])
+        self.assertAlmostEqual(
+            mcfg_rs["alpha_pattern"]["language_model.layers.22.self_attn.v_proj"],
+            (8.0 / 2.0) * 4.0,
+            places=6,
+        )
+
+        # 8. resolve_global_only_lora_target_regex matches ONLY global owning (q/k/v/o) + shared (q/o).
+        class _FakeLyr:
+            def __init__(self, is_sl: bool, is_sh: bool) -> None:
+                self.self_attn = type("A", (), {"is_sliding": is_sl, "is_kv_shared_layer": is_sh})()
+
+        class _FakeLM:
+            def named_parameters(self):
+                return [("model.language_model.layers.5.self_attn.q_proj.weight", None)]
+
+        fake_lyrs = [_FakeLyr(is_sl=(i not in (5, 23, 29)), is_sh=(i == 29)) for i in range(30)]
+        rx = lora.resolve_global_only_lora_target_regex(_FakeLM(), fake_lyrs, [5, 23])
+        self.assertIsNotNone(re.fullmatch(rx, "model.language_model.layers.5.self_attn.v_proj"))
+        self.assertIsNotNone(re.fullmatch(rx, "model.language_model.layers.23.self_attn.k_proj"))
+        self.assertIsNotNone(re.fullmatch(rx, "model.language_model.layers.29.self_attn.o_proj"))
+        self.assertIsNone(re.fullmatch(rx, "model.language_model.layers.29.self_attn.v_proj"))
+        self.assertIsNone(re.fullmatch(rx, "model.language_model.layers.22.self_attn.v_proj"))
+        self.assertIsNone(re.fullmatch(rx, "model.language_model.layers.5.mlp.gate_proj"))
+        self.assertIsNone(re.fullmatch(rx, "model.audio_tower.layers.5.self_attn.q_proj"))
 
 
 if __name__ == "__main__":

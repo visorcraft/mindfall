@@ -99,6 +99,7 @@ try:
         VALID_ATTN_IMPLEMENTATIONS,
         detect_abstention,
         format_mem_result,
+        hf_from_pretrained_attn_kwargs,
         iter_jsonl,
         read_f32_matrix,
         resolve_hf_attn_implementation,
@@ -155,6 +156,7 @@ except ImportError:
         VALID_ATTN_IMPLEMENTATIONS,
         detect_abstention,
         format_mem_result,
+        hf_from_pretrained_attn_kwargs,
         iter_jsonl,
         read_f32_matrix,
         resolve_hf_attn_implementation,
@@ -3939,8 +3941,13 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
     if any("ConditionalGeneration" in a for a in arch_list):
         from transformers import AutoModelForImageTextToText
 
+        mm_attn_kw = hf_from_pretrained_attn_kwargs(
+            getattr(args, "attn_implementation", "auto"),
+            needs_output_attentions=False,
+            is_multimodal_conditional_gen=True,
+        )
         base_model = AutoModelForImageTextToText.from_pretrained(
-            args.model, dtype=dtype, attn_implementation=attn_impl
+            args.model, dtype=dtype, **mm_attn_kw
         ).to(device).eval()
     else:
         base_model = AutoModelForCausalLM.from_pretrained(

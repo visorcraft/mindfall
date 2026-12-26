@@ -885,3 +885,27 @@ def resolve_hf_attn_implementation(
             "attn_implementation='sdpa' cannot be combined with output_attentions=True; use 'auto' or 'eager'"
         )
     return norm
+
+
+def hf_from_pretrained_attn_kwargs(
+    requested: str = "auto",
+    *,
+    needs_output_attentions: bool = False,
+    is_multimodal_conditional_gen: bool = False,
+) -> Dict[str, str]:
+    """Return `from_pretrained` kwargs for `attn_implementation` safely across multimodal HF 5.27+.
+
+    On `AutoModelForImageTextToText` (e.g. Bolt E4B / `Gemma4ForConditionalGeneration`),
+    passing explicit `attn_implementation="sdpa"` raises `ValueError: Gemma4AudioModel does
+    not support an attention implementation through torch.nn.functional.scaled_dot_product_attention
+    yet` in `transformers 5.27+`. Omitting `attn_implementation` lets HF assign `"sdpa"` to
+    `Gemma4TextModel` and `"eager"` to `Gemma4AudioModel` automatically, while explicit
+    `"eager"` (or `needs_output_attentions=True`) still passes `attn_implementation="eager"`.
+    """
+    resolved = resolve_hf_attn_implementation(
+        requested,
+        needs_output_attentions=needs_output_attentions,
+    )
+    if is_multimodal_conditional_gen and resolved == "sdpa":
+        return {}
+    return {"attn_implementation": resolved}

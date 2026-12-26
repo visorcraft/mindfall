@@ -41,12 +41,20 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 try:
     from approach2_cross_attn import find_counterfactual_divergence_position
     from eval_approach1 import DEFAULT_PRIMARY_MODEL
-    from memory_protocol import VALID_ATTN_IMPLEMENTATIONS, resolve_hf_attn_implementation
+    from memory_protocol import (
+        VALID_ATTN_IMPLEMENTATIONS,
+        hf_from_pretrained_attn_kwargs,
+        resolve_hf_attn_implementation,
+    )
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from approach2_cross_attn import find_counterfactual_divergence_position
     from eval_approach1 import DEFAULT_PRIMARY_MODEL
-    from memory_protocol import VALID_ATTN_IMPLEMENTATIONS, resolve_hf_attn_implementation
+    from memory_protocol import (
+        VALID_ATTN_IMPLEMENTATIONS,
+        hf_from_pretrained_attn_kwargs,
+        resolve_hf_attn_implementation,
+    )
 
 SCOPE_GLOBAL_LAYERS: Dict[str, Tuple[int, ...]] = {
     "fa_5_11_17_23": (5, 11, 17, 23),
@@ -718,13 +726,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         dtype = torch.bfloat16 if args.bf16 else torch.float32
         model_dtype_str = str(dtype)
         captured_kv_dtype_str = str(dtype)
-        attn_impl = resolve_hf_attn_implementation(
+        _attn_impl = resolve_hf_attn_implementation(
             getattr(args, "attn_implementation", "auto"),
             needs_output_attentions=False,
         )
+        mm_attn_kw = hf_from_pretrained_attn_kwargs(
+            getattr(args, "attn_implementation", "auto"),
+            needs_output_attentions=False,
+            is_multimodal_conditional_gen=True,
+        )
         tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=True)
         model = AutoModelForImageTextToText.from_pretrained(
-            args.model, dtype=dtype, attn_implementation=attn_impl
+            args.model, dtype=dtype, **mm_attn_kw
         ).to(device)
         if args.adapter_path:
             model = PeftModel.from_pretrained(model, args.adapter_path, is_trainable=False).merge_and_unload()
