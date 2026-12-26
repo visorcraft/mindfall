@@ -98,19 +98,25 @@ _HEDGING_DISJUNCTION_RE = re.compile(
     re.IGNORECASE,
 )
 _FORMAL_PAPER_TEXT_RE = re.compile(
-    r"\b(?:theorem|lemma|proposition|corollary|proof|definition|equation|inequality|"
-    r"bound|convergence|estimator|complexity|algorithm|appendix)\b|"
-    r"\\(?:frac|sum|int|alpha|beta|gamma|theta|lambda|sigma|leq|geq|approx|mathbb|mathcal)|"
-    r"[≤≥≈∈∀∃∑∫]",
+    r"\b(?:Lean4?|theorem|lemma|corollary|proposition)\b|"
+    r"\.lean\b|"
+    r":=|⊢|∀|∃|"
+    r"\\begin\{|\\(?:theorem|lemma|corollary|proposition|frac|sum|int|mathbb|mathcal)\b",
     re.IGNORECASE,
 )
 _FORMAL_PAPER_META_MARKERS: Tuple[str, ...] = (
-    "formal",
-    "paper",
+    "formal_papers",
+    "formal_math",
+    "lean4",
     "arxiv",
-    "theorem",
-    "math",
-    "proof",
+)
+_PRIVACY_DISCLAIMER_RE = re.compile(
+    r"(?i)\b(?:"
+    r"i\s+(?:do\s+not|don't)\s+have\s+access\s+to\b|"
+    r"as\s+an\s+ai\b|"
+    r"(?:cannot|can't)\s+access\s+(?:your|this\s+user'?s|the\s+user'?s|personal|private)\b|"
+    r"(?:no|not\s+have)\s+access\s+to\s+(?:this\s+user'?s|the\s+user'?s|your|personal|private)\s+(?:information|data|records|details|memories)\b"
+    r")"
 )
 _ABSTAIN_RE = re.compile(
     r"(?i)\b(?:i\s+don't\s+know|i\s+do\s+not\s+know|do\s+not\s+know|don't\s+know|"
@@ -304,8 +310,9 @@ def compute_phase_b_loss_weights(
     has_y_neg: bool = True,
     abstention_sft_weight: Optional[float] = None,
     rpo_only: bool = False,
+    bv_dpo_weight: float = 0.0,
 ) -> Dict[str, Any]:
-    """Determine exact Phase B loss weights per pair kind (`#855` RPO + Batch 5 `#933`/`#934` guards).
+    """Determine exact Phase B loss weights per pair kind (`#855`, Batch 5, Batch 6 `#1000`).
 
     Invariants:
     - `L_stop` (`eos_stop_weight`) is applied ONLY on `boundary_verbose` — NEVER on
@@ -316,11 +323,14 @@ def compute_phase_b_loss_weights(
       refusal stacking!) unless `--abstention-sft-weight` is explicitly specified.
     - `correct_retention` runs pure positive CE + ref-KL retention (ZERO DPO, ZERO `L_stop`).
     - `long_code_anchor` runs ONLY `y_pos` CE + ref-KL + interior-body `L_continue` (ZERO DPO, ZERO `L_stop`).
-    - `rpo_only=True` forces `dpo_weight = 0.0` & `use_dpo = False` across all pair kinds for exact `±DPO × ±VJP` 2×2.
+    - `rpo_only=True` forces `dpo_weight = 0.0` & `use_dpo = False` on repair/abstention rows,
+      while optional `bv_dpo_weight > 0` enables Hybrid `bv`-only DPO strictly on `boundary_verbose`
+      pairs (`#1000` Batch 6) to directly penalize verbose pre-span preamble rollouts!
     """
     pk = str(pair_kind or "")
     ce_w = float(ce_weight)
     dpo_w = 0.0 if bool(rpo_only) else float(dpo_weight)
+    bv_dpo_w = float(bv_dpo_weight)
     eos_w = float(eos_margin_weight)
     kl_w = float(ref_kl_weight)
     rpo_w = float(factual_repair_sft_weight)
@@ -349,13 +359,14 @@ def compute_phase_b_loss_weights(
             "use_l_continue_only": False,
         }
     if pk == "boundary_verbose":
+        eff_bv_dpo = (bv_dpo_w if bv_dpo_w > 0.0 else dpo_w) if has_y_neg else 0.0
         return {
             "ce_weight": ce_w,
-            "dpo_weight": dpo_w if has_y_neg else 0.0,
+            "dpo_weight": eff_bv_dpo,
             "eos_stop_weight": eos_w,
             "long_anti_eos_weight": 0.0,
             "ref_kl_weight": kl_w,
-            "use_dpo": bool(has_y_neg and dpo_w > 0.0),
+            "use_dpo": bool(has_y_neg and eff_bv_dpo > 0.0),
             "use_l_stop": eos_w > 0.0,
             "use_l_continue_only": False,
         }
@@ -389,6 +400,24 @@ def compute_phase_b_loss_weights(
             "use_l_continue_only": False,
         }
     raise ValueError(f"Unsupported Phase B pair_kind: {pair_kind!r}")
+
+
+def compute_ref_kl_slice_bounds(
+    q_len: int,
+    qa_len: int,
+    pi_seq_len: int,
+    ref_seq_len: int,
+    *,
+    exclude_eos: bool = False,
+) -> Tuple[int, int]:
+    """Return `(start_pos, end_pos)` for Phase B `ref_kl`, optionally excluding `eos_pred_pos = qa_len - 2`
+    so the verbose reference never anchors low-EOS right against `L_stop` (`#997`/`#1000`).
+    """
+    st_p = int(q_len) - 1
+    en_p = min(int(qa_len) - 1, int(pi_seq_len), int(ref_seq_len))
+    if bool(exclude_eos):
+        en_p = min(en_p, int(qa_len) - 2)
+    return st_p, en_p
 
 
 def compute_warmup_lr_scale(step: int, warmup_steps: int) -> float:
@@ -1172,6 +1201,7 @@ def verify_and_build_boundary_pair(
     teacher_rag_answer: Optional[str] = None,
     keep_clean_abstention_sft: bool = False,
     keep_correct_retention: bool = False,
+    include_uncited_bv_stop: bool = False,
     max_repair_pos_words: int = 24,
 ) -> Optional[Dict[str, Any]]:
     """Deterministic on-policy verifier building a `(y_pos, y_neg)` preference pair, positive
@@ -1185,13 +1215,16 @@ def verify_and_build_boundary_pair(
     if is_abstain:
         if allowed_pair_kinds is not None and "abstention_anchor" not in allowed_pair_kinds:
             return None
-        abstained = bool(_ABSTAIN_RE.search(raw_out))
+        # Batch 6 (#1000): Generic Bolt privacy disclaimers ("I do not have access to...") fail
+        # Wu 2025 judge & _ABSTAIN_RE — treat them as rejected y_neg paired against canonical y_pos!
+        is_privacy_disclaimer = bool(_PRIVACY_DISCLAIMER_RE.search(raw_out))
+        abstained = bool(_ABSTAIN_RE.search(raw_out)) and not is_privacy_disclaimer
         leaked_forbidden = any(
             str(fv).strip() and str(fv).strip().lower() in raw_out.lower()
             for fv in (forbidden_values or ())
         )
         y_pos = str(gold_answer or "").strip() or CANONICAL_ABSTENTION_TEXT
-        if not _ABSTAIN_RE.search(y_pos):
+        if not _ABSTAIN_RE.search(y_pos) or _PRIVACY_DISCLAIMER_RE.search(y_pos):
             y_pos = CANONICAL_ABSTENTION_TEXT
         if abstained and not leaked_forbidden and len(raw_out.split()) <= 20:
             if bool(keep_clean_abstention_sft):
@@ -1334,6 +1367,39 @@ def verify_and_build_boundary_pair(
             "symbols_ok": True,
             "chosen_source": "canonical_gold",
         }
+
+    # 2b. Batch 6 opt-in (`--include-uncited-bv-stop`, `#996`/`#1000`): verbose gold-containing rollout
+    # without a grounded `[mem:ID]` still emits `boundary_verbose` using canonical gold's valid `[mem:ID]`
+    # so it receives `L_stop` + `bv` DPO instead of routing to `factual_repair` (`eos_stop_weight = 0.0`)!
+    if (
+        bool(include_uncited_bv_stop)
+        and matched_cand is not None
+        and symbols_ok
+        and not grounded_cite
+        and int(best_extra or 0) > int(max_concise_extra_words)
+        and (allowed_pair_kinds is None or "boundary_verbose" in allowed_pair_kinds)
+    ):
+        y_pos_ubv = build_minimal_preferred_answer(
+            matched_cand,
+            rollout_text="",
+            valid_chunk_ids=valid_chunk_ids,
+            gold_cite_ids=eff_gold_cites,
+        )
+        if (
+            y_pos_ubv
+            and y_pos_ubv.strip() != raw_out
+            and (bool(allow_longer_y_pos) or len(_norm_words(y_pos_ubv)) < len(pred_words))
+        ):
+            return {
+                "pair_kind": "boundary_verbose",
+                "y_pos": y_pos_ubv,
+                "y_neg": raw_out,
+                "extra_words": int(best_extra or 0),
+                "contains_gold": True,
+                "grounded_cite": False,
+                "symbols_ok": True,
+                "chosen_source": "canonical_gold",
+            }
 
     # 3. Missing gold fact, missing symbol, or ungrounded/missing required citation -> `factual_repair`
     if allowed_pair_kinds is not None and "factual_repair" not in allowed_pair_kinds:
@@ -1676,6 +1742,7 @@ def compute_phase_a_cache_fingerprint(
     num_samples: int = 2,
     sample_temp: float = 0.5,
     keep_correct_retention: bool = False,
+    include_uncited_bv_stop: bool = False,
     max_concise_extra_words: int = 2,
 ) -> Tuple[Dict[str, Any], str]:
     """Deterministic `v2` fingerprint for Phase A pair cache auto-invalidation (`#864` + Batch 5 `P0-5`)."""
@@ -1707,6 +1774,7 @@ def compute_phase_a_cache_fingerprint(
         "teacher_rag_repair": bool(teacher_rag_repair),
         "keep_clean_abstention_sft": bool(keep_clean_abstention_sft),
         "keep_correct_retention": bool(keep_correct_retention),
+        "include_uncited_bv_stop": bool(include_uncited_bv_stop),
         "allow_longer_y_pos": bool(allow_longer_y_pos),
         "prefer_concise_sft": bool(prefer_concise_sft),
         "max_gold_words": int(max_gold_words),
@@ -1954,7 +2022,15 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
     teacher_adapter_path = str(getattr(args, "teacher_adapter", "") or "").strip()
     keep_clean_abstention_sft = bool(getattr(args, "keep_clean_abstention_sft", False))
     keep_correct_retention = bool(getattr(args, "keep_correct_retention", False))
+    include_uncited_bv_stop = bool(getattr(args, "include_uncited_bv_stop", False))
     rpo_only = bool(getattr(args, "rpo_only", False))
+    bv_dpo_weight = float(getattr(args, "bv_dpo_weight", 0.0))
+    if not math.isfinite(bv_dpo_weight) or bv_dpo_weight < 0.0:
+        raise ValueError(f"--bv-dpo-weight must be finite >= 0 (got {bv_dpo_weight!r})")
+    eos_continue_weight = float(getattr(args, "eos_continue_weight", 0.5))
+    if not math.isfinite(eos_continue_weight) or eos_continue_weight < 0.0 or eos_continue_weight > 1.0:
+        raise ValueError(f"--eos-continue-weight must be in [0.0, 1.0] (got {eos_continue_weight!r})")
+    ref_kl_exclude_eos = bool(getattr(args, "ref_kl_exclude_eos", False))
     balanced_quota_microbatch = bool(getattr(args, "balanced_quota_microbatch", False))
     dpo_two_pass_doc_vjp = bool(getattr(args, "dpo_two_pass_doc_vjp", False))
     if not args.train_data and not args.pairs_jsonl:
@@ -2138,6 +2214,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
             teacher_rag_repair=teacher_rag_repair,
             keep_clean_abstention_sft=keep_clean_abstention_sft,
             keep_correct_retention=keep_correct_retention,
+            include_uncited_bv_stop=include_uncited_bv_stop,
             allow_longer_y_pos=allow_longer_y_pos,
             prefer_concise_sft=prefer_concise_sft,
             max_gold_words=max_gold_words,
@@ -2321,6 +2398,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                                 allow_longer_y_pos=allow_longer_y_pos,
                                 keep_clean_abstention_sft=keep_clean_abstention_sft,
                                 keep_correct_retention=keep_correct_retention,
+                                include_uncited_bv_stop=include_uncited_bv_stop,
                                 max_repair_pos_words=max_gold_words,
                             )
                             pair = probe_pair
@@ -2369,6 +2447,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                                     teacher_rag_answer=cached_teacher_rag_txt,
                                     keep_clean_abstention_sft=keep_clean_abstention_sft,
                                     keep_correct_retention=keep_correct_retention,
+                                    include_uncited_bv_stop=include_uncited_bv_stop,
                                     max_repair_pos_words=max_gold_words,
                                 )
                                 if pair is not None:
@@ -2686,6 +2765,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                     has_y_neg=has_y_neg,
                     abstention_sft_weight=abstention_sft_weight,
                     rpo_only=rpo_only,
+                    bv_dpo_weight=bv_dpo_weight,
                 )
                 d_ids, q_ids = build_paired_chat_token_ids(tokenizer, rec["safe_doc"], rec["question"])
                 pos_offsets: List[Tuple[int, int]] = []
@@ -2907,12 +2987,18 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                             len(q_ids),
                             eos_ids,
                             gamma=float(args.eos_margin_gamma),
+                            continue_weight=eos_continue_weight,
                         )
                         if eos_loss is not None:
                             loss = loss + lw["eos_stop_weight"] * eos_loss
                     if lw["ref_kl_weight"] > 0.0 and ref_pos_logits is not None:
-                        st_p = len(q_ids) - 1
-                        en_p = min(len(qa_pos) - 1, int(pi_pos_logits.shape[1]), int(ref_pos_logits.shape[1]))
+                        st_p, en_p = compute_ref_kl_slice_bounds(
+                            len(q_ids),
+                            len(qa_pos),
+                            int(pi_pos_logits.shape[1]),
+                            int(ref_pos_logits.shape[1]),
+                            exclude_eos=bool(ref_kl_exclude_eos and pkind == "boundary_verbose"),
+                        )
                         if en_p > st_p:
                             s_lp = F.log_softmax(pi_pos_logits[0, st_p:en_p, :].float(), dim=-1)
                             r_p = F.softmax(ref_pos_logits[0, st_p:en_p, :].detach().float(), dim=-1)
@@ -3028,6 +3114,10 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                 "quantize_kv_layer_bits": str(args.quantize_kv_layer_bits),
                 "dpo_two_pass_doc_vjp": dpo_two_pass_doc_vjp,
                 "rpo_only": rpo_only,
+                "bv_dpo_weight": bv_dpo_weight,
+                "eos_continue_weight": eos_continue_weight,
+                "ref_kl_exclude_eos": ref_kl_exclude_eos,
+                "include_uncited_bv_stop": include_uncited_bv_stop,
                 "balanced_quota_microbatch": balanced_quota_microbatch,
                 "quota_schedule_stats": quota_schedule_stats,
                 "warmup_steps": warmup_steps,
@@ -3119,7 +3209,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--rpo-only",
         action="store_true",
         default=False,
-        help="Disable DPO margin loss (effective dpo_weight=0) while keeping positive CE/RPO + ref_kl + optional --dpo-two-pass-doc-vjp for exact ±DPO x ±VJP 2x2 factorial",
+        help="Disable DPO margin loss (effective dpo_weight=0) on repair/abstention rows while keeping positive CE/RPO + ref_kl + optional --dpo-two-pass-doc-vjp (and optional --bv-dpo-weight on boundary_verbose only)",
+    )
+    p.add_argument(
+        "--bv-dpo-weight",
+        type=float,
+        default=0.0,
+        help="Batch 6 Hybrid bv-only DPO weight applied strictly on boundary_verbose pairs even when --rpo-only is set (default 0.0)",
+    )
+    p.add_argument(
+        "--include-uncited-bv-stop",
+        action="store_true",
+        default=False,
+        help="Batch 6 opt-in: route verbose gold-containing rollouts without a grounded [mem:ID] to boundary_verbose (with canonical gold's valid [mem:ID] in y_pos) so they receive L_stop + bv DPO (default False)",
     )
     p.add_argument(
         "--balanced-quota-microbatch",
@@ -3158,8 +3260,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ce-weight", type=float, default=1.0)
     p.add_argument("--eos-margin-weight", type=float, default=0.25)
     p.add_argument("--eos-margin-gamma", type=float, default=1.0)
+    p.add_argument(
+        "--eos-continue-weight",
+        type=float,
+        default=0.5,
+        help="Relative interior L_continue weight inside compute_boundary_stop_continue_margin_loss (0.0..=1.0, default 0.5; e.g. 0.25 strengthens L_stop)",
+    )
     p.add_argument("--dpo-weight", type=float, default=0.10)
     p.add_argument("--ref-kl-weight", type=float, default=0.05)
+    p.add_argument(
+        "--ref-kl-exclude-eos",
+        action="store_true",
+        default=False,
+        help="Batch 6 opt-in: exclude eos_pred_pos from ref_kl on boundary_verbose rows so the verbose reference does not fight L_stop (default False)",
+    )
     p.add_argument(
         "--long-code-anchor-ratio",
         type=float,

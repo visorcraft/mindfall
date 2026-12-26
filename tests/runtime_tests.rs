@@ -14538,6 +14538,7 @@ fn increment_c_typed_persistent_vs_ephemeral_prefix_kv_invalidation() {
         position_contract: "exact".into(),
         format_version: Some(2),
         layer_quants: None,
+        system_prompt_sha256: None,
     };
     let k_ws = idx
         .insert_with_class(

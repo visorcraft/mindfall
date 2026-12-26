@@ -3406,6 +3406,10 @@ pub struct MongrelKvPrefixKeyInput {
     /// Canonical sorted `(layer_id, quant)` map for mixed v2 pages (never collides with uniform v1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer_quants: Option<Vec<(u16, KvQuantKind)>>,
+    /// Optional SHA-256 of the capture system prompt bound into exact-prefix cache keys
+    /// so capture-prompt changes can never silently collide (Batch 6 / Kimi `#997`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_sha256: Option<String>,
 }
 
 fn validate_positive_tenant_id(tenant_id: i64) -> Result<u64> {
@@ -3615,6 +3619,50 @@ pub fn plan_authorized_kv_injection_any_with_hmac(
     query_tokens: usize,
     manifest_hmac_key: Option<&[u8]>,
 ) -> Result<AuthorizedKvInjectionPlan> {
+    plan_authorized_kv_injection_any_with_hmac_and_system_prompt(
+        store,
+        working_set,
+        page_refs,
+        req_tenant,
+        req_repo,
+        snapshot_epoch,
+        min_policy_gen,
+        now_ns,
+        expected_tokenizer_fp,
+        expected_model_fp,
+        expected_adapter_fp,
+        expected_scope,
+        expected_quant,
+        system_tokens,
+        query_tokens,
+        manifest_hmac_key,
+        None,
+    )
+}
+
+/// Variant of `plan_authorized_kv_injection_any_with_hmac` that additionally enforces
+/// `manifest.system_prompt_sha256` against `expected_system_prompt_sha256` when provided
+/// and binds the verified `system_prompt_sha256` into `MongrelKvPrefixKeyInput` (Batch 6 / Kimi `#997`).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_authorized_kv_injection_any_with_hmac_and_system_prompt(
+    store: &MemoryPageStore,
+    working_set: &mut WorkingSetController,
+    page_refs: &[String],
+    req_tenant: i64,
+    req_repo: i64,
+    snapshot_epoch: u64,
+    min_policy_gen: u64,
+    now_ns: i64,
+    expected_tokenizer_fp: &str,
+    expected_model_fp: &str,
+    expected_adapter_fp: Option<&str>,
+    expected_scope: MongrelKvScope,
+    expected_quant: ExpectedPageQuant,
+    system_tokens: usize,
+    query_tokens: usize,
+    manifest_hmac_key: Option<&[u8]>,
+    expected_system_prompt_sha256: Option<&str>,
+) -> Result<AuthorizedKvInjectionPlan> {
     let tenant_u64 = validate_positive_tenant_id(req_tenant)?;
     let mut loaded: Vec<(MemoryPageManifest, Vec<u8>, MongrelKvPageBlob)> =
         Vec::with_capacity(page_refs.len());
@@ -3657,6 +3705,13 @@ pub fn plan_authorized_kv_injection_any_with_hmac(
             return Err(MindfallError::Validation(format!(
                 "KV page {pref} adapter_fingerprint mismatch"
             )));
+        }
+        if let Some(exp_sys) = expected_system_prompt_sha256 {
+            if manifest.system_prompt_sha256.as_deref() != Some(exp_sys) {
+                return Err(MindfallError::Validation(format!(
+                    "KV page {pref} system_prompt_sha256 mismatch"
+                )));
+            }
         }
         let raw_bytes = read_bounded_file(
             &store.root().join(format!("{pref}.raw")),
@@ -3719,6 +3774,8 @@ pub fn plan_authorized_kv_injection_any_with_hmac(
     let mut total_evidence_tokens = 0usize;
     let mut total_blob_bytes = 0usize;
     let mut expected_pos_contract: Option<String> = None;
+    let mut plan_system_prompt_sha256: Option<Option<String>> =
+        expected_system_prompt_sha256.map(|s| Some(s.to_string()));
     for (manifest, lat_bytes, blob) in &loaded {
         let t_len = blob.n_tokens as usize;
         segments.push(KvSegmentSpan {
@@ -3759,11 +3816,22 @@ pub fn plan_authorized_kv_injection_any_with_hmac(
             }
             Some(_) => {}
         }
+        match &plan_system_prompt_sha256 {
+            None => plan_system_prompt_sha256 = Some(manifest.system_prompt_sha256.clone()),
+            Some(exp_sys) if exp_sys != &manifest.system_prompt_sha256 => {
+                return Err(MindfallError::Validation(format!(
+                    "KV page {} system_prompt_sha256 {:?} conflicts with plan {:?}",
+                    manifest.payload_reference, manifest.system_prompt_sha256, exp_sys
+                )));
+            }
+            Some(_) => {}
+        }
         cursor = cursor.saturating_add(t_len);
         total_evidence_tokens = total_evidence_tokens.saturating_add(t_len);
         total_blob_bytes = total_blob_bytes.saturating_add(lat_bytes.len());
     }
     let pos_contract = expected_pos_contract.unwrap_or_default();
+    let resolved_system_prompt_sha256 = plan_system_prompt_sha256.flatten();
     validate_segmented_layout(&segments, req_tenant)?;
 
     let (format_version, layer_quants) = match expected_quant {
@@ -3811,6 +3879,7 @@ pub fn plan_authorized_kv_injection_any_with_hmac(
         position_contract: pos_contract,
         format_version,
         layer_quants,
+        system_prompt_sha256: resolved_system_prompt_sha256,
     }
     .compute_hex()?;
 
@@ -7795,6 +7864,7 @@ impl MongrelKvPageSession {
                         position_contract: manifest.position_contract.clone(),
                         format_version: fv,
                         layer_quants: lqs,
+                        system_prompt_sha256: manifest.system_prompt_sha256.clone(),
                     };
                     let pk = key_input.compute_hex()?;
                     if self
@@ -8043,6 +8113,7 @@ impl MongrelKvPageSession {
             position_contract: manifest.position_contract.clone(),
             format_version,
             layer_quants: layer_quants.clone(),
+            system_prompt_sha256: manifest.system_prompt_sha256.clone(),
         };
         let prefix_key = key_input.compute_hex()?;
 
@@ -9685,6 +9756,220 @@ mod tests {
             0,
             0,
             Some(b"wrong-key-0123456789abcdef012345"),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn prefix_key_and_injection_plan_enforce_system_prompt_sha256() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryPageStore::open(dir.path()).unwrap();
+        let scope = MongrelKvScope::Fa5To23GlobalOnly;
+        let quant = KvQuantKind::Int8Group32;
+        let geom = BoltKvGeometry::nemotron_bolt_e4b();
+        let n_tokens: u32 = 8;
+        let elems = (n_tokens as usize) * geom.global_nkv * geom.global_head_dim;
+        let k_f32 = vec![0.125f32; elems];
+        let v_f32 = vec![-0.125f32; elems];
+        let mut layers = Vec::with_capacity(scope.layer_ids().len());
+        for &lid in scope.layer_ids() {
+            let (kq, ks) = quantize_tensor_to_mongrel_kv(&k_f32, quant).unwrap();
+            let (vq, vs) = quantize_tensor_to_mongrel_kv(&v_f32, quant).unwrap();
+            layers.push(MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim: geom.global_head_dim as u16,
+                is_global: true,
+                quant: None,
+                k_data: kq,
+                k_scales_f16: ks,
+                v_data: vq,
+                v_scales_f16: vs,
+            });
+        }
+        let blob = MongrelKvPageBlob {
+            is_mixed_v2: false,
+            scope,
+            quant,
+            group_size: 32,
+            n_tokens,
+            n_kv_heads: geom.global_nkv as u16,
+            layers,
+        };
+        let wire = encode_mongrel_kv_blob(&blob).unwrap();
+        let raw = b"sys-prompt-page".to_vec();
+        let sys_a = sha256_bytes_hex(b"system prompt v1");
+        let sys_b = sha256_bytes_hex(b"system prompt v2");
+
+        let mk_manifest = |pref: &str, mem_id: i64, sys: Option<String>| MemoryPageManifest {
+            memory_id: mem_id,
+            revision_id: 1,
+            parent_id: None,
+            lineage_id: mem_id,
+            principal_scope: (1, 1),
+            policy_generation: 2,
+            transaction_generation: 1,
+            valid_from_ts: 0,
+            valid_to_ts: 1000,
+            content_hash: sha256_bytes_hex(&raw),
+            source_byte_ranges: vec![(0, raw.len())],
+            tokenizer_fingerprint: "tok-s".into(),
+            token_ids: vec![1, 2],
+            byte_token_map: vec![],
+            embedder_fingerprint: "emb-s".into(),
+            representation_kind: "mongrel_kv".into(),
+            model_fingerprint: "bolt-s".into(),
+            adapter_fingerprint: None,
+            layer_set: scope.layer_ids().to_vec(),
+            shape: vec![scope.layer_ids().len(), n_tokens as usize, geom.global_nkv],
+            dtype: "int8".into(),
+            quantization: "int8_g32".into(),
+            position_contract: "abs_rope".into(),
+            payload_reference: pref.into(),
+            checksum: compute_combined_checksum(&raw, Some(&wire)),
+            system_prompt_sha256: sys,
+            ..Default::default()
+        };
+
+        store
+            .stage_and_publish(
+                &mk_manifest("p_sys_a", 1, Some(sys_a.clone())),
+                &PagePayload {
+                    raw_bytes: raw.clone(),
+                    latent_blob: Some(wire.clone()),
+                },
+            )
+            .unwrap();
+        store
+            .stage_and_publish(
+                &mk_manifest("p_sys_b", 1, Some(sys_b.clone())),
+                &PagePayload {
+                    raw_bytes: raw.clone(),
+                    latent_blob: Some(wire.clone()),
+                },
+            )
+            .unwrap();
+        store
+            .stage_and_publish(
+                &mk_manifest("p_sys_none", 2, None),
+                &PagePayload {
+                    raw_bytes: raw,
+                    latent_blob: Some(wire),
+                },
+            )
+            .unwrap();
+
+        let mut ws = WorkingSetController::new(WorkingSetBudget {
+            max_bytes: 16 * 1024 * 1024,
+            max_entries: 16,
+        });
+
+        // 1. Different system_prompt_sha256 MUST produce distinct exact-prefix cache keys!
+        let plan_a = plan_authorized_kv_injection_any_with_hmac_and_system_prompt(
+            &store,
+            &mut ws,
+            &["p_sys_a".into()],
+            1,
+            1,
+            1,
+            1,
+            100,
+            "tok-s",
+            "bolt-s",
+            None,
+            scope,
+            ExpectedPageQuant::UniformV1(quant),
+            0,
+            0,
+            None,
+            Some(&sys_a),
+        )
+        .unwrap();
+        let plan_b = plan_authorized_kv_injection_any_with_hmac_and_system_prompt(
+            &store,
+            &mut ws,
+            &["p_sys_b".into()],
+            1,
+            1,
+            1,
+            1,
+            100,
+            "tok-s",
+            "bolt-s",
+            None,
+            scope,
+            ExpectedPageQuant::UniformV1(quant),
+            0,
+            0,
+            None,
+            Some(&sys_b),
+        )
+        .unwrap();
+        assert_ne!(plan_a.prefix_key, plan_b.prefix_key);
+
+        // 2. Explicit expected_system_prompt_sha256 rejects mismatch AND rejects missing (None)!
+        assert!(
+            plan_authorized_kv_injection_any_with_hmac_and_system_prompt(
+                &store,
+                &mut ws,
+                &["p_sys_a".into()],
+                1,
+                1,
+                1,
+                1,
+                100,
+                "tok-s",
+                "bolt-s",
+                None,
+                scope,
+                ExpectedPageQuant::UniformV1(quant),
+                0,
+                0,
+                None,
+                Some(&sys_b),
+            )
+            .is_err()
+        );
+        assert!(
+            plan_authorized_kv_injection_any_with_hmac_and_system_prompt(
+                &store,
+                &mut ws,
+                &["p_sys_none".into()],
+                1,
+                1,
+                1,
+                1,
+                100,
+                "tok-s",
+                "bolt-s",
+                None,
+                scope,
+                ExpectedPageQuant::UniformV1(quant),
+                0,
+                0,
+                None,
+                Some(&sys_a),
+            )
+            .is_err()
+        );
+
+        // 3. Multi-page plan with conflicting system_prompt_sha256 fails closed even without explicit expected!
+        assert!(plan_authorized_kv_injection_any_with_hmac(
+            &store,
+            &mut ws,
+            &["p_sys_a".into(), "p_sys_b".into()],
+            1,
+            1,
+            1,
+            1,
+            100,
+            "tok-s",
+            "bolt-s",
+            None,
+            scope,
+            ExpectedPageQuant::UniformV1(quant),
+            0,
+            0,
+            None,
         )
         .is_err());
     }

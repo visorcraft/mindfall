@@ -25126,5 +25126,359 @@ class TestBatch5Codex933Fixes(unittest.TestCase):
         self.assertEqual(p_ret_mid["y_pos"], "[mem:1] Paris")
 
 
+class TestBatch6FinalMileFixes(unittest.TestCase):
+    """Pure-stdlib verification of Batch 6 (#1000/#1001): Stage-1 priv_kl EOS-veto fix,
+    canonicalized gold_words, token-2 abstention margin, first-factual onset CE, plus
+    Stage-2 Hybrid bv-only DPO, --eos-continue-weight, --ref-kl-exclude-eos,
+    --include-uncited-bv-stop, privacy-disclaimer rejection, and tightened formal_papers."""
+
+    def test_stage1_priv_kl_eos_veto_canonical_gold_words_tok2_margin_and_onset_ce(self):
+        import argparse as _ap
+        import contextlib as _cl
+        import math as _m
+
+        ns = TestHotfix756PureStdlib._load_lora_helpers(
+            {"_LEADING_MEM_CITES_STRIP_RE", "_MEM_CITE_ID_RE"},
+            {
+                "_find_anchored_leading_cite_close_token_pos",
+                "_compute_symbol_token_weights",
+                "compute_privileged_clean_support_kl_loss",
+                "_count_answer_body_words_without_leading_cites",
+                "_build_same_path_rag_kl_labels",
+                "compute_w20_abstain_token2_margin_loss",
+                "compute_w20_first_factual_onset_ce_loss",
+                "build_arg_parser",
+            },
+            extra_ns={
+                "argparse": _ap,
+                "DEFAULT_PRIMARY_MODEL": "bolt",
+                "SCOPE_LAYERS": {"fa_5_11_17_23": [5, 11, 17, 23], "fa_plus_22": [5, 11, 17, 22, 23]},
+            },
+        )
+
+        # 1. Canonicalized gold_words strips leading [mem:ID] citations before counting words!
+        fn_cnt = ns["_count_answer_body_words_without_leading_cites"]
+        self.assertEqual(fn_cnt("[mem:1] [mem:2] [mem:3] Oslo"), 1)
+        self.assertEqual(fn_cnt("[mem:7] " + " ".join(f"w{i}" for i in range(20))), 20)
+        self.assertEqual(fn_cnt("[mem:7]"), 0)
+
+        # Minimal pure-stdlib tensor harness matching PyTorch ops used in the 3 loss functions.
+        class _S0:
+            def __init__(self, v):
+                self.v = float(v)
+            def detach(self):
+                return self
+            def item(self):
+                return self.v
+            def __sub__(self, other):
+                o = other.v if isinstance(other, _S0) else float(other)
+                return _S0(self.v - o)
+            def __rsub__(self, other):
+                return _S0(float(other) - self.v)
+            def __truediv__(self, d):
+                return _S0(self.v / float(d))
+            def __mul__(self, d):
+                return _S0(self.v * float(d))
+        class _V1D:
+            def __init__(self, vals):
+                self.vals = [float(v) for v in vals]
+            def __getitem__(self, idx):
+                return _S0(self.vals[int(idx)])
+            def __add__(self, x):
+                return _V1D([v + float(x) for v in self.vals])
+            def __le__(self, other):
+                return _V1D([1.0 if a <= b else 0.0 for a, b in zip(self.vals, other.vals)])
+            def __mul__(self, other):
+                if isinstance(other, _V1D):
+                    return _V1D([a * b for a, b in zip(self.vals, other.vals)])
+                return _V1D([a * float(other) for a in self.vals])
+            def to(self, **_kw):
+                return self
+            def float(self):
+                return self
+            def mean(self):
+                return _S0(sum(self.vals) / max(1, len(self.vals)))
+            def sum(self):
+                return _S0(sum(self.vals))
+        class _M2D:
+            def __init__(self, rows):
+                self.rows = [list(r) for r in rows]
+                self.device = "cpu"
+                self.shape = (1, len(self.rows), len(self.rows[0]))
+            def __getitem__(self, k):
+                if isinstance(k[1], int):
+                    return _V1D(self.rows[k[1]])
+                return _M2D(self.rows[k[1]])
+            def float(self):
+                return self
+            def detach(self):
+                return self
+            def to(self, **_kw):
+                return self
+            def __truediv__(self, x):
+                return _M2D([[v / float(x) for v in r] for r in self.rows])
+            def sum(self, dim=-1):
+                return _V1D([sum(r) for r in self.rows])
+        class _F:
+            @staticmethod
+            def _sm(r):
+                mx = max(r)
+                ex = [_m.exp(x - mx) for x in r]
+                s = sum(ex)
+                return [e / s for e in ex]
+            @classmethod
+            def cross_entropy(cls, logits, tgt, reduction="mean"):
+                losses = [-_m.log(max(cls._sm(row)[int(ti)], 1e-12)) for row, ti in zip(logits.rows, tgt)]
+                return _V1D(losses) if reduction == "none" else _S0(sum(losses) / max(1, len(losses)))
+            @classmethod
+            def log_softmax(cls, logits, dim=-1):
+                return _M2D([[_m.log(max(p, 1e-12)) for p in cls._sm(r)] for r in logits.rows])
+            @classmethod
+            def softmax(cls, logits, dim=-1):
+                return _M2D([cls._sm(r) for r in logits.rows])
+            @staticmethod
+            def kl_div(lp, q, reduction="none"):
+                return _M2D([[qi * (_m.log(max(qi, 1e-12)) - lpi) for lpi, qi in zip(r1, r2)] for r1, r2 in zip(lp.rows, q.rows)])
+            @staticmethod
+            def softplus(x):
+                v = x.v if isinstance(x, _S0) else float(x)
+                return _S0(_m.log1p(_m.exp(v)) if v < 50.0 else v)
+        class _T:
+            long = int
+            float32 = float
+            nn = type("NN", (), {"functional": _F})
+            @staticmethod
+            def tensor(vals, dtype=None, **_kw):
+                return _V1D(vals) if dtype is float else list(vals)
+            @staticmethod
+            def no_grad():
+                return _cl.nullcontext()
+
+        # 2. Batch 6 P0-1 (#999): Terrible teacher EOS logit (-10) on excluded EOS tid=4 MUST NOT veto
+        #    the row (`ce_fallback == 0.0`!) when factual tokens 1, 2 are well-predicted!
+        qa = [10, 11, 1, 2, 4]  # q_len=2, ans=[1, 2, EOS=4]
+        s_rows = [[0.0] * 6 for _ in range(5)]
+        t_rows = [[0.0] * 6 for _ in range(5)]
+        s_rows[1][1] = 1.0; t_rows[1][1] = 6.0  # factual tok 1
+        s_rows[2][2] = 1.0; t_rows[2][2] = 6.0  # factual tok 2
+        s_rows[3][4] = 5.0; t_rows[3][4] = -10.0  # catastrophic teacher EOS disagreement!
+        kl_l, kl_v, st = ns["compute_privileged_clean_support_kl_loss"](
+            _T, _M2D(s_rows), _M2D(t_rows), qa, 2,
+            ans_offsets=[(0, 3), (3, 6)], answer_text="abc def", valid_chunk_ids=[],
+            exclude_cite_prefix=False, share_ce_weight_denom=True,
+            exclude_eos_ids=[4], ce_safety_max_teacher_nll=2.5, per_token_nll_tol=0.0,
+        )
+        self.assertIsNotNone(kl_l)
+        self.assertEqual(st["ce_fallback"], 0.0)
+        self.assertLess(st["teacher_nll"], 0.1)
+        self.assertEqual(int(st["n_tokens"]), 2)
+
+        # 3. Batch 6 P0-4 (#999/#1001): Token-2 abstention margin softplus(1.0 - (z_cannot - z_do))!
+        # q_len=2, qa=[10, 11, I=0, cannot=3, ...]; pos1 = q_len = 2 predicts tid=3 (cannot) vs tid=5 (do)
+        qa_abs = [10, 11, 0, 3, 4]
+        z_bad = [[0.0] * 6 for _ in range(5)]
+        z_bad[2][3] = -1.0  # cannot
+        z_bad[2][5] = 2.0   # do (privacy disclaimer winning -> margin = -3.0!)
+        l_bad, v_bad, st_bad = ns["compute_w20_abstain_token2_margin_loss"](
+            _T, _M2D(z_bad), 2, qa_abs,
+            answer_text="I cannot determine the answer from the available memory records.",
+            cannot_token_id=3, do_token_id=5, gamma=1.0,
+        )
+        self.assertIsNotNone(l_bad)
+        self.assertAlmostEqual(st_bad["margin"], -3.0, places=6)
+        self.assertAlmostEqual(v_bad, _m.log1p(_m.exp(4.0)), places=5)
+        # Skips non-"I cannot" answers cleanly
+        l_skip, _, _ = ns["compute_w20_abstain_token2_margin_loss"](
+            _T, _M2D(z_bad), 2, qa_abs,
+            answer_text="There is insufficient evidence.",
+            cannot_token_id=3, do_token_id=5, gamma=1.0,
+        )
+        self.assertIsNone(l_skip)
+
+        # 4. Batch 6 Onset Preamble Killer (#1001): extra CE on first 2 body tokens after [mem:7]
+        # answer = "[mem:7] Oslo Norway", offsets: "[mem:7]" -> tok 0, " Oslo" -> tok 1, " Norway" -> tok 2, EOS=4 -> tok 3
+        qa_on = [10, 11, 5, 1, 2, 4]  # q_len=2, ans=[cite=5, Oslo=1, Norway=2, EOS=4]
+        offs_on = [(0, 7), (7, 12), (12, 19)]
+        z_on = [[0.0] * 6 for _ in range(6)]
+        z_on[2][1] = 4.0  # pred_pos=2 predicts qa_on[3]=1 (" Oslo")
+        z_on[3][2] = 4.0  # pred_pos=3 predicts qa_on[4]=2 (" Norway")
+        on_l, on_v, on_st = ns["compute_w20_first_factual_onset_ce_loss"](
+            _T, _M2D(z_on), qa_on, 2,
+            ans_offsets=offs_on, answer_text="[mem:7] Oslo Norway",
+            valid_chunk_ids=["7"], eos_token_ids=[4], max_body_words=8, n_onset_tokens=2,
+        )
+        self.assertIsNotNone(on_l)
+        self.assertEqual(int(on_st["n_tokens"]), 2)
+        self.assertEqual(int(on_st["first_body_ans_idx"]), 1)
+        self.assertLess(on_v, 0.2)
+        # Long (>8 body words) answer is skipped!
+        on_long, _, _ = ns["compute_w20_first_factual_onset_ce_loss"](
+            _T, _M2D(z_on), qa_on, 2,
+            ans_offsets=offs_on,
+            answer_text="[mem:7] one two three four five six seven eight nine",
+            valid_chunk_ids=["7"], eos_token_ids=[4], max_body_words=8, n_onset_tokens=2,
+        )
+        self.assertIsNone(on_long)
+
+        # 5. #1006 addendum: same_path_rag_kl strips final EOS from labels & fails closed without adapter teacher
+        self.assertEqual(ns["_build_same_path_rag_kl_labels"](3, [11, 12, 1], [1, 50]), [-100, -100, -100, 11, 12, -100])
+        self.assertEqual(ns["_build_same_path_rag_kl_labels"](2, [11, 12], [1, 50]), [-100, -100, 11, 12])
+        lora_src = (TRAIN_DIR / "train_approach2_mongrel_kv_lora.py").read_text(encoding="utf-8")
+        self.assertIn("refusing silent fallback to disabled base model", lora_src)
+        self.assertIn("_build_same_path_rag_kl_labels(len(q_ids), ans_ids, eos_ids)", lora_src)
+
+        # 6. CLI defaults & parsing for the 2 new Stage-1 flags
+        s1_args = ns["build_arg_parser"]().parse_args(
+            ["--output-dir", "/tmp/s1_b6", "--w20-abstain-token2-margin-weight", "0.25", "--w20-first-factual-onset-ce-weight", "0.30"]
+        )
+        self.assertAlmostEqual(s1_args.w20_abstain_token2_margin_weight, 0.25)
+        self.assertAlmostEqual(s1_args.w20_first_factual_onset_ce_weight, 0.30)
+        s1_def = ns["build_arg_parser"]().parse_args(["--output-dir", "/tmp/s1_b6"])
+        self.assertEqual(s1_def.w20_abstain_token2_margin_weight, 0.0)
+        self.assertEqual(s1_def.w20_first_factual_onset_ce_weight, 0.0)
+
+    def test_stage2_hybrid_bv_dpo_eos_excl_ref_kl_uncited_bv_privacy_and_formal_papers_p0_2(self):
+        import run_onpolicy_boundary_dpo as bdpo
+
+        all6 = set(bdpo.ALL_PAIR_KINDS)
+
+        # 1. Hybrid bv-only DPO (`--rpo-only --bv-dpo-weight 0.15`): DPO runs ONLY on boundary_verbose!
+        w_bv = bdpo.compute_phase_b_loss_weights(
+            "boundary_verbose", ce_weight=1.0, dpo_weight=0.10, eos_margin_weight=0.35,
+            ref_kl_weight=0.10, factual_repair_sft_weight=0.20, has_y_neg=True,
+            rpo_only=True, bv_dpo_weight=0.15,
+        )
+        self.assertTrue(w_bv["use_dpo"])
+        self.assertAlmostEqual(w_bv["dpo_weight"], 0.15)
+        self.assertTrue(w_bv["use_l_stop"])
+        for pk_no_dpo in ("factual_repair", "false_abstain_repair", "abstention_anchor"):
+            w_o = bdpo.compute_phase_b_loss_weights(
+                pk_no_dpo, ce_weight=1.0, dpo_weight=0.10, eos_margin_weight=0.35,
+                ref_kl_weight=0.10, factual_repair_sft_weight=0.20, has_y_neg=True,
+                rpo_only=True, bv_dpo_weight=0.15,
+            )
+            self.assertFalse(w_o["use_dpo"], f"{pk_no_dpo} MUST stay DPO-free under --rpo-only --bv-dpo-weight")
+            self.assertEqual(w_o["dpo_weight"], 0.0)
+
+        # 2. --ref-kl-exclude-eos strictly excludes eos_pred_pos = qa_len - 2!
+        self.assertEqual(bdpo.compute_ref_kl_slice_bounds(4, 10, 10, 10, exclude_eos=False), (3, 9))
+        self.assertEqual(bdpo.compute_ref_kl_slice_bounds(4, 10, 10, 10, exclude_eos=True), (3, 8))
+
+        # 3. --include-uncited-bv-stop routes verbose gold-containing uncited rollouts to boundary_verbose
+        #    (with canonical gold's valid [mem:1]), while legacy default keeps factual_repair!
+        p_ubv_on = bdpo.verify_and_build_boundary_pair(
+            "Based on the context provided, the capital city of France is definitely Paris.",
+            "[mem:1] Paris",
+            valid_chunk_ids=["1", "2"],
+            required_chunk_ids=["1"],
+            allowed_pair_kinds=all6,
+            max_concise_extra_words=0,
+            include_uncited_bv_stop=True,
+        )
+        self.assertIsNotNone(p_ubv_on)
+        self.assertEqual(p_ubv_on["pair_kind"], "boundary_verbose")
+        self.assertEqual(p_ubv_on["y_pos"], "[mem:1] Paris")
+        self.assertFalse(p_ubv_on["grounded_cite"])
+
+        p_ubv_off = bdpo.verify_and_build_boundary_pair(
+            "Based on the context provided, the capital city of France is definitely Paris.",
+            "[mem:1] Paris",
+            valid_chunk_ids=["1", "2"],
+            required_chunk_ids=["1"],
+            allowed_pair_kinds=all6,
+            max_concise_extra_words=0,
+            include_uncited_bv_stop=False,
+        )
+        self.assertIsNotNone(p_ubv_off)
+        self.assertEqual(p_ubv_off["pair_kind"], "factual_repair")
+
+        # Concise uncited rollout MUST still route to factual_repair (never correct_retention!)
+        p_concise_uncited = bdpo.verify_and_build_boundary_pair(
+            "Paris",
+            "[mem:1] Paris",
+            valid_chunk_ids=["1", "2"],
+            required_chunk_ids=["1"],
+            allowed_pair_kinds=all6,
+            max_concise_extra_words=0,
+            keep_correct_retention=True,
+            include_uncited_bv_stop=True,
+        )
+        self.assertIsNotNone(p_concise_uncited)
+        self.assertEqual(p_concise_uncited["pair_kind"], "factual_repair")
+
+        # 4. Privacy disclaimers ("I do not have access to this user's personal information.") on is_abstain=True
+        #    MUST be rejected as y_neg paired against canonical y_pos (never kept as clean abstention SFT!).
+        for priv_out in (
+            "I do not have access to this user's personal information.",
+            "I don't have access to your private records, so I cannot determine the answer.",
+            "As an AI, I cannot access personal details.",
+        ):
+            p_priv = bdpo.verify_and_build_boundary_pair(
+                priv_out,
+                "",
+                valid_chunk_ids=[],
+                is_abstain=True,
+                allowed_pair_kinds=all6,
+                keep_clean_abstention_sft=True,
+            )
+            self.assertIsNotNone(p_priv)
+            self.assertEqual(p_priv["pair_kind"], "abstention_anchor")
+            self.assertEqual(p_priv["y_pos"], bdpo.CANONICAL_ABSTENTION_TEXT)
+            self.assertEqual(p_priv["y_neg"], priv_out)
+            self.assertEqual(p_priv["chosen_source"], "canonical_abstention")
+
+        # 5. Batch 6 P0-2 (#999/#1001): Generic personal-advice words ("proof", "bound", "definition",
+        #    "complexity") MUST NOT classify as formal_papers; genuine Lean4/theorem/lemma/LaTeX rows DO!
+        self.assertEqual(
+            bdpo.classify_long_anchor_category(
+                {
+                    "domain": "personamem_dev",
+                    "question": "How do I show proof of residence with a clear definition of my budget bound?",
+                    "answer": "Here is practical advice on complexity and proof of address " + "word " * 30,
+                }
+            ),
+            "other_long",
+        )
+        for real_fp in (
+            {"question": "State theorem foo_bar in foo.lean", "answer": "theorem foo_bar : ∀ x, x = x := rfl " + "word " * 25},
+            {"question": "Explain Lemma 3.1", "answer": "By Lemma 3.1 we obtain \\begin{equation} a = b \\end{equation} " + "word " * 25},
+            {"domain": "formal_papers", "question": "q", "answer": "long formal derivation " + "word " * 25},
+        ):
+            self.assertEqual(bdpo.classify_long_anchor_category(real_fp), "formal_papers")
+
+        # 6. Phase A cache fingerprint flips on include_uncited_bv_stop, and CLI parses all 4 new flags!
+        base_fp = dict(
+            model="m", init_adapter="a", init_adapter_weights_sha256="w",
+            teacher_adapter="", teacher_adapter_weights_sha256="",
+            allowed_pair_kinds=["boundary_verbose"], teacher_rag_repair=False,
+            keep_clean_abstention_sft=False, allow_longer_y_pos=False,
+            prefer_concise_sft=True, max_gold_words=24, pack_order="u_shape",
+            scope="fa_5_11_17_23", quantize_kv_layer_bits="23:8,5:4,11:4,17:4", mine_examples=64,
+        )
+        _, s_off = bdpo.compute_phase_a_cache_fingerprint(**base_fp, include_uncited_bv_stop=False)
+        _, s_on = bdpo.compute_phase_a_cache_fingerprint(**base_fp, include_uncited_bv_stop=True)
+        self.assertNotEqual(s_off, s_on)
+
+        b6_args = bdpo.build_arg_parser().parse_args(
+            [
+                "--output-dir", "/tmp/b6",
+                "--rpo-only",
+                "--bv-dpo-weight", "0.15",
+                "--eos-continue-weight", "0.25",
+                "--ref-kl-exclude-eos",
+                "--include-uncited-bv-stop",
+            ]
+        )
+        self.assertAlmostEqual(b6_args.bv_dpo_weight, 0.15)
+        self.assertAlmostEqual(b6_args.eos_continue_weight, 0.25)
+        self.assertTrue(b6_args.ref_kl_exclude_eos)
+        self.assertTrue(b6_args.include_uncited_bv_stop)
+        b6_def = bdpo.build_arg_parser().parse_args(["--output-dir", "/tmp/b6"])
+        self.assertEqual(b6_def.bv_dpo_weight, 0.0)
+        self.assertAlmostEqual(b6_def.eos_continue_weight, 0.5)
+        self.assertFalse(b6_def.ref_kl_exclude_eos)
+        self.assertFalse(b6_def.include_uncited_bv_stop)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

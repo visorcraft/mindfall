@@ -3059,6 +3059,143 @@ def _find_anchored_leading_cite_close_token_pos(
     return None
 
 
+_LEADING_MEM_CITES_STRIP_RE = re.compile(r"^(?:\s*\[mem:\d+\])+\s*")
+
+
+def _build_same_path_rag_kl_labels(
+    q_len: int,
+    ans_ids: Sequence[int],
+    eos_ids: Sequence[int],
+) -> List[int]:
+    """Build shifted label list for `same_path_rag_kl` with final EOS stripped (`#1003`/`#1006`)
+    so `same_path_rag_kl` preserves Text-RAG body semantics without anchoring verbose EOS.
+    """
+    eos_set = {int(e) for e in eos_ids if isinstance(e, int) and e >= 0}
+    ans_list = [int(t) for t in ans_ids]
+    if ans_list and ans_list[-1] in eos_set:
+        ans_list[-1] = -100
+    return [-100] * int(q_len) + ans_list
+
+
+def _count_answer_body_words_without_leading_cites(answer: str) -> int:
+    """Count answer body words after stripping leading `[mem:ID]` citation tokens (`#1000` Batch 6)."""
+    body = _LEADING_MEM_CITES_STRIP_RE.sub("", str(answer or "").strip()).strip()
+    return len(body.split()) if body else 0
+
+
+def _resolve_abstain_token2_pair(tokenizer: Any) -> Tuple[Optional[int], Optional[int]]:
+    """Resolve `(cannot_tok_id, do_tok_id)` for the 2nd token separating `'I cannot'` vs `'I do'`."""
+    try:
+        c_ids = [int(x) for x in tokenizer("I cannot", add_special_tokens=False).input_ids]
+        d_ids = [int(x) for x in tokenizer("I do", add_special_tokens=False).input_ids]
+        if len(c_ids) >= 2 and len(d_ids) >= 2 and c_ids[0] == d_ids[0] and c_ids[1] != d_ids[1]:
+            return c_ids[1], d_ids[1]
+        c_sp = [int(x) for x in tokenizer(" cannot", add_special_tokens=False).input_ids]
+        d_sp = [int(x) for x in tokenizer(" do", add_special_tokens=False).input_ids]
+        if len(c_sp) == 1 and len(d_sp) == 1 and c_sp[0] != d_sp[0]:
+            return c_sp[0], d_sp[0]
+    except Exception:
+        pass
+    return None, None
+
+
+def compute_w20_abstain_token2_margin_loss(
+    torch_mod: Any,
+    student_logits: Any,
+    q_len: int,
+    qa_ids: Sequence[int],
+    *,
+    answer_text: str,
+    cannot_token_id: Optional[int],
+    do_token_id: Optional[int],
+    gamma: float = 1.0,
+) -> Tuple[Optional[Any], Optional[float], Dict[str, float]]:
+    """Batch 6 P0-4 (`#999`/`#1001`): 2nd-token abstention margin `softplus(gamma - (z_cannot - z_do))`
+    at the token right after `'I'` on unanswerable rows starting with `'I cannot'`, separating
+    canonical unanswerability (`'I cannot determine...'`) from Bolt privacy disclaimers (`'I do not have access...'`).
+    """
+    if cannot_token_id is None or do_token_id is None or int(cannot_token_id) == int(do_token_id):
+        return None, None, {"skipped": 1.0}
+    if not str(answer_text or "").lstrip().lower().startswith("i cannot"):
+        return None, None, {"skipped": 1.0}
+    pos1 = int(q_len)  # predicts qa_ids[q_len + 1] (the 2nd answer token after "I")
+    if pos1 < 0 or pos1 >= int(student_logits.shape[1]) or (pos1 + 1) >= len(qa_ids):
+        return None, None, {"skipped": 1.0}
+    if int(qa_ids[pos1 + 1]) != int(cannot_token_id):
+        return None, None, {"skipped": 1.0}
+    vocab_size = int(student_logits.shape[-1])
+    c_id = int(cannot_token_id)
+    d_id = int(do_token_id)
+    if not (0 <= c_id < vocab_size and 0 <= d_id < vocab_size):
+        return None, None, {"skipped": 1.0}
+    z = student_logits[0, pos1, :].float()
+    margin = z[c_id] - z[d_id]
+    loss = torch_mod.nn.functional.softplus(float(gamma) - margin)
+    loss_f = float(loss.detach().item())
+    if not math.isfinite(loss_f):
+        return None, None, {"skipped": 1.0}
+    return loss, loss_f, {"skipped": 0.0, "margin": float(margin.detach().item())}
+
+
+def compute_w20_first_factual_onset_ce_loss(
+    torch_mod: Any,
+    student_logits: Any,
+    qa_ids: Sequence[int],
+    q_len: int,
+    *,
+    ans_offsets: Sequence[Tuple[int, int]],
+    answer_text: str,
+    valid_chunk_ids: Sequence[str],
+    eos_token_ids: Sequence[int] = (),
+    max_body_words: int = 8,
+    n_onset_tokens: int = 2,
+) -> Tuple[Optional[Any], Optional[float], Dict[str, float]]:
+    """Batch 6 Onset Preamble Killer (`#1001`): extra CE on the first `n_onset_tokens` (default 2)
+    factual body tokens immediately after a leading `[mem:ID]` citation on concise answers
+    (`1..=max_body_words` body words), directly suppressing pre-span preamble reflexes.
+    """
+    body_words = _count_answer_body_words_without_leading_cites(answer_text)
+    if not (1 <= body_words <= int(max_body_words)):
+        return None, None, {"skipped": 1.0, "n_tokens": 0.0}
+    if not ans_offsets or not answer_text or not valid_chunk_ids or int(n_onset_tokens) <= 0:
+        return None, None, {"skipped": 1.0, "n_tokens": 0.0}
+    cite_close_tok = _find_anchored_leading_cite_close_token_pos(
+        answer_text, ans_offsets, valid_chunk_ids
+    )
+    if cite_close_tok is None:
+        return None, None, {"skipped": 1.0, "n_tokens": 0.0}
+    first_body_ans_idx = int(cite_close_tok) + 1
+    eos_set = {int(e) for e in eos_token_ids if isinstance(e, int) and e >= 0}
+    seq_len = int(student_logits.shape[1])
+    pred_positions: List[int] = []
+    target_ids: List[int] = []
+    for k in range(int(n_onset_tokens)):
+        ans_tok_idx = first_body_ans_idx + k
+        pred_pos = int(q_len) + ans_tok_idx - 1
+        tgt_pos = int(q_len) + ans_tok_idx
+        if pred_pos < 0 or pred_pos >= seq_len or tgt_pos >= len(qa_ids):
+            break
+        tid = int(qa_ids[tgt_pos])
+        if tid in eos_set:
+            break
+        pred_positions.append(pred_pos)
+        target_ids.append(tid)
+    if not pred_positions:
+        return None, None, {"skipped": 1.0, "n_tokens": 0.0}
+    dev = student_logits.device
+    sel_logits = student_logits[0, pred_positions[0] : pred_positions[-1] + 1, :].float()
+    tgt_t = torch_mod.tensor(target_ids, dtype=torch_mod.long, device=dev)
+    loss = torch_mod.nn.functional.cross_entropy(sel_logits, tgt_t, reduction="mean")
+    loss_f = float(loss.detach().item())
+    if not math.isfinite(loss_f):
+        return None, None, {"skipped": 1.0, "n_tokens": 0.0}
+    return loss, loss_f, {
+        "skipped": 0.0,
+        "n_tokens": float(len(pred_positions)),
+        "first_body_ans_idx": float(first_body_ans_idx),
+    }
+
+
 def compute_w20_direct_eos_margin_loss(
     torch_mod: Any,
     logits_1d: Any,
@@ -3169,12 +3306,31 @@ def compute_privileged_clean_support_kl_loss(
     use_weighted_or_masked = bool(
         share_ce_weight_denom or exclude_eos_ids or (per_token_nll_tol is not None)
     )
+    eos_set = {int(e) for e in (exclude_eos_ids or ()) if isinstance(e, int) and e >= 0}
+    non_eos_list = [1.0 if (tid not in eos_set) else 0.0 for tid in tgt_ids]
+    non_eos_count = sum(non_eos_list)
+    non_eos_mask = None
     with torch_mod.no_grad():
         if use_weighted_or_masked:
             t_nll_vec = torch_mod.nn.functional.cross_entropy(t_slice, tgt, reduction="none")
             s_nll_vec = torch_mod.nn.functional.cross_entropy(s_slice.detach(), tgt, reduction="none")
-            t_nll = float(t_nll_vec.mean().item())
-            s_nll = float(s_nll_vec.mean().item())
+            # Batch 6 P0-1 (#999/#1001): Mask `exclude_eos_ids` BEFORE computing row-level
+            # `t_nll` / `s_nll` so teacher EOS disagreement never vetoes factual KL or `v_kd`!
+            if eos_set:
+                if non_eos_count <= 0.0:
+                    return None, None, {
+                        "skipped": 0.0,
+                        "ce_fallback": 1.0,
+                        "teacher_nll": float("nan"),
+                        "student_nll": float("nan"),
+                        "n_tokens": 0.0,
+                    }
+                non_eos_mask = torch_mod.tensor(non_eos_list, dtype=torch_mod.float32, device=dev)
+                t_nll = float(((t_nll_vec * non_eos_mask).sum() / float(non_eos_count)).item())
+                s_nll = float(((s_nll_vec * non_eos_mask).sum() / float(non_eos_count)).item())
+            else:
+                t_nll = float(t_nll_vec.mean().item())
+                s_nll = float(s_nll_vec.mean().item())
         else:
             t_nll_vec = None
             s_nll_vec = None
@@ -3190,7 +3346,7 @@ def compute_privileged_clean_support_kl_loss(
             "ce_fallback": 1.0,
             "teacher_nll": t_nll,
             "student_nll": s_nll,
-            "n_tokens": float(end_pos - body_start_pos),
+            "n_tokens": float(non_eos_count if eos_set else (end_pos - body_start_pos)),
         }
 
     t_val = max(1e-3, float(temp))
@@ -3214,9 +3370,11 @@ def compute_privileged_clean_support_kl_loss(
 
     # `#864` P1-2: Exclude EOS targets, mask per-token where teacher NLL > student NLL + tol,
     # and share CE's symbol weights & full-answer denominator `W`.
-    eos_set = {int(e) for e in (exclude_eos_ids or ()) if isinstance(e, int) and e >= 0}
-    keep_list = [1.0 if (tid not in eos_set) else 0.0 for tid in tgt_ids]
-    keep_mask = torch_mod.tensor(keep_list, dtype=torch_mod.float32, device=dev)
+    keep_mask = (
+        non_eos_mask
+        if non_eos_mask is not None
+        else torch_mod.tensor(non_eos_list, dtype=torch_mod.float32, device=dev)
+    )
     if per_token_nll_tol is not None and t_nll_vec is not None and s_nll_vec is not None:
         tol_f = float(per_token_nll_tol)
         better_mask = (t_nll_vec <= (s_nll_vec + tol_f)).to(dtype=torch_mod.float32)
@@ -5303,6 +5461,16 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     w20_direct_eos_margin_gamma = float(
         1.0 if getattr(args, "w20_direct_eos_margin_gamma", None) is None else args.w20_direct_eos_margin_gamma
     )
+    w20_abstain_token2_margin_weight = float(
+        0.0
+        if getattr(args, "w20_abstain_token2_margin_weight", None) is None
+        else args.w20_abstain_token2_margin_weight
+    )
+    w20_first_factual_onset_ce_weight = float(
+        0.0
+        if getattr(args, "w20_first_factual_onset_ce_weight", None) is None
+        else args.w20_first_factual_onset_ce_weight
+    )
     long_ans_anti_eos_weight = float(getattr(args, "long_ans_anti_eos_weight", 0.0) or 0.0)
     slot0_distractor_ul_weight = float(getattr(args, "slot0_distractor_ul_weight", 0.0) or 0.0)
     slot0_cite_ul_weight = float(getattr(args, "slot0_cite_ul_weight", 0.0) or 0.0)
@@ -5553,6 +5721,14 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         raise ValueError(
             f"--w20-direct-eos-margin-gamma must be finite >= 0 (got {w20_direct_eos_margin_gamma!r})"
         )
+    if not math.isfinite(w20_abstain_token2_margin_weight) or w20_abstain_token2_margin_weight < 0.0:
+        raise ValueError(
+            f"--w20-abstain-token2-margin-weight must be finite >= 0 (got {w20_abstain_token2_margin_weight!r})"
+        )
+    if not math.isfinite(w20_first_factual_onset_ce_weight) or w20_first_factual_onset_ce_weight < 0.0:
+        raise ValueError(
+            f"--w20-first-factual-onset-ce-weight must be finite >= 0 (got {w20_first_factual_onset_ce_weight!r})"
+        )
     if not math.isfinite(long_ans_anti_eos_weight) or long_ans_anti_eos_weight < 0.0:
         raise ValueError(f"--long-ans-anti-eos-weight must be finite >= 0 (got {long_ans_anti_eos_weight!r})")
     if not math.isfinite(slot0_distractor_ul_weight) or slot0_distractor_ul_weight < 0.0:
@@ -5642,6 +5818,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             flush=True,
         )
     elif need_teacher:
+        if same_path_rag_kl_weight > 0.0 and bool((getattr(args, "init_adapter", "") or "").strip()):
+            raise ValueError(
+                "--same-path-rag-kl-weight > 0 with --init-adapter requires an adapter teacher "
+                "(teacher_uses_adapter=True); refusing silent fallback to disabled base model"
+            )
         print(
             f"[mkv-lora] Frozen teacher enabled (disabled_base_model): rag_kl={teacher_kl_weight}, "
             f"empty_anchor={empty_anchor_weight}, irrel_anchor={irrel_anchor_weight}, "
@@ -5710,6 +5891,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     anti_refusal_applied = 0
     short_qa_eos_applied = 0
     w20_direct_eos_margin_applied = 0
+    w20_abstain_token2_margin_applied = 0
+    w20_first_factual_onset_ce_applied = 0
+    w20_abstain_tok2_cannot_id, w20_abstain_tok2_do_id = (
+        _resolve_abstain_token2_pair(tokenizer) if w20_abstain_token2_margin_weight > 0.0 else (None, None)
+    )
     long_ans_anti_eos_applied = 0
     slot0_distractor_ul_applied = 0
     slot0_cite_ul_applied = 0
@@ -6754,7 +6940,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             loss = loss + anti_bare_cite_eos_weight * ul_cite
                             anti_bare_cite_applied += 1
                             bare_cite_direct_hit = True
-                gold_words = len(str(ex.get("answer") or "").split())
+                gold_words = _count_answer_body_words_without_leading_cites(ex.get("answer") or "")
+                raw_gold_words = len(str(ex.get("answer") or "").split())
                 if short_qa_eos_weight > 0.0 and d_ids and not is_abstain_ex and 1 <= gold_words <= 20:
                     eos_pred_pos = len(qa_ids) - 2
                     if eos_pred_pos >= len(q_ids) - 1 and eos_pred_pos < int(student_logits.shape[1]):
@@ -6791,7 +6978,45 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         if eos_m_loss is not None and eos_m_val is not None and math.isfinite(eos_m_val):
                             loss = loss + float(w20_direct_eos_margin_weight) * eos_m_loss.to(loss.dtype)
                             w20_direct_eos_margin_applied += 1
-                if long_ans_anti_eos_weight > 0.0 and d_ids and not is_abstain_ex and gold_words >= 200:
+                if (
+                    w20_first_factual_onset_ce_weight > 0.0
+                    and d_ids
+                    and not is_abstain_ex
+                    and pre_reorder_doc
+                ):
+                    onset_valid_ids = [
+                        str(mid) for mid, _ in _split_mem_result_blocks(pre_reorder_doc)
+                    ]
+                    onset_loss, onset_val, _onset_st = compute_w20_first_factual_onset_ce_loss(
+                        torch,
+                        student_logits,
+                        qa_ids,
+                        len(q_ids),
+                        ans_offsets=ans_offsets,
+                        answer_text=ex["answer"],
+                        valid_chunk_ids=onset_valid_ids,
+                        eos_token_ids=eos_ids,
+                        max_body_words=8,
+                        n_onset_tokens=2,
+                    )
+                    if onset_loss is not None and onset_val is not None and math.isfinite(onset_val):
+                        loss = loss + float(w20_first_factual_onset_ce_weight) * onset_loss.to(loss.dtype)
+                        w20_first_factual_onset_ce_applied += 1
+                if w20_abstain_token2_margin_weight > 0.0 and is_abstain_ex:
+                    tok2_loss, tok2_val, _tok2_st = compute_w20_abstain_token2_margin_loss(
+                        torch,
+                        student_logits,
+                        len(q_ids),
+                        qa_ids,
+                        answer_text=ex["answer"],
+                        cannot_token_id=w20_abstain_tok2_cannot_id,
+                        do_token_id=w20_abstain_tok2_do_id,
+                        gamma=1.0,
+                    )
+                    if tok2_loss is not None and tok2_val is not None and math.isfinite(tok2_val):
+                        loss = loss + float(w20_abstain_token2_margin_weight) * tok2_loss.to(loss.dtype)
+                        w20_abstain_token2_margin_applied += 1
+                if long_ans_anti_eos_weight > 0.0 and d_ids and not is_abstain_ex and raw_gold_words >= 200:
                     start_p = len(q_ids)
                     end_p = min(len(qa_ids) - 2, int(student_logits.shape[1]))
                     if end_p > start_p:
@@ -7088,19 +7313,21 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                         if ".teacher." in pname and param.requires_grad:
                                             param.requires_grad_(False)
                                 peft_model.train()
-                        sp_labels = [-100] * len(q_ids) + list(ans_ids)
+                        sp_labels = _build_same_path_rag_kl_labels(len(q_ids), ans_ids, eos_ids)
                         sp_active = torch.tensor([sp_labels], dtype=torch.long, device=device)[:, 1:] != -100
-                        sp_s_out = peft_model(input_ids=sp_full_ids, use_cache=False)
-                        sp_s_logits = sp_s_out.logits[:, -len(qa_ids) :, :]
-                        sp_kl, sp_kl_val = _compute_prior_anchor_kl(
-                            torch, sp_s_logits, sp_t_logits, sp_active, temp=teacher_kl_temp
-                        )
-                        if sp_kl is not None and sp_kl_val is not None and math.isfinite(sp_kl_val):
-                            (float(same_path_rag_kl_weight) * sp_kl).backward()
-                            accum_same_path_rag_kl_val += sp_kl_val
-                            accum_same_path_rag_kl_count += 1
-                            same_path_rag_kl_applied += 1
-                        del sp_s_out, sp_s_logits, sp_kl, sp_active
+                        if bool(sp_active.any()):
+                            sp_s_out = peft_model(input_ids=sp_full_ids, use_cache=False)
+                            sp_s_logits = sp_s_out.logits[:, -len(qa_ids) :, :]
+                            sp_kl, sp_kl_val = _compute_prior_anchor_kl(
+                                torch, sp_s_logits, sp_t_logits, sp_active, temp=teacher_kl_temp
+                            )
+                            if sp_kl is not None and sp_kl_val is not None and math.isfinite(sp_kl_val):
+                                (float(same_path_rag_kl_weight) * sp_kl).backward()
+                                accum_same_path_rag_kl_val += sp_kl_val
+                                accum_same_path_rag_kl_count += 1
+                                same_path_rag_kl_applied += 1
+                            del sp_s_out, sp_s_logits, sp_kl
+                        del sp_active
                     finally:
                         del sp_full_ids
                         sp_t_logits = None
@@ -7947,6 +8174,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "w20_direct_eos_margin_weight": w20_direct_eos_margin_weight,
         "w20_direct_eos_margin_gamma": w20_direct_eos_margin_gamma,
         "w20_direct_eos_margin_applied": w20_direct_eos_margin_applied,
+        "w20_abstain_token2_margin_weight": w20_abstain_token2_margin_weight,
+        "w20_abstain_token2_margin_applied": w20_abstain_token2_margin_applied,
+        "w20_first_factual_onset_ce_weight": w20_first_factual_onset_ce_weight,
+        "w20_first_factual_onset_ce_applied": w20_first_factual_onset_ce_applied,
         "long_ans_anti_eos_applied": long_ans_anti_eos_applied,
         "slot0_distractor_ul_applied": slot0_distractor_ul_applied,
         "slot0_distractor_ul_fire_rate": round(
@@ -8193,8 +8424,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--anti-refusal-weight", type=float, default=0.0, help="Wave 9 T1 refusal-template UL weight on answerable rows, skipping token 0 'I' (default 0.0)")
     p.add_argument("--anti-refusal-prob", type=float, default=0.50, help="Probability of applying Wave 9 T1 refusal-template UL on eligible answerable rows (default 0.50)")
     p.add_argument("--short-qa-eos-weight", type=float, default=0.0, help="Wave 9 T2 UL weight suppressing top-8 non-EOS continuations at final EOS on short gold answers (1..20 words) when p(EOS) < 0.5 (default 0.0)")
-    p.add_argument("--w20-direct-eos-margin-weight", type=float, default=0.0, help="W20 opt-in (#781/#783): direct stop-vs-continue EOS margin softplus(gamma - (LSE_eos - LSE_non_eos)) at final EOS on short gold answers (1..20 words), ~111x stronger than short_qa_eos_weight (default 0.0)")
+    p.add_argument("--w20-direct-eos-margin-weight", type=float, default=0.0, help="W20 opt-in (#781/#783): direct stop-vs-continue EOS margin softplus(gamma - (LSE_eos - LSE_non_eos)) at final EOS on short gold answers (1..20 body words after leading [mem:ID]), ~111x stronger than short_qa_eos_weight (default 0.0)")
     p.add_argument("--w20-direct-eos-margin-gamma", type=float, default=1.0, help="Target log-odds margin gamma for --w20-direct-eos-margin-weight (default 1.0)")
+    p.add_argument("--w20-abstain-token2-margin-weight", type=float, default=0.0, help="Batch 6 P0-4 opt-in (#999/#1001): 2nd-token abstention margin softplus(1.0 - (z_cannot - z_do)) after 'I' on unanswerable rows starting with 'I cannot', separating canonical unanswerability from generic privacy disclaimers (default 0.0)")
+    p.add_argument("--w20-first-factual-onset-ce-weight", type=float, default=0.0, help="Batch 6 opt-in (#1001): extra CE weight on the first 2 body tokens immediately after leading [mem:ID] on concise factual answers (<=8 body words), suppressing pre-span preambles (default 0.0)")
     p.add_argument("--long-ans-anti-eos-weight", type=float, default=0.0, help="Wave 9 T2 UL weight suppressing interior EOS on long gold answers (>=200 words) (default 0.0)")
     p.add_argument("--distractor-page-dropout-prob", type=float, default=0.0, help="Wave 9 T3 probability of dropping each uncited distractor [mem:ID] block on answerable training docs (default 0.0)")
     p.add_argument("--doc-pack-order", choices=("forward", "u_shape", "mix_3way"), default="forward", help="Wave 13/14 opt-in: reorder [mem:ID] blocks in training docs to match eval pack order (default forward; mix_3way=40%% forward/40%% u_shape/20%% shuffle)")

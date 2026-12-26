@@ -340,6 +340,7 @@ fn ingest_mutated_memory_ids_invalidate_kv_cache_entries() {
             position_contract: "abs_rope_sw512".into(),
             format_version: None,
             layer_quants: None,
+            system_prompt_sha256: None,
         };
         idx.insert(&key_in, pref, 128, 8, None).unwrap();
     }
@@ -408,6 +409,7 @@ fn ingest_mutated_memory_ids_invalidate_kv_cache_entries() {
             position_contract: "abs_rope_sw512".into(),
             format_version: None,
             layer_quants: None,
+            system_prompt_sha256: None,
         },
         "p_mut_outbox",
         64,

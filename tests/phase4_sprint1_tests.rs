@@ -990,6 +990,7 @@ fn p43_prefix_kv_cache_index_persistence_invalidation_and_working_set() {
         position_contract: "abs_rope_sw512".into(),
         format_version: None,
         layer_quants: None,
+        system_prompt_sha256: None,
     };
     let mut key_b = key_a.clone();
     key_b.repo_id = 20;
@@ -1851,6 +1852,7 @@ fn p45_partial_rope_delta_table_mixed_v2_session_zero_rebase_and_cli() {
         position_contract: "abs|mixed_v2".into(),
         format_version: None,
         layer_quants: None,
+        system_prompt_sha256: None,
     };
     let v2_real = mindfall::memory_page::MongrelKvPrefixKeyInput {
         position_contract: "abs".into(),
