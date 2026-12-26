@@ -23223,13 +23223,12 @@ class TestBatch3KnockoutLeversPureStdlib(unittest.TestCase):
         with self.assertRaises(ValueError):
             bdpo.run_onpolicy_boundary_dpo(bad_ratio_args)
 
-        # #855 Factual-Repair + Calibrated-Abstention DPO+NLL (RPO) unit tests:
-        # 1. All 5 pair kinds accepted by parse_allowed_pair_kinds + backwards-compat defaults!
+        # #855 + Batch 5 (#934): All 6 pair kinds accepted by parse_allowed_pair_kinds + backwards-compat defaults!
         all5 = bdpo.parse_allowed_pair_kinds(
-            "factual_repair,false_abstain_repair,abstention_anchor,boundary_verbose,long_code_anchor"
+            "factual_repair,false_abstain_repair,abstention_anchor,boundary_verbose,long_code_anchor,correct_retention"
         )
         self.assertEqual(all5, set(bdpo.ALL_PAIR_KINDS))
-        self.assertEqual(len(all5), 5)
+        self.assertEqual(len(all5), 6)
         self.assertEqual(args.factual_repair_sft_weight, 0.0)
         self.assertIsNone(args.max_boundary_verbose_fraction)
         self.assertFalse(args.teacher_rag_repair)
@@ -23361,12 +23360,14 @@ class TestBatch3KnockoutLeversPureStdlib(unittest.TestCase):
             self.assertAlmostEqual(w_rpo["ce_weight"], 1.75)
             self.assertTrue(w_rpo["use_dpo"])
 
+        # Batch 5 (#933/#934): Clean positive-only abstention anchors MUST stay at clean ce_weight (1.0),
+        # never stacking asymmetric factual_repair_sft_weight onto clean refusals!
         w_abs_clean = bdpo.compute_phase_b_loss_weights(
             "abstention_anchor", ce_weight=1.0, dpo_weight=0.10, eos_margin_weight=0.25, ref_kl_weight=0.20, factual_repair_sft_weight=0.75, has_y_neg=False
         )
         self.assertFalse(w_abs_clean["use_dpo"])
         self.assertFalse(w_abs_clean["use_l_stop"])
-        self.assertAlmostEqual(w_abs_clean["ce_weight"], 1.75)
+        self.assertAlmostEqual(w_abs_clean["ce_weight"], 1.0)
 
         w_lc = bdpo.compute_phase_b_loss_weights(
             "long_code_anchor", ce_weight=1.0, dpo_weight=0.10, eos_margin_weight=0.25, ref_kl_weight=0.20, factual_repair_sft_weight=0.75, long_code_anti_eos_weight=0.20, has_y_neg=False
@@ -24131,13 +24132,14 @@ class TestTemporalMultiSessionSftGenerator(unittest.TestCase):
                 t0 = roles["dup_mention_t0"]
                 self.assertEqual(t0["query"], base["query"])
                 self.assertEqual(self._strip_leading_cites(t0["answer"]), base_val)
-                self.assertEqual(len(t0["chunks"]), len(base["chunks"]) + 1)
+                # Batch 5 (#934): dup_mention_t0 replaces 1 distractor so chunk count stays strictly uniform!
+                self.assertEqual(len(t0["chunks"]), len(base["chunks"]))
             if "distinct_add_t1" in roles:
                 n_add_t1 += 1
                 t1 = roles["distinct_add_t1"]
                 self.assertEqual(t1["query"], base["query"])
                 self.assertEqual(int(self._strip_leading_cites(t1["answer"])), int(base_val) + 1)
-                self.assertEqual(len(t1["chunks"]), len(base["chunks"]) + 1)
+                self.assertEqual(len(t1["chunks"]), len(base["chunks"]))
             if "speaker_flip_t1" in roles:
                 n_spk_t1 += 1
                 t1 = roles["speaker_flip_t1"]
@@ -24568,6 +24570,560 @@ class TestHybridStateV2RecurrentQuant(unittest.TestCase):
             self.assertIn("runtime_base_vo_fp = compute_base_model_vo_fingerprint(str(args.model))", dpo_src)
             self.assertIn('peft_model.peft_config["default"].base_model_name_or_path = str(args.model)', dpo_src)
             self.assertGreaterEqual(dpo_src.count('"base_vo_fingerprint": runtime_base_vo_fp'), 2)
+
+
+class TestBatch5Codex933Fixes(unittest.TestCase):
+    """Pure-stdlib verification of all 5 Batch 5 P0 fixes (#933/#934), strict verifier,
+    formal_papers quota, symbol-weighted CE wiring, cap-terminated y_neg, and quota-balanced 2x2."""
+
+    def test_p0_1_standalone_sft_ingestion_metadata_and_zero_row_fail_closed(self):
+        import gzip as _gz
+        import random as _rnd
+        from typing import Mapping as _Mapping
+        import memory_protocol as mp
+
+        ns = TestHotfix756PureStdlib._load_lora_helpers(
+            {
+                "_CONCISE_PREAMBLE_PATTERNS",
+                "_MEM_CITE_ID_RE",
+                "CONTROL_SPAN_RE",
+                "MEM_RESULT_OP_RE",
+            },
+            {
+                "canonicalize_concise_answer_target",
+                "_format_standalone_chunks_as_doc_txt",
+                "_preserve_w20_example_metadata",
+                "_extract_from_sft_row",
+                "build_mongrel_kv_sft_examples",
+                "_strip_control_spans",
+            },
+        )
+
+        def _iter_jsonl(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                for ln in fh:
+                    if ln.strip():
+                        yield json.loads(ln)
+
+        ns.update(
+            {
+                "random": _rnd,
+                "json": json,
+                "gzip": _gz,
+                "Path": Path,
+                "re": re,
+                "Mapping": _Mapping,
+                "iter_jsonl": _iter_jsonl,
+                "find_mem_result_char_spans": mp.find_mem_result_char_spans,
+            }
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            md_path = Path(td) / "multidoc_conflict_sft.jsonl"
+            chunks_path = Path(td) / "standalone_chunks.jsonl"
+            empty_path = Path(td) / "empty_unusable.jsonl"
+            md_rows = [
+                {
+                    "id": f"md_{i}",
+                    "question": f"What is the active port for svc_{i}?",
+                    "doc_txt": (
+                        f'<mem_result op="query" mode="hybrid" count="2">\n'
+                        f"[mem:1] svc_{i} port=8000 (2024-01-01) [/mem:1]\n"
+                        f"[mem:2] svc_{i} port=900{i} (2025-02-01) [/mem:2]\n"
+                        f"</mem_result>"
+                    ),
+                    "answer": f"[mem:2] 900{i}",
+                    "source": "multidoc_conflict_latest",
+                    "domain": "multidoc_conflict",
+                    "required_chunk_ids": [2],
+                }
+                for i in range(6)
+            ]
+            md_path.write_text("\n".join(json.dumps(r) for r in md_rows) + "\n", encoding="utf-8")
+            chunks_path.write_text(
+                json.dumps(
+                    {
+                        "id": "sc_1",
+                        "query": "Which trail did I hike?",
+                        "chunks": [
+                            "[mem:7] Session 1 (2025-01-01):\nuser: Hiked Alder Brook Loop.\nassistant: Nice.",
+                            "[mem:12] Session 2 (2025-01-03):\nuser: Made tea.\nassistant: Cozy.",
+                        ],
+                        "answer": "[mem:7] Alder Brook Loop",
+                        "domain": "synthetic_temporal_multisession",
+                        "source": "synthetic_tms:temporal:test",
+                        "required_chunk_ids": [7],
+                        "minimal_pair_id": "mp_1",
+                        "minimal_pair_role": "d_plus",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            empty_path.write_text(json.dumps({"junk": "no_fields"}) + "\n", encoding="utf-8")
+
+            loaded_md = ns["build_mongrel_kv_sft_examples"](sft_paths=[md_path], seed=1)
+            self.assertEqual(len(loaded_md), 6)
+            for ex in loaded_md:
+                self.assertEqual(ex["source"], "multidoc_conflict_latest")
+                self.assertEqual(ex["domain"], "multidoc_conflict")
+                self.assertEqual(ex["required_chunk_ids"], ["2"])
+                self.assertTrue(ex["doc_txt"].startswith("<mem_result"))
+
+            loaded_ch = ns["build_mongrel_kv_sft_examples"](sft_paths=[chunks_path], seed=1)
+            self.assertEqual(len(loaded_ch), 1)
+            self.assertEqual(loaded_ch[0]["domain"], "synthetic_temporal_multisession")
+            self.assertEqual(loaded_ch[0]["required_chunk_ids"], ["7"])
+            self.assertEqual(loaded_ch[0]["minimal_pair_id"], "mp_1")
+            self.assertIn("[/mem:7]", loaded_ch[0]["doc_txt"])
+
+            # Fail loudly when any --train-data SFT file yields 0 usable rows!
+            with self.assertRaisesRegex(ValueError, "yielded zero usable rows"):
+                ns["build_mongrel_kv_sft_examples"](sft_paths=[empty_path], seed=1)
+
+    def test_p0_2_syn_tms_brier_alignment_concise_ids_uniform_chunks_and_query_text_exclude(self):
+        import build_temporal_multisession_sft as btm
+        import run_onpolicy_boundary_dpo as bdpo
+
+        # P0-2: Abstention text matches canonical Stage-1 Brier opening (`ABSTAIN_ANSWER` starting with "I").
+        self.assertEqual(btm.ABSTAIN_GOLD_TEXT, bdpo.CANONICAL_ABSTENTION_TEXT)
+        self.assertTrue(btm.ABSTAIN_GOLD_TEXT.startswith("I cannot determine"))
+
+        lora_src = (TRAIN_DIR / "train_approach2_mongrel_kv_lora.py").read_text(encoding="utf-8")
+        self.assertIn("ABSTAIN_ANSWER", lora_src)
+        # P0-3 regression: privileged clean-support KL MUST receive computed `copied_syms`!
+        self.assertIn("copied_symbols=copied_syms,", lora_src)
+        self.assertNotIn('copied_symbols=ex.get("copied_symbols") or (),', lora_src)
+        # Asymmetric u_shape padding guard on synthetic_temporal_multisession!
+        self.assertIn('str(ex.get("domain") or "") != "synthetic_temporal_multisession"', lora_src)
+
+        rows = btm.generate_temporal_multisession_rows(n_rows=200, seed=20261226)
+        chunk_counts = set()
+        max_cid = 0
+        for row in rows:
+            chunk_counts.add(len(row["chunks"]))
+            for ch in row["chunks"]:
+                m = re.match(r"^\[mem:(\d+)\]", ch)
+                self.assertIsNotNone(m)
+                cid = int(m.group(1))
+                max_cid = max(max_cid, cid)
+                self.assertGreaterEqual(cid, 1)
+                self.assertLessEqual(cid, 40)  # 1-2 digit concise IDs only!
+            if row["is_abstain"]:
+                self.assertEqual(row["answer"], bdpo.CANONICAL_ABSTENTION_TEXT)
+        self.assertEqual(chunk_counts, {8})  # 0-bit chunk-count abstention shortcut!
+        self.assertLessEqual(max_cid, 40)
+
+        # Configurable --chunks-per-row 6 also enforces exact uniform 6 chunks across all families & twins!
+        rows6 = btm.generate_temporal_multisession_rows(n_rows=80, seed=7, chunks_per_row=6)
+        self.assertEqual({len(r["chunks"]) for r in rows6}, {6})
+
+        # P0-5: --eval-exclude MUST catch `query_text` (locked_120_chat.jsonl schema)!
+        with tempfile.TemporaryDirectory() as td:
+            locked_like = Path(td) / "locked_like.jsonl"
+            locked_like.write_text(
+                json.dumps({"id": "l1", "query_text": rows[0]["query"]}) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "collided with held-out eval question"):
+                btm.generate_temporal_multisession_rows(
+                    n_rows=200, seed=20261226, eval_exclude_paths=[locked_like]
+                )
+
+    def test_p0_4_p0_5_strict_verifier_formal_quota_and_balanced_2x2(self):
+        import random as _rnd
+        import run_onpolicy_boundary_dpo as bdpo
+
+        # P0-4: Mixing 500 verbose Tier-0 v4_sft rows with concise syn_tms + multidoc_conflict positives
+        # MUST NOT starve syn_tms or multidoc_conflict positives to 0!
+        mixed_pool = []
+        for i in range(500):
+            mixed_pool.append(
+                {
+                    "question": f"v4_q_{i}",
+                    "answer": f"According to [mem:1], the answer is: City{i}",
+                    "source": "sft",
+                    "source_file": "p4_approach1_sft_v4",
+                }
+            )
+        for i in range(200):
+            mixed_pool.append(
+                {
+                    "question": f"tms_pos_{i}",
+                    "answer": f"[mem:2] {i + 1} days",
+                    "domain": "synthetic_temporal_multisession",
+                    "source": "synthetic_tms:temporal:date_diff",
+                }
+            )
+        for i in range(50):
+            mixed_pool.append(
+                {
+                    "question": f"tms_abs_{i}",
+                    "answer": bdpo.CANONICAL_ABSTENTION_TEXT,
+                    "domain": "synthetic_temporal_multisession",
+                    "source": "synthetic_tms:minimal_deletion_abstain",
+                    "is_abstain": True,
+                }
+            )
+        for i in range(200):
+            mixed_pool.append(
+                {
+                    "question": f"md_pos_{i}",
+                    "answer": f"[mem:3] Port{i}",
+                    "source": "multidoc_conflict_latest",
+                }
+            )
+        sel, st = bdpo.select_boundary_mining_examples(
+            mixed_pool,
+            is_abstain_fn=lambda r: bool(r.get("is_abstain")),
+            mine_examples=300,
+            prefer_concise_sft=True,
+            rng=_rnd.Random(42),
+        )
+        self.assertEqual(len(sel), 300)
+        pos_by_src = st["selected_pos_by_source"]
+        self.assertGreaterEqual(pos_by_src.get("synthetic_temporal_multisession", 0), 75)
+        self.assertGreaterEqual(pos_by_src.get("multidoc_conflict", 0), 75)
+        self.assertGreaterEqual(pos_by_src.get("file:p4_approach1_sft_v4", 0), 75)
+
+        # P0-5: Phase A cache v2 fingerprint invalidates on train_data content, config_sha, seed, caps, retention!
+        with tempfile.TemporaryDirectory() as td:
+            f1 = Path(td) / "train.jsonl"
+            f1.write_text('{"a": 1}\n', encoding="utf-8")
+            base_kw = dict(
+                model="m", init_adapter="a1", init_adapter_weights_sha256="w1",
+                init_adapter_config_sha256="c1", teacher_adapter="", teacher_adapter_weights_sha256="",
+                train_data_paths=[str(f1)], allowed_pair_kinds=["factual_repair"],
+                teacher_rag_repair=True, keep_clean_abstention_sft=True,
+                keep_correct_retention=False, allow_longer_y_pos=False,
+                prefer_concise_sft=True, max_gold_words=24, pack_order="u_shape",
+                scope="fa_5_11_17_23", quantize_kv_layer_bits="23:8,5:4,11:4,17:4",
+                mine_examples=128, seed=42, max_doc_tokens=2048, max_new_tokens=96,
+            )
+            fp_obj, sha_base = bdpo.compute_phase_a_cache_fingerprint(**base_kw)
+            self.assertEqual(fp_obj["schema"], "mindfall_boundary_dpo_phase_a_fp_v2")
+            for mod_kw in (
+                {"init_adapter_config_sha256": "c2"},
+                {"seed": 43},
+                {"max_doc_tokens": 1024},
+                {"max_new_tokens": 128},
+                {"keep_correct_retention": True},
+            ):
+                kw2 = dict(base_kw, **mod_kw)
+                _, sha_mod = bdpo.compute_phase_a_cache_fingerprint(**kw2)
+                self.assertNotEqual(sha_base, sha_mod, f"fingerprint failed to change for {mod_kw}")
+            f1.write_text('{"a": 2}\n', encoding="utf-8")
+            _, sha_content = bdpo.compute_phase_a_cache_fingerprint(**base_kw)
+            self.assertNotEqual(sha_base, sha_content)
+
+        # Strict verifier (P1-1D): decimal numbers, inequalities, hedging disjunctions, required_chunk_ids,
+        # and multi-item concise canonical_gold spans!
+        all6 = set(bdpo.ALL_PAIR_KINDS)
+        # 1. "3.5" MUST NOT match gold "3" (student OR teacher_rag!)
+        p_dec = bdpo.verify_and_build_boundary_pair(
+            "[mem:1] 3.5",
+            "[mem:1] 3",
+            valid_chunk_ids=["1"],
+            allowed_pair_kinds=all6,
+            teacher_rag_answer="[mem:1] 3.5",
+        )
+        self.assertIsNotNone(p_dec)
+        self.assertEqual(p_dec["pair_kind"], "factual_repair")
+        self.assertFalse(p_dec["contains_gold"])
+        self.assertEqual(p_dec["chosen_source"], "canonical_gold")
+        self.assertEqual(p_dec["y_pos"], "[mem:1] 3")
+
+        # 2. Inequality flip "x >= y" MUST NOT match gold "x <= y"; "<" != ">"
+        p_ineq = bdpo.verify_and_build_boundary_pair(
+            "[mem:1] x >= y",
+            "[mem:1] x <= y",
+            valid_chunk_ids=["1"],
+            allowed_pair_kinds=all6,
+            teacher_rag_answer="[mem:1] x >= y",
+        )
+        self.assertIsNotNone(p_ineq)
+        self.assertEqual(p_ineq["pair_kind"], "factual_repair")
+        self.assertFalse(p_ineq["contains_gold"])
+        self.assertEqual(p_ineq["chosen_source"], "canonical_gold")
+
+        # 3. Hedging disjunction "Sat or Sun" / "3 or 4" rejected when gold lacks "or", allowed when gold has "or"!
+        p_hedge = bdpo.verify_and_build_boundary_pair(
+            "[mem:1] Sat or Sun",
+            "[mem:1] Sat",
+            valid_chunk_ids=["1"],
+            allowed_pair_kinds=all6,
+            teacher_rag_answer="[mem:1] Sat or Sun",
+        )
+        self.assertIsNotNone(p_hedge)
+        self.assertEqual(p_hedge["pair_kind"], "factual_repair")
+        self.assertFalse(p_hedge["contains_gold"])
+        self.assertEqual(p_hedge["chosen_source"], "canonical_gold")
+        self.assertIsNone(
+            bdpo.verify_and_build_boundary_pair(
+                "[mem:1] roasted barley or chamomile",
+                "[mem:1] roasted barley or chamomile",
+                valid_chunk_ids=["1"],
+                allowed_pair_kinds=all6,
+            )
+        )
+
+        # 4. Wrong supporting chunk ID `[mem:2]` rejected when `required_chunk_ids=["1"]`!
+        p_req = bdpo.verify_and_build_boundary_pair(
+            "[mem:2] Oslo",
+            "[mem:1] Oslo",
+            valid_chunk_ids=["1", "2"],
+            required_chunk_ids=["1"],
+            allowed_pair_kinds=all6,
+            teacher_rag_answer="[mem:2] Oslo",
+        )
+        self.assertIsNotNone(p_req)
+        self.assertEqual(p_req["pair_kind"], "factual_repair")
+        self.assertFalse(p_req["grounded_cite"])
+        self.assertEqual(p_req["y_pos"], "[mem:1] Oslo")
+
+        # 5. Concise multi-item non-sentence canonical_gold (11 words, no trailing '.') accepted for factual_repair!
+        p_multi = bdpo.verify_and_build_boundary_pair(
+            "[mem:1] Wrong Book",
+            "[mem:1] [mem:2] [mem:3] Harbors of North, Cartographer Lantern, and Salt Timber",
+            valid_chunk_ids=["1", "2", "3"],
+            required_chunk_ids=["1", "2", "3"],
+            allowed_pair_kinds=all6,
+        )
+        self.assertIsNotNone(p_multi)
+        self.assertEqual(p_multi["pair_kind"], "factual_repair")
+        self.assertEqual(p_multi["chosen_source"], "canonical_gold")
+
+        # 6. `correct_retention` emitted when `keep_correct_retention=True` on already-correct rollout!
+        p_ret = bdpo.verify_and_build_boundary_pair(
+            "[mem:1] Oslo",
+            "[mem:1] Oslo",
+            valid_chunk_ids=["1", "2"],
+            required_chunk_ids=["1"],
+            allowed_pair_kinds=all6,
+            keep_correct_retention=True,
+        )
+        self.assertIsNotNone(p_ret)
+        self.assertEqual(p_ret["pair_kind"], "correct_retention")
+        self.assertEqual(p_ret["y_pos"], "[mem:1] Oslo")
+        self.assertEqual(p_ret["y_neg"], "")
+
+        # 7. Formal-papers balanced technical quota in select_long_code_anchor_examples!
+        lc_pool = []
+        for i in range(15):
+            lc_pool.append(
+                {
+                    "question": f"diff_q_{i}",
+                    "doc_txt": "[mem:1] code",
+                    "answer": f"[mem:1] Patch:\n```diff\n-old_{i}\n+new_{i}\n```",
+                }
+            )
+            lc_pool.append(
+                {
+                    "question": f"fence_q_{i}",
+                    "doc_txt": "[mem:1] code",
+                    "answer": f"[mem:1] Impl:\n```rust\nfn f_{i}() {{}}\n```",
+                }
+            )
+            lc_pool.append(
+                {
+                    "question": f"Prove Theorem {i} convergence bound",
+                    "doc_txt": "[mem:1] paper",
+                    "domain": "formal_papers",
+                    "answer": f"[mem:1] By Theorem {i} and Lemma {i}, the estimator satisfies " + " ".join(f"term{j}" for j in range(30)),
+                }
+            )
+        chosen_lc = bdpo.select_long_code_anchor_examples(
+            lc_pool,
+            is_abstain_fn=lambda r: False,
+            target_count=15,
+            max_gold_words=24,
+            rng=_rnd.Random(42),
+        )
+        cat_counts = {}
+        for item in chosen_lc:
+            c = item["anchor_category"]
+            cat_counts[c] = cat_counts.get(c, 0) + 1
+        self.assertEqual(cat_counts, {"git_diff": 5, "formal_papers": 5, "fenced_code": 5})
+
+        # 8. Cap-terminated y_neg MUST NOT get EOS appended!
+        self.assertEqual(bdpo.build_neg_response_ids([10, 11, 12], 1, y_neg_hit_eos=False), [10, 11, 12])
+        self.assertEqual(bdpo.build_neg_response_ids([10, 11, 12], 1, y_neg_hit_eos=True), [10, 11, 12, 1])
+
+        # 9. Phase B loss weights (`--rpo-only`, `correct_retention`, `--abstention-sft-weight`) + warmup!
+        w_rpo_only = bdpo.compute_phase_b_loss_weights(
+            "factual_repair", ce_weight=1.0, dpo_weight=0.10, eos_margin_weight=0.25,
+            ref_kl_weight=0.30, factual_repair_sft_weight=0.20, has_y_neg=True, rpo_only=True,
+        )
+        self.assertFalse(w_rpo_only["use_dpo"])
+        self.assertEqual(w_rpo_only["dpo_weight"], 0.0)
+        self.assertAlmostEqual(w_rpo_only["ce_weight"], 1.20)
+        self.assertFalse(w_rpo_only["use_l_stop"])
+
+        w_ret = bdpo.compute_phase_b_loss_weights(
+            "correct_retention", ce_weight=1.0, dpo_weight=0.10, eos_margin_weight=0.25,
+            ref_kl_weight=0.30, factual_repair_sft_weight=0.20, has_y_neg=False,
+        )
+        self.assertFalse(w_ret["use_dpo"])
+        self.assertFalse(w_ret["use_l_stop"])
+        self.assertAlmostEqual(w_ret["ce_weight"], 1.0)
+
+        w_abs_explicit = bdpo.compute_phase_b_loss_weights(
+            "abstention_anchor", ce_weight=1.0, dpo_weight=0.10, eos_margin_weight=0.0,
+            ref_kl_weight=0.30, factual_repair_sft_weight=0.60, has_y_neg=False, abstention_sft_weight=0.80,
+        )
+        self.assertAlmostEqual(w_abs_explicit["ce_weight"], 0.80)
+
+        self.assertAlmostEqual(bdpo.compute_warmup_lr_scale(1, 3), 1.0 / 3.0)
+        self.assertAlmostEqual(bdpo.compute_warmup_lr_scale(2, 3), 2.0 / 3.0)
+        self.assertAlmostEqual(bdpo.compute_warmup_lr_scale(3, 3), 1.0)
+        self.assertAlmostEqual(bdpo.compute_warmup_lr_scale(5, 3), 1.0)
+        self.assertAlmostEqual(bdpo.compute_warmup_lr_scale(1, 0), 1.0)
+
+        # 10. Quota-balanced microbatch scheduler: exact 2 repair + 2 tech_anchor + 1 tms_pos + 1 tms_abs + 2 retention!
+        sched_input = (
+            [{"pair_kind": "factual_repair", "domain": "v4_sft", "id": f"r{i}"} for i in range(6)]
+            + [{"pair_kind": "long_code_anchor", "anchor_category": "formal_papers", "id": f"fp{i}"} for i in range(4)]
+            + [{"pair_kind": "long_code_anchor", "anchor_category": "git_diff", "id": f"gd{i}"} for i in range(4)]
+            + [{"pair_kind": "factual_repair", "domain": "synthetic_temporal_multisession", "is_abstain": False, "id": f"tp{i}"} for i in range(4)]
+            + [{"pair_kind": "abstention_anchor", "domain": "synthetic_temporal_multisession", "is_abstain": True, "id": f"ta{i}"} for i in range(4)]
+            + [{"pair_kind": "correct_retention", "domain": "v4_sft", "id": f"cr{i}"} for i in range(6)]
+        )
+        sched, qstats = bdpo.build_quota_balanced_schedule(
+            sched_input, max_steps=4, grad_accum_steps=8, rng=_rnd.Random(42)
+        )
+        self.assertEqual(len(sched), 32)
+        self.assertEqual(
+            qstats["step_quotas"],
+            {"repair": 2, "tech_anchor": 2, "tms_pos": 1, "tms_abs": 1, "correct_retention": 2},
+        )
+        self.assertEqual(qstats["empty_slots"], [])
+        for s_idx in range(4):
+            step_slice = sched[s_idx * 8 : (s_idx + 1) * 8]
+            slot_cnt = {}
+            tech_cats = []
+            for rec in step_slice:
+                sl = bdpo.classify_quota_microbatch_slot(rec)
+                slot_cnt[sl] = slot_cnt.get(sl, 0) + 1
+                if sl == "tech_anchor":
+                    tech_cats.append(rec["anchor_category"])
+            self.assertEqual(
+                slot_cnt,
+                {"repair": 2, "tech_anchor": 2, "tms_pos": 1, "tms_abs": 1, "correct_retention": 2},
+            )
+            # Every single step's 2 tech anchors span BOTH formal_papers AND git_diff!
+            self.assertEqual(set(tech_cats), {"formal_papers", "git_diff"})
+
+        # 11. CLI parsing & static runtime wiring check (error_if_nonfinite=True, symbol-weighted CE, new flags)
+        p_args = bdpo.build_arg_parser().parse_args(
+            [
+                "--output-dir", "/tmp/b5",
+                "--rpo-only",
+                "--balanced-quota-microbatch",
+                "--keep-correct-retention",
+                "--warmup-steps", "3",
+                "--long-code-symbol-weight", "3.0",
+                "--abstention-sft-weight", "1.0",
+            ]
+        )
+        self.assertTrue(p_args.rpo_only)
+        self.assertTrue(p_args.balanced_quota_microbatch)
+        self.assertTrue(p_args.keep_correct_retention)
+        self.assertEqual(p_args.warmup_steps, 3)
+        self.assertAlmostEqual(p_args.long_code_symbol_weight, 3.0)
+        self.assertAlmostEqual(p_args.abstention_sft_weight, 1.0)
+        dpo_src = (TRAIN_DIR / "run_onpolicy_boundary_dpo.py").read_text(encoding="utf-8")
+        self.assertIn("error_if_nonfinite=True", dpo_src)
+        self.assertIn("_compute_weighted_ce_loss_with_offsets", dpo_src)
+        self.assertIn("build_quota_balanced_schedule", dpo_src)
+        self.assertIn("build_neg_response_ids", dpo_src)
+
+        # #941 P1-1 regressions: --balanced-quota-microbatch auto-defaults tech_anchor ratio=0.25 &
+        # keep_correct_retention=True (when allowed), and cached-pairs 2x2 reuse without --train-data
+        # cleanly reuses existing_anchors even if trimmed slightly below n_target_anchors!
+        eff_r, eff_ret = bdpo.resolve_balanced_quota_effective_flags(
+            balanced_quota_microbatch=True,
+            long_code_anchor_ratio=0.0,
+            keep_correct_retention=False,
+            allowed_kinds=all6,
+        )
+        self.assertAlmostEqual(eff_r, 0.25)
+        self.assertTrue(eff_ret)
+        eff_r_expl, eff_ret_no = bdpo.resolve_balanced_quota_effective_flags(
+            balanced_quota_microbatch=True,
+            long_code_anchor_ratio=0.35,
+            keep_correct_retention=False,
+            allowed_kinds={"factual_repair", "abstention_anchor"},
+        )
+        self.assertAlmostEqual(eff_r_expl, 0.35)
+        self.assertFalse(eff_ret_no)
+        eff_r_off, eff_ret_off = bdpo.resolve_balanced_quota_effective_flags(
+            balanced_quota_microbatch=False,
+            long_code_anchor_ratio=0.0,
+            keep_correct_retention=False,
+            allowed_kinds=all6,
+        )
+        self.assertEqual(eff_r_off, 0.0)
+        self.assertFalse(eff_ret_off)
+        self.assertTrue(
+            bdpo.should_reuse_cached_anchors_without_train_data(
+                reuse_cached_pairs=True, has_train_data=False, n_existing_anchors=40, n_target_anchors=45
+            )
+        )
+        self.assertFalse(
+            bdpo.should_reuse_cached_anchors_without_train_data(
+                reuse_cached_pairs=True, has_train_data=False, n_existing_anchors=0, n_target_anchors=45
+            )
+        )
+        self.assertFalse(
+            bdpo.should_reuse_cached_anchors_without_train_data(
+                reuse_cached_pairs=True, has_train_data=True, n_existing_anchors=40, n_target_anchors=45
+            )
+        )
+
+        # #941 P1-2 regression: all 3 build_multidoc_conflict_slice sources collapse into 1 bucket!
+        for md_src in (
+            "multidoc_conflict_latest",
+            "multidoc_twin_plasticity_override",
+            "multidoc_twin_mirrored_stability",
+        ):
+            self.assertEqual(bdpo._example_source_bucket({"source": md_src}), "multidoc_conflict")
+
+        # #941 P1-3 regression: rollout leading with another valid chunk [mem:2] while citing required [mem:1]
+        # mid-sentence MUST NOT drop required [mem:1] in boundary_verbose OR correct_retention y_pos!
+        p_bv_lead = bdpo.verify_and_build_boundary_pair(
+            "[mem:2] Based on [mem:1], the capital city is definitely Paris.",
+            "[mem:1] Paris",
+            valid_chunk_ids=["1", "2"],
+            required_chunk_ids=["1"],
+            allowed_pair_kinds=all6,
+        )
+        self.assertIsNotNone(p_bv_lead)
+        self.assertEqual(p_bv_lead["pair_kind"], "boundary_verbose")
+        self.assertEqual(p_bv_lead["y_pos"], "[mem:1] Paris")
+
+        p_ret_lead = bdpo.verify_and_build_boundary_pair(
+            "[mem:2] [mem:1] Paris",
+            "[mem:1] Paris",
+            valid_chunk_ids=["1", "2"],
+            required_chunk_ids=["1"],
+            allowed_pair_kinds=all6,
+            keep_correct_retention=True,
+        )
+        self.assertIsNotNone(p_ret_lead)
+        self.assertEqual(p_ret_lead["pair_kind"], "correct_retention")
+        self.assertIn("[mem:1]", p_ret_lead["y_pos"])
+
+        p_ret_mid = bdpo.verify_and_build_boundary_pair(
+            "[mem:2] Paris [mem:1]",
+            "[mem:1] Paris",
+            valid_chunk_ids=["1", "2"],
+            required_chunk_ids=["1"],
+            allowed_pair_kinds=all6,
+            keep_correct_retention=True,
+        )
+        self.assertIsNotNone(p_ret_mid)
+        self.assertEqual(p_ret_mid["pair_kind"], "correct_retention")
+        self.assertEqual(p_ret_mid["y_pos"], "[mem:1] Paris")
 
 
 if __name__ == "__main__":

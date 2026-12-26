@@ -38,7 +38,11 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 
 
 DOMAIN_NAME = "synthetic_temporal_multisession"
-ABSTAIN_GOLD_TEXT = "There is insufficient evidence to answer."
+ABSTAIN_GOLD_TEXT = "I cannot determine the answer from the available memory records."
+DEFAULT_CHUNKS_PER_ROW = 8
+MIN_CHUNKS_PER_ROW = 6
+MAX_CHUNKS_PER_ROW = 12
+CHUNK_ID_POOL_MAX = 40
 
 # Mirrors `train/run_onpolicy_boundary_dpo.py` forbidden leakage markers.
 _FORBIDDEN_META_MARKERS: Tuple[str, ...] = (
@@ -188,6 +192,22 @@ _DISTRACTOR_SNIPPETS: Tuple[Tuple[str, str], ...] = (
     (
         "I swept the dry pine needles off the front steps and rinsed the welcome mat.",
         "Clearing pine needles early keeps walkways from getting slick.",
+    ),
+    (
+        "I tightened the loose brass hinges on the linen closet door before lunch.",
+        "A quick turn with a screwdriver usually stops cabinet doors from sagging.",
+    ),
+    (
+        "I sorted the loose metric washers in the workbench drawer into labeled tins.",
+        "Keeping small hardware sorted saves time on weekend repairs.",
+    ),
+    (
+        "I wiped the condensation off the greenhouse glass panels after the morning fog lifted.",
+        "Good airflow helps keep indoor glass panels clear on damp mornings.",
+    ),
+    (
+        "I refilled the backyard cedar bird feeder with hulled sunflower seeds before dusk.",
+        "Hulled seeds keep the patio underneath much tidier.",
     ),
 )
 
@@ -531,24 +551,29 @@ def _finalize_chunk_identities(
     bridge_ids: Optional[Sequence[int]],
     del_spec: _DeletionSpec,
     *,
-    alloc_id: Callable[[], int],
+    alloc_id: Optional[Callable[[], int]] = None,
     preserve_session_nums: bool = False,
 ) -> Tuple[List[_SessionChunk], List[int], Optional[List[int]], _DeletionSpec, Dict[int, int]]:
-    """Eliminate spurious `session_num` & `chunk_id` rank shortcuts (`#900` P1-1).
+    """Eliminate spurious `session_num` & `chunk_id` rank shortcuts AND 6-digit citation bloat.
 
     Assigns randomized distinct `session_num`s in `1..=40` (unless `preserve_session_nums=True`
     for an exact slot-reorder twin whose session labels should mirror its parent) AND allocates
-    fresh `chunk_id`s that are randomly permuted across every chunk in the row so neither
-    `session_num` nor `chunk_id` rank correlates with gold vs distractor membership or chronology.
+    per-row randomized 1-2 digit `chunk_id`s from `1..=max(40, n)` (default) so neither
+    `session_num` nor `chunk_id` rank correlates with gold vs distractor membership or chronology,
+    and citations stay concise (~4 tokens instead of 6-digit bloat).
     """
     n = len(chunks)
-    fresh_ids = [alloc_id() for _ in range(n)]
-    rng.shuffle(fresh_ids)
+    if alloc_id is not None:
+        fresh_ids = [alloc_id() for _ in range(n)]
+        rng.shuffle(fresh_ids)
+    else:
+        pool_hi = max(CHUNK_ID_POOL_MAX, n)
+        fresh_ids = rng.sample(range(1, pool_hi + 1), n)
     id_map = {c.chunk_id: fresh_ids[i] for i, c in enumerate(chunks)}
     if preserve_session_nums:
         sess_nums = [c.session_num for c in chunks]
     else:
-        sess_nums = rng.sample(range(1, 41), n)
+        sess_nums = rng.sample(range(1, max(40, n) + 1), n)
     new_chunks = [
         c.clone(new_id=id_map[c.chunk_id], new_session_num=sess_nums[i])
         for i, c in enumerate(chunks)
@@ -594,7 +619,7 @@ def _extract_eval_question_hashes(paths: Sequence[Path]) -> Set[str]:
         for obj in items:
             if not isinstance(obj, Mapping):
                 continue
-            for key in ("question", "query", "prompt"):
+            for key in ("question", "query", "query_text", "prompt"):
                 val = obj.get(key)
                 if isinstance(val, str) and val.strip():
                     norm = _normalize_question(val)
@@ -734,18 +759,13 @@ def _apply_minimal_deletion(
 def _build_temporal_items(
     rng: random.Random,
     n_target: int,
-    id_counter: List[int],
+    chunks_per_row: int,
 ) -> List[Tuple[Dict[str, Any], List[_SessionChunk], _DeletionSpec]]:
     """Generate `n_target` Temporal Reasoning rows including T0 slot-reorder & T1 date-swap twins."""
     items: List[Tuple[Dict[str, Any], List[_SessionChunk], _DeletionSpec]] = []
     pair_idx = 0
     mode_counts = [0, 0, 0, 0]
     base_epoch = dt.date(2024, 1, 10)
-
-    def _alloc_id() -> int:
-        v = id_counter[0]
-        id_counter[0] += 1
-        return v
 
     while len(items) < n_target:
         mode = pair_idx % 4
@@ -786,7 +806,7 @@ def _build_temporal_items(
             )
             avoid = {d_a, d_b}
             dists = _make_distractor_chunks(
-                rng, count=rng.choice([2, 3]), start_temp_id=10, base_date=anchor_date, avoid_dates=avoid
+                rng, count=chunks_per_row - 2, start_temp_id=10, base_date=anchor_date, avoid_dates=avoid
             )
             raw_base = [ch_a, ch_b] + dists
             rng.shuffle(raw_base)
@@ -796,7 +816,7 @@ def _build_temporal_items(
                 forbidden_after_delete=(ev_b.lower(),),
             )
             chunks_base, req_base, _, del_spec_base, _ = _finalize_chunk_identities(
-                rng, raw_base, [1, 2], None, raw_del, alloc_id=_alloc_id
+                rng, raw_base, [1, 2], None, raw_del
             )
             if use_weeks:
                 q = f"How many weeks passed between {ger_a} and {ger_b}?"
@@ -830,7 +850,6 @@ def _build_temporal_items(
                     req_base,
                     None,
                     del_spec_base,
-                    alloc_id=_alloc_id,
                     preserve_session_nums=True,
                 )
                 row_t0 = _build_row(
@@ -878,7 +897,7 @@ def _build_temporal_items(
             )
             avoid = {d_a, d_b}
             dists = _make_distractor_chunks(
-                rng, count=rng.choice([2, 3]), start_temp_id=10, base_date=anchor_date, avoid_dates=avoid
+                rng, count=chunks_per_row - 2, start_temp_id=10, base_date=anchor_date, avoid_dates=avoid
             )
             raw_base = [ch_b, dists[0], ch_a] + dists[1:]
             rng.shuffle(raw_base)
@@ -888,7 +907,7 @@ def _build_temporal_items(
                 forbidden_after_delete=(ev_a.lower(),),
             )
             chunks_base, req_base, _, del_spec_base, id_map_base = _finalize_chunk_identities(
-                rng, raw_base, [1, 2], None, raw_del, alloc_id=_alloc_id
+                rng, raw_base, [1, 2], None, raw_del
             )
             cid_a, cid_b = id_map_base[1], id_map_base[2]
             ask_before_after = ((sub_idx // 2) % 2 == 0)
@@ -955,7 +974,6 @@ def _build_temporal_items(
                     req_base,
                     None,
                     del_spec_base,
-                    alloc_id=_alloc_id,
                     preserve_session_nums=True,
                 )
                 row_t1 = _build_row(
@@ -994,14 +1012,14 @@ def _build_temporal_items(
                 )
             avoid = set(ev_dates)
             dists = _make_distractor_chunks(
-                rng, count=2, start_temp_id=10, base_date=anchor_date, avoid_dates=avoid
+                rng, count=chunks_per_row - 3, start_temp_id=10, base_date=anchor_date, avoid_dates=avoid
             )
             ask_latest = (sub_idx % 2 == 0)
             target_idx = 2 if ask_latest else 0
             target_tmp_id = ev_chunks[target_idx].chunk_id
             target_ger = picked_evs[target_idx][1]
             all_tmp_ids = [c.chunk_id for c in ev_chunks]
-            raw_base = [ev_chunks[1], dists[0], ev_chunks[2], ev_chunks[0], dists[1]]
+            raw_base = [ev_chunks[1], dists[0], ev_chunks[2], ev_chunks[0]] + dists[1:]
             rng.shuffle(raw_base)
             raw_del = _DeletionSpec(
                 delete_user_indices={target_tmp_id: {1}},
@@ -1009,7 +1027,7 @@ def _build_temporal_items(
                 forbidden_after_delete=(picked_evs[target_idx][0].lower(),),
             )
             chunks_base, req_base, bridge_base, del_spec_base, _ = _finalize_chunk_identities(
-                rng, raw_base, [target_tmp_id], all_tmp_ids, raw_del, alloc_id=_alloc_id
+                rng, raw_base, [target_tmp_id], all_tmp_ids, raw_del
             )
             ger_list = [e[1] for e in picked_evs]
             rng.shuffle(ger_list)
@@ -1055,7 +1073,7 @@ def _build_temporal_items(
             )
             avoid = {ev_date_1, ev_date_2, cur_date}
             dists = _make_distractor_chunks(
-                rng, count=rng.choice([3, 4]), start_temp_id=10, base_date=ev_date_1, avoid_dates=avoid
+                rng, count=chunks_per_row - 1, start_temp_id=10, base_date=ev_date_1, avoid_dates=avoid
             )
             raw_base = [ch_1] + dists
             rng.shuffle(raw_base)
@@ -1065,7 +1083,7 @@ def _build_temporal_items(
                 forbidden_after_delete=(ev.lower(),),
             )
             chunks_base, req_base, _, del_spec_base, id_map_base = _finalize_chunk_identities(
-                rng, raw_base, [1], None, raw_del, alloc_id=_alloc_id
+                rng, raw_base, [1], None, raw_del
             )
             cid_1 = id_map_base[1]
             q = f"[Current date: {cur_date.isoformat()}] How many days have passed since {ger}?"
@@ -1106,7 +1124,6 @@ def _build_temporal_items(
                     req_base,
                     None,
                     del_spec_base,
-                    alloc_id=_alloc_id,
                     preserve_session_nums=True,
                 )
                 row_t1 = _build_row(
@@ -1127,21 +1144,33 @@ def _build_temporal_items(
     return items[:n_target]
 
 
+def _drop_one_pure_distractor(
+    chunks: Sequence[_SessionChunk],
+    protected_ids: Set[int],
+) -> List[_SessionChunk]:
+    """Drop exactly one distractor chunk (not in `protected_ids`) so T0/T1 twins keep exact `chunks_per_row`."""
+    dropped = False
+    out: List[_SessionChunk] = []
+    for ch in chunks:
+        if not dropped and ch.chunk_id not in protected_ids:
+            dropped = True
+            continue
+        out.append(ch.clone())
+    if not dropped:
+        raise RuntimeError(f"No pure distractor available to swap out (len={len(chunks)}, protected={len(protected_ids)})")
+    return out
+
+
 def _build_counting_items(
     rng: random.Random,
     n_target: int,
-    id_counter: List[int],
+    chunks_per_row: int,
 ) -> List[Tuple[Dict[str, Any], List[_SessionChunk], _DeletionSpec]]:
     """Generate `n_target` Multi-Session Counting & Aggregation rows with T0 dup / T1 add twins."""
     items: List[Tuple[Dict[str, Any], List[_SessionChunk], _DeletionSpec]] = []
     pair_idx = 0
     mode_counts = [0, 0, 0]
     base_epoch = dt.date(2024, 2, 1)
-
-    def _alloc_id() -> int:
-        v = id_counter[0]
-        id_counter[0] += 1
-        return v
 
     pools = [
         ("workshops", "weekend workshops", "weekend workshop", "attended", _WORKSHOPS),
@@ -1182,7 +1211,7 @@ def _build_counting_items(
                 )
             avoid = set(dates)
             dists = _make_distractor_chunks(
-                rng, count=2, start_temp_id=20, base_date=anchor_date, avoid_dates=avoid
+                rng, count=chunks_per_row - n_base, start_temp_id=20, base_date=anchor_date, avoid_dates=avoid
             )
             raw_base = list(base_chunks_tmp) + dists
             rng.shuffle(raw_base)
@@ -1193,7 +1222,7 @@ def _build_counting_items(
                 forbidden_after_delete=(base_items[-1].lower(),),
             )
             chunks_base, req_base, _, del_spec_base, _ = _finalize_chunk_identities(
-                rng, raw_base, req_tmp, None, raw_del, alloc_id=_alloc_id
+                rng, raw_base, req_tmp, None, raw_del
             )
             q = f"How many distinct {plural_desc} have I {verb}?"
             row_base = _build_row(
@@ -1211,7 +1240,7 @@ def _build_counting_items(
             )
             items.append((row_base, chunks_base, del_spec_base))
 
-            # T0 duplicate re-mention twin: re-mentions base_items[0] in a later session -> EXACT SAME COUNT!
+            # T0 duplicate re-mention twin: replaces 1 distractor with duplicate mention -> SAME count & SAME chunk count!
             if len(items) < n_target:
                 dup_tmp_id = 99
                 dup_chunk = _SessionChunk(
@@ -1224,7 +1253,7 @@ def _build_counting_items(
                     ],
                     assistant_reply="It sounds like that earlier session really stood out.",
                 )
-                raw_t0 = [c.clone() for c in chunks_base] + [dup_chunk]
+                raw_t0 = _drop_one_pure_distractor(chunks_base, set(req_base)) + [dup_chunk]
                 rng.shuffle(raw_t0)
                 chunks_t0, req_t0, bridge_t0, del_spec_t0, _ = _finalize_chunk_identities(
                     rng,
@@ -1232,7 +1261,6 @@ def _build_counting_items(
                     req_base,
                     list(req_base) + [dup_tmp_id],
                     del_spec_base,
-                    alloc_id=_alloc_id,
                 )
                 row_t0 = _build_row(
                     row_id=f"syn_tms_cnt_{len(items):05d}",
@@ -1250,9 +1278,7 @@ def _build_counting_items(
                 )
                 items.append((row_t0, chunks_t0, del_spec_t0))
 
-            # T1 distinct addition twin: adds genuinely NEW extra_item -> count = n_base + 1!
-            # Neutral sentence 0 & neutral assistant reply ensure deleting sentence 1 leaves
-            # whether the session was distinct vs a repeat strictly unanswerable (`#900` P1-3).
+            # T1 distinct addition twin: replaces 1 distractor with NEW extra_item -> count = n_base + 1, SAME chunk count!
             if len(items) < n_target:
                 add_tmp_id = 100
                 add_chunk = _SessionChunk(
@@ -1265,7 +1291,7 @@ def _build_counting_items(
                     ],
                     assistant_reply="Glad to hear you enjoyed that activity.",
                 )
-                raw_t1 = [c.clone() for c in chunks_base] + [add_chunk]
+                raw_t1 = _drop_one_pure_distractor(chunks_base, set(req_base)) + [add_chunk]
                 rng.shuffle(raw_t1)
                 raw_del_t1 = _DeletionSpec(
                     delete_user_indices={add_tmp_id: {1}},
@@ -1278,7 +1304,6 @@ def _build_counting_items(
                     list(req_base) + [add_tmp_id],
                     None,
                     raw_del_t1,
-                    alloc_id=_alloc_id,
                 )
                 row_t1 = _build_row(
                     row_id=f"syn_tms_cnt_{len(items):05d}",
@@ -1318,7 +1343,7 @@ def _build_counting_items(
                 )
             avoid = set(dates)
             dists = _make_distractor_chunks(
-                rng, count=2, start_temp_id=20, base_date=anchor_date, avoid_dates=avoid
+                rng, count=chunks_per_row - n_sess, start_temp_id=20, base_date=anchor_date, avoid_dates=avoid
             )
             raw_all = list(sum_chunks_tmp) + dists
             rng.shuffle(raw_all)
@@ -1329,7 +1354,7 @@ def _build_counting_items(
                 forbidden_after_delete=(f"{total} {unit}".lower(),),
             )
             chunks_all, req_ids, _, del_spec, _ = _finalize_chunk_identities(
-                rng, raw_all, req_tmp, None, raw_del, alloc_id=_alloc_id
+                rng, raw_all, req_tmp, None, raw_del
             )
             row = _build_row(
                 row_id=f"syn_tms_cnt_{len(items):05d}",
@@ -1367,7 +1392,7 @@ def _build_counting_items(
                 )
             avoid = set(dates)
             dists = _make_distractor_chunks(
-                rng, count=2, start_temp_id=20, base_date=anchor_date, avoid_dates=avoid
+                rng, count=chunks_per_row - 3, start_temp_id=20, base_date=anchor_date, avoid_dates=avoid
             )
             raw_all = list(list_chunks_tmp) + dists
             rng.shuffle(raw_all)
@@ -1378,7 +1403,7 @@ def _build_counting_items(
                 forbidden_after_delete=(picked[-1].lower(),),
             )
             chunks_all, req_ids, _, del_spec, _ = _finalize_chunk_identities(
-                rng, raw_all, req_tmp, None, raw_del, alloc_id=_alloc_id
+                rng, raw_all, req_tmp, None, raw_del
             )
             q = f"Which {plural_desc} have I {verb} across my saved sessions?"
             ans = f"{_format_cites(req_ids)} {picked[0]}, {picked[1]}, and {picked[2]}"
@@ -1403,18 +1428,13 @@ def _build_counting_items(
 def _build_speaker_pref_items(
     rng: random.Random,
     n_target: int,
-    id_counter: List[int],
+    chunks_per_row: int,
 ) -> List[Tuple[Dict[str, Any], List[_SessionChunk], _DeletionSpec]]:
     """Generate `n_target` Speaker Attribution (with flip twins) & Preference Evolution rows."""
     items: List[Tuple[Dict[str, Any], List[_SessionChunk], _DeletionSpec]] = []
     pair_idx = 0
     mode_counts = [0, 0]
     base_epoch = dt.date(2024, 3, 1)
-
-    def _alloc_id() -> int:
-        v = id_counter[0]
-        id_counter[0] += 1
-        return v
 
     while len(items) < n_target:
         mode = pair_idx % 2
@@ -1444,7 +1464,7 @@ def _build_speaker_pref_items(
             )
             avoid = {anchor_date}
             dists = _make_distractor_chunks(
-                rng, count=3, start_temp_id=10, base_date=anchor_date, avoid_dates=avoid
+                rng, count=chunks_per_row - 1, start_temp_id=10, base_date=anchor_date, avoid_dates=avoid
             )
             raw_base = [ch_base] + dists
             rng.shuffle(raw_base)
@@ -1462,7 +1482,7 @@ def _build_speaker_pref_items(
                 )
             )
             chunks_base, req_base, _, del_spec_base, id_map_base = _finalize_chunk_identities(
-                rng, raw_base, [1], None, raw_del, alloc_id=_alloc_id
+                rng, raw_base, [1], None, raw_del
             )
             cid = id_map_base[1]
             ans_base = item_a if ask_user else item_b
@@ -1523,7 +1543,6 @@ def _build_speaker_pref_items(
                     req_base,
                     None,
                     raw_del_t1,
-                    alloc_id=_alloc_id,
                     preserve_session_nums=True,
                 )
                 row_t1 = _build_row(
@@ -1573,17 +1592,21 @@ def _build_speaker_pref_items(
             )
             avoid = {d_old, d_new}
             dists = _make_distractor_chunks(
-                rng, count=2, start_temp_id=10, base_date=anchor_date, avoid_dates=avoid
+                rng, count=chunks_per_row - 2, start_temp_id=10, base_date=anchor_date, avoid_dates=avoid
             )
             # Alternate putting newer preference earlier vs later in buffer so date beats slot order
-            raw_all = [ch_new, dists[0], ch_old, dists[1]] if sub_idx % 2 == 0 else [dists[0], ch_old, dists[1], ch_new]
+            raw_all = (
+                [ch_new, dists[0], ch_old] + dists[1:]
+                if sub_idx % 2 == 0
+                else [dists[0], ch_old, dists[1], ch_new] + dists[2:]
+            )
             raw_del = _DeletionSpec(
                 delete_user_indices={2: {1}},
                 override_assistant={},
                 forbidden_after_delete=(sc["new_pref"].lower(),),
             )
             chunks_all, req_ids, bridge_ids, del_spec, _ = _finalize_chunk_identities(
-                rng, raw_all, [2], [1, 2], raw_del, alloc_id=_alloc_id
+                rng, raw_all, [2], [1, 2], raw_del
             )
             row = _build_row(
                 row_id=f"syn_tms_spk_{len(items):05d}",
@@ -1607,17 +1630,12 @@ def _build_speaker_pref_items(
 def _build_knowledge_update_items(
     rng: random.Random,
     n_target: int,
-    id_counter: List[int],
+    chunks_per_row: int,
 ) -> List[Tuple[Dict[str, Any], List[_SessionChunk], _DeletionSpec]]:
     """Generate `n_target` out-of-order Knowledge Update rows with `slot_reorder_t0` & `date_swap_t1` twins."""
     items: List[Tuple[Dict[str, Any], List[_SessionChunk], _DeletionSpec]] = []
     pair_idx = 0
     base_epoch = dt.date(2024, 1, 20)
-
-    def _alloc_id() -> int:
-        v = id_counter[0]
-        id_counter[0] += 1
-        return v
 
     while len(items) < n_target:
         tpl = _UPDATE_TEMPLATES[pair_idx % len(_UPDATE_TEMPLATES)]
@@ -1649,17 +1667,17 @@ def _build_knowledge_update_items(
         )
         avoid = {d_old, d_new}
         dists = _make_distractor_chunks(
-            rng, count=2, start_temp_id=10, base_date=d_old, avoid_dates=avoid
+            rng, count=chunks_per_row - 2, start_temp_id=10, base_date=d_old, avoid_dates=avoid
         )
         # Deliberately place NEWER dated session BEFORE OLDER dated session in buffer!
-        raw_base = [ch_new, dists[0], ch_old, dists[1]]
+        raw_base = [ch_new, dists[0], ch_old] + dists[1:]
         raw_del = _DeletionSpec(
             delete_user_indices={2: {1}},
             override_assistant={},
             forbidden_after_delete=(v_new.lower(),),
         )
         chunks_base, req_base, bridge_base, del_spec_base, id_map_base = _finalize_chunk_identities(
-            rng, raw_base, [2], [1, 2], raw_del, alloc_id=_alloc_id
+            rng, raw_base, [2], [1, 2], raw_del
         )
         cid_old, cid_new = id_map_base[1], id_map_base[2]
         q = tpl["question"]
@@ -1688,7 +1706,6 @@ def _build_knowledge_update_items(
                 req_base,
                 bridge_base,
                 del_spec_base,
-                alloc_id=_alloc_id,
                 preserve_session_nums=True,
             )
             row_t0 = _build_row(
@@ -1751,7 +1768,6 @@ def _build_knowledge_update_items(
                 [cid_old],
                 [cid_new, cid_old],
                 raw_del_t1,
-                alloc_id=_alloc_id,
                 preserve_session_nums=True,
             )
             row_t1 = _build_row(
@@ -1777,12 +1793,15 @@ def validate_generated_rows(
     rows: Sequence[Mapping[str, Any]],
     *,
     eval_exclude_hashes: Optional[Set[str]] = None,
+    expected_chunks_per_row: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Fail-closed audit verifying schema, citations, zero-leakage, and 1:1 `(D+, D-)` pairing."""
+    """Fail-closed audit verifying schema, citations, 1-2 digit IDs, uniform chunk count,
+    zero-leakage, and 1:1 `(D+, D-)` pairing."""
     by_family: Dict[str, int] = {}
     d_plus_by_pair: Dict[str, Mapping[str, Any]] = {}
     d_minus_by_pair: Dict[str, Mapping[str, Any]] = {}
     seen_ids: Set[str] = set()
+    chunk_counts_seen: Set[int] = set()
     cite_re = re.compile(r"\[mem:(\d+)\]")
 
     for idx, row in enumerate(rows):
@@ -1819,6 +1838,11 @@ def validate_generated_rows(
         chunks = list(row.get("chunks") or [])
         if not chunks or not doc_txt:
             raise ValueError(f"Row {rid} has empty chunks or doc_txt")
+        chunk_counts_seen.add(len(chunks))
+        if expected_chunks_per_row is not None and len(chunks) != int(expected_chunks_per_row):
+            raise ValueError(
+                f"Row {rid} has {len(chunks)} chunks != expected uniform chunks_per_row={expected_chunks_per_row}"
+            )
 
         chunk_ids = []
         session_nums = []
@@ -1826,7 +1850,12 @@ def validate_generated_rows(
             m = re.match(r"^\[mem:(\d+)\]\s+Session\s+(\d+)\s+\(\d{4}-\d{2}-\d{2}\):\n", str(ch))
             if not m:
                 raise ValueError(f"Row {rid} chunk violates canonical header format: {str(ch)[:80]!r}")
-            chunk_ids.append(int(m.group(1)))
+            cid_i = int(m.group(1))
+            if cid_i < 1 or cid_i > max(CHUNK_ID_POOL_MAX, len(chunks)):
+                raise ValueError(
+                    f"Row {rid} chunk ID {cid_i} outside concise 1..={max(CHUNK_ID_POOL_MAX, len(chunks))} range"
+                )
+            chunk_ids.append(cid_i)
             session_nums.append(int(m.group(2)))
         if len(set(chunk_ids)) != len(chunk_ids):
             raise ValueError(f"Row {rid} has duplicate chunk IDs: {chunk_ids}")
@@ -1836,6 +1865,8 @@ def validate_generated_rows(
         if is_abs:
             if ans != ABSTAIN_GOLD_TEXT:
                 raise ValueError(f"Abstain row {rid} answer {ans!r} != {ABSTAIN_GOLD_TEXT!r}")
+            if not ans.startswith("I cannot determine"):
+                raise ValueError(f"Abstain row {rid} answer must start with Brier-aligned 'I cannot determine': {ans!r}")
             if req_ids:
                 raise ValueError(f"Abstain row {rid} must have empty required_chunk_ids")
         else:
@@ -1861,6 +1892,10 @@ def validate_generated_rows(
             else:
                 raise ValueError(f"Row {rid} has invalid minimal_pair_role={mrole!r}")
 
+    if len(chunk_counts_seen) > 1:
+        raise ValueError(
+            f"Generated dataset must have uniform chunk count across all rows (got {sorted(chunk_counts_seen)})"
+        )
     if set(d_plus_by_pair.keys()) != set(d_minus_by_pair.keys()):
         raise ValueError(
             f"Minimal-deletion (D+, D-) pair mismatch: "
@@ -1886,6 +1921,7 @@ def validate_generated_rows(
         "total_rows": len(rows),
         "by_family": by_family,
         "minimal_pairs": len(d_plus_by_pair),
+        "chunks_per_row": next(iter(chunk_counts_seen)) if chunk_counts_seen else 0,
     }
 
 
@@ -1894,10 +1930,16 @@ def generate_temporal_multisession_rows(
     n_rows: int = 1000,
     seed: int = 20261226,
     eval_exclude_paths: Sequence[Path] = (),
+    chunks_per_row: int = DEFAULT_CHUNKS_PER_ROW,
 ) -> List[Dict[str, Any]]:
     """Deterministically generate `n_rows` commercial-clean synthetic multi-session SFT rows."""
     if n_rows < 20:
         raise ValueError(f"n_rows must be >= 20 to populate all 5 families (got {n_rows})")
+    cpr = int(chunks_per_row)
+    if cpr < MIN_CHUNKS_PER_ROW or cpr > MAX_CHUNKS_PER_ROW:
+        raise ValueError(
+            f"chunks_per_row must be in {MIN_CHUNKS_PER_ROW}..={MAX_CHUNKS_PER_ROW} (got {chunks_per_row})"
+        )
     rng = random.Random(int(seed))
     eval_hashes = _extract_eval_question_hashes(eval_exclude_paths) if eval_exclude_paths else set()
 
@@ -1912,11 +1954,10 @@ def generate_temporal_multisession_rows(
         n_temporal = max(1, n_temporal - deficit)
         n_ku = n_rows - n_temporal - n_counting - n_speaker_pref - n_abstain
 
-    id_counter = [700_000]
-    temp_items = _build_temporal_items(rng, n_temporal, id_counter)
-    cnt_items = _build_counting_items(rng, n_counting, id_counter)
-    spk_items = _build_speaker_pref_items(rng, n_speaker_pref, id_counter)
-    ku_items = _build_knowledge_update_items(rng, n_ku, id_counter)
+    temp_items = _build_temporal_items(rng, n_temporal, cpr)
+    cnt_items = _build_counting_items(rng, n_counting, cpr)
+    spk_items = _build_speaker_pref_items(rng, n_speaker_pref, cpr)
+    ku_items = _build_knowledge_update_items(rng, n_ku, cpr)
 
     pos_groups = [temp_items, cnt_items, spk_items, ku_items]
     total_pos = sum(len(g) for g in pos_groups)
@@ -1978,7 +2019,7 @@ def generate_temporal_multisession_rows(
     all_rows.extend(abstain_rows)
     rng.shuffle(all_rows)
 
-    validate_generated_rows(all_rows, eval_exclude_hashes=eval_hashes)
+    validate_generated_rows(all_rows, eval_exclude_hashes=eval_hashes, expected_chunks_per_row=cpr)
     return all_rows
 
 
@@ -1993,6 +2034,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--n-rows", type=int, default=1000, help="Total rows to generate (default 1000)")
     ap.add_argument("--seed", type=int, default=20261226, help="Deterministic PRNG seed")
     ap.add_argument(
+        "--chunks-per-row",
+        type=int,
+        default=DEFAULT_CHUNKS_PER_ROW,
+        help=f"Uniform chunk count across every positive & abstention row in {MIN_CHUNKS_PER_ROW}..={MAX_CHUNKS_PER_ROW} (default {DEFAULT_CHUNKS_PER_ROW})",
+    )
+    ap.add_argument(
         "--eval-exclude",
         action="append",
         default=[],
@@ -2005,8 +2052,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         n_rows=int(args.n_rows),
         seed=int(args.seed),
         eval_exclude_paths=exclude_paths,
+        chunks_per_row=int(args.chunks_per_row),
     )
-    summary = validate_generated_rows(rows)
+    summary = validate_generated_rows(rows, expected_chunks_per_row=int(args.chunks_per_row))
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf-8") as fh:
@@ -2014,7 +2062,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     print(
         f"Wrote {summary['total_rows']} synthetic temporal/multi-session rows -> {out_path} "
-        f"(families={summary['by_family']}, minimal_pairs={summary['minimal_pairs']})"
+        f"(chunks_per_row={summary['chunks_per_row']}, families={summary['by_family']}, "
+        f"minimal_pairs={summary['minimal_pairs']})"
     )
     return 0
 

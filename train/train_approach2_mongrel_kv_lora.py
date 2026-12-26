@@ -253,8 +253,43 @@ def canonicalize_concise_answer_target(answer: str) -> Tuple[str, bool]:
     return answer, False
 
 
-def _extract_from_sft_row(row: Dict[str, Any]) -> Optional[Dict[str, str]]:
-    """Extract `(question, doc_txt, answer)` using protocol-aware `<mem_result>` span parsing (P1-09)."""
+def _format_standalone_chunks_as_doc_txt(chunks: Sequence[Any]) -> str:
+    """Convert standalone `chunks` list (strings or `{id, text/content}` dicts) into canonical `<mem_result>`."""
+    blocks: List[str] = []
+    for idx, ch in enumerate(chunks, start=1):
+        if isinstance(ch, str):
+            s = ch.strip()
+            if not s:
+                continue
+            m = re.match(r"^\[mem:(\d+)([^\]]*)\]\s*(.*)$", s, re.S)
+            if m is not None:
+                cid, attrs, body = m.group(1), m.group(2), m.group(3).strip()
+                if re.search(rf"\[/mem:{re.escape(cid)}\]\s*$", body):
+                    blocks.append(s)
+                else:
+                    blocks.append(f"[mem:{cid}{attrs}]\n{body}\n[/mem:{cid}]")
+            else:
+                blocks.append(f"[mem:{idx}]\n{s}\n[/mem:{idx}]")
+        elif isinstance(ch, Mapping):
+            cid = str(ch.get("id") or ch.get("chunk_id") or idx).strip() or str(idx)
+            body = str(ch.get("text") or ch.get("content") or "").strip()
+            if body:
+                blocks.append(f"[mem:{cid}]\n{body}\n[/mem:{cid}]")
+    if not blocks:
+        return ""
+    return (
+        f'<mem_result op="query" mode="hybrid" count="{len(blocks)}">\n'
+        + "\n".join(blocks)
+        + "\n</mem_result>"
+    )
+
+
+def _extract_from_sft_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Extract `(question, doc_txt, answer)` from chat (`messages`), `prompt`/`response`,
+    or standalone `{question/query, doc_txt/chunks, answer}` rows (`P1-09` + Batch 5 `P0-1`).
+    """
+    if not isinstance(row, Mapping):
+        return None
     user_txt = ""
     asst_txt = ""
     msgs = row.get("messages")
@@ -273,52 +308,73 @@ def _extract_from_sft_row(row: Dict[str, Any]) -> Optional[Dict[str, str]]:
         asst_txt = str(row.get("response") or row.get("assistant") or "")
 
     user_txt = user_txt.strip()
-    if not user_txt or not asst_txt:
-        return None
-
-    spans = find_mem_result_char_spans(asst_txt)
-    if spans:
-        doc_parts: List[str] = []
-        last_end = 0
-        for s_start, s_end in spans:
-            block = asst_txt[s_start:s_end]
-            stripped = block.rstrip()
-            # Reject truncated/unclosed `<mem_result>` tails so raw evidence is never supervised.
-            is_paired = stripped.lower().endswith("</mem_result>")
-            is_self_closing = stripped.endswith("/>")
-            if not (is_paired or is_self_closing):
+    if user_txt and asst_txt:
+        spans = find_mem_result_char_spans(asst_txt)
+        if spans:
+            doc_parts: List[str] = []
+            last_end = 0
+            for s_start, s_end in spans:
+                block = asst_txt[s_start:s_end]
+                stripped = block.rstrip()
+                # Reject truncated/unclosed `<mem_result>` tails so raw evidence is never supervised.
+                is_paired = stripped.lower().endswith("</mem_result>")
+                is_self_closing = stripped.endswith("/>")
+                if not (is_paired or is_self_closing):
+                    return None
+                last_end = max(last_end, s_end)
+                if is_paired:
+                    open_end = block.find(">")
+                    header = block[: open_end + 1] if open_end >= 0 else block
+                    op_m = MEM_RESULT_OP_RE.search(header)
+                    op_val = op_m.group(1).lower() if op_m else "query"
+                    if op_val == "query":
+                        doc_parts.append(stripped)
+            doc_txt = "\n".join(doc_parts)
+            tail = asst_txt[last_end:]
+            answer = _strip_control_spans(tail)
+        else:
+            if "<mem_result" in asst_txt.lower():
                 return None
-            last_end = max(last_end, s_end)
-            if is_paired:
-                open_end = block.find(">")
-                header = block[: open_end + 1] if open_end >= 0 else block
-                op_m = MEM_RESULT_OP_RE.search(header)
-                op_val = op_m.group(1).lower() if op_m else "query"
-                if op_val == "query":
-                    doc_parts.append(stripped)
-        doc_txt = "\n".join(doc_parts)
-        tail = asst_txt[last_end:]
-        answer = _strip_control_spans(tail)
-    else:
-        if "<mem_result" in asst_txt.lower():
+            doc_txt = ""
+            answer = _strip_control_spans(asst_txt)
+        if not answer:
             return None
-        doc_txt = ""
-        answer = _strip_control_spans(asst_txt)
+        ex_out: Dict[str, Any] = {
+            "question": user_txt,
+            "doc_txt": doc_txt,
+            "answer": answer,
+            "source": str(row.get("source") or "sft").strip() or "sft",
+        }
+        return _preserve_w20_example_metadata(row, ex_out)
 
-    if not answer:
+    # Standalone `{question/query, doc_txt/chunks, answer}` schema (e.g. multidoc_conflict_sft, syn_tms).
+    q_standalone = str(row.get("question") or row.get("query") or "").strip()
+    a_raw = str(row.get("answer") or "").strip()
+    d_raw = row.get("doc_txt")
+    if isinstance(d_raw, str) and d_raw.strip():
+        doc_standalone = d_raw.strip()
+    elif isinstance(row.get("chunks"), list) and row.get("chunks"):
+        doc_standalone = _format_standalone_chunks_as_doc_txt(row["chunks"])
+    else:
+        doc_standalone = ""
+    if not (q_standalone and a_raw and doc_standalone):
         return None
-
-    ex_out: Dict[str, Any] = {
-        "question": user_txt,
-        "doc_txt": doc_txt,
-        "answer": answer,
-        "source": "sft",
+    if "<mem_result" in a_raw.lower():
+        return None
+    ans_standalone = _strip_control_spans(a_raw)
+    if not ans_standalone:
+        return None
+    ex_standalone: Dict[str, Any] = {
+        "question": q_standalone,
+        "doc_txt": doc_standalone,
+        "answer": ans_standalone,
+        "source": str(row.get("source") or "sft").strip() or "sft",
     }
-    return _preserve_w20_example_metadata(row, ex_out)
+    return _preserve_w20_example_metadata(row, ex_standalone)
 
 
 def _preserve_w20_example_metadata(row: Mapping[str, Any], ex: Dict[str, Any]) -> Dict[str, Any]:
-    """Preserve validated W20 Levers #4/#5 metadata through SFT ingestion paths (P1-06)."""
+    """Preserve validated W20 + Batch 5 source/domain/support metadata through SFT ingestion paths."""
     meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
     for src in (meta, row):
         raw_bridge = src.get("bridge_doc_ids")
@@ -326,6 +382,23 @@ def _preserve_w20_example_metadata(row: Mapping[str, Any], ex: Dict[str, Any]) -
             cleaned = [str(x).strip() for x in raw_bridge if str(x).strip()]
             if cleaned:
                 ex["bridge_doc_ids"] = cleaned
+        raw_req = src.get("required_chunk_ids")
+        if isinstance(raw_req, (list, tuple)):
+            ex["required_chunk_ids"] = [str(x).strip() for x in raw_req if str(x).strip()]
+        for skey in (
+            "id",
+            "source",
+            "domain",
+            "family",
+            "subkind",
+            "minimal_pair_id",
+            "minimal_pair_role",
+            "twin_pair_id",
+            "twin_role",
+        ):
+            val = src.get(skey)
+            if isinstance(val, str) and val.strip():
+                ex[skey] = val.strip()
         for bkey in ("is_hard_positive", "sparse_needle", "is_abstain", "abstain"):
             if bkey in src and isinstance(src.get(bkey), bool):
                 ex[bkey] = bool(src.get(bkey))
@@ -620,9 +693,14 @@ def build_mongrel_kv_sft_examples(
     sft_rows: List[Dict[str, str]] = []
     concise_applied = 0
     for p in sft_paths:
+        if not p.is_file():
+            raise FileNotFoundError(f"SFT file does not exist: {p}")
+        file_rows = 0
         for row in iter_jsonl(p):
             ex = _extract_from_sft_row(row)
             if ex is not None:
+                file_rows += 1
+                ex.setdefault("source_file", p.stem)
                 if concise_answer_targets:
                     new_ans, changed = canonicalize_concise_answer_target(ex["answer"])
                     if changed:
@@ -632,6 +710,8 @@ def build_mongrel_kv_sft_examples(
                             sft_rows.append(dict(ex))
                         continue
                 sft_rows.append(ex)
+        if file_rows == 0:
+            raise ValueError(f"SFT file yielded zero usable rows: {p}")
     extra_loaded = 0
     extra_used = 0
     if extra_sft_paths:
@@ -641,18 +721,12 @@ def build_mongrel_kv_sft_examples(
             file_rows = 0
             for row in iter_jsonl(ep):
                 ex = _extract_from_sft_row(row)
-                if ex is None and isinstance(row, dict):
-                    q = str(row.get("question", "")).strip()
-                    a = str(row.get("answer", "")).strip()
-                    d = str(row.get("doc_txt", "")).strip()
-                    src = str(row.get("source", "extra_sft")).strip() or "extra_sft"
-                    if q and a and d:
-                        ex = _preserve_w20_example_metadata(
-                            row, {"question": q, "doc_txt": d, "answer": a, "source": src}
-                        )
                 if ex is not None:
                     file_rows += 1
                     extra_loaded += 1
+                    if ex.get("source") == "sft":
+                        ex["source"] = "extra_sft"
+                    ex.setdefault("source_file", ep.stem)
                     if concise_answer_targets:
                         new_ans, changed = canonicalize_concise_answer_target(ex["answer"])
                         if changed:
@@ -5968,12 +6042,14 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             distractor_dropout_applied += 1
                             distractor_blocks_dropped += n_dropped
                     did_pad = False
-                    # P1 guard (#739): NEVER pad abstention rows with random answer-bearing distractors!
+                    # P1 guard (#739) + Batch 5 (#933): NEVER pad abstention rows or controlled
+                    # synthetic_temporal_multisession (D+, D-) rows asymmetrically!
                     if (
                         u_shape_pad_distractors_to > 0
                         and train_distractor_pool
                         and not is_abstain_ex_pre
                         and not str(ex.get("source") or "").startswith("cf:")
+                        and str(ex.get("domain") or "") != "synthetic_temporal_multisession"
                         and p10b_rng.random() < u_shape_pad_prob
                     ):
                         padded_doc, n_pad_blks, did_pad = pad_doc_with_train_distractors(
@@ -6540,7 +6616,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         valid_chunk_ids=priv_valid_ids,
                         exclude_cite_prefix=True,
                         temp=teacher_kl_temp,
-                        copied_symbols=ex.get("copied_symbols") or (),
+                        copied_symbols=copied_syms,
                         symbol_loss_weight=float(args.symbol_loss_weight),
                         share_ce_weight_denom=True,
                         exclude_eos_ids=eos_ids,
