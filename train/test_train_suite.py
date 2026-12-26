@@ -22073,14 +22073,22 @@ class TestIncrementF1CodexR4Fixes(unittest.TestCase):
         self.assertLess(mrep_res["max_delta_rel_frobenius_err"], 1e-5)
         self.assertEqual(int(mt_res[f"{k_g3}.lora_A.weight"].shape[0]), 6)
 
-        # 11. #755 P2: gate_kl_evidence_only=True with NO valid chunks MUST skip gate term (0.0).
+        # 11. #755 P2: gate_kl_evidence_only=True with NO valid chunks MUST skip gate term (None).
         s_att = {5: (torch.tensor([[[[3.0, 0.0, 0.0, 0.0]]]]), torch.ones(1, 1, 1, 4, dtype=torch.bool))}
         t_att = {5: (torch.tensor([[[[0.0, 0.0, 0.0, 0.0]]]]), torch.ones(1, 1, 1, 4, dtype=torch.bool))}
-        g_loss, g_val, g_m = lora.compute_w20_attention_distill_loss(
-            torch, s_att, t_att, [5], d_len=2, chunk_spans=[], gate_kl_weight=2.0, gate_kl_evidence_only=True
+        g_loss, g_val, g_pair = lora.compute_decomposed_memory_attn_loss(
+            torch,
+            s_att,
+            t_att,
+            [5],
+            doc_len=2,
+            gate_kl_weight=2.0,
+            chunk_slot_intervals=[],
+            gate_kl_evidence_only=True,
         )
         self.assertIsNone(g_loss)
-        self.assertEqual(g_m["gate_kl"], 0.0)
+        self.assertIsNone(g_val)
+        self.assertIsNone(g_pair)
 
 
 class TestHotfix756PureStdlib(unittest.TestCase):
