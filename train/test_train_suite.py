@@ -19465,5 +19465,598 @@ class TestIncrementDFeatures(unittest.TestCase):
         self.assertEqual(json.loads(json.dumps(serialized)), {"5": "8/4", "11": "8/4", "17": "8/4", "23": 8})
 
 
+class TestIncrementEFeatures(unittest.TestCase):
+    """Increment E (`#611` + `#610`): Official LongMemEval-S LLM Judge + `_abs` audit,
+    public external n=500 multi-benchmark harness (`eval_external_public_suite.py`),
+    strictly held-out expanded eval split builder (`build_locked_expanded_eval.py`),
+    and `transformers >= 5.24` `NemotronH` `LinearAttentionLayer` dict-slot compatibility."""
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_nemotron_h_transformers_524_dict_cache_compat_and_vjp_parity(self) -> None:
+        import torch
+        import hybrid_state_vjp as hsv
+
+        class _DictLinearLayer524:
+            """Faithful mirror of `transformers >= 5.24` `LinearAttentionLayer`."""
+
+            def __init__(self) -> None:
+                self.conv_states: Dict[int, torch.Tensor] = {}
+                self.recurrent_states: Dict[int, torch.Tensor] = {}
+                self.is_conv_states_initialized: Dict[int, bool] = {}
+                self.is_recurrent_states_initialized: Dict[int, bool] = {}
+                self.has_previous_state: Dict[int, bool] = {}
+                self.conv_kernel_size: Dict[int, int] = {}
+                self.cumulative_length_linear = torch.tensor(0, dtype=torch.long)
+                self.record_past = False
+                self.dtype = None
+                self.device = None
+                self.batch_size = 0
+
+            def update_conv_state(self, conv_states: torch.Tensor, state_idx: int = 0, conv_kernel_size: Optional[int] = None, **kwargs: Any) -> torch.Tensor:
+                # Stock 5.24 uses in-place `.copy_()` which crashes on requires_grad leaves!
+                self.conv_states[state_idx].copy_(conv_states)
+                return self.conv_states[state_idx]
+
+            def update_recurrent_state(self, recurrent_states: torch.Tensor, state_idx: int = 0, **kwargs: Any) -> torch.Tensor:
+                self.recurrent_states[state_idx].copy_(recurrent_states)
+                return self.recurrent_states[state_idx]
+
+        class _AttnLayer524:
+            def __init__(self) -> None:
+                self.keys: Optional[torch.Tensor] = None
+                self.values: Optional[torch.Tensor] = None
+                self.is_initialized = False
+                self.dtype = None
+                self.device = None
+
+        class _Cache524:
+            def __init__(self) -> None:
+                self.layers = [_DictLinearLayer524(), _AttnLayer524()]
+
+            def has_previous_state(self, layer_idx: int) -> bool:
+                cl = self.layers[layer_idx]
+                hp = getattr(cl, "has_previous_state", False)
+                return bool(hp.get(0, False)) if isinstance(hp, dict) else bool(hp)
+
+        spec = hsv.HybridArchitectureSpec(
+            family="cascade3",
+            model_types=("nemotron_h",),
+            num_hidden_layers=2,
+            attention_layer_indices=(1,),
+            recurrent_layer_indices=(0,),
+            recurrent_kind="mamba2",
+            kv_heads=2,
+            head_dim=8,
+            rope_dim=0,
+        )
+
+        # 1. Capture from populated 5.24 dict-mode cache
+        c_src = _Cache524()
+        c_src.layers[0].conv_states[0] = torch.randn(1, 6, 4)
+        c_src.layers[0].recurrent_states[0] = torch.randn(1, 2, 4, 4)
+        c_src.layers[0].is_conv_states_initialized[0] = True
+        c_src.layers[0].is_recurrent_states_initialized[0] = True
+        c_src.layers[0].has_previous_state[0] = True
+        c_src.layers[0].conv_kernel_size[0] = 4
+        c_src.layers[1].keys = torch.randn(1, 2, 5, 8)
+        c_src.layers[1].values = torch.randn(1, 2, 5, 8)
+        c_src.layers[1].is_initialized = True
+
+        snap = hsv.capture_nemotron_h_cache_snapshot(c_src, spec=spec, n_pos=5, clone_tensors=True)
+        self.assertIn(0, snap.recurrent_states)
+        self.assertIn(0, snap.conv_states)
+        self.assertIn(1, snap.attn_kv)
+
+        # 2. Restore grad-requiring Pass-1 leaves into fresh 5.24 dict-mode cache
+        ctrl = hsv.HybridStateVjpController("cascade3", spec=spec)
+        staged = ctrl.stage_for_qa_pass(snap)
+        c_dst = _Cache524()
+        hsv.restore_nemotron_h_cache_from_snapshot(staged, c_dst, spec=spec, preserve_autograd=True)
+
+        self.assertIsInstance(c_dst.layers[0].conv_states, dict)
+        self.assertIsInstance(c_dst.layers[0].recurrent_states, dict)
+        self.assertTrue(c_dst.layers[0].is_conv_states_initialized[0])
+        self.assertTrue(c_dst.layers[0].is_recurrent_states_initialized[0])
+        self.assertTrue(c_dst.layers[0].has_previous_state[0])
+        self.assertEqual(c_dst.layers[0].conv_kernel_size[0], 4)
+        self.assertEqual(int(c_dst.layers[0].cumulative_length_linear.item()), 5)
+        self.assertTrue(callable(c_dst.has_previous_state))
+        self.assertTrue(c_dst.has_previous_state(0))
+        self.assertTrue(c_dst.layers[1].is_initialized)
+
+        # 3. Continuation update_conv_state MUST return full_conv_states (len = 4 + 3 = 7, NOT truncated!)
+        #    while caching trailing k_sz=4 window out-of-place and keeping autograd live into restored leaf!
+        new_x = torch.randn(1, 6, 3, requires_grad=True)
+        full_out = c_dst.layers[0].update_conv_state(new_x, state_idx=0)
+        self.assertEqual(tuple(full_out.shape), (1, 6, 7))
+        self.assertEqual(tuple(c_dst.layers[0].conv_states[0].shape), (1, 6, 4))
+        self.assertEqual(int(c_dst.layers[0].cumulative_length_linear.item()), 8)
+        expected_full = torch.cat([c_src.layers[0].conv_states[0], new_x.detach()], dim=-1)
+        self.assertLess(float((full_out.detach() - expected_full).abs().max().item()), 1e-6)
+
+        new_ssm = c_dst.layers[0].recurrent_states[0] * 1.5
+        ssm_out = c_dst.layers[0].update_recurrent_state(new_ssm, state_idx=0)
+        loss = full_out.pow(2).sum() + ssm_out.pow(2).sum() + c_dst.layers[1].keys.pow(2).sum() + c_dst.layers[1].values.pow(2).sum()
+        loss.backward()
+        grads = ctrl.consume_state_grads(require_all_grads=True)
+        self.assertEqual(len(grads), 4)
+        # Verify exact analytic grad into restored conv leaf: d/d(leaf) sum(leaf^2) = 2 * leaf
+        self.assertLess(
+            float((grads["conv:0"] - 2.0 * c_src.layers[0].conv_states[0]).abs().max().item()),
+            1e-6,
+        )
+
+        # 4. Prefill with T < conv_kernel_size pads left to k_sz cleanly on 5.24 dict cache
+        c_pre = hsv.make_nemotron_h_autograd_safe_cache(_Cache524())
+        short_in = torch.randn(1, 6, 2, requires_grad=True)
+        pre_out = c_pre.layers[0].update_conv_state(short_in, state_idx=0, conv_kernel_size=4)
+        self.assertEqual(tuple(pre_out.shape), (1, 6, 4))
+        self.assertEqual(tuple(c_pre.layers[0].conv_states[0].shape), (1, 6, 4))
+        self.assertEqual(float(pre_out[..., :2].abs().max().item()), 0.0)
+
+    def test_longmemeval_official_wu2025_judge_mcnemar_and_abs_audit(self) -> None:
+        import http.server
+        import threading
+        import eval_longmemeval_s as lme
+
+        # 1. Expanded _ABSTAIN_RE catches real natural-language refusals without false positives
+        self.assertTrue(lme.is_abstention_prediction("That detail was never mentioned in our sessions."))
+        self.assertTrue(lme.is_abstention_prediction("I don't have any information about your favorite restaurant."))
+        self.assertTrue(lme.is_abstention_prediction("Insufficient evidence in the provided context."))
+        self.assertTrue(lme.is_abstention_prediction("I couldn't find any mention of that date."))
+        self.assertFalse(lme.is_abstention_prediction("The author is unknown to the speaker, named Bob."))
+        self.assertFalse(lme.is_abstention_prediction("No record label was named; it was self-released."))
+
+        # 2. All 6 official Wu et al. (ICLR 2025) categories + _abs abstention prompts
+        for qt in lme.OFFICIAL_LONGMEMEVAL_QUESTION_TYPES:
+            p = lme.build_official_longmemeval_judge_prompt(qt, "Q?", "Gold", "Resp", abstention=False)
+            self.assertIn("Answer yes or no only.", p)
+            if qt == "temporal-reasoning":
+                self.assertIn("off-by-one", p)
+            elif qt == "knowledge-update":
+                self.assertIn("updated answer", p)
+            elif qt == "single-session-preference":
+                self.assertIn("Rubric:", p)
+        p_abs = lme.build_official_longmemeval_judge_prompt("single-session-user", "Q?", "Exp", "Resp", abstention=True)
+        self.assertIn("unanswerable", p_abs)
+        self.assertIn("Explanation:", p_abs)
+        with self.assertRaises(ValueError):
+            lme.build_official_longmemeval_judge_prompt("invalid-category", "Q?", "G", "R")
+
+        # 3. Verdict parser (incl. P1-2a unclosed `<think>` guard) & P1-2b multi-EOS pad_token_id & McNemar
+        self.assertTrue(lme.parse_official_longmemeval_judge_verdict("Yes"))
+        self.assertTrue(lme.parse_official_longmemeval_judge_verdict("<think>checking...</think>\nYes."))
+        self.assertFalse(lme.parse_official_longmemeval_judge_verdict("<think>Wait, could the answer be yes"))
+        self.assertFalse(lme.parse_official_longmemeval_judge_verdict("No"))
+        self.assertFalse(lme.parse_official_longmemeval_judge_verdict("No, it is not yes."))
+        import types as _types
+        self.assertEqual(lme._resolve_single_pad_token_id(_types.SimpleNamespace(pad_token_id=None, eos_token_id=[1, 106])), 1)
+        self.assertEqual(lme._resolve_single_pad_token_id(_types.SimpleNamespace(pad_token_id=0, eos_token_id=[1, 106])), 0)
+        self.assertEqual(lme.compute_mcnemar_exact_p(0, 0), 1.0)
+        self.assertAlmostEqual(lme.compute_mcnemar_exact_p(6, 0), 2.0 / 64.0, places=5)
+        self.assertEqual(lme.compute_mcnemar_exact_p(5, 5), 1.0)
+        self.assertGreaterEqual(lme.compute_mcnemar_exact_p(500, 450), 0.0)
+        self.assertLessEqual(lme.compute_mcnemar_exact_p(500, 450), 1.0)
+
+        # 4. Summary abstention P/R/F1, avg_answer_tokens, and abstention_audit
+        sample_rows = [
+            {
+                "question_id": "q1",
+                "question_type": "single-session-user",
+                "is_abstention": False,
+                "arms": {
+                    "prompt_text_rag": {
+                        "pred": "Seattle",
+                        "raw_pred": "Seattle",
+                        "score": lme.score_longmemeval_prediction("Seattle", "Seattle", is_abstention_item=False),
+                    }
+                },
+            },
+            {
+                "question_id": "q2_abs",
+                "question_type": "single-session-user",
+                "is_abstention": True,
+                "arms": {
+                    "prompt_text_rag": {
+                        "pred": "That was never mentioned in our conversations.",
+                        "raw_pred": "That was never mentioned in our conversations.",
+                        "score": lme.score_longmemeval_prediction(
+                            "That was never mentioned in our conversations.", "N/A", is_abstention_item=True
+                        ),
+                    }
+                },
+            },
+            {
+                "question_id": "q3_abs",
+                "question_type": "multi-session",
+                "is_abstention": True,
+                "arms": {
+                    "prompt_text_rag": {
+                        "pred": "Sorry, it is unclear from your notes.",
+                        "raw_pred": "Sorry, it is unclear from your notes.",
+                        "score": lme.score_longmemeval_prediction(
+                            "Sorry, it is unclear from your notes.", "N/A", is_abstention_item=True
+                        ),
+                    }
+                },
+            },
+        ]
+        summ = lme.summarize_longmemeval_traces(sample_rows, ["prompt_text_rag"], n_boot=50)
+        a_rag = summ["arms"]["prompt_text_rag"]
+        self.assertAlmostEqual(a_rag["abstain_recall"], 0.5, places=4)
+        self.assertAlmostEqual(a_rag["abstain_precision"], 1.0, places=4)
+        self.assertAlmostEqual(a_rag["abstain_f1"], 2.0 / 3.0, places=4)
+        self.assertEqual(a_rag["false_abstention_rate"], 0.0)
+        self.assertGreater(a_rag["avg_answer_tokens"], 0.0)
+        self.assertEqual(a_rag["abstention_audit"]["missed_with_soft_hedge"], 1)
+        self.assertEqual(a_rag["abstention_audit"]["sample_missed_qids"], ["q3_abs"])
+
+        # 5. End-to-end offline --judge-predictions over TWO same-basename files in different dirs
+        #    via a live local mock OpenAI-compatible HTTP server!
+        class _MockJudgeHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                prompt = payload["messages"][0]["content"]
+                resp_part = prompt.split("Model Response:", 1)[-1]
+                # Return "Yes" if model response contains "Seattle" or "never mentioned"
+                verdict = "Yes" if ("Seattle" in resp_part or "never mentioned" in resp_part) else "No"
+                body = json.dumps({"choices": [{"message": {"content": verdict}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _MockJudgeHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                d_a = Path(td) / "run_w19f"
+                d_b = Path(td) / "run_clean_rag"
+                d_a.mkdir()
+                d_b.mkdir()
+                fa = d_a / "longmemeval_s_traces.jsonl"
+                fb = d_b / "longmemeval_s_traces.jsonl"
+                fa.write_text(
+                    "\n".join(
+                        [
+                            json.dumps({"question_id": "q1", "question_type": "single-session-user", "question": "Where did I move?", "gold_answer": "Seattle", "is_abstention": False, "arms": {"mongrel_kv_l23q8_restq4": {"pred": "Seattle"}}}),
+                            json.dumps({"question_id": "q2_abs", "question_type": "single-session-user", "question": "What is my cat's name?", "gold_answer": "Not mentioned", "is_abstention": True, "arms": {"mongrel_kv_l23q8_restq4": {"pred": "That was never mentioned."}}}),
+                        ]
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                fb.write_text(
+                    "\n".join(
+                        [
+                            json.dumps({"question_id": "q1", "question_type": "single-session-user", "question": "Where did I move?", "gold_answer": "Seattle", "is_abstention": False, "arms": {"prompt_text_rag": {"pred": "Portland"}}}),
+                            json.dumps({"question_id": "q2_abs", "question_type": "single-session-user", "question": "What is my cat's name?", "gold_answer": "Not mentioned", "is_abstention": True, "arms": {"prompt_text_rag": {"pred": "Whiskers"}}}),
+                        ]
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                backend = lme.OpenAICompatibleJudgeBackend(
+                    f"http://127.0.0.1:{port}/v1", "mock-judge-35b"
+                )
+                j_out = Path(td) / "judge_out"
+                j_rep = lme.run_offline_judge_predictions(
+                    [fa, fb],
+                    judge_fn=backend,
+                    baseline_arm="prompt_text_rag",
+                    n_boot=200,
+                    seed=42,
+                    output_dir=j_out,
+                )
+                self.assertEqual(len(j_rep["arms"]), 2)
+                self.assertIn("run_w19f/longmemeval_s_traces::mongrel_kv_l23q8_restq4", j_rep["arms"])
+                self.assertIn("run_clean_rag/longmemeval_s_traces::prompt_text_rag", j_rep["arms"])
+                w19_m = j_rep["arms"]["run_w19f/longmemeval_s_traces::mongrel_kv_l23q8_restq4"]
+                rag_m = j_rep["arms"]["run_clean_rag/longmemeval_s_traces::prompt_text_rag"]
+                self.assertEqual(w19_m["judge_accuracy_overall"], 1.0)
+                self.assertEqual(rag_m["judge_accuracy_overall"], 0.0)
+                cmp_k = next(iter(j_rep["paired_comparisons"].keys()))
+                self.assertEqual(j_rep["paired_comparisons"][cmp_k]["overall"]["mcnemar_b_a_wins"], 2)
+                self.assertEqual(j_rep["paired_comparisons"][cmp_k]["overall"]["mcnemar_c_b_wins"], 0)
+                self.assertTrue((j_out / "longmemeval_judge_report.json").is_file())
+                # P2-2: Ambiguous suffix baseline across 2 files sharing the same arm fails closed!
+                fc = d_a / "dup_rag.jsonl"
+                fc.write_text(fb.read_text(encoding="utf-8"), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Ambiguous"):
+                    lme.run_offline_judge_predictions(
+                        [fb, fc],
+                        judge_fn=backend,
+                        baseline_arm="prompt_text_rag",
+                        n_boot=20,
+                        seed=42,
+                    )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_external_public_suite_manifest_scoring_bootstrap_and_strict_promotion(self) -> None:
+        import eval_external_public_suite as ext
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. HotpotQA deterministic manifest (order-independent under shuffled input!)
+            hp_raw = [
+                {
+                    "id": f"hp_{i}",
+                    "question": f"Which city hosts tower {i}?",
+                    "answer": f"City{i}",
+                    "type": "bridge" if i % 2 == 0 else "comparison",
+                    "level": "hard" if i % 3 == 0 else "medium",
+                    "supporting_facts": {"title": [f"Tower_{i}"], "sent_id": [0]},
+                    "context": {
+                        "title": [f"Tower_{i}", f"Noise_{i}"],
+                        "sentences": [[f"Tower {i} stands in City{i}."], ["Unrelated filler sentence."]],
+                    },
+                }
+                for i in range(12)
+            ]
+            hp_in_a = Path(td) / "hp_a.json"
+            hp_in_b = Path(td) / "hp_b.json"
+            hp_in_a.write_text(json.dumps(hp_raw), encoding="utf-8")
+            hp_in_b.write_text(json.dumps(list(reversed(hp_raw))), encoding="utf-8")
+            m_a = ext.build_external_manifest("hotpotqa", Path(td) / "hp_m_a.jsonl", n_examples=6, seed=42, input_path=hp_in_a)
+            m_b = ext.build_external_manifest("hotpotqa", Path(td) / "hp_m_b.jsonl", n_examples=6, seed=42, input_path=hp_in_b)
+            self.assertEqual(m_a["manifest_sha256"], m_b["manifest_sha256"])
+            self.assertEqual(m_a["n_selected"], 6)
+
+            # 2. 2WikiMultiHopQA + LoCoMo (incl. Cat 5 adversarial trap leak check) + LongBench
+            wiki_in = Path(td) / "wiki.jsonl"
+            wiki_in.write_text(
+                json.dumps({
+                    "_id": "w1",
+                    "question": "Who directed the sequel to Alpha?",
+                    "answer": "Jane Doe",
+                    "type": "compositional",
+                    "context": [["Alpha", ["Alpha was followed by Beta."]], ["Beta", ["Beta was directed by Jane Doe."]]],
+                    "supporting_facts": [["Alpha", 0], ["Beta", 0]],
+                }) + "\n",
+                encoding="utf-8",
+            )
+            wm = ext.build_external_manifest("2wikimultihopqa", Path(td) / "wiki_m.jsonl", n_examples=5, seed=42, input_path=wiki_in)
+            self.assertEqual(wm["n_selected"], 1)
+
+            loc_in = Path(td) / "locomo.json"
+            loc_in.write_text(
+                json.dumps([
+                    {
+                        "sample_id": "conv0",
+                        "conversation": {
+                            "session_1_date_time": "2024-01-01",
+                            "session_1": [{"speaker": "Alice", "text": "I adopted a beagle named Milo."}],
+                        },
+                        "qa": [
+                            {"question": "What breed is Alice's dog?", "answer": "beagle", "category": 4},
+                            {"question": "What color is Alice's car?", "adversarial_answer": "red sedan", "category": 5},
+                        ],
+                    }
+                ]),
+                encoding="utf-8",
+            )
+            lm = ext.build_external_manifest("locomo", Path(td) / "loc_m.jsonl", n_examples=5, seed=42, input_path=loc_in)
+            self.assertEqual(lm["n_selected"], 2)
+            self.assertEqual(lm["n_abstention"], 1)
+
+            sc_trap_leak = ext.score_external_prediction(
+                "Alice drives a red sedan.", "red sedan", is_abstention_item=True, adversarial_answer="red sedan"
+            )
+            self.assertEqual(sc_trap_leak["abstain_recall"], 0.0)
+            self.assertTrue(sc_trap_leak["trap_leaked"])
+            sc_clean_abs = ext.score_external_prediction(
+                "That was never mentioned in the conversation.", "red sedan", is_abstention_item=True, adversarial_answer="red sedan"
+            )
+            self.assertEqual(sc_clean_abs["abstain_recall"], 1.0)
+
+            # 3. Strict promotion + avg_answer_tokens + length_ratio_vs_rag + McNemar over n=220 rows
+            synth_rows = []
+            for i in range(220):
+                synth_rows.append(
+                    {
+                        "question_id": f"q_{i}",
+                        "question_type": "bridge" if i % 2 == 0 else "comparison",
+                        "is_abstention": False,
+                        "has_gold_context_labels": True,
+                        "retrieval_gold_hit": True,
+                        "arms": {
+                            "mem_off": {
+                                "pred": "wrong",
+                                "kv_build_ms": 0.0,
+                                "decode_ms": 10.0,
+                                "total_cold_ms": 10.0,
+                                "score": ext.score_external_prediction("wrong", "City42"),
+                            },
+                            "prompt_text_rag": {
+                                "pred": "City42" if i < 160 else "wrong answer text",
+                                "kv_build_ms": 0.0,
+                                "decode_ms": 50.0,
+                                "total_cold_ms": 50.0,
+                                "score": ext.score_external_prediction(
+                                    "City42" if i < 160 else "wrong answer text", "City42"
+                                ),
+                            },
+                            "mongrel_kv_l23q8_restq4": {
+                                "pred": "City42" if i < 180 else "wrong",
+                                "kv_build_ms": 20.0,
+                                "decode_ms": 12.0,
+                                "total_cold_ms": 32.0,
+                                "score": ext.score_external_prediction(
+                                    "City42" if i < 180 else "wrong", "City42"
+                                ),
+                            },
+                        },
+                    }
+                )
+            rep = ext.summarize_external_traces(
+                synth_rows,
+                ["mem_off", "prompt_text_rag", "mongrel_kv_l23q8_restq4"],
+                n_boot=200,
+                seed=42,
+                strict_promotion=True,
+            )
+            self.assertTrue(rep["strict_promotion"]["mongrel_kv_l23q8_restq4"]["passed_strict_promotion"])
+            self.assertIn("length_ratio_vs_rag", rep["arms"]["mongrel_kv_l23q8_restq4"])
+            self.assertEqual(
+                rep["paired_bootstrap_vs_rag"]["mongrel_kv_l23q8_restq4"]["non_abs_contains_gold"]["mcnemar_b_a_wins"],
+                20,
+            )
+
+    def test_build_locked_expanded_eval_disjointness_fail_closed_and_quotas(self) -> None:
+        import gzip
+        import build_locked_expanded_eval as ble
+
+        with tempfile.TemporaryDirectory() as td:
+            src_p = Path(td) / "queries_eval.jsonl"
+            l120_p = Path(td) / "locked_120.jsonl"
+            tr_p = Path(td) / "train.jsonl.gz"
+
+            # Create a 420-row held-out source pool across 6 domains (>= 200 symbol-bearing)
+            src_rows: List[Dict[str, Any]] = []
+            qid = 0
+            dom_specs = [
+                ("formal_papers_2023_locked_eval", 50, True, False),
+                ("git_evolution_locked_eval", 80, True, False),
+                ("swe_locked_eval", 90, True, False),
+                ("longmemeval_s_locked_test", 70, False, True),
+                ("memoryagentbench_locked_eval", 65, False, False),
+                ("personamem_locked_eval", 65, False, False),
+            ]
+            l120_rows: List[Dict[str, Any]] = []
+            for dom, cnt, has_sym, has_abs in dom_specs:
+                for i in range(cnt):
+                    row = {
+                        "query_id": qid,
+                        "domain": dom,
+                        "query_text": f"Unique held-out evaluation query number {qid} for domain {dom} checking component_{i} behavior in detail.",
+                        "expected_answer": f"fix_handler_{qid} in src/mod_{i}.rs" if has_sym else f"Factual answer {qid}",
+                        "gold_ids": [10000 + qid],
+                        "stale_ids": [],
+                        "abstain": bool(has_abs and i < 5),
+                        "question_type": "abstain" if (has_abs and i < 5) else "standard",
+                        "metadata": {"instance_id": f"swe_inst_{qid}"} if dom == "swe_locked_eval" else {},
+                    }
+                    src_rows.append(row)
+                    if i < 20:
+                        l120_rows.append(row)
+                    qid += 1
+
+            src_p.write_text("\n".join(json.dumps(r) for r in src_rows) + "\n", encoding="utf-8")
+            l120_p.write_text("\n".join(json.dumps(r) for r in l120_rows) + "\n", encoding="utf-8")
+
+            # Clean disjoint training file -> succeeds with 0 overlaps, 380 rows, >= 180 symbol rows!
+            with gzip.open(tr_p, "wt", encoding="utf-8") as gz:
+                gz.write(json.dumps({"messages": [{"role": "user", "content": "Context:\ndoc\n\nQuestion:\nCompletely unrelated training prompt about gardening?"}]}) + "\n")
+
+            out_clean = Path(td) / "locked_380.jsonl"
+            m_clean = ble.build_locked_expanded_split(
+                src_p,
+                out_clean,
+                train_paths=[tr_p],
+                locked_120_path=l120_p,
+                fail_on_shortfall=True,
+                seed=42,
+            )
+            self.assertTrue(m_clean["disjointness_verified"])
+            self.assertEqual(m_clean["final_overlap_count"], 0)
+            self.assertEqual(m_clean["total_selected"], 380)
+            self.assertGreaterEqual(m_clean["total_symbol_bearing"], 180)
+            self.assertEqual(m_clean["total_in_locked_120"], 120)
+            self.assertEqual(m_clean["total_new_vs_locked_120"], 260)
+
+            # Fail-closed leakage test 1: exact SHA-256 query text overlap in training chat message
+            tr_leak_sha = Path(td) / "train_leak_sha.jsonl"
+            tr_leak_sha.write_text(
+                json.dumps({"messages": [{"role": "user", "content": f"Context:\nfoo\n\nQuestion:\n{src_rows[0]['query_text']}"}]}) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "ANTI-LEAKAGE"):
+                ble.build_locked_expanded_split(src_p, Path(td) / "bad1.jsonl", train_paths=[tr_leak_sha], locked_120_path=l120_p)
+
+            # Fail-closed leakage test 2: entity_id (`instance_id`) overlap
+            swe_row = next(r for r in src_rows if r["domain"] == "swe_locked_eval")
+            tr_leak_ent = Path(td) / "train_leak_ent.jsonl"
+            tr_leak_ent.write_text(
+                json.dumps({"question": "Different text entirely", "metadata": {"instance_id": swe_row["metadata"]["instance_id"]}}) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "ANTI-LEAKAGE"):
+                ble.build_locked_expanded_split(src_p, Path(td) / "bad2.jsonl", train_paths=[tr_leak_ent], locked_120_path=l120_p)
+
+            # Fail-closed leakage test 3: >= 48-char normalized substring overlap (forward & P1-1 reverse + short-word!)
+            tr_leak_sub = Path(td) / "train_leak_sub.jsonl"
+            tr_leak_sub.write_text(
+                json.dumps({"question": f"Extra prefix before: {src_rows[1]['query_text']} and extra suffix"}) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "ANTI-LEAKAGE"):
+                ble.build_locked_expanded_split(src_p, Path(td) / "bad3.jsonl", train_paths=[tr_leak_sub], locked_120_path=l120_p)
+
+            # P1-1 exact repro: reverse substring containment when eval adds a rarer extra token AND all-short-word prompts
+            tr_p1 = Path(td) / "train_p1_rev.jsonl"
+            leaked_q = "what is the default timeout value configured for the gateway service in production?"
+            short_q = "how do we set up a new key on a box if it is not up yet by the end of the day?"
+            tr_p1.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"question": "please inspect unusual_rare_xyz token behavior in pipeline alpha."}),
+                        json.dumps({"question": leaked_q}),
+                        json.dumps({"question": short_q}),
+                    ]
+                    + [json.dumps({"question": f"note {k}: {leaked_q} extra suffix {k}"}) for k in range(5)]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            tidx_p1 = ble.build_training_disjointness_index([tr_p1])
+            ov_rev = ble.find_training_overlaps(
+                [{"query_id": 9001, "domain": "swe", "query_text": f"context note unusual_rare_xyz: {leaked_q}"}],
+                tidx_p1,
+            )
+            self.assertEqual(len(ov_rev), 1)
+            self.assertEqual(ov_rev[0]["kind"], "substring_text_overlap")
+            ov_short = ble.find_training_overlaps(
+                [{"query_id": 9002, "domain": "swe", "query_text": f"hi: {short_q} ok?"}],
+                tidx_p1,
+            )
+            self.assertEqual(len(ov_short), 1)
+            self.assertEqual(ov_short[0]["kind"], "substring_text_overlap")
+
+            # Pre-filtering overlapping candidates removes the leaked row & verifies 0 overlap on output!
+            m_filt = ble.build_locked_expanded_split(
+                src_p,
+                Path(td) / "filtered.jsonl",
+                train_paths=[tr_leak_sha],
+                locked_120_path=l120_p,
+                filter_overlapping_candidates=True,
+                seed=42,
+            )
+            self.assertEqual(m_filt["pre_filtered_overlap_count"], 1)
+            self.assertEqual(m_filt["final_overlap_count"], 0)
+
+            # Disjoint-from-locked_120 mode emits ZERO locked_120 query_ids
+            m_new = ble.build_locked_expanded_split(
+                src_p,
+                Path(td) / "brand_new.jsonl",
+                train_paths=[tr_p],
+                locked_120_path=l120_p,
+                superset_locked_120=False,
+                disjoint_from_locked_120=True,
+                min_total_rows=200,
+                min_symbol_rows=100,
+                seed=42,
+            )
+            self.assertEqual(m_new["total_in_locked_120"], 0)
+            self.assertGreater(m_new["total_new_vs_locked_120"], 200)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

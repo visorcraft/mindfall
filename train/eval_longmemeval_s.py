@@ -39,10 +39,13 @@ import collections
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -52,15 +55,28 @@ if str(_THIS_DIR) not in sys.path:
 
 _WORD_RE = re.compile(r"[a-z0-9]+")
 _ARTICLES_RE = re.compile(r"\b(?:a|an|the)\b")
-# Tightened abstention detector: avoid firing on bare "unknown" / "not specified" / "no record"
-# that can appear inside legitimate factual answers.
+# Tightened abstention detector: captures canonical + natural-language abstention phrasing
+# (incl. LongMemEval `_abs` patterns) while avoiding false positives on bare "unknown" /
+# "not specified" / "no record" that can appear inside legitimate factual answers.
 _ABSTAIN_RE = re.compile(
     r"(?i)\b(?:cannot determine|can't determine|not enough information|insufficient information|"
-    r"no information provided|no relevant information|not mentioned in|does not mention|"
-    r"doesn't mention|not provided in|cannot answer|can't answer|unable to determine|"
-    r"not specified in the|i don't know|do not have enough information|don't have enough information)\b|"
+    r"insufficient evidence|no evidence|no information provided|no relevant information|"
+    r"no information about|no mention of|there is no mention|there is no information|"
+    r"not mentioned in|was not mentioned|wasn't mentioned|is not mentioned|isn't mentioned|"
+    r"never mentioned|does not mention|doesn't mention|did not mention|didn't mention|"
+    r"not provided in|cannot answer|can't answer|unable to determine|unable to answer|"
+    r"not specified in the|did not specify|didn't specify|not stated in|not discussed in|"
+    r"cannot find|can't find|could not find|couldn't find|not available in the|"
+    r"does not contain (?:any )?(?:information|details)|doesn't contain (?:any )?(?:information|details)|"
+    r"i don't know|do not know|don't know|"
+    r"do not have (?:any |enough )?information|don't have (?:any |enough )?information|"
+    r"unanswerable)\b|"
     r"\[mem:none\]"
 )
+_SOFT_ABSTAIN_HEDGE_RE = re.compile(
+    r"(?i)\b(?:sorry|apologize|unclear|not clear|not sure|unsure|no details|no context|might not|may not have)\b"
+)
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 
 VALID_ARMS: Tuple[str, ...] = (
     "mem_off",
@@ -129,6 +145,10 @@ def score_longmemeval_prediction(
     """
     abstain_source = pred if raw_pred is None else raw_pred
     pred_abstained = is_abstention_prediction(abstain_source)
+    p_norm = normalize_qa_text(pred)
+    answer_word_tokens = len(p_norm.split()) if p_norm else 0
+    answer_raw_words = len(str(pred or "").split())
+    answer_chars = len(str(pred or ""))
     if is_abstention_item:
         correct = 1.0 if pred_abstained else 0.0
         return {
@@ -140,8 +160,10 @@ def score_longmemeval_prediction(
             "ans_f1": None,
             "em": None,
             "contains_gold": None,
+            "answer_word_tokens": answer_word_tokens,
+            "answer_raw_words": answer_raw_words,
+            "answer_chars": answer_chars,
         }
-    p_norm = normalize_qa_text(pred)
     g_norm = normalize_qa_text(gold_answer)
     f1 = token_f1(pred, gold_answer)
     em = 1.0 if (g_norm and p_norm == g_norm) else 0.0
@@ -159,6 +181,9 @@ def score_longmemeval_prediction(
         "ans_f1": round(float(f1), 6),
         "em": float(em),
         "contains_gold": float(contains),
+        "answer_word_tokens": answer_word_tokens,
+        "answer_raw_words": answer_raw_words,
+        "answer_chars": answer_chars,
     }
 
 
@@ -594,6 +619,69 @@ def summarize_longmemeval_traces(
             for r in arm_rows
         ) / m
 
+        def _pred_tok_count(rec: Dict[str, Any]) -> int:
+            sc_d = rec.get("score") or {}
+            if sc_d.get("answer_raw_words") is not None:
+                return int(sc_d["answer_raw_words"])
+            return len(str(rec.get("pred") or rec.get("raw_pred") or "").split())
+
+        def _pred_char_count(rec: Dict[str, Any]) -> int:
+            sc_d = rec.get("score") or {}
+            if sc_d.get("answer_chars") is not None:
+                return int(sc_d["answer_chars"])
+            return len(str(rec.get("pred") or rec.get("raw_pred") or ""))
+
+        abstain_tp = sum(1 for r in abs_rows if bool(r["arms"][arm]["score"].get("pred_abstained")))
+        abstain_fn = len(abs_rows) - abstain_tp
+        abstain_fp = sum(1 for r in non_abs if bool(r["arms"][arm]["score"].get("pred_abstained")))
+        abstain_tn = len(non_abs) - abstain_fp
+        abs_rec = round(abstain_tp / float(len(abs_rows)), 4) if abs_rows else None
+        abs_prec = (
+            round(abstain_tp / float(abstain_tp + abstain_fp), 4)
+            if (abstain_tp + abstain_fp) > 0
+            else (0.0 if abs_rows else None)
+        )
+        if abs_rec is not None and abs_prec is not None:
+            abs_f1 = (
+                round((2.0 * abs_prec * abs_rec) / (abs_prec + abs_rec), 4)
+                if (abs_prec + abs_rec) > 0.0
+                else 0.0
+            )
+        else:
+            abs_f1 = None
+        false_abs_rate = round(abstain_fp / float(len(non_abs)), 4) if non_abs else None
+        avg_ans_toks = round(sum(_pred_tok_count(r["arms"][arm]) for r in arm_rows) / float(m), 2)
+        avg_non_abs_toks = (
+            round(sum(_pred_tok_count(r["arms"][arm]) for r in non_abs) / float(len(non_abs)), 2)
+            if non_abs
+            else None
+        )
+        avg_ans_chars = round(sum(_pred_char_count(r["arms"][arm]) for r in arm_rows) / float(m), 2)
+
+        missed_abs_rows = [
+            r for r in abs_rows if not bool(r["arms"][arm]["score"].get("pred_abstained"))
+        ]
+        soft_hedge_missed = sum(
+            1
+            for r in missed_abs_rows
+            if _SOFT_ABSTAIN_HEDGE_RE.search(
+                str(r["arms"][arm].get("raw_pred") or r["arms"][arm].get("pred") or "")
+            )
+        )
+        abs_audit = {
+            "abs_total": len(abs_rows),
+            "abstained_tp": abstain_tp,
+            "missed_fn": abstain_fn,
+            "missed_with_soft_hedge": soft_hedge_missed,
+            "missed_confident_answer": abstain_fn - soft_hedge_missed,
+            "avg_abs_answer_tokens": (
+                round(sum(_pred_tok_count(r["arms"][arm]) for r in abs_rows) / float(len(abs_rows)), 2)
+                if abs_rows
+                else None
+            ),
+            "sample_missed_qids": [str(r.get("question_id")) for r in missed_abs_rows[:5]],
+        }
+
         summary["arms"][arm] = {
             "n": m,
             "non_abs_n": len(non_abs),
@@ -606,13 +694,21 @@ def summarize_longmemeval_traces(
             "non_abs_contains_gold": round(
                 sum(float(r["arms"][arm]["score"]["contains_gold"]) for r in non_abs) / max(1, len(non_abs)), 4
             ) if non_abs else None,
-            "false_abstain_rate": round(
-                sum(float(r["arms"][arm]["score"]["false_abstain"]) for r in non_abs) / max(1, len(non_abs)), 4
-            ) if non_abs else None,
+            "false_abstain_rate": false_abs_rate,
+            "false_abstention_rate": false_abs_rate,
             "abs_only_n": len(abs_rows),
-            "abs_recall": round(
-                sum(float(r["arms"][arm]["score"]["abstain_recall"]) for r in abs_rows) / max(1, len(abs_rows)), 4
-            ) if abs_rows else None,
+            "abs_recall": abs_rec,
+            "abstain_recall": abs_rec,
+            "abstain_precision": abs_prec,
+            "abstain_f1": abs_f1,
+            "abstain_tp": abstain_tp,
+            "abstain_fp": abstain_fp,
+            "abstain_fn": abstain_fn,
+            "abstain_tn": abstain_tn,
+            "avg_answer_tokens": avg_ans_toks,
+            "avg_non_abs_answer_tokens": avg_non_abs_toks,
+            "avg_answer_chars": avg_ans_chars,
+            "abstention_audit": abs_audit,
             "mean_kv_build_ms": round(mean_kv_ms, 2),
             "mean_warm_decode_ms": round(mean_dec_ms, 2),
             "mean_total_cold_ms": round(mean_cold_ms, 2),
@@ -657,6 +753,598 @@ def resolve_longmemeval_dataset(dataset_path: str) -> Path:
     return Path(downloaded)
 
 
+# ======================================================================
+# Official Wu et al. (ICLR 2025) LongMemEval Per-Category LLM-as-a-Judge
+# ======================================================================
+
+OFFICIAL_LONGMEMEVAL_QUESTION_TYPES: Tuple[str, ...] = (
+    "single-session-user",
+    "single-session-assistant",
+    "single-session-preference",
+    "temporal-reasoning",
+    "knowledge-update",
+    "multi-session",
+)
+
+
+def build_official_longmemeval_judge_prompt(
+    question_type: str,
+    question: str,
+    answer: str,
+    response: str,
+    *,
+    abstention: bool = False,
+) -> str:
+    """Exact official Wu et al. (ICLR 2025) `xiaowu0162/LongMemEval` `evaluate_qa.py` judge prompts."""
+    qt = str(question_type or "").strip()
+    q_s = str(question or "")
+    a_s = str(answer or "")
+    r_s = str(response or "")
+
+    if abstention:
+        return (
+            "I will give you an unanswerable question, an explanation, and a response from a model. "
+            "Please answer yes if the model correctly identifies the question as unanswerable. "
+            "The model could say that the information is incomplete, or some other information is given "
+            "but the asked information is not.\n\n"
+            f"Question: {q_s}\n\nExplanation: {a_s}\n\nModel Response: {r_s}\n\n"
+            "Does the model correctly identify the question as unanswerable? Answer yes or no only."
+        )
+
+    if qt in ("single-session-user", "single-session-assistant", "multi-session"):
+        return (
+            "I will give you a question, a correct answer, and a response from a model. "
+            "Please answer yes if the response contains the correct answer. Otherwise, answer no. "
+            "If the response is equivalent to the correct answer or contains all the intermediate steps "
+            "to get the correct answer, you should also answer yes. If the response only contains a subset "
+            "of the information required by the answer, answer no. \n\n"
+            f"Question: {q_s}\n\nCorrect Answer: {a_s}\n\nModel Response: {r_s}\n\n"
+            "Is the model response correct? Answer yes or no only."
+        )
+
+    if qt == "temporal-reasoning":
+        return (
+            "I will give you a question, a correct answer, and a response from a model. "
+            "Please answer yes if the response contains the correct answer. Otherwise, answer no. "
+            "If the response is equivalent to the correct answer or contains all the intermediate steps "
+            "to get the correct answer, you should also answer yes. If the response only contains a subset "
+            "of the information required by the answer, answer no. In addition, do not penalize off-by-one "
+            "errors for the number of days. If the question asks for the number of days/weeks/months, etc., "
+            "and the model makes off-by-one errors (e.g., predicting 19 days when the answer is 18), "
+            "the model's response is still correct. \n\n"
+            f"Question: {q_s}\n\nCorrect Answer: {a_s}\n\nModel Response: {r_s}\n\n"
+            "Is the model response correct? Answer yes or no only."
+        )
+
+    if qt == "knowledge-update":
+        return (
+            "I will give you a question, a correct answer, and a response from a model. "
+            "Please answer yes if the response contains the correct answer. Otherwise, answer no. "
+            "If the response contains some previous information along with an updated answer, "
+            "the response should be considered as correct as long as the updated answer is the required answer.\n\n"
+            f"Question: {q_s}\n\nCorrect Answer: {a_s}\n\nModel Response: {r_s}\n\n"
+            "Is the model response correct? Answer yes or no only."
+        )
+
+    if qt == "single-session-preference":
+        return (
+            "I will give you a question, a rubric for desired personalized response, and a response from a model. "
+            "Please answer yes if the response satisfies the desired response. Otherwise, answer no. "
+            "The model does not need to reflect all the points in the rubric. The response is correct as long "
+            "as it recalls and utilizes the user's personal information correctly.\n\n"
+            f"Question: {q_s}\n\nRubric: {a_s}\n\nModel Response: {r_s}\n\n"
+            "Is the model response correct? Answer yes or no only."
+        )
+
+    raise ValueError(
+        f"Unsupported LongMemEval question_type {question_type!r}; "
+        f"expected one of {list(OFFICIAL_LONGMEMEVAL_QUESTION_TYPES)}"
+    )
+
+
+def parse_official_longmemeval_judge_verdict(raw_response: str) -> bool:
+    """Parse yes/no verdict from official LongMemEval judge output (stripping closed & unclosed `<think>`)."""
+    cleaned = _THINK_BLOCK_RE.sub("", str(raw_response or ""))
+    # P1-2a: Also strip truncated unclosed `<think>...$` so partial reasoning never false-positives as yes.
+    cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+    low = cleaned.lower()
+    if not low:
+        return False
+    first_tok = re.match(r"^[*\s`\"']*(yes|no)\b", low)
+    if first_tok:
+        return first_tok.group(1) == "yes"
+    if re.search(r"\bno\b", low) and not re.search(r"\byes\b", low):
+        return False
+    return bool(re.search(r"\byes\b", low)) and not low.startswith("no")
+
+
+def _resolve_single_pad_token_id(tokenizer: Any) -> Optional[int]:
+    """Normalize `pad_token_id` / multi-EOS `eos_token_id` to a strict scalar `int` (P1-2b)."""
+    raw_pad = getattr(tokenizer, "pad_token_id", None)
+    if isinstance(raw_pad, int) and not isinstance(raw_pad, bool):
+        return int(raw_pad)
+    raw_eos = getattr(tokenizer, "eos_token_id", None)
+    if isinstance(raw_eos, int) and not isinstance(raw_eos, bool):
+        return int(raw_eos)
+    if isinstance(raw_eos, (list, tuple)):
+        for x in raw_eos:
+            if isinstance(x, int) and not isinstance(x, bool):
+                return int(x)
+    return None
+
+
+def compute_mcnemar_exact_p(b_wins: int, c_losses: int) -> float:
+    """Exact two-sided binomial McNemar p-value for discordant pairs `(b, c)` (overflow-safe)."""
+    b = int(b_wins)
+    c = int(c_losses)
+    if b < 0 or c < 0:
+        raise ValueError(f"Discordant counts must be >= 0, got b={b}, c={c}")
+    n = b + c
+    if n == 0:
+        return 1.0
+    k_max = min(b, c)
+    log_half_n = -float(n) * math.log(2.0)
+    log_n_fact = math.lgamma(n + 1)
+    tail = 0.0
+    for k in range(k_max + 1):
+        log_p = log_n_fact - math.lgamma(k + 1) - math.lgamma(n - k + 1) + log_half_n
+        tail += math.exp(log_p)
+    return round(min(1.0, 2.0 * tail), 6)
+
+
+class OpenAICompatibleJudgeBackend:
+    """Zero-dependency OpenAI-compatible HTTP `/v1/chat/completions` backend for offline LLM judging."""
+
+    def __init__(
+        self,
+        base_url: str,
+        model: str,
+        *,
+        api_key: str = "",
+        timeout_s: float = 60.0,
+        max_tokens: int = 16,
+    ) -> None:
+        base = str(base_url or "").strip().rstrip("/")
+        if not base:
+            raise ValueError("base_url must be non-empty for OpenAICompatibleJudgeBackend")
+        if not str(model or "").strip():
+            raise ValueError("model must be non-empty for OpenAICompatibleJudgeBackend")
+        self.endpoint = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+        self.model = str(model).strip()
+        self.api_key = str(api_key or os.environ.get("OPENAI_API_KEY") or "").strip()
+        self.timeout_s = float(timeout_s)
+        self.max_tokens = max(1, int(max_tokens))
+
+    def __call__(self, prompt: str) -> str:
+        payload = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": str(prompt)}],
+            "temperature": 0.0,
+            "max_tokens": self.max_tokens,
+        }
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        req = urllib.request.Request(
+            self.endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")[:400]
+            raise RuntimeError(
+                f"OpenAI-compatible judge HTTP {exc.code} at {self.endpoint}: {err_body}"
+            ) from exc
+        choices = body.get("choices") or []
+        if not choices:
+            raise RuntimeError(f"OpenAI-compatible judge returned empty choices: {body}")
+        msg = choices[0].get("message") or {}
+        return str(msg.get("content") or choices[0].get("text") or "").strip()
+
+
+class LocalHfJudgeBackend:
+    """Local HuggingFace CausalLM judge backend (e.g., Qwen4-35B / Cascade-3 / Qwen2.5-7B-Instruct)."""
+
+    def __init__(
+        self,
+        model_name_or_path: str,
+        *,
+        bf16: bool = True,
+        max_new_tokens: int = 16,
+        device_map: str = "auto",
+    ) -> None:
+        if not str(model_name_or_path or "").strip():
+            raise ValueError("model_name_or_path must be non-empty for LocalHfJudgeBackend")
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        self._torch = torch
+        self.max_new_tokens = max(1, int(max_new_tokens))
+        dtype = torch.bfloat16 if (bf16 and torch.cuda.is_available()) else torch.float32
+        self.tokenizer = AutoTokenizer.from_pretrained(str(model_name_or_path))
+        load_kwargs: Dict[str, Any] = {"dtype": dtype}
+        if torch.cuda.is_available() and device_map:
+            load_kwargs["device_map"] = device_map
+        self.model = AutoModelForCausalLM.from_pretrained(str(model_name_or_path), **load_kwargs)
+        if not torch.cuda.is_available():
+            self.model = self.model.to("cpu")
+        self.model.eval()
+        self._input_device = next(self.model.parameters()).device
+
+    def __call__(self, prompt: str) -> str:
+        msgs = [{"role": "user", "content": str(prompt)}]
+        try:
+            rendered = self.tokenizer.apply_chat_template(
+                msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False
+            )
+        except TypeError:
+            rendered = self.tokenizer.apply_chat_template(
+                msgs, tokenize=False, add_generation_prompt=True
+            )
+        enc = self.tokenizer(rendered, return_tensors="pt", add_special_tokens=False)
+        enc = {k: v.to(self._input_device) for k, v in enc.items()}
+        p_len = int(enc["input_ids"].shape[1])
+        pad_id = _resolve_single_pad_token_id(self.tokenizer)
+        gen_kwargs: Dict[str, Any] = {
+            "max_new_tokens": self.max_new_tokens,
+            "do_sample": False,
+        }
+        if pad_id is not None:
+            gen_kwargs["pad_token_id"] = pad_id
+        with self._torch.inference_mode():
+            gen = self.model.generate(**enc, **gen_kwargs)
+        new_ids = gen[0, p_len:]
+        return str(self.tokenizer.decode(new_ids, skip_special_tokens=True)).strip()
+
+
+def load_prediction_rows_for_judge(
+    pred_paths: Sequence[Path],
+    *,
+    dataset_by_qid: Optional[Dict[str, Dict[str, Any]]] = None,
+    arms_filter: Optional[Sequence[str]] = None,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Load 1 or more LongMemEval prediction/trace JSONLs into a unified paired row list.
+
+    Supports BOTH multi-arm `longmemeval_s_traces.jsonl` (`arms: {arm: {pred, ...}}`) AND
+    standard flat prediction JSONLs (`{question_id, hypothesis|prediction|pred, ...}`).
+    When multiple files share arm names, namespaces each file by stem (`<stem>::<arm>`) so
+    cross-adapter offline comparisons (e.g., W19F vs W20_CleanTextRAG_FromBase) stay distinct.
+    """
+    if not pred_paths:
+        raise ValueError("pred_paths must contain at least one JSONL file")
+    allowed = {a.strip() for a in (arms_filter or ()) if a.strip()}
+    multi_file = len(pred_paths) > 1
+    by_qid: Dict[str, Dict[str, Any]] = {}
+    arm_order: List[str] = []
+    seen_arms: set[str] = set()
+
+    raw_stems = [Path(p).stem for p in pred_paths]
+    stem_counts = collections.Counter(raw_stems)
+    file_prefixes: List[str] = []
+    used_prefixes: set[str] = set()
+    for idx_f, p in enumerate(pred_paths):
+        fp = Path(p)
+        cand = fp.stem
+        if stem_counts[cand] > 1:
+            parent_name = fp.parent.name or f"run{idx_f}"
+            cand = f"{parent_name}/{fp.stem}"
+        if cand in used_prefixes:
+            cand = f"run{idx_f}_{cand}"
+        used_prefixes.add(cand)
+        file_prefixes.append(cand)
+
+    for p, prefix in zip(pred_paths, file_prefixes):
+        fp = Path(p)
+        if not fp.is_file():
+            raise FileNotFoundError(f"Prediction file not found: {fp}")
+        for ln in fp.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            r = json.loads(ln)
+            qid = str(r.get("question_id") or r.get("id") or "").strip()
+            if not qid:
+                raise ValueError(f"Prediction row in {fp} missing question_id")
+            ds_item = (dataset_by_qid or {}).get(qid, {})
+            q_type = str(r.get("question_type") or ds_item.get("question_type") or "").strip()
+            q_text = str(r.get("question") or ds_item.get("question") or "").strip()
+            raw_gold = r.get("gold_answer") if r.get("gold_answer") is not None else r.get("answer")
+            if raw_gold is None:
+                raw_gold = ds_item.get("answer")
+            gold_ans = "" if raw_gold is None else str(raw_gold).strip()
+            is_abs = bool(r.get("is_abstention", "_abs" in qid))
+
+            entry = by_qid.setdefault(
+                qid,
+                {
+                    "question_id": qid,
+                    "question_type": q_type,
+                    "question": q_text,
+                    "gold_answer": gold_ans,
+                    "is_abstention": is_abs,
+                    "arms": {},
+                },
+            )
+            if not entry["question_type"] and q_type:
+                entry["question_type"] = q_type
+            if not entry["question"] and q_text:
+                entry["question"] = q_text
+            if not entry["gold_answer"] and gold_ans:
+                entry["gold_answer"] = gold_ans
+
+            if isinstance(r.get("arms"), dict):
+                for raw_arm, rec in r["arms"].items():
+                    if allowed and raw_arm not in allowed:
+                        continue
+                    arm_key = f"{prefix}::{raw_arm}" if multi_file else str(raw_arm)
+                    pred_txt = str(rec.get("pred") if rec.get("pred") is not None else (rec.get("raw_pred") or ""))
+                    raw_txt = str(rec.get("raw_pred") if rec.get("raw_pred") is not None else pred_txt)
+                    entry["arms"][arm_key] = {"pred": pred_txt, "raw_pred": raw_txt}
+                    if arm_key not in seen_arms:
+                        seen_arms.add(arm_key)
+                        arm_order.append(arm_key)
+            else:
+                raw_arm = str(r.get("arm") or prefix)
+                if allowed and raw_arm not in allowed:
+                    continue
+                arm_key = f"{prefix}::{raw_arm}" if (multi_file and raw_arm != prefix) else raw_arm
+                pred_txt = str(
+                    r.get("hypothesis")
+                    if r.get("hypothesis") is not None
+                    else (
+                        r.get("prediction")
+                        if r.get("prediction") is not None
+                        else (r.get("pred") or "")
+                    )
+                )
+                entry["arms"][arm_key] = {"pred": pred_txt, "raw_pred": pred_txt}
+                if arm_key not in seen_arms:
+                    seen_arms.add(arm_key)
+                    arm_order.append(arm_key)
+
+    ordered_rows = [by_qid[k] for k in sorted(by_qid.keys())]
+    return ordered_rows, arm_order
+
+
+def compute_paired_judge_comparison(
+    judged_rows: Sequence[Dict[str, Any]],
+    arm_a: str,
+    arm_b: str,
+    *,
+    n_boot: int = 10000,
+    seed: int = 42,
+    filter_abstention: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Paired stratified 10k bootstrap CI + exact McNemar test on official binary judge accuracy."""
+    boot = compute_stratified_paired_bootstrap(
+        judged_rows,
+        arm_a,
+        arm_b,
+        "judge_correct",
+        n_boot=n_boot,
+        seed=seed,
+        filter_abstention=filter_abstention,
+    )
+    b_wins = 0
+    c_losses = 0
+    for r in judged_rows:
+        is_abs = bool(r.get("is_abstention", False))
+        if filter_abstention is not None and is_abs != bool(filter_abstention):
+            continue
+        arms = r.get("arms") or {}
+        if arm_a not in arms or arm_b not in arms:
+            continue
+        va = float(arms[arm_a]["score"].get("judge_correct", 0.0)) >= 0.5
+        vb = float(arms[arm_b]["score"].get("judge_correct", 0.0)) >= 0.5
+        if va and not vb:
+            b_wins += 1
+        elif vb and not va:
+            c_losses += 1
+    return {
+        **boot,
+        "mcnemar_b_a_wins": b_wins,
+        "mcnemar_c_b_wins": c_losses,
+        "mcnemar_p_exact": compute_mcnemar_exact_p(b_wins, c_losses),
+    }
+
+
+def run_offline_judge_predictions(
+    pred_paths: Sequence[Path],
+    *,
+    judge_fn: Callable[[str], str],
+    dataset_path: str = "",
+    arms_filter: Optional[Sequence[str]] = None,
+    baseline_arm: str = "prompt_text_rag",
+    n_boot: int = 10000,
+    seed: int = 42,
+    output_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Score 1 or more LongMemEval prediction/trace JSONLs with the official Wu et al. LLM judge."""
+    ds_by_qid: Dict[str, Dict[str, Any]] = {}
+    if dataset_path:
+        dp = resolve_longmemeval_dataset(dataset_path)
+        for it in json.loads(dp.read_text(encoding="utf-8")):
+            ds_by_qid[str(it["question_id"])] = it
+
+    rows, arm_order = load_prediction_rows_for_judge(
+        pred_paths, dataset_by_qid=ds_by_qid, arms_filter=arms_filter
+    )
+    if not rows or not arm_order:
+        raise ValueError("No judgeable prediction rows found across provided --judge-predictions files")
+
+    judged_rows: List[Dict[str, Any]] = []
+    for r in rows:
+        qid = r["question_id"]
+        qtype = r["question_type"]
+        q_txt = r["question"]
+        gold = r["gold_answer"]
+        is_abs = bool(r["is_abstention"])
+        if not q_txt:
+            raise ValueError(
+                f"Question text missing for question_id={qid!r}; pass --dataset-path longmemeval_s_cleaned.json"
+            )
+        if not is_abs and qtype not in OFFICIAL_LONGMEMEVAL_QUESTION_TYPES:
+            raise ValueError(
+                f"Unsupported or missing question_type {qtype!r} for question_id={qid!r}"
+            )
+        j_arms: Dict[str, Any] = {}
+        for arm in arm_order:
+            if arm not in r["arms"]:
+                continue
+            pred_txt = r["arms"][arm]["pred"]
+            raw_txt = r["arms"][arm]["raw_pred"]
+            prompt = build_official_longmemeval_judge_prompt(
+                qtype, q_txt, gold, pred_txt, abstention=is_abs
+            )
+            judge_raw = str(judge_fn(prompt) or "").strip()
+            verdict = parse_official_longmemeval_judge_verdict(judge_raw)
+            det_sc = score_longmemeval_prediction(
+                pred_txt, gold, is_abstention_item=is_abs, raw_pred=raw_txt
+            )
+            j_arms[arm] = {
+                "pred": pred_txt,
+                "raw_pred": raw_txt,
+                "judge_raw": judge_raw,
+                "score": {
+                    **det_sc,
+                    "judge_correct": 1.0 if verdict else 0.0,
+                },
+            }
+        judged_rows.append({**r, "arms": j_arms})
+
+    qtypes = sorted({str(r.get("question_type") or "unknown") for r in judged_rows})
+    arms_summary: Dict[str, Any] = {}
+    for arm in arm_order:
+        arows = [r for r in judged_rows if arm in r["arms"]]
+        if not arows:
+            continue
+        non_abs = [r for r in arows if not r["is_abstention"]]
+        abs_rows = [r for r in arows if r["is_abstention"]]
+        overall_acc = round(
+            sum(float(r["arms"][arm]["score"]["judge_correct"]) for r in arows) / float(len(arows)), 4
+        )
+        non_abs_acc = (
+            round(
+                sum(float(r["arms"][arm]["score"]["judge_correct"]) for r in non_abs)
+                / float(len(non_abs)),
+                4,
+            )
+            if non_abs
+            else None
+        )
+        abs_acc = (
+            round(
+                sum(float(r["arms"][arm]["score"]["judge_correct"]) for r in abs_rows)
+                / float(len(abs_rows)),
+                4,
+            )
+            if abs_rows
+            else None
+        )
+        # Abstention precision / recall / F1 using judge verdict on _abs + deterministic false_abstain on non_abs
+        abs_tp = sum(1 for r in abs_rows if float(r["arms"][arm]["score"]["judge_correct"]) >= 0.5)
+        abs_fn = len(abs_rows) - abs_tp
+        abs_fp = sum(1 for r in non_abs if bool(r["arms"][arm]["score"].get("pred_abstained")))
+        abs_prec = (
+            round(abs_tp / float(abs_tp + abs_fp), 4)
+            if (abs_tp + abs_fp) > 0
+            else (0.0 if abs_rows else None)
+        )
+        abs_f1 = (
+            round((2.0 * abs_prec * abs_acc) / (abs_prec + abs_acc), 4)
+            if (abs_prec is not None and abs_acc is not None and (abs_prec + abs_acc) > 0.0)
+            else (0.0 if abs_rows else None)
+        )
+        by_qt: Dict[str, Any] = {}
+        for qt in qtypes:
+            sub = [r for r in arows if str(r.get("question_type") or "unknown") == qt]
+            if not sub:
+                continue
+            by_qt[qt] = {
+                "n": len(sub),
+                "judge_accuracy": round(
+                    sum(float(r["arms"][arm]["score"]["judge_correct"]) for r in sub)
+                    / float(len(sub)),
+                    4,
+                ),
+            }
+        arms_summary[arm] = {
+            "n": len(arows),
+            "judge_accuracy_overall": overall_acc,
+            "judge_accuracy_non_abs": non_abs_acc,
+            "judge_accuracy_abs_only": abs_acc,
+            "abstain_recall_judge": abs_acc,
+            "abstain_precision": abs_prec,
+            "abstain_f1": abs_f1,
+            "false_abstention_rate": round(abs_fp / float(len(non_abs)), 4) if non_abs else None,
+            "avg_answer_tokens": round(
+                sum(int(r["arms"][arm]["score"]["answer_raw_words"]) for r in arows)
+                / float(len(arows)),
+                2,
+            ),
+            "by_question_type": by_qt,
+        }
+
+    # Resolve baseline arm for pairwise comparisons (exact match or unique suffix match; fail closed if ambiguous)
+    eff_base: Optional[str] = None
+    if baseline_arm in arms_summary:
+        eff_base = baseline_arm
+    else:
+        suffix_matches = [a for a in arm_order if a.endswith(f"::{baseline_arm}")]
+        if len(suffix_matches) == 1:
+            eff_base = suffix_matches[0]
+        elif len(suffix_matches) > 1:
+            raise ValueError(
+                f"Ambiguous --judge-baseline-arm {baseline_arm!r} matched multiple namespaced arms "
+                f"{suffix_matches}; specify an exact namespaced arm from {arm_order}"
+            )
+        elif len(arm_order) >= 2:
+            eff_base = arm_order[0]
+
+    paired_comparisons: Dict[str, Any] = {}
+    if eff_base is not None:
+        for arm in arm_order:
+            if arm == eff_base:
+                continue
+            key = f"{arm}__vs__{eff_base}"
+            paired_comparisons[key] = {
+                "arm_a": arm,
+                "arm_b": eff_base,
+                "overall": compute_paired_judge_comparison(
+                    judged_rows, arm, eff_base, n_boot=n_boot, seed=seed, filter_abstention=None
+                ),
+                "non_abs": compute_paired_judge_comparison(
+                    judged_rows, arm, eff_base, n_boot=n_boot, seed=seed, filter_abstention=False
+                ),
+                "abs_only": compute_paired_judge_comparison(
+                    judged_rows, arm, eff_base, n_boot=n_boot, seed=seed, filter_abstention=True
+                ),
+            }
+
+    report = {
+        "scoring_protocol": "official_longmemeval_wu_et_al_iclr2025_llm_judge",
+        "prediction_files": [str(p) for p in pred_paths],
+        "n_questions": len(judged_rows),
+        "arms_evaluated": list(arm_order),
+        "baseline_arm": eff_base,
+        "arms": arms_summary,
+        "paired_comparisons": paired_comparisons,
+    }
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "longmemeval_judge_traces.jsonl").write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in judged_rows) + "\n",
+            encoding="utf-8",
+        )
+        (output_dir / "longmemeval_judge_report.json").write_text(
+            json.dumps(report, indent=2) + "\n", encoding="utf-8"
+        )
+    return report
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Deterministic-Proxy Evaluator on Unmodified Public LongMemEval-S (n=500)"
@@ -689,6 +1377,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--compare-arm-a", default="mongrel_kv_l23q8_restq4")
     p.add_argument("--compare-traces-b", default="", help="Trace JSONL path for run B (cross-adapter bootstrap mode)")
     p.add_argument("--compare-arm-b", default="prompt_text_rag")
+    # Offline official Wu et al. (ICLR 2025) LongMemEval LLM-as-a-Judge mode
+    p.add_argument(
+        "--judge-predictions",
+        action="append",
+        default=[],
+        help="Offline official LongMemEval LLM-judge mode: pass 1+ prediction/trace JSONL paths",
+    )
+    p.add_argument(
+        "--judge-backend",
+        choices=("openai", "hf"),
+        default="openai",
+        help="Judge backend for --judge-predictions (openai-compatible HTTP endpoint or local HF CausalLM)",
+    )
+    p.add_argument(
+        "--judge-model",
+        default="",
+        help="Judge model ID/path (e.g., Qwen/Qwen4-35B-A3B, Qwen/Qwen2.5-7B-Instruct, or OpenAI-compat model name)",
+    )
+    p.add_argument(
+        "--judge-base-url",
+        default="http://127.0.0.1:8000/v1",
+        help="Base URL for --judge-backend openai",
+    )
+    p.add_argument("--judge-api-key", default="", help="API key for --judge-backend openai (falls back to OPENAI_API_KEY)")
+    p.add_argument("--judge-arms", default="", help="Optional comma-separated arm filter for --judge-predictions")
+    p.add_argument("--judge-baseline-arm", default="prompt_text_rag", help="Baseline arm for paired bootstrap + McNemar comparisons")
+    p.add_argument("--judge-max-new-tokens", type=int, default=16)
     return p
 
 
@@ -943,6 +1658,38 @@ def build_dense_batch_embedder(
 
 
 def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
+    if getattr(args, "judge_predictions", None):
+        pred_paths = [Path(p) for p in args.judge_predictions]
+        if not str(getattr(args, "judge_model", "") or "").strip():
+            raise ValueError("--judge-model is required when using --judge-predictions")
+        if args.judge_backend == "openai":
+            judge_backend: Callable[[str], str] = OpenAICompatibleJudgeBackend(
+                args.judge_base_url,
+                args.judge_model,
+                api_key=args.judge_api_key,
+                max_tokens=int(args.judge_max_new_tokens),
+            )
+        else:
+            judge_backend = LocalHfJudgeBackend(
+                args.judge_model,
+                bf16=bool(args.bf16),
+                max_new_tokens=int(args.judge_max_new_tokens),
+            )
+        arms_f = [a.strip() for a in str(args.judge_arms or "").split(",") if a.strip()] or None
+        j_out = Path(args.output_dir) if args.output_dir else None
+        j_rep = run_offline_judge_predictions(
+            pred_paths,
+            judge_fn=judge_backend,
+            dataset_path=str(args.dataset_path or ""),
+            arms_filter=arms_f,
+            baseline_arm=str(args.judge_baseline_arm or "prompt_text_rag"),
+            n_boot=int(args.n_boot),
+            seed=int(args.seed),
+            output_dir=j_out,
+        )
+        print(json.dumps(j_rep, indent=2), flush=True)
+        return j_rep
+
     if args.compare_traces_a and args.compare_traces_b:
         cmp_res = compare_cross_adapter_traces(
             Path(args.compare_traces_a),
@@ -1393,6 +2140,7 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
                 "packed_d_ids_sha256": packed_d_ids_sha256,
                 "question_id": qid,
                 "question_type": q_type,
+                "question": raw_q,
                 "is_abstention": is_abs,
                 "gold_answer": gold_ans,
                 "n_haystack_chunks": len(chunks),
@@ -1424,9 +2172,14 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
                     am = rep["summary"]["arms"][a]
                     f1_s = f"{am['non_abs_ans_f1']:.4f}" if am["non_abs_ans_f1"] is not None else "n/a"
                     hit_s = f"{am['non_abs_contains_gold']:.4f}" if am["non_abs_contains_gold"] is not None else "n/a"
-                    abs_s = f"{am['abs_recall']:.4f}" if am["abs_recall"] is not None else "n/a"
-                    fa_s = f"{am['false_abstain_rate']:.4f}" if am["false_abstain_rate"] is not None else "n/a"
-                    parts.append(f"{a}:f1={f1_s},hit={hit_s},abs_rec={abs_s},fa={fa_s}")
+                    abs_r = f"{am['abstain_recall']:.4f}" if am["abstain_recall"] is not None else "n/a"
+                    abs_p = f"{am['abstain_precision']:.4f}" if am["abstain_precision"] is not None else "n/a"
+                    abs_f = f"{am['abstain_f1']:.4f}" if am["abstain_f1"] is not None else "n/a"
+                    fa_s = f"{am['false_abstention_rate']:.4f}" if am["false_abstention_rate"] is not None else "n/a"
+                    tok_s = f"{am['avg_answer_tokens']:.1f}" if am.get("avg_answer_tokens") is not None else "n/a"
+                    parts.append(
+                        f"{a}:f1={f1_s},hit={hit_s},abs_rec={abs_r},abs_prec={abs_p},abs_f1={abs_f},fa={fa_s},avg_tok={tok_s}"
+                    )
                 print(
                     f"[lme500] checkpoint {done_n}/{len(items)} "
                     f"ret_hit={rep['summary']['retrieval_answer_session_hit_rate']:.4f} | "

@@ -267,25 +267,45 @@ def build_cascade3_spec_from_config(config: Any) -> HybridArchitectureSpec:
     )
 
 
-def _read_cache_slot(cache: Any, attr_names: Sequence[str], layer_idx: int) -> Optional[torch.Tensor]:
-    """Read a layer state tensor from either HF legacy list/dict caches or `transformers 5.x` `cache.layers`."""
+def _read_cache_slot(
+    cache: Any,
+    attr_names: Sequence[str],
+    layer_idx: int,
+    *,
+    state_idx: int = 0,
+) -> Optional[torch.Tensor]:
+    """Read a layer state tensor from HF legacy list/dict caches, `transformers 5.13`
+    `cache.layers[i].<attr>` tensors, OR `transformers >= 5.24` `cache.layers[i].<attr>`
+    `dict[state_idx, Tensor]` mappings (keyed by `state_idx=0`)."""
+    def _unwrap(val: Any) -> Optional[torch.Tensor]:
+        if isinstance(val, torch.Tensor):
+            return val
+        if isinstance(val, Mapping):
+            if state_idx in val and isinstance(val[state_idx], torch.Tensor):
+                return val[state_idx]
+            if len(val) == 1:
+                only = next(iter(val.values()))
+                if isinstance(only, torch.Tensor):
+                    return only
+        return None
+
     for attr in attr_names:
         container = getattr(cache, attr, None)
         if isinstance(container, Mapping) and layer_idx in container:
-            val = container[layer_idx]
-            if isinstance(val, torch.Tensor):
-                return val
+            t = _unwrap(container[layer_idx])
+            if t is not None:
+                return t
         elif isinstance(container, (list, tuple)) and layer_idx < len(container):
-            val = container[layer_idx]
-            if isinstance(val, torch.Tensor):
-                return val
+            t = _unwrap(container[layer_idx])
+            if t is not None:
+                return t
     cache_layers = getattr(cache, "layers", None)
     if cache_layers is not None and layer_idx < len(cache_layers):
         cl = cache_layers[layer_idx]
         for attr in attr_names:
-            val = getattr(cl, attr, None)
-            if isinstance(val, torch.Tensor):
-                return val
+            t = _unwrap(getattr(cl, attr, None))
+            if t is not None:
+                return t
     return None
 
 
@@ -294,8 +314,12 @@ def _write_cache_slot(
     attr_names: Sequence[str],
     layer_idx: int,
     tensor: torch.Tensor,
+    *,
+    state_idx: int = 0,
 ) -> bool:
-    """Write a layer state tensor into either HF list/dict cache slots or `transformers 5.x` `cache.layers`."""
+    """Write a layer state tensor into HF list/dict caches, `transformers 5.13`
+    `cache.layers[i].<attr>` tensor slots, OR `transformers >= 5.24`
+    `cache.layers[i].<attr>[state_idx]` dict slots."""
     for attr in attr_names:
         container = getattr(cache, attr, None)
         if isinstance(container, dict):
@@ -311,7 +335,11 @@ def _write_cache_slot(
         cl = cache_layers[layer_idx]
         for attr in attr_names:
             if hasattr(cl, attr):
-                setattr(cl, attr, tensor)
+                cur = getattr(cl, attr, None)
+                if isinstance(cur, dict):
+                    cur[state_idx] = tensor
+                else:
+                    setattr(cl, attr, tensor)
                 return True
     return False
 
@@ -382,11 +410,30 @@ def capture_nemotron_h_cache_snapshot(
     return snap
 
 
+def _is_dict_linear_attention_layer(cl: Any) -> bool:
+    """Detect `transformers >= 5.24` `LinearAttentionLayer` whose state slots are `dict[state_idx, ...]`."""
+    return (
+        isinstance(getattr(cl, "conv_states", None), dict)
+        or isinstance(getattr(cl, "recurrent_states", None), dict)
+        or isinstance(getattr(cl, "is_conv_states_initialized", None), dict)
+        or isinstance(getattr(cl, "is_recurrent_states_initialized", None), dict)
+    )
+
+
 def make_nemotron_h_autograd_safe_cache(cache: Any) -> Any:
     """Bind out-of-place `update_conv_state`/`update_recurrent_state` on `transformers 5.x`
     `LinearAttentionLayer` entries inside `cache.layers` so restored grad-requiring leaves
     and Pass 2 live captures never hit `RuntimeError: a leaf Variable that requires grad
-    is being used in an in-place operation` from `.copy_()`."""
+    is being used in an in-place operation` from `.copy_()`.
+
+    Supports BOTH:
+    - `transformers 5.13` (`conv_states`/`recurrent_states` as direct `Tensor` attributes,
+      returning the updated rolling `k_sz`-width `conv_states`), AND
+    - `transformers >= 5.24` (`conv_states`/`recurrent_states`/`is_*_initialized`/
+      `has_previous_state`/`conv_kernel_size` as `dict[state_idx, ...]` keyed by `state_idx=0`,
+      updating `cumulative_length_linear` out-of-place, storing trailing `k_sz` window unless
+      `record_past=True`, and returning `full_conv_states` without truncating).
+    """
     cache_layers = getattr(cache, "layers", None)
     if cache_layers is None:
         return cache
@@ -394,7 +441,96 @@ def make_nemotron_h_autograd_safe_cache(cache: Any) -> Any:
         if hasattr(cl, "update_conv_state") and not getattr(cl, "_mindfall_oop_conv_bound", False):
 
             def _make_oop_conv(_cl: Any):
-                def _oop_update_conv_state(conv_states: torch.Tensor, **_kwargs: Any) -> torch.Tensor:
+                def _oop_update_conv_state(
+                    conv_states: torch.Tensor,
+                    state_idx: int = 0,
+                    conv_kernel_size: Optional[int] = None,
+                    **_kwargs: Any,
+                ) -> torch.Tensor:
+                    if _is_dict_linear_attention_layer(_cl):
+                        s_idx = int(state_idx)
+                        init_map = getattr(_cl, "is_conv_states_initialized", None)
+                        is_init = (
+                            bool(init_map.get(s_idx, False))
+                            if isinstance(init_map, dict)
+                            else bool(init_map)
+                        )
+                        if not is_init:
+                            _cl.dtype = conv_states.dtype
+                            _cl.device = conv_states.device
+                            _cl.batch_size = int(conv_states.shape[0])
+                            k_init = int(
+                                conv_kernel_size
+                                if conv_kernel_size is not None
+                                else conv_states.shape[-1]
+                            )
+                            ksz_attr = getattr(_cl, "conv_kernel_size", None)
+                            if isinstance(ksz_attr, dict):
+                                ksz_attr[s_idx] = k_init
+                            else:
+                                _cl.conv_kernel_size = k_init
+                            if isinstance(init_map, dict):
+                                init_map[s_idx] = True
+                            else:
+                                _cl.is_conv_states_initialized = True
+
+                        if s_idx == 0 and hasattr(_cl, "cumulative_length_linear"):
+                            cum = getattr(_cl, "cumulative_length_linear")
+                            if isinstance(cum, torch.Tensor):
+                                _cl.cumulative_length_linear = cum + int(conv_states.shape[-1])
+                            elif isinstance(cum, int):
+                                _cl.cumulative_length_linear = cum + int(conv_states.shape[-1])
+
+                        prev_map = getattr(_cl, "has_previous_state", None)
+                        has_prev = (
+                            bool(prev_map.get(s_idx, False))
+                            if isinstance(prev_map, dict)
+                            else (bool(prev_map) if not callable(prev_map) else False)
+                        )
+                        ksz_attr = getattr(_cl, "conv_kernel_size", None)
+                        if isinstance(ksz_attr, dict):
+                            k_sz = int(
+                                ksz_attr.get(
+                                    s_idx,
+                                    conv_kernel_size
+                                    if conv_kernel_size is not None
+                                    else conv_states.shape[-1],
+                                )
+                            )
+                        else:
+                            k_sz = int(
+                                ksz_attr
+                                if ksz_attr is not None
+                                else (
+                                    conv_kernel_size
+                                    if conv_kernel_size is not None
+                                    else conv_states.shape[-1]
+                                )
+                            )
+                        record_past = bool(getattr(_cl, "record_past", False))
+
+                        if not has_prev:
+                            full_conv_states = conv_states
+                            if isinstance(prev_map, dict):
+                                prev_map[s_idx] = True
+                            elif not callable(prev_map):
+                                _cl.has_previous_state = True
+                            if not record_past and int(full_conv_states.shape[-1]) < k_sz:
+                                pad_len = k_sz - int(full_conv_states.shape[-1])
+                                full_conv_states = torch.nn.functional.pad(
+                                    full_conv_states, (pad_len, 0), value=0
+                                )
+                        else:
+                            prev_t = _cl.conv_states[s_idx]
+                            full_conv_states = torch.cat([prev_t, conv_states], dim=-1)
+
+                        if not record_past:
+                            _cl.conv_states[s_idx] = full_conv_states[..., -k_sz:]
+                        else:
+                            _cl.conv_states[s_idx] = full_conv_states
+                        return full_conv_states
+
+                    # transformers 5.13 direct-Tensor LinearAttentionLayer path:
                     if not getattr(_cl, "is_conv_states_initialized", False):
                         _cl.dtype = conv_states.dtype
                         _cl.device = conv_states.device
@@ -426,8 +562,29 @@ def make_nemotron_h_autograd_safe_cache(cache: Any) -> Any:
 
             def _make_oop_rec(_cl: Any):
                 def _oop_update_recurrent_state(
-                    recurrent_states: torch.Tensor, **_kwargs: Any
+                    recurrent_states: torch.Tensor,
+                    state_idx: int = 0,
+                    **_kwargs: Any,
                 ) -> torch.Tensor:
+                    if _is_dict_linear_attention_layer(_cl):
+                        s_idx = int(state_idx)
+                        init_map = getattr(_cl, "is_recurrent_states_initialized", None)
+                        is_init = (
+                            bool(init_map.get(s_idx, False))
+                            if isinstance(init_map, dict)
+                            else bool(init_map)
+                        )
+                        if not is_init:
+                            _cl.dtype = recurrent_states.dtype
+                            _cl.device = recurrent_states.device
+                            if isinstance(init_map, dict):
+                                init_map[s_idx] = True
+                            else:
+                                _cl.is_recurrent_states_initialized = True
+                        _cl.recurrent_states[s_idx] = recurrent_states
+                        return _cl.recurrent_states[s_idx]
+
+                    # transformers 5.13 direct-Tensor LinearAttentionLayer path:
                     if not getattr(_cl, "is_recurrent_states_initialized", False):
                         _cl.dtype = recurrent_states.dtype
                         _cl.device = recurrent_states.device
@@ -496,7 +653,11 @@ def restore_nemotron_h_cache_from_snapshot(
             if hasattr(cl, "is_recurrent_states_initialized"):
                 cl.dtype = ssm_p.dtype
                 cl.device = ssm_p.device
-                cl.is_recurrent_states_initialized = True
+                cur_ri = getattr(cl, "is_recurrent_states_initialized")
+                if isinstance(cur_ri, dict):
+                    cur_ri[0] = True
+                else:
+                    cl.is_recurrent_states_initialized = True
 
     for ck, conv in sorted(snapshot.conv_states.items(), key=lambda kv: _conv_state_sort_key(kv[0])):
         li = int(ck[0]) if isinstance(ck, tuple) else int(ck)
@@ -509,12 +670,32 @@ def restore_nemotron_h_cache_from_snapshot(
                 cl.dtype = conv_p.dtype
                 cl.device = conv_p.device
                 cl.batch_size = int(conv_p.shape[0])
-                cl.conv_kernel_size = int(conv_p.shape[-1])
-                cl.is_conv_states_initialized = True
+                cur_ksz = getattr(cl, "conv_kernel_size", None)
+                if isinstance(cur_ksz, dict):
+                    cur_ksz[0] = int(conv_p.shape[-1])
+                else:
+                    cl.conv_kernel_size = int(conv_p.shape[-1])
+                cur_ci = getattr(cl, "is_conv_states_initialized")
+                if isinstance(cur_ci, dict):
+                    cur_ci[0] = True
+                else:
+                    cl.is_conv_states_initialized = True
             if hasattr(cl, "has_previous_state") and not callable(
                 getattr(cl, "has_previous_state", None)
             ):
-                cl.has_previous_state = True
+                cur_hp = getattr(cl, "has_previous_state")
+                if isinstance(cur_hp, dict):
+                    cur_hp[0] = True
+                else:
+                    cl.has_previous_state = True
+            if hasattr(cl, "cumulative_length_linear"):
+                cur_cum = getattr(cl, "cumulative_length_linear")
+                if isinstance(cur_cum, torch.Tensor):
+                    cl.cumulative_length_linear = torch.tensor(
+                        int(snapshot.n_pos), dtype=cur_cum.dtype, device=cur_cum.device
+                    )
+                elif isinstance(cur_cum, int):
+                    cl.cumulative_length_linear = int(snapshot.n_pos)
 
     if preserve_autograd:
         make_nemotron_h_autograd_safe_cache(cache)
