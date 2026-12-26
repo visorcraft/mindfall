@@ -198,19 +198,19 @@ def assert_disjoint_train_jsonl_rows(path_str: str) -> None:
 
 _CONCISE_PREAMBLE_RE_LIST: Tuple[re.Pattern, ...] = (
     re.compile(
-        r"^\s*According to (\[mem:\d+\])(?:\s*\([^)]{1,160}\))?,\s*the answer is:\s*(.+)$",
+        r"^\s*According to (\[mem:\d+\])(?:\s*\([^)]{1,160}\))?,\s*the answer is(?::\s*|\s+)(.+)$",
         re.S | re.I,
     ),
     re.compile(
-        r"^\s*Resolving conflicting facts from (\[mem:\d+\]),\s*the latest valid answer is:\s*(.+)$",
+        r"^\s*Resolving conflicting facts from (\[mem:\d+\]),\s*the latest valid answer is(?::\s*|\s+)(.+)$",
         re.S | re.I,
     ),
     re.compile(
-        r"^\s*According to (\[mem:\d+\]),\s*the latest valid answer is:\s*(.+)$",
+        r"^\s*According to (\[mem:\d+\]),\s*the latest valid answer is(?::\s*|\s+)(.+)$",
         re.S | re.I,
     ),
     re.compile(
-        r"^\s*(?:Based on|From)\s+(\[mem:\d+\])(?:\s*\([^)]{1,160}\))?,\s*(?:the\s+(?:latest\s+valid\s+)?answer\s+is:?\s*)(.+)$",
+        r"^\s*(?:Based on|From)\s+(\[mem:\d+\])(?:\s*\([^)]{1,160}\))?,\s*(?:the\s+(?:latest\s+valid\s+)?answer\s+is(?::\s*|\s+))(.+)$",
         re.S | re.I,
     ),
 )
@@ -829,21 +829,36 @@ def build_quota_balanced_schedule(
     *,
     max_steps: int,
     grad_accum_steps: int = 8,
+    bv_quota_slots: int = 0,
     rng: Optional[random.Random] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Construct a deterministic quota-balanced microbatch schedule (`2 repair + 2 tech_anchor +
     1 tms_pos + 1 tms_abs + 2 correct_retention` per 8-row step; preserves round-robin tech_anchor
     category diversity across `formal_papers`, `git_diff`, `fenced_code`).
+
+    When `bv_quota_slots > 0` (`#1025` P1-2), `boundary_verbose` rows are partitioned into a
+    dedicated `"bv"` pool (NEVER pooled with `fr+fa+abs` inside `"repair"`), strictly reserving
+    `bv_quota_slots` per step for `boundary_verbose` whenever `bv` pairs exist and allocating
+    the remaining `grad_accum_steps - eff_bv` slots across the other non-empty buckets.
     """
+    n_mb = max(1, int(grad_accum_steps))
+    bv_q = int(bv_quota_slots)
+    if bv_q < 0 or bv_q > n_mb:
+        raise ValueError(f"bv_quota_slots must be in [0, grad_accum_steps={n_mb}] (got {bv_quota_slots!r})")
+
     r = rng if rng is not None else random.Random(42)
-    pools: Dict[str, List[Dict[str, Any]]] = {s: [] for s in QUOTA_MICROBATCH_SLOTS}
+    slot_order: Tuple[str, ...] = (("bv",) + QUOTA_MICROBATCH_SLOTS) if bv_q > 0 else QUOTA_MICROBATCH_SLOTS
+    pools: Dict[str, List[Dict[str, Any]]] = {s: [] for s in slot_order}
     for p in pairs:
-        slot = classify_quota_microbatch_slot(p)
-        pools[slot].append(dict(p))
+        if bv_q > 0 and str(p.get("pair_kind") or "") == "boundary_verbose":
+            pools["bv"].append(dict(p))
+        else:
+            slot = classify_quota_microbatch_slot(p)
+            pools[slot].append(dict(p))
 
     # Shuffle non-tech pools; for tech_anchor interleave categories round-robin so every 2-slot draw
     # hits distinct technical categories (e.g. 1 formal_papers + 1 git_diff/fenced_code).
-    for s in QUOTA_MICROBATCH_SLOTS:
+    for s in slot_order:
         if s == "tech_anchor" and pools[s]:
             by_cat: Dict[str, List[Dict[str, Any]]] = {}
             for item in pools[s]:
@@ -866,8 +881,18 @@ def build_quota_balanced_schedule(
         else:
             r.shuffle(pools[s])
 
-    avail = [s for s in QUOTA_MICROBATCH_SLOTS if pools[s]]
-    step_quotas = _allocate_step_slot_quotas(grad_accum_steps, avail)
+    avail_other = [s for s in QUOTA_MICROBATCH_SLOTS if pools[s]]
+    step_quotas: Dict[str, int] = {}
+    if bv_q > 0 and pools["bv"]:
+        eff_bv = n_mb if not avail_other else min(bv_q, n_mb)
+        step_quotas["bv"] = eff_bv
+        rem_mb = n_mb - eff_bv
+        if rem_mb > 0 and avail_other:
+            step_quotas.update(_allocate_step_slot_quotas(rem_mb, avail_other))
+    else:
+        step_quotas = _allocate_step_slot_quotas(n_mb, avail_other)
+
+    avail = [s for s in slot_order if pools[s]]
     cursors = {s: 0 for s in avail}
 
     def _draw(slot: str) -> Dict[str, Any]:
@@ -883,14 +908,65 @@ def build_quota_balanced_schedule(
 
     schedule: List[Dict[str, Any]] = []
     for _step in range(max(1, int(max_steps))):
-        for slot in QUOTA_MICROBATCH_SLOTS:
+        for slot in slot_order:
             for _ in range(step_quotas.get(slot, 0)):
                 schedule.append(_draw(slot))
 
     stats = {
-        "pool_sizes": {s: len(pools[s]) for s in QUOTA_MICROBATCH_SLOTS},
-        "step_quotas": {s: int(step_quotas.get(s, 0)) for s in QUOTA_MICROBATCH_SLOTS},
-        "empty_slots": [s for s in QUOTA_MICROBATCH_SLOTS if not pools[s]],
+        "pool_sizes": {s: len(pools[s]) for s in slot_order},
+        "step_quotas": {s: int(step_quotas.get(s, 0)) for s in slot_order},
+        "empty_slots": [s for s in slot_order if not pools[s]],
+        "total_scheduled": len(schedule),
+    }
+    return schedule, stats
+
+
+def build_bv_reserved_schedule(
+    pairs: Sequence[Dict[str, Any]],
+    *,
+    max_steps: int,
+    grad_accum_steps: int = 8,
+    bv_quota_slots: int = 2,
+    shuffle_other: bool = True,
+    rng: Optional[random.Random] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Reserve `bv_quota_slots` per step strictly for `boundary_verbose` even when
+    `--balanced-quota-microbatch` is disabled (`#1025` P1-2).
+    """
+    n_mb = max(1, int(grad_accum_steps))
+    bv_q = int(bv_quota_slots)
+    if bv_q < 0 or bv_q > n_mb:
+        raise ValueError(f"bv_quota_slots must be in [0, grad_accum_steps={n_mb}] (got {bv_quota_slots!r})")
+    r = rng if rng is not None else random.Random(42)
+    bv_pool = [dict(p) for p in pairs if str(p.get("pair_kind") or "") == "boundary_verbose"]
+    other_pool = [dict(p) for p in pairs if str(p.get("pair_kind") or "") != "boundary_verbose"]
+    r.shuffle(bv_pool)
+    if shuffle_other:
+        r.shuffle(other_pool)
+
+    eff_bv = (n_mb if not other_pool else min(bv_q, n_mb)) if (bv_q > 0 and bv_pool) else 0
+    eff_other = (n_mb - eff_bv) if other_pool else 0
+    c_bv = 0
+    c_other = 0
+    schedule: List[Dict[str, Any]] = []
+    for _step in range(max(1, int(max_steps))):
+        for _ in range(eff_bv):
+            if c_bv >= len(bv_pool):
+                r.shuffle(bv_pool)
+                c_bv = 0
+            schedule.append(bv_pool[c_bv])
+            c_bv += 1
+        for _ in range(eff_other):
+            if c_other >= len(other_pool):
+                if shuffle_other:
+                    r.shuffle(other_pool)
+                c_other = 0
+            schedule.append(other_pool[c_other])
+            c_other += 1
+    stats = {
+        "pool_sizes": {"bv": len(bv_pool), "other": len(other_pool)},
+        "step_quotas": {"bv": eff_bv, "other": eff_other},
+        "empty_slots": [k for k, v in (("bv", bv_pool), ("other", other_pool)) if not v],
         "total_scheduled": len(schedule),
     }
     return schedule, stats
@@ -1184,6 +1260,44 @@ def _select_repair_chosen_answer(
     return fallback, "canonical_gold"
 
 
+def _select_bv_teacher_rag_chosen_answer(
+    teacher_rag_answer: Optional[str],
+    *,
+    raw_out: str,
+    pred_words_len: int,
+    cands: Sequence[str],
+    req_syms: Sequence[str],
+    valid_set: Set[str],
+    req_cite_set: Set[str],
+    max_concise_extra_words: int,
+) -> Optional[str]:
+    """AI Guru Point 2 (`--bv-use-teacher-rag-ypos`, `#1025`): accept the exact on-policy Text-RAG
+    rollout as `y_pos` for `boundary_verbose` iff it is non-abstaining, grounded in `valid_set`
+    (non-empty valid `[mem:ID]` whenever `valid_set` is non-empty), covers `req_cite_set`, matches
+    gold with clean polarity/no hedging/exact symbols, is concise (`<= max_concise_extra_words`),
+    and is strictly shorter than the KV rollout `y_neg`.
+    """
+    t_raw = str(teacher_rag_answer or "").strip()
+    if not t_raw or t_raw == raw_out:
+        return None
+    if _ABSTAIN_RE.search(t_raw) or _PRIVACY_DISCLAIMER_RE.search(t_raw):
+        return None
+    t_cites = _CITE_ID_RE.findall(t_raw)
+    if valid_set and (not t_cites or any(cid not in valid_set for cid in t_cites)):
+        return None
+    if req_cite_set and not req_cite_set.issubset(set(t_cites)):
+        return None
+    t_matched, t_extra = _match_gold_candidate(t_raw, cands)
+    if t_matched is None or t_extra is None or int(t_extra) > int(max_concise_extra_words):
+        return None
+    t_body = _strip_citations(t_raw)
+    if not all(_exact_symbol_present(s, t_body) for s in req_syms):
+        return None
+    if len(_norm_words(t_raw)) >= int(pred_words_len):
+        return None
+    return t_raw
+
+
 def verify_and_build_boundary_pair(
     rollout_text: str,
     gold_answer: str,
@@ -1202,6 +1316,7 @@ def verify_and_build_boundary_pair(
     keep_clean_abstention_sft: bool = False,
     keep_correct_retention: bool = False,
     include_uncited_bv_stop: bool = False,
+    bv_use_teacher_rag_ypos: bool = False,
     max_repair_pos_words: int = 24,
 ) -> Optional[Dict[str, Any]]:
     """Deterministic on-policy verifier building a `(y_pos, y_neg)` preference pair, positive
@@ -1353,7 +1468,28 @@ def verify_and_build_boundary_pair(
             valid_chunk_ids=valid_chunk_ids,
             gold_cite_ids=eff_gold_cites,
         )
-        if not y_pos_bv or y_pos_bv.strip() == raw_out:
+        chosen_src_bv = "canonical_gold"
+        if bool(bv_use_teacher_rag_ypos) and teacher_rag_answer:
+            t_bv = _select_bv_teacher_rag_chosen_answer(
+                teacher_rag_answer,
+                raw_out=raw_out,
+                pred_words_len=len(pred_words),
+                cands=cands,
+                req_syms=req_syms,
+                valid_set=valid_set,
+                req_cite_set=req_cite_set,
+                max_concise_extra_words=max_concise_extra_words,
+            )
+            if t_bv is not None:
+                y_pos_bv = t_bv
+                chosen_src_bv = "teacher_rag_bv"
+        bv_cites = _CITE_ID_RE.findall(y_pos_bv) if y_pos_bv else []
+        bv_cites_ok = (
+            (len(bv_cites) > 0 and all(c in valid_set for c in bv_cites))
+            if valid_set
+            else True
+        ) and ((not req_cite_set) or req_cite_set.issubset(set(bv_cites)))
+        if not y_pos_bv or not bv_cites_ok or y_pos_bv.strip() == raw_out:
             return None
         if not bool(allow_longer_y_pos) and len(_norm_words(y_pos_bv)) >= len(pred_words):
             return None
@@ -1365,12 +1501,13 @@ def verify_and_build_boundary_pair(
             "contains_gold": True,
             "grounded_cite": True,
             "symbols_ok": True,
-            "chosen_source": "canonical_gold",
+            "chosen_source": chosen_src_bv,
         }
 
-    # 2b. Batch 6 opt-in (`--include-uncited-bv-stop`, `#996`/`#1000`): verbose gold-containing rollout
-    # without a grounded `[mem:ID]` still emits `boundary_verbose` using canonical gold's valid `[mem:ID]`
-    # so it receives `L_stop` + `bv` DPO instead of routing to `factual_repair` (`eos_stop_weight = 0.0`)!
+    # 2b. Batch 6 opt-in (`--include-uncited-bv-stop`, `#996`/`#1000`, hardened in `#1025` P1-2):
+    # verbose gold-containing rollout without a grounded `[mem:ID]` emits `boundary_verbose` ONLY when
+    # `y_pos` preserves a valid grounded `[mem:ID]` (from canonical gold or verified Text-RAG teacher)
+    # whenever `valid_set` is non-empty — NEVER dropping `[mem:ID]` into bare uncited `"Paris"`!
     if (
         bool(include_uncited_bv_stop)
         and matched_cand is not None
@@ -1385,8 +1522,30 @@ def verify_and_build_boundary_pair(
             valid_chunk_ids=valid_chunk_ids,
             gold_cite_ids=eff_gold_cites,
         )
+        chosen_src_ubv = "canonical_gold"
+        if bool(bv_use_teacher_rag_ypos) and teacher_rag_answer:
+            t_ubv = _select_bv_teacher_rag_chosen_answer(
+                teacher_rag_answer,
+                raw_out=raw_out,
+                pred_words_len=len(pred_words),
+                cands=cands,
+                req_syms=req_syms,
+                valid_set=valid_set,
+                req_cite_set=req_cite_set,
+                max_concise_extra_words=max_concise_extra_words,
+            )
+            if t_ubv is not None:
+                y_pos_ubv = t_ubv
+                chosen_src_ubv = "teacher_rag_bv"
+        ubv_cites = _CITE_ID_RE.findall(y_pos_ubv) if y_pos_ubv else []
+        ubv_cites_ok = (
+            (len(ubv_cites) > 0 and all(c in valid_set for c in ubv_cites))
+            if valid_set
+            else True
+        ) and ((not req_cite_set) or req_cite_set.issubset(set(ubv_cites)))
         if (
             y_pos_ubv
+            and ubv_cites_ok
             and y_pos_ubv.strip() != raw_out
             and (bool(allow_longer_y_pos) or len(_norm_words(y_pos_ubv)) < len(pred_words))
         ):
@@ -1398,7 +1557,7 @@ def verify_and_build_boundary_pair(
                 "contains_gold": True,
                 "grounded_cite": False,
                 "symbols_ok": True,
-                "chosen_source": "canonical_gold",
+                "chosen_source": chosen_src_ubv,
             }
 
     # 3. Missing gold fact, missing symbol, or ungrounded/missing required citation -> `factual_repair`
@@ -1649,6 +1808,161 @@ def compute_long_code_continue_margin_loss(
     }
 
 
+def _find_first_divergent_from_ids(
+    ids_a: Sequence[int],
+    ids_b: Sequence[int],
+) -> Optional[Tuple[int, int, int]]:
+    """Return `(prefix_len, tok_a, tok_b)` at the first token index where `ids_a` and `ids_b` differ."""
+    lim = min(len(ids_a), len(ids_b))
+    for i in range(lim):
+        a_i = int(ids_a[i])
+        b_i = int(ids_b[i])
+        if a_i != b_i:
+            return i, a_i, b_i
+    return None
+
+
+def compute_first_divergent_decision_margin_loss(
+    torch_mod: Any,
+    logits: Any,
+    q_len: int,
+    pos_ids: Sequence[int],
+    neg_ids: Sequence[int],
+    *,
+    margin: float = 2.0,
+    eos_token_ids: Optional[Sequence[int]] = None,
+) -> Tuple[Optional[Any], Optional[float], float, Optional[Tuple[int, int, int]]]:
+    """Codex `#1024` Path A — First-Divergent-Token Decision Margin loss:
+
+        L_decision = softplus(m - [z(g | h) - z(b | h)])
+
+    evaluated at the exact first token index `prefix_len` where `pos_ids` (`y+` including EOS)
+    and `neg_ids` (`y-`) diverge after their shared prefix `h = q_ids + pos_ids[:prefix_len]`.
+    Directly reuses `pi_pos_logits` at `div_pos = q_len + prefix_len - 1` (zero extra forward
+    pass, full gradient flow through `dpo_two_pass_doc_vjp`).
+
+    When `eos_token_ids` has multiple stop tokens (e.g. Bolt `{<eos>=1, <turn|>=106, 50}`) and
+    exactly one of `(g_tok, b_tok)` is an EOS token, aggregates the stop side via `logsumexp`
+    over `eos_token_ids` so stop-vs-continue gradients flow directly into Bolt's native `<turn|>`
+    stop token without fighting `<eos>`.
+
+    Returns `(loss_tensor, loss_float, acc_0_or_1, (prefix_len, g_tok, b_tok))`.
+    """
+    div = _find_first_divergent_from_ids(pos_ids, neg_ids)
+    if div is None:
+        return None, None, 0.0, None
+    prefix_len, g_tok, b_tok = div
+    div_pos = int(q_len) + int(prefix_len) - 1
+    seq_len = int(logits.shape[1])
+    vocab_size = int(logits.shape[-1])
+    if (
+        div_pos < 0
+        or div_pos >= seq_len
+        or not (0 <= g_tok < vocab_size)
+        or not (0 <= b_tok < vocab_size)
+        or g_tok == b_tok
+    ):
+        return None, None, 0.0, None
+    z = logits[0, div_pos, :].float()
+    valid_eos = sorted(
+        {
+            int(e)
+            for e in (eos_token_ids or ())
+            if isinstance(e, int) and not isinstance(e, bool) and 0 <= int(e) < vocab_size
+        }
+    )
+    eos_set = set(valid_eos)
+    if len(valid_eos) > 1 and (g_tok in eos_set) != (b_tok in eos_set):
+        eos_idx = torch_mod.tensor(valid_eos, dtype=torch_mod.long, device=z.device)
+        z_eos = torch_mod.logsumexp(z.index_select(-1, eos_idx), dim=-1)
+        z_g = z_eos if g_tok in eos_set else z[g_tok]
+        z_b = z_eos if b_tok in eos_set else z[b_tok]
+    else:
+        z_g = z[g_tok]
+        z_b = z[b_tok]
+    diff = z_g - z_b
+    loss = torch_mod.nn.functional.softplus(float(margin) - diff)
+    loss_f = float(loss.detach().item())
+    if not math.isfinite(loss_f):
+        return None, None, 0.0, None
+    acc = 1.0 if float(diff.detach().item()) > 0.0 else 0.0
+    return loss, loss_f, acc, (prefix_len, g_tok, b_tok)
+
+
+def resolve_eos_token_ids_clean(
+    tokenizer: Any,
+    *,
+    cfg: Any = None,
+    generation_config: Any = None,
+) -> List[int]:
+    """Resolve deduplicated valid EOS token IDs while strictly excluding `None`, `< 0`, `bool`,
+    and `tokenizer.unk_token_id` (`#1025` P1-1: prevents Bolt `<end_of_turn> -> <unk>=3` from
+    polluting `eos_ids`!).
+    """
+    raw_unk = getattr(tokenizer, "unk_token_id", None)
+    unk_id: Optional[int] = (
+        int(raw_unk)
+        if isinstance(raw_unk, int) and not isinstance(raw_unk, bool) and raw_unk >= 0
+        else None
+    )
+    eos_ids: List[int] = []
+
+    def _add(val: Any) -> None:
+        if isinstance(val, (list, tuple, set)):
+            for x in val:
+                _add(x)
+        elif (
+            isinstance(val, int)
+            and not isinstance(val, bool)
+            and val >= 0
+            and (unk_id is None or val != unk_id)
+            and val not in eos_ids
+        ):
+            eos_ids.append(val)
+
+    _add(getattr(tokenizer, "eos_token_id", None))
+    if hasattr(tokenizer, "convert_tokens_to_ids"):
+        for _etok in ("<turn|>", "<eos>", "<end_of_turn>"):
+            try:
+                _tid = tokenizer.convert_tokens_to_ids(_etok)
+            except Exception:
+                _tid = None
+            _add(_tid)
+    _add(getattr(cfg, "eos_token_id", None))
+    _add(getattr(getattr(cfg, "text_config", None), "eos_token_id", None))
+    _add(getattr(generation_config, "eos_token_id", None))
+    return eos_ids
+
+
+def resolve_abstain_token2_pair_or_raise(
+    tokenizer: Any,
+    abstain_token2_margin_weight: float,
+    *,
+    resolve_fn: Any = None,
+) -> Tuple[Optional[int], Optional[int]]:
+    """Resolve `(cannot_tok_id, do_tok_id)` for Stage-2 P0-4 token-2 abstention margin (`#1025`
+    AI Guru Pt 1). Fails closed with `ValueError` when `weight > 0` and the tokenizer pair is
+    missing or ambiguous.
+    """
+    w = float(abstain_token2_margin_weight)
+    if not math.isfinite(w) or w < 0.0:
+        raise ValueError(f"--abstain-token2-margin-weight must be finite >= 0 (got {abstain_token2_margin_weight!r})")
+    if w <= 0.0:
+        return None, None
+    fn = resolve_fn
+    if fn is None:
+        from train_approach2_mongrel_kv_lora import _resolve_abstain_token2_pair
+
+        fn = _resolve_abstain_token2_pair
+    c_id, d_id = fn(tokenizer)
+    if c_id is None or d_id is None or int(c_id) == int(d_id):
+        raise ValueError(
+            f"--abstain-token2-margin-weight={w} requires unambiguous 'I cannot' vs 'I do' "
+            f"2nd-token IDs from tokenizer, got ({c_id!r}, {d_id!r})"
+        )
+    return int(c_id), int(d_id)
+
+
 def _forward_with_active_controller(
     model: Any,
     qa_ids: Sequence[int],
@@ -1743,6 +2057,7 @@ def compute_phase_a_cache_fingerprint(
     sample_temp: float = 0.5,
     keep_correct_retention: bool = False,
     include_uncited_bv_stop: bool = False,
+    bv_use_teacher_rag_ypos: bool = False,
     max_concise_extra_words: int = 2,
 ) -> Tuple[Dict[str, Any], str]:
     """Deterministic `v2` fingerprint for Phase A pair cache auto-invalidation (`#864` + Batch 5 `P0-5`)."""
@@ -1775,6 +2090,7 @@ def compute_phase_a_cache_fingerprint(
         "keep_clean_abstention_sft": bool(keep_clean_abstention_sft),
         "keep_correct_retention": bool(keep_correct_retention),
         "include_uncited_bv_stop": bool(include_uncited_bv_stop),
+        "bv_use_teacher_rag_ypos": bool(bv_use_teacher_rag_ypos),
         "allow_longer_y_pos": bool(allow_longer_y_pos),
         "prefer_concise_sft": bool(prefer_concise_sft),
         "max_gold_words": int(max_gold_words),
@@ -2023,6 +2339,28 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
     keep_clean_abstention_sft = bool(getattr(args, "keep_clean_abstention_sft", False))
     keep_correct_retention = bool(getattr(args, "keep_correct_retention", False))
     include_uncited_bv_stop = bool(getattr(args, "include_uncited_bv_stop", False))
+    bv_use_teacher_rag_ypos = bool(getattr(args, "bv_use_teacher_rag_ypos", False))
+    grad_accum_cfg = max(1, int(getattr(args, "grad_accum_steps", 8)))
+    bv_quota_slots = int(getattr(args, "bv_quota_slots", 0))
+    if bv_quota_slots < 0 or bv_quota_slots > grad_accum_cfg:
+        raise ValueError(
+            f"--bv-quota-slots must be in [0, grad_accum_steps={grad_accum_cfg}] (got {bv_quota_slots!r})"
+        )
+    first_divergent_margin_weight = float(getattr(args, "first_divergent_margin_weight", 0.0))
+    if not math.isfinite(first_divergent_margin_weight) or first_divergent_margin_weight < 0.0:
+        raise ValueError(
+            f"--first-divergent-margin-weight must be finite >= 0 (got {first_divergent_margin_weight!r})"
+        )
+    first_divergent_margin = float(getattr(args, "first_divergent_margin", 2.0))
+    if not math.isfinite(first_divergent_margin) or first_divergent_margin < 0.0:
+        raise ValueError(
+            f"--first-divergent-margin must be finite >= 0 (got {first_divergent_margin!r})"
+        )
+    abstain_token2_margin_weight = float(getattr(args, "abstain_token2_margin_weight", 0.0))
+    if not math.isfinite(abstain_token2_margin_weight) or abstain_token2_margin_weight < 0.0:
+        raise ValueError(
+            f"--abstain-token2-margin-weight must be finite >= 0 (got {abstain_token2_margin_weight!r})"
+        )
     rpo_only = bool(getattr(args, "rpo_only", False))
     bv_dpo_weight = float(getattr(args, "bv_dpo_weight", 0.0))
     if not math.isfinite(bv_dpo_weight) or bv_dpo_weight < 0.0:
@@ -2067,10 +2405,12 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
         _find_decoder_layers,
         _is_abstention_example,
         _pack_doc_txt_safely,
+        _resolve_abstain_token2_pair,
         _save_adapter_checkpoint,
         _split_mem_result_blocks,
         apply_pack_order_to_doc,
         build_mongrel_kv_sft_examples,
+        compute_w20_abstain_token2_margin_loss,
         split_global_attn_param_groups,
     )
 
@@ -2093,6 +2433,11 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
     tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=True)
     if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
         tokenizer.pad_token = tokenizer.eos_token
+    abs_tok2_cannot_id, abs_tok2_do_id = resolve_abstain_token2_pair_or_raise(
+        tokenizer,
+        abstain_token2_margin_weight,
+        resolve_fn=_resolve_abstain_token2_pair,
+    )
 
     attn_impl = resolve_hf_attn_implementation(
         str(getattr(args, "attn_implementation", "auto")),
@@ -2117,22 +2462,13 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
         ).to(device)
     base_model.config.use_cache = False
 
-    # Resolve full stop-token set including Bolt `{1, 50, 106}` (`#864` P1-3).
-    eos_ids: List[int] = []
-    def _add_eos_cand(val: Any) -> None:
-        if isinstance(val, (list, tuple, set)):
-            for x in val:
-                _add_eos_cand(x)
-        elif isinstance(val, int) and val >= 0 and val not in eos_ids:
-            eos_ids.append(val)
-
-    _add_eos_cand(getattr(tokenizer, "eos_token_id", None))
-    if hasattr(tokenizer, "convert_tokens_to_ids"):
-        for _etok in ("<turn|>", "<eos>", "<end_of_turn>"):
-            _add_eos_cand(tokenizer.convert_tokens_to_ids(_etok))
-    _add_eos_cand(getattr(cfg, "eos_token_id", None))
-    _add_eos_cand(getattr(getattr(cfg, "text_config", None), "eos_token_id", None))
-    _add_eos_cand(getattr(getattr(base_model, "generation_config", None), "eos_token_id", None))
+    # Resolve full stop-token set while strictly excluding `<unk>` (`#1025` P1-1: prevents Bolt
+    # `<end_of_turn> -> <unk>=3` from polluting `eos_ids`!).
+    eos_ids = resolve_eos_token_ids_clean(
+        tokenizer,
+        cfg=cfg,
+        generation_config=getattr(base_model, "generation_config", None),
+    )
     if not eos_ids:
         raise RuntimeError("Could not resolve any valid EOS token IDs from tokenizer or model config")
 
@@ -2198,6 +2534,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
         prefer_concise_sft = bool(getattr(args, "prefer_concise_sft", True))
         raw_train_examples: Optional[List[Dict[str, Any]]] = None
         teacher_rag_used = 0
+        teacher_rag_bv_used = 0
         teacher_rag_fallback_gold = 0
 
         phase_a_fp, phase_a_fp_sha = compute_phase_a_cache_fingerprint(
@@ -2215,6 +2552,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
             keep_clean_abstention_sft=keep_clean_abstention_sft,
             keep_correct_retention=keep_correct_retention,
             include_uncited_bv_stop=include_uncited_bv_stop,
+            bv_use_teacher_rag_ypos=bv_use_teacher_rag_ypos,
             allow_longer_y_pos=allow_longer_y_pos,
             prefer_concise_sft=prefer_concise_sft,
             max_gold_words=max_gold_words,
@@ -2399,10 +2737,11 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                                 keep_clean_abstention_sft=keep_clean_abstention_sft,
                                 keep_correct_retention=keep_correct_retention,
                                 include_uncited_bv_stop=include_uncited_bv_stop,
+                                bv_use_teacher_rag_ypos=bv_use_teacher_rag_ypos,
                                 max_repair_pos_words=max_gold_words,
                             )
                             pair = probe_pair
-                            if (
+                            need_teacher_for_repair = (
                                 teacher_rag_repair
                                 and not is_abs
                                 and probe_pair is not None
@@ -2413,7 +2752,14 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                                         and not bool(probe_pair.get("contains_gold"))
                                     )
                                 )
-                            ):
+                            )
+                            need_teacher_for_bv = (
+                                bv_use_teacher_rag_ypos
+                                and not is_abs
+                                and probe_pair is not None
+                                and str(probe_pair.get("pair_kind")) == "boundary_verbose"
+                            )
+                            if need_teacher_for_repair or need_teacher_for_bv:
                                 if not teacher_rag_computed:
                                     teacher_rag_computed = True
                                     t_adp = "teacher" if has_separate_teacher_adapter else "ref"
@@ -2448,11 +2794,14 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                                     keep_clean_abstention_sft=keep_clean_abstention_sft,
                                     keep_correct_retention=keep_correct_retention,
                                     include_uncited_bv_stop=include_uncited_bv_stop,
+                                    bv_use_teacher_rag_ypos=bv_use_teacher_rag_ypos,
                                     max_repair_pos_words=max_gold_words,
                                 )
                                 if pair is not None:
-                                    if pair.get("chosen_source") == "teacher_rag":
+                                    if pair.get("chosen_source") in ("teacher_rag", "teacher_rag_bv"):
                                         teacher_rag_used += 1
+                                        if pair.get("chosen_source") == "teacher_rag_bv":
+                                            teacher_rag_bv_used += 1
                                     else:
                                         teacher_rag_fallback_gold += 1
                             if pair is not None:
@@ -2490,7 +2839,8 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                         )
             print(
                 f"[boundary-dpo] Phase A complete: {len(pairs)} pairs ({format_pair_counts_all_kinds(pair_counts)}) "
-                f"teacher_rag_used={teacher_rag_used} fallback_gold={teacher_rag_fallback_gold}",
+                f"teacher_rag_used={teacher_rag_used} teacher_rag_bv_used={teacher_rag_bv_used} "
+                f"fallback_gold={teacher_rag_fallback_gold}",
                 flush=True,
             )
 
@@ -2640,7 +2990,9 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
             "boundary_verbose_capped_dropped": bv_capped_dropped,
             "max_boundary_verbose_fraction": max_bv_frac,
             "teacher_rag_repair": teacher_rag_repair,
+            "bv_use_teacher_rag_ypos": bv_use_teacher_rag_ypos,
             "teacher_rag_used": teacher_rag_used,
+            "teacher_rag_bv_used": teacher_rag_bv_used,
             "teacher_rag_fallback_gold": teacher_rag_fallback_gold,
             "keep_clean_abstention_sft": keep_clean_abstention_sft,
             "long_code_anchor_ratio": long_code_anchor_ratio,
@@ -2699,13 +3051,29 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                 pairs,
                 max_steps=max_steps,
                 grad_accum_steps=grad_accum,
+                bv_quota_slots=bv_quota_slots,
                 rng=rng,
             )
             print(
-                f"[boundary-dpo] Balanced-quota microbatch enabled: "
+                f"[boundary-dpo] Balanced-quota microbatch enabled (bv_quota_slots={bv_quota_slots}): "
                 f"pools={quota_schedule_stats['pool_sizes']} "
                 f"step_quotas={quota_schedule_stats['step_quotas']} "
                 f"empty_slots={quota_schedule_stats['empty_slots']}",
+                flush=True,
+            )
+        elif bv_quota_slots > 0:
+            scheduled_pairs, quota_schedule_stats = build_bv_reserved_schedule(
+                pairs,
+                max_steps=max_steps,
+                grad_accum_steps=grad_accum,
+                bv_quota_slots=bv_quota_slots,
+                shuffle_other=(long_code_anchor_ratio <= 0.0),
+                rng=rng,
+            )
+            print(
+                f"[boundary-dpo] Dedicated bv-quota microbatch enabled (bv_quota_slots={bv_quota_slots}): "
+                f"pools={quota_schedule_stats['pool_sizes']} "
+                f"step_quotas={quota_schedule_stats['step_quotas']}",
                 flush=True,
             )
         else:
@@ -2723,6 +3091,8 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
             valid_mb = 0
             dpo_mb = 0
             anchor_mb = 0
+            fdiv_mb = 0
+            abs_tok2_mb = 0
             step_vjp_replayed = 0
             step_kind_counts: Counter = Counter()
             step_kind_loss_sum: Dict[str, float] = {}
@@ -2731,6 +3101,9 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
             acc_dpo = 0.0
             acc_eos = 0.0
             acc_pref = 0.0
+            acc_fdiv = 0.0
+            acc_fdiv_acc = 0.0
+            acc_abs_tok2 = 0.0
             for _mb in range(grad_accum):
                 if cursor >= len(scheduled_pairs):
                     if balanced_quota_microbatch:
@@ -2738,6 +3111,16 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                             pairs,
                             max_steps=max_steps,
                             grad_accum_steps=grad_accum,
+                            bv_quota_slots=bv_quota_slots,
+                            rng=rng,
+                        )
+                    elif bv_quota_slots > 0:
+                        scheduled_pairs, _ = build_bv_reserved_schedule(
+                            pairs,
+                            max_steps=max_steps,
+                            grad_accum_steps=grad_accum,
+                            bv_quota_slots=bv_quota_slots,
+                            shuffle_other=(long_code_anchor_ratio <= 0.0),
                             rng=rng,
                         )
                     elif long_code_anchor_ratio > 0.0:
@@ -2861,6 +3244,20 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                             )
                             if cont_loss is not None and lw["long_anti_eos_weight"] > 0.0:
                                 loss = loss + lw["long_anti_eos_weight"] * cont_loss
+                        abs_tok2_loss_pos = None
+                        if pkind == "abstention_anchor" and abstain_token2_margin_weight > 0.0:
+                            abs_tok2_loss_pos, _at2_v, _at2_st = compute_w20_abstain_token2_margin_loss(
+                                torch,
+                                pi_pos_logits,
+                                len(q_ids),
+                                qa_pos,
+                                answer_text=str(rec.get("y_pos") or ""),
+                                cannot_token_id=abs_tok2_cannot_id,
+                                do_token_id=abs_tok2_do_id,
+                                gamma=1.0,
+                            )
+                            if abs_tok2_loss_pos is not None:
+                                loss = loss + abstain_token2_margin_weight * abs_tok2_loss_pos
                         if lw["ref_kl_weight"] > 0.0 and ref_pos_logits is not None:
                             st_p = len(q_ids) - 1
                             en_p = min(len(qa_pos) - 1, int(pi_pos_logits.shape[1]), int(ref_pos_logits.shape[1]))
@@ -2885,6 +3282,9 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                     loss_f = float(loss.detach().item())
                     valid_mb += 1
                     anchor_mb += 1
+                    if abs_tok2_loss_pos is not None:
+                        abs_tok2_mb += 1
+                        acc_abs_tok2 += float(abs_tok2_loss_pos.detach().item())
                     step_kind_counts[pkind] += 1
                     step_kind_loss_sum[pkind] = step_kind_loss_sum.get(pkind, 0.0) + loss_f
                     acc_loss += loss_f
@@ -2991,6 +3391,45 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                         )
                         if eos_loss is not None:
                             loss = loss + lw["eos_stop_weight"] * eos_loss
+
+                    # Codex #1024 Path A: First-Divergent-Token Decision Margin on paired rows
+                    # directly over `pi_pos_logits` (zero extra forward pass, full doc-VJP flow!).
+                    fdiv_loss = None
+                    fdiv_acc = 0.0
+                    if first_divergent_margin_weight > 0.0 and pkind in (
+                        "boundary_verbose",
+                        "factual_repair",
+                        "false_abstain_repair",
+                        "abstention_anchor",
+                    ):
+                        fdiv_loss, _fdiv_v, fdiv_acc, _fdiv_tup = compute_first_divergent_decision_margin_loss(
+                            torch,
+                            pi_pos_logits,
+                            len(q_ids),
+                            pos_ids,
+                            neg_ids,
+                            margin=first_divergent_margin,
+                            eos_token_ids=eos_ids,
+                        )
+                        if fdiv_loss is not None:
+                            loss = loss + first_divergent_margin_weight * fdiv_loss
+
+                    # AI Guru Point 1: Stage-2 P0-4 2nd-token abstention margin (`" cannot"` vs `" do"`).
+                    abs_tok2_loss_pair = None
+                    if pkind == "abstention_anchor" and abstain_token2_margin_weight > 0.0:
+                        abs_tok2_loss_pair, _at2p_v, _at2p_st = compute_w20_abstain_token2_margin_loss(
+                            torch,
+                            pi_pos_logits,
+                            len(q_ids),
+                            qa_pos,
+                            answer_text=str(rec.get("y_pos") or ""),
+                            cannot_token_id=abs_tok2_cannot_id,
+                            do_token_id=abs_tok2_do_id,
+                            gamma=1.0,
+                        )
+                        if abs_tok2_loss_pair is not None:
+                            loss = loss + abstain_token2_margin_weight * abs_tok2_loss_pair
+
                     if lw["ref_kl_weight"] > 0.0 and ref_pos_logits is not None:
                         st_p, en_p = compute_ref_kl_slice_bounds(
                             len(q_ids),
@@ -3026,6 +3465,13 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                     dpo_mb += 1
                     acc_dpo += float(dpo_loss.detach().item())
                     acc_pref += pref_ok
+                if fdiv_loss is not None:
+                    fdiv_mb += 1
+                    acc_fdiv += float(fdiv_loss.detach().item())
+                    acc_fdiv_acc += fdiv_acc
+                if abs_tok2_loss_pair is not None:
+                    abs_tok2_mb += 1
+                    acc_abs_tok2 += float(abs_tok2_loss_pair.detach().item())
                 step_kind_counts[pkind] += 1
                 step_kind_loss_sum[pkind] = step_kind_loss_sum.get(pkind, 0.0) + loss_f
                 acc_loss += loss_f
@@ -3058,6 +3504,11 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                 "ce": round(acc_ce / float(valid_mb), 4),
                 "dpo": round(acc_dpo / float(max(1, dpo_mb)), 4) if dpo_mb > 0 else 0.0,
                 "eos": round(acc_eos / float(valid_mb), 4),
+                "fdiv_loss": round(acc_fdiv / float(max(1, fdiv_mb)), 4) if fdiv_mb > 0 else 0.0,
+                "fdiv_acc": round(acc_fdiv_acc / float(max(1, fdiv_mb)), 4) if fdiv_mb > 0 else 0.0,
+                "fdiv_mb": fdiv_mb,
+                "abs_tok2_loss": round(acc_abs_tok2 / float(max(1, abs_tok2_mb)), 4) if abs_tok2_mb > 0 else 0.0,
+                "abs_tok2_mb": abs_tok2_mb,
                 "pref_acc": round(acc_pref / float(max(1, dpo_mb)), 4) if dpo_mb > 0 else 0.0,
                 "grad_norm": round(grad_norm_val, 4),
                 "valid_mb": valid_mb,
@@ -3072,6 +3523,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                 print(
                     f"[boundary-dpo] step {step}/{max_steps} lr_s={lr_scale:.2f} loss={rec_s['loss']:.4f} "
                     f"ce={rec_s['ce']:.4f} dpo={rec_s['dpo']:.4f} eos={rec_s['eos']:.4f} "
+                    f"fdiv={rec_s['fdiv_loss']:.4f} fdiv_acc={rec_s['fdiv_acc']:.3f} "
                     f"pref_acc={rec_s['pref_acc']:.3f} gnorm={rec_s['grad_norm']:.3f} "
                     f"vjp={step_vjp_replayed}/{valid_mb} "
                     f"kinds={{fr:{kc['factual_repair']},fa:{kc['false_abstain_repair']},"
@@ -3118,6 +3570,12 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                 "eos_continue_weight": eos_continue_weight,
                 "ref_kl_exclude_eos": ref_kl_exclude_eos,
                 "include_uncited_bv_stop": include_uncited_bv_stop,
+                "bv_use_teacher_rag_ypos": bv_use_teacher_rag_ypos,
+                "bv_quota_slots": bv_quota_slots,
+                "first_divergent_margin_weight": first_divergent_margin_weight,
+                "first_divergent_margin": first_divergent_margin,
+                "abstain_token2_margin_weight": abstain_token2_margin_weight,
+                "eos_ids": [int(x) for x in eos_ids],
                 "balanced_quota_microbatch": balanced_quota_microbatch,
                 "quota_schedule_stats": quota_schedule_stats,
                 "warmup_steps": warmup_steps,
@@ -3221,7 +3679,37 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--include-uncited-bv-stop",
         action="store_true",
         default=False,
-        help="Batch 6 opt-in: route verbose gold-containing rollouts without a grounded [mem:ID] to boundary_verbose (with canonical gold's valid [mem:ID] in y_pos) so they receive L_stop + bv DPO (default False)",
+        help="Batch 6 opt-in: route verbose gold-containing rollouts without a grounded [mem:ID] to boundary_verbose (only when y_pos has a valid grounded [mem:ID]) so they receive L_stop + bv DPO (default False)",
+    )
+    p.add_argument(
+        "--bv-quota-slots",
+        type=int,
+        default=0,
+        help="Batch 7 P1-2: dedicated per-step microbatch slots strictly reserved for boundary_verbose pairs (never pooled with fr+fa+abs; 0 = legacy default)",
+    )
+    p.add_argument(
+        "--bv-use-teacher-rag-ypos",
+        action="store_true",
+        default=False,
+        help="Batch 7 AI Guru Pt 2: during Phase A bv mining, use verified concise shorter on-policy Text-RAG rollout as y_pos (chosen_source=teacher_rag_bv), falling back to canonical gold",
+    )
+    p.add_argument(
+        "--first-divergent-margin-weight",
+        type=float,
+        default=0.0,
+        help="Batch 7 Codex #1024 Path A: weight on first-divergent-token decision margin L_decision = softplus(m - [z(g|h) - z(b|h)]) across paired rows (default 0.0)",
+    )
+    p.add_argument(
+        "--first-divergent-margin",
+        type=float,
+        default=2.0,
+        help="Batch 7 Codex #1024 Path A: target logit margin m for first-divergent-token decision loss (default 2.0)",
+    )
+    p.add_argument(
+        "--abstain-token2-margin-weight",
+        type=float,
+        default=0.0,
+        help="Batch 7 AI Guru Pt 1: Stage-2 P0-4 2nd-token abstention margin weight softplus(1.0 - (z_cannot - z_do)) on canonical 'I cannot' abstention_anchor rows (clean & paired; fails closed on ambiguous tokenizer; default 0.0)",
     )
     p.add_argument(
         "--balanced-quota-microbatch",

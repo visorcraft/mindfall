@@ -221,15 +221,15 @@ def compute_unlikelihood_term(torch_mod: Any, logits_row: Any, banned_token_ids:
 
 _CONCISE_PREAMBLE_PATTERNS = (
     re.compile(
-        r"^\s*According to (\[mem:\d+\])(?:\s*\([^)]{1,160}\))?,\s*the answer is:\s*(.+)$",
+        r"^\s*According to (\[mem:\d+\])(?:\s*\([^)]{1,160}\))?,\s*the answer is(?::\s*|\s+)(.+)$",
         re.S | re.I,
     ),
     re.compile(
-        r"^\s*Resolving conflicting facts from (\[mem:\d+\]),\s*the latest valid answer is:\s*(.+)$",
+        r"^\s*Resolving conflicting facts from (\[mem:\d+\]),\s*the latest valid answer is(?::\s*|\s+)(.+)$",
         re.S | re.I,
     ),
     re.compile(
-        r"^\s*According to (\[mem:\d+\]),\s*the latest valid answer is:\s*(.+)$",
+        r"^\s*According to (\[mem:\d+\]),\s*the latest valid answer is(?::\s*|\s+)(.+)$",
         re.S | re.I,
     ),
 )
@@ -4736,19 +4736,40 @@ def build_counterfactual_sibling_pair(
     return doc_neg, ans_neg, lit_a, lit_b
 
 
+def find_first_divergent_from_token_ids(
+    ids_a: Sequence[int],
+    ids_b: Sequence[int],
+) -> Optional[Tuple[int, int, int]]:
+    """Return `(prefix_len, tok_a, tok_b)` at the first token index where `ids_a` and `ids_b` diverge."""
+    lim = min(len(ids_a), len(ids_b))
+    for i in range(lim):
+        a_i = int(ids_a[i])
+        b_i = int(ids_b[i])
+        if a_i != b_i:
+            return i, a_i, b_i
+    return None
+
+
 def find_first_divergent_token_ids(
     tokenizer: Any,
     ans_a: str,
     ans_b: str,
+    *,
+    eos_token_id: Optional[int] = None,
 ) -> Optional[Tuple[int, int, int]]:
-    """Return `(prefix_len, tok_a, tok_b)` at the first token where `ans_a` and `ans_b` diverge."""
+    """Return `(prefix_len, tok_a, tok_b)` at the first token where `ans_a` and `ans_b` diverge.
+
+    When `eos_token_id` is supplied, appends it to both token sequences before diffing so
+    prefix-extension pairs (e.g. concise `y+` + EOS vs verbose `y-` + EOS) return the exact
+    `(prefix_len, eos_token_id, continuation_tok)` decision point instead of `None`.
+    """
     ids_a = [int(x) for x in tokenizer(ans_a, add_special_tokens=False)["input_ids"]]
     ids_b = [int(x) for x in tokenizer(ans_b, add_special_tokens=False)["input_ids"]]
-    lim = min(len(ids_a), len(ids_b))
-    for i in range(lim):
-        if ids_a[i] != ids_b[i]:
-            return i, ids_a[i], ids_b[i]
-    return None
+    if eos_token_id is not None:
+        eos_i = int(eos_token_id)
+        ids_a.append(eos_i)
+        ids_b.append(eos_i)
+    return find_first_divergent_from_token_ids(ids_a, ids_b)
 
 
 def compute_contrastive_binding_loss(

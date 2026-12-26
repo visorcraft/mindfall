@@ -1582,6 +1582,16 @@ def _parse_arms(raw: str) -> List[str]:
     return dedup
 
 
+def build_l23q8_restq4_layer_bits(scope_layers: Sequence[int]) -> Dict[int, int]:
+    """Build per-layer KV bit map for `mongrel_kv_l23q8_restq4` honoring explicit `--scope`:
+    layer 23 stays 8-bit (`Q8`) and every other layer in `scope_layers` uses 4-bit (`Q4`).
+    """
+    layers_list = [int(li) for li in scope_layers]
+    if not layers_list:
+        raise ValueError("scope_layers must be non-empty for mongrel_kv_l23q8_restq4")
+    return {li: (8 if li == 23 else 4) for li in layers_list}
+
+
 def _sync_cuda_if_needed(dev: Any) -> None:
     import torch
 
@@ -1993,8 +2003,10 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
     )
     controller.install()
 
-    # `#864` P1-5: Mandatory startup `full_0_23` long-context + 8-step cached-decode equivalence gate
-    # before running any MongrelKV arm (matching `eval_external_public_suite.py`).
+    # `#864` P1-5 / Batch 7 P1-3: Mandatory startup `full_0_23` long-context + 8-step cached-decode
+    # equivalence gate before running any MongrelKV arm, honoring explicit `--scope` in `l23q8_map`!
+    primary_scope_layers = SCOPE_LAYERS[str(args.scope)]
+    l23q8_map = build_l23q8_restq4_layer_bits(primary_scope_layers)
     startup_equiv_report: Optional[Dict[str, Any]] = None
     startup_equiv_passed: Optional[bool] = None
     if any(a.startswith("mongrel_kv_") for a in arms):
@@ -2007,8 +2019,8 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
                 tokenizer,
                 str(device),
                 scope_layers=SCOPE_LAYERS["full_0_23"],
-                quant_scope_layers=SCOPE_LAYERS["fa_5_11_17_23"],
-                quant_layer_bits={5: 4, 11: 4, 17: 4, 23: 8},
+                quant_scope_layers=primary_scope_layers,
+                quant_layer_bits=l23q8_map,
                 decode_steps=8,
                 require_cached_decode=True,
             )
@@ -2018,9 +2030,6 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
     if args.retriever_dir:
         dense_embed_fn = build_dense_batch_embedder(args.retriever_dir, device)
 
-    l23q8_map = {23: 8, 5: 4, 11: 4, 17: 4}
-    primary_scope_layers = SCOPE_LAYERS[str(args.scope)]
-    fa4_layers = SCOPE_LAYERS["fa_5_11_17_23"]
     fa5_layers = SCOPE_LAYERS["fa_plus_22"]
     full_layers = SCOPE_LAYERS["full_0_23"]
 
@@ -2129,8 +2138,6 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
             # Synchronized KV builds for only the scopes required by missing_arms
             primary_pages = None
             primary_kv_ms = 0.0
-            fa4_pages = None
-            fa4_kv_ms = 0.0
             fa5_pages = None
             fa5_kv_ms = 0.0
             blk_pages = None
@@ -2141,7 +2148,7 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
             blk_chunk_seg_indices: List[int] = []
 
             if not empty_retrieval:
-                if "mongrel_kv_bf16" in missing_arms:
+                if "mongrel_kv_bf16" in missing_arms or "mongrel_kv_l23q8_restq4" in missing_arms:
                     _sync_cuda_if_needed(device)
                     t_k0 = time.perf_counter()
                     primary_pages, d_len = extract_doc_kv_pages_from_ids(
@@ -2149,18 +2156,6 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
                     )
                     _sync_cuda_if_needed(device)
                     primary_kv_ms = (time.perf_counter() - t_k0) * 1000.0
-                if "mongrel_kv_l23q8_restq4" in missing_arms:
-                    if primary_pages is not None and str(args.scope) == "fa_5_11_17_23":
-                        fa4_pages = primary_pages
-                        fa4_kv_ms = primary_kv_ms
-                    else:
-                        _sync_cuda_if_needed(device)
-                        t_k0 = time.perf_counter()
-                        fa4_pages, d_len = extract_doc_kv_pages_from_ids(
-                            base_model, controller, paired_d_ids, str(device), fa4_layers
-                        )
-                        _sync_cuda_if_needed(device)
-                        fa4_kv_ms = (time.perf_counter() - t_k0) * 1000.0
                 if "mongrel_kv_fa_plus_22_bf16" in missing_arms:
                     if primary_pages is not None and str(args.scope) == "fa_plus_22":
                         fa5_pages = primary_pages
@@ -2229,15 +2224,15 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
                         max_new_tokens=int(args.max_new_tokens),
                     )
                 elif arm == "mongrel_kv_l23q8_restq4":
-                    kv_ms = fa4_kv_ms
+                    kv_ms = primary_kv_ms
                     pred = _generate_with_scope_kv(
                         base_model=base_model,
                         controller=controller,
                         tokenizer=tokenizer,
-                        pages_raw=fa4_pages,
+                        pages_raw=primary_pages,
                         doc_len=d_len,
                         q_ids=paired_q_ids,
-                        scope_layers=fa4_layers,
+                        scope_layers=primary_scope_layers,
                         quant_bits=8,
                         layer_bits_override=l23q8_map,
                         device=device,

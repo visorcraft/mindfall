@@ -25480,5 +25480,414 @@ class TestBatch6FinalMileFixes(unittest.TestCase):
         self.assertFalse(b6_def.include_uncited_bv_stop)
 
 
+class TestBatch7Codex1024PathA(unittest.TestCase):
+    """Batch 7 (`#1025`): Codex #1024 Path A + AI Guru Pts 1 & 2 + P1-1/P1-2/P1-3/P2."""
+
+    def test_p1_1_eos_ids_exclude_unk_token(self) -> None:
+        import types
+        import run_onpolicy_boundary_dpo as bdpo
+
+        class _FakeBoltTok:
+            eos_token_id = 1
+            unk_token_id = 3
+
+            def convert_tokens_to_ids(self, tok: str):
+                return {"<turn|>": 106, "<eos>": 1, "<end_of_turn>": 3}.get(tok, 3)
+
+        cfg = types.SimpleNamespace(
+            eos_token_id=[1, 106, 3],
+            text_config=types.SimpleNamespace(eos_token_id=[1, -1, None]),
+        )
+        gen_cfg = types.SimpleNamespace(eos_token_id=[1, 50, True, 3])
+        eos_ids = bdpo.resolve_eos_token_ids_clean(_FakeBoltTok(), cfg=cfg, generation_config=gen_cfg)
+        self.assertEqual(eos_ids, [1, 106, 50])
+        self.assertNotIn(3, eos_ids)
+        src = (TRAIN_DIR / "run_onpolicy_boundary_dpo.py").read_text(encoding="utf-8")
+        self.assertIn("resolve_eos_token_ids_clean(", src)
+
+    def test_p1_2_bv_quota_slots_uncited_bv_guard_and_teacher_rag_bv_ypos(self) -> None:
+        import random
+        import run_onpolicy_boundary_dpo as bdpo
+
+        all6 = set(bdpo.ALL_PAIR_KINDS)
+
+        # 1. Dedicated bv microbatch quota: exact 3 bv slots per 8-row step even with 70 non-bv rows!
+        pairs = []
+        for i in range(5):
+            pairs.append({"pair_kind": "boundary_verbose", "id": f"bv_{i}", "y_pos": "[mem:1] a", "y_neg": "verbose"})
+        for i in range(50):
+            pairs.append({"pair_kind": "factual_repair", "id": f"fr_{i}", "y_pos": "[mem:1] a", "y_neg": "wrong"})
+        for i in range(10):
+            pairs.append({"pair_kind": "false_abstain_repair", "id": f"fa_{i}", "y_pos": "[mem:1] a", "y_neg": "I cannot"})
+        for i in range(6):
+            pairs.append({"pair_kind": "long_code_anchor", "anchor_category": "formal_papers" if i % 2 == 0 else "git_diff", "id": f"lc_{i}", "y_pos": "code", "y_neg": ""})
+        for i in range(4):
+            pairs.append({"pair_kind": "factual_repair", "domain": "synthetic_temporal_multisession", "is_abstain": False, "id": f"tp_{i}", "y_pos": "[mem:1] x", "y_neg": "y"})
+            pairs.append({"pair_kind": "abstention_anchor", "domain": "synthetic_temporal_multisession", "is_abstain": True, "id": f"ta_{i}", "y_pos": bdpo.CANONICAL_ABSTENTION_TEXT, "y_neg": ""})
+            pairs.append({"pair_kind": "correct_retention", "id": f"ret_{i}", "y_pos": "[mem:1] ok", "y_neg": ""})
+
+        sched, stats = bdpo.build_quota_balanced_schedule(
+            pairs, max_steps=10, grad_accum_steps=8, bv_quota_slots=3, rng=random.Random(7)
+        )
+        self.assertEqual(len(sched), 80)
+        self.assertEqual(stats["step_quotas"]["bv"], 3)
+        self.assertEqual(sum(stats["step_quotas"].values()), 8)
+        for s in range(10):
+            step_rows = sched[s * 8 : (s + 1) * 8]
+            bv_n = sum(1 for r in step_rows if r["pair_kind"] == "boundary_verbose")
+            self.assertEqual(bv_n, 3, f"step {s} must have exact 3 boundary_verbose slots")
+
+        # Legacy bv_quota_slots=0 preserves original 5-bucket schema.
+        _, legacy_stats = bdpo.build_quota_balanced_schedule(
+            pairs, max_steps=3, grad_accum_steps=8, bv_quota_slots=0, rng=random.Random(7)
+        )
+        self.assertNotIn("bv", legacy_stats["step_quotas"])
+
+        # Non-balanced dedicated bv schedule also reserves exact bv_quota_slots per step.
+        sched_nb, stats_nb = bdpo.build_bv_reserved_schedule(
+            pairs, max_steps=6, grad_accum_steps=8, bv_quota_slots=2, rng=random.Random(7)
+        )
+        self.assertEqual(stats_nb["step_quotas"], {"bv": 2, "other": 6})
+        for s in range(6):
+            step_rows = sched_nb[s * 8 : (s + 1) * 8]
+            self.assertEqual(sum(1 for r in step_rows if r["pair_kind"] == "boundary_verbose"), 2)
+
+        with self.assertRaises(ValueError):
+            bdpo.build_quota_balanced_schedule(pairs, max_steps=1, grad_accum_steps=8, bv_quota_slots=-1)
+        with self.assertRaises(ValueError):
+            bdpo.build_quota_balanced_schedule(pairs, max_steps=1, grad_accum_steps=8, bv_quota_slots=9)
+
+        # 2. Uncited bv guard: NEVER drops [mem:ID] into bare uncited "Paris" when valid_chunk_ids is non-empty!
+        p_no_gold_cite = bdpo.verify_and_build_boundary_pair(
+            "Based on the context provided, the capital city of France is definitely Paris.",
+            "Paris",
+            valid_chunk_ids=["1", "2"],
+            allowed_pair_kinds=all6,
+            max_concise_extra_words=0,
+            include_uncited_bv_stop=True,
+        )
+        self.assertIsNotNone(p_no_gold_cite)
+        self.assertNotEqual(p_no_gold_cite["pair_kind"], "boundary_verbose")
+        self.assertEqual(p_no_gold_cite["pair_kind"], "factual_repair")
+
+        # When gold DOES carry valid [mem:1], uncited bv still routes to boundary_verbose with "[mem:1] Paris".
+        p_with_gold_cite = bdpo.verify_and_build_boundary_pair(
+            "Based on the context provided, the capital city of France is definitely Paris.",
+            "[mem:1] Paris",
+            valid_chunk_ids=["1", "2"],
+            allowed_pair_kinds=all6,
+            max_concise_extra_words=0,
+            include_uncited_bv_stop=True,
+        )
+        self.assertIsNotNone(p_with_gold_cite)
+        self.assertEqual(p_with_gold_cite["pair_kind"], "boundary_verbose")
+        self.assertEqual(p_with_gold_cite["y_pos"], "[mem:1] Paris")
+
+        # 3. AI Guru Pt 2 (--bv-use-teacher-rag-ypos): verified concise shorter Text-RAG rollout wins!
+        verbose_kv = "[mem:1] Based on the provided memory records, the capital city of France is Paris."
+        p_tr_ok = bdpo.verify_and_build_boundary_pair(
+            verbose_kv,
+            "[mem:1] Paris",
+            valid_chunk_ids=["1", "2"],
+            allowed_pair_kinds=all6,
+            max_concise_extra_words=2,
+            teacher_rag_answer="[mem:1] Paris.",
+            bv_use_teacher_rag_ypos=True,
+        )
+        self.assertIsNotNone(p_tr_ok)
+        self.assertEqual(p_tr_ok["pair_kind"], "boundary_verbose")
+        self.assertEqual(p_tr_ok["y_pos"], "[mem:1] Paris.")
+        self.assertEqual(p_tr_ok["chosen_source"], "teacher_rag_bv")
+
+        # Verbose, uncited, ungrounded, or wrong Text-RAG rollouts fall back cleanly to canonical_gold!
+        for bad_tr in (
+            "[mem:1] According to the memory records provided here, the answer is Paris.",
+            "Paris",
+            "[mem:99] Paris",
+            "[mem:1] Lyon",
+            "I cannot determine the answer.",
+        ):
+            p_fb = bdpo.verify_and_build_boundary_pair(
+                verbose_kv,
+                "[mem:1] Paris",
+                valid_chunk_ids=["1", "2"],
+                allowed_pair_kinds=all6,
+                max_concise_extra_words=2,
+                teacher_rag_answer=bad_tr,
+                bv_use_teacher_rag_ypos=True,
+            )
+            self.assertIsNotNone(p_fb)
+            self.assertEqual(p_fb["pair_kind"], "boundary_verbose")
+            self.assertEqual(p_fb["chosen_source"], "canonical_gold", f"bad teacher {bad_tr!r} must fall back")
+
+        # Phase A fingerprint flips on bv_use_teacher_rag_ypos.
+        base_fp = dict(
+            model="m", init_adapter="a", init_adapter_weights_sha256="w",
+            teacher_adapter="", teacher_adapter_weights_sha256="",
+            allowed_pair_kinds=["boundary_verbose"], teacher_rag_repair=False,
+            keep_clean_abstention_sft=False, allow_longer_y_pos=False,
+            prefer_concise_sft=True, max_gold_words=24, pack_order="u_shape",
+            scope="fa_5_11_17_23", quantize_kv_layer_bits="23:8,5:4,11:4,17:4", mine_examples=64,
+        )
+        _, fp_off = bdpo.compute_phase_a_cache_fingerprint(**base_fp, bv_use_teacher_rag_ypos=False)
+        _, fp_on = bdpo.compute_phase_a_cache_fingerprint(**base_fp, bv_use_teacher_rag_ypos=True)
+        self.assertNotEqual(fp_off, fp_on)
+
+    def test_path_a_first_divergent_margin_and_stage2_abstain_token2(self) -> None:
+        import math as _m
+        import run_onpolicy_boundary_dpo as bdpo
+
+        ns = TestHotfix756PureStdlib._load_lora_helpers(
+            set(),
+            {
+                "find_first_divergent_from_token_ids",
+                "find_first_divergent_token_ids",
+                "_resolve_abstain_token2_pair",
+            },
+        )
+        fn_div = ns["find_first_divergent_token_ids"]
+        fn_res_abs = ns["_resolve_abstain_token2_pair"]
+
+        # 1. find_first_divergent_token_ids with eos_token_id handles prefix pairs!
+        class _FakeTok:
+            _m = {
+                "[mem:5] Valley Falls": [5, 10, 11],
+                "[mem:5] Valley Falls is in Kansas": [5, 10, 11, 12, 13, 14],
+                "[mem:5] According to context, Valley Falls": [5, 20, 21, 10, 11],
+                "I cannot": [7, 3],
+                "I do": [7, 4],
+            }
+
+            def __call__(self, text: str, add_special_tokens: bool = False):
+                ids = self._m.get(text, [99])
+
+                class _E(dict):
+                    @property
+                    def input_ids(self):
+                        return self["input_ids"]
+
+                return _E(input_ids=list(ids))
+
+        tok = _FakeTok()
+        # Legacy eos_token_id=None keeps None for strict prefix pairs
+        self.assertIsNone(
+            fn_div(tok, "[mem:5] Valley Falls", "[mem:5] Valley Falls is in Kansas")
+        )
+        # With eos_token_id=1: prefix pair returns exact (prefix_len=3, g_tok=1, b_tok=12)!
+        self.assertEqual(
+            fn_div(tok, "[mem:5] Valley Falls", "[mem:5] Valley Falls is in Kansas", eos_token_id=1),
+            (3, 1, 12),
+        )
+        # Preamble divergence returns (prefix_len=1, g_tok=10, b_tok=20)!
+        self.assertEqual(
+            fn_div(tok, "[mem:5] Valley Falls", "[mem:5] According to context, Valley Falls", eos_token_id=1),
+            (1, 10, 20),
+        )
+        # Identical strings return None even with eos_token_id!
+        self.assertIsNone(
+            fn_div(tok, "[mem:5] Valley Falls", "[mem:5] Valley Falls", eos_token_id=1)
+        )
+
+        # 2. compute_first_divergent_decision_margin_loss exact formula + zero-torch fake tensors
+        class _Scalar:
+            def __init__(self, val: float) -> None:
+                self._v = float(val)
+
+            def __sub__(self, o):
+                return _Scalar(self._v - (o._v if isinstance(o, _Scalar) else float(o)))
+
+            def __rsub__(self, o):
+                return _Scalar(float(o) - self._v)
+
+            def detach(self):
+                return self
+
+            def item(self) -> float:
+                return self._v
+
+        class _Row:
+            def __init__(self, vals):
+                self._vals = list(vals)
+                self.device = "cpu"
+
+            def float(self):
+                return self
+
+            def __getitem__(self, idx: int):
+                return _Scalar(self._vals[idx])
+
+            def index_select(self, _dim: int, idx_list):
+                return [self._vals[int(i)] for i in idx_list]
+
+        class _Logits3D:
+            def __init__(self, rows):
+                self._rows = rows
+                self.shape = (1, len(rows), len(rows[0]))
+
+            def __getitem__(self, key):
+                _, pos, _ = key
+                return _Row(self._rows[pos])
+
+        class _FakeF:
+            @staticmethod
+            def softplus(x):
+                v = x._v if isinstance(x, _Scalar) else float(x)
+                return _Scalar(_m.log1p(_m.exp(v)) if v < 30.0 else v)
+
+        class _FakeTorch:
+            long = int
+            nn = type("_nn", (), {"functional": _FakeF})
+
+            @staticmethod
+            def tensor(vals, **_kw):
+                return list(vals)
+
+            @staticmethod
+            def logsumexp(vals, dim=-1):
+                mx = max(vals)
+                return _Scalar(mx + _m.log(sum(_m.exp(v - mx) for v in vals)))
+
+        # q_len=2, pos_ids=[5, 10, 11, 1] (len 4 -> qa_pos len 6), neg_ids=[5, 10, 11, 12, 1]
+        # prefix_len=3 -> div_pos = 2 + 3 - 1 = 4, g_tok=1, b_tok=12
+        rows_bad = [[0.0] * 25 for _ in range(6)]
+        rows_bad[4][1] = -0.5
+        rows_bad[4][12] = 1.5  # diff = -2.0 -> softplus(2.0 - (-2.0)) = softplus(4.0), acc=0.0
+        l_t, l_v, acc_v, div_t = bdpo.compute_first_divergent_decision_margin_loss(
+            _FakeTorch, _Logits3D(rows_bad), 2, [5, 10, 11, 1], [5, 10, 11, 12, 1], margin=2.0
+        )
+        self.assertIsNotNone(l_t)
+        self.assertEqual(div_t, (3, 1, 12))
+        self.assertAlmostEqual(l_v, _m.log1p(_m.exp(4.0)), places=6)
+        self.assertEqual(acc_v, 0.0)
+
+        rows_good = [[0.0] * 25 for _ in range(6)]
+        rows_good[4][1] = 3.0
+        rows_good[4][12] = 0.0  # diff = +3.0 -> softplus(2.0 - 3.0) = softplus(-1.0), acc=1.0
+        l_g, l_gv, acc_g, _ = bdpo.compute_first_divergent_decision_margin_loss(
+            _FakeTorch, _Logits3D(rows_good), 2, [5, 10, 11, 1], [5, 10, 11, 12, 1], margin=2.0
+        )
+        self.assertIsNotNone(l_g)
+        self.assertAlmostEqual(l_gv, _m.log1p(_m.exp(-1.0)), places=6)
+        self.assertEqual(acc_g, 1.0)
+
+        # Multi-EOS Bolt case: <turn|>=16 already dominates continuation tok 12 even when <eos>=1 is lower!
+        rows_bolt_eos = [[0.0] * 25 for _ in range(6)]
+        rows_bolt_eos[4][1] = 0.0
+        rows_bolt_eos[4][16] = 6.0   # native <turn|> stop token winning
+        rows_bolt_eos[4][12] = 2.0   # rambling continuation token
+        l_be, l_bev, acc_be, _ = bdpo.compute_first_divergent_decision_margin_loss(
+            _FakeTorch,
+            _Logits3D(rows_bolt_eos),
+            2,
+            [5, 10, 11, 1],
+            [5, 10, 11, 12, 1],
+            margin=2.0,
+            eos_token_ids=[1, 16],
+        )
+        self.assertIsNotNone(l_be)
+        self.assertEqual(acc_be, 1.0)
+        exp_lse = 6.0 + _m.log(1.0 + _m.exp(-6.0))
+        self.assertAlmostEqual(l_bev, _m.log1p(_m.exp(2.0 - (exp_lse - 2.0))), places=6)
+
+        # Truncated y_neg that is a strict prefix of pos_ids cleanly skips (returns None).
+        l_sk, _, _, _ = bdpo.compute_first_divergent_decision_margin_loss(
+            _FakeTorch, _Logits3D(rows_good), 2, [5, 10, 11, 1], [5, 10], margin=2.0
+        )
+        self.assertIsNone(l_sk)
+
+        # 3. Stage-2 AI Guru Pt 1 (--abstain-token2-margin-weight): resolves cleanly and fails closed!
+        self.assertEqual(bdpo.resolve_abstain_token2_pair_or_raise(tok, 0.25, resolve_fn=fn_res_abs), (3, 4))
+        self.assertEqual(bdpo.resolve_abstain_token2_pair_or_raise(object(), 0.0, resolve_fn=fn_res_abs), (None, None))
+        with self.assertRaises(ValueError):
+            bdpo.resolve_abstain_token2_pair_or_raise(object(), 0.25, resolve_fn=fn_res_abs)
+
+        # Verify both clean & paired branches wire abstain token-2 margin and CLI parses all 5 new flags.
+        dpo_src = (TRAIN_DIR / "run_onpolicy_boundary_dpo.py").read_text(encoding="utf-8")
+        self.assertIn("abs_tok2_loss_pos", dpo_src)
+        self.assertIn("abs_tok2_loss_pair", dpo_src)
+        self.assertIn("compute_first_divergent_decision_margin_loss(", dpo_src)
+
+        b7_args = bdpo.build_arg_parser().parse_args(
+            [
+                "--output-dir", "/tmp/b7",
+                "--bv-quota-slots", "3",
+                "--bv-use-teacher-rag-ypos",
+                "--first-divergent-margin-weight", "0.5",
+                "--first-divergent-margin", "2.5",
+                "--abstain-token2-margin-weight", "0.25",
+            ]
+        )
+        self.assertEqual(b7_args.bv_quota_slots, 3)
+        self.assertTrue(b7_args.bv_use_teacher_rag_ypos)
+        self.assertAlmostEqual(b7_args.first_divergent_margin_weight, 0.5)
+        self.assertAlmostEqual(b7_args.first_divergent_margin, 2.5)
+        self.assertAlmostEqual(b7_args.abstain_token2_margin_weight, 0.25)
+        b7_def = bdpo.build_arg_parser().parse_args(["--output-dir", "/tmp/b7"])
+        self.assertEqual(b7_def.bv_quota_slots, 0)
+        self.assertFalse(b7_def.bv_use_teacher_rag_ypos)
+        self.assertEqual(b7_def.first_divergent_margin_weight, 0.0)
+        self.assertAlmostEqual(b7_def.first_divergent_margin, 2.0)
+        self.assertEqual(b7_def.abstain_token2_margin_weight, 0.0)
+
+    def test_p1_3_eval_scope_honored_and_p2_optional_colon_preamble(self) -> None:
+        import eval_external_public_suite as eeps
+        import eval_longmemeval_s as elme
+        import run_onpolicy_boundary_dpo as bdpo
+
+        ns = TestHotfix756PureStdlib._load_lora_helpers(
+            {"_CONCISE_PREAMBLE_PATTERNS"},
+            {"canonicalize_concise_answer_target"},
+        )
+        fn_canon = ns["canonicalize_concise_answer_target"]
+
+        # P1-3: build_l23q8_restq4_layer_bits honors every scope!
+        self.assertEqual(
+            elme.build_l23q8_restq4_layer_bits([5, 11, 17, 23]),
+            {5: 4, 11: 4, 17: 4, 23: 8},
+        )
+        self.assertEqual(
+            eeps.build_l23q8_restq4_layer_bits([5, 11, 17, 22, 23]),
+            {5: 4, 11: 4, 17: 4, 22: 4, 23: 8},
+        )
+        full_bits = elme.build_l23q8_restq4_layer_bits(list(range(24)))
+        self.assertEqual(len(full_bits), 24)
+        self.assertEqual(full_bits[23], 8)
+        self.assertTrue(all(full_bits[i] == 4 for i in range(23)))
+        with self.assertRaises(ValueError):
+            elme.build_l23q8_restq4_layer_bits([])
+
+        for fname in ("eval_external_public_suite.py", "eval_longmemeval_s.py"):
+            esrc = (TRAIN_DIR / fname).read_text(encoding="utf-8")
+            self.assertIn("build_l23q8_restq4_layer_bits(primary_scope_layers)", esrc)
+            self.assertIn("quant_scope_layers=primary_scope_layers", esrc)
+            self.assertNotIn("fa4_layers =", esrc)
+            self.assertNotIn("{23: 8, 5: 4, 11: 4, 17: 4}", esrc)
+
+        # P2: Optional colon in concise preamble patterns without breaking "isn't"!
+        txt1, ch1 = fn_canon("According to [mem:7], the answer is Kevin Spacey.")
+        self.assertTrue(ch1)
+        self.assertEqual(txt1, "[mem:7] Kevin Spacey.")
+        txt2, ch2 = fn_canon("According to [mem:7], the answer is: Kevin Spacey.")
+        self.assertTrue(ch2)
+        self.assertEqual(txt2, "[mem:7] Kevin Spacey.")
+        txt3, ch3 = fn_canon(
+            "Resolving conflicting facts from [mem:3], the latest valid answer is Oslo."
+        )
+        self.assertTrue(ch3)
+        self.assertEqual(txt3, "[mem:3] Oslo.")
+        txt_no, ch_no = fn_canon("According to [mem:7], the answer isn't clear.")
+        self.assertFalse(ch_no)
+        self.assertEqual(txt_no, "According to [mem:7], the answer isn't clear.")
+
+        self.assertEqual(
+            bdpo.canonicalize_gold_for_boundary("According to [mem:7], the answer is Kevin Spacey."),
+            "[mem:7] Kevin Spacey.",
+        )
+        self.assertEqual(
+            bdpo.canonicalize_gold_for_boundary("According to [mem:7], the answer isn't clear."),
+            "According to [mem:7], the answer isn't clear.",
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
