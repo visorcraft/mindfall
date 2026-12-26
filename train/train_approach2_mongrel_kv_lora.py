@@ -400,6 +400,22 @@ def _is_symbol_substring_collision(cand: str, ref_syms: Sequence[str]) -> bool:
     return False
 
 
+# Training-only PascalCase identifier detector (e.g. DenoTargetPlugin, AlphaSymbol,
+# TabletSplitExecutor) without matching ordinary TitleCase prose (The, Session, Answer).
+# Kept strictly separate from eval_approach1.SYMBOL_TOKEN_RE to preserve historical eval parity.
+_TRAIN_PASCAL_SYMBOL_RE = re.compile(r"\b[A-Z][a-z]+[A-Z][A-Za-z0-9_]*\b")
+
+
+def extract_train_exact_symbols(text: str) -> List[str]:
+    """Training-only exact-identifier extractor including PascalCase symbols."""
+    s = str(text or "")
+    if not s:
+        return []
+    syms = set(extract_expected_symbols(s))
+    syms.update(_TRAIN_PASCAL_SYMBOL_RE.findall(s))
+    return sorted(syms)
+
+
 def _extract_slot0_distractor_literals(
     doc_txt: str,
     answer: str,
@@ -424,12 +440,12 @@ def _extract_slot0_distractor_literals(
         return []
     gold_bodies = "\n".join(blk for bid, blk in blocks if bid in cited)
     other_bodies = "\n".join(blk for _idx, (bid, blk) in enumerate(blocks[1:]) if bid not in cited)
-    ans_syms = set(extract_expected_symbols(ans_str)) | set(_NUMERIC_LITERAL_RE.findall(ans_str))
-    gold_syms = set(extract_expected_symbols(gold_bodies)) | set(_NUMERIC_LITERAL_RE.findall(gold_bodies))
-    other_syms = set(extract_expected_symbols(other_bodies)) | set(_NUMERIC_LITERAL_RE.findall(other_bodies))
+    ans_syms = set(extract_train_exact_symbols(ans_str)) | set(_NUMERIC_LITERAL_RE.findall(ans_str))
+    gold_syms = set(extract_train_exact_symbols(gold_bodies)) | set(_NUMERIC_LITERAL_RE.findall(gold_bodies))
+    other_syms = set(extract_train_exact_symbols(other_bodies)) | set(_NUMERIC_LITERAL_RE.findall(other_bodies))
     protected_syms = list(ans_syms | gold_syms)
     slot0_body = re.sub(r"^\[mem:[^\]]+\]\s*|\s*\[/mem:[^\]]+\]$", "", slot0_blk)
-    raw_cands = set(extract_expected_symbols(slot0_body)) | set(_NUMERIC_LITERAL_RE.findall(slot0_body))
+    raw_cands = set(extract_train_exact_symbols(slot0_body)) | set(_NUMERIC_LITERAL_RE.findall(slot0_body))
     ans_lower = ans_str.lower()
     ranked_cands = sorted(
         raw_cands,
@@ -474,10 +490,10 @@ def _extract_within_gold_sibling_literals(
     )
     if not gold_bodies.strip():
         return []
-    ans_syms = set(extract_expected_symbols(ans_str)) | set(_NUMERIC_LITERAL_RE.findall(ans_str))
+    ans_syms = set(extract_train_exact_symbols(ans_str)) | set(_NUMERIC_LITERAL_RE.findall(ans_str))
     if not ans_syms:
         return []
-    gold_cands = set(extract_expected_symbols(gold_bodies)) | set(_NUMERIC_LITERAL_RE.findall(gold_bodies))
+    gold_cands = set(extract_train_exact_symbols(gold_bodies)) | set(_NUMERIC_LITERAL_RE.findall(gold_bodies))
     ans_lower = ans_str.lower()
     ranked = sorted(gold_cands, key=lambda t: (-len(t), t))
     out: List[str] = []
@@ -866,10 +882,10 @@ def _normalize_mem_block_headers_to_eval_schema(doc_txt: str) -> str:
         return doc_txt
     out_blocks: List[str] = []
     for mid, blk in blocks:
-        lines = blk.splitlines()
-        if not lines:
+        m_open = re.match(r"^\[mem:[^\]]+\]", blk)
+        if not m_open:
             continue
-        hdr = lines[0]
+        hdr = m_open.group(0)
         attrs = dict(re.findall(r'([A-Za-z_][A-Za-z0-9_-]*)="([^"]*)"', hdr))
         kind = attrs.get("kind", "code")
         symbol = attrs.get("symbol", "")
@@ -881,7 +897,9 @@ def _normalize_mem_block_headers_to_eval_schema(doc_txt: str) -> str:
             f'[mem:{mid} kind="{kind}" symbol="{symbol}" '
             f'repo="{repo}" valid_from="{valid_from}" state="{state}" score="{score}"]'
         )
-        out_blocks.append("\n".join([new_hdr] + lines[1:]))
+        # Replace ONLY the opening `[mem:...]` tag so inline single-line `[mem:1] body [/mem:1]`
+        # content is preserved intact.
+        out_blocks.append(new_hdr + blk[m_open.end() :])
     joined = "\n".join(out_blocks)
     if "<mem_result" in doc_txt.lower():
         return f'<mem_result op="query" mode="hybrid" count="{len(out_blocks)}">\n{joined}\n</mem_result>'
@@ -994,10 +1012,10 @@ def _extract_copied_symbols(doc_txt: str, answer: str) -> List[str]:
     evidence_body = "\n".join(blocks) if blocks else doc_txt
     # Strip `[mem:...]` attribute headers so headers/XML do not pollute symbol matching.
     evidence_body = re.sub(r"\[/?mem:[^\]]*\]", " ", evidence_body)
-    ans_syms = set(extract_expected_symbols(answer)) | set(_NUMERIC_LITERAL_RE.findall(answer))
+    ans_syms = set(extract_train_exact_symbols(answer)) | set(_NUMERIC_LITERAL_RE.findall(answer))
     if not ans_syms:
         return []
-    doc_syms = set(extract_expected_symbols(evidence_body)) | set(_NUMERIC_LITERAL_RE.findall(evidence_body))
+    doc_syms = set(extract_train_exact_symbols(evidence_body)) | set(_NUMERIC_LITERAL_RE.findall(evidence_body))
     return [s for s in sorted(ans_syms) if s in doc_syms]
 
 
@@ -1213,8 +1231,6 @@ def _find_first_matched_cite_close_token_pos(
             if int(st) <= close_char < int(en):
                 close_tok = idx
                 break
-            if int(st) < m.end():
-                close_tok = idx
         if close_tok is not None and close_tok < int(max_cite_tokens):
             return close_tok, cid
     return None
@@ -1457,7 +1473,7 @@ def build_train_distractor_block_pool(
     """
     pool: List[Dict[str, Any]] = []
     for ex in examples:
-        if _is_abstention_example(ex):
+        if _is_cf_or_abstention_example(ex):
             continue
         doc_txt = str(ex.get("doc_txt") or "")
         if not doc_txt:
@@ -1467,7 +1483,7 @@ def build_train_distractor_block_pool(
         blocks = _split_mem_result_blocks(norm_doc)
         for mid, blk in blocks:
             body = re.sub(r"^\[mem:[^\]]+\]\s*|\s*\[/mem:[^\]]+\]$", "", blk)
-            syms = {s.lower() for s in extract_expected_symbols(body)} | {
+            syms = {s.lower() for s in extract_train_exact_symbols(body)} | {
                 s.lower() for s in _NUMERIC_LITERAL_RE.findall(body)
             }
             pool.append(
@@ -1509,7 +1525,7 @@ def pad_doc_with_train_distractors(
     cited_ids = set(_MEM_CITE_ID_RE.findall(answer or ""))
     used_ids = {str(mid) for mid, _ in cur_blocks}
     protected_syms = {
-        s.lower() for s in extract_expected_symbols(f"{question} {answer}")
+        s.lower() for s in extract_train_exact_symbols(f"{question} {answer}")
     } | {s.lower() for s in _NUMERIC_LITERAL_RE.findall(answer or "")}
 
     def _wrap_blocks(items: Sequence[Tuple[str, str]]) -> str:
@@ -1765,9 +1781,7 @@ def _compute_prior_anchor_kl(
 
 
 def _is_abstention_example(ex: Dict[str, Any]) -> bool:
-    """Return True for counterfactual or abstention-labeled examples (never no-memory anchored)."""
-    if str(ex.get("source") or "").startswith("cf:"):
-        return True
+    """Return True strictly for abstention-labeled examples (excluding positive counterfactuals)."""
     ans_s = str(ex.get("answer") or "")
     ans_low = ans_s.lower()
     return (
@@ -1780,6 +1794,13 @@ def _is_abstention_example(ex: Dict[str, Any]) -> bool:
         or "unable to answer" in ans_low
         or "does not mention" in ans_low
     )
+
+
+def _is_cf_or_abstention_example(ex: Dict[str, Any]) -> bool:
+    """Return True for synthetic counterfactual (`cf:*`) OR abstention examples (anchor/pool guard)."""
+    if str(ex.get("source") or "").startswith("cf:"):
+        return True
+    return _is_abstention_example(ex)
 
 
 _MEM_ID_TAG_RE = re.compile(r"\[mem:([A-Za-z0-9_.:-]+)")
@@ -2016,7 +2037,7 @@ def _sample_irrelevant_authorized_doc(
         if cand_idx == cur_idx:
             continue
         cand = examples[cand_idx]
-        if _is_abstention_example(cand):
+        if _is_cf_or_abstention_example(cand):
             continue
         if cur_id is not None and cand.get("id") == cur_id:
             continue
@@ -2559,10 +2580,18 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     slot0_cite_ul_weight = float(getattr(args, "slot0_cite_ul_weight", 0.0) or 0.0)
     within_gold_sibling_ul_weight = float(getattr(args, "within_gold_sibling_ul_weight", 0.0) or 0.0)
     distractor_page_dropout_prob = float(getattr(args, "distractor_page_dropout_prob", 0.0) or 0.0)
-    p10b_distill_logit_weight = float(getattr(args, "p10b_distill_logit_weight", 0.0) or 0.0)
-    p10b_distill_attn_weight = float(getattr(args, "p10b_distill_attn_weight", 0.0) or 0.0)
-    p10b_distill_temp = float(getattr(args, "p10b_distill_temp", 1.0) or 1.0)
-    p10b_distill_prob = float(getattr(args, "p10b_distill_prob", 1.0))
+    p10b_distill_logit_weight = float(
+        0.0 if getattr(args, "p10b_distill_logit_weight", None) is None else args.p10b_distill_logit_weight
+    )
+    p10b_distill_attn_weight = float(
+        0.0 if getattr(args, "p10b_distill_attn_weight", None) is None else args.p10b_distill_attn_weight
+    )
+    p10b_distill_temp = float(
+        1.0 if getattr(args, "p10b_distill_temp", None) is None else args.p10b_distill_temp
+    )
+    p10b_distill_prob = float(
+        1.0 if getattr(args, "p10b_distill_prob", None) is None else args.p10b_distill_prob
+    )
     p10b_distill_teacher = str(getattr(args, "p10b_distill_teacher", "auto") or "auto")
     p10b_distill_live_doc_k = not bool(getattr(args, "p10b_distill_no_live_doc_k", False))
     live_doc_kv_grad = bool(getattr(args, "live_doc_kv_grad", False))
@@ -2574,10 +2603,14 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     p10b_cite_lock_head_ramp = float(getattr(args, "p10b_cite_lock_head_ramp", 1.5))
     p10b_cite_lock_noncite_damp = float(getattr(args, "p10b_cite_lock_noncite_damp", -1.0))
     p10b_decode_pos_shift = int(getattr(args, "p10b_decode_pos_shift", 1024))
-    u_shape_pad_distractors_to = int(getattr(args, "u_shape_pad_distractors_to", 0) or 0)
+    u_shape_pad_distractors_to = int(
+        0 if getattr(args, "u_shape_pad_distractors_to", None) is None else args.u_shape_pad_distractors_to
+    )
     u_shape_pad_prob = float(getattr(args, "u_shape_pad_prob", 0.65))
     u_shape_pad_gold_rank0_prob = float(getattr(args, "u_shape_pad_gold_rank0_prob", 0.80))
-    global_attn_lr_mult = float(getattr(args, "global_attn_lr_mult", 1.0) or 1.0)
+    global_attn_lr_mult = float(
+        1.0 if getattr(args, "global_attn_lr_mult", None) is None else args.global_attn_lr_mult
+    )
     validate_p10b_distill_args(
         logit_weight=p10b_distill_logit_weight,
         attn_weight=p10b_distill_attn_weight,
@@ -2860,6 +2893,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     # Independent RNG stream for KV quantization draws so --text-rag-only consumes the
     # exact same `rng` draws for data/augmentation/anchors as MongrelKV under the same seed.
     qat_rng = random.Random(int(args.seed) ^ 0x51A7BEEF)
+    # Independent RNG stream for W19 p10b distillation & distractor padding so matched-seed
+    # ablations consume identical base augmentation/data draws regardless of W19 flags.
+    p10b_rng = random.Random(int(args.seed) ^ 0x19B10B5E)
     ex_idx = 0
     step_losses: List[float] = []
     step_kl_losses: List[float] = []
@@ -3019,9 +3055,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     continue
                 teacher_d_ids: Optional[List[int]] = None
                 pre_reorder_rank0_id: Optional[str] = None
+                pre_reorder_doc = safe_doc
                 doc_for_prompt = ""
                 if safe_doc:
-                    if distractor_page_dropout_prob > 0.0 and not _is_abstention_example(ex):
+                    if distractor_page_dropout_prob > 0.0 and not _is_cf_or_abstention_example(ex):
                         dropped_doc, n_dropped = apply_distractor_page_dropout(
                             safe_doc, ex["answer"], rng, distractor_page_dropout_prob
                         )
@@ -3029,11 +3066,12 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             safe_doc = dropped_doc
                             distractor_dropout_applied += 1
                             distractor_blocks_dropped += n_dropped
+                    did_pad = False
                     if (
                         u_shape_pad_distractors_to > 0
                         and train_distractor_pool
-                        and not _is_abstention_example(ex)
-                        and rng.random() < u_shape_pad_prob
+                        and not str(ex.get("source") or "").startswith("cf:")
+                        and p10b_rng.random() < u_shape_pad_prob
                     ):
                         padded_doc, n_pad_blks, did_pad = pad_doc_with_train_distractors(
                             tokenizer,
@@ -3042,7 +3080,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             ex["answer"],
                             id(ex),
                             train_distractor_pool,
-                            rng,
+                            p10b_rng,
                             target_blocks=u_shape_pad_distractors_to,
                             max_doc_tokens=args.max_doc_tokens,
                             gold_rank0_prob=u_shape_pad_gold_rank0_prob,
@@ -3053,7 +3091,14 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             u_shape_padded_chunks_sum += n_pad_blks
                     pre_reorder_doc = safe_doc
                     pre_blks = _split_mem_result_blocks(pre_reorder_doc)
-                    pre_reorder_rank0_id = str(pre_blks[0][0]) if pre_blks else None
+                    # Only apply pre-cite rank-0 bias when authentic rank-0 ordering exists
+                    # (padded with realistic rank-0 simulation or single-block doc); on unpadded
+                    # shuffled multidoc rows pre_blks[0] is a random distractor so disable pre-cite
+                    # rank-0 boost while retaining post-citation cite-lock.
+                    if pre_blks and (did_pad or len(pre_blks) == 1):
+                        pre_reorder_rank0_id = str(pre_blks[0][0])
+                    else:
+                        pre_reorder_rank0_id = None
                     if doc_pack_order != "forward" and doc_pack_order_prob > 0.0 and rng.random() < doc_pack_order_prob:
                         reordered_doc, did_reorder = apply_pack_order_to_doc(safe_doc, doc_pack_order, rng=rng)
                         if did_reorder and _all_cited_ids_retained(reordered_doc, ex["answer"]):
@@ -3104,7 +3149,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             student_doc_inputs: Optional[Dict[int, Any]] = None
             student_quant_bits_by_layer: Dict[int, int] = {}
             use_p10b_distill_here = bool(
-                p10b_distill_active and d_ids and not text_rag_only and (rng.random() < p10b_distill_prob)
+                p10b_distill_active and d_ids and not text_rag_only and (p10b_rng.random() < p10b_distill_prob)
             )
             want_live_doc_k = bool(
                 d_ids
@@ -3610,7 +3655,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     and anti_bare_cite_cf_prob > 0.0
                     and rng.random() < anti_bare_cite_cf_prob
                 ):
-                    cf_mem_id = extract_first_mem_id_from_doc(safe_doc)
+                    pre_doc_ids = {str(mid) for mid, _ in _split_mem_result_blocks(pre_reorder_doc)}
+                    ans_cited_ids = _MEM_CITE_ID_RE.findall(ex["answer"] or "")
+                    cf_mem_id = next((cid for cid in ans_cited_ids if cid in pre_doc_ids), None)
+                    if not cf_mem_id:
+                        cf_mem_id = extract_first_mem_id_from_doc(pre_reorder_doc)
                     if cf_mem_id:
                         cite_prefix_ids = [
                             int(x) for x in tokenizer(f"[mem:{cf_mem_id}]", add_special_tokens=False).input_ids

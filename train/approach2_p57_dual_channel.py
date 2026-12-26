@@ -1527,21 +1527,16 @@ def _pack_evidence_hits_within_budget(
 
     if not best_doc:
         # Even a single 1-word compacted item exceeded the budget; fail closed to empty evidence
-        # so the declared `max_doc_tokens` ceiling is never silently violated (Codex R8 P2-04).
-        empty_doc = (
-            format_mem_result([], mode=mode, query=query)
-            if use_chat_template
-            else ""
-        )
-        empty_toks = _tok_len(empty_doc)
+        # so the declared `max_doc_tokens` ceiling is never silently violated and callers do not
+        # capture KV or apply decode RoPE shifts on an empty `<mem_result></mem_result>` envelope.
         return {
-            "doc_txt": empty_doc,
+            "doc_txt": "",
             "original_hit_ids": orig_ids,
             "retained_hit_ids": [],
             "retained_hits": [],
             "retained_hits_rank_order": [],
             "original_doc_tokens": orig_toks,
-            "retained_doc_tokens": empty_toks,
+            "retained_doc_tokens": 0,
             "was_truncated": True,
             "budget_exceeded": True,
             "effective_pack_order": eff_order,
@@ -3263,11 +3258,13 @@ def _run_locked_120_suite(
                         if _locked_state["cid"] is not None or len(cur_gen_ids) > 48:
                             return
                         so_far = tokenizer.decode(cur_gen_ids, skip_special_tokens=False)
-                        m_cite = _COMPLETE_MEM_CITE_RE.search(so_far)
-                        if m_cite is None:
-                            return
-                        cited_id = m_cite.group(1)
-                        if cited_id not in chunk_intervals_by_id:
+                        cited_id: Optional[str] = None
+                        for m_cite in _COMPLETE_MEM_CITE_RE.finditer(so_far):
+                            cand_id = m_cite.group(1)
+                            if cand_id in chunk_intervals_by_id:
+                                cited_id = cand_id
+                                break
+                        if cited_id is None:
                             return
                         _locked_state["cid"] = cited_id
                         dyn_vec = torch.zeros(d_len, dtype=torch.float32)

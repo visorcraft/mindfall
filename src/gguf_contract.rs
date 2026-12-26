@@ -7,8 +7,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,8 @@ pub const GGUF_MAX_KEY_BYTES: usize = 256;
 pub const GGUF_MAX_VALUE_BYTES: usize = 64 * 1024;
 pub const GGUF_MAX_LAYER_INDEX: u32 = 128;
 const STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SIDECAR_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+static SIDECAR_CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const GGUF_TYPE_UINT8: u32 = 0;
 const GGUF_TYPE_INT8: u32 = 1;
@@ -62,16 +65,7 @@ pub struct SidecarFileIdentity {
 }
 
 impl SidecarFileIdentity {
-    pub fn from_path(path: &Path) -> Result<Self> {
-        let meta = fs::symlink_metadata(path).map_err(|e| {
-            MindfallError::Validation(format!("failed to stat sidecar {}: {e}", path.display()))
-        })?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(MindfallError::Validation(format!(
-                "sidecar path must be a regular non-symlink file: {}",
-                path.display()
-            )));
-        }
+    fn from_metadata(meta: &fs::Metadata) -> Self {
         let mtime_ns = meta
             .modified()
             .ok()
@@ -87,11 +81,242 @@ impl SidecarFileIdentity {
         };
         #[cfg(not(unix))]
         let inode = 0u64;
-        Ok(Self {
+        Self {
             size_bytes: meta.len(),
             mtime_ns,
             inode,
-        })
+        }
+    }
+
+    pub fn from_path(path: &Path) -> Result<Self> {
+        let meta = fs::symlink_metadata(path).map_err(|e| {
+            MindfallError::Validation(format!("failed to stat sidecar {}: {e}", path.display()))
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(MindfallError::Validation(format!(
+                "sidecar path must be a regular non-symlink file: {}",
+                path.display()
+            )));
+        }
+        Ok(Self::from_metadata(&meta))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SidecarDigestCacheEntry {
+    identity: SidecarFileIdentity,
+    sha256: String,
+}
+
+/// Process/disk cache mapping canonical sidecar path + `(size_bytes, mtime_ns, inode)`
+/// to its verified streaming SHA-256 hex digest so unchanged 116–438 MiB sidecars are not
+/// re-hashed on every open.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SidecarDigestCache {
+    entries: BTreeMap<String, SidecarDigestCacheEntry>,
+}
+
+impl SidecarDigestCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn load_from_file(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let meta = fs::symlink_metadata(path).map_err(|e| {
+            MindfallError::Validation(format!(
+                "failed to stat sidecar digest cache {}: {e}",
+                path.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(MindfallError::Validation(format!(
+                "sidecar digest cache must be a regular non-symlink file: {}",
+                path.display()
+            )));
+        }
+        if meta.len() > MAX_SIDECAR_CACHE_BYTES {
+            return Err(MindfallError::Validation(format!(
+                "sidecar digest cache {} exceeds {} byte cap ({} bytes)",
+                path.display(),
+                MAX_SIDECAR_CACHE_BYTES,
+                meta.len()
+            )));
+        }
+        let raw = fs::read_to_string(path).map_err(|e| {
+            MindfallError::Validation(format!(
+                "failed to read sidecar digest cache {}: {e}",
+                path.display()
+            ))
+        })?;
+        let parsed: Self = serde_json::from_str(&raw).map_err(|e| {
+            MindfallError::Validation(format!(
+                "failed to parse sidecar digest cache {}: {e}",
+                path.display()
+            ))
+        })?;
+        for entry in parsed.entries.values() {
+            validate_sha256_hex(&entry.sha256, "sidecar_digest_cache.sha256")?;
+        }
+        Ok(parsed)
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                MindfallError::Validation(format!(
+                    "failed to create digest cache dir {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let encoded = serde_json::to_vec_pretty(self).map_err(|e| {
+            MindfallError::Validation(format!("serialize sidecar digest cache: {e}"))
+        })?;
+        let seq = SIDECAR_CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            ".{}.tmp.{}.{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("sidecar_cache"),
+            std::process::id(),
+            seq
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        {
+            let mut fh = File::create(&tmp_path).map_err(|e| {
+                MindfallError::Validation(format!(
+                    "failed to create temp digest cache {}: {e}",
+                    tmp_path.display()
+                ))
+            })?;
+            if let Err(e) = fh.write_all(&encoded).and_then(|_| fh.sync_all()) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(MindfallError::Validation(format!(
+                    "failed to write/sync temp digest cache {}: {e}",
+                    tmp_path.display()
+                )));
+            }
+        }
+        fs::rename(&tmp_path, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            MindfallError::Validation(format!(
+                "failed to persist sidecar digest cache {}: {e}",
+                path.display()
+            ))
+        })?;
+        Ok(())
+    }
+
+    fn cache_key(path: &Path) -> String {
+        let resolved: PathBuf = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        resolved.to_string_lossy().into_owned()
+    }
+
+    fn stream_sha256_file(fh: &mut File, path: &Path) -> Result<String> {
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+        loop {
+            let n = fh.read(&mut buf).map_err(|e| {
+                MindfallError::Validation(format!("failed to read sidecar {}: {e}", path.display()))
+            })?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            out.push_str(&format!("{b:02x}"));
+        }
+        Ok(out)
+    }
+
+    /// Strict sidecar digest lookup/compute (rejects symlinks and non-regular files).
+    pub fn hash_or_cached(&mut self, path: &Path) -> Result<(SidecarFileIdentity, String)> {
+        let expected_id = SidecarFileIdentity::from_path(path)?;
+        let key = Self::cache_key(path);
+        if let Some(hit) = self.entries.get(&key) {
+            if hit.identity == expected_id {
+                return Ok((hit.identity, hit.sha256.clone()));
+            }
+        }
+        let mut fh = File::open(path).map_err(|e| {
+            MindfallError::Validation(format!("failed to open sidecar {}: {e}", path.display()))
+        })?;
+        let opened_meta = fh.metadata().map_err(|e| {
+            MindfallError::Validation(format!(
+                "failed to stat open sidecar {}: {e}",
+                path.display()
+            ))
+        })?;
+        let opened_id = SidecarFileIdentity::from_metadata(&opened_meta);
+        if !opened_meta.file_type().is_file() || opened_id != expected_id {
+            return Err(MindfallError::Validation(format!(
+                "sidecar changed or became non-regular during open: {}",
+                path.display()
+            )));
+        }
+        let sha256 = Self::stream_sha256_file(&mut fh, path)?;
+        self.entries.insert(
+            key,
+            SidecarDigestCacheEntry {
+                identity: opened_id,
+                sha256: sha256.clone(),
+            },
+        );
+        Ok((opened_id, sha256))
+    }
+
+    /// Sidecar digest lookup/compute that follows symlinks (for HF Hub snapshot caches).
+    pub fn hash_or_cached_following_symlinks(
+        &mut self,
+        path: &Path,
+    ) -> Result<(SidecarFileIdentity, String)> {
+        let meta = fs::metadata(path).map_err(|e| {
+            MindfallError::Validation(format!("failed to stat sidecar {}: {e}", path.display()))
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(MindfallError::Validation(format!(
+                "sidecar path is not a regular file: {}",
+                path.display()
+            )));
+        }
+        let expected_id = SidecarFileIdentity::from_metadata(&meta);
+        let key = Self::cache_key(path);
+        if let Some(hit) = self.entries.get(&key) {
+            if hit.identity == expected_id {
+                return Ok((hit.identity, hit.sha256.clone()));
+            }
+        }
+        let mut fh = File::open(path).map_err(|e| {
+            MindfallError::Validation(format!("failed to open sidecar {}: {e}", path.display()))
+        })?;
+        let opened_meta = fh.metadata().map_err(|e| {
+            MindfallError::Validation(format!(
+                "failed to stat open sidecar {}: {e}",
+                path.display()
+            ))
+        })?;
+        let opened_id = SidecarFileIdentity::from_metadata(&opened_meta);
+        if !opened_meta.file_type().is_file() {
+            return Err(MindfallError::Validation(format!(
+                "sidecar path is not a regular file: {}",
+                path.display()
+            )));
+        }
+        let sha256 = Self::stream_sha256_file(&mut fh, path)?;
+        self.entries.insert(
+            key,
+            SidecarDigestCacheEntry {
+                identity: opened_id,
+                sha256: sha256.clone(),
+            },
+        );
+        Ok((opened_id, sha256))
     }
 }
 
@@ -345,8 +570,10 @@ pub fn verify_mindfall_gguf_contract(path: &Path) -> Result<StampedMindfallGgufC
                     alignment = a;
                 }
             }
-        } else if is_mf {
-            mf_kv.insert(key, val);
+        } else if is_mf && mf_kv.insert(key.clone(), val).is_some() {
+            return Err(MindfallError::Validation(format!(
+                "duplicate mindfall.* metadata key in GGUF header: {key}"
+            )));
         }
     }
 
@@ -685,5 +912,63 @@ mod tests {
         let mut f = File::create(&tampered_p).unwrap();
         f.write_all(&tampered).unwrap();
         assert!(verify_mindfall_gguf_contract(&tampered_p).is_err());
+
+        // Duplicate mindfall.* metadata key fails closed (prevents key-shadowing)
+        let dup_p = tmp.path().join("dup_key.gguf");
+        {
+            let payload = vec![0x5Au8; 64];
+            let mut tensor_tbl = Vec::new();
+            push_str(&mut tensor_tbl, "blk.0.weight");
+            tensor_tbl.extend_from_slice(&1u32.to_le_bytes());
+            tensor_tbl.extend_from_slice(&16u64.to_le_bytes());
+            tensor_tbl.extend_from_slice(&0u32.to_le_bytes());
+            tensor_tbl.extend_from_slice(&0u64.to_le_bytes());
+            let mut e_bool = Vec::new();
+            push_str(&mut e_bool, "mindfall.enabled");
+            e_bool.extend_from_slice(&GGUF_TYPE_BOOL.to_le_bytes());
+            e_bool.push(1);
+            let mut raw = Vec::new();
+            raw.extend_from_slice(GGUF_MAGIC);
+            raw.extend_from_slice(&3u32.to_le_bytes());
+            raw.extend_from_slice(&1u64.to_le_bytes());
+            raw.extend_from_slice(&2u64.to_le_bytes());
+            raw.extend_from_slice(&e_bool);
+            raw.extend_from_slice(&e_bool);
+            raw.extend_from_slice(&tensor_tbl);
+            while raw.len() % 32 != 0 {
+                raw.push(0);
+            }
+            raw.extend_from_slice(&payload);
+            fs::write(&dup_p, raw).unwrap();
+        }
+        let dup_err = verify_mindfall_gguf_contract(&dup_p)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            dup_err.contains("duplicate mindfall.* metadata key"),
+            "unexpected dup error: {dup_err}"
+        );
+
+        // SidecarDigestCache hits on unchanged file, persists atomically, and invalidates on change
+        let mut cache = SidecarDigestCache::new();
+        let (id1, sha1) = cache.hash_or_cached(&valid_p).unwrap();
+        assert_eq!(id1, sidecar_id);
+        let (id2, sha2) = cache.hash_or_cached(&valid_p).unwrap();
+        assert_eq!((id1, &sha1), (id2, &sha2));
+
+        let cache_file = tmp.path().join("digest_cache.json");
+        cache.save_atomic(&cache_file).unwrap();
+        let mut reloaded = SidecarDigestCache::load_from_file(&cache_file).unwrap();
+        let (_, sha3) = reloaded.hash_or_cached(&valid_p).unwrap();
+        assert_eq!(sha1, sha3);
+
+        // Appending bytes changes size_bytes -> cache invalidates and recomputes digest
+        {
+            let mut app = fs::OpenOptions::new().append(true).open(&valid_p).unwrap();
+            app.write_all(b"extra").unwrap();
+        }
+        let (id4, sha4) = reloaded.hash_or_cached(&valid_p).unwrap();
+        assert_ne!(id4.size_bytes, id1.size_bytes);
+        assert_ne!(sha4, sha1);
     }
 }

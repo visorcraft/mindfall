@@ -2143,7 +2143,7 @@ fn http_get_json(host: &str, port: u16, path: &str) -> Option<serde_json::Value>
     stream.write_all(req.as_bytes()).ok()?;
     let raw = read_bounded_http_response(&mut stream).ok()?;
     let body = extract_http_body(&raw).ok()?;
-    serde_json::from_slice(body).ok()
+    serde_json::from_slice(&body).ok()
 }
 
 #[derive(Debug, Default, Clone)]
@@ -2305,7 +2305,71 @@ fn discover_llama_server_info(host: &str, port: u16) -> ServerDiscovery {
     disc
 }
 
-fn extract_http_body(raw: &[u8]) -> Result<&[u8]> {
+fn headers_have_chunked_transfer_encoding(headers: &str) -> bool {
+    headers.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+        })
+    })
+}
+
+fn decode_http_chunked_body(raw_body: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw_body.len() {
+        let rel_crlf = raw_body[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| {
+                MindfallError::Runtime(
+                    "malformed chunked HTTP response: missing chunk size CRLF".into(),
+                )
+            })?;
+        let size_line = std::str::from_utf8(&raw_body[pos..pos + rel_crlf])
+            .map_err(|_| MindfallError::Runtime("non-UTF-8 chunk size in HTTP response".into()))?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty() {
+            return Err(MindfallError::Runtime(
+                "empty chunk size in chunked HTTP response".into(),
+            ));
+        }
+        let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| {
+            MindfallError::Runtime(format!("invalid chunk size '{hex_part}' in HTTP response"))
+        })?;
+        pos += rel_crlf + 2;
+        if chunk_len == 0 {
+            return Ok(out);
+        }
+        let end = pos.checked_add(chunk_len).ok_or_else(|| {
+            MindfallError::Runtime("chunked HTTP response length overflow".into())
+        })?;
+        let end_crlf = end.checked_add(2).ok_or_else(|| {
+            MindfallError::Runtime("chunked HTTP response length overflow".into())
+        })?;
+        if end_crlf > raw_body.len() || &raw_body[end..end_crlf] != b"\r\n" {
+            return Err(MindfallError::Runtime(
+                "truncated chunk payload or missing trailing CRLF in HTTP response".into(),
+            ));
+        }
+        let next_out_len = out.len().checked_add(chunk_len).ok_or_else(|| {
+            MindfallError::Runtime("decoded chunked HTTP body length overflow".into())
+        })?;
+        if next_out_len as u64 > MAX_HTTP_RESPONSE_BYTES {
+            return Err(MindfallError::Runtime(format!(
+                "decoded chunked HTTP body exceeded {MAX_HTTP_RESPONSE_BYTES} byte limit"
+            )));
+        }
+        out.extend_from_slice(&raw_body[pos..end]);
+        pos = end_crlf;
+    }
+    Err(MindfallError::Runtime(
+        "truncated chunked HTTP response: missing terminating 0-length chunk".into(),
+    ))
+}
+
+fn split_and_decode_http_body(raw: &[u8]) -> Result<(&str, Vec<u8>)> {
     let sep = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -2314,10 +2378,20 @@ fn extract_http_body(raw: &[u8]) -> Result<&[u8]> {
         })?;
     let headers = std::str::from_utf8(&raw[..sep])
         .map_err(|_| MindfallError::Runtime("non-UTF-8 HTTP headers from tripi-server".into()))?;
+    let raw_body = &raw[sep + 4..];
+    let decoded = if headers_have_chunked_transfer_encoding(headers) {
+        decode_http_chunked_body(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+    Ok((headers, decoded))
+}
+
+fn extract_http_body(raw: &[u8]) -> Result<Vec<u8>> {
+    let (headers, body) = split_and_decode_http_body(raw)?;
     let status_line = headers.lines().next().unwrap_or("");
-    let body = &raw[sep + 4..];
     if !status_line.contains(" 200 ") && !status_line.ends_with(" 200") {
-        let snippet_raw = String::from_utf8_lossy(body);
+        let snippet_raw = String::from_utf8_lossy(&body);
         let snippet: String = snippet_raw.trim().chars().take(512).collect();
         if snippet.is_empty() {
             return Err(MindfallError::Runtime(format!(
@@ -2877,13 +2951,8 @@ fn post_json_http_raw(
     let raw = read_bounded_http_response(&mut stream)
         .map_err(|e| MindfallError::Runtime(format!("tripi-server read failed: {e}")))?;
     let (status, status_text) = parse_http_status_line(&raw)?;
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| {
-            MindfallError::Runtime("malformed HTTP response from tripi-server".into())
-        })?;
-    Ok((status, status_text, raw[sep + 4..].to_vec()))
+    let (_headers, body) = split_and_decode_http_body(&raw)?;
+    Ok((status, status_text, body))
 }
 
 fn post_binary_http_raw(
@@ -2915,13 +2984,8 @@ fn post_binary_http_raw(
     let raw = read_bounded_http_response(&mut stream)
         .map_err(|e| MindfallError::Runtime(format!("tripi-server read failed: {e}")))?;
     let (status, status_text) = parse_http_status_line(&raw)?;
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| {
-            MindfallError::Runtime("malformed HTTP response from tripi-server".into())
-        })?;
-    Ok((status, status_text, raw[sep + 4..].to_vec()))
+    let (_headers, body) = split_and_decode_http_body(&raw)?;
+    Ok((status, status_text, body))
 }
 
 fn parse_mongrel_kv_register_response(
@@ -3932,6 +3996,12 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let mut running_tokens = 0u32;
         let mut ref_layer_quants: Option<Vec<(u16, Option<crate::memory_page::KvQuantKind>, u16)>> =
             None;
+        let invalidated_ids: HashSet<i64> = self
+            .store
+            .pending_kv_invalidation_receipts(self.config.tenant_id)?
+            .into_iter()
+            .map(|(_, mid)| mid)
+            .collect();
 
         for (page_ref, manifest) in candidates {
             if selected.len() >= max_pages {
@@ -3963,6 +4033,87 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 }
                 continue;
             }
+            // Pre-check snapshot validity & pending invalidations BEFORE calling `sess.prepare_page`
+            // so superseded/retired/invalidated pages never pollute `decoded_cache` or evict live entries.
+            let snap_ok = if invalidated_ids.contains(&manifest.memory_id) {
+                false
+            } else {
+                match self.store.get_memory_at(manifest.memory_id, Some(snapshot)) {
+                    Ok(Some(rec)) => {
+                        rec.state == "active"
+                            && rec.tenant_id == self.config.tenant_id
+                            && rec.repo_id == req_repo
+                            && rec.valid_from_ts == manifest.valid_from_ts
+                            && rec.valid_to_ts == manifest.valid_to_ts
+                            && frozen_read_ts >= rec.valid_from_ts
+                            && frozen_read_ts <= rec.valid_to_ts
+                    }
+                    _ => false,
+                }
+            };
+            if !snap_ok {
+                if first_err.is_none() {
+                    first_err = Some(MindfallError::Authorization(format!(
+                        "KV page {page_ref} memory_id={} stale, retired, invalidated, or missing at turn snapshot",
+                        manifest.memory_id
+                    )));
+                }
+                continue;
+            }
+            if !single_page_mode {
+                // Pre-filter candidate compatibility & token budget BEFORE calling
+                // `sess.prepare_page` so a rejected candidate can never evict an
+                // already-selected page from `decoded_cache` (Codex P2-RS-1).
+                let lat_meta = match page_store.inspect_latent_metadata(&page_ref) {
+                    Ok(meta) => meta,
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                        continue;
+                    }
+                };
+                if !lat_meta.is_mixed_v2 {
+                    if first_err.is_none() {
+                        first_err = Some(MindfallError::Validation(format!(
+                            "KV page {page_ref} latent blob is not MongrelKV v2"
+                        )));
+                    }
+                    continue;
+                }
+                if let Some(first) = selected.first() {
+                    if lat_meta.scope != first.scope
+                        || lat_meta.effective_quant_str() != first.quant_label
+                    {
+                        continue;
+                    }
+                    let Some(next_total) = running_tokens.checked_add(lat_meta.n_tokens) else {
+                        continue;
+                    };
+                    if next_total > self.config.kv_superpage_max_tokens {
+                        continue;
+                    }
+                    if let Some(ref ref_lqs) = ref_layer_quants {
+                        let meta_matches =
+                            lat_meta.layer_quants.len() == ref_lqs.len()
+                                && lat_meta.layer_quants.iter().zip(ref_lqs.iter()).all(
+                                    |(&(lid, q), &(rlid, rq, _))| lid == rlid && rq == Some(q),
+                                );
+                        if !meta_matches {
+                            continue;
+                        }
+                    }
+                } else if lat_meta.n_tokens > self.config.kv_superpage_max_tokens {
+                    if first_err.is_none() {
+                        first_err = Some(MindfallError::Validation(format!(
+                            "KV page {page_ref} token count {} exceeds kv_superpage_max_tokens {}",
+                            lat_meta.n_tokens, self.config.kv_superpage_max_tokens
+                        )));
+                    }
+                    continue;
+                }
+            }
+
             let expected_tok = self
                 .kv_expected_tokenizer_fp
                 .as_deref()
@@ -4255,11 +4406,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         }
         let mut injected_latent_kv = false;
         let mut injected_kv_records: Vec<crate::store::MemoryRecord> = Vec::new();
-        let mut staged_page_for_sculpt: Option<(
-            u32,
-            Vec<crate::memory_page::MongrelKvChunkSpan>,
-            Option<String>,
-        )> = None;
+        let mut staged_page_for_sculpt: Option<crate::memory_page::PreparedKvPage> = None;
         if let Some(session_arc) = self.kv_page_session.clone() {
             // Discover capabilities lazily before checking MongrelKV support so a fresh
             // TriPiBackend injects on Turn 1 without manual pre-discovery (Codex R21-P2-01).
@@ -4275,11 +4422,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     if !recs.is_empty() {
                         injected_latent_kv = true;
                         injected_kv_records = recs;
-                        staged_page_for_sculpt = Some((
-                            page.n_tokens,
-                            page.resolved_chunk_spans()?,
-                            page.resolved_rank0_id(),
-                        ));
+                        staged_page_for_sculpt = Some(page.clone());
                     }
                 } else if let Some(page) = self.active_kv_page.clone() {
                     let recs = self.authorize_and_stage_kv_page(
@@ -4291,11 +4434,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     if !recs.is_empty() {
                         injected_latent_kv = true;
                         injected_kv_records = recs;
-                        staged_page_for_sculpt = Some((
-                            page.n_tokens,
-                            page.resolved_chunk_spans()?,
-                            page.resolved_rank0_id(),
-                        ));
+                        staged_page_for_sculpt = Some(page);
                     }
                 } else if let Some(page_store) = self.kv_page_store.clone() {
                     match self.resolve_kv_page_from_store(
@@ -4315,11 +4454,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             if !recs.is_empty() {
                                 injected_latent_kv = true;
                                 injected_kv_records = recs;
-                                staged_page_for_sculpt = Some((
-                                    page.n_tokens,
-                                    page.resolved_chunk_spans()?,
-                                    page.resolved_rank0_id(),
-                                ));
+                                staged_page_for_sculpt = Some(page);
                             }
                         }
                         Ok(None) => {}
@@ -4337,15 +4472,59 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         }
         let mut staged_attn_sculpt: Option<crate::memory_page::MongrelKvAttnSculptRequest> = None;
         let mut attn_sculpt_fallback_report: Option<KvAttnSculptTurnReport> = None;
+        // Carry authorized per-chunk DB provenance for numeric chunk_spans IDs into evidence_map
+        // (strictly snapshot-pinned & tenant/repo/active filtered; Codex P1-RS-2).
         if injected_latent_kv {
+            if let Some(ref page) = staged_page_for_sculpt {
+                let existing_ids: HashSet<i64> = injected_kv_records.iter().map(|r| r.id).collect();
+                let extra_ids: Vec<i64> = page
+                    .chunk_spans()
+                    .iter()
+                    .filter_map(|sp| sp.id.parse::<i64>().ok())
+                    .filter(|&id| id > 0 && !existing_ids.contains(&id))
+                    .collect();
+                if !extra_ids.is_empty() {
+                    let invalidated_ids: HashSet<i64> = self
+                        .store
+                        .pending_kv_invalidation_receipts(self.config.tenant_id)?
+                        .into_iter()
+                        .map(|(_, mid)| mid)
+                        .collect();
+                    let mut seen_extra = HashSet::new();
+                    for id in extra_ids {
+                        if !seen_extra.insert(id) || invalidated_ids.contains(&id) {
+                            continue;
+                        }
+                        if let Some(rec) = self
+                            .store
+                            .get_memory_at(id, Some(turn_snapshot.snapshot()))?
+                        {
+                            let repo_ok = match self.config.allowed_repos.as_ref() {
+                                Some(set) => set.contains(&rec.repo_id),
+                                None => rec.repo_id == self.config.default_repo_id,
+                            };
+                            if rec.tenant_id == self.config.tenant_id
+                                && repo_ok
+                                && rec.state == "active"
+                                && rec.valid_from_ts <= frozen_read_ts
+                                && frozen_read_ts <= rec.valid_to_ts
+                            {
+                                injected_kv_records.push(rec);
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(ref sculpt_cfg) = self.config.kv_attn_sculpt {
                 if sculpt_cfg.is_active() {
-                    let (n_doc_tokens, chunk_spans, rank0_id) =
-                        staged_page_for_sculpt.take().ok_or_else(|| {
-                            MindfallError::Runtime(
-                                "missing staged MongrelKV page metadata for kv_attn_sculpt".into(),
-                            )
-                        })?;
+                    let page = staged_page_for_sculpt.take().ok_or_else(|| {
+                        MindfallError::Runtime(
+                            "missing staged MongrelKV page metadata for kv_attn_sculpt".into(),
+                        )
+                    })?;
+                    let n_doc_tokens = page.n_tokens;
+                    let chunk_spans = page.resolved_chunk_spans_for_sculpt()?;
+                    let rank0_id = page.resolved_rank0_id();
                     let req =
                         crate::memory_page::MongrelKvAttnSculptRequest::from_config_and_spans(
                             sculpt_cfg,
@@ -4366,7 +4545,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             rank0_span: req.rank0_span(),
                             rank0_id: req.rank0_id,
                             chunk_span_count: req.chunk_spans.len(),
-                            decode_pos_shift: req.decode_pos_shift,
+                            decode_pos_shift: 0,
                             cite_lock_triggered: None,
                             cited_chunk_id: None,
                         });
@@ -5066,10 +5245,13 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 rank0_span: req.rank0_span(),
                 rank0_id: req.rank0_id,
                 chunk_span_count: req.chunk_spans.len(),
-                decode_pos_shift: kv_telemetry
-                    .as_ref()
-                    .and_then(|t| t.mongrel_kv_decode_pos_shift)
-                    .unwrap_or(req.decode_pos_shift),
+                decode_pos_shift: if !applied {
+                    0
+                } else if let Some(ref tel) = kv_telemetry {
+                    tel.mongrel_kv_decode_pos_shift.unwrap_or(0)
+                } else {
+                    req.decode_pos_shift
+                },
                 cite_lock_triggered: kv_telemetry
                     .as_ref()
                     .and_then(|t| t.mongrel_kv_cite_lock_triggered),
@@ -8020,6 +8202,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             system_prompt_sha256: Some(packed.system_prompt_sha256.clone()),
             chunk_spans: Vec::new(),
             rank0_chunk_id: None,
+            chunk_layout_unknown: false,
         };
         manifest.validate_composite_schema()?;
         crate::memory_page::verify_manifest_and_hybrid_blob(&manifest, &latent)?;
@@ -8348,5 +8531,54 @@ mod hybrid_state_transport_tests {
             .checked_add(cont)
             .and_then(|v| v.checked_add(gen))
             .is_none());
+    }
+
+    #[test]
+    fn http_chunked_transfer_encoding_decodes_and_rejects_malformed() {
+        assert!(headers_have_chunked_transfer_encoding(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, CHUNKED\r\n"
+        ));
+        assert!(!headers_have_chunked_transfer_encoding(
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+        ));
+
+        let raw_chunked = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: application/json\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n",
+            "a;ext=1\r\n{\"ok\":true\r\n",
+            "9\r\n,\"val\":42\r\n",
+            "1\r\n}\r\n",
+            "0\r\n",
+            "X-Trailer: done\r\n\r\n"
+        );
+        let (_hdr, body) = split_and_decode_http_body(raw_chunked.as_bytes()).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["ok"], serde_json::json!(true));
+        assert_eq!(parsed["val"], serde_json::json!(42));
+
+        // Non-chunked response passes through verbatim.
+        let raw_plain = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{\"a\":123}";
+        let (_hdr2, body2) = split_and_decode_http_body(raw_plain).unwrap();
+        assert_eq!(body2, b"{\"a\":123}");
+
+        // Truncated / malformed chunked responses fail closed.
+        let bad_trunc = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc";
+        assert!(split_and_decode_http_body(bad_trunc).is_err());
+        let bad_hex = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\nab\r\n0\r\n\r\n";
+        assert!(split_and_decode_http_body(bad_hex).is_err());
+        let missing_zero = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n";
+        assert!(split_and_decode_http_body(missing_zero).is_err());
+        // Crafted near-usize::MAX chunk lengths must fail closed without overflow panic.
+        for delta in [0usize, 1, 2, 18] {
+            let crafted_len = usize::MAX - delta;
+            let crafted = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{crafted_len:x}\r\nabc"
+            );
+            assert!(
+                split_and_decode_http_body(crafted.as_bytes()).is_err(),
+                "near-usize::MAX chunk length (delta={delta}) must fail closed"
+            );
+        }
     }
 }

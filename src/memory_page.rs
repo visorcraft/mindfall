@@ -1497,9 +1497,9 @@ pub fn compute_mem_chunk_token_spans_from_offsets(
     } else {
         0usize
     };
-    if token_offsets.len() + bos_shift < n {
+    if token_offsets.len() + bos_shift != n {
         return Err(MindfallError::Validation(format!(
-            "token_offsets length ({}) + bos_shift ({bos_shift}) is shorter than n_doc_tokens ({n})",
+            "token_offsets length ({}) + bos_shift ({bos_shift}) does not match n_doc_tokens ({n})",
             token_offsets.len()
         )));
     }
@@ -1717,6 +1717,11 @@ pub struct MemoryPageManifest {
     /// Optional retrieval rank-0 chunk ID within `chunk_spans` for attention sculpting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rank0_chunk_id: Option<String>,
+    /// True when the page originates from a raw `.lat` blob whose chunk token layout is unknown
+    /// (for example CLI `--kv-page` / `--bench-kv-turn` without explicit `--kv-chunk-spans`).
+    /// Skipped when false so frozen Bolt manifest canonical bytes / HMAC are unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chunk_layout_unknown: bool,
 }
 
 impl MemoryPageManifest {
@@ -3383,6 +3388,15 @@ impl MemoryPageStore {
         Ok(manifest)
     }
 
+    /// Validate and inspect `{page_ref}.lat` header metadata without mutating any session cache
+    /// or decoding FP32 tensors.
+    pub fn inspect_latent_metadata(&self, page_ref: &str) -> Result<MongrelKvMetadata> {
+        validate_safe_ref(page_ref)?;
+        let lat_path = self.root.join(format!("{page_ref}.lat"));
+        let lat_bytes = read_bounded_file(&lat_path, MAX_MONGREL_KV_BLOB_BYTES)?;
+        inspect_mongrel_kv_metadata(&lat_bytes)
+    }
+
     /// Load a published page and fail closed on checksum or tokenizer/model mismatch (P4.3).
     /// Load, validate (HMAC + SHA-256 + combined checksum + MongrelKV metadata), and return a
     /// single consistent snapshot of `(manifest, raw_bytes, latent_bytes)` under the
@@ -4222,6 +4236,7 @@ pub struct PreparedKvPage {
     source_prefix_keys: Vec<String>,
     chunk_spans: Vec<MongrelKvChunkSpan>,
     rank0_chunk_id: Option<String>,
+    chunk_layout_known: bool,
     _sealed: (),
 }
 
@@ -4237,6 +4252,22 @@ impl PreparedKvPage {
     }
     pub fn rank0_chunk_id(&self) -> Option<&str> {
         self.rank0_chunk_id.as_deref()
+    }
+    pub fn chunk_layout_known(&self) -> bool {
+        self.chunk_layout_known
+    }
+    /// Resolve effective `[mem:<id>]` chunk token spans for active attention sculpting.
+    /// Fails closed when the page's chunk token layout is unknown (for example raw `.lat`
+    /// pages or multi-chunk `[mem:<id>]` payloads without explicit `chunk_spans` or
+    /// `byte_token_map`) so sculpting never silently treats an entire packed page as one chunk.
+    pub fn resolved_chunk_spans_for_sculpt(&self) -> Result<Vec<MongrelKvChunkSpan>> {
+        if !self.chunk_layout_known {
+            return Err(MindfallError::Validation(format!(
+                "KV page {} has unknown chunk token layout; explicit chunk_spans or manifest byte_token_map are required when kv_attn_sculpt is active",
+                self.page_ref
+            )));
+        }
+        self.resolved_chunk_spans()
     }
     /// Resolve effective `[mem:<id>]` chunk token spans for this page.
     /// Uses explicit `chunk_spans` when populated; otherwise derives spans from `sources()`.
@@ -4301,6 +4332,9 @@ impl PreparedKvPage {
                     "rank0_chunk_id '{r0}' is not present in chunk_spans"
                 )));
             }
+        }
+        if !chunk_spans.is_empty() {
+            self.chunk_layout_known = true;
         }
         self.chunk_spans = chunk_spans;
         self.rank0_chunk_id = rank0_chunk_id;
@@ -4415,8 +4449,10 @@ struct CachedDecodedKv {
     raw_mongrel_kv_sha256: String,
     manifest_chunk_spans: Vec<MongrelKvChunkSpan>,
     byte_token_map: Vec<(usize, usize)>,
+    manifest_chunk_layout_unknown: bool,
     chunk_spans: Vec<MongrelKvChunkSpan>,
     rank0_chunk_id: Option<String>,
+    chunk_layout_known: bool,
 }
 
 impl CachedDecodedKv {
@@ -4424,6 +4460,7 @@ impl CachedDecodedKv {
         self.manifest_chunk_spans == manifest.chunk_spans
             && self.rank0_chunk_id == manifest.rank0_chunk_id
             && self.byte_token_map == manifest.byte_token_map
+            && self.manifest_chunk_layout_unknown == manifest.chunk_layout_unknown
     }
 
     fn estimate_bytes(layers_k: &[Vec<f32>], layers_v: &[Vec<f32>], raw_bytes_len: usize) -> usize {
@@ -4922,9 +4959,15 @@ impl MongrelKvPageSession {
                         ))
                     })?;
                     let (k_data, k_scales) = quantize_tensor_to_mongrel_kv(&k_rebased[li], lq)?;
+                    let k_dequant = dequantize_mongrel_kv_tensor_to_f32(
+                        &k_data,
+                        &k_scales,
+                        lq,
+                        k_rebased[li].len(),
+                    )?;
                     out_layers[li].k_data.extend_from_slice(&k_data);
                     out_layers[li].k_scales_f16.extend_from_slice(&k_scales);
-                    out_k_f32[li].extend_from_slice(&k_rebased[li]);
+                    out_k_f32[li].extend_from_slice(&k_dequant);
                 }
             }
             for (src, src_pk) in page.sources.iter().zip(page.source_prefix_keys.iter()) {
@@ -5042,6 +5085,7 @@ impl MongrelKvPageSession {
             source_prefix_keys: out_source_pks,
             chunk_spans: out_chunk_spans,
             rank0_chunk_id: None,
+            chunk_layout_known: pages.iter().all(|p| p.chunk_layout_known),
             _sealed: (),
         })
     }
@@ -5084,6 +5128,34 @@ impl MongrelKvPageSession {
 
     pub fn decoded_cache_len(&self) -> usize {
         self.decoded_cache.len()
+    }
+
+    /// Immediately invalidate every cached prefix, working-set, and decoded FP32 entry
+    /// belonging to `(tenant_id, memory_id)` so superseded/retired pages cannot be reused.
+    pub fn invalidate_memory(&mut self, tenant_id: i64, memory_id: i64) -> Result<usize> {
+        let evicted = self
+            .prefix_index
+            .invalidate_memory_revision_with_working_set(
+                tenant_id,
+                memory_id,
+                None,
+                Some(&mut self.working_set),
+            )?;
+        self.prune_evicted_decoded();
+        let extra_keys: Vec<String> = self
+            .decoded_cache
+            .iter()
+            .filter(|(_, v)| v.tenant_id == tenant_id && v.memory_id == memory_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in extra_keys {
+            if let Some(removed) = self.decoded_cache.remove(&k) {
+                self.decoded_cache_bytes = self
+                    .decoded_cache_bytes
+                    .saturating_sub(removed.decoded_bytes);
+            }
+        }
+        Ok(evicted)
     }
 
     fn evict_decoded_lru_to_cap(&mut self, incoming_bytes: usize) {
@@ -5340,6 +5412,7 @@ impl MongrelKvPageSession {
                             source_prefix_keys: vec![pk],
                             chunk_spans: cached.chunk_spans.clone(),
                             rank0_chunk_id: cached.rank0_chunk_id.clone(),
+                            chunk_layout_known: cached.chunk_layout_known,
                             _sealed: (),
                         });
                     }
@@ -5484,6 +5557,7 @@ impl MongrelKvPageSession {
                         source_prefix_keys: vec![prefix_key],
                         chunk_spans: cached.chunk_spans.clone(),
                         rank0_chunk_id: cached.rank0_chunk_id.clone(),
+                        chunk_layout_known: cached.chunk_layout_known,
                         _sealed: (),
                     });
                 }
@@ -5583,21 +5657,36 @@ impl MongrelKvPageSession {
         let layers_v_arc = Arc::new(layers_v_f32);
         let raw_mongrel_kv_sha256 = sha256_bytes_hex(&lat_bytes);
         let raw_mongrel_kv_arc = Arc::new(lat_bytes);
-        let resolved_chunk_spans = if !manifest.chunk_spans.is_empty() {
-            manifest.chunk_spans.clone()
+        let (resolved_chunk_spans, chunk_layout_known) = if !manifest.chunk_spans.is_empty() {
+            validate_mongrel_kv_chunk_spans(&manifest.chunk_spans, meta.n_tokens)?;
+            (manifest.chunk_spans.clone(), true)
         } else if !manifest.byte_token_map.is_empty() {
             if let Ok(raw_str) = std::str::from_utf8(&raw_bytes) {
-                compute_mem_chunk_token_spans_from_offsets(
+                let spans = compute_mem_chunk_token_spans_from_offsets(
                     raw_str,
                     0,
                     &manifest.byte_token_map,
                     meta.n_tokens,
-                )?
+                )?;
+                let bspans = extract_mem_chunk_byte_spans(raw_str);
+                let known = !manifest.chunk_layout_unknown && spans.len() == bspans.len();
+                (spans, known)
             } else {
-                Vec::new()
+                (Vec::new(), false)
             }
         } else {
-            Vec::new()
+            let mem_id_str = manifest.memory_id.to_string();
+            let ambiguous_mem_tags = match std::str::from_utf8(&raw_bytes) {
+                Ok(s) => {
+                    let bspans = extract_mem_chunk_byte_spans(s);
+                    bspans.len() > 1 || (bspans.len() == 1 && bspans[0].2 != mem_id_str)
+                }
+                Err(_) => true,
+            };
+            (
+                Vec::new(),
+                !manifest.chunk_layout_unknown && !ambiguous_mem_tags,
+            )
         };
         let resolved_rank0_chunk_id = manifest.rank0_chunk_id.clone();
 
@@ -5636,8 +5725,10 @@ impl MongrelKvPageSession {
                 raw_mongrel_kv_sha256: raw_mongrel_kv_sha256.clone(),
                 manifest_chunk_spans: manifest.chunk_spans.clone(),
                 byte_token_map: manifest.byte_token_map.clone(),
+                manifest_chunk_layout_unknown: manifest.chunk_layout_unknown,
                 chunk_spans: resolved_chunk_spans.clone(),
                 rank0_chunk_id: resolved_rank0_chunk_id.clone(),
+                chunk_layout_known,
             },
         );
         self.decoded_cache_bytes = self.decoded_cache_bytes.saturating_add(decoded_bytes);
@@ -5681,6 +5772,7 @@ impl MongrelKvPageSession {
             source_prefix_keys: vec![prefix_key],
             chunk_spans: resolved_chunk_spans,
             rank0_chunk_id: resolved_rank0_chunk_id,
+            chunk_layout_known,
             _sealed: (),
         })
     }
@@ -7322,7 +7414,10 @@ mod tests {
             assert_eq!(ls.v_scales_f16, exp_v_scales);
         }
 
-        // Verify page 1 K was shifted by exact delta = 3 tokens.
+        // Verify page 1 K was shifted by exact delta = 3 tokens and that in-memory FP32 tensors
+        // match the quantized wire bytes bit-for-bit (Codex P2-RS-2).
+        let (_, (wire_k_f32, wire_v_f32)) =
+            dequantize_mongrel_kv_bytes_to_f32(sp.raw_mongrel_kv_bytes()).unwrap();
         let geom = BoltKvGeometry::nemotron_bolt_e4b();
         let mut exp_k1 = (*p1.layers_k_f32).clone();
         let global_idx: Vec<(usize, usize)> = (0..exp_k1.len())
@@ -7334,10 +7429,17 @@ mod tests {
             .unwrap();
         let p0_elems = p0.layers_k_f32[0].len();
         for li in 0..exp_k1.len() {
+            assert_f32_bits_eq(&sp.layers_k_f32[li], &wire_k_f32[li], "superpage_wire_k");
+            assert_f32_bits_eq(&sp.layers_v_f32[li], &wire_v_f32[li], "superpage_wire_v");
+            let lq = sp_blob.layers[li].quant.unwrap();
+            let (q_data, q_scales) = quantize_tensor_to_mongrel_kv(&exp_k1[li], lq).unwrap();
+            let exp_k1_dequant =
+                dequantize_mongrel_kv_tensor_to_f32(&q_data, &q_scales, lq, exp_k1[li].len())
+                    .unwrap();
             assert_f32_bits_eq(
                 &sp.layers_k_f32[li][p0_elems..],
-                &exp_k1[li],
-                "rebased_page1_k",
+                &exp_k1_dequant,
+                "rebased_page1_k_wire_parity",
             );
         }
 
@@ -8885,5 +8987,180 @@ mod hybrid_composite_tests {
         assert_eq!(p4.resolved_chunk_spans().unwrap(), manifest.chunk_spans);
         assert_eq!(p4.resolved_rank0_id().as_deref(), Some("20"));
         assert_eq!(p4.rank0_span(), Some((5, 8)));
+    }
+
+    #[test]
+    fn chunk_token_spans_rejects_oversized_token_offsets_and_unknown_layout_for_sculpt() {
+        // P2-RS-4: oversized token_offsets (> n_doc_tokens) must fail closed instead of clamping.
+        let doc = "[mem:10]alpha[/mem:10]\n[mem:20]beta[/mem:20]";
+        let offsets: Vec<(usize, usize)> = (0..doc.len()).map(|i| (i, i + 1)).collect();
+        let n_exact = offsets.len() as u32;
+        assert!(compute_mem_chunk_token_spans_from_offsets(doc, 0, &offsets, n_exact).is_ok());
+        assert!(
+            compute_mem_chunk_token_spans_from_offsets(doc, 0, &offsets, n_exact + 1).is_ok(),
+            "BOS shift (+1) must be accepted"
+        );
+        let err_over = compute_mem_chunk_token_spans_from_offsets(doc, 0, &offsets, n_exact - 1)
+            .expect_err("token_offsets longer than n_doc_tokens must fail closed");
+        assert!(
+            err_over.to_string().contains("does not match"),
+            "{err_over}"
+        );
+        let err_under = compute_mem_chunk_token_spans_from_offsets(doc, 0, &offsets, n_exact + 2)
+            .expect_err("token_offsets shorter than n_doc_tokens - 1 must fail closed");
+        assert!(
+            err_under.to_string().contains("does not match"),
+            "{err_under}"
+        );
+
+        // P1-RS-1: unknown layout / packed multi-chunk pages without spans fail resolved_chunk_spans_for_sculpt.
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryPageStore::open(dir.path()).unwrap();
+        let scope = MongrelKvScope::Fa5To23GlobalOnly;
+        let geom = BoltKvGeometry::nemotron_bolt_e4b();
+        let n_tokens = 8u32;
+        let mut layers = Vec::new();
+        for &lid in scope.layer_ids() {
+            let elem = n_tokens as usize * geom.global_nkv * geom.global_head_dim;
+            let k_f32 = vec![0.1f32; elem];
+            let v_f32 = vec![0.2f32; elem];
+            let (k_data, k_scales_f16) =
+                quantize_tensor_to_mongrel_kv(&k_f32, KvQuantKind::Int8Group32).unwrap();
+            let (v_data, v_scales_f16) =
+                quantize_tensor_to_mongrel_kv(&v_f32, KvQuantKind::Int8Group32).unwrap();
+            layers.push(MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim: geom.global_head_dim as u16,
+                is_global: true,
+                quant: Some(KvQuantKind::Int8Group32),
+                k_data,
+                v_data,
+                k_scales_f16,
+                v_scales_f16,
+            });
+        }
+        let wire = encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+            scope,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens,
+            n_kv_heads: geom.global_nkv as u16,
+            is_mixed_v2: true,
+            layers,
+        })
+        .unwrap();
+
+        let publish = |pref: &str, mem_id: i64, raw: &[u8], unknown: bool| {
+            let man = MemoryPageManifest {
+                memory_id: mem_id,
+                revision_id: 1,
+                parent_id: None,
+                lineage_id: mem_id,
+                principal_scope: (1, 1),
+                policy_generation: 1,
+                transaction_generation: 1,
+                valid_from_ts: 1,
+                valid_to_ts: i64::MAX / 2,
+                content_hash: sha256_bytes_hex(raw),
+                source_byte_ranges: vec![(0, raw.len())],
+                tokenizer_fingerprint: "tok-ly".into(),
+                token_ids: vec![1; n_tokens as usize],
+                byte_token_map: vec![],
+                embedder_fingerprint: "emb-ly".into(),
+                representation_kind: "mongrel_kv".into(),
+                model_fingerprint: "bolt-ly".into(),
+                adapter_fingerprint: None,
+                layer_set: scope.layer_ids().to_vec(),
+                shape: vec![4, n_tokens as usize, geom.global_nkv],
+                dtype: "mixed_v2".into(),
+                quantization: "mixed_v2".into(),
+                position_contract: "abs_rope_sw512".into(),
+                payload_reference: pref.into(),
+                checksum: compute_combined_checksum(raw, Some(&wire)),
+                chunk_layout_unknown: unknown,
+                ..Default::default()
+            };
+            store
+                .stage_and_publish(
+                    &man,
+                    &PagePayload {
+                        raw_bytes: raw.to_vec(),
+                        latent_blob: Some(wire.clone()),
+                    },
+                )
+                .unwrap();
+        };
+
+        publish("raw_unknown", 1, b"opaque raw page", true);
+        publish(
+            "packed_multi_no_map",
+            2,
+            b"[mem:10]alpha[/mem:10]\n[mem:20]beta[/mem:20]",
+            false,
+        );
+        publish("mismatched_single_tag", 3, b"[mem:99]other[/mem:99]", false);
+        publish("single_matching_tag", 4, b"[mem:4]self[/mem:4]", false);
+
+        let mut sess = MongrelKvPageSession::new(
+            WorkingSetBudget {
+                max_bytes: 32 * 1024 * 1024,
+                max_entries: 16,
+            },
+            128,
+            1_000_000.0,
+        );
+        let prep = |s: &mut MongrelKvPageSession, pref: &str| {
+            s.prepare_page(
+                &store,
+                pref,
+                1,
+                1,
+                1,
+                1,
+                100,
+                "tok-ly",
+                "bolt-ly",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+            )
+            .unwrap()
+        };
+
+        let p_unk = prep(&mut sess, "raw_unknown");
+        assert!(!p_unk.chunk_layout_known());
+        assert!(p_unk.resolved_chunk_spans_for_sculpt().is_err());
+        let p_unk_with_spans = p_unk
+            .clone()
+            .with_chunk_spans(
+                vec![MongrelKvChunkSpan {
+                    id: "1".into(),
+                    start: 0,
+                    end: 8,
+                }],
+                Some("1".into()),
+            )
+            .unwrap();
+        assert!(p_unk_with_spans.chunk_layout_known());
+        assert!(p_unk_with_spans.resolved_chunk_spans_for_sculpt().is_ok());
+
+        let p_multi = prep(&mut sess, "packed_multi_no_map");
+        assert!(!p_multi.chunk_layout_known());
+        assert!(p_multi.resolved_chunk_spans_for_sculpt().is_err());
+
+        let p_mis = prep(&mut sess, "mismatched_single_tag");
+        assert!(!p_mis.chunk_layout_known());
+        assert!(p_mis.resolved_chunk_spans_for_sculpt().is_err());
+
+        let p_ok = prep(&mut sess, "single_matching_tag");
+        assert!(p_ok.chunk_layout_known());
+        assert_eq!(p_ok.resolved_chunk_spans_for_sculpt().unwrap().len(), 1);
+
+        // Superpage inherits chunk_layout_known=false if any constituent has unknown layout.
+        let sp = sess.compose_superpage(&[p_ok, p_unk], 32).unwrap();
+        assert!(!sp.chunk_layout_known());
+        assert!(sp.resolved_chunk_spans_for_sculpt().is_err());
     }
 }

@@ -9564,6 +9564,7 @@ fn s3_authorization_validation_and_security_guards_fail_closed() {
         )),
         chunk_spans: Vec::new(),
         rank0_chunk_id: None,
+        chunk_layout_unknown: false,
     };
     qwen_dir
         .stage_and_publish(
@@ -10900,5 +10901,1168 @@ fn tripi_server_p10b_fails_closed_without_capability_and_on_invalid_spans() {
     assert!(llama.set_mongrel_kv_attn_sculpt(Some(valid_req)).is_err());
 
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    srv.join().unwrap();
+}
+
+#[test]
+fn phase2b_p10b_unknown_layout_provenance_superpage_eviction_and_telemetry_regression() {
+    use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
+    use mindfall::memory_page::{
+        compute_combined_checksum, encode_mongrel_kv_blob_v2, quantize_tensor_to_mongrel_kv,
+        sha256_bytes_hex, ExpectedPageQuant, KvQuantKind, MemoryPageManifest, MemoryPageStore,
+        MongrelKvAttnSculptConfig, MongrelKvChunkSpan, MongrelKvLayerBlob, MongrelKvPageBlob,
+        MongrelKvPageSession, PagePayload,
+    };
+    use mindfall::runtime::{
+        MindfallRuntime, RuntimeConfig, TriPiBackend, TriPiConfig, TriPiMode, TriPiServerEndpoint,
+    };
+    use mindfall::schema::VALID_OPEN_END;
+    use mindfall::store::{MemoryInput, MindfallStore};
+    use mindfall::tokenizer::encode_boosted_sparse_terms;
+    use mindfall::verifier::VerificationOutcome;
+    use mindfall::working_set::WorkingSetBudget;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc as StdArc, Mutex,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = StdArc::new(MindfallStore::create(dir.path().join("db"), 64).unwrap());
+    let mk_mem = |id: i64, tenant_id: i64, sym: &str, content: &str| MemoryInput {
+        id,
+        tenant_id,
+        repo_id: 1,
+        state: "active".into(),
+        memory_kind: "note".into(),
+        origin_lineage_id: id,
+        symbol_path: sym.into(),
+        content: content.into(),
+        dense_vec: None,
+        sparse_terms: encode_boosted_sparse_terms(content, 2.0),
+        valid_from_ts: 1,
+        valid_to_ts: VALID_OPEN_END,
+        ingested_at: 1,
+        superseded_by: None,
+        trust_ring: Default::default(),
+    };
+    let m1 = 1i64;
+    let m_chunk_ok = 59520i64;
+    let m_chunk_other_tenant = 77777i64;
+    let m_big = 2i64;
+    store
+        .insert_memory(&mk_mem(m1, 1, "svc::primary", "primary port is 9473"))
+        .unwrap();
+    store
+        .insert_memory(&mk_mem(
+            m_chunk_ok,
+            1,
+            "svc::chunk_ok",
+            "secondary chunk port is 8081",
+        ))
+        .unwrap();
+    store
+        .insert_memory(&mk_mem(
+            m_chunk_other_tenant,
+            99,
+            "svc::secret",
+            "other tenant secret",
+        ))
+        .unwrap();
+    store
+        .insert_memory(&mk_mem(m_big, 1, "svc::oversized", "oversized page body"))
+        .unwrap();
+
+    let page_store = StdArc::new(MemoryPageStore::open(dir.path().join("pages")).unwrap());
+    let scope = MongrelKvScope::Fa5To23GlobalOnly;
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    let make_wire = |n_tokens: u32, fill: f32| -> Vec<u8> {
+        let mut layers = Vec::new();
+        for &lid in scope.layer_ids() {
+            let elem = n_tokens as usize * geom.global_nkv * geom.global_head_dim;
+            let k_f32 = vec![fill; elem];
+            let v_f32 = vec![fill + 0.05; elem];
+            let (k_data, k_scales_f16) =
+                quantize_tensor_to_mongrel_kv(&k_f32, KvQuantKind::Int8Group32).unwrap();
+            let (v_data, v_scales_f16) =
+                quantize_tensor_to_mongrel_kv(&v_f32, KvQuantKind::Int8Group32).unwrap();
+            layers.push(MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim: geom.global_head_dim as u16,
+                is_global: true,
+                quant: Some(KvQuantKind::Int8Group32),
+                k_data,
+                v_data,
+                k_scales_f16,
+                v_scales_f16,
+            });
+        }
+        encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+            scope,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens,
+            n_kv_heads: geom.global_nkv as u16,
+            is_mixed_v2: true,
+            layers,
+        })
+        .unwrap()
+    };
+
+    let wire4 = make_wire(4, 0.1);
+    let wire8 = make_wire(8, 0.2);
+
+    let publish_page = |pref: &str,
+                        mem_id: i64,
+                        raw: &[u8],
+                        wire: &[u8],
+                        n_tokens: u32,
+                        chunk_spans: Vec<MongrelKvChunkSpan>,
+                        rank0: Option<String>,
+                        unknown: bool| {
+        let man = MemoryPageManifest {
+            memory_id: mem_id,
+            revision_id: 1,
+            parent_id: None,
+            lineage_id: mem_id,
+            principal_scope: (1, 1),
+            policy_generation: 1,
+            transaction_generation: 1,
+            valid_from_ts: 1,
+            valid_to_ts: VALID_OPEN_END,
+            content_hash: sha256_bytes_hex(raw),
+            source_byte_ranges: vec![(0, raw.len())],
+            tokenizer_fingerprint: "tok-p2b".into(),
+            token_ids: vec![1; n_tokens as usize],
+            byte_token_map: vec![],
+            embedder_fingerprint: "emb-p2b".into(),
+            representation_kind: "mongrel_kv".into(),
+            model_fingerprint: "bolt-p2b".into(),
+            adapter_fingerprint: None,
+            layer_set: scope.layer_ids().to_vec(),
+            shape: vec![4, n_tokens as usize, geom.global_nkv],
+            dtype: "mixed_v2".into(),
+            quantization: "mixed_v2".into(),
+            position_contract: "abs_rope_sw512".into(),
+            payload_reference: pref.into(),
+            checksum: compute_combined_checksum(raw, Some(wire)),
+            chunk_spans,
+            rank0_chunk_id: rank0,
+            chunk_layout_unknown: unknown,
+            ..Default::default()
+        };
+        page_store
+            .stage_and_publish(
+                &man,
+                &PagePayload {
+                    raw_bytes: raw.to_vec(),
+                    latent_blob: Some(wire.to_vec()),
+                },
+            )
+            .unwrap();
+    };
+
+    // Page with unknown layout (simulating raw --kv-page without spans).
+    publish_page(
+        "p_unk",
+        m1,
+        b"opaque raw page",
+        &wire4,
+        4,
+        vec![],
+        None,
+        true,
+    );
+    // Packed multi-chunk page containing m1 + m_chunk_ok (same tenant) + m_chunk_other_tenant (tenant 99).
+    publish_page(
+        "p_packed",
+        m1,
+        b"packed page",
+        &wire8,
+        8,
+        vec![
+            MongrelKvChunkSpan {
+                id: m1.to_string(),
+                start: 0,
+                end: 2,
+            },
+            MongrelKvChunkSpan {
+                id: m_chunk_ok.to_string(),
+                start: 2,
+                end: 5,
+            },
+            MongrelKvChunkSpan {
+                id: m_chunk_other_tenant.to_string(),
+                start: 5,
+                end: 8,
+            },
+        ],
+        Some(m_chunk_ok.to_string()),
+        false,
+    );
+
+    // Mock server: supports_mongrelkv_attn_sculpt=true, applies sculpt, intentionally OMITS
+    // mkkv_decode_pos_shift to test P2-RS-3, and cycles answer text via shared slot.
+    let answer_slot = StdArc::new(Mutex::new(format!("port 8081 [mem:{m_chunk_ok}]")));
+    let ans_srv = StdArc::clone(&answer_slot);
+    let post_count = StdArc::new(AtomicUsize::new(0));
+    let pc_srv = StdArc::clone(&post_count);
+    let stop = StdArc::new(AtomicBool::new(false));
+    let stop_srv = StdArc::clone(&stop);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        while !stop_srv.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut hdr_end = None;
+                    let mut cl = 0usize;
+                    loop {
+                        let n = stream.read(&mut tmp).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if hdr_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                hdr_end = Some(pos + 4);
+                                let hs = String::from_utf8_lossy(&buf[..pos]);
+                                for line in hs.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            cl = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(he) = hdr_end {
+                            if buf.len() >= he + cl {
+                                break;
+                            }
+                        }
+                    }
+                    let req_line = String::from_utf8_lossy(&buf)
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    let body = if req_line.starts_with("GET /health ") {
+                        serde_json::json!({
+                            "status": "ok",
+                            "model": "bolt",
+                            "arch": "gemma4",
+                            "supports_mongrel_kv_v2": true,
+                            "supports_mongrelkv_attn_sculpt": true
+                        })
+                        .to_string()
+                    } else {
+                        pc_srv.fetch_add(1, Ordering::SeqCst);
+                        let ans = ans_srv.lock().unwrap().clone();
+                        let req_body = &buf[hdr_end.unwrap_or(buf.len())..];
+                        let parsed: serde_json::Value =
+                            serde_json::from_slice(req_body).unwrap_or_default();
+                        let has_sculpt = parsed.get("mongrel_kv_attn_sculpt").is_some();
+                        let mut stats = serde_json::json!({"ttft_ms": 10.0});
+                        if has_sculpt {
+                            // Intentionally confirm mkkv_attn_sculpt=true while OMITTING
+                            // mkkv_decode_pos_shift to verify P2-RS-3 reports 0 (not 1024).
+                            stats["mkkv_attn_sculpt"] = serde_json::json!(true);
+                        }
+                        serde_json::json!({
+                            "mongrel_kv_injected": true,
+                            "choices": [{"message": {"role": "assistant", "content": ans}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 8, "completion_tokens": 4},
+                            "tripi_stats": stats
+                        })
+                        .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let kv_session = StdArc::new(Mutex::new(MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 32 * 1024 * 1024,
+            max_entries: 16,
+        },
+        128,
+        1_000_000.0,
+    )));
+    let p_unk = kv_session
+        .lock()
+        .unwrap()
+        .prepare_page(
+            &page_store,
+            "p_unk",
+            1,
+            1,
+            1,
+            1,
+            100,
+            "tok-p2b",
+            "bolt-p2b",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            0,
+        )
+        .unwrap();
+    let p_packed = kv_session
+        .lock()
+        .unwrap()
+        .prepare_page(
+            &page_store,
+            "p_packed",
+            1,
+            1,
+            1,
+            1,
+            100,
+            "tok-p2b",
+            "bolt-p2b",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            0,
+        )
+        .unwrap();
+
+    let mk_backend = || {
+        TriPiBackend::new(TriPiConfig {
+            mode: TriPiMode::Server {
+                host: "127.0.0.1".into(),
+                port,
+                model_name: "bolt".into(),
+            },
+            server_endpoint: TriPiServerEndpoint::ChatCompletions,
+            system_prompt: None,
+            pin_prefix: true,
+            conversation_id: Some("p2b-test".into()),
+            drafter_path: None,
+            drafter_k: None,
+            mmproj_path: None,
+            image_path: None,
+            npu_cache_path: None,
+            profile: None,
+            max_tokens_per_step: 32,
+            repeat_penalty: None,
+            effective_context_window: None,
+            extra_cli_args: Vec::new(),
+        })
+    };
+
+    // (1) P1-RS-1: unknown-layout page fails closed under p10b ON (0 HTTP POSTs), succeeds under OFF.
+    let mut rt_on = MindfallRuntime::new(
+        StdArc::clone(&store),
+        mk_backend(),
+        None,
+        RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 100,
+            verify_post_generation: true,
+            kv_attn_sculpt: Some(MongrelKvAttnSculptConfig::p10b()),
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(StdArc::clone(&kv_session)));
+    let err_unk = rt_on
+        .run_turn_with_kv_page("What port?", None, Some(&p_unk))
+        .expect_err("unknown-layout page must fail closed when p10b is active");
+    assert!(
+        err_unk.to_string().contains("unknown chunk token layout"),
+        "{err_unk}"
+    );
+    assert_eq!(post_count.load(Ordering::SeqCst), 0);
+
+    let mut rt_off = MindfallRuntime::new(
+        StdArc::clone(&store),
+        mk_backend(),
+        None,
+        RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 100,
+            kv_attn_sculpt: None,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(StdArc::clone(&kv_session)));
+    rt_off
+        .run_turn_with_kv_page("What port?", None, Some(&p_unk))
+        .expect("unknown-layout page must still succeed when kv_attn_sculpt is off");
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+
+    // (2) P1-RS-2 + P2-RS-3: authorized numeric chunk span ID (m_chunk_ok) passes verification,
+    //     unauthorized cross-tenant chunk span ID (m_chunk_other_tenant) fails verification,
+    //     and omitted server mkkv_decode_pos_shift reports 0 (not 1024).
+    *answer_slot.lock().unwrap() = format!("port 8081 [mem:{m_chunk_ok}]");
+    let out_ok = rt_on
+        .run_turn_with_kv_page("What port?", None, Some(&p_packed))
+        .unwrap();
+    let ver_ok = out_ok.verification.as_ref().expect("verification report");
+    assert_eq!(
+        ver_ok.outcome,
+        VerificationOutcome::Verified,
+        "authorized chunk span ID [mem:{m_chunk_ok}] must be registered in evidence_map: {ver_ok:?}",
+    );
+    let rep = out_ok.kv_attn_sculpt.as_ref().expect("sculpt report");
+    assert!(rep.applied);
+    assert_eq!(
+        rep.decode_pos_shift, 0,
+        "omitted server mkkv_decode_pos_shift must report 0, not requested 1024"
+    );
+
+    *answer_slot.lock().unwrap() = format!("secret [mem:{m_chunk_other_tenant}]");
+    let out_cross = rt_on
+        .run_turn_with_kv_page("What secret?", None, Some(&p_packed))
+        .unwrap();
+    let ver_cross = out_cross
+        .verification
+        .as_ref()
+        .expect("verification report");
+    assert_ne!(
+        ver_cross.outcome,
+        VerificationOutcome::Verified,
+        "cross-tenant chunk span ID [mem:{m_chunk_other_tenant}] must NOT be registered in evidence_map: {ver_cross:?}"
+    );
+
+    // (3) P2-RS-1: Tight decoded_cache cap holds only 1 page (4 tokens). Candidate #2 (8 tokens,
+    //     exceeding kv_superpage_max_tokens=6) is rejected by pre-filter without evicting candidate #1!
+    let evict_store = StdArc::new(MemoryPageStore::open(dir.path().join("evict_pages")).unwrap());
+    let publish_evict = |pref: &str, mem_id: i64, wire: &[u8], n_tokens: u32, rev: i64| {
+        let raw = format!("[mem:{mem_id}] body [/mem:{mem_id}]").into_bytes();
+        let man = MemoryPageManifest {
+            memory_id: mem_id,
+            revision_id: rev,
+            parent_id: None,
+            lineage_id: mem_id,
+            principal_scope: (1, 1),
+            policy_generation: 1,
+            transaction_generation: 1,
+            valid_from_ts: 1,
+            valid_to_ts: VALID_OPEN_END,
+            content_hash: sha256_bytes_hex(&raw),
+            source_byte_ranges: vec![(0, raw.len())],
+            tokenizer_fingerprint: "tok-ev".into(),
+            token_ids: vec![1; n_tokens as usize],
+            byte_token_map: vec![],
+            embedder_fingerprint: "emb-ev".into(),
+            representation_kind: "mongrel_kv".into(),
+            model_fingerprint: "bolt-ev".into(),
+            adapter_fingerprint: None,
+            layer_set: scope.layer_ids().to_vec(),
+            shape: vec![4, n_tokens as usize, geom.global_nkv],
+            dtype: "mixed_v2".into(),
+            quantization: "mixed_v2".into(),
+            position_contract: "abs_rope_sw512".into(),
+            payload_reference: pref.into(),
+            checksum: compute_combined_checksum(&raw, Some(wire)),
+            ..Default::default()
+        };
+        evict_store
+            .stage_and_publish(
+                &man,
+                &PagePayload {
+                    raw_bytes: raw,
+                    latent_blob: Some(wire.to_vec()),
+                },
+            )
+            .unwrap();
+    };
+    // Higher revision sorts candidate #1 (4 tokens) first; candidate #2 (8 tokens) exceeds cap=6.
+    publish_evict("ev_p1", m1, &wire4, 4, 2);
+    publish_evict("ev_p2_big", m_big, &wire8, 8, 1);
+
+    // Measure exact decoded bytes for 1 four-token page and set cap tight enough to hold ONLY 1 page.
+    let probe_sess = {
+        let mut s = MongrelKvPageSession::new(
+            WorkingSetBudget {
+                max_bytes: 32 * 1024 * 1024,
+                max_entries: 16,
+            },
+            128,
+            1_000_000.0,
+        );
+        s.prepare_page(
+            &evict_store,
+            "ev_p1",
+            1,
+            1,
+            1,
+            1,
+            100,
+            "tok-ev",
+            "bolt-ev",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            0,
+        )
+        .unwrap();
+        s.decoded_cache_bytes()
+    };
+    let tight_session = StdArc::new(Mutex::new(
+        MongrelKvPageSession::new(
+            WorkingSetBudget {
+                max_bytes: 32 * 1024 * 1024,
+                max_entries: 16,
+            },
+            128,
+            1_000_000.0,
+        )
+        .with_max_decoded_cache_bytes(probe_sess + 1024),
+    ));
+    *answer_slot.lock().unwrap() = format!("primary port 9473 [mem:{m1}]");
+    let mut rt_evict = MindfallRuntime::new(
+        StdArc::clone(&store),
+        mk_backend(),
+        None,
+        RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 100,
+            verify_post_generation: true,
+            kv_max_superpage_pages: 4,
+            kv_superpage_max_tokens: 6,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(StdArc::clone(&tight_session)))
+    .with_kv_page_store(Some(StdArc::clone(&evict_store)));
+    let out_ev = rt_evict
+        .run_turn("primary port")
+        .expect("rejected oversized candidate #2 must NOT evict selected candidate #1");
+    assert_eq!(
+        out_ev
+            .verification
+            .as_ref()
+            .expect("verification report")
+            .outcome,
+        VerificationOutcome::Verified
+    );
+    assert_eq!(
+        tight_session.lock().unwrap().decoded_cache_len(),
+        1,
+        "only selected candidate #1 should reside in decoded_cache"
+    );
+
+    // (4) P1-1 tamper regression: in default multi-page mode (kv_max_superpage_pages = 8),
+    //     a store whose sole active page has a corrupt/truncated `.lat` file MUST fail closed
+    //     (never silently fall back to text retrieval!).
+    let corrupt_store =
+        StdArc::new(MemoryPageStore::open(dir.path().join("corrupt_pages")).unwrap());
+    let raw_corrupt = format!("[mem:{m1}] body [/mem:{m1}]").into_bytes();
+    let man_corrupt = MemoryPageManifest {
+        memory_id: m1,
+        revision_id: 1,
+        parent_id: None,
+        lineage_id: m1,
+        principal_scope: (1, 1),
+        policy_generation: 1,
+        transaction_generation: 1,
+        valid_from_ts: 1,
+        valid_to_ts: VALID_OPEN_END,
+        content_hash: sha256_bytes_hex(&raw_corrupt),
+        source_byte_ranges: vec![(0, raw_corrupt.len())],
+        tokenizer_fingerprint: "tok-corrupt".into(),
+        token_ids: vec![1, 2, 3, 4],
+        byte_token_map: vec![],
+        embedder_fingerprint: "emb-corrupt".into(),
+        representation_kind: "mongrel_kv".into(),
+        model_fingerprint: "bolt-corrupt".into(),
+        adapter_fingerprint: None,
+        layer_set: scope.layer_ids().to_vec(),
+        shape: vec![4, 4, geom.global_nkv],
+        dtype: "mixed_v2".into(),
+        quantization: "mixed_v2".into(),
+        position_contract: "abs_rope_sw512".into(),
+        payload_reference: "corrupt_p1".into(),
+        checksum: compute_combined_checksum(&raw_corrupt, Some(&wire4)),
+        ..Default::default()
+    };
+    corrupt_store
+        .stage_and_publish(
+            &man_corrupt,
+            &PagePayload {
+                raw_bytes: raw_corrupt,
+                latent_blob: Some(wire4.clone()),
+            },
+        )
+        .unwrap();
+    // Tamper/truncate the published `.lat` blob on disk.
+    std::fs::write(corrupt_store.root().join("corrupt_p1.lat"), b"TRUNCATED").unwrap();
+
+    let corrupt_session = StdArc::new(Mutex::new(MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 32 * 1024 * 1024,
+            max_entries: 16,
+        },
+        128,
+        1_000_000.0,
+    )));
+    let posts_before_corrupt = post_count.load(Ordering::SeqCst);
+    let mut rt_corrupt = MindfallRuntime::new(
+        StdArc::clone(&store),
+        mk_backend(),
+        None,
+        RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 100,
+            ..Default::default() // default kv_max_superpage_pages == 8 (multi-page mode)
+        },
+    )
+    .with_kv_page_session(Some(corrupt_session))
+    .with_kv_page_store(Some(corrupt_store));
+    let err_corrupt = rt_corrupt
+        .run_turn("primary port")
+        .expect_err("corrupt/truncated .lat in default multi-page mode must fail closed");
+    assert!(
+        matches!(err_corrupt, mindfall::error::MindfallError::Validation(_)),
+        "expected Validation error on corrupt .lat, got: {err_corrupt:?}"
+    );
+    assert_eq!(
+        post_count.load(Ordering::SeqCst),
+        posts_before_corrupt,
+        "corrupt .lat must fail closed before issuing any server request"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    srv.join().unwrap();
+}
+
+#[test]
+fn post_supersede_and_retire_denies_all_approach2_kv_reuse_paths() {
+    use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
+    use mindfall::memory_page::{
+        compute_combined_checksum, encode_mongrel_kv_blob_v2, quantize_tensor_to_mongrel_kv,
+        reconcile_store_kv_cache_invalidations, sha256_bytes_hex, CacheVerificationMode,
+        ExpectedPageQuant, KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob,
+        MongrelKvPageBlob, MongrelKvPageSession, PagePayload, PrefixKvCacheIndex,
+    };
+    use mindfall::runtime::{
+        MindfallRuntime, RuntimeConfig, TriPiBackend, TriPiConfig, TriPiMode, TriPiServerEndpoint,
+    };
+    use mindfall::schema::VALID_OPEN_END;
+    use mindfall::store::{MemoryInput, MemoryTrustRing, MindfallStore};
+    use mindfall::tokenizer::encode_boosted_sparse_terms;
+    use mindfall::working_set::WorkingSetBudget;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc as StdArc, Mutex,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = StdArc::new(MindfallStore::create(dir.path().join("db"), 64).unwrap());
+    let m1 = 101i64;
+    let m2 = 202i64;
+    store
+        .insert_memory(&MemoryInput {
+            id: m1,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "note".into(),
+            origin_lineage_id: m1,
+            symbol_path: "cfg::port".into(),
+            content: "legacy port is 1111".into(),
+            dense_vec: None,
+            sparse_terms: encode_boosted_sparse_terms("legacy port is 1111", 2.0),
+            valid_from_ts: 1,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 1,
+            superseded_by: None,
+            trust_ring: Default::default(),
+        })
+        .unwrap();
+
+    let page_store = StdArc::new(MemoryPageStore::open(dir.path().join("pages")).unwrap());
+    let scope = MongrelKvScope::Fa5To23GlobalOnly;
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    let publish_v2 = |pref: &str, mem_id: i64, valid_from: i64, fill: f32| -> Vec<u8> {
+        let n_tokens = 4u32;
+        let mut layers = Vec::new();
+        for &lid in scope.layer_ids() {
+            let elem = n_tokens as usize * geom.global_nkv * geom.global_head_dim;
+            let (k_data, k_scales_f16) =
+                quantize_tensor_to_mongrel_kv(&vec![fill; elem], KvQuantKind::Int8Group32).unwrap();
+            let (v_data, v_scales_f16) =
+                quantize_tensor_to_mongrel_kv(&vec![fill + 0.03; elem], KvQuantKind::Int8Group32)
+                    .unwrap();
+            layers.push(MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim: geom.global_head_dim as u16,
+                is_global: true,
+                quant: Some(KvQuantKind::Int8Group32),
+                k_data,
+                v_data,
+                k_scales_f16,
+                v_scales_f16,
+            });
+        }
+        let wire = encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+            scope,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens,
+            n_kv_heads: geom.global_nkv as u16,
+            is_mixed_v2: true,
+            layers,
+        })
+        .unwrap();
+        let raw = format!("[mem:{mem_id}] port page {pref} [/mem:{mem_id}]").into_bytes();
+        let man = MemoryPageManifest {
+            memory_id: mem_id,
+            revision_id: 1,
+            parent_id: None,
+            lineage_id: mem_id,
+            principal_scope: (1, 1),
+            policy_generation: 1,
+            transaction_generation: 1,
+            valid_from_ts: valid_from,
+            valid_to_ts: VALID_OPEN_END,
+            content_hash: sha256_bytes_hex(&raw),
+            source_byte_ranges: vec![(0, raw.len())],
+            tokenizer_fingerprint: "tok-sup".into(),
+            token_ids: vec![1, 2, 3, 4],
+            byte_token_map: vec![],
+            embedder_fingerprint: "emb-sup".into(),
+            representation_kind: "mongrel_kv".into(),
+            model_fingerprint: "bolt-sup".into(),
+            adapter_fingerprint: None,
+            layer_set: scope.layer_ids().to_vec(),
+            shape: vec![4, n_tokens as usize, geom.global_nkv],
+            dtype: "mixed_v2".into(),
+            quantization: "mixed_v2".into(),
+            position_contract: "abs_rope_sw512".into(),
+            payload_reference: pref.into(),
+            checksum: compute_combined_checksum(&raw, Some(&wire)),
+            ..Default::default()
+        };
+        page_store
+            .stage_and_publish(
+                &man,
+                &PagePayload {
+                    raw_bytes: raw,
+                    latent_blob: Some(wire.clone()),
+                },
+            )
+            .unwrap();
+        wire
+    };
+    let wire1 = publish_v2("sup_p1", m1, 1, 0.11);
+    let handle1 = format!("mkkv_{}", &sha256_bytes_hex(&wire1)[..32]);
+
+    // Mock tripi-server with resident page cache tracking every registered & injected handle.
+    let seen_chat_handles: StdArc<Mutex<Vec<Option<String>>>> = StdArc::new(Mutex::new(Vec::new()));
+    let seen_inline_kv: StdArc<Mutex<Vec<bool>>> = StdArc::new(Mutex::new(Vec::new()));
+    let registered_handles: StdArc<Mutex<Vec<String>>> = StdArc::new(Mutex::new(Vec::new()));
+    let resident_handles: StdArc<Mutex<std::collections::HashSet<String>>> =
+        StdArc::new(Mutex::new(std::collections::HashSet::new()));
+    let stop = StdArc::new(AtomicBool::new(false));
+
+    let sch_srv = StdArc::clone(&seen_chat_handles);
+    let sik_srv = StdArc::clone(&seen_inline_kv);
+    let reg_srv = StdArc::clone(&registered_handles);
+    let res_srv = StdArc::clone(&resident_handles);
+    let stop_srv = StdArc::clone(&stop);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        while !stop_srv.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut hdr_end = None;
+                    let mut cl = 0usize;
+                    loop {
+                        let n = stream.read(&mut tmp).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if hdr_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                hdr_end = Some(pos + 4);
+                                let hs = String::from_utf8_lossy(&buf[..pos]);
+                                for line in hs.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            cl = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(he) = hdr_end {
+                            if buf.len() >= he + cl {
+                                break;
+                            }
+                        }
+                    }
+                    let he = hdr_end.unwrap_or(buf.len());
+                    let hs = String::from_utf8_lossy(&buf[..he]);
+                    let req_line = hs.lines().next().unwrap_or("").to_string();
+                    let body_bytes = &buf[he..];
+                    let (status, resp_body) = if req_line.starts_with("GET /health ") {
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "status": "ok",
+                                "model": "bolt",
+                                "arch": "gemma4",
+                                "supports_mongrel_kv_v2": true,
+                                "supports_mongrel_kv_page_cache": true,
+                                "supports_mongrel_kv_binary_put": true
+                            })
+                            .to_string(),
+                        )
+                    } else if req_line.starts_with("POST /v1/mongrelkv/pages ") {
+                        let h = hs
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("x-tripi-mkkv-handle")
+                                    .then(|| v.trim().to_string())
+                            })
+                            .unwrap_or_default();
+                        let sha = sha256_bytes_hex(body_bytes);
+                        reg_srv.lock().unwrap().push(h.clone());
+                        res_srv.lock().unwrap().insert(h.clone());
+                        (
+                            "200 OK",
+                            serde_json::json!({"stored": true, "page_handle": h, "sha256": sha})
+                                .to_string(),
+                        )
+                    } else {
+                        let v: serde_json::Value =
+                            serde_json::from_slice(body_bytes).unwrap_or_default();
+                        let h = v
+                            .get("mongrel_kv_page_handle")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string);
+                        let has_inline = v.get("mongrel_kv_v2_b64").is_some();
+                        if let Some(ref hh) = h {
+                            if !res_srv.lock().unwrap().contains(hh) {
+                                let err_body = r#"{"error":"page handle evicted"}"#.to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    err_body.len(),
+                                    err_body
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                                continue;
+                            }
+                        }
+                        sch_srv.lock().unwrap().push(h);
+                        sik_srv.lock().unwrap().push(has_inline);
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "mongrel_kv_injected": true,
+                                "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                                "usage": {"prompt_tokens": 8, "completion_tokens": 2}
+                            })
+                            .to_string(),
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mk_backend = || {
+        TriPiBackend::new(TriPiConfig {
+            mode: TriPiMode::Server {
+                host: "127.0.0.1".into(),
+                port,
+                model_name: "bolt".into(),
+            },
+            server_endpoint: TriPiServerEndpoint::ChatCompletions,
+            system_prompt: None,
+            pin_prefix: true,
+            conversation_id: Some("sup-test".into()),
+            drafter_path: None,
+            drafter_k: None,
+            mmproj_path: None,
+            image_path: None,
+            npu_cache_path: None,
+            profile: None,
+            max_tokens_per_step: 32,
+            repeat_penalty: None,
+            effective_context_window: None,
+            extra_cli_args: Vec::new(),
+        })
+    };
+
+    let kv_session = StdArc::new(Mutex::new(MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 32 * 1024 * 1024,
+            max_entries: 16,
+        },
+        128,
+        1_000_000.0,
+    )));
+    let mut rt = MindfallRuntime::new(
+        StdArc::clone(&store),
+        mk_backend(),
+        None,
+        RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 100,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(StdArc::clone(&kv_session)))
+    .with_kv_page_store(Some(StdArc::clone(&page_store)));
+
+    // Turn 1: injects sup_p1 via resident server page_handle (handle1), warming PrefixKvCacheIndex,
+    // MongrelKvPageSession decoded_cache, and TriPiBackend registered_mongrel_kv_handles.
+    rt.run_turn("legacy port").unwrap();
+    assert_eq!(seen_chat_handles.lock().unwrap().len(), 1);
+    assert_eq!(
+        seen_chat_handles.lock().unwrap()[0].as_deref(),
+        Some(handle1.as_str())
+    );
+    assert!(resident_handles.lock().unwrap().contains(&handle1));
+
+    // Persist session's PrefixKvCacheIndex to disk and grab a pre-supersede PreparedKvPage clone.
+    let (p1_stale, p1_key) = {
+        let mut sess = kv_session.lock().unwrap();
+        sess.prefix_index.save_to_store(&page_store).unwrap();
+        let p = sess
+            .prepare_page(
+                &page_store,
+                "sup_p1",
+                1,
+                1,
+                1,
+                1,
+                100,
+                "tok-sup",
+                "bolt-sup",
+                None,
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+            )
+            .unwrap();
+        assert!(p.cache_hit);
+        let pk = p.prefix_key.clone();
+        (p, pk)
+    };
+
+    // Supersede m1 at ts=200 -> creates new active m2 and writes transactional KV invalidation outbox.
+    store
+        .supersede_memory(
+            m1,
+            &MemoryInput {
+                id: m2,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "note".into(),
+                origin_lineage_id: m1,
+                symbol_path: "cfg::port".into(),
+                content: "current port is 2222".into(),
+                dense_vec: None,
+                sparse_terms: encode_boosted_sparse_terms("current port is 2222", 2.0),
+                valid_from_ts: 200,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 200,
+                superseded_by: None,
+                trust_ring: Default::default(),
+            },
+            200,
+        )
+        .unwrap();
+
+    // (a) Before draining invalidation outbox: BOTH StrictDiskHash & SessionPinnedTrusted fail closed
+    //     on BOTH explicit PreparedKvPage reuse AND store auto-resolution (ZERO server requests!).
+    for mode in [
+        CacheVerificationMode::StrictDiskHash,
+        CacheVerificationMode::SessionPinnedTrusted,
+    ] {
+        kv_session.lock().unwrap().set_verification_mode(mode);
+        assert!(
+            rt.run_turn_with_kv_page("what port?", None, Some(&p1_stale))
+                .is_err(),
+            "stale PreparedKvPage must fail closed under {mode:?}"
+        );
+        assert!(
+            rt.run_turn("what port?").is_err(),
+            "superseded store page must fail closed under {mode:?}"
+        );
+    }
+    assert_eq!(
+        seen_chat_handles.lock().unwrap().len(),
+        1,
+        "no chat request may be sent with superseded handle1"
+    );
+
+    // (b) Reconcile durable KV invalidation outbox -> persisted PrefixKvCacheIndex evicts p1_key.
+    let (acked, evicted) = reconcile_store_kv_cache_invalidations(&store, &page_store, 1).unwrap();
+    assert!(acked >= 1 && evicted >= 1);
+    let mut reloaded_idx = PrefixKvCacheIndex::load_from_store(&page_store).unwrap();
+    assert!(
+        reloaded_idx.lookup_by_key(&p1_key, None).is_none(),
+        "persisted PrefixKvCacheIndex must evict superseded memory"
+    );
+
+    // (c) Even AFTER outbox ack (pending_kv_invalidation_receipts empty) AND while p1 is still hot
+    //     in live decoded_cache under SessionPinnedTrusted AND handle1 is still resident on server:
+    kv_session
+        .lock()
+        .unwrap()
+        .set_verification_mode(CacheVerificationMode::SessionPinnedTrusted);
+    assert!(rt
+        .run_turn_with_kv_page("what port?", None, Some(&p1_stale))
+        .is_err());
+    assert!(rt.run_turn("what port?").is_err());
+    assert_eq!(seen_chat_handles.lock().unwrap().len(), 1);
+
+    // (d) Publish superseding active page sup_p2 (while sup_p1 stays on disk & handle1 stays on server).
+    //     Both SessionPinnedTrusted and StrictDiskHash MUST inject ONLY handle2 (NEVER handle1)!
+    let wire2 = publish_v2("sup_p2", m2, 200, 0.22);
+    let handle2 = format!("mkkv_{}", &sha256_bytes_hex(&wire2)[..32]);
+    assert_ne!(handle2, handle1);
+
+    // Advance runtime clock to >= 200 via fresh runtime sharing the SAME warm kv_session!
+    let mut rt_after = MindfallRuntime::new(
+        StdArc::clone(&store),
+        mk_backend(),
+        None,
+        RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 250,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(StdArc::clone(&kv_session)))
+    .with_kv_page_store(Some(StdArc::clone(&page_store)));
+
+    for mode in [
+        CacheVerificationMode::SessionPinnedTrusted,
+        CacheVerificationMode::StrictDiskHash,
+    ] {
+        kv_session.lock().unwrap().set_verification_mode(mode);
+        rt_after.run_turn("current port").unwrap();
+        let handles = seen_chat_handles.lock().unwrap();
+        assert_eq!(
+            handles.last().and_then(|h| h.as_deref()),
+            Some(handle2.as_str()),
+            "must inject ONLY active replacement handle2 under {mode:?}, never withdrawn handle1"
+        );
+    }
+
+    // (e) Live session invalidate_memory evicts prefix_index + working_set + decoded_cache for m1,
+    //     immediately rejecting p1_stale at authorize_prepared_page_for_turn too.
+    {
+        let mut sess = kv_session.lock().unwrap();
+        let ev_live = sess.invalidate_memory(1, m1).unwrap();
+        assert!(ev_live >= 1);
+        assert!(sess
+            .authorize_prepared_page_for_turn(&p1_stale, 1, None, 1, 1, 100, true)
+            .is_err());
+    }
+
+    // (f) Retire m2 (now ZERO active memories remain), test both with handle2 still resident on server
+    //     AND after server evicts handle2 (404 path): EVERY reuse path fails closed!
+    let p2_stale = kv_session
+        .lock()
+        .unwrap()
+        .prepare_page(
+            &page_store,
+            "sup_p2",
+            1,
+            1,
+            1,
+            1,
+            250,
+            "tok-sup",
+            "bolt-sup",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            0,
+        )
+        .unwrap();
+    store
+        .retire_memory_with_trust(m2, MemoryTrustRing::UserAsserted, 300)
+        .unwrap();
+    let count_before_retire = seen_chat_handles.lock().unwrap().len();
+    for evict_on_server in [false, true] {
+        if evict_on_server {
+            resident_handles.lock().unwrap().remove(&handle2);
+        }
+        for mode in [
+            CacheVerificationMode::StrictDiskHash,
+            CacheVerificationMode::SessionPinnedTrusted,
+        ] {
+            kv_session.lock().unwrap().set_verification_mode(mode);
+            assert!(
+                rt_after
+                    .run_turn_with_kv_page("current port", None, Some(&p2_stale))
+                    .is_err(),
+                "retired PreparedKvPage must fail closed (evict_on_server={evict_on_server}, mode={mode:?})"
+            );
+            assert!(
+                rt_after.run_turn("current port").is_err(),
+                "retired store page must fail closed (evict_on_server={evict_on_server}, mode={mode:?})"
+            );
+        }
+    }
+    assert_eq!(
+        seen_chat_handles.lock().unwrap().len(),
+        count_before_retire,
+        "zero chat requests may be issued after retirement"
+    );
+    assert!(
+        seen_inline_kv.lock().unwrap().iter().all(|&b| !b),
+        "no inline fallback KV bytes should leak withdrawn pages"
+    );
+
+    stop.store(true, Ordering::SeqCst);
     srv.join().unwrap();
 }

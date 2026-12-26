@@ -103,7 +103,8 @@ pub use explore::{
     ExploreEntry, ExploreNodeRef, ExploreRequest, HitGraphInfo,
 };
 pub use gguf_contract::{
-    verify_mindfall_gguf_contract, SidecarFileIdentity, StampedMindfallGgufContract,
+    verify_mindfall_gguf_contract, SidecarDigestCache, SidecarFileIdentity,
+    StampedMindfallGgufContract,
 };
 pub use hierarchical_route::{
     route_authorized_shards, HierarchicalRoutePlan, NamespaceShard, ShardRouteQuery,

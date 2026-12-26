@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use candle_core::{DType, Device, Tensor};
@@ -14,6 +15,10 @@ use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
 
 use crate::contracts::EmbedderFingerprint;
 use crate::error::{MindfallError, Result};
+use crate::gguf_contract::SidecarDigestCache;
+
+const SHA256_STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SAFETENSORS_HEADER_BYTES: usize = 64 * 1024 * 1024;
 
 /// Summary produced by auditing formatted chunks against an embedder's `max_seq_len`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -27,9 +32,20 @@ pub struct ChunkTruncationReport {
 }
 
 fn sha256_file_hex(path: &Path) -> Result<String> {
-    let bytes = fs::read(path)
-        .map_err(|e| MindfallError::Runtime(format!("read {}: {e}", path.display())))?;
-    let digest = Sha256::digest(&bytes);
+    let mut fh = File::open(path)
+        .map_err(|e| MindfallError::Runtime(format!("open {}: {e}", path.display())))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; SHA256_STREAM_CHUNK_BYTES];
+    loop {
+        let n = fh
+            .read(&mut buf)
+            .map_err(|e| MindfallError::Runtime(format!("read {}: {e}", path.display())))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
     let mut out = String::with_capacity(64);
     for b in digest {
         out.push_str(&format!("{b:02x}"));
@@ -113,26 +129,38 @@ fn default_model_name() -> String {
 }
 
 /// Detect optional top-level prefix (`backbone`, `bert`, `encoder`, or none)
-/// by reading the safetensors JSON header without loading weights twice.
+/// by reading only the safetensors JSON header without loading weights into RAM.
 fn detect_safetensors_prefix(safetensors_path: &Path) -> Result<Option<String>> {
-    let bytes = fs::read(safetensors_path)
-        .map_err(|e| MindfallError::Runtime(format!("read {}: {e}", safetensors_path.display())))?;
-    if bytes.len() < 8 {
+    let mut fh = File::open(safetensors_path)
+        .map_err(|e| MindfallError::Runtime(format!("open {}: {e}", safetensors_path.display())))?;
+    let file_len = fh
+        .metadata()
+        .map_err(|e| MindfallError::Runtime(format!("stat {}: {e}", safetensors_path.display())))?
+        .len();
+    if file_len < 8 {
         return Err(MindfallError::Runtime(format!(
             "safetensors file too short: {}",
             safetensors_path.display()
         )));
     }
-    let header_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
-    if bytes.len() < 8 + header_len {
+    let mut len_buf = [0u8; 8];
+    fh.read_exact(&mut len_buf)
+        .map_err(|e| MindfallError::Runtime(format!("read {}: {e}", safetensors_path.display())))?;
+    let header_len_u64 = u64::from_le_bytes(len_buf);
+    if header_len_u64 > MAX_SAFETENSORS_HEADER_BYTES as u64
+        || header_len_u64.saturating_add(8) > file_len
+    {
         return Err(MindfallError::Runtime(format!(
-            "corrupt safetensors header in {}",
+            "corrupt or oversized safetensors header ({header_len_u64} bytes) in {}",
             safetensors_path.display()
         )));
     }
-    let header: HashMap<String, serde_json::Value> =
-        serde_json::from_slice(&bytes[8..8 + header_len])
-            .map_err(|e| MindfallError::Runtime(format!("invalid safetensors JSON header: {e}")))?;
+    let header_len = header_len_u64 as usize;
+    let mut header_bytes = vec![0u8; header_len];
+    fh.read_exact(&mut header_bytes)
+        .map_err(|e| MindfallError::Runtime(format!("read {}: {e}", safetensors_path.display())))?;
+    let header: HashMap<String, serde_json::Value> = serde_json::from_slice(&header_bytes)
+        .map_err(|e| MindfallError::Runtime(format!("invalid safetensors JSON header: {e}")))?;
     for candidate in ["backbone", "bert", "encoder"] {
         let probe = format!("{candidate}.embeddings.word_embeddings.weight");
         if header.contains_key(&probe) {
@@ -332,6 +360,31 @@ impl CandleBertEmbeddingProvider {
         })
     }
 
+    /// Compute a representation-compatibility fingerprint using a `(size, mtime_ns, inode)`
+    /// sidecar digest cache to avoid re-hashing unchanged multi-hundred-MB weight files.
+    pub fn fingerprint_with_cache(
+        &self,
+        cache: &mut SidecarDigestCache,
+    ) -> Result<EmbedderFingerprint> {
+        let weights_path = self.model_dir.join("model.safetensors");
+        let tokenizer_path = self.model_dir.join("tokenizer.json");
+        let weights_sha256 = Some(cache.hash_or_cached_following_symlinks(&weights_path)?.1);
+        let tokenizer_sha256 = Some(cache.hash_or_cached_following_symlinks(&tokenizer_path)?.1);
+        Ok(EmbedderFingerprint {
+            provider_id: self.provider_id().to_string(),
+            model_id: self.model_id.clone(),
+            model_version: self.model_version().to_string(),
+            weights_sha256,
+            tokenizer_sha256,
+            preprocessing_version: self.preprocessing_version.clone(),
+            pooling: self.pooling.clone(),
+            dimension: self.dim,
+            normalization: "l2".to_string(),
+            max_seq_len: self.max_seq_len,
+            sparse_scheme: "mindfall-boosted-sparse-v1".to_string(),
+        })
+    }
+
     pub fn embed_texts(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
@@ -467,5 +520,60 @@ impl EmbeddingProvider for CandleBertEmbeddingProvider {
                     message: e.to_string(),
                 })?;
         Ok(EmbeddingResponse { vectors })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    fn write_fake_safetensors(path: &Path, header_json: &str, payload: &[u8]) {
+        let mut fh = File::create(path).unwrap();
+        fh.write_all(&(header_json.len() as u64).to_le_bytes())
+            .unwrap();
+        fh.write_all(header_json.as_bytes()).unwrap();
+        fh.write_all(payload).unwrap();
+    }
+
+    #[test]
+    fn streaming_sha256_and_header_only_safetensors_prefix_detection() {
+        let tmp = TempDir::new().unwrap();
+        let data = b"mindfall streaming sha256 test payload";
+        let fp = tmp.path().join("sample.bin");
+        fs::write(&fp, data).unwrap();
+        let got = sha256_file_hex(&fp).unwrap();
+        let expected: String = Sha256::digest(data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(got, expected);
+
+        let st_backbone = tmp.path().join("backbone.safetensors");
+        write_fake_safetensors(
+            &st_backbone,
+            r#"{"backbone.embeddings.word_embeddings.weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#,
+            &[0u8; 4],
+        );
+        assert_eq!(
+            detect_safetensors_prefix(&st_backbone).unwrap().as_deref(),
+            Some("backbone")
+        );
+
+        let st_plain = tmp.path().join("plain.safetensors");
+        write_fake_safetensors(
+            &st_plain,
+            r#"{"embeddings.word_embeddings.weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#,
+            &[0u8; 4],
+        );
+        assert_eq!(detect_safetensors_prefix(&st_plain).unwrap(), None);
+
+        // Oversized/corrupt header length fails closed without reading beyond bounds
+        let st_bad = tmp.path().join("bad.safetensors");
+        let mut fh = File::create(&st_bad).unwrap();
+        fh.write_all(&(u64::MAX - 4).to_le_bytes()).unwrap();
+        fh.write_all(b"{}").unwrap();
+        assert!(detect_safetensors_prefix(&st_bad).is_err());
     }
 }

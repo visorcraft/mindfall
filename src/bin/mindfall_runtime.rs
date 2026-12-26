@@ -20,6 +20,7 @@ use mindfall::explore::{
     compile_evidence_bundle, explore_codebase, EvidenceCompileRequest, ExploreRequest,
     DEFAULT_EVIDENCE_TOKEN_BUDGET,
 };
+use mindfall::gguf_contract::verify_mindfall_gguf_contract;
 use mindfall::hierarchical_route::{route_authorized_shards, NamespaceShard, ShardRouteQuery};
 use mindfall::hybrid_state_page::{detect_hybrid_family, HybridFamily, MAX_HYBRID_PAGE_BYTES};
 use mindfall::ingest::{sync_repo_structural_with_edges, sync_repo_with_progress, IngestProgress};
@@ -246,6 +247,9 @@ fn print_usage() {
         "  --verify-cartridge <PATH>   Verify P6.4 hot-memory cartridge integrity, version, and fingerprints"
     );
     println!(
+        "  --verify-gguf <PATH>        Verify stamped mindfall.* GGUF v2/v3 metadata and canonical tensor SHA-256"
+    );
+    println!(
         "  --cartridge-hmac-key-env <VAR>  Read HMAC-SHA256 key (64-char hex or raw secret) from env var for pack/verify-cartridge"
     );
     println!(
@@ -465,6 +469,7 @@ struct CliArgs {
     budget_tokens: usize,
     pack_cartridge: Option<(PathBuf, PathBuf)>,
     verify_cartridge: Option<PathBuf>,
+    verify_gguf: Option<PathBuf>,
     cartridge_hmac_key_env: Option<String>,
     page_hmac_key_env: Option<String>,
     expected_tenant: Option<i64>,
@@ -608,6 +613,7 @@ where
         budget_tokens: DEFAULT_EVIDENCE_TOKEN_BUDGET,
         pack_cartridge: None,
         verify_cartridge: None,
+        verify_gguf: None,
         cartridge_hmac_key_env: None,
         page_hmac_key_env: None,
         expected_tenant: None,
@@ -1121,6 +1127,12 @@ where
                     .ok_or("--verify-cartridge requires a cartridge file path")?;
                 cli.verify_cartridge = Some(PathBuf::from(v));
             }
+            "--verify-gguf" => {
+                let v = args
+                    .next()
+                    .ok_or("--verify-gguf requires a GGUF file path")?;
+                cli.verify_gguf = Some(PathBuf::from(v));
+            }
             "--cartridge-hmac-key-env" => {
                 let v = args
                     .next()
@@ -1560,6 +1572,9 @@ where
         }
         if cli.family_contract.is_some() {
             return Err("--family-contract cannot be combined with --mcp".into());
+        }
+        if cli.verify_gguf.is_some() {
+            return Err("--verify-gguf cannot be combined with --mcp".into());
         }
     }
     if cli.capture_hybrid_state && cli.serve.is_some() {
@@ -2498,26 +2513,39 @@ fn run_bench_kv_turn(
 
     let store = Arc::new(MindfallStore::create(&db_dir, 64)?);
     let now_ns = default_now_ns();
-    store.insert_memory(&MemoryInput {
-        id: 1,
-        tenant_id,
-        repo_id: 1,
-        state: "active".into(),
-        memory_kind: "doc".into(),
-        origin_lineage_id: 1,
-        symbol_path: "bench/kv_turn".into(),
-        content: "bench kv turn backing record".into(),
-        dense_vec: None,
-        sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms(
-            "bench kv turn backing record",
-            1.0,
-        ),
-        valid_from_ts: 1,
-        valid_to_ts: i64::MAX,
-        ingested_at: now_ns,
-        superseded_by: None,
-        trust_ring: Default::default(),
-    })?;
+    // Insert synthetic backing record id=1 plus per-chunk records for explicit numeric
+    // `--kv-chunk-spans` IDs in this isolated bench temp DB so CitationAllowlistTrie and
+    // verify_answer recognize real chunk citations alongside TriPi cite-lock (Codex P1-RS-2).
+    let mut bench_ids: Vec<i64> = vec![1];
+    for sp in &bench_chunk_spans {
+        if let Ok(cid) = sp.id.parse::<i64>() {
+            if cid > 0 && !bench_ids.contains(&cid) {
+                bench_ids.push(cid);
+            }
+        }
+    }
+    for bid in bench_ids {
+        store.insert_memory(&MemoryInput {
+            id: bid,
+            tenant_id,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "doc".into(),
+            origin_lineage_id: bid,
+            symbol_path: format!("bench/kv_turn/chunk_{bid}"),
+            content: format!("bench kv turn backing record {bid}"),
+            dense_vec: None,
+            sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms(
+                &format!("bench kv turn backing record {bid}"),
+                1.0,
+            ),
+            valid_from_ts: 1,
+            valid_to_ts: i64::MAX,
+            ingested_at: now_ns,
+            superseded_by: None,
+            trust_ring: Default::default(),
+        })?;
+    }
 
     let page_store = MemoryPageStore::open(&page_dir)?;
     let raw = b"bench kv turn authorized evidence body".to_vec();
@@ -2560,8 +2588,9 @@ fn run_bench_kv_turn(
         payload_reference: "kv_turn_p1".into(),
         checksum,
         manifest_hmac_hex: None,
-        chunk_spans: bench_chunk_spans,
+        chunk_spans: bench_chunk_spans.clone(),
         rank0_chunk_id: bench_rank0_id,
+        chunk_layout_unknown: bench_chunk_spans.is_empty(),
         ..Default::default()
     };
     page_store.stage_and_publish(
@@ -3539,6 +3568,20 @@ impl<B: LlamaBackend> Drop for RtCapGuard<'_, B> {
     }
 }
 
+fn validate_serve_stream_flag(parsed: &serde_json::Value) -> Result<(), &'static str> {
+    if let Some(stream_val) = parsed.get("stream") {
+        match stream_val.as_bool() {
+            Some(false) => Ok(()),
+            Some(true) => Err(
+                r#"{"error":"streaming (stream=true) is not supported by mindfall_runtime --serve; set stream=false"}"#,
+            ),
+            None => Err(r#"{"error":"invalid stream field: expected boolean"}"#),
+        }
+    } else {
+        Ok(())
+    }
+}
+
 fn parse_request_max_tokens(parsed: &serde_json::Value) -> Result<Option<usize>, String> {
     let raw = match parsed
         .get("max_tokens")
@@ -3648,6 +3691,10 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
                             return;
                         }
                     };
+                    if let Err(err_json) = validate_serve_stream_flag(&parsed) {
+                        write_http_json(&mut stream, "400 Bad Request", err_json);
+                        return;
+                    }
                     let conv_id = parsed
                         .get("conversation_id")
                         .and_then(|v| v.as_str())
@@ -4159,6 +4206,36 @@ fn build_runtime_kv_attachments(
         cli.kv_rank0_id.as_deref(),
         meta.n_tokens,
     )?;
+    // Fail closed if any explicit numeric chunk span ID refers to an unauthorized, inactive,
+    // or pending-invalidation record in the user's DB (Codex P1-RS-2).
+    if !page_chunk_spans.is_empty() {
+        let invalidated_ids: std::collections::HashSet<i64> = store
+            .pending_kv_invalidation_receipts(tenant_id)?
+            .into_iter()
+            .map(|(_, mid)| mid)
+            .collect();
+        for sp in &page_chunk_spans {
+            if let Ok(cid) = sp.id.parse::<i64>() {
+                if invalidated_ids.contains(&cid) {
+                    return Err(mindfall::error::MindfallError::Authorization(format!(
+                        "--kv-chunk-spans references memory id={cid} with pending KV invalidation"
+                    )));
+                }
+                if let Some(rec) = store.get_memory_at(cid, None)? {
+                    if rec.tenant_id != tenant_id
+                        || rec.repo_id != repo_id
+                        || rec.state != "active"
+                        || now_ns < rec.valid_from_ts
+                        || now_ns > rec.valid_to_ts
+                    {
+                        return Err(mindfall::error::MindfallError::Authorization(format!(
+                            "--kv-chunk-spans references unauthorized or inactive memory id={cid}"
+                        )));
+                    }
+                }
+            }
+        }
+    }
     let tmp_dir = create_private_temp_dir("mindfall_kv_page")?;
     let cleanup = TempDirGuard(tmp_dir.clone());
     let page_store = Arc::new(MemoryPageStore::open(&tmp_dir)?);
@@ -4232,8 +4309,9 @@ fn build_runtime_kv_attachments(
         payload_reference: "cli_kv_page".into(),
         checksum,
         manifest_hmac_hex: None,
-        chunk_spans: page_chunk_spans,
+        chunk_spans: page_chunk_spans.clone(),
         rank0_chunk_id: page_rank0_id,
+        chunk_layout_unknown: page_chunk_spans.is_empty(),
         ..Default::default()
     };
     if let Some(ref key) = hmac_key {
@@ -4487,6 +4565,7 @@ fn main() {
             || cli.compile_evidence.is_some()
             || cli.pack_cartridge.is_some()
             || cli.verify_cartridge.is_some()
+            || cli.verify_gguf.is_some()
             || cli.sleep_maintenance.is_some()
             || cli.qualify_a2.is_some()
             || cli.recall_bridge.is_some()
@@ -4498,6 +4577,36 @@ fn main() {
             "error: --mcp cannot be combined with page/MongrelKV/cartridge/evidence/qualify/bridge/media/routing CLI flags (stdout must remain pure JSON-RPC 2.0)"
         );
         process::exit(2);
+    }
+
+    if let Some(ref gguf_path) = cli.verify_gguf {
+        match verify_mindfall_gguf_contract(gguf_path) {
+            Ok(contract) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&contract).unwrap_or_default()
+                );
+                if cli.inspect_pages.is_none()
+                    && cli.sweep_orphan_pages.is_none()
+                    && cli.verify_mongrel_kv_parity.is_none()
+                    && cli.bench_mongrel_kv_arm.is_none()
+                    && cli.bench_a2_e2e.is_none()
+                    && cli.bench_kv_turn.is_none()
+                    && cli.pack_cartridge.is_none()
+                    && cli.verify_cartridge.is_none()
+                    && cli.sleep_maintenance.is_none()
+                    && cli.qualify_a2.is_none()
+                    && cli.route_shards.is_none()
+                    && cli.db.is_none()
+                {
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("verify-gguf error: {e}");
+                process::exit(1);
+            }
+        }
     }
 
     if let Some(ref shards_path) = cli.route_shards {
@@ -7637,6 +7746,7 @@ mod tests {
             system_prompt_sha256: Some(sha256_bytes_hex(b"")),
             chunk_spans: Vec::new(),
             rank0_chunk_id: None,
+            chunk_layout_unknown: false,
         }
     }
 
@@ -8131,5 +8241,221 @@ mod tests {
                 serde_json::json!([8, 16])
             );
         }
+    }
+
+    #[test]
+    fn parses_verify_gguf_flag_and_rejects_mcp_combination() {
+        let cli = parse_args_from(
+            ["--verify-gguf", "/tmp/model.gguf"]
+                .into_iter()
+                .map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(
+            cli.verify_gguf.as_deref(),
+            Some(std::path::Path::new("/tmp/model.gguf"))
+        );
+        let err = parse_args_from(
+            ["--mcp", "--verify-gguf", "/tmp/model.gguf"]
+                .into_iter()
+                .map(str::to_string),
+        )
+        .err()
+        .expect("--mcp + --verify-gguf must fail closed");
+        assert!(err.contains("--verify-gguf"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn bench_kv_turn_rejects_p10b_without_chunk_spans_and_serve_rejects_stream_true() {
+        // P2-RS-5: --serve rejects stream=true and non-bool stream with 400 JSON error.
+        assert!(validate_serve_stream_flag(&serde_json::json!({})).is_ok());
+        assert!(validate_serve_stream_flag(&serde_json::json!({"stream": false})).is_ok());
+        assert!(validate_serve_stream_flag(&serde_json::json!({"stream": true})).is_err());
+        assert!(validate_serve_stream_flag(&serde_json::json!({"stream": "yes"})).is_err());
+
+        // P1-RS-1: run_bench_kv_turn fails closed when p10b is active without --kv-chunk-spans,
+        // while p10b OFF still succeeds against the same raw .lat file.
+        use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
+        use mindfall::memory_page::{
+            encode_mongrel_kv_blob_v2, quantize_tensor_to_mongrel_kv, KvQuantKind,
+            MongrelKvAttnSculptConfig, MongrelKvLayerBlob, MongrelKvPageBlob,
+            DEFAULT_DECODED_CACHE_BYTES,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let page_path = dir.path().join("raw_bench.lat");
+        let scope = MongrelKvScope::Fa5To23GlobalOnly;
+        let geom = BoltKvGeometry::nemotron_bolt_e4b();
+        let n_tokens = 8u32;
+        let mut layers = Vec::new();
+        for &lid in scope.layer_ids() {
+            let elem = n_tokens as usize * geom.global_nkv * geom.global_head_dim;
+            let k_f32 = vec![0.1f32; elem];
+            let v_f32 = vec![0.2f32; elem];
+            let (k_data, k_scales_f16) =
+                quantize_tensor_to_mongrel_kv(&k_f32, KvQuantKind::Int8Group32).unwrap();
+            let (v_data, v_scales_f16) =
+                quantize_tensor_to_mongrel_kv(&v_f32, KvQuantKind::Int8Group32).unwrap();
+            layers.push(MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim: geom.global_head_dim as u16,
+                is_global: true,
+                quant: Some(KvQuantKind::Int8Group32),
+                k_data,
+                v_data,
+                k_scales_f16,
+                v_scales_f16,
+            });
+        }
+        let wire = encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+            scope,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens,
+            n_kv_heads: geom.global_nkv as u16,
+            is_mixed_v2: true,
+            layers,
+        })
+        .unwrap();
+        std::fs::write(&page_path, &wire).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = std::sync::Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut hdr_end = None;
+                        let mut cl = 0usize;
+                        loop {
+                            let n = stream.read(&mut tmp).unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if hdr_end.is_none() {
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    hdr_end = Some(pos + 4);
+                                    let hs = String::from_utf8_lossy(&buf[..pos]);
+                                    for line in hs.lines() {
+                                        if let Some((k, v)) = line.split_once(':') {
+                                            if k.eq_ignore_ascii_case("content-length") {
+                                                cl = v.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(he) = hdr_end {
+                                if buf.len() >= he + cl {
+                                    break;
+                                }
+                            }
+                        }
+                        let req_line = String::from_utf8_lossy(&buf)
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        let he = hdr_end.unwrap_or(buf.len());
+                        let body = &buf[he..];
+                        let resp_body = if req_line.starts_with("GET /health ") {
+                            serde_json::json!({
+                                "status": "ok",
+                                "supports_mongrel_kv_v2": true,
+                                "supports_mongrel_kv_page_cache": true,
+                                "supports_mongrel_kv_binary_put": true,
+                                "supports_mongrelkv_attn_sculpt": true
+                            })
+                            .to_string()
+                        } else if req_line.starts_with("POST /v1/mongrelkv/pages ") {
+                            let hdrs = String::from_utf8_lossy(&buf[..he]);
+                            let h = hdrs
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("x-tripi-mkkv-handle")
+                                        .then(|| v.trim().to_string())
+                                })
+                                .unwrap_or_default();
+                            serde_json::json!({
+                                "stored": true,
+                                "page_handle": h,
+                                "sha256": sha256_bytes_hex(body)
+                            })
+                            .to_string()
+                        } else {
+                            serde_json::json!({
+                                "mongrel_kv_injected": true,
+                                "choices": [{"message": {"role": "assistant", "content": "9473 [mem:1]"}, "finish_reason": "stop"}],
+                                "usage": {"prompt_tokens": 8, "completion_tokens": 4},
+                                "tripi_stats": {"ttft_ms": 12.0, "decode_tps": 25.0}
+                            })
+                            .to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let err = run_bench_kv_turn(
+            &page_path,
+            &addr,
+            TriPiServerEndpoint::ChatCompletions,
+            1,
+            "What port?",
+            None,
+            &["9473".into()],
+            16,
+            DEFAULT_DECODED_CACHE_BYTES,
+            Some(MongrelKvAttnSculptConfig::p10b()),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect_err("p10b ON without chunk spans on raw .lat must fail closed");
+        assert!(
+            err.to_string().contains("unknown chunk token layout"),
+            "unexpected error: {err}"
+        );
+
+        let ok_off = run_bench_kv_turn(
+            &page_path,
+            &addr,
+            TriPiServerEndpoint::ChatCompletions,
+            1,
+            "What port?",
+            None,
+            &["9473".into()],
+            16,
+            DEFAULT_DECODED_CACHE_BYTES,
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("p10b OFF on raw .lat without chunk spans must still succeed");
+        assert_eq!(ok_off["runs"].as_array().unwrap().len(), 3);
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        srv.join().unwrap();
     }
 }

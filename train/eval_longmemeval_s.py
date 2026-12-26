@@ -117,14 +117,18 @@ def score_longmemeval_prediction(
     gold_answer: str,
     *,
     is_abstention_item: bool,
+    raw_pred: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Deterministic-proxy LongMemEval-S QA & abstention metrics.
 
     Keeps `_abs` abstention recall strictly separate from non-abstention QA metrics
     (`ans_f1`, `em`, `contains_gold`, `false_abstain`). For `_abs` items, QA fields
     are explicitly `None` so binary abstention is never conflated into QA F1.
+    Evaluates abstention against `raw_pred` (when provided) BEFORE post-hoc citation
+    stripping so stripping an invalid citation to `""` never earns free abstention credit.
     """
-    pred_abstained = is_abstention_prediction(pred)
+    abstain_source = pred if raw_pred is None else raw_pred
+    pred_abstained = is_abstention_prediction(abstain_source)
     if is_abstention_item:
         correct = 1.0 if pred_abstained else 0.0
         return {
@@ -207,13 +211,20 @@ def build_question_haystack_chunks(
     sess_ids = item.get("haystack_session_ids") or []
     sess_dates = item.get("haystack_dates") or []
     sess_list = item.get("haystack_sessions") or []
+    if not (len(sess_ids) == len(sess_dates) == len(sess_list)):
+        raise ValueError(
+            f"Malformed LongMemEval item {item.get('question_id')!r}: "
+            f"mismatched haystack lengths ids={len(sess_ids)}, dates={len(sess_dates)}, sessions={len(sess_list)}"
+        )
     ans_sids = {str(x) for x in (item.get("answer_session_ids") or [])}
 
     chunks: List[Dict[str, Any]] = []
     stripped_has_answer = 0
     cid = 1
+    body_win_lines = max(1, int(win_lines) - 1)
     for s_idx, (sid, sdate, turns) in enumerate(zip(sess_ids, sess_dates, sess_list)):
-        lines = [f"Session {sid} ({sdate}):"]
+        header = f"Session {sid} ({sdate}):"
+        turn_lines: List[str] = []
         for turn in turns:
             if isinstance(turn, dict):
                 if "has_answer" in turn:
@@ -224,16 +235,19 @@ def build_question_haystack_chunks(
                 role = "user"
                 content = str(turn).strip()
             if content:
-                lines.append(f"{role}: {content}")
-        if len(lines) <= 1:
+                turn_lines.append(f"{role}: {content}")
+        if not turn_lines:
             continue
-        step = max(1, win_lines - overlap_lines)
-        n_lines = len(lines)
+        step = max(1, body_win_lines - max(0, min(int(overlap_lines), body_win_lines - 1)))
+        body_max_chars = max(64, int(max_chars) - len(header) - 1) if int(max_chars) > 0 else 0
+        n_lines = len(turn_lines)
         for start in range(0, n_lines, step):
-            end = min(n_lines, start + win_lines)
-            win_txt = "\n".join(lines[start:end])
+            end = min(n_lines, start + body_win_lines)
+            win_body = "\n".join(turn_lines[start:end])
             for p_idx, part_txt in enumerate(
-                split_overflow_non_truncating(win_txt, max_chars=max_chars, char_overlap=char_overlap)
+                split_overflow_non_truncating(
+                    win_body, max_chars=body_max_chars, char_overlap=char_overlap
+                )
             ):
                 chunks.append({
                     "id": cid,
@@ -246,7 +260,7 @@ def build_question_haystack_chunks(
                     "repo_id": 101,
                     "state": "active",
                     "symbol_path": f"lme/{sid}:L{start}-{end}#p{p_idx}",
-                    "content": part_txt,
+                    "content": f"{header}\n{part_txt}",
                 })
                 cid += 1
             if end >= n_lines:
@@ -520,11 +534,20 @@ def summarize_longmemeval_traces(
 ) -> Dict[str, Any]:
     """Aggregate non-abstention QA, separate abstention recall/false-abstain, latency, and CIs."""
     n = len(rows)
-    ret_hits = sum(1 for r in rows if r.get("retrieval_answer_session_hit"))
+    non_abs_all = [r for r in rows if not r.get("is_abstention")]
+    ret_hits = sum(1 for r in non_abs_all if r.get("retrieval_answer_session_hit"))
+    packed_hit_rows = [r for r in non_abs_all if "packed_answer_session_hit" in r]
+    packed_hits = sum(1 for r in packed_hit_rows if r.get("packed_answer_session_hit"))
     summary: Dict[str, Any] = {
         "scoring_protocol": "deterministic_proxy_qa_and_abstention_not_official_llm_judge",
         "n_evaluated": n,
-        "retrieval_answer_session_hit_rate": round(ret_hits / float(max(1, n)), 4),
+        "n_non_abstention": len(non_abs_all),
+        "retrieval_answer_session_hit_rate": round(
+            ret_hits / float(max(1, len(non_abs_all))), 4
+        ) if non_abs_all else None,
+        "packed_answer_session_hit_rate": round(
+            packed_hits / float(max(1, len(packed_hit_rows))), 4
+        ) if packed_hit_rows else None,
         "arms": {},
         "paired_bootstrap_vs_rag": {},
     }
@@ -691,12 +714,232 @@ def _sync_cuda_if_needed(dev: Any) -> None:
         torch.cuda.synchronize(dev)
 
 
+def compute_retriever_fingerprint(retriever_dir: str) -> Optional[str]:
+    """Deterministic SHA-256 fingerprint of a dense retriever checkpoint (or HF model ID)."""
+    spec = str(retriever_dir or "").strip()
+    if not spec:
+        return None
+    rdir = Path(spec)
+    h = hashlib.sha256()
+    if not rdir.is_dir():
+        h.update(b"hf_id:")
+        h.update(spec.encode("utf-8"))
+        return h.hexdigest()
+    key_files = (
+        "mindfall_retriever_config.json",
+        "config.json",
+        "modules.json",
+        "tokenizer.json",
+        "model.safetensors",
+        "pytorch_model.bin",
+    )
+    hashed_any = False
+    for fname in key_files:
+        fp = rdir / fname
+        if not fp.is_file():
+            continue
+        hashed_any = True
+        h.update(fname.encode("utf-8"))
+        h.update(b"\x00")
+        with fp.open("rb") as fh:
+            while True:
+                buf = fh.read(4 * 1024 * 1024)
+                if not buf:
+                    break
+                h.update(buf)
+        h.update(b"\x00")
+    if not hashed_any:
+        h.update(b"dir:")
+        h.update(str(rdir.resolve()).encode("utf-8"))
+    return h.hexdigest()
+
+
 def _rewrite_traces_atomic(trace_path: Path, ordered_rows: Sequence[Dict[str, Any]]) -> None:
     tmp = trace_path.with_suffix(".jsonl.tmp")
     with tmp.open("w", encoding="utf-8") as fh:
         for r in ordered_rows:
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
     tmp.replace(trace_path)
+
+
+def _strip_retriever_state_dict_prefixes(sd: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[Any]]:
+    """Strip train_retriever_150m.py backbone prefixes and extract optional projection weight."""
+    cleaned: Dict[str, Any] = {}
+    proj_weight = None
+    for k, v in sd.items():
+        if k == "projection.weight":
+            proj_weight = v
+            continue
+        nk = k
+        for pfx in ("backbone.", "encoder.", "bert."):
+            if nk.startswith(pfx):
+                nk = nk[len(pfx) :]
+                break
+        cleaned[nk] = v
+    return cleaned, proj_weight
+
+
+def _is_mindfall_custom_retriever_dir(rdir: Path) -> bool:
+    """Return True when `rdir` is a Mindfall custom retriever checkpoint (no ST modules.json)."""
+    if not rdir.is_dir():
+        return False
+    has_mf_cfg = (rdir / "mindfall_retriever_config.json").is_file()
+    has_st_modules = (rdir / "modules.json").is_file()
+    has_hf_cfg = (rdir / "config.json").is_file()
+    has_st_weights = (rdir / "model.safetensors").is_file()
+    if has_mf_cfg and not has_st_modules:
+        return True
+    if has_st_weights and not has_hf_cfg and not has_st_modules:
+        return True
+    return False
+
+
+def build_dense_batch_embedder(
+    retriever_dir: str,
+    device: Any,
+    *,
+    max_seq_len: int = 384,
+    batch_size: int = 64,
+) -> Callable[[Sequence[str]], Any]:
+    """Load either a native Mindfall `mindfall_retriever_config.json` checkpoint or SentenceTransformer.
+
+    Natively supports checkpoints exported by `train/train_retriever_150m.py`
+    (`model.safetensors` + `tokenizer.json` + `mindfall_retriever_config.json`, without
+    HF `config.json` or SentenceTransformer `modules.json`) with exact FP32 parity against
+    `eval_approach1.build_retriever_embedder` and Rust `CandleBertEmbeddingProvider`.
+    """
+    rdir = Path(retriever_dir)
+    if not _is_mindfall_custom_retriever_dir(rdir):
+        from sentence_transformers import SentenceTransformer
+
+        st_model = SentenceTransformer(str(retriever_dir), device=str(device))
+
+        def _embed_st(texts: Sequence[str]):
+            if not texts:
+                return []
+            return st_model.encode(
+                list(texts),
+                normalize_embeddings=True,
+                batch_size=max(1, int(batch_size)),
+                show_progress_bar=False,
+            )
+
+        return _embed_st
+
+    import numpy as np
+    import torch
+    from safetensors.torch import load_file
+    from transformers import AutoModel, AutoTokenizer
+
+    cfg_path = rdir / "mindfall_retriever_config.json"
+    base_name = "BAAI/bge-base-en-v1.5"
+    pooling = "cls"
+    expected_embed_dim: Optional[int] = None
+    eff_max_seq_len = max(1, int(max_seq_len))
+    if cfg_path.is_file():
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        inner = cfg.get("config") or {}
+        if isinstance(inner, dict):
+            base_name = str(inner.get("model_name") or base_name)
+            if inner.get("max_seq_len") is not None:
+                eff_max_seq_len = max(1, int(inner["max_seq_len"]))
+        pooling = str(cfg.get("pooling") or pooling).strip().lower()
+        if cfg.get("embed_dim") is not None:
+            expected_embed_dim = int(cfg["embed_dim"])
+
+    if pooling not in ("cls", "mean"):
+        raise ValueError(
+            f"Unsupported Mindfall retriever pooling {pooling!r} in {cfg_path}; expected 'cls' or 'mean'"
+        )
+
+    weights_path = rdir / "model.safetensors"
+    tok = AutoTokenizer.from_pretrained(str(rdir), use_fast=True)
+    proj_weight = None
+
+    if (rdir / "config.json").is_file():
+        enc, loading_info = AutoModel.from_pretrained(str(rdir), output_loading_info=True)
+        missing = list((loading_info or {}).get("missing_keys") or [])
+        unexpected = list((loading_info or {}).get("unexpected_keys") or [])
+        if len(missing) > 5:
+            if not weights_path.is_file():
+                raise FileNotFoundError(
+                    f"Mindfall retriever checkpoint {rdir} missing weights after HF load: {missing[:5]}"
+                )
+            enc = AutoModel.from_pretrained(base_name)
+            sd = load_file(str(weights_path))
+            cleaned, proj_weight = _strip_retriever_state_dict_prefixes(sd)
+            incompatible = enc.load_state_dict(cleaned, strict=False)
+            if len(incompatible.missing_keys) > 5:
+                raise RuntimeError(
+                    f"Mindfall retriever weight load mismatch after prefix stripping: "
+                    f"missing={incompatible.missing_keys[:5]}"
+                )
+        elif "projection.weight" in unexpected and weights_path.is_file():
+            sd = load_file(str(weights_path))
+            proj_weight = sd.get("projection.weight")
+    else:
+        if not weights_path.is_file():
+            raise FileNotFoundError(
+                f"Mindfall retriever checkpoint {rdir} is missing required {weights_path.name}"
+            )
+        enc = AutoModel.from_pretrained(base_name)
+        sd = load_file(str(weights_path))
+        cleaned, proj_weight = _strip_retriever_state_dict_prefixes(sd)
+        incompatible = enc.load_state_dict(cleaned, strict=False)
+        if len(incompatible.missing_keys) > 5:
+            raise RuntimeError(
+                f"Mindfall retriever weight load mismatch: missing={incompatible.missing_keys[:5]}"
+            )
+
+    enc = enc.to(device).eval()
+    hidden_size = int(getattr(getattr(enc, "config", None), "hidden_size", 768))
+    if proj_weight is not None:
+        if proj_weight.ndim != 2 or int(proj_weight.shape[1]) != hidden_size:
+            raise RuntimeError(
+                f"Mindfall retriever projection.weight shape {tuple(proj_weight.shape)} "
+                f"does not match hidden_size={hidden_size}"
+            )
+        proj_weight = proj_weight.to(device=device, dtype=torch.float32)
+        out_dim = int(proj_weight.shape[0])
+    else:
+        out_dim = hidden_size
+    if expected_embed_dim is not None and out_dim != expected_embed_dim:
+        raise RuntimeError(
+            f"Mindfall retriever embed_dim mismatch for {rdir}: "
+            f"config expects {expected_embed_dim}, loaded model produces {out_dim}"
+        )
+    bs = max(1, int(batch_size))
+
+    def _embed_mindfall(texts: Sequence[str]) -> np.ndarray:
+        text_list = [str(t) for t in texts]
+        if not text_list:
+            return np.zeros((0, out_dim), dtype=np.float32)
+        chunks_out: List[np.ndarray] = []
+        with torch.inference_mode():
+            for start in range(0, len(text_list), bs):
+                batch_texts = text_list[start : start + bs]
+                inputs = tok(
+                    batch_texts,
+                    padding=True,
+                    truncation=True,
+                    max_length=eff_max_seq_len,
+                    return_tensors="pt",
+                )
+                inputs = {k: v.to(device) for k, v in inputs.items()}
+                out = enc(**inputs)
+                hidden = out.last_hidden_state.float()
+                if pooling == "mean":
+                    mask = inputs["attention_mask"].unsqueeze(-1).float()
+                    vec = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-6)
+                else:
+                    vec = hidden[:, 0, :]
+                if proj_weight is not None:
+                    vec = torch.nn.functional.linear(vec, proj_weight)
+                vec = torch.nn.functional.normalize(vec, p=2, dim=-1)
+                chunks_out.append(vec.cpu().numpy().astype(np.float32, copy=False))
+        return np.concatenate(chunks_out, axis=0)
+
+    return _embed_mindfall
 
 
 def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
@@ -760,6 +1003,7 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
         if st.is_file():
             adapter_sha256 = hashlib.sha256(st.read_bytes()).hexdigest()
 
+    retriever_sha256 = compute_retriever_fingerprint(args.retriever_dir) if args.retriever_dir else None
     run_cfg = {
         "dataset_sha256": ds_sha256,
         "n_items": len(items),
@@ -777,6 +1021,8 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
         "dtype": str(dtype),
         "seed": int(args.seed),
     }
+    if retriever_sha256 is not None:
+        run_cfg["retriever_sha256"] = retriever_sha256
     run_config_sha256 = compute_run_config_sha256(run_cfg)
 
     done_by_qid: Dict[str, Dict[str, Any]] = {}
@@ -832,14 +1078,7 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
 
     dense_embed_fn = None
     if args.retriever_dir:
-        from sentence_transformers import SentenceTransformer
-
-        st_model = SentenceTransformer(args.retriever_dir, device=str(device))
-
-        def _embed_batch(texts: Sequence[str]):
-            return st_model.encode(list(texts), normalize_embeddings=True, batch_size=64, show_progress_bar=False)
-
-        dense_embed_fn = _embed_batch
+        dense_embed_fn = build_dense_batch_embedder(args.retriever_dir, device)
 
     l23q8_map = {23: 8, 5: 4, 11: 4, 17: 4}
     primary_scope_layers = SCOPE_LAYERS[str(args.scope)]
@@ -902,7 +1141,8 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
             q_date = str(item.get("question_date") or "").strip()
             raw_q = str(item.get("question") or "").strip()
             q_txt = f"[Current date: {q_date}] {raw_q}" if q_date else raw_q
-            gold_ans = str(item.get("answer") or "").strip()
+            raw_gold_ans = item.get("answer")
+            gold_ans = "" if raw_gold_ans is None else str(raw_gold_ans).strip()
             q_type = str(item.get("question_type") or "unknown")
             is_abs = qid.endswith("_abs")
 
@@ -923,6 +1163,10 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
             ret_ms = (time.perf_counter() - t_ret0) * 1000.0
             doc_txt = packed["doc_txt"]
             retained_ids = packed["retained_hit_ids"]
+            retained_id_set = set(retained_ids)
+            packed_ans_hit = any(
+                bool(h.get("is_answer_session")) and h.get("id") in retained_id_set for h in hits
+            )
             empty_retrieval = not bool(doc_txt.strip())
 
             paired_d_ids: List[int] = []
@@ -931,6 +1175,16 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
             if not empty_retrieval:
                 paired_d_ids, paired_q_ids = build_paired_chat_token_ids(tokenizer, doc_txt, q_txt)
                 d_len = len(paired_d_ids)
+            packed_d_ids_sha256 = hashlib.sha256(
+                json.dumps(paired_d_ids, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            if existing is not None:
+                prev_d_sha = existing.get("packed_d_ids_sha256")
+                if prev_d_sha is not None and prev_d_sha != packed_d_ids_sha256:
+                    raise RuntimeError(
+                        f"Refusing to backfill question {qid!r}: packed_d_ids_sha256 drifted "
+                        f"({prev_d_sha!r} != {packed_d_ids_sha256!r}). Pass --no-resume or use a fresh --output-dir."
+                    )
 
             # Synchronized KV builds for only the scopes required by missing_arms
             primary_pages = None
@@ -1078,6 +1332,7 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
                         max_new_tokens=int(args.max_new_tokens),
                     )
                 elif arm == "oracle_cacheblend_full_0_23":
+                    _sync_cuda_if_needed(device)
                     t_cb0 = time.perf_counter()
                     cb_pages, cb_diag = blend_cacheblend_kv_pages(
                         blk_pages,
@@ -1088,6 +1343,7 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
                         check_layer=1,
                         chunk_seg_indices=blk_chunk_seg_indices,
                     )
+                    _sync_cuda_if_needed(device)
                     cb_blend_ms = (time.perf_counter() - t_cb0) * 1000.0
                     # Record true oracle KV cost (measured) and analytical selective estimate separately.
                     kv_ms = blk_kv_ms + joint_full_kv_ms + cb_blend_ms
@@ -1096,6 +1352,8 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
                         blk_kv_ms + (joint_full_kv_ms / 24.0) + float(cb_diag["effective_recompute_ratio"]) * joint_full_kv_ms + cb_blend_ms,
                         2,
                     )
+                    # Reset decode timer AFTER blending so cb_blend_ms is not double-counted in decode_ms.
+                    t0 = time.perf_counter()
                     pred = _generate_with_scope_kv(
                         base_model=base_model,
                         controller=controller,
@@ -1114,7 +1372,9 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
                 _sync_cuda_if_needed(device)
                 decode_ms = (time.perf_counter() - t0) * 1000.0
                 pred_clean, _ = constrain_and_normalize_citations(pred, retained_ids)
-                sc = score_longmemeval_prediction(pred_clean, gold_ans, is_abstention_item=is_abs)
+                sc = score_longmemeval_prediction(
+                    pred_clean, gold_ans, is_abstention_item=is_abs, raw_pred=pred
+                )
                 arm_rec: Dict[str, Any] = {
                     "pred": pred_clean,
                     "raw_pred": pred,
@@ -1130,6 +1390,7 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
             row = {
                 "idx": idx,
                 "run_config_sha256": run_config_sha256,
+                "packed_d_ids_sha256": packed_d_ids_sha256,
                 "question_id": qid,
                 "question_type": q_type,
                 "is_abstention": is_abs,
@@ -1139,6 +1400,7 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
                 "empty_retrieval": empty_retrieval,
                 "retrieval_ms": round(ret_ms, 2),
                 "retrieval_answer_session_hit": ans_hit,
+                "packed_answer_session_hit": packed_ans_hit,
                 "arms": arm_results,
             }
             if existing is not None:

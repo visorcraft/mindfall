@@ -14016,7 +14016,8 @@ class TestEvalLongMemEvalS(unittest.TestCase):
         self.assertIn("token0", parts[0])
         self.assertIn("token599", parts[-1])
 
-        # 2. has_answer stripped & per-question haystack retrieval finds answer session
+        # 2. has_answer stripped, Session header preserved on continuation chunks & mismatch fails closed
+        long_turn = " ".join(f"w{i}" for i in range(400))
         item = {
             "question_id": "q_101",
             "question_type": "single-session-user",
@@ -14027,19 +14028,29 @@ class TestEvalLongMemEvalS(unittest.TestCase):
             "haystack_session_ids": ["s1", "s2"],
             "haystack_dates": ["2024/01/10", "2024/03/15"],
             "haystack_sessions": [
-                [{"role": "user", "content": "I like hiking and coffee.", "has_answer": False}],
+                [{"role": "user", "content": f"I like hiking and coffee. {long_turn}", "has_answer": False}],
                 [{"role": "user", "content": "Last month I moved to Seattle for my new job.", "has_answer": True}],
             ],
         }
-        chunks, stripped = lme.build_question_haystack_chunks(item)
+        chunks, stripped = lme.build_question_haystack_chunks(item, max_chars=500, char_overlap=60)
         self.assertEqual(stripped, 2)
-        self.assertEqual(len(chunks), 2)
+        self.assertGreaterEqual(len(chunks), 4)
         self.assertFalse(any("has_answer" in c for c in chunks))
+        # Every continuation chunk of s1 MUST retain the Session header + date (P1-LME-2)
+        s1_chunks = [c for c in chunks if c["session_id"] == "s1"]
+        self.assertGreaterEqual(len(s1_chunks), 3)
+        for c in s1_chunks:
+            self.assertTrue(c["content"].startswith("Session s1 (2024/01/10):"), c["content"][:80])
+        # Mismatched haystack lengths must fail closed (P1-LME-2)
+        bad_item = dict(item)
+        bad_item["haystack_dates"] = ["2024/01/10"]
+        with self.assertRaises(ValueError):
+            lme.build_question_haystack_chunks(bad_item)
         hits = lme.retrieve_top_k_bm25_rrf("What city did I move to?", chunks, top_k=1)
         self.assertEqual(len(hits), 1)
         self.assertTrue(hits[0]["is_answer_session"])
 
-        # 3. Tightened abstention & strictly separated _abs vs non-_abs scoring
+        # 3. Tightened abstention, raw_pred pre-strip abstention check (P1-LME-3), & numeric 0 gold
         self.assertFalse(lme.is_abstention_prediction("The author is unknown to the speaker, named Bob."))
         self.assertFalse(lme.is_abstention_prediction("No record label was named; it was self-released."))
         self.assertTrue(lme.is_abstention_prediction("I cannot determine that from the provided memories [mem:none]."))
@@ -14049,6 +14060,18 @@ class TestEvalLongMemEvalS(unittest.TestCase):
         self.assertEqual(sc_ok["false_abstain"], 0.0)
         self.assertIsNone(sc_ok["abstain_recall"])
         self.assertGreater(sc_ok["ans_f1"], 0.3)
+
+        # Stripping an invalid [mem:99] -> "" must NOT earn abstention credit on _abs items (P1-LME-3)
+        sc_stripped_invalid = lme.score_longmemeval_prediction(
+            "", "N/A", is_abstention_item=True, raw_pred="[mem:99]"
+        )
+        self.assertEqual(sc_stripped_invalid["abstain_recall"], 0.0)
+        self.assertFalse(sc_stripped_invalid["pred_abstained"])
+
+        # Numeric 0 answer preserved as "0"
+        sc_zero = lme.score_longmemeval_prediction("0", "0", is_abstention_item=False)
+        self.assertEqual(sc_zero["em"], 1.0)
+        self.assertEqual(sc_zero["contains_gold"], 1.0)
 
         sc_abs_ok = lme.score_longmemeval_prediction(
             "I cannot determine that from the provided memories [mem:none].", "N/A", is_abstention_item=True
@@ -14115,6 +14138,275 @@ class TestEvalLongMemEvalS(unittest.TestCase):
             )
             self.assertEqual(cmp_res["n_paired_total"], 20)
             self.assertAlmostEqual(cmp_res["non_abs_ans_f1"]["delta"], 0.3, places=3)
+
+    def test_native_mindfall_retriever_detection_and_prefix_stripping(self) -> None:
+        """Pure-Python checks for Mindfall custom retriever format detection & prefix stripping (#463)."""
+        import eval_longmemeval_s as lme
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Mindfall custom checkpoint (mindfall_retriever_config.json + model.safetensors, no config.json)
+            mf_dir = root / "p2_retriever_final"
+            mf_dir.mkdir()
+            (mf_dir / "mindfall_retriever_config.json").write_text('{"pooling": "cls"}\n', encoding="utf-8")
+            (mf_dir / "model.safetensors").write_bytes(b"stub")
+            self.assertTrue(lme._is_mindfall_custom_retriever_dir(mf_dir))
+
+            # 2. Standard SentenceTransformer directory (has modules.json) -> NOT Mindfall custom
+            st_dir = root / "st_model"
+            st_dir.mkdir()
+            (st_dir / "modules.json").write_text("[]\n", encoding="utf-8")
+            (st_dir / "config.json").write_text("{}\n", encoding="utf-8")
+            (st_dir / "model.safetensors").write_bytes(b"stub")
+            self.assertFalse(lme._is_mindfall_custom_retriever_dir(st_dir))
+
+            # 3. Missing path / HF repo ID string -> NOT Mindfall custom (delegates to SentenceTransformer)
+            self.assertFalse(lme._is_mindfall_custom_retriever_dir(root / "nonexistent_repo_id"))
+
+            # 3b. Retriever fingerprint changes when weights change (P1-LME-1)
+            fp1 = lme.compute_retriever_fingerprint(str(mf_dir))
+            self.assertIsNotNone(fp1)
+            (mf_dir / "model.safetensors").write_bytes(b"stub_v2")
+            fp2 = lme.compute_retriever_fingerprint(str(mf_dir))
+            self.assertNotEqual(fp1, fp2)
+
+            # 4. Prefix stripping preserves layer keys and extracts optional projection.weight
+            sd = {
+                "backbone.embeddings.word_embeddings.weight": "w_emb",
+                "encoder.layer.0.weight": "w_enc",
+                "bert.pooler.dense.weight": "w_pool",
+                "plain.weight": "w_plain",
+                "projection.weight": "w_proj",
+            }
+            cleaned, proj = lme._strip_retriever_state_dict_prefixes(sd)
+            self.assertEqual(proj, "w_proj")
+            self.assertEqual(
+                cleaned,
+                {
+                    "embeddings.word_embeddings.weight": "w_emb",
+                    "layer.0.weight": "w_enc",
+                    "pooler.dense.weight": "w_pool",
+                    "plain.weight": "w_plain",
+                },
+            )
+
+    def test_build_dense_batch_embedder_native_mindfall_cpu(self) -> None:
+        """Real CPU PyTorch + safetensors parity & fail-closed test for native Mindfall retriever loader (#463)."""
+        try:
+            import numpy as np
+            import torch
+            from safetensors.torch import save_file
+            from tokenizers import Tokenizer as HfTokenizer
+            from tokenizers.models import WordLevel
+            from tokenizers.pre_tokenizers import Whitespace
+            from transformers import BertConfig, BertModel, PreTrainedTokenizerFast
+        except ImportError:
+            self.skipTest("torch/transformers/safetensors/tokenizers not installed")
+
+        import eval_longmemeval_s as lme
+
+        torch.manual_seed(7)
+        vocab = {
+            "[PAD]": 0,
+            "[UNK]": 1,
+            "[CLS]": 2,
+            "[SEP]": 3,
+            "seattle": 4,
+            "moved": 5,
+            "hiking": 6,
+            "coffee": 7,
+            "city": 8,
+            "job": 9,
+            "boston": 10,
+        }
+        raw_tok = HfTokenizer(WordLevel(vocab=vocab, unk_token="[UNK]"))
+        raw_tok.pre_tokenizer = Whitespace()
+        fast_tok = PreTrainedTokenizerFast(
+            tokenizer_object=raw_tok,
+            unk_token="[UNK]",
+            pad_token="[PAD]",
+            cls_token="[CLS]",
+            sep_token="[SEP]",
+        )
+        cfg = BertConfig(
+            vocab_size=len(vocab),
+            hidden_size=16,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            intermediate_size=32,
+            max_position_embeddings=64,
+            pad_token_id=0,
+        )
+        base_model = BertModel(cfg).eval()
+        # Perturb weights to simulate fine-tuned Mindfall-P2c checkpoint distinct from base_model
+        tuned_model = BertModel(cfg).eval()
+        with torch.no_grad():
+            for p_base, p_tuned in zip(base_model.parameters(), tuned_model.parameters()):
+                p_tuned.copy_(p_base + 0.05)
+
+        texts = [
+            "city moved seattle",
+            "moved seattle job",
+            "hiking coffee",
+            "boston coffee",
+            "seattle hiking",
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_dir = root / "base_bert"
+            base_model.save_pretrained(str(base_dir))
+
+            # 1. CLS pooling, NO config.json / NO modules.json, backbone.-prefixed weights
+            ckpt_cls = root / "p2_cls"
+            ckpt_cls.mkdir()
+            fast_tok.save_pretrained(str(ckpt_cls))
+            prefixed_sd = {f"backbone.{k}": v.detach().cpu().contiguous() for k, v in tuned_model.state_dict().items()}
+            save_file(prefixed_sd, str(ckpt_cls / "model.safetensors"))
+            (ckpt_cls / "mindfall_retriever_config.json").write_text(
+                json.dumps({
+                    "embed_dim": 16,
+                    "hidden_size": 16,
+                    "pooling": "cls",
+                    "config": {"model_name": str(base_dir), "max_seq_len": 32},
+                }),
+                encoding="utf-8",
+            )
+            self.assertFalse((ckpt_cls / "config.json").exists())
+            self.assertFalse((ckpt_cls / "modules.json").exists())
+
+            embed_fn = lme.build_dense_batch_embedder(str(ckpt_cls), "cpu", batch_size=2)
+            # Empty batch -> (0, 16) float32
+            empty_out = embed_fn([])
+            self.assertEqual(empty_out.shape, (0, 16))
+            self.assertEqual(empty_out.dtype, np.float32)
+
+            got_batched = embed_fn(texts)
+            self.assertEqual(got_batched.shape, (len(texts), 16))
+            self.assertEqual(got_batched.dtype, np.float32)
+
+            # Direct reference forward on tuned_model
+            with torch.inference_mode():
+                inp = fast_tok(texts, padding=True, truncation=True, max_length=32, return_tensors="pt")
+                ref = torch.nn.functional.normalize(
+                    tuned_model(**inp).last_hidden_state[:, 0, :].float(), p=2, dim=-1
+                ).numpy()
+            max_diff = float(np.max(np.abs(got_batched - ref)))
+            self.assertLess(max_diff, 1e-6)
+            cos = float(np.min(np.sum(got_batched * ref, axis=1)))
+            self.assertGreaterEqual(cos, 0.999999)
+
+            # Verify retrieve_top_k_bm25_rrf integrates cleanly with native dense_embed_fn
+            chunks = [
+                {"id": 1, "content": "hiking coffee", "is_answer_session": False},
+                {"id": 2, "content": "moved seattle job", "is_answer_session": True},
+            ]
+            hits = lme.retrieve_top_k_bm25_rrf("city moved seattle", chunks, top_k=2, dense_embed_fn=embed_fn)
+            self.assertEqual(len(hits), 2)
+            self.assertIn("dense_score", hits[0])
+            self.assertTrue(hits[0]["is_answer_session"])
+
+            # 2. Mean pooling + optional projection.weight (16 -> 8)
+            ckpt_mean = root / "p2_mean_proj"
+            ckpt_mean.mkdir()
+            fast_tok.save_pretrained(str(ckpt_mean))
+            proj_w = torch.randn(8, 16) * 0.2
+            sd_proj = dict(prefixed_sd)
+            sd_proj["projection.weight"] = proj_w.contiguous()
+            save_file(sd_proj, str(ckpt_mean / "model.safetensors"))
+            (ckpt_mean / "mindfall_retriever_config.json").write_text(
+                json.dumps({
+                    "embed_dim": 8,
+                    "hidden_size": 16,
+                    "pooling": "mean",
+                    "config": {"model_name": str(base_dir), "max_seq_len": 32},
+                }),
+                encoding="utf-8",
+            )
+            embed_mean = lme.build_dense_batch_embedder(str(ckpt_mean), "cpu", batch_size=3)
+            got_mean = embed_mean(texts)
+            self.assertEqual(got_mean.shape, (len(texts), 8))
+            with torch.inference_mode():
+                inp = fast_tok(texts, padding=True, truncation=True, max_length=32, return_tensors="pt")
+                hidden = tuned_model(**inp).last_hidden_state.float()
+                mask = inp["attention_mask"].unsqueeze(-1).float()
+                pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-6)
+                ref_mean = torch.nn.functional.normalize(
+                    torch.nn.functional.linear(pooled, proj_w.float()), p=2, dim=-1
+                ).numpy()
+            self.assertLess(float(np.max(np.abs(got_mean - ref_mean))), 1e-6)
+
+            # 2b. Coexisting config.json + unprefixed model.safetensors + projection.weight (P1-1 regression)
+            ckpt_cfg_proj = root / "p2_cfg_unprefixed_proj"
+            ckpt_cfg_proj.mkdir()
+            tuned_model.save_pretrained(str(ckpt_cfg_proj))
+            fast_tok.save_pretrained(str(ckpt_cfg_proj))
+            unprefixed_proj_sd = {
+                k: v.detach().cpu().contiguous() for k, v in tuned_model.state_dict().items()
+            }
+            unprefixed_proj_sd["projection.weight"] = proj_w.contiguous()
+            save_file(unprefixed_proj_sd, str(ckpt_cfg_proj / "model.safetensors"))
+            (ckpt_cfg_proj / "mindfall_retriever_config.json").write_text(
+                json.dumps({
+                    "embed_dim": 8,
+                    "hidden_size": 16,
+                    "pooling": "mean",
+                    "config": {"model_name": str(base_dir), "max_seq_len": 32},
+                }),
+                encoding="utf-8",
+            )
+            embed_cfg_proj = lme.build_dense_batch_embedder(str(ckpt_cfg_proj), "cpu", batch_size=3)
+            got_cfg_proj = embed_cfg_proj(texts)
+            self.assertEqual(got_cfg_proj.shape, (len(texts), 8))
+            self.assertLess(float(np.max(np.abs(got_cfg_proj - ref_mean))), 1e-6)
+
+            # 3. Fail-closed checks: invalid pooling, embed_dim mismatch, missing model.safetensors, mismatched keys
+            ckpt_bad_dim = root / "p2_bad_dim"
+            ckpt_bad_dim.mkdir()
+            tuned_model.save_pretrained(str(ckpt_bad_dim))
+            fast_tok.save_pretrained(str(ckpt_bad_dim))
+            (ckpt_bad_dim / "mindfall_retriever_config.json").write_text(
+                json.dumps({
+                    "embed_dim": 8,
+                    "hidden_size": 16,
+                    "pooling": "cls",
+                    "config": {"model_name": str(base_dir), "max_seq_len": 32},
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError):
+                lme.build_dense_batch_embedder(str(ckpt_bad_dim), "cpu")
+            ckpt_bad_pool = root / "p2_bad_pool"
+            ckpt_bad_pool.mkdir()
+            fast_tok.save_pretrained(str(ckpt_bad_pool))
+            save_file(prefixed_sd, str(ckpt_bad_pool / "model.safetensors"))
+            (ckpt_bad_pool / "mindfall_retriever_config.json").write_text(
+                json.dumps({"pooling": "max", "config": {"model_name": str(base_dir)}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                lme.build_dense_batch_embedder(str(ckpt_bad_pool), "cpu")
+
+            ckpt_no_weights = root / "p2_no_weights"
+            ckpt_no_weights.mkdir()
+            fast_tok.save_pretrained(str(ckpt_no_weights))
+            (ckpt_no_weights / "mindfall_retriever_config.json").write_text(
+                json.dumps({"pooling": "cls", "config": {"model_name": str(base_dir)}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(FileNotFoundError):
+                lme.build_dense_batch_embedder(str(ckpt_no_weights), "cpu")
+
+            ckpt_bad_keys = root / "p2_bad_keys"
+            ckpt_bad_keys.mkdir()
+            fast_tok.save_pretrained(str(ckpt_bad_keys))
+            save_file({"bogus.weight": torch.zeros(2, 2)}, str(ckpt_bad_keys / "model.safetensors"))
+            (ckpt_bad_keys / "mindfall_retriever_config.json").write_text(
+                json.dumps({"pooling": "cls", "config": {"model_name": str(base_dir)}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError):
+                lme.build_dense_batch_embedder(str(ckpt_bad_keys), "cpu")
 
 
 class TestApproach2EnvelopeStripRegression(unittest.TestCase):
@@ -14238,11 +14530,13 @@ class TestW19PureWeightsP10bSelfDistill(unittest.TestCase):
         src = src_path.read_text(encoding="utf-8")
         tree = ast.parse(src, filename=str(src_path))
         needed_funcs = {
+            "extract_train_exact_symbols",
             "_split_mem_result_blocks",
             "_all_cited_ids_retained",
             "_extract_complete_mem_block_ids",
             "_normalize_mem_block_headers_to_eval_schema",
             "_is_abstention_example",
+            "_is_cf_or_abstention_example",
             "apply_pack_order_to_doc",
             "split_global_attn_param_groups",
             "validate_p10b_distill_args",
@@ -14254,6 +14548,7 @@ class TestW19PureWeightsP10bSelfDistill(unittest.TestCase):
             "build_arg_parser",
         }
         needed_assigns = {
+            "_TRAIN_PASCAL_SYMBOL_RE",
             "_MEM_CITE_ID_RE",
             "_MEM_TAG_RE",
             "_MEM_FENCE_RE",
@@ -14273,8 +14568,9 @@ class TestW19PureWeightsP10bSelfDistill(unittest.TestCase):
         mini_mod = ast.Module(body=mini_body, type_ignores=[])
         ast.fix_missing_locations(mini_mod)
 
-        def _fake_extract_expected_symbols(text: str):
-            return sorted(set(_re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{3,}\b", text or "")))
+        # Use the REAL production eval_approach1.extract_expected_symbols (never a fake regex!)
+        # so PascalCase training extractor coverage is genuinely verified (P1-W19-2).
+        import eval_approach1 as _ea1
 
         ns = {
             "argparse": _argparse,
@@ -14291,7 +14587,7 @@ class TestW19PureWeightsP10bSelfDistill(unittest.TestCase):
             "DEFAULT_PRIMARY_MODEL": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
             "SCOPE_LAYERS": {"fa_5_11_17_23": (5, 11, 17, 23), "fa_plus_22": (5, 11, 17, 22, 23)},
             "find_mem_result_char_spans": _mp.find_mem_result_char_spans,
-            "extract_expected_symbols": _fake_extract_expected_symbols,
+            "extract_expected_symbols": _ea1.extract_expected_symbols,
         }
         exec(compile(mini_mod, str(src_path), "exec"), ns)
         return ns, src_path, src
@@ -14534,6 +14830,62 @@ class TestW19PureWeightsP10bSelfDistill(unittest.TestCase):
         self.assertEqual(blks_after_u[-1][0], "101")  # rank 0 lands at last slot under u_shape
         self.assertNotEqual(blks_after_u[0][0], "101")  # disjoint distractor lands at Slot 0
 
+        # 4. P1-W19-2 deterministic 1-candidate PascalCase collision test against REAL extractor
+        self.assertIn("DenoTargetPlugin", ns["extract_train_exact_symbols"]("class DenoTargetPlugin {}"))
+        self.assertIn("AlphaSymbol", ns["extract_train_exact_symbols"]("AlphaSymbol = 9001"))
+        self.assertNotIn("The", ns["extract_train_exact_symbols"]("The Session Answer"))
+        only_colliding_pool = ns["build_train_distractor_block_pool"]([train_exs[0]] + [
+            {
+                "question": "Single collider",
+                "doc_txt": '<mem_result op="query" mode="hybrid" count="1">\n[mem:202 kind="code"]\nAlphaSymbol = 9999\n[/mem:202]\n</mem_result>',
+                "answer": "[mem:202] AlphaSymbol = 9999",
+                "source": "sft",
+            }
+        ], normalize_headers=True)
+        _, _, did_pad_collide = ns["pad_doc_with_train_distractors"](
+            _FakeTok(),
+            dropped_single_doc,
+            target_ex["question"],
+            target_ex["answer"],
+            cur_ex_uid=id(target_ex),
+            block_pool=only_colliding_pool,
+            rng=_random.Random(0),
+            target_blocks=4,
+            max_doc_tokens=512,
+            gold_rank0_prob=1.0,
+        )
+        self.assertFalse(did_pad_collide, "PascalCase collision on AlphaSymbol must block padding deterministically")
+
+        # 5. P1-W19-4 strict close_char match (zero-width/missing `]` offset must NOT leak onto earlier token)
+        self.assertIsNone(
+            ns["_find_first_matched_cite_close_token_pos"](
+                "[mem:59520] ok",
+                [(0, 5), (5, 10), (0, 0), (11, 14)],
+                ["59520"],
+            )
+        )
+
+        # 6. P2-W19: inline single-line [mem:1] body [/mem:1] preserved & positive cf: not abstention
+        inline_norm = ns["_normalize_mem_block_headers_to_eval_schema"](
+            '[mem:1 kind="note"] DenoTargetPlugin = 1 [/mem:1]'
+        )
+        self.assertIn("DenoTargetPlugin = 1 [/mem:1]", inline_norm)
+        self.assertFalse(
+            ns["_is_abstention_example"]({"source": "cf:override", "answer": "[mem:5] port 9473"})
+        )
+        self.assertTrue(
+            ns["_is_cf_or_abstention_example"]({"source": "cf:override", "answer": "[mem:5] port 9473"})
+        )
+        self.assertTrue(
+            ns["_is_abstention_example"]({"source": "sft", "answer": "I cannot determine from the provided records."})
+        )
+
+        # P2-W19 #1: 0.0 must be rejected fail-closed (not coerced via `or 1.0`).
+        with self.assertRaises(ValueError):
+            ns["validate_p10b_distill_args"](logit_weight=1.0, temp=0.0)
+        with self.assertRaises(ValueError):
+            ns["validate_p10b_distill_args"](logit_weight=1.0, global_attn_lr_mult=0.0)
+
     @unittest.skipUnless(HAS_TORCH, "requires torch")
     def test_w19_p10b_self_distill_forward_backward_gradient_flow_cpu(self) -> None:
         """Real PyTorch CPU test verifying:
@@ -14715,15 +15067,21 @@ class TestW19PureWeightsP10bSelfDistill(unittest.TestCase):
         self.assertLess(abs(eq_val), 1e-5)
 
         # Student pass: p10b OFF, decode_pos_shift=0, live STE l23q8-like QAT doc K/V
+        from approach2_p58_mongrel_kv import quantize_pages_per_layer
+
+        q_bits_map = {1: 4, 3: 4, 5: 8}
         model.train()
         model.zero_grad()
         with torch.no_grad():
-            s_kv, _, s_doc_inputs = extract_doc_kv_pages_from_ids(
+            s_kv_raw, _, s_doc_inputs = extract_doc_kv_pages_from_ids(
                 model, controller, d_ids, "cpu", scope, return_doc_inputs=True
             )
+            s_kv_q = quantize_pages_per_layer(
+                s_kv_raw, scope, default_bits=8, layer_bits_override=q_bits_map
+            )
         s_pos = torch.arange(len(d_ids), len(d_ids) + len(qa_ids), dtype=torch.long).unsqueeze(0)
-        controller.set_concat_kv(s_kv, scope, target_device=torch.device("cpu"), doc_logit_bias_vec=None)
-        controller.set_doc_live_recompute(s_doc_inputs, quant_bits_by_layer={1: 4, 3: 4, 5: 8})
+        controller.set_concat_kv(s_kv_q, scope, target_device=torch.device("cpu"), doc_logit_bias_vec=None)
+        controller.set_doc_live_recompute(s_doc_inputs, quant_bits_by_layer=q_bits_map)
         controller.set_attn_capture(global_layers, query_indices=ans_q_idx, detach=False)
         s_out = model(input_ids=inp, position_ids=s_pos)
         s_attn = dict(controller.captured_attn_scores)
@@ -14756,17 +15114,33 @@ class TestW19PureWeightsP10bSelfDistill(unittest.TestCase):
         vg5 = model.layers[5].self_attn.v_proj.weight.grad
         self.assertTrue(vg5 is None or float(vg5.abs().sum()) == 0.0)
 
-        # Re-accumulate full 4-layer attn KL grad on layer 5 k_proj for live-doc STE delta proof
+        # Verify shared consumer layer 6 backpropagates directly into donor layer 5 k_proj (P1-W19-3)
+        model.zero_grad()
+        akl_l6_only, akl_l6_val, n_l6 = compute_global_attention_kl_loss(torch, s_attn, t_attn, [6])
+        self.assertEqual(n_l6, 1)
+        self.assertTrue(math.isfinite(akl_l6_val) and akl_l6_val > 1e-3)
+        akl_l6_only.backward(retain_graph=True)
+        kg5_from_l6 = model.layers[5].self_attn.k_proj.weight.grad
+        self.assertIsNotNone(kg5_from_l6)
+        self.assertGreater(float(kg5_from_l6.abs().sum()), 0.0)
+
+        # Re-accumulate full 4-layer attn KL grad on layer 5 k_proj for matched-quant live-doc STE proof (P1-W19-3)
         model.zero_grad()
         akl.backward(retain_graph=True)
-
-        # Verify live doc K/V STE path specifically contributes non-zero document-token gradients to k_proj
         kg_live_5 = model.layers[5].self_attn.k_proj.weight.grad.detach().clone()
+
+        # Pass IDENTICALLY QUANTIZED `s_kv_q` to no-live control: forward logits must match bit-for-bit,
+        # isolating the pure document-token gradient delta on k_proj!
         model.zero_grad()
-        controller.set_concat_kv(s_kv, scope, target_device=torch.device("cpu"), doc_logit_bias_vec=None)
+        controller.set_concat_kv(s_kv_q, scope, target_device=torch.device("cpu"), doc_logit_bias_vec=None)
         controller.set_doc_live_recompute(None)
         controller.set_attn_capture(global_layers, query_indices=ans_q_idx, detach=False)
-        _ = model(input_ids=inp, position_ids=s_pos)
+        s_out_nolive = model(input_ids=inp, position_ids=s_pos)
+        self.assertLess(
+            float((s_out.logits.detach() - s_out_nolive.logits.detach()).abs().max()),
+            1e-6,
+            "STE live recompute forward must match identically quantized staged KV bit-for-bit",
+        )
         akl_nolive, _, _ = compute_global_attention_kl_loss(
             torch, dict(controller.captured_attn_scores), t_attn, global_layers
         )
@@ -14775,13 +15149,13 @@ class TestW19PureWeightsP10bSelfDistill(unittest.TestCase):
         self.assertGreater(
             float((kg_live_5 - kg_nolive_5).abs().sum()),
             0.0,
-            "Live STE doc K/V recompute must contribute non-zero document-token gradients to k_proj",
+            "Live STE doc K/V recompute must contribute non-zero document-token gradients to k_proj at identical forward KV",
         )
 
-        # Output logit KL backprop activates v_proj & o_proj too
+        # Output logit KL backprop activates v_proj & o_proj AND gives non-zero doc-token V grad delta!
         model.zero_grad()
-        controller.set_concat_kv(s_kv, scope, target_device=torch.device("cpu"), doc_logit_bias_vec=None)
-        controller.set_doc_live_recompute(s_doc_inputs, quant_bits_by_layer={1: 4, 3: 4, 5: 8})
+        controller.set_concat_kv(s_kv_q, scope, target_device=torch.device("cpu"), doc_logit_bias_vec=None)
+        controller.set_doc_live_recompute(s_doc_inputs, quant_bits_by_layer=q_bits_map)
         s_out2 = model(input_ids=inp, position_ids=s_pos)
         lkl, lkl_val = compute_weighted_p10b_logit_kl_loss(
             torch,
@@ -14797,11 +15171,38 @@ class TestW19PureWeightsP10bSelfDistill(unittest.TestCase):
         )
         self.assertTrue(math.isfinite(lkl_val) and lkl_val > 0.0)
         lkl.backward()
+        vg_live_5 = model.layers[5].self_attn.v_proj.weight.grad.detach().clone()
         for li in scope:
             vg = model.layers[li].self_attn.v_proj.weight.grad
             self.assertIsNotNone(vg)
             self.assertTrue(torch.isfinite(vg).all())
             self.assertGreater(float(vg.abs().sum()), 0.0)
+
+        # Matched-quant no-live control for logit KL: proves dv_live carries direct doc-token V grad (P1-W19-3)
+        model.zero_grad()
+        controller.set_concat_kv(s_kv_q, scope, target_device=torch.device("cpu"), doc_logit_bias_vec=None)
+        controller.set_doc_live_recompute(None)
+        s_out2_nolive = model(input_ids=inp, position_ids=s_pos)
+        self.assertLess(float((s_out2.logits.detach() - s_out2_nolive.logits.detach()).abs().max()), 1e-6)
+        lkl_nolive, _ = compute_weighted_p10b_logit_kl_loss(
+            torch,
+            s_out2_nolive.logits,
+            t_logits,
+            qa_ids,
+            "[mem:59520] sym",
+            [(0, 5), (5, 10), (10, 11), (11, 15)],
+            len(q_ids),
+            ["sym"],
+            3.5,
+            temp=1.0,
+        )
+        lkl_nolive.backward()
+        vg_nolive_5 = model.layers[5].self_attn.v_proj.weight.grad.detach().clone()
+        self.assertGreater(
+            float((vg_live_5 - vg_nolive_5).abs().sum()),
+            0.0,
+            "Live STE doc K/V recompute must contribute non-zero document-token gradients to v_proj at identical forward KV",
+        )
 
         # Verify bit-exact mem_off identity after set_off()
         controller.set_off()
@@ -14812,6 +15213,33 @@ class TestW19PureWeightsP10bSelfDistill(unittest.TestCase):
         with torch.no_grad():
             plain_logits = model(input_ids=inp).logits
         self.assertEqual(float((off_logits - plain_logits).abs().max().item()), 0.0)
+
+        # P2-RS #4 (p57): impossible max_doc_tokens budget returns empty doc_txt (not empty <mem_result>).
+        from types import SimpleNamespace
+        import approach2_p57_dual_channel as p57
+
+        class _LenTok:
+            def encode(self, s: str, add_special_tokens: bool = False) -> list[int]:
+                return list(range(len(s.split()) + (1 if s else 0)))
+
+            def __call__(self, s: str, add_special_tokens: bool = False) -> SimpleNamespace:
+                return SimpleNamespace(input_ids=self.encode(s, add_special_tokens=add_special_tokens))
+
+            def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+                return " ".join(["w"] * len(ids))
+
+        packed_empty = p57._pack_evidence_hits_within_budget(
+            [{"id": 1, "content": "port 9473", "kind": "note"}],
+            _LenTok(),
+            mode="mongrel_kv",
+            query="port?",
+            max_doc_tokens=1,
+            use_chat_template=False,
+        )
+        self.assertEqual(packed_empty["doc_txt"], "")
+        self.assertEqual(packed_empty["retained_doc_tokens"], 0)
+        self.assertTrue(packed_empty["budget_exceeded"])
+        self.assertEqual(packed_empty["retained_hit_ids"], [])
 
 
 if __name__ == "__main__":

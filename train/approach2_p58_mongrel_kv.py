@@ -1052,7 +1052,7 @@ class MongrelKvController:
                     dtype=q_s.dtype,
                     device=q_s.device,
                     doc_logit_bias=eff_bias,
-                    doc_logit_bias_vec=self.doc_logit_bias_vec,
+                    doc_logit_bias_vec=(None if is_sl else self.doc_logit_bias_vec),
                     sliding_window=self._layer_sliding_window(attn),
                     q_start_pos=q_start_pos,
                     self_k_start_pos=self_k_start_pos,
@@ -1098,13 +1098,27 @@ class MongrelKvController:
                     sin_doc.to(device=k_self.device, dtype=position_embeddings[1].dtype),
                 )
                 dk_live, dv_live = self._compute_kv_only(attn, h_doc_dev, pos_doc_dev)
-                q_bits_live = self.doc_kv_quant_bits_by_layer.get(layer_idx, 16)
-                if q_bits_live in (4, 8):
-                    # Straight-through estimator (STE): exact QAT values in forward, identity grad into k_proj/v_proj.
-                    dk = dk_live + (quantize_dequantize_kv(dk_live, q_bits_live) - dk_live).detach()
-                    dv = dv_live + (quantize_dequantize_kv(dv_live, q_bits_live) - dv_live).detach()
+                if layer_idx in self.doc_kv:
+                    # Exact Straight-Through Estimator (STE) anchored to staged eval()-captured
+                    # quantized doc KV: forward matches staged KV bit-for-bit (including BF16/Q4/Q8
+                    # and eval() dropout parity) while identity gradient flows into k_proj/v_proj.
+                    dk_staged, dv_staged = self.doc_kv[layer_idx]
+                    dk_ref = dk_staged.to(device=dk_live.device, dtype=dk_live.dtype)
+                    dv_ref = dv_staged.to(device=dv_live.device, dtype=dv_live.dtype)
+                    dk = dk_live + (dk_ref - dk_live).detach()
+                    dv = dv_live + (dv_ref - dv_live).detach()
                 else:
-                    dk, dv = dk_live, dv_live
+                    q_bits_live = self.doc_kv_quant_bits_by_layer.get(layer_idx, 16)
+                    if q_bits_live in (4, 8):
+                        dk = dk_live + (quantize_dequantize_kv(dk_live, q_bits_live) - dk_live).detach()
+                        dv = dv_live + (quantize_dequantize_kv(dv_live, q_bits_live) - dv_live).detach()
+                    elif q_bits_live == 16 and dk_live.dtype != torch.bfloat16:
+                        dk_bf = dk_live.to(dtype=torch.bfloat16).to(dtype=dk_live.dtype)
+                        dv_bf = dv_live.to(dtype=torch.bfloat16).to(dtype=dv_live.dtype)
+                        dk = dk_live + (dk_bf - dk_live).detach()
+                        dv = dv_live + (dv_bf - dv_live).detach()
+                    else:
+                        dk, dv = dk_live, dv_live
             else:
                 dk, dv = self.doc_kv[layer_idx]
             if dk.dtype != k_self.dtype:
@@ -1149,7 +1163,7 @@ class MongrelKvController:
                 dtype=q_s.dtype,
                 device=q_s.device,
                 doc_logit_bias=eff_bias_own,
-                doc_logit_bias_vec=self.doc_logit_bias_vec,
+                doc_logit_bias_vec=(None if is_sl_own else self.doc_logit_bias_vec),
                 sliding_window=self._layer_sliding_window(attn),
                 q_start_pos=q_start_pos,
                 self_k_start_pos=self_k_start_pos,

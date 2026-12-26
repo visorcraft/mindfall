@@ -288,6 +288,14 @@ pub fn spawn_repo_watcher(
                     })
                 };
 
+                // Record the settled pre-sync snapshot as the new baseline BEFORE publishing
+                // `sync_cycles`, so any edit/create/delete arriving while `sync_repo_*` was
+                // in flight is guaranteed to trigger a follow-up cycle rather than being swallowed.
+                if let Some(settled) = pending_snap.take() {
+                    baseline = settled;
+                }
+                pending_since = None;
+
                 match sync_outcome {
                     Ok((changed, mutated_ids)) => {
                         let mut kv_evicted = 0usize;
@@ -315,13 +323,13 @@ pub fn spawn_repo_watcher(
                                 }
                             }
                         }
-                        stats_bg.sync_cycles.fetch_add(1, Ordering::SeqCst);
                         stats_bg
                             .total_chunks_changed
                             .fetch_add(changed, Ordering::SeqCst);
                         stats_bg
                             .total_kv_invalidated
                             .fetch_add(kv_evicted, Ordering::SeqCst);
+                        stats_bg.sync_cycles.fetch_add(1, Ordering::SeqCst);
                         if changed > 0 || kv_evicted > 0 {
                             eprintln!(
                                 "[mindfall-watch] synced {} (chunks_changed={}, kv_invalidated={})",
@@ -339,9 +347,6 @@ pub fn spawn_repo_watcher(
                         }
                     }
                 }
-                baseline = snapshot_repo_fingerprint(&cfg.repo_root);
-                pending_snap = None;
-                pending_since = None;
             }
         })
         .map_err(|e| MindfallError::Validation(format!("failed to spawn repo watcher: {e}")))?;
