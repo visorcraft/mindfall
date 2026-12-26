@@ -7995,6 +7995,7 @@ mod tests {
             rank0_chunk_id: None,
             chunk_layout_unknown: false,
             constituent_memory_ids: Vec::new(),
+            captured_token_origin: None,
         }
     }
 

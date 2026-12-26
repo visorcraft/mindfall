@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1152,6 +1152,450 @@ fn validate_mongrel_kv_layout(bytes: &[u8], check_finite: bool) -> Result<Mongre
     }
 }
 
+/// Zero-copy borrowed view of one layer inside a validated `MongrelKV` v2 binary payload.
+struct MongrelKvV2LayerView<'a> {
+    layer_id: u16,
+    head_dim: u16,
+    quant: KvQuantKind,
+    k_data: &'a [u8],
+    v_data: &'a [u8],
+    k_scales_f16: &'a [u8],
+    v_scales_f16: &'a [u8],
+}
+
+/// Zero-copy borrowed view of a validated `MongrelKV` v2 binary payload.
+struct MongrelKvV2WireView<'a> {
+    scope: MongrelKvScope,
+    n_kv_heads: u16,
+    n_tokens: u32,
+    layers: Vec<MongrelKvV2LayerView<'a>>,
+}
+
+/// Per-token `(data_bytes, scale_bytes)` stride for one K or V tensor in wire format.
+fn expected_tok_wire_strides(
+    quant: KvQuantKind,
+    n_kv_heads: u16,
+    head_dim: u16,
+) -> Result<(usize, usize)> {
+    let heads = n_kv_heads as usize;
+    let hd = head_dim as usize;
+    if heads == 0 || hd == 0 {
+        return Err(MindfallError::Validation(
+            "MongrelKV per-token stride requires positive n_kv_heads and head_dim".into(),
+        ));
+    }
+    let elems = heads.checked_mul(hd).ok_or_else(|| {
+        MindfallError::Validation("MongrelKV per-token element count overflow".into())
+    })?;
+    match quant {
+        KvQuantKind::Bf16 => {
+            let data = elems.checked_mul(2).ok_or_else(|| {
+                MindfallError::Validation("MongrelKV bf16 per-token stride overflow".into())
+            })?;
+            Ok((data, 0))
+        }
+        KvQuantKind::Int8Group32 | KvQuantKind::Int4Group32 => {
+            if !hd.is_multiple_of(32) {
+                return Err(MindfallError::Validation(format!(
+                    "MongrelKV {} head_dim ({hd}) must be divisible by group_size=32",
+                    quant.as_str()
+                )));
+            }
+            let groups = elems / 32;
+            let scales = groups.checked_mul(2).ok_or_else(|| {
+                MindfallError::Validation("MongrelKV scale per-token stride overflow".into())
+            })?;
+            let data = if quant == KvQuantKind::Int8Group32 {
+                elems
+            } else {
+                elems / 2
+            };
+            Ok((data, scales))
+        }
+    }
+}
+
+/// Parse and strictly validate a `MongrelKV` v2 payload into zero-copy borrowed layer slices.
+fn parse_mongrel_kv_v2_wire_view(bytes: &[u8]) -> Result<MongrelKvV2WireView<'_>> {
+    if bytes.len() > MAX_MONGREL_KV_BLOB_BYTES {
+        return Err(MindfallError::Validation(format!(
+            "MongrelKV blob length {} exceeds limit {MAX_MONGREL_KV_BLOB_BYTES}",
+            bytes.len()
+        )));
+    }
+    if bytes.len() < MONGREL_KV_HEADER_BYTES {
+        return Err(MindfallError::Validation(format!(
+            "MongrelKV blob truncated: {} bytes < {MONGREL_KV_HEADER_BYTES}-byte header",
+            bytes.len()
+        )));
+    }
+    if &bytes[0..4] != MONGREL_KV_MAGIC {
+        return Err(MindfallError::Validation(
+            "MongrelKV magic mismatch (expected 'MongrelKV')".into(),
+        ));
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if version != MONGREL_KV_VERSION_V2 {
+        return Err(MindfallError::Validation(format!(
+            "expected MongrelKV v2 payload, got version {version}"
+        )));
+    }
+    let scope = scope_from_wire_id(bytes[6])?;
+    let quant_byte = bytes[7];
+    if quant_byte != MONGREL_KV_QUANT_MIXED_V2 {
+        return Err(MindfallError::Validation(format!(
+            "MongrelKV v2 header quant_id (0x{quant_byte:02x}) must be 0x{MONGREL_KV_QUANT_MIXED_V2:02x}"
+        )));
+    }
+    let group_size = u16::from_le_bytes([bytes[8], bytes[9]]);
+    if group_size != 0 {
+        return Err(MindfallError::Validation(format!(
+            "MongrelKV v2 header group_size ({group_size}) must be 0"
+        )));
+    }
+    let n_kv_heads = u16::from_le_bytes([bytes[10], bytes[11]]);
+    let n_tokens = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let n_layers = u16::from_le_bytes([bytes[16], bytes[17]]) as usize;
+    let flags = u16::from_le_bytes([bytes[18], bytes[19]]);
+    if flags != 0 {
+        return Err(MindfallError::Validation(format!(
+            "unsupported non-zero MongrelKV flags 0x{flags:04x}"
+        )));
+    }
+    if n_tokens == 0 {
+        return Err(MindfallError::Validation(
+            "MongrelKV n_tokens must be >= 1".into(),
+        ));
+    }
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    if n_kv_heads as usize != geom.local_nkv || n_kv_heads as usize != geom.global_nkv {
+        return Err(MindfallError::Validation(format!(
+            "MongrelKV n_kv_heads ({n_kv_heads}) does not match Bolt E4B ({})",
+            geom.local_nkv
+        )));
+    }
+    let expected_layers = scope.layer_ids();
+    if n_layers != expected_layers.len() {
+        return Err(MindfallError::Validation(format!(
+            "MongrelKV header n_layers ({n_layers}) != expected {} for scope {}",
+            expected_layers.len(),
+            scope.as_str()
+        )));
+    }
+
+    let take_slice = |cursor: &mut usize, len: usize, label: &str| -> Result<&[u8]> {
+        let start = *cursor;
+        let end = start.checked_add(len).ok_or_else(|| {
+            MindfallError::Validation("MongrelKV v2 slice offset overflow".into())
+        })?;
+        if end > bytes.len() {
+            return Err(MindfallError::Validation(format!(
+                "MongrelKV v2 truncated {label}: need {len} bytes at offset {start}"
+            )));
+        }
+        *cursor = end;
+        Ok(&bytes[start..end])
+    };
+
+    let mut pos = MONGREL_KV_HEADER_BYTES;
+    let mut layers = Vec::with_capacity(n_layers);
+    for (idx, &exp_id) in expected_layers.iter().enumerate() {
+        let desc_end = pos
+            .checked_add(MONGREL_KV_V2_LAYER_DESC_BYTES)
+            .ok_or_else(|| MindfallError::Validation("MongrelKV v2 offset overflow".into()))?;
+        if desc_end > bytes.len() {
+            return Err(MindfallError::Validation(
+                "MongrelKV v2 truncated layer descriptor".into(),
+            ));
+        }
+        let d = &bytes[pos..desc_end];
+        let layer_id = u16::from_le_bytes([d[0], d[1]]);
+        if layer_id != exp_id {
+            return Err(MindfallError::Validation(format!(
+                "MongrelKV v2 layer[{idx}] id ({layer_id}) does not match expected {exp_id} for scope {}",
+                scope.as_str()
+            )));
+        }
+        let exp_global = MongrelKvScope::is_global_layer(exp_id);
+        let head_dim = u16::from_le_bytes([d[2], d[3]]);
+        let exp_head_dim = if exp_global {
+            geom.global_head_dim
+        } else {
+            geom.local_head_dim
+        } as u16;
+        if head_dim != exp_head_dim {
+            return Err(MindfallError::Validation(format!(
+                "MongrelKV v2 layer {exp_id} head_dim ({head_dim}) does not match expected {exp_head_dim}"
+            )));
+        }
+        let lq = KvQuantKind::from_v2_u8(d[4]).ok_or_else(|| {
+            MindfallError::Validation(format!(
+                "MongrelKV v2 layer {layer_id} invalid layer_quant_id {}",
+                d[4]
+            ))
+        })?;
+        if d[5] != lq.group_size() as u8 || d[6] != 0 || d[7] != 0 {
+            return Err(MindfallError::Validation(format!(
+                "MongrelKV v2 layer {layer_id} invalid descriptor metadata"
+            )));
+        }
+        let k_len = u32::from_le_bytes([d[8], d[9], d[10], d[11]]) as usize;
+        let v_len = u32::from_le_bytes([d[12], d[13], d[14], d[15]]) as usize;
+        let ks_len = u32::from_le_bytes([d[16], d[17], d[18], d[19]]) as usize;
+        let vs_len = u32::from_le_bytes([d[20], d[21], d[22], d[23]]) as usize;
+        let (exp_data_len, exp_scales_len) =
+            expected_layer_lengths(lq, n_tokens, n_kv_heads, head_dim)?;
+        if k_len != exp_data_len
+            || v_len != exp_data_len
+            || ks_len != exp_scales_len
+            || vs_len != exp_scales_len
+        {
+            return Err(MindfallError::Validation(format!(
+                "MongrelKV v2 layer {exp_id} byte length mismatch against expected ({exp_data_len}/{exp_scales_len})"
+            )));
+        }
+        pos = desc_end;
+        let k_data = take_slice(&mut pos, k_len, "k_data")?;
+        let v_data = take_slice(&mut pos, v_len, "v_data")?;
+        let k_scales_f16 = take_slice(&mut pos, ks_len, "k_scales_f16")?;
+        let v_scales_f16 = take_slice(&mut pos, vs_len, "v_scales_f16")?;
+        layers.push(MongrelKvV2LayerView {
+            layer_id,
+            head_dim,
+            quant: lq,
+            k_data,
+            v_data,
+            k_scales_f16,
+            v_scales_f16,
+        });
+    }
+    if pos != bytes.len() {
+        return Err(MindfallError::Validation(format!(
+            "MongrelKV v2 trailing bytes after payload: {} unexpected byte(s)",
+            bytes.len() - pos
+        )));
+    }
+    Ok(MongrelKvV2WireView {
+        scope,
+        n_kv_heads,
+        n_tokens,
+        layers,
+    })
+}
+
+/// Stream one page's retained `[strip_tokens..n_tokens)` K wire payload into pre-sized
+/// `(dst_k_data, dst_k_scales)` output slices, copying non-rotary K groups verbatim
+/// (75% of K on Bolt) and dequantizing/rotating/requantizing ONLY rotary groups when
+/// `delta_pos != 0 && rope_dim > 0`.
+#[allow(clippy::too_many_arguments)]
+fn write_rebased_k_wire_into(
+    src_k_data: &[u8],
+    src_k_scales: &[u8],
+    strip_tokens: u32,
+    n_tokens: u32,
+    n_kv_heads: u16,
+    head_dim: u16,
+    quant: KvQuantKind,
+    delta_pos: i128,
+    rope_dim: usize,
+    rope_base: f64,
+    dst_k_data: &mut [u8],
+    dst_k_scales: &mut [u8],
+    head_buf: &mut [f32],
+    rope_rebase_ms: &mut f64,
+) -> Result<()> {
+    let (tok_d, tok_s) = expected_tok_wire_strides(quant, n_kv_heads, head_dim)?;
+    let strip = strip_tokens as usize;
+    let total = n_tokens as usize;
+    let retained_tokens = total.checked_sub(strip).ok_or_else(|| {
+        MindfallError::Validation("compose_superpage strip_prefix_tokens exceeds n_tokens".into())
+    })?;
+    let d_start = strip * tok_d;
+    let d_end = total * tok_d;
+    let s_start = strip * tok_s;
+    let s_end = total * tok_s;
+    let src_d = &src_k_data[d_start..d_end];
+    let src_s = &src_k_scales[s_start..s_end];
+    if dst_k_data.len() != src_d.len() || dst_k_scales.len() != src_s.len() {
+        return Err(MindfallError::Validation(
+            "compose_superpage internal K wire slice length mismatch".into(),
+        ));
+    }
+
+    // Copy 100% of retained K bytes verbatim first; non-rotary dimensions remain byte-identical!
+    dst_k_data.copy_from_slice(src_d);
+    dst_k_scales.copy_from_slice(src_s);
+
+    match quant {
+        KvQuantKind::Bf16 => validate_bf16_slice_finite(dst_k_data, "k_data")?,
+        KvQuantKind::Int8Group32 | KvQuantKind::Int4Group32 => {
+            validate_f16_scales_finite(dst_k_scales, "k_scales_f16")?;
+        }
+    }
+
+    if delta_pos == 0 || rope_dim == 0 {
+        return Ok(());
+    }
+
+    let t0 = std::time::Instant::now();
+    let hd = head_dim as usize;
+    let table = PartialRopeDeltaTable::new(delta_pos, hd, rope_dim, rope_base)?;
+    let half = hd / 2;
+    let pairs = table.cos.len();
+    let total_heads = retained_tokens
+        .checked_mul(n_kv_heads as usize)
+        .ok_or_else(|| MindfallError::Validation("compose_superpage head count overflow".into()))?;
+
+    match quant {
+        KvQuantKind::Bf16 => {
+            let head_bytes = hd * 2;
+            for head_slice in dst_k_data.chunks_exact_mut(head_bytes) {
+                for j in 0..pairs {
+                    let i0 = j * 2;
+                    let i1 = (j + half) * 2;
+                    let x0 = bf16_to_f32(u16::from_le_bytes([head_slice[i0], head_slice[i0 + 1]]))
+                        as f64;
+                    let x1 = bf16_to_f32(u16::from_le_bytes([head_slice[i1], head_slice[i1 + 1]]))
+                        as f64;
+                    let y0 = (x0 * table.cos[j] - x1 * table.sin[j]) as f32;
+                    let y1 = (x0 * table.sin[j] + x1 * table.cos[j]) as f32;
+                    if !y0.is_finite() || !y1.is_finite() {
+                        return Err(MindfallError::Validation(
+                            "compose_superpage non-finite BF16 K after RoPE rebase".into(),
+                        ));
+                    }
+                    let b0 = f32_to_bf16(y0).to_le_bytes();
+                    let b1 = f32_to_bf16(y1).to_le_bytes();
+                    head_slice[i0] = b0[0];
+                    head_slice[i0 + 1] = b0[1];
+                    head_slice[i1] = b1[0];
+                    head_slice[i1 + 1] = b1[1];
+                }
+            }
+        }
+        KvQuantKind::Int8Group32 | KvQuantKind::Int4Group32 => {
+            let groups_per_head = hd / 32;
+            let bpg = if quant == KvQuantKind::Int8Group32 {
+                32usize
+            } else {
+                16usize
+            };
+            let qmax = if quant == KvQuantKind::Int8Group32 {
+                127.0f32
+            } else {
+                7.0f32
+            };
+            // Only groups intersecting [0..pairs) or [half..half+pairs) are touched.
+            // On Bolt (hd=512, half=256, rope_dim=128 -> pairs=64), this is strictly
+            // groups [0, 1, 8, 9] (25% of K); groups [2..7, 10..15] stay byte-identical.
+            let mut rotary_groups = Vec::with_capacity(groups_per_head);
+            for g in 0..groups_per_head {
+                let g_lo = g * 32;
+                let g_hi = g_lo + 32;
+                let hits_lo = g_lo < pairs;
+                let hits_hi = g_hi > half && g_lo < half + pairs;
+                if hits_lo || hits_hi {
+                    rotary_groups.push(g);
+                }
+            }
+            if head_buf.len() < hd {
+                return Err(MindfallError::Validation(
+                    "compose_superpage internal head_buf too small".into(),
+                ));
+            }
+            let head_d_stride = groups_per_head * bpg;
+            let head_s_stride = groups_per_head * 2;
+            for hi in 0..total_heads {
+                let hd_data = &mut dst_k_data[hi * head_d_stride..(hi + 1) * head_d_stride];
+                let hd_scales = &mut dst_k_scales[hi * head_s_stride..(hi + 1) * head_s_stride];
+
+                // 1. Dequantize ONLY rotary groups into reusable 2 KiB head_buf.
+                for &g in &rotary_groups {
+                    let s_bits = u16::from_le_bytes([hd_scales[g * 2], hd_scales[g * 2 + 1]]);
+                    let s = f16_to_f32(s_bits);
+                    if !s.is_finite() {
+                        return Err(MindfallError::Validation(
+                            "compose_superpage non-finite FP16 scale in rotary K group".into(),
+                        ));
+                    }
+                    let base = g * 32;
+                    let g_data = &hd_data[g * bpg..(g + 1) * bpg];
+                    if quant == KvQuantKind::Int8Group32 {
+                        for k in 0..32 {
+                            head_buf[base + k] = (g_data[k] as i8 as f32) * s;
+                        }
+                    } else {
+                        for k in 0..16 {
+                            let byte = g_data[k];
+                            let lo = (((byte & 0x0F) << 4) as i8) >> 4;
+                            let hi_nib = (byte as i8) >> 4;
+                            head_buf[base + k * 2] = (lo as f32) * s;
+                            head_buf[base + k * 2 + 1] = (hi_nib as f32) * s;
+                        }
+                    }
+                }
+
+                // 2. Apply exact FP64 split-half delta rotation to [0..pairs) <-> [half..half+pairs).
+                for j in 0..pairs {
+                    let x0 = head_buf[j] as f64;
+                    let x1 = head_buf[j + half] as f64;
+                    let y0 = (x0 * table.cos[j] - x1 * table.sin[j]) as f32;
+                    let y1 = (x0 * table.sin[j] + x1 * table.cos[j]) as f32;
+                    if !y0.is_finite() || !y1.is_finite() {
+                        return Err(MindfallError::Validation(
+                            "compose_superpage non-finite K after RoPE rebase".into(),
+                        ));
+                    }
+                    head_buf[j] = y0;
+                    head_buf[j + half] = y1;
+                }
+
+                // 3. Re-quantize ONLY rotary groups back into wire slice (bit-exact with quantize_tensor_to_mongrel_kv).
+                for &g in &rotary_groups {
+                    let grp = &head_buf[g * 32..(g + 1) * 32];
+                    let mut amax = 0.0f32;
+                    for &x in grp {
+                        if !x.is_finite() {
+                            return Err(MindfallError::Validation(
+                                "compose_superpage non-finite K in rotary group".into(),
+                            ));
+                        }
+                        amax = amax.max(x.abs());
+                    }
+                    let raw_scale = if amax > 0.0 { amax / qmax } else { 1.0 };
+                    let s_bits = f32_to_f16(raw_scale);
+                    let s_eff_raw = f16_to_f32(s_bits);
+                    if !s_eff_raw.is_finite() {
+                        return Err(MindfallError::Validation(format!(
+                            "compose_superpage rotary K scale overflowed FP16 (amax={amax})"
+                        )));
+                    }
+                    let s_le = s_bits.to_le_bytes();
+                    hd_scales[g * 2] = s_le[0];
+                    hd_scales[g * 2 + 1] = s_le[1];
+                    let s_eff = if s_eff_raw > 0.0 { s_eff_raw } else { 1.0 };
+                    let g_data = &mut hd_data[g * bpg..(g + 1) * bpg];
+                    if quant == KvQuantKind::Int8Group32 {
+                        for k in 0..32 {
+                            let q = (grp[k] / s_eff).round_ties_even().clamp(-127.0, 127.0) as i8;
+                            g_data[k] = q as u8;
+                        }
+                    } else {
+                        for k in 0..16 {
+                            let q0 = (grp[k * 2] / s_eff).round_ties_even().clamp(-8.0, 7.0) as i8;
+                            let q1 =
+                                (grp[k * 2 + 1] / s_eff).round_ties_even().clamp(-8.0, 7.0) as i8;
+                            g_data[k] = ((q0 as u8) & 0x0F) | (((q1 as u8) & 0x0F) << 4);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    *rope_rebase_ms += t0.elapsed().as_secs_f64() * 1000.0;
+    Ok(())
+}
+
 /// Per-page summary returned by `MemoryPageStore::inspect_all_pages`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageInspectionEntry {
@@ -1860,6 +2304,12 @@ pub struct MemoryPageManifest {
     /// Skipped when empty so frozen Bolt manifest canonical bytes / HMAC are unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constituent_memory_ids: Vec<i64>,
+    /// Optional original capture position (`P_i`) of the first retained token in this page
+    /// (for pages whose leading BOS/system/framing prefix of length `P_i` was stripped).
+    /// `None` / `Some(0)` means retained token 0 was captured at position 0.
+    /// Skipped when absent so frozen Bolt manifest canonical bytes / HMAC are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_token_origin: Option<u32>,
 }
 
 impl MemoryPageManifest {
@@ -3588,17 +4038,296 @@ impl MemoryPageStore {
         Ok(meta)
     }
 
-    /// Validate and inspect `{page_ref}.lat` header metadata along with its exact serialized length.
+    /// Validate and inspect `{page_ref}.lat` header metadata along with its exact serialized length
+    /// using header/descriptor seeks only (never reading multi-MiB K/V payloads from disk).
     pub fn inspect_latent_metadata_with_len(
         &self,
         page_ref: &str,
     ) -> Result<(MongrelKvMetadata, usize)> {
         validate_safe_ref(page_ref)?;
         let lat_path = self.root.join(format!("{page_ref}.lat"));
-        let lat_bytes = read_bounded_file(&lat_path, MAX_MONGREL_KV_BLOB_BYTES)?;
-        let len = lat_bytes.len();
-        let meta = inspect_mongrel_kv_metadata(&lat_bytes)?;
-        Ok((meta, len))
+        let mut file = fs::File::open(&lat_path)
+            .map_err(|e| MindfallError::Runtime(format!("open {}: {e}", lat_path.display())))?;
+        let file_len_u64 = file
+            .metadata()
+            .map_err(|e| MindfallError::Runtime(format!("stat {}: {e}", lat_path.display())))?
+            .len();
+        let file_len = usize::try_from(file_len_u64).map_err(|_| {
+            MindfallError::Validation(format!(
+                "MongrelKV blob length {file_len_u64} exceeds platform usize"
+            ))
+        })?;
+        if file_len > MAX_MONGREL_KV_BLOB_BYTES {
+            return Err(MindfallError::Validation(format!(
+                "MongrelKV blob length {file_len} exceeds limit {MAX_MONGREL_KV_BLOB_BYTES}"
+            )));
+        }
+        if file_len < MONGREL_KV_HEADER_BYTES {
+            return Err(MindfallError::Validation(format!(
+                "MongrelKV blob truncated: {file_len} bytes < {MONGREL_KV_HEADER_BYTES}-byte header"
+            )));
+        }
+        let mut hdr = [0u8; MONGREL_KV_HEADER_BYTES];
+        file.read_exact(&mut hdr)
+            .map_err(|e| MindfallError::Runtime(format!("read {}: {e}", lat_path.display())))?;
+        if &hdr[0..4] != MONGREL_KV_MAGIC {
+            return Err(MindfallError::Validation(
+                "MongrelKV magic mismatch (expected 'MongrelKV')".into(),
+            ));
+        }
+        let version = u16::from_le_bytes([hdr[4], hdr[5]]);
+        let scope = scope_from_wire_id(hdr[6])?;
+        let quant_byte = hdr[7];
+        let group_size = u16::from_le_bytes([hdr[8], hdr[9]]);
+        let n_kv_heads = u16::from_le_bytes([hdr[10], hdr[11]]);
+        let n_tokens = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+        let n_layers = u16::from_le_bytes([hdr[16], hdr[17]]) as usize;
+        let flags = u16::from_le_bytes([hdr[18], hdr[19]]);
+        if flags != 0 {
+            return Err(MindfallError::Validation(format!(
+                "unsupported non-zero MongrelKV flags 0x{flags:04x}"
+            )));
+        }
+        if n_tokens == 0 {
+            return Err(MindfallError::Validation(
+                "MongrelKV n_tokens must be >= 1".into(),
+            ));
+        }
+        let geom = BoltKvGeometry::nemotron_bolt_e4b();
+        if n_kv_heads as usize != geom.local_nkv || n_kv_heads as usize != geom.global_nkv {
+            return Err(MindfallError::Validation(format!(
+                "MongrelKV n_kv_heads ({n_kv_heads}) does not match Bolt E4B ({})",
+                geom.local_nkv
+            )));
+        }
+        let expected_layers = scope.layer_ids();
+        if n_layers != expected_layers.len() {
+            return Err(MindfallError::Validation(format!(
+                "MongrelKV header n_layers ({n_layers}) != expected {} for scope {}",
+                expected_layers.len(),
+                scope.as_str()
+            )));
+        }
+
+        let mut pos = MONGREL_KV_HEADER_BYTES;
+        let skip_bytes = |f: &mut fs::File, cursor: &mut usize, len: usize| -> Result<()> {
+            let end = cursor
+                .checked_add(len)
+                .ok_or_else(|| MindfallError::Validation("MongrelKV offset overflow".into()))?;
+            if end > file_len {
+                return Err(MindfallError::Validation(format!(
+                    "MongrelKV truncated payload: need {len} bytes at offset {}",
+                    *cursor
+                )));
+            }
+            let delta = i64::try_from(len)
+                .map_err(|_| MindfallError::Validation("MongrelKV seek overflow".into()))?;
+            f.seek(SeekFrom::Current(delta))
+                .map_err(|e| MindfallError::Runtime(format!("seek {}: {e}", lat_path.display())))?;
+            *cursor = end;
+            Ok(())
+        };
+
+        let meta = match version {
+            MONGREL_KV_VERSION => {
+                let quant = KvQuantKind::from_u8(quant_byte).ok_or_else(|| {
+                    MindfallError::Validation(format!("unknown MongrelKV quant_id {quant_byte}"))
+                })?;
+                if group_size != quant.group_size() {
+                    return Err(MindfallError::Validation(format!(
+                        "MongrelKV group_size ({group_size}) != expected {} for {}",
+                        quant.group_size(),
+                        quant.as_str()
+                    )));
+                }
+                let mut layer_quants = Vec::with_capacity(n_layers);
+                for (idx, &exp_id) in expected_layers.iter().enumerate() {
+                    let desc_end =
+                        pos.checked_add(MONGREL_KV_LAYER_DESC_BYTES)
+                            .ok_or_else(|| {
+                                MindfallError::Validation("MongrelKV offset overflow".into())
+                            })?;
+                    if desc_end > file_len {
+                        return Err(MindfallError::Validation(
+                            "MongrelKV truncated layer descriptor".into(),
+                        ));
+                    }
+                    let mut d = [0u8; MONGREL_KV_LAYER_DESC_BYTES];
+                    file.read_exact(&mut d).map_err(|e| {
+                        MindfallError::Runtime(format!("read {}: {e}", lat_path.display()))
+                    })?;
+                    pos = desc_end;
+                    let layer_id = u16::from_le_bytes([d[0], d[1]]);
+                    if layer_id != exp_id {
+                        return Err(MindfallError::Validation(format!(
+                            "MongrelKV layer[{idx}] id ({layer_id}) does not match expected {exp_id} for scope {}",
+                            scope.as_str()
+                        )));
+                    }
+                    let exp_global = MongrelKvScope::is_global_layer(exp_id);
+                    let head_dim = u16::from_le_bytes([d[2], d[3]]);
+                    let exp_head_dim = if exp_global {
+                        geom.global_head_dim
+                    } else {
+                        geom.local_head_dim
+                    } as u16;
+                    if head_dim != exp_head_dim {
+                        return Err(MindfallError::Validation(format!(
+                            "MongrelKV layer {exp_id} head_dim ({head_dim}) does not match expected {exp_head_dim}"
+                        )));
+                    }
+                    let is_global_byte = d[4];
+                    if is_global_byte > 1 || (is_global_byte == 1) != exp_global || d[5] != 0 {
+                        return Err(MindfallError::Validation(format!(
+                            "MongrelKV layer {exp_id} invalid v1 descriptor flags"
+                        )));
+                    }
+                    let k_len = u32::from_le_bytes([d[6], d[7], d[8], d[9]]) as usize;
+                    let v_len = u32::from_le_bytes([d[10], d[11], d[12], d[13]]) as usize;
+                    let ks_len = u32::from_le_bytes([d[14], d[15], d[16], d[17]]) as usize;
+                    let vs_len = u32::from_le_bytes([d[18], d[19], d[20], d[21]]) as usize;
+                    let (exp_data_len, exp_scales_len) =
+                        expected_layer_lengths(quant, n_tokens, n_kv_heads, head_dim)?;
+                    if k_len != exp_data_len
+                        || v_len != exp_data_len
+                        || ks_len != exp_scales_len
+                        || vs_len != exp_scales_len
+                    {
+                        return Err(MindfallError::Validation(format!(
+                            "MongrelKV layer {exp_id} byte length mismatch"
+                        )));
+                    }
+                    let payload_skip = k_len
+                        .checked_add(v_len)
+                        .and_then(|s| s.checked_add(ks_len))
+                        .and_then(|s| s.checked_add(vs_len))
+                        .ok_or_else(|| {
+                            MindfallError::Validation("MongrelKV payload length overflow".into())
+                        })?;
+                    skip_bytes(&mut file, &mut pos, payload_skip)?;
+                    layer_quants.push((layer_id, quant));
+                }
+                if pos != file_len {
+                    return Err(MindfallError::Validation(format!(
+                        "MongrelKV trailing bytes after payload: {} unexpected byte(s)",
+                        file_len - pos
+                    )));
+                }
+                MongrelKvMetadata {
+                    version,
+                    is_mixed_v2: false,
+                    scope,
+                    quant,
+                    group_size,
+                    n_tokens,
+                    n_kv_heads,
+                    n_layers,
+                    layer_quants,
+                }
+            }
+            MONGREL_KV_VERSION_V2 => {
+                if quant_byte != MONGREL_KV_QUANT_MIXED_V2 || group_size != 0 {
+                    return Err(MindfallError::Validation(
+                        "MongrelKV v2 header quant_id/group_size invalid".into(),
+                    ));
+                }
+                let mut layer_quants = Vec::with_capacity(n_layers);
+                for (idx, &exp_id) in expected_layers.iter().enumerate() {
+                    let desc_end =
+                        pos.checked_add(MONGREL_KV_V2_LAYER_DESC_BYTES)
+                            .ok_or_else(|| {
+                                MindfallError::Validation("MongrelKV v2 offset overflow".into())
+                            })?;
+                    if desc_end > file_len {
+                        return Err(MindfallError::Validation(
+                            "MongrelKV v2 truncated layer descriptor".into(),
+                        ));
+                    }
+                    let mut d = [0u8; MONGREL_KV_V2_LAYER_DESC_BYTES];
+                    file.read_exact(&mut d).map_err(|e| {
+                        MindfallError::Runtime(format!("read {}: {e}", lat_path.display()))
+                    })?;
+                    pos = desc_end;
+                    let layer_id = u16::from_le_bytes([d[0], d[1]]);
+                    if layer_id != exp_id {
+                        return Err(MindfallError::Validation(format!(
+                            "MongrelKV v2 layer[{idx}] id ({layer_id}) does not match expected {exp_id} for scope {}",
+                            scope.as_str()
+                        )));
+                    }
+                    let exp_global = MongrelKvScope::is_global_layer(exp_id);
+                    let head_dim = u16::from_le_bytes([d[2], d[3]]);
+                    let exp_head_dim = if exp_global {
+                        geom.global_head_dim
+                    } else {
+                        geom.local_head_dim
+                    } as u16;
+                    if head_dim != exp_head_dim {
+                        return Err(MindfallError::Validation(format!(
+                            "MongrelKV v2 layer {exp_id} head_dim ({head_dim}) does not match expected {exp_head_dim}"
+                        )));
+                    }
+                    let lq = KvQuantKind::from_v2_u8(d[4]).ok_or_else(|| {
+                        MindfallError::Validation(format!(
+                            "MongrelKV v2 layer {layer_id} invalid layer_quant_id {}",
+                            d[4]
+                        ))
+                    })?;
+                    if d[5] != lq.group_size() as u8 || d[6] != 0 || d[7] != 0 {
+                        return Err(MindfallError::Validation(format!(
+                            "MongrelKV v2 layer {layer_id} invalid descriptor metadata"
+                        )));
+                    }
+                    let k_len = u32::from_le_bytes([d[8], d[9], d[10], d[11]]) as usize;
+                    let v_len = u32::from_le_bytes([d[12], d[13], d[14], d[15]]) as usize;
+                    let ks_len = u32::from_le_bytes([d[16], d[17], d[18], d[19]]) as usize;
+                    let vs_len = u32::from_le_bytes([d[20], d[21], d[22], d[23]]) as usize;
+                    let (exp_data_len, exp_scales_len) =
+                        expected_layer_lengths(lq, n_tokens, n_kv_heads, head_dim)?;
+                    if k_len != exp_data_len
+                        || v_len != exp_data_len
+                        || ks_len != exp_scales_len
+                        || vs_len != exp_scales_len
+                    {
+                        return Err(MindfallError::Validation(format!(
+                            "MongrelKV v2 layer {exp_id} byte length mismatch"
+                        )));
+                    }
+                    let payload_skip = k_len
+                        .checked_add(v_len)
+                        .and_then(|s| s.checked_add(ks_len))
+                        .and_then(|s| s.checked_add(vs_len))
+                        .ok_or_else(|| {
+                            MindfallError::Validation("MongrelKV v2 payload length overflow".into())
+                        })?;
+                    skip_bytes(&mut file, &mut pos, payload_skip)?;
+                    layer_quants.push((layer_id, lq));
+                }
+                if pos != file_len {
+                    return Err(MindfallError::Validation(format!(
+                        "MongrelKV v2 trailing bytes after payload: {} unexpected byte(s)",
+                        file_len - pos
+                    )));
+                }
+                MongrelKvMetadata {
+                    version,
+                    is_mixed_v2: true,
+                    scope,
+                    quant: KvQuantKind::Bf16,
+                    group_size: 0,
+                    n_tokens,
+                    n_kv_heads,
+                    n_layers,
+                    layer_quants,
+                }
+            }
+            other => {
+                return Err(MindfallError::Validation(format!(
+                    "unsupported MongrelKV version {other} (expected {MONGREL_KV_VERSION} or {MONGREL_KV_VERSION_V2})"
+                )));
+            }
+        };
+        Ok((meta, file_len))
     }
 
     /// Load a published page and fail closed on checksum or tokenizer/model mismatch (P4.3).
@@ -4522,6 +5251,35 @@ pub fn reconcile_store_kv_cache_invalidations(
 static NEXT_KV_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Provenance entry for one source memory page within a `PreparedKvPage`
+/// Sealed capture-contract identity bound to every `PreparedKvPage`.
+/// Composition requires identical capture contracts across all constituent pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KvCaptureContract {
+    pub model_fingerprint: String,
+    pub tokenizer_fingerprint: String,
+    pub adapter_fingerprint: Option<String>,
+    pub position_contract: String,
+    pub family: Option<String>,
+    pub separator: Option<String>,
+    pub system_prompt_sha256: Option<String>,
+    pub enable_thinking: Option<bool>,
+}
+
+impl KvCaptureContract {
+    pub fn from_manifest(manifest: &MemoryPageManifest) -> Self {
+        Self {
+            model_fingerprint: manifest.model_fingerprint.clone(),
+            tokenizer_fingerprint: manifest.tokenizer_fingerprint.clone(),
+            adapter_fingerprint: manifest.adapter_fingerprint.clone(),
+            position_contract: manifest.position_contract.clone(),
+            family: manifest.family.clone(),
+            separator: manifest.separator.clone(),
+            system_prompt_sha256: manifest.system_prompt_sha256.clone(),
+            enable_thinking: manifest.enable_thinking,
+        }
+    }
+}
+
 /// (single-page or RoPE-rebased multi-page superpage).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedKvPageSource {
@@ -4533,6 +5291,8 @@ pub struct PreparedKvPageSource {
     pub valid_to_ts: i64,
     pub token_start: u32,
     pub token_len: u32,
+    /// Number of leading prefix tokens stripped from this source during superpage composition.
+    pub stripped_prefix_tokens: u32,
 }
 
 /// Decoded, security-validated KV page ready for execution, sealed to its originating
@@ -4556,6 +5316,9 @@ pub struct PreparedKvPage {
     raw_mongrel_kv_sha256: String,
     cached_pos_offset: usize,
     pos_offset: usize,
+    captured_token_origin: u32,
+    capture_contract: KvCaptureContract,
+    is_superpage: bool,
     session_id: u64,
     memory_id: i64,
     tenant_id: i64,
@@ -4766,6 +5529,17 @@ impl PreparedKvPage {
     pub fn pos_offset(&self) -> usize {
         self.pos_offset
     }
+    /// Original capture position (`P_i`) of retained token 0 inside its source capture sequence.
+    pub fn captured_token_origin(&self) -> u32 {
+        self.captured_token_origin
+    }
+    /// Sealed capture-contract identity (model/tokenizer/adapter/position/template).
+    pub fn capture_contract(&self) -> &KvCaptureContract {
+        &self.capture_contract
+    }
+    pub fn is_superpage(&self) -> bool {
+        self.is_superpage
+    }
     /// Whether `layers_k_f32`/`layers_v_f32` have been eagerly decoded into FP32 tensors.
     /// `false` for wire-only prepared pages (`PagePrepareMode::WireOnly`) that keep Rust RSS
     /// bounded to the compressed wire payload.
@@ -4881,6 +5655,8 @@ struct CachedDecodedKv {
     tensors_materialized: bool,
     raw_mongrel_kv_bytes: Arc<Vec<u8>>,
     raw_mongrel_kv_sha256: String,
+    captured_token_origin: u32,
+    capture_contract: KvCaptureContract,
     manifest_chunk_spans: Vec<MongrelKvChunkSpan>,
     manifest_constituent_memory_ids: Vec<i64>,
     byte_token_map: Vec<(usize, usize)>,
@@ -4893,7 +5669,9 @@ struct CachedDecodedKv {
 
 impl CachedDecodedKv {
     fn matches_manifest_span_metadata(&self, manifest: &MemoryPageManifest) -> bool {
-        self.manifest_chunk_spans == manifest.chunk_spans
+        self.captured_token_origin == manifest.captured_token_origin.unwrap_or(0)
+            && self.capture_contract == KvCaptureContract::from_manifest(manifest)
+            && self.manifest_chunk_spans == manifest.chunk_spans
             && self.manifest_constituent_memory_ids == manifest.constituent_memory_ids
             && self.rank0_chunk_id == manifest.rank0_chunk_id
             && self.byte_token_map == manifest.byte_token_map
@@ -5895,7 +6673,7 @@ impl MongrelKvPageSession {
                 )));
             }
         }
-        if page.sources.len() == 1 {
+        if !page.is_superpage && page.sources.len() == 1 {
             let cached = self.decoded_cache.get(&page.prefix_key).ok_or_else(|| {
                 MindfallError::Authorization(format!(
                     "KV page {} evicted from session decoded cache",
@@ -5958,7 +6736,8 @@ impl MongrelKvPageSession {
                     || cached.repo_id != src.repo_id
                     || cached.valid_from_ts != src.valid_from_ts
                     || cached.valid_to_ts != src.valid_to_ts
-                    || cached.n_tokens != src.token_len
+                    || src.token_len.checked_add(src.stripped_prefix_tokens)
+                        != Some(cached.n_tokens)
                 {
                     return Err(MindfallError::Authorization(format!(
                         "KV superpage {} source {} no longer matches resident session cache entry",
@@ -5990,10 +6769,26 @@ impl MongrelKvPageSession {
     }
 
     /// Compose multiple authorized, global-only `MongrelKV` v2 pages from this session
-    /// into a single RoPE-rebased superpage without re-quantizing V tensors or page 0's K tensors.
+    /// into a single wire-only RoPE-rebased superpage without FP32 materialization,
+    /// copying 100% of V and all non-rotary K groups (75% of K on Bolt) verbatim.
     pub fn compose_superpage(
         &self,
         pages: &[PreparedKvPage],
+        max_total_tokens: u32,
+    ) -> Result<PreparedKvPage> {
+        let zeros = vec![0u32; pages.len()];
+        self.compose_superpage_with_strip(pages, &zeros, max_total_tokens)
+    }
+
+    /// Compose one or more authorized, global-only `MongrelKV` v2 pages with optional
+    /// per-page leading BOS/prefix stripping (`strip_prefix_tokens[i]`), applying exact
+    /// retained-origin RoPE rebasing `delta_i = O_i - (captured_token_origin_i + strip_i)`
+    /// in streaming wire-only mode (no FP32 output allocation; 75% non-rotary K + 100% V
+    /// copied verbatim byte-for-byte).
+    pub fn compose_superpage_with_strip(
+        &self,
+        pages: &[PreparedKvPage],
+        strip_prefix_tokens: &[u32],
         max_total_tokens: u32,
     ) -> Result<PreparedKvPage> {
         if pages.is_empty() {
@@ -6001,12 +6796,19 @@ impl MongrelKvPageSession {
                 "compose_superpage requires at least one page".into(),
             ));
         }
+        if strip_prefix_tokens.len() != pages.len() {
+            return Err(MindfallError::Validation(format!(
+                "compose_superpage strip_prefix_tokens len ({}) != pages len ({})",
+                strip_prefix_tokens.len(),
+                pages.len()
+            )));
+        }
         if max_total_tokens == 0 {
             return Err(MindfallError::Validation(
                 "compose_superpage max_total_tokens must be >= 1".into(),
             ));
         }
-        if pages.len() == 1 {
+        if pages.len() == 1 && strip_prefix_tokens[0] == 0 && pages[0].captured_token_origin == 0 {
             let p = &pages[0];
             if p.session_id != self.session_id || p.auth_generation != self.auth_generation {
                 return Err(MindfallError::Authorization(format!(
@@ -6035,13 +6837,23 @@ impl MongrelKvPageSession {
                 first.scope
             )));
         }
+        if first.capture_contract.model_fingerprint.is_empty()
+            || first.capture_contract.tokenizer_fingerprint.is_empty()
+            || first.capture_contract.position_contract.is_empty()
+        {
+            return Err(MindfallError::Validation(format!(
+                "KV page {} has incomplete capture contract (model/tokenizer/position_contract)",
+                first.page_ref
+            )));
+        }
 
-        let mut decoded_blobs: Vec<MongrelKvPageBlob> = Vec::with_capacity(pages.len());
-        let mut seen_memory_ids = HashSet::new();
+        let mut wire_views: Vec<MongrelKvV2WireView<'_>> = Vec::with_capacity(pages.len());
+        let mut seen_constituent_ids = HashSet::new();
         let mut total_tokens = 0u32;
-        let mut segments = Vec::new();
+        let mut segments = Vec::with_capacity(pages.len());
+        let mut retained_counts = Vec::with_capacity(pages.len());
 
-        for p in pages {
+        for (p, &strip_i) in pages.iter().zip(strip_prefix_tokens.iter()) {
             if p.session_id != self.session_id || p.auth_generation != self.auth_generation {
                 return Err(MindfallError::Authorization(format!(
                     "KV page {} does not belong to active MongrelKvPageSession generation",
@@ -6066,6 +6878,12 @@ impl MongrelKvPageSession {
                     p.page_ref, p.scope, first.scope
                 )));
             }
+            if p.capture_contract != first.capture_contract {
+                return Err(MindfallError::Validation(format!(
+                    "KV page {} capture contract mismatch against superpage base",
+                    p.page_ref
+                )));
+            }
             if p.cached_pos_offset != 0 || p.pos_offset != 0 {
                 return Err(MindfallError::Validation(format!(
                     "KV page {} has nonzero offset (cached={}, target={}); superpage requires origin 0",
@@ -6078,39 +6896,67 @@ impl MongrelKvPageSession {
                     p.page_ref
                 )));
             }
+            if strip_i >= p.n_tokens {
+                return Err(MindfallError::Validation(format!(
+                    "KV page {} strip_prefix_tokens ({strip_i}) must be < n_tokens ({})",
+                    p.page_ref, p.n_tokens
+                )));
+            }
             if p.sources.len() != p.source_prefix_keys.len() {
                 return Err(MindfallError::Validation(format!(
                     "KV page {} source provenance length mismatch",
                     p.page_ref
                 )));
             }
+            // Enforce disjoint complete constituent sets across pages (primary + sources +
+            // subordinate packed constituents), plus no duplicate source IDs within one page.
+            let mut page_source_ids = HashSet::new();
+            let mut page_all_ids = HashSet::new();
+            if p.memory_id > 0 {
+                page_all_ids.insert(p.memory_id);
+            }
             for src in &p.sources {
-                if !seen_memory_ids.insert(src.memory_id) {
+                if !page_source_ids.insert(src.memory_id) {
                     return Err(MindfallError::Validation(format!(
-                        "compose_superpage duplicate memory_id={} detected",
-                        src.memory_id
+                        "compose_superpage duplicate memory_id={} detected within page {}",
+                        src.memory_id, p.page_ref
+                    )));
+                }
+                if src.memory_id > 0 {
+                    page_all_ids.insert(src.memory_id);
+                }
+            }
+            for &cid in &p.constituent_memory_ids {
+                if cid > 0 {
+                    page_all_ids.insert(cid);
+                }
+            }
+            for cid in page_all_ids {
+                if !seen_constituent_ids.insert(cid) {
+                    return Err(MindfallError::Validation(format!(
+                        "compose_superpage duplicate memory_id={cid} detected across constituent sets"
                     )));
                 }
             }
-            let blob = decode_mongrel_kv_blob(p.raw_mongrel_kv_bytes())?;
-            if !blob.is_mixed_v2 {
+
+            let view = parse_mongrel_kv_v2_wire_view(p.raw_mongrel_kv_bytes())?;
+            if view.scope != p.scope || view.n_tokens != p.n_tokens {
                 return Err(MindfallError::Validation(format!(
-                    "KV page {} decoded payload is not MongrelKV v2",
+                    "KV page {} wire header mismatch against prepared metadata",
                     p.page_ref
                 )));
             }
-            if let Some(rb) = decoded_blobs.first() {
-                if blob.n_kv_heads != rb.n_kv_heads || blob.layers.len() != rb.layers.len() {
+            if let Some(rv) = wire_views.first() {
+                if view.n_kv_heads != rv.n_kv_heads || view.layers.len() != rv.layers.len() {
                     return Err(MindfallError::Validation(format!(
                         "KV page {} geometry mismatch against superpage base",
                         p.page_ref
                     )));
                 }
-                for (la, lb) in rb.layers.iter().zip(blob.layers.iter()) {
+                for (la, lb) in rv.layers.iter().zip(view.layers.iter()) {
                     if la.layer_id != lb.layer_id
                         || la.quant != lb.quant
                         || la.head_dim != lb.head_dim
-                        || la.is_global != lb.is_global
                     {
                         return Err(MindfallError::Validation(format!(
                             "KV page {} layer descriptor mismatch at layer {}",
@@ -6119,8 +6965,9 @@ impl MongrelKvPageSession {
                     }
                 }
             }
+            let retained_len = p.n_tokens - strip_i;
             let seg_start = total_tokens;
-            total_tokens = total_tokens.checked_add(p.n_tokens).ok_or_else(|| {
+            total_tokens = total_tokens.checked_add(retained_len).ok_or_else(|| {
                 MindfallError::Validation("compose_superpage total token overflow".into())
             })?;
             if total_tokens > max_total_tokens {
@@ -6134,106 +6981,92 @@ impl MongrelKvPageSession {
                     principal_id: first.tenant_id,
                 },
                 token_start: seg_start as usize,
-                token_len: p.n_tokens as usize,
+                token_len: retained_len as usize,
             });
-            decoded_blobs.push(blob);
+            retained_counts.push(retained_len);
+            wire_views.push(view);
         }
         validate_segmented_layout(&segments, first.tenant_id)?;
 
-        let n_layers = decoded_blobs[0].layers.len();
-        let n_kv_heads = decoded_blobs[0].n_kv_heads;
-        let geom = BoltKvGeometry::nemotron_bolt_e4b();
-        let global_indices: Vec<(usize, usize)> = (0..n_layers)
-            .map(|idx| (idx, geom.global_head_dim))
-            .collect();
+        // Pre-compute exact output wire size & enforce all caps BEFORE allocating any payload buffer.
+        let base_view = &wire_views[0];
+        let n_layers = base_view.layers.len();
+        let n_kv_heads = base_view.n_kv_heads;
+        let mut layer_out_lens: Vec<(usize, usize)> = Vec::with_capacity(n_layers);
+        let mut total_wire_bytes = MONGREL_KV_HEADER_BYTES;
+        let mut max_head_dim = 0usize;
+        for l in &base_view.layers {
+            let (exp_data_len, exp_scales_len) =
+                expected_layer_lengths(l.quant, total_tokens, n_kv_heads, l.head_dim)?;
+            let _ = u32::try_from(exp_data_len).map_err(|_| {
+                MindfallError::Validation("compose_superpage k/v layer length exceeds u32".into())
+            })?;
+            let _ = u32::try_from(exp_scales_len).map_err(|_| {
+                MindfallError::Validation("compose_superpage scale length exceeds u32".into())
+            })?;
+            total_wire_bytes = total_wire_bytes
+                .checked_add(MONGREL_KV_V2_LAYER_DESC_BYTES)
+                .and_then(|v| v.checked_add(exp_data_len))
+                .and_then(|v| v.checked_add(exp_data_len))
+                .and_then(|v| v.checked_add(exp_scales_len))
+                .and_then(|v| v.checked_add(exp_scales_len))
+                .ok_or_else(|| {
+                    MindfallError::Validation("compose_superpage wire size overflow".into())
+                })?;
+            max_head_dim = max_head_dim.max(l.head_dim as usize);
+            layer_out_lens.push((exp_data_len, exp_scales_len));
+        }
+        if total_wire_bytes > MAX_MONGREL_KV_BLOB_BYTES {
+            return Err(MindfallError::Validation(format!(
+                "compose_superpage blob size ({total_wire_bytes} B) exceeds MAX_MONGREL_KV_BLOB_BYTES ({MAX_MONGREL_KV_BLOB_BYTES} B)"
+            )));
+        }
+        if total_wire_bytes > self.max_decoded_cache_bytes {
+            return Err(MindfallError::Validation(format!(
+                "KV superpage wire size ({total_wire_bytes} B) exceeds session decoded cache cap ({} B)",
+                self.max_decoded_cache_bytes
+            )));
+        }
 
-        let mut out_layers: Vec<MongrelKvLayerBlob> = decoded_blobs[0]
-            .layers
-            .iter()
-            .map(|l| MongrelKvLayerBlob {
-                layer_id: l.layer_id,
-                head_dim: l.head_dim,
-                is_global: l.is_global,
-                quant: l.quant,
-                k_data: Vec::new(),
-                k_scales_f16: Vec::new(),
-                v_data: Vec::new(),
-                v_scales_f16: Vec::new(),
-            })
-            .collect();
-        let mut out_k_f32: Vec<Vec<f32>> = vec![Vec::new(); n_layers];
-        let mut out_v_f32: Vec<Vec<f32>> = vec![Vec::new(); n_layers];
+        // Validate source metadata, validity windows, and chunk spans before writing wire bytes.
         let mut out_sources = Vec::new();
         let mut out_source_pks = Vec::new();
         let mut out_constituent_ids = Vec::new();
         let mut out_chunk_spans = Vec::new();
         let mut token_offset = 0u32;
-        let mut rope_rebase_ms = 0.0f64;
         let mut min_policy_gen = u64::MAX;
         let mut max_valid_from = i64::MIN;
         let mut min_valid_to = i64::MAX;
+        let mut page_deltas: Vec<i128> = Vec::with_capacity(pages.len());
 
-        for (page, blob) in pages.iter().zip(decoded_blobs.iter()) {
-            let (page_k_f32, page_v_f32) = page.materialize_f32()?;
-            for li in 0..n_layers {
-                out_v_f32[li].extend_from_slice(&page_v_f32[li]);
-                out_layers[li]
-                    .v_data
-                    .extend_from_slice(&blob.layers[li].v_data);
-                out_layers[li]
-                    .v_scales_f16
-                    .extend_from_slice(&blob.layers[li].v_scales_f16);
-            }
-            if token_offset == 0 {
-                for li in 0..n_layers {
-                    out_k_f32[li].extend_from_slice(&page_k_f32[li]);
-                    out_layers[li]
-                        .k_data
-                        .extend_from_slice(&blob.layers[li].k_data);
-                    out_layers[li]
-                        .k_scales_f16
-                        .extend_from_slice(&blob.layers[li].k_scales_f16);
-                }
-            } else {
-                let mut k_rebased = (*page_k_f32).clone();
-                let t_rb0 = std::time::Instant::now();
-                let table = PartialRopeDeltaTable::new(
-                    token_offset as i128,
-                    geom.global_head_dim,
-                    self.rope_dim,
-                    self.rope_base,
-                )?;
-                table.apply_layers_in_place(&mut k_rebased, &global_indices)?;
-                rope_rebase_ms += t_rb0.elapsed().as_secs_f64() * 1000.0;
-                if k_rebased
-                    .iter()
-                    .any(|layer| layer.iter().any(|v| !v.is_finite()))
-                {
+        for ((page, &strip_i), &retained_len) in pages
+            .iter()
+            .zip(strip_prefix_tokens.iter())
+            .zip(retained_counts.iter())
+        {
+            // Exact retained-origin RoPE delta: delta_i = O_i - P_i, where P_i = origin_i + strip_i.
+            let origin_i = (page.captured_token_origin as i128) + (strip_i as i128);
+            let delta_i = (token_offset as i128) - origin_i;
+            page_deltas.push(delta_i);
+
+            for (src, src_pk) in page.sources.iter().zip(page.source_prefix_keys.iter()) {
+                let src_end = src.token_start.checked_add(src.token_len).ok_or_else(|| {
+                    MindfallError::Validation(
+                        "compose_superpage source token range overflow".into(),
+                    )
+                })?;
+                if src_end <= strip_i {
                     return Err(MindfallError::Validation(format!(
-                        "compose_superpage non-finite K after RoPE rebase for page {}",
-                        page.page_ref
+                        "compose_superpage strip_prefix_tokens ({strip_i}) erases source memory_id={} [{}, {})",
+                        src.memory_id, src.token_start, src_end
                     )));
                 }
-                for li in 0..n_layers {
-                    let lq = blob.layers[li].quant.ok_or_else(|| {
-                        MindfallError::Validation(format!(
-                            "compose_superpage missing layer quant at layer {}",
-                            blob.layers[li].layer_id
-                        ))
-                    })?;
-                    let (k_data, k_scales) = quantize_tensor_to_mongrel_kv(&k_rebased[li], lq)?;
-                    let k_dequant = dequantize_mongrel_kv_tensor_to_f32(
-                        &k_data,
-                        &k_scales,
-                        lq,
-                        k_rebased[li].len(),
-                    )?;
-                    out_layers[li].k_data.extend_from_slice(&k_data);
-                    out_layers[li].k_scales_f16.extend_from_slice(&k_scales);
-                    out_k_f32[li].extend_from_slice(&k_dequant);
-                }
-            }
-            for (src, src_pk) in page.sources.iter().zip(page.source_prefix_keys.iter()) {
+                let dropped_from_src = strip_i.saturating_sub(src.token_start);
+                let clipped_start = src.token_start.saturating_sub(strip_i);
+                let clipped_len = src.token_len - dropped_from_src;
+                let new_start = token_offset.checked_add(clipped_start).ok_or_else(|| {
+                    MindfallError::Validation("compose_superpage source start overflow".into())
+                })?;
                 out_sources.push(PreparedKvPageSource {
                     page_ref: src.page_ref.clone(),
                     memory_id: src.memory_id,
@@ -6241,8 +7074,11 @@ impl MongrelKvPageSession {
                     policy_generation: src.policy_generation,
                     valid_from_ts: src.valid_from_ts,
                     valid_to_ts: src.valid_to_ts,
-                    token_start: token_offset.saturating_add(src.token_start),
-                    token_len: src.token_len,
+                    token_start: new_start,
+                    token_len: clipped_len,
+                    stripped_prefix_tokens: src
+                        .stripped_prefix_tokens
+                        .saturating_add(dropped_from_src),
                 });
                 out_source_pks.push(src_pk.clone());
                 min_policy_gen = min_policy_gen.min(src.policy_generation);
@@ -6259,12 +7095,20 @@ impl MongrelKvPageSession {
             }
             if !page.chunk_spans.is_empty() {
                 for sp in &page.chunk_spans {
-                    let st = token_offset.checked_add(sp.start).ok_or_else(|| {
+                    if sp.end <= strip_i {
+                        return Err(MindfallError::Validation(format!(
+                            "compose_superpage strip_prefix_tokens ({strip_i}) erases chunk span '{}' [{}, {})",
+                            sp.id, sp.start, sp.end
+                        )));
+                    }
+                    let clipped_st = sp.start.saturating_sub(strip_i);
+                    let clipped_en = sp.end - strip_i;
+                    let st = token_offset.checked_add(clipped_st).ok_or_else(|| {
                         MindfallError::Validation(
                             "compose_superpage chunk span start overflow".into(),
                         )
                     })?;
-                    let en = token_offset.checked_add(sp.end).ok_or_else(|| {
+                    let en = token_offset.checked_add(clipped_en).ok_or_else(|| {
                         MindfallError::Validation(
                             "compose_superpage chunk span end overflow".into(),
                         )
@@ -6278,8 +7122,11 @@ impl MongrelKvPageSession {
             } else {
                 for src in &page.sources {
                     if src.memory_id >= 0 {
-                        let st = token_offset.saturating_add(src.token_start);
-                        let en = st.saturating_add(src.token_len);
+                        let src_end = src.token_start + src.token_len;
+                        let clipped_st = src.token_start.saturating_sub(strip_i);
+                        let clipped_en = src_end - strip_i;
+                        let st = token_offset.saturating_add(clipped_st);
+                        let en = token_offset.saturating_add(clipped_en);
                         out_chunk_spans.push(MongrelKvChunkSpan {
                             id: src.memory_id.to_string(),
                             start: st,
@@ -6288,62 +7135,136 @@ impl MongrelKvPageSession {
                     }
                 }
             }
-            token_offset = token_offset.saturating_add(page.n_tokens);
+            token_offset = token_offset.saturating_add(retained_len);
         }
         if !out_chunk_spans.is_empty() && out_chunk_spans.len() <= MAX_MONGREL_KV_ATTN_SCULPT_CHUNKS
         {
             validate_mongrel_kv_chunk_spans(&out_chunk_spans, total_tokens)?;
         }
-
         if max_valid_from > min_valid_to {
             return Err(MindfallError::Authorization(format!(
                 "compose_superpage disjoint validity windows ([{max_valid_from}, {min_valid_to}])"
             )));
         }
 
-        let out_blob = MongrelKvPageBlob {
-            scope: first.scope,
-            quant: decoded_blobs[0].quant,
-            group_size: 0,
-            n_tokens: total_tokens,
-            n_kv_heads,
-            is_mixed_v2: true,
-            layers: out_layers,
-        };
-        let out_raw = encode_mongrel_kv_blob_v2(&out_blob)?;
-        if out_raw.len() > MAX_MONGREL_KV_BLOB_BYTES {
-            return Err(MindfallError::Validation(format!(
-                "compose_superpage blob size ({} B) exceeds MAX_MONGREL_KV_BLOB_BYTES ({MAX_MONGREL_KV_BLOB_BYTES} B)",
-                out_raw.len()
-            )));
+        // Allocate ONE exact-sized wire buffer and stream every layer directly into it
+        // (zero intermediate MongrelKvPageBlob and zero FP32 K/V output buffers!).
+        let mut out_raw = vec![0u8; total_wire_bytes];
+        out_raw[0..4].copy_from_slice(MONGREL_KV_MAGIC);
+        out_raw[4..6].copy_from_slice(&MONGREL_KV_VERSION_V2.to_le_bytes());
+        out_raw[6] = scope_to_wire_id(first.scope);
+        out_raw[7] = MONGREL_KV_QUANT_MIXED_V2;
+        out_raw[8..10].copy_from_slice(&0u16.to_le_bytes());
+        out_raw[10..12].copy_from_slice(&n_kv_heads.to_le_bytes());
+        out_raw[12..16].copy_from_slice(&total_tokens.to_le_bytes());
+        out_raw[16..18].copy_from_slice(&(n_layers as u16).to_le_bytes());
+        out_raw[18..20].copy_from_slice(&0u16.to_le_bytes());
+
+        let mut cursor = MONGREL_KV_HEADER_BYTES;
+        let mut head_buf = vec![0.0f32; max_head_dim];
+        let mut rope_rebase_ms = 0.0f64;
+
+        for li in 0..n_layers {
+            let bl = &base_view.layers[li];
+            let (layer_data_len, layer_scales_len) = layer_out_lens[li];
+            let (tok_d, tok_s) = expected_tok_wire_strides(bl.quant, n_kv_heads, bl.head_dim)?;
+
+            let desc = &mut out_raw[cursor..cursor + MONGREL_KV_V2_LAYER_DESC_BYTES];
+            desc[0..2].copy_from_slice(&bl.layer_id.to_le_bytes());
+            desc[2..4].copy_from_slice(&bl.head_dim.to_le_bytes());
+            desc[4] = bl.quant.as_v2_u8();
+            desc[5] = bl.quant.group_size() as u8;
+            desc[6] = 0;
+            desc[7] = 0;
+            desc[8..12].copy_from_slice(&(layer_data_len as u32).to_le_bytes());
+            desc[12..16].copy_from_slice(&(layer_data_len as u32).to_le_bytes());
+            desc[16..20].copy_from_slice(&(layer_scales_len as u32).to_le_bytes());
+            desc[20..24].copy_from_slice(&(layer_scales_len as u32).to_le_bytes());
+            cursor += MONGREL_KV_V2_LAYER_DESC_BYTES;
+
+            let layer_payload_len = layer_data_len * 2 + layer_scales_len * 2;
+            let layer_slice = &mut out_raw[cursor..cursor + layer_payload_len];
+            let (dst_k_all, rest) = layer_slice.split_at_mut(layer_data_len);
+            let (dst_v_all, rest) = rest.split_at_mut(layer_data_len);
+            let (dst_ks_all, dst_vs_all) = rest.split_at_mut(layer_scales_len);
+
+            let mut d_off = 0usize;
+            let mut s_off = 0usize;
+            for (((view, &strip_i), &retained_len), &delta_i) in wire_views
+                .iter()
+                .zip(strip_prefix_tokens.iter())
+                .zip(retained_counts.iter())
+                .zip(page_deltas.iter())
+            {
+                let sl = &view.layers[li];
+                let d_bytes = (retained_len as usize) * tok_d;
+                let s_bytes = (retained_len as usize) * tok_s;
+                let src_d_lo = (strip_i as usize) * tok_d;
+                let src_d_hi = (view.n_tokens as usize) * tok_d;
+                let src_s_lo = (strip_i as usize) * tok_s;
+                let src_s_hi = (view.n_tokens as usize) * tok_s;
+
+                // V is copied 100% verbatim byte-for-byte (with wire finiteness validation).
+                let src_v = &sl.v_data[src_d_lo..src_d_hi];
+                let src_vs = &sl.v_scales_f16[src_s_lo..src_s_hi];
+                match sl.quant {
+                    KvQuantKind::Bf16 => validate_bf16_slice_finite(src_v, "v_data")?,
+                    KvQuantKind::Int8Group32 | KvQuantKind::Int4Group32 => {
+                        validate_f16_scales_finite(src_vs, "v_scales_f16")?;
+                    }
+                }
+                dst_v_all[d_off..d_off + d_bytes].copy_from_slice(src_v);
+                dst_vs_all[s_off..s_off + s_bytes].copy_from_slice(src_vs);
+
+                // K copies non-rotary groups verbatim and rotates ONLY rotary groups when delta_i != 0.
+                write_rebased_k_wire_into(
+                    sl.k_data,
+                    sl.k_scales_f16,
+                    strip_i,
+                    view.n_tokens,
+                    n_kv_heads,
+                    sl.head_dim,
+                    sl.quant,
+                    delta_i,
+                    self.rope_dim,
+                    self.rope_base,
+                    &mut dst_k_all[d_off..d_off + d_bytes],
+                    &mut dst_ks_all[s_off..s_off + s_bytes],
+                    &mut head_buf[..sl.head_dim as usize],
+                    &mut rope_rebase_ms,
+                )?;
+
+                d_off += d_bytes;
+                s_off += s_bytes;
+            }
+            cursor += layer_payload_len;
         }
-        let est_bytes = CachedDecodedKv::estimate_bytes(&out_k_f32, &out_v_f32, out_raw.len());
-        if est_bytes > self.max_decoded_cache_bytes {
-            return Err(MindfallError::Validation(format!(
-                "KV superpage decoded size ({est_bytes} B) exceeds session decoded cache cap ({} B)",
-                self.max_decoded_cache_bytes
-            )));
-        }
+        debug_assert_eq!(cursor, total_wire_bytes);
+
         let raw_sha = sha256_bytes_hex(&out_raw);
         let blob_bytes = out_raw.len();
         Ok(PreparedKvPage {
             page_ref: format!("superpage:{}:{}", pages.len(), &raw_sha[..16]),
             prefix_key: format!("superpage:{raw_sha}"),
             cache_hit: false,
-            rebased: true,
+            rebased: page_deltas.iter().any(|&d| d != 0)
+                || strip_prefix_tokens.iter().any(|&s| s != 0),
             decode_dequant_ms: 0.0,
             rope_rebase_ms,
             scope: first.scope,
             quant_label: first.quant_label.clone(),
             n_tokens: total_tokens,
             blob_bytes,
-            layers_k_f32: Arc::new(out_k_f32),
-            layers_v_f32: Arc::new(out_v_f32),
-            tensors_materialized: true,
+            layers_k_f32: Arc::new(Vec::new()),
+            layers_v_f32: Arc::new(Vec::new()),
+            tensors_materialized: false,
             raw_mongrel_kv_bytes: Arc::new(out_raw),
             raw_mongrel_kv_sha256: raw_sha,
             cached_pos_offset: 0,
             pos_offset: 0,
+            captured_token_origin: 0,
+            capture_contract: first.capture_contract.clone(),
+            is_superpage: true,
             session_id: self.session_id,
             memory_id: first.memory_id,
             tenant_id: first.tenant_id,
@@ -6463,7 +7384,7 @@ impl MongrelKvPageSession {
     /// working-set keys to be passed back to `unpin_working_set_keys`.
     pub fn pin_prepared_page(&mut self, page: &PreparedKvPage) -> Result<Vec<String>> {
         let mut keys: Vec<String> = Vec::with_capacity(page.source_prefix_keys.len().max(1));
-        let pks: Vec<&str> = if page.sources.len() <= 1 {
+        let pks: Vec<&str> = if !page.is_superpage && page.sources.len() <= 1 {
             vec![page.prefix_key.as_str()]
         } else {
             page.source_prefix_keys.iter().map(String::as_str).collect()
@@ -6930,6 +7851,9 @@ impl MongrelKvPageSession {
                             raw_mongrel_kv_sha256: cached.raw_mongrel_kv_sha256.clone(),
                             cached_pos_offset: cached.cached_pos_offset,
                             pos_offset: cached.target_pos_offset,
+                            captured_token_origin: cached.captured_token_origin,
+                            capture_contract: cached.capture_contract.clone(),
+                            is_superpage: false,
                             session_id: self.session_id,
                             memory_id: cached.memory_id,
                             tenant_id: cached.tenant_id,
@@ -6948,6 +7872,7 @@ impl MongrelKvPageSession {
                                 valid_to_ts: cached.valid_to_ts,
                                 token_start: 0,
                                 token_len: cached.n_tokens,
+                                stripped_prefix_tokens: 0,
                             }],
                             source_prefix_keys: vec![pk],
                             constituent_memory_ids: cached.constituent_memory_ids.clone(),
@@ -6994,6 +7919,14 @@ impl MongrelKvPageSession {
         // 4. Zero-copy validate MongrelKV header / layer descriptors (no payload copy on warm hits).
         let meta = inspect_mongrel_kv_metadata(&lat_bytes)?;
         verify_manifest_matches_mongrel_kv_metadata(&manifest, &meta)?;
+        let captured_token_origin = manifest.captured_token_origin.unwrap_or(0);
+        if captured_token_origin.checked_add(meta.n_tokens).is_none() {
+            return Err(MindfallError::Validation(format!(
+                "KV page {page_ref} captured_token_origin ({captured_token_origin}) + n_tokens ({}) overflows u32",
+                meta.n_tokens
+            )));
+        }
+        let capture_contract = KvCaptureContract::from_manifest(&manifest);
         let quant_matches = match expected_quant {
             ExpectedPageQuant::UniformV1(q) => !meta.is_mixed_v2 && meta.quant == q,
             ExpectedPageQuant::MixedV2 => meta.is_mixed_v2,
@@ -7162,6 +8095,9 @@ impl MongrelKvPageSession {
                         raw_mongrel_kv_sha256: cached.raw_mongrel_kv_sha256.clone(),
                         cached_pos_offset: cached.cached_pos_offset,
                         pos_offset: cached.target_pos_offset,
+                        captured_token_origin: cached.captured_token_origin,
+                        capture_contract: cached.capture_contract.clone(),
+                        is_superpage: false,
                         session_id: self.session_id,
                         memory_id: cached.memory_id,
                         tenant_id: cached.tenant_id,
@@ -7180,6 +8116,7 @@ impl MongrelKvPageSession {
                             valid_to_ts: cached.valid_to_ts,
                             token_start: 0,
                             token_len: cached.n_tokens,
+                            stripped_prefix_tokens: 0,
                         }],
                         source_prefix_keys: vec![prefix_key],
                         constituent_memory_ids: cached.constituent_memory_ids.clone(),
@@ -7353,6 +8290,8 @@ impl MongrelKvPageSession {
                 tensors_materialized,
                 raw_mongrel_kv_bytes: Arc::clone(&raw_mongrel_kv_arc),
                 raw_mongrel_kv_sha256: raw_mongrel_kv_sha256.clone(),
+                captured_token_origin,
+                capture_contract: capture_contract.clone(),
                 manifest_chunk_spans: manifest.chunk_spans.clone(),
                 manifest_constituent_memory_ids: manifest.constituent_memory_ids.clone(),
                 byte_token_map: manifest.byte_token_map.clone(),
@@ -7383,6 +8322,9 @@ impl MongrelKvPageSession {
             raw_mongrel_kv_sha256,
             cached_pos_offset,
             pos_offset: target_pos_offset,
+            captured_token_origin,
+            capture_contract,
+            is_superpage: false,
             session_id: self.session_id,
             memory_id: manifest.memory_id,
             tenant_id: req_tenant,
@@ -7401,6 +8343,7 @@ impl MongrelKvPageSession {
                 valid_to_ts: manifest.valid_to_ts,
                 token_start: 0,
                 token_len: meta.n_tokens,
+                stripped_prefix_tokens: 0,
             }],
             source_prefix_keys: vec![prefix_key],
             constituent_memory_ids,
@@ -9048,8 +9991,12 @@ mod tests {
             assert_eq!(ls.v_scales_f16, exp_v_scales);
         }
 
-        // Verify page 1 K was shifted by exact delta = 3 tokens and that in-memory FP32 tensors
-        // match the quantized wire bytes bit-for-bit (Codex P2-RS-2).
+        // Verify wire-only superpage does NOT eagerly materialize FP32 tensors, and lazy
+        // `materialize_f32()` matches the quantized wire bytes and exact delta=3 RoPE reference.
+        assert!(!sp.tensors_materialized());
+        assert!(sp.layers_k_f32.is_empty());
+        assert!(sp.layers_v_f32.is_empty());
+        let (sp_k_f32, sp_v_f32) = sp.materialize_f32().unwrap();
         let (_, (wire_k_f32, wire_v_f32)) =
             dequantize_mongrel_kv_bytes_to_f32(sp.raw_mongrel_kv_bytes()).unwrap();
         let geom = BoltKvGeometry::nemotron_bolt_e4b();
@@ -9063,15 +10010,15 @@ mod tests {
             .unwrap();
         let p0_elems = p0.layers_k_f32[0].len();
         for li in 0..exp_k1.len() {
-            assert_f32_bits_eq(&sp.layers_k_f32[li], &wire_k_f32[li], "superpage_wire_k");
-            assert_f32_bits_eq(&sp.layers_v_f32[li], &wire_v_f32[li], "superpage_wire_v");
+            assert_f32_bits_eq(&sp_k_f32[li], &wire_k_f32[li], "superpage_wire_k");
+            assert_f32_bits_eq(&sp_v_f32[li], &wire_v_f32[li], "superpage_wire_v");
             let lq = sp_blob.layers[li].quant.unwrap();
             let (q_data, q_scales) = quantize_tensor_to_mongrel_kv(&exp_k1[li], lq).unwrap();
             let exp_k1_dequant =
                 dequantize_mongrel_kv_tensor_to_f32(&q_data, &q_scales, lq, exp_k1[li].len())
                     .unwrap();
             assert_f32_bits_eq(
-                &sp.layers_k_f32[li][p0_elems..],
+                &sp_k_f32[li][p0_elems..],
                 &exp_k1_dequant,
                 "rebased_page1_k_wire_parity",
             );
@@ -9080,6 +10027,434 @@ mod tests {
         // Session authorization accepts superpage when all sources are valid.
         sess.authorize_prepared_page_for_turn(&sp, 1, None, 1, 3, 100, true)
             .unwrap();
+    }
+
+    #[test]
+    fn compose_superpage_codex_issue2_all_4_p1_invariants() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryPageStore::open(dir.path().join("pages_721")).unwrap();
+        let scope = MongrelKvScope::Fa5To23GlobalOnly;
+        let geom = BoltKvGeometry::nemotron_bolt_e4b();
+        let mut sess = MongrelKvPageSession::new(
+            WorkingSetBudget {
+                max_bytes: 32 * 1024 * 1024,
+                max_entries: 32,
+            },
+            128,
+            1_000_000.0,
+        );
+
+        // Helper publishing customizable v2 manifest + blob.
+        let publish_custom = |pref: &str,
+                              mid: i64,
+                              n_tok: u32,
+                              seed: f32,
+                              mod_fn: &dyn Fn(&mut MemoryPageManifest)|
+         -> MongrelKvPageBlob {
+            let mut layers = Vec::new();
+            for (li, &lid) in scope.layer_ids().iter().enumerate() {
+                let lq = match li {
+                    0 => KvQuantKind::Bf16,
+                    1 => KvQuantKind::Int4Group32,
+                    2 => KvQuantKind::Int4Group32,
+                    _ => KvQuantKind::Int8Group32,
+                };
+                let n_el = (n_tok as usize) * geom.global_nkv * geom.global_head_dim;
+                let k_vals: Vec<f32> = (0..n_el)
+                    .map(|i| (((i * 13 + li * 7) % 53) as f32 - 26.0) * seed)
+                    .collect();
+                let v_vals: Vec<f32> = (0..n_el)
+                    .map(|i| (((i * 17 + li * 5) % 47) as f32 - 23.0) * seed)
+                    .collect();
+                let (k_data, k_scales_f16) = quantize_tensor_to_mongrel_kv(&k_vals, lq).unwrap();
+                let (v_data, v_scales_f16) = quantize_tensor_to_mongrel_kv(&v_vals, lq).unwrap();
+                layers.push(MongrelKvLayerBlob {
+                    layer_id: lid,
+                    head_dim: geom.global_head_dim as u16,
+                    is_global: true,
+                    quant: Some(lq),
+                    k_data,
+                    k_scales_f16,
+                    v_data,
+                    v_scales_f16,
+                });
+            }
+            let blob = MongrelKvPageBlob {
+                scope,
+                quant: KvQuantKind::Bf16,
+                group_size: 0,
+                n_tokens: n_tok,
+                n_kv_heads: geom.global_nkv as u16,
+                is_mixed_v2: true,
+                layers,
+            };
+            let wire = encode_mongrel_kv_blob_v2(&blob).unwrap();
+            let raw = format!("[mem:{mid}] body {pref} [/mem:{mid}]").into_bytes();
+            let mut man = MemoryPageManifest {
+                memory_id: mid,
+                revision_id: 1,
+                parent_id: None,
+                lineage_id: mid,
+                principal_scope: (1, 1),
+                policy_generation: 3,
+                transaction_generation: 1,
+                valid_from_ts: 10,
+                valid_to_ts: 500,
+                content_hash: sha256_bytes_hex(&raw),
+                source_byte_ranges: vec![(0, raw.len())],
+                tokenizer_fingerprint: "tok-a".into(),
+                token_ids: vec![1; n_tok as usize],
+                byte_token_map: vec![],
+                embedder_fingerprint: "emb-a".into(),
+                representation_kind: "mongrel_kv".into(),
+                model_fingerprint: "bolt-a".into(),
+                adapter_fingerprint: Some("adp-a".into()),
+                layer_set: scope.layer_ids().to_vec(),
+                shape: vec![4, n_tok as usize, geom.global_nkv],
+                dtype: "mixed_v2".into(),
+                quantization: "mixed_v2".into(),
+                position_contract: "abs_rope_sw512".into(),
+                payload_reference: pref.into(),
+                checksum: compute_combined_checksum(&raw, Some(&wire)),
+                ..Default::default()
+            };
+            mod_fn(&mut man);
+            store
+                .stage_and_publish(
+                    &man,
+                    &PagePayload {
+                        raw_bytes: raw,
+                        latent_blob: Some(wire),
+                    },
+                )
+                .unwrap();
+            blob
+        };
+
+        // 1. P1 #1 + P1 #2: Non-rotary 75% K groups (2..7, 10..15) + 100% V stay byte-identical
+        //    on rebased page 1 across BF16, Int4Group32, and Int8Group32, with wire-only output.
+        let b0 = publish_custom("c721_p0", 100, 3, 0.04, &|_| {});
+        let b1 = publish_custom("c721_p1", 101, 4, -0.05, &|_| {});
+        let p0 = sess
+            .prepare_page_wire_only(
+                &store,
+                "c721_p0",
+                1,
+                1,
+                1,
+                3,
+                100,
+                "tok-a",
+                "bolt-a",
+                Some("adp-a"),
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+            )
+            .unwrap();
+        let p1 = sess
+            .prepare_page_wire_only(
+                &store,
+                "c721_p1",
+                1,
+                1,
+                1,
+                3,
+                100,
+                "tok-a",
+                "bolt-a",
+                Some("adp-a"),
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+            )
+            .unwrap();
+        assert!(!p0.tensors_materialized() && !p1.tensors_materialized());
+        let sp = sess
+            .compose_superpage(&[p0.clone(), p1.clone()], 64)
+            .unwrap();
+        assert!(!sp.tensors_materialized());
+        let sp_blob = decode_mongrel_kv_blob(sp.raw_mongrel_kv_bytes()).unwrap();
+        for li in 0..sp_blob.layers.len() {
+            let l0 = &b0.layers[li];
+            let l1 = &b1.layers[li];
+            let ls = &sp_blob.layers[li];
+            let lq = ls.quant.unwrap();
+            let p0_k_len = l0.k_data.len();
+            let p0_ks_len = l0.k_scales_f16.len();
+            match lq {
+                KvQuantKind::Bf16 => {
+                    let head_b = geom.global_head_dim * 2;
+                    for hi in 0..(4 * geom.global_nkv) {
+                        let s_head = &l1.k_data[hi * head_b..(hi + 1) * head_b];
+                        let o_head =
+                            &ls.k_data[p0_k_len + hi * head_b..p0_k_len + (hi + 1) * head_b];
+                        // Non-rotary BF16 ranges [64..256) and [320..512) are byte-identical!
+                        assert_eq!(&o_head[64 * 2..256 * 2], &s_head[64 * 2..256 * 2]);
+                        assert_eq!(&o_head[320 * 2..512 * 2], &s_head[320 * 2..512 * 2]);
+                    }
+                }
+                KvQuantKind::Int4Group32 | KvQuantKind::Int8Group32 => {
+                    let bpg = if lq == KvQuantKind::Int8Group32 {
+                        32
+                    } else {
+                        16
+                    };
+                    let gph = geom.global_head_dim / 32; // 16 groups
+                    for hi in 0..(4 * geom.global_nkv) {
+                        for g in [2usize, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15] {
+                            let d_off = (hi * gph + g) * bpg;
+                            let s_off = (hi * gph + g) * 2;
+                            assert_eq!(
+                                &ls.k_data[p0_k_len + d_off..p0_k_len + d_off + bpg],
+                                &l1.k_data[d_off..d_off + bpg],
+                                "non-rotary K data group {g} must stay verbatim"
+                            );
+                            assert_eq!(
+                                &ls.k_scales_f16[p0_ks_len + s_off..p0_ks_len + s_off + 2],
+                                &l1.k_scales_f16[s_off..s_off + 2],
+                                "non-rotary K scale group {g} must stay verbatim"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. P1 #3: BOS/prefix stripping + retained token origin delta_i = O_i - P_i.
+        //    (a) Online strip: p0 (n=3, strip=1 -> retained 2, delta_0 = 0 - 1 = -1),
+        //                      p1 (n=4, strip=2 -> retained 2, O_1 = 2, P_1 = 2 -> delta_1 = 0 -> verbatim K!)
+        let sp_strip = sess
+            .compose_superpage_with_strip(&[p0.clone(), p1.clone()], &[1, 2], 64)
+            .unwrap();
+        assert_eq!(sp_strip.n_tokens, 4);
+        assert!(!sp_strip.tensors_materialized());
+        assert_eq!(sp_strip.sources()[0].token_start, 0);
+        assert_eq!(sp_strip.sources()[0].token_len, 2);
+        assert_eq!(sp_strip.sources()[0].stripped_prefix_tokens, 1);
+        assert_eq!(sp_strip.sources()[1].token_start, 2);
+        assert_eq!(sp_strip.sources()[1].token_len, 2);
+        assert_eq!(sp_strip.sources()[1].stripped_prefix_tokens, 2);
+        // Session authorization accepts stripped superpage!
+        sess.authorize_prepared_page_for_turn(&sp_strip, 1, None, 1, 3, 100, true)
+            .unwrap();
+        // Because O_1 = 2 == P_1 = 2, delta_1 = 0 -> page 1 retained tokens [2..4) MUST be 100% verbatim!
+        let sp_strip_blob = decode_mongrel_kv_blob(sp_strip.raw_mongrel_kv_bytes()).unwrap();
+        for li in 0..sp_strip_blob.layers.len() {
+            let l1 = &b1.layers[li];
+            let ls = &sp_strip_blob.layers[li];
+            let (tok_d, tok_s) = expected_tok_wire_strides(
+                ls.quant.unwrap(),
+                geom.global_nkv as u16,
+                geom.global_head_dim as u16,
+            )
+            .unwrap();
+            assert_eq!(
+                &ls.k_data[2 * tok_d..4 * tok_d],
+                &l1.k_data[2 * tok_d..4 * tok_d]
+            );
+            assert_eq!(
+                &ls.k_scales_f16[2 * tok_s..4 * tok_s],
+                &l1.k_scales_f16[2 * tok_s..4 * tok_s]
+            );
+        }
+        // Check page 0's retained tokens [1..3) received exact delta_0 = -1 rotation!
+        let (p0_k_f32, _) = p0.materialize_f32().unwrap();
+        let (sp_strip_k_f32, _) = sp_strip.materialize_f32().unwrap();
+        let tok_elems = geom.global_nkv * geom.global_head_dim;
+        let tbl_neg1 =
+            PartialRopeDeltaTable::new(-1, geom.global_head_dim, 128, 1_000_000.0).unwrap();
+        for li in 0..sp_strip_blob.layers.len() {
+            let mut exp_p0_ret = p0_k_f32[li][tok_elems..3 * tok_elems].to_vec();
+            tbl_neg1
+                .apply_batch_in_place(&mut exp_p0_ret, geom.global_head_dim)
+                .unwrap();
+            let lq = sp_strip_blob.layers[li].quant.unwrap();
+            let (qd, qs) = quantize_tensor_to_mongrel_kv(&exp_p0_ret, lq).unwrap();
+            let exp_dq =
+                dequantize_mongrel_kv_tensor_to_f32(&qd, &qs, lq, exp_p0_ret.len()).unwrap();
+            assert_f32_bits_eq(
+                &sp_strip_k_f32[li][..2 * tok_elems],
+                &exp_dq,
+                "strip_delta_neg1_parity",
+            );
+        }
+
+        //    (b) Manifest-persisted `captured_token_origin = Some(3)` composed after 3-token p0:
+        //        O_1 = 3, P_1 = 3 => delta_1 = 0 (zero rotation, byte-identical K!).
+        let b_prestrip = publish_custom("c721_prestrip", 102, 2, 0.06, &|m| {
+            m.captured_token_origin = Some(3);
+        });
+        let p_prestrip = sess
+            .prepare_page_wire_only(
+                &store,
+                "c721_prestrip",
+                1,
+                1,
+                1,
+                3,
+                100,
+                "tok-a",
+                "bolt-a",
+                Some("adp-a"),
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+            )
+            .unwrap();
+        assert_eq!(p_prestrip.captured_token_origin(), 3);
+        let sp_origin = sess
+            .compose_superpage(&[p0.clone(), p_prestrip], 64)
+            .unwrap();
+        let sp_origin_blob = decode_mongrel_kv_blob(sp_origin.raw_mongrel_kv_bytes()).unwrap();
+        for li in 0..sp_origin_blob.layers.len() {
+            let p0_k_len = b0.layers[li].k_data.len();
+            assert_eq!(
+                &sp_origin_blob.layers[li].k_data[p0_k_len..],
+                b_prestrip.layers[li].k_data.as_slice()
+            );
+        }
+        //    (c) Single-page online strip rebases to origin 0 and passes turn authorization;
+        //        strip >= n_tokens fails closed.
+        let sp_one_strip = sess
+            .compose_superpage_with_strip(std::slice::from_ref(&p0), &[1], 64)
+            .unwrap();
+        assert_eq!(sp_one_strip.n_tokens, 2);
+        assert!(sp_one_strip.is_superpage());
+        sess.authorize_prepared_page_for_turn(&sp_one_strip, 1, None, 1, 3, 100, true)
+            .unwrap();
+        assert!(matches!(
+            sess.compose_superpage_with_strip(std::slice::from_ref(&p0), &[3], 64),
+            Err(MindfallError::Validation(_))
+        ));
+
+        // 3. P1 #4: Cross-page capture-contract mismatch (model/adapter/position_contract/separator)
+        //    and overlapping subordinate `constituent_memory_ids` MUST fail closed.
+        publish_custom("c721_diff_sep", 103, 2, 0.03, &|m| {
+            m.separator = Some("\n---\n".into());
+        });
+        let p_diff_sep = sess
+            .prepare_page_wire_only(
+                &store,
+                "c721_diff_sep",
+                1,
+                1,
+                1,
+                3,
+                100,
+                "tok-a",
+                "bolt-a",
+                Some("adp-a"),
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+            )
+            .unwrap();
+        assert!(matches!(
+            sess.compose_superpage(&[p0.clone(), p_diff_sep], 64),
+            Err(MindfallError::Validation(msg)) if msg.contains("capture contract mismatch")
+        ));
+
+        publish_custom("c721_diff_adp", 104, 2, 0.03, &|m| {
+            m.adapter_fingerprint = Some("adp-other".into());
+        });
+        let p_diff_adp = sess
+            .prepare_page_wire_only(
+                &store,
+                "c721_diff_adp",
+                1,
+                1,
+                1,
+                3,
+                100,
+                "tok-a",
+                "bolt-a",
+                Some("adp-other"),
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+            )
+            .unwrap();
+        assert!(matches!(
+            sess.compose_superpage(&[p0.clone(), p_diff_adp], 64),
+            Err(MindfallError::Validation(msg)) if msg.contains("capture contract mismatch")
+        ));
+
+        publish_custom("c721_pack_a", 200, 2, 0.03, &|m| {
+            m.constituent_memory_ids = vec![200, 999];
+            m.chunk_spans = vec![
+                MongrelKvChunkSpan {
+                    id: "200".into(),
+                    start: 0,
+                    end: 1,
+                },
+                MongrelKvChunkSpan {
+                    id: "999".into(),
+                    start: 1,
+                    end: 2,
+                },
+            ];
+        });
+        publish_custom("c721_pack_b", 201, 2, 0.04, &|m| {
+            m.constituent_memory_ids = vec![201, 999];
+            m.chunk_spans = vec![
+                MongrelKvChunkSpan {
+                    id: "201".into(),
+                    start: 0,
+                    end: 1,
+                },
+                MongrelKvChunkSpan {
+                    id: "999".into(),
+                    start: 1,
+                    end: 2,
+                },
+            ];
+        });
+        let p_pack_a = sess
+            .prepare_page_wire_only(
+                &store,
+                "c721_pack_a",
+                1,
+                1,
+                1,
+                3,
+                100,
+                "tok-a",
+                "bolt-a",
+                Some("adp-a"),
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+            )
+            .unwrap();
+        let p_pack_b = sess
+            .prepare_page_wire_only(
+                &store,
+                "c721_pack_b",
+                1,
+                1,
+                1,
+                3,
+                100,
+                "tok-a",
+                "bolt-a",
+                Some("adp-a"),
+                scope,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+            )
+            .unwrap();
+        assert!(matches!(
+            sess.compose_superpage(&[p_pack_a, p_pack_b], 64),
+            Err(MindfallError::Validation(msg)) if msg.contains("999")
+        ));
     }
 
     #[test]

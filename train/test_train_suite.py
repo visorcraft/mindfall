@@ -17089,7 +17089,7 @@ class TestCodexR3B1Hardening(unittest.TestCase):
             sym_bearing = sum(1 for r in conv_real if r["expected_symbols"])
             abstain_cnt = sum(1 for r in conv_real if r["expect_abstain"])
             as_of_cnt = sum(1 for r in conv_real if r["as_of_ts"] is not None)
-            self.assertEqual(sym_bearing, 55)  # 55 answerable symbol-bearing rows (abstain row 290 excluded)
+            self.assertEqual(sym_bearing, 56)  # 56 symbol-bearing rows matching canonical p57 (incl. abstain row 290)
             self.assertEqual(abstain_cnt, 2)
             self.assertEqual(as_of_cnt, 13)
 
@@ -17354,10 +17354,10 @@ class TestCodexR3B1Hardening(unittest.TestCase):
         import hybrid_state_vjp as hsv
         import train_approach1_lora as t1_mod
 
-        # 1. Verified specs: Qwen4 ple_eos_token_id=248044, Cascade3 attention layers & rope_dim=84.
+        # 1. Verified specs: Qwen4 ple_eos_token_id=248044, Cascade3 attention layers & pure-NoPE rope_dim=0.
         self.assertEqual(hsv.QWEN4_35B_A3B_SPEC.ple_eos_token_id, 248044)
         self.assertEqual(hsv.CASCADE3_30B_A3B_SPEC.attention_layer_indices, (5, 12, 19, 26, 33, 42))
-        self.assertEqual(hsv.CASCADE3_30B_A3B_SPEC.rope_dim, 84)
+        self.assertEqual(hsv.CASCADE3_30B_A3B_SPEC.rope_dim, 0)
         self.assertEqual(t1_mod.CONTRACT_ARCH_FAMILY["qwen4_moe"], "qwen4")
 
         # 2. #556 #1: text_config.ple_layer_ids=[2] + non-PLE layers with `self.ple = None`.
@@ -21454,6 +21454,8 @@ class TestIncrementF1CodexR4Fixes(unittest.TestCase):
             "_all_cited_ids_retained",
             "_build_clean_support_only_doc",
             "_normalize_mem_block_headers_to_eval_schema",
+            "_extract_gold_factual_tokens",
+            "_gold_factual_spans_retained",
             "_pack_doc_txt_with_eval_packer",
             "_pack_doc_txt_safely",
             "split_global_attn_param_groups",
@@ -22176,6 +22178,8 @@ class TestHotfix756PureStdlib(unittest.TestCase):
                 "_extract_complete_mem_block_ids",
                 "_collect_required_doc_ids",
                 "_all_cited_ids_retained",
+                "_extract_gold_factual_tokens",
+                "_gold_factual_spans_retained",
                 "_pack_doc_txt_with_eval_packer",
             },
             extra_ns={"_pack_evidence_hits_within_budget": _fake_eval_packer},
@@ -22231,7 +22235,7 @@ class TestHotfix756PureStdlib(unittest.TestCase):
 
         ns = self._load_lora_helpers(
             set(),
-            {"compute_privileged_clean_support_kl_loss"},
+            {"_find_anchored_leading_cite_close_token_pos", "compute_privileged_clean_support_kl_loss"},
         )
 
         class _FakeTensor:
@@ -22356,6 +22360,518 @@ class TestHotfix756PureStdlib(unittest.TestCase):
         )
         self.assertIsNotNone(kl_2l)
         self.assertEqual(int(st_2l["n_tokens"]), 2)
+
+
+class TestBatch2FixesPureStdlib(unittest.TestCase):
+    """Focused pure-stdlib regressions for Batch 2 (#727 P0-1, #721 Cascade 3 NoPE, #783 P1-1..P1-4 + direct EOS margin)."""
+
+    def test_p0_1_eval_hybrid_state_matches_canonical_p57_scoring(self):
+        import eval_hybrid_state as ehs
+
+        # 1. Citations ([mem:17], [id=4], <cite id="9"/>) and special tokens MUST be stripped!
+        self.assertEqual(
+            ehs.normalize_answer("[mem:17] The port is 9473.<turn|>"),
+            "the port is 9473",
+        )
+        self.assertAlmostEqual(
+            ehs.compute_ans_f1("The port is 9473", "[mem:17] The port is 9473.<turn|>"),
+            1.0,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            ehs.compute_ans_f1("Oslo", "[mem:20] Oslo"),
+            1.0,
+            places=6,
+        )
+
+        # 2. Exact symbol metrics MUST use canonical unified universe & strip citations (perfect gold -> 1.0!).
+        gold_txt = (
+            "The handler resolve_token in MindfallStore::search validates commit a1b2c3d4 "
+            "using CamelCaseHelper and snake_case_fn."
+        )
+        syms = ehs._extract_locked_expected_symbols(gold_txt)
+        self.assertIn("resolve_token", syms)
+        self.assertIn("MindfallStore::search", syms)
+        self.assertIn("a1b2c3d4", syms)
+        r, p, f1 = ehs.compute_exact_symbol_metrics(syms, f"[mem:1234567] {gold_txt}<turn|>")
+        self.assertAlmostEqual(r, 1.0, places=6)
+        self.assertAlmostEqual(p, 1.0, places=6)
+        self.assertAlmostEqual(f1, 1.0, places=6)
+
+        # Non-code dotted/CamelCase prose words like "Dr. Smith" or "Python3" should NOT inflate denominator
+        # unless matched by canonical _LOCKED_SYMBOL_TOKEN_RE!
+        r2, p2, f12 = ehs.compute_exact_symbol_metrics(["resolve_token"], "See Fig. 1 and call resolve_token [mem:9].")
+        self.assertEqual((r2, p2, f12), (1.0, 1.0, 1.0))
+
+        # 3. convert_locked_120_rows MUST retain expected_symbols even when abstain=True if gold_answer has symbols (query_id=290 parity).
+        conv = ehs.convert_locked_120_rows(
+            [
+                {
+                    "query_id": 290,
+                    "domain": "swe",
+                    "query_text": "What does legacy_removed_fn return?",
+                    "expected_answer": "Insufficient evidence about legacy_removed_fn.",
+                    "abstain": True,
+                }
+            ]
+        )
+        self.assertEqual(len(conv), 1)
+        self.assertTrue(conv[0]["expect_abstain"])
+        self.assertEqual(conv[0]["expected_symbols"], ["legacy_removed_fn"])
+
+        # 4. If numpy + eval_approach1 are available, verify exact parity with canonical eval_approach1!
+        try:
+            import eval_approach1 as ea1
+
+            for gold, pred in [
+                (gold_txt, f"[mem:99] {gold_txt}<turn|>"),
+                ("PORT is 9443", "PORT is 9443 [mem:21].<turn|>"),
+                ("Use Foo::bar and snake_val", "Use Foo::bar only [mem:5]"),
+            ]:
+                es = ea1.extract_expected_symbols(gold)
+                self.assertEqual(set(ehs._extract_locked_expected_symbols(gold)), es)
+                self.assertEqual(
+                    ehs.compute_ans_f1(gold, pred),
+                    ea1.compute_answer_token_f1(pred, gold),
+                )
+                if es:
+                    self.assertEqual(
+                        ehs.compute_exact_symbol_metrics(sorted(es), pred),
+                        ea1.compute_exact_symbol_metrics(es, pred),
+                    )
+        except ImportError:
+            pass
+
+    def test_cascade3_pure_nope_rope_dim_zero_default(self):
+        import ast as _ast
+        import types
+        from dataclasses import dataclass as _dc
+        from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+        src_path = TRAIN_DIR / "hybrid_state_vjp.py"
+        tree = _ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
+        wanted_classes = {"HybridArchitectureSpec"}
+        wanted_funcs = {"_cfg_get", "resolve_cascade3_layer_roles", "build_cascade3_spec_from_config"}
+        wanted_assigns = {"CASCADE3_30B_A3B_ATTN_LAYERS", "CASCADE3_30B_A3B_SPEC"}
+        body = []
+        for node in tree.body:
+            if isinstance(node, _ast.ClassDef) and node.name in wanted_classes:
+                body.append(node)
+            elif isinstance(node, _ast.FunctionDef) and node.name in wanted_funcs:
+                body.append(node)
+            elif isinstance(node, _ast.Assign):
+                if any(isinstance(t, _ast.Name) and t.id in wanted_assigns for t in node.targets):
+                    body.append(node)
+            elif isinstance(node, _ast.AnnAssign) and isinstance(node.target, _ast.Name):
+                if node.target.id in wanted_assigns:
+                    body.append(node)
+        mod_ast = _ast.Module(body=body, type_ignores=[])
+        _ast.fix_missing_locations(mod_ast)
+        ns = {
+            "dataclass": _dc,
+            "Any": Any,
+            "Dict": Dict,
+            "List": List,
+            "Mapping": Mapping,
+            "Optional": Optional,
+            "Tuple": Tuple,
+        }
+        exec(compile(mod_ast, "hsv_pure_stdlib", "exec"), ns)
+
+        self.assertEqual(ns["CASCADE3_30B_A3B_SPEC"].rope_dim, 0)
+        self.assertEqual(ns["CASCADE3_30B_A3B_SPEC"].partial_rotary_factor, 0.0)
+
+        cfg_nope = types.SimpleNamespace(
+            model_type="nemotron_h",
+            num_hidden_layers=6,
+            hybrid_override_pattern="ME*ME*",
+            head_dim=128,
+            num_key_value_heads=2,
+        )
+        spec_nope = ns["build_cascade3_spec_from_config"](cfg_nope)
+        self.assertEqual(spec_nope.rope_dim, 0)
+        self.assertEqual(spec_nope.partial_rotary_factor, 0.0)
+
+        # Explicit partial_rotary_factor still honored.
+        cfg_partial = types.SimpleNamespace(
+            model_type="nemotron_h",
+            num_hidden_layers=6,
+            hybrid_override_pattern="ME*ME*",
+            head_dim=128,
+            num_key_value_heads=2,
+            partial_rotary_factor=84.0 / 128.0,
+        )
+        self.assertEqual(ns["build_cascade3_spec_from_config"](cfg_partial).rope_dim, 84)
+
+    def test_p1_1_eval_packer_uniform_first_and_length_matched_distractor_on_fallback(self):
+        import memory_protocol as mp
+
+        def _fake_uniform_packer(hits, tokenizer, **kw):
+            doc_trunc = mp.format_mem_result(hits, mode="hybrid", compact_tokens=6)
+            return {"doc_txt": doc_trunc, "was_truncated": True}
+
+        ns = TestHotfix756PureStdlib._load_lora_helpers(
+            {
+                "_MEM_FENCE_RE",
+                "_MEM_LINE_CLOSE_RE",
+                "_MEM_LINE_ATTR_OPEN_RE",
+                "_MEM_CITE_ID_RE",
+                "_T3_BLOCK_BODY_OPEN_RE",
+                "_T3_BLOCK_BODY_CLOSE_RE",
+            },
+            {
+                "_split_mem_result_blocks",
+                "_extract_complete_mem_block_ids",
+                "_collect_required_doc_ids",
+                "_all_cited_ids_retained",
+                "_extract_gold_factual_tokens",
+                "_gold_factual_spans_retained",
+                "_pack_doc_txt_with_eval_packer",
+            },
+            extra_ns={"_pack_evidence_hits_within_budget": _fake_uniform_packer},
+        )
+
+        class _WordTok:
+            def __call__(self, text, add_special_tokens=False):
+                return type("E", (), {"input_ids": list(range(len(text.split())))})()
+
+        tok = _WordTok()
+
+        # Case A: Gold literal is in the first 6 words -> uniform compaction ALREADY retains it!
+        # Must keep uniform compaction (all blocks compacted equally, zero length shortcut!).
+        doc_front = (
+            '<mem_result op="query" mode="hybrid" count="3">\n'
+            '[mem:10 kind="code" symbol="s" repo="ws" valid_from="1" state="active" score="0.9"]\n'
+            + "GOLD_FRONT_8812 " + " ".join(["w"] * 40) + "\n[/mem:10]\n"
+            '[mem:20 kind="code" symbol="d1" repo="ws" valid_from="1" state="active" score="0.5"]\n'
+            + " ".join(["d1"] * 40) + "\n[/mem:20]\n"
+            '[mem:30 kind="code" symbol="d2" repo="ws" valid_from="1" state="active" score="0.4"]\n'
+            + " ".join(["d2"] * 40) + "\n[/mem:30]\n"
+            "</mem_result>"
+        )
+        stats_a: Dict[str, int] = {}
+        out_a = ns["_pack_doc_txt_with_eval_packer"](
+            tok, doc_front, max_doc_tokens=120, answer="[mem:10] GOLD_FRONT_8812",
+            required_doc_ids=["10"], compaction_stats=stats_a,
+        )
+        self.assertIsNotNone(out_a)
+        self.assertEqual(stats_a.get("uniform_compacted_kept", 0), 1)
+        self.assertEqual(stats_a.get("protected_fallback", 0), 0)
+        # All 3 blocks compacted uniformly (ellipsis present in block 10 too!).
+        self.assertEqual(out_a.count("..."), 3)
+
+        # Case B: Gold literal is at the tail -> uniform compaction drops it -> protected fallback
+        # MUST keep >= 1 length-matched distractor uncompacted too (not ONLY gold block!).
+        doc_tail = (
+            '<mem_result op="query" mode="hybrid" count="3">\n'
+            '[mem:10 kind="code" symbol="s" repo="ws" valid_from="1" state="active" score="0.9"]\n'
+            + " ".join(["g"] * 25) + " GOLD_TAIL_7729\n[/mem:10]\n"
+            '[mem:20 kind="code" symbol="d1" repo="ws" valid_from="1" state="active" score="0.5"]\n'
+            + " ".join(["m"] * 26) + " MATCHED_DIST_END\n[/mem:20]\n"
+            '[mem:30 kind="code" symbol="d2" repo="ws" valid_from="1" state="active" score="0.4"]\n'
+            + " ".join(["x"] * 90) + " LONG_DIST_END\n[/mem:30]\n"
+            "</mem_result>"
+        )
+        stats_b: Dict[str, int] = {}
+        out_b = ns["_pack_doc_txt_with_eval_packer"](
+            tok, doc_tail, max_doc_tokens=115, answer="[mem:10] GOLD_TAIL_7729",
+            required_doc_ids=["10"], compaction_stats=stats_b,
+        )
+        self.assertIsNotNone(out_b)
+        self.assertIn("GOLD_TAIL_7729", out_b)
+        # Length-matched distractor [mem:20] (27 words ~ 26 words) stays uncompacted alongside gold [mem:10]!
+        self.assertIn("MATCHED_DIST_END", out_b)
+        self.assertEqual(stats_b.get("protected_fallback", 0), 1)
+        self.assertEqual(stats_b.get("protected_matched_distractors", 0), 1)
+
+    def test_p1_2_anchored_leading_cite_helper_for_brier_and_priv_kl(self):
+        ns = TestHotfix756PureStdlib._load_lora_helpers(
+            set(), {"_find_anchored_leading_cite_close_token_pos"}
+        )
+        fn = ns["_find_anchored_leading_cite_close_token_pos"]
+        # Dual leading cites "[mem:10] [mem:20] Oslo" -> must return token covering ']' of [mem:20] (tok 1), NOT [mem:10]!
+        offs_dual = [(0, 8), (8, 17), (17, 22)]
+        self.assertEqual(fn("[mem:10] [mem:20] Oslo", offs_dual, ["10", "20"]), 1)
+        # Trailing cite "Oslo [mem:20]" -> must return None (never supervise EOS!).
+        offs_trail = [(0, 4), (4, 10), (10, 13)]
+        self.assertIsNone(fn("Oslo [mem:20]", offs_trail, ["20"]))
+        # Invalid leading cite "[mem:99] Oslo" -> must return None!
+        self.assertIsNone(fn("[mem:99] Oslo", [(0, 8), (8, 13)], ["10"]))
+
+    def test_p1_3_immutable_vo_basis_fingerprint_and_eval_base_guard(self):
+        import struct as _st
+        import task_arithmetic_global_merge as tagm
+
+        def _make_fake_st_dir(root: Path, val_byte: bytes) -> Path:
+            root.mkdir(parents=True, exist_ok=True)
+            (root / "config.json").write_text('{"model_type": "gemma4"}\n', encoding="utf-8")
+            payload = val_byte * 64
+            hdr = json.dumps({
+                "model.layers.23.self_attn.v_proj.weight": {
+                    "dtype": "BF16",
+                    "shape": [4, 8],
+                    "data_offsets": [0, len(payload)],
+                }
+            }).encode("utf-8")
+            with (root / "model.safetensors").open("wb") as f:
+                f.write(_st.pack("<Q", len(hdr)))
+                f.write(hdr)
+                f.write(payload)
+            return root
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            base_a = _make_fake_st_dir(td_p / "bolt_oscar_rv_seed1", b"\x11")
+            base_b = _make_fake_st_dir(td_p / "bolt_oscar_rv_seed2", b"\x22")
+            base_unfolded = _make_fake_st_dir(td_p / "bolt_plain", b"\x33")
+
+            fp_a = tagm.compute_base_model_vo_fingerprint(str(base_a))
+            fp_b = tagm.compute_base_model_vo_fingerprint(str(base_b))
+            fp_u = tagm.compute_base_model_vo_fingerprint(str(base_unfolded))
+            self.assertTrue(fp_a["is_oscar_rv_folded"])
+            self.assertTrue(fp_b["is_oscar_rv_folded"])
+            self.assertFalse(fp_u["is_oscar_rv_folded"])
+            self.assertIsNotNone(fp_a["vo_basis_sha256"])
+            self.assertNotEqual(fp_a["vo_basis_sha256"], fp_b["vo_basis_sha256"])
+
+            adp_dir = td_p / "adp_a"
+            adp_dir.mkdir()
+            (adp_dir / "adapter_config.json").write_text(
+                json.dumps({"base_model_name_or_path": str(base_a)}) + "\n", encoding="utf-8"
+            )
+            tagm.write_base_fingerprint_file(adp_dir, fp_a)
+
+            # Matching base passes
+            res_ok = tagm.verify_adapter_base_compatibility(str(base_a), adp_dir)
+            self.assertTrue(res_ok["checked"])
+            # Different OSCAR fold (even with "oscar_rv" in both paths!) MUST fail closed!
+            with self.assertRaises(ValueError):
+                tagm.verify_adapter_base_compatibility(str(base_b), adp_dir)
+            # Unfolded base MUST fail closed!
+            with self.assertRaises(ValueError):
+                tagm.verify_adapter_base_compatibility(str(base_unfolded), adp_dir)
+            # Explicit override allowed
+            res_ov = tagm.verify_adapter_base_compatibility(str(base_b), adp_dir, allow_mismatched_base=True)
+            self.assertTrue(res_ov["skipped_allow_mismatched_base"])
+
+    def test_direct_eos_margin_math_and_cli_args(self):
+        import math as _m
+
+        ns = TestHotfix756PureStdlib._load_lora_helpers(
+            set(), {"compute_w20_direct_eos_margin_loss"}
+        )
+
+        # Minimal pure-stdlib 1D tensor mock matching PyTorch ops used by compute_w20_direct_eos_margin_loss
+        class _Vec:
+            def __init__(self, vals):
+                self.vals = list(vals)
+                self.ndim = 1
+                self.device = "cpu"
+
+            def float(self):
+                return self
+
+            def numel(self):
+                return len(self.vals)
+
+            def index_select(self, _dim, idxs):
+                return _Vec([self.vals[i] for i in idxs.vals])
+
+            def scatter_(self, _dim, idxs, val):
+                for i in idxs.vals:
+                    self.vals[i] = val
+                return self
+
+            def masked_fill(self, mask, val):
+                return _Vec([val if m else v for v, m in zip(self.vals, mask.vals)])
+
+            def detach(self):
+                return self
+
+            def item(self):
+                return float(self.vals[0])
+
+            def __sub__(self, other):
+                o = other.vals[0] if isinstance(other, _Vec) else float(other)
+                return _Vec([self.vals[0] - o])
+
+            def __rsub__(self, other):
+                return _Vec([float(other) - self.vals[0]])
+
+            def __radd__(self, other):
+                return _Vec([float(other) + self.vals[0]])
+
+        class _F:
+            @staticmethod
+            def softplus(v):
+                x = v.vals[0]
+                return _Vec([_m.log1p(_m.exp(x)) if x < 30 else x])
+
+        class _T:
+            long = int
+            bool = bool
+            nn = type("NN", (), {"functional": _F})
+
+            @staticmethod
+            def tensor(vals, **_kw):
+                return _Vec(vals)
+
+            @staticmethod
+            def zeros(n, **_kw):
+                return _Vec([False] * n)
+
+            @staticmethod
+            def logsumexp(v, dim=0):
+                finite = [x for x in v.vals if x > -1e300]
+                mx = max(finite)
+                return _Vec([mx + _m.log(sum(_m.exp(x - mx) for x in finite))])
+
+        fn = ns["compute_w20_direct_eos_margin_loss"]
+        # p_eos = 0.10 -> margin = log(0.1/0.9) = -2.197224577 -> softplus(1.0 - (-2.1972)) = 3.2373
+        z = _Vec([0.0, _m.log(0.1 / 0.9) + _m.log(4.0), 0.0, 0.0, 0.0])  # idx 1 is EOS, 4 non-EOS at 0.0
+        loss_stop, val_stop = fn(_T, z, [1], should_stop=True, gamma=1.0)
+        self.assertIsNotNone(loss_stop)
+        expected_stop = _m.log1p(_m.exp(1.0 - _m.log(0.1 / 0.9)))
+        self.assertAlmostEqual(val_stop, expected_stop, places=5)
+
+        # should_stop=False with low p_eos -> softplus(1.0 + (-2.1972)) = softplus(-1.1972) ~ 0.264
+        loss_cont, val_cont = fn(_T, z, [1], should_stop=False, gamma=1.0)
+        self.assertIsNotNone(loss_cont)
+        self.assertLess(val_cont, 0.30)
+
+        # CLI args parse cleanly
+        import argparse as _ap
+
+        ns_cli = TestHotfix756PureStdlib._load_lora_helpers(
+            set(),
+            {"build_arg_parser"},
+            extra_ns={
+                "argparse": _ap,
+                "DEFAULT_PRIMARY_MODEL": "bolt",
+                "SCOPE_LAYERS": {"fa_5_11_17_23": [5, 11, 17, 23], "fa_plus_22": [5, 11, 17, 22, 23]},
+            },
+        )
+        a = ns_cli["build_arg_parser"]().parse_args(
+            ["--output-dir", "/tmp/o", "--w20-direct-eos-margin-weight", "0.5", "--w20-direct-eos-margin-gamma", "1.5"]
+        )
+        self.assertAlmostEqual(a.w20_direct_eos_margin_weight, 0.5)
+        self.assertAlmostEqual(a.w20_direct_eos_margin_gamma, 1.5)
+
+    def test_p1_4_task_arithmetic_fullmatch_and_zero_cand_guard(self):
+        import sys as _sys
+        import types as _types
+        import task_arithmetic_global_merge as tagm
+
+        # Verify P1-4 merger behavior cleanly with a minimal stdlib matrix mock (runs without torch!).
+        class _Mat:
+            def __init__(self, rows):
+                self.rows = [[float(x) for x in r] for r in rows]
+                self.shape = (len(self.rows), len(self.rows[0]) if self.rows else 0)
+                self.dtype = float
+
+            def detach(self):
+                return self
+
+            def clone(self):
+                return _Mat(self.rows)
+
+            def to(self, dtype=None):
+                return self
+
+            def contiguous(self):
+                return self
+
+            def __mul__(self, s):
+                return _Mat([[x * float(s) for x in r] for r in self.rows])
+
+            def __rmul__(self, s):
+                return self.__mul__(s)
+
+            def __add__(self, o):
+                return _Mat([[a + b for a, b in zip(r1, r2)] for r1, r2 in zip(self.rows, o.rows)])
+
+            def __sub__(self, o):
+                return _Mat([[a - b for a, b in zip(r1, r2)] for r1, r2 in zip(self.rows, o.rows)])
+
+            def __matmul__(self, o):
+                m, k = self.shape
+                _, n = o.shape
+                out = [[0.0] * n for _ in range(m)]
+                for i in range(m):
+                    for j in range(n):
+                        out[i][j] = sum(self.rows[i][t] * o.rows[t][j] for t in range(k))
+                return _Mat(out)
+
+            def norm(self):
+                val = sum(x * x for r in self.rows for x in r) ** 0.5
+                return type("S", (), {"item": lambda _self: val})()
+
+        class _FakeTorchMod(_types.ModuleType):
+            float64 = float
+
+            @staticmethod
+            def isfinite(m):
+                import math as _m
+                ok = all(_m.isfinite(x) for r in m.rows for x in r)
+                return type("B", (), {"all": lambda _self: ok})()
+
+            @staticmethod
+            def zeros_like(m):
+                return _Mat([[0.0] * m.shape[1] for _ in range(m.shape[0])])
+
+            @staticmethod
+            def cat(mats, dim=0):
+                if dim == 0:
+                    return _Mat([r for m in mats for r in m.rows])
+                return _Mat([sum((m.rows[i] for m in mats), []) for i in range(mats[0].shape[0])])
+
+        orig_torch = _sys.modules.get("torch")
+        if orig_torch is None:
+            _sys.modules["torch"] = _FakeTorchMod("torch")
+        try:
+            # 1) Zero matching global modules in candidate with alpha > 0 MUST fail closed!
+            clean_t = {
+                "base_model.model.layers.23.self_attn.q_proj.lora_A.weight": _Mat([[1.0, 0.0]]),
+                "base_model.model.layers.23.self_attn.q_proj.lora_B.weight": _Mat([[1.0], [0.0]]),
+            }
+            cand_empty_global = {
+                "base_model.model.layers.0.self_attn.q_proj.lora_A.weight": _Mat([[1.0, 0.0]]),
+                "base_model.model.layers.0.self_attn.q_proj.lora_B.weight": _Mat([[1.0], [0.0]]),
+            }
+            cfg_base = {"r": 1, "lora_alpha": 1, "target_modules": ["q_proj"], "base_model_name_or_path": "/b"}
+            with self.assertRaises(ValueError):
+                tagm.merge_global_task_arithmetic_tensors(
+                    clean_t, cfg_base, cand_empty_global, cfg_base, alpha=1.0, global_layers=(23,)
+                )
+
+            # 2) Regex target_modules that matches by re.search ONLY (NOT re.fullmatch) on candidate-only
+            #    module MUST be extended so PEFT 0.22 re.fullmatch matches the emitted module!
+            cand_extra = {
+                "base_model.model.layers.23.self_attn.q_proj.lora_A.weight": _Mat([[1.0, 0.0]]),
+                "base_model.model.layers.23.self_attn.q_proj.lora_B.weight": _Mat([[1.0], [0.0]]),
+                "base_model.model.layers.23.self_attn.v_proj.lora_A.weight": _Mat([[0.0, 1.0]]),
+                "base_model.model.layers.23.self_attn.v_proj.lora_B.weight": _Mat([[0.0], [2.0]]),
+            }
+            cfg_rx = {
+                "r": 1,
+                "lora_alpha": 1,
+                "target_modules": r"layers\.23\.self_attn\.q_proj",
+                "base_model_name_or_path": "/b",
+            }
+            _mt, out_cfg_rx, _rep = tagm.merge_global_task_arithmetic_tensors(
+                clean_t, cfg_rx, cand_extra, cfg_rx, alpha=1.0, global_layers=(23,)
+            )
+            self.assertIsNotNone(re.fullmatch(out_cfg_rx["target_modules"], "layers.23.self_attn.v_proj"))
+
+            # 3) List target_modules MUST append full module name (NOT bare "v_proj" that leaks onto SWA!).
+            _mt2, out_cfg_list, _rep2 = tagm.merge_global_task_arithmetic_tensors(
+                clean_t, cfg_base, cand_extra, cfg_base, alpha=1.0, global_layers=(23,)
+            )
+            self.assertIn("layers.23.self_attn.v_proj", out_cfg_list["target_modules"])
+            self.assertNotIn("v_proj", out_cfg_list["target_modules"])
+        finally:
+            if orig_torch is None:
+                _sys.modules.pop("torch", None)
 
 
 if __name__ == "__main__":

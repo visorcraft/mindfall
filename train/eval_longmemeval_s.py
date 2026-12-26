@@ -1472,6 +1472,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--model", default="nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16")
     p.add_argument("--adapter-path", default="", help="Optional LoRA adapter dir (empty = frozen base Bolt)")
     p.add_argument("--adapter-scale", type=float, default=1.0)
+    p.add_argument("--allow-mismatched-base", action="store_true", default=False, help="Override fail-closed immutable adapter/base V/O fingerprint compatibility check")
     p.add_argument("--dataset-path", default="", help="Path to longmemeval_s_cleaned.json (auto-downloads from HF if empty)")
     p.add_argument("--retriever-dir", default="", help="Optional dense P2c embedder dir for hybrid BM25+Dense RRF")
     p.add_argument("--output-dir", default="")
@@ -1919,6 +1920,14 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
         trace_path.unlink()
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)
+    if args.adapter_path:
+        from task_arithmetic_global_merge import verify_adapter_base_compatibility
+
+        verify_adapter_base_compatibility(
+            args.model,
+            Path(args.adapter_path),
+            allow_mismatched_base=bool(getattr(args, "allow_mismatched_base", False)),
+        )
     base_model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device)
     if args.adapter_path:
         from peft import PeftModel

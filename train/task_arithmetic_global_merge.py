@@ -29,15 +29,219 @@ import hashlib
 import json
 import math
 import re
+import struct
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 DEFAULT_GLOBAL_LAYERS: Tuple[int, ...] = (5, 11, 17, 23, 29, 35, 41)
+BASE_FINGERPRINT_FILENAME = "mindfall_base_fingerprint.json"
+BASE_FINGERPRINT_SCHEMA = "mindfall.base_vo_fingerprint.v1"
 
 _GLOBAL_LORA_PREFIX_RE = re.compile(
     r"^(?P<prefix>.*?\.layers\.(?P<layer>\d+)\.self_attn\.(?P<proj>q_proj|k_proj|v_proj|o_proj))\.lora_(?P<ab>[AB])\.weight$"
 )
 _ANY_LORA_PREFIX_RE = re.compile(r"^(?P<prefix>.+?)\.lora_(?P<ab>[AB])\.weight$")
+_VO_WEIGHT_NAME_RE = re.compile(
+    r"(?:^|\.)layers\.(?:5|11|17|23|29|35|41)\.self_attn\.(?:q_proj|k_proj|v_proj|o_proj)\.weight$"
+)
+
+
+def _path_looks_oscar_folded(path_str: str) -> bool:
+    low = str(path_str or "").lower()
+    return ("oscar_rv" in low) or ("oscar_rk" in low) or ("folded_base_model" in low)
+
+
+def _hash_safetensors_vo_slice(model_dir: Path) -> Optional[str]:
+    """Compute a fast (<2 ms) immutable SHA-256 over global Q/K/V/O weight slices in a local safetensors dir."""
+    if not model_dir.is_dir():
+        return None
+    index_path = model_dir / "model.safetensors.index.json"
+    shard_to_tensors: Dict[Path, List[str]] = {}
+    if index_path.is_file():
+        try:
+            idx_obj = json.loads(index_path.read_text(encoding="utf-8"))
+            wmap = idx_obj.get("weight_map") or {}
+        except Exception:
+            return None
+        vo_names = sorted(k for k in wmap if _VO_WEIGHT_NAME_RE.search(str(k)))
+        if not vo_names:
+            vo_names = sorted(str(k) for k in wmap)[:8]
+        for tname in vo_names:
+            shard = model_dir / str(wmap[tname])
+            shard_to_tensors.setdefault(shard, []).append(tname)
+    else:
+        st_files = sorted(model_dir.glob("*.safetensors"))
+        if not st_files:
+            return None
+        for sf in st_files:
+            shard_to_tensors[sf] = []
+
+    h = hashlib.sha256()
+    cfg_path = model_dir / "config.json"
+    if cfg_path.is_file():
+        h.update(b"config:")
+        h.update(cfg_path.read_bytes())
+
+    hashed_any = False
+    for shard_path in sorted(shard_to_tensors.keys()):
+        if not shard_path.is_file():
+            return None
+        with shard_path.open("rb") as f:
+            raw_len = f.read(8)
+            if len(raw_len) != 8:
+                return None
+            hdr_len = int(struct.unpack("<Q", raw_len)[0])
+            if hdr_len <= 0 or hdr_len > 64 * 1024 * 1024:
+                return None
+            hdr_bytes = f.read(hdr_len)
+            if len(hdr_bytes) != hdr_len:
+                return None
+            hdr = json.loads(hdr_bytes.decode("utf-8"))
+            data_base = 8 + hdr_len
+            targets = shard_to_tensors[shard_path]
+            if not targets:
+                all_keys = [k for k in hdr.keys() if k != "__metadata__"]
+                targets = sorted(k for k in all_keys if _VO_WEIGHT_NAME_RE.search(str(k)))
+                if not targets:
+                    targets = sorted(all_keys)[:8]
+            for tname in sorted(targets):
+                meta = hdr.get(tname)
+                if not isinstance(meta, dict):
+                    continue
+                offs = meta.get("data_offsets")
+                if not isinstance(offs, list) or len(offs) != 2:
+                    continue
+                st_off, en_off = int(offs[0]), int(offs[1])
+                if st_off < 0 or en_off < st_off:
+                    continue
+                take = min(4096, en_off - st_off)
+                f.seek(data_base + st_off)
+                chunk = f.read(take)
+                h.update(tname.encode("utf-8"))
+                h.update(str(meta.get("dtype", "")).encode("utf-8"))
+                h.update(json.dumps(meta.get("shape", [])).encode("utf-8"))
+                h.update(struct.pack("<QQ", st_off, en_off))
+                h.update(chunk)
+                hashed_any = True
+    return h.hexdigest() if hashed_any else None
+
+
+def read_base_fingerprint_file(dir_path: Path) -> Optional[Dict[str, Any]]:
+    fp_path = Path(dir_path) / BASE_FINGERPRINT_FILENAME
+    if not fp_path.is_file():
+        return None
+    try:
+        obj = json.loads(fp_path.read_text(encoding="utf-8"))
+        if isinstance(obj, dict) and obj.get("schema") == BASE_FINGERPRINT_SCHEMA:
+            return obj
+    except Exception:
+        return None
+    return None
+
+
+def compute_base_model_vo_fingerprint(
+    model_path_or_id: str,
+    *,
+    is_oscar_rv_folded: Optional[bool] = None,
+    rotation_kind: Optional[str] = None,
+    rotation_layers: Optional[Sequence[int]] = None,
+    rotation_sha256: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build or load an immutable V/O basis fingerprint for a model directory or ID."""
+    raw = str(model_path_or_id or "").strip()
+    p = Path(raw) if raw else None
+    existing = read_base_fingerprint_file(p) if (p is not None and p.is_dir()) else None
+    vo_sha = _hash_safetensors_vo_slice(p) if (p is not None and p.is_dir()) else None
+    if vo_sha is None and existing is not None:
+        vo_sha = existing.get("vo_basis_sha256")
+    folded = (
+        bool(is_oscar_rv_folded)
+        if is_oscar_rv_folded is not None
+        else (
+            bool(existing.get("is_oscar_rv_folded"))
+            if existing is not None and "is_oscar_rv_folded" in existing
+            else _path_looks_oscar_folded(raw)
+        )
+    )
+    rot_kind = rotation_kind or (existing.get("rotation_kind") if existing else None)
+    if rot_kind is None and folded:
+        rot_kind = "oscar_rv"
+    rot_layers = (
+        [int(x) for x in rotation_layers]
+        if rotation_layers is not None
+        else (existing.get("rotation_layers") if existing else None)
+    )
+    rot_sha = rotation_sha256 or (existing.get("rotation_sha256") if existing else None)
+    return {
+        "schema": BASE_FINGERPRINT_SCHEMA,
+        "base_model_name_or_path": raw,
+        "vo_basis_sha256": vo_sha,
+        "is_oscar_rv_folded": folded,
+        "rotation_kind": rot_kind,
+        "rotation_layers": rot_layers,
+        "rotation_sha256": rot_sha,
+    }
+
+
+def write_base_fingerprint_file(dir_path: Path, fp: Dict[str, Any]) -> Path:
+    out_path = Path(dir_path) / BASE_FINGERPRINT_FILENAME
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(fp, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return out_path
+
+
+def verify_adapter_base_compatibility(
+    runtime_model_path: str,
+    adapter_dir: Path,
+    *,
+    allow_mismatched_base: bool = False,
+) -> Dict[str, Any]:
+    """Fail closed before PeftModel attachment if runtime `--model` V/O basis disagrees with adapter."""
+    if allow_mismatched_base:
+        return {"checked": False, "skipped_allow_mismatched_base": True}
+    adp_dir = Path(adapter_dir)
+    cfg_path = adp_dir / "adapter_config.json"
+    adp_cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+    adp_base = str(adp_cfg.get("base_model_name_or_path") or "").strip()
+
+    adp_fp = read_base_fingerprint_file(adp_dir)
+    if adp_fp is None and adp_base:
+        adp_fp = compute_base_model_vo_fingerprint(adp_base)
+    rt_fp = compute_base_model_vo_fingerprint(str(runtime_model_path or "").strip())
+
+    adp_folded = bool(adp_fp.get("is_oscar_rv_folded")) if adp_fp else _path_looks_oscar_folded(adp_base)
+    rt_folded = bool(rt_fp.get("is_oscar_rv_folded"))
+    if adp_folded != rt_folded:
+        raise ValueError(
+            f"Adapter/base OSCAR rotation mismatch: adapter {adp_dir} expects "
+            f"is_oscar_rv_folded={adp_folded} (base={adp_base!r}), but runtime --model "
+            f"{runtime_model_path!r} has is_oscar_rv_folded={rt_folded}. "
+            "Attach OSCAR-folded adapters ONLY to their exact folded base model."
+        )
+
+    adp_sha = adp_fp.get("vo_basis_sha256") if adp_fp else None
+    rt_sha = rt_fp.get("vo_basis_sha256")
+    if adp_sha and rt_sha and adp_sha != rt_sha:
+        raise ValueError(
+            f"Adapter/base immutable V/O basis fingerprint mismatch: adapter {adp_dir} "
+            f"vo_basis_sha256={adp_sha[:16]}... (base={adp_base!r}) != runtime --model "
+            f"{runtime_model_path!r} vo_basis_sha256={rt_sha[:16]}.... "
+            "Refusing to attach LoRA onto a different base/rotation basis (pass --allow-mismatched-base to override)."
+        )
+
+    adp_rot_sha = adp_fp.get("rotation_sha256") if adp_fp else None
+    rt_rot_sha = rt_fp.get("rotation_sha256")
+    if adp_rot_sha and rt_rot_sha and adp_rot_sha != rt_rot_sha:
+        raise ValueError(
+            f"Adapter/base rotation_sha256 mismatch: {adp_rot_sha[:16]}... != {rt_rot_sha[:16]}..."
+        )
+    return {
+        "checked": True,
+        "adapter_base": adp_base,
+        "runtime_model": str(runtime_model_path),
+        "is_oscar_rv_folded": rt_folded,
+        "vo_basis_sha256": rt_sha or adp_sha,
+    }
 
 
 def parse_global_layers(raw: str) -> Tuple[int, ...]:
@@ -128,6 +332,8 @@ def merge_global_task_arithmetic_tensors(
     svd_rank: Optional[int] = None,
     residual: bool = False,
     allow_mismatched_base: bool = False,
+    clean_base_fingerprint: Optional[Dict[str, Any]] = None,
+    cand_base_fingerprint: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
     """Pure-tensor implementation of global-only LoRA task arithmetic merge.
 
@@ -148,24 +354,65 @@ def merge_global_task_arithmetic_tensors(
     if svd_rank is not None and int(svd_rank) <= 0:
         raise ValueError(f"svd_rank must be > 0 (got {svd_rank!r})")
 
-    # P1-6 (#755/#756): Guard against silently combining adapters trained on different bases
-    # (or mixing an OSCAR-folded basis with an unfolded basis).
+    # P1-3 (#781/#783) + P1-6 (#755/#756): Verify immutable V/O base & rotation fingerprints
+    # rather than relying only on path substrings so two unrelated folded models never merge silently.
     clean_base = str(clean_cfg.get("base_model_name_or_path") or "").strip()
     cand_base = str(cand_cfg.get("base_model_name_or_path") or "").strip()
-    clean_oscar = ("oscar_rv" in clean_base.lower()) or ("folded_base_model" in clean_base.lower())
-    cand_oscar = ("oscar_rv" in cand_base.lower()) or ("folded_base_model" in cand_base.lower())
+    clean_fp = clean_base_fingerprint or (
+        compute_base_model_vo_fingerprint(clean_base) if clean_base else None
+    )
+    cand_fp = cand_base_fingerprint or (
+        compute_base_model_vo_fingerprint(cand_base) if cand_base else None
+    )
+    clean_oscar = (
+        bool(clean_fp.get("is_oscar_rv_folded"))
+        if clean_fp is not None
+        else _path_looks_oscar_folded(clean_base)
+    )
+    cand_oscar = (
+        bool(cand_fp.get("is_oscar_rv_folded"))
+        if cand_fp is not None
+        else _path_looks_oscar_folded(cand_base)
+    )
+    clean_vo_sha = clean_fp.get("vo_basis_sha256") if clean_fp else None
+    cand_vo_sha = cand_fp.get("vo_basis_sha256") if cand_fp else None
+    clean_rot_sha = clean_fp.get("rotation_sha256") if clean_fp else None
+    cand_rot_sha = cand_fp.get("rotation_sha256") if cand_fp else None
+
     if not allow_mismatched_base:
         if clean_oscar != cand_oscar:
             raise ValueError(
                 f"OSCAR R_V basis mismatch between clean base ({clean_base!r}) and cand base ({cand_base!r}); "
                 "cannot linearly combine LoRA deltas across rotated vs unrotated V/O bases"
             )
-        if not residual and clean_base and cand_base and clean_base != cand_base:
+        if clean_rot_sha and cand_rot_sha and clean_rot_sha != cand_rot_sha:
             raise ValueError(
-                f"Base model mismatch: clean_base={clean_base!r} != cand_base={cand_base!r}. "
-                "If cand_adapter was trained on a Clean-merged base (B + dW_C), pass --residual; "
-                "otherwise verify both adapters share the same base (or pass --allow-mismatched-base)."
+                f"OSCAR rotation_sha256 mismatch between clean ({clean_rot_sha[:16]}...) "
+                f"and cand ({cand_rot_sha[:16]}...); refusing to combine two different rotated bases"
             )
+        if not residual:
+            if clean_vo_sha and cand_vo_sha and clean_vo_sha != cand_vo_sha:
+                raise ValueError(
+                    f"Immutable base V/O fingerprint mismatch: clean vo_basis_sha256={clean_vo_sha[:16]}... "
+                    f"!= cand vo_basis_sha256={cand_vo_sha[:16]}.... "
+                    "If cand_adapter was trained on a Clean-merged base (B + dW_C), pass --residual."
+                )
+            if clean_base and cand_base and clean_base != cand_base:
+                raise ValueError(
+                    f"Base model mismatch: clean_base={clean_base!r} != cand_base={cand_base!r}. "
+                    "If cand_adapter was trained on a Clean-merged base (B + dW_C), pass --residual; "
+                    "otherwise verify both adapters share the same base (or pass --allow-mismatched-base)."
+                )
+        elif clean_oscar and cand_oscar and not (clean_rot_sha and cand_rot_sha):
+            # Residual merge across two OSCAR-folded paths without identical rotation_sha256:
+            # require matching vo_basis_sha256 or identical base path so unrelated folds fail closed.
+            if (clean_vo_sha and cand_vo_sha and clean_vo_sha != cand_vo_sha) or (
+                not (clean_vo_sha and cand_vo_sha) and clean_base and cand_base and clean_base != cand_base
+            ):
+                raise ValueError(
+                    f"Refusing residual merge across unverified OSCAR-folded bases ({clean_base!r} vs {cand_base!r}) "
+                    "without matching rotation_sha256 / vo_basis_sha256."
+                )
 
     global_set = {int(li) for li in global_layers}
     if not global_set:
@@ -207,9 +454,10 @@ def merge_global_task_arithmetic_tensors(
     alpha_pattern: Dict[str, float] = {}
 
     global_merged_count = 0
+    cand_global_matched_count = 0
     non_global_clean_count = 0
     global_cand_only_count = 0
-    cand_only_proj_names: Set[str] = set()
+    cand_only_module_names: Set[str] = set()
     emitted_global_targets: List[Tuple[str, Any, Any, Any, int]] = []
     max_svd_rel_err = 0.0
 
@@ -257,11 +505,10 @@ def merge_global_task_arithmetic_tensors(
             sc = 0.0
             ac = bc = None
             global_cand_only_count += 1
-            m_g = _GLOBAL_LORA_PREFIX_RE.match(f"{pfx}.lora_A.weight")
-            if m_g is not None:
-                cand_only_proj_names.add(m_g.group("proj"))
+            cand_only_module_names.add(pat_key)
 
         if in_x:
+            cand_global_matched_count += 1
             ax, bx = cand_ab[pfx]
             rx = int(ax.shape[0])
             sx = _lora_scale(cand_cfg, pfx, rx)
@@ -358,28 +605,55 @@ def merge_global_task_arithmetic_tensors(
         raise RuntimeError(
             f"Matched 0 global attention LoRA modules for global_layers={sorted(global_set)}"
         )
+    # P1-4 (#781/#783): Never silently zero out clean global weights at alpha > 0 when the
+    # candidate adapter contains zero matching global modules!
+    if alpha_f > 0.0 and cand_global_matched_count == 0:
+        raise ValueError(
+            f"Candidate adapter matched 0 global attention LoRA modules for global_layers={sorted(global_set)} "
+            f"with alpha={alpha_f}; refusing to silently scale/zero clean global weights"
+        )
 
     out_cfg["rank_pattern"] = rank_pattern
     out_cfg["alpha_pattern"] = alpha_pattern
 
-    # P2 (#755): Ensure candidate-only global modules are covered by out_cfg["target_modules"].
-    if cand_only_proj_names:
+    # P1-4 (#781/#783): Use exact PEFT 0.22 `re.fullmatch` semantics and full module names
+    # (never bare proj names or `re.search`, which either leak onto SWA layers or let PEFT drop modules).
+    if cand_only_module_names:
         tm = out_cfg.get("target_modules")
         if isinstance(tm, list):
-            for pn in sorted(cand_only_proj_names):
-                if pn not in tm:
-                    tm.append(pn)
+            for mod_name in sorted(cand_only_module_names):
+                already_matched = any(
+                    mod_name == str(t) or mod_name.endswith(f".{t}") for t in tm
+                )
+                if not already_matched:
+                    tm.append(mod_name)
             out_cfg["target_modules"] = tm
         elif isinstance(tm, str) and tm:
             missing_cand_pfxs = [
-                _strip_peft_prefix(pfx)
-                for pfx, _a, _b, _tdw, _ro in emitted_global_targets
-                if pfx not in clean_ab and re.fullmatch(tm, _strip_peft_prefix(pfx)) is None
-                and re.search(tm, _strip_peft_prefix(pfx)) is None
+                mod_name
+                for mod_name in sorted(cand_only_module_names)
+                if re.fullmatch(tm, mod_name) is None
             ]
             if missing_cand_pfxs:
-                extra_rx = "|".join(re.escape(mp) for mp in sorted(set(missing_cand_pfxs)))
+                extra_rx = "|".join(re.escape(mp) for mp in missing_cand_pfxs)
                 out_cfg["target_modules"] = f"(?:{tm})|(?:{extra_rx})"
+        else:
+            out_cfg["target_modules"] = sorted(cand_only_module_names)
+
+    # Verify target_modules matches every emitted global module under PEFT 0.22 exact semantics.
+    final_tm = out_cfg.get("target_modules")
+    for pfx, _a_out, _b_out, _tdw, _r_out in emitted_global_targets:
+        stripped = _strip_peft_prefix(pfx)
+        if isinstance(final_tm, str) and final_tm:
+            if re.fullmatch(final_tm, stripped) is None:
+                raise RuntimeError(
+                    f"Merged target_modules regex {final_tm!r} fails PEFT re.fullmatch on emitted global module {stripped!r}"
+                )
+        elif isinstance(final_tm, list):
+            if not any(stripped == str(t) or stripped.endswith(f".{t}") for t in final_tm):
+                raise RuntimeError(
+                    f"Merged target_modules list does not cover emitted global module {stripped!r}"
+                )
 
     # P1-5 (#755/#756): Verify every emitted global module using the FINAL serialized out_cfg
     # (exact PEFT pattern resolution) so stale/shadowed patterns can never pass silently!
@@ -448,6 +722,8 @@ def merge_global_task_arithmetic_dirs(
 
     clean_cfg = json.loads(clean_c.read_text(encoding="utf-8"))
     cand_cfg = json.loads(cand_c.read_text(encoding="utf-8"))
+    clean_fp = read_base_fingerprint_file(clean_dir)
+    cand_fp = read_base_fingerprint_file(cand_dir)
     clean_tensors = load_file(str(clean_w), device="cpu")
     cand_tensors = load_file(str(cand_w), device="cpu")
 
@@ -462,6 +738,8 @@ def merge_global_task_arithmetic_dirs(
         svd_rank=svd_rank,
         residual=residual,
         allow_mismatched_base=allow_mismatched_base,
+        clean_base_fingerprint=clean_fp,
+        cand_base_fingerprint=cand_fp,
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -469,6 +747,12 @@ def merge_global_task_arithmetic_dirs(
     out_c = out_dir / "adapter_config.json"
     save_file(merged_tensors, str(out_w))
     out_c.write_text(json.dumps(merged_cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    # P1-3 (#781/#783): Persist immutable V/O base fingerprint sidecar on merged adapter.
+    merged_base_fp = clean_fp or compute_base_model_vo_fingerprint(
+        str(merged_cfg.get("base_model_name_or_path") or "")
+    )
+    write_base_fingerprint_file(out_dir, merged_base_fp)
 
     # Copy tokenizer files from clean adapter dir when present so PEFT/eval scripts load seamlessly.
     for tok_name in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja"):

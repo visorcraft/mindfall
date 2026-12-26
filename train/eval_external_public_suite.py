@@ -1281,6 +1281,14 @@ def run_external_eval(args: argparse.Namespace) -> Dict[str, Any]:
         trace_path.unlink()
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)
+    if args.adapter_path:
+        from task_arithmetic_global_merge import verify_adapter_base_compatibility
+
+        verify_adapter_base_compatibility(
+            args.model,
+            Path(args.adapter_path),
+            allow_mismatched_base=bool(getattr(args, "allow_mismatched_base", False)),
+        )
     base_model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device)
     if args.adapter_path:
         from peft import PeftModel
@@ -1559,6 +1567,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--model", default="nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16")
     p.add_argument("--adapter-path", default="")
     p.add_argument("--adapter-scale", type=float, default=1.0)
+    p.add_argument("--allow-mismatched-base", action="store_true", default=False, help="Override fail-closed immutable adapter/base V/O fingerprint compatibility check")
     p.add_argument("--retriever-dir", default="")
     p.add_argument("--arms", default=",".join(DEFAULT_EXTERNAL_ARMS))
     p.add_argument("--scope", default="fa_5_11_17_23", choices=["fa_5_11_17_23", "fa_plus_22", "full_0_23"])

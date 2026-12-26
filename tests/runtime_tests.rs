@@ -9572,6 +9572,7 @@ fn s3_authorization_validation_and_security_guards_fail_closed() {
         rank0_chunk_id: None,
         chunk_layout_unknown: false,
         constituent_memory_ids: Vec::new(),
+        captured_token_origin: None,
     };
     qwen_dir
         .stage_and_publish(
@@ -13733,7 +13734,10 @@ fn increment_b2_wire_only_kv_session_and_lazy_upgrade_and_superpage() {
         .compose_superpage(&[p1_wire.clone(), p2_wire], 64)
         .unwrap();
     assert_eq!(sp.n_tokens, n_tokens * 2);
-    assert!(sp.tensors_materialized());
+    assert!(!sp.tensors_materialized());
+    let (sp_lazy_k, sp_lazy_v) = sp.materialize_f32().unwrap();
+    assert_eq!(sp_lazy_k.len(), 4);
+    assert_eq!(sp_lazy_v.len(), 4);
     sess.authorize_prepared_page_for_turn(&sp, 1, None, 1, 1, 500, true)
         .unwrap();
 

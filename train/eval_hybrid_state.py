@@ -27,12 +27,14 @@ Stdlib only, no import-time side effects.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import http.client
 import importlib
 import json
 import math
 import re
+import string
 import struct
 import sys
 from dataclasses import dataclass
@@ -1151,70 +1153,94 @@ def count_leaks(
 
 
 # ---------------------------------------------------------------------------
-# Metrics
+# Metrics — canonical p57 / eval_approach1 exact parity (stdlib-only)
 # ---------------------------------------------------------------------------
 
-_SYMBOL_RE = re.compile('[A-Za-z_][A-Za-z0-9_]*(?:(?:[.]|::|->)[A-Za-z_][A-Za-z0-9_]*)*')
-_ARTICLES = ('a', 'an', 'the')
+_PUNCT_TABLE = str.maketrans(string.punctuation, ' ' * len(string.punctuation))
+_SPECIAL_TOK_RE = re.compile(r'<turn\|>|<eos>|<\|im_end\|>|<\|eot_id\|>')
+_CITATION_PATTERNS = (
+    re.compile(r'\[mem:(\d+)\]'),
+    re.compile(r'\[id=(\d+)\]'),
+    re.compile(r'<cite\s+id="(\d+)"\s*/>'),
+)
 
 
-def _is_code_like(symbol: str) -> bool:
-    if any(ch in symbol for ch in ('_', '.', ':', '-')):
-        return True
-    if any(ch.isdigit() for ch in symbol):
-        return True
-    return any(ch.isupper() for ch in symbol[1:])
+def _strip_citations_and_special_tokens(text: str) -> str:
+    cleaned = _SPECIAL_TOK_RE.sub(' ', str(text))
+    for pat in _CITATION_PATTERNS:
+        cleaned = pat.sub(' ', cleaned)
+    return cleaned
 
 
 def normalize_answer(text: str) -> str:
-    lowered = str(text).lower()
-    cleaned = ''.join(
-        ch if (ch.isalnum() or ch.isspace()) else ' ' for ch in lowered
-    )
-    tokens = [token for token in cleaned.split() if token not in _ARTICLES]
-    return ' '.join(tokens)
+    """Canonical answer normalization matching `eval_approach1.compute_answer_token_f1`.
+
+    Strips required citation markers (`[mem:ID]`, `[id=ID]`, `<cite id="ID"/>`) and
+    chat special tokens before lowercasing and replacing ASCII punctuation with spaces.
+    """
+    cleaned = _strip_citations_and_special_tokens(text).lower().translate(_PUNCT_TABLE)
+    return ' '.join(t for t in cleaned.split() if t)
 
 
-def compute_ans_f1(gold: str, pred: str) -> float:
+def compute_ans_f1(gold: str, pred: str) -> Optional[float]:
+    """Canonical bag-of-tokens F1 matching `eval_approach1.compute_answer_token_f1`."""
     gold_tokens = normalize_answer(gold).split()
+    if not gold_tokens:
+        return None
     pred_tokens = normalize_answer(pred).split()
-    if not gold_tokens or not pred_tokens:
+    if not pred_tokens:
         return 0.0
-    common = 0
-    remaining = list(pred_tokens)
-    for token in gold_tokens:
-        if token in remaining:
-            remaining.remove(token)
-            common += 1
-    if common == 0:
+    common = Counter(pred_tokens) & Counter(gold_tokens)
+    num_same = sum(common.values())
+    if num_same == 0:
         return 0.0
-    precision = common / float(len(pred_tokens))
-    recall = common / float(len(gold_tokens))
-    return 2 * precision * recall / (precision + recall)
-
-
-def _symbol_present_exact(symbol: str, text: str) -> bool:
-    """Exact code-token boundary check so 'Foo' does NOT match 'FooBar'."""
-    pattern = re.compile('(?<![A-Za-z0-9_])' + re.escape(symbol) + '(?![A-Za-z0-9_])')
-    return bool(pattern.search(text))
+    precision = num_same / float(len(pred_tokens))
+    recall = num_same / float(len(gold_tokens))
+    return 2.0 * precision * recall / (precision + recall)
 
 
 def compute_exact_symbol_metrics(
     expected_symbols: Sequence[str],
     answer: str,
 ) -> Tuple[Optional[float], Optional[float], Optional[float]]:
-    """Return (recall, precision, f1) over expected symbols present on a token boundary."""
-    expected = [str(sym) for sym in expected_symbols if str(sym)]
+    """Return `(recall, precision, f1)` matching `eval_approach1.compute_exact_symbol_metrics`.
+
+    Strips citation tags and chat special tokens before scanning, matches expected symbols
+    on exact code-token boundaries, and extracts unmatched predicted code symbols via the
+    canonical `_LOCKED_SYMBOL_TOKEN_RE` (identical to `eval_approach1.SYMBOL_TOKEN_RE`).
+    """
+    expected = {str(sym) for sym in expected_symbols if str(sym)}
     if not expected:
         return (None, None, None)
-    found = [sym for sym in expected if _symbol_present_exact(sym, answer)]
-    recall = len(found) / float(len(expected))
-    answer_symbols = {sym for sym in _SYMBOL_RE.findall(answer) if _is_code_like(sym)}
-    denom = max(len(answer_symbols), len(found))
-    precision = (len(found) / float(denom)) if denom else 0.0
-    if precision + recall == 0:
-        return (recall, precision, 0.0)
-    f1 = 2 * precision * recall / (precision + recall)
+
+    cleaned = _strip_citations_and_special_tokens(answer)
+    matched_expected = set()
+    matched_spans: List[Tuple[int, int]] = []
+    for sym in expected:
+        pat = re.compile('(?<![A-Za-z0-9_])' + re.escape(sym) + '(?![A-Za-z0-9_])')
+        found_any = False
+        for m in pat.finditer(cleaned):
+            matched_spans.append((m.start(), m.end()))
+            found_any = True
+        if found_any:
+            matched_expected.add(sym)
+
+    unmatched_pred = set()
+    for m in _LOCKED_SYMBOL_TOKEN_RE.finditer(cleaned):
+        ptok = m.group(0)
+        if ptok in matched_expected:
+            continue
+        ps, pe = m.start(), m.end()
+        if any(not (pe <= ms or ps >= me) for ms, me in matched_spans):
+            if ptok in expected:
+                unmatched_pred.add(ptok)
+            continue
+        unmatched_pred.add(ptok)
+
+    pred_symbols = matched_expected | unmatched_pred
+    recall = len(matched_expected) / float(len(expected))
+    precision = (len(matched_expected) / float(len(pred_symbols))) if pred_symbols else 0.0
+    f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0.0 else 0.0
     return (recall, precision, f1)
 
 
@@ -2095,7 +2121,7 @@ def convert_locked_120_rows(
         explicit_syms = row.get('expected_symbols')
         if explicit_syms:
             expected_symbols = [str(s) for s in explicit_syms if str(s)]
-        elif (not should_abstain) and gold_answer:
+        elif gold_answer:
             expected_symbols = _extract_locked_expected_symbols(str(gold_answer))
         else:
             expected_symbols = []

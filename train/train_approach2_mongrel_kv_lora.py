@@ -30,6 +30,7 @@ Resolved Codex Round-9 invariants:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import math
@@ -1029,6 +1030,57 @@ def _move_cited_block_first(doc_txt: str, answer: str) -> str:
     return joined
 
 
+def _extract_gold_factual_tokens(answer: str) -> List[str]:
+    """Extract non-citation factual tokens (code symbols + significant literals) from `answer`."""
+    cleaned = re.sub(r"\[mem:\d+\]|\[id=\d+\]|<cite\s+id=\"\d+\"\s*/>", " ", str(answer or ""))
+    stop = frozenset({
+        "the", "and", "for", "from", "with", "that", "this", "these", "those",
+        "are", "was", "were", "have", "has", "had", "not", "into", "onto",
+        "under", "over", "above", "below", "about", "between", "according",
+        "memory", "record", "records", "evidence", "insufficient", "based",
+        "cannot", "determine", "answer", "value", "there", "their", "which",
+    })
+    out: List[str] = []
+    seen: set[str] = set()
+    for tok in re.findall(r"[A-Za-z0-9_./:-]{3,}", cleaned):
+        tok_s = tok.strip(".,:;!?()[]{}\"'")
+        if len(tok_s) < 3:
+            continue
+        low = tok_s.lower()
+        if low in stop:
+            continue
+        if low not in seen:
+            seen.add(low)
+            out.append(tok_s)
+    return out
+
+
+def _gold_factual_spans_retained(
+    packed_doc: str,
+    required_hits: Sequence[Dict[str, Any]],
+    answer: str,
+) -> bool:
+    """Return True iff every gold factual token present in uncompacted required hits survives in `packed_doc`."""
+    req_body = "\n".join(str(h.get("content") or "") for h in required_hits)
+    if not req_body:
+        return True
+    gold_toks = _extract_gold_factual_tokens(answer)
+    if not gold_toks:
+        return True
+    req_low = req_body.lower()
+    pack_low = packed_doc.lower()
+    for tok in gold_toks:
+        t_low = tok.lower()
+        is_code = ("_" in tok) or ("::" in tok) or ("-" in tok) or any(c.isdigit() for c in tok)
+        if is_code:
+            if tok in req_body and tok not in packed_doc:
+                return False
+        else:
+            if t_low in req_low and t_low not in pack_low:
+                return False
+    return True
+
+
 def _pack_doc_txt_with_eval_packer(
     tokenizer: Any,
     doc_txt: str,
@@ -1038,6 +1090,7 @@ def _pack_doc_txt_with_eval_packer(
     answer: str = "",
     normalize_headers: bool = False,
     required_doc_ids: Optional[Sequence[Any]] = None,
+    compaction_stats: Optional[Dict[str, int]] = None,
 ) -> Optional[str]:
     """Pack training `[mem:ID]` blocks through the exact eval packer (`_pack_evidence_hits_within_budget`).
 
@@ -1109,21 +1162,36 @@ def _pack_doc_txt_with_eval_packer(
         rank_weighted_compaction=False,
     )
     packed_doc = str(packed.get("doc_txt") or "")
-    # Fast path: entire page fits uncompacted (zero risk of truncating required gold evidence).
+    # Fast path 1: entire page fits uncompacted (zero risk of truncating required gold evidence).
     if (
         packed_doc
         and not bool(packed.get("was_truncated", False))
         and _all_cited_ids_retained(packed_doc, answer, required_doc_ids=required_doc_ids)
     ):
+        if compaction_stats is not None:
+            compaction_stats["uniform_untruncated"] = compaction_stats.get("uniform_untruncated", 0) + 1
         return packed_doc
 
-    # P1-2 (#755/#756): When budget requires compaction and required IDs exist, NEVER compact
-    # required blocks (protects gold factual literals from silent word truncation). Keep all
-    # required hits verbatim (`compact_tokens_per_item=0`) and compact/drop distractors only.
+    # P1-1 (#781/#783): Try uniform eval-packer FIRST even when truncated, and keep it whenever
+    # all required IDs AND all gold factual spans survive — eliminates the gold-length shortcut!
+    req_indices = [idx for idx, h in enumerate(hits) if str(h.get("id")) in req_ids]
+    dist_indices = [idx for idx, h in enumerate(hits) if str(h.get("id")) not in req_ids]
+    req_only_hits = [hits[idx] for idx in req_indices]
+    if (
+        packed_doc
+        and _all_cited_ids_retained(packed_doc, answer, required_doc_ids=required_doc_ids)
+        and (not req_only_hits or _gold_factual_spans_retained(packed_doc, req_only_hits, answer))
+    ):
+        if compaction_stats is not None:
+            compaction_stats["uniform_compacted_kept"] = (
+                compaction_stats.get("uniform_compacted_kept", 0) + 1
+            )
+        return packed_doc
+
+    # Protected fallback (ONLY when uniform compaction actually dropped a required ID or gold literal):
+    # keep required hits verbatim (`0`) AND ALSO keep >= 1 length-matched distractor(s) verbatim (`0`)
+    # so the model cannot exploit block length or absence of `...` as a gold-block shortcut!
     if req_ids:
-        req_indices = [idx for idx, h in enumerate(hits) if str(h.get("id")) in req_ids]
-        dist_indices = [idx for idx, h in enumerate(hits) if str(h.get("id")) not in req_ids]
-        req_only_hits = [hits[idx] for idx in req_indices]
         if not req_only_hits:
             return None
 
@@ -1147,32 +1215,63 @@ def _pack_doc_txt_with_eval_packer(
         if not _all_cited_ids_retained(req_only_doc, answer, required_doc_ids=required_doc_ids):
             return None
 
+        req_word_lens = sorted(len(str(h.get("content") or "").split()) for h in req_only_hits)
+        req_med_words = req_word_lens[len(req_word_lens) // 2] if req_word_lens else 0
+
         for k_dist in range(len(dist_indices), -1, -1):
-            kept_idx_set = set(req_indices) | set(dist_indices[:k_dist])
+            kept_dist = dist_indices[:k_dist]
+            kept_idx_set = set(req_indices) | set(kept_dist)
             cand_hits = [h for idx, h in enumerate(hits) if idx in kept_idx_set]
-            # First try uncompacted distractors for this k_dist.
+            # First try all kept blocks uncompacted for this k_dist.
             uncomp_doc = _fmt_eval(cand_hits)
             if int(max_doc_tokens) <= 0 or _tok_len(uncomp_doc) <= int(max_doc_tokens):
                 if _all_cited_ids_retained(uncomp_doc, answer, required_doc_ids=required_doc_ids):
+                    if compaction_stats is not None:
+                        compaction_stats["protected_fallback"] = (
+                            compaction_stats.get("protected_fallback", 0) + 1
+                        )
                     return uncomp_doc
             if k_dist == 0:
                 break
-            # Binary search distractor-only word compaction budget while keeping required blocks verbatim (0).
-            lo, hi = 1, max(16, int(max_doc_tokens))
-            best_cand_doc: Optional[str] = None
-            while lo <= hi:
-                mid_w = (lo + hi) // 2
-                per_item = [0 if str(h.get("id")) in req_ids else mid_w for h in cand_hits]
-                cand_doc = _fmt_eval(cand_hits, per_item=per_item)
-                if _tok_len(cand_doc) <= int(max_doc_tokens):
-                    best_cand_doc = cand_doc
-                    lo = mid_w + 1
-                else:
-                    hi = mid_w - 1
-            if best_cand_doc and _all_cited_ids_retained(
-                best_cand_doc, answer, required_doc_ids=required_doc_ids
-            ):
-                return best_cand_doc
+            # Rank kept distractors by word-length proximity to required blocks so >= 1 matched
+            # distractor stays uncompacted alongside required blocks whenever budget allows.
+            matched_dist_order = sorted(
+                kept_dist,
+                key=lambda di: (
+                    abs(len(str(hits[di].get("content") or "").split()) - req_med_words),
+                    di,
+                ),
+            )
+            max_uncomp_dist = min(len(matched_dist_order), max(1, len(req_indices)))
+            for n_uncomp_d in range(max_uncomp_dist, -1, -1):
+                uncomp_ids = set(req_ids) | {
+                    str(hits[di].get("id")) for di in matched_dist_order[:n_uncomp_d]
+                }
+                if len(uncomp_ids) == len(cand_hits):
+                    continue
+                lo, hi = 1, max(16, int(max_doc_tokens))
+                best_cand_doc: Optional[str] = None
+                while lo <= hi:
+                    mid_w = (lo + hi) // 2
+                    per_item = [0 if str(h.get("id")) in uncomp_ids else mid_w for h in cand_hits]
+                    cand_doc = _fmt_eval(cand_hits, per_item=per_item)
+                    if _tok_len(cand_doc) <= int(max_doc_tokens):
+                        best_cand_doc = cand_doc
+                        lo = mid_w + 1
+                    else:
+                        hi = mid_w - 1
+                if best_cand_doc and _all_cited_ids_retained(
+                    best_cand_doc, answer, required_doc_ids=required_doc_ids
+                ):
+                    if compaction_stats is not None:
+                        compaction_stats["protected_fallback"] = (
+                            compaction_stats.get("protected_fallback", 0) + 1
+                        )
+                        if n_uncomp_d > 0:
+                            compaction_stats["protected_matched_distractors"] = (
+                                compaction_stats.get("protected_matched_distractors", 0) + 1
+                            )
+                    return best_cand_doc
         return None
 
     if packed_doc and _all_cited_ids_retained(packed_doc, answer, required_doc_ids=required_doc_ids):
@@ -2846,6 +2945,82 @@ def compute_v_hidden_kd_loss(
     return loss, float(loss.detach().item()), len(terms)
 
 
+def _find_anchored_leading_cite_close_token_pos(
+    answer_text: str,
+    ans_offsets: Sequence[Tuple[int, int]],
+    valid_chunk_ids: Sequence[Any],
+) -> Optional[int]:
+    """Return the answer-relative token index covering the closing `]` of the LAST
+    anchored leading `[mem:ID]` citation at the start of `answer_text` whose ID is in
+    `valid_chunk_ids`.
+
+    Returns `None` when `answer_text` does not begin with a valid `[mem:ID]` citation
+    (e.g. trailing citation `"Oslo [mem:20]"`), and skips past ALL contiguous leading
+    citations (e.g. `"[mem:10] [mem:20] Oslo"` returns the closing `]` of `[mem:20]`).
+    """
+    if not answer_text or not ans_offsets or not valid_chunk_ids:
+        return None
+    valid_set = {str(c) for c in valid_chunk_ids}
+    pos_char = 0
+    last_close_char = -1
+    while pos_char < len(answer_text):
+        m_lead = re.match(r"\s*\[mem:(\d+)\]", answer_text[pos_char:])
+        if m_lead is None or m_lead.group(1) not in valid_set:
+            break
+        last_close_char = pos_char + m_lead.end() - 1
+        pos_char += m_lead.end()
+    if last_close_char < 0:
+        return None
+    for tok_i, (st, en) in enumerate(ans_offsets):
+        if st <= last_close_char < en:
+            return int(tok_i)
+        if st > last_close_char:
+            break
+    return None
+
+
+def compute_w20_direct_eos_margin_loss(
+    torch_mod: Any,
+    logits_1d: Any,
+    eos_token_ids: Sequence[int],
+    *,
+    should_stop: bool = True,
+    gamma: float = 1.0,
+) -> Tuple[Optional[Any], Optional[float]]:
+    """Direct stop-vs-continue log-odds margin loss (`#781`/`#783`):
+
+        m = LSE_{e in eos}(z_e) - LSE_{i not in eos}(z_i) = log(p_eos / (1 - p_eos))
+        should_stop=True  -> softplus(gamma - m)   (pushes EOS mass above ALL non-EOS!)
+        should_stop=False -> softplus(gamma + m)   (suppresses premature EOS!)
+
+    Fixes the ~111x gradient attenuation of mean top-8 non-EOS unlikelihood (`short_eos`)
+    while remaining smoothly bounded with linear asymptote when `p_eos` is tiny.
+    """
+    if logits_1d is None or not eos_token_ids:
+        return None, None
+    z = logits_1d.float()
+    if z.ndim != 1 or int(z.numel()) < 2:
+        return None, None
+    vocab = int(z.numel())
+    valid_eos = sorted({int(e) for e in eos_token_ids if 0 <= int(e) < vocab})
+    if not valid_eos or len(valid_eos) >= vocab:
+        return None, None
+    eos_idx = torch_mod.tensor(valid_eos, dtype=torch_mod.long, device=z.device)
+    lse_eos = torch_mod.logsumexp(z.index_select(0, eos_idx), dim=0)
+    eos_mask = torch_mod.zeros(vocab, dtype=torch_mod.bool, device=z.device)
+    eos_mask.scatter_(0, eos_idx, True)
+    z_non = z.masked_fill(eos_mask, float("-inf"))
+    lse_non = torch_mod.logsumexp(z_non, dim=0)
+    margin = lse_eos - lse_non
+    g = float(gamma)
+    arg = (g - margin) if should_stop else (g + margin)
+    loss = torch_mod.nn.functional.softplus(arg)
+    val = float(loss.detach().item())
+    if not math.isfinite(val):
+        return None, None
+    return loss, val
+
+
 def compute_privileged_clean_support_kl_loss(
     torch_mod: Any,
     student_logits: Any,
@@ -2879,30 +3054,16 @@ def compute_privileged_clean_support_kl_loss(
 
     body_start_pos = start_pos
     if exclude_cite_prefix and ans_offsets and answer_text and valid_chunk_ids:
-        # P1-1 (#755/#756): Advance ONLY past anchored leading `[mem:ID]` citation(s) at the start
-        # of `answer_text` — never slice off factual answer tokens before a trailing citation like
-        # `"Oslo [mem:20]"` (which would leave only EOS supervised and blind CE safety fallback!).
-        valid_set = {str(c) for c in valid_chunk_ids}
-        pos_char = 0
-        last_close_char = -1
-        while pos_char < len(answer_text):
-            m_lead = re.match(r"\s*\[mem:(\d+)\]", answer_text[pos_char:])
-            if m_lead is None or m_lead.group(1) not in valid_set:
-                break
-            last_close_char = pos_char + m_lead.end() - 1
-            pos_char += m_lead.end()
-        if last_close_char >= 0:
-            cite_close_tok: Optional[int] = None
-            for tok_i, (st, en) in enumerate(ans_offsets):
-                if st <= last_close_char < en:
-                    cite_close_tok = tok_i
-                    break
-                if st > last_close_char:
-                    break
-            if cite_close_tok is not None:
-                cand_start = int(q_len) + int(cite_close_tok)
-                if start_pos < cand_start < end_pos:
-                    body_start_pos = cand_start
+        # P1-1 (#755/#756) + P1-2 (#781/#783): Share anchored last-leading-citation helper so
+        # trailing citations (`"Oslo [mem:20]"`) never drop factual prefixes and multi-cite
+        # openings (`"[mem:10] [mem:20] Oslo"`) advance past the last leading citation.
+        cite_close_tok = _find_anchored_leading_cite_close_token_pos(
+            answer_text, ans_offsets, valid_chunk_ids
+        )
+        if cite_close_tok is not None:
+            cand_start = int(q_len) + int(cite_close_tok)
+            if start_pos < cand_start < end_pos:
+                body_start_pos = cand_start
 
     dev = student_logits.device
     tgt = torch_mod.tensor(
@@ -4149,6 +4310,23 @@ def _save_adapter_checkpoint(
         peft_model.save_pretrained(str(ckpt_dir))
     if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
         tokenizer.save_pretrained(str(ckpt_dir))
+    # P1-3 (#781/#783): Persist immutable V/O base fingerprint sidecar alongside every saved adapter.
+    try:
+        from task_arithmetic_global_merge import (
+            compute_base_model_vo_fingerprint,
+            write_base_fingerprint_file,
+        )
+
+        cfg_p = ckpt_dir / "adapter_config.json"
+        adp_base = ""
+        if cfg_p.is_file():
+            adp_base = str(json.loads(cfg_p.read_text(encoding="utf-8")).get("base_model_name_or_path") or "")
+        if not adp_base:
+            adp_base = str(meta.get("folded_base_model_dir") or meta.get("model") or "")
+        base_fp = meta.get("base_vo_fingerprint") or compute_base_model_vo_fingerprint(adp_base)
+        write_base_fingerprint_file(ckpt_dir, base_fp)
+    except Exception:
+        pass
     _ap, weights_sha, cfg_sha = validate_and_hash_adapter_dir(str(ckpt_dir))
     summary = {
         **meta,
@@ -4504,6 +4682,27 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             if hasattr(base_model, "config") and hasattr(base_model.config, "_name_or_path"):
                 base_model.config._name_or_path = folded_base_model_dir
             pre_qat_oscar_rv_report["folded_base_model_dir"] = folded_base_model_dir
+            # P1-3 (#781/#783): Persist immutable V/O basis & rotation fingerprint on folded_base_model.
+            try:
+                from task_arithmetic_global_merge import (
+                    compute_base_model_vo_fingerprint,
+                    write_base_fingerprint_file,
+                )
+
+                rot_sha = hashlib.sha256(
+                    json.dumps(pre_qat_oscar_rv_report.get("layers") or {}, sort_keys=True).encode("utf-8")
+                ).hexdigest()
+                folded_fp = compute_base_model_vo_fingerprint(
+                    folded_base_model_dir,
+                    is_oscar_rv_folded=True,
+                    rotation_kind="oscar_rv",
+                    rotation_layers=[int(k) for k in sorted((pre_qat_oscar_rv_report.get("layers") or {}).keys(), key=int)],
+                    rotation_sha256=rot_sha,
+                )
+                write_base_fingerprint_file(folded_dir, folded_fp)
+                pre_qat_oscar_rv_report["base_vo_fingerprint"] = folded_fp
+            except Exception:
+                pass
         print(
             f"[mkv-lora] Pre-QAT pure-orthogonal OSCAR R_V gate: applied={pre_qat_oscar_rv_report['applied']} "
             f"min_cos={pre_qat_oscar_rv_report['measured_min_cos']} (thresh={pre_qat_oscar_rv_min_cos}) "
@@ -4614,6 +4813,12 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     anti_refusal_weight = float(getattr(args, "anti_refusal_weight", 0.0) or 0.0)
     anti_refusal_prob = float(getattr(args, "anti_refusal_prob", 0.50) or 0.0)
     short_qa_eos_weight = float(getattr(args, "short_qa_eos_weight", 0.0) or 0.0)
+    w20_direct_eos_margin_weight = float(
+        0.0 if getattr(args, "w20_direct_eos_margin_weight", None) is None else args.w20_direct_eos_margin_weight
+    )
+    w20_direct_eos_margin_gamma = float(
+        1.0 if getattr(args, "w20_direct_eos_margin_gamma", None) is None else args.w20_direct_eos_margin_gamma
+    )
     long_ans_anti_eos_weight = float(getattr(args, "long_ans_anti_eos_weight", 0.0) or 0.0)
     slot0_distractor_ul_weight = float(getattr(args, "slot0_distractor_ul_weight", 0.0) or 0.0)
     slot0_cite_ul_weight = float(getattr(args, "slot0_cite_ul_weight", 0.0) or 0.0)
@@ -4845,6 +5050,14 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         raise ValueError(f"--anti-refusal-prob must be in [0, 1] (got {anti_refusal_prob!r})")
     if not math.isfinite(short_qa_eos_weight) or short_qa_eos_weight < 0.0:
         raise ValueError(f"--short-qa-eos-weight must be finite >= 0 (got {short_qa_eos_weight!r})")
+    if not math.isfinite(w20_direct_eos_margin_weight) or w20_direct_eos_margin_weight < 0.0:
+        raise ValueError(
+            f"--w20-direct-eos-margin-weight must be finite >= 0 (got {w20_direct_eos_margin_weight!r})"
+        )
+    if not math.isfinite(w20_direct_eos_margin_gamma) or w20_direct_eos_margin_gamma < 0.0:
+        raise ValueError(
+            f"--w20-direct-eos-margin-gamma must be finite >= 0 (got {w20_direct_eos_margin_gamma!r})"
+        )
     if not math.isfinite(long_ans_anti_eos_weight) or long_ans_anti_eos_weight < 0.0:
         raise ValueError(f"--long-ans-anti-eos-weight must be finite >= 0 (got {long_ans_anti_eos_weight!r})")
     if not math.isfinite(slot0_distractor_ul_weight) or slot0_distractor_ul_weight < 0.0:
@@ -5001,6 +5214,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     anti_bare_cite_cf_applied = 0
     anti_refusal_applied = 0
     short_qa_eos_applied = 0
+    w20_direct_eos_margin_applied = 0
     long_ans_anti_eos_applied = 0
     slot0_distractor_ul_applied = 0
     slot0_cite_ul_applied = 0
@@ -6042,6 +6256,24 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                 if math.isfinite(float(ul_short.detach())):
                                     loss = loss + short_qa_eos_weight * ul_short
                                     short_qa_eos_applied += 1
+                if (
+                    w20_direct_eos_margin_weight > 0.0
+                    and d_ids
+                    and not is_abstain_ex
+                    and 1 <= gold_words <= 20
+                ):
+                    eos_pred_pos = len(qa_ids) - 2
+                    if eos_pred_pos >= len(q_ids) - 1 and eos_pred_pos < int(student_logits.shape[1]):
+                        eos_m_loss, eos_m_val = compute_w20_direct_eos_margin_loss(
+                            torch,
+                            student_logits[0, eos_pred_pos, :],
+                            eos_ids,
+                            should_stop=True,
+                            gamma=w20_direct_eos_margin_gamma,
+                        )
+                        if eos_m_loss is not None and eos_m_val is not None and math.isfinite(eos_m_val):
+                            loss = loss + float(w20_direct_eos_margin_weight) * eos_m_loss.to(loss.dtype)
+                            w20_direct_eos_margin_applied += 1
                 if long_ans_anti_eos_weight > 0.0 and d_ids and not is_abstain_ex and gold_words >= 200:
                     start_p = len(q_ids)
                     end_p = min(len(qa_ids) - 2, int(student_logits.shape[1]))
@@ -6220,22 +6452,23 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         y_abs_target = 1.0 if is_abstain_ex else 0.0
                         brier_cite_pos: Optional[int] = None
                         brier_post_cite_gold_tid: Optional[int] = None
-                        if w20_brier_post_cite_weight > 0.0 and not is_abstain_ex:
-                            if p10b_cite_idx is not None:
-                                brier_cite_pos = int(p10b_cite_idx)
-                            elif pre_reorder_doc:
-                                valid_brier_ids = [
-                                    str(mid) for mid, _ in _split_mem_result_blocks(pre_reorder_doc)
-                                ]
-                                b_hit = _find_first_matched_cite_close_token_pos(
-                                    ex["answer"], ans_offsets, valid_brier_ids
-                                )
-                                if b_hit is not None:
-                                    b_cand = len(q_ids) + int(b_hit[0])
-                                    if 0 <= b_cand < len(qa_ids):
+                        if w20_brier_post_cite_weight > 0.0 and not is_abstain_ex and pre_reorder_doc:
+                            # P1-2 (#781/#783): Use anchored LAST leading `[mem:ID]` citation helper
+                            # (never first cite anywhere / trailing cite!) and require a non-EOS
+                            # factual token immediately after it.
+                            valid_brier_ids = [
+                                str(mid) for mid, _ in _split_mem_result_blocks(pre_reorder_doc)
+                            ]
+                            lead_cite_tok = _find_anchored_leading_cite_close_token_pos(
+                                ex["answer"], ans_offsets, valid_brier_ids
+                            )
+                            if lead_cite_tok is not None:
+                                b_cand = len(q_ids) + int(lead_cite_tok)
+                                if 0 <= b_cand and (b_cand + 1) < len(qa_ids):
+                                    cand_next_tid = int(qa_ids[b_cand + 1])
+                                    if cand_next_tid not in set(int(e) for e in eos_ids):
                                         brier_cite_pos = b_cand
-                            if brier_cite_pos is not None and (brier_cite_pos + 1) < len(qa_ids):
-                                brier_post_cite_gold_tid = int(qa_ids[brier_cite_pos + 1])
+                                        brier_post_cite_gold_tid = cand_next_tid
                         brier_loss, brier_val, brier_stats = compute_w20_abstention_brier_loss(
                             torch,
                             student_logits,
@@ -6925,6 +7158,13 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 ckpt_dir,
                 {
                     "scope": args.scope,
+                    "model": str(args.model),
+                    "folded_base_model_dir": folded_base_model_dir,
+                    "base_vo_fingerprint": (
+                        pre_qat_oscar_rv_report.get("base_vo_fingerprint")
+                        if pre_qat_oscar_rv_report
+                        else None
+                    ),
                     "layers": list(scope_layers),
                     "step": completed_steps,
                     "loss": mean_loss,
@@ -7045,6 +7285,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "pre_qat_oscar_rv": pre_qat_oscar_rv,
         "pre_qat_oscar_rv_report": pre_qat_oscar_rv_report,
         "folded_base_model_dir": folded_base_model_dir,
+        "base_vo_fingerprint": (
+            pre_qat_oscar_rv_report.get("base_vo_fingerprint")
+            if pre_qat_oscar_rv_report
+            else None
+        ),
         "p10b_distill_applied": p10b_distill_applied,
         "p10b_distill_cite_lock_rows": p10b_distill_cite_lock_rows,
         "p10b_distill_skipped_no_chunks": p10b_distill_skipped_no_chunks,
@@ -7188,6 +7433,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "anti_bare_cite_cf_applied": anti_bare_cite_cf_applied,
         "anti_refusal_applied": anti_refusal_applied,
         "short_qa_eos_applied": short_qa_eos_applied,
+        "w20_direct_eos_margin_weight": w20_direct_eos_margin_weight,
+        "w20_direct_eos_margin_gamma": w20_direct_eos_margin_gamma,
+        "w20_direct_eos_margin_applied": w20_direct_eos_margin_applied,
         "long_ans_anti_eos_applied": long_ans_anti_eos_applied,
         "slot0_distractor_ul_applied": slot0_distractor_ul_applied,
         "slot0_distractor_ul_fire_rate": round(
@@ -7434,6 +7682,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--anti-refusal-weight", type=float, default=0.0, help="Wave 9 T1 refusal-template UL weight on answerable rows, skipping token 0 'I' (default 0.0)")
     p.add_argument("--anti-refusal-prob", type=float, default=0.50, help="Probability of applying Wave 9 T1 refusal-template UL on eligible answerable rows (default 0.50)")
     p.add_argument("--short-qa-eos-weight", type=float, default=0.0, help="Wave 9 T2 UL weight suppressing top-8 non-EOS continuations at final EOS on short gold answers (1..20 words) when p(EOS) < 0.5 (default 0.0)")
+    p.add_argument("--w20-direct-eos-margin-weight", type=float, default=0.0, help="W20 opt-in (#781/#783): direct stop-vs-continue EOS margin softplus(gamma - (LSE_eos - LSE_non_eos)) at final EOS on short gold answers (1..20 words), ~111x stronger than short_qa_eos_weight (default 0.0)")
+    p.add_argument("--w20-direct-eos-margin-gamma", type=float, default=1.0, help="Target log-odds margin gamma for --w20-direct-eos-margin-weight (default 1.0)")
     p.add_argument("--long-ans-anti-eos-weight", type=float, default=0.0, help="Wave 9 T2 UL weight suppressing interior EOS on long gold answers (>=200 words) (default 0.0)")
     p.add_argument("--distractor-page-dropout-prob", type=float, default=0.0, help="Wave 9 T3 probability of dropping each uncited distractor [mem:ID] block on answerable training docs (default 0.0)")
     p.add_argument("--doc-pack-order", choices=("forward", "u_shape", "mix_3way"), default="forward", help="Wave 13/14 opt-in: reorder [mem:ID] blocks in training docs to match eval pack order (default forward; mix_3way=40%% forward/40%% u_shape/20%% shuffle)")

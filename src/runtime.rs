@@ -4568,8 +4568,8 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 .map_err(|_| MindfallError::Runtime("kv_page_session mutex poisoned".into()))?;
             (sess.max_decoded_cache_bytes(), sess.working_set.budget())
         };
-        let mut ref_layer_quants: Option<Vec<(u16, Option<crate::memory_page::KvQuantKind>, u16)>> =
-            None;
+        let mut ref_layer_quants: Option<Vec<(u16, crate::memory_page::KvQuantKind)>> = None;
+        let mut ref_capture_contract: Option<crate::memory_page::KvCaptureContract> = None;
         let invalidated_ids: HashSet<i64> = self
             .store
             .pending_kv_invalidation_receipts(self.config.tenant_id)?
@@ -4620,7 +4620,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 }
             };
             let mut snap_ok = true;
-            for cid in declared_constituents {
+            for &cid in &declared_constituents {
+                if !single_page_mode && selected_memory_ids.contains(&cid) {
+                    snap_ok = false;
+                    break;
+                }
                 if invalidated_ids.contains(&cid) {
                     snap_ok = false;
                     break;
@@ -4661,6 +4665,15 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     )));
                 }
                 continue;
+            }
+            if !single_page_mode {
+                if let Some(ref ref_contract) = ref_capture_contract {
+                    if &crate::memory_page::KvCaptureContract::from_manifest(&manifest)
+                        != ref_contract
+                    {
+                        continue;
+                    }
+                }
             }
             let mut cand_est_decoded_bytes = 0usize;
             let mut cand_blob_bytes = 0usize;
@@ -4709,12 +4722,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                         continue;
                     }
                     if let Some(ref ref_lqs) = ref_layer_quants {
-                        let meta_matches =
-                            lat_meta.layer_quants.len() == ref_lqs.len()
-                                && lat_meta.layer_quants.iter().zip(ref_lqs.iter()).all(
-                                    |(&(lid, q), &(rlid, rq, _))| lid == rlid && rq == Some(q),
-                                );
-                        if !meta_matches {
+                        if lat_meta.layer_quants != *ref_lqs {
                             continue;
                         }
                     }
@@ -4773,20 +4781,28 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             if let Some(first) = selected.first() {
                                 if page.scope != first.scope
                                     || page.quant_label != first.quant_label
+                                    || page.capture_contract() != first.capture_contract()
                                 {
                                     continue;
                                 }
-                                let Ok(blob) = crate::memory_page::decode_mongrel_kv_blob(
+                                // Enforce disjoint complete constituent sets across packed/single pages.
+                                let overlaps_selected = selected_memory_ids
+                                    .contains(&page.memory_id())
+                                    || page
+                                        .constituent_memory_ids()
+                                        .iter()
+                                        .any(|cid| selected_memory_ids.contains(cid));
+                                if overlaps_selected {
+                                    continue;
+                                }
+                                let Ok(meta_hdr) = crate::memory_page::inspect_mongrel_kv_metadata(
                                     page.raw_mongrel_kv_bytes(),
                                 ) else {
                                     continue;
                                 };
-                                let lq: Vec<(u16, Option<crate::memory_page::KvQuantKind>, u16)> =
-                                    blob.layers
-                                        .iter()
-                                        .map(|l| (l.layer_id, l.quant, l.head_dim))
-                                        .collect();
-                                if ref_layer_quants.as_deref() != Some(lq.as_slice()) {
+                                if ref_layer_quants.as_deref()
+                                    != Some(meta_hdr.layer_quants.as_slice())
+                                {
                                     continue;
                                 }
                                 let Some(next_total) = running_tokens.checked_add(page.n_tokens)
@@ -4796,16 +4812,26 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                 if next_total > self.config.kv_superpage_max_tokens {
                                     continue;
                                 }
+                                let pin_res = session_arc
+                                    .lock()
+                                    .map_err(|_| {
+                                        MindfallError::Runtime(
+                                            "kv_page_session mutex poisoned".into(),
+                                        )
+                                    })
+                                    .and_then(|mut sess| sess.pin_prepared_page(&page));
+                                let Ok(keys) = pin_res else {
+                                    continue;
+                                };
+                                pin_guard.pinned_keys.extend(keys);
                                 running_tokens = next_total;
                                 running_decoded_bytes =
                                     running_decoded_bytes.saturating_add(cand_est_decoded_bytes);
                                 running_ws_bytes = running_ws_bytes.saturating_add(cand_blob_bytes);
-                                if let Ok(mut sess) = session_arc.lock() {
-                                    if let Ok(keys) = sess.pin_prepared_page(&page) {
-                                        pin_guard.pinned_keys.extend(keys);
-                                    }
-                                }
                                 selected_memory_ids.insert(page.memory_id());
+                                for &cid in page.constituent_memory_ids() {
+                                    selected_memory_ids.insert(cid);
+                                }
                                 selected.push(page);
                             } else {
                                 if page.n_tokens > self.config.kv_superpage_max_tokens {
@@ -4824,25 +4850,38 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                     // Local sliding-window scopes stay single-page (fail-safe fallback).
                                     return Ok(Some(page));
                                 }
-                                if let Ok(blob) = crate::memory_page::decode_mongrel_kv_blob(
+                                let Ok(meta_hdr) = crate::memory_page::inspect_mongrel_kv_metadata(
                                     page.raw_mongrel_kv_bytes(),
-                                ) {
-                                    ref_layer_quants = Some(
-                                        blob.layers
-                                            .iter()
-                                            .map(|l| (l.layer_id, l.quant, l.head_dim))
-                                            .collect(),
-                                    );
-                                }
+                                ) else {
+                                    continue;
+                                };
+                                let pin_res = session_arc
+                                    .lock()
+                                    .map_err(|_| {
+                                        MindfallError::Runtime(
+                                            "kv_page_session mutex poisoned".into(),
+                                        )
+                                    })
+                                    .and_then(|mut sess| sess.pin_prepared_page(&page));
+                                let keys = match pin_res {
+                                    Ok(k) => k,
+                                    Err(e) => {
+                                        if first_err.is_none() {
+                                            first_err = Some(e);
+                                        }
+                                        continue;
+                                    }
+                                };
+                                pin_guard.pinned_keys.extend(keys);
+                                ref_layer_quants = Some(meta_hdr.layer_quants);
+                                ref_capture_contract = Some(page.capture_contract().clone());
                                 running_tokens = page.n_tokens;
                                 running_decoded_bytes = cand_est_decoded_bytes;
                                 running_ws_bytes = cand_blob_bytes;
-                                if let Ok(mut sess) = session_arc.lock() {
-                                    if let Ok(keys) = sess.pin_prepared_page(&page) {
-                                        pin_guard.pinned_keys.extend(keys);
-                                    }
-                                }
                                 selected_memory_ids.insert(page.memory_id());
+                                for &cid in page.constituent_memory_ids() {
+                                    selected_memory_ids.insert(cid);
+                                }
                                 selected.push(page);
                             }
                         }
@@ -8945,6 +8984,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             rank0_chunk_id: None,
             chunk_layout_unknown: false,
             constituent_memory_ids: Vec::new(),
+            captured_token_origin: None,
         };
         manifest.validate_composite_schema()?;
         crate::memory_page::verify_manifest_and_hybrid_blob(&manifest, &latent)?;

@@ -141,7 +141,8 @@ CASCADE3_30B_A3B_SPEC = HybridArchitectureSpec(
     recurrent_kind="mamba2",
     kv_heads=2,
     head_dim=128,
-    rope_dim=84,
+    partial_rotary_factor=0.0,
+    rope_dim=0,  # Nemotron-3-Nano / Cascade 3 attention is pure NoPE
 )
 
 HYBRID_SPECS_BY_FAMILY: Dict[str, HybridArchitectureSpec] = {
@@ -252,8 +253,9 @@ def build_cascade3_spec_from_config(config: Any) -> HybridArchitectureSpec:
         prf = float(raw_prf)
         rope_dim = int(round(head_dim * prf))
     else:
-        rope_dim = 84 if head_dim == 128 else head_dim
-        prf = float(rope_dim) / float(head_dim) if head_dim > 0 else None
+        # Cascade 3 / NemotronH attention is pure NoPE unless rope_dim or partial_rotary_factor is set.
+        rope_dim = 0
+        prf = 0.0
     return HybridArchitectureSpec(
         family="cascade3",
         model_types=("nemotron_h", "nemotron_h_moe"),
