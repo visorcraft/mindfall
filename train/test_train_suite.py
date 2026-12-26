@@ -21347,7 +21347,7 @@ class TestIncrementF1CodexR4Fixes(unittest.TestCase):
             ).attn_implementation,
             "auto",
         )
-        self.assertEqual(lora.build_arg_parser().parse_args([]).attn_implementation, "auto")
+        self.assertEqual(lora.build_arg_parser().parse_args(["--output-dir", "/tmp/o"]).attn_implementation, "auto")
 
         # Verify SDPA matches explicit eager softmax under BOTH 1D [doc_len] and 2D [q_len, doc_len] p10b additive masks
         torch.manual_seed(0)
@@ -21963,6 +21963,391 @@ class TestIncrementF1CodexR4Fixes(unittest.TestCase):
         self.assertIsNone(re.fullmatch(rx, "model.language_model.layers.22.self_attn.v_proj"))
         self.assertIsNone(re.fullmatch(rx, "model.language_model.layers.5.mlp.gate_proj"))
         self.assertIsNone(re.fullmatch(rx, "model.audio_tower.layers.5.self_attn.q_proj"))
+
+        # 9. #755/#756 P1-1: Privileged KL MUST supervise trailing-citation factual answers ("Oslo [mem:20]")
+        # and trigger CE safety fallback when teacher is wrong on "Oslo" even if right on EOS!
+        qa_ids_trail = [10, 11, 20, 21, 22, 23]  # q=[10,11], ans=["Oslo", " [mem:", "20]", EOS]
+        ans_offsets_trail = [(0, 4), (4, 10), (10, 13), (13, 13)]
+        s_log_t = torch.zeros(1, len(qa_ids_trail), 32)
+        t_log_t = torch.zeros(1, len(qa_ids_trail), 32)
+        s_log_t[0, 1, 20] = 6.0  # student right on "Oslo"
+        t_log_t[0, 1, 20] = 6.0  # teacher right on "Oslo"
+        t_log_t[0, 4, 23] = 6.0  # teacher right on EOS
+        kl_t, kl_vf_t, st_t = lora.compute_privileged_clean_support_kl_loss(
+            torch,
+            s_log_t,
+            t_log_t,
+            qa_ids_trail,
+            q_len=2,
+            ans_offsets=ans_offsets_trail,
+            answer_text="Oslo [mem:20]",
+            valid_chunk_ids=["20"],
+            exclude_cite_prefix=True,
+        )
+        self.assertIsNotNone(kl_t)
+        self.assertEqual(int(st_t["n_tokens"]), 4)  # supervises "Oslo" + cite + EOS, NOT just EOS!
+        self.assertEqual(st_t["ce_fallback"], 0.0)
+        # Catastrophically wrong teacher on "Oslo" (correct on EOS) MUST trigger ce_fallback!
+        t_log_bad = t_log_t.clone()
+        t_log_bad[0, 1, 20] = -10.0
+        t_log_bad[0, 1, 5] = 10.0
+        kl_bad, _, st_bad = lora.compute_privileged_clean_support_kl_loss(
+            torch,
+            s_log_t,
+            t_log_bad,
+            qa_ids_trail,
+            q_len=2,
+            ans_offsets=ans_offsets_trail,
+            answer_text="Oslo [mem:20]",
+            valid_chunk_ids=["20"],
+            exclude_cite_prefix=True,
+            ce_safety_max_teacher_nll=3.0,
+        )
+        self.assertIsNone(kl_bad)
+        self.assertEqual(st_bad["ce_fallback"], 1.0)
+        # Consecutive leading citations "[mem:10] [mem:20] Oslo" advance past BOTH leading cites.
+        qa_ids_2lead = [10, 11, 12, 13, 20, 23]  # q=[10,11], ans=["[mem:10]", " [mem:20]", " Oslo", EOS]
+        ans_off_2lead = [(0, 8), (8, 17), (17, 22), (22, 22)]
+        kl_2l, _, st_2l = lora.compute_privileged_clean_support_kl_loss(
+            torch,
+            torch.zeros(1, 6, 32),
+            torch.zeros(1, 6, 32),
+            qa_ids_2lead,
+            q_len=2,
+            ans_offsets=ans_off_2lead,
+            answer_text="[mem:10] [mem:20] Oslo",
+            valid_chunk_ids=["10", "20"],
+            exclude_cite_prefix=True,
+            ce_safety_max_teacher_nll=10.0,
+        )
+        self.assertIsNotNone(kl_2l)
+        self.assertEqual(int(st_2l["n_tokens"]), 2)  # " Oslo" + EOS only
+
+        # 10. #755/#756 P1-5 & P1-6: task_arithmetic stale rank_pattern cleanup + base guard + --residual.
+        k_g3 = "base_model.model.language_model.layers.23.self_attn.q_proj"
+        ac3 = torch.randn(3, 8)
+        bc3 = torch.randn(8, 3)
+        ax3 = torch.randn(3, 8)
+        bx3 = torch.randn(8, 3)
+        c_cfg_stale = {
+            "r": 3,
+            "lora_alpha": 6,
+            "base_model_name_or_path": "/models/bolt",
+            "rank_pattern": {"language_model.layers.23.self_attn.q_proj": 2},
+            "alpha_pattern": {"language_model.layers.23.self_attn.q_proj": 8},
+        }
+        x_cfg_3 = {"r": 3, "lora_alpha": 6, "base_model_name_or_path": "/models/bolt"}
+        mt3, mcfg3, mrep3 = tagm.merge_global_task_arithmetic_tensors(
+            {f"{k_g3}.lora_A.weight": ac3, f"{k_g3}.lora_B.weight": bc3},
+            c_cfg_stale,
+            {f"{k_g3}.lora_A.weight": ax3, f"{k_g3}.lora_B.weight": bx3},
+            x_cfg_3,
+            alpha=1.0,
+            global_layers=[23],
+        )
+        self.assertEqual(mcfg3["rank_pattern"], {})
+        self.assertEqual(mcfg3["alpha_pattern"], {})
+        self.assertEqual(tagm._resolve_module_rank_alpha(mcfg3, k_g3, 3), (3, 6.0))
+        self.assertLess(mrep3["max_delta_rel_frobenius_err"], 1e-6)
+        # Base mismatch fails closed unless --residual or --allow-mismatched-base.
+        with self.assertRaises(ValueError):
+            tagm.merge_global_task_arithmetic_tensors(
+                {f"{k_g3}.lora_A.weight": ac3, f"{k_g3}.lora_B.weight": bc3},
+                {"r": 3, "lora_alpha": 6, "base_model_name_or_path": "/models/bolt"},
+                {f"{k_g3}.lora_A.weight": ax3, f"{k_g3}.lora_B.weight": bx3},
+                {"r": 3, "lora_alpha": 6, "base_model_name_or_path": "/models/bolt_merged_clean"},
+                alpha=1.0,
+                global_layers=[23],
+            )
+        # Residual mode computes exact dW_C + alpha * dW_X (never drops dW_C at alpha=1.0!).
+        mt_res, mcfg_res, mrep_res = tagm.merge_global_task_arithmetic_tensors(
+            {f"{k_g3}.lora_A.weight": ac3, f"{k_g3}.lora_B.weight": bc3},
+            {"r": 3, "lora_alpha": 6, "base_model_name_or_path": "/models/bolt"},
+            {f"{k_g3}.lora_A.weight": ax3, f"{k_g3}.lora_B.weight": bx3},
+            {"r": 3, "lora_alpha": 6, "base_model_name_or_path": "/models/bolt_merged_clean"},
+            alpha=1.0,
+            global_layers=[23],
+            residual=True,
+        )
+        self.assertTrue(mrep_res["residual"])
+        self.assertLess(mrep_res["max_delta_rel_frobenius_err"], 1e-5)
+        self.assertEqual(int(mt_res[f"{k_g3}.lora_A.weight"].shape[0]), 6)
+
+        # 11. #755 P2: gate_kl_evidence_only=True with NO valid chunks MUST skip gate term (0.0).
+        s_att = {5: (torch.tensor([[[[3.0, 0.0, 0.0, 0.0]]]]), torch.ones(1, 1, 1, 4, dtype=torch.bool))}
+        t_att = {5: (torch.tensor([[[[0.0, 0.0, 0.0, 0.0]]]]), torch.ones(1, 1, 1, 4, dtype=torch.bool))}
+        g_loss, g_val, g_m = lora.compute_w20_attention_distill_loss(
+            torch, s_att, t_att, [5], d_len=2, chunk_spans=[], gate_kl_weight=2.0, gate_kl_evidence_only=True
+        )
+        self.assertIsNone(g_loss)
+        self.assertEqual(g_m["gate_kl"], 0.0)
+
+
+class TestHotfix756PureStdlib(unittest.TestCase):
+    """Pure-stdlib regressions for #755/#756 P1-2 (eval packer), P1-3 (1-bridge+1-cited),
+    and P1-4/P1-5/P1-6 pure-Python invariants (runs without torch)."""
+
+    @staticmethod
+    def _load_lora_helpers(want_assigns, want_funcs, extra_ns=None):
+        import ast
+        import memory_protocol as mp
+        from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+        src = (Path(__file__).resolve().parent / "train_approach2_mongrel_kv_lora.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        ns = {
+            "__builtins__": __builtins__,
+            "Any": Any,
+            "Dict": Dict,
+            "List": List,
+            "Optional": Optional,
+            "Sequence": Sequence,
+            "Set": Set,
+            "Tuple": Tuple,
+            "re": re,
+            "html": __import__("html"),
+            "math": __import__("math"),
+            "find_mem_result_char_spans": mp.find_mem_result_char_spans,
+            "format_mem_result": mp.format_mem_result,
+        }
+        if extra_ns:
+            ns.update(extra_ns)
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                names = {t.id for t in node.targets if isinstance(t, ast.Name)}
+                if names & set(want_assigns):
+                    exec(compile(ast.Module(body=[node], type_ignores=[]), "lora_756", "exec"), ns)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id in set(want_assigns):
+                exec(compile(ast.Module(body=[node], type_ignores=[]), "lora_756", "exec"), ns)
+            elif isinstance(node, ast.FunctionDef) and node.name in set(want_funcs):
+                exec(compile(ast.Module(body=[node], type_ignores=[]), "lora_756", "exec"), ns)
+        return ns
+
+    def test_p1_3_one_bridge_plus_one_cited_enters_lever4(self):
+        ns = self._load_lora_helpers(
+            {"_MEM_FENCE_RE", "_MEM_LINE_CLOSE_RE", "_MEM_LINE_ATTR_OPEN_RE", "_MEM_CITE_ID_RE"},
+            {"_split_mem_result_blocks", "extract_multihop_bridge_doc_pair"},
+        )
+        doc = (
+            '<mem_result op="query" mode="hybrid" count="3">\n'
+            '[mem:10 kind="fact" symbol="b"]\nBridge fact A\n[/mem:10]\n'
+            '[mem:20 kind="fact" symbol="t"]\nTarget fact Oslo\n[/mem:20]\n'
+            '[mem:30 kind="fact" symbol="d"]\nDistractor\n[/mem:30]\n'
+            "</mem_result>"
+        )
+        res = ns["extract_multihop_bridge_doc_pair"](
+            doc, "[mem:20] Oslo", bridge_doc_ids=[10]
+        )
+        self.assertIsNotNone(res)
+        doc_ab, doc_a, doc_b, pair = res
+        self.assertEqual(pair, ("10", "20"))
+        self.assertIn("[mem:10", doc_a)
+        self.assertIn("[mem:20", doc_b)
+        self.assertIn("[mem:10", doc_ab)
+        self.assertIn("[mem:20", doc_ab)
+
+    def test_p1_2_eval_packer_preserves_required_gold_literal_and_no_double_escape(self):
+        import memory_protocol as mp
+
+        def _fake_eval_packer(hits, tokenizer, **kw):
+            # Simulate uniform word compaction that would drop the tail of hit 10!
+            doc_trunc = mp.format_mem_result(hits, mode="hybrid", compact_tokens=4)
+            return {"doc_txt": doc_trunc, "was_truncated": True}
+
+        ns = self._load_lora_helpers(
+            {
+                "_MEM_FENCE_RE",
+                "_MEM_LINE_CLOSE_RE",
+                "_MEM_LINE_ATTR_OPEN_RE",
+                "_MEM_CITE_ID_RE",
+                "_T3_BLOCK_BODY_OPEN_RE",
+                "_T3_BLOCK_BODY_CLOSE_RE",
+            },
+            {
+                "_split_mem_result_blocks",
+                "_extract_complete_mem_block_ids",
+                "_collect_required_doc_ids",
+                "_all_cited_ids_retained",
+                "_pack_doc_txt_with_eval_packer",
+            },
+            extra_ns={"_pack_evidence_hits_within_budget": _fake_eval_packer},
+        )
+
+        class _WordTok:
+            def __call__(self, text, add_special_tokens=False):
+                return type("E", (), {"input_ids": list(range(len(text.split())))})()
+
+        tok = _WordTok()
+        gold_tail = " ".join(["padding"] * 35) + " GOLD_LITERAL_9473"
+        dist_body = " ".join(["distractor"] * 80)
+        doc = (
+            '<mem_result op="query" mode="hybrid" count="3">\n'
+            f'[mem:10 kind="code" symbol="foo&lt;T&gt;" repo="ws" valid_from="1" state="active" score="0.9"]\n'
+            f"{gold_tail}\n[/mem:10]\n"
+            f'[mem:20 kind="code" symbol="d1" repo="ws" valid_from="1" state="active" score="0.5"]\n'
+            f"{dist_body}\n[/mem:20]\n"
+            f'[mem:30 kind="code" symbol="d2" repo="ws" valid_from="1" state="active" score="0.4"]\n'
+            f"{dist_body}\n[/mem:30]\n"
+            "</mem_result>"
+        )
+        packed = ns["_pack_doc_txt_with_eval_packer"](
+            tok,
+            doc,
+            max_doc_tokens=90,
+            question="what is the gold literal?",
+            answer="[mem:10] GOLD_LITERAL_9473",
+            required_doc_ids=["10"],
+        )
+        self.assertIsNotNone(packed)
+        self.assertIn("GOLD_LITERAL_9473", packed)
+        self.assertIn('symbol="foo&lt;T&gt;"', packed)
+        self.assertNotIn("&amp;lt;", packed)
+        self.assertLessEqual(len(tok(packed).input_ids), 90)
+
+    def test_p1_5_peft_pattern_matching_end_anchored_only(self):
+        import task_arithmetic_global_merge as tagm
+
+        self.assertTrue(tagm._peft_pattern_matches("q_proj", "language_model.layers.23.self_attn.q_proj"))
+        self.assertTrue(
+            tagm._peft_pattern_matches(
+                "layers.23.self_attn.q_proj", "language_model.layers.23.self_attn.q_proj"
+            )
+        )
+        # Interior substring must NOT match under PEFT end-anchored pattern semantics!
+        self.assertFalse(tagm._peft_pattern_matches("layers.23", "language_model.layers.23.self_attn.q_proj"))
+        self.assertFalse(tagm._peft_pattern_matches("self_attn", "language_model.layers.23.self_attn.q_proj"))
+
+    def test_p1_1_privileged_kl_trailing_and_multi_leading_citations(self):
+        import contextlib
+        import math as _m
+
+        ns = self._load_lora_helpers(
+            set(),
+            {"compute_privileged_clean_support_kl_loss"},
+        )
+
+        class _FakeTensor:
+            def __init__(self, rows):
+                self.rows = [list(r) for r in rows]
+                self.device = "cpu"
+                self.shape = (1, len(self.rows), len(self.rows[0]) if self.rows else 0)
+
+            def __getitem__(self, key):
+                if isinstance(key, tuple) and len(key) == 3:
+                    return _FakeTensor(self.rows[key[1]])
+                return self.rows[key]
+
+            def float(self):
+                return self
+
+            def detach(self):
+                return self
+
+            def to(self, **_kw):
+                return self
+
+            def __truediv__(self, val):
+                return _FakeTensor([[x / val for x in r] for r in self.rows])
+
+            def __mul__(self, val):
+                return _FakeTensor([[x * val for x in r] for r in self.rows])
+
+            def sum(self, dim=-1):
+                return _FakeTensor([[sum(r)] for r in self.rows])
+
+            def mean(self):
+                vals = [r[0] for r in self.rows]
+                return _FakeScalar(sum(vals) / max(1, len(vals)))
+
+        class _FakeScalar:
+            def __init__(self, v):
+                self._v = float(v)
+
+            def detach(self):
+                return self
+
+            def item(self):
+                return self._v
+
+            def __mul__(self, val):
+                return _FakeScalar(self._v * float(val))
+
+        class _FakeF:
+            @staticmethod
+            def _softmax_row(row):
+                mx = max(row)
+                ex = [_m.exp(x - mx) for x in row]
+                s = sum(ex)
+                return [e / s for e in ex]
+
+            @classmethod
+            def cross_entropy(cls, logits, tgt, reduction="mean"):
+                losses = []
+                for row, ti in zip(logits.rows, tgt):
+                    p = cls._softmax_row(row)
+                    losses.append(-_m.log(max(p[ti], 1e-12)))
+                return _FakeScalar(sum(losses) / max(1, len(losses)))
+
+            @classmethod
+            def log_softmax(cls, logits, dim=-1):
+                return _FakeTensor([[_m.log(max(p, 1e-12)) for p in cls._softmax_row(r)] for r in logits.rows])
+
+            @classmethod
+            def softmax(cls, logits, dim=-1):
+                return _FakeTensor([cls._softmax_row(r) for r in logits.rows])
+
+            @staticmethod
+            def kl_div(log_p, q, reduction="none"):
+                return _FakeTensor(
+                    [[qi * (_m.log(max(qi, 1e-12)) - lp) for lp, qi in zip(r1, r2)] for r1, r2 in zip(log_p.rows, q.rows)]
+                )
+
+        class _FakeTorch:
+            long = int
+            float32 = float
+            nn = type("NN", (), {"functional": _FakeF})
+
+            @staticmethod
+            def tensor(vals, **_kw):
+                return list(vals)
+
+            @staticmethod
+            def no_grad():
+                return contextlib.nullcontext()
+
+        fn = ns["compute_privileged_clean_support_kl_loss"]
+        # 1) Trailing citation "Oslo [mem:20]" MUST supervise all 4 tokens (NOT just EOS!)
+        qa_ids = [10, 11, 1, 2, 3, 4]  # q=[10,11], ans=["Oslo"," [mem:","20]",EOS]
+        offs = [(0, 4), (4, 10), (10, 13), (13, 13)]
+        good = [[0.0] * 6 for _ in range(6)]
+        for pos, tid in [(1, 1), (2, 2), (3, 3), (4, 4)]:
+            good[pos][tid] = 8.0
+        kl, _kl_f, st = fn(
+            _FakeTorch, _FakeTensor(good), _FakeTensor(good), qa_ids, 2,
+            ans_offsets=offs, answer_text="Oslo [mem:20]", valid_chunk_ids=["20"],
+        )
+        self.assertIsNotNone(kl)
+        self.assertEqual(int(st["n_tokens"]), 4)
+        self.assertEqual(st["ce_fallback"], 0.0)
+        # 2) Wrong teacher on "Oslo" (correct on EOS) MUST trigger ce_fallback!
+        bad = [list(r) for r in good]
+        bad[1][1] = -12.0
+        bad[1][0] = 12.0
+        kl_b, _, st_b = fn(
+            _FakeTorch, _FakeTensor(good), _FakeTensor(bad), qa_ids, 2,
+            ans_offsets=offs, answer_text="Oslo [mem:20]", valid_chunk_ids=["20"],
+            ce_safety_max_teacher_nll=3.0,
+        )
+        self.assertIsNone(kl_b)
+        self.assertEqual(st_b["ce_fallback"], 1.0)
+        # 3) Consecutive leading citations "[mem:10] [mem:20] Oslo" advance past BOTH cites -> 2 tokens (" Oslo", EOS).
+        offs_2l = [(0, 8), (8, 17), (17, 22), (22, 22)]
+        kl_2l, _, st_2l = fn(
+            _FakeTorch, _FakeTensor(good), _FakeTensor(good), qa_ids, 2,
+            ans_offsets=offs_2l, answer_text="[mem:10] [mem:20] Oslo", valid_chunk_ids=["10", "20"],
+        )
+        self.assertIsNotNone(kl_2l)
+        self.assertEqual(int(st_2l["n_tokens"]), 2)
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ Resolved Codex Round-9 invariants:
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import math
 import random
@@ -44,6 +45,7 @@ try:
     from memory_protocol import (
         VALID_ATTN_IMPLEMENTATIONS,
         find_mem_result_char_spans,
+        format_mem_result,
         hf_from_pretrained_attn_kwargs,
         iter_jsonl,
         resolve_hf_attn_implementation,
@@ -86,6 +88,7 @@ except ImportError:
     from memory_protocol import (
         VALID_ATTN_IMPLEMENTATIONS,
         find_mem_result_char_spans,
+        format_mem_result,
         hf_from_pretrained_attn_kwargs,
         iter_jsonl,
         resolve_hf_attn_implementation,
@@ -1057,12 +1060,22 @@ def _pack_doc_txt_with_eval_packer(
             use_eval_packer=False,
         )
 
+    import html as _html
+
+    try:
+        from memory_protocol import format_mem_result as _format_mem_result
+    except ImportError:
+        from train.memory_protocol import format_mem_result as _format_mem_result
+
     req_ids = _collect_required_doc_ids(answer, bridge_doc_ids=required_doc_ids)
     hits: List[Dict[str, Any]] = []
     for mid, blk in blocks:
         m_open = re.match(r"^\[mem:[^\]]+\]", blk)
         hdr = m_open.group(0) if m_open else ""
-        attrs = dict(re.findall(r'([A-Za-z_][A-Za-z0-9_-]*)="([^"]*)"', hdr))
+        attrs = {
+            k: _html.unescape(v)
+            for k, v in re.findall(r'([A-Za-z_][A-Za-z0-9_-]*)="([^"]*)"', hdr)
+        }
         body = _T3_BLOCK_BODY_CLOSE_RE.sub("", _T3_BLOCK_BODY_OPEN_RE.sub("", blk)).strip()
         try:
             score_f = float(attrs.get("score", "0.1600"))
@@ -1085,8 +1098,6 @@ def _pack_doc_txt_with_eval_packer(
             }
         )
 
-    # Order required blocks first ONLY if eval packer must drop trailing hits under extreme budget,
-    # otherwise eval packer retains all blocks in their original order with uniform word compaction.
     packed = _pack_evidence_hits_within_budget(
         hits,
         tokenizer,
@@ -1098,27 +1109,74 @@ def _pack_doc_txt_with_eval_packer(
         rank_weighted_compaction=False,
     )
     packed_doc = str(packed.get("doc_txt") or "")
+    # Fast path: entire page fits uncompacted (zero risk of truncating required gold evidence).
+    if (
+        packed_doc
+        and not bool(packed.get("was_truncated", False))
+        and _all_cited_ids_retained(packed_doc, answer, required_doc_ids=required_doc_ids)
+    ):
+        return packed_doc
+
+    # P1-2 (#755/#756): When budget requires compaction and required IDs exist, NEVER compact
+    # required blocks (protects gold factual literals from silent word truncation). Keep all
+    # required hits verbatim (`compact_tokens_per_item=0`) and compact/drop distractors only.
+    if req_ids:
+        req_indices = [idx for idx, h in enumerate(hits) if str(h.get("id")) in req_ids]
+        dist_indices = [idx for idx, h in enumerate(hits) if str(h.get("id")) not in req_ids]
+        req_only_hits = [hits[idx] for idx in req_indices]
+        if not req_only_hits:
+            return None
+
+        def _fmt_eval(cand_hits: Sequence[Dict[str, Any]], per_item: Optional[Sequence[int]] = None) -> str:
+            return _format_mem_result(
+                cand_hits,
+                mode="hybrid",
+                query=question or "",
+                compact_tokens=0,
+                compact_tokens_per_item=per_item,
+                preserve_diff_header=False,
+                low_confidence=False,
+            )
+
+        def _tok_len(txt: str) -> int:
+            return len(tokenizer(txt, add_special_tokens=False).input_ids)
+
+        req_only_doc = _fmt_eval(req_only_hits)
+        if int(max_doc_tokens) > 0 and _tok_len(req_only_doc) > int(max_doc_tokens):
+            return None
+        if not _all_cited_ids_retained(req_only_doc, answer, required_doc_ids=required_doc_ids):
+            return None
+
+        for k_dist in range(len(dist_indices), -1, -1):
+            kept_idx_set = set(req_indices) | set(dist_indices[:k_dist])
+            cand_hits = [h for idx, h in enumerate(hits) if idx in kept_idx_set]
+            # First try uncompacted distractors for this k_dist.
+            uncomp_doc = _fmt_eval(cand_hits)
+            if int(max_doc_tokens) <= 0 or _tok_len(uncomp_doc) <= int(max_doc_tokens):
+                if _all_cited_ids_retained(uncomp_doc, answer, required_doc_ids=required_doc_ids):
+                    return uncomp_doc
+            if k_dist == 0:
+                break
+            # Binary search distractor-only word compaction budget while keeping required blocks verbatim (0).
+            lo, hi = 1, max(16, int(max_doc_tokens))
+            best_cand_doc: Optional[str] = None
+            while lo <= hi:
+                mid_w = (lo + hi) // 2
+                per_item = [0 if str(h.get("id")) in req_ids else mid_w for h in cand_hits]
+                cand_doc = _fmt_eval(cand_hits, per_item=per_item)
+                if _tok_len(cand_doc) <= int(max_doc_tokens):
+                    best_cand_doc = cand_doc
+                    lo = mid_w + 1
+                else:
+                    hi = mid_w - 1
+            if best_cand_doc and _all_cited_ids_retained(
+                best_cand_doc, answer, required_doc_ids=required_doc_ids
+            ):
+                return best_cand_doc
+        return None
+
     if packed_doc and _all_cited_ids_retained(packed_doc, answer, required_doc_ids=required_doc_ids):
         return packed_doc
-    if req_ids:
-        req_first = [h for h in hits if str(h.get("id")) in req_ids] + [
-            h for h in hits if str(h.get("id")) not in req_ids
-        ]
-        packed_req = _pack_evidence_hits_within_budget(
-            req_first,
-            tokenizer,
-            mode="hybrid",
-            query=question or "",
-            max_doc_tokens=int(max_doc_tokens),
-            use_chat_template=True,
-            pack_order="forward",
-            rank_weighted_compaction=False,
-        )
-        packed_req_doc = str(packed_req.get("doc_txt") or "")
-        if packed_req_doc and _all_cited_ids_retained(
-            packed_req_doc, answer, required_doc_ids=required_doc_ids
-        ):
-            return packed_req_doc
     return None
 
 
@@ -2186,7 +2244,8 @@ def extract_multihop_bridge_doc_pair(
                 if len(pair) == 2:
                     break
     if len(pair) < 2:
-        pair = []
+        # P1-3 (#755/#756): Preserve any partial bridge_doc_ids (e.g. 1 bridge + 1 cited hop)
+        # and append distinct retained cited IDs until we have 2 docs.
         for cid in _MEM_CITE_ID_RE.findall(answer or ""):
             cs = str(cid)
             if cs in by_id and cs not in pair:
@@ -2820,12 +2879,30 @@ def compute_privileged_clean_support_kl_loss(
 
     body_start_pos = start_pos
     if exclude_cite_prefix and ans_offsets and answer_text and valid_chunk_ids:
-        hit = _find_first_matched_cite_close_token_pos(answer_text, ans_offsets, valid_chunk_ids)
-        if hit is not None:
-            cite_close_tok, _cid = hit
-            cand_start = int(q_len) + int(cite_close_tok)
-            if start_pos < cand_start < end_pos:
-                body_start_pos = cand_start
+        # P1-1 (#755/#756): Advance ONLY past anchored leading `[mem:ID]` citation(s) at the start
+        # of `answer_text` — never slice off factual answer tokens before a trailing citation like
+        # `"Oslo [mem:20]"` (which would leave only EOS supervised and blind CE safety fallback!).
+        valid_set = {str(c) for c in valid_chunk_ids}
+        pos_char = 0
+        last_close_char = -1
+        while pos_char < len(answer_text):
+            m_lead = re.match(r"\s*\[mem:(\d+)\]", answer_text[pos_char:])
+            if m_lead is None or m_lead.group(1) not in valid_set:
+                break
+            last_close_char = pos_char + m_lead.end() - 1
+            pos_char += m_lead.end()
+        if last_close_char >= 0:
+            cite_close_tok: Optional[int] = None
+            for tok_i, (st, en) in enumerate(ans_offsets):
+                if st <= last_close_char < en:
+                    cite_close_tok = tok_i
+                    break
+                if st > last_close_char:
+                    break
+            if cite_close_tok is not None:
+                cand_start = int(q_len) + int(cite_close_tok)
+                if start_pos < cand_start < end_pos:
+                    body_start_pos = cand_start
 
     dev = student_logits.device
     tgt = torch_mod.tensor(
@@ -2886,21 +2963,26 @@ def _register_layer_hidden_capture_hooks(
     """
     captured: Dict[int, Any] = {}
     handles: List[Any] = []
-    for li in sorted({int(i) for i in layer_indices}):
-        if not (0 <= li < len(layers)):
-            continue
+    try:
+        for li in sorted({int(i) for i in layer_indices}):
+            if not (0 <= li < len(layers)):
+                continue
 
-        def _make_hook(idx: int) -> Callable[..., None]:
-            def _hook(_mod: Any, _inp: Any, out: Any) -> None:
-                h = out[0] if isinstance(out, tuple) else out
-                if tail_len is not None:
-                    h = h[:, -int(tail_len) :, :]
-                h_sub = h[:, int(slice_start) : int(slice_end), :]
-                captured[idx] = h_sub.detach() if detach else h_sub
+            def _make_hook(idx: int) -> Callable[..., None]:
+                def _hook(_mod: Any, _inp: Any, out: Any) -> None:
+                    h = out[0] if isinstance(out, tuple) else out
+                    if tail_len is not None:
+                        h = h[:, -int(tail_len) :, :]
+                    h_sub = h[:, int(slice_start) : int(slice_end), :]
+                    captured[idx] = h_sub.detach().clone() if detach else h_sub
 
-            return _hook
+                return _hook
 
-        handles.append(layers[li].register_forward_hook(_make_hook(li)))
+            handles.append(layers[li].register_forward_hook(_make_hook(li)))
+    except Exception:
+        for h in handles:
+            h.remove()
+        raise
     return captured, handles
 
 
@@ -3129,17 +3211,24 @@ def compute_decomposed_memory_attn_loss(
         if float(gate_kl_weight) > 0.0 and int(s_f.shape[-1]) > d_len:
             # P1-6: Exact logit-space Bernoulli KL (`binary_cross_entropy_with_logits` - H(m_T))
             # over supported rows that have at least one valid doc key AND one valid self key.
-            # P0-4: When `gate_kl_evidence_only=True` and valid evidence chunk intervals exist,
-            # restrict doc mass strictly to evidence chunk spans (excluding BOS/system/XML framing).
-            doc_valid = valid_m[..., :d_len]
-            if gate_kl_evidence_only and valid_chunks:
-                ev_span_mask = torch_mod.zeros(d_len, dtype=torch_mod.bool, device=s_f.device)
-                for _cid_ev, st_ev, en_ev in valid_chunks:
-                    ev_span_mask[st_ev:en_ev] = True
-                doc_valid = doc_valid & ev_span_mask
+            # P0-4 / P2 (#755): When `gate_kl_evidence_only=True`, skip the gate term if no valid
+            # evidence chunk intervals exist (never fall back to BOS/system/XML framing tokens!).
+            if gate_kl_evidence_only and not valid_chunks:
+                doc_valid = None
+            else:
+                doc_valid = valid_m[..., :d_len]
+                if gate_kl_evidence_only:
+                    ev_span_mask = torch_mod.zeros(d_len, dtype=torch_mod.bool, device=s_f.device)
+                    for _cid_ev, st_ev, en_ev in valid_chunks:
+                        ev_span_mask[st_ev:en_ev] = True
+                    doc_valid = doc_valid & ev_span_mask
             self_valid = valid_m[..., d_len:]
-            row_supported = doc_valid.any(dim=-1) & self_valid.any(dim=-1)
-            if bool(row_supported.any()):
+            row_supported = (
+                (doc_valid.any(dim=-1) & self_valid.any(dim=-1))
+                if doc_valid is not None
+                else None
+            )
+            if row_supported is not None and bool(row_supported.any()):
                 s_sup = s_f[row_supported]
                 t_sup = t_f[row_supported]
                 dv_sup = doc_valid[row_supported]
@@ -4342,10 +4431,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     pre_qat_oscar_rv_report: Optional[Dict[str, Any]] = None
     folded_base_model_dir: Optional[str] = None
     if pre_qat_oscar_rv:
-        if getattr(args, "init_adapter", ""):
+        if getattr(args, "init_adapter", "") or getattr(args, "teacher_adapter", ""):
             raise ValueError(
-                "--pre-qat-oscar-rv cannot be combined with --init-adapter (unmerged LoRA cannot be folded); "
-                "merge your clean adapter into base_model first (e.g. W20G/W20H merged base) and omit --init-adapter"
+                "--pre-qat-oscar-rv cannot be combined with --init-adapter or --teacher-adapter "
+                "(rotating base_model in-place creates a v_proj/o_proj basis mismatch with unrotated adapters); "
+                "merge your clean adapter and fold OSCAR R_V into base_model first, then omit --pre-qat-oscar-rv"
             )
         if not math.isfinite(pre_qat_oscar_rv_min_cos) or not (0.9 <= pre_qat_oscar_rv_min_cos <= 1.0):
             raise ValueError(
@@ -4403,13 +4493,16 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         finally:
             oscar_ctrl.uninstall()
         if pre_qat_oscar_rv_report.get("applied"):
-            # P0-2: Persist the R_V-folded base model BEFORE LoRA attachment so the trained
-            # adapter is never silently loaded onto an unfolded base with mismatched basis!
+            # P0-2 + P1-4 (#755/#756): Persist the R_V-folded base model BEFORE LoRA attachment
+            # and update base_model.name_or_path so adapter_config.json points to folded_base_model!
             folded_dir = Path(args.output_dir) / "folded_base_model"
             folded_dir.mkdir(parents=True, exist_ok=True)
             base_model.save_pretrained(str(folded_dir))
             tokenizer.save_pretrained(str(folded_dir))
             folded_base_model_dir = str(folded_dir)
+            base_model.name_or_path = folded_base_model_dir
+            if hasattr(base_model, "config") and hasattr(base_model.config, "_name_or_path"):
+                base_model.config._name_or_path = folded_base_model_dir
             pre_qat_oscar_rv_report["folded_base_model_dir"] = folded_base_model_dir
         print(
             f"[mkv-lora] Pre-QAT pure-orthogonal OSCAR R_V gate: applied={pre_qat_oscar_rv_report['applied']} "
@@ -4456,6 +4549,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             target_modules=target_modules,
         )
         peft_model = get_peft_model(base_model, lora_cfg)
+    if folded_base_model_dir and hasattr(peft_model, "peft_config") and "default" in peft_model.peft_config:
+        peft_model.peft_config["default"].base_model_name_or_path = folded_base_model_dir
     peft_model.print_trainable_parameters()
 
     q_bits_pool = _parse_quantize_kv_bits(getattr(args, "quantize_kv_bits", "8"))
@@ -5215,6 +5310,12 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 teacher_d_ids: Optional[List[int]] = None
                 pre_reorder_rank0_id: Optional[str] = None
                 pre_reorder_doc = safe_doc
+                # P1-2 (#755/#756): Preserve uncompacted original doc for privileged clean-support teacher.
+                raw_uncompacted_doc = (
+                    _normalize_mem_block_headers_to_eval_schema(ex["doc_txt"])
+                    if normalize_train_mem_headers
+                    else ex["doc_txt"]
+                )
                 doc_for_prompt = ""
                 if safe_doc:
                     if distractor_page_dropout_prob > 0.0 and not _is_cf_or_abstention_example(ex):
@@ -5580,7 +5681,22 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     and not is_abstain_ex_pre
                     and req_doc_ids
                 ):
-                    clean_sup_doc, n_dist_rm = _build_clean_support_only_doc(pre_reorder_doc, req_doc_ids)
+                    clean_sup_doc, n_dist_rm = _build_clean_support_only_doc(raw_uncompacted_doc, req_doc_ids)
+                    if not clean_sup_doc:
+                        clean_sup_doc, n_dist_rm = _build_clean_support_only_doc(pre_reorder_doc, req_doc_ids)
+                    elif use_eval_packer:
+                        # Format uncompacted required blocks with eval-matched headers (zero word compaction).
+                        clean_sup_eval = _pack_doc_txt_with_eval_packer(
+                            tokenizer,
+                            clean_sup_doc,
+                            0,
+                            question=ex["question"],
+                            answer=ex["answer"],
+                            normalize_headers=normalize_train_mem_headers,
+                            required_doc_ids=req_doc_ids,
+                        )
+                        if clean_sup_eval:
+                            clean_sup_doc = clean_sup_eval
                     if clean_sup_doc:
                         try:
                             clean_d_ids, _ = build_paired_chat_token_ids(
@@ -5588,7 +5704,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             )
                         except Exception:
                             clean_d_ids = []
-                        if clean_d_ids:
+                        if clean_d_ids and (
+                            int(args.max_doc_tokens) <= 0 or len(clean_d_ids) <= int(args.max_doc_tokens) + 128
+                        ):
                             controller.set_off()
                             peft_model.eval()
                             priv_full_ids = torch.tensor(
@@ -5612,7 +5730,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                     else:
                                         with peft_model.disable_adapter():
                                             tp_out = peft_model(input_ids=priv_full_ids, use_cache=False)
-                                    priv_clean_teacher_logits = tp_out.logits[:, -len(qa_ids) :, :].detach()
+                                    priv_clean_teacher_logits = (
+                                        tp_out.logits[:, -len(qa_ids) :, :].detach().clone()
+                                    )
                                     if teacher_v_hidden:
                                         teacher_v_hidden_from_priv = True
                                     priv_clean_distractors_removed_sum += int(n_dist_rm)
@@ -5678,7 +5798,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             if teacher_kl_weight > 0.0 or (
                                 same_path_rag_kl_weight > 0.0 and not teacher_gold_first
                             ):
-                                teacher_logits = t_out.logits[:, -len(qa_ids) :, :].detach()
+                                teacher_logits = t_out.logits[:, -len(qa_ids) :, :].detach().clone()
                             del t_out, full_ids
                     finally:
                         for _hk in t_v_hooks:
@@ -6207,7 +6327,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                     else:
                                         with peft_model.disable_adapter():
                                             sp_t_out = peft_model(input_ids=sp_full_ids, use_cache=False)
-                                    sp_t_logits = sp_t_out.logits[:, -len(qa_ids) :, :].detach()
+                                    sp_t_logits = sp_t_out.logits[:, -len(qa_ids) :, :].detach().clone()
                                     del sp_t_out
                             finally:
                                 if teacher_uses_adapter:
@@ -6233,6 +6353,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         del sp_s_out, sp_s_logits, sp_kl, sp_active
                     finally:
                         del sp_full_ids
+                        sp_t_logits = None
                         if doc_kv is not None:
                             controller.set_concat_kv(doc_kv, scope_layers, target_device=device)
 
