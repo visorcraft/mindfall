@@ -1765,6 +1765,83 @@ impl MindfallStore {
         Ok(out)
     }
 
+    /// Resolve semantic memory IDs to cached storage `RowId`s from the in-memory `id_to_rowid`
+    /// index without ever casting semantic memory IDs into `RowId`s. Returns `(cached_pairs, missing_ids)`
+    /// preserving input order (deduplicated).
+    pub fn lookup_cached_row_ids(&self, ids: &[i64]) -> (Vec<(i64, RowId)>, Vec<i64>) {
+        let mut cached = Vec::new();
+        let mut missing = Vec::new();
+        let mut seen = HashSet::with_capacity(ids.len());
+        let guard = self.id_to_rowid.lock().ok();
+        for &id in ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(rid) = guard.as_ref().and_then(|m| m.get(&id).copied()) {
+                cached.push((id, rid));
+            } else {
+                missing.push(id);
+            }
+        }
+        (cached, missing)
+    }
+
+    /// Resolve the current active revision head for `(tenant_id, origin_lineage_id)` valid at
+    /// `now_ns` (`valid_from_ts <= now_ns <= valid_to_ts`), optionally pinned to an MVCC
+    /// `snapshot`. Returns `None` when the lineage has no currently-valid active revision
+    /// (e.g. retired, expired, future-dated, or unauthorized).
+    pub fn get_active_head_for_lineage_at(
+        &self,
+        tenant_id: i64,
+        origin_lineage_id: i64,
+        now_ns: i64,
+        snapshot: Option<Snapshot>,
+    ) -> Result<Option<MemoryRecord>> {
+        let query = Query {
+            conditions: vec![
+                Condition::BitmapEq {
+                    column_id: mem_col::TENANT_ID,
+                    value: tenant_id.to_be_bytes().to_vec(),
+                },
+                Condition::BitmapEq {
+                    column_id: mem_col::STATE,
+                    value: b"active".to_vec(),
+                },
+            ],
+            limit: None,
+            offset: 0,
+        };
+        let rows = self.query_for_current_principal_at(MEMORIES_TABLE, &query, None, snapshot)?;
+        let mut best: Option<(RowId, MemoryRecord)> = None;
+        for row in &rows {
+            let Some(rec) = MemoryRecord::from_row(row) else {
+                continue;
+            };
+            if rec.tenant_id != tenant_id
+                || rec.origin_lineage_id != origin_lineage_id
+                || rec.state != "active"
+                || rec.valid_from_ts > now_ns
+                || rec.valid_to_ts < now_ns
+            {
+                continue;
+            }
+            let replace = match &best {
+                None => true,
+                Some((_, cur)) => (rec.valid_from_ts, rec.id) > (cur.valid_from_ts, cur.id),
+            };
+            if replace {
+                best = Some((row.row_id, rec));
+            }
+        }
+        if let Some((rid, rec)) = best {
+            if snapshot.is_none() {
+                self.record_row_id_mapping(rec.id, rid);
+            }
+            return Ok(Some(rec));
+        }
+        Ok(None)
+    }
+
     pub fn db(&self) -> &Database {
         &self.db
     }

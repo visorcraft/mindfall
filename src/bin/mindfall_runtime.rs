@@ -2708,7 +2708,7 @@ fn run_bench_kv_turn(
                 mindfall::error::MindfallError::Runtime("kv_page_session mutex poisoned".into())
             })?;
             sess.set_verification_mode(mode);
-            sess.prepare_page(
+            sess.prepare_page_wire_only(
                 &page_store,
                 "kv_turn_p1",
                 tenant_id,
@@ -3801,10 +3801,15 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
                                     .events
                                     .iter()
                                     .filter_map(|e| match &e.outcome {
-                                        Some(mindfall::protocol::ProtocolOutcome::Query {
-                                            hits,
-                                            ..
-                                        }) => Some(hits.iter().map(|h| (h.id, h.valid_from_ts))),
+                                        Some(
+                                            mindfall::protocol::ProtocolOutcome::Query {
+                                                hits,
+                                                ..
+                                            }
+                                            | mindfall::protocol::ProtocolOutcome::Load {
+                                                hits, ..
+                                            },
+                                        ) => Some(hits.iter().map(|h| (h.id, h.valid_from_ts))),
                                         _ => None,
                                     })
                                     .flatten()

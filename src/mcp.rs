@@ -11,8 +11,8 @@ use crate::error::{MindfallError, Result};
 use crate::explore::{explore_codebase, ExploreRequest};
 use crate::ledger::TurnLedger;
 use crate::protocol::{
-    MemQueryOp, MemSupersedeOp, MemWriteOp, MemoryControlOp, ProtocolContext, ProtocolExecutor,
-    QueryMode,
+    LoadMode, MemLoadOp, MemQueryOp, MemSupersedeOp, MemWriteOp, MemoryControlOp, ProtocolContext,
+    ProtocolExecutor, ProtocolOutcome, QueryMode,
 };
 use crate::store::MindfallStore;
 use crate::temporal::parse_temporal_expr;
@@ -216,6 +216,26 @@ fn tools_list_payload() -> Value {
                         "symbols": { "type": "array", "items": { "type": "string" } },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 5 },
                         "graph_expand": { "type": "boolean", "default": true }
+                    }
+                }
+            },
+            {
+                "name": "mindfall_get",
+                "description": "Deterministically load one or more authorized memories by exact numeric ID (or resolve each to its active lineage head) without fuzzy retrieval.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "integer", "minimum": 1, "description": "Single positive memory ID to load." },
+                        "ids": {
+                            "type": "array",
+                            "items": { "type": "integer", "minimum": 1 },
+                            "minItems": 1,
+                            "maxItems": 20,
+                            "description": "List of 1..=20 positive memory IDs to load."
+                        },
+                        "mode": { "type": "string", "enum": ["exact", "active_head"], "default": "exact" },
+                        "repo": { "type": "string", "description": "Optional registered repository slug or numeric repo_id." },
+                        "as_of": { "type": "string", "description": "Optional bi-temporal integer nanosecond or ISO-8601 timestamp (mode='exact' only)." }
                     }
                 }
             },
@@ -523,6 +543,141 @@ fn handle_tool_call(
                     "content": [{ "type": "text", "text": outcome.to_xml() }],
                 }),
                 Err(e) => tool_text_error(format!("mindfall_query failed: {e}")),
+            }
+        }
+        "mindfall_get" => {
+            let has_id = args.get("id").is_some_and(|v| !v.is_null());
+            let has_ids = args.get("ids").is_some_and(|v| !v.is_null());
+            if has_id && has_ids {
+                return tool_text_error("provide either 'id' or 'ids', not both");
+            }
+            let mut ids: Vec<i64> = Vec::new();
+            let mut seen: HashSet<i64> = HashSet::new();
+            if has_id {
+                match parse_optional_i64_arg(args, "id") {
+                    Ok(Some(id)) if id > 0 => {
+                        seen.insert(id);
+                        ids.push(id);
+                    }
+                    Ok(Some(id)) => {
+                        return tool_text_error(format!("argument 'id' must be > 0 (got {id})"));
+                    }
+                    Ok(None) => {}
+                    Err(msg) => return tool_text_error(msg),
+                }
+            } else if has_ids {
+                let Some(arr) = args.get("ids").and_then(Value::as_array) else {
+                    return tool_text_error("argument 'ids' must be an array of positive integers");
+                };
+                for item in arr {
+                    let Some(id) = item.as_i64() else {
+                        return tool_text_error(
+                            "argument 'ids' must contain only positive integers",
+                        );
+                    };
+                    if id <= 0 {
+                        return tool_text_error(format!(
+                            "argument 'ids' entries must be > 0 (got {id})"
+                        ));
+                    }
+                    if seen.insert(id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            if ids.is_empty() {
+                return tool_text_error("missing required argument 'id' or non-empty 'ids'");
+            }
+            if ids.len() > 20 {
+                return tool_text_error(format!(
+                    "mindfall_get accepts at most 20 unique IDs (got {})",
+                    ids.len()
+                ));
+            }
+            let mode = match args.get("mode").and_then(Value::as_str).unwrap_or("exact") {
+                "exact" => LoadMode::Exact,
+                "active_head" => LoadMode::ActiveHead,
+                other => {
+                    return tool_text_error(format!(
+                        "invalid mode '{other}' (expected exact or active_head)"
+                    ));
+                }
+            };
+            let repo_arg = match parse_optional_string_arg(args, "repo") {
+                Ok(v) => v,
+                Err(msg) => return tool_text_error(msg),
+            };
+            let resolved_repo = match ctx.resolve_optional_repo(repo_arg.as_deref(), &allowed_repos)
+            {
+                Ok(r) => r,
+                Err(msg) => return tool_text_error(msg),
+            };
+            let as_of = match parse_optional_as_of(args, now_ns) {
+                Ok(v) => v,
+                Err(msg) => return tool_text_error(msg),
+            };
+            if mode == LoadMode::ActiveHead && as_of.is_some() {
+                return tool_text_error("'as_of' cannot be combined with mode='active_head'");
+            }
+            let turn_snapshot = ctx.store.begin_turn_snapshot();
+            let pctx = ProtocolContext {
+                tenant_id: ctx.config.tenant_id,
+                default_repo_id: resolved_repo.unwrap_or(ctx.config.default_repo_id),
+                allowed_repos: Some(allowed_repos),
+                now_ns,
+                repo_map: slug_map,
+                touch_stats_on_query: false,
+                allow_mutations: false,
+                allow_retire: false,
+                read_snapshot: Some(turn_snapshot.snapshot()),
+                ..Default::default()
+            };
+            let op = MemoryControlOp::Load(MemLoadOp {
+                ids,
+                mode,
+                repo: resolved_repo.map(|id| id.to_string()),
+                as_of,
+            });
+            let exec = ProtocolExecutor::new(ctx.store, Some(ctx.embedder.clone()), pctx);
+            match exec.execute(&op) {
+                Ok(outcome) => {
+                    let xml = outcome.to_xml();
+                    let structured = match &outcome {
+                        ProtocolOutcome::Load {
+                            mode,
+                            hits,
+                            missing_ids,
+                        } => {
+                            let hit_objs: Vec<Value> = hits
+                                .iter()
+                                .map(|h| {
+                                    json!({
+                                        "id": h.id,
+                                        "repo_id": h.repo_id,
+                                        "state": h.state,
+                                        "memory_kind": h.memory_kind,
+                                        "symbol_path": h.symbol_path,
+                                        "valid_from_ts": h.valid_from_ts,
+                                        "valid_to_ts": h.valid_to_ts,
+                                        "trust_ring": h.trust_ring.as_str(),
+                                        "content": h.content,
+                                    })
+                                })
+                                .collect();
+                            json!({
+                                "mode": mode.as_str(),
+                                "hits": hit_objs,
+                                "missing_ids": missing_ids,
+                            })
+                        }
+                        _ => Value::Null,
+                    };
+                    json!({
+                        "content": [{ "type": "text", "text": xml }],
+                        "structuredContent": structured,
+                    })
+                }
+                Err(e) => tool_text_error(format!("mindfall_get failed: {e}")),
             }
         }
         "mindfall_write" => {

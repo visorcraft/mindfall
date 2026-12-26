@@ -295,6 +295,7 @@ fn test_evidence_body_sanitization_neutralizes_prompt_injection() {
             repo_id: 1,
             valid_from_ts: 42,
             valid_to_ts: i64::MAX,
+            trust_ring: Default::default(),
             score: 0.9,
             content: hostile.into(),
             neighbors: vec![NeighborSpan {
@@ -445,6 +446,7 @@ fn supersede_stale_target_hints_active_head_only_when_authorized() {
             symbol_path: "s".into(),
             valid_from_ts: 1,
             valid_to_ts: VALID_OPEN_END,
+            trust_ring: Default::default(),
             score: 1.0,
             content: "body".into(),
             neighbors: Vec::new(),

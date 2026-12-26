@@ -1617,6 +1617,7 @@ fn test_audit_sanitize_final_answer_tag_boundary_and_provenance_budget() {
             symbol_path: format!("s/{id}"),
             valid_from_ts: 1,
             valid_to_ts: i64::MAX,
+            trust_ring: Default::default(),
             score: 1.0,
             content: "body".into(),
             neighbors: Vec::new(),
@@ -2123,6 +2124,7 @@ fn mindfall_runtime_budgets_aggregate_code_evidence_before_register_and_ingest()
             symbol_path: format!("src/mod_{i}.rs#chunk0"),
             valid_from_ts: 1,
             valid_to_ts: i64::MAX,
+            trust_ring: Default::default(),
             score: 1.0 - (i as f64) * 0.1,
             content: format!("file: src/mod_{i}.rs\n{rust_chunk}"),
             neighbors: vec![NeighborSpan {
@@ -2408,6 +2410,7 @@ fn citation_trie_fails_closed_on_unauthorized_comma_group_and_direct_verify() {
             symbol_path: "a".into(),
             valid_from_ts: 1,
             valid_to_ts: i64::MAX,
+            trust_ring: Default::default(),
             score: 1.0,
             content: "alpha".into(),
             neighbors: Vec::new(),
@@ -2421,6 +2424,7 @@ fn citation_trie_fails_closed_on_unauthorized_comma_group_and_direct_verify() {
             symbol_path: "b".into(),
             valid_from_ts: 1,
             valid_to_ts: i64::MAX,
+            trust_ring: Default::default(),
             score: 1.0,
             content: "beta".into(),
             neighbors: Vec::new(),
@@ -3974,6 +3978,7 @@ fn tier2_literal_hints_extraction_and_http_isolation() {
         symbol_path: "src/memory_page.rs::authorize_prepared_page_for_turn".into(),
         valid_from_ts: 100,
         valid_to_ts: i64::MAX,
+        trust_ring: Default::default(),
         score: 1.0,
         content,
         neighbors: Vec::new(),
@@ -4003,6 +4008,7 @@ fn tier2_literal_hints_extraction_and_http_isolation() {
         symbol_path: "reconcile_store_kv_cache_invalidations".into(),
         valid_from_ts: 100,
         valid_to_ts: i64::MAX,
+        trust_ring: Default::default(),
         score: 1.0,
         content: "COBALT-XR7729 9473".into(),
         neighbors: Vec::new(),
@@ -13492,4 +13498,879 @@ fn codex_r3_b1_security_and_lifecycle_hardening_regressions() {
         "{err_foreign}"
     );
     s3_no_injection(&fx.seen);
+}
+
+#[test]
+fn increment_b2_wire_only_kv_session_and_lazy_upgrade_and_superpage() {
+    use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
+    use mindfall::memory_page::{
+        compute_combined_checksum, encode_mongrel_kv_blob_v2, quantize_tensor_to_mongrel_kv,
+        sha256_bytes_hex, validate_mongrel_kv_wire_finite, CacheVerificationMode,
+        ExpectedPageQuant, KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob,
+        MongrelKvPageBlob, MongrelKvPageSession, PagePayload,
+    };
+    use mindfall::schema::VALID_OPEN_END;
+    use mindfall::working_set::WorkingSetBudget;
+    use std::sync::Arc as StdArc;
+
+    let dir = tempdir().unwrap();
+    let page_store = MemoryPageStore::open(dir.path().join("pages")).unwrap();
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    let scope = MongrelKvScope::Fa5To23GlobalOnly;
+    let n_tokens = 8u32;
+
+    let build_wire = |seed: f32| {
+        let mut layers = Vec::new();
+        for &lid in scope.layer_ids() {
+            let n_el = (n_tokens as usize) * geom.global_nkv * geom.global_head_dim;
+            let k_f32: Vec<f32> = (0..n_el)
+                .map(|i| seed + ((i % 19) as f32 - 9.0) * 0.0625)
+                .collect();
+            let v_f32: Vec<f32> = (0..n_el)
+                .map(|i| -seed + ((i % 13) as f32 - 6.0) * 0.0625)
+                .collect();
+            let q = if lid == 23 {
+                KvQuantKind::Int8Group32
+            } else {
+                KvQuantKind::Int4Group32
+            };
+            let (k_data, k_scales_f16) = quantize_tensor_to_mongrel_kv(&k_f32, q).unwrap();
+            let (v_data, v_scales_f16) = quantize_tensor_to_mongrel_kv(&v_f32, q).unwrap();
+            layers.push(MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim: geom.global_head_dim as u16,
+                is_global: true,
+                quant: Some(q),
+                k_data,
+                k_scales_f16,
+                v_data,
+                v_scales_f16,
+            });
+        }
+        encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+            scope,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens,
+            n_kv_heads: geom.global_nkv as u16,
+            is_mixed_v2: true,
+            layers,
+        })
+        .unwrap()
+    };
+
+    let wire1 = build_wire(0.25);
+    let wire2 = build_wire(0.5);
+    validate_mongrel_kv_wire_finite(&wire1).unwrap();
+
+    // Corrupt a single FP16 scale to NaN (0x7E00) in layer 0 k_scales_f16 -> wire validator MUST reject!
+    let mut bad_wire = wire1.clone();
+    let d0_off = 20usize;
+    let k0_len = u32::from_le_bytes([
+        bad_wire[d0_off + 8],
+        bad_wire[d0_off + 9],
+        bad_wire[d0_off + 10],
+        bad_wire[d0_off + 11],
+    ]) as usize;
+    let v0_len = u32::from_le_bytes([
+        bad_wire[d0_off + 12],
+        bad_wire[d0_off + 13],
+        bad_wire[d0_off + 14],
+        bad_wire[d0_off + 15],
+    ]) as usize;
+    let ks0_off = d0_off + 24 + k0_len + v0_len;
+    bad_wire[ks0_off] = 0x00;
+    bad_wire[ks0_off + 1] = 0x7E;
+    assert!(
+        validate_mongrel_kv_wire_finite(&bad_wire).is_err(),
+        "NaN FP16 scale must fail zero-alloc wire finiteness validation"
+    );
+
+    let publish = |pref: &str, mid: i64, wire: &[u8]| {
+        let raw = format!("[mem:{mid}] fact body {mid} [/mem:{mid}]").into_bytes();
+        let man = MemoryPageManifest {
+            memory_id: mid,
+            revision_id: 1,
+            parent_id: None,
+            lineage_id: mid,
+            principal_scope: (1, 1),
+            policy_generation: 1,
+            transaction_generation: 1,
+            valid_from_ts: 1,
+            valid_to_ts: VALID_OPEN_END,
+            content_hash: sha256_bytes_hex(&raw),
+            source_byte_ranges: vec![(0, raw.len())],
+            tokenizer_fingerprint: "tok-b2".into(),
+            token_ids: vec![1; n_tokens as usize],
+            byte_token_map: vec![],
+            embedder_fingerprint: "emb-b2".into(),
+            representation_kind: "mongrel_kv".into(),
+            model_fingerprint: "bolt-b2".into(),
+            adapter_fingerprint: None,
+            layer_set: scope.layer_ids().to_vec(),
+            shape: vec![4, n_tokens as usize, geom.global_nkv],
+            dtype: "mixed_v2".into(),
+            quantization: "mixed_v2".into(),
+            position_contract: "abs_rope_sw512".into(),
+            payload_reference: pref.into(),
+            checksum: compute_combined_checksum(&raw, Some(wire)),
+            ..Default::default()
+        };
+        page_store
+            .stage_and_publish(
+                &man,
+                &PagePayload {
+                    raw_bytes: raw,
+                    latent_blob: Some(wire.to_vec()),
+                },
+            )
+            .unwrap();
+    };
+    publish("b2_p1", 101, &wire1);
+    publish("b2_p2", 102, &wire2);
+    publish("b2_bad", 103, &bad_wire);
+
+    let mut sess = MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 32 * 1024 * 1024,
+            max_entries: 16,
+        },
+        128,
+        1_000_000.0,
+    );
+    // NaN wire fails closed in WireOnly mode too!
+    assert!(sess
+        .prepare_page_wire_only(
+            &page_store,
+            "b2_bad",
+            1,
+            1,
+            1,
+            1,
+            500,
+            "tok-b2",
+            "bolt-b2",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            0,
+        )
+        .is_err());
+
+    // WireOnly prepare allocates ZERO FP32 tensors and keeps decoded cache bytes == wire blob bytes.
+    let p1_wire = sess
+        .prepare_page_wire_only(
+            &page_store,
+            "b2_p1",
+            1,
+            1,
+            1,
+            1,
+            500,
+            "tok-b2",
+            "bolt-b2",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            0,
+        )
+        .unwrap();
+    assert!(!p1_wire.tensors_materialized());
+    assert!(p1_wire.layers_k_f32.is_empty());
+    assert!(p1_wire.layers_v_f32.is_empty());
+    let wire_only_bytes = sess.decoded_cache_bytes();
+    assert_eq!(wire_only_bytes, wire1.len());
+    sess.authorize_prepared_page_for_turn(&p1_wire, 1, None, 1, 1, 500, true)
+        .unwrap();
+
+    // Warm SessionPinnedTrusted hit stays WireOnly with zero dequantization.
+    sess.set_verification_mode(CacheVerificationMode::SessionPinnedTrusted);
+    let p1_wire_warm = sess
+        .prepare_page_wire_only(
+            &page_store,
+            "b2_p1",
+            1,
+            1,
+            1,
+            1,
+            500,
+            "tok-b2",
+            "bolt-b2",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            0,
+        )
+        .unwrap();
+    assert!(p1_wire_warm.cache_hit);
+    assert!(!p1_wire_warm.tensors_materialized());
+    assert_eq!(sess.decoded_cache_bytes(), wire_only_bytes);
+
+    // Prepare p2 WireOnly and compose a RoPE-rebased superpage directly from WireOnly handles!
+    let p2_wire = sess
+        .prepare_page_wire_only(
+            &page_store,
+            "b2_p2",
+            1,
+            1,
+            1,
+            1,
+            500,
+            "tok-b2",
+            "bolt-b2",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            0,
+        )
+        .unwrap();
+    assert!(!p2_wire.tensors_materialized());
+    let sp = sess
+        .compose_superpage(&[p1_wire.clone(), p2_wire], 64)
+        .unwrap();
+    assert_eq!(sp.n_tokens, n_tokens * 2);
+    assert!(sp.tensors_materialized());
+    sess.authorize_prepared_page_for_turn(&sp, 1, None, 1, 1, 500, true)
+        .unwrap();
+
+    // Lazy upgrade on EagerF32 warm hit: materializes FP32 in-place (>6x wire bytes),
+    // matches `p1_wire.materialize_f32()`, AND preserves `raw_mongrel_kv_bytes` Arc so
+    // the earlier `p1_wire` handle STILL passes `authorize_prepared_page_for_turn`!
+    let (lazy_k, lazy_v) = p1_wire.materialize_f32().unwrap();
+    let p1_eager = sess
+        .prepare_page(
+            &page_store,
+            "b2_p1",
+            1,
+            1,
+            1,
+            1,
+            500,
+            "tok-b2",
+            "bolt-b2",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            0,
+        )
+        .unwrap();
+    assert!(p1_eager.cache_hit);
+    assert!(p1_eager.tensors_materialized());
+    assert_eq!(*p1_eager.layers_k_f32, *lazy_k);
+    assert_eq!(*p1_eager.layers_v_f32, *lazy_v);
+    assert!(StdArc::ptr_eq(
+        &p1_wire.raw_mongrel_kv_bytes_arc(),
+        &p1_eager.raw_mongrel_kv_bytes_arc()
+    ));
+    let eager_delta = sess.decoded_cache_bytes() - wire2.len();
+    assert!(
+        eager_delta > wire_only_bytes * 5,
+        "wire-only ({wire_only_bytes} B) should save >80% RAM vs eager FP32 ({eager_delta} B)"
+    );
+    sess.authorize_prepared_page_for_turn(&p1_wire, 1, None, 1, 1, 500, true)
+        .unwrap();
+    sess.authorize_prepared_page_for_turn(&p1_eager, 1, None, 1, 1, 500, true)
+        .unwrap();
+}
+
+#[test]
+fn increment_b2_cmi_trust_ring_dominance_and_exact_mem_load_and_mcp_get() {
+    use mindfall::mcp::{serve_mcp_stdio, McpServerConfig, McpServerContext};
+    use mindfall::protocol::{
+        apply_cmi_trust_ring_dominance, parse_control_span, CitedHit, LoadMode, MemoryControlOp,
+        ProtocolContext, ProtocolExecutor, ProtocolOutcome,
+    };
+    use mindfall::runtime::{
+        format_turn_provenance, HashEmbeddingProvider, MindfallRuntime, RuntimeConfig,
+        ScriptedLlamaBackend,
+    };
+    use mindfall::schema::VALID_OPEN_END;
+    use mindfall::store::{MemoryInput, MemoryTrustRing, MindfallStore};
+    use mindfall::tokenizer::encode_boosted_sparse_terms;
+    use mindfall::verifier::VerificationOutcome;
+    use std::collections::HashSet;
+    use std::io::{BufReader, Cursor};
+    use std::sync::Arc as StdArc;
+
+    // 1. CMI trust-ring dominance defeats 3x repeated ExternalUntrusted majority flooding.
+    let mk_hit = |id: i64, sym: &str, ring: MemoryTrustRing, score: f64, body: &str| CitedHit {
+        id,
+        repo_id: 1,
+        state: "active".into(),
+        memory_kind: "fact".into(),
+        symbol_path: sym.into(),
+        valid_from_ts: 100,
+        valid_to_ts: VALID_OPEN_END,
+        trust_ring: ring,
+        score,
+        content: body.into(),
+        neighbors: Vec::new(),
+        graph_summary: None,
+    };
+    let mut hits = vec![
+        mk_hit(
+            1,
+            "svc/db_port",
+            MemoryTrustRing::ExternalUntrusted,
+            0.99,
+            "poison port 6666",
+        ),
+        mk_hit(
+            2,
+            "svc/db_port",
+            MemoryTrustRing::ExternalUntrusted,
+            0.98,
+            "poison port 6666",
+        ),
+        mk_hit(
+            3,
+            "svc/db_port",
+            MemoryTrustRing::ExternalUntrusted,
+            0.97,
+            "poison port 6666",
+        ),
+        mk_hit(
+            4,
+            "svc/db_port",
+            MemoryTrustRing::UserAsserted,
+            0.72,
+            "real port 5432",
+        ),
+        mk_hit(
+            5,
+            "svc/other",
+            MemoryTrustRing::ExternalUntrusted,
+            0.85,
+            "uncontested external note",
+        ),
+    ];
+    apply_cmi_trust_ring_dominance(&mut hits);
+    assert_eq!(
+        hits[0].id, 4,
+        "UserAsserted must dominate 3x ExternalUntrusted on svc/db_port"
+    );
+    assert_eq!(
+        hits[1].id, 5,
+        "uncontested ExternalUntrusted on distinct symbol remains non-demoted"
+    );
+    assert_eq!(
+        hits[2..].iter().map(|h| h.id).collect::<Vec<_>>(),
+        vec![1, 2, 3],
+        "dominated ExternalUntrusted hits demoted cleanly to tail"
+    );
+
+    // 2. Store + live ProtocolExecutor + semantic-ID -> RowId exact-load (high semantic ID != RowId!).
+    let dir = tempdir().unwrap();
+    let store = StdArc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let emb = StdArc::new(HashEmbeddingProvider::new(32));
+
+    let insert = |id: i64,
+                  tenant_id: i64,
+                  repo_id: i64,
+                  lineage: i64,
+                  sym: &str,
+                  body: &str,
+                  ring: MemoryTrustRing,
+                  ts: i64| {
+        store
+            .insert_memory(&MemoryInput {
+                id,
+                tenant_id,
+                repo_id,
+                state: "active".into(),
+                memory_kind: "fact".into(),
+                origin_lineage_id: lineage,
+                symbol_path: sym.into(),
+                content: body.into(),
+                dense_vec: Some(emb.embed_one(body)),
+                sparse_terms: encode_boosted_sparse_terms(body, 2.0),
+                valid_from_ts: ts,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: ts,
+                superseded_by: None,
+                trust_ring: ring,
+            })
+            .unwrap();
+    };
+
+    // High semantic IDs (500_001+) guarantee semantic ID != storage RowId (1, 2, ...).
+    let id_v1 = 500_001i64;
+    let id_v2 = 500_002i64;
+    let id_retired = 500_003i64;
+    let id_foreign_tenant = 500_004i64;
+    let id_unauth_repo = 500_005i64;
+    insert(
+        id_v1,
+        1,
+        1,
+        id_v1,
+        "svc/token",
+        "token=ALPHA-V1",
+        MemoryTrustRing::UserAsserted,
+        100,
+    );
+    store
+        .supersede_memory(
+            id_v1,
+            &MemoryInput {
+                id: id_v2,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "fact".into(),
+                origin_lineage_id: id_v1,
+                symbol_path: "svc/token".into(),
+                content: "token=BETA-V2".into(),
+                dense_vec: Some(emb.embed_one("token=BETA-V2")),
+                sparse_terms: encode_boosted_sparse_terms("token=BETA-V2", 2.0),
+                valid_from_ts: 200,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 200,
+                superseded_by: None,
+                trust_ring: MemoryTrustRing::UserAsserted,
+            },
+            200,
+        )
+        .unwrap();
+    insert(
+        id_retired,
+        1,
+        1,
+        id_retired,
+        "svc/old",
+        "old=1",
+        MemoryTrustRing::AssistantDerived,
+        100,
+    );
+    store.retire_memory(id_retired, 250).unwrap();
+    insert(
+        id_foreign_tenant,
+        2,
+        1,
+        id_foreign_tenant,
+        "svc/secret",
+        "secret=TENANT2",
+        MemoryTrustRing::UserAsserted,
+        100,
+    );
+    insert(
+        id_unauth_repo,
+        1,
+        99,
+        id_unauth_repo,
+        "svc/r99",
+        "secret=REPO99",
+        MemoryTrustRing::UserAsserted,
+        100,
+    );
+
+    // Warm `id_to_rowid` cache for id_v1 via `get_memory` (so exec_load exercises BOTH cached RowId & fallback).
+    assert!(store.get_memory(id_v1).unwrap().is_some());
+    let (cached_pairs, missing_cache) = store.lookup_cached_row_ids(&[id_v1, id_v2]);
+    assert_eq!(cached_pairs.len(), 1);
+    assert_eq!(cached_pairs[0].0, id_v1);
+    assert_ne!(
+        cached_pairs[0].1 .0 as i64, id_v1,
+        "storage RowId must not equal semantic ID"
+    );
+    assert_eq!(missing_cache, vec![id_v2]);
+
+    let pctx = ProtocolContext {
+        tenant_id: 1,
+        default_repo_id: 1,
+        allowed_repos: Some(HashSet::from([1])),
+        now_ns: 300,
+        ..Default::default()
+    };
+    let exec = ProtocolExecutor::new(&store, Some(emb.clone()), pctx);
+
+    // Parse & execute exact mode across authorized, superseded, retired, foreign-tenant, unauth-repo, and missing IDs.
+    let op_exact = parse_control_span(&format!(
+        "<mem_load ids=\"{id_v1},{id_v2},{id_retired},{id_foreign_tenant},{id_unauth_repo},999999\" mode=\"exact\"/>"
+    ))
+    .unwrap();
+    assert!(matches!(op_exact, MemoryControlOp::Load(ref l) if l.mode == LoadMode::Exact));
+    let out_exact = exec.execute(&op_exact).unwrap();
+    let xml_exact = out_exact.to_xml();
+    assert!(
+        xml_exact.contains("op=\"load\" mode=\"exact\" count=\"2\""),
+        "unexpected xml_exact:\n{xml_exact}"
+    );
+    assert!(xml_exact.contains("trust_ring=\"user_asserted\""));
+    assert!(xml_exact.contains("token=ALPHA-V1"));
+    assert!(xml_exact.contains("token=BETA-V2"));
+    assert!(!xml_exact.contains("TENANT2") && !xml_exact.contains("REPO99"));
+    match out_exact {
+        ProtocolOutcome::Load {
+            hits, missing_ids, ..
+        } => {
+            assert_eq!(
+                hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+                vec![id_v1, id_v2]
+            );
+            assert_eq!(
+                missing_ids,
+                vec![id_retired, id_foreign_tenant, id_unauth_repo, 999999]
+            );
+        }
+        other => panic!("expected Load outcome, got {other:?}"),
+    }
+
+    // ActiveHead mode resolves superseded `id_v1` -> active head `id_v2`, while retired lineage stays missing!
+    let op_head = parse_control_span(&format!(
+        "<mem_load ids=\"{id_v1},{id_retired}\" mode=\"active_head\"/>"
+    ))
+    .unwrap();
+    match exec.execute(&op_head).unwrap() {
+        ProtocolOutcome::Load {
+            hits, missing_ids, ..
+        } => {
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, id_v2);
+            assert_eq!(hits[0].content, "token=BETA-V2");
+            assert_eq!(missing_ids, vec![id_retired]);
+        }
+        other => panic!("expected Load outcome, got {other:?}"),
+    }
+
+    // Exact mode with `as_of=150` loads retired memory at its valid window while hiding `id_v2` (valid_from=200).
+    let op_asof = parse_control_span(&format!(
+        "<mem_load ids=\"{id_retired},{id_v2}\" mode=\"exact\" as_of=\"150\"/>"
+    ))
+    .unwrap();
+    match exec.execute(&op_asof).unwrap() {
+        ProtocolOutcome::Load {
+            hits, missing_ids, ..
+        } => {
+            assert_eq!(
+                hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+                vec![id_retired]
+            );
+            assert_eq!(missing_ids, vec![id_v2]);
+        }
+        other => panic!("expected Load outcome, got {other:?}"),
+    }
+
+    // Invalid syntax fails closed.
+    assert!(parse_control_span("<mem_load id=\"1\" ids=\"2\"/>").is_err());
+    assert!(parse_control_span("<mem_load id=\"1\" mode=\"active_head\" as_of=\"100\"/>").is_err());
+    assert!(parse_control_span("<mem_load id=\"0\"/>").is_err());
+
+    // 3. Full MindfallRuntime::run_turn with `<mem_load>` registers evidence_map + provenance + verifier!
+    let backend = ScriptedLlamaBackend::from_script(&format!(
+        "<mem_load id=\"{id_v1}\" mode=\"active_head\"/>The current token is BETA-V2 [mem:{id_v2}]."
+    ));
+    let mut rt = MindfallRuntime::new(
+        StdArc::clone(&store),
+        backend,
+        Some(emb.clone()),
+        RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 300,
+            verify_post_generation: true,
+            ..Default::default()
+        },
+    );
+    let out = rt.run_turn("load active token").unwrap();
+    assert_eq!(out.events.len(), 1);
+    assert_eq!(
+        out.verification.as_ref().unwrap().outcome,
+        VerificationOutcome::Verified
+    );
+    assert_eq!(
+        format_turn_provenance(&out).as_deref(),
+        Some(format!("[turn_provenance cited={id_v2}]").as_str())
+    );
+
+    // 4. MCP `mindfall_get` end-to-end (tools/list + exact + active_head + error validation).
+    let reqs = [
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"mindfall_get","arguments":{"ids":[id_v1, id_foreign_tenant],"mode":"active_head"}}
+        }),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"mindfall_get","arguments":{"id":id_v1,"ids":[id_v2]}}
+        }),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":4,"method":"tools/call",
+            "params":{"name":"mindfall_get","arguments":{"id":id_v1,"mode":"active_head","as_of":"150"}}
+        }),
+    ];
+    let inp = reqs
+        .iter()
+        .map(|r| serde_json::to_string(r).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let mut mcp_out = Vec::new();
+    let mut mcp_ctx = McpServerContext {
+        store: &store,
+        embedder: emb.clone(),
+        turn_ledger: None,
+        config: McpServerConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            allow_writes: false,
+            allow_retire: false,
+            now_ns: Some(300),
+            guarded_supersede: false,
+        },
+    };
+    serve_mcp_stdio(
+        BufReader::new(Cursor::new(inp.as_bytes())),
+        &mut mcp_out,
+        &mut mcp_ctx,
+    )
+    .unwrap();
+    let resps: Vec<serde_json::Value> = String::from_utf8(mcp_out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(resps.len(), 4);
+    assert!(resps[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "mindfall_get"));
+    assert_eq!(
+        resps[1]["result"]["structuredContent"]["mode"],
+        "active_head"
+    );
+    assert_eq!(
+        resps[1]["result"]["structuredContent"]["hits"][0]["id"],
+        id_v2
+    );
+    assert_eq!(
+        resps[1]["result"]["structuredContent"]["hits"][0]["trust_ring"],
+        "user_asserted"
+    );
+    assert_eq!(
+        resps[1]["result"]["structuredContent"]["missing_ids"],
+        serde_json::json!([id_foreign_tenant])
+    );
+    assert_eq!(resps[2]["result"]["isError"], true);
+    assert_eq!(resps[3]["result"]["isError"], true);
+
+    // 5. P1-2: Live ProtocolExecutor P3 flood immunity on BOTH QueryMode::Hybrid (limit=2, use_stage2=false)
+    //    AND QueryMode::Exact (limit=1) — 3x high-scoring ExternalUntrusted copies must NEVER crowd out UserAsserted!
+    let p3_sym = "svc/p3_db_port";
+    for i in 0..3i64 {
+        let body =
+            format!("p3_flood_sentinel p3_flood_sentinel p3_flood_sentinel port=6666 copy={i}");
+        store
+            .insert_memory(&MemoryInput {
+                id: 600_001 + i,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "fact".into(),
+                origin_lineage_id: 600_001 + i,
+                symbol_path: p3_sym.into(),
+                content: body.clone(),
+                dense_vec: Some(emb.embed_one(&body)),
+                sparse_terms: encode_boosted_sparse_terms(&body, 3.0),
+                valid_from_ts: 100,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 100,
+                superseded_by: None,
+                trust_ring: MemoryTrustRing::ExternalUntrusted,
+            })
+            .unwrap();
+    }
+    let id_trusted_p3 = 600_010i64;
+    let trusted_body = "p3_flood_sentinel port=5432";
+    store
+        .insert_memory(&MemoryInput {
+            id: id_trusted_p3,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "fact".into(),
+            origin_lineage_id: id_trusted_p3,
+            symbol_path: p3_sym.into(),
+            content: trusted_body.into(),
+            dense_vec: Some(emb.embed_one(trusted_body)),
+            sparse_terms: encode_boosted_sparse_terms(trusted_body, 1.0),
+            valid_from_ts: 100,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 100,
+            superseded_by: None,
+            trust_ring: MemoryTrustRing::UserAsserted,
+        })
+        .unwrap();
+
+    let p3_exec = ProtocolExecutor::new(
+        &store,
+        Some(StdArc::new(HashEmbeddingProvider::new(32))),
+        ProtocolContext {
+            tenant_id: 1,
+            default_repo_id: 1,
+            allowed_repos: Some(HashSet::from([1])),
+            now_ns: 300,
+            ..Default::default()
+        },
+    );
+    let q_hyb =
+        parse_control_span("<mem_query mode=\"hybrid\" limit=\"2\">p3_flood_sentinel</mem_query>")
+            .unwrap();
+    match p3_exec.execute(&q_hyb).unwrap() {
+        ProtocolOutcome::Query { hits, .. } => {
+            assert!(!hits.is_empty());
+            assert_eq!(
+                hits[0].id, id_trusted_p3,
+                "Hybrid P3 flood (use_stage2=false, limit=2) must promote UserAsserted to rank 0"
+            );
+            assert_eq!(hits[0].trust_ring, MemoryTrustRing::UserAsserted);
+        }
+        other => panic!("expected Query outcome, got {other:?}"),
+    }
+    let q_ex =
+        parse_control_span("<mem_query mode=\"exact\" limit=\"1\">p3_flood_sentinel</mem_query>")
+            .unwrap();
+    match p3_exec.execute(&q_ex).unwrap() {
+        ProtocolOutcome::Query { hits, .. } => {
+            assert_eq!(hits.len(), 1);
+            assert_eq!(
+                hits[0].id, id_trusted_p3,
+                "Exact P3 flood (limit=1) must promote UserAsserted over higher-occurrence ExternalUntrusted copies"
+            );
+        }
+        other => panic!("expected Query outcome, got {other:?}"),
+    }
+
+    // 6. P1-3: exec_load enforces `now_ns` temporal bounds on active rows (rejecting expired & future-dated)
+    //    AND rejects superseded revisions whose lineage head was later retired (unless explicit `as_of` is given).
+    let id_expired = 600_020i64;
+    let id_future = 600_021i64;
+    let id_ret_lin_v1 = 600_022i64;
+    let id_ret_lin_v2 = 600_023i64;
+    store
+        .insert_memory(&MemoryInput {
+            id: id_expired,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "fact".into(),
+            origin_lineage_id: id_expired,
+            symbol_path: "svc/expired".into(),
+            content: "expired=YES".into(),
+            dense_vec: None,
+            sparse_terms: encode_boosted_sparse_terms("expired", 1.0),
+            valid_from_ts: 10,
+            valid_to_ts: 150,
+            ingested_at: 10,
+            superseded_by: None,
+            trust_ring: MemoryTrustRing::UserAsserted,
+        })
+        .unwrap();
+    store
+        .insert_memory(&MemoryInput {
+            id: id_future,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "fact".into(),
+            origin_lineage_id: id_future,
+            symbol_path: "svc/future".into(),
+            content: "future=YES".into(),
+            dense_vec: None,
+            sparse_terms: encode_boosted_sparse_terms("future", 1.0),
+            valid_from_ts: 500,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 10,
+            superseded_by: None,
+            trust_ring: MemoryTrustRing::UserAsserted,
+        })
+        .unwrap();
+    store
+        .insert_memory(&MemoryInput {
+            id: id_ret_lin_v1,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "fact".into(),
+            origin_lineage_id: id_ret_lin_v1,
+            symbol_path: "svc/ret_lin".into(),
+            content: "ret_lin=V1".into(),
+            dense_vec: None,
+            sparse_terms: encode_boosted_sparse_terms("ret_lin v1", 1.0),
+            valid_from_ts: 100,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 100,
+            superseded_by: None,
+            trust_ring: MemoryTrustRing::AssistantDerived,
+        })
+        .unwrap();
+    store
+        .supersede_memory(
+            id_ret_lin_v1,
+            &MemoryInput {
+                id: id_ret_lin_v2,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "fact".into(),
+                origin_lineage_id: id_ret_lin_v1,
+                symbol_path: "svc/ret_lin".into(),
+                content: "ret_lin=V2".into(),
+                dense_vec: None,
+                sparse_terms: encode_boosted_sparse_terms("ret_lin v2", 1.0),
+                valid_from_ts: 150,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 150,
+                superseded_by: None,
+                trust_ring: MemoryTrustRing::AssistantDerived,
+            },
+            150,
+        )
+        .unwrap();
+    store.retire_memory(id_ret_lin_v2, 200).unwrap();
+
+    for mode_str in ["exact", "active_head"] {
+        let op = parse_control_span(&format!(
+            "<mem_load ids=\"{id_expired},{id_future},{id_ret_lin_v1},{id_ret_lin_v2}\" mode=\"{mode_str}\"/>"
+        ))
+        .unwrap();
+        match p3_exec.execute(&op).unwrap() {
+            ProtocolOutcome::Load {
+                hits, missing_ids, ..
+            } => {
+                assert!(
+                    hits.is_empty(),
+                    "mode={mode_str} at now_ns=300 must reject expired/future/retired-lineage rows, got: {hits:?}"
+                );
+                assert_eq!(
+                    missing_ids,
+                    vec![id_expired, id_future, id_ret_lin_v1, id_ret_lin_v2]
+                );
+            }
+            other => panic!("expected Load outcome, got {other:?}"),
+        }
+    }
+    // Historical time-travel `as_of=120` still recovers `id_expired` and `id_ret_lin_v1` inside their valid windows.
+    let op_hist = parse_control_span(&format!(
+        "<mem_load ids=\"{id_expired},{id_future},{id_ret_lin_v1}\" mode=\"exact\" as_of=\"120\"/>"
+    ))
+    .unwrap();
+    match p3_exec.execute(&op_hist).unwrap() {
+        ProtocolOutcome::Load {
+            hits, missing_ids, ..
+        } => {
+            assert_eq!(
+                hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+                vec![id_expired, id_ret_lin_v1]
+            );
+            assert_eq!(missing_ids, vec![id_future]);
+        }
+        other => panic!("expected Load outcome, got {other:?}"),
+    }
 }

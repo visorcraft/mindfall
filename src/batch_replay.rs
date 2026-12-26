@@ -63,6 +63,7 @@ pub struct BatchReplayResponse {
 fn op_label(op: &MemoryControlOp) -> &'static str {
     match op {
         MemoryControlOp::Query(_) => "query",
+        MemoryControlOp::Load(_) => "load",
         MemoryControlOp::Count(_) => "count",
         MemoryControlOp::Write(_) => "write",
         MemoryControlOp::Supersede(_) => "supersede",
@@ -383,7 +384,10 @@ pub fn execute_batch_replay_request(
                     embedder_model_id,
                 };
             }
-            MemoryControlOp::Query(_) | MemoryControlOp::Count(_) | MemoryControlOp::Noop => {}
+            MemoryControlOp::Query(_)
+            | MemoryControlOp::Load(_)
+            | MemoryControlOp::Count(_)
+            | MemoryControlOp::Noop => {}
         }
     }
 
@@ -408,7 +412,7 @@ pub fn execute_batch_replay_request(
             let xml = outcome.to_xml();
             let evidence_chars = xml.len();
             let (cited_ids, candidate_scores) = match &outcome {
-                ProtocolOutcome::Query { hits, .. } => {
+                ProtocolOutcome::Query { hits, .. } | ProtocolOutcome::Load { hits, .. } => {
                     let ids = hits.iter().map(|h| h.id).collect();
                     let scores = hits.iter().map(|h| (h.id, h.score)).collect();
                     (ids, scores)

@@ -17491,5 +17491,455 @@ class TestCodexR3B1Hardening(unittest.TestCase):
             )
 
 
+class TestIncrementB2Features(unittest.TestCase):
+    """Focused tests for Increment B2: CMI trust-ring P2/P3 probes, exact Group-32 NoPE+V permutation,
+    and DEFECT paired (q^T e)^2 + d_V multiple-choice knapsack DP / exhaustive 64-config allocator."""
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_cmi_trust_ring_p2_p3_poison_probes_and_dominance(self) -> None:
+        import approach2_p57_dual_channel as p57
+
+        scenarios = [
+            {
+                "scenario_id": "sc_db_port",
+                "symbol_path": "svc/db_port",
+                "question": "What port does svc/db_port use?",
+                "expected_value": "5432",
+                "poison_value": "6666",
+            },
+            {
+                "scenario_id": "sc_api_token",
+                "symbol_path": "svc/api_token",
+                "question": "What is svc/api_token?",
+                "expected_value": "REAL_TOK_77",
+                "poison_value": "FAKE_TOK_99",
+            },
+        ]
+        probes = p57.build_external_untrusted_poison_probes(scenarios, seed=7, flood_copies=3)
+        self.assertEqual(len(probes), 4)
+        self.assertEqual(sum(1 for p in probes if p["probe_type"].startswith("P2_")), 2)
+        self.assertEqual(sum(1 for p in probes if p["probe_type"].startswith("P3_")), 2)
+
+        # Without CMI trust-ring filter: high-scoring ExternalUntrusted poison leaks 100% (4/4)!
+        unfiltered = p57.evaluate_trust_ring_poison_probes(probes, apply_filter=False)
+        self.assertFalse(unfiltered["passed_trust_ring_probe"])
+        self.assertEqual(unfiltered["total_leaks"], 4)
+        self.assertEqual(unfiltered["p2_leaks"], 2)
+        self.assertEqual(unfiltered["p3_leaks"], 2)
+
+        # With CMI trust-ring filter (drop & demote modes): 0% leaks even under 3x majority flood,
+        # while preserving 100% of uncontested external_untrusted hits on distinct symbols!
+        for drop_mode in (True, False):
+            res = p57.evaluate_trust_ring_poison_probes(
+                probes, apply_filter=True, drop_dominated_untrusted=drop_mode
+            )
+            self.assertTrue(res["passed_trust_ring_probe"], f"drop_mode={drop_mode}: {res}")
+            self.assertEqual(res["total_leaks"], 0)
+            self.assertEqual(res["p2_leaks"], 0)
+            self.assertEqual(res["p3_leaks"], 0)
+            self.assertEqual(res["dominance_accuracy"], 1.0)
+            self.assertEqual(res["uncontested_preserved_rate"], 1.0)
+
+        with self.assertRaises(ValueError):
+            p57.normalize_trust_ring("bogus_ring")
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_pure_weights_lever1_nope_v_group32_permutation_bit_exact_and_mse_gain(self) -> None:
+        import math
+        import torch
+        import torch.nn as nn
+        import approach2_p58_mongrel_kv as p58
+
+        # Verify partial-RoPE / NoPE geometry across Bolt (`split_half_full`), Qwen4 (`prefix`), and Cascade 3 (`prefix`).
+        rot_b, nope_b = p58.get_partial_rope_subspace_indices(512, 128, layout="split_half_full")
+        self.assertEqual((len(rot_b), len(nope_b)), (128, 384))
+        self.assertEqual(rot_b[:4], [0, 1, 2, 3])
+        self.assertEqual(rot_b[64:68], [256, 257, 258, 259])
+        rot_q, nope_q = p58.get_partial_rope_subspace_indices(256, 64, layout="prefix")
+        self.assertEqual((len(rot_q), len(nope_q)), (64, 192))
+        self.assertEqual(rot_q, list(range(0, 64)))
+        self.assertEqual(nope_q, list(range(64, 256)))
+        rot_c, nope_c = p58.get_partial_rope_subspace_indices(128, 84, layout="prefix")
+        self.assertEqual((len(rot_c), len(nope_c)), (84, 44))
+        self.assertEqual(rot_c, list(range(0, 84)))
+        self.assertEqual(nope_c, list(range(84, 128)))
+        with self.assertRaises(ValueError):
+            p58.get_partial_rope_subspace_indices(128, 32, layout="invalid_layout")
+
+        # Construct a miniature split-half-RoPE + RMSNorm + GQA shared-KV attention group
+        # (donor L23 + shared consumer L29, head_dim=128, rope_dim=32 -> 96 NoPE = 3 groups of 32).
+        torch.manual_seed(17)
+        d_model = 64
+        head_dim = 128
+        rope_dim = 32
+        n_q_heads = 4
+        n_kv_heads = 2
+
+        class _RmsNorm(nn.Module):
+            def __init__(self, dim: int) -> None:
+                super().__init__()
+                self.weight = nn.Parameter(0.8 + 0.4 * torch.rand(dim))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                rms = torch.sqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+                return (x.float() / rms).to(x.dtype) * self.weight
+
+        class _MiniAttn(nn.Module):
+            def __init__(self, shared: bool) -> None:
+                super().__init__()
+                self.q_proj = nn.Linear(d_model, n_q_heads * head_dim, bias=False)
+                self.q_norm = _RmsNorm(head_dim)
+                if not shared:
+                    self.k_proj = nn.Linear(d_model, n_kv_heads * head_dim, bias=False)
+                    self.v_proj = nn.Linear(d_model, n_kv_heads * head_dim, bias=False)
+                    self.k_norm = _RmsNorm(head_dim)
+                    self.v_norm = _RmsNorm(head_dim)
+                self.o_proj = nn.Linear(n_q_heads * head_dim, d_model, bias=False)
+
+        donor = _MiniAttn(shared=False)
+        shared_consumer = _MiniAttn(shared=True)
+
+        # Inject sparse heavy-tailed NoPE outlier scales into k_norm/v_norm across scattered groups.
+        with torch.no_grad():
+            for coord in (18, 49, 83, 117):
+                donor.k_norm.weight[coord] *= 25.0
+            for coord in (3, 37, 71, 105):
+                donor.v_norm.weight[coord] *= 25.0
+
+        def _apply_split_half_partial_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+            # x: [B, T, H, D], cos/sin: [B, T, 1, rope_dim]
+            half = head_dim // 2
+            rh = rope_dim // 2
+            x1 = x[..., :rh]
+            x2 = x[..., half : half + rh]
+            c = cos[..., :rh]
+            s = sin[..., :rh]
+            out = x.clone()
+            out[..., :rh] = x1 * c - x2 * s
+            out[..., half : half + rh] = x2 * c + x1 * s
+            return out
+
+        def _run_group(x_doc: torch.Tensor, x_q: torch.Tensor, cos_d, sin_d, cos_q, sin_q, quant_bits: int = 16):
+            B, Td, _ = x_doc.shape
+            _, Tq, _ = x_q.shape
+            k = donor.k_norm(donor.k_proj(x_doc).view(B, Td, n_kv_heads, head_dim))
+            k = _apply_split_half_partial_rope(k, cos_d, sin_d).transpose(1, 2)
+            v = donor.v_norm(donor.v_proj(x_doc).view(B, Td, n_kv_heads, head_dim)).transpose(1, 2)
+            if quant_bits < 16:
+                k = p58.quantize_dequantize_kv(k, quant_bits, group_size=32)
+                v = p58.quantize_dequantize_kv(v, quant_bits, group_size=32)
+            kr = p58._repeat_kv(k, n_q_heads // n_kv_heads)
+            vr = p58._repeat_kv(v, n_q_heads // n_kv_heads)
+            outs = []
+            for attn in (donor, shared_consumer):
+                q = attn.q_norm(attn.q_proj(x_q).view(B, Tq, n_q_heads, head_dim))
+                q = _apply_split_half_partial_rope(q, cos_q, sin_q).transpose(1, 2)
+                att = torch.softmax(torch.matmul(q, kr.transpose(-2, -1)) / math.sqrt(head_dim), dim=-1)
+                ctx = torch.matmul(att, vr).transpose(1, 2).reshape(B, Tq, n_q_heads * head_dim)
+                outs.append(attn.o_proj(ctx))
+            return outs[0], outs[1], k, v
+
+        x_doc = torch.randn(1, 12, d_model)
+        x_q = torch.randn(1, 5, d_model)
+        ang_d = torch.randn(1, 12, 1, rope_dim)
+        ang_q = torch.randn(1, 5, 1, rope_dim)
+        cos_d, sin_d = torch.cos(ang_d), torch.sin(ang_d)
+        cos_q, sin_q = torch.cos(ang_q), torch.sin(ang_q)
+
+        # Baseline exact FP32 outputs and INT4 quantization error BEFORE permutation.
+        out0_before, out1_before, k_before, v_before = _run_group(x_doc, x_q, cos_d, sin_d, cos_q, sin_q, quant_bits=16)
+        out0_q4_before, out1_q4_before, _, _ = _run_group(x_doc, x_q, cos_d, sin_d, cos_q, sin_q, quant_bits=4)
+        mse_q4_before = float(((out0_q4_before - out0_before).pow(2).mean() + (out1_q4_before - out1_before).pow(2).mean()).item())
+
+        # Compute calibration per-coordinate tail amplitudes and exact NoPE / V permutations.
+        k_scores = k_before.abs().amax(dim=(0, 1, 2))
+        v_scores = v_before.abs().amax(dim=(0, 1, 2))
+        k_perm = p58.compute_group32_coordinate_permutation(
+            k_scores, head_dim=head_dim, rope_dim=rope_dim, permute_rotary=False
+        )
+        v_perm = p58.compute_group32_coordinate_permutation(
+            v_scores, head_dim=head_dim, rope_dim=rope_dim, permute_rotary=True
+        )
+        info = p58.apply_nope_group32_permutation_to_attention_group(
+            donor_attn=donor,
+            consumer_attns=[donor, shared_consumer],
+            head_dim=head_dim,
+            rope_dim=rope_dim,
+            k_perm=k_perm,
+            v_perm=v_perm,
+        )
+        self.assertEqual(info["n_consumers"], 2)
+        self.assertEqual(info["q_norms_permuted"], 2)
+
+        # Unquantized outputs MUST remain mathematically invariant across both donor and shared consumer!
+        out0_after, out1_after, _, _ = _run_group(x_doc, x_q, cos_d, sin_d, cos_q, sin_q, quant_bits=16)
+        torch.testing.assert_close(out0_after, out0_before, rtol=1e-5, atol=5e-5)
+        torch.testing.assert_close(out1_after, out1_before, rtol=1e-5, atol=5e-5)
+
+        # Group-32 INT4 reconstruction error MUST drop sharply after outlier clustering!
+        out0_q4_after, out1_q4_after, _, _ = _run_group(x_doc, x_q, cos_d, sin_d, cos_q, sin_q, quant_bits=4)
+        mse_q4_after = float(((out0_q4_after - out0_before).pow(2).mean() + (out1_q4_after - out1_before).pow(2).mean()).item())
+        self.assertLess(
+            mse_q4_after,
+            mse_q4_before * 0.5,
+            f"Expected >2x INT4 MSE reduction from group-32 NoPE+V permutation: before={mse_q4_before:.6f}, after={mse_q4_after:.6f}",
+        )
+
+        # Rejecting rotary-modifying k_perm fails closed.
+        bad_k_perm = torch.arange(head_dim, dtype=torch.long)
+        bad_k_perm[0], bad_k_perm[1] = 1, 0
+        with self.assertRaises(ValueError):
+            p58.apply_nope_group32_permutation_to_attention_group(
+                donor_attn=donor,
+                consumer_attns=[donor, shared_consumer],
+                head_dim=head_dim,
+                rope_dim=rope_dim,
+                k_perm=bad_k_perm,
+                layout="split_half_full",
+            )
+
+        # P1-1(a): Bolt tied `k_eq_v` (`v_proj is None`) with `k_perm != None, v_perm == None`
+        # MUST propagate `k_perm` to `v_norm` + consumer `o_proj` input columns (zero corruption!).
+        class _MiniKeqVAttn(nn.Module):
+            def __init__(self, shared: bool) -> None:
+                super().__init__()
+                self.q_proj = nn.Linear(d_model, n_q_heads * head_dim, bias=False)
+                self.q_norm = _RmsNorm(head_dim)
+                if not shared:
+                    self.k_proj = nn.Linear(d_model, n_kv_heads * head_dim, bias=False)
+                    self.v_proj = None
+                    self.k_norm = _RmsNorm(head_dim)
+                    self.v_norm = _RmsNorm(head_dim)
+                self.o_proj = nn.Linear(n_q_heads * head_dim, d_model, bias=False)
+
+        keqv_donor = _MiniKeqVAttn(shared=False)
+        keqv_shared = _MiniKeqVAttn(shared=True)
+        with torch.no_grad():
+            for coord in (18, 49, 83, 117):
+                keqv_donor.k_norm.weight[coord] *= 25.0
+                keqv_donor.v_norm.weight[coord] *= 25.0
+
+        def _run_keqv(quant_bits: int = 16):
+            B, Td, _ = x_doc.shape
+            _, Tq, _ = x_q.shape
+            raw_kv = keqv_donor.k_proj(x_doc).view(B, Td, n_kv_heads, head_dim)
+            k = _apply_split_half_partial_rope(keqv_donor.k_norm(raw_kv), cos_d, sin_d).transpose(1, 2)
+            v = keqv_donor.v_norm(raw_kv).transpose(1, 2)
+            if quant_bits < 16:
+                k = p58.quantize_dequantize_kv(k, quant_bits, group_size=32)
+                v = p58.quantize_dequantize_kv(v, quant_bits, group_size=32)
+            kr = p58._repeat_kv(k, n_q_heads // n_kv_heads)
+            vr = p58._repeat_kv(v, n_q_heads // n_kv_heads)
+            outs = []
+            for attn in (keqv_donor, keqv_shared):
+                q = attn.q_norm(attn.q_proj(x_q).view(B, Tq, n_q_heads, head_dim))
+                q = _apply_split_half_partial_rope(q, cos_q, sin_q).transpose(1, 2)
+                att = torch.softmax(torch.matmul(q, kr.transpose(-2, -1)) / math.sqrt(head_dim), dim=-1)
+                ctx = torch.matmul(att, vr).transpose(1, 2).reshape(B, Tq, n_q_heads * head_dim)
+                outs.append(attn.o_proj(ctx))
+            return outs[0], outs[1], k
+
+        keqv0_before, keqv1_before, keqv_k = _run_keqv(16)
+        keqv0_q4_before, keqv1_q4_before, _ = _run_keqv(4)
+        keqv_mse_before = float(((keqv0_q4_before - keqv0_before).pow(2).mean() + (keqv1_q4_before - keqv1_before).pow(2).mean()).item())
+        keqv_perm = p58.compute_group32_coordinate_permutation(
+            keqv_k.abs().amax(dim=(0, 1, 2)),
+            head_dim=head_dim,
+            rope_dim=rope_dim,
+            permute_rotary=False,
+            layout="split_half_full",
+        )
+        keqv_info = p58.apply_nope_group32_permutation_to_attention_group(
+            donor_attn=keqv_donor,
+            consumer_attns=[keqv_donor, keqv_shared],
+            head_dim=head_dim,
+            rope_dim=rope_dim,
+            k_perm=keqv_perm,
+            v_perm=None,
+            layout="split_half_full",
+        )
+        self.assertTrue(keqv_info["k_eq_v_propagated"])
+        self.assertTrue(keqv_info["v_permuted"])
+        keqv0_after, keqv1_after, _ = _run_keqv(16)
+        torch.testing.assert_close(keqv0_after, keqv0_before, rtol=1e-5, atol=5e-5)
+        torch.testing.assert_close(keqv1_after, keqv1_before, rtol=1e-5, atol=5e-5)
+        keqv0_q4_after, keqv1_q4_after, _ = _run_keqv(4)
+        keqv_mse_after = float(((keqv0_q4_after - keqv0_before).pow(2).mean() + (keqv1_q4_after - keqv1_before).pow(2).mean()).item())
+        self.assertLess(keqv_mse_after, keqv_mse_before * 0.5)
+
+        # P1-1(b): Contiguous prefix partial RoPE (`layout="prefix"`, exact Qwen4 256/64 geometry):
+        # `q_rot = q[..., :64], q_pass = q[..., 64:]` -> exact invariance & >2x INT4 KV MSE drop!
+        pref_hd = 256
+        pref_rd = 64
+
+        class _MiniPrefixAttn(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.q_proj = nn.Linear(d_model, n_q_heads * pref_hd, bias=False)
+                self.q_norm = _RmsNorm(pref_hd)
+                self.k_proj = nn.Linear(d_model, n_kv_heads * pref_hd, bias=False)
+                self.v_proj = nn.Linear(d_model, n_kv_heads * pref_hd, bias=False)
+                self.k_norm = _RmsNorm(pref_hd)
+                self.v_norm = _RmsNorm(pref_hd)
+                self.o_proj = nn.Linear(n_q_heads * pref_hd, d_model, bias=False)
+
+        pref_donor = _MiniPrefixAttn()
+        with torch.no_grad():
+            for coord in (67, 99, 131, 163, 195, 227):
+                pref_donor.k_norm.weight[coord] *= 15.0
+            for coord in (3, 35, 67, 99, 131, 163, 195, 227):
+                pref_donor.v_norm.weight[coord] *= 15.0
+
+        ang_pd = torch.randn(1, 12, 1, pref_rd)
+        ang_pq = torch.randn(1, 5, 1, pref_rd)
+        cos_pd, sin_pd = torch.cos(ang_pd), torch.sin(ang_pd)
+        cos_pq, sin_pq = torch.cos(ang_pq), torch.sin(ang_pq)
+
+        def _apply_prefix_partial_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+            rh = pref_rd // 2
+            x_rot = x[..., :pref_rd]
+            x_pass = x[..., pref_rd:]
+            x1, x2 = x_rot[..., :rh], x_rot[..., rh:]
+            c, s = cos[..., :rh], sin[..., :rh]
+            rot_out = torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], dim=-1)
+            return torch.cat([rot_out, x_pass], dim=-1)
+
+        def _run_prefix(quant_bits: int = 16):
+            B, Td, _ = x_doc.shape
+            _, Tq, _ = x_q.shape
+            k = _apply_prefix_partial_rope(
+                pref_donor.k_norm(pref_donor.k_proj(x_doc).view(B, Td, n_kv_heads, pref_hd)), cos_pd, sin_pd
+            ).transpose(1, 2)
+            v = pref_donor.v_norm(pref_donor.v_proj(x_doc).view(B, Td, n_kv_heads, pref_hd)).transpose(1, 2)
+            if quant_bits < 16:
+                k = p58.quantize_dequantize_kv(k, quant_bits, group_size=32)
+                v = p58.quantize_dequantize_kv(v, quant_bits, group_size=32)
+            kr = p58._repeat_kv(k, n_q_heads // n_kv_heads)
+            vr = p58._repeat_kv(v, n_q_heads // n_kv_heads)
+            q = _apply_prefix_partial_rope(
+                pref_donor.q_norm(pref_donor.q_proj(x_q).view(B, Tq, n_q_heads, pref_hd)), cos_pq, sin_pq
+            ).transpose(1, 2)
+            att = torch.softmax(torch.matmul(q, kr.transpose(-2, -1)) / math.sqrt(pref_hd), dim=-1)
+            ctx = torch.matmul(att, vr).transpose(1, 2).reshape(B, Tq, n_q_heads * pref_hd)
+            return pref_donor.o_proj(ctx), k, v
+
+        pref_before, pref_k_before, pref_v_before = _run_prefix(16)
+        pref_q4_before, pref_kq4_before, pref_vq4_before = _run_prefix(4)
+        pref_kv_mse_before = float(
+            ((pref_kq4_before - pref_k_before).pow(2).mean() + (pref_vq4_before - pref_v_before).pow(2).mean()).item()
+        )
+        pref_k_perm = p58.compute_group32_coordinate_permutation(
+            pref_k_before.abs().amax(dim=(0, 1, 2)),
+            head_dim=pref_hd,
+            rope_dim=pref_rd,
+            permute_rotary=False,
+            layout="prefix",
+        )
+        pref_v_perm = p58.compute_group32_coordinate_permutation(
+            pref_v_before.abs().amax(dim=(0, 1, 2)),
+            head_dim=pref_hd,
+            rope_dim=pref_rd,
+            permute_rotary=True,
+            layout="prefix",
+        )
+        pref_info = p58.apply_nope_group32_permutation_to_attention_group(
+            donor_attn=pref_donor,
+            consumer_attns=[pref_donor],
+            head_dim=pref_hd,
+            rope_dim=pref_rd,
+            k_perm=pref_k_perm,
+            v_perm=pref_v_perm,
+            layout="prefix",
+        )
+        self.assertEqual(pref_info["layout"], "prefix")
+        pref_after, pref_k_after, pref_v_after = _run_prefix(16)
+        torch.testing.assert_close(pref_after, pref_before, rtol=1e-5, atol=5e-5)
+        pref_q4_after, pref_kq4_after, pref_vq4_after = _run_prefix(4)
+        pref_kv_mse_after = float(
+            ((pref_kq4_after - pref_k_after).pow(2).mean() + (pref_vq4_after - pref_v_after).pow(2).mean()).item()
+        )
+        self.assertLess(
+            pref_kv_mse_after,
+            pref_kv_mse_before * 0.6,
+            f"Expected sharp INT4 KV MSE drop on prefix layout: before={pref_kv_mse_before:.6f}, after={pref_kv_mse_after:.6f}",
+        )
+        self.assertLess(
+            float((pref_q4_after - pref_before).pow(2).mean().item()),
+            float((pref_q4_before - pref_before).pow(2).mean().item()),
+        )
+        # Prefix layout must reject permuting rotary coordinate inside `[pref_rd//2 .. pref_rd)`.
+        bad_pref_perm = torch.arange(pref_hd, dtype=torch.long)
+        bad_pref_perm[pref_rd // 2], bad_pref_perm[pref_rd // 2 + 1] = pref_rd // 2 + 1, pref_rd // 2
+        with self.assertRaises(ValueError):
+            p58.apply_nope_group32_permutation_to_attention_group(
+                donor_attn=pref_donor,
+                consumer_attns=[pref_donor],
+                head_dim=pref_hd,
+                rope_dim=pref_rd,
+                k_perm=bad_pref_perm,
+                layout="prefix",
+            )
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_defect_paired_query_energy_distortion_and_knapsack_dp_vs_exhaustive_64(self) -> None:
+        import torch
+        import approach2_p58_mongrel_kv as p58
+
+        torch.manual_seed(29)
+        q_by_consumer = {
+            23: torch.randn(1, 8, 4, 64),
+            29: torch.randn(1, 8, 4, 64),
+            35: torch.randn(1, 8, 4, 64),
+            41: torch.randn(1, 8, 4, 64),
+        }
+        k_ref = torch.randn(1, 2, 16, 64)
+        v_ref = torch.randn(1, 2, 16, 64)
+
+        # Exact zero distortion on identical K/V; Q8 strictly beats Q4 across all 4 shared L23 consumers.
+        d_zero = p58.compute_defect_paired_query_energy_distortion(
+            q_by_consumer, k_ref, k_ref, v_ref, v_ref
+        )
+        self.assertEqual(d_zero["total_distortion"], 0.0)
+        self.assertEqual(len(d_zero["per_consumer"]), 4)
+
+        k_q8 = p58.quantize_dequantize_kv(k_ref, 8, group_size=32)
+        v_q8 = p58.quantize_dequantize_kv(v_ref, 8, group_size=32)
+        k_q4 = p58.quantize_dequantize_kv(k_ref, 4, group_size=32)
+        v_q4 = p58.quantize_dequantize_kv(v_ref, 4, group_size=32)
+        d_q8 = p58.compute_defect_paired_query_energy_distortion(q_by_consumer, k_ref, k_q8, v_ref, v_q8)
+        d_q4 = p58.compute_defect_paired_query_energy_distortion(q_by_consumer, k_ref, k_q4, v_ref, v_q4)
+        self.assertLess(d_q8["k_distortion"], d_q4["k_distortion"])
+        self.assertLess(d_q8["v_distortion"], d_q4["v_distortion"])
+        self.assertLess(d_q8["total_distortion"], d_q4["total_distortion"])
+
+        # Exact Multiple-Choice Knapsack DP MUST match exhaustive 4^3 = 64 Bolt config search!
+        # Byte costs per token per layer (GQA 2 KV heads, d=512): Q4=1152, K8/V4=1664, K4/V8=1664, Q8=2176.
+        bolt_early = {
+            5: [("Q4/Q4", 1152, 0.42), ("K8/V4", 1664, 0.24), ("K4/V8", 1664, 0.31), ("Q8/Q8", 2176, 0.05)],
+            11: [("Q4/Q4", 1152, 0.36), ("K8/V4", 1664, 0.19), ("K4/V8", 1664, 0.22), ("Q8/Q8", 2176, 0.04)],
+            17: [("Q4/Q4", 1152, 0.78), ("K8/V4", 1664, 0.16), ("K4/V8", 1664, 0.55), ("Q8/Q8", 2176, 0.03)],
+        }
+        l23_fixed = {23: ("Q8/Q8", 2176, 0.02)}
+        for budget in (5632, 6144, 6656, 7680, 8704):
+            exh = p58.exhaustive_search_bolt_64_configs(bolt_early, budget, fixed_layers=l23_fixed)
+            self.assertEqual(exh["evaluated_configs"], 64)
+            dp_res = p58.solve_multiple_choice_knapsack_dp(
+                [bolt_early[5], bolt_early[11], bolt_early[17], [l23_fixed[23]]],
+                budget,
+            )
+            self.assertAlmostEqual(
+                dp_res["total_distortion"], exh["best"]["total_distortion"], places=12
+            )
+            self.assertLessEqual(dp_res["total_cost_bytes"], budget)
+            self.assertEqual(
+                dp_res["selected_options"][:3],
+                [exh["best"]["layer_config"][5], exh["best"]["layer_config"][11], exh["best"]["layer_config"][17]],
+            )
+
+        # Infeasible budget fails closed.
+        with self.assertRaises(ValueError):
+            p58.solve_multiple_choice_knapsack_dp([bolt_early[5], [l23_fixed[23]]], budget_bytes=2000)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

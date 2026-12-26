@@ -3467,6 +3467,472 @@ def run_p58(args: argparse.Namespace) -> Dict[str, Any]:
     return report
 
 
+# ---------------------------------------------------------------------------
+# Pure-Weights Lever #1 (Exact Group-32 NoPE + V Coordinate Permutation) &
+# DEFECT Paired (q^T e)^2 + Shared-Consumer + d_V Knapsack Allocator (#557)
+# ---------------------------------------------------------------------------
+
+
+def get_partial_rope_subspace_indices(
+    head_dim: int,
+    rope_dim: int,
+    *,
+    layout: str = "split_half_full",
+) -> Tuple[List[int], List[int]]:
+    """Return `(rotary_indices, nope_indices)` for partial RoPE under explicit layout.
+
+    Supported layouts:
+      - `"split_half_full"` (Bolt / Gemma-4 `Gemma4TextRotaryEmbedding`): rotary pairs `(j, j + head_dim // 2)`
+        for `j in 0..rope_dim // 2` -> rotary `[0..rd//2) + [hd//2..hd//2+rd//2)`, NoPE remainder.
+        Bolt E4B global (`512, 128`): rotary `[0..64, 256..320]` (128), NoPE `[64..256, 320..512]` (384 = 12x32).
+      - `"prefix"` (HF Qwen4 `modeling_qwen3_5_moe` & Cascade 3 `nemotron_h`): contiguous leading slice
+        `q_rot = q[..., :rope_dim], q_pass = q[..., rope_dim:]` -> rotary `[0..rd)`, NoPE `[rd..hd)`.
+        Qwen4 35B QSA (`256, 64`): rotary `[0..64)` (64), NoPE `[64..256)` (192 = 6x32).
+        Cascade 3 30B Attn (`128, 84`): rotary `[0..84)` (84), NoPE `[84..128)` (44).
+    """
+    hd = int(head_dim)
+    rd = int(rope_dim)
+    if hd <= 0 or hd % 2 != 0:
+        raise ValueError(f"head_dim must be a positive even integer, got {head_dim}")
+    if rd < 0 or rd > hd or rd % 2 != 0:
+        raise ValueError(f"rope_dim must be an even integer in [0, {hd}], got {rope_dim}")
+    if layout == "split_half_full":
+        half = hd // 2
+        r_half = rd // 2
+        rotary = list(range(0, r_half)) + list(range(half, half + r_half))
+        nope = list(range(r_half, half)) + list(range(half + r_half, hd))
+        return rotary, nope
+    if layout == "prefix":
+        rotary = list(range(0, rd))
+        nope = list(range(rd, hd))
+        return rotary, nope
+    raise ValueError(f"Unsupported partial-RoPE layout {layout!r}; expected 'split_half_full' or 'prefix'")
+
+
+def compute_group32_coordinate_permutation(
+    channel_scores: torch.Tensor,
+    *,
+    head_dim: int,
+    rope_dim: int = 0,
+    group_size: int = 32,
+    permute_rotary: bool = False,
+    layout: str = "split_half_full",
+) -> torch.Tensor:
+    """Compute a bit-exact coordinate permutation clustering heavy-tailed coordinates into group-32 blocks.
+
+    For K/Q (`permute_rotary=False`), every rotary coordinate under `layout` is strictly fixed
+    (`perm[r] == r`) while NoPE coordinates are sorted by descending `channel_scores` (e.g.
+    calibration p99/max `|K|`) into contiguous group-32 slots so outlier channels no longer
+    inflate FP16 quantization scales of quiet channels. For V/O (`permute_rotary=True`),
+    all `head_dim` coordinates are clustered because V never passes through RoPE.
+    """
+    scores = torch.as_tensor(channel_scores, dtype=torch.float64).reshape(-1)
+    hd = int(head_dim)
+    if int(scores.numel()) != hd:
+        raise ValueError(f"channel_scores length {int(scores.numel())} != head_dim {hd}")
+    if not torch.isfinite(scores).all():
+        raise ValueError("channel_scores contains non-finite values")
+    if int(group_size) <= 0:
+        raise ValueError(f"group_size must be positive, got {group_size}")
+
+    rotary, nope = get_partial_rope_subspace_indices(hd, int(rope_dim), layout=layout)
+    perm = list(range(hd))
+    if permute_rotary or not rotary:
+        ranked = sorted(range(hd), key=lambda idx: (-float(scores[idx].item()), idx))
+        perm = ranked
+    else:
+        ranked_nope = sorted(nope, key=lambda idx: (-float(scores[idx].item()), idx))
+        # Prioritize pure-NoPE group_size blocks ahead of partial rotary-sharing boundary blocks
+        # (e.g. Cascade 3 128/84: place heavy-tailed NoPE dims in pure [96..128) rather than
+        # [84..96), which shares group 2's FP16 scale with rotary coords [64..84)!).
+        gs = int(group_size)
+        group_counts: Dict[int, int] = {}
+        for slot in nope:
+            g = slot // gs
+            group_counts[g] = group_counts.get(g, 0) + 1
+        nope_slots_prioritized = sorted(
+            nope,
+            key=lambda slot: (0 if group_counts[slot // gs] == gs else 1, slot // gs, slot),
+        )
+        for dst_slot, src_coord in zip(nope_slots_prioritized, ranked_nope):
+            perm[dst_slot] = src_coord
+        for r in rotary:
+            if perm[r] != r:
+                raise RuntimeError(f"Rotary coordinate {r} was not preserved in permutation")
+
+    if sorted(perm) != list(range(hd)):
+        raise RuntimeError("Generated coordinate permutation is not a bijection")
+    return torch.tensor(perm, dtype=torch.long)
+
+
+def _permute_proj_rows_per_head(proj: nn.Module, perm: torch.Tensor, head_dim: int) -> None:
+    w = proj.weight
+    if w.ndim != 2 or int(w.shape[0]) % head_dim != 0:
+        raise ValueError(f"Projection weight shape {tuple(w.shape)} incompatible with head_dim={head_dim}")
+    n_heads = int(w.shape[0]) // head_dim
+    p = perm.to(device=w.device, dtype=torch.long)
+    w_perm = w.view(n_heads, head_dim, -1).index_select(1, p).reshape_as(w).contiguous()
+    w.copy_(w_perm)
+    b = getattr(proj, "bias", None)
+    if b is not None:
+        b_perm = b.view(n_heads, head_dim).index_select(1, p).reshape_as(b).contiguous()
+        b.copy_(b_perm)
+
+
+def _permute_proj_cols_per_head(proj: nn.Module, perm: torch.Tensor, head_dim: int) -> None:
+    w = proj.weight
+    if w.ndim != 2 or int(w.shape[1]) % head_dim != 0:
+        raise ValueError(f"o_proj weight shape {tuple(w.shape)} incompatible with head_dim={head_dim}")
+    n_heads = int(w.shape[1]) // head_dim
+    p = perm.to(device=w.device, dtype=torch.long)
+    w_perm = w.view(int(w.shape[0]), n_heads, head_dim).index_select(2, p).reshape_as(w).contiguous()
+    w.copy_(w_perm)
+
+
+def _permute_norm_weight_if_present(norm_mod: Any, perm: torch.Tensor, head_dim: int) -> bool:
+    if norm_mod is None or not hasattr(norm_mod, "weight") or norm_mod.weight is None:
+        return False
+    w = norm_mod.weight
+    if w.ndim != 1 or int(w.shape[0]) != head_dim:
+        raise ValueError(f"Norm weight shape {tuple(w.shape)} != ({head_dim},)")
+    p = perm.to(device=w.device, dtype=torch.long)
+    w.copy_(w.index_select(0, p).contiguous())
+    return True
+
+
+def apply_nope_group32_permutation_to_attention_group(
+    *,
+    donor_attn: nn.Module,
+    consumer_attns: Sequence[nn.Module],
+    head_dim: int,
+    rope_dim: int,
+    k_perm: Optional[torch.Tensor] = None,
+    v_perm: Optional[torch.Tensor] = None,
+    layout: str = "split_half_full",
+) -> Dict[str, Any]:
+    """Apply exact BF16-invariant NoPE (K/Q) and full-dim (V/O) coordinate permutations in-place.
+
+    Zero runtime FLOPs and zero wire-format change:
+      - `k_perm`: keeps rotary coordinates under `layout` (`"split_half_full"` for Bolt/Gemma-4,
+        `"prefix"` for Qwen4/Cascade 3) strictly fixed (`k_perm[r] == r`), permutes
+        `donor_attn.{k_proj,k_norm}` and every consumer's `{q_proj,q_norm}`.
+      - `v_perm`: permutes `donor_attn.{v_proj,v_norm}` rows and every consumer's `o_proj`
+        input columns (matching `(W_o P^T)(P y) == W_o y`).
+      - When `donor_attn` uses tied `k_eq_v` (`v_proj is None`, e.g. Bolt global layers),
+        permuting `k_proj` automatically propagates `k_perm` to `v_norm` and every consumer's
+        `o_proj` columns (and rejects any mismatched `v_perm != k_perm` fail-closed).
+    """
+    hd = int(head_dim)
+    rd = int(rope_dim)
+    rotary, _ = get_partial_rope_subspace_indices(hd, rd, layout=layout)
+
+    if not consumer_attns:
+        raise ValueError("consumer_attns must include at least donor_attn")
+    if donor_attn not in consumer_attns:
+        raise ValueError("consumer_attns must include donor_attn itself to preserve Q/K and V/O parity")
+
+    unique_consumers: List[nn.Module] = []
+    seen_ids: Set[int] = set()
+    for attn in consumer_attns:
+        if id(attn) not in seen_ids:
+            seen_ids.add(id(attn))
+            unique_consumers.append(attn)
+
+    def _validate_perm(p: torch.Tensor, label: str, *, require_fixed_rotary: bool) -> torch.Tensor:
+        pt = torch.as_tensor(p, dtype=torch.long).reshape(-1).cpu()
+        if int(pt.numel()) != hd or sorted(pt.tolist()) != list(range(hd)):
+            raise ValueError(f"{label} must be a valid bijection of 0..{hd - 1}")
+        if require_fixed_rotary:
+            for r in rotary:
+                if int(pt[r].item()) != r:
+                    raise ValueError(
+                        f"{label} must leave rotary coordinate {r} fixed under layout={layout!r} (got {int(pt[r].item())})"
+                    )
+        return pt
+
+    k_perm_v = _validate_perm(k_perm, "k_perm", require_fixed_rotary=True) if k_perm is not None else None
+    v_perm_v = _validate_perm(v_perm, "v_perm", require_fixed_rotary=False) if v_perm is not None else None
+
+    has_v_proj = getattr(donor_attn, "v_proj", None) is not None
+    if not has_v_proj:
+        if v_perm_v is not None:
+            if k_perm_v is None or not torch.equal(k_perm_v, v_perm_v):
+                raise ValueError(
+                    "donor_attn has k_eq_v (v_proj is None); v_perm must equal k_perm (with rotary coords fixed)"
+                )
+        elif k_perm_v is not None:
+            # P1-1(a): Tied k_eq_v feeds V directly from k_proj, so permuting k_proj MUST
+            # also permute v_norm (if weighted) and every consumer's o_proj input columns!
+            v_perm_v = k_perm_v
+
+    k_norms_permuted = 0
+    q_norms_permuted = 0
+    v_norms_permuted = 0
+    with torch.no_grad():
+        if k_perm_v is not None:
+            _permute_proj_rows_per_head(donor_attn.k_proj, k_perm_v, hd)
+            k_norms_permuted += int(_permute_norm_weight_if_present(getattr(donor_attn, "k_norm", None), k_perm_v, hd))
+            for attn in unique_consumers:
+                _permute_proj_rows_per_head(attn.q_proj, k_perm_v, hd)
+                q_norms_permuted += int(_permute_norm_weight_if_present(getattr(attn, "q_norm", None), k_perm_v, hd))
+        if v_perm_v is not None:
+            if has_v_proj:
+                _permute_proj_rows_per_head(donor_attn.v_proj, v_perm_v, hd)
+            v_norms_permuted += int(_permute_norm_weight_if_present(getattr(donor_attn, "v_norm", None), v_perm_v, hd))
+            for attn in unique_consumers:
+                _permute_proj_cols_per_head(attn.o_proj, v_perm_v, hd)
+
+    return {
+        "head_dim": hd,
+        "rope_dim": rd,
+        "layout": layout,
+        "n_consumers": len(unique_consumers),
+        "k_permuted": k_perm_v is not None,
+        "v_permuted": v_perm_v is not None,
+        "k_eq_v_propagated": (not has_v_proj) and (k_perm_v is not None),
+        "k_norms_permuted": k_norms_permuted,
+        "q_norms_permuted": q_norms_permuted,
+        "v_norms_permuted": v_norms_permuted,
+    }
+
+
+def compute_defect_paired_query_energy_distortion(
+    q_by_consumer: Mapping[int, torch.Tensor],
+    k_ref: torch.Tensor,
+    k_quant: torch.Tensor,
+    v_ref: Optional[torch.Tensor] = None,
+    v_quant: Optional[torch.Tensor] = None,
+    *,
+    softmax_center_error: bool = True,
+    attn_scale: float = 1.0,
+    dv_weight: float = 1.0,
+) -> Dict[str, Any]:
+    """Compute DEFECT paired `(q^T e)^2` attention-score distortion + frozen-query `d_V` across all consumers.
+
+    Unlike naive isotropic `H_512` rotation across split-half RoPE (explicitly rejected per #557),
+    this evaluates exact post-RoPE paired query-error dot products `delta_s = scale * q @ (k_q - k_ref)^T`
+    summed across all GQA shared-KV consumer layers (e.g. Bolt L23 `[23, 29, 35, 41]`), optionally
+    weighted/centered by the reference softmax distribution (`Var_{alpha}(delta_s)`), plus the
+    exact frozen-query value distortion `d_V = mean(|| alpha @ (v_q - v_ref) ||^2)`.
+    """
+    if not q_by_consumer:
+        raise ValueError("q_by_consumer must contain at least one consumer layer tensor")
+    if k_ref.shape != k_quant.shape or k_ref.ndim != 4:
+        raise ValueError(f"k_ref {tuple(k_ref.shape)} and k_quant {tuple(k_quant.shape)} must match as [B, H_kv, K, D]")
+    if (v_ref is None) != (v_quant is None):
+        raise ValueError("v_ref and v_quant must either both be provided or both be None")
+    if v_ref is not None and v_quant is not None and (v_ref.shape != v_quant.shape or v_ref.ndim != 4):
+        raise ValueError(f"v_ref {tuple(v_ref.shape)} and v_quant {tuple(v_quant.shape)} must match as [B, H_kv, K, D]")
+
+    kr = k_ref.detach().float()
+    ek = (k_quant.detach().float() - kr)
+    ev = (v_quant.detach().float() - v_ref.detach().float()) if (v_ref is not None and v_quant is not None) else None
+    b_k, h_kv, _k_len, d_k = kr.shape
+
+    total_k_dist = 0.0
+    total_k_raw_sq = 0.0
+    total_v_dist = 0.0
+    per_consumer: Dict[int, Dict[str, float]] = {}
+
+    for cid, q_t in sorted(q_by_consumer.items()):
+        qf = q_t.detach().float()
+        if qf.ndim != 4 or qf.shape[0] != b_k or qf.shape[3] != d_k or qf.shape[1] % h_kv != 0:
+            raise ValueError(
+                f"Consumer {cid} Q shape {tuple(qf.shape)} incompatible with K shape {tuple(kr.shape)}"
+            )
+        n_rep = int(qf.shape[1]) // int(h_kv)
+        kr_rep = _repeat_kv(kr, n_rep)
+        ek_rep = _repeat_kv(ek, n_rep)
+
+        logits_ref = torch.matmul(qf, kr_rep.transpose(-2, -1)) * float(attn_scale)
+        alpha_ref = torch.softmax(logits_ref, dim=-1)
+        delta_s = torch.matmul(qf, ek_rep.transpose(-2, -1)) * float(attn_scale)
+        raw_sq = float((delta_s * delta_s).mean().item())
+        if softmax_center_error:
+            mean_ds = (alpha_ref * delta_s).sum(dim=-1, keepdim=True)
+            centered = delta_s - mean_ds
+            k_dist = float((alpha_ref * centered * centered).sum(dim=-1).mean().item())
+        else:
+            k_dist = raw_sq
+
+        v_dist = 0.0
+        if ev is not None:
+            ev_rep = _repeat_kv(ev, n_rep)
+            dv_out = torch.matmul(alpha_ref, ev_rep)
+            v_dist = float((dv_out * dv_out).sum(dim=-1).mean().item())
+
+        total_k_dist += k_dist
+        total_k_raw_sq += raw_sq
+        total_v_dist += v_dist
+        per_consumer[int(cid)] = {
+            "k_distortion": k_dist,
+            "k_raw_sq": raw_sq,
+            "v_distortion": v_dist,
+            "total_distortion": k_dist + float(dv_weight) * v_dist,
+        }
+
+    return {
+        "k_distortion": total_k_dist,
+        "k_raw_sq": total_k_raw_sq,
+        "v_distortion": total_v_dist,
+        "total_distortion": total_k_dist + float(dv_weight) * total_v_dist,
+        "per_consumer": per_consumer,
+    }
+
+
+def solve_multiple_choice_knapsack_dp(
+    group_options: Sequence[Sequence[Tuple[str, int, float]]],
+    budget_bytes: int,
+) -> Dict[str, Any]:
+    """Exact Multiple-Choice Knapsack DP minimizing total distortion subject to `sum(cost) <= budget_bytes`.
+
+    Each entry in `group_options[g]` is `(option_name, cost_bytes, distortion)`.
+    Uses exact GCD cost scaling so megabyte byte budgets solve in `< 1 ms` with 100% optimality.
+    """
+    if not group_options:
+        raise ValueError("group_options must be non-empty")
+    budget = int(budget_bytes)
+    if budget < 0:
+        raise ValueError(f"budget_bytes must be >= 0, got {budget_bytes}")
+
+    all_costs: List[int] = [budget] if budget > 0 else []
+    cleaned: List[List[Tuple[str, int, float]]] = []
+    for g_idx, opts in enumerate(group_options):
+        if not opts:
+            raise ValueError(f"group_options[{g_idx}] is empty")
+        g_clean: List[Tuple[str, int, float]] = []
+        for name, cost, dist in opts:
+            c = int(cost)
+            d = float(dist)
+            if c < 0:
+                raise ValueError(f"Negative cost {c} in group {g_idx} option {name!r}")
+            if not math.isfinite(d):
+                raise ValueError(f"Non-finite distortion {d} in group {g_idx} option {name!r}")
+            g_clean.append((str(name), c, d))
+            if c > 0:
+                all_costs.append(c)
+        cleaned.append(g_clean)
+
+    unit = 0
+    for c in all_costs:
+        unit = math.gcd(unit, c)
+    unit = max(1, unit)
+    cap = budget // unit
+
+    inf = float("inf")
+    dp: List[float] = [inf] * (cap + 1)
+    dp[0] = 0.0
+    choice: List[List[Optional[Tuple[int, int]]]] = []
+
+    for g_opts in cleaned:
+        nxt = [inf] * (cap + 1)
+        back: List[Optional[Tuple[int, int]]] = [None] * (cap + 1)
+        for prev_w in range(cap + 1):
+            base_d = dp[prev_w]
+            if not math.isfinite(base_d):
+                continue
+            for o_idx, (_name, cost, dist) in enumerate(g_opts):
+                w = prev_w + (cost // unit)
+                if w > cap:
+                    continue
+                cand_d = base_d + dist
+                if cand_d < nxt[w]:
+                    nxt[w] = cand_d
+                    back[w] = (prev_w, o_idx)
+        dp = nxt
+        choice.append(back)
+
+    best_w = -1
+    best_d = inf
+    for w, d in enumerate(dp):
+        if d < best_d or (d == best_d and best_w >= 0 and w < best_w):
+            best_d = d
+            best_w = w
+    if best_w < 0 or not math.isfinite(best_d):
+        raise ValueError(f"No feasible bit-allocation assignment fits budget_bytes={budget}")
+
+    selected_indices: List[int] = [0] * len(cleaned)
+    cur_w = best_w
+    for g_idx in range(len(cleaned) - 1, -1, -1):
+        step = choice[g_idx][cur_w]
+        if step is None:
+            raise RuntimeError("DP backpointer reconstruction failed")
+        prev_w, o_idx = step
+        selected_indices[g_idx] = o_idx
+        cur_w = prev_w
+
+    selected = [cleaned[g][selected_indices[g]] for g in range(len(cleaned))]
+    total_cost = sum(x[1] for x in selected)
+    total_dist = sum(x[2] for x in selected)
+    return {
+        "selected": [
+            {"group": g, "option": name, "cost_bytes": cost, "distortion": dist}
+            for g, (name, cost, dist) in enumerate(selected)
+        ],
+        "selected_options": [x[0] for x in selected],
+        "total_cost_bytes": total_cost,
+        "budget_bytes": budget,
+        "total_distortion": total_dist,
+        "gcd_unit_bytes": unit,
+    }
+
+
+def exhaustive_search_bolt_64_configs(
+    layer_options: Mapping[int, Sequence[Tuple[str, int, float]]],
+    budget_bytes: int,
+    *,
+    fixed_layers: Optional[Mapping[int, Tuple[str, int, float]]] = None,
+    top_k: int = 5,
+) -> Dict[str, Any]:
+    """Exhaustively evaluate every combination across `layer_options` (e.g. Bolt `{5, 11, 17}` x 4 = 64 configs).
+
+    Intended as the exact reference oracle for Bolt's 3 early global layers with `L23` fixed
+    (and to cross-validate `solve_multiple_choice_knapsack_dp` on larger Qwen4 10-QSA / Cascade 3 6-Attn scopes).
+    """
+    import itertools
+
+    budget = int(budget_bytes)
+    fixed = dict(fixed_layers or {})
+    fixed_cost = sum(int(v[1]) for v in fixed.values())
+    fixed_dist = sum(float(v[2]) for v in fixed.values())
+
+    layer_ids = sorted(int(k) for k in layer_options.keys())
+    opt_lists = [list(layer_options[lid]) for lid in layer_ids]
+    if not layer_ids or any(len(ol) == 0 for ol in opt_lists):
+        raise ValueError("layer_options must map each layer_id to a non-empty option list")
+
+    evaluated = 0
+    feasible: List[Dict[str, Any]] = []
+    for combo in itertools.product(*opt_lists):
+        evaluated += 1
+        cost = fixed_cost + sum(int(x[1]) for x in combo)
+        if cost > budget:
+            continue
+        dist = fixed_dist + sum(float(x[2]) for x in combo)
+        cfg = {int(lid): str(opt[0]) for lid, opt in zip(layer_ids, combo)}
+        for flid, fopt in fixed.items():
+            cfg[int(flid)] = str(fopt[0])
+        feasible.append(
+            {
+                "layer_config": dict(sorted(cfg.items())),
+                "total_cost_bytes": cost,
+                "total_distortion": dist,
+            }
+        )
+
+    if not feasible:
+        raise ValueError(f"No feasible configuration among {evaluated} evaluated fits budget_bytes={budget}")
+
+    feasible.sort(key=lambda r: (r["total_distortion"], r["total_cost_bytes"]))
+    return {
+        "best": feasible[0],
+        "top_k": feasible[: max(1, int(top_k))],
+        "evaluated_configs": evaluated,
+        "feasible_configs": len(feasible),
+        "budget_bytes": budget,
+    }
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Approach 2 P5.8 Partitioned Donor-Layer MongrelKV + C1 Bake-Off (v2)")
     p.add_argument("--model", required=True)

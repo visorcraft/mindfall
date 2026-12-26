@@ -857,7 +857,12 @@ fn p7_mcp_stdio_protocol_and_write_gating() {
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "mindfall");
     assert_eq!(lines[1]["id"], 2);
     assert_eq!(lines[2]["id"], 3);
-    assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 5);
+    assert!(lines[2]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "mindfall_get"));
     assert_eq!(lines[3]["id"], 4);
     assert!(lines[3]["result"]["content"][0]["text"]
         .as_str()
@@ -1316,6 +1321,7 @@ fn p7_r9_regression_suite_legacy_repo_scip_guards_explore_budget_and_mcp() {
         symbol_path: "src/a.rs".into(),
         valid_from_ts: 100,
         valid_to_ts: VALID_OPEN_END,
+        trust_ring: Default::default(),
         score: 1.0,
         content: "short body".into(),
         neighbors: vec![],

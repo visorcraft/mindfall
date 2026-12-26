@@ -443,6 +443,7 @@ fn hit(id: i64, sym: &str, content: &str) -> CitedHit {
         repo_id: 1,
         valid_from_ts: 100,
         valid_to_ts: VALID_OPEN_END,
+        trust_ring: Default::default(),
         score: 1.0,
         content: content.into(),
         neighbors: Vec::new(),

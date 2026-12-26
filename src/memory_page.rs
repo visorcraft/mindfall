@@ -814,6 +814,42 @@ impl MongrelKvMetadata {
 /// Validate an `MongrelKV` v1 or v2 binary payload header and all layer descriptors WITHOUT
 /// allocating or copying layer `k_data`/`v_data` payloads.
 pub fn inspect_mongrel_kv_metadata(bytes: &[u8]) -> Result<MongrelKvMetadata> {
+    validate_mongrel_kv_layout(bytes, false)
+}
+
+/// Zero-allocation wire validation for `MongrelKV` v1/v2 blobs: validates header,
+/// layer descriptors, exact byte boundaries, AND finiteness of every BF16 value
+/// (`KvQuantKind::Bf16`) or FP16 group scale (`Int8Group32`/`Int4Group32`) without
+/// allocating FP32 tensor buffers.
+pub fn validate_mongrel_kv_wire_finite(bytes: &[u8]) -> Result<MongrelKvMetadata> {
+    validate_mongrel_kv_layout(bytes, true)
+}
+
+fn validate_bf16_slice_finite(slice: &[u8], label: &str) -> Result<()> {
+    for chunk in slice.as_chunks::<2>().0 {
+        let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if (bits & 0x7F80) == 0x7F80 {
+            return Err(MindfallError::Validation(format!(
+                "MongrelKV {label} contains non-finite BF16 value (0x{bits:04x})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_f16_scales_finite(slice: &[u8], label: &str) -> Result<()> {
+    for chunk in slice.as_chunks::<2>().0 {
+        let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if (bits & 0x7C00) == 0x7C00 {
+            return Err(MindfallError::Validation(format!(
+                "MongrelKV {label} contains non-finite FP16 scale (0x{bits:04x})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_mongrel_kv_layout(bytes: &[u8], check_finite: bool) -> Result<MongrelKvMetadata> {
     if bytes.len() > MAX_MONGREL_KV_BLOB_BYTES {
         return Err(MindfallError::Validation(format!(
             "MongrelKV blob length {} exceeds limit {MAX_MONGREL_KV_BLOB_BYTES}",
@@ -865,18 +901,18 @@ pub fn inspect_mongrel_kv_metadata(bytes: &[u8]) -> Result<MongrelKvMetadata> {
         )));
     }
 
-    let skip_slice = |cursor: &mut usize, len: usize, label: &str| -> Result<()> {
-        let end = cursor
+    let take_slice = |cursor: &mut usize, len: usize, label: &str| -> Result<&[u8]> {
+        let start = *cursor;
+        let end = start
             .checked_add(len)
             .ok_or_else(|| MindfallError::Validation("MongrelKV slice offset overflow".into()))?;
         if end > bytes.len() {
             return Err(MindfallError::Validation(format!(
-                "MongrelKV truncated {label}: need {len} bytes at offset {}",
-                *cursor
+                "MongrelKV truncated {label}: need {len} bytes at offset {start}"
             )));
         }
         *cursor = end;
-        Ok(())
+        Ok(&bytes[start..end])
     };
 
     match version {
@@ -957,10 +993,22 @@ pub fn inspect_mongrel_kv_metadata(bytes: &[u8]) -> Result<MongrelKvMetadata> {
                     )));
                 }
                 pos = desc_end;
-                skip_slice(&mut pos, k_len, "k_data")?;
-                skip_slice(&mut pos, v_len, "v_data")?;
-                skip_slice(&mut pos, ks_len, "k_scales_f16")?;
-                skip_slice(&mut pos, vs_len, "v_scales_f16")?;
+                let k_slice = take_slice(&mut pos, k_len, "k_data")?;
+                let v_slice = take_slice(&mut pos, v_len, "v_data")?;
+                let ks_slice = take_slice(&mut pos, ks_len, "k_scales_f16")?;
+                let vs_slice = take_slice(&mut pos, vs_len, "v_scales_f16")?;
+                if check_finite {
+                    match quant {
+                        KvQuantKind::Bf16 => {
+                            validate_bf16_slice_finite(k_slice, "k_data")?;
+                            validate_bf16_slice_finite(v_slice, "v_data")?;
+                        }
+                        KvQuantKind::Int8Group32 | KvQuantKind::Int4Group32 => {
+                            validate_f16_scales_finite(ks_slice, "k_scales_f16")?;
+                            validate_f16_scales_finite(vs_slice, "v_scales_f16")?;
+                        }
+                    }
+                }
                 layer_quants.push((layer_id, quant));
             }
             if pos != bytes.len() {
@@ -1062,10 +1110,22 @@ pub fn inspect_mongrel_kv_metadata(bytes: &[u8]) -> Result<MongrelKvMetadata> {
                     )));
                 }
                 pos = desc_end;
-                skip_slice(&mut pos, k_len, "k_data")?;
-                skip_slice(&mut pos, v_len, "v_data")?;
-                skip_slice(&mut pos, ks_len, "k_scales_f16")?;
-                skip_slice(&mut pos, vs_len, "v_scales_f16")?;
+                let k_slice = take_slice(&mut pos, k_len, "k_data")?;
+                let v_slice = take_slice(&mut pos, v_len, "v_data")?;
+                let ks_slice = take_slice(&mut pos, ks_len, "k_scales_f16")?;
+                let vs_slice = take_slice(&mut pos, vs_len, "v_scales_f16")?;
+                if check_finite {
+                    match lq {
+                        KvQuantKind::Bf16 => {
+                            validate_bf16_slice_finite(k_slice, "v2 k_data")?;
+                            validate_bf16_slice_finite(v_slice, "v2 v_data")?;
+                        }
+                        KvQuantKind::Int8Group32 | KvQuantKind::Int4Group32 => {
+                            validate_f16_scales_finite(ks_slice, "v2 k_scales_f16")?;
+                            validate_f16_scales_finite(vs_slice, "v2 v_scales_f16")?;
+                        }
+                    }
+                }
                 layer_quants.push((layer_id, lq));
             }
             if pos != bytes.len() {
@@ -4407,6 +4467,7 @@ pub struct PreparedKvPage {
     pub blob_bytes: usize,
     pub layers_k_f32: Arc<Vec<Vec<f32>>>,
     pub layers_v_f32: Arc<Vec<Vec<f32>>>,
+    tensors_materialized: bool,
     raw_mongrel_kv_bytes: Arc<Vec<u8>>,
     raw_mongrel_kv_sha256: String,
     cached_pos_offset: usize,
@@ -4621,6 +4682,60 @@ impl PreparedKvPage {
     pub fn pos_offset(&self) -> usize {
         self.pos_offset
     }
+    /// Whether `layers_k_f32`/`layers_v_f32` have been eagerly decoded into FP32 tensors.
+    /// `false` for wire-only prepared pages (`PagePrepareMode::WireOnly`) that keep Rust RSS
+    /// bounded to the compressed wire payload.
+    pub fn tensors_materialized(&self) -> bool {
+        self.tensors_materialized
+    }
+    /// Return FP32 `(layers_k, layers_v)` tensors, lazily dequantizing from the verified wire
+    /// payload on demand when prepared in `PagePrepareMode::WireOnly`.
+    #[allow(clippy::type_complexity)]
+    pub fn materialize_f32(&self) -> Result<(Arc<Vec<Vec<f32>>>, Arc<Vec<Vec<f32>>>)> {
+        if self.tensors_materialized {
+            return Ok((
+                Arc::clone(&self.layers_k_f32),
+                Arc::clone(&self.layers_v_f32),
+            ));
+        }
+        if self.cached_pos_offset != self.pos_offset {
+            return Err(MindfallError::Validation(format!(
+                "KV page {} wire-only handle has nonzero position delta ({} -> {})",
+                self.page_ref, self.cached_pos_offset, self.pos_offset
+            )));
+        }
+        let (meta_dec, (layers_k_f32, layers_v_f32)) =
+            dequantize_mongrel_kv_bytes_to_f32(&self.raw_mongrel_kv_bytes)?;
+        if meta_dec.n_tokens != self.n_tokens || meta_dec.scope != self.scope {
+            return Err(MindfallError::Validation(format!(
+                "KV page {} lazy materialization metadata mismatch",
+                self.page_ref
+            )));
+        }
+        if layers_k_f32
+            .iter()
+            .chain(layers_v_f32.iter())
+            .any(|layer| layer.iter().any(|v| !v.is_finite()))
+        {
+            return Err(MindfallError::Validation(format!(
+                "KV page {} contains non-finite FP32 tensor values",
+                self.page_ref
+            )));
+        }
+        Ok((Arc::new(layers_k_f32), Arc::new(layers_v_f32)))
+    }
+}
+
+/// Tensor materialization policy for `MongrelKvPageSession::prepare_page_with_mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PagePrepareMode {
+    /// Decode & dequantize all layers to FP32 immediately (required when RoPE-rebasing a single page).
+    #[default]
+    EagerF32,
+    /// Validate wire framing + FP16/BF16 finiteness in-place with zero FP32 tensor allocation
+    /// (~85% lower Rust RSS for single-page wire injection). Tensors materialize lazily on demand
+    /// (via `PreparedKvPage::materialize_f32` or an `EagerF32` cache upgrade).
+    WireOnly,
 }
 
 /// Default decoded FP32 tensor cache budget inside `MongrelKvPageSession` (256 MiB).
@@ -4679,6 +4794,7 @@ struct CachedDecodedKv {
     lru_seq: u64,
     layers_k_f32: Arc<Vec<Vec<f32>>>,
     layers_v_f32: Arc<Vec<Vec<f32>>>,
+    tensors_materialized: bool,
     raw_mongrel_kv_bytes: Arc<Vec<u8>>,
     raw_mongrel_kv_sha256: String,
     manifest_chunk_spans: Vec<MongrelKvChunkSpan>,
@@ -4890,8 +5006,11 @@ impl MongrelKvPageSession {
                 || cached.valid_to_ts != page.valid_to_ts
                 || cached.n_tokens != page.n_tokens
                 || cached.quant_label != page.quant_label
-                || !Arc::ptr_eq(&cached.layers_k_f32, &page.layers_k_f32)
-                || !Arc::ptr_eq(&cached.layers_v_f32, &page.layers_v_f32)
+                || !Arc::ptr_eq(&cached.raw_mongrel_kv_bytes, &page.raw_mongrel_kv_bytes)
+                || (page.tensors_materialized
+                    && (!cached.tensors_materialized
+                        || !Arc::ptr_eq(&cached.layers_k_f32, &page.layers_k_f32)
+                        || !Arc::ptr_eq(&cached.layers_v_f32, &page.layers_v_f32)))
             {
                 return Err(MindfallError::Authorization(format!(
                     "KV page {} no longer matches resident session cache entry",
@@ -5150,8 +5269,9 @@ impl MongrelKvPageSession {
         let mut min_valid_to = i64::MAX;
 
         for (page, blob) in pages.iter().zip(decoded_blobs.iter()) {
+            let (page_k_f32, page_v_f32) = page.materialize_f32()?;
             for li in 0..n_layers {
-                out_v_f32[li].extend_from_slice(&page.layers_v_f32[li]);
+                out_v_f32[li].extend_from_slice(&page_v_f32[li]);
                 out_layers[li]
                     .v_data
                     .extend_from_slice(&blob.layers[li].v_data);
@@ -5161,7 +5281,7 @@ impl MongrelKvPageSession {
             }
             if token_offset == 0 {
                 for li in 0..n_layers {
-                    out_k_f32[li].extend_from_slice(&page.layers_k_f32[li]);
+                    out_k_f32[li].extend_from_slice(&page_k_f32[li]);
                     out_layers[li]
                         .k_data
                         .extend_from_slice(&blob.layers[li].k_data);
@@ -5170,7 +5290,7 @@ impl MongrelKvPageSession {
                         .extend_from_slice(&blob.layers[li].k_scales_f16);
                 }
             } else {
-                let mut k_rebased = (*page.layers_k_f32).clone();
+                let mut k_rebased = (*page_k_f32).clone();
                 let t_rb0 = std::time::Instant::now();
                 let table = PartialRopeDeltaTable::new(
                     token_offset as i128,
@@ -5314,6 +5434,7 @@ impl MongrelKvPageSession {
             blob_bytes,
             layers_k_f32: Arc::new(out_k_f32),
             layers_v_f32: Arc::new(out_v_f32),
+            tensors_materialized: true,
             raw_mongrel_kv_bytes: Arc::new(out_raw),
             raw_mongrel_kv_sha256: raw_sha,
             cached_pos_offset: 0,
@@ -5488,15 +5609,25 @@ impl MongrelKvPageSession {
     }
 
     fn evict_decoded_lru_to_cap(&mut self, incoming_bytes: usize) {
+        self.evict_decoded_lru_to_cap_excluding(incoming_bytes, None);
+    }
+
+    fn evict_decoded_lru_to_cap_excluding(
+        &mut self,
+        incoming_bytes: usize,
+        exclude_prefix_key: Option<&str>,
+    ) {
         while self.decoded_cache_bytes.saturating_add(incoming_bytes) > self.max_decoded_cache_bytes
         {
             let Some(oldest_key) = self
                 .decoded_cache
                 .iter()
-                .filter(|(_, v)| {
-                    self.working_set
-                        .get(&v.ws_key)
-                        .is_none_or(|e| e.pin_count == 0)
+                .filter(|(k, v)| {
+                    exclude_prefix_key.is_none_or(|ex| k.as_str() != ex)
+                        && self
+                            .working_set
+                            .get(&v.ws_key)
+                            .is_none_or(|e| e.pin_count == 0)
                 })
                 .min_by_key(|(k, v)| (v.lru_seq, *k))
                 .map(|(k, _)| k.clone())
@@ -5509,6 +5640,77 @@ impl MongrelKvPageSession {
                     .saturating_sub(removed.decoded_bytes);
             }
         }
+    }
+
+    /// Lazily upgrade a cached `WireOnly` entry to `EagerF32` in-place while preserving
+    /// its `raw_mongrel_kv_bytes` `Arc` identity (so existing `WireOnly` handles stay valid)
+    /// and respecting `max_decoded_cache_bytes` and pinned entries.
+    fn upgrade_cached_entry_to_f32(&mut self, prefix_key: &str) -> Result<f64> {
+        let (raw_bytes, old_bytes, page_ref, cached_pos, target_pos) = {
+            let cached = self.decoded_cache.get(prefix_key).ok_or_else(|| {
+                MindfallError::Runtime(format!(
+                    "cannot upgrade missing decoded cache entry '{prefix_key}'"
+                ))
+            })?;
+            if cached.tensors_materialized {
+                return Ok(0.0);
+            }
+            (
+                Arc::clone(&cached.raw_mongrel_kv_bytes),
+                cached.decoded_bytes,
+                cached.page_ref.clone(),
+                cached.cached_pos_offset,
+                cached.target_pos_offset,
+            )
+        };
+        if cached_pos != target_pos {
+            return Err(MindfallError::Validation(format!(
+                "KV page {page_ref} wire-only cache entry has unexpected position delta ({cached_pos} -> {target_pos})"
+            )));
+        }
+        let t_dec0 = std::time::Instant::now();
+        let (_meta_dec, (layers_k_f32, layers_v_f32)) =
+            dequantize_mongrel_kv_bytes_to_f32(&raw_bytes)?;
+        let decode_dequant_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
+        if layers_k_f32
+            .iter()
+            .chain(layers_v_f32.iter())
+            .any(|layer| layer.iter().any(|v| !v.is_finite()))
+        {
+            return Err(MindfallError::Validation(format!(
+                "KV page {page_ref} contains non-finite FP32 tensor values"
+            )));
+        }
+        let new_decoded_bytes =
+            CachedDecodedKv::estimate_bytes(&layers_k_f32, &layers_v_f32, raw_bytes.len());
+        if new_decoded_bytes > self.max_decoded_cache_bytes {
+            return Err(MindfallError::Validation(format!(
+                "KV page {page_ref} decoded size ({new_decoded_bytes} B) exceeds session decoded cache cap ({} B)",
+                self.max_decoded_cache_bytes
+            )));
+        }
+        let pinned_other = self.pinned_decoded_cache_bytes(Some(prefix_key));
+        if pinned_other.saturating_add(new_decoded_bytes) > self.max_decoded_cache_bytes {
+            return Err(MindfallError::Protocol(format!(
+                "cannot upgrade KV page {page_ref} ({new_decoded_bytes} B): pinned decoded entries ({pinned_other} B) block decoded cache cap ({} B)",
+                self.max_decoded_cache_bytes
+            )));
+        }
+        let extra_bytes = new_decoded_bytes.saturating_sub(old_bytes);
+        self.evict_decoded_lru_to_cap_excluding(extra_bytes, Some(prefix_key));
+        let cached = self
+            .decoded_cache
+            .get_mut(prefix_key)
+            .expect("upgrade target entry excluded from eviction");
+        cached.layers_k_f32 = Arc::new(layers_k_f32);
+        cached.layers_v_f32 = Arc::new(layers_v_f32);
+        cached.tensors_materialized = true;
+        cached.decoded_bytes = new_decoded_bytes;
+        self.decoded_cache_bytes = self
+            .decoded_cache_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_decoded_bytes);
+        Ok(decode_dequant_ms)
     }
 
     fn prune_evicted_decoded(&mut self) {
@@ -5558,7 +5760,92 @@ impl MongrelKvPageSession {
         cached_pos_offset: usize,
         target_pos_offset: usize,
     ) -> Result<PreparedKvPage> {
+        self.prepare_page_with_mode(
+            store,
+            page_ref,
+            req_tenant,
+            req_repo,
+            snapshot_epoch,
+            min_policy_gen,
+            now_ns,
+            expected_tokenizer_fp,
+            expected_model_fp,
+            expected_adapter_fp,
+            expected_scope,
+            expected_quant,
+            cached_pos_offset,
+            target_pos_offset,
+            PagePrepareMode::EagerF32,
+        )
+    }
+
+    /// Prepare one authorized `MongrelKV` v1/v2 page in wire-only mode (`PagePrepareMode::WireOnly`),
+    /// validating wire framing and BF16/FP16 finiteness in-place with zero FP32 tensor allocation
+    /// when `cached_pos_offset == target_pos_offset`. Automatically upgrades to `EagerF32` when
+    /// nonzero RoPE rebasing is requested.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_page_wire_only(
+        &mut self,
+        store: &MemoryPageStore,
+        page_ref: &str,
+        req_tenant: i64,
+        req_repo: i64,
+        snapshot_epoch: u64,
+        min_policy_gen: u64,
+        now_ns: i64,
+        expected_tokenizer_fp: &str,
+        expected_model_fp: &str,
+        expected_adapter_fp: Option<&str>,
+        expected_scope: MongrelKvScope,
+        expected_quant: ExpectedPageQuant,
+        cached_pos_offset: usize,
+        target_pos_offset: usize,
+    ) -> Result<PreparedKvPage> {
+        self.prepare_page_with_mode(
+            store,
+            page_ref,
+            req_tenant,
+            req_repo,
+            snapshot_epoch,
+            min_policy_gen,
+            now_ns,
+            expected_tokenizer_fp,
+            expected_model_fp,
+            expected_adapter_fp,
+            expected_scope,
+            expected_quant,
+            cached_pos_offset,
+            target_pos_offset,
+            PagePrepareMode::WireOnly,
+        )
+    }
+
+    /// Prepare one authorized `MongrelKV` v1/v2 page with explicit `PagePrepareMode`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_page_with_mode(
+        &mut self,
+        store: &MemoryPageStore,
+        page_ref: &str,
+        req_tenant: i64,
+        req_repo: i64,
+        snapshot_epoch: u64,
+        min_policy_gen: u64,
+        now_ns: i64,
+        expected_tokenizer_fp: &str,
+        expected_model_fp: &str,
+        expected_adapter_fp: Option<&str>,
+        expected_scope: MongrelKvScope,
+        expected_quant: ExpectedPageQuant,
+        cached_pos_offset: usize,
+        target_pos_offset: usize,
+        prepare_mode: PagePrepareMode,
+    ) -> Result<PreparedKvPage> {
         validate_positive_tenant_id(req_tenant)?;
+        let effective_mode = if cached_pos_offset != target_pos_offset {
+            PagePrepareMode::EagerF32
+        } else {
+            prepare_mode
+        };
         // 1. Read ONLY the manifest first and enforce authorization (+ optional HMAC) BEFORE touching payload bytes.
         let manifest = store.read_manifest(page_ref)?;
         if let Some(ref key) = self.hmac_key {
@@ -5701,13 +5988,20 @@ impl MongrelKvPageSession {
                     {
                         self.lru_seq = self.lru_seq.saturating_add(1);
                         let seq = self.lru_seq;
-                        let cached_meta = self
-                            .decoded_cache
-                            .get(&pk)
-                            .expect("checked present above")
-                            .meta
-                            .clone();
+                        let (cached_meta, needs_upgrade) = {
+                            let c = self.decoded_cache.get(&pk).expect("checked present above");
+                            (
+                                c.meta.clone(),
+                                effective_mode == PagePrepareMode::EagerF32
+                                    && !c.tensors_materialized,
+                            )
+                        };
                         verify_manifest_matches_mongrel_kv_metadata(&manifest, &cached_meta)?;
+                        let upgrade_ms = if needs_upgrade {
+                            self.upgrade_cached_entry_to_f32(&pk)?
+                        } else {
+                            0.0
+                        };
                         let cached = self
                             .decoded_cache
                             .get_mut(&pk)
@@ -5718,7 +6012,7 @@ impl MongrelKvPageSession {
                             prefix_key: pk.clone(),
                             cache_hit: true,
                             rebased: false,
-                            decode_dequant_ms: 0.0,
+                            decode_dequant_ms: upgrade_ms,
                             rope_rebase_ms: 0.0,
                             scope: cached.scope,
                             quant_label: cached.quant_label.clone(),
@@ -5726,6 +6020,7 @@ impl MongrelKvPageSession {
                             blob_bytes: cached.blob_bytes,
                             layers_k_f32: Arc::clone(&cached.layers_k_f32),
                             layers_v_f32: Arc::clone(&cached.layers_v_f32),
+                            tensors_materialized: cached.tensors_materialized,
                             raw_mongrel_kv_bytes: Arc::clone(&cached.raw_mongrel_kv_bytes),
                             raw_mongrel_kv_sha256: cached.raw_mongrel_kv_sha256.clone(),
                             cached_pos_offset: cached.cached_pos_offset,
@@ -5926,6 +6221,17 @@ impl MongrelKvPageSession {
                         && c.matches_manifest_span_metadata(&manifest)
                 });
                 if is_exact_cached {
+                    let needs_upgrade = effective_mode == PagePrepareMode::EagerF32
+                        && !self
+                            .decoded_cache
+                            .get(&prefix_key)
+                            .expect("checked present above")
+                            .tensors_materialized;
+                    let upgrade_ms = if needs_upgrade {
+                        self.upgrade_cached_entry_to_f32(&prefix_key)?
+                    } else {
+                        0.0
+                    };
                     self.lru_seq = self.lru_seq.saturating_add(1);
                     let seq = self.lru_seq;
                     let cached = self
@@ -5938,7 +6244,7 @@ impl MongrelKvPageSession {
                         prefix_key: prefix_key.clone(),
                         cache_hit: true,
                         rebased: false,
-                        decode_dequant_ms: 0.0,
+                        decode_dequant_ms: upgrade_ms,
                         rope_rebase_ms: 0.0,
                         scope: cached.scope,
                         quant_label: cached.quant_label.clone(),
@@ -5946,6 +6252,7 @@ impl MongrelKvPageSession {
                         blob_bytes: cached.blob_bytes,
                         layers_k_f32: Arc::clone(&cached.layers_k_f32),
                         layers_v_f32: Arc::clone(&cached.layers_v_f32),
+                        tensors_materialized: cached.tensors_materialized,
                         raw_mongrel_kv_bytes: Arc::clone(&cached.raw_mongrel_kv_bytes),
                         raw_mongrel_kv_sha256: cached.raw_mongrel_kv_sha256.clone(),
                         cached_pos_offset: cached.cached_pos_offset,
@@ -5992,56 +6299,78 @@ impl MongrelKvPageSession {
         }];
         validate_segmented_layout(&single_seg, req_tenant)?;
 
-        let t_dec0 = std::time::Instant::now();
-        let (_meta_dec, (mut layers_k_f32, layers_v_f32)) =
-            dequantize_mongrel_kv_bytes_to_f32(&lat_bytes)?;
-        let decode_dequant_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
-
-        // Codex R16 P2: Reject non-finite tensor values before caching or returning.
-        if layers_k_f32
-            .iter()
-            .chain(layers_v_f32.iter())
-            .any(|layer| layer.iter().any(|v| !v.is_finite()))
-        {
-            return Err(MindfallError::Validation(format!(
-                "KV page {page_ref} contains non-finite FP32 tensor values"
-            )));
-        }
-
-        let geom = BoltKvGeometry::nemotron_bolt_e4b();
-        let has_local_layers = meta
-            .layer_quants
-            .iter()
-            .any(|&(lid, _)| !MongrelKvScope::is_global_layer(lid));
-        let global_indices: Vec<(usize, usize)> = meta
-            .layer_quants
-            .iter()
-            .enumerate()
-            .filter(|(_, &(lid, _))| MongrelKvScope::is_global_layer(lid))
-            .map(|(idx, _)| (idx, geom.global_head_dim))
-            .collect();
-
-        let delta = (target_pos_offset as i128) - (cached_pos_offset as i128);
-        let (rebased, rope_rebase_ms) = if delta == 0 {
-            (false, 0.0)
+        let (
+            layers_k_f32,
+            layers_v_f32,
+            tensors_materialized,
+            decode_dequant_ms,
+            rebased,
+            rope_rebase_ms,
+        ) = if effective_mode == PagePrepareMode::WireOnly {
+            let t_val0 = std::time::Instant::now();
+            let _ = validate_mongrel_kv_wire_finite(&lat_bytes)?;
+            let val_ms = t_val0.elapsed().as_secs_f64() * 1000.0;
+            (Vec::new(), Vec::new(), false, val_ms, false, 0.0)
         } else {
-            // Codex R16 P2: Refuse nonzero-offset rebasing on scopes with local sliding-window layers
-            // (e.g. fa_plus_22 L22) until validated local RoPE frequencies/window logic is implemented.
-            if has_local_layers {
+            let t_dec0 = std::time::Instant::now();
+            let (_meta_dec, (mut layers_k_f32, layers_v_f32)) =
+                dequantize_mongrel_kv_bytes_to_f32(&lat_bytes)?;
+            let decode_dequant_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
+
+            // Codex R16 P2: Reject non-finite tensor values before caching or returning.
+            if layers_k_f32
+                .iter()
+                .chain(layers_v_f32.iter())
+                .any(|layer| layer.iter().any(|v| !v.is_finite()))
+            {
                 return Err(MindfallError::Validation(format!(
-                    "KV page {page_ref} scope {:?} includes local sliding-window layers; nonzero RoPE rebase delta={delta} is unsupported",
-                    meta.scope
+                    "KV page {page_ref} contains non-finite FP32 tensor values"
                 )));
             }
-            let t_rb0 = std::time::Instant::now();
-            let table = PartialRopeDeltaTable::new(
-                delta,
-                geom.global_head_dim,
-                self.rope_dim,
-                self.rope_base,
-            )?;
-            table.apply_layers_in_place(&mut layers_k_f32, &global_indices)?;
-            (true, t_rb0.elapsed().as_secs_f64() * 1000.0)
+
+            let geom = BoltKvGeometry::nemotron_bolt_e4b();
+            let has_local_layers = meta
+                .layer_quants
+                .iter()
+                .any(|&(lid, _)| !MongrelKvScope::is_global_layer(lid));
+            let global_indices: Vec<(usize, usize)> = meta
+                .layer_quants
+                .iter()
+                .enumerate()
+                .filter(|(_, &(lid, _))| MongrelKvScope::is_global_layer(lid))
+                .map(|(idx, _)| (idx, geom.global_head_dim))
+                .collect();
+
+            let delta = (target_pos_offset as i128) - (cached_pos_offset as i128);
+            let (rebased, rope_rebase_ms) = if delta == 0 {
+                (false, 0.0)
+            } else {
+                // Codex R16 P2: Refuse nonzero-offset rebasing on scopes with local sliding-window layers
+                // (e.g. fa_plus_22 L22) until validated local RoPE frequencies/window logic is implemented.
+                if has_local_layers {
+                    return Err(MindfallError::Validation(format!(
+                        "KV page {page_ref} scope {:?} includes local sliding-window layers; nonzero RoPE rebase delta={delta} is unsupported",
+                        meta.scope
+                    )));
+                }
+                let t_rb0 = std::time::Instant::now();
+                let table = PartialRopeDeltaTable::new(
+                    delta,
+                    geom.global_head_dim,
+                    self.rope_dim,
+                    self.rope_base,
+                )?;
+                table.apply_layers_in_place(&mut layers_k_f32, &global_indices)?;
+                (true, t_rb0.elapsed().as_secs_f64() * 1000.0)
+            };
+            (
+                layers_k_f32,
+                layers_v_f32,
+                true,
+                decode_dequant_ms,
+                rebased,
+                rope_rebase_ms,
+            )
         };
 
         let raw_len = lat_bytes.len();
@@ -6116,6 +6445,7 @@ impl MongrelKvPageSession {
                 lru_seq: self.lru_seq,
                 layers_k_f32: Arc::clone(&layers_k_arc),
                 layers_v_f32: Arc::clone(&layers_v_arc),
+                tensors_materialized,
                 raw_mongrel_kv_bytes: Arc::clone(&raw_mongrel_kv_arc),
                 raw_mongrel_kv_sha256: raw_mongrel_kv_sha256.clone(),
                 manifest_chunk_spans: manifest.chunk_spans.clone(),
@@ -6143,6 +6473,7 @@ impl MongrelKvPageSession {
             blob_bytes: raw_len,
             layers_k_f32: layers_k_arc,
             layers_v_f32: layers_v_arc,
+            tensors_materialized,
             raw_mongrel_kv_bytes: raw_mongrel_kv_arc,
             raw_mongrel_kv_sha256,
             cached_pos_offset,

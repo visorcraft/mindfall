@@ -16,9 +16,11 @@ use crate::tokenizer::encode_query_sparse_terms;
 
 const MAX_QUERY_LIMIT: usize = 50;
 const MAX_COUNT_GROUPS: usize = 64;
-const CONTROL_TAG_PREFIXES: [&str; 7] = [
+const MAX_LOAD_IDS: usize = 20;
+const CONTROL_TAG_PREFIXES: [&str; 8] = [
     "<mem_result",
     "<mem_query",
+    "<mem_load",
     "<mem_count",
     "<mem_write",
     "<mem_supersede",
@@ -415,10 +417,49 @@ pub struct MemCountOp {
     pub group_by: Option<CountGroupBy>,
 }
 
+/// Resolution mode for deterministic exact-load `<mem_load .../>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoadMode {
+    /// Load the exact requested memory revision ID(s) (subject to tenant/repo/temporal checks).
+    #[default]
+    Exact,
+    /// Resolve each authorized requested memory ID to the current active revision head of its lineage.
+    ActiveHead,
+}
+
+impl LoadMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::ActiveHead => "active_head",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "exact" => Ok(Self::Exact),
+            "active_head" => Ok(Self::ActiveHead),
+            other => Err(MindfallError::Protocol(format!(
+                "invalid mem_load mode '{other}': expected exact or active_head"
+            ))),
+        }
+    }
+}
+
+/// Parsed `<mem_load id="..." | ids="..." [mode="exact|active_head"] [repo="..."] [as_of="..."]/>` operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemLoadOp {
+    pub ids: Vec<i64>,
+    pub mode: LoadMode,
+    pub repo: Option<String>,
+    pub as_of: Option<i64>,
+}
+
 /// Approach 1 native memory-control operations emitted by the LLM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryControlOp {
     Query(MemQueryOp),
+    Load(MemLoadOp),
     Count(MemCountOp),
     Write(MemWriteOp),
     Supersede(MemSupersedeOp),
@@ -836,12 +877,64 @@ pub struct CitedHit {
     pub symbol_path: String,
     pub valid_from_ts: i64,
     pub valid_to_ts: i64,
+    pub trust_ring: crate::store::MemoryTrustRing,
     pub score: f64,
     pub content: String,
     /// Optional adjacent chunk context spans, each carrying its own true memory ID.
     pub neighbors: Vec<NeighborSpan>,
     /// Optional compact typed graph summary (`callers=... | callees=... | blast_radius=...`).
     pub graph_summary: Option<String>,
+}
+
+/// Apply CMI trust-ring dominance stably across retrieved hits: whenever a non-empty
+/// `symbol_path` has at least one hit with a higher trust ring than `ExternalUntrusted`,
+/// demote `ExternalUntrusted` hits sharing that `symbol_path` behind all non-dominated hits
+/// while preserving score order within each tier.
+pub fn apply_cmi_trust_ring_dominance(hits: &mut [CitedHit]) {
+    if hits.len() <= 1 {
+        return;
+    }
+    let untrusted_rank = crate::store::MemoryTrustRing::ExternalUntrusted.rank();
+    let mut max_rank_by_symbol: HashMap<String, i64> = HashMap::new();
+    for h in hits.iter() {
+        let sym = h.symbol_path.trim().to_ascii_lowercase();
+        if sym.is_empty() {
+            continue;
+        }
+        let r = h.trust_ring.rank();
+        max_rank_by_symbol
+            .entry(sym)
+            .and_modify(|cur| *cur = (*cur).max(r))
+            .or_insert(r);
+    }
+    let has_dominated = hits.iter().any(|h| {
+        let sym = h.symbol_path.trim().to_ascii_lowercase();
+        !sym.is_empty()
+            && h.trust_ring.rank() <= untrusted_rank
+            && max_rank_by_symbol
+                .get(&sym)
+                .is_some_and(|&mr| mr > untrusted_rank)
+    });
+    if !has_dominated {
+        return;
+    }
+    let mut primary = Vec::with_capacity(hits.len());
+    let mut demoted = Vec::new();
+    for h in hits.iter() {
+        let sym = h.symbol_path.trim().to_ascii_lowercase();
+        let is_dominated = !sym.is_empty()
+            && h.trust_ring.rank() <= untrusted_rank
+            && max_rank_by_symbol
+                .get(&sym)
+                .is_some_and(|&mr| mr > untrusted_rank);
+        if is_dominated {
+            demoted.push(h.clone());
+        } else {
+            primary.push(h.clone());
+        }
+    }
+    primary.extend(demoted);
+    hits.clone_from_slice(&primary);
 }
 
 /// Result of executing a `MemoryControlOp` against `MindfallStore`.
@@ -851,6 +944,11 @@ pub enum ProtocolOutcome {
         mode: QueryMode,
         hits: Vec<CitedHit>,
         low_confidence: bool,
+    },
+    Load {
+        mode: LoadMode,
+        hits: Vec<CitedHit>,
+        missing_ids: Vec<i64>,
     },
     Write {
         id: i64,
@@ -916,13 +1014,14 @@ impl ProtocolOutcome {
                     }
                     let _ = writeln!(
                         out,
-                        "[mem:{} kind=\"{}\" symbol=\"{}\" repo=\"{}\" valid_from=\"{}\" state=\"{}\" score=\"{:.4}\"]",
+                        "[mem:{} kind=\"{}\" symbol=\"{}\" repo=\"{}\" valid_from=\"{}\" state=\"{}\" trust_ring=\"{}\" score=\"{:.4}\"]",
                         hit.id,
                         xml_escape_attr(&hit.memory_kind),
                         xml_escape_attr(&hit.symbol_path),
                         hit.repo_id,
                         hit.valid_from_ts,
                         xml_escape_attr(&hit.state),
+                        hit.trust_ring.as_str(),
                         hit.score
                     );
                     if let Some(ref gs) = hit.graph_summary {
@@ -942,6 +1041,44 @@ impl ProtocolOutcome {
                         let _ = writeln!(out, "{}", sanitize_evidence_body(&nb.content));
                         let _ = writeln!(out, "[/mem:{}]", nb.id);
                     }
+                }
+                out.push_str("</mem_result>");
+            }
+            Self::Load {
+                mode,
+                hits,
+                missing_ids,
+            } => {
+                let _ = write!(
+                    out,
+                    "<mem_result op=\"load\" mode=\"{}\" count=\"{}\"",
+                    mode.as_str(),
+                    hits.len()
+                );
+                if !missing_ids.is_empty() {
+                    let missing_csv: Vec<String> =
+                        missing_ids.iter().map(ToString::to_string).collect();
+                    let _ = write!(out, " missing=\"{}\"", missing_csv.join(","));
+                }
+                out.push_str(">\n");
+                for hit in hits {
+                    if let Some(&alias) = id_to_alias.get(&hit.id) {
+                        let _ = write!(out, "[{alias}] ");
+                    }
+                    let _ = writeln!(
+                        out,
+                        "[mem:{} kind=\"{}\" symbol=\"{}\" repo=\"{}\" valid_from=\"{}\" state=\"{}\" trust_ring=\"{}\" score=\"{:.4}\"]",
+                        hit.id,
+                        xml_escape_attr(&hit.memory_kind),
+                        xml_escape_attr(&hit.symbol_path),
+                        hit.repo_id,
+                        hit.valid_from_ts,
+                        xml_escape_attr(&hit.state),
+                        hit.trust_ring.as_str(),
+                        hit.score
+                    );
+                    let _ = writeln!(out, "{}", sanitize_evidence_body(&hit.content));
+                    let _ = writeln!(out, "[/mem:{}]", hit.id);
                 }
                 out.push_str("</mem_result>");
             }
@@ -1022,8 +1159,9 @@ impl ProtocolOutcome {
 /// inside untrusted retrieved memory bodies while leaving ordinary syntax
 /// (`Vec<T>`, `a < b`, `arr[0]`, UTF-8) untouched.
 pub fn sanitize_evidence_body(text: &str) -> String {
-    const RESERVED_TAGS: [&str; 7] = [
+    const RESERVED_TAGS: [&str; 8] = [
         "mem_query",
+        "mem_load",
         "mem_count",
         "mem_write",
         "mem_supersede",
@@ -1130,6 +1268,30 @@ pub fn parse_control_span(raw: &str) -> Result<MemoryControlOp> {
         return Ok(MemoryControlOp::Noop);
     }
 
+    if tag_name == "mem_load" {
+        if self_closing {
+            if tag_end + 1 != trimmed.len() {
+                return Err(MindfallError::Protocol(
+                    "unexpected trailing content after <mem_load/>".into(),
+                ));
+            }
+            return parse_mem_load(attrs, String::new());
+        }
+        let closing_tag = "</mem_load>";
+        if !trimmed.ends_with(closing_tag) {
+            return Err(MindfallError::Protocol(
+                "<mem_load> missing closing tag </mem_load>".into(),
+            ));
+        }
+        let body_start = tag_end + 1;
+        let body_end = trimmed.len() - closing_tag.len();
+        if body_end < body_start {
+            return Err(MindfallError::Protocol("malformed <mem_load> span".into()));
+        }
+        let body = xml_unescape(trimmed[body_start..body_end].trim())?;
+        return parse_mem_load(attrs, body);
+    }
+
     if tag_name == "mem_count" {
         if self_closing {
             if tag_end + 1 != trimmed.len() {
@@ -1232,6 +1394,17 @@ pub fn extract_next_control_span(stream: &str) -> Result<Option<SpanMatch>> {
         return Ok(Some(SpanMatch { start, end, op }));
     }
 
+    if tag_name == "mem_load" {
+        let Some(rel_end) = find_tag_end_opt(tail) else {
+            return Ok(None);
+        };
+        if tail[..rel_end].ends_with('/') {
+            let end = start + rel_end + 1;
+            let op = parse_control_span(&stream[start..end])?;
+            return Ok(Some(SpanMatch { start, end, op }));
+        }
+    }
+
     if tag_name == "mem_count" {
         let Some(rel_end) = find_tag_end_opt(tail) else {
             return Ok(None);
@@ -1295,6 +1468,7 @@ fn scan_next_control_tag(stream: &str) -> ControlScan {
     let tags = [
         ("<mem_result", "mem_result"),
         ("<mem_query", "mem_query"),
+        ("<mem_load", "mem_load"),
         ("<mem_count", "mem_count"),
         ("<mem_write", "mem_write"),
         ("<mem_supersede", "mem_supersede"),
@@ -1593,6 +1767,124 @@ fn parse_mem_retire(attrs: BTreeMap<String, String>, body: String) -> Result<Mem
         })?;
 
     Ok(MemoryControlOp::Retire(MemRetireOp { target_id, reason }))
+}
+
+fn parse_mem_load(attrs: BTreeMap<String, String>, body: String) -> Result<MemoryControlOp> {
+    if !body.trim().is_empty() {
+        return Err(MindfallError::Protocol(
+            "<mem_load> does not accept body text; pass id=\"...\" or ids=\"...\"".into(),
+        ));
+    }
+    let mut ids: Vec<i64> = Vec::new();
+    let mut seen_ids: HashSet<i64> = HashSet::new();
+    let mut saw_id_attr = false;
+    let mut saw_ids_attr = false;
+    let mut mode = LoadMode::Exact;
+    let mut repo = None;
+    let mut as_of = None;
+
+    for (k, v) in attrs {
+        match k.as_str() {
+            "id" => {
+                if saw_ids_attr {
+                    return Err(MindfallError::Protocol(
+                        "<mem_load> accepts either id or ids, not both".into(),
+                    ));
+                }
+                saw_id_attr = true;
+                let parsed = v
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| MindfallError::Protocol(format!("invalid mem_load id '{v}'")))?;
+                if parsed <= 0 {
+                    return Err(MindfallError::Protocol(format!(
+                        "mem_load id must be > 0 (got {parsed})"
+                    )));
+                }
+                if seen_ids.insert(parsed) {
+                    ids.push(parsed);
+                }
+            }
+            "ids" => {
+                if saw_id_attr {
+                    return Err(MindfallError::Protocol(
+                        "<mem_load> accepts either id or ids, not both".into(),
+                    ));
+                }
+                saw_ids_attr = true;
+                for part in v.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let parsed = trimmed.parse::<i64>().map_err(|_| {
+                        MindfallError::Protocol(format!("invalid mem_load ids entry '{trimmed}'"))
+                    })?;
+                    if parsed <= 0 {
+                        return Err(MindfallError::Protocol(format!(
+                            "mem_load ids entry must be > 0 (got {parsed})"
+                        )));
+                    }
+                    if seen_ids.insert(parsed) {
+                        ids.push(parsed);
+                    }
+                }
+            }
+            "mode" => mode = LoadMode::parse(v.trim())?,
+            "repo" => repo = Some(v),
+            "as_of" => {
+                let raw = v.trim();
+                let is_int = raw
+                    .strip_prefix('-')
+                    .unwrap_or(raw)
+                    .bytes()
+                    .all(|b| b.is_ascii_digit());
+                if !is_int
+                    && (raw.eq_ignore_ascii_case("now")
+                        || raw.starts_with('+')
+                        || raw.starts_with('-'))
+                {
+                    return Err(MindfallError::Protocol(format!(
+                        "mem_load as_of requires explicit integer or ISO timestamp, got '{v}'"
+                    )));
+                }
+                let ts = crate::temporal::parse_temporal_expr(&v, 0).map_err(|_| {
+                    MindfallError::Protocol(format!("invalid mem_load as_of timestamp '{v}'"))
+                })?;
+                as_of = Some(ts);
+            }
+            other => {
+                return Err(MindfallError::Protocol(format!(
+                    "unknown attribute '{other}' on <mem_load>"
+                )));
+            }
+        }
+    }
+
+    if ids.is_empty() {
+        return Err(MindfallError::Protocol(
+            "<mem_load> requires at least one positive memory id via id=\"...\" or ids=\"...\""
+                .into(),
+        ));
+    }
+    if ids.len() > MAX_LOAD_IDS {
+        return Err(MindfallError::Protocol(format!(
+            "<mem_load> supports at most {MAX_LOAD_IDS} unique IDs per op (got {})",
+            ids.len()
+        )));
+    }
+    if mode == LoadMode::ActiveHead && as_of.is_some() {
+        return Err(MindfallError::Protocol(
+            "<mem_load mode=\"active_head\"> cannot be combined with as_of".into(),
+        ));
+    }
+
+    Ok(MemoryControlOp::Load(MemLoadOp {
+        ids,
+        mode,
+        repo,
+        as_of,
+    }))
 }
 
 fn parse_mem_count(attrs: BTreeMap<String, String>, _body: String) -> Result<MemoryControlOp> {
@@ -2025,6 +2317,7 @@ impl<'a> ProtocolExecutor<'a> {
     pub fn execute(&self, op: &MemoryControlOp) -> Result<ProtocolOutcome> {
         match op {
             MemoryControlOp::Query(q) => self.exec_query(q),
+            MemoryControlOp::Load(l) => self.exec_load(l),
             MemoryControlOp::Count(c) => self.exec_count(c),
             MemoryControlOp::Write(_) | MemoryControlOp::Supersede(_)
                 if !self.ctx.allow_mutations =>
@@ -2239,6 +2532,180 @@ impl<'a> ProtocolExecutor<'a> {
         })
     }
 
+    fn exec_load(&self, op: &MemLoadOp) -> Result<ProtocolOutcome> {
+        if op.ids.is_empty() || op.ids.len() > MAX_LOAD_IDS {
+            return Err(MindfallError::Protocol(format!(
+                "mem_load expects 1..={MAX_LOAD_IDS} unique positive IDs (got {})",
+                op.ids.len()
+            )));
+        }
+        if op.ids.iter().any(|&id| id <= 0) {
+            return Err(MindfallError::Protocol(
+                "mem_load requires strictly positive memory IDs".into(),
+            ));
+        }
+        if op.mode == LoadMode::ActiveHead && op.as_of.is_some() {
+            return Err(MindfallError::Protocol(
+                "mem_load mode='active_head' cannot be combined with as_of".into(),
+            ));
+        }
+        let explicit_repo = match op.repo.as_deref() {
+            Some(r) => self.ctx.resolve_repo(Some(r))?,
+            None => None,
+        };
+
+        // Deduplicate requested IDs preserving caller order.
+        let mut req_ids = Vec::with_capacity(op.ids.len());
+        let mut seen_req = HashSet::with_capacity(op.ids.len());
+        for &id in &op.ids {
+            if seen_req.insert(id) {
+                req_ids.push(id);
+            }
+        }
+
+        // Resolve semantic memory IDs via the in-memory `id_to_rowid` cache into
+        // `get_memories_by_row_ids_at` (verifying `rec.id == expected_id`), falling back
+        // to `get_memories_at` for any uncached or mismatched IDs. Never cast semantic IDs
+        // to storage `RowId`s.
+        let (cached_pairs, mut fallback_ids) = self.store.lookup_cached_row_ids(&req_ids);
+        let mut fetched: HashMap<i64, MemoryRecord> = HashMap::with_capacity(req_ids.len());
+        if !cached_pairs.is_empty() {
+            let rids: Vec<RowId> = cached_pairs.iter().map(|&(_, rid)| rid).collect();
+            let by_rid = self
+                .store
+                .get_memories_by_row_ids_at(&rids, self.ctx.read_snapshot)?;
+            for (expected_id, _rid) in cached_pairs {
+                if let Some(rec) = by_rid.get(&expected_id) {
+                    if rec.id == expected_id {
+                        fetched.insert(expected_id, rec.clone());
+                        continue;
+                    }
+                }
+                fallback_ids.push(expected_id);
+            }
+        }
+        if !fallback_ids.is_empty() {
+            let by_id = self
+                .store
+                .get_memories_at(&fallback_ids, self.ctx.read_snapshot)?;
+            for (id, rec) in by_id {
+                fetched.insert(id, rec);
+            }
+        }
+
+        let mut hits: Vec<CitedHit> = Vec::new();
+        let mut emitted_hit_ids: HashSet<i64> = HashSet::new();
+        let mut missing_ids: Vec<i64> = Vec::new();
+
+        for id in req_ids {
+            let Some(rec) = fetched.get(&id) else {
+                missing_ids.push(id);
+                continue;
+            };
+            // Non-disclosing tenant + repo authorization check.
+            if rec.tenant_id != self.ctx.tenant_id || !self.ctx.is_repo_authorized(rec.repo_id) {
+                missing_ids.push(id);
+                continue;
+            }
+            if let Some(rid) = explicit_repo {
+                if rec.repo_id != rid {
+                    missing_ids.push(id);
+                    continue;
+                }
+            }
+
+            let resolved = match op.mode {
+                LoadMode::Exact => {
+                    if let Some(ts) = op.as_of {
+                        if rec.valid_from_ts > ts || rec.valid_to_ts < ts {
+                            missing_ids.push(id);
+                            continue;
+                        }
+                    } else if rec.state == "active" {
+                        if rec.valid_from_ts > self.ctx.now_ns || rec.valid_to_ts < self.ctx.now_ns
+                        {
+                            missing_ids.push(id);
+                            continue;
+                        }
+                    } else if rec.state == "retired" || rec.superseded_by.is_none() {
+                        missing_ids.push(id);
+                        continue;
+                    } else {
+                        // Superseded revision without `as_of`: require the lineage to still have
+                        // a currently-valid authorized active head (fail closed if lineage retired).
+                        let has_live_head = matches!(
+                            self.store.get_active_head_for_lineage_at(
+                                self.ctx.tenant_id,
+                                rec.origin_lineage_id,
+                                self.ctx.now_ns,
+                                self.ctx.read_snapshot,
+                            )?,
+                            Some(ref head)
+                                if head.tenant_id == self.ctx.tenant_id
+                                    && self.ctx.is_repo_authorized(head.repo_id)
+                                    && explicit_repo.is_none_or(|rid| head.repo_id == rid)
+                                    && head.state == "active"
+                                    && head.valid_from_ts <= self.ctx.now_ns
+                                    && self.ctx.now_ns <= head.valid_to_ts
+                        );
+                        if !has_live_head {
+                            missing_ids.push(id);
+                            continue;
+                        }
+                    }
+                    rec.clone()
+                }
+                LoadMode::ActiveHead => {
+                    if rec.state == "active"
+                        && rec.valid_from_ts <= self.ctx.now_ns
+                        && self.ctx.now_ns <= rec.valid_to_ts
+                    {
+                        rec.clone()
+                    } else {
+                        match self.store.get_active_head_for_lineage_at(
+                            self.ctx.tenant_id,
+                            rec.origin_lineage_id,
+                            self.ctx.now_ns,
+                            self.ctx.read_snapshot,
+                        )? {
+                            Some(head)
+                                if head.tenant_id == self.ctx.tenant_id
+                                    && self.ctx.is_repo_authorized(head.repo_id)
+                                    && explicit_repo.is_none_or(|rid| head.repo_id == rid)
+                                    && head.state == "active"
+                                    && head.valid_from_ts <= self.ctx.now_ns
+                                    && self.ctx.now_ns <= head.valid_to_ts =>
+                            {
+                                head
+                            }
+                            _ => {
+                                missing_ids.push(id);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            };
+
+            if emitted_hit_ids.insert(resolved.id) {
+                hits.push(cited_from_record(&resolved, 1.0));
+            }
+        }
+
+        if self.ctx.touch_stats_on_query && !hits.is_empty() {
+            let hit_ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
+            let _ = self
+                .store
+                .touch_memory_stats_batch(&hit_ids, self.ctx.now_ns);
+        }
+
+        Ok(ProtocolOutcome::Load {
+            mode: op.mode,
+            hits,
+            missing_ids,
+        })
+    }
+
     /// Execute `<mem_query>` with optional speculatively prefetched logical memory IDs.
     ///
     /// Stage 2 is strictly opt-in (`self.reranker.is_some() || !q.symbols.is_empty()`).
@@ -2376,7 +2843,6 @@ impl<'a> ProtocolExecutor<'a> {
                         .then_with(|| b.1.cmp(&a.1))
                         .then_with(|| a.2.cmp(&b.2))
                 });
-                ranked.truncate(limit);
                 cited = ranked
                     .into_iter()
                     .map(|(sym_hits, total_occ, _, rec)| {
@@ -2384,6 +2850,8 @@ impl<'a> ProtocolExecutor<'a> {
                         cited_from_record(&rec, score)
                     })
                     .collect();
+                apply_cmi_trust_ring_dominance(&mut cited);
+                cited.truncate(limit);
             }
             trace.stage2_used = false;
             trace.prefetch_merged = 0;
@@ -2453,7 +2921,7 @@ impl<'a> ProtocolExecutor<'a> {
         };
         trace.embed_ms = t_embed.elapsed().as_secs_f64() * 1000.0;
 
-        let search_req = MindfallSearch {
+        let mut search_req = MindfallSearch {
             tenant_id: self.ctx.tenant_id,
             repo_id,
             as_of_ts,
@@ -2472,9 +2940,26 @@ impl<'a> ProtocolExecutor<'a> {
         };
 
         let t_search = Instant::now();
-        let primary_hits = self
+        let mut primary_hits = self
             .store
             .search_with_records_at(&search_req, self.ctx.read_snapshot)?;
+        // Adaptive CMI trust-ring flood guard (P1-2): when Stage 2 is off and any top-`limit`
+        // candidate is `ExternalUntrusted`, expand Stage 1 on the same snapshot so repeated P3
+        // untrusted copies cannot crowd out higher-trust evidence before dominance runs.
+        if !use_stage2
+            && primary_hits.iter().any(|(rec, _, _)| {
+                rec.trust_ring == crate::store::MemoryTrustRing::ExternalUntrusted
+            })
+        {
+            let expanded_limit = limit.saturating_mul(4).clamp(20, 40).max(limit);
+            if expanded_limit > search_req.limit {
+                search_req.limit = expanded_limit;
+                search_req.candidate_k = self.ctx.candidate_k.max(expanded_limit);
+                primary_hits = self
+                    .store
+                    .search_with_records_at(&search_req, self.ctx.read_snapshot)?;
+            }
+        }
         trace.search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
         trace.stage1_candidates = primary_hits.len();
 
@@ -2582,8 +3067,11 @@ impl<'a> ProtocolExecutor<'a> {
             trace.rerank_ms = t_rerank.elapsed().as_secs_f64() * 1000.0;
         }
 
-        // Deterministic ordering: descending score, ascending id; then trim to tight top-`limit`.
+        // Deterministic ordering: descending score, ascending id; apply CMI trust-ring
+        // dominance so ExternalUntrusted conflicts never crowd out higher-trust evidence;
+        // then trim to tight top-`limit`.
         cited.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+        apply_cmi_trust_ring_dominance(&mut cited);
         cited.truncate(limit);
 
         // Compute 2-hop refinement signal when remaining_memory_ops >= 1 and either
@@ -3113,6 +3601,7 @@ fn cited_from_record(rec: &MemoryRecord, score: f64) -> CitedHit {
         symbol_path: rec.symbol_path.clone(),
         valid_from_ts: rec.valid_from_ts,
         valid_to_ts: rec.valid_to_ts,
+        trust_ring: rec.trust_ring,
         score,
         content: rec.content.clone(),
         neighbors: Vec::new(),
@@ -3747,6 +4236,7 @@ mod tests {
                 symbol_path: format!("s{i}"),
                 valid_from_ts: i,
                 valid_to_ts: 0,
+                trust_ring: crate::store::MemoryTrustRing::AssistantDerived,
                 score: 1.0 - (i as f64) * 0.1,
                 content: format!("hit {i}"),
                 neighbors: vec![],

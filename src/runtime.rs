@@ -4292,7 +4292,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 let mut sess = session_arc
                     .lock()
                     .map_err(|_| MindfallError::Runtime("kv_page_session mutex poisoned".into()))?;
-                sess.prepare_page(
+                sess.prepare_page_wire_only(
                     page_store,
                     &page_ref,
                     self.config.tenant_id,
@@ -4721,6 +4721,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     symbol_path: rec.symbol_path,
                     valid_from_ts: rec.valid_from_ts,
                     valid_to_ts: rec.valid_to_ts,
+                    trust_ring: rec.trust_ring,
                     score: 1.0,
                     content: rec.content,
                     neighbors: Vec::new(),
@@ -4805,12 +4806,19 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                         self.config.max_memory_ops.saturating_sub(events.len() + 1);
                     let is_query = matches!(
                         &span.op,
-                        MemoryControlOp::Query(_) | MemoryControlOp::Count(_)
+                        MemoryControlOp::Query(_)
+                            | MemoryControlOp::Load(_)
+                            | MemoryControlOp::Count(_)
                     );
                     match &span.op {
                         MemoryControlOp::Query(q) => {
                             query_hops += 1;
                             if q.mode == QueryMode::AsOf || q.as_of.is_some() {
+                                saw_as_of_query = true;
+                            }
+                        }
+                        MemoryControlOp::Load(l) => {
+                            if l.as_of.is_some() {
                                 saw_as_of_query = true;
                             }
                         }
@@ -5295,6 +5303,30 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                         presentation_outcome.to_xml()
                                     }
                                 });
+                                (Some(out), xml)
+                            } else if let ProtocolOutcome::Load { ref hits, .. } = out {
+                                if !hits.is_empty() {
+                                    evidence_map.register_hits(hits);
+                                    let presented_ids: Vec<i64> =
+                                        hits.iter().map(|h| h.id).collect();
+                                    if let Err(e) =
+                                        self.store.touch_memory_stats_batch(&presented_ids, op_ts)
+                                    {
+                                        eprintln!(
+                                            "[mindfall] warning: touch_memory_stats_batch skipped: {e}"
+                                        );
+                                    }
+                                    if self.backend.supports_literal_hints() {
+                                        self.backend.set_literal_hints(
+                                            extract_authorized_literal_hints(&evidence_map),
+                                        );
+                                    }
+                                }
+                                let xml = if self.config.enable_ordinal_aliases {
+                                    out.to_xml_with_aliases(evidence_map.id_to_alias())
+                                } else {
+                                    out.to_xml()
+                                };
                                 (Some(out), xml)
                             } else {
                                 let xml = if self.config.enable_ordinal_aliases {
@@ -5963,7 +5995,7 @@ pub fn format_turn_provenance(out: &RuntimeTurnOutput) -> Option<String> {
             continue;
         };
         match outcome {
-            ProtocolOutcome::Query { hits, .. } => {
+            ProtocolOutcome::Query { hits, .. } | ProtocolOutcome::Load { hits, .. } => {
                 for h in hits {
                     retrieved_ids.insert(h.id);
                     for nb in &h.neighbors {
@@ -8215,9 +8247,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     let piece = self.backend.detokenize(token)?;
                     answer.push_str(&piece);
                     sampled_steps += 1;
-                    if answer.contains("<mem_query") {
+                    if answer.contains("<mem_query") || answer.contains("<mem_load") {
                         failure = Some(MindfallError::Validation(
-                            "model emitted <mem_query> during a hybrid-state turn: failing closed"
+                            "model emitted <mem_query>/<mem_load> during a hybrid-state turn: failing closed"
                                 .into(),
                         ));
                         break;

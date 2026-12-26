@@ -145,9 +145,9 @@ pub use memory_page::{
     dequantize_mongrel_kv_bytes_to_f32, extract_mem_chunk_byte_spans,
     invalidate_sync_report_kv_cache, parse_mongrel_kv_chunk_spans_csv,
     parse_mongrel_kv_chunk_spans_json, reconcile_store_kv_cache_invalidations, sha256_bytes_hex,
-    validate_mongrel_kv_chunk_id, validate_mongrel_kv_chunk_spans, CacheVerificationMode,
-    MemoryPageManifest, MemoryPageStore, MongrelKvAttnSculptConfig, MongrelKvAttnSculptRequest,
-    MongrelKvChunkSpan, PagePayload, PageTransport,
+    validate_mongrel_kv_chunk_id, validate_mongrel_kv_chunk_spans, validate_mongrel_kv_wire_finite,
+    CacheVerificationMode, MemoryPageManifest, MemoryPageStore, MongrelKvAttnSculptConfig,
+    MongrelKvAttnSculptRequest, MongrelKvChunkSpan, PagePayload, PagePrepareMode, PageTransport,
 };
 pub use multi_vec::{
     compare_single_vs_multi_vector, l2_normalize, maxsim_score, rank_multi_vector_pool,
@@ -164,9 +164,10 @@ pub use pipeline_scheduler::{
     OverlapTelemetry, PipelineScheduler, PrefetchTaskSpec, PrefetchTaskState,
 };
 pub use protocol::{
-    count_exact_atom_matches, exact_atom_matches_bytes, extract_exact_atoms, CountGroupBy,
-    CountUnit, ExactAtom, ExactQueryKind, MemCountOp, MemRetireOp, MemoryControlOp,
-    ProtocolContext, ProtocolExecutor, ProtocolOutcome, QueryMode,
+    apply_cmi_trust_ring_dominance, count_exact_atom_matches, exact_atom_matches_bytes,
+    extract_exact_atoms, CountGroupBy, CountUnit, ExactAtom, ExactQueryKind, LoadMode, MemCountOp,
+    MemLoadOp, MemRetireOp, MemoryControlOp, ProtocolContext, ProtocolExecutor, ProtocolOutcome,
+    QueryMode,
 };
 pub use recall_bridge::{
     execute_recall_bridge, DerivedReplicaWatermark, RecallBridgeHit, RecallBridgeRequest,
