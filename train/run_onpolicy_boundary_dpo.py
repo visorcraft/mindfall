@@ -259,6 +259,115 @@ def select_boundary_mining_examples(
     return selected, stats
 
 
+def is_long_code_anchor_example(
+    gold_answer: str,
+    *,
+    is_abstain: bool,
+    max_gold_words: int = 24,
+) -> bool:
+    """Identify long-code / diff / multi-sentence technical positive rows for Phase B CE + L_continue anchoring."""
+    if is_abstain:
+        return False
+    raw = str(gold_answer or "").strip()
+    if not raw:
+        return False
+    if "```" in raw or "\n@@ " in raw:
+        return True
+    thresh = max(1, int(max_gold_words))
+    return len(_norm_words(raw)) > thresh
+
+
+def _long_code_priority_key(answer: str) -> int:
+    """Higher score prioritizes genuine code diffs / fenced code / technical symbols."""
+    raw = str(answer or "")
+    if "```diff" in raw or "\n@@ " in raw:
+        return 3
+    if "```" in raw:
+        return 2
+    if _SYMBOL_RE.search(raw):
+        return 1
+    return 0
+
+
+def select_long_code_anchor_examples(
+    examples: Sequence[Dict[str, Any]],
+    *,
+    is_abstain_fn: Any,
+    target_count: int,
+    max_gold_words: int = 24,
+    rng: Optional[random.Random] = None,
+) -> List[Dict[str, Any]]:
+    """Select disjoint long-code / SWE / git / formal-paper positive rows preserving full original `answer`."""
+    n_want = int(target_count)
+    if n_want <= 0:
+        return []
+    r = rng if rng is not None else random.Random(42)
+    buckets: Dict[int, List[Dict[str, Any]]] = {3: [], 2: [], 1: [], 0: []}
+    for ex in examples:
+        raw_ans = str(ex.get("answer") or "").strip()
+        is_abs = bool(is_abstain_fn(ex))
+        if not is_long_code_anchor_example(raw_ans, is_abstain=is_abs, max_gold_words=max_gold_words):
+            continue
+        doc_raw = str(ex.get("doc_txt") or "")
+        q_raw = str(ex.get("question") or "").strip()
+        if not doc_raw or not q_raw:
+            continue
+        ex_copy = dict(ex)
+        ex_copy["answer"] = raw_ans  # preserve full original gold_answer with citations
+        buckets[_long_code_priority_key(raw_ans)].append(ex_copy)
+    ordered: List[Dict[str, Any]] = []
+    for prio in (3, 2, 1, 0):
+        r.shuffle(buckets[prio])
+        ordered.extend(buckets[prio])
+    return ordered[:n_want]
+
+
+def compute_long_code_anchor_target_count(n_dpo_pairs: int, ratio: float) -> int:
+    """Compute anchor count `k` so `k / (n_dpo_pairs + k) ≈ ratio` for `0 <= ratio < 1`."""
+    r = float(ratio)
+    if not math.isfinite(r) or r < 0.0 or r >= 1.0:
+        raise ValueError(f"--long-code-anchor-ratio must be in [0.0, 1.0) (got {ratio!r})")
+    if r == 0.0 or int(n_dpo_pairs) <= 0:
+        return 0
+    return max(1, int(round(float(n_dpo_pairs) * r / (1.0 - r))))
+
+
+def interleave_long_code_anchors(
+    dpo_pairs: Sequence[Dict[str, Any]],
+    anchor_records: Sequence[Dict[str, Any]],
+    *,
+    ratio: float,
+    rng: Optional[random.Random] = None,
+) -> List[Dict[str, Any]]:
+    """Interleave `long_code_anchor` records into DPO pairs deterministically at `ratio`."""
+    base = [dict(p) for p in dpo_pairs]
+    n_want = compute_long_code_anchor_target_count(len(base), ratio)
+    if n_want <= 0 or not anchor_records:
+        return base
+    r = rng if rng is not None else random.Random(42)
+    pool = [dict(a) for a in anchor_records]
+    r.shuffle(pool)
+    chosen = pool[:n_want]
+    # Evenly space anchors through the shuffled DPO pairs so every grad-accum step sees a balanced mix.
+    r.shuffle(base)
+    out: List[Dict[str, Any]] = []
+    total = len(base) + len(chosen)
+    d_idx = 0
+    a_idx = 0
+    for i in range(total):
+        want_a = int(round((i + 1) * len(chosen) / float(total)))
+        if a_idx < want_a and a_idx < len(chosen):
+            out.append(chosen[a_idx])
+            a_idx += 1
+        elif d_idx < len(base):
+            out.append(base[d_idx])
+            d_idx += 1
+        elif a_idx < len(chosen):
+            out.append(chosen[a_idx])
+            a_idx += 1
+    return out
+
+
 def _strip_citations(text: str) -> str:
     return re.sub(r"\s+", " ", _CITE_ID_RE.sub(" ", str(text or ""))).strip()
 
@@ -594,6 +703,63 @@ def compute_boundary_stop_continue_margin_loss(
     }
 
 
+def compute_long_code_continue_margin_loss(
+    torch_mod: Any,
+    logits: Any,
+    qa_ids: Sequence[int],
+    q_len: int,
+    eos_token_ids: Sequence[int],
+    *,
+    gamma: float = 1.0,
+    max_continue_positions: int = 16,
+) -> Tuple[Optional[Any], Dict[str, float]]:
+    """Interior-body-only `L_continue` (anti-premature-EOS) loss for `long_code_anchor` preservation:
+
+      `L_continue = mean(softplus(gamma + m))` across interior body tokens `[q_len-1 .. eos_pred_pos)`
+      where `m = LSE_{eos}(z) - LSE_{non_eos}(z)`.
+
+    Strictly omits `L_stop` so long multi-line code/diff answers are NEVER compressed toward short stops!
+    """
+    from train_approach2_mongrel_kv_lora import compute_w20_direct_eos_margin_loss
+
+    eos_pred_pos = len(qa_ids) - 2
+    cont_start = int(q_len) - 1
+    cont_end = min(eos_pred_pos, int(logits.shape[1]))
+    if cont_start < 0 or cont_end <= cont_start or int(max_continue_positions) <= 0:
+        return None, {"stop_loss": 0.0, "continue_loss": 0.0, "n_continue": 0.0}
+
+    n_int = cont_end - cont_start
+    cap = int(max_continue_positions)
+    if n_int <= cap:
+        positions = list(range(cont_start, cont_end))
+    else:
+        positions = [
+            cont_start + int(round(i * (n_int - 1) / float(max(1, cap - 1))))
+            for i in range(cap)
+        ]
+
+    cont_terms: List[Any] = []
+    for pos in positions:
+        cl, cv = compute_w20_direct_eos_margin_loss(
+            torch_mod,
+            logits[0, pos, :],
+            eos_token_ids,
+            should_stop=False,
+            gamma=float(gamma),
+        )
+        if cl is not None and cv is not None:
+            cont_terms.append(cl)
+    if not cont_terms:
+        return None, {"stop_loss": 0.0, "continue_loss": 0.0, "n_continue": 0.0}
+    cont_loss = torch_mod.stack(cont_terms).mean()
+    cont_val = float(cont_loss.detach().item())
+    return cont_loss, {
+        "stop_loss": 0.0,
+        "continue_loss": float(cont_val),
+        "n_continue": float(len(cont_terms)),
+    }
+
+
 def _forward_with_cached_pages(
     model: Any,
     controller: Any,
@@ -741,6 +907,12 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
     for p_str in list(args.train_data or []) + [args.cf_train_data, args.cf_bank_data, args.pairs_jsonl]:
         if p_str:
             assert_disjoint_train_path(p_str)
+    long_code_anchor_ratio = float(getattr(args, "long_code_anchor_ratio", 0.0))
+    if not math.isfinite(long_code_anchor_ratio) or long_code_anchor_ratio < 0.0 or long_code_anchor_ratio >= 1.0:
+        raise ValueError(f"--long-code-anchor-ratio must be in [0.0, 1.0) (got {long_code_anchor_ratio!r})")
+    long_code_anti_eos_weight = float(getattr(args, "long_code_anti_eos_weight", 0.20))
+    if not math.isfinite(long_code_anti_eos_weight) or long_code_anti_eos_weight < 0.0:
+        raise ValueError(f"--long-code-anti-eos-weight must be finite >= 0 (got {long_code_anti_eos_weight!r})")
     if not args.train_data and not args.pairs_jsonl:
         raise ValueError("Specify --train-data (Phase A+B) or an existing --pairs-jsonl (Phase B)")
     if not args.init_adapter:
@@ -866,6 +1038,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
         pair_counts: Counter = Counter()
         allowed_kinds = parse_allowed_pair_kinds(str(getattr(args, "allowed_pair_kinds", "boundary_verbose,abstention_anchor")))
         allow_longer_y_pos = bool(getattr(args, "allow_longer_y_pos", False))
+        raw_train_examples: Optional[List[Dict[str, Any]]] = None
 
         # Phase A: Mine live on-policy quantized MongrelKV rollouts (pure weights, p10b OFF!)
         if pairs_path.is_file() and not bool(args.remine):
@@ -874,6 +1047,13 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                 if ln.strip():
                     rec = json.loads(ln)
                     pkind = str(rec.get("pair_kind") or "unknown")
+                    if pkind == "long_code_anchor":
+                        if long_code_anchor_ratio > 0.0 and str(rec.get("y_pos") or "").strip():
+                            pairs.append(rec)
+                            pair_counts[pkind] += 1
+                        else:
+                            dropped_cached += 1
+                        continue
                     if pkind not in allowed_kinds:
                         dropped_cached += 1
                         continue
@@ -892,7 +1072,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                 flush=True,
             )
         else:
-            examples = build_mongrel_kv_sft_examples(
+            raw_train_examples = build_mongrel_kv_sft_examples(
                 sft_paths=[Path(p) for p in args.train_data],
                 cf_train_path=Path(args.cf_train_data) if args.cf_train_data else None,
                 cf_bank_path=Path(args.cf_bank_data) if args.cf_bank_data else None,
@@ -904,7 +1084,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
             max_gold_words = int(getattr(args, "max_gold_words", 24))
             prefer_concise_sft = bool(getattr(args, "prefer_concise_sft", True))
             eligible_examples, sel_stats = select_boundary_mining_examples(
-                examples,
+                raw_train_examples,
                 is_abstain_fn=_is_abstention_example,
                 mine_examples=int(args.mine_examples),
                 max_gold_words=max_gold_words,
@@ -999,12 +1179,101 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                         )
             print(f"[boundary-dpo] Phase A complete: {len(pairs)} pairs ({dict(pair_counts)})", flush=True)
 
+        # Optional long-code / SWE / git / formal-paper CE + L_continue preservation anchors (#829).
+        if long_code_anchor_ratio > 0.0:
+            existing_anchors = [r for r in pairs if str(r.get("pair_kind")) == "long_code_anchor"]
+            dpo_only_pairs = [r for r in pairs if str(r.get("pair_kind")) != "long_code_anchor"]
+            if not dpo_only_pairs:
+                raise RuntimeError("No DPO preference pairs available to interleave with long_code_anchor rows")
+            n_target_anchors = compute_long_code_anchor_target_count(len(dpo_only_pairs), long_code_anchor_ratio)
+            if len(existing_anchors) < n_target_anchors:
+                if raw_train_examples is None:
+                    if not args.train_data:
+                        raise ValueError(
+                            "--long-code-anchor-ratio > 0 requires --train-data (strictly disjoint train SFT) "
+                            "when cached --pairs-jsonl does not already contain long_code_anchor records"
+                        )
+                    raw_train_examples = build_mongrel_kv_sft_examples(
+                        sft_paths=[Path(p) for p in args.train_data],
+                        cf_train_path=None,
+                        cf_bank_path=None,
+                        concise_answer_targets=False,
+                        max_examples=None,
+                        seed=int(args.seed),
+                    )
+                max_gold_words_lc = int(getattr(args, "max_gold_words", 24))
+                # Oversample candidates 3x to account for doc/QA token length filtering.
+                cand_anchors = select_long_code_anchor_examples(
+                    raw_train_examples,
+                    is_abstain_fn=_is_abstention_example,
+                    target_count=(n_target_anchors - len(existing_anchors)) * 3,
+                    max_gold_words=max_gold_words_lc,
+                    rng=rng,
+                )
+                max_lc_qa = max(int(args.max_qa_tokens), int(getattr(args, "max_long_anchor_qa_tokens", 1024)))
+                new_anchors: List[Dict[str, Any]] = []
+                for a_idx, ex_lc in enumerate(cand_anchors):
+                    if len(existing_anchors) + len(new_anchors) >= n_target_anchors:
+                        break
+                    doc_raw = str(ex_lc.get("doc_txt") or "")
+                    ans_full = str(ex_lc.get("answer") or "").strip()
+                    if not doc_raw or not ans_full:
+                        continue
+                    safe_doc = _pack_doc_txt_safely(
+                        tokenizer,
+                        doc_raw,
+                        int(args.max_doc_tokens),
+                        answer=ans_full,
+                        use_eval_packer=True,
+                        question=str(ex_lc.get("question") or ""),
+                    )
+                    if not safe_doc:
+                        continue
+                    safe_doc, _did_reorder = apply_pack_order_to_doc(
+                        safe_doc, str(args.pack_order), rng=rng
+                    )
+                    d_ids_lc, q_ids_lc = build_paired_chat_token_ids(tokenizer, safe_doc, str(ex_lc["question"]))
+                    pos_ids_lc = list(tokenizer(ans_full, add_special_tokens=False).input_ids) + [int(eos_ids[0])]
+                    if not d_ids_lc or not q_ids_lc or (len(q_ids_lc) + len(pos_ids_lc)) > max_lc_qa:
+                        continue
+                    new_anchors.append(
+                        {
+                            "idx": -1 - a_idx,
+                            "pair_kind": "long_code_anchor",
+                            "question": str(ex_lc["question"]),
+                            "safe_doc": safe_doc,
+                            "is_abstain": False,
+                            "temperature": 0.0,
+                            "y_pos": ans_full,
+                            "y_neg": "",
+                            "extra_words": 0,
+                            "contains_gold": True,
+                            "grounded_cite": True,
+                            "symbols_ok": True,
+                        }
+                    )
+                all_anchors = existing_anchors + new_anchors
+            else:
+                all_anchors = existing_anchors
+            pairs = interleave_long_code_anchors(
+                dpo_only_pairs,
+                all_anchors,
+                ratio=long_code_anchor_ratio,
+                rng=rng,
+            )
+            pair_counts = Counter(str(r.get("pair_kind") or "unknown") for r in pairs)
+            print(
+                f"[boundary-dpo] Interleaved long_code_anchor rows (ratio={long_code_anchor_ratio:.2f}): "
+                f"total={len(pairs)} counts={dict(pair_counts)}",
+                flush=True,
+            )
+
         if not pairs:
             raise RuntimeError("Phase A mined 0 preference pairs; check training data or verifier settings")
         n_reversed = sum(
             1
             for _pr in pairs
-            if str(_pr.get("pair_kind")) != "abstention_anchor"
+            if str(_pr.get("pair_kind")) not in ("abstention_anchor", "long_code_anchor")
             and len(_norm_words(str(_pr.get("y_pos") or ""))) > len(_norm_words(str(_pr.get("y_neg") or "")))
         )
         print(
@@ -1022,7 +1291,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
         if bool(args.mine_only):
             return {"mode": "mine_only", "pairs_path": str(pairs_path), "n_pairs": len(pairs), "pair_counts": dict(pair_counts)}
 
-        # Phase B: Ref-anchored beta-DPO + Direct Stop-vs-Continue EOS Margin + CE/KL preservation
+        # Phase B: Ref-anchored beta-DPO + Direct Stop-vs-Continue EOS Margin + CE/KL (+ long_code_anchor CE + L_continue!)
         peft_model.set_adapter("default")
         peft_model.train()
         named_trainable = [(n, p) for n, p in peft_model.named_parameters() if p.requires_grad]
@@ -1044,29 +1313,105 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
         max_steps = int(args.max_steps)
         grad_accum = max(1, int(args.grad_accum_steps))
         eos_primary = int(eos_ids[0])
+        max_lc_qa_cap = max(int(args.max_qa_tokens), int(getattr(args, "max_long_anchor_qa_tokens", 1024)))
         t0 = time.time()
         step_metrics: List[Dict[str, float]] = []
         cursor = 0
-        rng.shuffle(pairs)
+        if long_code_anchor_ratio <= 0.0:
+            rng.shuffle(pairs)
 
         for step in range(1, max_steps + 1):
             peft_model.set_adapter("default")
             optimizer.zero_grad()
             valid_mb = 0
+            dpo_mb = 0
+            anchor_mb = 0
             acc_loss = 0.0
             acc_dpo = 0.0
             acc_eos = 0.0
             acc_pref = 0.0
             for _mb in range(grad_accum):
                 if cursor >= len(pairs):
-                    rng.shuffle(pairs)
+                    if long_code_anchor_ratio > 0.0:
+                        dpo_sub = [p for p in pairs if str(p.get("pair_kind")) != "long_code_anchor"]
+                        anc_sub = [p for p in pairs if str(p.get("pair_kind")) == "long_code_anchor"]
+                        pairs = interleave_long_code_anchors(
+                            dpo_sub, anc_sub, ratio=long_code_anchor_ratio, rng=rng
+                        )
+                    else:
+                        rng.shuffle(pairs)
                     cursor = 0
                 rec = pairs[cursor]
                 cursor += 1
+                is_long_anchor = str(rec.get("pair_kind")) == "long_code_anchor"
                 d_ids, q_ids = build_paired_chat_token_ids(tokenizer, rec["safe_doc"], rec["question"])
                 pos_ids = list(tokenizer(rec["y_pos"], add_special_tokens=False).input_ids) + [eos_primary]
-                neg_ids = list(tokenizer(rec["y_neg"], add_special_tokens=False).input_ids) + [eos_primary]
                 qa_pos = q_ids + pos_ids
+
+                if is_long_anchor:
+                    # Long-code preservation anchor: ONLY y_pos supervised CE + ref-KL + interior-body L_continue!
+                    # Strictly ZERO DPO loss and ZERO L_stop push!
+                    if not d_ids or len(qa_pos) > max_lc_qa_cap:
+                        continue
+                    ref_pos_logits = None
+                    if float(args.ref_kl_weight) > 0.0:
+                        peft_model.set_adapter("ref")
+                        peft_model.eval()
+                        with torch.no_grad():
+                            ref_pages_raw, _ = extract_doc_kv_pages_from_ids(
+                                peft_model, controller, d_ids, str(device), scope_layers
+                            )
+                            ref_pages_q = quantize_pages_per_layer(
+                                ref_pages_raw, scope_layers, default_bits=8, layer_bits_override=q_layer_bits
+                            )
+                            ref_pos_logits = _forward_with_cached_pages(
+                                peft_model, controller, ref_pages_q, scope_layers, qa_pos, len(d_ids), device, torch
+                            )
+                    peft_model.set_adapter("default")
+                    peft_model.eval()
+                    with torch.no_grad():
+                        pi_pages_raw, _ = extract_doc_kv_pages_from_ids(
+                            peft_model, controller, d_ids, str(device), scope_layers
+                        )
+                        pi_pages_q = quantize_pages_per_layer(
+                            pi_pages_raw, scope_layers, default_bits=8, layer_bits_override=q_layer_bits
+                        )
+                    peft_model.train()
+                    pi_pos_logits = _forward_with_cached_pages(
+                        peft_model, controller, pi_pages_q, scope_layers, qa_pos, len(d_ids), device, torch
+                    )
+                    pi_lp_pos, n_pos = compute_sequence_logp(torch, pi_pos_logits, qa_pos, len(q_ids))
+                    if pi_lp_pos is None or n_pos == 0:
+                        continue
+                    ce_loss = -pi_lp_pos / float(n_pos)
+                    cont_loss, _cont_st = compute_long_code_continue_margin_loss(
+                        torch,
+                        pi_pos_logits,
+                        qa_pos,
+                        len(q_ids),
+                        eos_ids,
+                        gamma=float(args.eos_margin_gamma),
+                    )
+                    loss = float(args.ce_weight) * ce_loss
+                    if cont_loss is not None and long_code_anti_eos_weight > 0.0:
+                        loss = loss + long_code_anti_eos_weight * cont_loss
+                    if float(args.ref_kl_weight) > 0.0 and ref_pos_logits is not None:
+                        st_p = len(q_ids) - 1
+                        en_p = min(len(qa_pos) - 1, int(pi_pos_logits.shape[1]), int(ref_pos_logits.shape[1]))
+                        if en_p > st_p:
+                            s_lp = F.log_softmax(pi_pos_logits[0, st_p:en_p, :].float(), dim=-1)
+                            r_p = F.softmax(ref_pos_logits[0, st_p:en_p, :].detach().float(), dim=-1)
+                            kl_ref = F.kl_div(s_lp, r_p, reduction="none").sum(dim=-1).mean()
+                            loss = loss + float(args.ref_kl_weight) * kl_ref
+
+                    (loss / float(grad_accum)).backward()
+                    valid_mb += 1
+                    anchor_mb += 1
+                    acc_loss += float(loss.detach().item())
+                    acc_eos += float(cont_loss.detach().item()) if cont_loss is not None else 0.0
+                    continue
+
+                neg_ids = list(tokenizer(rec["y_neg"], add_special_tokens=False).input_ids) + [eos_primary]
                 qa_neg = q_ids + neg_ids
                 if not d_ids or len(qa_pos) > int(args.max_qa_tokens) or len(qa_neg) > int(args.max_qa_tokens):
                     continue
@@ -1142,6 +1487,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
 
                 (loss / float(grad_accum)).backward()
                 valid_mb += 1
+                dpo_mb += 1
                 acc_loss += float(loss.detach().item())
                 acc_dpo += float(dpo_loss.detach().item())
                 acc_eos += float(eos_loss.detach().item()) if eos_loss is not None else 0.0
@@ -1157,16 +1503,17 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
             rec_s = {
                 "step": step,
                 "loss": round(acc_loss / float(valid_mb), 4),
-                "dpo": round(acc_dpo / float(valid_mb), 4),
+                "dpo": round(acc_dpo / float(max(1, dpo_mb)), 4) if dpo_mb > 0 else 0.0,
                 "eos": round(acc_eos / float(valid_mb), 4),
-                "pref_acc": round(acc_pref / float(valid_mb), 4),
+                "pref_acc": round(acc_pref / float(max(1, dpo_mb)), 4) if dpo_mb > 0 else 0.0,
+                "anchor_mb": anchor_mb,
             }
             step_metrics.append(rec_s)
             if step % max(1, int(args.log_steps)) == 0 or step == 1 or step == max_steps:
                 print(
                     f"[boundary-dpo] step {step}/{max_steps} loss={rec_s['loss']:.4f} "
                     f"dpo={rec_s['dpo']:.4f} eos={rec_s['eos']:.4f} pref_acc={rec_s['pref_acc']:.3f} "
-                    f"elapsed={time.time() - t0:.1f}s",
+                    f"anchors={anchor_mb}/{valid_mb} elapsed={time.time() - t0:.1f}s",
                     flush=True,
                 )
             if int(args.save_steps) > 0 and step % int(args.save_steps) == 0 and step < max_steps:
@@ -1255,6 +1602,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--eos-margin-gamma", type=float, default=1.0)
     p.add_argument("--dpo-weight", type=float, default=0.10)
     p.add_argument("--ref-kl-weight", type=float, default=0.05)
+    p.add_argument(
+        "--long-code-anchor-ratio",
+        type=float,
+        default=0.0,
+        help="Opt-in fraction in [0, 1) of Phase B items drawn from disjoint long-code/SWE/git/formal-paper CE + L_continue anchors (default 0.0)",
+    )
+    p.add_argument(
+        "--long-code-anti-eos-weight",
+        type=float,
+        default=0.20,
+        help="Interior-body L_continue (anti-premature-EOS) weight on long_code_anchor rows (default 0.20)",
+    )
+    p.add_argument(
+        "--max-long-anchor-qa-tokens",
+        type=int,
+        default=1024,
+        help="Max QA token length for long_code_anchor rows (default 1024)",
+    )
     p.add_argument("--lr", type=float, default=2e-6)
     p.add_argument("--global-attn-lr-mult", type=float, default=10.0)
     p.add_argument("--l23-kv-lr-scale", type=float, default=0.25)

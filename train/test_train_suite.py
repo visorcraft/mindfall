@@ -23128,10 +23128,100 @@ class TestBatch3KnockoutLeversPureStdlib(unittest.TestCase):
         self.assertEqual(args.allowed_pair_kinds, "boundary_verbose,abstention_anchor")
         self.assertFalse(args.allow_longer_y_pos)
         self.assertTrue(args.prefer_concise_sft)
+        self.assertEqual(args.long_code_anchor_ratio, 0.0)
+        self.assertAlmostEqual(args.long_code_anti_eos_weight, 0.20)
+        self.assertEqual(args.max_long_anchor_qa_tokens, 1024)
         self.assertEqual(bdpo.parse_allowed_pair_kinds(args.allowed_pair_kinds), {"boundary_verbose", "abstention_anchor"})
-        args_no_pref = bdpo.build_arg_parser().parse_args(["--output-dir", "/tmp/bdpo_out", "--no-prefer-concise-sft", "--allowed-pair-kinds", "all"])
+        args_no_pref = bdpo.build_arg_parser().parse_args(["--output-dir", "/tmp/bdpo_out", "--no-prefer-concise-sft", "--allowed-pair-kinds", "all", "--long-code-anchor-ratio", "0.30", "--long-code-anti-eos-weight", "0.25"])
         self.assertFalse(args_no_pref.prefer_concise_sft)
+        self.assertAlmostEqual(args_no_pref.long_code_anchor_ratio, 0.30)
+        self.assertAlmostEqual(args_no_pref.long_code_anti_eos_weight, 0.25)
         self.assertEqual(bdpo.parse_allowed_pair_kinds(args_no_pref.allowed_pair_kinds), set(bdpo.ALL_PAIR_KINDS))
+
+        # #829 long-code anchor selection, interleaving ratio, L_continue-only (zero L_stop / zero DPO), and fail-closed guards!
+        diff_ans = "[mem:44] Apply targeted fix in `src/kv.rs`:\n```diff\n-old_val\n+new_val\n```\nVerified in reconcile_kv_cache."
+        long_prose = "[mem:55] " + " ".join(f"word{i}" for i in range(30))
+        short_ans = "[mem:12] Oslo"
+        self.assertTrue(bdpo.is_long_code_anchor_example(diff_ans, is_abstain=False, max_gold_words=24))
+        self.assertTrue(bdpo.is_long_code_anchor_example(long_prose, is_abstain=False, max_gold_words=24))
+        self.assertFalse(bdpo.is_long_code_anchor_example(short_ans, is_abstain=False, max_gold_words=24))
+        self.assertFalse(bdpo.is_long_code_anchor_example(diff_ans, is_abstain=True, max_gold_words=24))
+
+        chosen_lc = bdpo.select_long_code_anchor_examples(
+            [
+                {"question": "q_short", "doc_txt": "[mem:12] Oslo", "answer": short_ans},
+                {"question": "q_prose", "doc_txt": "[mem:55] prose", "answer": long_prose},
+                {"question": "q_diff", "doc_txt": "[mem:44] code", "answer": diff_ans},
+                {"question": "q_abs", "doc_txt": "[mem:99] empty", "answer": diff_ans, "is_abstention": True},
+            ],
+            is_abstain_fn=lambda r: bool(r.get("is_abstention")),
+            target_count=1,
+            max_gold_words=24,
+        )
+        self.assertEqual(len(chosen_lc), 1)
+        self.assertEqual(chosen_lc[0]["question"], "q_diff")
+        self.assertEqual(chosen_lc[0]["answer"], diff_ans)  # preserves full original gold_answer with citations!
+
+        self.assertEqual(bdpo.compute_long_code_anchor_target_count(70, 0.30), 30)
+        self.assertEqual(bdpo.compute_long_code_anchor_target_count(70, 0.0), 0)
+        with self.assertRaises(ValueError):
+            bdpo.compute_long_code_anchor_target_count(70, 1.0)
+        with self.assertRaises(ValueError):
+            bdpo.compute_long_code_anchor_target_count(70, -0.1)
+
+        dpo_7 = [{"pair_kind": "boundary_verbose", "y_pos": f"[mem:{i}] A", "y_neg": f"Long answer {i}"} for i in range(7)]
+        anc_5 = [{"pair_kind": "long_code_anchor", "y_pos": diff_ans, "y_neg": ""} for _ in range(5)]
+        mixed = bdpo.interleave_long_code_anchors(dpo_7, anc_5, ratio=0.30)
+        self.assertEqual(len(mixed), 10)
+        self.assertEqual(sum(1 for x in mixed if x["pair_kind"] == "long_code_anchor"), 3)
+        self.assertEqual(sum(1 for x in mixed if x["pair_kind"] == "boundary_verbose"), 7)
+        self.assertTrue(all(x["y_neg"] == "" for x in mixed if x["pair_kind"] == "long_code_anchor"))
+
+        # Verify compute_long_code_continue_margin_loss calls should_stop=False ONLY on interior positions < eos_pred_pos!
+        import types as _types
+        import unittest.mock as _mock
+        called_positions = []
+        class _LcSc:
+            def __init__(self, v):
+                self.v = float(v)
+            def detach(self):
+                return self
+            def item(self):
+                return self.v
+        def _fake_eos_margin(torch_mod, logits_1d, eos_token_ids, *, should_stop=True, gamma=1.0):
+            called_positions.append((logits_1d, bool(should_stop), float(gamma)))
+            val = 0.25 + 0.1 * float(logits_1d)
+            return _LcSc(val), val
+        class _FakeLogits:
+            shape = (1, 8, 4)
+            def __getitem__(self, key):
+                return key[1]  # returns token position index
+        class _FakeTorchStack:
+            @staticmethod
+            def stack(xs):
+                class _Arr:
+                    def mean(self_inner):
+                        return _LcSc(sum(x.v for x in xs) / float(len(xs)))
+                return _Arr()
+        # q_len=3, qa_ids len=8 (prompt [0,1,2], body [3,4,5,6], eos at 7 -> eos_pred_pos=6, interior [2,3,4,5])
+        fake_lora_mod = _types.SimpleNamespace(compute_w20_direct_eos_margin_loss=_fake_eos_margin)
+        with _mock.patch.dict(sys.modules, {"train_approach2_mongrel_kv_lora": fake_lora_mod}):
+            lc_loss, lc_st = bdpo.compute_long_code_continue_margin_loss(
+                _FakeTorchStack, _FakeLogits(), [10, 11, 12, 20, 21, 22, 23, 1], 3, [1], gamma=1.0
+            )
+        self.assertIsNotNone(lc_loss)
+        self.assertEqual(lc_st["stop_loss"], 0.0)
+        self.assertEqual(int(lc_st["n_continue"]), 4)
+        self.assertEqual([p for p, _, _ in called_positions], [2, 3, 4, 5])
+        self.assertTrue(all(ss is False for _, ss, _ in called_positions))
+        self.assertNotIn(6, [p for p, _, _ in called_positions])  # eos_pred_pos NEVER gets L_stop!
+
+        # Verify --long-code-anchor-ratio >= 1.0 fails closed at runtime AND eval-contaminated train-data still fails closed!
+        bad_ratio_args = bdpo.build_arg_parser().parse_args(
+            ["--output-dir", "/tmp/bdpo_bad2", "--init-adapter", "/tmp/adp", "--train-data", "/tmp/sft_train.jsonl", "--long-code-anchor-ratio", "1.0"]
+        )
+        with self.assertRaises(ValueError):
+            bdpo.run_onpolicy_boundary_dpo(bad_ratio_args)
 
         import math as _m
         class _Sc:
@@ -23236,6 +23326,8 @@ class TestBatch3KnockoutLeversPureStdlib(unittest.TestCase):
         self.assertIn("args.pairs_jsonl", src_bdpo)
         self.assertIn("select_boundary_mining_examples", src_bdpo)
         self.assertIn("parse_allowed_pair_kinds", src_bdpo)
+        self.assertIn("compute_long_code_continue_margin_loss", src_bdpo)
+        self.assertIn("interleave_long_code_anchors", src_bdpo)
         self.assertNotIn("set_inject_kv", src_bdpo)
         self.assertNotIn("_reorder_doc_mem_blocks", src_bdpo)
         self.assertNotIn("load_sft_examples", src_bdpo)
