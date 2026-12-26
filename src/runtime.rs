@@ -3529,6 +3529,118 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         self
     }
 
+    fn verify_runtime_branch_tenant(
+        &self,
+        scope: &crate::memory_page::BranchAuthScope,
+    ) -> Result<()> {
+        if self.config.tenant_id <= 0 {
+            return Err(MindfallError::Authorization(format!(
+                "runtime tenant_id ({}) must be > 0 for hybrid branch operations",
+                self.config.tenant_id
+            )));
+        }
+        if scope.tenant_id != self.config.tenant_id {
+            return Err(MindfallError::Authorization(format!(
+                "branch scope tenant {} != runtime tenant {}",
+                scope.tenant_id, self.config.tenant_id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Fork a single-level transactional `S_main_pre` hybrid-state branch bookmark on the
+    /// attached `MongrelKvPageSession` (`arXiv:2612.12493`). Fails closed if no session is
+    /// attached, if a branch is already active, or if tenant/scope authorization fails.
+    pub fn fork_hybrid_branch(
+        &mut self,
+        main_pre_state_ref: impl Into<String>,
+        main_pre_state_sha256: impl Into<String>,
+        state_bytes: usize,
+        scope: crate::memory_page::BranchAuthScope,
+    ) -> Result<crate::memory_page::BranchCheckpointHandle> {
+        self.verify_runtime_branch_tenant(&scope)?;
+        let session_arc = self.kv_page_session.as_ref().ok_or_else(|| {
+            MindfallError::Runtime("fork_hybrid_branch requires an attached kv_page_session".into())
+        })?;
+        let mut sess = session_arc
+            .lock()
+            .map_err(|_| MindfallError::Runtime("kv_page_session mutex poisoned".into()))?;
+        sess.fork_hybrid_branch(
+            main_pre_state_ref,
+            main_pre_state_sha256,
+            state_bytes,
+            scope,
+        )
+    }
+
+    /// Close and rewind the active hybrid-state branch on the attached `MongrelKvPageSession`,
+    /// enforcing runtime tenant isolation and mandatory Stage-0 observation masking before
+    /// main-thread state ingestion.
+    pub fn close_and_rewind_hybrid_branch(
+        &mut self,
+        branch_id: u64,
+        req_scope: &crate::memory_page::BranchAuthScope,
+        stage0_summary: crate::memory_page::Stage0MaskedBranchSummary,
+    ) -> Result<crate::memory_page::BranchCheckpointHandle> {
+        self.verify_runtime_branch_tenant(req_scope)?;
+        let session_arc = self.kv_page_session.as_ref().ok_or_else(|| {
+            MindfallError::Runtime(
+                "close_and_rewind_hybrid_branch requires an attached kv_page_session".into(),
+            )
+        })?;
+        let mut sess = session_arc
+            .lock()
+            .map_err(|_| MindfallError::Runtime("kv_page_session mutex poisoned".into()))?;
+        sess.close_and_rewind_hybrid_branch(branch_id, req_scope, stage0_summary)
+    }
+
+    /// Re-verify runtime tenant isolation and branch authorization scope and return a cloned
+    /// `S_main_pre` branch bookmark handle.
+    pub fn restore_hybrid_branch_bookmark(
+        &self,
+        branch_id: u64,
+        req_scope: &crate::memory_page::BranchAuthScope,
+    ) -> Result<crate::memory_page::BranchCheckpointHandle> {
+        self.verify_runtime_branch_tenant(req_scope)?;
+        let session_arc = self.kv_page_session.as_ref().ok_or_else(|| {
+            MindfallError::Runtime(
+                "restore_hybrid_branch_bookmark requires an attached kv_page_session".into(),
+            )
+        })?;
+        let sess = session_arc
+            .lock()
+            .map_err(|_| MindfallError::Runtime("kv_page_session mutex poisoned".into()))?;
+        sess.restore_hybrid_branch_bookmark(branch_id, req_scope)
+            .cloned()
+    }
+
+    /// Abort an active hybrid-state branch on the attached `MongrelKvPageSession` (enforcing
+    /// runtime tenant isolation).
+    pub fn abort_hybrid_branch(
+        &mut self,
+        branch_id: u64,
+        req_scope: &crate::memory_page::BranchAuthScope,
+    ) -> Result<()> {
+        self.verify_runtime_branch_tenant(req_scope)?;
+        let session_arc = self.kv_page_session.as_ref().ok_or_else(|| {
+            MindfallError::Runtime(
+                "abort_hybrid_branch requires an attached kv_page_session".into(),
+            )
+        })?;
+        let mut sess = session_arc
+            .lock()
+            .map_err(|_| MindfallError::Runtime("kv_page_session mutex poisoned".into()))?;
+        sess.abort_hybrid_branch(branch_id, req_scope)
+    }
+
+    fn advance_session_hybrid_branch_turn(&self) {
+        if let Some(ref session_arc) = self.kv_page_session {
+            if let Ok(mut sess) = session_arc.lock() {
+                let _ = sess.advance_hybrid_branch_turn();
+            }
+        }
+    }
+
     /// Attach an optional `MemoryPageStore` for automatic fail-closed `MongrelKV` v2 page
     /// resolution in `run_turn` when no explicit `PreparedKvPage` is passed.
     pub fn with_kv_page_store(
@@ -5518,6 +5630,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             .last_finish_reason()
             .unwrap_or("stop")
             .to_string();
+        self.advance_session_hybrid_branch_turn();
         Ok(RuntimeTurnOutput {
             full_transcript,
             final_answer,
@@ -8278,6 +8391,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             .map(|(_, completion)| completion)
             .unwrap_or(sampled_steps);
 
+        self.advance_session_hybrid_branch_turn();
         Ok(RuntimeTurnOutput {
             full_transcript: answer.clone(),
             final_answer: sanitize_final_answer(&answer),

@@ -3950,6 +3950,21 @@ impl MemoryPageStore {
 pub const PREFIX_KV_INDEX_FILENAME: &str = "_mindfall_prefix_kv_index.json";
 const PREFIX_KV_INDEX_VERSION: u32 = 1;
 
+/// Cache invalidation class for cached prefix pages (`arXiv:2612.12493`).
+///
+/// - `PersistentWorkspace` (`r`): derived from mutable repository/workspace files;
+///   invalidated immediately whenever `invalidate_repo` runs on workspace edits.
+/// - `EphemeralObservation` (`s`/`t`/`x`): derived from immutable bi-temporal search,
+///   test, or command execution snapshots; preserved across routine workspace repo edits
+///   and evicted only by explicit tenant/policy/memory-revision revocation or `invalidate_repo_all`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PrefixObservationClass {
+    #[default]
+    PersistentWorkspace,
+    EphemeralObservation,
+}
+
 /// One exact-prefix entry mapping a canonical `MongrelKvPrefixKeyInput` SHA-256 hex digest
 /// to an immutable `MemoryPageStore` `page_ref`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3966,6 +3981,8 @@ pub struct PrefixKvCacheEntry {
     pub inserted_seq: u64,
     pub last_hit_seq: u64,
     pub hit_count: u64,
+    #[serde(default)]
+    pub observation_class: PrefixObservationClass,
 }
 
 /// Snapshot of hit/miss/invalidation counters for `PrefixKvCacheIndex`.
@@ -4049,15 +4066,37 @@ impl PrefixKvCacheIndex {
         input.compute_hex()
     }
 
-    /// Insert or replace an exact-prefix cache entry, optionally admitting it into
-    /// `WorkingSetController`. Fails closed without mutating the index if validation
-    /// (`tenant_id <= 0`, unsafe `page_ref`) or working-set admission fails.
+    /// Insert or replace an exact-prefix cache entry as `PersistentWorkspace`, optionally
+    /// admitting it into `WorkingSetController`. Fails closed without mutating the index if
+    /// validation (`tenant_id <= 0`, unsafe `page_ref`) or working-set admission fails.
     pub fn insert(
         &mut self,
         input: &MongrelKvPrefixKeyInput,
         page_ref: impl Into<String>,
         blob_bytes: usize,
         n_tokens: u32,
+        working_set: Option<&mut WorkingSetController>,
+    ) -> Result<String> {
+        self.insert_with_class(
+            input,
+            page_ref,
+            blob_bytes,
+            n_tokens,
+            PrefixObservationClass::PersistentWorkspace,
+            working_set,
+        )
+    }
+
+    /// Insert or replace an exact-prefix cache entry with an explicit `PrefixObservationClass`
+    /// (`PersistentWorkspace` vs. `EphemeralObservation`), optionally admitting it into
+    /// `WorkingSetController`.
+    pub fn insert_with_class(
+        &mut self,
+        input: &MongrelKvPrefixKeyInput,
+        page_ref: impl Into<String>,
+        blob_bytes: usize,
+        n_tokens: u32,
+        observation_class: PrefixObservationClass,
         working_set: Option<&mut WorkingSetController>,
     ) -> Result<String> {
         let tenant_u64 = validate_positive_tenant_id(input.tenant_id)?;
@@ -4089,9 +4128,23 @@ impl PrefixKvCacheIndex {
                 inserted_seq: seq,
                 last_hit_seq: seq,
                 hit_count: 0,
+                observation_class,
             },
         );
         Ok(prefix_key)
+    }
+
+    /// Update the `PrefixObservationClass` of an existing resident entry (fails closed if absent).
+    pub fn set_observation_class(
+        &mut self,
+        prefix_key: &str,
+        observation_class: PrefixObservationClass,
+    ) -> Result<()> {
+        let entry = self.state.entries.get_mut(prefix_key).ok_or_else(|| {
+            MindfallError::Protocol(format!("prefix_key not found in index: {prefix_key}"))
+        })?;
+        entry.observation_class = observation_class;
+        Ok(())
     }
 
     /// Look up the cached `page_ref` for `input`, updating hit/miss counters and
@@ -4178,20 +4231,23 @@ impl PrefixKvCacheIndex {
         Ok(removed)
     }
 
-    /// Immediately invalidate all entries scoped to `(tenant_id, repo_id)`.
+    /// Immediately invalidate all `PersistentWorkspace` entries scoped to `(tenant_id, repo_id)`,
+    /// preserving immutable `EphemeralObservation` snapshots (`arXiv:2612.12493`).
     pub fn invalidate_repo(&mut self, tenant_id: i64, repo_id: i64) -> usize {
         if tenant_id <= 0 {
             return 0;
         }
         self.evict_matching_entries("invalidate_repo", None, |e| {
-            e.tenant_id == tenant_id && e.repo_id == repo_id
+            e.tenant_id == tenant_id
+                && e.repo_id == repo_id
+                && e.observation_class == PrefixObservationClass::PersistentWorkspace
         })
         .unwrap_or(0)
     }
 
-    /// Immediately invalidate all entries scoped to `(tenant_id, repo_id)` and eagerly
-    /// evict their `WorkingSetController` entries (fails closed on `tenant_id <= 0` or
-    /// pinned entries).
+    /// Immediately invalidate all `PersistentWorkspace` entries scoped to `(tenant_id, repo_id)`
+    /// and eagerly evict their `WorkingSetController` entries (preserving `EphemeralObservation`
+    /// snapshots; fails closed on `tenant_id <= 0` or pinned persistent entries).
     pub fn invalidate_repo_with_working_set(
         &mut self,
         tenant_id: i64,
@@ -4200,6 +4256,34 @@ impl PrefixKvCacheIndex {
     ) -> Result<usize> {
         validate_positive_tenant_id(tenant_id)?;
         self.evict_matching_entries("invalidate_repo", working_set, |e| {
+            e.tenant_id == tenant_id
+                && e.repo_id == repo_id
+                && e.observation_class == PrefixObservationClass::PersistentWorkspace
+        })
+    }
+
+    /// Hard-purge ALL entries (both `PersistentWorkspace` and `EphemeralObservation`) scoped
+    /// to `(tenant_id, repo_id)`.
+    pub fn invalidate_repo_all(&mut self, tenant_id: i64, repo_id: i64) -> usize {
+        if tenant_id <= 0 {
+            return 0;
+        }
+        self.evict_matching_entries("invalidate_repo_all", None, |e| {
+            e.tenant_id == tenant_id && e.repo_id == repo_id
+        })
+        .unwrap_or(0)
+    }
+
+    /// Hard-purge ALL entries (both `PersistentWorkspace` and `EphemeralObservation`) scoped
+    /// to `(tenant_id, repo_id)` and eagerly evict their `WorkingSetController` entries.
+    pub fn invalidate_repo_all_with_working_set(
+        &mut self,
+        tenant_id: i64,
+        repo_id: i64,
+        working_set: Option<&mut WorkingSetController>,
+    ) -> Result<usize> {
+        validate_positive_tenant_id(tenant_id)?;
+        self.evict_matching_entries("invalidate_repo_all", working_set, |e| {
             e.tenant_id == tenant_id && e.repo_id == repo_id
         })
     }
@@ -4825,14 +4909,428 @@ impl CachedDecodedKv {
     }
 }
 
+/// Strict authorization scope verified on transactional hybrid-state branch fork, close,
+/// and bookmark restore (`#557`, `arXiv:2612.12493`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchAuthScope {
+    pub tenant_id: i64,
+    pub repo_id: i64,
+    pub session_id: u64,
+    pub policy_generation: u64,
+    pub snapshot_epoch: u64,
+}
+
+/// Compact Stage-0 masked summary metadata produced on branch close so bulky raw tool/branch
+/// observations are archived off-state and NEVER pollute main-thread Mamba-2 SSM / GDN
+/// recurrent matrices (`#542`, `#557`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stage0MaskedBranchSummary {
+    pub branch_id: u64,
+    pub summary_text: String,
+    pub masked_observation_refs: Vec<String>,
+    pub omitted_raw_bytes: usize,
+    pub masked_before_main_ingest: bool,
+}
+
+/// Lifecycle state of a single-level transactional `S_main_pre` branch checkpoint handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchCheckpointState {
+    /// Branch is active; main-thread `S_main_pre` bookmark is pinned in `WorkingSetController`.
+    Active,
+    /// Branch closed and rewound to `S_main_pre`; bookmark stays hot-pinned for 1 post-close
+    /// turn (`remaining_hot_pin_turns = 1`) before eager unpin + cold demotion (`#542`).
+    ClosedHotPinned,
+    /// Post-close hot-pin expired; bookmark unpinned and demoted to cold (`hotness=0`).
+    Demoted,
+}
+
+/// Single-level transactional `S_main_pre` hybrid-state bookmark handle (`arXiv:2612.12493`).
+///
+/// Tracks an isolated pre-branch main-thread state (`CHSP` / `MHSP` / `MongrelKV` state ref)
+/// pinned inside `WorkingSetController` with strict `(tenant_id, repo_id, session_id,
+/// policy_generation, snapshot_epoch, auth_generation)` authorization binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchCheckpointHandle {
+    pub branch_id: u64,
+    pub working_set_key: String,
+    pub main_pre_state_ref: String,
+    pub main_pre_state_sha256: String,
+    pub state_bytes: usize,
+    pub scope: BranchAuthScope,
+    pub auth_generation: u64,
+    pub state: BranchCheckpointState,
+    pub remaining_hot_pin_turns: u8,
+    pub stage0_summary: Option<Stage0MaskedBranchSummary>,
+}
+
+/// Single-level (non-nested) transactional `S_main_pre` hybrid-state branch manager.
+///
+/// Enforces:
+/// - At most one active branch at a time (rejects nested forks fail-closed).
+/// - Strict `(tenant_id, repo_id, session_id, policy_generation, snapshot_epoch, auth_generation)`
+///   verification on fork, close/rewind, and bookmark restore (`#557`).
+/// - Mandatory Stage-0 masking (`masked_before_main_ingest == true`) before closing/rewinding
+///   so bulky raw tool outputs never enter main-thread Mamba-2 SSM / GDN recurrent state.
+/// - 1-turn post-close hot-pin in `WorkingSetController`, followed by eager unpin + cold demotion
+///   on `advance_turn`.
+#[derive(Debug, Clone)]
+pub struct HybridBranchManager {
+    session_id: u64,
+    next_branch_id: u64,
+    active_branch: Option<BranchCheckpointHandle>,
+    hot_pinned_closed: Option<BranchCheckpointHandle>,
+}
+
+impl HybridBranchManager {
+    pub fn new(session_id: u64) -> Self {
+        Self {
+            session_id,
+            next_branch_id: 1,
+            active_branch: None,
+            hot_pinned_closed: None,
+        }
+    }
+
+    pub fn active_branch(&self) -> Option<&BranchCheckpointHandle> {
+        self.active_branch.as_ref()
+    }
+
+    pub fn hot_pinned_closed(&self) -> Option<&BranchCheckpointHandle> {
+        self.hot_pinned_closed.as_ref()
+    }
+
+    fn validate_sha256_hex(hex_str: &str) -> Result<()> {
+        if hex_str.len() != 64 || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(MindfallError::Validation(format!(
+                "invalid main_pre_state_sha256 (expected 64 hex chars, got len {})",
+                hex_str.len()
+            )));
+        }
+        Ok(())
+    }
+
+    fn verify_scope_exact(
+        handle: &BranchCheckpointHandle,
+        req_scope: &BranchAuthScope,
+        current_auth_generation: u64,
+        working_set: &WorkingSetController,
+        require_pinned: bool,
+    ) -> Result<()> {
+        validate_positive_tenant_id(req_scope.tenant_id)?;
+        if req_scope.tenant_id != handle.scope.tenant_id {
+            return Err(MindfallError::Authorization(format!(
+                "branch {} tenant {} != requested tenant {}",
+                handle.branch_id, handle.scope.tenant_id, req_scope.tenant_id
+            )));
+        }
+        if req_scope.repo_id != handle.scope.repo_id {
+            return Err(MindfallError::Authorization(format!(
+                "branch {} repo {} != requested repo {}",
+                handle.branch_id, handle.scope.repo_id, req_scope.repo_id
+            )));
+        }
+        if req_scope.session_id != handle.scope.session_id {
+            return Err(MindfallError::Authorization(format!(
+                "branch {} session {} != requested session {}",
+                handle.branch_id, handle.scope.session_id, req_scope.session_id
+            )));
+        }
+        if req_scope.policy_generation != handle.scope.policy_generation {
+            return Err(MindfallError::Authorization(format!(
+                "branch {} policy_generation {} != requested policy_generation {}",
+                handle.branch_id, handle.scope.policy_generation, req_scope.policy_generation
+            )));
+        }
+        if req_scope.snapshot_epoch != handle.scope.snapshot_epoch {
+            return Err(MindfallError::Authorization(format!(
+                "branch {} snapshot_epoch {} != requested snapshot_epoch {}",
+                handle.branch_id, handle.scope.snapshot_epoch, req_scope.snapshot_epoch
+            )));
+        }
+        if current_auth_generation != handle.auth_generation {
+            return Err(MindfallError::Authorization(format!(
+                "branch {} auth_generation {} revoked (active {})",
+                handle.branch_id, handle.auth_generation, current_auth_generation
+            )));
+        }
+        let ws_entry = working_set.get(&handle.working_set_key).ok_or_else(|| {
+            MindfallError::Authorization(format!(
+                "branch {} bookmark '{}' no longer resident in working set",
+                handle.branch_id, handle.working_set_key
+            ))
+        })?;
+        if require_pinned && ws_entry.pin_count == 0 {
+            return Err(MindfallError::Authorization(format!(
+                "branch {} bookmark '{}' is no longer pinned in working set",
+                handle.branch_id, handle.working_set_key
+            )));
+        }
+        Ok(())
+    }
+
+    fn release_hot_pinned_closed(
+        &mut self,
+        working_set: &mut WorkingSetController,
+    ) -> Result<Option<String>> {
+        let Some(mut closed) = self.hot_pinned_closed.take() else {
+            return Ok(None);
+        };
+        if working_set.get(&closed.working_set_key).is_some() {
+            if working_set
+                .get(&closed.working_set_key)
+                .is_some_and(|e| e.pin_count > 0)
+            {
+                let _ = working_set.unpin(&closed.working_set_key)?;
+            }
+            if working_set
+                .get(&closed.working_set_key)
+                .is_some_and(|e| e.pin_count == 0)
+            {
+                working_set.demote_to_cold(&closed.working_set_key)?;
+            }
+        }
+        closed.state = BranchCheckpointState::Demoted;
+        closed.remaining_hot_pin_turns = 0;
+        Ok(Some(closed.working_set_key))
+    }
+
+    /// Fork a single-level transactional branch anchored at `S_main_pre`.
+    /// Fails closed on nested forks, invalid scope/ref/hash, zero size, or working-set rejection.
+    pub fn fork_branch(
+        &mut self,
+        main_pre_state_ref: impl Into<String>,
+        main_pre_state_sha256: impl Into<String>,
+        state_bytes: usize,
+        scope: BranchAuthScope,
+        current_auth_generation: u64,
+        working_set: &mut WorkingSetController,
+    ) -> Result<BranchCheckpointHandle> {
+        if self.active_branch.is_some() {
+            return Err(MindfallError::Protocol(
+                "nested hybrid-state branch fork is not supported; close or abort active branch first"
+                    .into(),
+            ));
+        }
+        let tenant_u64 = validate_positive_tenant_id(scope.tenant_id)?;
+        if scope.session_id != self.session_id {
+            return Err(MindfallError::Authorization(format!(
+                "branch fork session_id {} != active session_id {}",
+                scope.session_id, self.session_id
+            )));
+        }
+        if state_bytes == 0 {
+            return Err(MindfallError::Validation(
+                "branch checkpoint state_bytes must be > 0".into(),
+            ));
+        }
+        let state_ref = main_pre_state_ref.into();
+        validate_safe_ref(&state_ref)?;
+        let state_sha = main_pre_state_sha256.into();
+        Self::validate_sha256_hex(&state_sha)?;
+        // P2-2: Strict atomic pre-check verifying `state_bytes` + 1 slot fit alongside ALL
+        // OTHER pinned entries BEFORE releasing any prior `hot_pinned_closed` bookmark.
+        let exclude_prev = self
+            .hot_pinned_closed
+            .as_ref()
+            .map(|h| h.working_set_key.as_str());
+        let (other_pinned_bytes, other_pinned_entries) =
+            working_set.pinned_usage_excluding(exclude_prev);
+        let max_bytes = working_set.budget().max_bytes;
+        let max_entries = working_set.budget().max_entries;
+        if state_bytes > max_bytes
+            || max_entries == 0
+            || other_pinned_bytes.saturating_add(state_bytes) > max_bytes
+            || other_pinned_entries.saturating_add(1) > max_entries
+        {
+            return Err(MindfallError::Protocol(format!(
+                "branch checkpoint ({state_bytes} B) cannot fit alongside other pinned working-set entries ({other_pinned_bytes} B / {other_pinned_entries} entries, budget {max_bytes} B / {max_entries} entries)"
+            )));
+        }
+
+        // Ensure at most one hot-pinned closed bookmark exists before admitting a new branch.
+        let _ = self.release_hot_pinned_closed(working_set)?;
+
+        let branch_id = self.next_branch_id;
+        let ws_key = format!(
+            "s_main_pre:{}:{}:{}:{}",
+            scope.tenant_id, scope.repo_id, scope.session_id, branch_id
+        );
+        working_set.admit(ws_key.clone(), state_bytes, tenant_u64, 100, true)?;
+        self.next_branch_id = self.next_branch_id.saturating_add(1);
+
+        let handle = BranchCheckpointHandle {
+            branch_id,
+            working_set_key: ws_key,
+            main_pre_state_ref: state_ref,
+            main_pre_state_sha256: state_sha,
+            state_bytes,
+            scope,
+            auth_generation: current_auth_generation,
+            state: BranchCheckpointState::Active,
+            remaining_hot_pin_turns: 1,
+            stage0_summary: None,
+        };
+        self.active_branch = Some(handle.clone());
+        Ok(handle)
+    }
+
+    /// Close the active branch, verify authorization scope & Stage-0 pre-ingest masking,
+    /// rewind logical state to `S_main_pre`, and hold a 1-turn post-close hot-pin.
+    pub fn close_and_rewind_branch(
+        &mut self,
+        branch_id: u64,
+        req_scope: &BranchAuthScope,
+        current_auth_generation: u64,
+        stage0_summary: Stage0MaskedBranchSummary,
+        working_set: &mut WorkingSetController,
+    ) -> Result<BranchCheckpointHandle> {
+        let active = self.active_branch.as_ref().ok_or_else(|| {
+            MindfallError::Protocol("no active hybrid-state branch to close".into())
+        })?;
+        if active.branch_id != branch_id {
+            return Err(MindfallError::Protocol(format!(
+                "active hybrid-state branch {} != requested branch {branch_id}",
+                active.branch_id
+            )));
+        }
+        Self::verify_scope_exact(
+            active,
+            req_scope,
+            current_auth_generation,
+            working_set,
+            true,
+        )?;
+        if stage0_summary.branch_id != branch_id {
+            return Err(MindfallError::Validation(format!(
+                "Stage-0 summary branch_id {} != closed branch {branch_id}",
+                stage0_summary.branch_id
+            )));
+        }
+        if !stage0_summary.masked_before_main_ingest {
+            return Err(MindfallError::Validation(
+                "branch close requires Stage-0 observation masking BEFORE main-thread state ingestion"
+                    .into(),
+            ));
+        }
+        if stage0_summary.summary_text.trim().is_empty() {
+            return Err(MindfallError::Validation(
+                "Stage-0 masked branch summary_text must be non-empty".into(),
+            ));
+        }
+        let mut handle = self.active_branch.take().ok_or_else(|| {
+            MindfallError::Protocol("active hybrid-state branch disappeared".into())
+        })?;
+        handle.state = BranchCheckpointState::ClosedHotPinned;
+        handle.remaining_hot_pin_turns = 1;
+        handle.stage0_summary = Some(stage0_summary);
+        let _ = working_set.touch(&handle.working_set_key, 10);
+        self.hot_pinned_closed = Some(handle.clone());
+        Ok(handle)
+    }
+
+    /// Re-verify authorization scope and working-set residency before restoring `S_main_pre`
+    /// for either the active branch or the 1-turn post-close hot-pinned bookmark.
+    pub fn restore_bookmark(
+        &self,
+        branch_id: u64,
+        req_scope: &BranchAuthScope,
+        current_auth_generation: u64,
+        working_set: &WorkingSetController,
+    ) -> Result<&BranchCheckpointHandle> {
+        let candidate = self
+            .active_branch
+            .as_ref()
+            .filter(|h| h.branch_id == branch_id)
+            .or_else(|| {
+                self.hot_pinned_closed
+                    .as_ref()
+                    .filter(|h| h.branch_id == branch_id)
+            })
+            .ok_or_else(|| {
+                MindfallError::Authorization(format!(
+                    "hybrid-state branch bookmark {branch_id} not found or already demoted"
+                ))
+            })?;
+        Self::verify_scope_exact(
+            candidate,
+            req_scope,
+            current_auth_generation,
+            working_set,
+            true,
+        )?;
+        Ok(candidate)
+    }
+
+    /// Abort and release an active branch (verifying tenant/repo/session ownership even if
+    /// policy_generation, snapshot_epoch, or auth_generation has advanced).
+    pub fn abort_active_branch(
+        &mut self,
+        branch_id: u64,
+        req_scope: &BranchAuthScope,
+        working_set: &mut WorkingSetController,
+    ) -> Result<()> {
+        validate_positive_tenant_id(req_scope.tenant_id)?;
+        let active = self.active_branch.as_ref().ok_or_else(|| {
+            MindfallError::Protocol("no active hybrid-state branch to abort".into())
+        })?;
+        if active.branch_id != branch_id {
+            return Err(MindfallError::Protocol(format!(
+                "active hybrid-state branch {} != requested branch {branch_id}",
+                active.branch_id
+            )));
+        }
+        if req_scope.tenant_id != active.scope.tenant_id
+            || req_scope.repo_id != active.scope.repo_id
+            || req_scope.session_id != active.scope.session_id
+        {
+            return Err(MindfallError::Authorization(format!(
+                "unauthorized abort for hybrid-state branch {branch_id}"
+            )));
+        }
+        let handle = self.active_branch.take().ok_or_else(|| {
+            MindfallError::Protocol("active hybrid-state branch disappeared".into())
+        })?;
+        if working_set
+            .get(&handle.working_set_key)
+            .is_some_and(|e| e.pin_count > 0)
+        {
+            let _ = working_set.unpin(&handle.working_set_key)?;
+        }
+        if working_set
+            .get(&handle.working_set_key)
+            .is_some_and(|e| e.pin_count == 0)
+        {
+            let _ = working_set.remove(&handle.working_set_key, "branch_abort")?;
+        }
+        Ok(())
+    }
+
+    /// Advance turn counter: decrements 1-turn post-close hot-pin and eagerly unpins +
+    /// cold-demotes expired closed bookmarks (`arXiv:2612.12493`).
+    pub fn advance_turn(&mut self, working_set: &mut WorkingSetController) -> Result<Vec<String>> {
+        let mut demoted = Vec::new();
+        if let Some(ref mut closed) = self.hot_pinned_closed {
+            if closed.remaining_hot_pin_turns > 1 {
+                closed.remaining_hot_pin_turns -= 1;
+            } else if let Some(key) = self.release_hot_pinned_closed(working_set)? {
+                demoted.push(key);
+            }
+        }
+        Ok(demoted)
+    }
+}
+
 /// Unified session binding `PrefixKvCacheIndex`, `WorkingSetController`,
-/// `validate_header_before_map` (`P4.2`), `plan_authorized_kv_injection_any`, and
-/// `MongrelKV` v1/v2 decode/dequant with a bounded, identity-pinned cached-tensor fast path.
+/// `HybridBranchManager`, `validate_header_before_map` (`P4.2`),
+/// `plan_authorized_kv_injection_any`, and `MongrelKV` v1/v2 decode/dequant
+/// with a bounded, identity-pinned cached-tensor fast path.
 #[derive(Clone)]
 pub struct MongrelKvPageSession {
     session_id: u64,
     pub prefix_index: PrefixKvCacheIndex,
     pub working_set: WorkingSetController,
+    branch_manager: HybridBranchManager,
     decoded_cache: BTreeMap<String, CachedDecodedKv>,
     decoded_cache_bytes: usize,
     max_decoded_cache_bytes: usize,
@@ -4861,10 +5359,12 @@ impl std::fmt::Debug for MongrelKvPageSession {
 
 impl MongrelKvPageSession {
     pub fn new(budget: WorkingSetBudget, rope_dim: usize, rope_base: f64) -> Self {
+        let session_id = NEXT_KV_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
-            session_id: NEXT_KV_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            session_id,
             prefix_index: PrefixKvCacheIndex::new(),
             working_set: WorkingSetController::new(budget),
+            branch_manager: HybridBranchManager::new(session_id),
             decoded_cache: BTreeMap::new(),
             decoded_cache_bytes: 0,
             max_decoded_cache_bytes: DEFAULT_DECODED_CACHE_BYTES,
@@ -4883,10 +5383,12 @@ impl MongrelKvPageSession {
         rope_dim: usize,
         rope_base: f64,
     ) -> Self {
+        let session_id = NEXT_KV_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
-            session_id: NEXT_KV_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            session_id,
             prefix_index,
             working_set: WorkingSetController::new(budget),
+            branch_manager: HybridBranchManager::new(session_id),
             decoded_cache: BTreeMap::new(),
             decoded_cache_bytes: 0,
             max_decoded_cache_bytes: DEFAULT_DECODED_CACHE_BYTES,
@@ -4897,6 +5399,128 @@ impl MongrelKvPageSession {
             hmac_key: None,
             auth_generation: 0,
         }
+    }
+
+    pub fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    pub fn auth_generation(&self) -> u64 {
+        self.auth_generation
+    }
+
+    pub fn active_hybrid_branch(&self) -> Option<&BranchCheckpointHandle> {
+        self.branch_manager.active_branch()
+    }
+
+    pub fn hot_pinned_hybrid_branch(&self) -> Option<&BranchCheckpointHandle> {
+        self.branch_manager.hot_pinned_closed()
+    }
+
+    /// Fork a single-level transactional `S_main_pre` branch bookmark in this session.
+    pub fn fork_hybrid_branch(
+        &mut self,
+        main_pre_state_ref: impl Into<String>,
+        main_pre_state_sha256: impl Into<String>,
+        state_bytes: usize,
+        scope: BranchAuthScope,
+    ) -> Result<BranchCheckpointHandle> {
+        self.branch_manager.fork_branch(
+            main_pre_state_ref,
+            main_pre_state_sha256,
+            state_bytes,
+            scope,
+            self.auth_generation,
+            &mut self.working_set,
+        )
+    }
+
+    /// Close and rewind the active hybrid-state branch with mandatory Stage-0 masked summary.
+    pub fn close_and_rewind_hybrid_branch(
+        &mut self,
+        branch_id: u64,
+        req_scope: &BranchAuthScope,
+        stage0_summary: Stage0MaskedBranchSummary,
+    ) -> Result<BranchCheckpointHandle> {
+        self.branch_manager.close_and_rewind_branch(
+            branch_id,
+            req_scope,
+            self.auth_generation,
+            stage0_summary,
+            &mut self.working_set,
+        )
+    }
+
+    /// Re-verify scope & working-set pin before restoring an `S_main_pre` branch bookmark.
+    pub fn restore_hybrid_branch_bookmark(
+        &self,
+        branch_id: u64,
+        req_scope: &BranchAuthScope,
+    ) -> Result<&BranchCheckpointHandle> {
+        self.branch_manager.restore_bookmark(
+            branch_id,
+            req_scope,
+            self.auth_generation,
+            &self.working_set,
+        )
+    }
+
+    /// Abort an active hybrid-state branch and immediately release its working-set pin.
+    pub fn abort_hybrid_branch(
+        &mut self,
+        branch_id: u64,
+        req_scope: &BranchAuthScope,
+    ) -> Result<()> {
+        self.branch_manager
+            .abort_active_branch(branch_id, req_scope, &mut self.working_set)
+    }
+
+    /// Advance one turn in the session's branch lifecycle (unpinning and cold-demoting any
+    /// expired 1-turn post-close hot-pinned bookmark).
+    pub fn advance_hybrid_branch_turn(&mut self) -> Result<Vec<String>> {
+        self.branch_manager.advance_turn(&mut self.working_set)
+    }
+
+    /// Tag a resident `PreparedKvPage` in this session as `PersistentWorkspace` vs.
+    /// `EphemeralObservation` (fails closed on session/generation mismatch or missing entry).
+    pub fn set_page_observation_class(
+        &mut self,
+        page: &PreparedKvPage,
+        observation_class: PrefixObservationClass,
+    ) -> Result<()> {
+        if page.session_id != self.session_id || page.auth_generation != self.auth_generation {
+            return Err(MindfallError::Authorization(format!(
+                "KV page {} does not belong to active MongrelKvPageSession generation",
+                page.page_ref
+            )));
+        }
+        self.prefix_index
+            .set_observation_class(&page.prefix_key, observation_class)
+    }
+
+    /// Invalidate all `PersistentWorkspace` pages for `(tenant_id, repo_id)` across
+    /// `prefix_index`, `working_set`, and `decoded_cache`, while preserving immutable
+    /// `EphemeralObservation` snapshots (`arXiv:2612.12493`).
+    pub fn invalidate_repo(&mut self, tenant_id: i64, repo_id: i64) -> Result<usize> {
+        let evicted = self.prefix_index.invalidate_repo_with_working_set(
+            tenant_id,
+            repo_id,
+            Some(&mut self.working_set),
+        )?;
+        self.prune_evicted_decoded();
+        Ok(evicted)
+    }
+
+    /// Hard-purge ALL pages (both `PersistentWorkspace` and `EphemeralObservation`) for
+    /// `(tenant_id, repo_id)` across `prefix_index`, `working_set`, and `decoded_cache`.
+    pub fn invalidate_repo_all(&mut self, tenant_id: i64, repo_id: i64) -> Result<usize> {
+        let evicted = self.prefix_index.invalidate_repo_all_with_working_set(
+            tenant_id,
+            repo_id,
+            Some(&mut self.working_set),
+        )?;
+        self.prune_evicted_decoded();
+        Ok(evicted)
     }
 
     /// Fail-closed runtime authorization check ensuring a `PreparedKvPage` originated from

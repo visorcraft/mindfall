@@ -1244,6 +1244,9 @@ def validate_p10b_distill_args(
     global_attn_lr_mult: float = 1.0,
     w20_attn_gate_kl_weight: float = 0.0,
     w20_attn_pairwise_odds_weight: float = 0.0,
+    w20_quant_margin_weight: float = 0.0,
+    w20_quant_margin_tau: float = 1.0,
+    w20_quant_margin_alpha: float = 1.5,
 ) -> None:
     """Fail-closed validation for W19/W20 pure-weights p10b self-distillation hyperparameters."""
     if not math.isfinite(logit_weight) or logit_weight < 0.0:
@@ -1257,6 +1260,18 @@ def validate_p10b_distill_args(
     if not math.isfinite(w20_attn_pairwise_odds_weight) or w20_attn_pairwise_odds_weight < 0.0:
         raise ValueError(
             f"--w20-attn-pairwise-odds-weight must be finite >= 0 (got {w20_attn_pairwise_odds_weight!r})"
+        )
+    if not math.isfinite(w20_quant_margin_weight) or w20_quant_margin_weight < 0.0:
+        raise ValueError(
+            f"--w20-quant-margin-weight must be finite >= 0 (got {w20_quant_margin_weight!r})"
+        )
+    if not math.isfinite(w20_quant_margin_tau) or w20_quant_margin_tau < 0.0:
+        raise ValueError(
+            f"--w20-quant-margin-tau must be finite >= 0 (got {w20_quant_margin_tau!r})"
+        )
+    if not math.isfinite(w20_quant_margin_alpha) or w20_quant_margin_alpha < 0.0:
+        raise ValueError(
+            f"--w20-quant-margin-alpha must be finite >= 0 (got {w20_quant_margin_alpha!r})"
         )
     if not math.isfinite(temp) or temp <= 0.0:
         raise ValueError(f"--p10b-distill-temp must be finite > 0 (got {temp!r})")
@@ -1543,6 +1558,201 @@ def compute_global_attention_kl_loss(
         return None, None, 0
     total_kl = torch_mod.stack(layer_kls).mean()
     return total_kl, float(total_kl.detach()), len(layer_kls)
+
+
+def compute_group32_quant_step_sizes(
+    torch_mod: Any,
+    tensor: Any,
+    bits: int,
+    *,
+    group_size: int = 32,
+) -> Any:
+    """Compute differentiable per-element group-`group_size` symmetric quantization step sizes `Delta`.
+
+    Matches `quantize_dequantize_kv`: `qmax = (1 << (bits - 1)) - 1` (`7.0` for 4-bit, `127.0`
+    for 8-bit) and `Delta_j = amax(group_of_j) / qmax` (zero when `bits >= 16`).
+    """
+    b_i = int(bits)
+    if b_i >= 16:
+        return torch_mod.zeros_like(tensor, dtype=torch_mod.float32)
+    if b_i not in (4, 8):
+        raise ValueError(f"Unsupported quantization bitwidth {bits!r} for Lever #3 margin loss")
+    gs = int(group_size)
+    if gs < 1:
+        raise ValueError(f"group_size must be >= 1, got {group_size!r}")
+    x = tensor.float()
+    orig_shape = x.shape
+    last_dim = int(orig_shape[-1])
+    rem = last_dim % gs
+    if rem != 0:
+        pad = gs - rem
+        x_pad = torch_mod.nn.functional.pad(x, (0, pad))
+    else:
+        x_pad = x
+    n_groups = int(x_pad.shape[-1]) // gs
+    grouped = x_pad.reshape(*orig_shape[:-1], n_groups, gs)
+    qmax = float((1 << (b_i - 1)) - 1)
+    scale = grouped.abs().amax(dim=-1, keepdim=True) / qmax
+    delta_full = scale.expand_as(grouped).reshape(*orig_shape[:-1], n_groups * gs)
+    if rem != 0:
+        delta_full = delta_full[..., :last_dim]
+    return delta_full
+
+
+def compute_w20_quant_cell_margin_stability_loss(
+    torch_mod: Any,
+    student_logits: Any,
+    qa_ids: Sequence[int],
+    q_len: int,
+    *,
+    kv_tensors_with_bits: Sequence[Tuple[Any, int]],
+    tau: float = 1.0,
+    alpha: float = 1.5,
+    group_size: int = 32,
+    token_mask: Optional[Sequence[bool]] = None,
+    mode: str = "worst_token",
+    max_exact_tokens: int = 16,
+    eps: float = 1e-12,
+    allow_disconnected_kv: bool = False,
+) -> Tuple[Any, Optional[float], Dict[str, float]]:
+    """Pure-Weights Lever #3 (`#557`): Quantization-Cell Margin Stability Loss.
+
+    Computes:
+        L_qmargin = mean_t relu(tau - m_t + alpha * sqrt(sum_j g_{t,j}^2 * Delta_j^2 / 12 + eps))
+
+    where:
+      - `m_t = z_{t, y_t} - max_{v != y_t} z_{t, v}` is the gold-vs-runner-up logit margin,
+      - `g_{t,j} = d(m_t) / d(KV_j)` is the first-order sensitivity of margin `m_t` to each
+        quantized owning-layer KV tensor (detached so no second-order Hessian is constructed),
+      - `Delta_j` is the differentiable group-32 quantization step size `amax(group) / qmax`,
+        giving direct first-order gradients that BOTH widen `m_t` AND shrink peak outlier cell
+        widths `Delta_j` on high-sensitivity KV groups.
+    """
+    tau_f = float(tau)
+    alpha_f = float(alpha)
+    if not math.isfinite(tau_f) or tau_f < 0.0:
+        raise ValueError(f"tau must be finite >= 0 (got {tau!r})")
+    if not math.isfinite(alpha_f) or alpha_f < 0.0:
+        raise ValueError(f"alpha must be finite >= 0 (got {alpha!r})")
+    if mode not in ("worst_token", "per_token"):
+        raise ValueError(f"mode must be 'worst_token' or 'per_token', got {mode!r}")
+
+    seq_len = int(student_logits.shape[1])
+    ans_start = max(0, int(q_len) - 1)
+    ans_end = min(len(qa_ids) - 1, seq_len)
+    if ans_end <= ans_start:
+        return None, None, {}
+
+    n_ans = ans_end - ans_start
+    if token_mask is not None and len(token_mask) != n_ans:
+        raise ValueError(
+            f"token_mask length {len(token_mask)} != answer token count {n_ans}"
+        )
+
+    pos_indices: List[int] = []
+    target_toks: List[int] = []
+    for rel_i, pos_i in enumerate(range(ans_start, ans_end)):
+        if token_mask is not None and not bool(token_mask[rel_i]):
+            continue
+        pos_indices.append(pos_i)
+        target_toks.append(int(qa_ids[pos_i + 1]))
+    if not pos_indices:
+        return None, None, {}
+
+    dev = student_logits.device
+    pos_t = torch_mod.tensor(pos_indices, dtype=torch_mod.long, device=dev)
+    tgt_t = torch_mod.tensor(target_toks, dtype=torch_mod.long, device=dev)
+    sel_logits = student_logits[0, pos_t, :].float()
+    gold_logits = sel_logits.gather(1, tgt_t.unsqueeze(1)).squeeze(1)
+    comp_logits = sel_logits.clone()
+    comp_logits.scatter_(1, tgt_t.unsqueeze(1), float("-inf"))
+    runner_up_logits = comp_logits.max(dim=-1).values
+    margins = gold_logits - runner_up_logits
+
+    quant_kvs: List[Tuple[Any, int]] = []
+    for kv_t, bits in kv_tensors_with_bits:
+        if kv_t is not None and int(bits) < 16 and getattr(kv_t, "requires_grad", False):
+            quant_kvs.append((kv_t, int(bits)))
+
+    deltas: List[Any] = [
+        compute_group32_quant_step_sizes(torch_mod, kv_t, bits, group_size=group_size)
+        for kv_t, bits in quant_kvs
+    ]
+    kv_inputs = [kv_t for kv_t, _ in quant_kvs]
+
+    connected_kv_hits = 0
+
+    def _noise_std_for_margin(m_scalar: Any) -> Any:
+        nonlocal connected_kv_hits
+        if not kv_inputs or alpha_f <= 0.0:
+            return torch_mod.zeros((), dtype=torch_mod.float32, device=dev)
+        grads = torch_mod.autograd.grad(
+            m_scalar,
+            kv_inputs,
+            retain_graph=True,
+            create_graph=False,
+            allow_unused=True,
+        )
+        var_acc: Optional[Any] = None
+        for g_t, d_t in zip(grads, deltas):
+            if g_t is None:
+                continue
+            connected_kv_hits += 1
+            g_det = g_t.detach().float()
+            term = (g_det * g_det * (d_t * d_t) / 12.0).sum()
+            if term.device != dev:
+                term = term.to(dev)
+            var_acc = term if var_acc is None else (var_acc + term)
+        if var_acc is None:
+            return torch_mod.zeros((), dtype=torch_mod.float32, device=dev)
+        return torch_mod.sqrt(var_acc.clamp_min(0.0) + float(eps))
+
+    if mode == "worst_token":
+        worst_idx = int(torch_mod.argmin(margins.detach()).item())
+        m_worst = margins[worst_idx]
+        sigma_worst = _noise_std_for_margin(m_worst)
+        if kv_inputs and alpha_f > 0.0 and connected_kv_hits == 0 and not allow_disconnected_kv:
+            raise RuntimeError(
+                "Lever #3 quant-margin stability received disconnected kv_tensors (all grads None); "
+                "feed controller.last_live_doc_kv when set_doc_live_recompute is active or "
+                "controller.doc_kv_leaves under Two-Pass VJP"
+            )
+        hinge = torch_mod.nn.functional.relu(tau_f - m_worst + alpha_f * sigma_worst)
+        stats = {
+            "min_margin": float(m_worst.detach().item()),
+            "noise_std": float(sigma_worst.detach().item()),
+            "active_fraction": 1.0 if float(hinge.detach().item()) > 0.0 else 0.0,
+            "n_tokens": float(len(pos_indices)),
+        }
+        return hinge, float(hinge.detach().item()), stats
+
+    k_cap = max(1, int(max_exact_tokens))
+    if len(pos_indices) > k_cap:
+        order = torch_mod.topk(-margins.detach(), k=k_cap).indices.tolist()
+    else:
+        order = list(range(len(pos_indices)))
+    hinges: List[Any] = []
+    sigmas: List[float] = []
+    for idx in order:
+        m_i = margins[idx]
+        s_i = _noise_std_for_margin(m_i)
+        sigmas.append(float(s_i.detach().item()))
+        hinges.append(torch_mod.nn.functional.relu(tau_f - m_i + alpha_f * s_i))
+    if kv_inputs and alpha_f > 0.0 and connected_kv_hits == 0 and not allow_disconnected_kv:
+        raise RuntimeError(
+            "Lever #3 quant-margin stability received disconnected kv_tensors (all grads None); "
+            "feed controller.last_live_doc_kv when set_doc_live_recompute is active or "
+            "controller.doc_kv_leaves under Two-Pass VJP"
+        )
+    stacked = torch_mod.stack(hinges)
+    loss_val = stacked.mean()
+    stats = {
+        "min_margin": float(margins.detach().min().item()),
+        "noise_std": float(sum(sigmas) / max(1, len(sigmas))),
+        "active_fraction": float((stacked.detach() > 0.0).float().mean().item()),
+        "n_tokens": float(len(order)),
+    }
+    return loss_val, float(loss_val.detach().item()), stats
 
 
 def compute_decomposed_memory_attn_loss(
@@ -2880,6 +3090,21 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         if getattr(args, "w20_attn_pairwise_odds_weight", None) is None
         else args.w20_attn_pairwise_odds_weight
     )
+    w20_quant_margin_weight = float(
+        0.0
+        if getattr(args, "w20_quant_margin_weight", None) is None
+        else args.w20_quant_margin_weight
+    )
+    w20_quant_margin_tau = float(
+        1.0
+        if getattr(args, "w20_quant_margin_tau", None) is None
+        else args.w20_quant_margin_tau
+    )
+    w20_quant_margin_alpha = float(
+        1.5
+        if getattr(args, "w20_quant_margin_alpha", None) is None
+        else args.w20_quant_margin_alpha
+    )
     p10b_rank0_attn_bias = float(getattr(args, "p10b_rank0_attn_bias", 0.5))
     p10b_rank0_head_ramp = float(getattr(args, "p10b_rank0_head_ramp", 1.2))
     p10b_head_ramp_tokens = int(getattr(args, "p10b_head_ramp_tokens", 128))
@@ -2916,6 +3141,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         global_attn_lr_mult=global_attn_lr_mult,
         w20_attn_gate_kl_weight=w20_attn_gate_kl_weight,
         w20_attn_pairwise_odds_weight=w20_attn_pairwise_odds_weight,
+        w20_quant_margin_weight=w20_quant_margin_weight,
+        w20_quant_margin_tau=w20_quant_margin_tau,
+        w20_quant_margin_alpha=w20_quant_margin_alpha,
     )
     text_rag_only = bool(getattr(args, "text_rag_only", False))
     validate_text_rag_only_args(
@@ -2929,6 +3157,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         w20_two_pass_doc_vjp=w20_two_pass_doc_vjp,
         w20_attn_gate_kl_weight=w20_attn_gate_kl_weight,
         w20_attn_pairwise_odds_weight=w20_attn_pairwise_odds_weight,
+        w20_quant_margin_weight=w20_quant_margin_weight,
     )
     if w20_two_pass_doc_vjp:
         # Enable non-reentrant gradient checkpointing so Pass 2 full-document VJP replay
@@ -3213,6 +3442,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     step_p10b_attn_kls: List[float] = []
     step_w20_gate_kls: List[float] = []
     step_w20_odds_losses: List[float] = []
+    step_w20_quant_margin_losses: List[float] = []
     step_empty_anchor_kls: List[float] = []
     step_irrel_anchor_kls: List[float] = []
     step_plain_anchor_kls: List[float] = []
@@ -3334,6 +3564,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         accum_w20_gate_kl_count = 0
         accum_w20_odds_val = 0.0
         accum_w20_odds_count = 0
+        accum_w20_quant_margin_val = 0.0
+        accum_w20_quant_margin_count = 0
         accum_empty_kl_val = 0.0
         accum_empty_kl_count = 0
         accum_irrel_kl_val = 0.0
@@ -3540,7 +3772,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     doc_kv,
                     scope_layers,
                     target_device=device,
-                    requires_kv_grad=use_two_pass_vjp_here,
+                    requires_kv_grad=(use_two_pass_vjp_here or w20_quant_margin_weight > 0.0),
                 )
                 pos_ids = torch.arange(d_len, d_len + len(qa_ids), dtype=torch.long, device=device).unsqueeze(0)
                 copied_syms = _extract_copied_symbols(safe_doc, ex["answer"])
@@ -3705,7 +3937,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             doc_kv,
                             scope_layers,
                             target_device=device,
-                            requires_kv_grad=use_two_pass_vjp_here,
+                            requires_kv_grad=(use_two_pass_vjp_here or w20_quant_margin_weight > 0.0),
                         )
 
                 if teacher_kl_weight > 0.0 and d_ids:
@@ -3737,7 +3969,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             doc_kv,
                             scope_layers,
                             target_device=device,
-                            requires_kv_grad=use_two_pass_vjp_here,
+                            requires_kv_grad=(use_two_pass_vjp_here or w20_quant_margin_weight > 0.0),
                         )
                 if d_ids and text_rag_only:
                     controller.set_off()
@@ -4004,6 +4236,44 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                 if math.isfinite(float(ul_sib.detach())):
                                     loss = loss + within_gold_sibling_ul_weight * ul_sib
                                     within_gold_sibling_ul_applied += 1
+                if (
+                    w20_quant_margin_weight > 0.0
+                    and d_ids
+                    and not text_rag_only
+                    and not is_abstain_ex
+                ):
+                    qmargin_kvs: List[Tuple[Any, int]] = []
+                    active_qmap = student_quant_bits_by_layer or q_layer_bits_override or {}
+                    default_q_b = min(int(b) for b in q_bits_pool) if q_bits_pool else 16
+                    # P1-2: Under W19 `set_doc_live_recompute`, `student_logits` reads the live
+                    # recomputed `(dk_live, dv_live)` captured in `controller.last_live_doc_kv`
+                    # (bypassing `controller.doc_kv_leaves`); feed the connected tensors!
+                    kv_source = (
+                        controller.last_live_doc_kv
+                        if (want_live_doc_k and getattr(controller, "last_live_doc_kv", None))
+                        else controller.doc_kv_leaves
+                    )
+                    for li_q, (k_leaf, v_leaf) in sorted(kv_source.items()):
+                        b_spec = active_qmap.get(int(li_q), default_q_b)
+                        if isinstance(b_spec, (tuple, list)):
+                            kb, vb = int(b_spec[0]), int(b_spec[1])
+                        else:
+                            kb = vb = int(b_spec)
+                        qmargin_kvs.append((k_leaf, kb))
+                        qmargin_kvs.append((v_leaf, vb))
+                    qm_loss, qm_val, _qm_stats = compute_w20_quant_cell_margin_stability_loss(
+                        torch,
+                        student_logits,
+                        qa_ids,
+                        len(q_ids),
+                        kv_tensors_with_bits=qmargin_kvs,
+                        tau=w20_quant_margin_tau,
+                        alpha=w20_quant_margin_alpha,
+                    )
+                    if qm_loss is not None and qm_val is not None and math.isfinite(qm_val):
+                        loss = loss + float(w20_quant_margin_weight) * qm_loss.to(loss.dtype)
+                        accum_w20_quant_margin_val += qm_val
+                        accum_w20_quant_margin_count += 1
                 # P0-01: Immediate backward frees this microbatch graph before next forward!
                 accum_loss_val += float(loss.detach())
                 if kl_val is not None and math.isfinite(kl_val):
@@ -4026,6 +4296,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         vjp_grads,
                     )
                     # Restore detached doc_kv for any downstream auxiliary forward passes.
+                    controller.set_concat_kv(doc_kv, scope_layers, target_device=device)
+                elif controller.doc_kv_leaves:
+                    controller.consume_doc_kv_grads()
                     controller.set_concat_kv(doc_kv, scope_layers, target_device=device)
                 valid_count += 1
                 total_valid_microbatches += 1
@@ -4433,6 +4706,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             step_w20_gate_kls.append(accum_w20_gate_kl_val / float(accum_w20_gate_kl_count))
         if accum_w20_odds_count > 0:
             step_w20_odds_losses.append(accum_w20_odds_val / float(accum_w20_odds_count))
+        if accum_w20_quant_margin_count > 0:
+            step_w20_quant_margin_losses.append(
+                accum_w20_quant_margin_val / float(accum_w20_quant_margin_count)
+            )
         if accum_empty_kl_count > 0:
             step_empty_anchor_kls.append(accum_empty_kl_val / float(accum_empty_kl_count))
         if accum_irrel_kl_count > 0:
@@ -4537,6 +4814,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "w20_two_pass_doc_vjp": bool(w20_two_pass_doc_vjp),
         "w20_attn_gate_kl_weight": w20_attn_gate_kl_weight,
         "w20_attn_pairwise_odds_weight": w20_attn_pairwise_odds_weight,
+        "w20_quant_margin_weight": w20_quant_margin_weight,
+        "w20_quant_margin_tau": w20_quant_margin_tau,
+        "w20_quant_margin_alpha": w20_quant_margin_alpha,
         "p10b_distill_applied": p10b_distill_applied,
         "p10b_distill_cite_lock_rows": p10b_distill_cite_lock_rows,
         "p10b_distill_skipped_no_chunks": p10b_distill_skipped_no_chunks,
@@ -4552,6 +4832,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "mean_w20_attn_pairwise_odds": (
             round(sum(step_w20_odds_losses) / len(step_w20_odds_losses), 6)
             if step_w20_odds_losses
+            else None
+        ),
+        "mean_w20_quant_margin_loss": (
+            round(sum(step_w20_quant_margin_losses) / len(step_w20_quant_margin_losses), 6)
+            if step_w20_quant_margin_losses
             else None
         ),
         "p10b_teacher_config": (
@@ -4788,6 +5073,7 @@ def validate_text_rag_only_args(
     w20_two_pass_doc_vjp: bool = False,
     w20_attn_gate_kl_weight: float = 0.0,
     w20_attn_pairwise_odds_weight: float = 0.0,
+    w20_quant_margin_weight: float = 0.0,
 ) -> None:
     """Fail closed if --text-rag-only is combined with KV-only auxiliary losses."""
     if not text_rag_only:
@@ -4805,9 +5091,10 @@ def validate_text_rag_only_args(
         or p10b_distill_attn_weight > 0.0
         or w20_attn_gate_kl_weight > 0.0
         or w20_attn_pairwise_odds_weight > 0.0
+        or w20_quant_margin_weight > 0.0
     ):
         raise ValueError(
-            "--text-rag-only cannot be combined with --p10b-distill-* or --w20-attn-* weights > 0"
+            "--text-rag-only cannot be combined with --p10b-distill-* or --w20-* KV loss weights > 0"
         )
     if w20_two_pass_doc_vjp:
         raise ValueError("--text-rag-only cannot be combined with --w20-two-pass-doc-vjp")
@@ -4876,6 +5163,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--w20-two-pass-doc-vjp", action="store_true", default=False, help="W20 opt-in: Two-Pass Full-Document VJP Replay backpropagating exact dL/dK_l, dL/dV_l through all upstream document layers 0..max(scope) with gradient checkpointing")
     p.add_argument("--w20-attn-gate-kl-weight", type=float, default=0.0, help="W20 opt-in: decomposed Bernoulli memory-gate KL weight KL(Bern(m_T) || Bern(m_S)) over document attention mass (default 0.0)")
     p.add_argument("--w20-attn-pairwise-odds-weight", type=float, default=0.0, help="W20 opt-in: scale-invariant pairwise post-norm attention log-odds Huber loss over target vs competitor chunks and head vs tail (default 0.0)")
+    p.add_argument("--w20-quant-margin-weight", type=float, default=0.0, help="W20 Lever #3 opt-in: quantization-cell margin stability loss [tau - m_t + alpha*sqrt(sum g^2 Delta^2 / 12)]_+ (default 0.0)")
+    p.add_argument("--w20-quant-margin-tau", type=float, default=1.0, help="W20 Lever #3 safety logit margin floor tau (default 1.0)")
+    p.add_argument("--w20-quant-margin-alpha", type=float, default=1.5, help="W20 Lever #3 quantization-noise std multiplier alpha (default 1.5)")
     p.add_argument("--p10b-rank0-attn-bias", type=float, default=0.5, help="W19 p10b teacher pre-citation flat rank-0 bias (default 0.5)")
     p.add_argument("--p10b-rank0-head-ramp", type=float, default=1.2, help="W19 p10b teacher pre-citation rank-0 linear head ramp peak (default 1.2)")
     p.add_argument("--p10b-head-ramp-tokens", type=int, default=128, help="W19 p10b teacher linear head ramp span in tokens (default 128)")

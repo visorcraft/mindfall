@@ -149,6 +149,387 @@ HYBRID_SPECS_BY_FAMILY: Dict[str, HybridArchitectureSpec] = {
 }
 
 
+def _cfg_get(config: Any, key: str, default: Any = None) -> Any:
+    if isinstance(config, Mapping):
+        if key in config and config[key] is not None:
+            return config[key]
+        text_cfg = config.get("text_config")
+        if isinstance(text_cfg, Mapping) and key in text_cfg and text_cfg[key] is not None:
+            return text_cfg[key]
+        return default
+    val = getattr(config, key, None)
+    if val is not None:
+        return val
+    text_cfg = getattr(config, "text_config", None)
+    if text_cfg is not None:
+        tval = getattr(text_cfg, key, None)
+        if tval is not None:
+            return tval
+    return default
+
+
+def resolve_cascade3_layer_roles(config: Any) -> Dict[str, Any]:
+    """Resolve Cascade 3 / `NemotronHForCausalLM` per-layer roles (`M`, `*`, `E`, `-`).
+
+    Accepts HF `hybrid_override_pattern` (e.g. 52-char string with `'M'` = Mamba-2,
+    `'*'` = Attention, `'E'` = MoE, `'-'` = MLP) or `layers_block_type` (sequence of
+    `'mamba'`, `'attention'`, `'moe'`, `'mlp'`). Fails closed on unknown tokens or
+    length mismatches against `num_hidden_layers`.
+    """
+    pattern = _cfg_get(config, "hybrid_override_pattern")
+    block_types = _cfg_get(config, "layers_block_type")
+    cfg_n_layers = _cfg_get(config, "num_hidden_layers")
+
+    mamba: List[int] = []
+    attention: List[int] = []
+    moe: List[int] = []
+    mlp: List[int] = []
+
+    if isinstance(pattern, str) and pattern.strip():
+        pat = pattern.strip()
+        for idx, ch in enumerate(pat):
+            if ch == "M":
+                mamba.append(idx)
+            elif ch == "*":
+                attention.append(idx)
+            elif ch == "E":
+                moe.append(idx)
+            elif ch == "-":
+                mlp.append(idx)
+            else:
+                raise ValueError(
+                    f"Unsupported Cascade 3 hybrid_override_pattern char {ch!r} at layer {idx}; "
+                    "expected one of 'M', '*', 'E', '-'"
+                )
+        n_layers = len(pat)
+    elif isinstance(block_types, (list, tuple)) and len(block_types) > 0:
+        for idx, bt in enumerate(block_types):
+            s = str(bt).strip().lower()
+            if s in ("mamba", "mamba2", "linear_attention"):
+                mamba.append(idx)
+            elif s in ("attention", "attn", "full_attention"):
+                attention.append(idx)
+            elif s == "moe":
+                moe.append(idx)
+            elif s == "mlp":
+                mlp.append(idx)
+            else:
+                raise ValueError(
+                    f"Unsupported Cascade 3 layers_block_type entry {bt!r} at layer {idx}"
+                )
+        n_layers = len(block_types)
+    else:
+        raise ValueError(
+            "Cascade 3 config must define non-empty `hybrid_override_pattern` or `layers_block_type`"
+        )
+
+    if cfg_n_layers is not None and int(cfg_n_layers) != n_layers:
+        raise ValueError(
+            f"Cascade 3 layer count mismatch: config.num_hidden_layers={int(cfg_n_layers)} != pattern len {n_layers}"
+        )
+
+    return {
+        "num_hidden_layers": n_layers,
+        "attention": tuple(attention),
+        "mamba": tuple(mamba),
+        "moe": tuple(moe),
+        "mlp": tuple(mlp),
+    }
+
+
+def build_cascade3_spec_from_config(config: Any) -> HybridArchitectureSpec:
+    """Build a fully populated `HybridArchitectureSpec` for a `NemotronH` / Cascade 3 config."""
+    roles = resolve_cascade3_layer_roles(config)
+    head_dim = int(_cfg_get(config, "head_dim", 128))
+    kv_heads = int(_cfg_get(config, "num_key_value_heads", 2))
+    raw_prf = _cfg_get(config, "partial_rotary_factor")
+    raw_rope_dim = _cfg_get(config, "rope_dim")
+    if raw_rope_dim is not None:
+        rope_dim = int(raw_rope_dim)
+        prf = float(rope_dim) / float(head_dim) if head_dim > 0 else None
+    elif raw_prf is not None:
+        prf = float(raw_prf)
+        rope_dim = int(round(head_dim * prf))
+    else:
+        rope_dim = 84 if head_dim == 128 else head_dim
+        prf = float(rope_dim) / float(head_dim) if head_dim > 0 else None
+    return HybridArchitectureSpec(
+        family="cascade3",
+        model_types=("nemotron_h", "nemotron_h_moe"),
+        num_hidden_layers=int(roles["num_hidden_layers"]),
+        attention_layer_indices=tuple(roles["attention"]),
+        recurrent_layer_indices=tuple(roles["mamba"]),
+        recurrent_kind="mamba2",
+        kv_heads=kv_heads,
+        head_dim=head_dim,
+        partial_rotary_factor=prf,
+        rope_dim=rope_dim,
+    )
+
+
+def _read_cache_slot(cache: Any, attr_names: Sequence[str], layer_idx: int) -> Optional[torch.Tensor]:
+    """Read a layer state tensor from either HF legacy list/dict caches or `transformers 5.x` `cache.layers`."""
+    for attr in attr_names:
+        container = getattr(cache, attr, None)
+        if isinstance(container, Mapping) and layer_idx in container:
+            val = container[layer_idx]
+            if isinstance(val, torch.Tensor):
+                return val
+        elif isinstance(container, (list, tuple)) and layer_idx < len(container):
+            val = container[layer_idx]
+            if isinstance(val, torch.Tensor):
+                return val
+    cache_layers = getattr(cache, "layers", None)
+    if cache_layers is not None and layer_idx < len(cache_layers):
+        cl = cache_layers[layer_idx]
+        for attr in attr_names:
+            val = getattr(cl, attr, None)
+            if isinstance(val, torch.Tensor):
+                return val
+    return None
+
+
+def _write_cache_slot(
+    cache: Any,
+    attr_names: Sequence[str],
+    layer_idx: int,
+    tensor: torch.Tensor,
+) -> bool:
+    """Write a layer state tensor into either HF list/dict cache slots or `transformers 5.x` `cache.layers`."""
+    for attr in attr_names:
+        container = getattr(cache, attr, None)
+        if isinstance(container, dict):
+            container[layer_idx] = tensor
+            return True
+        if isinstance(container, list):
+            while len(container) <= layer_idx:
+                container.append(None)
+            container[layer_idx] = tensor
+            return True
+    cache_layers = getattr(cache, "layers", None)
+    if cache_layers is not None and layer_idx < len(cache_layers):
+        cl = cache_layers[layer_idx]
+        for attr in attr_names:
+            if hasattr(cl, attr):
+                setattr(cl, attr, tensor)
+                return True
+    return False
+
+
+def capture_nemotron_h_cache_snapshot(
+    cache: Any,
+    *,
+    spec: HybridArchitectureSpec,
+    n_pos: int,
+    clone_tensors: bool = False,
+) -> "HybridStateSnapshot":
+    """Capture a `HybridStateSnapshot` (`family='cascade3'`) from a `NemotronH` hybrid dynamic cache.
+
+    Supports both HF `HybridMambaAttentionDynamicCache` (`key_cache`/`value_cache`/
+    `ssm_states`/`conv_states`) and `transformers 5.x` `cache.layers[i]` containers.
+    When `clone_tensors=False` (default for Pass 2 VJP replay), preserves live autograd links.
+    Fails closed if any expected Attention KV or Mamba-2 SSM/conv state is missing.
+    """
+    if spec.family != "cascade3":
+        raise ValueError(f"capture_nemotron_h_cache_snapshot requires cascade3 spec, got {spec.family!r}")
+    if isinstance(n_pos, bool) or not isinstance(n_pos, int) or n_pos < 1:
+        raise ValueError(f"n_pos must be an int >= 1, got {n_pos!r}")
+
+    def _maybe_clone(t: torch.Tensor) -> torch.Tensor:
+        return t.clone() if clone_tensors else t
+
+    attn_kv: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+    for li in spec.attention_layer_indices:
+        k = _read_cache_slot(cache, ("key_cache", "keys"), li)
+        v = _read_cache_slot(cache, ("value_cache", "values"), li)
+        if k is None or v is None:
+            raise RuntimeError(
+                f"NemotronH cache missing attention KV state on layer {li} (k={k is not None}, v={v is not None})"
+            )
+        attn_kv[int(li)] = (_maybe_clone(k), _maybe_clone(v))
+
+    recurrent_states: Dict[int, torch.Tensor] = {}
+    conv_states: Dict[ConvStateKey, torch.Tensor] = {}
+    mamba_indices: Sequence[int] = spec.recurrent_layer_indices
+    if not mamba_indices:
+        # Discover populated Mamba-2 slots when using static default spec without pattern indices.
+        discovered = []
+        for li in range(int(spec.num_hidden_layers)):
+            if li in attn_kv:
+                continue
+            if _read_cache_slot(cache, ("ssm_states", "recurrent_states", "recurrent_state"), li) is not None:
+                discovered.append(li)
+        mamba_indices = tuple(discovered)
+
+    for li in mamba_indices:
+        ssm = _read_cache_slot(cache, ("ssm_states", "recurrent_states", "recurrent_state"), li)
+        conv = _read_cache_slot(cache, ("conv_states", "conv_state"), li)
+        if ssm is None or conv is None:
+            raise RuntimeError(
+                f"NemotronH cache missing Mamba-2 state on layer {li} (ssm={ssm is not None}, conv={conv is not None})"
+            )
+        recurrent_states[int(li)] = _maybe_clone(ssm)
+        conv_states[int(li)] = _maybe_clone(conv)
+
+    snap = HybridStateSnapshot(
+        family="cascade3",
+        n_pos=int(n_pos),
+        attn_kv=attn_kv,
+        recurrent_states=recurrent_states,
+        conv_states=conv_states,
+    )
+    snap.validate_against_spec(spec, strict_layer_roles=bool(spec.recurrent_layer_indices))
+    return snap
+
+
+def make_nemotron_h_autograd_safe_cache(cache: Any) -> Any:
+    """Bind out-of-place `update_conv_state`/`update_recurrent_state` on `transformers 5.x`
+    `LinearAttentionLayer` entries inside `cache.layers` so restored grad-requiring leaves
+    and Pass 2 live captures never hit `RuntimeError: a leaf Variable that requires grad
+    is being used in an in-place operation` from `.copy_()`."""
+    cache_layers = getattr(cache, "layers", None)
+    if cache_layers is None:
+        return cache
+    for cl in cache_layers:
+        if hasattr(cl, "update_conv_state") and not getattr(cl, "_mindfall_oop_conv_bound", False):
+
+            def _make_oop_conv(_cl: Any):
+                def _oop_update_conv_state(conv_states: torch.Tensor, **_kwargs: Any) -> torch.Tensor:
+                    if not getattr(_cl, "is_conv_states_initialized", False):
+                        _cl.dtype = conv_states.dtype
+                        _cl.device = conv_states.device
+                        _cl.batch_size = int(conv_states.shape[0])
+                        _cl.conv_kernel_size = int(conv_states.shape[-1])
+                        _cl.is_conv_states_initialized = True
+                    if not getattr(_cl, "has_previous_state", False):
+                        _cl.conv_states = conv_states
+                        _cl.has_previous_state = True
+                    else:
+                        num_new = int(conv_states.shape[-1])
+                        k_sz = int(getattr(_cl, "conv_kernel_size", conv_states.shape[-1]))
+                        if num_new >= k_sz:
+                            _cl.conv_states = conv_states[..., -k_sz:]
+                        else:
+                            _cl.conv_states = torch.cat(
+                                [_cl.conv_states[..., num_new:], conv_states], dim=-1
+                            )
+                    return _cl.conv_states
+
+                return _oop_update_conv_state
+
+            cl.update_conv_state = _make_oop_conv(cl)
+            setattr(cl, "_mindfall_oop_conv_bound", True)
+
+        if hasattr(cl, "update_recurrent_state") and not getattr(
+            cl, "_mindfall_oop_rec_bound", False
+        ):
+
+            def _make_oop_rec(_cl: Any):
+                def _oop_update_recurrent_state(
+                    recurrent_states: torch.Tensor, **_kwargs: Any
+                ) -> torch.Tensor:
+                    if not getattr(_cl, "is_recurrent_states_initialized", False):
+                        _cl.dtype = recurrent_states.dtype
+                        _cl.device = recurrent_states.device
+                        _cl.is_recurrent_states_initialized = True
+                    _cl.recurrent_states = recurrent_states
+                    return _cl.recurrent_states
+
+                return _oop_update_recurrent_state
+
+            cl.update_recurrent_state = _make_oop_rec(cl)
+            setattr(cl, "_mindfall_oop_rec_bound", True)
+    return cache
+
+
+def restore_nemotron_h_cache_from_snapshot(
+    snapshot: "HybridStateSnapshot",
+    cache: Any,
+    *,
+    spec: Optional[HybridArchitectureSpec] = None,
+    preserve_autograd: bool = True,
+) -> Any:
+    """Restore a `cascade3` `HybridStateSnapshot` into a `NemotronH` hybrid dynamic cache.
+
+    Supports both legacy `key_cache`/`value_cache`/`ssm_states`/`conv_states` caches AND
+    real `transformers 5.x` `DynamicCache(config=NemotronHConfig)` (`DynamicLayer` +
+    `LinearAttentionLayer`). Initializes all per-layer `is_initialized` /
+    `is_conv_states_initialized` / `is_recurrent_states_initialized` / `has_previous_state`
+    flags without clobbering `DynamicCache.has_previous_state()` methods, and when
+    `preserve_autograd=True` binds out-of-place `LinearAttentionLayer` updates so restored
+    Pass 1 leaf tensors (`requires_grad=True`) never crash on `.copy_()`.
+    """
+    if snapshot.family != "cascade3":
+        raise ValueError(
+            f"restore_nemotron_h_cache_from_snapshot requires family='cascade3', got {snapshot.family!r}"
+        )
+    if spec is not None:
+        snapshot.validate_against_spec(spec, strict_layer_roles=bool(spec.recurrent_layer_indices))
+
+    def _prep(t: torch.Tensor) -> torch.Tensor:
+        return t if preserve_autograd else t.detach().clone()
+
+    cache_layers = getattr(cache, "layers", None)
+
+    for li, (k, v) in sorted(snapshot.attn_kv.items()):
+        k_p = _prep(k)
+        v_p = _prep(v)
+        ok_k = _write_cache_slot(cache, ("key_cache", "keys"), li, k_p)
+        ok_v = _write_cache_slot(cache, ("value_cache", "values"), li, v_p)
+        if not (ok_k and ok_v):
+            raise RuntimeError(f"Failed to restore NemotronH attention KV state into cache layer {li}")
+        if cache_layers is not None and li < len(cache_layers):
+            cl = cache_layers[li]
+            if hasattr(cl, "is_initialized"):
+                cl.dtype = k_p.dtype
+                cl.device = k_p.device
+                cl.is_initialized = True
+
+    for li, ssm in sorted(snapshot.recurrent_states.items()):
+        ssm_p = _prep(ssm)
+        if not _write_cache_slot(
+            cache, ("ssm_states", "recurrent_states", "recurrent_state"), li, ssm_p
+        ):
+            raise RuntimeError(f"Failed to restore NemotronH Mamba-2 SSM state into cache layer {li}")
+        if cache_layers is not None and li < len(cache_layers):
+            cl = cache_layers[li]
+            if hasattr(cl, "is_recurrent_states_initialized"):
+                cl.dtype = ssm_p.dtype
+                cl.device = ssm_p.device
+                cl.is_recurrent_states_initialized = True
+
+    for ck, conv in sorted(snapshot.conv_states.items(), key=lambda kv: _conv_state_sort_key(kv[0])):
+        li = int(ck[0]) if isinstance(ck, tuple) else int(ck)
+        conv_p = _prep(conv)
+        if not _write_cache_slot(cache, ("conv_states", "conv_state"), li, conv_p):
+            raise RuntimeError(f"Failed to restore NemotronH Mamba-2 conv state into cache layer {li}")
+        if cache_layers is not None and li < len(cache_layers):
+            cl = cache_layers[li]
+            if hasattr(cl, "is_conv_states_initialized"):
+                cl.dtype = conv_p.dtype
+                cl.device = conv_p.device
+                cl.batch_size = int(conv_p.shape[0])
+                cl.conv_kernel_size = int(conv_p.shape[-1])
+                cl.is_conv_states_initialized = True
+            if hasattr(cl, "has_previous_state") and not callable(
+                getattr(cl, "has_previous_state", None)
+            ):
+                cl.has_previous_state = True
+
+    if preserve_autograd:
+        make_nemotron_h_autograd_safe_cache(cache)
+
+    # Only set boolean `cache.has_previous_state = True` on legacy caches; NEVER overwrite
+    # `transformers 5.x` `DynamicCache.has_previous_state(self, layer_idx)` method!
+    if hasattr(cache, "has_previous_state") and not callable(
+        getattr(cache, "has_previous_state", None)
+    ):
+        setattr(cache, "has_previous_state", True)
+    if hasattr(cache, "_seen_tokens"):
+        setattr(cache, "_seen_tokens", int(snapshot.n_pos))
+    return cache
+
+
 def resolve_qwen4_ple_layer_indices(
     config: Any,
     *,
@@ -374,15 +755,57 @@ def _contains_grad_tensor(obj: Any) -> bool:
     return False
 
 
-def enable_qwen4_cache_safe_mlp_checkpointing(
+def _infer_hybrid_family_for_mlp_gc(model: nn.Module, layers: Sequence[nn.Module], family: str) -> str:
+    fam = str(family or "auto").strip().lower()
+    if fam in ("qwen4", "cascade3"):
+        return fam
+    if fam != "auto":
+        raise ValueError(f"Unsupported hybrid family {family!r}; expected 'auto', 'qwen4', or 'cascade3'")
+    cfg = getattr(model, "config", None)
+    if cfg is not None:
+        mt = str(_cfg_get(cfg, "model_type", "") or "").strip().lower()
+        if mt in ("nemotron_h", "nemotron_h_moe"):
+            return "cascade3"
+        if mt in ("qwen4_moe", "qwen4exp"):
+            return "qwen4"
+    for layer in layers:
+        bt = str(getattr(layer, "block_type", "") or "").strip().lower()
+        if bt in ("mamba", "mamba2", "linear_attention", "attention", "full_attention", "moe", "mlp"):
+            return "cascade3"
+    return "qwen4"
+
+
+def _resolve_cache_safe_ffn_module(layer: nn.Module, *, eff_family: str, mlp_attr: Optional[str]) -> Optional[nn.Module]:
+    if mlp_attr is not None:
+        cand = getattr(layer, mlp_attr, None)
+        return cand if isinstance(cand, nn.Module) else None
+    if eff_family == "cascade3":
+        # On NemotronH (`hybrid_override_pattern`), Mamba-2 ('M') and Attention ('*') layers hold
+        # stateful `layer.mixer` modules that write to `cache_params`. Checkpoint ONLY feed-forward
+        # MoE/MLP blocks (`block_type in {"moe", "mlp"}`) or explicit `.mlp` submodules!
+        direct_mlp = getattr(layer, "mlp", None)
+        if isinstance(direct_mlp, nn.Module):
+            return direct_mlp
+        bt = str(getattr(layer, "block_type", "") or "").strip().lower()
+        if bt in ("moe", "mlp"):
+            mixer = getattr(layer, "mixer", None)
+            if isinstance(mixer, nn.Module):
+                return mixer
+        return None
+    cand = getattr(layer, "mlp", None)
+    return cand if isinstance(cand, nn.Module) else None
+
+
+def enable_hybrid_cache_safe_mlp_checkpointing(
     model: nn.Module,
     *,
+    family: str = "auto",
     use_reentrant: bool = False,
     disable_layer_level_gc: bool = True,
-    mlp_attr: str = "mlp",
+    mlp_attr: Optional[str] = None,
     layer_indices: Optional[Sequence[int]] = None,
 ) -> Tuple[Dict[str, Any], Callable[[], None]]:
-    """Enable cache-safe `layer.<mlp_attr>`-only activation checkpointing for Qwen4/hybrid models.
+    """Enable cache-safe MLP/MoE-only activation checkpointing for Qwen4 (`MHSP`) & Cascade 3 (`CHSP`).
 
     Why this helper exists (`#579`, `transformers 5.27`):
       - Standard `peft_model.gradient_checkpointing_enable()` sets
@@ -390,11 +813,13 @@ def enable_qwen4_cache_safe_mlp_checkpointing(
         `GradientCheckpointingLayer` (`modeling_layers.py:105`), which drops
         `cache=None` / `use_cache=False` during training and zeroes out
         `HybridStateVjpController` Pass-2 VJP replay (`vjp_terms=0`).
-      - Wrapping ONLY `layer.mlp` (the 256-expert MoE FFN dominating activation VRAM)
-        with `torch.utils.checkpoint.checkpoint(..., use_reentrant=False)` while
-        disabling layer/backbone-level `gradient_checkpointing` keeps all `81`
-        `MHSP` state tensors live across Two-Pass Full-Doc VJP (`1.91 s/step`,
-        `75.93 GiB` peak / `22 GiB` free VRAM on 96 GB Blackwell).
+      - Wrapping ONLY feed-forward / MoE submodules (`layer.mlp` on Qwen4; `layer.mixer`
+        strictly on `block_type in {"moe", "mlp"}` layers — NEVER stateful Mamba-2 or
+        Attention mixers — on Cascade 3 `NemotronH`) with
+        `torch.utils.checkpoint.checkpoint(..., use_reentrant=False)` while disabling
+        layer/backbone-level `gradient_checkpointing` keeps all hybrid cache tensors live
+        across Two-Pass Full-Doc VJP (`1.91 s/step`, `75.93 GiB` peak / `22 GiB` free VRAM
+        on 96 GB Blackwell for Qwen4-35B).
 
     Safety invariants:
       - Only checkpoints when `mlp.training and torch.is_grad_enabled()` and gradients
@@ -404,18 +829,19 @@ def enable_qwen4_cache_safe_mlp_checkpointing(
       - Supports tuple outputs (e.g. MoE `(hidden_states, router_logits)`) and
         keyword arguments under `use_reentrant=False`; fails closed if
         `use_reentrant=True` is invoked with keyword arguments.
-      - Idempotent: already-wrapped `mlp` modules are skipped (never double-wrapped).
-      - Fails closed (`RuntimeError`) if no matching `mlp_attr` module is found on
-        the selected decoder layers.
+      - Idempotent: already-wrapped modules are skipped (never double-wrapped).
+      - Fails closed (`RuntimeError`) if no matching MLP/MoE module is found on
+        the selected decoder layers (rolling back any disabled GC flags cleanly).
 
     Returns `(info, restore_fn)` where `restore_fn()` cleanly restores every wrapped
-    `mlp.forward` and every disabled `gradient_checkpointing` flag (idempotently).
+    `forward` and every disabled `gradient_checkpointing` flag (idempotently).
     """
-    if not isinstance(mlp_attr, str) or not mlp_attr.strip():
-        raise ValueError(f"mlp_attr must be a non-empty string, got {mlp_attr!r}")
+    if mlp_attr is not None and (not isinstance(mlp_attr, str) or not mlp_attr.strip()):
+        raise ValueError(f"mlp_attr must be a non-empty string or None, got {mlp_attr!r}")
 
     layers = _find_hybrid_decoder_layers(model)
     n_layers = len(layers)
+    eff_family = _infer_hybrid_family_for_mlp_gc(model, layers, family)
     if layer_indices is None:
         target_indices = list(range(n_layers))
     else:
@@ -443,7 +869,7 @@ def enable_qwen4_cache_safe_mlp_checkpointing(
 
     for li in target_indices:
         layer = layers[li]
-        mlp = getattr(layer, mlp_attr, None)
+        mlp = _resolve_cache_safe_ffn_module(layer, eff_family=eff_family, mlp_attr=mlp_attr)
         if not isinstance(mlp, nn.Module):
             continue
         if getattr(mlp, "_mindfall_cache_safe_mlp_gc", False):
@@ -469,7 +895,7 @@ def enable_qwen4_cache_safe_mlp_checkpointing(
                         return _orig_fwd(*args, **kwargs)
                     if kwargs:
                         raise ValueError(
-                            "enable_qwen4_cache_safe_mlp_checkpointing(..., use_reentrant=True) "
+                            "enable_hybrid_cache_safe_mlp_checkpointing(..., use_reentrant=True) "
                             "does not support keyword arguments in mlp.forward; use use_reentrant=False"
                         )
                     return torch_checkpoint.checkpoint(
@@ -492,7 +918,8 @@ def enable_qwen4_cache_safe_mlp_checkpointing(
         for mod, orig_gc in disabled_gc_modules:
             setattr(mod, "gradient_checkpointing", orig_gc)
         raise RuntimeError(
-            f"enable_qwen4_cache_safe_mlp_checkpointing found 0 decoder layers with nn.Module attribute {mlp_attr!r}"
+            f"enable_hybrid_cache_safe_mlp_checkpointing (family={eff_family!r}, mlp_attr={mlp_attr!r}) "
+            "found 0 matching MLP/MoE decoder modules"
         )
 
     restored = False
@@ -513,14 +940,34 @@ def enable_qwen4_cache_safe_mlp_checkpointing(
             setattr(mod, "gradient_checkpointing", orig_gc)
 
     info: Dict[str, Any] = {
+        "family": eff_family,
         "wrapped_mlp_layers": len(wrapped_layer_indices),
         "already_wrapped_mlp_layers": len(already_wrapped_layer_indices),
         "wrapped_layer_indices": tuple(wrapped_layer_indices),
         "disabled_layer_gc_modules": len(disabled_gc_modules),
         "use_reentrant": bool(use_reentrant),
-        "mlp_attr": mlp_attr,
+        "mlp_attr": mlp_attr if mlp_attr is not None else ("mixer[moe|mlp]" if eff_family == "cascade3" else "mlp"),
     }
     return info, _restore
+
+
+def enable_qwen4_cache_safe_mlp_checkpointing(
+    model: nn.Module,
+    *,
+    use_reentrant: bool = False,
+    disable_layer_level_gc: bool = True,
+    mlp_attr: str = "mlp",
+    layer_indices: Optional[Sequence[int]] = None,
+) -> Tuple[Dict[str, Any], Callable[[], None]]:
+    """Backwards-compatible Qwen4 alias for `enable_hybrid_cache_safe_mlp_checkpointing`."""
+    return enable_hybrid_cache_safe_mlp_checkpointing(
+        model,
+        family="qwen4",
+        use_reentrant=use_reentrant,
+        disable_layer_level_gc=disable_layer_level_gc,
+        mlp_attr=mlp_attr,
+        layer_indices=layer_indices,
+    )
 
 
 def _find_hybrid_decoder_layers(model: nn.Module) -> Sequence[nn.Module]:

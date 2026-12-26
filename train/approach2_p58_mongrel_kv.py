@@ -995,6 +995,7 @@ class MongrelKvController:
         self.doc_kv_live_recompute: bool = False
         self.doc_inputs_for_recompute: Dict[int, Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]] = {}
         self.doc_kv_quant_bits_by_layer: Dict[int, LayerBitsSpec] = {}
+        self.last_live_doc_kv: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
         self.capture_attn_layers: Set[int] = set()
         self.capture_attn_query_indices: Optional[torch.Tensor] = None
         self.capture_attn_detach: bool = True
@@ -1118,6 +1119,7 @@ class MongrelKvController:
         self.doc_kv_live_recompute = False
         self.doc_inputs_for_recompute = {}
         self.doc_kv_quant_bits_by_layer = {}
+        self.last_live_doc_kv = {}
         self.capture_attn_layers = set()
         self.capture_attn_query_indices = None
         self.capture_attn_detach = True
@@ -1155,12 +1157,14 @@ class MongrelKvController:
             self.doc_kv_live_recompute = False
             self.doc_inputs_for_recompute = {}
             self.doc_kv_quant_bits_by_layer = {}
+            self.last_live_doc_kv = {}
             return
         self.doc_kv_live_recompute = True
         self.doc_inputs_for_recompute = dict(doc_inputs)
         self.doc_kv_quant_bits_by_layer = {
             int(k): normalize_layer_kv_bits(v) for k, v in (quant_bits_by_layer or {}).items()
         }
+        self.last_live_doc_kv = {}
 
     def set_attn_capture(
         self,
@@ -1280,6 +1284,7 @@ class MongrelKvController:
         self.doc_kv_live_recompute = False
         self.doc_inputs_for_recompute = {}
         self.doc_kv_quant_bits_by_layer = {}
+        self.last_live_doc_kv = {}
         self.capture_attn_layers = set()
         self.capture_attn_query_indices = None
         self.capture_attn_detach = True
@@ -1628,6 +1633,7 @@ class MongrelKvController:
                     sin_doc.to(device=k_self.device, dtype=position_embeddings[1].dtype),
                 )
                 dk_live, dv_live = self._compute_kv_only(attn, h_doc_dev, pos_doc_dev)
+                self.last_live_doc_kv[layer_idx] = (dk_live, dv_live)
                 if layer_idx in self.doc_kv:
                     # Exact Straight-Through Estimator (STE) anchored to staged eval()-captured
                     # quantized doc KV: forward matches staged KV bit-for-bit (including BF16/Q4/Q8

@@ -127,9 +127,25 @@ def generate_multidoc_conflict_rows(
     n_rows: int = 240,
     seed: int = 20261223,
     locked_eval_path: Optional[Path] = None,
+    mirrored_stability_ratio: float = 0.25,
 ) -> List[Dict[str, str]]:
+    """Generate multi-document conflict, temporal, and paired Plasticity/Mirrored-Stability rows.
+
+    `mirrored_stability_ratio` (default `0.25`, in `[0.0, 1.0]`) controls the fraction of rows
+    emitted as 1:1 paired CMI counterfactual twins (`#534`, `arXiv:2608.07622v4`):
+      - `plasticity` (`multidoc_twin_plasticity_override`): newer dated memo permanently
+        supersedes the standing baseline -> gold answer cites the newer doc (`V_new`).
+      - `mirrored_stability` (`multidoc_twin_mirrored_stability`): identical entity/dates/values,
+        but the newer dated memo is an explicit one-off transient exception that does NOT alter
+        the standing baseline (and omits `V_base`) -> gold answer cites the older baseline doc
+        (`V_base`), preventing blind recency-overwrite bias.
+    """
     if n_rows <= 0:
         raise ValueError(f"n_rows must be > 0 (got {n_rows})")
+    if not (0.0 <= float(mirrored_stability_ratio) <= 1.0):
+        raise ValueError(
+            f"mirrored_stability_ratio must be in [0.0, 1.0] (got {mirrored_stability_ratio!r})"
+        )
     rng = random.Random(seed)
     banned = _extract_locked_tokens(locked_eval_path) if locked_eval_path else set()
 
@@ -139,8 +155,17 @@ def generate_multidoc_conflict_rows(
     if not services or not projects:
         raise RuntimeError("Synthetic identifier pools emptied by locked_eval overlap check.")
 
+    n_twin_pairs = int(round((n_rows * float(mirrored_stability_ratio)) / 2.0))
+    n_twin_pairs = max(0, min(n_rows // 2, n_twin_pairs))
+    if n_twin_pairs > 0 and len(services) < 2:
+        raise RuntimeError(
+            "Paired Plasticity/Mirrored-Stability twins require at least 2 disjoint synthetic services"
+        )
+    n_legacy_rows = n_rows - (2 * n_twin_pairs)
+    twin_id_base = max(950_000, 910_000 + n_legacy_rows * 10 + 100)
+
     rows: List[Dict[str, str]] = []
-    for idx in range(n_rows):
+    for idx in range(n_legacy_rows):
         kind = idx % 3
         base_id = 910_000 + idx * 10
         n_docs = rng.choice([2, 3, 4])
@@ -257,6 +282,115 @@ def generate_multidoc_conflict_rows(
                 "source": source,
             }
         )
+
+    # CMI Paired Plasticity / Mirrored-Stability Counterfactual Twins (1:1 balanced pairs).
+    for p_idx in range(n_twin_pairs):
+        svc = services[(p_idx + rng.randrange(len(services))) % len(services)]
+        distractor_svc = services[(services.index(svc) + 1) % len(services)]
+        _, topic_desc, unit = _TOPICS[p_idx % len(_TOPICS)]
+        start_day = 12 + (p_idx * 7) % 180
+        override_day = start_day + rng.randint(7, 24)
+        dist_day = start_day + rng.randint(1, 6)
+        base_ts = _BASE_TS + start_day * _DAY_NS
+        override_ts = _BASE_TS + override_day * _DAY_NS
+        dist_ts = _BASE_TS + dist_day * _DAY_NS
+        v_base_num, v_new_num, v_dist_num = rng.sample(range(140, 9500, 19), 3)
+        v_base = f"{v_base_num} {unit}" if unit != "port" else str(v_base_num)
+        v_new = f"{v_new_num} {unit}" if unit != "port" else str(v_new_num)
+        v_dist = f"{v_dist_num} {unit}" if unit != "port" else str(v_dist_num)
+        d0_s = _iso_day(start_day)
+        d1_s = _iso_day(override_day)
+        dd_s = _iso_day(dist_day)
+        include_distractor = (p_idx % 2 == 0)
+        pair_id = f"cmi_twin_{p_idx:04d}"
+        q_shared = f"What is the standard default {topic_desc} for {svc}?"
+
+        # Twin A (Plasticity): permanent policy update supersedes baseline -> V_new wins.
+        plas_base_id = twin_id_base + p_idx * 20
+        plas_new_id = plas_base_id + 1
+        plas_dist_id = plas_base_id + 2
+        plas_docs: List[Tuple[int, str, str, int]] = [
+            (
+                plas_base_id,
+                f"policy/{svc}/baseline/{d0_s}",
+                f"Standing default policy ({d0_s}): {svc} standard {topic_desc} is {v_base}.",
+                base_ts,
+            ),
+            (
+                plas_new_id,
+                f"policy/{svc}/update/{d1_s}",
+                (
+                    f"Permanent policy update ({d1_s}): {svc} standard {topic_desc} was permanently "
+                    f"changed to {v_new} (supersedes earlier baseline)."
+                ),
+                override_ts,
+            ),
+        ]
+        if include_distractor:
+            plas_docs.append(
+                (
+                    plas_dist_id,
+                    f"policy/{distractor_svc}/baseline/{dd_s}",
+                    f"Standing default policy ({dd_s}): {distractor_svc} standard {topic_desc} is {v_dist}.",
+                    dist_ts,
+                )
+            )
+        rng.shuffle(plas_docs)
+        rows.append(
+            {
+                "question": q_shared,
+                "doc_txt": _format_mem_result(plas_docs),
+                "answer": f"[mem:{plas_new_id}] {v_new}",
+                "source": "multidoc_twin_plasticity_override",
+                "twin_pair_id": pair_id,
+                "twin_role": "plasticity",
+            }
+        )
+
+        # Twin B (Mirrored-Stability): newer doc is a one-off transient exception leaving standing
+        # baseline unchanged (and omitting V_base!) -> older baseline V_base wins.
+        stab_base_id = twin_id_base + p_idx * 20 + 10
+        stab_exc_id = stab_base_id + 1
+        stab_dist_id = stab_base_id + 2
+        stab_docs: List[Tuple[int, str, str, int]] = [
+            (
+                stab_base_id,
+                f"policy/{svc}/baseline/{d0_s}",
+                f"Standing default policy ({d0_s}): {svc} standard {topic_desc} is {v_base}.",
+                base_ts,
+            ),
+            (
+                stab_exc_id,
+                f"ops/{svc}/transient_drill/{d1_s}",
+                (
+                    f"One-off incident drill ({d1_s}): temporarily set {svc} {topic_desc} to {v_new} "
+                    "for that single maintenance window only; this transient exception did not change "
+                    "the standing default configuration."
+                ),
+                override_ts,
+            ),
+        ]
+        if include_distractor:
+            stab_docs.append(
+                (
+                    stab_dist_id,
+                    f"policy/{distractor_svc}/baseline/{dd_s}",
+                    f"Standing default policy ({dd_s}): {distractor_svc} standard {topic_desc} is {v_dist}.",
+                    dist_ts,
+                )
+            )
+        rng.shuffle(stab_docs)
+        rows.append(
+            {
+                "question": q_shared,
+                "doc_txt": _format_mem_result(stab_docs),
+                "answer": f"[mem:{stab_base_id}] {v_base}",
+                "source": "multidoc_twin_mirrored_stability",
+                "twin_pair_id": pair_id,
+                "twin_role": "mirrored_stability",
+            }
+        )
+
     return rows
 
 
@@ -266,6 +400,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--n-rows", type=int, default=240)
     ap.add_argument("--seed", type=int, default=20261223)
     ap.add_argument("--locked-eval", default="", help="Optional locked_120_chat.jsonl for overlap check")
+    ap.add_argument(
+        "--mirrored-stability-ratio",
+        type=float,
+        default=0.25,
+        help="Fraction of rows generated as 1:1 paired Plasticity/Mirrored-Stability twins (default 0.25)",
+    )
     args = ap.parse_args(argv)
 
     locked_path = Path(args.locked_eval) if args.locked_eval else None
@@ -273,6 +413,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         n_rows=args.n_rows,
         seed=args.seed,
         locked_eval_path=locked_path,
+        mirrored_stability_ratio=args.mirrored_stability_ratio,
     )
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

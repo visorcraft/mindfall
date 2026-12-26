@@ -18140,5 +18140,697 @@ class TestIncrementB2Features(unittest.TestCase):
             p58.solve_multiple_choice_knapsack_dp([bolt_early[5], [l23_fixed[23]]], budget_bytes=2000)
 
 
+class TestIncrementCFeatures(unittest.TestCase):
+    """Focused Increment C tests: Cascade 3 NemotronH CHSP snapshot/VJP/cache-safe MoE GC +
+    128/84 prefix partial-RoPE, CMI paired Plasticity/Mirrored-Stability twins, and W20 Lever #3
+    quantization-cell margin stability loss."""
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_cascade3_nemotron_h_cache_snapshot_vjp_exact_grads_and_prefix_128_84(self) -> None:
+        import copy
+        import math
+        import types
+        import torch
+        import torch.nn as nn
+        import hybrid_state_vjp as hsv
+        import approach2_p58_mongrel_kv as p58
+
+        # 1. Resolve Cascade 3 `hybrid_override_pattern` & `build_cascade3_spec_from_config`.
+        cfg = types.SimpleNamespace(
+            model_type="nemotron_h",
+            num_hidden_layers=6,
+            hybrid_override_pattern="ME*ME*",
+            head_dim=128,
+            num_key_value_heads=2,
+            partial_rotary_factor=84.0 / 128.0,
+        )
+        roles = hsv.resolve_cascade3_layer_roles(cfg)
+        self.assertEqual(roles["mamba"], (0, 3))
+        self.assertEqual(roles["moe"], (1, 4))
+        self.assertEqual(roles["attention"], (2, 5))
+        spec = hsv.build_cascade3_spec_from_config(cfg)
+        self.assertEqual(spec.family, "cascade3")
+        self.assertEqual(spec.attention_layer_indices, (2, 5))
+        self.assertEqual(spec.recurrent_layer_indices, (0, 3))
+        self.assertEqual(spec.head_dim, 128)
+        self.assertEqual(spec.rope_dim, 84)
+        with self.assertRaises(ValueError):
+            hsv.resolve_cascade3_layer_roles({"hybrid_override_pattern": "MX*"})
+        with self.assertRaises(ValueError):
+            hsv.resolve_cascade3_layer_roles({"hybrid_override_pattern": "ME*", "num_hidden_layers": 5})
+
+        # 2. Synthetic 6-layer NemotronH (`ME*ME*`) with stateful Mamba-2 conv+SSM,
+        #    Attention KV with 128/84 prefix partial RoPE, and MoE returning `(h, router_logits)`.
+        torch.manual_seed(314)
+        d_model = 16
+        d_conv = 3
+        d_state = 8
+
+        class _HybridCache:
+            def __init__(self, n_layers: int) -> None:
+                self.key_cache: List[Optional[torch.Tensor]] = [None] * n_layers
+                self.value_cache: List[Optional[torch.Tensor]] = [None] * n_layers
+                self.ssm_states: List[Optional[torch.Tensor]] = [None] * n_layers
+                self.conv_states: List[Optional[torch.Tensor]] = [None] * n_layers
+                self.has_previous_state: bool = False
+                self._seen_tokens: int = 0
+
+        class _Mamba2Mixer(nn.Module):
+            def __init__(self, d: int, layer_idx: int) -> None:
+                super().__init__()
+                self.layer_idx = layer_idx
+                self.in_proj = nn.Linear(d, d, bias=False)
+                self.conv_w = nn.Parameter(torch.randn(d, d_conv) * 0.1)
+                self.decay = nn.Parameter(torch.full((d,), -0.5))
+                self.b_proj = nn.Linear(d, d_state, bias=False)
+                self.c_proj = nn.Linear(d, d_state, bias=False)
+                self.out_proj = nn.Linear(d, d, bias=False)
+
+            def forward(self, x: torch.Tensor, cache: Optional[_HybridCache] = None) -> torch.Tensor:
+                B, T, D = x.shape
+                u = self.in_proj(x)
+                prev_conv = (
+                    cache.conv_states[self.layer_idx]
+                    if (cache is not None and cache.conv_states[self.layer_idx] is not None)
+                    else torch.zeros(B, D, d_conv - 1, dtype=x.dtype, device=x.device)
+                )
+                prev_ssm = (
+                    cache.ssm_states[self.layer_idx]
+                    if (cache is not None and cache.ssm_states[self.layer_idx] is not None)
+                    else torch.zeros(B, D, d_state, dtype=x.dtype, device=x.device)
+                )
+                # Causal depthwise conv1d over [prev_conv, u^T].
+                u_t = u.transpose(1, 2)  # [B, D, T]
+                padded = torch.cat([prev_conv, u_t], dim=-1)  # [B, D, T + d_conv - 1]
+                conv_outs = []
+                for t in range(T):
+                    win = padded[:, :, t : t + d_conv]
+                    conv_outs.append((win * self.conv_w.unsqueeze(0)).sum(dim=-1))
+                conv_y = torch.stack(conv_outs, dim=1)  # [B, T, D]
+                a = torch.sigmoid(self.decay).view(1, D, 1)
+                b_seq = self.b_proj(conv_y)  # [B, T, d_state]
+                c_seq = self.c_proj(conv_y)  # [B, T, d_state]
+                ssm = prev_ssm
+                outs = []
+                for t in range(T):
+                    ssm = a * ssm + conv_y[:, t, :].unsqueeze(-1) * b_seq[:, t, :].unsqueeze(1)
+                    y_t = (ssm * c_seq[:, t, :].unsqueeze(1)).sum(dim=-1)
+                    outs.append(y_t)
+                if cache is not None:
+                    cache.conv_states[self.layer_idx] = padded[:, :, -(d_conv - 1) :]
+                    cache.ssm_states[self.layer_idx] = ssm
+                return self.out_proj(torch.stack(outs, dim=1))
+
+        class _AttnMixer(nn.Module):
+            def __init__(self, d: int, layer_idx: int) -> None:
+                super().__init__()
+                self.layer_idx = layer_idx
+                self.q_proj = nn.Linear(d, d, bias=False)
+                self.k_proj = nn.Linear(d, d, bias=False)
+                self.v_proj = nn.Linear(d, d, bias=False)
+                self.o_proj = nn.Linear(d, d, bias=False)
+
+            def forward(self, x: torch.Tensor, cache: Optional[_HybridCache] = None) -> torch.Tensor:
+                B, T, D = x.shape
+                q = self.q_proj(x)
+                k = self.k_proj(x)
+                v = self.v_proj(x)
+                if cache is not None and cache.key_cache[self.layer_idx] is not None:
+                    k_all = torch.cat([cache.key_cache[self.layer_idx], k], dim=1)
+                    v_all = torch.cat([cache.value_cache[self.layer_idx], v], dim=1)
+                else:
+                    k_all, v_all = k, v
+                if cache is not None:
+                    cache.key_cache[self.layer_idx] = k_all
+                    cache.value_cache[self.layer_idx] = v_all
+                scores = torch.matmul(q, k_all.transpose(-2, -1)) / math.sqrt(D)
+                # Causal mask over the last T positions attending to k_all.
+                k_len = int(k_all.shape[1])
+                q_pos = torch.arange(k_len - T, k_len, device=x.device).unsqueeze(1)
+                k_pos = torch.arange(k_len, device=x.device).unsqueeze(0)
+                scores = scores.masked_fill(k_pos > q_pos, -1e9)
+                attn = torch.softmax(scores, dim=-1)
+                return self.o_proj(torch.matmul(attn, v_all))
+
+        class _MoeMixer(nn.Module):
+            def __init__(self, d: int) -> None:
+                super().__init__()
+                self.w1 = nn.Linear(d, d * 2, bias=False)
+                self.w2 = nn.Linear(d * 2, d, bias=False)
+                self.router = nn.Linear(d, 4, bias=False)
+                self.call_count = 0
+
+            def forward(self, x: torch.Tensor):
+                self.call_count += 1
+                return self.w2(torch.relu(self.w1(x))), self.router(x)
+
+        class _NemotronHBlock(nn.Module):
+            def __init__(self, d: int, layer_idx: int, block_type: str) -> None:
+                super().__init__()
+                self.block_type = block_type
+                self.gradient_checkpointing = False
+                if block_type == "mamba":
+                    self.mixer = _Mamba2Mixer(d, layer_idx)
+                elif block_type == "attention":
+                    self.mixer = _AttnMixer(d, layer_idx)
+                else:
+                    self.mixer = _MoeMixer(d)
+
+            def forward(self, x: torch.Tensor, cache: Optional[_HybridCache] = None) -> torch.Tensor:
+                eff_cache = None if (self.gradient_checkpointing and self.training) else cache
+                if self.block_type in ("mamba", "attention"):
+                    return x + 0.25 * self.mixer(x, cache=eff_cache)
+                out, _r = self.mixer(x)
+                return x + 0.25 * out
+
+        class _MiniNemotronH(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.config = cfg
+                self.backbone = nn.Module()
+                self.backbone.gradient_checkpointing = False
+                btypes = ["mamba", "moe", "attention", "mamba", "moe", "attention"]
+                self.backbone.layers = nn.ModuleList(
+                    [_NemotronHBlock(d_model, i, bt) for i, bt in enumerate(btypes)]
+                )
+                self.lm_head = nn.Linear(d_model, 12, bias=False)
+
+            def forward_seq(self, x: torch.Tensor, cache: Optional[_HybridCache] = None) -> torch.Tensor:
+                use_c = None if (self.backbone.gradient_checkpointing and self.training) else cache
+                h = x
+                for lyr in self.backbone.layers:
+                    h = lyr(h, cache=use_c)
+                return self.lm_head(h)
+
+        x_doc = torch.randn(1, 5, d_model)
+        x_qa = torch.randn(1, 4, d_model)
+        y_target = torch.randn(1, 4, 12)
+
+        # Reference joint continuous doc+QA forward/backward.
+        m_ref = _MiniNemotronH()
+        m_ref.train()
+        out_joint = m_ref.forward_seq(torch.cat([x_doc, x_qa], dim=1), cache=None)
+        loss_joint = (out_joint[:, 5:, :] - y_target).pow(2).mean()
+        loss_joint.backward()
+        ref_grads = {
+            name: p.grad.detach().clone()
+            for name, p in m_ref.named_parameters()
+            if p.grad is not None
+        }
+
+        # Two-Pass Hybrid VJP with `enable_hybrid_cache_safe_mlp_checkpointing` (auto family detection!).
+        m_vjp = copy.deepcopy(m_ref)
+        m_vjp.zero_grad(set_to_none=True)
+        m_vjp.train()
+        m_vjp.backbone.gradient_checkpointing = True
+        for lyr in m_vjp.backbone.layers:
+            lyr.gradient_checkpointing = True
+
+        gc_info, restore_gc = hsv.enable_hybrid_cache_safe_mlp_checkpointing(m_vjp, family="auto")
+        try:
+            self.assertEqual(gc_info["family"], "cascade3")
+            # ONLY MoE layers (1, 4) wrapped — NEVER Mamba-2 (0, 3) or Attention (2, 5)!
+            self.assertEqual(gc_info["wrapped_layer_indices"], (1, 4))
+            self.assertEqual(gc_info["wrapped_mlp_layers"], 2)
+            self.assertEqual(gc_info["disabled_layer_gc_modules"], 7)
+
+            ctrl = hsv.HybridStateVjpController("cascade3", spec=spec, strict_layer_roles=True)
+            with torch.no_grad():
+                c_doc = _HybridCache(6)
+                _ = m_vjp.forward_seq(x_doc, cache=c_doc)
+            snap_doc = hsv.capture_nemotron_h_cache_snapshot(c_doc, spec=spec, n_pos=5, clone_tensors=True)
+            self.assertEqual(sorted(snap_doc.attn_kv.keys()), [2, 5])
+            self.assertEqual(sorted(snap_doc.recurrent_states.keys()), [0, 3])
+            self.assertEqual(sorted(snap_doc.conv_states.keys()), [0, 3])
+
+            # Pass 1: QA forward/backward from restored leaf cache.
+            staged = ctrl.stage_for_qa_pass(snap_doc)
+            c_qa = hsv.restore_nemotron_h_cache_from_snapshot(
+                staged, _HybridCache(6), spec=spec, preserve_autograd=True
+            )
+            self.assertTrue(c_qa.has_previous_state)
+            self.assertEqual(c_qa._seen_tokens, 5)
+            out_qa = m_vjp.forward_seq(x_qa, cache=c_qa)
+            self.assertLess(float((out_qa - out_joint[:, 5:, :]).abs().max().item()), 1e-5)
+            loss_qa = (out_qa - y_target).pow(2).mean()
+            loss_qa.backward()
+            up_grads = ctrl.consume_state_grads(require_all_grads=True)
+            # 2 attn*(K,V) + 2 mamba*(ssm,conv) = 8 differentiable state tensors!
+            self.assertEqual(len(up_grads), 8)
+
+            # Pass 2: Full-doc VJP replay with MoE checkpoint recomputation active!
+            for idx_moe in (1, 4):
+                m_vjp.backbone.layers[idx_moe].mixer.call_count = 0
+
+            def _capture_live() -> hsv.HybridStateSnapshot:
+                c_live = _HybridCache(6)
+                _ = m_vjp.forward_seq(x_doc, cache=c_live)
+                return hsv.capture_nemotron_h_cache_snapshot(c_live, spec=spec, n_pos=5, clone_tensors=False)
+
+            n_terms = ctrl.replay_doc_state_vjp(_capture_live, up_grads, model=m_vjp)
+            self.assertEqual(n_terms, 8)
+            self.assertEqual(m_vjp.backbone.layers[1].mixer.call_count, 2)
+            self.assertEqual(m_vjp.backbone.layers[4].mixer.call_count, 2)
+
+            max_grad_diff = 0.0
+            for name, expected_g in ref_grads.items():
+                actual_p = dict(m_vjp.named_parameters())[name]
+                self.assertIsNotNone(actual_p.grad, f"Missing grad on {name}")
+                diff = float((actual_p.grad - expected_g).abs().max().item())
+                max_grad_diff = max(max_grad_diff, diff)
+            self.assertLess(max_grad_diff, 1e-5, f"Cascade 3 Two-Pass VJP max_grad_diff={max_grad_diff}")
+        finally:
+            restore_gc()
+        self.assertTrue(m_vjp.backbone.gradient_checkpointing)
+        self.assertTrue(all("forward" not in m_vjp.backbone.layers[i].mixer.__dict__ for i in (1, 4)))
+
+        # 3. Cascade 3 `layout="prefix"` 128/84 partial-RoPE / NoPE verification:
+        #    rotary [0..84) stays identity; pure-NoPE group [96..128) prioritized over boundary [84..96).
+        rot_c, nope_c = p58.get_partial_rope_subspace_indices(128, 84, layout="prefix")
+        self.assertEqual(rot_c, list(range(0, 84)))
+        self.assertEqual(nope_c, list(range(84, 128)))
+        scores = torch.ones(128)
+        for idx_hi in (85, 88, 97, 105, 118, 125):
+            scores[idx_hi] = 40.0
+        c_perm = p58.compute_group32_coordinate_permutation(
+            scores, head_dim=128, rope_dim=84, permute_rotary=False, layout="prefix"
+        )
+        # Rotary [0..84) strictly identity-mapped.
+        self.assertEqual(c_perm[:84].tolist(), list(range(0, 84)))
+        # Top-6 NoPE outlier coordinates are clustered into the pure-NoPE group-32 [96..128)
+        # rather than contaminating the rotary-sharing boundary group [64..96)!
+        top6_dest = sorted(int(c_perm[96 + k].item()) for k in range(6))
+        self.assertEqual(top6_dest, [85, 88, 97, 105, 118, 125])
+
+    def test_cmi_paired_plasticity_mirrored_stability_twins(self) -> None:
+        import build_multidoc_conflict_slice as bmcs
+
+        # Default ratio (0.25) and explicit ratio (0.50) generate exact 1:1 balanced twin pairs.
+        rows = bmcs.generate_multidoc_conflict_rows(n_rows=20, seed=1234, mirrored_stability_ratio=0.5)
+        self.assertEqual(len(rows), 20)
+        plas = [r for r in rows if r.get("twin_role") == "plasticity"]
+        stab = [r for r in rows if r.get("twin_role") == "mirrored_stability"]
+        self.assertEqual(len(plas), 5)
+        self.assertEqual(len(stab), 5)
+
+        by_pair: Dict[str, Dict[str, Dict[str, str]]] = {}
+        for r in plas + stab:
+            by_pair.setdefault(r["twin_pair_id"], {})[r["twin_role"]] = r
+        self.assertEqual(len(by_pair), 5)
+
+        for pid, pair in by_pair.items():
+            rp = pair["plasticity"]
+            rs = pair["mirrored_stability"]
+            self.assertEqual(rp["question"], rs["question"])
+            self.assertEqual(rp["source"], "multidoc_twin_plasticity_override")
+            self.assertEqual(rs["source"], "multidoc_twin_mirrored_stability")
+            # Answers must differ: plasticity chooses newer override V_new; mirrored-stability keeps V_base!
+            val_p = rp["answer"].split("]", 1)[1].strip()
+            val_s = rs["answer"].split("]", 1)[1].strip()
+            self.assertNotEqual(val_p, val_s, f"Twin pair {pid} answers collided")
+            # Mirrored-stability transient exception doc must NOT leak V_base into the newer doc.
+            self.assertIn("transient exception", rs["doc_txt"])
+            exc_marker = rs["doc_txt"].index("One-off incident drill")
+            exc_end = rs["doc_txt"].index("[/mem:", exc_marker)
+            exc_body = rs["doc_txt"][exc_marker:exc_end]
+            self.assertIn(val_p, exc_body)
+            self.assertNotIn(val_s, exc_body)
+
+        # Ratio 0.0 produces purely legacy rows with zero twins; invalid ratio fails closed.
+        legacy = bmcs.generate_multidoc_conflict_rows(n_rows=12, seed=7, mirrored_stability_ratio=0.0)
+        self.assertEqual(len(legacy), 12)
+        self.assertTrue(all("twin_role" not in r for r in legacy))
+        with self.assertRaises(ValueError):
+            bmcs.generate_multidoc_conflict_rows(n_rows=10, mirrored_stability_ratio=1.5)
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_w20_lever3_quant_cell_margin_stability_loss_and_flags(self) -> None:
+        import math
+        import torch
+        import train_approach2_mongrel_kv_lora as t2
+
+        # 1. Default CLI flags keep Lever #3 strictly off (zero change to existing runs) + fail-closed validation.
+        args_def = t2.build_arg_parser().parse_args(["--output-dir", "/tmp/out_l3"])
+        self.assertEqual(args_def.w20_quant_margin_weight, 0.0)
+        self.assertEqual(args_def.w20_quant_margin_tau, 1.0)
+        self.assertEqual(args_def.w20_quant_margin_alpha, 1.5)
+        with self.assertRaises(ValueError):
+            t2.validate_p10b_distill_args(w20_quant_margin_weight=-0.1)
+        with self.assertRaises(ValueError):
+            t2.validate_p10b_distill_args(w20_quant_margin_tau=-0.5)
+        with self.assertRaises(ValueError):
+            t2.validate_p10b_distill_args(w20_quant_margin_alpha=-1.0)
+        with self.assertRaises(ValueError):
+            t2.validate_text_rag_only_args(True, 0.0, 0.0, w20_quant_margin_weight=0.1)
+
+        # 2. Group-32 step sizes match exact analytical `amax / qmax` (and 0 for BF16).
+        t = torch.zeros(1, 2, 40)
+        t[0, 0, 5] = 14.0  # group 0 amax = 14.0 -> 4-bit Delta = 2.0
+        t[0, 0, 35] = -7.0  # group 1 (tail 8 elems) amax = 7.0 -> 4-bit Delta = 1.0
+        d4 = t2.compute_group32_quant_step_sizes(torch, t, 4, group_size=32)
+        self.assertEqual(tuple(d4.shape), (1, 2, 40))
+        self.assertAlmostEqual(float(d4[0, 0, 0].item()), 2.0, places=6)
+        self.assertAlmostEqual(float(d4[0, 0, 39].item()), 1.0, places=6)
+        d16 = t2.compute_group32_quant_step_sizes(torch, t, 16, group_size=32)
+        self.assertEqual(float(d16.abs().max().item()), 0.0)
+
+        # 3. Analytical Lever #3 formula `[tau - m_t + alpha * sqrt(sum g^2 Delta^2 / 12)]_+`
+        #    and live gradients on BOTH weights (widening m_t) AND KV peak outlier (shrinking Delta)!
+        torch.manual_seed(77)
+        kv = torch.zeros(1, 1, 32, requires_grad=True)
+        with torch.no_grad():
+            kv[0, 0, 0] = 7.0  # Peak outlier: 4-bit Delta = 7.0 / 7.0 = 1.0 across all 32 coords!
+            kv[0, 0, 1] = 2.0
+        w_out = torch.zeros(32, 4, requires_grad=True)
+        with torch.no_grad():
+            w_out[0, 1] = 0.20  # gold token = 1
+            w_out[1, 1] = 0.50
+            w_out[1, 2] = 0.25  # runner-up = 2
+
+        # qa_ids: [q0, gold_1, gold_3], q_len=1 -> ans positions at logits index 0 and 1.
+        # Position 0 depends directly on kv @ w_out; position 1 has huge safe margin (+20).
+        logit_p0 = torch.matmul(kv.reshape(1, 32), w_out)  # [1, 4]
+        logit_p1 = torch.tensor([[0.0, 0.0, 0.0, 20.0]])  # huge safe margin at pos 1
+        student_logits = torch.stack([logit_p0, logit_p1], dim=1)  # [1, 2, 4]
+
+        # Hand calculation for pos 0 (worst token):
+        # gold logit = 7*0.2 + 2*0.5 = 2.4; runner-up logit (tok 2) = 2*0.25 = 0.5 -> m_0 = 1.9
+        # dm_0/dkv: coord 0 has g=0.20, coord 1 has g=0.50-0.25=0.25, rest 0.
+        # Delta = 1.0 on all 32 coords -> var = (0.20^2 + 0.25^2) * 1.0^2 / 12 = 0.1025 / 12.
+        expected_m0 = 1.9
+        expected_sigma = math.sqrt((0.20**2 + 0.25**2) / 12.0 + 1e-12)
+        tau = 1.85  # m_0 > tau alone, so hinge fires ONLY because alpha * sigma pushes above m_0!
+        alpha = 2.0
+        expected_loss = max(0.0, tau - expected_m0 + alpha * expected_sigma)
+        self.assertGreater(expected_loss, 0.0)
+
+        for mode in ("worst_token", "per_token"):
+            kv.grad = None
+            w_out.grad = None
+            logit_p0 = torch.matmul(kv.reshape(1, 32), w_out)
+            student_logits = torch.stack([logit_p0, logit_p1], dim=1)
+            loss_t, loss_f, stats = t2.compute_w20_quant_cell_margin_stability_loss(
+                torch,
+                student_logits,
+                qa_ids=[0, 1, 3],
+                q_len=1,
+                kv_tensors_with_bits=[(kv, 4)],
+                tau=tau,
+                alpha=alpha,
+                mode=mode,
+            )
+            self.assertIsNotNone(loss_t)
+            if mode == "worst_token":
+                self.assertAlmostEqual(loss_f, expected_loss, places=5)
+                self.assertAlmostEqual(stats["min_margin"], expected_m0, places=5)
+                self.assertAlmostEqual(stats["noise_std"], expected_sigma, places=5)
+            else:
+                # Pos 1 has margin 20.0 -> hinge 0.0 -> mean across 2 tokens is expected_loss / 2.
+                self.assertAlmostEqual(loss_f, expected_loss / 2.0, places=5)
+            loss_t.backward()
+            # Weights get live gradient pushing gold logit up & runner-up down.
+            self.assertIsNotNone(w_out.grad)
+            self.assertLess(float(w_out.grad[0, 1].item()), 0.0)
+            self.assertGreater(float(w_out.grad[1, 2].item()), 0.0)
+            # KV peak outlier (coord 0) gets live gradient from BOTH -m_0 and +alpha*sigma (through Delta)!
+            self.assertIsNotNone(kv.grad)
+            self.assertTrue(torch.isfinite(kv.grad).all())
+
+        # Wrong token_mask length fails closed.
+        with self.assertRaises(ValueError):
+            t2.compute_w20_quant_cell_margin_stability_loss(
+                torch,
+                student_logits.detach().requires_grad_(True),
+                qa_ids=[0, 1, 3],
+                q_len=1,
+                kv_tensors_with_bits=[],
+                token_mask=[True],
+            )
+
+        # Disconnected KV tensor fails closed unless allow_disconnected_kv=True.
+        disconnected_kv = torch.randn(1, 1, 32, requires_grad=True)
+        with self.assertRaisesRegex(RuntimeError, "disconnected"):
+            t2.compute_w20_quant_cell_margin_stability_loss(
+                torch,
+                torch.matmul(kv.reshape(1, 32), w_out).unsqueeze(1),
+                qa_ids=[0, 1],
+                q_len=1,
+                kv_tensors_with_bits=[(disconnected_kv, 4)],
+                tau=tau,
+                alpha=alpha,
+            )
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_w20_lever3_live_recompute_controller_produces_nonzero_sigma_and_kv_grads(self) -> None:
+        """P1-2 regression test: under W19 `set_doc_live_recompute`, `controller.last_live_doc_kv`
+        captures connected `(dk_live, dv_live)` so Lever #3 produces non-zero `sigma` AND live
+        gradients into `k_proj`/`v_proj` (while bypassed `doc_kv_leaves` fails closed)."""
+        import math
+        import torch
+        import torch.nn as nn
+        import approach2_p58_mongrel_kv as p58
+        import train_approach2_mongrel_kv_lora as t2
+
+        torch.manual_seed(2026)
+        d_model = 32
+        head_dim = 32
+        n_q = 2
+        n_kv = 1
+
+        class _LiveAttn(nn.Module):
+            def __init__(self, *, is_sliding: bool = False) -> None:
+                super().__init__()
+                self.head_dim = head_dim
+                self.num_key_value_groups = n_q // n_kv
+                self.scaling = 1.0 / math.sqrt(head_dim)
+                self.is_sliding = is_sliding
+                self.is_kv_shared_layer = False
+                self.store_full_length_kv = True
+                self.layer_type = "sliding_attention" if is_sliding else "full_attention"
+                self.q_proj = nn.Linear(d_model, n_q * head_dim, bias=False)
+                self.k_proj = nn.Linear(d_model, n_kv * head_dim, bias=False)
+                self.v_proj = nn.Linear(d_model, n_kv * head_dim, bias=False)
+                self.q_norm = nn.Identity()
+                self.k_norm = nn.Identity()
+                self.v_norm = nn.Identity()
+                self.o_proj = nn.Linear(n_q * head_dim, d_model, bias=False)
+
+            def forward(self, hidden_states, position_embeddings, attention_mask, shared_kv_states=None, **kwargs):
+                return hidden_states, None
+
+        class _Layer(nn.Module):
+            def __init__(self, *, is_sliding: bool = False) -> None:
+                super().__init__()
+                self.self_attn = _LiveAttn(is_sliding=is_sliding)
+
+        def _noop_rope(t, cos, sin, unsqueeze_dim=2):
+            return t
+
+        def _simple_attn(attn, q, k, v, attn_mask, scaling=1.0, dropout=0.0):
+            kr = p58._repeat_kv(k, attn.num_key_value_groups)
+            vr = p58._repeat_kv(v, attn.num_key_value_groups)
+            scores = torch.matmul(q, kr.transpose(-2, -1)) * scaling
+            if attn_mask is not None:
+                scores = scores + attn_mask
+            probs = torch.softmax(scores, dim=-1)
+            out = torch.matmul(probs, vr).transpose(1, 2)
+            return out, None
+
+        s_layer = _Layer(is_sliding=True)
+        layer = _Layer(is_sliding=False)
+        lm_head = nn.Linear(d_model, 6, bias=False)
+        ctrl = p58.MongrelKvController([s_layer, layer], _noop_rope, _simple_attn, sliding_window=16)
+        ctrl.sliding_donor_layer = 0
+        ctrl.full_donor_layer = 1
+        ctrl.first_consumer_layer = 2
+        ctrl.install()
+        try:
+            h_doc = torch.randn(1, 4, d_model)
+            pe_doc = (torch.ones(1, 4, head_dim), torch.zeros(1, 4, head_dim))
+            h_qa = torch.randn(1, 2, d_model)
+            pe_qa = (torch.ones(1, 2, head_dim), torch.zeros(1, 2, head_dim))
+
+            with torch.no_grad():
+                k_staged, v_staged = ctrl._compute_kv_only(layer.self_attn, h_doc, pe_doc)
+                k_staged = p58.quantize_dequantize_kv(k_staged, 4, group_size=32)
+                v_staged = p58.quantize_dequantize_kv(v_staged, 4, group_size=32)
+
+            ctrl.set_concat_kv({1: (k_staged, v_staged)}, [1], target_device=torch.device("cpu"), requires_kv_grad=True)
+            ctrl.set_doc_live_recompute({1: (h_doc, pe_doc)}, quant_bits_by_layer={1: (4, 4)})
+            y_qa, _ = layer.self_attn(
+                hidden_states=h_qa,
+                position_embeddings=pe_qa,
+                attention_mask=None,
+                shared_kv_states=None,
+            )
+            logits = lm_head(y_qa)  # [1, 2, 6]
+
+            self.assertIn(1, ctrl.last_live_doc_kv)
+            dk_live, dv_live = ctrl.last_live_doc_kv[1]
+            # Verify bypassed `doc_kv_leaves` fails closed while connected `last_live_doc_kv` succeeds!
+            with self.assertRaisesRegex(RuntimeError, "disconnected"):
+                t2.compute_w20_quant_cell_margin_stability_loss(
+                    torch,
+                    logits,
+                    qa_ids=[0, 1],
+                    q_len=1,
+                    kv_tensors_with_bits=[
+                        (ctrl.doc_kv_leaves[1][0], 4),
+                        (ctrl.doc_kv_leaves[1][1], 4),
+                    ],
+                    tau=5.0,
+                    alpha=2.0,
+                )
+            loss_t, loss_f, stats = t2.compute_w20_quant_cell_margin_stability_loss(
+                torch,
+                logits,
+                qa_ids=[0, 1],
+                q_len=1,
+                kv_tensors_with_bits=[(dk_live, 4), (dv_live, 4)],
+                tau=5.0,
+                alpha=2.0,
+            )
+            self.assertIsNotNone(loss_t)
+            self.assertGreater(loss_f, 0.0)
+            self.assertGreater(stats["noise_std"], 0.0, "Expected non-zero sigma under set_doc_live_recompute!")
+            loss_t.backward()
+            self.assertIsNotNone(layer.self_attn.k_proj.weight.grad)
+            self.assertIsNotNone(layer.self_attn.v_proj.weight.grad)
+            self.assertGreater(float(layer.self_attn.k_proj.weight.grad.abs().sum().item()), 0.0)
+            self.assertGreater(float(layer.self_attn.v_proj.weight.grad.abs().sum().item()), 0.0)
+        finally:
+            ctrl.set_doc_live_recompute(None)
+            self.assertEqual(ctrl.last_live_doc_kv, {})
+            ctrl.set_off()
+            ctrl.uninstall()
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_real_transformers_nemotron_h_for_causal_lm_two_pass_vjp_and_moe_gc(self) -> None:
+        """P1-1 real-HF regression test: verify `capture_nemotron_h_cache_snapshot`,
+        `restore_nemotron_h_cache_from_snapshot`, `make_nemotron_h_autograd_safe_cache`,
+        and `enable_hybrid_cache_safe_mlp_checkpointing` against real `transformers`
+        `NemotronHForCausalLM` + `DynamicCache` (0 in-place `.copy_()` crashes,
+        exact QA parity, and exact `< 1e-5` Two-Pass VJP gradient parity)."""
+        import copy
+        import torch
+        import hybrid_state_vjp as hsv
+
+        try:
+            from transformers import DynamicCache, NemotronHConfig, NemotronHForCausalLM
+        except Exception as exc:
+            self.skipTest(f"transformers NemotronHForCausalLM unavailable: {exc}")
+
+        torch.manual_seed(42)
+        cfg = NemotronHConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=6,
+            hybrid_override_pattern="ME*ME*",
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            mamba_num_heads=4,
+            mamba_head_dim=8,
+            ssm_state_size=8,
+            conv_kernel=3,
+            n_groups=1,
+            chunk_size=4,
+            n_routed_experts=4,
+            n_shared_experts=1,
+            num_experts_per_tok=2,
+            moe_intermediate_size=16,
+            moe_shared_expert_intermediate_size=16,
+            tie_word_embeddings=False,
+        )
+        # Verify real HF `layers_block_type` (which includes "linear_attention" / "mamba") resolves cleanly!
+        roles_from_pat = hsv.resolve_cascade3_layer_roles(cfg)
+        self.assertEqual(roles_from_pat["mamba"], (0, 3))
+        self.assertEqual(roles_from_pat["moe"], (1, 4))
+        self.assertEqual(roles_from_pat["attention"], (2, 5))
+        if hasattr(cfg, "layers_block_type") and cfg.layers_block_type:
+            roles_from_bt = hsv.resolve_cascade3_layer_roles(
+                {"layers_block_type": list(cfg.layers_block_type), "num_hidden_layers": 6}
+            )
+            self.assertEqual(roles_from_bt["attention"], (2, 5))
+            self.assertEqual(roles_from_bt["mamba"], (0, 3))
+
+        spec = hsv.build_cascade3_spec_from_config(cfg)
+        doc_ids = torch.tensor([[3, 7, 11, 15, 19]], dtype=torch.long)
+        qa_ids = torch.tensor([[23, 27, 31]], dtype=torch.long)
+        full_ids = torch.cat([doc_ids, qa_ids], dim=1)
+        qa_targets = torch.tensor([[1, 2, 3]], dtype=torch.long)
+
+        # 1. Reference joint continuous forward/backward.
+        m_ref = NemotronHForCausalLM(cfg).float()
+        m_ref.train()
+        out_full = m_ref(input_ids=full_ids, use_cache=False).logits[:, 5:, :]
+        loss_ref = torch.nn.functional.cross_entropy(out_full.reshape(-1, 64), qa_targets.reshape(-1))
+        loss_ref.backward()
+        ref_grads = {
+            n: p.grad.detach().clone()
+            for n, p in m_ref.named_parameters()
+            if p.grad is not None
+        }
+
+        # 2. Clone model, enable HF layer-level GC (broken for cache!), then switch to
+        #    `enable_hybrid_cache_safe_mlp_checkpointing` and run full Two-Pass VJP!
+        m_vjp = copy.deepcopy(m_ref)
+        m_vjp.zero_grad(set_to_none=True)
+        m_vjp.train()
+        m_vjp.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+        gc_info, restore_gc = hsv.enable_hybrid_cache_safe_mlp_checkpointing(m_vjp, family="auto")
+        try:
+            self.assertEqual(gc_info["family"], "cascade3")
+            self.assertEqual(gc_info["wrapped_layer_indices"], (1, 4))
+
+            ctrl = hsv.HybridStateVjpController("cascade3", spec=spec, strict_layer_roles=True)
+            with torch.no_grad():
+                c_doc = DynamicCache(config=cfg)
+                _ = m_vjp(input_ids=doc_ids, past_key_values=c_doc, use_cache=True)
+            snap_doc = hsv.capture_nemotron_h_cache_snapshot(c_doc, spec=spec, n_pos=5, clone_tensors=True)
+
+            staged = ctrl.stage_for_qa_pass(snap_doc)
+            c_qa = hsv.restore_nemotron_h_cache_from_snapshot(
+                staged, DynamicCache(config=cfg), spec=spec, preserve_autograd=True
+            )
+            # `DynamicCache.has_previous_state` MUST remain a callable method returning True!
+            self.assertTrue(callable(c_qa.has_previous_state))
+            self.assertTrue(c_qa.has_previous_state(0))
+            self.assertTrue(c_qa.has_previous_state(3))
+            self.assertEqual(c_qa.get_seq_length(2), 5)
+
+            out_qa = m_vjp(input_ids=qa_ids, past_key_values=c_qa, use_cache=True).logits
+            qa_max_diff = float((out_qa - out_full.detach()).abs().max().item())
+            self.assertLess(qa_max_diff, 1e-5, f"Real NemotronH QA parity max_diff={qa_max_diff}")
+
+            loss_qa = torch.nn.functional.cross_entropy(out_qa.reshape(-1, 64), qa_targets.reshape(-1))
+            loss_qa.backward()
+            up_grads = ctrl.consume_state_grads(require_all_grads=True)
+            self.assertEqual(len(up_grads), 8)
+
+            def _capture_live() -> hsv.HybridStateSnapshot:
+                c_live = hsv.make_nemotron_h_autograd_safe_cache(DynamicCache(config=cfg))
+                _ = m_vjp(input_ids=doc_ids, past_key_values=c_live, use_cache=True)
+                return hsv.capture_nemotron_h_cache_snapshot(c_live, spec=spec, n_pos=5, clone_tensors=False)
+
+            n_terms = ctrl.replay_doc_state_vjp(_capture_live, up_grads, model=m_vjp)
+            self.assertEqual(n_terms, 8)
+
+            max_grad_diff = 0.0
+            for name, exp_g in ref_grads.items():
+                act_p = dict(m_vjp.named_parameters())[name]
+                self.assertIsNotNone(act_p.grad, f"Missing grad on real NemotronH param {name}")
+                max_grad_diff = max(max_grad_diff, float((act_p.grad - exp_g).abs().max().item()))
+            self.assertLess(
+                max_grad_diff,
+                1e-5,
+                f"Real NemotronH Two-Pass VJP max_grad_diff={max_grad_diff}",
+            )
+        finally:
+            restore_gc()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

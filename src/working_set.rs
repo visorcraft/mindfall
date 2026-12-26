@@ -119,6 +119,20 @@ impl WorkingSetController {
         self.entries.get(key)
     }
 
+    /// Return `(pinned_bytes, pinned_entries)` across all currently pinned entries
+    /// excluding an optional key (used for strict atomic budget pre-checks).
+    pub fn pinned_usage_excluding(&self, exclude_key: Option<&str>) -> (usize, usize) {
+        let mut bytes = 0usize;
+        let mut count = 0usize;
+        for (k, e) in &self.entries {
+            if e.pin_count > 0 && exclude_key.is_none_or(|ex| k.as_str() != ex) {
+                bytes = bytes.saturating_add(e.size_bytes);
+                count = count.saturating_add(1);
+            }
+        }
+        (bytes, count)
+    }
+
     pub fn eviction_log(&self) -> &[WorkingSetEvictionEvent] {
         &self.eviction_log
     }
@@ -159,6 +173,27 @@ impl WorkingSetController {
         entry.last_access_seq = self.seq;
         entry.hotness_score = entry.hotness_score.saturating_add(hotness_boost.max(1));
         true
+    }
+
+    /// Eagerly demote an unpinned resident entry to cold priority (`hotness_score = 0`,
+    /// `last_access_seq = 0`) so it is evicted first under memory pressure (e.g. after a
+    /// transactional hybrid-state branch checkpoint's 1-turn post-close hot-pin expires).
+    ///
+    /// Fails closed if the key is absent or still pinned (`pin_count > 0`).
+    pub fn demote_to_cold(&mut self, key: &str) -> Result<()> {
+        let entry = self
+            .entries
+            .get_mut(key)
+            .ok_or_else(|| MindfallError::Protocol(format!("working set key not found: {key}")))?;
+        if entry.pin_count > 0 {
+            return Err(MindfallError::Protocol(format!(
+                "cannot demote pinned working-set entry '{key}' (pin_count={})",
+                entry.pin_count
+            )));
+        }
+        entry.hotness_score = 0;
+        entry.last_access_seq = 0;
+        Ok(())
     }
 
     /// Admit or refresh an entry, deterministically evicting unpinned lowest-hotness /
@@ -358,5 +393,29 @@ mod tests {
         assert_eq!(ws.eviction_log().len(), 16);
         assert_eq!(ws.eviction_log().last().unwrap().trigger_key, "k199");
         assert!(ws.eviction_log().first().unwrap().seq < ws.eviction_log().last().unwrap().seq);
+    }
+
+    #[test]
+    fn demote_to_cold_refuses_pinned_and_evicts_first_when_unpinned() {
+        let mut ws = WorkingSetController::new(WorkingSetBudget {
+            max_bytes: 64,
+            max_entries: 3,
+        });
+        ws.admit("warm_old", 16, 1, 10, false).unwrap();
+        ws.admit("branch_ckpt", 16, 1, 100, true).unwrap();
+        ws.admit("warm_new", 16, 1, 20, false).unwrap();
+
+        // Still pinned -> demote must fail closed.
+        assert!(ws.demote_to_cold("branch_ckpt").is_err());
+
+        // Unpin then demote to cold -> becomes first eviction victim despite higher prior hotness.
+        assert_eq!(ws.unpin("branch_ckpt").unwrap(), 0);
+        ws.demote_to_cold("branch_ckpt").unwrap();
+        let evs = ws.admit("incoming", 32, 1, 5, false).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].evicted_key, "branch_ckpt");
+        assert!(ws.get("branch_ckpt").is_none());
+        assert!(ws.get("warm_old").is_some());
+        assert!(ws.get("warm_new").is_some());
     }
 }

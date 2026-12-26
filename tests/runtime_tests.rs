@@ -14374,3 +14374,569 @@ fn increment_b2_cmi_trust_ring_dominance_and_exact_mem_load_and_mcp_get() {
         other => panic!("expected Load outcome, got {other:?}"),
     }
 }
+
+#[test]
+fn increment_c_typed_persistent_vs_ephemeral_prefix_kv_invalidation() {
+    use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
+    use mindfall::memory_page::{
+        encode_mongrel_kv_blob_v2, quantize_tensor_to_mongrel_kv, sha256_bytes_hex,
+        ExpectedPageQuant, KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob,
+        MongrelKvPageBlob, MongrelKvPageSession, MongrelKvPrefixKeyInput, PagePayload,
+        PrefixKvCacheIndex, PrefixObservationClass,
+    };
+    use mindfall::schema::VALID_OPEN_END;
+    use mindfall::working_set::{WorkingSetBudget, WorkingSetController};
+    use sha2::{Digest as _, Sha256};
+
+    let tmp_pages = tempdir().unwrap();
+    let page_store = MemoryPageStore::open(tmp_pages.path()).unwrap();
+
+    // 1. PrefixKvCacheIndex unit proof: `invalidate_repo` evicts ONLY PersistentWorkspace,
+    //    preserving EphemeralObservation snapshots; policy/memory/tenant/hard invalidations evict both.
+    let mut idx = PrefixKvCacheIndex::new();
+    let mut ws = WorkingSetController::new(WorkingSetBudget {
+        max_bytes: 16 * 1024 * 1024,
+        max_entries: 16,
+    });
+    let make_key = |mem_id: i64, hash: &str| MongrelKvPrefixKeyInput {
+        tenant_id: 1,
+        repo_id: 7,
+        snapshot_epoch: 10,
+        policy_generation: 2,
+        ordered_revisions: vec![(mem_id, 1, hash.into())],
+        tokenizer_fingerprint: "tok_fp".into(),
+        model_fingerprint: "mod_fp".into(),
+        adapter_fingerprint: None,
+        scope: MongrelKvScope::Fa5To23GlobalOnly,
+        quant: KvQuantKind::Bf16,
+        position_contract: "exact".into(),
+        format_version: Some(2),
+        layer_quants: None,
+    };
+    let k_ws = idx
+        .insert_with_class(
+            &make_key(101, "ws_hash_1"),
+            "page_ws_1",
+            1024,
+            16,
+            PrefixObservationClass::PersistentWorkspace,
+            Some(&mut ws),
+        )
+        .unwrap();
+    let k_eph = idx
+        .insert_with_class(
+            &make_key(102, "eph_hash_1"),
+            "page_eph_1",
+            1024,
+            16,
+            PrefixObservationClass::EphemeralObservation,
+            Some(&mut ws),
+        )
+        .unwrap();
+    let k_eph2 = idx
+        .insert_with_class(
+            &make_key(103, "eph_hash_2"),
+            "page_eph_2",
+            1024,
+            16,
+            PrefixObservationClass::EphemeralObservation,
+            Some(&mut ws),
+        )
+        .unwrap();
+
+    // Persistence round-trip preserves observation_class.
+    idx.save_to_store(&page_store).unwrap();
+    let mut reloaded = PrefixKvCacheIndex::load_from_store(&page_store).unwrap();
+    assert_eq!(
+        reloaded.get_entry(&k_ws).unwrap().observation_class,
+        PrefixObservationClass::PersistentWorkspace
+    );
+    assert_eq!(
+        reloaded.get_entry(&k_eph).unwrap().observation_class,
+        PrefixObservationClass::EphemeralObservation
+    );
+
+    // Workspace edit (`invalidate_repo`) evicts ONLY PersistentWorkspace; both ephemeral snapshots survive!
+    assert_eq!(
+        reloaded
+            .invalidate_repo_with_working_set(1, 7, Some(&mut ws))
+            .unwrap(),
+        1
+    );
+    assert!(reloaded.get_entry(&k_ws).is_none());
+    assert!(reloaded.get_entry(&k_eph).is_some());
+    assert!(reloaded.get_entry(&k_eph2).is_some());
+
+    // Explicit memory revocation STILL revokes an ephemeral snapshot referencing that memory_id.
+    assert_eq!(
+        reloaded
+            .invalidate_memory_revision_with_working_set(1, 102, None, Some(&mut ws))
+            .unwrap(),
+        1
+    );
+    assert!(reloaded.get_entry(&k_eph).is_none());
+    assert!(reloaded.get_entry(&k_eph2).is_some());
+
+    // Hard purge (`invalidate_repo_all`) evicts remaining ephemeral snapshots too.
+    assert_eq!(
+        reloaded
+            .invalidate_repo_all_with_working_set(1, 7, Some(&mut ws))
+            .unwrap(),
+        1
+    );
+    assert!(reloaded.is_empty());
+
+    // Legacy v1 JSON lacking `observation_class` deserializes safely as PersistentWorkspace.
+    let legacy_json = serde_json::json!({
+        "prefix_key": "deadbeef",
+        "page_ref": "legacy_page",
+        "tenant_id": 1,
+        "repo_id": 7,
+        "policy_generation": 1,
+        "revisions": [[1, 1]],
+        "blob_bytes": 64,
+        "n_tokens": 4,
+        "inserted_seq": 1,
+        "last_hit_seq": 1,
+        "hit_count": 0
+    });
+    let legacy_entry: mindfall::memory_page::PrefixKvCacheEntry =
+        serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(
+        legacy_entry.observation_class,
+        PrefixObservationClass::PersistentWorkspace
+    );
+
+    // 2. End-to-end `MongrelKvPageSession` proof with real v2 pages:
+    //    `sess.invalidate_repo` invalidates workspace page authorization while preserving ephemeral page!
+    let scope = MongrelKvScope::Fa5To23GlobalOnly;
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    let n_tokens = 2u32;
+    let mut layers = Vec::new();
+    for &lid in scope.layer_ids() {
+        let n_el = n_tokens as usize * geom.global_nkv * geom.global_head_dim;
+        let k_f32: Vec<f32> = (0..n_el).map(|i| ((i % 9) as f32 - 4.0) * 0.05).collect();
+        let v_f32: Vec<f32> = (0..n_el).map(|i| ((i % 7) as f32 - 3.0) * 0.05).collect();
+        let (k_data, k_scales_f16) =
+            quantize_tensor_to_mongrel_kv(&k_f32, KvQuantKind::Int8Group32).unwrap();
+        let (v_data, v_scales_f16) =
+            quantize_tensor_to_mongrel_kv(&v_f32, KvQuantKind::Int8Group32).unwrap();
+        layers.push(MongrelKvLayerBlob {
+            layer_id: lid,
+            head_dim: geom.global_head_dim as u16,
+            is_global: true,
+            quant: Some(KvQuantKind::Int8Group32),
+            k_data,
+            v_data,
+            k_scales_f16,
+            v_scales_f16,
+        });
+    }
+    let wire = encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+        scope,
+        quant: KvQuantKind::Bf16,
+        group_size: 0,
+        n_tokens,
+        n_kv_heads: geom.global_nkv as u16,
+        is_mixed_v2: true,
+        layers,
+    })
+    .unwrap();
+
+    let publish_page = |page_ref: &str, mem_id: i64, raw_text: &[u8]| {
+        let mut h = Sha256::new();
+        h.update(raw_text);
+        h.update([0x01]);
+        h.update(&wire);
+        let checksum: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let manifest = MemoryPageManifest {
+            memory_id: mem_id,
+            revision_id: 1,
+            parent_id: None,
+            lineage_id: mem_id,
+            principal_scope: (1, 7),
+            policy_generation: 2,
+            transaction_generation: 1,
+            valid_from_ts: 1,
+            valid_to_ts: VALID_OPEN_END,
+            content_hash: sha256_bytes_hex(raw_text),
+            source_byte_ranges: vec![(0, raw_text.len())],
+            tokenizer_fingerprint: "tok_fp".into(),
+            token_ids: vec![1, 2],
+            byte_token_map: vec![],
+            embedder_fingerprint: "emb_fp".into(),
+            representation_kind: "mongrel_kv".into(),
+            model_fingerprint: "mod_fp".into(),
+            adapter_fingerprint: None,
+            layer_set: scope.layer_ids().to_vec(),
+            shape: vec![4, n_tokens as usize, geom.global_nkv],
+            dtype: "mixed_v2".into(),
+            quantization: "mixed_v2".into(),
+            position_contract: "abs_rope_sw512".into(),
+            payload_reference: page_ref.into(),
+            checksum,
+            manifest_hmac_hex: None,
+            ..Default::default()
+        };
+        page_store
+            .stage_and_publish(
+                &manifest,
+                &PagePayload {
+                    raw_bytes: raw_text.to_vec(),
+                    latent_blob: Some(wire.clone()),
+                },
+            )
+            .unwrap();
+    };
+    publish_page("ws_file_page", 201, b"fn workspace_code() {}");
+    publish_page("eph_test_page", 202, b"cargo test passed: 366 ok");
+
+    let mut sess = MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 32 * 1024 * 1024,
+            max_entries: 16,
+        },
+        128,
+        1_000_000.0,
+    );
+    let p_ws = sess
+        .prepare_page_wire_only(
+            &page_store,
+            "ws_file_page",
+            1,
+            7,
+            1,
+            1,
+            100,
+            "tok_fp",
+            "mod_fp",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            0,
+        )
+        .unwrap();
+    let p_eph = sess
+        .prepare_page_wire_only(
+            &page_store,
+            "eph_test_page",
+            1,
+            7,
+            1,
+            1,
+            100,
+            "tok_fp",
+            "mod_fp",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            0,
+        )
+        .unwrap();
+    sess.set_page_observation_class(&p_eph, PrefixObservationClass::EphemeralObservation)
+        .unwrap();
+
+    // Workspace repo edit invalidates `p_ws` ONLY; `p_eph` stays authorized and resident!
+    assert_eq!(sess.invalidate_repo(1, 7).unwrap(), 1);
+    assert!(sess
+        .authorize_prepared_page_for_turn(&p_ws, 1, None, 7, 1, 100, true)
+        .is_err());
+    sess.authorize_prepared_page_for_turn(&p_eph, 1, None, 7, 1, 100, true)
+        .unwrap();
+
+    // Hard purge revokes `p_eph` as well.
+    assert_eq!(sess.invalidate_repo_all(1, 7).unwrap(), 1);
+    assert!(sess
+        .authorize_prepared_page_for_turn(&p_eph, 1, None, 7, 1, 100, true)
+        .is_err());
+}
+
+#[test]
+fn increment_c_single_level_transactional_hybrid_branch_fork_rewind_lifecycle() {
+    use mindfall::memory_page::{
+        BranchAuthScope, BranchCheckpointState, MongrelKvPageSession, Stage0MaskedBranchSummary,
+    };
+    use mindfall::working_set::WorkingSetBudget;
+    use std::sync::Mutex;
+
+    let tmp_db = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(tmp_db.path(), 16).unwrap());
+    let sess_arc = Arc::new(Mutex::new(MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 2048,
+            max_entries: 4,
+        },
+        128,
+        1_000_000.0,
+    )));
+    let session_id = sess_arc.lock().unwrap().session_id();
+
+    // Seed two warm resident entries in the working set so we can verify eager cold-demotion eviction order.
+    {
+        let mut sess = sess_arc.lock().unwrap();
+        sess.working_set.admit("warm_a", 512, 1, 10, false).unwrap();
+        sess.working_set.admit("warm_b", 512, 1, 20, false).unwrap();
+    }
+
+    let backend = ScriptedLlamaBackend::from_script("Turn 1 complete.\n<mem_noop/>");
+    let mut rt = MindfallRuntime::new(
+        Arc::clone(&store),
+        backend,
+        None,
+        RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 7,
+            allow_mutations: false,
+            ..RuntimeConfig::default()
+        },
+    )
+    .with_kv_page_session(Some(Arc::clone(&sess_arc)));
+
+    let valid_sha = "a".repeat(64);
+    let scope = BranchAuthScope {
+        tenant_id: 1,
+        repo_id: 7,
+        session_id,
+        policy_generation: 3,
+        snapshot_epoch: 42,
+    };
+
+    // 1. Fork single-level `S_main_pre` branch; nested fork fails closed.
+    let h1 = rt
+        .fork_hybrid_branch("chsp_main_pre_001", &valid_sha, 512, scope.clone())
+        .unwrap();
+    assert_eq!(h1.state, BranchCheckpointState::Active);
+    assert_eq!(
+        sess_arc
+            .lock()
+            .unwrap()
+            .working_set
+            .get(&h1.working_set_key)
+            .unwrap()
+            .pin_count,
+        1
+    );
+    assert!(rt
+        .fork_hybrid_branch("chsp_nested", &valid_sha, 256, scope.clone())
+        .is_err());
+
+    // 2. Strict `#557` scope re-verification rejects ANY mismatch on close/restore.
+    let bad_scopes = [
+        BranchAuthScope {
+            tenant_id: 2,
+            ..scope.clone()
+        },
+        BranchAuthScope {
+            repo_id: 8,
+            ..scope.clone()
+        },
+        BranchAuthScope {
+            session_id: session_id + 1,
+            ..scope.clone()
+        },
+        BranchAuthScope {
+            policy_generation: 4,
+            ..scope.clone()
+        },
+        BranchAuthScope {
+            snapshot_epoch: 43,
+            ..scope.clone()
+        },
+    ];
+    for bad in &bad_scopes {
+        assert!(rt
+            .restore_hybrid_branch_bookmark(h1.branch_id, bad)
+            .is_err());
+        assert!(rt
+            .close_and_rewind_hybrid_branch(
+                h1.branch_id,
+                bad,
+                Stage0MaskedBranchSummary {
+                    branch_id: h1.branch_id,
+                    summary_text: "Compact Stage-0 summary".into(),
+                    masked_observation_refs: vec!["tool_log:1".into()],
+                    omitted_raw_bytes: 8192,
+                    masked_before_main_ingest: true,
+                },
+            )
+            .is_err());
+    }
+    // Unmasked Stage-0 close (masked_before_main_ingest == false) MUST fail closed!
+    assert!(rt
+        .close_and_rewind_hybrid_branch(
+            h1.branch_id,
+            &scope,
+            Stage0MaskedBranchSummary {
+                branch_id: h1.branch_id,
+                summary_text: "Raw unmasked dump".into(),
+                masked_observation_refs: vec![],
+                omitted_raw_bytes: 0,
+                masked_before_main_ingest: false,
+            },
+        )
+        .is_err());
+
+    // 3. Valid Stage-0 masked close rewinds to `S_main_pre` and keeps 1-turn hot-pin alive.
+    let closed = rt
+        .close_and_rewind_hybrid_branch(
+            h1.branch_id,
+            &scope,
+            Stage0MaskedBranchSummary {
+                branch_id: h1.branch_id,
+                summary_text: "Verified 366 Rust tests passed; full log archived off-state.".into(),
+                masked_observation_refs: vec!["obs_test_run_1".into()],
+                omitted_raw_bytes: 65_536,
+                masked_before_main_ingest: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(closed.state, BranchCheckpointState::ClosedHotPinned);
+    assert_eq!(closed.remaining_hot_pin_turns, 1);
+    assert!(closed.stage0_summary.is_some());
+    // Turn +1 restore succeeds while 1-turn hot-pin is active!
+    let restored = rt
+        .restore_hybrid_branch_bookmark(h1.branch_id, &scope)
+        .unwrap();
+    assert_eq!(restored.main_pre_state_sha256, valid_sha);
+
+    // 4. Completing Turn +1 via `run_turn` automatically unpins & cold-demotes the bookmark!
+    let _ = rt.run_turn("Summarize status").unwrap();
+    {
+        let mut sess = sess_arc.lock().unwrap();
+        assert!(sess.hot_pinned_hybrid_branch().is_none());
+        let ws_e = sess.working_set.get(&h1.working_set_key).unwrap();
+        assert_eq!(ws_e.pin_count, 0);
+        assert_eq!(ws_e.hotness_score, 0);
+        assert_eq!(ws_e.last_access_seq, 0);
+        // Admitting a 1024-byte page under 2048-byte budget MUST evict the cold-demoted
+        // branch bookmark FIRST before touching warm_a or warm_b!
+        let evs = sess
+            .working_set
+            .admit("warm_c", 1024, 1, 15, false)
+            .unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].evicted_key, h1.working_set_key);
+        assert!(sess.working_set.get("warm_a").is_some());
+        assert!(sess.working_set.get("warm_b").is_some());
+    }
+    // Restoring after demotion fails closed.
+    assert!(rt
+        .restore_hybrid_branch_bookmark(h1.branch_id, &scope)
+        .is_err());
+
+    // 5. `auth_generation` bump (e.g. `set_hmac_key`) revokes an active branch, while
+    //    `abort_hybrid_branch` allows owner cleanup and refuses cross-tenant abort.
+    let h2 = rt
+        .fork_hybrid_branch("chsp_main_pre_002", &valid_sha, 256, scope.clone())
+        .unwrap();
+    sess_arc.lock().unwrap().set_hmac_key(Some(vec![7u8; 32]));
+    assert!(rt
+        .restore_hybrid_branch_bookmark(h2.branch_id, &scope)
+        .is_err());
+    assert!(rt
+        .abort_hybrid_branch(
+            h2.branch_id,
+            &BranchAuthScope {
+                tenant_id: 2,
+                ..scope.clone()
+            },
+        )
+        .is_err());
+    rt.abort_hybrid_branch(h2.branch_id, &scope).unwrap();
+    assert!(sess_arc.lock().unwrap().active_hybrid_branch().is_none());
+    assert!(sess_arc
+        .lock()
+        .unwrap()
+        .working_set
+        .get(&h2.working_set_key)
+        .is_none());
+
+    // 6. P1-3: Runtime-level tenant isolation blocks a tenant=1 runtime sharing `sess_arc`
+    //    from forking, restoring, closing, or aborting a tenant=2 branch!
+    let mut rt_t2 = MindfallRuntime::new(
+        Arc::clone(&store),
+        ScriptedLlamaBackend::from_script("ok\n<mem_noop/>"),
+        None,
+        RuntimeConfig {
+            tenant_id: 2,
+            default_repo_id: 7,
+            allow_mutations: false,
+            ..RuntimeConfig::default()
+        },
+    )
+    .with_kv_page_session(Some(Arc::clone(&sess_arc)));
+    let scope_t2 = BranchAuthScope {
+        tenant_id: 2,
+        repo_id: 7,
+        session_id,
+        policy_generation: 3,
+        snapshot_epoch: 42,
+    };
+    // tenant=1 runtime cannot fork under tenant=2 scope.
+    assert!(rt
+        .fork_hybrid_branch("chsp_t2_forged", &valid_sha, 128, scope_t2.clone())
+        .is_err());
+    // tenant=2 runtime forks cleanly; tenant=1 runtime cannot restore, close, or abort it even with scope_t2!
+    let h_t2 = rt_t2
+        .fork_hybrid_branch("chsp_t2_real", &valid_sha, 128, scope_t2.clone())
+        .unwrap();
+    assert!(rt
+        .restore_hybrid_branch_bookmark(h_t2.branch_id, &scope_t2)
+        .is_err());
+    assert!(rt
+        .close_and_rewind_hybrid_branch(
+            h_t2.branch_id,
+            &scope_t2,
+            Stage0MaskedBranchSummary {
+                branch_id: h_t2.branch_id,
+                summary_text: "Cross-tenant hijack attempt".into(),
+                masked_observation_refs: vec![],
+                omitted_raw_bytes: 0,
+                masked_before_main_ingest: true,
+            },
+        )
+        .is_err());
+    assert!(rt.abort_hybrid_branch(h_t2.branch_id, &scope_t2).is_err());
+    // Legitimate owner closes h_t2 -> ClosedHotPinned.
+    let _ = rt_t2
+        .close_and_rewind_hybrid_branch(
+            h_t2.branch_id,
+            &scope_t2,
+            Stage0MaskedBranchSummary {
+                branch_id: h_t2.branch_id,
+                summary_text: "Tenant 2 summary".into(),
+                masked_observation_refs: vec!["t2_obs".into()],
+                omitted_raw_bytes: 1024,
+                masked_before_main_ingest: true,
+            },
+        )
+        .unwrap();
+
+    // 7. P2-2: Failed fork due to OTHER pinned entries leaves prior `ClosedHotPinned` intact!
+    {
+        let mut sess = sess_arc.lock().unwrap();
+        sess.working_set
+            .admit("other_pinned_blob", 1536, 1, 50, true)
+            .unwrap();
+    }
+    assert!(rt
+        .fork_hybrid_branch("chsp_blocked_by_pin", &valid_sha, 1024, scope.clone())
+        .is_err());
+    // `h_t2` MUST remain intact and hot-pinned after the failed fork!
+    let still_hot = rt_t2
+        .restore_hybrid_branch_bookmark(h_t2.branch_id, &scope_t2)
+        .unwrap();
+    assert_eq!(still_hot.branch_id, h_t2.branch_id);
+    assert_eq!(
+        sess_arc
+            .lock()
+            .unwrap()
+            .working_set
+            .get(&h_t2.working_set_key)
+            .unwrap()
+            .pin_count,
+        1
+    );
+}
