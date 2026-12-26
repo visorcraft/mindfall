@@ -1105,6 +1105,21 @@ impl TriPiBackend {
             if self.discovered_effective_context_window.is_none() {
                 self.discovered_effective_context_window = disc.effective_context_window;
             }
+            if self.discovered_supports_mongrel_kv_v2.is_none() {
+                self.discovered_supports_mongrel_kv_v2 = disc.supports_mongrel_kv_v2;
+            }
+            if self.discovered_supports_mongrel_kv_page_cache.is_none() {
+                self.discovered_supports_mongrel_kv_page_cache =
+                    disc.supports_mongrel_kv_page_cache;
+            }
+            if self.discovered_supports_mongrel_kv_binary_put.is_none() {
+                self.discovered_supports_mongrel_kv_binary_put =
+                    disc.supports_mongrel_kv_binary_put;
+            }
+            if self.discovered_supports_mongrel_kv_kv_min_pos.is_none() {
+                self.discovered_supports_mongrel_kv_kv_min_pos =
+                    disc.supports_mongrel_kv_kv_min_pos;
+            }
             return;
         }
         let TriPiMode::Server { host, port, .. } = self.config.mode.clone() else {
@@ -1261,7 +1276,7 @@ impl TriPiBackend {
                 } else {
                     self.resolved_model_name.clone()
                 };
-                let (path, payload_obj) = match self.config.server_endpoint {
+                let (path, mut payload_obj) = match self.config.server_endpoint {
                     TriPiServerEndpoint::ChatCompletions => {
                         let msgs: Vec<serde_json::Value> = if !self.chat_messages.is_empty() {
                             self.chat_messages
@@ -1313,15 +1328,290 @@ impl TriPiBackend {
                         ("/v1/completions", obj)
                     }
                 };
+                let pending_mongrel_kv_raw = self.pending_mongrel_kv_v2_raw.take();
+                let pending_mongrel_kv_handle = self.pending_mongrel_kv_page_handle.take();
+                let pending_mongrel_kv_sha256 = self.pending_mongrel_kv_sha256.take();
+                let pending_mongrel_kv_off = self.pending_mongrel_kv_pos_offset;
+                let _pending_mongrel_kv_attn_sculpt = self.pending_mongrel_kv_attn_sculpt.take();
+                let stage_hash_ms = self.pending_mongrel_kv_stage_ms;
+                self.pending_mongrel_kv_pos_offset = 0;
+                self.pending_mongrel_kv_n_tokens = 0;
+                self.pending_mongrel_kv_stage_ms = 0.0;
+                let raw_mongrel_kv_bytes = pending_mongrel_kv_raw.as_ref().map_or(0, |b| b.len());
+                let mongrel_kv_sent =
+                    pending_mongrel_kv_raw.is_some() || pending_mongrel_kv_handle.is_some();
+
+                let mut lazy_mongrel_kv_b64: Option<String> = None;
+                let mut b64_encode_ms = 0.0f64;
+                let mut register_ms = 0.0f64;
+                let get_mongrel_kv_b64 =
+                    |slot: &mut Option<String>, enc_ms: &mut f64| -> Option<String> {
+                        if slot.is_none() {
+                            let t_b64 = std::time::Instant::now();
+                            *slot = pending_mongrel_kv_raw
+                                .as_deref()
+                                .map(|v| encode_base64_rfc4648(v.as_slice()));
+                            *enc_ms += t_b64.elapsed().as_secs_f64() * 1000.0;
+                        }
+                        slot.clone()
+                    };
+                let tenant_key = self
+                    .runtime_tenant_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default")
+                    .to_string();
+                let mut used_handle: Option<String> = None;
+                let mut used_inline_fallback = false;
+                if mongrel_kv_sent {
+                    payload_obj["cache_prompt"] = serde_json::json!(false);
+                    if let Some(ref tid) = self.runtime_tenant_id {
+                        if !tid.is_empty() {
+                            payload_obj["tenant_id"] = serde_json::Value::String(tid.clone());
+                        }
+                    }
+                    if let Some(ref handle) = pending_mongrel_kv_handle {
+                        if self.supports_mongrel_kv_page_cache() {
+                            let key = (tenant_key.clone(), handle.clone());
+                            let is_warm =
+                                self.registered_mongrel_kv_handles.iter().any(|k| k == &key);
+                            if is_warm {
+                                used_handle = Some(handle.clone());
+                            } else if let Some(ref exp_sha) = pending_mongrel_kv_sha256 {
+                                let use_bin = self.supports_mongrel_kv_binary_put();
+                                let reg_out_opt = if use_bin {
+                                    if let Some(raw_bytes) = pending_mongrel_kv_raw.as_deref() {
+                                        let t_reg = std::time::Instant::now();
+                                        let out = register_mongrel_kv_page_binary_http(
+                                            &host,
+                                            port,
+                                            handle,
+                                            exp_sha,
+                                            raw_bytes.as_slice(),
+                                            self.runtime_tenant_id.as_deref(),
+                                            effective_model.as_deref(),
+                                        )?;
+                                        register_ms += t_reg.elapsed().as_secs_f64() * 1000.0;
+                                        Some(out)
+                                    } else {
+                                        None
+                                    }
+                                } else if let Some(b64) =
+                                    get_mongrel_kv_b64(&mut lazy_mongrel_kv_b64, &mut b64_encode_ms)
+                                {
+                                    let t_reg = std::time::Instant::now();
+                                    let out = register_mongrel_kv_page_http(
+                                        &host,
+                                        port,
+                                        handle,
+                                        exp_sha,
+                                        &b64,
+                                        self.runtime_tenant_id.as_deref(),
+                                    )?;
+                                    register_ms += t_reg.elapsed().as_secs_f64() * 1000.0;
+                                    Some(out)
+                                } else {
+                                    None
+                                };
+                                if let Some(reg_out) = reg_out_opt {
+                                    match reg_out {
+                                        MongrelKvRegisterOutcome::Registered => {
+                                            self.remember_mongrel_kv_handle(key);
+                                            used_handle = Some(handle.clone());
+                                        }
+                                        MongrelKvRegisterOutcome::CacheFullFallback => {
+                                            used_inline_fallback = true;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            used_inline_fallback = true;
+                        }
+                    } else if pending_mongrel_kv_raw.is_some() {
+                        used_inline_fallback = true;
+                    }
+
+                    if let Some(ref h) = used_handle {
+                        payload_obj["mongrel_kv_page_handle"] =
+                            serde_json::Value::String(h.clone());
+                        if pending_mongrel_kv_off > 0 {
+                            payload_obj["mongrel_kv_pos_offset"] =
+                                serde_json::json!(pending_mongrel_kv_off);
+                        }
+                    } else if used_inline_fallback {
+                        if let Some(b64) =
+                            get_mongrel_kv_b64(&mut lazy_mongrel_kv_b64, &mut b64_encode_ms)
+                        {
+                            payload_obj["mongrel_kv_v2_b64"] = serde_json::Value::String(b64);
+                            if pending_mongrel_kv_off > 0 {
+                                payload_obj["mongrel_kv_pos_offset"] =
+                                    serde_json::json!(pending_mongrel_kv_off);
+                            }
+                        }
+                    }
+                }
+
+                let t_http = std::time::Instant::now();
                 let (status_code, status_text, body_bytes) =
                     post_json_http_raw(&host, port, path, &payload_obj.to_string())?;
-                if !(200..300).contains(&status_code) {
+                let mut http_roundtrip_ms = t_http.elapsed().as_secs_f64() * 1000.0;
+                let body_bytes = if status_code == 404 {
+                    if let Some(ref h) = used_handle {
+                        let key = (tenant_key.clone(), h.clone());
+                        self.registered_mongrel_kv_handles.retain(|k| k != &key);
+                        if let Some(ref exp_sha) = pending_mongrel_kv_sha256 {
+                            if pending_mongrel_kv_raw.is_some() {
+                                let mut retry_obj = payload_obj.clone();
+                                retry_obj
+                                    .as_object_mut()
+                                    .map(|m| m.remove("mongrel_kv_page_handle"));
+                                let reg_out = if self.supports_mongrel_kv_binary_put() {
+                                    let raw_bytes = pending_mongrel_kv_raw.as_deref().unwrap();
+                                    let t_reg = std::time::Instant::now();
+                                    let out = register_mongrel_kv_page_binary_http(
+                                        &host,
+                                        port,
+                                        h,
+                                        exp_sha,
+                                        raw_bytes.as_slice(),
+                                        self.runtime_tenant_id.as_deref(),
+                                        effective_model.as_deref(),
+                                    )?;
+                                    register_ms += t_reg.elapsed().as_secs_f64() * 1000.0;
+                                    out
+                                } else {
+                                    let b64 = get_mongrel_kv_b64(
+                                        &mut lazy_mongrel_kv_b64,
+                                        &mut b64_encode_ms,
+                                    )
+                                    .expect("pending_mongrel_kv_raw checked Some");
+                                    let t_reg = std::time::Instant::now();
+                                    let out = register_mongrel_kv_page_http(
+                                        &host,
+                                        port,
+                                        h,
+                                        exp_sha,
+                                        &b64,
+                                        self.runtime_tenant_id.as_deref(),
+                                    )?;
+                                    register_ms += t_reg.elapsed().as_secs_f64() * 1000.0;
+                                    out
+                                };
+                                match reg_out {
+                                    MongrelKvRegisterOutcome::Registered => {
+                                        self.remember_mongrel_kv_handle(key);
+                                        retry_obj["mongrel_kv_page_handle"] =
+                                            serde_json::Value::String(h.clone());
+                                    }
+                                    MongrelKvRegisterOutcome::CacheFullFallback => {
+                                        let b64 = get_mongrel_kv_b64(
+                                            &mut lazy_mongrel_kv_b64,
+                                            &mut b64_encode_ms,
+                                        )
+                                        .expect("pending_mongrel_kv_raw checked Some");
+                                        retry_obj["mongrel_kv_v2_b64"] =
+                                            serde_json::Value::String(b64);
+                                        used_inline_fallback = true;
+                                        used_handle = None;
+                                    }
+                                }
+                                let t_http2 = std::time::Instant::now();
+                                let (retry_status, retry_status_text, retry_body) =
+                                    post_json_http_raw(&host, port, path, &retry_obj.to_string())?;
+                                http_roundtrip_ms += t_http2.elapsed().as_secs_f64() * 1000.0;
+                                if !(200..300).contains(&retry_status) {
+                                    return Err(MindfallError::Runtime(format!(
+                                        "llama-server HTTP {retry_status_text} after resident MongrelKV re-register: {}",
+                                        String::from_utf8_lossy(&retry_body)
+                                    )));
+                                }
+                                retry_body
+                            } else {
+                                return Err(MindfallError::Runtime(format!(
+                                    "llama-server HTTP 404 for resident MongrelKV handle {h} with no fallback bytes"
+                                )));
+                            }
+                        } else {
+                            return Err(MindfallError::Runtime(format!(
+                                "llama-server HTTP 404 for resident MongrelKV handle {h} with no fallback sha256"
+                            )));
+                        }
+                    } else {
+                        return Err(MindfallError::Runtime(format!(
+                            "llama-server HTTP {status_text}: {}",
+                            String::from_utf8_lossy(&body_bytes)
+                        )));
+                    }
+                } else if !(200..300).contains(&status_code) {
                     return Err(MindfallError::Runtime(format!(
                         "llama-server HTTP {status_text}: {}",
                         String::from_utf8_lossy(&body_bytes)
                     )));
-                }
+                } else {
+                    body_bytes
+                };
                 let parsed: serde_json::Value = serde_json::from_slice(&body_bytes)?;
+                if mongrel_kv_sent {
+                    if parsed.get("mongrel_kv_injected").and_then(|v| v.as_bool()) != Some(true) {
+                        return Err(MindfallError::Runtime(
+                            "llama-server did not confirm mongrel_kv_injected=true for MongrelKV v2 request"
+                                .into(),
+                        ));
+                    }
+                    self.confirmed_mongrel_kv_injected = true;
+                }
+                let timings = parsed.get("timings");
+                let num_opt = |k: &str| {
+                    parsed
+                        .get(k)
+                        .and_then(|v| v.as_f64())
+                        .or_else(|| timings.and_then(|t| t.get(k)).and_then(|v| v.as_f64()))
+                };
+                let step_tel = KvTurnTelemetry {
+                    stage_hash_ms,
+                    b64_encode_ms,
+                    register_ms,
+                    http_roundtrip_ms,
+                    used_resident_handle: used_handle.is_some(),
+                    used_inline_fallback,
+                    mongrel_kv_injected: mongrel_kv_sent && self.confirmed_mongrel_kv_injected,
+                    raw_mongrel_kv_bytes,
+                    ttft_ms: num_opt("ttft_ms").or_else(|| {
+                        timings
+                            .and_then(|t| t.get("prompt_ms"))
+                            .and_then(|v| v.as_f64())
+                    }),
+                    decode_tps: num_opt("decode_tps").or_else(|| {
+                        timings
+                            .and_then(|t| t.get("predicted_per_second"))
+                            .and_then(|v| v.as_f64())
+                    }),
+                    pp_tps: num_opt("pp_tps").or_else(|| {
+                        timings
+                            .and_then(|t| t.get("prompt_per_second"))
+                            .and_then(|v| v.as_f64())
+                    }),
+                    toks_per_pass: None,
+                    mongrel_kv_dequant_ms: num_opt("mongrel_kv_dequant_ms"),
+                    mongrel_kv_inject_ms: num_opt("mongrel_kv_inject_ms"),
+                    pld_l2_accepted: None,
+                    prefix_hit: timings
+                        .and_then(|t| t.get("cache_n"))
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n > 0),
+                    mongrel_kv_attn_sculpt: None,
+                    mongrel_kv_decode_pos_shift: None,
+                    mongrel_kv_cite_lock_triggered: None,
+                    mongrel_kv_cited_chunk_id: None,
+                };
+                self.last_kv_telemetry = match self.last_kv_telemetry.take() {
+                    Some(mut prev) if prev.mongrel_kv_injected && !step_tel.mongrel_kv_injected => {
+                        prev.http_roundtrip_ms += step_tel.http_roundtrip_ms;
+                        Some(prev)
+                    }
+                    _ => Some(step_tel),
+                };
                 let step_usage = parsed.get("usage").and_then(|usage| {
                     let pt = usize::try_from(usage.get("prompt_tokens")?.as_u64()?).ok()?;
                     let ct = usize::try_from(usage.get("completion_tokens")?.as_u64()?).ok()?;
@@ -2291,6 +2581,28 @@ fn discover_server_info(host: &str, port: u16) -> ServerDiscovery {
 
 fn discover_llama_server_info(host: &str, port: u16) -> ServerDiscovery {
     let mut disc = ServerDiscovery::default();
+    let parse_mkkv_caps = |doc: &serde_json::Value, d: &mut ServerDiscovery| {
+        if d.supports_mongrel_kv_v2.is_none() {
+            d.supports_mongrel_kv_v2 = doc.get("supports_mongrel_kv_v2").and_then(|v| v.as_bool());
+        }
+        if d.supports_mongrel_kv_page_cache.is_none() {
+            d.supports_mongrel_kv_page_cache = doc
+                .get("supports_mongrel_kv_page_cache")
+                .and_then(|v| v.as_bool());
+        }
+        if d.supports_mongrel_kv_binary_put.is_none() {
+            d.supports_mongrel_kv_binary_put = doc
+                .get("supports_mongrel_kv_binary_put")
+                .or_else(|| doc.get("supports_mkkv_binary_put"))
+                .and_then(|v| v.as_bool());
+        }
+        if d.supports_mongrel_kv_kv_min_pos.is_none() {
+            d.supports_mongrel_kv_kv_min_pos = doc
+                .get("supports_mongrel_kv_kv_min_pos")
+                .or_else(|| doc.get("supports_mkkv_kv_min_pos"))
+                .and_then(|v| v.as_bool());
+        }
+    };
     if let Some(props) = http_get_json(host, port, "/props") {
         disc.health_ok = true;
         disc.effective_context_window = props
@@ -2299,6 +2611,10 @@ fn discover_llama_server_info(host: &str, port: u16) -> ServerDiscovery {
             .and_then(|v| v.as_u64())
             .filter(|&v| v > 0)
             .map(|v| v as usize);
+        parse_mkkv_caps(&props, &mut disc);
+    } else if let Some(health) = http_get_json(host, port, "/health") {
+        disc.health_ok = true;
+        parse_mkkv_caps(&health, &mut disc);
     }
     if let Some(models) = http_get_json(host, port, "/v1/models") {
         disc.model_id = models

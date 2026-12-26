@@ -21246,6 +21246,104 @@ class TestIncrementF1CodexR4Fixes(unittest.TestCase):
         self.assertIn("trigger_eligible_2hop_ceiling", rep_b6)
         self.assertEqual(rep_b6["trigger_eligible_2hop_ceiling"]["b2_trigger_eligible_count"], 0)
 
+    def test_hf_attn_implementation_resolution_and_cli_defaults(self):
+        import memory_protocol as mp
+        import export_mongrel_kv_golden as gold
+        import eval_general_capability as gencap
+
+        self.assertEqual(mp.VALID_ATTN_IMPLEMENTATIONS, ("auto", "sdpa", "eager"))
+        self.assertEqual(mp.resolve_hf_attn_implementation("auto"), "sdpa")
+        self.assertEqual(mp.resolve_hf_attn_implementation("AUTO"), "sdpa")
+        self.assertEqual(
+            mp.resolve_hf_attn_implementation("auto", needs_output_attentions=True),
+            "eager",
+        )
+        self.assertEqual(mp.resolve_hf_attn_implementation("sdpa"), "sdpa")
+        self.assertEqual(mp.resolve_hf_attn_implementation("eager"), "eager")
+        self.assertEqual(
+            mp.resolve_hf_attn_implementation("eager", needs_output_attentions=True),
+            "eager",
+        )
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            mp.resolve_hf_attn_implementation("sdpa", needs_output_attentions=True)
+        with self.assertRaisesRegex(ValueError, "Unsupported --attn-implementation"):
+            mp.resolve_hf_attn_implementation("flash_attention_2")
+
+        # Verify CLI parsers expose --attn-implementation defaulting to "auto" (resolving to "sdpa").
+        a_gold = gold.build_arg_parser().parse_args([])
+        self.assertEqual(a_gold.attn_implementation, "auto")
+        a_gold_e = gold.build_arg_parser().parse_args(["--attn-implementation", "eager"])
+        self.assertEqual(a_gold_e.attn_implementation, "eager")
+
+        a_gc = gencap.build_arg_parser().parse_args(["--out-dir", "/tmp/gc_out"])
+        self.assertEqual(a_gc.attn_implementation, "auto")
+        a_gc_s = gencap.build_arg_parser().parse_args(["--out-dir", "/tmp/gc_out", "--attn-implementation", "sdpa"])
+        self.assertEqual(a_gc_s.attn_implementation, "sdpa")
+
+        # Static source guard: Bolt MongrelKV scripts must not hardcode attn_implementation="eager" in from_pretrained.
+        train_dir = Path(__file__).resolve().parent
+        for fname in (
+            "approach2_p57_dual_channel.py",
+            "approach2_p58_mongrel_kv.py",
+            "train_approach2_mongrel_kv_lora.py",
+            "export_mongrel_kv_golden.py",
+            "eval_kv_interference.py",
+            "eval_kv_page_selection.py",
+            "eval_general_capability.py",
+        ):
+            src = (train_dir / fname).read_text(encoding="utf-8")
+            self.assertNotIn('attn_implementation="eager"', src, f"{fname} still hardcodes eager attention")
+            self.assertIn("--attn-implementation", src, f"{fname} missing --attn-implementation CLI option")
+            self.assertIn("resolve_hf_attn_implementation", src, f"{fname} missing resolve_hf_attn_implementation call")
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_sdpa_p10b_4d_additive_bias_matches_eager_and_cli_parsers(self):
+        import torch
+        import torch.nn.functional as F
+        import approach2_p57_dual_channel as p57
+        import approach2_p58_mongrel_kv as p58
+        import train_approach2_mongrel_kv_lora as lora
+
+        # CLI defaults on torch-importing scripts
+        self.assertEqual(p57.build_arg_parser().parse_args(["--output-dir", "/tmp/o"]).attn_implementation, "auto")
+        self.assertEqual(
+            p58.build_arg_parser().parse_args(
+                ["--model", "m", "--train-data", "t", "--eval-same", "s", "--eval-ood", "o", "--bank-data", "b", "--output-dir", "/tmp/o"]
+            ).attn_implementation,
+            "auto",
+        )
+        self.assertEqual(lora.build_arg_parser().parse_args([]).attn_implementation, "auto")
+
+        # Verify SDPA matches explicit eager softmax under BOTH 1D [doc_len] and 2D [q_len, doc_len] p10b additive masks
+        torch.manual_seed(0)
+        q_len, doc_len, self_k_len, n_heads, head_dim = 6, 12, 6, 4, 32
+        q = torch.randn(1, n_heads, q_len, head_dim, dtype=torch.float32)
+        k = torch.randn(1, n_heads, doc_len + self_k_len, head_dim, dtype=torch.float32)
+        v = torch.randn(1, n_heads, doc_len + self_k_len, head_dim, dtype=torch.float32)
+        for bias_vec in (
+            torch.linspace(-1.0, 1.5, doc_len, dtype=torch.float32),
+            torch.randn(q_len, doc_len, dtype=torch.float32),
+        ):
+            ext_mask = p58.build_concat_kv_additive_mask(
+                q_len=q_len,
+                doc_len=doc_len,
+                self_k_len=self_k_len,
+                dtype=torch.float32,
+                device=torch.device("cpu"),
+                doc_logit_bias=0.5,
+                doc_logit_bias_vec=bias_vec,
+                sliding_window=None,
+                q_start_pos=doc_len,
+                self_k_start_pos=doc_len,
+            )
+            out_sdpa = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=ext_mask, dropout_p=0.0, is_causal=False, scale=1.0
+            )
+            scores = torch.matmul(q, k.transpose(-2, -1)) + ext_mask
+            out_eager = torch.matmul(torch.softmax(scores, dim=-1), v)
+            max_diff = float((out_sdpa - out_eager).abs().max().item())
+            self.assertLess(max_diff, 1e-5, f"SDPA vs eager mismatch for bias ndim={bias_vec.ndim}: {max_diff}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

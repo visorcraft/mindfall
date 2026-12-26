@@ -95,7 +95,14 @@ try:
         compute_exact_symbol_metrics,
         extract_expected_symbols,
     )
-    from memory_protocol import detect_abstention, format_mem_result, iter_jsonl, read_f32_matrix
+    from memory_protocol import (
+        VALID_ATTN_IMPLEMENTATIONS,
+        detect_abstention,
+        format_mem_result,
+        iter_jsonl,
+        read_f32_matrix,
+        resolve_hf_attn_implementation,
+    )
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from approach2_p53_pocket_emulator import (
@@ -144,7 +151,14 @@ except ImportError:
         compute_exact_symbol_metrics,
         extract_expected_symbols,
     )
-    from memory_protocol import detect_abstention, format_mem_result, iter_jsonl, read_f32_matrix
+    from memory_protocol import (
+        VALID_ATTN_IMPLEMENTATIONS,
+        detect_abstention,
+        format_mem_result,
+        iter_jsonl,
+        read_f32_matrix,
+        resolve_hf_attn_implementation,
+    )
 
 
 NULL_CLASS_INDEX = 0
@@ -3912,7 +3926,11 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             if str(r.get("condition")) == "override_b" and r.get("gold_doc_id") is not None:
                 ob_by_sc[str(r["scenario_id"])] = int(r["gold_doc_id"])
 
-    print(f"[p57] Loading frozen Bolt {args.model} ({dtype}) on {device}...", flush=True)
+    attn_impl = resolve_hf_attn_implementation(
+        getattr(args, "attn_implementation", "auto"),
+        needs_output_attentions=False,
+    )
+    print(f"[p57] Loading frozen Bolt {args.model} ({dtype}, attn={attn_impl}) on {device}...", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=True)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -3922,10 +3940,12 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
         from transformers import AutoModelForImageTextToText
 
         base_model = AutoModelForImageTextToText.from_pretrained(
-            args.model, dtype=dtype, attn_implementation="eager"
+            args.model, dtype=dtype, attn_implementation=attn_impl
         ).to(device).eval()
     else:
-        base_model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
+        base_model = AutoModelForCausalLM.from_pretrained(
+            args.model, dtype=dtype, attn_implementation=attn_impl
+        ).to(device).eval()
     adapter_meta: Optional[Dict[str, str]] = None
     if args.adapter_path:
         ap, adapter_sha256, adapter_cfg_sha256 = validate_and_hash_adapter_dir(args.adapter_path)
@@ -4749,6 +4769,12 @@ def evaluate_trust_ring_poison_probes(
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Approach 2 P5.7 End-to-End Front-Gated Dual-Channel Eval")
     p.add_argument("--model", default="nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16")
+    p.add_argument(
+        "--attn-implementation",
+        default="auto",
+        choices=("auto", "sdpa", "eager"),
+        help="HF attention backend (auto selects sdpa unless output_attentions is needed)",
+    )
     p.add_argument("--adapter-path", default="", help="Optional PEFT LoRA adapter dir merged into base model before MongrelKV hook installation")
     p.add_argument("--adapter-scale", type=float, default=1.0, help="LoRA scale applied before merging --adapter-path (1.0 = full adapter; recorded in provenance)")
     p.add_argument("--suite2-repetition-penalty", type=float, default=1.0, help="Opt-in greedy repetition penalty over generated tokens (1.0 = disabled; recorded in provenance)")

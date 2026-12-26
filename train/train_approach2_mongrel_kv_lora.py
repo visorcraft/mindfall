@@ -41,7 +41,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
-    from memory_protocol import find_mem_result_char_spans, iter_jsonl
+    from memory_protocol import (
+        VALID_ATTN_IMPLEMENTATIONS,
+        find_mem_result_char_spans,
+        iter_jsonl,
+        resolve_hf_attn_implementation,
+    )
     from approach2_p57_dual_channel import (
         ABSTAIN_ANSWER,
         _build_question_prompt,
@@ -73,7 +78,12 @@ try:
     )
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from memory_protocol import find_mem_result_char_spans, iter_jsonl
+    from memory_protocol import (
+        VALID_ATTN_IMPLEMENTATIONS,
+        find_mem_result_char_spans,
+        iter_jsonl,
+        resolve_hf_attn_implementation,
+    )
     from approach2_p57_dual_channel import (
         ABSTAIN_ANSWER,
         _build_question_prompt,
@@ -3505,7 +3515,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    # P0-02: Match P5.7/P5.8 conditional-generation loader + explicit eager attention on single device.
+    # Match P5.7/P5.8 conditional-generation loader; default auto -> sdpa (avoids transformers 5.27.1 eager cache drift).
+    attn_impl = resolve_hf_attn_implementation(
+        getattr(args, "attn_implementation", "auto"),
+        needs_output_attentions=False,
+    )
     from transformers import AutoConfig
     cfg = AutoConfig.from_pretrained(args.model)
     arch_list = getattr(cfg, "architectures", None) or []
@@ -3513,11 +3527,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         from transformers import AutoModelForImageTextToText
 
         base_model = AutoModelForImageTextToText.from_pretrained(
-            args.model, dtype=dtype, attn_implementation="eager"
+            args.model, dtype=dtype, attn_implementation=attn_impl
         ).to(device)
     else:
         base_model = AutoModelForCausalLM.from_pretrained(
-            args.model, dtype=dtype, attn_implementation="eager"
+            args.model, dtype=dtype, attn_implementation=attn_impl
         ).to(device)
     base_model.config.use_cache = False
 
@@ -5950,6 +5964,12 @@ def validate_text_rag_only_args(
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Train MongrelKV-native QAT LoRA adapter.")
     p.add_argument("--model", default=DEFAULT_PRIMARY_MODEL)
+    p.add_argument(
+        "--attn-implementation",
+        default="auto",
+        choices=("auto", "sdpa", "eager"),
+        help="HF attention backend (auto selects sdpa unless output_attentions is needed)",
+    )
     p.add_argument("--init-adapter", default="", help="Optional LoRA adapter dir to warm-start from")
     p.add_argument("--train-data", nargs="+", default=[], help="Approach 1 SFT JSONL(.gz) files")
     p.add_argument("--cf-train-data", default="", help="Optional v5 counterfactual train JSONL")

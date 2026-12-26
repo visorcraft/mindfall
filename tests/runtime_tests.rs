@@ -15207,3 +15207,774 @@ fn codex_r4_p1_01_p1_02_p2_01_hybrid_branch_authority_invalidation_and_pin_safet
         1
     );
 }
+
+fn build_minimal_test_mongrel_kv_v2_fa() -> Vec<u8> {
+    // Valid MongrelKV v2 fa_5_11_17_23 blob (n_tokens=1, n_kv_heads=2, head_dim=512, int4_g32/int8_g32)
+    let mut out = Vec::new();
+    out.extend_from_slice(b"MKKV");
+    out.extend_from_slice(&2u16.to_le_bytes()); // version=2
+    out.push(4u8); // scope_id=fa_5_11_17_23
+    out.push(0xFFu8); // quant_id=mixed_v2
+    out.extend_from_slice(&0u16.to_le_bytes()); // group_size=0
+    out.extend_from_slice(&2u16.to_le_bytes()); // n_kv_heads=2
+    out.extend_from_slice(&1u32.to_le_bytes()); // n_tokens=1
+    out.extend_from_slice(&4u16.to_le_bytes()); // n_layers=4
+    out.extend_from_slice(&0u16.to_le_bytes()); // flags=0
+    let elems = 2usize * 512usize; // 1024
+    let scales_len = (elems / 32) * 2; // 64
+    let fp16_one = 0x3C00u16.to_le_bytes();
+    for &(lid, qid) in &[(5u16, 3u8), (11u16, 3u8), (17u16, 3u8), (23u16, 2u8)] {
+        let data_len = if qid == 2 { elems } else { elems / 2 };
+        out.extend_from_slice(&lid.to_le_bytes());
+        out.extend_from_slice(&512u16.to_le_bytes());
+        out.push(qid);
+        out.push(32u8);
+        out.push(0u8);
+        out.push(0u8);
+        out.extend_from_slice(&(data_len as u32).to_le_bytes());
+        out.extend_from_slice(&(data_len as u32).to_le_bytes());
+        out.extend_from_slice(&(scales_len as u32).to_le_bytes());
+        out.extend_from_slice(&(scales_len as u32).to_le_bytes());
+        out.resize(out.len() + data_len * 2, 0u8);
+        for _ in 0..((elems / 32) * 2) {
+            out.extend_from_slice(&fp16_one);
+        }
+    }
+    out
+}
+
+fn prepare_test_kv_page(
+    blob: Vec<u8>,
+    tenant_id: i64,
+) -> (
+    tempfile::TempDir,
+    Arc<std::sync::Mutex<mindfall::memory_page::MongrelKvPageSession>>,
+    mindfall::memory_page::PreparedKvPage,
+) {
+    use mindfall::kv_economics::MongrelKvScope;
+    use mindfall::memory_page::{
+        ExpectedPageQuant, MemoryPageManifest, MemoryPageStore, MongrelKvPageSession, PagePayload,
+    };
+    use mindfall::working_set::WorkingSetBudget;
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let page_store = MemoryPageStore::open(dir.path()).unwrap();
+    let raw = b"test llama-server mongrelkv evidence".to_vec();
+    let mut h = Sha256::new();
+    h.update(&raw);
+    h.update([0x01]);
+    h.update(&blob);
+    let checksum: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let raw_sha: String = Sha256::digest(&raw)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let manifest = MemoryPageManifest {
+        memory_id: 1,
+        revision_id: 1,
+        parent_id: None,
+        lineage_id: 1,
+        principal_scope: (tenant_id, 1),
+        policy_generation: 1,
+        transaction_generation: 1,
+        valid_from_ts: 1,
+        valid_to_ts: i64::MAX,
+        content_hash: raw_sha,
+        source_byte_ranges: vec![(0, raw.len())],
+        tokenizer_fingerprint: "tok-test".into(),
+        token_ids: vec![1],
+        byte_token_map: vec![],
+        embedder_fingerprint: "emb-test".into(),
+        representation_kind: "mongrel_kv".into(),
+        model_fingerprint: "bolt-test".into(),
+        adapter_fingerprint: None,
+        layer_set: vec![5, 11, 17, 23],
+        shape: vec![4, 1, 2],
+        dtype: "mixed_v2".into(),
+        quantization: "mixed_v2".into(),
+        position_contract: "abs_rope_sw512".into(),
+        payload_reference: "p_llama_test".into(),
+        checksum,
+        manifest_hmac_hex: None,
+        chunk_spans: vec![],
+        rank0_chunk_id: None,
+        chunk_layout_unknown: true,
+        ..Default::default()
+    };
+    page_store
+        .stage_and_publish(
+            &manifest,
+            &PagePayload {
+                raw_bytes: raw,
+                latent_blob: Some(blob),
+            },
+        )
+        .unwrap();
+    let sess = Arc::new(std::sync::Mutex::new(MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 16 * 1024 * 1024,
+            max_entries: 16,
+        },
+        32,
+        1_000_000.0,
+    )));
+    let page = sess
+        .lock()
+        .unwrap()
+        .prepare_page_wire_only(
+            &page_store,
+            "p_llama_test",
+            tenant_id,
+            1,
+            1,
+            1,
+            100,
+            "tok-test",
+            "bolt-test",
+            None,
+            MongrelKvScope::Fa5To23GlobalOnly,
+            ExpectedPageQuant::MixedV2,
+            0,
+            0,
+        )
+        .unwrap();
+    (dir, sess, page)
+}
+
+#[test]
+fn llama_server_auto_detects_mongrel_kv_v2_and_uses_resident_page_cache() {
+    use mindfall::runtime::{LlamaServerConfig, TriPiBackend};
+    use mindfall::schema::VALID_OPEN_END;
+    use mindfall::store::MemoryInput;
+    use mindfall::tokenizer::encode_boosted_sparse_terms;
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+
+    let blob = build_minimal_test_mongrel_kv_v2_fa();
+    let exp_sha: String = Sha256::digest(&blob)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let exp_handle = format!("mkkv_{}", &exp_sha[..32]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let put_count = Arc::new(AtomicUsize::new(0));
+    let put_count_c = Arc::clone(&put_count);
+    let chat_bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let chat_bodies_c = Arc::clone(&chat_bodies);
+    let put_headers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let put_headers_c = Arc::clone(&put_headers);
+    let exp_sha_c = exp_sha.clone();
+    let exp_handle_c = exp_handle.clone();
+    let exp_blob_len = blob.len();
+
+    let srv = std::thread::spawn(move || {
+        // 1: GET /props, 2: GET /v1/models, 3: POST /v1/mongrelkv/pages (binary),
+        // 4: POST /v1/chat/completions (cold), 5: POST /v1/chat/completions (warm, no re-PUT)
+        for _ in 0..5 {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = std::str::from_utf8(&buf[..pos]).unwrap();
+                    let cl = hdr
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            let pos = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let hdr = std::str::from_utf8(&buf[..pos]).unwrap();
+            let first = hdr.lines().next().unwrap_or("");
+            let body = &buf[pos + 4..];
+
+            let resp_json = if first.starts_with("GET /props") {
+                serde_json::json!({
+                    "default_generation_settings": { "n_ctx": 8192 },
+                    "supports_mongrel_kv_v2": true,
+                    "supports_mongrel_kv_page_cache": true,
+                    "supports_mongrel_kv_binary_put": true,
+                    "supports_mongrel_kv_kv_min_pos": true
+                })
+            } else if first.starts_with("GET /v1/models") {
+                serde_json::json!({
+                    "data": [{ "id": "mindfall-w19f-pure-Q4_K_M.gguf" }]
+                })
+            } else if first.starts_with("POST /v1/mongrelkv/pages") {
+                put_count_c.fetch_add(1, Ordering::SeqCst);
+                put_headers_c.lock().unwrap().push(hdr.to_string());
+                assert_eq!(body.len(), exp_blob_len);
+                serde_json::json!({
+                    "stored": true,
+                    "page_handle": exp_handle_c,
+                    "sha256": exp_sha_c,
+                    "n_tokens": 1,
+                    "n_layers": 4,
+                    "bytes": exp_blob_len
+                })
+            } else if first.starts_with("POST /v1/chat/completions") {
+                let parsed: serde_json::Value = serde_json::from_slice(body).unwrap();
+                chat_bodies_c.lock().unwrap().push(parsed);
+                serde_json::json!({
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": { "role": "assistant", "content": "Port 9473 COBALT-XR7729" }
+                    }],
+                    "usage": { "prompt_tokens": 18, "completion_tokens": 6 },
+                    "timings": { "prompt_ms": 12.5, "predicted_per_second": 95.0, "prompt_per_second": 1440.0 },
+                    "mongrel_kv_injected": true,
+                    "mongrel_kv_n_tokens": 1,
+                    "mongrel_kv_dequant_ms": 0.4,
+                    "mongrel_kv_inject_ms": 1.2
+                })
+            } else {
+                panic!("unexpected llama-server request: {first}");
+            };
+            let payload = resp_json.to_string();
+            let raw_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            sock.write_all(raw_resp.as_bytes()).unwrap();
+        }
+    });
+
+    let db_dir = TempDir::new().unwrap();
+    let store = Arc::new(MindfallStore::create(db_dir.path(), 64).unwrap());
+    store
+        .insert_memory(&MemoryInput {
+            id: 1,
+            tenant_id: 7,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "doc".into(),
+            origin_lineage_id: 1,
+            symbol_path: "doc/kv".into(),
+            content: "Port 9473 COBALT-XR7729".into(),
+            dense_vec: None,
+            sparse_terms: encode_boosted_sparse_terms("Port 9473 COBALT-XR7729", 1.0),
+            valid_from_ts: 1,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 100,
+            superseded_by: None,
+            trust_ring: Default::default(),
+        })
+        .unwrap();
+
+    let (_page_dir, sess, page) = prepare_test_kv_page(blob, 7);
+    let backend = TriPiBackend::llama_server(LlamaServerConfig {
+        host: "127.0.0.1".into(),
+        port,
+        ..Default::default()
+    });
+    let mut rt = MindfallRuntime::new(
+        store,
+        backend,
+        None,
+        RuntimeConfig {
+            tenant_id: 7,
+            default_repo_id: 1,
+            now_ns: 100,
+            use_wall_clock: false,
+            speculative_prefetch: false,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(sess));
+    rt.backend_mut().ensure_capabilities_discovered();
+    assert_eq!(rt.backend().discovered_supports_mongrel_kv_v2(), Some(true));
+    assert_eq!(
+        rt.backend().discovered_supports_mongrel_kv_page_cache(),
+        Some(true)
+    );
+    assert_eq!(
+        rt.backend().discovered_supports_mongrel_kv_binary_put(),
+        Some(true)
+    );
+
+    // Cold turn registers handle via binary PUT + sends mongrel_kv_page_handle
+    let out1 = rt
+        .run_turn_with_kv_page_and_hints("What is the port?", None, Some(&page), None)
+        .unwrap();
+    assert_eq!(
+        out1.execution_route,
+        Some(mindfall::adaptive_router::ExecutionRoute::LatentKvInjection)
+    );
+    let tel1 = out1.kv_telemetry.as_ref().unwrap();
+    assert!(tel1.mongrel_kv_injected);
+    assert!(tel1.used_resident_handle);
+    assert_eq!(tel1.mongrel_kv_inject_ms, Some(1.2));
+    assert_eq!(tel1.ttft_ms, Some(12.5));
+    assert_eq!(tel1.decode_tps, Some(95.0));
+
+    // Warm turn reuses handle WITHOUT re-POSTing /v1/mongrelkv/pages
+    rt.backend_mut().set_chat_history(&[], None);
+    let out2 = rt
+        .run_turn_with_kv_page_and_hints("What is the token?", None, Some(&page), None)
+        .unwrap();
+    assert_eq!(
+        out2.execution_route,
+        Some(mindfall::adaptive_router::ExecutionRoute::LatentKvInjection)
+    );
+    assert!(out2.kv_telemetry.as_ref().unwrap().used_resident_handle);
+
+    srv.join().unwrap();
+    assert_eq!(put_count.load(Ordering::SeqCst), 1);
+    let hdrs = put_headers.lock().unwrap();
+    assert!(hdrs[0]
+        .to_ascii_lowercase()
+        .contains("content-type: application/octet-stream"));
+    assert!(hdrs[0].contains("X-Tenant-Id: mf_t7"));
+    assert!(hdrs[0].contains(&format!("X-TriPi-Mkkv-Handle: {exp_handle}")));
+
+    let bodies = chat_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    for b in bodies.iter() {
+        assert_eq!(b["mongrel_kv_page_handle"], exp_handle);
+        assert_eq!(b["tenant_id"], "mf_t7");
+        assert_eq!(b["cache_prompt"], false);
+        assert!(b.get("mongrel_kv_v2_b64").is_none());
+        assert!(b.get("mongrel_kv_attn_sculpt").is_none());
+    }
+}
+
+#[test]
+fn llama_server_handles_404_reregister_and_fails_closed_if_unconfirmed() {
+    use mindfall::runtime::{LlamaServerConfig, TriPiBackend};
+    use mindfall::schema::VALID_OPEN_END;
+    use mindfall::store::MemoryInput;
+    use mindfall::tokenizer::encode_boosted_sparse_terms;
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+
+    let blob = build_minimal_test_mongrel_kv_v2_fa();
+    let exp_sha: String = Sha256::digest(&blob)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let exp_handle = format!("mkkv_{}", &exp_sha[..32]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let chat_hits = Arc::new(AtomicUsize::new(0));
+    let chat_hits_c = Arc::clone(&chat_hits);
+    let exp_sha_c = exp_sha.clone();
+    let exp_handle_c = exp_handle.clone();
+    let exp_blob_len = blob.len();
+
+    let srv = std::thread::spawn(move || {
+        // 1: GET /props, 2: GET /v1/models, 3: PUT #1, 4: chat #1 -> 404 (evicted),
+        // 5: PUT #2 (re-register), 6: chat #2 -> 200 (missing mongrel_kv_injected -> fail closed!)
+        for _ in 0..6 {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = std::str::from_utf8(&buf[..pos]).unwrap();
+                    let cl = hdr
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            let pos = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let hdr = std::str::from_utf8(&buf[..pos]).unwrap();
+            let first = hdr.lines().next().unwrap_or("");
+
+            let (status, resp_json) = if first.starts_with("GET /props") {
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "default_generation_settings": { "n_ctx": 8192 },
+                        "supports_mongrel_kv_v2": true,
+                        "supports_mongrel_kv_page_cache": true,
+                        "supports_mongrel_kv_binary_put": true,
+                        "supports_mongrel_kv_kv_min_pos": true
+                    }),
+                )
+            } else if first.starts_with("GET /v1/models") {
+                ("200 OK", serde_json::json!({ "data": [{ "id": "w19f" }] }))
+            } else if first.starts_with("POST /v1/mongrelkv/pages") {
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "stored": true,
+                        "page_handle": exp_handle_c,
+                        "sha256": exp_sha_c,
+                        "n_tokens": 1,
+                        "n_layers": 4,
+                        "bytes": exp_blob_len
+                    }),
+                )
+            } else if first.starts_with("POST /v1/chat/completions") {
+                let hit = chat_hits_c.fetch_add(1, Ordering::SeqCst);
+                if hit == 0 {
+                    (
+                        "404 Not Found",
+                        serde_json::json!({ "error": { "code": 404, "message": "evicted" } }),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "choices": [{
+                                "finish_reason": "stop",
+                                "message": { "role": "assistant", "content": "unconfirmed" }
+                            }],
+                            "usage": { "prompt_tokens": 10, "completion_tokens": 2 }
+                        }),
+                    )
+                }
+            } else {
+                panic!("unexpected request: {first}");
+            };
+            let payload = resp_json.to_string();
+            let raw_resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            sock.write_all(raw_resp.as_bytes()).unwrap();
+        }
+    });
+
+    let db_dir = TempDir::new().unwrap();
+    let store = Arc::new(MindfallStore::create(db_dir.path(), 64).unwrap());
+    store
+        .insert_memory(&MemoryInput {
+            id: 1,
+            tenant_id: 3,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "doc".into(),
+            origin_lineage_id: 1,
+            symbol_path: "doc/kv".into(),
+            content: "test".into(),
+            dense_vec: None,
+            sparse_terms: encode_boosted_sparse_terms("test", 1.0),
+            valid_from_ts: 1,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 100,
+            superseded_by: None,
+            trust_ring: Default::default(),
+        })
+        .unwrap();
+
+    let (_page_dir, sess, page) = prepare_test_kv_page(blob, 3);
+    let backend = TriPiBackend::llama_server(LlamaServerConfig {
+        host: "127.0.0.1".into(),
+        port,
+        ..Default::default()
+    });
+    let mut rt = MindfallRuntime::new(
+        store,
+        backend,
+        None,
+        RuntimeConfig {
+            tenant_id: 3,
+            default_repo_id: 1,
+            now_ns: 100,
+            use_wall_clock: false,
+            speculative_prefetch: false,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(sess));
+    let err = rt
+        .run_turn_with_kv_page_and_hints("test?", None, Some(&page), None)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("did not confirm mongrel_kv_injected=true"),
+        "unexpected error: {err}"
+    );
+    srv.join().unwrap();
+    assert_eq!(chat_hits.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn llama_server_507_falls_back_inline_and_stock_skips_injection() {
+    use mindfall::runtime::{LlamaServerConfig, TriPiBackend};
+    use mindfall::schema::VALID_OPEN_END;
+    use mindfall::store::MemoryInput;
+    use mindfall::tokenizer::encode_boosted_sparse_terms;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+
+    // Part A: patched llama-server returning 507 on /v1/mongrelkv/pages -> inline mongrel_kv_v2_b64 fallback
+    let blob = build_minimal_test_mongrel_kv_v2_fa();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_c = Arc::clone(&captured);
+
+    let srv = std::thread::spawn(move || {
+        // 1: GET /props, 2: GET /v1/models, 3: POST /v1/mongrelkv/pages -> 507, 4: POST /v1/chat/completions (inline)
+        for _ in 0..4 {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = std::str::from_utf8(&buf[..pos]).unwrap();
+                    let cl = hdr
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            let pos = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let hdr = std::str::from_utf8(&buf[..pos]).unwrap();
+            let first = hdr.lines().next().unwrap_or("");
+            let body = &buf[pos + 4..];
+
+            let (status, resp_json) = if first.starts_with("GET /props") {
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "default_generation_settings": { "n_ctx": 8192 },
+                        "supports_mongrel_kv_v2": true,
+                        "supports_mongrel_kv_page_cache": true,
+                        "supports_mongrel_kv_binary_put": true,
+                        "supports_mongrel_kv_kv_min_pos": true
+                    }),
+                )
+            } else if first.starts_with("GET /v1/models") {
+                ("200 OK", serde_json::json!({ "data": [{ "id": "w19f" }] }))
+            } else if first.starts_with("POST /v1/mongrelkv/pages") {
+                (
+                    "507 Insufficient Storage",
+                    serde_json::json!({ "error": { "code": 507, "message": "cache full" } }),
+                )
+            } else if first.starts_with("POST /v1/chat/completions") {
+                let parsed: serde_json::Value = serde_json::from_slice(body).unwrap();
+                captured_c.lock().unwrap().push(parsed);
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": { "role": "assistant", "content": "ok inline" }
+                        }],
+                        "usage": { "prompt_tokens": 12, "completion_tokens": 3 },
+                        "mongrel_kv_injected": true,
+                        "mongrel_kv_n_tokens": 1
+                    }),
+                )
+            } else {
+                panic!("unexpected request: {first}");
+            };
+            let payload = resp_json.to_string();
+            let raw_resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            sock.write_all(raw_resp.as_bytes()).unwrap();
+        }
+    });
+
+    let db_dir = TempDir::new().unwrap();
+    let store = Arc::new(MindfallStore::create(db_dir.path(), 64).unwrap());
+    store
+        .insert_memory(&MemoryInput {
+            id: 1,
+            tenant_id: 5,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "doc".into(),
+            origin_lineage_id: 1,
+            symbol_path: "doc/kv".into(),
+            content: "inline fallback".into(),
+            dense_vec: None,
+            sparse_terms: encode_boosted_sparse_terms("inline fallback", 1.0),
+            valid_from_ts: 1,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 100,
+            superseded_by: None,
+            trust_ring: Default::default(),
+        })
+        .unwrap();
+
+    let (_page_dir, sess, page) = prepare_test_kv_page(blob.clone(), 5);
+    let backend = TriPiBackend::llama_server(LlamaServerConfig {
+        host: "127.0.0.1".into(),
+        port,
+        ..Default::default()
+    });
+    let mut rt = MindfallRuntime::new(
+        store.clone(),
+        backend,
+        None,
+        RuntimeConfig {
+            tenant_id: 5,
+            default_repo_id: 1,
+            now_ns: 100,
+            use_wall_clock: false,
+            speculative_prefetch: false,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(Arc::clone(&sess)));
+    let out = rt
+        .run_turn_with_kv_page_and_hints("test?", None, Some(&page), None)
+        .unwrap();
+    srv.join().unwrap();
+    let tel = out.kv_telemetry.as_ref().unwrap();
+    assert!(tel.mongrel_kv_injected);
+    assert!(tel.used_inline_fallback);
+    assert!(!tel.used_resident_handle);
+    let cap = captured.lock().unwrap();
+    assert!(cap[0].get("mongrel_kv_v2_b64").is_some());
+    assert!(cap[0].get("mongrel_kv_page_handle").is_none());
+
+    // Part B: stock unpatched llama-server (no supports_mongrel_kv_v2 in /props) skips injection cleanly
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port2 = listener2.local_addr().unwrap().port();
+    let cap2: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap2_c = Arc::clone(&cap2);
+    let srv2 = std::thread::spawn(move || {
+        // 1: GET /props, 2: GET /v1/models, 3: POST /v1/chat/completions (clean OpenAI, NO /v1/mongrelkv/pages)
+        for _ in 0..3 {
+            let (mut sock, _) = listener2.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = std::str::from_utf8(&buf[..pos]).unwrap();
+                    let cl = hdr
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            let pos = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let hdr = std::str::from_utf8(&buf[..pos]).unwrap();
+            let first = hdr.lines().next().unwrap_or("");
+            let body = &buf[pos + 4..];
+
+            let resp_json = if first.starts_with("GET /props") {
+                serde_json::json!({ "default_generation_settings": { "n_ctx": 8192 } })
+            } else if first.starts_with("GET /v1/models") {
+                serde_json::json!({ "data": [{ "id": "stock-gemma4" }] })
+            } else if first.starts_with("POST /v1/chat/completions") {
+                cap2_c
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_slice(body).unwrap());
+                serde_json::json!({
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": { "role": "assistant", "content": "plain stock answer" }
+                    }],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 3 }
+                })
+            } else {
+                panic!("unexpected stock llama-server request: {first}");
+            };
+            let payload = resp_json.to_string();
+            let raw_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            sock.write_all(raw_resp.as_bytes()).unwrap();
+        }
+    });
+
+    let backend2 = TriPiBackend::llama_server(LlamaServerConfig {
+        host: "127.0.0.1".into(),
+        port: port2,
+        ..Default::default()
+    });
+    let mut rt2 = MindfallRuntime::new(
+        store,
+        backend2,
+        None,
+        RuntimeConfig {
+            tenant_id: 5,
+            default_repo_id: 1,
+            now_ns: 100,
+            use_wall_clock: false,
+            speculative_prefetch: false,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_session(Some(sess));
+    let out2 = rt2
+        .run_turn_with_kv_page_and_hints("test?", None, Some(&page), None)
+        .unwrap();
+    srv2.join().unwrap();
+    assert_eq!(rt2.backend().discovered_supports_mongrel_kv_v2(), None);
+    assert_eq!(
+        out2.execution_route,
+        Some(mindfall::adaptive_router::ExecutionRoute::ExplicitAuditPath)
+    );
+    let c2 = cap2.lock().unwrap();
+    assert!(c2[0].get("mongrel_kv_page_handle").is_none());
+    assert!(c2[0].get("mongrel_kv_v2_b64").is_none());
+    assert!(c2[0].get("tenant_id").is_none());
+    assert_eq!(c2[0]["cache_prompt"], true);
+}

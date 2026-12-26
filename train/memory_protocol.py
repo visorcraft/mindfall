@@ -855,3 +855,33 @@ def read_f32_matrix(path: Path, dim: int, expected_rows: Optional[int] = None) -
     if not np.isfinite(mat).all():
         raise ValueError(f"Non-finite values found in {path}")
     return mat
+
+
+VALID_ATTN_IMPLEMENTATIONS: Tuple[str, ...] = ("auto", "sdpa", "eager")
+
+
+def resolve_hf_attn_implementation(
+    requested: str = "auto",
+    *,
+    needs_output_attentions: bool = False,
+) -> str:
+    """Resolve HuggingFace `attn_implementation` for Bolt/Gemma-4 model loaders.
+
+    Under `requested="auto"`, defaults to `"sdpa"` (matching `MongrelKvController`'s
+    `F.scaled_dot_product_attention` path and avoiding the `transformers 5.27.1`
+    eager `use_cache=False` vs `use_cache=True` drift) unless `needs_output_attentions`
+    is True, in which case `"eager"` is selected. Fails closed on invalid values or
+    explicit `"sdpa"` combined with `needs_output_attentions=True`.
+    """
+    norm = str(requested if requested is not None else "auto").strip().lower()
+    if norm not in VALID_ATTN_IMPLEMENTATIONS:
+        raise ValueError(
+            f"Unsupported --attn-implementation {requested!r}; expected one of {VALID_ATTN_IMPLEMENTATIONS}"
+        )
+    if norm == "auto":
+        return "eager" if needs_output_attentions else "sdpa"
+    if norm == "sdpa" and needs_output_attentions:
+        raise ValueError(
+            "attn_implementation='sdpa' cannot be combined with output_attentions=True; use 'auto' or 'eager'"
+        )
+    return norm

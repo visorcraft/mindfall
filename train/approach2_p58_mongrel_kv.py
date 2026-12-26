@@ -50,14 +50,22 @@ try:
         score_v5_prediction,
         validate_v5_row_eligibility,
     )
-    from memory_protocol import iter_jsonl
+    from memory_protocol import (
+        VALID_ATTN_IMPLEMENTATIONS,
+        iter_jsonl,
+        resolve_hf_attn_implementation,
+    )
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from build_v5_counterfactual_dataset import (
         score_v5_prediction,
         validate_v5_row_eligibility,
     )
-    from memory_protocol import iter_jsonl
+    from memory_protocol import (
+        VALID_ATTN_IMPLEMENTATIONS,
+        iter_jsonl,
+        resolve_hf_attn_implementation,
+    )
 
 SCOPE_LAYERS: Dict[str, Tuple[int, ...]] = {
     "full_0_23": tuple(range(0, 24)),
@@ -3701,7 +3709,11 @@ def run_p58(args: argparse.Namespace) -> Dict[str, Any]:
             ob_by_sc[str(r["scenario_id"])] = int(r["gold_doc_id"])
 
     print(f"[p58] Eval subsets: same_dist={len(same_rows)} rows, ood_format={len(ood_rows)} rows, conds={eval_conds}", flush=True)
-    print(f"[p58] Loading frozen Bolt {args.model} ({dtype}) on {device}...", flush=True)
+    attn_impl = resolve_hf_attn_implementation(
+        getattr(args, "attn_implementation", "auto"),
+        needs_output_attentions=False,
+    )
+    print(f"[p58] Loading frozen Bolt {args.model} ({dtype}, attn={attn_impl}) on {device}...", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=True)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -3711,10 +3723,12 @@ def run_p58(args: argparse.Namespace) -> Dict[str, Any]:
         from transformers import AutoModelForImageTextToText
 
         base_model = AutoModelForImageTextToText.from_pretrained(
-            args.model, dtype=dtype, attn_implementation="eager"
+            args.model, dtype=dtype, attn_implementation=attn_impl
         ).to(device).eval()
     else:
-        base_model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
+        base_model = AutoModelForCausalLM.from_pretrained(
+            args.model, dtype=dtype, attn_implementation=attn_impl
+        ).to(device).eval()
     for p in base_model.parameters():
         p.requires_grad = False
 
@@ -4612,6 +4626,12 @@ def exhaustive_search_bolt_64_configs(
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Approach 2 P5.8 Partitioned Donor-Layer MongrelKV + C1 Bake-Off (v2)")
     p.add_argument("--model", required=True)
+    p.add_argument(
+        "--attn-implementation",
+        default="auto",
+        choices=("auto", "sdpa", "eager"),
+        help="HF attention backend (auto selects sdpa unless output_attentions is needed)",
+    )
     p.add_argument("--adapter-path", default="", help="Optional LoRA adapter directory (read-only eval)")
     p.add_argument("--train-data", required=True)
     p.add_argument("--eval-same", required=True)

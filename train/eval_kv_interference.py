@@ -41,10 +41,12 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 try:
     from approach2_cross_attn import find_counterfactual_divergence_position
     from eval_approach1 import DEFAULT_PRIMARY_MODEL
+    from memory_protocol import VALID_ATTN_IMPLEMENTATIONS, resolve_hf_attn_implementation
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from approach2_cross_attn import find_counterfactual_divergence_position
     from eval_approach1 import DEFAULT_PRIMARY_MODEL
+    from memory_protocol import VALID_ATTN_IMPLEMENTATIONS, resolve_hf_attn_implementation
 
 SCOPE_GLOBAL_LAYERS: Dict[str, Tuple[int, ...]] = {
     "fa_5_11_17_23": (5, 11, 17, 23),
@@ -652,6 +654,12 @@ def _format_report_md(report: Dict[str, Any]) -> str:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     p = argparse.ArgumentParser(description="FWEM Fig. 7 MongrelKV interference diagnostic")
     p.add_argument("--model", default=DEFAULT_PRIMARY_MODEL)
+    p.add_argument(
+        "--attn-implementation",
+        default="auto",
+        choices=VALID_ATTN_IMPLEMENTATIONS,
+        help="HF attention backend (auto selects sdpa unless output_attentions is needed)",
+    )
     p.add_argument("--adapter-path", default="")
     p.add_argument("--scope", default="fa_5_11_17_23", choices=sorted(SCOPE_GLOBAL_LAYERS))
     p.add_argument("--profiles", default=",".join(INTERFERENCE_PROFILES.keys()))
@@ -710,9 +718,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         dtype = torch.bfloat16 if args.bf16 else torch.float32
         model_dtype_str = str(dtype)
         captured_kv_dtype_str = str(dtype)
+        attn_impl = resolve_hf_attn_implementation(
+            getattr(args, "attn_implementation", "auto"),
+            needs_output_attentions=False,
+        )
         tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=True)
         model = AutoModelForImageTextToText.from_pretrained(
-            args.model, dtype=dtype, attn_implementation="eager"
+            args.model, dtype=dtype, attn_implementation=attn_impl
         ).to(device)
         if args.adapter_path:
             model = PeftModel.from_pretrained(model, args.adapter_path, is_trainable=False).merge_and_unload()

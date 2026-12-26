@@ -26,6 +26,14 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
+try:
+    from memory_protocol import VALID_ATTN_IMPLEMENTATIONS, resolve_hf_attn_implementation
+except ImportError:
+    import sys as _sys
+
+    _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from memory_protocol import VALID_ATTN_IMPLEMENTATIONS, resolve_hf_attn_implementation
+
 DEFAULT_PRIMARY_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16"
 PLAIN_SYSTEM_PROMPT = (
     "You are a concise, accurate assistant. Follow formatting instructions exactly."
@@ -676,14 +684,20 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
         arch_list = getattr(cfg, "architectures", None) or []
         dtype = torch.bfloat16 if (args.bf16 and device == "cuda") else torch.float32
         resolved_dtype = str(dtype).removeprefix("torch.")
+        attn_impl = resolve_hf_attn_implementation(
+            getattr(args, "attn_implementation", "auto"),
+            needs_output_attentions=False,
+        )
         if any("ConditionalGeneration" in a for a in arch_list):
             from transformers import AutoModelForImageTextToText
 
             model = AutoModelForImageTextToText.from_pretrained(
-                args.model, torch_dtype=dtype, attn_implementation="eager"
+                args.model, torch_dtype=dtype, attn_implementation=attn_impl
             )
         else:
-            model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=dtype)
+            model = AutoModelForCausalLM.from_pretrained(
+                args.model, torch_dtype=dtype, attn_implementation=attn_impl
+            )
         if args.adapter_path:
             from peft import PeftModel
 
@@ -770,6 +784,13 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Mindfall General-Capability Retention Suite")
     p.add_argument("--model", type=str, default=DEFAULT_PRIMARY_MODEL)
+    p.add_argument(
+        "--attn-implementation",
+        type=str,
+        default="auto",
+        choices=VALID_ATTN_IMPLEMENTATIONS,
+        help="HF attention backend (auto selects sdpa unless output_attentions is needed)",
+    )
     p.add_argument("--adapter-path", type=str, default=None)
     p.add_argument("--adapter-scale", type=float, default=1.0, help="LoRA scale applied before merging --adapter-path (1.0 = full adapter)")
     p.add_argument("--label", type=str, default="base")

@@ -31,6 +31,12 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+try:
+    from memory_protocol import VALID_ATTN_IMPLEMENTATIONS, resolve_hf_attn_implementation
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from memory_protocol import VALID_ATTN_IMPLEMENTATIONS, resolve_hf_attn_implementation
+
 MONGREL_KV_MAGIC = b"MKKV"  # TriPi v1.16.2 wire-protocol literal (4-byte binary header magic).
 MONGREL_KV_VERSION = 1
 MONGREL_KV_VERSION_V2 = 2
@@ -921,9 +927,13 @@ def export_model_golden(args: argparse.Namespace) -> Dict[str, Any]:
         if qname in MIXED_V2_PRESETS:
             resolve_layer_quants_for_named_spec(scope, qname)
 
+    attn_impl = resolve_hf_attn_implementation(
+        getattr(args, "attn_implementation", "auto"),
+        needs_output_attentions=False,
+    )
     tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=True)
     base_model = AutoModelForImageTextToText.from_pretrained(
-        args.model, dtype=dtype, attn_implementation="eager"
+        args.model, dtype=dtype, attn_implementation=attn_impl
     ).to(device).eval()
 
     adapter_fp: Optional[str] = None
@@ -1104,6 +1114,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Export canonical MongrelKV v1/v2 golden MongrelKV pages & logits.")
     p.add_argument("--self-test-synthetic", default="", help="Write zero-Torch synthetic v1+v2 golden pages to DIR")
     p.add_argument("--model", default="")
+    p.add_argument(
+        "--attn-implementation",
+        default="auto",
+        choices=VALID_ATTN_IMPLEMENTATIONS,
+        help="HF attention backend (auto selects sdpa unless output_attentions is needed)",
+    )
     p.add_argument("--adapter-path", default="")
     p.add_argument("--scope", default="fa_plus_22", choices=sorted(SCOPE_LAYERS_MAP))
     p.add_argument("--quant", default="bf16,int8,int4", help="Comma-separated quants from bf16,int8,int4,l23bf16,l23q8_restq4,l5_11q8_l17_23q4,l17_23q8_l5_11q4,l5_23q8_l11_17q4,l5_11_23q8_l17q4,l5_17_23q8_l11q4")

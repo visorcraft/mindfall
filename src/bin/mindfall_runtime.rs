@@ -1677,6 +1677,9 @@ where
                 .into(),
         );
     }
+    if cli.llama_server.is_some() && (cli.tripi_server.is_some() || cli.tripi_cli.is_some()) {
+        return Err("--llama-server cannot be combined with --tripi-server or --tripi-cli".into());
+    }
     if cli.llama_server.is_some()
         && (cli.kv_attn_sculpt.is_some()
             || cli.allow_kv_attn_sculpt_fallback
@@ -2451,7 +2454,8 @@ fn resolve_cli_chunk_spans(
 #[allow(clippy::too_many_arguments)]
 fn run_bench_kv_turn(
     mongrel_kv_path: &PathBuf,
-    tripi_addr: &str,
+    server_addr: &str,
+    use_llama_server: bool,
     endpoint: TriPiServerEndpoint,
     tenant_id: i64,
     query_prompt: &str,
@@ -2627,33 +2631,55 @@ fn run_bench_kv_turn(
         .with_max_decoded_cache_bytes(max_decoded_cache_bytes),
     ));
 
-    let (host, port_str) = tripi_addr.rsplit_once(':').unwrap_or((tripi_addr, "18131"));
+    let default_port = if use_llama_server { "8080" } else { "18131" };
+    let (host, port_str) = server_addr
+        .rsplit_once(':')
+        .unwrap_or((server_addr, default_port));
     let port: u16 = port_str.parse().map_err(|_| {
         mindfall::error::MindfallError::Validation(format!(
-            "invalid --tripi-server port '{port_str}'"
+            "invalid {} port '{port_str}'",
+            if use_llama_server {
+                "--llama-server"
+            } else {
+                "--tripi-server"
+            }
         ))
     })?;
-    let tripi = TriPiBackend::new(TriPiConfig {
-        mode: TriPiMode::Server {
+    let tripi = if use_llama_server {
+        TriPiBackend::llama_server(mindfall::runtime::LlamaServerConfig {
             host: host.to_string(),
             port,
             model_name: String::new(),
-        },
-        server_endpoint: endpoint,
-        system_prompt: None,
-        pin_prefix: true,
-        conversation_id: Some(format!("kvbench-{}", now_ns)),
-        drafter_path: None,
-        drafter_k: None,
-        mmproj_path: None,
-        image_path: None,
-        npu_cache_path: None,
-        profile: None,
-        max_tokens_per_step: max_tokens,
-        repeat_penalty: Some(1.0),
-        effective_context_window: None,
-        extra_cli_args: Vec::new(),
-    });
+            server_endpoint: endpoint,
+            system_prompt: None,
+            cache_prompt: true,
+            max_tokens_per_step: max_tokens,
+            repeat_penalty: Some(1.0),
+            effective_context_window: None,
+        })
+    } else {
+        TriPiBackend::new(TriPiConfig {
+            mode: TriPiMode::Server {
+                host: host.to_string(),
+                port,
+                model_name: String::new(),
+            },
+            server_endpoint: endpoint,
+            system_prompt: None,
+            pin_prefix: true,
+            conversation_id: Some(format!("kvbench-{}", now_ns)),
+            drafter_path: None,
+            drafter_k: None,
+            mmproj_path: None,
+            image_path: None,
+            npu_cache_path: None,
+            profile: None,
+            max_tokens_per_step: max_tokens,
+            repeat_penalty: Some(1.0),
+            effective_context_window: None,
+            extra_cli_args: Vec::new(),
+        })
+    };
     let mut rt = MindfallRuntime::new(
         store,
         tripi,
@@ -4430,16 +4456,8 @@ fn main() {
         process::exit(2);
     }
 
-    if cli.llama_server.is_some()
-        && (cli.tripi_server.is_some()
-            || cli.tripi_cli.is_some()
-            || cli.kv_page.is_some()
-            || cli.kv_page_dir.is_some()
-            || cli.bench_kv_turn.is_some())
-    {
-        eprintln!(
-            "error: --llama-server cannot be combined with --tripi-server, --tripi-cli, --kv-page, --kv-page-dir, or --bench-kv-turn"
-        );
+    if cli.llama_server.is_some() && (cli.tripi_server.is_some() || cli.tripi_cli.is_some()) {
+        eprintln!("error: --llama-server cannot be combined with --tripi-server or --tripi-cli");
         process::exit(2);
     }
 
@@ -4469,19 +4487,6 @@ fn main() {
 
     if cli.structural && cli.sync_repo.is_none() && cli.ingest_repo.is_none() {
         eprintln!("error: --structural requires --sync-repo or --ingest-repo");
-        process::exit(2);
-    }
-
-    if cli.llama_server.is_some()
-        && (cli.tripi_server.is_some()
-            || cli.tripi_cli.is_some()
-            || cli.kv_page.is_some()
-            || cli.kv_page_dir.is_some()
-            || cli.bench_kv_turn.is_some())
-    {
-        eprintln!(
-            "error: --llama-server cannot be combined with --tripi-server, --tripi-cli, --kv-page, --kv-page-dir, or --bench-kv-turn"
-        );
         process::exit(2);
     }
 
@@ -4649,9 +4654,21 @@ fn main() {
     }
 
     if let Some(ref mongrel_kv_path) = cli.bench_kv_turn {
-        let Some(ref tripi_addr) = cli.tripi_server else {
-            eprintln!("error: --bench-kv-turn requires --tripi-server <HOST:PORT>");
-            process::exit(2);
+        let (server_addr, use_llama_server) = match (&cli.tripi_server, &cli.llama_server) {
+            (Some(_), Some(_)) => {
+                eprintln!(
+                    "error: --bench-kv-turn accepts either --tripi-server or --llama-server, not both"
+                );
+                process::exit(2);
+            }
+            (Some(addr), None) => (addr.as_str(), false),
+            (None, Some(addr)) => (addr.as_str(), true),
+            (None, None) => {
+                eprintln!(
+                    "error: --bench-kv-turn requires --tripi-server <HOST:PORT> or --llama-server <HOST:PORT>"
+                );
+                process::exit(2);
+            }
         };
         let query_prompt = if let Some(ref pf) = cli.prompt_file {
             match read_bounded_bytes(pf, MAX_BENCH_PROMPT_BYTES).and_then(|b| {
@@ -4691,7 +4708,8 @@ fn main() {
         };
         match run_bench_kv_turn(
             mongrel_kv_path,
-            tripi_addr,
+            server_addr,
+            use_llama_server,
             cli.tripi_endpoint,
             cli.tenant_id,
             &query_prompt,
@@ -4717,19 +4735,6 @@ fn main() {
                 process::exit(1);
             }
         }
-    }
-
-    if cli.llama_server.is_some()
-        && (cli.tripi_server.is_some()
-            || cli.tripi_cli.is_some()
-            || cli.kv_page.is_some()
-            || cli.kv_page_dir.is_some()
-            || cli.bench_kv_turn.is_some())
-    {
-        eprintln!(
-            "error: --llama-server cannot be combined with --tripi-server, --tripi-cli, --kv-page, --kv-page-dir, or --bench-kv-turn"
-        );
-        process::exit(2);
     }
 
     if cli.mcp && (cli.cartridge_hmac_key_env.is_some() || cli.page_hmac_key_env.is_some()) {
@@ -5158,18 +5163,6 @@ fn main() {
         || cli.exec_span.is_some()
         || cli.archive_tool_json.is_some()
         || cli.batch_exec_jsonl;
-    if cli.llama_server.is_some()
-        && (cli.tripi_server.is_some()
-            || cli.tripi_cli.is_some()
-            || cli.kv_page.is_some()
-            || cli.kv_page_dir.is_some()
-            || cli.bench_kv_turn.is_some())
-    {
-        eprintln!(
-            "error: --llama-server cannot be combined with --tripi-server, --tripi-cli, --kv-page, --kv-page-dir, or --bench-kv-turn"
-        );
-        process::exit(2);
-    }
 
     if cli.mcp && has_stdout_cli_action {
         eprintln!(
@@ -5405,6 +5398,7 @@ fn main() {
         && cli.scripted.is_none()
         && cli.tripi_cli.is_none()
         && cli.tripi_server.is_none()
+        && cli.llama_server.is_none()
         && cli.model.is_none();
     if standalone_recall_bridge && !db_path.join("_meta").exists() {
         eprintln!(
@@ -6012,19 +6006,6 @@ fn main() {
         }
     }
 
-    if cli.llama_server.is_some()
-        && (cli.tripi_server.is_some()
-            || cli.tripi_cli.is_some()
-            || cli.kv_page.is_some()
-            || cli.kv_page_dir.is_some()
-            || cli.bench_kv_turn.is_some())
-    {
-        eprintln!(
-            "error: --llama-server cannot be combined with --tripi-server, --tripi-cli, --kv-page, --kv-page-dir, or --bench-kv-turn"
-        );
-        process::exit(2);
-    }
-
     if cli.mcp {
         let mcp_ledger = if cli.allow_writes {
             let anchor_key = match parse_ledger_hmac_key() {
@@ -6433,6 +6414,7 @@ fn main() {
             .unwrap_or_default();
         let system_prompt = if !cli.repl
             && cli.serve.is_none()
+            && cli.kv_page.is_none()
             && cli.tripi_endpoint != TriPiServerEndpoint::Completions
         {
             Some(DEFAULT_SYSTEM_PROMPT.to_string())
@@ -6452,7 +6434,16 @@ fn main() {
         });
         let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
             .with_reranker(reranker)
-            .with_turn_ledger(runtime_turn_ledger);
+            .with_turn_ledger(runtime_turn_ledger)
+            .with_kv_page_session(kv_session)
+            .with_kv_page_store(kv_page_store.clone())
+            .with_kv_page_ref(kv_page_ref)
+            .with_kv_expected_fingerprints(
+                cli.kv_expected_tokenizer_fp.clone(),
+                cli.kv_expected_model_fp.clone(),
+                cli.kv_expected_adapter_fp.clone(),
+            )
+            .with_kv_literal_hints(cli.literal_hints.clone());
         if let Err(e) = dispatch_backend(&cli, rt, kv_page_store) {
             eprintln!("llama-server runtime error: {e}");
             process::exit(1);
@@ -7677,6 +7668,56 @@ mod tests {
     }
 
     #[test]
+    fn parses_llama_server_with_bench_kv_turn_and_rejects_tripi_conflict() {
+        let cli = parse_args_from(
+            [
+                "--llama-server",
+                "127.0.0.1:18891",
+                "--bench-kv-turn",
+                "/tmp/page.mongrelkv",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(cli.llama_server.as_deref(), Some("127.0.0.1:18891"));
+        assert_eq!(
+            cli.bench_kv_turn.as_deref(),
+            Some(std::path::Path::new("/tmp/page.mongrelkv"))
+        );
+
+        let err_tripi = parse_args_from(
+            [
+                "--llama-server",
+                "127.0.0.1:18891",
+                "--tripi-server",
+                "127.0.0.1:18131",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .err()
+        .expect("expected --llama-server + --tripi-server error");
+        assert!(err_tripi.contains("--llama-server cannot be combined"));
+
+        let err_sculpt = parse_args_from(
+            [
+                "--llama-server",
+                "127.0.0.1:18891",
+                "--bench-kv-turn",
+                "/tmp/page.mongrelkv",
+                "--kv-attn-sculpt",
+                "p10b",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .err()
+        .expect("expected --llama-server + --kv-attn-sculpt error");
+        assert!(err_sculpt.contains("--kv-attn-sculpt"));
+    }
+
+    #[test]
     fn parses_kv_expected_fingerprints_and_rejects_blank() {
         let cli = parse_args_from(
             [
@@ -8348,6 +8389,7 @@ mod tests {
         let off_summary = run_bench_kv_turn(
             &page_path,
             &addr,
+            false,
             TriPiServerEndpoint::ChatCompletions,
             1,
             "What port?",
@@ -8395,6 +8437,7 @@ mod tests {
         let on_summary = run_bench_kv_turn(
             &page_path,
             &addr,
+            false,
             TriPiServerEndpoint::ChatCompletions,
             1,
             "What port?",
@@ -8624,6 +8667,7 @@ mod tests {
         let err = run_bench_kv_turn(
             &page_path,
             &addr,
+            false,
             TriPiServerEndpoint::ChatCompletions,
             1,
             "What port?",
@@ -8646,6 +8690,7 @@ mod tests {
         let ok_off = run_bench_kv_turn(
             &page_path,
             &addr,
+            false,
             TriPiServerEndpoint::ChatCompletions,
             1,
             "What port?",
