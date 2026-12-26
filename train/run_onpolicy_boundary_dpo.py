@@ -1,0 +1,1005 @@
+#!/usr/bin/env python3
+"""Mindfall Batch 3 — On-Policy Answer-Boundary Preference Optimization + Direct EOS Margin.
+
+Addresses the W20C / W20G verbosity smoking gun (`contains_gold` parity vs RAG while losing
+F1/EM strictly to rambling preambles / post-answer tails, and `#781`'s `111x` weak `short_eos`):
+
+  - **Phase A (On-policy rollout mining):** Runs strictly on disjoint training data under
+    deployed quantized `MongrelKV` (`l23q8_restq4`, `u_shape`, pure weights with `p10b` OFF!),
+    generating greedy + low-temperature sampled rollouts and applying a deterministic verifier
+    (`verify_and_build_boundary_pair`) to construct `(y+, y-)` preference pairs:
+      * `boundary_verbose`: grounded rollout containing gold + exact symbols with excess
+        preamble/tail words -> minimal canonical span `y+` (preserving rollout's grounded
+        leading `[mem:ID]` citation when valid so gradients focus directly on the stop boundary!)
+        vs verbose rollout `y-`.
+      * `factual_repair`: wrong/ungrounded/false-abstention rollout -> canonical gold `y+` vs `y-`.
+      * `abstention_anchor`: leaking rollout on abstention/CF row -> canonical abstention `y+` vs `y-`.
+  - **Phase B (Ref-anchored beta-DPO + Direct Stop-vs-Continue EOS Margin + CE/KL preservation):**
+      L = ce_w * L_CE(y+) + eos_w * L_boundary(y+) + dpo_w * L_DPO(y+, y-; pi_ref) + kl_w * L_ref_KL(y+)
+    where `L_boundary` applies `softplus(gamma - m)` at the exact stop position (`L_stop`)
+    and `softplus(gamma + m)` on interior factual body tokens (`L_continue`) with
+    `m = LSE_{e in eos}(z_e) - LSE_{i not in eos}(z_i)`.
+
+Zero-eval-leakage contract: fails closed on any eval-named input path and verifies immutable
+adapter/base V/O basis compatibility (`mindfall_base_fingerprint.json`) before attaching LoRA.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import random
+import re
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+FORBIDDEN_EVAL_PATH_MARKERS: Tuple[str, ...] = (
+    "locked_120",
+    "locked_372",
+    "locked_eval",
+    "longmemeval",
+    "hotpotqa_500",
+    "2wikimqa_500",
+    "longbench_500",
+    "locomo_500",
+    "eval_same_dist",
+    "eval_ood_format",
+    "gencap",
+)
+
+_CITE_ID_RE = re.compile(r"\[mem:(\d+)\]")
+_LEAD_CITES_RE = re.compile(r"^(?:\s*\[mem:(\d+)\])+")
+_PUNCT_WS_RE = re.compile(r"[^\w\s]+")
+_ABSTAIN_RE = re.compile(
+    r"\b(?:i\s+don't\s+know|i\s+do\s+not\s+know|cannot\s+determine|can't\s+determine|"
+    r"insufficient\s+(?:evidence|information|context)|"
+    r"no\s+(?:relevant\s+)?(?:memory|memories|evidence|record|records)\s+found|"
+    r"not\s+(?:present|found)\s+in\s+(?:memory|the\s+retrieved)|"
+    r"unable\s+to\s+(?:verify|confirm|answer))\b",
+    re.IGNORECASE,
+)
+_SYMBOL_RE = re.compile(
+    r"\b(?:[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+|"
+    r"[a-z]+[A-Z][A-Za-z0-9_]*|"
+    r"[A-Za-z_][A-Za-z0-9_]*_[A-Za-z0-9_]+|"
+    r"(?=[0-9a-f]*[a-f])[0-9a-f]{7,40})\b"
+)
+CANONICAL_ABSTENTION_TEXT = "I cannot determine the answer from the available memory records."
+
+
+def assert_disjoint_train_path(path_str: str) -> None:
+    """Fail closed if a training data path matches any known held-out eval benchmark."""
+    low = str(path_str or "").lower()
+    for marker in FORBIDDEN_EVAL_PATH_MARKERS:
+        if marker in low:
+            raise ValueError(
+                f"Refusing eval-contaminated path {path_str!r} (matched forbidden marker {marker!r}); "
+                "on-policy boundary DPO MUST run strictly on disjoint training data."
+            )
+
+
+def _strip_citations(text: str) -> str:
+    return _CITE_ID_RE.sub(" ", str(text or "")).strip()
+
+
+def _norm_words(text: str) -> List[str]:
+    cleaned = _PUNCT_WS_RE.sub(" ", _strip_citations(text).lower())
+    return [w for w in cleaned.split() if w]
+
+
+def _extract_leading_valid_citations(text: str, valid_set: Set[str]) -> List[str]:
+    cites: List[str] = []
+    pos = 0
+    s = str(text or "")
+    while pos < len(s):
+        m = re.match(r"\s*\[mem:(\d+)\]", s[pos:])
+        if m is None or m.group(1) not in valid_set:
+            break
+        cid = m.group(1)
+        if cid not in cites:
+            cites.append(cid)
+        pos += m.end()
+    return cites
+
+
+def _exact_symbol_present(sym: str, text: str) -> bool:
+    pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(sym)}(?![A-Za-z0-9_])")
+    return bool(pat.search(text))
+
+
+def build_minimal_preferred_answer(
+    gold_answer: str,
+    *,
+    rollout_text: str = "",
+    valid_chunk_ids: Sequence[str] = (),
+    gold_cite_ids: Sequence[str] = (),
+) -> str:
+    """Build canonical minimal span `y+`, preferring rollout's own grounded leading `[mem:ID]` prefix
+    when valid so DPO + direct EOS margin concentrate directly at the exact post-answer stop boundary.
+    """
+    valid_set = {str(c) for c in valid_chunk_ids if str(c)}
+    gold_clean = _strip_citations(gold_answer).strip()
+    lead_cites = _extract_leading_valid_citations(rollout_text, valid_set)
+    if not lead_cites:
+        lead_cites = [str(c) for c in _CITE_ID_RE.findall(str(gold_answer or "")) if str(c) in valid_set]
+    if not lead_cites:
+        lead_cites = [str(c) for c in gold_cite_ids if str(c) in valid_set]
+    # Deduplicate preserving order
+    dedup_cites: List[str] = []
+    for c in lead_cites:
+        if c not in dedup_cites:
+            dedup_cites.append(c)
+    cite_prefix = " ".join(f"[mem:{c}]" for c in dedup_cites)
+    if cite_prefix and gold_clean:
+        return f"{cite_prefix} {gold_clean}"
+    return gold_clean or cite_prefix
+
+
+def verify_and_build_boundary_pair(
+    rollout_text: str,
+    gold_answer: str,
+    *,
+    valid_chunk_ids: Sequence[str],
+    gold_aliases: Optional[Sequence[str]] = None,
+    gold_cite_ids: Sequence[str] = (),
+    is_abstain: bool = False,
+    forbidden_values: Optional[Sequence[str]] = None,
+    required_symbols: Optional[Sequence[str]] = None,
+    max_concise_extra_words: int = 2,
+) -> Optional[Dict[str, Any]]:
+    """Deterministic on-policy verifier building a `(y_pos, y_neg)` preference pair or `None` if concise-correct.
+
+    Returns dict with keys: `pair_kind` (`boundary_verbose` | `factual_repair` | `abstention_anchor`),
+    `y_pos`, `y_neg`, `extra_words`, `contains_gold`, `grounded_cite`, `symbols_ok`.
+    """
+    raw_out = str(rollout_text or "").strip()
+    if not raw_out:
+        return None
+    valid_set = {str(c) for c in valid_chunk_ids if str(c)}
+
+    if is_abstain:
+        abstained = bool(_ABSTAIN_RE.search(raw_out))
+        leaked_forbidden = any(
+            str(fv).strip() and str(fv).strip().lower() in raw_out.lower()
+            for fv in (forbidden_values or ())
+        )
+        if abstained and not leaked_forbidden and len(raw_out.split()) <= 20:
+            return None
+        y_pos = str(gold_answer or "").strip() or CANONICAL_ABSTENTION_TEXT
+        if not _ABSTAIN_RE.search(y_pos):
+            y_pos = CANONICAL_ABSTENTION_TEXT
+        if y_pos.strip() == raw_out:
+            return None
+        return {
+            "pair_kind": "abstention_anchor",
+            "y_pos": y_pos,
+            "y_neg": raw_out,
+            "extra_words": max(0, len(raw_out.split()) - len(y_pos.split())),
+            "contains_gold": False,
+            "grounded_cite": True,
+            "symbols_ok": not leaked_forbidden,
+        }
+
+    # Positive answerable row
+    cands = [str(a).strip() for a in (gold_aliases or ()) if str(a).strip()]
+    gold_clean = _strip_citations(gold_answer).strip()
+    if gold_clean and gold_clean not in cands:
+        cands.insert(0, gold_clean)
+    if not cands:
+        return None
+
+    pred_norm_str = " ".join(_norm_words(raw_out))
+    pred_words = _norm_words(raw_out)
+    abstained = bool(_ABSTAIN_RE.search(raw_out))
+    cited_ids = _CITE_ID_RE.findall(raw_out)
+    ungrounded = any(cid not in valid_set for cid in cited_ids)
+    grounded_cite = (len(cited_ids) > 0 and not ungrounded) if valid_set else True
+
+    matched_cand: Optional[str] = None
+    best_extra: Optional[int] = None
+    for cand in cands:
+        c_words = _norm_words(cand)
+        if not c_words:
+            continue
+        c_str = " ".join(c_words)
+        if re.search(rf"(?:^|\s){re.escape(c_str)}(?:\s|$)", pred_norm_str):
+            extra = max(0, len(pred_words) - len(c_words))
+            if best_extra is None or extra < best_extra:
+                best_extra = extra
+                matched_cand = cand
+
+    req_syms = list(required_symbols) if required_symbols is not None else sorted(
+        set(_SYMBOL_RE.findall(gold_clean))
+    )
+    body_no_cite = _strip_citations(raw_out)
+    symbols_ok = all(_exact_symbol_present(s, body_no_cite) for s in req_syms)
+
+    # Choose concise target answer string (matched alias if available, else gold_clean)
+    target_span = matched_cand if matched_cand is not None else cands[0]
+    y_pos = build_minimal_preferred_answer(
+        target_span,
+        rollout_text=raw_out if grounded_cite else "",
+        valid_chunk_ids=valid_chunk_ids,
+        gold_cite_ids=gold_cite_ids,
+    )
+    if not y_pos or y_pos.strip() == raw_out:
+        return None
+
+    if matched_cand is not None and not abstained and grounded_cite and symbols_ok:
+        extra_w = int(best_extra or 0)
+        if extra_w <= int(max_concise_extra_words):
+            # Already concise, grounded, exact — no negative pair needed!
+            return None
+        return {
+            "pair_kind": "boundary_verbose",
+            "y_pos": y_pos,
+            "y_neg": raw_out,
+            "extra_words": extra_w,
+            "contains_gold": True,
+            "grounded_cite": True,
+            "symbols_ok": True,
+        }
+
+    return {
+        "pair_kind": "factual_repair",
+        "y_pos": y_pos,
+        "y_neg": raw_out,
+        "extra_words": max(0, len(pred_words) - len(_norm_words(y_pos))),
+        "contains_gold": matched_cand is not None,
+        "grounded_cite": grounded_cite,
+        "symbols_ok": symbols_ok,
+    }
+
+
+def compute_sequence_logp(
+    torch_mod: Any,
+    logits: Any,
+    token_ids: Sequence[int],
+    prompt_len: int,
+    *,
+    average: bool = False,
+) -> Tuple[Optional[Any], int]:
+    """Compute exact sum (or mean) log-probability over response tokens `[prompt_len .. len(token_ids))`."""
+    q_len = int(prompt_len)
+    n_tok = len(token_ids)
+    start_pos = q_len - 1
+    end_pos = min(n_tok - 1, int(logits.shape[1]))
+    if start_pos < 0 or end_pos <= start_pos:
+        return None, 0
+    slice_logits = logits[0, start_pos:end_pos, :].float()
+    log_probs = torch_mod.nn.functional.log_softmax(slice_logits, dim=-1)
+    tgt = torch_mod.tensor(
+        [int(token_ids[p + 1]) for p in range(start_pos, end_pos)],
+        dtype=torch_mod.long,
+        device=slice_logits.device,
+    )
+    tok_lp = log_probs.gather(-1, tgt.unsqueeze(-1)).squeeze(-1)
+    n_resp = int(tok_lp.numel())
+    if n_resp == 0:
+        return None, 0
+    out = tok_lp.mean() if average else tok_lp.sum()
+    return out, n_resp
+
+
+def compute_dpo_preference_loss(
+    torch_mod: Any,
+    pi_pos_logp: Any,
+    pi_neg_logp: Any,
+    ref_pos_logp: Any,
+    ref_neg_logp: Any,
+    *,
+    beta: float = 0.15,
+) -> Tuple[Any, float, float]:
+    """Reference-anchored beta-DPO loss `-log sigmoid(beta * ((pi+ - ref+) - (pi- - ref-)))`.
+
+    Returns `(loss_tensor, reward_margin_float, pref_correct_float)`.
+    """
+    b = float(beta)
+    if not math.isfinite(b) or b <= 0.0:
+        raise ValueError(f"beta must be finite > 0 (got {beta!r})")
+    pos_ratio = pi_pos_logp.float() - ref_pos_logp.detach().float()
+    neg_ratio = pi_neg_logp.float() - ref_neg_logp.detach().float()
+    margin = b * (pos_ratio - neg_ratio)
+    loss = -torch_mod.nn.functional.logsigmoid(margin)
+    m_val = float(margin.detach().item())
+    acc_val = 1.0 if m_val > 0.0 else 0.0
+    return loss, m_val, acc_val
+
+
+def compute_boundary_stop_continue_margin_loss(
+    torch_mod: Any,
+    logits: Any,
+    qa_ids: Sequence[int],
+    q_len: int,
+    eos_token_ids: Sequence[int],
+    *,
+    gamma: float = 1.0,
+    max_continue_positions: int = 8,
+    continue_weight: float = 0.5,
+) -> Tuple[Optional[Any], Dict[str, float]]:
+    """Direct Stop-vs-Continue EOS Margin loss on a verified minimal answer `y+`:
+
+      - `L_stop = softplus(gamma - m)` at `eos_pred_pos = len(qa_ids) - 2` (complete answer -> STOP!)
+      - `L_continue = mean(softplus(gamma + m))` across interior body tokens `[q_len-1 .. eos_pred_pos)`
+        (incomplete factual span -> DO NOT truncate prematurely!)
+    where `m = LSE_{eos}(z) - LSE_{non_eos}(z)`.
+    """
+    from train_approach2_mongrel_kv_lora import compute_w20_direct_eos_margin_loss
+
+    eos_pred_pos = len(qa_ids) - 2
+    if eos_pred_pos < int(q_len) - 1 or eos_pred_pos >= int(logits.shape[1]):
+        return None, {"stop_loss": 0.0, "continue_loss": 0.0, "n_continue": 0.0}
+
+    stop_loss, stop_val = compute_w20_direct_eos_margin_loss(
+        torch_mod,
+        logits[0, eos_pred_pos, :],
+        eos_token_ids,
+        should_stop=True,
+        gamma=float(gamma),
+    )
+    if stop_loss is None or stop_val is None:
+        return None, {"stop_loss": 0.0, "continue_loss": 0.0, "n_continue": 0.0}
+
+    cont_start = int(q_len) - 1
+    cont_end = eos_pred_pos
+    cont_terms: List[Any] = []
+    if cont_end > cont_start and float(continue_weight) > 0.0 and int(max_continue_positions) > 0:
+        n_int = cont_end - cont_start
+        cap = int(max_continue_positions)
+        if n_int <= cap:
+            positions = list(range(cont_start, cont_end))
+        else:
+            positions = [
+                cont_start + int(round(i * (n_int - 1) / float(max(1, cap - 1))))
+                for i in range(cap)
+            ]
+        for pos in positions:
+            cl, cv = compute_w20_direct_eos_margin_loss(
+                torch_mod,
+                logits[0, pos, :],
+                eos_token_ids,
+                should_stop=False,
+                gamma=float(gamma),
+            )
+            if cl is not None and cv is not None:
+                cont_terms.append(cl)
+
+    if cont_terms:
+        cont_loss = torch_mod.stack(cont_terms).mean()
+        cont_val = float(cont_loss.detach().item())
+        w_c = max(0.0, min(1.0, float(continue_weight)))
+        total_loss = (1.0 - w_c) * stop_loss + w_c * cont_loss
+    else:
+        cont_val = 0.0
+        total_loss = stop_loss
+    return total_loss, {
+        "stop_loss": float(stop_val),
+        "continue_loss": float(cont_val),
+        "n_continue": float(len(cont_terms)),
+    }
+
+
+def _forward_with_cached_pages(
+    model: Any,
+    controller: Any,
+    pages_quant: Dict[int, Tuple[Any, Any]],
+    scope_layers: Sequence[int],
+    qa_ids: Sequence[int],
+    d_len: int,
+    device: Any,
+    torch_mod: Any,
+) -> Any:
+    """Single pure-weights (`p10b` OFF!) forward of `qa_ids` over pre-captured quantized `MongrelKV` pages."""
+    controller.set_concat_kv(pages_quant, scope_layers, target_device=device)
+    try:
+        input_ids = torch_mod.tensor([list(qa_ids)], dtype=torch_mod.long, device=device)
+        pos_ids = torch_mod.arange(d_len, d_len + len(qa_ids), dtype=torch_mod.long, device=device).unsqueeze(0)
+        out = model(
+            input_ids=input_ids,
+            position_ids=pos_ids,
+            cache_position=pos_ids[0],
+            use_cache=False,
+        )
+        return out.logits
+    finally:
+        controller.set_off()
+
+
+def _sample_with_mongrel_kv(
+    model: Any,
+    controller: Any,
+    pages_quant: Dict[int, Tuple[Any, Any]],
+    scope_layers: Sequence[int],
+    q_ids: Sequence[int],
+    d_len: int,
+    eos_ids: Sequence[int],
+    device: Any,
+    torch_mod: Any,
+    *,
+    max_new_tokens: int = 96,
+    temperature: float = 0.0,
+    top_p: float = 0.9,
+) -> List[int]:
+    """Generate greedy (`temperature <= 0`) or nucleus-sampled continuation under pure-weights `MongrelKV`."""
+    eos_set = {int(e) for e in eos_ids}
+    cur_ids = list(q_ids)
+    gen: List[int] = []
+    with torch_mod.no_grad():
+        for _step in range(int(max_new_tokens)):
+            logits = _forward_with_cached_pages(
+                model, controller, pages_quant, scope_layers, cur_ids, d_len, device, torch_mod
+            )
+            next_logits = logits[0, -1, :].float()
+            if float(temperature) <= 0.0:
+                nxt = int(next_logits.argmax(dim=-1).item())
+            else:
+                scaled = next_logits / float(temperature)
+                probs = torch_mod.nn.functional.softmax(scaled, dim=-1)
+                if 0.0 < float(top_p) < 1.0:
+                    sorted_p, sorted_idx = torch_mod.sort(probs, descending=True)
+                    cum_p = torch_mod.cumsum(sorted_p, dim=-1)
+                    keep = (cum_p - sorted_p) <= float(top_p)
+                    keep[0] = True
+                    filtered = sorted_p * keep.to(sorted_p.dtype)
+                    filtered = filtered / filtered.sum().clamp_min(1e-12)
+                    choice = int(torch_mod.multinomial(filtered, 1).item())
+                    nxt = int(sorted_idx[choice].item())
+                else:
+                    nxt = int(torch_mod.multinomial(probs, 1).item())
+            if nxt in eos_set:
+                break
+            gen.append(nxt)
+            cur_ids.append(nxt)
+    return gen
+
+
+def run_synthetic_smoke(args: argparse.Namespace) -> Dict[str, Any]:
+    """Fast CPU 2-step smoke verifying boundary DPO + direct EOS stop/continue margin gradients."""
+    import torch
+    import torch.nn as nn
+
+    torch.manual_seed(int(args.seed))
+    vocab = 32
+    d_model = 16
+    eos_ids = [1, 2]
+    emb = nn.Embedding(vocab, d_model)
+    head = nn.Linear(d_model, vocab, bias=False)
+    ref_head = nn.Linear(d_model, vocab, bias=False)
+    ref_head.load_state_dict(head.state_dict())
+    for p in ref_head.parameters():
+        p.requires_grad_(False)
+
+    opt = torch.optim.AdamW(list(emb.parameters()) + list(head.parameters()), lr=1e-2)
+    q_ids = [4, 5, 6]
+    y_pos = [7, 8, 1]  # concise span + EOS
+    y_neg = [7, 8, 9, 10, 11, 1]  # verbose tail + EOS
+    qa_pos = q_ids + y_pos
+    qa_neg = q_ids + y_neg
+
+    losses: List[float] = []
+    for _step in range(3):
+        opt.zero_grad()
+        h_pos = emb(torch.tensor([qa_pos], dtype=torch.long))
+        h_neg = emb(torch.tensor([qa_neg], dtype=torch.long))
+        pi_pos_logits = head(h_pos)
+        pi_neg_logits = head(h_neg)
+        with torch.no_grad():
+            ref_pos_logits = ref_head(h_pos.detach())
+            ref_neg_logits = ref_head(h_neg.detach())
+
+        pi_lp_p, _ = compute_sequence_logp(torch, pi_pos_logits, qa_pos, len(q_ids))
+        pi_lp_n, _ = compute_sequence_logp(torch, pi_neg_logits, qa_neg, len(q_ids))
+        ref_lp_p, _ = compute_sequence_logp(torch, ref_pos_logits, qa_pos, len(q_ids))
+        ref_lp_n, _ = compute_sequence_logp(torch, ref_neg_logits, qa_neg, len(q_ids))
+        dpo_loss, _margin, _acc = compute_dpo_preference_loss(
+            torch, pi_lp_p, pi_lp_n, ref_lp_p, ref_lp_n, beta=float(args.beta)
+        )
+        eos_loss, _est = compute_boundary_stop_continue_margin_loss(
+            torch, pi_pos_logits, qa_pos, len(q_ids), eos_ids, gamma=float(args.eos_margin_gamma)
+        )
+        ce_loss = -pi_lp_p / float(len(y_pos))
+        total = (
+            float(args.ce_weight) * ce_loss
+            + float(args.eos_margin_weight) * eos_loss
+            + float(args.dpo_weight) * dpo_loss
+        )
+        total.backward()
+        opt.step()
+        losses.append(float(total.detach().item()))
+
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rep = {
+        "mode": "synthetic_smoke",
+        "steps": len(losses),
+        "losses": [round(x, 6) for x in losses],
+        "loss_decreased": losses[-1] < losses[0],
+    }
+    (out_dir / "boundary_dpo_summary.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+    return rep
+
+
+def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
+    if bool(getattr(args, "synthetic_smoke", False)):
+        return run_synthetic_smoke(args)
+
+    for p_str in list(args.train_data or []) + [args.cf_train_data, args.cf_bank_data, args.pairs_jsonl]:
+        if p_str:
+            assert_disjoint_train_path(p_str)
+    if not args.train_data and not args.pairs_jsonl:
+        raise ValueError("Specify --train-data (Phase A+B) or an existing --pairs-jsonl (Phase B)")
+    if not args.init_adapter:
+        raise ValueError("--init-adapter is required for on-policy boundary DPO (anchored to frozen pre-DPO pi_ref)")
+
+    import torch
+    import torch.nn.functional as F
+    from peft import PeftModel
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+    from approach2_p57_dual_channel import (
+        build_paired_chat_token_ids,
+        validate_and_hash_adapter_dir,
+    )
+    from approach2_p58_mongrel_kv import (
+        MongrelKvController,
+        SCOPE_LAYERS,
+        extract_doc_kv_pages_from_ids,
+        parse_layer_bits_spec,
+        quantize_pages_per_layer,
+        verify_startup_concat_kv_equivalence,
+    )
+    from memory_protocol import hf_from_pretrained_attn_kwargs, resolve_hf_attn_implementation
+    from task_arithmetic_global_merge import verify_adapter_base_compatibility
+    from train_approach2_mongrel_kv_lora import (
+        _find_decoder_layers,
+        _is_abstention_example,
+        _pack_doc_txt_safely,
+        _save_adapter_checkpoint,
+        _split_mem_result_blocks,
+        apply_pack_order_to_doc,
+        build_mongrel_kv_sft_examples,
+        split_global_attn_param_groups,
+    )
+
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cpu" if args.cpu else ("cuda" if torch.cuda.is_available() else "cpu"))
+    dtype = torch.bfloat16 if (args.bf16 and device.type == "cuda") else torch.float32
+    rng = random.Random(int(args.seed))
+    torch.manual_seed(int(args.seed))
+
+    # Fail-closed V/O basis fingerprint check before attaching init_adapter!
+    verify_adapter_base_compatibility(
+        args.model,
+        Path(args.init_adapter),
+        allow_mismatched_base=bool(getattr(args, "allow_mismatched_base", False)),
+    )
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=True)
+    if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
+        tokenizer.pad_token = tokenizer.eos_token
+    eos_ids: List[int] = []
+    for cand in (
+        getattr(tokenizer, "eos_token_id", None),
+        tokenizer.convert_tokens_to_ids("<turn|>") if hasattr(tokenizer, "convert_tokens_to_ids") else None,
+        tokenizer.convert_tokens_to_ids("<eos>") if hasattr(tokenizer, "convert_tokens_to_ids") else None,
+    ):
+        if isinstance(cand, int) and cand >= 0 and cand not in eos_ids:
+            eos_ids.append(cand)
+    if not eos_ids:
+        raise RuntimeError("Could not resolve any valid EOS token IDs from tokenizer")
+
+    attn_impl = resolve_hf_attn_implementation(
+        str(getattr(args, "attn_implementation", "auto")),
+        needs_output_attentions=False,
+    )
+    cfg = AutoConfig.from_pretrained(args.model)
+    arch_list = getattr(cfg, "architectures", None) or []
+    if any("ConditionalGeneration" in a for a in arch_list):
+        from transformers import AutoModelForImageTextToText
+
+        mm_attn_kw = hf_from_pretrained_attn_kwargs(
+            str(getattr(args, "attn_implementation", "auto")),
+            needs_output_attentions=False,
+            is_multimodal_conditional_gen=True,
+        )
+        base_model = AutoModelForImageTextToText.from_pretrained(
+            args.model, dtype=dtype, **mm_attn_kw
+        ).to(device)
+    else:
+        base_model = AutoModelForCausalLM.from_pretrained(
+            args.model, dtype=dtype, attn_implementation=attn_impl
+        ).to(device)
+    base_model.config.use_cache = False
+    ap, init_w_sha, init_c_sha = validate_and_hash_adapter_dir(args.init_adapter)
+    peft_model = PeftModel.from_pretrained(base_model, str(ap), adapter_name="default", is_trainable=True)
+    # Load frozen pre-DPO reference adapter `ref` sharing the identical base weights (zero extra base VRAM!).
+    peft_model.load_adapter(str(ap), adapter_name="ref", is_trainable=False)
+    peft_model.set_adapter("default")
+
+    scope_layers = list(SCOPE_LAYERS[str(args.scope)])
+    q_layer_bits = parse_layer_bits_spec(
+        str(args.quantize_kv_layer_bits), allowed_layers=scope_layers, require_all_layers=True
+    )
+    layers = _find_decoder_layers(peft_model)
+    import transformers.models.gemma4.modeling_gemma4 as g4_mod
+
+    controller = MongrelKvController(
+        layers=layers,
+        apply_rotary_fn=g4_mod.apply_rotary_pos_emb,
+        attention_fn=g4_mod.eager_attention_forward,
+        sliding_window=512,
+    )
+    controller.install()
+
+    try:
+        if not bool(args.skip_startup_equiv_gate):
+            peft_model.eval()
+            verify_startup_concat_kv_equivalence(
+                peft_model,
+                controller,
+                tokenizer,
+                str(device),
+                scope_layers=SCOPE_LAYERS["full_0_23"],
+                quant_scope_layers=scope_layers,
+                quant_layer_bits=q_layer_bits,
+                decode_steps=8,
+            )
+
+        pairs_path = Path(args.pairs_jsonl) if args.pairs_jsonl else (out_dir / "mined_boundary_pairs.jsonl")
+        pairs: List[Dict[str, Any]] = []
+        pair_counts: Counter = Counter()
+
+        # Phase A: Mine live on-policy quantized MongrelKV rollouts (pure weights, p10b OFF!)
+        if pairs_path.is_file() and not bool(args.remine):
+            for ln in pairs_path.read_text(encoding="utf-8").splitlines():
+                if ln.strip():
+                    rec = json.loads(ln)
+                    pairs.append(rec)
+                    pair_counts[str(rec.get("pair_kind") or "unknown")] += 1
+            print(f"[boundary-dpo] Loaded {len(pairs)} cached pairs from {pairs_path} ({dict(pair_counts)})", flush=True)
+        else:
+            examples = build_mongrel_kv_sft_examples(
+                sft_paths=[Path(p) for p in args.train_data],
+                cf_train_path=Path(args.cf_train_data) if args.cf_train_data else None,
+                cf_bank_path=Path(args.cf_bank_data) if args.cf_bank_data else None,
+                max_examples=int(args.mine_examples) if int(args.mine_examples) > 0 else None,
+                seed=int(args.seed),
+            )
+            peft_model.eval()
+            rng.shuffle(examples)
+            with pairs_path.open("w", encoding="utf-8") as pfh:
+                for idx, ex in enumerate(examples[: int(args.mine_examples)]):
+                    doc_raw = str(ex.get("doc_txt") or "")
+                    if not doc_raw:
+                        continue
+                    safe_doc = _pack_doc_txt_safely(
+                        tokenizer,
+                        doc_raw,
+                        int(args.max_doc_tokens),
+                        answer=str(ex.get("answer") or ""),
+                        use_eval_packer=True,
+                        question=str(ex.get("question") or ""),
+                    )
+                    if not safe_doc:
+                        continue
+                    safe_doc, _did_reorder = apply_pack_order_to_doc(
+                        safe_doc, str(args.pack_order), rng=rng
+                    )
+                    d_ids, q_ids = build_paired_chat_token_ids(tokenizer, safe_doc, str(ex["question"]))
+                    if not d_ids or not q_ids:
+                        continue
+                    valid_cids = [str(mid) for mid, _ in _split_mem_result_blocks(safe_doc)]
+                    is_abs = _is_abstention_example(ex)
+                    with torch.no_grad():
+                        raw_pages, _ = extract_doc_kv_pages_from_ids(
+                            peft_model, controller, d_ids, str(device), scope_layers
+                        )
+                        q_pages = quantize_pages_per_layer(
+                            raw_pages, scope_layers, default_bits=8, layer_bits_override=q_layer_bits
+                        )
+                        temps = [0.0] + [float(args.sample_temp)] * int(args.num_samples)
+                        seen_outs: Set[str] = set()
+                        for t_val in temps:
+                            gen_ids = _sample_with_mongrel_kv(
+                                peft_model,
+                                controller,
+                                q_pages,
+                                scope_layers,
+                                q_ids,
+                                len(d_ids),
+                                eos_ids,
+                                device,
+                                torch,
+                                max_new_tokens=int(args.max_new_tokens),
+                                temperature=t_val,
+                            )
+                            out_txt = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+                            if not out_txt or out_txt in seen_outs:
+                                continue
+                            seen_outs.add(out_txt)
+                            pair = verify_and_build_boundary_pair(
+                                out_txt,
+                                str(ex.get("answer") or ""),
+                                valid_chunk_ids=valid_cids,
+                                is_abstain=is_abs,
+                                max_concise_extra_words=int(args.max_concise_extra_words),
+                            )
+                            if pair is not None:
+                                rec = {
+                                    "idx": idx,
+                                    "question": str(ex["question"]),
+                                    "safe_doc": safe_doc,
+                                    "is_abstain": is_abs,
+                                    "temperature": t_val,
+                                    **pair,
+                                }
+                                pairs.append(rec)
+                                pair_counts[str(pair["pair_kind"])] += 1
+                                pfh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                                pfh.flush()
+                                break  # 1 highest-signal boundary pair per example
+                    if (idx + 1) % 25 == 0:
+                        print(
+                            f"[boundary-dpo] mined {idx + 1}/{min(len(examples), int(args.mine_examples))} "
+                            f"-> {len(pairs)} pairs ({dict(pair_counts)})",
+                            flush=True,
+                        )
+            print(f"[boundary-dpo] Phase A complete: {len(pairs)} pairs ({dict(pair_counts)})", flush=True)
+
+        if not pairs:
+            raise RuntimeError("Phase A mined 0 preference pairs; check training data or verifier settings")
+        if bool(args.mine_only):
+            return {"mode": "mine_only", "pairs_path": str(pairs_path), "n_pairs": len(pairs), "pair_counts": dict(pair_counts)}
+
+        # Phase B: Ref-anchored beta-DPO + Direct Stop-vs-Continue EOS Margin + CE/KL preservation
+        peft_model.set_adapter("default")
+        peft_model.train()
+        named_trainable = [(n, p) for n, p in peft_model.named_parameters() if p.requires_grad]
+        global_attn_layers = controller.resolve_global_attention_layers(scope_layers)
+        param_groups, n_global_params, n_other_params = split_global_attn_param_groups(
+            named_trainable,
+            global_attn_layers,
+            base_lr=float(args.lr),
+            global_attn_lr_mult=float(args.global_attn_lr_mult),
+            weight_decay=float(args.weight_decay),
+            l23_kv_lr_scale=float(args.l23_kv_lr_scale),
+        )
+        pg_stats = {
+            "n_global_params": int(n_global_params),
+            "n_other_params": int(n_other_params),
+            "global_attn_layers": [int(x) for x in global_attn_layers],
+        }
+        optimizer = torch.optim.AdamW(param_groups)
+        max_steps = int(args.max_steps)
+        grad_accum = max(1, int(args.grad_accum_steps))
+        eos_primary = int(eos_ids[0])
+        t0 = time.time()
+        step_metrics: List[Dict[str, float]] = []
+        cursor = 0
+        rng.shuffle(pairs)
+
+        for step in range(1, max_steps + 1):
+            peft_model.set_adapter("default")
+            optimizer.zero_grad()
+            valid_mb = 0
+            acc_loss = 0.0
+            acc_dpo = 0.0
+            acc_eos = 0.0
+            acc_pref = 0.0
+            for _mb in range(grad_accum):
+                if cursor >= len(pairs):
+                    rng.shuffle(pairs)
+                    cursor = 0
+                rec = pairs[cursor]
+                cursor += 1
+                d_ids, q_ids = build_paired_chat_token_ids(tokenizer, rec["safe_doc"], rec["question"])
+                pos_ids = list(tokenizer(rec["y_pos"], add_special_tokens=False).input_ids) + [eos_primary]
+                neg_ids = list(tokenizer(rec["y_neg"], add_special_tokens=False).input_ids) + [eos_primary]
+                qa_pos = q_ids + pos_ids
+                qa_neg = q_ids + neg_ids
+                if not d_ids or len(qa_pos) > int(args.max_qa_tokens) or len(qa_neg) > int(args.max_qa_tokens):
+                    continue
+
+                # Frozen pre-DPO reference log-probs under identical quantized MongrelKV pages
+                peft_model.set_adapter("ref")
+                peft_model.eval()
+                with torch.no_grad():
+                    ref_pages_raw, _ = extract_doc_kv_pages_from_ids(
+                        peft_model, controller, d_ids, str(device), scope_layers
+                    )
+                    ref_pages_q = quantize_pages_per_layer(
+                        ref_pages_raw, scope_layers, default_bits=8, layer_bits_override=q_layer_bits
+                    )
+                    ref_pos_logits = _forward_with_cached_pages(
+                        peft_model, controller, ref_pages_q, scope_layers, qa_pos, len(d_ids), device, torch
+                    )
+                    ref_neg_logits = _forward_with_cached_pages(
+                        peft_model, controller, ref_pages_q, scope_layers, qa_neg, len(d_ids), device, torch
+                    )
+                    ref_lp_pos, n_pos = compute_sequence_logp(torch, ref_pos_logits, qa_pos, len(q_ids))
+                    ref_lp_neg, n_neg = compute_sequence_logp(torch, ref_neg_logits, qa_neg, len(q_ids))
+
+                # Always restore trainable `default` adapter immediately after `ref` forward.
+                peft_model.set_adapter("default")
+                if ref_lp_pos is None or ref_lp_neg is None or n_pos == 0 or n_neg == 0:
+                    continue
+
+                # Capture student doc KV pages cleanly in eval() (zero dropout noise), then train() for QA forwards.
+                peft_model.eval()
+                with torch.no_grad():
+                    pi_pages_raw, _ = extract_doc_kv_pages_from_ids(
+                        peft_model, controller, d_ids, str(device), scope_layers
+                    )
+                    pi_pages_q = quantize_pages_per_layer(
+                        pi_pages_raw, scope_layers, default_bits=8, layer_bits_override=q_layer_bits
+                    )
+                peft_model.train()
+                pi_pos_logits = _forward_with_cached_pages(
+                    peft_model, controller, pi_pages_q, scope_layers, qa_pos, len(d_ids), device, torch
+                )
+                pi_neg_logits = _forward_with_cached_pages(
+                    peft_model, controller, pi_pages_q, scope_layers, qa_neg, len(d_ids), device, torch
+                )
+                pi_lp_pos, _ = compute_sequence_logp(torch, pi_pos_logits, qa_pos, len(q_ids))
+                pi_lp_neg, _ = compute_sequence_logp(torch, pi_neg_logits, qa_neg, len(q_ids))
+                if pi_lp_pos is None or pi_lp_neg is None:
+                    continue
+
+                ce_loss = -pi_lp_pos / float(n_pos)
+                dpo_loss, _margin_v, pref_ok = compute_dpo_preference_loss(
+                    torch, pi_lp_pos, pi_lp_neg, ref_lp_pos, ref_lp_neg, beta=float(args.beta)
+                )
+                eos_loss, _eos_st = compute_boundary_stop_continue_margin_loss(
+                    torch,
+                    pi_pos_logits,
+                    qa_pos,
+                    len(q_ids),
+                    eos_ids,
+                    gamma=float(args.eos_margin_gamma),
+                )
+                loss = float(args.ce_weight) * ce_loss + float(args.dpo_weight) * dpo_loss
+                if eos_loss is not None and float(args.eos_margin_weight) > 0.0:
+                    loss = loss + float(args.eos_margin_weight) * eos_loss
+                if float(args.ref_kl_weight) > 0.0:
+                    st_p = len(q_ids) - 1
+                    en_p = min(len(qa_pos) - 1, int(pi_pos_logits.shape[1]), int(ref_pos_logits.shape[1]))
+                    if en_p > st_p:
+                        s_lp = F.log_softmax(pi_pos_logits[0, st_p:en_p, :].float(), dim=-1)
+                        r_p = F.softmax(ref_pos_logits[0, st_p:en_p, :].detach().float(), dim=-1)
+                        kl_ref = F.kl_div(s_lp, r_p, reduction="none").sum(dim=-1).mean()
+                        loss = loss + float(args.ref_kl_weight) * kl_ref
+
+                (loss / float(grad_accum)).backward()
+                valid_mb += 1
+                acc_loss += float(loss.detach().item())
+                acc_dpo += float(dpo_loss.detach().item())
+                acc_eos += float(eos_loss.detach().item()) if eos_loss is not None else 0.0
+                acc_pref += pref_ok
+
+            if valid_mb == 0:
+                continue
+            peft_model.set_adapter("default")
+            torch.nn.utils.clip_grad_norm_(
+                [p for p in peft_model.parameters() if p.requires_grad], float(args.grad_clip)
+            )
+            optimizer.step()
+            rec_s = {
+                "step": step,
+                "loss": round(acc_loss / float(valid_mb), 4),
+                "dpo": round(acc_dpo / float(valid_mb), 4),
+                "eos": round(acc_eos / float(valid_mb), 4),
+                "pref_acc": round(acc_pref / float(valid_mb), 4),
+            }
+            step_metrics.append(rec_s)
+            if step % max(1, int(args.log_steps)) == 0 or step == 1 or step == max_steps:
+                print(
+                    f"[boundary-dpo] step {step}/{max_steps} loss={rec_s['loss']:.4f} "
+                    f"dpo={rec_s['dpo']:.4f} eos={rec_s['eos']:.4f} pref_acc={rec_s['pref_acc']:.3f} "
+                    f"elapsed={time.time() - t0:.1f}s",
+                    flush=True,
+                )
+            if int(args.save_steps) > 0 and step % int(args.save_steps) == 0 and step < max_steps:
+                peft_model.set_adapter("default")
+                ckpt_dir = out_dir / f"checkpoint-{step}"
+                _save_adapter_checkpoint(
+                    peft_model,
+                    tokenizer,
+                    ckpt_dir,
+                    {"model": str(args.model), "step": step, "init_adapter": str(ap), "pair_counts": dict(pair_counts)},
+                    ckpt_dir / "checkpoint_summary.json",
+                )
+
+        peft_model.set_adapter("default")
+        final_dir = out_dir / "adapter_final"
+        summary = _save_adapter_checkpoint(
+            peft_model,
+            tokenizer,
+            final_dir,
+            {
+                "mode": "onpolicy_boundary_dpo",
+                "model": str(args.model),
+                "init_adapter": str(ap),
+                "init_adapter_weights_sha256": init_w_sha,
+                "init_adapter_config_sha256": init_c_sha,
+                "scope": str(args.scope),
+                "quantize_kv_layer_bits": str(args.quantize_kv_layer_bits),
+                "n_pairs": len(pairs),
+                "pair_counts": dict(pair_counts),
+                "steps_completed": len(step_metrics),
+                "param_groups": pg_stats,
+                "step_metrics": step_metrics,
+            },
+            out_dir / "boundary_dpo_summary.json",
+        )
+        return summary
+    finally:
+        controller.uninstall()
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="On-Policy Answer-Boundary Preference Optimization + Direct Stop-vs-Continue EOS Margin."
+    )
+    p.add_argument("--model", default="nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16")
+    p.add_argument("--init-adapter", default="", help="Post-W20_OMEGA LoRA adapter to optimize & anchor pi_ref")
+    p.add_argument("--allow-mismatched-base", action="store_true", default=False)
+    p.add_argument("--attn-implementation", default="auto", choices=("auto", "sdpa", "eager"))
+    p.add_argument("--train-data", nargs="*", default=[], help="Strictly disjoint train-only SFT JSONL(.gz) files")
+    p.add_argument("--cf-train-data", default="", help="Optional disjoint v5 counterfactual train JSONL")
+    p.add_argument("--cf-bank-data", default="", help="Optional disjoint v5 counterfactual bank JSONL(.gz)")
+    p.add_argument("--pairs-jsonl", default="", help="Optional cached Phase-A mined pairs JSONL")
+    p.add_argument("--remine", action="store_true", default=False)
+    p.add_argument("--mine-only", action="store_true", default=False)
+    p.add_argument("--mine-examples", type=int, default=512)
+    p.add_argument("--num-samples", type=int, default=2, help="Number of sampled rollouts in addition to greedy (default 2)")
+    p.add_argument("--sample-temp", type=float, default=0.5)
+    p.add_argument("--max-concise-extra-words", type=int, default=2)
+    p.add_argument("--scope", default="fa_5_11_17_23", choices=("fa_5_11_17_23", "fa_plus_22"))
+    p.add_argument("--quantize-kv-layer-bits", default="23:8,5:4,11:4,17:4")
+    p.add_argument("--pack-order", default="u_shape", choices=("forward", "u_shape"))
+    p.add_argument("--max-doc-tokens", type=int, default=2048)
+    p.add_argument("--max-qa-tokens", type=int, default=512)
+    p.add_argument("--max-new-tokens", type=int, default=96)
+    p.add_argument("--beta", type=float, default=0.15, help="Reference-anchored DPO temperature beta (default 0.15)")
+    p.add_argument("--ce-weight", type=float, default=1.0)
+    p.add_argument("--eos-margin-weight", type=float, default=0.25)
+    p.add_argument("--eos-margin-gamma", type=float, default=1.0)
+    p.add_argument("--dpo-weight", type=float, default=0.10)
+    p.add_argument("--ref-kl-weight", type=float, default=0.05)
+    p.add_argument("--lr", type=float, default=2e-6)
+    p.add_argument("--global-attn-lr-mult", type=float, default=10.0)
+    p.add_argument("--l23-kv-lr-scale", type=float, default=0.25)
+    p.add_argument("--weight-decay", type=float, default=0.01)
+    p.add_argument("--grad-clip", type=float, default=1.0)
+    p.add_argument("--max-steps", type=int, default=60)
+    p.add_argument("--grad-accum-steps", type=int, default=8)
+    p.add_argument("--save-steps", type=int, default=30)
+    p.add_argument("--log-steps", type=int, default=5)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--bf16", action="store_true", default=False)
+    p.add_argument("--cpu", action="store_true", default=False)
+    p.add_argument("--skip-startup-equiv-gate", action="store_true", default=False)
+    p.add_argument("--synthetic-smoke", action="store_true", default=False)
+    p.add_argument("--output-dir", required=True)
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    summary = run_onpolicy_boundary_dpo(args)
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

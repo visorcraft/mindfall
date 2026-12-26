@@ -608,6 +608,8 @@ def score_external_prediction(
             "ans_f1": None,
             "em": None,
             "contains_gold": None,
+            "pre_span_words": None,
+            "post_span_words": None,
             "answer_word_tokens": answer_word_tokens,
             "answer_raw_words": answer_raw_words,
             "answer_chars": answer_chars,
@@ -619,15 +621,26 @@ def score_external_prediction(
     best_f1 = 0.0
     best_em = 0.0
     best_contains = 0.0
+    best_pre_span_words: Optional[int] = None
+    best_post_span_words: Optional[int] = None
     for cand in cands:
         g_norm = normalize_qa_text(cand)
         f1_c = token_f1(pred, cand)
         em_c = 1.0 if (g_norm and p_norm == g_norm) else 0.0
-        cont_c = (
-            1.0
-            if (g_norm and re.search(rf"(?:^|\s){re.escape(g_norm)}(?:\s|$)", p_norm))
-            else 0.0
+        m_cont = (
+            re.search(rf"(?:^|\s)({re.escape(g_norm)})(?:\s|$)", p_norm)
+            if g_norm
+            else None
         )
+        cont_c = 1.0 if m_cont is not None else 0.0
+        if m_cont is not None:
+            pre_w = len(p_norm[: m_cont.start(1)].split())
+            post_w = len(p_norm[m_cont.end(1) :].split())
+            if best_pre_span_words is None or (pre_w + post_w) < (
+                best_pre_span_words + (best_post_span_words or 0)
+            ):
+                best_pre_span_words = pre_w
+                best_post_span_words = post_w
         if f1_c > best_f1:
             best_f1 = f1_c
         if em_c > best_em:
@@ -646,6 +659,8 @@ def score_external_prediction(
         "ans_f1": round(float(best_f1), 6),
         "em": float(best_em),
         "contains_gold": float(best_contains),
+        "pre_span_words": best_pre_span_words,
+        "post_span_words": best_post_span_words,
         "answer_word_tokens": answer_word_tokens,
         "answer_raw_words": answer_raw_words,
         "answer_chars": answer_chars,
@@ -905,6 +920,39 @@ def summarize_external_traces(
             sum(float(r["arms"][arm].get("total_cold_ms", 0.0) or 0.0) for r in arows) / float(m), 2
         )
 
+        def _span_boundary_stats(subset_na: Sequence[Dict[str, Any]]) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+            hit_rows = [
+                r for r in subset_na if float(r["arms"][arm]["score"].get("contains_gold") or 0.0) > 0.0
+            ]
+            if not hit_rows:
+                return None, None, None
+            p_em_hit = round(
+                sum(float(r["arms"][arm]["score"]["em"]) for r in hit_rows) / float(len(hit_rows)),
+                4,
+            )
+            pre_vals: List[float] = []
+            post_vals: List[float] = []
+            for r in hit_rows:
+                sc_r = r["arms"][arm]["score"]
+                pre_v = sc_r.get("pre_span_words")
+                post_v = sc_r.get("post_span_words")
+                if pre_v is None or post_v is None:
+                    re_sc = score_external_prediction(
+                        str(r["arms"][arm].get("pred") or ""),
+                        str(r.get("gold_answer") or ""),
+                        gold_aliases=r.get("gold_aliases"),
+                        is_abstention_item=False,
+                    )
+                    pre_v = re_sc.get("pre_span_words")
+                    post_v = re_sc.get("post_span_words")
+                if pre_v is not None:
+                    pre_vals.append(float(pre_v))
+                if post_v is not None:
+                    post_vals.append(float(post_v))
+            mean_pre = round(sum(pre_vals) / float(len(pre_vals)), 2) if pre_vals else None
+            mean_post = round(sum(post_vals) / float(len(post_vals)), 2) if post_vals else None
+            return p_em_hit, mean_pre, mean_post
+
         by_qt: Dict[str, Any] = {}
         for qt in qtypes:
             sub = [r for r in arows if str(r.get("question_type") or "unknown") == qt]
@@ -912,6 +960,7 @@ def summarize_external_traces(
                 continue
             sub_na = [r for r in sub if not r.get("is_abstention")]
             sub_ab = [r for r in sub if r.get("is_abstention")]
+            qt_pem, qt_pre, qt_post = _span_boundary_stats(sub_na)
             by_qt[qt] = {
                 "n": len(sub),
                 "non_abs_ans_f1": round(
@@ -923,12 +972,16 @@ def summarize_external_traces(
                 "non_abs_contains_gold": round(
                     sum(float(r["arms"][arm]["score"]["contains_gold"]) for r in sub_na) / float(len(sub_na)), 4
                 ) if sub_na else None,
+                "p_em_given_contains_gold": qt_pem,
+                "mean_pre_span_words": qt_pre,
+                "mean_post_span_words": qt_post,
                 "abstain_recall": round(
                     sum(float(r["arms"][arm]["score"]["abstain_recall"]) for r in sub_ab) / float(len(sub_ab)), 4
                 ) if sub_ab else None,
                 "trap_leak_count": sum(1 for r in sub_ab if bool(r["arms"][arm]["score"].get("trap_leaked"))) if sub_ab else 0,
             }
 
+        arm_p_em_hit, arm_mean_pre, arm_mean_post = _span_boundary_stats(non_abs)
         arms_out[arm] = {
             "n": m,
             "non_abs_n": len(non_abs),
@@ -941,6 +994,9 @@ def summarize_external_traces(
             "non_abs_contains_gold": round(
                 sum(float(r["arms"][arm]["score"]["contains_gold"]) for r in non_abs) / float(len(non_abs)), 4
             ) if non_abs else None,
+            "p_em_given_contains_gold": arm_p_em_hit,
+            "mean_pre_span_words": arm_mean_pre,
+            "mean_post_span_words": arm_mean_post,
             "abs_only_n": len(abs_rows),
             "abstain_recall": abs_rec,
             "abstain_precision": abs_prec,

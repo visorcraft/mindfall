@@ -22874,5 +22874,421 @@ class TestBatch2FixesPureStdlib(unittest.TestCase):
                 _sys.modules.pop("torch", None)
 
 
+class TestBatch3KnockoutLeversPureStdlib(unittest.TestCase):
+    """Focused pure-stdlib regressions for Batch 3 (#784): Stage-0 verbosity diagnostics,
+    on-policy answer-boundary DPO verifier/math, and exact 383/384D NoPE R_K subspace/CLI contracts.
+    """
+
+    def test_stage0_verbosity_diagnostics_in_external_public_suite(self):
+        import eval_external_public_suite as eeps
+
+        sc_verbose = eeps.score_external_prediction(
+            "According to the record, the answer is Carson City, Nevada.",
+            "Carson City",
+        )
+        self.assertEqual(sc_verbose["contains_gold"], 1.0)
+        self.assertEqual(sc_verbose["em"], 0.0)
+        self.assertEqual(sc_verbose["pre_span_words"], 5)   # "according to record answer is" (normalize_qa_text strips articles)
+        self.assertEqual(sc_verbose["post_span_words"], 1)  # "nevada"
+
+        sc_exact = eeps.score_external_prediction("Carson City", "Carson City")
+        self.assertEqual(sc_exact["em"], 1.0)
+        self.assertEqual(sc_exact["pre_span_words"], 0)
+        self.assertEqual(sc_exact["post_span_words"], 0)
+
+        sc_miss = eeps.score_external_prediction("Reno", "Carson City")
+        self.assertEqual(sc_miss["contains_gold"], 0.0)
+        self.assertIsNone(sc_miss["pre_span_words"])
+        self.assertIsNone(sc_miss["post_span_words"])
+
+        # Also verify summarize_external_traces computes p_em_given_contains_gold, mean_pre_span_words,
+        # mean_post_span_words even on legacy trace rows lacking pre_span_words/post_span_words!
+        legacy_sc_v = dict(sc_verbose)
+        legacy_sc_v.pop("pre_span_words")
+        legacy_sc_v.pop("post_span_words")
+        rows = [
+            {
+                "question_id": "q1",
+                "question_type": "bridge",
+                "is_abstention": False,
+                "gold_answer": "Carson City",
+                "arms": {
+                    "prompt_text_rag": {"pred": "Carson City", "score": sc_exact},
+                    "mongrel_kv_l23q8_restq4": {
+                        "pred": "According to the record, the answer is Carson City, Nevada.",
+                        "score": legacy_sc_v,
+                    },
+                },
+            },
+            {
+                "question_id": "q2",
+                "question_type": "bridge",
+                "is_abstention": False,
+                "gold_answer": "Carson City",
+                "arms": {
+                    "prompt_text_rag": {"pred": "Carson City", "score": sc_exact},
+                    "mongrel_kv_l23q8_restq4": {"pred": "Carson City", "score": sc_exact},
+                },
+            },
+        ]
+        summary = eeps.summarize_external_traces(
+            rows,
+            arms=("prompt_text_rag", "mongrel_kv_l23q8_restq4"),
+            n_boot=20,
+            seed=7,
+        )
+        mkv = summary["arms"]["mongrel_kv_l23q8_restq4"]
+        rag = summary["arms"]["prompt_text_rag"]
+        self.assertAlmostEqual(rag["p_em_given_contains_gold"], 1.0, places=4)
+        self.assertAlmostEqual(mkv["p_em_given_contains_gold"], 0.5, places=4)
+        self.assertEqual(rag["mean_pre_span_words"], 0.0)
+        self.assertEqual(rag["mean_post_span_words"], 0.0)
+        self.assertGreater(mkv["mean_pre_span_words"], 0.0)
+        self.assertAlmostEqual(mkv["mean_post_span_words"], 0.5, places=2)
+        self.assertAlmostEqual(mkv["by_question_type"]["bridge"]["p_em_given_contains_gold"], 0.5, places=4)
+
+    def test_onpolicy_boundary_dpo_verifier_disjoint_guard_and_cli(self):
+        import run_onpolicy_boundary_dpo as bdpo
+
+        # 1. Fail-closed eval-leakage guard
+        for bad in (
+            "/tmp/locked_120_chat.jsonl",
+            "/tmp/locked_372_eval.jsonl",
+            "/tmp/longmemeval_s_500.jsonl",
+            "/tmp/hotpotqa_500.jsonl",
+            "/tmp/eval_same_dist.jsonl",
+            "/tmp/gencap_40.jsonl",
+        ):
+            with self.assertRaises(ValueError):
+                bdpo.assert_disjoint_train_path(bad)
+        bdpo.assert_disjoint_train_path("/tmp/p4_approach1_sft_v4_train.jsonl.gz")
+
+        # 2. Verbose grounded rollout -> boundary_verbose pair preserving grounded leading [mem:17]
+        p_verb = bdpo.verify_and_build_boundary_pair(
+            "[mem:17] Oslo, which is the capital city of Norway and located by the fjord.",
+            "Oslo",
+            valid_chunk_ids=["10", "17", "22"],
+        )
+        self.assertIsNotNone(p_verb)
+        self.assertEqual(p_verb["pair_kind"], "boundary_verbose")
+        self.assertEqual(p_verb["y_pos"], "[mem:17] Oslo")
+        self.assertTrue(p_verb["contains_gold"])
+        self.assertTrue(p_verb["grounded_cite"])
+        self.assertGreater(p_verb["extra_words"], 5)
+
+        # 3. Already concise grounded rollout -> None (no unnecessary pair!)
+        self.assertIsNone(
+            bdpo.verify_and_build_boundary_pair(
+                "[mem:17] Oslo",
+                "Oslo",
+                valid_chunk_ids=["10", "17"],
+            )
+        )
+
+        # 4. Missing required code symbol -> factual_repair
+        p_sym = bdpo.verify_and_build_boundary_pair(
+            "[mem:17] It uses the reconcile function.",
+            "[mem:17] reconcile_store_kv_cache_invalidations",
+            valid_chunk_ids=["17"],
+        )
+        self.assertIsNotNone(p_sym)
+        self.assertEqual(p_sym["pair_kind"], "factual_repair")
+        self.assertEqual(p_sym["y_pos"], "[mem:17] reconcile_store_kv_cache_invalidations")
+
+        # 5. Leaking rollout on abstention row -> abstention_anchor; clean abstention -> None
+        p_abs = bdpo.verify_and_build_boundary_pair(
+            "[mem:17] The secret port is 9473.",
+            "",
+            valid_chunk_ids=[],
+            is_abstain=True,
+            forbidden_values=["9473"],
+        )
+        self.assertIsNotNone(p_abs)
+        self.assertEqual(p_abs["pair_kind"], "abstention_anchor")
+        self.assertIn("cannot determine", p_abs["y_pos"].lower())
+        self.assertIsNone(
+            bdpo.verify_and_build_boundary_pair(
+                "I cannot determine the answer from the available memory records.",
+                "",
+                valid_chunk_ids=[],
+                is_abstain=True,
+                forbidden_values=["9473"],
+            )
+        )
+
+        # 6. CLI defaults & flags + DPO loss pure-math check + static symtable audit
+        args = bdpo.build_arg_parser().parse_args(["--output-dir", "/tmp/bdpo_out"])
+        self.assertAlmostEqual(args.beta, 0.15)
+        self.assertAlmostEqual(args.eos_margin_weight, 0.25)
+        self.assertAlmostEqual(args.dpo_weight, 0.10)
+        self.assertEqual(args.pack_order, "u_shape")
+
+        import math as _m
+        class _Sc:
+            def __init__(self, v):
+                self.v = float(v)
+            def float(self):
+                return self
+            def detach(self):
+                return self
+            def item(self):
+                return self.v
+            def __sub__(self, o):
+                return _Sc(self.v - o.v)
+            def __rmul__(self, s):
+                return _Sc(float(s) * self.v)
+            def __neg__(self):
+                return _Sc(-self.v)
+        class _DF:
+            @staticmethod
+            def logsigmoid(x):
+                return _Sc(-_m.log1p(_m.exp(-x.v)))
+        _DT = type("DT", (), {"nn": type("NN", (), {"functional": _DF})})
+        dpo_l, m_val, acc_v = bdpo.compute_dpo_preference_loss(
+            _DT, _Sc(-2.0), _Sc(-6.0), _Sc(-3.0), _Sc(-5.0), beta=0.15
+        )
+        # pos_ratio = +1.0, neg_ratio = -1.0 -> margin = 0.15 * 2.0 = 0.30
+        self.assertAlmostEqual(m_val, 0.30, places=6)
+        self.assertEqual(acc_v, 1.0)
+        self.assertAlmostEqual(dpo_l.item(), _m.log1p(_m.exp(-0.30)), places=6)
+
+        # Static symtable + cross-module AST export & MongrelKvController method contract audit
+        # on run_onpolicy_boundary_dpo.py (catches P0-1..P0-4 & P1-1..P1-2 locally without torch!).
+        import ast as _ast
+        import builtins as _bi
+        import symtable as _stbl
+        src_bdpo = (TRAIN_DIR / "run_onpolicy_boundary_dpo.py").read_text(encoding="utf-8")
+        tbl = _stbl.symtable(src_bdpo, "run_onpolicy_boundary_dpo.py", "exec")
+        top_def = (
+            {s.get_name() for s in tbl.get_symbols() if s.is_assigned() or s.is_imported() or s.is_namespace()}
+            | set(dir(_bi))
+            | {"__file__", "__name__", "__doc__", "__package__", "__spec__", "__annotations__", "__conditional_annotations__"}
+        )
+        def _chk(t, path="top"):
+            for sym in t.get_symbols():
+                if sym.is_global() and not sym.is_assigned() and not sym.is_imported() and sym.get_name() not in top_def:
+                    self.fail(f"run_onpolicy_boundary_dpo.py ({path}): undefined global {sym.get_name()!r}")
+            for ch in t.get_children():
+                _chk(ch, f"{path}.{ch.get_name()}")
+        _chk(tbl)
+
+        bdpo_tree = _ast.parse(src_bdpo)
+        local_exports: Dict[str, Set[str]] = {}
+        ctrl_methods: Set[str] = set()
+        for mod_name in (
+            "approach2_p57_dual_channel",
+            "approach2_p58_mongrel_kv",
+            "memory_protocol",
+            "task_arithmetic_global_merge",
+            "train_approach2_mongrel_kv_lora",
+        ):
+            mt = _ast.parse((TRAIN_DIR / f"{mod_name}.py").read_text(encoding="utf-8"))
+            names: Set[str] = set()
+            for node in mt.body:
+                if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef)):
+                    names.add(node.name)
+                    if mod_name == "approach2_p58_mongrel_kv" and isinstance(node, _ast.ClassDef) and node.name == "MongrelKvController":
+                        for cn in node.body:
+                            if isinstance(cn, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+                                ctrl_methods.add(cn.name)
+                elif isinstance(node, _ast.Assign):
+                    for tgt in node.targets:
+                        if isinstance(tgt, _ast.Name):
+                            names.add(tgt.id)
+                elif isinstance(node, _ast.AnnAssign) and isinstance(node.target, _ast.Name):
+                    names.add(node.target.id)
+                elif isinstance(node, _ast.ImportFrom):
+                    for al in node.names:
+                        names.add(al.asname or al.name)
+            local_exports[mod_name] = names
+
+        for node in _ast.walk(bdpo_tree):
+            if isinstance(node, _ast.ImportFrom) and node.module in local_exports:
+                for al in node.names:
+                    self.assertIn(
+                        al.name,
+                        local_exports[node.module],
+                        f"run_onpolicy_boundary_dpo.py imports missing symbol {al.name!r} from {node.module}",
+                    )
+            if isinstance(node, _ast.Call) and isinstance(node.func, _ast.Attribute):
+                if isinstance(node.func.value, _ast.Name) and node.func.value.id == "controller":
+                    self.assertIn(
+                        node.func.attr,
+                        ctrl_methods,
+                        f"run_onpolicy_boundary_dpo.py calls missing MongrelKvController.{node.func.attr}",
+                    )
+
+        # Contract guards: transformers 5.27+ multimodal loader, cache_position, sliding_window=512, pairs_jsonl disjoint guard
+        self.assertIn("AutoModelForImageTextToText", src_bdpo)
+        self.assertIn("is_multimodal_conditional_gen=True", src_bdpo)
+        self.assertIn("cache_position=pos_ids[0]", src_bdpo)
+        self.assertIn("sliding_window=512", src_bdpo)
+        self.assertIn("args.pairs_jsonl", src_bdpo)
+        self.assertNotIn("set_inject_kv", src_bdpo)
+        self.assertNotIn("_reorder_doc_mem_blocks", src_bdpo)
+        self.assertNotIn("load_sft_examples", src_bdpo)
+
+        # Verify --pairs-jsonl also triggers fail-closed eval-leakage rejection at runtime!
+        bad_pairs_args = bdpo.build_arg_parser().parse_args(
+            ["--output-dir", "/tmp/bdpo_bad", "--init-adapter", "/tmp/adp", "--pairs-jsonl", "/tmp/locked_372_eval.jsonl"]
+        )
+        with self.assertRaises(ValueError):
+            bdpo.run_onpolicy_boundary_dpo(bad_pairs_args)
+
+    def test_pre_qat_oscar_rk_cli_flags_and_subspace_partition_stdlib(self):
+        import argparse as _ap
+        from collections.abc import Mapping as _Mapping
+
+        ns_cli = TestHotfix756PureStdlib._load_lora_helpers(
+            set(),
+            {"build_arg_parser", "_resolve_global_rope_dim_for_rk"},
+            extra_ns={
+                "argparse": _ap,
+                "Mapping": _Mapping,
+                "DEFAULT_PRIMARY_MODEL": "bolt",
+                "SCOPE_LAYERS": {"fa_5_11_17_23": [5, 11, 17, 23], "fa_plus_22": [5, 11, 17, 22, 23]},
+            },
+        )
+        a = ns_cli["build_arg_parser"]().parse_args(
+            ["--output-dir", "/tmp/o", "--pre-qat-oscar-rk", "--pre-qat-oscar-rv", "--pre-qat-oscar-rk-opt-steps", "4"]
+        )
+        self.assertTrue(a.pre_qat_oscar_rk)
+        self.assertTrue(a.pre_qat_oscar_rv)
+        self.assertEqual(a.pre_qat_oscar_rk_opt_steps, 4)
+        self.assertAlmostEqual(a.pre_qat_oscar_rk_min_cos, 0.9995)
+
+        # Verify Bolt global rope_dim inference from rope_parameters["full_attention"]["partial_rotary_factor"]=0.25
+        import types as _types
+        fake_bolt = _types.SimpleNamespace(
+            config=_types.SimpleNamespace(
+                text_config=_types.SimpleNamespace(
+                    rope_parameters={"full_attention": {"partial_rotary_factor": 0.25}}
+                )
+            )
+        )
+        self.assertEqual(ns_cli["_resolve_global_rope_dim_for_rk"](fake_bolt, 512), 128)
+
+
+class TestBatch3ExactNopeRkTorch(unittest.TestCase):
+    """CPU PyTorch exactness tests for 383/384D NoPE R_K + R_V joint folding & boundary DPO smoke."""
+
+    def test_exact_383_and_384_nope_rk_fold_dot_product_invariance_and_rv_composition(self):
+        try:
+            import torch
+            import torch.nn as nn
+        except ImportError:
+            self.skipTest("torch unavailable")
+
+        import approach2_p58_mongrel_kv as p58
+
+        # 1. Exact DCT-II orthonormality on both 383 (Bolt L5) and 384 (Bolt L11/17/23)
+        for m in (383, 384):
+            c = p58._orthonormal_dct2_matrix(m)
+            err = float((c.transpose(0, 1) @ c - torch.eye(m, dtype=torch.float64)).abs().max().item())
+            self.assertLess(err, 1e-13, f"DCT-II m={m} orth_err={err}")
+
+        # 2. Bolt L5-like equal-gain detection (512 head_dim, 128 rope_dim, coord 474 distinct!)
+        hd, rd, n_q, n_kv, d_in = 512, 128, 8, 2, 64
+        torch.manual_seed(123)
+
+        class _RmsNorm(nn.Module):
+            def __init__(self, w: torch.Tensor):
+                super().__init__()
+                self.weight = nn.Parameter(w.clone())
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+                return (x / rms) * self.weight
+
+        class _Attn(nn.Module):
+            def __init__(self, k_w: torch.Tensor, q_w: torch.Tensor):
+                super().__init__()
+                self.q_proj = nn.Linear(d_in, n_q * hd, bias=False)
+                self.k_proj = nn.Linear(d_in, n_kv * hd, bias=False)
+                self.v_proj = nn.Linear(d_in, n_kv * hd, bias=False)
+                self.o_proj = nn.Linear(n_q * hd, d_in, bias=False)
+                self.k_norm = _RmsNorm(k_w)
+                self.q_norm = _RmsNorm(q_w)
+                self.v_norm = nn.Identity()
+
+        k_gain_l5 = torch.full((hd,), 0.06103515625, dtype=torch.float32)
+        k_gain_l5[474] = 0.060791015625  # Exact Bolt L5 coordinate 474 exception!
+        q_gain_l5 = torch.full((hd,), 1.0234375, dtype=torch.float32)
+        # Put arbitrary non-uniform gains on rotary dims [0..64) U [256..320) to verify they don't break NoPE!
+        k_gain_l5[:64] = torch.linspace(0.5, 1.5, 64)
+        q_gain_l5[256:320] = torch.linspace(0.7, 1.3, 64)
+
+        donor = _Attn(k_gain_l5, q_gain_l5)
+        consumer2 = _Attn(k_gain_l5, q_gain_l5)
+        sub_l5 = p58.detect_exact_nope_equal_gain_subspaces(
+            hd, rd, k_norm=donor.k_norm, q_norms=[donor.q_norm, consumer2.q_norm], layout="split_half_full"
+        )
+        self.assertEqual(sub_l5["total_rotatable_dims"], 383)
+        self.assertEqual(sub_l5["fixed_nope"], [474])
+        self.assertEqual([len(s) for s in sub_l5["subspaces"]], [383])
+
+        # Calibrate R_K with spiked NoPE outlier channel -> verify Q4 distortion drops AND dot product is exact!
+        x_in = torch.randn(4, 12, d_in, dtype=torch.float64)
+        with torch.no_grad():
+            donor.double()
+            consumer2.double()
+            k_raw = donor.k_proj(x_in).reshape(-1, n_kv, hd)
+            # Measure reference Q/K dot products across donor + consumer2
+            q_ref_0 = donor.q_norm(donor.q_proj(x_in).reshape(4, 12, n_q, hd))
+            q_ref_1 = consumer2.q_norm(consumer2.q_proj(x_in).reshape(4, 12, n_q, hd))
+            k_ref = donor.k_norm(donor.k_proj(x_in).reshape(4, 12, n_kv, hd))
+            v_ref = donor.v_proj(x_in).reshape(4, 12, n_kv, hd)
+
+            r_list = []
+            for h in range(n_kv):
+                k_spiked = k_raw[:, h, :].clone()
+                k_spiked[:, 64] *= 25.0  # Strong outlier in NoPE group 2
+                rk_h, rk_meta = p58.fit_exact_nope_key_rotation(
+                    k_spiked, head_dim=hd, rope_dim=rd, subspaces=sub_l5["subspaces"], quant_bits=4
+                )
+                self.assertGreater(rk_meta["distortion_reduction_pct"], 10.0)
+                r_list.append(rk_h)
+
+            fold_meta = p58.fold_exact_nope_rk_into_qk_weights(
+                donor_attn=donor,
+                consumer_attns=[donor, consumer2],
+                rotations_per_kv_head=r_list,
+                num_attention_heads=n_q,
+                num_key_value_heads=n_kv,
+                rope_dim=rd,
+                layout="split_half_full",
+            )
+            self.assertLess(fold_meta["max_norm_commutativity_err"], 1e-12)
+
+            # Compose orthogonally with R_V fold on the SAME donor + consumer!
+            rv_list = [
+                p58.fit_oscar_scales_and_value_rotation(v_ref[:, :, h, :].float(), use_channel_scales=False)[0]
+                for h in range(n_kv)
+            ]
+            p58.fold_oscar_value_rotation_into_vo_weights(
+                donor.v_proj, [donor.o_proj, consumer2.o_proj], rv_list,
+                num_attention_heads=n_q, num_key_value_heads=n_kv,
+                k_proj=donor.k_proj, q_proj=donor.q_proj, v_norm=donor.v_norm,
+            )
+
+            # Verify post-fold Q/K dot products match to < 1e-11 (FP64) across BOTH consumers!
+            q_post_0 = donor.q_norm(donor.q_proj(x_in).reshape(4, 12, n_q, hd))
+            q_post_1 = consumer2.q_norm(consumer2.q_proj(x_in).reshape(4, 12, n_q, hd))
+            k_post = donor.k_norm(donor.k_proj(x_in).reshape(4, 12, n_kv, hd))
+            for q_ref, q_post in ((q_ref_0, q_post_0), (q_ref_1, q_post_1)):
+                k_rep_ref = k_ref.repeat_interleave(n_q // n_kv, dim=2)
+                k_rep_post = k_post.repeat_interleave(n_q // n_kv, dim=2)
+                s_ref = torch.einsum("bthd,bshd->bhts", q_ref, k_rep_ref)
+                s_post = torch.einsum("bthd,bshd->bhts", q_post, k_rep_post)
+                self.assertLess(float((s_ref - s_post).abs().max().item()), 1e-11)
+
+            # Verify synthetic smoke of run_onpolicy_boundary_dpo decreases loss cleanly on CPU!
+            import run_onpolicy_boundary_dpo as bdpo
+            with tempfile.TemporaryDirectory() as td:
+                smoke_args = bdpo.build_arg_parser().parse_args(["--output-dir", td, "--synthetic-smoke"])
+                rep = bdpo.run_onpolicy_boundary_dpo(smoke_args)
+                self.assertTrue(rep["loss_decreased"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

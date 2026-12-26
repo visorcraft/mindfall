@@ -65,8 +65,11 @@ try:
     from approach2_p58_mongrel_kv import (
         MongrelKvController,
         SCOPE_LAYERS,
+        detect_exact_nope_equal_gain_subspaces,
         extract_doc_kv_pages_from_ids,
+        fit_exact_nope_key_rotation,
         fit_oscar_scales_and_value_rotation,
+        fold_exact_nope_rk_into_qk_weights,
         fold_oscar_value_rotation_into_vo_weights,
         normalize_layer_kv_bits,
         parse_layer_bits_spec,
@@ -108,8 +111,11 @@ except ImportError:
     from approach2_p58_mongrel_kv import (
         MongrelKvController,
         SCOPE_LAYERS,
+        detect_exact_nope_equal_gain_subspaces,
         extract_doc_kv_pages_from_ids,
+        fit_exact_nope_key_rotation,
         fit_oscar_scales_and_value_rotation,
+        fold_exact_nope_rk_into_qk_weights,
         fold_oscar_value_rotation_into_vo_weights,
         normalize_layer_kv_bits,
         parse_layer_bits_spec,
@@ -3314,6 +3320,217 @@ def apply_pre_qat_pure_orthogonal_oscar_rv_gate(
         raise
 
 
+def _resolve_global_rope_dim_for_rk(base_model: Any, head_dim: int, explicit_rope_dim: Optional[int] = None) -> int:
+    if explicit_rope_dim is not None:
+        return int(explicit_rope_dim)
+    cfg = getattr(base_model, "config", None)
+    text_cfg = getattr(cfg, "text_config", cfg) if cfg is not None else None
+    if text_cfg is not None:
+        rp = getattr(text_cfg, "rope_parameters", None)
+        if isinstance(rp, Mapping):
+            full_rp = rp.get("full_attention")
+            if isinstance(full_rp, Mapping) and full_rp.get("partial_rotary_factor") is not None:
+                return int(round(float(full_rp["partial_rotary_factor"]) * float(head_dim)))
+        prf = getattr(text_cfg, "partial_rotary_factor", None)
+        if prf is not None:
+            return int(round(float(prf) * float(head_dim)))
+    if int(head_dim) == 512:
+        return 128
+    raise ValueError(
+        f"Cannot infer global partial rope_dim for head_dim={head_dim}; pass explicit rope_dim"
+    )
+
+
+def apply_pre_qat_exact_nope_rk_gate(
+    torch_mod: Any,
+    base_model: Any,
+    layers: Sequence[Any],
+    controller: Any,
+    calib_doc_ids_list: Sequence[Sequence[int]],
+    probe_input_ids: Any,
+    scope_layers: Sequence[int],
+    device: Any,
+    *,
+    min_cos: float = 0.9995,
+    strict: bool = False,
+    rope_dim: Optional[int] = None,
+    layout: str = "split_half_full",
+    n_opt_steps: int = 0,
+    include_l23: bool = True,
+) -> Dict[str, Any]:
+    """Pre-QAT exact 383/384D NoPE `R_K` orthogonal fold with atomic CPU rollback gate (`#784` Step 3).
+
+    Auto-detects maximal equal-gain NoPE subspaces from actual `k_norm`/`q_norm` weights
+    (Bolt L11/17/23: `384/384`; Bolt L5: `383/384` excluding coord `474`) so `D R_K = R_K D`
+    holds to FP64 machine precision, calibrates per-KV-head `R_K` on train-only docs, folds into
+    untied `k_proj` + all shared-KV consumer `q_proj`s (`L23 -> [23, 29, 35, 41]`), and gates on
+    BF16 logit equivalence (`min_cos >= min_cos` and `all_top1_match == True`).
+    Composes orthogonally with `apply_pre_qat_pure_orthogonal_oscar_rv_gate`.
+    """
+    if not calib_doc_ids_list:
+        raise ValueError("apply_pre_qat_exact_nope_rk_gate requires at least 1 calibration doc")
+    min_cos_f = float(min_cos)
+
+    scope_set = {int(i) for i in scope_layers}
+    owning_global: List[int] = []
+    consumers_by_owner: Dict[int, List[int]] = {}
+    for idx, lyr in enumerate(layers):
+        attn = lyr.self_attn
+        if controller._layer_is_sliding(attn):
+            continue
+        is_shared = bool(getattr(attn, "is_kv_shared_layer", False))
+        if not is_shared and idx in scope_set:
+            if not include_l23 and idx == int(controller.full_donor_layer):
+                continue
+            owning_global.append(idx)
+            consumers_by_owner.setdefault(idx, [idx])
+        elif is_shared and int(controller.full_donor_layer) in scope_set:
+            if include_l23:
+                consumers_by_owner.setdefault(int(controller.full_donor_layer), []).append(idx)
+    if not owning_global:
+        raise RuntimeError(f"Pre-QAT exact NoPE R_K found 0 owning global layers in scope={sorted(scope_set)}")
+
+    # Snapshot k_proj + consumer q_proj weights on CPU for guaranteed atomic rollback.
+    backup: Dict[Tuple[int, str], Tuple[Any, Any]] = {}
+    for owner in owning_global:
+        kp = layers[owner].self_attn.k_proj
+        backup[(owner, "k_weight")] = (kp.weight, kp.weight.detach().cpu().clone())
+        if getattr(kp, "bias", None) is not None:
+            backup[(owner, "k_bias")] = (kp.bias, kp.bias.detach().cpu().clone())
+        for c_idx in consumers_by_owner[owner]:
+            qp = layers[c_idx].self_attn.q_proj
+            backup[(c_idx, "q_weight")] = (qp.weight, qp.weight.detach().cpu().clone())
+            if getattr(qp, "bias", None) is not None:
+                backup[(c_idx, "q_bias")] = (qp.bias, qp.bias.detach().cpu().clone())
+
+    def _rollback() -> None:
+        with torch_mod.no_grad():
+            for param, orig_cpu in backup.values():
+                param.data.copy_(orig_cpu.to(device=param.device, dtype=param.dtype))
+
+    base_model.eval()
+    controller.set_off()
+    with torch_mod.no_grad():
+        ref_logits = base_model(input_ids=probe_input_ids, use_cache=False).logits.float()
+
+    # Collect post-RoPE calibration K activations from train-only docs (NoPE coords are RoPE-invariant!).
+    k_samples_by_layer: Dict[int, List[Any]] = {li: [] for li in owning_global}
+    with torch_mod.no_grad():
+        for doc_ids in calib_doc_ids_list:
+            if not doc_ids:
+                continue
+            pages, _ = extract_doc_kv_pages_from_ids(
+                base_model, controller, doc_ids, str(device), owning_global
+            )
+            for li in owning_global:
+                k_t, _v_t = pages[li]
+                k_samples_by_layer[li].append(k_t[0].detach().to(device="cpu", dtype=torch_mod.float32))
+
+    layer_reports: Dict[str, Any] = {}
+    try:
+        for li in owning_global:
+            if not k_samples_by_layer[li]:
+                raise RuntimeError(f"Pre-QAT exact NoPE R_K collected 0 K samples for layer {li}")
+            k_cat = torch_mod.cat(k_samples_by_layer[li], dim=1)  # [n_kv, total_L, D]
+            attn = layers[li].self_attn
+            n_kv = int(k_cat.shape[0])
+            head_dim = int(k_cat.shape[-1])
+            n_q = int(attn.o_proj.weight.shape[1]) // head_dim
+            rd_eff = _resolve_global_rope_dim_for_rk(base_model, head_dim, explicit_rope_dim=rope_dim)
+            consumer_attns = [layers[c_idx].self_attn for c_idx in consumers_by_owner[li]]
+            sub_info = detect_exact_nope_equal_gain_subspaces(
+                head_dim,
+                rd_eff,
+                k_norm=getattr(attn, "k_norm", None),
+                q_norms=[getattr(ca, "q_norm", None) for ca in consumer_attns],
+                layout=layout,
+            )
+            q_bits = 8 if li == int(controller.full_donor_layer) else 4
+            r_list: List[Any] = []
+            dist_before_sum = 0.0
+            dist_after_sum = 0.0
+            kept_id_heads = 0
+            for h in range(n_kv):
+                rk_h, rk_meta = fit_exact_nope_key_rotation(
+                    k_cat[h],
+                    head_dim=head_dim,
+                    rope_dim=rd_eff,
+                    subspaces=sub_info["subspaces"],
+                    quant_bits=q_bits,
+                    layout=layout,
+                    n_opt_steps=int(n_opt_steps),
+                    keep_best_of_identity=True,
+                )
+                r_list.append(rk_h)
+                dist_before_sum += float(rk_meta["distortion_before"])
+                dist_after_sum += float(rk_meta["distortion_after"])
+                kept_id_heads += int(bool(rk_meta["kept_identity"]))
+
+            fold_meta = fold_exact_nope_rk_into_qk_weights(
+                donor_attn=attn,
+                consumer_attns=consumer_attns,
+                rotations_per_kv_head=r_list,
+                num_attention_heads=n_q,
+                num_key_value_heads=n_kv,
+                rope_dim=rd_eff,
+                layout=layout,
+            )
+            red_pct = (
+                100.0 * (1.0 - (dist_after_sum / max(dist_before_sum, 1e-12)))
+                if dist_before_sum > 0.0
+                else 0.0
+            )
+            layer_reports[str(li)] = {
+                "consumers": list(consumers_by_owner[li]),
+                "rope_dim": rd_eff,
+                "quant_bits": q_bits,
+                "rotatable_nope_dims": int(sub_info["total_rotatable_dims"]),
+                "fixed_nope_coords": list(sub_info["fixed_nope"]),
+                "kept_identity_heads": kept_id_heads,
+                "k_quant_mse_before": round(dist_before_sum / float(n_kv), 8),
+                "k_quant_mse_after": round(dist_after_sum / float(n_kv), 8),
+                "k_quant_mse_reduction_pct": round(red_pct, 2),
+                "max_orthogonality_err": fold_meta["max_orthogonality_err"],
+                "max_norm_commutativity_err": fold_meta["max_norm_commutativity_err"],
+            }
+
+        controller.set_off()
+        with torch_mod.no_grad():
+            post_logits = base_model(input_ids=probe_input_ids, use_cache=False).logits.float()
+
+        all_finite = bool(torch_mod.isfinite(post_logits).all())
+        cos_per_pos = torch_mod.nn.functional.cosine_similarity(
+            ref_logits.reshape(-1, ref_logits.shape[-1]),
+            post_logits.reshape(-1, post_logits.shape[-1]),
+            dim=-1,
+        )
+        measured_min_cos = float(cos_per_pos.min().item()) if all_finite else float("nan")
+        max_abs_diff = float((ref_logits - post_logits).abs().max().item()) if all_finite else float("inf")
+        all_top1 = bool((ref_logits.argmax(dim=-1) == post_logits.argmax(dim=-1)).all().item()) if all_finite else False
+        passed = bool(all_finite and all_top1 and math.isfinite(measured_min_cos) and measured_min_cos >= min_cos_f)
+
+        report = {
+            "applied": passed,
+            "min_cos_threshold": min_cos_f,
+            "measured_min_cos": round(measured_min_cos, 6) if math.isfinite(measured_min_cos) else None,
+            "max_abs_diff": round(max_abs_diff, 6) if math.isfinite(max_abs_diff) else None,
+            "all_top1_match": all_top1,
+            "calib_docs": len(calib_doc_ids_list),
+            "layers": layer_reports,
+        }
+        if not passed:
+            _rollback()
+            if strict:
+                raise RuntimeError(
+                    f"Pre-QAT exact NoPE R_K gate FAILED (min_cos={measured_min_cos:.6f} < {min_cos_f}, "
+                    f"all_top1={all_top1}); weights rolled back."
+                )
+        return report
+    except Exception:
+        _rollback()
+        raise
+
+
 def compute_decomposed_memory_attn_loss(
     torch_mod: Any,
     student_attn_scores: Dict[int, Tuple[Any, Any]],
@@ -4606,23 +4823,60 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         else args.pre_qat_oscar_rv_calib_docs
     )
     pre_qat_oscar_rv_strict = bool(getattr(args, "pre_qat_oscar_rv_strict", False))
+    pre_qat_oscar_rk = bool(getattr(args, "pre_qat_oscar_rk", False))
+    pre_qat_oscar_rk_min_cos = float(
+        0.9995
+        if getattr(args, "pre_qat_oscar_rk_min_cos", None) is None
+        else args.pre_qat_oscar_rk_min_cos
+    )
+    pre_qat_oscar_rk_calib_docs = int(
+        16
+        if getattr(args, "pre_qat_oscar_rk_calib_docs", None) is None
+        else args.pre_qat_oscar_rk_calib_docs
+    )
+    pre_qat_oscar_rk_opt_steps = int(
+        0
+        if getattr(args, "pre_qat_oscar_rk_opt_steps", None) is None
+        else args.pre_qat_oscar_rk_opt_steps
+    )
+    pre_qat_oscar_rk_strict = bool(getattr(args, "pre_qat_oscar_rk_strict", False))
     pre_qat_oscar_rv_report: Optional[Dict[str, Any]] = None
+    pre_qat_oscar_rk_report: Optional[Dict[str, Any]] = None
+    folded_base_vo_fingerprint: Optional[Dict[str, Any]] = None
     folded_base_model_dir: Optional[str] = None
-    if pre_qat_oscar_rv:
+    if pre_qat_oscar_rv or pre_qat_oscar_rk:
         if getattr(args, "init_adapter", "") or getattr(args, "teacher_adapter", ""):
             raise ValueError(
-                "--pre-qat-oscar-rv cannot be combined with --init-adapter or --teacher-adapter "
-                "(rotating base_model in-place creates a v_proj/o_proj basis mismatch with unrotated adapters); "
-                "merge your clean adapter and fold OSCAR R_V into base_model first, then omit --pre-qat-oscar-rv"
+                "--pre-qat-oscar-rv / --pre-qat-oscar-rk cannot be combined with --init-adapter or --teacher-adapter "
+                "(rotating base_model in-place creates a Q/K/V/O basis mismatch with unrotated adapters); "
+                "merge your clean adapter and fold OSCAR into base_model first, then omit pre-QAT fold flags"
             )
-        if not math.isfinite(pre_qat_oscar_rv_min_cos) or not (0.9 <= pre_qat_oscar_rv_min_cos <= 1.0):
-            raise ValueError(
-                f"--pre-qat-oscar-rv-min-cos must be finite in [0.9, 1.0] (got {pre_qat_oscar_rv_min_cos!r})"
-            )
-        if pre_qat_oscar_rv_calib_docs < 1:
-            raise ValueError(
-                f"--pre-qat-oscar-rv-calib-docs must be >= 1 (got {pre_qat_oscar_rv_calib_docs!r})"
-            )
+        if pre_qat_oscar_rv:
+            if not math.isfinite(pre_qat_oscar_rv_min_cos) or not (0.9 <= pre_qat_oscar_rv_min_cos <= 1.0):
+                raise ValueError(
+                    f"--pre-qat-oscar-rv-min-cos must be finite in [0.9, 1.0] (got {pre_qat_oscar_rv_min_cos!r})"
+                )
+            if pre_qat_oscar_rv_calib_docs < 1:
+                raise ValueError(
+                    f"--pre-qat-oscar-rv-calib-docs must be >= 1 (got {pre_qat_oscar_rv_calib_docs!r})"
+                )
+        if pre_qat_oscar_rk:
+            if not math.isfinite(pre_qat_oscar_rk_min_cos) or not (0.9 <= pre_qat_oscar_rk_min_cos <= 1.0):
+                raise ValueError(
+                    f"--pre-qat-oscar-rk-min-cos must be finite in [0.9, 1.0] (got {pre_qat_oscar_rk_min_cos!r})"
+                )
+            if pre_qat_oscar_rk_calib_docs < 1:
+                raise ValueError(
+                    f"--pre-qat-oscar-rk-calib-docs must be >= 1 (got {pre_qat_oscar_rk_calib_docs!r})"
+                )
+            if pre_qat_oscar_rk_opt_steps < 0:
+                raise ValueError(
+                    f"--pre-qat-oscar-rk-opt-steps must be >= 0 (got {pre_qat_oscar_rk_opt_steps!r})"
+                )
+        need_calib = max(
+            pre_qat_oscar_rv_calib_docs if pre_qat_oscar_rv else 0,
+            pre_qat_oscar_rk_calib_docs if pre_qat_oscar_rk else 0,
+        )
         base_layers_pre = _find_decoder_layers(base_model)
         oscar_ctrl = MongrelKvController(
             layers=base_layers_pre,
@@ -4632,7 +4886,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         )
         oscar_calib_ids: List[List[int]] = []
         for ex_cal in examples:
-            if len(oscar_calib_ids) >= pre_qat_oscar_rv_calib_docs:
+            if len(oscar_calib_ids) >= need_calib:
                 break
             if not ex_cal.get("doc_txt") or _is_cf_or_abstention_example(ex_cal):
                 continue
@@ -4656,23 +4910,40 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         ).input_ids.to(device)
         oscar_ctrl.install()
         try:
-            pre_qat_oscar_rv_report = apply_pre_qat_pure_orthogonal_oscar_rv_gate(
-                torch,
-                base_model,
-                base_layers_pre,
-                oscar_ctrl,
-                oscar_calib_ids,
-                probe_q_pre,
-                scope_layers,
-                device,
-                min_cos=pre_qat_oscar_rv_min_cos,
-                strict=pre_qat_oscar_rv_strict,
-            )
+            if pre_qat_oscar_rv:
+                pre_qat_oscar_rv_report = apply_pre_qat_pure_orthogonal_oscar_rv_gate(
+                    torch,
+                    base_model,
+                    base_layers_pre,
+                    oscar_ctrl,
+                    oscar_calib_ids[:pre_qat_oscar_rv_calib_docs],
+                    probe_q_pre,
+                    scope_layers,
+                    device,
+                    min_cos=pre_qat_oscar_rv_min_cos,
+                    strict=pre_qat_oscar_rv_strict,
+                )
+            if pre_qat_oscar_rk:
+                pre_qat_oscar_rk_report = apply_pre_qat_exact_nope_rk_gate(
+                    torch,
+                    base_model,
+                    base_layers_pre,
+                    oscar_ctrl,
+                    oscar_calib_ids[:pre_qat_oscar_rk_calib_docs],
+                    probe_q_pre,
+                    scope_layers,
+                    device,
+                    min_cos=pre_qat_oscar_rk_min_cos,
+                    strict=pre_qat_oscar_rk_strict,
+                    n_opt_steps=pre_qat_oscar_rk_opt_steps,
+                )
         finally:
             oscar_ctrl.uninstall()
-        if pre_qat_oscar_rv_report.get("applied"):
-            # P0-2 + P1-4 (#755/#756): Persist the R_V-folded base model BEFORE LoRA attachment
-            # and update base_model.name_or_path so adapter_config.json points to folded_base_model!
+
+        rv_ok = bool(pre_qat_oscar_rv_report and pre_qat_oscar_rv_report.get("applied"))
+        rk_ok = bool(pre_qat_oscar_rk_report and pre_qat_oscar_rk_report.get("applied"))
+        if rv_ok or rk_ok:
+            # Persist the combined folded base model BEFORE LoRA attachment and update base_model.name_or_path!
             folded_dir = Path(args.output_dir) / "folded_base_model"
             folded_dir.mkdir(parents=True, exist_ok=True)
             base_model.save_pretrained(str(folded_dir))
@@ -4681,35 +4952,55 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             base_model.name_or_path = folded_base_model_dir
             if hasattr(base_model, "config") and hasattr(base_model.config, "_name_or_path"):
                 base_model.config._name_or_path = folded_base_model_dir
-            pre_qat_oscar_rv_report["folded_base_model_dir"] = folded_base_model_dir
-            # P1-3 (#781/#783): Persist immutable V/O basis & rotation fingerprint on folded_base_model.
+            if rv_ok and pre_qat_oscar_rv_report is not None:
+                pre_qat_oscar_rv_report["folded_base_model_dir"] = folded_base_model_dir
+            if rk_ok and pre_qat_oscar_rk_report is not None:
+                pre_qat_oscar_rk_report["folded_base_model_dir"] = folded_base_model_dir
             try:
                 from task_arithmetic_global_merge import (
                     compute_base_model_vo_fingerprint,
                     write_base_fingerprint_file,
                 )
 
-                rot_sha = hashlib.sha256(
-                    json.dumps(pre_qat_oscar_rv_report.get("layers") or {}, sort_keys=True).encode("utf-8")
-                ).hexdigest()
-                folded_fp = compute_base_model_vo_fingerprint(
+                rot_kind = "oscar_rk_rv" if (rv_ok and rk_ok) else ("oscar_rk" if rk_ok else "oscar_rv")
+                rot_payload = {
+                    "rv": (pre_qat_oscar_rv_report.get("layers") if rv_ok and pre_qat_oscar_rv_report else {}),
+                    "rk": (pre_qat_oscar_rk_report.get("layers") if rk_ok and pre_qat_oscar_rk_report else {}),
+                }
+                rot_sha = hashlib.sha256(json.dumps(rot_payload, sort_keys=True).encode("utf-8")).hexdigest()
+                rot_layers = sorted(
+                    {int(k) for k in rot_payload["rv"].keys()} | {int(k) for k in rot_payload["rk"].keys()}
+                )
+                folded_base_vo_fingerprint = compute_base_model_vo_fingerprint(
                     folded_base_model_dir,
                     is_oscar_rv_folded=True,
-                    rotation_kind="oscar_rv",
-                    rotation_layers=[int(k) for k in sorted((pre_qat_oscar_rv_report.get("layers") or {}).keys(), key=int)],
+                    rotation_kind=rot_kind,
+                    rotation_layers=rot_layers,
                     rotation_sha256=rot_sha,
                 )
-                write_base_fingerprint_file(folded_dir, folded_fp)
-                pre_qat_oscar_rv_report["base_vo_fingerprint"] = folded_fp
+                write_base_fingerprint_file(folded_dir, folded_base_vo_fingerprint)
+                if rv_ok and pre_qat_oscar_rv_report is not None:
+                    pre_qat_oscar_rv_report["base_vo_fingerprint"] = folded_base_vo_fingerprint
+                if rk_ok and pre_qat_oscar_rk_report is not None:
+                    pre_qat_oscar_rk_report["base_vo_fingerprint"] = folded_base_vo_fingerprint
             except Exception:
                 pass
-        print(
-            f"[mkv-lora] Pre-QAT pure-orthogonal OSCAR R_V gate: applied={pre_qat_oscar_rv_report['applied']} "
-            f"min_cos={pre_qat_oscar_rv_report['measured_min_cos']} (thresh={pre_qat_oscar_rv_min_cos}) "
-            f"top1={pre_qat_oscar_rv_report['all_top1_match']} layers={list(pre_qat_oscar_rv_report['layers'].keys())}"
-            + (f" saved_base={folded_base_model_dir}" if folded_base_model_dir else ""),
-            flush=True,
-        )
+        if pre_qat_oscar_rv_report is not None:
+            print(
+                f"[mkv-lora] Pre-QAT pure-orthogonal OSCAR R_V gate: applied={pre_qat_oscar_rv_report['applied']} "
+                f"min_cos={pre_qat_oscar_rv_report['measured_min_cos']} (thresh={pre_qat_oscar_rv_min_cos}) "
+                f"top1={pre_qat_oscar_rv_report['all_top1_match']} layers={list(pre_qat_oscar_rv_report['layers'].keys())}"
+                + (f" saved_base={folded_base_model_dir}" if folded_base_model_dir else ""),
+                flush=True,
+            )
+        if pre_qat_oscar_rk_report is not None:
+            print(
+                f"[mkv-lora] Pre-QAT exact NoPE OSCAR R_K gate: applied={pre_qat_oscar_rk_report['applied']} "
+                f"min_cos={pre_qat_oscar_rk_report['measured_min_cos']} (thresh={pre_qat_oscar_rk_min_cos}) "
+                f"top1={pre_qat_oscar_rk_report['all_top1_match']} layers={list(pre_qat_oscar_rk_report['layers'].keys())}"
+                + (f" saved_base={folded_base_model_dir}" if folded_base_model_dir else ""),
+                flush=True,
+            )
 
     # Language-only LoRA targeting (or warm-start from --init-adapter).
     global_only_lora = bool(getattr(args, "global_only_lora", False))
@@ -7160,11 +7451,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     "scope": args.scope,
                     "model": str(args.model),
                     "folded_base_model_dir": folded_base_model_dir,
-                    "base_vo_fingerprint": (
-                        pre_qat_oscar_rv_report.get("base_vo_fingerprint")
-                        if pre_qat_oscar_rv_report
-                        else None
-                    ),
+                    "base_vo_fingerprint": folded_base_vo_fingerprint,
                     "layers": list(scope_layers),
                     "step": completed_steps,
                     "loss": mean_loss,
@@ -7284,12 +7571,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "global_only_lora": global_only_lora,
         "pre_qat_oscar_rv": pre_qat_oscar_rv,
         "pre_qat_oscar_rv_report": pre_qat_oscar_rv_report,
+        "pre_qat_oscar_rk": pre_qat_oscar_rk,
+        "pre_qat_oscar_rk_report": pre_qat_oscar_rk_report,
         "folded_base_model_dir": folded_base_model_dir,
-        "base_vo_fingerprint": (
-            pre_qat_oscar_rv_report.get("base_vo_fingerprint")
-            if pre_qat_oscar_rv_report
-            else None
-        ),
+        "base_vo_fingerprint": folded_base_vo_fingerprint,
         "p10b_distill_applied": p10b_distill_applied,
         "p10b_distill_cite_lock_rows": p10b_distill_cite_lock_rows,
         "p10b_distill_skipped_no_chunks": p10b_distill_skipped_no_chunks,
@@ -7732,6 +8017,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--pre-qat-oscar-rv-min-cos", type=float, default=0.9995, help="Minimum BF16 logit cosine required for --pre-qat-oscar-rv gate (default 0.9995)")
     p.add_argument("--pre-qat-oscar-rv-calib-docs", type=int, default=16, help="Number of train-only docs used to calibrate --pre-qat-oscar-rv (default 16)")
     p.add_argument("--pre-qat-oscar-rv-strict", action="store_true", default=False, help="Raise instead of rolling back cleanly if --pre-qat-oscar-rv fails the BF16 equivalence gate")
+    p.add_argument("--pre-qat-oscar-rk", action="store_true", default=False, help="Batch 3 (#784) opt-in: calibrate and fold exact equal-gain 383/384D NoPE R_K orthogonal rotation into base k_proj + consumer q_projs BEFORE LoRA/QAT, gated by BF16 cosine equivalence (composes with --pre-qat-oscar-rv; default False)")
+    p.add_argument("--pre-qat-oscar-rk-min-cos", type=float, default=0.9995, help="Minimum BF16 logit cosine required for --pre-qat-oscar-rk gate (default 0.9995)")
+    p.add_argument("--pre-qat-oscar-rk-calib-docs", type=int, default=16, help="Number of train-only docs used to calibrate --pre-qat-oscar-rk (default 16)")
+    p.add_argument("--pre-qat-oscar-rk-opt-steps", type=int, default=0, help="Optional Cayley refinement steps minimizing group-32 Q4/Q8 K distortion for --pre-qat-oscar-rk (default 0 = closed-form spectral+DCT-II)")
+    p.add_argument("--pre-qat-oscar-rk-strict", action="store_true", default=False, help="Raise instead of rolling back cleanly if --pre-qat-oscar-rk fails the BF16 equivalence gate")
     p.add_argument("--p10b-rank0-attn-bias", type=float, default=0.5, help="W19 p10b teacher pre-citation flat rank-0 bias (default 0.5)")
     p.add_argument("--p10b-rank0-head-ramp", type=float, default=1.2, help="W19 p10b teacher pre-citation rank-0 linear head ramp peak (default 1.2)")
     p.add_argument("--p10b-head-ramp-tokens", type=int, default=128, help="W19 p10b teacher linear head ramp span in tokens (default 128)")

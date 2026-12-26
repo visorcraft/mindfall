@@ -4406,6 +4406,487 @@ def apply_nope_group32_permutation_to_attention_group(
     }
 
 
+def _orthonormal_dct2_matrix(dim: int, *, device: Any = None) -> torch.Tensor:
+    """Exact FP64 orthonormal Type-II DCT matrix of ANY positive size `dim` (e.g. 383 or 384).
+
+    Satisfies `C^T C = I` to < 1e-14 in FP64 with all entries bounded by `sqrt(2 / dim)`,
+    uniformly dispersing eigenvector energy across every 32-element quantization group
+    without tiny power-of-two tail blocks on prime/odd subspace dimensions like Bolt L5 (383).
+    """
+    m = int(dim)
+    if m <= 0:
+        raise ValueError(f"DCT-II dim must be >= 1, got {dim!r}")
+    if m == 1:
+        return torch.ones((1, 1), dtype=torch.float64, device=device)
+    k = torch.arange(m, dtype=torch.float64, device=device).unsqueeze(1)
+    n = torch.arange(m, dtype=torch.float64, device=device).unsqueeze(0)
+    c = torch.cos((math.pi / float(m)) * (n + 0.5) * k)
+    scale = torch.full((m, 1), math.sqrt(2.0 / float(m)), dtype=torch.float64, device=device)
+    scale[0, 0] = math.sqrt(1.0 / float(m))
+    return c * scale
+
+
+def detect_exact_nope_equal_gain_subspaces(
+    head_dim: int,
+    rope_dim: int,
+    *,
+    k_norm: Optional[nn.Module] = None,
+    q_norms: Optional[Sequence[Optional[nn.Module]]] = None,
+    layout: str = "split_half_full",
+    gain_tol: float = 1e-7,
+) -> Dict[str, Any]:
+    """Detect maximal exact equal-gain NoPE coordinate subspaces where `D R_K = R_K D` holds identically.
+
+    For Bolt E4B global layers (`head_dim=512, rope_dim=128`, `layout="split_half_full"`):
+      - Rotary coords `[0..64) U [256..320)` are strictly excluded (identity only).
+      - NoPE coords `[64..256) U [320..512)` (384 dims) are partitioned into joint
+        equivalence classes where `k_norm.weight[i]` AND every consumer `q_norm.weight[i]`
+        agree within `gain_tol` (Bolt L11/17/23 -> `[384]`; Bolt L5 -> `[383]` + fixed `[474]`).
+    Fails closed on LayerNorm or biased norms (mean subtraction / additive bias does not commute).
+    """
+    hd = int(head_dim)
+    rd = int(rope_dim)
+    rotary, nope = get_partial_rope_subspace_indices(hd, rd, layout=layout)
+
+    norm_vectors: List[List[float]] = []
+    all_norms: List[Tuple[str, Optional[nn.Module]]] = [("k_norm", k_norm)]
+    for qi, qn in enumerate(q_norms or ()):
+        all_norms.append((f"q_norm[{qi}]", qn))
+
+    for label, mod in all_norms:
+        if mod is None or isinstance(mod, nn.Identity):
+            continue
+        if isinstance(mod, nn.LayerNorm) or getattr(mod, "bias", None) is not None:
+            raise ValueError(
+                f"Cannot apply exact NoPE orthogonal R_K across LayerNorm/biased {label}"
+            )
+        w = getattr(mod, "weight", None)
+        if isinstance(w, torch.Tensor):
+            wf = w.detach().to(device="cpu", dtype=torch.float64).reshape(-1)
+            if int(wf.numel()) != hd:
+                raise ValueError(f"{label}.weight len {int(wf.numel())} != head_dim {hd}")
+            if not bool(torch.isfinite(wf).all()):
+                raise ValueError(f"{label}.weight contains non-finite values")
+            norm_vectors.append([float(v) for v in wf.tolist()])
+
+    # Partition `nope` into joint equal-gain equivalence classes (deterministic order).
+    groups: List[Tuple[List[float], List[int]]] = []
+    tol = float(gain_tol)
+    for idx in nope:
+        sig = [vec[idx] for vec in norm_vectors]
+        matched = False
+        for ref_sig, members in groups:
+            if all(abs(a - b) <= tol for a, b in zip(sig, ref_sig)):
+                members.append(idx)
+                matched = True
+                break
+        if not matched:
+            groups.append((sig, [idx]))
+
+    subspaces: List[List[int]] = []
+    fixed_nope: List[int] = []
+    for _sig, members in groups:
+        members_sorted = sorted(members)
+        if len(members_sorted) >= 2:
+            subspaces.append(members_sorted)
+        else:
+            fixed_nope.extend(members_sorted)
+    subspaces.sort(key=lambda s: (-len(s), s[0]))
+    fixed_nope.sort()
+    return {
+        "head_dim": hd,
+        "rope_dim": rd,
+        "layout": layout,
+        "rotary": rotary,
+        "nope": nope,
+        "subspaces": subspaces,
+        "fixed_nope": fixed_nope,
+        "total_rotatable_dims": sum(len(s) for s in subspaces),
+    }
+
+
+def fit_exact_nope_key_rotation(
+    k_samples: torch.Tensor,
+    *,
+    head_dim: int,
+    rope_dim: int,
+    subspaces: Sequence[Sequence[int]],
+    quant_bits: int = 4,
+    layout: str = "split_half_full",
+    sample_weights: Optional[torch.Tensor] = None,
+    q_samples: Optional[torch.Tensor] = None,
+    n_opt_steps: int = 0,
+    opt_lr: float = 0.05,
+    keep_best_of_identity: bool = True,
+    eps: float = 1e-8,
+) -> Tuple[torch.Tensor, Dict[str, Any]]:
+    """Calibrate an exact block-orthogonal `R_K` (`[head_dim, head_dim]`) over equal-gain NoPE subspaces.
+
+    Acts strictly as identity on all rotary coordinates and singleton fixed NoPE coordinates,
+    and constructs an exact spectral + DCT-II cross-group equalizing orthogonal block
+    `R_m = (U_S @ C_DCT2^T)^T` on each subspace `S_m` (optionally refined via Cayley
+    parameterization against group-32 Q4/Q8 attention-score distortion when `n_opt_steps > 0`).
+    Column-vector convention: `k' = R_K @ k` (row-vector `k' = k @ R_K^T`).
+    """
+    hd = int(head_dim)
+    rd = int(rope_dim)
+    rotary, _nope = get_partial_rope_subspace_indices(hd, rd, layout=layout)
+    rotary_set = set(rotary)
+
+    x_raw = k_samples.detach().to(torch.float64)
+    if x_raw.ndim < 2 or int(x_raw.shape[-1]) != hd:
+        raise ValueError(f"k_samples must have shape [..., {hd}], got {tuple(x_raw.shape)}")
+    if not bool(torch.isfinite(x_raw).all()):
+        raise ValueError("fit_exact_nope_key_rotation received non-finite k_samples")
+    flat_k = x_raw.reshape(-1, hd)
+    if int(flat_k.shape[0]) == 0:
+        raise ValueError("fit_exact_nope_key_rotation requires non-empty k_samples")
+
+    seen_sub: Set[int] = set()
+    clean_subs: List[List[int]] = []
+    for sub in subspaces:
+        s_list = sorted(int(i) for i in sub)
+        if len(s_list) < 2:
+            continue
+        for i in s_list:
+            if not (0 <= i < hd):
+                raise ValueError(f"Subspace index {i} out of range [0, {hd})")
+            if i in rotary_set:
+                raise ValueError(f"Subspace index {i} overlaps rotary coordinate under layout={layout!r}")
+            if i in seen_sub:
+                raise ValueError(f"Duplicate subspace coordinate {i}")
+            seen_sub.add(i)
+        clean_subs.append(s_list)
+
+    r_full = torch.eye(hd, dtype=torch.float64, device=flat_k.device)
+    if not clean_subs:
+        return r_full.to(torch.float32), {
+            "head_dim": hd,
+            "rope_dim": rd,
+            "rotatable_dims": 0,
+            "orthogonality_err": 0.0,
+            "kept_identity": True,
+            "k_quant_mse_before": 0.0,
+            "k_quant_mse_after": 0.0,
+            "distortion_reduction_pct": 0.0,
+        }
+
+    w_flat: Optional[torch.Tensor] = None
+    if sample_weights is not None:
+        w_flat = sample_weights.detach().to(device=flat_k.device, dtype=torch.float64).reshape(-1)
+        if int(w_flat.shape[0]) != int(flat_k.shape[0]):
+            raise ValueError("sample_weights length mismatch")
+        if not bool(torch.isfinite(w_flat).all()) or float(w_flat.min().item()) < 0.0:
+            raise ValueError("sample_weights must be finite and non-negative")
+
+    for sub in clean_subs:
+        idx_t = torch.tensor(sub, dtype=torch.long, device=flat_k.device)
+        ks = flat_k.index_select(1, idx_t)  # [N, m]
+        if w_flat is not None and float(w_flat.sum().item()) > float(eps):
+            cov = (ks.transpose(0, 1) * w_flat.unsqueeze(0)) @ ks / float(w_flat.sum().item())
+        else:
+            cov = (ks.transpose(0, 1) @ ks) / float(ks.shape[0])
+        cov = 0.5 * (cov + cov.transpose(0, 1))
+        evals, evecs = torch.linalg.eigh(cov)
+        order = torch.argsort(evals, descending=True)
+        u_s = evecs[:, order]
+        # Exact orthonormal DCT-II disperses principal energy uniformly across ALL m coords (incl. 383!).
+        c_dct = _orthonormal_dct2_matrix(len(sub), device=flat_k.device)
+        # Row-vector transform k'_s = k_s @ (U_S @ C_DCT^T) => column-vector R_sub = C_DCT @ U_S^T
+        r_sub = c_dct @ u_s.transpose(0, 1)
+        # Assign exact block into r_full[sub, sub]
+        grid_r = idx_t.unsqueeze(1)
+        grid_c = idx_t.unsqueeze(0)
+        r_full[grid_r, grid_c] = r_sub
+
+    # Optional Cayley refinement minimizing STE Q4/Q8 key/attention-score distortion on largest subspace.
+    k_f32 = flat_k.to(torch.float32)
+    q_f32: Optional[torch.Tensor] = None
+    if q_samples is not None:
+        qr = q_samples.detach().to(device=flat_k.device, dtype=torch.float32)
+        if qr.ndim >= 2 and int(qr.shape[-1]) == hd and int(qr.reshape(-1, hd).shape[0]) > 0:
+            q_f32 = qr.reshape(-1, hd)
+
+    def _eval_distortion(r_mat32: torch.Tensor) -> float:
+        with torch.no_grad():
+            k_rot = k_f32 @ r_mat32.transpose(0, 1)
+            k_q = quantize_dequantize_kv(k_rot.unsqueeze(0).unsqueeze(0), int(quant_bits)).squeeze(0).squeeze(0)
+            err_rot = k_q - k_rot
+            if q_f32 is not None:
+                q_rot = q_f32 @ r_mat32.transpose(0, 1)
+                # Score distortion delta_s = q_rot @ (k_q - k_rot)^T
+                ds = q_rot @ err_rot.transpose(0, 1)
+                ds_centered = ds - ds.mean(dim=-1, keepdim=True)
+                return float(ds_centered.pow(2).mean().item())
+            return float(err_rot.pow(2).mean().item())
+
+    if int(n_opt_steps) > 0 and clean_subs:
+        # Refine each subspace with Cayley parameterization R(A) = (I - A)(I + A)^{-1} @ R_init.
+        r_init32 = r_full.to(torch.float32)
+        best_r = r_init32.clone()
+        best_loss = _eval_distortion(best_r)
+        for sub in clean_subs:
+            m = len(sub)
+            idx_t = torch.tensor(sub, dtype=torch.long, device=flat_k.device)
+            r_sub0 = r_init32.index_select(0, idx_t).index_select(1, idx_t).detach()
+            param = torch.zeros((m, m), dtype=torch.float32, device=flat_k.device, requires_grad=True)
+            opt = torch.optim.Adam([param], lr=float(opt_lr))
+            eye_m = torch.eye(m, dtype=torch.float32, device=flat_k.device)
+            for _step in range(int(n_opt_steps)):
+                opt.zero_grad()
+                skew = 0.5 * (param - param.transpose(0, 1))
+                cay = torch.linalg.solve(eye_m + skew, eye_m - skew)
+                r_sub_cur = cay @ r_sub0
+                r_cand = best_r.clone()
+                r_cand[idx_t.unsqueeze(1), idx_t.unsqueeze(0)] = r_sub_cur
+                k_rot = k_f32 @ r_cand.transpose(0, 1)
+                k_q = quantize_dequantize_kv(k_rot.unsqueeze(0).unsqueeze(0), int(quant_bits)).squeeze(0).squeeze(0)
+                if q_f32 is not None:
+                    q_rot = q_f32 @ r_cand.transpose(0, 1)
+                    ds = q_rot @ (k_q.detach() - k_rot).transpose(0, 1)
+                    loss_t = (ds - ds.mean(dim=-1, keepdim=True)).pow(2).mean()
+                else:
+                    loss_t = (k_q.detach() - k_rot).pow(2).mean()
+                loss_t.backward()
+                opt.step()
+            with torch.no_grad():
+                skew = 0.5 * (param - param.transpose(0, 1))
+                cay = torch.linalg.solve(eye_m + skew, eye_m - skew)
+                r_sub_f = (cay @ r_sub0).to(torch.float64)
+                r_try = r_full.clone()
+                r_try[idx_t.unsqueeze(1), idx_t.unsqueeze(0)] = r_sub_f
+                cand_loss = _eval_distortion(r_try.to(torch.float32))
+                if cand_loss < best_loss:
+                    r_full = r_try
+                    best_r = r_try.to(torch.float32)
+                    best_loss = cand_loss
+
+    eye = torch.eye(hd, dtype=torch.float64, device=flat_k.device)
+    orth_err = float((r_full.transpose(0, 1) @ r_full - eye).abs().max().item())
+    if orth_err > 1e-5:
+        raise RuntimeError(f"Exact NoPE R_K orthogonality check failed: max_err={orth_err}")
+
+    dist_id = _eval_distortion(eye.to(torch.float32))
+    dist_rot = _eval_distortion(r_full.to(torch.float32))
+    kept_identity = False
+    if keep_best_of_identity and dist_rot >= dist_id:
+        r_full = eye
+        dist_rot = dist_id
+        kept_identity = True
+
+    red_pct = 100.0 * (1.0 - dist_rot / max(dist_id, float(eps))) if dist_id > 0.0 else 0.0
+    return r_full.to(torch.float32), {
+        "head_dim": hd,
+        "rope_dim": rd,
+        "rotatable_dims": sum(len(s) for s in clean_subs),
+        "subspace_sizes": [len(s) for s in clean_subs],
+        "orthogonality_err": orth_err,
+        "kept_identity": kept_identity,
+        "distortion_metric": "attention_score_var" if q_f32 is not None else "k_quant_mse",
+        "distortion_before": round(dist_id, 8),
+        "distortion_after": round(dist_rot, 8),
+        "distortion_reduction_pct": round(red_pct, 2),
+    }
+
+
+def fold_exact_nope_rk_into_qk_weights(
+    *,
+    donor_attn: nn.Module,
+    consumer_attns: Sequence[nn.Module],
+    rotations_per_kv_head: Sequence[torch.Tensor],
+    num_attention_heads: int,
+    num_key_value_heads: int,
+    rope_dim: int,
+    layout: str = "split_half_full",
+    norm_comm_tol: float = 1e-6,
+) -> Dict[str, Any]:
+    """Zero-FLOP Pure-Weights Exact NoPE `R_K` Fold into untied `k_proj` and all consumer `q_proj`s.
+
+    For each KV head `h` with exact equal-gain NoPE orthogonal matrix `R_h`:
+      - `k_proj` head `h`: `W'_{K,h} = R_h @ W_{K,h}` (and `b'_{K,h} = R_h @ b_{K,h}`)
+      - Every consumer `q_proj` head `g` served by KV head `h` (e.g. Bolt `L23 -> [23, 29, 35, 41]`):
+        `W'_{Q,g} = R_h @ W_{Q,g}` (and `b'_{Q,g} = R_h @ b_{Q,g}`; for interleaved gated QSA
+        `[Q, gate]`, rotates ONLY `Q` and leaves `gate` untouched).
+
+    Atomic preflight fails closed BEFORE mutating any parameter on:
+      - tied `k_eq_v` (`v_proj is None` or `v_proj is k_proj`),
+      - unmerged LoRA adapters on `k_proj` or any consumer `q_proj`,
+      - non-orthonormal `R_h` (`||R^T R - I|| > 1e-5`),
+      - non-identity action on any rotary coordinate (`> 1e-7`),
+      - norm non-commutativity (`||D R_h - R_h D|| > norm_comm_tol`) or LayerNorm/biased norm.
+    Composes orthogonally with `fold_oscar_value_rotation_into_vo_weights` (`R_V` touches V/O only).
+    """
+    if not consumer_attns or donor_attn not in consumer_attns:
+        raise ValueError("consumer_attns must include donor_attn itself")
+
+    unique_consumers: List[nn.Module] = []
+    seen_ids: Set[int] = set()
+    for attn in consumer_attns:
+        if id(attn) not in seen_ids:
+            seen_ids.add(id(attn))
+            unique_consumers.append(attn)
+
+    k_proj = getattr(donor_attn, "k_proj", None)
+    v_proj = getattr(donor_attn, "v_proj", None)
+    if k_proj is None or not hasattr(k_proj, "weight"):
+        raise ValueError("donor_attn missing k_proj.weight")
+    if v_proj is None or v_proj is k_proj:
+        raise ValueError(
+            "Refusing to fold exact NoPE R_K into tied k_eq_v layer (v_proj is None or v_proj is k_proj)"
+        )
+    if hasattr(k_proj, "lora_A"):
+        raise ValueError("Refusing to fold exact NoPE R_K into unmerged LoRA-wrapped k_proj")
+
+    n_q = int(num_attention_heads)
+    n_kv = int(num_key_value_heads)
+    if n_q <= 0 or n_kv <= 0 or (n_q % n_kv) != 0:
+        raise ValueError(f"Invalid GQA head counts: n_q={n_q}, n_kv={n_kv}")
+    if len(rotations_per_kv_head) != n_kv:
+        raise ValueError(f"Expected {n_kv} per-KV-head R_K matrices, got {len(rotations_per_kv_head)}")
+
+    wk = k_proj.weight
+    if wk.ndim != 2 or int(wk.shape[0]) % n_kv != 0:
+        raise ValueError(f"k_proj.weight shape {tuple(wk.shape)} incompatible with n_kv={n_kv}")
+    head_dim = int(wk.shape[0]) // n_kv
+    rotary, _nope = get_partial_rope_subspace_indices(head_dim, int(rope_dim), layout=layout)
+
+    # Validate consumer q_projs and collect all Q/K RMSNorm gain vectors.
+    consumer_specs: List[Tuple[nn.Module, bool]] = []
+    norm_vecs: List[Tuple[str, torch.Tensor]] = []
+
+    def _collect_norm(mod: Any, label: str) -> None:
+        if mod is None or isinstance(mod, nn.Identity):
+            return
+        if isinstance(mod, nn.LayerNorm) or getattr(mod, "bias", None) is not None:
+            raise ValueError(f"Cannot fold exact NoPE R_K across LayerNorm/biased {label}")
+        nw = getattr(mod, "weight", None)
+        if isinstance(nw, torch.Tensor):
+            nf = nw.detach().to(device="cpu", dtype=torch.float64).reshape(-1)
+            if int(nf.numel()) != head_dim:
+                raise ValueError(f"{label}.weight len {int(nf.numel())} != head_dim {head_dim}")
+            norm_vecs.append((label, nf))
+
+    _collect_norm(getattr(donor_attn, "k_norm", None), "donor.k_norm")
+    for ci, attn in enumerate(unique_consumers):
+        qp = getattr(attn, "q_proj", None)
+        if qp is None or not hasattr(qp, "weight"):
+            raise ValueError(f"consumer[{ci}] missing q_proj.weight")
+        if hasattr(qp, "lora_A"):
+            raise ValueError(f"Refusing to fold exact NoPE R_K into unmerged LoRA-wrapped consumer[{ci}].q_proj")
+        q_rows = int(qp.weight.shape[0])
+        if q_rows == n_q * head_dim:
+            is_gated = False
+        elif q_rows == 2 * n_q * head_dim:
+            is_gated = True
+        else:
+            raise ValueError(
+                f"consumer[{ci}].q_proj out_features={q_rows} incompatible with n_q*head_dim={n_q * head_dim}"
+            )
+        _collect_norm(getattr(attn, "q_norm", None), f"consumer[{ci}].q_norm")
+        consumer_specs.append((attn, is_gated))
+
+    # Atomic preflight validation of every R_h BEFORE mutating any parameter!
+    eye_cpu = torch.eye(head_dim, dtype=torch.float64)
+    rot_mats64: List[torch.Tensor] = []
+    max_orth_err = 0.0
+    max_rotary_err = 0.0
+    max_norm_comm_err = 0.0
+    for h, r_raw in enumerate(rotations_per_kv_head):
+        r64 = r_raw.detach().to(device="cpu", dtype=torch.float64)
+        if tuple(r64.shape) != (head_dim, head_dim):
+            raise ValueError(f"R_K[{h}] shape {tuple(r64.shape)} != ({head_dim}, {head_dim})")
+        if not bool(torch.isfinite(r64).all()):
+            raise ValueError(f"R_K[{h}] contains non-finite values")
+        orth_e = float((r64.transpose(0, 1) @ r64 - eye_cpu).abs().max().item())
+        if orth_e > 1e-5:
+            raise ValueError(f"R_K[{h}] is not orthonormal: max_err={orth_e}")
+        max_orth_err = max(max_orth_err, orth_e)
+        if rotary:
+            rot_idx = torch.tensor(rotary, dtype=torch.long)
+            row_e = float((r64.index_select(0, rot_idx) - eye_cpu.index_select(0, rot_idx)).abs().max().item())
+            col_e = float((r64.index_select(1, rot_idx) - eye_cpu.index_select(1, rot_idx)).abs().max().item())
+            rot_e = max(row_e, col_e)
+            if rot_e > 1e-7:
+                raise ValueError(f"R_K[{h}] modifies rotary coordinates under layout={layout!r} (max_err={rot_e})")
+            max_rotary_err = max(max_rotary_err, rot_e)
+        for nlabel, dvec in norm_vecs:
+            # D @ R - R @ D: entry (i, j) is (d_i - d_j) * R_{i, j}
+            comm_e = float(((dvec.unsqueeze(1) - dvec.unsqueeze(0)) * r64).abs().max().item())
+            if comm_e > float(norm_comm_tol):
+                raise ValueError(
+                    f"R_K[{h}] does not commute with {nlabel}.weight (||D R - R D||_max={comm_e:.3e} > {norm_comm_tol})"
+                )
+            max_norm_comm_err = max(max_norm_comm_err, comm_e)
+        rot_mats64.append(r64)
+
+    # All checks passed -> apply exact FP64 weight fold atomically!
+    gqa_groups = n_q // n_kv
+    with torch.no_grad():
+        wk_dev, wk_dt = wk.device, wk.dtype
+        wk_3d = wk.data.to(torch.float64).reshape(n_kv, head_dim, wk.shape[1])
+        wk_new = torch.empty_like(wk_3d)
+        for h in range(n_kv):
+            rh = rot_mats64[h].to(device=wk_dev)
+            wk_new[h] = rh @ wk_3d[h]
+        wk.data.copy_(wk_new.reshape_as(wk.data).to(dtype=wk_dt))
+
+        bk = getattr(k_proj, "bias", None)
+        if bk is not None:
+            bk_2d = bk.data.to(torch.float64).reshape(n_kv, head_dim)
+            bk_new = torch.empty_like(bk_2d)
+            for h in range(n_kv):
+                rh = rot_mats64[h].to(device=bk.device)
+                bk_new[h] = rh @ bk_2d[h]
+            bk.data.copy_(bk_new.reshape_as(bk.data).to(dtype=bk.dtype))
+
+        for attn, is_gated in consumer_specs:
+            qp = attn.q_proj
+            wq = qp.weight
+            wq_dev, wq_dt = wq.device, wq.dtype
+            if is_gated:
+                wq_4d = wq.data.to(torch.float64).reshape(n_q, 2, head_dim, wq.shape[1])
+                wq_new = wq_4d.clone()
+                for g in range(n_q):
+                    rh = rot_mats64[g // gqa_groups].to(device=wq_dev)
+                    wq_new[g, 0] = rh @ wq_4d[g, 0]
+                wq.data.copy_(wq_new.reshape_as(wq.data).to(dtype=wq_dt))
+                bq = getattr(qp, "bias", None)
+                if bq is not None:
+                    bq_3d = bq.data.to(torch.float64).reshape(n_q, 2, head_dim)
+                    bq_new = bq_3d.clone()
+                    for g in range(n_q):
+                        rh = rot_mats64[g // gqa_groups].to(device=bq.device)
+                        bq_new[g, 0] = rh @ bq_3d[g, 0]
+                    bq.data.copy_(bq_new.reshape_as(bq.data).to(dtype=bq.dtype))
+            else:
+                wq_3d = wq.data.to(torch.float64).reshape(n_q, head_dim, wq.shape[1])
+                wq_new = torch.empty_like(wq_3d)
+                for g in range(n_q):
+                    rh = rot_mats64[g // gqa_groups].to(device=wq_dev)
+                    wq_new[g] = rh @ wq_3d[g]
+                wq.data.copy_(wq_new.reshape_as(wq.data).to(dtype=wq_dt))
+                bq = getattr(qp, "bias", None)
+                if bq is not None:
+                    bq_2d = bq.data.to(torch.float64).reshape(n_q, head_dim)
+                    bq_new = torch.empty_like(bq_2d)
+                    for g in range(n_q):
+                        rh = rot_mats64[g // gqa_groups].to(device=bq.device)
+                        bq_new[g] = rh @ bq_2d[g]
+                    bq.data.copy_(bq_new.reshape_as(bq.data).to(dtype=bq.dtype))
+
+    return {
+        "head_dim": head_dim,
+        "rope_dim": int(rope_dim),
+        "layout": layout,
+        "n_kv_heads": n_kv,
+        "n_q_heads": n_q,
+        "n_consumers": len(unique_consumers),
+        "max_orthogonality_err": max_orth_err,
+        "max_rotary_err": max_rotary_err,
+        "max_norm_commutativity_err": max_norm_comm_err,
+    }
+
+
 def compute_defect_paired_query_energy_distortion(
     q_by_consumer: Mapping[int, torch.Tensor],
     k_ref: torch.Tensor,
