@@ -87,8 +87,64 @@ def assert_disjoint_train_path(path_str: str) -> None:
             )
 
 
+_CONCISE_PREAMBLE_RE_LIST: Tuple[re.Pattern, ...] = (
+    re.compile(
+        r"^\s*According to (\[mem:\d+\])(?:\s*\([^)]{1,160}\))?,\s*the answer is:\s*(.+)$",
+        re.S | re.I,
+    ),
+    re.compile(
+        r"^\s*Resolving conflicting facts from (\[mem:\d+\]),\s*the latest valid answer is:\s*(.+)$",
+        re.S | re.I,
+    ),
+    re.compile(
+        r"^\s*According to (\[mem:\d+\]),\s*the latest valid answer is:\s*(.+)$",
+        re.S | re.I,
+    ),
+    re.compile(
+        r"^\s*(?:Based on|From)\s+(\[mem:\d+\])(?:\s*\([^)]{1,160}\))?,\s*(?:the\s+(?:latest\s+valid\s+)?answer\s+is:?\s*)(.+)$",
+        re.S | re.I,
+    ),
+)
+
+
+def canonicalize_gold_for_boundary(answer: str) -> str:
+    """Normalize verbose SFT answer preambles into canonical `[mem:ID] <span...>` form."""
+    s = str(answer or "").strip()
+    if not s:
+        return ""
+    for pat in _CONCISE_PREAMBLE_RE_LIST:
+        m = pat.match(s)
+        if m is not None:
+            cite = m.group(1)
+            rest = m.group(2).strip()
+            if rest:
+                return f"{cite} {rest}"
+    return s
+
+
+def is_eligible_boundary_mining_example(
+    gold_answer: str,
+    *,
+    is_abstain: bool,
+    max_gold_words: int = 24,
+) -> bool:
+    """Keep all abstention rows and concise short-QA targets; filter long prose/diff targets."""
+    if is_abstain:
+        return True
+    canon = canonicalize_gold_for_boundary(gold_answer)
+    if not canon:
+        return False
+    if "```" in canon or "\n@@ " in canon:
+        return False
+    if int(max_gold_words) > 0:
+        n_words = len(_norm_words(canon))
+        if n_words == 0 or n_words > int(max_gold_words):
+            return False
+    return True
+
+
 def _strip_citations(text: str) -> str:
-    return _CITE_ID_RE.sub(" ", str(text or "")).strip()
+    return re.sub(r"\s+", " ", _CITE_ID_RE.sub(" ", str(text or ""))).strip()
 
 
 def _norm_words(text: str) -> List[str]:
@@ -127,12 +183,22 @@ def build_minimal_preferred_answer(
     when valid so DPO + direct EOS margin concentrate directly at the exact post-answer stop boundary.
     """
     valid_set = {str(c) for c in valid_chunk_ids if str(c)}
-    gold_clean = _strip_citations(gold_answer).strip()
+    canon_gold = canonicalize_gold_for_boundary(gold_answer)
+    # Strip only leading `[mem:ID]` tokens when extracting the answer body so arbitrary inline
+    # prose citations are never punched into broken double-space holes.
+    lead_m = _LEAD_CITES_RE.match(canon_gold)
+    gold_body = canon_gold[lead_m.end():].strip() if lead_m is not None else canon_gold
+    if not _CITE_ID_RE.search(gold_body):
+        gold_clean = re.sub(r"\s+", " ", gold_body).strip()
+    else:
+        gold_clean = gold_body
     lead_cites = _extract_leading_valid_citations(rollout_text, valid_set)
     if not lead_cites:
-        lead_cites = [str(c) for c in _CITE_ID_RE.findall(str(gold_answer or "")) if str(c) in valid_set]
+        lead_cites = [str(c) for c in _CITE_ID_RE.findall(canon_gold) if str(c) in valid_set]
     if not lead_cites:
         lead_cites = [str(c) for c in gold_cite_ids if str(c) in valid_set]
+    if not lead_cites and rollout_text:
+        lead_cites = [str(c) for c in _CITE_ID_RE.findall(str(rollout_text)) if str(c) in valid_set]
     # Deduplicate preserving order
     dedup_cites: List[str] = []
     for c in lead_cites:
@@ -189,9 +255,17 @@ def verify_and_build_boundary_pair(
             "symbols_ok": not leaked_forbidden,
         }
 
-    # Positive answerable row
+    # Positive answerable row: canonicalize verbose SFT preambles AND harvest gold citations BEFORE stripping!
+    canon_gold = canonicalize_gold_for_boundary(gold_answer)
+    eff_gold_cites: List[str] = [str(c) for c in gold_cite_ids if str(c)]
+    for cid in _CITE_ID_RE.findall(canon_gold):
+        if cid not in eff_gold_cites:
+            eff_gold_cites.append(cid)
     cands = [str(a).strip() for a in (gold_aliases or ()) if str(a).strip()]
-    gold_clean = _strip_citations(gold_answer).strip()
+    lead_m = _LEAD_CITES_RE.match(canon_gold)
+    gold_clean = canon_gold[lead_m.end():].strip() if lead_m is not None else canon_gold
+    if not _CITE_ID_RE.search(gold_clean):
+        gold_clean = re.sub(r"\s+", " ", gold_clean).strip()
     if gold_clean and gold_clean not in cands:
         cands.insert(0, gold_clean)
     if not cands:
@@ -229,7 +303,7 @@ def verify_and_build_boundary_pair(
         target_span,
         rollout_text=raw_out if grounded_cite else "",
         valid_chunk_ids=valid_chunk_ids,
-        gold_cite_ids=gold_cite_ids,
+        gold_cite_ids=eff_gold_cites,
     )
     if not y_pos or y_pos.strip() == raw_out:
         return None
@@ -672,13 +746,34 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                 sft_paths=[Path(p) for p in args.train_data],
                 cf_train_path=Path(args.cf_train_data) if args.cf_train_data else None,
                 cf_bank_path=Path(args.cf_bank_data) if args.cf_bank_data else None,
-                max_examples=int(args.mine_examples) if int(args.mine_examples) > 0 else None,
+                concise_answer_targets=True,
+                max_examples=None,
                 seed=int(args.seed),
             )
             peft_model.eval()
             rng.shuffle(examples)
+            max_gold_words = int(getattr(args, "max_gold_words", 24))
+            eligible_examples: List[Dict[str, Any]] = []
+            skipped_long_gold = 0
+            for ex in examples:
+                is_abs_ex = _is_abstention_example(ex)
+                if not is_eligible_boundary_mining_example(
+                    str(ex.get("answer") or ""),
+                    is_abstain=is_abs_ex,
+                    max_gold_words=max_gold_words,
+                ):
+                    skipped_long_gold += 1
+                    continue
+                eligible_examples.append(ex)
+                if int(args.mine_examples) > 0 and len(eligible_examples) >= int(args.mine_examples):
+                    break
+            print(
+                f"[boundary-dpo] Selected {len(eligible_examples)} concise/abstention mining rows "
+                f"(skipped {skipped_long_gold} long/diff targets with max_gold_words={max_gold_words})",
+                flush=True,
+            )
             with pairs_path.open("w", encoding="utf-8") as pfh:
-                for idx, ex in enumerate(examples[: int(args.mine_examples)]):
+                for idx, ex in enumerate(eligible_examples):
                     doc_raw = str(ex.get("doc_txt") or "")
                     if not doc_raw:
                         continue
@@ -750,7 +845,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                                 break  # 1 highest-signal boundary pair per example
                     if (idx + 1) % 25 == 0:
                         print(
-                            f"[boundary-dpo] mined {idx + 1}/{min(len(examples), int(args.mine_examples))} "
+                            f"[boundary-dpo] mined {idx + 1}/{len(eligible_examples)} "
                             f"-> {len(pairs)} pairs ({dict(pair_counts)})",
                             flush=True,
                         )
@@ -758,6 +853,14 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
 
         if not pairs:
             raise RuntimeError("Phase A mined 0 preference pairs; check training data or verifier settings")
+        # Print 3-sample preview of mined/loaded (pair_kind, y_pos, y_neg) so every run self-verifies clean pairs!
+        for _pi, _pr in enumerate(pairs[:3]):
+            print(
+                f"[boundary-dpo] sample[{_pi}] kind={_pr.get('pair_kind')!r} "
+                f"y_pos={str(_pr.get('y_pos') or '')[:120]!r} | "
+                f"y_neg={str(_pr.get('y_neg') or '')[:120]!r}",
+                flush=True,
+            )
         if bool(args.mine_only):
             return {"mode": "mine_only", "pairs_path": str(pairs_path), "n_pairs": len(pairs), "pair_counts": dict(pair_counts)}
 
@@ -961,6 +1064,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--remine", action="store_true", default=False)
     p.add_argument("--mine-only", action="store_true", default=False)
     p.add_argument("--mine-examples", type=int, default=512)
+    p.add_argument("--max-gold-words", type=int, default=24, help="Filter positive gold answers longer than N words or containing code diffs (default 24; 0 disables)")
     p.add_argument("--num-samples", type=int, default=2, help="Number of sampled rollouts in addition to greedy (default 2)")
     p.add_argument("--sample-temp", type=float, default=0.5)
     p.add_argument("--max-concise-extra-words", type=int, default=2)

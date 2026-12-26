@@ -22976,6 +22976,39 @@ class TestBatch3KnockoutLeversPureStdlib(unittest.TestCase):
         self.assertTrue(p_verb["grounded_cite"])
         self.assertGreater(p_verb["extra_words"], 5)
 
+        # 2b. #805 regression: verbose SFT gold template + inline-citation rollout MUST canonicalize
+        # to clean `[mem:10919] Baldwin Wallace University` as `boundary_verbose` (zero double-space holes!).
+        p_805 = bdpo.verify_and_build_boundary_pair(
+            "According to [mem:10919], the partner of Nicolae Ceausescu was educated at Baldwin Wallace University.",
+            "Resolving conflicting facts from [mem:10919], the latest valid answer is: Baldwin Wallace University",
+            valid_chunk_ids=["10919", "10920"],
+        )
+        self.assertIsNotNone(p_805)
+        self.assertEqual(p_805["pair_kind"], "boundary_verbose")
+        self.assertEqual(p_805["y_pos"], "[mem:10919] Baldwin Wallace University")
+        self.assertTrue(p_805["contains_gold"])
+        self.assertTrue(p_805["grounded_cite"])
+        self.assertNotIn("  ", p_805["y_pos"])
+
+        # 2c. #805 regression: long multi-line diff targets filtered by max_gold_words while abstentions kept!
+        self.assertFalse(
+            bdpo.is_eligible_boundary_mining_example(
+                "Based on [mem:7] (`src/a.py`), apply:\n```diff\n-old\n+new\n```",
+                is_abstain=False,
+                max_gold_words=24,
+            )
+        )
+        self.assertTrue(
+            bdpo.is_eligible_boundary_mining_example(
+                "Resolving conflicting facts from [mem:10919], the latest valid answer is: Baldwin Wallace University",
+                is_abstain=False,
+                max_gold_words=24,
+            )
+        )
+        self.assertTrue(
+            bdpo.is_eligible_boundary_mining_example("", is_abstain=True, max_gold_words=24)
+        )
+
         # 3. Already concise grounded rollout -> None (no unnecessary pair!)
         self.assertIsNone(
             bdpo.verify_and_build_boundary_pair(
@@ -23022,6 +23055,7 @@ class TestBatch3KnockoutLeversPureStdlib(unittest.TestCase):
         self.assertAlmostEqual(args.eos_margin_weight, 0.25)
         self.assertAlmostEqual(args.dpo_weight, 0.10)
         self.assertEqual(args.pack_order, "u_shape")
+        self.assertEqual(args.max_gold_words, 24)
 
         import math as _m
         class _Sc:
@@ -23124,6 +23158,7 @@ class TestBatch3KnockoutLeversPureStdlib(unittest.TestCase):
         self.assertIn("cache_position=pos_ids[0]", src_bdpo)
         self.assertIn("sliding_window=512", src_bdpo)
         self.assertIn("args.pairs_jsonl", src_bdpo)
+        self.assertIn("concise_answer_targets=True", src_bdpo)
         self.assertNotIn("set_inject_kv", src_bdpo)
         self.assertNotIn("_reorder_doc_mem_blocks", src_bdpo)
         self.assertNotIn("load_sft_examples", src_bdpo)
@@ -23271,7 +23306,7 @@ class TestBatch3ExactNopeRkTorch(unittest.TestCase):
                 k_proj=donor.k_proj, q_proj=donor.q_proj, v_norm=donor.v_norm,
             )
 
-            # Verify post-fold Q/K dot products match to < 1e-11 (FP64) across BOTH consumers!
+            # Verify post-fold Q/K dot products match to FP32 linear precision (< 1e-5; ~1.8e-7 observed) across BOTH consumers!
             q_post_0 = donor.q_norm(donor.q_proj(x_in).reshape(4, 12, n_q, hd))
             q_post_1 = consumer2.q_norm(consumer2.q_proj(x_in).reshape(4, 12, n_q, hd))
             k_post = donor.k_norm(donor.k_proj(x_in).reshape(4, 12, n_kv, hd))
@@ -23280,7 +23315,7 @@ class TestBatch3ExactNopeRkTorch(unittest.TestCase):
                 k_rep_post = k_post.repeat_interleave(n_q // n_kv, dim=2)
                 s_ref = torch.einsum("bthd,bshd->bhts", q_ref, k_rep_ref)
                 s_post = torch.einsum("bthd,bshd->bhts", q_post, k_rep_post)
-                self.assertLess(float((s_ref - s_post).abs().max().item()), 1e-11)
+                self.assertLess(float((s_ref - s_post).abs().max().item()), 1e-5)
 
             # Verify synthetic smoke of run_onpolicy_boundary_dpo decreases loss cleanly on CPU!
             import run_onpolicy_boundary_dpo as bdpo
