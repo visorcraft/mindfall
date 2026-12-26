@@ -107,8 +107,29 @@ _CONCISE_PREAMBLE_RE_LIST: Tuple[re.Pattern, ...] = (
 )
 
 
+_V5_CF_WRAPPER_RE = re.compile(
+    r"^\s*((?:\[mem:\d+\]\s*)+)?The\s+(?:current|latest|active|updated)\s+[^.\n]+?\bis\s+([^.\n]+?)\.?\s*$",
+    re.I,
+)
+
+ALL_PAIR_KINDS: Tuple[str, ...] = ("boundary_verbose", "factual_repair", "abstention_anchor")
+
+
+def parse_allowed_pair_kinds(spec: str) -> Set[str]:
+    raw = str(spec or "").strip().lower()
+    if not raw or raw == "all":
+        return set(ALL_PAIR_KINDS)
+    out = {tok.strip() for tok in raw.split(",") if tok.strip()}
+    bad = out - set(ALL_PAIR_KINDS)
+    if bad:
+        raise ValueError(f"Unknown --allowed-pair-kinds entries {sorted(bad)!r}; expected subset of {ALL_PAIR_KINDS}")
+    if not out:
+        raise ValueError("--allowed-pair-kinds must select at least one pair kind")
+    return out
+
+
 def canonicalize_gold_for_boundary(answer: str) -> str:
-    """Normalize verbose SFT answer preambles into canonical `[mem:ID] <span...>` form."""
+    """Normalize verbose SFT & v5_cf answer preambles into canonical `[mem:ID] <span...>` form."""
     s = str(answer or "").strip()
     if not s:
         return ""
@@ -118,7 +139,14 @@ def canonicalize_gold_for_boundary(answer: str) -> str:
             cite = m.group(1)
             rest = m.group(2).strip()
             if rest:
-                return f"{cite} {rest}"
+                s = f"{cite} {rest}"
+                break
+    m_cf = _V5_CF_WRAPPER_RE.match(s)
+    if m_cf is not None:
+        cites = re.sub(r"\s+", " ", str(m_cf.group(1) or "")).strip()
+        val = str(m_cf.group(2) or "").strip()
+        if val:
+            return f"{cites} {val}".strip() if cites else val
     return s
 
 
@@ -128,7 +156,7 @@ def is_eligible_boundary_mining_example(
     is_abstain: bool,
     max_gold_words: int = 24,
 ) -> bool:
-    """Keep all abstention rows and concise short-QA targets; filter long prose/diff targets."""
+    """Keep all abstention rows and concise short-QA targets; filter long prose/diff/inline-cite reports."""
     if is_abstain:
         return True
     canon = canonicalize_gold_for_boundary(gold_answer)
@@ -137,10 +165,98 @@ def is_eligible_boundary_mining_example(
     if "```" in canon or "\n@@ " in canon:
         return False
     if int(max_gold_words) > 0:
-        n_words = len(_norm_words(canon))
+        lead_m = _LEAD_CITES_RE.match(canon)
+        body = canon[lead_m.end():].strip() if lead_m is not None else canon
+        # Reject prose reports that still embed inline [mem:ID] citations mid-sentence.
+        if _CITE_ID_RE.search(body):
+            return False
+        n_words = len(_norm_words(body))
         if n_words == 0 or n_words > int(max_gold_words):
             return False
     return True
+
+
+def _matches_sft_concise_preamble(answer: str) -> bool:
+    s = str(answer or "").strip()
+    return any(pat.match(s) is not None for pat in _CONCISE_PREAMBLE_RE_LIST)
+
+
+def select_boundary_mining_examples(
+    examples: Sequence[Dict[str, Any]],
+    *,
+    is_abstain_fn: Any,
+    mine_examples: int,
+    max_gold_words: int = 24,
+    prefer_concise_sft: bool = True,
+    rng: Optional[random.Random] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Filter and prioritize short-QA canonicalized SFT + abstention rows for Phase A mining.
+
+    When `prefer_concise_sft=True`, Tier 0a (rows whose verbose SFT preamble canonicalized cleanly
+    to `[mem:ID] <span...>`), Tier 0b (v5_cf canonicalized short-QA rows), and abstention anchors
+    are prioritized ahead of Tier 1 (other short clean positive rows), and every selected positive
+    row's `answer` is stored in canonical concise form.
+    """
+    r = rng if rng is not None else random.Random(42)
+    tier0_sft_pos: List[Dict[str, Any]] = []
+    tier0_cf_pos: List[Dict[str, Any]] = []
+    tier0_abs: List[Dict[str, Any]] = []
+    tier1_pos: List[Dict[str, Any]] = []
+    skipped = 0
+
+    for ex in examples:
+        raw_ans = str(ex.get("answer") or "").strip()
+        is_abs = bool(is_abstain_fn(ex))
+        if not is_eligible_boundary_mining_example(
+            raw_ans, is_abstain=is_abs, max_gold_words=max_gold_words
+        ):
+            skipped += 1
+            continue
+        ex_copy = dict(ex)
+        if is_abs:
+            tier0_abs.append(ex_copy)
+            continue
+        canon = canonicalize_gold_for_boundary(raw_ans)
+        ex_copy["answer"] = canon
+        if prefer_concise_sft and _matches_sft_concise_preamble(raw_ans):
+            tier0_sft_pos.append(ex_copy)
+        elif prefer_concise_sft and canon != raw_ans:
+            tier0_cf_pos.append(ex_copy)
+        else:
+            tier1_pos.append(ex_copy)
+
+    r.shuffle(tier0_sft_pos)
+    r.shuffle(tier0_cf_pos)
+    r.shuffle(tier0_abs)
+    r.shuffle(tier1_pos)
+
+    if prefer_concise_sft:
+        # Interleave abstention rows cleanly (~20% cap so SFT short-QA dominates while abstention stays anchored)
+        limit = (
+            int(mine_examples)
+            if int(mine_examples) > 0
+            else (len(tier0_sft_pos) + len(tier0_cf_pos) + len(tier0_abs) + len(tier1_pos))
+        )
+        abs_quota = min(len(tier0_abs), max(1, limit // 5)) if tier0_abs else 0
+        pos_pool = tier0_sft_pos + tier0_cf_pos + tier1_pos
+        selected = pos_pool[: max(0, limit - abs_quota)] + tier0_abs[:abs_quota]
+        if len(selected) < limit and len(tier0_abs) > abs_quota:
+            selected.extend(tier0_abs[abs_quota : abs_quota + (limit - len(selected))])
+        r.shuffle(selected)
+    else:
+        combined = tier0_sft_pos + tier0_cf_pos + tier1_pos + tier0_abs
+        r.shuffle(combined)
+        selected = combined[: int(mine_examples)] if int(mine_examples) > 0 else combined
+
+    stats = {
+        "selected": len(selected),
+        "tier0_concise_qa": len(tier0_sft_pos),
+        "tier0_cf_qa": len(tier0_cf_pos),
+        "tier0_abstain": len(tier0_abs),
+        "tier1_short_qa": len(tier1_pos),
+        "skipped_long_or_prose": skipped,
+    }
+    return selected, stats
 
 
 def _strip_citations(text: str) -> str:
@@ -199,10 +315,10 @@ def build_minimal_preferred_answer(
         lead_cites = [str(c) for c in gold_cite_ids if str(c) in valid_set]
     if not lead_cites and rollout_text:
         lead_cites = [str(c) for c in _CITE_ID_RE.findall(str(rollout_text)) if str(c) in valid_set]
-    # Deduplicate preserving order
+    # Deduplicate preserving order and NEVER duplicate a [mem:ID] already present inside gold_clean!
     dedup_cites: List[str] = []
     for c in lead_cites:
-        if c not in dedup_cites:
+        if c not in dedup_cites and f"[mem:{c}]" not in gold_clean:
             dedup_cites.append(c)
     cite_prefix = " ".join(f"[mem:{c}]" for c in dedup_cites)
     if cite_prefix and gold_clean:
@@ -221,6 +337,8 @@ def verify_and_build_boundary_pair(
     forbidden_values: Optional[Sequence[str]] = None,
     required_symbols: Optional[Sequence[str]] = None,
     max_concise_extra_words: int = 2,
+    allowed_pair_kinds: Optional[Set[str]] = None,
+    allow_longer_y_pos: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Deterministic on-policy verifier building a `(y_pos, y_neg)` preference pair or `None` if concise-correct.
 
@@ -233,6 +351,8 @@ def verify_and_build_boundary_pair(
     valid_set = {str(c) for c in valid_chunk_ids if str(c)}
 
     if is_abstain:
+        if allowed_pair_kinds is not None and "abstention_anchor" not in allowed_pair_kinds:
+            return None
         abstained = bool(_ABSTAIN_RE.search(raw_out))
         leaked_forbidden = any(
             str(fv).strip() and str(fv).strip().lower() in raw_out.lower()
@@ -308,10 +428,17 @@ def verify_and_build_boundary_pair(
     if not y_pos or y_pos.strip() == raw_out:
         return None
 
+    y_pos_words = len(_norm_words(y_pos))
+    y_neg_words = len(pred_words)
+
     if matched_cand is not None and not abstained and grounded_cite and symbols_ok:
         extra_w = int(best_extra or 0)
         if extra_w <= int(max_concise_extra_words):
             # Already concise, grounded, exact — no negative pair needed!
+            return None
+        if allowed_pair_kinds is not None and "boundary_verbose" not in allowed_pair_kinds:
+            return None
+        if not bool(allow_longer_y_pos) and y_pos_words >= y_neg_words:
             return None
         return {
             "pair_kind": "boundary_verbose",
@@ -323,11 +450,16 @@ def verify_and_build_boundary_pair(
             "symbols_ok": True,
         }
 
+    if allowed_pair_kinds is not None and "factual_repair" not in allowed_pair_kinds:
+        return None
+    # Conciseness guard (#813): NEVER penalize a shorter output in favor of a longer y_pos!
+    if not bool(allow_longer_y_pos) and y_pos_words > y_neg_words:
+        return None
     return {
         "pair_kind": "factual_repair",
         "y_pos": y_pos,
         "y_neg": raw_out,
-        "extra_words": max(0, len(pred_words) - len(_norm_words(y_pos))),
+        "extra_words": max(0, y_neg_words - y_pos_words),
         "contains_gold": matched_cand is not None,
         "grounded_cite": grounded_cite,
         "symbols_ok": symbols_ok,
@@ -732,44 +864,58 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
         pairs_path = Path(args.pairs_jsonl) if args.pairs_jsonl else (out_dir / "mined_boundary_pairs.jsonl")
         pairs: List[Dict[str, Any]] = []
         pair_counts: Counter = Counter()
+        allowed_kinds = parse_allowed_pair_kinds(str(getattr(args, "allowed_pair_kinds", "boundary_verbose,abstention_anchor")))
+        allow_longer_y_pos = bool(getattr(args, "allow_longer_y_pos", False))
 
         # Phase A: Mine live on-policy quantized MongrelKV rollouts (pure weights, p10b OFF!)
         if pairs_path.is_file() and not bool(args.remine):
+            dropped_cached = 0
             for ln in pairs_path.read_text(encoding="utf-8").splitlines():
                 if ln.strip():
                     rec = json.loads(ln)
+                    pkind = str(rec.get("pair_kind") or "unknown")
+                    if pkind not in allowed_kinds:
+                        dropped_cached += 1
+                        continue
+                    if (
+                        pkind != "abstention_anchor"
+                        and not allow_longer_y_pos
+                        and len(_norm_words(str(rec.get("y_pos") or ""))) > len(_norm_words(str(rec.get("y_neg") or "")))
+                    ):
+                        dropped_cached += 1
+                        continue
                     pairs.append(rec)
-                    pair_counts[str(rec.get("pair_kind") or "unknown")] += 1
-            print(f"[boundary-dpo] Loaded {len(pairs)} cached pairs from {pairs_path} ({dict(pair_counts)})", flush=True)
+                    pair_counts[pkind] += 1
+            print(
+                f"[boundary-dpo] Loaded {len(pairs)} cached pairs from {pairs_path} "
+                f"({dict(pair_counts)}, filtered_out={dropped_cached})",
+                flush=True,
+            )
         else:
             examples = build_mongrel_kv_sft_examples(
                 sft_paths=[Path(p) for p in args.train_data],
                 cf_train_path=Path(args.cf_train_data) if args.cf_train_data else None,
                 cf_bank_path=Path(args.cf_bank_data) if args.cf_bank_data else None,
-                concise_answer_targets=True,
+                concise_answer_targets=False,  # preserve pre-canonicalization signal for Tier-0 prioritization
                 max_examples=None,
                 seed=int(args.seed),
             )
             peft_model.eval()
-            rng.shuffle(examples)
             max_gold_words = int(getattr(args, "max_gold_words", 24))
-            eligible_examples: List[Dict[str, Any]] = []
-            skipped_long_gold = 0
-            for ex in examples:
-                is_abs_ex = _is_abstention_example(ex)
-                if not is_eligible_boundary_mining_example(
-                    str(ex.get("answer") or ""),
-                    is_abstain=is_abs_ex,
-                    max_gold_words=max_gold_words,
-                ):
-                    skipped_long_gold += 1
-                    continue
-                eligible_examples.append(ex)
-                if int(args.mine_examples) > 0 and len(eligible_examples) >= int(args.mine_examples):
-                    break
+            prefer_concise_sft = bool(getattr(args, "prefer_concise_sft", True))
+            eligible_examples, sel_stats = select_boundary_mining_examples(
+                examples,
+                is_abstain_fn=_is_abstention_example,
+                mine_examples=int(args.mine_examples),
+                max_gold_words=max_gold_words,
+                prefer_concise_sft=prefer_concise_sft,
+                rng=rng,
+            )
             print(
-                f"[boundary-dpo] Selected {len(eligible_examples)} concise/abstention mining rows "
-                f"(skipped {skipped_long_gold} long/diff targets with max_gold_words={max_gold_words})",
+                f"[boundary-dpo] Selected {sel_stats['selected']} mining rows "
+                f"(tier0_concise_qa={sel_stats['tier0_concise_qa']}, tier0_abstain={sel_stats['tier0_abstain']}, "
+                f"tier1_short_qa={sel_stats['tier1_short_qa']}, skipped={sel_stats['skipped_long_or_prose']}, "
+                f"prefer_concise_sft={prefer_concise_sft}, allowed_kinds={sorted(allowed_kinds)})",
                 flush=True,
             )
             with pairs_path.open("w", encoding="utf-8") as pfh:
@@ -828,6 +974,8 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                                 valid_chunk_ids=valid_cids,
                                 is_abstain=is_abs,
                                 max_concise_extra_words=int(args.max_concise_extra_words),
+                                allowed_pair_kinds=allowed_kinds,
+                                allow_longer_y_pos=allow_longer_y_pos,
                             )
                             if pair is not None:
                                 rec = {
@@ -853,6 +1001,16 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
 
         if not pairs:
             raise RuntimeError("Phase A mined 0 preference pairs; check training data or verifier settings")
+        n_reversed = sum(
+            1
+            for _pr in pairs
+            if str(_pr.get("pair_kind")) != "abstention_anchor"
+            and len(_norm_words(str(_pr.get("y_pos") or ""))) > len(_norm_words(str(_pr.get("y_neg") or "")))
+        )
+        print(
+            f"[boundary-dpo] Pair audit: n={len(pairs)} counts={dict(pair_counts)} n_reversed_len={n_reversed}",
+            flush=True,
+        )
         # Print 3-sample preview of mined/loaded (pair_kind, y_pos, y_neg) so every run self-verifies clean pairs!
         for _pi, _pr in enumerate(pairs[:3]):
             print(
@@ -1065,6 +1223,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--mine-only", action="store_true", default=False)
     p.add_argument("--mine-examples", type=int, default=512)
     p.add_argument("--max-gold-words", type=int, default=24, help="Filter positive gold answers longer than N words or containing code diffs (default 24; 0 disables)")
+    p.add_argument(
+        "--allowed-pair-kinds",
+        default="boundary_verbose,abstention_anchor",
+        help="Comma-separated allowed pair kinds (boundary_verbose,factual_repair,abstention_anchor or 'all'; default 'boundary_verbose,abstention_anchor')",
+    )
+    p.add_argument(
+        "--allow-longer-y-pos",
+        action="store_true",
+        default=False,
+        help="Allow non-abstention pairs where len(y_pos) > len(y_neg) (default False: strictly forbid reversed verbosity!)",
+    )
+    p.add_argument(
+        "--prefer-concise-sft",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Prioritize canonicalizable short-QA SFT + abstention rows in Phase A mining (default True)",
+    )
     p.add_argument("--num-samples", type=int, default=2, help="Number of sampled rollouts in addition to greedy (default 2)")
     p.add_argument("--sample-temp", type=float, default=0.5)
     p.add_argument("--max-concise-extra-words", type=int, default=2)

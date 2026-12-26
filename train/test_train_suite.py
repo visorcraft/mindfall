@@ -23009,6 +23009,75 @@ class TestBatch3KnockoutLeversPureStdlib(unittest.TestCase):
             bdpo.is_eligible_boundary_mining_example("", is_abstain=True, max_gold_words=24)
         )
 
+        # 2d. #813 regressions:
+        #   - v5_cf verbose positive sentence canonicalizes to "[mem:1839] 19518" -> concise rollout returns None!
+        #   - verbose rollout against v5_cf gold yields boundary_verbose "[mem:1839] 19518"!
+        #   - reversed-direction pair (len(y_pos) > len(y_neg)) is strictly rejected by default!
+        #   - inline mid-sentence [mem:ID] never gets double-cited in build_minimal_preferred_answer AND is filtered by eligibility!
+        #   - --prefer-concise-sft prioritizes Tier-0 canonicalized short-QA + abstention rows!
+        self.assertEqual(
+            bdpo.canonicalize_gold_for_boundary("[mem:1839] The current default HTTP port for Grafana-tr459 is 19518."),
+            "[mem:1839] 19518",
+        )
+        self.assertEqual(
+            bdpo.canonicalize_gold_for_boundary("[mem:3217] The current batch_limit for config-svc-tr804 is 47903."),
+            "[mem:3217] 47903",
+        )
+        self.assertIsNone(
+            bdpo.verify_and_build_boundary_pair(
+                "[mem:1839] 19518",
+                "[mem:1839] The current default HTTP port for Grafana-tr459 is 19518.",
+                valid_chunk_ids=["1839"],
+            )
+        )
+        p_cf_verb = bdpo.verify_and_build_boundary_pair(
+            "According to [mem:1839], the default HTTP port for Grafana-tr459 is currently set to 19518.",
+            "[mem:1839] The current default HTTP port for Grafana-tr459 is 19518.",
+            valid_chunk_ids=["1839"],
+        )
+        self.assertIsNotNone(p_cf_verb)
+        self.assertEqual(p_cf_verb["pair_kind"], "boundary_verbose")
+        self.assertEqual(p_cf_verb["y_pos"], "[mem:1839] 19518")
+
+        # Anti-verbosity conciseness guard: shorter wrong/unmatched rollout MUST NOT get paired with longer prose y_pos!
+        self.assertIsNone(
+            bdpo.verify_and_build_boundary_pair(
+                "[mem:1839] 19518",
+                "[mem:1839] A much longer multi word explanatory sentence about the server config.",
+                valid_chunk_ids=["1839"],
+            )
+        )
+        # No double-citation when inline [mem:4469] already appears inside gold prose
+        no_dup = bdpo.build_minimal_preferred_answer(
+            "Verified active head [mem:4469] (`install.sh`) OK",
+            rollout_text="",
+            valid_chunk_ids=["4469"],
+            gold_cite_ids=["4469"],
+        )
+        self.assertEqual(no_dup.count("[mem:4469]"), 1)
+        self.assertFalse(
+            bdpo.is_eligible_boundary_mining_example(
+                "Verified active head [mem:4469] (`install.sh`) OK",
+                is_abstain=False,
+                max_gold_words=24,
+            )
+        )
+        # Tier-0 prioritization check
+        sel_rows, sel_st = bdpo.select_boundary_mining_examples(
+            [
+                {"question": "q1", "answer": "[mem:1] plain short"},
+                {"question": "q2", "answer": "Resolving conflicting facts from [mem:2], the latest valid answer is: Oslo"},
+                {"question": "q3", "answer": "I cannot determine the answer.", "is_abstention": True},
+            ],
+            is_abstain_fn=lambda r: bool(r.get("is_abstention")),
+            mine_examples=2,
+            prefer_concise_sft=True,
+        )
+        self.assertEqual(sel_st["tier0_concise_qa"], 1)
+        self.assertEqual(sel_st["tier0_abstain"], 1)
+        self.assertEqual({r["question"] for r in sel_rows}, {"q2", "q3"})
+        self.assertEqual(next(r["answer"] for r in sel_rows if r["question"] == "q2"), "[mem:2] Oslo")
+
         # 3. Already concise grounded rollout -> None (no unnecessary pair!)
         self.assertIsNone(
             bdpo.verify_and_build_boundary_pair(
@@ -23056,6 +23125,13 @@ class TestBatch3KnockoutLeversPureStdlib(unittest.TestCase):
         self.assertAlmostEqual(args.dpo_weight, 0.10)
         self.assertEqual(args.pack_order, "u_shape")
         self.assertEqual(args.max_gold_words, 24)
+        self.assertEqual(args.allowed_pair_kinds, "boundary_verbose,abstention_anchor")
+        self.assertFalse(args.allow_longer_y_pos)
+        self.assertTrue(args.prefer_concise_sft)
+        self.assertEqual(bdpo.parse_allowed_pair_kinds(args.allowed_pair_kinds), {"boundary_verbose", "abstention_anchor"})
+        args_no_pref = bdpo.build_arg_parser().parse_args(["--output-dir", "/tmp/bdpo_out", "--no-prefer-concise-sft", "--allowed-pair-kinds", "all"])
+        self.assertFalse(args_no_pref.prefer_concise_sft)
+        self.assertEqual(bdpo.parse_allowed_pair_kinds(args_no_pref.allowed_pair_kinds), set(bdpo.ALL_PAIR_KINDS))
 
         import math as _m
         class _Sc:
@@ -23158,7 +23234,8 @@ class TestBatch3KnockoutLeversPureStdlib(unittest.TestCase):
         self.assertIn("cache_position=pos_ids[0]", src_bdpo)
         self.assertIn("sliding_window=512", src_bdpo)
         self.assertIn("args.pairs_jsonl", src_bdpo)
-        self.assertIn("concise_answer_targets=True", src_bdpo)
+        self.assertIn("select_boundary_mining_examples", src_bdpo)
+        self.assertIn("parse_allowed_pair_kinds", src_bdpo)
         self.assertNotIn("set_inject_kv", src_bdpo)
         self.assertNotIn("_reorder_doc_mem_blocks", src_bdpo)
         self.assertNotIn("load_sft_examples", src_bdpo)
