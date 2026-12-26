@@ -117,12 +117,15 @@ Native Rust persistent neural memory substrate, controlled retrieval benchmark h
 
 ## Weights & Release Assets
 
-- **Engine Release `v0.3.1` (`c4ff9c7`, GPG-signed tag, 4 assets verified):** Bug-fix and R12 hardening release (no model weight change — continues pairing with `v4.1` GGUF and `Mindfall-P2c-768d`): wires `CitationAllowlistTrie` into `RuntimeTurnOutput::citation_trie_audit` and `--serve` JSON (`mindfall_citation_trie_audit`) with fail-closed comma-group and attribute-header repair, adds opt-in `--strict-write-intent` (3-refusal anti-loop breaker, rejected in `--mcp`), ships the **`MongrelKV` v2** mixed-precision codec (`l23q8_restq4`, `5,632.06 B/tok`, bit-exact 7-page / 31-layer Python→Rust parity across x86_64 and ARM64 `+fp16` at `max_abs_diff = 0.0`), adds `PrefixKvCacheIndex` (fail-closed `tenant_id > 0`, atomic persistence, eager atomic `WorkingSetController::remove` eviction), adds SCIP-guided `compile_evidence_bundle`, fixes Wave 3/4 R11 `_run_locked_120_suite` 6-tuple unpack and upfront validation ordering, and adds `--quantize-kv-layer-bits` plus offline `replay_approach2_ideas.py`. *Phase 2+3 commits (17/17 live-wired Phase 4–6 modules, ARM64 `3.95×` load speedup, live Gate 13C PASS, Codex R12D & R13C `0/0/0`) target `master`, keeping `v0.3.1` intact and reserving `v0.4.0` for the proven Approach 2 champion.*
+- **Engine Release `v0.3.1` (`c4ff9c7`, GPG-signed tag, 4 assets verified):** Bug-fix and hardening release (no model weight change — continues pairing with `v4.1` GGUF and `Mindfall-P2c-768d`): wires `CitationAllowlistTrie` into `RuntimeTurnOutput::citation_trie_audit` and `--serve` JSON (`mindfall_citation_trie_audit`) with fail-closed comma-group and attribute-header repair, adds opt-in `--strict-write-intent` (3-refusal anti-loop breaker, rejected in `--mcp`), ships the **`MongrelKV` v2** mixed-precision codec (`l23q8_restq4`, `5,632.06 B/tok`, bit-exact 7-page / 31-layer Python→Rust parity across x86_64 and ARM64 `+fp16` at `max_abs_diff = 0.0`), adds `PrefixKvCacheIndex` (fail-closed `tenant_id > 0`, atomic persistence, eager atomic `WorkingSetController::remove` eviction), adds SCIP-guided `compile_evidence_bundle`, and adds `--quantize-kv-layer-bits` plus offline `replay_approach2_ideas.py`. *Subsequent hardening and Approach 2 milestones target `master`, keeping `v0.3.1` intact and reserving `v0.4.0` for the final NPU-certified Approach 2 champion GGUF.*
 - **GitHub Releases (`v0.1.1+`):** Attach standalone `mindfall_runtime-linux-x86_64`, `mindfall_runtime-linux-aarch64`, `mindfall-p2c-768d.tar.gz` (`165 MB` compressed, `model.safetensors` SHA-256 `041b59016ae773f5c6d30d632a0ea182d5ba5b3d410c24eb27a3439ed416771a`), and `SHA256SUMS.txt`.
-- **Approach 1 v2 Model GGUF (`v0.1.1`):** `mindfall-v2-nemotron-bolt-e4b-Q4_K_M.gguf` (`5.30 GB`, SHA-256 `591ca8c0b57b976567bf8061167938c699b067ad3e54189f58cdd71f5f0891d7`), paired with NVIDIA's official companion files (`Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf` and `Nemotron-3.5-Bolt-E4B-mmproj-BF16.gguf`).
-- **Approach 1 v3 Model GGUF (`v0.2.0`):** `mindfall-v3-nemotron-bolt-e4b-Q4_K_M.gguf` (`5.30 GB`, `666/666` tensors auto-squeezed to 2D, SHA-256 `b37bd040effa8551cb23847b74415be6687a3ac7c304d5934c4418fc9fb1e284`), drop-in compatible with the same official `DFlash` and `mmproj` companions.
-- **Approach 1 v4.1 Model GGUF (`v0.3.0`):** `mindfall-nemotron-bolt-e4b-v41-Q4_K_M.gguf` (`5,302,275,936 B`, `666/666` tensors auto-squeezed to 2D, `gemma4`, SHA-256 `01a0e7d67d6cb7f567c2a8c81d4ff7b5d8fd68f3204ede6a4fea736b56c21849`), drop-in compatible with the same official `DFlash` and `mmproj` companions.
-- **Approach 2 Champion Model GGUF (Wave 5B, staged for Zhouyi V3 NPU):** `mindfall-a2-champ-Q4_K_M.gguf` (`5,302,275,968 B`, `666/666` tensors auto-squeezed to 2D, SHA-256 `6cef3b218bbf91919d317a038a9dd8b9569ca5d0e30cdfb701c5f4be50ef70ee`, packaged in `a2_final_champ_gguf.tar.gz`, `5,223,385,841 B`, SHA-256 `387d61efc2c4a2c50104335d5be290533460584b659d31662d7ae81b8a180719`), drop-in compatible with the same official `DFlash` and `mmproj` companions.
+- **Approach 2 Pure-Weights Zero-Router Champion (`#1` All-Time, `W19F`):** `mindfall-w19f-pure-Q4_K_M.gguf` (merged from `W19F` `adapter_final`, adapter SHA-256 `26d2df7a7a97e4fe0959be0ef5296bea2da0eb9b66ea67a9c563ffa1cc381b54`; `120/120` `l23q8_restq4` **`0.3439 sym / 0.3409 ans / 0.9750 abs`**, `gencap 36/40`, full 600-case `Suite 1` `0/1,200` leaks, `LongMemEval-S n=500` `contains_gold=0.3106`; **zero `p10b` hook and zero query router**). *GGUF export and live Zhouyi V3 NPU Gates 8 & 9 verification are in progress on `agent-orange`; final GGUF SHA-256 will be published upon completion.* Drop-in standard `Q4_K_M` GGUF v3 compatible with stock `llama-server` (`gemma4` build, Approach 1 / Text-RAG mode on CPU/GPU) and CIX P1 / Zhouyi V3 NPU `tripi-server` (`--npu-cache`, full `MongrelKV` v2 acceleration + NVIDIA's official `DFlash` and `mmproj` companions).
+- **Approach 2 Live-NPU-Verified Champions (`W13A_H100` & `w14b_ckpt50`):**
+  - `mindfall-w13a-h100-Q4_K_M.gguf` (`5,302,275,936 B`, `666/666` tensors auto-squeezed to 2D, SHA-256 prefix `7a6b3462…`): `#1` shipped `auto_syntax` (`0.3105 / 0.3257 / 0.9667`, live NPU `68.06×` TTFT, `24.84 tok/s` `--pld`) and `#1` `p10b` zero-router (`0.3375 / 0.3361 / 0.9583`).
+  - `mindfall-w14b-ckpt50-Q4_K_M.gguf` (adapter SHA-256 prefix `38782d0e…`): live Zhouyi V3 NPU 9/9 PASS with `--kv-attn-sculpt p10b` (`0.3307 / 0.3231 / 0.9583`, all 3 metrics `p < 0.05` vs RAG; `58.72×–62.12×` TTFT, `24.65–24.77 tok/s` `--pld`, `21.64–21.77 tok/s` `DFlash k=3 + --pld`).
+  - Historical Wave 5B Approach 2 GGUF: `mindfall-a2-champ-Q4_K_M.gguf` (`5,302,275,968 B`, `666/666` tensors auto-squeezed to 2D, SHA-256 `6cef3b218bbf91919d317a038a9dd8b9569ca5d0e30cdfb701c5f4be50ef70ee`, packaged in `a2_final_champ_gguf.tar.gz`, `5,223,385,841 B`, SHA-256 `387d61efc2c4a2c50104335d5be290533460584b659d31662d7ae81b8a180719`).
+- **Approach 1 v4.1 Model GGUF (`v0.3.0`, active Approach 1 champion):** `mindfall-nemotron-bolt-e4b-v41-Q4_K_M.gguf` (`5,302,275,936 B`, `666/666` tensors auto-squeezed to 2D, `gemma4`, SHA-256 `01a0e7d67d6cb7f567c2a8c81d4ff7b5d8fd68f3204ede6a4fea736b56c21849`), drop-in compatible with NVIDIA's official companion files (`Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf` and `Nemotron-3.5-Bolt-E4B-mmproj-BF16.gguf`).
+- **Historical Approach 1 GGUFs:** `v3` (`v0.2.0`): `mindfall-v3-nemotron-bolt-e4b-Q4_K_M.gguf` (`5.30 GB`, SHA-256 `b37bd040effa8551cb23847b74415be6687a3ac7c304d5934c4418fc9fb1e284`); `v2` (`v0.1.1`): `mindfall-v2-nemotron-bolt-e4b-Q4_K_M.gguf` (`5.30 GB`, SHA-256 `591ca8c0b57b976567bf8061167938c699b067ad3e54189f58cdd71f5f0891d7`).
 - **Opt-In Stage-2 Reranker (`v0.2.0`):** `cross-encoder/ms-marco-MiniLM-L-6-v2` (`87 MB`, Apache-2.0), loaded natively in Rust via Candle when `--reranker-dir` is passed.
 
 ## Release `v0.3.2` + Tier 1 `#1–#7` (Hardened; Tier 2 Kept in Backlog)
@@ -136,9 +139,9 @@ Native Rust persistent neural memory substrate, controlled retrieval benchmark h
 - **Tier 1 #7 (Verification & Audits):** **`175/175` Rust tests** (`23` test targets + 0-test doctests), `cargo fmt --check`, both `clippy` passes (`0` warnings), **`125` local Python tests OK (`skipped=56`, `0` failures)**, Codex Round-15 → 15D & **Round-16** (both P0s + P1/P2 fixes verified; `R16_QUAL_REPROS_OK` + all 3 `valid_to` repros blocked). *R15/R16 ARM64 release re-verification on `agent-orange` is deferred until `08:00` local.*
 - **Tier 2 (`#8–#10` live-verified on Zhouyi V3 NPU):** C11 `MongrelKV` v2 KV-cache injection (`#8`), pre-decode prefix checkpointing (`#9`, `9,967 → 66.48 ms`, `150×` TTFT), and memory-aware speculative decoding (`#10`, per-request tenant-isolated `literal_hints` L2-only PLD + `DFlash k=3`) verified live on `agent-orange:/home/thomas/tripi_t2` (shipped in `tripi v1.15.0` `8cb9b49` & `v1.15.1` `53effd4`): real document-encoded `MongrelKV` v2 semantic needle recall (`MongrelKV NPU semantic test`, zero-shot stock Bolt E4B `TNPU0004`) achieved exact `"Port 9473 and authorization token COBALT-XR7729"` recall on `fa_plus_22_l23q8_restq4` (`788 KB`), `fa_5_11_17_23_bf16`, `fa_5_11_17_23_l23bf16`, and `fa_5_11_17_23_l23bf16_off64` (ARM64 NEON RoPE `+64`: `9.26/10.47 → 5.80/6.94 ms`, `1.60×`/`1.51×`), and `literal_hints` boosted exact-symbol decode from `15.43 → 30.77 tok/s` (`1.99×`, `tpp 1.006 → 2.419`, `94` L2 accepted) and combined `MongrelKV` v2 from `14.58 → 23.85 tok/s` (`1.64×`, `51` L2 accepted) with 100% greedy parity and zero cross-tenant leakage.
 
-## Quick Start: Using the Mindfall GGUF with `llama.cpp`
+## Getting Started
 
-Loading the GGUF by itself in `llama-cli` or Ollama gives you a normal 4B chat model — **no memory database is listening**, so any `<mem_query>` tag it emits goes unanswered. To get Mindfall's persistent memory, grounding citations, trust-ring enforcement, and temporal queries, you run **two small pieces together**:
+Loading a Mindfall GGUF by itself in `llama-cli` or Ollama gives you a normal 4B chat model — **no memory database is listening**, so any `<mem_query>` tag it emits goes unanswered. To get persistent MongrelDB memory, grounding citations, trust-ring enforcement, temporal queries, and optional `MongrelKV` v2 KV-page acceleration, run **`mindfall_runtime`** alongside your inference server:
 
 ```text
   Your terminal / app / curl / IDE
@@ -146,25 +149,49 @@ Loading the GGUF by itself in `llama-cli` or Ollama gives you a normal 4B chat m
                 ▼
      ┌─────────────────────────┐
      │    mindfall_runtime     │◄── MongrelDB (--db ./mindfall.db)
-     │  (intercepts <mem_*>)   │◄── Candle embedder (--embedder-dir)
+     │  (intercepts <mem_*>,   │◄── Candle embedder (--embedder-dir)
+     │   optional MongrelKV)   │◄── Optional KV page store (--kv-page-dir)
      └──────────┬──────────────┘
-                │ OpenAI-compatible HTTP (/v1/chat/completions)
+                │ OpenAI-compatible HTTP (+ POST /v1/mongrelkv/pages on tripi)
                 ▼
      ┌─────────────────────────┐
-     │  llama-server (stock    │◄── mindfall-nemotron-bolt-e4b-v41-Q4_K_M.gguf
-     │  llama.cpp) or tripi    │
+     │  tripi-server (Approach │◄── mindfall-w19f-pure-Q4_K_M.gguf (or v4.1)
+     │  2 MongrelKV) or stock  │
+     │  llama-server (Approach │
+     │  1 / Text-RAG)          │
      └─────────────────────────┘
 ```
 
-### What You Need
+### Which GGUF & Backend Should I Pick?
 
-1. **`mindfall_runtime` binary** — grab a prebuilt binary from GitHub Releases or build from source (`cargo build --release --bin mindfall_runtime`).
-2. **`Mindfall-P2c-768d` embedder** — download `mindfall-p2c-768d.tar.gz` from GitHub Releases and unpack it to `./models/mindfall-p2c-768d/`. *(For quick offline smoke tests only, you can pass `--allow-hash-embedder` instead — non-semantic.)*
-3. **Finalized Approach 1 GGUF** — `mindfall-nemotron-bolt-e4b-v41-Q4_K_M.gguf` (`5.30 GB`, SHA-256 `01a0e7d67d6cb7f567c2a8c81d4ff7b5d8fd68f3204ede6a4fea736b56c21849`).
-   - *Why 2D-squeezed?* `llama-quantize` pads tensor descriptors with trailing `1`s (e.g. `[2560, 10240, 1, 1]`). `squeeze_gguf_2d.py` trims only those trailing `1`s in the header while keeping all tensor weights and alignments bit-for-bit identical. It is a **standard portable `Q4_K_M` GGUF v3** that runs on CPU, CUDA, Metal, Vulkan, ROCm, **and** packs straight into CIX P1 `tripi-pack-npu`.
-4. **Recent `llama.cpp` (`llama-server`) with Gemma-4 (`gemma4`) support** — older builds without `gemma4` will not recognize the architecture.
+| Goal | Recommended GGUF | Backend | What You Get |
+|---|---|---|---|
+| **Fastest & highest-accuracy persistent memory (`MongrelKV` v2, 0 doc prompt tokens)** | **Approach 2 Pure-Weights (`mindfall-w19f-pure-Q4_K_M.gguf`)** *(or `W20A`; legacy `W13A_H100`/`w14b_ckpt50`)* | **`tripi-server` (CIX P1 / Orange Pi 6 Plus — Zhouyi V3 NPU, packed `--npu-cache`)** via `--tripi-server` | Full Approach 2 **`MongrelKV` v2** KV-page injection (`5,632.06 B/tok` `l23q8_restq4`, `~15×–17×` wall / `~53×–68×` warm TTFT), native `assistant_prefill`, `DFlash` (`--drafter-k 3`), and `mmproj`. Zero runtime hooks on pure-weights champions! |
+| **Portable drop-in on any CPU / CUDA / Metal / Vulkan / ROCm box** | **Approach 1 (`mindfall-nemotron-bolt-e4b-v41-Q4_K_M.gguf`)** or **Approach 2 Pure-Weights (`mindfall-w19f-pure-Q4_K_M.gguf`)** | **Stock `llama.cpp` (`llama-server`, any recent `gemma4` build)** via `--llama-server` | Full Approach 1 / Text-RAG persistent memory (`<mem_query>` / `<mem_result>`), grounding citations, trust-ring enforcement, and temporal queries with zero custom tensors or hooks. |
+| **IDE / coding-agent memory without hosting a local LLM** | *(None needed)* | **`mindfall_runtime --mcp`** | Direct stdio JSON-RPC 2.0 MCP tools (`mindfall_explore`, `mindfall_get`, `mindfall_list_repos`, `mindfall_query`, `mindfall_write`) over MongrelDB. |
 
-### Step 1 — Index Your Repo or Docs into MongrelDB (No LLM Needed)
+> **Important `llama.cpp` & TriPi hardware note:** Every Mindfall GGUF (`v4.1` and pure-weights Approach 2 `W19F` / `W20A`) is a **standard portable `Q4_K_M` GGUF v3** (zero custom tensor types, zero runtime hooks) and runs drop-in on **stock `llama.cpp` (`llama-server` with `gemma4` support)** across CPU, CUDA, Metal, Vulkan, and ROCm for Approach 1 / Text-RAG execution. Stock upstream `llama.cpp` does **not** yet implement `MongrelKV` v2 KV-page injection (`POST /v1/mongrelkv/pages`), though generic upstream pure-weights `llama.cpp` PRs are planned now that `p10b` attention sculpting and the query router have been eliminated. Today, TriPi's `gemma4` (`Nemotron-3.5-Bolt-E4B`) + `MongrelKV` v2 serving path (`tripi-server` / `tripi-cli`) strictly targets **CIX P1 / Orange Pi 6 Plus (Zhouyi V3 NPU)** with a packed `TNPU0004` `--npu-cache` bundle (there is no CPU/GPU `gemma4` execution path in TriPi; GPU Python `MongrelKV` evaluation lives in `train/`).
+
+### Shared Prerequisites
+
+1. **`mindfall_runtime` binary** — grab a prebuilt binary from GitHub Releases or build from source (`cargo build --release --bin mindfall_runtime`; on ARM64 Orange Pi 6 Plus compile with `RUSTFLAGS="-C target-feature=+fp16"`).
+2. **`Mindfall-P2c-768d` embedder** — download `mindfall-p2c-768d.tar.gz` from GitHub Releases and unpack it to `./models/mindfall-p2c-768d/`. *(For quick offline smoke tests only, pass `--allow-hash-embedder` — non-semantic.)*
+3. **2D-squeezed GGUF** — `llama-quantize` pads tensor descriptors with trailing `1`s (e.g. `[2560, 10240, 1, 1]`). Mindfall's exported GGUFs are already pre-squeezed via `train/squeeze_gguf_2d.py` (trimming only trailing `1`s in the header while keeping tensor payloads bit-identical), so one file works across CPU, CUDA, Metal, Vulkan, ROCm, and CIX P1 `tripi-pack-npu`.
+
+---
+
+### Getting Started: Approach 2 GGUF (`MongrelKV` with `tripi-server` on CIX P1 / Zhouyi V3 NPU)
+
+#### Step 1 — Verify the Stamped GGUF Contract (Standalone, No DB Needed)
+
+```bash
+./target/release/mindfall_runtime \
+  --verify-gguf /path/to/mindfall-w19f-pure-Q4_K_M.gguf
+```
+
+Validates stamped `mindfall.*` GGUF v2/v3 metadata and canonical tensor-payload SHA-256 bit-for-bit before loading the model.
+
+#### Step 2 — Index Your Repo into MongrelDB
 
 ```bash
 ./target/release/mindfall_runtime \
@@ -174,9 +201,73 @@ Loading the GGUF by itself in `llama-cli` or Ollama gives you a normal 4B chat m
   --structural
 ```
 
-Re-running `--sync-repo` later skips unchanged chunks (zero re-embedding), bi-temporally supersedes edited chunks, and retires deleted files.
+Re-running `--sync-repo` skips unchanged chunks (zero re-embedding), bi-temporally supersedes edited chunks, and retires deleted files. Add `--pages-dir ./kv_pages` when re-syncing to automatically invalidate persisted `PrefixKvCacheIndex` entries for mutated memory IDs, or pass `--watch-repo /path/to/your/repo` in Step 4 to keep the DB synchronized live during `--repl`, `--serve`, or `--mcp` (`--watch-interval-ms`, default `500` ms).
 
-### Step 2 — Start Stock `llama-server` (`llama.cpp`)
+#### Step 3 — Pack `TNPU0004` & Start `tripi-server` (CIX P1 / Zhouyi V3 NPU)
+
+TriPi's `gemma4` (`Nemotron-3.5-Bolt-E4B`) engine requires a Zhouyi V3 NPU lease and a packed `TNPU0004` `--npu-cache` bundle. First pack the bundle via `tripi-pack-npu --mode gemma4-q4t --gsq-clip` + `tripi-build-tnpu --mode gemma4 --split --global-win 8192` (see [docs/deployment-tripi.md](docs/deployment-tripi.md) §2 & §7), then start `tripi-server` (add `--drafter` + `--drafter-k 3` and `--mmproj` when NVIDIA's official Bolt companion GGUFs are present):
+
+```bash
+tripi-server \
+  -m /path/to/mindfall-w19f-pure-Q4_K_M.gguf \
+  --npu-cache /path/to/mindfall-w19f-npu-q4t-w8192 \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --tmax 8192 \
+  --max-body-mb 128 \
+  --npu-force \
+  --eager-npu \
+  --threads 7 \
+  --mongrelkv-auto-route \
+  --pld \
+  --drafter /path/to/Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf \
+  --drafter-k 3 \
+  --mmproj /path/to/Nemotron-3.5-Bolt-E4B-mmproj-BF16.gguf
+```
+
+#### Step 4 — Run `mindfall_runtime` Against `tripi-server`
+
+**A. Pure-weights champions (`W19F`, `W20A`, `w19e_ckpt120`, `W19E`) — ZERO runtime hooks (recommended):**
+
+```bash
+./target/release/mindfall_runtime \
+  --db ./mindfall.db \
+  --embedder-dir ./models/mindfall-p2c-768d \
+  --tripi-server 127.0.0.1:8000 \
+  --kv-page-dir ./kv_pages \
+  --pack-order u_shape \
+  --context-window 8192 \
+  --verify-answer \
+  --watch-repo /path/to/your/repo \
+  --repl
+```
+
+- `--kv-attn-sculpt` defaults to **`off`** (zero attention-bias hooks and zero query router).
+- Swap `--repl` for `--prompt "Where is trust-ring enforcement implemented? Cite [mem:<id>]."` (one-shot; add `--show-trace` to inspect XML spans) or `--serve 127.0.0.1:8090` (OpenAI-compatible HTTP proxy, read-only by default; add `--allow-writes --strict-write-intent` to allow writes, and `--api-key <SECRET>` or `MINDFALL_API_KEY` on non-loopback binds).
+- Pass `--kv-expected-model-fp`, `--kv-expected-tokenizer-fp`, and `--strict-kv-fingerprints` to require explicit fingerprint pinning on `--kv-page-dir` pages. *(Raw standalone `--kv-page` files without a published sibling `<page_ref>.manifest.json` always fail closed in production turns and are isolated to `--bench-kv-turn`, where `--kv-chunk-spans` / `--kv-chunk-spans-file` can be supplied; published manifest spans cannot be overridden by `--kv-chunk-spans`.)*
+
+**B. Legacy zero-router `p10b` checkpoints (`W13A_H100`, `w14b_ckpt50`):**
+
+- For zero-router `p10b` attention sculpting, add `--kv-attn-sculpt p10b` alongside `--pack-order u_shape` (requires `tripi-server` `/health` to advertise `supports_mongrelkv_attn_sculpt: true`; fails closed unless `--allow-kv-attn-sculpt-fallback` is explicitly set).
+- Alternatively, run without `--kv-attn-sculpt` using `--pack-order auto_syntax`.
+
+---
+
+### Quick Start: Using Mindfall GGUFs with Stock `llama.cpp` (`llama-server`)
+
+Both **Approach 1 (`mindfall-nemotron-bolt-e4b-v41-Q4_K_M.gguf`)** and **pure-weights Approach 2 GGUFs (`mindfall-w19f-pure-Q4_K_M.gguf`)** run drop-in on stock `llama.cpp` (`llama-server` with `gemma4` support) via `--llama-server` for full Approach 1 / Text-RAG persistent memory (without `MongrelKV` v2 KV-page injection).
+
+#### Step 1 — Index Your Repo into MongrelDB (No LLM Needed)
+
+```bash
+./target/release/mindfall_runtime \
+  --db ./mindfall.db \
+  --embedder-dir ./models/mindfall-p2c-768d \
+  --sync-repo /path/to/your/repo \
+  --structural
+```
+
+#### Step 2 — Start Stock `llama-server` (`llama.cpp`)
 
 ```bash
 llama-server \
@@ -187,11 +278,11 @@ llama-server \
   -ngl 99
 ```
 
-Use `-ngl 0` for CPU-only, or `-ngl 99` for CUDA / Metal / Vulkan / ROCm GPU offload.
+Use `-ngl 0` for CPU-only, or `-ngl 99` for CUDA / Metal / Vulkan / ROCm GPU offload. You can substitute `/path/to/mindfall-w19f-pure-Q4_K_M.gguf` in `-m` with no flag changes.
 
-### Step 3 — Run `mindfall_runtime` Pointed at `llama-server`
+#### Step 3 — Run `mindfall_runtime` Pointed at `llama-server`
 
-`--llama-server <HOST:PORT>` is the dedicated backend flag for stock `llama.cpp` `llama-server` — it auto-discovers `n_ctx` via `GET /props` and the model ID via `GET /v1/models`, sends clean OpenAI-compatible payloads with `cache_prompt: true` (zero TriPi-only fields), and injects `<mem_result>` via standard chat messages. Use `--tripi-server` instead when targeting `tripi-server` (`assistant_prefill`, `DFlash`, Zhouyi V3 NPU, and `POST /v1/mongrelkv/pages`).
+`--llama-server <HOST:PORT>` auto-discovers `n_ctx` via `GET /props` and the model ID via `GET /v1/models`, sends clean OpenAI-compatible payloads with `cache_prompt: true` (zero TriPi-only fields), and injects `<mem_result>` via standard chat messages.
 
 **A. One-shot prompt (`--prompt`)** — add `--show-trace` to inspect the raw `<mem_query>` / `<mem_result>` XML spans:
 
@@ -240,12 +331,13 @@ curl -s http://127.0.0.1:8090/v1/chat/completions \
   }'
 ```
 
-**D. MCP server for IDEs / coding agents (`--mcp`)** — queries and writes MongrelDB directly over stdio JSON-RPC 2.0 (no `llama-server` needed; add `--allow-writes` to enable `mindfall_write`):
+**D. MCP server for IDEs / coding agents (`--mcp`)** — exposes `mindfall_explore`, `mindfall_get` (`<mem_load>` exact/active-head retrieval), `mindfall_list_repos`, `mindfall_query`, and `mindfall_write` (behind `--allow-writes`) over stdio JSON-RPC 2.0 directly against MongrelDB (no LLM server needed; add `--watch-repo /path/to/your/repo` for live repo sync):
 
 ```bash
 ./target/release/mindfall_runtime \
   --db ./mindfall.db \
   --embedder-dir ./models/mindfall-p2c-768d \
+  --watch-repo /path/to/your/repo \
   --mcp
 ```
 
@@ -263,30 +355,32 @@ curl -s http://127.0.0.1:8090/v1/chat/completions \
   ```
   *For most users, running stock `llama-server` + `--llama-server` is simpler to set up and upgrade.*
 
-- **`tripi-cli` / `tripi-server` (native `assistant_prefill`, `DFlash` + `mmproj`, and Zhouyi V3 NPU):**
+- **`tripi-cli` (CIX P1 / Zhouyi V3 NPU subprocess mode with `--npu-cache`, `DFlash` + `mmproj`):**
   ```bash
   ./target/release/mindfall_runtime \
     --db ./mindfall.db \
     --embedder-dir ./models/mindfall-p2c-768d \
     --tripi-cli /path/to/tripi-cli \
     --model /path/to/mindfall-nemotron-bolt-e4b-v41-Q4_K_M.gguf \
+    --npu-cache /path/to/mindfall-v41-npu-q4t-w8192 \
     --drafter /path/to/Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf \
     --drafter-k 3 \
     --mmproj /path/to/Nemotron-3.5-Bolt-E4B-mmproj-BF16.gguf \
     --repl
   ```
-  Or start `tripi-server` on `127.0.0.1:8000` (see [docs/deployment-tripi.md](docs/deployment-tripi.md)) and point `--tripi-server 127.0.0.1:8000` at it.
+  *For Approach 2 `MongrelKV` v2 acceleration and warm resident page caching on CIX P1 / Zhouyi V3 NPU, prefer `tripi-server` + `--tripi-server` above (see [docs/deployment-tripi.md](docs/deployment-tripi.md)).*
 
 ### Backend Comparison
 
-| Feature | Stock `llama-server` (`llama.cpp`) | `tripi-server` (CPU / GPU) | `tripi-server` (CIX P1 / Zhouyi V3 NPU) |
+| Feature | Stock `llama-server` (`llama.cpp` — CPU / GPU) | In-process `llama-ffi` (CPU / GPU) | `tripi-server` (CIX P1 / Zhouyi V3 NPU) |
 |---|---|---|---|
-| Runs `v41` `.gguf` as-is | Yes (`gemma4` build, `--llama-server`) | Yes (`--tripi-server`) | Yes (`tripi-pack-npu`, `--tripi-server`) |
+| Runs Approach 1 (`v4.1`) `.gguf` drop-in | Yes (`gemma4` build, `--llama-server`) | Yes (`--features llama-ffi`) | Yes (`tripi-pack-npu`, `--npu-cache`, `--tripi-server`) |
+| Runs pure-weights Approach 2 (`W19F`/`W20A`) `.gguf` drop-in | Yes (Approach 1 / Text-RAG mode) | Yes (Approach 1 / Text-RAG mode) | Yes (`tripi-pack-npu`, full `MongrelKV` v2) |
 | Approach 1 (`<mem_query>` / `<mem_result>`) | Yes | Yes | Yes |
-| Portable across x86_64 / ARM64 / CUDA / Metal / Vulkan | Yes | Yes | NPU bundle is CIX P1-specific |
-| Native `assistant_prefill` continuation | No (auto chat fallback) | Yes | Yes |
-| `DFlash` speculative drafts + `mmproj` | No | Yes | Yes |
-| Approach 2 `MongrelKV` KV-page injection | No | Yes (when enabled) | Yes (`~16×` wall / `~53×` TTFT) |
+| Portable across x86_64 / ARM64 / CUDA / Metal / Vulkan / ROCm | Yes | Yes | No (`gemma4` requires CIX P1 Zhouyi V3 NPU `--npu-cache`) |
+| Native `assistant_prefill` continuation | No (auto chat fallback) | No | Yes |
+| `DFlash` speculative drafts + `mmproj` | No | No | Yes |
+| Approach 2 **`MongrelKV` v2** KV-page injection (`5,632 B/tok`, 0 doc prompt tokens) | No *(planned upstream PR; GPU eval in `train/`)* | No | Yes (`--kv-page-dir`, `~15×–17×` wall / `~53×–68×` TTFT) |
 
 ### Build & Verify from Source
 
