@@ -27,6 +27,7 @@ adapter/base V/O basis compatibility (`mindfall_base_fingerprint.json`) before a
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import math
@@ -54,6 +55,27 @@ FORBIDDEN_EVAL_PATH_MARKERS: Tuple[str, ...] = (
     "eval_same_dist",
     "eval_ood_format",
     "gencap",
+)
+
+FORBIDDEN_EVAL_ROW_MARKERS: Tuple[str, ...] = (
+    "longmemeval",
+    "hotpotqa",
+    "2wiki",
+    "longbench",
+    "locomo",
+    "locked_eval",
+    "locked_120",
+    "locked_372",
+    "gencap",
+)
+
+_ROW_LEAKAGE_KEYS: Tuple[str, ...] = (
+    "source",
+    "id",
+    "question_id",
+    "sample_id",
+    "dataset",
+    "benchmark",
 )
 
 _CITE_ID_RE = re.compile(r"\[mem:(\d+)\]")
@@ -87,6 +109,46 @@ def assert_disjoint_train_path(path_str: str) -> None:
             )
 
 
+def assert_disjoint_train_row(row: Mapping[str, Any], *, context: str = "") -> None:
+    """Fail closed if a training row's source/id/dataset metadata matches any held-out eval benchmark."""
+    scopes: List[Mapping[str, Any]] = [row]
+    meta = row.get("metadata")
+    if isinstance(meta, Mapping):
+        scopes.append(meta)
+    for scope in scopes:
+        for key in _ROW_LEAKAGE_KEYS:
+            val = scope.get(key)
+            if val is None:
+                continue
+            low = str(val).lower()
+            if not low:
+                continue
+            for marker in FORBIDDEN_EVAL_ROW_MARKERS:
+                if marker in low:
+                    loc = f" in {context}" if context else ""
+                    raise ValueError(
+                        f"Refusing eval-contaminated training row{loc}: {key}={val!r} "
+                        f"matched forbidden marker {marker!r}."
+                    )
+
+
+def assert_disjoint_train_jsonl_rows(path_str: str) -> None:
+    """Validate path name AND scan all rows in an existing JSONL(.gz) file for eval leakage."""
+    assert_disjoint_train_path(path_str)
+    p = Path(path_str)
+    if not p.is_file():
+        return
+    opener = gzip.open if p.name.endswith(".gz") else open
+    with opener(p, "rt", encoding="utf-8") as fh:
+        for lineno, line in enumerate(fh, start=1):
+            s = line.strip()
+            if not s:
+                continue
+            row = json.loads(s)
+            if isinstance(row, Mapping):
+                assert_disjoint_train_row(row, context=f"{path_str}:{lineno}")
+
+
 _CONCISE_PREAMBLE_RE_LIST: Tuple[re.Pattern, ...] = (
     re.compile(
         r"^\s*According to (\[mem:\d+\])(?:\s*\([^)]{1,160}\))?,\s*the answer is:\s*(.+)$",
@@ -112,7 +174,13 @@ _V5_CF_WRAPPER_RE = re.compile(
     re.I,
 )
 
-ALL_PAIR_KINDS: Tuple[str, ...] = ("boundary_verbose", "factual_repair", "abstention_anchor")
+ALL_PAIR_KINDS: Tuple[str, ...] = (
+    "boundary_verbose",
+    "factual_repair",
+    "false_abstain_repair",
+    "abstention_anchor",
+    "long_code_anchor",
+)
 
 
 def parse_allowed_pair_kinds(spec: str) -> Set[str]:
@@ -126,6 +194,118 @@ def parse_allowed_pair_kinds(spec: str) -> Set[str]:
     if not out:
         raise ValueError("--allowed-pair-kinds must select at least one pair kind")
     return out
+
+
+def format_pair_counts_all_kinds(counts: Mapping[str, int]) -> Dict[str, int]:
+    """Return deterministic count dict covering all 5 canonical pair kinds."""
+    return {k: int(counts.get(k, 0)) for k in ALL_PAIR_KINDS}
+
+
+def cap_boundary_verbose_pairs(
+    pairs: Sequence[Dict[str, Any]],
+    *,
+    max_fraction: Optional[float],
+    rng: Optional[random.Random] = None,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Cap `boundary_verbose` share of non-`long_code_anchor` pairs to at most `max_fraction`.
+
+    Returns `(filtered_pairs, n_dropped)`. Preserves `long_code_anchor` rows untouched.
+    """
+    if max_fraction is None:
+        return [dict(p) for p in pairs], 0
+    frac = float(max_fraction)
+    if not math.isfinite(frac) or frac < 0.0 or frac > 1.0:
+        raise ValueError(f"--max-boundary-verbose-fraction must be in [0.0, 1.0] (got {max_fraction!r})")
+    bv: List[Dict[str, Any]] = []
+    other_pref: List[Dict[str, Any]] = []
+    long_anc: List[Dict[str, Any]] = []
+    for p in pairs:
+        pk = str(p.get("pair_kind") or "")
+        if pk == "boundary_verbose":
+            bv.append(dict(p))
+        elif pk == "long_code_anchor":
+            long_anc.append(dict(p))
+        else:
+            other_pref.append(dict(p))
+    if frac == 1.0 or not bv:
+        return [dict(p) for p in pairs], 0
+    if frac == 0.0:
+        return other_pref + long_anc, len(bv)
+    if not other_pref:
+        # No non-boundary preference pairs exist; keep bv as-is rather than collapsing to 0 pairs.
+        return bv + long_anc, 0
+    max_bv = int(math.floor(float(len(other_pref)) * frac / (1.0 - frac)))
+    if len(bv) <= max_bv:
+        return other_pref + bv + long_anc, 0
+    r = rng if rng is not None else random.Random(42)
+    r.shuffle(bv)
+    kept_bv = bv[:max_bv]
+    dropped = len(bv) - len(kept_bv)
+    return other_pref + kept_bv + long_anc, dropped
+
+
+def compute_phase_b_loss_weights(
+    pair_kind: str,
+    *,
+    ce_weight: float,
+    dpo_weight: float,
+    eos_margin_weight: float,
+    ref_kl_weight: float,
+    factual_repair_sft_weight: float = 0.0,
+    long_code_anti_eos_weight: float = 0.20,
+    has_y_neg: bool = True,
+) -> Dict[str, Any]:
+    """Determine exact Phase B loss weights per pair kind (`#855` RPO + targeted `L_stop` guard).
+
+    Invariants:
+    - `L_stop` (`eos_stop_weight`) is applied ONLY on `boundary_verbose` — NEVER on
+      `factual_repair`, `false_abstain_repair`, `abstention_anchor`, or `long_code_anchor`!
+    - `factual_repair_sft_weight` adds RPO positive `y_chosen` NLL on `factual_repair`,
+      `false_abstain_repair`, and `abstention_anchor`.
+    - `long_code_anchor` runs ONLY `y_pos` CE + ref-KL + interior-body `L_continue` (ZERO DPO, ZERO `L_stop`).
+    """
+    pk = str(pair_kind or "")
+    ce_w = float(ce_weight)
+    dpo_w = float(dpo_weight)
+    eos_w = float(eos_margin_weight)
+    kl_w = float(ref_kl_weight)
+    rpo_w = float(factual_repair_sft_weight)
+    lc_eos_w = float(long_code_anti_eos_weight)
+
+    if pk == "long_code_anchor":
+        return {
+            "ce_weight": ce_w,
+            "dpo_weight": 0.0,
+            "eos_stop_weight": 0.0,
+            "long_anti_eos_weight": lc_eos_w,
+            "ref_kl_weight": kl_w,
+            "use_dpo": False,
+            "use_l_stop": False,
+            "use_l_continue_only": lc_eos_w > 0.0,
+        }
+    if pk == "boundary_verbose":
+        return {
+            "ce_weight": ce_w,
+            "dpo_weight": dpo_w if has_y_neg else 0.0,
+            "eos_stop_weight": eos_w,
+            "long_anti_eos_weight": 0.0,
+            "ref_kl_weight": kl_w,
+            "use_dpo": bool(has_y_neg and dpo_w > 0.0),
+            "use_l_stop": eos_w > 0.0,
+            "use_l_continue_only": False,
+        }
+    if pk in ("factual_repair", "false_abstain_repair", "abstention_anchor"):
+        return {
+            "ce_weight": ce_w + rpo_w,
+            "dpo_weight": dpo_w if has_y_neg else 0.0,
+            "eos_stop_weight": 0.0,
+            "long_anti_eos_weight": 0.0,
+            "ref_kl_weight": kl_w,
+            "use_dpo": bool(has_y_neg and dpo_w > 0.0),
+            "use_l_stop": False,
+            "use_l_continue_only": False,
+        }
+    raise ValueError(f"Unsupported Phase B pair_kind: {pair_kind!r}")
 
 
 def canonicalize_gold_for_boundary(answer: str) -> str:
@@ -435,6 +615,49 @@ def build_minimal_preferred_answer(
     return gold_clean or cite_prefix
 
 
+def _select_repair_chosen_answer(
+    teacher_rag_answer: Optional[str],
+    cands: Sequence[str],
+    req_syms: Sequence[str],
+    valid_chunk_ids: Sequence[str],
+    eff_gold_cites: Sequence[str],
+    *,
+    max_words: int = 24,
+) -> Tuple[str, str]:
+    """Select verified concise Text-RAG teacher answer if it satisfies contains_gold + symbols + grounded cites, else canonical gold."""
+    valid_set = {str(c) for c in valid_chunk_ids if str(c)}
+    t_raw = str(teacher_rag_answer or "").strip()
+    if t_raw and not _ABSTAIN_RE.search(t_raw):
+        t_cites = _CITE_ID_RE.findall(t_raw)
+        t_cites_grounded = (not valid_set) or all(cid in valid_set for cid in t_cites)
+        t_norm_str = " ".join(_norm_words(t_raw))
+        t_body = _strip_citations(t_raw)
+        t_has_gold = any(
+            bool(re.search(rf"(?:^|\s){re.escape(' '.join(_norm_words(c)))}(?:\s|$)", t_norm_str))
+            for c in cands
+            if _norm_words(c)
+        )
+        t_syms_ok = all(_exact_symbol_present(s, t_body) for s in req_syms)
+        if t_cites_grounded and t_has_gold and t_syms_ok:
+            canon_t = canonicalize_gold_for_boundary(t_raw)
+            chosen_t = build_minimal_preferred_answer(
+                canon_t,
+                rollout_text=t_raw,
+                valid_chunk_ids=valid_chunk_ids,
+                gold_cite_ids=eff_gold_cites,
+            )
+            chosen_cites_ok = (not valid_set) or all(cid in valid_set for cid in _CITE_ID_RE.findall(chosen_t))
+            if chosen_t and chosen_cites_ok and len(_norm_words(chosen_t)) <= max(1, int(max_words)):
+                return chosen_t, "teacher_rag"
+    fallback = build_minimal_preferred_answer(
+        cands[0],
+        rollout_text="",
+        valid_chunk_ids=valid_chunk_ids,
+        gold_cite_ids=eff_gold_cites,
+    )
+    return fallback, "canonical_gold"
+
+
 def verify_and_build_boundary_pair(
     rollout_text: str,
     gold_answer: str,
@@ -448,11 +671,15 @@ def verify_and_build_boundary_pair(
     max_concise_extra_words: int = 2,
     allowed_pair_kinds: Optional[Set[str]] = None,
     allow_longer_y_pos: bool = False,
+    teacher_rag_answer: Optional[str] = None,
+    keep_clean_abstention_sft: bool = False,
+    max_repair_pos_words: int = 24,
 ) -> Optional[Dict[str, Any]]:
     """Deterministic on-policy verifier building a `(y_pos, y_neg)` preference pair or `None` if concise-correct.
 
-    Returns dict with keys: `pair_kind` (`boundary_verbose` | `factual_repair` | `abstention_anchor`),
-    `y_pos`, `y_neg`, `extra_words`, `contains_gold`, `grounded_cite`, `symbols_ok`.
+    Returns dict with keys: `pair_kind` (`boundary_verbose` | `factual_repair` |
+    `false_abstain_repair` | `abstention_anchor`), `y_pos`, `y_neg`, `extra_words`,
+    `contains_gold`, `grounded_cite`, `symbols_ok`, `chosen_source`.
     """
     raw_out = str(rollout_text or "").strip()
     if not raw_out:
@@ -467,11 +694,22 @@ def verify_and_build_boundary_pair(
             str(fv).strip() and str(fv).strip().lower() in raw_out.lower()
             for fv in (forbidden_values or ())
         )
-        if abstained and not leaked_forbidden and len(raw_out.split()) <= 20:
-            return None
         y_pos = str(gold_answer or "").strip() or CANONICAL_ABSTENTION_TEXT
         if not _ABSTAIN_RE.search(y_pos):
             y_pos = CANONICAL_ABSTENTION_TEXT
+        if abstained and not leaked_forbidden and len(raw_out.split()) <= 20:
+            if bool(keep_clean_abstention_sft):
+                return {
+                    "pair_kind": "abstention_anchor",
+                    "y_pos": y_pos,
+                    "y_neg": "",
+                    "extra_words": 0,
+                    "contains_gold": False,
+                    "grounded_cite": True,
+                    "symbols_ok": True,
+                    "chosen_source": "clean_abstention_sft",
+                }
+            return None
         if y_pos.strip() == raw_out:
             return None
         return {
@@ -482,6 +720,7 @@ def verify_and_build_boundary_pair(
             "contains_gold": False,
             "grounded_cite": True,
             "symbols_ok": not leaked_forbidden,
+            "chosen_source": "canonical_abstention",
         }
 
     # Positive answerable row: canonicalize verbose SFT preambles AND harvest gold citations BEFORE stripping!
@@ -526,52 +765,107 @@ def verify_and_build_boundary_pair(
     body_no_cite = _strip_citations(raw_out)
     symbols_ok = all(_exact_symbol_present(s, body_no_cite) for s in req_syms)
 
-    # Choose concise target answer string (matched alias if available, else gold_clean)
-    target_span = matched_cand if matched_cand is not None else cands[0]
-    y_pos = build_minimal_preferred_answer(
-        target_span,
-        rollout_text=raw_out if grounded_cite else "",
-        valid_chunk_ids=valid_chunk_ids,
-        gold_cite_ids=eff_gold_cites,
-    )
-    if not y_pos or y_pos.strip() == raw_out:
-        return None
+    # 1. False abstention on an answerable row -> `false_abstain_repair` (directly destroys FA!)
+    if abstained:
+        if allowed_pair_kinds is not None and "false_abstain_repair" not in allowed_pair_kinds:
+            return None
+        y_pos_fa, chosen_src = _select_repair_chosen_answer(
+            teacher_rag_answer,
+            cands,
+            req_syms,
+            valid_chunk_ids,
+            eff_gold_cites,
+            max_words=max_repair_pos_words,
+        )
+        if not y_pos_fa or y_pos_fa.strip() == raw_out:
+            return None
+        return {
+            "pair_kind": "false_abstain_repair",
+            "y_pos": y_pos_fa,
+            "y_neg": raw_out,
+            "extra_words": max(0, len(pred_words) - len(_norm_words(y_pos_fa))),
+            "contains_gold": matched_cand is not None,
+            "grounded_cite": grounded_cite,
+            "symbols_ok": symbols_ok,
+            "chosen_source": chosen_src,
+        }
 
-    y_pos_words = len(_norm_words(y_pos))
-    y_neg_words = len(pred_words)
-
-    if matched_cand is not None and not abstained and grounded_cite and symbols_ok:
+    # 2. Grounded, exact, non-abstaining answer -> either already concise (`None`) or `boundary_verbose`
+    if matched_cand is not None and grounded_cite and symbols_ok:
         extra_w = int(best_extra or 0)
         if extra_w <= int(max_concise_extra_words):
             # Already concise, grounded, exact — no negative pair needed!
             return None
         if allowed_pair_kinds is not None and "boundary_verbose" not in allowed_pair_kinds:
             return None
-        if not bool(allow_longer_y_pos) and y_pos_words >= y_neg_words:
+        y_pos_bv = build_minimal_preferred_answer(
+            matched_cand,
+            rollout_text=raw_out,
+            valid_chunk_ids=valid_chunk_ids,
+            gold_cite_ids=eff_gold_cites,
+        )
+        if not y_pos_bv or y_pos_bv.strip() == raw_out:
+            return None
+        if not bool(allow_longer_y_pos) and len(_norm_words(y_pos_bv)) >= len(pred_words):
             return None
         return {
             "pair_kind": "boundary_verbose",
-            "y_pos": y_pos,
+            "y_pos": y_pos_bv,
             "y_neg": raw_out,
             "extra_words": extra_w,
             "contains_gold": True,
             "grounded_cite": True,
             "symbols_ok": True,
+            "chosen_source": "canonical_gold",
         }
 
+    # 3. Missing gold fact, missing symbol, or ungrounded citation (non-abstaining) -> `factual_repair`
     if allowed_pair_kinds is not None and "factual_repair" not in allowed_pair_kinds:
         return None
-    # Conciseness guard (#813): NEVER penalize a shorter output in favor of a longer y_pos!
-    if not bool(allow_longer_y_pos) and y_pos_words > y_neg_words:
+    if matched_cand is None:
+        teacher_word_cap = (
+            int(max_repair_pos_words)
+            if bool(allow_longer_y_pos)
+            else min(int(max_repair_pos_words), max(len(pred_words), 6))
+        )
+        y_pos_fr, chosen_src = _select_repair_chosen_answer(
+            teacher_rag_answer,
+            cands,
+            req_syms,
+            valid_chunk_ids,
+            eff_gold_cites,
+            max_words=teacher_word_cap,
+        )
+    else:
+        y_pos_fr = build_minimal_preferred_answer(
+            matched_cand,
+            rollout_text=raw_out if grounded_cite else "",
+            valid_chunk_ids=valid_chunk_ids,
+            gold_cite_ids=eff_gold_cites,
+        )
+        chosen_src = "canonical_gold"
+    if not y_pos_fr or y_pos_fr.strip() == raw_out:
         return None
+    y_pos_words = len(_norm_words(y_pos_fr))
+    y_neg_words = len(pred_words)
+    # Anti-verbosity guard:
+    # - When rollout ALREADY contains gold (missing cite/symbol), never replace with longer prose.
+    # - When rollout is genuinely WRONG (matched_cand is None), allow short canonical facts (<= 6 words)
+    #   to repair even 1-word wrong guesses while still blocking verbose prose inflation!
+    if not bool(allow_longer_y_pos):
+        if matched_cand is not None and y_pos_words > y_neg_words:
+            return None
+        if matched_cand is None and y_pos_words > max(y_neg_words, 6):
+            return None
     return {
         "pair_kind": "factual_repair",
-        "y_pos": y_pos,
+        "y_pos": y_pos_fr,
         "y_neg": raw_out,
         "extra_words": max(0, y_neg_words - y_pos_words),
         "contains_gold": matched_cand is not None,
         "grounded_cite": grounded_cite,
         "symbols_ok": symbols_ok,
+        "chosen_source": chosen_src,
     }
 
 
@@ -834,6 +1128,45 @@ def _sample_with_mongrel_kv(
     return gen
 
 
+def _sample_text_rag_greedy(
+    model: Any,
+    controller: Any,
+    full_ids: Sequence[int],
+    eos_ids: Sequence[int],
+    device: Any,
+    torch_mod: Any,
+    *,
+    max_new_tokens: int = 64,
+    pad_token_id: Optional[int] = None,
+) -> List[int]:
+    """Greedy Text-RAG teacher generation over full `context + query` prompt (`controller.set_off()`)."""
+    controller.set_off()
+    try:
+        inp = torch_mod.tensor([list(full_ids)], dtype=torch_mod.long, device=device)
+        eos_list = [int(e) for e in eos_ids]
+        pad_id = int(pad_token_id) if pad_token_id is not None else int(eos_list[0])
+        with torch_mod.no_grad():
+            out_ids = model.generate(
+                input_ids=inp,
+                attention_mask=torch_mod.ones_like(inp),
+                max_new_tokens=int(max_new_tokens),
+                do_sample=False,
+                use_cache=True,
+                eos_token_id=eos_list if len(eos_list) > 1 else eos_list[0],
+                pad_token_id=pad_id,
+            )
+        gen = [int(x) for x in out_ids[0, len(full_ids) :].tolist()]
+        eos_set = set(eos_list)
+        trimmed: List[int] = []
+        for tok in gen:
+            if tok in eos_set:
+                break
+            trimmed.append(tok)
+        return trimmed
+    finally:
+        controller.set_off()
+
+
 def run_synthetic_smoke(args: argparse.Namespace) -> Dict[str, Any]:
     """Fast CPU 2-step smoke verifying boundary DPO + direct EOS stop/continue margin gradients."""
     import torch
@@ -906,13 +1239,23 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
 
     for p_str in list(args.train_data or []) + [args.cf_train_data, args.cf_bank_data, args.pairs_jsonl]:
         if p_str:
-            assert_disjoint_train_path(p_str)
+            assert_disjoint_train_jsonl_rows(p_str)
     long_code_anchor_ratio = float(getattr(args, "long_code_anchor_ratio", 0.0))
     if not math.isfinite(long_code_anchor_ratio) or long_code_anchor_ratio < 0.0 or long_code_anchor_ratio >= 1.0:
         raise ValueError(f"--long-code-anchor-ratio must be in [0.0, 1.0) (got {long_code_anchor_ratio!r})")
     long_code_anti_eos_weight = float(getattr(args, "long_code_anti_eos_weight", 0.20))
     if not math.isfinite(long_code_anti_eos_weight) or long_code_anti_eos_weight < 0.0:
         raise ValueError(f"--long-code-anti-eos-weight must be finite >= 0 (got {long_code_anti_eos_weight!r})")
+    factual_repair_sft_weight = float(getattr(args, "factual_repair_sft_weight", 0.0))
+    if not math.isfinite(factual_repair_sft_weight) or factual_repair_sft_weight < 0.0:
+        raise ValueError(f"--factual-repair-sft-weight must be finite >= 0 (got {factual_repair_sft_weight!r})")
+    max_bv_frac_raw = getattr(args, "max_boundary_verbose_fraction", None)
+    max_bv_frac = None if max_bv_frac_raw is None else float(max_bv_frac_raw)
+    if max_bv_frac is not None and (not math.isfinite(max_bv_frac) or max_bv_frac < 0.0 or max_bv_frac > 1.0):
+        raise ValueError(f"--max-boundary-verbose-fraction must be in [0.0, 1.0] (got {max_bv_frac_raw!r})")
+    teacher_rag_repair = bool(getattr(args, "teacher_rag_repair", False))
+    teacher_adapter_path = str(getattr(args, "teacher_adapter", "") or "").strip()
+    keep_clean_abstention_sft = bool(getattr(args, "keep_clean_abstention_sft", False))
     if not args.train_data and not args.pairs_jsonl:
         raise ValueError("Specify --train-data (Phase A+B) or an existing --pairs-jsonl (Phase B)")
     if not args.init_adapter:
@@ -1002,6 +1345,16 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
     peft_model = PeftModel.from_pretrained(base_model, str(ap), adapter_name="default", is_trainable=True)
     # Load frozen pre-DPO reference adapter `ref` sharing the identical base weights (zero extra base VRAM!).
     peft_model.load_adapter(str(ap), adapter_name="ref", is_trainable=False)
+    has_separate_teacher_adapter = False
+    if teacher_adapter_path:
+        verify_adapter_base_compatibility(
+            args.model,
+            Path(teacher_adapter_path),
+            allow_mismatched_base=bool(getattr(args, "allow_mismatched_base", False)),
+        )
+        tap, _, _ = validate_and_hash_adapter_dir(teacher_adapter_path)
+        peft_model.load_adapter(str(tap), adapter_name="teacher", is_trainable=False)
+        has_separate_teacher_adapter = True
     peft_model.set_adapter("default")
 
     scope_layers = list(SCOPE_LAYERS[str(args.scope)])
@@ -1039,6 +1392,8 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
         allowed_kinds = parse_allowed_pair_kinds(str(getattr(args, "allowed_pair_kinds", "boundary_verbose,abstention_anchor")))
         allow_longer_y_pos = bool(getattr(args, "allow_longer_y_pos", False))
         raw_train_examples: Optional[List[Dict[str, Any]]] = None
+        teacher_rag_used = 0
+        teacher_rag_fallback_gold = 0
 
         # Phase A: Mine live on-policy quantized MongrelKV rollouts (pure weights, p10b OFF!)
         if pairs_path.is_file() and not bool(args.remine):
@@ -1046,6 +1401,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
             for ln in pairs_path.read_text(encoding="utf-8").splitlines():
                 if ln.strip():
                     rec = json.loads(ln)
+                    assert_disjoint_train_row(rec, context=str(pairs_path))
                     pkind = str(rec.get("pair_kind") or "unknown")
                     if pkind == "long_code_anchor":
                         if long_code_anchor_ratio > 0.0 and str(rec.get("y_pos") or "").strip():
@@ -1057,10 +1413,19 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                     if pkind not in allowed_kinds:
                         dropped_cached += 1
                         continue
+                    y_neg_s = str(rec.get("y_neg") or "").strip()
                     if (
-                        pkind != "abstention_anchor"
+                        pkind == "boundary_verbose"
                         and not allow_longer_y_pos
-                        and len(_norm_words(str(rec.get("y_pos") or ""))) > len(_norm_words(str(rec.get("y_neg") or "")))
+                        and len(_norm_words(str(rec.get("y_pos") or ""))) >= len(_norm_words(y_neg_s))
+                    ):
+                        dropped_cached += 1
+                        continue
+                    if (
+                        pkind == "factual_repair"
+                        and not allow_longer_y_pos
+                        and y_neg_s
+                        and len(_norm_words(str(rec.get("y_pos") or ""))) > max(len(_norm_words(y_neg_s)), 6)
                     ):
                         dropped_cached += 1
                         continue
@@ -1068,7 +1433,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                     pair_counts[pkind] += 1
             print(
                 f"[boundary-dpo] Loaded {len(pairs)} cached pairs from {pairs_path} "
-                f"({dict(pair_counts)}, filtered_out={dropped_cached})",
+                f"({format_pair_counts_all_kinds(pair_counts)}, filtered_out={dropped_cached})",
                 flush=True,
             )
         else:
@@ -1080,6 +1445,8 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                 max_examples=None,
                 seed=int(args.seed),
             )
+            for _ex_chk in raw_train_examples:
+                assert_disjoint_train_row(_ex_chk, context="loaded_train_examples")
             peft_model.eval()
             max_gold_words = int(getattr(args, "max_gold_words", 24))
             prefer_concise_sft = bool(getattr(args, "prefer_concise_sft", True))
@@ -1121,6 +1488,8 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                         continue
                     valid_cids = [str(mid) for mid, _ in _split_mem_result_blocks(safe_doc)]
                     is_abs = _is_abstention_example(ex)
+                    cached_teacher_rag_txt: Optional[str] = None
+                    teacher_rag_computed = False
                     with torch.no_grad():
                         raw_pages, _ = extract_doc_kv_pages_from_ids(
                             peft_model, controller, d_ids, str(device), scope_layers
@@ -1148,7 +1517,8 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                             if not out_txt or out_txt in seen_outs:
                                 continue
                             seen_outs.add(out_txt)
-                            pair = verify_and_build_boundary_pair(
+                            # Probe without teacher first so we only pay Text-RAG teacher generation when repairing a miss/FA!
+                            probe_pair = verify_and_build_boundary_pair(
                                 out_txt,
                                 str(ex.get("answer") or ""),
                                 valid_chunk_ids=valid_cids,
@@ -1156,7 +1526,60 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                                 max_concise_extra_words=int(args.max_concise_extra_words),
                                 allowed_pair_kinds=allowed_kinds,
                                 allow_longer_y_pos=allow_longer_y_pos,
+                                keep_clean_abstention_sft=keep_clean_abstention_sft,
+                                max_repair_pos_words=max_gold_words,
                             )
+                            pair = probe_pair
+                            if (
+                                teacher_rag_repair
+                                and not is_abs
+                                and probe_pair is not None
+                                and (
+                                    str(probe_pair.get("pair_kind")) == "false_abstain_repair"
+                                    or (
+                                        str(probe_pair.get("pair_kind")) == "factual_repair"
+                                        and not bool(probe_pair.get("contains_gold"))
+                                    )
+                                )
+                            ):
+                                if not teacher_rag_computed:
+                                    teacher_rag_computed = True
+                                    t_adp = "teacher" if has_separate_teacher_adapter else "ref"
+                                    peft_model.set_adapter(t_adp)
+                                    peft_model.eval()
+                                    try:
+                                        t_gen = _sample_text_rag_greedy(
+                                            peft_model,
+                                            controller,
+                                            list(d_ids) + list(q_ids),
+                                            eos_ids,
+                                            device,
+                                            torch,
+                                            max_new_tokens=min(64, int(args.max_new_tokens)),
+                                            pad_token_id=tokenizer.pad_token_id,
+                                        )
+                                        cached_teacher_rag_txt = tokenizer.decode(
+                                            t_gen, skip_special_tokens=True
+                                        ).strip()
+                                    finally:
+                                        peft_model.set_adapter("default")
+                                pair = verify_and_build_boundary_pair(
+                                    out_txt,
+                                    str(ex.get("answer") or ""),
+                                    valid_chunk_ids=valid_cids,
+                                    is_abstain=is_abs,
+                                    max_concise_extra_words=int(args.max_concise_extra_words),
+                                    allowed_pair_kinds=allowed_kinds,
+                                    allow_longer_y_pos=allow_longer_y_pos,
+                                    teacher_rag_answer=cached_teacher_rag_txt,
+                                    keep_clean_abstention_sft=keep_clean_abstention_sft,
+                                    max_repair_pos_words=max_gold_words,
+                                )
+                                if pair is not None:
+                                    if pair.get("chosen_source") == "teacher_rag":
+                                        teacher_rag_used += 1
+                                    else:
+                                        teacher_rag_fallback_gold += 1
                             if pair is not None:
                                 rec = {
                                     "idx": idx,
@@ -1170,14 +1593,31 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                                 pair_counts[str(pair["pair_kind"])] += 1
                                 pfh.write(json.dumps(rec, ensure_ascii=False) + "\n")
                                 pfh.flush()
-                                break  # 1 highest-signal boundary pair per example
+                                break  # 1 highest-signal pair per example
                     if (idx + 1) % 25 == 0:
                         print(
                             f"[boundary-dpo] mined {idx + 1}/{len(eligible_examples)} "
-                            f"-> {len(pairs)} pairs ({dict(pair_counts)})",
+                            f"-> {len(pairs)} pairs ({format_pair_counts_all_kinds(pair_counts)})",
                             flush=True,
                         )
-            print(f"[boundary-dpo] Phase A complete: {len(pairs)} pairs ({dict(pair_counts)})", flush=True)
+            print(
+                f"[boundary-dpo] Phase A complete: {len(pairs)} pairs ({format_pair_counts_all_kinds(pair_counts)}) "
+                f"teacher_rag_used={teacher_rag_used} fallback_gold={teacher_rag_fallback_gold}",
+                flush=True,
+            )
+
+        # Optional cap on `boundary_verbose` share so brevity NEVER drowns out factual/FA/abstention repair (#855).
+        bv_capped_dropped = 0
+        if max_bv_frac is not None:
+            pairs, bv_capped_dropped = cap_boundary_verbose_pairs(
+                pairs, max_fraction=max_bv_frac, rng=rng
+            )
+            pair_counts = Counter(str(r.get("pair_kind") or "unknown") for r in pairs)
+            print(
+                f"[boundary-dpo] Applied --max-boundary-verbose-fraction={max_bv_frac:.3f}: "
+                f"dropped={bv_capped_dropped}, remaining={len(pairs)} ({format_pair_counts_all_kinds(pair_counts)})",
+                flush=True,
+            )
 
         # Optional long-code / SWE / git / formal-paper CE + L_continue preservation anchors (#829).
         if long_code_anchor_ratio > 0.0:
@@ -1273,25 +1713,43 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
         n_reversed = sum(
             1
             for _pr in pairs
-            if str(_pr.get("pair_kind")) not in ("abstention_anchor", "long_code_anchor")
-            and len(_norm_words(str(_pr.get("y_pos") or ""))) > len(_norm_words(str(_pr.get("y_neg") or "")))
+            if str(_pr.get("pair_kind")) == "boundary_verbose"
+            and len(_norm_words(str(_pr.get("y_pos") or ""))) >= len(_norm_words(str(_pr.get("y_neg") or "")))
+        )
+        full_pair_counts = format_pair_counts_all_kinds(pair_counts)
+        phase_a_summary = {
+            "pairs_path": str(pairs_path),
+            "n_pairs": len(pairs),
+            "pair_counts": full_pair_counts,
+            "n_reversed_len": n_reversed,
+            "boundary_verbose_capped_dropped": bv_capped_dropped,
+            "max_boundary_verbose_fraction": max_bv_frac,
+            "teacher_rag_repair": teacher_rag_repair,
+            "teacher_rag_used": teacher_rag_used,
+            "teacher_rag_fallback_gold": teacher_rag_fallback_gold,
+            "keep_clean_abstention_sft": keep_clean_abstention_sft,
+            "long_code_anchor_ratio": long_code_anchor_ratio,
+        }
+        (out_dir / "phase_a_summary.json").write_text(
+            json.dumps(phase_a_summary, indent=2) + "\n", encoding="utf-8"
         )
         print(
-            f"[boundary-dpo] Pair audit: n={len(pairs)} counts={dict(pair_counts)} n_reversed_len={n_reversed}",
+            f"[boundary-dpo] Pair audit: n={len(pairs)} counts={full_pair_counts} n_reversed_len={n_reversed}",
             flush=True,
         )
         # Print 3-sample preview of mined/loaded (pair_kind, y_pos, y_neg) so every run self-verifies clean pairs!
         for _pi, _pr in enumerate(pairs[:3]):
             print(
                 f"[boundary-dpo] sample[{_pi}] kind={_pr.get('pair_kind')!r} "
+                f"src={_pr.get('chosen_source', 'gold')!r} "
                 f"y_pos={str(_pr.get('y_pos') or '')[:120]!r} | "
                 f"y_neg={str(_pr.get('y_neg') or '')[:120]!r}",
                 flush=True,
             )
         if bool(args.mine_only):
-            return {"mode": "mine_only", "pairs_path": str(pairs_path), "n_pairs": len(pairs), "pair_counts": dict(pair_counts)}
+            return {"mode": "mine_only", **phase_a_summary}
 
-        # Phase B: Ref-anchored beta-DPO + Direct Stop-vs-Continue EOS Margin + CE/KL (+ long_code_anchor CE + L_continue!)
+        # Phase B: Ref-anchored beta-DPO + RPO (`y+` NLL) + Targeted `L_stop` (boundary_verbose ONLY!) + Long-Code Anchors
         peft_model.set_adapter("default")
         peft_model.train()
         named_trainable = [(n, p) for n, p in peft_model.named_parameters() if p.requires_grad]
@@ -1315,7 +1773,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
         eos_primary = int(eos_ids[0])
         max_lc_qa_cap = max(int(args.max_qa_tokens), int(getattr(args, "max_long_anchor_qa_tokens", 1024)))
         t0 = time.time()
-        step_metrics: List[Dict[str, float]] = []
+        step_metrics: List[Dict[str, Any]] = []
         cursor = 0
         if long_code_anchor_ratio <= 0.0:
             rng.shuffle(pairs)
@@ -1326,6 +1784,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
             valid_mb = 0
             dpo_mb = 0
             anchor_mb = 0
+            step_kind_counts: Counter = Counter()
             acc_loss = 0.0
             acc_dpo = 0.0
             acc_eos = 0.0
@@ -1343,18 +1802,31 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                     cursor = 0
                 rec = pairs[cursor]
                 cursor += 1
-                is_long_anchor = str(rec.get("pair_kind")) == "long_code_anchor"
+                pkind = str(rec.get("pair_kind") or "boundary_verbose")
+                y_neg_txt = str(rec.get("y_neg") or "").strip()
+                has_y_neg = bool(y_neg_txt) and pkind != "long_code_anchor"
+                lw = compute_phase_b_loss_weights(
+                    pkind,
+                    ce_weight=float(args.ce_weight),
+                    dpo_weight=float(args.dpo_weight),
+                    eos_margin_weight=float(args.eos_margin_weight),
+                    ref_kl_weight=float(args.ref_kl_weight),
+                    factual_repair_sft_weight=factual_repair_sft_weight,
+                    long_code_anti_eos_weight=long_code_anti_eos_weight,
+                    has_y_neg=has_y_neg,
+                )
                 d_ids, q_ids = build_paired_chat_token_ids(tokenizer, rec["safe_doc"], rec["question"])
                 pos_ids = list(tokenizer(rec["y_pos"], add_special_tokens=False).input_ids) + [eos_primary]
                 qa_pos = q_ids + pos_ids
 
-                if is_long_anchor:
-                    # Long-code preservation anchor: ONLY y_pos supervised CE + ref-KL + interior-body L_continue!
-                    # Strictly ZERO DPO loss and ZERO L_stop push!
-                    if not d_ids or len(qa_pos) > max_lc_qa_cap:
+                if not has_y_neg:
+                    # Positive-only anchor (`long_code_anchor` or clean `abstention_anchor` SFT):
+                    # NO DPO, NO `qa_neg`, NO `L_stop`!
+                    tok_cap = max_lc_qa_cap if pkind == "long_code_anchor" else int(args.max_qa_tokens)
+                    if not d_ids or len(qa_pos) > tok_cap:
                         continue
                     ref_pos_logits = None
-                    if float(args.ref_kl_weight) > 0.0:
+                    if lw["ref_kl_weight"] > 0.0:
                         peft_model.set_adapter("ref")
                         peft_model.eval()
                         with torch.no_grad():
@@ -1384,34 +1856,37 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                     if pi_lp_pos is None or n_pos == 0:
                         continue
                     ce_loss = -pi_lp_pos / float(n_pos)
-                    cont_loss, _cont_st = compute_long_code_continue_margin_loss(
-                        torch,
-                        pi_pos_logits,
-                        qa_pos,
-                        len(q_ids),
-                        eos_ids,
-                        gamma=float(args.eos_margin_gamma),
-                    )
-                    loss = float(args.ce_weight) * ce_loss
-                    if cont_loss is not None and long_code_anti_eos_weight > 0.0:
-                        loss = loss + long_code_anti_eos_weight * cont_loss
-                    if float(args.ref_kl_weight) > 0.0 and ref_pos_logits is not None:
+                    loss = lw["ce_weight"] * ce_loss
+                    cont_loss = None
+                    if lw["use_l_continue_only"]:
+                        cont_loss, _cont_st = compute_long_code_continue_margin_loss(
+                            torch,
+                            pi_pos_logits,
+                            qa_pos,
+                            len(q_ids),
+                            eos_ids,
+                            gamma=float(args.eos_margin_gamma),
+                        )
+                        if cont_loss is not None and lw["long_anti_eos_weight"] > 0.0:
+                            loss = loss + lw["long_anti_eos_weight"] * cont_loss
+                    if lw["ref_kl_weight"] > 0.0 and ref_pos_logits is not None:
                         st_p = len(q_ids) - 1
                         en_p = min(len(qa_pos) - 1, int(pi_pos_logits.shape[1]), int(ref_pos_logits.shape[1]))
                         if en_p > st_p:
                             s_lp = F.log_softmax(pi_pos_logits[0, st_p:en_p, :].float(), dim=-1)
                             r_p = F.softmax(ref_pos_logits[0, st_p:en_p, :].detach().float(), dim=-1)
                             kl_ref = F.kl_div(s_lp, r_p, reduction="none").sum(dim=-1).mean()
-                            loss = loss + float(args.ref_kl_weight) * kl_ref
+                            loss = loss + lw["ref_kl_weight"] * kl_ref
 
                     (loss / float(grad_accum)).backward()
                     valid_mb += 1
                     anchor_mb += 1
+                    step_kind_counts[pkind] += 1
                     acc_loss += float(loss.detach().item())
                     acc_eos += float(cont_loss.detach().item()) if cont_loss is not None else 0.0
                     continue
 
-                neg_ids = list(tokenizer(rec["y_neg"], add_special_tokens=False).input_ids) + [eos_primary]
+                neg_ids = list(tokenizer(y_neg_txt, add_special_tokens=False).input_ids) + [eos_primary]
                 qa_neg = q_ids + neg_ids
                 if not d_ids or len(qa_pos) > int(args.max_qa_tokens) or len(qa_neg) > int(args.max_qa_tokens):
                     continue
@@ -1465,29 +1940,34 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                 dpo_loss, _margin_v, pref_ok = compute_dpo_preference_loss(
                     torch, pi_lp_pos, pi_lp_neg, ref_lp_pos, ref_lp_neg, beta=float(args.beta)
                 )
-                eos_loss, _eos_st = compute_boundary_stop_continue_margin_loss(
-                    torch,
-                    pi_pos_logits,
-                    qa_pos,
-                    len(q_ids),
-                    eos_ids,
-                    gamma=float(args.eos_margin_gamma),
-                )
-                loss = float(args.ce_weight) * ce_loss + float(args.dpo_weight) * dpo_loss
-                if eos_loss is not None and float(args.eos_margin_weight) > 0.0:
-                    loss = loss + float(args.eos_margin_weight) * eos_loss
-                if float(args.ref_kl_weight) > 0.0:
+                loss = lw["ce_weight"] * ce_loss + lw["dpo_weight"] * dpo_loss
+                eos_loss = None
+                # CRITICAL GUARD (#855): Apply L_stop ONLY on `boundary_verbose` — NEVER on factual_repair,
+                # false_abstain_repair, abstention_anchor, or long_code_anchor!
+                if lw["use_l_stop"] and lw["eos_stop_weight"] > 0.0:
+                    eos_loss, _eos_st = compute_boundary_stop_continue_margin_loss(
+                        torch,
+                        pi_pos_logits,
+                        qa_pos,
+                        len(q_ids),
+                        eos_ids,
+                        gamma=float(args.eos_margin_gamma),
+                    )
+                    if eos_loss is not None:
+                        loss = loss + lw["eos_stop_weight"] * eos_loss
+                if lw["ref_kl_weight"] > 0.0:
                     st_p = len(q_ids) - 1
                     en_p = min(len(qa_pos) - 1, int(pi_pos_logits.shape[1]), int(ref_pos_logits.shape[1]))
                     if en_p > st_p:
                         s_lp = F.log_softmax(pi_pos_logits[0, st_p:en_p, :].float(), dim=-1)
                         r_p = F.softmax(ref_pos_logits[0, st_p:en_p, :].detach().float(), dim=-1)
                         kl_ref = F.kl_div(s_lp, r_p, reduction="none").sum(dim=-1).mean()
-                        loss = loss + float(args.ref_kl_weight) * kl_ref
+                        loss = loss + lw["ref_kl_weight"] * kl_ref
 
                 (loss / float(grad_accum)).backward()
                 valid_mb += 1
                 dpo_mb += 1
+                step_kind_counts[pkind] += 1
                 acc_loss += float(loss.detach().item())
                 acc_dpo += float(dpo_loss.detach().item())
                 acc_eos += float(eos_loss.detach().item()) if eos_loss is not None else 0.0
@@ -1507,13 +1987,17 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                 "eos": round(acc_eos / float(valid_mb), 4),
                 "pref_acc": round(acc_pref / float(max(1, dpo_mb)), 4) if dpo_mb > 0 else 0.0,
                 "anchor_mb": anchor_mb,
+                "kind_counts": format_pair_counts_all_kinds(step_kind_counts),
             }
             step_metrics.append(rec_s)
             if step % max(1, int(args.log_steps)) == 0 or step == 1 or step == max_steps:
+                kc = rec_s["kind_counts"]
                 print(
                     f"[boundary-dpo] step {step}/{max_steps} loss={rec_s['loss']:.4f} "
                     f"dpo={rec_s['dpo']:.4f} eos={rec_s['eos']:.4f} pref_acc={rec_s['pref_acc']:.3f} "
-                    f"anchors={anchor_mb}/{valid_mb} elapsed={time.time() - t0:.1f}s",
+                    f"kinds={{fr:{kc['factual_repair']},fa:{kc['false_abstain_repair']},"
+                    f"abs:{kc['abstention_anchor']},bv:{kc['boundary_verbose']},lc:{kc['long_code_anchor']}}} "
+                    f"elapsed={time.time() - t0:.1f}s",
                     flush=True,
                 )
             if int(args.save_steps) > 0 and step % int(args.save_steps) == 0 and step < max_steps:
@@ -1523,7 +2007,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                     peft_model,
                     tokenizer,
                     ckpt_dir,
-                    {"model": str(args.model), "step": step, "init_adapter": str(ap), "pair_counts": dict(pair_counts)},
+                    {"model": str(args.model), "step": step, "init_adapter": str(ap), "pair_counts": full_pair_counts},
                     ckpt_dir / "checkpoint_summary.json",
                 )
 
@@ -1542,7 +2026,9 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                 "scope": str(args.scope),
                 "quantize_kv_layer_bits": str(args.quantize_kv_layer_bits),
                 "n_pairs": len(pairs),
-                "pair_counts": dict(pair_counts),
+                "pair_counts": full_pair_counts,
+                "phase_a_summary": phase_a_summary,
+                "factual_repair_sft_weight": factual_repair_sft_weight,
                 "steps_completed": len(step_metrics),
                 "param_groups": pg_stats,
                 "step_metrics": step_metrics,
@@ -1573,7 +2059,40 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--allowed-pair-kinds",
         default="boundary_verbose,abstention_anchor",
-        help="Comma-separated allowed pair kinds (boundary_verbose,factual_repair,abstention_anchor or 'all'; default 'boundary_verbose,abstention_anchor')",
+        help=(
+            "Comma-separated allowed pair kinds "
+            "(factual_repair,false_abstain_repair,abstention_anchor,boundary_verbose,long_code_anchor or 'all'; "
+            "default 'boundary_verbose,abstention_anchor')"
+        ),
+    )
+    p.add_argument(
+        "--max-boundary-verbose-fraction",
+        type=float,
+        default=None,
+        help="Optional cap in [0.0, 1.0] on boundary_verbose share of preference pairs (e.g. 0.25)",
+    )
+    p.add_argument(
+        "--factual-repair-sft-weight",
+        type=float,
+        default=0.0,
+        help="RPO positive y_chosen SFT NLL weight added on factual_repair, false_abstain_repair, and abstention_anchor rows (default 0.0)",
+    )
+    p.add_argument(
+        "--teacher-rag-repair",
+        action="store_true",
+        default=False,
+        help="Generate greedy Text-RAG teacher answers on failed/false-abstain rollouts and use them as y_chosen when verified contains_gold",
+    )
+    p.add_argument(
+        "--teacher-adapter",
+        default="",
+        help="Optional separate read-only Text-RAG teacher LoRA adapter path for --teacher-rag-repair (defaults to frozen ref adapter)",
+    )
+    p.add_argument(
+        "--keep-clean-abstention-sft",
+        action="store_true",
+        default=False,
+        help="Retain already-clean abstention rows as positive-only abstention_anchor SFT/KL anchors to lift _abs recall",
     )
     p.add_argument(
         "--allow-longer-y-pos",

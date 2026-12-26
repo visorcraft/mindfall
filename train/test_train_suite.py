@@ -23223,6 +23223,181 @@ class TestBatch3KnockoutLeversPureStdlib(unittest.TestCase):
         with self.assertRaises(ValueError):
             bdpo.run_onpolicy_boundary_dpo(bad_ratio_args)
 
+        # #855 Factual-Repair + Calibrated-Abstention DPO+NLL (RPO) unit tests:
+        # 1. All 5 pair kinds accepted by parse_allowed_pair_kinds + backwards-compat defaults!
+        all5 = bdpo.parse_allowed_pair_kinds(
+            "factual_repair,false_abstain_repair,abstention_anchor,boundary_verbose,long_code_anchor"
+        )
+        self.assertEqual(all5, set(bdpo.ALL_PAIR_KINDS))
+        self.assertEqual(len(all5), 5)
+        self.assertEqual(args.factual_repair_sft_weight, 0.0)
+        self.assertIsNone(args.max_boundary_verbose_fraction)
+        self.assertFalse(args.teacher_rag_repair)
+        self.assertEqual(args.teacher_adapter, "")
+        self.assertFalse(args.keep_clean_abstention_sft)
+
+        # 2. `false_abstain_repair`: answerable row where KV rollout falsely abstains!
+        p_fa = bdpo.verify_and_build_boundary_pair(
+            "I cannot determine the answer from the available memory records.",
+            "[mem:17] Baldwin Wallace University",
+            valid_chunk_ids=["17", "18"],
+            allowed_pair_kinds=all5,
+        )
+        self.assertIsNotNone(p_fa)
+        self.assertEqual(p_fa["pair_kind"], "false_abstain_repair")
+        self.assertEqual(p_fa["y_pos"], "[mem:17] Baldwin Wallace University")
+        self.assertEqual(p_fa["chosen_source"], "canonical_gold")
+
+        # 3. `factual_repair`: answerable row where KV rollout gives wrong 1-word guess ("Paris") -> repaired!
+        p_fr = bdpo.verify_and_build_boundary_pair(
+            "[mem:17] Paris",
+            "[mem:17] Baldwin Wallace University",
+            valid_chunk_ids=["17"],
+            allowed_pair_kinds=all5,
+        )
+        self.assertIsNotNone(p_fr)
+        self.assertEqual(p_fr["pair_kind"], "factual_repair")
+        self.assertEqual(p_fr["y_pos"], "[mem:17] Baldwin Wallace University")
+        self.assertFalse(p_fr["contains_gold"])
+
+        # 4. `--teacher-rag-repair`: uses verified Text-RAG answer when contains_gold, falls back to gold when wrong/abstaining!
+        p_tr_ok = bdpo.verify_and_build_boundary_pair(
+            "[mem:17] Paris",
+            "[mem:17] Baldwin Wallace University",
+            valid_chunk_ids=["17"],
+            allowed_pair_kinds=all5,
+            teacher_rag_answer="According to [mem:17], the answer is: Baldwin Wallace University",
+        )
+        self.assertIsNotNone(p_tr_ok)
+        self.assertEqual(p_tr_ok["pair_kind"], "factual_repair")
+        self.assertEqual(p_tr_ok["chosen_source"], "teacher_rag")
+        self.assertEqual(p_tr_ok["y_pos"], "[mem:17] Baldwin Wallace University")
+
+        p_tr_bad = bdpo.verify_and_build_boundary_pair(
+            "I don't know.",
+            "[mem:17] Baldwin Wallace University",
+            valid_chunk_ids=["17"],
+            allowed_pair_kinds=all5,
+            teacher_rag_answer="I cannot determine the answer from memory.",
+        )
+        self.assertIsNotNone(p_tr_bad)
+        self.assertEqual(p_tr_bad["pair_kind"], "false_abstain_repair")
+        self.assertEqual(p_tr_bad["chosen_source"], "canonical_gold")
+        self.assertEqual(p_tr_bad["y_pos"], "[mem:17] Baldwin Wallace University")
+
+        # #859 P1-1 regression: ungrounded teacher citation [mem:999] MUST be rejected -> falls back cleanly to canonical_gold!
+        p_tr_ungr = bdpo.verify_and_build_boundary_pair(
+            "[mem:17] Paris",
+            "[mem:17] Baldwin Wallace University",
+            valid_chunk_ids=["17"],
+            allowed_pair_kinds=all5,
+            teacher_rag_answer="In [mem:999], Baldwin Wallace University is the answer.",
+            allow_longer_y_pos=True,
+        )
+        self.assertIsNotNone(p_tr_ungr)
+        self.assertEqual(p_tr_ungr["pair_kind"], "factual_repair")
+        self.assertEqual(p_tr_ungr["chosen_source"], "canonical_gold")
+        self.assertEqual(p_tr_ungr["y_pos"], "[mem:17] Baldwin Wallace University")
+        self.assertNotIn("[mem:999]", p_tr_ungr["y_pos"])
+
+        # #859 P1-2 regression: verbose 11-word Text-RAG teacher against short 1-word wrong KV guess MUST fall back
+        # to concise canonical_gold instead of silently dropping the factual_repair pair!
+        p_tr_verb = bdpo.verify_and_build_boundary_pair(
+            "[mem:17] Harvard",
+            "[mem:17] Baldwin Wallace University",
+            valid_chunk_ids=["17"],
+            allowed_pair_kinds=all5,
+            teacher_rag_answer="Based on [mem:17], the university attended by the spouse was Baldwin Wallace University.",
+        )
+        self.assertIsNotNone(p_tr_verb)
+        self.assertEqual(p_tr_verb["pair_kind"], "factual_repair")
+        self.assertEqual(p_tr_verb["chosen_source"], "canonical_gold")
+        self.assertEqual(p_tr_verb["y_pos"], "[mem:17] Baldwin Wallace University")
+
+        # 5. `--keep-clean-abstention-sft`: retains already-clean abstention as positive-only SFT anchor (`y_neg == ""`)
+        p_clean_abs = bdpo.verify_and_build_boundary_pair(
+            "I cannot determine the answer from the available memory records.",
+            "",
+            valid_chunk_ids=[],
+            is_abstain=True,
+            keep_clean_abstention_sft=True,
+            allowed_pair_kinds=all5,
+        )
+        self.assertIsNotNone(p_clean_abs)
+        self.assertEqual(p_clean_abs["pair_kind"], "abstention_anchor")
+        self.assertEqual(p_clean_abs["y_neg"], "")
+        self.assertEqual(p_clean_abs["chosen_source"], "clean_abstention_sft")
+
+        # 6. `--max-boundary-verbose-fraction`: caps boundary_verbose share <= 0.25 without dropping repair pairs!
+        mix_pairs = (
+            [{"pair_kind": "factual_repair", "y_pos": "a", "y_neg": "b"} for _ in range(3)]
+            + [{"pair_kind": "false_abstain_repair", "y_pos": "a", "y_neg": "idk"} for _ in range(2)]
+            + [{"pair_kind": "abstention_anchor", "y_pos": "idk", "y_neg": "leak"}]
+            + [{"pair_kind": "boundary_verbose", "y_pos": "a", "y_neg": "long a"} for _ in range(10)]
+        )
+        capped, n_drop = bdpo.cap_boundary_verbose_pairs(mix_pairs, max_fraction=0.25)
+        self.assertEqual(n_drop, 8)  # 6 other -> floor(6 * 0.25 / 0.75) = 2 bv kept
+        n_bv_kept = sum(1 for x in capped if x["pair_kind"] == "boundary_verbose")
+        self.assertEqual(n_bv_kept, 2)
+        self.assertLessEqual(n_bv_kept / float(len(capped)), 0.25 + 1e-9)
+
+        # 7. CRITICAL RPO & targeted L_stop guard:
+        #    - L_stop applied ONLY on `boundary_verbose`!
+        #    - `factual_repair`, `false_abstain_repair`, `abstention_anchor` get RPO NLL (`ce + rpo`) and ZERO L_stop!
+        #    - `long_code_anchor` gets ZERO DPO, ZERO L_stop, and L_continue!
+        w_bv = bdpo.compute_phase_b_loss_weights(
+            "boundary_verbose", ce_weight=1.0, dpo_weight=0.10, eos_margin_weight=0.25, ref_kl_weight=0.20, factual_repair_sft_weight=0.75
+        )
+        self.assertTrue(w_bv["use_l_stop"])
+        self.assertAlmostEqual(w_bv["eos_stop_weight"], 0.25)
+        self.assertAlmostEqual(w_bv["ce_weight"], 1.0)  # no RPO boost on boundary_verbose
+
+        for pk_rpo in ("factual_repair", "false_abstain_repair", "abstention_anchor"):
+            w_rpo = bdpo.compute_phase_b_loss_weights(
+                pk_rpo, ce_weight=1.0, dpo_weight=0.10, eos_margin_weight=0.25, ref_kl_weight=0.20, factual_repair_sft_weight=0.75
+            )
+            self.assertFalse(w_rpo["use_l_stop"], f"L_stop MUST be False on {pk_rpo}")
+            self.assertEqual(w_rpo["eos_stop_weight"], 0.0)
+            self.assertAlmostEqual(w_rpo["ce_weight"], 1.75)
+            self.assertTrue(w_rpo["use_dpo"])
+
+        w_abs_clean = bdpo.compute_phase_b_loss_weights(
+            "abstention_anchor", ce_weight=1.0, dpo_weight=0.10, eos_margin_weight=0.25, ref_kl_weight=0.20, factual_repair_sft_weight=0.75, has_y_neg=False
+        )
+        self.assertFalse(w_abs_clean["use_dpo"])
+        self.assertFalse(w_abs_clean["use_l_stop"])
+        self.assertAlmostEqual(w_abs_clean["ce_weight"], 1.75)
+
+        w_lc = bdpo.compute_phase_b_loss_weights(
+            "long_code_anchor", ce_weight=1.0, dpo_weight=0.10, eos_margin_weight=0.25, ref_kl_weight=0.20, factual_repair_sft_weight=0.75, long_code_anti_eos_weight=0.20, has_y_neg=False
+        )
+        self.assertFalse(w_lc["use_dpo"])
+        self.assertFalse(w_lc["use_l_stop"])
+        self.assertTrue(w_lc["use_l_continue_only"])
+        self.assertEqual(w_lc["eos_stop_weight"], 0.0)
+        self.assertAlmostEqual(w_lc["ce_weight"], 1.0)
+
+        # 8. Zero-leakage row-level assertion (source/id/dataset/metadata) + JSONL scan!
+        for bad_row in (
+            {"source": "longmemeval_s", "question": "q"},
+            {"id": "hotpotqa_123", "question": "q"},
+            {"dataset": "2wikimqa", "question": "q"},
+            {"source": "longbench_narrative", "question": "q"},
+            {"id": "locomo_conv_4", "question": "q"},
+            {"metadata": {"dataset": "locked_eval_v4"}, "question": "q"},
+        ):
+            with self.assertRaises(ValueError):
+                bdpo.assert_disjoint_train_row(bad_row)
+        # Clean training rows (including benign domain='longmemeval_dev' with id='lme1') MUST pass!
+        bdpo.assert_disjoint_train_row({"id": "lme1", "domain": "longmemeval_dev", "source": "sft"})
+        bdpo.assert_disjoint_train_row({"id": "v43_short_1", "source": "multidoc_conflict_latest"})
+
+        with tempfile.TemporaryDirectory() as td_leak:
+            leak_p = Path(td_leak) / "clean_name_train.jsonl"
+            leak_p.write_text(json.dumps({"id": "hotpotqa_val_99", "question": "q", "answer": "a"}) + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                bdpo.assert_disjoint_train_jsonl_rows(str(leak_p))
+
         import math as _m
         class _Sc:
             def __init__(self, v):
