@@ -41,6 +41,10 @@ pub struct WorkingSetEvictionEvent {
     pub seq: u64,
 }
 
+/// Default upper bound on retained entries in `WorkingSetController::eviction_log`
+/// so long-lived edge daemons cannot accumulate unbounded eviction audit history.
+pub const DEFAULT_MAX_EVICTION_LOG_ENTRIES: usize = 1024;
+
 /// Pin-aware bounded working-set controller with deterministic eviction audit log (P4.8).
 #[derive(Debug, Clone)]
 pub struct WorkingSetController {
@@ -49,6 +53,8 @@ pub struct WorkingSetController {
     used_bytes: usize,
     seq: u64,
     eviction_log: Vec<WorkingSetEvictionEvent>,
+    max_eviction_log_entries: usize,
+    total_evictions: u64,
 }
 
 impl WorkingSetController {
@@ -59,7 +65,42 @@ impl WorkingSetController {
             used_bytes: 0,
             seq: 0,
             eviction_log: Vec::new(),
+            max_eviction_log_entries: DEFAULT_MAX_EVICTION_LOG_ENTRIES,
+            total_evictions: 0,
         }
+    }
+
+    pub fn with_max_eviction_log_entries(mut self, max_entries: usize) -> Self {
+        self.max_eviction_log_entries = max_entries;
+        if self.eviction_log.len() > max_entries {
+            let overflow = self.eviction_log.len() - max_entries;
+            self.eviction_log.drain(..overflow);
+        }
+        self
+    }
+
+    pub fn budget(&self) -> WorkingSetBudget {
+        self.budget
+    }
+
+    pub fn total_evictions(&self) -> u64 {
+        self.total_evictions
+    }
+
+    fn push_eviction_event(&mut self, ev: WorkingSetEvictionEvent) {
+        self.total_evictions = self.total_evictions.saturating_add(1);
+        if self.max_eviction_log_entries == 0 {
+            return;
+        }
+        if self.eviction_log.len() >= self.max_eviction_log_entries {
+            let overflow = self
+                .eviction_log
+                .len()
+                .saturating_add(1)
+                .saturating_sub(self.max_eviction_log_entries);
+            self.eviction_log.drain(..overflow);
+        }
+        self.eviction_log.push(ev);
     }
 
     pub fn used_bytes(&self) -> usize {
@@ -209,7 +250,7 @@ impl WorkingSetController {
                 trigger_key: key.clone(),
                 seq: op_seq,
             };
-            self.eviction_log.push(ev.clone());
+            self.push_eviction_event(ev.clone());
             emitted.push(ev);
         }
 
@@ -258,7 +299,7 @@ impl WorkingSetController {
             trigger_key: format!("remove:{key}"),
             seq: self.seq,
         };
-        self.eviction_log.push(ev.clone());
+        self.push_eviction_event(ev.clone());
         Ok(Some(ev))
     }
 
@@ -285,7 +326,7 @@ impl WorkingSetController {
         for k in &keys {
             if let Some(removed) = self.entries.remove(k) {
                 self.used_bytes = self.used_bytes.saturating_sub(removed.size_bytes);
-                self.eviction_log.push(WorkingSetEvictionEvent {
+                self.push_eviction_event(WorkingSetEvictionEvent {
                     evicted_key: k.clone(),
                     freed_bytes: removed.size_bytes,
                     reason: "tenant_purge".to_string(),
@@ -295,5 +336,27 @@ impl WorkingSetController {
             }
         }
         Ok(keys.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eviction_log_is_bounded_and_retains_latest_events() {
+        let mut ws = WorkingSetController::new(WorkingSetBudget {
+            max_bytes: 1024,
+            max_entries: 2,
+        })
+        .with_max_eviction_log_entries(16);
+        for i in 0..200u64 {
+            ws.admit(format!("k{i}"), 16, 1, 1, false).unwrap();
+        }
+        assert_eq!(ws.len(), 2);
+        assert_eq!(ws.total_evictions(), 198);
+        assert_eq!(ws.eviction_log().len(), 16);
+        assert_eq!(ws.eviction_log().last().unwrap().trigger_key, "k199");
+        assert!(ws.eviction_log().first().unwrap().seq < ws.eviction_log().last().unwrap().seq);
     }
 }

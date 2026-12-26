@@ -2518,10 +2518,20 @@ fn run_bench_kv_turn(
     // verify_answer recognize real chunk citations alongside TriPi cite-lock (Codex P1-RS-2).
     let mut bench_ids: Vec<i64> = vec![1];
     for sp in &bench_chunk_spans {
-        if let Ok(cid) = sp.id.parse::<i64>() {
-            if cid > 0 && !bench_ids.contains(&cid) {
-                bench_ids.push(cid);
-            }
+        let cid = sp.id.parse::<i64>().map_err(|_| {
+            mindfall::error::MindfallError::Validation(format!(
+                "--kv-chunk-spans contains non-i64 id '{}' in --bench-kv-turn",
+                sp.id
+            ))
+        })?;
+        if cid <= 0 {
+            return Err(mindfall::error::MindfallError::Validation(format!(
+                "--kv-chunk-spans id '{}' must be positive in --bench-kv-turn",
+                sp.id
+            )));
+        }
+        if !bench_ids.contains(&cid) {
+            bench_ids.push(cid);
         }
     }
     for bid in bench_ids {
@@ -4200,76 +4210,113 @@ fn build_runtime_kv_attachments(
             mongrel_kv_path.display()
         )));
     }
+    // Published Bolt `<page_ref>.lat` with a sibling `<page_ref>.manifest.json` binds directly
+    // to its verified MemoryPageStore manifest without creating synthetic DB records.
+    if mongrel_kv_path.extension().and_then(|e| e.to_str()) == Some("lat") {
+        if let Some(stem) = mongrel_kv_path.file_stem().and_then(|s| s.to_str()) {
+            let dir = mongrel_kv_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let sibling_manifest = dir.join(format!("{stem}.manifest.json"));
+            if sibling_manifest.is_file() {
+                let page_store = Arc::new(MemoryPageStore::open(&dir)?);
+                let _manifest = page_store.read_manifest(stem)?;
+                let mut sess = MongrelKvPageSession::new(
+                    WorkingSetBudget {
+                        max_bytes: raw_mongrel_kv_len
+                            .saturating_mul(4)
+                            .max(max_decoded_cache_bytes)
+                            .max(1024 * 1024),
+                        max_entries: 16,
+                    },
+                    128,
+                    1_000_000.0,
+                )
+                .with_max_decoded_cache_bytes(max_decoded_cache_bytes);
+                if hmac_key.is_some() {
+                    sess.set_hmac_key(hmac_key);
+                }
+                return Ok(RuntimeKvAttachments {
+                    session: Some(Arc::new(Mutex::new(sess))),
+                    page_store: Some(page_store),
+                    page_ref: Some(stem.to_string()),
+                    _temp_guard: None,
+                });
+            }
+        }
+    }
+
+    // P0-2: Isolate raw benchmark artifacts from DB-authorized production pages.
+    // Raw standalone `--kv-page` blobs without a sibling manifest require explicit, DB-backed
+    // `--kv-chunk-spans` identifying every constituent memory in `store` (never mutating the DB
+    // or aliasing onto unrelated record `id=1`). For raw unmapped artifact benchmarking, use
+    // `--bench-kv-turn` which runs in an isolated temporary database.
     let (page_chunk_spans, page_rank0_id) = resolve_cli_chunk_spans(
         cli.kv_chunk_spans.as_deref(),
         cli.kv_chunk_spans_file.as_ref(),
         cli.kv_rank0_id.as_deref(),
         meta.n_tokens,
     )?;
-    // Fail closed if any explicit numeric chunk span ID refers to an unauthorized, inactive,
-    // or pending-invalidation record in the user's DB (Codex P1-RS-2).
-    if !page_chunk_spans.is_empty() {
-        let invalidated_ids: std::collections::HashSet<i64> = store
-            .pending_kv_invalidation_receipts(tenant_id)?
-            .into_iter()
-            .map(|(_, mid)| mid)
-            .collect();
-        for sp in &page_chunk_spans {
-            if let Ok(cid) = sp.id.parse::<i64>() {
-                if invalidated_ids.contains(&cid) {
-                    return Err(mindfall::error::MindfallError::Authorization(format!(
-                        "--kv-chunk-spans references memory id={cid} with pending KV invalidation"
-                    )));
-                }
-                if let Some(rec) = store.get_memory_at(cid, None)? {
-                    if rec.tenant_id != tenant_id
-                        || rec.repo_id != repo_id
-                        || rec.state != "active"
-                        || now_ns < rec.valid_from_ts
-                        || now_ns > rec.valid_to_ts
-                    {
-                        return Err(mindfall::error::MindfallError::Authorization(format!(
-                            "--kv-chunk-spans references unauthorized or inactive memory id={cid}"
-                        )));
-                    }
-                }
-            }
+    if page_chunk_spans.is_empty() {
+        return Err(mindfall::error::MindfallError::Authorization(format!(
+            "raw --kv-page {} has no sibling manifest and no DB-backed --kv-chunk-spans; \
+             supply a published <page_ref>.lat + manifest (or --kv-page-dir), bind explicit \
+             DB-authorized --kv-chunk-spans, or use --bench-kv-turn for isolated artifact benchmarks",
+            mongrel_kv_path.display()
+        )));
+    }
+    let invalidated_ids: std::collections::HashSet<i64> = store
+        .pending_kv_invalidation_receipts(tenant_id)?
+        .into_iter()
+        .map(|(_, mid)| mid)
+        .collect();
+    let mut verified_recs = Vec::with_capacity(page_chunk_spans.len());
+    let mut constituent_memory_ids = Vec::with_capacity(page_chunk_spans.len());
+    for sp in &page_chunk_spans {
+        let cid = sp.id.parse::<i64>().map_err(|_| {
+            mindfall::error::MindfallError::Authorization(format!(
+                "--kv-chunk-spans contains non-i64 id '{}' (DB-backed positive memory IDs required)",
+                sp.id
+            ))
+        })?;
+        if cid <= 0 {
+            return Err(mindfall::error::MindfallError::Authorization(format!(
+                "--kv-chunk-spans id '{cid}' must be a positive memory ID"
+            )));
+        }
+        if invalidated_ids.contains(&cid) {
+            return Err(mindfall::error::MindfallError::Authorization(format!(
+                "--kv-chunk-spans references memory id={cid} with pending KV invalidation"
+            )));
+        }
+        let rec = store.get_memory_at(cid, None)?.ok_or_else(|| {
+            mindfall::error::MindfallError::Authorization(format!(
+                "--kv-chunk-spans references missing memory id={cid} in database"
+            ))
+        })?;
+        if rec.tenant_id != tenant_id
+            || rec.repo_id != repo_id
+            || rec.state != "active"
+            || now_ns < rec.valid_from_ts
+            || now_ns > rec.valid_to_ts
+        {
+            return Err(mindfall::error::MindfallError::Authorization(format!(
+                "--kv-chunk-spans references unauthorized or inactive memory id={cid}"
+            )));
+        }
+        if !constituent_memory_ids.contains(&cid) {
+            constituent_memory_ids.push(cid);
+            verified_recs.push(rec);
         }
     }
+    let primary_rec = &verified_recs[0];
     let tmp_dir = create_private_temp_dir("mindfall_kv_page")?;
     let cleanup = TempDirGuard(tmp_dir.clone());
     let page_store = Arc::new(MemoryPageStore::open(&tmp_dir)?);
 
-    let mut backing_id = 1i64;
-    if let Some(rec) = store.get_memory_at(backing_id, None)? {
-        if rec.state != "active" || rec.tenant_id != tenant_id || rec.repo_id != repo_id {
-            backing_id = (now_ns.max(2) % 1_000_000_000).saturating_add(10_000);
-        }
-    }
-    if store.get_memory_at(backing_id, None)?.is_none() {
-        store.insert_memory(&MemoryInput {
-            id: backing_id,
-            tenant_id,
-            repo_id,
-            state: "active".into(),
-            memory_kind: "doc".into(),
-            origin_lineage_id: backing_id,
-            symbol_path: "runtime/kv_page".into(),
-            content: "runtime kv page backing record".into(),
-            dense_vec: None,
-            sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms(
-                "runtime kv page backing record",
-                1.0,
-            ),
-            valid_from_ts: 1,
-            valid_to_ts: i64::MAX,
-            ingested_at: now_ns.max(100),
-            superseded_by: None,
-            trust_ring: Default::default(),
-        })?;
-    }
-
-    let raw = b"runtime kv page authorized evidence body".to_vec();
+    let raw = primary_rec.content.as_bytes().to_vec();
     let mut hasher = Sha256::new();
     hasher.update(&raw);
     hasher.update([0x01]);
@@ -4279,15 +4326,15 @@ fn build_runtime_kv_attachments(
         checksum.push_str(&format!("{b:02x}"));
     }
     let mut manifest = MemoryPageManifest {
-        memory_id: backing_id,
+        memory_id: primary_rec.id,
         revision_id: 1,
         parent_id: None,
-        lineage_id: backing_id,
+        lineage_id: primary_rec.origin_lineage_id,
         principal_scope: (tenant_id, repo_id),
         policy_generation: 1,
         transaction_generation: 1,
-        valid_from_ts: 1,
-        valid_to_ts: i64::MAX,
+        valid_from_ts: primary_rec.valid_from_ts,
+        valid_to_ts: primary_rec.valid_to_ts,
         content_hash: sha256_bytes_hex(&raw),
         source_byte_ranges: vec![(0, raw.len())],
         tokenizer_fingerprint: "tok-runtime-kv".into(),
@@ -4311,7 +4358,8 @@ fn build_runtime_kv_attachments(
         manifest_hmac_hex: None,
         chunk_spans: page_chunk_spans.clone(),
         rank0_chunk_id: page_rank0_id,
-        chunk_layout_unknown: page_chunk_spans.is_empty(),
+        chunk_layout_unknown: false,
+        constituent_memory_ids,
         ..Default::default()
     };
     if let Some(ref key) = hmac_key {
@@ -7453,6 +7501,258 @@ mod tests {
     }
 
     #[test]
+    fn cli_kv_page_isolates_raw_artifacts_and_never_aliases_unrelated_record_1() {
+        use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
+        use mindfall::memory_page::{
+            compute_combined_checksum, encode_mongrel_kv_blob_v2, quantize_tensor_to_mongrel_kv,
+            KvQuantKind, MongrelKvLayerBlob, MongrelKvPageBlob,
+        };
+        use mindfall::schema::VALID_OPEN_END;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_dir = tmp.path().join("db");
+        let store = Arc::new(MindfallStore::create(&db_dir, 64).unwrap());
+        // Insert an unrelated DB record id=1 with a non-1 valid_from_ts, plus two real records 10 and 20.
+        for (id, vf, body) in [
+            (1i64, 50i64, "unrelated user record 1"),
+            (10i64, 10i64, "service alpha port 41827"),
+            (20i64, 20i64, "service beta port 52911"),
+        ] {
+            store
+                .insert_memory(&MemoryInput {
+                    id,
+                    tenant_id: 1,
+                    repo_id: 1,
+                    state: "active".into(),
+                    memory_kind: "doc".into(),
+                    origin_lineage_id: id,
+                    symbol_path: format!("doc/m{id}"),
+                    content: body.into(),
+                    dense_vec: None,
+                    sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms(body, 2.0),
+                    valid_from_ts: vf,
+                    valid_to_ts: VALID_OPEN_END,
+                    ingested_at: vf,
+                    superseded_by: None,
+                    trust_ring: Default::default(),
+                })
+                .unwrap();
+        }
+        // Build a minimal valid MongrelKV v2 blob (4 tokens).
+        let scope = MongrelKvScope::Fa5To23GlobalOnly;
+        let geom = BoltKvGeometry::nemotron_bolt_e4b();
+        let mut layers = Vec::new();
+        for &lid in scope.layer_ids() {
+            let n_el = 4usize * geom.global_nkv * geom.global_head_dim;
+            let k = vec![0.1f32; n_el];
+            let v = vec![0.2f32; n_el];
+            let (k_data, k_scales_f16) =
+                quantize_tensor_to_mongrel_kv(&k, KvQuantKind::Int8Group32).unwrap();
+            let (v_data, v_scales_f16) =
+                quantize_tensor_to_mongrel_kv(&v, KvQuantKind::Int8Group32).unwrap();
+            layers.push(MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim: geom.global_head_dim as u16,
+                is_global: true,
+                quant: Some(KvQuantKind::Int8Group32),
+                k_data,
+                v_data,
+                k_scales_f16,
+                v_scales_f16,
+            });
+        }
+        let wire = encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+            scope,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens: 4,
+            n_kv_heads: geom.global_nkv as u16,
+            is_mixed_v2: true,
+            layers,
+        })
+        .unwrap();
+        let raw_path = tmp.path().join("raw_artifact.mkkv");
+        std::fs::write(&raw_path, &wire).unwrap();
+
+        // 1. Raw --kv-page with NO sibling manifest and NO --kv-chunk-spans must fail closed.
+        let cli_no_spans = parse_args_from(
+            [
+                "--tripi-server",
+                "127.0.0.1:18000",
+                "--kv-page",
+                raw_path.to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        let err_raw = build_runtime_kv_attachments(
+            &cli_no_spans,
+            &db_dir,
+            &store,
+            1,
+            1,
+            100,
+            DEFAULT_DECODED_CACHE_BYTES,
+        )
+        .err()
+        .expect("raw unmapped --kv-page must fail closed on production DB");
+        assert!(err_raw.to_string().contains("--bench-kv-turn"), "{err_raw}");
+
+        // 2. Missing DB chunk ID or >i64 chunk ID must fail closed.
+        let cli_missing = parse_args_from(
+            [
+                "--tripi-server",
+                "127.0.0.1:18000",
+                "--kv-page",
+                raw_path.to_str().unwrap(),
+                "--kv-chunk-spans",
+                "10:0:2,999:2:4",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert!(build_runtime_kv_attachments(
+            &cli_missing,
+            &db_dir,
+            &store,
+            1,
+            1,
+            100,
+            DEFAULT_DECODED_CACHE_BYTES,
+        )
+        .is_err());
+
+        let cli_huge = parse_args_from(
+            [
+                "--tripi-server",
+                "127.0.0.1:18000",
+                "--kv-page",
+                raw_path.to_str().unwrap(),
+                "--kv-chunk-spans",
+                "99999999999999999999999999:0:4",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert!(build_runtime_kv_attachments(
+            &cli_huge,
+            &db_dir,
+            &store,
+            1,
+            1,
+            100,
+            DEFAULT_DECODED_CACHE_BYTES,
+        )
+        .is_err());
+
+        // 3. Valid DB-backed --kv-chunk-spans binds primary_rec=10 (real valid_from_ts=10) + [10, 20]
+        //    without mutating the DB or aliasing unrelated record 1.
+        let cli_ok = parse_args_from(
+            [
+                "--tripi-server",
+                "127.0.0.1:18000",
+                "--kv-page",
+                raw_path.to_str().unwrap(),
+                "--kv-chunk-spans",
+                "10:0:2,20:2:4",
+                "--kv-rank0-id",
+                "20",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        let att_ok = build_runtime_kv_attachments(
+            &cli_ok,
+            &db_dir,
+            &store,
+            1,
+            1,
+            100,
+            DEFAULT_DECODED_CACHE_BYTES,
+        )
+        .unwrap();
+        let ps = att_ok.page_store.as_ref().unwrap();
+        let man = ps
+            .read_manifest(att_ok.page_ref.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(man.memory_id, 10);
+        assert_eq!(man.valid_from_ts, 10);
+        assert_eq!(man.constituent_memory_ids, vec![10, 20]);
+        assert_eq!(
+            store.get_memory_at(1, None).unwrap().unwrap().content,
+            "unrelated user record 1"
+        );
+
+        // 4. Published <page_ref>.lat + sibling <page_ref>.manifest.json attaches directly.
+        let pub_dir = tmp.path().join("pub_pages");
+        let pub_store = MemoryPageStore::open(&pub_dir).unwrap();
+        let raw_body = b"service alpha port 41827".to_vec();
+        let pub_man = MemoryPageManifest {
+            memory_id: 10,
+            revision_id: 1,
+            parent_id: None,
+            lineage_id: 10,
+            principal_scope: (1, 1),
+            policy_generation: 1,
+            transaction_generation: 1,
+            valid_from_ts: 10,
+            valid_to_ts: VALID_OPEN_END,
+            content_hash: sha256_bytes_hex(&raw_body),
+            source_byte_ranges: vec![(0, raw_body.len())],
+            tokenizer_fingerprint: "tok-pub".into(),
+            token_ids: vec![1, 2, 3, 4],
+            byte_token_map: vec![],
+            embedder_fingerprint: "emb-pub".into(),
+            representation_kind: "mongrel_kv".into(),
+            model_fingerprint: "bolt-pub".into(),
+            adapter_fingerprint: None,
+            layer_set: scope.layer_ids().to_vec(),
+            shape: vec![4, 4, geom.global_nkv],
+            dtype: "mixed_v2".into(),
+            quantization: "mixed_v2".into(),
+            position_contract: "abs_rope_sw512".into(),
+            payload_reference: "pub_p10".into(),
+            checksum: compute_combined_checksum(&raw_body, Some(&wire)),
+            ..Default::default()
+        };
+        pub_store
+            .stage_and_publish(
+                &pub_man,
+                &PagePayload {
+                    raw_bytes: raw_body,
+                    latent_blob: Some(wire),
+                },
+            )
+            .unwrap();
+        let cli_pub = parse_args_from(
+            [
+                "--tripi-server",
+                "127.0.0.1:18000",
+                "--kv-page",
+                pub_dir.join("pub_p10.lat").to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        let att_pub = build_runtime_kv_attachments(
+            &cli_pub,
+            &db_dir,
+            &store,
+            1,
+            1,
+            100,
+            DEFAULT_DECODED_CACHE_BYTES,
+        )
+        .unwrap();
+        assert_eq!(att_pub.page_ref.as_deref(), Some("pub_p10"));
+    }
+
+    #[test]
     fn parses_llama_server_and_endpoint_alias() {
         let cli = parse_args_from(
             [
@@ -7747,6 +8047,7 @@ mod tests {
             chunk_spans: Vec::new(),
             rank0_chunk_id: None,
             chunk_layout_unknown: false,
+            constituent_memory_ids: Vec::new(),
         }
     }
 

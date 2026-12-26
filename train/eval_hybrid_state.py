@@ -1760,7 +1760,8 @@ def evaluate_parity_case(
     reference_logits = raw.get('reference_logits')
     cosine: Optional[float] = None
     finite = True
-    if restored_logits is not None or reference_logits is not None:
+    raw_logits_present = restored_logits is not None or reference_logits is not None
+    if raw_logits_present:
         if not isinstance(restored_logits, Sequence) or not isinstance(reference_logits, Sequence):
             raise FixtureError('case ' + name + ' logits must be lists')
         finite = _all_finite(restored_logits) and _all_finite(reference_logits)
@@ -1770,6 +1771,14 @@ def evaluate_parity_case(
             cosine = _cosine([float(v) for v in restored_logits], [float(v) for v in reference_logits])
             if cosine is None:
                 parity_failures.append('cosine_unavailable')
+            else:
+                recorded_cos = raw.get('cosine')
+                if recorded_cos is not None:
+                    if not isinstance(recorded_cos, (int, float)) or isinstance(recorded_cos, bool):
+                        raise FixtureError('case ' + name + ' cosine must be a number')
+                    rec_cos_f = float(recorded_cos)
+                    if not math.isfinite(rec_cos_f) or abs(rec_cos_f - cosine) > 1e-3:
+                        parity_failures.append('cosine_contradicts_raw_logits')
     else:
         recorded_cos = raw.get('cosine')
         if recorded_cos is None:
@@ -1789,26 +1798,40 @@ def evaluate_parity_case(
     if cosine is not None and math.isfinite(cosine) and cosine < min_cosine:
         parity_failures.append('cosine_below_threshold')
 
+    # Always compute top-1 directly from raw logits when available, and fail closed if
+    # recorded summary metadata (restored_top1 / reference_top1 / first_token_match) contradicts them.
     top1_match: Optional[bool] = None
     restored_top1 = raw.get('restored_top1')
     reference_top1 = raw.get('reference_top1')
-    if restored_top1 is not None and reference_top1 is not None:
-        top1_match = restored_top1 == reference_top1
-    elif raw.get('first_token_match') is not None:
-        ftm = raw.get('first_token_match')
-        if not isinstance(ftm, bool):
-            raise ContractError('first_token_match must be a boolean')
-        top1_match = ftm
-    elif (
+    recorded_ftm = raw.get('first_token_match')
+    if recorded_ftm is not None and not isinstance(recorded_ftm, bool):
+        raise ContractError('first_token_match must be a boolean')
+    if (
         isinstance(restored_logits, Sequence)
         and isinstance(reference_logits, Sequence)
         and restored_logits
         and reference_logits
         and finite
     ):
-        restored_arg = max(range(len(restored_logits)), key=lambda i: float(restored_logits[i]))
-        reference_arg = max(range(len(reference_logits)), key=lambda i: float(reference_logits[i]))
-        top1_match = restored_arg == reference_arg
+        raw_restored_arg = max(range(len(restored_logits)), key=lambda i: float(restored_logits[i]))
+        raw_reference_arg = max(range(len(reference_logits)), key=lambda i: float(reference_logits[i]))
+        raw_top1_match = raw_restored_arg == raw_reference_arg
+        contradiction = False
+        if restored_top1 is not None and int(restored_top1) != raw_restored_arg:
+            contradiction = True
+        if reference_top1 is not None and int(reference_top1) != raw_reference_arg:
+            contradiction = True
+        if recorded_ftm is not None and recorded_ftm != raw_top1_match:
+            contradiction = True
+        if contradiction:
+            parity_failures.append('top1_contradicts_raw_logits')
+        top1_match = raw_top1_match
+    elif restored_top1 is not None and reference_top1 is not None:
+        top1_match = restored_top1 == reference_top1
+        if recorded_ftm is not None and recorded_ftm != top1_match:
+            parity_failures.append('top1_contradicts_metadata')
+    elif recorded_ftm is not None:
+        top1_match = recorded_ftm
     if top1_match is None:
         parity_failures.append('top1_unavailable')
     elif not top1_match:
@@ -1819,12 +1842,17 @@ def evaluate_parity_case(
         parity_failures.append('reference_not_uninterrupted')
 
     sparse_crossed: Optional[bool] = None
+    sparse_active: Optional[bool] = None
     if all(key in raw for key in ('pos0', 'n', 'idx_top_k', 'kpool')):
         pos0 = int(raw['pos0'])
         n_tokens = int(raw['n'])
         idx_top_k = int(raw['idx_top_k'])
         kpool = int(raw['kpool'])
-        sparse_crossed = (pos0 + n_tokens) > (idx_top_k + kpool - 1)
+        threshold = idx_top_k + kpool - 1
+        sparse_active = (pos0 + n_tokens) > threshold
+        # Require actual dense->sparse transition during post-restore continuation
+        # (starts at or below the threshold and crosses strictly past it).
+        sparse_crossed = pos0 <= threshold < (pos0 + n_tokens)
     elif family == 'qwen4' and restore == 'hybrid_prefix':
         # Q4 requires a sparse-threshold repeat, so the inputs must be recorded.
         coverage_failures.append('sparse_threshold_inputs_missing')
@@ -1839,11 +1867,13 @@ def evaluate_parity_case(
         'path': path,
         'path_label': path_raw,
         'prefix_len': prefix_len,
+        'cosine_raw': cosine,
         'cosine': None if cosine is None else round(cosine, 6),
         'finite': finite,
         'top1_match': top1_match,
         'metrics_available': cosine is not None and top1_match is not None,
         'reference_kind': reference_kind,
+        'qsa_sparse_active': sparse_active,
         'qsa_sparse_threshold_crossed': sparse_crossed,
         'coverage_failures': coverage_failures,
         'parity_failures': parity_failures,
@@ -1896,6 +1926,16 @@ def run_parity_gate(
 
     add('hybrid_cases_present', bool(hybrid_cases), 'hybrid cases=' + str(len(hybrid_cases)))
     add(
+        'all_hybrid_cases_passed',
+        bool(hybrid_cases) and all(case['passed'] for case in hybrid_cases),
+        'failed hybrid cases='
+        + ', '.join(
+            f"{case['name']}:{'|'.join(case['failures'])}"
+            for case in hybrid_cases
+            if not case['passed']
+        ),
+    )
+    add(
         'prefix_len_above_' + str(min_prefix_len),
         bool(hybrid_cases)
         and all(case['prefix_len'] > min_prefix_len for case in hybrid_cases),
@@ -1913,21 +1953,35 @@ def run_parity_gate(
         all(path in paths for path in REQUIRED_PATHS),
         'passing paths=' + ', '.join(sorted(paths)),
     )
+    slot_path_pairs = {(case['slot'], case['path']) for case in passing_hybrid}
+    required_pairs = [(slot, path) for slot in PARITY_SLOTS for path in REQUIRED_PATHS]
+    add(
+        'slot_path_matrix_coverage',
+        all(pair in slot_path_pairs for pair in required_pairs),
+        'passing (slot,path) pairs='
+        + ', '.join(f'{s}:{p}' for s, p in sorted(slot_path_pairs)),
+    )
     add(
         'finite_logits',
         bool(hybrid_cases) and all(case['finite'] for case in hybrid_cases),
         'non-finite hybrid cases='
         + str(sum(0 if case['finite'] else 1 for case in hybrid_cases)),
     )
+    raw_cosines = [
+        case['cosine_raw']
+        for case in hybrid_cases
+        if case['cosine_raw'] is not None and math.isfinite(case['cosine_raw'])
+    ]
     add(
         'cosine_at_or_above_threshold',
         bool(hybrid_cases)
         and all(
-            case['cosine'] is not None and case['cosine'] >= min_cosine
+            case['cosine_raw'] is not None
+            and math.isfinite(case['cosine_raw'])
+            and case['cosine_raw'] >= min_cosine
             for case in hybrid_cases
         ),
-        'min cosine='
-        + str(min([case['cosine'] for case in hybrid_cases if case['cosine'] is not None], default=None)),
+        'min cosine=' + str(min(raw_cosines, default=None)),
     )
     add(
         'top1_first_token_match',
@@ -1936,7 +1990,15 @@ def run_parity_gate(
         + str(sum(0 if case['top1_match'] else 1 for case in hybrid_cases)),
     )
     def _control_diverged(case: Mapping[str, Any]) -> bool:
-        return bool(case['metrics_available']) and (
+        invalid_control_reasons = {
+            'reference_not_uninterrupted',
+            'top1_contradicts_raw_logits',
+            'top1_contradicts_metadata',
+            'cosine_contradicts_raw_logits',
+        }
+        if any(r in case['parity_failures'] for r in invalid_control_reasons):
+            return False
+        return bool(case['metrics_available']) and bool(case['finite']) and (
             'cosine_below_threshold' in case['parity_failures']
             or 'top1_first_token_mismatch' in case['parity_failures']
         )
@@ -1984,6 +2046,7 @@ def run_parity_gate(
         'coverage': {
             'slots': sorted(slots),
             'paths': sorted(paths),
+            'slot_path_pairs': [f'{s}:{p}' for s, p in sorted(slot_path_pairs)],
             'n_hybrid': len(hybrid_cases),
             'n_attention_only_control': len(control_cases),
             'n_sparse_threshold_crossed': sum(

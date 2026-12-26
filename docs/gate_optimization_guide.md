@@ -272,7 +272,7 @@ Every gate decision below follows directly from the exact physics of **`nvidia/N
 
 - **Optimal Config (`[OPTIMAL / VERIFIED]`):**
   1. **Wire Format:** Canonical **`MongrelKV` v2** (`fa_5_11_17_23`, **`l23q8_restq4`**, **`5,632.06 B/tok`** = `11.53 MB` @ `2,048` tok / `23.20 MB` [`22.1 MiB`] @ `4,120` tok — **`6.85×` smaller** than a `151.5 MiB` full-model KV prefix slot!).
-  2. **Zero-Copy Resident Page Cache + Binary Upload:** `POST /v1/mongrelkv/pages` (raw binary, `0.0 ms` base64 overhead, immutable SHA-256 content-addressed handles, tenant-scoped `HTTP 404` isolation) + `CacheVerificationMode::SessionPinnedTrusted` (`0.074–0.079 ms` prepare) + ARM64 `+fp16` NEON direct-to-FP16 dequant (`9.85 ms` @ `2,048` tok) & NEON split-half proportional RoPE (`PartialRopeDeltaTable` with `head_dim = 512`, `2.14 ms`).
+  2. **Zero-Copy Resident Page Cache + Binary Upload:** `POST /v1/mongrelkv/pages` (raw binary, `0.0 ms` base64 overhead, immutable SHA-256 content-addressed handles, tenant-scoped `HTTP 404` isolation) + `CacheVerificationMode::SessionPinnedTrusted` (`0.074–0.079 ms` prepare) + ARM64 NEON dequant to FP32 (`7.71 ms` @ `2,048` tok) & NEON split-half proportional RoPE (`PartialRopeDeltaTable` with `head_dim = 512`, `2.14 ms`; `9.85 ms` total load).
   3. **Framed Joint Multi-Doc Prefill Capture:** Always frame standalone captured pages with `<|turn>user\nMemory records:\n\n` and capture multi-entity pages jointly (`z1_joint_1024_l23q8`: `4/4` exact, `342.15 ms` TTFT).
   4. **Verified Live NPU Numbers:**
      - `W13A_H100` (`4,120` tok `l23q8_restq4`, `auto_syntax`): **`0.9853` (`68.06×` TTFT**, `26,680.6 -> 392.0 ms`, `15.57×` wall with `--pld`; **`62.5×` TTFT**, `14.60×` wall with `DFlash + --pld`).

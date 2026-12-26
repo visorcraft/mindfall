@@ -68,6 +68,7 @@ try:
         quantize_dequantize_kv,
         resolve_eos_token_ids,
         select_matched_scenario_subset,
+        verify_startup_concat_kv_equivalence,
     )
     from approach2_v6_literal_channel import (
         CrossAttnSpanReader,
@@ -116,6 +117,7 @@ except ImportError:
         quantize_dequantize_kv,
         resolve_eos_token_ids,
         select_matched_scenario_subset,
+        verify_startup_concat_kv_equivalence,
     )
     from approach2_v6_literal_channel import (
         CrossAttnSpanReader,
@@ -882,8 +884,8 @@ def _generate_with_scope_kv(
     return_details: bool = False,
     sliding_doc_logit_bias: Optional[float] = None,
     doc_logit_bias_vec: Optional[torch.Tensor] = None,
-    layer_bits_override: Optional[Dict[int, int]] = None,
-    token_bits_spans: Optional[Sequence[Tuple[int, int, int]]] = None,
+    layer_bits_override: Optional[Dict[int, Any]] = None,
+    token_bits_spans: Optional[Sequence[Tuple[int, int, Any]]] = None,
     value_permutation: Optional[Sequence[int]] = None,
     logit_bias_fn: Optional[Callable[[Sequence[int]], Dict[int, float]]] = None,
     step_callback: Optional[Callable[[Sequence[int]], None]] = None,
@@ -2543,7 +2545,7 @@ def _run_locked_120_suite(
     skip_int8: bool = False,
     int8_all_scopes: bool = False,
     l22_doc_bias: Optional[float] = None,
-    layer_bits_specs: Optional[Sequence[Tuple[str, Dict[int, int]]]] = None,
+    layer_bits_specs: Optional[Sequence[Tuple[str, Dict[int, Any]]]] = None,
     constrain_citations: bool = False,
     checkpoint_every: int = 20,
     micro_manifest_tokens: Optional[Sequence[int]] = None,
@@ -2564,6 +2566,7 @@ def _run_locked_120_suite(
     rank_weighted_compaction: bool = False,
     rank0_q8: bool = False,
     top2_q8: bool = False,
+    header_bf16_tokens: int = 0,
     query_ids_filter: Optional[Sequence[int]] = None,
     fast_arms: bool = False,
     span_trie_bias: float = 0.0,
@@ -2581,6 +2584,8 @@ def _run_locked_120_suite(
         )
     if not math.isfinite(float(rank0_attn_bias)):
         raise ValueError(f"rank0_attn_bias must be finite, got {rank0_attn_bias!r}")
+    if int(header_bf16_tokens) < 0:
+        raise ValueError(f"header_bf16_tokens must be >= 0, got {header_bf16_tokens!r}")
     resolved_scopes: List[str] = []
     for raw_sk in (suite2_scopes if suite2_scopes else [scope_name]):
         s_key = str(raw_sk).strip()
@@ -2595,7 +2600,7 @@ def _run_locked_120_suite(
 
     # Build & validate arm definitions before loading corpus, embeddings, or retriever.
     # Each tuple: (arm_name, arm_mode, quant_bits, scope_key, sliding_bias, layer_bits_override)
-    arms_cfg: List[Tuple[str, str, int, str, Optional[float], Optional[Dict[int, int]]]] = []
+    arms_cfg: List[Tuple[str, str, int, str, Optional[float], Optional[Dict[int, Any]]]] = []
     if not fast_arms:
         arms_cfg.extend([
             ("locked_arm0_mem_off", "mem_off", 16, primary_scope_key, None, None),
@@ -3037,6 +3042,7 @@ def _run_locked_120_suite(
                 or bool(clean_slot7_prefill)
                 or bool(rank0_q8)
                 or bool(top2_q8)
+                or int(header_bf16_tokens) > 0
             )
             chunk_intervals_by_id: Dict[str, List[Tuple[int, int]]] = {}
             chunk_slot_intervals: List[Tuple[str, int, int]] = []
@@ -3115,16 +3121,25 @@ def _run_locked_120_suite(
                             vec[st_p:en_p] += float(other_damp)
                     doc_bias_vec = vec
 
-                if bool(top2_q8) or bool(rank0_q8):
-                    q8_spans: List[Tuple[int, int, int]] = []
-                    if rank0_id and rank0_id in chunk_intervals_by_id:
-                        for st_p, en_p in chunk_intervals_by_id[rank0_id]:
-                            q8_spans.append((st_p, en_p, 8))
-                    if bool(top2_q8) and rank1_id and rank1_id in chunk_intervals_by_id:
-                        for st_p, en_p in chunk_intervals_by_id[rank1_id]:
-                            q8_spans.append((st_p, en_p, 8))
-                    if q8_spans:
-                        rank0_token_spans = q8_spans
+                if bool(top2_q8) or bool(rank0_q8) or int(header_bf16_tokens) > 0:
+                    q_spans: List[Tuple[int, int, int]] = []
+                    if bool(top2_q8) or bool(rank0_q8):
+                        if rank0_id and rank0_id in chunk_intervals_by_id:
+                            for st_p, en_p in chunk_intervals_by_id[rank0_id]:
+                                q_spans.append((st_p, en_p, 8))
+                        if bool(top2_q8) and rank1_id and rank1_id in chunk_intervals_by_id:
+                            for st_p, en_p in chunk_intervals_by_id[rank1_id]:
+                                q_spans.append((st_p, en_p, 8))
+                    # Apply BF16 header spans AFTER Q8 chunk spans so leading [mem:ID] headers
+                    # always retain full BF16 precision across every chunk.
+                    if int(header_bf16_tokens) > 0 and chunk_slot_intervals:
+                        h_len = int(header_bf16_tokens)
+                        for _cid_s, st_p, en_p in chunk_slot_intervals:
+                            h_en = min(en_p, st_p + h_len)
+                            if h_en > st_p:
+                                q_spans.append((st_p, h_en, 16))
+                    if q_spans:
+                        rank0_token_spans = q_spans
 
         block_pages_full: Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor]]] = None
         block_seg_spans: List[Tuple[int, int]] = []
@@ -4009,52 +4024,39 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
     if mem_off_max_abs_diff != 0.0:
         raise RuntimeError(f"mem_off identity FAILED: {mem_off_max_abs_diff}")
 
-    # Step 0b: Long-context (> sliding_window) active-path full_0_23 equivalence gate!
-    eq_seed = "Service alpha (port) is configured to 41827 in environment prod."
-    eq_long_doc = " ".join([eq_seed] * 48)
-    eq_q_txt = "What is the port of service alpha?"
-    eq_d_ids, eq_q_ids = build_paired_token_ids(tokenizer, eq_long_doc, eq_q_txt)
-    eq_full = torch.tensor([eq_d_ids + eq_q_ids], dtype=torch.long, device=device)
-    controller.set_off()
-    with torch.no_grad():
-        eq_ref_logits = base_model(input_ids=eq_full, use_cache=False).logits[:, -1, :].float()
-    eq_pages, eq_d_len = extract_doc_kv_pages_from_ids(
-        base_model, controller, eq_d_ids, str(device), SCOPE_LAYERS["full_0_23"]
+    # Step 0b: Shared hardened multi-suffix + non-repetitive long-context + 8-step cached decode gate!
+    eq_report = verify_startup_concat_kv_equivalence(
+        base_model,
+        controller,
+        tokenizer,
+        str(device),
+        scope_layers=SCOPE_LAYERS["full_0_23"],
+        quant_scope_layers=SCOPE_LAYERS["fa_5_11_17_23"],
+        quant_layer_bits={5: 4, 11: 4, 17: 4, 23: 8},
+        decode_steps=8,
+        require_cached_decode=True,
     )
-    controller.set_concat_kv(eq_pages, SCOPE_LAYERS["full_0_23"], target_device=device)
-    try:
-        with torch.no_grad():
-            eq_qt = torch.tensor([eq_q_ids], dtype=torch.long, device=device)
-            eq_pos = torch.arange(eq_d_len, eq_d_len + eq_qt.shape[1], device=device).unsqueeze(0)
-            eq_cat_logits = base_model(input_ids=eq_qt, position_ids=eq_pos, use_cache=True).logits[:, -1, :].float()
-    finally:
-        controller.set_off()
-    eq_max_diff = float((eq_ref_logits - eq_cat_logits).abs().max().item())
-    eq_cos = float(F.cosine_similarity(eq_ref_logits, eq_cat_logits, dim=-1).item())
-    eq_top1_match = bool(int(eq_ref_logits.argmax(-1).item()) == int(eq_cat_logits.argmax(-1).item()))
+    eq_d_len = int(eq_report["long_doc_tokens"])
+    eq_max_diff = float(eq_report["concat_full_0_23_long_max_abs_diff"])
+    eq_cos = float(eq_report["concat_full_0_23_long_cosine"])
+    eq_top1_match = bool(eq_report["concat_full_0_23_long_top1_match"])
     long_context_equiv_check = {
         "doc_tokens": eq_d_len,
+        "non_repetitive": True,
         "max_abs_diff": round(eq_max_diff, 5),
         "cosine": round(eq_cos, 6),
         "top1_match": eq_top1_match,
+        "short_suffixes": eq_report["short_suffixes"],
+        "cached_decode_continuation": eq_report.get("cached_decode_continuation"),
+        "quant_diagnostic": eq_report.get("quant_diagnostic"),
     }
     print(
-        f"[p57] long_context full_0_23 equiv (d_len={eq_d_len}): "
+        f"[p57] hardened startup full_0_23 equiv (d_len={eq_d_len}, "
+        f"suffixes={len(eq_report['short_suffixes'])}, "
+        f"decode_steps={(eq_report.get('cached_decode_continuation') or {}).get('steps', 0)}): "
         f"max_abs_diff={eq_max_diff:.5f} cos={eq_cos:.6f} top1_match={eq_top1_match}",
         flush=True,
     )
-    if eq_d_len <= 512:
-        raise RuntimeError(f"long_context equivalence probe too short: d_len={eq_d_len} <= 512")
-    if (
-        not torch.isfinite(eq_ref_logits).all()
-        or not torch.isfinite(eq_cat_logits).all()
-        or not math.isfinite(eq_cos)
-        or eq_cos < 0.995
-    ):
-        raise RuntimeError(
-            f"long_context full_0_23 equivalence FAILED at d_len={eq_d_len}: "
-            f"cos={eq_cos:.6f}, max_abs_diff={eq_max_diff:.5f}"
-        )
 
     parsed_suite2_scopes = (
         [s.strip() for s in str(args.suite2_scopes).split(",") if s.strip()]
@@ -4150,6 +4152,7 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             rank_weighted_compaction=bool(getattr(args, "suite2_rank_weighted_compaction", False)),
             rank0_q8=bool(getattr(args, "suite2_rank0_q8", False)),
             top2_q8=bool(getattr(args, "suite2_top2_q8", False)),
+            header_bf16_tokens=int(getattr(args, "suite2_header_bf16_tokens", 0)),
             query_ids_filter=(
                 [int(x.strip()) for x in str(args.suite2_query_ids).split(",") if x.strip()]
                 if str(getattr(args, "suite2_query_ids", "") or "").strip()
@@ -4170,6 +4173,7 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
                 "ban_protocol_echo": ban_proto_echo,
                 "ban_verbose_preamble": ban_verbose_preamble,
                 "pack_order": str(getattr(args, "suite2_pack_order", "forward")),
+                "header_bf16_tokens": int(getattr(args, "suite2_header_bf16_tokens", 0)),
                 "dataset_sha256": (
                     hashlib.sha256(Path(args.locked_eval).read_bytes()).hexdigest()
                     if Path(args.locked_eval).is_file()
@@ -4387,6 +4391,7 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
             rank_weighted_compaction=bool(getattr(args, "suite2_rank_weighted_compaction", False)),
             rank0_q8=bool(getattr(args, "suite2_rank0_q8", False)),
             top2_q8=bool(getattr(args, "suite2_top2_q8", False)),
+            header_bf16_tokens=int(getattr(args, "suite2_header_bf16_tokens", 0)),
             query_ids_filter=(
                 [int(x.strip()) for x in str(args.suite2_query_ids).split(",") if x.strip()]
                 if str(getattr(args, "suite2_query_ids", "") or "").strip()
@@ -4407,6 +4412,7 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
                 "ban_protocol_echo": ban_proto_echo,
                 "ban_verbose_preamble": ban_verbose_preamble,
                 "pack_order": str(getattr(args, "suite2_pack_order", "forward")),
+                "header_bf16_tokens": int(getattr(args, "suite2_header_bf16_tokens", 0)),
                 "dataset_sha256": (
                     hashlib.sha256(Path(args.locked_eval).read_bytes()).hexdigest()
                     if Path(args.locked_eval).is_file()
@@ -4425,10 +4431,10 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
     return report
 
 
-def _parse_named_layer_bits_specs(raw: str) -> List[Tuple[str, Dict[int, int]]]:
+def _parse_named_layer_bits_specs(raw: str) -> List[Tuple[str, Dict[int, Any]]]:
     from approach2_p58_mongrel_kv import parse_layer_bits_spec
 
-    specs: List[Tuple[str, Dict[int, int]]] = []
+    specs: List[Tuple[str, Dict[int, Any]]] = []
     s = str(raw or "").strip()
     if not s:
         return specs
@@ -4481,7 +4487,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite2-skip-int8", action="store_true", help="Skip the Suite 2 fake-INT8 arm to cut runtime")
     p.add_argument("--suite2-int8-all-scopes", action="store_true", help="Evaluate fake-INT8 for every scope in --suite2-scopes")
     p.add_argument("--l22-doc-bias", type=float, default=None, help="Optional additive doc-logit bias for sliding layers (e.g. -4.0)")
-    p.add_argument("--suite2-layer-bits", default="", help="Semicolon-separated named per-layer bitwidth specs, e.g. 'l23bf16=23:16,5:8,11:8,17:8'")
+    p.add_argument("--suite2-layer-bits", default="", help="Semicolon-separated named per-layer bitwidth specs, e.g. 'l23bf16=23:16,5:8,11:8,17:8' or asymmetric 'l23q8_k8v4=23:8,5:8/4,11:8/4,17:8/4'")
     p.add_argument("--suite2-constrain-citations", action="store_true", help="Apply fail-closed comma-group & attribute-header citation constraint against retained authorized IDs, logging raw & constrained metrics")
     p.add_argument("--suite2-micro-manifest-tokens", default="", help="Comma-separated Idea #1 exact-symbol micro-manifest token budgets (e.g. '32,64')")
     p.add_argument("--suite2-micro-manifest-controls", action="store_true", help="Add header-only and irrelevant-header causal control arms for the largest --suite2-micro-manifest-tokens budget")
@@ -4501,6 +4507,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite2-rank-weighted-compaction", action="store_true", help="Opt-in rank-weighted budget compaction preserving top-2 hits + diff headers before compacting ranks 2..7")
     p.add_argument("--suite2-rank0-q8", action="store_true", help="Opt-in per-token Q8 precision promotion for rank-0 chunk tokens inside mixed-bit quantized KV arms")
     p.add_argument("--suite2-top2-q8", action="store_true", help="Opt-in per-token Q8 precision promotion for both rank-0 and rank-1 chunk tokens inside mixed-bit quantized KV arms")
+    p.add_argument("--suite2-header-bf16-tokens", type=int, default=0, help="Opt-in per-chunk leading BF16 header token protection inside quantized KV arms (0 = disabled; e.g. 16–32 protects [mem:ID] headers)")
     p.add_argument("--suite2-query-ids", default="", help="Optional comma-separated 0-based query indices to evaluate for rapid diagnostic probes (empty = all)")
     p.add_argument("--suite2-fast-arms", action="store_true", help="Skip mem_off, prompt_text_rag, bf16, and dual_channel arms to run only explicit --suite2-layer-bits / int8 arms rapidly")
     p.add_argument("--suite2-span-trie-bias", type=float, default=0.0, help="Opt-in AuthorizedSpanTrie conditional next-token literal bias strength (0.0 disables)")

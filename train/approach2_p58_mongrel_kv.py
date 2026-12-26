@@ -39,7 +39,7 @@ import random
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -126,19 +126,38 @@ def quantize_dequantize_kv(
     return dq.to(orig_dtype)
 
 
+LayerBitsSpec = Union[int, Tuple[int, int]]
+
+
+def normalize_layer_kv_bits(spec: LayerBitsSpec) -> Tuple[int, int]:
+    """Normalize a layer bitwidth spec (`int` or `(k_bits, v_bits)`) to `(k_bits, v_bits)`."""
+    if isinstance(spec, (tuple, list)):
+        if len(spec) != 2:
+            raise ValueError(f"Asymmetric KV bits tuple must have length 2, got {spec!r}")
+        kb, vb = int(spec[0]), int(spec[1])
+    else:
+        kb = vb = int(spec)
+    if kb not in (4, 8, 16) or vb not in (4, 8, 16):
+        raise ValueError(f"KV bitwidths must be in {{4, 8, 16}}, got K={kb}, V={vb}")
+    return kb, vb
+
+
 def parse_layer_bits_spec(
     spec: str,
     *,
     allowed_layers: Optional[Sequence[int]] = None,
     require_all_layers: bool = False,
-) -> Dict[int, int]:
-    """Parse per-layer bitwidth overrides like `'23:16,5:8,11:8,17:8'`.
+) -> Dict[int, LayerBitsSpec]:
+    """Parse per-layer bitwidth overrides like `'23:16,5:8,11:8,17:8'` or asymmetric
+    `'23:8,5:8/4,11:8/4,17:8/4'` (`K_bits/V_bits`).
 
+    Uniform entries (or `k==v`) return plain `int` for full backwards compatibility;
+    asymmetric `k != v` entries return `(k_bits, v_bits)`.
     When `allowed_layers` is provided, rejects any layer ID outside that scope.
     When `require_all_layers` is True (requires `allowed_layers`), also fails
     closed unless every layer in `allowed_layers` is explicitly specified.
     """
-    out: Dict[int, int] = {}
+    out: Dict[int, LayerBitsSpec] = {}
     if require_all_layers and allowed_layers is None:
         raise ValueError("require_all_layers=True requires explicit allowed_layers")
     s = str(spec or "").strip()
@@ -157,18 +176,29 @@ def parse_layer_bits_spec(
             raise ValueError(f"Invalid layer:bits entry {tok!r} in {spec!r}")
         lid_s, bits_s = tok.split(":", 1)
         lid = int(lid_s.strip())
-        bits = int(bits_s.strip())
+        bits_clean = bits_s.strip()
         if lid < 0 or lid >= 42:
             raise ValueError(f"Layer index {lid} out of range [0, 41] in {spec!r}")
-        if bits not in (4, 8, 16):
-            raise ValueError(f"Layer {lid} bits={bits} must be in {{4, 8, 16}}")
+        if "/" in bits_clean:
+            kv_parts = bits_clean.split("/")
+            if len(kv_parts) != 2:
+                raise ValueError(
+                    f"Layer {lid} asymmetric bits {bits_clean!r} must have exact form K/V in {spec!r}"
+                )
+            kb, vb = normalize_layer_kv_bits((int(kv_parts[0].strip()), int(kv_parts[1].strip())))
+            parsed_val: LayerBitsSpec = kb if kb == vb else (kb, vb)
+        else:
+            b = int(bits_clean)
+            if b not in (4, 8, 16):
+                raise ValueError(f"Layer {lid} bits={b} must be in {{4, 8, 16}}")
+            parsed_val = b
         if allowed_set is not None and lid not in allowed_set:
             raise ValueError(
                 f"Layer {lid} in {spec!r} is outside scope layers {sorted(allowed_set)}"
             )
         if lid in out:
             raise ValueError(f"Duplicate layer {lid} in {spec!r}")
-        out[lid] = bits
+        out[lid] = parsed_val
     if require_all_layers and allowed_set is not None:
         missing = sorted(allowed_set - set(out.keys()))
         if missing:
@@ -257,39 +287,414 @@ def shuffle_kv_values(
 def quantize_pages_per_layer(
     pages: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
     scope_layers: Sequence[int],
-    default_bits: int,
-    layer_bits_override: Optional[Dict[int, int]] = None,
+    default_bits: LayerBitsSpec,
+    layer_bits_override: Optional[Dict[int, LayerBitsSpec]] = None,
     group_size: int = 32,
-    token_bits_spans: Optional[Sequence[Tuple[int, int, int]]] = None,
+    token_bits_spans: Optional[Sequence[Tuple[int, int, LayerBitsSpec]]] = None,
 ) -> Dict[int, Tuple[torch.Tensor, torch.Tensor]]:
-    """Quantize each scope layer's `(K, V)` pair using exact MongrelKV v1 fake-quant.
+    """Quantize each scope layer's `(K, V)` pair using exact MongrelKV fake-quant.
 
+    Supports both uniform (`int`) and asymmetric (`(k_bits, v_bits)`) per-layer specs.
     When `token_bits_spans` is provided as a sequence of `(start_tok, end_tok, bits)`
-    intervals, those token positions are quantized at their span bitwidth (e.g., Q8 for
-    rank-0 chunk tokens) while all remaining tokens use the layer's base bitwidth.
+    intervals (applied in order so later spans such as BF16 headers take precedence),
+    those token positions are quantized at their span bitwidth while remaining tokens
+    use the layer's base bitwidth.
     """
     ovr = layer_bits_override or {}
     out: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
     for li in scope_layers:
         li_i = int(li)
-        b = int(ovr.get(li_i, default_bits))
+        kb, vb = normalize_layer_kv_bits(ovr.get(li_i, default_bits))
         k_t, v_t = pages[li_i]
-        k_q = quantize_dequantize_kv(k_t, b, group_size=group_size)
-        v_q = quantize_dequantize_kv(v_t, b, group_size=group_size)
+        k_q = quantize_dequantize_kv(k_t, kb, group_size=group_size)
+        v_q = quantize_dequantize_kv(v_t, vb, group_size=group_size)
         if token_bits_spans:
             seq_len = int(k_t.shape[-2])
             k_q = k_q.clone()
             v_q = v_q.clone()
+            eff_k_bits = [kb] * seq_len
+            eff_v_bits = [vb] * seq_len
             for sp_st, sp_en, sp_bits in token_bits_spans:
                 st = max(0, min(seq_len, int(sp_st)))
                 en = max(st, min(seq_len, int(sp_en)))
-                sb = int(sp_bits)
-                if en <= st or sb == b:
+                skb, svb = normalize_layer_kv_bits(sp_bits)
+                if en <= st:
                     continue
-                k_q[:, :, st:en, :] = quantize_dequantize_kv(k_t[:, :, st:en, :], sb, group_size=group_size)
-                v_q[:, :, st:en, :] = quantize_dequantize_kv(v_t[:, :, st:en, :], sb, group_size=group_size)
+                if any(b != skb for b in eff_k_bits[st:en]):
+                    k_q[:, :, st:en, :] = quantize_dequantize_kv(
+                        k_t[:, :, st:en, :], skb, group_size=group_size
+                    )
+                    eff_k_bits[st:en] = [skb] * (en - st)
+                if any(b != svb for b in eff_v_bits[st:en]):
+                    v_q[:, :, st:en, :] = quantize_dequantize_kv(
+                        v_t[:, :, st:en, :], svb, group_size=group_size
+                    )
+                    eff_v_bits[st:en] = [svb] * (en - st)
         out[li_i] = (k_q, v_q)
     return out
+
+
+def compute_asymmetric_kv_bytes_per_token(
+    kv_shapes: Dict[int, Tuple[int, int]],
+    layer_bits_map: Dict[int, LayerBitsSpec],
+    group_size: int = 32,
+) -> Dict[str, float]:
+    """Compute theoretical K+V bytes/token for per-layer uniform or asymmetric K/V bitwidths."""
+    total_floats = 0
+    total_bytes = 0.0
+    for li, (n_kv, hdim) in kv_shapes.items():
+        kb, vb = normalize_layer_kv_bits(layer_bits_map[int(li)])
+        n_el_each = int(n_kv) * int(hdim)
+        total_floats += 2 * n_el_each
+        for b in (kb, vb):
+            if b == 16:
+                total_bytes += n_el_each * 2.0
+            else:
+                n_groups = math.ceil(n_el_each / float(group_size))
+                total_bytes += (n_el_each * (b / 8.0)) + (n_groups * 2.0)
+    return {
+        "layers": float(len(kv_shapes)),
+        "floats_per_token": float(total_floats),
+        "bytes_per_token": round(total_bytes, 2),
+        "kb_for_2048_tokens": round(total_bytes * 2048.0 / 1024.0, 2),
+        "mb_for_4096_tokens": round(total_bytes * 4096.0 / (1024.0 * 1024.0), 3),
+    }
+
+
+def _quantile_sorted(vals: Sequence[float], q: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(float(v) for v in vals)
+    if len(s) == 1:
+        return s[0]
+    pos = max(0.0, min(float(len(s) - 1), float(q) * float(len(s) - 1)))
+    lo = int(math.floor(pos))
+    hi = min(len(s) - 1, int(math.ceil(pos)))
+    frac = pos - float(lo)
+    return s[lo] * (1.0 - frac) + s[hi] * frac
+
+
+def _sdpa_fp32_from_qkv(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    mask: Optional[torch.Tensor],
+    scale: float,
+) -> torch.Tensor:
+    qf = q.float()
+    kf = k.float().to(device=qf.device)
+    vf = v.float().to(device=qf.device)
+    n_q_heads = int(qf.shape[1])
+    n_kv_heads = int(kf.shape[1])
+    if n_q_heads != n_kv_heads:
+        if n_kv_heads <= 0 or (n_q_heads % n_kv_heads) != 0:
+            raise ValueError(f"Incompatible query heads {n_q_heads} vs KV heads {n_kv_heads}")
+        n_rep = n_q_heads // n_kv_heads
+        kf = _repeat_kv(kf, n_rep)
+        vf = _repeat_kv(vf, n_rep)
+    scores = torch.matmul(qf, kf.transpose(-2, -1)) * float(scale)
+    if mask is not None:
+        m = mask.to(device=qf.device)
+        if m.dtype == torch.bool:
+            scores = scores.masked_fill(~m, -1e9)
+            probs = F.softmax(scores, dim=-1)
+            probs = torch.where(m, probs, torch.zeros_like(probs))
+        else:
+            neg_thresh = (torch.finfo(m.dtype).min * 0.5) if m.dtype.is_floating_point else -1e8
+            valid = torch.isfinite(m) & (m > neg_thresh)
+            safe_bias = torch.where(valid, m.float(), torch.zeros_like(m, dtype=torch.float32))
+            scores = torch.where(valid, scores + safe_bias, torch.full_like(scores, -1e9))
+            probs = F.softmax(scores, dim=-1)
+            probs = torch.where(valid, probs, torch.zeros_like(probs))
+    else:
+        probs = F.softmax(scores, dim=-1)
+    return torch.matmul(probs, vf)
+
+
+def compute_frozen_query_sdpa_kv_decomposition(
+    frozen_queries_by_layer: Mapping[int, Tuple[Any, ...]],
+    ref_pages: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
+    quant_pages: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
+    *,
+    donor_layer_map: Optional[Mapping[int, int]] = None,
+    early_owner_layers: Sequence[int] = (5, 11, 17),
+    donor_layers: Sequence[int] = (23,),
+    shared_consumer_layers: Sequence[int] = (29, 35, 41),
+    eps: float = 1e-8,
+) -> Dict[str, Any]:
+    """Post-SDPA frozen-query `d_K` vs `d_V` vs joint `d_H` decomposition.
+
+    For each layer `l` with frozen reference query `Q_l` and mask:
+      - `o_ref = P(K) V`
+      - `o_K   = P(K_hat) V`      -> `d_K = ||o_K - o_ref||_2 / (||o_ref||_2 + eps)`
+      - `o_V   = P(K) V_hat`      -> `d_V = ||o_V - o_ref||_2 / (||o_ref||_2 + eps)`
+      - `o_KV  = P(K_hat) V_hat`  -> `d_H = ||o_KV - o_ref||_2 / (||o_ref||_2 + eps)`
+
+    Reports per-layer / per-head p50, p95, p99, worst head, and reference norm,
+    grouped cleanly across early owners `[5,11,17]`, donor `[23]`, and shared consumers `[29,35,41]`.
+    """
+    dmap = {int(k): int(v) for k, v in (donor_layer_map or {}).items()}
+    per_layer: Dict[str, Any] = {}
+    group_defs = {
+        "early_owners": {int(x) for x in early_owner_layers},
+        "global_donor": {int(x) for x in donor_layers},
+        "shared_consumers": {int(x) for x in shared_consumer_layers},
+    }
+    group_buckets: Dict[str, List[Dict[str, Any]]] = {k: [] for k in (*group_defs.keys(), "all_layers")}
+
+    for li_raw in sorted(frozen_queries_by_layer.keys()):
+        li = int(li_raw)
+        src_li = dmap.get(li, li)
+        if src_li not in ref_pages or src_li not in quant_pages:
+            raise ValueError(f"Layer {li} (kv source {src_li}) missing from ref_pages or quant_pages")
+        entry = frozen_queries_by_layer[li_raw]
+        if len(entry) == 3:
+            q_t, mask_t, scale_val = entry
+            k_self, v_self = None, None
+        elif len(entry) == 5:
+            q_t, mask_t, scale_val, k_self, v_self = entry
+        else:
+            raise ValueError(
+                f"frozen_queries_by_layer[{li}] must be (q, mask, scale) or (q, mask, scale, k_self, v_self)"
+            )
+        k_ref, v_ref = ref_pages[src_li]
+        k_hat, v_hat = quant_pages[src_li]
+        if k_self is not None and v_self is not None:
+            ks = k_self.to(device=k_ref.device, dtype=k_ref.dtype)
+            vs = v_self.to(device=v_ref.device, dtype=v_ref.dtype)
+            k_ref_full = torch.cat([k_ref, ks], dim=2)
+            v_ref_full = torch.cat([v_ref, vs], dim=2)
+            k_hat_full = torch.cat([k_hat.to(device=k_ref.device, dtype=k_ref.dtype), ks], dim=2)
+            v_hat_full = torch.cat([v_hat.to(device=v_ref.device, dtype=v_ref.dtype), vs], dim=2)
+        else:
+            k_ref_full, v_ref_full = k_ref, v_ref
+            k_hat_full = k_hat.to(device=k_ref.device, dtype=k_ref.dtype)
+            v_hat_full = v_hat.to(device=v_ref.device, dtype=v_ref.dtype)
+
+        o_ref = _sdpa_fp32_from_qkv(q_t, k_ref_full, v_ref_full, mask_t, float(scale_val))
+        o_k = _sdpa_fp32_from_qkv(q_t, k_hat_full, v_ref_full, mask_t, float(scale_val))
+        o_v = _sdpa_fp32_from_qkv(q_t, k_ref_full, v_hat_full, mask_t, float(scale_val))
+        o_kv = _sdpa_fp32_from_qkv(q_t, k_hat_full, v_hat_full, mask_t, float(scale_val))
+
+        ref_norm = o_ref.norm(dim=-1)  # [B, H_q, S_q]
+        denom = ref_norm + float(eps)
+        d_k_t = (o_k - o_ref).norm(dim=-1) / denom
+        d_v_t = (o_v - o_ref).norm(dim=-1) / denom
+        d_h_t = (o_kv - o_ref).norm(dim=-1) / denom
+        abs_h_t = (o_kv - o_ref).norm(dim=-1)
+
+        n_heads = int(o_ref.shape[1])
+        head_rows: List[Dict[str, Any]] = []
+        layer_dh_vals: List[float] = []
+        layer_dk_vals: List[float] = []
+        layer_dv_vals: List[float] = []
+        worst_row: Optional[Dict[str, Any]] = None
+        for hi in range(n_heads):
+            dh_h = [float(x) for x in d_h_t[:, hi, :].reshape(-1).tolist()]
+            dk_h = [float(x) for x in d_k_t[:, hi, :].reshape(-1).tolist()]
+            dv_h = [float(x) for x in d_v_t[:, hi, :].reshape(-1).tolist()]
+            abs_h = [float(x) for x in abs_h_t[:, hi, :].reshape(-1).tolist()]
+            rn_h = [float(x) for x in ref_norm[:, hi, :].reshape(-1).tolist()]
+            layer_dh_vals.extend(dh_h)
+            layer_dk_vals.extend(dk_h)
+            layer_dv_vals.extend(dv_h)
+            worst_pos_idx = max(range(len(dh_h)), key=lambda idx: dh_h[idx]) if dh_h else 0
+            row = {
+                "layer": li,
+                "kv_source_layer": src_li,
+                "head": hi,
+                "d_H_median": round(_quantile_sorted(dh_h, 0.50), 6),
+                "d_H_p95": round(_quantile_sorted(dh_h, 0.95), 6),
+                "d_H_p99": round(_quantile_sorted(dh_h, 0.99), 6),
+                "d_H_max": round(max(dh_h) if dh_h else 0.0, 6),
+                "d_K_mean": round(sum(dk_h) / max(1, len(dk_h)), 6),
+                "d_K_max": round(max(dk_h) if dk_h else 0.0, 6),
+                "d_V_mean": round(sum(dv_h) / max(1, len(dv_h)), 6),
+                "d_V_max": round(max(dv_h) if dv_h else 0.0, 6),
+                "abs_err_at_worst": round(abs_h[worst_pos_idx] if abs_h else 0.0, 6),
+                "ref_norm_at_worst": round(rn_h[worst_pos_idx] if rn_h else 0.0, 6),
+                "mean_ref_norm": round(sum(rn_h) / max(1, len(rn_h)), 6),
+            }
+            head_rows.append(row)
+            if worst_row is None or row["d_H_max"] > worst_row["d_H_max"]:
+                worst_row = row
+            group_buckets["all_layers"].append(row)
+            for gname, gset in group_defs.items():
+                if li in gset:
+                    group_buckets[gname].append(row)
+
+        per_layer[str(li)] = {
+            "kv_source_layer": src_li,
+            "heads": head_rows,
+            "d_H_median": round(_quantile_sorted(layer_dh_vals, 0.50), 6),
+            "d_H_p95": round(_quantile_sorted(layer_dh_vals, 0.95), 6),
+            "d_H_p99": round(_quantile_sorted(layer_dh_vals, 0.99), 6),
+            "d_H_max": round(max(layer_dh_vals) if layer_dh_vals else 0.0, 6),
+            "d_K_p95": round(_quantile_sorted(layer_dk_vals, 0.95), 6),
+            "d_K_p99": round(_quantile_sorted(layer_dk_vals, 0.99), 6),
+            "d_K_max": round(max(layer_dk_vals) if layer_dk_vals else 0.0, 6),
+            "d_V_p95": round(_quantile_sorted(layer_dv_vals, 0.95), 6),
+            "d_V_p99": round(_quantile_sorted(layer_dv_vals, 0.99), 6),
+            "d_V_max": round(max(layer_dv_vals) if layer_dv_vals else 0.0, 6),
+            "worst_head": worst_row,
+        }
+
+    groups_summary: Dict[str, Any] = {}
+    for gname, rows in group_buckets.items():
+        if not rows:
+            groups_summary[gname] = None
+            continue
+        dh_maxes = [r["d_H_max"] for r in rows]
+        dk_maxes = [r["d_K_max"] for r in rows]
+        dv_maxes = [r["d_V_max"] for r in rows]
+        worst = max(rows, key=lambda r: r["d_H_max"])
+        groups_summary[gname] = {
+            "n_heads": len(rows),
+            "layers": sorted({int(r["layer"]) for r in rows}),
+            "d_H_median": round(_quantile_sorted(dh_maxes, 0.50), 6),
+            "d_H_p95": round(_quantile_sorted(dh_maxes, 0.95), 6),
+            "d_H_p99": round(_quantile_sorted(dh_maxes, 0.99), 6),
+            "d_H_max": round(max(dh_maxes), 6),
+            "d_K_p95": round(_quantile_sorted(dk_maxes, 0.95), 6),
+            "d_K_p99": round(_quantile_sorted(dk_maxes, 0.99), 6),
+            "d_K_max": round(max(dk_maxes), 6),
+            "d_V_p95": round(_quantile_sorted(dv_maxes, 0.95), 6),
+            "d_V_p99": round(_quantile_sorted(dv_maxes, 0.99), 6),
+            "d_V_max": round(max(dv_maxes), 6),
+            "worst_head": worst,
+        }
+
+    return {
+        "layers": per_layer,
+        "groups": groups_summary,
+    }
+
+
+def compute_per_head_kv_fidelity(
+    ref_pages: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
+    quant_pages: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
+    scope_layers: Sequence[int],
+    *,
+    frozen_queries_by_layer: Optional[Mapping[int, Tuple[Any, ...]]] = None,
+    donor_layer_map: Optional[Mapping[int, int]] = None,
+) -> Dict[str, Any]:
+    """Cheap label-free per-head KV fidelity check between reference and quantized KV.
+
+    Reports per-layer / per-head tensor cosine similarity, relative L2 error, and max abs diff
+    for both K and V (`min_k_cos`, `min_v_cos`, `max_k_rel_l2`, `max_v_rel_l2`). When
+    `frozen_queries_by_layer` is provided, also computes true post-SDPA frozen-query
+    `d_K` vs `d_V` vs joint `d_H` decomposition across early owners, donor, and shared layers.
+    """
+    per_layer: Dict[str, Any] = {}
+    min_k_cos = 1.0
+    min_v_cos = 1.0
+    max_k_rel_l2 = 0.0
+    max_v_rel_l2 = 0.0
+    for li in scope_layers:
+        li_i = int(li)
+        if li_i not in ref_pages or li_i not in quant_pages:
+            raise ValueError(f"Layer {li_i} missing from ref_pages or quant_pages")
+        kr, vr = ref_pages[li_i]
+        kq, vq = quant_pages[li_i]
+        if tuple(kr.shape) != tuple(kq.shape) or tuple(vr.shape) != tuple(vq.shape):
+            raise ValueError(
+                f"Layer {li_i} shape mismatch: ref=({tuple(kr.shape)},{tuple(vr.shape)}) "
+                f"vs quant=({tuple(kq.shape)},{tuple(vq.shape)})"
+            )
+        n_heads = int(kr.shape[1])
+        head_stats: List[Dict[str, float]] = []
+        for hi in range(n_heads):
+            kr_h = kr[:, hi, :, :].float().reshape(-1)
+            kq_h = kq[:, hi, :, :].float().reshape(-1).to(kr_h.device)
+            vr_h = vr[:, hi, :, :].float().reshape(-1)
+            vq_h = vq[:, hi, :, :].float().reshape(-1).to(vr_h.device)
+            k_cos = float(F.cosine_similarity(kr_h.unsqueeze(0), kq_h.unsqueeze(0), dim=-1).item())
+            v_cos = float(F.cosine_similarity(vr_h.unsqueeze(0), vq_h.unsqueeze(0), dim=-1).item())
+            k_rel = float((kr_h - kq_h).norm() / kr_h.norm().clamp_min(1e-8))
+            v_rel = float((vr_h - vq_h).norm() / vr_h.norm().clamp_min(1e-8))
+            k_max = float((kr_h - kq_h).abs().max().item()) if kr_h.numel() else 0.0
+            v_max = float((vr_h - vq_h).abs().max().item()) if vr_h.numel() else 0.0
+            min_k_cos = min(min_k_cos, k_cos)
+            min_v_cos = min(min_v_cos, v_cos)
+            max_k_rel_l2 = max(max_k_rel_l2, k_rel)
+            max_v_rel_l2 = max(max_v_rel_l2, v_rel)
+            head_stats.append(
+                {
+                    "head": hi,
+                    "k_cos": round(k_cos, 6),
+                    "v_cos": round(v_cos, 6),
+                    "k_rel_l2": round(k_rel, 6),
+                    "v_rel_l2": round(v_rel, 6),
+                    "k_max_abs": round(k_max, 6),
+                    "v_max_abs": round(v_max, 6),
+                }
+            )
+        per_layer[str(li_i)] = head_stats
+    out: Dict[str, Any] = {
+        "layers": per_layer,
+        "min_k_cos": round(min_k_cos, 6),
+        "min_v_cos": round(min_v_cos, 6),
+        "max_k_rel_l2": round(max_k_rel_l2, 6),
+        "max_v_rel_l2": round(max_v_rel_l2, 6),
+    }
+    if frozen_queries_by_layer:
+        out["sdpa_kv_decomposition"] = compute_frozen_query_sdpa_kv_decomposition(
+            frozen_queries_by_layer,
+            ref_pages,
+            quant_pages,
+            donor_layer_map=donor_layer_map,
+        )
+    return out
+
+
+def compute_kv_attention_capture_diagnostics(
+    attn_scores_by_layer: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
+    doc_len: int,
+    *,
+    donor_and_shared_layers: Optional[Sequence[int]] = None,
+) -> Dict[str, Any]:
+    """Telemetry-only label-free attention-capture diagnostic (NOT a standalone quality/promotion gate).
+
+    Measures the share of decode attention mass landing on document KV tokens
+    (`sum_{0..doc_len} softmax(scores)`). Because attention mass alone cannot detect V corruption
+    (e.g. shuffled V) or Slot-0 decoy copying, use this strictly as auxiliary telemetry alongside
+    post-SDPA `d_H`/`d_K`/`d_V` decomposition and locked Suite 1 / Suite 2 quality gates.
+    """
+    d_len = int(doc_len)
+    if d_len <= 0:
+        raise ValueError(f"doc_len must be > 0, got {doc_len!r}")
+    per_layer: Dict[str, float] = {}
+    all_vals: List[float] = []
+    for li, (scores, valid_m) in sorted(attn_scores_by_layer.items()):
+        if int(scores.shape[-1]) < d_len:
+            raise ValueError(
+                f"Layer {li} attention key dim {int(scores.shape[-1])} < doc_len {d_len}"
+            )
+        vm = valid_m.to(device=scores.device)
+        masked = scores.float().masked_fill(~vm, -1e9)
+        probs = F.softmax(masked, dim=-1)
+        probs = torch.where(vm, probs, torch.zeros_like(probs))
+        doc_share = float(probs[..., :d_len].sum(dim=-1).mean().item())
+        per_layer[str(int(li))] = round(doc_share, 6)
+        all_vals.append(doc_share)
+    donor_shared_vals: List[float] = []
+    if donor_and_shared_layers:
+        for li in donor_and_shared_layers:
+            k = str(int(li))
+            if k in per_layer:
+                donor_shared_vals.append(per_layer[k])
+    return {
+        "telemetry_only": True,
+        "not_a_promotion_gate": True,
+        "doc_len": d_len,
+        "per_layer_doc_attn_share": per_layer,
+        "mean_doc_attn_share": round(sum(all_vals) / len(all_vals), 6) if all_vals else 0.0,
+        "donor_and_shared_doc_attn_share": (
+            round(sum(donor_shared_vals) / len(donor_shared_vals), 6)
+            if donor_shared_vals
+            else None
+        ),
+    }
 
 
 def compute_kv_bytes_per_token(
@@ -496,6 +901,10 @@ class MongrelKvDonorAdapter(nn.Module):
         return sum(p.numel() for p in self.parameters())
 
 
+class _StopAfterMaxCaptureLayer(Exception):
+    """Internal sentinel raised once the highest target layer captures live KV during VJP replay."""
+
+
 class MongrelKvController:
     """Non-destructive wrapper around Gemma4TextAttention layers for P5.8 MongrelKV.
 
@@ -519,10 +928,12 @@ class MongrelKvController:
         self._installed = False
 
         self.enabled: bool = False
-        self.mode: str = "off"  # "off" | "capture" | "concat_kv" | "partitioned_residual"
+        self.mode: str = "off"  # "off" | "capture" | "capture_live" | "concat_kv" | "partitioned_residual"
         self.target_layers: Set[int] = set()
         self.captured_kv: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+        self._capture_live_stop_layer: Optional[int] = None
         self.doc_kv: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+        self.doc_kv_leaves: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
         self.donor_adapter: Optional[MongrelKvDonorAdapter] = None
         self.sliding_donor_layer: int = SLIDING_DONOR_LAYER
         self.full_donor_layer: int = FULL_DONOR_LAYER
@@ -534,11 +945,13 @@ class MongrelKvController:
         self.captured_doc_inputs: Dict[int, Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]] = {}
         self.doc_kv_live_recompute: bool = False
         self.doc_inputs_for_recompute: Dict[int, Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]] = {}
-        self.doc_kv_quant_bits_by_layer: Dict[int, int] = {}
+        self.doc_kv_quant_bits_by_layer: Dict[int, LayerBitsSpec] = {}
         self.capture_attn_layers: Set[int] = set()
         self.capture_attn_query_indices: Optional[torch.Tensor] = None
         self.capture_attn_detach: bool = True
+        self.capture_attn_queries: bool = False
         self.captured_attn_scores: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+        self.captured_attn_queries: Dict[int, Tuple[Any, ...]] = {}
         self.sliding_window: Optional[int] = (
             int(sliding_window) if sliding_window is not None else self._detect_sliding_window()
         )
@@ -645,7 +1058,9 @@ class MongrelKvController:
         self.mode = "off"
         self.target_layers = set()
         self.doc_kv = {}
+        self.doc_kv_leaves = {}
         self.captured_kv = {}
+        self._capture_live_stop_layer = None
         self.doc_logit_bias = 0.0
         self.sliding_doc_logit_bias = None
         self.doc_logit_bias_vec = None
@@ -657,15 +1072,26 @@ class MongrelKvController:
         self.capture_attn_layers = set()
         self.capture_attn_query_indices = None
         self.capture_attn_detach = True
+        self.capture_attn_queries = False
         self.captured_attn_scores = {}
+        self.captured_attn_queries = {}
         self._reset_cache_tracking()
 
-    def start_capture(self, layer_indices: Sequence[int], *, capture_doc_inputs: bool = False) -> None:
+    def start_capture(
+        self,
+        layer_indices: Sequence[int],
+        *,
+        capture_doc_inputs: bool = False,
+        live_grad: bool = False,
+    ) -> None:
         self.enabled = True
-        self.mode = "capture"
+        self.mode = "capture_live" if live_grad else "capture"
         self.target_layers = set(int(i) for i in layer_indices)
         self.captured_kv = {}
-        self.capture_doc_inputs = bool(capture_doc_inputs)
+        self._capture_live_stop_layer = (
+            max(self.target_layers) if (live_grad and self.target_layers) else None
+        )
+        self.capture_doc_inputs = bool(capture_doc_inputs) and (not live_grad)
         self.captured_doc_inputs = {}
         self._reset_cache_tracking()
 
@@ -673,7 +1099,7 @@ class MongrelKvController:
         self,
         doc_inputs: Optional[Dict[int, Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]]],
         *,
-        quant_bits_by_layer: Optional[Dict[int, int]] = None,
+        quant_bits_by_layer: Optional[Dict[int, LayerBitsSpec]] = None,
     ) -> None:
         """Enable live per-layer K/V recomputation from detached doc hidden states (with STE quant)."""
         if not doc_inputs:
@@ -684,7 +1110,7 @@ class MongrelKvController:
         self.doc_kv_live_recompute = True
         self.doc_inputs_for_recompute = dict(doc_inputs)
         self.doc_kv_quant_bits_by_layer = {
-            int(k): int(v) for k, v in (quant_bits_by_layer or {}).items()
+            int(k): normalize_layer_kv_bits(v) for k, v in (quant_bits_by_layer or {}).items()
         }
 
     def set_attn_capture(
@@ -693,18 +1119,23 @@ class MongrelKvController:
         *,
         query_indices: Optional[torch.Tensor] = None,
         detach: bool = True,
+        capture_queries: bool = False,
     ) -> None:
         """Capture scaled attention scores `(scores_fp32, valid_mask)` on specified layers."""
         if not layer_indices:
             self.capture_attn_layers = set()
             self.capture_attn_query_indices = None
             self.capture_attn_detach = True
+            self.capture_attn_queries = False
             self.captured_attn_scores = {}
+            self.captured_attn_queries = {}
             return
         self.capture_attn_layers = {int(i) for i in layer_indices}
         self.capture_attn_query_indices = query_indices
         self.capture_attn_detach = bool(detach)
+        self.capture_attn_queries = bool(capture_queries)
         self.captured_attn_scores = {}
+        self.captured_attn_queries = {}
 
     def resolve_global_attention_layers(self, scope_layers: Sequence[int]) -> List[int]:
         """Return sorted owning + shared-consumer global (non-sliding) layers covered by `scope_layers`."""
@@ -732,6 +1163,7 @@ class MongrelKvController:
         doc_logit_bias: float = 0.0,
         sliding_doc_logit_bias: Optional[float] = None,
         doc_logit_bias_vec: Optional[torch.Tensor] = None,
+        requires_kv_grad: bool = False,
     ) -> None:
         dev = target_device if target_device is not None else self._default_device()
         req = sorted(set(int(i) for i in scope_layers))
@@ -740,6 +1172,7 @@ class MongrelKvController:
             raise ValueError(f"doc_kv missing required scope layers: {missing}")
         expected_doc_len: Optional[int] = None
         staged: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+        leaves: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
         for li in req:
             k_t, v_t = doc_kv[li]
             if k_t.ndim != 4 or v_t.ndim != 4 or tuple(k_t.shape) != tuple(v_t.shape):
@@ -754,7 +1187,15 @@ class MongrelKvController:
                 raise ValueError(
                     f"doc_kv[{li}] doc_len={d_len} does not match expected doc_len={expected_doc_len}"
                 )
-            staged[li] = (k_t.to(device=dev, non_blocking=True), v_t.to(device=dev, non_blocking=True))
+            k_dev = k_t.to(device=dev, non_blocking=True)
+            v_dev = v_t.to(device=dev, non_blocking=True)
+            if requires_kv_grad:
+                k_leaf = k_dev.detach().clone().requires_grad_(True)
+                v_leaf = v_dev.detach().clone().requires_grad_(True)
+                staged[li] = (k_leaf, v_leaf)
+                leaves[li] = (k_leaf, v_leaf)
+            else:
+                staged[li] = (k_dev, v_dev)
         staged_bias_vec: Optional[torch.Tensor] = None
         if doc_logit_bias_vec is not None:
             if doc_logit_bias_vec.ndim == 2:
@@ -781,6 +1222,7 @@ class MongrelKvController:
         self.mode = "concat_kv"
         self.target_layers = set(req)
         self.doc_kv = staged
+        self.doc_kv_leaves = leaves
         self.doc_logit_bias = float(doc_logit_bias)
         self.sliding_doc_logit_bias = (
             float(sliding_doc_logit_bias) if sliding_doc_logit_bias is not None else None
@@ -792,8 +1234,22 @@ class MongrelKvController:
         self.capture_attn_layers = set()
         self.capture_attn_query_indices = None
         self.capture_attn_detach = True
+        self.capture_attn_queries = False
         self.captured_attn_scores = {}
+        self.captured_attn_queries = {}
         self._reset_cache_tracking()
+
+    def consume_doc_kv_grads(
+        self,
+    ) -> Dict[int, Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]]:
+        """Collect detached `(dL/dK_l, dL/dV_l)` from leaf KV tensors and clear leaf references."""
+        out: Dict[int, Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]] = {}
+        for li, (k_leaf, v_leaf) in self.doc_kv_leaves.items():
+            gk = k_leaf.grad.detach().clone() if k_leaf.grad is not None else None
+            gv = v_leaf.grad.detach().clone() if v_leaf.grad is not None else None
+            out[int(li)] = (gk, gv)
+        self.doc_kv_leaves = {}
+        return out
 
     def set_doc_logit_bias_vec(
         self,
@@ -902,6 +1358,9 @@ class MongrelKvController:
         q_s: torch.Tensor,
         k_rep: torch.Tensor,
         ext_mask: torch.Tensor,
+        *,
+        k_self: Optional[torch.Tensor] = None,
+        v_self: Optional[torch.Tensor] = None,
     ) -> None:
         if layer_idx not in self.capture_attn_layers:
             return
@@ -923,6 +1382,21 @@ class MongrelKvController:
             self.captured_attn_scores[layer_idx] = (scores.detach(), valid_mask.detach())
         else:
             self.captured_attn_scores[layer_idx] = (scores, valid_mask.detach())
+        if self.capture_attn_queries:
+            if k_self is not None and v_self is not None:
+                self.captured_attn_queries[layer_idx] = (
+                    q_sub.detach(),
+                    mask_sub.detach(),
+                    scale,
+                    k_self.detach(),
+                    v_self.detach(),
+                )
+            else:
+                self.captured_attn_queries[layer_idx] = (
+                    q_sub.detach(),
+                    mask_sub.detach(),
+                    scale,
+                )
 
     def _make_wrapped_forward(
         self,
@@ -938,15 +1412,28 @@ class MongrelKvController:
             cache: Any = None,
             **kwargs: Any,
         ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-            if not self.enabled or self.mode == "off":
+            active_cache = cache if cache is not None else kwargs.get("past_key_values")
+
+            def _call_orig() -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+                if cache is not None:
+                    return orig_fwd(
+                        hidden_states=hidden_states,
+                        position_embeddings=position_embeddings,
+                        attention_mask=attention_mask,
+                        shared_kv_states=shared_kv_states,
+                        cache=cache,
+                        **kwargs,
+                    )
                 return orig_fwd(
                     hidden_states=hidden_states,
                     position_embeddings=position_embeddings,
                     attention_mask=attention_mask,
                     shared_kv_states=shared_kv_states,
-                    cache=cache,
                     **kwargs,
                 )
+
+            if not self.enabled or self.mode == "off":
+                return _call_orig()
 
             if self.mode == "capture":
                 if (not getattr(attn, "is_kv_shared_layer", False)) and (layer_idx in self.target_layers):
@@ -959,24 +1446,21 @@ class MongrelKvController:
                             hidden_states.detach(),
                             (cos_c.detach(), sin_c.detach()),
                         )
-                return orig_fwd(
-                    hidden_states=hidden_states,
-                    position_embeddings=position_embeddings,
-                    attention_mask=attention_mask,
-                    shared_kv_states=shared_kv_states,
-                    cache=cache,
-                    **kwargs,
-                )
+                return _call_orig()
+
+            if self.mode == "capture_live":
+                if (not getattr(attn, "is_kv_shared_layer", False)) and (layer_idx in self.target_layers):
+                    k_cap, v_cap = self._compute_kv_only(attn, hidden_states, position_embeddings)
+                    self.captured_kv[layer_idx] = (k_cap, v_cap)
+                    if (
+                        self._capture_live_stop_layer is not None
+                        and layer_idx == self._capture_live_stop_layer
+                    ):
+                        raise _StopAfterMaxCaptureLayer()
+                return _call_orig()
 
             if self.mode == "partitioned_residual":
-                attn_out, attn_weights = orig_fwd(
-                    hidden_states=hidden_states,
-                    position_embeddings=position_embeddings,
-                    attention_mask=attention_mask,
-                    shared_kv_states=shared_kv_states,
-                    cache=cache,
-                    **kwargs,
-                )
+                attn_out, attn_weights = _call_orig()
                 if layer_idx in self.target_layers and self.donor_adapter is not None:
                     is_sl = bool(getattr(attn, "is_sliding", False))
                     d_idx = self.sliding_donor_layer if is_sl else self.full_donor_layer
@@ -1006,27 +1490,13 @@ class MongrelKvController:
             # mode == "concat_kv"
             is_shared = bool(getattr(attn, "is_kv_shared_layer", False))
             if (not is_shared) and (layer_idx not in self.target_layers):
-                return orig_fwd(
-                    hidden_states=hidden_states,
-                    position_embeddings=position_embeddings,
-                    attention_mask=attention_mask,
-                    shared_kv_states=shared_kv_states,
-                    cache=cache,
-                    **kwargs,
-                )
+                return _call_orig()
 
             if is_shared:
                 is_sl = self._layer_is_sliding(attn)
                 donor_idx = self.sliding_donor_layer if is_sl else self.full_donor_layer
                 if donor_idx not in self.target_layers or donor_idx not in self.doc_kv:
-                    return orig_fwd(
-                        hidden_states=hidden_states,
-                        position_embeddings=position_embeddings,
-                        attention_mask=attention_mask,
-                        shared_kv_states=shared_kv_states,
-                        cache=cache,
-                        **kwargs,
-                    )
+                    return _call_orig()
                 k_use, v_use = shared_kv_states[attn.layer_type]
                 q_s, _, _, input_shape = self._compute_qkv(attn, hidden_states, position_embeddings)
                 q_len = int(q_s.shape[2])
@@ -1059,7 +1529,15 @@ class MongrelKvController:
                 )
                 n_rep = int(getattr(attn, "num_key_value_groups", 1))
                 k_rep_sh = _repeat_kv(k_use.to(q_s.dtype), n_rep)
-                self._maybe_record_attn_scores(layer_idx, attn, q_s, k_rep_sh, ext_mask)
+                self._maybe_record_attn_scores(
+                    layer_idx,
+                    attn,
+                    q_s,
+                    k_rep_sh,
+                    ext_mask,
+                    k_self=k_use[:, :, doc_len:, :],
+                    v_self=v_use[:, :, doc_len:, :],
+                )
                 attn_out = F.scaled_dot_product_attention(
                     q_s,
                     k_rep_sh,
@@ -1077,13 +1555,16 @@ class MongrelKvController:
             assert k_self is not None and v_self is not None
             q_len = int(q_s.shape[2])
             cache_seen: Optional[int] = None
-            if cache is not None:
-                if id(cache) != self._active_cache_id:
-                    self._active_cache_id = id(cache)
+            if active_cache is not None:
+                if id(active_cache) != self._active_cache_id:
+                    self._active_cache_id = id(active_cache)
                     self._self_seen_by_layer = {}
                     self._donor_seen_by_type = {}
-                k_self, v_self = cache.update(k_self, v_self, layer_idx, kwargs=kwargs)
-                get_seq_len = getattr(cache, "get_seq_length", None)
+                try:
+                    k_self, v_self = active_cache.update(k_self, v_self, layer_idx)
+                except TypeError:
+                    k_self, v_self = active_cache.update(k_self, v_self, layer_idx, kwargs=kwargs)
+                get_seq_len = getattr(active_cache, "get_seq_length", None)
                 if callable(get_seq_len):
                     try:
                         cache_seen = int(get_seq_len(layer_idx))
@@ -1108,17 +1589,23 @@ class MongrelKvController:
                     dk = dk_live + (dk_ref - dk_live).detach()
                     dv = dv_live + (dv_ref - dv_live).detach()
                 else:
-                    q_bits_live = self.doc_kv_quant_bits_by_layer.get(layer_idx, 16)
-                    if q_bits_live in (4, 8):
-                        dk = dk_live + (quantize_dequantize_kv(dk_live, q_bits_live) - dk_live).detach()
-                        dv = dv_live + (quantize_dequantize_kv(dv_live, q_bits_live) - dv_live).detach()
-                    elif q_bits_live == 16 and dk_live.dtype != torch.bfloat16:
+                    kb_live, vb_live = normalize_layer_kv_bits(
+                        self.doc_kv_quant_bits_by_layer.get(layer_idx, 16)
+                    )
+                    if kb_live in (4, 8):
+                        dk = dk_live + (quantize_dequantize_kv(dk_live, kb_live) - dk_live).detach()
+                    elif kb_live == 16 and dk_live.dtype != torch.bfloat16:
                         dk_bf = dk_live.to(dtype=torch.bfloat16).to(dtype=dk_live.dtype)
-                        dv_bf = dv_live.to(dtype=torch.bfloat16).to(dtype=dv_live.dtype)
                         dk = dk_live + (dk_bf - dk_live).detach()
+                    else:
+                        dk = dk_live
+                    if vb_live in (4, 8):
+                        dv = dv_live + (quantize_dequantize_kv(dv_live, vb_live) - dv_live).detach()
+                    elif vb_live == 16 and dv_live.dtype != torch.bfloat16:
+                        dv_bf = dv_live.to(dtype=torch.bfloat16).to(dtype=dv_live.dtype)
                         dv = dv_live + (dv_bf - dv_live).detach()
                     else:
-                        dk, dv = dk_live, dv_live
+                        dv = dv_live
             else:
                 dk, dv = self.doc_kv[layer_idx]
             if dk.dtype != k_self.dtype:
@@ -1126,7 +1613,7 @@ class MongrelKvController:
                 dv = dv.to(dtype=v_self.dtype)
             doc_len = int(dk.shape[2])
             self_k_len = int(k_self.shape[2])
-            if cache is None:
+            if active_cache is None:
                 total_self_seen = self_k_len
             else:
                 prev_seen = self._self_seen_by_layer.get(layer_idx, 0)
@@ -1170,7 +1657,15 @@ class MongrelKvController:
             )
             n_rep = int(getattr(attn, "num_key_value_groups", 1))
             k_rep_own = _repeat_kv(k_cat, n_rep)
-            self._maybe_record_attn_scores(layer_idx, attn, q_s, k_rep_own, ext_mask)
+            self._maybe_record_attn_scores(
+                layer_idx,
+                attn,
+                q_s,
+                k_rep_own,
+                ext_mask,
+                k_self=k_self,
+                v_self=v_self,
+            )
             attn_out = F.scaled_dot_product_attention(
                 q_s,
                 k_rep_own,
@@ -1227,6 +1722,415 @@ def extract_doc_kv_pages_from_ids(
     if return_doc_inputs:
         return pages, int(inp_ids.shape[1]), doc_inputs
     return pages, int(inp_ids.shape[1])
+
+
+def replay_doc_kv_vjp(
+    base_model: Any,
+    controller: MongrelKvController,
+    doc_ids: Sequence[int],
+    device: str,
+    layer_indices: Sequence[int],
+    kv_grads: Dict[int, Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]],
+    pos_offset: int = 0,
+    position_ids_override: Optional[Sequence[int]] = None,
+    *,
+    deterministic_dropout: bool = True,
+) -> int:
+    """Pass 2 of Two-Pass Full-Document VJP Replay (W20 / MHSP / CHSP).
+
+    Replays the document forward `0..=max(layer_indices)` under autograd (early-exiting
+    immediately after the highest target layer captures live `(K, V)`) and backpropagates
+    the exact vector-Jacobian product:
+        `L_vjp = sum_l <sg(g^K_l), K_l(theta)> + <sg(g^V_l), V_l(theta)>`
+    into ALL document-writer layers `0..=max(layer_indices)`.
+
+    Gradient-checkpointing safe: temporarily disables checkpointing ONLY on target layers
+    so intermediate non-target layers remain checkpointed while captured `(K, V)` stay
+    attached to the autograd graph. Fails closed if any active term is non-finite or
+    detached from autograd.
+    """
+    active_layers: List[int] = []
+    for li in sorted({int(i) for i in layer_indices}):
+        gk, gv = kv_grads.get(li, (None, None))
+        if gk is not None and not torch.isfinite(gk).all():
+            raise RuntimeError(f"replay_doc_kv_vjp received non-finite K gradient for layer {li}")
+        if gv is not None and not torch.isfinite(gv).all():
+            raise RuntimeError(f"replay_doc_kv_vjp received non-finite V gradient for layer {li}")
+        if gk is not None or gv is not None:
+            active_layers.append(li)
+    if not active_layers:
+        return 0
+
+    inp_ids = torch.tensor([list(doc_ids)], dtype=torch.long, device=device)
+    if position_ids_override is not None:
+        if len(position_ids_override) != int(inp_ids.shape[1]):
+            raise ValueError(
+                f"position_ids_override length {len(position_ids_override)} != doc_ids length {int(inp_ids.shape[1])}"
+            )
+        pos_ids = torch.tensor(
+            [list(int(p) for p in position_ids_override)], dtype=torch.long, device=device
+        )
+    else:
+        start_pos = int(pos_offset)
+        pos_ids = torch.arange(start_pos, start_pos + inp_ids.shape[1], device=device).unsqueeze(0)
+
+    saved_gc_flags: List[Tuple[nn.Module, bool]] = []
+    saved_dropout_modes: List[Tuple[nn.Module, bool]] = []
+    for li in active_layers:
+        if 0 <= li < len(controller.layers):
+            layer_mod = controller.layers[li]
+            if hasattr(layer_mod, "gradient_checkpointing"):
+                saved_gc_flags.append((layer_mod, bool(getattr(layer_mod, "gradient_checkpointing"))))
+                setattr(layer_mod, "gradient_checkpointing", False)
+    if deterministic_dropout:
+        for mod in base_model.modules():
+            if isinstance(mod, nn.Dropout) and mod.training:
+                saved_dropout_modes.append((mod, True))
+                mod.eval()
+
+    controller.start_capture(active_layers, live_grad=True)
+    captured: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+    try:
+        try:
+            base_model(input_ids=inp_ids, position_ids=pos_ids, use_cache=False)
+        except _StopAfterMaxCaptureLayer:
+            pass
+        captured = dict(controller.captured_kv)
+        # Switch controller off for non-target recomputation while keeping dropout & GC
+        # flags pinned throughout `vjp_surrogate.backward()` so checkpoint recompute
+        # matches Pass 2 forward bit-for-bit.
+        controller.set_off()
+        vjp_terms: List[torch.Tensor] = []
+        for li in active_layers:
+            if li not in captured:
+                raise RuntimeError(
+                    f"replay_doc_kv_vjp failed to capture live KV for layer {li} (got {sorted(captured.keys())})"
+                )
+            k_live, v_live = captured[li]
+            gk, gv = kv_grads[li]
+            if gk is not None:
+                if not k_live.requires_grad:
+                    raise RuntimeError(
+                        f"replay_doc_kv_vjp captured detached K tensor at layer {li}; check gradient checkpointing / requires_grad"
+                    )
+                vjp_terms.append(
+                    (k_live.float() * gk.to(device=k_live.device, dtype=torch.float32).detach()).sum()
+                )
+            if gv is not None:
+                if not v_live.requires_grad:
+                    raise RuntimeError(
+                        f"replay_doc_kv_vjp captured detached V tensor at layer {li}; check gradient checkpointing / requires_grad"
+                    )
+                vjp_terms.append(
+                    (v_live.float() * gv.to(device=v_live.device, dtype=torch.float32).detach()).sum()
+                )
+
+        if not vjp_terms:
+            return 0
+        vjp_surrogate = torch.stack(vjp_terms).sum()
+        vjp_surrogate.backward()
+        return len(active_layers)
+    finally:
+        controller.set_off()
+        for layer_mod, orig_gc in saved_gc_flags:
+            setattr(layer_mod, "gradient_checkpointing", orig_gc)
+        for mod, _ in saved_dropout_modes:
+            mod.train(True)
+
+
+def verify_startup_concat_kv_equivalence(
+    base_model: Any,
+    controller: MongrelKvController,
+    tokenizer: Any,
+    device: str,
+    *,
+    scope_layers: Sequence[int] = SCOPE_LAYERS["full_0_23"],
+    quant_scope_layers: Optional[Sequence[int]] = None,
+    quant_layer_bits: Optional[Dict[int, LayerBitsSpec]] = None,
+    min_cosine: float = 0.995,
+    decode_steps: int = 8,
+    require_cached_decode: bool = False,
+) -> Dict[str, Any]:
+    """Hardened startup equivalence gate shared across P5.8, P5.7, and LoRA training:
+    1. Multi-suffix verification (3 distinct questions over a heterogeneous multi-record document)
+       with strict `torch.isfinite` enforcement on both reference and concat_kv logits.
+    2. Non-repetitive long-context (`d_len > 512`) probe with unique numbered records.
+    3. Multi-step (`decode_steps=8`) teacher-forced cached continuation verifying live
+       `past_key_values` rollover and single-token position tracking against uninterrupted decode.
+    4. Optional quantized (`l23q8_restq4` / asymmetric `K=Q8, V=Q4`) logit cosine, post-SDPA
+       frozen-query `d_K`/`d_V`/`d_H` decomposition across early owners / donor / shared layers,
+       and telemetry-only attention-capture share.
+    """
+    eq_doc = (
+        "[mem:101] Service alpha (port) is configured to 41827 in environment prod; owner is platform-net. [/mem:101]\n"
+        "[mem:102] Service beta (port) is configured to 52911 in environment staging; owner is edge-infra. [/mem:102]\n"
+        "[mem:103] Service gamma (port) is deprecated since release v4.2; replacement is alpha. [/mem:103]"
+    )
+    suffixes = [
+        "What is the port of service alpha?",
+        "Which owner team manages service beta in staging?",
+        "What is the port of service delta in environment prod?",
+    ]
+    suffix_results: List[Dict[str, Any]] = []
+    for s_idx, q_str in enumerate(suffixes):
+        eq_d_ids, eq_q_ids = build_paired_token_ids(tokenizer, eq_doc, q_str)
+        eq_full = torch.tensor([eq_d_ids + eq_q_ids], dtype=torch.long, device=device)
+        controller.set_off()
+        with torch.no_grad():
+            full_ref_logits = base_model(input_ids=eq_full, use_cache=False).logits[:, -1, :].float()
+        eq_pages, eq_d_len = extract_doc_kv_pages_from_ids(
+            base_model, controller, eq_d_ids, device, scope_layers
+        )
+        controller.set_concat_kv(eq_pages, scope_layers, target_device=torch.device(device))
+        try:
+            with torch.no_grad():
+                eq_qt = torch.tensor([eq_q_ids], dtype=torch.long, device=device)
+                eq_pos = torch.arange(eq_d_len, eq_d_len + eq_qt.shape[1], device=device).unsqueeze(0)
+                cat_logits = base_model(input_ids=eq_qt, position_ids=eq_pos, use_cache=True).logits[:, -1, :].float()
+        finally:
+            controller.set_off()
+        if not torch.isfinite(full_ref_logits).all() or not torch.isfinite(cat_logits).all():
+            raise RuntimeError(
+                f"concat_kv equivalence FAILED on suffix {s_idx}: non-finite logits detected"
+            )
+        max_diff = float((full_ref_logits - cat_logits).abs().max().item())
+        cos = float(F.cosine_similarity(full_ref_logits, cat_logits, dim=-1).item())
+        top1 = bool(int(full_ref_logits.argmax(-1).item()) == int(cat_logits.argmax(-1).item()))
+        if not math.isfinite(cos) or cos < float(min_cosine):
+            raise RuntimeError(
+                f"concat_kv equivalence FAILED on suffix {s_idx}: cos={cos:.6f}, max_abs_diff={max_diff:.5f}"
+            )
+        suffix_results.append(
+            {
+                "suffix_idx": s_idx,
+                "max_abs_diff": round(max_diff, 5),
+                "cosine": round(cos, 6),
+                "top1_match": top1,
+                "doc_tokens": int(eq_d_len),
+            }
+        )
+
+    # Non-repetitive long-context (> sliding_window=512) probe with distinct records
+    # plus teacher-forced cached continuation (`decode_steps` steps).
+    long_q = "What is the port and owner of svc_039?"
+    long_records: List[str] = []
+    leq_d_ids: List[int] = []
+    leq_q_ids: List[int] = []
+    for batch_end in (48, 84, 128, 180):
+        while len(long_records) < batch_end:
+            i = len(long_records)
+            long_records.append(
+                f"[mem:{1000 + i}] service=svc_{i:03d} host=node-{i % 17:02d}.internal port={20000 + i * 37} "
+                f"owner=team_{chr(97 + (i % 26))}{i % 9} shard=s{i:02d} region=r{i % 5} [/mem:{1000 + i}]"
+            )
+        leq_d_ids, leq_q_ids = build_paired_token_ids(tokenizer, "\n".join(long_records), long_q)
+        if len(leq_d_ids) > 540:
+            break
+    leq_full = torch.tensor([leq_d_ids + leq_q_ids], dtype=torch.long, device=device)
+    n_decode_steps = max(0, int(decode_steps))
+    controller.set_off()
+    ref_step_tokens: List[int] = []
+    ref_step_logits: List[torch.Tensor] = []
+    with torch.no_grad():
+        ref_out = base_model(input_ids=leq_full, use_cache=(n_decode_steps > 0))
+        lfull_ref_logits = ref_out.logits[:, -1, :].float()
+        ref_past = getattr(ref_out, "past_key_values", None)
+        if n_decode_steps > 0 and ref_past is not None:
+            cur_ref_l = lfull_ref_logits
+            cur_pos = int(leq_full.shape[1])
+            for _step in range(n_decode_steps):
+                next_tok = int(cur_ref_l.argmax(-1).item())
+                ref_step_tokens.append(next_tok)
+                step_ids = torch.tensor([[next_tok]], dtype=torch.long, device=device)
+                step_pos = torch.tensor([[cur_pos]], dtype=torch.long, device=device)
+                ref_out_s = base_model(
+                    input_ids=step_ids,
+                    position_ids=step_pos,
+                    past_key_values=ref_past,
+                    use_cache=True,
+                )
+                ref_past = getattr(ref_out_s, "past_key_values", None)
+                cur_ref_l = ref_out_s.logits[:, -1, :].float()
+                ref_step_logits.append(cur_ref_l)
+                cur_pos += 1
+                if ref_past is None:
+                    break
+        elif n_decode_steps > 0 and require_cached_decode:
+            raise RuntimeError(
+                "concat_kv startup gate requires cached decode continuation, "
+                "but reference forward returned past_key_values=None"
+            )
+
+    leq_pages, leq_d_len = extract_doc_kv_pages_from_ids(
+        base_model, controller, leq_d_ids, device, scope_layers
+    )
+    cat_step_logits: List[torch.Tensor] = []
+    controller.set_concat_kv(leq_pages, scope_layers, target_device=torch.device(device))
+    try:
+        with torch.no_grad():
+            leq_qt = torch.tensor([leq_q_ids], dtype=torch.long, device=device)
+            leq_pos = torch.arange(leq_d_len, leq_d_len + leq_qt.shape[1], device=device).unsqueeze(0)
+            cat_out = base_model(input_ids=leq_qt, position_ids=leq_pos, use_cache=True)
+            lcat_logits = cat_out.logits[:, -1, :].float()
+            cat_past = getattr(cat_out, "past_key_values", None)
+            if ref_step_tokens and cat_past is not None:
+                cur_pos = leq_d_len + int(leq_qt.shape[1])
+                for next_tok in ref_step_tokens:
+                    step_ids = torch.tensor([[next_tok]], dtype=torch.long, device=device)
+                    step_pos = torch.tensor([[cur_pos]], dtype=torch.long, device=device)
+                    cat_out_s = base_model(
+                        input_ids=step_ids,
+                        position_ids=step_pos,
+                        past_key_values=cat_past,
+                        use_cache=True,
+                    )
+                    cat_past = getattr(cat_out_s, "past_key_values", None)
+                    cat_step_logits.append(cat_out_s.logits[:, -1, :].float())
+                    cur_pos += 1
+                    if cat_past is None:
+                        break
+            elif ref_step_tokens and require_cached_decode:
+                raise RuntimeError(
+                    "concat_kv startup gate requires cached decode continuation, "
+                    "but concat_kv forward returned past_key_values=None"
+                )
+    finally:
+        controller.set_off()
+    leq_max_diff = float((lfull_ref_logits - lcat_logits).abs().max().item())
+    leq_cos = float(F.cosine_similarity(lfull_ref_logits, lcat_logits, dim=-1).item())
+    leq_top1 = bool(int(lfull_ref_logits.argmax(-1).item()) == int(lcat_logits.argmax(-1).item()))
+    if leq_d_len <= 512:
+        raise RuntimeError(f"concat_kv long equivalence probe too short: d_len={leq_d_len} <= 512")
+    if (
+        not torch.isfinite(lfull_ref_logits).all()
+        or not torch.isfinite(lcat_logits).all()
+        or not math.isfinite(leq_cos)
+        or leq_cos < float(min_cosine)
+    ):
+        raise RuntimeError(
+            f"concat_kv(d_len={leq_d_len}) non-repetitive long equivalence FAILED: "
+            f"cos={leq_cos:.6f}, max_abs_diff={leq_max_diff:.5f}"
+        )
+
+    cached_decode_report: Optional[Dict[str, Any]] = None
+    if ref_step_logits and cat_step_logits:
+        n_cmp = min(len(ref_step_logits), len(cat_step_logits))
+        if require_cached_decode and n_cmp < n_decode_steps:
+            raise RuntimeError(
+                f"concat_kv cached decode continuation produced {n_cmp} steps < required {n_decode_steps}"
+            )
+        min_step_cos = 1.0
+        max_step_diff = 0.0
+        worst_step = 0
+        top1_matches = 0
+        for s_idx in range(n_cmp):
+            rl = ref_step_logits[s_idx]
+            cl = cat_step_logits[s_idx]
+            if not torch.isfinite(rl).all() or not torch.isfinite(cl).all():
+                raise RuntimeError(
+                    f"concat_kv cached decode continuation FAILED at step {s_idx}: non-finite logits"
+                )
+            scos = float(F.cosine_similarity(rl, cl, dim=-1).item())
+            sdiff = float((rl - cl).abs().max().item())
+            if not math.isfinite(scos) or scos < float(min_cosine):
+                raise RuntimeError(
+                    f"concat_kv cached decode continuation FAILED at step {s_idx}: "
+                    f"cos={scos:.6f} < {min_cosine}, max_abs_diff={sdiff:.5f}"
+                )
+            if scos < min_step_cos:
+                min_step_cos = scos
+                worst_step = s_idx
+            max_step_diff = max(max_step_diff, sdiff)
+            if int(rl.argmax(-1).item()) == int(cl.argmax(-1).item()):
+                top1_matches += 1
+        cached_decode_report = {
+            "steps": n_cmp,
+            "min_cosine": round(min_step_cos, 6),
+            "max_abs_diff": round(max_step_diff, 5),
+            "worst_step": worst_step,
+            "top1_matches": top1_matches,
+            "top1_mismatches": n_cmp - top1_matches,
+        }
+
+    quant_diag: Optional[Dict[str, Any]] = None
+    if quant_scope_layers and quant_layer_bits:
+        q_scope = tuple(int(x) for x in quant_scope_layers)
+        q_pages = quantize_pages_per_layer(
+            leq_pages, q_scope, default_bits=8, layer_bits_override=quant_layer_bits
+        )
+        global_layers = controller.resolve_global_attention_layers(q_scope)
+        last_q_idx = torch.tensor([len(leq_q_ids) - 1], dtype=torch.long, device=device)
+        donor_layer_map: Dict[int, int] = {}
+        for gl in global_layers:
+            if gl < len(controller.layers) and bool(
+                getattr(controller.layers[gl].self_attn, "is_kv_shared_layer", False)
+            ):
+                donor_layer_map[gl] = controller.full_donor_layer
+        # Capture frozen reference queries on the unquantized q_scope pass for true post-SDPA d_K/d_V.
+        frozen_ref_queries: Dict[int, Tuple[Any, ...]] = {}
+        if global_layers:
+            controller.set_concat_kv(leq_pages, q_scope, target_device=torch.device(device))
+            controller.set_attn_capture(
+                global_layers, query_indices=last_q_idx, detach=True, capture_queries=True
+            )
+            try:
+                with torch.no_grad():
+                    leq_qt = torch.tensor([leq_q_ids], dtype=torch.long, device=device)
+                    leq_pos = torch.arange(leq_d_len, leq_d_len + leq_qt.shape[1], device=device).unsqueeze(0)
+                    _ = base_model(input_ids=leq_qt, position_ids=leq_pos, use_cache=True)
+                    frozen_ref_queries = dict(controller.captured_attn_queries)
+            finally:
+                controller.set_off()
+        fidelity = compute_per_head_kv_fidelity(
+            leq_pages,
+            q_pages,
+            q_scope,
+            frozen_queries_by_layer=frozen_ref_queries or None,
+            donor_layer_map=donor_layer_map or None,
+        )
+        controller.set_concat_kv(q_pages, q_scope, target_device=torch.device(device))
+        controller.set_attn_capture(global_layers, query_indices=last_q_idx, detach=True)
+        try:
+            with torch.no_grad():
+                leq_qt = torch.tensor([leq_q_ids], dtype=torch.long, device=device)
+                leq_pos = torch.arange(leq_d_len, leq_d_len + leq_qt.shape[1], device=device).unsqueeze(0)
+                q_logits = base_model(input_ids=leq_qt, position_ids=leq_pos, use_cache=True).logits[:, -1, :].float()
+                q_attn = dict(controller.captured_attn_scores)
+        finally:
+            controller.set_off()
+        q_cos = float(F.cosine_similarity(lfull_ref_logits, q_logits, dim=-1).item())
+        donor_shared = [
+            li
+            for li in global_layers
+            if li == controller.full_donor_layer or li >= controller.first_consumer_layer
+        ]
+        attn_cap = (
+            compute_kv_attention_capture_diagnostics(
+                q_attn, leq_d_len, donor_and_shared_layers=donor_shared
+            )
+            if q_attn
+            else None
+        )
+        quant_diag = {
+            "scope_layers": list(q_scope),
+            "long_quant_vs_full_cosine": round(q_cos, 6),
+            "per_head_fidelity": fidelity,
+            "attention_capture": attn_cap,
+        }
+
+    return {
+        "short_suffixes": suffix_results,
+        "concat_full_0_23_max_abs_diff": suffix_results[0]["max_abs_diff"],
+        "concat_full_0_23_cosine": suffix_results[0]["cosine"],
+        "concat_full_0_23_top1_match": suffix_results[0]["top1_match"],
+        "long_doc_tokens": int(leq_d_len),
+        "long_doc_non_repetitive": True,
+        "concat_full_0_23_long_max_abs_diff": round(leq_max_diff, 5),
+        "concat_full_0_23_long_cosine": round(leq_cos, 6),
+        "concat_full_0_23_long_top1_match": leq_top1,
+        "cached_decode_continuation": cached_decode_report,
+        "quant_diagnostic": quant_diag,
+    }
 
 
 def _rotate_half_exact(x: torch.Tensor) -> torch.Tensor:
@@ -2235,59 +3139,35 @@ def run_p58(args: argparse.Namespace) -> Dict[str, Any]:
     if mem_off_max_abs_diff != 0.0:
         raise RuntimeError(f"mem_off identity FAILED: max_abs_diff={mem_off_max_abs_diff}")
 
-    # 1. Numerical equivalence check using IDENTICAL build_paired_token_ids!
-    eq_doc = "Service alpha (port) is configured to 41827 in environment prod."
-    eq_q = "What is the port of service alpha?"
-    eq_d_ids, eq_q_ids = build_paired_token_ids(tokenizer, eq_doc, eq_q)
-    eq_full = torch.tensor([eq_d_ids + eq_q_ids], dtype=torch.long, device=device)
-    controller.set_off()
-    with torch.no_grad():
-        full_ref_logits = base_model(input_ids=eq_full, use_cache=False).logits[:, -1, :].float()
-    eq_pages, eq_d_len = extract_doc_kv_pages_from_ids(base_model, controller, eq_d_ids, device, SCOPE_LAYERS["full_0_23"])
-    controller.set_concat_kv(eq_pages, SCOPE_LAYERS["full_0_23"], target_device=torch.device(device))
-    try:
-        with torch.no_grad():
-            eq_qt = torch.tensor([eq_q_ids], dtype=torch.long, device=device)
-            eq_pos = torch.arange(eq_d_len, eq_d_len + eq_qt.shape[1], device=device).unsqueeze(0)
-            cat_logits = base_model(input_ids=eq_qt, position_ids=eq_pos, use_cache=True).logits[:, -1, :].float()
-    finally:
-        controller.set_off()
-    eq_max_diff = float((full_ref_logits - cat_logits).abs().max().item())
-    eq_cos = float(F.cosine_similarity(full_ref_logits, cat_logits, dim=-1).item())
-    eq_top1_match = bool(int(full_ref_logits.argmax(-1).item()) == int(cat_logits.argmax(-1).item()))
-    print(f"[p58] concat_kv(full_0_23) equiv: max_abs_diff={eq_max_diff:.5f}, cos={eq_cos:.6f}, top1_match={eq_top1_match}", flush=True)
-    if eq_cos < 0.995:
-        raise RuntimeError(f"concat_kv(full_0_23) equivalence FAILED: cos={eq_cos:.6f}, max_abs_diff={eq_max_diff:.5f}")
-
-    # 1b. Long-context (> sliding_window=512) equivalence check!
-    long_doc = (" ".join([eq_doc] * 48))
-    leq_d_ids, leq_q_ids = build_paired_token_ids(tokenizer, long_doc, eq_q)
-    leq_full = torch.tensor([leq_d_ids + leq_q_ids], dtype=torch.long, device=device)
-    controller.set_off()
-    with torch.no_grad():
-        lfull_ref_logits = base_model(input_ids=leq_full, use_cache=False).logits[:, -1, :].float()
-    leq_pages, leq_d_len = extract_doc_kv_pages_from_ids(base_model, controller, leq_d_ids, device, SCOPE_LAYERS["full_0_23"])
-    controller.set_concat_kv(leq_pages, SCOPE_LAYERS["full_0_23"], target_device=torch.device(device))
-    try:
-        with torch.no_grad():
-            leq_qt = torch.tensor([leq_q_ids], dtype=torch.long, device=device)
-            leq_pos = torch.arange(leq_d_len, leq_d_len + leq_qt.shape[1], device=device).unsqueeze(0)
-            lcat_logits = base_model(input_ids=leq_qt, position_ids=leq_pos, use_cache=True).logits[:, -1, :].float()
-    finally:
-        controller.set_off()
-    leq_max_diff = float((lfull_ref_logits - lcat_logits).abs().max().item())
-    leq_cos = float(F.cosine_similarity(lfull_ref_logits, lcat_logits, dim=-1).item())
-    leq_top1_match = bool(int(lfull_ref_logits.argmax(-1).item()) == int(lcat_logits.argmax(-1).item()))
-    print(f"[p58] concat_kv(full_0_23, d_len={leq_d_len}) long equiv: max_abs_diff={leq_max_diff:.5f}, cos={leq_cos:.6f}, top1_match={leq_top1_match}", flush=True)
-    if leq_d_len <= 512:
-        raise RuntimeError(f"concat_kv long equivalence probe too short: d_len={leq_d_len} <= 512")
-    if (
-        not torch.isfinite(lfull_ref_logits).all()
-        or not torch.isfinite(lcat_logits).all()
-        or not math.isfinite(leq_cos)
-        or leq_cos < 0.995
-    ):
-        raise RuntimeError(f"concat_kv(full_0_23, d_len={leq_d_len}) long equivalence FAILED: cos={leq_cos:.6f}, max_abs_diff={leq_max_diff:.5f}")
+    # 1. Hardened numerical equivalence check (multi-suffix + non-repetitive d_len > 512 + 8-step cached decode + l23q8_restq4 diag).
+    eq_report = verify_startup_concat_kv_equivalence(
+        base_model,
+        controller,
+        tokenizer,
+        str(device),
+        scope_layers=SCOPE_LAYERS["full_0_23"],
+        quant_scope_layers=SCOPE_LAYERS["fa_5_11_17_23"],
+        quant_layer_bits={5: 4, 11: 4, 17: 4, 23: 8},
+        decode_steps=8,
+        require_cached_decode=True,
+    )
+    eq_max_diff = float(eq_report["concat_full_0_23_max_abs_diff"])
+    eq_cos = float(eq_report["concat_full_0_23_cosine"])
+    eq_top1_match = bool(eq_report["concat_full_0_23_top1_match"])
+    leq_d_len = int(eq_report["long_doc_tokens"])
+    leq_max_diff = float(eq_report["concat_full_0_23_long_max_abs_diff"])
+    leq_cos = float(eq_report["concat_full_0_23_long_cosine"])
+    leq_top1_match = bool(eq_report["concat_full_0_23_long_top1_match"])
+    print(
+        f"[p58] concat_kv(full_0_23) equiv ({len(eq_report['short_suffixes'])} suffixes): "
+        f"max_abs_diff={eq_max_diff:.5f}, cos={eq_cos:.6f}, top1_match={eq_top1_match}",
+        flush=True,
+    )
+    print(
+        f"[p58] concat_kv(full_0_23, d_len={leq_d_len}, non_repetitive) long equiv: "
+        f"max_abs_diff={leq_max_diff:.5f}, cos={leq_cos:.6f}, top1_match={leq_top1_match}",
+        flush=True,
+    )
 
     donor_shapes = {
         SLIDING_DONOR_LAYER: (
@@ -2349,13 +3229,7 @@ def run_p58(args: argparse.Namespace) -> Dict[str, Any]:
         "max_scenarios_per_split": args.max_per_cond,
         "equivalence_check": {
             "mem_off_max_abs_diff": mem_off_max_abs_diff,
-            "concat_full_0_23_max_abs_diff": round(eq_max_diff, 5),
-            "concat_full_0_23_cosine": round(eq_cos, 6),
-            "concat_full_0_23_top1_match": eq_top1_match,
-            "long_doc_tokens": leq_d_len,
-            "concat_full_0_23_long_max_abs_diff": round(leq_max_diff, 5),
-            "concat_full_0_23_long_cosine": round(leq_cos, 6),
-            "concat_full_0_23_long_top1_match": leq_top1_match,
+            **eq_report,
         },
         "kv_theoretical_bytes_per_token": footprint,
         "phase1_zero_shot": {"same_dist": {}, "ood_format": {}},

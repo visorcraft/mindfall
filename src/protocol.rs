@@ -1895,6 +1895,7 @@ pub struct ProtocolExecutor<'a> {
     op_ordinal: Arc<AtomicU32>,
     committed_mutations: Arc<AtomicU32>,
     committed_retires: Arc<AtomicU32>,
+    committed_invalidated_ids: Arc<Mutex<Vec<i64>>>,
 }
 
 impl<'a> ProtocolExecutor<'a> {
@@ -1914,6 +1915,7 @@ impl<'a> ProtocolExecutor<'a> {
             op_ordinal: Arc::new(AtomicU32::new(0)),
             committed_mutations: Arc::new(AtomicU32::new(0)),
             committed_retires: Arc::new(AtomicU32::new(0)),
+            committed_invalidated_ids: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -1932,6 +1934,14 @@ impl<'a> ProtocolExecutor<'a> {
     ) -> Self {
         self.committed_mutations = committed_mutations;
         self.committed_retires = committed_retires;
+        self
+    }
+
+    /// Attach a shared sink capturing every DB-committed superseded/retired memory ID
+    /// immediately on commit — before optional ledger flushing — so the runtime can
+    /// invalidate live KV caches and same-turn evidence maps cleanly.
+    pub fn with_invalidated_memory_ids(mut self, ids: Arc<Mutex<Vec<i64>>>) -> Self {
+        self.committed_invalidated_ids = ids;
         self
     }
 
@@ -3037,6 +3047,9 @@ impl<'a> ProtocolExecutor<'a> {
             )?;
         }
         self.committed_mutations.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut ids) = self.committed_invalidated_ids.lock() {
+            ids.push(s.target_id);
+        }
         self.flush_outbox_if_enabled()?;
         Ok(outcome)
     }
@@ -3083,6 +3096,9 @@ impl<'a> ProtocolExecutor<'a> {
         )?;
         self.committed_mutations.fetch_add(1, Ordering::Relaxed);
         self.committed_retires.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut ids) = self.committed_invalidated_ids.lock() {
+            ids.push(r.target_id);
+        }
         self.flush_outbox_if_enabled()?;
         Ok(outcome)
     }

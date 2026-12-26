@@ -789,6 +789,26 @@ impl MongrelKvMetadata {
             self.quant.as_str()
         }
     }
+
+    /// Estimate exact `MongrelKvPageSession::decoded_cache` footprint (FP32 K/V + serialized blob).
+    pub fn estimate_decoded_cache_bytes(&self, raw_blob_len: usize) -> usize {
+        let geom = BoltKvGeometry::nemotron_bolt_e4b();
+        let mut total_elems = 0usize;
+        for &(lid, _) in &self.layer_quants {
+            let head_dim = if MongrelKvScope::is_global_layer(lid) {
+                geom.global_head_dim
+            } else {
+                geom.local_head_dim
+            };
+            let per_tensor = (self.n_tokens as usize)
+                .saturating_mul(self.n_kv_heads as usize)
+                .saturating_mul(head_dim);
+            total_elems = total_elems.saturating_add(per_tensor.saturating_mul(2));
+        }
+        total_elems
+            .saturating_mul(std::mem::size_of::<f32>())
+            .saturating_add(raw_blob_len)
+    }
 }
 
 /// Validate an `MongrelKV` v1 or v2 binary payload header and all layer descriptors WITHOUT
@@ -1722,6 +1742,11 @@ pub struct MemoryPageManifest {
     /// Skipped when false so frozen Bolt manifest canonical bytes / HMAC are unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chunk_layout_unknown: bool,
+    /// Optional explicit immutable list of constituent memory IDs encoded inside a packed
+    /// `MongrelKV` page (independent of optional sculpting `chunk_spans`).
+    /// Skipped when empty so frozen Bolt manifest canonical bytes / HMAC are unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constituent_memory_ids: Vec<i64>,
 }
 
 impl MemoryPageManifest {
@@ -1780,6 +1805,61 @@ impl MemoryPageManifest {
             )));
         }
         Ok(())
+    }
+
+    /// Resolve the complete, deduplicated list of constituent memory IDs bound by this
+    /// manifest, any explicit or resolved `chunk_spans`, and any extra `[mem:<id>]` tag IDs.
+    /// Fails closed on any non-positive or non-i64 chunk ID so packed pages cannot smuggle
+    /// unvalidated subordinate memories past authorization or invalidation.
+    pub fn resolve_constituent_memory_ids(
+        &self,
+        resolved_chunk_spans: &[MongrelKvChunkSpan],
+        extra_tag_ids: &[String],
+    ) -> Result<Vec<i64>> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        if self.memory_id > 0 && seen.insert(self.memory_id) {
+            out.push(self.memory_id);
+        }
+        for &cid in &self.constituent_memory_ids {
+            if cid <= 0 {
+                return Err(MindfallError::Validation(format!(
+                    "KV page {} has non-positive constituent_memory_id={cid}",
+                    self.payload_reference
+                )));
+            }
+            if seen.insert(cid) {
+                out.push(cid);
+            }
+        }
+        let mut parse_and_push = |raw_id: &str, label: &str| -> Result<()> {
+            let cid = raw_id.parse::<i64>().map_err(|_| {
+                MindfallError::Authorization(format!(
+                    "KV page {} {label} id '{raw_id}' is not a valid positive 64-bit memory ID",
+                    self.payload_reference
+                ))
+            })?;
+            if cid <= 0 {
+                return Err(MindfallError::Authorization(format!(
+                    "KV page {} {label} id '{raw_id}' must be a positive memory ID",
+                    self.payload_reference
+                )));
+            }
+            if seen.insert(cid) {
+                out.push(cid);
+            }
+            Ok(())
+        };
+        for sp in &self.chunk_spans {
+            parse_and_push(&sp.id, "chunk_span")?;
+        }
+        for sp in resolved_chunk_spans {
+            parse_and_push(&sp.id, "resolved_chunk_span")?;
+        }
+        for tid in extra_tag_ids {
+            parse_and_push(tid, "raw_mem_tag")?;
+        }
+        Ok(out)
     }
 }
 
@@ -3391,10 +3471,21 @@ impl MemoryPageStore {
     /// Validate and inspect `{page_ref}.lat` header metadata without mutating any session cache
     /// or decoding FP32 tensors.
     pub fn inspect_latent_metadata(&self, page_ref: &str) -> Result<MongrelKvMetadata> {
+        let (meta, _len) = self.inspect_latent_metadata_with_len(page_ref)?;
+        Ok(meta)
+    }
+
+    /// Validate and inspect `{page_ref}.lat` header metadata along with its exact serialized length.
+    pub fn inspect_latent_metadata_with_len(
+        &self,
+        page_ref: &str,
+    ) -> Result<(MongrelKvMetadata, usize)> {
         validate_safe_ref(page_ref)?;
         let lat_path = self.root.join(format!("{page_ref}.lat"));
         let lat_bytes = read_bounded_file(&lat_path, MAX_MONGREL_KV_BLOB_BYTES)?;
-        inspect_mongrel_kv_metadata(&lat_bytes)
+        let len = lat_bytes.len();
+        let meta = inspect_mongrel_kv_metadata(&lat_bytes)?;
+        Ok((meta, len))
     }
 
     /// Load a published page and fail closed on checksum or tokenizer/model mismatch (P4.3).
@@ -4045,6 +4136,50 @@ impl PrefixKvCacheIndex {
         })
     }
 
+    /// Immediately invalidate entries covering `memory_id` within `tenant_id` in the prefix index
+    /// (logical revocation), physically removing every unpinned matching working-set entry while
+    /// allowing currently pinned entries to remain physically allocated for active borrowers.
+    ///
+    /// Returns `(revoked_prefix_entries, deferred_pinned_working_set_entries)`.
+    pub fn invalidate_memory_revision_logical(
+        &mut self,
+        tenant_id: i64,
+        memory_id: i64,
+        working_set: Option<&mut WorkingSetController>,
+    ) -> Result<(usize, usize)> {
+        validate_positive_tenant_id(tenant_id)?;
+        let victims: Vec<(String, String)> = self
+            .state
+            .entries
+            .iter()
+            .filter(|(_, e)| {
+                e.tenant_id == tenant_id && e.revisions.iter().any(|&(m, _)| m == memory_id)
+            })
+            .map(|(k, e)| (k.clone(), Self::ws_cache_key(e.tenant_id, e.repo_id, k)))
+            .collect();
+        if victims.is_empty() {
+            return Ok((0, 0));
+        }
+        let mut deferred_pinned = 0usize;
+        if let Some(ws) = working_set {
+            for (_, ws_key) in &victims {
+                if let Some(entry) = ws.get(ws_key) {
+                    if entry.pin_count > 0 {
+                        deferred_pinned = deferred_pinned.saturating_add(1);
+                    } else {
+                        ws.remove(ws_key, "invalidate_memory_revision")?;
+                    }
+                }
+            }
+        }
+        let removed = victims.len();
+        for (pk, _) in victims {
+            self.state.entries.remove(&pk);
+        }
+        self.state.invalidations = self.state.invalidations.saturating_add(removed as u64);
+        Ok((removed, deferred_pinned))
+    }
+
     /// Immediately invalidate entries whose `policy_generation` is strictly below
     /// `min_policy_generation` within `tenant_id`.
     pub fn invalidate_policy_below(&mut self, tenant_id: i64, min_policy_generation: u64) -> usize {
@@ -4234,6 +4369,7 @@ pub struct PreparedKvPage {
     is_mixed_v2: bool,
     sources: Vec<PreparedKvPageSource>,
     source_prefix_keys: Vec<String>,
+    constituent_memory_ids: Vec<i64>,
     chunk_spans: Vec<MongrelKvChunkSpan>,
     rank0_chunk_id: Option<String>,
     chunk_layout_known: bool,
@@ -4246,6 +4382,16 @@ impl PreparedKvPage {
     }
     pub fn sources(&self) -> &[PreparedKvPageSource] {
         &self.sources
+    }
+    /// Complete immutable constituent memory IDs encoded in this page (primary + all packed chunks).
+    pub fn constituent_memory_ids(&self) -> &[i64] {
+        &self.constituent_memory_ids
+    }
+    /// Whether this page (single, packed multi-chunk, or composed superpage) depends on `memory_id`.
+    pub fn references_memory_id(&self, memory_id: i64) -> bool {
+        self.memory_id == memory_id
+            || self.sources.iter().any(|s| s.memory_id == memory_id)
+            || self.constituent_memory_ids.contains(&memory_id)
     }
     pub fn chunk_spans(&self) -> &[MongrelKvChunkSpan] {
         &self.chunk_spans
@@ -4333,9 +4479,28 @@ impl PreparedKvPage {
                 )));
             }
         }
+        let mut merged_constituents = self.constituent_memory_ids.clone();
+        for sp in &chunk_spans {
+            let cid = sp.id.parse::<i64>().map_err(|_| {
+                MindfallError::Authorization(format!(
+                    "KV page {} chunk span id '{}' is not a valid positive 64-bit memory ID",
+                    self.page_ref, sp.id
+                ))
+            })?;
+            if cid <= 0 {
+                return Err(MindfallError::Authorization(format!(
+                    "KV page {} chunk span id '{}' must be a positive memory ID",
+                    self.page_ref, sp.id
+                )));
+            }
+            if !merged_constituents.contains(&cid) {
+                merged_constituents.push(cid);
+            }
+        }
         if !chunk_spans.is_empty() {
             self.chunk_layout_known = true;
         }
+        self.constituent_memory_ids = merged_constituents;
         self.chunk_spans = chunk_spans;
         self.rank0_chunk_id = rank0_chunk_id;
         Ok(self)
@@ -4448,8 +4613,10 @@ struct CachedDecodedKv {
     raw_mongrel_kv_bytes: Arc<Vec<u8>>,
     raw_mongrel_kv_sha256: String,
     manifest_chunk_spans: Vec<MongrelKvChunkSpan>,
+    manifest_constituent_memory_ids: Vec<i64>,
     byte_token_map: Vec<(usize, usize)>,
     manifest_chunk_layout_unknown: bool,
+    constituent_memory_ids: Vec<i64>,
     chunk_spans: Vec<MongrelKvChunkSpan>,
     rank0_chunk_id: Option<String>,
     chunk_layout_known: bool,
@@ -4458,6 +4625,7 @@ struct CachedDecodedKv {
 impl CachedDecodedKv {
     fn matches_manifest_span_metadata(&self, manifest: &MemoryPageManifest) -> bool {
         self.manifest_chunk_spans == manifest.chunk_spans
+            && self.manifest_constituent_memory_ids == manifest.constituent_memory_ids
             && self.rank0_chunk_id == manifest.rank0_chunk_id
             && self.byte_token_map == manifest.byte_token_map
             && self.manifest_chunk_layout_unknown == manifest.chunk_layout_unknown
@@ -4904,6 +5072,7 @@ impl MongrelKvPageSession {
         let mut out_v_f32: Vec<Vec<f32>> = vec![Vec::new(); n_layers];
         let mut out_sources = Vec::new();
         let mut out_source_pks = Vec::new();
+        let mut out_constituent_ids = Vec::new();
         let mut out_chunk_spans = Vec::new();
         let mut token_offset = 0u32;
         let mut rope_rebase_ms = 0.0f64;
@@ -4985,6 +5154,14 @@ impl MongrelKvPageSession {
                 min_policy_gen = min_policy_gen.min(src.policy_generation);
                 max_valid_from = max_valid_from.max(src.valid_from_ts);
                 min_valid_to = min_valid_to.min(src.valid_to_ts);
+                if src.memory_id > 0 && !out_constituent_ids.contains(&src.memory_id) {
+                    out_constituent_ids.push(src.memory_id);
+                }
+            }
+            for &cid in &page.constituent_memory_ids {
+                if cid > 0 && !out_constituent_ids.contains(&cid) {
+                    out_constituent_ids.push(cid);
+                }
             }
             if !page.chunk_spans.is_empty() {
                 for sp in &page.chunk_spans {
@@ -5083,6 +5260,7 @@ impl MongrelKvPageSession {
             is_mixed_v2: true,
             sources: out_sources,
             source_prefix_keys: out_source_pks,
+            constituent_memory_ids: out_constituent_ids,
             chunk_spans: out_chunk_spans,
             rank0_chunk_id: None,
             chunk_layout_known: pages.iter().all(|p| p.chunk_layout_known),
@@ -5130,32 +5308,59 @@ impl MongrelKvPageSession {
         self.decoded_cache.len()
     }
 
+    /// Build prefix-index `ordered_revisions` covering the primary manifest memory plus
+    /// every subordinate constituent memory ID in a packed multi-chunk page.
+    /// Single-memory pages keep the exact 1-element tuple for backwards-compatible prefix keys.
+    fn build_prefix_ordered_revisions(
+        manifest: &MemoryPageManifest,
+        constituent_memory_ids: &[i64],
+    ) -> Vec<(i64, i64, String)> {
+        let mut revs = vec![(
+            manifest.memory_id,
+            manifest.revision_id,
+            manifest.content_hash.clone(),
+        )];
+        for &cid in constituent_memory_ids {
+            if cid != manifest.memory_id {
+                revs.push((cid, 0, format!("constituent:{cid}")));
+            }
+        }
+        revs
+    }
+
     /// Immediately invalidate every cached prefix, working-set, and decoded FP32 entry
-    /// belonging to `(tenant_id, memory_id)` so superseded/retired pages cannot be reused.
+    /// belonging to `(tenant_id, memory_id)` (including packed multi-chunk pages referencing
+    /// `memory_id` as any constituent) so superseded/retired pages cannot be reused.
+    ///
+    /// Pinned working-set entries are logically revoked immediately (removed from `prefix_index`
+    /// and `decoded_cache` so no new turn can authorize them) while allowing active borrowers to
+    /// hold their working-set pin until released.
     pub fn invalidate_memory(&mut self, tenant_id: i64, memory_id: i64) -> Result<usize> {
-        let evicted = self
-            .prefix_index
-            .invalidate_memory_revision_with_working_set(
-                tenant_id,
-                memory_id,
-                None,
-                Some(&mut self.working_set),
-            )?;
+        let (evicted, _deferred_pinned) = self.prefix_index.invalidate_memory_revision_logical(
+            tenant_id,
+            memory_id,
+            Some(&mut self.working_set),
+        )?;
         self.prune_evicted_decoded();
         let extra_keys: Vec<String> = self
             .decoded_cache
             .iter()
-            .filter(|(_, v)| v.tenant_id == tenant_id && v.memory_id == memory_id)
+            .filter(|(_, v)| {
+                v.tenant_id == tenant_id
+                    && (v.memory_id == memory_id || v.constituent_memory_ids.contains(&memory_id))
+            })
             .map(|(k, _)| k.clone())
             .collect();
+        let mut removed_decoded = 0usize;
         for k in extra_keys {
             if let Some(removed) = self.decoded_cache.remove(&k) {
                 self.decoded_cache_bytes = self
                     .decoded_cache_bytes
                     .saturating_sub(removed.decoded_bytes);
+                removed_decoded = removed_decoded.saturating_add(1);
             }
         }
-        Ok(evicted)
+        Ok(evicted.max(removed_decoded))
     }
 
     fn evict_decoded_lru_to_cap(&mut self, incoming_bytes: usize) {
@@ -5319,18 +5524,24 @@ impl MongrelKvPageSession {
                                 ExpectedPageQuant::UniformV1(_) => c.format_version.is_none(),
                             }
                     })
-                    .map(|(pk, c)| (pk.clone(), c.format_version, c.layer_quants.clone()));
-                if let Some((_cand_pk, fv, lqs)) = matched_pk {
+                    .map(|(pk, c)| {
+                        (
+                            pk.clone(),
+                            c.format_version,
+                            c.layer_quants.clone(),
+                            c.constituent_memory_ids.clone(),
+                        )
+                    });
+                if let Some((_cand_pk, fv, lqs, cached_constituents)) = matched_pk {
                     let key_input = MongrelKvPrefixKeyInput {
                         tenant_id: req_tenant,
                         repo_id: req_repo,
                         snapshot_epoch,
                         policy_generation: min_policy_gen,
-                        ordered_revisions: vec![(
-                            manifest.memory_id,
-                            manifest.revision_id,
-                            manifest.content_hash.clone(),
-                        )],
+                        ordered_revisions: Self::build_prefix_ordered_revisions(
+                            &manifest,
+                            &cached_constituents,
+                        ),
                         tokenizer_fingerprint: expected_tokenizer_fp.to_string(),
                         model_fingerprint: expected_model_fp.to_string(),
                         adapter_fingerprint: expected_adapter_fp.map(str::to_string),
@@ -5410,6 +5621,7 @@ impl MongrelKvPageSession {
                                 token_len: cached.n_tokens,
                             }],
                             source_prefix_keys: vec![pk],
+                            constituent_memory_ids: cached.constituent_memory_ids.clone(),
                             chunk_spans: cached.chunk_spans.clone(),
                             rank0_chunk_id: cached.rank0_chunk_id.clone(),
                             chunk_layout_known: cached.chunk_layout_known,
@@ -5467,6 +5679,50 @@ impl MongrelKvPageSession {
             )));
         }
 
+        let (resolved_chunk_spans, chunk_layout_known, extra_raw_tag_ids) =
+            if !manifest.chunk_spans.is_empty() {
+                validate_mongrel_kv_chunk_spans(&manifest.chunk_spans, meta.n_tokens)?;
+                (manifest.chunk_spans.clone(), true, Vec::new())
+            } else if !manifest.byte_token_map.is_empty() {
+                if let Ok(raw_str) = std::str::from_utf8(&raw_bytes) {
+                    let spans = compute_mem_chunk_token_spans_from_offsets(
+                        raw_str,
+                        0,
+                        &manifest.byte_token_map,
+                        meta.n_tokens,
+                    )?;
+                    let bspans = extract_mem_chunk_byte_spans(raw_str);
+                    let extra_ids: Vec<String> = bspans.iter().map(|b| b.2.clone()).collect();
+                    let known = !manifest.chunk_layout_unknown && spans.len() == bspans.len();
+                    (spans, known, extra_ids)
+                } else {
+                    (Vec::new(), false, Vec::new())
+                }
+            } else {
+                let mem_id_str = manifest.memory_id.to_string();
+                let (ambiguous_mem_tags, extra_ids) = match std::str::from_utf8(&raw_bytes) {
+                    Ok(s) => {
+                        let bspans = extract_mem_chunk_byte_spans(s);
+                        let amb =
+                            bspans.len() > 1 || (bspans.len() == 1 && bspans[0].2 != mem_id_str);
+                        let ids: Vec<String> = if amb {
+                            bspans.into_iter().map(|b| b.2).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        (amb, ids)
+                    }
+                    Err(_) => (true, Vec::new()),
+                };
+                (
+                    Vec::new(),
+                    !manifest.chunk_layout_unknown && !ambiguous_mem_tags,
+                    extra_ids,
+                )
+            };
+        let constituent_memory_ids =
+            manifest.resolve_constituent_memory_ids(&resolved_chunk_spans, &extra_raw_tag_ids)?;
+
         let (format_version, layer_quants) = if meta.is_mixed_v2 {
             let mut lqs = meta.layer_quants.clone();
             lqs.sort_by_key(|&(lid, _)| lid);
@@ -5479,11 +5735,10 @@ impl MongrelKvPageSession {
             repo_id: req_repo,
             snapshot_epoch,
             policy_generation: min_policy_gen,
-            ordered_revisions: vec![(
-                manifest.memory_id,
-                manifest.revision_id,
-                manifest.content_hash.clone(),
-            )],
+            ordered_revisions: Self::build_prefix_ordered_revisions(
+                &manifest,
+                &constituent_memory_ids,
+            ),
             tokenizer_fingerprint: expected_tokenizer_fp.to_string(),
             model_fingerprint: expected_model_fp.to_string(),
             adapter_fingerprint: expected_adapter_fp.map(str::to_string),
@@ -5555,6 +5810,7 @@ impl MongrelKvPageSession {
                             token_len: cached.n_tokens,
                         }],
                         source_prefix_keys: vec![prefix_key],
+                        constituent_memory_ids: cached.constituent_memory_ids.clone(),
                         chunk_spans: cached.chunk_spans.clone(),
                         rank0_chunk_id: cached.rank0_chunk_id.clone(),
                         chunk_layout_known: cached.chunk_layout_known,
@@ -5657,37 +5913,6 @@ impl MongrelKvPageSession {
         let layers_v_arc = Arc::new(layers_v_f32);
         let raw_mongrel_kv_sha256 = sha256_bytes_hex(&lat_bytes);
         let raw_mongrel_kv_arc = Arc::new(lat_bytes);
-        let (resolved_chunk_spans, chunk_layout_known) = if !manifest.chunk_spans.is_empty() {
-            validate_mongrel_kv_chunk_spans(&manifest.chunk_spans, meta.n_tokens)?;
-            (manifest.chunk_spans.clone(), true)
-        } else if !manifest.byte_token_map.is_empty() {
-            if let Ok(raw_str) = std::str::from_utf8(&raw_bytes) {
-                let spans = compute_mem_chunk_token_spans_from_offsets(
-                    raw_str,
-                    0,
-                    &manifest.byte_token_map,
-                    meta.n_tokens,
-                )?;
-                let bspans = extract_mem_chunk_byte_spans(raw_str);
-                let known = !manifest.chunk_layout_unknown && spans.len() == bspans.len();
-                (spans, known)
-            } else {
-                (Vec::new(), false)
-            }
-        } else {
-            let mem_id_str = manifest.memory_id.to_string();
-            let ambiguous_mem_tags = match std::str::from_utf8(&raw_bytes) {
-                Ok(s) => {
-                    let bspans = extract_mem_chunk_byte_spans(s);
-                    bspans.len() > 1 || (bspans.len() == 1 && bspans[0].2 != mem_id_str)
-                }
-                Err(_) => true,
-            };
-            (
-                Vec::new(),
-                !manifest.chunk_layout_unknown && !ambiguous_mem_tags,
-            )
-        };
         let resolved_rank0_chunk_id = manifest.rank0_chunk_id.clone();
 
         self.evict_decoded_lru_to_cap(decoded_bytes);
@@ -5724,8 +5949,10 @@ impl MongrelKvPageSession {
                 raw_mongrel_kv_bytes: Arc::clone(&raw_mongrel_kv_arc),
                 raw_mongrel_kv_sha256: raw_mongrel_kv_sha256.clone(),
                 manifest_chunk_spans: manifest.chunk_spans.clone(),
+                manifest_constituent_memory_ids: manifest.constituent_memory_ids.clone(),
                 byte_token_map: manifest.byte_token_map.clone(),
                 manifest_chunk_layout_unknown: manifest.chunk_layout_unknown,
+                constituent_memory_ids: constituent_memory_ids.clone(),
                 chunk_spans: resolved_chunk_spans.clone(),
                 rank0_chunk_id: resolved_rank0_chunk_id.clone(),
                 chunk_layout_known,
@@ -5770,6 +5997,7 @@ impl MongrelKvPageSession {
                 token_len: meta.n_tokens,
             }],
             source_prefix_keys: vec![prefix_key],
+            constituent_memory_ids,
             chunk_spans: resolved_chunk_spans,
             rank0_chunk_id: resolved_rank0_chunk_id,
             chunk_layout_known,
@@ -7587,6 +7815,7 @@ impl OrderedRevision {
 pub struct ConstituentRevisionRow {
     pub id: i64,
     pub origin_lineage_id: i64,
+    pub state: String,
     pub content: String,
     pub repo_id: i64,
     pub valid_from_ts: i64,
@@ -7795,22 +8024,27 @@ pub fn authorize_composite_revisions(
                 rev.repo_id
             )));
         }
+        if row.state != "active" {
+            return Err(MindfallError::Authorization(format!(
+                "composite revision[{idx}] memory {} is not active (state='{}')",
+                rev.memory_id, row.state
+            )));
+        }
         if row.valid_from_ts != rev.valid_from_ts || row.valid_to_ts != rev.valid_to_ts {
             return Err(MindfallError::Authorization(format!(
                 "composite revision[{idx}] validity window does not match the stored row"
             )));
         }
-        // Current expiry is always enforced: even with an explicit historical `as_of`,
-        // a row that is expired (now >= valid_to) or not yet valid (now < valid_from)
-        // is never authorized for injection.
-        if now_ts < row.valid_from_ts || (row.valid_to_ts != 0 && now_ts >= row.valid_to_ts) {
+        // Current expiry is always enforced over the closed [valid_from_ts, valid_to_ts] interval
+        // matching MongrelDB store and Bolt runtime semantics (valid_to_ts == 0 denotes open-ended).
+        if now_ts < row.valid_from_ts || (row.valid_to_ts != 0 && now_ts > row.valid_to_ts) {
             return Err(MindfallError::Authorization(format!(
                 "composite revision[{idx}] memory {} is not visible at now_ts {now_ts}",
                 rev.memory_id
             )));
         }
         if let Some(as_of) = as_of_ts {
-            if as_of < row.valid_from_ts || (row.valid_to_ts != 0 && as_of >= row.valid_to_ts) {
+            if as_of < row.valid_from_ts || (row.valid_to_ts != 0 && as_of > row.valid_to_ts) {
                 return Err(MindfallError::Authorization(format!(
                     "composite revision[{idx}] memory {} is not visible at as_of_ts {as_of}",
                     rev.memory_id
@@ -8075,6 +8309,7 @@ mod hybrid_composite_tests {
         ConstituentRevisionRow {
             id: 11,
             origin_lineage_id: 3,
+            state: "active".into(),
             content: "row-content".into(),
             repo_id: 2,
             valid_from_ts: 100,
@@ -8156,7 +8391,7 @@ mod hybrid_composite_tests {
         let mut bounded = row();
         bounded.valid_to_ts = 200;
 
-        // Explicit as_of boundaries over the half-open [valid_from, valid_to) window.
+        // Explicit as_of boundaries over the closed [valid_from, valid_to] window.
         authorize_composite_revisions(&m, &[bounded.clone()], &repos, Some(100), COMPOSITE_NOW)
             .expect("as_of == valid_from is visible");
         assert!(
@@ -8164,20 +8399,28 @@ mod hybrid_composite_tests {
                 .is_err(),
             "as_of < valid_from must fail closed"
         );
-        authorize_composite_revisions(&m, &[bounded.clone()], &repos, Some(199), COMPOSITE_NOW)
-            .expect("as_of == valid_to - 1 is visible");
+        authorize_composite_revisions(&m, &[bounded.clone()], &repos, Some(200), COMPOSITE_NOW)
+            .expect("as_of == valid_to is visible on closed [valid_from, valid_to]");
         assert!(
-            authorize_composite_revisions(&m, &[bounded.clone()], &repos, Some(200), COMPOSITE_NOW)
+            authorize_composite_revisions(&m, &[bounded.clone()], &repos, Some(201), COMPOSITE_NOW)
                 .is_err(),
-            "as_of == valid_to must fail closed"
+            "as_of > valid_to must fail closed"
         );
 
         // Without as_of the row must still be visible now: now > valid_to denies.
-        authorize_composite_revisions(&m, &[bounded.clone()], &repos, None, 199)
-            .expect("now inside the window is visible");
+        authorize_composite_revisions(&m, &[bounded.clone()], &repos, None, 200)
+            .expect("now == valid_to is visible on closed [valid_from, valid_to]");
         assert!(
-            authorize_composite_revisions(&m, &[bounded.clone()], &repos, None, 200).is_err(),
-            "now == valid_to must fail closed"
+            authorize_composite_revisions(&m, &[bounded.clone()], &repos, None, 201).is_err(),
+            "now > valid_to must fail closed"
+        );
+
+        // Non-active rows always fail closed even inside the closed validity window.
+        let mut retired = bounded.clone();
+        retired.state = "retired".into();
+        assert!(
+            authorize_composite_revisions(&m, &[retired], &repos, Some(150), 150).is_err(),
+            "non-active row must fail closed even when timestamp is inside validity window"
         );
         assert!(
             authorize_composite_revisions(&m, &[bounded.clone()], &repos, None, 201).is_err(),

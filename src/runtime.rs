@@ -3776,6 +3776,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             .map(|(_, mid)| mid)
             .collect();
         let mut records = Vec::with_capacity(sources.len());
+        let mut verified_ids = HashSet::with_capacity(sources.len());
         for src in sources {
             let repo_ok = match self.config.allowed_repos.as_ref() {
                 Some(set) => set.contains(&src.repo_id),
@@ -3819,6 +3820,80 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     page.page_ref, src.memory_id
                 )));
             }
+            verified_ids.insert(rec.id);
+            records.push(rec);
+        }
+
+        // P0-1: Enforce complete constituent dependency authorization BEFORE injection.
+        // Every subordinate memory ID recorded in `constituent_memory_ids` or `chunk_spans`
+        // must be active, tenant/repo-authorized, temporally valid, and free of pending
+        // invalidation receipts; otherwise the ENTIRE packed page fails closed pre-injection.
+        let mut extra_constituents: Vec<i64> = Vec::new();
+        for &cid in page.constituent_memory_ids() {
+            if cid <= 0 {
+                return Err(MindfallError::Authorization(format!(
+                    "KV page {} has non-positive constituent memory_id={cid}",
+                    page.page_ref
+                )));
+            }
+            if !verified_ids.contains(&cid) && !extra_constituents.contains(&cid) {
+                extra_constituents.push(cid);
+            }
+        }
+        for sp in page.chunk_spans() {
+            let cid = sp.id.parse::<i64>().map_err(|_| {
+                MindfallError::Authorization(format!(
+                    "KV page {} chunk span id '{}' is not a valid positive 64-bit memory ID",
+                    page.page_ref, sp.id
+                ))
+            })?;
+            if cid <= 0 {
+                return Err(MindfallError::Authorization(format!(
+                    "KV page {} chunk span id '{}' must be a positive memory ID",
+                    page.page_ref, sp.id
+                )));
+            }
+            if !verified_ids.contains(&cid) && !extra_constituents.contains(&cid) {
+                extra_constituents.push(cid);
+            }
+        }
+        for cid in extra_constituents {
+            if invalidated_ids.contains(&cid) {
+                return Err(MindfallError::Authorization(format!(
+                    "KV page {} constituent memory_id={cid} has pending KV invalidation receipt",
+                    page.page_ref
+                )));
+            }
+            let rec = self
+                .store
+                .get_memory_at(cid, Some(snapshot))?
+                .ok_or_else(|| {
+                    MindfallError::Authorization(format!(
+                        "KV page {} constituent memory_id={cid} missing or hidden at turn snapshot",
+                        page.page_ref
+                    ))
+                })?;
+            let repo_ok = match self.config.allowed_repos.as_ref() {
+                Some(set) => set.contains(&rec.repo_id),
+                None => rec.repo_id == self.config.default_repo_id,
+            };
+            if rec.state != "active"
+                || rec.tenant_id != self.config.tenant_id
+                || !repo_ok
+                || frozen_read_ts < rec.valid_from_ts
+                || frozen_read_ts > rec.valid_to_ts
+            {
+                return Err(MindfallError::Authorization(format!(
+                    "KV page {} constituent memory_id={cid} unauthorized, inactive, or expired at turn snapshot (tenant={}, repo={}, state={}, range=[{}, {}], read_ts={frozen_read_ts})",
+                    page.page_ref,
+                    rec.tenant_id,
+                    rec.repo_id,
+                    rec.state,
+                    rec.valid_from_ts,
+                    rec.valid_to_ts
+                )));
+            }
+            verified_ids.insert(rec.id);
             records.push(rec);
         }
         Ok(records)
@@ -3994,6 +4069,14 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let mut selected: Vec<crate::memory_page::PreparedKvPage> = Vec::new();
         let mut selected_memory_ids = HashSet::new();
         let mut running_tokens = 0u32;
+        let mut running_decoded_bytes = 0usize;
+        let mut running_ws_bytes = 0usize;
+        let (session_decoded_cap, session_ws_budget) = {
+            let sess = session_arc
+                .lock()
+                .map_err(|_| MindfallError::Runtime("kv_page_session mutex poisoned".into()))?;
+            (sess.max_decoded_cache_bytes(), sess.working_set.budget())
+        };
         let mut ref_layer_quants: Option<Vec<(u16, Option<crate::memory_page::KvQuantKind>, u16)>> =
             None;
         let invalidated_ids: HashSet<i64> = self
@@ -4033,46 +4116,77 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 }
                 continue;
             }
-            // Pre-check snapshot validity & pending invalidations BEFORE calling `sess.prepare_page`
-            // so superseded/retired/invalidated pages never pollute `decoded_cache` or evict live entries.
-            let snap_ok = if invalidated_ids.contains(&manifest.memory_id) {
-                false
-            } else {
-                match self.store.get_memory_at(manifest.memory_id, Some(snapshot)) {
-                    Ok(Some(rec)) => {
-                        rec.state == "active"
-                            && rec.tenant_id == self.config.tenant_id
-                            && rec.repo_id == req_repo
-                            && rec.valid_from_ts == manifest.valid_from_ts
-                            && rec.valid_to_ts == manifest.valid_to_ts
-                            && frozen_read_ts >= rec.valid_from_ts
-                            && frozen_read_ts <= rec.valid_to_ts
+            // Pre-check snapshot validity & pending invalidations for primary + all declared
+            // manifest constituents BEFORE calling `sess.prepare_page` so superseded/retired/
+            // cross-tenant/invalidated pages never pollute `decoded_cache` or evict live entries.
+            let declared_constituents = match manifest.resolve_constituent_memory_ids(&[], &[]) {
+                Ok(ids) => ids,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
                     }
-                    _ => false,
+                    continue;
                 }
             };
+            let mut snap_ok = true;
+            for cid in declared_constituents {
+                if invalidated_ids.contains(&cid) {
+                    snap_ok = false;
+                    break;
+                }
+                match self.store.get_memory_at(cid, Some(snapshot)) {
+                    Ok(Some(rec)) => {
+                        let c_repo_ok = if cid == manifest.memory_id {
+                            rec.repo_id == req_repo
+                                && rec.valid_from_ts == manifest.valid_from_ts
+                                && rec.valid_to_ts == manifest.valid_to_ts
+                        } else {
+                            match self.config.allowed_repos.as_ref() {
+                                Some(set) => set.contains(&rec.repo_id),
+                                None => rec.repo_id == self.config.default_repo_id,
+                            }
+                        };
+                        if rec.state != "active"
+                            || rec.tenant_id != self.config.tenant_id
+                            || !c_repo_ok
+                            || frozen_read_ts < rec.valid_from_ts
+                            || frozen_read_ts > rec.valid_to_ts
+                        {
+                            snap_ok = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        snap_ok = false;
+                        break;
+                    }
+                }
+            }
             if !snap_ok {
                 if first_err.is_none() {
                     first_err = Some(MindfallError::Authorization(format!(
-                        "KV page {page_ref} memory_id={} stale, retired, invalidated, or missing at turn snapshot",
+                        "KV page {page_ref} memory_id={} (or constituent) stale, retired, invalidated, unauthorized, or missing at turn snapshot",
                         manifest.memory_id
                     )));
                 }
                 continue;
             }
+            let mut cand_est_decoded_bytes = 0usize;
+            let mut cand_blob_bytes = 0usize;
             if !single_page_mode {
-                // Pre-filter candidate compatibility & token budget BEFORE calling
-                // `sess.prepare_page` so a rejected candidate can never evict an
-                // already-selected page from `decoded_cache` (Codex P2-RS-1).
-                let lat_meta = match page_store.inspect_latent_metadata(&page_ref) {
-                    Ok(meta) => meta,
-                    Err(e) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
+                // Pre-filter candidate compatibility, token budget, AND aggregate decoded/working-set
+                // byte budgets BEFORE calling `sess.prepare_page` so candidate #2+ can never evict
+                // candidate #1 (our top-1 fallback) from `decoded_cache` or `working_set`.
+                let (lat_meta, lat_len) =
+                    match page_store.inspect_latent_metadata_with_len(&page_ref) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                };
+                    };
                 if !lat_meta.is_mixed_v2 {
                     if first_err.is_none() {
                         first_err = Some(MindfallError::Validation(format!(
@@ -4081,6 +4195,8 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     }
                     continue;
                 }
+                cand_blob_bytes = lat_len;
+                cand_est_decoded_bytes = lat_meta.estimate_decoded_cache_bytes(lat_len);
                 if let Some(first) = selected.first() {
                     if lat_meta.scope != first.scope
                         || lat_meta.effective_quant_str() != first.quant_label
@@ -4091,6 +4207,14 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                         continue;
                     };
                     if next_total > self.config.kv_superpage_max_tokens {
+                        continue;
+                    }
+                    if running_decoded_bytes.saturating_add(cand_est_decoded_bytes)
+                        > session_decoded_cap
+                        || running_ws_bytes.saturating_add(cand_blob_bytes)
+                            > session_ws_budget.max_bytes
+                        || selected.len().saturating_add(1) > session_ws_budget.max_entries
+                    {
                         continue;
                     }
                     if let Some(ref ref_lqs) = ref_layer_quants {
@@ -4182,6 +4306,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                     continue;
                                 }
                                 running_tokens = next_total;
+                                running_decoded_bytes =
+                                    running_decoded_bytes.saturating_add(cand_est_decoded_bytes);
+                                running_ws_bytes = running_ws_bytes.saturating_add(cand_blob_bytes);
                                 selected_memory_ids.insert(page.memory_id());
                                 selected.push(page);
                             } else {
@@ -4212,6 +4339,8 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                     );
                                 }
                                 running_tokens = page.n_tokens;
+                                running_decoded_bytes = cand_est_decoded_bytes;
+                                running_ws_bytes = cand_blob_bytes;
                                 selected_memory_ids.insert(page.memory_id());
                                 selected.push(page);
                             }
@@ -4472,49 +4601,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         }
         let mut staged_attn_sculpt: Option<crate::memory_page::MongrelKvAttnSculptRequest> = None;
         let mut attn_sculpt_fallback_report: Option<KvAttnSculptTurnReport> = None;
-        // Carry authorized per-chunk DB provenance for numeric chunk_spans IDs into evidence_map
-        // (strictly snapshot-pinned & tenant/repo/active filtered; Codex P1-RS-2).
+        // All constituent memory records (primary + packed chunks) were already authorized and
+        // collected by `verify_kv_page_against_snapshot` BEFORE `inject_mongrel_kv_page`.
         if injected_latent_kv {
-            if let Some(ref page) = staged_page_for_sculpt {
-                let existing_ids: HashSet<i64> = injected_kv_records.iter().map(|r| r.id).collect();
-                let extra_ids: Vec<i64> = page
-                    .chunk_spans()
-                    .iter()
-                    .filter_map(|sp| sp.id.parse::<i64>().ok())
-                    .filter(|&id| id > 0 && !existing_ids.contains(&id))
-                    .collect();
-                if !extra_ids.is_empty() {
-                    let invalidated_ids: HashSet<i64> = self
-                        .store
-                        .pending_kv_invalidation_receipts(self.config.tenant_id)?
-                        .into_iter()
-                        .map(|(_, mid)| mid)
-                        .collect();
-                    let mut seen_extra = HashSet::new();
-                    for id in extra_ids {
-                        if !seen_extra.insert(id) || invalidated_ids.contains(&id) {
-                            continue;
-                        }
-                        if let Some(rec) = self
-                            .store
-                            .get_memory_at(id, Some(turn_snapshot.snapshot()))?
-                        {
-                            let repo_ok = match self.config.allowed_repos.as_ref() {
-                                Some(set) => set.contains(&rec.repo_id),
-                                None => rec.repo_id == self.config.default_repo_id,
-                            };
-                            if rec.tenant_id == self.config.tenant_id
-                                && repo_ok
-                                && rec.state == "active"
-                                && rec.valid_from_ts <= frozen_read_ts
-                                && frozen_read_ts <= rec.valid_to_ts
-                            {
-                                injected_kv_records.push(rec);
-                            }
-                        }
-                    }
-                }
-            }
             if let Some(ref sculpt_cfg) = self.config.kv_attn_sculpt {
                 if sculpt_cfg.is_active() {
                     let page = staged_page_for_sculpt.take().ok_or_else(|| {
@@ -4685,6 +4774,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     };
                     let op_muts = Arc::new(std::sync::atomic::AtomicU32::new(0));
                     let op_rets = Arc::new(std::sync::atomic::AtomicU32::new(0));
+                    let op_invalidated_ids = Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
                     let executor = ProtocolExecutor::new(
                         &self.store,
                         self.embedder.clone(),
@@ -4718,6 +4808,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     )
                     .with_reranker(self.reranker.clone())
                     .with_commit_counters(Arc::clone(&op_muts), Arc::clone(&op_rets))
+                    .with_invalidated_memory_ids(Arc::clone(&op_invalidated_ids))
                     .with_turn_ledger(
                         if self.config.allow_mutations {
                             self.turn_ledger.clone()
@@ -4863,10 +4954,41 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     };
 
                     // Always account for DB-committed mutations/retires even if post-commit
-                    // ledger recording returned Err (Codex R7 P1-01).
+                    // ledger recording returned Err (Codex R7 P1-01), and immediately propagate
+                    // live KV session / active_kv_page / same-turn evidence_map revocations (P1-1).
                     let committed_rets = op_rets.load(Ordering::Relaxed) as usize;
                     if committed_rets > 0 {
                         retires_this_turn = retires_this_turn.saturating_add(committed_rets);
+                    }
+                    let committed_inv_ids: Vec<i64> = op_invalidated_ids
+                        .lock()
+                        .map(|mut guard| std::mem::take(&mut *guard))
+                        .unwrap_or_default();
+                    if !committed_inv_ids.is_empty() {
+                        let mut evidence_pruned = false;
+                        if let Some(ref session_arc) = self.kv_page_session {
+                            if let Ok(mut sess) = session_arc.lock() {
+                                for &inv_id in &committed_inv_ids {
+                                    let _ = sess.invalidate_memory(self.config.tenant_id, inv_id);
+                                }
+                            }
+                        }
+                        for &inv_id in &committed_inv_ids {
+                            if self
+                                .active_kv_page
+                                .as_ref()
+                                .is_some_and(|p| p.references_memory_id(inv_id))
+                            {
+                                self.active_kv_page = None;
+                            }
+                            if evidence_map.revoke_memory(inv_id) {
+                                evidence_pruned = true;
+                            }
+                        }
+                        if evidence_pruned && self.backend.supports_literal_hints() {
+                            self.backend
+                                .set_literal_hints(extract_authorized_literal_hints(&evidence_map));
+                        }
                     }
                     if op_muts.load(Ordering::Relaxed) > 0 || committed_rets > 0 {
                         turn_snapshot = self.store.begin_turn_snapshot();
@@ -7408,7 +7530,7 @@ pub fn pack_ordered_hybrid_prefix(
     let mut seen: HashSet<i64> = HashSet::new();
     let mut authorized: Vec<HybridPrefixHit> = Vec::new();
     for (rec, _row_id, score) in hits {
-        if rec.tenant_id != config.tenant_id {
+        if rec.tenant_id != config.tenant_id || rec.state != "active" {
             continue;
         }
         let repo_ok = match config.allowed_repos.as_ref() {
@@ -7688,20 +7810,18 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 )
             })?
             .clone();
-        // Durable index: rebuild from published manifests, re-apply stale marks persisted by a
-        // previous process, then fold in this turn's pending invalidation receipts.
-        let mut index = page_store.load_composite_index()?;
-        let mut stale_marked = 0usize;
-        for &(_, memory_id) in self
+        // Durable index: atomically merge pending invalidation receipts under the exclusive
+        // page-store lock before loading the merged composite index (prevents lost stale marks).
+        let pending_memory_ids: Vec<i64> = self
             .store
             .pending_kv_invalidation_receipts(self.config.tenant_id)?
-            .iter()
-        {
-            stale_marked += index.mark_stale_for_memory(memory_id);
+            .into_iter()
+            .map(|(_, mid)| mid)
+            .collect();
+        if !pending_memory_ids.is_empty() {
+            page_store.mark_composite_pages_stale_for_memories(&pending_memory_ids)?;
         }
-        if stale_marked > 0 {
-            page_store.persist_composite_index(&index)?;
-        }
+        let index = page_store.load_composite_index()?;
         let scan = page_store.scan_hybrid_page_candidates(family, &index)?;
         let counts = HybridScanCounts {
             candidates: scan.candidates.len(),
@@ -7834,9 +7954,16 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     selection.page_ref, rev.memory_id
                 )));
             }
+            if rec.state != "active" {
+                return Err(MindfallError::Authorization(format!(
+                    "composite page {} memory_id={} is not active (state='{}')",
+                    selection.page_ref, rev.memory_id, rec.state
+                )));
+            }
             rows.push(crate::memory_page::ConstituentRevisionRow {
                 id: rec.id,
                 origin_lineage_id: rec.origin_lineage_id,
+                state: rec.state.clone(),
                 content: rec.content.clone(),
                 repo_id: rec.repo_id,
                 valid_from_ts: rec.valid_from_ts,
@@ -8203,6 +8330,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             chunk_spans: Vec::new(),
             rank0_chunk_id: None,
             chunk_layout_unknown: false,
+            constituent_memory_ids: Vec::new(),
         };
         manifest.validate_composite_schema()?;
         crate::memory_page::verify_manifest_and_hybrid_blob(&manifest, &latent)?;

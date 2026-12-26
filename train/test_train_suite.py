@@ -13203,19 +13203,121 @@ class TestS4HybridStateEval(unittest.TestCase):
 
         qwen_cases = [
             hybrid_case('fresh_cpu', 'fresh', 'cpu', pos0=0, n=2048, idx_top_k=512, kpool=256),
+            hybrid_case('fresh_accel', 'fresh', 'npu', pos0=0, n=2048, idx_top_k=512, kpool=256),
+            hybrid_case('reused_cpu', 'reused', 'cpu', pos0=0, n=2048, idx_top_k=512, kpool=256),
             hybrid_case('reused_accel', 'reused', 'accelerated', pos0=0, n=2048, idx_top_k=512, kpool=256),
             control_case(),
         ]
         qwen = ehs.run_parity_gate(family='qwen4', cases=qwen_cases)
         self.assertTrue(qwen['passed'], qwen['failures'])
         self.assertTrue(qwen['thresholds']['sparse_threshold_required'])
-        self.assertEqual(qwen['coverage']['n_sparse_threshold_crossed'], 2)
-        self.assertTrue(all(case['qsa_sparse_threshold_crossed'] for case in qwen['cases'][:2]))
+        self.assertEqual(qwen['coverage']['n_sparse_threshold_crossed'], 4)
+        self.assertEqual(
+            qwen['coverage']['slot_path_pairs'],
+            ['fresh:accelerated', 'fresh:cpu', 'reused:accelerated', 'reused:cpu'],
+        )
+        self.assertTrue(all(case['qsa_sparse_threshold_crossed'] for case in qwen['cases'][:4]))
+
+        # P0 parity-gate hardening regressions (Codex #524 / #525):
+        # 1. Extra failing hybrid case (e.g. invalid reference_kind) MUST fail aggregate gate.
+        extra_bad_ref = ehs.run_parity_gate(
+            family='qwen4',
+            cases=qwen_cases + [
+                hybrid_case(
+                    'bad_ref',
+                    'fresh',
+                    'cpu',
+                    reference_kind='truncated_cache',
+                    pos0=0,
+                    n=2048,
+                    idx_top_k=512,
+                    kpool=256,
+                )
+            ],
+        )
+        self.assertFalse(extra_bad_ref['passed'])
+        self.assertIn('all_hybrid_cases_passed', extra_bad_ref['failures'])
+
+        # 2. Unrounded cosine comparison: 0.9949999 rounds to 0.995000 but MUST fail < 0.995.
+        rounded_cos_fail = ehs.run_parity_gate(
+            family='qwen4',
+            cases=[
+                hybrid_case('fresh_cpu', 'fresh', 'cpu', cosine=0.9949999, pos0=0, n=2048, idx_top_k=512, kpool=256),
+                hybrid_case('fresh_accel', 'fresh', 'npu', pos0=0, n=2048, idx_top_k=512, kpool=256),
+                hybrid_case('reused_cpu', 'reused', 'cpu', pos0=0, n=2048, idx_top_k=512, kpool=256),
+                hybrid_case('reused_accel', 'reused', 'accelerated', pos0=0, n=2048, idx_top_k=512, kpool=256),
+                control_case(),
+            ],
+        )
+        self.assertFalse(rounded_cos_fail['passed'])
+        self.assertIn('cosine_at_or_above_threshold', rounded_cos_fail['failures'])
+        self.assertIn('all_hybrid_cases_passed', rounded_cos_fail['failures'])
+
+        # 3. Raw logits argmax overrides contradictory recorded first_token_match=True / top1.
+        contra_top1 = ehs.run_parity_gate(
+            family='qwen4',
+            cases=[
+                hybrid_case(
+                    'fresh_cpu',
+                    'fresh',
+                    'cpu',
+                    restored_logits=[10.0, 9.9, 0.0],
+                    reference_logits=[9.9, 10.0, 0.0],
+                    first_token_match=True,
+                    restored_top1=1,
+                    reference_top1=1,
+                    cosine=None,
+                    pos0=0,
+                    n=2048,
+                    idx_top_k=512,
+                    kpool=256,
+                ),
+                hybrid_case('fresh_accel', 'fresh', 'npu', pos0=0, n=2048, idx_top_k=512, kpool=256),
+                hybrid_case('reused_cpu', 'reused', 'cpu', pos0=0, n=2048, idx_top_k=512, kpool=256),
+                hybrid_case('reused_accel', 'reused', 'accelerated', pos0=0, n=2048, idx_top_k=512, kpool=256),
+                control_case(),
+            ],
+        )
+        self.assertFalse(contra_top1['passed'])
+        self.assertIn('top1_contradicts_raw_logits', contra_top1['cases'][0]['parity_failures'])
+        self.assertIn('top1_first_token_mismatch', contra_top1['cases'][0]['parity_failures'])
+        self.assertIn('top1_first_token_match', contra_top1['failures'])
+
+        # 4. Diagonal-only (fresh/cpu + reused/accel) MUST fail 2x2 slot_path_matrix_coverage.
+        diag_only = ehs.run_parity_gate(
+            family='qwen4',
+            cases=[
+                hybrid_case('fresh_cpu', 'fresh', 'cpu', pos0=0, n=2048, idx_top_k=512, kpool=256),
+                hybrid_case('reused_accel', 'reused', 'accelerated', pos0=0, n=2048, idx_top_k=512, kpool=256),
+                control_case(),
+            ],
+        )
+        self.assertFalse(diag_only['passed'])
+        self.assertIn('slot_path_matrix_coverage', diag_only['failures'])
+
+        # 5. Starting already sparse (pos0 > threshold) does NOT count as crossing dense->sparse!
+        already_sparse = ehs.run_parity_gate(
+            family='qwen4',
+            cases=[
+                hybrid_case('fresh_cpu', 'fresh', 'cpu', pos0=1024, n=64, idx_top_k=512, kpool=256),
+                hybrid_case('fresh_accel', 'fresh', 'npu', pos0=1024, n=64, idx_top_k=512, kpool=256),
+                hybrid_case('reused_cpu', 'reused', 'cpu', pos0=1024, n=64, idx_top_k=512, kpool=256),
+                hybrid_case('reused_accel', 'reused', 'accelerated', pos0=1024, n=64, idx_top_k=512, kpool=256),
+                control_case(),
+            ],
+        )
+        self.assertFalse(already_sparse['passed'])
+        self.assertIn('qsa_sparse_threshold_crossed', already_sparse['failures'])
+        self.assertTrue(already_sparse['cases'][0]['qsa_sparse_active'])
+        self.assertFalse(already_sparse['cases'][0]['qsa_sparse_threshold_crossed'])
+
         below = ehs.run_parity_gate(
             family='qwen4',
             cases=[
                 hybrid_case('a', 'fresh', 'cpu', pos0=0, n=64, idx_top_k=512, kpool=256),
-                hybrid_case('b', 'reused', 'npu', pos0=0, n=64, idx_top_k=512, kpool=256),
+                hybrid_case('b', 'fresh', 'npu', pos0=0, n=64, idx_top_k=512, kpool=256),
+                hybrid_case('c', 'reused', 'cpu', pos0=0, n=64, idx_top_k=512, kpool=256),
+                hybrid_case('d', 'reused', 'npu', pos0=0, n=64, idx_top_k=512, kpool=256),
                 control_case(),
             ],
         )
@@ -13456,6 +13558,34 @@ class TestS4HybridStateEval(unittest.TestCase):
                         'finite': True,
                         'restored_top1': 41,
                         'reference_top1': 41,
+                        'pos0': 0,
+                        'n': 2048,
+                        'idx_top_k': 512,
+                        'kpool': 256,
+                    },
+                    {
+                        'name': 'fresh_accel',
+                        'slot': 'fresh',
+                        'path': 'npu',
+                        'prefix_len': 1024,
+                        'cosine': 0.9991,
+                        'finite': True,
+                        'restored_top1': 41,
+                        'reference_top1': 41,
+                        'pos0': 0,
+                        'n': 2048,
+                        'idx_top_k': 512,
+                        'kpool': 256,
+                    },
+                    {
+                        'name': 'reused_cpu',
+                        'slot': 'reused',
+                        'path': 'cpu',
+                        'prefix_len': 2048,
+                        'cosine': 0.9989,
+                        'finite': True,
+                        'restored_top1': 17,
+                        'reference_top1': 17,
                         'pos0': 0,
                         'n': 2048,
                         'idx_top_k': 512,
@@ -15240,6 +15370,705 @@ class TestW19PureWeightsP10bSelfDistill(unittest.TestCase):
         self.assertEqual(packed_empty["retained_doc_tokens"], 0)
         self.assertTrue(packed_empty["budget_exceeded"])
         self.assertEqual(packed_empty["retained_hit_ids"], [])
+
+
+class TestW20Track1AsymQuantTwoPassVjpAndDiagnostics(unittest.TestCase):
+    """Track 1 (3A + 3B + 3C): asymmetric K/V quant, BF16 headers, Two-Pass Full-Doc VJP
+    exact parity vs joint end-to-end backprop, decomposed Bern(m) gate + pairwise odds,
+    hardened multi-suffix/non-repetitive startup equiv, and label-free diagnostics."""
+
+    def test_3a_w20_cli_defaults_and_fail_closed_pure_py(self) -> None:
+        import ast
+        import math as _math
+        from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+        src = (TRAIN_DIR / "train_approach2_mongrel_kv_lora.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        ns: Dict[str, Any] = {
+            "__builtins__": __builtins__,
+            "math": _math,
+            "Dict": Dict,
+            "List": List,
+            "Optional": Optional,
+            "Sequence": Sequence,
+            "Tuple": Tuple,
+            "Any": Any,
+        }
+        want = {"validate_p10b_distill_args", "validate_text_rag_only_args"}
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in want:
+                mod = ast.Module(body=[node], type_ignores=[])
+                ast.fix_missing_locations(mod)
+                exec(compile(mod, "train_approach2_mongrel_kv_lora.py", "exec"), ns)
+
+        # Default-OFF validation passes cleanly.
+        ns["validate_p10b_distill_args"]()
+        ns["validate_text_rag_only_args"](True, 0.0, 0.0)
+        # Negative / NaN W20 weights fail closed.
+        with self.assertRaises(ValueError):
+            ns["validate_p10b_distill_args"](w20_attn_gate_kl_weight=-0.1)
+        with self.assertRaises(ValueError):
+            ns["validate_p10b_distill_args"](w20_attn_pairwise_odds_weight=float("nan"))
+        # --text-rag-only combined with any W20 KV-only option fails closed.
+        with self.assertRaises(ValueError):
+            ns["validate_text_rag_only_args"](True, 0.0, 0.0, w20_two_pass_doc_vjp=True)
+        with self.assertRaises(ValueError):
+            ns["validate_text_rag_only_args"](True, 0.0, 0.0, w20_attn_gate_kl_weight=0.5)
+        with self.assertRaises(ValueError):
+            ns["validate_text_rag_only_args"](True, 0.0, 0.0, w20_attn_pairwise_odds_weight=0.5)
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_3a_asymmetric_kv_bits_and_bf16_header_spans_cpu(self) -> None:
+        import torch
+        import approach2_p57_dual_channel as p57
+        from approach2_p58_mongrel_kv import (
+            compute_asymmetric_kv_bytes_per_token,
+            compute_per_head_kv_fidelity,
+            normalize_layer_kv_bits,
+            parse_layer_bits_spec,
+            quantize_dequantize_kv,
+            quantize_pages_per_layer,
+        )
+
+        # Uniform specs keep plain int backwards-compatibility; asymmetric K/V returns tuple.
+        uni = parse_layer_bits_spec("23:8,5:4,11:4,17:4", allowed_layers=(5, 11, 17, 23), require_all_layers=True)
+        self.assertEqual(uni, {23: 8, 5: 4, 11: 4, 17: 4})
+        asym = parse_layer_bits_spec("23:8,5:8/4,11:8/4,17:8/4", allowed_layers=(5, 11, 17, 23), require_all_layers=True)
+        self.assertEqual(asym, {23: 8, 5: (8, 4), 11: (8, 4), 17: (8, 4)})
+        self.assertEqual(parse_layer_bits_spec("5:8/8"), {5: 8})
+        self.assertEqual(normalize_layer_kv_bits((8, 4)), (8, 4))
+        for bad in ("5:8/4/4", "5:3/4", "5:8/5", "5:abc/4"):
+            with self.assertRaises(ValueError):
+                parse_layer_bits_spec(bad)
+
+        # Theoretical footprint: 4 global layers (2 KV heads, d=512, g=32):
+        # l23q8_restq4 = 5632.0 B/tok; l23q8_k8v4 = 5632 + 3 * 512 = 7168.0 B/tok.
+        shapes = {5: (2, 512), 11: (2, 512), 17: (2, 512), 23: (2, 512)}
+        fp_uni = compute_asymmetric_kv_bytes_per_token(shapes, uni, group_size=32)
+        fp_asym = compute_asymmetric_kv_bytes_per_token(shapes, asym, group_size=32)
+        self.assertAlmostEqual(fp_uni["bytes_per_token"], 5632.0, places=2)
+        self.assertAlmostEqual(fp_asym["bytes_per_token"], 7168.0, places=2)
+
+        # Quantization exactness + overlapping Q8 chunk span + BF16 header span precedence.
+        torch.manual_seed(17)
+        pages = {
+            5: (torch.randn(1, 2, 12, 64), torch.randn(1, 2, 12, 64)),
+            23: (torch.randn(1, 2, 12, 64), torch.randn(1, 2, 12, 64)),
+        }
+        q_asym = quantize_pages_per_layer(
+            pages,
+            scope_layers=(5, 23),
+            default_bits=4,
+            layer_bits_override={5: (8, 4), 23: 8},
+            token_bits_spans=[(0, 6, 8), (0, 2, 16)],
+        )
+        k5_q, v5_q = q_asym[5]
+        # Leading [0:2] BF16 header overrides Q8 chunk span and base 8/4.
+        self.assertTrue(torch.equal(k5_q[:, :, 0:2, :], quantize_dequantize_kv(pages[5][0][:, :, 0:2, :], 16)))
+        self.assertTrue(torch.equal(v5_q[:, :, 0:2, :], quantize_dequantize_kv(pages[5][1][:, :, 0:2, :], 16)))
+        # Middle [2:6] Q8 chunk span overrides V's Q4 base.
+        self.assertTrue(torch.equal(v5_q[:, :, 2:6, :], quantize_dequantize_kv(pages[5][1][:, :, 2:6, :], 8)))
+        # Tail [6:12] uses asymmetric K=Q8, V=Q4!
+        self.assertTrue(torch.equal(k5_q[:, :, 6:12, :], quantize_dequantize_kv(pages[5][0][:, :, 6:12, :], 8)))
+        self.assertTrue(torch.equal(v5_q[:, :, 6:12, :], quantize_dequantize_kv(pages[5][1][:, :, 6:12, :], 4)))
+
+        # Per-head d_H fidelity check confirms K=Q8 has much lower error than V=Q4 on layer 5.
+        q_only_asym = quantize_pages_per_layer(
+            pages, scope_layers=(5, 23), default_bits=4, layer_bits_override={5: (8, 4), 23: 8}
+        )
+        fid = compute_per_head_kv_fidelity(pages, q_only_asym, (5, 23))
+        l5_h0 = fid["layers"]["5"][0]
+        self.assertGreater(l5_h0["k_cos"], l5_h0["v_cos"])
+        self.assertLess(l5_h0["k_rel_l2"], l5_h0["v_rel_l2"] * 0.25)
+
+        # P5.7 named parser + CLI --suite2-header-bf16-tokens wiring.
+        named = p57._parse_named_layer_bits_specs("l23q8_k8v4=23:8,5:8/4,11:8/4,17:8/4")
+        self.assertEqual(named, [("l23q8_k8v4", {23: 8, 5: (8, 4), 11: (8, 4), 17: (8, 4)})])
+        p57_args = p57.build_arg_parser().parse_args(["--output-dir", "/tmp/o", "--suite2-header-bf16-tokens", "16"])
+        self.assertEqual(p57_args.suite2_header_bf16_tokens, 16)
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_3b_two_pass_full_doc_vjp_exact_parity_vs_joint_end_to_end_cpu(self) -> None:
+        """Mathematical proof: Two-Pass Full-Document VJP Replay matches single-pass
+        joint end-to-end backprop `< 1e-5` across EVERY parameter in ALL layers (embeddings,
+        upstream local SWA/MLP layers 0..4, owning global layers 1/3/5, shared layer 6,
+        and LM head), WITH gradient checkpointing active on non-target layers and dropout."""
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+        from torch.utils.checkpoint import checkpoint as _torch_ckpt
+        from approach2_p58_mongrel_kv import (
+            MongrelKvController,
+            extract_doc_kv_pages_from_ids,
+            replay_doc_kv_vjp,
+        )
+        from train_approach2_mongrel_kv_lora import (
+            compute_decomposed_memory_attn_loss,
+            compute_global_attention_kl_loss,
+        )
+
+        class _MiniAttn(nn.Module):
+            def __init__(self, d_model: int, head_dim: int, is_sliding: bool, is_shared: bool = False) -> None:
+                super().__init__()
+                self.head_dim = head_dim
+                self.is_sliding = is_sliding
+                self.layer_type = "sliding_attention" if is_sliding else "full_attention"
+                self.sliding_window = 512 if is_sliding else None
+                self.is_kv_shared_layer = is_shared
+                self.store_full_length_kv = not is_shared
+                self.num_key_value_groups = 2
+                self.scaling = 1.0 / (head_dim ** 0.5)
+                self.q_proj = nn.Linear(d_model, head_dim * 2, bias=False)
+                self.k_proj = None if is_shared else nn.Linear(d_model, head_dim, bias=False)
+                self.v_proj = None if is_shared else nn.Linear(d_model, head_dim, bias=False)
+                self.o_proj = nn.Linear(head_dim * 2, d_model, bias=False)
+                self.q_norm = nn.Identity()
+                self.k_norm = nn.Identity()
+                self.v_norm = nn.Identity()
+                self.lora_drop = nn.Dropout(p=0.1)
+
+            def forward(self, hidden_states, position_embeddings, attention_mask=None, shared_kv_states=None, cache=None, **kwargs):
+                bsz, seq, _ = hidden_states.shape
+                h_in = self.lora_drop(hidden_states)
+                q = self.q_proj(h_in).view(bsz, seq, 2, self.head_dim).transpose(1, 2)
+                if self.is_kv_shared_layer:
+                    k, v = shared_kv_states[self.layer_type]
+                else:
+                    k = self.k_proj(h_in).view(bsz, seq, 1, self.head_dim).transpose(1, 2)
+                    v = self.v_proj(h_in).view(bsz, seq, 1, self.head_dim).transpose(1, 2)
+                    if self.store_full_length_kv and shared_kv_states is not None:
+                        shared_kv_states[self.layer_type] = (k, v)
+                k_rep = k.expand(bsz, 2, k.shape[2], self.head_dim)
+                v_rep = v.expand(bsz, 2, v.shape[2], self.head_dim)
+                out = F.scaled_dot_product_attention(q, k_rep, v_rep, is_causal=True, scale=self.scaling)
+                out = out.transpose(1, 2).reshape(bsz, seq, -1)
+                return self.o_proj(out), None
+
+        class _MiniLayer(nn.Module):
+            def __init__(self, d_model: int, head_dim: int, is_sliding: bool, is_shared: bool = False) -> None:
+                super().__init__()
+                self.self_attn = _MiniAttn(d_model, head_dim, is_sliding, is_shared)
+                self.mlp_up = nn.Linear(d_model, d_model, bias=False)
+                self.mlp_dn = nn.Linear(d_model, d_model, bias=False)
+                self.gradient_checkpointing = False
+
+            def _body(self, h, pos_emb, shared_kv_states):
+                ao, _ = self.self_attn(h, pos_emb, None, shared_kv_states)
+                h = h + ao
+                return h + self.mlp_dn(F.silu(self.mlp_up(h)))
+
+            def forward(self, h, pos_emb, shared_kv_states):
+                if self.gradient_checkpointing and self.training and h.requires_grad:
+                    return _torch_ckpt(
+                        lambda x: self._body(x, pos_emb, shared_kv_states),
+                        h,
+                        use_reentrant=False,
+                    )
+                return self._body(h, pos_emb, shared_kv_states)
+
+        class _MiniModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.embed = nn.Embedding(48, 16)
+                self.layers = nn.ModuleList([
+                    _MiniLayer(16, 8, is_sliding=True),   # 0: sliding (upstream doc writer!)
+                    _MiniLayer(16, 8, is_sliding=False),  # 1: global owning
+                    _MiniLayer(16, 8, is_sliding=True),   # 2: sliding (upstream doc writer!)
+                    _MiniLayer(16, 8, is_sliding=False),  # 3: global owning
+                    _MiniLayer(16, 8, is_sliding=True),   # 4: sliding (upstream doc writer!)
+                    _MiniLayer(16, 8, is_sliding=False),  # 5: global donor owning
+                    _MiniLayer(16, 8, is_sliding=False, is_shared=True),  # 6: shared consumer
+                ])
+                self.lm_head = nn.Linear(16, 48, bias=False)
+                self.layer6_calls = 0
+
+            def forward(self, input_ids, position_ids=None, use_cache=False, **kwargs):
+                h = self.embed(input_ids)
+                bsz, seq = input_ids.shape
+                cos = torch.ones(bsz, seq, 8, device=h.device, dtype=h.dtype)
+                sin = torch.zeros(bsz, seq, 8, device=h.device, dtype=h.dtype)
+                shared: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
+                for idx, layer in enumerate(self.layers):
+                    if idx == 6:
+                        self.layer6_calls += 1
+                    h = layer(h, (cos, sin), shared)
+                return type("Out", (), {"logits": self.lm_head(h)})()
+
+        torch.manual_seed(123)
+        model = _MiniModel()
+        # Enable gradient checkpointing on ALL non-target upstream layers (and target layers too)
+        # to verify replay_doc_kv_vjp disables it ONLY on target layers and restores it cleanly!
+        for lyr in model.layers:
+            lyr.gradient_checkpointing = True
+        scope = (1, 3, 5)
+        controller = MongrelKvController(
+            model.layers,
+            apply_rotary_fn=lambda x, cos, sin, **kw: x,
+            attention_fn=lambda *a, **kw: (None, None),
+            sliding_window=512,
+        )
+        controller.sliding_donor_layer = 4
+        controller.full_donor_layer = 5
+        controller.first_consumer_layer = 6
+        controller.install()
+        global_layers = controller.resolve_global_attention_layers(scope)
+        self.assertEqual(global_layers, [1, 3, 5, 6])
+
+        doc_ids = [2, 3, 4, 5, 6, 7, 8, 9]
+        qa_ids = [10, 11, 12, 13, 14]
+        qa_in = torch.tensor([qa_ids], dtype=torch.long)
+        qa_pos = torch.arange(len(doc_ids), len(doc_ids) + len(qa_ids)).unsqueeze(0)
+        q_idx = torch.tensor([1, 2, 3], dtype=torch.long)
+
+        # Deterministic eval dropout for exact mathematical reference comparison.
+        for m in model.modules():
+            if isinstance(m, nn.Dropout):
+                m.p = 0.0
+
+        # Capture frozen teacher attention scores with non-zero p10b bias.
+        model.eval()
+        with torch.no_grad():
+            t_kv, d_len = extract_doc_kv_pages_from_ids(model, controller, doc_ids, "cpu", scope)
+            bias_vec = torch.tensor([0.0, 0.0, 0.0, 0.0, 1.5, 1.2, 0.8, 0.4], dtype=torch.float32)
+            controller.set_concat_kv(t_kv, scope, target_device=torch.device("cpu"), doc_logit_bias_vec=bias_vec)
+            controller.set_attn_capture(global_layers, query_indices=q_idx, detach=True)
+            _ = model(input_ids=qa_in, position_ids=qa_pos)
+            t_attn = dict(controller.captured_attn_scores)
+            controller.set_off()
+
+        # --- Reference: single-pass joint end-to-end autograd graph (uncheckpointed) ---
+        for lyr in model.layers:
+            lyr.gradient_checkpointing = False
+        model.train()
+        model.zero_grad()
+        # Capture LIVE doc KV (keeping graph attached!) directly without early-stop.
+        controller.start_capture(scope, live_grad=True)
+        controller._capture_live_stop_layer = None
+        _ = model(input_ids=torch.tensor([doc_ids], dtype=torch.long))
+        live_doc_kv = dict(controller.captured_kv)
+        # Inject live_doc_kv directly WITHOUT detaching (joint end-to-end graph).
+        controller.set_concat_kv(live_doc_kv, scope, target_device=torch.device("cpu"), requires_kv_grad=False)
+        controller.set_attn_capture(global_layers, query_indices=q_idx, detach=False)
+        ref_out = model(input_ids=qa_in, position_ids=qa_pos)
+        ref_ce = F.cross_entropy(ref_out.logits[0, :-1, :], qa_in[0, 1:])
+        ref_akl, _, _ = compute_global_attention_kl_loss(
+            torch, dict(controller.captured_attn_scores), t_attn, global_layers
+        )
+        ref_decomp, _, _ = compute_decomposed_memory_attn_loss(
+            torch,
+            dict(controller.captured_attn_scores),
+            t_attn,
+            global_layers,
+            doc_len=d_len,
+            gate_kl_weight=0.5,
+            pairwise_odds_weight=0.5,
+            chunk_slot_intervals=[("decoy", 0, 4), ("gold", 4, 8)],
+            rank0_id="gold",
+            cited_id="gold",
+            cite_close_qa_idx=2,
+            q_start_offset=1,
+            head_ramp_tokens=2,
+        )
+        ref_loss = ref_ce + 0.7 * ref_akl + ref_decomp
+        ref_loss.backward()
+        ref_grads = {
+            name: p.grad.detach().clone()
+            for name, p in model.named_parameters()
+            if p.grad is not None
+        }
+        controller.set_off()
+
+        # --- Under Test: Two-Pass Full-Document VJP Replay WITH gradient_checkpointing ON ---
+        for lyr in model.layers:
+            lyr.gradient_checkpointing = True
+        model.zero_grad()
+        model.eval()
+        with torch.no_grad():
+            s_kv, s_d_len = extract_doc_kv_pages_from_ids(model, controller, doc_ids, "cpu", scope)
+        model.train()
+        controller.set_concat_kv(s_kv, scope, target_device=torch.device("cpu"), requires_kv_grad=True)
+        controller.set_attn_capture(global_layers, query_indices=q_idx, detach=False)
+        tp_out = model(input_ids=qa_in, position_ids=qa_pos)
+        tp_ce = F.cross_entropy(tp_out.logits[0, :-1, :], qa_in[0, 1:])
+        tp_akl, _, _ = compute_global_attention_kl_loss(
+            torch, dict(controller.captured_attn_scores), t_attn, global_layers
+        )
+        tp_decomp, _, _ = compute_decomposed_memory_attn_loss(
+            torch,
+            dict(controller.captured_attn_scores),
+            t_attn,
+            global_layers,
+            doc_len=s_d_len,
+            gate_kl_weight=0.5,
+            pairwise_odds_weight=0.5,
+            chunk_slot_intervals=[("decoy", 0, 4), ("gold", 4, 8)],
+            rank0_id="gold",
+            cited_id="gold",
+            cite_close_qa_idx=2,
+            q_start_offset=1,
+            head_ramp_tokens=2,
+        )
+        tp_loss = tp_ce + 0.7 * tp_akl + tp_decomp
+        tp_loss.backward()
+        vjp_grads = controller.consume_doc_kv_grads()
+        self.assertEqual(set(vjp_grads.keys()), set(scope))
+
+        # Pass 2: replay doc forward 0..5 ONLY (must skip shared layer 6!)
+        l6_before = model.layer6_calls
+        n_replayed = replay_doc_kv_vjp(model, controller, doc_ids, "cpu", scope, vjp_grads)
+        self.assertEqual(n_replayed, len(scope))
+        self.assertEqual(model.layer6_calls, l6_before, "Pass 2 early-exit must skip layers > max(scope)")
+        # Verify gradient_checkpointing flags were restored cleanly.
+        self.assertTrue(all(lyr.gradient_checkpointing for lyr in model.layers))
+
+        self.assertLess(abs(float(tp_loss.detach()) - float(ref_loss.detach())), 1e-6)
+        tp_grads = {
+            name: p.grad.detach().clone()
+            for name, p in model.named_parameters()
+            if p.grad is not None
+        }
+        self.assertEqual(set(tp_grads.keys()), set(ref_grads.keys()))
+        for name, rg in ref_grads.items():
+            diff = float((tp_grads[name] - rg).abs().max().item())
+            self.assertLess(diff, 1e-5, f"Two-Pass VJP grad mismatch on {name}: max_abs_diff={diff}")
+        # Confirm non-zero gradients reached upstream local SWA/MLP doc writers (layers 0, 2, 4) & embed!
+        for upstream in (
+            "embed.weight",
+            "layers.0.mlp_up.weight",
+            "layers.2.self_attn.q_proj.weight",
+            "layers.4.self_attn.o_proj.weight",
+        ):
+            self.assertGreater(
+                float(tp_grads[upstream].abs().sum().item()),
+                0.0,
+                f"Expected non-zero full-doc VJP gradient on {upstream}",
+            )
+
+        # Also verify LoRA-mode parity when embed.weight is frozen (requires_grad=False) with
+        # non-reentrant gradient checkpointing active across all upstream doc layers!
+        model.embed.weight.requires_grad_(False)
+        model.zero_grad()
+        controller.set_concat_kv(s_kv, scope, target_device=torch.device("cpu"), requires_kv_grad=True)
+        controller.set_attn_capture(global_layers, query_indices=q_idx, detach=False)
+        tp2_out = model(input_ids=qa_in, position_ids=qa_pos)
+        tp2_loss = F.cross_entropy(tp2_out.logits[0, :-1, :], qa_in[0, 1:])
+        tp2_loss.backward()
+        vjp2_grads = controller.consume_doc_kv_grads()
+        n_rep2 = replay_doc_kv_vjp(model, controller, doc_ids, "cpu", scope, vjp2_grads)
+        self.assertEqual(n_rep2, len(scope))
+        self.assertIsNone(model.embed.weight.grad)
+        self.assertGreater(float(model.layers[0].mlp_up.weight.grad.abs().sum().item()), 0.0)
+        self.assertGreater(float(model.layers[2].self_attn.q_proj.weight.grad.abs().sum().item()), 0.0)
+        model.embed.weight.requires_grad_(True)
+
+        # Fail closed on non-finite kv_grads.
+        bad_grads = {1: (torch.full_like(vjp_grads[1][0], float("nan")), vjp_grads[1][1])}
+        with self.assertRaises(RuntimeError):
+            replay_doc_kv_vjp(model, controller, doc_ids, "cpu", scope, bad_grads)
+        controller.uninstall()
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_3c_decomposed_attn_invariance_and_hardened_startup_equiv_cpu(self) -> None:
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+        from approach2_p58_mongrel_kv import (
+            MongrelKvController,
+            compute_kv_attention_capture_diagnostics,
+            verify_startup_concat_kv_equivalence,
+        )
+        from train_approach2_mongrel_kv_lora import compute_decomposed_memory_attn_loss
+
+        # 1. Scale-invariance + 0-on-identity + positive-on-divergence for decomposed memory-attn loss.
+        torch.manual_seed(9)
+        t_scores = torch.randn(1, 2, 4, 12)
+        s_scores = t_scores.clone().requires_grad_(True)
+        vm = torch.ones(1, 1, 4, 12, dtype=torch.bool)
+        loss_id, g_id, o_id = compute_decomposed_memory_attn_loss(
+            torch,
+            {5: (s_scores, vm)},
+            {5: (t_scores, vm)},
+            [5],
+            doc_len=8,
+            gate_kl_weight=1.0,
+            pairwise_odds_weight=1.0,
+            chunk_slot_intervals=[("c0", 0, 4), ("c1", 4, 8)],
+            rank0_id="c1",
+            cited_id="c1",
+            cite_close_qa_idx=2,
+            q_start_offset=0,
+            head_ramp_tokens=2,
+        )
+        self.assertIsNotNone(loss_id)
+        self.assertLess(g_id, 1e-6)
+        self.assertLess(o_id, 1e-6)
+
+        # Adding a per-row constant +7.5 to student scores preserves post-norm softmax & log-odds!
+        s_shift = (t_scores + 0.4 * torch.randn_like(t_scores)).detach().requires_grad_(True)
+        l1, g1, o1 = compute_decomposed_memory_attn_loss(
+            torch,
+            {5: (s_shift, vm)},
+            {5: (t_scores, vm)},
+            [5],
+            doc_len=8,
+            gate_kl_weight=1.0,
+            pairwise_odds_weight=1.0,
+            chunk_slot_intervals=[("c0", 0, 4), ("c1", 4, 8)],
+            rank0_id="c1",
+            cited_id="c1",
+            cite_close_qa_idx=2,
+            q_start_offset=0,
+            head_ramp_tokens=2,
+        )
+        l2, g2, o2 = compute_decomposed_memory_attn_loss(
+            torch,
+            {5: (s_shift + 7.5, vm)},
+            {5: (t_scores, vm)},
+            [5],
+            doc_len=8,
+            gate_kl_weight=1.0,
+            pairwise_odds_weight=1.0,
+            chunk_slot_intervals=[("c0", 0, 4), ("c1", 4, 8)],
+            rank0_id="c1",
+            cited_id="c1",
+            cite_close_qa_idx=2,
+            q_start_offset=0,
+            head_ramp_tokens=2,
+        )
+        self.assertGreater(g1, 0.0)
+        self.assertGreater(o1, 0.0)
+        self.assertAlmostEqual(g1, g2, places=5)
+        self.assertAlmostEqual(o1, o2, places=5)
+        l1.backward()
+        self.assertIsNotNone(s_shift.grad)
+        self.assertTrue(torch.isfinite(s_shift.grad).all())
+        self.assertGreater(float(s_shift.grad.abs().sum().item()), 0.0)
+
+        # 2. Label-free attention-capture diagnostics (explicitly marked telemetry-only).
+        diag = compute_kv_attention_capture_diagnostics(
+            {5: (t_scores, vm), 23: (t_scores, vm), 29: (t_scores, vm)},
+            doc_len=8,
+            donor_and_shared_layers=[23, 29],
+        )
+        self.assertTrue(diag["telemetry_only"])
+        self.assertTrue(diag["not_a_promotion_gate"])
+        self.assertTrue(0.0 < diag["mean_doc_attn_share"] < 1.0)
+        self.assertIsNotNone(diag["donor_and_shared_doc_attn_share"])
+
+        # 2b. P1-T1-1 regression: overlapping token_bits_spans on a BF16 layer ({23: 16})
+        # with [(0, 8, 8), (0, 4, 16)] MUST restore [0:4] back to BF16 while keeping [4:8] Q8!
+        from approach2_p58_mongrel_kv import (
+            compute_frozen_query_sdpa_kv_decomposition,
+            quantize_dequantize_kv,
+            quantize_pages_per_layer,
+        )
+
+        torch.manual_seed(17)
+        k_bf16 = torch.randn(1, 2, 12, 32, dtype=torch.float32) * 1.3
+        v_bf16 = torch.randn(1, 2, 12, 32, dtype=torch.float32) * 1.3
+        q_ov = quantize_pages_per_layer(
+            {23: (k_bf16, v_bf16)},
+            [23],
+            default_bits=4,
+            layer_bits_override={23: 16},
+            token_bits_spans=[(0, 8, 8), (0, 4, 16)],
+        )
+        kq23, vq23 = q_ov[23]
+        k_bf16_q = quantize_dequantize_kv(k_bf16, 16)
+        v_bf16_q = quantize_dequantize_kv(v_bf16, 16)
+        k_q8_slice = quantize_dequantize_kv(k_bf16[:, :, 0:4, :], 8)
+        self.assertTrue(torch.equal(kq23[:, :, 0:4, :], k_bf16_q[:, :, 0:4, :]))
+        self.assertTrue(torch.equal(vq23[:, :, 0:4, :], v_bf16_q[:, :, 0:4, :]))
+        self.assertFalse(torch.equal(kq23[:, :, 0:4, :], k_q8_slice))
+        self.assertTrue(torch.equal(kq23[:, :, 4:8, :], quantize_dequantize_kv(k_bf16[:, :, 4:8, :], 8)))
+        self.assertTrue(torch.equal(kq23[:, :, 8:12, :], k_bf16_q[:, :, 8:12, :]))
+
+        # 2c. True post-SDPA frozen-query d_K vs d_V decomposition:
+        # K=Q8/V=Q4 must show d_K << d_V, while K=Q4/V=Q8 must flip to d_K >> d_V!
+        torch.manual_seed(29)
+        q_froz = {
+            5: (torch.randn(1, 4, 3, 64), None, 1.0),
+            23: (torch.randn(1, 4, 3, 64), None, 1.0),
+            29: (torch.randn(1, 4, 3, 64), None, 1.0),
+        }
+        ref_kv = {
+            5: (torch.randn(1, 2, 16, 64), torch.randn(1, 2, 16, 64)),
+            23: (torch.randn(1, 2, 16, 64), torch.randn(1, 2, 16, 64)),
+        }
+        q_k8v4 = quantize_pages_per_layer(ref_kv, [5, 23], default_bits=(8, 4))
+        q_k4v8 = quantize_pages_per_layer(ref_kv, [5, 23], default_bits=(4, 8))
+        dec_k8v4 = compute_frozen_query_sdpa_kv_decomposition(
+            q_froz, ref_kv, q_k8v4, donor_layer_map={29: 23}
+        )
+        dec_k4v8 = compute_frozen_query_sdpa_kv_decomposition(
+            q_froz, ref_kv, q_k4v8, donor_layer_map={29: 23}
+        )
+        self.assertIsNotNone(dec_k8v4["groups"]["early_owners"])
+        self.assertIsNotNone(dec_k8v4["groups"]["global_donor"])
+        self.assertIsNotNone(dec_k8v4["groups"]["shared_consumers"])
+        self.assertGreater(dec_k8v4["layers"]["5"]["d_V_p95"], dec_k8v4["layers"]["5"]["d_K_p95"] * 2.0)
+        self.assertGreater(dec_k4v8["layers"]["5"]["d_K_p95"], dec_k4v8["layers"]["5"]["d_V_p95"] * 2.0)
+        self.assertGreater(dec_k8v4["layers"]["29"]["worst_head"]["ref_norm_at_worst"], 0.0)
+
+        # 3. Hardened startup equivalence gate (3 suffixes + non-repetitive d_len > 512 +
+        #    8-step cached decode continuation + frozen-query d_K/d_V + short-probe NaN fail-closed).
+        class _MiniCache:
+            def __init__(self) -> None:
+                self.k: Dict[int, torch.Tensor] = {}
+                self.v: Dict[int, torch.Tensor] = {}
+
+            def update(self, k_new: torch.Tensor, v_new: torch.Tensor, layer_idx: int, **kwargs):
+                if layer_idx in self.k:
+                    self.k[layer_idx] = torch.cat([self.k[layer_idx], k_new], dim=2)
+                    self.v[layer_idx] = torch.cat([self.v[layer_idx], v_new], dim=2)
+                else:
+                    self.k[layer_idx] = k_new
+                    self.v[layer_idx] = v_new
+                return self.k[layer_idx], self.v[layer_idx]
+
+            def get_seq_length(self, layer_idx: int = 0) -> int:
+                return int(self.k[layer_idx].shape[2]) if layer_idx in self.k else 0
+
+        class _TinyEqAttn(nn.Module):
+            def __init__(self, layer_idx: int, is_sliding: bool, is_shared: bool = False) -> None:
+                super().__init__()
+                self.layer_idx = layer_idx
+                self.head_dim = 32
+                self.is_sliding = is_sliding
+                self.layer_type = "sliding_attention" if is_sliding else "full_attention"
+                self.sliding_window = 512 if is_sliding else None
+                self.is_kv_shared_layer = is_shared
+                self.store_full_length_kv = not is_shared
+                self.num_key_value_groups = 1
+                self.scaling = 1.0 / (32 ** 0.5)
+                self.q_proj = nn.Linear(32, 32, bias=False)
+                self.k_proj = None if is_shared else nn.Linear(32, 32, bias=False)
+                self.v_proj = None if is_shared else nn.Linear(32, 32, bias=False)
+                self.o_proj = nn.Linear(32, 32, bias=False)
+                self.q_norm = nn.Identity()
+                self.k_norm = nn.Identity()
+                self.v_norm = nn.Identity()
+
+            def forward(self, hidden_states, position_embeddings, attention_mask=None, shared_kv_states=None, cache=None, past_key_values=None, **kwargs):
+                active_cache = cache if cache is not None else past_key_values
+                bsz, seq, _ = hidden_states.shape
+                q = self.q_proj(hidden_states).view(bsz, seq, 1, 32).transpose(1, 2)
+                if self.is_kv_shared_layer:
+                    k, v = shared_kv_states[self.layer_type]
+                else:
+                    k = self.k_proj(hidden_states).view(bsz, seq, 1, 32).transpose(1, 2)
+                    v = self.v_proj(hidden_states).view(bsz, seq, 1, 32).transpose(1, 2)
+                    if active_cache is not None:
+                        k, v = active_cache.update(k, v, self.layer_idx)
+                    if self.store_full_length_kv and shared_kv_states is not None:
+                        shared_kv_states[self.layer_type] = (k, v)
+                k_len = int(k.shape[2])
+                q_pos = torch.arange(k_len - seq, k_len, device=hidden_states.device).unsqueeze(1)
+                k_pos = torch.arange(0, k_len, device=hidden_states.device).unsqueeze(0)
+                mask = k_pos <= q_pos
+                if self.is_sliding:
+                    mask = mask & (k_pos > (q_pos - 512))
+                out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=self.scaling)
+                return self.o_proj(out.transpose(1, 2).reshape(bsz, seq, 32)), None
+
+        class _TinyEqModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.embed = nn.Embedding(256, 32)
+                self.layers = nn.ModuleList([
+                    nn.Module(),
+                    nn.Module(),
+                    nn.Module(),
+                ])
+                self.layers[0].self_attn = _TinyEqAttn(0, is_sliding=True)
+                self.layers[1].self_attn = _TinyEqAttn(1, is_sliding=False)
+                self.layers[2].self_attn = _TinyEqAttn(2, is_sliding=False, is_shared=True)
+                self.lm_head = nn.Linear(32, 256, bias=False)
+                self.inject_nan_once = False
+
+            def forward(self, input_ids, position_ids=None, past_key_values=None, use_cache=False, **kwargs):
+                h = self.embed(input_ids)
+                bsz, seq = input_ids.shape
+                cos = torch.ones(bsz, seq, 32)
+                sin = torch.zeros(bsz, seq, 32)
+                cache = past_key_values if past_key_values is not None else (_MiniCache() if use_cache else None)
+                shared: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
+                for lyr in self.layers:
+                    # Pass cache via `past_key_values=` keyword (matching transformers >= 5.13 Gemma4TextDecoderLayer).
+                    ao, _ = lyr.self_attn(h, (cos, sin), None, shared, past_key_values=cache)
+                    h = h + ao
+                logits = self.lm_head(h)
+                if self.inject_nan_once:
+                    self.inject_nan_once = False
+                    logits = logits.clone()
+                    logits[0, -1, 0] = float("nan")
+                return type("Out", (), {"logits": logits, "past_key_values": cache})()
+
+        class _WordTok:
+            bos_token_id = 1
+
+            def encode(self, s: str, add_special_tokens: bool = False) -> List[int]:
+                toks = [2 + (sum(ord(c) for c in w) % 250) for w in s.split()]
+                return ([1] + toks) if add_special_tokens else toks
+
+            def __call__(self, s: str, add_special_tokens: bool = False):
+                return type("E", (), {"input_ids": self.encode(s, add_special_tokens=add_special_tokens)})()
+
+        torch.manual_seed(3)
+        eq_model = _TinyEqModel().eval()
+        eq_ctrl = MongrelKvController(
+            eq_model.layers,
+            apply_rotary_fn=lambda x, cos, sin, **kw: x,
+            attention_fn=lambda *a, **kw: (None, None),
+            sliding_window=512,
+        )
+        eq_ctrl.sliding_donor_layer = 0
+        eq_ctrl.full_donor_layer = 1
+        eq_ctrl.first_consumer_layer = 2
+        eq_ctrl.install()
+        try:
+            eq_res = verify_startup_concat_kv_equivalence(
+                eq_model,
+                eq_ctrl,
+                _WordTok(),
+                "cpu",
+                scope_layers=(0, 1),
+                quant_scope_layers=(1,),
+                quant_layer_bits={1: (8, 4)},
+                decode_steps=8,
+                require_cached_decode=True,
+            )
+            self.assertEqual(len(eq_res["short_suffixes"]), 3)
+            self.assertTrue(eq_res["long_doc_non_repetitive"])
+            self.assertGreater(eq_res["long_doc_tokens"], 512)
+            self.assertGreaterEqual(eq_res["concat_full_0_23_cosine"], 0.999)
+            self.assertGreaterEqual(eq_res["concat_full_0_23_long_cosine"], 0.999)
+            cd = eq_res["cached_decode_continuation"]
+            self.assertIsNotNone(cd)
+            self.assertEqual(cd["steps"], 8)
+            self.assertGreaterEqual(cd["min_cosine"], 0.999)
+            self.assertEqual(cd["top1_matches"], 8)
+            self.assertIsNotNone(eq_res["quant_diagnostic"])
+            fid = eq_res["quant_diagnostic"]["per_head_fidelity"]
+            self.assertIn("sdpa_kv_decomposition", fid)
+            self.assertIn("1", fid["sdpa_kv_decomposition"]["layers"])
+            self.assertIn("2", fid["sdpa_kv_decomposition"]["layers"])
+            self.assertIn("attention_capture", eq_res["quant_diagnostic"])
+            self.assertTrue(eq_res["quant_diagnostic"]["attention_capture"]["telemetry_only"])
+
+            # Short-probe non-finite logits must fail closed immediately.
+            eq_model.inject_nan_once = True
+            with self.assertRaisesRegex(RuntimeError, "non-finite"):
+                verify_startup_concat_kv_equivalence(
+                    eq_model,
+                    eq_ctrl,
+                    _WordTok(),
+                    "cpu",
+                    scope_layers=(0, 1),
+                    decode_steps=0,
+                )
+        finally:
+            eq_ctrl.uninstall()
 
 
 if __name__ == "__main__":

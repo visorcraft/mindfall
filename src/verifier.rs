@@ -107,6 +107,17 @@ impl TurnEvidenceMap {
         self.entries_by_alias.get(alias)
     }
 
+    /// Revoke a superseded or retired memory from this turn's evidence map without
+    /// recycling previously allocated ordinal aliases. Returns `true` if removed.
+    pub fn revoke_memory(&mut self, memory_id: i64) -> bool {
+        if let Some(alias) = self.id_to_alias.remove(&memory_id) {
+            self.entries_by_alias.remove(&alias);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn entries(&self) -> impl Iterator<Item = &EvidenceEntry> {
         self.entries_by_alias.values()
     }
