@@ -146,10 +146,11 @@ pub use memory_page::{
     invalidate_sync_report_kv_cache, parse_mongrel_kv_chunk_spans_csv,
     parse_mongrel_kv_chunk_spans_json, reconcile_store_kv_cache_invalidations, sha256_bytes_hex,
     validate_mongrel_kv_chunk_id, validate_mongrel_kv_chunk_spans, validate_mongrel_kv_wire_finite,
-    BranchAuthScope, BranchCheckpointHandle, BranchCheckpointState, CacheVerificationMode,
-    HybridBranchManager, MemoryPageManifest, MemoryPageStore, MongrelKvAttnSculptConfig,
-    MongrelKvAttnSculptRequest, MongrelKvChunkSpan, PagePayload, PagePrepareMode, PageTransport,
-    PrefixObservationClass, Stage0MaskedBranchSummary,
+    BranchAuthScope, BranchCheckpointHandle, BranchCheckpointState, BranchRestoreMode,
+    CacheVerificationMode, HybridBranchManager, MemoryPageManifest, MemoryPageStore,
+    MongrelKvAttnSculptConfig, MongrelKvAttnSculptRequest, MongrelKvChunkSpan, PagePayload,
+    PagePrepareMode, PageTransport, PrefixObservationClass, Stage0MaskedBranchSummary,
+    MAX_STAGE0_BRANCH_SUMMARY_CHARS, STAGE0_BRANCH_MASKER_PROVENANCE,
 };
 pub use multi_vec::{
     compare_single_vs_multi_vector, l2_normalize, maxsim_score, rank_multi_vector_pool,

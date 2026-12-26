@@ -38,7 +38,7 @@ import sys
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from memory_protocol import find_mem_result_char_spans, iter_jsonl
@@ -278,12 +278,28 @@ def _extract_from_sft_row(row: Dict[str, Any]) -> Optional[Dict[str, str]]:
     if not answer:
         return None
 
-    return {
+    ex_out: Dict[str, Any] = {
         "question": user_txt,
         "doc_txt": doc_txt,
         "answer": answer,
         "source": "sft",
     }
+    return _preserve_w20_example_metadata(row, ex_out)
+
+
+def _preserve_w20_example_metadata(row: Mapping[str, Any], ex: Dict[str, Any]) -> Dict[str, Any]:
+    """Preserve validated W20 Levers #4/#5 metadata through SFT ingestion paths (P1-06)."""
+    meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
+    for src in (meta, row):
+        raw_bridge = src.get("bridge_doc_ids")
+        if isinstance(raw_bridge, (list, tuple)):
+            cleaned = [str(x).strip() for x in raw_bridge if str(x).strip()]
+            if cleaned:
+                ex["bridge_doc_ids"] = cleaned
+        for bkey in ("is_hard_positive", "sparse_needle", "is_abstain", "abstain"):
+            if bkey in src and isinstance(src.get(bkey), bool):
+                ex[bkey] = bool(src.get(bkey))
+    return ex
 
 
 def _extract_cf_examples(
@@ -601,7 +617,9 @@ def build_mongrel_kv_sft_examples(
                     d = str(row.get("doc_txt", "")).strip()
                     src = str(row.get("source", "extra_sft")).strip() or "extra_sft"
                     if q and a and d:
-                        ex = {"question": q, "doc_txt": d, "answer": a, "source": src}
+                        ex = _preserve_w20_example_metadata(
+                            row, {"question": q, "doc_txt": d, "answer": a, "source": src}
+                        )
                 if ex is not None:
                     file_rows += 1
                     extra_loaded += 1
@@ -1251,6 +1269,11 @@ def validate_p10b_distill_args(
     w20_multihop_interaction_tau: float = 0.5,
     w20_multihop_interaction_prob: float = 1.0,
     w20_abstention_brier_weight: float = 0.0,
+    w20_two_pass_doc_vjp: bool = False,
+    live_doc_kv_grad: bool = False,
+    p10b_distill_no_live_doc_k: bool = False,
+    w20_quant_margin_allow_detached_doc: bool = False,
+    text_rag_only: bool = False,
 ) -> None:
     """Fail-closed validation for W19/W20 pure-weights p10b self-distillation hyperparameters."""
     if not math.isfinite(logit_weight) or logit_weight < 0.0:
@@ -1325,6 +1348,31 @@ def validate_p10b_distill_args(
         )
     if not math.isfinite(global_attn_lr_mult) or global_attn_lr_mult <= 0.0:
         raise ValueError(f"--global-attn-lr-mult must be finite > 0 (got {global_attn_lr_mult!r})")
+    # P1-05 / P1-5: Lever #3 requires a live or two-pass document gradient path (`prob > 0` for
+    # p10b live-doc recompute) unless explicitly opted out.
+    has_p10b_live_doc = (
+        prob > 0.0
+        and (
+            logit_weight > 0.0
+            or attn_weight > 0.0
+            or w20_attn_gate_kl_weight > 0.0
+            or w20_attn_pairwise_odds_weight > 0.0
+        )
+        and not p10b_distill_no_live_doc_k
+    )
+    if (
+        w20_quant_margin_weight > 0.0
+        and not text_rag_only
+        and not w20_two_pass_doc_vjp
+        and not live_doc_kv_grad
+        and not has_p10b_live_doc
+        and not w20_quant_margin_allow_detached_doc
+    ):
+        raise ValueError(
+            "Lever #3 (--w20-quant-margin-weight > 0) requires --w20-two-pass-doc-vjp or "
+            "--live-doc-kv-grad so quantization-cell gradients reach document encoders "
+            "(pass --w20-quant-margin-allow-detached-doc only for query-margin-only ablations)"
+        )
 
 
 def _find_first_matched_cite_close_token_pos(
@@ -1961,7 +2009,7 @@ def run_w20_multihop_interaction_step(
     q_len: int,
     weight: float,
     tau: float = 0.5,
-    detach_empty: bool = False,
+    detach_empty: bool = True,
     qa_ids_a: Optional[Sequence[int]] = None,
     q_len_a: Optional[int] = None,
     qa_ids_b: Optional[Sequence[int]] = None,
@@ -2048,7 +2096,21 @@ def run_w20_multihop_interaction_step(
         if len(set(n_toks.values())) != 1:
             raise ValueError(f"Answer token length mismatch across 4 interaction conditions: {n_toks}")
 
-        i_ab = vals["ab"] - vals["a"] - vals["b"] + vals["empty"]
+        # P1-07: Validate finiteness BEFORE `max(0.0, tau_f - i_ab)` so NaN cannot become 0.0!
+        all_finite_vals = all(math.isfinite(v) for v in vals.values())
+        i_ab = (vals["ab"] - vals["a"] - vals["b"] + vals["empty"]) if all_finite_vals else float("nan")
+        if not (all_finite_vals and math.isfinite(i_ab)):
+            return None, {
+                "l_ab": vals["ab"],
+                "l_a": vals["a"],
+                "l_b": vals["b"],
+                "l_empty": vals["empty"],
+                "interaction_i_ab": i_ab,
+                "active_fraction": 0.0,
+                "nonfinite_skipped": 1.0,
+                "n_answer_tokens": float(n_toks["ab"]),
+            }
+
         hinge_val = max(0.0, tau_f - i_ab)
         stats = {
             "l_ab": vals["ab"],
@@ -2057,6 +2119,7 @@ def run_w20_multihop_interaction_step(
             "l_empty": vals["empty"],
             "interaction_i_ab": i_ab,
             "active_fraction": 1.0 if hinge_val > 0.0 else 0.0,
+            "nonfinite_skipped": 0.0,
             "n_answer_tokens": float(n_toks["ab"]),
         }
         if not math.isfinite(hinge_val):
@@ -2069,6 +2132,11 @@ def run_w20_multihop_interaction_step(
                         continue
                     _restore_rng(rng_states[cname])
                     lp_t, _ = _forward_logp(kv_p, dl_c, c_qa, c_ql)
+                    if not bool(torch_mod.isfinite(lp_t).all()):
+                        stats["nonfinite_skipped"] = 1.0
+                        raise RuntimeError(
+                            f"Non-finite Lever #4 replay log-prob on condition {cname!r}"
+                        )
                     (float(coeff) * lp_t).backward()
             finally:
                 _restore_rng(post_rng)
@@ -2723,20 +2791,38 @@ def _compute_prior_anchor_kl(
     return kl_loss, float(kl_loss.detach())
 
 
+_STRICT_ABSTAIN_ANSWER_RE = re.compile(
+    r"^(?:\[mem:none\]\s*)?"
+    r"(?:"
+    r"i\s+(?:cannot|can't|do\s+not|don't|am\s+unable\s+to)\s+(?:determine|answer|know|find|confirm|verify)\b"
+    r"|insufficient\s+(?:evidence|information)\b"
+    r"|unable\s+to\s+(?:answer|determine)\b"
+    r"|cannot\s+(?:determine|answer)\b"
+    r"|(?:the\s+)?(?:provided\s+|available\s+|retrieved\s+)?(?:memory|memories|records|context|documents|evidence)\s+(?:do(?:es)?\s+not|don't)\s+(?:mention|contain|specify|provide|include)\b"
+    r"|not\s+found\s+in\s+(?:the\s+)?(?:provided\s+|available\s+|retrieved\s+)?(?:memory|memories|records|context|documents|evidence)\b"
+    r"|no\s+(?:relevant\s+)?(?:evidence|information|record|memory)\s+(?:was\s+)?(?:found|provided|available)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
 def _is_abstention_example(ex: Dict[str, Any]) -> bool:
-    """Return True strictly for abstention-labeled examples (excluding positive counterfactuals)."""
-    ans_s = str(ex.get("answer") or "")
-    ans_low = ans_s.lower()
-    return (
-        ans_s.strip() == ABSTAIN_ANSWER
-        or "not found" in ans_low
-        or "insufficient evidence" in ans_low
-        or "cannot determine" in ans_low
-        or "i do not know" in ans_low
-        or "i don't know" in ans_low
-        or "unable to answer" in ans_low
-        or "does not mention" in ans_low
-    )
+    """Return True strictly for abstention-labeled examples (excluding positive counterfactuals).
+
+    P1-06: Prefers explicit boolean `abstain`/`is_abstain` labels and canonical `ABSTAIN_ANSWER`,
+    restricting fallback text matching to complete refusal constructions so factual positives
+    containing refusal words (e.g. `"HTTP 404 means Not Found [mem:7]"`) are never inverted.
+    """
+    if isinstance(ex.get("abstain"), bool):
+        return bool(ex["abstain"])
+    if isinstance(ex.get("is_abstain"), bool):
+        return bool(ex["is_abstain"])
+    ans_s = str(ex.get("answer") or "").strip()
+    if not ans_s:
+        return False
+    if ans_s == ABSTAIN_ANSWER:
+        return True
+    return bool(_STRICT_ABSTAIN_ANSWER_RE.match(ans_s))
 
 
 def _is_cf_or_abstention_example(ex: Dict[str, Any]) -> bool:
@@ -3584,7 +3670,23 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         if getattr(args, "w20_multihop_interaction_prob", None) is None
         else args.w20_multihop_interaction_prob
     )
-    w20_multihop_detach_empty = bool(getattr(args, "w20_multihop_detach_empty", False))
+    w20_multihop_detach_empty = bool(getattr(args, "w20_multihop_detach_empty", True))
+    w20_quant_margin_allow_detached_doc = bool(
+        getattr(args, "w20_quant_margin_allow_detached_doc", False)
+    )
+    w20_quant_margin_deploy_bits_raw = str(
+        getattr(args, "w20_quant_margin_deploy_bits", "") or ""
+    ).strip()
+    w20_quant_margin_deploy_bits: Optional[Dict[int, Any]] = (
+        parse_layer_bits_spec(
+            w20_quant_margin_deploy_bits_raw,
+            allowed_layers=scope_layers,
+            require_all_layers=True,
+        )
+        if w20_quant_margin_deploy_bits_raw
+        else None
+    )
+    text_rag_only = bool(getattr(args, "text_rag_only", False))
     w20_abstention_brier_weight = float(
         0.0
         if getattr(args, "w20_abstention_brier_weight", None) is None
@@ -3636,8 +3738,12 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         w20_multihop_interaction_tau=w20_multihop_interaction_tau,
         w20_multihop_interaction_prob=w20_multihop_interaction_prob,
         w20_abstention_brier_weight=w20_abstention_brier_weight,
+        w20_two_pass_doc_vjp=w20_two_pass_doc_vjp,
+        live_doc_kv_grad=live_doc_kv_grad,
+        p10b_distill_no_live_doc_k=bool(getattr(args, "p10b_distill_no_live_doc_k", False)),
+        w20_quant_margin_allow_detached_doc=w20_quant_margin_allow_detached_doc,
+        text_rag_only=text_rag_only,
     )
-    text_rag_only = bool(getattr(args, "text_rag_only", False))
     validate_text_rag_only_args(
         text_rag_only,
         contrastive_binding_weight,
@@ -4282,6 +4388,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         doc_kv_quant_mode = ("bits", q_bits)
                         quantize_kv_bit_counts[f"int{q_bits}"] += 1
                 else:
+                    student_quant_bits_by_layer = {int(li): (16, 16) for li in scope_layers}
                     quantize_kv_bit_counts["bf16"] += 1
                 controller.set_concat_kv(
                     doc_kv,
@@ -4751,15 +4858,27 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                 if math.isfinite(float(ul_sib.detach())):
                                     loss = loss + within_gold_sibling_ul_weight * ul_sib
                                     within_gold_sibling_ul_applied += 1
+                has_live_doc_for_qmargin = bool(
+                    use_two_pass_vjp_here
+                    or (want_live_doc_k and bool(getattr(controller, "last_live_doc_kv", None)))
+                    or w20_quant_margin_allow_detached_doc
+                )
                 if (
                     w20_quant_margin_weight > 0.0
                     and d_ids
                     and not text_rag_only
                     and not is_abstain_ex
+                    and has_live_doc_for_qmargin
                 ):
                     qmargin_kvs: List[Tuple[Any, int]] = []
-                    active_qmap = student_quant_bits_by_layer or q_layer_bits_override or {}
-                    default_q_b = min(int(b) for b in q_bits_pool) if q_bits_pool else 16
+                    # P1-05: Use either explicit hypothetical deploy bits OR the exact realized
+                    # per-layer K/V bitwidth map of this forward (including 16 on BF16 draws so
+                    # BF16 draws never silently fall back to min(q_bits_pool)).
+                    active_qmap = (
+                        w20_quant_margin_deploy_bits
+                        if w20_quant_margin_deploy_bits is not None
+                        else student_quant_bits_by_layer
+                    )
                     # P1-2: Under W19 `set_doc_live_recompute`, `student_logits` reads the live
                     # recomputed `(dk_live, dv_live)` captured in `controller.last_live_doc_kv`
                     # (bypassing `controller.doc_kv_leaves`); feed the connected tensors!
@@ -4769,21 +4888,23 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         else controller.doc_kv_leaves
                     )
                     for li_q, (k_leaf, v_leaf) in sorted(kv_source.items()):
-                        b_spec = active_qmap.get(int(li_q), default_q_b)
-                        if isinstance(b_spec, (tuple, list)):
-                            kb, vb = int(b_spec[0]), int(b_spec[1])
-                        else:
-                            kb = vb = int(b_spec)
+                        b_spec = active_qmap.get(int(li_q), (16, 16))
+                        kb, vb = normalize_layer_kv_bits(b_spec)
                         qmargin_kvs.append((k_leaf, kb))
                         qmargin_kvs.append((v_leaf, vb))
-                    qm_loss, qm_val, _qm_stats = compute_w20_quant_cell_margin_stability_loss(
-                        torch,
-                        student_logits,
-                        qa_ids,
-                        len(q_ids),
-                        kv_tensors_with_bits=qmargin_kvs,
-                        tau=w20_quant_margin_tau,
-                        alpha=w20_quant_margin_alpha,
+                    has_quantized_kv_for_margin = any(b < 16 for _, b in qmargin_kvs)
+                    qm_loss, qm_val, _qm_stats = (
+                        compute_w20_quant_cell_margin_stability_loss(
+                            torch,
+                            student_logits,
+                            qa_ids,
+                            len(q_ids),
+                            kv_tensors_with_bits=qmargin_kvs,
+                            tau=w20_quant_margin_tau,
+                            alpha=w20_quant_margin_alpha,
+                        )
+                        if has_quantized_kv_for_margin
+                        else (None, None, {})
                     )
                     if qm_loss is not None and qm_val is not None and math.isfinite(qm_val):
                         loss = loss + float(w20_quant_margin_weight) * qm_loss.to(loss.dtype)
@@ -5892,10 +6013,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--w20-quant-margin-weight", type=float, default=0.0, help="W20 Lever #3 opt-in: quantization-cell margin stability loss [tau - m_t + alpha*sqrt(sum g^2 Delta^2 / 12)]_+ (default 0.0)")
     p.add_argument("--w20-quant-margin-tau", type=float, default=1.0, help="W20 Lever #3 safety logit margin floor tau (default 1.0)")
     p.add_argument("--w20-quant-margin-alpha", type=float, default=1.5, help="W20 Lever #3 quantization-noise std multiplier alpha (default 1.5)")
+    p.add_argument("--w20-quant-margin-deploy-bits", default="", help="Optional explicit hypothetical deploy per-layer K/V bitwidth map for Lever #3 (default uses realized forward bitwidths)")
+    p.add_argument("--w20-quant-margin-allow-detached-doc", action="store_true", default=False, help="Allow Lever #3 without live/Two-Pass doc KV gradients (query-margin-only ablation)")
     p.add_argument("--w20-multihop-interaction-weight", type=float, default=0.0, help="W20 Lever #4 opt-in: deletion-based 2-doc multi-hop interaction margin relu(tau - (l(A,B) - l(A) - l(B) + l(empty))) (default 0.0)")
     p.add_argument("--w20-multihop-interaction-tau", type=float, default=0.5, help="W20 Lever #4 positive interaction margin floor tau (default 0.5)")
     p.add_argument("--w20-multihop-interaction-prob", type=float, default=1.0, help="W20 Lever #4 probability of applying multi-hop interaction step on eligible 2-doc bridge rows (default 1.0)")
-    p.add_argument("--w20-multihop-detach-empty", action="store_true", default=False, help="W20 Lever #4 safety toggle: detach l(empty) baseline so interaction margin does not push empty-memory likelihood up")
+    p.add_argument("--w20-multihop-detach-empty", action=argparse.BooleanOptionalAction, default=True, help="W20 Lever #4 safety toggle (default True): detach l(empty) baseline so interaction margin cannot train mem_off hallucination shortcuts")
     p.add_argument("--w20-abstention-brier-weight", type=float, default=0.0, help="W20 Lever #5 opt-in: proper-scoring abstention Brier calibration (p_abstain - y_abstain)^2 over matched insufficient vs hard-positive rows (default 0.0)")
     p.add_argument("--w20-abstention-brier-all-positives", action="store_true", default=False, help="W20 Lever #5 opt-in: apply Brier y=0 calibration to all non-abstain rows instead of restricting to matched hard-positive sparse-needle rows")
     p.add_argument("--p10b-rank0-attn-bias", type=float, default=0.5, help="W19 p10b teacher pre-citation flat rank-0 bias (default 0.5)")

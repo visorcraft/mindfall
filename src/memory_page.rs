@@ -4920,9 +4920,30 @@ pub struct BranchAuthScope {
     pub snapshot_epoch: u64,
 }
 
+/// Canonical provenance tag emitted by `Stage0MaskedBranchSummary::from_stage0_masker`.
+pub const STAGE0_BRANCH_MASKER_PROVENANCE: &str = "stage0_deterministic_v1";
+/// Maximum character length allowed for a Stage-0 masked branch summary ingested into main state.
+pub const MAX_STAGE0_BRANCH_SUMMARY_CHARS: usize = 4096;
+
+/// Explicit restoration semantics of a `BranchCheckpointHandle` (`P1-02`).
+///
+/// `MetadataBookmarkOnly` makes explicit that `HybridBranchManager` coordinates working-set
+/// pinning, strict authorization-scope binding, and Stage-0 masked summary handoff ONLY;
+/// physical backend KV/SSM/conv tensor capture and restoration must be performed and verified
+/// by an integrated backend transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchRestoreMode {
+    #[default]
+    MetadataBookmarkOnly,
+}
+
 /// Compact Stage-0 masked summary metadata produced on branch close so bulky raw tool/branch
 /// observations are archived off-state and NEVER pollute main-thread Mamba-2 SSM / GDN
-/// recurrent matrices (`#542`, `#557`).
+/// recurrent matrices (`#542`, `#557`, `P1-02`).
+///
+/// Construct via `Stage0MaskedBranchSummary::from_stage0_masker(...)` so size limits, control-char
+/// scrubbing, and SHA-256 raw-observation provenance are enforced fail-closed before close/rewind.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stage0MaskedBranchSummary {
     pub branch_id: u64,
@@ -4930,6 +4951,135 @@ pub struct Stage0MaskedBranchSummary {
     pub masked_observation_refs: Vec<String>,
     pub omitted_raw_bytes: usize,
     pub masked_before_main_ingest: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub masker_provenance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_input_sha256: Option<String>,
+}
+
+impl Stage0MaskedBranchSummary {
+    /// Deterministic Stage-0 masker constructor (`P1-02`): validates observation references,
+    /// computes `omitted_raw_bytes` and `raw_input_sha256` across all raw off-state observations,
+    /// scrubs control characters, enforces `max_summary_chars <= MAX_STAGE0_BRANCH_SUMMARY_CHARS`,
+    /// and stamps `STAGE0_BRANCH_MASKER_PROVENANCE`.
+    pub fn from_stage0_masker(
+        branch_id: u64,
+        raw_observations: &[(&str, &str)],
+        summary_text: impl Into<String>,
+        max_summary_chars: usize,
+    ) -> Result<Self> {
+        if max_summary_chars == 0 || max_summary_chars > MAX_STAGE0_BRANCH_SUMMARY_CHARS {
+            return Err(MindfallError::Validation(format!(
+                "Stage-0 masker max_summary_chars ({max_summary_chars}) must be in 1..={MAX_STAGE0_BRANCH_SUMMARY_CHARS}"
+            )));
+        }
+        let raw_summary = summary_text.into();
+        let cleaned: String = raw_summary
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+            .collect();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            return Err(MindfallError::Validation(
+                "Stage-0 masked branch summary_text must be non-empty".into(),
+            ));
+        }
+        let bounded_summary: String = trimmed.chars().take(max_summary_chars).collect();
+
+        let mut hasher = Sha256::new();
+        hasher.update(branch_id.to_le_bytes());
+        let mut refs = Vec::with_capacity(raw_observations.len());
+        let mut omitted_raw_bytes = 0usize;
+        for &(obs_ref, raw_body) in raw_observations {
+            let trimmed_ref = obs_ref.trim();
+            if trimmed_ref.is_empty() {
+                return Err(MindfallError::Validation(
+                    "Stage-0 masked observation ref must be non-empty".into(),
+                ));
+            }
+            validate_safe_ref(trimmed_ref)?;
+            refs.push(trimmed_ref.to_string());
+            omitted_raw_bytes = omitted_raw_bytes.saturating_add(raw_body.len());
+            hasher.update((trimmed_ref.len() as u64).to_le_bytes());
+            hasher.update(trimmed_ref.as_bytes());
+            hasher.update((raw_body.len() as u64).to_le_bytes());
+            hasher.update(raw_body.as_bytes());
+        }
+        let digest = digest_to_hex(&hasher.finalize());
+        Ok(Self {
+            branch_id,
+            summary_text: bounded_summary,
+            masked_observation_refs: refs,
+            omitted_raw_bytes,
+            masked_before_main_ingest: true,
+            masker_provenance: Some(STAGE0_BRANCH_MASKER_PROVENANCE.to_string()),
+            raw_input_sha256: Some(digest),
+        })
+    }
+
+    /// Fail-closed validation verifying branch binding, Stage-0 masker provenance,
+    /// raw-observation SHA-256 digest, and bounded summary length.
+    pub fn validate_stage0_masking(&self, expected_branch_id: u64) -> Result<()> {
+        if self.branch_id != expected_branch_id {
+            return Err(MindfallError::Validation(format!(
+                "Stage-0 summary branch_id {} != closed branch {expected_branch_id}",
+                self.branch_id
+            )));
+        }
+        if !self.masked_before_main_ingest {
+            return Err(MindfallError::Validation(
+                "branch close requires Stage-0 observation masking BEFORE main-thread state ingestion"
+                    .into(),
+            ));
+        }
+        if self.masker_provenance.as_deref() != Some(STAGE0_BRANCH_MASKER_PROVENANCE) {
+            return Err(MindfallError::Validation(format!(
+                "Stage-0 summary missing required masker_provenance '{STAGE0_BRANCH_MASKER_PROVENANCE}' (construct via Stage0MaskedBranchSummary::from_stage0_masker)"
+            )));
+        }
+        let Some(ref raw_sha) = self.raw_input_sha256 else {
+            return Err(MindfallError::Validation(
+                "Stage-0 summary missing required raw_input_sha256 provenance digest".into(),
+            ));
+        };
+        if raw_sha.len() != 64 || !raw_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(MindfallError::Validation(format!(
+                "Stage-0 summary raw_input_sha256 must be 64 hex chars (got len {})",
+                raw_sha.len()
+            )));
+        }
+        if self
+            .summary_text
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+        {
+            return Err(MindfallError::Validation(
+                "Stage-0 masked branch summary_text contains forbidden control characters".into(),
+            ));
+        }
+        if self.summary_text.chars().count() > MAX_STAGE0_BRANCH_SUMMARY_CHARS {
+            return Err(MindfallError::Validation(format!(
+                "Stage-0 masked branch summary_text exceeds max {MAX_STAGE0_BRANCH_SUMMARY_CHARS} chars"
+            )));
+        }
+        let trimmed = self.summary_text.trim();
+        if trimmed.is_empty() {
+            return Err(MindfallError::Validation(
+                "Stage-0 masked branch summary_text must be non-empty".into(),
+            ));
+        }
+        for obs_ref in &self.masked_observation_refs {
+            let trimmed_ref = obs_ref.trim();
+            if trimmed_ref.is_empty() || trimmed_ref != obs_ref {
+                return Err(MindfallError::Validation(
+                    "Stage-0 masked observation ref must be non-empty without surrounding whitespace"
+                        .into(),
+                ));
+            }
+            validate_safe_ref(trimmed_ref)?;
+        }
+        Ok(())
+    }
 }
 
 /// Lifecycle state of a single-level transactional `S_main_pre` branch checkpoint handle.
@@ -4945,11 +5095,12 @@ pub enum BranchCheckpointState {
     Demoted,
 }
 
-/// Single-level transactional `S_main_pre` hybrid-state bookmark handle (`arXiv:2612.12493`).
+/// Single-level metadata-only `S_main_pre` hybrid-state bookmark handle (`arXiv:2612.12493`, `P1-02`).
 ///
-/// Tracks an isolated pre-branch main-thread state (`CHSP` / `MHSP` / `MongrelKV` state ref)
-/// pinned inside `WorkingSetController` with strict `(tenant_id, repo_id, session_id,
-/// policy_generation, snapshot_epoch, auth_generation)` authorization binding.
+/// Coordinates working-set pinning, strict `(tenant_id, repo_id, session_id, policy_generation,
+/// snapshot_epoch, auth_generation)` authorization binding, and Stage-0 masked summary handoff.
+/// `restore_mode` is explicitly `BranchRestoreMode::MetadataBookmarkOnly`: this handle does NOT
+/// itself materialize or restore backend KV/SSM/conv tensor blobs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchCheckpointHandle {
     pub branch_id: u64,
@@ -4962,6 +5113,8 @@ pub struct BranchCheckpointHandle {
     pub state: BranchCheckpointState,
     pub remaining_hot_pin_turns: u8,
     pub stage0_summary: Option<Stage0MaskedBranchSummary>,
+    #[serde(default)]
+    pub restore_mode: BranchRestoreMode,
 }
 
 /// Single-level (non-nested) transactional `S_main_pre` hybrid-state branch manager.
@@ -5128,12 +5281,23 @@ impl HybridBranchManager {
         validate_safe_ref(&state_ref)?;
         let state_sha = main_pre_state_sha256.into();
         Self::validate_sha256_hex(&state_sha)?;
-        // P2-2: Strict atomic pre-check verifying `state_bytes` + 1 slot fit alongside ALL
+        // P2-01: Strict atomic pre-check verifying `state_bytes` + 1 slot fit alongside ALL
         // OTHER pinned entries BEFORE releasing any prior `hot_pinned_closed` bookmark.
-        let exclude_prev = self
-            .hot_pinned_closed
-            .as_ref()
-            .map(|h| h.working_set_key.as_str());
+        // Only exclude `hot_pinned_closed` when releasing the manager's 1 pin will actually
+        // drop its pin_count to 0 (making it evictable); if an external holder still holds a
+        // pin (`pin_count > 1`), it remains pinned and non-evictable!
+        let prev_becomes_evictable = self.hot_pinned_closed.as_ref().is_some_and(|h| {
+            working_set
+                .get(&h.working_set_key)
+                .is_some_and(|e| e.pin_count <= 1)
+        });
+        let exclude_prev = if prev_becomes_evictable {
+            self.hot_pinned_closed
+                .as_ref()
+                .map(|h| h.working_set_key.as_str())
+        } else {
+            None
+        };
         let (other_pinned_bytes, other_pinned_entries) =
             working_set.pinned_usage_excluding(exclude_prev);
         let max_bytes = working_set.budget().max_bytes;
@@ -5148,6 +5312,15 @@ impl HybridBranchManager {
             )));
         }
 
+        // Preserve a snapshot of any prior `hot_pinned_closed` bookmark so if `admit` fails
+        // unexpectedly, we restore its pin and handle atomically.
+        let prev_closed_backup = self.hot_pinned_closed.clone();
+        let prev_ws_hotness_seq = prev_closed_backup.as_ref().and_then(|h| {
+            working_set
+                .get(&h.working_set_key)
+                .map(|e| (e.pin_count > 0, e.hotness_score))
+        });
+
         // Ensure at most one hot-pinned closed bookmark exists before admitting a new branch.
         let _ = self.release_hot_pinned_closed(working_set)?;
 
@@ -5156,7 +5329,18 @@ impl HybridBranchManager {
             "s_main_pre:{}:{}:{}:{}",
             scope.tenant_id, scope.repo_id, scope.session_id, branch_id
         );
-        working_set.admit(ws_key.clone(), state_bytes, tenant_u64, 100, true)?;
+        if let Err(err) = working_set.admit(ws_key.clone(), state_bytes, tenant_u64, 100, true) {
+            if let Some(prev) = prev_closed_backup {
+                if let Some((was_pinned, prev_hotness)) = prev_ws_hotness_seq {
+                    if was_pinned && working_set.get(&prev.working_set_key).is_some() {
+                        let _ = working_set.pin(&prev.working_set_key);
+                        let _ = working_set.touch(&prev.working_set_key, prev_hotness);
+                    }
+                }
+                self.hot_pinned_closed = Some(prev);
+            }
+            return Err(err);
+        }
         self.next_branch_id = self.next_branch_id.saturating_add(1);
 
         let handle = BranchCheckpointHandle {
@@ -5170,13 +5354,14 @@ impl HybridBranchManager {
             state: BranchCheckpointState::Active,
             remaining_hot_pin_turns: 1,
             stage0_summary: None,
+            restore_mode: BranchRestoreMode::MetadataBookmarkOnly,
         };
         self.active_branch = Some(handle.clone());
         Ok(handle)
     }
 
     /// Close the active branch, verify authorization scope & Stage-0 pre-ingest masking,
-    /// rewind logical state to `S_main_pre`, and hold a 1-turn post-close hot-pin.
+    /// rewind logical bookmark state to `S_main_pre`, and hold a 1-turn post-close hot-pin.
     pub fn close_and_rewind_branch(
         &mut self,
         branch_id: u64,
@@ -5201,23 +5386,7 @@ impl HybridBranchManager {
             working_set,
             true,
         )?;
-        if stage0_summary.branch_id != branch_id {
-            return Err(MindfallError::Validation(format!(
-                "Stage-0 summary branch_id {} != closed branch {branch_id}",
-                stage0_summary.branch_id
-            )));
-        }
-        if !stage0_summary.masked_before_main_ingest {
-            return Err(MindfallError::Validation(
-                "branch close requires Stage-0 observation masking BEFORE main-thread state ingestion"
-                    .into(),
-            ));
-        }
-        if stage0_summary.summary_text.trim().is_empty() {
-            return Err(MindfallError::Validation(
-                "Stage-0 masked branch summary_text must be non-empty".into(),
-            ));
-        }
+        stage0_summary.validate_stage0_masking(branch_id)?;
         let mut handle = self.active_branch.take().ok_or_else(|| {
             MindfallError::Protocol("active hybrid-state branch disappeared".into())
         })?;
@@ -5318,6 +5487,94 @@ impl HybridBranchManager {
             }
         }
         Ok(demoted)
+    }
+
+    fn revoke_handle_from_working_set(
+        handle: &BranchCheckpointHandle,
+        reason: &str,
+        working_set: &mut WorkingSetController,
+    ) -> Result<()> {
+        if working_set
+            .get(&handle.working_set_key)
+            .is_some_and(|e| e.pin_count > 0)
+        {
+            let _ = working_set.unpin(&handle.working_set_key)?;
+        }
+        if working_set
+            .get(&handle.working_set_key)
+            .is_some_and(|e| e.pin_count == 0)
+        {
+            let _ = working_set.remove(&handle.working_set_key, reason)?;
+        }
+        Ok(())
+    }
+
+    /// Revoke any active or post-close hot-pinned branch bookmarks bound to `(tenant_id, repo_id)`
+    /// (`P1-01`). Releases the manager's working-set pin and removes unpinned entries immediately.
+    pub fn revoke_branches_for_repo(
+        &mut self,
+        tenant_id: i64,
+        repo_id: i64,
+        working_set: &mut WorkingSetController,
+    ) -> Result<usize> {
+        let mut revoked = 0usize;
+        if self
+            .active_branch
+            .as_ref()
+            .is_some_and(|h| h.scope.tenant_id == tenant_id && h.scope.repo_id == repo_id)
+        {
+            if let Some(h) = self.active_branch.take() {
+                Self::revoke_handle_from_working_set(&h, "branch_repo_invalidation", working_set)?;
+                revoked += 1;
+            }
+        }
+        if self
+            .hot_pinned_closed
+            .as_ref()
+            .is_some_and(|h| h.scope.tenant_id == tenant_id && h.scope.repo_id == repo_id)
+        {
+            if let Some(h) = self.hot_pinned_closed.take() {
+                Self::revoke_handle_from_working_set(&h, "branch_repo_invalidation", working_set)?;
+                revoked += 1;
+            }
+        }
+        Ok(revoked)
+    }
+
+    /// Revoke any active or post-close hot-pinned branch bookmarks for `tenant_id` whose
+    /// `policy_generation < min_policy_gen` (`P1-01`).
+    pub fn revoke_branches_below_policy_gen(
+        &mut self,
+        tenant_id: i64,
+        min_policy_gen: u64,
+        working_set: &mut WorkingSetController,
+    ) -> Result<usize> {
+        let mut revoked = 0usize;
+        if self.active_branch.as_ref().is_some_and(|h| {
+            h.scope.tenant_id == tenant_id && h.scope.policy_generation < min_policy_gen
+        }) {
+            if let Some(h) = self.active_branch.take() {
+                Self::revoke_handle_from_working_set(
+                    &h,
+                    "branch_policy_invalidation",
+                    working_set,
+                )?;
+                revoked += 1;
+            }
+        }
+        if self.hot_pinned_closed.as_ref().is_some_and(|h| {
+            h.scope.tenant_id == tenant_id && h.scope.policy_generation < min_policy_gen
+        }) {
+            if let Some(h) = self.hot_pinned_closed.take() {
+                Self::revoke_handle_from_working_set(
+                    &h,
+                    "branch_policy_invalidation",
+                    working_set,
+                )?;
+                revoked += 1;
+            }
+        }
+        Ok(revoked)
     }
 }
 
@@ -5498,29 +5755,53 @@ impl MongrelKvPageSession {
             .set_observation_class(&page.prefix_key, observation_class)
     }
 
-    /// Invalidate all `PersistentWorkspace` pages for `(tenant_id, repo_id)` across
-    /// `prefix_index`, `working_set`, and `decoded_cache`, while preserving immutable
-    /// `EphemeralObservation` snapshots (`arXiv:2612.12493`).
+    /// Invalidate all `PersistentWorkspace` pages AND any hybrid-state branch bookmarks for
+    /// `(tenant_id, repo_id)` across `prefix_index`, `working_set`, `decoded_cache`, and
+    /// `branch_manager`, while preserving immutable `EphemeralObservation` snapshots (`arXiv:2612.12493`, `P1-01`).
     pub fn invalidate_repo(&mut self, tenant_id: i64, repo_id: i64) -> Result<usize> {
         let evicted = self.prefix_index.invalidate_repo_with_working_set(
             tenant_id,
             repo_id,
             Some(&mut self.working_set),
         )?;
+        let _ = self.branch_manager.revoke_branches_for_repo(
+            tenant_id,
+            repo_id,
+            &mut self.working_set,
+        )?;
         self.prune_evicted_decoded();
         Ok(evicted)
     }
 
-    /// Hard-purge ALL pages (both `PersistentWorkspace` and `EphemeralObservation`) for
-    /// `(tenant_id, repo_id)` across `prefix_index`, `working_set`, and `decoded_cache`.
+    /// Hard-purge ALL pages (both `PersistentWorkspace` and `EphemeralObservation`) AND revoke
+    /// all active/closed hybrid-state branch bookmarks for `(tenant_id, repo_id)` across
+    /// `prefix_index`, `working_set`, `decoded_cache`, and `branch_manager` (`P1-01`).
     pub fn invalidate_repo_all(&mut self, tenant_id: i64, repo_id: i64) -> Result<usize> {
         let evicted = self.prefix_index.invalidate_repo_all_with_working_set(
             tenant_id,
             repo_id,
             Some(&mut self.working_set),
         )?;
+        let _ = self.branch_manager.revoke_branches_for_repo(
+            tenant_id,
+            repo_id,
+            &mut self.working_set,
+        )?;
         self.prune_evicted_decoded();
         Ok(evicted)
+    }
+
+    /// Proactively revoke any hybrid-state branch bookmarks for `tenant_id` below `min_policy_gen` (`P1-01`).
+    pub fn revoke_hybrid_branches_below_policy_gen(
+        &mut self,
+        tenant_id: i64,
+        min_policy_gen: u64,
+    ) -> Result<usize> {
+        self.branch_manager.revoke_branches_below_policy_gen(
+            tenant_id,
+            min_policy_gen,
+            &mut self.working_set,
+        )
     }
 
     /// Fail-closed runtime authorization check ensuring a `PreparedKvPage` originated from

@@ -62,6 +62,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import functools
+import re
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import torch
@@ -420,6 +421,191 @@ def _is_dict_linear_attention_layer(cl: Any) -> bool:
     )
 
 
+def _oop_mamba2_selective_state_step(
+    state: torch.Tensor,
+    hidden_states: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    D: Optional[torch.Tensor] = None,
+    z: Optional[torch.Tensor] = None,
+    dt_bias: Optional[torch.Tensor] = None,
+    dt_softplus: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Pure out-of-place single-token Mamba-2 selective state update matching
+    `transformers.models.nemotron_h.modeling_nemotron_h.mamba2_selective_state_update`
+    without in-place `state.copy_(ssm_states)` (fixing `P1-1`/`P1-03` 1-token VJP crash)."""
+    batch_size, num_heads, head_dim = hidden_states.shape
+    num_groups = int(B.shape[1])
+    state_size = int(B.shape[-1])
+
+    if dt_bias is not None:
+        dt = dt + dt_bias.to(dt.dtype)
+    if dt_softplus:
+        dt = torch.nn.functional.softplus(dt)
+    dt = dt[..., None]
+
+    dA = torch.exp(dt.float() * A.float()).to(device=state.device)
+
+    B_exp = B.reshape(batch_size, num_groups, 1, state_size)
+    B_exp = B_exp.expand(batch_size, num_groups, num_heads // num_groups, state_size).contiguous()
+    B_exp = B_exp.reshape(batch_size, num_heads, 1, state_size)
+    dB = dt * B_exp
+    dBx = (dB * hidden_states[..., None]).to(device=state.device)
+
+    # Pure out-of-place state transition (ZERO in-place `.copy_()`!)
+    ssm_states = state * dA + dBx
+    next_state = ssm_states.to(state.dtype)
+
+    C_exp = C.reshape(batch_size, num_groups, 1, state_size)
+    C_exp = C_exp.expand(batch_size, num_groups, num_heads // num_groups, state_size).contiguous()
+    C_exp = C_exp.reshape(batch_size, num_heads, state_size)
+
+    ssm_cast = ssm_states.to(device=C_exp.device, dtype=C_exp.dtype)
+    ssm_reshaped = ssm_cast.view(batch_size * num_heads, head_dim, state_size)
+    C_reshaped = C_exp.view(batch_size * num_heads, state_size, 1)
+    out = torch.bmm(ssm_reshaped, C_reshaped).view(batch_size, num_heads, head_dim)
+
+    if D is not None:
+        out = (out + hidden_states * D).to(out.dtype)
+    if z is not None:
+        out = out * torch.nn.functional.silu(z)
+    return out.to(hidden_states.dtype), next_state
+
+
+def ensure_nemotron_h_autograd_safe_mamba_scan() -> bool:
+    """Idempotently wrap `modeling_nemotron_h.mamba2_scan_forward` so Mindfall autograd-safe
+    caches execute single-token (`seq_len == 1`) and `record_past` sequential Mamba-2 updates
+    purely out-of-place without mutating saved state tensors via `state.copy_()` (`P1-03`)."""
+    try:
+        import transformers.models.nemotron_h.modeling_nemotron_h as _nh_mod
+    except Exception:
+        return False
+    orig_scan = getattr(_nh_mod, "mamba2_scan_forward", None)
+    if orig_scan is None:
+        return False
+    if getattr(orig_scan, "_mindfall_autograd_safe_scan", False):
+        return True
+
+    @functools.wraps(orig_scan)
+    def _autograd_safe_mamba2_scan_forward(
+        module: nn.Module,
+        hidden_states: torch.Tensor,
+        B: torch.Tensor,
+        C: torch.Tensor,
+        dt: torch.Tensor,
+        cache: Any,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        if not (
+            torch.is_grad_enabled()
+            and cache is not None
+            and getattr(cache, "_mindfall_autograd_safe_cache", False)
+        ):
+            return orig_scan(module, hidden_states, B, C, dt, cache, **kwargs)
+
+        batch_size, seq_len, _ = hidden_states.shape
+        recurrent_state = cache.get_recurrent_state(module.layer_idx, state_idx=0)
+        A = -torch.exp(module.A_log.float())
+
+        # Out-of-place 1-token recurrent path (avoids mamba2_selective_state_update in-place copy_!)
+        if recurrent_state is not None and seq_len == 1:
+            hs_step = hidden_states.view(batch_size, module.num_heads, module.head_dim)
+            dt_step = dt.transpose(1, 2).expand(-1, -1, module.head_dim)
+            A_step = A[:, None, None].expand(-1, module.head_dim, module.ssm_state_size)
+            B_step = B.view(batch_size, module.n_groups, module.ssm_state_size)
+            C_step = C.view(batch_size, module.n_groups, module.ssm_state_size)
+            D_step = module.D[:, None].expand(-1, module.head_dim)
+            dt_bias_step = module.dt_bias[:, None].expand(-1, module.head_dim)
+            scan_out, next_state = _oop_mamba2_selective_state_step(
+                recurrent_state,
+                hs_step,
+                dt_step,
+                A_step,
+                B_step,
+                C_step,
+                D_step,
+                z=None,
+                dt_bias=dt_bias_step,
+                dt_softplus=True,
+            )
+            cache.update_recurrent_state(next_state, module.layer_idx)
+            return scan_out.view(batch_size, 1, -1)
+
+        # Out-of-place sequential tail when `record_past=True` keeps intermediate recurrent states
+        num_inter = (
+            int(cache.get_recurrent_states_to_keep(module.layer_idx))
+            if hasattr(cache, "get_recurrent_states_to_keep")
+            else 0
+        )
+        num_inter = min(num_inter, seq_len)
+        if num_inter <= 0:
+            return orig_scan(module, hidden_states, B, C, dt, cache, **kwargs)
+
+        eff_len = seq_len - num_inter
+        chunked_hs, seq_hs = torch.tensor_split(hidden_states, [eff_len], dim=1)
+        chunked_dt, seq_dt = torch.tensor_split(dt, [eff_len], dim=1)
+        chunked_B, seq_B = torch.tensor_split(B, [eff_len], dim=1)
+        chunked_C, seq_C = torch.tensor_split(C, [eff_len], dim=1)
+
+        all_outputs: List[torch.Tensor] = []
+        last_scan_state = recurrent_state
+        if eff_len > 0:
+            scan_out_c, last_scan_state = _nh_mod.mamba2_chunk_scan(
+                chunked_hs.view(batch_size, eff_len, module.num_heads, module.head_dim),
+                chunked_dt,
+                A,
+                chunked_B.view(batch_size, eff_len, module.n_groups, module.ssm_state_size),
+                chunked_C.view(batch_size, eff_len, module.n_groups, module.ssm_state_size),
+                chunk_size=module.chunk_size,
+                D=module.D,
+                z=None,
+                return_final_states=True,
+                dt_bias=module.dt_bias,
+                dt_softplus=True,
+                initial_states=recurrent_state,
+                dt_limit=module.time_step_limit,
+                **kwargs,
+            )
+            all_outputs.append(scan_out_c.reshape(batch_size, eff_len, module.intermediate_size))
+
+        inter_states: List[torch.Tensor] = []
+        cur_state = (
+            last_scan_state
+            if last_scan_state is not None
+            else A.new_zeros(batch_size, module.num_heads, module.head_dim, module.ssm_state_size)
+        )
+        if eff_len > 0:
+            inter_states.append(cur_state)
+        A_exp = A[:, None, None].expand(-1, module.head_dim, module.ssm_state_size)
+        D_exp = module.D[:, None].expand(-1, module.head_dim)
+        dt_bias_exp = module.dt_bias[:, None].expand(-1, module.head_dim)
+        for i in range(num_inter):
+            local_out, cur_state = _oop_mamba2_selective_state_step(
+                cur_state,
+                seq_hs[:, i].view(batch_size, module.num_heads, module.head_dim),
+                seq_dt[:, i : i + 1].transpose(1, 2).expand(-1, -1, module.head_dim),
+                A_exp,
+                seq_B[:, i].view(batch_size, module.n_groups, module.ssm_state_size),
+                seq_C[:, i].view(batch_size, module.n_groups, module.ssm_state_size),
+                D_exp,
+                z=None,
+                dt_bias=dt_bias_exp,
+                dt_softplus=True,
+            )
+            all_outputs.append(local_out.view(batch_size, 1, -1))
+            inter_states.append(cur_state)
+
+        out_cat = torch.cat(all_outputs, dim=1)
+        cache.update_recurrent_state(inter_states, module.layer_idx)
+        return out_cat
+
+    setattr(_autograd_safe_mamba2_scan_forward, "_mindfall_autograd_safe_scan", True)
+    _nh_mod.mamba2_scan_forward = _autograd_safe_mamba2_scan_forward
+    return True
+
+
 def make_nemotron_h_autograd_safe_cache(cache: Any) -> Any:
     """Bind out-of-place `update_conv_state`/`update_recurrent_state` on `transformers 5.x`
     `LinearAttentionLayer` entries inside `cache.layers` so restored grad-requiring leaves
@@ -437,6 +623,39 @@ def make_nemotron_h_autograd_safe_cache(cache: Any) -> Any:
     cache_layers = getattr(cache, "layers", None)
     if cache_layers is None:
         return cache
+
+    setattr(cache, "_mindfall_autograd_safe_cache", True)
+    ensure_nemotron_h_autograd_safe_mamba_scan()
+
+    # P1-03 (`transformers >= 5.24`): Single-token continuation (`seq_len == 1`) in BOTH
+    # `modeling_nemotron_h.py:161` and `modeling_qwen4_moe.py:219` checks
+    # `if conv_state is not None and seq_len == 1 and not cache.is_recording_past(layer_idx):`
+    # and calls in-place `causal_conv1d_update` (`conv_state.copy_(...)`), which crashes on
+    # grad-requiring leaf tensors. Returning True from `cache.is_recording_past(layer_idx)`
+    # whenever that layer has a grad-requiring conv state routes single-token decode cleanly
+    # through our out-of-place `cache.update_conv_state(...)` + `causal_conv1d_fn(...)`
+    # without altering `layer.record_past` or `get_recurrent_states_to_keep`.
+    if hasattr(cache, "is_recording_past") and not getattr(cache, "_mindfall_oop_rec_past_bound", False):
+        _orig_is_recording_past = cache.is_recording_past
+
+        def _oop_is_recording_past(layer_idx: int) -> bool:
+            if bool(_orig_is_recording_past(layer_idx)):
+                return True
+            layers_ref = getattr(cache, "layers", None)
+            if layers_ref is not None and 0 <= int(layer_idx) < len(layers_ref):
+                cl_ref = layers_ref[int(layer_idx)]
+                cs_ref = getattr(cl_ref, "conv_states", None)
+                if isinstance(cs_ref, dict):
+                    for t_cs in cs_ref.values():
+                        if isinstance(t_cs, torch.Tensor) and t_cs.requires_grad:
+                            return True
+                elif isinstance(cs_ref, torch.Tensor) and cs_ref.requires_grad:
+                    return True
+            return False
+
+        cache.is_recording_past = _oop_is_recording_past
+        setattr(cache, "_mindfall_oop_rec_past_bound", True)
+
     for cl in cache_layers:
         if hasattr(cl, "update_conv_state") and not getattr(cl, "_mindfall_oop_conv_bound", False):
 
@@ -473,6 +692,15 @@ def make_nemotron_h_autograd_safe_cache(cache: Any) -> Any:
                                 init_map[s_idx] = True
                             else:
                                 _cl.is_conv_states_initialized = True
+                        elif conv_kernel_size is not None:
+                            # P1-04: Always preserve true conv kernel width passed by the
+                            # model layer rather than letting extended recorded history width
+                            # overwrite conv_kernel_size.
+                            ksz_attr = getattr(_cl, "conv_kernel_size", None)
+                            if isinstance(ksz_attr, dict):
+                                ksz_attr[s_idx] = int(conv_kernel_size)
+                            else:
+                                _cl.conv_kernel_size = int(conv_kernel_size)
 
                         if s_idx == 0 and hasattr(_cl, "cumulative_length_linear"):
                             cum = getattr(_cl, "cumulative_length_linear")
@@ -489,23 +717,17 @@ def make_nemotron_h_autograd_safe_cache(cache: Any) -> Any:
                         )
                         ksz_attr = getattr(_cl, "conv_kernel_size", None)
                         if isinstance(ksz_attr, dict):
+                            raw_k = ksz_attr.get(s_idx)
                             k_sz = int(
-                                ksz_attr.get(
-                                    s_idx,
-                                    conv_kernel_size
-                                    if conv_kernel_size is not None
-                                    else conv_states.shape[-1],
-                                )
+                                conv_kernel_size
+                                if conv_kernel_size is not None
+                                else (raw_k if raw_k is not None else conv_states.shape[-1])
                             )
                         else:
                             k_sz = int(
-                                ksz_attr
-                                if ksz_attr is not None
-                                else (
-                                    conv_kernel_size
-                                    if conv_kernel_size is not None
-                                    else conv_states.shape[-1]
-                                )
+                                conv_kernel_size
+                                if conv_kernel_size is not None
+                                else (ksz_attr if ksz_attr is not None else conv_states.shape[-1])
                             )
                         record_past = bool(getattr(_cl, "record_past", False))
 
@@ -535,7 +757,9 @@ def make_nemotron_h_autograd_safe_cache(cache: Any) -> Any:
                         _cl.dtype = conv_states.dtype
                         _cl.device = conv_states.device
                         _cl.batch_size = int(conv_states.shape[0])
-                        _cl.conv_kernel_size = int(conv_states.shape[-1])
+                        _cl.conv_kernel_size = int(
+                            conv_kernel_size if conv_kernel_size is not None else conv_states.shape[-1]
+                        )
                         _cl.is_conv_states_initialized = True
                     if not getattr(_cl, "has_previous_state", False):
                         _cl.conv_states = conv_states
@@ -562,34 +786,64 @@ def make_nemotron_h_autograd_safe_cache(cache: Any) -> Any:
 
             def _make_oop_rec(_cl: Any):
                 def _oop_update_recurrent_state(
-                    recurrent_states: torch.Tensor,
+                    recurrent_states: Union[torch.Tensor, Sequence[torch.Tensor]],
                     state_idx: int = 0,
                     **_kwargs: Any,
                 ) -> torch.Tensor:
+                    # P1-04 (`transformers >= 5.24`): `update_recurrent_state` may receive
+                    # either a single Tensor or a list `[s_{t-k}, ..., s_t]` when
+                    # `record_past=True` (for speculative/rollback `crop(-k)`). Split
+                    # `(history, last_state)` faithfully and maintain `recurrent_states_history`.
+                    if isinstance(recurrent_states, torch.Tensor):
+                        step_history: List[torch.Tensor] = []
+                        last_state = recurrent_states
+                    else:
+                        seq_states = list(recurrent_states)
+                        if not seq_states:
+                            raise ValueError("update_recurrent_state received empty state list")
+                        step_history = seq_states[:-1]
+                        last_state = seq_states[-1]
+
                     if _is_dict_linear_attention_layer(_cl):
                         s_idx = int(state_idx)
                         init_map = getattr(_cl, "is_recurrent_states_initialized", None)
-                        is_init = (
+                        was_init = (
                             bool(init_map.get(s_idx, False))
                             if isinstance(init_map, dict)
                             else bool(init_map)
                         )
-                        if not is_init:
-                            _cl.dtype = recurrent_states.dtype
-                            _cl.device = recurrent_states.device
+                        if not was_init:
+                            _cl.dtype = last_state.dtype
+                            _cl.device = last_state.device
                             if isinstance(init_map, dict):
                                 init_map[s_idx] = True
                             else:
                                 _cl.is_recurrent_states_initialized = True
-                        _cl.recurrent_states[s_idx] = recurrent_states
+                            prev_state = torch.zeros_like(last_state)
+                        else:
+                            prev_state = _cl.recurrent_states.get(s_idx)
+                            if prev_state is None:
+                                prev_state = torch.zeros_like(last_state)
+
+                        if bool(getattr(_cl, "record_past", False)):
+                            hist_map = getattr(_cl, "recurrent_states_history", None)
+                            if not isinstance(hist_map, dict):
+                                n_st = int(getattr(_cl, "number_of_states", max(1, s_idx + 1)))
+                                hist_map = {i: [] for i in range(n_st)}
+                                _cl.recurrent_states_history = hist_map
+                            if s_idx not in hist_map:
+                                hist_map[s_idx] = []
+                            hist_map[s_idx].extend([prev_state.clone()] + step_history)
+
+                        _cl.recurrent_states[s_idx] = last_state
                         return _cl.recurrent_states[s_idx]
 
                     # transformers 5.13 direct-Tensor LinearAttentionLayer path:
                     if not getattr(_cl, "is_recurrent_states_initialized", False):
-                        _cl.dtype = recurrent_states.dtype
-                        _cl.device = recurrent_states.device
+                        _cl.dtype = last_state.dtype
+                        _cl.device = last_state.device
                         _cl.is_recurrent_states_initialized = True
-                    _cl.recurrent_states = recurrent_states
+                    _cl.recurrent_states = last_state
                     return _cl.recurrent_states
 
                 return _oop_update_recurrent_state
@@ -599,12 +853,16 @@ def make_nemotron_h_autograd_safe_cache(cache: Any) -> Any:
     return cache
 
 
+make_hybrid_autograd_safe_cache = make_nemotron_h_autograd_safe_cache
+
+
 def restore_nemotron_h_cache_from_snapshot(
     snapshot: "HybridStateSnapshot",
     cache: Any,
     *,
     spec: Optional[HybridArchitectureSpec] = None,
     preserve_autograd: bool = True,
+    conv_kernel_size: Optional[int] = None,
 ) -> Any:
     """Restore a `cascade3` `HybridStateSnapshot` into a `NemotronH` hybrid dynamic cache.
 
@@ -672,9 +930,20 @@ def restore_nemotron_h_cache_from_snapshot(
                 cl.batch_size = int(conv_p.shape[0])
                 cur_ksz = getattr(cl, "conv_kernel_size", None)
                 if isinstance(cur_ksz, dict):
-                    cur_ksz[0] = int(conv_p.shape[-1])
+                    existing_k = cur_ksz.get(0)
+                    resolved_k = (
+                        int(conv_kernel_size)
+                        if conv_kernel_size is not None
+                        else (int(existing_k) if existing_k is not None and int(existing_k) > 0 else int(conv_p.shape[-1]))
+                    )
+                    cur_ksz[0] = resolved_k
                 else:
-                    cl.conv_kernel_size = int(conv_p.shape[-1])
+                    resolved_k = (
+                        int(conv_kernel_size)
+                        if conv_kernel_size is not None
+                        else (int(cur_ksz) if cur_ksz is not None and int(cur_ksz) > 0 else int(conv_p.shape[-1]))
+                    )
+                    cl.conv_kernel_size = resolved_k
                 cur_ci = getattr(cl, "is_conv_states_initialized")
                 if isinstance(cur_ci, dict):
                     cur_ci[0] = True
@@ -1334,6 +1603,48 @@ class HybridStateSnapshot:
         return snap, leaves
 
 
+def _state_key_layer_idx(key: str) -> Optional[int]:
+    """Extract the 0-based decoder layer index from a canonical `HybridStateSnapshot` key."""
+    parts = str(key).split(":")
+    if len(parts) >= 2 and parts[0] in ("attn_k", "attn_v", "rec", "conv", "idx"):
+        try:
+            return int(parts[1])
+        except ValueError:
+            return None
+    return None
+
+
+def infer_min_trainable_layer_idx(model: Optional[nn.Module]) -> Optional[int]:
+    """Return the lowest decoder layer index carrying a trainable parameter, or `0` if an
+    input/embedding parameter is trainable (`None` if no trainable parameters exist).
+
+    Used by `HybridStateVjpController` (`P0-1`) so frozen prefix layers strictly below the
+    first trainable layer (e.g. Qwen4 layers `0..2` under QSA-only LoRA, or Cascade 3
+    layers `0..4` under Attn-only LoRA) are skipped without needing `enable_input_require_grads()`,
+    while every layer `>= min_trainable_layer_idx` still fails closed if detached.
+    """
+    if model is None:
+        return None
+    min_layer: Optional[int] = None
+    any_trainable = False
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        any_trainable = True
+        m = re.search(r"(?:^|\.)layers\.(\d+)\.", name)
+        if m is not None:
+            li = int(m.group(1))
+            if min_layer is None or li < min_layer:
+                min_layer = li
+        else:
+            low = name.lower()
+            if any(tok in low for tok in ("embed", "wte", "tok_embeddings", "word_embeddings")):
+                return 0
+    if not any_trainable:
+        return None
+    return min_layer
+
+
 class HybridStateVjpController:
     """Family-agnostic Two-Pass Full-Document Hybrid-State VJP controller.
 
@@ -1347,6 +1658,11 @@ class HybridStateVjpController:
          `gradient_checkpointing_enable()` so `GradientCheckpointingLayer` does not drop
          `cache=None`; opt-in `disable_gradient_checkpointing=True` for legacy reentrant
          models, restoring all flags unconditionally in `finally:`).
+      3. `P0-1` frozen-prefix exclusion (`min_trainable_layer_idx` / auto-inferred from
+         `model`): skips layers strictly below the lowest trainable layer so QSA-only /
+         Attn-only LoRA never crashes on detached prefix states or wastes VRAM via
+         `enable_input_require_grads()`, while still failing closed on every layer
+         `>= min_trainable_layer_idx`.
     """
 
     def __init__(
@@ -1355,19 +1671,45 @@ class HybridStateVjpController:
         *,
         spec: Optional[HybridArchitectureSpec] = None,
         strict_layer_roles: bool = False,
+        min_trainable_layer_idx: Optional[int] = None,
     ) -> None:
         if family not in HYBRID_SPECS_BY_FAMILY:
             raise ValueError(
                 f"Unknown hybrid family {family!r}; expected one of {sorted(HYBRID_SPECS_BY_FAMILY)}"
             )
+        if min_trainable_layer_idx is not None and int(min_trainable_layer_idx) < 0:
+            raise ValueError(
+                f"min_trainable_layer_idx must be >= 0 or None, got {min_trainable_layer_idx!r}"
+            )
         self.family = family
         self.spec = spec if spec is not None else HYBRID_SPECS_BY_FAMILY[family]
         self.strict_layer_roles = bool(strict_layer_roles)
+        self.min_trainable_layer_idx: Optional[int] = (
+            int(min_trainable_layer_idx) if min_trainable_layer_idx is not None else None
+        )
         self._active_leaves: Dict[str, torch.Tensor] = {}
         self._staged_n_pos: Optional[int] = None
         self._staged_token_history: Optional[torch.Tensor] = None
         self._staged_selected_indices: Dict[int, torch.Tensor] = {}
+        self._staged_min_trainable_layer_idx: Optional[int] = None
         self.last_missing_grad_keys: Tuple[str, ...] = ()
+        self.last_skipped_frozen_prefix_keys: Tuple[str, ...] = ()
+
+    def _resolve_min_trainable_layer_idx(
+        self,
+        override: Optional[int],
+        model: Optional[nn.Module],
+    ) -> Optional[int]:
+        if override is not None:
+            val = int(override)
+            if val < 0:
+                raise ValueError(f"min_trainable_layer_idx must be >= 0, got {override!r}")
+            return val
+        if self._staged_min_trainable_layer_idx is not None:
+            return self._staged_min_trainable_layer_idx
+        if self.min_trainable_layer_idx is not None:
+            return self.min_trainable_layer_idx
+        return infer_min_trainable_layer_idx(model)
 
     def stage_for_qa_pass(
         self,
@@ -1377,6 +1719,8 @@ class HybridStateVjpController:
         target_device: Optional[torch.device] = None,
         token_history_device: Optional[torch.device] = None,
         replace: bool = False,
+        model: Optional[nn.Module] = None,
+        min_trainable_layer_idx: Optional[int] = None,
     ) -> HybridStateSnapshot:
         """Detach `snapshot` into leaf tensors for Pass 1 QA forward/backward."""
         if self._active_leaves and not replace:
@@ -1385,12 +1729,33 @@ class HybridStateVjpController:
                 "consume_state_grads() first or pass replace=True"
             )
         snapshot.validate_against_spec(self.spec, strict_layer_roles=self.strict_layer_roles)
+        eff_min = (
+            int(min_trainable_layer_idx)
+            if min_trainable_layer_idx is not None
+            else (
+                self.min_trainable_layer_idx
+                if self.min_trainable_layer_idx is not None
+                else infer_min_trainable_layer_idx(model)
+            )
+        )
+        if eff_min is not None and eff_min < 0:
+            raise ValueError(f"min_trainable_layer_idx must be >= 0, got {eff_min!r}")
         staged, leaves = snapshot.detach_for_qa_leaves(
             requires_grad=requires_state_grad,
             target_device=target_device,
             token_history_device=token_history_device,
         )
+        skipped_prefix: List[str] = []
+        if eff_min is not None and eff_min > 0:
+            for key in list(leaves.keys()):
+                li = _state_key_layer_idx(key)
+                if li is not None and li < eff_min:
+                    leaves[key].requires_grad_(False)
+                    leaves.pop(key)
+                    skipped_prefix.append(key)
         self._active_leaves = leaves
+        self._staged_min_trainable_layer_idx = eff_min
+        self.last_skipped_frozen_prefix_keys = tuple(sorted(skipped_prefix))
         self._staged_n_pos = int(snapshot.n_pos)
         self._staged_token_history = (
             snapshot.token_history.detach().cpu().clone()
@@ -1447,6 +1812,7 @@ class HybridStateVjpController:
         grad_scale: float = 1.0,
         allow_non_unit_grad_scale: bool = False,
         disable_gradient_checkpointing: bool = False,
+        min_trainable_layer_idx: Optional[int] = None,
     ) -> int:
         """Pass 2 VJP replay: propagate exact `dL/dState` through live hybrid document writers.
 
@@ -1505,8 +1871,14 @@ class HybridStateVjpController:
                             f"Hybrid VJP replay QSA indexer_selected_indices mismatch on layer {li}"
                         )
             live_map = dict(live_snapshot.iter_named_differentiable_tensors())
+            eff_min = self._resolve_min_trainable_layer_idx(min_trainable_layer_idx, model)
+            skipped_replay: List[str] = []
             terms: List[torch.Tensor] = []
             for key, g_up in upstream_grads.items():
+                li = _state_key_layer_idx(key)
+                if eff_min is not None and eff_min > 0 and li is not None and li < eff_min:
+                    skipped_replay.append(key)
+                    continue
                 if key not in live_map:
                     raise RuntimeError(
                         f"Hybrid VJP replay missing live state tensor for upstream grad key {key!r}"
@@ -1523,6 +1895,10 @@ class HybridStateVjpController:
                 if not torch.isfinite(g_up).all():
                     raise RuntimeError(f"Non-finite upstream hybrid-state grad on {key!r}")
                 terms.append((live_t.float() * g_up.to(device=live_t.device, dtype=torch.float32)).sum())
+            if skipped_replay:
+                self.last_skipped_frozen_prefix_keys = tuple(
+                    sorted(set(self.last_skipped_frozen_prefix_keys) | set(skipped_replay))
+                )
             if not terms:
                 return 0
             target_dev = terms[0].device
@@ -1539,6 +1915,7 @@ class HybridStateVjpController:
             self._staged_n_pos = None
             self._staged_token_history = None
             self._staged_selected_indices = {}
+            self._staged_min_trainable_layer_idx = None
             for layer_mod, orig_gc in saved_gc_flags:
                 setattr(layer_mod, "gradient_checkpointing", orig_gc)
             for mod, _ in saved_dropout_modes:

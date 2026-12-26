@@ -3529,9 +3529,10 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         self
     }
 
-    fn verify_runtime_branch_tenant(
+    fn verify_runtime_branch_authority(
         &self,
         scope: &crate::memory_page::BranchAuthScope,
+        allow_stale_policy_or_epoch: bool,
     ) -> Result<()> {
         if self.config.tenant_id <= 0 {
             return Err(MindfallError::Authorization(format!(
@@ -3545,12 +3546,36 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 scope.tenant_id, self.config.tenant_id
             )));
         }
+        let repo_ok = match self.config.allowed_repos.as_ref() {
+            Some(set) => set.contains(&scope.repo_id),
+            None => scope.repo_id == self.config.default_repo_id,
+        };
+        if !repo_ok {
+            return Err(MindfallError::Authorization(format!(
+                "branch scope repo {} is not authorized for runtime turn",
+                scope.repo_id
+            )));
+        }
+        if !allow_stale_policy_or_epoch {
+            if scope.policy_generation < self.config.min_policy_generation {
+                return Err(MindfallError::Authorization(format!(
+                    "branch scope policy_generation {} is below runtime min_policy_generation {}",
+                    scope.policy_generation, self.config.min_policy_generation
+                )));
+            }
+            if scope.snapshot_epoch == 0 {
+                return Err(MindfallError::Authorization(
+                    "branch scope snapshot_epoch must be > 0".into(),
+                ));
+            }
+        }
         Ok(())
     }
 
-    /// Fork a single-level transactional `S_main_pre` hybrid-state branch bookmark on the
-    /// attached `MongrelKvPageSession` (`arXiv:2612.12493`). Fails closed if no session is
-    /// attached, if a branch is already active, or if tenant/scope authorization fails.
+    /// Fork a single-level metadata-only `S_main_pre` hybrid-state branch bookmark on the
+    /// attached `MongrelKvPageSession` (`arXiv:2612.12493`, `P1-01`/`P1-02`). Fails closed if
+    /// no session is attached, if a branch is already active, or if runtime authority checks
+    /// (tenant, repo allowlist, `min_policy_generation`, `snapshot_epoch`, session) fail.
     pub fn fork_hybrid_branch(
         &mut self,
         main_pre_state_ref: impl Into<String>,
@@ -3558,7 +3583,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         state_bytes: usize,
         scope: crate::memory_page::BranchAuthScope,
     ) -> Result<crate::memory_page::BranchCheckpointHandle> {
-        self.verify_runtime_branch_tenant(&scope)?;
+        self.verify_runtime_branch_authority(&scope, false)?;
         let session_arc = self.kv_page_session.as_ref().ok_or_else(|| {
             MindfallError::Runtime("fork_hybrid_branch requires an attached kv_page_session".into())
         })?;
@@ -3573,16 +3598,16 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         )
     }
 
-    /// Close and rewind the active hybrid-state branch on the attached `MongrelKvPageSession`,
-    /// enforcing runtime tenant isolation and mandatory Stage-0 observation masking before
-    /// main-thread state ingestion.
+    /// Close and rewind the active metadata-only hybrid-state branch bookmark on the attached
+    /// `MongrelKvPageSession`, enforcing current runtime authority (tenant, repo allowlist,
+    /// `min_policy_generation`, `snapshot_epoch`) and verified Stage-0 masker provenance.
     pub fn close_and_rewind_hybrid_branch(
         &mut self,
         branch_id: u64,
         req_scope: &crate::memory_page::BranchAuthScope,
         stage0_summary: crate::memory_page::Stage0MaskedBranchSummary,
     ) -> Result<crate::memory_page::BranchCheckpointHandle> {
-        self.verify_runtime_branch_tenant(req_scope)?;
+        self.verify_runtime_branch_authority(req_scope, false)?;
         let session_arc = self.kv_page_session.as_ref().ok_or_else(|| {
             MindfallError::Runtime(
                 "close_and_rewind_hybrid_branch requires an attached kv_page_session".into(),
@@ -3594,14 +3619,14 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         sess.close_and_rewind_hybrid_branch(branch_id, req_scope, stage0_summary)
     }
 
-    /// Re-verify runtime tenant isolation and branch authorization scope and return a cloned
+    /// Re-verify current runtime authority and branch scope and return a cloned metadata-only
     /// `S_main_pre` branch bookmark handle.
     pub fn restore_hybrid_branch_bookmark(
         &self,
         branch_id: u64,
         req_scope: &crate::memory_page::BranchAuthScope,
     ) -> Result<crate::memory_page::BranchCheckpointHandle> {
-        self.verify_runtime_branch_tenant(req_scope)?;
+        self.verify_runtime_branch_authority(req_scope, false)?;
         let session_arc = self.kv_page_session.as_ref().ok_or_else(|| {
             MindfallError::Runtime(
                 "restore_hybrid_branch_bookmark requires an attached kv_page_session".into(),
@@ -3614,14 +3639,15 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             .cloned()
     }
 
-    /// Abort an active hybrid-state branch on the attached `MongrelKvPageSession` (enforcing
-    /// runtime tenant isolation).
+    /// Abort an active hybrid-state branch on the attached `MongrelKvPageSession` (cleanup-only
+    /// path: enforces runtime tenant + repo ownership while permitting cleanup after
+    /// `min_policy_generation` or `auth_generation` advances).
     pub fn abort_hybrid_branch(
         &mut self,
         branch_id: u64,
         req_scope: &crate::memory_page::BranchAuthScope,
     ) -> Result<()> {
-        self.verify_runtime_branch_tenant(req_scope)?;
+        self.verify_runtime_branch_authority(req_scope, true)?;
         let session_arc = self.kv_page_session.as_ref().ok_or_else(|| {
             MindfallError::Runtime(
                 "abort_hybrid_branch requires an attached kv_page_session".into(),
@@ -8138,57 +8164,77 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         snapshot: mongreldb_core::Snapshot,
         frozen_read_ts: i64,
     ) -> Result<()> {
+        self.authorize_hybrid_manifest(
+            &selection.page_ref,
+            &selection.manifest,
+            snapshot,
+            frozen_read_ts,
+        )
+    }
+
+    fn authorize_hybrid_manifest(
+        &self,
+        page_ref: &str,
+        manifest: &crate::memory_page::MemoryPageManifest,
+        snapshot: mongreldb_core::Snapshot,
+        frozen_read_ts: i64,
+    ) -> Result<()> {
         let authorized_repos: HashSet<i64> = match self.config.allowed_repos.as_ref() {
             Some(set) => set.clone(),
             None => HashSet::from([self.config.default_repo_id]),
         };
-        // P1-3: Enforce the authenticated manifest principal_scope against the serving principal
-        // BEFORE checking rows or restoring state onto the backend.
-        let (manifest_tenant, manifest_repo) = selection.manifest.principal_scope;
+        // P1-3 / P1-01: Enforce authenticated manifest principal_scope and policy floor BEFORE
+        // checking rows, restoring state onto the backend, or publishing a captured page.
+        let (manifest_tenant, manifest_repo) = manifest.principal_scope;
         if manifest_tenant != self.config.tenant_id {
             return Err(MindfallError::Authorization(format!(
-                "composite page {} manifest principal tenant {} != serving tenant {}",
-                selection.page_ref, manifest_tenant, self.config.tenant_id
+                "composite page {page_ref} manifest principal tenant {manifest_tenant} != serving tenant {}",
+                self.config.tenant_id
             )));
         }
         if !authorized_repos.contains(&manifest_repo) {
             return Err(MindfallError::Authorization(format!(
-                "composite page {} manifest principal repo {} is not authorized for this turn",
-                selection.page_ref, manifest_repo
+                "composite page {page_ref} manifest principal repo {manifest_repo} is not authorized for this turn"
             )));
         }
-        if let Some(first_rev) = selection.manifest.ordered_revisions.first() {
+        if manifest.policy_generation < self.config.min_policy_generation {
+            return Err(MindfallError::Authorization(format!(
+                "composite page {page_ref} policy_generation {} is below enforced floor {}",
+                manifest.policy_generation, self.config.min_policy_generation
+            )));
+        }
+        if let Some(first_rev) = manifest.ordered_revisions.first() {
             if manifest_repo != first_rev.repo_id {
                 return Err(MindfallError::Authorization(format!(
-                    "composite page {} manifest principal repo {} != first ordered revision repo {}",
-                    selection.page_ref, manifest_repo, first_rev.repo_id
+                    "composite page {page_ref} manifest principal repo {manifest_repo} != first ordered revision repo {}",
+                    first_rev.repo_id
                 )));
             }
         }
         let receipts = self
             .store
             .pending_kv_invalidation_receipts(self.config.tenant_id)?;
-        let mut rows = Vec::with_capacity(selection.manifest.ordered_revisions.len());
-        for rev in &selection.manifest.ordered_revisions {
+        let mut rows = Vec::with_capacity(manifest.ordered_revisions.len());
+        for rev in &manifest.ordered_revisions {
             let rec = self
                 .store
                 .get_memory_at(rev.memory_id, Some(snapshot))?
                 .ok_or_else(|| {
                     MindfallError::Authorization(format!(
-                        "composite page {} memory_id={} missing or hidden at turn snapshot",
-                        selection.page_ref, rev.memory_id
+                        "composite page {page_ref} memory_id={} missing or hidden at turn snapshot",
+                        rev.memory_id
                     ))
                 })?;
             if rec.tenant_id != self.config.tenant_id {
                 return Err(MindfallError::Authorization(format!(
-                    "composite page {} memory_id={} belongs to another tenant",
-                    selection.page_ref, rev.memory_id
+                    "composite page {page_ref} memory_id={} belongs to another tenant",
+                    rev.memory_id
                 )));
             }
             if rec.state != "active" {
                 return Err(MindfallError::Authorization(format!(
-                    "composite page {} memory_id={} is not active (state='{}')",
-                    selection.page_ref, rev.memory_id, rec.state
+                    "composite page {page_ref} memory_id={} is not active (state='{}')",
+                    rev.memory_id, rec.state
                 )));
             }
             rows.push(crate::memory_page::ConstituentRevisionRow {
@@ -8203,7 +8249,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             });
         }
         crate::memory_page::authorize_composite_revisions(
-            &selection.manifest,
+            manifest,
             &rows,
             &authorized_repos,
             Some(frozen_read_ts),
@@ -8586,6 +8632,12 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         };
         manifest.validate_composite_schema()?;
         crate::memory_page::verify_manifest_and_hybrid_blob(&manifest, &latent)?;
+        // P1-02: Re-verify current runtime authorization & live constituent revisions against a
+        // fresh read snapshot immediately before publication so concurrent revocations,
+        // retirements, or supersessions during backend capture cannot publish a stale page.
+        let publish_ts = self.next_op_ts();
+        let publish_snap = self.store.begin_turn_snapshot();
+        self.authorize_hybrid_manifest(&page_ref, &manifest, publish_snap.snapshot(), publish_ts)?;
         if let Some(key) = self.config.page_hmac_key.as_ref() {
             // Schema-2 pages are authenticated whenever a store HMAC key is configured; every
             // later load fails closed on a missing or tampered signature.

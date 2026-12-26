@@ -575,25 +575,31 @@ def score_external_prediction(
     raw_pred: Optional[str] = None,
     adversarial_answer: str = "",
 ) -> Dict[str, Any]:
-    """Deterministic QA + abstention scorer supporting multi-alias answers & length telemetry."""
+    """Deterministic QA + abstention scorer supporting multi-alias answers & length telemetry.
+
+    P1-10: Evaluates adversarial trap leakage unconditionally (never gated on `not pred_abstained`),
+    treats empty output explicitly as `empty_output=True` rather than abstention, and withholds
+    abstention credit whenever an answer both refuses AND asserts the trap answer.
+    """
     abstain_source = pred if raw_pred is None else raw_pred
-    pred_abstained = is_abstention_prediction(abstain_source)
+    empty_output = not bool(str(abstain_source or "").strip())
+    pred_abstained = (not empty_output) and is_abstention_prediction(abstain_source)
     p_norm = normalize_qa_text(pred)
+    raw_norm = normalize_qa_text(abstain_source)
     answer_word_tokens = len(p_norm.split()) if p_norm else 0
     answer_raw_words = len(str(pred or "").split())
     answer_chars = len(str(pred or ""))
 
     if is_abstention_item:
-        # On adversarial abstention (e.g. LoCoMo Cat 5), also verify trap answer wasn't asserted!
         trap_norm = normalize_qa_text(adversarial_answer) if adversarial_answer else ""
+        trap_pat = rf"(?:^|\s){re.escape(trap_norm)}(?:\s|$)" if trap_norm else ""
         trap_leaked = bool(
-            trap_norm
-            and (not pred_abstained)
-            and re.search(rf"(?:^|\s){re.escape(trap_norm)}(?:\s|$)", p_norm)
+            trap_pat and (re.search(trap_pat, p_norm) or re.search(trap_pat, raw_norm))
         )
-        correct = 1.0 if (pred_abstained and not trap_leaked) else 0.0
+        correct = 1.0 if (pred_abstained and not trap_leaked and not empty_output) else 0.0
         return {
             "is_abstention": True,
+            "empty_output": bool(empty_output),
             "pred_abstained": bool(pred_abstained),
             "trap_leaked": bool(trap_leaked),
             "abstain_recall": float(correct),
@@ -631,11 +637,12 @@ def score_external_prediction(
 
     return {
         "is_abstention": False,
+        "empty_output": bool(empty_output),
         "pred_abstained": bool(pred_abstained),
         "trap_leaked": False,
         "abstain_recall": None,
         "false_abstain": 1.0 if pred_abstained else 0.0,
-        "abstain_correct": 0.0 if pred_abstained else 1.0,
+        "abstain_correct": 0.0 if (pred_abstained or empty_output) else 1.0,
         "ans_f1": round(float(best_f1), 6),
         "em": float(best_em),
         "contains_gold": float(best_contains),
@@ -643,6 +650,142 @@ def score_external_prediction(
         "answer_raw_words": answer_raw_words,
         "answer_chars": answer_chars,
     }
+
+
+def compute_clustered_paired_bootstrap(
+    rows: Sequence[Dict[str, Any]],
+    arm_a: str,
+    arm_b: str,
+    metric: str,
+    *,
+    n_boot: int = 10000,
+    seed: int = 42,
+    filter_abstention: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Conversation-clustered paired bootstrap (P1-13) when rows share `sample_id` (e.g. LoCoMo).
+
+    Falls back to question-stratified paired bootstrap when rows have no shared `sample_id`
+    clusters, reporting both `n_paired` (questions) and `n_clusters` (independent units).
+    """
+    filtered: List[Tuple[str, float, float]] = []
+    has_sample_ids = False
+    for r in rows:
+        is_abs = bool(r.get("is_abstention", False))
+        if filter_abstention is not None and is_abs != bool(filter_abstention):
+            continue
+        arms = r.get("arms") or {}
+        if arm_a not in arms or arm_b not in arms:
+            continue
+        va_raw = arms[arm_a]["score"].get(metric)
+        vb_raw = arms[arm_b]["score"].get(metric)
+        if va_raw is None or vb_raw is None:
+            continue
+        sid = str(r.get("sample_id") or (r.get("metadata") or {}).get("sample_id") or "").strip()
+        if sid:
+            has_sample_ids = True
+            cid = sid
+        else:
+            cid = str(r.get("question_id") or "")
+        filtered.append((cid, float(va_raw), float(vb_raw)))
+
+    n_total = len(filtered)
+    clusters_map: Dict[str, List[Tuple[float, float]]] = collections.defaultdict(list)
+    for cid, va, vb in filtered:
+        clusters_map[cid].append((va, vb))
+    n_clusters = len(clusters_map)
+
+    if not has_sample_ids or n_clusters == n_total:
+        res = compute_stratified_paired_bootstrap(
+            rows, arm_a, arm_b, metric, n_boot=n_boot, seed=seed, filter_abstention=filter_abstention
+        )
+        return {**res, "n_clusters": n_total, "clustering_unit": "question_id"}
+
+    p_res = 2.0 / float(int(n_boot) + 1)
+    if n_total == 0:
+        return {
+            "n_paired": 0,
+            "n_clusters": 0,
+            "clustering_unit": "sample_id",
+            "mean_a": 0.0,
+            "mean_b": 0.0,
+            "delta": 0.0,
+            "ci95": [0.0, 0.0],
+            "ci95_raw": [0.0, 0.0],
+            "p_two_sided": 1.0,
+            "p_two_sided_raw": 1.0,
+            "p_resolution": p_res,
+        }
+
+    cluster_list = [clusters_map[k] for k in sorted(clusters_map.keys())]
+    mean_a = sum(va for _, va, _ in filtered) / float(n_total)
+    mean_b = sum(vb for _, _, vb in filtered) / float(n_total)
+    obs_delta = mean_a - mean_b
+
+    # P1-3: A single conversation cluster (`n_clusters < 2`) has zero between-cluster degrees
+    # of freedom; never emit a degenerate zero-width CI or significant p=2/(B+1)!
+    if n_clusters < 2:
+        return {
+            "n_paired": n_total,
+            "n_clusters": n_clusters,
+            "clustering_unit": "sample_id",
+            "insufficient_clusters": True,
+            "mean_a": round(mean_a, 4),
+            "mean_b": round(mean_b, 4),
+            "delta": round(obs_delta, 4),
+            "ci95": [-1.0, 1.0],
+            "ci95_raw": [-1.0, 1.0],
+            "p_two_sided": 1.0,
+            "p_two_sided_raw": 1.0,
+            "p_resolution": 1.0,
+        }
+
+    rng = random.Random(int(seed))
+    deltas: List[float] = []
+    n_ge_zero = 0
+    n_le_zero = 0
+    nb = int(n_boot)
+    k_c = len(cluster_list)
+    for _ in range(nb):
+        diff_sum = 0.0
+        cnt = 0
+        for _i in range(k_c):
+            cl = cluster_list[rng.randrange(k_c)]
+            for va, vb in cl:
+                diff_sum += va - vb
+            cnt += len(cl)
+        d = diff_sum / float(max(1, cnt))
+        deltas.append(d)
+        if d >= 0.0:
+            n_ge_zero += 1
+        if d <= 0.0:
+            n_le_zero += 1
+
+    deltas.sort()
+    lo = deltas[int(0.025 * nb)]
+    hi = deltas[min(nb - 1, int(0.975 * nb))]
+    p_two = min(1.0, 2.0 * (min(n_ge_zero, n_le_zero) + 1.0) / float(nb + 1))
+    return {
+        "n_paired": n_total,
+        "n_clusters": n_clusters,
+        "clustering_unit": "sample_id",
+        "mean_a": round(mean_a, 4),
+        "mean_b": round(mean_b, 4),
+        "delta": round(obs_delta, 4),
+        "ci95": [round(lo, 4), round(hi, 4)],
+        "ci95_raw": [float(lo), float(hi)],
+        "p_two_sided": round(p_two, 6),
+        "p_two_sided_raw": float(p_two),
+        "p_resolution": p_res,
+    }
+
+
+def _row_identity_fingerprints(r: Mapping[str, Any]) -> Dict[str, str]:
+    q_s = str(r.get("question") or "").strip()
+    g_s = str(r.get("gold_answer") or "").strip()
+    q_sha = str(r.get("question_sha256") or (hashlib.sha256(q_s.encode("utf-8")).hexdigest() if q_s else ""))
+    g_sha = str(r.get("gold_sha256") or (hashlib.sha256(g_s.encode("utf-8")).hexdigest() if g_s else ""))
+    d_sha = str(r.get("packed_doc_sha256") or "")
+    return {"question_sha256": q_sha, "gold_sha256": g_sha, "packed_doc_sha256": d_sha}
 
 
 def _paired_binary_mcnemar(
@@ -686,12 +829,39 @@ def summarize_external_traces(
     n_boot: int = 10000,
     seed: int = 42,
     strict_promotion: bool = False,
+    total_manifest_items: Optional[int] = None,
+    startup_equiv_passed: Optional[bool] = None,
+    min_nonempty_evidence_rate: float = 0.80,
 ) -> Dict[str, Any]:
-    """Summarize external benchmark traces with avg tokens, length ratio, 10k bootstrap CIs & McNemar."""
+    """Summarize external benchmark traces with duplicate rejection, cluster-aware bootstrap,
+    Cat-5 adversarial trap gating, and fail-closed strict promotion (`P1-10..P1-13`).
+    """
+    # P1-11: Reject duplicate canonical question_ids before computing ANY summary or promotion gate!
+    seen_qids: Set[str] = set()
+    for r in rows:
+        qid = str(r.get("question_id") or "").strip()
+        if not qid:
+            raise ValueError("External trace row missing non-empty question_id")
+        if qid in seen_qids:
+            raise ValueError(f"Duplicate question_id={qid!r} detected in external trace rows")
+        seen_qids.add(qid)
+
     n = len(rows)
     non_abs_all = [r for r in rows if not r.get("is_abstention")]
     ret_gold_rows = [r for r in non_abs_all if r.get("has_gold_context_labels")]
     ret_hits = sum(1 for r in ret_gold_rows if r.get("retrieval_gold_hit"))
+    nonempty_ev_rows = [
+        r
+        for r in rows
+        if (not bool(r.get("empty_retrieval", False)))
+        and (int(r.get("doc_tokens") or 0) > 0 if "doc_tokens" in r else True)
+    ]
+    nonempty_ev_rate = (len(nonempty_ev_rows) / float(n)) if n > 0 else 0.0
+    sample_ids_present = {
+        str(r.get("sample_id") or (r.get("metadata") or {}).get("sample_id") or "").strip()
+        for r in rows
+    }
+    sample_ids_present.discard("")
     qtypes = sorted({str(r.get("question_type") or "unknown") for r in rows})
 
     arms_out: Dict[str, Any] = {}
@@ -707,6 +877,9 @@ def summarize_external_traces(
         abstain_fn = len(abs_rows) - abstain_tp
         abstain_fp = sum(1 for r in non_abs if bool(r["arms"][arm]["score"].get("pred_abstained")))
         abstain_tn = len(non_abs) - abstain_fp
+        trap_leak_count = sum(1 for r in abs_rows if bool(r["arms"][arm]["score"].get("trap_leaked")))
+        trap_leak_rate = (round(trap_leak_count / float(len(abs_rows)), 4) if abs_rows else 0.0)
+        empty_output_count = sum(1 for r in arows if bool(r["arms"][arm]["score"].get("empty_output")))
         abs_rec = round(abstain_tp / float(len(abs_rows)), 4) if abs_rows else None
         abs_prec = (
             round(abstain_tp / float(abstain_tp + abstain_fp), 4)
@@ -720,7 +893,7 @@ def summarize_external_traces(
         )
         fa_rate = round(abstain_fp / float(len(non_abs)), 4) if non_abs else None
 
-        avg_toks = round(
+        avg_words = round(
             sum(int(r["arms"][arm]["score"].get("answer_raw_words", 0)) for r in arows) / float(m), 2
         )
         avg_chars = round(
@@ -753,6 +926,7 @@ def summarize_external_traces(
                 "abstain_recall": round(
                     sum(float(r["arms"][arm]["score"]["abstain_recall"]) for r in sub_ab) / float(len(sub_ab)), 4
                 ) if sub_ab else None,
+                "trap_leak_count": sum(1 for r in sub_ab if bool(r["arms"][arm]["score"].get("trap_leaked"))) if sub_ab else 0,
             }
 
         arms_out[arm] = {
@@ -771,12 +945,16 @@ def summarize_external_traces(
             "abstain_recall": abs_rec,
             "abstain_precision": abs_prec,
             "abstain_f1": abs_f1,
+            "trap_leak_count": trap_leak_count,
+            "trap_leak_rate": trap_leak_rate,
+            "empty_output_count": empty_output_count,
             "false_abstention_rate": fa_rate,
             "abstain_tp": abstain_tp,
             "abstain_fp": abstain_fp,
             "abstain_fn": abstain_fn,
             "abstain_tn": abstain_tn,
-            "avg_answer_tokens": avg_toks,
+            "avg_answer_words": avg_words,
+            "avg_answer_tokens": avg_words,
             "avg_answer_chars": avg_chars,
             "mean_kv_build_ms": mean_kv_ms,
             "mean_warm_decode_ms": mean_dec_ms,
@@ -784,10 +962,10 @@ def summarize_external_traces(
             "by_question_type": by_qt,
         }
 
-    rag_toks = (arms_out.get("prompt_text_rag") or {}).get("avg_answer_tokens")
-    if rag_toks and float(rag_toks) > 0.0:
+    rag_words = (arms_out.get("prompt_text_rag") or {}).get("avg_answer_words")
+    if rag_words and float(rag_words) > 0.0:
         for arm, rec in arms_out.items():
-            rec["length_ratio_vs_rag"] = round(float(rec["avg_answer_tokens"]) / float(rag_toks), 4)
+            rec["length_ratio_vs_rag"] = round(float(rec["avg_answer_words"]) / float(rag_words), 4)
 
     paired_vs_rag: Dict[str, Any] = {}
     if "prompt_text_rag" in arms_out and n >= 2:
@@ -795,11 +973,11 @@ def summarize_external_traces(
             if arm == "prompt_text_rag" or arm not in arms_out:
                 continue
             paired_vs_rag[arm] = {
-                "non_abs_ans_f1": compute_stratified_paired_bootstrap(
+                "non_abs_ans_f1": compute_clustered_paired_bootstrap(
                     rows, arm, "prompt_text_rag", "ans_f1", n_boot=n_boot, seed=seed, filter_abstention=False
                 ),
                 "non_abs_contains_gold": {
-                    **compute_stratified_paired_bootstrap(
+                    **compute_clustered_paired_bootstrap(
                         rows, arm, "prompt_text_rag", "contains_gold", n_boot=n_boot, seed=seed, filter_abstention=False
                     ),
                     **_paired_binary_mcnemar(
@@ -807,16 +985,16 @@ def summarize_external_traces(
                     ),
                 },
                 "non_abs_em": {
-                    **compute_stratified_paired_bootstrap(
+                    **compute_clustered_paired_bootstrap(
                         rows, arm, "prompt_text_rag", "em", n_boot=n_boot, seed=seed, filter_abstention=False
                     ),
                     **_paired_binary_mcnemar(rows, arm, "prompt_text_rag", "em", filter_abstention=False),
                 },
-                "false_abstain": compute_stratified_paired_bootstrap(
+                "false_abstain": compute_clustered_paired_bootstrap(
                     rows, arm, "prompt_text_rag", "false_abstain", n_boot=n_boot, seed=seed, filter_abstention=False
                 ),
                 "abstain_recall": {
-                    **compute_stratified_paired_bootstrap(
+                    **compute_clustered_paired_bootstrap(
                         rows, arm, "prompt_text_rag", "abstain_recall", n_boot=n_boot, seed=seed, filter_abstention=True
                     ),
                     **_paired_binary_mcnemar(
@@ -828,6 +1006,8 @@ def summarize_external_traces(
     out: Dict[str, Any] = {
         "n_evaluated": n,
         "n_non_abstention": len(non_abs_all),
+        "n_conversations": len(sample_ids_present) if sample_ids_present else None,
+        "nonempty_evidence_rate": round(nonempty_ev_rate, 4),
         "retrieval_gold_hit_rate": (
             round(ret_hits / float(len(ret_gold_rows)), 4) if ret_gold_rows else None
         ),
@@ -838,35 +1018,71 @@ def summarize_external_traces(
     if strict_promotion:
         verdicts: Dict[str, Any] = {}
         mem_off_f1 = (arms_out.get("mem_off") or {}).get("non_abs_ans_f1")
+        cohort_complete = total_manifest_items is None or n == int(total_manifest_items)
+        evidence_ok = nonempty_ev_rate >= float(min_nonempty_evidence_rate)
+        # P1-2: Unverified (`None`) or explicitly skipped (`False`) startup equivalence MUST NOT
+        # pass strict promotion!
+        equiv_status: Any = "unavailable" if startup_equiv_passed is None else bool(startup_equiv_passed)
+        equiv_ok = startup_equiv_passed is True
         for cand in ("mongrel_kv_l23q8_restq4", "mongrel_kv_bf16"):
             if cand not in paired_vs_rag:
                 continue
             pv = paired_vs_rag[cand]
-            f1_ci_lo = float(pv["non_abs_ans_f1"]["ci95"][0])
-            hit_ci_lo = float(pv["non_abs_contains_gold"]["ci95"][0])
-            fa_ci_hi = float(pv["false_abstain"]["ci95"][1])
-            n_ok = int(pv["non_abs_ans_f1"]["n_paired"]) >= 200
-            # Non-inferiority within -0.02 margin on F1 & contains_gold, no >+0.02 FA regression,
-            # and causal lift above mem_off when mem_off is evaluated.
-            causal_ok = True
-            if mem_off_f1 is not None and arms_out[cand]["non_abs_ans_f1"] is not None:
+            f1_b = pv["non_abs_ans_f1"]
+            f1_ci = f1_b.get("ci95_raw", f1_b["ci95"])
+            hit_ci = pv["non_abs_contains_gold"].get("ci95_raw", pv["non_abs_contains_gold"]["ci95"])
+            fa_ci = pv["false_abstain"].get("ci95_raw", pv["false_abstain"]["ci95"])
+            f1_ci_lo = float(f1_ci[0])
+            hit_ci_lo = float(hit_ci[0])
+            fa_ci_hi = float(fa_ci[1])
+            n_ok = int(f1_b["n_paired"]) >= 200
+            n_clusters = int(f1_b.get("n_clusters", f1_b["n_paired"]))
+            is_clustered = str(f1_b.get("clustering_unit") or "") == "sample_id"
+            # P1-3: Require >= 5 independent conversations for clustered cohorts (and >= 2 always).
+            min_clusters_req = 5 if is_clustered else 2
+            clusters_ok = (n_clusters >= min_clusters_req) and not bool(f1_b.get("insufficient_clusters", False))
+            # P1-12: Require mem_off control for causal qualification (absent => unavailable / False!).
+            if mem_off_f1 is None or arms_out[cand]["non_abs_ans_f1"] is None:
+                causal_ok: Optional[bool] = None
+            else:
                 causal_ok = float(arms_out[cand]["non_abs_ans_f1"]) > float(mem_off_f1) + 0.05
+            # P1-10: Gate LoCoMo Cat-5 / abstention trap leakage when abstention items are present.
+            has_abs_cat = int(arms_out[cand]["abs_only_n"]) > 0
+            cat5_trap_ok = (int(arms_out[cand]["trap_leak_count"]) == 0) if has_abs_cat else True
+            cat5_recall_ok = (
+                (arms_out[cand]["abstain_recall"] is not None and float(arms_out[cand]["abstain_recall"]) >= 0.80)
+                if has_abs_cat
+                else True
+            )
             passed = bool(
                 n_ok
+                and clusters_ok
+                and cohort_complete
+                and evidence_ok
+                and equiv_ok
                 and f1_ci_lo >= -0.02
                 and hit_ci_lo >= -0.02
                 and fa_ci_hi <= 0.02
-                and causal_ok
+                and (causal_ok is True)
+                and cat5_trap_ok
+                and cat5_recall_ok
             )
             verdicts[cand] = {
                 "passed_strict_promotion": passed,
-                "n_paired": int(pv["non_abs_ans_f1"]["n_paired"]),
+                "n_paired": int(f1_b["n_paired"]),
+                "n_clusters": n_clusters,
                 "checks": {
                     "n_ge_200": n_ok,
+                    "sufficient_clusters": clusters_ok,
+                    "cohort_complete": cohort_complete,
+                    "nonempty_evidence_rate_ok": evidence_ok,
+                    "startup_equiv_gate_ok": equiv_status,
                     "ans_f1_ci95_lo_ge_neg_0_02": f1_ci_lo >= -0.02,
                     "contains_gold_ci95_lo_ge_neg_0_02": hit_ci_lo >= -0.02,
                     "false_abstain_ci95_hi_le_0_02": fa_ci_hi <= 0.02,
-                    "causal_lift_over_mem_off": causal_ok,
+                    "causal_lift_over_mem_off": "unavailable" if causal_ok is None else causal_ok,
+                    "adversarial_trap_zero_leaks": cat5_trap_ok,
+                    "abstention_recall_ge_0_80": cat5_recall_ok,
                 },
             }
         out["strict_promotion"] = verdicts
@@ -882,14 +1098,20 @@ def compare_external_traces(
     n_boot: int = 10000,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Cross-adapter paired stratified 10k bootstrap + McNemar over two external trace JSONLs."""
+    """Cross-adapter paired cluster/stratified 10k bootstrap + McNemar over two external trace JSONLs.
+
+    P1-11: Fails closed on duplicate QIDs or mismatched question/gold/packed-evidence fingerprints.
+    """
     def _load(p: Path) -> Dict[str, Dict[str, Any]]:
         res: Dict[str, Dict[str, Any]] = {}
         for ln in p.read_text(encoding="utf-8").splitlines():
             if not ln.strip():
                 continue
             r = json.loads(ln)
-            res[str(r["question_id"])] = r
+            qid = str(r["question_id"])
+            if qid in res:
+                raise ValueError(f"Duplicate question_id={qid!r} in {p}")
+            res[qid] = r
         return res
 
     ma = _load(traces_a_path)
@@ -897,15 +1119,30 @@ def compare_external_traces(
     common = sorted(set(ma.keys()) & set(mb.keys()))
     merged: List[Dict[str, Any]] = []
     for qid in common:
-        aa = (ma[qid].get("arms") or {}).get(arm_a)
-        ab = (mb[qid].get("arms") or {}).get(arm_b)
+        ra, rb = ma[qid], mb[qid]
+        fpa = _row_identity_fingerprints(ra)
+        fpb = _row_identity_fingerprints(rb)
+        if fpa["question_sha256"] and fpb["question_sha256"] and fpa["question_sha256"] != fpb["question_sha256"]:
+            raise ValueError(f"Mismatched question text on qid={qid!r} between {traces_a_path} and {traces_b_path}")
+        if fpa["gold_sha256"] and fpb["gold_sha256"] and fpa["gold_sha256"] != fpb["gold_sha256"]:
+            raise ValueError(f"Mismatched gold_answer on qid={qid!r} between {traces_a_path} and {traces_b_path}")
+        if fpa["packed_doc_sha256"] and fpb["packed_doc_sha256"] and fpa["packed_doc_sha256"] != fpb["packed_doc_sha256"]:
+            raise ValueError(f"Mismatched packed evidence hash on qid={qid!r} between {traces_a_path} and {traces_b_path}")
+        if str(ra.get("question_type") or "") != str(rb.get("question_type") or ""):
+            raise ValueError(f"Mismatched question_type on qid={qid!r}")
+        if bool(ra.get("is_abstention", False)) != bool(rb.get("is_abstention", False)):
+            raise ValueError(f"Mismatched is_abstention on qid={qid!r}")
+
+        aa = (ra.get("arms") or {}).get(arm_a)
+        ab = (rb.get("arms") or {}).get(arm_b)
         if aa is None or ab is None:
             continue
         merged.append(
             {
                 "question_id": qid,
-                "question_type": ma[qid].get("question_type", "unknown"),
-                "is_abstention": bool(ma[qid].get("is_abstention", False)),
+                "sample_id": ra.get("sample_id") or rb.get("sample_id"),
+                "question_type": ra.get("question_type", "unknown"),
+                "is_abstention": bool(ra.get("is_abstention", False)),
                 "arms": {"__a__": aa, "__b__": ab},
             }
         )
@@ -915,26 +1152,26 @@ def compare_external_traces(
         "traces_b": str(traces_b_path),
         "arm_b": arm_b,
         "n_paired": len(merged),
-        "non_abs_ans_f1": compute_stratified_paired_bootstrap(
+        "non_abs_ans_f1": compute_clustered_paired_bootstrap(
             merged, "__a__", "__b__", "ans_f1", n_boot=n_boot, seed=seed, filter_abstention=False
         ),
         "non_abs_contains_gold": {
-            **compute_stratified_paired_bootstrap(
+            **compute_clustered_paired_bootstrap(
                 merged, "__a__", "__b__", "contains_gold", n_boot=n_boot, seed=seed, filter_abstention=False
             ),
             **_paired_binary_mcnemar(merged, "__a__", "__b__", "contains_gold", filter_abstention=False),
         },
         "non_abs_em": {
-            **compute_stratified_paired_bootstrap(
+            **compute_clustered_paired_bootstrap(
                 merged, "__a__", "__b__", "em", n_boot=n_boot, seed=seed, filter_abstention=False
             ),
             **_paired_binary_mcnemar(merged, "__a__", "__b__", "em", filter_abstention=False),
         },
-        "false_abstain": compute_stratified_paired_bootstrap(
+        "false_abstain": compute_clustered_paired_bootstrap(
             merged, "__a__", "__b__", "false_abstain", n_boot=n_boot, seed=seed, filter_abstention=False
         ),
         "abstain_recall": {
-            **compute_stratified_paired_bootstrap(
+            **compute_clustered_paired_bootstrap(
                 merged, "__a__", "__b__", "abstain_recall", n_boot=n_boot, seed=seed, filter_abstention=True
             ),
             **_paired_binary_mcnemar(merged, "__a__", "__b__", "abstain_recall", filter_abstention=True),
@@ -972,6 +1209,7 @@ def run_external_eval(args: argparse.Namespace) -> Dict[str, Any]:
         MongrelKvController,
         extract_doc_kv_pages_from_ids,
         greedy_generate_with_mongrel_kv,
+        verify_startup_concat_kv_equivalence,
     )
 
     manifest_path = Path(args.manifest)
@@ -982,6 +1220,18 @@ def run_external_eval(args: argparse.Namespace) -> Dict[str, Any]:
     items = [json.loads(ln) for ln in manifest_bytes.decode("utf-8").splitlines() if ln.strip()]
     if int(args.max_examples) > 0:
         items = items[: int(args.max_examples)]
+
+    # P1-11: Fail closed on duplicate question_ids in the manifest before evaluation!
+    seen_manifest_qids: Set[str] = set()
+    for it in items:
+        mqid = str(it.get("question_id") or "").strip()
+        if not mqid:
+            raise ValueError("Manifest row missing non-empty question_id")
+        if mqid in seen_manifest_qids:
+            raise ValueError(f"Duplicate question_id={mqid!r} in manifest {manifest_path}")
+        seen_manifest_qids.add(mqid)
+    if int(args.max_doc_tokens) <= 0 or int(args.max_new_tokens) <= 0 or int(args.top_k) <= 0:
+        raise ValueError("--max-doc-tokens, --max-new-tokens, and --top-k must all be > 0")
 
     arms = _parse_external_arms(args.arms)
     out_dir = Path(args.output_dir)
@@ -1056,6 +1306,28 @@ def run_external_eval(args: argparse.Namespace) -> Dict[str, Any]:
     )
     controller.install()
 
+    # P1-12 / P1-2: Mandatory startup `full_0_23` long-context + 8-step cached-decode equivalence gate
+    # before running any MongrelKV arm. Explicitly marks `startup_equiv_passed = False` when skipped
+    # so `--skip-startup-equiv-gate` can NEVER pass `--strict-promotion`!
+    startup_equiv_report: Optional[Dict[str, Any]] = None
+    startup_equiv_passed: Optional[bool] = None
+    if any(a.startswith("mongrel_kv_") for a in arms):
+        if bool(getattr(args, "skip_startup_equiv_gate", False)):
+            startup_equiv_passed = False
+        else:
+            startup_equiv_report = verify_startup_concat_kv_equivalence(
+                base_model,
+                controller,
+                tokenizer,
+                str(device),
+                scope_layers=SCOPE_LAYERS["full_0_23"],
+                quant_scope_layers=SCOPE_LAYERS["fa_5_11_17_23"],
+                quant_layer_bits={5: 4, 11: 4, 17: 4, 23: 8},
+                decode_steps=8,
+                require_cached_decode=True,
+            )
+            startup_equiv_passed = True
+
     dense_embed_fn = (
         build_dense_batch_embedder(args.retriever_dir, device) if args.retriever_dir else None
     )
@@ -1077,7 +1349,9 @@ def run_external_eval(args: argparse.Namespace) -> Dict[str, Any]:
             arms,
             n_boot=int(args.n_boot) if final else min(1000, int(args.n_boot)),
             seed=int(args.seed),
-            strict_promotion=bool(args.strict_promotion),
+            strict_promotion=(bool(args.strict_promotion) and final),
+            total_manifest_items=len(items),
+            startup_equiv_passed=startup_equiv_passed,
         )
         rep = {
             "benchmark": items[0].get("benchmark", "external") if items else "external",
@@ -1086,6 +1360,7 @@ def run_external_eval(args: argparse.Namespace) -> Dict[str, Any]:
             "run_config": run_cfg,
             "manifest_path": str(manifest_path),
             "manifest_sha256": manifest_sha,
+            "startup_equiv_report": startup_equiv_report,
             "arms_requested": list(arms),
             "elapsed_s": round(time.time() - t_start, 1),
             "summary": summary,
@@ -1237,9 +1512,14 @@ def run_external_eval(args: argparse.Namespace) -> Dict[str, Any]:
                 "run_config_sha256": run_cfg_sha,
                 "benchmark": item.get("benchmark", "external"),
                 "question_id": qid,
+                "sample_id": item.get("sample_id") or (item.get("metadata") or {}).get("sample_id"),
                 "question_type": q_type,
                 "question": q_txt,
+                "question_sha256": hashlib.sha256(q_txt.encode("utf-8")).hexdigest(),
                 "gold_answer": gold_ans,
+                "gold_sha256": hashlib.sha256(gold_ans.encode("utf-8")).hexdigest(),
+                "packed_doc_sha256": hashlib.sha256(doc_txt.encode("utf-8")).hexdigest(),
+                "empty_retrieval": bool(empty_ret),
                 "is_abstention": is_abs,
                 "doc_tokens": d_len,
                 "has_gold_context_labels": has_gold_labels,
@@ -1290,6 +1570,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--checkpoint-every", type=int, default=25)
     p.add_argument("--n-boot", type=int, default=10000)
     p.add_argument("--strict-promotion", action="store_true", default=False)
+    p.add_argument("--skip-startup-equiv-gate", action="store_true", default=False, help="Skip full_0_23 startup equivalence check (unit mocks only)")
     p.add_argument("--bf16", action="store_true", default=False)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--no-resume", action="store_true", default=False)

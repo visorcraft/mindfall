@@ -84,19 +84,38 @@ DEFAULT_EVAL_CONDITIONS: Tuple[str, ...] = (
 )
 
 
+VALID_KV_SCALE_MODES: Tuple[str, ...] = ("amax", "l2_norm")
+
+
 def quantize_dequantize_kv(
     tensor: torch.Tensor,
     bits: int,
     group_size: int = 32,
+    *,
+    scale_mode: str = "amax",
 ) -> torch.Tensor:
     """Per-group symmetric FAKE quantization for K/V tensors (bits in {4, 8, 16}).
 
-    Matches canonical `MongrelKV` v1 wire codec (`export_mongrel_kv_golden.py` /
-    `src/memory_page.rs`) bit-for-bit:
+    Matches canonical `MongrelKV` v1/v2 wire codec (`export_mongrel_kv_golden.py` /
+    `src/memory_page.rs`) bit-for-bit when `scale_mode="amax"` (default):
     - `bits=16`: round-to-nearest-even BF16 precision.
     - `bits in {4, 8}`: FP16-rounded per-group scale (`amax / qmax`, fallback `1.0`),
       clamped to `[-127, 127]` (INT8) or `[-8, 7]` (INT4), ties-to-even rounding.
+
+    Optional zero-wire encode-time L2-norm-matched scale (`scale_mode="l2_norm"`,
+    Fermion-KV Finding 2): quantizes codes `q` on the identical `amax/qmax` grid, then
+    replaces the stored per-group FP16 scale with `s'_g = ||x_g||_2 / ||q_g||_2`.
+    Zero extra bytes, zero wire-format change, zero decoder change.
+
+    NOTE (Review #4 empirical stress-test): Use `"l2_norm"` ONLY on rotated/isotropic V
+    or 2–3 bit Lloyd-Max; un-rotated outlier `int4_g32` groups remain best on `"amax"`.
+    Least-squares `"proj"` (`<x,q>/||q||^2`) is intentionally excluded because on uniform
+    `int4_g32` (`[-8, 7]`) it re-introduces shrinkage and inflates peak outlier error ~300x.
     """
+    if scale_mode not in VALID_KV_SCALE_MODES:
+        raise ValueError(
+            f"Unsupported scale_mode={scale_mode!r}; expected one of {VALID_KV_SCALE_MODES}"
+        )
     orig_dtype = tensor.dtype
     if bits == 16:
         return tensor.to(torch.bfloat16).to(orig_dtype)
@@ -120,7 +139,21 @@ def quantize_dequantize_kv(
     eff_scales = torch.where(scales_f16 > 0.0, scales_f16, torch.ones_like(scales_f16))
     # torch.round uses round-half-to-even, matching np.rint and Rust round_ties_even.
     q = torch.round(xg / eff_scales).clamp(qmin, qmax)
-    dq = (q * eff_scales).view_as(x_pad)
+    decode_scales = eff_scales
+    if scale_mode == "l2_norm":
+        q_norm_sq = (q * q).sum(dim=-1, keepdim=True)
+        x_norm = torch.sqrt((xg * xg).sum(dim=-1, keepdim=True).clamp_min(0.0))
+        q_norm = torch.sqrt(q_norm_sq.clamp_min(0.0))
+        cand_s = torch.where(
+            (q_norm > 0.0) & (x_norm > 0.0),
+            x_norm / q_norm.clamp_min(1e-12),
+            eff_scales,
+        )
+        cand_f16 = cand_s.to(torch.float16).float()
+        decode_scales = torch.where(
+            torch.isfinite(cand_f16) & (cand_f16 > 0.0), cand_f16, eff_scales
+        )
+    dq = (q * decode_scales).view_as(x_pad)
     if pad > 0:
         dq = dq[..., :last]
     return dq.to(orig_dtype)
@@ -291,6 +324,7 @@ def quantize_pages_per_layer(
     layer_bits_override: Optional[Dict[int, LayerBitsSpec]] = None,
     group_size: int = 32,
     token_bits_spans: Optional[Sequence[Tuple[int, int, LayerBitsSpec]]] = None,
+    scale_mode: str = "amax",
 ) -> Dict[int, Tuple[torch.Tensor, torch.Tensor]]:
     """Quantize each scope layer's `(K, V)` pair using exact MongrelKV fake-quant.
 
@@ -306,8 +340,8 @@ def quantize_pages_per_layer(
         li_i = int(li)
         kb, vb = normalize_layer_kv_bits(ovr.get(li_i, default_bits))
         k_t, v_t = pages[li_i]
-        k_q = quantize_dequantize_kv(k_t, kb, group_size=group_size)
-        v_q = quantize_dequantize_kv(v_t, vb, group_size=group_size)
+        k_q = quantize_dequantize_kv(k_t, kb, group_size=group_size, scale_mode=scale_mode)
+        v_q = quantize_dequantize_kv(v_t, vb, group_size=group_size, scale_mode=scale_mode)
         if token_bits_spans:
             seq_len = int(k_t.shape[-2])
             k_q = k_q.clone()
@@ -322,16 +356,548 @@ def quantize_pages_per_layer(
                     continue
                 if any(b != skb for b in eff_k_bits[st:en]):
                     k_q[:, :, st:en, :] = quantize_dequantize_kv(
-                        k_t[:, :, st:en, :], skb, group_size=group_size
+                        k_t[:, :, st:en, :], skb, group_size=group_size, scale_mode=scale_mode
                     )
                     eff_k_bits[st:en] = [skb] * (en - st)
                 if any(b != svb for b in eff_v_bits[st:en]):
                     v_q[:, :, st:en, :] = quantize_dequantize_kv(
-                        v_t[:, :, st:en, :], svb, group_size=group_size
+                        v_t[:, :, st:en, :], svb, group_size=group_size, scale_mode=scale_mode
                     )
                     eff_v_bits[st:en] = [svb] * (en - st)
         out[li_i] = (k_q, v_q)
     return out
+
+
+# ======================================================================
+# Fermion-KV / OSCAR Zero-Wire Research Helpers (Stage 0/1, Pure Weights)
+# ======================================================================
+
+
+def compute_two_pass_centered_stats(
+    tensor: torch.Tensor,
+    *,
+    dim: int = -2,
+    fp16_mean: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Two-pass centered `(mean, variance)` avoiding catastrophic cancellation (`Fermion-KV` invariant).
+
+    Computes `mu = mean(x)` (optionally rounded to FP16 so downstream residual absorbs FP16 mean
+    rounding error), then computes `var = mean((x - mu)^2)` in FP32. Guaranteed non-negative.
+    """
+    x_f = tensor.float()
+    if not bool(torch.isfinite(x_f).all()):
+        raise ValueError("compute_two_pass_centered_stats received non-finite tensor values")
+    mu_raw = x_f.mean(dim=dim, keepdim=True)
+    mu = mu_raw.to(torch.float16).float() if fp16_mean else mu_raw
+    diff = x_f - mu
+    var = (diff * diff).mean(dim=dim, keepdim=True).clamp_min(0.0)
+    return mu, var
+
+
+def _analyze_kv_tensor_whitening(
+    tensor: torch.Tensor,
+    *,
+    block_sizes: Sequence[int] = (16, 64, 128),
+    chunk_spans: Optional[Sequence[Tuple[int, int]]] = None,
+    eps: float = 1e-12,
+) -> Dict[str, Any]:
+    """Stage 0 diagnostic on `[B, H, T, D]` tensor: DC energy, channel-sigma skew, Cauchy-Schwarz factor."""
+    if tensor.ndim != 4:
+        raise ValueError(f"Expected 4D [B, H, T, D] KV tensor, got shape {tuple(tensor.shape)}")
+    t_len = int(tensor.shape[-2])
+    hdim = int(tensor.shape[-1])
+    if t_len == 0 or hdim == 0:
+        raise ValueError(f"Empty KV tensor shape {tuple(tensor.shape)}")
+
+    # Full-sequence per-head channel standard deviations via two-pass centered variance
+    _mu_full, var_full = compute_two_pass_centered_stats(tensor, dim=-2, fp16_mean=True)
+    std_full = torch.sqrt(var_full.squeeze(-2).clamp_min(0.0))  # [B, H, D]
+    cs_factors: List[float] = []
+    skew_ratios: List[float] = []
+    for bi in range(int(std_full.shape[0])):
+        for hi in range(int(std_full.shape[1])):
+            sv = std_full[bi, hi]
+            sum_sq = float((sv * sv).sum().item())
+            sum_s = float(sv.sum().item())
+            if sum_sq > eps:
+                cs_factors.append((sum_s * sum_s) / (float(hdim) * sum_sq))
+            else:
+                cs_factors.append(1.0)
+            med = float(torch.median(sv).item())
+            mx = float(sv.max().item())
+            skew_ratios.append(mx / max(med, eps))
+
+    dc_by_block: Dict[str, float] = {}
+    for bsz in block_sizes:
+        b = max(1, int(bsz))
+        dc_vals: List[float] = []
+        for st in range(0, t_len, b):
+            en = min(t_len, st + b)
+            if en <= st:
+                continue
+            blk = tensor[:, :, st:en, :]
+            mu_b, var_b = compute_two_pass_centered_stats(blk, dim=-2, fp16_mean=True)
+            dc_e = float((mu_b * mu_b).sum().item())
+            ac_e = float(var_b.sum().item())
+            tot_e = dc_e + ac_e
+            dc_vals.append(dc_e / tot_e if tot_e > eps else 0.0)
+        dc_by_block[f"B{b}"] = round(sum(dc_vals) / max(1, len(dc_vals)), 6)
+
+    if chunk_spans:
+        ch_dc: List[float] = []
+        for raw_st, raw_en in chunk_spans:
+            st = max(0, min(t_len, int(raw_st)))
+            en = max(st, min(t_len, int(raw_en)))
+            if en <= st:
+                continue
+            blk = tensor[:, :, st:en, :]
+            mu_b, var_b = compute_two_pass_centered_stats(blk, dim=-2, fp16_mean=True)
+            dc_e = float((mu_b * mu_b).sum().item())
+            ac_e = float(var_b.sum().item())
+            tot_e = dc_e + ac_e
+            ch_dc.append(dc_e / tot_e if tot_e > eps else 0.0)
+        if ch_dc:
+            dc_by_block["chunk_aligned"] = round(sum(ch_dc) / float(len(ch_dc)), 6)
+
+    mean_cs = round(sum(cs_factors) / max(1, len(cs_factors)), 6)
+    min_cs = round(min(cs_factors) if cs_factors else 1.0, 6)
+    max_skew = round(max(skew_ratios) if skew_ratios else 1.0, 4)
+    mean_skew = round(sum(skew_ratios) / max(1, len(skew_ratios)), 4)
+    max_dc = max(dc_by_block.values()) if dc_by_block else 0.0
+    return {
+        "head_dim": hdim,
+        "seq_len": t_len,
+        "dc_energy_fraction_by_block": dc_by_block,
+        "max_dc_energy_fraction": round(max_dc, 6),
+        "channel_sigma_skew_mean": mean_skew,
+        "channel_sigma_skew_max": max_skew,
+        "cauchy_schwarz_factor_mean": mean_cs,
+        "cauchy_schwarz_factor_min": min_cs,
+        "recommend_dynamic_whitening": bool(max_dc >= 0.10 or mean_cs <= 0.90),
+    }
+
+
+def compute_kv_channel_whitening_diagnostics(
+    pages: Mapping[int, Tuple[torch.Tensor, torch.Tensor]],
+    *,
+    block_sizes: Sequence[int] = (16, 64, 128),
+    chunk_spans: Optional[Sequence[Tuple[int, int]]] = None,
+    rotary_dim_indices: Optional[Sequence[int]] = None,
+) -> Dict[str, Any]:
+    """Stage 0 Fermion-KV diagnostic across owning KV layers (`K`, `V`, optional `K_rotary`/`K_nope`)."""
+    layers_out: Dict[str, Any] = {}
+    any_rec_k = False
+    any_rec_v = False
+    for li, (k_t, v_t) in sorted(pages.items()):
+        entry: Dict[str, Any] = {
+            "K": _analyze_kv_tensor_whitening(k_t, block_sizes=block_sizes, chunk_spans=chunk_spans),
+            "V": _analyze_kv_tensor_whitening(v_t, block_sizes=block_sizes, chunk_spans=chunk_spans),
+        }
+        if rotary_dim_indices is not None:
+            d_k = int(k_t.shape[-1])
+            rot_set = sorted({int(i) for i in rotary_dim_indices if 0 <= int(i) < d_k})
+            nope_set = [i for i in range(d_k) if i not in set(rot_set)]
+            if rot_set:
+                rot_idx = torch.tensor(rot_set, dtype=torch.long, device=k_t.device)
+                entry["K_rotary"] = _analyze_kv_tensor_whitening(
+                    k_t.index_select(-1, rot_idx), block_sizes=block_sizes, chunk_spans=chunk_spans
+                )
+            if nope_set:
+                nope_idx = torch.tensor(nope_set, dtype=torch.long, device=k_t.device)
+                entry["K_nope"] = _analyze_kv_tensor_whitening(
+                    k_t.index_select(-1, nope_idx), block_sizes=block_sizes, chunk_spans=chunk_spans
+                )
+        any_rec_k = any_rec_k or bool(entry["K"]["recommend_dynamic_whitening"])
+        any_rec_v = any_rec_v or bool(entry["V"]["recommend_dynamic_whitening"])
+        layers_out[str(int(li))] = entry
+    return {
+        "layers": layers_out,
+        "any_layer_recommends_dynamic_whitening_K": any_rec_k,
+        "any_layer_recommends_dynamic_whitening_V": any_rec_v,
+    }
+
+
+def _orthonormal_hadamard_block_matrix(dim: int, *, device: Any = None) -> torch.Tensor:
+    """Build exact orthonormal FP64 Walsh-Hadamard (or power-of-two block-diagonal) matrix of size `dim`."""
+    d = int(dim)
+    if d <= 0:
+        raise ValueError(f"dim must be >= 1, got {dim!r}")
+
+    def _pow2_had(n: int) -> torch.Tensor:
+        h = torch.ones((1, 1), dtype=torch.float64, device=device)
+        while int(h.shape[0]) < n:
+            h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+        return h / math.sqrt(float(n))
+
+    if (d & (d - 1)) == 0:
+        return _pow2_had(d)
+
+    # Exact block-diagonal orthogonal power-of-two decomposition (e.g. 192 = 128 + 64, 384 = 256 + 128).
+    blocks: List[torch.Tensor] = []
+    rem = d
+    while rem > 0:
+        p = 1 << (rem.bit_length() - 1)
+        blocks.append(_pow2_had(p))
+        rem -= p
+    return torch.block_diag(*blocks)
+
+
+def bit_reversal_permutation(dim: int) -> List[int]:
+    """Bit-reversal column permutation `P_br` balancing spectral energy across contiguous quant groups."""
+    d = int(dim)
+    if d <= 0:
+        raise ValueError(f"dim must be >= 1, got {dim!r}")
+    if (d & (d - 1)) == 0:
+        bits = d.bit_length() - 1
+        if bits == 0:
+            return [0]
+        return [int(f"{i:0{bits}b}"[::-1], 2) for i in range(d)]
+    # Block-wise bit reversal for non-power-of-two dimensions (exact bijection over 0..d-1).
+    perm: List[int] = []
+    offset = 0
+    rem = d
+    while rem > 0:
+        p = 1 << (rem.bit_length() - 1)
+        bits = p.bit_length() - 1
+        sub = [offset] if bits == 0 else [offset + int(f"{i:0{bits}b}"[::-1], 2) for i in range(p)]
+        perm.extend(sub)
+        offset += p
+        rem -= p
+    return perm
+
+
+def compute_cauchy_schwarz_channel_scales(
+    sigma: torch.Tensor,
+    sensitivity_weights: Optional[torch.Tensor] = None,
+    *,
+    min_scale: float = 0.25,
+    max_scale: float = 4.0,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """Closed-form Cauchy-Schwarz optimal diagonal whitening scales `s_j* proportional to sigma_j^(1/2) * w_j^(-1/4)`.
+
+    Normalizes to unit geometric mean and clamps to `[min_scale, max_scale]` to preserve
+    layer activation scale and prevent GGUF weight quantization blow-up.
+    """
+    if not math.isfinite(min_scale) or not math.isfinite(max_scale) or min_scale <= 0.0 or max_scale < min_scale:
+        raise ValueError(f"Invalid scale clamp bounds [{min_scale}, {max_scale}]")
+    sig_raw = sigma.detach().to(torch.float64)
+    if sig_raw.ndim != 1 or int(sig_raw.numel()) == 0:
+        raise ValueError(f"sigma must be a non-empty 1D tensor, got shape {tuple(sig_raw.shape)}")
+    if not bool(torch.isfinite(sig_raw).all()) or float(sig_raw.min().item()) < 0.0:
+        raise ValueError("sigma must be finite and non-negative")
+    sig = sig_raw.clamp_min(float(eps))
+    raw = torch.sqrt(sig)
+    if sensitivity_weights is not None:
+        w_raw = sensitivity_weights.detach().to(device=sig.device, dtype=torch.float64)
+        if tuple(w_raw.shape) != tuple(sig.shape):
+            raise ValueError(f"sensitivity_weights shape {tuple(w_raw.shape)} != sigma shape {tuple(sig.shape)}")
+        if not bool(torch.isfinite(w_raw).all()) or float(w_raw.min().item()) < 0.0:
+            raise ValueError("sensitivity_weights must be finite and non-negative")
+        w = w_raw.clamp_min(float(eps))
+        raw = raw * torch.pow(w, -0.25)
+    geom = torch.exp(torch.log(raw).mean())
+    scales = (raw / geom.clamp_min(float(eps))).clamp(float(min_scale), float(max_scale))
+    return scales.to(torch.float32)
+
+
+def compute_oscar_value_rotation(
+    values: torch.Tensor,
+    *,
+    sample_weights: Optional[torch.Tensor] = None,
+    is_covariance: bool = False,
+    eps: float = 1e-8,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """Compute OSCAR (`arXiv:2605.17757`) orthogonal Value rotation `R_V = U_S @ H_Had @ P_br`.
+
+    Given either calibration Value activations `values` (`[..., D]`, optionally weighted by
+    attention energy `sample_weights` `[...]`) or a precomputed symmetric PSD covariance
+    matrix `C_S` (`[D, D]`, `is_covariance=True`):
+      1. Eigendecompose `C_S = U_S Lambda U_S^T` in FP64 (eigenvalues sorted descending),
+      2. Compose with orthonormal Walsh-Hadamard `H_Had` and bit-reversal permutation `P_br`,
+      3. Return exact orthonormal `R_V` (`[D, D]`, FP32) and spectral diagnostics.
+    """
+    x = values.detach().to(torch.float64)
+    if not bool(torch.isfinite(x).all()):
+        raise ValueError("compute_oscar_value_rotation received non-finite values")
+    if is_covariance:
+        if x.ndim != 2 or int(x.shape[0]) != int(x.shape[1]) or int(x.shape[0]) == 0:
+            raise ValueError(f"Expected non-empty square [D, D] covariance matrix, got {tuple(x.shape)}")
+        cov = 0.5 * (x + x.transpose(0, 1))
+        d = int(cov.shape[0])
+    else:
+        if x.ndim < 2 or int(x.shape[-1]) == 0:
+            raise ValueError(f"Expected activations of shape [..., D], got {tuple(x.shape)}")
+        d = int(x.shape[-1])
+        flat = x.reshape(-1, d)
+        if int(flat.shape[0]) == 0:
+            raise ValueError("Empty activation batch for compute_oscar_value_rotation")
+        if sample_weights is not None:
+            w = sample_weights.detach().to(device=flat.device, dtype=torch.float64).reshape(-1)
+            if int(w.shape[0]) != int(flat.shape[0]):
+                raise ValueError(f"sample_weights count {int(w.shape[0])} != samples {int(flat.shape[0])}")
+            if not bool(torch.isfinite(w).all()) or float(w.min().item()) < 0.0:
+                raise ValueError("sample_weights must be finite and non-negative")
+            w_sum = float(w.sum().item())
+            if w_sum <= float(eps):
+                raise ValueError("sample_weights sum must be > 0")
+            cov = (flat.transpose(0, 1) * w.unsqueeze(0)) @ flat / w_sum
+        else:
+            cov = (flat.transpose(0, 1) @ flat) / float(flat.shape[0])
+        cov = 0.5 * (cov + cov.transpose(0, 1))
+
+    evals, evecs = torch.linalg.eigh(cov)
+    order = torch.argsort(evals, descending=True)
+    evals_desc = evals[order].clamp_min(0.0)
+    u_s = evecs[:, order]
+
+    h_mat = _orthonormal_hadamard_block_matrix(d, device=u_s.device)
+    p_br = torch.tensor(bit_reversal_permutation(d), dtype=torch.long, device=u_s.device)
+    r_v64 = (u_s @ h_mat).index_select(1, p_br)
+    eye = torch.eye(d, dtype=torch.float64, device=u_s.device)
+    orth_err = float((r_v64.transpose(0, 1) @ r_v64 - eye).abs().max().item())
+    if orth_err > 1e-5:
+        raise RuntimeError(f"OSCAR rotation orthogonality check failed: max_err={orth_err}")
+
+    tot_e = float(evals_desc.sum().item())
+    top1_frac = float(evals_desc[0].item()) / max(tot_e, float(eps))
+    cond_ratio = float(evals_desc[0].item()) / max(float(evals_desc[-1].item()), float(eps))
+    return r_v64.to(torch.float32), {
+        "head_dim": float(d),
+        "orthogonality_err": orth_err,
+        "top1_energy_frac": round(top1_frac, 6),
+        "eigen_cond_ratio": round(cond_ratio, 4),
+    }
+
+
+def fit_oscar_scales_and_value_rotation(
+    values: torch.Tensor,
+    *,
+    sensitivity_weights: Optional[torch.Tensor] = None,
+    sample_weights: Optional[torch.Tensor] = None,
+    use_channel_scales: bool = True,
+    min_scale: float = 0.25,
+    max_scale: float = 4.0,
+    eps: float = 1e-8,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], Dict[str, Any]]:
+    """Jointly fit Cauchy-Schwarz diagonal whitening `s_j*` and OSCAR `R_V` on scaled `v / s`.
+
+    Because `fold_oscar_value_rotation_into_vo_weights` applies `M_h = R_h^T @ S_h^{-1}`
+    (scaling BEFORE rotating), fitting `R_V` on `values / s_j*` ensures `U_S` diagonalizes
+    the post-scaling covariance and `H_Had @ P_br` disperses `S`-scaled `W_O` columns evenly
+    across every 32-weight GGUF block (Cascade 3 `-47%` both-Q4 error).
+    """
+    x = values.detach().float()
+    if x.ndim < 2 or int(x.shape[-1]) == 0:
+        raise ValueError(f"Expected activations of shape [..., D], got {tuple(x.shape)}")
+    if not bool(torch.isfinite(x).all()):
+        raise ValueError("fit_oscar_scales_and_value_rotation received non-finite values")
+    d = int(x.shape[-1])
+    flat = x.reshape(-1, d)
+    scales: Optional[torch.Tensor] = None
+    rot_input = flat
+    if use_channel_scales:
+        _mu, var = compute_two_pass_centered_stats(flat.unsqueeze(0).unsqueeze(0), dim=-2, fp16_mean=False)
+        sig = torch.sqrt(var.reshape(d) + float(eps))
+        scales = compute_cauchy_schwarz_channel_scales(
+            sig,
+            sensitivity_weights=sensitivity_weights,
+            min_scale=min_scale,
+            max_scale=max_scale,
+            eps=eps,
+        )
+        rot_input = flat / scales.to(device=flat.device, dtype=flat.dtype).unsqueeze(0)
+    rv, meta = compute_oscar_value_rotation(rot_input, sample_weights=sample_weights, eps=eps)
+    meta_out: Dict[str, Any] = dict(meta)
+    meta_out["used_channel_scales"] = bool(use_channel_scales)
+    meta_out["fitted_on_scaled_values"] = bool(use_channel_scales)
+    return rv, scales, meta_out
+
+
+def fold_oscar_value_rotation_into_vo_weights(
+    v_proj: nn.Module,
+    o_proj: Union[nn.Module, Sequence[nn.Module]],
+    rotations_per_kv_head: Sequence[torch.Tensor],
+    *,
+    num_attention_heads: int,
+    num_key_value_heads: int,
+    channel_scales_per_kv_head: Optional[Sequence[torch.Tensor]] = None,
+    consumer_o_projs: Optional[Sequence[nn.Module]] = None,
+    k_proj: Optional[nn.Module] = None,
+    q_proj: Optional[nn.Module] = None,
+    has_output_gate: Optional[bool] = None,
+    v_norm: Optional[nn.Module] = None,
+) -> Dict[str, Any]:
+    """Zero-FLOP Pure-Weights Lever #2: fold per-KV-head OSCAR `R_V` (+ optional diagonal `s_j*`)
+    into untied `v_proj` and all consumer `o_proj` weights with exact BF16/FP32 invariance.
+
+    For each KV head `h` with orthogonal `R_h` and optional positive diagonal `S_h = diag(s_h)`:
+      - `M_h = R_h^T @ S_h^{-1}`, `M_h^{-1} = S_h @ R_h`
+      - `v_proj` block `h`: `W'_{V,h} = M_h @ W_{V,h}` (and `b'_{V,h} = M_h @ b_{V,h}`)
+      - Every consumer `o_proj` block `g` (e.g. Bolt KV-sharing `L23 -> [23, 29, 35, 41]`):
+        `W'_{O,g} = W_{O,g} @ M_h^{-1}`
+
+    NOTE: When combining `channel_scales_per_kv_head` with `rotations_per_kv_head`, fit `R_h`
+    on scaled activations `v / s_h` (e.g. via `fit_oscar_scales_and_value_rotation`).
+    Fails closed before mutating ANY weights on:
+      - tied `v_proj is k_proj` or unmerged LoRA adapters,
+      - per-channel gated attention (`has_output_gate=True` or Qwen4 `q_proj.out_features == 2*n_q*head_dim`)
+        whenever `R_h` is non-diagonal (`R_V diag(sigmoid(g)) R_V^T != diag(sigmoid(g))`),
+      - `LayerNorm`/biased/non-uniform affine `v_norm`, or non-uniform `channel_scales` across `v_norm`.
+    """
+    o_proj_list: List[nn.Module] = []
+    seen_o: Set[int] = set()
+    raw_o_list: List[nn.Module] = (
+        list(o_proj) if isinstance(o_proj, (list, tuple)) else [o_proj]
+    )
+    if consumer_o_projs is not None:
+        raw_o_list.extend(consumer_o_projs)
+    for op in raw_o_list:
+        if id(op) not in seen_o:
+            seen_o.add(id(op))
+            o_proj_list.append(op)
+    if not o_proj_list:
+        raise ValueError("fold_oscar_value_rotation_into_vo_weights requires at least one o_proj")
+
+    if k_proj is not None and v_proj is k_proj:
+        raise ValueError("Cannot fold Value rotation into tied v_proj is k_proj layer")
+    if hasattr(v_proj, "lora_A") or any(hasattr(op, "lora_A") for op in o_proj_list):
+        raise ValueError("Refusing to fold Value rotation into unmerged LoRA-wrapped v_proj/o_proj; merge adapters first")
+    if v_norm is not None and not isinstance(v_norm, nn.Identity):
+        if isinstance(v_norm, nn.LayerNorm) or getattr(v_norm, "bias", None) is not None:
+            raise ValueError(
+                "Refusing to fold orthogonal Value rotation across LayerNorm/biased v_norm "
+                "(mean subtraction/bias does not commute with general orthogonal R_V)"
+            )
+        vn_w = getattr(v_norm, "weight", None)
+        if isinstance(vn_w, torch.Tensor):
+            w_f = vn_w.detach().float()
+            if float((w_f - w_f.mean()).abs().max().item()) > 1e-6:
+                raise ValueError(
+                    "Refusing to fold orthogonal rotation across non-uniform affine v_norm.weight "
+                    "(would break v_norm commutativity)"
+                )
+        if channel_scales_per_kv_head is not None:
+            for h_idx, s_chk in enumerate(channel_scales_per_kv_head):
+                sf = s_chk.detach().float()
+                if float((sf - sf.mean()).abs().max().item()) > 1e-6:
+                    raise ValueError(
+                        f"Refusing to fold non-uniform channel_scales (KV head {h_idx}) across non-identity v_norm "
+                        f"(RMSNorm does not commute with non-uniform diagonal scaling)"
+                    )
+
+    n_q = int(num_attention_heads)
+    n_kv = int(num_key_value_heads)
+    if n_q <= 0 or n_kv <= 0 or (n_q % n_kv) != 0:
+        raise ValueError(f"Invalid GQA head counts: num_attention_heads={n_q}, num_key_value_heads={n_kv}")
+    if len(rotations_per_kv_head) != n_kv:
+        raise ValueError(
+            f"Expected {n_kv} per-KV-head rotation matrices, got {len(rotations_per_kv_head)}"
+        )
+    if channel_scales_per_kv_head is not None and len(channel_scales_per_kv_head) != n_kv:
+        raise ValueError(
+            f"Expected {n_kv} per-KV-head channel scale vectors, got {len(channel_scales_per_kv_head)}"
+        )
+
+    wv = v_proj.weight
+    if wv.ndim != 2 or int(wv.shape[0]) % n_kv != 0:
+        raise ValueError(f"v_proj.weight shape {tuple(wv.shape)} incompatible with n_kv={n_kv}")
+    head_dim = int(wv.shape[0]) // n_kv
+    for op_idx, op in enumerate(o_proj_list):
+        wo_chk = op.weight
+        if wo_chk.ndim != 2 or int(wo_chk.shape[1]) != n_q * head_dim:
+            raise ValueError(
+                f"consumer o_proj[{op_idx}].weight shape {tuple(wo_chk.shape)} != in_features={n_q * head_dim}"
+            )
+
+    # P0-2: Detect Qwen4 per-channel sigmoid output gate (`q_proj.out_features == 2 * n_q * head_dim`).
+    gated = bool(has_output_gate) if has_output_gate is not None else False
+    if q_proj is not None:
+        qp_w = getattr(q_proj, "weight", None)
+        if isinstance(qp_w, torch.Tensor) and int(qp_w.shape[0]) == 2 * n_q * head_dim:
+            gated = True
+    n_rep = n_q // n_kv
+
+    max_orth_err = 0.0
+    min_s_seen = 1.0
+    max_s_seen = 1.0
+    m_list: List[torch.Tensor] = []
+    minv_list: List[torch.Tensor] = []
+    eye = torch.eye(head_dim, dtype=torch.float64, device=wv.device)
+
+    for h in range(n_kv):
+        r_h = rotations_per_kv_head[h].detach().to(device=wv.device, dtype=torch.float64)
+        if tuple(r_h.shape) != (head_dim, head_dim):
+            raise ValueError(
+                f"Rotation matrix for KV head {h} has shape {tuple(r_h.shape)}, expected {(head_dim, head_dim)}"
+            )
+        if not bool(torch.isfinite(r_h).all()):
+            raise ValueError(f"Rotation matrix for KV head {h} contains non-finite values")
+        o_err = float((r_h.transpose(0, 1) @ r_h - eye).abs().max().item())
+        if o_err > 1e-4:
+            raise ValueError(f"Rotation matrix for KV head {h} is not orthogonal (max_err={o_err})")
+        if gated:
+            off_diag = float((r_h - torch.diag(torch.diag(r_h))).abs().max().item())
+            if off_diag > 1e-6:
+                raise ValueError(
+                    f"Refusing to fold non-diagonal orthogonal Value rotation (KV head {h}, max_off_diag={off_diag:.3e}) "
+                    "into per-channel gated attention (e.g. Qwen4 QSA sigmoid(gate) does not commute with R_V; "
+                    "use pure diagonal S or an offline KV-page storage codec instead)"
+                )
+        max_orth_err = max(max_orth_err, o_err)
+
+        if channel_scales_per_kv_head is not None:
+            s_h = channel_scales_per_kv_head[h].detach().to(device=wv.device, dtype=torch.float64)
+            if tuple(s_h.shape) != (head_dim,) or not bool(torch.isfinite(s_h).all()) or float(s_h.min().item()) <= 0.0:
+                raise ValueError(f"Invalid positive finite channel scales for KV head {h}")
+            min_s_seen = min(min_s_seen, float(s_h.min().item()))
+            max_s_seen = max(max_s_seen, float(s_h.max().item()))
+            m_h = r_h.transpose(0, 1) * (1.0 / s_h).unsqueeze(0)
+            minv_h = s_h.unsqueeze(1) * r_h
+        else:
+            m_h = r_h.transpose(0, 1)
+            minv_h = r_h
+        m_list.append(m_h)
+        minv_list.append(minv_h)
+
+    with torch.no_grad():
+        wv_64 = wv.data.to(torch.float64)
+        for h in range(n_kv):
+            st = h * head_dim
+            en = st + head_dim
+            wv_64[st:en, :] = m_list[h] @ wv_64[st:en, :]
+        wv.data.copy_(wv_64.to(wv.dtype))
+
+        bv = getattr(v_proj, "bias", None)
+        if isinstance(bv, torch.Tensor):
+            bv_64 = bv.data.to(torch.float64)
+            for h in range(n_kv):
+                st = h * head_dim
+                en = st + head_dim
+                bv_64[st:en] = m_list[h] @ bv_64[st:en]
+            bv.data.copy_(bv_64.to(bv.dtype))
+
+        for op in o_proj_list:
+            wo = op.weight
+            wo_64 = wo.data.to(torch.float64)
+            for g in range(n_q):
+                h = g // n_rep
+                st = g * head_dim
+                en = st + head_dim
+                wo_64[:, st:en] = wo_64[:, st:en] @ minv_list[h].to(wo_64.device)
+            wo.data.copy_(wo_64.to(wo.dtype))
+
+    return {
+        "num_kv_heads_folded": n_kv,
+        "num_q_heads_folded": n_q,
+        "num_consumer_o_projs_folded": len(o_proj_list),
+        "head_dim": head_dim,
+        "has_output_gate": gated,
+        "max_orthogonality_err": max_orth_err,
+        "used_channel_scales": channel_scales_per_kv_head is not None,
+        "min_channel_scale": round(min_s_seen, 6),
+        "max_channel_scale": round(max_s_seen, 6),
+    }
 
 
 def compute_asymmetric_kv_bytes_per_token(
@@ -3606,6 +4172,44 @@ def _permute_norm_weight_if_present(norm_mod: Any, perm: torch.Tensor, head_dim:
     return True
 
 
+def _permute_gated_q_proj_rows(
+    q_proj: nn.Module,
+    n_q_heads: int,
+    head_dim: int,
+    q_perm: Optional[torch.Tensor],
+    gate_perm: Optional[torch.Tensor],
+) -> None:
+    """Permute interleaved `[Q, gate]` rows of shape `[n_q_heads * 2 * head_dim, hidden]` (Qwen4 QSA).
+
+    Reshapes to `(n_q_heads, 2, head_dim, hidden)` so slice `[:, 0]` (`Q`) uses `q_perm`
+    and slice `[:, 1]` (`gate`, multiplying `attn_output` before `o_proj`) uses `gate_perm`.
+    """
+    w = q_proj.weight
+    expected_rows = n_q_heads * 2 * head_dim
+    if w.ndim != 2 or int(w.shape[0]) != expected_rows:
+        raise ValueError(
+            f"Gated q_proj weight shape {tuple(w.shape)} incompatible with (n_q={n_q_heads}, 2, head_dim={head_dim})"
+        )
+    w_view = w.view(n_q_heads, 2, head_dim, -1).clone()
+    if q_perm is not None:
+        pq = q_perm.to(device=w.device, dtype=torch.long)
+        w_view[:, 0, :, :] = w_view[:, 0, :, :].index_select(1, pq)
+    if gate_perm is not None:
+        pg = gate_perm.to(device=w.device, dtype=torch.long)
+        w_view[:, 1, :, :] = w_view[:, 1, :, :].index_select(1, pg)
+    w.copy_(w_view.reshape_as(w).contiguous())
+    b = getattr(q_proj, "bias", None)
+    if b is not None:
+        b_view = b.view(n_q_heads, 2, head_dim).clone()
+        if q_perm is not None:
+            pq = q_perm.to(device=b.device, dtype=torch.long)
+            b_view[:, 0, :] = b_view[:, 0, :].index_select(1, pq)
+        if gate_perm is not None:
+            pg = gate_perm.to(device=b.device, dtype=torch.long)
+            b_view[:, 1, :] = b_view[:, 1, :].index_select(1, pg)
+        b.copy_(b_view.reshape_as(b).contiguous())
+
+
 def apply_nope_group32_permutation_to_attention_group(
     *,
     donor_attn: nn.Module,
@@ -3624,6 +4228,11 @@ def apply_nope_group32_permutation_to_attention_group(
         `donor_attn.{k_proj,k_norm}` and every consumer's `{q_proj,q_norm}`.
       - `v_perm`: permutes `donor_attn.{v_proj,v_norm}` rows and every consumer's `o_proj`
         input columns (matching `(W_o P^T)(P y) == W_o y`).
+      - `P0-2` Qwen4 gated QSA support: when a consumer's `q_proj` packs interleaved `[Q, gate]`
+        (`q_proj.weight.shape[0] == 2 * o_proj.weight.shape[1]`), applies `k_perm` ONLY to
+        `Q` (`[:, 0]`) and `v_perm` ONLY to `gate` (`[:, 1]`).
+      - `P2-06` atomic preflight: validates EVERY donor and consumer module/shape/norm BEFORE
+        mutating a single weight tensor.
       - When `donor_attn` uses tied `k_eq_v` (`v_proj is None`, e.g. Bolt global layers),
         permuting `k_proj` automatically propagates `k_perm` to `v_norm` and every consumer's
         `o_proj` columns (and rejects any mismatched `v_perm != k_perm` fail-closed).
@@ -3671,21 +4280,77 @@ def apply_nope_group32_permutation_to_attention_group(
             # also permute v_norm (if weighted) and every consumer's o_proj input columns!
             v_perm_v = k_perm_v
 
+    # P2-06: Atomic preflight — validate EVERY donor and consumer weight/norm BEFORE any mutation!
+    def _check_proj(proj: Any, label: str, *, axis: int) -> torch.Tensor:
+        if proj is None or not hasattr(proj, "weight") or not isinstance(proj.weight, torch.Tensor):
+            raise ValueError(f"Missing linear weight on {label}")
+        if hasattr(proj, "lora_A"):
+            raise ValueError(f"Refusing to permute unmerged LoRA-wrapped {label}; merge adapters first")
+        w = proj.weight
+        if w.ndim != 2 or int(w.shape[axis]) <= 0 or int(w.shape[axis]) % hd != 0:
+            raise ValueError(f"{label} weight shape {tuple(w.shape)} incompatible with head_dim={hd}")
+        b = getattr(proj, "bias", None)
+        if b is not None and axis == 0 and (b.ndim != 1 or int(b.shape[0]) != int(w.shape[0])):
+            raise ValueError(f"{label} bias shape {tuple(b.shape)} incompatible with weight shape {tuple(w.shape)}")
+        return w
+
+    def _check_norm(norm_mod: Any, label: str) -> None:
+        if norm_mod is None or not hasattr(norm_mod, "weight") or norm_mod.weight is None:
+            return
+        w = norm_mod.weight
+        if w.ndim != 1 or int(w.shape[0]) != hd:
+            raise ValueError(f"{label} weight shape {tuple(w.shape)} != ({hd},)")
+
+    if k_perm_v is not None:
+        _check_proj(getattr(donor_attn, "k_proj", None), "donor_attn.k_proj", axis=0)
+        _check_norm(getattr(donor_attn, "k_norm", None), "donor_attn.k_norm")
+    if v_perm_v is not None:
+        if has_v_proj:
+            _check_proj(getattr(donor_attn, "v_proj", None), "donor_attn.v_proj", axis=0)
+        _check_norm(getattr(donor_attn, "v_norm", None), "donor_attn.v_norm")
+
+    consumer_gated_heads: List[Tuple[nn.Module, bool, int]] = []
+    for c_idx, attn in enumerate(unique_consumers):
+        w_o = _check_proj(getattr(attn, "o_proj", None), f"consumer[{c_idx}].o_proj", axis=1)
+        n_q_c = int(w_o.shape[1]) // hd
+        w_q = _check_proj(getattr(attn, "q_proj", None), f"consumer[{c_idx}].q_proj", axis=0)
+        q_rows = int(w_q.shape[0])
+        if q_rows == n_q_c * hd:
+            is_gated_c = False
+        elif q_rows == 2 * n_q_c * hd:
+            is_gated_c = True
+        else:
+            raise ValueError(
+                f"consumer[{c_idx}].q_proj out_features={q_rows} incompatible with o_proj in_features={n_q_c * hd} "
+                f"(expected {n_q_c * hd} or gated {2 * n_q_c * hd})"
+            )
+        if k_perm_v is not None:
+            _check_norm(getattr(attn, "q_norm", None), f"consumer[{c_idx}].q_norm")
+        consumer_gated_heads.append((attn, is_gated_c, n_q_c))
+
     k_norms_permuted = 0
     q_norms_permuted = 0
     v_norms_permuted = 0
+    gated_consumers = 0
     with torch.no_grad():
         if k_perm_v is not None:
             _permute_proj_rows_per_head(donor_attn.k_proj, k_perm_v, hd)
             k_norms_permuted += int(_permute_norm_weight_if_present(getattr(donor_attn, "k_norm", None), k_perm_v, hd))
-            for attn in unique_consumers:
-                _permute_proj_rows_per_head(attn.q_proj, k_perm_v, hd)
-                q_norms_permuted += int(_permute_norm_weight_if_present(getattr(attn, "q_norm", None), k_perm_v, hd))
         if v_perm_v is not None:
             if has_v_proj:
                 _permute_proj_rows_per_head(donor_attn.v_proj, v_perm_v, hd)
             v_norms_permuted += int(_permute_norm_weight_if_present(getattr(donor_attn, "v_norm", None), v_perm_v, hd))
-            for attn in unique_consumers:
+
+        for attn, is_gated_c, n_q_c in consumer_gated_heads:
+            if is_gated_c:
+                gated_consumers += 1
+                if k_perm_v is not None or v_perm_v is not None:
+                    _permute_gated_q_proj_rows(attn.q_proj, n_q_c, hd, k_perm_v, v_perm_v)
+            elif k_perm_v is not None:
+                _permute_proj_rows_per_head(attn.q_proj, k_perm_v, hd)
+            if k_perm_v is not None:
+                q_norms_permuted += int(_permute_norm_weight_if_present(getattr(attn, "q_norm", None), k_perm_v, hd))
+            if v_perm_v is not None:
                 _permute_proj_cols_per_head(attn.o_proj, v_perm_v, hd)
 
     return {
@@ -3693,6 +4358,7 @@ def apply_nope_group32_permutation_to_attention_group(
         "rope_dim": rd,
         "layout": layout,
         "n_consumers": len(unique_consumers),
+        "gated_consumers": gated_consumers,
         "k_permuted": k_perm_v is not None,
         "v_permuted": v_perm_v is not None,
         "k_eq_v_propagated": (not has_v_proj) and (k_perm_v is not None),
@@ -3898,11 +4564,15 @@ def exhaustive_search_bolt_64_configs(
     import itertools
 
     budget = int(budget_bytes)
-    fixed = dict(fixed_layers or {})
+    fixed = {int(k): v for k, v in (fixed_layers or {}).items()}
+    layer_ids = sorted(int(k) for k in layer_options.keys())
+    overlap_layers = sorted(set(fixed.keys()) & set(layer_ids))
+    if overlap_layers:
+        raise ValueError(
+            f"fixed_layers and layer_options must be disjoint; overlapping layers={overlap_layers}"
+        )
     fixed_cost = sum(int(v[1]) for v in fixed.values())
     fixed_dist = sum(float(v[2]) for v in fixed.values())
-
-    layer_ids = sorted(int(k) for k in layer_options.keys())
     opt_lists = [list(layer_options[lid]) for lid in layer_ids]
     if not layer_ids or any(len(ol) == 0 for ol in opt_lists):
         raise ValueError("layer_options must map each layer_id to a non-empty option list")

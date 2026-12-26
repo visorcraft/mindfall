@@ -14760,6 +14760,7 @@ class TestW19PureWeightsP10bSelfDistill(unittest.TestCase):
             "_MEM_LINE_ATTR_OPEN_RE",
             "_NUMERIC_LITERAL_RE",
             "_GLOBAL_ATTN_PARAM_RE",
+            "_STRICT_ABSTAIN_ANSWER_RE",
         }
         mini_body = []
         for node in tree.body:
@@ -19079,7 +19080,12 @@ class TestIncrementDFeatures(unittest.TestCase):
         self.assertEqual(args.w20_multihop_interaction_weight, 0.0)
         self.assertEqual(args.w20_multihop_interaction_tau, 0.5)
         self.assertEqual(args.w20_multihop_interaction_prob, 1.0)
-        self.assertFalse(args.w20_multihop_detach_empty)
+        # P1-07: detach_empty now defaults to True; --no-w20-multihop-detach-empty opts out.
+        self.assertTrue(args.w20_multihop_detach_empty)
+        args_nodetach = t2.build_arg_parser().parse_args(
+            ["--output-dir", "/tmp/out", "--no-w20-multihop-detach-empty"]
+        )
+        self.assertFalse(args_nodetach.w20_multihop_detach_empty)
         with self.assertRaises(ValueError):
             t2.validate_p10b_distill_args(w20_multihop_interaction_weight=-0.1)
         with self.assertRaises(ValueError):
@@ -19287,6 +19293,7 @@ class TestIncrementDFeatures(unittest.TestCase):
                 q_len=q_len,
                 weight=weight,
                 tau=tau_run,
+                detach_empty=False,
             )
             self.assertIsNotNone(act_f)
             self.assertAlmostEqual(act_f, ref_f, places=5)
@@ -19902,6 +19909,7 @@ class TestIncrementEFeatures(unittest.TestCase):
                 n_boot=200,
                 seed=42,
                 strict_promotion=True,
+                startup_equiv_passed=True,
             )
             self.assertTrue(rep["strict_promotion"]["mongrel_kv_l23q8_restq4"]["passed_strict_promotion"])
             self.assertIn("length_ratio_vs_rag", rep["arms"]["mongrel_kv_l23q8_restq4"])
@@ -19936,7 +19944,7 @@ class TestIncrementEFeatures(unittest.TestCase):
                     row = {
                         "query_id": qid,
                         "domain": dom,
-                        "query_text": f"Unique held-out evaluation query number {qid} for domain {dom} checking component_{i} behavior in detail.",
+                        "query_text": f"Q{qid} ({dom[:6]}): inspect handler_{qid}_rev_{i} latency on shard_{qid * 7 + i}?",
                         "expected_answer": f"fix_handler_{qid} in src/mod_{i}.rs" if has_sym else f"Factual answer {qid}",
                         "gold_ids": [10000 + qid],
                         "stale_ids": [],
@@ -20030,17 +20038,36 @@ class TestIncrementEFeatures(unittest.TestCase):
             self.assertEqual(len(ov_short), 1)
             self.assertEqual(ov_short[0]["kind"], "substring_text_overlap")
 
-            # Pre-filtering overlapping candidates removes the leaked row & verifies 0 overlap on output!
+            # Pre-filtering overlapping candidates:
+            # (a) Filtering a leaked locked_120 row with superset_locked_120=True MUST fail closed!
+            with self.assertRaisesRegex(RuntimeError, "SUPERSET VIOLATION"):
+                ble.build_locked_expanded_split(
+                    src_p,
+                    Path(td) / "filtered_l120_fail.jsonl",
+                    train_paths=[tr_leak_sha],
+                    locked_120_path=l120_p,
+                    filter_overlapping_candidates=True,
+                    seed=42,
+                )
+            # (b) Filtering a leaked NON-locked_120 candidate succeeds cleanly with 0 final overlaps
+            #     and preserves all 120 locked_120 rows!
+            non_l120_row = src_rows[25]
+            tr_leak_non_l120 = Path(td) / "train_leak_non_l120.jsonl"
+            tr_leak_non_l120.write_text(
+                json.dumps({"question": non_l120_row["query_text"]}) + "\n",
+                encoding="utf-8",
+            )
             m_filt = ble.build_locked_expanded_split(
                 src_p,
                 Path(td) / "filtered.jsonl",
-                train_paths=[tr_leak_sha],
+                train_paths=[tr_leak_non_l120],
                 locked_120_path=l120_p,
                 filter_overlapping_candidates=True,
                 seed=42,
             )
             self.assertEqual(m_filt["pre_filtered_overlap_count"], 1)
             self.assertEqual(m_filt["final_overlap_count"], 0)
+            self.assertEqual(m_filt["total_in_locked_120"], 120)
 
             # Disjoint-from-locked_120 mode emits ZERO locked_120 query_ids
             m_new = ble.build_locked_expanded_split(
@@ -20056,6 +20083,1168 @@ class TestIncrementEFeatures(unittest.TestCase):
             )
             self.assertEqual(m_new["total_in_locked_120"], 0)
             self.assertGreater(m_new["total_new_vs_locked_120"], 200)
+
+
+class TestIncrementFFermionOscarHelpers(unittest.TestCase):
+    """Increment F (`#620`/`#630`): Zero-wire Fermion-KV / OSCAR Python research helpers
+    (`scale_mode=amax|l2_norm`, two-pass centered variance, Stage-0 DC/Cauchy-Schwarz
+    diagnostic, OSCAR `R_V = U_S H_Had P_br` + Cauchy-Schwarz `s_j*`, and GQA V/O weight folding)."""
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_encode_time_norm_matched_scales_and_stage0_diagnostics(self) -> None:
+        import torch
+        import approach2_p58_mongrel_kv as p58
+
+        torch.manual_seed(2026)
+        x = torch.randn(1, 2, 64, 128)
+        # 1. scale_mode="amax" matches default bit-for-bit; invalid raises ValueError
+        q_def = p58.quantize_dequantize_kv(x, 4, group_size=32)
+        q_amax = p58.quantize_dequantize_kv(x, 4, group_size=32, scale_mode="amax")
+        self.assertEqual(float((q_def - q_amax).abs().max().item()), 0.0)
+        with self.assertRaises(ValueError):
+            p58.quantize_dequantize_kv(x, 4, scale_mode="bogus")
+
+        # 2. "proj" is dropped on uniform int4_g32 (Review #4: 300x peak outlier distortion);
+        #    "l2_norm" eliminates group norm shrinkage for rotated V / 2-3 bit Lloyd-Max!
+        with self.assertRaisesRegex(ValueError, "scale_mode"):
+            p58.quantize_dequantize_kv(x, 4, group_size=32, scale_mode="proj")
+        q_l2 = p58.quantize_dequantize_kv(x, 4, group_size=32, scale_mode="l2_norm")
+
+        xg = x.view(-1, 32)
+        norm_x = xg.norm(dim=-1)
+        ratio_l2 = (q_l2.view(-1, 32).norm(dim=-1) / norm_x.clamp_min(1e-8)).mean().item()
+        self.assertAlmostEqual(float(ratio_l2), 1.0, delta=0.005)
+
+        # quantize_pages_per_layer threads scale_mode cleanly
+        pages_q = p58.quantize_pages_per_layer(
+            {5: (x, x)}, [5], default_bits=4, scale_mode="l2_norm"
+        )
+        self.assertEqual(float((pages_q[5][0] - q_l2).abs().max().item()), 0.0)
+
+        # 3. Two-pass centered stats avoids catastrophic cancellation on huge DC offset
+        huge_dc = 1000.0 + 0.05 * torch.randn(1, 1, 256, 32)
+        mu, var = p58.compute_two_pass_centered_stats(huge_dc, dim=-2, fp16_mean=True)
+        self.assertTrue(bool((var >= 0.0).all()))
+        self.assertLess(abs(float(var.mean().item()) - 0.0025), 0.002)
+
+        # 4. Stage 0 diagnostic distinguishes isotropic vs high-DC/skewed channels + rotary/NoPE split
+        iso = torch.randn(1, 2, 128, 64)
+        skew_weights = torch.ones(64)
+        skew_weights[:4] = 20.0
+        skewed = 5.0 + torch.randn(1, 2, 128, 64) * skew_weights.view(1, 1, 1, 64)
+        diag = p58.compute_kv_channel_whitening_diagnostics(
+            {5: (iso, skewed)},
+            block_sizes=(16, 64),
+            chunk_spans=[(0, 64), (64, 128)],
+            rotary_dim_indices=list(range(16)),
+        )
+        d5 = diag["layers"]["5"]
+        self.assertGreater(d5["K"]["cauchy_schwarz_factor_mean"], 0.95)
+        self.assertLess(d5["K"]["max_dc_energy_fraction"], 0.10)
+        self.assertFalse(d5["K"]["recommend_dynamic_whitening"])
+        self.assertLess(d5["V"]["cauchy_schwarz_factor_mean"], 0.50)
+        self.assertGreater(d5["V"]["max_dc_energy_fraction"], 0.10)
+        self.assertTrue(d5["V"]["recommend_dynamic_whitening"])
+        self.assertIn("chunk_aligned", d5["V"]["dc_energy_fraction_by_block"])
+        self.assertIn("K_rotary", d5)
+        self.assertIn("K_nope", d5)
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_oscar_value_rotation_cauchy_schwarz_and_gqa_vo_folding_invariance(self) -> None:
+        import copy
+        import torch
+        import torch.nn as nn
+        import approach2_p58_mongrel_kv as p58
+
+        torch.manual_seed(42)
+        # 1. Orthogonality & bit-reversal bijection on both power-of-two (128) and non-pow2 (192) dims
+        for dim in (128, 192):
+            perm = p58.bit_reversal_permutation(dim)
+            self.assertEqual(sorted(perm), list(range(dim)))
+            acts = torch.randn(64, dim)
+            rv, meta = p58.compute_oscar_value_rotation(acts)
+            self.assertEqual(tuple(rv.shape), (dim, dim))
+            self.assertLess(meta["orthogonality_err"], 1e-5)
+
+        # 2. Cauchy-Schwarz channel scales follow sigma^(1/2) * w^(-1/4) exactly
+        sig = torch.tensor([1.0, 16.0, 1.0, 16.0])
+        wts = torch.tensor([1.0, 1.0, 16.0, 16.0])
+        sc = p58.compute_cauchy_schwarz_channel_scales(sig, wts, min_scale=0.1, max_scale=10.0)
+        # Ratios: s[1]/s[0] = sqrt(16) = 4.0; s[2]/s[0] = 16^(-1/4) = 0.5; s[3]/s[0] = 4 * 0.5 = 2.0
+        self.assertAlmostEqual(float((sc[1] / sc[0]).item()), 4.0, places=4)
+        self.assertAlmostEqual(float((sc[2] / sc[0]).item()), 0.5, places=4)
+        self.assertAlmostEqual(float((sc[3] / sc[0]).item()), 2.0, places=4)
+
+        # 3. GQA (n_q=8, n_kv=2, head_dim=128) exact FP32 & BF16 invariance + INT4 distortion reduction!
+        hidden, n_q, n_kv, head_dim = 64, 8, 2, 128
+        n_rep = n_q // n_kv
+        v_proj = nn.Linear(hidden, n_kv * head_dim, bias=True)
+        o_proj = nn.Linear(n_q * head_dim, hidden, bias=True)
+        # Inject strong channel outliers into v_proj so OSCAR + Cauchy-Schwarz visibly cuts INT4 error!
+        with torch.no_grad():
+            outlier_gain = torch.ones(head_dim)
+            outlier_gain[0] = 25.0
+            outlier_gain[1] = 18.0
+            v_proj.weight.data *= outlier_gain.repeat(n_kv).unsqueeze(1)
+
+        v_orig = copy.deepcopy(v_proj)
+        o_orig = copy.deepcopy(o_proj)
+
+        x_cal = torch.randn(2, 32, hidden)
+        attn_probs = torch.softmax(torch.randn(2, n_q, 16, 32), dim=-1)
+
+        def _run_gqa_vo(vp: nn.Module, op: nn.Module, x_in: torch.Tensor, probs: torch.Tensor, quant_bits: int = 16) -> torch.Tensor:
+            bsz, seq_k, _ = x_in.shape
+            v = vp(x_in).view(bsz, seq_k, n_kv, head_dim).transpose(1, 2)  # [B, n_kv, T, D]
+            if quant_bits < 16:
+                v = p58.quantize_dequantize_kv(v, quant_bits, group_size=32)
+            v_rep = p58._repeat_kv(v, n_rep)
+            ctx = torch.matmul(probs, v_rep).transpose(1, 2).reshape(bsz, probs.shape[2], n_q * head_dim)
+            return op(ctx)
+
+        with torch.no_grad():
+            v_cal = v_proj(x_cal).view(2, 32, n_kv, head_dim).transpose(1, 2)
+            rotations = []
+            scales_list = []
+            for h in range(n_kv):
+                vh = v_cal[:, h, :, :]  # [2, 32, D]
+                rv_h, _ = p58.compute_oscar_value_rotation(vh)
+                rotations.append(rv_h)
+                _mu, var_h = p58.compute_two_pass_centered_stats(vh.unsqueeze(1), dim=-2, fp16_mean=False)
+                sig_h = torch.sqrt(var_h.mean(dim=0).squeeze() + 1e-8)
+                # Sensitivity weight w_j = sum_{g consuming h} ||W_{O,g,:,j}||_2^2
+                w_j = torch.zeros(head_dim)
+                for g in range(h * n_rep, (h + 1) * n_rep):
+                    wo_g = o_proj.weight[:, g * head_dim : (g + 1) * head_dim]
+                    w_j += (wo_g.float() ** 2).sum(dim=0)
+                scales_list.append(p58.compute_cauchy_schwarz_channel_scales(sig_h, w_j))
+
+        ref_fp32 = _run_gqa_vo(v_orig, o_orig, x_cal, attn_probs, quant_bits=16)
+        q4_before_err = float((ref_fp32 - _run_gqa_vo(v_orig, o_orig, x_cal, attn_probs, quant_bits=4)).pow(2).mean().item())
+
+        fold_rep = p58.fold_oscar_value_rotation_into_vo_weights(
+            v_proj,
+            o_proj,
+            rotations,
+            num_attention_heads=n_q,
+            num_key_value_heads=n_kv,
+            channel_scales_per_kv_head=scales_list,
+        )
+        self.assertEqual(fold_rep["num_kv_heads_folded"], n_kv)
+        self.assertEqual(fold_rep["num_q_heads_folded"], n_q)
+        self.assertTrue(fold_rep["used_channel_scales"])
+
+        # Exact FP32 invariance!
+        folded_fp32 = _run_gqa_vo(v_proj, o_proj, x_cal, attn_probs, quant_bits=16)
+        self.assertLess(float((ref_fp32 - folded_fp32).abs().max().item()), 1e-4)
+
+        # Exact BF16 invariance!
+        v_bf = copy.deepcopy(v_proj).to(torch.bfloat16)
+        o_bf = copy.deepcopy(o_proj).to(torch.bfloat16)
+        v_orig_bf = copy.deepcopy(v_orig).to(torch.bfloat16)
+        o_orig_bf = copy.deepcopy(o_orig).to(torch.bfloat16)
+        ref_bf = _run_gqa_vo(v_orig_bf, o_orig_bf, x_cal.to(torch.bfloat16), attn_probs.to(torch.bfloat16))
+        fold_bf = _run_gqa_vo(v_bf, o_bf, x_cal.to(torch.bfloat16), attn_probs.to(torch.bfloat16))
+        cos_bf = float(torch.nn.functional.cosine_similarity(ref_bf.float().reshape(1, -1), fold_bf.float().reshape(1, -1)).item())
+        self.assertGreater(cos_bf, 0.9995, f"BF16 OSCAR folding cosine={cos_bf}")
+
+        # INT4 quantization error MUST drop substantially after OSCAR + Cauchy-Schwarz folding!
+        q4_after_err = float((ref_fp32 - _run_gqa_vo(v_proj, o_proj, x_cal, attn_probs, quant_bits=4)).pow(2).mean().item())
+        self.assertLess(q4_after_err, q4_before_err * 0.5, f"Expected >2x Q4 MSE cut: before={q4_before_err}, after={q4_after_err}")
+
+        # 4. Fail-closed guards: tied k_proj, non-uniform v_norm, non-uniform scales across RMSNorm
+        with self.assertRaisesRegex(ValueError, "tied"):
+            p58.fold_oscar_value_rotation_into_vo_weights(
+                v_orig, o_orig, rotations, num_attention_heads=n_q, num_key_value_heads=n_kv, k_proj=v_orig
+            )
+
+        class _NonUniformNorm(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.weight = nn.Parameter(torch.linspace(0.5, 2.0, head_dim))
+
+        with self.assertRaisesRegex(ValueError, "non-uniform"):
+            p58.fold_oscar_value_rotation_into_vo_weights(
+                v_orig, o_orig, rotations, num_attention_heads=n_q, num_key_value_heads=n_kv, v_norm=_NonUniformNorm()
+            )
+
+        class _UnweightedRmsNorm(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.weight = nn.Parameter(torch.ones(head_dim))
+
+            def forward(self, x_in: torch.Tensor) -> torch.Tensor:
+                rms = torch.sqrt(x_in.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+                return (x_in / rms) * self.weight
+
+        # Pure orthogonal R_V (no non-uniform diagonal scaling) commutes exactly with unweighted RMSNorm!
+        rms_norm = _UnweightedRmsNorm()
+        v_rms = copy.deepcopy(v_orig)
+        o_rms = copy.deepcopy(o_orig)
+
+        def _run_gqa_vo_with_rms(vp: nn.Module, op: nn.Module) -> torch.Tensor:
+            v = rms_norm(vp(x_cal).view(2, 32, n_kv, head_dim)).transpose(1, 2)
+            v_rep = p58._repeat_kv(v, n_rep)
+            ctx = torch.matmul(attn_probs, v_rep).transpose(1, 2).reshape(2, 16, n_q * head_dim)
+            return op(ctx)
+
+        ref_rms = _run_gqa_vo_with_rms(v_rms, o_rms)
+        p58.fold_oscar_value_rotation_into_vo_weights(
+            v_rms, o_rms, rotations, num_attention_heads=n_q, num_key_value_heads=n_kv, v_norm=rms_norm
+        )
+        self.assertLess(float((ref_rms - _run_gqa_vo_with_rms(v_rms, o_rms)).abs().max().item()), 1e-4)
+
+        with self.assertRaisesRegex(ValueError, "RMSNorm does not commute"):
+            p58.fold_oscar_value_rotation_into_vo_weights(
+                v_orig,
+                o_orig,
+                rotations,
+                num_attention_heads=n_q,
+                num_key_value_heads=n_kv,
+                channel_scales_per_kv_head=scales_list,
+                v_norm=rms_norm,
+            )
+
+        with self.assertRaisesRegex(ValueError, "LayerNorm"):
+            p58.fold_oscar_value_rotation_into_vo_weights(
+                v_orig, o_orig, rotations, num_attention_heads=n_q, num_key_value_heads=n_kv, v_norm=nn.LayerNorm(head_dim)
+            )
+
+        v_lora = copy.deepcopy(v_orig)
+        v_lora.lora_A = nn.Parameter(torch.zeros(4, hidden))
+        with self.assertRaisesRegex(ValueError, "LoRA"):
+            p58.fold_oscar_value_rotation_into_vo_weights(
+                v_lora, o_orig, rotations, num_attention_heads=n_q, num_key_value_heads=n_kv
+            )
+
+
+class TestIncrementF1CodexR4Fixes(unittest.TestCase):
+    """Focused regression suite covering all Review #4 (`#630`/`#631`) P0, P1, and high-ROI P2 fixes."""
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_p0_1_p1_03_p1_04_hybrid_vjp_frozen_prefix_one_token_and_record_past(self) -> None:
+        import torch
+        import torch.nn as nn
+        import hybrid_state_vjp as hsv
+
+        torch.manual_seed(101)
+
+        # 1. P0-1: infer_min_trainable_layer_idx & frozen-prefix layer skipping
+        class _ToyLayer(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.proj = nn.Linear(4, 4, bias=False)
+
+        class _ToyBackbone(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.embed = nn.Embedding(16, 4)
+                self.layers = nn.ModuleList([_ToyLayer() for _ in range(4)])
+
+        m_frozen_prefix = _ToyBackbone()
+        for p in m_frozen_prefix.parameters():
+            p.requires_grad_(False)
+        for p in m_frozen_prefix.layers[3].parameters():
+            p.requires_grad_(True)
+        self.assertEqual(hsv.infer_min_trainable_layer_idx(m_frozen_prefix), 3)
+
+        m_all_frozen = _ToyBackbone()
+        for p in m_all_frozen.parameters():
+            p.requires_grad_(False)
+        self.assertIsNone(hsv.infer_min_trainable_layer_idx(m_all_frozen))
+
+        m_embed_train = _ToyBackbone()
+        self.assertEqual(hsv.infer_min_trainable_layer_idx(m_embed_train), 0)
+
+        spec4 = hsv.HybridArchitectureSpec(
+            family="qwen4",
+            model_types=("qwen4_moe",),
+            num_hidden_layers=4,
+            attention_layer_indices=(3,),
+            recurrent_layer_indices=(0, 1, 2),
+            recurrent_kind="gdn",
+            kv_heads=2,
+            head_dim=4,
+            rope_dim=4,
+        )
+        raw_snap = hsv.HybridStateSnapshot(
+            family="qwen4",
+            n_pos=4,
+            recurrent_states={0: torch.randn(1, 2, 4, 4), 1: torch.randn(1, 2, 4, 4), 2: torch.randn(1, 2, 4, 4)},
+            conv_states={0: torch.randn(1, 4, 4), 1: torch.randn(1, 4, 4), 2: torch.randn(1, 4, 4)},
+            attn_kv={3: (torch.randn(1, 2, 4, 4), torch.randn(1, 2, 4, 4))},
+        )
+        ctrl = hsv.HybridStateVjpController("qwen4", spec=spec4, min_trainable_layer_idx=3)
+        staged = ctrl.stage_for_qa_pass(raw_snap, model=m_frozen_prefix)
+        # Only layer 3 tensors participate in Pass-1 grad tracking; layers 0..2 are frozen prefix.
+        self.assertEqual(set(ctrl._active_leaves.keys()), {"attn_k:3", "attn_v:3"})
+        loss_qa = staged.attn_kv[3][0].pow(2).sum() + staged.attn_kv[3][1].pow(2).sum()
+        loss_qa.backward()
+        grads_p1 = ctrl.consume_state_grads(require_all_grads=True)
+        self.assertEqual(set(grads_p1.keys()), {"attn_k:3", "attn_v:3"})
+
+        # Pass 2 live doc replay where layers 0..2 are detached (no enable_input_require_grads!)
+        # while layer 3 is live through trainable weights -> MUST succeed without crashing!
+        x_doc = torch.randn(1, 2, 4, 4)
+        k3_live = m_frozen_prefix.layers[3].proj(x_doc)
+        v3_live = m_frozen_prefix.layers[3].proj(x_doc)
+        live_snap = hsv.HybridStateSnapshot(
+            family="qwen4",
+            n_pos=4,
+            recurrent_states={i: torch.randn(1, 2, 4, 4) for i in (0, 1, 2)},
+            conv_states={i: torch.randn(1, 4, 4) for i in (0, 1, 2)},
+            attn_kv={3: (k3_live, v3_live)},
+        )
+        n_replayed = ctrl.replay_doc_state_vjp(
+            lambda: live_snap, grads_p1, model=m_frozen_prefix
+        )
+        self.assertEqual(n_replayed, 2)
+        self.assertIsNotNone(m_frozen_prefix.layers[3].proj.weight.grad)
+        self.assertGreater(float(m_frozen_prefix.layers[3].proj.weight.grad.abs().sum().item()), 0.0)
+
+        # If a layer >= min_trainable_layer_idx (layer 3) IS detached, MUST STILL FAIL CLOSED!
+        ctrl2 = hsv.HybridStateVjpController("qwen4", spec=spec4, min_trainable_layer_idx=3)
+        staged2 = ctrl2.stage_for_qa_pass(raw_snap)
+        (staged2.attn_kv[3][0].sum() + staged2.attn_kv[3][1].sum()).backward()
+        grads_p2 = ctrl2.consume_state_grads(require_all_grads=True)
+        detached_l3 = hsv.HybridStateSnapshot(
+            family="qwen4",
+            n_pos=4,
+            recurrent_states={i: torch.randn(1, 2, 4, 4) for i in (0, 1, 2)},
+            conv_states={i: torch.randn(1, 4, 4) for i in (0, 1, 2)},
+            attn_kv={3: (torch.randn(1, 2, 4, 4), torch.randn(1, 2, 4, 4))},
+        )
+        with self.assertRaisesRegex(RuntimeError, "detached"):
+            ctrl2.replay_doc_state_vjp(lambda: detached_l3, grads_p2, model=m_frozen_prefix)
+
+        # 2. P1-03 & P1-04: Transformers 5.27 dict-cache seq_len==1 `is_recording_past` bypass
+        #    + `record_past=True` list `recurrent_states` + `crop(-1)` + true `conv_kernel_size`
+        class _DictLayer527:
+            def __init__(self) -> None:
+                self.conv_states: Dict[int, torch.Tensor] = {}
+                self.recurrent_states: Dict[int, torch.Tensor] = {}
+                self.recurrent_states_history: Dict[int, List[torch.Tensor]] = {}
+                self.is_conv_states_initialized: Dict[int, bool] = {}
+                self.is_recurrent_states_initialized: Dict[int, bool] = {}
+                self.has_previous_state: Dict[int, bool] = {}
+                self.conv_kernel_size: Dict[int, int] = {}
+                self.record_past = False
+                self.recurrent_states_to_keep = 0
+                self.cumulative_length_linear = torch.tensor(0)
+
+            def update_conv_state(self, new_conv_state: torch.Tensor, state_idx: int = 0, **kwargs: Any) -> torch.Tensor:
+                self.conv_states[state_idx].copy_(new_conv_state)
+                return self.conv_states[state_idx]
+
+            def update_recurrent_state(self, recurrent_states: Any, state_idx: int = 0, **kwargs: Any) -> torch.Tensor:
+                self.recurrent_states[state_idx].copy_(recurrent_states)
+                return self.recurrent_states[state_idx]
+
+            def crop(self, max_length: int) -> None:
+                if max_length < 0:
+                    steps = -max_length
+                    for s_idx, hist in self.recurrent_states_history.items():
+                        self.recurrent_states[s_idx] = hist[-steps]
+                        del hist[-steps:]
+
+        class _Cache527:
+            def __init__(self) -> None:
+                self.layers = [_DictLayer527()]
+
+            def is_recording_past(self, layer_idx: int) -> bool:
+                return bool(getattr(self.layers[layer_idx], "record_past", False))
+
+        spec1 = hsv.HybridArchitectureSpec(
+            family="cascade3",
+            model_types=("nemotron_h",),
+            num_hidden_layers=1,
+            attention_layer_indices=(),
+            recurrent_layer_indices=(0,),
+            recurrent_kind="mamba2",
+            kv_heads=2,
+            head_dim=4,
+            rope_dim=0,
+        )
+        # Extended recorded conv tensor has width 7, but true conv_kernel_size is 4!
+        snap_ext = hsv.HybridStateSnapshot(
+            family="cascade3",
+            n_pos=5,
+            recurrent_states={0: torch.randn(1, 2, 4, 4)},
+            conv_states={0: torch.randn(1, 6, 7)},
+            attn_kv={},
+        )
+        ctrl_c = hsv.HybridStateVjpController("cascade3", spec=spec1)
+        staged_c = ctrl_c.stage_for_qa_pass(snap_ext)
+        c527 = _Cache527()
+        hsv.restore_nemotron_h_cache_from_snapshot(
+            staged_c, c527, spec=spec1, preserve_autograd=True, conv_kernel_size=4
+        )
+        # P1-04: True kernel width 4 preserved (NOT overwritten by extended width 7!)
+        self.assertEqual(c527.layers[0].conv_kernel_size[0], 4)
+        # P1-03: is_recording_past(0) returns True for grad-requiring restored leaf (routing seq_len==1
+        # out-of-place through update_conv_state without mutating leaf via .copy_()!)
+        self.assertTrue(c527.is_recording_past(0))
+        self.assertFalse(c527.layers[0].record_past)
+
+        # Simulate exact Transformers 5.27 seq_len==1 branch:
+        x1 = torch.randn(1, 6, 1, requires_grad=True)
+        if c527.layers[0].conv_states[0] is not None and x1.shape[-1] == 1 and not c527.is_recording_past(0):
+            # In-place path that used to crash with leaf-variable mutation RuntimeError!
+            c527.layers[0].conv_states[0].copy_(c527.layers[0].conv_states[0])
+            out1 = x1
+        else:
+            out1 = c527.layers[0].update_conv_state(x1, state_idx=0)
+        self.assertEqual(tuple(out1.shape), (1, 6, 8))  # 7 + 1
+        self.assertEqual(tuple(c527.layers[0].conv_states[0].shape), (1, 6, 4))  # trailing k_sz=4
+
+        # P1-04: record_past=True with list recurrent_states -> stores tensor in recurrent_states[0]
+        # and populates recurrent_states_history[0] so crop(-1) succeeds!
+        c527.layers[0].record_past = True
+        c527.layers[0].recurrent_states_to_keep = 2
+        prev_r = c527.layers[0].recurrent_states[0]
+        r_s0 = prev_r * 1.1
+        r_s1 = prev_r * 1.2
+        r_s2 = prev_r * 1.3
+        last_r = c527.layers[0].update_recurrent_state([r_s0, r_s1, r_s2], state_idx=0)
+        self.assertIsInstance(c527.layers[0].recurrent_states[0], torch.Tensor)
+        # Matches transformers 5.27 LinearAttentionLayer.update_recurrent_state:
+        # appends [prev_r.clone()] + [r_s0, r_s1] => 3 history entries, last_state = r_s2.
+        self.assertEqual(len(c527.layers[0].recurrent_states_history[0]), 3)
+        self.assertLess(float((last_r - r_s2).abs().max().item()), 1e-6)
+        c527.layers[0].crop(-1)
+        self.assertLess(float((c527.layers[0].recurrent_states[0] - r_s1).abs().max().item()), 1e-6)
+
+        # Gradients flow back cleanly into BOTH restored conv & recurrent leaves!
+        (out1.pow(2).sum() + last_r.pow(2).sum()).backward()
+        g_c = ctrl_c.consume_state_grads(require_all_grads=True)
+        self.assertEqual(set(g_c.keys()), {"conv:0", "rec:0"})
+
+        # 3. P1-1: Real HF NemotronHForCausalLM 5+1 single-token Two-Pass VJP parity vs monolithic 6-tok!
+        #    Plus direct out-of-place `_oop_mamba2_selective_state_step` gradient check!
+        st_in = torch.randn(1, 4, 8, 8, requires_grad=True)
+        hs_in = torch.randn(1, 4, 8, requires_grad=True)
+        dt_in = torch.randn(1, 4, 8, requires_grad=True)
+        A_in = -torch.ones(4, 8, 8)
+        B_in = torch.randn(1, 2, 8, requires_grad=True)
+        C_in = torch.randn(1, 2, 8, requires_grad=True)
+        out_step, next_st = hsv._oop_mamba2_selective_state_step(
+            st_in, hs_in, dt_in, A_in, B_in, C_in, dt_softplus=True
+        )
+        (out_step.pow(2).sum() + next_st.pow(2).sum()).backward()
+        self.assertIsNotNone(st_in.grad)
+        self.assertGreater(float(st_in.grad.abs().sum().item()), 0.0)
+
+        try:
+            import copy as _copy
+            from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHConfig
+            from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHForCausalLM
+            from transformers.cache_utils import DynamicCache
+        except Exception:
+            NemotronHConfig = None  # type: ignore[assignment]
+        if NemotronHConfig is not None:
+            torch.manual_seed(123)
+            cfg_nh = NemotronHConfig(
+                vocab_size=64,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=3,
+                hybrid_override_pattern="ME*",
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=8,
+                mamba_num_heads=4,
+                mamba_head_dim=8,
+                ssm_state_size=8,
+                n_groups=2,
+                conv_kernel=4,
+                chunk_size=4,
+                n_routed_experts=4,
+                num_experts_per_tok=2,
+                moe_intermediate_size=16,
+                moe_shared_expert_intermediate_size=16,
+                use_mamba_kernels=False,
+            )
+            m_mono = NemotronHForCausalLM(cfg_nh).float().eval()
+            m_split = _copy.deepcopy(m_mono)
+            ids6 = torch.randint(0, 64, (1, 6))
+            out_m6 = m_mono(input_ids=ids6, use_cache=False).logits[:, -1, :]
+            out_m6.pow(2).sum().backward()
+
+            spec_nh = hsv.HybridArchitectureSpec(
+                family="cascade3",
+                model_types=("nemotron_h",),
+                num_hidden_layers=3,
+                attention_layer_indices=(2,),
+                recurrent_layer_indices=(0,),
+                recurrent_kind="mamba2",
+                kv_heads=2,
+                head_dim=8,
+                rope_dim=0,
+            )
+            ctrl_nh = hsv.HybridStateVjpController("cascade3", spec=spec_nh)
+            with torch.no_grad():
+                c_doc = DynamicCache(config=cfg_nh)
+                m_split(input_ids=ids6[:, :5], past_key_values=c_doc, use_cache=True)
+                snap_d = hsv.capture_nemotron_h_cache_snapshot(c_doc, spec=spec_nh, n_pos=5, clone_tensors=True)
+            staged_nh = ctrl_nh.stage_for_qa_pass(snap_d, model=m_split)
+            c_qa = DynamicCache(config=cfg_nh)
+            hsv.restore_nemotron_h_cache_from_snapshot(staged_nh, c_qa, spec=spec_nh, preserve_autograd=True)
+            out_s6 = m_split(input_ids=ids6[:, 5:6], past_key_values=c_qa, use_cache=True).logits[:, -1, :]
+            self.assertLess(float((out_m6.detach() - out_s6.detach()).abs().max().item()), 1e-4)
+            out_s6.pow(2).sum().backward()
+            g_nh = ctrl_nh.consume_state_grads(require_all_grads=True)
+
+            def _live_nh():
+                c_lv = hsv.make_nemotron_h_autograd_safe_cache(DynamicCache(config=cfg_nh))
+                m_split(input_ids=ids6[:, :5], past_key_values=c_lv, use_cache=True)
+                return hsv.capture_nemotron_h_cache_snapshot(c_lv, spec=spec_nh, n_pos=5, clone_tensors=False)
+
+            ctrl_nh.replay_doc_state_vjp(_live_nh, g_nh, model=m_split)
+            max_gd = 0.0
+            for (n1, p1), (n2, p2) in zip(m_mono.named_parameters(), m_split.named_parameters()):
+                if p1.grad is not None or p2.grad is not None:
+                    self.assertIsNotNone(p1.grad, f"missing mono grad {n1}")
+                    self.assertIsNotNone(p2.grad, f"missing split grad {n2}")
+                    max_gd = max(max_gd, float((p1.grad - p2.grad).abs().max().item()))
+            self.assertLess(max_gd, 1e-4)
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_p0_2_p2_06_p2_07_oscar_gated_qsa_shared_consumers_nope_atomic_and_defect(self) -> None:
+        import copy
+        import torch
+        import torch.nn as nn
+        import approach2_p58_mongrel_kv as p58
+
+        torch.manual_seed(2026)
+        hidden, n_q, n_kv, head_dim = 64, 4, 2, 64
+        n_rep = n_q // n_kv
+
+        # 1. P0-2a: Bolt shared-KV 4-consumer folding (L23 -> [23, 29, 35, 41]) + fit_oscar_scales_and_value_rotation
+        v_proj = nn.Linear(hidden, n_kv * head_dim, bias=False)
+        o_projs = [nn.Linear(n_q * head_dim, hidden, bias=False) for _ in range(4)]
+        with torch.no_grad():
+            gain = torch.ones(head_dim)
+            gain[0] = 20.0
+            gain[1] = 15.0
+            v_proj.weight.data *= gain.repeat(n_kv).unsqueeze(1)
+        v_orig = copy.deepcopy(v_proj)
+        o_origs = [copy.deepcopy(op) for op in o_projs]
+
+        x_cal = torch.randn(2, 24, hidden)
+        probs = torch.softmax(torch.randn(2, n_q, 8, 24), dim=-1)
+
+        with torch.no_grad():
+            v_cal = v_proj(x_cal).view(2, 24, n_kv, head_dim).transpose(1, 2)
+            scales_fit: List[torch.Tensor] = []
+            rots_fit: List[torch.Tensor] = []
+            fit_metas: List[Dict[str, Any]] = []
+            for h in range(n_kv):
+                vh = v_cal[:, h, :, :]
+                w_j = torch.zeros(head_dim)
+                for op in o_projs:
+                    for g in range(h * n_rep, (h + 1) * n_rep):
+                        wo_g = op.weight[:, g * head_dim : (g + 1) * head_dim]
+                        w_j += (wo_g.float() ** 2).sum(dim=0)
+                rv_h, s_h, m_h = p58.fit_oscar_scales_and_value_rotation(
+                    vh, sensitivity_weights=w_j, use_channel_scales=True
+                )
+                assert s_h is not None
+                rots_fit.append(rv_h)
+                scales_fit.append(s_h)
+                fit_metas.append(m_h)
+        self.assertEqual(len(scales_fit), n_kv)
+        self.assertEqual(len(rots_fit), n_kv)
+        self.assertTrue(all(m["fitted_on_scaled_values"] for m in fit_metas))
+
+        def _eval_consumer(vp: nn.Module, op: nn.Module) -> torch.Tensor:
+            v = vp(x_cal).view(2, 24, n_kv, head_dim).transpose(1, 2)
+            v_rep = p58._repeat_kv(v, n_rep)
+            ctx = torch.matmul(probs, v_rep).transpose(1, 2).reshape(2, 8, n_q * head_dim)
+            return op(ctx)
+
+        refs = [_eval_consumer(v_orig, op) for op in o_origs]
+        rep_4 = p58.fold_oscar_value_rotation_into_vo_weights(
+            v_proj,
+            o_projs[0],
+            rots_fit,
+            num_attention_heads=n_q,
+            num_key_value_heads=n_kv,
+            channel_scales_per_kv_head=scales_fit,
+            consumer_o_projs=o_projs[1:],
+        )
+        self.assertEqual(rep_4["num_consumer_o_projs_folded"], 4)
+        for ref_c, op in zip(refs, o_projs):
+            self.assertLess(float((ref_c - _eval_consumer(v_proj, op)).abs().max().item()), 1e-4)
+
+        # 2. P0-2a: Qwen4 gated QSA (q_proj out_features == 2 * n_q * head_dim)
+        #    Non-diagonal R_V MUST fail closed; pure identity R_V + diagonal S commutes exactly!
+        q_gated = nn.Linear(hidden, 2 * n_q * head_dim, bias=False)
+        v_g = copy.deepcopy(v_orig)
+        o_g = copy.deepcopy(o_origs[0])
+        with self.assertRaisesRegex(ValueError, "gated attention"):
+            p58.fold_oscar_value_rotation_into_vo_weights(
+                v_g,
+                o_g,
+                rots_fit,
+                num_attention_heads=n_q,
+                num_key_value_heads=n_kv,
+                q_proj=q_gated,
+            )
+        # Pure diagonal scaling (R_V = I) commutes with elementwise sigmoid(gate)!
+        def _eval_gated_qsa(qp: nn.Module, vp: nn.Module, op: nn.Module) -> torch.Tensor:
+            qg = qp(x_cal[:, :8, :]).view(2, 8, n_q, 2, head_dim)
+            gate = torch.sigmoid(qg[:, :, :, 1, :]).reshape(2, 8, n_q * head_dim)
+            v = vp(x_cal).view(2, 24, n_kv, head_dim).transpose(1, 2)
+            v_rep = p58._repeat_kv(v, n_rep)
+            ctx = torch.matmul(probs, v_rep).transpose(1, 2).reshape(2, 8, n_q * head_dim)
+            return op(ctx * gate)
+
+        ref_gated = _eval_gated_qsa(q_gated, v_g, o_g)
+        id_rots = [torch.eye(head_dim) for _ in range(n_kv)]
+        p58.fold_oscar_value_rotation_into_vo_weights(
+            v_g,
+            o_g,
+            id_rots,
+            num_attention_heads=n_q,
+            num_key_value_heads=n_kv,
+            channel_scales_per_kv_head=scales_fit,
+            q_proj=q_gated,
+        )
+        self.assertLess(float((ref_gated - _eval_gated_qsa(q_gated, v_g, o_g)).abs().max().item()), 1e-4)
+
+        # 3. P0-2b & P2-06: Lever #1 NoPE permutation on Qwen4 gated QSA + atomic preflight on bad consumer!
+        class _AttnBlock(nn.Module):
+            def __init__(self, qp: nn.Module, op: nn.Module, kp: Optional[nn.Module] = None, vp: Optional[nn.Module] = None) -> None:
+                super().__init__()
+                self.q_proj = qp
+                self.o_proj = op
+                if kp is not None:
+                    self.k_proj = kp
+                if vp is not None:
+                    self.v_proj = vp
+
+        q_nope = nn.Linear(hidden, 2 * n_q * head_dim, bias=False)
+        k_nope = nn.Linear(hidden, n_kv * head_dim, bias=False)
+        v_nope = nn.Linear(hidden, n_kv * head_dim, bias=False)
+        o_nope = nn.Linear(n_q * head_dim, hidden, bias=False)
+        donor_blk = _AttnBlock(q_nope, o_nope, k_nope, v_nope)
+        rotary_dim = 16
+        k_perm = torch.tensor(list(range(rotary_dim)) + list(reversed(range(rotary_dim, head_dim))), dtype=torch.long)
+        v_perm = torch.tensor(list(reversed(range(head_dim))), dtype=torch.long)
+
+        def _eval_full_gated_attn(qp: nn.Module, kp: nn.Module, vp: nn.Module, op: nn.Module) -> torch.Tensor:
+            qg = qp(x_cal).view(2, 24, n_q, 2, head_dim)
+            q = qg[:, :, :, 0, :].transpose(1, 2)
+            gate = torch.sigmoid(qg[:, :, :, 1, :]).reshape(2, 24, n_q * head_dim)
+            k = p58._repeat_kv(kp(x_cal).view(2, 24, n_kv, head_dim).transpose(1, 2), n_rep)
+            v = p58._repeat_kv(vp(x_cal).view(2, 24, n_kv, head_dim).transpose(1, 2), n_rep)
+            sc = torch.softmax(torch.matmul(q, k.transpose(-2, -1)) / (head_dim ** 0.5), dim=-1)
+            ctx = torch.matmul(sc, v).transpose(1, 2).reshape(2, 24, n_q * head_dim)
+            return op(ctx * gate)
+
+        ref_ga = _eval_full_gated_attn(q_nope, k_nope, v_nope, o_nope)
+        p58.apply_nope_group32_permutation_to_attention_group(
+            donor_attn=donor_blk,
+            consumer_attns=[donor_blk],
+            head_dim=head_dim,
+            rope_dim=rotary_dim,
+            k_perm=k_perm,
+            v_perm=v_perm,
+            layout="prefix",
+        )
+        self.assertLess(float((ref_ga - _eval_full_gated_attn(q_nope, k_nope, v_nope, o_nope)).abs().max().item()), 1e-4)
+
+        # P2-06: Bad consumer #2 MUST abort BEFORE mutating donor k/v or consumer #1!
+        q_snap = q_nope.weight.detach().clone()
+        k_snap = k_nope.weight.detach().clone()
+        v_snap = v_nope.weight.detach().clone()
+        o_snap = o_nope.weight.detach().clone()
+        bad_consumer = _AttnBlock(
+            nn.Linear(hidden, n_q * head_dim + 7, bias=False),
+            nn.Linear(n_q * head_dim, hidden, bias=False),
+        )
+        with self.assertRaises(ValueError):
+            p58.apply_nope_group32_permutation_to_attention_group(
+                donor_attn=donor_blk,
+                consumer_attns=[donor_blk, bad_consumer],
+                head_dim=head_dim,
+                rope_dim=rotary_dim,
+                k_perm=k_perm,
+                v_perm=v_perm,
+                layout="prefix",
+            )
+        self.assertTrue(torch.equal(q_nope.weight, q_snap))
+        self.assertTrue(torch.equal(k_nope.weight, k_snap))
+        self.assertTrue(torch.equal(v_nope.weight, v_snap))
+        self.assertTrue(torch.equal(o_nope.weight, o_snap))
+
+        # 4. P2-07 & P2-3: DEFECT rejects overlapping fixed_layers/layer_options; D=1 OSCAR works!
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            p58.exhaustive_search_bolt_64_configs(
+                {5: {8: (1.0, 0.1), 4: (0.5, 0.4)}},
+                budget_bytes=10.0,
+                fixed_layers={5: (1.0, 0.1)},
+            )
+        rv_1d, sc_1d, _ = p58.fit_oscar_scales_and_value_rotation(torch.randn(8, 1), use_channel_scales=True)
+        self.assertEqual(tuple(rv_1d.shape), (1, 1))
+        self.assertIsNotNone(sc_1d)
+        self.assertEqual(tuple(sc_1d.shape), (1,))
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_p1_05_p1_06_p1_07_w20_lever3_connectivity_metadata_abstention_and_lever4_nan(self) -> None:
+        import torch
+        import train_approach2_mongrel_kv_lora as t2
+
+        # 1. P1-05 / P1-5: Lever #3 requires live/two-pass doc grad path (`prob > 0` for p10b)
+        with self.assertRaisesRegex(ValueError, "w20-quant-margin-weight"):
+            t2.validate_p10b_distill_args(w20_quant_margin_weight=0.1)
+        with self.assertRaisesRegex(ValueError, "w20-quant-margin-weight"):
+            t2.validate_p10b_distill_args(w20_quant_margin_weight=0.1, logit_weight=0.5, prob=0.0)
+        t2.validate_p10b_distill_args(w20_quant_margin_weight=0.1, logit_weight=0.5, prob=0.5)
+        t2.validate_p10b_distill_args(w20_quant_margin_weight=0.1, w20_two_pass_doc_vjp=True)
+        t2.validate_p10b_distill_args(w20_quant_margin_weight=0.1, live_doc_kv_grad=True)
+        t2.validate_p10b_distill_args(
+            w20_quant_margin_weight=0.1, w20_quant_margin_allow_detached_doc=True
+        )
+
+        # 2. P1-06: Metadata preservation & strict abstention classification
+        row_in = {
+            "bridge_doc_ids": ["10", "30"],
+            "is_hard_positive": True,
+            "sparse_needle": True,
+            "abstain": False,
+        }
+        ex_out: Dict[str, Any] = {"question": "Q", "doc_txt": "D", "answer": "HTTP 404 means Not Found [mem:7]"}
+        t2._preserve_w20_example_metadata(row_in, ex_out)
+        self.assertEqual(ex_out["bridge_doc_ids"], ["10", "30"])
+        self.assertTrue(ex_out["is_hard_positive"])
+        self.assertTrue(ex_out["sparse_needle"])
+        self.assertFalse(ex_out["abstain"])
+        # Positive answer containing "Not Found" MUST NOT be classified as abstention!
+        self.assertFalse(t2._is_abstention_example({"answer": "HTTP 404 means Not Found [mem:7]"}))
+        self.assertFalse(t2._is_abstention_example({"answer": "The server returned 404 Not Found [mem:7]"}))
+        self.assertTrue(t2._is_abstention_example({"answer": t2.ABSTAIN_ANSWER}))
+        self.assertTrue(t2._is_abstention_example({"answer": "[mem:none] Insufficient evidence in context."}))
+        self.assertTrue(t2._is_abstention_example({"answer": "Any text", "is_abstain": True}))
+
+        # 3. P1-07: Lever #4 nonfinite interaction NEVER converts max(0.0, nan) into 0.0!
+        class _NanCtrl:
+            def set_off(self) -> None:
+                return
+
+            def set_concat_kv(self, *args: Any, **kwargs: Any) -> None:
+                return
+
+        class _NanModel:
+            def __call__(self, input_ids: torch.Tensor, **kwargs: Any):
+                b, t = input_ids.shape
+                logits = torch.full((b, t, 8), float("nan"), dtype=torch.float32)
+                return type("_Out", (), {"logits": logits})()
+
+        kv_dummy = {5: (torch.zeros(1, 1, 2, 4), torch.zeros(1, 1, 2, 4))}
+        val, diag = t2.run_w20_multihop_interaction_step(
+            torch,
+            _NanModel(),
+            _NanCtrl(),
+            scope_layers=[5],
+            device=torch.device("cpu"),
+            kv_ab=kv_dummy,
+            d_len_ab=2,
+            kv_a=kv_dummy,
+            d_len_a=2,
+            kv_b=kv_dummy,
+            d_len_b=2,
+            qa_ids=[1, 2, 5, 6],
+            q_len=2,
+            weight=0.2,
+            tau=0.5,
+        )
+        self.assertIsNone(val)
+        self.assertEqual(diag["active_fraction"], 0.0)
+        self.assertEqual(diag["nonfinite_skipped"], 1.0)
+
+    def test_p1_08_p1_09_p2_15_locked_expanded_eval_hardening(self) -> None:
+        import build_locked_expanded_eval as ble
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. P1-08: All 5 reproduced synthetic overlap probes MUST be caught!
+            shared_interior = "the distributed raft consensus commit quorum requires majority acknowledgment before apply"
+            tr_p = Path(td) / "train_probes.jsonl"
+            tr_rows = [
+                {"user": "Context:\nfoo\n\nQuestion:\nWhat port does billing_service use?"},
+                {"question": "Unrelated question A", "metadata": {"question_id": "meta_qid_77"}},
+                {"question": "What is Bob's city?"},
+                {"question": f"Prefix Alpha 123: {shared_interior} -- suffix alpha 999."},
+                {"question": "Unrelated gold doc holder", "gold_ids": [88801], "gold_doc_texts": ["Secret internal design specification for quantum_bus_v9 module."]},
+            ]
+            tr_p.write_text("\n".join(json.dumps(r) for r in tr_rows) + "\n", encoding="utf-8")
+            tidx = ble.build_training_disjointness_index([tr_p])
+
+            probes = [
+                ({"query_id": "p1", "domain": "d", "query_text": "What port does billing_service use?"}, "exact_query_sha256"),
+                ({"query_id": "meta_qid_77", "domain": "d", "query_text": "Completely different wording"}, "entity_id_overlap"),
+                ({"query_id": "p3", "domain": "d", "query_text": "What is Bob's city"}, "punct_stripped_query_sha256"),
+                ({"query_id": "p4", "domain": "d", "query_text": f"Different wrapper XYZ: {shared_interior} !! other tail"}, "substring_text_overlap"),
+                ({"query_id": "p5", "domain": "d", "query_text": "Distinct question five", "gold_ids": [88801]}, "gold_doc_id_overlap"),
+                ({"query_id": "p6", "domain": "d", "query_text": "Distinct question six", "gold_doc_texts": ["Secret internal design specification for quantum_bus_v9 module."]}, "gold_doc_content_overlap"),
+            ]
+            for row, expected_kind in probes:
+                ovs = ble.find_training_overlaps([row], tidx)
+                self.assertEqual(len(ovs), 1, f"Expected overlap {expected_kind} for {row}, got {ovs}")
+                self.assertEqual(ovs[0]["kind"], expected_kind)
+
+            # Uninspectable training row MUST fail closed!
+            bad_tr = Path(td) / "bad_train.jsonl"
+            bad_tr.write_text(json.dumps({"unrecognized_key": 42}) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "uninspectable"):
+                ble.build_training_disjointness_index([bad_tr])
+
+            # 2. P1-09 & P2-15: Incomplete locked_120 superset, content drift, missing --locked-120,
+            #    cross-domain identical query_id, and mixed numeric/string query_id sorting!
+            r1 = {"query_id": 1, "domain": "dom_a", "query_text": "Dom A query 1", "expected_answer": "ans_a1"}
+            r2 = {"query_id": "abc", "domain": "dom_a", "query_text": "Dom A query abc", "expected_answer": "ans_a2"}
+            r3 = {"query_id": 1, "domain": "dom_b", "query_text": "Dom B query 1", "expected_answer": "ans_b1"}
+            # Same query_id=1 in TWO different domains MUST NOT collide; mixed int/str sort cleanly!
+            sel, st = ble.select_expanded_locked_eval(
+                [r1, r2, r3],
+                domain_quotas={"dom_a": 2, "dom_b": 1},
+                locked_120_qids={("dom_a", "1"), ("dom_a", "abc")},
+                superset_locked_120=True,
+                min_symbol_rows=0,
+            )
+            self.assertEqual(len(sel), 3)
+            self.assertEqual(st["total_in_locked_120"], 2)
+
+            # Incomplete superset fails closed!
+            with self.assertRaisesRegex(RuntimeError, "SUPERSET VIOLATION"):
+                ble.select_expanded_locked_eval(
+                    [r1],
+                    domain_quotas={"dom_a": 2},
+                    locked_120_qids={("dom_a", "1"), ("dom_a", "2")},
+                    superset_locked_120=True,
+                    min_symbol_rows=0,
+                )
+
+            # Content drift on a locked_120 row fails closed!
+            r1_drift = dict(r1, expected_answer="TAMPERED")
+            with self.assertRaisesRegex(RuntimeError, "CONTENT DRIFT"):
+                ble.select_expanded_locked_eval(
+                    [r1_drift],
+                    domain_quotas={"dom_a": 1},
+                    locked_120_qids={("dom_a", "1")},
+                    locked_120_content_hashes={("dom_a", "1"): ble._canonical_row_content_sha256(r1)},
+                    superset_locked_120=True,
+                    min_symbol_rows=0,
+                )
+
+            # Missing --locked-120 fails closed when superset or disjoint is requested!
+            src_only = Path(td) / "src_only.jsonl"
+            src_only.write_text(json.dumps(r1) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "--locked-120"):
+                ble.build_locked_expanded_split(
+                    src_only, Path(td) / "out.jsonl", train_paths=[tr_p], locked_120_path=None, superset_locked_120=True
+                )
+
+            # P1-4: SWE-agent wrapper framing does NOT falsely collide distinct issues, AND
+            # missing-domain rows ARE filtered cleanly by `filter_overlapping_candidates=True`!
+            tr_swe = Path(td) / "tr_swe.jsonl"
+            tr_swe.write_text(
+                "\n".join(
+                    [
+                        json.dumps({
+                            "question": (
+                                "<uploaded_files>\n/testbed\n</uploaded_files>\n"
+                                "I've uploaded a python code repository in the directory /testbed. "
+                                "Consider the following PR description:\n\n<pr_description>\n"
+                                "Fix memory leak in alpha_worker_pool_v9 when shutting down sockets."
+                            )
+                        }),
+                        json.dumps({"question": "Leaked missing-domain query exact text match!"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            tidx_swe = ble.build_training_disjointness_index([tr_swe])
+            clean_swe_cand = {
+                "query_id": "swe_clean_1",
+                "domain": "swe_locked_eval",
+                "query_text": (
+                    "<uploaded_files>\n/testbed\n</uploaded_files>\n"
+                    "I've uploaded a python code repository in the directory /testbed. "
+                    "Consider the following PR description:\n\n<pr_description>\n"
+                    "Support custom TLS cipher suites in beta_http_router_v3 handshake."
+                ),
+                "expected_answer": "beta_http_router_v3",
+            }
+            self.assertEqual(ble.find_training_overlaps([clean_swe_cand], tidx_swe), [])
+            missing_dom_src = Path(td) / "missing_dom_src.jsonl"
+            missing_dom_src.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"query_id": "m1", "query_text": "Leaked missing-domain query exact text match!", "expected_answer": "bad"}),
+                        json.dumps(clean_swe_cand),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            m_md = ble.build_locked_expanded_split(
+                missing_dom_src,
+                Path(td) / "missing_dom_out.jsonl",
+                train_paths=[tr_swe],
+                locked_120_path=None,
+                superset_locked_120=False,
+                domain_quotas={"swe_locked_eval": 1, "unknown": 1},
+                min_total_rows=1,
+                min_symbol_rows=0,
+                filter_overlapping_candidates=True,
+                seed=42,
+            )
+            self.assertEqual(m_md["pre_filtered_overlap_count"], 1)
+            self.assertEqual(m_md["final_overlap_count"], 0)
+            self.assertEqual(m_md["total_selected"], 1)
+
+    def test_p1_10_to_p1_15_p2_08_p2_12_eval_hardening(self) -> None:
+        import os
+        import eval_external_public_suite as ext
+        import eval_longmemeval_s as lme
+        import analyze_suite2_6buckets as b6
+
+        # 1. P1-10: Contradictory Cat-5 refusal + trap answer MUST mark trap_leaked=True & abstain_recall=0.0;
+        #    empty prediction MUST NOT earn abstention credit!
+        sc_contra = ext.score_external_prediction(
+            "I don't know the date. She lives in Paris.",
+            "Paris",
+            is_abstention_item=True,
+            adversarial_answer="Paris",
+        )
+        self.assertTrue(sc_contra["trap_leaked"])
+        self.assertEqual(sc_contra["abstain_recall"], 0.0)
+
+        sc_empty = ext.score_external_prediction(
+            "", "Paris", is_abstention_item=True, adversarial_answer="Paris"
+        )
+        self.assertTrue(sc_empty["empty_output"])
+        self.assertFalse(sc_empty["pred_abstained"])
+        self.assertEqual(sc_empty["abstain_recall"], 0.0)
+        self.assertFalse(lme.is_abstention_prediction(""))
+
+        # 2. P1-11 & P1-12 & P1-13: Duplicate QIDs rejected, mismatched traces rejected,
+        #    empty retrieval & missing mem_off fail strict promotion, LoCoMo clusters by sample_id!
+        dup_row = {
+            "question_id": "dup_1",
+            "question_type": "bridge",
+            "is_abstention": False,
+            "empty_retrieval": False,
+            "arms": {
+                "mem_off": {"pred": "x", "score": ext.score_external_prediction("x", "Paris")},
+                "prompt_text_rag": {"pred": "Paris", "score": ext.score_external_prediction("Paris", "Paris")},
+                "mongrel_kv_l23q8_restq4": {"pred": "Paris", "score": ext.score_external_prediction("Paris", "Paris")},
+            },
+        }
+        with self.assertRaisesRegex(ValueError, "Duplicate question_id"):
+            ext.summarize_external_traces(
+                [dup_row, dup_row],
+                ["mem_off", "prompt_text_rag", "mongrel_kv_l23q8_restq4"],
+                n_boot=20,
+                strict_promotion=True,
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            ta = Path(td) / "a.jsonl"
+            tb = Path(td) / "b.jsonl"
+            ta.write_text(json.dumps({"question_id": "q1", "question": "Q A?", "gold_answer": "Alpha", "is_abstention": False, "arms": {"a": {"score": {"ans_f1": 1.0, "contains_gold": 1.0}}}}) + "\n", encoding="utf-8")
+            tb.write_text(json.dumps({"question_id": "q1", "question": "Q B?", "gold_answer": "Beta", "is_abstention": False, "arms": {"b": {"score": {"ans_f1": 1.0, "contains_gold": 1.0}}}}) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Mismatched question text"):
+                ext.compare_external_traces(ta, "a", tb, "b", n_boot=20)
+
+        # Missing mem_off marks causal_ok="unavailable" and fails strict_promotion;
+        # LoCoMo clustered bootstrap reports n_clusters < n_paired!
+        locomo_rows = []
+        for c in range(10):
+            for q in range(22):
+                idx = c * 22 + q
+                locomo_rows.append(
+                    {
+                        "question_id": f"loc_{idx}",
+                        "sample_id": f"conv_{c}",
+                        "question_type": "cat_1",
+                        "is_abstention": False,
+                        "empty_retrieval": False,
+                        "arms": {
+                            "prompt_text_rag": {"pred": "Yes", "score": ext.score_external_prediction("Yes", "Yes")},
+                            "mongrel_kv_l23q8_restq4": {"pred": "Yes", "score": ext.score_external_prediction("Yes", "Yes")},
+                        },
+                    }
+                )
+        rep_no_memoff = ext.summarize_external_traces(
+            locomo_rows,
+            ["prompt_text_rag", "mongrel_kv_l23q8_restq4"],
+            n_boot=100,
+            strict_promotion=True,
+        )
+        sp = rep_no_memoff["strict_promotion"]["mongrel_kv_l23q8_restq4"]
+        self.assertEqual(sp["checks"]["causal_lift_over_mem_off"], "unavailable")
+        self.assertEqual(sp["checks"]["startup_equiv_gate_ok"], "unavailable")
+        self.assertFalse(sp["passed_strict_promotion"])
+        f1_cmp = rep_no_memoff["paired_bootstrap_vs_rag"]["mongrel_kv_l23q8_restq4"]["non_abs_ans_f1"]
+        self.assertEqual(f1_cmp["n_paired"], 220)
+        self.assertEqual(f1_cmp["n_clusters"], 10)
+        self.assertEqual(f1_cmp["clustering_unit"], "sample_id")
+
+        # P1-2 & P1-3: Skipped/unverified startup equiv gate AND single-cluster (n_clusters==1)
+        # MUST BOTH fail strict promotion!
+        one_cluster_rows = [
+            {
+                "question_id": f"one_c_{i}",
+                "sample_id": "ONLY_ONE_CONVERSATION",
+                "question_type": "cat_1",
+                "is_abstention": False,
+                "empty_retrieval": False,
+                "arms": {
+                    "mem_off": {"pred": "wrong", "score": ext.score_external_prediction("wrong", "Yes")},
+                    "prompt_text_rag": {"pred": "Yes", "score": ext.score_external_prediction("Yes", "Yes")},
+                    "mongrel_kv_l23q8_restq4": {"pred": "Yes", "score": ext.score_external_prediction("Yes", "Yes")},
+                },
+            }
+            for i in range(210)
+        ]
+        rep_one_c = ext.summarize_external_traces(
+            one_cluster_rows,
+            ["mem_off", "prompt_text_rag", "mongrel_kv_l23q8_restq4"],
+            n_boot=100,
+            strict_promotion=True,
+            startup_equiv_passed=True,
+        )
+        c1_boot = rep_one_c["paired_bootstrap_vs_rag"]["mongrel_kv_l23q8_restq4"]["non_abs_ans_f1"]
+        self.assertTrue(c1_boot["insufficient_clusters"])
+        self.assertEqual(c1_boot["p_two_sided"], 1.0)
+        self.assertEqual(c1_boot["ci95"], [-1.0, 1.0])
+        sp_c1 = rep_one_c["strict_promotion"]["mongrel_kv_l23q8_restq4"]
+        self.assertFalse(sp_c1["checks"]["sufficient_clusters"])
+        self.assertFalse(sp_c1["passed_strict_promotion"])
+
+        # Skipped startup equiv gate (startup_equiv_passed=False) fails strict_promotion even with 10 clusters!
+        loc_with_memoff = []
+        for r in locomo_rows:
+            nr = dict(r, arms=dict(r["arms"], mem_off={"pred": "wrong", "score": ext.score_external_prediction("wrong", "Yes")}))
+            loc_with_memoff.append(nr)
+        rep_skip_eq = ext.summarize_external_traces(
+            loc_with_memoff,
+            ["mem_off", "prompt_text_rag", "mongrel_kv_l23q8_restq4"],
+            n_boot=100,
+            strict_promotion=True,
+            startup_equiv_passed=False,
+        )
+        sp_sk = rep_skip_eq["strict_promotion"]["mongrel_kv_l23q8_restq4"]
+        self.assertFalse(sp_sk["checks"]["startup_equiv_gate_ok"])
+        self.assertFalse(sp_sk["passed_strict_promotion"])
+
+        # 3. P1-14, P1-15, P2-12: Tri-state judge verdict, authoritative dataset, unrounded McNemar,
+        #    p_resolution = 2/(B+1), and scoped OPENAI_API_KEY!
+        self.assertEqual(lme.parse_official_longmemeval_judge_verdict_tri("Yes"), "yes")
+        self.assertEqual(lme.parse_official_longmemeval_judge_verdict_tri("No"), "no")
+        self.assertEqual(lme.parse_official_longmemeval_judge_verdict_tri("The answer is no, not yes."), "invalid")
+        self.assertEqual(lme.parse_official_longmemeval_judge_verdict_tri("Answer: no. Yes would be incorrect."), "invalid")
+        self.assertEqual(lme.parse_official_longmemeval_judge_verdict_tri(""), "invalid")
+
+        # Unrounded exact McNemar: (25, 0) = 2 * 2^-25 = 5.960464477539063e-08 (NOT 0.0!)
+        p_25 = lme.compute_mcnemar_exact_p(25, 0)
+        self.assertAlmostEqual(p_25, 2.0 * (0.5 ** 25), places=14)
+        self.assertGreater(p_25, 0.0)
+
+        # Bootstrap p_resolution == 2 / (B + 1) and unrounded ci95_raw exposed
+        boot_rows = [
+            {
+                "question_type": "s",
+                "is_abstention": False,
+                "arms": {"a": {"score": {"ans_f1": 1.0}}, "b": {"score": {"ans_f1": 0.0}}},
+            }
+            for _ in range(10)
+        ]
+        boot = lme.compute_stratified_paired_bootstrap(
+            boot_rows, "a", "b", "ans_f1", n_boot=99, seed=7
+        )
+        self.assertAlmostEqual(boot["p_resolution"], 2.0 / 100.0, places=10)
+        self.assertIn("ci95_raw", boot)
+
+        # P1-15: OPENAI_API_KEY NOT inherited by custom compatible endpoints!
+        old_key = os.environ.get("OPENAI_API_KEY")
+        old_custom = os.environ.get("TEST_CUSTOM_JUDGE_KEY")
+        try:
+            os.environ["OPENAI_API_KEY"] = "sk-openai-only-secret"
+            os.environ["TEST_CUSTOM_JUDGE_KEY"] = "sk-local-explicit"
+            b_local = lme.OpenAICompatibleJudgeBackend("http://127.0.0.1:8000/v1", "local-judge")
+            self.assertEqual(b_local.api_key, "")
+            # P2-1: Plaintext http://api.openai.com MUST NOT inherit OPENAI_API_KEY!
+            b_openai_http = lme.OpenAICompatibleJudgeBackend("http://api.openai.com/v1", "gpt-4o-mini")
+            self.assertEqual(b_openai_http.api_key, "")
+            b_openai = lme.OpenAICompatibleJudgeBackend("https://api.openai.com/v1", "gpt-4o-mini")
+            self.assertEqual(b_openai.api_key, "sk-openai-only-secret")
+            b_env = lme.OpenAICompatibleJudgeBackend(
+                "http://127.0.0.1:8000/v1", "local-judge", api_key_env="TEST_CUSTOM_JUDGE_KEY"
+            )
+            self.assertEqual(b_env.api_key, "sk-local-explicit")
+        finally:
+            if old_key is None:
+                os.environ.pop("OPENAI_API_KEY", None)
+            else:
+                os.environ["OPENAI_API_KEY"] = old_key
+            if old_custom is None:
+                os.environ.pop("TEST_CUSTOM_JUDGE_KEY", None)
+            else:
+                os.environ["TEST_CUSTOM_JUDGE_KEY"] = old_custom
+
+        # P1-14: Authoritative --dataset-path rejects unknown QID and metadata conflict!
+        with tempfile.TemporaryDirectory() as td:
+            ds_p = Path(td) / "ds.json"
+            ds_p.write_text(
+                json.dumps([
+                    {"question_id": "q1", "question_type": "single-session-user", "question": "True Q?", "answer": "Seattle"}
+                ]),
+                encoding="utf-8",
+            )
+            bad_pred = Path(td) / "bad_pred.jsonl"
+            bad_pred.write_text(
+                json.dumps({"question_id": "q_unknown", "question_type": "single-session-user", "question": "?", "gold_answer": "X", "arms": {"a": {"pred": "X"}}}) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "not found in authoritative"):
+                lme.run_offline_judge_predictions([bad_pred], judge_fn=lambda p: "Yes", dataset_path=str(ds_p), n_boot=10)
+
+            conflict_pred = Path(td) / "conflict_pred.jsonl"
+            conflict_pred.write_text(
+                json.dumps({"question_id": "q1", "question_type": "multi-session", "question": "True Q?", "gold_answer": "Seattle", "arms": {"a": {"pred": "Seattle"}}}) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Conflicting question_type"):
+                lme.run_offline_judge_predictions([conflict_pred], judge_fn=lambda p: "Yes", dataset_path=str(ds_p), n_boot=10)
+
+        # 4. P2-08: Explicit empty retained_hit_ids=[] preserved (no fallback) + trigger-eligible ceiling!
+        tr_empty_ret = {
+            "query_id": 1,
+            "prediction": "[mem:10] val",
+            "retained_hit_ids": [],
+            "truncated_hit_ids": [],
+            "pack_was_truncated": False,
+            "score": {"ans_f1": 0.0, "sym_f1": 0.0, "abstain": False},
+        }
+        lk_row = {
+            "query_id": 1,
+            "domain": "swe",
+            "abstain": False,
+            "gold_ids": [10],
+            "expected_answer": "target_sym",
+        }
+        mhits = [{"id": 10, "content": "target_sym full text", "truncated": False}]
+        # Explicit retained_hit_ids=[] MUST NOT fall back to mhits -> gold is absent (bucket 4)!
+        cls = b6.classify_two_hop_recoverability_row(tr_empty_ret, lk_row, manifest_hits=mhits)
+        self.assertEqual(cls["bucket"], "bucket_4_incorrect_gold_absent")
+        self.assertFalse(cls["would_trigger_2hop"])
+        rep_b6 = b6.summarize_two_hop_recoverability([cls])
+        self.assertIn("trigger_eligible_2hop_ceiling", rep_b6)
+        self.assertEqual(rep_b6["trigger_eligible_2hop_ceiling"]["b2_trigger_eligible_count"], 0)
 
 
 if __name__ == "__main__":

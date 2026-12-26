@@ -132,9 +132,19 @@ def _resolve_rank_and_physical_orders(
     raw_hit_ids = [str(x) for x in (tr.get("hit_ids") or tr.get("original_hit_ids") or [])]
     if not raw_hit_ids and manifest_hits:
         raw_hit_ids = [str(h.get("doc_id", h.get("id", ""))) for h in manifest_hits if h.get("doc_id", h.get("id", "")) != ""]
-    retained_phys = [str(x) for x in (tr.get("retained_hit_ids") or tr.get("retained_ids") or [])]
-    if not retained_phys and manifest_hits:
-        retained_phys = [str(h.get("doc_id", h.get("id", ""))) for h in manifest_hits if h.get("doc_id", h.get("id", "")) != ""]
+    # P2-08: Preserve explicit empty `retained_hit_ids=[]` (do NOT fall back to manifest_hits!).
+    has_explicit_retained = ("retained_hit_ids" in tr and tr["retained_hit_ids"] is not None) or (
+        "retained_ids" in tr and tr["retained_ids"] is not None
+    )
+    if has_explicit_retained:
+        raw_ret = tr["retained_hit_ids"] if ("retained_hit_ids" in tr and tr["retained_hit_ids"] is not None) else tr["retained_ids"]
+        retained_phys = [str(x) for x in raw_ret]
+    else:
+        retained_phys = (
+            [str(h.get("doc_id", h.get("id", ""))) for h in manifest_hits if h.get("doc_id", h.get("id", "")) != ""]
+            if manifest_hits
+            else []
+        )
 
     if not raw_hit_ids:
         raw_hit_ids = list(retained_phys)
@@ -906,6 +916,15 @@ def _summarize_two_hop_subset(items: Sequence[Dict[str, Any]]) -> Dict[str, Any]
         sum(1.0 if it["bucket"] == "bucket_2_incorrect_right_cite_omitted" else float(it["ans_f1"]) for it in ans_items)
         / float(n)
     )
+    ub_ans_trig_eligible = (
+        sum(
+            1.0
+            if (it["bucket"] == "bucket_2_incorrect_right_cite_omitted" and it["would_trigger_2hop"])
+            else float(it["ans_f1"])
+            for it in ans_items
+        )
+        / float(n)
+    )
     sym_items = [it for it in ans_items if it["sym_f1"] is not None]
     if sym_items:
         cur_sym: Optional[float] = round(
@@ -919,9 +938,19 @@ def _summarize_two_hop_subset(items: Sequence[Dict[str, Any]]) -> Dict[str, Any]
             / float(len(sym_items)),
             5,
         )
+        ub_sym_trig_eligible: Optional[float] = round(
+            sum(
+                1.0
+                if (it["bucket"] == "bucket_2_incorrect_right_cite_omitted" and it["would_trigger_2hop"])
+                else float(it["sym_f1"])
+                for it in sym_items
+            )
+            / float(len(sym_items)),
+            5,
+        )
         delta_sym: Optional[float] = round(ub_sym - cur_sym, 5)
     else:
-        cur_sym = ub_sym = delta_sym = None
+        cur_sym = ub_sym = ub_sym_trig_eligible = delta_sym = None
 
     trunc_miss_trig = b2_trig + b3_trig
     cite_prec_trunc_miss = (
@@ -933,6 +962,11 @@ def _summarize_two_hop_subset(items: Sequence[Dict[str, Any]]) -> Dict[str, Any]
         "n_gold_abstain": n_abs,
         "separate_from_1shot_9_of_9": True,
         "buckets": buckets_out,
+        "trigger_eligible_2hop_ceiling": {
+            "b2_trigger_eligible_count": b2_trig,
+            "ans_f1_upper_bound": round(ub_ans_trig_eligible, 5),
+            "sym_f1_upper_bound": ub_sym_trig_eligible,
+        },
         "sub_breakdowns": {
             "bucket_1_redundant_trigger_risk": b1_trig,
             "bucket_2_manifest_span_omitted": b2_manifest_omitted,

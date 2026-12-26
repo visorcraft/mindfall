@@ -14103,6 +14103,15 @@ fn increment_b2_cmi_trust_ring_dominance_and_exact_mem_load_and_mcp_get() {
             "jsonrpc":"2.0","id":4,"method":"tools/call",
             "params":{"name":"mindfall_get","arguments":{"id":id_v1,"mode":"active_head","as_of":"150"}}
         }),
+        // P2-04: non-string `mode` MUST fail closed instead of silently defaulting to "exact".
+        serde_json::json!({
+            "jsonrpc":"2.0","id":5,"method":"tools/call",
+            "params":{"name":"mindfall_get","arguments":{"id":id_v1,"mode":123}}
+        }),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":6,"method":"tools/call",
+            "params":{"name":"mindfall_get","arguments":{"id":id_v1,"mode":true}}
+        }),
     ];
     let inp = reqs
         .iter()
@@ -14135,7 +14144,7 @@ fn increment_b2_cmi_trust_ring_dominance_and_exact_mem_load_and_mcp_get() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(resps.len(), 4);
+    assert_eq!(resps.len(), 6);
     assert!(resps[0]["result"]["tools"]
         .as_array()
         .unwrap()
@@ -14159,6 +14168,8 @@ fn increment_b2_cmi_trust_ring_dominance_and_exact_mem_load_and_mcp_get() {
     );
     assert_eq!(resps[2]["result"]["isError"], true);
     assert_eq!(resps[3]["result"]["isError"], true);
+    assert_eq!(resps[4]["result"]["isError"], true);
+    assert_eq!(resps[5]["result"]["isError"], true);
 
     // 5. P1-2: Live ProtocolExecutor P3 flood immunity on BOTH QueryMode::Hybrid (limit=2, use_stage2=false)
     //    AND QueryMode::Exact (limit=1) — 3x high-scoring ExternalUntrusted copies must NEVER crowd out UserAsserted!
@@ -14753,17 +14764,18 @@ fn increment_c_single_level_transactional_hybrid_branch_fork_rewind_lifecycle() 
             .close_and_rewind_hybrid_branch(
                 h1.branch_id,
                 bad,
-                Stage0MaskedBranchSummary {
-                    branch_id: h1.branch_id,
-                    summary_text: "Compact Stage-0 summary".into(),
-                    masked_observation_refs: vec!["tool_log:1".into()],
-                    omitted_raw_bytes: 8192,
-                    masked_before_main_ingest: true,
-                },
+                Stage0MaskedBranchSummary::from_stage0_masker(
+                    h1.branch_id,
+                    &[("tool_log_1", "raw stdout payload")],
+                    "Compact Stage-0 summary",
+                    256,
+                )
+                .unwrap(),
             )
             .is_err());
     }
-    // Unmasked Stage-0 close (masked_before_main_ingest == false) MUST fail closed!
+    // Unmasked Stage-0 close (masked_before_main_ingest == false) AND forged summaries without
+    // Stage-0 masker provenance MUST fail closed!
     assert!(rt
         .close_and_rewind_hybrid_branch(
             h1.branch_id,
@@ -14774,6 +14786,23 @@ fn increment_c_single_level_transactional_hybrid_branch_fork_rewind_lifecycle() 
                 masked_observation_refs: vec![],
                 omitted_raw_bytes: 0,
                 masked_before_main_ingest: false,
+                masker_provenance: None,
+                raw_input_sha256: None,
+            },
+        )
+        .is_err());
+    assert!(rt
+        .close_and_rewind_hybrid_branch(
+            h1.branch_id,
+            &scope,
+            Stage0MaskedBranchSummary {
+                branch_id: h1.branch_id,
+                summary_text: "Forged summary without Stage-0 masker provenance".into(),
+                masked_observation_refs: vec!["obs_1".into()],
+                omitted_raw_bytes: 128,
+                masked_before_main_ingest: true,
+                masker_provenance: None,
+                raw_input_sha256: None,
             },
         )
         .is_err());
@@ -14783,13 +14812,13 @@ fn increment_c_single_level_transactional_hybrid_branch_fork_rewind_lifecycle() 
         .close_and_rewind_hybrid_branch(
             h1.branch_id,
             &scope,
-            Stage0MaskedBranchSummary {
-                branch_id: h1.branch_id,
-                summary_text: "Verified 366 Rust tests passed; full log archived off-state.".into(),
-                masked_observation_refs: vec!["obs_test_run_1".into()],
-                omitted_raw_bytes: 65_536,
-                masked_before_main_ingest: true,
-            },
+            Stage0MaskedBranchSummary::from_stage0_masker(
+                h1.branch_id,
+                &[("obs_test_run_1", &"x".repeat(4096))],
+                "Verified 366 Rust tests passed; full log archived off-state.",
+                512,
+            )
+            .unwrap(),
         )
         .unwrap();
     assert_eq!(closed.state, BranchCheckpointState::ClosedHotPinned);
@@ -14889,13 +14918,13 @@ fn increment_c_single_level_transactional_hybrid_branch_fork_rewind_lifecycle() 
         .close_and_rewind_hybrid_branch(
             h_t2.branch_id,
             &scope_t2,
-            Stage0MaskedBranchSummary {
-                branch_id: h_t2.branch_id,
-                summary_text: "Cross-tenant hijack attempt".into(),
-                masked_observation_refs: vec![],
-                omitted_raw_bytes: 0,
-                masked_before_main_ingest: true,
-            },
+            Stage0MaskedBranchSummary::from_stage0_masker(
+                h_t2.branch_id,
+                &[("hijack_obs", "raw")],
+                "Cross-tenant hijack attempt",
+                256,
+            )
+            .unwrap(),
         )
         .is_err());
     assert!(rt.abort_hybrid_branch(h_t2.branch_id, &scope_t2).is_err());
@@ -14904,13 +14933,13 @@ fn increment_c_single_level_transactional_hybrid_branch_fork_rewind_lifecycle() 
         .close_and_rewind_hybrid_branch(
             h_t2.branch_id,
             &scope_t2,
-            Stage0MaskedBranchSummary {
-                branch_id: h_t2.branch_id,
-                summary_text: "Tenant 2 summary".into(),
-                masked_observation_refs: vec!["t2_obs".into()],
-                omitted_raw_bytes: 1024,
-                masked_before_main_ingest: true,
-            },
+            Stage0MaskedBranchSummary::from_stage0_masker(
+                h_t2.branch_id,
+                &[("t2_obs", &"y".repeat(1024))],
+                "Tenant 2 summary",
+                256,
+            )
+            .unwrap(),
         )
         .unwrap();
 
@@ -14935,6 +14964,244 @@ fn increment_c_single_level_transactional_hybrid_branch_fork_rewind_lifecycle() 
             .unwrap()
             .working_set
             .get(&h_t2.working_set_key)
+            .unwrap()
+            .pin_count,
+        1
+    );
+}
+
+#[test]
+fn codex_r4_p1_01_p1_02_p2_01_hybrid_branch_authority_invalidation_and_pin_safety() {
+    use mindfall::memory_page::{
+        BranchAuthScope, BranchRestoreMode, MongrelKvPageSession, Stage0MaskedBranchSummary,
+        MAX_STAGE0_BRANCH_SUMMARY_CHARS, STAGE0_BRANCH_MASKER_PROVENANCE,
+    };
+    use mindfall::working_set::WorkingSetBudget;
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    let tmp_db = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(tmp_db.path(), 16).unwrap());
+    let sess_arc = Arc::new(Mutex::new(MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 1024,
+            max_entries: 2,
+        },
+        128,
+        1_000_000.0,
+    )));
+    let session_id = sess_arc.lock().unwrap().session_id();
+    let valid_sha = "b".repeat(64);
+
+    let mut allowed = HashSet::new();
+    allowed.insert(7);
+    let mut rt = MindfallRuntime::new(
+        Arc::clone(&store),
+        ScriptedLlamaBackend::from_script("ok\n<mem_noop/>"),
+        None,
+        RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 7,
+            allowed_repos: Some(allowed),
+            min_policy_generation: 5,
+            allow_mutations: false,
+            ..RuntimeConfig::default()
+        },
+    )
+    .with_kv_page_session(Some(Arc::clone(&sess_arc)));
+
+    // 1. P1-01: Runtime authority enforces repo allowlist, min_policy_generation, and snapshot_epoch > 0.
+    let bad_repo_scope = BranchAuthScope {
+        tenant_id: 1,
+        repo_id: 99,
+        session_id,
+        policy_generation: 5,
+        snapshot_epoch: 10,
+    };
+    assert!(rt
+        .fork_hybrid_branch("chsp_bad_repo", &valid_sha, 256, bad_repo_scope)
+        .is_err());
+    let stale_pol_scope = BranchAuthScope {
+        tenant_id: 1,
+        repo_id: 7,
+        session_id,
+        policy_generation: 4,
+        snapshot_epoch: 10,
+    };
+    assert!(rt
+        .fork_hybrid_branch("chsp_stale_pol", &valid_sha, 256, stale_pol_scope)
+        .is_err());
+    let zero_epoch_scope = BranchAuthScope {
+        tenant_id: 1,
+        repo_id: 7,
+        session_id,
+        policy_generation: 5,
+        snapshot_epoch: 0,
+    };
+    assert!(rt
+        .fork_hybrid_branch("chsp_zero_epoch", &valid_sha, 256, zero_epoch_scope)
+        .is_err());
+
+    let ok_scope = BranchAuthScope {
+        tenant_id: 1,
+        repo_id: 7,
+        session_id,
+        policy_generation: 5,
+        snapshot_epoch: 10,
+    };
+    let h1 = rt
+        .fork_hybrid_branch("chsp_ok_1", &valid_sha, 512, ok_scope.clone())
+        .unwrap();
+    // P1-02: Explicit metadata-only restore mode.
+    assert_eq!(h1.restore_mode, BranchRestoreMode::MetadataBookmarkOnly);
+
+    // P1-01: Raising runtime min_policy_generation immediately blocks restore & close on obsolete
+    // bookmark, while cleanup-only `abort_hybrid_branch` still succeeds for matching tenant+repo.
+    let mut rt_policy_bumped = MindfallRuntime::new(
+        Arc::clone(&store),
+        ScriptedLlamaBackend::from_script("ok\n<mem_noop/>"),
+        None,
+        RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 7,
+            allowed_repos: Some(HashSet::from([7])),
+            min_policy_generation: 6,
+            allow_mutations: false,
+            ..RuntimeConfig::default()
+        },
+    )
+    .with_kv_page_session(Some(Arc::clone(&sess_arc)));
+    assert!(rt_policy_bumped
+        .restore_hybrid_branch_bookmark(h1.branch_id, &ok_scope)
+        .is_err());
+    assert!(rt_policy_bumped
+        .close_and_rewind_hybrid_branch(
+            h1.branch_id,
+            &ok_scope,
+            Stage0MaskedBranchSummary::from_stage0_masker(
+                h1.branch_id,
+                &[("obs_a", "raw")],
+                "summary",
+                128,
+            )
+            .unwrap(),
+        )
+        .is_err());
+    // Cleanup-only abort still succeeds for authorized tenant+repo despite policy bump!
+    rt_policy_bumped
+        .abort_hybrid_branch(h1.branch_id, &ok_scope)
+        .unwrap();
+    assert!(sess_arc.lock().unwrap().active_hybrid_branch().is_none());
+
+    // 2. P1-01: `invalidate_repo` and `invalidate_repo_all` revoke matching active & closed bookmarks.
+    let h2 = rt
+        .fork_hybrid_branch("chsp_inv_active", &valid_sha, 256, ok_scope.clone())
+        .unwrap();
+    // Invalidating unrelated repo 8 leaves repo 7 bookmark untouched.
+    sess_arc.lock().unwrap().invalidate_repo(1, 8).unwrap();
+    assert!(rt
+        .restore_hybrid_branch_bookmark(h2.branch_id, &ok_scope)
+        .is_ok());
+    // Invalidating repo 7 revokes the active bookmark and removes its working-set entry!
+    sess_arc.lock().unwrap().invalidate_repo(1, 7).unwrap();
+    assert!(sess_arc.lock().unwrap().active_hybrid_branch().is_none());
+    assert!(sess_arc
+        .lock()
+        .unwrap()
+        .working_set
+        .get(&h2.working_set_key)
+        .is_none());
+    assert!(rt
+        .restore_hybrid_branch_bookmark(h2.branch_id, &ok_scope)
+        .is_err());
+
+    // 3. P1-02: Stage-0 masker provenance, control-char scrubbing, and max length enforcement.
+    let h3 = rt
+        .fork_hybrid_branch("chsp_stage0", &valid_sha, 512, ok_scope.clone())
+        .unwrap();
+    let masked = Stage0MaskedBranchSummary::from_stage0_masker(
+        h3.branch_id,
+        &[("tool_run_1", "verbose stderr output 12345")],
+        "Compact\u{0000} safe summary",
+        128,
+    )
+    .unwrap();
+    assert_eq!(
+        masked.masker_provenance.as_deref(),
+        Some(STAGE0_BRANCH_MASKER_PROVENANCE)
+    );
+    assert_eq!(masked.raw_input_sha256.as_ref().unwrap().len(), 64);
+    assert_eq!(masked.summary_text, "Compact safe summary");
+    // Oversized summary (including untrimmed whitespace padding) rejected fail-closed even with valid provenance!
+    let mut oversized = masked.clone();
+    oversized.summary_text = "x".repeat(MAX_STAGE0_BRANCH_SUMMARY_CHARS + 1);
+    assert!(rt
+        .close_and_rewind_hybrid_branch(h3.branch_id, &ok_scope, oversized)
+        .is_err());
+    let mut ws_padded_oversized = masked.clone();
+    ws_padded_oversized.summary_text =
+        format!("  {}  ", "x".repeat(MAX_STAGE0_BRANCH_SUMMARY_CHARS));
+    assert!(rt
+        .close_and_rewind_hybrid_branch(h3.branch_id, &ok_scope, ws_padded_oversized)
+        .is_err());
+    // P2-2: Struct-literal control chars and unsafe observation refs fail closed!
+    let mut ctrl_forged = masked.clone();
+    ctrl_forged.summary_text = "Safe\u{0007}bell".into();
+    assert!(rt
+        .close_and_rewind_hybrid_branch(h3.branch_id, &ok_scope, ctrl_forged)
+        .is_err());
+    let mut bad_ref_forged = masked.clone();
+    bad_ref_forged.masked_observation_refs = vec!["../escape_obs".into()];
+    assert!(rt
+        .close_and_rewind_hybrid_branch(h3.branch_id, &ok_scope, bad_ref_forged)
+        .is_err());
+    // Legitimate masked summary succeeds -> ClosedHotPinned (`pin_count == 1`).
+    let closed_h3 = rt
+        .close_and_rewind_hybrid_branch(h3.branch_id, &ok_scope, masked)
+        .unwrap();
+
+    // 4. P2-01: When prior `hot_pinned_closed` has an EXTERNAL extra pin (`pin_count == 2`),
+    //    releasing the manager's 1 pin will NOT make it evictable! A new 600-byte fork under
+    //    `max_bytes: 1024` MUST fail atomically WITHOUT unpinning or dropping `closed_h3`!
+    {
+        let mut sess = sess_arc.lock().unwrap();
+        let new_pins = sess.working_set.pin(&closed_h3.working_set_key).unwrap();
+        assert_eq!(new_pins, 2);
+    }
+    assert!(rt
+        .fork_hybrid_branch(
+            "chsp_over_budget_ext_pin",
+            &valid_sha,
+            600,
+            ok_scope.clone()
+        )
+        .is_err());
+    // `closed_h3` MUST remain intact in `hot_pinned_closed` with `pin_count == 2`!
+    {
+        let sess = sess_arc.lock().unwrap();
+        let still = sess.hot_pinned_hybrid_branch().unwrap();
+        assert_eq!(still.branch_id, closed_h3.branch_id);
+        assert_eq!(
+            sess.working_set
+                .get(&closed_h3.working_set_key)
+                .unwrap()
+                .pin_count,
+            2
+        );
+    }
+    // Hard `invalidate_repo_all` drops the manager's bookmark and releases its 1 pin (leaving external pin = 1).
+    sess_arc.lock().unwrap().invalidate_repo_all(1, 7).unwrap();
+    assert!(sess_arc
+        .lock()
+        .unwrap()
+        .hot_pinned_hybrid_branch()
+        .is_none());
+    assert_eq!(
+        sess_arc
+            .lock()
+            .unwrap()
+            .working_set
+            .get(&closed_h3.working_set_key)
             .unwrap()
             .pin_count,
         1

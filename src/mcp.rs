@@ -594,14 +594,18 @@ fn handle_tool_call(
                     ids.len()
                 ));
             }
-            let mode = match args.get("mode").and_then(Value::as_str).unwrap_or("exact") {
-                "exact" => LoadMode::Exact,
-                "active_head" => LoadMode::ActiveHead,
-                other => {
-                    return tool_text_error(format!(
-                        "invalid mode '{other}' (expected exact or active_head)"
-                    ));
-                }
+            let mode = match parse_optional_string_arg(args, "mode") {
+                Ok(None) => LoadMode::Exact,
+                Ok(Some(s)) => match s.as_str() {
+                    "exact" => LoadMode::Exact,
+                    "active_head" => LoadMode::ActiveHead,
+                    other => {
+                        return tool_text_error(format!(
+                            "invalid mode '{other}' (expected exact or active_head)"
+                        ));
+                    }
+                },
+                Err(msg) => return tool_text_error(msg),
             };
             let repo_arg = match parse_optional_string_arg(args, "repo") {
                 Ok(v) => v,
