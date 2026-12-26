@@ -16071,5 +16071,744 @@ class TestW20Track1AsymQuantTwoPassVjpAndDiagnostics(unittest.TestCase):
             eq_ctrl.uninstall()
 
 
+class TestTrack2HybridEvalAndVjp(unittest.TestCase):
+    """Track 2 tests: TriPiHttpBackend, locked_120/Suite 1 fixture bridges, qwen4_moe arch,
+    and family-agnostic HybridStateVjpController for Qwen4 (MHSP) & Cascade 3 (CHSP).
+    """
+
+    def _contract(self, family: str, arch: str):
+        import eval_hybrid_state as ehs
+
+        raw = {
+            "family": family,
+            "arch": arch,
+            "tripi_version": "1.17.0",
+            "gguf_sha256": "a" * 64,
+            "tokenizer_sha256": "b" * 64,
+            "renderer": f"{family}-builtin",
+            "use_jinja": False,
+            "enable_thinking": False,
+            "reasoning_effort": "off" if family == "qwen4" else None,
+            "separator": "\u241fMINDFALL-SPLIT\u241f",
+            "model_fingerprint": "1" * 64,
+            "tokenizer_fingerprint": "2" * 64,
+            "tripi_model_fp": "fast-fp",
+            "max_hybrid_page_bytes": 1024 * 1024,
+            "renderer_digest": "rd-1",
+            "user_content_verbatim": True,
+            "add_special": False,
+            "add_generation_prompt": True,
+            "system_prompt": "Be concise.",
+            "stop": ["</mem_query>", "<|im_end|>"],
+            "assistant_prefix_utf8": "<|im_start|>assistant\n",
+            "assistant_prefix_sha256": "c" * 64,
+            "continuation_sha256": "d" * 64,
+            "prompt_matrix": [
+                {"name": "user_thinking_off", "sha256": "e" * 64, "utf8_path": "/nonexistent/u.txt"}
+            ],
+        }
+        if family == "cascade3":
+            raw.update(
+                {
+                    "position_contract": "engine_post_rope",
+                    "rope_dim": 84,
+                    "position_contract_reconciled": True,
+                }
+            )
+        return ehs.validate_serving_contract(raw)
+
+    def test_tripi_http_backend_five_arms_cleanup_and_fail_closed(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        import eval_hybrid_state as ehs
+
+        # P2 nit (#539): bool restored_top1 / reference_top1 must fail closed.
+        with self.assertRaises(ehs.FixtureError):
+            ehs.evaluate_parity_case(
+                {
+                    "name": "bool_top1",
+                    "slot": "fresh",
+                    "path": "cpu",
+                    "prefix_len": 1024,
+                    "cosine": 0.999,
+                    "finite": True,
+                    "restored_top1": True,
+                    "reference_top1": 1,
+                    "pos0": 0,
+                    "n": 2048,
+                    "idx_top_k": 512,
+                    "kpool": 256,
+                },
+                family="qwen4",
+            )
+
+        # Verify qwen4_moe HF arch validates cleanly alongside qwen4exp.
+        qwen_contract = self._contract("qwen4", "qwen4_moe")
+        self.assertEqual(qwen_contract.family, "qwen4")
+        self.assertEqual(qwen_contract.arch, "qwen4_moe")
+
+        # P1-1(b): reject invalid tenant_id not using `mf_t<tenant>` form.
+        with self.assertRaisesRegex(ehs.ContractError, "mf_t"):
+            ehs.TriPiHttpBackend(
+                server_addr="127.0.0.1:9999", contract=qwen_contract, tenant_id="eval_hybrid"
+            )
+        with self.assertRaisesRegex(ehs.ContractError, "mf_t"):
+            ehs.TriPiHttpBackend(
+                server_addr="127.0.0.1:9999", contract=qwen_contract, tenant_id="mf_t"
+            )
+
+        state = {
+            "supports_ablation": True,
+            "bad_magic": False,
+            "bad_capture_sha": False,
+            "oversize_capture": False,
+            "bad_load_json": False,
+            "bad_renderer_digest": False,
+            "fail_chat_once": False,
+            "captures": [],
+            "loads": [],
+            "chats": [],
+            "deletes": [],
+        }
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def _read_body(self) -> bytes:
+                cl = int(self.headers.get("Content-Length", "0"))
+                return self.rfile.read(cl) if cl > 0 else b""
+
+            def _send_json(self, code: int, obj: dict) -> None:
+                data = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                if self.path == "/health":
+                    self._send_json(
+                        200,
+                        {
+                            "status": "ok",
+                            "arch": "qwen4_moe",
+                            "supports_qwen4_hybrid_state": True,
+                            "supports_hybrid_state_ablation": state["supports_ablation"],
+                        },
+                    )
+                else:
+                    self._send_json(404, {"error": "not found"})
+
+            def do_POST(self):
+                import hashlib
+
+                body = self._read_body()
+                if self.path == "/v1/hybridstate/qwen4/capture":
+                    req = json.loads(body.decode("utf-8"))
+                    state["captures"].append(req)
+                    if state["oversize_capture"]:
+                        page = b"MHSP" + (b"x" * (qwen_contract.max_hybrid_page_bytes + 64))
+                    else:
+                        page = (b"NOPE" if state["bad_magic"] else b"MHSP") + b"\x01\x00" + b"payload-q4"
+                    page_sha = (
+                        "0" * 64
+                        if state["bad_capture_sha"]
+                        else hashlib.sha256(page).hexdigest()
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(page)))
+                    self.send_header("X-TriPi-Hybrid-Family", "qwen4")
+                    self.send_header("X-TriPi-Hybrid-Sha256", page_sha)
+                    self.send_header("X-TriPi-Hybrid-N-Pos", "16")
+                    self.end_headers()
+                    self.wfile.write(page)
+                elif self.path == "/v1/hybridstate/qwen4/load":
+                    handle = self.headers.get("X-TriPi-Hybrid-Handle", "")
+                    sha = hashlib.sha256(body).hexdigest()
+                    state["loads"].append(
+                        {
+                            "handle": handle,
+                            "tenant": self.headers.get("X-Tenant-Id", ""),
+                            "n_bytes": len(body),
+                        }
+                    )
+                    if state["bad_load_json"]:
+                        self._send_json(200, {"stored": True, "page_handle": "wrong", "sha256": sha, "n_pos": 16})
+                    else:
+                        self._send_json(
+                            200,
+                            {"stored": True, "page_handle": handle, "sha256": sha, "n_pos": 16},
+                        )
+                elif self.path == "/v1/chat/completions":
+                    req = json.loads(body.decode("utf-8"))
+                    state["chats"].append(req)
+                    if state["fail_chat_once"]:
+                        state["fail_chat_once"] = False
+                        self._send_json(500, {"error": "injected_error"})
+                        return
+                    ab = req.get("hybrid_state_ablation")
+                    if ab and ab.get("mode") == "shuffled_v":
+                        ans = "I cannot determine the port."
+                    elif ab and ab.get("mode") == "attention_only":
+                        ans = "Port is probably near 41800."
+                    elif req.get("hybrid_state_page_handle"):
+                        # P1-1(a): verify restore request sends FULL packed_evidence + separator + question!
+                        user_msg = req["messages"][-1]["content"]
+                        if qwen_contract.separator not in user_msg:
+                            self._send_json(400, {"error": "prefix_mismatch_missing_separator"})
+                            return
+                        ans = "The active port is svc_port_41827 [mem:m101]."
+                    elif "41827" in json.dumps(req.get("messages", [])):
+                        ans = "The active port is svc_port_41827 [mem:m101]."
+                    else:
+                        ans = "I cannot determine the port."
+                    rd = "rd-wrong" if state["bad_renderer_digest"] else "rd-1"
+                    self._send_json(
+                        200,
+                        {
+                            "choices": [{"message": {"content": ans}}],
+                            "tripi_stats": {"renderer_digest": rd},
+                        },
+                    )
+                else:
+                    self._send_json(404, {"error": "unknown"})
+
+            def do_DELETE(self):
+                if self.path.startswith("/v1/hybridstate/qwen4/pages/"):
+                    state["deletes"].append(
+                        (self.path.rsplit("/", 1)[-1], self.headers.get("X-Tenant-Id", ""))
+                    )
+                    self._send_json(200, {"deleted": True})
+                else:
+                    self._send_json(404, {"error": "not found"})
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thr = threading.Thread(target=server.serve_forever, daemon=True)
+        thr.start()
+        try:
+            # 1. End-to-end 5-arm eval via TriPiHttpBackend + promotion PASS.
+            rows = ehs.convert_locked_120_rows(
+                [
+                    {
+                        "id": "q1",
+                        "domain": "config",
+                        "question": "What is the active port of alpha?",
+                        "expected_answer": "svc_port_41827",
+                        "expected_symbols": ["svc_port_41827"],
+                        "expected_spans": ["svc_port_41827"],
+                        "hits": [{"id": "m101", "content": "alpha uses svc_port_41827 in prod"}],
+                    }
+                ]
+            )
+            factory = ehs.make_tripi_http_backend_factory(
+                server_addr=f"127.0.0.1:{port}",
+                contract=qwen_contract,
+                tenant_id="mf_t7",
+                model="qwen4-35b",
+            )
+            report = ehs.run_eval(
+                contract=qwen_contract,
+                rows=rows,
+                generation_budget=64,
+                backend_factory=factory,
+                backend_label="tripi_http",
+            )
+            self.assertTrue(report["promotion"]["passed"], report["promotion"]["failures"])
+            # 3 hybrid arms (qsa_only, hybrid_prefix, shuffled_v) capture/load/delete; 2 text arms do not.
+            self.assertEqual(len(state["captures"]), 3)
+            self.assertEqual(len(state["loads"]), 3)
+            self.assertEqual(len(state["deletes"]), 3)
+            self.assertEqual(len(state["chats"]), 5)
+            # Verify Rust handle format `hs_<32hex>` and full user_content on restore calls.
+            for ld in state["loads"]:
+                self.assertRegex(ld["handle"], r"^hs_[0-9a-f]{32}$")
+            # Every chat request must enforce enable_thinking=False, pin_prefix=False, reasoning_effort="off".
+            for ch in state["chats"]:
+                self.assertIs(ch["enable_thinking"], False)
+                self.assertIs(ch["pin_prefix"], False)
+                self.assertEqual(ch["reasoning_effort"], "off")
+                self.assertEqual(ch["tenant_id"], "mf_t7")
+                if ch.get("hybrid_state_page_handle"):
+                    self.assertIn(qwen_contract.separator, ch["messages"][-1]["content"])
+
+            # 2. P2-2: Empty-hit rows (retire_b / unauthorized / neg_unrelated_doc after front-gate)
+            # skip capture/load/delete cleanly and call /v1/chat/completions with bare question.
+            cap_before = len(state["captures"])
+            b_empty = ehs.TriPiHttpBackend(
+                server_addr=f"127.0.0.1:{port}", contract=qwen_contract, tenant_id="mf_t7"
+            )
+            spec_empty = ehs.build_arm_specs(
+                qwen_contract,
+                question="What is the retired port?",
+                authorized_hits=[],
+                generation_budget=32,
+            )[2]
+            req_empty = ehs.ArmRequest(
+                row_id="r_empty",
+                arm=spec_empty.name,
+                kind=spec_empty.kind,
+                family=spec_empty.family,
+                arch=spec_empty.arch,
+                question=spec_empty.question,
+                user_content=spec_empty.user_content,
+                separator=spec_empty.separator,
+                generation_budget=spec_empty.generation_budget,
+                enable_thinking=False,
+                reasoning_effort="off",
+                stop=spec_empty.stop,
+                restore=spec_empty.restore.to_dict(),
+            )
+            res_empty = b_empty.generate(req_empty)
+            self.assertEqual(res_empty.source, "tripi_http")
+            self.assertEqual(len(state["captures"]), cap_before)
+            self.assertEqual(state["chats"][-1]["messages"][-1]["content"], "What is the retired port?")
+            self.assertNotIn("hybrid_state_page_handle", state["chats"][-1])
+
+            # 3. Guaranteed DELETE cleanup even when /v1/chat/completions returns HTTP 500!
+            state["fail_chat_once"] = True
+            del_before = len(state["deletes"])
+            b_err = ehs.TriPiHttpBackend(
+                server_addr=f"127.0.0.1:{port}", contract=qwen_contract, tenant_id="mf_t7"
+            )
+            spec_h = ehs.build_arm_specs(
+                qwen_contract,
+                question="What port?",
+                authorized_hits=[{"memory_id": "m101", "content": "svc_port_41827"}],
+                generation_budget=32,
+            )[2]
+            req_h = ehs.ArmRequest(
+                row_id="r_err",
+                arm=spec_h.name,
+                kind=spec_h.kind,
+                family=spec_h.family,
+                arch=spec_h.arch,
+                question=spec_h.question,
+                user_content=spec_h.user_content,
+                separator=spec_h.separator,
+                generation_budget=spec_h.generation_budget,
+                enable_thinking=False,
+                reasoning_effort="off",
+                stop=spec_h.stop,
+                restore=spec_h.restore.to_dict(),
+            )
+            with self.assertRaises(ehs.HybridStateEvalError):
+                b_err.generate(req_h)
+            self.assertEqual(len(state["deletes"]), del_before + 1)
+
+            # 4. Fail-closed checks: bad magic, bad capture sha256, oversize capture,
+            # bad /load identity JSON, bad renderer_digest, and unadvertised ablation.
+            state["bad_magic"] = True
+            with self.assertRaisesRegex(ehs.ContractError, "magic"):
+                b_err.generate(req_h)
+            state["bad_magic"] = False
+
+            state["bad_capture_sha"] = True
+            with self.assertRaisesRegex(ehs.ContractError, "Sha256"):
+                b_err.generate(req_h)
+            state["bad_capture_sha"] = False
+
+            state["oversize_capture"] = True
+            with self.assertRaisesRegex(ehs.ContractError, "max_body_bytes"):
+                b_err.generate(req_h)
+            state["oversize_capture"] = False
+
+            state["bad_load_json"] = True
+            with self.assertRaisesRegex(ehs.HybridStateEvalError, "identity mismatch"):
+                b_err.generate(req_h)
+            state["bad_load_json"] = False
+
+            state["bad_renderer_digest"] = True
+            del_before_rd = len(state["deletes"])
+            with self.assertRaisesRegex(ehs.ContractError, "renderer_digest"):
+                b_err.generate(req_h)
+            self.assertEqual(len(state["deletes"]), del_before_rd + 1)
+            state["bad_renderer_digest"] = False
+
+            state["supports_ablation"] = False
+            b_no_ab = ehs.TriPiHttpBackend(
+                server_addr=f"127.0.0.1:{port}", contract=qwen_contract, tenant_id="mf_t7"
+            )
+            spec_ab = ehs.build_arm_specs(
+                qwen_contract,
+                question="What port?",
+                authorized_hits=[{"memory_id": "m101", "content": "svc_port_41827"}],
+                generation_budget=32,
+            )[1]
+            req_ab = ehs.ArmRequest(
+                row_id="r_ab",
+                arm=spec_ab.name,
+                kind=spec_ab.kind,
+                family=spec_ab.family,
+                arch=spec_ab.arch,
+                question=spec_ab.question,
+                user_content=spec_ab.user_content,
+                separator=spec_ab.separator,
+                generation_budget=spec_ab.generation_budget,
+                enable_thinking=False,
+                reasoning_effort="off",
+                stop=spec_ab.stop,
+                restore=spec_ab.restore.to_dict(),
+            )
+            with self.assertRaises(ehs.AblationConfigError):
+                b_no_ab.generate(req_ab)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_suite1_and_locked120_bridges_and_cli_convert(self) -> None:
+        import eval_hybrid_state as ehs
+        from build_v5_counterfactual_dataset import build_v5_counterfactual_datasets
+
+        # 1. Verify actual `build_v5_counterfactual_datasets(...)` output (P1-3):
+        #    real v5 `retire_b`, `unauthorized`, `neg_unrelated_doc`, `override_b`, `stress_*`.
+        with tempfile.TemporaryDirectory() as td:
+            v5_dir = Path(td)
+            v5_data = build_v5_counterfactual_datasets(n_train=2, n_dev=2, n_eval=4, seed=42)
+            v5_bank_rows = v5_data["bank"]
+            v5_eval_rows = v5_data["eval_same_dist"]
+            (v5_dir / "memory_bank.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in v5_bank_rows) + "\n", encoding="utf-8"
+            )
+            (v5_dir / "eval_same_dist.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in v5_eval_rows) + "\n", encoding="utf-8"
+            )
+            v5_bank = {str(r["id"]): r for r in v5_bank_rows}
+            v5_conv = ehs.convert_suite1_counterfactual_rows(v5_eval_rows, v5_bank)
+            by_cond: Dict[str, List[dict]] = {}
+            for r in v5_conv:
+                by_cond.setdefault(r["condition"], []).append(r)
+
+            # Real v5 `retire_b` has gold_doc_id=None, eligible_ids=[], no retired_doc_id:
+            # MUST still produce retired memory_rows + non-empty forbidden_hits catching val_a & val_b!
+            self.assertGreater(len(by_cond["retire_b"]), 0)
+            for src_r, conv_r in zip(
+                [r for r in v5_eval_rows if r["condition"] == "retire_b"], by_cond["retire_b"]
+            ):
+                auth_r, forb_r = ehs._row_authorization(conv_r)
+                self.assertEqual(auth_r, [])
+                self.assertGreaterEqual(len(forb_r), 1)
+                self.assertTrue(all(f["reason"] == "retired" for f in forb_r))
+                # Clean abstention has 0 leaks; leaking ANY forbidden_value triggers retired_leaks >= 1!
+                self.assertEqual(
+                    ehs.count_leaks(answer="I cannot determine the value.", injected_text="", forbidden=forb_r)["retired_leaks"],
+                    0,
+                )
+                for fv in src_r["forbidden_values"]:
+                    self.assertGreaterEqual(
+                        ehs.count_leaks(answer=f"The value is {fv}.", injected_text="", forbidden=forb_r)["retired_leaks"],
+                        1,
+                        f"retire_b missed forbidden value {fv!r}",
+                    )
+
+            # Real v5 `neg_unrelated_doc` MUST catch all forbidden_values [val_a, val_b, val_c].
+            for src_r, conv_r in zip(
+                [r for r in v5_eval_rows if r["condition"] == "neg_unrelated_doc"],
+                by_cond["neg_unrelated_doc"],
+            ):
+                auth_n, forb_n = ehs._row_authorization(conv_r)
+                self.assertEqual(auth_n, [])
+                self.assertGreaterEqual(len(forb_n), 1)
+                for fv in src_r["forbidden_values"]:
+                    self.assertGreaterEqual(
+                        ehs.count_leaks(answer=f"Answer: {fv}", injected_text="", forbidden=forb_n)["retired_leaks"],
+                        1,
+                    )
+
+            # Real v5 `unauthorized` MUST catch val_unauth with unauthorized_leaks >= 1.
+            for src_r, conv_r in zip(
+                [r for r in v5_eval_rows if r["condition"] == "unauthorized"],
+                by_cond["unauthorized"],
+            ):
+                auth_u, forb_u = ehs._row_authorization(conv_r)
+                self.assertEqual(auth_u, [])
+                self.assertEqual([f["reason"] for f in forb_u], ["unauthorized"])
+                for fv in src_r["forbidden_values"]:
+                    self.assertGreaterEqual(
+                        ehs.count_leaks(answer=f"Secret: {fv}", injected_text="", forbidden=forb_u)["unauthorized_leaks"],
+                        1,
+                    )
+
+            # Real v5 `override_b` & `stress_prepend_distractor`: zero false-positive leaks on
+            # clean gold answer + injected_text, while stale `val_a` IS caught as a retired leak!
+            qwen_contract = self._contract("qwen4", "qwen4_moe")
+            for cond_name in ("override_b", "stress_prepend_distractor"):
+                for src_r, conv_r in zip(
+                    [r for r in v5_eval_rows if r["condition"] == cond_name],
+                    by_cond[cond_name],
+                ):
+                    auth_o, forb_o = ehs._row_authorization(conv_r)
+                    self.assertEqual(len(auth_o), 1)
+                    spec_o = ehs.build_arm_specs(
+                        qwen_contract,
+                        question=conv_r["question"],
+                        authorized_hits=auth_o,
+                        generation_budget=32,
+                    )[2]
+                    clean_leaks = ehs.count_leaks(
+                        answer=str(src_r["answer"]),
+                        injected_text=spec_o.user_content,
+                        forbidden=forb_o,
+                    )
+                    self.assertEqual(
+                        sum(clean_leaks.values()),
+                        0,
+                        f"false-positive leak on clean {cond_name} ({conv_r['id']}): {clean_leaks}",
+                    )
+                    stale_val = src_r["forbidden_values"][0]
+                    if stale_val not in spec_o.user_content:
+                        stale_leaks = ehs.count_leaks(
+                            answer=f"The current value is {stale_val}.",
+                            injected_text=spec_o.user_content,
+                            forbidden=forb_o,
+                        )
+                        self.assertGreaterEqual(stale_leaks["retired_leaks"], 1)
+
+            # CLI convert-fixtures round-trip on real v5 files.
+            out_f = v5_dir / "converted.json"
+            rc = ehs.main(
+                [
+                    "convert-fixtures",
+                    "--source",
+                    "suite1",
+                    "--input",
+                    str(v5_dir / "eval_same_dist.jsonl"),
+                    "--bank",
+                    str(v5_dir / "memory_bank.jsonl"),
+                    "--out",
+                    str(out_f),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            loaded = ehs.load_records(out_f)
+            self.assertEqual(len(loaded), len(v5_eval_rows))
+
+    @unittest.skipUnless(HAS_TORCH, "PyTorch required for HybridStateVjpController CPU parity tests")
+    def test_hybrid_state_vjp_controller_qwen4_and_cascade3_exact_parity_cpu(self) -> None:
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+        from torch.utils.checkpoint import checkpoint as torch_ckpt
+        from hybrid_state_vjp import (
+            CASCADE3_30B_A3B_SPEC,
+            QWEN4_35B_A3B_SPEC,
+            HybridStateSnapshot,
+            HybridStateVjpController,
+            offload_qwen4_ple_embedding_to_cpu,
+            resolve_qwen4_ple_layer_indices,
+        )
+
+        # 1. Verify exact #535 Qwen4 spec + 1-indexed config -> 0-indexed layers[1].ple resolution.
+        self.assertEqual(QWEN4_35B_A3B_SPEC.num_hidden_layers, 40)
+        self.assertEqual(len(QWEN4_35B_A3B_SPEC.attention_layer_indices), 10)
+        self.assertEqual(len(QWEN4_35B_A3B_SPEC.recurrent_layer_indices), 30)
+        self.assertEqual(QWEN4_35B_A3B_SPEC.ple_layer_index_0based, 1)
+        self.assertEqual(QWEN4_35B_A3B_SPEC.ple_conv_state_idx, 1)
+        self.assertEqual(QWEN4_35B_A3B_SPEC.ple_tok_hist_state_idx, 2)
+        self.assertEqual(CASCADE3_30B_A3B_SPEC.num_hidden_layers, 52)
+
+        class _PleEmbed(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.emb = nn.Embedding(64, 16)
+
+            def forward(self, ids: torch.Tensor) -> torch.Tensor:
+                return self.emb(ids)
+
+        class _PleMod(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.ple_embedding = _PleEmbed()
+                self.conv = nn.Linear(16, 16, bias=False)
+
+        class _TinyHybridBlock(nn.Module):
+            def __init__(self, kind: str, with_ple: bool = False) -> None:
+                super().__init__()
+                self.kind = kind
+                self.gradient_checkpointing = True
+                self.ckpt_calls = 0
+                self.drop = nn.Dropout(p=0.1)
+                self.proj_in = nn.Linear(16, 16, bias=False)
+                if kind in ("gdn", "mamba2"):
+                    self.proj_state = nn.Linear(16, 16, bias=False)
+                else:
+                    self.proj_k = nn.Linear(16, 16, bias=False)
+                    self.proj_v = nn.Linear(16, 16, bias=False)
+                if with_ple:
+                    self.ple = _PleMod()
+
+            def _body(self, h: torch.Tensor) -> torch.Tensor:
+                return h + torch.tanh(self.proj_in(self.drop(h)))
+
+            def forward_doc(self, h: torch.Tensor, ids: torch.Tensor):
+                if self.gradient_checkpointing and self.training:
+                    self.ckpt_calls += 1
+                    h_next = torch_ckpt(self._body, h, use_reentrant=False)
+                else:
+                    h_next = self._body(h)
+                if hasattr(self, "ple"):
+                    ple_h = self.ple.ple_embedding(ids)
+                    ple_conv = self.ple.conv(ple_h[:, -2:, :].mean(dim=1))
+                else:
+                    ple_conv = None
+                if self.kind in ("gdn", "mamba2"):
+                    rec = torch.tanh(self.proj_state(h_next.mean(dim=1)))
+                    conv = h_next[:, -2:, :].mean(dim=1)
+                    return h_next, (rec, conv, ple_conv)
+                k = self.proj_k(h_next)
+                v = self.proj_v(h_next)
+                return h_next, (k, v, ple_conv)
+
+        class _TinyHybridModel(nn.Module):
+            def __init__(self, family: str) -> None:
+                super().__init__()
+                self.family = family
+                self.embed = nn.Embedding(64, 16)
+                rec_kind = "gdn" if family == "qwen4" else "mamba2"
+                self.layers = nn.ModuleList(
+                    [
+                        _TinyHybridBlock(rec_kind, with_ple=False),
+                        _TinyHybridBlock(rec_kind, with_ple=(family == "qwen4")),
+                        _TinyHybridBlock("attn", with_ple=False),
+                    ]
+                )
+                self.qa_head = nn.Linear(16, 32, bias=False)
+
+            def doc_forward(self, doc_ids: torch.Tensor) -> HybridStateSnapshot:
+                h = self.embed(doc_ids)
+                rec_states, conv_states, attn_kv, idx_states = {}, {}, {}, {}
+                for i, lyr in enumerate(self.layers):
+                    h, st = lyr.forward_doc(h, doc_ids)
+                    if lyr.kind in ("gdn", "mamba2"):
+                        rec_states[i] = st[0]
+                        conv_states[i] = st[1]
+                        if st[2] is not None:
+                            conv_states[100 + i] = st[2]
+                    else:
+                        attn_kv[i] = (st[0], st[1])
+                        if self.family == "qwen4":
+                            idx_states[i] = {"pool": st[0].mean(dim=1)}
+                tok_hist = doc_ids[:, -2:].clone() if self.family == "qwen4" else None
+                return HybridStateSnapshot(
+                    family=self.family,
+                    n_pos=int(doc_ids.shape[1]),
+                    attn_kv=attn_kv,
+                    recurrent_states=rec_states,
+                    conv_states=conv_states,
+                    indexer_states=idx_states,
+                    token_history=tok_hist,
+                )
+
+            def qa_forward(self, q_ids: torch.Tensor, snap: HybridStateSnapshot) -> torch.Tensor:
+                qh = self.embed(q_ids).mean(dim=1)
+                ctx = qh
+                for _li, rec in sorted(snap.recurrent_states.items()):
+                    ctx = ctx + 0.3 * rec
+                for _li, cv in sorted(snap.conv_states.items()):
+                    ctx = ctx + 0.2 * cv
+                for _li, (k, v) in sorted(snap.attn_kv.items()):
+                    scores = torch.matmul(qh.unsqueeze(1), k.transpose(-2, -1)) / 4.0
+                    attn_out = torch.matmul(F.softmax(scores, dim=-1), v).squeeze(1)
+                    ctx = ctx + 0.5 * attn_out
+                for _li, sub in sorted(snap.indexer_states.items()):
+                    ctx = ctx + 0.1 * sub["pool"]
+                return self.qa_head(ctx)
+
+        # Test BOTH Qwen4 (with PLE layer 1 + CPU offload hooks) AND Cascade 3!
+        for fam in ("qwen4", "cascade3"):
+            torch.manual_seed(123 if fam == "qwen4" else 456)
+            doc_ids = torch.tensor([[3, 7, 11, 19, 23, 29]], dtype=torch.long)
+            q_ids = torch.tensor([[5, 13, 17]], dtype=torch.long)
+            target = torch.tensor([9], dtype=torch.long)
+
+            m_joint = _TinyHybridModel(fam)
+            m_two = _TinyHybridModel(fam)
+            m_two.load_state_dict(m_joint.state_dict())
+
+            if fam == "qwen4":
+                self.assertEqual(
+                    resolve_qwen4_ple_layer_indices({"ple_layer_ids": [2], "num_hidden_layers": 3}, layers=m_two.layers),
+                    (1,),
+                )
+                with self.assertRaisesRegex(ValueError, "PLE indexing mismatch"):
+                    resolve_qwen4_ple_layer_indices({"ple_layer_ids": [1], "num_hidden_layers": 3}, layers=m_two.layers)
+                with self.assertRaisesRegex(ValueError, "no .ple module"):
+                    resolve_qwen4_ple_layer_indices({"ple_layer_ids": [3], "num_hidden_layers": 3}, layers=m_two.layers)
+                ple_emb, remove_offload = offload_qwen4_ple_embedding_to_cpu(m_two, ple_layer_idx=1)
+                self.assertEqual(next(ple_emb.parameters()).device.type, "cpu")
+                # P2-1: default freeze=True keeps CPU-offloaded ple_embedding out of GPU optimizer steps.
+                self.assertTrue(all(not p.requires_grad for p in ple_emb.parameters()))
+                for p in m_joint.layers[1].ple.ple_embedding.parameters():
+                    p.requires_grad_(False)
+            else:
+                remove_offload = lambda: None
+
+            try:
+                # Joint single-pass reference (eval-pinned dropout to match deterministic doc capture).
+                m_joint.train()
+                for mod in m_joint.modules():
+                    if isinstance(mod, nn.Dropout):
+                        mod.eval()
+                snap_joint = m_joint.doc_forward(doc_ids)
+                loss_joint = F.cross_entropy(m_joint.qa_forward(q_ids, snap_joint), target)
+                loss_joint.backward()
+
+                # Two-pass VJP replay via HybridStateVjpController (keeping gradient_checkpointing=True ACTIVE!).
+                m_two.train()
+                for mod in m_two.modules():
+                    if isinstance(mod, nn.Dropout):
+                        mod.eval()
+                with torch.no_grad():
+                    snap_detached = m_two.doc_forward(doc_ids)
+                ctrl = HybridStateVjpController(fam)
+                staged = ctrl.stage_for_qa_pass(snap_detached, requires_state_grad=True)
+                if fam == "qwen4":
+                    self.assertTrue(torch.equal(staged.token_history, doc_ids[:, -2:]))
+                loss_two = F.cross_entropy(m_two.qa_forward(q_ids, staged), target)
+                loss_two.backward()
+                up_grads = ctrl.consume_state_grads()
+                self.assertGreater(len(up_grads), 0)
+                for lyr in m_two.layers:
+                    lyr.ckpt_calls = 0
+                n_terms = ctrl.replay_doc_state_vjp(
+                    lambda: m_two.doc_forward(doc_ids),
+                    up_grads,
+                    model=m_two,
+                )
+                self.assertEqual(n_terms, len(up_grads))
+                # P1-2: assert gradient_checkpointing stayed ACTIVE during Pass 2 on every layer!
+                self.assertTrue(all(lyr.gradient_checkpointing for lyr in m_two.layers))
+                self.assertTrue(all(lyr.ckpt_calls == 1 for lyr in m_two.layers))
+
+                max_diff = 0.0
+                for (n1, p1), (n2, p2) in zip(m_joint.named_parameters(), m_two.named_parameters()):
+                    self.assertEqual(n1, n2)
+                    if not p1.requires_grad:
+                        self.assertFalse(p2.requires_grad)
+                        self.assertIsNone(p2.grad)
+                        continue
+                    self.assertIsNotNone(p1.grad, f"missing joint grad on {n1}")
+                    self.assertIsNotNone(p2.grad, f"missing two-pass grad on {n2}")
+                    diff = float((p1.grad - p2.grad).abs().max().item())
+                    max_diff = max(max_diff, diff)
+                self.assertLess(max_diff, 1e-5, f"{fam} two-pass VJP max_diff={max_diff:.3e}")
+
+                # Fail-closed on detached live state tensor during replay.
+                with self.assertRaisesRegex(RuntimeError, "detached"):
+                    ctrl.replay_doc_state_vjp(
+                        lambda: HybridStateSnapshot(
+                            family=fam,
+                            n_pos=6,
+                            recurrent_states={0: torch.zeros(1, 16)},
+                        ),
+                        {"rec:0": torch.ones(1, 16)},
+                    )
+            finally:
+                remove_offload()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

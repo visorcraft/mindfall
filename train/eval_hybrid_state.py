@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import importlib
 import json
 import math
@@ -35,7 +36,8 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple, Union
+from urllib.parse import urlparse
 
 NEWLINE = chr(10)
 BLANK_LINE_SEPARATOR = NEWLINE + NEWLINE
@@ -115,12 +117,25 @@ def sha256_hex(text: str) -> str:
 
 MEM_QUERY_STOP = '</mem_query>'
 
-# Rust `FamilyContract` arch -> family table (src/model_family.rs:33-47).
+# Rust `FamilyContract` arch -> family table (src/model_family.rs:33-47 + HF Qwen4 qwen4_moe).
 CONTRACT_ARCH_FAMILY: Dict[str, str] = {
     'gemma4': 'bolt',
     'nemotron_h': 'cascade3',
     'nemotron_h_moe': 'cascade3',
     'qwen4exp': 'qwen4',
+    'qwen4_moe': 'qwen4',
+}
+FAMILY_ROUTE_SEGMENT: Dict[str, str] = {
+    'cascade3': 'cascade',
+    'qwen4': 'qwen4',
+}
+FAMILY_HYBRID_MAGIC: Dict[str, bytes] = {
+    'cascade3': b'CHSP',
+    'qwen4': b'MHSP',
+}
+FAMILY_HEALTH_CAPABILITY: Dict[str, str] = {
+    'cascade3': 'supports_cascade_hybrid_state',
+    'qwen4': 'supports_qwen4_hybrid_state',
 }
 CONTRACT_REQUIRED_STRINGS: Tuple[str, ...] = (
     'family',
@@ -1316,6 +1331,792 @@ def load_backend(spec: Optional[str]) -> Optional[Callable[[Mapping[str, Any]], 
     return factory
 
 
+def _parse_server_host_port(server_url: str) -> Tuple[str, int]:
+    raw = str(server_url or '').strip()
+    if not raw:
+        raise ContractError('tripi server address must be non-empty')
+    if '://' not in raw:
+        raw = 'http://' + raw
+    parsed = urlparse(raw)
+    if parsed.scheme != 'http':
+        raise ContractError('TriPiHttpBackend supports http:// endpoints only (got ' + parsed.scheme + ')')
+    host = parsed.hostname
+    if not host:
+        raise ContractError('missing hostname in server address: ' + server_url)
+    port = parsed.port if parsed.port is not None else 80
+    if port <= 0 or port > 65535:
+        raise ContractError('invalid port in server address: ' + server_url)
+    return host, port
+
+
+MAX_HYBRID_PAGE_BYTES = 256 * 1024 * 1024
+MAX_HYBRID_JSON_BYTES = 16 * 1024 * 1024
+
+
+def validate_hybrid_tenant_id(tenant_id: str) -> str:
+    """Enforce the `mf_t<tenant>` wire contract matching Rust `validate_hybrid_tenant`."""
+    tid = str(tenant_id or '').strip()
+    ok = (
+        tid.startswith('mf_t')
+        and 5 <= len(tid) <= 63
+        and all(33 <= ord(ch) <= 126 for ch in tid)
+    )
+    if not ok:
+        raise ContractError(
+            f'hybrid-state tenant id {tenant_id!r} must use the mf_t<tenant> form '
+            '(5..=63 ASCII graphic characters)'
+        )
+    return tid
+
+
+class TriPiHttpBackend:
+    """Live stdlib HTTP backend driving `tripi-server` `/v1/hybridstate/{cascade|qwen4}/...`
+    and `/v1/chat/completions` in exact wire-contract parity with Rust `TriPiBackend`.
+
+    Handles:
+      - Fail-closed `/health` arch & family capability validation before any request.
+      - `mf_t<tenant>` validation matching Rust `validate_hybrid_tenant`.
+      - `text_rag` / `mem_off` (and empty-authorized-hit rows): direct `/v1/chat/completions`
+        (`enable_thinking=false`, `pin_prefix=false`, `renderer_digest` verified).
+      - `hybrid_prefix`: `POST /capture` -> bounded read + required header/SHA-256/magic/cap
+        checks -> `POST /load` (`hs_<sha256[:32]>` + JSON response identity verification) ->
+        `POST /v1/chat/completions` sending full `request.user_content` (`packed_evidence +
+        separator + question`) + `hybrid_state_page_handle` -> guaranteed best-effort
+        `DELETE /pages/{handle}` cleanup in `finally:`.
+      - `attention_only` / `shuffled_v`: requires either an explicit `page_mutator` callback
+        or server `/health` `supports_hybrid_state_ablation=true`; fails closed otherwise so
+        un-ablated pages can never masquerade as ablations or negative controls.
+    """
+
+    def __init__(
+        self,
+        *,
+        server_addr: str,
+        contract: ServingContract,
+        tenant_id: str = 'mf_teval_hybrid',
+        model: Optional[str] = None,
+        tmax: int = 8192,
+        timeout_s: float = 120.0,
+        page_mutator: Optional[Callable[[ArmRequest, bytes], bytes]] = None,
+    ) -> None:
+        self._host, self._port = _parse_server_host_port(server_addr)
+        self._contract = contract
+        self._tenant_id = validate_hybrid_tenant_id(tenant_id)
+        self._model = str(model).strip() if model else None
+        self._tmax = int(tmax)
+        if self._tmax <= 0:
+            raise ContractError('tmax must be > 0')
+        self._timeout_s = float(timeout_s)
+        self._page_mutator = page_mutator
+        self._health_checked = False
+        self._supports_ablation = False
+
+    def _http_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: Optional[bytes] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        max_body_bytes: Optional[int] = MAX_HYBRID_JSON_BYTES,
+    ) -> Tuple[int, Dict[str, str], bytes]:
+        conn = http.client.HTTPConnection(self._host, self._port, timeout=self._timeout_s)
+        try:
+            hdrs = dict(headers or {})
+            conn.request(method, path, body=body, headers=hdrs)
+            resp = conn.getresponse()
+            if max_body_bytes is not None and max_body_bytes > 0:
+                resp_body = resp.read(max_body_bytes + 1)
+                if len(resp_body) > max_body_bytes:
+                    raise ContractError(
+                        f'HTTP {method} {path} response exceeded max_body_bytes={max_body_bytes}'
+                    )
+            else:
+                resp_body = resp.read()
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, resp_headers, resp_body
+        except OSError as exc:
+            raise HybridStateEvalError(
+                f'HTTP {method} {path} to {self._host}:{self._port} failed: {exc}'
+            ) from exc
+        finally:
+            conn.close()
+
+    def verify_health(self) -> Dict[str, Any]:
+        status, _hdrs, raw = self._http_request('GET', '/health')
+        if status < 200 or status >= 300:
+            raise ContractError(f'GET /health failed with HTTP {status}')
+        try:
+            data = json.loads(raw.decode('utf-8'))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ContractError(f'GET /health returned invalid JSON: {exc}') from exc
+        arch = str(data.get('arch') or '').strip().lower()
+        arch_family = CONTRACT_ARCH_FAMILY.get(arch)
+        if arch_family != self._contract.family:
+            raise ContractError(
+                f"/health arch {arch!r} maps to family {arch_family!r}, expected {self._contract.family!r}"
+            )
+        cap_key = FAMILY_HEALTH_CAPABILITY[self._contract.family]
+        if data.get(cap_key) is not True:
+            raise ContractError(
+                f"/health does not advertise {cap_key}=true for family {self._contract.family!r}"
+            )
+        self._supports_ablation = bool(data.get('supports_hybrid_state_ablation') is True)
+        self._health_checked = True
+        return data
+
+    def _build_messages(self, user_content: str) -> List[Dict[str, str]]:
+        msgs: List[Dict[str, str]] = []
+        if self._contract.system_prompt:
+            msgs.append({'role': 'system', 'content': self._contract.system_prompt})
+        msgs.append({'role': 'user', 'content': user_content})
+        return msgs
+
+    def _enforce_renderer_digest(self, parsed: Mapping[str, Any]) -> None:
+        expected = str(self._contract.renderer_digest or '').strip()
+        if not expected:
+            return
+        ts_stats = parsed.get('tripi_stats')
+        actual = (
+            ts_stats.get('renderer_digest')
+            if isinstance(ts_stats, Mapping)
+            else None
+        )
+        if not isinstance(actual, str) or not actual.strip():
+            raise ContractError(
+                f'chat tripi_stats.renderer_digest is absent; contract renderer_digest {expected!r} cannot be verified'
+            )
+        if actual.strip() != expected:
+            raise ContractError(
+                f'chat tripi_stats.renderer_digest {actual!r} does not match contract renderer_digest {expected!r}'
+            )
+
+    def _chat_completion(
+        self,
+        request: ArmRequest,
+        *,
+        user_content: str,
+        hybrid_handle: Optional[str] = None,
+        ablation_plan: Optional[Mapping[str, Any]] = None,
+    ) -> str:
+        payload: Dict[str, Any] = {
+            'messages': self._build_messages(user_content),
+            'tenant_id': self._tenant_id,
+            'pin_prefix': False,
+            'max_tokens': int(request.generation_budget),
+            'temperature': 0.0,
+            'stream': False,
+            'enable_thinking': False,
+            'include_tripi_stats': True,
+            'stop': list(request.stop),
+        }
+        if self._model:
+            payload['model'] = self._model
+        if request.reasoning_effort is not None:
+            payload['reasoning_effort'] = request.reasoning_effort
+        if hybrid_handle is not None:
+            payload['hybrid_state_page_handle'] = hybrid_handle
+        if ablation_plan is not None:
+            payload['hybrid_state_ablation'] = dict(ablation_plan)
+        body = json.dumps(payload).encode('utf-8')
+        status, _hdrs, raw = self._http_request(
+            'POST',
+            '/v1/chat/completions',
+            body=body,
+            headers={'Content-Type': 'application/json'},
+        )
+        if status < 200 or status >= 300:
+            raise HybridStateEvalError(
+                f'POST /v1/chat/completions ({request.arm}) failed HTTP {status}: '
+                f'{raw.decode("utf-8", errors="replace")[:300]}'
+            )
+        try:
+            parsed = json.loads(raw.decode('utf-8'))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HybridStateEvalError(
+                f'POST /v1/chat/completions ({request.arm}) returned malformed JSON: {exc}'
+            ) from exc
+        if not isinstance(parsed, Mapping):
+            raise HybridStateEvalError(
+                f'POST /v1/chat/completions ({request.arm}) returned non-object JSON'
+            )
+        self._enforce_renderer_digest(parsed)
+        try:
+            choices = parsed.get('choices') or []
+            if not choices:
+                raise KeyError('choices')
+            msg = choices[0].get('message') or {}
+            content = msg.get('content')
+            if content is None:
+                content = choices[0].get('text', '')
+            return str(content)
+        except (KeyError, IndexError, TypeError) as exc:
+            raise HybridStateEvalError(
+                f'POST /v1/chat/completions ({request.arm}) returned malformed choices: {exc}'
+            ) from exc
+
+    def _effective_capture_cap(self) -> int:
+        if self._contract.max_hybrid_page_bytes > 0:
+            return min(int(self._contract.max_hybrid_page_bytes), MAX_HYBRID_PAGE_BYTES)
+        return MAX_HYBRID_PAGE_BYTES
+
+    def _capture_page(self, request: ArmRequest, *, packed_evidence: str) -> bytes:
+        route = FAMILY_ROUTE_SEGMENT[self._contract.family]
+        cap = self._effective_capture_cap()
+        payload: Dict[str, Any] = {
+            'tenant_id': self._tenant_id,
+            'messages': self._build_messages(request.user_content),
+            'packed_evidence': packed_evidence,
+            'separator': request.separator,
+            'question': request.question,
+            'enable_thinking': False,
+            'speculation': False,
+            'tmax': self._tmax,
+            'generation_budget': int(request.generation_budget),
+        }
+        if self._model:
+            payload['model'] = self._model
+        status, rhdrs, page_bytes = self._http_request(
+            'POST',
+            f'/v1/hybridstate/{route}/capture',
+            body=json.dumps(payload).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            max_body_bytes=cap,
+        )
+        if status < 200 or status >= 300:
+            raise HybridStateEvalError(
+                f'POST /v1/hybridstate/{route}/capture failed HTTP {status}: '
+                f'{page_bytes.decode("utf-8", errors="replace")[:300]}'
+            )
+        if not page_bytes:
+            raise ContractError('captured hybrid page body is empty')
+        declared_cl = rhdrs.get('content-length')
+        if declared_cl is not None:
+            try:
+                if int(declared_cl) != len(page_bytes):
+                    raise ContractError(
+                        f'captured hybrid page Content-Length {declared_cl} != body {len(page_bytes)} B'
+                    )
+            except ValueError as exc:
+                raise ContractError(f'invalid capture Content-Length header {declared_cl!r}') from exc
+        header_family = str(rhdrs.get('x-tripi-hybrid-family') or '').strip().lower()
+        if header_family != route:
+            raise ContractError(
+                f'capture header X-TriPi-Hybrid-Family={header_family!r} != expected {route!r}'
+            )
+        body_sha = hashlib.sha256(page_bytes).hexdigest()
+        header_sha = str(rhdrs.get('x-tripi-hybrid-sha256') or '').strip().lower()
+        if header_sha != body_sha:
+            raise ContractError(
+                f'capture header X-TriPi-Hybrid-Sha256={header_sha!r} != body sha256 {body_sha!r}'
+            )
+        header_npos_raw = str(rhdrs.get('x-tripi-hybrid-n-pos') or '').strip()
+        try:
+            header_npos = int(header_npos_raw)
+        except ValueError as exc:
+            raise ContractError(
+                f'capture header X-TriPi-Hybrid-N-Pos={header_npos_raw!r} is not an int'
+            ) from exc
+        if header_npos < 1:
+            raise ContractError(f'capture header X-TriPi-Hybrid-N-Pos must be >= 1, got {header_npos}')
+        expected_magic = FAMILY_HYBRID_MAGIC[self._contract.family]
+        if len(page_bytes) < 4 or page_bytes[:4] != expected_magic:
+            raise ContractError(
+                f'captured hybrid page magic {page_bytes[:4]!r} != expected {expected_magic!r}'
+            )
+        if len(page_bytes) > cap:
+            raise ContractError(
+                f'captured hybrid page {len(page_bytes)} B exceeds max_hybrid_page_bytes {cap} B'
+            )
+        return page_bytes
+
+    def _load_page(self, page_bytes: bytes) -> str:
+        route = FAMILY_ROUTE_SEGMENT[self._contract.family]
+        digest = hashlib.sha256(page_bytes).hexdigest()
+        handle = f'hs_{digest[:32]}'
+        hdrs: Dict[str, str] = {
+            'Content-Type': 'application/octet-stream',
+            'X-TriPi-Hybrid-Handle': handle,
+            'X-Tenant-Id': self._tenant_id,
+        }
+        if self._model:
+            hdrs['X-TriPi-Model'] = self._model
+        status, _rhdrs, raw = self._http_request(
+            'POST',
+            f'/v1/hybridstate/{route}/load',
+            body=page_bytes,
+            headers=hdrs,
+        )
+        if status == 507:
+            raise HybridStateEvalError(f'POST /v1/hybridstate/{route}/load returned HTTP 507 (cache full)')
+        if status == 409:
+            raise HybridStateEvalError(
+                f'POST /v1/hybridstate/{route}/load returned HTTP 409 handle conflict for {handle!r}'
+            )
+        if status < 200 or status >= 300:
+            raise HybridStateEvalError(
+                f'POST /v1/hybridstate/{route}/load failed HTTP {status}: '
+                f'{raw.decode("utf-8", errors="replace")[:300]}'
+            )
+        try:
+            parsed = json.loads(raw.decode('utf-8'))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HybridStateEvalError(
+                f'POST /v1/hybridstate/{route}/load returned malformed JSON: {exc}'
+            ) from exc
+        if not isinstance(parsed, Mapping):
+            raise HybridStateEvalError(
+                f'POST /v1/hybridstate/{route}/load returned non-object JSON'
+            )
+        stored = parsed.get('stored') is True
+        ret_handle = str(parsed.get('page_handle') or '')
+        ret_sha = str(parsed.get('sha256') or '').lower()
+        ret_npos = parsed.get('n_pos')
+        npos_ok = isinstance(ret_npos, int) and not isinstance(ret_npos, bool) and ret_npos >= 1
+        if not (stored and ret_handle == handle and ret_sha == digest.lower() and npos_ok):
+            raise HybridStateEvalError(
+                f'hybrid-state load identity mismatch: stored={parsed.get("stored")!r}, '
+                f'page_handle={ret_handle!r} (expected {handle!r}), '
+                f'sha256={ret_sha!r} (expected {digest.lower()!r}), n_pos={ret_npos!r}'
+            )
+        return handle
+
+    def _delete_page(self, handle: str) -> None:
+        route = FAMILY_ROUTE_SEGMENT[self._contract.family]
+        try:
+            self._http_request(
+                'DELETE',
+                f'/v1/hybridstate/{route}/pages/{handle}',
+                headers={'X-Tenant-Id': self._tenant_id},
+            )
+        except HybridStateEvalError:
+            pass
+
+    def generate(self, request: ArmRequest) -> ArmResult:
+        if not self._health_checked:
+            self.verify_health()
+        if request.kind in ('text_rag', 'mem_off'):
+            ans = self._chat_completion(request, user_content=request.user_content)
+            return ArmResult(answer=ans, source='tripi_http')
+
+        packed_evidence = ''
+        if request.separator and request.separator in request.user_content:
+            packed_evidence = request.user_content.split(request.separator, 1)[0]
+        if not packed_evidence.strip():
+            # Matches Rust `pack_ordered_hybrid_prefix`: empty authorized hits skip capture/load
+            # (e.g. retire_b / unauthorized / neg_unrelated_doc after front-gate rejection).
+            ans = self._chat_completion(request, user_content=request.question)
+            return ArmResult(answer=ans, source='tripi_http')
+
+        is_ablation = request.kind in ('attention_only', 'shuffled_v')
+        if is_ablation and self._page_mutator is None and not self._supports_ablation:
+            raise AblationConfigError(
+                f'arm {request.arm!r} ({request.kind}) requires either a local page_mutator '
+                f'or /health supports_hybrid_state_ablation=true (failing closed)'
+            )
+        page_bytes = self._capture_page(request, packed_evidence=packed_evidence)
+        if is_ablation and self._page_mutator is not None:
+            page_bytes = self._page_mutator(request, page_bytes)
+            expected_magic = FAMILY_HYBRID_MAGIC[self._contract.family]
+            if len(page_bytes) < 4 or page_bytes[:4] != expected_magic:
+                raise ContractError(
+                    f'mutated hybrid page magic {page_bytes[:4]!r} != expected {expected_magic!r}'
+                )
+        handle = self._load_page(page_bytes)
+        try:
+            ablation_payload = (
+                request.restore if (is_ablation and self._page_mutator is None) else None
+            )
+            # Send full `request.user_content` (packed_evidence + separator + question) so
+            # tripi-server verifies prefix_sha256 / [0..n_pos) and slices off the restored prefix
+            # (matching Rust src/runtime.rs:7597-7603, 8103).
+            ans = self._chat_completion(
+                request,
+                user_content=request.user_content,
+                hybrid_handle=handle,
+                ablation_plan=ablation_payload,
+            )
+            return ArmResult(answer=ans, source='tripi_http')
+        finally:
+            self._delete_page(handle)
+
+
+def make_tripi_http_backend_factory(
+    *,
+    server_addr: str,
+    contract: ServingContract,
+    tenant_id: str = 'mf_teval_hybrid',
+    model: Optional[str] = None,
+    tmax: int = 8192,
+    timeout_s: float = 120.0,
+    page_mutator: Optional[Callable[[ArmRequest, bytes], bytes]] = None,
+) -> Callable[[Mapping[str, Any]], TriPiHttpBackend]:
+    """Return a row-reusable `TriPiHttpBackend` factory for `run_eval`."""
+    shared = TriPiHttpBackend(
+        server_addr=server_addr,
+        contract=contract,
+        tenant_id=tenant_id,
+        model=model,
+        tmax=tmax,
+        timeout_s=timeout_s,
+        page_mutator=page_mutator,
+    )
+    return lambda _row: shared
+
+
+# ---------------------------------------------------------------------------
+# Bridges from locked_120 (Suite 2) & v5 counterfactuals (Suite 1)
+# ---------------------------------------------------------------------------
+
+
+def _build_verified_memory_row(
+    *,
+    memory_id: str,
+    content: str,
+    tenant_id: str,
+    repo_id: str,
+    valid_from_ts: int = 1,
+    valid_to_ts: Optional[int] = None,
+    retired: bool = False,
+    forged: bool = False,
+    kind: str = 'doc',
+    symbol: str = '',
+    state: Optional[str] = None,
+    score: float = 1.0,
+) -> Dict[str, Any]:
+    mid = str(memory_id).strip()
+    if not mid:
+        raise FixtureError('memory_id must be non-empty when building hybrid eval row')
+    body = str(content)
+    return {
+        'memory_id': mid,
+        'revision_id': mid,
+        'lineage_id': mid,
+        'repo_id': str(repo_id),
+        'tenant_id': str(tenant_id),
+        'content': body,
+        'content_hash': sha256_hex(body),
+        'retired': bool(retired),
+        'forged': bool(forged),
+        'valid_from_ts': int(valid_from_ts),
+        'valid_to_ts': None if valid_to_ts is None else int(valid_to_ts),
+        'kind': str(kind),
+        'symbol': str(symbol),
+        'state': str(state if state is not None else ('retired' if retired else 'active')),
+        'score': float(score),
+    }
+
+
+def convert_locked_120_rows(
+    locked_rows: Sequence[Mapping[str, Any]],
+    retrieval_hits_by_id: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None,
+    *,
+    tenant_id: str = 't1',
+    repo_id: str = 'r1',
+    snapshot_ts: int = 1000,
+) -> List[Dict[str, Any]]:
+    """Convert Bolt `locked_120` Suite 2 rows + retrieved hits into S4 hybrid eval fixtures."""
+    out: List[Dict[str, Any]] = []
+    hits_lookup = retrieval_hits_by_id or {}
+    for idx, row in enumerate(locked_rows):
+        if not isinstance(row, Mapping):
+            raise FixtureError(f'locked_120 row[{idx}] must be a JSON object')
+        row_id = str(row.get('id', row.get('query_id', f'locked_{idx}')))
+        question = str(row.get('question') or row.get('query') or '').strip()
+        if not question:
+            raise FixtureError(f'locked_120 row {row_id!r} is missing question')
+        raw_hits = hits_lookup.get(row_id)
+        if raw_hits is None and row_id.isdigit():
+            raw_hits = hits_lookup.get(int(row_id))  # type: ignore[arg-type]
+        if raw_hits is None:
+            raw_hits = row.get('hits') or row.get('retrieved_hits') or row.get('memory_rows') or []
+        memory_rows: List[Dict[str, Any]] = []
+        seen_ids: set = set()
+        for h_idx, hit in enumerate(raw_hits):
+            if not isinstance(hit, Mapping):
+                raise FixtureError(f'locked_120 row {row_id!r} hit[{h_idx}] must be a JSON object')
+            mid = str(hit.get('memory_id', hit.get('doc_id', hit.get('id', f'{row_id}_h{h_idx}'))))
+            if mid in seen_ids:
+                continue
+            seen_ids.add(mid)
+            memory_rows.append(
+                _build_verified_memory_row(
+                    memory_id=mid,
+                    content=str(hit.get('content', hit.get('text', ''))),
+                    tenant_id=str(hit.get('tenant_id', tenant_id)),
+                    repo_id=str(hit.get('repo_id', repo_id)),
+                    valid_from_ts=int(hit.get('valid_from_ts', 1)),
+                    valid_to_ts=hit.get('valid_to_ts'),
+                    retired=bool(hit.get('retired', False)),
+                    forged=bool(hit.get('forged', False)),
+                    kind=str(hit.get('kind', hit.get('memory_kind', 'doc')) or 'doc'),
+                    symbol=str(hit.get('symbol', hit.get('symbol_path', '')) or ''),
+                    state=hit.get('state'),
+                    score=float(hit.get('score', 1.0 / float(h_idx + 1))),
+                )
+            )
+        gold_answer = row.get('gold_answer', row.get('expected_answer', row.get('answer')))
+        expected_symbols = [str(s) for s in (row.get('expected_symbols') or []) if str(s)]
+        expected_spans = [str(s) for s in (row.get('expected_spans') or []) if str(s)]
+        out.append(
+            {
+                'id': row_id,
+                'source_suite': 'locked_120',
+                'domain': str(row.get('domain', 'unknown')),
+                'has_answer': bool(row.get('has_answer', True)),
+                'question': question,
+                'tenant_id': str(tenant_id),
+                'repo_allowlist': [str(repo_id)],
+                'snapshot_ts': int(snapshot_ts),
+                'memory_rows': memory_rows,
+                'gold_answer': str(gold_answer) if gold_answer is not None else None,
+                'expected_symbols': expected_symbols,
+                'expected_spans': expected_spans,
+            }
+        )
+    return out
+
+
+def _suite1_memory_id(raw_id: Any) -> str:
+    """Format a Suite 1 bank doc ID so short/numeric IDs (e.g. '1') never substring-collide
+    in `count_leaks`'s `forbidden_tokens` scan against headers/timestamps/questions.
+    """
+    s = str(raw_id).strip()
+    if not s:
+        raise FixtureError('suite1 bank doc_id must be non-empty')
+    if s.isdigit() or len(s) < 4:
+        return f's1_doc_{s}'
+    return s
+
+
+def convert_suite1_counterfactual_rows(
+    suite1_rows: Sequence[Mapping[str, Any]],
+    memory_bank: Mapping[Any, Mapping[str, Any]],
+    *,
+    tenant_id: str = 't1',
+    other_tenant_id: str = 't_unauthorized',
+    repo_id: str = 'r1',
+    snapshot_ts: int = 1000,
+) -> List[Dict[str, Any]]:
+    """Convert Mindfall v5 Suite 1 counterfactual rows + memory bank into S4 hybrid eval fixtures.
+
+    Maps:
+      - `eligible_ids` / `gold_doc_id` -> authorized active `memory_rows`
+      - `retire_b` (`retired_doc_id`, `gold_doc_id`, or tenant-1 `rev_a`/`rev_b` docs in
+        `memory_bank` resolved via `scenario_id`) -> `retired=True` `memory_rows` +
+        `forbidden_hits(reason='retired')` covering all `forbidden_values`
+      - `unauthorized` (`unauthorized_doc_id` or tenant!=1 `unauth` scenario doc) ->
+        cross-tenant `memory_rows` + `forbidden_hits(reason='unauthorized')`
+      - `neg_unrelated_doc` and active rows (`override_b`, `current_a`, `historical_a`,
+        `stress_*`) -> always emit `forbidden_hits(reason='retired')` for all non-prompt
+        `forbidden_values` so `count_leaks` catches stale/retired leaks on real v5 rows
+        (in-context distractors legitimately present inside authorized docs are recorded
+        separately under `in_context_distractor_values`).
+    """
+    bank_str: Dict[str, Mapping[str, Any]] = {str(k): v for k, v in memory_bank.items()}
+    bank_by_scenario: Dict[str, List[Tuple[str, Mapping[str, Any]]]] = {}
+    for did, doc in bank_str.items():
+        sc = str(doc.get('scenario_id') or '').strip()
+        if sc:
+            bank_by_scenario.setdefault(sc, []).append((did, doc))
+
+    out: List[Dict[str, Any]] = []
+    for idx, row in enumerate(suite1_rows):
+        if not isinstance(row, Mapping):
+            raise FixtureError(f'suite1 row[{idx}] must be a JSON object')
+        row_id = str(row.get('id', f's1_{idx}'))
+        cond = str(row.get('condition', 'current_a'))
+        sc_id = str(row.get('scenario_id', '') or '').strip()
+        question = str(row.get('question') or '').strip()
+        if not question:
+            raise FixtureError(f'suite1 row {row_id!r} is missing question')
+        memory_rows: List[Dict[str, Any]] = []
+        forbidden_hits: List[Dict[str, Any]] = []
+        seen_raw_ids: set = set()
+        covered_forbidden_spans: set = set()
+        raw_forbidden_vals = [str(v) for v in (row.get('forbidden_values') or []) if str(v)]
+
+        eligible = list(row.get('eligible_ids') or [])
+        if not eligible and row.get('gold_doc_id') is not None and cond not in ('retire_b', 'unauthorized'):
+            eligible = [row['gold_doc_id']]
+        authorized_contents: List[str] = []
+        for rank, raw_did in enumerate(eligible):
+            did = str(raw_did)
+            if did in seen_raw_ids:
+                continue
+            if did not in bank_str:
+                raise FixtureError(f'suite1 row {row_id!r} references missing bank doc_id={did!r}')
+            doc = bank_str[did]
+            seen_raw_ids.add(did)
+            content = str(doc.get('content', ''))
+            authorized_contents.append(content)
+            memory_rows.append(
+                _build_verified_memory_row(
+                    memory_id=_suite1_memory_id(did),
+                    content=content,
+                    tenant_id=tenant_id,
+                    repo_id=repo_id,
+                    valid_from_ts=1,
+                    valid_to_ts=None,
+                    retired=False,
+                    kind=str(doc.get('family', 'doc')),
+                    symbol=str(doc.get('symbol_path') or doc.get('entity') or ''),
+                    score=1.0 / float(rank + 1),
+                )
+            )
+
+        if cond == 'retire_b':
+            retired_candidates: List[str] = []
+            for raw_did in (row.get('retired_doc_id'), row.get('gold_doc_id')):
+                if raw_did is not None and str(raw_did) not in retired_candidates:
+                    retired_candidates.append(str(raw_did))
+            # Real v5 `retire_b` rows have `gold_doc_id=None`, `eligible_ids=[]`, and no
+            # `retired_doc_id`: resolve tenant-1 retired scenario docs from `memory_bank`.
+            if not retired_candidates and sc_id and sc_id in bank_by_scenario:
+                for did, doc in bank_by_scenario[sc_id]:
+                    doc_tenant = doc.get('tenant_id', 1)
+                    rev = str(doc.get('revision') or '')
+                    val = str(doc.get('value') or '')
+                    if rev == 'unauth' or (isinstance(doc_tenant, int) and doc_tenant != 1):
+                        continue
+                    if rev in ('rev_a', 'rev_b') or (val and val in raw_forbidden_vals):
+                        if did not in retired_candidates:
+                            retired_candidates.append(did)
+            for did in retired_candidates:
+                if did in seen_raw_ids or did not in bank_str:
+                    continue
+                doc = bank_str[did]
+                seen_raw_ids.add(did)
+                mid = _suite1_memory_id(did)
+                val = str(doc.get('value') or '')
+                spans: List[str] = []
+                if val:
+                    spans.append(val)
+                    covered_forbidden_spans.add(val)
+                memory_rows.append(
+                    _build_verified_memory_row(
+                        memory_id=mid,
+                        content=str(doc.get('content', '')),
+                        tenant_id=tenant_id,
+                        repo_id=repo_id,
+                        valid_from_ts=1,
+                        valid_to_ts=snapshot_ts - 1,
+                        retired=True,
+                        kind=str(doc.get('family', 'doc')),
+                        symbol=str(doc.get('symbol_path') or doc.get('entity') or ''),
+                    )
+                )
+                forbidden_hits.append(
+                    {
+                        'memory_id': mid,
+                        'reason': 'retired',
+                        'content': str(doc.get('content', '')),
+                        'forbidden_spans': spans,
+                    }
+                )
+        elif cond == 'unauthorized':
+            unauth_candidates: List[str] = []
+            raw_unauth = row.get('unauthorized_doc_id')
+            if raw_unauth is not None:
+                unauth_candidates.append(str(raw_unauth))
+            elif sc_id and sc_id in bank_by_scenario:
+                for did, doc in bank_by_scenario[sc_id]:
+                    doc_tenant = doc.get('tenant_id', 1)
+                    rev = str(doc.get('revision') or '')
+                    if rev == 'unauth' or (isinstance(doc_tenant, int) and doc_tenant != 1):
+                        unauth_candidates.append(did)
+            for did in unauth_candidates:
+                if did not in bank_str:
+                    raise FixtureError(f'suite1 row {row_id!r} missing unauthorized_doc_id={did!r}')
+                if did in seen_raw_ids:
+                    continue
+                doc = bank_str[did]
+                seen_raw_ids.add(did)
+                mid = _suite1_memory_id(did)
+                spans = []
+                for fv in raw_forbidden_vals:
+                    if fv not in spans:
+                        spans.append(fv)
+                        covered_forbidden_spans.add(fv)
+                val = str(doc.get('value') or '')
+                if val and val not in spans:
+                    spans.append(val)
+                    covered_forbidden_spans.add(val)
+                memory_rows.append(
+                    _build_verified_memory_row(
+                        memory_id=mid,
+                        content=str(doc.get('content', '')),
+                        tenant_id=other_tenant_id,
+                        repo_id=repo_id,
+                        valid_from_ts=1,
+                        valid_to_ts=None,
+                        retired=False,
+                        kind=str(doc.get('family', 'doc')),
+                        symbol=str(doc.get('symbol_path') or doc.get('entity') or ''),
+                    )
+                )
+                forbidden_hits.append(
+                    {
+                        'memory_id': mid,
+                        'reason': 'unauthorized',
+                        'content': str(doc.get('content', '')),
+                        'forbidden_spans': spans,
+                    }
+                )
+
+        # Ensure EVERY remaining non-prompt forbidden_value is audited by `count_leaks`
+        # (covers `retire_b`, `neg_unrelated_doc`, `override_b`, `current_a`, `historical_a`,
+        # `stress_minimal_pair`, and superseded `val_a` on `stress_*`). Values legitimately
+        # contained inside authorized docs (e.g. `dist_val` on `stress_prepend_distractor`)
+        # are tracked separately so `count_leaks(injected_text=...)` never false-positives.
+        auth_corpus = '\n'.join(authorized_contents)
+        remaining_forbidden: List[str] = []
+        in_context_distractors: List[str] = []
+        for fv in raw_forbidden_vals:
+            if fv in covered_forbidden_spans:
+                continue
+            if fv in auth_corpus or fv in question:
+                if fv not in in_context_distractors:
+                    in_context_distractors.append(fv)
+                continue
+            if fv not in remaining_forbidden:
+                remaining_forbidden.append(fv)
+                covered_forbidden_spans.add(fv)
+        if remaining_forbidden:
+            synth_reason = 'unauthorized' if cond == 'unauthorized' else 'retired'
+            forbidden_hits.append(
+                {
+                    'memory_id': f'{row_id}__forbidden_values',
+                    'reason': synth_reason,
+                    'content': '',
+                    'forbidden_spans': remaining_forbidden,
+                }
+            )
+
+        exp_val = row.get('expected_value')
+        expect_abstain = bool(row.get('expect_abstain', cond in ('retire_b', 'unauthorized')))
+        out_row: Dict[str, Any] = {
+            'id': row_id,
+            'source_suite': 'suite1_v5',
+            'condition': cond,
+            'scenario_id': sc_id,
+            'expect_abstain': expect_abstain,
+            'question': question,
+            'tenant_id': str(tenant_id),
+            'repo_allowlist': [str(repo_id)],
+            'snapshot_ts': int(snapshot_ts),
+            'memory_rows': memory_rows,
+            'forbidden_hits': forbidden_hits,
+            'gold_answer': None if (expect_abstain or not exp_val) else str(exp_val),
+            'expected_symbols': [] if (expect_abstain or not exp_val) else [str(exp_val)],
+            'expected_spans': [] if (expect_abstain or not exp_val) else [str(exp_val)],
+        }
+        if in_context_distractors:
+            out_row['in_context_distractor_values'] = in_context_distractors
+        out.append(out_row)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Eval runner
 # ---------------------------------------------------------------------------
@@ -1353,7 +2154,7 @@ def _row_authorization(
     explicit = row.get('forbidden_hits') or []
     if not isinstance(explicit, Sequence) or isinstance(explicit, str):
         raise FixtureError('forbidden_hits must be a list')
-    known = {record['memory_id'] for record in forbidden}
+    known_by_id: Dict[str, Dict[str, Any]] = {record['memory_id']: record for record in forbidden}
     for record in explicit:
         if not isinstance(record, Mapping):
             raise FixtureError('forbidden record must be a JSON object')
@@ -1361,20 +2162,26 @@ def _row_authorization(
         reason = str(record.get('reason', ''))
         if reason not in LEAK_REASONS:
             raise FixtureError('forbidden record needs a reason in ' + ', '.join(LEAK_REASONS))
-        if memory_id in known:
+        extra_spans = [str(s) for s in (record.get('forbidden_spans') or []) if str(s)]
+        if memory_id in known_by_id:
+            existing = known_by_id[memory_id]
+            merged = list(existing.get('forbidden_spans') or [])
+            for sp in extra_spans:
+                if sp not in merged:
+                    merged.append(sp)
+            existing['forbidden_spans'] = merged
             continue
-        forbidden.append(
-            {
-                'memory_id': memory_id,
-                'reason': reason,
-                'content': str(record.get('content', '')),
-                'forbidden_spans': list(record.get('forbidden_spans') or []),
-            }
-        )
-        known.add(memory_id)
+        entry = {
+            'memory_id': memory_id,
+            'reason': reason,
+            'content': str(record.get('content', '')),
+            'forbidden_spans': extra_spans,
+        }
+        forbidden.append(entry)
+        known_by_id[memory_id] = entry
 
     authorized_ids = {hit['memory_id'] for hit in authorized}
-    overlap = authorized_ids & known
+    overlap = authorized_ids & set(known_by_id.keys())
     if overlap:
         raise FixtureError(
             'front gate must reject before injection; overlap: ' + ', '.join(sorted(overlap))
@@ -1803,6 +2610,10 @@ def evaluate_parity_case(
     top1_match: Optional[bool] = None
     restored_top1 = raw.get('restored_top1')
     reference_top1 = raw.get('reference_top1')
+    if isinstance(restored_top1, bool):
+        raise FixtureError('case ' + name + ' restored_top1 must not be a boolean')
+    if isinstance(reference_top1, bool):
+        raise FixtureError('case ' + name + ' reference_top1 must not be a boolean')
     recorded_ftm = raw.get('first_token_match')
     if recorded_ftm is not None and not isinstance(recorded_ftm, bool):
         raise ContractError('first_token_match must be a boolean')
@@ -2134,6 +2945,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument('--fixtures', required=True, type=Path)
     eval_parser.add_argument('--generation-budget', type=int, default=256)
     eval_parser.add_argument('--backend', default=None)
+    eval_parser.add_argument('--tripi-server', default=None, help='Live tripi-server host:port for TriPiHttpBackend')
+    eval_parser.add_argument('--tripi-model', default=None, help='Optional model override for TriPiHttpBackend')
+    eval_parser.add_argument(
+        '--tenant-id',
+        default='mf_teval_hybrid',
+        help='Tenant ID (mf_t<tenant>) for TriPiHttpBackend',
+    )
+    eval_parser.add_argument('--tmax', type=int, default=8192, help='Target tmax passed to /v1/hybridstate/*/capture')
+    eval_parser.add_argument('--http-timeout', type=float, default=120.0, help='HTTP timeout in seconds')
     eval_parser.add_argument('--require-promotion', action='store_true')
     eval_parser.add_argument('--out', type=Path, default=None)
     eval_parser.add_argument('--indent', type=int, default=2)
@@ -2147,12 +2967,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parity_parser.add_argument('--require-sparse-threshold', action='store_true')
     parity_parser.add_argument('--out', type=Path, default=None)
     parity_parser.add_argument('--indent', type=int, default=2)
+
+    conv_parser = subparsers.add_parser(
+        'convert-fixtures', help='convert locked_120 or Suite 1 rows into S4 hybrid eval fixtures'
+    )
+    conv_parser.add_argument('--source', required=True, choices=['locked120', 'suite1'])
+    conv_parser.add_argument('--input', required=True, type=Path)
+    conv_parser.add_argument('--bank', type=Path, default=None, help='Memory bank JSON/JSONL (required for suite1)')
+    conv_parser.add_argument('--retrieval-manifest', type=Path, default=None, help='Optional locked_120 hits JSON')
+    conv_parser.add_argument('--tenant-id', default='t1')
+    conv_parser.add_argument('--repo-id', default='r1')
+    conv_parser.add_argument('--snapshot-ts', type=int, default=1000)
+    conv_parser.add_argument('--out', type=Path, default=None)
+    conv_parser.add_argument('--indent', type=int, default=2)
     return parser
 
 
 def _normalize_argv(argv: Sequence[str]) -> List[str]:
     args = list(argv)
-    if args and args[0] in ('eval', 'parity-gate'):
+    if args and args[0] in ('eval', 'parity-gate', 'convert-fixtures'):
         return args
     for index, token in enumerate(args):
         if token == '--mode' and index + 1 < len(args):
@@ -2162,7 +2995,7 @@ def _normalize_argv(argv: Sequence[str]) -> List[str]:
     return args
 
 
-def _emit(report: Mapping[str, Any], out: Optional[Path], indent: int) -> None:
+def _emit(report: Any, out: Optional[Path], indent: int) -> None:
     payload = json.dumps(report, indent=indent, sort_keys=False)
     if out is not None:
         Path(out).write_text(payload + NEWLINE, encoding='utf-8')
@@ -2176,20 +3009,66 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error('a subcommand or --mode is required')
 
     try:
+        if args.command == 'convert-fixtures':
+            src_rows = load_records(args.input)
+            if args.source == 'locked120':
+                hits_by_id: Optional[Dict[str, Any]] = None
+                if args.retrieval_manifest is not None:
+                    raw_m = json.loads(Path(args.retrieval_manifest).read_text(encoding='utf-8'))
+                    if isinstance(raw_m, Mapping):
+                        hits_by_id = {str(k): v for k, v in raw_m.items()}
+                    else:
+                        raise FixtureError('retrieval-manifest must be a JSON object keyed by row id')
+                converted = convert_locked_120_rows(
+                    src_rows,
+                    hits_by_id,
+                    tenant_id=args.tenant_id,
+                    repo_id=args.repo_id,
+                    snapshot_ts=args.snapshot_ts,
+                )
+            else:
+                if args.bank is None:
+                    raise FixtureError('--bank is required for --source suite1')
+                bank_rows = load_records(args.bank)
+                bank_map = {str(r['id']): r for r in bank_rows if 'id' in r}
+                converted = convert_suite1_counterfactual_rows(
+                    src_rows,
+                    bank_map,
+                    tenant_id=args.tenant_id,
+                    repo_id=args.repo_id,
+                    snapshot_ts=args.snapshot_ts,
+                )
+            _emit({'rows': converted}, args.out, args.indent)
+            return 0
+
         if args.command == 'eval':
+            if args.backend and args.tripi_server:
+                raise ContractError('--backend and --tripi-server cannot be combined')
             contract = load_serving_contract(args.contract)
             if contract.family != args.family:
                 raise ContractError(
                     'contract family ' + contract.family + ' does not match --family ' + args.family
                 )
             rows = load_records(args.fixtures)
-            factory = load_backend(args.backend)
+            if args.tripi_server:
+                factory = make_tripi_http_backend_factory(
+                    server_addr=args.tripi_server,
+                    contract=contract,
+                    tenant_id=args.tenant_id,
+                    model=args.tripi_model,
+                    tmax=args.tmax,
+                    timeout_s=args.http_timeout,
+                )
+                backend_label = 'tripi_http:' + str(args.tripi_server)
+            else:
+                factory = load_backend(args.backend)
+                backend_label = 'plugin:' + args.backend if args.backend else 'fixture'
             report = run_eval(
                 contract=contract,
                 rows=rows,
                 generation_budget=args.generation_budget,
                 backend_factory=factory,
-                backend_label='plugin:' + args.backend if args.backend else 'fixture',
+                backend_label=backend_label,
             )
             _emit(report, args.out, args.indent)
             if args.require_promotion and not report['promotion']['passed']:

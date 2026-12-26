@@ -4221,6 +4221,15 @@ fn build_runtime_kv_attachments(
                 .unwrap_or_else(|| PathBuf::from("."));
             let sibling_manifest = dir.join(format!("{stem}.manifest.json"));
             if sibling_manifest.is_file() {
+                if cli.kv_chunk_spans.is_some()
+                    || cli.kv_chunk_spans_file.is_some()
+                    || cli.kv_rank0_id.is_some()
+                {
+                    return Err(mindfall::error::MindfallError::Validation(format!(
+                        "--kv-page {} has a published sibling manifest; --kv-chunk-spans, --kv-chunk-spans-file, and --kv-rank0-id cannot override published manifest spans",
+                        mongrel_kv_path.display()
+                    )));
+                }
                 let page_store = Arc::new(MemoryPageStore::open(&dir)?);
                 let _manifest = page_store.read_manifest(stem)?;
                 let mut sess = MongrelKvPageSession::new(
@@ -7750,6 +7759,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(att_pub.page_ref.as_deref(), Some("pub_p10"));
+
+        // Passing --kv-chunk-spans or --kv-rank0-id alongside a published sibling manifest must fail closed.
+        let cli_pub_ovr = parse_args_from(
+            [
+                "--tripi-server",
+                "127.0.0.1:18000",
+                "--kv-page",
+                pub_dir.join("pub_p10.lat").to_str().unwrap(),
+                "--kv-rank0-id",
+                "10",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert!(build_runtime_kv_attachments(
+            &cli_pub_ovr,
+            &db_dir,
+            &store,
+            1,
+            1,
+            100,
+            DEFAULT_DECODED_CACHE_BYTES,
+        )
+        .is_err());
     }
 
     #[test]

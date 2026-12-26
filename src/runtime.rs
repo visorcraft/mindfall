@@ -6649,7 +6649,7 @@ fn sha256_bytes(bytes: &[u8]) -> Vec<u8> {
 pub fn hybrid_family_for_arch(arch: &str) -> Option<HybridFamily> {
     match arch.trim().to_ascii_lowercase().as_str() {
         "nemotron_h" | "nemotron_h_moe" => Some(HybridFamily::Cascade),
-        "qwen4exp" => Some(HybridFamily::Qwen4),
+        "qwen4exp" | "qwen4_moe" => Some(HybridFamily::Qwen4),
         _ => None,
     }
 }
@@ -8616,6 +8616,10 @@ mod hybrid_state_transport_tests {
         );
         assert_eq!(
             hybrid_family_for_arch("qwen4exp"),
+            Some(HybridFamily::Qwen4)
+        );
+        assert_eq!(
+            hybrid_family_for_arch("qwen4_moe"),
             Some(HybridFamily::Qwen4)
         );
         assert_eq!(hybrid_family_for_arch("qwen4"), None);

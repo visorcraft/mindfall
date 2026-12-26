@@ -21,7 +21,7 @@ pub enum ModelFamily {
     Bolt,
     /// Cascade 3 (`nemotron_h`, `nemotron_h_moe`).
     Cascade3,
-    /// Qwen4 (`qwen4exp`).
+    /// Qwen4 (`qwen4exp`, HF `qwen4_moe`).
     Qwen4,
 }
 
@@ -35,9 +35,9 @@ impl ModelFamily {
         match normalized.as_str() {
             "gemma4" => Ok(ModelFamily::Bolt),
             "nemotron_h" | "nemotron_h_moe" => Ok(ModelFamily::Cascade3),
-            "qwen4exp" => Ok(ModelFamily::Qwen4),
+            "qwen4exp" | "qwen4_moe" => Ok(ModelFamily::Qwen4),
             "qwen4" => Err(MindfallError::Validation(
-                "arch 'qwen4' is not a recognized Mindfall arch string; the Qwen4 backbone arch is 'qwen4exp'"
+                "arch 'qwen4' is not a recognized Mindfall arch string; the Qwen4 backbone arch is 'qwen4exp' (or HF 'qwen4_moe')"
                     .to_string(),
             )),
             other => Err(MindfallError::Validation(format!(
@@ -72,7 +72,7 @@ impl ModelFamily {
         match self {
             ModelFamily::Bolt => &["gemma4"],
             ModelFamily::Cascade3 => &["nemotron_h", "nemotron_h_moe"],
-            ModelFamily::Qwen4 => &["qwen4exp"],
+            ModelFamily::Qwen4 => &["qwen4exp", "qwen4_moe"],
         }
     }
 
@@ -361,6 +361,10 @@ mod tests {
         );
         assert_eq!(
             ModelFamily::from_arch("qwen4exp").unwrap(),
+            ModelFamily::Qwen4
+        );
+        assert_eq!(
+            ModelFamily::from_arch("qwen4_moe").unwrap(),
             ModelFamily::Qwen4
         );
         assert!(!ModelFamily::Bolt.requires_family_contract());
