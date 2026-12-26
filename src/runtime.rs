@@ -4225,6 +4225,24 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         .find(|scope| scope.layer_ids() == layer_set)
     }
 
+    fn rebase_singleton_kv_page_if_needed(
+        &self,
+        session_arc: &Arc<std::sync::Mutex<crate::memory_page::MongrelKvPageSession>>,
+        page: crate::memory_page::PreparedKvPage,
+    ) -> Result<crate::memory_page::PreparedKvPage> {
+        if page.captured_token_origin() == 0 {
+            return Ok(page);
+        }
+        let rank0_chunk_id = page.resolved_rank0_id();
+        let rebased = {
+            let sess = session_arc
+                .lock()
+                .map_err(|_| MindfallError::Runtime("kv_page_session mutex poisoned".into()))?;
+            sess.compose_superpage(&[page], self.config.kv_superpage_max_tokens)?
+        };
+        rebased.with_rank0_chunk_id(rank0_chunk_id)
+    }
+
     fn verify_kv_page_against_snapshot(
         &self,
         page: &crate::memory_page::PreparedKvPage,
@@ -4776,7 +4794,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     match self.verify_kv_page_against_snapshot(&page, snapshot, frozen_read_ts) {
                         Ok(_) => {
                             if single_page_mode {
-                                return Ok(Some(page));
+                                return Ok(Some(
+                                    self.rebase_singleton_kv_page_if_needed(session_arc, page)?,
+                                ));
                             }
                             if let Some(first) = selected.first() {
                                 if page.scope != first.scope
@@ -4847,8 +4867,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                     !crate::kv_economics::MongrelKvScope::is_global_layer(lid)
                                 });
                                 if has_local_layers {
-                                    // Local sliding-window scopes stay single-page (fail-safe fallback).
-                                    return Ok(Some(page));
+                                    // Local sliding-window scopes stay single-page; fail closed if
+                                    // `captured_token_origin > 0` because local SWA layers cannot be rebased.
+                                    return Ok(Some(
+                                        self.rebase_singleton_kv_page_if_needed(session_arc, page)?,
+                                    ));
                                 }
                                 let Ok(meta_hdr) = crate::memory_page::inspect_mongrel_kv_metadata(
                                     page.raw_mongrel_kv_bytes(),
@@ -4913,7 +4936,10 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             return Ok(None);
         }
         if selected.len() == 1 {
-            return Ok(Some(selected.remove(0)));
+            return Ok(Some(self.rebase_singleton_kv_page_if_needed(
+                session_arc,
+                selected.remove(0),
+            )?));
         }
         let rank0_chunk_id = selected[0].resolved_rank0_id();
         let eff_order =
@@ -4936,7 +4962,10 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 eprintln!(
                     "[mindfall] warning: KV superpage exceeds session decoded cache cap; falling back to top-1 page: {msg}"
                 );
-                Ok(Some(selected.remove(0)))
+                Ok(Some(self.rebase_singleton_kv_page_if_needed(
+                    session_arc,
+                    selected.remove(0),
+                )?))
             }
             Err(e) => Err(e),
         }

@@ -3041,13 +3041,26 @@ def compute_privileged_clean_support_kl_loss(
     temp: float = 1.0,
     ce_safety_max_teacher_nll: float = 3.0,
     ce_safety_margin: float = 1.0,
+    copied_symbols: Optional[Sequence[str]] = None,
+    symbol_loss_weight: float = 1.0,
+    share_ce_weight_denom: bool = False,
+    exclude_eos_ids: Optional[Sequence[int]] = None,
+    per_token_nll_tol: Optional[float] = None,
 ) -> Tuple[Any, Optional[float], Dict[str, float]]:
-    """Rank-1 Privileged Clean-Support-Only Text-RAG Super-Teacher KL (`#739` / `#740`).
+    """Rank-1 Privileged Clean-Support-Only Text-RAG Super-Teacher KL (`#739` / `#740`, `#864` P1-2).
 
     Distills the distractor-free gold-support-only Text-RAG teacher distribution into the
     noisy 8-chunk `MongrelKV` student over answer-body tokens (excluding leading `[mem:ID]`
-    citation prefix tokens when `exclude_cite_prefix=True`). Includes a CE safety fallback
-    skipping KL on any row where the clean teacher assigns worse gold NLL than allowed.
+    citation prefix tokens when `exclude_cite_prefix=True`).
+
+    `#864` P1-2 stabilization controls (all backwards-compatible):
+    - `share_ce_weight_denom=True`: applies CE's exact `_compute_symbol_token_weights` and
+      normalizes by the full CE symbol-weighted answer denominator `W = sum(all_ans_weights)`
+      instead of unweighted body length `B`, eliminating the `8.25x–33x` short-answer gradient
+      imbalance.
+    - `exclude_eos_ids`: excludes EOS target token positions from factual `priv_kl`.
+    - `per_token_nll_tol`: masks out individual token positions where `NLL_T > NLL_S + tol`
+      so a worse teacher never pulls the student away from a confident gold symbol.
     """
     ans_len = len(qa_ids) - int(q_len)
     if ans_len <= 0 or student_logits is None or clean_teacher_logits is None:
@@ -3072,19 +3085,27 @@ def compute_privileged_clean_support_kl_loss(
                 body_start_pos = cand_start
 
     dev = student_logits.device
-    tgt = torch_mod.tensor(
-        [int(qa_ids[p + 1]) for p in range(body_start_pos, end_pos)],
-        dtype=torch_mod.long,
-        device=dev,
-    )
+    tgt_ids = [int(qa_ids[p + 1]) for p in range(body_start_pos, end_pos)]
+    tgt = torch_mod.tensor(tgt_ids, dtype=torch_mod.long, device=dev)
     s_slice = student_logits[0, body_start_pos:end_pos, :].float()
     t_slice = clean_teacher_logits[0, body_start_pos:end_pos, :].detach().to(
         device=dev, dtype=torch_mod.float32
     )
 
+    use_weighted_or_masked = bool(
+        share_ce_weight_denom or exclude_eos_ids or (per_token_nll_tol is not None)
+    )
     with torch_mod.no_grad():
-        t_nll = float(torch_mod.nn.functional.cross_entropy(t_slice, tgt, reduction="mean").item())
-        s_nll = float(torch_mod.nn.functional.cross_entropy(s_slice.detach(), tgt, reduction="mean").item())
+        if use_weighted_or_masked:
+            t_nll_vec = torch_mod.nn.functional.cross_entropy(t_slice, tgt, reduction="none")
+            s_nll_vec = torch_mod.nn.functional.cross_entropy(s_slice.detach(), tgt, reduction="none")
+            t_nll = float(t_nll_vec.mean().item())
+            s_nll = float(s_nll_vec.mean().item())
+        else:
+            t_nll_vec = None
+            s_nll_vec = None
+            t_nll = float(torch_mod.nn.functional.cross_entropy(t_slice, tgt, reduction="mean").item())
+            s_nll = float(torch_mod.nn.functional.cross_entropy(s_slice.detach(), tgt, reduction="mean").item())
     if (
         not math.isfinite(t_nll)
         or (ce_safety_max_teacher_nll > 0.0 and t_nll > float(ce_safety_max_teacher_nll))
@@ -3101,18 +3122,80 @@ def compute_privileged_clean_support_kl_loss(
     t_val = max(1e-3, float(temp))
     s_log_p = torch_mod.nn.functional.log_softmax(s_slice / t_val, dim=-1)
     t_p = torch_mod.nn.functional.softmax(t_slice / t_val, dim=-1)
-    kl = torch_mod.nn.functional.kl_div(s_log_p, t_p, reduction="none").sum(dim=-1).mean() * (
+
+    if not use_weighted_or_masked:
+        kl = torch_mod.nn.functional.kl_div(s_log_p, t_p, reduction="none").sum(dim=-1).mean() * (
+            t_val * t_val
+        )
+        kl_f = float(kl.detach().item())
+        if not math.isfinite(kl_f):
+            return None, None, {"skipped": 1.0, "ce_fallback": 0.0, "n_tokens": float(end_pos - body_start_pos)}
+        return kl, kl_f, {
+            "skipped": 0.0,
+            "ce_fallback": 0.0,
+            "teacher_nll": t_nll,
+            "student_nll": s_nll,
+            "n_tokens": float(end_pos - body_start_pos),
+        }
+
+    # `#864` P1-2: Exclude EOS targets, mask per-token where teacher NLL > student NLL + tol,
+    # and share CE's symbol weights & full-answer denominator `W`.
+    eos_set = {int(e) for e in (exclude_eos_ids or ()) if isinstance(e, int) and e >= 0}
+    keep_list = [1.0 if (tid not in eos_set) else 0.0 for tid in tgt_ids]
+    keep_mask = torch_mod.tensor(keep_list, dtype=torch_mod.float32, device=dev)
+    if per_token_nll_tol is not None and t_nll_vec is not None and s_nll_vec is not None:
+        tol_f = float(per_token_nll_tol)
+        better_mask = (t_nll_vec <= (s_nll_vec + tol_f)).to(dtype=torch_mod.float32)
+        keep_mask = keep_mask * better_mask
+    n_active = float(keep_mask.sum().item())
+    if n_active <= 0.0:
+        return None, None, {
+            "skipped": 0.0,
+            "ce_fallback": 1.0,
+            "teacher_nll": t_nll,
+            "student_nll": s_nll,
+            "n_tokens": 0.0,
+        }
+
+    if share_ce_weight_denom:
+        if ans_offsets and copied_symbols and float(symbol_loss_weight) > 1.0:
+            tok_w = _compute_symbol_token_weights(
+                answer_text,
+                list(qa_ids[int(q_len) : int(q_len) + len(ans_offsets)]),
+                ans_offsets,
+                copied_symbols,
+                float(symbol_loss_weight),
+            )
+            all_ans_w = tok_w + [1.0] * max(0, ans_len - len(tok_w))
+        else:
+            all_ans_w = [1.0] * ans_len
+        ce_denom = max(1.0, float(sum(all_ans_w[: max(0, end_pos - start_pos)])))
+        body_rel_start = max(0, body_start_pos - start_pos)
+        body_rel_end = max(body_rel_start, end_pos - start_pos)
+        body_w_list = [
+            float(all_ans_w[i]) if i < len(all_ans_w) else 1.0
+            for i in range(body_rel_start, body_rel_end)
+        ]
+        tok_weights = torch_mod.tensor(body_w_list, dtype=torch_mod.float32, device=dev) * keep_mask
+        denom = float(ce_denom)
+    else:
+        tok_weights = keep_mask
+        denom = max(1.0, n_active)
+
+    kl_per_tok = torch_mod.nn.functional.kl_div(s_log_p, t_p, reduction="none").sum(dim=-1) * (
         t_val * t_val
     )
+    kl = (kl_per_tok * tok_weights).sum() / float(denom)
     kl_f = float(kl.detach().item())
     if not math.isfinite(kl_f):
-        return None, None, {"skipped": 1.0, "ce_fallback": 0.0, "n_tokens": float(end_pos - body_start_pos)}
+        return None, None, {"skipped": 1.0, "ce_fallback": 0.0, "n_tokens": n_active}
     return kl, kl_f, {
         "skipped": 0.0,
         "ce_fallback": 0.0,
         "teacher_nll": t_nll,
         "student_nll": s_nll,
-        "n_tokens": float(end_pos - body_start_pos),
+        "n_tokens": n_active,
+        "ce_weight_denom": float(denom),
     }
 
 
@@ -5206,10 +5289,21 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         if getattr(args, "w20_v_hidden_kd_weight", None) is None
         else args.w20_v_hidden_kd_weight
     )
+    w20_v_kd_teacher_source = str(
+        getattr(args, "w20_v_kd_teacher_source", "clean_support") or "clean_support"
+    ).strip().lower()
+    if w20_v_kd_teacher_source not in ("clean_support", "full_doc"):
+        raise ValueError(
+            f"--w20-v-kd-teacher-source must be 'clean_support' or 'full_doc' (got {w20_v_kd_teacher_source!r})"
+        )
     privileged_clean_support_kl_weight = float(
         0.0
         if getattr(args, "privileged_clean_support_kl_weight", None) is None
         else args.privileged_clean_support_kl_weight
+    )
+    priv_kl_per_token_nll_tol = getattr(args, "priv_kl_per_token_nll_tol", 0.0)
+    priv_kl_per_token_nll_tol_f = (
+        None if priv_kl_per_token_nll_tol is None else float(priv_kl_per_token_nll_tol)
     )
     same_path_rag_kl_weight = float(
         0.0
@@ -6175,12 +6269,19 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             requires_kv_grad=(use_two_pass_vjp_here or w20_quant_margin_weight > 0.0),
                         )
 
-                # Rank-1 Privileged Clean-Support-Only Text-RAG Super-Teacher (#739 / #740):
+                # Rank-1 Privileged Clean-Support-Only Text-RAG Super-Teacher (#739 / #740 / #864 P1-2):
                 # Frozen teacher reads ONLY gold support blocks (S_required, zero distractors!)
-                # while student reads full noisy u_shape MongrelKV page (S U N). Also supplies
-                # distractor-free global layer hidden states for --w20-v-hidden-kd-weight!
+                # while student reads full noisy u_shape MongrelKV page (S U N). Decoupled from
+                # `priv_kl=0.0` so `--w20-v-hidden-kd-weight` still receives clean-support hidden
+                # states unless `--w20-v-kd-teacher-source full_doc` is explicitly selected!
                 if (
-                    privileged_clean_support_kl_weight > 0.0
+                    (
+                        privileged_clean_support_kl_weight > 0.0
+                        or (
+                            w20_v_hidden_kd_weight > 0.0
+                            and w20_v_kd_teacher_source == "clean_support"
+                        )
+                    )
                     and d_ids
                     and not text_rag_only
                     and not is_abstain_ex_pre
@@ -6384,7 +6485,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     continue
                 priv_teacher_ce_fallback = False
                 if (
-                    privileged_clean_support_kl_weight > 0.0
+                    (
+                        privileged_clean_support_kl_weight > 0.0
+                        or (teacher_v_hidden_from_priv and w20_v_hidden_kd_weight > 0.0)
+                    )
                     and priv_clean_teacher_logits is not None
                     and not text_rag_only
                 ):
@@ -6400,11 +6504,21 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         valid_chunk_ids=priv_valid_ids,
                         exclude_cite_prefix=True,
                         temp=teacher_kl_temp,
+                        copied_symbols=ex.get("copied_symbols") or (),
+                        symbol_loss_weight=float(args.symbol_loss_weight),
+                        share_ce_weight_denom=True,
+                        exclude_eos_ids=eos_ids,
+                        per_token_nll_tol=priv_kl_per_token_nll_tol_f,
                     )
                     if p_kl_stats.get("ce_fallback", 0.0) > 0.0:
                         priv_clean_kl_ce_fallback += 1
                         priv_teacher_ce_fallback = True
-                    elif p_kl is not None and p_kl_val is not None and math.isfinite(p_kl_val):
+                    elif (
+                        privileged_clean_support_kl_weight > 0.0
+                        and p_kl is not None
+                        and p_kl_val is not None
+                        and math.isfinite(p_kl_val)
+                    ):
                         loss = loss + float(privileged_clean_support_kl_weight) * p_kl.to(loss.dtype)
                         accum_priv_clean_kl_val += p_kl_val
                         accum_priv_clean_kl_count += 1
@@ -8006,7 +8120,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--w20-abstention-brier-all-positives", action="store_true", default=False, help="W20 Lever #5 opt-in: apply Brier y=0 calibration to all non-abstain rows instead of restricting to matched hard-positive sparse-needle rows")
     p.add_argument("--w20-brier-post-cite-weight", type=float, default=0.0, help="W20H opt-in: post-']' citation-conditioned Brier penalty weight on positive rows suppressing refusal openings immediately after [mem:ID] (default 0.0)")
     p.add_argument("--w20-v-hidden-kd-weight", type=float, default=0.0, help="W20H opt-in: answer-aligned normalized hidden-state / V-readout MSE KD weight across global layers {5,11,17,23,29,35,41} from frozen CleanRAG/privileged teacher (default 0.0)")
+    p.add_argument("--w20-v-kd-teacher-source", default="clean_support", choices=("clean_support", "full_doc"), help="Teacher forward source for --w20-v-hidden-kd-weight decoupled from --privileged-clean-support-kl-weight (default 'clean_support')")
     p.add_argument("--privileged-clean-support-kl-weight", type=float, default=0.0, help="W20H Rank-1 opt-in: privileged clean-support-only Text-RAG super-teacher answer-body KL weight (teacher reads gold S_required only with zero distractors; student reads noisy u_shape MongrelKV; default 0.0)")
+    p.add_argument("--priv-kl-per-token-nll-tol", type=float, default=0.0, help="Per-token teacher-vs-student NLL tolerance for privileged KL masking (mask tokens where NLL_T > NLL_S + tol; default 0.0)")
     p.add_argument("--same-path-rag-kl-weight", type=float, default=0.0, help="W20H opt-in: same-path Text-RAG preservation KL weight anchoring student's own Text-RAG forward to frozen CleanRAG (default 0.0)")
     p.add_argument("--same-path-rag-kl-prob", type=float, default=0.50, help="W20H opt-in: probability of applying --same-path-rag-kl-weight per eligible positive document microbatch (default 0.50)")
     p.add_argument("--w20-gate-kl-evidence-only", action="store_true", default=False, help="W20H P0-4 opt-in: restrict Bern(m) memory-gate KL mask strictly to evidence chunk spans, excluding BOS/system/XML framing (default False)")

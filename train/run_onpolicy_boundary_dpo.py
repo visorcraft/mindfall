@@ -71,6 +71,7 @@ FORBIDDEN_EVAL_ROW_MARKERS: Tuple[str, ...] = (
 
 _ROW_LEAKAGE_KEYS: Tuple[str, ...] = (
     "source",
+    "domain",
     "id",
     "question_id",
     "sample_id",
@@ -80,14 +81,30 @@ _ROW_LEAKAGE_KEYS: Tuple[str, ...] = (
 
 _CITE_ID_RE = re.compile(r"\[mem:(\d+)\]")
 _LEAD_CITES_RE = re.compile(r"^(?:\s*\[mem:(\d+)\])+")
-_PUNCT_WS_RE = re.compile(r"[^\w\s]+")
-_ABSTAIN_RE = re.compile(
-    r"\b(?:i\s+don't\s+know|i\s+do\s+not\s+know|cannot\s+determine|can't\s+determine|"
-    r"insufficient\s+(?:evidence|information|context)|"
-    r"no\s+(?:relevant\s+)?(?:memory|memories|evidence|record|records)\s+found|"
-    r"not\s+(?:present|found)\s+in\s+(?:memory|the\s+retrieved)|"
-    r"unable\s+to\s+(?:verify|confirm|answer))\b",
+_NORM_TOK_RE = re.compile(r"(?:(?<!\w)[+-]?\w+(?:[+#]+)?)", re.UNICODE)
+_LEADING_ARTICLES: Set[str] = {"a", "an", "the"}
+_NEGATION_POLARITY_RE = re.compile(
+    r"\b(?:not|never|no\s+longer|isn't|aren't|wasn't|weren't|didn't|doesn't|don't|"
+    r"cannot|can't|won't|neither|nor|none\s+of)\b",
     re.IGNORECASE,
+)
+_ABSTAIN_RE = re.compile(
+    r"(?i)\b(?:i\s+don't\s+know|i\s+do\s+not\s+know|do\s+not\s+know|don't\s+know|"
+    r"cannot\s+determine|can't\s+determine|cannot\s+answer|can't\s+answer|"
+    r"unable\s+to\s+(?:verify|confirm|determine|answer)|"
+    r"not\s+enough\s+information|insufficient\s+(?:evidence|information|context)|"
+    r"no\s+evidence|no\s+information\s+(?:provided|about)|no\s+relevant\s+information|"
+    r"no\s+mention\s+of|there\s+is\s+no\s+(?:mention|information)|"
+    r"not\s+mentioned\s+in|was\s+not\s+mentioned|wasn't\s+mentioned|is\s+not\s+mentioned|isn't\s+mentioned|"
+    r"never\s+mentioned|does\s+not\s+mention|doesn't\s+mention|did\s+not\s+mention|didn't\s+mention|"
+    r"not\s+provided\s+in|not\s+specified\s+in\s+the|did\s+not\s+specify|didn't\s+specify|"
+    r"not\s+stated\s+in|not\s+discussed\s+in|cannot\s+find|can't\s+find|could\s+not\s+find|couldn't\s+find|"
+    r"not\s+available\s+in\s+the|does\s+not\s+contain\s+(?:any\s+)?(?:information|details)|"
+    r"doesn't\s+contain\s+(?:any\s+)?(?:information|details)|"
+    r"do\s+not\s+have\s+(?:any\s+|enough\s+)?information|don't\s+have\s+(?:any\s+|enough\s+)?information|"
+    r"no\s+(?:relevant\s+)?(?:memory|memories|evidence|record|records)\s+found|"
+    r"not\s+(?:present|found)\s+in\s+(?:memory|the\s+retrieved)|unanswerable)\b|"
+    r"\[mem:none\]"
 )
 _SYMBOL_RE = re.compile(
     r"\b(?:[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+|"
@@ -232,8 +249,14 @@ def cap_boundary_verbose_pairs(
     if frac == 0.0:
         return other_pref + long_anc, len(bv)
     if not other_pref:
-        # No non-boundary preference pairs exist; keep bv as-is rather than collapsing to 0 pairs.
-        return bv + long_anc, 0
+        # Cap boundary_verbose even when no non-boundary preference pairs exist (`#864` P1-3).
+        max_bv = int(math.floor(float(len(bv)) * frac))
+        if len(bv) <= max_bv:
+            return bv + long_anc, 0
+        r = rng if rng is not None else random.Random(42)
+        r.shuffle(bv)
+        kept_bv = bv[:max_bv]
+        return kept_bv + long_anc, len(bv) - len(kept_bv)
     max_bv = int(math.floor(float(len(other_pref)) * frac / (1.0 - frac)))
     if len(bv) <= max_bv:
         return other_pref + bv + long_anc, 0
@@ -553,8 +576,66 @@ def _strip_citations(text: str) -> str:
 
 
 def _norm_words(text: str) -> List[str]:
-    cleaned = _PUNCT_WS_RE.sub(" ", _strip_citations(text).lower())
-    return [w for w in cleaned.split() if w]
+    """Normalize answer tokens preserving attached unary signs (`-5`) and operator suffixes (`C++`, `C#`)."""
+    body = _strip_citations(text).lower()
+    return [m.group(0) for m in _NORM_TOK_RE.finditer(body) if m.group(0)]
+
+
+def _strip_leading_articles(words: Sequence[str]) -> List[str]:
+    out = list(words)
+    while len(out) > 1 and out[0] in _LEADING_ARTICLES:
+        out.pop(0)
+    return out
+
+
+def _has_negation_polarity_mismatch(candidate_text: str, gold_cand: str) -> bool:
+    """Reject answers that introduce negation (`not`, `never`, `no longer`, ...) absent from gold."""
+    gold_body = _strip_citations(gold_cand)
+    cand_body = _strip_citations(candidate_text)
+    if _NEGATION_POLARITY_RE.search(gold_body):
+        return False
+    return bool(_NEGATION_POLARITY_RE.search(cand_body))
+
+
+def _match_gold_candidate(
+    text: str,
+    cands: Sequence[str],
+) -> Tuple[Optional[str], Optional[int]]:
+    """Return `(matched_cand, extra_words)` if `text` contains a gold candidate with matching polarity.
+
+    Preserves signs/operators (`C++` != `C`, `-5` != `5`), allows leading-article equivalence
+    (`"Beatles"` matches `"The Beatles"`), and rejects polarity-inverted answers (`"not Paris"`).
+    """
+    pred_words = _norm_words(text)
+    if not pred_words:
+        return None, None
+    pred_variants = [pred_words]
+    pred_no_art = _strip_leading_articles(pred_words)
+    if pred_no_art != pred_words:
+        pred_variants.append(pred_no_art)
+
+    matched_cand: Optional[str] = None
+    best_extra: Optional[int] = None
+    for cand in cands:
+        c_words = _norm_words(cand)
+        if not c_words:
+            continue
+        if _has_negation_polarity_mismatch(text, cand):
+            continue
+        c_variants = [c_words]
+        c_no_art = _strip_leading_articles(c_words)
+        if c_no_art != c_words:
+            c_variants.append(c_no_art)
+        for pw in pred_variants:
+            p_str = " ".join(pw)
+            for cw in c_variants:
+                c_str = " ".join(cw)
+                if re.search(rf"(?:^|\s){re.escape(c_str)}(?:\s|$)", p_str):
+                    extra = max(0, len(pw) - len(cw))
+                    if best_extra is None or extra < best_extra:
+                        best_extra = extra
+                        matched_cand = cand
+    return matched_cand, best_extra
 
 
 def _extract_leading_valid_citations(text: str, valid_set: Set[str]) -> List[str]:
@@ -624,21 +705,18 @@ def _select_repair_chosen_answer(
     *,
     max_words: int = 24,
 ) -> Tuple[str, str]:
-    """Select verified concise Text-RAG teacher answer if it satisfies contains_gold + symbols + grounded cites, else canonical gold."""
+    """Select verified concise Text-RAG teacher answer if BOTH raw AND final canonicalized `chosen_t`
+    satisfy contains_gold + polarity + exact symbols + grounded cites (`#864` P0-1), else canonical gold.
+    """
     valid_set = {str(c) for c in valid_chunk_ids if str(c)}
     t_raw = str(teacher_rag_answer or "").strip()
     if t_raw and not _ABSTAIN_RE.search(t_raw):
         t_cites = _CITE_ID_RE.findall(t_raw)
         t_cites_grounded = (not valid_set) or all(cid in valid_set for cid in t_cites)
-        t_norm_str = " ".join(_norm_words(t_raw))
+        t_matched, _ = _match_gold_candidate(t_raw, cands)
         t_body = _strip_citations(t_raw)
-        t_has_gold = any(
-            bool(re.search(rf"(?:^|\s){re.escape(' '.join(_norm_words(c)))}(?:\s|$)", t_norm_str))
-            for c in cands
-            if _norm_words(c)
-        )
         t_syms_ok = all(_exact_symbol_present(s, t_body) for s in req_syms)
-        if t_cites_grounded and t_has_gold and t_syms_ok:
+        if t_cites_grounded and t_matched is not None and t_syms_ok:
             canon_t = canonicalize_gold_for_boundary(t_raw)
             chosen_t = build_minimal_preferred_answer(
                 canon_t,
@@ -647,7 +725,17 @@ def _select_repair_chosen_answer(
                 gold_cite_ids=eff_gold_cites,
             )
             chosen_cites_ok = (not valid_set) or all(cid in valid_set for cid in _CITE_ID_RE.findall(chosen_t))
-            if chosen_t and chosen_cites_ok and len(_norm_words(chosen_t)) <= max(1, int(max_words)):
+            chosen_matched, _ = _match_gold_candidate(chosen_t, cands) if chosen_t else (None, None)
+            chosen_body = _strip_citations(chosen_t)
+            chosen_syms_ok = all(_exact_symbol_present(s, chosen_body) for s in req_syms)
+            if (
+                chosen_t
+                and not _ABSTAIN_RE.search(chosen_t)
+                and chosen_cites_ok
+                and chosen_matched is not None
+                and chosen_syms_ok
+                and len(_norm_words(chosen_t)) <= max(1, int(max_words))
+            ):
                 return chosen_t, "teacher_rag"
     fallback = build_minimal_preferred_answer(
         cands[0],
@@ -739,25 +827,13 @@ def verify_and_build_boundary_pair(
     if not cands:
         return None
 
-    pred_norm_str = " ".join(_norm_words(raw_out))
     pred_words = _norm_words(raw_out)
     abstained = bool(_ABSTAIN_RE.search(raw_out))
     cited_ids = _CITE_ID_RE.findall(raw_out)
     ungrounded = any(cid not in valid_set for cid in cited_ids)
     grounded_cite = (len(cited_ids) > 0 and not ungrounded) if valid_set else True
 
-    matched_cand: Optional[str] = None
-    best_extra: Optional[int] = None
-    for cand in cands:
-        c_words = _norm_words(cand)
-        if not c_words:
-            continue
-        c_str = " ".join(c_words)
-        if re.search(rf"(?:^|\s){re.escape(c_str)}(?:\s|$)", pred_norm_str):
-            extra = max(0, len(pred_words) - len(c_words))
-            if best_extra is None or extra < best_extra:
-                best_extra = extra
-                matched_cand = cand
+    matched_cand, best_extra = _match_gold_candidate(raw_out, cands)
 
     req_syms = list(required_symbols) if required_symbols is not None else sorted(
         set(_SYMBOL_RE.findall(gold_clean))
@@ -1054,6 +1130,25 @@ def compute_long_code_continue_margin_loss(
     }
 
 
+def _forward_with_active_controller(
+    model: Any,
+    qa_ids: Sequence[int],
+    d_len: int,
+    device: Any,
+    torch_mod: Any,
+) -> Any:
+    """Forward `qa_ids` over the currently installed `controller` KV pages without mutating leaves."""
+    input_ids = torch_mod.tensor([list(qa_ids)], dtype=torch_mod.long, device=device)
+    pos_ids = torch_mod.arange(d_len, d_len + len(qa_ids), dtype=torch_mod.long, device=device).unsqueeze(0)
+    out = model(
+        input_ids=input_ids,
+        position_ids=pos_ids,
+        cache_position=pos_ids[0],
+        use_cache=False,
+    )
+    return out.logits
+
+
 def _forward_with_cached_pages(
     model: Any,
     controller: Any,
@@ -1063,21 +1158,102 @@ def _forward_with_cached_pages(
     d_len: int,
     device: Any,
     torch_mod: Any,
+    *,
+    requires_kv_grad: bool = False,
 ) -> Any:
     """Single pure-weights (`p10b` OFF!) forward of `qa_ids` over pre-captured quantized `MongrelKV` pages."""
-    controller.set_concat_kv(pages_quant, scope_layers, target_device=device)
+    controller.set_concat_kv(
+        pages_quant, scope_layers, target_device=device, requires_kv_grad=requires_kv_grad
+    )
     try:
-        input_ids = torch_mod.tensor([list(qa_ids)], dtype=torch_mod.long, device=device)
-        pos_ids = torch_mod.arange(d_len, d_len + len(qa_ids), dtype=torch_mod.long, device=device).unsqueeze(0)
-        out = model(
-            input_ids=input_ids,
-            position_ids=pos_ids,
-            cache_position=pos_ids[0],
-            use_cache=False,
-        )
-        return out.logits
+        return _forward_with_active_controller(model, qa_ids, d_len, device, torch_mod)
     finally:
         controller.set_off()
+
+
+def _disable_dropout_modules(model: Any, torch_mod: Any) -> None:
+    """Disable `nn.Dropout` during Phase B forwards so policy & frozen `ref` see identical activations."""
+    for mod in model.modules():
+        if isinstance(mod, torch_mod.nn.Dropout):
+            mod.eval()
+
+
+def compute_phase_a_cache_fingerprint(
+    *,
+    model: str,
+    init_adapter: str,
+    init_adapter_weights_sha256: str,
+    teacher_adapter: str,
+    teacher_adapter_weights_sha256: str,
+    allowed_pair_kinds: Sequence[str],
+    teacher_rag_repair: bool,
+    keep_clean_abstention_sft: bool,
+    allow_longer_y_pos: bool,
+    prefer_concise_sft: bool,
+    max_gold_words: int,
+    pack_order: str,
+    scope: str,
+    quantize_kv_layer_bits: str,
+    mine_examples: int,
+) -> Tuple[Dict[str, Any], str]:
+    """Deterministic fingerprint for Phase A pair cache auto-invalidation (`#864` P1-3)."""
+    fp = {
+        "schema": "mindfall_boundary_dpo_phase_a_fp_v1",
+        "model": str(model),
+        "init_adapter": str(init_adapter),
+        "init_adapter_weights_sha256": str(init_adapter_weights_sha256),
+        "teacher_adapter": str(teacher_adapter),
+        "teacher_adapter_weights_sha256": str(teacher_adapter_weights_sha256),
+        "allowed_pair_kinds": sorted(str(k) for k in allowed_pair_kinds),
+        "teacher_rag_repair": bool(teacher_rag_repair),
+        "keep_clean_abstention_sft": bool(keep_clean_abstention_sft),
+        "allow_longer_y_pos": bool(allow_longer_y_pos),
+        "prefer_concise_sft": bool(prefer_concise_sft),
+        "max_gold_words": int(max_gold_words),
+        "pack_order": str(pack_order),
+        "scope": str(scope),
+        "quantize_kv_layer_bits": str(quantize_kv_layer_bits),
+        "mine_examples": int(mine_examples),
+    }
+    raw = json.dumps(fp, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return fp, hashlib.sha256(raw).hexdigest()
+
+
+def resolve_phase_a_cache_decision(
+    *,
+    out_dir: Path,
+    explicit_pairs_jsonl: str,
+    phase_a_fp_sha: str,
+    remine: bool,
+    has_train_data: bool,
+) -> Tuple[Path, bool, Optional[str]]:
+    """Resolve `(pairs_path, reuse_cached_pairs, invalidation_reason)` without ever overwriting
+    an external `--pairs-jsonl` file on `--remine` or stale fingerprint mismatch (`#879` P1-1).
+    """
+    default_pairs = out_dir / "mined_boundary_pairs.jsonl"
+    cand_path = Path(explicit_pairs_jsonl) if explicit_pairs_jsonl else default_pairs
+    if remine or not cand_path.is_file():
+        return default_pairs, False, ("remine_requested" if remine else None)
+
+    meta_candidate = cand_path.parent / "phase_a_summary.json"
+    cached_fp_sha: Optional[str] = None
+    if meta_candidate.is_file():
+        try:
+            cached_fp_sha = json.loads(meta_candidate.read_text(encoding="utf-8")).get(
+                "phase_a_fingerprint_sha256"
+            )
+        except Exception:
+            cached_fp_sha = None
+
+    if not explicit_pairs_jsonl:
+        if cached_fp_sha != phase_a_fp_sha:
+            return default_pairs, False, f"stale_local_cache(cached_fp={cached_fp_sha!r} != current={phase_a_fp_sha!r})"
+        return cand_path, True, None
+
+    if cached_fp_sha is not None and cached_fp_sha != phase_a_fp_sha and has_train_data:
+        # Redirect newly mined pairs to `out_dir/mined_boundary_pairs.jsonl` so external `--pairs-jsonl` is never mutated!
+        return default_pairs, False, f"stale_external_cache(cached_fp={cached_fp_sha!r} != current={phase_a_fp_sha!r})"
+    return cand_path, True, None
 
 
 def _sample_with_mongrel_kv(
@@ -1256,6 +1432,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
     teacher_rag_repair = bool(getattr(args, "teacher_rag_repair", False))
     teacher_adapter_path = str(getattr(args, "teacher_adapter", "") or "").strip()
     keep_clean_abstention_sft = bool(getattr(args, "keep_clean_abstention_sft", False))
+    dpo_two_pass_doc_vjp = bool(getattr(args, "dpo_two_pass_doc_vjp", False))
     if not args.train_data and not args.pairs_jsonl:
         raise ValueError("Specify --train-data (Phase A+B) or an existing --pairs-jsonl (Phase B)")
     if not args.init_adapter:
@@ -1276,6 +1453,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
         extract_doc_kv_pages_from_ids,
         parse_layer_bits_spec,
         quantize_pages_per_layer,
+        replay_doc_kv_vjp,
         verify_startup_concat_kv_equivalence,
     )
     from memory_protocol import hf_from_pretrained_attn_kwargs, resolve_hf_attn_implementation
@@ -1308,16 +1486,6 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
     tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=True)
     if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
         tokenizer.pad_token = tokenizer.eos_token
-    eos_ids: List[int] = []
-    for cand in (
-        getattr(tokenizer, "eos_token_id", None),
-        tokenizer.convert_tokens_to_ids("<turn|>") if hasattr(tokenizer, "convert_tokens_to_ids") else None,
-        tokenizer.convert_tokens_to_ids("<eos>") if hasattr(tokenizer, "convert_tokens_to_ids") else None,
-    ):
-        if isinstance(cand, int) and cand >= 0 and cand not in eos_ids:
-            eos_ids.append(cand)
-    if not eos_ids:
-        raise RuntimeError("Could not resolve any valid EOS token IDs from tokenizer")
 
     attn_impl = resolve_hf_attn_implementation(
         str(getattr(args, "attn_implementation", "auto")),
@@ -1341,18 +1509,39 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
             args.model, dtype=dtype, attn_implementation=attn_impl
         ).to(device)
     base_model.config.use_cache = False
+
+    # Resolve full stop-token set including Bolt `{1, 50, 106}` (`#864` P1-3).
+    eos_ids: List[int] = []
+    def _add_eos_cand(val: Any) -> None:
+        if isinstance(val, (list, tuple, set)):
+            for x in val:
+                _add_eos_cand(x)
+        elif isinstance(val, int) and val >= 0 and val not in eos_ids:
+            eos_ids.append(val)
+
+    _add_eos_cand(getattr(tokenizer, "eos_token_id", None))
+    if hasattr(tokenizer, "convert_tokens_to_ids"):
+        for _etok in ("<turn|>", "<eos>", "<end_of_turn>"):
+            _add_eos_cand(tokenizer.convert_tokens_to_ids(_etok))
+    _add_eos_cand(getattr(cfg, "eos_token_id", None))
+    _add_eos_cand(getattr(getattr(cfg, "text_config", None), "eos_token_id", None))
+    _add_eos_cand(getattr(getattr(base_model, "generation_config", None), "eos_token_id", None))
+    if not eos_ids:
+        raise RuntimeError("Could not resolve any valid EOS token IDs from tokenizer or model config")
+
     ap, init_w_sha, init_c_sha = validate_and_hash_adapter_dir(args.init_adapter)
     peft_model = PeftModel.from_pretrained(base_model, str(ap), adapter_name="default", is_trainable=True)
     # Load frozen pre-DPO reference adapter `ref` sharing the identical base weights (zero extra base VRAM!).
     peft_model.load_adapter(str(ap), adapter_name="ref", is_trainable=False)
     has_separate_teacher_adapter = False
+    teacher_w_sha = ""
     if teacher_adapter_path:
         verify_adapter_base_compatibility(
             args.model,
             Path(teacher_adapter_path),
             allow_mismatched_base=bool(getattr(args, "allow_mismatched_base", False)),
         )
-        tap, _, _ = validate_and_hash_adapter_dir(teacher_adapter_path)
+        tap, teacher_w_sha, _ = validate_and_hash_adapter_dir(teacher_adapter_path)
         peft_model.load_adapter(str(tap), adapter_name="teacher", is_trainable=False)
         has_separate_teacher_adapter = True
     peft_model.set_adapter("default")
@@ -1386,17 +1575,48 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                 decode_steps=8,
             )
 
-        pairs_path = Path(args.pairs_jsonl) if args.pairs_jsonl else (out_dir / "mined_boundary_pairs.jsonl")
         pairs: List[Dict[str, Any]] = []
         pair_counts: Counter = Counter()
         allowed_kinds = parse_allowed_pair_kinds(str(getattr(args, "allowed_pair_kinds", "boundary_verbose,abstention_anchor")))
         allow_longer_y_pos = bool(getattr(args, "allow_longer_y_pos", False))
+        max_gold_words = int(getattr(args, "max_gold_words", 24))
+        prefer_concise_sft = bool(getattr(args, "prefer_concise_sft", True))
         raw_train_examples: Optional[List[Dict[str, Any]]] = None
         teacher_rag_used = 0
         teacher_rag_fallback_gold = 0
 
+        phase_a_fp, phase_a_fp_sha = compute_phase_a_cache_fingerprint(
+            model=str(args.model),
+            init_adapter=str(ap),
+            init_adapter_weights_sha256=init_w_sha,
+            teacher_adapter=teacher_adapter_path,
+            teacher_adapter_weights_sha256=teacher_w_sha,
+            allowed_pair_kinds=sorted(allowed_kinds),
+            teacher_rag_repair=teacher_rag_repair,
+            keep_clean_abstention_sft=keep_clean_abstention_sft,
+            allow_longer_y_pos=allow_longer_y_pos,
+            prefer_concise_sft=prefer_concise_sft,
+            max_gold_words=max_gold_words,
+            pack_order=str(args.pack_order),
+            scope=str(args.scope),
+            quantize_kv_layer_bits=str(args.quantize_kv_layer_bits),
+            mine_examples=int(args.mine_examples),
+        )
+        pairs_path, reuse_cached_pairs, inv_reason = resolve_phase_a_cache_decision(
+            out_dir=out_dir,
+            explicit_pairs_jsonl=str(args.pairs_jsonl or ""),
+            phase_a_fp_sha=phase_a_fp_sha,
+            remine=bool(args.remine),
+            has_train_data=bool(args.train_data),
+        )
+        if not reuse_cached_pairs and inv_reason:
+            print(
+                f"[boundary-dpo] Remining Phase A pairs into {pairs_path} ({inv_reason})",
+                flush=True,
+            )
+
         # Phase A: Mine live on-policy quantized MongrelKV rollouts (pure weights, p10b OFF!)
-        if pairs_path.is_file() and not bool(args.remine):
+        if reuse_cached_pairs:
             dropped_cached = 0
             for ln in pairs_path.read_text(encoding="utf-8").splitlines():
                 if ln.strip():
@@ -1719,6 +1939,8 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
         full_pair_counts = format_pair_counts_all_kinds(pair_counts)
         phase_a_summary = {
             "pairs_path": str(pairs_path),
+            "phase_a_fingerprint": phase_a_fp,
+            "phase_a_fingerprint_sha256": phase_a_fp_sha,
             "n_pairs": len(pairs),
             "pair_counts": full_pair_counts,
             "n_reversed_len": n_reversed,
@@ -1752,7 +1974,9 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
         # Phase B: Ref-anchored beta-DPO + RPO (`y+` NLL) + Targeted `L_stop` (boundary_verbose ONLY!) + Long-Code Anchors
         peft_model.set_adapter("default")
         peft_model.train()
+        _disable_dropout_modules(peft_model, torch)
         named_trainable = [(n, p) for n, p in peft_model.named_parameters() if p.requires_grad]
+        trainable_params = [p for _, p in named_trainable]
         global_attn_layers = controller.resolve_global_attention_layers(scope_layers)
         param_groups, n_global_params, n_other_params = split_global_attn_param_groups(
             named_trainable,
@@ -1774,6 +1998,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
         max_lc_qa_cap = max(int(args.max_qa_tokens), int(getattr(args, "max_long_anchor_qa_tokens", 1024)))
         t0 = time.time()
         step_metrics: List[Dict[str, Any]] = []
+        total_vjp_replayed = 0
         cursor = 0
         if long_code_anchor_ratio <= 0.0:
             rng.shuffle(pairs)
@@ -1784,8 +2009,11 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
             valid_mb = 0
             dpo_mb = 0
             anchor_mb = 0
+            step_vjp_replayed = 0
             step_kind_counts: Counter = Counter()
+            step_kind_loss_sum: Dict[str, float] = {}
             acc_loss = 0.0
+            acc_ce = 0.0
             acc_dpo = 0.0
             acc_eos = 0.0
             acc_pref = 0.0
@@ -1849,40 +2077,62 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                             pi_pages_raw, scope_layers, default_bits=8, layer_bits_override=q_layer_bits
                         )
                     peft_model.train()
-                    pi_pos_logits = _forward_with_cached_pages(
-                        peft_model, controller, pi_pages_q, scope_layers, qa_pos, len(d_ids), device, torch
+                    _disable_dropout_modules(peft_model, torch)
+                    controller.set_concat_kv(
+                        pi_pages_q,
+                        scope_layers,
+                        target_device=device,
+                        requires_kv_grad=dpo_two_pass_doc_vjp,
                     )
-                    pi_lp_pos, n_pos = compute_sequence_logp(torch, pi_pos_logits, qa_pos, len(q_ids))
-                    if pi_lp_pos is None or n_pos == 0:
-                        continue
-                    ce_loss = -pi_lp_pos / float(n_pos)
-                    loss = lw["ce_weight"] * ce_loss
-                    cont_loss = None
-                    if lw["use_l_continue_only"]:
-                        cont_loss, _cont_st = compute_long_code_continue_margin_loss(
-                            torch,
-                            pi_pos_logits,
-                            qa_pos,
-                            len(q_ids),
-                            eos_ids,
-                            gamma=float(args.eos_margin_gamma),
+                    try:
+                        pi_pos_logits = _forward_with_active_controller(
+                            peft_model, qa_pos, len(d_ids), device, torch
                         )
-                        if cont_loss is not None and lw["long_anti_eos_weight"] > 0.0:
-                            loss = loss + lw["long_anti_eos_weight"] * cont_loss
-                    if lw["ref_kl_weight"] > 0.0 and ref_pos_logits is not None:
-                        st_p = len(q_ids) - 1
-                        en_p = min(len(qa_pos) - 1, int(pi_pos_logits.shape[1]), int(ref_pos_logits.shape[1]))
-                        if en_p > st_p:
-                            s_lp = F.log_softmax(pi_pos_logits[0, st_p:en_p, :].float(), dim=-1)
-                            r_p = F.softmax(ref_pos_logits[0, st_p:en_p, :].detach().float(), dim=-1)
-                            kl_ref = F.kl_div(s_lp, r_p, reduction="none").sum(dim=-1).mean()
-                            loss = loss + lw["ref_kl_weight"] * kl_ref
+                        pi_lp_pos, n_pos = compute_sequence_logp(torch, pi_pos_logits, qa_pos, len(q_ids))
+                        if pi_lp_pos is None or n_pos == 0:
+                            continue
+                        ce_loss = -pi_lp_pos / float(n_pos)
+                        loss = lw["ce_weight"] * ce_loss
+                        cont_loss = None
+                        if lw["use_l_continue_only"]:
+                            cont_loss, _cont_st = compute_long_code_continue_margin_loss(
+                                torch,
+                                pi_pos_logits,
+                                qa_pos,
+                                len(q_ids),
+                                eos_ids,
+                                gamma=float(args.eos_margin_gamma),
+                            )
+                            if cont_loss is not None and lw["long_anti_eos_weight"] > 0.0:
+                                loss = loss + lw["long_anti_eos_weight"] * cont_loss
+                        if lw["ref_kl_weight"] > 0.0 and ref_pos_logits is not None:
+                            st_p = len(q_ids) - 1
+                            en_p = min(len(qa_pos) - 1, int(pi_pos_logits.shape[1]), int(ref_pos_logits.shape[1]))
+                            if en_p > st_p:
+                                s_lp = F.log_softmax(pi_pos_logits[0, st_p:en_p, :].float(), dim=-1)
+                                r_p = F.softmax(ref_pos_logits[0, st_p:en_p, :].detach().float(), dim=-1)
+                                kl_ref = F.kl_div(s_lp, r_p, reduction="none").sum(dim=-1).mean()
+                                loss = loss + lw["ref_kl_weight"] * kl_ref
 
-                    (loss / float(grad_accum)).backward()
+                        (loss / float(grad_accum)).backward()
+                        if dpo_two_pass_doc_vjp:
+                            vjp_grads = controller.consume_doc_kv_grads()
+                            controller.set_off()
+                            n_rep = replay_doc_kv_vjp(
+                                peft_model, controller, d_ids, str(device), scope_layers, vjp_grads
+                            )
+                            if n_rep > 0:
+                                step_vjp_replayed += 1
+                                total_vjp_replayed += 1
+                    finally:
+                        controller.set_off()
+                    loss_f = float(loss.detach().item())
                     valid_mb += 1
                     anchor_mb += 1
                     step_kind_counts[pkind] += 1
-                    acc_loss += float(loss.detach().item())
+                    step_kind_loss_sum[pkind] = step_kind_loss_sum.get(pkind, 0.0) + loss_f
+                    acc_loss += loss_f
+                    acc_ce += float(ce_loss.detach().item())
                     acc_eos += float(cont_loss.detach().item()) if cont_loss is not None else 0.0
                     continue
 
@@ -1915,7 +2165,8 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                 if ref_lp_pos is None or ref_lp_neg is None or n_pos == 0 or n_neg == 0:
                     continue
 
-                # Capture student doc KV pages cleanly in eval() (zero dropout noise), then train() for QA forwards.
+                # Capture student doc KV pages cleanly in eval() (zero dropout noise), then run BOTH
+                # `qa_pos` and `qa_neg` over the SAME differentiable KV leaves (`#864` P1-1 Two-Pass VJP!).
                 peft_model.eval()
                 with torch.no_grad():
                     pi_pages_raw, _ = extract_doc_kv_pages_from_ids(
@@ -1925,50 +2176,75 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                         pi_pages_raw, scope_layers, default_bits=8, layer_bits_override=q_layer_bits
                     )
                 peft_model.train()
-                pi_pos_logits = _forward_with_cached_pages(
-                    peft_model, controller, pi_pages_q, scope_layers, qa_pos, len(d_ids), device, torch
+                _disable_dropout_modules(peft_model, torch)
+                controller.set_concat_kv(
+                    pi_pages_q,
+                    scope_layers,
+                    target_device=device,
+                    requires_kv_grad=dpo_two_pass_doc_vjp,
                 )
-                pi_neg_logits = _forward_with_cached_pages(
-                    peft_model, controller, pi_pages_q, scope_layers, qa_neg, len(d_ids), device, torch
-                )
-                pi_lp_pos, _ = compute_sequence_logp(torch, pi_pos_logits, qa_pos, len(q_ids))
-                pi_lp_neg, _ = compute_sequence_logp(torch, pi_neg_logits, qa_neg, len(q_ids))
-                if pi_lp_pos is None or pi_lp_neg is None:
-                    continue
-
-                ce_loss = -pi_lp_pos / float(n_pos)
-                dpo_loss, _margin_v, pref_ok = compute_dpo_preference_loss(
-                    torch, pi_lp_pos, pi_lp_neg, ref_lp_pos, ref_lp_neg, beta=float(args.beta)
-                )
-                loss = lw["ce_weight"] * ce_loss + lw["dpo_weight"] * dpo_loss
-                eos_loss = None
-                # CRITICAL GUARD (#855): Apply L_stop ONLY on `boundary_verbose` — NEVER on factual_repair,
-                # false_abstain_repair, abstention_anchor, or long_code_anchor!
-                if lw["use_l_stop"] and lw["eos_stop_weight"] > 0.0:
-                    eos_loss, _eos_st = compute_boundary_stop_continue_margin_loss(
-                        torch,
-                        pi_pos_logits,
-                        qa_pos,
-                        len(q_ids),
-                        eos_ids,
-                        gamma=float(args.eos_margin_gamma),
+                try:
+                    pi_pos_logits = _forward_with_active_controller(
+                        peft_model, qa_pos, len(d_ids), device, torch
                     )
-                    if eos_loss is not None:
-                        loss = loss + lw["eos_stop_weight"] * eos_loss
-                if lw["ref_kl_weight"] > 0.0:
-                    st_p = len(q_ids) - 1
-                    en_p = min(len(qa_pos) - 1, int(pi_pos_logits.shape[1]), int(ref_pos_logits.shape[1]))
-                    if en_p > st_p:
-                        s_lp = F.log_softmax(pi_pos_logits[0, st_p:en_p, :].float(), dim=-1)
-                        r_p = F.softmax(ref_pos_logits[0, st_p:en_p, :].detach().float(), dim=-1)
-                        kl_ref = F.kl_div(s_lp, r_p, reduction="none").sum(dim=-1).mean()
-                        loss = loss + lw["ref_kl_weight"] * kl_ref
+                    pi_neg_logits = _forward_with_active_controller(
+                        peft_model, qa_neg, len(d_ids), device, torch
+                    )
+                    pi_lp_pos, _ = compute_sequence_logp(torch, pi_pos_logits, qa_pos, len(q_ids))
+                    pi_lp_neg, _ = compute_sequence_logp(torch, pi_neg_logits, qa_neg, len(q_ids))
+                    if pi_lp_pos is None or pi_lp_neg is None:
+                        continue
 
-                (loss / float(grad_accum)).backward()
+                    ce_loss = -pi_lp_pos / float(n_pos)
+                    dpo_loss, _margin_v, pref_ok = compute_dpo_preference_loss(
+                        torch, pi_lp_pos, pi_lp_neg, ref_lp_pos, ref_lp_neg, beta=float(args.beta)
+                    )
+                    loss = lw["ce_weight"] * ce_loss + lw["dpo_weight"] * dpo_loss
+                    eos_loss = None
+                    # CRITICAL GUARD (#855): Apply L_stop ONLY on `boundary_verbose` — NEVER on factual_repair,
+                    # false_abstain_repair, abstention_anchor, or long_code_anchor!
+                    if lw["use_l_stop"] and lw["eos_stop_weight"] > 0.0:
+                        eos_loss, _eos_st = compute_boundary_stop_continue_margin_loss(
+                            torch,
+                            pi_pos_logits,
+                            qa_pos,
+                            len(q_ids),
+                            eos_ids,
+                            gamma=float(args.eos_margin_gamma),
+                        )
+                        if eos_loss is not None:
+                            loss = loss + lw["eos_stop_weight"] * eos_loss
+                    if lw["ref_kl_weight"] > 0.0:
+                        st_p = len(q_ids) - 1
+                        en_p = min(len(qa_pos) - 1, int(pi_pos_logits.shape[1]), int(ref_pos_logits.shape[1]))
+                        if en_p > st_p:
+                            s_lp = F.log_softmax(pi_pos_logits[0, st_p:en_p, :].float(), dim=-1)
+                            r_p = F.softmax(ref_pos_logits[0, st_p:en_p, :].detach().float(), dim=-1)
+                            kl_ref = F.kl_div(s_lp, r_p, reduction="none").sum(dim=-1).mean()
+                            loss = loss + lw["ref_kl_weight"] * kl_ref
+
+                    (loss / float(grad_accum)).backward()
+                    if dpo_two_pass_doc_vjp:
+                        # Autograd has already summed dL/dK and dL/dV from BOTH `qa_pos` and `qa_neg`
+                        # onto the shared leaves in `controller.doc_kv_leaves`. Replay once per pair!
+                        vjp_grads = controller.consume_doc_kv_grads()
+                        controller.set_off()
+                        n_rep = replay_doc_kv_vjp(
+                            peft_model, controller, d_ids, str(device), scope_layers, vjp_grads
+                        )
+                        if n_rep > 0:
+                            step_vjp_replayed += 1
+                            total_vjp_replayed += 1
+                finally:
+                    controller.set_off()
+
+                loss_f = float(loss.detach().item())
                 valid_mb += 1
                 dpo_mb += 1
                 step_kind_counts[pkind] += 1
-                acc_loss += float(loss.detach().item())
+                step_kind_loss_sum[pkind] = step_kind_loss_sum.get(pkind, 0.0) + loss_f
+                acc_loss += loss_f
+                acc_ce += float(ce_loss.detach().item())
                 acc_dpo += float(dpo_loss.detach().item())
                 acc_eos += float(eos_loss.detach().item()) if eos_loss is not None else 0.0
                 acc_pref += pref_ok
@@ -1976,25 +2252,41 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
             if valid_mb == 0:
                 continue
             peft_model.set_adapter("default")
-            torch.nn.utils.clip_grad_norm_(
-                [p for p in peft_model.parameters() if p.requires_grad], float(args.grad_clip)
-            )
+            # Normalize accumulated gradients by actual valid microbatches when any row was skipped (`#864` P1-1).
+            if valid_mb < grad_accum:
+                norm_scale = float(grad_accum) / float(valid_mb)
+                for _p in trainable_params:
+                    if _p.grad is not None:
+                        _p.grad.mul_(norm_scale)
+            grad_norm_t = torch.nn.utils.clip_grad_norm_(trainable_params, float(args.grad_clip))
+            grad_norm_val = float(grad_norm_t.item()) if hasattr(grad_norm_t, "item") else float(grad_norm_t)
             optimizer.step()
+            kind_mean_loss = {
+                k: round(step_kind_loss_sum[k] / float(step_kind_counts[k]), 4)
+                for k in ALL_PAIR_KINDS
+                if step_kind_counts.get(k, 0) > 0
+            }
             rec_s = {
                 "step": step,
                 "loss": round(acc_loss / float(valid_mb), 4),
+                "ce": round(acc_ce / float(valid_mb), 4),
                 "dpo": round(acc_dpo / float(max(1, dpo_mb)), 4) if dpo_mb > 0 else 0.0,
                 "eos": round(acc_eos / float(valid_mb), 4),
                 "pref_acc": round(acc_pref / float(max(1, dpo_mb)), 4) if dpo_mb > 0 else 0.0,
+                "grad_norm": round(grad_norm_val, 4),
+                "valid_mb": valid_mb,
                 "anchor_mb": anchor_mb,
+                "vjp_replayed": step_vjp_replayed,
                 "kind_counts": format_pair_counts_all_kinds(step_kind_counts),
+                "kind_mean_loss": kind_mean_loss,
             }
             step_metrics.append(rec_s)
             if step % max(1, int(args.log_steps)) == 0 or step == 1 or step == max_steps:
                 kc = rec_s["kind_counts"]
                 print(
-                    f"[boundary-dpo] step {step}/{max_steps} loss={rec_s['loss']:.4f} "
+                    f"[boundary-dpo] step {step}/{max_steps} loss={rec_s['loss']:.4f} ce={rec_s['ce']:.4f} "
                     f"dpo={rec_s['dpo']:.4f} eos={rec_s['eos']:.4f} pref_acc={rec_s['pref_acc']:.3f} "
+                    f"gnorm={rec_s['grad_norm']:.3f} vjp={step_vjp_replayed}/{valid_mb} "
                     f"kinds={{fr:{kc['factual_repair']},fa:{kc['false_abstain_repair']},"
                     f"abs:{kc['abstention_anchor']},bv:{kc['boundary_verbose']},lc:{kc['long_code_anchor']}}} "
                     f"elapsed={time.time() - t0:.1f}s",
@@ -2025,6 +2317,8 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                 "init_adapter_config_sha256": init_c_sha,
                 "scope": str(args.scope),
                 "quantize_kv_layer_bits": str(args.quantize_kv_layer_bits),
+                "dpo_two_pass_doc_vjp": dpo_two_pass_doc_vjp,
+                "total_vjp_replayed": total_vjp_replayed,
                 "n_pairs": len(pairs),
                 "pair_counts": full_pair_counts,
                 "phase_a_summary": phase_a_summary,
@@ -2115,6 +2409,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-doc-tokens", type=int, default=2048)
     p.add_argument("--max-qa-tokens", type=int, default=512)
     p.add_argument("--max-new-tokens", type=int, default=96)
+    p.add_argument(
+        "--dpo-two-pass-doc-vjp",
+        action="store_true",
+        default=False,
+        help="Enable Two-Pass Full-Document VJP Replay in DPO Phase B (`#864` P1-1): share differentiable K/V leaves across qa_pos+qa_neg and replay doc-writer gradients once per pair (default False)",
+    )
     p.add_argument("--beta", type=float, default=0.15, help="Reference-anchored DPO temperature beta (default 0.15)")
     p.add_argument("--ce-weight", type=float, default=1.0)
     p.add_argument("--eos-margin-weight", type=float, default=0.25)

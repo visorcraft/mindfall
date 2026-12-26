@@ -23377,9 +23377,10 @@ class TestBatch3KnockoutLeversPureStdlib(unittest.TestCase):
         self.assertEqual(w_lc["eos_stop_weight"], 0.0)
         self.assertAlmostEqual(w_lc["ce_weight"], 1.0)
 
-        # 8. Zero-leakage row-level assertion (source/id/dataset/metadata) + JSONL scan!
+        # 8. Zero-leakage row-level assertion (`#864` P0-2: includes `domain`!) + JSONL scan!
         for bad_row in (
             {"source": "longmemeval_s", "question": "q"},
+            {"id": "lme1", "domain": "longmemeval_dev", "source": "sft"},
             {"id": "hotpotqa_123", "question": "q"},
             {"dataset": "2wikimqa", "question": "q"},
             {"source": "longbench_narrative", "question": "q"},
@@ -23388,9 +23389,367 @@ class TestBatch3KnockoutLeversPureStdlib(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 bdpo.assert_disjoint_train_row(bad_row)
-        # Clean training rows (including benign domain='longmemeval_dev' with id='lme1') MUST pass!
-        bdpo.assert_disjoint_train_row({"id": "lme1", "domain": "longmemeval_dev", "source": "sft"})
+        # Clean training rows (strictly disjoint domains/sources) MUST pass!
+        bdpo.assert_disjoint_train_row({"id": "train_1", "domain": "code_repo", "source": "sft"})
         bdpo.assert_disjoint_train_row({"id": "v43_short_1", "source": "multidoc_conflict_latest"})
+
+        # 9. Batch 4A (`#864`) P0-1, P1-1, P1-3, P1-4, P1-5 regressions!
+        # P0-1a: Post-canonicalization re-verification catches "The current Paris is Rome" -> "[mem:1] Rome"
+        p_canon_bug = bdpo.verify_and_build_boundary_pair(
+            "[mem:1] London",
+            "[mem:1] Paris",
+            valid_chunk_ids=["1"],
+            allowed_pair_kinds={"factual_repair"},
+            teacher_rag_answer="[mem:1] The current Paris is Rome.",
+        )
+        self.assertIsNotNone(p_canon_bug)
+        self.assertEqual(p_canon_bug["pair_kind"], "factual_repair")
+        self.assertEqual(p_canon_bug["chosen_source"], "canonical_gold")
+        self.assertEqual(p_canon_bug["y_pos"], "[mem:1] Paris")
+
+        # P0-1b: Negation/polarity inversion rejected on BOTH teacher and student rollouts!
+        p_neg_t = bdpo.verify_and_build_boundary_pair(
+            "[mem:2] Berlin",
+            "[mem:2] Paris",
+            valid_chunk_ids=["2"],
+            allowed_pair_kinds={"factual_repair"},
+            teacher_rag_answer="[mem:2] not Paris",
+        )
+        self.assertIsNotNone(p_neg_t)
+        self.assertEqual(p_neg_t["chosen_source"], "canonical_gold")
+        self.assertEqual(p_neg_t["y_pos"], "[mem:2] Paris")
+        p_neg_s = bdpo.verify_and_build_boundary_pair(
+            "[mem:2] not Paris",
+            "[mem:2] Paris",
+            valid_chunk_ids=["2"],
+            allowed_pair_kinds={"factual_repair", "boundary_verbose"},
+        )
+        self.assertIsNotNone(p_neg_s)
+        self.assertEqual(p_neg_s["pair_kind"], "factual_repair")
+
+        # P0-1c: Operator & sign preservation (`C` vs `C++`, `5` vs `-5`), article equivalence ("Beatles" vs "The Beatles"),
+        # and aligned `_ABSTAIN_RE` ("cannot answer")!
+        p_cpp = bdpo.verify_and_build_boundary_pair(
+            "[mem:3] C", "[mem:3] C++", valid_chunk_ids=["3"], allowed_pair_kinds={"factual_repair"}
+        )
+        self.assertIsNotNone(p_cpp)
+        self.assertEqual(p_cpp["pair_kind"], "factual_repair")
+        p_sign = bdpo.verify_and_build_boundary_pair(
+            "[mem:3] 5", "[mem:3] -5", valid_chunk_ids=["3"], allowed_pair_kinds={"factual_repair"}
+        )
+        self.assertIsNotNone(p_sign)
+        self.assertEqual(p_sign["pair_kind"], "factual_repair")
+        self.assertIsNone(
+            bdpo.verify_and_build_boundary_pair(
+                "[mem:4] Beatles", "[mem:4] The Beatles", valid_chunk_ids=["4"], allowed_pair_kinds={"factual_repair", "boundary_verbose"}
+            )
+        )
+        p_abs_ca = bdpo.verify_and_build_boundary_pair(
+            "I cannot answer this based on the records.",
+            "[mem:5] Oslo",
+            valid_chunk_ids=["5"],
+            allowed_pair_kinds={"false_abstain_repair"},
+        )
+        self.assertIsNotNone(p_abs_ca)
+        self.assertEqual(p_abs_ca["pair_kind"], "false_abstain_repair")
+
+        # P1-3a: cap_boundary_verbose_pairs caps even when `other_pref == 0`!
+        import random as _rnd
+        only_bv = [{"pair_kind": "boundary_verbose", "y_pos": f"p{i}", "y_neg": f"n{i}"} for i in range(8)]
+        capped_bv_only, n_drop_bv_only = bdpo.cap_boundary_verbose_pairs(
+            only_bv, max_fraction=0.25, rng=_rnd.Random(7)
+        )
+        self.assertEqual(len(capped_bv_only), 2)
+        self.assertEqual(n_drop_bv_only, 6)
+
+        # P1-3b: Phase A cache fingerprint changes on policy/teacher/verifier config changes
+        _, fp_sha1 = bdpo.compute_phase_a_cache_fingerprint(
+            model="m", init_adapter="a1", init_adapter_weights_sha256="w1",
+            teacher_adapter="", teacher_adapter_weights_sha256="",
+            allowed_pair_kinds=["boundary_verbose"], teacher_rag_repair=False,
+            keep_clean_abstention_sft=False, allow_longer_y_pos=False,
+            prefer_concise_sft=True, max_gold_words=24, pack_order="u_shape",
+            scope="fa_5_11_17_23", quantize_kv_layer_bits="23:8,5:4,11:4,17:4", mine_examples=64,
+        )
+        _, fp_sha2 = bdpo.compute_phase_a_cache_fingerprint(
+            model="m", init_adapter="a1", init_adapter_weights_sha256="w1",
+            teacher_adapter="", teacher_adapter_weights_sha256="",
+            allowed_pair_kinds=["boundary_verbose", "factual_repair"], teacher_rag_repair=True,
+            keep_clean_abstention_sft=False, allow_longer_y_pos=False,
+            prefer_concise_sft=True, max_gold_words=24, pack_order="u_shape",
+            scope="fa_5_11_17_23", quantize_kv_layer_bits="23:8,5:4,11:4,17:4", mine_examples=64,
+        )
+        self.assertNotEqual(fp_sha1, fp_sha2)
+
+        # P1-1: CLI flag --dpo-two-pass-doc-vjp defaults False & parses True
+        dpo_args_vjp = bdpo.build_arg_parser().parse_args(
+            ["--output-dir", "/tmp/bdpo_vjp", "--dpo-two-pass-doc-vjp"]
+        )
+        self.assertTrue(dpo_args_vjp.dpo_two_pass_doc_vjp)
+        self.assertFalse(bdpo.build_arg_parser().parse_args(["--output-dir", "/tmp/bdpo_vjp"]).dpo_two_pass_doc_vjp)
+
+        # P1-4: task_arithmetic_global_merge hashes full tensors (>4096 B tail change!) & fails closed on missing hash
+        import struct as _st
+        import task_arithmetic_global_merge as tagm
+
+        with tempfile.TemporaryDirectory() as td_fp:
+            td_p = Path(td_fp)
+            def _mk_big_st(root: Path, tail_byte: bytes) -> Path:
+                root.mkdir(parents=True, exist_ok=True)
+                (root / "config.json").write_text('{"model_type": "gemma4"}\n', encoding="utf-8")
+                payload = (b"\x11" * 5000) + (tail_byte * 1000)
+                hdr = json.dumps({
+                    "model.layers.23.self_attn.v_proj.weight": {
+                        "dtype": "BF16",
+                        "shape": [30, 100],
+                        "data_offsets": [0, len(payload)],
+                    }
+                }).encode("utf-8")
+                with (root / "model.safetensors").open("wb") as f:
+                    f.write(_st.pack("<Q", len(hdr)))
+                    f.write(hdr)
+                    f.write(payload)
+                return root
+
+            b1 = _mk_big_st(td_p / "base_tail1", b"\xaa")
+            b2 = _mk_big_st(td_p / "base_tail2", b"\xbb")
+            fp1 = tagm.compute_base_model_vo_fingerprint(str(b1))
+            fp2 = tagm.compute_base_model_vo_fingerprint(str(b2))
+            self.assertEqual(fp1["schema"], tagm.BASE_FINGERPRINT_SCHEMA)
+            self.assertNotEqual(fp1["vo_basis_sha256"], fp2["vo_basis_sha256"])
+
+            adp_only_hash = td_p / "adp_h"
+            adp_only_hash.mkdir()
+            (adp_only_hash / "adapter_config.json").write_text(
+                json.dumps({"base_model_name_or_path": str(b1)}) + "\n", encoding="utf-8"
+            )
+            tagm.write_base_fingerprint_file(adp_only_hash, fp1)
+            # v2 adapter passes exact match, fails on tail-byte flip (`b2`), and fails on missing runtime hash!
+            res_v2 = tagm.verify_adapter_base_compatibility(str(b1), adp_only_hash)
+            self.assertTrue(res_v2["checked"])
+            self.assertTrue(res_v2["hash_verified"])
+            self.assertFalse(res_v2["legacy_v1_slice_verified"])
+            with self.assertRaises(ValueError):
+                tagm.verify_adapter_base_compatibility(str(b2), adp_only_hash)
+            with self.assertRaises(ValueError):
+                tagm.verify_adapter_base_compatibility("remote/different-model", adp_only_hash)
+
+            # `#879` P0-1: Legacy `v1` (4,096-byte prefix hash) adapter passes seamlessly against existing base,
+            # while still rejecting a different prefix base!
+            b_diff_prefix = td_p / "base_diff_prefix"
+            b_diff_prefix.mkdir(parents=True, exist_ok=True)
+            (b_diff_prefix / "config.json").write_text('{"model_type": "gemma4"}\n', encoding="utf-8")
+            payload_dp = b"\x22" * 6000
+            hdr_dp = json.dumps({
+                "model.layers.23.self_attn.v_proj.weight": {
+                    "dtype": "BF16", "shape": [30, 100], "data_offsets": [0, len(payload_dp)],
+                }
+            }).encode("utf-8")
+            with (b_diff_prefix / "model.safetensors").open("wb") as f:
+                f.write(_st.pack("<Q", len(hdr_dp)))
+                f.write(hdr_dp)
+                f.write(payload_dp)
+
+            v1_sha_b1 = tagm._hash_safetensors_vo_slice(b1, max_bytes_per_tensor=4096)
+            self.assertNotEqual(v1_sha_b1, fp1["vo_basis_sha256"])  # v1 prefix hash != v2 full hash
+            adp_v1 = td_p / "adp_legacy_v1"
+            adp_v1.mkdir()
+            (adp_v1 / "adapter_config.json").write_text(
+                json.dumps({"base_model_name_or_path": str(b1)}) + "\n", encoding="utf-8"
+            )
+            tagm.write_base_fingerprint_file(
+                adp_v1,
+                {
+                    "schema": tagm.BASE_FINGERPRINT_SCHEMA_V1,
+                    "base_model_name_or_path": str(b1),
+                    "vo_basis_sha256": v1_sha_b1,
+                    "is_oscar_rv_folded": False,
+                    "rotation_kind": None,
+                    "rotation_layers": None,
+                    "rotation_sha256": None,
+                },
+            )
+            res_v1 = tagm.verify_adapter_base_compatibility(str(b1), adp_v1)
+            self.assertTrue(res_v1["checked"])
+            self.assertTrue(res_v1["hash_verified"])
+            self.assertTrue(res_v1["legacy_v1_slice_verified"])
+            with self.assertRaises(ValueError):
+                tagm.verify_adapter_base_compatibility(str(b_diff_prefix), adp_v1)
+
+            # `#879` P1-1: Stale external `--pairs-jsonl` or `--remine` MUST redirect output to `out_dir/mined_boundary_pairs.jsonl`!
+            run_a = td_p / "run_a"
+            run_b = td_p / "run_b"
+            run_a.mkdir()
+            run_b.mkdir()
+            ext_pairs = run_a / "mined_boundary_pairs.jsonl"
+            ext_pairs.write_text('{"pair_kind": "boundary_verbose"}\n', encoding="utf-8")
+            (run_a / "phase_a_summary.json").write_text(
+                json.dumps({"phase_a_fingerprint_sha256": "old_sha"}) + "\n", encoding="utf-8"
+            )
+            p_out_stale, reuse_stale, _ = bdpo.resolve_phase_a_cache_decision(
+                out_dir=run_b,
+                explicit_pairs_jsonl=str(ext_pairs),
+                phase_a_fp_sha="new_sha",
+                remine=False,
+                has_train_data=True,
+            )
+            self.assertFalse(reuse_stale)
+            self.assertEqual(p_out_stale, run_b / "mined_boundary_pairs.jsonl")
+            p_out_remine, reuse_remine, _ = bdpo.resolve_phase_a_cache_decision(
+                out_dir=run_b,
+                explicit_pairs_jsonl=str(ext_pairs),
+                phase_a_fp_sha="old_sha",
+                remine=True,
+                has_train_data=True,
+            )
+            self.assertFalse(reuse_remine)
+            self.assertEqual(p_out_remine, run_b / "mined_boundary_pairs.jsonl")
+            p_out_ok, reuse_ok, _ = bdpo.resolve_phase_a_cache_decision(
+                out_dir=run_b,
+                explicit_pairs_jsonl=str(ext_pairs),
+                phase_a_fp_sha="old_sha",
+                remine=False,
+                has_train_data=True,
+            )
+            self.assertTrue(reuse_ok)
+            self.assertEqual(p_out_ok, ext_pairs)
+
+        # P1-5: Non-ASCII token_f1 + LME overflow speaker prefix preservation + startup equiv wiring
+        import eval_longmemeval_s as lme_s
+        import eval_external_public_suite as ext_s
+
+        self.assertEqual(lme_s.token_f1("西安", "北京"), 0.0)
+        self.assertEqual(lme_s.token_f1("西安", "西安"), 1.0)
+        self.assertEqual(ext_s.score_external_prediction("西安", "北京")["ans_f1"], 0.0)
+        self.assertEqual(ext_s.score_external_prediction("西安", "西安")["ans_f1"], 1.0)
+
+        long_turn_item = {
+            "question_id": "q_overflow",
+            "haystack_session_ids": ["s1"],
+            "haystack_dates": ["2024/05/01"],
+            "haystack_sessions": [[
+                {"role": "assistant", "content": " ".join(f"fact{i}" for i in range(600))},
+            ]],
+            "answer_session_ids": ["s1"],
+        }
+        ov_chunks, _ = lme_s.build_question_haystack_chunks(long_turn_item, max_chars=240, char_overlap=40)
+        self.assertGreater(len(ov_chunks), 1)
+        for ch in ov_chunks:
+            lines_ch = ch["content"].splitlines()
+            self.assertTrue(lines_ch[0].startswith("Session s1 (2024/05/01):"))
+            self.assertTrue(lines_ch[1].startswith("assistant: "), f"overflow chunk lost speaker prefix: {lines_ch[:2]!r}")
+        lme_args_skip = lme_s.build_arg_parser().parse_args(["--skip-startup-equiv-gate"])
+        self.assertTrue(lme_args_skip.skip_startup_equiv_gate)
+        lme_src = (TRAIN_DIR / "eval_longmemeval_s.py").read_text(encoding="utf-8")
+        self.assertIn("verify_startup_concat_kv_equivalence", lme_src)
+
+        # P1-2: CLI flags + mathematical verification of share_ce_weight_denom, exclude_eos_ids, per_token_nll_tol
+        lora_src = (TRAIN_DIR / "train_approach2_mongrel_kv_lora.py").read_text(encoding="utf-8")
+        self.assertIn("--w20-v-kd-teacher-source", lora_src)
+        self.assertIn("share_ce_weight_denom=True", lora_src)
+        self.assertIn("exclude_eos_ids=eos_ids", lora_src)
+        self.assertIn("per_token_nll_tol=", lora_src)
+
+        import contextlib as _cl
+        import math as _m2
+        ns_p12 = TestHotfix756PureStdlib._load_lora_helpers(
+            set(),
+            {"_find_anchored_leading_cite_close_token_pos", "_compute_symbol_token_weights", "compute_privileged_clean_support_kl_loss"},
+        )
+        class _V1D:
+            def __init__(self, vals):
+                self.vals = [float(v) for v in vals]
+            def __add__(self, x):
+                return _V1D([v + float(x) for v in self.vals])
+            def __le__(self, other):
+                return _V1D([1.0 if a <= b else 0.0 for a, b in zip(self.vals, other.vals)])
+            def __mul__(self, other):
+                if isinstance(other, _V1D):
+                    return _V1D([a * b for a, b in zip(self.vals, other.vals)])
+                return _V1D([a * float(other) for a in self.vals])
+            def to(self, **_kw):
+                return self
+            def mean(self):
+                return _S0(sum(self.vals) / max(1, len(self.vals)))
+            def sum(self):
+                return _S0(sum(self.vals))
+        class _S0:
+            def __init__(self, v):
+                self.v = float(v)
+            def detach(self):
+                return self
+            def item(self):
+                return self.v
+            def __truediv__(self, d):
+                return _S0(self.v / float(d))
+            def __mul__(self, d):
+                return _S0(self.v * float(d))
+        class _M2D:
+            def __init__(self, rows):
+                self.rows = [list(r) for r in rows]
+                self.device = "cpu"
+                self.shape = (1, len(self.rows), len(self.rows[0]))
+            def __getitem__(self, k):
+                return _M2D(self.rows[k[1]])
+            def float(self):
+                return self
+            def detach(self):
+                return self
+            def to(self, **_kw):
+                return self
+            def __truediv__(self, x):
+                return _M2D([[v / float(x) for v in r] for r in self.rows])
+            def sum(self, dim=-1):
+                return _V1D([sum(r) for r in self.rows])
+        class _F12:
+            @staticmethod
+            def _sm(r):
+                mx = max(r)
+                ex = [_m2.exp(x - mx) for x in r]
+                s = sum(ex)
+                return [e / s for e in ex]
+            @classmethod
+            def cross_entropy(cls, logits, tgt, reduction="mean"):
+                losses = [-_m2.log(max(cls._sm(row)[int(ti)], 1e-12)) for row, ti in zip(logits.rows, tgt)]
+                return _V1D(losses) if reduction == "none" else _S0(sum(losses) / max(1, len(losses)))
+            @classmethod
+            def log_softmax(cls, logits, dim=-1):
+                return _M2D([[_m2.log(max(p, 1e-12)) for p in cls._sm(r)] for r in logits.rows])
+            @classmethod
+            def softmax(cls, logits, dim=-1):
+                return _M2D([cls._sm(r) for r in logits.rows])
+            @staticmethod
+            def kl_div(lp, q, reduction="none"):
+                return _M2D([[qi * (_m2.log(max(qi, 1e-12)) - lpi) for lpi, qi in zip(r1, r2)] for r1, r2 in zip(lp.rows, q.rows)])
+        class _T12:
+            long = int
+            float32 = float
+            nn = type("NN", (), {"functional": _F12})
+            @staticmethod
+            def tensor(vals, dtype=None, **_kw):
+                return _V1D(vals) if dtype is float else list(vals)
+            @staticmethod
+            def no_grad():
+                return _cl.nullcontext()
+        qa12 = [10, 11, 1, 2, 3, 4]  # q_len=2, ans=[1,2,3,4], EOS=4
+        offs12 = [(0, 4), (4, 8), (8, 12), (12, 12)]
+        s12 = [[0.0] * 6 for _ in range(6)]
+        t12 = [[0.0] * 6 for _ in range(6)]
+        # Student confident on tok 1 (pos 1 -> tid 1), teacher LESS confident on tok 1 (masked by per_token_nll_tol=0.0!)
+        # Teacher confident on tok 2 & 3 (pos 2->2, 3->3), EOS is tid 4 (excluded by exclude_eos_ids=[4]!)
+        s12[1][1] = 6.0; t12[1][1] = 2.0
+        s12[2][2] = 1.0; t12[2][2] = 6.0
+        s12[3][3] = 1.0; t12[3][3] = 6.0
+        s12[4][4] = 1.0; t12[4][4] = 6.0
+        kl12, kl12_v, st12 = ns_p12["compute_privileged_clean_support_kl_loss"](
+            _T12, _M2D(s12), _M2D(t12), qa12, 2,
+            ans_offsets=offs12, answer_text="abcd efgh ijkl", valid_chunk_ids=[],
+            exclude_cite_prefix=False, share_ce_weight_denom=True,
+            exclude_eos_ids=[4], per_token_nll_tol=0.0,
+        )
+        self.assertIsNotNone(kl12)
+        self.assertEqual(int(st12["n_tokens"]), 2)  # EOS=4 excluded AND tok 1 (NLL_T > NLL_S) masked -> only tok 2 & 3!
+        self.assertEqual(st12["ce_weight_denom"], 4.0)  # normalized by full CE answer weight W=4, NOT B=2!
 
         with tempfile.TemporaryDirectory() as td_leak:
             leak_p = Path(td_leak) / "clean_name_train.jsonl"

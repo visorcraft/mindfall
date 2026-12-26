@@ -35,7 +35,12 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 DEFAULT_GLOBAL_LAYERS: Tuple[int, ...] = (5, 11, 17, 23, 29, 35, 41)
 BASE_FINGERPRINT_FILENAME = "mindfall_base_fingerprint.json"
-BASE_FINGERPRINT_SCHEMA = "mindfall.base_vo_fingerprint.v1"
+BASE_FINGERPRINT_SCHEMA_V1 = "mindfall.base_vo_fingerprint.v1"
+BASE_FINGERPRINT_SCHEMA = "mindfall.base_vo_fingerprint.v2"
+SUPPORTED_BASE_FINGERPRINT_SCHEMAS: Tuple[str, ...] = (
+    BASE_FINGERPRINT_SCHEMA_V1,
+    BASE_FINGERPRINT_SCHEMA,
+)
 
 _GLOBAL_LORA_PREFIX_RE = re.compile(
     r"^(?P<prefix>.*?\.layers\.(?P<layer>\d+)\.self_attn\.(?P<proj>q_proj|k_proj|v_proj|o_proj))\.lora_(?P<ab>[AB])\.weight$"
@@ -51,8 +56,18 @@ def _path_looks_oscar_folded(path_str: str) -> bool:
     return ("oscar_rv" in low) or ("oscar_rk" in low) or ("folded_base_model" in low)
 
 
-def _hash_safetensors_vo_slice(model_dir: Path) -> Optional[str]:
-    """Compute a fast (<2 ms) immutable SHA-256 over global Q/K/V/O weight slices in a local safetensors dir."""
+def _hash_safetensors_vo_slice(
+    model_dir: Path,
+    *,
+    max_bytes_per_tensor: Optional[int] = None,
+) -> Optional[str]:
+    """Compute an immutable SHA-256 over global Q/K/V/O weights in a local safetensors dir.
+
+    - `max_bytes_per_tensor=None` (default, v2 schema): hashes the ENTIRE tensor payload
+      in 1 MiB streaming chunks so tail NoPE / V/O rotations are always covered.
+    - `max_bytes_per_tensor=4096` (legacy v1 compat): hashes the exact legacy 4,096-byte
+      prefix per tensor to verify pre-existing `mindfall.base_vo_fingerprint.v1` adapters.
+    """
     if not model_dir.is_dir():
         return None
     index_path = model_dir / "model.safetensors.index.json"
@@ -114,14 +129,23 @@ def _hash_safetensors_vo_slice(model_dir: Path) -> Optional[str]:
                 st_off, en_off = int(offs[0]), int(offs[1])
                 if st_off < 0 or en_off < st_off:
                     continue
-                take = min(4096, en_off - st_off)
                 f.seek(data_base + st_off)
-                chunk = f.read(take)
                 h.update(tname.encode("utf-8"))
                 h.update(str(meta.get("dtype", "")).encode("utf-8"))
                 h.update(json.dumps(meta.get("shape", [])).encode("utf-8"))
                 h.update(struct.pack("<QQ", st_off, en_off))
-                h.update(chunk)
+                total_len = en_off - st_off
+                remaining = (
+                    min(int(max_bytes_per_tensor), total_len)
+                    if max_bytes_per_tensor is not None
+                    else total_len
+                )
+                while remaining > 0:
+                    chunk = f.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        return None
+                    h.update(chunk)
+                    remaining -= len(chunk)
                 hashed_any = True
     return h.hexdigest() if hashed_any else None
 
@@ -132,7 +156,7 @@ def read_base_fingerprint_file(dir_path: Path) -> Optional[Dict[str, Any]]:
         return None
     try:
         obj = json.loads(fp_path.read_text(encoding="utf-8"))
-        if isinstance(obj, dict) and obj.get("schema") == BASE_FINGERPRINT_SCHEMA:
+        if isinstance(obj, dict) and obj.get("schema") in SUPPORTED_BASE_FINGERPRINT_SCHEMAS:
             return obj
     except Exception:
         return None
@@ -147,13 +171,15 @@ def compute_base_model_vo_fingerprint(
     rotation_layers: Optional[Sequence[int]] = None,
     rotation_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build or load an immutable V/O basis fingerprint for a model directory or ID."""
+    """Build or load an immutable V/O basis fingerprint (`v2` full-tensor SHA-256) for a model dir or ID."""
     raw = str(model_path_or_id or "").strip()
     p = Path(raw) if raw else None
     existing = read_base_fingerprint_file(p) if (p is not None and p.is_dir()) else None
-    vo_sha = _hash_safetensors_vo_slice(p) if (p is not None and p.is_dir()) else None
+    vo_sha = _hash_safetensors_vo_slice(p, max_bytes_per_tensor=None) if (p is not None and p.is_dir()) else None
+    schema_out = BASE_FINGERPRINT_SCHEMA
     if vo_sha is None and existing is not None:
         vo_sha = existing.get("vo_basis_sha256")
+        schema_out = str(existing.get("schema") or BASE_FINGERPRINT_SCHEMA)
     folded = (
         bool(is_oscar_rv_folded)
         if is_oscar_rv_folded is not None
@@ -173,7 +199,7 @@ def compute_base_model_vo_fingerprint(
     )
     rot_sha = rotation_sha256 or (existing.get("rotation_sha256") if existing else None)
     return {
-        "schema": BASE_FINGERPRINT_SCHEMA,
+        "schema": schema_out,
         "base_model_name_or_path": raw,
         "vo_basis_sha256": vo_sha,
         "is_oscar_rv_folded": folded,
@@ -219,26 +245,79 @@ def verify_adapter_base_compatibility(
             "Attach OSCAR-folded adapters ONLY to their exact folded base model."
         )
 
+    adp_schema = adp_fp.get("schema") if adp_fp else None
+    rt_schema = rt_fp.get("schema")
     adp_sha = adp_fp.get("vo_basis_sha256") if adp_fp else None
     rt_sha = rt_fp.get("vo_basis_sha256")
-    if adp_sha and rt_sha and adp_sha != rt_sha:
+    rt_str = str(runtime_model_path or "").strip()
+    legacy_v1_slice_verified = False
+
+    if adp_schema == BASE_FINGERPRINT_SCHEMA_V1 and adp_sha:
+        # Backwards-compatible verification of pre-existing `v1` (4,096-byte slice) adapter fingerprints!
+        rt_v1_sha: Optional[str] = None
+        if rt_str and Path(rt_str).is_dir():
+            rt_v1_sha = _hash_safetensors_vo_slice(Path(rt_str), max_bytes_per_tensor=4096)
+        if rt_v1_sha is None and rt_schema == BASE_FINGERPRINT_SCHEMA_V1:
+            rt_v1_sha = rt_sha
+        if not rt_v1_sha:
+            raise ValueError(
+                f"Adapter/base legacy v1 V/O basis fingerprint incomplete: adapter {adp_dir} "
+                f"vo_basis_sha256={adp_sha[:16]}... (v1) cannot be verified against runtime --model "
+                f"{runtime_model_path!r} (pass --allow-mismatched-base to override)."
+            )
+        if adp_sha != rt_v1_sha:
+            raise ValueError(
+                f"Adapter/base immutable V/O basis fingerprint mismatch (v1): adapter {adp_dir} "
+                f"vo_basis_sha256={adp_sha[:16]}... (base={adp_base!r}) != runtime --model "
+                f"{runtime_model_path!r} v1_sha256={rt_v1_sha[:16]}.... "
+                "Refusing to attach LoRA onto a different base/rotation basis (pass --allow-mismatched-base to override)."
+            )
+        hash_verified = True
+        legacy_v1_slice_verified = True
+    elif adp_sha and rt_sha:
+        if rt_schema != BASE_FINGERPRINT_SCHEMA or (adp_schema is not None and adp_schema != BASE_FINGERPRINT_SCHEMA):
+            raise ValueError(
+                f"Adapter/base V/O fingerprint schema mismatch: adapter={adp_schema!r} vs runtime={rt_schema!r} "
+                "(pass --allow-mismatched-base to override)."
+            )
+        if adp_sha != rt_sha:
+            raise ValueError(
+                f"Adapter/base immutable V/O basis fingerprint mismatch: adapter {adp_dir} "
+                f"vo_basis_sha256={adp_sha[:16]}... (base={adp_base!r}) != runtime --model "
+                f"{runtime_model_path!r} vo_basis_sha256={rt_sha[:16]}.... "
+                "Refusing to attach LoRA onto a different base/rotation basis (pass --allow-mismatched-base to override)."
+            )
+        hash_verified = True
+    elif adp_sha or rt_sha:
+        # `#864` P1-4: Fail closed whenever only one side has a tensor hash (never silently return checked=True!).
         raise ValueError(
-            f"Adapter/base immutable V/O basis fingerprint mismatch: adapter {adp_dir} "
-            f"vo_basis_sha256={adp_sha[:16]}... (base={adp_base!r}) != runtime --model "
-            f"{runtime_model_path!r} vo_basis_sha256={rt_sha[:16]}.... "
-            "Refusing to attach LoRA onto a different base/rotation basis (pass --allow-mismatched-base to override)."
+            f"Adapter/base immutable V/O basis fingerprint incomplete: adapter {adp_dir} "
+            f"vo_basis_sha256={adp_sha!r} (base={adp_base!r}) vs runtime --model "
+            f"{runtime_model_path!r} vo_basis_sha256={rt_sha!r}. "
+            "Cannot verify exact basis equality (pass --allow-mismatched-base to override)."
         )
+    else:
+        # Neither side is a local safetensors dir (e.g. remote HF model IDs): require exact base ID match.
+        if not adp_base or not rt_str or adp_base != rt_str:
+            raise ValueError(
+                f"Adapter/base identity mismatch without local V/O hashes: adapter {adp_dir} "
+                f"base={adp_base!r} != runtime --model {rt_str!r}. "
+                "Cannot verify basis compatibility (pass --allow-mismatched-base to override)."
+            )
+        hash_verified = False
 
     adp_rot_sha = adp_fp.get("rotation_sha256") if adp_fp else None
     rt_rot_sha = rt_fp.get("rotation_sha256")
-    if adp_rot_sha and rt_rot_sha and adp_rot_sha != rt_rot_sha:
+    if (adp_rot_sha or rt_rot_sha) and adp_rot_sha != rt_rot_sha:
         raise ValueError(
-            f"Adapter/base rotation_sha256 mismatch: {adp_rot_sha[:16]}... != {rt_rot_sha[:16]}..."
+            f"Adapter/base rotation_sha256 mismatch: {adp_rot_sha!r} != {rt_rot_sha!r}"
         )
     return {
         "checked": True,
+        "hash_verified": hash_verified,
+        "legacy_v1_slice_verified": legacy_v1_slice_verified,
         "adapter_base": adp_base,
-        "runtime_model": str(runtime_model_path),
+        "runtime_model": rt_str,
         "is_oscar_rv_folded": rt_folded,
         "vo_basis_sha256": rt_sha or adp_sha,
     }

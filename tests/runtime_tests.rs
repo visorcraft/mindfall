@@ -15982,3 +15982,258 @@ fn llama_server_507_falls_back_inline_and_stock_skips_injection() {
     assert!(c2[0].get("tenant_id").is_none());
     assert_eq!(c2[0]["cache_prompt"], true);
 }
+
+#[test]
+fn resolve_kv_page_from_store_rebases_singleton_page_with_nonzero_captured_origin() {
+    use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
+    use mindfall::memory_page::{
+        encode_mongrel_kv_blob_v2, quantize_tensor_to_mongrel_kv, sha256_bytes_hex,
+        ExpectedPageQuant, KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvLayerBlob,
+        MongrelKvPageBlob, MongrelKvPageSession, PagePayload,
+    };
+    use mindfall::store::MemoryInput;
+    use mindfall::working_set::WorkingSetBudget;
+    use mongreldb_core::EmbeddingProvider;
+    use sha2::{Digest, Sha256};
+
+    struct CaptureSingletonBackend {
+        inner: ScriptedLlamaBackend,
+        last_origin: Option<u32>,
+        last_wire: Vec<u8>,
+        inject_calls: usize,
+    }
+
+    impl LlamaBackend for CaptureSingletonBackend {
+        fn tokenize(&self, text: &str, add_special: bool) -> mindfall::Result<Vec<i32>> {
+            self.inner.tokenize(text, add_special)
+        }
+        fn detokenize(&self, token: i32) -> mindfall::Result<String> {
+            self.inner.detokenize(token)
+        }
+        fn ingest_tokens(&mut self, tokens: &[i32]) -> mindfall::Result<()> {
+            self.inner.ingest_tokens(tokens)
+        }
+        fn sample_next_token(&mut self) -> mindfall::Result<Option<i32>> {
+            self.inner.sample_next_token()
+        }
+        fn kv_position(&self) -> usize {
+            self.inner.kv_position()
+        }
+        fn reset_kv(&mut self) -> mindfall::Result<()> {
+            self.inner.reset_kv()
+        }
+        fn supports_mongrel_kv_v2(&self) -> bool {
+            true
+        }
+        fn inject_mongrel_kv_page(
+            &mut self,
+            page: &mindfall::memory_page::PreparedKvPage,
+        ) -> mindfall::Result<bool> {
+            self.last_origin = Some(page.captured_token_origin());
+            self.last_wire = page.raw_mongrel_kv_bytes().to_vec();
+            self.inject_calls += 1;
+            Ok(true)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path().join("db"), 64).unwrap());
+    let embedder: Arc<dyn EmbeddingProvider> = Arc::new(HashEmbeddingProvider::new(64));
+    let page_store = Arc::new(MemoryPageStore::open(dir.path().join("pages")).unwrap());
+    let scope = MongrelKvScope::Fa5To23GlobalOnly;
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    let n_tok = 4u32;
+    let content = "singleton nonzero origin rope rebase sentinel cobalt";
+    store
+        .insert_memory(&MemoryInput {
+            id: 77,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "doc".into(),
+            origin_lineage_id: 77,
+            symbol_path: "singleton/origin.rs".into(),
+            content: content.into(),
+            dense_vec: None,
+            sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms(content, 1.0),
+            valid_from_ts: 1,
+            valid_to_ts: 10_000,
+            ingested_at: 100,
+            superseded_by: None,
+            trust_ring: Default::default(),
+        })
+        .unwrap();
+
+    let layers: Vec<MongrelKvLayerBlob> = scope
+        .layer_ids()
+        .iter()
+        .map(|&lid| {
+            let n_el = (n_tok as usize) * geom.global_nkv * geom.global_head_dim;
+            let vals: Vec<f32> = (0..n_el)
+                .map(|i| (((i * 7 + lid as usize) % 29) as f32 - 14.0) * 0.05)
+                .collect();
+            let lq = if lid == 23 {
+                KvQuantKind::Int8Group32
+            } else {
+                KvQuantKind::Int4Group32
+            };
+            let (k_data, k_scales_f16) = quantize_tensor_to_mongrel_kv(&vals, lq).unwrap();
+            let (v_data, v_scales_f16) = quantize_tensor_to_mongrel_kv(&vals, lq).unwrap();
+            MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim: geom.global_head_dim as u16,
+                is_global: true,
+                quant: Some(lq),
+                k_data,
+                k_scales_f16,
+                v_data,
+                v_scales_f16,
+            }
+        })
+        .collect();
+    let blob = MongrelKvPageBlob {
+        scope,
+        quant: KvQuantKind::Int8Group32,
+        group_size: 0,
+        n_tokens: n_tok,
+        n_kv_heads: geom.global_nkv as u16,
+        is_mixed_v2: true,
+        layers,
+    };
+    let wire = encode_mongrel_kv_blob_v2(&blob).unwrap();
+    let raw = content.as_bytes().to_vec();
+    let mut h = Sha256::new();
+    h.update(&raw);
+    h.update([0x01]);
+    h.update(&wire);
+    let checksum: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let manifest = MemoryPageManifest {
+        memory_id: 77,
+        revision_id: 1,
+        parent_id: None,
+        lineage_id: 77,
+        principal_scope: (1, 1),
+        policy_generation: 2,
+        transaction_generation: 1,
+        valid_from_ts: 1,
+        valid_to_ts: 10_000,
+        content_hash: sha256_bytes_hex(&raw),
+        source_byte_ranges: vec![(0, raw.len())],
+        tokenizer_fingerprint: "tok-s-1".into(),
+        token_ids: vec![1; n_tok as usize],
+        byte_token_map: vec![],
+        embedder_fingerprint: "emb-s-1".into(),
+        representation_kind: "mongrel_kv".into(),
+        model_fingerprint: "model-s-1".into(),
+        adapter_fingerprint: None,
+        layer_set: scope.layer_ids().to_vec(),
+        shape: vec![scope.layer_ids().len(), n_tok as usize, geom.global_nkv],
+        dtype: "mixed_v2".into(),
+        quantization: "mixed_v2".into(),
+        position_contract: "abs_rope_sw512".into(),
+        payload_reference: "singleton_origin_77".into(),
+        checksum,
+        manifest_hmac_hex: None,
+        captured_token_origin: Some(32),
+        ..Default::default()
+    };
+    page_store
+        .stage_and_publish(
+            &manifest,
+            &PagePayload {
+                raw_bytes: raw,
+                latent_blob: Some(wire.clone()),
+            },
+        )
+        .unwrap();
+
+    // Compute expected rebased bytes directly via compose_superpage(&[prepared], 64).
+    let mut ref_sess = MongrelKvPageSession::new(
+        WorkingSetBudget {
+            max_bytes: 64 * 1024 * 1024,
+            max_entries: 16,
+        },
+        128,
+        1_000_000.0,
+    );
+    let raw_prepared = ref_sess
+        .prepare_page_wire_only(
+            &page_store,
+            "singleton_origin_77",
+            1,
+            1,
+            1,
+            2,
+            500,
+            "tok-s-1",
+            "model-s-1",
+            None,
+            scope,
+            ExpectedPageQuant::MixedV2,
+            0,
+            0,
+        )
+        .unwrap();
+    assert_eq!(raw_prepared.captured_token_origin(), 32);
+    let expected_rebased = ref_sess.compose_superpage(&[raw_prepared], 64).unwrap();
+    assert_eq!(expected_rebased.captured_token_origin(), 0);
+    assert_ne!(
+        expected_rebased.raw_mongrel_kv_bytes(),
+        wire.as_slice(),
+        "nonzero captured_token_origin=32 must produce RoPE-rebased K wire bytes"
+    );
+
+    // Test BOTH single_page_mode (kv_superpage_max_pages=1) AND multi-page mode with 1 hit (=4)!
+    for max_pages in [1usize, 4usize] {
+        let sess = Arc::new(std::sync::Mutex::new(MongrelKvPageSession::new(
+            WorkingSetBudget {
+                max_bytes: 64 * 1024 * 1024,
+                max_entries: 16,
+            },
+            128,
+            1_000_000.0,
+        )));
+        let mut rt = MindfallRuntime::new(
+            Arc::clone(&store),
+            CaptureSingletonBackend {
+                inner: ScriptedLlamaBackend::from_script("Answer grounded in [mem:77]."),
+                last_origin: None,
+                last_wire: Vec::new(),
+                inject_calls: 0,
+            },
+            Some(Arc::clone(&embedder)),
+            RuntimeConfig {
+                tenant_id: 1,
+                default_repo_id: 1,
+                min_policy_generation: 2,
+                now_ns: 500,
+                use_wall_clock: false,
+                speculative_prefetch: false,
+                kv_max_superpage_pages: max_pages,
+                kv_superpage_max_tokens: 64,
+                ..Default::default()
+            },
+        )
+        .with_kv_page_store(Some(Arc::clone(&page_store)))
+        .with_kv_page_session(Some(sess));
+
+        let out = rt
+            .run_turn("singleton nonzero origin rope rebase sentinel cobalt")
+            .unwrap();
+        assert_eq!(
+            out.execution_route,
+            Some(mindfall::adaptive_router::ExecutionRoute::LatentKvInjection)
+        );
+        assert_eq!(rt.backend().inject_calls, 1);
+        assert_eq!(
+            rt.backend().last_origin,
+            Some(0),
+            "max_pages={max_pages}: singleton page with captured_token_origin=32 must rebase to origin 0"
+        );
+        assert_eq!(
+            rt.backend().last_wire.as_slice(),
+            expected_rebased.raw_mongrel_kv_bytes(),
+            "max_pages={max_pages}: singleton rebased wire bytes must match compose_superpage"
+        );
+    }
+}

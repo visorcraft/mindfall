@@ -53,7 +53,9 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-_WORD_RE = re.compile(r"[a-z0-9]+")
+# Unicode-aware word/CJK tokenizer (`#864` P1-5): prevents ASCII-only regex from collapsing
+# distinct non-ASCII answers like "西安" vs "北京" to empty lists with `token_f1 == 1.0`.
+_WORD_RE = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]|[^\W_]+", re.UNICODE)
 _ARTICLES_RE = re.compile(r"\b(?:a|an|the)\b")
 # Tightened abstention detector: captures canonical + natural-language abstention phrasing
 # (incl. LongMemEval `_abs` patterns) while avoiding false positives on bare "unknown" /
@@ -109,7 +111,9 @@ def token_f1(pred: str, gold: str) -> float:
     p_toks = normalize_qa_text(pred).split()
     g_toks = normalize_qa_text(gold).split()
     if not p_toks and not g_toks:
-        return 1.0
+        p_raw = re.sub(r"\[mem:(?:\d+|none)\]", " ", str(pred or "")).strip().lower()
+        g_raw = re.sub(r"\[mem:(?:\d+|none)\]", " ", str(gold or "")).strip().lower()
+        return 1.0 if p_raw == g_raw else 0.0
     if not p_toks or not g_toks:
         return 0.0
     common = collections.Counter(p_toks) & collections.Counter(g_toks)
@@ -269,12 +273,40 @@ def build_question_haystack_chunks(
         n_lines = len(turn_lines)
         for start in range(0, n_lines, step):
             end = min(n_lines, start + body_win_lines)
-            win_body = "\n".join(turn_lines[start:end])
+            win_lines_slice = turn_lines[start:end]
+            win_body = "\n".join(win_lines_slice)
+            # Track character offsets of speaker lines so mid-turn overflow fragments retain
+            # BOTH `Session {sid} ({sdate}):` AND active `{role}:` prefix (`#864` P1-5).
+            line_roles: List[Tuple[int, str]] = []
+            char_cur = 0
+            for ln in win_lines_slice:
+                m_role = re.match(r"^([A-Za-z0-9_-]{1,32}):\s", ln)
+                if m_role is not None:
+                    line_roles.append((char_cur, m_role.group(1)))
+                char_cur += len(ln) + 1
+            search_pos = 0
             for p_idx, part_txt in enumerate(
                 split_overflow_non_truncating(
                     win_body, max_chars=body_max_chars, char_overlap=char_overlap
                 )
             ):
+                part_out = part_txt
+                if p_idx > 0 and not re.match(r"^[A-Za-z0-9_-]{1,32}:\s", part_out):
+                    loc = win_body.find(part_txt[: min(48, len(part_txt))], max(0, search_pos - char_overlap))
+                    if loc < 0:
+                        loc = win_body.find(part_txt[: min(48, len(part_txt))])
+                    active_role = ""
+                    if loc >= 0:
+                        search_pos = loc
+                        for r_off, r_name in line_roles:
+                            if r_off <= loc:
+                                active_role = r_name
+                            else:
+                                break
+                    elif line_roles:
+                        active_role = line_roles[-1][1]
+                    if active_role:
+                        part_out = f"{active_role}: {part_out}"
                 chunks.append({
                     "id": cid,
                     "session_id": str(sid),
@@ -286,7 +318,7 @@ def build_question_haystack_chunks(
                     "repo_id": 101,
                     "state": "active",
                     "symbol_path": f"lme/{sid}:L{start}-{end}#p{p_idx}",
-                    "content": f"{header}\n{part_txt}",
+                    "content": f"{header}\n{part_out}",
                 })
                 cid += 1
             if end >= n_lines:
@@ -1493,6 +1525,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--bf16", action="store_true")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--no-resume", action="store_true")
+    p.add_argument(
+        "--skip-startup-equiv-gate",
+        action="store_true",
+        default=False,
+        help="Skip mandatory startup full_0_23 + 8-step cached-decode equivalence gate (marks startup_equiv_passed=False)",
+    )
     # Standalone cross-adapter comparison mode (e.g., W13A MongrelKV vs W16 TextRAG-only RAG)
     p.add_argument("--compare-traces-a", default="", help="Trace JSONL path for run A (cross-adapter bootstrap mode)")
     p.add_argument("--compare-arm-a", default="mongrel_kv_l23q8_restq4")
@@ -1851,6 +1889,7 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
         extract_block_attention_kv_pages,
         extract_doc_kv_pages_from_ids,
         greedy_generate_with_mongrel_kv,
+        verify_startup_concat_kv_equivalence,
     )
 
     arms = _parse_arms(args.arms)
@@ -1954,6 +1993,27 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
     )
     controller.install()
 
+    # `#864` P1-5: Mandatory startup `full_0_23` long-context + 8-step cached-decode equivalence gate
+    # before running any MongrelKV arm (matching `eval_external_public_suite.py`).
+    startup_equiv_report: Optional[Dict[str, Any]] = None
+    startup_equiv_passed: Optional[bool] = None
+    if any(a.startswith("mongrel_kv_") for a in arms):
+        if bool(getattr(args, "skip_startup_equiv_gate", False)):
+            startup_equiv_passed = False
+        else:
+            startup_equiv_report = verify_startup_concat_kv_equivalence(
+                base_model,
+                controller,
+                tokenizer,
+                str(device),
+                scope_layers=SCOPE_LAYERS["full_0_23"],
+                quant_scope_layers=SCOPE_LAYERS["fa_5_11_17_23"],
+                quant_layer_bits={5: 4, 11: 4, 17: 4, 23: 8},
+                decode_steps=8,
+                require_cached_decode=True,
+            )
+            startup_equiv_passed = True
+
     dense_embed_fn = None
     if args.retriever_dir:
         dense_embed_fn = build_dense_batch_embedder(args.retriever_dir, device)
@@ -1998,6 +2058,8 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
             "max_new_tokens": int(args.max_new_tokens),
             "cacheblend_ratio": float(args.cacheblend_ratio),
             "retriever_mode": "bm25_dense_rrf" if dense_embed_fn is not None else "bm25_haystack",
+            "startup_equiv_passed": startup_equiv_passed,
+            "startup_equiv_report": startup_equiv_report,
             "stripped_has_answer_turns_seen": total_stripped,
             "elapsed_s": round(time.time() - t_start, 1),
             "summary": summary,
