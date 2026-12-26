@@ -2801,7 +2801,7 @@ def _run_locked_120_suite(
     for a_name, a_mode, a_bits, a_sk, _a_bias, a_lb in arms_cfg:
         s_layers = SCOPE_LAYERS[a_sk]
         l_bits = (
-            {str(int(li)): int(a_lb.get(int(li), a_bits)) for li in s_layers}
+            {str(int(li)): _serialize_layer_bits_val(a_lb.get(int(li), a_bits)) for li in s_layers}
             if a_lb
             else {str(int(li)): int(a_bits) for li in s_layers}
         )
@@ -4432,6 +4432,13 @@ def run_p57(args: argparse.Namespace) -> Dict[str, Any]:
     rp = _write_report_atomic(out_dir, report)
     print(f"[p57] Report written to {rp}", flush=True)
     return report
+
+
+def _serialize_layer_bits_val(v: Any) -> Any:
+    """Serialize symmetric `int` or asymmetric `(k_bits, v_bits)` layer quantization specs for JSON metadata."""
+    if isinstance(v, (tuple, list)) and len(v) == 2:
+        return f"{int(v[0])}/{int(v[1])}"
+    return int(v)
 
 
 def _parse_named_layer_bits_specs(raw: str) -> List[Tuple[str, Dict[int, Any]]]:

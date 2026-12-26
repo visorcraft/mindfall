@@ -18832,5 +18832,638 @@ class TestIncrementCFeatures(unittest.TestCase):
             restore_gc()
 
 
+class TestIncrementDFeatures(unittest.TestCase):
+    """Increment D (`#593` + `#594`): CMI `(T, C, CE, PO, P(A|T,C))` `u_shape`-slot decomposition,
+    offline MECE 5-bucket `[mem:<id>]` 2-hop recoverability audit, Lever #4 deletion-based multi-hop
+    interaction margin, Lever #5 proper-scoring abstention Brier calibration, and p57 asymmetric
+    layer_bits tuple metadata serialization."""
+
+    def test_cmi_pathway_u_shape_slot_decomposition_and_id_collision_guard(self) -> None:
+        import analyze_suite2_6buckets as a6
+
+        self.assertEqual(
+            a6.reorder_ids_u_shape(["0", "1", "2", "3", "4", "5", "6", "7"]),
+            ["1", "3", "5", "7", "6", "4", "2", "0"],
+        )
+        self.assertEqual(a6.reorder_ids_u_shape(["10"]), ["10"])
+        self.assertEqual(a6.reorder_ids_u_shape(["10", "20"]), ["20", "10"])
+
+        with tempfile.TemporaryDirectory() as td:
+            lk_p = Path(td) / "locked.jsonl"
+            tr_p = Path(td) / "traces.jsonl"
+            # Intentionally create an index-vs-query_id collision: row index 1 has domain="swe",
+            # while row index 0 has query_id=1 and domain="longmemeval_s"!
+            locked_rows = [
+                {
+                    "query_id": 1,
+                    "domain": "longmemeval_s",
+                    "expected_answer": "alpha_token",
+                    "gold_ids": ["100"],
+                    "stale_ids": ["101"],
+                    "abstain": False,
+                },
+                {
+                    "query_id": 700,
+                    "domain": "swe",
+                    "expected_answer": "fix_handler_fn",
+                    "gold_ids": ["200"],
+                    "stale_ids": [],
+                    "abstain": False,
+                },
+                {
+                    "query_id": 701,
+                    "domain": "swe",
+                    "expected_answer": "build_index_v2",
+                    "gold_ids": ["300"],
+                    "stale_ids": [],
+                    "abstain": False,
+                },
+                {
+                    "query_id": 702,
+                    "domain": "swe",
+                    "expected_answer": "missing_symbol",
+                    "gold_ids": ["400"],
+                    "stale_ids": [],
+                    "abstain": False,
+                },
+                {
+                    "query_id": 703,
+                    "domain": "longmemeval_s",
+                    "expected_answer": "I cannot determine.",
+                    "gold_ids": [],
+                    "stale_ids": [],
+                    "abstain": True,
+                },
+            ]
+            lk_p.write_text("\n".join(json.dumps(r) for r in locked_rows) + "\n", encoding="utf-8")
+
+            # Row 0: u_shape packed (`hit_ids` in retrieval rank order, `retained_hit_ids` in u_shape order):
+            # gold=100 is retrieval rank 1 -> lands at u_shape Slot 3 (tail_rank0_slot_last), PO=1, stale=101 is rank 2.
+            # Row 1 (`id=1`, domain="swe"): gold=200 is retrieval rank 2 -> u_shape Slot 0 (head_rank1_slot0), PO=0!
+            # Row 2 (`id=2`, domain="swe"): gold=300 is retrieval rank 3 -> u_shape Slot 2 (middle_slots_1_to_n_minus_2), PO=0!
+            # Row 3 (`id=3`, domain="swe"): gold=400 absent -> T=0, not_retained!
+            # Row 4 (`id=4`): gold_abstain row -> excluded from answerable denominator.
+            traces = [
+                {
+                    "arm": "l23q8",
+                    "id": 0,
+                    "hit_ids": [100, 101, 102, 103],
+                    "retained_hit_ids": [101, 103, 102, 100],
+                    "prediction": "[mem:100] alpha_token",
+                    "score": {"domain": "longmemeval_s", "ans_f1": 1.0, "sym_f1": None, "abstain": False, "abstain_fp": 0},
+                },
+                {
+                    "arm": "l23q8",
+                    "id": 1,
+                    "hit_ids": [201, 200, 202, 203],
+                    "retained_hit_ids": [200, 203, 202, 201],
+                    "prediction": "[mem:201] wrong",
+                    "score": {"domain": "swe", "ans_f1": 0.1, "sym_f1": 0.0, "abstain": False, "abstain_fp": 0},
+                },
+                {
+                    "arm": "l23q8",
+                    "id": 2,
+                    "hit_ids": [301, 302, 300, 303],
+                    "retained_hit_ids": [302, 303, 300, 301],
+                    "prediction": "[mem:301] wrong",
+                    "score": {"domain": "swe", "ans_f1": 0.2, "sym_f1": 0.25, "abstain": False, "abstain_fp": 0},
+                },
+                {
+                    "arm": "l23q8",
+                    "id": 3,
+                    "hit_ids": [401, 402],
+                    "retained_hit_ids": [402, 401],
+                    "prediction": "I cannot determine.",
+                    "score": {"domain": "swe", "ans_f1": 0.0, "sym_f1": 0.0, "abstain": False, "abstain_fp": 1},
+                },
+                {
+                    "arm": "l23q8",
+                    "id": 4,
+                    "hit_ids": [501, 502],
+                    "retained_hit_ids": [502, 501],
+                    "prediction": "I cannot determine.",
+                    "score": {"domain": "longmemeval_s", "ans_f1": 0.0, "sym_f1": None, "abstain": True, "abstain_fp": 0},
+                },
+            ]
+            tr_p.write_text("\n".join(json.dumps(r) for r in traces) + "\n", encoding="utf-8")
+
+            rep = a6.analyze_traces(tr_p, lk_p, include_cmi_pathway=True)
+            cmi = rep["arms"]["l23q8"]["cmi_pathway"]
+            self.assertEqual(cmi["n_answerable"], 4)
+            self.assertEqual(cmi["n_gold_abstain"], 1)
+            self.assertAlmostEqual(cmi["P_T"], 0.75, places=5)
+            self.assertAlmostEqual(cmi["P_C"], 1.0, places=5)
+            self.assertAlmostEqual(cmi["CE"], 0.75, places=5)
+            self.assertAlmostEqual(cmi["PO"], 0.25, places=5)
+            self.assertAlmostEqual(cmi["PO_given_T"], 1.0 / 3.0, places=4)
+            self.assertAlmostEqual(cmi["P_A_given_T_PO1"], 1.0, places=5)
+            self.assertAlmostEqual(cmi["P_A_given_T_PO0"], 0.0, places=5)
+            self.assertEqual(cmi["pack_order_counts"].get("u_shape"), 4)
+            slots = cmi["by_u_shape_slot"]
+            self.assertEqual(slots["tail_rank0_slot_last"]["n"], 1)
+            self.assertEqual(slots["head_rank1_slot0"]["n"], 1)
+            self.assertEqual(slots["middle_slots_1_to_n_minus_2"]["n"], 1)
+            self.assertEqual(slots["not_retained"]["n"], 1)
+            # Collision guard verified: swe has 3 answerable rows (not 2!), longmemeval_s has 1 answerable + 1 abstain!
+            self.assertEqual(cmi["by_domain"]["swe"]["n_answerable"], 3)
+            self.assertEqual(cmi["by_domain"]["longmemeval_s"]["n_answerable"], 1)
+            self.assertEqual(cmi["by_domain"]["longmemeval_s"]["n_gold_abstain"], 1)
+            # Explicit stale_ids subset verified:
+            st = cmi["explicit_stale_subset"]
+            self.assertEqual(st["n"], 1)
+            self.assertAlmostEqual(st["C_stale"] if "C_stale" in st else st["P_C_stale"], 1.0, places=5)
+            self.assertAlmostEqual(st["CE_stale"], 1.0, places=5)
+            self.assertAlmostEqual(st["PO_stale"], 1.0, places=5)
+
+    def test_offline_5bucket_two_hop_recoverability_audit_mece_and_ceilings(self) -> None:
+        import analyze_suite2_6buckets as a6
+
+        with tempfile.TemporaryDirectory() as td:
+            lk_p = Path(td) / "locked.jsonl"
+            mf_p = Path(td) / "manifest.jsonl"
+            tr_p = Path(td) / "traces.jsonl"
+
+            locked_rows = [
+                # 0: Bucket 1 (correct already, truncated pack -> redundant trigger risk!)
+                {"query_id": 10, "domain": "swe_locked_eval", "expected_answer": "call resolve_page_key()", "gold_ids": ["1000"], "abstain": False},
+                # 1: Bucket 2a (incorrect, cited right gold [mem:1001], manifest hit omitted symbol!)
+                {"query_id": 11, "domain": "swe_locked_eval", "expected_answer": "fix apply_stale_guard()", "gold_ids": ["1001"], "abstain": False},
+                # 2: Bucket 2b (incorrect, cited right gold [mem:1002], manifest has symbol but pack truncated!)
+                {"query_id": 12, "domain": "git_evolution_locked_eval", "expected_answer": "commit abc12345 updated sync_epoch", "gold_ids": ["1002"], "abstain": False},
+                # 3: Bucket 3a (incorrect, gold retained, cited WRONG id [mem:9003]!)
+                {"query_id": 13, "domain": "swe_locked_eval", "expected_answer": "call mount_cache_v2()", "gold_ids": ["1003"], "abstain": False},
+                # 4: Bucket 3b (incorrect, gold retained, emitted NO citation!)
+                {"query_id": 14, "domain": "swe_locked_eval", "expected_answer": "call flush_ring_buf()", "gold_ids": ["1004"], "abstain": False},
+                # 5: Bucket 4a (incorrect, gold never retrieved!)
+                {"query_id": 15, "domain": "swe_locked_eval", "expected_answer": "call missing_fn()", "gold_ids": ["1005"], "abstain": False},
+                # 6: Bucket 4b (incorrect, gold retrieved in hit_ids but DROPPED by pack budget!)
+                {"query_id": 16, "domain": "git_evolution_locked_eval", "expected_answer": "commit def67890", "gold_ids": ["1006"], "abstain": False},
+                # 7: Bucket 5 (incorrect, cited right gold [mem:1007], NOT truncated and symbol visible!)
+                {"query_id": 17, "domain": "git_evolution_locked_eval", "expected_answer": "commit deadbeef added verify_sig", "gold_ids": ["1007"], "abstain": False},
+                # 8: Gold abstain (must be excluded from MECE 5-bucket denominator!)
+                {"query_id": 18, "domain": "longmemeval_s_locked_test", "expected_answer": "I cannot determine.", "gold_ids": [], "abstain": True},
+            ]
+            manifest_rows = [
+                {"query_id": 10, "hits": [{"id": 1000, "content": "def resolve_page_key(): return 1", "truncated": True}]},
+                {"query_id": 11, "hits": [{"id": 1001, "content": "def header_only(): ... [truncated]", "truncated": True}]},
+                {"query_id": 12, "hits": [{"id": 1002, "content": "commit abc12345 updated sync_epoch in full"}]},
+                {"query_id": 13, "hits": [{"id": 1003, "content": "def mount_cache_v2(): pass"}, {"id": 9003, "content": "unrelated ...", "truncated": True}]},
+                {"query_id": 14, "hits": [{"id": 1004, "content": "def flush_ring_buf(): pass"}]},
+                {"query_id": 15, "hits": [{"id": 9005, "content": "other file"}]},
+                {"query_id": 16, "hits": [{"id": 9006, "content": "distractor"}, {"id": 1006, "content": "commit def67890"}]},
+                {"query_id": 17, "hits": [{"id": 1007, "content": "commit deadbeef added verify_sig cleanly"}]},
+                {"query_id": 18, "hits": [{"id": 9008, "content": "unrelated"}]},
+            ]
+            traces = [
+                {"arm": "l23q8", "id": 0, "hit_ids": [1000], "retained_hit_ids": [1000], "was_truncated": True, "original_doc_tokens": 2400, "retained_doc_tokens": 2000, "prediction": "[mem:1000] resolve_page_key()", "score": {"domain": "swe_locked_eval", "ans_f1": 0.9, "sym_f1": 1.0, "abstain": False, "abstain_fp": 0}},
+                {"arm": "l23q8", "id": 1, "hit_ids": [1001], "retained_hit_ids": [1001], "was_truncated": False, "original_doc_tokens": 800, "retained_doc_tokens": 800, "prediction": "[mem:1001] header_only()", "score": {"domain": "swe_locked_eval", "ans_f1": 0.2, "sym_f1": 0.0, "abstain": False, "abstain_fp": 0}},
+                {"arm": "l23q8", "id": 2, "hit_ids": [1002], "retained_hit_ids": [1002], "was_truncated": True, "original_doc_tokens": 2500, "retained_doc_tokens": 2040, "prediction": "[mem:1002] partial commit", "score": {"domain": "git_evolution_locked_eval", "ans_f1": 0.2, "sym_f1": 0.0, "abstain": False, "abstain_fp": 0}},
+                {"arm": "l23q8", "id": 3, "hit_ids": [9003, 1003], "retained_hit_ids": [1003, 9003], "was_truncated": True, "original_doc_tokens": 2600, "retained_doc_tokens": 2040, "prediction": "[mem:9003] wrong", "score": {"domain": "swe_locked_eval", "ans_f1": 0.1, "sym_f1": 0.0, "abstain": False, "abstain_fp": 0}},
+                {"arm": "l23q8", "id": 4, "hit_ids": [1004], "retained_hit_ids": [1004], "was_truncated": False, "original_doc_tokens": 500, "retained_doc_tokens": 500, "prediction": "wrong without cite", "score": {"domain": "swe_locked_eval", "ans_f1": 0.1, "sym_f1": 0.0, "abstain": False, "abstain_fp": 0}},
+                {"arm": "l23q8", "id": 5, "hit_ids": [9005], "retained_hit_ids": [9005], "was_truncated": False, "original_doc_tokens": 400, "retained_doc_tokens": 400, "prediction": "[mem:9005] wrong", "score": {"domain": "swe_locked_eval", "ans_f1": 0.0, "sym_f1": 0.0, "abstain": False, "abstain_fp": 0}},
+                {"arm": "l23q8", "id": 6, "hit_ids": [9006, 1006], "retained_hit_ids": [9006], "was_truncated": True, "original_doc_tokens": 3000, "retained_doc_tokens": 2040, "prediction": "[mem:9006] wrong", "score": {"domain": "git_evolution_locked_eval", "ans_f1": 0.0, "sym_f1": 0.0, "abstain": False, "abstain_fp": 0}},
+                {"arm": "l23q8", "id": 7, "hit_ids": [1007], "retained_hit_ids": [1007], "was_truncated": False, "original_doc_tokens": 600, "retained_doc_tokens": 600, "prediction": "[mem:1007] misread", "score": {"domain": "git_evolution_locked_eval", "ans_f1": 0.1, "sym_f1": 0.0, "abstain": False, "abstain_fp": 0}},
+                {"arm": "l23q8", "id": 8, "hit_ids": [9008], "retained_hit_ids": [9008], "was_truncated": False, "original_doc_tokens": 300, "retained_doc_tokens": 300, "prediction": "I cannot determine.", "score": {"domain": "longmemeval_s_locked_test", "ans_f1": 0.0, "sym_f1": None, "abstain": True, "abstain_fp": 0}},
+            ]
+            lk_p.write_text("\n".join(json.dumps(r) for r in locked_rows) + "\n", encoding="utf-8")
+            mf_p.write_text("\n".join(json.dumps(r) for r in manifest_rows) + "\n", encoding="utf-8")
+            tr_p.write_text("\n".join(json.dumps(r) for r in traces) + "\n", encoding="utf-8")
+
+            rep = a6.analyze_traces(tr_p, lk_p, mf_p, include_two_hop_audit=True)
+            th = rep["arms"]["l23q8"]["two_hop_recoverability"]
+            self.assertTrue(th["separate_from_1shot_9_of_9"])
+            self.assertEqual(th["n_answerable"], 8)
+            self.assertEqual(th["n_gold_abstain"], 1)
+            b = th["buckets"]
+            self.assertEqual(sum(v["count"] for v in b.values()), 8)
+            self.assertEqual(b["bucket_1_correct_already"]["count"], 1)
+            self.assertEqual(b["bucket_2_incorrect_right_cite_omitted"]["count"], 2)
+            self.assertEqual(b["bucket_3_incorrect_wrong_cite"]["count"], 2)
+            self.assertEqual(b["bucket_4_incorrect_gold_absent"]["count"], 2)
+            self.assertEqual(b["bucket_5_incorrect_full_info_visible"]["count"], 1)
+            sb = th["sub_breakdowns"]
+            self.assertEqual(sb["bucket_1_redundant_trigger_risk"], 1)
+            self.assertEqual(sb["bucket_2_manifest_span_omitted"], 1)
+            self.assertEqual(sb["bucket_2_pack_truncated_only"], 1)
+            self.assertEqual(sb["bucket_3_cited_wrong_id"], 1)
+            self.assertEqual(sb["bucket_3_no_valid_cite_emitted"], 1)
+            self.assertEqual(sb["bucket_4_never_retrieved"], 1)
+            self.assertEqual(sb["bucket_4_dropped_by_pack_budget"], 1)
+            cm = th["ceiling_metrics"]
+            self.assertEqual(cm["recoverable_ceiling_count"], 2)
+            self.assertAlmostEqual(cm["recoverable_ceiling_rate"], 0.25, places=5)
+            self.assertAlmostEqual(cm["strict_manifest_omitted_ceiling_rate"], 0.125, places=5)
+            # Current mean sym = 1.0/8 = 0.125; recovering the 2 bucket_2 rows -> 3.0/8 = 0.375 (+0.25)
+            self.assertAlmostEqual(cm["current_mean_sym_f1"], 0.125, places=5)
+            self.assertAlmostEqual(cm["upper_bound_2hop_sym_f1"], 0.375, places=5)
+            self.assertAlmostEqual(cm["delta_sym_f1_upper_bound"], 0.25, places=5)
+            # Current mean ans = 1.6/8 = 0.20; replacing two 0.2 rows with 1.0 -> 3.2/8 = 0.40 (+0.20)
+            self.assertAlmostEqual(cm["current_mean_ans_f1"], 0.2, places=5)
+            self.assertAlmostEqual(cm["upper_bound_2hop_ans_f1"], 0.4, places=5)
+            self.assertAlmostEqual(cm["delta_ans_f1_upper_bound"], 0.2, places=5)
+            # Triggered misses: b2 (both triggered: row 1 via truncated hit, row 2 via pack_was_truncated) + b3 (row 3) = 3 -> prec = 2/3
+            self.assertAlmostEqual(cm["citation_precision_on_truncated_misses"], 2.0 / 3.0, places=4)
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_w20_lever4_multihop_interaction_margin_exact_grads_and_p1_1_checkpoint_safety(self) -> None:
+        import copy
+        import math
+        import torch
+        import torch.nn as nn
+        import torch.utils.checkpoint as cp_mod
+        import approach2_p58_mongrel_kv as p58
+        import train_approach2_mongrel_kv_lora as t2
+
+        # 1. CLI defaults & fail-closed validation
+        args = t2.build_arg_parser().parse_args(["--output-dir", "/tmp/out"])
+        self.assertEqual(args.w20_multihop_interaction_weight, 0.0)
+        self.assertEqual(args.w20_multihop_interaction_tau, 0.5)
+        self.assertEqual(args.w20_multihop_interaction_prob, 1.0)
+        self.assertFalse(args.w20_multihop_detach_empty)
+        with self.assertRaises(ValueError):
+            t2.validate_p10b_distill_args(w20_multihop_interaction_weight=-0.1)
+        with self.assertRaises(ValueError):
+            t2.validate_p10b_distill_args(w20_multihop_interaction_tau=-0.5)
+        with self.assertRaises(ValueError):
+            t2.validate_p10b_distill_args(w20_multihop_interaction_prob=1.5)
+        with self.assertRaises(ValueError):
+            t2.validate_text_rag_only_args(True, 0.0, 0.0, w20_multihop_interaction_weight=0.25)
+
+        # 2. Bridge pair extraction helper
+        doc_xml = (
+            "<mem_result>\n"
+            "[mem:10] Service aurora uses cluster=west-9. [/mem:10]\n\n"
+            "[mem:20] Distractor note. [/mem:20]\n\n"
+            "[mem:30] Cluster west-9 exposes port=8443. [/mem:30]\n"
+            "</mem_result>"
+        )
+        pair = t2.extract_multihop_bridge_doc_pair(doc_xml, "[mem:10] [mem:30] port=8443")
+        self.assertIsNotNone(pair)
+        doc_ab, doc_a, doc_b, (id_a, id_b) = pair
+        self.assertEqual((id_a, id_b), ("10", "30"))
+        self.assertIn("[mem:10]", doc_ab)
+        self.assertIn("[mem:30]", doc_ab)
+        self.assertNotIn("[mem:20]", doc_ab)
+        self.assertIn("[mem:10]", doc_a)
+        self.assertNotIn("[mem:30]", doc_a)
+        self.assertIn("[mem:30]", doc_b)
+        self.assertNotIn("[mem:10]", doc_b)
+        self.assertIsNone(t2.extract_multihop_bridge_doc_pair(doc_xml, "[mem:10] single doc only"))
+
+        # 3. Direct tensor helper exact formula + gradient check + detach_empty + active/inactive margin
+        torch.manual_seed(77)
+        qa_ids = [1, 2, 3, 4]  # q_len=2, 2 answer tokens: [3, 4] at pred pos [1, 2]
+        z_ab = torch.randn(1, 4, 8, requires_grad=True)
+        z_a = torch.randn(1, 4, 8, requires_grad=True)
+        z_b = torch.randn(1, 4, 8, requires_grad=True)
+        z_e = torch.randn(1, 4, 8, requires_grad=True)
+
+        def _manual_lp(z: torch.Tensor) -> torch.Tensor:
+            lp = torch.nn.functional.log_softmax(z[0, 1:3, :].float(), dim=-1)
+            return 0.5 * (lp[0, 3] + lp[1, 4])
+
+        tau = 5.0
+        ref_i = _manual_lp(z_ab) - _manual_lp(z_a) - _manual_lp(z_b) + _manual_lp(z_e)
+        ref_loss = torch.relu(tau - ref_i)
+        ref_grads = torch.autograd.grad(ref_loss, (z_ab, z_a, z_b, z_e))
+
+        loss_t, loss_f, stats = t2.compute_w20_multihop_interaction_margin_loss(
+            torch, z_ab, z_a, z_b, z_e, qa_ids, q_len_ab=2, tau=tau, detach_empty=False
+        )
+        self.assertAlmostEqual(loss_f, float(ref_loss.item()), places=6)
+        self.assertAlmostEqual(stats["interaction_i_ab"], float(ref_i.item()), places=6)
+        self.assertEqual(stats["active_fraction"], 1.0)
+        act_grads = torch.autograd.grad(loss_t, (z_ab, z_a, z_b, z_e))
+        for rg, ag in zip(ref_grads, act_grads):
+            self.assertLess(float((rg - ag).abs().max().item()), 1e-6)
+
+        # detach_empty=True must zero gradient into z_e while keeping ab/a/b exact!
+        loss_det, _, _ = t2.compute_w20_multihop_interaction_margin_loss(
+            torch, z_ab, z_a, z_b, z_e, qa_ids, q_len_ab=2, tau=tau, detach_empty=True
+        )
+        det_grads = torch.autograd.grad(loss_det, (z_ab, z_a, z_b, z_e), allow_unused=True)
+        self.assertIsNone(det_grads[3])
+        for i in range(3):
+            self.assertLess(float((ref_grads[i] - det_grads[i]).abs().max().item()), 1e-6)
+
+        # Mismatched answer length across conditions fails closed
+        with self.assertRaises(ValueError):
+            t2.compute_w20_multihop_interaction_margin_loss(
+                torch, z_ab, z_a, z_b, z_e, qa_ids, q_len_ab=2, qa_ids_a=[1, 2, 3], q_len_a=2, tau=tau
+            )
+
+        # 4. P1-1 regression check: `run_w20_multihop_interaction_step` with gradient_checkpointing=True
+        #    and UNEQUAL KV lengths (d_len_ab=6, d_len_a=3, d_len_b=2, empty=0) matches non-checkpointed
+        #    joint reference gradients to < 1e-5 with 0 CheckpointError!
+        torch.manual_seed(123)
+        vocab, d_model, head_dim = 12, 16, 16
+
+        class _Attn(nn.Module):
+            def __init__(self, *, is_sliding: bool) -> None:
+                super().__init__()
+                self.head_dim = head_dim
+                self.num_key_value_groups = 1
+                self.scaling = 1.0 / math.sqrt(head_dim)
+                self.is_sliding = is_sliding
+                self.is_kv_shared_layer = False
+                self.store_full_length_kv = True
+                self.layer_type = "sliding_attention" if is_sliding else "full_attention"
+                self.q_proj = nn.Linear(d_model, head_dim, bias=False)
+                self.k_proj = nn.Linear(d_model, head_dim, bias=False)
+                self.v_proj = nn.Linear(d_model, head_dim, bias=False)
+                self.q_norm = nn.Identity()
+                self.k_norm = nn.Identity()
+                self.v_norm = nn.Identity()
+                self.o_proj = nn.Linear(head_dim, d_model, bias=False)
+
+            def forward(self, hidden_states, position_embeddings, attention_mask, shared_kv_states=None, **kwargs):
+                q = self.q_proj(hidden_states).unsqueeze(1)
+                k = self.k_proj(hidden_states).unsqueeze(1)
+                v = self.v_proj(hidden_states).unsqueeze(1)
+                out = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
+                return self.o_proj(out.squeeze(1)), None
+
+        class _Block(nn.Module):
+            def __init__(self, *, is_sliding: bool) -> None:
+                super().__init__()
+                self.self_attn = _Attn(is_sliding=is_sliding)
+                self.mlp = nn.Sequential(nn.Linear(d_model, d_model, bias=False), nn.GELU(), nn.Linear(d_model, d_model, bias=False))
+
+            def forward(self, h, pe, shared_kv):
+                attn_out, _ = self.self_attn(h, pe, None, shared_kv)
+                h2 = h + attn_out
+                return h2 + self.mlp(h2)
+
+        class _ToyLM(nn.Module):
+            def __init__(self, *, use_ckpt: bool) -> None:
+                super().__init__()
+                self.use_ckpt = use_ckpt
+                self.embed = nn.Embedding(vocab, d_model)
+                self.layers = nn.ModuleList([_Block(is_sliding=True), _Block(is_sliding=False)])
+                self.lm_head = nn.Linear(d_model, vocab, bias=False)
+
+            def forward(self, input_ids, position_ids=None, cache_position=None, use_cache=False):
+                h = self.embed(input_ids)
+                bsz, seq, _ = h.shape
+                pe = (torch.ones(bsz, seq, head_dim), torch.zeros(bsz, seq, head_dim))
+                shared: Dict[str, Any] = {}
+                for blk in self.layers:
+                    if self.use_ckpt:
+                        h = cp_mod.checkpoint(lambda x, _b=blk: _b(x, pe, shared), h, use_reentrant=False)
+                    else:
+                        h = blk(h, pe, shared)
+
+                class _Out:
+                    pass
+
+                o = _Out()
+                o.logits = self.lm_head(h)
+                return o
+
+        def _noop_rope(t, cos, sin, unsqueeze_dim=2):
+            return t
+
+        def _sdpa_fn(attn, q, k, v, attn_mask, scaling=1.0, dropout=0.0):
+            scores = torch.matmul(q, k.transpose(-2, -1)) * scaling
+            if attn_mask is not None:
+                scores = scores + attn_mask
+            probs = torch.softmax(scores, dim=-1)
+            return torch.matmul(probs, v).transpose(1, 2), None
+
+        m_ref = _ToyLM(use_ckpt=False)
+        m_ckpt = copy.deepcopy(m_ref)
+        m_ckpt.use_ckpt = True
+
+        ctrl_ref = p58.MongrelKvController(m_ref.layers, _noop_rope, _sdpa_fn, sliding_window=16)
+        ctrl_ref.sliding_donor_layer = 0
+        ctrl_ref.full_donor_layer = 1
+        ctrl_ref.first_consumer_layer = 2
+        ctrl_ref.install()
+
+        ctrl_ckpt = p58.MongrelKvController(m_ckpt.layers, _noop_rope, _sdpa_fn, sliding_window=16)
+        ctrl_ckpt.sliding_donor_layer = 0
+        ctrl_ckpt.full_donor_layer = 1
+        ctrl_ckpt.first_consumer_layer = 2
+        ctrl_ckpt.install()
+
+        try:
+            kv_ab = {1: (torch.randn(1, 1, 6, head_dim), torch.randn(1, 1, 6, head_dim))}
+            kv_a = {1: (torch.randn(1, 1, 3, head_dim), torch.randn(1, 1, 3, head_dim))}
+            kv_b = {1: (torch.randn(1, 1, 2, head_dim), torch.randn(1, 1, 2, head_dim))}
+            qa = [2, 3, 4, 5, 6]
+            q_len = 2
+            weight = 0.75
+            tau_run = 4.0
+
+            # Joint non-checkpointed reference:
+            inp = torch.tensor([qa], dtype=torch.long)
+            ctrl_ref.set_concat_kv(kv_ab, [1], target_device=torch.device("cpu"))
+            out_ab = m_ref(input_ids=inp).logits
+            ctrl_ref.set_concat_kv(kv_a, [1], target_device=torch.device("cpu"))
+            out_a = m_ref(input_ids=inp).logits
+            ctrl_ref.set_concat_kv(kv_b, [1], target_device=torch.device("cpu"))
+            out_b = m_ref(input_ids=inp).logits
+            ctrl_ref.set_off()
+            out_e = m_ref(input_ids=inp).logits
+            ref_l, ref_f, _ = t2.compute_w20_multihop_interaction_margin_loss(
+                torch, out_ab, out_a, out_b, out_e, qa, q_len_ab=q_len, tau=tau_run
+            )
+            (weight * ref_l).backward()
+
+            # Checkpointed sequential chain-rule runner (must NOT raise CheckpointError and match grads < 1e-5!):
+            act_f, act_stats = t2.run_w20_multihop_interaction_step(
+                torch,
+                m_ckpt,
+                ctrl_ckpt,
+                scope_layers=[1],
+                device=torch.device("cpu"),
+                kv_ab=kv_ab,
+                d_len_ab=6,
+                kv_a=kv_a,
+                d_len_a=3,
+                kv_b=kv_b,
+                d_len_b=2,
+                qa_ids=qa,
+                q_len=q_len,
+                weight=weight,
+                tau=tau_run,
+            )
+            self.assertIsNotNone(act_f)
+            self.assertAlmostEqual(act_f, ref_f, places=5)
+            self.assertEqual(act_stats["active_fraction"], 1.0)
+            max_gdiff = 0.0
+            for (n1, p1), (n2, p2) in zip(m_ref.named_parameters(), m_ckpt.named_parameters()):
+                self.assertEqual(n1, n2)
+                if p1.grad is None:
+                    self.assertIsNone(p2.grad)
+                else:
+                    self.assertIsNotNone(p2.grad, f"Missing grad for {n1}")
+                    max_gdiff = max(max_gdiff, float((p1.grad - p2.grad).abs().max().item()))
+            self.assertLess(max_gdiff, 1e-5, f"Lever #4 checkpointed grad parity diff={max_gdiff}")
+
+            # Inactive hinge (tau=0.0 when I_AB already > 0, or large negative shift -> test tau=0 with high I_AB):
+            m_ckpt.zero_grad(set_to_none=True)
+            zero_f, zero_stats = t2.run_w20_multihop_interaction_step(
+                torch,
+                m_ckpt,
+                ctrl_ckpt,
+                scope_layers=[1],
+                device=torch.device("cpu"),
+                kv_ab=kv_ab,
+                d_len_ab=6,
+                kv_a=kv_a,
+                d_len_a=3,
+                kv_b=kv_b,
+                d_len_b=2,
+                qa_ids=qa,
+                q_len=q_len,
+                weight=weight,
+                tau=0.0,
+            )
+            if zero_stats["interaction_i_ab"] >= 0.0:
+                self.assertEqual(zero_f, 0.0)
+                self.assertTrue(all(p.grad is None for p in m_ckpt.parameters()))
+        finally:
+            ctrl_ref.uninstall()
+            ctrl_ckpt.uninstall()
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_w20_lever5_abstention_brier_proper_scoring_exact_mass_and_flags(self) -> None:
+        import types
+        import torch
+        import train_approach2_mongrel_kv_lora as t2
+
+        # 1. CLI defaults & fail-closed validation
+        args = t2.build_arg_parser().parse_args(["--output-dir", "/tmp/out"])
+        self.assertEqual(args.w20_abstention_brier_weight, 0.0)
+        self.assertFalse(args.w20_abstention_brier_all_positives)
+        with self.assertRaises(ValueError):
+            t2.validate_p10b_distill_args(w20_abstention_brier_weight=-0.25)
+        with self.assertRaises(ValueError):
+            t2.validate_text_rag_only_args(True, 0.0, 0.0, w20_abstention_brier_weight=0.5)
+
+        # 2. Exact first-token abstention probability mass + deduplication + gradient signs
+        torch.manual_seed(99)
+        logits = torch.randn(1, 5, 16, requires_grad=True)
+        abstain_ids = [2, 5, 11, 5]  # duplicate 5 MUST be deduplicated so mass is never double-counted!
+        probs_ref = torch.softmax(logits[0, 2, :].float(), dim=-1)
+        p_ref = probs_ref[2] + probs_ref[5] + probs_ref[11]
+
+        # Insufficient row (y=1.0): pushes abstain tokens UP (grad < 0), non-abstain DOWN (grad > 0)
+        loss_pos, val_pos, st_pos = t2.compute_w20_abstention_brier_loss(
+            torch, logits, q_len=3, y_abstain=1.0, abstain_first_token_ids=abstain_ids
+        )
+        self.assertAlmostEqual(st_pos["p_abstain"], float(p_ref.item()), places=6)
+        self.assertEqual(st_pos["n_abstain_tokens"], 3.0)
+        self.assertAlmostEqual(val_pos, float(((p_ref - 1.0) ** 2).item()), places=6)
+        g_pos = torch.autograd.grad(loss_pos, logits)[0][0, 2, :]
+        for tid in (2, 5, 11):
+            self.assertLess(float(g_pos[tid].item()), 0.0)
+        for tid in (0, 1, 3, 4, 6):
+            self.assertGreater(float(g_pos[tid].item()), 0.0)
+
+        # Hard-positive row (y=0.0): pushes abstain tokens DOWN (grad > 0), non-abstain UP (grad < 0)
+        loss_neg, val_neg, st_neg = t2.compute_w20_abstention_brier_loss(
+            torch, logits, q_len=3, y_abstain=0.0, abstain_first_token_ids=abstain_ids, gold_first_token_id=7
+        )
+        self.assertAlmostEqual(val_neg, float((p_ref ** 2).item()), places=6)
+        g_neg = torch.autograd.grad(loss_neg, logits)[0][0, 2, :]
+        for tid in (2, 5, 11):
+            self.assertGreater(float(g_neg[tid].item()), 0.0)
+        for tid in (0, 1, 3, 4, 6):
+            self.assertLess(float(g_neg[tid].item()), 0.0)
+
+        # Positive token collision skips cleanly rather than distorting fixed event set A
+        loss_col, val_col, st_col = t2.compute_w20_abstention_brier_loss(
+            torch, logits, q_len=3, y_abstain=0.0, abstain_first_token_ids=abstain_ids, gold_first_token_id=5
+        )
+        self.assertIsNone(loss_col)
+        self.assertIsNone(val_col)
+        self.assertEqual(st_col["skipped_token_collision"], 1.0)
+
+        # 3. Strict proper scoring check: minimizing E[(p_abstain - Y)^2] for Y ~ Bern(0.35) converges to p_abstain == 0.35!
+        z_opt = torch.zeros(1, 2, 10, requires_grad=True)
+        opt = torch.optim.Adam([z_opt], lr=0.1)
+        q_true = 0.35
+        for _ in range(250):
+            opt.zero_grad()
+            l1, _, _ = t2.compute_w20_abstention_brier_loss(
+                torch, z_opt, q_len=1, y_abstain=1.0, abstain_first_token_ids=[1, 3]
+            )
+            l0, _, _ = t2.compute_w20_abstention_brier_loss(
+                torch, z_opt, q_len=1, y_abstain=0.0, abstain_first_token_ids=[1, 3]
+            )
+            (q_true * l1 + (1.0 - q_true) * l0).backward()
+            opt.step()
+        _, _, st_final = t2.compute_w20_abstention_brier_loss(
+            torch, z_opt, q_len=1, y_abstain=1.0, abstain_first_token_ids=[1, 3]
+        )
+        self.assertAlmostEqual(st_final["p_abstain"], q_true, delta=2e-3)
+
+        # 4. Hard-positive sparse-needle detector, P1-1 citation-prefix exclusion & fail-closed checks
+        self.assertNotIn("[mem:none]", t2.DEFAULT_ABSTENTION_OPENING_STRINGS)
+
+        class _BoltLikeTok:
+            _FIRST = {
+                "[": 236840,
+                "I": 40,
+                "Insufficient": 50,
+                "Cannot": 60,
+                "Unable": 70,
+                "Not": 80,
+                "No": 90,
+            }
+
+            def __call__(self, text: str, add_special_tokens: bool = False):
+                if text.startswith("["):
+                    ids = [236840, 8182, 236787]
+                else:
+                    first_w = text.split()[0]
+                    ids = [self._FIRST.get(first_w, 999)]
+                return types.SimpleNamespace(input_ids=ids)
+
+        btok = _BoltLikeTok()
+        resolved_ids = t2.resolve_abstention_first_token_ids(btok)
+        cite_tok = btok("[mem:12345]", add_special_tokens=False).input_ids[0]
+        self.assertNotIn(cite_tok, resolved_ids)
+        self.assertEqual(resolved_ids, [40, 50, 60, 70, 80, 90])
+        with self.assertRaisesRegex(ValueError, "citation prefix"):
+            t2.resolve_abstention_first_token_ids(btok, ["[mem:none]"])
+
+        multi_doc = "<mem_result>\n[mem:1] a [/mem:1]\n[mem:2] b [/mem:2]\n</mem_result>"
+        single_doc = "<mem_result>\n[mem:1] short [/mem:1]\n</mem_result>"
+        self.assertTrue(t2.is_hard_positive_sparse_needle_example({"source": "sft"}, multi_doc, is_abstain_ex=False))
+        self.assertTrue(t2.is_hard_positive_sparse_needle_example({"source": "multidoc_twin_mirrored_stability"}, single_doc, is_abstain_ex=False))
+        self.assertFalse(t2.is_hard_positive_sparse_needle_example({"source": "sft"}, single_doc, is_abstain_ex=False))
+        self.assertFalse(t2.is_hard_positive_sparse_needle_example({"source": "sft"}, multi_doc, is_abstain_ex=True))
+        with self.assertRaises(ValueError):
+            t2.compute_w20_abstention_brier_loss(torch, logits, q_len=3, y_abstain=1.5, abstain_first_token_ids=[1])
+        with self.assertRaises(ValueError):
+            t2.compute_w20_abstention_brier_loss(torch, logits, q_len=3, y_abstain=0.0, abstain_first_token_ids=[])
+        with self.assertRaises(ValueError):
+            t2.compute_w20_abstention_brier_loss(torch, logits, q_len=3, y_abstain=0.0, abstain_first_token_ids=[999])
+        with self.assertRaises(ValueError):
+            t2.compute_w20_abstention_brier_loss(torch, logits, q_len=99, y_abstain=0.0, abstain_first_token_ids=[1])
+
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_p57_arm_configs_meta_serializes_asymmetric_kv_layer_bits_tuples(self) -> None:
+        """#594 regression: asymmetric K/V `(8, 4)` layer_bits specs must serialize as '8/4' without TypeError."""
+        import approach2_p57_dual_channel as p57
+
+        parsed = p57._parse_named_layer_bits_specs("k8v4=5:8/4,11:8/4,17:8/4,23:8")
+        self.assertEqual(len(parsed), 1)
+        name, lb_map = parsed[0]
+        self.assertEqual(name, "k8v4")
+        self.assertEqual(lb_map[5], (8, 4))
+        self.assertEqual(lb_map[23], 8)
+        # Verify the actual production serializer handles both asymmetric tuples and ints cleanly!
+        serialized = {
+            str(int(li)): p57._serialize_layer_bits_val(lb_map.get(int(li), 8))
+            for li in (5, 11, 17, 23)
+        }
+        self.assertEqual(serialized, {"5": "8/4", "11": "8/4", "17": "8/4", "23": 8})
+        self.assertEqual(json.loads(json.dumps(serialized)), {"5": "8/4", "11": "8/4", "17": "8/4", "23": 8})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
