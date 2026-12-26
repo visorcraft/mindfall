@@ -4596,6 +4596,48 @@ def _find_decoder_layers(model: Any) -> Any:
     raise RuntimeError("Could not locate decoder layers on model for MongrelKvController.")
 
 
+def _resolve_and_sync_checkpoint_base_vo_fingerprint(
+    ckpt_dir: Path,
+    meta: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Resolve and persist the immutable V/O base fingerprint using the actual runtime model.
+
+    Prevents stale `init_adapter/adapter_config.json` `base_model_name_or_path` values (e.g.
+    remote HF IDs or paths from another VM) from overwriting `mindfall_base_fingerprint.json`
+    with `vo_basis_sha256: null` (`#919`/`#920`).
+    """
+    from task_arithmetic_global_merge import (
+        compute_base_model_vo_fingerprint,
+        write_base_fingerprint_file,
+    )
+
+    runtime_base = str(meta.get("folded_base_model_dir") or meta.get("model") or "").strip()
+    cfg_p = ckpt_dir / "adapter_config.json"
+    adp_base = ""
+    cfg_obj: Optional[Dict[str, Any]] = None
+    if cfg_p.is_file():
+        loaded_cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+        if isinstance(loaded_cfg, dict):
+            cfg_obj = loaded_cfg
+            adp_base = str(loaded_cfg.get("base_model_name_or_path") or "").strip()
+    if runtime_base and cfg_obj is not None and adp_base != runtime_base:
+        cfg_obj["base_model_name_or_path"] = runtime_base
+        cfg_p.write_text(json.dumps(cfg_obj, indent=2) + "\n", encoding="utf-8")
+
+    provided_fp = meta.get("base_vo_fingerprint")
+    if isinstance(provided_fp, Mapping) and provided_fp.get("vo_basis_sha256"):
+        base_fp = dict(provided_fp)
+    else:
+        chosen_base = runtime_base
+        if (not chosen_base or not Path(chosen_base).is_dir()) and adp_base and Path(adp_base).is_dir():
+            chosen_base = adp_base
+        elif not chosen_base:
+            chosen_base = adp_base
+        base_fp = compute_base_model_vo_fingerprint(chosen_base)
+    write_base_fingerprint_file(ckpt_dir, base_fp)
+    return base_fp
+
+
 def _save_adapter_checkpoint(
     peft_model: Any,
     tokenizer: Any,
@@ -4610,21 +4652,10 @@ def _save_adapter_checkpoint(
         peft_model.save_pretrained(str(ckpt_dir))
     if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
         tokenizer.save_pretrained(str(ckpt_dir))
-    # P1-3 (#781/#783): Persist immutable V/O base fingerprint sidecar alongside every saved adapter.
+    # P1-3 (#781/#783) + #919/#920: Always sync adapter_config.json & persist immutable V/O base
+    # fingerprint from the actual runtime model BEFORE hashing config_sha256.
     try:
-        from task_arithmetic_global_merge import (
-            compute_base_model_vo_fingerprint,
-            write_base_fingerprint_file,
-        )
-
-        cfg_p = ckpt_dir / "adapter_config.json"
-        adp_base = ""
-        if cfg_p.is_file():
-            adp_base = str(json.loads(cfg_p.read_text(encoding="utf-8")).get("base_model_name_or_path") or "")
-        if not adp_base:
-            adp_base = str(meta.get("folded_base_model_dir") or meta.get("model") or "")
-        base_fp = meta.get("base_vo_fingerprint") or compute_base_model_vo_fingerprint(adp_base)
-        write_base_fingerprint_file(ckpt_dir, base_fp)
+        _resolve_and_sync_checkpoint_base_vo_fingerprint(ckpt_dir, meta)
     except Exception:
         pass
     _ap, weights_sha, cfg_sha = validate_and_hash_adapter_dir(str(ckpt_dir))
@@ -5122,8 +5153,13 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             target_modules=target_modules,
         )
         peft_model = get_peft_model(base_model, lora_cfg)
-    if folded_base_model_dir and hasattr(peft_model, "peft_config") and "default" in peft_model.peft_config:
-        peft_model.peft_config["default"].base_model_name_or_path = folded_base_model_dir
+    effective_base_model_ref = str(folded_base_model_dir or args.model or "").strip()
+    if effective_base_model_ref and hasattr(peft_model, "peft_config") and "default" in peft_model.peft_config:
+        peft_model.peft_config["default"].base_model_name_or_path = effective_base_model_ref
+    if folded_base_vo_fingerprint is None and effective_base_model_ref:
+        from task_arithmetic_global_merge import compute_base_model_vo_fingerprint
+
+        folded_base_vo_fingerprint = compute_base_model_vo_fingerprint(effective_base_model_ref)
     peft_model.print_trainable_parameters()
 
     q_bits_pool = _parse_quantize_kv_bits(getattr(args, "quantize_kv_bits", "8"))

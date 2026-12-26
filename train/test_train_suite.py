@@ -24479,6 +24479,96 @@ class TestHybridStateV2RecurrentQuant(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ehs.dequantize_recurrent_state_bytes(bad_raw, 2, "int8_g32")
 
+    def test_checkpoint_base_fingerprint_overrides_stale_init_adapter_path_919(self):
+        """Regression for #919/#920: saving a checkpoint from an init_adapter with a stale
+        remote/other-VM base_model_name_or_path must compute a valid non-null v2 V/O
+        fingerprint from the actual runtime model and update adapter_config.json."""
+        import hashlib as _hl
+        import struct as _struct
+        from typing import Mapping as _Mapping
+        import task_arithmetic_global_merge as tagm
+
+        ns = TestHotfix756PureStdlib._load_lora_helpers(
+            set(),
+            {"_resolve_and_sync_checkpoint_base_vo_fingerprint", "_save_adapter_checkpoint"},
+        )
+        ns.update({"json": json, "Path": Path, "Mapping": _Mapping})
+
+        def _fake_validate_and_hash(adp_dir: str):
+            p = Path(adp_dir)
+            w_sha = _hl.sha256((p / "adapter_model.safetensors").read_bytes()).hexdigest()
+            c_sha = _hl.sha256((p / "adapter_config.json").read_bytes()).hexdigest()
+            return p, w_sha, c_sha
+
+        ns["validate_and_hash_adapter_dir"] = _fake_validate_and_hash
+
+        def _write_min_safetensors(path: Path, tensors: dict) -> None:
+            header = {}
+            body = bytearray()
+            for name, vals in tensors.items():
+                raw = _struct.pack(f"<{len(vals)}f", *vals)
+                start = len(body)
+                body.extend(raw)
+                header[name] = {"dtype": "F32", "shape": [len(vals)], "data_offsets": [start, len(body)]}
+            hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+            path.write_bytes(_struct.pack("<Q", len(hdr_bytes)) + hdr_bytes + bytes(body))
+
+        with tempfile.TemporaryDirectory() as td:
+            model_dir = Path(td) / "local_bolt_base"
+            model_dir.mkdir()
+            _write_min_safetensors(
+                model_dir / "model.safetensors",
+                {
+                    "model.layers.23.self_attn.v_proj.weight": [1.0, 2.0, 3.0, 4.0],
+                    "model.layers.23.self_attn.o_proj.weight": [0.5, -0.5, 0.25, 0.75],
+                },
+            )
+            expected_fp = tagm.compute_base_model_vo_fingerprint(str(model_dir))
+            self.assertEqual(expected_fp["schema"], tagm.BASE_FINGERPRINT_SCHEMA)
+            self.assertIsNotNone(expected_fp["vo_basis_sha256"])
+
+            class _FakePeft:
+                def save_pretrained(self, out_dir: str, **_kw):
+                    d = Path(out_dir)
+                    d.mkdir(parents=True, exist_ok=True)
+                    # Simulate PEFT copying stale init_adapter base path from another VM!
+                    (d / "adapter_config.json").write_text(
+                        json.dumps({"base_model_name_or_path": "/nonexistent/other-vm/bolt_e4b_bf16", "r": 32}),
+                        encoding="utf-8",
+                    )
+                    (d / "adapter_model.safetensors").write_bytes(b"fake-lora-weights")
+
+            ckpt_dir = Path(td) / "checkpoint-10"
+            summary_path = ckpt_dir / "checkpoint_summary.json"
+            summary = ns["_save_adapter_checkpoint"](
+                _FakePeft(),
+                None,
+                ckpt_dir,
+                {"model": str(model_dir), "step": 10},
+                summary_path,
+            )
+
+            # Sidecar must have non-null v2 vo_basis_sha256 matching actual runtime model_dir!
+            sidecar = json.loads((ckpt_dir / tagm.BASE_FINGERPRINT_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(sidecar["schema"], tagm.BASE_FINGERPRINT_SCHEMA)
+            self.assertEqual(sidecar["vo_basis_sha256"], expected_fp["vo_basis_sha256"])
+            # adapter_config.json must be synced to actual runtime model_dir BEFORE hashing config_sha256!
+            saved_cfg_raw = (ckpt_dir / "adapter_config.json").read_bytes()
+            saved_cfg = json.loads(saved_cfg_raw.decode("utf-8"))
+            self.assertEqual(saved_cfg["base_model_name_or_path"], str(model_dir))
+            self.assertEqual(summary["config_sha256"], _hl.sha256(saved_cfg_raw).hexdigest())
+            # Strict v2 verifier MUST pass without allow_mismatched_base!
+            compat = tagm.verify_adapter_base_compatibility(
+                str(model_dir), ckpt_dir, allow_mismatched_base=False
+            )
+            self.assertTrue(compat["checked"])
+
+            # Verify run_onpolicy_boundary_dpo wires runtime_base_vo_fp + peft_config base_model_name_or_path.
+            dpo_src = (TRAIN_DIR / "run_onpolicy_boundary_dpo.py").read_text(encoding="utf-8")
+            self.assertIn("runtime_base_vo_fp = compute_base_model_vo_fingerprint(str(args.model))", dpo_src)
+            self.assertIn('peft_model.peft_config["default"].base_model_name_or_path = str(args.model)', dpo_src)
+            self.assertGreaterEqual(dpo_src.count('"base_vo_fingerprint": runtime_base_vo_fp'), 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

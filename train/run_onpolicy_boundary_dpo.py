@@ -1457,7 +1457,10 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
         verify_startup_concat_kv_equivalence,
     )
     from memory_protocol import hf_from_pretrained_attn_kwargs, resolve_hf_attn_implementation
-    from task_arithmetic_global_merge import verify_adapter_base_compatibility
+    from task_arithmetic_global_merge import (
+        compute_base_model_vo_fingerprint,
+        verify_adapter_base_compatibility,
+    )
     from train_approach2_mongrel_kv_lora import (
         _find_decoder_layers,
         _is_abstention_example,
@@ -1482,6 +1485,8 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
         Path(args.init_adapter),
         allow_mismatched_base=bool(getattr(args, "allow_mismatched_base", False)),
     )
+    # Precompute immutable v2 base V/O fingerprint ONCE from actual runtime `args.model` (`#919`/`#920`).
+    runtime_base_vo_fp = compute_base_model_vo_fingerprint(str(args.model))
 
     tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=True)
     if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
@@ -1531,6 +1536,8 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
 
     ap, init_w_sha, init_c_sha = validate_and_hash_adapter_dir(args.init_adapter)
     peft_model = PeftModel.from_pretrained(base_model, str(ap), adapter_name="default", is_trainable=True)
+    if hasattr(peft_model, "peft_config") and "default" in peft_model.peft_config:
+        peft_model.peft_config["default"].base_model_name_or_path = str(args.model)
     # Load frozen pre-DPO reference adapter `ref` sharing the identical base weights (zero extra base VRAM!).
     peft_model.load_adapter(str(ap), adapter_name="ref", is_trainable=False)
     has_separate_teacher_adapter = False
@@ -2299,7 +2306,13 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                     peft_model,
                     tokenizer,
                     ckpt_dir,
-                    {"model": str(args.model), "step": step, "init_adapter": str(ap), "pair_counts": full_pair_counts},
+                    {
+                        "model": str(args.model),
+                        "base_vo_fingerprint": runtime_base_vo_fp,
+                        "step": step,
+                        "init_adapter": str(ap),
+                        "pair_counts": full_pair_counts,
+                    },
                     ckpt_dir / "checkpoint_summary.json",
                 )
 
@@ -2312,6 +2325,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
             {
                 "mode": "onpolicy_boundary_dpo",
                 "model": str(args.model),
+                "base_vo_fingerprint": runtime_base_vo_fp,
                 "init_adapter": str(ap),
                 "init_adapter_weights_sha256": init_w_sha,
                 "init_adapter_config_sha256": init_c_sha,
