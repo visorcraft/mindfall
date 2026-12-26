@@ -24028,5 +24028,380 @@ class TestBatch3ExactNopeRkTorch(unittest.TestCase):
                 self.assertTrue(rep["loss_decreased"])
 
 
+class TestTemporalMultiSessionSftGenerator(unittest.TestCase):
+    """Pure-stdlib verification of train/build_temporal_multisession_sft.py (Codex #864 Rank 1 + Rank 4)."""
+
+    @staticmethod
+    def _strip_leading_cites(answer: str) -> str:
+        return re.sub(r"^(?:\s*\[mem:\d+\])+\s*", "", str(answer or "")).strip()
+
+    def test_deterministic_balanced_1000_rows_and_exact_math_twins(self):
+        import build_temporal_multisession_sft as btm
+        import datetime as _dt
+
+        rows_a = btm.generate_temporal_multisession_rows(n_rows=1000, seed=20261226)
+        rows_b = btm.generate_temporal_multisession_rows(n_rows=1000, seed=20261226)
+        rows_c = btm.generate_temporal_multisession_rows(n_rows=1000, seed=20261227)
+        self.assertEqual(rows_a, rows_b)
+        self.assertNotEqual(rows_a[0]["query"], rows_c[0]["query"])
+
+        summary = btm.validate_generated_rows(rows_a)
+        self.assertEqual(summary["total_rows"], 1000)
+        self.assertEqual(summary["by_family"]["temporal_reasoning"], 250)
+        self.assertEqual(summary["by_family"]["multi_session_counting"], 250)
+        self.assertEqual(summary["by_family"]["speaker_preference"], 150)
+        self.assertEqual(summary["by_family"]["knowledge_update"], 100)
+        self.assertEqual(summary["by_family"]["minimal_deletion_abstain"], 250)
+        self.assertEqual(summary["minimal_pairs"], 250)
+
+        # Group twin pairs and verify exact algebraic invariance / flip semantics.
+        by_twin: dict = {}
+        d_plus: dict = {}
+        d_minus: dict = {}
+        for row in rows_a:
+            self.assertEqual(row["domain"], "synthetic_temporal_multisession")
+            tpid = row.get("twin_pair_id")
+            if tpid:
+                by_twin.setdefault(tpid, {})[row["twin_role"]] = row
+            mpid = row.get("minimal_pair_id")
+            if mpid:
+                if row["minimal_pair_role"] == "d_plus":
+                    d_plus[mpid] = row
+                else:
+                    d_minus[mpid] = row
+
+            # Exact arithmetic verification on temporal & counting rows.
+            audit = row.get("audit") or {}
+            body = self._strip_leading_cites(row["answer"])
+            if row["family"] == "temporal_reasoning":
+                if row["subkind"].startswith("date_diff_days"):
+                    d1 = _dt.date.fromisoformat(audit["date_a"])
+                    d2 = _dt.date.fromisoformat(audit["date_b"])
+                    self.assertEqual(body, f"{abs((d1 - d2).days)} days")
+                elif row["subkind"].startswith("date_diff_weeks"):
+                    d1 = _dt.date.fromisoformat(audit["date_a"])
+                    d2 = _dt.date.fromisoformat(audit["date_b"])
+                    delta = abs((d1 - d2).days)
+                    self.assertEqual(delta % 7, 0)
+                    self.assertEqual(body, f"{delta // 7} weeks")
+                elif row["subkind"].startswith("days_ago"):
+                    cur = _dt.date.fromisoformat(audit["cur_date"])
+                    ev = _dt.date.fromisoformat(audit["ev_date"])
+                    self.assertEqual(body, f"{(cur - ev).days} days")
+            elif row["family"] == "multi_session_counting":
+                if row["subkind"] == "numeric_sum_aggregation":
+                    self.assertEqual(body, f"{sum(audit['values'])} {audit['unit']}")
+                elif "count" in audit:
+                    self.assertEqual(body, str(audit["count"]))
+
+        # Verify all algebraic twin families exist and satisfy exact invariance/flip rules.
+        n_slot_t0 = 0
+        n_date_t1 = 0
+        n_dup_t0 = 0
+        n_add_t1 = 0
+        n_spk_t1 = 0
+        for tpid, roles in by_twin.items():
+            base = roles.get("base")
+            if base is None:
+                continue
+            base_val = self._strip_leading_cites(base["answer"])
+            if "slot_reorder_t0" in roles:
+                n_slot_t0 += 1
+                t0 = roles["slot_reorder_t0"]
+                self.assertEqual(t0["query"], base["query"])
+                self.assertEqual(self._strip_leading_cites(t0["answer"]), base_val)
+                self.assertEqual(len(t0["chunks"]), len(base["chunks"]))
+                # Reversed order preserves exact session bodies modulo fresh [mem:ID] tags.
+                strip_id = lambda s: re.sub(r"^\[mem:\d+\]\s*", "", s)
+                self.assertEqual(
+                    [strip_id(c) for c in t0["chunks"]],
+                    [strip_id(c) for c in reversed(base["chunks"])],
+                )
+            if "date_swap_t1" in roles:
+                n_date_t1 += 1
+                t1 = roles["date_swap_t1"]
+                self.assertEqual(t1["query"], base["query"])
+                self.assertNotEqual(
+                    self._strip_leading_cites(t1["answer"]),
+                    base_val,
+                    f"date_swap_t1 must flip answer on {tpid}",
+                )
+            if "dup_mention_t0" in roles:
+                n_dup_t0 += 1
+                t0 = roles["dup_mention_t0"]
+                self.assertEqual(t0["query"], base["query"])
+                self.assertEqual(self._strip_leading_cites(t0["answer"]), base_val)
+                self.assertEqual(len(t0["chunks"]), len(base["chunks"]) + 1)
+            if "distinct_add_t1" in roles:
+                n_add_t1 += 1
+                t1 = roles["distinct_add_t1"]
+                self.assertEqual(t1["query"], base["query"])
+                self.assertEqual(int(self._strip_leading_cites(t1["answer"])), int(base_val) + 1)
+                self.assertEqual(len(t1["chunks"]), len(base["chunks"]) + 1)
+            if "speaker_flip_t1" in roles:
+                n_spk_t1 += 1
+                t1 = roles["speaker_flip_t1"]
+                self.assertEqual(t1["query"], base["query"])
+                self.assertNotEqual(self._strip_leading_cites(t1["answer"]), base_val)
+
+        self.assertGreater(n_slot_t0, 40)
+        self.assertGreater(n_date_t1, 40)
+        self.assertGreater(n_dup_t0, 20)
+        self.assertGreater(n_add_t1, 20)
+        self.assertGreater(n_spk_t1, 30)
+
+        # Verify knowledge_update out-of-order placement (newer dated session before older in buffer)
+        # AND both slot_reorder_t0 + date_swap_t1 twins.
+        ku_base = [r for r in rows_a if r["family"] == "knowledge_update" and r["subkind"] == "out_of_order_supersession"]
+        ku_swap = [r for r in rows_a if r["family"] == "knowledge_update" and r["subkind"] == "supersession_date_swap"]
+        self.assertGreater(len(ku_base), 25)
+        self.assertGreater(len(ku_swap), 25)
+        for kr in ku_base:
+            dates_in_order = [
+                re.search(r"Session \d+ \((\d{4}-\d{2}-\d{2})\):", ch).group(1)
+                for ch in kr["chunks"]
+            ]
+            idx_new = dates_in_order.index(kr["audit"]["new_date"])
+            idx_old = dates_in_order.index(kr["audit"]["old_date"])
+            self.assertLess(idx_new, idx_old, "out_of_order_supersession must place newer session earlier")
+
+        # P1-1 regression: neither session_num nor chunk_id rank may predict gold vs distractor!
+        gold_min_sess_frac = 0
+        gold_min_cid_frac = 0
+        n_checked_rank = 0
+        ku_win_sess2 = 0
+        for row in rows_a:
+            if row["is_abstain"]:
+                continue
+            req_set = set(row["required_chunk_ids"])
+            c_info = []
+            for ch in row["chunks"]:
+                m_ch = re.match(r"^\[mem:(\d+)\]\s+Session\s+(\d+)\s+\(", ch)
+                self.assertIsNotNone(m_ch)
+                c_info.append((int(m_ch.group(1)), int(m_ch.group(2))))
+            gold_cids = [cid for cid, _ in c_info if cid in req_set]
+            dist_cids = [cid for cid, _ in c_info if cid not in req_set]
+            gold_snums = [sn for cid, sn in c_info if cid in req_set]
+            dist_snums = [sn for cid, sn in c_info if cid not in req_set]
+            if dist_cids:
+                n_checked_rank += 1
+                if max(gold_snums) < min(dist_snums):
+                    gold_min_sess_frac += 1
+                if max(gold_cids) < min(dist_cids):
+                    gold_min_cid_frac += 1
+            if row["family"] == "knowledge_update" and gold_snums == [2]:
+                ku_win_sess2 += 1
+        self.assertGreater(n_checked_rank, 600)
+        # Under uniform random assignment, max(gold) < min(distractor) must be well below 0.35 (was 1.0!).
+        self.assertLess(gold_min_sess_frac / n_checked_rank, 0.35)
+        self.assertLess(gold_min_cid_frac / n_checked_rank, 0.35)
+        self.assertLess(ku_win_sess2, 15, "knowledge_update winner must not lock to Session 2")
+
+        # P1-2 regression: EVERY planned subkind, polarity, and template pool must be populated!
+        subkinds = {r["subkind"] for r in rows_a}
+        for required_sub in (
+            "date_diff_days",
+            "date_diff_weeks",
+            "before_after",
+            "before_after_date_swap",
+            "which_first",
+            "which_first_date_swap",
+            "chronological_most_recent",
+            "chronological_earliest",
+            "days_ago_current_date",
+            "days_ago_date_shift",
+            "numeric_sum_aggregation",
+            "speaker_attribution",
+            "speaker_attribution_flip",
+            "out_of_order_supersession",
+            "supersession_slot_reorder",
+            "supersession_date_swap",
+        ):
+            self.assertIn(required_sub, subkinds, f"missing subkind {required_sub!r}")
+        wf_bases = [r for r in rows_a if r["subkind"] in ("which_first", "before_after")]
+        wf_lt = sum(1 for r in wf_bases if r["audit"]["date_a"] < r["audit"]["date_b"])
+        wf_gt = sum(1 for r in wf_bases if r["audit"]["date_a"] > r["audit"]["date_b"])
+        self.assertGreater(wf_lt, 10)
+        self.assertGreater(wf_gt, 10)
+        seen_metrics = {
+            r["audit"]["activity"] for r in rows_a if r["subkind"] == "numeric_sum_aggregation"
+        }
+        self.assertEqual(seen_metrics, {m[0] for m in btm._COUNT_METRICS})
+        seen_spk_pairs = {
+            (r["audit"]["topic"], bool(r["audit"]["ask_user"]))
+            for r in rows_a
+            if r["subkind"] == "speaker_attribution"
+        }
+        self.assertEqual(len({t for t, _ in seen_spk_pairs}), len(btm._SPEAKER_PAIRS))
+        self.assertEqual({u for _, u in seen_spk_pairs}, {True, False})
+        seen_pref_topics = {
+            r["audit"]["topic"] for r in rows_a if r["subkind"].startswith("preference_evolution_")
+        }
+        self.assertEqual(seen_pref_topics, {s["topic"] for s in btm._PREFERENCE_SCENARIOS})
+
+        # Verify 1:1 (D+, D-) minimal evidence-deletion pairing across all 4 parent families,
+        # including P1-3 zero leakage in distinct_add_t1 D- rows!
+        self.assertEqual(len(d_plus), 250)
+        self.assertEqual(set(d_plus.keys()), set(d_minus.keys()))
+        parent_fams = set()
+        for mpid, dp in d_plus.items():
+            dm = d_minus[mpid]
+            parent_fams.add(dp["family"])
+            self.assertFalse(dp["is_abstain"])
+            self.assertTrue(dm["is_abstain"])
+            self.assertEqual(dm["answer"], btm.ABSTAIN_GOLD_TEXT)
+            self.assertEqual(dm["required_chunk_ids"], [])
+            self.assertEqual(dp["query"], dm["query"])
+            self.assertEqual(len(dp["chunks"]), len(dm["chunks"]))
+            diffs = [i for i, (a, b) in enumerate(zip(dp["chunks"], dm["chunks"])) if a != b]
+            self.assertEqual(len(diffs), 1, f"{mpid} must differ in exactly 1 chunk")
+            self.assertLess(len(dm["chunks"][diffs[0]]), len(dp["chunks"][diffs[0]]))
+            if dp["twin_role"] == "distinct_add_t1":
+                dm_low = dm["doc_txt"].lower()
+                self.assertNotIn("new addition", dm_low)
+                self.assertNotIn("new for me", dm_low)
+                self.assertNotIn("another ", dm_low)
+        self.assertEqual(
+            parent_fams,
+            {"temporal_reasoning", "multi_session_counting", "speaker_preference", "knowledge_update"},
+        )
+
+    def test_zero_leakage_and_full_stage1_and_dpo_loader_compatibility(self):
+        import gzip as _gz
+        import random as _rnd
+        from typing import Mapping as _Mapping
+        import build_temporal_multisession_sft as btm
+        import memory_protocol as mp
+        import run_onpolicy_boundary_dpo as dpo
+
+        ns = TestHotfix756PureStdlib._load_lora_helpers(
+            {
+                "_CONCISE_PREAMBLE_PATTERNS",
+                "_MEM_CITE_ID_RE",
+                "_MEM_TAG_RE",
+                "_MEM_LINE_ATTR_OPEN_RE",
+                "_MEM_LINE_CLOSE_RE",
+                "_MEM_FENCE_RE",
+                "_STRICT_ABSTAIN_ANSWER_RE",
+                "_NORM_HDR_RE",
+                "CONTROL_SPAN_RE",
+                "MEM_RESULT_OP_RE",
+            },
+            {
+                "canonicalize_concise_answer_target",
+                "_preserve_w20_example_metadata",
+                "_extract_from_sft_row",
+                "build_mongrel_kv_sft_examples",
+                "_split_mem_result_blocks",
+                "_extract_complete_mem_block_ids",
+                "_collect_required_doc_ids",
+                "_all_cited_ids_retained",
+                "_build_clean_support_only_doc",
+                "_normalize_mem_block_headers_to_eval_schema",
+                "_is_abstention_example",
+                "_strip_control_spans",
+            },
+        )
+
+        def _iter_jsonl(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                for ln in fh:
+                    if ln.strip():
+                        yield json.loads(ln)
+
+        ns.update(
+            {
+                "random": _rnd,
+                "json": json,
+                "gzip": _gz,
+                "Path": Path,
+                "re": re,
+                "Mapping": _Mapping,
+                "iter_jsonl": _iter_jsonl,
+                "find_mem_result_char_spans": mp.find_mem_result_char_spans,
+                "ABSTAIN_ANSWER": dpo.CANONICAL_ABSTENTION_TEXT,
+            }
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            out_path = Path(td) / "synthetic_tms.jsonl"
+            disjoint_eval = Path(td) / "disjoint_eval.jsonl"
+            disjoint_eval.write_text(
+                json.dumps({"question": "What is the capital of Antarctica in 1899?"}) + "\n",
+                encoding="utf-8",
+            )
+            rc = btm.main(
+                [
+                    "--out",
+                    str(out_path),
+                    "--n-rows",
+                    "200",
+                    "--seed",
+                    "20261226",
+                    "--eval-exclude",
+                    str(disjoint_eval),
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            # Leakage guard in run_onpolicy_boundary_dpo passes cleanly.
+            dpo.assert_disjoint_train_jsonl_rows(str(out_path))
+
+            # Eval-exclusion guard fails closed when an eval file shares a generated query.
+            rows = [json.loads(ln) for ln in out_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(rows), 200)
+            colliding_eval = Path(td) / "colliding_eval.json"
+            colliding_eval.write_text(
+                json.dumps([{"question": rows[0]["query"]}]),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "collided with held-out eval question"):
+                btm.generate_temporal_multisession_rows(
+                    n_rows=200, seed=20261226, eval_exclude_paths=[colliding_eval]
+                )
+
+            # Both Stage-1 (--train-data AND --extra-sft-data) load 100% of rows cleanly.
+            loaded_sft = ns["build_mongrel_kv_sft_examples"](sft_paths=[out_path], seed=7)
+            loaded_extra = ns["build_mongrel_kv_sft_examples"](sft_paths=[], extra_sft_paths=[out_path], seed=7)
+            self.assertEqual(len(loaded_sft), 200)
+            self.assertEqual(len(loaded_extra), 200)
+
+            n_abs = 0
+            for ex in loaded_sft:
+                is_abs = ns["_is_abstention_example"](ex)
+                n_abs += int(is_abs)
+                blocks = ns["_split_mem_result_blocks"](ex["doc_txt"])
+                self.assertGreaterEqual(len(blocks), 3)
+                req = sorted(
+                    ns["_collect_required_doc_ids"](ex["answer"], bridge_doc_ids=ex.get("bridge_doc_ids"))
+                )
+                self.assertTrue(
+                    ns["_all_cited_ids_retained"](ex["doc_txt"], ex["answer"], required_doc_ids=req)
+                )
+                norm_doc = ns["_normalize_mem_block_headers_to_eval_schema"](ex["doc_txt"])
+                self.assertEqual(len(ns["_split_mem_result_blocks"](norm_doc)), len(blocks))
+                if not is_abs:
+                    clean_doc, n_rem = ns["_build_clean_support_only_doc"](ex["doc_txt"], req)
+                    self.assertIsNotNone(clean_doc)
+                    self.assertGreaterEqual(n_rem, 1)
+                self.assertTrue(
+                    dpo.is_eligible_boundary_mining_example(
+                        ex["answer"], is_abstain=is_abs, max_gold_words=24
+                    ),
+                    ex["answer"],
+                )
+            self.assertEqual(n_abs, 50)
+            sel, stats = dpo.select_boundary_mining_examples(
+                loaded_sft,
+                is_abstain_fn=ns["_is_abstention_example"],
+                mine_examples=120,
+                max_gold_words=24,
+            )
+            self.assertEqual(len(sel), 120)
+            self.assertEqual(stats["skipped_long_or_prose"], 0)
+            self.assertEqual(stats["tier0_abstain"], 50)
+            self.assertEqual(stats["tier1_short_qa"], 150)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
