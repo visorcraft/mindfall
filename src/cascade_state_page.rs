@@ -389,8 +389,44 @@ impl CascadeStatePage {
         let conv_el = header.conv_elements()?;
         let ssm_el = header.ssm_elements()?;
         let tensor_bytes = header.attn_tensor_bytes(envelope.n_pos)?;
+        // P1-11: Validate exact aggregate payload size BEFORE allocating layer vectors so a
+        // crafted header declaring huge `n_mamba`/`n_attn` can never trigger an OOM panic.
+        let mamba_layer_bytes = checked_byte_len(
+            &[
+                (conv_el as u64).checked_add(ssm_el as u64).ok_or_else(|| {
+                    MindfallError::Validation("CHSP mamba layer element count overflow".into())
+                })?,
+                4,
+            ],
+            "CHSP mamba layer bytes",
+        )?;
+        let total_mamba_bytes = checked_byte_len(
+            &[header.n_mamba as u64, mamba_layer_bytes as u64],
+            "CHSP total mamba payload bytes",
+        )?;
+        let total_attn_bytes = checked_byte_len(
+            &[header.n_attn as u64, 2, tensor_bytes as u64],
+            "CHSP total attention payload bytes",
+        )?;
+        let last_hidden_bytes =
+            checked_byte_len(&[header.hidden as u64, 4], "CHSP last_hidden bytes")?;
+        let expected_payload_bytes = total_mamba_bytes
+            .checked_add(total_attn_bytes)
+            .and_then(|v| v.checked_add(last_hidden_bytes))
+            .ok_or_else(|| MindfallError::Validation("CHSP total payload size overflow".into()))?;
+        if expected_payload_bytes != payload_bytes.len() {
+            return Err(MindfallError::Validation(format!(
+                "CHSP payload length {} does not match header geometry ({expected_payload_bytes} bytes expected)",
+                payload_bytes.len()
+            )));
+        }
         let mut r = HybridReader::new(payload_bytes);
-        let mut mamba_layers = Vec::with_capacity(header.n_mamba as usize);
+        let mut mamba_layers = Vec::new();
+        mamba_layers
+            .try_reserve_exact(header.n_mamba as usize)
+            .map_err(|e| {
+                MindfallError::Validation(format!("CHSP mamba layer allocation failed: {e}"))
+            })?;
         for idx in 0..header.n_mamba {
             let conv_state = r.f32_vec(conv_el, &format!("CHSP mamba layer {idx} conv"))?;
             let ssm_state = r.f32_vec(ssm_el, &format!("CHSP mamba layer {idx} ssm"))?;
@@ -399,7 +435,12 @@ impl CascadeStatePage {
                 ssm_state,
             });
         }
-        let mut attn_layers = Vec::with_capacity(header.n_attn as usize);
+        let mut attn_layers = Vec::new();
+        attn_layers
+            .try_reserve_exact(header.n_attn as usize)
+            .map_err(|e| {
+                MindfallError::Validation(format!("CHSP attention layer allocation failed: {e}"))
+            })?;
         for idx in 0..header.n_attn {
             let k_bytes = r
                 .take(tensor_bytes, &format!("CHSP attention layer {idx} K"))?
@@ -575,5 +616,28 @@ mod tests {
         let mut bytes = p.encode().expect("encode");
         bytes[8..12].copy_from_slice(&(MAX_HYBRID_PAGE_BYTES as u32).to_le_bytes());
         assert!(CascadeStatePage::decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn cascade_state_page_rejects_crafted_huge_layer_counts_before_alloc() {
+        // P1-11: Crafted CHSP header declaring 100k mamba/attn layers in a 64B payload
+        // must fail cleanly on exact payload-geometry check BEFORE any Vec allocation!
+        let mut hdr = header(CascadeKvType::F16, 64);
+        hdr.n_mamba = 100_000;
+        hdr.n_attn = 100_000;
+        let mut fam_hdr = Vec::new();
+        hdr.encode_into(&mut fam_hdr)
+            .expect("encode crafted header");
+        let mut env = HybridEnvelope::new(HybridFamily::Cascade, 4, 16, fp(1), fp(2), fp(0), fp(3));
+        env.header_bytes = (HYBRID_ENVELOPE_BYTES + fam_hdr.len()) as u32;
+        env.payload_bytes = 64;
+        let mut crafted = Vec::new();
+        env.encode_into(&mut crafted).expect("encode env");
+        crafted.extend_from_slice(&fam_hdr);
+        crafted.extend_from_slice(&[0u8; 64]);
+        let err = CascadeStatePage::decode(&crafted).expect_err(
+            "crafted CHSP header declaring 100k layers in 64B payload must fail closed",
+        );
+        assert!(err.to_string().contains("payload length"), "{err}");
     }
 }

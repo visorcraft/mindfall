@@ -191,6 +191,14 @@ pub trait LlamaBackend: Send {
     }
     /// Optional per-turn override for `max_tokens` per generation step (used by `--serve`).
     fn set_max_tokens_per_step(&mut self, _max_tokens: Option<usize>) {}
+    /// Raw per-turn `max_tokens` override currently installed (None if unset), used to save/restore cleanly.
+    fn raw_max_tokens_per_step_override(&self) -> Option<usize> {
+        None
+    }
+    /// Active per-step `max_tokens` cap installed on the backend (request override if set).
+    fn effective_max_tokens_per_step(&self) -> Option<usize> {
+        None
+    }
     /// Optional effective model context window (tokens) used for aggregate `<mem_result>` budgeting.
     fn effective_context_window(&self) -> Option<usize> {
         None
@@ -2568,6 +2576,15 @@ impl LlamaBackend for TriPiBackend {
         self.turn_max_tokens_override = max_tokens;
     }
 
+    fn raw_max_tokens_per_step_override(&self) -> Option<usize> {
+        self.turn_max_tokens_override
+    }
+
+    fn effective_max_tokens_per_step(&self) -> Option<usize> {
+        self.turn_max_tokens_override
+            .or(Some(self.config.max_tokens_per_step))
+    }
+
     fn effective_context_window(&self) -> Option<usize> {
         self.config
             .effective_context_window
@@ -4071,6 +4088,26 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let mut running_tokens = 0u32;
         let mut running_decoded_bytes = 0usize;
         let mut running_ws_bytes = 0usize;
+        // P1-4: Temporarily pin every selected superpage source in `working_set` throughout
+        // candidate admission and composition so candidate #2+ can never evict candidate #1
+        // even when pre-existing hotter/pinned unrelated entries occupy the working set.
+        struct SelectedPinGuard {
+            session: Arc<std::sync::Mutex<crate::memory_page::MongrelKvPageSession>>,
+            pinned_keys: Vec<String>,
+        }
+        impl Drop for SelectedPinGuard {
+            fn drop(&mut self) {
+                if !self.pinned_keys.is_empty() {
+                    if let Ok(mut sess) = self.session.lock() {
+                        sess.unpin_working_set_keys(&self.pinned_keys);
+                    }
+                }
+            }
+        }
+        let mut pin_guard = SelectedPinGuard {
+            session: Arc::clone(session_arc),
+            pinned_keys: Vec::new(),
+        };
         let (session_decoded_cap, session_ws_budget) = {
             let sess = session_arc
                 .lock()
@@ -4309,6 +4346,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                 running_decoded_bytes =
                                     running_decoded_bytes.saturating_add(cand_est_decoded_bytes);
                                 running_ws_bytes = running_ws_bytes.saturating_add(cand_blob_bytes);
+                                if let Ok(mut sess) = session_arc.lock() {
+                                    if let Ok(keys) = sess.pin_prepared_page(&page) {
+                                        pin_guard.pinned_keys.extend(keys);
+                                    }
+                                }
                                 selected_memory_ids.insert(page.memory_id());
                                 selected.push(page);
                             } else {
@@ -4341,6 +4383,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                 running_tokens = page.n_tokens;
                                 running_decoded_bytes = cand_est_decoded_bytes;
                                 running_ws_bytes = cand_blob_bytes;
+                                if let Ok(mut sess) = session_arc.lock() {
+                                    if let Ok(keys) = sess.pin_prepared_page(&page) {
+                                        pin_guard.pinned_keys.extend(keys);
+                                    }
+                                }
                                 selected_memory_ids.insert(page.memory_id());
                                 selected.push(page);
                             }
@@ -4351,6 +4398,13 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             }
                         }
                     }
+                }
+                Err(MindfallError::Protocol(msg))
+                    if !selected.is_empty() && msg.contains("pinned") =>
+                {
+                    // Candidate #2+ could not fit alongside pinned selected sources + pre-existing
+                    // pinned residents; skip it cleanly while keeping selected sources intact.
+                    continue;
                 }
                 Err(e) => {
                     if first_err.is_none() {
@@ -7855,6 +7909,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     "page {page_ref} is not a '{}' hybrid-state page",
                     family.as_str()
                 ))
+            } else if manifest.principal_scope.0 != self.config.tenant_id {
+                Some(format!(
+                    "page {page_ref} manifest principal tenant {} != serving tenant {}",
+                    manifest.principal_scope.0, self.config.tenant_id
+                ))
             } else if manifest.policy_generation < policy_floor {
                 Some(format!(
                     "page {page_ref} policy_generation {} is below the enforced floor {policy_floor}",
@@ -7934,6 +7993,33 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         snapshot: mongreldb_core::Snapshot,
         frozen_read_ts: i64,
     ) -> Result<()> {
+        let authorized_repos: HashSet<i64> = match self.config.allowed_repos.as_ref() {
+            Some(set) => set.clone(),
+            None => HashSet::from([self.config.default_repo_id]),
+        };
+        // P1-3: Enforce the authenticated manifest principal_scope against the serving principal
+        // BEFORE checking rows or restoring state onto the backend.
+        let (manifest_tenant, manifest_repo) = selection.manifest.principal_scope;
+        if manifest_tenant != self.config.tenant_id {
+            return Err(MindfallError::Authorization(format!(
+                "composite page {} manifest principal tenant {} != serving tenant {}",
+                selection.page_ref, manifest_tenant, self.config.tenant_id
+            )));
+        }
+        if !authorized_repos.contains(&manifest_repo) {
+            return Err(MindfallError::Authorization(format!(
+                "composite page {} manifest principal repo {} is not authorized for this turn",
+                selection.page_ref, manifest_repo
+            )));
+        }
+        if let Some(first_rev) = selection.manifest.ordered_revisions.first() {
+            if manifest_repo != first_rev.repo_id {
+                return Err(MindfallError::Authorization(format!(
+                    "composite page {} manifest principal repo {} != first ordered revision repo {}",
+                    selection.page_ref, manifest_repo, first_rev.repo_id
+                )));
+            }
+        }
         let receipts = self
             .store
             .pending_kv_invalidation_receipts(self.config.tenant_id)?;
@@ -7971,10 +8057,6 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 pending_invalidation: receipts.iter().any(|&(_, mid)| mid == rec.id),
             });
         }
-        let authorized_repos: HashSet<i64> = match self.config.allowed_repos.as_ref() {
-            Some(set) => set.clone(),
-            None => HashSet::from([self.config.default_repo_id]),
-        };
         crate::memory_page::authorize_composite_revisions(
             &selection.manifest,
             &rows,
@@ -7990,8 +8072,14 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
     /// Falls back to the Approach 1 text path when no page matches, when the hybrid cache is
     /// full (HTTP 507), or when the server rejects the restore request before generation.
     pub fn run_turn_with_hybrid_state(&mut self, question: &str) -> Result<RuntimeTurnOutput> {
-        let res = self.run_turn_with_hybrid_state_inner(question);
-        // Always clear on EVERY exit path (success and error).
+        // P1-3: Save and unconditionally restore the backend's raw `turn_max_tokens_override`
+        // across hybrid turns so a non-`--serve` caller (`--repl` / direct Rust) never inherits
+        // a lingering cumulative turn cap on subsequent multi-step `<mem_query>` turns.
+        let prev_max_tokens_override = self.backend.raw_max_tokens_per_step_override();
+        let res = self.run_turn_with_hybrid_state_inner(question, prev_max_tokens_override);
+        // Always restore override and clear hybrid state on EVERY exit path (success and error).
+        self.backend
+            .set_max_tokens_per_step(prev_max_tokens_override);
         self.backend.clear_hybrid_state();
         res
     }
@@ -8023,7 +8111,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         }
     }
 
-    fn run_turn_with_hybrid_state_inner(&mut self, question: &str) -> Result<RuntimeTurnOutput> {
+    fn run_turn_with_hybrid_state_inner(
+        &mut self,
+        question: &str,
+        prev_max_tokens_override: Option<usize>,
+    ) -> Result<RuntimeTurnOutput> {
         let family = self.hybrid_turn_family()?;
         let Some(page_store) = self.kv_page_store.clone() else {
             return Err(MindfallError::Validation(
@@ -8101,22 +8193,28 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         self.backend.set_tenant_id(tenant.clone());
         self.backend
             .stage_hybrid_restore(&tenant, packed.messages.clone())?;
-        self.backend
-            .set_max_tokens_per_step(Some(self.config.max_tokens));
+        // P1-8: Preserve any per-request `--serve` / backend `max_tokens` cap instead of
+        // overwriting it with `self.config.max_tokens` (16_384 default).
+        let eff_max_tokens = self
+            .backend
+            .effective_max_tokens_per_step()
+            .map(|b| b.min(self.config.max_tokens))
+            .unwrap_or(self.config.max_tokens);
+        self.backend.set_max_tokens_per_step(Some(eff_max_tokens));
         self.backend.begin_hybrid_generation()?;
 
         let mut answer = String::new();
-        let mut tokens_generated = 0usize;
+        let mut sampled_steps = 0usize;
         let mut failure: Option<MindfallError> = None;
         loop {
-            if tokens_generated >= self.config.max_tokens {
+            if sampled_steps >= self.config.max_tokens {
                 break;
             }
             match self.backend.sample_next_token() {
                 Ok(Some(token)) => {
                     let piece = self.backend.detokenize(token)?;
                     answer.push_str(&piece);
-                    tokens_generated += 1;
+                    sampled_steps += 1;
                     if answer.contains("<mem_query") {
                         failure = Some(MindfallError::Validation(
                             "model emitted <mem_query> during a hybrid-state turn: failing closed"
@@ -8133,12 +8231,20 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             }
         }
         if failure.is_some() && self.backend.hybrid_restore_fallback_occurred() {
+            self.backend
+                .set_max_tokens_per_step(prev_max_tokens_override);
             self.backend.clear_hybrid_state();
             return self.run_turn_with_kv_page_and_hints(question, None, None, None);
         }
         if let Some(e) = failure {
             return Err(e);
         }
+        // Prefer authoritative server completion token count over char-stream steps when available.
+        let tokens_generated = self
+            .backend
+            .last_usage()
+            .map(|(_, completion)| completion)
+            .unwrap_or(sampled_steps);
 
         Ok(RuntimeTurnOutput {
             full_transcript: answer.clone(),

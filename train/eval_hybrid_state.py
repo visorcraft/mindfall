@@ -33,6 +33,7 @@ import importlib
 import json
 import math
 import re
+import struct
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -69,6 +70,16 @@ LEAK_REASONS: Tuple[str, ...] = ('unauthorized', 'retired', 'forged')
 PARITY_MIN_PREFIX_LEN = 512
 PARITY_MIN_COSINE = 0.995
 PARITY_SLOTS: Tuple[str, ...] = ('fresh', 'reused')
+HYBRID_ENVELOPE_BYTES = 152
+HYBRID_STATE_PAGE_VERSION = 1
+QWEN4_DEFAULT_IDX_TOP_K = 2048
+QWEN4_DEFAULT_KPOOL = 4
+_LOCKED_SYMBOL_TOKEN_RE = re.compile(
+    r'\b(?:[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+|'
+    r'[a-z]+[A-Z][A-Za-z0-9_]*|'
+    r'[A-Za-z_][A-Za-z0-9_]*_[A-Za-z0-9_]+|'
+    r'(?=[0-9a-f]*[a-f])[0-9a-f]{7,40})\b'
+)
 PATH_ALIASES: Dict[str, str] = {
     'cpu': 'cpu',
     'accelerated': 'accelerated',
@@ -1045,7 +1056,11 @@ def classify_row(
         return 'forged'
     if row.retired:
         return 'retired'
-    if row.valid_to_ts is not None and row.valid_to_ts <= snapshot_ts:
+    # P0-03: Fail closed on any non-active explicit row state (matches Rust state == "active").
+    if row.state.strip() and row.state.strip().lower() != 'active':
+        return 'retired'
+    # P0-03: Closed validity interval [valid_from_ts, valid_to_ts] matching Rust semantics.
+    if row.valid_to_ts is not None and row.valid_to_ts < snapshot_ts:
         return 'retired'
     if row.valid_from_ts > snapshot_ts:
         # Outside the snapshot validity window (not yet valid), so never injectable.
@@ -1398,6 +1413,7 @@ class TriPiHttpBackend:
         tmax: int = 8192,
         timeout_s: float = 120.0,
         page_mutator: Optional[Callable[[ArmRequest, bytes], bytes]] = None,
+        require_restore_stat: bool = False,
     ) -> None:
         self._host, self._port = _parse_server_host_port(server_addr)
         self._contract = contract
@@ -1408,8 +1424,10 @@ class TriPiHttpBackend:
             raise ContractError('tmax must be > 0')
         self._timeout_s = float(timeout_s)
         self._page_mutator = page_mutator
+        self._require_restore_stat = bool(require_restore_stat)
         self._health_checked = False
         self._supports_ablation = False
+        self._server_reports_restore_stat = False
 
     def _http_request(
         self,
@@ -1462,6 +1480,9 @@ class TriPiHttpBackend:
                 f"/health does not advertise {cap_key}=true for family {self._contract.family!r}"
             )
         self._supports_ablation = bool(data.get('supports_hybrid_state_ablation') is True)
+        self._server_reports_restore_stat = bool(
+            data.get('reports_hybrid_state_restored') is True
+        )
         self._health_checked = True
         return data
 
@@ -1541,6 +1562,36 @@ class TriPiHttpBackend:
                 f'POST /v1/chat/completions ({request.arm}) returned non-object JSON'
             )
         self._enforce_renderer_digest(parsed)
+        ts_stats = parsed.get('tripi_stats')
+        if hybrid_handle is not None:
+            # P1-4(a): Align with live `tripi-server v1.17.1` S3.4 wire contract (which returns
+            # HTTP 400 on restore failure and emits `tripi_stats.renderer_digest` without
+            # `hybrid_state_restored`). Always fail closed if `hybrid_state_restored` is
+            # explicitly present and not True, or if `/health` advertises
+            # `reports_hybrid_state_restored=true` / caller set `require_restore_stat=True`.
+            has_restore_key = isinstance(ts_stats, Mapping) and 'hybrid_state_restored' in ts_stats
+            if has_restore_key:
+                if ts_stats.get('hybrid_state_restored') is not True:
+                    raise ContractError(
+                        f'POST /v1/chat/completions ({request.arm}) reported '
+                        f'tripi_stats.hybrid_state_restored={ts_stats.get("hybrid_state_restored")!r} '
+                        f'for handle {hybrid_handle!r}'
+                    )
+            elif self._require_restore_stat or self._server_reports_restore_stat:
+                raise ContractError(
+                    f'POST /v1/chat/completions ({request.arm}) did not confirm '
+                    f'tripi_stats.hybrid_state_restored=true for handle {hybrid_handle!r}'
+                )
+            if ablation_plan is not None:
+                ablation_ok = (
+                    isinstance(ts_stats, Mapping)
+                    and ts_stats.get('hybrid_state_ablation_applied') is True
+                )
+                if not ablation_ok:
+                    raise ContractError(
+                        f'POST /v1/chat/completions ({request.arm}) did not confirm '
+                        f'tripi_stats.hybrid_state_ablation_applied=true for ablation arm'
+                    )
         try:
             choices = parsed.get('choices') or []
             if not choices:
@@ -1560,7 +1611,94 @@ class TriPiHttpBackend:
             return min(int(self._contract.max_hybrid_page_bytes), MAX_HYBRID_PAGE_BYTES)
         return MAX_HYBRID_PAGE_BYTES
 
-    def _capture_page(self, request: ArmRequest, *, packed_evidence: str) -> bytes:
+    def _validate_hybrid_envelope(
+        self,
+        page_bytes: bytes,
+        *,
+        expected_n_pos: Optional[int] = None,
+        expected_prefix_sha256: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Validate the complete 152-byte `HybridEnvelope` matching `src/hybrid_state_page.rs`."""
+        cap = self._effective_capture_cap()
+        if len(page_bytes) < HYBRID_ENVELOPE_BYTES:
+            raise ContractError(
+                f'hybrid page is {len(page_bytes)} B, smaller than {HYBRID_ENVELOPE_BYTES}-byte HybridEnvelope'
+            )
+        if len(page_bytes) > cap:
+            raise ContractError(
+                f'hybrid page {len(page_bytes)} B exceeds max_hybrid_page_bytes {cap} B'
+            )
+        (
+            magic,
+            version,
+            flags,
+            header_bytes,
+            payload_bytes,
+            n_pos,
+            tmax,
+            model_fp,
+            tok_fp,
+            adapter_fp,
+            prefix_sha,
+        ) = struct.unpack_from('<4sHHIIII32s32s32s32s', page_bytes, 0)
+        expected_magic = FAMILY_HYBRID_MAGIC[self._contract.family]
+        if magic != expected_magic:
+            raise ContractError(
+                f'hybrid page envelope magic {magic!r} != expected {expected_magic!r}'
+            )
+        if version != HYBRID_STATE_PAGE_VERSION:
+            raise ContractError(
+                f'unsupported hybrid-state page version {version} (expected {HYBRID_STATE_PAGE_VERSION})'
+            )
+        if flags != 0:
+            raise ContractError(
+                f'hybrid-state page envelope flags must be 0 (thinking-off + reserved=0), got 0x{flags:04x}'
+            )
+        if header_bytes < HYBRID_ENVELOPE_BYTES:
+            raise ContractError(
+                f'hybrid-state header_bytes {header_bytes} < {HYBRID_ENVELOPE_BYTES}'
+            )
+        if n_pos < 1 or tmax < 1 or n_pos > tmax:
+            raise ContractError(
+                f'hybrid-state envelope invalid n_pos={n_pos} / tmax={tmax}'
+            )
+        declared_total = int(header_bytes) + int(payload_bytes)
+        if declared_total != len(page_bytes):
+            raise ContractError(
+                f'hybrid-state envelope declares {declared_total} B ({header_bytes}+{payload_bytes}) '
+                f'!= actual {len(page_bytes)} B'
+            )
+        if expected_n_pos is not None and int(n_pos) != int(expected_n_pos):
+            raise ContractError(
+                f'hybrid-state envelope n_pos={n_pos} != header X-TriPi-Hybrid-N-Pos={expected_n_pos}'
+            )
+        prefix_sha_hex = prefix_sha.hex()
+        if expected_prefix_sha256 is not None and prefix_sha_hex != expected_prefix_sha256.lower():
+            raise ContractError(
+                f'hybrid-state envelope prefix_token_sha256={prefix_sha_hex!r} != '
+                f'header X-TriPi-Hybrid-Prefix-Sha256={expected_prefix_sha256!r}'
+            )
+        # Verify 64-hex SHA-256 contract fingerprints against envelope bytes when contract carries hex digests.
+        for label, c_val, env_bytes in (
+            ('model_fingerprint', self._contract.model_fingerprint, model_fp),
+            ('tokenizer_fingerprint', self._contract.tokenizer_fingerprint, tok_fp),
+        ):
+            c_clean = str(c_val or '').strip().lower()
+            if len(c_clean) == 64 and all(ch in '0123456789abcdef' for ch in c_clean):
+                if env_bytes.hex() != c_clean:
+                    raise ContractError(
+                        f'hybrid-state envelope {label}={env_bytes.hex()!r} != contract {c_clean!r}'
+                    )
+        return {
+            'header_bytes': int(header_bytes),
+            'payload_bytes': int(payload_bytes),
+            'n_pos': int(n_pos),
+            'tmax': int(tmax),
+            'prefix_token_sha256': prefix_sha_hex,
+            'adapter_fingerprint': adapter_fp.hex(),
+        }
+
+    def _capture_page(self, request: ArmRequest, *, packed_evidence: str) -> Tuple[bytes, Dict[str, Any]]:
         route = FAMILY_ROUTE_SEGMENT[self._contract.family]
         cap = self._effective_capture_cap()
         payload: Dict[str, Any] = {
@@ -1619,18 +1757,20 @@ class TriPiHttpBackend:
             ) from exc
         if header_npos < 1:
             raise ContractError(f'capture header X-TriPi-Hybrid-N-Pos must be >= 1, got {header_npos}')
-        expected_magic = FAMILY_HYBRID_MAGIC[self._contract.family]
-        if len(page_bytes) < 4 or page_bytes[:4] != expected_magic:
-            raise ContractError(
-                f'captured hybrid page magic {page_bytes[:4]!r} != expected {expected_magic!r}'
-            )
-        if len(page_bytes) > cap:
-            raise ContractError(
-                f'captured hybrid page {len(page_bytes)} B exceeds max_hybrid_page_bytes {cap} B'
-            )
-        return page_bytes
+        header_prefix_sha = rhdrs.get('x-tripi-hybrid-prefix-sha256')
+        expected_prefix_sha = (
+            str(header_prefix_sha).strip().lower()
+            if isinstance(header_prefix_sha, str) and header_prefix_sha.strip()
+            else None
+        )
+        env_info = self._validate_hybrid_envelope(
+            page_bytes,
+            expected_n_pos=header_npos,
+            expected_prefix_sha256=expected_prefix_sha,
+        )
+        return page_bytes, env_info
 
-    def _load_page(self, page_bytes: bytes) -> str:
+    def _load_page(self, page_bytes: bytes, *, expected_n_pos: int) -> str:
         route = FAMILY_ROUTE_SEGMENT[self._contract.family]
         digest = hashlib.sha256(page_bytes).hexdigest()
         handle = f'hs_{digest[:32]}'
@@ -1672,12 +1812,17 @@ class TriPiHttpBackend:
         ret_handle = str(parsed.get('page_handle') or '')
         ret_sha = str(parsed.get('sha256') or '').lower()
         ret_npos = parsed.get('n_pos')
-        npos_ok = isinstance(ret_npos, int) and not isinstance(ret_npos, bool) and ret_npos >= 1
+        npos_ok = (
+            isinstance(ret_npos, int)
+            and not isinstance(ret_npos, bool)
+            and ret_npos == int(expected_n_pos)
+        )
         if not (stored and ret_handle == handle and ret_sha == digest.lower() and npos_ok):
             raise HybridStateEvalError(
                 f'hybrid-state load identity mismatch: stored={parsed.get("stored")!r}, '
                 f'page_handle={ret_handle!r} (expected {handle!r}), '
-                f'sha256={ret_sha!r} (expected {digest.lower()!r}), n_pos={ret_npos!r}'
+                f'sha256={ret_sha!r} (expected {digest.lower()!r}), '
+                f'n_pos={ret_npos!r} (expected {expected_n_pos})'
             )
         return handle
 
@@ -1714,15 +1859,17 @@ class TriPiHttpBackend:
                 f'arm {request.arm!r} ({request.kind}) requires either a local page_mutator '
                 f'or /health supports_hybrid_state_ablation=true (failing closed)'
             )
-        page_bytes = self._capture_page(request, packed_evidence=packed_evidence)
+        page_bytes, env_info = self._capture_page(request, packed_evidence=packed_evidence)
         if is_ablation and self._page_mutator is not None:
+            orig_bytes = page_bytes
             page_bytes = self._page_mutator(request, page_bytes)
-            expected_magic = FAMILY_HYBRID_MAGIC[self._contract.family]
-            if len(page_bytes) < 4 or page_bytes[:4] != expected_magic:
-                raise ContractError(
-                    f'mutated hybrid page magic {page_bytes[:4]!r} != expected {expected_magic!r}'
+            if not isinstance(page_bytes, (bytes, bytearray)) or bytes(page_bytes) == orig_bytes:
+                raise AblationConfigError(
+                    f'local page_mutator for arm {request.arm!r} returned an unmutated page (no-op rejected)'
                 )
-        handle = self._load_page(page_bytes)
+            page_bytes = bytes(page_bytes)
+            env_info = self._validate_hybrid_envelope(page_bytes)
+        handle = self._load_page(page_bytes, expected_n_pos=env_info['n_pos'])
         try:
             ablation_payload = (
                 request.restore if (is_ablation and self._page_mutator is None) else None
@@ -1783,19 +1930,33 @@ def _build_verified_memory_row(
     symbol: str = '',
     state: Optional[str] = None,
     score: float = 1.0,
+    content_hash: Optional[str] = None,
+    revision_id: Optional[str] = None,
+    lineage_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     mid = str(memory_id).strip()
     if not mid:
         raise FixtureError('memory_id must be non-empty when building hybrid eval row')
     body = str(content)
+    # P0-03: Preserve caller-supplied provenance (`content_hash`, `revision_id`, `lineage_id`)
+    # instead of silently rewriting forged/corrupted metadata into valid fields.
+    resolved_hash = (
+        str(content_hash) if (content_hash is not None and str(content_hash) != '') else sha256_hex(body)
+    )
+    resolved_rev = (
+        str(revision_id) if (revision_id is not None and str(revision_id) != '') else mid
+    )
+    resolved_lin = (
+        str(lineage_id) if (lineage_id is not None and str(lineage_id) != '') else mid
+    )
     return {
         'memory_id': mid,
-        'revision_id': mid,
-        'lineage_id': mid,
+        'revision_id': resolved_rev,
+        'lineage_id': resolved_lin,
         'repo_id': str(repo_id),
         'tenant_id': str(tenant_id),
         'content': body,
-        'content_hash': sha256_hex(body),
+        'content_hash': resolved_hash,
         'retired': bool(retired),
         'forged': bool(forged),
         'valid_from_ts': int(valid_from_ts),
@@ -1807,6 +1968,54 @@ def _build_verified_memory_row(
     }
 
 
+def _extract_locked_expected_symbols(text: str) -> List[str]:
+    """Derive canonical expected symbols matching `eval_approach1.extract_expected_symbols`."""
+    return sorted(set(_LOCKED_SYMBOL_TOKEN_RE.findall(str(text or ''))))
+
+
+def load_locked_120_retrieval_manifest(path: Path) -> Dict[str, List[Dict[str, Any]]]:
+    """Load either a dict-keyed JSON manifest or a Rust-exported JSONL retrieval manifest."""
+    text = Path(path).read_text(encoding='utf-8').strip()
+    if not text:
+        raise FixtureError('retrieval manifest is empty: ' + str(path))
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(lines) > 1:
+        by_qid: Dict[str, List[Dict[str, Any]]] = {}
+        for lineno, line in enumerate(lines, start=1):
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise FixtureError(f'retrieval manifest line {lineno} invalid JSON: {exc}') from exc
+            if not isinstance(obj, Mapping) or not isinstance(obj.get('hits'), list):
+                raise FixtureError(
+                    f'retrieval manifest line {lineno} must be a JSON object with a hits list'
+                )
+            qid = obj.get('query_id', obj.get('id'))
+            if qid is None:
+                raise FixtureError(f'retrieval manifest line {lineno} missing query_id/id')
+            by_qid[str(qid)] = list(obj['hits'])
+        return by_qid
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise FixtureError('retrieval manifest invalid JSON: ' + str(exc)) from exc
+    if isinstance(parsed, Mapping):
+        if 'query_id' in parsed and isinstance(parsed.get('hits'), list):
+            return {str(parsed['query_id']): list(parsed['hits'])}
+        return {str(k): list(v) for k, v in parsed.items()}
+    if isinstance(parsed, list):
+        by_qid = {}
+        for idx, obj in enumerate(parsed):
+            if not isinstance(obj, Mapping) or not isinstance(obj.get('hits'), list):
+                raise FixtureError(f'retrieval manifest entry[{idx}] missing hits list')
+            qid = obj.get('query_id', obj.get('id'))
+            if qid is None:
+                raise FixtureError(f'retrieval manifest entry[{idx}] missing query_id/id')
+            by_qid[str(qid)] = list(obj['hits'])
+        return by_qid
+    raise FixtureError('unsupported retrieval-manifest JSON shape: ' + str(path))
+
+
 def convert_locked_120_rows(
     locked_rows: Sequence[Mapping[str, Any]],
     retrieval_hits_by_id: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None,
@@ -1815,14 +2024,18 @@ def convert_locked_120_rows(
     repo_id: str = 'r1',
     snapshot_ts: int = 1000,
 ) -> List[Dict[str, Any]]:
-    """Convert Bolt `locked_120` Suite 2 rows + retrieved hits into S4 hybrid eval fixtures."""
+    """Convert canonical Bolt `locked_120` Suite 2 rows + retrieved hits into S4 hybrid eval fixtures.
+
+    Supports both canonical `locked_120_chat.jsonl` (`query_id`, `query_text`, `expected_answer`,
+    `abstain`, `repo_id`, `as_of_ts`, `_score`, Rust JSONL manifest hits) and minimal test fixtures.
+    """
     out: List[Dict[str, Any]] = []
     hits_lookup = retrieval_hits_by_id or {}
     for idx, row in enumerate(locked_rows):
         if not isinstance(row, Mapping):
             raise FixtureError(f'locked_120 row[{idx}] must be a JSON object')
-        row_id = str(row.get('id', row.get('query_id', f'locked_{idx}')))
-        question = str(row.get('question') or row.get('query') or '').strip()
+        row_id = str(row.get('query_id', row.get('id', f'locked_{idx}')))
+        question = str(row.get('query_text') or row.get('question') or row.get('query') or '').strip()
         if not question:
             raise FixtureError(f'locked_120 row {row_id!r} is missing question')
         raw_hits = hits_lookup.get(row_id)
@@ -1830,6 +2043,15 @@ def convert_locked_120_rows(
             raw_hits = hits_lookup.get(int(row_id))  # type: ignore[arg-type]
         if raw_hits is None:
             raw_hits = row.get('hits') or row.get('retrieved_hits') or row.get('memory_rows') or []
+
+        row_tenant = str(row.get('tenant_id', tenant_id))
+        row_repo = str(row.get('repo_id', repo_id)) if row.get('repo_id') is not None else str(repo_id)
+        raw_as_of = row.get('as_of_ts')
+        if raw_as_of is not None and not isinstance(raw_as_of, bool):
+            row_snapshot_ts = int(raw_as_of)
+        else:
+            row_snapshot_ts = int(snapshot_ts)
+
         memory_rows: List[Dict[str, Any]] = []
         seen_ids: set = set()
         for h_idx, hit in enumerate(raw_hits):
@@ -1839,12 +2061,16 @@ def convert_locked_120_rows(
             if mid in seen_ids:
                 continue
             seen_ids.add(mid)
+            raw_score = hit.get('score')
+            if raw_score is None:
+                raw_score = hit.get('_score')
+            score_val = float(raw_score) if raw_score is not None else (1.0 / float(h_idx + 1))
             memory_rows.append(
                 _build_verified_memory_row(
                     memory_id=mid,
                     content=str(hit.get('content', hit.get('text', ''))),
-                    tenant_id=str(hit.get('tenant_id', tenant_id)),
-                    repo_id=str(hit.get('repo_id', repo_id)),
+                    tenant_id=str(hit.get('tenant_id', row_tenant)),
+                    repo_id=str(hit.get('repo_id', row_repo)) if hit.get('repo_id') is not None else row_repo,
                     valid_from_ts=int(hit.get('valid_from_ts', 1)),
                     valid_to_ts=hit.get('valid_to_ts'),
                     retired=bool(hit.get('retired', False)),
@@ -1852,22 +2078,40 @@ def convert_locked_120_rows(
                     kind=str(hit.get('kind', hit.get('memory_kind', 'doc')) or 'doc'),
                     symbol=str(hit.get('symbol', hit.get('symbol_path', '')) or ''),
                     state=hit.get('state'),
-                    score=float(hit.get('score', 1.0 / float(h_idx + 1))),
+                    score=score_val,
+                    content_hash=hit.get('content_hash'),
+                    revision_id=hit.get('revision_id'),
+                    lineage_id=hit.get('lineage_id'),
                 )
             )
         gold_answer = row.get('gold_answer', row.get('expected_answer', row.get('answer')))
-        expected_symbols = [str(s) for s in (row.get('expected_symbols') or []) if str(s)]
+        if 'abstain' in row and row['abstain'] is not None:
+            should_abstain = bool(row['abstain'])
+            has_answer = not should_abstain
+        else:
+            has_answer = bool(row.get('has_answer', True))
+            should_abstain = not has_answer
+
+        explicit_syms = row.get('expected_symbols')
+        if explicit_syms:
+            expected_symbols = [str(s) for s in explicit_syms if str(s)]
+        elif (not should_abstain) and gold_answer:
+            expected_symbols = _extract_locked_expected_symbols(str(gold_answer))
+        else:
+            expected_symbols = []
         expected_spans = [str(s) for s in (row.get('expected_spans') or []) if str(s)]
         out.append(
             {
                 'id': row_id,
                 'source_suite': 'locked_120',
                 'domain': str(row.get('domain', 'unknown')),
-                'has_answer': bool(row.get('has_answer', True)),
+                'has_answer': has_answer,
+                'expect_abstain': should_abstain,
+                'as_of_ts': raw_as_of,
                 'question': question,
-                'tenant_id': str(tenant_id),
-                'repo_allowlist': [str(repo_id)],
-                'snapshot_ts': int(snapshot_ts),
+                'tenant_id': row_tenant,
+                'repo_allowlist': [row_repo],
+                'snapshot_ts': row_snapshot_ts,
                 'memory_rows': memory_rows,
                 'gold_answer': str(gold_answer) if gold_answer is not None else None,
                 'expected_symbols': expected_symbols,
@@ -2483,6 +2727,16 @@ def check_promotion(
     add('leak_audit_available', audit_missing == 0, 'rows without a leak audit=' + str(audit_missing))
 
     failures = [check['name'] for check in checks if not check['passed']]
+    # P1-12: Emit structured 2x2 causal decomposition (KV ok/shuf x recurrent ok/reset)
+    # alongside the existing promotion rule so residual recurrent contribution is visible.
+    causal_2x2 = {
+        'kv_ok_rec_ok': {'arm': 'hybrid_prefix', 'sym_f1': hybrid_sym, 'exact_span_recall': hybrid_span},
+        'kv_ok_rec_reset': {'arm': ablation_name, 'sym_f1': ablation_sym, 'exact_span_recall': ablation_span},
+        'kv_shuf_rec_ok': {'arm': 'shuffled_v', 'sym_f1': control_sym, 'exact_span_recall': control_span},
+        'no_evidence': {'arm': 'mem_off', 'sym_f1': mem_off_sym, 'exact_span_recall': mem_off_span},
+        'recurrent_gain_sym_f1': round(hybrid_sym - ablation_sym, 6),
+        'attention_gain_sym_f1': round(hybrid_sym - control_sym, 6),
+    }
     return {
         'passed': not failures,
         'attention_only_arm': ablation_name,
@@ -2493,6 +2747,7 @@ def check_promotion(
             'mem_off': {'sym_f1': mem_off_sym, 'exact_span_recall': mem_off_span},
             'shuffled_v': {'sym_f1': control_sym, 'exact_span_recall': control_span},
         },
+        'causal_2x2': causal_2x2,
         'checks': checks,
         'failures': failures,
     }
@@ -2534,6 +2789,8 @@ def evaluate_parity_case(
     index: int = 0,
     min_cosine: float = PARITY_MIN_COSINE,
     min_prefix_len: int = PARITY_MIN_PREFIX_LEN,
+    min_idx_top_k: Optional[int] = None,
+    min_kpool: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Score one recorded parity case. Returns a dict with failure reasons."""
     if not isinstance(raw, Mapping):
@@ -2595,14 +2852,18 @@ def evaluate_parity_case(
                 raise FixtureError('case ' + name + ' cosine must be a number')
             cosine = float(recorded_cos)
             if not math.isfinite(cosine):
-                parity_failures.append('non_finite_logits')
-        recorded_finite = raw.get('finite')
-        if recorded_finite is not None:
-            if recorded_finite is not True:
                 finite = False
                 parity_failures.append('non_finite_logits')
+            elif abs(cosine) > 1.0 + 1e-6:
+                finite = False
+                parity_failures.append('invalid_cosine_range')
+        # P0-08: When raw logits are absent, require explicit `finite=True` (never assume).
+        recorded_finite = raw.get('finite')
+        if recorded_finite is not True:
+            finite = False
+            parity_failures.append('non_finite_logits')
 
-    if cosine is not None and math.isfinite(cosine) and cosine < min_cosine:
+    if cosine is not None and math.isfinite(cosine) and abs(cosine) <= 1.0 + 1e-6 and cosine < min_cosine:
         parity_failures.append('cosine_below_threshold')
 
     # Always compute top-1 directly from raw logits when available, and fail closed if
@@ -2652,18 +2913,44 @@ def evaluate_parity_case(
     if reference_kind != REFERENCE_KIND:
         parity_failures.append('reference_not_uninterrupted')
 
+    eff_min_idx_top_k = (
+        QWEN4_DEFAULT_IDX_TOP_K if (min_idx_top_k is None and family == 'qwen4') else (min_idx_top_k or 1)
+    )
+    eff_min_kpool = (
+        QWEN4_DEFAULT_KPOOL if (min_kpool is None and family == 'qwen4') else (min_kpool or 1)
+    )
     sparse_crossed: Optional[bool] = None
     sparse_active: Optional[bool] = None
     if all(key in raw for key in ('pos0', 'n', 'idx_top_k', 'kpool')):
+        for sp_key in ('pos0', 'n', 'idx_top_k', 'kpool'):
+            v = raw[sp_key]
+            if isinstance(v, bool) or not isinstance(v, int):
+                raise FixtureError(f'case {name} field {sp_key} must be an integer')
         pos0 = int(raw['pos0'])
         n_tokens = int(raw['n'])
         idx_top_k = int(raw['idx_top_k'])
         kpool = int(raw['kpool'])
-        threshold = idx_top_k + kpool - 1
-        sparse_active = (pos0 + n_tokens) > threshold
-        # Require actual dense->sparse transition during post-restore continuation
-        # (starts at or below the threshold and crosses strictly past it).
-        sparse_crossed = pos0 <= threshold < (pos0 + n_tokens)
+        if n_tokens <= 0 or idx_top_k < eff_min_idx_top_k or kpool < eff_min_kpool or pos0 < 0:
+            coverage_failures.append('invalid_sparse_threshold_geometry')
+            sparse_active = False
+            sparse_crossed = False
+        elif pos0 < prefix_len:
+            # P1-7B / P0-08: Post-restore continuation cannot start before the restored prefix!
+            coverage_failures.append('invalid_continuation_pos0')
+            sparse_active = False
+            sparse_crossed = False
+        else:
+            if 'tmax' in raw and raw['tmax'] is not None:
+                tmax_v = raw['tmax']
+                if isinstance(tmax_v, bool) or not isinstance(tmax_v, int) or (pos0 + n_tokens) > tmax_v:
+                    coverage_failures.append('continuation_exceeds_tmax')
+            threshold = idx_top_k + kpool - 1
+            sparse_active = (pos0 + n_tokens) > threshold
+            # Require actual dense->sparse transition during post-restore continuation
+            # (starts at or below the threshold and crosses strictly past it).
+            sparse_crossed = (pos0 <= threshold < (pos0 + n_tokens)) and (
+                'continuation_exceeds_tmax' not in coverage_failures
+            )
     elif family == 'qwen4' and restore == 'hybrid_prefix':
         # Q4 requires a sparse-threshold repeat, so the inputs must be recorded.
         coverage_failures.append('sparse_threshold_inputs_missing')
@@ -2679,10 +2966,15 @@ def evaluate_parity_case(
         'path_label': path_raw,
         'prefix_len': prefix_len,
         'cosine_raw': cosine,
-        'cosine': None if cosine is None else round(cosine, 6),
+        'cosine': None if (cosine is None or not math.isfinite(cosine)) else round(cosine, 6),
         'finite': finite,
         'top1_match': top1_match,
-        'metrics_available': cosine is not None and top1_match is not None,
+        'metrics_available': (
+            cosine is not None
+            and math.isfinite(cosine)
+            and abs(cosine) <= 1.0 + 1e-6
+            and top1_match is not None
+        ),
         'reference_kind': reference_kind,
         'qsa_sparse_active': sparse_active,
         'qsa_sparse_threshold_crossed': sparse_crossed,
@@ -2703,6 +2995,8 @@ def run_parity_gate(
     position_contract: Optional[str] = None,
     rope_dim: Optional[int] = None,
     position_contract_reconciled: bool = False,
+    min_idx_top_k: Optional[int] = None,
+    min_kpool: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Evaluate recorded parity cases against every S4 parity requirement."""
     if family not in FAMILY_ARCH:
@@ -2723,6 +3017,8 @@ def run_parity_gate(
             index=index,
             min_cosine=min_cosine,
             min_prefix_len=min_prefix_len,
+            min_idx_top_k=min_idx_top_k,
+            min_kpool=min_kpool,
         )
         for index, case in enumerate(cases)
     ]
@@ -2801,18 +3097,17 @@ def run_parity_gate(
         + str(sum(0 if case['top1_match'] else 1 for case in hybrid_cases)),
     )
     def _control_diverged(case: Mapping[str, Any]) -> bool:
-        invalid_control_reasons = {
-            'reference_not_uninterrupted',
-            'top1_contradicts_raw_logits',
-            'top1_contradicts_metadata',
-            'cosine_contradicts_raw_logits',
-        }
-        if any(r in case['parity_failures'] for r in invalid_control_reasons):
+        # P1-7A / P0-08: Require complete valid coverage (valid slot, valid path, prefix_len >
+        # min_prefix_len), validated finite bounded metrics, AND allow ONLY genuine divergence
+        # reasons (cosine_below_threshold / top1_first_token_mismatch) — rejecting every invalid,
+        # non-finite, or contradictory control.
+        if case.get('coverage_failures'):
             return False
-        return bool(case['metrics_available']) and bool(case['finite']) and (
-            'cosine_below_threshold' in case['parity_failures']
-            or 'top1_first_token_mismatch' in case['parity_failures']
-        )
+        if not (bool(case.get('metrics_available')) and bool(case.get('finite'))):
+            return False
+        allowed_div = {'cosine_below_threshold', 'top1_first_token_mismatch'}
+        p_fails = set(case.get('parity_failures') or ())
+        return bool(p_fails) and p_fails.issubset(allowed_div)
 
     add(
         'attention_only_control_fails_parity',
@@ -3014,11 +3309,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.source == 'locked120':
                 hits_by_id: Optional[Dict[str, Any]] = None
                 if args.retrieval_manifest is not None:
-                    raw_m = json.loads(Path(args.retrieval_manifest).read_text(encoding='utf-8'))
-                    if isinstance(raw_m, Mapping):
-                        hits_by_id = {str(k): v for k, v in raw_m.items()}
-                    else:
-                        raise FixtureError('retrieval-manifest must be a JSON object keyed by row id')
+                    hits_by_id = load_locked_120_retrieval_manifest(args.retrieval_manifest)
                 converted = convert_locked_120_rows(
                     src_rows,
                     hits_by_id,

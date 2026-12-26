@@ -2147,8 +2147,10 @@ impl MindfallStore {
                         (stats_col::FEEDBACK_COUNT, Value::Int64(0)),
                     ],
                 )?;
+                // Reserve durable ID lease BEFORE committing so post-commit cleanup can never fail.
+                self.reserve_next_id_lease_for(canonical_id)?;
                 txn.commit()?;
-                self.bump_next_id(canonical_id)?;
+                self.advance_next_id_in_memory(canonical_id);
 
                 report.clusters_consolidated += 1;
                 report.episodes_superseded += source_ids.len();
@@ -2910,30 +2912,28 @@ impl MindfallStore {
         if let Some(ref receipt) = resolved_outbox {
             txn.put(TURN_OUTBOX_TABLE, Self::build_outbox_cells(receipt)?)?;
         }
+        // Reserve durable ID lease BEFORE committing so no post-commit I/O or overflow error
+        // can abort post-commit state updates.
+        if let Some(max_id) = inputs.iter().map(|i| i.id).max() {
+            self.reserve_next_id_lease_for(max_id)?;
+        }
         txn.commit()?;
         for input in inputs {
-            self.bump_next_id(input.id)?;
+            self.advance_next_id_in_memory(input.id);
         }
         Ok(())
     }
 
-    fn bump_next_id(&self, seen_id: i64) -> Result<()> {
+    /// Persist a durable ID lease covering `seen_id + 1` BEFORE committing a DB transaction
+    /// (P1-1: prevents post-commit lease I/O or overflow errors from suppressing same-turn
+    /// invalidation and revocation propagation).
+    fn reserve_next_id_lease_for(&self, seen_id: i64) -> Result<()> {
         let target = seen_id.checked_add(1).ok_or_else(|| {
             MindfallError::Validation(format!("memory ID overflow after id={seen_id}"))
         })?;
-        let mut cur = self.next_id.load(Ordering::SeqCst);
-        while cur < target {
-            match self
-                .next_id
-                .compare_exchange(cur, target, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
         if target >= self.allocated_until.load(Ordering::SeqCst) {
             let _lease = self.id_lease_lock.lock().expect("id lease lock poisoned");
-            let cur_next = self.next_id.load(Ordering::SeqCst);
+            let cur_next = self.next_id.load(Ordering::SeqCst).max(target);
             let cur_until = self.allocated_until.load(Ordering::SeqCst);
             if cur_next >= cur_until {
                 let new_until = cur_next.checked_add(ID_LEASE_STRIDE).ok_or_else(|| {
@@ -2950,6 +2950,22 @@ impl MindfallStore {
             }
         }
         Ok(())
+    }
+
+    /// Infallibly advance the in-memory `next_id` atomic after a transaction commits
+    /// (lease durability was already ensured by `reserve_next_id_lease_for`).
+    fn advance_next_id_in_memory(&self, seen_id: i64) {
+        let target = seen_id.saturating_add(1);
+        let mut cur = self.next_id.load(Ordering::SeqCst);
+        while cur < target {
+            match self
+                .next_id
+                .compare_exchange(cur, target, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Inspect active scoped memories to detect stale base revisions, duplicate active
@@ -3217,9 +3233,12 @@ impl MindfallStore {
         if let Some(cells) = kv_inv_cells {
             txn.put(KV_INVALIDATION_OUTBOX_TABLE, cells)?;
         }
+        // P1-1: Reserve durable ID lease BEFORE committing so lease persistence / overflow
+        // failure can never occur post-commit and suppress same-turn KV revocation.
+        self.reserve_next_id_lease_for(active_new.id)?;
         txn.commit()?;
         self.invalidate_row_id_mapping(old_id);
-        self.bump_next_id(active_new.id)?;
+        self.advance_next_id_in_memory(active_new.id);
         Ok(())
     }
 

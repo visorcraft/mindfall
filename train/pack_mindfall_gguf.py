@@ -28,6 +28,17 @@ COPY_CHUNK_BYTES = 16 * 1024 * 1024
 MAX_VALUE_BYTES = 64 * 1024  # 64 KiB cap per stamped metadata string/JSON
 MAX_KEY_BYTES = 256
 SUPPORTED_MODES = {"mongrel_kv_v2", "cascade_chsp_v1", "qwen4_mhsp_v1"}
+DEFAULT_KV_PRESET_BY_MODE = {
+    "mongrel_kv_v2": "l23q8_restq4",
+    "cascade_chsp_v1": "chsp_v1_fp32_q8",
+    "qwen4_mhsp_v1": "mhsp_v1_fp32_q8",
+}
+DEFAULT_KV_LAYERS_BY_MODE = {
+    "mongrel_kv_v2": [5, 11, 17, 23],
+    "cascade_chsp_v1": [5, 12, 19, 26, 33, 42],
+    "qwen4_mhsp_v1": [3, 7, 11, 15, 19, 23, 27, 31, 35, 39],
+}
+BOLT_ONLY_KV_PRESETS = {"l23q8_restq4", "all_q4", "all_q8"}
 EMBEDDER_FILE_FORBIDDEN = ("/", "\\", "..")
 
 # GGUF value types (spec v2/v3)
@@ -252,24 +263,87 @@ def parse_gguf_structure(path: Path) -> Dict[str, Any]:
     }
 
 
-def compute_canonical_tensor_sha256(path: Path, parsed: Dict[str, Any] | None = None) -> str:
-    """Compute SHA-256 over tensor descriptors + tensor payload bytes (metadata-invariant).
+def _discover_gguf_split_shards(path: Path, info: Dict[str, Any]) -> List[Path]:
+    """Return ordered shard paths when a GGUF declares `split.count > 1` (P1-10).
 
-    Excluding mutable GGUF metadata KV entries avoids the self-referential hash
-    paradox when stamping `mindfall.*` metadata keys after quantization/squeezing.
+    Fails closed if `split.count` is invalid, if the filename does not match GGUF split
+    naming (`-00001-of-0000N.gguf`), or if any sibling shard is missing or misnumbered.
     """
-    info = parsed if parsed is not None else parse_gguf_structure(path)
-    hasher = hashlib.sha256()
-    hasher.update(struct.pack("<Q", int(info["n_tensors"])))
-    hasher.update(info["tensor_table_raw"])
+    kv = info.get("kv_map") or {}
+    split_count = kv.get("split.count")
+    if split_count is None:
+        return [path]
+    if isinstance(split_count, bool) or not isinstance(split_count, int) or split_count < 1:
+        raise ValueError(f"Invalid split.count={split_count!r} in {path}")
+    if split_count == 1:
+        return [path]
+    split_no = kv.get("split.no", 0)
+    if isinstance(split_no, bool) or not isinstance(split_no, int) or split_no < 0 or split_no >= split_count:
+        raise ValueError(f"Invalid split.no={split_no!r} for split.count={split_count} in {path}")
+    import re as _re
+
+    m = _re.match(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", path.name)
+    if not m:
+        raise ValueError(
+            f"Split GGUF {path.name!r} (split.count={split_count}) does not follow "
+            "canonical '*-XXXXX-of-YYYYY.gguf' shard naming"
+        )
+    prefix, _cur_s, total_s = m.group(1), m.group(2), m.group(3)
+    if int(total_s) != split_count:
+        raise ValueError(
+            f"Split GGUF filename suffix {total_s} != split.count {split_count} in {path.name!r}"
+        )
+    shards: List[Path] = []
+    for idx in range(split_count):
+        cand = path.parent / f"{prefix}-{idx + 1:05d}-of-{split_count:05d}.gguf"
+        if not cand.is_file():
+            raise ValueError(
+                f"Missing split GGUF shard {idx + 1}/{split_count}: expected {cand}"
+            )
+        shards.append(cand)
+    return shards
+
+
+def _hash_single_gguf_shard(hasher: "hashlib._Hash", shard_path: Path, shard_info: Dict[str, Any]) -> None:
+    hasher.update(struct.pack("<Q", int(shard_info["n_tensors"])))
+    hasher.update(shard_info["tensor_table_raw"])
     hasher.update(b"\x00MIND_PAYLOAD\x00")
-    with open(path, "rb") as fh:
-        fh.seek(info["data_offset"])
+    with open(shard_path, "rb") as fh:
+        fh.seek(shard_info["data_offset"])
         while True:
             chunk = fh.read(COPY_CHUNK_BYTES)
             if not chunk:
                 break
             hasher.update(chunk)
+
+
+def compute_canonical_tensor_sha256(path: Path, parsed: Dict[str, Any] | None = None) -> str:
+    """Compute SHA-256 over tensor descriptors + tensor payload bytes (metadata-invariant).
+
+    Excluding mutable GGUF metadata KV entries avoids the self-referential hash
+    paradox when stamping `mindfall.*` metadata keys after quantization/squeezing.
+    For split GGUF archives (`split.count > 1`), discovers and hashes ALL shards in
+    canonical `0..split.count-1` order, failing closed on any missing or misnumbered shard.
+    """
+    info = parsed if parsed is not None else parse_gguf_structure(path)
+    shards = _discover_gguf_split_shards(path, info)
+    hasher = hashlib.sha256()
+    if len(shards) == 1:
+        _hash_single_gguf_shard(hasher, path, info)
+        return hasher.hexdigest()
+
+    hasher.update(b"MIND_SPLIT_GGUF\x00")
+    hasher.update(struct.pack("<I", len(shards)))
+    for expected_no, shard_path in enumerate(shards):
+        s_info = info if shard_path == path else parse_gguf_structure(shard_path)
+        s_kv = s_info.get("kv_map") or {}
+        if s_kv.get("split.count") != len(shards) or s_kv.get("split.no") != expected_no:
+            raise ValueError(
+                f"Split GGUF shard {shard_path.name!r} has split.no={s_kv.get('split.no')!r} / "
+                f"split.count={s_kv.get('split.count')!r} (expected {expected_no}/{len(shards)})"
+            )
+        hasher.update(struct.pack("<I", expected_no))
+        _hash_single_gguf_shard(hasher, shard_path, s_info)
     return hasher.hexdigest()
 
 
@@ -294,7 +368,7 @@ def pack_mindfall_gguf(
     *,
     mode: str = "mongrel_kv_v2",
     kv_layers: List[int] | None = None,
-    kv_preset: str = "l23q8_restq4",
+    kv_preset: str | None = None,
     embedder_file: str | None = None,
     embedder_sha256: str | None = None,
     family_contract: Dict[str, Any] | None = None,
@@ -303,8 +377,19 @@ def pack_mindfall_gguf(
     """Write a copy of `src_path` with lightweight `mindfall.*` metadata stamped."""
     if mode not in SUPPORTED_MODES:
         raise ValueError(f"Unsupported mindfall.mode {mode!r}; expected one of {sorted(SUPPORTED_MODES)}")
-    if not kv_preset.strip():
+    resolved_preset = (
+        DEFAULT_KV_PRESET_BY_MODE[mode]
+        if kv_preset is None
+        else str(kv_preset).strip()
+    )
+    if not resolved_preset:
         raise ValueError("kv_preset must be non-empty")
+    # P1-10: Reject Bolt-only KV presets on hybrid CHSP/MHSP GGUFs.
+    if mode != "mongrel_kv_v2" and resolved_preset in BOLT_ONLY_KV_PRESETS:
+        raise ValueError(
+            f"Bolt KV preset {resolved_preset!r} is invalid for hybrid mode {mode!r}; "
+            f"use {DEFAULT_KV_PRESET_BY_MODE[mode]!r} or omit --kv-preset"
+        )
     if (embedder_file is None) != (embedder_sha256 is None):
         raise ValueError("embedder_file and embedder_sha256 must be provided together")
 
@@ -312,7 +397,7 @@ def pack_mindfall_gguf(
     clean_embedder_sha = _validate_sha256_hex(embedder_sha256, "embedder.sha256") if embedder_sha256 else None
 
     if kv_layers is None:
-        kv_layers = [5, 11, 17, 23] if mode == "mongrel_kv_v2" else []
+        kv_layers = list(DEFAULT_KV_LAYERS_BY_MODE[mode])
 
     info = parse_gguf_structure(src_path)
     canonical_sha = compute_canonical_tensor_sha256(src_path, info)
@@ -325,7 +410,7 @@ def pack_mindfall_gguf(
     stamped_items: List[Tuple[str, int, Any]] = [
         ("mindfall.enabled", GGUF_TYPE_BOOL, bool(enabled)),
         ("mindfall.mode", GGUF_TYPE_STRING, mode),
-        ("mindfall.kv_preset", GGUF_TYPE_STRING, kv_preset.strip()),
+        ("mindfall.kv_preset", GGUF_TYPE_STRING, resolved_preset),
         ("mindfall.canonical_tensor_sha256", GGUF_TYPE_STRING, canonical_sha),
     ]
     if kv_layers:
@@ -394,6 +479,10 @@ def verify_mindfall_gguf(path: Path) -> Dict[str, Any]:
     preset = kv.get("mindfall.kv_preset")
     if not isinstance(preset, str) or not preset.strip():
         raise ValueError("Missing or empty mindfall.kv_preset")
+    if mode != "mongrel_kv_v2" and preset.strip() in BOLT_ONLY_KV_PRESETS:
+        raise ValueError(
+            f"Invalid Bolt-only mindfall.kv_preset {preset!r} stamped on hybrid mode {mode!r}"
+        )
     recorded_sha = kv.get("mindfall.canonical_tensor_sha256")
     if not isinstance(recorded_sha, str):
         raise ValueError("Missing mindfall.canonical_tensor_sha256")
@@ -445,8 +534,8 @@ def main(argv: List[str] | None = None) -> int:
     ps.add_argument("src", type=Path)
     ps.add_argument("dst", type=Path)
     ps.add_argument("--mode", choices=sorted(SUPPORTED_MODES), default="mongrel_kv_v2")
-    ps.add_argument("--kv-layers", default="5,11,17,23")
-    ps.add_argument("--kv-preset", default="l23q8_restq4")
+    ps.add_argument("--kv-layers", default=None)
+    ps.add_argument("--kv-preset", default=None)
     ps.add_argument("--embedder-file", default=None)
     ps.add_argument("--embedder-sha256", default=None)
     ps.add_argument("--family-contract-json", type=Path, default=None)
@@ -461,7 +550,7 @@ def main(argv: List[str] | None = None) -> int:
             contract = None
             if args.family_contract_json is not None:
                 contract = json.loads(args.family_contract_json.read_text(encoding="utf-8"))
-            layers = _parse_kv_layers(args.kv_layers) if args.kv_layers else []
+            layers = _parse_kv_layers(args.kv_layers) if args.kv_layers is not None else None
             out = pack_mindfall_gguf(
                 args.src,
                 args.dst,

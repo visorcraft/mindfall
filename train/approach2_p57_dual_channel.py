@@ -3446,6 +3446,8 @@ def _run_locked_120_suite(
                         device=device,
                         max_new_tokens=item_max_new_tokens,
                         return_details=True,
+                        layer_bits_override=arm_layer_bits,
+                        token_bits_spans=rank0_token_spans if (q_bits < 16 or arm_layer_bits) else None,
                         value_permutation=v_perm,
                     )
                     _sync_cuda_if_needed(device)
@@ -3509,6 +3511,7 @@ def _run_locked_120_suite(
                         return_details=True,
                         sliding_doc_logit_bias=arm_sliding_bias,
                         layer_bits_override=arm_layer_bits,
+                        token_bits_spans=rank0_token_spans if (q_bits < 16 or arm_layer_bits) else None,
                     )
                     _sync_cuda_if_needed(device)
                     gen_ms = (time.perf_counter() - t_g0) * 1000.0

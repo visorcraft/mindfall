@@ -141,20 +141,15 @@ MODEL_PRESETS: Dict[str, Dict[str, Any]] = {
         "family": "cascade3",
         "arch": "nemotron_h_moe",
         "license": "OpenMDW-1.1",
-        # C3 module list: attention projections + Mamba-2 in_proj / out_proj + MoE router gate.
+        # Safe default hybrid LoRA: attention Q/K/V/O ONLY (router `gate`, routed experts,
+        # and Mamba-2 recurrent projections stay frozen for initial qualification; P1-04).
         "lora_target_modules": [
             "q_proj",
             "k_proj",
             "v_proj",
             "o_proj",
-            "gate_proj",
-            "up_proj",
-            "down_proj",
-            "in_proj",
-            "out_proj",
-            "gate",
         ],
-        "language_model_lora_regex": r".*language_model.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj|in_proj|out_proj|gate)$",
+        "language_model_lora_regex": r".*(language_model|backbone|model).*\.(q_proj|k_proj|v_proj|o_proj)$",
         "default_max_seq_len": 4096,
         "enable_thinking": False,
         "reasoning_effort": None,
@@ -166,19 +161,15 @@ MODEL_PRESETS: Dict[str, Dict[str, Any]] = {
         "family": "qwen4",
         "arch": "qwen4exp",
         "license": "Apache-2.0",
-        # Q2 module list: QSA q/k/v/o + GDN in_proj / out_proj + shared-expert gate/up/down.
+        # Safe default hybrid LoRA: QSA attention Q/K/V/O ONLY (freezes all 256 routed experts,
+        # MoE router `gate`, CPU-offloaded `ple_embedding`, and QSA `indexer`; P1-04).
         "lora_target_modules": [
             "q_proj",
             "k_proj",
             "v_proj",
             "o_proj",
-            "in_proj",
-            "out_proj",
-            "gate_proj",
-            "up_proj",
-            "down_proj",
         ],
-        "language_model_lora_regex": r".*language_model.*\.(q_proj|k_proj|v_proj|o_proj|in_proj|out_proj|gate_proj|up_proj|down_proj)$",
+        "language_model_lora_regex": r".*(language_model|model)\.(?!.*(?:experts|ple_embedding|indexer)).*\.(q_proj|k_proj|v_proj|o_proj)$",
         "default_max_seq_len": 4096,
         "enable_thinking": False,
         "reasoning_effort": "off",
@@ -260,6 +251,152 @@ def module_names_from_model(model: Any) -> List[str]:
     return [str(n) for n, _ in model.named_parameters()]
 
 
+HYBRID_FORBIDDEN_LORA_PATH_TOKENS = (
+    ".experts.",
+    ".ple_embedding",
+    ".indexer.",
+    ".mlp.gate",
+    ".block_sparse_moe.gate",
+    ".mixer.gate",
+)
+
+
+def is_hybrid_forbidden_lora_target(name: str, *, family: str) -> bool:
+    """Return True if `name` belongs to an MoE router, routed expert, PLE table, or QSA indexer."""
+    if family not in FAIL_CLOSED_THINKING_FAMILIES:
+        return False
+    low = f".{str(name).strip().lower()}."
+    if any(tok in low for tok in HYBRID_FORBIDDEN_LORA_PATH_TOKENS):
+        return True
+    parts = [p for p in str(name).strip().lower().split(".") if p]
+    # P1-2(c): Match router `gate` component even when parameter/LoRA suffixes follow
+    # (e.g. `model.layers.0.moe.gate.weight` or `...gate.lora_A.default.weight`); note that
+    # MLP `gate_proj` has component `"gate_proj"` != `"gate"` so it is distinct.
+    if "gate" in parts:
+        return True
+    return False
+
+
+def audit_trainable_lora_parameters(
+    model: Any,
+    *,
+    family: str,
+) -> Dict[str, Any]:
+    """Inventory all trainable parameters before optimizer creation and fail closed on
+    forbidden hybrid targets (MoE routers, routed experts, PLE embeddings, QSA indexers)."""
+    matched_names: List[str] = []
+    total_params = 0
+    for name, param in model.named_parameters():
+        if not getattr(param, "requires_grad", False):
+            continue
+        if is_multimodal_param_name(name):
+            raise RuntimeError(f"Multimodal parameter became trainable: {name!r}")
+        if is_hybrid_forbidden_lora_target(name, family=family):
+            raise RuntimeError(
+                f"Forbidden hybrid parameter became trainable for family={family!r}: {name!r}"
+            )
+        matched_names.append(str(name))
+        total_params += int(param.numel())
+    return {
+        "family": family,
+        "trainable_param_tensors": len(matched_names),
+        "trainable_params": total_params,
+        "estimated_adamw_bytes": total_params * 16,
+        "sample_names": matched_names[:16],
+    }
+
+
+def move_model_to_device_preserving_cpu_offload(
+    model: Any,
+    device: Any,
+    *,
+    family: str,
+    config: Any = None,
+) -> Tuple[Any, List[Any]]:
+    """Move `model` onto `device` while keeping Qwen4's ~41 GB frozen `ple_embedding` on CPU
+    (P0-07: never executes blanket `model.to(cuda)` over all 113.65 GB of Qwen4 weights)."""
+    import torch
+
+    dev = torch.device(device)
+    hooks: List[Any] = []
+    if family != "qwen4":
+        return model.to(dev), hooks
+
+    from hybrid_state_vjp import (
+        _find_hybrid_decoder_layers,
+        offload_qwen4_ple_embedding_to_cpu,
+        resolve_qwen4_ple_layer_indices,
+    )
+
+    layers = _find_hybrid_decoder_layers(model)
+    cfg_obj = config if config is not None else getattr(model, "config", None)
+    ple_indices = resolve_qwen4_ple_layer_indices(cfg_obj, layers=layers) if cfg_obj is not None else ()
+    if not ple_indices:
+        ple_indices = tuple(
+            idx
+            for idx, lyr in enumerate(layers)
+            if getattr(lyr, "ple", None) is not None
+            and getattr(getattr(lyr, "ple", None), "ple_embedding", None) is not None
+        )
+
+    offloaded_mods: List[Any] = []
+    for ple_idx in ple_indices:
+        ple_emb, remove_fn = offload_qwen4_ple_embedding_to_cpu(
+            model, ple_layer_idx=ple_idx, freeze=True
+        )
+        offloaded_mods.append(ple_emb)
+        hooks.append(remove_fn)
+
+    offloaded_ids = {id(m) for m in offloaded_mods}
+    if dev.type != "cpu":
+        # P1-2(a): Memoize moved parameters & buffers by object id so tied weights
+        # (e.g. `embed_tokens.weight is lm_head.weight` on 248,320-vocab Qwen4) NEVER untie!
+        param_memo: Dict[int, torch.nn.Parameter] = {}
+        buf_memo: Dict[int, torch.Tensor] = {}
+
+        def _selective_to(mod: Any) -> None:
+            if id(mod) in offloaded_ids:
+                return
+            for p_name, p in list(mod._parameters.items()):
+                if p is None:
+                    continue
+                pid = id(p)
+                if pid in param_memo:
+                    mod._parameters[p_name] = param_memo[pid]
+                elif p.device != dev:
+                    moved = torch.nn.Parameter(
+                        p.data.to(dev), requires_grad=p.requires_grad
+                    )
+                    param_memo[pid] = moved
+                    mod._parameters[p_name] = moved
+                else:
+                    param_memo[pid] = p
+            for b_name, b in list(mod._buffers.items()):
+                if b is None:
+                    continue
+                bid = id(b)
+                if bid in buf_memo:
+                    mod._buffers[b_name] = buf_memo[bid]
+                elif b.device != dev:
+                    moved_b = b.to(dev)
+                    buf_memo[bid] = moved_b
+                    mod._buffers[b_name] = moved_b
+                else:
+                    buf_memo[bid] = b
+            for child in mod.children():
+                _selective_to(child)
+
+        _selective_to(model)
+    # Verify every offloaded PLE embedding stayed frozen on CPU.
+    for ple_emb in offloaded_mods:
+        for p in ple_emb.parameters():
+            if p.device.type != "cpu" or p.requires_grad:
+                raise RuntimeError(
+                    f"Qwen4 PLE offload violated: param on {p.device} requires_grad={p.requires_grad}"
+                )
+    return model, hooks
+
+
 def discover_lora_target_modules(
     module_names: Sequence[str],
     preset: Optional[Dict[str, Any]] = None,
@@ -269,9 +406,11 @@ def discover_lora_target_modules(
     """Resolve LoRA targets from actual module names, language-model modules only.
 
     Fails closed when the resolved target set is empty, when a target would land on a
-    vision/audio/merger tower, or when GGUF SSM tensor names (ssm_in / ssm_out) appear.
+    vision/audio/merger tower, when GGUF SSM tensor names (ssm_in / ssm_out) appear,
+    or when a hybrid target would land on an MoE router, routed expert, PLE table, or indexer.
     """
     preset = preset or {}
+    family = str(preset.get("family") or "")
     allowed = set(preset.get("lora_target_modules") or DEFAULT_LORA_TARGET_LEAVES)
     targets: List[str] = []
     leaves: set = set()
@@ -298,6 +437,9 @@ def discover_lora_target_modules(
                     f"from {source}: vision/audio/merger towers must stay frozen"
                 )
             continue
+        if is_hybrid_forbidden_lora_target(path, family=family):
+            frozen.append(name)
+            continue
         if leaf in allowed and name not in seen:
             seen.add(name)
             targets.append(name)
@@ -307,8 +449,10 @@ def discover_lora_target_modules(
             f"LoRA target discovery resolved an EMPTY target set from {source}; "
             f"inspected {len(names)} module names"
         )
+    # For hybrid families, return exact resolved module paths so PEFT never leaks across
+    # similarly-named routed experts or indexer projections (P1-04).
     regex = None
-    if any("language_model" in t for t in targets):
+    if family not in FAIL_CLOSED_THINKING_FAMILIES and any("language_model" in t for t in targets):
         regex = str(preset.get("language_model_lora_regex", DEFAULT_LANGUAGE_MODEL_LORA_REGEX))
     return {
         "target_modules": sorted(targets),
@@ -425,6 +569,7 @@ CONTRACT_ARCH_FAMILY: Dict[str, str] = {
     "nemotron_h": "cascade3",
     "nemotron_h_moe": "cascade3",
     "qwen4exp": "qwen4",
+    "qwen4_moe": "qwen4",
 }
 
 # Required non-empty string fields of the Rust FamilyContract (serde, no default).
@@ -1471,6 +1616,30 @@ def _mirror_to_drive(local_dir: Path, drive_dir: Optional[Path]) -> None:
     shutil.copytree(local_dir, dst)
 
 
+def compute_selected_row_ce_loss(
+    logits: Any,
+    labels: Any,
+    token_weights: Optional[Any] = None,
+) -> Any:
+    """Compute shifted causal-LM cross-entropy selecting ONLY active supervised rows
+    (`labels != -100`) BEFORE casting to FP32 (P1-2(b): avoids allocating multi-GiB full-sequence
+    FP32 logits `[B, T, 248320]` inside HF `ForCausalLMLoss` for both `sym_w == 1.0` and `> 1.0`)."""
+    import torch.nn.functional as F
+
+    shift_logits = logits[:, :-1, :]
+    shift_labels = labels[:, 1:]
+    valid_mask = shift_labels != -100
+    if not bool(valid_mask.any()):
+        return shift_logits.sum() * 0.0
+    sel_logits = shift_logits[valid_mask].float()
+    sel_labels = shift_labels[valid_mask]
+    if token_weights is None:
+        return F.cross_entropy(sel_logits, sel_labels, reduction="mean")
+    sel_w = token_weights[:, 1:][valid_mask].float()
+    per_tok = F.cross_entropy(sel_logits, sel_labels, reduction="none")
+    return (per_tok * sel_w).sum() / sel_w.sum().clamp(min=1.0)
+
+
 def _find_latest_checkpoint(output_dir: Path, drive_dir: Optional[Path]) -> Optional[Path]:
     found: List[Tuple[int, Path]] = []
     for root in [output_dir, drive_dir]:
@@ -1794,12 +1963,19 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                 )
             model = PeftModel.from_pretrained(base_model, str(init_adapter), is_trainable=True)
         else:
-            target_modules = (
-                lora_target_discovery["language_model_regex"]
-                or lora_target_discovery["target_leaf_names"]
-                if lora_target_discovery is not None
-                else resolve_lora_target_modules(base_model, preset)
-            )
+            if lora_target_discovery is not None:
+                # Hybrid families pass exact discovered attention module paths (never broad leaf
+                # names or regexes that could match 256 routed experts or routers; P1-04).
+                target_modules = (
+                    lora_target_discovery["target_modules"]
+                    if family in FAIL_CLOSED_THINKING_FAMILIES
+                    else (
+                        lora_target_discovery["language_model_regex"]
+                        or lora_target_discovery["target_leaf_names"]
+                    )
+                )
+            else:
+                target_modules = resolve_lora_target_modules(base_model, preset)
             lora_cfg = LoraConfig(
                 r=cfg.lora_r,
                 lora_alpha=cfg.lora_alpha,
@@ -1812,7 +1988,11 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             model = get_peft_model(base_model, lora_cfg)
         freeze_multimodal_towers(model)
         assert_multimodal_towers_frozen(model)
-        model = model.to(device)
+        model, _ple_offload_hooks = move_model_to_device_preserving_cpu_offload(
+            model, device, family=family, config=model_cfg
+        )
+        lora_audit = audit_trainable_lora_parameters(model, family=family)
+        print(f"[lora-audit] {json.dumps(lora_audit)}", flush=True)
 
         raw_records = []
         for path_str in args.train_data:
@@ -1963,38 +2143,25 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             eff_accum = max(1, min(cfg.grad_accum_steps, num_microbatches - win_start_mb))
             batch = collate([tokenized[i] for i in order[start : start + cfg.batch_size]])
             token_weights = batch.pop("token_weights")
+            # P1-2(b): Always omit `labels` from `model(...)` and compute selected-row FP32 CE
+            # for ALL `sym_w` (including default `sym_w == 1.0`) so HF `ForCausalLMLoss` never
+            # materializes a full-sequence `[B, T, 248320]` FP32 logits tensor on Blackwell.
             if cfg.bf16 and device == "cuda":
                 with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                    if sym_w > 1.0:
-                        logits = model(
-                            input_ids=batch["input_ids"],
-                            attention_mask=batch["attention_mask"],
-                        ).logits
-                    else:
-                        out = model(**batch)
-            else:
-                if sym_w > 1.0:
                     logits = model(
                         input_ids=batch["input_ids"],
                         attention_mask=batch["attention_mask"],
                     ).logits
-                else:
-                    out = model(**batch)
-            if sym_w > 1.0:
-                shift_logits = logits[:, :-1, :].float()
-                shift_labels = batch["labels"][:, 1:]
-                shift_w = token_weights[:, 1:]
-                valid = (shift_labels != -100).float()
-                per_tok = F.cross_entropy(
-                    shift_logits.reshape(-1, shift_logits.size(-1)),
-                    shift_labels.reshape(-1),
-                    ignore_index=-100,
-                    reduction="none",
-                ).view_as(shift_labels)
-                eff_w = shift_w * valid
-                loss = (per_tok * eff_w).sum() / eff_w.sum().clamp(min=1.0)
             else:
-                loss = out.loss
+                logits = model(
+                    input_ids=batch["input_ids"],
+                    attention_mask=batch["attention_mask"],
+                ).logits
+            loss = compute_selected_row_ce_loss(
+                logits,
+                batch["labels"],
+                token_weights=token_weights if sym_w > 1.0 else None,
+            )
             if loss is None or not torch.isfinite(loss):
                 raise RuntimeError(f"Non-finite SFT loss at step {global_step}: {loss}")
             (loss / eff_accum).backward()

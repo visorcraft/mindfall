@@ -395,6 +395,25 @@ fn read_value(buf: &[u8], pos: &mut usize, vtype: u32, keep_full: bool) -> Resul
             *pos += 1;
             Ok(GgufVal::Bool(b))
         }
+        GGUF_TYPE_UINT8 => {
+            if *pos >= buf.len() {
+                return Err(MindfallError::Validation("truncated GGUF uint8".into()));
+            }
+            let v = u64::from(buf[*pos]);
+            *pos += 1;
+            Ok(GgufVal::Uint(v))
+        }
+        GGUF_TYPE_UINT16 => {
+            let end = pos
+                .checked_add(2)
+                .ok_or_else(|| MindfallError::Validation("GGUF offset overflow".into()))?;
+            if end > buf.len() {
+                return Err(MindfallError::Validation("truncated GGUF uint16".into()));
+            }
+            let v = u64::from(u16::from_le_bytes(buf[*pos..end].try_into().unwrap()));
+            *pos = end;
+            Ok(GgufVal::Uint(v))
+        }
         GGUF_TYPE_UINT32 => Ok(GgufVal::Uint(u64::from(read_u32(buf, pos)?))),
         GGUF_TYPE_UINT64 => Ok(GgufVal::Uint(read_u64(buf, pos)?)),
         GGUF_TYPE_STRING => {
@@ -513,11 +532,19 @@ fn validate_bare_embedder_filename(name: &str) -> Result<String> {
     Ok(cleaned.to_string())
 }
 
-/// Fail-closed verification of a Mindfall-stamped GGUF v2/v3 file.
-///
-/// Rejects unstamped/untrained GGUFs, out-of-range metadata, path-traversal embedder
-/// filenames, malformed `family_contract_json`, and any tensor-payload tampering.
-pub fn verify_mindfall_gguf_contract(path: &Path) -> Result<StampedMindfallGgufContract> {
+struct ParsedGgufShardHeader {
+    version: u32,
+    n_tensors: u64,
+    alignment: u64,
+    tensor_table_raw: Vec<u8>,
+    data_offset: u64,
+    split_no: Option<u64>,
+    split_count: Option<u64>,
+    mf_kv: BTreeMap<String, GgufVal>,
+    file: File,
+}
+
+fn parse_gguf_shard_header(path: &Path, collect_mf_kv: bool) -> Result<ParsedGgufShardHeader> {
     let meta = fs::symlink_metadata(path).map_err(|e| {
         MindfallError::Validation(format!("failed to stat GGUF {}: {e}", path.display()))
     })?;
@@ -556,18 +583,41 @@ pub fn verify_mindfall_gguf_contract(path: &Path) -> Result<StampedMindfallGgufC
     let n_kv = read_u64(&head, &mut pos)?;
 
     let mut alignment = 32u64;
+    let mut split_no: Option<u64> = None;
+    let mut split_count: Option<u64> = None;
     let mut mf_kv: BTreeMap<String, GgufVal> = BTreeMap::new();
     for _ in 0..n_kv {
         let key_bytes = read_str_bytes(&head, &mut pos, Some(GGUF_MAX_KEY_BYTES))?;
         let key = String::from_utf8_lossy(key_bytes).into_owned();
         let vtype = read_u32(&head, &mut pos)?;
-        let is_mf = key.starts_with("mindfall.");
+        let is_mf = collect_mf_kv && key.starts_with("mindfall.");
         let is_align = key == "general.alignment";
-        let val = read_value(&head, &mut pos, vtype, is_mf || is_align)?;
+        let is_split = key == "split.no" || key == "split.count";
+        let val = read_value(&head, &mut pos, vtype, is_mf || is_align || is_split)?;
         if is_align {
             if let GgufVal::Uint(a) = val {
                 if a > 0 {
                     alignment = a;
+                }
+            }
+        } else if key == "split.no" {
+            match val {
+                GgufVal::Uint(v) => split_no = Some(v),
+                _ => {
+                    return Err(MindfallError::Validation(format!(
+                        "invalid non-unsigned split.no metadata in {}",
+                        path.display()
+                    )));
+                }
+            }
+        } else if key == "split.count" {
+            match val {
+                GgufVal::Uint(v) => split_count = Some(v),
+                _ => {
+                    return Err(MindfallError::Validation(format!(
+                        "invalid non-unsigned split.count metadata in {}",
+                        path.display()
+                    )));
                 }
             }
         } else if is_mf && mf_kv.insert(key.clone(), val).is_some() {
@@ -596,13 +646,140 @@ pub fn verify_mindfall_gguf_contract(path: &Path) -> Result<StampedMindfallGgufC
         }
         pos = end;
     }
-    let tensor_table_raw = &head[tensor_table_start..pos];
+    let tensor_table_raw = head[tensor_table_start..pos].to_vec();
     let data_offset = align_up(pos as u64, alignment)?;
     if data_offset > file_size {
         return Err(MindfallError::Validation(format!(
             "GGUF data_offset {data_offset} exceeds file size {file_size}"
         )));
     }
+
+    Ok(ParsedGgufShardHeader {
+        version,
+        n_tensors,
+        alignment,
+        tensor_table_raw,
+        data_offset,
+        split_no,
+        split_count,
+        mf_kv,
+        file: fh,
+    })
+}
+
+fn discover_gguf_split_shards(
+    path: &Path,
+    split_no: Option<u64>,
+    split_count: Option<u64>,
+) -> Result<Vec<PathBuf>> {
+    let Some(count) = split_count else {
+        return Ok(vec![path.to_path_buf()]);
+    };
+    if count == 0 || count > 99_999 {
+        return Err(MindfallError::Validation(format!(
+            "invalid split.count={count} in {}",
+            path.display()
+        )));
+    }
+    if count == 1 {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    let cur_no = split_no.unwrap_or(0);
+    if cur_no >= count {
+        return Err(MindfallError::Validation(format!(
+            "invalid split.no={cur_no} for split.count={count} in {}",
+            path.display()
+        )));
+    }
+    let fname = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        MindfallError::Validation("split GGUF path has non-UTF-8 filename".into())
+    })?;
+    // Canonical GGUF split suffix: `*-XXXXX-of-YYYYY.gguf` (19 bytes at end).
+    let Some(stem_no_ext) = fname.strip_suffix(".gguf") else {
+        return Err(MindfallError::Validation(format!(
+            "split GGUF {fname:?} does not end with .gguf"
+        )));
+    };
+    let Some((prefix_and_no, total_s)) = stem_no_ext.rsplit_once("-of-") else {
+        return Err(MindfallError::Validation(format!(
+            "split GGUF {fname:?} (split.count={count}) does not follow '*-XXXXX-of-YYYYY.gguf' naming"
+        )));
+    };
+    let Some((prefix, cur_s)) = prefix_and_no.rsplit_once('-') else {
+        return Err(MindfallError::Validation(format!(
+            "split GGUF {fname:?} (split.count={count}) does not follow '*-XXXXX-of-YYYYY.gguf' naming"
+        )));
+    };
+    if cur_s.len() != 5
+        || total_s.len() != 5
+        || !cur_s.bytes().all(|b| b.is_ascii_digit())
+        || !total_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(MindfallError::Validation(format!(
+            "split GGUF {fname:?} (split.count={count}) does not follow 5-digit '*-XXXXX-of-YYYYY.gguf' naming"
+        )));
+    }
+    let parsed_total: u64 = total_s
+        .parse()
+        .map_err(|_| MindfallError::Validation(format!("invalid split suffix in {fname:?}")))?;
+    if parsed_total != count {
+        return Err(MindfallError::Validation(format!(
+            "split GGUF filename suffix {total_s} != split.count {count} in {fname:?}"
+        )));
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut shards = Vec::with_capacity(count as usize);
+    for idx in 0..count {
+        let cand = parent.join(format!("{prefix}-{:05}-of-{:05}.gguf", idx + 1, count));
+        let ok = fs::symlink_metadata(&cand)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false);
+        if !ok {
+            return Err(MindfallError::Validation(format!(
+                "missing split GGUF shard {}/{count}: expected {}",
+                idx + 1,
+                cand.display()
+            )));
+        }
+        shards.push(cand);
+    }
+    Ok(shards)
+}
+
+fn hash_single_gguf_shard(
+    hasher: &mut Sha256,
+    n_tensors: u64,
+    tensor_table_raw: &[u8],
+    data_offset: u64,
+    fh: &mut File,
+) -> Result<()> {
+    hasher.update(n_tensors.to_le_bytes());
+    hasher.update(tensor_table_raw);
+    hasher.update(b"\x00MIND_PAYLOAD\x00");
+    fh.seek(SeekFrom::Start(data_offset)).map_err(|e| {
+        MindfallError::Validation(format!("failed to seek GGUF tensor payload: {e}"))
+    })?;
+    let mut chunk = vec![0u8; STREAM_CHUNK_BYTES];
+    loop {
+        let n = fh.read(&mut chunk).map_err(|e| {
+            MindfallError::Validation(format!("failed to stream GGUF tensor payload: {e}"))
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&chunk[..n]);
+    }
+    Ok(())
+}
+
+/// Fail-closed verification of a Mindfall-stamped GGUF v2/v3 file.
+///
+/// Rejects unstamped/untrained GGUFs, out-of-range metadata, Bolt-only presets on hybrid modes,
+/// path-traversal embedder filenames, malformed `family_contract_json`, missing/tampered split
+/// shards (`split.count > 1`), and any tensor-payload tampering.
+pub fn verify_mindfall_gguf_contract(path: &Path) -> Result<StampedMindfallGgufContract> {
+    let mut parsed = parse_gguf_shard_header(path, true)?;
+    let mf_kv = std::mem::take(&mut parsed.mf_kv);
 
     let enabled = match mf_kv.get("mindfall.enabled") {
         Some(GgufVal::Bool(true)) => true,
@@ -640,6 +817,13 @@ pub fn verify_mindfall_gguf_contract(path: &Path) -> Result<StampedMindfallGgufC
             ));
         }
     };
+    // P1-1 parity with `pack_mindfall_gguf.py`: reject Bolt-only presets on hybrid CHSP/MHSP modes.
+    if mode != "mongrel_kv_v2" && matches!(kv_preset.as_str(), "l23q8_restq4" | "all_q4" | "all_q8")
+    {
+        return Err(MindfallError::Validation(format!(
+            "invalid Bolt-only mindfall.kv_preset '{kv_preset}' stamped on hybrid mode '{mode}'"
+        )));
+    }
     let kv_layers = match mf_kv.get("mindfall.kv_layers") {
         Some(GgufVal::U32Array(v)) => {
             let mut seen = HashSet::new();
@@ -715,23 +899,65 @@ pub fn verify_mindfall_gguf_contract(path: &Path) -> Result<StampedMindfallGgufC
         }
     };
 
-    // Compute canonical metadata-invariant tensor-payload SHA-256 matching pack_mindfall_gguf.py.
+    // Compute canonical metadata-invariant tensor-payload SHA-256 matching pack_mindfall_gguf.py
+    // bit-for-bit across both single-file and multi-shard (`split.count > 1`) GGUF archives.
+    let shards = discover_gguf_split_shards(path, parsed.split_no, parsed.split_count)?;
     let mut hasher = Sha256::new();
-    hasher.update(n_tensors.to_le_bytes());
-    hasher.update(tensor_table_raw);
-    hasher.update(b"\x00MIND_PAYLOAD\x00");
-    fh.seek(SeekFrom::Start(data_offset)).map_err(|e| {
-        MindfallError::Validation(format!("failed to seek GGUF tensor payload: {e}"))
-    })?;
-    let mut chunk = vec![0u8; STREAM_CHUNK_BYTES];
-    loop {
-        let n = fh.read(&mut chunk).map_err(|e| {
-            MindfallError::Validation(format!("failed to stream GGUF tensor payload: {e}"))
-        })?;
-        if n == 0 {
-            break;
+    if shards.len() == 1 {
+        hash_single_gguf_shard(
+            &mut hasher,
+            parsed.n_tensors,
+            &parsed.tensor_table_raw,
+            parsed.data_offset,
+            &mut parsed.file,
+        )?;
+    } else {
+        hasher.update(b"MIND_SPLIT_GGUF\x00");
+        hasher.update((shards.len() as u32).to_le_bytes());
+        for (expected_no, shard_path) in shards.iter().enumerate() {
+            if shard_path == path {
+                if parsed.split_count != Some(shards.len() as u64)
+                    || parsed.split_no != Some(expected_no as u64)
+                {
+                    return Err(MindfallError::Validation(format!(
+                        "split GGUF shard {} has split.no={:?}/split.count={:?} (expected {expected_no}/{})",
+                        shard_path.display(),
+                        parsed.split_no,
+                        parsed.split_count,
+                        shards.len()
+                    )));
+                }
+                hasher.update((expected_no as u32).to_le_bytes());
+                hash_single_gguf_shard(
+                    &mut hasher,
+                    parsed.n_tensors,
+                    &parsed.tensor_table_raw,
+                    parsed.data_offset,
+                    &mut parsed.file,
+                )?;
+            } else {
+                let mut s_parsed = parse_gguf_shard_header(shard_path, false)?;
+                if s_parsed.split_count != Some(shards.len() as u64)
+                    || s_parsed.split_no != Some(expected_no as u64)
+                {
+                    return Err(MindfallError::Validation(format!(
+                        "split GGUF shard {} has split.no={:?}/split.count={:?} (expected {expected_no}/{})",
+                        shard_path.display(),
+                        s_parsed.split_no,
+                        s_parsed.split_count,
+                        shards.len()
+                    )));
+                }
+                hasher.update((expected_no as u32).to_le_bytes());
+                hash_single_gguf_shard(
+                    &mut hasher,
+                    s_parsed.n_tensors,
+                    &s_parsed.tensor_table_raw,
+                    s_parsed.data_offset,
+                    &mut s_parsed.file,
+                )?;
+            }
         }
-        hasher.update(&chunk[..n]);
     }
     let digest = hasher.finalize();
     let mut actual_sha = String::with_capacity(64);
@@ -745,9 +971,9 @@ pub fn verify_mindfall_gguf_contract(path: &Path) -> Result<StampedMindfallGgufC
     }
 
     Ok(StampedMindfallGgufContract {
-        gguf_version: version,
-        n_tensors,
-        alignment,
+        gguf_version: parsed.version,
+        n_tensors: parsed.n_tensors,
+        alignment: parsed.alignment,
         enabled,
         mode,
         kv_preset,
@@ -970,5 +1196,143 @@ mod tests {
         let (id4, sha4) = reloaded.hash_or_cached(&valid_p).unwrap();
         assert_ne!(id4.size_bytes, id1.size_bytes);
         assert_ne!(sha4, sha1);
+
+        // P1-1: Hybrid modes reject Bolt-only presets (l23q8_restq4) fail-closed.
+        let bad_hyb_p = tmp.path().join("bad_hybrid_preset.gguf");
+        fs::write(
+            &bad_hyb_p,
+            build_synthetic_gguf(true, "qwen4_mhsp_v1", false),
+        )
+        .unwrap();
+        let bad_hyb_err = verify_mindfall_gguf_contract(&bad_hyb_p)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            bad_hyb_err.contains("Bolt-only mindfall.kv_preset"),
+            "unexpected error: {bad_hyb_err}"
+        );
+
+        // P1-1: Multi-shard (`split.count = 2`) GGUF hashes ALL shards bit-identically to
+        // `pack_mindfall_gguf.py` (`MIND_SPLIT_GGUF\0`), catches shard-1 tampering & absence.
+        let mk_shard = |split_no: u16,
+                        split_count: u16,
+                        payload: &[u8],
+                        stamped: Option<(&str, &str, &str)>|
+         -> Vec<u8> {
+            let mut tensor_tbl = Vec::new();
+            push_str(&mut tensor_tbl, "blk.0.weight");
+            tensor_tbl.extend_from_slice(&1u32.to_le_bytes());
+            tensor_tbl.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            tensor_tbl.extend_from_slice(&0u32.to_le_bytes());
+            tensor_tbl.extend_from_slice(&0u64.to_le_bytes());
+
+            let mut kvs: Vec<Vec<u8>> = Vec::new();
+            let mut e_no = Vec::new();
+            push_str(&mut e_no, "split.no");
+            e_no.extend_from_slice(&GGUF_TYPE_UINT16.to_le_bytes());
+            e_no.extend_from_slice(&split_no.to_le_bytes());
+            kvs.push(e_no);
+
+            let mut e_cnt = Vec::new();
+            push_str(&mut e_cnt, "split.count");
+            e_cnt.extend_from_slice(&GGUF_TYPE_UINT16.to_le_bytes());
+            e_cnt.extend_from_slice(&split_count.to_le_bytes());
+            kvs.push(e_cnt);
+
+            if let Some((mode, preset, sha)) = stamped {
+                let mut e1 = Vec::new();
+                push_str(&mut e1, "mindfall.enabled");
+                e1.extend_from_slice(&GGUF_TYPE_BOOL.to_le_bytes());
+                e1.push(1);
+                kvs.push(e1);
+
+                let mut e2 = Vec::new();
+                push_str(&mut e2, "mindfall.mode");
+                e2.extend_from_slice(&GGUF_TYPE_STRING.to_le_bytes());
+                push_str(&mut e2, mode);
+                kvs.push(e2);
+
+                let mut e3 = Vec::new();
+                push_str(&mut e3, "mindfall.kv_preset");
+                e3.extend_from_slice(&GGUF_TYPE_STRING.to_le_bytes());
+                push_str(&mut e3, preset);
+                kvs.push(e3);
+
+                let mut e4 = Vec::new();
+                push_str(&mut e4, "mindfall.canonical_tensor_sha256");
+                e4.extend_from_slice(&GGUF_TYPE_STRING.to_le_bytes());
+                push_str(&mut e4, sha);
+                kvs.push(e4);
+            }
+
+            let mut out = Vec::new();
+            out.extend_from_slice(GGUF_MAGIC);
+            out.extend_from_slice(&3u32.to_le_bytes());
+            out.extend_from_slice(&1u64.to_le_bytes());
+            out.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+            for e in kvs {
+                out.extend_from_slice(&e);
+            }
+            out.extend_from_slice(&tensor_tbl);
+            while out.len() % 32 != 0 {
+                out.push(0);
+            }
+            out.extend_from_slice(payload);
+            out
+        };
+
+        let p0 = vec![0xAAu8; 64];
+        let p1 = vec![0xBBu8; 64];
+        let mut tt0 = Vec::new();
+        push_str(&mut tt0, "blk.0.weight");
+        tt0.extend_from_slice(&1u32.to_le_bytes());
+        tt0.extend_from_slice(&(p0.len() as u64).to_le_bytes());
+        tt0.extend_from_slice(&0u32.to_le_bytes());
+        tt0.extend_from_slice(&0u64.to_le_bytes());
+        let mut h = Sha256::new();
+        h.update(b"MIND_SPLIT_GGUF\x00");
+        h.update(2u32.to_le_bytes());
+        h.update(0u32.to_le_bytes());
+        h.update(1u64.to_le_bytes());
+        h.update(&tt0);
+        h.update(b"\x00MIND_PAYLOAD\x00");
+        h.update(&p0);
+        h.update(1u32.to_le_bytes());
+        h.update(1u64.to_le_bytes());
+        h.update(&tt0);
+        h.update(b"\x00MIND_PAYLOAD\x00");
+        h.update(&p1);
+        let split_sha: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+
+        let s0_path = tmp.path().join("qwen4-00001-of-00002.gguf");
+        let s1_path = tmp.path().join("qwen4-00002-of-00002.gguf");
+        fs::write(
+            &s0_path,
+            mk_shard(
+                0,
+                2,
+                &p0,
+                Some(("qwen4_mhsp_v1", "mhsp_v1_fp32_q8", &split_sha)),
+            ),
+        )
+        .unwrap();
+        fs::write(&s1_path, mk_shard(1, 2, &p1, None)).unwrap();
+
+        let verified_split = verify_mindfall_gguf_contract(&s0_path).unwrap();
+        assert_eq!(verified_split.mode, "qwen4_mhsp_v1");
+        assert_eq!(verified_split.kv_preset, "mhsp_v1_fp32_q8");
+        assert_eq!(verified_split.canonical_tensor_sha256, split_sha);
+
+        // Tampering shard 1 fails closed.
+        let p1_bad = vec![0xCCu8; 64];
+        fs::write(&s1_path, mk_shard(1, 2, &p1_bad, None)).unwrap();
+        assert!(verify_mindfall_gguf_contract(&s0_path).is_err());
+
+        // Missing shard 1 fails closed.
+        fs::remove_file(&s1_path).unwrap();
+        let miss_err = verify_mindfall_gguf_contract(&s0_path)
+            .unwrap_err()
+            .to_string();
+        assert!(miss_err.contains("missing split GGUF shard"), "{miss_err}");
     }
 }

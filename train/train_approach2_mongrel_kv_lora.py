@@ -1025,6 +1025,74 @@ def _extract_copied_symbols(doc_txt: str, answer: str) -> List[str]:
     return [s for s in sorted(ans_syms) if s in doc_syms]
 
 
+def run_contrastive_binding_forwards_and_backward(
+    torch_mod: Any,
+    model: Any,
+    controller: Any,
+    *,
+    scope_layers: Sequence[int],
+    device: Any,
+    doc_kv: Dict[int, Any],
+    neg_kv: Dict[int, Any],
+    b_in_p: Any,
+    b_pos_p: Any,
+    b_cp_p: Any,
+    b_in_n: Any,
+    b_pos_n: Any,
+    b_cp_n: Any,
+    tok_a: int,
+    tok_b: int,
+    margin: float,
+    binding_weight: float,
+    shuf_kv: Optional[Dict[int, Any]] = None,
+    shuf_weight: float = 0.0,
+) -> Optional[float]:
+    """Run multi-document contrastive binding (pos / neg / optional shuffled-V) + `.backward()`
+    with `gradient_checkpointing` disabled across the ENTIRE forward+backward region (P1-5).
+
+    Non-reentrant gradient checkpointing recomputes earlier forwards during `.backward()` while
+    reading mutable controller KV state; keeping GC disabled across all contrastive forwards
+    and the combined `.backward()` guarantees exact parity with non-checkpointed execution on
+    both equal-length and unequal-length documents, unconditionally restoring GC flags in `finally:`.
+    """
+    saved_cb_gc: List[Tuple[Any, bool]] = []
+    for _mod in model.modules():
+        if getattr(_mod, "gradient_checkpointing", False):
+            saved_cb_gc.append((_mod, True))
+            setattr(_mod, "gradient_checkpointing", False)
+    try:
+        controller.set_concat_kv(doc_kv, scope_layers, target_device=device)
+        out_pos = model(input_ids=b_in_p, position_ids=b_pos_p, cache_position=b_cp_p, use_cache=False)
+        pos_div = out_pos.logits[0, -1, :]
+        controller.set_concat_kv(neg_kv, scope_layers, target_device=device)
+        out_neg = model(input_ids=b_in_n, position_ids=b_pos_n, cache_position=b_cp_n, use_cache=False)
+        neg_div = out_neg.logits[0, -1, :]
+        shuf_div = None
+        out_shuf = None
+        if float(shuf_weight) > 0.0 and shuf_kv is not None:
+            controller.set_concat_kv(shuf_kv, scope_layers, target_device=device)
+            out_shuf = model(input_ids=b_in_p, position_ids=b_pos_p, cache_position=b_cp_p, use_cache=False)
+            shuf_div = out_shuf.logits[0, -1, :]
+        cb_loss, _, _, _ = compute_contrastive_binding_loss(
+            torch_mod,
+            pos_div,
+            neg_div,
+            tok_a,
+            tok_b,
+            margin=margin,
+            shuf_logits_at_div=shuf_div,
+            shuf_weight=shuf_weight,
+        )
+        cb_val = float(cb_loss.detach())
+        if math.isfinite(cb_val):
+            (float(binding_weight) * cb_loss).backward()
+            return cb_val
+        return None
+    finally:
+        for _mod, _prev_gc in saved_cb_gc:
+            setattr(_mod, "gradient_checkpointing", _prev_gc)
+
+
 def _compute_weighted_ce_loss_with_offsets(
     torch_mod: Any,
     logits: Any,
@@ -1514,7 +1582,6 @@ def compute_decomposed_memory_attn_loss(
         if en_p > st_p:
             valid_chunks.append((str(cid_s), st_p, en_p))
 
-    eps = 1e-6
     h_ramp = max(1, int(head_ramp_tokens))
     for li in global_attn_layers:
         li_i = int(li)
@@ -1524,45 +1591,80 @@ def compute_decomposed_memory_attn_loss(
         t_scores, t_valid = teacher_attn_scores[li_i]
         if tuple(s_scores.shape) != tuple(t_scores.shape) or int(s_scores.shape[-1]) < d_len:
             continue
-        valid_m = (s_valid & t_valid).to(device=s_scores.device)
+        s_f = s_scores.float()
+        t_f = t_scores.float().detach()
+        valid_m = (s_valid & t_valid).to(device=s_scores.device).expand_as(s_f)
         if not bool(valid_m.any()):
             continue
-        s_masked = s_scores.float().masked_fill(~valid_m, -1e9)
-        t_masked = t_scores.float().detach().masked_fill(~valid_m, -1e9)
+        s_masked = s_f.masked_fill(~valid_m, -1e9)
+        t_masked = t_f.masked_fill(~valid_m, -1e9)
 
-        if float(gate_kl_weight) > 0.0:
-            s_p = torch_mod.nn.functional.softmax(s_masked, dim=-1)
-            t_p = torch_mod.nn.functional.softmax(t_masked, dim=-1)
-            s_p = torch_mod.where(valid_m, s_p, torch_mod.zeros_like(s_p))
-            t_p = torch_mod.where(valid_m, t_p, torch_mod.zeros_like(t_p))
-            m_s = s_p[..., :d_len].sum(dim=-1).clamp(eps, 1.0 - eps)
-            m_t = t_p[..., :d_len].sum(dim=-1).clamp(eps, 1.0 - eps).detach()
-            bern_kl = m_t * (m_t.log() - m_s.log()) + (1.0 - m_t) * (
-                (1.0 - m_t).log() - (1.0 - m_s).log()
-            )
-            gate_terms.append(bern_kl.mean())
+        if float(gate_kl_weight) > 0.0 and int(s_f.shape[-1]) > d_len:
+            # P1-6: Exact logit-space Bernoulli KL (`binary_cross_entropy_with_logits` - H(m_T))
+            # over supported rows that have at least one valid doc key AND one valid self key.
+            # Keeps corrective gradients live even at extreme log-odds (|z_S| >= 20) where
+            # probability clamping kills dL/dz_S to 0, and stays exact at endpoints m_T in {0, 1}.
+            doc_valid = valid_m[..., :d_len]
+            self_valid = valid_m[..., d_len:]
+            row_supported = doc_valid.any(dim=-1) & self_valid.any(dim=-1)
+            if bool(row_supported.any()):
+                s_sup = s_f[row_supported]
+                t_sup = t_f[row_supported]
+                dv_sup = doc_valid[row_supported]
+                sv_sup = self_valid[row_supported]
+                neg_inf = float("-inf")
+                z_s = torch_mod.logsumexp(
+                    s_sup[:, :d_len].masked_fill(~dv_sup, neg_inf), dim=-1
+                ) - torch_mod.logsumexp(
+                    s_sup[:, d_len:].masked_fill(~sv_sup, neg_inf), dim=-1
+                )
+                z_t = (
+                    torch_mod.logsumexp(
+                        t_sup[:, :d_len].masked_fill(~dv_sup, neg_inf), dim=-1
+                    )
+                    - torch_mod.logsumexp(
+                        t_sup[:, d_len:].masked_fill(~sv_sup, neg_inf), dim=-1
+                    )
+                ).detach()
+                m_t = torch_mod.sigmoid(z_t)
+                ce = torch_mod.nn.functional.binary_cross_entropy_with_logits(
+                    z_s, m_t, reduction="none"
+                )
+                h_t = -(
+                    torch_mod.xlogy(m_t, m_t)
+                    + torch_mod.xlogy(1.0 - m_t, 1.0 - m_t)
+                )
+                bern_kl = (ce - h_t).clamp_min(0.0)
+                if bool(torch_mod.isfinite(bern_kl).all()):
+                    gate_terms.append(bern_kl.mean())
 
-        if float(pairwise_odds_weight) > 0.0 and len(valid_chunks) >= 2:
+        if float(pairwise_odds_weight) > 0.0 and len(valid_chunks) >= 1:
             q_cnt = int(s_masked.shape[2])
             cite_rel = (
                 max(0, min(q_cnt, int(cite_close_qa_idx) - int(q_start_offset)))
                 if cite_close_qa_idx is not None
                 else q_cnt
             )
-            # Group chunk log-masses per chunk ID (merging if split across intervals).
+            # Group chunk log-masses per chunk ID (merging if split across intervals),
+            # tracking per-chunk validity masks so invalid/masked competitor spans never dilute loss.
             chunk_s_lse: Dict[str, Any] = {}
             chunk_t_lse: Dict[str, Any] = {}
-            chunk_span_by_id: Dict[str, Tuple[int, int]] = {}
+            chunk_valid: Dict[str, Any] = {}
+            chunk_spans_by_id: Dict[str, List[Tuple[int, int]]] = {}
             for cid_s, st_p, en_p in valid_chunks:
                 sl = torch_mod.logsumexp(s_masked[..., st_p:en_p], dim=-1)
                 tl = torch_mod.logsumexp(t_masked[..., st_p:en_p], dim=-1)
+                cv = valid_m[..., st_p:en_p].any(dim=-1)
                 if cid_s in chunk_s_lse:
                     chunk_s_lse[cid_s] = torch_mod.logaddexp(chunk_s_lse[cid_s], sl)
                     chunk_t_lse[cid_s] = torch_mod.logaddexp(chunk_t_lse[cid_s], tl)
+                    chunk_valid[cid_s] = chunk_valid[cid_s] | cv
+                    chunk_spans_by_id[cid_s].append((st_p, en_p))
                 else:
                     chunk_s_lse[cid_s] = sl
                     chunk_t_lse[cid_s] = tl
-                    chunk_span_by_id[cid_s] = (st_p, en_p)
+                    chunk_valid[cid_s] = cv
+                    chunk_spans_by_id[cid_s] = [(st_p, en_p)]
 
             phase_slices: List[Tuple[int, int, Optional[str]]] = []
             if cite_rel > 0 and rank0_id is not None and str(rank0_id) in chunk_s_lse:
@@ -1576,27 +1678,42 @@ def compute_decomposed_memory_attn_loss(
                     continue
                 s_tgt = chunk_s_lse[tgt_cid][:, :, q0:q1]
                 t_tgt = chunk_t_lse[tgt_cid][:, :, q0:q1].detach()
-                for comp_cid in chunk_s_lse:
-                    if comp_cid == tgt_cid:
+                v_tgt = chunk_valid[tgt_cid][:, :, q0:q1]
+                if len(chunk_s_lse) >= 2:
+                    for comp_cid in chunk_s_lse:
+                        if comp_cid == tgt_cid:
+                            continue
+                        pair_v = v_tgt & chunk_valid[comp_cid][:, :, q0:q1]
+                        if not bool(pair_v.any()):
+                            continue
+                        s_odds = (s_tgt - chunk_s_lse[comp_cid][:, :, q0:q1])[pair_v]
+                        t_odds = (t_tgt - chunk_t_lse[comp_cid][:, :, q0:q1]).detach()[pair_v]
+                        layer_odds.append(
+                            torch_mod.nn.functional.huber_loss(s_odds, t_odds, delta=1.0)
+                        )
+                # P2-4: Compute within-chunk head-vs-tail odds independently of multi-chunk
+                # availability so even a single long chunk receives head-vs-tail supervision.
+                for st_t, en_t in chunk_spans_by_id[tgt_cid]:
+                    if (en_t - st_t) <= h_ramp:
                         continue
-                    s_odds = s_tgt - chunk_s_lse[comp_cid][:, :, q0:q1]
-                    t_odds = (t_tgt - chunk_t_lse[comp_cid][:, :, q0:q1]).detach()
-                    layer_odds.append(
-                        torch_mod.nn.functional.huber_loss(s_odds, t_odds, delta=1.0)
-                    )
-                st_t, en_t = chunk_span_by_id[tgt_cid]
-                if (en_t - st_t) > h_ramp:
+                    v_hd = valid_m[:, :, q0:q1, st_t : st_t + h_ramp].any(dim=-1)
+                    v_tl = valid_m[:, :, q0:q1, st_t + h_ramp : en_t].any(dim=-1)
+                    ht_v = v_hd & v_tl
+                    if not bool(ht_v.any()):
+                        continue
                     s_hd = torch_mod.logsumexp(s_masked[:, :, q0:q1, st_t : st_t + h_ramp], dim=-1)
                     s_tl = torch_mod.logsumexp(s_masked[:, :, q0:q1, st_t + h_ramp : en_t], dim=-1)
                     t_hd = torch_mod.logsumexp(t_masked[:, :, q0:q1, st_t : st_t + h_ramp], dim=-1)
                     t_tl = torch_mod.logsumexp(t_masked[:, :, q0:q1, st_t + h_ramp : en_t], dim=-1)
                     layer_odds.append(
                         torch_mod.nn.functional.huber_loss(
-                            s_hd - s_tl, (t_hd - t_tl).detach(), delta=1.0
+                            (s_hd - s_tl)[ht_v], (t_hd - t_tl).detach()[ht_v], delta=1.0
                         )
                     )
             if layer_odds:
-                odds_terms.append(torch_mod.stack(layer_odds).mean())
+                o_stack = torch_mod.stack(layer_odds)
+                if bool(torch_mod.isfinite(o_stack).all()):
+                    odds_terms.append(o_stack.mean())
 
     total_loss = None
     gate_val: Optional[float] = None
@@ -4053,36 +4170,33 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                         elif q_kind == "bits":
                                             neg_kv = _quantize_pages(neg_kv, scope_layers, q_val)
                                         b_pos_n = torch.arange(neg_d_len, neg_d_len + len(neg_qa_ids), dtype=torch.long, device=device).unsqueeze(0)
-                                        controller.set_concat_kv(doc_kv, scope_layers, target_device=device)
-                                        out_pos = peft_model(input_ids=b_in_p, position_ids=b_pos_p, cache_position=b_cp_p, use_cache=False)
-                                        pos_div = out_pos.logits[0, -1, :]
-                                        controller.set_concat_kv(neg_kv, scope_layers, target_device=device)
-                                        out_neg = peft_model(input_ids=b_in_n, position_ids=b_pos_n, cache_position=b_cp_n, use_cache=False)
-                                        neg_div = out_neg.logits[0, -1, :]
-                                        shuf_div = None
-                                        out_shuf = None
                                         if contrastive_shuffled_v_weight > 0.0:
                                             shuf_kv = _shuffle_kv_pages_values(doc_kv, args.seed + completed_steps * 31 + valid_count)
-                                            controller.set_concat_kv(shuf_kv, scope_layers, target_device=device)
-                                            out_shuf = peft_model(input_ids=b_in_p, position_ids=b_pos_p, cache_position=b_cp_p, use_cache=False)
-                                            shuf_div = out_shuf.logits[0, -1, :]
-                                        cb_loss, _, _, _ = compute_contrastive_binding_loss(
+                                        cb_val = run_contrastive_binding_forwards_and_backward(
                                             torch,
-                                            pos_div,
-                                            neg_div,
-                                            tok_a,
-                                            tok_b,
+                                            peft_model,
+                                            controller,
+                                            scope_layers=scope_layers,
+                                            device=device,
+                                            doc_kv=doc_kv,
+                                            neg_kv=neg_kv,
+                                            b_in_p=b_in_p,
+                                            b_pos_p=b_pos_p,
+                                            b_cp_p=b_cp_p,
+                                            b_in_n=b_in_n,
+                                            b_pos_n=b_pos_n,
+                                            b_cp_n=b_cp_n,
+                                            tok_a=tok_a,
+                                            tok_b=tok_b,
                                             margin=contrastive_binding_margin,
-                                            shuf_logits_at_div=shuf_div,
+                                            binding_weight=contrastive_binding_weight,
+                                            shuf_kv=shuf_kv,
                                             shuf_weight=contrastive_shuffled_v_weight,
                                         )
-                                        cb_val = float(cb_loss.detach())
-                                        if math.isfinite(cb_val):
-                                            (contrastive_binding_weight * cb_loss).backward()
+                                        if cb_val is not None:
                                             accum_binding_val += cb_val
                                             accum_binding_count += 1
                                             binding_applied_count += 1
-                                        del cb_loss, out_pos, out_neg, out_shuf
                                     finally:
                                         controller.set_off()
                                         del neg_kv, shuf_kv, b_in_p, b_pos_p, b_cp_p, b_in_n, b_cp_n

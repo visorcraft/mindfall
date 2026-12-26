@@ -6243,9 +6243,9 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         opt = torch.optim.AdamW(student.parameters(), lr=5e-2)
         kl_vals = []
         losses = []
-        for qa_ids, ans_txt, q_len in (
-            ([1, 2, 3, 4, 5], "42", 2),
-            ([6, 7, 8], "9", 2),  # 1-token supervised answer edge case!
+        for qa_ids, ans_txt, q_len, ans_offsets in (
+            ([1, 2, 3, 4, 5], "42", 2, [(0, 1), (1, 2)]),
+            ([6, 7, 8], "9", 2, [(0, 1)]),  # 1-token supervised answer edge case!
         ):
             opt.zero_grad()
             inp = torch.tensor([qa_ids], dtype=torch.long)
@@ -6257,7 +6257,7 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
                 s_logits,
                 qa_ids,
                 ans_txt,
-                [(0, len(ans_txt))],
+                ans_offsets,
                 q_len,
                 [ans_txt],
                 2.5,
@@ -12069,14 +12069,16 @@ class TestS2FamilyPresetsExport(unittest.TestCase):
         record = t1.discover_lora_target_modules(
             [
                 "model.language_model.layers.0.self_attn.q_proj.weight",
+                "model.language_model.layers.0.self_attn.v_proj.weight",
                 "model.language_model.layers.0.mlp.up_proj.weight",
                 "model.vision_tower.embeddings.patch_embedding.weight",
             ],
             preset,
             source="hf",
         )
+        # Hybrid presets default to attention-only Q/K/V/O (exact target paths, no routed experts).
         self.assertEqual(len(record["target_modules"]), 2)
-        self.assertIn("language_model", record["language_model_regex"])
+        self.assertIsNone(record["language_model_regex"])
         self.assertEqual(len(record["frozen_multimodal_modules"]), 1)
 
     def test_enable_thinking_fails_closed_for_new_families(self) -> None:
@@ -12334,36 +12336,56 @@ class TestS2FamilyPresetsExport(unittest.TestCase):
             t1.render_sft_example(rec, tokenizer=EffortRejectingTokenizer(), family='qwen4')
 
     def test_new_family_lora_leaves_cover_mamba2_and_qwen4_modules(self) -> None:
+        # P1-04: Safe default hybrid LoRA targets attention Q/K/V/O ONLY, explicitly freezing
+        # MoE router `gate`, all 256 routed experts, Mamba-2/GDN recurrent projections,
+        # CPU-offloaded `ple_embedding`, and QSA `indexer`.
         cascade = t1.discover_lora_target_modules(
             [
                 'model.layers.0.mixer.in_proj.weight',
                 'model.layers.0.mixer.out_proj.weight',
                 'model.layers.0.mlp.gate.weight',
-                'model.layers.0.self_attn.q_proj.weight',
-                'model.layers.0.mlp.up_proj.weight',
+                'model.layers.5.self_attn.q_proj.weight',
+                'model.layers.5.self_attn.k_proj.weight',
+                'model.layers.5.self_attn.v_proj.weight',
+                'model.layers.5.self_attn.o_proj.weight',
+                'model.layers.0.mlp.experts.0.up_proj.weight',
             ],
             t1.MODEL_PRESETS['cascade-3-30b-a3b'],
             source='hf',
         )
         self.assertEqual(
             cascade['target_leaf_names'],
-            ['gate', 'in_proj', 'out_proj', 'q_proj', 'up_proj'],
+            ['k_proj', 'o_proj', 'q_proj', 'v_proj'],
         )
+        self.assertFalse(any('gate' in m or 'experts' in m for m in cascade['target_modules']))
         qwen = t1.discover_lora_target_modules(
             [
-                'model.layers.0.qsa.q_proj.weight',
-                'model.layers.0.gdn.in_proj.weight',
-                'model.layers.0.gdn.out_proj.weight',
-                'model.layers.0.mlp.shared_expert.gate_proj.weight',
-                'model.layers.0.mlp.shared_expert.up_proj.weight',
-                'model.layers.0.mlp.shared_expert.down_proj.weight',
+                'model.layers.3.self_attn.q_proj.weight',
+                'model.layers.3.self_attn.k_proj.weight',
+                'model.layers.3.self_attn.v_proj.weight',
+                'model.layers.3.self_attn.o_proj.weight',
+                'model.layers.3.self_attn.indexer.q_proj.weight',
+                'model.layers.1.ple.ple_embedding.weight',
+                'model.layers.0.linear_attn.in_proj.weight',
+                'model.layers.0.mlp.gate.weight',
+                'model.layers.0.mlp.experts.0.gate_proj.weight',
+                'model.layers.0.mlp.experts.0.up_proj.weight',
+                'model.layers.0.mlp.experts.0.down_proj.weight',
             ],
             t1.MODEL_PRESETS['qwen4-35b-a3b'],
             source='hf',
         )
         self.assertEqual(
             qwen['target_leaf_names'],
-            ['down_proj', 'gate_proj', 'in_proj', 'out_proj', 'q_proj', 'up_proj'],
+            ['k_proj', 'o_proj', 'q_proj', 'v_proj'],
+        )
+        self.assertEqual(len(qwen['target_modules']), 4)
+        self.assertFalse(
+            any(
+                tok in m
+                for m in qwen['target_modules']
+                for tok in ('experts', 'indexer', 'ple_embedding', '.gate')
+            )
         )
         # Bolt defaults must not gain the new leaves.
         self.assertEqual(
@@ -13201,12 +13223,14 @@ class TestS4HybridStateEval(unittest.TestCase):
         with self.assertRaises(ehs.FixtureError):
             ehs.evaluate_parity_case(hybrid_case('x', 'fresh', 'cpu'), family='bolt')
 
+        # Real Qwen4 census: idx_top_k=2048, kpool=4 -> sparse threshold = 2051.
+        # Post-restore continuation starts at pos0=2048 == prefix_len and crosses 2051 -> 2112.
         qwen_cases = [
-            hybrid_case('fresh_cpu', 'fresh', 'cpu', pos0=0, n=2048, idx_top_k=512, kpool=256),
-            hybrid_case('fresh_accel', 'fresh', 'npu', pos0=0, n=2048, idx_top_k=512, kpool=256),
-            hybrid_case('reused_cpu', 'reused', 'cpu', pos0=0, n=2048, idx_top_k=512, kpool=256),
-            hybrid_case('reused_accel', 'reused', 'accelerated', pos0=0, n=2048, idx_top_k=512, kpool=256),
-            control_case(),
+            hybrid_case('fresh_cpu', 'fresh', 'cpu', prefix_len=2048, pos0=2048, n=64, idx_top_k=2048, kpool=4, tmax=4096),
+            hybrid_case('fresh_accel', 'fresh', 'npu', prefix_len=2048, pos0=2048, n=64, idx_top_k=2048, kpool=4, tmax=4096),
+            hybrid_case('reused_cpu', 'reused', 'cpu', prefix_len=2048, pos0=2048, n=64, idx_top_k=2048, kpool=4, tmax=4096),
+            hybrid_case('reused_accel', 'reused', 'accelerated', prefix_len=2048, pos0=2048, n=64, idx_top_k=2048, kpool=4, tmax=4096),
+            control_case(prefix_len=2048),
         ]
         qwen = ehs.run_parity_gate(family='qwen4', cases=qwen_cases)
         self.assertTrue(qwen['passed'], qwen['failures'])
@@ -13218,7 +13242,7 @@ class TestS4HybridStateEval(unittest.TestCase):
         )
         self.assertTrue(all(case['qsa_sparse_threshold_crossed'] for case in qwen['cases'][:4]))
 
-        # P0 parity-gate hardening regressions (Codex #524 / #525):
+        # P0 parity-gate hardening regressions (Codex #524 / #525 / #557 P1-7 & P0-08):
         # 1. Extra failing hybrid case (e.g. invalid reference_kind) MUST fail aggregate gate.
         extra_bad_ref = ehs.run_parity_gate(
             family='qwen4',
@@ -13228,10 +13252,11 @@ class TestS4HybridStateEval(unittest.TestCase):
                     'fresh',
                     'cpu',
                     reference_kind='truncated_cache',
-                    pos0=0,
-                    n=2048,
-                    idx_top_k=512,
-                    kpool=256,
+                    prefix_len=2048,
+                    pos0=2048,
+                    n=64,
+                    idx_top_k=2048,
+                    kpool=4,
                 )
             ],
         )
@@ -13242,11 +13267,11 @@ class TestS4HybridStateEval(unittest.TestCase):
         rounded_cos_fail = ehs.run_parity_gate(
             family='qwen4',
             cases=[
-                hybrid_case('fresh_cpu', 'fresh', 'cpu', cosine=0.9949999, pos0=0, n=2048, idx_top_k=512, kpool=256),
-                hybrid_case('fresh_accel', 'fresh', 'npu', pos0=0, n=2048, idx_top_k=512, kpool=256),
-                hybrid_case('reused_cpu', 'reused', 'cpu', pos0=0, n=2048, idx_top_k=512, kpool=256),
-                hybrid_case('reused_accel', 'reused', 'accelerated', pos0=0, n=2048, idx_top_k=512, kpool=256),
-                control_case(),
+                hybrid_case('fresh_cpu', 'fresh', 'cpu', cosine=0.9949999, prefix_len=2048, pos0=2048, n=64, idx_top_k=2048, kpool=4),
+                hybrid_case('fresh_accel', 'fresh', 'npu', prefix_len=2048, pos0=2048, n=64, idx_top_k=2048, kpool=4),
+                hybrid_case('reused_cpu', 'reused', 'cpu', prefix_len=2048, pos0=2048, n=64, idx_top_k=2048, kpool=4),
+                hybrid_case('reused_accel', 'reused', 'accelerated', prefix_len=2048, pos0=2048, n=64, idx_top_k=2048, kpool=4),
+                control_case(prefix_len=2048),
             ],
         )
         self.assertFalse(rounded_cos_fail['passed'])
@@ -13267,15 +13292,16 @@ class TestS4HybridStateEval(unittest.TestCase):
                     restored_top1=1,
                     reference_top1=1,
                     cosine=None,
-                    pos0=0,
-                    n=2048,
-                    idx_top_k=512,
-                    kpool=256,
+                    prefix_len=2048,
+                    pos0=2048,
+                    n=64,
+                    idx_top_k=2048,
+                    kpool=4,
                 ),
-                hybrid_case('fresh_accel', 'fresh', 'npu', pos0=0, n=2048, idx_top_k=512, kpool=256),
-                hybrid_case('reused_cpu', 'reused', 'cpu', pos0=0, n=2048, idx_top_k=512, kpool=256),
-                hybrid_case('reused_accel', 'reused', 'accelerated', pos0=0, n=2048, idx_top_k=512, kpool=256),
-                control_case(),
+                hybrid_case('fresh_accel', 'fresh', 'npu', prefix_len=2048, pos0=2048, n=64, idx_top_k=2048, kpool=4),
+                hybrid_case('reused_cpu', 'reused', 'cpu', prefix_len=2048, pos0=2048, n=64, idx_top_k=2048, kpool=4),
+                hybrid_case('reused_accel', 'reused', 'accelerated', prefix_len=2048, pos0=2048, n=64, idx_top_k=2048, kpool=4),
+                control_case(prefix_len=2048),
             ],
         )
         self.assertFalse(contra_top1['passed'])
@@ -13287,9 +13313,9 @@ class TestS4HybridStateEval(unittest.TestCase):
         diag_only = ehs.run_parity_gate(
             family='qwen4',
             cases=[
-                hybrid_case('fresh_cpu', 'fresh', 'cpu', pos0=0, n=2048, idx_top_k=512, kpool=256),
-                hybrid_case('reused_accel', 'reused', 'accelerated', pos0=0, n=2048, idx_top_k=512, kpool=256),
-                control_case(),
+                hybrid_case('fresh_cpu', 'fresh', 'cpu', prefix_len=2048, pos0=2048, n=64, idx_top_k=2048, kpool=4),
+                hybrid_case('reused_accel', 'reused', 'accelerated', prefix_len=2048, pos0=2048, n=64, idx_top_k=2048, kpool=4),
+                control_case(prefix_len=2048),
             ],
         )
         self.assertFalse(diag_only['passed'])
@@ -13299,11 +13325,11 @@ class TestS4HybridStateEval(unittest.TestCase):
         already_sparse = ehs.run_parity_gate(
             family='qwen4',
             cases=[
-                hybrid_case('fresh_cpu', 'fresh', 'cpu', pos0=1024, n=64, idx_top_k=512, kpool=256),
-                hybrid_case('fresh_accel', 'fresh', 'npu', pos0=1024, n=64, idx_top_k=512, kpool=256),
-                hybrid_case('reused_cpu', 'reused', 'cpu', pos0=1024, n=64, idx_top_k=512, kpool=256),
-                hybrid_case('reused_accel', 'reused', 'accelerated', pos0=1024, n=64, idx_top_k=512, kpool=256),
-                control_case(),
+                hybrid_case('fresh_cpu', 'fresh', 'cpu', prefix_len=2100, pos0=2100, n=64, idx_top_k=2048, kpool=4),
+                hybrid_case('fresh_accel', 'fresh', 'npu', prefix_len=2100, pos0=2100, n=64, idx_top_k=2048, kpool=4),
+                hybrid_case('reused_cpu', 'reused', 'cpu', prefix_len=2100, pos0=2100, n=64, idx_top_k=2048, kpool=4),
+                hybrid_case('reused_accel', 'reused', 'accelerated', prefix_len=2100, pos0=2100, n=64, idx_top_k=2048, kpool=4),
+                control_case(prefix_len=2100),
             ],
         )
         self.assertFalse(already_sparse['passed'])
@@ -13311,14 +13337,58 @@ class TestS4HybridStateEval(unittest.TestCase):
         self.assertTrue(already_sparse['cases'][0]['qsa_sparse_active'])
         self.assertFalse(already_sparse['cases'][0]['qsa_sparse_threshold_crossed'])
 
+        # 6. P1-7B / P0-08: Physically impossible pos0 < prefix_len, tiny spoofed idx_top_k=1,
+        #    and tmax=2048 MUST fail closed!
+        impossible_pos0 = ehs.run_parity_gate(
+            family='qwen4',
+            cases=[
+                hybrid_case('fresh_cpu', 'fresh', 'cpu', prefix_len=1024, pos0=0, n=2048, idx_top_k=2048, kpool=4),
+                hybrid_case('fresh_accel', 'fresh', 'npu', prefix_len=1024, pos0=0, n=2048, idx_top_k=2048, kpool=4),
+                hybrid_case('reused_cpu', 'reused', 'cpu', prefix_len=1024, pos0=0, n=2048, idx_top_k=2048, kpool=4),
+                hybrid_case('reused_accel', 'reused', 'accelerated', prefix_len=1024, pos0=0, n=2048, idx_top_k=2048, kpool=4),
+                control_case(prefix_len=1024),
+            ],
+        )
+        self.assertFalse(impossible_pos0['passed'])
+        self.assertIn('invalid_continuation_pos0', impossible_pos0['cases'][0]['coverage_failures'])
+
+        spoofed_geom = ehs.run_parity_gate(
+            family='qwen4',
+            cases=[
+                hybrid_case('fresh_cpu', 'fresh', 'cpu', prefix_len=1024, pos0=1024, n=2, idx_top_k=1, kpool=1),
+                hybrid_case('fresh_accel', 'fresh', 'npu', prefix_len=1024, pos0=1024, n=2, idx_top_k=1, kpool=1),
+                hybrid_case('reused_cpu', 'reused', 'cpu', prefix_len=1024, pos0=1024, n=2, idx_top_k=1, kpool=1),
+                hybrid_case('reused_accel', 'reused', 'accelerated', prefix_len=1024, pos0=1024, n=2, idx_top_k=1, kpool=1),
+                control_case(prefix_len=1024),
+            ],
+        )
+        self.assertFalse(spoofed_geom['passed'])
+        self.assertIn('invalid_sparse_threshold_geometry', spoofed_geom['cases'][0]['coverage_failures'])
+
+        # 7. P1-7A: Invalid attention-only controls (prefix_len=0, NaN cosine, invalid slot/path,
+        #    cosine > 1.0, or missing finite=True) MUST NEVER satisfy attention_only_control_fails_parity!
+        for bad_ctrl in (
+            control_case(prefix_len=0),
+            control_case(cosine=float('nan'), restored_top1=7, reference_top1=41),
+            control_case(cosine=1.5, restored_top1=7, reference_top1=41),
+            control_case(slot='bogus', path='bogus'),
+            {k: v for k, v in control_case(prefix_len=2048).items() if k != 'finite'},
+        ):
+            bad_ctrl_res = ehs.run_parity_gate(
+                family='qwen4',
+                cases=qwen_cases[:4] + [bad_ctrl],
+            )
+            self.assertFalse(bad_ctrl_res['passed'], f'invalid control passed: {bad_ctrl}')
+            self.assertIn('attention_only_control_fails_parity', bad_ctrl_res['failures'])
+
         below = ehs.run_parity_gate(
             family='qwen4',
             cases=[
-                hybrid_case('a', 'fresh', 'cpu', pos0=0, n=64, idx_top_k=512, kpool=256),
-                hybrid_case('b', 'fresh', 'npu', pos0=0, n=64, idx_top_k=512, kpool=256),
-                hybrid_case('c', 'reused', 'cpu', pos0=0, n=64, idx_top_k=512, kpool=256),
-                hybrid_case('d', 'reused', 'npu', pos0=0, n=64, idx_top_k=512, kpool=256),
-                control_case(),
+                hybrid_case('a', 'fresh', 'cpu', prefix_len=1024, pos0=1024, n=64, idx_top_k=2048, kpool=4),
+                hybrid_case('b', 'fresh', 'npu', prefix_len=1024, pos0=1024, n=64, idx_top_k=2048, kpool=4),
+                hybrid_case('c', 'reused', 'cpu', prefix_len=1024, pos0=1024, n=64, idx_top_k=2048, kpool=4),
+                hybrid_case('d', 'reused', 'npu', prefix_len=1024, pos0=1024, n=64, idx_top_k=2048, kpool=4),
+                control_case(prefix_len=1024),
             ],
         )
         self.assertFalse(below['passed'])
@@ -13328,9 +13398,9 @@ class TestS4HybridStateEval(unittest.TestCase):
         missing_inputs = ehs.run_parity_gate(
             family='qwen4',
             cases=[
-                hybrid_case('a', 'fresh', 'cpu', pos0=0, n=2048, idx_top_k=512, kpool=256),
-                hybrid_case('b', 'reused', 'npu'),
-                control_case(),
+                hybrid_case('a', 'fresh', 'cpu', prefix_len=2048, pos0=2048, n=64, idx_top_k=2048, kpool=4),
+                hybrid_case('b', 'reused', 'npu', prefix_len=2048),
+                control_case(prefix_len=2048),
             ],
         )
         self.assertFalse(missing_inputs['passed'])
@@ -13553,29 +13623,31 @@ class TestS4HybridStateEval(unittest.TestCase):
                         'name': 'fresh_cpu',
                         'slot': 'fresh',
                         'path': 'cpu',
-                        'prefix_len': 1024,
+                        'prefix_len': 2048,
                         'cosine': 0.9992,
                         'finite': True,
                         'restored_top1': 41,
                         'reference_top1': 41,
-                        'pos0': 0,
-                        'n': 2048,
-                        'idx_top_k': 512,
-                        'kpool': 256,
+                        'pos0': 2048,
+                        'n': 64,
+                        'idx_top_k': 2048,
+                        'kpool': 4,
+                        'tmax': 4096,
                     },
                     {
                         'name': 'fresh_accel',
                         'slot': 'fresh',
                         'path': 'npu',
-                        'prefix_len': 1024,
+                        'prefix_len': 2048,
                         'cosine': 0.9991,
                         'finite': True,
                         'restored_top1': 41,
                         'reference_top1': 41,
-                        'pos0': 0,
-                        'n': 2048,
-                        'idx_top_k': 512,
-                        'kpool': 256,
+                        'pos0': 2048,
+                        'n': 64,
+                        'idx_top_k': 2048,
+                        'kpool': 4,
+                        'tmax': 4096,
                     },
                     {
                         'name': 'reused_cpu',
@@ -13586,10 +13658,11 @@ class TestS4HybridStateEval(unittest.TestCase):
                         'finite': True,
                         'restored_top1': 17,
                         'reference_top1': 17,
-                        'pos0': 0,
-                        'n': 2048,
-                        'idx_top_k': 512,
-                        'kpool': 256,
+                        'pos0': 2048,
+                        'n': 64,
+                        'idx_top_k': 2048,
+                        'kpool': 4,
+                        'tmax': 4096,
                     },
                     {
                         'name': 'reused_accel',
@@ -13600,17 +13673,18 @@ class TestS4HybridStateEval(unittest.TestCase):
                         'finite': True,
                         'restored_top1': 17,
                         'reference_top1': 17,
-                        'pos0': 0,
-                        'n': 2048,
-                        'idx_top_k': 512,
-                        'kpool': 256,
+                        'pos0': 2048,
+                        'n': 64,
+                        'idx_top_k': 2048,
+                        'kpool': 4,
+                        'tmax': 4096,
                     },
                     {
                         'name': 'attn_only_control',
                         'restore': 'attention_only',
                         'slot': 'reused',
                         'path': 'cpu',
-                        'prefix_len': 1024,
+                        'prefix_len': 2048,
                         'cosine': 0.55,
                         'finite': True,
                         'restored_top1': 3,
@@ -16160,16 +16234,42 @@ class TestTrack2HybridEvalAndVjp(unittest.TestCase):
         state = {
             "supports_ablation": True,
             "bad_magic": False,
+            "short_envelope": False,
             "bad_capture_sha": False,
             "oversize_capture": False,
             "bad_load_json": False,
+            "bad_load_npos": False,
             "bad_renderer_digest": False,
+            "explicit_restore_false": False,
+            "missing_restore_confirm": False,
+            "missing_ablation_confirm": False,
             "fail_chat_once": False,
             "captures": [],
             "loads": [],
             "chats": [],
             "deletes": [],
         }
+
+        def _make_mhsp_envelope(magic: bytes = b"MHSP", n_pos: int = 16, payload: bytes = b"payload-q4") -> bytes:
+            import struct as _struct
+
+            return (
+                _struct.pack(
+                    "<4sHHIIII32s32s32s32s",
+                    magic,
+                    1,
+                    0,
+                    152,
+                    len(payload),
+                    n_pos,
+                    4096,
+                    b"\x11" * 32,
+                    b"\x22" * 32,
+                    b"\x00" * 32,
+                    b"\x33" * 32,
+                )
+                + payload
+            )
 
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, format, *args):
@@ -16210,8 +16310,10 @@ class TestTrack2HybridEvalAndVjp(unittest.TestCase):
                     state["captures"].append(req)
                     if state["oversize_capture"]:
                         page = b"MHSP" + (b"x" * (qwen_contract.max_hybrid_page_bytes + 64))
+                    elif state["short_envelope"]:
+                        page = b"MHSP"
                     else:
-                        page = (b"NOPE" if state["bad_magic"] else b"MHSP") + b"\x01\x00" + b"payload-q4"
+                        page = _make_mhsp_envelope(b"NOPE" if state["bad_magic"] else b"MHSP", n_pos=16)
                     page_sha = (
                         "0" * 64
                         if state["bad_capture_sha"]
@@ -16236,7 +16338,9 @@ class TestTrack2HybridEvalAndVjp(unittest.TestCase):
                         }
                     )
                     if state["bad_load_json"]:
-                        self._send_json(200, {"stored": True, "page_handle": "wrong", "sha256": sha, "n_pos": 16})
+                        self._send_json(200, {"stored": False, "page_handle": handle, "sha256": sha, "n_pos": 16})
+                    elif state["bad_load_npos"]:
+                        self._send_json(200, {"stored": True, "page_handle": handle, "sha256": sha, "n_pos": 99})
                     else:
                         self._send_json(
                             200,
@@ -16266,11 +16370,19 @@ class TestTrack2HybridEvalAndVjp(unittest.TestCase):
                     else:
                         ans = "I cannot determine the port."
                     rd = "rd-wrong" if state["bad_renderer_digest"] else "rd-1"
+                    stats_out = {"renderer_digest": rd}
+                    if req.get("hybrid_state_page_handle"):
+                        if state["explicit_restore_false"]:
+                            stats_out["hybrid_state_restored"] = False
+                        elif not state["missing_restore_confirm"]:
+                            stats_out["hybrid_state_restored"] = True
+                    if ab is not None and not state["missing_ablation_confirm"]:
+                        stats_out["hybrid_state_ablation_applied"] = True
                     self._send_json(
                         200,
                         {
                             "choices": [{"message": {"content": ans}}],
-                            "tripi_stats": {"renderer_digest": rd},
+                            "tripi_stats": stats_out,
                         },
                     )
                 else:
@@ -16334,6 +16446,99 @@ class TestTrack2HybridEvalAndVjp(unittest.TestCase):
                 self.assertEqual(ch["tenant_id"], "mf_t7")
                 if ch.get("hybrid_state_page_handle"):
                     self.assertIn(qwen_contract.separator, ch["messages"][-1]["content"])
+
+        # 2. P2-2: Empty-hit rows (retire_b / unauthorized / neg_unrelated_doc after front-gate)
+            # 1b. P0-04: Verify fail-closed on short 4B page, missing hybrid_state_restored,
+            #     missing hybrid_state_ablation_applied, and no-op page_mutator!
+            spec_hyb = ehs.build_arm_specs(
+                qwen_contract,
+                question="What is the active port?",
+                authorized_hits=[{"memory_id": "m101", "content": "port 41827"}],
+                generation_budget=32,
+            )
+            req_hyb = ehs.ArmRequest(
+                row_id="r_p04",
+                arm=spec_hyb[2].name,
+                kind=spec_hyb[2].kind,
+                family=spec_hyb[2].family,
+                arch=spec_hyb[2].arch,
+                question=spec_hyb[2].question,
+                user_content=spec_hyb[2].user_content,
+                separator=spec_hyb[2].separator,
+                generation_budget=spec_hyb[2].generation_budget,
+                enable_thinking=False,
+                reasoning_effort="off",
+                stop=spec_hyb[2].stop,
+                restore=spec_hyb[2].restore.to_dict(),
+            )
+            req_ab = ehs.ArmRequest(
+                row_id="r_p04_ab",
+                arm=spec_hyb[1].name,
+                kind=spec_hyb[1].kind,
+                family=spec_hyb[1].family,
+                arch=spec_hyb[1].arch,
+                question=spec_hyb[1].question,
+                user_content=spec_hyb[1].user_content,
+                separator=spec_hyb[1].separator,
+                generation_budget=spec_hyb[1].generation_budget,
+                enable_thinking=False,
+                reasoning_effort="off",
+                stop=spec_hyb[1].stop,
+                restore=spec_hyb[1].restore.to_dict(),
+            )
+            b_chk = ehs.TriPiHttpBackend(
+                server_addr=f"127.0.0.1:{port}", contract=qwen_contract, tenant_id="mf_t7"
+            )
+            state["short_envelope"] = True
+            try:
+                with self.assertRaisesRegex(ehs.ContractError, "HybridEnvelope"):
+                    b_chk.generate(req_hyb)
+            finally:
+                state["short_envelope"] = False
+            state["missing_restore_confirm"] = True
+            try:
+                # Live tripi-server v1.17.1 compatibility (P1-4a): absent hybrid_state_restored
+                # succeeds by default (relying on HTTP 400 + renderer_digest), while explicit
+                # require_restore_stat=True OR explicit hybrid_state_restored=False fails closed!
+                res_v117 = b_chk.generate(req_hyb)
+                self.assertIn("41827", res_v117.answer or "")
+                b_strict_stat = ehs.TriPiHttpBackend(
+                    server_addr=f"127.0.0.1:{port}",
+                    contract=qwen_contract,
+                    tenant_id="mf_t7",
+                    require_restore_stat=True,
+                )
+                with self.assertRaisesRegex(ehs.ContractError, "hybrid_state_restored"):
+                    b_strict_stat.generate(req_hyb)
+            finally:
+                state["missing_restore_confirm"] = False
+            state["explicit_restore_false"] = True
+            try:
+                with self.assertRaisesRegex(ehs.ContractError, "hybrid_state_restored"):
+                    b_chk.generate(req_hyb)
+            finally:
+                state["explicit_restore_false"] = False
+            state["bad_load_npos"] = True
+            try:
+                # P1-4(b): /load response n_pos=99 != envelope n_pos=16 MUST fail closed!
+                with self.assertRaisesRegex(ehs.HybridStateEvalError, "n_pos=99"):
+                    b_chk.generate(req_hyb)
+            finally:
+                state["bad_load_npos"] = False
+            state["missing_ablation_confirm"] = True
+            try:
+                with self.assertRaisesRegex(ehs.ContractError, "hybrid_state_ablation_applied"):
+                    b_chk.generate(req_ab)
+            finally:
+                state["missing_ablation_confirm"] = False
+            b_noop = ehs.TriPiHttpBackend(
+                server_addr=f"127.0.0.1:{port}",
+                contract=qwen_contract,
+                tenant_id="mf_t7",
+                page_mutator=lambda _req, raw: raw,
+            )
+            with self.assertRaisesRegex(ehs.AblationConfigError, "unmutated"):
+                b_noop.generate(req_ab)
 
             # 2. P2-2: Empty-hit rows (retire_b / unauthorized / neg_unrelated_doc after front-gate)
             # skip capture/load/delete cleanly and call /v1/chat/completions with bare question.
@@ -16684,9 +16889,9 @@ class TestTrack2HybridEvalAndVjp(unittest.TestCase):
                     h, st = lyr.forward_doc(h, doc_ids)
                     if lyr.kind in ("gdn", "mamba2"):
                         rec_states[i] = st[0]
-                        conv_states[i] = st[1]
+                        conv_states[(i, 0)] = st[1]
                         if st[2] is not None:
-                            conv_states[100 + i] = st[2]
+                            conv_states[(i, 1)] = st[2]
                     else:
                         attn_kv[i] = (st[0], st[1])
                         if self.family == "qwen4":
@@ -16808,6 +17013,482 @@ class TestTrack2HybridEvalAndVjp(unittest.TestCase):
                     )
             finally:
                 remove_offload()
+
+
+class TestCodexR3B1Hardening(unittest.TestCase):
+    """Focused regression suite for Codex R3 (#557) + nebius-g4 (#556) Increment B1 fixes."""
+
+    def test_canonical_locked120_conversion_and_front_gate_provenance(self) -> None:
+        import eval_hybrid_state as ehs
+
+        # 1. P0-01: Canonical locked_120 schema (`query_id`, `query_text`, `abstain`, `_score`,
+        #    `as_of_ts`, `repo_id`, Rust JSONL manifest, derived `expected_symbols`).
+        with tempfile.TemporaryDirectory() as tmp:
+            m_path = Path(tmp) / "manifest.jsonl"
+            m_path.write_text(
+                json.dumps(
+                    {
+                        "query_id": 1363,
+                        "hits": [
+                            {
+                                "id": 62824,
+                                "content": "theorem takeOnlineSample := trivial",
+                                "_score": 14.25,
+                                "repo_id": 109,
+                            }
+                        ],
+                    }
+                )
+                + "\n"
+                + json.dumps({"query_id": 2001, "hits": []})
+                + "\n",
+                encoding="utf-8",
+            )
+            hits_map = ehs.load_locked_120_retrieval_manifest(m_path)
+            conv = ehs.convert_locked_120_rows(
+                [
+                    {
+                        "query_id": 1363,
+                        "domain": "formal_papers_2023_locked_eval",
+                        "repo_id": 109,
+                        "as_of_ts": 500,
+                        "query_text": "What is takeOnlineSample?",
+                        "expected_answer": "See takeOnlineSample and OnlineControlledMarkov_v1.",
+                        "abstain": False,
+                    },
+                    {
+                        "query_id": 2001,
+                        "domain": "longmemeval",
+                        "repo_id": 110,
+                        "as_of_ts": None,
+                        "query_text": "What was never stated?",
+                        "expected_answer": "",
+                        "abstain": True,
+                    },
+                ],
+                hits_map,
+            )
+            self.assertEqual(len(conv), 2)
+            self.assertEqual(conv[0]["id"], "1363")
+            self.assertEqual(conv[0]["snapshot_ts"], 500)
+            self.assertEqual(conv[0]["repo_allowlist"], ["109"])
+            self.assertIn("takeOnlineSample", conv[0]["expected_symbols"])
+            self.assertIn("OnlineControlledMarkov_v1", conv[0]["expected_symbols"])
+            self.assertAlmostEqual(conv[0]["memory_rows"][0]["score"], 14.25)
+            self.assertTrue(conv[0]["has_answer"])
+            self.assertFalse(conv[1]["has_answer"])
+            self.assertTrue(conv[1]["expect_abstain"])
+
+        # If the real canonical locked_120 split exists locally, verify 120/120 conversion parity!
+        local_locked = Path("/tmp/mindfall_v41_rescore/splits/locked_120_chat.jsonl")
+        if local_locked.is_file():
+            raw_rows = ehs.load_records(local_locked)
+            conv_real = ehs.convert_locked_120_rows(raw_rows)
+            self.assertEqual(len(conv_real), 120)
+            sym_bearing = sum(1 for r in conv_real if r["expected_symbols"])
+            abstain_cnt = sum(1 for r in conv_real if r["expect_abstain"])
+            as_of_cnt = sum(1 for r in conv_real if r["as_of_ts"] is not None)
+            self.assertEqual(sym_bearing, 55)  # 55 answerable symbol-bearing rows (abstain row 290 excluded)
+            self.assertEqual(abstain_cnt, 2)
+            self.assertEqual(as_of_cnt, 13)
+
+        # 2. P0-03: classify_row enforces state=='active' + closed interval valid_to_ts == snapshot_ts,
+        #    and _build_verified_memory_row preserves forged caller content_hash!
+        forged_raw = ehs._build_verified_memory_row(
+            memory_id="m_forged",
+            content="real content",
+            tenant_id="t1",
+            repo_id="r1",
+            content_hash="0" * 64,
+        )
+        self.assertEqual(forged_raw["content_hash"], "0" * 64)
+        retired_state_raw = ehs._build_verified_memory_row(
+            memory_id="m_ret_state",
+            content="old body",
+            tenant_id="t1",
+            repo_id="r1",
+            retired=False,
+            state="retired",
+        )
+        closed_edge_raw = ehs._build_verified_memory_row(
+            memory_id="m_closed_ok",
+            content="edge valid body",
+            tenant_id="t1",
+            repo_id="r1",
+            valid_from_ts=10,
+            valid_to_ts=100,
+        )
+        gate = ehs.front_gate_hits(
+            [forged_raw, retired_state_raw, closed_edge_raw],
+            tenant_id="t1",
+            repo_allowlist=["r1"],
+            snapshot_ts=100,
+        )
+        self.assertEqual([r.memory_id for r in gate.authorized], ["m_closed_ok"])
+        rej_map = {r.memory_id: reason for r, reason in gate.rejected}
+        self.assertEqual(rej_map["m_forged"], "forged")
+        self.assertEqual(rej_map["m_ret_state"], "retired")
+
+    def test_pack_mindfall_gguf_hybrid_defaults_and_split_shards(self) -> None:
+        import struct
+        import pack_mindfall_gguf as pmg
+
+        def _write_mini_gguf(path: Path, payload: bytes, extra_kvs: list) -> None:
+            kvs = list(extra_kvs)
+            hdr = bytearray(b"GGUF")
+            hdr.extend(struct.pack("<IQQ", 3, 1, len(kvs)))
+            for k, vt, val in kvs:
+                kb = k.encode("utf-8")
+                hdr.extend(struct.pack("<Q", len(kb)) + kb + struct.pack("<I", vt))
+                if vt == pmg.GGUF_TYPE_UINT16:
+                    hdr.extend(struct.pack("<H", val))
+                elif vt == pmg.GGUF_TYPE_UINT32:
+                    hdr.extend(struct.pack("<I", val))
+                elif vt == pmg.GGUF_TYPE_STRING:
+                    vb = val.encode("utf-8")
+                    hdr.extend(struct.pack("<Q", len(vb)) + vb)
+            # 1 tensor descriptor
+            tn = b"blk.0.weight"
+            hdr.extend(struct.pack("<Q", len(tn)) + tn + struct.pack("<IQIIQ", 1, len(payload), 0, 0, 0)[:24])
+            # Pad to alignment 32
+            rem = len(hdr) % 32
+            if rem:
+                hdr.extend(b"\x00" * (32 - rem))
+            path.write_bytes(bytes(hdr) + payload)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            # P1-10: Hybrid CLI defaults stamp family preset/layers, never Bolt l23q8_restq4!
+            src_q4 = td / "qwen4_single.gguf"
+            dst_q4 = td / "qwen4_stamped.gguf"
+            _write_mini_gguf(src_q4, b"\x01" * 64, [])
+            rc = pmg.main(["stamp", str(src_q4), str(dst_q4), "--mode", "qwen4_mhsp_v1"])
+            self.assertEqual(rc, 0)
+            ver = pmg.verify_mindfall_gguf(dst_q4)
+            self.assertEqual(ver["kv_preset"], "mhsp_v1_fp32_q8")
+            self.assertEqual(ver["kv_layers"], [3, 7, 11, 15, 19, 23, 27, 31, 35, 39])
+            # Explicitly passing Bolt preset on hybrid mode MUST fail closed.
+            with self.assertRaisesRegex(ValueError, "Bolt KV preset"):
+                pmg.pack_mindfall_gguf(src_q4, dst_q4, mode="cascade_chsp_v1", kv_preset="l23q8_restq4")
+
+            # P1-10: Split GGUF (split.count=2) hashes BOTH shards and catches shard-1 tampering/absence!
+            s0 = td / "model-00001-of-00002.gguf"
+            s1 = td / "model-00002-of-00002.gguf"
+            _write_mini_gguf(s0, b"\xaa" * 64, [("split.no", pmg.GGUF_TYPE_UINT16, 0), ("split.count", pmg.GGUF_TYPE_UINT16, 2)])
+            _write_mini_gguf(s1, b"\xbb" * 64, [("split.no", pmg.GGUF_TYPE_UINT16, 1), ("split.count", pmg.GGUF_TYPE_UINT16, 2)])
+            sha_orig = pmg.compute_canonical_tensor_sha256(s0)
+            _write_mini_gguf(s1, b"\xcc" * 64, [("split.no", pmg.GGUF_TYPE_UINT16, 1), ("split.count", pmg.GGUF_TYPE_UINT16, 2)])
+            sha_tampered = pmg.compute_canonical_tensor_sha256(s0)
+            self.assertNotEqual(sha_orig, sha_tampered, "shard-1 payload edit must change canonical SHA-256")
+            s1.unlink()
+            with self.assertRaisesRegex(ValueError, "Missing split GGUF shard"):
+                pmg.compute_canonical_tensor_sha256(s0)
+
+    def test_p58_asymmetric_per_head_bytes_and_nan_propagation(self) -> None:
+        import math
+
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch unavailable")
+        import approach2_p58_mongrel_kv as p58
+
+        # P2-7: 2 heads x head_dim=33 with group_size=32 -> 2 * ceil(33/32) = 4 groups (NOT 3!).
+        bpt = p58.compute_asymmetric_kv_bytes_per_token({0: (2, 33)}, {0: (4, 4)}, group_size=32)
+        expected = 2 * ((66 * 0.5) + (4 * 2.0))  # 2 * (33 + 8) = 82.0 bytes/token
+        self.assertAlmostEqual(bpt["bytes_per_token"], expected, places=2)
+
+        # P2-6: NaN head must propagate to aggregates and set all_finite=False!
+        k_ref = torch.ones(1, 2, 4, 8)
+        v_ref = torch.ones(1, 2, 4, 8)
+        k_q = k_ref.clone()
+        k_q[0, 0, 0, 0] = float("nan")
+        fid = p58.compute_per_head_kv_fidelity({0: (k_ref, v_ref)}, {0: (k_q, v_ref)}, [0])
+        self.assertFalse(fid["all_finite"])
+        self.assertTrue(math.isnan(fid["min_k_cos"]))
+        self.assertTrue(math.isnan(fid["max_k_rel_l2"]))
+
+    def test_w20_bern_kl_saturation_live_grad_and_contrastive_gc_parity(self) -> None:
+        import math
+
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch unavailable")
+        import train_approach2_mongrel_kv_lora as mkv_lora
+
+        # P1-6: At extreme student log-odds z_S = -20.0 / +20.0 with m_T = 0.5, exact
+        # logit-space Bernoulli KL retains live derivative dL/dz_S ~= -0.5 / +0.5!
+        for z_val, expected_sign in ((-20.0, -0.5), (20.0, 0.5)):
+            s_scores = torch.zeros(1, 1, 1, 4, requires_grad=True)
+            with torch.no_grad():
+                # doc_len=2, self_len=2 -> logsumexp(doc) - logsumexp(self) = z_val
+                s_scores.data[0, 0, 0, 0] = z_val
+                s_scores.data[0, 0, 0, 1] = z_val - 50.0
+                s_scores.data[0, 0, 0, 2] = 0.0
+                s_scores.data[0, 0, 0, 3] = -50.0
+            t_scores = torch.zeros(1, 1, 1, 4)  # m_T = 0.5
+            valid = torch.ones(1, 1, 1, 4, dtype=torch.bool)
+            loss, g_val, _ = mkv_lora.compute_decomposed_memory_attn_loss(
+                torch,
+                {5: (s_scores, valid)},
+                {5: (t_scores, valid)},
+                [5],
+                doc_len=2,
+                gate_kl_weight=1.0,
+                pairwise_odds_weight=0.0,
+            )
+            self.assertIsNotNone(loss)
+            self.assertTrue(math.isfinite(g_val))
+            loss.backward()
+            grad_doc = float(s_scores.grad[0, 0, 0, 0].item())
+            self.assertTrue(math.isfinite(grad_doc))
+            self.assertAlmostEqual(grad_doc, expected_sign, delta=1e-3)
+
+        # P2-4: Single long chunk (len(valid_chunks) == 1) still gets head-vs-tail odds loss.
+        s_single = torch.randn(1, 2, 3, 12, requires_grad=True)
+        t_single = torch.randn(1, 2, 3, 12)
+        v_single = torch.ones(1, 1, 3, 12, dtype=torch.bool)
+        loss_ht, _, o_val = mkv_lora.compute_decomposed_memory_attn_loss(
+            torch,
+            {5: (s_single, v_single)},
+            {5: (t_single, v_single)},
+            [5],
+            doc_len=8,
+            chunk_slot_intervals=[("10", 0, 8)],
+            rank0_id="10",
+            gate_kl_weight=0.0,
+            pairwise_odds_weight=1.0,
+            head_ramp_tokens=2,
+        )
+        self.assertIsNotNone(loss_ht)
+        self.assertIsNotNone(o_val)
+        self.assertGreater(o_val, 0.0)
+
+        # P1-5: Contrastive binding under non-reentrant gradient_checkpointing=True MUST match
+        # non-checkpointed gradients to < 1e-6 on BOTH equal-length docs AND unequal-length docs
+        # (8 vs 7) + shuffled-V with ZERO CheckpointError!
+        import copy
+        import torch.nn as nn
+        import torch.utils.checkpoint as _ckpt
+
+        class _Ctrl:
+            def __init__(self):
+                self.cur_kv = None
+
+            def set_concat_kv(self, kv, _layers, target_device=None):
+                self.cur_kv = kv
+
+        class _TinyCkptLayer(nn.Module):
+            def __init__(self, d: int):
+                super().__init__()
+                self.q_proj = nn.Linear(d, d, bias=False)
+                self.o_proj = nn.Linear(d, d, bias=False)
+                self.gradient_checkpointing = False
+
+            def _attn(self, h: torch.Tensor, ctrl: _Ctrl) -> torch.Tensor:
+                k, v = ctrl.cur_kv[0]
+                q = self.q_proj(h)
+                sc = torch.matmul(q, k.transpose(-1, -2)) / math.sqrt(q.shape[-1])
+                w = torch.softmax(sc, dim=-1)
+                return h + self.o_proj(torch.matmul(w, v))
+
+            def forward(self, h: torch.Tensor, ctrl: _Ctrl) -> torch.Tensor:
+                if self.gradient_checkpointing and self.training:
+                    return _ckpt.checkpoint(lambda x: self._attn(x, ctrl), h, use_reentrant=False)
+                return self._attn(h, ctrl)
+
+        class _TinyCkptModel(nn.Module):
+            def __init__(self, vocab: int = 16, d: int = 8):
+                super().__init__()
+                self.emb = nn.Embedding(vocab, d)
+                self.layer = _TinyCkptLayer(d)
+                self.head = nn.Linear(d, vocab, bias=False)
+                self.ctrl = _Ctrl()
+
+            def forward(self, input_ids, position_ids=None, cache_position=None, use_cache=False):
+                h = self.layer(self.emb(input_ids), self.ctrl)
+                return type("Out", (), {"logits": self.head(h)})()
+
+        torch.manual_seed(123)
+        m_ref = _TinyCkptModel()
+        m_gc = copy.deepcopy(m_ref)
+        m_gc.layer.gradient_checkpointing = True
+        for neg_len in (8, 7):  # Equal-length (8 vs 8) AND unequal-length (8 vs 7)!
+            m_ref.zero_grad()
+            m_gc.zero_grad()
+            doc_kv = {0: (torch.randn(1, 8, 8), torch.randn(1, 8, 8))}
+            neg_kv = {0: (torch.randn(1, neg_len, 8), torch.randn(1, neg_len, 8))}
+            shuf_kv = {0: (doc_kv[0][0], doc_kv[0][1][:, torch.randperm(8), :])}
+            b_in = torch.tensor([[1, 2, 3]], dtype=torch.long)
+            b_pos_p = torch.arange(8, 11, dtype=torch.long).unsqueeze(0)
+            b_pos_n = torch.arange(neg_len, neg_len + 3, dtype=torch.long).unsqueeze(0)
+            v_ref = mkv_lora.run_contrastive_binding_forwards_and_backward(
+                torch, m_ref, m_ref.ctrl, scope_layers=[0], device="cpu",
+                doc_kv=doc_kv, neg_kv=neg_kv, b_in_p=b_in, b_pos_p=b_pos_p, b_cp_p=b_pos_p,
+                b_in_n=b_in, b_pos_n=b_pos_n, b_cp_n=b_pos_n, tok_a=4, tok_b=5,
+                margin=1.0, binding_weight=0.5, shuf_kv=shuf_kv, shuf_weight=0.25,
+            )
+            v_gc = mkv_lora.run_contrastive_binding_forwards_and_backward(
+                torch, m_gc, m_gc.ctrl, scope_layers=[0], device="cpu",
+                doc_kv=doc_kv, neg_kv=neg_kv, b_in_p=b_in, b_pos_p=b_pos_p, b_cp_p=b_pos_p,
+                b_in_n=b_in, b_pos_n=b_pos_n, b_cp_n=b_pos_n, tok_a=4, tok_b=5,
+                margin=1.0, binding_weight=0.5, shuf_kv=shuf_kv, shuf_weight=0.25,
+            )
+            self.assertAlmostEqual(v_ref, v_gc, places=6)
+            self.assertTrue(m_gc.layer.gradient_checkpointing, "GC flag must be restored after backward")
+            max_gdiff = max(
+                float((p1.grad - p2.grad).abs().max().item())
+                for p1, p2 in zip(m_ref.parameters(), m_gc.parameters())
+            )
+            self.assertLess(max_gdiff, 1e-6, f"neg_len={neg_len} max_gdiff={max_gdiff}")
+
+    def test_hybrid_vjp_and_qwen4_hardening_cpu(self) -> None:
+        try:
+            import torch
+            import torch.nn as nn
+        except ImportError:
+            self.skipTest("torch unavailable")
+        import types
+        import hybrid_state_vjp as hsv
+        import train_approach1_lora as t1_mod
+
+        # 1. Verified specs: Qwen4 ple_eos_token_id=248044, Cascade3 attention layers & rope_dim=84.
+        self.assertEqual(hsv.QWEN4_35B_A3B_SPEC.ple_eos_token_id, 248044)
+        self.assertEqual(hsv.CASCADE3_30B_A3B_SPEC.attention_layer_indices, (5, 12, 19, 26, 33, 42))
+        self.assertEqual(hsv.CASCADE3_30B_A3B_SPEC.rope_dim, 84)
+        self.assertEqual(t1_mod.CONTRACT_ARCH_FAMILY["qwen4_moe"], "qwen4")
+
+        # 2. #556 #1: text_config.ple_layer_ids=[2] + non-PLE layers with `self.ple = None`.
+        class _Layer(nn.Module):
+            def __init__(self, has_ple: bool):
+                super().__init__()
+                self.q_proj = nn.Linear(8, 8)
+                self.ple = None
+                if has_ple:
+                    ple = nn.Module()
+                    ple.ple_embedding = nn.Embedding(32, 8)
+                    ple.gate_proj = nn.Linear(8, 8)
+                    self.ple = ple
+
+        class _QwenStub(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.config = types.SimpleNamespace(
+                    text_config=types.SimpleNamespace(ple_layer_ids=[2], num_hidden_layers=4)
+                )
+                self.model = nn.Module()
+                self.model.layers = nn.ModuleList([_Layer(False), _Layer(True), _Layer(False), _Layer(False)])
+
+        m = _QwenStub()
+        self.assertEqual(hsv.resolve_qwen4_ple_layer_indices(m.config, layers=m.model.layers), (1,))
+        # Reject bool/non-int entries cleanly.
+        with self.assertRaises(ValueError):
+            hsv.resolve_qwen4_ple_layer_indices({"ple_layer_ids": [True]})
+
+        # 3. #556 #2 + P1-2(a/b/c): CPU-offload pre-hook moves DynamicCache state_idx=2 onto CPU,
+        #    selective device move preserves tied weights (`embed.weight is lm_head.weight`),
+        #    router `.gate.weight` / `.gate.lora_A.default.weight` are rejected, and selected-row
+        #    FP32 CE matches dense `F.cross_entropy(..., ignore_index=-100)` for `sym_w == 1.0`!
+        self.assertTrue(t1_mod.is_hybrid_forbidden_lora_target("model.layers.0.moe.gate.weight", family="qwen4"))
+        self.assertTrue(
+            t1_mod.is_hybrid_forbidden_lora_target("model.layers.0.mlp.gate.lora_A.default.weight", family="cascade3")
+        )
+        self.assertFalse(
+            t1_mod.is_hybrid_forbidden_lora_target("model.layers.0.mlp.shared_expert.gate_proj.weight", family="qwen4")
+        )
+
+        # Tied-weight identity check across selective device move (using meta/fake-device-free copy check):
+        class _TiedStub(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed = nn.Embedding(16, 8)
+                self.lm_head = nn.Linear(8, 16, bias=False)
+                self.lm_head.weight = self.embed.weight
+                self.model = nn.Module()
+                self.model.layers = nn.ModuleList([_Layer(False), _Layer(True)])
+
+        m_tied = _TiedStub()
+        self.assertIs(m_tied.embed.weight, m_tied.lm_head.weight)
+        # Verify memoized selective move keeps weight tying intact (even moving cpu -> meta or cpu)!
+        m_tied, tied_hooks = t1_mod.move_model_to_device_preserving_cpu_offload(
+            m_tied, "meta", family="qwen4"
+        )
+        try:
+            self.assertIs(m_tied.embed.weight, m_tied.lm_head.weight)
+            self.assertEqual(m_tied.embed.weight.device.type, "meta")
+            self.assertEqual(m_tied.model.layers[1].ple.ple_embedding.weight.device.type, "cpu")
+            self.assertFalse(m_tied.model.layers[1].ple.ple_embedding.weight.requires_grad)
+        finally:
+            for rm in tied_hooks:
+                rm()
+
+        # Selected-row CE exact numerical parity with full-sequence ignore_index=-100 (sym_w == 1.0):
+        import torch.nn.functional as _F
+
+        torch.manual_seed(99)
+        lg = torch.randn(2, 6, 32, dtype=torch.bfloat16, requires_grad=True)
+        lbl = torch.tensor([[-100, -100, 3, 7, 11, -100], [-100, 5, 9, -100, -100, -100]], dtype=torch.long)
+        l_sel = t1_mod.compute_selected_row_ce_loss(lg, lbl, token_weights=None)
+        l_dense = _F.cross_entropy(
+            lg[:, :-1, :].float().reshape(-1, 32), lbl[:, 1:].reshape(-1), ignore_index=-100
+        )
+        self.assertAlmostEqual(float(l_sel.item()), float(l_dense.item()), places=6)
+
+        _, hooks = t1_mod.move_model_to_device_preserving_cpu_offload(m, "cpu", family="qwen4", config=m.config)
+        try:
+            self.assertFalse(m.model.layers[1].ple.ple_embedding.weight.requires_grad)
+            audit = t1_mod.audit_trainable_lora_parameters(m, family="qwen4")
+            self.assertGreater(audit["trainable_params"], 0)
+            self.assertFalse(any("ple_embedding" in n for n in audit["sample_names"]))
+        finally:
+            for rm in hooks:
+                rm()
+
+        # 4. Layer 1 GDN conv (1, 0) & PLE conv (1, 1) non-collision + grad_scale double-scale guard
+        #    + indexer_selected_indices identity check + require_all_grads with allow_none_grad_keys!
+        ctrl = hsv.HybridStateVjpController("qwen4")
+        snap = hsv.HybridStateSnapshot(
+            family="qwen4",
+            n_pos=8,
+            conv_states={
+                (1, 0): torch.randn(1, 4, 4),
+                (1, 1): torch.randn(1, 4, 4),
+            },
+            indexer_states={3: {"pool": torch.randn(1, 2, 4)}},
+            indexer_selected_indices={3: torch.tensor([0, 1], dtype=torch.long)},
+            token_history=torch.tensor([[11, 22]], dtype=torch.long),
+        )
+        names = [k for k, _ in snap.iter_named_differentiable_tensors()]
+        self.assertIn("conv:1:0", names)
+        self.assertIn("conv:1:1", names)
+        staged = ctrl.stage_for_qa_pass(snap)
+        # Duplicate staging before consume MUST fail closed.
+        with self.assertRaisesRegex(RuntimeError, "unconsumed"):
+            ctrl.stage_for_qa_pass(snap)
+        loss = (staged.conv_states[(1, 0)].sum() + staged.conv_states[(1, 1)].sum())
+        loss.backward()
+        # idx:3:pool has grad=None (frozen discrete indexer); require_all_grads succeeds when allowed, fails otherwise.
+        grads = ctrl.consume_state_grads(require_all_grads=True, allow_none_grad_keys=("idx:3:pool",))
+        self.assertIn("conv:1:0", grads)
+        self.assertIn("conv:1:1", grads)
+        self.assertEqual(ctrl.last_missing_grad_keys, ("idx:3:pool",))
+        # Double-scale guard rejects grad_scale != 1.0 unless explicitly opted in.
+        with self.assertRaisesRegex(ValueError, "double-scaling"):
+            ctrl.replay_doc_state_vjp(lambda: snap, grads, grad_scale=0.5)
+        # Mismatched indexer_selected_indices during replay fails closed.
+        w = torch.randn(1, 4, 4, requires_grad=True)
+        with self.assertRaisesRegex(RuntimeError, "indexer_selected_indices"):
+            ctrl.replay_doc_state_vjp(
+                lambda: hsv.HybridStateSnapshot(
+                    family="qwen4",
+                    n_pos=8,
+                    conv_states={(1, 0): w * 1.0, (1, 1): w * 2.0},
+                    indexer_selected_indices={3: torch.tensor([0, 2], dtype=torch.long)},
+                    token_history=torch.tensor([[11, 22]], dtype=torch.long),
+                ),
+                grads,
+            )
 
 
 if __name__ == "__main__":

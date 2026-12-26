@@ -2567,11 +2567,15 @@ fn run_bench_kv_turn(
     for b in hasher.finalize() {
         checksum.push_str(&format!("{b:02x}"));
     }
+    let primary_bench_id = bench_chunk_spans
+        .first()
+        .and_then(|sp| sp.id.parse::<i64>().ok())
+        .unwrap_or(1);
     let manifest = MemoryPageManifest {
-        memory_id: 1,
+        memory_id: primary_bench_id,
         revision_id: 1,
         parent_id: None,
-        lineage_id: 1,
+        lineage_id: primary_bench_id,
         principal_scope: (tenant_id, 1),
         policy_generation: 1,
         transaction_generation: 1,
@@ -4111,10 +4115,10 @@ fn build_hybrid_kv_page_attachment(
 fn build_runtime_kv_attachments(
     cli: &CliArgs,
     db_path: &std::path::Path,
-    store: &Arc<MindfallStore>,
-    tenant_id: i64,
-    repo_id: i64,
-    now_ns: i64,
+    _store: &Arc<MindfallStore>,
+    _tenant_id: i64,
+    _repo_id: i64,
+    _now_ns: i64,
     max_decoded_cache_bytes: usize,
 ) -> mindfall::Result<RuntimeKvAttachments> {
     if cli.kv_page.is_some() && cli.kv_page_dir.is_some() {
@@ -4257,152 +4261,16 @@ fn build_runtime_kv_attachments(
         }
     }
 
-    // P0-2: Isolate raw benchmark artifacts from DB-authorized production pages.
-    // Raw standalone `--kv-page` blobs without a sibling manifest require explicit, DB-backed
-    // `--kv-chunk-spans` identifying every constituent memory in `store` (never mutating the DB
-    // or aliasing onto unrelated record `id=1`). For raw unmapped artifact benchmarking, use
-    // `--bench-kv-turn` which runs in an isolated temporary database.
-    let (page_chunk_spans, page_rank0_id) = resolve_cli_chunk_spans(
-        cli.kv_chunk_spans.as_deref(),
-        cli.kv_chunk_spans_file.as_ref(),
-        cli.kv_rank0_id.as_deref(),
-        meta.n_tokens,
-    )?;
-    if page_chunk_spans.is_empty() {
-        return Err(mindfall::error::MindfallError::Authorization(format!(
-            "raw --kv-page {} has no sibling manifest and no DB-backed --kv-chunk-spans; \
-             supply a published <page_ref>.lat + manifest (or --kv-page-dir), bind explicit \
-             DB-authorized --kv-chunk-spans, or use --bench-kv-turn for isolated artifact benchmarks",
-            mongrel_kv_path.display()
-        )));
-    }
-    let invalidated_ids: std::collections::HashSet<i64> = store
-        .pending_kv_invalidation_receipts(tenant_id)?
-        .into_iter()
-        .map(|(_, mid)| mid)
-        .collect();
-    let mut verified_recs = Vec::with_capacity(page_chunk_spans.len());
-    let mut constituent_memory_ids = Vec::with_capacity(page_chunk_spans.len());
-    for sp in &page_chunk_spans {
-        let cid = sp.id.parse::<i64>().map_err(|_| {
-            mindfall::error::MindfallError::Authorization(format!(
-                "--kv-chunk-spans contains non-i64 id '{}' (DB-backed positive memory IDs required)",
-                sp.id
-            ))
-        })?;
-        if cid <= 0 {
-            return Err(mindfall::error::MindfallError::Authorization(format!(
-                "--kv-chunk-spans id '{cid}' must be a positive memory ID"
-            )));
-        }
-        if invalidated_ids.contains(&cid) {
-            return Err(mindfall::error::MindfallError::Authorization(format!(
-                "--kv-chunk-spans references memory id={cid} with pending KV invalidation"
-            )));
-        }
-        let rec = store.get_memory_at(cid, None)?.ok_or_else(|| {
-            mindfall::error::MindfallError::Authorization(format!(
-                "--kv-chunk-spans references missing memory id={cid} in database"
-            ))
-        })?;
-        if rec.tenant_id != tenant_id
-            || rec.repo_id != repo_id
-            || rec.state != "active"
-            || now_ns < rec.valid_from_ts
-            || now_ns > rec.valid_to_ts
-        {
-            return Err(mindfall::error::MindfallError::Authorization(format!(
-                "--kv-chunk-spans references unauthorized or inactive memory id={cid}"
-            )));
-        }
-        if !constituent_memory_ids.contains(&cid) {
-            constituent_memory_ids.push(cid);
-            verified_recs.push(rec);
-        }
-    }
-    let primary_rec = &verified_recs[0];
-    let tmp_dir = create_private_temp_dir("mindfall_kv_page")?;
-    let cleanup = TempDirGuard(tmp_dir.clone());
-    let page_store = Arc::new(MemoryPageStore::open(&tmp_dir)?);
-
-    let raw = primary_rec.content.as_bytes().to_vec();
-    let mut hasher = Sha256::new();
-    hasher.update(&raw);
-    hasher.update([0x01]);
-    hasher.update(&mongrel_kv_bytes);
-    let mut checksum = String::with_capacity(64);
-    for b in hasher.finalize() {
-        checksum.push_str(&format!("{b:02x}"));
-    }
-    let mut manifest = MemoryPageManifest {
-        memory_id: primary_rec.id,
-        revision_id: 1,
-        parent_id: None,
-        lineage_id: primary_rec.origin_lineage_id,
-        principal_scope: (tenant_id, repo_id),
-        policy_generation: 1,
-        transaction_generation: 1,
-        valid_from_ts: primary_rec.valid_from_ts,
-        valid_to_ts: primary_rec.valid_to_ts,
-        content_hash: sha256_bytes_hex(&raw),
-        source_byte_ranges: vec![(0, raw.len())],
-        tokenizer_fingerprint: "tok-runtime-kv".into(),
-        token_ids: vec![1, 2],
-        byte_token_map: vec![],
-        embedder_fingerprint: "emb-runtime-kv".into(),
-        representation_kind: "mongrel_kv".into(),
-        model_fingerprint: "bolt-runtime-kv".into(),
-        adapter_fingerprint: None,
-        layer_set: meta.layer_quants.iter().map(|&(lid, _)| lid).collect(),
-        shape: vec![
-            meta.layer_quants.len(),
-            meta.n_tokens as usize,
-            meta.n_kv_heads as usize,
-        ],
-        dtype: "mixed_v2".into(),
-        quantization: "mixed_v2".into(),
-        position_contract: "abs_rope_sw512".into(),
-        payload_reference: "cli_kv_page".into(),
-        checksum,
-        manifest_hmac_hex: None,
-        chunk_spans: page_chunk_spans.clone(),
-        rank0_chunk_id: page_rank0_id,
-        chunk_layout_unknown: false,
-        constituent_memory_ids,
-        ..Default::default()
-    };
-    if let Some(ref key) = hmac_key {
-        manifest.sign_hmac(key)?;
-    }
-    page_store.stage_and_publish(
-        &manifest,
-        &PagePayload {
-            raw_bytes: raw,
-            latent_blob: Some(mongrel_kv_bytes),
-        },
-    )?;
-
-    let mut sess = MongrelKvPageSession::new(
-        WorkingSetBudget {
-            max_bytes: raw_mongrel_kv_len
-                .saturating_mul(4)
-                .max(max_decoded_cache_bytes)
-                .max(1024 * 1024),
-            max_entries: 16,
-        },
-        128,
-        1_000_000.0,
-    )
-    .with_max_decoded_cache_bytes(max_decoded_cache_bytes);
-    if hmac_key.is_some() {
-        sess.set_hmac_key(hmac_key);
-    }
-    Ok(RuntimeKvAttachments {
-        session: Some(Arc::new(Mutex::new(sess))),
-        page_store: Some(page_store),
-        page_ref: Some("cli_kv_page".into()),
-        _temp_guard: Some(cleanup),
-    })
+    // P0-2: Standalone raw `.lat` blobs without an independently published sibling
+    // `<page_ref>.manifest.json` lack authenticated provenance tying the latent tensors to
+    // authorized database records (minting a temporary manifest/HMAC locally cannot prove
+    // latent provenance). Restrict raw standalone artifacts strictly to `--bench-kv-turn`.
+    Err(mindfall::error::MindfallError::Authorization(format!(
+        "raw --kv-page {} has no published sibling <page_ref>.manifest.json; \
+         production turns require an independently published <page_ref>.lat + manifest \
+         (or --kv-page-dir). Use --bench-kv-turn for isolated raw artifact benchmarks",
+        mongrel_kv_path.display()
+    )))
 }
 
 fn run_hybrid_capture<B: LlamaBackend + 'static>(
@@ -7657,9 +7525,10 @@ mod tests {
         )
         .is_err());
 
-        // 3. Valid DB-backed --kv-chunk-spans binds primary_rec=10 (real valid_from_ts=10) + [10, 20]
-        //    without mutating the DB or aliasing unrelated record 1.
-        let cli_ok = parse_args_from(
+        // 3. Even with valid DB-backed --kv-chunk-spans, a standalone raw `.lat` blob without a
+        //    published sibling manifest MUST fail closed in production (use --bench-kv-turn for
+        //    isolated raw artifact benchmarks; P0-2).
+        let cli_raw_with_spans = parse_args_from(
             [
                 "--tripi-server",
                 "127.0.0.1:18000",
@@ -7674,8 +7543,8 @@ mod tests {
             .map(String::from),
         )
         .unwrap();
-        let att_ok = build_runtime_kv_attachments(
-            &cli_ok,
+        let err_raw = build_runtime_kv_attachments(
+            &cli_raw_with_spans,
             &db_dir,
             &store,
             1,
@@ -7683,14 +7552,12 @@ mod tests {
             100,
             DEFAULT_DECODED_CACHE_BYTES,
         )
-        .unwrap();
-        let ps = att_ok.page_store.as_ref().unwrap();
-        let man = ps
-            .read_manifest(att_ok.page_ref.as_deref().unwrap())
-            .unwrap();
-        assert_eq!(man.memory_id, 10);
-        assert_eq!(man.valid_from_ts, 10);
-        assert_eq!(man.constituent_memory_ids, vec![10, 20]);
+        .err()
+        .expect("standalone raw .lat without published sibling manifest must fail closed");
+        assert!(
+            err_raw.to_string().contains("manifest"),
+            "unexpected error: {err_raw}"
+        );
         assert_eq!(
             store.get_memory_at(1, None).unwrap().unwrap().content,
             "unrelated user record 1"

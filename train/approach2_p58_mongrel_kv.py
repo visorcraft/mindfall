@@ -350,7 +350,9 @@ def compute_asymmetric_kv_bytes_per_token(
             if b == 16:
                 total_bytes += n_el_each * 2.0
             else:
-                n_groups = math.ceil(n_el_each / float(group_size))
+                # P2-7: Quantizer groups each KV head independently, so unaligned head_dim pads per head.
+                groups_per_head = math.ceil(int(hdim) / float(group_size))
+                n_groups = int(n_kv) * groups_per_head
                 total_bytes += (n_el_each * (b / 8.0)) + (n_groups * 2.0)
     return {
         "layers": float(len(kv_shapes)),
@@ -608,34 +610,81 @@ def compute_per_head_kv_fidelity(
             kq_h = kq[:, hi, :, :].float().reshape(-1).to(kr_h.device)
             vr_h = vr[:, hi, :, :].float().reshape(-1)
             vq_h = vq[:, hi, :, :].float().reshape(-1).to(vr_h.device)
-            k_cos = float(F.cosine_similarity(kr_h.unsqueeze(0), kq_h.unsqueeze(0), dim=-1).item())
-            v_cos = float(F.cosine_similarity(vr_h.unsqueeze(0), vq_h.unsqueeze(0), dim=-1).item())
-            k_rel = float((kr_h - kq_h).norm() / kr_h.norm().clamp_min(1e-8))
-            v_rel = float((vr_h - vq_h).norm() / vr_h.norm().clamp_min(1e-8))
-            k_max = float((kr_h - kq_h).abs().max().item()) if kr_h.numel() else 0.0
-            v_max = float((vr_h - vq_h).abs().max().item()) if vr_h.numel() else 0.0
-            min_k_cos = min(min_k_cos, k_cos)
-            min_v_cos = min(min_v_cos, v_cos)
-            max_k_rel_l2 = max(max_k_rel_l2, k_rel)
-            max_v_rel_l2 = max(max_v_rel_l2, v_rel)
+            k_finite = bool(torch.isfinite(kr_h).all() and torch.isfinite(kq_h).all())
+            v_finite = bool(torch.isfinite(vr_h).all() and torch.isfinite(vq_h).all())
+            k_cos = (
+                float(F.cosine_similarity(kr_h.unsqueeze(0), kq_h.unsqueeze(0), dim=-1).item())
+                if k_finite
+                else float("nan")
+            )
+            v_cos = (
+                float(F.cosine_similarity(vr_h.unsqueeze(0), vq_h.unsqueeze(0), dim=-1).item())
+                if v_finite
+                else float("nan")
+            )
+            k_rel = (
+                float((kr_h - kq_h).norm() / kr_h.norm().clamp_min(1e-8))
+                if k_finite
+                else float("nan")
+            )
+            v_rel = (
+                float((vr_h - vq_h).norm() / vr_h.norm().clamp_min(1e-8))
+                if v_finite
+                else float("nan")
+            )
+            k_max = (
+                (float((kr_h - kq_h).abs().max().item()) if kr_h.numel() else 0.0)
+                if k_finite
+                else float("nan")
+            )
+            v_max = (
+                (float((vr_h - vq_h).abs().max().item()) if vr_h.numel() else 0.0)
+                if v_finite
+                else float("nan")
+            )
+            # P2-6: Propagate NaN/non-finite explicitly (Python min/max silently drop NaN!).
+            min_k_cos = (
+                float("nan")
+                if (not math.isfinite(min_k_cos) or not math.isfinite(k_cos))
+                else min(min_k_cos, k_cos)
+            )
+            min_v_cos = (
+                float("nan")
+                if (not math.isfinite(min_v_cos) or not math.isfinite(v_cos))
+                else min(min_v_cos, v_cos)
+            )
+            max_k_rel_l2 = (
+                float("nan")
+                if (not math.isfinite(max_k_rel_l2) or not math.isfinite(k_rel))
+                else max(max_k_rel_l2, k_rel)
+            )
+            max_v_rel_l2 = (
+                float("nan")
+                if (not math.isfinite(max_v_rel_l2) or not math.isfinite(v_rel))
+                else max(max_v_rel_l2, v_rel)
+            )
             head_stats.append(
                 {
                     "head": hi,
-                    "k_cos": round(k_cos, 6),
-                    "v_cos": round(v_cos, 6),
-                    "k_rel_l2": round(k_rel, 6),
-                    "v_rel_l2": round(v_rel, 6),
-                    "k_max_abs": round(k_max, 6),
-                    "v_max_abs": round(v_max, 6),
+                    "k_cos": round(k_cos, 6) if math.isfinite(k_cos) else float("nan"),
+                    "v_cos": round(v_cos, 6) if math.isfinite(v_cos) else float("nan"),
+                    "k_rel_l2": round(k_rel, 6) if math.isfinite(k_rel) else float("nan"),
+                    "v_rel_l2": round(v_rel, 6) if math.isfinite(v_rel) else float("nan"),
+                    "k_max_abs": round(k_max, 6) if math.isfinite(k_max) else float("nan"),
+                    "v_max_abs": round(v_max, 6) if math.isfinite(v_max) else float("nan"),
                 }
             )
         per_layer[str(li_i)] = head_stats
+    all_finite = all(
+        math.isfinite(v) for v in (min_k_cos, min_v_cos, max_k_rel_l2, max_v_rel_l2)
+    )
     out: Dict[str, Any] = {
         "layers": per_layer,
-        "min_k_cos": round(min_k_cos, 6),
-        "min_v_cos": round(min_v_cos, 6),
-        "max_k_rel_l2": round(max_k_rel_l2, 6),
-        "max_v_rel_l2": round(max_v_rel_l2, 6),
+        "all_finite": all_finite,
+        "min_k_cos": round(min_k_cos, 6) if math.isfinite(min_k_cos) else float("nan"),
+        "min_v_cos": round(min_v_cos, 6) if math.isfinite(min_v_cos) else float("nan"),
+        "max_k_rel_l2": round(max_k_rel_l2, 6) if math.isfinite(max_k_rel_l2) else float("nan"),
+        "max_v_rel_l2": round(max_v_rel_l2, 6) if math.isfinite(max_v_rel_l2) else float("nan"),
     }
     if frozen_queries_by_layer:
         out["sdpa_kv_decomposition"] = compute_frozen_query_sdpa_kv_decomposition(
@@ -2098,7 +2147,13 @@ def verify_startup_concat_kv_equivalence(
                 q_attn = dict(controller.captured_attn_scores)
         finally:
             controller.set_off()
-        q_cos = float(F.cosine_similarity(lfull_ref_logits, q_logits, dim=-1).item())
+        q_logits_finite = bool(torch.isfinite(q_logits).all() and torch.isfinite(lfull_ref_logits).all())
+        q_cos = (
+            float(F.cosine_similarity(lfull_ref_logits, q_logits, dim=-1).item())
+            if q_logits_finite
+            else float("nan")
+        )
+        quant_startup_finite = q_logits_finite and math.isfinite(q_cos) and bool(fidelity.get("all_finite", True))
         donor_shared = [
             li
             for li in global_layers
@@ -2113,7 +2168,8 @@ def verify_startup_concat_kv_equivalence(
         )
         quant_diag = {
             "scope_layers": list(q_scope),
-            "long_quant_vs_full_cosine": round(q_cos, 6),
+            "long_quant_vs_full_cosine": round(q_cos, 6) if math.isfinite(q_cos) else float("nan"),
+            "quant_startup_finite": quant_startup_finite,
             "per_head_fidelity": fidelity,
             "attention_capture": attn_cap,
         }

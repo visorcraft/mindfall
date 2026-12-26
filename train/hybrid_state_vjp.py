@@ -39,10 +39,12 @@ Two-pass VJP discipline (exact parity with joint end-to-end backprop):
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
+
+ConvStateKey = Union[int, Tuple[int, int]]
 
 
 @dataclass(frozen=True)
@@ -58,6 +60,7 @@ class HybridArchitectureSpec:
     kv_heads: int
     head_dim: int
     partial_rotary_factor: Optional[float] = None
+    rope_dim: Optional[int] = None
     # Qwen4 QSA indexer geometry (None on Cascade 3).
     qsa_indexer_budget: Optional[int] = None
     qsa_indexer_compress_ratio: Optional[int] = None
@@ -69,12 +72,17 @@ class HybridArchitectureSpec:
     ple_conv_state_idx: Optional[int] = None
     ple_tok_hist_state_idx: Optional[int] = None
     ple_ngram_size: Optional[int] = None
+    # Qwen4 PLE reset token ID (`qwen4exp.ple.eos_token_id = 248044`, distinct from
+    # `tokenizer.ggml.eos_token_id = 248046`).
+    ple_eos_token_id: Optional[int] = None
 
 
 QWEN4_35B_A3B_QSA_LAYERS: Tuple[int, ...] = (3, 7, 11, 15, 19, 23, 27, 31, 35, 39)
 QWEN4_35B_A3B_GDN_LAYERS: Tuple[int, ...] = tuple(
     i for i in range(40) if i not in QWEN4_35B_A3B_QSA_LAYERS
 )
+# Verified GGUF census (52 layers = 6 Attn + 23 Mamba-2 + 23 MoE, rope_dim=84/128).
+CASCADE3_30B_A3B_ATTN_LAYERS: Tuple[int, ...] = (5, 12, 19, 26, 33, 42)
 
 QWEN4_35B_A3B_SPEC = HybridArchitectureSpec(
     family="qwen4",
@@ -86,6 +94,7 @@ QWEN4_35B_A3B_SPEC = HybridArchitectureSpec(
     kv_heads=2,
     head_dim=256,
     partial_rotary_factor=0.25,
+    rope_dim=64,
     qsa_indexer_budget=2048,
     qsa_indexer_compress_ratio=4,
     qsa_indexer_head_dim=128,
@@ -95,17 +104,19 @@ QWEN4_35B_A3B_SPEC = HybridArchitectureSpec(
     ple_conv_state_idx=1,
     ple_tok_hist_state_idx=2,
     ple_ngram_size=3,  # trailing ngram_size - 1 = 2 token IDs stored at state_idx=2
+    ple_eos_token_id=248044,  # != tokenizer.eos_token_id (248046)
 )
 
 CASCADE3_30B_A3B_SPEC = HybridArchitectureSpec(
     family="cascade3",
     model_types=("nemotron_h", "nemotron_h_moe"),
     num_hidden_layers=52,
-    attention_layer_indices=(),  # Resolved dynamically from model config hybrid_override_pattern
-    recurrent_layer_indices=(),
+    attention_layer_indices=CASCADE3_30B_A3B_ATTN_LAYERS,
+    recurrent_layer_indices=(),  # Mamba-2 indices resolved from HF hybrid_override_pattern
     recurrent_kind="mamba2",
     kv_heads=2,
     head_dim=128,
+    rope_dim=84,
 )
 
 HYBRID_SPECS_BY_FAMILY: Dict[str, HybridArchitectureSpec] = {
@@ -121,27 +132,49 @@ def resolve_qwen4_ple_layer_indices(
 ) -> Tuple[int, ...]:
     """Reconcile Qwen4 1-indexed `config.ple_layer_ids` to 0-indexed runtime decoder layer indices.
 
-    HF `Qwen/Qwen4-35B-A3B` stores `ple_layer_ids=[2]` (1-indexed) while the actual module
-    lives at 0-indexed `layers[1].ple`. If `layers` is supplied, verifies that every resolved
-    layer actually owns a `.ple` submodule and fails closed on mismatch.
+    HF `Qwen/Qwen4-35B-A3B` stores `ple_layer_ids=[2]` (1-indexed) on `config.text_config`
+    (or top-level `config`), while the actual module lives at 0-indexed `layers[1].ple`
+    (non-PLE layers set `self.ple = None`, so we check `getattr(layer, "ple", None) is not None`).
+    If `layers` is supplied, verifies every resolved layer owns a non-None `.ple` submodule.
     """
-    raw_ids = getattr(config, "ple_layer_ids", None)
-    if raw_ids is None and isinstance(config, Mapping):
-        raw_ids = config.get("ple_layer_ids")
+    text_cfg = (
+        config.get("text_config")
+        if isinstance(config, Mapping)
+        else getattr(config, "text_config", None)
+    )
+    raw_ids = (
+        config.get("ple_layer_ids")
+        if isinstance(config, Mapping)
+        else getattr(config, "ple_layer_ids", None)
+    )
+    if raw_ids is None and text_cfg is not None:
+        raw_ids = (
+            text_cfg.get("ple_layer_ids")
+            if isinstance(text_cfg, Mapping)
+            else getattr(text_cfg, "ple_layer_ids", None)
+        )
     if not raw_ids:
         return ()
-    n_layers = (
-        len(layers)
-        if layers is not None
-        else int(
-            getattr(config, "num_hidden_layers", 0)
-            if not isinstance(config, Mapping)
-            else config.get("num_hidden_layers", 0)
+    if layers is not None:
+        n_layers = len(layers)
+    else:
+        cfg_n = (
+            config.get("num_hidden_layers")
+            if isinstance(config, Mapping)
+            else getattr(config, "num_hidden_layers", None)
         )
-    )
+        if cfg_n is None and text_cfg is not None:
+            cfg_n = (
+                text_cfg.get("num_hidden_layers")
+                if isinstance(text_cfg, Mapping)
+                else getattr(text_cfg, "num_hidden_layers", None)
+            )
+        n_layers = int(cfg_n or 0)
     resolved: List[int] = []
     for raw in raw_ids:
-        idx_1based = int(raw)
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise ValueError(f"ple_layer_ids entries must be strict ints >= 1, got {raw!r}")
+        idx_1based = raw
         if idx_1based <= 0:
             raise ValueError(f"ple_layer_ids entries must be >= 1 (1-indexed), got {raw!r}")
         idx_0based = idx_1based - 1
@@ -149,10 +182,10 @@ def resolve_qwen4_ple_layer_indices(
             raise ValueError(
                 f"ple_layer_id {idx_1based} -> 0-based {idx_0based} out of range for num_hidden_layers={n_layers}"
             )
-        if layers is not None and not hasattr(layers[idx_0based], "ple"):
+        if layers is not None and getattr(layers[idx_0based], "ple", None) is None:
             # Guard against future HF configs switching ple_layer_ids to 0-indexed: fail closed
             # rather than silently targeting the wrong layer.
-            if idx_1based < len(layers) and hasattr(layers[idx_1based], "ple"):
+            if idx_1based < len(layers) and getattr(layers[idx_1based], "ple", None) is not None:
                 raise ValueError(
                     f"PLE indexing mismatch: config ple_layer_ids={list(raw_ids)} has .ple at "
                     f"layers[{idx_1based}] instead of expected 0-based layers[{idx_0based}]"
@@ -169,13 +202,16 @@ def offload_qwen4_ple_embedding_to_cpu(
     *,
     ple_layer_idx: int = 1,
     freeze: bool = True,
+    ple_tok_hist_state_idx: int = 2,
 ) -> Tuple[nn.Module, Any]:
     """Keep Qwen4's ~41 GB `layers.<ple_layer_idx>.ple.ple_embedding` on CPU RAM via forward hooks.
 
     Moves the PLE embedding module to `cpu`, freezes its parameters by default (`freeze=True`)
     so CPU-resident weights never accidentally mix into a GPU optimizer step, attaches a
-    pre-hook that moves `input_ids` to CPU before lookup, and attaches a post-hook that returns
-    the gathered activation to the caller's original device. Returns `(ple_embedding, remove_fn)`.
+    pre-hook that moves `input_ids` AND any `DynamicCache` `state_idx=2` (`token_history`) slot
+    to CPU before `torch.cat([previous_context, input_ids])`, and attaches a post-hook that
+    returns the gathered activation to the caller's original GPU device (using a reentrant stack
+    and non-CPU fallback to `ple_mod`'s own GPU parameter device). Returns `(ple_embedding, remove_fn)`.
     """
     layers = _find_hybrid_decoder_layers(model)
     if ple_layer_idx < 0 or ple_layer_idx >= len(layers):
@@ -191,7 +227,7 @@ def offload_qwen4_ple_embedding_to_cpu(
     if freeze:
         for p in ple_emb.parameters():
             p.requires_grad_(False)
-    state: Dict[str, Optional[torch.device]] = {"caller_device": None}
+    caller_device_stack: List[Optional[torch.device]] = []
 
     def _move_tensors(obj: Any, dev: torch.device) -> Any:
         if isinstance(obj, torch.Tensor):
@@ -204,30 +240,92 @@ def offload_qwen4_ple_embedding_to_cpu(
             return {k: _move_tensors(v, dev) for k, v in obj.items()}
         return obj
 
-    def _first_device(obj: Any) -> Optional[torch.device]:
+    def _first_non_cpu_device(obj: Any) -> Optional[torch.device]:
         if isinstance(obj, torch.Tensor):
-            return obj.device
+            return obj.device if obj.device.type != "cpu" else None
         if isinstance(obj, (tuple, list)):
             for x in obj:
-                d = _first_device(x)
+                d = _first_non_cpu_device(x)
                 if d is not None:
                     return d
         if isinstance(obj, dict):
             for v in obj.values():
-                d = _first_device(v)
+                d = _first_non_cpu_device(v)
                 if d is not None:
                     return d
         return None
 
+    def _ple_host_device() -> Optional[torch.device]:
+        emb_ids = {id(p) for p in ple_emb.parameters()}
+        for p in ple_mod.parameters():
+            if id(p) not in emb_ids and p.device.type != "cpu":
+                return p.device
+        for p in layers[ple_layer_idx].parameters():
+            if id(p) not in emb_ids and p.device.type != "cpu":
+                return p.device
+        return None
+
+    def _ensure_cache_tok_hist_on_cpu(obj: Any) -> None:
+        """Keep Qwen4 `DynamicCache` `state_idx=2` (`token_history`) on CPU so Turn-2
+        `torch.cat([previous_context, input_ids])` inside `Qwen4MoeTextNGramEmbedding.forward`
+        never hits a CPU/CUDA device mismatch (#556)."""
+        if obj is None or isinstance(obj, (torch.Tensor, int, float, str, bool)):
+            return
+        if isinstance(obj, (tuple, list)):
+            for item in obj:
+                _ensure_cache_tok_hist_on_cpu(item)
+            return
+        if isinstance(obj, dict):
+            for v in obj.values():
+                _ensure_cache_tok_hist_on_cpu(v)
+            return
+        get_cs = getattr(obj, "get_conv_state", None)
+        if callable(get_cs):
+            try:
+                prev_ctx = get_cs(ple_layer_idx, state_idx=ple_tok_hist_state_idx)
+            except TypeError:
+                try:
+                    prev_ctx = get_cs(ple_layer_idx, ple_tok_hist_state_idx)
+                except Exception:
+                    prev_ctx = None
+            except Exception:
+                prev_ctx = None
+            if isinstance(prev_ctx, torch.Tensor) and prev_ctx.device.type != "cpu":
+                prev_cpu = prev_ctx.to("cpu")
+                upd_cs = getattr(obj, "update_conv_state", None)
+                updated = False
+                if callable(upd_cs):
+                    try:
+                        upd_cs(ple_layer_idx, prev_cpu, state_idx=ple_tok_hist_state_idx)
+                        updated = True
+                    except TypeError:
+                        try:
+                            upd_cs(ple_layer_idx, prev_cpu, ple_tok_hist_state_idx)
+                            updated = True
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+                if not updated:
+                    cache_layers = getattr(obj, "layers", None)
+                    if cache_layers is not None and ple_layer_idx < len(cache_layers):
+                        cl = cache_layers[ple_layer_idx]
+                        cstates = getattr(cl, "conv_states", None)
+                        if isinstance(cstates, list) and ple_tok_hist_state_idx < len(cstates):
+                            cstates[ple_tok_hist_state_idx] = prev_cpu
+                        elif isinstance(cstates, dict) and ple_tok_hist_state_idx in cstates:
+                            cstates[ple_tok_hist_state_idx] = prev_cpu
+
     def _pre_hook(_mod: nn.Module, args: Tuple[Any, ...], kwargs: Dict[str, Any]):
-        dev = _first_device(args) or _first_device(kwargs)
-        state["caller_device"] = dev
+        dev = _first_non_cpu_device(args) or _first_non_cpu_device(kwargs) or _ple_host_device()
+        caller_device_stack.append(dev)
+        _ensure_cache_tok_hist_on_cpu(args)
+        _ensure_cache_tok_hist_on_cpu(kwargs)
         cpu = torch.device("cpu")
         return _move_tensors(args, cpu), _move_tensors(kwargs, cpu)
 
     def _post_hook(_mod: nn.Module, _args: Tuple[Any, ...], output: Any):
-        target = state["caller_device"]
-        state["caller_device"] = None
+        target = caller_device_stack.pop() if caller_device_stack else None
         if target is None or target.type == "cpu":
             return output
         return _move_tensors(output, target)
@@ -262,23 +360,81 @@ def _find_hybrid_decoder_layers(model: nn.Module) -> Sequence[nn.Module]:
     raise RuntimeError("Could not locate decoder layers ModuleList on hybrid model")
 
 
+def _conv_state_sort_key(k: ConvStateKey) -> Tuple[int, int]:
+    if isinstance(k, tuple):
+        return (int(k[0]), int(k[1]))
+    return (int(k), -1)
+
+
+def _conv_state_name(k: ConvStateKey) -> str:
+    if isinstance(k, tuple):
+        return f"conv:{int(k[0])}:{int(k[1])}"
+    return f"conv:{int(k)}"
+
+
 @dataclass
 class HybridStateSnapshot:
     """Structured hybrid-state container for Qwen4 (`MHSP`) and Cascade 3 (`CHSP`) prefixes.
 
     Every floating-point tensor participates in Two-Pass VJP replay; integer metadata
-    (e.g. Qwen4 PLE trailing `token_history` at `DynamicCache state_idx=2`) is preserved
-    verbatim without gradients.
+    (e.g. Qwen4 PLE trailing `token_history` at `DynamicCache state_idx=2`, and pinned QSA
+    `indexer_selected_indices`) is preserved verbatim without gradients.
+
+    `conv_states` accepts `(layer_idx, state_idx)` tuple keys so Qwen4 Layer 1's GDN conv
+    `(1, 0)` and PLE conv `(1, 1)` occupy distinct non-colliding slots, while remaining
+    backwards-compatible with single `int` layer keys.
     """
 
     family: str
     n_pos: int
     attn_kv: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
     recurrent_states: Dict[int, torch.Tensor] = field(default_factory=dict)
-    conv_states: Dict[int, torch.Tensor] = field(default_factory=dict)
+    conv_states: Dict[ConvStateKey, torch.Tensor] = field(default_factory=dict)
     indexer_states: Dict[int, Dict[str, torch.Tensor]] = field(default_factory=dict)
     extra_states: Dict[str, torch.Tensor] = field(default_factory=dict)
     token_history: Optional[torch.Tensor] = None
+    indexer_selected_indices: Dict[int, torch.Tensor] = field(default_factory=dict)
+
+    def validate_against_spec(
+        self,
+        spec: HybridArchitectureSpec,
+        *,
+        strict_layer_roles: bool = False,
+    ) -> None:
+        """Validate snapshot family, `n_pos`, and layer indices against `spec`."""
+        if self.family != spec.family:
+            raise ValueError(f"Snapshot family {self.family!r} != spec family {spec.family!r}")
+        if isinstance(self.n_pos, bool) or not isinstance(self.n_pos, int) or self.n_pos < 1:
+            raise ValueError(f"Snapshot n_pos must be an int >= 1, got {self.n_pos!r}")
+        n_layers = int(spec.num_hidden_layers)
+        for li in self.attn_kv.keys():
+            if li < 0 or li >= n_layers:
+                raise ValueError(f"attn_kv layer {li} out of range [0, {n_layers})")
+            if strict_layer_roles and spec.attention_layer_indices and li not in spec.attention_layer_indices:
+                raise ValueError(
+                    f"attn_kv layer {li} not in {spec.family} attention_layer_indices={spec.attention_layer_indices}"
+                )
+        for li in self.recurrent_states.keys():
+            if li < 0 or li >= n_layers:
+                raise ValueError(f"recurrent_states layer {li} out of range [0, {n_layers})")
+            if strict_layer_roles and spec.recurrent_layer_indices and li not in spec.recurrent_layer_indices:
+                raise ValueError(
+                    f"recurrent_states layer {li} not in {spec.family} recurrent_layer_indices"
+                )
+        for ck in self.conv_states.keys():
+            li = int(ck[0]) if isinstance(ck, tuple) else int(ck)
+            if isinstance(ck, tuple):
+                if len(ck) != 2 or int(ck[1]) < 0:
+                    raise ValueError(f"Invalid conv_states tuple key {ck!r}; expected (layer_idx, state_idx >= 0)")
+            if li < 0 or li >= n_layers:
+                raise ValueError(f"conv_states layer {li} out of range [0, {n_layers})")
+        for li in self.indexer_states.keys():
+            if li < 0 or li >= n_layers:
+                raise ValueError(f"indexer_states layer {li} out of range [0, {n_layers})")
+            if strict_layer_roles and spec.attention_layer_indices and li not in spec.attention_layer_indices:
+                raise ValueError(
+                    f"indexer_states layer {li} not in {spec.family} attention_layer_indices"
+                )
 
     def iter_named_differentiable_tensors(self) -> Iterable[Tuple[str, torch.Tensor]]:
         """Yield canonical `(key, tensor)` pairs in deterministic sorted order."""
@@ -292,10 +448,10 @@ class HybridStateSnapshot:
             t = self.recurrent_states[li]
             if t.is_floating_point():
                 yield f"rec:{li}", t
-        for li in sorted(self.conv_states.keys()):
-            t = self.conv_states[li]
+        for ck in sorted(self.conv_states.keys(), key=_conv_state_sort_key):
+            t = self.conv_states[ck]
             if t.is_floating_point():
-                yield f"conv:{li}", t
+                yield _conv_state_name(ck), t
         for li in sorted(self.indexer_states.keys()):
             sub = self.indexer_states[li]
             for name in sorted(sub.keys()):
@@ -312,6 +468,7 @@ class HybridStateSnapshot:
         *,
         requires_grad: bool = True,
         target_device: Optional[torch.device] = None,
+        token_history_device: Optional[torch.device] = None,
     ) -> Tuple["HybridStateSnapshot", Dict[str, torch.Tensor]]:
         """Return a detached snapshot whose floating-point tensors are grad-tracking leaves."""
         leaves: Dict[str, torch.Tensor] = {}
@@ -331,7 +488,10 @@ class HybridStateSnapshot:
             for li, (k, v) in sorted(self.attn_kv.items())
         }
         rec = {li: _leaf(f"rec:{li}", t) for li, t in sorted(self.recurrent_states.items())}
-        conv = {li: _leaf(f"conv:{li}", t) for li, t in sorted(self.conv_states.items())}
+        conv = {
+            ck: _leaf(_conv_state_name(ck), t)
+            for ck, t in sorted(self.conv_states.items(), key=lambda kv: _conv_state_sort_key(kv[0]))
+        }
         idx = {
             li: {name: _leaf(f"idx:{li}:{name}", t) for name, t in sorted(sub.items())}
             for li, sub in sorted(self.indexer_states.items())
@@ -340,9 +500,14 @@ class HybridStateSnapshot:
         tok_hist = None
         if self.token_history is not None:
             th = self.token_history.detach().clone()
-            if target_device is not None and th.device != target_device:
-                th = th.to(device=target_device)
+            th_dev = token_history_device if token_history_device is not None else target_device
+            if th_dev is not None and th.device != th_dev:
+                th = th.to(device=th_dev)
             tok_hist = th
+        sel_idx = {
+            li: t.detach().clone().to(device=target_device) if target_device is not None else t.detach().clone()
+            for li, t in sorted(self.indexer_selected_indices.items())
+        }
 
         snap = HybridStateSnapshot(
             family=self.family,
@@ -353,6 +518,7 @@ class HybridStateSnapshot:
             indexer_states=idx,
             extra_states=extra,
             token_history=tok_hist,
+            indexer_selected_indices=sel_idx,
         )
         return snap, leaves
 
@@ -362,7 +528,7 @@ class HybridStateVjpController:
 
     Orchestrates:
       1. Pass 1 leaf staging (`stage_for_qa_pass`) + finite upstream gradient collection
-         (`consume_state_grads`).
+         (`consume_state_grads`), validating snapshots against `self.spec`.
       2. Pass 2 full-document VJP replay (`replay_doc_state_vjp`) pinning `nn.Dropout` to
          `eval()` while keeping `use_reentrant=False` `gradient_checkpointing` active by
          default (opt-in `disable_gradient_checkpointing=True` for legacy reentrant models,
@@ -374,6 +540,7 @@ class HybridStateVjpController:
         family: str,
         *,
         spec: Optional[HybridArchitectureSpec] = None,
+        strict_layer_roles: bool = False,
     ) -> None:
         if family not in HYBRID_SPECS_BY_FAMILY:
             raise ValueError(
@@ -381,7 +548,12 @@ class HybridStateVjpController:
             )
         self.family = family
         self.spec = spec if spec is not None else HYBRID_SPECS_BY_FAMILY[family]
+        self.strict_layer_roles = bool(strict_layer_roles)
         self._active_leaves: Dict[str, torch.Tensor] = {}
+        self._staged_n_pos: Optional[int] = None
+        self._staged_token_history: Optional[torch.Tensor] = None
+        self._staged_selected_indices: Dict[int, torch.Tensor] = {}
+        self.last_missing_grad_keys: Tuple[str, ...] = ()
 
     def stage_for_qa_pass(
         self,
@@ -389,25 +561,53 @@ class HybridStateVjpController:
         *,
         requires_state_grad: bool = True,
         target_device: Optional[torch.device] = None,
+        token_history_device: Optional[torch.device] = None,
+        replace: bool = False,
     ) -> HybridStateSnapshot:
         """Detach `snapshot` into leaf tensors for Pass 1 QA forward/backward."""
-        if snapshot.family != self.family:
-            raise ValueError(
-                f"Snapshot family {snapshot.family!r} != controller family {self.family!r}"
+        if self._active_leaves and not replace:
+            raise RuntimeError(
+                "HybridStateVjpController already has unconsumed staged leaves; call "
+                "consume_state_grads() first or pass replace=True"
             )
+        snapshot.validate_against_spec(self.spec, strict_layer_roles=self.strict_layer_roles)
         staged, leaves = snapshot.detach_for_qa_leaves(
             requires_grad=requires_state_grad,
             target_device=target_device,
+            token_history_device=token_history_device,
         )
         self._active_leaves = leaves
+        self._staged_n_pos = int(snapshot.n_pos)
+        self._staged_token_history = (
+            snapshot.token_history.detach().cpu().clone()
+            if snapshot.token_history is not None
+            else None
+        )
+        self._staged_selected_indices = {
+            li: t.detach().cpu().clone()
+            for li, t in snapshot.indexer_selected_indices.items()
+        }
         return staged
 
-    def consume_state_grads(self) -> Dict[str, torch.Tensor]:
-        """Harvest detached finite `dL/dState` gradients from Pass 1 leaves and clear references."""
+    def consume_state_grads(
+        self,
+        *,
+        require_all_grads: bool = False,
+        allow_none_grad_keys: Iterable[str] = (),
+    ) -> Dict[str, torch.Tensor]:
+        """Harvest detached finite `dL/dState` gradients from Pass 1 leaves and clear references.
+
+        Records any leaves with `grad is None` in `self.last_missing_grad_keys`. When
+        `require_all_grads=True`, fails closed if any expected leaf outside `allow_none_grad_keys`
+        (e.g. frozen discrete QSA indexer states) received `grad is None`.
+        """
+        allowed_none = set(allow_none_grad_keys)
         grads: Dict[str, torch.Tensor] = {}
+        missing: List[str] = []
         try:
             for key, leaf in self._active_leaves.items():
                 if leaf.grad is None:
+                    missing.append(key)
                     continue
                 g = leaf.grad.detach().clone()
                 if not torch.isfinite(g).all():
@@ -415,6 +615,13 @@ class HybridStateVjpController:
                 grads[key] = g
         finally:
             self._active_leaves = {}
+        self.last_missing_grad_keys = tuple(missing)
+        if require_all_grads:
+            unexpected = [k for k in missing if k not in allowed_none]
+            if unexpected:
+                raise RuntimeError(
+                    f"Missing upstream hybrid-state gradients on expected differentiable leaves: {unexpected}"
+                )
         return grads
 
     def replay_doc_state_vjp(
@@ -424,31 +631,25 @@ class HybridStateVjpController:
         *,
         model: Optional[nn.Module] = None,
         grad_scale: float = 1.0,
+        allow_non_unit_grad_scale: bool = False,
         disable_gradient_checkpointing: bool = False,
     ) -> int:
         """Pass 2 VJP replay: propagate exact `dL/dState` through live hybrid document writers.
 
-        Args:
-            doc_capture_live_fn: Zero-arg callable that runs the live autograd document prefix
-                forward pass and returns a `HybridStateSnapshot` whose tensors carry `grad_fn`.
-            upstream_grads: `Dict[str, Tensor]` harvested by `consume_state_grads()`.
-            model: Optional model whose `nn.Dropout` submodules are pinned to `eval()` during
-                replay so Pass 2 matches eval-mode capture deterministically.
-            grad_scale: Optional scalar multiplier applied to the VJP surrogate (e.g. `1.0`).
-            disable_gradient_checkpointing: Defaults to `False` so `use_reentrant=False`
-                gradient checkpointing stays active across all 40/52 layers during Pass 2
-                (essential to avoid OOM on 35B/30B BF16 2048-tok doc replays). Pass `True`
-                only for legacy `use_reentrant=True` models; restored unconditionally in
-                `finally:`.
-
-        Returns:
-            Number of state tensors that contributed live VJP terms to `.backward()`.
+        Scaling invariant (P1-02): Pass 1 `dL/dState` already carries any `1/grad_accum` or AMP
+        scaling from `loss.backward()`, so `grad_scale` MUST be `1.0` unless the caller explicitly
+        opts in via `allow_non_unit_grad_scale=True` (preventing silent double-scaling).
         """
         if not upstream_grads:
             return 0
         scale_f = float(grad_scale)
-        if not torch.isfinite(torch.tensor(scale_f)):
-            raise ValueError(f"grad_scale must be finite, got {grad_scale!r}")
+        if not torch.isfinite(torch.tensor(scale_f)) or scale_f <= 0.0:
+            raise ValueError(f"grad_scale must be finite and > 0, got {grad_scale!r}")
+        if abs(scale_f - 1.0) > 1e-12 and not allow_non_unit_grad_scale:
+            raise ValueError(
+                f"grad_scale={grad_scale!r} != 1.0 rejected to prevent double-scaling upstream "
+                "Pass-1 gradients (pass allow_non_unit_grad_scale=True only if upstream grads are unscaled)"
+            )
 
         saved_dropout_modes: List[Tuple[nn.Module, bool]] = []
         saved_gc_flags: List[Tuple[nn.Module, bool]] = []
@@ -458,10 +659,7 @@ class HybridStateVjpController:
                     saved_dropout_modes.append((mod, True))
                     mod.eval()
             if disable_gradient_checkpointing:
-                try:
-                    layers = _find_hybrid_decoder_layers(model)
-                except RuntimeError:
-                    layers = ()
+                layers = _find_hybrid_decoder_layers(model)
                 for layer_mod in layers:
                     if getattr(layer_mod, "gradient_checkpointing", False):
                         saved_gc_flags.append((layer_mod, True))
@@ -469,10 +667,29 @@ class HybridStateVjpController:
 
         try:
             live_snapshot = doc_capture_live_fn()
-            if live_snapshot.family != self.family:
-                raise ValueError(
-                    f"Live snapshot family {live_snapshot.family!r} != controller family {self.family!r}"
+            live_snapshot.validate_against_spec(
+                self.spec, strict_layer_roles=self.strict_layer_roles
+            )
+            if self._staged_n_pos is not None and int(live_snapshot.n_pos) != self._staged_n_pos:
+                raise RuntimeError(
+                    f"Hybrid VJP replay n_pos mismatch: live={live_snapshot.n_pos} != staged={self._staged_n_pos}"
                 )
+            if self._staged_token_history is not None:
+                if live_snapshot.token_history is None or not torch.equal(
+                    live_snapshot.token_history.detach().cpu(), self._staged_token_history
+                ):
+                    raise RuntimeError(
+                        "Hybrid VJP replay token_history does not match Pass-1 staged token_history"
+                    )
+            if self._staged_selected_indices:
+                for li, expected_sel in self._staged_selected_indices.items():
+                    actual_sel = live_snapshot.indexer_selected_indices.get(li)
+                    if actual_sel is None or not torch.equal(
+                        actual_sel.detach().cpu(), expected_sel
+                    ):
+                        raise RuntimeError(
+                            f"Hybrid VJP replay QSA indexer_selected_indices mismatch on layer {li}"
+                        )
             live_map = dict(live_snapshot.iter_named_differentiable_tensors())
             terms: List[torch.Tensor] = []
             for key, g_up in upstream_grads.items():
@@ -494,12 +711,20 @@ class HybridStateVjpController:
                 terms.append((live_t.float() * g_up.to(device=live_t.device, dtype=torch.float32)).sum())
             if not terms:
                 return 0
-            surrogate = torch.stack(terms).sum() * scale_f
+            target_dev = terms[0].device
+            surrogate = terms[0]
+            for term in terms[1:]:
+                surrogate = surrogate + (term if term.device == target_dev else term.to(target_dev))
+            if scale_f != 1.0:
+                surrogate = surrogate * scale_f
             if not torch.isfinite(surrogate):
                 raise RuntimeError("Non-finite hybrid VJP surrogate encountered")
             surrogate.backward()
             return len(terms)
         finally:
+            self._staged_n_pos = None
+            self._staged_token_history = None
+            self._staged_selected_indices = {}
             for layer_mod, orig_gc in saved_gc_flags:
                 setattr(layer_mod, "gradient_checkpointing", orig_gc)
             for mod, _ in saved_dropout_modes:

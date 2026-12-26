@@ -1412,15 +1412,69 @@ impl MongrelKvAttnSculptRequest {
     }
 }
 
+/// Unconditionally enumerate every `[mem:<digits>...]` header ID present in `doc_txt`
+/// (covering paired `[mem:<id> ...]...[/mem:<id>]`, plain `[mem:<id>]`, and unclosed
+/// `[mem:<id> ...]` headers). Fails closed if any `[mem:` tag is malformed (non-digit/empty/
+/// overlong ID, missing boundary, or unclosed `]`) so packed pages cannot smuggle omitted
+/// or ambiguous constituents past authorization or invalidation.
+pub fn extract_all_mem_header_ids(doc_txt: &str) -> Result<Vec<String>> {
+    let bytes = doc_txt.as_bytes();
+    let n = bytes.len();
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor = 0usize;
+    while cursor < n {
+        let Some(rel) = doc_txt[cursor..].find("[mem:") else {
+            break;
+        };
+        let open_start = cursor + rel;
+        let id_start = open_start + 5;
+        let mut id_end = id_start;
+        while id_end < n && bytes[id_end].is_ascii_digit() {
+            id_end += 1;
+        }
+        let id_len = id_end - id_start;
+        let next_b = bytes.get(id_end).copied();
+        let boundary_ok = matches!(next_b, Some(b']' | b' ' | b'\t' | b'\n' | b'\r'));
+        let close_bracket = if id_len > 0 && id_len <= MAX_MONGREL_KV_CHUNK_ID_LEN && boundary_ok {
+            doc_txt[id_end..].find(']').map(|r| id_end + r + 1)
+        } else {
+            None
+        };
+        let Some(open_end) = close_bracket else {
+            return Err(MindfallError::Authorization(format!(
+                "malformed or ambiguous [mem: header at byte offset {open_start}; failing closed"
+            )));
+        };
+        let id = &doc_txt[id_start..id_end];
+        let parsed = id.parse::<i64>().map_err(|_| {
+            MindfallError::Authorization(format!(
+                "invalid [mem:{id}] header at byte offset {open_start}: not a 64-bit integer"
+            ))
+        })?;
+        if parsed <= 0 {
+            return Err(MindfallError::Authorization(format!(
+                "invalid [mem:{id}] header at byte offset {open_start}: memory ID must be positive"
+            )));
+        }
+        if seen.insert(id.to_string()) {
+            ids.push(id.to_string());
+        }
+        cursor = open_end;
+    }
+    Ok(ids)
+}
+
 /// Extract non-overlapping `(byte_start, byte_end, id)` spans for `[mem:<id>]` blocks in `doc_txt`.
 ///
-/// Matches Python `approach2_p57_dual_channel.split_doc_ids_with_chunk_metadata`:
-/// 1. Prefers paired `[mem:<digits>...]...[/mem:<digits>]` blocks with matching numeric IDs.
-/// 2. Falls back to plain `[mem:<digits>]` headers spanning up to the next header or EOF.
+/// Supports paired `[mem:<digits>...]...[/mem:<digits>]`, plain `[mem:<digits>]`, AND mixed
+/// documents containing both formats sequentially without dropping plain headers when paired
+/// blocks are present.
 pub fn extract_mem_chunk_byte_spans(doc_txt: &str) -> Vec<(usize, usize, String)> {
     let bytes = doc_txt.as_bytes();
     let n = bytes.len();
-    let mut paired = Vec::new();
+    // Collect all valid `[mem:<digits>...]` open headers in document order.
+    let mut opens: Vec<(usize, usize, String, bool)> = Vec::new();
     let mut cursor = 0usize;
     while cursor < n {
         let Some(rel) = doc_txt[cursor..].find("[mem:") else {
@@ -1448,50 +1502,49 @@ pub fn extract_mem_chunk_byte_spans(doc_txt: &str) -> Vec<(usize, usize, String)
             continue;
         };
         let open_end = id_end + rel_gt + 1;
-        let id = &doc_txt[id_start..id_end];
-        let close_tag = format!("[/mem:{id}]");
-        if let Some(rel_close) = doc_txt[open_end..].find(&close_tag) {
-            let block_end = open_end + rel_close + close_tag.len();
-            paired.push((open_start, block_end, id.to_string()));
-            cursor = block_end;
-        } else {
-            cursor = open_start + 5;
-        }
-    }
-    if !paired.is_empty() {
-        return paired;
+        let is_plain = bytes.get(id_end) == Some(&b']');
+        opens.push((
+            open_start,
+            open_end,
+            doc_txt[id_start..id_end].to_string(),
+            is_plain,
+        ));
+        cursor = open_end;
     }
 
-    let mut plain_starts: Vec<(usize, String)> = Vec::new();
-    let mut pos = 0usize;
-    while pos < n {
-        let Some(rel) = doc_txt[pos..].find("[mem:") else {
-            break;
-        };
-        let st = pos + rel;
-        let id_start = st + 5;
-        let mut id_end = id_start;
-        while id_end < n && bytes[id_end].is_ascii_digit() {
-            id_end += 1;
-        }
-        let id_len = id_end - id_start;
-        if id_len > 0 && id_len <= MAX_MONGREL_KV_CHUNK_ID_LEN && bytes.get(id_end) == Some(&b']') {
-            plain_starts.push((st, doc_txt[id_start..id_end].to_string()));
-            pos = id_end + 1;
-        } else {
-            pos = st + 5;
-        }
-    }
-    let mut out = Vec::with_capacity(plain_starts.len());
-    for i in 0..plain_starts.len() {
-        let st = plain_starts[i].0;
-        let en = if i + 1 < plain_starts.len() {
-            plain_starts[i + 1].0
+    let mut out = Vec::with_capacity(opens.len());
+    let mut idx = 0usize;
+    while idx < opens.len() {
+        let (open_start, open_end, ref id, is_plain) = opens[idx];
+        let next_open_start = if idx + 1 < opens.len() {
+            opens[idx + 1].0
         } else {
             n
         };
-        if en > st {
-            out.push((st, en, plain_starts[i].1.clone()));
+        let close_tag = format!("[/mem:{id}]");
+        if let Some(rel_close) = doc_txt[open_end..].find(&close_tag) {
+            let block_end = open_end + rel_close + close_tag.len();
+            if block_end > open_start {
+                out.push((open_start, block_end, id.clone()));
+            }
+            // Advance past any nested/consumed headers inside this closed block.
+            idx += 1;
+            while idx < opens.len() && opens[idx].0 < block_end {
+                idx += 1;
+            }
+        } else if is_plain {
+            let block_end = next_open_start;
+            if block_end > open_start {
+                out.push((open_start, block_end, id.clone()));
+            }
+            idx += 1;
+        } else {
+            // Unclosed attributed `[mem:<id> ...]` header: span until next header or EOF.
+            let block_end = next_open_start;
+            if block_end > open_start {
+                out.push((open_start, block_end, id.clone()));
+            }
+            idx += 1;
         }
     }
     out
@@ -4465,6 +4518,11 @@ impl PreparedKvPage {
             .map(|s| (s.start, s.end))
     }
     /// Attach validated explicit chunk spans and optional rank-0 ID to this sealed page.
+    ///
+    /// P1-2: Never expands `constituent_memory_ids` beyond the sealed authoritative dependency
+    /// set recorded at cache admission (introducing previously unknown constituents requires a
+    /// fresh page publication and cache key). Also maintains `chunk_layout_known` fail-closed
+    /// when spans are cleared or omit known constituents (P2-1).
     pub fn with_chunk_spans(
         mut self,
         chunk_spans: Vec<MongrelKvChunkSpan>,
@@ -4479,7 +4537,7 @@ impl PreparedKvPage {
                 )));
             }
         }
-        let mut merged_constituents = self.constituent_memory_ids.clone();
+        let mut span_ids = HashSet::with_capacity(chunk_spans.len());
         for sp in &chunk_spans {
             let cid = sp.id.parse::<i64>().map_err(|_| {
                 MindfallError::Authorization(format!(
@@ -4493,14 +4551,25 @@ impl PreparedKvPage {
                     self.page_ref, sp.id
                 )));
             }
-            if !merged_constituents.contains(&cid) {
-                merged_constituents.push(cid);
+            if !self.constituent_memory_ids.contains(&cid) {
+                return Err(MindfallError::Authorization(format!(
+                    "KV page {} chunk span id '{cid}' is not in the sealed constituent set {:?}",
+                    self.page_ref, self.constituent_memory_ids
+                )));
             }
+            span_ids.insert(cid);
         }
-        if !chunk_spans.is_empty() {
-            self.chunk_layout_known = true;
+        if chunk_spans.is_empty() {
+            // Clearing explicit spans on a multi-constituent page makes the token layout unknown.
+            self.chunk_layout_known =
+                self.constituent_memory_ids.len() <= 1 && self.sources.len() <= 1;
+        } else {
+            let all_covered = self
+                .constituent_memory_ids
+                .iter()
+                .all(|cid| span_ids.contains(cid));
+            self.chunk_layout_known = all_covered;
         }
-        self.constituent_memory_ids = merged_constituents;
         self.chunk_spans = chunk_spans;
         self.rank0_chunk_id = rank0_chunk_id;
         Ok(self)
@@ -5363,12 +5432,72 @@ impl MongrelKvPageSession {
         Ok(evicted.max(removed_decoded))
     }
 
+    /// Temporarily pin a prepared page's resident working-set entry (or entries for a superpage)
+    /// so subsequent candidate admissions in the same turn cannot evict it. Returns the pinned
+    /// working-set keys to be passed back to `unpin_working_set_keys`.
+    pub fn pin_prepared_page(&mut self, page: &PreparedKvPage) -> Result<Vec<String>> {
+        let mut keys: Vec<String> = Vec::with_capacity(page.source_prefix_keys.len().max(1));
+        let pks: Vec<&str> = if page.sources.len() <= 1 {
+            vec![page.prefix_key.as_str()]
+        } else {
+            page.source_prefix_keys.iter().map(String::as_str).collect()
+        };
+        for pk in pks {
+            let ws_key = self
+                .decoded_cache
+                .get(pk)
+                .map(|c| c.ws_key.clone())
+                .ok_or_else(|| {
+                    MindfallError::Protocol(format!(
+                        "cannot pin KV page {}: prefix key not resident in decoded cache",
+                        page.page_ref
+                    ))
+                })?;
+            if let Err(e) = self.working_set.pin(&ws_key) {
+                for pinned in &keys {
+                    let _ = self.working_set.unpin(pinned);
+                }
+                return Err(e);
+            }
+            keys.push(ws_key);
+        }
+        Ok(keys)
+    }
+
+    /// Release working-set pins previously acquired via `pin_prepared_page`.
+    pub fn unpin_working_set_keys(&mut self, keys: &[String]) {
+        for key in keys {
+            let _ = self.working_set.unpin(key);
+        }
+    }
+
+    /// Sum of decoded cache bytes occupied by entries whose working-set slot is currently pinned
+    /// (excluding `exclude_prefix_key`, if being replaced in-place).
+    fn pinned_decoded_cache_bytes(&self, exclude_prefix_key: Option<&str>) -> usize {
+        self.decoded_cache
+            .iter()
+            .filter(|(k, v)| {
+                exclude_prefix_key.is_none_or(|ex| k.as_str() != ex)
+                    && self
+                        .working_set
+                        .get(&v.ws_key)
+                        .is_some_and(|e| e.pin_count > 0)
+            })
+            .map(|(_, v)| v.decoded_bytes)
+            .fold(0usize, |acc, b| acc.saturating_add(b))
+    }
+
     fn evict_decoded_lru_to_cap(&mut self, incoming_bytes: usize) {
         while self.decoded_cache_bytes.saturating_add(incoming_bytes) > self.max_decoded_cache_bytes
         {
             let Some(oldest_key) = self
                 .decoded_cache
                 .iter()
+                .filter(|(_, v)| {
+                    self.working_set
+                        .get(&v.ws_key)
+                        .is_none_or(|e| e.pin_count == 0)
+                })
                 .min_by_key(|(k, v)| (v.lru_seq, *k))
                 .map(|(k, _)| k.clone())
             else {
@@ -5679,49 +5808,80 @@ impl MongrelKvPageSession {
             )));
         }
 
-        let (resolved_chunk_spans, chunk_layout_known, extra_raw_tag_ids) =
-            if !manifest.chunk_spans.is_empty() {
-                validate_mongrel_kv_chunk_spans(&manifest.chunk_spans, meta.n_tokens)?;
-                (manifest.chunk_spans.clone(), true, Vec::new())
-            } else if !manifest.byte_token_map.is_empty() {
-                if let Ok(raw_str) = std::str::from_utf8(&raw_bytes) {
-                    let spans = compute_mem_chunk_token_spans_from_offsets(
-                        raw_str,
-                        0,
-                        &manifest.byte_token_map,
-                        meta.n_tokens,
-                    )?;
-                    let bspans = extract_mem_chunk_byte_spans(raw_str);
-                    let extra_ids: Vec<String> = bspans.iter().map(|b| b.2.clone()).collect();
-                    let known = !manifest.chunk_layout_unknown && spans.len() == bspans.len();
-                    (spans, known, extra_ids)
-                } else {
-                    (Vec::new(), false, Vec::new())
+        // P0-1: Always enumerate raw `[mem:<id>]` headers independently of explicit spans or
+        // byte-token mapping so packed pages cannot smuggle omitted constituents past
+        // authorization or invalidation.
+        let (raw_str_opt, raw_header_ids) = match std::str::from_utf8(&raw_bytes) {
+            Ok(raw_str) => {
+                let ids = extract_all_mem_header_ids(raw_str)?;
+                (Some(raw_str), ids)
+            }
+            Err(_) => {
+                if !manifest.chunk_spans.is_empty() || manifest.constituent_memory_ids.len() > 1 {
+                    return Err(MindfallError::Authorization(format!(
+                        "KV page {page_ref} raw payload is not valid UTF-8; packed constituent provenance cannot be verified"
+                    )));
                 }
+                (None, Vec::new())
+            }
+        };
+
+        let (resolved_chunk_spans, raw_layout_known) = if !manifest.chunk_spans.is_empty() {
+            validate_mongrel_kv_chunk_spans(&manifest.chunk_spans, meta.n_tokens)?;
+            // Fail closed if raw text declares any `[mem:<id>]` header omitted from explicit spans.
+            for rid in &raw_header_ids {
+                if !manifest.chunk_spans.iter().any(|sp| sp.id == *rid) {
+                    return Err(MindfallError::Authorization(format!(
+                        "KV page {page_ref} explicit chunk_spans omits raw [mem:{rid}] constituent header"
+                    )));
+                }
+            }
+            (manifest.chunk_spans.clone(), !manifest.chunk_layout_unknown)
+        } else if !manifest.byte_token_map.is_empty() {
+            if let Some(raw_str) = raw_str_opt {
+                let spans = compute_mem_chunk_token_spans_from_offsets(
+                    raw_str,
+                    0,
+                    &manifest.byte_token_map,
+                    meta.n_tokens,
+                )?;
+                let bspans = extract_mem_chunk_byte_spans(raw_str);
+                let all_raw_mapped = raw_header_ids
+                    .iter()
+                    .all(|rid| spans.iter().any(|sp| sp.id == *rid));
+                let known =
+                    !manifest.chunk_layout_unknown && spans.len() == bspans.len() && all_raw_mapped;
+                (spans, known)
             } else {
-                let mem_id_str = manifest.memory_id.to_string();
-                let (ambiguous_mem_tags, extra_ids) = match std::str::from_utf8(&raw_bytes) {
-                    Ok(s) => {
-                        let bspans = extract_mem_chunk_byte_spans(s);
-                        let amb =
-                            bspans.len() > 1 || (bspans.len() == 1 && bspans[0].2 != mem_id_str);
-                        let ids: Vec<String> = if amb {
-                            bspans.into_iter().map(|b| b.2).collect()
-                        } else {
-                            Vec::new()
-                        };
-                        (amb, ids)
-                    }
-                    Err(_) => (true, Vec::new()),
-                };
-                (
-                    Vec::new(),
-                    !manifest.chunk_layout_unknown && !ambiguous_mem_tags,
-                    extra_ids,
-                )
+                (Vec::new(), false)
+            }
+        } else {
+            let mem_id_str = manifest.memory_id.to_string();
+            let ambiguous_mem_tags = match raw_str_opt {
+                Some(_) => {
+                    raw_header_ids.len() > 1
+                        || (raw_header_ids.len() == 1 && raw_header_ids[0] != mem_id_str)
+                }
+                None => true,
             };
+            (
+                Vec::new(),
+                !manifest.chunk_layout_unknown && !ambiguous_mem_tags,
+            )
+        };
         let constituent_memory_ids =
-            manifest.resolve_constituent_memory_ids(&resolved_chunk_spans, &extra_raw_tag_ids)?;
+            manifest.resolve_constituent_memory_ids(&resolved_chunk_spans, &raw_header_ids)?;
+        // P2-1: Multi-constituent pages require complete mapped span coverage before sculpting.
+        let chunk_layout_known = if constituent_memory_ids.len() > 1 {
+            raw_layout_known
+                && !resolved_chunk_spans.is_empty()
+                && constituent_memory_ids.iter().all(|cid| {
+                    let cid_s = cid.to_string();
+                    resolved_chunk_spans.iter().any(|sp| sp.id == cid_s)
+                })
+        } else {
+            raw_layout_known
+        };
 
         let (format_version, layer_quants) = if meta.is_mixed_v2 {
             let mut lqs = meta.layer_quants.clone();
@@ -5892,10 +6052,15 @@ impl MongrelKvPageSession {
                 self.max_decoded_cache_bytes
             )));
         }
-
-        // Always clear any prior decoded variant for this prefix_key before replacing.
-        if let Some(prev) = self.decoded_cache.remove(&prefix_key) {
-            self.decoded_cache_bytes = self.decoded_cache_bytes.saturating_sub(prev.decoded_bytes);
+        // P1-4: Verify incoming decoded bytes fit alongside currently pinned decoded entries
+        // BEFORE mutating `prefix_index` or `working_set` so a blocked candidate never evicts
+        // or destabilizes already-selected superpage sources.
+        let pinned_decoded = self.pinned_decoded_cache_bytes(Some(&prefix_key));
+        if pinned_decoded.saturating_add(decoded_bytes) > self.max_decoded_cache_bytes {
+            return Err(MindfallError::Protocol(format!(
+                "cannot admit KV page {page_ref} ({decoded_bytes} B): pinned decoded entries ({pinned_decoded} B) block decoded cache cap ({} B)",
+                self.max_decoded_cache_bytes
+            )));
         }
 
         self.prefix_index.insert(
@@ -5905,6 +6070,11 @@ impl MongrelKvPageSession {
             meta.n_tokens,
             Some(&mut self.working_set),
         )?;
+        // Always clear any prior decoded variant for this prefix_key after working-set admission
+        // succeeds, before pruning/replacing.
+        if let Some(prev) = self.decoded_cache.remove(&prefix_key) {
+            self.decoded_cache_bytes = self.decoded_cache_bytes.saturating_sub(prev.decoded_bytes);
+        }
         self.prune_evicted_decoded();
 
         let ws_key = PrefixKvCacheIndex::ws_cache_key(req_tenant, req_repo, &prefix_key);
@@ -8036,15 +8206,15 @@ pub fn authorize_composite_revisions(
             )));
         }
         // Current expiry is always enforced over the closed [valid_from_ts, valid_to_ts] interval
-        // matching MongrelDB store and Bolt runtime semantics (valid_to_ts == 0 denotes open-ended).
-        if now_ts < row.valid_from_ts || (row.valid_to_ts != 0 && now_ts > row.valid_to_ts) {
+        // matching MongrelDB store (`VALID_OPEN_END = i64::MAX`) and Bolt runtime semantics.
+        if now_ts < row.valid_from_ts || now_ts > row.valid_to_ts {
             return Err(MindfallError::Authorization(format!(
                 "composite revision[{idx}] memory {} is not visible at now_ts {now_ts}",
                 rev.memory_id
             )));
         }
         if let Some(as_of) = as_of_ts {
-            if as_of < row.valid_from_ts || (row.valid_to_ts != 0 && as_of > row.valid_to_ts) {
+            if as_of < row.valid_from_ts || as_of > row.valid_to_ts {
                 return Err(MindfallError::Authorization(format!(
                     "composite revision[{idx}] memory {} is not visible at as_of_ts {as_of}",
                     rev.memory_id
@@ -8277,7 +8447,7 @@ mod hybrid_composite_tests {
             lineage_id: 3,
             content_hash: "h".into(),
             valid_from_ts: 0,
-            valid_to_ts: 0,
+            valid_to_ts: crate::schema::VALID_OPEN_END,
             repo_id: 2,
         });
         assert!(m.validate_composite_schema().is_err(), "id mismatch");
@@ -8299,7 +8469,7 @@ mod hybrid_composite_tests {
             lineage_id: 3,
             content_hash: sha256_bytes_hex(b"row-content"),
             valid_from_ts: 100,
-            valid_to_ts: 0,
+            valid_to_ts: crate::schema::VALID_OPEN_END,
             repo_id: 2,
         }];
         m
@@ -8313,7 +8483,7 @@ mod hybrid_composite_tests {
             content: "row-content".into(),
             repo_id: 2,
             valid_from_ts: 100,
-            valid_to_ts: 0,
+            valid_to_ts: crate::schema::VALID_OPEN_END,
             pending_invalidation: false,
         }
     }
