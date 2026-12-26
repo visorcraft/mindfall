@@ -29,20 +29,44 @@ Two-pass VJP discipline (exact parity with joint end-to-end backprop):
      `dL/dState`.
   2. **Pass 2 (Doc VJP replay):** Re-run document prefix forward with live autograd
      through the hybrid writers (with `nn.Dropout` pinned to `eval()` and
-     `use_reentrant=False` `gradient_checkpointing` kept active by default so 35B/30B
-     BF16 2048-tok doc replays fit in VRAM; opt-in `disable_gradient_checkpointing=True`
-     for legacy `use_reentrant=True` models, restored unconditionally in `finally:`), form
+     cache-safe MLP checkpointing via `enable_qwen4_cache_safe_mlp_checkpointing`
+     on `transformers >= 5.27` — see below — or `use_reentrant=False`
+     `gradient_checkpointing` on older models; opt-in
+     `disable_gradient_checkpointing=True` for legacy `use_reentrant=True`
+     models, restored unconditionally in `finally:`), form
      `surrogate = sum(<live_state.float(), upstream_grad.float()>)`, and call
      `(surrogate * grad_scale).backward()`.
+
+Real-35B Qwen4 (`Qwen/Qwen4-35B-A3B`) verified engineering findings (`#579`):
+  * **`transformers 5.27` `GradientCheckpointingLayer` cache-nulling
+    (`modeling_layers.py:105`):** Calling `peft_model.gradient_checkpointing_enable()`
+    sets `gradient_checkpointing=True` on decoder layers and the backbone, causing
+    `GradientCheckpointingLayer.__call__` / backbone forward to drop `cache=None` /
+    `use_cache=False` during training (`vjp_terms=0`). Use
+    `enable_qwen4_cache_safe_mlp_checkpointing(model)` instead: it disables
+    layer/backbone-level `gradient_checkpointing` while checkpointing each
+    `layer.mlp` (256-expert MoE FFN) with `use_reentrant=False`, keeping all `81`
+    `MHSP` state tensors live in Two-Pass VJP (`1.91 s/step`, `75.93 GiB` peak /
+    `22 GiB` VRAM headroom on 96 GB Blackwell).
+  * **256-expert BF16 MoE `M`-tiling sensitivity:** `MHSP` state round-trip parity is
+    `0.000000` bit-exact (`prefill_cos=1.0`, `8/8` and `4/4` decode `max_diff=0.0`)
+    against `M`-matched native HF `DynamicCache` split (and FP32 mini-4L
+    continuous-vs-split is `5.96e-08`), whereas even zero-cache `BS=1` vs `BS=2` on
+    an identical 26-token prompt shifts BF16 logits (`cos=0.9203, top1=False`) from
+    1-ULP cuBLAS GEMM tiling flipping 1–2 borderline MoE router decisions across 40
+    layers. Real-35B BF16 parity gates must therefore compare against `M`-matched
+    native `DynamicCache` split alongside reporting continuous-vs-split.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import functools
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
+import torch.utils.checkpoint as torch_checkpoint
 
 ConvStateKey = Union[int, Tuple[int, int]]
 
@@ -340,6 +364,165 @@ def offload_qwen4_ple_embedding_to_cpu(
     return ple_emb, _remove
 
 
+def _contains_grad_tensor(obj: Any) -> bool:
+    if isinstance(obj, torch.Tensor):
+        return bool(obj.requires_grad)
+    if isinstance(obj, (tuple, list)):
+        return any(_contains_grad_tensor(item) for item in obj)
+    if isinstance(obj, Mapping):
+        return any(_contains_grad_tensor(v) for v in obj.values())
+    return False
+
+
+def enable_qwen4_cache_safe_mlp_checkpointing(
+    model: nn.Module,
+    *,
+    use_reentrant: bool = False,
+    disable_layer_level_gc: bool = True,
+    mlp_attr: str = "mlp",
+    layer_indices: Optional[Sequence[int]] = None,
+) -> Tuple[Dict[str, Any], Callable[[], None]]:
+    """Enable cache-safe `layer.<mlp_attr>`-only activation checkpointing for Qwen4/hybrid models.
+
+    Why this helper exists (`#579`, `transformers 5.27`):
+      - Standard `peft_model.gradient_checkpointing_enable()` sets
+        `gradient_checkpointing=True` on the backbone and every
+        `GradientCheckpointingLayer` (`modeling_layers.py:105`), which drops
+        `cache=None` / `use_cache=False` during training and zeroes out
+        `HybridStateVjpController` Pass-2 VJP replay (`vjp_terms=0`).
+      - Wrapping ONLY `layer.mlp` (the 256-expert MoE FFN dominating activation VRAM)
+        with `torch.utils.checkpoint.checkpoint(..., use_reentrant=False)` while
+        disabling layer/backbone-level `gradient_checkpointing` keeps all `81`
+        `MHSP` state tensors live across Two-Pass Full-Doc VJP (`1.91 s/step`,
+        `75.93 GiB` peak / `22 GiB` free VRAM on 96 GB Blackwell).
+
+    Safety invariants:
+      - Only checkpoints when `mlp.training and torch.is_grad_enabled()` and gradients
+        can flow (at least one input tensor has `requires_grad=True`, or for
+        `use_reentrant=False` when `mlp` owns a trainable parameter); eval/`no_grad`/
+        frozen-prefix layers execute directly without spurious checkpoint warnings.
+      - Supports tuple outputs (e.g. MoE `(hidden_states, router_logits)`) and
+        keyword arguments under `use_reentrant=False`; fails closed if
+        `use_reentrant=True` is invoked with keyword arguments.
+      - Idempotent: already-wrapped `mlp` modules are skipped (never double-wrapped).
+      - Fails closed (`RuntimeError`) if no matching `mlp_attr` module is found on
+        the selected decoder layers.
+
+    Returns `(info, restore_fn)` where `restore_fn()` cleanly restores every wrapped
+    `mlp.forward` and every disabled `gradient_checkpointing` flag (idempotently).
+    """
+    if not isinstance(mlp_attr, str) or not mlp_attr.strip():
+        raise ValueError(f"mlp_attr must be a non-empty string, got {mlp_attr!r}")
+
+    layers = _find_hybrid_decoder_layers(model)
+    n_layers = len(layers)
+    if layer_indices is None:
+        target_indices = list(range(n_layers))
+    else:
+        target_indices = []
+        seen_idx = set()
+        for raw_idx in layer_indices:
+            if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
+                raise ValueError(f"layer_indices entries must be strict ints, got {raw_idx!r}")
+            if raw_idx < 0 or raw_idx >= n_layers:
+                raise ValueError(f"layer_index {raw_idx} out of range [0, {n_layers})")
+            if raw_idx not in seen_idx:
+                seen_idx.add(raw_idx)
+                target_indices.append(raw_idx)
+
+    disabled_gc_modules: List[Tuple[nn.Module, bool]] = []
+    if disable_layer_level_gc:
+        for mod in model.modules():
+            if getattr(mod, "gradient_checkpointing", False) is True:
+                disabled_gc_modules.append((mod, True))
+                setattr(mod, "gradient_checkpointing", False)
+
+    wrapped_records: List[Tuple[nn.Module, bool, Any]] = []
+    wrapped_layer_indices: List[int] = []
+    already_wrapped_layer_indices: List[int] = []
+
+    for li in target_indices:
+        layer = layers[li]
+        mlp = getattr(layer, mlp_attr, None)
+        if not isinstance(mlp, nn.Module):
+            continue
+        if getattr(mlp, "_mindfall_cache_safe_mlp_gc", False):
+            already_wrapped_layer_indices.append(li)
+            continue
+
+        orig_in_dict = "forward" in mlp.__dict__
+        orig_dict_val = mlp.__dict__.get("forward", None)
+        orig_forward = mlp.forward
+
+        def _make_wrapper(
+            _mlp: nn.Module,
+            _orig_fwd: Callable[..., Any],
+            _use_reentrant: bool,
+        ) -> Callable[..., Any]:
+            @functools.wraps(_orig_fwd)
+            def _checkpointed_mlp_forward(*args: Any, **kwargs: Any) -> Any:
+                if not (_mlp.training and torch.is_grad_enabled()):
+                    return _orig_fwd(*args, **kwargs)
+                has_input_grad = _contains_grad_tensor(args) or _contains_grad_tensor(kwargs)
+                if _use_reentrant:
+                    if not has_input_grad:
+                        return _orig_fwd(*args, **kwargs)
+                    if kwargs:
+                        raise ValueError(
+                            "enable_qwen4_cache_safe_mlp_checkpointing(..., use_reentrant=True) "
+                            "does not support keyword arguments in mlp.forward; use use_reentrant=False"
+                        )
+                    return torch_checkpoint.checkpoint(
+                        _orig_fwd, *args, use_reentrant=True
+                    )
+                if not has_input_grad and not any(p.requires_grad for p in _mlp.parameters()):
+                    return _orig_fwd(*args, **kwargs)
+                return torch_checkpoint.checkpoint(
+                    _orig_fwd, *args, use_reentrant=False, **kwargs
+                )
+
+            return _checkpointed_mlp_forward
+
+        mlp.forward = _make_wrapper(mlp, orig_forward, bool(use_reentrant))  # type: ignore[method-assign]
+        setattr(mlp, "_mindfall_cache_safe_mlp_gc", True)
+        wrapped_records.append((mlp, orig_in_dict, orig_dict_val))
+        wrapped_layer_indices.append(li)
+
+    if not wrapped_layer_indices and not already_wrapped_layer_indices:
+        for mod, orig_gc in disabled_gc_modules:
+            setattr(mod, "gradient_checkpointing", orig_gc)
+        raise RuntimeError(
+            f"enable_qwen4_cache_safe_mlp_checkpointing found 0 decoder layers with nn.Module attribute {mlp_attr!r}"
+        )
+
+    restored = False
+
+    def _restore() -> None:
+        nonlocal restored
+        if restored:
+            return
+        restored = True
+        for mlp_mod, orig_in_dict, orig_dict_val in wrapped_records:
+            if orig_in_dict:
+                mlp_mod.__dict__["forward"] = orig_dict_val
+            else:
+                mlp_mod.__dict__.pop("forward", None)
+            if hasattr(mlp_mod, "_mindfall_cache_safe_mlp_gc"):
+                delattr(mlp_mod, "_mindfall_cache_safe_mlp_gc")
+        for mod, orig_gc in disabled_gc_modules:
+            setattr(mod, "gradient_checkpointing", orig_gc)
+
+    info: Dict[str, Any] = {
+        "wrapped_mlp_layers": len(wrapped_layer_indices),
+        "already_wrapped_mlp_layers": len(already_wrapped_layer_indices),
+        "wrapped_layer_indices": tuple(wrapped_layer_indices),
+        "disabled_layer_gc_modules": len(disabled_gc_modules),
+        "use_reentrant": bool(use_reentrant),
+        "mlp_attr": mlp_attr,
+    }
+    return info, _restore
+
+
 def _find_hybrid_decoder_layers(model: nn.Module) -> Sequence[nn.Module]:
     """Locate the decoder layer ModuleList across HF Qwen4 / Cascade 3 / PEFT / custom wrappers."""
     cur: Any = model
@@ -531,8 +714,11 @@ class HybridStateVjpController:
          (`consume_state_grads`), validating snapshots against `self.spec`.
       2. Pass 2 full-document VJP replay (`replay_doc_state_vjp`) pinning `nn.Dropout` to
          `eval()` while keeping `use_reentrant=False` `gradient_checkpointing` active by
-         default (opt-in `disable_gradient_checkpointing=True` for legacy reentrant models,
-         restoring all flags unconditionally in `finally:`).
+         default (on Qwen4 / `transformers >= 5.27`, use
+         `enable_qwen4_cache_safe_mlp_checkpointing(model)` instead of layer-level
+         `gradient_checkpointing_enable()` so `GradientCheckpointingLayer` does not drop
+         `cache=None`; opt-in `disable_gradient_checkpointing=True` for legacy reentrant
+         models, restoring all flags unconditionally in `finally:`).
     """
 
     def __init__(

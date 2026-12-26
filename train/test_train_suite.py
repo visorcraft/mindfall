@@ -17490,6 +17490,205 @@ class TestCodexR3B1Hardening(unittest.TestCase):
                 grads,
             )
 
+    @unittest.skipUnless(HAS_TORCH, "requires torch")
+    def test_qwen4_cache_safe_mlp_checkpointing_preserves_cache_and_vjp_exact_grads(self) -> None:
+        """Verify `enable_qwen4_cache_safe_mlp_checkpointing` solves `transformers 5.27`
+        `GradientCheckpointingLayer` cache-nulling while recomputing MoE MLP activations
+        and matching uncheckpointed Two-Pass VJP gradients bit-tightly."""
+        import copy
+        import torch
+        import torch.nn as nn
+        import hybrid_state_vjp as hsv
+
+        torch.manual_seed(123)
+
+        class _MockMoEMlp(nn.Module):
+            """MoE-style MLP returning `(hidden_states, router_logits)` and counting calls."""
+
+            def __init__(self, d: int) -> None:
+                super().__init__()
+                self.w1 = nn.Linear(d, d * 2, bias=False)
+                self.w2 = nn.Linear(d * 2, d, bias=False)
+                self.router = nn.Linear(d, 4, bias=False)
+                self.call_count = 0
+
+            def forward(self, x: torch.Tensor, *, scale: float = 1.0):
+                self.call_count += 1
+                h = self.w2(torch.relu(self.w1(x))) * scale
+                return h, self.router(x)
+
+        class _MockGcLayer(nn.Module):
+            """Simulates `transformers 5.27` `GradientCheckpointingLayer` dropping `cache=None`
+            when `self.gradient_checkpointing and self.training`."""
+
+            def __init__(self, d: int, layer_idx: int, trainable_attn: bool) -> None:
+                super().__init__()
+                self.layer_idx = layer_idx
+                self.gradient_checkpointing = False
+                self.k_proj = nn.Linear(d, d, bias=False)
+                self.v_proj = nn.Linear(d, d, bias=False)
+                for p in (self.k_proj.weight, self.v_proj.weight):
+                    p.requires_grad_(trainable_attn)
+                self.mlp = _MockMoEMlp(d)
+                for p in self.mlp.parameters():
+                    p.requires_grad_(False)
+
+            def forward(self, x: torch.Tensor, cache: Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor]]] = None):
+                # Replicate `modeling_layers.py:105`: layer-level GC nulls `cache` during training!
+                eff_cache = None if (self.gradient_checkpointing and self.training) else cache
+                k = self.k_proj(x)
+                v = self.v_proj(x)
+                if eff_cache is not None:
+                    eff_cache[self.layer_idx] = (k, v)
+                mlp_out, router_logits = self.mlp(x + 0.25 * k + 0.25 * v, scale=0.5)
+                return x + mlp_out, router_logits
+
+        class _MockQwen4Model(nn.Module):
+            def __init__(self, d: int = 8) -> None:
+                super().__init__()
+                self.model = nn.Module()
+                self.model.gradient_checkpointing = False
+                # Layer 0 frozen prefix (no input grad), Layers 1..3 trainable QSA-style writers.
+                self.model.layers = nn.ModuleList(
+                    [
+                        _MockGcLayer(d, 0, trainable_attn=False),
+                        _MockGcLayer(d, 1, trainable_attn=True),
+                        _MockGcLayer(d, 2, trainable_attn=True),
+                        _MockGcLayer(d, 3, trainable_attn=True),
+                    ]
+                )
+
+            def enable_broken_layer_gc(self) -> None:
+                self.model.gradient_checkpointing = True
+                for layer in self.model.layers:
+                    layer.gradient_checkpointing = True
+
+            def forward_doc(self, x: torch.Tensor) -> Tuple[torch.Tensor, Dict[int, Tuple[torch.Tensor, torch.Tensor]]]:
+                cache: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+                # Replicate HF backbone dropping cache when `self.model.gradient_checkpointing and self.training`.
+                use_cache_obj = None if (self.model.gradient_checkpointing and self.training) else cache
+                h = x
+                for layer in self.model.layers:
+                    h, _router = layer(h, cache=use_cache_obj)
+                return h, cache
+
+        x_doc = torch.randn(1, 5, 8)
+        target_k = torch.randn(1, 5, 8)
+        target_v = torch.randn(1, 5, 8)
+
+        # 1. Reference uncheckpointed Two-Pass VJP grads.
+        m_ref = _MockQwen4Model()
+        m_ref.train()
+        ctrl_ref = hsv.HybridStateVjpController("qwen4")
+        with torch.no_grad():
+            _, c_ref = m_ref.forward_doc(x_doc)
+        snap_ref = hsv.HybridStateSnapshot(family="qwen4", n_pos=5, attn_kv={3: c_ref[3]})
+        staged_ref = ctrl_ref.stage_for_qa_pass(snap_ref)
+        ((staged_ref.attn_kv[3][0] - target_k).pow(2).mean() + (staged_ref.attn_kv[3][1] - target_v).pow(2).mean()).backward()
+        grads_ref = ctrl_ref.consume_state_grads(require_all_grads=True)
+        terms_ref = ctrl_ref.replay_doc_state_vjp(
+            lambda: hsv.HybridStateSnapshot(family="qwen4", n_pos=5, attn_kv={3: m_ref.forward_doc(x_doc)[1][3]}),
+            grads_ref,
+            model=m_ref,
+        )
+        self.assertEqual(terms_ref, 2)
+        ref_param_grads = {
+            name: p.grad.detach().clone()
+            for name, p in m_ref.named_parameters()
+            if p.requires_grad and p.grad is not None
+        }
+        self.assertGreater(len(ref_param_grads), 0)
+
+        # 2. Prove broken layer-level GC drops `cache` (`len(cache) == 0`).
+        m_gc = copy.deepcopy(m_ref)
+        m_gc.zero_grad(set_to_none=True)
+        m_gc.train()
+        m_gc.enable_broken_layer_gc()
+        _, dropped_cache = m_gc.forward_doc(x_doc)
+        self.assertEqual(len(dropped_cache), 0)
+
+        # 3. Enable cache-safe MLP checkpointing: disables layer/backbone GC, preserves ALL cache
+        #    tensors, actually recomputes checkpointed MLPs (`call_count == 2` on grad-carrying
+        #    layers while frozen prefix layer 0 runs once), and matches reference grads!
+        info, restore_fn = hsv.enable_qwen4_cache_safe_mlp_checkpointing(m_gc)
+        self.assertEqual(info["wrapped_mlp_layers"], 4)
+        self.assertEqual(info["already_wrapped_mlp_layers"], 0)
+        self.assertEqual(info["disabled_layer_gc_modules"], 5)  # backbone + 4 decoder layers
+        self.assertFalse(m_gc.model.gradient_checkpointing)
+        self.assertTrue(all(not lyr.gradient_checkpointing for lyr in m_gc.model.layers))
+
+        # Idempotent second call does NOT double-wrap or crash.
+        info2, restore_fn2 = hsv.enable_qwen4_cache_safe_mlp_checkpointing(m_gc)
+        self.assertEqual(info2["wrapped_mlp_layers"], 0)
+        self.assertEqual(info2["already_wrapped_mlp_layers"], 4)
+        restore_fn2()
+
+        for lyr in m_gc.model.layers:
+            lyr.mlp.call_count = 0
+
+        ctrl_gc = hsv.HybridStateVjpController("qwen4")
+        with torch.no_grad():
+            _, c_gc = m_gc.forward_doc(x_doc)
+        self.assertEqual(len(c_gc), 4)
+        # Under `no_grad`, each MLP ran exactly once (not checkpointed).
+        self.assertEqual([lyr.mlp.call_count for lyr in m_gc.model.layers], [1, 1, 1, 1])
+        for lyr in m_gc.model.layers:
+            lyr.mlp.call_count = 0
+
+        snap_gc = hsv.HybridStateSnapshot(family="qwen4", n_pos=5, attn_kv={3: c_gc[3]})
+        staged_gc = ctrl_gc.stage_for_qa_pass(snap_gc)
+        ((staged_gc.attn_kv[3][0] - target_k).pow(2).mean() + (staged_gc.attn_kv[3][1] - target_v).pow(2).mean()).backward()
+        grads_gc = ctrl_gc.consume_state_grads(require_all_grads=True)
+        terms_gc = ctrl_gc.replay_doc_state_vjp(
+            lambda: hsv.HybridStateSnapshot(family="qwen4", n_pos=5, attn_kv={3: m_gc.forward_doc(x_doc)[1][3]}),
+            grads_gc,
+            model=m_gc,
+        )
+        self.assertEqual(terms_gc, 2)
+        # Layer 0 has frozen weights & no-grad input -> runs once; Layers 1 & 2 feed Layer 3 ->
+        # checkpointed and recomputed during backward (`call_count == 2`); Layer 3 MLP is after
+        # Layer 3's k/v capture so backward does not traverse Layer 3's MLP (`call_count == 1`).
+        self.assertEqual(m_gc.model.layers[0].mlp.call_count, 1)
+        self.assertEqual(m_gc.model.layers[1].mlp.call_count, 2)
+        self.assertEqual(m_gc.model.layers[2].mlp.call_count, 2)
+        self.assertEqual(m_gc.model.layers[3].mlp.call_count, 1)
+
+        for name, expected_g in ref_param_grads.items():
+            actual_p = dict(m_gc.named_parameters())[name]
+            self.assertIsNotNone(actual_p.grad, f"Missing grad on {name}")
+            torch.testing.assert_close(actual_p.grad, expected_g, rtol=1e-5, atol=1e-5)
+
+        # Eval mode executes cleanly without checkpointing.
+        m_gc.eval()
+        for lyr in m_gc.model.layers:
+            lyr.mlp.call_count = 0
+        _, c_eval = m_gc.forward_doc(x_doc)
+        self.assertEqual(len(c_eval), 4)
+        self.assertEqual([lyr.mlp.call_count for lyr in m_gc.model.layers], [1, 1, 1, 1])
+
+        # Restore cleanly reverts mlp.forward (no instance attr leak) & gradient_checkpointing flags.
+        restore_fn()
+        restore_fn()  # idempotent
+        self.assertTrue(m_gc.model.gradient_checkpointing)
+        self.assertTrue(all(lyr.gradient_checkpointing for lyr in m_gc.model.layers))
+        self.assertTrue(all("forward" not in lyr.mlp.__dict__ for lyr in m_gc.model.layers))
+        self.assertTrue(all(not hasattr(lyr.mlp, "_mindfall_cache_safe_mlp_gc") for lyr in m_gc.model.layers))
+
+        # Fail-closed validation: missing mlp_attr, out-of-range layer_indices, use_reentrant+kwargs.
+        with self.assertRaises(RuntimeError):
+            hsv.enable_qwen4_cache_safe_mlp_checkpointing(m_gc, mlp_attr="nonexistent_mlp")
+        with self.assertRaises(ValueError):
+            hsv.enable_qwen4_cache_safe_mlp_checkpointing(m_gc, layer_indices=[99])
+        with self.assertRaises(ValueError):
+            hsv.enable_qwen4_cache_safe_mlp_checkpointing(m_gc, layer_indices=[True])
+        _, restore_re = hsv.enable_qwen4_cache_safe_mlp_checkpointing(m_gc, use_reentrant=True)
+        try:
+            m_gc.train()
+            with self.assertRaisesRegex(ValueError, "use_reentrant=True"):
+                m_gc.forward_doc(x_doc.detach().clone().requires_grad_(True))
+        finally:
+            restore_re()
+
 
 class TestIncrementB2Features(unittest.TestCase):
     """Focused tests for Increment B2: CMI trust-ring P2/P3 probes, exact Group-32 NoPE+V permutation,
