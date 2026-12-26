@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -9,7 +10,9 @@ use sha2::{Digest, Sha256};
 
 use crate::cascade_state_page::CascadeStatePage;
 use crate::error::{MindfallError, Result};
-use crate::hybrid_state_page::{detect_hybrid_family, HybridEnvelope, HybridFamily};
+use crate::hybrid_state_page::{
+    detect_hybrid_family, HybridEnvelope, HybridFamily, HybridRecurrentQuant,
+};
 use crate::kv_economics::{BoltKvGeometry, MongrelKvScope, PartialRopeDeltaTable};
 use crate::ledger::{constant_time_eq, hmac_sha256_hex};
 use crate::page_lifecycle::{validate_header_before_map, PageSecurityHeader};
@@ -10608,6 +10611,8 @@ pub struct ConstituentRevisionRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HybridPageSummary {
     pub family: HybridFamily,
+    pub wire_version: u16,
+    pub recurrent_quant: HybridRecurrentQuant,
     pub n_pos: u32,
     pub tmax: u32,
     pub prefix_token_sha256_hex: String,
@@ -10687,6 +10692,7 @@ pub fn verify_manifest_and_hybrid_blob(
         )));
     }
     let envelope = HybridEnvelope::decode(latent)?;
+    let recurrent_quant = envelope.recurrent_quant()?;
     match magic_family {
         HybridFamily::Cascade => {
             CascadeStatePage::decode(latent)?;
@@ -10726,6 +10732,8 @@ pub fn verify_manifest_and_hybrid_blob(
     }
     Ok(HybridPageSummary {
         family: magic_family,
+        wire_version: envelope.version,
+        recurrent_quant,
         n_pos: envelope.n_pos,
         tmax: envelope.tmax,
         prefix_token_sha256_hex: envelope
@@ -10739,6 +10747,53 @@ pub fn verify_manifest_and_hybrid_blob(
             .map(|r| r.memory_id)
             .collect(),
     })
+}
+
+/// Compress a validated `CHSP` or `MHSP` page into the target disk-storage recurrent-state
+/// layout (`Fp32` v1, `Int8Group32` v2, or `Bf16` v2).
+///
+/// Validates the input page even when it already matches `quant`, so corrupt bytes never slip
+/// through silently.
+pub fn compress_hybrid_page_for_disk(bytes: &[u8], quant: HybridRecurrentQuant) -> Result<Vec<u8>> {
+    let family = detect_hybrid_family(bytes)?;
+    let envelope = HybridEnvelope::decode(bytes)?;
+    let current = envelope.recurrent_quant()?;
+    match family {
+        HybridFamily::Cascade => {
+            let page = CascadeStatePage::decode(bytes)?;
+            if current == quant {
+                Ok(bytes.to_vec())
+            } else {
+                page.encode_with_quant(quant)
+            }
+        }
+        HybridFamily::Qwen4 => {
+            let page = Qwen4StatePage::decode(bytes)?;
+            if current == quant {
+                Ok(bytes.to_vec())
+            } else {
+                page.encode_with_quant(quant)
+            }
+        }
+    }
+}
+
+/// Expand a `CHSP` or `MHSP` page into v1 FP32 wire bytes once on load.
+///
+/// Legacy `v1` pages are borrowed zero-copy (`Cow::Borrowed`) without re-encoding; `v2` pages
+/// decode their disk-quantized recurrent state back to FP32 once and emit canonical `v1` bytes
+/// so live inference engines never execute low-bit recurrence.
+pub fn expand_hybrid_page_to_v1_fp32(bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
+    let family = detect_hybrid_family(bytes)?;
+    let envelope = HybridEnvelope::decode(bytes)?;
+    if envelope.recurrent_quant()? == HybridRecurrentQuant::Fp32 {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    let expanded = match family {
+        HybridFamily::Cascade => CascadeStatePage::decode(bytes)?.encode()?,
+        HybridFamily::Qwen4 => Qwen4StatePage::decode(bytes)?.encode()?,
+    };
+    Ok(Cow::Owned(expanded))
 }
 
 /// Authorize every ordered constituent revision of a schema-2 composite page.

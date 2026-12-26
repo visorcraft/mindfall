@@ -8955,6 +8955,7 @@ struct S3FixtureOpts {
     adapter_fp: Option<String>,
     chat_endpoint: Option<TriPiServerEndpoint>,
     min_policy_generation: Option<u64>,
+    hybrid_disk_recurrent_quant: Option<mindfall::hybrid_state_page::HybridRecurrentQuant>,
 }
 
 fn s3_fixture(cfg: S3MockCfg, cap: Option<usize>) -> S3Fixture {
@@ -9007,6 +9008,7 @@ fn s3_fixture_with(cfg: S3MockCfg, opts: S3FixtureOpts) -> S3Fixture {
     }
     let mut config = RuntimeConfig {
         max_hybrid_page_bytes: opts.cap,
+        hybrid_disk_recurrent_quant: opts.hybrid_disk_recurrent_quant.unwrap_or_default(),
         page_hmac_key: opts.page_hmac_key.map(mindfall::runtime::PageHmacKey::new),
         ..Default::default()
     };
@@ -9255,6 +9257,115 @@ fn s3_hybrid_delete_and_field_clear_run_when_chat_returns_500() {
         1,
         "DELETE must still run on an error exit"
     );
+}
+
+#[test]
+fn s3_hybrid_v2_disk_quant_compresses_on_disk_and_restores_v1_fp32_on_load() {
+    use mindfall::hybrid_state_page::{
+        HybridEnvelope, HybridRecurrentQuant, HYBRID_STATE_PAGE_VERSION_V1,
+        HYBRID_STATE_PAGE_VERSION_V2,
+    };
+    use mindfall::runtime::HybridCaptureOutcome;
+
+    for (route, quant, expected_quant_label) in [
+        (
+            "cascade",
+            HybridRecurrentQuant::Int8Group32,
+            "f16+recurrent_int8_g32",
+        ),
+        (
+            "qwen4",
+            HybridRecurrentQuant::Int8Group32,
+            "f16+recurrent_int8_g32",
+        ),
+        ("qwen4", HybridRecurrentQuant::Bf16, "f16+recurrent_bf16"),
+    ] {
+        let mut fx = s3_fixture_with(
+            s3_ok_cfg(route),
+            S3FixtureOpts {
+                page_hmac_key: Some(b"secret-hybrid-v2-hmac-key-01234567".to_vec()),
+                hybrid_disk_recurrent_quant: Some(quant),
+                ..Default::default()
+            },
+        );
+        fx.rt.backend_mut().ensure_capabilities_discovered();
+
+        let outcome = fx
+            .rt
+            .capture_hybrid_state_for_question(
+                S3_Q,
+                Some(S3_SYS_PROMPT),
+                None,
+                4096,
+                None,
+                None,
+                None,
+                &fx.pages,
+                None,
+            )
+            .unwrap();
+        let page_ref = match outcome {
+            HybridCaptureOutcome::Published { page_ref, .. } => page_ref,
+            other => panic!("expected published v2 page for {route}/{quant:?}, got {other:?}"),
+        };
+
+        // On-disk .lat MUST be v2 (quantized recurrent state), strictly smaller than v1!
+        let root = fx.pages.root().to_path_buf();
+        let disk_lat = std::fs::read(root.join(format!("{page_ref}.lat"))).unwrap();
+        let disk_env = HybridEnvelope::decode(&disk_lat).expect("valid on-disk v2 envelope");
+        assert_eq!(disk_env.version, HYBRID_STATE_PAGE_VERSION_V2);
+        assert_eq!(disk_env.recurrent_quant().unwrap(), quant);
+
+        let manifest = fx.pages.read_manifest(&page_ref).unwrap();
+        assert_eq!(manifest.quantization, expected_quant_label);
+        let summary = fx.pages.inspect_hybrid_page(&page_ref).unwrap();
+        assert_eq!(summary.wire_version, HYBRID_STATE_PAGE_VERSION_V2);
+        assert_eq!(summary.recurrent_quant, quant);
+
+        // Turn: reads v2 from disk -> expands ONCE to FP32 v1 wire bytes -> POST /load -> chat -> DELETE.
+        let out = fx.rt.run_turn_with_hybrid_state(S3_Q).unwrap();
+        assert_eq!(out.final_answer.trim(), "restored answer");
+
+        let reqs = s3_requests(&fx.seen);
+        let (_load_first, load_head, load_body) = reqs
+            .iter()
+            .find(|(f, _, _)| f.contains("/load"))
+            .expect("load request")
+            .clone();
+        let wire_env = HybridEnvelope::decode(&load_body).expect("valid v1 wire envelope");
+        assert_eq!(
+            wire_env.version, HYBRID_STATE_PAGE_VERSION_V1,
+            "server /load must receive restored FP32 v1 wire bytes (zero low-bit recurrence in decode)"
+        );
+        assert_eq!(
+            wire_env.recurrent_quant().unwrap(),
+            HybridRecurrentQuant::Fp32
+        );
+        assert!(
+            disk_lat.len() < load_body.len(),
+            "on-disk v2 ({} B) must be smaller than restored v1 FP32 ({} B) for {route}/{quant:?}",
+            disk_lat.len(),
+            load_body.len()
+        );
+        let wire_handle = s3_header(&load_head, "x-tripi-hybrid-handle").expect("handle header");
+        assert_eq!(
+            wire_handle,
+            mindfall::runtime::hybrid_page_handle(&load_body)
+        );
+        // Verify DELETE targeted the exact restored wire handle.
+        assert_eq!(
+            reqs.iter()
+                .filter(|(f, _, _)| f.contains(&format!("/pages/{wire_handle} ")))
+                .count(),
+            1
+        );
+    }
+
+    // Legacy v1 pages expand zero-copy (`Cow::Borrowed`).
+    let v1_bytes = s3_chsp_page(8, 4096);
+    let borrowed = mindfall::memory_page::expand_hybrid_page_to_v1_fp32(&v1_bytes).unwrap();
+    assert!(matches!(borrowed, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(borrowed.as_ref(), v1_bytes.as_slice());
 }
 
 #[test]

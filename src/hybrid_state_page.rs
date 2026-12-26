@@ -10,17 +10,111 @@ use crate::error::{MindfallError, Result};
 pub const CHSP_MAGIC: [u8; 4] = *b"CHSP";
 /// Qwen4 hybrid-state page magic (`MHSP`).
 pub const MHSP_MAGIC: [u8; 4] = *b"MHSP";
-/// Only wire version this module accepts.
-pub const HYBRID_STATE_PAGE_VERSION: u16 = 1;
+/// Wire version 1 (unquantized FP32 recurrent state).
+pub const HYBRID_STATE_PAGE_VERSION_V1: u16 = 1;
+/// Wire version 2 (disk-only quantized recurrent state, restored to FP32 once on load).
+pub const HYBRID_STATE_PAGE_VERSION_V2: u16 = 2;
+/// Canonical v1 wire version constant kept for backwards compatibility.
+pub const HYBRID_STATE_PAGE_VERSION: u16 = HYBRID_STATE_PAGE_VERSION_V1;
 /// Hard ceiling on one hybrid-state page (256 MiB).
 pub const MAX_HYBRID_PAGE_BYTES: usize = 256 * 1024 * 1024;
 /// Fixed common-envelope size in bytes.
 pub const HYBRID_ENVELOPE_BYTES: usize = 152;
 /// Raw SHA-256 fingerprint width.
 pub const HYBRID_FINGERPRINT_BYTES: usize = 32;
+/// Group size for `HybridRecurrentQuant::Int8Group32` blocks.
+pub const HYBRID_RECURRENT_GROUP_SIZE: usize = 32;
 
-/// `flags` bit 0 carries `enable_thinking`, which must be 0.
+/// `flags` bit 0 carries `enable_thinking`, which must always be 0 in v1 and v2.
 const FLAG_ENABLE_THINKING: u16 = 0x0001;
+/// `flags` bits 1..=3 carry the v2 recurrent-state quantization code (must be 0 in v1).
+pub const HYBRID_FLAG_RECURRENT_QUANT_MASK: u16 = 0x000E;
+/// v2 recurrent-state quantization code 1: symmetric per-group-32 INT8 with FP16 scale.
+pub const HYBRID_FLAG_RECURRENT_QUANT_INT8_G32: u16 = 0x0002;
+/// v2 recurrent-state quantization code 2: IEEE-754 BF16.
+pub const HYBRID_FLAG_RECURRENT_QUANT_BF16: u16 = 0x0004;
+
+/// Disk storage layout for fixed-size recurrent state matrices (`gdn.state` in `MHSP`,
+/// `ssm_state` in `CHSP`).
+///
+/// Quantization applies ONLY on disk (`v2`); pages always decode back to FP32 once on load
+/// so live recurrence never executes in low precision.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum HybridRecurrentQuant {
+    /// Unquantized FP32 recurrent state (`v1`, `flags == 0`).
+    #[default]
+    Fp32,
+    /// Symmetric per-group-32 INT8 with IEEE-754 FP16 scale (`v2`, `34 B / 32` elements for
+    /// full groups, `2 + rem` bytes for any partial tail group).
+    Int8Group32,
+    /// IEEE-754 BF16 (`v2`, `2 B / element`, full FP32 exponent range).
+    Bf16,
+}
+
+impl HybridRecurrentQuant {
+    /// Wire envelope version required for this recurrent-state layout.
+    pub const fn wire_version(self) -> u16 {
+        match self {
+            Self::Fp32 => HYBRID_STATE_PAGE_VERSION_V1,
+            Self::Int8Group32 | Self::Bf16 => HYBRID_STATE_PAGE_VERSION_V2,
+        }
+    }
+
+    /// Wire envelope `flags` value required for this recurrent-state layout.
+    pub const fn wire_flags(self) -> u16 {
+        match self {
+            Self::Fp32 => 0,
+            Self::Int8Group32 => HYBRID_FLAG_RECURRENT_QUANT_INT8_G32,
+            Self::Bf16 => HYBRID_FLAG_RECURRENT_QUANT_BF16,
+        }
+    }
+
+    /// Stable CLI / manifest / inspect label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fp32 => "fp32",
+            Self::Int8Group32 => "int8_g32",
+            Self::Bf16 => "bf16",
+        }
+    }
+
+    /// Parse a CLI `--hybrid-disk-quant` value; unknown names fail closed.
+    pub fn from_cli_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fp32" | "v1" | "off" | "none" => Ok(Self::Fp32),
+            "int8" | "int8_g32" | "q8_0" | "v2" => Ok(Self::Int8Group32),
+            "bf16" => Ok(Self::Bf16),
+            other => Err(MindfallError::Validation(format!(
+                "unknown hybrid disk recurrent quantization '{other}' (expected fp32, int8_g32, or bf16)"
+            ))),
+        }
+    }
+
+    /// Exact serialized byte length of a recurrent tensor with `n_elements` FP32 entries.
+    pub fn encoded_byte_len(self, n_elements: usize, what: &str) -> Result<usize> {
+        let n = n_elements as u64;
+        match self {
+            Self::Fp32 => checked_byte_len(&[n, 4], what),
+            Self::Bf16 => checked_byte_len(&[n, 2], what),
+            Self::Int8Group32 => {
+                let n_groups = n.div_ceil(HYBRID_RECURRENT_GROUP_SIZE as u64);
+                let scale_bytes = n_groups.checked_mul(2).ok_or_else(|| {
+                    MindfallError::Validation(format!("{what} byte size overflow"))
+                })?;
+                let total = scale_bytes.checked_add(n).ok_or_else(|| {
+                    MindfallError::Validation(format!("{what} byte size overflow"))
+                })?;
+                if total > MAX_HYBRID_PAGE_BYTES as u64 {
+                    return Err(MindfallError::Validation(format!(
+                        "{what} byte size {total} exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling"
+                    )));
+                }
+                usize::try_from(total)
+                    .map_err(|_| MindfallError::Validation(format!("{what} size overflow")))
+            }
+        }
+    }
+}
 
 /// Family that owns one hybrid-state page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -95,7 +189,7 @@ pub struct HybridEnvelope {
 }
 
 impl HybridEnvelope {
-    /// Build an envelope for `family` with every required field set explicitly.
+    /// Build a v1 envelope for `family` with every required field set explicitly.
     pub fn new(
         family: HybridFamily,
         n_pos: u32,
@@ -105,10 +199,34 @@ impl HybridEnvelope {
         adapter_fingerprint: [u8; HYBRID_FINGERPRINT_BYTES],
         prefix_token_sha256: [u8; HYBRID_FINGERPRINT_BYTES],
     ) -> Self {
+        Self::new_with_quant(
+            family,
+            n_pos,
+            tmax,
+            model_fingerprint,
+            tokenizer_fingerprint,
+            adapter_fingerprint,
+            prefix_token_sha256,
+            HybridRecurrentQuant::Fp32,
+        )
+    }
+
+    /// Build a v1 or v2 envelope for `family` with the requested recurrent-state storage format.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_quant(
+        family: HybridFamily,
+        n_pos: u32,
+        tmax: u32,
+        model_fingerprint: [u8; HYBRID_FINGERPRINT_BYTES],
+        tokenizer_fingerprint: [u8; HYBRID_FINGERPRINT_BYTES],
+        adapter_fingerprint: [u8; HYBRID_FINGERPRINT_BYTES],
+        prefix_token_sha256: [u8; HYBRID_FINGERPRINT_BYTES],
+        recurrent_quant: HybridRecurrentQuant,
+    ) -> Self {
         Self {
             magic: family.magic(),
-            version: HYBRID_STATE_PAGE_VERSION,
-            flags: 0,
+            version: recurrent_quant.wire_version(),
+            flags: recurrent_quant.wire_flags(),
             header_bytes: HYBRID_ENVELOPE_BYTES as u32,
             payload_bytes: 0,
             n_pos,
@@ -135,6 +253,44 @@ impl HybridEnvelope {
         self.flags & FLAG_ENABLE_THINKING != 0
     }
 
+    /// Resolve the validated recurrent-state quantization layout from `(version, flags)`.
+    pub fn recurrent_quant(&self) -> Result<HybridRecurrentQuant> {
+        if self.enable_thinking() {
+            return Err(MindfallError::Validation(
+                "hybrid-state page flags bit 0 (enable_thinking) must be 0".into(),
+            ));
+        }
+        match self.version {
+            HYBRID_STATE_PAGE_VERSION_V1 => {
+                if self.flags != 0 {
+                    return Err(MindfallError::Validation(format!(
+                        "hybrid-state page reserved flag bits must be zero (flags=0x{:04x})",
+                        self.flags
+                    )));
+                }
+                Ok(HybridRecurrentQuant::Fp32)
+            }
+            HYBRID_STATE_PAGE_VERSION_V2 => {
+                if self.flags & !(FLAG_ENABLE_THINKING | HYBRID_FLAG_RECURRENT_QUANT_MASK) != 0 {
+                    return Err(MindfallError::Validation(format!(
+                        "hybrid-state v2 page reserved flag bits must be zero (flags=0x{:04x})",
+                        self.flags
+                    )));
+                }
+                match self.flags & HYBRID_FLAG_RECURRENT_QUANT_MASK {
+                    HYBRID_FLAG_RECURRENT_QUANT_INT8_G32 => Ok(HybridRecurrentQuant::Int8Group32),
+                    HYBRID_FLAG_RECURRENT_QUANT_BF16 => Ok(HybridRecurrentQuant::Bf16),
+                    other => Err(MindfallError::Validation(format!(
+                        "hybrid-state v2 page requires a valid recurrent quantization flag (got 0x{other:04x})"
+                    ))),
+                }
+            }
+            other => Err(MindfallError::Validation(format!(
+                "unsupported hybrid-state page version {other}"
+            ))),
+        }
+    }
+
     /// Total serialized size declared by the envelope.
     pub fn declared_total_bytes(&self) -> Result<usize> {
         let total = (self.header_bytes as u64)
@@ -147,23 +303,7 @@ impl HybridEnvelope {
     /// Validate every envelope invariant that does not need the family header.
     pub fn validate(&self) -> Result<()> {
         self.family()?;
-        if self.version != HYBRID_STATE_PAGE_VERSION {
-            return Err(MindfallError::Validation(format!(
-                "unsupported hybrid-state page version {}",
-                self.version
-            )));
-        }
-        if self.enable_thinking() {
-            return Err(MindfallError::Validation(
-                "hybrid-state page flags bit 0 (enable_thinking) must be 0".into(),
-            ));
-        }
-        if self.flags & !FLAG_ENABLE_THINKING != 0 {
-            return Err(MindfallError::Validation(format!(
-                "hybrid-state page reserved flag bits must be zero (flags=0x{:04x})",
-                self.flags
-            )));
-        }
+        self.recurrent_quant()?;
         if (self.header_bytes as usize) < HYBRID_ENVELOPE_BYTES {
             return Err(MindfallError::Validation(format!(
                 "hybrid-state header_bytes {} is smaller than the {} byte envelope",
@@ -451,6 +591,92 @@ impl<'a> HybridReader<'a> {
         Ok(out)
     }
 
+    /// Read `n` recurrent-state elements encoded under `quant`, restoring them once to finite FP32.
+    pub fn recurrent_state_vec(
+        &mut self,
+        n: usize,
+        quant: HybridRecurrentQuant,
+        what: &str,
+    ) -> Result<Vec<f32>> {
+        match quant {
+            HybridRecurrentQuant::Fp32 => self.f32_vec(n, what),
+            HybridRecurrentQuant::Bf16 => {
+                let nbytes = quant.encoded_byte_len(n, what)?;
+                let bytes = self.take(nbytes, what)?;
+                let mut out = Vec::new();
+                out.try_reserve_exact(n).map_err(|e| {
+                    MindfallError::Validation(format!("{what} BF16 allocation failed: {e}"))
+                })?;
+                for chunk in bytes.as_chunks::<2>().0 {
+                    let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    let v = crate::memory_page::bf16_to_f32(bits);
+                    if !v.is_finite() {
+                        return Err(MindfallError::Validation(format!(
+                            "{what} contains a non-finite BF16 value"
+                        )));
+                    }
+                    out.push(v);
+                }
+                Ok(out)
+            }
+            HybridRecurrentQuant::Int8Group32 => {
+                let nbytes = quant.encoded_byte_len(n, what)?;
+                let bytes = self.take(nbytes, what)?;
+                let mut out = Vec::new();
+                out.try_reserve_exact(n).map_err(|e| {
+                    MindfallError::Validation(format!("{what} Int8Group32 allocation failed: {e}"))
+                })?;
+                let mut cursor = 0usize;
+                let mut remaining = n;
+                while remaining > 0 {
+                    let group_len = remaining.min(HYBRID_RECURRENT_GROUP_SIZE);
+                    let s_bits = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]);
+                    cursor += 2;
+                    if (s_bits & 0x8000) != 0 {
+                        return Err(MindfallError::Validation(format!(
+                            "{what} Int8Group32 contains a negative FP16 scale (0x{s_bits:04x})"
+                        )));
+                    }
+                    if (s_bits & 0x7C00) == 0x7C00 {
+                        return Err(MindfallError::Validation(format!(
+                            "{what} Int8Group32 contains a non-finite FP16 scale (0x{s_bits:04x})"
+                        )));
+                    }
+                    let scale = crate::memory_page::f16_to_f32(s_bits);
+                    if !scale.is_finite() {
+                        return Err(MindfallError::Validation(format!(
+                            "{what} Int8Group32 decoded a non-finite scale"
+                        )));
+                    }
+                    for &raw_q in &bytes[cursor..cursor + group_len] {
+                        let q = raw_q as i8;
+                        if q == i8::MIN {
+                            return Err(MindfallError::Validation(format!(
+                                "{what} Int8Group32 contains non-canonical quantized value -128"
+                            )));
+                        }
+                        if s_bits == 0 && q != 0 {
+                            return Err(MindfallError::Validation(format!(
+                                "{what} Int8Group32 has zero scale with non-zero quantized element {q}"
+                            )));
+                        }
+                        let v = (q as f32) * scale;
+                        if !v.is_finite() {
+                            return Err(MindfallError::Validation(format!(
+                                "{what} Int8Group32 decoded a non-finite FP32 value"
+                            )));
+                        }
+                        out.push(v);
+                    }
+                    cursor += group_len;
+                    remaining -= group_len;
+                }
+                debug_assert_eq!(cursor, bytes.len());
+                Ok(out)
+            }
+        }
+    }
+
     /// Fail closed unless every byte of the cursor has been consumed.
     pub fn expect_end(&self, what: &str) -> Result<()> {
         if self.remaining() != 0 {
@@ -474,6 +700,91 @@ pub fn push_f32_slice(out: &mut Vec<u8>, values: &[f32], what: &str) -> Result<(
         out.extend_from_slice(&v.to_le_bytes());
     }
     Ok(())
+}
+
+/// Append recurrent-state FP32 values encoded under `quant`, failing closed on any
+/// non-finite input or FP16 scale overflow.
+///
+/// For `Int8Group32`, small non-zero blocks whose ideal `amax / 127` underflows FP16
+/// clamp to the smallest positive FP16 subnormal (`0x0001 = 2^-24`) rather than falling
+/// back to `scale = 1.0`, preserving weak associations down to `2^-25 (~2.98e-8)`.
+pub fn push_recurrent_state(
+    out: &mut Vec<u8>,
+    values: &[f32],
+    quant: HybridRecurrentQuant,
+    what: &str,
+) -> Result<()> {
+    match quant {
+        HybridRecurrentQuant::Fp32 => push_f32_slice(out, values, what),
+        HybridRecurrentQuant::Bf16 => {
+            for &v in values {
+                if !v.is_finite() {
+                    return Err(MindfallError::Validation(format!(
+                        "{what} contains a non-finite FP32 value"
+                    )));
+                }
+                let bits = crate::memory_page::f32_to_bf16(v);
+                if !crate::memory_page::bf16_to_f32(bits).is_finite() {
+                    return Err(MindfallError::Validation(format!(
+                        "{what} BF16 value overflowed to non-finite (value={v})"
+                    )));
+                }
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            Ok(())
+        }
+        HybridRecurrentQuant::Int8Group32 => {
+            let mut q_buf = [0u8; HYBRID_RECURRENT_GROUP_SIZE];
+            for chunk in values.chunks(HYBRID_RECURRENT_GROUP_SIZE) {
+                let mut amax = 0.0f32;
+                for &x in chunk {
+                    if !x.is_finite() {
+                        return Err(MindfallError::Validation(format!(
+                            "{what} contains a non-finite FP32 value"
+                        )));
+                    }
+                    amax = amax.max(x.abs());
+                }
+                if amax == 0.0 {
+                    out.extend_from_slice(&0u16.to_le_bytes());
+                    out.extend(std::iter::repeat_n(0u8, chunk.len()));
+                    continue;
+                }
+                let raw_scale = amax / 127.0;
+                let mut s_bits = crate::memory_page::f32_to_f16(raw_scale);
+                let mut s_eff = crate::memory_page::f16_to_f32(s_bits);
+                if !s_eff.is_finite() {
+                    return Err(MindfallError::Validation(format!(
+                        "{what} Int8Group32 scale overflowed FP16 (amax={amax})"
+                    )));
+                }
+                if s_eff == 0.0 {
+                    // Never fall back to scale=1.0: clamp to smallest positive FP16 subnormal
+                    // (2^-24) so weak associations in [2^-25, 127 * 2^-25] survive quantization.
+                    s_bits = 0x0001;
+                    s_eff = crate::memory_page::f16_to_f32(s_bits);
+                }
+                let mut any_nonzero = false;
+                for (dst, &x) in q_buf.iter_mut().zip(chunk.iter()) {
+                    let q = (x / s_eff).round_ties_even().clamp(-127.0, 127.0) as i8;
+                    if q != 0 {
+                        any_nonzero = true;
+                    }
+                    *dst = q as u8;
+                }
+                if !any_nonzero {
+                    // Every value in this group is strictly below half an FP16 subnormal ULP
+                    // (< 2^-25); emit a canonical zero block so scale==0 iff all q==0.
+                    out.extend_from_slice(&0u16.to_le_bytes());
+                    out.extend(std::iter::repeat_n(0u8, chunk.len()));
+                } else {
+                    out.extend_from_slice(&s_bits.to_le_bytes());
+                    out.extend_from_slice(&q_buf[..chunk.len()]);
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Split a decoded envelope into `(family_header_bytes, payload_bytes)` with bounds checks.
@@ -610,5 +921,202 @@ mod tests {
         assert_eq!(checked_byte_len(&[4, 8], "x").expect("len"), 32);
         assert!(checked_byte_len(&[u64::MAX, 4], "x").is_err());
         assert!(checked_byte_len(&[MAX_HYBRID_PAGE_BYTES as u64, 2], "x").is_err());
+    }
+
+    #[test]
+    fn hybrid_state_v2_envelope_and_flags_fail_closed() {
+        for family in [HybridFamily::Cascade, HybridFamily::Qwen4] {
+            for quant in [
+                HybridRecurrentQuant::Int8Group32,
+                HybridRecurrentQuant::Bf16,
+            ] {
+                let mut env = HybridEnvelope::new_with_quant(
+                    family,
+                    16,
+                    128,
+                    fp(1),
+                    fp(2),
+                    fp(3),
+                    fp(4),
+                    quant,
+                );
+                env.header_bytes = (HYBRID_ENVELOPE_BYTES + 4) as u32;
+                env.payload_bytes = 4;
+                let bytes = encode(&env);
+                let decoded = HybridEnvelope::decode(&bytes).expect("decode v2 envelope");
+                assert_eq!(decoded, env);
+                assert_eq!(decoded.version, HYBRID_STATE_PAGE_VERSION_V2);
+                assert_eq!(decoded.recurrent_quant().expect("quant"), quant);
+            }
+        }
+
+        // v2 with flags==0, thinking bit set, unknown quant code, reserved bit, or version 3 fail closed.
+        for (ver, flags) in [
+            (2u16, 0x0000u16),
+            (2, 0x0001),
+            (2, 0x0003),
+            (2, 0x0006),
+            (2, 0x0012),
+            (1, HYBRID_FLAG_RECURRENT_QUANT_INT8_G32),
+            (3, HYBRID_FLAG_RECURRENT_QUANT_INT8_G32),
+        ] {
+            let mut env = envelope(HybridFamily::Qwen4);
+            env.version = ver;
+            env.flags = flags;
+            assert!(
+                env.validate().is_err(),
+                "version={ver} flags=0x{flags:04x} must fail closed"
+            );
+        }
+
+        assert_eq!(
+            HybridRecurrentQuant::from_cli_str("fp32").unwrap(),
+            HybridRecurrentQuant::Fp32
+        );
+        assert_eq!(
+            HybridRecurrentQuant::from_cli_str("int8_g32").unwrap(),
+            HybridRecurrentQuant::Int8Group32
+        );
+        assert_eq!(
+            HybridRecurrentQuant::from_cli_str("bf16").unwrap(),
+            HybridRecurrentQuant::Bf16
+        );
+        assert!(HybridRecurrentQuant::from_cli_str("int2").is_err());
+    }
+
+    #[test]
+    fn hybrid_recurrent_quant_round_trip_subnormal_clamp_and_adversarial_decode() {
+        // 1. Mixed-magnitude vector with non-multiple-of-32 tail (37 elements).
+        let vals: Vec<f32> = (0..37)
+            .map(|i| ((i as f32) - 18.0) * 0.137 + if i % 5 == 0 { 2.5 } else { -0.4 })
+            .collect();
+        for quant in [
+            HybridRecurrentQuant::Int8Group32,
+            HybridRecurrentQuant::Bf16,
+        ] {
+            let mut raw = Vec::new();
+            push_recurrent_state(&mut raw, &vals, quant, "test").expect("encode");
+            assert_eq!(
+                raw.len(),
+                quant.encoded_byte_len(vals.len(), "test").expect("len")
+            );
+            let mut r = HybridReader::new(&raw);
+            let dec = r
+                .recurrent_state_vec(vals.len(), quant, "test")
+                .expect("decode");
+            r.expect_end("test").expect("consumed all");
+            let dot: f64 = vals
+                .iter()
+                .zip(dec.iter())
+                .map(|(&a, &b)| (a as f64) * (b as f64))
+                .sum();
+            let na: f64 = vals
+                .iter()
+                .map(|&a| (a as f64) * (a as f64))
+                .sum::<f64>()
+                .sqrt();
+            let nb: f64 = dec
+                .iter()
+                .map(|&b| (b as f64) * (b as f64))
+                .sum::<f64>()
+                .sqrt();
+            let cos = dot / (na * nb);
+            assert!(cos > 0.9999, "{quant:?} cosine too low: {cos}");
+        }
+
+        // 2. Codex #721 subnormal scale underflow regression: values around 1e-6 where
+        //    amax / 127 = 7.87e-9 underflows naive FP16 to 0 MUST clamp to 0x0001 (2^-24)
+        //    instead of falling back to scale=1.0 and wiping the block to zero!
+        let small: Vec<f32> = (0..32)
+            .map(|i| if i % 2 == 0 { 1.0e-6 } else { -7.5e-7 })
+            .collect();
+        let mut raw_small = Vec::new();
+        push_recurrent_state(
+            &mut raw_small,
+            &small,
+            HybridRecurrentQuant::Int8Group32,
+            "small",
+        )
+        .expect("encode small");
+        assert_eq!(u16::from_le_bytes([raw_small[0], raw_small[1]]), 0x0001);
+        let mut rs = HybridReader::new(&raw_small);
+        let dec_small = rs
+            .recurrent_state_vec(32, HybridRecurrentQuant::Int8Group32, "small")
+            .expect("decode small");
+        for (&orig, &got) in small.iter().zip(dec_small.iter()) {
+            assert_ne!(got, 0.0, "weak association must not be wiped to zero");
+            let rel = (orig - got).abs() / orig.abs();
+            assert!(rel < 0.05, "orig={orig} got={got} rel={rel}");
+        }
+
+        // 3. Sub-ULP decayed channel (< 2^-25) canonicalizes cleanly to zero block (scale=0, q=0).
+        let tiny = vec![1.0e-12f32; 32];
+        let mut raw_tiny = Vec::new();
+        push_recurrent_state(
+            &mut raw_tiny,
+            &tiny,
+            HybridRecurrentQuant::Int8Group32,
+            "tiny",
+        )
+        .expect("encode tiny");
+        assert!(raw_tiny.iter().all(|&b| b == 0));
+        let dec_tiny = HybridReader::new(&raw_tiny)
+            .recurrent_state_vec(32, HybridRecurrentQuant::Int8Group32, "tiny")
+            .expect("decode tiny");
+        assert!(dec_tiny.iter().all(|&v| v == 0.0));
+
+        // 4. FP16 scale overflow & non-finite inputs fail closed.
+        let mut sink = Vec::new();
+        assert!(push_recurrent_state(
+            &mut sink,
+            &[1.0e10f32; 32],
+            HybridRecurrentQuant::Int8Group32,
+            "overflow",
+        )
+        .is_err());
+        assert!(push_recurrent_state(
+            &mut sink,
+            &[f32::NAN; 4],
+            HybridRecurrentQuant::Int8Group32,
+            "nan",
+        )
+        .is_err());
+        assert!(push_recurrent_state(
+            &mut sink,
+            &[f32::INFINITY; 4],
+            HybridRecurrentQuant::Bf16,
+            "inf",
+        )
+        .is_err());
+        // P1-1 regression: finite FP32 values >= 0x7F7F_8000 (e.g. ±f32::MAX) round to ±Inf in
+        // BF16 and must fail closed on encode instead of emitting unreadable pages.
+        for ov in [f32::MAX, f32::MIN, f32::from_bits(0x7F7F_8000)] {
+            assert!(
+                push_recurrent_state(&mut sink, &[ov], HybridRecurrentQuant::Bf16, "bf16_ov")
+                    .is_err(),
+                "BF16 encode must reject RNE overflow for {ov:e}"
+            );
+        }
+
+        // 5. Adversarial Int8Group32 decode bytes all fail closed.
+        for bad in [
+            vec![0x00, 0x80, 0x00, 0x00], // -0.0 negative scale
+            vec![0x01, 0x80, 0x01, 0x00], // negative subnormal scale
+            vec![0x00, 0x7C, 0x01, 0x00], // +Inf scale
+            vec![0x00, 0x7E, 0x01, 0x00], // NaN scale
+            vec![0x00, 0x00, 0x01, 0x00], // zero scale with non-zero q
+            vec![0x00, 0x3C, 0x80, 0x00], // non-canonical q == -128
+        ] {
+            let mut r = HybridReader::new(&bad);
+            assert!(
+                r.recurrent_state_vec(2, HybridRecurrentQuant::Int8Group32, "bad")
+                    .is_err(),
+                "corrupt Int8Group32 bytes {bad:02x?} must fail closed"
+            );
+        }
+        // Non-finite BF16 (+Inf = 0x7F80) fails closed.
+        assert!(HybridReader::new(&[0x80, 0x7F])
+            .recurrent_state_vec(1, HybridRecurrentQuant::Bf16, "bad_bf16")
+            .is_err());
     }
 }

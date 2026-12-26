@@ -24403,5 +24403,82 @@ class TestTemporalMultiSessionSftGenerator(unittest.TestCase):
             self.assertEqual(stats["tier1_short_qa"], 150)
 
 
+class TestHybridStateV2RecurrentQuant(unittest.TestCase):
+    """Pure-stdlib parity tests for MHSP v2 / CHSP v2 disk-only recurrent-state quantization."""
+
+    def test_v1_v2_envelope_quant_and_subnormal_clamp_parity(self):
+        import math as _math
+        import struct as _struct
+        import eval_hybrid_state as ehs
+
+        # Envelope (version, flags) validation parity with Rust HybridEnvelope::recurrent_quant.
+        self.assertEqual(ehs.resolve_hybrid_envelope_quant(1, 0), "fp32")
+        self.assertEqual(
+            ehs.resolve_hybrid_envelope_quant(2, ehs.HYBRID_FLAG_RECURRENT_QUANT_INT8_G32),
+            "int8_g32",
+        )
+        self.assertEqual(
+            ehs.resolve_hybrid_envelope_quant(2, ehs.HYBRID_FLAG_RECURRENT_QUANT_BF16),
+            "bf16",
+        )
+        for bad_ver, bad_flags in [
+            (1, 0x0001),
+            (1, 0x0002),
+            (2, 0x0000),
+            (2, 0x0001),
+            (2, 0x0003),
+            (2, 0x0006),
+            (2, 0x0012),
+            (3, 0x0002),
+        ]:
+            with self.assertRaises(ehs.ContractError):
+                ehs.resolve_hybrid_envelope_quant(bad_ver, bad_flags)
+
+        # Round-trip accuracy across partial tail group (37 elems).
+        vals = [((i - 18) * 0.137) + (2.5 if i % 5 == 0 else -0.4) for i in range(37)]
+        for qmode in ("int8_g32", "bf16", "fp32"):
+            raw = ehs.quantize_recurrent_state_bytes(vals, qmode)
+            dec = ehs.dequantize_recurrent_state_bytes(raw, len(vals), qmode)
+            self.assertEqual(len(dec), len(vals))
+            dot = sum(a * b for a, b in zip(vals, dec))
+            na = _math.sqrt(sum(a * a for a in vals))
+            nb = _math.sqrt(sum(b * b for b in dec))
+            self.assertGreater(dot / (na * nb), 0.9999)
+
+        # Codex #721 subnormal scale clamp regression (1e-6 must use s_bits=0x0001, not 0/1.0 wipe).
+        small = [1.0e-6 if i % 2 == 0 else -7.5e-7 for i in range(32)]
+        raw_small = ehs.quantize_recurrent_state_bytes(small, "int8_g32")
+        self.assertEqual(_struct.unpack_from("<H", raw_small, 0)[0], 0x0001)
+        dec_small = ehs.dequantize_recurrent_state_bytes(raw_small, 32, "int8_g32")
+        for orig, got in zip(small, dec_small):
+            self.assertNotEqual(got, 0.0)
+            self.assertLess(abs(orig - got) / abs(orig), 0.05)
+
+        # Sub-ULP (< 2^-25) canonicalizes to zero block; FP16 overflow & corrupt decode fail closed.
+        raw_tiny = ehs.quantize_recurrent_state_bytes([1.0e-12] * 32, "int8_g32")
+        self.assertEqual(raw_tiny, b"\x00" * 34)
+        self.assertEqual(ehs.dequantize_recurrent_state_bytes(raw_tiny, 32, "int8_g32"), [0.0] * 32)
+        with self.assertRaises(ValueError):
+            ehs.quantize_recurrent_state_bytes([1.0e10] * 32, "int8_g32")
+        # P1-1 regression: ±f32::MAX (rounds to ±Inf in BF16) and FP64 > f32::MAX must raise ValueError.
+        f32_max = _struct.unpack("<f", _struct.pack("<I", 0x7F7FFFFF))[0]
+        f32_bf16_ov = _struct.unpack("<f", _struct.pack("<I", 0x7F7F8000))[0]
+        for ov in (f32_max, -f32_max, f32_bf16_ov, 1.0e40):
+            with self.assertRaises(ValueError):
+                ehs.quantize_recurrent_state_bytes([ov], "bf16")
+        for qm in ("fp32", "int8_g32"):
+            with self.assertRaises(ValueError):
+                ehs.quantize_recurrent_state_bytes([1.0e40], qm)
+        for bad_raw in (
+            bytes([0x00, 0x80, 0x00, 0x00]),  # -0.0 negative scale
+            bytes([0x00, 0x7C, 0x01, 0x00]),  # +Inf scale
+            bytes([0x00, 0x7E, 0x01, 0x00]),  # NaN scale
+            bytes([0x00, 0x00, 0x01, 0x00]),  # zero scale with nonzero q
+            bytes([0x00, 0x3C, 0x80, 0x00]),  # non-canonical -128
+        ):
+            with self.assertRaises(ValueError):
+                ehs.dequantize_recurrent_state_bytes(bad_raw, 2, "int8_g32")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

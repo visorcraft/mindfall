@@ -1,4 +1,9 @@
-//! Qwen4 `MHSP` v1 self-describing hybrid-state page codec.
+//! Qwen4 `MHSP` v1 / v2 self-describing hybrid-state page codec.
+//!
+//! `v1` stores all recurrent state in FP32. `v2` applies disk-only quantization (`Int8Group32`
+//! or `Bf16`) to the large GDN recurrent `state` matrices while keeping QSA/MTP KV, indexer
+//! state, `conv_state`, `ple_conv`, `tok_hist`, and `last_h_nextn` exact, restoring `gdn.state`
+//! back to FP32 once on decode.
 //!
 //! The page is self-describing and is not the internal Qwen4 slot blob. Restore validates the
 //! MHSP header and per-layer table before any copy into a live slot.
@@ -7,8 +12,9 @@ use std::collections::BTreeSet;
 
 use crate::error::{MindfallError, Result};
 use crate::hybrid_state_page::{
-    checked_byte_len, detect_hybrid_family, push_f32_slice, split_header_payload, HybridEnvelope,
-    HybridFamily, HybridReader, HYBRID_ENVELOPE_BYTES, MAX_HYBRID_PAGE_BYTES,
+    checked_byte_len, detect_hybrid_family, push_f32_slice, push_recurrent_state,
+    split_header_payload, HybridEnvelope, HybridFamily, HybridReader, HybridRecurrentQuant,
+    HYBRID_ENVELOPE_BYTES, MAX_HYBRID_PAGE_BYTES,
 };
 
 /// `kv_type` 0: FP16 QSA/MTP KV.
@@ -402,7 +408,7 @@ pub struct Qwen4LayerState {
     pub gdn: Option<Qwen4GdnState>,
 }
 
-/// A complete, validated `MHSP` v1 page.
+/// A complete, validated `MHSP` v1/v2 page (always materialized with FP32 recurrent state).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Qwen4StatePage {
     pub envelope: HybridEnvelope,
@@ -414,6 +420,11 @@ pub struct Qwen4StatePage {
 }
 
 impl Qwen4StatePage {
+    /// Recurrent-state disk layout recorded in this page's envelope.
+    pub fn recurrent_quant(&self) -> Result<HybridRecurrentQuant> {
+        self.envelope.recurrent_quant()
+    }
+
     /// Validate every cross-field invariant of this page.
     pub fn validate(&self) -> Result<()> {
         self.envelope.validate()?;
@@ -613,8 +624,15 @@ impl Qwen4StatePage {
         Ok(())
     }
 
-    /// Serialize this page; round-trips bit-identically through `decode`.
+    /// Serialize this page as `MHSP` v1 (FP32 recurrent state); round-trips bit-identically
+    /// through `decode`.
     pub fn encode(&self) -> Result<Vec<u8>> {
+        self.encode_with_quant(HybridRecurrentQuant::Fp32)
+    }
+
+    /// Serialize this page as `MHSP` v1 (`Fp32`) or `MHSP` v2 (`Int8Group32` / `Bf16`),
+    /// quantizing ONLY the GDN recurrent `state` matrices on disk.
+    pub fn encode_with_quant(&self, quant: HybridRecurrentQuant) -> Result<Vec<u8>> {
         self.validate()?;
         let mut family_header = Vec::new();
         self.header.encode_into(&mut family_header)?;
@@ -641,7 +659,7 @@ impl Qwen4StatePage {
                     push_f32_slice(&mut payload, c, "MHSP GDN conv state")?;
                 }
                 if let Some(s) = &gdn.state {
-                    push_f32_slice(&mut payload, s, "MHSP GDN state")?;
+                    push_recurrent_state(&mut payload, s, quant, "MHSP GDN state")?;
                 }
             }
         }
@@ -662,10 +680,38 @@ impl Qwen4StatePage {
                 "MHSP page {total} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling"
             )));
         }
+        // Decompression-bomb guard: ensure expanded FP32 v1 size also fits in MAX_HYBRID_PAGE_BYTES.
+        let n_gdn_state_rows = self
+            .layers
+            .iter()
+            .filter(|l| l.row.presence & MHSP_PRESENCE_GDN != 0)
+            .count();
+        let extra_fp32 = if n_gdn_state_rows > 0 {
+            let state_el = self.header.gdn_state_elements()?;
+            let fp32_state_bytes =
+                checked_byte_len(&[state_el as u64, 4], "MHSP expanded FP32 GDN state bytes")?;
+            let wire_state_bytes = quant.encoded_byte_len(state_el, "MHSP GDN state bytes")?;
+            fp32_state_bytes
+                .saturating_sub(wire_state_bytes)
+                .checked_mul(n_gdn_state_rows)
+                .ok_or_else(|| {
+                    MindfallError::Validation("MHSP expanded FP32 size overflow".into())
+                })?
+        } else {
+            0
+        };
+        let expanded_total = total
+            .checked_add(extra_fp32)
+            .ok_or_else(|| MindfallError::Validation("MHSP expanded FP32 size overflow".into()))?;
+        if expanded_total > MAX_HYBRID_PAGE_BYTES {
+            return Err(MindfallError::Validation(format!(
+                "MHSP expanded FP32 size {expanded_total} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling"
+            )));
+        }
         let mut env = self.envelope;
         env.magic = crate::hybrid_state_page::MHSP_MAGIC;
-        env.version = crate::hybrid_state_page::HYBRID_STATE_PAGE_VERSION;
-        env.flags = 0;
+        env.version = quant.wire_version();
+        env.flags = quant.wire_flags();
         env.header_bytes = header_bytes as u32;
         env.payload_bytes = payload.len() as u32;
 
@@ -676,7 +722,8 @@ impl Qwen4StatePage {
         Ok(out)
     }
 
-    /// Decode and validate an `MHSP` v1 page; any foreign magic fails closed.
+    /// Decode and validate an `MHSP` v1 or v2 page, restoring any v2 quantized `gdn.state`
+    /// back to FP32 once on load. Any foreign magic fails closed.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let family = detect_hybrid_family(bytes)?;
         if family != HybridFamily::Qwen4 {
@@ -686,6 +733,7 @@ impl Qwen4StatePage {
             )));
         }
         let envelope = HybridEnvelope::decode(bytes)?;
+        let recurrent_quant = envelope.recurrent_quant()?;
         let (header_bytes, payload_bytes) = split_header_payload(bytes, &envelope)?;
         let header = Qwen4Header::decode(header_bytes)?;
 
@@ -719,6 +767,108 @@ impl Qwen4StatePage {
         }
         for row in &rows {
             row.validate(n_pos)?;
+        }
+
+        // Pre-validate exact aggregate body bytes across every row, PLE conv, tok_hist, and
+        // last_h_nextn BEFORE allocating per-layer payload vectors (computing per-presence sizes
+        // lazily so zero-layer pages are not rejected on unused KV/GDN geometry).
+        let ple_bytes = checked_byte_len(
+            &[header.ple_conv_elements()? as u64, 4],
+            "MHSP PLE conv bytes",
+        )?;
+        let tok_hist_bytes = checked_byte_len(&[n_pos as u64, 4], "MHSP tok_hist bytes")?;
+        let nextn_bytes = checked_byte_len(
+            &[header.nextn_elements()? as u64, 4],
+            "MHSP last_h_nextn bytes",
+        )?;
+        let mut expected_body_bytes: usize = 0;
+        let mut expanded_body_bytes: usize = 0;
+        for row in &rows {
+            if row.presence & MHSP_PRESENCE_KV != 0 {
+                let kv_pair_bytes = checked_byte_len(&[2, kv_bytes as u64], "MHSP KV pair bytes")?;
+                expected_body_bytes =
+                    expected_body_bytes
+                        .checked_add(kv_pair_bytes)
+                        .ok_or_else(|| {
+                            MindfallError::Validation("MHSP payload size overflow".into())
+                        })?;
+                expanded_body_bytes =
+                    expanded_body_bytes
+                        .checked_add(kv_pair_bytes)
+                        .ok_or_else(|| {
+                            MindfallError::Validation("MHSP expanded size overflow".into())
+                        })?;
+            }
+            if row.presence & MHSP_PRESENCE_INDEXER != 0 {
+                let ring_bytes = checked_byte_len(&[ring_el as u64, 4], "MHSP indexer ring bytes")?;
+                let pooled_bytes = checked_byte_len(
+                    &[row.n_pool as u64, header.idx_hd as u64, 4],
+                    "MHSP pooled indexer bytes",
+                )?;
+                expected_body_bytes = expected_body_bytes
+                    .checked_add(ring_bytes)
+                    .and_then(|v| v.checked_add(pooled_bytes))
+                    .ok_or_else(|| {
+                        MindfallError::Validation("MHSP payload size overflow".into())
+                    })?;
+                expanded_body_bytes = expanded_body_bytes
+                    .checked_add(ring_bytes)
+                    .and_then(|v| v.checked_add(pooled_bytes))
+                    .ok_or_else(|| {
+                        MindfallError::Validation("MHSP expanded size overflow".into())
+                    })?;
+            }
+            if row.presence & MHSP_PRESENCE_CONV != 0 {
+                let conv_bytes = checked_byte_len(&[conv_el as u64, 4], "MHSP GDN conv bytes")?;
+                expected_body_bytes =
+                    expected_body_bytes.checked_add(conv_bytes).ok_or_else(|| {
+                        MindfallError::Validation("MHSP payload size overflow".into())
+                    })?;
+                expanded_body_bytes =
+                    expanded_body_bytes.checked_add(conv_bytes).ok_or_else(|| {
+                        MindfallError::Validation("MHSP expanded size overflow".into())
+                    })?;
+            }
+            if row.presence & MHSP_PRESENCE_GDN != 0 {
+                let state_bytes =
+                    recurrent_quant.encoded_byte_len(state_el, "MHSP GDN state bytes")?;
+                let fp32_state_bytes =
+                    checked_byte_len(&[state_el as u64, 4], "MHSP expanded FP32 GDN state bytes")?;
+                expected_body_bytes =
+                    expected_body_bytes
+                        .checked_add(state_bytes)
+                        .ok_or_else(|| {
+                            MindfallError::Validation("MHSP payload size overflow".into())
+                        })?;
+                expanded_body_bytes = expanded_body_bytes
+                    .checked_add(fp32_state_bytes)
+                    .ok_or_else(|| {
+                        MindfallError::Validation("MHSP expanded size overflow".into())
+                    })?;
+            }
+        }
+        expected_body_bytes = expected_body_bytes
+            .checked_add(ple_bytes)
+            .and_then(|v| v.checked_add(tok_hist_bytes))
+            .and_then(|v| v.checked_add(nextn_bytes))
+            .ok_or_else(|| MindfallError::Validation("MHSP payload size overflow".into()))?;
+        if expected_body_bytes != r.remaining() {
+            return Err(MindfallError::Validation(format!(
+                "MHSP payload body length {} does not match header/row geometry ({expected_body_bytes} bytes expected, including tok_hist)",
+                r.remaining()
+            )));
+        }
+        let expanded_total = (envelope.header_bytes as usize)
+            .checked_add(expected_rows * MHSP_LAYER_ROW_BYTES)
+            .and_then(|v| v.checked_add(expanded_body_bytes))
+            .and_then(|v| v.checked_add(ple_bytes))
+            .and_then(|v| v.checked_add(tok_hist_bytes))
+            .and_then(|v| v.checked_add(nextn_bytes))
+            .ok_or_else(|| MindfallError::Validation("MHSP expanded FP32 size overflow".into()))?;
+        if expanded_total > MAX_HYBRID_PAGE_BYTES {
+            return Err(MindfallError::Validation(format!(
+                "MHSP expanded FP32 size {expanded_total} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling"
+            )));
         }
 
         let mut layers: Vec<Qwen4LayerState> = rows
@@ -759,7 +909,11 @@ impl Qwen4StatePage {
                     None
                 };
                 let state = if row.presence & MHSP_PRESENCE_GDN != 0 {
-                    Some(r.f32_vec(state_el, &format!("MHSP layer {idx} GDN state"))?)
+                    Some(r.recurrent_state_vec(
+                        state_el,
+                        recurrent_quant,
+                        &format!("MHSP layer {idx} GDN state"),
+                    )?)
                 } else {
                     None
                 };
@@ -1133,5 +1287,117 @@ mod tests {
         let mut p = page(8);
         p.layers[2].row.layer_type = LAYER_TYPE_QSA;
         assert!(p.encode().is_err(), "missing MTP row must fail");
+    }
+
+    #[test]
+    fn qwen4_state_page_v2_round_trips_accurately_and_keeps_non_gdn_exact() {
+        let mut p = page(8);
+        p.header.gdn_nv = 4;
+        p.header.gdn_dk = 8;
+        p.header.gdn_dv = 32; // 1024 FP32 elems (multiple of 32)
+        let conv_el = p.header.gdn_conv_elements().unwrap();
+        let state_el = p.header.gdn_state_elements().unwrap();
+        p.layers[1].gdn = Some(Qwen4GdnState {
+            conv_state: Some((0..conv_el).map(|i| (i as f32) * 0.05).collect()),
+            state: Some(
+                (0..state_el)
+                    .map(|i| ((i as f32) * 0.041).cos() * 2.25 - 0.15)
+                    .collect(),
+            ),
+        });
+        let v1_bytes = p.encode().expect("encode v1");
+        assert_eq!(
+            Qwen4StatePage::decode(&v1_bytes).unwrap().encode().unwrap(),
+            v1_bytes
+        );
+
+        for quant in [
+            HybridRecurrentQuant::Int8Group32,
+            HybridRecurrentQuant::Bf16,
+        ] {
+            let v2_bytes = p.encode_with_quant(quant).expect("encode v2");
+            assert!(v2_bytes.len() < v1_bytes.len());
+            let dec = Qwen4StatePage::decode(&v2_bytes).expect("decode v2");
+            assert_eq!(dec.envelope.version, 2);
+            assert_eq!(dec.recurrent_quant().unwrap(), quant);
+            // Non-GDN-state fields must be bit-identical!
+            assert_eq!(dec.header, p.header);
+            assert_eq!(dec.ple_conv, p.ple_conv);
+            assert_eq!(dec.tok_hist, p.tok_hist);
+            assert_eq!(dec.last_h_nextn, p.last_h_nextn);
+            assert_eq!(dec.layers[0], p.layers[0]);
+            assert_eq!(dec.layers[2], p.layers[2]);
+            let orig_gdn = p.layers[1].gdn.as_ref().unwrap();
+            let got_gdn = dec.layers[1].gdn.as_ref().unwrap();
+            assert_eq!(got_gdn.conv_state, orig_gdn.conv_state);
+            let orig_s = orig_gdn.state.as_ref().unwrap();
+            let got_s = got_gdn.state.as_ref().unwrap();
+            let dot: f64 = orig_s
+                .iter()
+                .zip(got_s.iter())
+                .map(|(&a, &b)| (a as f64) * (b as f64))
+                .sum();
+            let na: f64 = orig_s
+                .iter()
+                .map(|&a| (a as f64).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let nb: f64 = got_s
+                .iter()
+                .map(|&b| (b as f64).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            assert!(dot / (na * nb) > 0.9999);
+
+            // Re-encoding as v1 restores canonical FP32 wire bytes.
+            let restored_v1 = dec.encode().expect("re-encode v1");
+            assert_eq!(restored_v1.len(), v1_bytes.len());
+            assert_eq!(
+                Qwen4StatePage::decode(&restored_v1).unwrap().layers[1],
+                dec.layers[1]
+            );
+        }
+
+        // Exact production Qwen4-35B compression ratio check (30 GDN + 10 QSA + MTP):
+        // 30 * 32 * 128 * 128 FP32 = 62,914,560 B -> Int8Group32 = 16,711,680 B (3.76x on GDN
+        // state alone; 67,058,316 B -> 20,855,436 B = 3.22x whole page @ 38 tok!).
+        let gdn_el = 32usize * 128 * 128;
+        let gdn_v1 = 30
+            * HybridRecurrentQuant::Fp32
+                .encoded_byte_len(gdn_el, "v1")
+                .unwrap();
+        let gdn_v2 = 30
+            * HybridRecurrentQuant::Int8Group32
+                .encoded_byte_len(gdn_el, "v2")
+                .unwrap();
+        assert_eq!(gdn_v1, 62_914_560);
+        assert_eq!(gdn_v2, 16_711_680);
+        let mhsp_v1_38 = 67_058_316usize;
+        let mhsp_v2_38 = mhsp_v1_38 - gdn_v1 + gdn_v2;
+        assert_eq!(mhsp_v2_38, 20_855_436);
+        let ratio_38 = mhsp_v1_38 as f64 / mhsp_v2_38 as f64;
+        assert!((3.20..=3.23).contains(&ratio_38), "ratio_38={ratio_38:.4}");
+    }
+
+    #[test]
+    fn qwen4_state_page_v2_rejects_corrupt_scale_and_truncation() {
+        let p = page(8);
+        let bytes = p
+            .encode_with_quant(HybridRecurrentQuant::Int8Group32)
+            .expect("encode v2");
+        assert!(Qwen4StatePage::decode(&bytes[..bytes.len() - 1]).is_err());
+
+        // Locate layer 1's GDN state offset right after rows + KV + indexer + GDN conv.
+        let env = HybridEnvelope::decode(&bytes).unwrap();
+        let rows_b = p.layers.len() * MHSP_LAYER_ROW_BYTES;
+        let kv_b = 2 * 2 * p.header.kv_tensor_bytes(8).unwrap(); // QSA + MTP K/V
+        let idx_b = (p.header.indexer_ring_elements().unwrap()
+            + p.layers[0].row.n_pool as usize * p.header.idx_hd as usize)
+            * 4;
+        let conv_b = p.header.gdn_conv_elements().unwrap() * 4;
+        let state_off = env.header_bytes as usize + rows_b + kv_b + idx_b + conv_b;
+        let mut bad = bytes.clone();
+        bad[state_off..state_off + 2].copy_from_slice(&0x8001u16.to_le_bytes()); // negative scale
+        assert!(Qwen4StatePage::decode(&bad).is_err());
     }
 }

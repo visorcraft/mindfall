@@ -22,7 +22,9 @@ use mindfall::explore::{
 };
 use mindfall::gguf_contract::verify_mindfall_gguf_contract;
 use mindfall::hierarchical_route::{route_authorized_shards, NamespaceShard, ShardRouteQuery};
-use mindfall::hybrid_state_page::{detect_hybrid_family, HybridFamily, MAX_HYBRID_PAGE_BYTES};
+use mindfall::hybrid_state_page::{
+    detect_hybrid_family, HybridFamily, HybridRecurrentQuant, MAX_HYBRID_PAGE_BYTES,
+};
 use mindfall::ingest::{sync_repo_structural_with_edges, sync_repo_with_progress, IngestProgress};
 use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope, PartialRopeDeltaTable};
 use mindfall::ledger::TurnLedger;
@@ -225,6 +227,9 @@ fn print_usage() {
     );
     println!(
         "  --capture-hybrid-state  Capture, verify, and publish one schema-2 hybrid-state page for --prompt (never generates an answer)"
+    );
+    println!(
+        "  --hybrid-disk-quant <fp32|int8_g32|bf16>  Disk-only recurrent-state quantization for captured MHSP/CHSP pages (default: fp32 v1; int8_g32/bf16 write v2 and restore FP32 once on load)"
     );
     println!("  --prompt-file <PATH>  Read query prompt text from file (for --bench-kv-turn)");
     println!(
@@ -553,6 +558,9 @@ struct CliArgs {
     max_hybrid_page_bytes: Option<usize>,
     /// `--capture-hybrid-state`: capture + publish one page, never generate an answer.
     capture_hybrid_state: bool,
+    /// `--hybrid-disk-quant`: disk-only recurrent-state storage format (`fp32` v1 default,
+    /// `int8_g32` or `bf16` v2).
+    hybrid_disk_recurrent_quant: HybridRecurrentQuant,
     /// Evidence/question separator taken from the loaded `--family-contract`.
     hybrid_separator: Option<String>,
 }
@@ -700,6 +708,7 @@ where
         family_contract: None,
         max_hybrid_page_bytes: None,
         capture_hybrid_state: false,
+        hybrid_disk_recurrent_quant: HybridRecurrentQuant::Fp32,
         hybrid_separator: None,
     };
     let mut kv_attn_sculpt_preset: Option<Option<MongrelKvAttnSculptConfig>> = None;
@@ -890,6 +899,13 @@ where
             }
             "--capture-hybrid-state" => {
                 cli.capture_hybrid_state = true;
+            }
+            "--hybrid-disk-quant" => {
+                let v = args
+                    .next()
+                    .ok_or("--hybrid-disk-quant requires one of fp32, int8_g32, or bf16")?;
+                cli.hybrid_disk_recurrent_quant =
+                    HybridRecurrentQuant::from_cli_str(&v).map_err(|e| e.to_string())?;
             }
             "--kv-expected-model-fp" => {
                 let v = args
@@ -1771,6 +1787,8 @@ fn inspect_hybrid_pages(
                 entry["family"] = serde_json::json!(summary.family.as_str());
                 entry["magic"] =
                     serde_json::json!(String::from_utf8_lossy(&summary.family.magic()));
+                entry["wire_version"] = serde_json::json!(summary.wire_version);
+                entry["recurrent_quant"] = serde_json::json!(summary.recurrent_quant.as_str());
                 entry["n_pos"] = serde_json::json!(summary.n_pos);
                 entry["tmax"] = serde_json::json!(summary.tmax);
                 entry["prefix_token_sha256"] = serde_json::json!(summary.prefix_token_sha256_hex);
@@ -6317,6 +6335,7 @@ fn main() {
         kv_max_superpage_pages: cli.kv_max_pages,
         kv_superpage_max_tokens: cli.kv_max_tokens,
         max_hybrid_page_bytes: cli.max_hybrid_page_bytes,
+        hybrid_disk_recurrent_quant: cli.hybrid_disk_recurrent_quant,
         hybrid_separator: cli.hybrid_separator.clone(),
         page_hmac_key,
         kv_attn_sculpt: cli.kv_attn_sculpt.clone(),
@@ -8056,6 +8075,62 @@ mod tests {
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0]["codec_verified"], serde_json::json!(true));
         assert_eq!(matched[0]["fingerprint_match"], serde_json::json!(true));
+        assert_eq!(matched[0]["wire_version"], serde_json::json!(1));
+        assert_eq!(matched[0]["recurrent_quant"], serde_json::json!("fp32"));
+
+        // Publish a v2 Int8Group32 CHSP page and verify inspect reports wire_version=2 & int8_g32.
+        let v2_lat = mindfall::memory_page::compress_hybrid_page_for_disk(
+            &test_chsp_page(8, 4096),
+            HybridRecurrentQuant::Int8Group32,
+        )
+        .unwrap();
+        let v2_raw = b"packed-prefix-bytes-v2".to_vec();
+        let v2_ref = "hs_cascade_testpage_v2";
+        let v2_manifest = test_composite_manifest(v2_ref, &v2_raw, &v2_lat);
+        store
+            .stage_and_publish(
+                &v2_manifest,
+                &PagePayload {
+                    raw_bytes: v2_raw,
+                    latent_blob: Some(v2_lat),
+                },
+            )
+            .unwrap();
+        let all_inspected = inspect_hybrid_pages(&store, Some(&contract));
+        let v2_entry = all_inspected
+            .iter()
+            .find(|e| e["page_ref"] == serde_json::json!(v2_ref))
+            .expect("v2 entry present");
+        assert_eq!(v2_entry["codec_verified"], serde_json::json!(true));
+        assert_eq!(v2_entry["wire_version"], serde_json::json!(2));
+        assert_eq!(v2_entry["recurrent_quant"], serde_json::json!("int8_g32"));
+
+        let cli_v2 = parse_args_from(
+            ["--hybrid-disk-quant", "int8_g32"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(
+            cli_v2.hybrid_disk_recurrent_quant,
+            HybridRecurrentQuant::Int8Group32
+        );
+        let cli_bf16 = parse_args_from(
+            ["--hybrid-disk-quant", "bf16"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(
+            cli_bf16.hybrid_disk_recurrent_quant,
+            HybridRecurrentQuant::Bf16
+        );
+        assert!(parse_args_from(
+            ["--hybrid-disk-quant", "bogus"]
+                .into_iter()
+                .map(String::from),
+        )
+        .is_err());
 
         let unverified = inspect_hybrid_pages(&store, None);
         assert!(

@@ -27,7 +27,8 @@ use crate::attribution::{
 use crate::contracts::EmbedderFingerprint;
 use crate::error::{MindfallError, Result};
 use crate::hybrid_state_page::{
-    HybridEnvelope, HybridFamily, HYBRID_FINGERPRINT_BYTES, MAX_HYBRID_PAGE_BYTES,
+    HybridEnvelope, HybridFamily, HybridRecurrentQuant, HYBRID_FINGERPRINT_BYTES,
+    MAX_HYBRID_PAGE_BYTES,
 };
 use crate::ledger::TurnLedger;
 use crate::literal_handoff::{
@@ -3674,6 +3675,10 @@ pub struct RuntimeConfig {
     pub kv_superpage_max_tokens: u32,
     /// Optional hybrid page transport cap forwarded by Milestone 3D CLI wiring.
     pub max_hybrid_page_bytes: Option<usize>,
+    /// Disk-only quantization applied to fixed-size FP32 recurrent state matrices when publishing
+    /// captured `MHSP`/`CHSP` pages (`Fp32` v1 default; `Int8Group32` or `Bf16` v2 restores to
+    /// FP32 once on load so decode never executes low-bit recurrence).
+    pub hybrid_disk_recurrent_quant: HybridRecurrentQuant,
     /// Optional evidence/question separator used by the ordered hybrid prefix packer.
     pub hybrid_separator: Option<String>,
     /// Optional store HMAC key: schema-2 hybrid pages are signed on publish and every load
@@ -3725,6 +3730,7 @@ impl Default for RuntimeConfig {
             kv_max_superpage_pages: 8,
             kv_superpage_max_tokens: 2048,
             max_hybrid_page_bytes: None,
+            hybrid_disk_recurrent_quant: HybridRecurrentQuant::Fp32,
             hybrid_separator: None,
             page_hmac_key: None,
             kv_attn_sculpt: None,
@@ -7845,9 +7851,18 @@ impl TriPiBackend {
             Some(&tokenizer_fp),
             Some(&expected_adapter),
         )?;
-        let handle = hybrid_page_handle(page_bytes);
+        // Disk-only v2 pages restore quantized recurrent state back to FP32 v1 wire bytes ONCE
+        // on load (v1 pages are borrowed zero-copy); live inference never runs low-bit recurrence.
+        let wire_bytes = crate::memory_page::expand_hybrid_page_to_v1_fp32(page_bytes)?;
+        if wire_bytes.len() > cap {
+            return Err(MindfallError::Validation(format!(
+                "expanded hybrid page {} bytes exceeds the configured {cap} byte cap",
+                wire_bytes.len()
+            )));
+        }
+        let handle = hybrid_page_handle(&wire_bytes);
         validate_hybrid_handle(&handle)?;
-        let expected_sha = hex_encode(&sha256_bytes(page_bytes));
+        let expected_sha = hex_encode(&sha256_bytes(&wire_bytes));
         let (host, port) = self.hybrid_server()?;
         let mut headers: Vec<(&str, &str)> = vec![
             ("X-TriPi-Hybrid-Handle", handle.as_str()),
@@ -7864,7 +7879,7 @@ impl TriPiBackend {
             path: path.as_str(),
             content_type: Some("application/octet-stream"),
             extra_headers: &headers,
-            body: page_bytes,
+            body: wire_bytes.as_ref(),
             cap,
         })?;
         let outcome = parse_hybrid_load_response(
@@ -8264,12 +8279,21 @@ struct HybridManifestGeometry {
     position_contract: String,
 }
 
-/// Manifest `quantization` label: FP16 pages are unquantized, Q8_0 pages are block-quantized.
-fn hybrid_quantization_label(kv_type: u8) -> String {
-    if kv_type == 0 {
-        "none".to_string()
-    } else {
-        "q8_0".to_string()
+/// Manifest `quantization` label: v1 FP16 pages are `"none"` and v1 Q8_0 pages are `"q8_0"`,
+/// while v2 disk-quantized recurrent pages append `+recurrent_<quant>`.
+fn hybrid_quantization_label(kv_type: u8, recurrent_quant: HybridRecurrentQuant) -> String {
+    match recurrent_quant {
+        HybridRecurrentQuant::Fp32 => {
+            if kv_type == 0 {
+                "none".to_string()
+            } else {
+                "q8_0".to_string()
+            }
+        }
+        other => {
+            let kv_label = if kv_type == 0 { "f16" } else { "q8_0" };
+            format!("{kv_label}+recurrent_{}", other.as_str())
+        }
     }
 }
 
@@ -8293,6 +8317,7 @@ fn hybrid_manifest_geometry(
     match family {
         HybridFamily::Cascade => {
             let decoded = crate::cascade_state_page::CascadeStatePage::decode(page_bytes)?;
+            let recurrent_quant = decoded.recurrent_quant()?;
             let header = &decoded.header;
             let layer_set: Vec<u16> = (0..header.n_mamba.saturating_add(header.n_attn))
                 .filter_map(|id| u16::try_from(id).ok())
@@ -8305,7 +8330,7 @@ fn hybrid_manifest_geometry(
                     header.head_dim as usize,
                 ],
                 dtype: header.kv_type.as_str().to_string(),
-                quantization: hybrid_quantization_label(header.kv_type.as_u8()),
+                quantization: hybrid_quantization_label(header.kv_type.as_u8(), recurrent_quant),
                 position_contract: hybrid_position_contract(
                     &header.position_contract,
                     n_pos,
@@ -8315,6 +8340,7 @@ fn hybrid_manifest_geometry(
         }
         HybridFamily::Qwen4 => {
             let decoded = crate::qwen4_state_page::Qwen4StatePage::decode(page_bytes)?;
+            let recurrent_quant = decoded.recurrent_quant()?;
             let header = &decoded.header;
             let mut layer_set: Vec<u16> = decoded
                 .layers
@@ -8330,7 +8356,7 @@ fn hybrid_manifest_geometry(
                     header.head_dim as usize,
                 ],
                 dtype: header.kv_type.as_str().to_string(),
-                quantization: hybrid_quantization_label(header.kv_type.as_u8()),
+                quantization: hybrid_quantization_label(header.kv_type.as_u8(), recurrent_quant),
                 position_contract: hybrid_position_contract(&[], n_pos, decoded.envelope.tmax),
             })
         }
@@ -8954,7 +8980,14 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             }
         }
 
-        let latent = page.bytes.clone();
+        let latent = if self.config.hybrid_disk_recurrent_quant == HybridRecurrentQuant::Fp32 {
+            page.bytes.clone()
+        } else {
+            crate::memory_page::compress_hybrid_page_for_disk(
+                &page.bytes,
+                self.config.hybrid_disk_recurrent_quant,
+            )?
+        };
         let raw = packed.raw_bytes.clone();
         let lat_sha = hex_encode(&sha256_bytes(&latent));
         let page_ref = format!("hs_{}_{}", family.as_str(), &lat_sha[..32]);

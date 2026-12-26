@@ -1,12 +1,17 @@
-//! Cascade 3 `CHSP` v1 self-describing hybrid-state page codec.
+//! Cascade 3 `CHSP` v1 / v2 self-describing hybrid-state page codec.
+//!
+//! `v1` stores all recurrent state in FP32. `v2` applies disk-only quantization (`Int8Group32`
+//! or `Bf16`) to the large Mamba-2 `ssm_state` matrices while keeping `conv_state`, attention
+//! KV, and `last_hidden` exact, restoring `ssm_state` back to FP32 once on decode.
 //!
 //! Header order and payload order follow the recorded wire format exactly. Every length is
 //! checked before a copy; no untrusted byte can panic this module.
 
 use crate::error::{MindfallError, Result};
 use crate::hybrid_state_page::{
-    checked_byte_len, detect_hybrid_family, push_f32_slice, split_header_payload, HybridEnvelope,
-    HybridFamily, HybridReader, HYBRID_ENVELOPE_BYTES, MAX_HYBRID_PAGE_BYTES,
+    checked_byte_len, detect_hybrid_family, push_f32_slice, push_recurrent_state,
+    split_header_payload, HybridEnvelope, HybridFamily, HybridReader, HybridRecurrentQuant,
+    HYBRID_ENVELOPE_BYTES, MAX_HYBRID_PAGE_BYTES,
 };
 
 /// `kv_type` 0: FP16 attention KV.
@@ -262,7 +267,7 @@ pub struct CascadeAttnLayer {
     pub v_bytes: Vec<u8>,
 }
 
-/// A complete, validated `CHSP` v1 page.
+/// A complete, validated `CHSP` v1/v2 page (always materialized with FP32 recurrent state).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CascadeStatePage {
     pub envelope: HybridEnvelope,
@@ -273,6 +278,11 @@ pub struct CascadeStatePage {
 }
 
 impl CascadeStatePage {
+    /// Recurrent-state disk layout recorded in this page's envelope.
+    pub fn recurrent_quant(&self) -> Result<HybridRecurrentQuant> {
+        self.envelope.recurrent_quant()
+    }
+
     /// Validate every cross-field invariant of this page.
     pub fn validate(&self) -> Result<()> {
         self.envelope.validate()?;
@@ -332,15 +342,22 @@ impl CascadeStatePage {
         Ok(())
     }
 
-    /// Serialize this page; round-trips bit-identically through `decode`.
+    /// Serialize this page as `CHSP` v1 (FP32 recurrent state); round-trips bit-identically
+    /// through `decode`.
     pub fn encode(&self) -> Result<Vec<u8>> {
+        self.encode_with_quant(HybridRecurrentQuant::Fp32)
+    }
+
+    /// Serialize this page as `CHSP` v1 (`Fp32`) or `CHSP` v2 (`Int8Group32` / `Bf16`),
+    /// quantizing ONLY the Mamba-2 `ssm_state` matrices on disk.
+    pub fn encode_with_quant(&self, quant: HybridRecurrentQuant) -> Result<Vec<u8>> {
         self.validate()?;
         let mut family_header = Vec::new();
         self.header.encode_into(&mut family_header)?;
         let mut payload = Vec::new();
         for layer in &self.mamba_layers {
             push_f32_slice(&mut payload, &layer.conv_state, "CHSP conv state")?;
-            push_f32_slice(&mut payload, &layer.ssm_state, "CHSP SSM state")?;
+            push_recurrent_state(&mut payload, &layer.ssm_state, quant, "CHSP SSM state")?;
         }
         for layer in &self.attn_layers {
             payload.extend_from_slice(&layer.k_bytes);
@@ -359,10 +376,51 @@ impl CascadeStatePage {
                 "CHSP page {total} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling"
             )));
         }
+        // Validate BOTH wire size AND expanded FP32 v1 ceiling so no v2 page can ever act as a
+        // decompression bomb exceeding MAX_HYBRID_PAGE_BYTES when restored to FP32 on load.
+        let conv_el = self.header.conv_elements()?;
+        let ssm_el = self.header.ssm_elements()?;
+        let expanded_mamba_layer = checked_byte_len(
+            &[
+                (conv_el as u64).checked_add(ssm_el as u64).ok_or_else(|| {
+                    MindfallError::Validation("CHSP expanded mamba element count overflow".into())
+                })?,
+                4,
+            ],
+            "CHSP expanded FP32 mamba layer",
+        )?;
+        let expanded_total = header_bytes
+            .checked_add(checked_byte_len(
+                &[self.header.n_mamba as u64, expanded_mamba_layer as u64],
+                "CHSP expanded FP32 mamba bytes",
+            )?)
+            .and_then(|v| {
+                let attn = checked_byte_len(
+                    &[
+                        self.header.n_attn as u64,
+                        2,
+                        self.header.attn_tensor_bytes(self.envelope.n_pos).ok()? as u64,
+                    ],
+                    "CHSP expanded attn bytes",
+                )
+                .ok()?;
+                v.checked_add(attn)
+            })
+            .and_then(|v| {
+                v.checked_add(
+                    checked_byte_len(&[self.header.hidden as u64, 4], "CHSP last_hidden").ok()?,
+                )
+            })
+            .ok_or_else(|| MindfallError::Validation("CHSP expanded FP32 size overflow".into()))?;
+        if expanded_total > MAX_HYBRID_PAGE_BYTES {
+            return Err(MindfallError::Validation(format!(
+                "CHSP expanded FP32 size {expanded_total} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling"
+            )));
+        }
         let mut env = self.envelope;
         env.magic = crate::hybrid_state_page::CHSP_MAGIC;
-        env.version = crate::hybrid_state_page::HYBRID_STATE_PAGE_VERSION;
-        env.flags = 0;
+        env.version = quant.wire_version();
+        env.flags = quant.wire_flags();
         env.header_bytes = header_bytes as u32;
         env.payload_bytes = payload.len() as u32;
 
@@ -373,7 +431,8 @@ impl CascadeStatePage {
         Ok(out)
     }
 
-    /// Decode and validate a `CHSP` v1 page; any foreign magic fails closed.
+    /// Decode and validate a `CHSP` v1 or v2 page, restoring any v2 quantized `ssm_state` back
+    /// to FP32 once on load. Any foreign magic fails closed.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let family = detect_hybrid_family(bytes)?;
         if family != HybridFamily::Cascade {
@@ -383,23 +442,20 @@ impl CascadeStatePage {
             )));
         }
         let envelope = HybridEnvelope::decode(bytes)?;
+        let recurrent_quant = envelope.recurrent_quant()?;
         let (header_bytes, payload_bytes) = split_header_payload(bytes, &envelope)?;
         let header = CascadeHeader::decode(header_bytes)?;
 
         let conv_el = header.conv_elements()?;
         let ssm_el = header.ssm_elements()?;
         let tensor_bytes = header.attn_tensor_bytes(envelope.n_pos)?;
-        // P1-11: Validate exact aggregate payload size BEFORE allocating layer vectors so a
-        // crafted header declaring huge `n_mamba`/`n_attn` can never trigger an OOM panic.
-        let mamba_layer_bytes = checked_byte_len(
-            &[
-                (conv_el as u64).checked_add(ssm_el as u64).ok_or_else(|| {
-                    MindfallError::Validation("CHSP mamba layer element count overflow".into())
-                })?,
-                4,
-            ],
-            "CHSP mamba layer bytes",
-        )?;
+        // P1-11 + decompression-bomb guard: validate exact wire payload size AND expanded FP32 v1
+        // ceiling BEFORE allocating layer vectors so a crafted v2 page can never OOM on restore.
+        let conv_bytes = checked_byte_len(&[conv_el as u64, 4], "CHSP conv bytes")?;
+        let ssm_bytes = recurrent_quant.encoded_byte_len(ssm_el, "CHSP SSM state bytes")?;
+        let mamba_layer_bytes = conv_bytes
+            .checked_add(ssm_bytes)
+            .ok_or_else(|| MindfallError::Validation("CHSP mamba layer byte overflow".into()))?;
         let total_mamba_bytes = checked_byte_len(
             &[header.n_mamba as u64, mamba_layer_bytes as u64],
             "CHSP total mamba payload bytes",
@@ -420,6 +476,28 @@ impl CascadeStatePage {
                 payload_bytes.len()
             )));
         }
+        let expanded_mamba_layer = checked_byte_len(
+            &[
+                (conv_el as u64).checked_add(ssm_el as u64).ok_or_else(|| {
+                    MindfallError::Validation("CHSP expanded mamba element count overflow".into())
+                })?,
+                4,
+            ],
+            "CHSP expanded FP32 mamba layer",
+        )?;
+        let expanded_total = (envelope.header_bytes as usize)
+            .checked_add(checked_byte_len(
+                &[header.n_mamba as u64, expanded_mamba_layer as u64],
+                "CHSP expanded FP32 mamba payload",
+            )?)
+            .and_then(|v| v.checked_add(total_attn_bytes))
+            .and_then(|v| v.checked_add(last_hidden_bytes))
+            .ok_or_else(|| MindfallError::Validation("CHSP expanded FP32 size overflow".into()))?;
+        if expanded_total > MAX_HYBRID_PAGE_BYTES {
+            return Err(MindfallError::Validation(format!(
+                "CHSP expanded FP32 size {expanded_total} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling"
+            )));
+        }
         let mut r = HybridReader::new(payload_bytes);
         let mut mamba_layers = Vec::new();
         mamba_layers
@@ -429,7 +507,11 @@ impl CascadeStatePage {
             })?;
         for idx in 0..header.n_mamba {
             let conv_state = r.f32_vec(conv_el, &format!("CHSP mamba layer {idx} conv"))?;
-            let ssm_state = r.f32_vec(ssm_el, &format!("CHSP mamba layer {idx} ssm"))?;
+            let ssm_state = r.recurrent_state_vec(
+                ssm_el,
+                recurrent_quant,
+                &format!("CHSP mamba layer {idx} ssm"),
+            )?;
             mamba_layers.push(CascadeMambaLayer {
                 conv_state,
                 ssm_state,
@@ -639,5 +721,154 @@ mod tests {
             "crafted CHSP header declaring 100k layers in 64B payload must fail closed",
         );
         assert!(err.to_string().contains("payload length"), "{err}");
+    }
+
+    #[test]
+    fn cascade_state_page_v2_round_trips_accurately_and_keeps_non_ssm_exact() {
+        let mut h = header(CascadeKvType::Q8_0, 128);
+        h.n_mamba = 4;
+        h.ssm_n_heads = 4;
+        h.ssm_head_dim = 8;
+        h.ssm_state_size = 32; // 1024 FP32 elems/layer (multiple of 32)
+        let conv_el = h.conv_elements().expect("conv");
+        let ssm_el = h.ssm_elements().expect("ssm");
+        let tensor = h.attn_tensor_bytes(8).expect("attn");
+        let p = CascadeStatePage {
+            envelope: HybridEnvelope::new(HybridFamily::Cascade, 8, 64, fp(1), fp(2), fp(3), fp(4)),
+            mamba_layers: (0..h.n_mamba)
+                .map(|i| CascadeMambaLayer {
+                    conv_state: (0..conv_el).map(|v| (v as f32) * 0.25 + i as f32).collect(),
+                    ssm_state: (0..ssm_el)
+                        .map(|v| (((v as f32) * 0.037).sin() * 1.5) + (i as f32) * 0.1)
+                        .collect(),
+                })
+                .collect(),
+            attn_layers: vec![CascadeAttnLayer {
+                k_bytes: vec![0x33; tensor],
+                v_bytes: vec![0x44; tensor],
+            }],
+            last_hidden: (0..h.hidden).map(|v| (v as f32) * -0.125).collect(),
+            header: h,
+        };
+        let v1_bytes = p.encode().expect("encode v1");
+        assert_eq!(
+            CascadeStatePage::decode(&v1_bytes)
+                .expect("v1")
+                .encode()
+                .unwrap(),
+            v1_bytes
+        );
+
+        for quant in [
+            HybridRecurrentQuant::Int8Group32,
+            HybridRecurrentQuant::Bf16,
+        ] {
+            let v2_bytes = p.encode_with_quant(quant).expect("encode v2");
+            assert!(
+                v2_bytes.len() < v1_bytes.len(),
+                "{quant:?} v2 ({}) must shrink vs v1 ({})",
+                v2_bytes.len(),
+                v1_bytes.len()
+            );
+            let dec = CascadeStatePage::decode(&v2_bytes).expect("decode v2");
+            assert_eq!(dec.envelope.version, 2);
+            assert_eq!(dec.recurrent_quant().unwrap(), quant);
+            // Non-SSM tensors must be bit-identical!
+            assert_eq!(dec.header, p.header);
+            assert_eq!(dec.attn_layers, p.attn_layers);
+            assert_eq!(dec.last_hidden, p.last_hidden);
+            for (orig, got) in p.mamba_layers.iter().zip(dec.mamba_layers.iter()) {
+                assert_eq!(got.conv_state, orig.conv_state);
+                let dot: f64 = orig
+                    .ssm_state
+                    .iter()
+                    .zip(got.ssm_state.iter())
+                    .map(|(&a, &b)| (a as f64) * (b as f64))
+                    .sum();
+                let na: f64 = orig
+                    .ssm_state
+                    .iter()
+                    .map(|&a| (a as f64).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                let nb: f64 = got
+                    .ssm_state
+                    .iter()
+                    .map(|&b| (b as f64).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                assert!(dot / (na * nb) > 0.9999);
+            }
+            // Restoring v2 -> v1 produces valid FP32 v1 wire bytes!
+            let restored_v1 = dec.encode().expect("re-encode v1");
+            assert_eq!(restored_v1.len(), v1_bytes.len());
+            let dec_restored = CascadeStatePage::decode(&restored_v1).expect("decode restored v1");
+            assert_eq!(dec_restored.envelope.version, 1);
+            assert_eq!(dec_restored.mamba_layers, dec.mamba_layers);
+        }
+
+        // Exact production Cascade-3-30B compression ratio check (23 Mamba + 6 Attn Q8_0):
+        // 37 tok -> 50.06 MB -> 14.64 MB (3.42x); 2048 tok -> 56.63 MB -> 21.20 MB (2.67x).
+        let prod = CascadeHeader {
+            hidden: 2688,
+            n_mamba: 23,
+            n_attn: 6,
+            n_heads: 32,
+            n_kv_heads: 2,
+            head_dim: 128,
+            rope_dim: 0,
+            ssm_conv_kernel: 4,
+            ssm_inner_size: 4096,
+            ssm_n_groups: 8,
+            ssm_state_size: 128,
+            ssm_n_heads: 64,
+            ssm_head_dim: 64,
+            kv_type: CascadeKvType::Q8_0,
+            last_hidden_valid: 1,
+            position_contract: b"engine_nope".to_vec(),
+            layer_pattern: vec![b'M'; 23],
+        };
+        let hdr_bytes = HYBRID_ENVELOPE_BYTES + prod.encoded_len().unwrap();
+        let conv_b = prod.conv_elements().unwrap() * 4;
+        let ssm_el = prod.ssm_elements().unwrap();
+        let ssm_v1 = HybridRecurrentQuant::Fp32
+            .encoded_byte_len(ssm_el, "v1")
+            .unwrap();
+        let ssm_v2 = HybridRecurrentQuant::Int8Group32
+            .encoded_byte_len(ssm_el, "v2")
+            .unwrap();
+        let lh_b = prod.hidden as usize * 4;
+        for (n_pos, min_ratio, max_ratio) in [(37u32, 3.40f64, 3.44f64), (2048, 2.65, 2.70)] {
+            let attn_b = prod.n_attn as usize * 2 * prod.attn_tensor_bytes(n_pos).unwrap();
+            let tot_v1 = hdr_bytes + prod.n_mamba as usize * (conv_b + ssm_v1) + attn_b + lh_b;
+            let tot_v2 = hdr_bytes + prod.n_mamba as usize * (conv_b + ssm_v2) + attn_b + lh_b;
+            let ratio = tot_v1 as f64 / tot_v2 as f64;
+            assert!(
+                (min_ratio..=max_ratio).contains(&ratio),
+                "Cascade-3-30B CHSP v2 @ n_pos={n_pos}: v1={tot_v1} v2={tot_v2} ratio={ratio:.3}x"
+            );
+        }
+    }
+
+    #[test]
+    fn cascade_state_page_v2_rejects_corrupt_scale_and_truncation() {
+        let p = page(CascadeKvType::F16, 64, 4);
+        let bytes = p
+            .encode_with_quant(HybridRecurrentQuant::Int8Group32)
+            .expect("encode v2");
+        assert!(CascadeStatePage::decode(&bytes[..bytes.len() - 1]).is_err());
+
+        // Corrupt first Mamba layer's SSM FP16 scale to NaN (0x7E00) -> must fail closed.
+        let env = HybridEnvelope::decode(&bytes).unwrap();
+        let conv_bytes = p.header.conv_elements().unwrap() * 4;
+        let ssm_off = env.header_bytes as usize + conv_bytes;
+        let mut bad = bytes.clone();
+        bad[ssm_off..ssm_off + 2].copy_from_slice(&0x7E00u16.to_le_bytes());
+        assert!(CascadeStatePage::decode(&bad).is_err());
+
+        // Corrupt first quantized i8 byte to -128 (0x80) -> must fail closed.
+        let mut bad_q = bytes.clone();
+        bad_q[ssm_off + 2] = 0x80;
+        assert!(CascadeStatePage::decode(&bad_q).is_err());
     }
 }

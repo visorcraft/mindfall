@@ -73,7 +73,14 @@ PARITY_MIN_PREFIX_LEN = 512
 PARITY_MIN_COSINE = 0.995
 PARITY_SLOTS: Tuple[str, ...] = ('fresh', 'reused')
 HYBRID_ENVELOPE_BYTES = 152
-HYBRID_STATE_PAGE_VERSION = 1
+HYBRID_STATE_PAGE_VERSION_V1 = 1
+HYBRID_STATE_PAGE_VERSION_V2 = 2
+HYBRID_STATE_PAGE_VERSION = HYBRID_STATE_PAGE_VERSION_V1
+HYBRID_FLAG_ENABLE_THINKING = 0x0001
+HYBRID_FLAG_RECURRENT_QUANT_MASK = 0x000E
+HYBRID_FLAG_RECURRENT_QUANT_INT8_G32 = 0x0002
+HYBRID_FLAG_RECURRENT_QUANT_BF16 = 0x0004
+HYBRID_RECURRENT_GROUP_SIZE = 32
 QWEN4_DEFAULT_IDX_TOP_K = 2048
 QWEN4_DEFAULT_KPOOL = 4
 _LOCKED_SYMBOL_TOKEN_RE = re.compile(
@@ -117,6 +124,222 @@ class AblationConfigError(HybridStateEvalError):
 
 class FixtureError(HybridStateEvalError):
     """A fixture file is missing, malformed, or inconsistent."""
+
+
+def _pack_f32_checked(val: float) -> bytes:
+    """Pack one finite Python float into IEEE-754 FP32, converting OverflowError -> ValueError."""
+    fv = float(val)
+    if not math.isfinite(fv):
+        raise ValueError(f'non-finite FP32 value: {val!r}')
+    try:
+        raw = struct.pack('<f', fv)
+    except OverflowError as exc:
+        raise ValueError(f'FP32 value overflowed finite range: {val!r}') from exc
+    unpacked = struct.unpack('<f', raw)[0]
+    if not math.isfinite(unpacked):
+        raise ValueError(f'FP32 value overflowed to non-finite: {val!r}')
+    return raw
+
+
+def _f32_to_bf16_u16(val: float) -> int:
+    """Exact IEEE-754 FP32 -> BF16 round-to-nearest-even matching Rust `f32_to_bf16`."""
+    u = struct.unpack('<I', _pack_f32_checked(val))[0]
+    rounding_bias = (0x7FFF + ((u >> 16) & 1)) & 0xFFFFFFFF
+    bits = ((u + rounding_bias) >> 16) & 0xFFFF
+    if (bits & 0x7F80) == 0x7F80:
+        raise ValueError(f'BF16 value overflowed to non-finite (value={val!r})')
+    return bits
+
+
+def _bf16_u16_to_f32(bits: int) -> float:
+    val = struct.unpack('<f', struct.pack('<I', (int(bits) & 0xFFFF) << 16))[0]
+    if not math.isfinite(val):
+        raise ValueError(f'non-finite BF16 value 0x{int(bits) & 0xFFFF:04x}')
+    return float(val)
+
+
+def _f32_to_f16_u16(val: float) -> int:
+    """Exact IEEE-754 FP32 -> binary16 RNE matching Rust `f32_to_f16`."""
+    bits = struct.unpack('<I', struct.pack('<f', float(val)))[0]
+    sign = ((bits >> 31) & 1) << 15
+    exp = (bits >> 23) & 0xFF
+    frac = bits & 0x007FFFFF
+    if exp == 0xFF:
+        return sign | (0x7E00 if frac != 0 else 0x7C00)
+    unb = exp - 127 + 15
+    if unb >= 0x1F:
+        return sign | 0x7C00
+    if unb <= 0:
+        if unb < -10:
+            return sign
+        mant = frac | 0x00800000
+        shift = 14 - unb
+        half_lsb = 1 << (shift - 1)
+        rem_mask = (1 << shift) - 1
+        out = mant >> shift
+        rem = mant & rem_mask
+        if rem > half_lsb or (rem == half_lsb and (out & 1) == 1):
+            out += 1
+        return sign | (out & 0xFFFF)
+    h_exp = unb
+    h_frac = frac >> 13
+    rem = frac & 0x1FFF
+    if rem > 0x1000 or (rem == 0x1000 and (h_frac & 1) == 1):
+        h_frac += 1
+        if h_frac == 0x0400:
+            h_frac = 0
+            h_exp += 1
+            if h_exp >= 0x1F:
+                return sign | 0x7C00
+    return sign | (h_exp << 10) | h_frac
+
+
+def _f16_u16_to_f32(h: int) -> float:
+    return float(struct.unpack('<e', struct.pack('<H', int(h) & 0xFFFF))[0])
+
+
+def _round_ties_even_i8(val: float) -> int:
+    # Python 3 built-in round() uses round-half-to-even; clamp to [-127, 127].
+    r = int(round(val))
+    if r < -127:
+        return -127
+    if r > 127:
+        return 127
+    return r
+
+
+def resolve_hybrid_envelope_quant(version: int, flags: int) -> str:
+    """Validate `(version, flags)` matching Rust `HybridEnvelope::recurrent_quant`."""
+    if flags & HYBRID_FLAG_ENABLE_THINKING:
+        raise ContractError(
+            f'hybrid-state page flags bit 0 (enable_thinking) must be 0, got 0x{flags:04x}'
+        )
+    if version == HYBRID_STATE_PAGE_VERSION_V1:
+        if flags != 0:
+            raise ContractError(
+                f'hybrid-state page envelope flags must be 0 (thinking-off + reserved=0), got 0x{flags:04x}'
+            )
+        return 'fp32'
+    if version == HYBRID_STATE_PAGE_VERSION_V2:
+        if flags & ~(HYBRID_FLAG_ENABLE_THINKING | HYBRID_FLAG_RECURRENT_QUANT_MASK):
+            raise ContractError(
+                f'hybrid-state v2 page reserved flag bits must be zero, got 0x{flags:04x}'
+            )
+        qbits = flags & HYBRID_FLAG_RECURRENT_QUANT_MASK
+        if qbits == HYBRID_FLAG_RECURRENT_QUANT_INT8_G32:
+            return 'int8_g32'
+        if qbits == HYBRID_FLAG_RECURRENT_QUANT_BF16:
+            return 'bf16'
+        raise ContractError(
+            f'hybrid-state v2 page requires a valid recurrent quantization flag, got 0x{flags:04x}'
+        )
+    raise ContractError(
+        f'unsupported hybrid-state page version {version} (expected 1 or 2)'
+    )
+
+
+def quantize_recurrent_state_bytes(values: Sequence[float], quant: str = 'int8_g32') -> bytes:
+    """Disk-only recurrent-state encoder matching Rust `push_recurrent_state` bit-for-bit."""
+    qmode = str(quant).strip().lower()
+    if qmode == 'fp32':
+        out = bytearray(len(values) * 4)
+        for idx, v in enumerate(values):
+            out[idx * 4 : (idx + 1) * 4] = _pack_f32_checked(v)
+        return bytes(out)
+    if qmode == 'bf16':
+        out = bytearray(len(values) * 2)
+        for idx, v in enumerate(values):
+            struct.pack_into('<H', out, idx * 2, _f32_to_bf16_u16(v))
+        return bytes(out)
+    if qmode != 'int8_g32':
+        raise ValueError(f'unsupported recurrent quant {quant!r}')
+
+    out = bytearray()
+    n = len(values)
+    for start in range(0, n, HYBRID_RECURRENT_GROUP_SIZE):
+        chunk = [
+            struct.unpack('<f', _pack_f32_checked(x))[0]
+            for x in values[start : start + HYBRID_RECURRENT_GROUP_SIZE]
+        ]
+        amax = 0.0
+        for x in chunk:
+            if not math.isfinite(x):
+                raise ValueError('recurrent state contains non-finite FP32 value')
+            ax = abs(x)
+            if ax > amax:
+                amax = ax
+        if amax == 0.0:
+            out.extend(b'\x00\x00')
+            out.extend(b'\x00' * len(chunk))
+            continue
+        raw_scale = struct.unpack('<f', struct.pack('<f', amax / 127.0))[0]
+        s_bits = _f32_to_f16_u16(raw_scale)
+        s_eff = _f16_u16_to_f32(s_bits)
+        if not math.isfinite(s_eff):
+            raise ValueError(f'Int8Group32 scale overflowed FP16 (amax={amax})')
+        if s_eff == 0.0:
+            s_bits = 0x0001
+            s_eff = _f16_u16_to_f32(s_bits)
+        qs = [_round_ties_even_i8(struct.unpack('<f', struct.pack('<f', x / s_eff))[0]) for x in chunk]
+        if not any(q != 0 for q in qs):
+            out.extend(b'\x00\x00')
+            out.extend(b'\x00' * len(chunk))
+        else:
+            out.extend(struct.pack('<H', s_bits))
+            out.extend(bytes(q & 0xFF for q in qs))
+    return bytes(out)
+
+
+def dequantize_recurrent_state_bytes(raw: bytes, n_elements: int, quant: str = 'int8_g32') -> List[float]:
+    """Restore disk-quantized recurrent state back to FP32 once on load (matching Rust bit-for-bit)."""
+    qmode = str(quant).strip().lower()
+    n = int(n_elements)
+    if n < 0:
+        raise ValueError(f'n_elements must be >= 0 (got {n})')
+    if qmode == 'fp32':
+        if len(raw) != n * 4:
+            raise ValueError(f'fp32 recurrent length {len(raw)} != {n * 4}')
+        vals = list(struct.unpack(f'<{n}f', raw))
+        for v in vals:
+            if not math.isfinite(v):
+                raise ValueError('fp32 recurrent state contains non-finite value')
+        return vals
+    if qmode == 'bf16':
+        if len(raw) != n * 2:
+            raise ValueError(f'bf16 recurrent length {len(raw)} != {n * 2}')
+        return [_bf16_u16_to_f32(struct.unpack_from('<H', raw, i * 2)[0]) for i in range(n)]
+    if qmode != 'int8_g32':
+        raise ValueError(f'unsupported recurrent quant {quant!r}')
+
+    n_groups = (n + HYBRID_RECURRENT_GROUP_SIZE - 1) // HYBRID_RECURRENT_GROUP_SIZE
+    expected = n_groups * 2 + n
+    if len(raw) != expected:
+        raise ValueError(f'int8_g32 recurrent length {len(raw)} != {expected}')
+    out: List[float] = []
+    pos = 0
+    rem = n
+    while rem > 0:
+        glen = min(rem, HYBRID_RECURRENT_GROUP_SIZE)
+        s_bits = struct.unpack_from('<H', raw, pos)[0]
+        pos += 2
+        if s_bits & 0x8000:
+            raise ValueError(f'negative FP16 scale 0x{s_bits:04x}')
+        if (s_bits & 0x7C00) == 0x7C00:
+            raise ValueError(f'non-finite FP16 scale 0x{s_bits:04x}')
+        scale = _f16_u16_to_f32(s_bits)
+        for b in raw[pos : pos + glen]:
+            q = b - 256 if b >= 128 else b
+            if q == -128:
+                raise ValueError('non-canonical quantized value -128')
+            if s_bits == 0 and q != 0:
+                raise ValueError(f'zero scale with non-zero quantized element {q}')
+            v = struct.unpack('<f', struct.pack('<f', float(q) * scale))[0]
+            if not math.isfinite(v):
+                raise ValueError('decoded non-finite FP32 value')
+            out.append(v)
+        pos += glen
+        rem -= glen
+    return out
 
 
 def sha256_hex(text: str) -> str:
@@ -1672,14 +1895,7 @@ class TriPiHttpBackend:
             raise ContractError(
                 f'hybrid page envelope magic {magic!r} != expected {expected_magic!r}'
             )
-        if version != HYBRID_STATE_PAGE_VERSION:
-            raise ContractError(
-                f'unsupported hybrid-state page version {version} (expected {HYBRID_STATE_PAGE_VERSION})'
-            )
-        if flags != 0:
-            raise ContractError(
-                f'hybrid-state page envelope flags must be 0 (thinking-off + reserved=0), got 0x{flags:04x}'
-            )
+        recurrent_quant = resolve_hybrid_envelope_quant(int(version), int(flags))
         if header_bytes < HYBRID_ENVELOPE_BYTES:
             raise ContractError(
                 f'hybrid-state header_bytes {header_bytes} < {HYBRID_ENVELOPE_BYTES}'
@@ -1716,6 +1932,8 @@ class TriPiHttpBackend:
                         f'hybrid-state envelope {label}={env_bytes.hex()!r} != contract {c_clean!r}'
                     )
         return {
+            'version': int(version),
+            'recurrent_quant': recurrent_quant,
             'header_bytes': int(header_bytes),
             'payload_bytes': int(payload_bytes),
             'n_pos': int(n_pos),
