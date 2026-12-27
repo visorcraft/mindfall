@@ -230,6 +230,14 @@ ALL_PAIR_KINDS: Tuple[str, ...] = (
     "correct_retention",
 )
 
+EXTRA_NEARMISS_PROSE_SOURCES: Tuple[str, ...] = (
+    "nearmiss_pos_twin",
+    "nearmiss_abs_twin",
+    "squad2_prose_qa",
+    "squad2_nearmiss_abs",
+)
+NEARMISS_ABSTAIN_SOURCES: Set[str] = {"nearmiss_abs_twin", "squad2_nearmiss_abs"}
+
 
 def parse_allowed_pair_kinds(spec: str) -> Set[str]:
     raw = str(spec or "").strip().lower()
@@ -557,99 +565,175 @@ def select_boundary_mining_examples(
     mine_examples: int,
     max_gold_words: int = 24,
     prefer_concise_sft: bool = True,
+    extra_sft_quota_fraction: float = 0.0,
     rng: Optional[random.Random] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Filter and prioritize short-QA canonicalized SFT + abstention rows with per-source
     stratified quotas (`P0-4`) so verbose Tier-0 `v4_sft` rows NEVER starve concise
     `synthetic_temporal_multisession` or `multidoc_conflict` positives to 0!
+
+    When `extra_sft_quota_fraction > 0.0` (`#1076` Batch 8), reserves that exact fraction of
+    `mine_examples` for `--extra-sft-jsonl` (and `EXTRA_NEARMISS_PROSE_SOURCES`) rows —
+    preserving their proportional positive vs near-miss abstention mix across buckets so
+    short-entity prose-QA & high-overlap near-miss abstentions are never drowned out by
+    technical/code `v4_sft` buckets.
     """
+    extra_frac = float(extra_sft_quota_fraction)
+    if not math.isfinite(extra_frac) or extra_frac < 0.0 or extra_frac > 1.0:
+        raise ValueError(
+            f"extra_sft_quota_fraction must be in [0.0, 1.0] (got {extra_sft_quota_fraction!r})"
+        )
     r = rng if rng is not None else random.Random(42)
-    pos_t0_sft_by_b: Dict[str, List[Dict[str, Any]]] = {}
-    pos_t0_cf_by_b: Dict[str, List[Dict[str, Any]]] = {}
-    pos_t1_by_b: Dict[str, List[Dict[str, Any]]] = {}
-    abs_by_b: Dict[str, List[Dict[str, Any]]] = {}
-    n_t0_sft = 0
-    n_t0_cf = 0
-    n_t0_abs = 0
-    n_t1 = 0
-    skipped = 0
+    extra_src_set = set(EXTRA_NEARMISS_PROSE_SOURCES)
 
-    for ex in examples:
-        raw_ans = str(ex.get("answer") or "").strip()
-        is_abs = bool(is_abstain_fn(ex))
-        if not is_eligible_boundary_mining_example(
-            raw_ans, is_abstain=is_abs, max_gold_words=max_gold_words
-        ):
-            skipped += 1
-            continue
-        ex_copy = dict(ex)
-        bkey = _example_source_bucket(ex_copy)
-        if is_abs:
-            abs_by_b.setdefault(bkey, []).append(ex_copy)
-            n_t0_abs += 1
-            continue
-        canon = canonicalize_gold_for_boundary(raw_ans)
-        ex_copy["answer"] = canon
-        if prefer_concise_sft and _matches_sft_concise_preamble(raw_ans):
-            pos_t0_sft_by_b.setdefault(bkey, []).append(ex_copy)
-            n_t0_sft += 1
-        elif prefer_concise_sft and canon != raw_ans:
-            pos_t0_cf_by_b.setdefault(bkey, []).append(ex_copy)
-            n_t0_cf += 1
-        else:
-            pos_t1_by_b.setdefault(bkey, []).append(ex_copy)
-            n_t1 += 1
+    def _partition_pool(
+        pool_rows: Sequence[Dict[str, Any]],
+    ) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str, List[Dict[str, Any]]], int, int, int, int, int]:
+        pos_t0_sft_by_b: Dict[str, List[Dict[str, Any]]] = {}
+        pos_t0_cf_by_b: Dict[str, List[Dict[str, Any]]] = {}
+        pos_t1_by_b: Dict[str, List[Dict[str, Any]]] = {}
+        abs_by_b: Dict[str, List[Dict[str, Any]]] = {}
+        n_t0_sft = 0
+        n_t0_cf = 0
+        n_t0_abs = 0
+        n_t1 = 0
+        skipped = 0
+        for ex in pool_rows:
+            raw_ans = str(ex.get("answer") or "").strip()
+            is_abs = bool(is_abstain_fn(ex))
+            if not is_eligible_boundary_mining_example(
+                raw_ans, is_abstain=is_abs, max_gold_words=max_gold_words
+            ):
+                skipped += 1
+                continue
+            ex_copy = dict(ex)
+            bkey = _example_source_bucket(ex_copy)
+            if is_abs:
+                abs_by_b.setdefault(bkey, []).append(ex_copy)
+                n_t0_abs += 1
+                continue
+            canon = canonicalize_gold_for_boundary(raw_ans)
+            ex_copy["answer"] = canon
+            if prefer_concise_sft and _matches_sft_concise_preamble(raw_ans):
+                pos_t0_sft_by_b.setdefault(bkey, []).append(ex_copy)
+                n_t0_sft += 1
+            elif prefer_concise_sft and canon != raw_ans:
+                pos_t0_cf_by_b.setdefault(bkey, []).append(ex_copy)
+                n_t0_cf += 1
+            else:
+                pos_t1_by_b.setdefault(bkey, []).append(ex_copy)
+                n_t1 += 1
 
-    # Build per-source ordered positive pools (within each source, Tier-0 still leads when prefer_concise_sft=True!)
-    all_pos_buckets = sorted(set(pos_t0_sft_by_b) | set(pos_t0_cf_by_b) | set(pos_t1_by_b))
-    pos_ordered_by_b: Dict[str, List[Dict[str, Any]]] = {}
-    for bkey in all_pos_buckets:
-        t0s = list(pos_t0_sft_by_b.get(bkey, ()))
-        t0c = list(pos_t0_cf_by_b.get(bkey, ()))
-        t1 = list(pos_t1_by_b.get(bkey, ()))
-        r.shuffle(t0s)
-        r.shuffle(t0c)
-        r.shuffle(t1)
+        all_pos_buckets = sorted(set(pos_t0_sft_by_b) | set(pos_t0_cf_by_b) | set(pos_t1_by_b))
+        pos_ordered_by_b: Dict[str, List[Dict[str, Any]]] = {}
+        for bkey in all_pos_buckets:
+            t0s = list(pos_t0_sft_by_b.get(bkey, ()))
+            t0c = list(pos_t0_cf_by_b.get(bkey, ()))
+            t1 = list(pos_t1_by_b.get(bkey, ()))
+            r.shuffle(t0s)
+            r.shuffle(t0c)
+            r.shuffle(t1)
+            if prefer_concise_sft:
+                pos_ordered_by_b[bkey] = t0s + t0c + t1
+            else:
+                comb = t0s + t0c + t1
+                r.shuffle(comb)
+                pos_ordered_by_b[bkey] = comb
+        for bkey in sorted(abs_by_b):
+            r.shuffle(abs_by_b[bkey])
+        return pos_ordered_by_b, abs_by_b, n_t0_sft, n_t0_cf, n_t0_abs, n_t1, skipped
+
+    def _select_from_partition(
+        pos_by_b: Mapping[str, List[Dict[str, Any]]],
+        abs_by_b: Mapping[str, List[Dict[str, Any]]],
+        lim: int,
+        *,
+        proportional_abs: bool = False,
+    ) -> List[Dict[str, Any]]:
+        total_p = sum(len(v) for v in pos_by_b.values())
+        total_a = sum(len(v) for v in abs_by_b.values())
+        if lim <= 0 or (total_p + total_a) == 0:
+            return []
         if prefer_concise_sft:
-            pos_ordered_by_b[bkey] = t0s + t0c + t1
-        else:
-            comb = t0s + t0c + t1
-            r.shuffle(comb)
-            pos_ordered_by_b[bkey] = comb
-    for bkey in sorted(abs_by_b):
-        r.shuffle(abs_by_b[bkey])
+            if total_a > 0:
+                if proportional_abs and total_p > 0:
+                    abs_q = min(total_a, max(1, int(round(lim * float(total_a) / float(total_p + total_a)))))
+                else:
+                    abs_q = min(total_a, max(1, lim // 5))
+            else:
+                abs_q = 0
+            pos_q = max(0, lim - abs_q)
+            sel_p = _stratified_round_robin_take(pos_by_b, pos_q, r)
+            sel_a = _stratified_round_robin_take(abs_by_b, abs_q, r)
+            sel = sel_p + sel_a
+            if len(sel) < lim:
+                used_ids = {id(x) for x in sel}
+                rem_p = {bk: [x for x in lst if id(x) not in used_ids] for bk, lst in pos_by_b.items()}
+                sel.extend(_stratified_round_robin_take(rem_p, lim - len(sel), r))
+            if len(sel) < lim:
+                used_ids = {id(x) for x in sel}
+                rem_a = {bk: [x for x in lst if id(x) not in used_ids] for bk, lst in abs_by_b.items()}
+                sel.extend(_stratified_round_robin_take(rem_a, lim - len(sel), r))
+            return sel
+        comb_by_b: Dict[str, List[Dict[str, Any]]] = {}
+        for bkey in sorted(set(pos_by_b) | set(abs_by_b)):
+            lst = list(pos_by_b.get(bkey, ())) + list(abs_by_b.get(bkey, ()))
+            r.shuffle(lst)
+            comb_by_b[bkey] = lst
+        return _stratified_round_robin_take(comb_by_b, lim, r)
 
-    total_pos = sum(len(v) for v in pos_ordered_by_b.values())
-    total_abs = sum(len(v) for v in abs_by_b.values())
-    limit = int(mine_examples) if int(mine_examples) > 0 else (total_pos + total_abs)
+    def _is_extra_row(ex: Mapping[str, Any]) -> bool:
+        return bool(ex.get("_is_extra_sft")) or (str(ex.get("source") or "").strip() in extra_src_set)
 
-    if prefer_concise_sft:
-        abs_quota = min(total_abs, max(1, limit // 5)) if total_abs > 0 else 0
-        pos_quota = max(0, limit - abs_quota)
-        sel_pos = _stratified_round_robin_take(pos_ordered_by_b, pos_quota, r)
-        sel_abs = _stratified_round_robin_take(abs_by_b, abs_quota, r)
-        selected = sel_pos + sel_abs
-        if len(selected) < limit and total_abs > len(sel_abs):
-            # Backfill with remaining abstentions if positives ran short
-            used_abs_ids = {id(x) for x in sel_abs}
-            rem_abs_by_b = {
-                bk: [x for x in lst if id(x) not in used_abs_ids]
-                for bk, lst in abs_by_b.items()
-            }
-            selected.extend(_stratified_round_robin_take(rem_abs_by_b, limit - len(selected), r))
+    if extra_frac > 0.0:
+        extra_in = [ex for ex in examples if _is_extra_row(ex)]
+        base_in = [ex for ex in examples if not _is_extra_row(ex)]
+    else:
+        extra_in = []
+        base_in = list(examples)
+
+    if extra_frac > 0.0 and extra_in:
+        b_pos, b_abs, b_t0s, b_t0c, b_t0a, b_t1, b_sk = _partition_pool(base_in)
+        e_pos, e_abs, e_t0s, e_t0c, e_t0a, e_t1, e_sk = _partition_pool(extra_in)
+        n_t0_sft = b_t0s + e_t0s
+        n_t0_cf = b_t0c + e_t0c
+        n_t0_abs = b_t0a + e_t0a
+        n_t1 = b_t1 + e_t1
+        skipped = b_sk + e_sk
+        total_base = sum(len(v) for v in b_pos.values()) + sum(len(v) for v in b_abs.values())
+        total_extra = sum(len(v) for v in e_pos.values()) + sum(len(v) for v in e_abs.values())
+        total_elig = total_base + total_extra
+        limit = int(mine_examples) if int(mine_examples) > 0 else total_elig
+        extra_target = min(total_extra, max(1, int(round(limit * extra_frac)))) if (limit > 0 and total_extra > 0) else 0
+        base_target = max(0, limit - extra_target)
+        sel_extra = _select_from_partition(e_pos, e_abs, extra_target, proportional_abs=True)
+        sel_base = _select_from_partition(b_pos, b_abs, base_target, proportional_abs=False)
+        selected = sel_base + sel_extra
+        # Backfill cleanly if either pool ran short of its target.
+        if len(selected) < limit:
+            used_ids = {id(x) for x in selected}
+            rem_b_pos = {bk: [x for x in lst if id(x) not in used_ids] for bk, lst in b_pos.items()}
+            rem_b_abs = {bk: [x for x in lst if id(x) not in used_ids] for bk, lst in b_abs.items()}
+            selected.extend(_select_from_partition(rem_b_pos, rem_b_abs, limit - len(selected), proportional_abs=False))
+        if len(selected) < limit:
+            used_ids = {id(x) for x in selected}
+            rem_e_pos = {bk: [x for x in lst if id(x) not in used_ids] for bk, lst in e_pos.items()}
+            rem_e_abs = {bk: [x for x in lst if id(x) not in used_ids] for bk, lst in e_abs.items()}
+            selected.extend(_select_from_partition(rem_e_pos, rem_e_abs, limit - len(selected), proportional_abs=True))
         r.shuffle(selected)
     else:
-        combined_by_b: Dict[str, List[Dict[str, Any]]] = {}
-        for bkey in sorted(set(pos_ordered_by_b) | set(abs_by_b)):
-            lst = list(pos_ordered_by_b.get(bkey, ())) + list(abs_by_b.get(bkey, ()))
-            r.shuffle(lst)
-            combined_by_b[bkey] = lst
-        selected = _stratified_round_robin_take(combined_by_b, limit, r)
+        pos_ordered_by_b, abs_by_b, n_t0_sft, n_t0_cf, n_t0_abs, n_t1, skipped = _partition_pool(examples)
+        total_elig = sum(len(v) for v in pos_ordered_by_b.values()) + sum(len(v) for v in abs_by_b.values())
+        limit = int(mine_examples) if int(mine_examples) > 0 else total_elig
+        selected = _select_from_partition(pos_ordered_by_b, abs_by_b, limit, proportional_abs=False)
         r.shuffle(selected)
 
     sel_pos_by_source: Dict[str, int] = {}
     sel_abs_by_source: Dict[str, int] = {}
+    n_sel_extra = 0
     for ex in selected:
+        if _is_extra_row(ex):
+            n_sel_extra += 1
         bk = _example_source_bucket(ex)
         if bool(is_abstain_fn(ex)):
             sel_abs_by_source[bk] = sel_abs_by_source.get(bk, 0) + 1
@@ -658,6 +742,8 @@ def select_boundary_mining_examples(
 
     stats: Dict[str, Any] = {
         "selected": len(selected),
+        "selected_extra_sft": n_sel_extra,
+        "extra_sft_quota_fraction": extra_frac,
         "tier0_concise_qa": n_t0_sft,
         "tier0_cf_qa": n_t0_cf,
         "tier0_abstain": n_t0_abs,
@@ -789,7 +875,12 @@ DEFAULT_QUOTA_SLOT_WEIGHTS: Dict[str, int] = {
 
 
 def classify_quota_microbatch_slot(rec: Mapping[str, Any]) -> str:
-    """Assign a Phase B record to one of the 5 balanced-quota microbatch buckets (`#933`/`#934`)."""
+    """Assign a Phase B record to one of the 5 balanced-quota microbatch buckets (`#933`/`#934`).
+
+    High-overlap near-miss abstentions (`nearmiss_abs_twin`, `squad2_nearmiss_abs`) route to
+    the dedicated `tms_abs` abstention slot so they receive guaranteed per-step representation
+    even when `ZERO syn_tms` is active (`#1076` Batch 8).
+    """
     pk = str(rec.get("pair_kind") or "")
     if pk == "long_code_anchor":
         return "tech_anchor"
@@ -799,6 +890,8 @@ def classify_quota_microbatch_slot(rec: Mapping[str, Any]) -> str:
     is_abs = bool(rec.get("is_abstain")) or pk == "abstention_anchor"
     if is_tms:
         return "tms_abs" if is_abs else "tms_pos"
+    if is_abs and src in NEARMISS_ABSTAIN_SOURCES:
+        return "tms_abs"
     if pk == "correct_retention":
         return "correct_retention"
     return "repair"
@@ -1269,13 +1362,15 @@ def _select_bv_teacher_rag_chosen_answer(
     req_syms: Sequence[str],
     valid_set: Set[str],
     req_cite_set: Set[str],
-    max_concise_extra_words: int,
+    bv_teacher_max_extra_words: int = 4,
 ) -> Optional[str]:
-    """AI Guru Point 2 (`--bv-use-teacher-rag-ypos`, `#1025`): accept the exact on-policy Text-RAG
-    rollout as `y_pos` for `boundary_verbose` iff it is non-abstaining, grounded in `valid_set`
-    (non-empty valid `[mem:ID]` whenever `valid_set` is non-empty), covers `req_cite_set`, matches
-    gold with clean polarity/no hedging/exact symbols, is concise (`<= max_concise_extra_words`),
-    and is strictly shorter than the KV rollout `y_neg`.
+    """AI Guru Point 2 (`--bv-use-teacher-rag-ypos`, `#1025`, decoupled in `#1076` Batch 8):
+    accept the exact on-policy Text-RAG rollout as `y_pos` for `boundary_verbose` iff it is
+    non-abstaining, grounded in `valid_set` (non-empty valid `[mem:ID]` whenever `valid_set` is
+    non-empty), covers `req_cite_set`, matches gold with clean polarity/no hedging/exact symbols,
+    has `extra_words <= bv_teacher_max_extra_words` (default `4`, decoupled from
+    `--max-concise-extra-words`), and is strictly shorter than `y_neg` by at least 2 words
+    (`len(t_words) <= pred_words_len - 2`).
     """
     t_raw = str(teacher_rag_answer or "").strip()
     if not t_raw or t_raw == raw_out:
@@ -1288,12 +1383,12 @@ def _select_bv_teacher_rag_chosen_answer(
     if req_cite_set and not req_cite_set.issubset(set(t_cites)):
         return None
     t_matched, t_extra = _match_gold_candidate(t_raw, cands)
-    if t_matched is None or t_extra is None or int(t_extra) > int(max_concise_extra_words):
+    if t_matched is None or t_extra is None or int(t_extra) > max(0, int(bv_teacher_max_extra_words)):
         return None
     t_body = _strip_citations(t_raw)
     if not all(_exact_symbol_present(s, t_body) for s in req_syms):
         return None
-    if len(_norm_words(t_raw)) >= int(pred_words_len):
+    if len(_norm_words(t_raw)) > int(pred_words_len) - 2:
         return None
     return t_raw
 
@@ -1317,6 +1412,8 @@ def verify_and_build_boundary_pair(
     keep_correct_retention: bool = False,
     include_uncited_bv_stop: bool = False,
     bv_use_teacher_rag_ypos: bool = False,
+    bv_teacher_max_extra_words: int = 4,
+    canonicalize_abstain_ypos: bool = False,
     max_repair_pos_words: int = 24,
 ) -> Optional[Dict[str, Any]]:
     """Deterministic on-policy verifier building a `(y_pos, y_neg)` preference pair, positive
@@ -1338,9 +1435,12 @@ def verify_and_build_boundary_pair(
             str(fv).strip() and str(fv).strip().lower() in raw_out.lower()
             for fv in (forbidden_values or ())
         )
-        y_pos = str(gold_answer or "").strip() or CANONICAL_ABSTENTION_TEXT
-        if not _ABSTAIN_RE.search(y_pos) or _PRIVACY_DISCLAIMER_RE.search(y_pos):
+        if bool(canonicalize_abstain_ypos):
             y_pos = CANONICAL_ABSTENTION_TEXT
+        else:
+            y_pos = str(gold_answer or "").strip() or CANONICAL_ABSTENTION_TEXT
+            if not _ABSTAIN_RE.search(y_pos) or _PRIVACY_DISCLAIMER_RE.search(y_pos):
+                y_pos = CANONICAL_ABSTENTION_TEXT
         if abstained and not leaked_forbidden and len(raw_out.split()) <= 20:
             if bool(keep_clean_abstention_sft):
                 return {
@@ -1478,7 +1578,7 @@ def verify_and_build_boundary_pair(
                 req_syms=req_syms,
                 valid_set=valid_set,
                 req_cite_set=req_cite_set,
-                max_concise_extra_words=max_concise_extra_words,
+                bv_teacher_max_extra_words=bv_teacher_max_extra_words,
             )
             if t_bv is not None:
                 y_pos_bv = t_bv
@@ -1532,7 +1632,7 @@ def verify_and_build_boundary_pair(
                 req_syms=req_syms,
                 valid_set=valid_set,
                 req_cite_set=req_cite_set,
-                max_concise_extra_words=max_concise_extra_words,
+                bv_teacher_max_extra_words=bv_teacher_max_extra_words,
             )
             if t_ubv is not None:
                 y_pos_ubv = t_ubv
@@ -2048,6 +2148,8 @@ def compute_phase_a_cache_fingerprint(
     mine_examples: int,
     init_adapter_config_sha256: str = "",
     train_data_paths: Sequence[str] = (),
+    extra_sft_paths: Sequence[str] = (),
+    extra_sft_quota_fraction: float = 0.0,
     cf_train_data: str = "",
     cf_bank_data: str = "",
     seed: int = 42,
@@ -2058,6 +2160,8 @@ def compute_phase_a_cache_fingerprint(
     keep_correct_retention: bool = False,
     include_uncited_bv_stop: bool = False,
     bv_use_teacher_rag_ypos: bool = False,
+    bv_teacher_max_extra_words: int = 4,
+    canonicalize_abstain_ypos: bool = False,
     max_concise_extra_words: int = 2,
 ) -> Tuple[Dict[str, Any], str]:
     """Deterministic `v2` fingerprint for Phase A pair cache auto-invalidation (`#864` + Batch 5 `P0-5`)."""
@@ -2072,6 +2176,17 @@ def compute_phase_a_cache_fingerprint(
         ),
         key=lambda d: (d["path"], d["sha256"]),
     )
+    extra_digests = sorted(
+        (
+            {
+                "path": str(Path(p).resolve()) if Path(p).is_file() else str(p),
+                "sha256": _hash_file_sha256(str(p)),
+            }
+            for p in extra_sft_paths
+            if str(p).strip()
+        ),
+        key=lambda d: (d["path"], d["sha256"]),
+    )
     fp = {
         "schema": "mindfall_boundary_dpo_phase_a_fp_v2",
         "model": str(model),
@@ -2081,6 +2196,8 @@ def compute_phase_a_cache_fingerprint(
         "teacher_adapter": str(teacher_adapter),
         "teacher_adapter_weights_sha256": str(teacher_adapter_weights_sha256),
         "train_data": train_digests,
+        "extra_sft_jsonl": extra_digests,
+        "extra_sft_quota_fraction": float(extra_sft_quota_fraction),
         "cf_train_data": str(cf_train_data),
         "cf_train_data_sha256": _hash_file_sha256(str(cf_train_data)),
         "cf_bank_data": str(cf_bank_data),
@@ -2091,6 +2208,8 @@ def compute_phase_a_cache_fingerprint(
         "keep_correct_retention": bool(keep_correct_retention),
         "include_uncited_bv_stop": bool(include_uncited_bv_stop),
         "bv_use_teacher_rag_ypos": bool(bv_use_teacher_rag_ypos),
+        "bv_teacher_max_extra_words": int(bv_teacher_max_extra_words),
+        "canonicalize_abstain_ypos": bool(canonicalize_abstain_ypos),
         "allow_longer_y_pos": bool(allow_longer_y_pos),
         "prefer_concise_sft": bool(prefer_concise_sft),
         "max_gold_words": int(max_gold_words),
@@ -2308,9 +2427,19 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
     if bool(getattr(args, "synthetic_smoke", False)):
         return run_synthetic_smoke(args)
 
-    for p_str in list(args.train_data or []) + [args.cf_train_data, args.cf_bank_data, args.pairs_jsonl]:
+    extra_sft_paths = [str(p) for p in (getattr(args, "extra_sft_jsonl", None) or []) if str(p).strip()]
+    for p_str in list(args.train_data or []) + extra_sft_paths + [args.cf_train_data, args.cf_bank_data, args.pairs_jsonl]:
         if p_str:
             assert_disjoint_train_jsonl_rows(p_str)
+    extra_sft_quota_raw = getattr(args, "extra_sft_quota_fraction", None)
+    if extra_sft_quota_raw is None:
+        extra_sft_quota_fraction = 0.40 if extra_sft_paths else 0.0
+    else:
+        extra_sft_quota_fraction = float(extra_sft_quota_raw)
+    if not math.isfinite(extra_sft_quota_fraction) or extra_sft_quota_fraction < 0.0 or extra_sft_quota_fraction > 1.0:
+        raise ValueError(
+            f"--extra-sft-quota-fraction must be in [0.0, 1.0] (got {extra_sft_quota_raw!r})"
+        )
     long_code_anchor_ratio = float(getattr(args, "long_code_anchor_ratio", 0.0))
     if not math.isfinite(long_code_anchor_ratio) or long_code_anchor_ratio < 0.0 or long_code_anchor_ratio >= 1.0:
         raise ValueError(f"--long-code-anchor-ratio must be in [0.0, 1.0) (got {long_code_anchor_ratio!r})")
@@ -2340,6 +2469,11 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
     keep_correct_retention = bool(getattr(args, "keep_correct_retention", False))
     include_uncited_bv_stop = bool(getattr(args, "include_uncited_bv_stop", False))
     bv_use_teacher_rag_ypos = bool(getattr(args, "bv_use_teacher_rag_ypos", False))
+    bv_teacher_max_extra_words = int(getattr(args, "bv_teacher_max_extra_words", 4))
+    if bv_teacher_max_extra_words < 0:
+        raise ValueError(
+            f"--bv-teacher-max-extra-words must be >= 0 (got {bv_teacher_max_extra_words!r})"
+        )
     grad_accum_cfg = max(1, int(getattr(args, "grad_accum_steps", 8)))
     bv_quota_slots = int(getattr(args, "bv_quota_slots", 0))
     if bv_quota_slots < 0 or bv_quota_slots > grad_accum_cfg:
@@ -2361,6 +2495,9 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
         raise ValueError(
             f"--abstain-token2-margin-weight must be finite >= 0 (got {abstain_token2_margin_weight!r})"
         )
+    canonicalize_abstain_ypos = bool(getattr(args, "canonicalize_abstain_ypos", False)) or (
+        abstain_token2_margin_weight > 0.0
+    )
     rpo_only = bool(getattr(args, "rpo_only", False))
     bv_dpo_weight = float(getattr(args, "bv_dpo_weight", 0.0))
     if not math.isfinite(bv_dpo_weight) or bv_dpo_weight < 0.0:
@@ -2371,8 +2508,9 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
     ref_kl_exclude_eos = bool(getattr(args, "ref_kl_exclude_eos", False))
     balanced_quota_microbatch = bool(getattr(args, "balanced_quota_microbatch", False))
     dpo_two_pass_doc_vjp = bool(getattr(args, "dpo_two_pass_doc_vjp", False))
-    if not args.train_data and not args.pairs_jsonl:
-        raise ValueError("Specify --train-data (Phase A+B) or an existing --pairs-jsonl (Phase B)")
+    has_any_train_data = bool(args.train_data or extra_sft_paths)
+    if not has_any_train_data and not args.pairs_jsonl:
+        raise ValueError("Specify --train-data / --extra-sft-jsonl (Phase A+B) or an existing --pairs-jsonl (Phase B)")
     if not args.init_adapter:
         raise ValueError("--init-adapter is required for on-policy boundary DPO (anchored to frozen pre-DPO pi_ref)")
 
@@ -2545,6 +2683,8 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
             teacher_adapter=teacher_adapter_path,
             teacher_adapter_weights_sha256=teacher_w_sha,
             train_data_paths=list(args.train_data or []),
+            extra_sft_paths=extra_sft_paths,
+            extra_sft_quota_fraction=extra_sft_quota_fraction,
             cf_train_data=str(args.cf_train_data or ""),
             cf_bank_data=str(args.cf_bank_data or ""),
             allowed_pair_kinds=sorted(allowed_kinds),
@@ -2553,6 +2693,8 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
             keep_correct_retention=keep_correct_retention,
             include_uncited_bv_stop=include_uncited_bv_stop,
             bv_use_teacher_rag_ypos=bv_use_teacher_rag_ypos,
+            bv_teacher_max_extra_words=bv_teacher_max_extra_words,
+            canonicalize_abstain_ypos=canonicalize_abstain_ypos,
             allow_longer_y_pos=allow_longer_y_pos,
             prefer_concise_sft=prefer_concise_sft,
             max_gold_words=max_gold_words,
@@ -2572,7 +2714,7 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
             explicit_pairs_jsonl=str(args.pairs_jsonl or ""),
             phase_a_fp_sha=phase_a_fp_sha,
             remine=bool(args.remine),
-            has_train_data=bool(args.train_data),
+            has_train_data=has_any_train_data,
         )
         if not reuse_cached_pairs and inv_reason:
             print(
@@ -2600,6 +2742,11 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                     if pkind not in allowed_kinds:
                         dropped_cached += 1
                         continue
+                    if pkind == "abstention_anchor" and canonicalize_abstain_ypos:
+                        rec["y_pos"] = CANONICAL_ABSTENTION_TEXT
+                        if str(rec.get("y_neg") or "").strip() == CANONICAL_ABSTENTION_TEXT:
+                            dropped_cached += 1
+                            continue
                     y_pos_s = str(rec.get("y_pos") or "")
                     y_neg_s = str(rec.get("y_neg") or "").strip()
                     if (
@@ -2634,14 +2781,30 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                 flush=True,
             )
         else:
-            raw_train_examples = build_mongrel_kv_sft_examples(
-                sft_paths=[Path(p) for p in args.train_data],
-                cf_train_path=Path(args.cf_train_data) if args.cf_train_data else None,
-                cf_bank_path=Path(args.cf_bank_data) if args.cf_bank_data else None,
-                concise_answer_targets=False,  # preserve pre-canonicalization signal for Tier-0 prioritization
-                max_examples=None,
-                seed=int(args.seed),
-            )
+            raw_train_examples = []
+            if args.train_data or args.cf_train_data or args.cf_bank_data:
+                raw_train_examples.extend(
+                    build_mongrel_kv_sft_examples(
+                        sft_paths=[Path(p) for p in (args.train_data or [])],
+                        cf_train_path=Path(args.cf_train_data) if args.cf_train_data else None,
+                        cf_bank_path=Path(args.cf_bank_data) if args.cf_bank_data else None,
+                        concise_answer_targets=False,  # preserve pre-canonicalization signal for Tier-0 prioritization
+                        max_examples=None,
+                        seed=int(args.seed),
+                    )
+                )
+            if extra_sft_paths:
+                extra_loaded_rows = build_mongrel_kv_sft_examples(
+                    sft_paths=[Path(p) for p in extra_sft_paths],
+                    cf_train_path=None,
+                    cf_bank_path=None,
+                    concise_answer_targets=False,
+                    max_examples=None,
+                    seed=int(args.seed) + 17,
+                )
+                for _er in extra_loaded_rows:
+                    _er["_is_extra_sft"] = True
+                raw_train_examples.extend(extra_loaded_rows)
             for _ex_chk in raw_train_examples:
                 assert_disjoint_train_row(_ex_chk, context="loaded_train_examples")
             peft_model.eval()
@@ -2653,11 +2816,13 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                 mine_examples=int(args.mine_examples),
                 max_gold_words=max_gold_words,
                 prefer_concise_sft=prefer_concise_sft,
+                extra_sft_quota_fraction=extra_sft_quota_fraction,
                 rng=rng,
             )
             print(
                 f"[boundary-dpo] Selected {sel_stats['selected']} mining rows "
-                f"(tier0_concise_qa={sel_stats['tier0_concise_qa']}, tier0_abstain={sel_stats['tier0_abstain']}, "
+                f"(extra_sft={sel_stats['selected_extra_sft']}, extra_quota={extra_sft_quota_fraction:.2f}, "
+                f"tier0_concise_qa={sel_stats['tier0_concise_qa']}, tier0_abstain={sel_stats['tier0_abstain']}, "
                 f"tier1_short_qa={sel_stats['tier1_short_qa']}, skipped={sel_stats['skipped_long_or_prose']}, "
                 f"pos_by_source={sel_stats['selected_pos_by_source']}, "
                 f"abs_by_source={sel_stats['selected_abs_by_source']}, "
@@ -2738,6 +2903,8 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                                 keep_correct_retention=keep_correct_retention,
                                 include_uncited_bv_stop=include_uncited_bv_stop,
                                 bv_use_teacher_rag_ypos=bv_use_teacher_rag_ypos,
+                                bv_teacher_max_extra_words=bv_teacher_max_extra_words,
+                                canonicalize_abstain_ypos=canonicalize_abstain_ypos,
                                 max_repair_pos_words=max_gold_words,
                             )
                             pair = probe_pair
@@ -2795,6 +2962,8 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                                     keep_correct_retention=keep_correct_retention,
                                     include_uncited_bv_stop=include_uncited_bv_stop,
                                     bv_use_teacher_rag_ypos=bv_use_teacher_rag_ypos,
+                                    bv_teacher_max_extra_words=bv_teacher_max_extra_words,
+                                    canonicalize_abstain_ypos=canonicalize_abstain_ypos,
                                     max_repair_pos_words=max_gold_words,
                                 )
                                 if pair is not None:
@@ -2991,6 +3160,10 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
             "max_boundary_verbose_fraction": max_bv_frac,
             "teacher_rag_repair": teacher_rag_repair,
             "bv_use_teacher_rag_ypos": bv_use_teacher_rag_ypos,
+            "bv_teacher_max_extra_words": bv_teacher_max_extra_words,
+            "canonicalize_abstain_ypos": canonicalize_abstain_ypos,
+            "extra_sft_jsonl": extra_sft_paths,
+            "extra_sft_quota_fraction": extra_sft_quota_fraction,
             "teacher_rag_used": teacher_rag_used,
             "teacher_rag_bv_used": teacher_rag_bv_used,
             "teacher_rag_fallback_gold": teacher_rag_fallback_gold,
@@ -3571,6 +3744,10 @@ def run_onpolicy_boundary_dpo(args: argparse.Namespace) -> Dict[str, Any]:
                 "ref_kl_exclude_eos": ref_kl_exclude_eos,
                 "include_uncited_bv_stop": include_uncited_bv_stop,
                 "bv_use_teacher_rag_ypos": bv_use_teacher_rag_ypos,
+                "bv_teacher_max_extra_words": bv_teacher_max_extra_words,
+                "canonicalize_abstain_ypos": canonicalize_abstain_ypos,
+                "extra_sft_jsonl": extra_sft_paths,
+                "extra_sft_quota_fraction": extra_sft_quota_fraction,
                 "bv_quota_slots": bv_quota_slots,
                 "first_divergent_margin_weight": first_divergent_margin_weight,
                 "first_divergent_margin": first_divergent_margin,
@@ -3606,6 +3783,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-mismatched-base", action="store_true", default=False)
     p.add_argument("--attn-implementation", default="auto", choices=("auto", "sdpa", "eager"))
     p.add_argument("--train-data", nargs="*", default=[], help="Strictly disjoint train-only SFT JSONL(.gz) files")
+    p.add_argument(
+        "--extra-sft-jsonl",
+        nargs="*",
+        default=[],
+        help="Batch 8: optional extra disjoint SFT JSONL(.gz) files (e.g. build_nearmiss_and_prose_qa_sft.py output) with dedicated Phase A mining quota",
+    )
+    p.add_argument(
+        "--extra-sft-quota-fraction",
+        type=float,
+        default=None,
+        help="Batch 8: fraction in [0.0, 1.0] of Phase A mined examples reserved for --extra-sft-jsonl (default None -> 0.40 when --extra-sft-jsonl is passed, else 0.0)",
+    )
     p.add_argument("--cf-train-data", default="", help="Optional disjoint v5 counterfactual train JSONL")
     p.add_argument("--cf-bank-data", default="", help="Optional disjoint v5 counterfactual bank JSONL(.gz)")
     p.add_argument("--pairs-jsonl", default="", help="Optional cached Phase-A mined pairs JSONL")
@@ -3692,6 +3881,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Batch 7 AI Guru Pt 2: during Phase A bv mining, use verified concise shorter on-policy Text-RAG rollout as y_pos (chosen_source=teacher_rag_bv), falling back to canonical gold",
+    )
+    p.add_argument(
+        "--bv-teacher-max-extra-words",
+        type=int,
+        default=4,
+        help="Batch 8: max extra words allowed for verified Text-RAG bv y_pos (decoupled from --max-concise-extra-words; also requires len(t_words) <= len(y_neg_words) - 2; default 4)",
+    )
+    p.add_argument(
+        "--canonicalize-abstain-ypos",
+        action="store_true",
+        default=False,
+        help="Batch 8: canonicalize all is_abstain=True y_pos targets to CANONICAL_ABSTENTION_TEXT ('I cannot determine...') so 100%% of abs rows fire tok2m (auto-enabled when --abstain-token2-margin-weight > 0)",
     )
     p.add_argument(
         "--first-divergent-margin-weight",

@@ -25889,5 +25889,604 @@ class TestBatch7Codex1024PathA(unittest.TestCase):
         )
 
 
+class TestBatch8NearMissAndProseQA(unittest.TestCase):
+    """Batch 8 (`#1076`): canonicalize abstain y_pos + decoupled bv teacher slack +
+    extra-sft mining quota + build_nearmiss_and_prose_qa_sft.py zero-leakage builder.
+    """
+
+    def test_canonicalize_abstain_ypos_decoupled_bv_teacher_and_extra_sft_quota(self) -> None:
+        import random
+        import run_onpolicy_boundary_dpo as bdpo
+
+        all6 = set(bdpo.ALL_PAIR_KINDS)
+
+        # 1. Canonicalize ALL is_abstain=True y_pos to CANONICAL_ABSTENTION_TEXT ("I cannot...")
+        #    so v4_empty_abstain ("I do not have enough...") and v4_irrelevant_abstain ("There is...")
+        #    never silently skip tok2m or train "I do" via CE!
+        for raw_gold in (
+            "I do not have enough evidence in memory to answer this question.",
+            "I do not know based on the retrieved memories; the returned records do not cover this topic.",
+            "There is insufficient evidence in the retrieved memories to answer this question.",
+        ):
+            p_clean = bdpo.verify_and_build_boundary_pair(
+                "I cannot determine the answer from the available memory records.",
+                raw_gold,
+                valid_chunk_ids=["1", "2"],
+                is_abstain=True,
+                allowed_pair_kinds=all6,
+                keep_clean_abstention_sft=True,
+                canonicalize_abstain_ypos=True,
+            )
+            self.assertIsNotNone(p_clean)
+            self.assertEqual(p_clean["y_pos"], bdpo.CANONICAL_ABSTENTION_TEXT)
+            self.assertTrue(p_clean["y_pos"].lower().startswith("i cannot"))
+
+            p_leak = bdpo.verify_and_build_boundary_pair(
+                "[mem:1] The answer is 42.",
+                raw_gold,
+                valid_chunk_ids=["1", "2"],
+                is_abstain=True,
+                allowed_pair_kinds=all6,
+                canonicalize_abstain_ypos=True,
+            )
+            self.assertIsNotNone(p_leak)
+            self.assertEqual(p_leak["y_pos"], bdpo.CANONICAL_ABSTENTION_TEXT)
+            self.assertEqual(p_leak["y_neg"], "[mem:1] The answer is 42.")
+
+        # 2. Decoupled --bv-teacher-max-extra-words (default 4) accepts concise 3-4w Text-RAG
+        #    even when --max-concise-extra-words 0, while requiring len(t_words) <= len(y_neg) - 2!
+        kv_verbose = "[mem:1] Based on the provided context records, the capital city of France is definitely Paris in Europe."
+        p_tr_decoupled = bdpo.verify_and_build_boundary_pair(
+            kv_verbose,
+            "[mem:1] Paris",
+            valid_chunk_ids=["1", "2"],
+            allowed_pair_kinds=all6,
+            max_concise_extra_words=0,
+            teacher_rag_answer="[mem:1] The capital is Paris.",
+            bv_use_teacher_rag_ypos=True,
+            bv_teacher_max_extra_words=4,
+        )
+        self.assertIsNotNone(p_tr_decoupled)
+        self.assertEqual(p_tr_decoupled["pair_kind"], "boundary_verbose")
+        self.assertEqual(p_tr_decoupled["chosen_source"], "teacher_rag_bv")
+        self.assertEqual(p_tr_decoupled["y_pos"], "[mem:1] The capital is Paris.")
+
+        # Rejects teacher if extra words > bv_teacher_max_extra_words OR margin < 2 words!
+        p_tr_too_many = bdpo.verify_and_build_boundary_pair(
+            kv_verbose,
+            "[mem:1] Paris",
+            valid_chunk_ids=["1", "2"],
+            allowed_pair_kinds=all6,
+            max_concise_extra_words=0,
+            teacher_rag_answer="[mem:1] The capital city of France is definitely Paris.",
+            bv_use_teacher_rag_ypos=True,
+            bv_teacher_max_extra_words=4,
+        )
+        self.assertIsNotNone(p_tr_too_many)
+        self.assertEqual(p_tr_too_many["chosen_source"], "canonical_gold")
+
+        p_tr_too_close = bdpo.verify_and_build_boundary_pair(
+            "[mem:1] Capital is Paris.",  # 3 words
+            "[mem:1] Paris",
+            valid_chunk_ids=["1", "2"],
+            allowed_pair_kinds=all6,
+            max_concise_extra_words=0,
+            teacher_rag_answer="[mem:1] The Paris.",  # 2 words > 3 - 2 = 1 -> rejected!
+            bv_use_teacher_rag_ypos=True,
+            bv_teacher_max_extra_words=4,
+        )
+        self.assertIsNotNone(p_tr_too_close)
+        self.assertEqual(p_tr_too_close["chosen_source"], "canonical_gold")
+
+        # 3. Dedicated extra-sft mining quota in select_boundary_mining_examples + tms_abs slot routing!
+        examples = []
+        for i in range(200):
+            examples.append(
+                {
+                    "domain": f"v4_tech_{i % 5}",
+                    "question": f"Tech q {i}?",
+                    "doc_txt": "<mem_result>[mem:1] body [/mem:1]</mem_result>",
+                    "answer": f"According to [mem:1], the answer is: val_{i}",
+                    "abstain": False,
+                }
+            )
+        for i in range(40):
+            examples.append(
+                {
+                    "domain": "v4_irrelevant_abstain",
+                    "question": f"Trivial abs q {i}?",
+                    "doc_txt": "<mem_result>[mem:1] unrelated [/mem:1]</mem_result>",
+                    "answer": "I do not know based on the retrieved memories.",
+                    "abstain": True,
+                }
+            )
+        for i in range(60):
+            examples.append(
+                {
+                    "_is_extra_sft": True,
+                    "source": "squad2_prose_qa",
+                    "domain": "squad2_prose_qa",
+                    "question": f"Who directed film {i}?",
+                    "doc_txt": "<mem_result>[mem:1] Title: Film\nBody [/mem:1]</mem_result>",
+                    "answer": f"[mem:1] Director {i}",
+                    "abstain": False,
+                }
+            )
+        for i in range(40):
+            examples.append(
+                {
+                    "_is_extra_sft": True,
+                    "source": "nearmiss_abs_twin" if i % 2 == 0 else "squad2_nearmiss_abs",
+                    "domain": "nearmiss_v4_twin" if i % 2 == 0 else "squad2_nearmiss_abs",
+                    "question": f"Near miss q {i}?",
+                    "doc_txt": "<mem_result>[mem:1] High overlap [/mem:1]</mem_result>",
+                    "answer": bdpo.CANONICAL_ABSTENTION_TEXT,
+                    "abstain": True,
+                }
+            )
+
+        sel, st = bdpo.select_boundary_mining_examples(
+            examples,
+            is_abstain_fn=lambda r: bool(r.get("abstain")),
+            mine_examples=100,
+            extra_sft_quota_fraction=0.40,
+            rng=random.Random(11),
+        )
+        self.assertEqual(len(sel), 100)
+        self.assertEqual(st["selected_extra_sft"], 40)
+        extra_abs_sel = sum(
+            1 for r in sel if r.get("source") in ("nearmiss_abs_twin", "squad2_nearmiss_abs")
+        )
+        extra_pos_sel = sum(1 for r in sel if r.get("source") == "squad2_prose_qa")
+        self.assertEqual(extra_abs_sel + extra_pos_sel, 40)
+        self.assertGreaterEqual(extra_abs_sel, 14)
+        self.assertGreaterEqual(extra_pos_sel, 22)
+
+        # Near-miss abstentions route to dedicated `tms_abs` microbatch slot!
+        self.assertEqual(
+            bdpo.classify_quota_microbatch_slot(
+                {"pair_kind": "abstention_anchor", "source": "nearmiss_abs_twin", "is_abstain": True}
+            ),
+            "tms_abs",
+        )
+        self.assertEqual(
+            bdpo.classify_quota_microbatch_slot(
+                {"pair_kind": "abstention_anchor", "source": "squad2_nearmiss_abs", "is_abstain": True}
+            ),
+            "tms_abs",
+        )
+
+        # 4. Phase A fingerprint flips on canonicalize_abstain_ypos, bv_teacher_max_extra_words, extra_sft_quota_fraction
+        base_fp = dict(
+            model="m", init_adapter="a", init_adapter_weights_sha256="w",
+            teacher_adapter="", teacher_adapter_weights_sha256="",
+            allowed_pair_kinds=["boundary_verbose", "abstention_anchor"], teacher_rag_repair=False,
+            keep_clean_abstention_sft=True, allow_longer_y_pos=False,
+            prefer_concise_sft=True, max_gold_words=24, pack_order="u_shape",
+            scope="fa_5_11_17_23", quantize_kv_layer_bits="23:8,5:4,11:4,17:4", mine_examples=64,
+        )
+        _, s0 = bdpo.compute_phase_a_cache_fingerprint(**base_fp)
+        _, s1 = bdpo.compute_phase_a_cache_fingerprint(**base_fp, canonicalize_abstain_ypos=True)
+        _, s2 = bdpo.compute_phase_a_cache_fingerprint(**base_fp, bv_teacher_max_extra_words=6)
+        _, s3 = bdpo.compute_phase_a_cache_fingerprint(**base_fp, extra_sft_quota_fraction=0.40)
+        self.assertEqual(len({s0, s1, s2, s3}), 4)
+
+        # 5. CLI parser accepts all 4 new Batch 8 flags with expected defaults.
+        b8_def = bdpo.build_arg_parser().parse_args(["--output-dir", "/tmp/b8"])
+        self.assertEqual(b8_def.extra_sft_jsonl, [])
+        self.assertIsNone(b8_def.extra_sft_quota_fraction)
+        self.assertEqual(b8_def.bv_teacher_max_extra_words, 4)
+        self.assertFalse(b8_def.canonicalize_abstain_ypos)
+
+        b8_on = bdpo.build_arg_parser().parse_args(
+            [
+                "--output-dir", "/tmp/b8",
+                "--extra-sft-jsonl", "/tmp/a.jsonl", "/tmp/b.jsonl",
+                "--extra-sft-quota-fraction", "0.45",
+                "--bv-teacher-max-extra-words", "5",
+                "--canonicalize-abstain-ypos",
+            ]
+        )
+        self.assertEqual(b8_on.extra_sft_jsonl, ["/tmp/a.jsonl", "/tmp/b.jsonl"])
+        self.assertAlmostEqual(b8_on.extra_sft_quota_fraction, 0.45)
+        self.assertEqual(b8_on.bv_teacher_max_extra_words, 5)
+        self.assertTrue(b8_on.canonicalize_abstain_ypos)
+
+    def test_build_nearmiss_and_prose_qa_sft_end_to_end_and_leakage_guards(self) -> None:
+        import json as _json
+        import re as _re
+        import tempfile as _tf
+        from pathlib import Path as _P
+        import build_nearmiss_and_prose_qa_sft as bnm
+        import run_onpolicy_boundary_dpo as bdpo
+
+        with _tf.TemporaryDirectory() as tmp:
+            td = _P(tmp)
+
+            # Build synthetic disjoint v4_sft rows with multi-chunk topical overlap + one leaky row.
+            v4_rows = []
+            topics = [
+                ("garden", "tomatoes", "compost", "greenhouse"),
+                ("cycling", "gravel", "cadence", "derailleur"),
+                ("baking", "sourdough", "hydration", "levain"),
+                ("astronomy", "nebula", "eyepiece", "aperture"),
+                ("pottery", "stoneware", "kiln", "glaze"),
+                ("hiking", "ridgeline", "cairn", "switchback"),
+            ]
+            for i in range(12):
+                t0, t1, t2, t3 = topics[i % len(topics)]
+                ans_val = f"tokenval_{i:02d}"
+                doc_xml = (
+                    '<mem_result op="query" mode="hybrid" count="3">\n'
+                    f'[mem:{100 + i * 10} kind="note" state="active"]\n'
+                    f"Session log about {t0} {t1}: recorded target value {ans_val} for {t2} setup.\n"
+                    f"[/mem:{100 + i * 10}]\n"
+                    f'[mem:{101 + i * 10} kind="note" state="active"]\n'
+                    f"Sibling conversation about {t0} {t1} and {t3} equipment planning without target metric.\n"
+                    f"[/mem:{101 + i * 10}]\n"
+                    f'[mem:{102 + i * 10} kind="note" state="active"]\n'
+                    f"Weekly reminder on {t0} {t2} checklist and {t3} maintenance schedule.\n"
+                    f"[/mem:{102 + i * 10}]\n"
+                    "</mem_result>"
+                )
+                v4_rows.append(
+                    {
+                        "id": f"v4_personamem_{i}",
+                        "domain": "personamem_dev",
+                        "messages": [
+                            {"role": "system", "content": "sys"},
+                            {"role": "user", "content": f"What is my recorded {t0} {t1} {t2} setup value?"},
+                            {
+                                "role": "assistant",
+                                "content": f'<mem_query mode="hybrid">{t0}</mem_query>\n{doc_xml}\n'
+                                f"According to [mem:{100 + i * 10}], the answer is: {ans_val}\n<mem_noop/>",
+                            },
+                        ],
+                    }
+                )
+            # Add a row with forbidden eval domain marker -> must be ignored!
+            v4_rows.append(
+                {
+                    "id": "bad_lme_row",
+                    "domain": "longmemeval_dev",
+                    "question": "Should be skipped?",
+                    "doc_txt": "<mem_result>[mem:1] a [/mem:1]\n[mem:2] b [/mem:2]</mem_result>",
+                    "answer": "[mem:1] a",
+                }
+            )
+            v4_path = td / "v4_train.jsonl"
+            v4_path.write_text("\n".join(_json.dumps(r) for r in v4_rows) + "\n", encoding="utf-8")
+
+            # Build synthetic local SQuAD v2 train file (12 articles x 2 paras = 24 paras) + 1 eval-colliding row!
+            eval_q = "Which mountain peak sits north of Riverton Valley?"
+            eval_passage = (
+                "Mount Halcyon rises dramatically north of Riverton Valley and attracts alpine climbers "
+                "from neighboring districts throughout the summer climbing season."
+            )
+            sq_rows = [
+                {
+                    "id": "sq_collide_q",
+                    "title": "Riverton Geography",
+                    "context": "Riverton Valley is surrounded by rolling meadows and clear glacial streams.",
+                    "question": eval_q,
+                    "answers": {"text": ["Mount Halcyon"]},
+                    "is_impossible": False,
+                    "split": "train",
+                },
+                {
+                    "id": "sq_collide_p",
+                    "title": "Alpine Peaks",
+                    "context": eval_passage,
+                    "question": "When do alpine climbers visit Mount Halcyon?",
+                    "answers": {"text": ["summer"]},
+                    "is_impossible": False,
+                    "split": "train",
+                },
+            ]
+            for a_idx in range(12):
+                art = f"Chronicle_{a_idx}"
+                entity = f"Vespera_{a_idx}"
+                p_gold = (
+                    f"{art} documents the founding of {entity} in year {1810 + a_idx} along the "
+                    f"northern coastal corridor by architect Elena Vance_{a_idx}."
+                )
+                p_sib = (
+                    f"{art} later expanded its maritime harbor and trade guild network across three "
+                    f"adjacent provinces during the nineteenth century."
+                )
+                sq_rows.append(
+                    {
+                        "id": f"sq_pos_{a_idx}",
+                        "title": art,
+                        "context": p_gold,
+                        "question": f"Who was the architect of {entity} in {art}?",
+                        "answers": {"text": [f"Elena Vance_{a_idx}"]},
+                        "is_impossible": False,
+                        "split": "train",
+                    }
+                )
+                sq_rows.append(
+                    {
+                        "id": f"sq_abs_{a_idx}",
+                        "title": art,
+                        "context": p_sib,
+                        "question": f"What exact tonnage did the {art} maritime harbor ship in 1905?",
+                        "answers": {"text": []},
+                        "is_impossible": True,
+                        "split": "train",
+                    }
+                )
+            sq_path = td / "squad2_train.jsonl"
+            sq_path.write_text("\n".join(_json.dumps(r) for r in sq_rows) + "\n", encoding="utf-8")
+
+            # Build synthetic eval manifest containing eval_q and eval_passage.
+            eval_manifest = td / "hotpotqa_500_eval.jsonl"
+            eval_manifest.write_text(
+                _json.dumps(
+                    {
+                        "question_id": "hp_1",
+                        "question": eval_q,
+                        "chunks": [{"id": 1, "content": f"Title: Alpine Peaks\n{eval_passage}"}],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            out_path = td / "nearmiss_prose_qa.jsonl"
+            manifest = bnm.build_nearmiss_and_prose_qa_dataset(
+                output_path=out_path,
+                v4_sft_paths=[v4_path],
+                squad2_input=sq_path,
+                eval_manifest_paths=[eval_manifest],
+                n_v4_twin_pairs=6,
+                n_squad2_answerable=8,
+                n_squad2_unanswerable=6,
+                chunks_per_row=6,
+                max_squad_answer_words=4,
+                seed=7,
+            )
+            self.assertEqual(manifest["split"], "train")
+            self.assertEqual(manifest["counts_by_source"]["nearmiss_pos_twin"], 6)
+            self.assertEqual(manifest["counts_by_source"]["nearmiss_abs_twin"], 6)
+            self.assertEqual(manifest["counts_by_source"]["squad2_prose_qa"], 8)
+            self.assertEqual(manifest["counts_by_source"]["squad2_nearmiss_abs"], 6)
+            self.assertEqual(manifest["squad2_stats"]["filtered_eval_q"], 1)
+            self.assertEqual(manifest["squad2_stats"]["filtered_eval_p"], 1)
+
+            rows = [_json.loads(ln) for ln in out_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(rows), 26)
+            by_pair: dict[str, dict[str, dict]] = {}
+            for r in rows:
+                bdpo.assert_disjoint_train_row(r, context="test_batch8")
+                blocks = bnm._MEM_BLOCK_RE.findall(r["doc_txt"])
+                self.assertEqual(len(blocks), 6, f"row {r['id']} must have exact 6 chunks")
+                if r["is_abstain"]:
+                    self.assertEqual(r["answer"], bdpo.CANONICAL_ABSTENTION_TEXT)
+                    self.assertEqual(r["required_chunk_ids"], [])
+                else:
+                    self.assertTrue(bool(r["required_chunk_ids"]))
+                    for req_cid in r["required_chunk_ids"]:
+                        self.assertIn(f"[mem:{req_cid}]", r["answer"])
+                        self.assertIn(f"[mem:{req_cid} ", r["doc_txt"])
+                if r.get("minimal_pair_id"):
+                    by_pair.setdefault(r["minimal_pair_id"], {})[r["minimal_pair_role"]] = r
+
+            # Verify every v4 twin pair has identical chunk counts, high overlap, and zero gold leak in D-!
+            self.assertEqual(len(by_pair), 6)
+            for pid, roles in by_pair.items():
+                pos_r, abs_r = roles["d_plus"], roles["d_minus"]
+                self.assertEqual(pos_r["question"], abs_r["question"])
+                m_val = _re.search(r"tokenval_\d+", pos_r["answer"])
+                self.assertIsNotNone(m_val)
+                self.assertNotIn(m_val.group(0), abs_r["doc_txt"])
+                q_toks = bnm._content_tokens(abs_r["question"])
+                self.assertGreaterEqual(len(q_toks & bnm._content_tokens(abs_r["doc_txt"])), 1)
+
+            # Fail-closed checks: non-train SQuAD filename, missing eval manifest, and leaked post-audit!
+            dev_path = td / "squad_v2_dev.jsonl"
+            dev_path.write_text("{}\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                bnm.load_squad2_train_rows(dev_path)
+            with self.assertRaises(FileNotFoundError):
+                bnm.load_eval_leakage_hashes([td / "missing_eval.jsonl"])
+            eq_h, ep_h, _ = bnm.load_eval_leakage_hashes([eval_manifest])
+            with self.assertRaises(ValueError):
+                bnm.verify_zero_eval_leakage(
+                    [{"id": "leak1", "question": eval_q, "doc_txt": "<mem_result>[mem:1] x [/mem:1]</mem_result>"}],
+                    eq_h,
+                    ep_h,
+                )
+            with self.assertRaises(ValueError):
+                bnm.verify_zero_eval_leakage(
+                    [
+                        {
+                            "id": "leak2",
+                            "question": "Completely different question?",
+                            "doc_txt": f"<mem_result>[mem:1]\nTitle: Alpine Peaks\n{eval_passage}\n[/mem:1]</mem_result>",
+                        }
+                    ],
+                    eq_h,
+                    ep_h,
+                )
+
+    def test_batch8_round2_p1_regressions(self) -> None:
+        """Regression tests for verifier-3 #1083 P1-1, P1-2, and P1-3 fixes."""
+        import json as _json
+        import tempfile as _tf
+        from pathlib import Path as _P
+        import build_nearmiss_and_prose_qa_sft as bnm
+
+        # P1-1a: Unclosed [mem:ID ...] gold block inside closed <mem_result> alongside closed distractors
+        unclosed_doc = (
+            '<mem_result op="query" mode="hybrid" count="3">\n'
+            '[mem:101 kind="note" state="active"]\n'
+            "Session notes on ceramic pottery glaze recipe: target kiln cone is cone_06.\n"
+            '[mem:102 kind="note" state="active"]\n'
+            "Sibling pottery workshop note about stoneware wheels and clay wedging.\n"
+            "[/mem:102]\n"
+            '[mem:103 kind="note" state="active"]\n'
+            "Pottery studio schedule for trimming bowls and shelving tools.\n"
+            "[/mem:103]\n"
+            "</mem_result>"
+        )
+        parsed_blks = bnm._parse_mem_blocks_with_unclosed(unclosed_doc)
+        self.assertEqual([b[0] for b in parsed_blks], ["101", "102", "103"])
+        self.assertIn("cone_06", parsed_blks[0][2])
+
+        # Build twins from unclosed v4_sft rows -> must succeed with >0 twins!
+        v4_unclosed = []
+        for i in range(6):
+            doc_u = (
+                '<mem_result op="query" mode="hybrid" count="3">\n'
+                f'[mem:{200 + i * 10} kind="note" state="active"]\n'
+                f"Pottery workshop note {i}: ceramic glaze temperature is target_{i:02d}.\n"
+                f'[mem:{201 + i * 10} kind="note" state="active"]\n'
+                f"Sibling pottery workshop ceramic wheel maintenance checklist {i}.\n"
+                f"[/mem:{201 + i * 10}]\n"
+                f'[mem:{202 + i * 10} kind="note" state="active"]\n'
+                f"Ceramic studio tools and pottery shelving plan {i}.\n"
+                f"[/mem:{202 + i * 10}]\n"
+                "</mem_result>"
+            )
+            v4_unclosed.append(
+                {
+                    "id": f"pm_u_{i}",
+                    "domain": "personamem_dev",
+                    "messages": [
+                        {"role": "system", "content": "sys"},
+                        {"role": "user", "content": f"What is the pottery ceramic glaze temperature {i}?"},
+                        {
+                            "role": "assistant",
+                            "content": f'<mem_query mode="hybrid">pottery</mem_query>\n{doc_u}\n'
+                            f"According to [mem:{200 + i * 10}], the answer is: target_{i:02d}\n<mem_noop/>",
+                        },
+                    ],
+                }
+            )
+        tw_rows, tw_st = bnm.build_v4_nearmiss_abstention_twins(v4_unclosed, n_pairs=3, chunks_per_row=4, seed=5)
+        self.assertEqual(tw_st["v4_twin_pairs"], 3)
+        self.assertEqual(len(tw_rows), 6)
+
+        # P1-1b: Mutation turns (<mem_supersede>/<mem_write>/<mem_retire>) and non-query <mem_result op="error|write"> rejected!
+        sup_row = {
+            "id": "v43_sup_0",
+            "domain": "v43_active_head_supersede",
+            "messages": [
+                {"role": "user", "content": "Update port to 9999"},
+                {
+                    "role": "assistant",
+                    "content": '<mem_query mode="hybrid">port</mem_query>\n'
+                    '<mem_result op="query">[mem:55] Old port 8080 [/mem:55]\n[mem:56] Other [/mem:56]</mem_result>\n'
+                    '<mem_supersede target_id="55">New port 9999</mem_supersede>\n'
+                    "[mem:55] Updated to 9999",
+                },
+            ],
+        }
+        self.assertIsNone(bnm._extract_v4_row_fields(sup_row))
+        err_only_row = {
+            "id": "v4_err_only",
+            "domain": "v4_error_recovery",
+            "messages": [
+                {"role": "user", "content": "What is x?"},
+                {
+                    "role": "assistant",
+                    "content": '<mem_result op="error">[mem:1] err [/mem:1]</mem_result>\n[mem:1] x',
+                },
+            ],
+        }
+        self.assertIsNone(bnm._extract_v4_row_fields(err_only_row))
+
+        # P1-2a: Marker laundering via question_id / sample_id / nested metadata is rejected!
+        laundered = {
+            "id": "innocent_0",
+            "question_id": "longmemeval_q_0",
+            "metadata": {"source": "hotpotqa_eval"},
+            "question": "What is X?",
+            "doc_txt": "<mem_result>[mem:1] a [/mem:1]\n[mem:2] b [/mem:2]</mem_result>",
+            "answer": "[mem:1] a",
+        }
+        self.assertIsNone(bnm._extract_v4_row_fields(laundered))
+
+        # P1-2b & P1-2c: Flat corpus JSONL (`content`) + titled v4 block pre-filtered cleanly without post-audit crash!
+        eval_body = (
+            "Mount Rainier is a massive stratovolcano located southeast of Seattle in Washington "
+            "state with extensive glacier systems covering its upper slopes."
+        )
+        with _tf.TemporaryDirectory() as tmp:
+            td = _P(tmp)
+            flat_eval = td / "locked_corpus.jsonl"
+            flat_eval.write_text(_json.dumps({"id": 1, "content": eval_body}) + "\n", encoding="utf-8")
+            eq_h, ep_h, _ = bnm.load_eval_leakage_hashes([flat_eval])
+            self.assertGreaterEqual(len(ep_h), 1)
+            v4_titled_leak = [
+                {
+                    "id": "v4_tl_0",
+                    "domain": "personamem_dev",
+                    "question": "Which volcano sits southeast of Seattle?",
+                    "doc_txt": (
+                        "<mem_result>\n"
+                        f"[mem:10]\nTitle: Cascade Volcanoes\n{eval_body}\n[/mem:10]\n"
+                        "[mem:11]\nTitle: Other\nUnrelated sibling note about trails and weather.\n[/mem:11]\n"
+                        "</mem_result>"
+                    ),
+                    "answer": "[mem:10] Mount Rainier",
+                }
+            ]
+            # Must pre-filter cleanly (filtered_eval_p == 1, 0 emitted) and NEVER crash post-audit!
+            emitted_tl, st_tl = bnm.build_v4_nearmiss_abstention_twins(
+                v4_titled_leak, n_pairs=1, chunks_per_row=2, eval_q_hashes=eq_h, eval_p_hashes=ep_h
+            )
+            self.assertEqual(emitted_tl, [])
+            self.assertEqual(st_tl["filtered_eval_p"], 1)
+
+        # P1-3a: Short numeric/2-char answers ("42", "UK") MUST trigger _block_leaks_answer!
+        self.assertTrue(bnm._block_leaks_answer("The port is 42 today", "42", []))
+        self.assertTrue(bnm._block_leaks_answer("The country is UK.", "uk", []))
+        self.assertFalse(bnm._block_leaks_answer("The port is 420 today", "42", []))
+        self.assertFalse(bnm._block_leaks_answer("The duke arrived.", "uk", []))
+
+        # P1-3b: squad2_nearmiss_abs MUST NOT pull swapped-entity article via inv_idx max-overlap!
+        sq_swap = [
+            {
+                "id": "adv_beyonce",
+                "title": "Beyonce",
+                "context": "Beyonce released her debut solo album Dangerously in Love in 2003 in Houston.",
+                "question": "In what year did Madonna release her debut solo album Like a Virgin?",
+                "answers": [],
+                "is_impossible": True,
+                "split": "train",
+            },
+            {
+                "id": "real_madonna",
+                "title": "Madonna",
+                "context": "Madonna released her album Like a Virgin in 1984 to worldwide acclaim.",
+                "question": "When did Madonna release Like a Virgin?",
+                "answers": ["1984"],
+                "is_impossible": False,
+                "split": "train",
+            },
+        ]
+        for k in range(10):
+            sq_swap.append(
+                {
+                    "id": f"unrel_{k}",
+                    "title": f"Botany_{k}",
+                    "context": f"Botanical specimen fern_{k} grows in shaded alpine moss habitats across northern fjords.",
+                    "question": f"Where does fern_{k} grow?",
+                    "answers": ["northern fjords"],
+                    "is_impossible": False,
+                    "split": "train",
+                }
+            )
+        abs_rows, abs_st = bnm.build_squad2_prose_qa_and_nearmiss_rows(
+            sq_swap, n_answerable=0, n_unanswerable=1, chunks_per_row=6, seed=13
+        )
+        self.assertEqual(abs_st["squad2_nearmiss_abs"], 1)
+        self.assertEqual(len(abs_rows), 1)
+        self.assertIn("Title: Beyonce", abs_rows[0]["doc_txt"])
+        self.assertNotIn("Title: Madonna", abs_rows[0]["doc_txt"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
