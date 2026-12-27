@@ -26487,6 +26487,123 @@ class TestBatch8NearMissAndProseQA(unittest.TestCase):
         self.assertIn("Title: Beyonce", abs_rows[0]["doc_txt"])
         self.assertNotIn("Title: Madonna", abs_rows[0]["doc_txt"])
 
+    def test_batch8_stage1_nearmiss_batch_quota_and_abstain_target_canonicalization(self) -> None:
+        """Batch 8 Stage-1 (`#1104`): guaranteed per-step near-miss/prose-QA batch fraction,
+        fail-closed leakage guard, and canonicalization of 'I do not...' abstention targets!
+        """
+        import argparse as _ap
+        import random as _rnd
+        from typing import Mapping as _Mapping
+
+        abstain_canon = "I cannot determine the answer from the available memory records."
+        ns = TestHotfix756PureStdlib._load_lora_helpers(
+            {
+                "_STAGE1_FORBIDDEN_EVAL_MARKERS",
+                "_STAGE1_LEAKAGE_KEYS",
+                "_STRICT_ABSTAIN_ANSWER_RE",
+            },
+            {
+                "assert_disjoint_stage1_nearmiss_source",
+                "_is_abstention_example",
+                "canonicalize_abstain_target_if_needed",
+                "compute_stage1_nearmiss_step_quota",
+                "build_stratified_nearmiss_prose_qa_pool",
+                "build_arg_parser",
+            },
+            extra_ns={
+                "argparse": _ap,
+                "Mapping": _Mapping,
+                "ABSTAIN_ANSWER": abstain_canon,
+                "DEFAULT_PRIMARY_MODEL": "bolt",
+                "SCOPE_LAYERS": {"fa_5_11_17_23": [5, 11, 17, 23], "fa_plus_22": [5, 11, 17, 22, 23]},
+            },
+        )
+
+        # 1. Fail-closed eval-leakage guard on paths & rows (incl. nested metadata)!
+        fn_guard = ns["assert_disjoint_stage1_nearmiss_source"]
+        fn_guard(
+            path_str="/tmp/nearmiss_prose_qa_b8.jsonl",
+            row={"id": "squad2_qa_0001", "source": "squad2_prose_qa", "domain": "squad2_prose_qa"},
+        )
+        with self.assertRaises(ValueError):
+            fn_guard(path_str="/tmp/hotpotqa_500_manifest.jsonl")
+        with self.assertRaises(ValueError):
+            fn_guard(row={"id": "ok", "question_id": "longmemeval_q_1"})
+        with self.assertRaises(ValueError):
+            fn_guard(row={"id": "ok", "metadata": {"benchmark": "locomo"}})
+
+        # 2. Canonicalize ALL abstention targets ("I do not have enough...", "I do not know...",
+        #    "There is insufficient...") to ABSTAIN_ANSWER ("I cannot...") EVEN WITHOUT explicit "abstain": True!
+        fn_canon_abs = ns["canonicalize_abstain_target_if_needed"]
+        for raw_abs in (
+            "I do not have enough evidence in memory to answer this question.",
+            "I do not know based on the retrieved memories; the returned records do not cover this topic.",
+            "There is insufficient evidence in the retrieved memories to answer this question.",
+        ):
+            ex_a = {"answer": raw_abs, "domain": "v4_empty_abstain"}
+            self.assertTrue(ns["_is_abstention_example"](ex_a), f"must detect {raw_abs!r} without abstain flag")
+            changed = fn_canon_abs(ex_a, canonicalize_abstain_targets=True)
+            self.assertTrue(changed)
+            self.assertEqual(ex_a["answer"], abstain_canon)
+            self.assertTrue(ex_a["answer"].lower().startswith("i cannot"))
+        # Leaves factual positives completely untouched!
+        ex_pos = {"answer": "[mem:7] Paris", "abstain": False}
+        self.assertFalse(fn_canon_abs(ex_pos, canonicalize_abstain_targets=True))
+        self.assertEqual(ex_pos["answer"], "[mem:7] Paris")
+        # Disabled flag leaves raw abstention untouched!
+        ex_off = {"answer": "I do not have enough evidence in memory to answer this question."}
+        self.assertFalse(fn_canon_abs(ex_off, canonicalize_abstain_targets=False))
+        self.assertEqual(ex_off["answer"], "I do not have enough evidence in memory to answer this question.")
+
+        # 3. Exact per-step quota computation & balanced round-robin pool stratification!
+        fn_quota = ns["compute_stage1_nearmiss_step_quota"]
+        self.assertEqual(fn_quota(16, 0.35, True), 6)
+        self.assertEqual(fn_quota(16, 0.25, True), 4)
+        self.assertEqual(fn_quota(16, 0.0, True), 0)
+        self.assertEqual(fn_quota(16, 0.35, False), 0)
+        with self.assertRaises(ValueError):
+            fn_quota(16, -0.1, True)
+        with self.assertRaises(ValueError):
+            fn_quota(16, 1.5, True)
+
+        nm_rows = (
+            [{"id": f"sq_{i}", "source": "squad2_prose_qa"} for i in range(10)]
+            + [{"id": f"nma_{i}", "source": "nearmiss_abs_twin"} for i in range(10)]
+            + [{"id": f"nmp_{i}", "source": "nearmiss_pos_twin"} for i in range(10)]
+            + [{"id": f"sqa_{i}", "source": "squad2_nearmiss_abs"} for i in range(10)]
+        )
+        strat = ns["build_stratified_nearmiss_prose_qa_pool"](nm_rows, rng=_rnd.Random(7))
+        self.assertEqual(len(strat), 40)
+        # First 4 draws hit ALL 4 source categories (balanced prose-QA + pos twins + near-miss abstentions!)
+        self.assertEqual(
+            {r["source"] for r in strat[:4]},
+            {"squad2_prose_qa", "nearmiss_abs_twin", "nearmiss_pos_twin", "squad2_nearmiss_abs"},
+        )
+
+        # 4. CLI defaults + parsing + auto-enable wiring check in Stage-1 source
+        p = ns["build_arg_parser"]()
+        d_args = p.parse_args(["--output-dir", "/tmp/s1_nm"])
+        self.assertEqual(d_args.nearmiss_prose_qa_jsonl, [])
+        self.assertIsNone(d_args.nearmiss_prose_qa_batch_fraction)
+        self.assertFalse(d_args.canonicalize_abstain_targets)
+        on_args = p.parse_args(
+            [
+                "--output-dir", "/tmp/s1_nm",
+                "--nearmiss-prose-qa-jsonl", "/tmp/nm.jsonl",
+                "--nearmiss-prose-qa-batch-fraction", "0.375",
+                "--canonicalize-abstain-targets",
+            ]
+        )
+        self.assertEqual(on_args.nearmiss_prose_qa_jsonl, ["/tmp/nm.jsonl"])
+        self.assertAlmostEqual(on_args.nearmiss_prose_qa_batch_fraction, 0.375)
+        self.assertTrue(on_args.canonicalize_abstain_targets)
+
+        src = (TRAIN_DIR / "train_approach2_mongrel_kv_lora.py").read_text(encoding="utf-8")
+        self.assertIn("compute_stage1_nearmiss_step_quota(", src)
+        self.assertIn("canonicalize_abstain_target_if_needed(", src)
+        self.assertIn("requires unambiguous", src)
+        self.assertIn("'I cannot' vs 'I do' 2nd-token IDs", src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

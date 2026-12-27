@@ -662,6 +662,140 @@ def _extract_slot0_cite_decoy_target(
     return (int(m.start(1)), int(m.end(1)), gold_id, slot0_id)
 
 
+_STAGE1_FORBIDDEN_EVAL_MARKERS: Tuple[str, ...] = (
+    "longmemeval",
+    "hotpotqa",
+    "2wiki",
+    "longbench",
+    "locomo",
+    "locked_eval",
+    "locked_120",
+    "locked_372",
+    "gencap",
+)
+_STAGE1_LEAKAGE_KEYS: Tuple[str, ...] = (
+    "source",
+    "domain",
+    "id",
+    "question_id",
+    "sample_id",
+    "dataset",
+    "benchmark",
+)
+
+
+def assert_disjoint_stage1_nearmiss_source(
+    *,
+    path_str: str = "",
+    row: Optional[Mapping[str, Any]] = None,
+    context: str = "",
+) -> None:
+    """Fail-closed eval-leakage guard for Stage-1 `--nearmiss-prose-qa-jsonl` paths & rows (`#1104`)."""
+    if path_str:
+        p_low = str(path_str).lower()
+        for marker in _STAGE1_FORBIDDEN_EVAL_MARKERS:
+            if marker in p_low:
+                raise ValueError(
+                    f"Refusing eval-named --nearmiss-prose-qa-jsonl path {path_str!r} "
+                    f"(matched forbidden marker {marker!r})"
+                )
+    if row is not None:
+        meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
+        for src_map in (row, meta):
+            for key in _STAGE1_LEAKAGE_KEYS:
+                val = str(src_map.get(key) or "").strip().lower()
+                if not val:
+                    continue
+                for marker in _STAGE1_FORBIDDEN_EVAL_MARKERS:
+                    if marker in val:
+                        raise ValueError(
+                            f"Refusing eval-tagged --nearmiss-prose-qa-jsonl row "
+                            f"({context or 'row'}: {key}={val!r}, matched {marker!r})"
+                        )
+
+
+def canonicalize_abstain_target_if_needed(
+    ex: Dict[str, Any],
+    *,
+    canonicalize_abstain_targets: bool,
+) -> bool:
+    """Batch 8 Stage-1 (`#1104`): rewrite any abstention row (`v4_empty_abstain`,
+    `v4_irrelevant_abstain`, etc.) to canonical `ABSTAIN_ANSWER` (`'I cannot determine...'`)
+    so 100% of abstention rows fire `--w20-abstain-token2-margin-weight` and zero Stage-1 CE
+    rows train `'I do'` against it!
+    """
+    if not bool(canonicalize_abstain_targets):
+        return False
+    if not _is_abstention_example(ex):
+        return False
+    cur = str(ex.get("answer") or "").strip()
+    if cur == ABSTAIN_ANSWER:
+        return False
+    ex["answer"] = ABSTAIN_ANSWER
+    return True
+
+
+def compute_stage1_nearmiss_step_quota(
+    grad_accum_steps: int,
+    batch_fraction: float,
+    has_nearmiss_pool: bool,
+) -> int:
+    """Compute exact per-step microbatch quota reserved for `--nearmiss-prose-qa-jsonl` (`#1104`)."""
+    n_mb = max(1, int(grad_accum_steps))
+    frac = float(batch_fraction)
+    if not math.isfinite(frac) or frac < 0.0 or frac > 1.0:
+        raise ValueError(
+            f"--nearmiss-prose-qa-batch-fraction must be in [0.0, 1.0] (got {batch_fraction!r})"
+        )
+    if not bool(has_nearmiss_pool) or frac <= 0.0:
+        return 0
+    return max(1, min(n_mb, int(round(float(n_mb) * frac))))
+
+
+def build_stratified_nearmiss_prose_qa_pool(
+    rows: Sequence[Dict[str, Any]],
+    *,
+    rng: Optional[random.Random] = None,
+) -> List[Dict[str, Any]]:
+    """Interleave `--nearmiss-prose-qa-jsonl` rows round-robin across source buckets
+    (`squad2_prose_qa`, `nearmiss_abs_twin`, `nearmiss_pos_twin`, `squad2_nearmiss_abs`, ...)
+    so every short-run step sees balanced short-entity prose-QA + high-overlap near-miss abstentions.
+    """
+    if not rows:
+        return []
+    r = rng if rng is not None else random.Random(42)
+    by_src: Dict[str, List[Dict[str, Any]]] = {}
+    for item in rows:
+        src = str(item.get("source") or "nearmiss_prose_qa").strip() or "nearmiss_prose_qa"
+        by_src.setdefault(src, []).append(dict(item))
+    preferred_order = (
+        "squad2_prose_qa",
+        "nearmiss_abs_twin",
+        "nearmiss_pos_twin",
+        "squad2_nearmiss_abs",
+    )
+    keys = [k for k in preferred_order if k in by_src]
+    for k in sorted(by_src):
+        if k not in keys:
+            keys.append(k)
+    for k in keys:
+        r.shuffle(by_src[k])
+    out: List[Dict[str, Any]] = []
+    cursors = {k: 0 for k in keys}
+    while len(out) < len(rows):
+        prog = False
+        for k in keys:
+            lst = by_src[k]
+            c = cursors[k]
+            if c < len(lst):
+                out.append(lst[c])
+                cursors[k] = c + 1
+                prog = True
+        if not prog:
+            break
+    return out
+
+
 def build_mongrel_kv_sft_examples(
     sft_paths: Sequence[Path],
     cf_train_path: Optional[Path] = None,
@@ -674,6 +808,7 @@ def build_mongrel_kv_sft_examples(
     extra_sft_paths: Optional[Sequence[Path]] = None,
     extra_sft_upsample: int = 1,
     odd_rank_upsample: int = 1,
+    canonicalize_abstain_targets: bool = False,
     stats_out: Optional[Dict[str, int]] = None,
 ) -> List[Dict[str, str]]:
     """Load and deterministically mix Approach 1 SFT + optional extra SFT + counterfactual rows."""
@@ -692,6 +827,7 @@ def build_mongrel_kv_sft_examples(
     rng = random.Random(seed)
     sft_rows: List[Dict[str, str]] = []
     concise_applied = 0
+    abstain_canon_applied = 0
     for p in sft_paths:
         if not p.is_file():
             raise FileNotFoundError(f"SFT file does not exist: {p}")
@@ -701,6 +837,10 @@ def build_mongrel_kv_sft_examples(
             if ex is not None:
                 file_rows += 1
                 ex.setdefault("source_file", p.stem)
+                if canonicalize_abstain_targets and canonicalize_abstain_target_if_needed(
+                    ex, canonicalize_abstain_targets=True
+                ):
+                    abstain_canon_applied += 1
                 if concise_answer_targets:
                     new_ans, changed = canonicalize_concise_answer_target(ex["answer"])
                     if changed:
@@ -727,6 +867,10 @@ def build_mongrel_kv_sft_examples(
                     if ex.get("source") == "sft":
                         ex["source"] = "extra_sft"
                     ex.setdefault("source_file", ep.stem)
+                    if canonicalize_abstain_targets and canonicalize_abstain_target_if_needed(
+                        ex, canonicalize_abstain_targets=True
+                    ):
+                        abstain_canon_applied += 1
                     if concise_answer_targets:
                         new_ans, changed = canonicalize_concise_answer_target(ex["answer"])
                         if changed:
@@ -748,6 +892,7 @@ def build_mongrel_kv_sft_examples(
     if stats_out is not None:
         stats_out["concise_targets_applied"] = concise_applied
         stats_out["concise_target_upsample"] = concise_target_upsample
+        stats_out["abstain_targets_canonicalized"] = abstain_canon_applied
         stats_out["extra_sft_rows_loaded"] = extra_loaded
         stats_out["extra_sft_rows_used"] = extra_used
         stats_out["extra_sft_upsample"] = extra_sft_upsample
@@ -4367,6 +4512,7 @@ _STRICT_ABSTAIN_ANSWER_RE = re.compile(
     r"^(?:\[mem:none\]\s*)?"
     r"(?:"
     r"i\s+(?:cannot|can't|do\s+not|don't|am\s+unable\s+to)\s+(?:determine|answer|know|find|confirm|verify)\b"
+    r"|i\s+(?:do\s+not|don't)\s+have\s+(?:enough|sufficient|any)\s+(?:evidence|information)\b"
     r"|there\s+is\s+(?:insufficient|no)\s+(?:relevant\s+)?(?:evidence|information|record|records|memory|memories)\b"
     r"|insufficient\s+(?:evidence|information)\b"
     r"|unable\s+to\s+(?:answer|determine)\b"
@@ -4614,6 +4760,7 @@ def _sample_irrelevant_authorized_doc(
     rng: random.Random,
     *,
     max_attempts: int = 32,
+    cur_example: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     """Sample a strictly disjoint authorized `doc_txt` from another non-CF, non-abstention row.
 
@@ -4624,7 +4771,7 @@ def _sample_irrelevant_authorized_doc(
     n = len(examples)
     if n <= 1:
         return None
-    cur = examples[cur_idx]
+    cur = cur_example if cur_example is not None else examples[cur_idx]
     cur_q = str(cur.get("question") or "").strip().lower()
     cur_id = cur.get("id")
     cur_doc = str(cur.get("doc_txt") or "")
@@ -5114,31 +5261,97 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     extra_sft_paths = [Path(p) for p in (getattr(args, "extra_sft_jsonl", None) or []) if str(p).strip()]
     extra_sft_upsample = int(getattr(args, "extra_sft_upsample", 1) or 1)
     odd_rank_upsample = int(getattr(args, "odd_rank_upsample", 1) or 1)
-    sft_build_stats: Dict[str, int] = {}
-    examples = build_mongrel_kv_sft_examples(
-        sft_paths=sft_paths,
-        cf_train_path=cf_train,
-        cf_bank_path=cf_bank,
-        cf_mix_ratio=args.cf_mix_ratio,
-        max_examples=args.max_examples,
-        seed=args.seed,
-        concise_answer_targets=concise_answer_targets,
-        concise_target_upsample=concise_target_upsample,
-        extra_sft_paths=extra_sft_paths or None,
-        extra_sft_upsample=extra_sft_upsample,
-        odd_rank_upsample=odd_rank_upsample,
-        stats_out=sft_build_stats,
+    w20_abstain_tok2_w_pre = float(
+        0.0
+        if getattr(args, "w20_abstain_token2_margin_weight", None) is None
+        else args.w20_abstain_token2_margin_weight
     )
+    canonicalize_abstain_targets = bool(getattr(args, "canonicalize_abstain_targets", False)) or (
+        w20_abstain_tok2_w_pre > 0.0
+    )
+    nearmiss_prose_qa_paths = [
+        Path(p) for p in (getattr(args, "nearmiss_prose_qa_jsonl", None) or []) if str(p).strip()
+    ]
+    nm_frac_raw = getattr(args, "nearmiss_prose_qa_batch_fraction", None)
+    if nm_frac_raw is None:
+        nearmiss_batch_fraction = 0.35 if nearmiss_prose_qa_paths else 0.0
+    else:
+        nearmiss_batch_fraction = float(nm_frac_raw)
+    if not math.isfinite(nearmiss_batch_fraction) or nearmiss_batch_fraction < 0.0 or nearmiss_batch_fraction > 1.0:
+        raise ValueError(
+            f"--nearmiss-prose-qa-batch-fraction must be in [0.0, 1.0] (got {nm_frac_raw!r})"
+        )
+    sft_build_stats: Dict[str, int] = {}
+    examples = (
+        build_mongrel_kv_sft_examples(
+            sft_paths=sft_paths,
+            cf_train_path=cf_train,
+            cf_bank_path=cf_bank,
+            cf_mix_ratio=args.cf_mix_ratio,
+            max_examples=args.max_examples,
+            seed=args.seed,
+            concise_answer_targets=concise_answer_targets,
+            concise_target_upsample=concise_target_upsample,
+            extra_sft_paths=extra_sft_paths or None,
+            extra_sft_upsample=extra_sft_upsample,
+            odd_rank_upsample=odd_rank_upsample,
+            canonicalize_abstain_targets=canonicalize_abstain_targets,
+            stats_out=sft_build_stats,
+        )
+        if (sft_paths or extra_sft_paths or cf_train is not None)
+        else []
+    )
+    nearmiss_examples_raw: List[Dict[str, Any]] = []
+    nearmiss_canon_applied = 0
+    for np_path in nearmiss_prose_qa_paths:
+        assert_disjoint_stage1_nearmiss_source(path_str=str(np_path))
+        if not np_path.is_file():
+            raise FileNotFoundError(f"--nearmiss-prose-qa-jsonl file does not exist: {np_path}")
+        file_rows = 0
+        for lineno, row in enumerate(iter_jsonl(np_path), start=1):
+            assert_disjoint_stage1_nearmiss_source(row=row, context=f"{np_path}:{lineno}")
+            ex_nm = _extract_from_sft_row(row)
+            if ex_nm is not None:
+                file_rows += 1
+                ex_nm.setdefault("source_file", np_path.stem)
+                if canonicalize_abstain_target_if_needed(
+                    ex_nm, canonicalize_abstain_targets=canonicalize_abstain_targets
+                ):
+                    nearmiss_canon_applied += 1
+                if concise_answer_targets:
+                    new_ans, changed = canonicalize_concise_answer_target(ex_nm["answer"])
+                    if changed:
+                        ex_nm["answer"] = new_ans
+                nearmiss_examples_raw.append(ex_nm)
+        if file_rows == 0:
+            raise ValueError(f"--nearmiss-prose-qa-jsonl yielded zero usable rows: {np_path}")
+    nearmiss_examples = build_stratified_nearmiss_prose_qa_pool(
+        nearmiss_examples_raw, rng=random.Random(int(args.seed) + 131)
+    )
+    nearmiss_rows_loaded = len(nearmiss_examples)
+    if nearmiss_examples and nearmiss_batch_fraction == 0.0:
+        examples.extend(nearmiss_examples)
+        random.Random(int(args.seed) + 137).shuffle(examples)
+        nearmiss_examples = []
     concise_targets_applied = int(sft_build_stats.get("concise_targets_applied", 0))
+    abstain_targets_canonicalized = (
+        int(sft_build_stats.get("abstain_targets_canonicalized", 0)) + nearmiss_canon_applied
+    )
     extra_sft_rows_loaded = int(sft_build_stats.get("extra_sft_rows_loaded", 0))
     extra_sft_rows_used = int(sft_build_stats.get("extra_sft_rows_used", 0))
-    if not examples:
+    if not examples and not nearmiss_examples:
         raise RuntimeError("No valid training examples extracted for MongrelKV LoRA SFT.")
     print(
-        f"[mkv-lora] Loaded {len(examples)} examples | scope={args.scope} layers={scope_layers}"
+        f"[mkv-lora] Loaded {len(examples)} base examples | nearmiss_prose_qa={nearmiss_rows_loaded} "
+        f"(batch_frac={nearmiss_batch_fraction:.2f}) | scope={args.scope} layers={scope_layers}"
         + (
             f" | concise_targets_applied={concise_targets_applied} (upsample={concise_target_upsample}x)"
             if concise_answer_targets
+            else ""
+        )
+        + (
+            f" | abstain_targets_canonicalized={abstain_targets_canonicalized}"
+            if canonicalize_abstain_targets
             else ""
         )
         + (
@@ -5252,7 +5465,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             sliding_window=512,
         )
         oscar_calib_ids: List[List[int]] = []
-        for ex_cal in examples:
+        for ex_cal in (examples if examples else nearmiss_examples):
             if len(oscar_calib_ids) >= need_calib:
                 break
             if not ex_cal.get("doc_txt") or _is_cf_or_abstention_example(ex_cal):
@@ -5917,6 +6130,16 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     w20_abstain_tok2_cannot_id, w20_abstain_tok2_do_id = (
         _resolve_abstain_token2_pair(tokenizer) if w20_abstain_token2_margin_weight > 0.0 else (None, None)
     )
+    if w20_abstain_token2_margin_weight > 0.0 and (
+        w20_abstain_tok2_cannot_id is None
+        or w20_abstain_tok2_do_id is None
+        or int(w20_abstain_tok2_cannot_id) == int(w20_abstain_tok2_do_id)
+    ):
+        raise ValueError(
+            f"--w20-abstain-token2-margin-weight={w20_abstain_token2_margin_weight} requires unambiguous "
+            f"'I cannot' vs 'I do' 2nd-token IDs from tokenizer, got "
+            f"({w20_abstain_tok2_cannot_id!r}, {w20_abstain_tok2_do_id!r})"
+        )
     long_ans_anti_eos_applied = 0
     slot0_distractor_ul_applied = 0
     slot0_cite_ul_applied = 0
@@ -5947,7 +6170,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             f"Attention distillation weight > 0 resolved 0 global attention layers for scope={args.scope} ({scope_layers})"
         )
     train_distractor_pool: List[Dict[str, Any]] = (
-        build_train_distractor_block_pool(examples, normalize_headers=normalize_train_mem_headers)
+        build_train_distractor_block_pool(
+            examples if examples else nearmiss_examples,
+            normalize_headers=normalize_train_mem_headers,
+        )
         if u_shape_pad_distractors_to > 0
         else []
     )
@@ -6009,6 +6235,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     # ablations consume identical base augmentation/data draws regardless of W19 flags.
     p10b_rng = random.Random(int(args.seed) ^ 0x19B10B5E)
     ex_idx = 0
+    nearmiss_idx = 0
+    kept_nearmiss_prose_qa = 0
     step_losses: List[float] = []
     step_kl_losses: List[float] = []
     step_p10b_logit_kls: List[float] = []
@@ -6190,16 +6418,42 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         accum_binding_val = 0.0
         accum_binding_count = 0
         window_attempts = 0
+        step_nearmiss_quota = compute_stage1_nearmiss_step_quota(
+            grad_accum, nearmiss_batch_fraction, bool(nearmiss_examples)
+        )
+        step_base_quota = grad_accum - step_nearmiss_quota
+        step_nearmiss_valid = 0
+        step_base_valid = 0
 
         while window_attempts < max_attempts_per_window and valid_count < grad_accum:
             window_attempts += 1
             total_sampled += 1
-            if ex_idx >= len(examples):
-                rng.shuffle(examples)
-                ex_idx = 0
-            cur_ex_idx = ex_idx
-            ex = examples[cur_ex_idx]
-            ex_idx += 1
+            draw_nearmiss = bool(nearmiss_examples) and (
+                not examples
+                or (
+                    step_nearmiss_valid < step_nearmiss_quota
+                    and (
+                        step_base_valid >= step_base_quota
+                        or (step_nearmiss_valid * grad_accum <= valid_count * step_nearmiss_quota)
+                    )
+                )
+            )
+            if draw_nearmiss:
+                if nearmiss_idx >= len(nearmiss_examples):
+                    nearmiss_examples = build_stratified_nearmiss_prose_qa_pool(
+                        nearmiss_examples, rng=rng
+                    )
+                    nearmiss_idx = 0
+                cur_ex_idx = -1
+                ex = nearmiss_examples[nearmiss_idx]
+                nearmiss_idx += 1
+            else:
+                if ex_idx >= len(examples):
+                    rng.shuffle(examples)
+                    ex_idx = 0
+                cur_ex_idx = ex_idx
+                ex = examples[cur_ex_idx]
+                ex_idx += 1
 
             is_abstain_ex_pre = _is_abstention_example(ex)
             req_doc_ids = sorted(
@@ -6257,6 +6511,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         and not is_abstain_ex_pre
                         and not str(ex.get("source") or "").startswith("cf:")
                         and str(ex.get("domain") or "") != "synthetic_temporal_multisession"
+                        and str(ex.get("domain") or "") != "nearmiss_v4_twin"
                         and p10b_rng.random() < u_shape_pad_prob
                     ):
                         padded_doc, n_pad_blks, did_pad = pad_doc_with_train_distractors(
@@ -7294,6 +7549,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 del student_v_hidden, teacher_v_hidden, priv_clean_teacher_logits
                 valid_count += 1
                 total_valid_microbatches += 1
+                if draw_nearmiss:
+                    step_nearmiss_valid += 1
+                    kept_nearmiss_prose_qa += 1
+                else:
+                    step_base_valid += 1
                 kept_by_source[ex["source"]] += 1
                 if is_abstain_ex:
                     kept_abstain += 1
@@ -7688,7 +7948,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                 del s_empty_out, ek_loss
 
                             if irrel_anchor_weight > 0.0:
-                                irrel_doc = _sample_irrelevant_authorized_doc(examples, cur_ex_idx, rng)
+                                irrel_pool = examples if examples else nearmiss_examples
+                                irrel_doc = _sample_irrelevant_authorized_doc(
+                                    irrel_pool, cur_ex_idx, rng, cur_example=ex
+                                )
                                 if irrel_doc:
                                     irrel_sample_hits += 1
                                     safe_irrel = _pack_doc_txt_safely(
@@ -8182,6 +8445,12 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "concise_answer_targets": concise_answer_targets,
         "concise_target_upsample": concise_target_upsample,
         "concise_targets_applied": concise_targets_applied,
+        "canonicalize_abstain_targets": canonicalize_abstain_targets,
+        "abstain_targets_canonicalized": abstain_targets_canonicalized,
+        "nearmiss_prose_qa_jsonl": [str(p) for p in nearmiss_prose_qa_paths],
+        "nearmiss_prose_qa_batch_fraction": nearmiss_batch_fraction,
+        "nearmiss_prose_qa_rows_loaded": nearmiss_rows_loaded,
+        "nearmiss_prose_qa_microbatches": kept_nearmiss_prose_qa,
         "extra_sft_jsonl": [str(p) for p in extra_sft_paths],
         "extra_sft_upsample": extra_sft_upsample,
         "extra_sft_rows_loaded": extra_sft_rows_loaded,
@@ -8457,6 +8726,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--concise-target-upsample", type=int, default=1, help="Wave 10 opt-in: repeat rewritten concise preamble rows N times (1..8, default 1) so short warm-starts override learned preamble reflexes")
     p.add_argument("--extra-sft-jsonl", action="append", default=[], help="Wave 10B opt-in: append verified standalone SFT JSONL slice (e.g. build_multidoc_conflict_slice.py output); fails closed if missing/empty")
     p.add_argument("--extra-sft-upsample", type=int, default=1, help="Wave 10B opt-in: repeat --extra-sft-jsonl rows N times (1..8, default 1)")
+    p.add_argument("--nearmiss-prose-qa-jsonl", action="append", default=[], help="Batch 8 Stage-1 (#1104): disjoint near-miss abstention + SQuAD v2 short-span prose-QA JSONL (leakage-checked fail-closed) mixed at guaranteed per-step quota")
+    p.add_argument("--nearmiss-prose-qa-batch-fraction", type=float, default=None, help="Batch 8 Stage-1 (#1104): exact per-step microbatch fraction in [0.0, 1.0] reserved for --nearmiss-prose-qa-jsonl (default None -> 0.35 when --nearmiss-prose-qa-jsonl is set, else 0.0)")
+    p.add_argument("--canonicalize-abstain-targets", action="store_true", default=False, help="Batch 8 Stage-1 (#1104): rewrite all abstention targets (e.g. 'I do not...') to canonical ABSTAIN_ANSWER ('I cannot determine...') so 100%% fire tok2m (auto-enabled when --w20-abstain-token2-margin-weight > 0)")
     p.add_argument("--slot0-distractor-ul-weight", type=float, default=0.0, help="Wave 16 B1 opt-in: unlikelihood weight against slot-0 distractor literals when gold block is not slot 0 (default 0.0)")
     p.add_argument("--slot0-cite-ul-weight", type=float, default=0.0, help="Mechanism A opt-in: unlikelihood weight against slot-0 decoy [mem:ID] digit tokens at aligned leading citation positions (default 0.0)")
     p.add_argument("--within-gold-sibling-ul-weight", type=float, default=0.0, help="Mechanism B opt-in: unlikelihood weight against uncited sibling literals from the cited gold block itself (default 0.0)")
