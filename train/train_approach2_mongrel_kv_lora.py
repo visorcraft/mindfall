@@ -39,6 +39,7 @@ import re
 import sys
 import time
 from collections import Counter
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -390,6 +391,16 @@ def _preserve_w20_example_metadata(row: Mapping[str, Any], ex: Dict[str, Any]) -
         raw_req = src.get("required_chunk_ids")
         if isinstance(raw_req, (list, tuple)):
             ex["required_chunk_ids"] = [str(x).strip() for x in raw_req if str(x).strip()]
+        raw_fspans = src.get("fact_spans")
+        if isinstance(raw_fspans, (list, tuple)):
+            cleaned_fs = [str(x).strip() for x in raw_fspans if str(x).strip()]
+            if cleaned_fs:
+                ex["fact_spans"] = cleaned_fs
+        raw_forbid = src.get("forbidden_values")
+        if isinstance(raw_forbid, (list, tuple)):
+            cleaned_fb = [str(x).strip() for x in raw_forbid if str(x).strip()]
+            if cleaned_fb:
+                ex["forbidden_values"] = cleaned_fb
         for skey in (
             "id",
             "source",
@@ -404,7 +415,7 @@ def _preserve_w20_example_metadata(row: Mapping[str, Any], ex: Dict[str, Any]) -
             val = src.get(skey)
             if isinstance(val, str) and val.strip():
                 ex[skey] = val.strip()
-        for bkey in ("is_hard_positive", "sparse_needle", "is_abstain", "abstain"):
+        for bkey in ("is_hard_positive", "sparse_needle", "is_abstain", "abstain", "raw_qa_format"):
             if bkey in src and isinstance(src.get(bkey), bool):
                 ex[bkey] = bool(src.get(bkey))
     return ex
@@ -595,16 +606,123 @@ def _extract_slot0_distractor_literals(
     return out
 
 
+_SIBLING_PROPER_NOUN_RE = re.compile(
+    r"\b(?:[A-Z]{2,}|[A-Z][a-z]{2,})(?:\s+(?:[A-Z]{2,}|[A-Z][a-z]{2,})){0,2}\b"
+)
+_SIBLING_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "session",
+        "user",
+        "assistant",
+        "the",
+        "this",
+        "that",
+        "these",
+        "those",
+        "there",
+        "their",
+        "here",
+        "where",
+        "when",
+        "what",
+        "which",
+        "while",
+        "after",
+        "before",
+        "during",
+        "since",
+        "until",
+        "today",
+        "yesterday",
+        "tomorrow",
+        "earlier",
+        "later",
+        "last",
+        "next",
+        "just",
+        "also",
+        "then",
+        "first",
+        "second",
+        "third",
+        "finally",
+        "originally",
+        "instead",
+        "however",
+        "because",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+        "service",
+        "record",
+        "note",
+        "answer",
+        "question",
+        "sure",
+        "yes",
+        "great",
+        "thanks",
+        "thank",
+        "please",
+        "hello",
+    }
+)
+
+
+def _extract_named_entity_candidates(text: str) -> Set[str]:
+    """Extract proper-noun/named-entity phrases (e.g. 'TD Garden', 'Triple Sec', 'Absinthe')
+    while excluding sentence-initial dialogue/calendar stopwords."""
+    cands: Set[str] = set()
+    for m in _SIBLING_PROPER_NOUN_RE.finditer(text or ""):
+        phrase = m.group(0).strip()
+        if len(phrase) < 3:
+            continue
+        parts = phrase.split()
+        # Strip leading stopword if a multi-word match started at sentence start (e.g. "The Xfinity Center").
+        while parts and parts[0].lower() in _SIBLING_STOPWORDS:
+            parts.pop(0)
+        if not parts:
+            continue
+        cleaned = " ".join(parts)
+        if len(cleaned) < 3:
+            continue
+        if len(parts) == 1 and parts[0].lower() in _SIBLING_STOPWORDS:
+            continue
+        if all(p.lower() in _SIBLING_STOPWORDS for p in parts):
+            continue
+        cands.add(cleaned)
+    return cands
+
+
 def _extract_within_gold_sibling_literals(
     doc_txt: str,
     answer: str,
     max_literals: int = 8,
+    extra_fact_spans: Optional[Sequence[str]] = None,
 ) -> List[str]:
-    """Extract non-answer sibling identifiers/numerics from the cited gold block(s) itself.
+    """Extract non-answer sibling identifiers, 1-digit+ numerics, and named entities from the
+    cited gold block(s) itself.
 
-    Targets Mechanism B (right chunk cited, wrong sibling/tail literal copied instead of
-    the requested header symbol). Strictly guards against substring/superstring collisions
-    with any answer symbol.
+    Targets Mechanism B & Step 2 same-cite fact flips (right `[mem:ID]` cited, wrong sibling
+    number/entity copied, e.g. `3 -> 2`, `Xfinity Center -> TD Garden`, `Absinthe -> Triple Sec`).
+    Uses boundary-aware checks for short numeric literals so `"2"` does not falsely collide with
+    `"2024"` or `"[mem:12]"`, while strictly guarding against answer collisions.
     """
     blocks = _split_mem_result_blocks(doc_txt)
     if not blocks:
@@ -620,20 +738,42 @@ def _extract_within_gold_sibling_literals(
     )
     if not gold_bodies.strip():
         return []
-    ans_syms = set(extract_train_exact_symbols(ans_str)) | set(_NUMERIC_LITERAL_RE.findall(ans_str))
+    ans_no_cite = re.sub(r"\[/?mem:[^\]]*\]", " ", ans_str)
+    ans_exact_syms = set(extract_train_exact_symbols(ans_no_cite))
+    ans_nums = set(_NUMERIC_LITERAL_RE.findall(ans_no_cite))
+    ans_entities = _extract_named_entity_candidates(ans_no_cite)
+    ans_fact_spans = {str(s).strip() for s in (extra_fact_spans or ()) if str(s or "").strip()}
+    ans_syms = ans_exact_syms | ans_nums | ans_entities | ans_fact_spans
     if not ans_syms:
         return []
-    gold_cands = set(extract_train_exact_symbols(gold_bodies)) | set(_NUMERIC_LITERAL_RE.findall(gold_bodies))
-    ans_lower = ans_str.lower()
+    non_num_ans_syms = [s for s in ans_syms if not s.isdigit()]
+    gold_exact = set(extract_train_exact_symbols(gold_bodies))
+    gold_nums = set(_NUMERIC_LITERAL_RE.findall(gold_bodies))
+    gold_entities = _extract_named_entity_candidates(gold_bodies)
+    gold_cands = gold_exact | gold_nums | gold_entities
+    ans_no_cite_lower = ans_no_cite.lower()
     ranked = sorted(gold_cands, key=lambda t: (-len(t), t))
     out: List[str] = []
     for tok in ranked:
-        if len(tok) < 4 or tok in cited or tok in ans_syms:
+        if tok in cited or tok in ans_syms:
             continue
-        if tok in ans_str or tok.lower() in ans_lower:
-            continue
-        if _is_symbol_substring_collision(tok, list(ans_syms)):
-            continue
+        if tok.isdigit():
+            if len(tok) < 1:
+                continue
+            if tok in ans_nums:
+                continue
+            if re.search(rf"(?<![A-Za-z0-9_]){re.escape(tok)}(?![A-Za-z0-9_])", ans_no_cite):
+                continue
+            # Also skip numbers that only appear as a date component (YYYY-MM-DD) unless answer is numeric.
+            if (not ans_nums) and len(tok) <= 4:
+                continue
+        else:
+            if len(tok) < 3:
+                continue
+            if tok in ans_no_cite or tok.lower() in ans_no_cite_lower:
+                continue
+            if _is_symbol_substring_collision(tok, non_num_ans_syms):
+                continue
         out.append(tok)
         if len(out) >= max_literals:
             break
@@ -966,6 +1106,334 @@ def build_mongrel_kv_sft_examples(
     )
     rng.shuffle(mixed)
     return mixed
+
+
+def parse_max_abstain_frac(raw: Optional[float]) -> Optional[Fraction]:
+    """Validate `--max-abstain-frac` in [0.0, 1.0] and convert to an exact rational `Fraction`."""
+    if raw is None:
+        return None
+    val = float(raw)
+    if not math.isfinite(val) or val < 0.0 or val > 1.0:
+        raise ValueError(f"--max-abstain-frac must be finite in [0.0, 1.0] (got {raw!r})")
+    return Fraction(str(raw))
+
+
+def cap_post_mix_abstain_rows(
+    rows: Sequence[Dict[str, Any]],
+    max_abstain_frac: Optional[float],
+    *,
+    seed: int = 42,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Stage 1 pre-loop post-mix abstention cap (`#1432`).
+
+    Deterministically drops excess abstain rows (CF first, then extra/non-base SFT, then base SFT)
+    using exact rational arithmetic so ``post_cap_abstain / post_cap_total <= Fraction(str(cap))``
+    holds strictly after dropping. Fails closed if ``cap < 1.0`` and zero positive rows exist.
+    """
+    all_rows = [dict(r) for r in rows]
+    positives: List[Dict[str, Any]] = []
+    abstains: List[Dict[str, Any]] = []
+    for r in all_rows:
+        if _is_abstention_example(r):
+            abstains.append(r)
+        else:
+            positives.append(r)
+    pre_total = len(all_rows)
+    pre_abs = len(abstains)
+    cap = parse_max_abstain_frac(max_abstain_frac)
+    if cap is None or pre_abs == 0 or cap >= Fraction(1, 1):
+        return all_rows, {
+            "max_abstain_frac": None if cap is None else float(max_abstain_frac),
+            "pre_cap_total": pre_total,
+            "pre_cap_abstain": pre_abs,
+            "dropped_abstain": 0,
+            "post_cap_total": pre_total,
+            "post_cap_abstain": pre_abs,
+        }
+    n_pos = len(positives)
+    if n_pos == 0:
+        raise ValueError(
+            f"--max-abstain-frac={max_abstain_frac} cannot be satisfied on an all-abstention pool "
+            f"(pre_cap_abstain={pre_abs}, pre_cap_total={pre_total})"
+        )
+    max_keep = 0 if cap == 0 else int((cap * n_pos) // (Fraction(1, 1) - cap))
+    if pre_abs <= max_keep:
+        return all_rows, {
+            "max_abstain_frac": float(max_abstain_frac),
+            "pre_cap_total": pre_total,
+            "pre_cap_abstain": pre_abs,
+            "dropped_abstain": 0,
+            "post_cap_total": pre_total,
+            "post_cap_abstain": pre_abs,
+        }
+    # Drop priority: CF first, then extra/non-base SFT, then base SFT last.
+    rng = random.Random(int(seed) ^ 0xAB57A11)
+    cf_abs: List[Dict[str, Any]] = []
+    extra_abs: List[Dict[str, Any]] = []
+    base_abs: List[Dict[str, Any]] = []
+    for r in abstains:
+        src = str(r.get("source") or "")
+        if src.startswith("cf:"):
+            cf_abs.append(r)
+        elif src == "sft":
+            base_abs.append(r)
+        else:
+            extra_abs.append(r)
+    rng.shuffle(cf_abs)
+    rng.shuffle(extra_abs)
+    rng.shuffle(base_abs)
+    # Keep priority is the exact reverse of drop priority: base SFT first, then extra, then CF.
+    keep_ordered = base_abs + extra_abs + cf_abs
+    kept_abs = keep_ordered[:max_keep]
+    dropped = pre_abs - len(kept_abs)
+    out = positives + kept_abs
+    random.Random(int(seed) ^ 0x51C3CA9).shuffle(out)
+    if out and Fraction(len(kept_abs), len(out)) > cap:
+        raise AssertionError("Post-cap abstain ratio unexpectedly exceeded rational cap")
+    return out, {
+        "max_abstain_frac": float(max_abstain_frac),
+        "pre_cap_total": pre_total,
+        "pre_cap_abstain": pre_abs,
+        "dropped_abstain": dropped,
+        "post_cap_total": len(out),
+        "post_cap_abstain": len(kept_abs),
+    }
+
+
+def cap_post_mix_abstain_pools(
+    examples: Sequence[Dict[str, Any]],
+    nearmiss_examples: Sequence[Dict[str, Any]],
+    max_abstain_frac: Optional[float],
+    *,
+    seed: int = 42,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
+    """Stage 1 joint pre-loop abstention cap across `examples` + `nearmiss_examples` (`#1465` P0-1).
+
+    Guarantees ``post_cap_abstain / post_cap_total <= Fraction(str(max_abstain_frac))`` jointly
+    even when `nearmiss_examples` is 100% abstentions (`nm_has_pos == False`), dropping CF first,
+    then extra/nearmiss abstentions, then base SFT abstentions.
+    """
+    ex_list = [dict(r) for r in examples]
+    nm_list = [dict(r) for r in nearmiss_examples]
+    ex_pos = [r for r in ex_list if not _is_abstention_example(r)]
+    ex_abs = [r for r in ex_list if _is_abstention_example(r)]
+    nm_pos = [r for r in nm_list if not _is_abstention_example(r)]
+    nm_abs = [r for r in nm_list if _is_abstention_example(r)]
+    pre_total = len(ex_list) + len(nm_list)
+    pre_abs = len(ex_abs) + len(nm_abs)
+    cap = parse_max_abstain_frac(max_abstain_frac)
+    if cap is None or pre_abs == 0 or cap >= Fraction(1, 1):
+        return ex_list, nm_list, {
+            "max_abstain_frac": None if cap is None else float(max_abstain_frac),
+            "pre_cap_total": pre_total,
+            "pre_cap_abstain": pre_abs,
+            "dropped_abstain": 0,
+            "post_cap_total": pre_total,
+            "post_cap_abstain": pre_abs,
+        }
+    n_pos_all = len(ex_pos) + len(nm_pos)
+    if n_pos_all == 0:
+        raise ValueError(
+            f"--max-abstain-frac={max_abstain_frac} cannot be satisfied with zero positive rows "
+            f"(pre_cap_abstain={pre_abs}, pre_cap_total={pre_total})"
+        )
+    max_keep = 0 if cap == 0 else int((cap * n_pos_all) // (Fraction(1, 1) - cap))
+    if pre_abs <= max_keep:
+        return ex_list, nm_list, {
+            "max_abstain_frac": float(max_abstain_frac),
+            "pre_cap_total": pre_total,
+            "pre_cap_abstain": pre_abs,
+            "dropped_abstain": 0,
+            "post_cap_total": pre_total,
+            "post_cap_abstain": pre_abs,
+        }
+
+    # Assign keep priority across both pools: base SFT first -> extra/nearmiss second -> CF last.
+    rng = random.Random(int(seed) ^ 0xAB57A11)
+    tagged_base: List[Tuple[str, Dict[str, Any]]] = []
+    tagged_extra: List[Tuple[str, Dict[str, Any]]] = []
+    tagged_cf: List[Tuple[str, Dict[str, Any]]] = []
+    for pool_tag, pool_abs in (("ex", ex_abs), ("nm", nm_abs)):
+        for r in pool_abs:
+            src = str(r.get("source") or "")
+            if src.startswith("cf:"):
+                tagged_cf.append((pool_tag, r))
+            elif pool_tag == "ex" and src == "sft":
+                tagged_base.append((pool_tag, r))
+            else:
+                tagged_extra.append((pool_tag, r))
+    rng.shuffle(tagged_base)
+    rng.shuffle(tagged_extra)
+    rng.shuffle(tagged_cf)
+    kept_tagged = (tagged_base + tagged_extra + tagged_cf)[:max_keep]
+    kept_ex_abs = [r for ptag, r in kept_tagged if ptag == "ex"]
+    kept_nm_abs = [r for ptag, r in kept_tagged if ptag == "nm"]
+
+    out_ex = ex_pos + kept_ex_abs
+    out_nm = nm_pos + kept_nm_abs
+    random.Random(int(seed) ^ 0x51C3CA9).shuffle(out_ex)
+    random.Random(int(seed) ^ 0x51C3CAB).shuffle(out_nm)
+    post_abs = len(kept_ex_abs) + len(kept_nm_abs)
+    post_total = len(out_ex) + len(out_nm)
+    if post_total > 0 and Fraction(post_abs, post_total) > cap:
+        raise AssertionError("Joint post-cap abstain ratio exceeded rational cap")
+    return out_ex, out_nm, {
+        "max_abstain_frac": float(max_abstain_frac),
+        "pre_cap_total": pre_total,
+        "pre_cap_abstain": pre_abs,
+        "dropped_abstain": pre_abs - post_abs,
+        "post_cap_total": post_total,
+        "post_cap_abstain": post_abs,
+    }
+
+
+def resolve_cf_forbidden_targets_by_pos(
+    tokenizer: Any,
+    forbidden_values: Sequence[str],
+    qa_ids: Sequence[int],
+    q_len: int,
+    *,
+    ans_text: str = "",
+    ans_offsets: Sequence[Tuple[int, int]] = (),
+    eos_ids: Sequence[int] = (),
+    max_logit_pos: Optional[int] = None,
+) -> Dict[int, List[int]]:
+    """Map answer-aligned logit positions `p_idx -> [forbidden_token_ids]` with per-position
+    gold-next-token protection (`#1465` P1-3).
+
+    Fixes the 1-digit SentencePiece bug where protecting `set(ans_ids)` dropped digits of
+    `prior_default` that happened to appear later in a multi-digit answer (e.g. `answer="83013"`,
+    `forbidden="389"`). Also advances to the first divergent token when a forbidden value shares
+    a prefix with the gold answer (e.g. `"82818"` vs `"83013"` -> penalizes `'2'` after `'8'`).
+    """
+    if not forbidden_values or q_len <= 0 or len(qa_ids) <= q_len:
+        return {}
+    eos_set = {int(e) for e in eos_ids if isinstance(e, int) and e >= 0}
+    cite_prefix_set: Set[int] = set()
+    for probe in ("[", "[mem:"):
+        p_ids = tokenizer(probe, add_special_tokens=False).input_ids
+        if p_ids:
+            cite_prefix_set.add(int(p_ids[0]))
+
+    ans_ids = [int(x) for x in qa_ids[q_len:]]
+    base_starts: List[int] = [q_len - 1]
+    lead_fn = globals().get("_leading_cite_close_token_pos")
+    if callable(lead_fn) and ans_text and ans_offsets:
+        cite_end = lead_fn(ans_text, ans_offsets)
+        if cite_end is not None:
+            pc_start = q_len + int(cite_end)
+            if pc_start not in base_starts:
+                base_starts.append(pc_start)
+
+    by_pos: Dict[int, List[int]] = {}
+    seen_per_pos: Dict[int, Set[int]] = {}
+    for raw_fv in forbidden_values:
+        fv = str(raw_fv or "").strip()
+        if not fv:
+            continue
+        for base_p in base_starts:
+            # For post-cite onset, also check space-prefixed variant; for raw onset, bare & space.
+            variants = (fv, " " + fv)
+            for fvar in variants:
+                f_ids = [int(x) for x in tokenizer(fvar, add_special_tokens=False).input_ids]
+                if not f_ids:
+                    continue
+                # Find first divergent position relative to gold continuation starting at `base_p + 1`.
+                div_offset = 0
+                gold_start_idx = base_p + 1
+                while (
+                    div_offset < len(f_ids)
+                    and (gold_start_idx + div_offset) < len(qa_ids)
+                    and int(f_ids[div_offset]) == int(qa_ids[gold_start_idx + div_offset])
+                ):
+                    div_offset += 1
+                if div_offset >= len(f_ids):
+                    continue
+                target_p = base_p + div_offset
+                if target_p < 0 or (target_p + 1) >= len(qa_ids):
+                    continue
+                if max_logit_pos is not None and target_p >= int(max_logit_pos):
+                    continue
+                gold_next_tid = int(qa_ids[target_p + 1])
+                cand_tid = int(f_ids[div_offset])
+                if cand_tid == gold_next_tid or cand_tid in eos_set:
+                    continue
+                if target_p == (q_len - 1) and ans_ids and ans_ids[0] in cite_prefix_set and cand_tid in cite_prefix_set:
+                    continue
+                sp = seen_per_pos.setdefault(target_p, set())
+                if cand_tid not in sp:
+                    sp.add(cand_tid)
+                    by_pos.setdefault(target_p, []).append(cand_tid)
+    return by_pos
+
+
+class StepWindowCommitTracker:
+    """Stage 2 runtime exact-rational abstention gate + transactional window counters (`#1432`).
+
+    Enforces ``Fraction(next_abs, next_total) <= cap`` strictly BEFORE forward passes and buffers
+    per-window counts (`window_total`, `window_abstain`, `window_nearmiss`, `window_by_source`) so
+    discarded non-finite gradient windows roll back cleanly without polluting committed totals.
+    """
+
+    def __init__(self, max_abstain_frac: Optional[float] = None) -> None:
+        self.cap: Optional[Fraction] = parse_max_abstain_frac(max_abstain_frac)
+        self.committed_total: int = 0
+        self.committed_abstain: int = 0
+        self.committed_nearmiss: int = 0
+        self.committed_by_source: Counter[str] = Counter()
+        self.window_total: int = 0
+        self.window_abstain: int = 0
+        self.window_nearmiss: int = 0
+        self.window_by_source: Counter[str] = Counter()
+        self.discarded_windows: int = 0
+
+    def begin_window(self) -> None:
+        self.window_total = 0
+        self.window_abstain = 0
+        self.window_nearmiss = 0
+        self.window_by_source = Counter()
+
+    def can_accept_abstain(self) -> bool:
+        if self.cap is None:
+            return True
+        next_abs = self.committed_abstain + self.window_abstain + 1
+        next_total = self.committed_total + self.window_total + 1
+        return Fraction(next_abs, next_total) <= self.cap
+
+    def record_microbatch(
+        self,
+        source: str,
+        *,
+        is_abstain: bool,
+        is_nearmiss: bool = False,
+    ) -> None:
+        self.window_total += 1
+        if is_abstain:
+            self.window_abstain += 1
+        if is_nearmiss:
+            self.window_nearmiss += 1
+        self.window_by_source[str(source or "sft")] += 1
+
+    def discard_window(self) -> None:
+        if self.window_total > 0:
+            self.discarded_windows += 1
+        self.begin_window()
+
+    def commit_window(self) -> None:
+        self.committed_total += self.window_total
+        self.committed_abstain += self.window_abstain
+        self.committed_nearmiss += self.window_nearmiss
+        self.committed_by_source.update(self.window_by_source)
+        self.begin_window()
+        if (
+            self.cap is not None
+            and self.committed_total > 0
+            and Fraction(self.committed_abstain, self.committed_total) > self.cap
+        ):
+            raise RuntimeError(
+                f"Committed abstention ratio {self.committed_abstain}/{self.committed_total} "
+                f"exceeded --max-abstain-frac={self.cap}"
+            )
 
 
 _MEM_CITE_ID_RE = re.compile(r"\[mem:(\d+)\]")
@@ -1312,31 +1780,79 @@ def _gold_factual_spans_retained(
     packed_doc: str,
     required_hits: Sequence[Dict[str, Any]],
     answer: str,
+    *,
+    fact_spans: Optional[Sequence[str]] = None,
 ) -> bool:
-    """Return True iff every gold factual token present in uncompacted required hits survives in `packed_doc`."""
-    req_body = "\n".join(str(h.get("content") or "") for h in required_hits)
-    if not req_body:
+    """Return True iff every gold factual token (and optional explicit `fact_spans`) present in each
+    uncompacted required hit survives inside that specific cited/required block in `packed_doc`
+    (never satisfied merely because an unrelated distractor block happened to contain the token).
+    """
+    if not required_hits:
         return True
     gold_toks = _extract_gold_factual_tokens(answer)
-    if not gold_toks:
+    extra_spans = [str(s).strip() for s in (fact_spans or ()) if str(s or "").strip()]
+    if not gold_toks and not extra_spans:
         return True
-    req_low = req_body.lower()
-    pack_low = packed_doc.lower()
-    for tok in gold_toks:
-        if len(tok) < 3:
-            pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(tok)}(?![A-Za-z0-9_])")
-            if pat.search(req_body) and not pat.search(packed_doc):
+
+    def _tokens_survive_in_pair(req_body: str, packed_body: str) -> bool:
+        if not req_body:
+            return True
+        req_low = req_body.lower()
+        pack_low = packed_body.lower()
+        for tok in gold_toks:
+            if len(tok) < 3:
+                pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(tok)}(?![A-Za-z0-9_])")
+                if pat.search(req_body) and not pat.search(packed_body):
+                    return False
+                continue
+            t_low = tok.lower()
+            is_code = ("_" in tok) or ("::" in tok) or ("-" in tok) or any(c.isdigit() for c in tok)
+            if is_code:
+                if tok in req_body and tok not in packed_body:
+                    return False
+            else:
+                if t_low in req_low and t_low not in pack_low:
+                    return False
+        for sp in extra_spans:
+            if sp.isdigit() or len(sp) < 3:
+                pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(sp)}(?![A-Za-z0-9_])")
+                if pat.search(req_body) and not pat.search(packed_body):
+                    return False
+            else:
+                sp_low = sp.lower()
+                if sp_low in req_low and sp_low not in pack_low:
+                    return False
+        return True
+
+    split_fn = globals().get("_split_mem_result_blocks")
+    if callable(split_fn):
+        packed_blocks = split_fn(packed_doc)
+    else:
+        packed_blocks = [
+            (m.group(1), m.group(0))
+            for m in re.finditer(r"\[mem:(\d+)[^\]]*\](.*?)\[/mem:\1\]", packed_doc, re.DOTALL)
+        ]
+    req_ids_present = [str(h.get("id")).strip() for h in required_hits if h.get("id") is not None and str(h.get("id")).strip()]
+    if packed_blocks and req_ids_present:
+        packed_by_id: Dict[str, str] = {}
+        for mid, blk in packed_blocks:
+            body = re.sub(r"^\[mem:[^\]]+\]\s*|\s*\[/mem:[^\]]+\]$", "", blk).strip()
+            smid = str(mid).strip()
+            packed_by_id[smid] = (packed_by_id[smid] + "\n" + body) if smid in packed_by_id else body
+        for h in required_hits:
+            rid = str(h.get("id") or "").strip()
+            req_body = str(h.get("content") or "")
+            if not rid:
+                continue
+            if rid not in packed_by_id:
                 return False
-            continue
-        t_low = tok.lower()
-        is_code = ("_" in tok) or ("::" in tok) or ("-" in tok) or any(c.isdigit() for c in tok)
-        if is_code:
-            if tok in req_body and tok not in packed_doc:
+            if not _tokens_survive_in_pair(req_body, packed_by_id[rid]):
                 return False
-        else:
-            if t_low in req_low and t_low not in pack_low:
-                return False
-    return True
+        return True
+
+    # Fallback for plain non-`<mem_result>` documents without block IDs.
+    req_body = "\n".join(str(h.get("content") or "") for h in required_hits)
+    return _tokens_survive_in_pair(req_body, packed_doc)
 
 
 def _pack_doc_txt_with_eval_packer(
@@ -1349,6 +1865,7 @@ def _pack_doc_txt_with_eval_packer(
     normalize_headers: bool = False,
     required_doc_ids: Optional[Sequence[Any]] = None,
     compaction_stats: Optional[Dict[str, int]] = None,
+    fact_spans: Optional[Sequence[str]] = None,
 ) -> Optional[str]:
     """Pack training `[mem:ID]` blocks through the exact eval packer (`_pack_evidence_hits_within_budget`).
 
@@ -1438,7 +1955,12 @@ def _pack_doc_txt_with_eval_packer(
     if (
         packed_doc
         and _all_cited_ids_retained(packed_doc, answer, required_doc_ids=required_doc_ids)
-        and (not req_only_hits or _gold_factual_spans_retained(packed_doc, req_only_hits, answer))
+        and (
+            not req_only_hits
+            or _gold_factual_spans_retained(
+                packed_doc, req_only_hits, answer, fact_spans=fact_spans
+            )
+        )
     ):
         if compaction_stats is not None:
             compaction_stats["uniform_compacted_kept"] = (
@@ -1547,6 +2069,7 @@ def _pack_doc_txt_safely(
     required_doc_ids: Optional[Sequence[Any]] = None,
     use_eval_packer: bool = False,
     question: str = "",
+    fact_spans: Optional[Sequence[str]] = None,
 ) -> Optional[str]:
     """Normalize and pack `[mem:ID]...[/mem:ID]` blocks inside `<mem_result>...</mem_result>`.
 
@@ -1566,6 +2089,7 @@ def _pack_doc_txt_safely(
             answer=answer,
             normalize_headers=normalize_headers,
             required_doc_ids=required_doc_ids,
+            fact_spans=fact_spans,
         )
     if normalize_headers:
         doc_txt = _normalize_mem_block_headers_to_eval_schema(doc_txt)
@@ -1621,22 +2145,64 @@ def _pack_doc_txt_safely(
     return _wrap(kept)
 
 
-_NUMERIC_LITERAL_RE = re.compile(r"\b\d{2,}\b")
+_NUMERIC_LITERAL_RE = re.compile(r"\b\d+\b")
 
 
-def _extract_copied_symbols(doc_txt: str, answer: str) -> List[str]:
-    """Return exact code/numeric symbols appearing in both retained evidence body and answer (P2-06)."""
+def _extract_copied_symbols(
+    doc_txt: str,
+    answer: str,
+    extra_fact_spans: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """Return exact code symbols, 1-digit+ numerics, and verified `fact_spans` appearing in both
+    retained evidence body and answer (P2-06 + Step 2 `#1432`)."""
     if not doc_txt or not answer:
         return []
-    blocks = MEM_HIT_BLOCK_RE.findall(doc_txt)
-    evidence_body = "\n".join(blocks) if blocks else doc_txt
-    # Strip `[mem:...]` attribute headers so headers/XML do not pollute symbol matching.
-    evidence_body = re.sub(r"\[/?mem:[^\]]*\]", " ", evidence_body)
-    ans_syms = set(extract_train_exact_symbols(answer)) | set(_NUMERIC_LITERAL_RE.findall(answer))
-    if not ans_syms:
-        return []
+    blocks = _split_mem_result_blocks(doc_txt)
+    ans_no_cite = re.sub(r"\[/?mem:[^\]]*\]", " ", answer)
+    cited_ids = set(_MEM_CITE_ID_RE.findall(answer))
+    if blocks:
+        target_blocks = [blk for bid, blk in blocks if bid in cited_ids] if cited_ids else [blk for _, blk in blocks]
+        if not target_blocks:
+            target_blocks = [blk for _, blk in blocks]
+        evidence_body = "\n".join(
+            re.sub(r"^\[mem:[^\]]+\]\s*|\s*\[/mem:[^\]]+\]$", "", blk)
+            for blk in target_blocks
+        )
+    else:
+        raw_blocks = MEM_HIT_BLOCK_RE.findall(doc_txt)
+        evidence_body = "\n".join(raw_blocks) if raw_blocks else doc_txt
+        evidence_body = re.sub(r"\[/?mem:[^\]]*\]", " ", evidence_body)
+
+    ans_syms = set(extract_train_exact_symbols(ans_no_cite)) | set(_NUMERIC_LITERAL_RE.findall(ans_no_cite))
     doc_syms = set(extract_train_exact_symbols(evidence_body)) | set(_NUMERIC_LITERAL_RE.findall(evidence_body))
-    return [s for s in sorted(ans_syms) if s in doc_syms]
+    matched: Set[str] = {s for s in ans_syms if s in doc_syms}
+
+    # Include explicit per-row `fact_spans` (e.g. "Xfinity Center", "Absinthe", "3") verified in BOTH
+    # the answer body and the retained cited/evidence body, preserving exact answer substring casing.
+    if extra_fact_spans:
+        ev_low = evidence_body.lower()
+        for raw_sp in extra_fact_spans:
+            sp = str(raw_sp or "").strip()
+            if not sp:
+                continue
+            if sp.isdigit():
+                pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(sp)}(?![A-Za-z0-9_])")
+                if pat.search(ans_no_cite) and pat.search(evidence_body):
+                    matched.add(sp)
+                continue
+            if len(sp) < 2:
+                continue
+            # Match in evidence (exact or case-insensitive for prose entities) and locate exact casing in answer.
+            in_ev = (sp in evidence_body) or (sp.lower() in ev_low)
+            if not in_ev:
+                continue
+            if sp in ans_no_cite:
+                matched.add(sp)
+            else:
+                m_ans = re.search(re.escape(sp), ans_no_cite, re.IGNORECASE)
+                if m_ans is not None:
+                    matched.add(m_ans.group(0))
+    return sorted(matched)
 
 
 def run_contrastive_binding_forwards_and_backward(
@@ -1797,20 +2363,97 @@ _LAYER_KV_PROJ_PARAM_RE = re.compile(
 )
 
 
+BOLT_SHARED_READOUT_LAYERS: Tuple[int, ...] = (29, 35, 41)
+
+ANTI_REFUSAL_BASE_PHRASE = "I cannot determine the answer because"
+ANTI_REFUSAL_ACCESS_PHRASES: Tuple[str, ...] = (
+    "I do not have access to personal information",
+    "I don't have access to your personal information",
+    "I cannot access your personal information",
+    "As an AI, I do not have access to personal information",
+)
+
+
+def build_anti_refusal_prefix_id_lists(
+    tokenizer: Any,
+    *,
+    include_access_phrases: bool = False,
+) -> List[List[int]]:
+    """Resolve deduplicated refusal-template token ID sequences (len >= 2) for T1 refusal UL."""
+    phrases: List[str] = [ANTI_REFUSAL_BASE_PHRASE]
+    if include_access_phrases:
+        phrases.extend(ANTI_REFUSAL_ACCESS_PHRASES)
+    out: List[List[int]] = []
+    seen: Set[Tuple[int, ...]] = set()
+    for ph in phrases:
+        ids = [int(x) for x in tokenizer(ph, add_special_tokens=False).input_ids[:12]]
+        if len(ids) >= 2:
+            key = tuple(ids)
+            if key not in seen:
+                seen.add(key)
+                out.append(ids)
+    return out
+
+
+def resolve_shared_readout_layer_indices(
+    layers: Sequence[Any],
+    scope_layers: Sequence[int],
+    *,
+    full_donor_layer: int = 23,
+    include_shared_readout_layers: bool = False,
+) -> List[int]:
+    """Return Bolt global shared-KV consumer readout layer indices (`q_proj`/`o_proj`).
+
+    Always includes non-sliding layers with `is_kv_shared_layer=True` when `full_donor_layer`
+    is in `scope_layers`; when `include_shared_readout_layers=True`, also explicitly includes
+    canonical Bolt shared full-attention consumer layers `(29, 35, 41)` present in `layers`.
+    """
+    scope_set = {int(i) for i in scope_layers}
+    if int(full_donor_layer) not in scope_set:
+        return []
+    shared: Set[int] = set()
+    for idx, lyr in enumerate(layers):
+        attn = getattr(lyr, "self_attn", None)
+        if attn is None:
+            continue
+        is_sl = bool(
+            getattr(attn, "is_sliding", False)
+            or getattr(attn, "layer_type", "") == "sliding_attention"
+        )
+        if is_sl:
+            continue
+        if bool(getattr(attn, "is_kv_shared_layer", False)):
+            shared.add(int(idx))
+    if include_shared_readout_layers:
+        n_layers = len(layers)
+        for sh_idx in BOLT_SHARED_READOUT_LAYERS:
+            if sh_idx < n_layers:
+                shared.add(int(sh_idx))
+    return sorted(shared)
+
+
 def resolve_global_only_lora_target_regex(
     model: Any,
     layers: Sequence[Any],
     scope_layers: Sequence[int],
     *,
     full_donor_layer: int = 23,
+    include_shared_readout_layers: bool = False,
 ) -> str:
     """Build a PEFT `target_modules` regex strictly targeting global attention projections ONLY:
     owning global layers (`q/k/v/o_proj`) + shared global KV consumers (`q/o_proj`).
     Leaves 100% of SWA layers, MLPs, embeddings, multimodal towers, and LM head frozen (`W20G`/`W20H`).
     """
     scope_set = {int(i) for i in scope_layers}
+    shared_set = set(
+        resolve_shared_readout_layer_indices(
+            layers,
+            scope_layers,
+            full_donor_layer=full_donor_layer,
+            include_shared_readout_layers=include_shared_readout_layers,
+        )
+    )
     owning: List[int] = []
-    shared: List[int] = []
     for idx, lyr in enumerate(layers):
         attn = lyr.self_attn
         is_sl = bool(
@@ -1819,11 +2462,9 @@ def resolve_global_only_lora_target_regex(
         )
         if is_sl:
             continue
-        if bool(getattr(attn, "is_kv_shared_layer", False)):
-            if int(full_donor_layer) in scope_set:
-                shared.append(idx)
-        elif idx in scope_set:
+        if idx not in shared_set and idx in scope_set:
             owning.append(idx)
+    shared = sorted(shared_set)
     if not owning and not shared:
         raise RuntimeError(
             f"--global-only-lora matched 0 global attention layers for scope={sorted(scope_set)}"
@@ -4733,7 +5374,18 @@ def _is_abstention_example(ex: Dict[str, Any]) -> bool:
         return False
     if ans_s == ABSTAIN_ANSWER:
         return True
-    return bool(_STRICT_ABSTAIN_ANSWER_RE.match(ans_s))
+    if _STRICT_ABSTAIN_ANSWER_RE.match(ans_s):
+        return True
+    try:
+        from eval_longmemeval_s import is_access_refusal_prediction as _is_acc_ref
+    except ImportError:
+        try:
+            from train.eval_longmemeval_s import is_access_refusal_prediction as _is_acc_ref
+        except ImportError:
+            _is_acc_ref = None
+    if _is_acc_ref is not None and _is_acc_ref(ans_s)[0]:
+        return True
+    return False
 
 
 def _is_cf_or_abstention_example(ex: Dict[str, Any]) -> bool:
@@ -5868,6 +6520,30 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     extra_sft_rows_used = int(sft_build_stats.get("extra_sft_rows_used", 0))
     if not examples and not nearmiss_examples:
         raise RuntimeError("No valid training examples extracted for MongrelKV LoRA SFT.")
+
+    # Step 2 (`#1432` / `#1465` P0-1): Stage 1 exact joint pre-loop post-mix abstention cap.
+    raw_max_abstain_frac = getattr(args, "max_abstain_frac", None)
+    max_abstain_frac_val: Optional[float] = (
+        None if raw_max_abstain_frac is None else float(raw_max_abstain_frac)
+    )
+    examples, nearmiss_examples, abstain_cap_stats = cap_post_mix_abstain_pools(
+        examples,
+        nearmiss_examples,
+        max_abstain_frac_val,
+        seed=int(args.seed) + 193,
+    )
+    if max_abstain_frac_val is not None:
+        if nearmiss_examples:
+            nearmiss_examples = build_stratified_nearmiss_prose_qa_pool(
+                nearmiss_examples, rng=random.Random(int(args.seed) + 199)
+            )
+        print(
+            f"[mkv-lora] Pre-loop --max-abstain-frac={max_abstain_frac_val}: "
+            f"abstain {abstain_cap_stats['pre_cap_abstain']}/{abstain_cap_stats['pre_cap_total']} -> "
+            f"{abstain_cap_stats['post_cap_abstain']}/{abstain_cap_stats['post_cap_total']} "
+            f"(dropped={abstain_cap_stats['dropped_abstain']})",
+            flush=True,
+        )
     print(
         f"[mkv-lora] Loaded {len(examples)} base examples | nearmiss_prose_qa={nearmiss_rows_loaded} "
         f"(batch_frac={nearmiss_batch_fraction:.2f}) | scope={args.scope} layers={scope_layers}"
@@ -6111,6 +6787,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
 
     # Language-only LoRA targeting (or warm-start / in-memory merge from --init-adapter).
     global_only_lora = bool(getattr(args, "global_only_lora", False))
+    include_shared_readout_layers = bool(getattr(args, "include_shared_readout_layers", False))
     merge_init_before_global_only = bool(getattr(args, "merge_init_adapter_before_global_only", False))
     freeze_mlp_lora = bool(getattr(args, "freeze_mlp_lora", False))
     effective_base_model_ref = str(folded_base_model_dir or args.model or "").strip()
@@ -6147,7 +6824,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             base_model = PeftModel.from_pretrained(base_model, str(ap), is_trainable=False).merge_and_unload()
             base_layers_gl = _find_decoder_layers(base_model)
             target_modules = resolve_global_only_lora_target_regex(
-                base_model, base_layers_gl, scope_layers
+                base_model,
+                base_layers_gl,
+                scope_layers,
+                include_shared_readout_layers=include_shared_readout_layers,
             )
             print(f"[mkv-lora] Global-only LoRA target regex: {target_modules}", flush=True)
             lora_cfg = LoraConfig(
@@ -6181,7 +6861,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         if global_only_lora:
             base_layers_gl = _find_decoder_layers(base_model)
             target_modules = resolve_global_only_lora_target_regex(
-                base_model, base_layers_gl, scope_layers
+                base_model,
+                base_layers_gl,
+                scope_layers,
+                include_shared_readout_layers=include_shared_readout_layers,
             )
             print(f"[mkv-lora] Global-only LoRA target regex: {target_modules}", flush=True)
         else:
@@ -6264,6 +6947,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     anti_bare_cite_cf_prob = float(getattr(args, "anti_bare_cite_cf_prob", 0.25) or 0.0)
     anti_refusal_weight = float(getattr(args, "anti_refusal_weight", 0.0) or 0.0)
     anti_refusal_prob = float(getattr(args, "anti_refusal_prob", 0.50) or 0.0)
+    anti_refusal_include_access_phrases = bool(
+        getattr(args, "anti_refusal_include_access_phrases", False)
+    )
+    cf_unlikelihood_weight = float(getattr(args, "cf_unlikelihood_weight", 0.0) or 0.0)
     short_qa_eos_weight = float(getattr(args, "short_qa_eos_weight", 0.0) or 0.0)
     w20_direct_eos_margin_weight = float(
         0.0 if getattr(args, "w20_direct_eos_margin_weight", None) is None else args.w20_direct_eos_margin_weight
@@ -6556,6 +7243,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         raise ValueError(f"--anti-refusal-weight must be finite >= 0 (got {anti_refusal_weight!r})")
     if not math.isfinite(anti_refusal_prob) or not (0.0 <= anti_refusal_prob <= 1.0):
         raise ValueError(f"--anti-refusal-prob must be in [0, 1] (got {anti_refusal_prob!r})")
+    if not math.isfinite(cf_unlikelihood_weight) or cf_unlikelihood_weight < 0.0:
+        raise ValueError(
+            f"--cf-unlikelihood-weight must be finite >= 0 (got {cf_unlikelihood_weight!r})"
+        )
     if not math.isfinite(short_qa_eos_weight) or short_qa_eos_weight < 0.0:
         raise ValueError(f"--short-qa-eos-weight must be finite >= 0 (got {short_qa_eos_weight!r})")
     if not math.isfinite(w20_direct_eos_margin_weight) or w20_direct_eos_margin_weight < 0.0:
@@ -6750,8 +7441,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     eos_ids = sorted(resolve_eos_token_ids(peft_model, tokenizer))
     eos_tok = eos_ids[0] if eos_ids else (tokenizer.eos_token_id or 1)
     echo_tok_ids = resolve_protocol_echo_token_ids(tokenizer) if anti_echo_weight > 0.0 else []
-    refusal_prefix_ids = (
-        [int(x) for x in tokenizer("I cannot determine the answer because", add_special_tokens=False).input_ids[:12]]
+    refusal_prefix_id_lists = (
+        build_anti_refusal_prefix_id_lists(
+            tokenizer, include_access_phrases=anti_refusal_include_access_phrases
+        )
         if anti_refusal_weight > 0.0
         else []
     )
@@ -6760,6 +7453,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     anti_bare_cite_applied = 0
     anti_bare_cite_cf_applied = 0
     anti_refusal_applied = 0
+    cf_unlikelihood_applied = 0
     short_qa_eos_applied = 0
     w20_direct_eos_margin_applied = 0
     w20_abstain_token2_margin_applied = 0
@@ -6817,6 +7511,18 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         if p10b_distill_active and eff_p10b_teacher == "adapter" and not teacher_uses_adapter:
             raise ValueError("--p10b-distill-teacher adapter requires --teacher-adapter or --init-adapter")
     global_attn_layers = controller.resolve_global_attention_layers(scope_layers)
+    shared_readout_layers = resolve_shared_readout_layer_indices(
+        layers,
+        scope_layers,
+        include_shared_readout_layers=include_shared_readout_layers,
+    )
+    if include_shared_readout_layers and shared_readout_layers:
+        global_attn_layers = sorted(set(global_attn_layers) | set(shared_readout_layers))
+        print(
+            f"[mkv-lora] --include-shared-readout-layers enabled: shared_readout_layers={shared_readout_layers} "
+            f"global_attn_layers={global_attn_layers}",
+            flush=True,
+        )
     if (
         p10b_distill_attn_weight > 0.0
         or w20_attn_gate_kl_weight > 0.0
@@ -7045,6 +7751,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     skip_reasons: Counter[str] = Counter()
     kept_by_source: Counter[str] = Counter()
     kept_abstain = 0
+    window_tracker = StepWindowCommitTracker(max_abstain_frac=max_abstain_frac_val)
+    nearmiss_has_positives = any(not _is_abstention_example(r) for r in nearmiss_examples)
     quantize_kv_bit_counts: Counter[str] = Counter()
     consecutive_empty_windows = 0
     consecutive_nonfinite_grad_windows = 0
@@ -7101,17 +7809,22 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         step_base_quota = grad_accum - step_nearmiss_quota
         step_nearmiss_valid = 0
         step_base_valid = 0
+        window_tracker.begin_window()
 
         while window_attempts < max_attempts_per_window and valid_count < grad_accum:
             window_attempts += 1
             total_sampled += 1
-            draw_nearmiss = bool(nearmiss_examples) and (
-                not examples
-                or (
-                    step_nearmiss_valid < step_nearmiss_quota
-                    and (
-                        step_base_valid >= step_base_quota
-                        or (step_nearmiss_valid * grad_accum <= valid_count * step_nearmiss_quota)
+            draw_nearmiss = (
+                bool(nearmiss_examples)
+                and (nearmiss_has_positives or window_tracker.can_accept_abstain())
+                and (
+                    not examples
+                    or (
+                        step_nearmiss_valid < step_nearmiss_quota
+                        and (
+                            step_base_valid >= step_base_quota
+                            or (step_nearmiss_valid * grad_accum <= valid_count * step_nearmiss_quota)
+                        )
                     )
                 )
             )
@@ -7133,6 +7846,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 ex_idx += 1
 
             is_abstain_ex_pre = _is_abstention_example(ex)
+            if is_abstain_ex_pre and not window_tracker.can_accept_abstain():
+                skip_reasons["abstain_cap_exceeded"] += 1
+                continue
+            is_raw_qa_row = bool(ex.get("raw_qa_format", False))
             want_teacher_kl_here = should_apply_teacher_kl(
                 teacher_kl_weight=teacher_kl_weight,
                 is_abstain_ex=is_abstain_ex_pre,
@@ -7147,34 +7864,55 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 )
             )
             try:
-                safe_doc = _pack_doc_txt_safely(
-                    tokenizer,
-                    ex["doc_txt"],
-                    args.max_doc_tokens,
-                    answer=ex["answer"],
-                    normalize_headers=normalize_train_mem_headers,
-                    required_doc_ids=req_doc_ids,
-                    use_eval_packer=use_eval_packer,
-                    question=ex["question"],
-                )
-                if safe_doc is None:
-                    skip_reasons["doc_unfit"] += 1
-                    continue
-                # Codex R10B P1-06 + P0-2: validate all cited + bridge [mem:ID] blocks.
-                if not _all_cited_ids_retained(safe_doc, ex["answer"], required_doc_ids=req_doc_ids):
-                    skip_reasons["cited_block_truncated"] += 1
-                    continue
+                if is_raw_qa_row:
+                    raw_d = str(ex.get("doc_txt") or "").strip()
+                    if not raw_d:
+                        skip_reasons["doc_unfit"] += 1
+                        continue
+                    if (
+                        int(args.max_doc_tokens) > 0
+                        and len(tokenizer(raw_d, add_special_tokens=False).input_ids) > int(args.max_doc_tokens)
+                    ):
+                        skip_reasons["doc_unfit"] += 1
+                        continue
+                    safe_doc = raw_d
+                else:
+                    safe_doc = _pack_doc_txt_safely(
+                        tokenizer,
+                        ex["doc_txt"],
+                        args.max_doc_tokens,
+                        answer=ex["answer"],
+                        normalize_headers=normalize_train_mem_headers,
+                        required_doc_ids=req_doc_ids,
+                        use_eval_packer=use_eval_packer,
+                        question=ex["question"],
+                        fact_spans=ex.get("fact_spans"),
+                    )
+                    if safe_doc is None:
+                        skip_reasons["doc_unfit"] += 1
+                        continue
+                    # Codex R10B P1-06 + P0-2: validate all cited + bridge [mem:ID] blocks.
+                    if not _all_cited_ids_retained(safe_doc, ex["answer"], required_doc_ids=req_doc_ids):
+                        skip_reasons["cited_block_truncated"] += 1
+                        continue
                 teacher_d_ids: Optional[List[int]] = None
                 pre_reorder_rank0_id: Optional[str] = None
                 pre_reorder_doc = safe_doc
                 # P1-2 (#755/#756): Preserve uncompacted original doc for privileged clean-support teacher.
                 raw_uncompacted_doc = (
-                    _normalize_mem_block_headers_to_eval_schema(ex["doc_txt"])
-                    if normalize_train_mem_headers
-                    else ex["doc_txt"]
+                    ex["doc_txt"]
+                    if is_raw_qa_row
+                    else (
+                        _normalize_mem_block_headers_to_eval_schema(ex["doc_txt"])
+                        if normalize_train_mem_headers
+                        else ex["doc_txt"]
+                    )
                 )
                 doc_for_prompt = ""
-                if safe_doc:
+                if safe_doc and is_raw_qa_row:
+                    doc_for_prompt = safe_doc
+                    d_ids, q_ids = build_paired_token_ids(tokenizer, doc_for_prompt, ex["question"])
+                elif safe_doc:
                     if distractor_page_dropout_prob > 0.0 and not _is_cf_or_abstention_example(ex):
                         dropped_doc, n_dropped = apply_distractor_page_dropout(
                             safe_doc,
@@ -7301,7 +8039,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 doc_kv = None
                 d_len = len(d_ids)
                 doc_kv_quant_mode: Tuple[str, Any] = ("text_rag_only", None)
-                copied_syms = _extract_copied_symbols(safe_doc, ex["answer"])
+                copied_syms = _extract_copied_symbols(
+                    safe_doc, ex["answer"], extra_fact_spans=ex.get("fact_spans")
+                )
             elif d_ids:
                 peft_model.eval()
                 with torch.no_grad():
@@ -7358,7 +8098,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     requires_kv_grad=(use_two_pass_vjp_here or w20_quant_margin_weight > 0.0),
                 )
                 pos_ids = torch.arange(d_len, d_len + len(qa_ids), dtype=torch.long, device=device).unsqueeze(0)
-                copied_syms = _extract_copied_symbols(safe_doc, ex["answer"])
+                copied_syms = _extract_copied_symbols(
+                    safe_doc, ex["answer"], extra_fact_spans=ex.get("fact_spans")
+                )
             else:
                 controller.set_off()
                 pos_ids = torch.arange(0, len(qa_ids), dtype=torch.long, device=device).unsqueeze(0)
@@ -8086,7 +8828,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                 loss = loss + slot0_cite_ul_weight * ul_c0
                                 slot0_cite_ul_applied += 1
                 if within_gold_sibling_ul_weight > 0.0 and d_ids and not is_abstain_ex and safe_doc:
-                    sib_lits = _extract_within_gold_sibling_literals(safe_doc, ex["answer"])
+                    sib_lits = _extract_within_gold_sibling_literals(
+                        safe_doc, ex["answer"], extra_fact_spans=ex.get("fact_spans")
+                    )
                     if sib_lits:
                         protected_tids_sib: set[int] = set(ans_ids)
                         for gsym in copied_syms:
@@ -8095,11 +8839,13 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         sib_tids: List[int] = []
                         seen_st: set[int] = set()
                         for sl in sib_lits:
-                            for tid in tokenizer(sl, add_special_tokens=False).input_ids:
-                                itid = int(tid)
-                                if itid not in seen_st and itid not in eos_ids and itid not in protected_tids_sib:
-                                    seen_st.add(itid)
-                                    sib_tids.append(itid)
+                            variants = (sl, " " + sl) if (sl.isdigit() or len(sl) <= 6) else (sl,)
+                            for sv in variants:
+                                for tid in tokenizer(sv, add_special_tokens=False).input_ids:
+                                    itid = int(tid)
+                                    if itid not in seen_st and itid not in eos_ids and itid not in protected_tids_sib:
+                                        seen_st.add(itid)
+                                        sib_tids.append(itid)
                         if sib_tids:
                             start_p = len(q_ids) - 1
                             end_p = min(len(qa_ids) - 1, int(student_logits.shape[1]))
@@ -8118,6 +8864,31 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                 if math.isfinite(float(ul_sib.detach())):
                                     loss = loss + within_gold_sibling_ul_weight * ul_sib
                                     within_gold_sibling_ul_applied += 1
+                if (
+                    cf_unlikelihood_weight > 0.0
+                    and d_ids
+                    and not is_abstain_ex
+                    and ex.get("forbidden_values")
+                ):
+                    cf_targets_by_pos = resolve_cf_forbidden_targets_by_pos(
+                        tokenizer,
+                        ex.get("forbidden_values") or (),
+                        qa_ids,
+                        len(q_ids),
+                        ans_text=ex["answer"],
+                        ans_offsets=ans_offsets,
+                        eos_ids=eos_ids,
+                        max_logit_pos=int(student_logits.shape[1]),
+                    )
+                    if cf_targets_by_pos:
+                        ul_cf_terms = [
+                            compute_unlikelihood_term(torch, student_logits[0, p_idx, :], f_tids)
+                            for p_idx, f_tids in sorted(cf_targets_by_pos.items())
+                        ]
+                        ul_cf_forb = torch.stack(ul_cf_terms).mean()
+                        if math.isfinite(float(ul_cf_forb.detach())):
+                            loss = loss + cf_unlikelihood_weight * ul_cf_forb
+                            cf_unlikelihood_applied += 1
                 has_live_doc_for_qmargin = bool(
                     use_two_pass_vjp_here
                     or (want_live_doc_k and bool(getattr(controller, "last_live_doc_kv", None)))
@@ -8271,15 +9042,15 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     controller.set_concat_kv(doc_kv, scope_layers, target_device=device)
                 del student_v_hidden, teacher_v_hidden, priv_clean_teacher_logits
                 valid_count += 1
-                total_valid_microbatches += 1
                 if draw_nearmiss:
                     step_nearmiss_valid += 1
-                    kept_nearmiss_prose_qa += 1
                 else:
                     step_base_valid += 1
-                kept_by_source[ex["source"]] += 1
-                if is_abstain_ex:
-                    kept_abstain += 1
+                window_tracker.record_microbatch(
+                    ex["source"],
+                    is_abstain=bool(is_abstain_ex),
+                    is_nearmiss=bool(draw_nearmiss),
+                )
 
                 # Opt-in Same-Path Text-RAG Preservation Anchor (`opencode` #1):
                 # Backprops through the student's OWN full Text-RAG forward anchored to frozen
@@ -8393,10 +9164,15 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     anti_refusal_weight > 0.0
                     and d_ids
                     and not is_abstain_ex
-                    and len(refusal_prefix_ids) >= 2
+                    and refusal_prefix_id_lists
                     and anti_refusal_prob > 0.0
                     and rng.random() < anti_refusal_prob
                 ):
+                    refusal_prefix_ids = (
+                        refusal_prefix_id_lists[0]
+                        if len(refusal_prefix_id_lists) == 1
+                        else rng.choice(refusal_prefix_id_lists)
+                    )
                     ref_qa_ids = q_ids + refusal_prefix_ids[:-1]
                     if len(ref_qa_ids) <= args.max_qa_tokens:
                         if text_rag_only:
@@ -8813,6 +9589,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 del out, loss, teacher_logits, p10b_teacher_logits, p10b_teacher_attn, student_doc_inputs
 
         if valid_count == 0:
+            window_tracker.discard_window()
             consecutive_empty_windows += 1
             if consecutive_empty_windows >= 32:
                 raise RuntimeError(
@@ -8826,7 +9603,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         for p in trainable_params:
             if p.grad is not None:
                 p.grad.mul_(inv_denom)
-        # Codex R10B P2-04 & R11 P1-05: discard non-finite grad windows AND cap consecutive rejections.
+        # Codex R10B P2-04 & R11 P1-05: discard non-finite grad windows AND roll back window-local counters (`#1432`).
         try:
             torch.nn.utils.clip_grad_norm_(
                 trainable_params, args.grad_clip, error_if_nonfinite=True
@@ -8834,6 +9611,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         except RuntimeError as exc:
             if "non-finite" in str(exc).lower() or "nonfinite" in str(exc).lower() or "inf" in str(exc).lower() or "nan" in str(exc).lower():
                 skip_reasons["non_finite_grad_norm"] += 1
+                window_tracker.discard_window()
                 optimizer.zero_grad(set_to_none=True)
                 consecutive_nonfinite_grad_windows += 1
                 if consecutive_nonfinite_grad_windows >= MAX_CONSECUTIVE_NONFINITE_GRAD_WINDOWS:
@@ -8844,6 +9622,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 continue
             raise
         optimizer.step()
+        window_tracker.commit_window()
+        total_valid_microbatches = window_tracker.committed_total
+        kept_by_source = Counter(window_tracker.committed_by_source)
+        kept_abstain = window_tracker.committed_abstain
+        kept_nearmiss_prose_qa = window_tracker.committed_nearmiss
         consecutive_nonfinite_grad_windows = 0
 
         completed_steps += 1
@@ -8937,7 +9720,12 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     "irrel_anchor_weight": irrel_anchor_weight,
                     "anchor_prob": anchor_prob,
                     "anchor_applied_count": anchor_applied_count,
-                    "folded_base_model_dir": folded_base_model_dir,
+                    "max_abstain_frac": max_abstain_frac_val,
+                    "kept_abstain": kept_abstain,
+                    "total_valid_microbatches": total_valid_microbatches,
+                    "discarded_nonfinite_windows": window_tracker.discarded_windows,
+                    "include_shared_readout_layers": include_shared_readout_layers,
+                    "shared_readout_layers": list(shared_readout_layers),
                 },
                 summary_path=ckpt_dir / "checkpoint_summary.json",
                 compose_merged_init_adapter_dir=merged_init_adapter_path,
@@ -8961,6 +9749,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         total_sampled=total_sampled,
         completed_steps=len(step_losses),
         requested_cf_mix_ratio=float(args.cf_mix_ratio),
+        max_abstain_frac=max_abstain_frac_val,
     )
     for warn_msg in mix_telemetry["warnings"]:
         print(f"[mkv-lora] WARNING: {warn_msg}", file=sys.stderr, flush=True)
@@ -9164,6 +9953,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         ),
         "global_attn_lr_mult": global_attn_lr_mult,
         "global_attn_layers": list(global_attn_layers),
+        "include_shared_readout_layers": include_shared_readout_layers,
+        "shared_readout_layers": list(shared_readout_layers),
         "global_attn_param_count": global_attn_param_count,
         "empty_anchor_weight": empty_anchor_weight,
         "irrel_anchor_weight": irrel_anchor_weight,
@@ -9194,6 +9985,16 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "anti_bare_cite_cf_prob": anti_bare_cite_cf_prob,
         "anti_refusal_weight": anti_refusal_weight,
         "anti_refusal_prob": anti_refusal_prob,
+        "anti_refusal_include_access_phrases": anti_refusal_include_access_phrases,
+        "cf_unlikelihood_weight": cf_unlikelihood_weight,
+        "cf_unlikelihood_applied": cf_unlikelihood_applied,
+        "max_abstain_frac": max_abstain_frac_val,
+        "pre_cap_total": abstain_cap_stats["pre_cap_total"],
+        "pre_cap_abstain": abstain_cap_stats["pre_cap_abstain"],
+        "dropped_abstain": abstain_cap_stats["dropped_abstain"],
+        "post_cap_total": abstain_cap_stats["post_cap_total"],
+        "post_cap_abstain": abstain_cap_stats["post_cap_abstain"],
+        "discarded_nonfinite_windows": window_tracker.discarded_windows,
         "short_qa_eos_weight": short_qa_eos_weight,
         "long_ans_anti_eos_weight": long_ans_anti_eos_weight,
         "distractor_page_dropout_prob": distractor_page_dropout_prob,
@@ -9288,6 +10089,7 @@ def compute_training_mix_telemetry(
     total_sampled: int,
     completed_steps: int,
     requested_cf_mix_ratio: float,
+    max_abstain_frac: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Compute effective kept/skip/CF/abstain ratios and drift warnings for train_summary.json."""
     total_kept = int(sum(max(0, int(v)) for v in kept_by_source.values()))
@@ -9322,12 +10124,23 @@ def compute_training_mix_telemetry(
             f"effective_cf_ratio={effective_cf_ratio:.3f} drifted >1.5x above requested "
             f"cf_mix_ratio={requested_cf_mix_ratio:.3f} due to differential skipping"
         )
+    parsed_cap = parse_max_abstain_frac(max_abstain_frac)
+    if (
+        parsed_cap is not None
+        and total_kept > 0
+        and Fraction(max(0, int(kept_abstain)), total_kept) > parsed_cap
+    ):
+        raise RuntimeError(
+            f"Final effective_abstain_ratio={kept_abstain}/{total_kept} ({effective_abstain_ratio:.6f}) "
+            f"exceeded --max-abstain-frac={max_abstain_frac}"
+        )
     return {
         "total_sampled": eff_sampled,
         "total_kept": total_kept,
         "skip_rate": round(skip_rate, 6),
         "effective_cf_ratio": round(effective_cf_ratio, 6),
         "effective_abstain_ratio": round(effective_abstain_ratio, 6),
+        "max_abstain_frac": max_abstain_frac,
         "avg_valid_per_step": round(avg_valid_per_step, 4),
         "warnings": warnings,
     }
@@ -9449,6 +10262,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--cf-train-data", default="", help="Optional v5 counterfactual train JSONL")
     p.add_argument("--cf-bank-data", default="", help="Optional v5 counterfactual bank JSONL(.gz)")
     p.add_argument("--cf-mix-ratio", type=float, default=0.15)
+    p.add_argument("--max-abstain-frac", type=float, default=None, help="Step 2 (#1432): exact maximum post-mix abstention fraction in [0.0, 1.0] enforced both pre-loop (dropping CF/extra abstains first) and pre-forward via exact rational Fraction with window-local rollback on non-finite grad steps (default None)")
+    p.add_argument("--cf-unlikelihood-weight", type=float, default=0.0, help="Step 2 (#1432): unlikelihood weight penalizing per-row forbidden_values (e.g. overridden parametric prior defaults on Suite 1 OOD rows) at answer onset (default 0.0)")
     p.add_argument("--max-examples", type=int, default=None)
     p.add_argument("--scope", default="fa_plus_22", choices=sorted(SCOPE_LAYERS))
     p.add_argument("--max-doc-tokens", type=int, default=2048)
@@ -9481,6 +10296,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--anti-bare-cite-cf-prob", type=float, default=0.25, help="Probability of counterfactual [mem:ID] bare-cite EOS UL on non-leading-cite answerable rows when --anti-bare-cite-eos-weight > 0 (default 0.25)")
     p.add_argument("--anti-refusal-weight", type=float, default=0.0, help="Wave 9 T1 refusal-template UL weight on answerable rows, skipping token 0 'I' (default 0.0)")
     p.add_argument("--anti-refusal-prob", type=float, default=0.50, help="Probability of applying Wave 9 T1 refusal-template UL on eligible answerable rows (default 0.50)")
+    p.add_argument("--anti-refusal-include-access-phrases", action="store_true", default=False, help="Step 2 (#1432): extend Wave 9 T1 refusal-template UL to also suppress 'I do not have access to personal information' / 'As an AI' privacy refusals on answerable rows (default False)")
     p.add_argument("--short-qa-eos-weight", type=float, default=0.0, help="Wave 9 T2 UL weight suppressing top-8 non-EOS continuations at final EOS on short gold answers (1..20 words) when p(EOS) < 0.5 (default 0.0)")
     p.add_argument("--w20-direct-eos-margin-weight", type=float, default=0.0, help="W20 opt-in (#781/#783): direct stop-vs-continue EOS margin softplus(gamma - (LSE_eos - LSE_non_eos)) at final EOS on short gold answers, ~111x stronger than short_qa_eos_weight (default 0.0)")
     p.add_argument("--w20-direct-eos-margin-gamma", type=float, default=1.0, help="Target log-odds margin gamma for --w20-direct-eos-margin-weight (default 1.0)")
@@ -9542,6 +10358,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--use-eval-packer", action="store_true", default=False, help="W20H opt-in: route training document packing through exact eval packer _pack_evidence_hits_within_budget (default False)")
     p.add_argument("--l23-kv-lr-scale", type=float, default=1.0, help="W20H opt-in: LR multiplier applied to donor L23 k_proj/v_proj LoRA params to counter 4x shared-KV fan-out (e.g. 0.25; default 1.0)")
     p.add_argument("--global-only-lora", action="store_true", default=False, help="W20G/W20H opt-in: attach LoRA strictly to global KV-owning layers (q/k/v/o_proj) and global shared-KV consumers (q/o_proj), leaving 100%% of SWA layers and MLPs frozen (default False)")
+    p.add_argument("--include-shared-readout-layers", action="store_true", default=False, help="Step 2 (#1432 / kimi #1429): explicitly include Bolt shared full-attention readout consumer layers (29, 35, 41) q_proj/o_proj in global-only LoRA targeting and --global-attn-lr-mult at 0 extra KV bytes/tok (default False)")
     p.add_argument("--merge-init-adapter-before-global-only", action="store_true", default=False, help="Batch 9 (#1138): merge --init-adapter into base_model in-memory (zero 16 GB disk copy) before attaching fresh --global-only-lora, composing exact standalone PEFT checkpoints via rank_pattern/alpha_pattern")
     p.add_argument("--freeze-mlp-lora", action="store_true", default=False, help="Batch 9 (#1138): exclude gate_proj/up_proj/down_proj MLP projections from non-global-only LoRA (freezing MLPs to protect local token priors like code_01)")
     p.add_argument("--pre-qat-oscar-rv", action="store_true", default=False, help="W20H opt-in: calibrate and fold pure-orthogonal OSCAR R_V (use_channel_scales=False) into base v_proj + consumer o_projs BEFORE LoRA/QAT, gated by BF16 cosine equivalence (default False)")

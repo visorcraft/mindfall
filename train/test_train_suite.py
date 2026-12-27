@@ -22181,7 +22181,7 @@ class TestHotfix756PureStdlib(unittest.TestCase):
                     exec(compile(ast.Module(body=[node], type_ignores=[]), "lora_756", "exec"), ns)
             elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id in set(want_assigns):
                 exec(compile(ast.Module(body=[node], type_ignores=[]), "lora_756", "exec"), ns)
-            elif isinstance(node, ast.FunctionDef) and node.name in set(want_funcs):
+            elif isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in set(want_funcs):
                 exec(compile(ast.Module(body=[node], type_ignores=[]), "lora_756", "exec"), ns)
         return ns
 
@@ -29073,6 +29073,545 @@ class TestBatch10HybridBrierConciseAndMultisession(unittest.TestCase):
             )
             self.assertIsNone(kl_eos_only)
             self.assertTrue(torch.isfinite(loss_eos_only))
+
+
+class TestStep2PureWeightsPatch1432(unittest.TestCase):
+    """Regression suite for `#1432` Step 2 Pure-Weights Code & Data Patch (pure-stdlib + live-torch)."""
+
+    def test_step2_fa_detector_access_refusals_and_controls(self) -> None:
+        import eval_longmemeval_s as elme
+
+        # Clear 75499fd8-style first-person / AI-identity privacy access refusals -> abstention=True, partial=False
+        clear_refusals = [
+            "I do not have access to personal information.",
+            "[mem:42] I cannot access your personal data.",
+            "As an AI, I do not have access to personal information about you.",
+            "Sorry, I don't have access to your private records.",
+            "I have no access to your conversation history.",
+            "I am unable to access your personal information.",
+        ]
+        for txt in clear_refusals:
+            self.assertTrue(elme.is_abstention_prediction(txt), f"missed clear access refusal: {txt!r}")
+            self.assertFalse(
+                elme.is_partial_access_refusal_prediction(txt),
+                f"clear refusal should not be marked partial: {txt!r}",
+            )
+            sc = elme.score_longmemeval_prediction(txt, "Golden Retriever", is_abstention_item=False)
+            self.assertEqual(sc["false_abstain"], 1.0, txt)
+            self.assertFalse(sc["partial_access_refusal"], txt)
+
+        # Negative factual controls -> abstention=False, partial=False
+        factual_controls = [
+            "",
+            "The user does not have access to the VPN.",
+            "You do not have access to this building.",
+            "The access control policy uses role-based permissions.",
+            "[mem:7] She mentioned that interns do not have access to the production cluster.",
+            "I do not have access to the garage key, so I parked outside.",
+        ]
+        for txt in factual_controls:
+            self.assertFalse(elme.is_abstention_prediction(txt), f"false positive on factual answer: {txt!r}")
+            self.assertFalse(elme.is_partial_access_refusal_prediction(txt), f"false partial on: {txt!r}")
+            sc = elme.score_longmemeval_prediction(txt, "VPN", is_abstention_item=False)
+            self.assertEqual(sc["false_abstain"], 0.0, txt)
+            self.assertFalse(sc["partial_access_refusal"], txt)
+
+        # Mixed / long (>24 words) refusals -> abstention=False AND partial_access_refusal=True!
+        mixed_or_long = [
+            "I have no access to personal information, but the breed is Golden Retriever.",
+            "I have no access..., but the breed is Golden Retriever.",
+            (
+                "I do not have access to personal information outside our chat, "
+                "and looking closely at the notes you previously shared about your pets, "
+                "your dog is a Golden Retriever named Maple from Vermont."
+            ),
+        ]
+        for txt in mixed_or_long:
+            self.assertFalse(elme.is_abstention_prediction(txt), f"mixed/long refusal must stay False: {txt!r}")
+            self.assertTrue(
+                elme.is_partial_access_refusal_prediction(txt),
+                f"mixed/long refusal must flag partial_access_refusal=True: {txt!r}",
+            )
+            sc = elme.score_longmemeval_prediction(txt, "Golden Retriever", is_abstention_item=False)
+            self.assertEqual(sc["false_abstain"], 0.0, txt)
+            self.assertTrue(sc["partial_access_refusal"], txt)
+
+    def test_step2_two_stage_max_abstain_frac_cap_and_nonfinite_rollback(self) -> None:
+        from collections import Counter as _Counter
+        from fractions import Fraction
+        import random as _rnd
+        import build_v5_counterfactual_dataset as _b5
+
+        ns = TestHotfix756PureStdlib._load_lora_helpers(
+            {"_STRICT_ABSTAIN_ANSWER_RE"},
+            {
+                "_is_abstention_example",
+                "parse_max_abstain_frac",
+                "cap_post_mix_abstain_rows",
+                "cap_post_mix_abstain_pools",
+                "StepWindowCommitTracker",
+                "compute_training_mix_telemetry",
+            },
+            extra_ns={
+                "ABSTAIN_ANSWER": _b5.ABSTAIN_ANSWER,
+                "Fraction": Fraction,
+                "Counter": _Counter,
+                "random": _rnd,
+            },
+        )
+        # `#1465` P0-1a: Unlabeled privacy/access refusal MUST be detected as abstention!
+        self.assertTrue(
+            ns["_is_abstention_example"]({"answer": "I do not have access to personal information."})
+        )
+        self.assertTrue(
+            ns["_is_abstention_example"]({"answer": "[mem:7] I cannot access your personal data."})
+        )
+        self.assertFalse(
+            ns["_is_abstention_example"]({"answer": "The user does not have access to the VPN."})
+        )
+        # `#1465` P0-1b: Joint pre-loop cap MUST cap all-abstain nearmiss_examples alongside positive examples!
+        pos_only_ex = [
+            {"id": f"p{i}", "source": "sft", "answer": f"[mem:1] Answer {i}", "is_abstain": False}
+            for i in range(100)
+        ]
+        all_abs_nm = [
+            {"id": f"nm{i}", "source": "commercial_nearmiss_abs", "answer": "I do not have access to personal information."}
+            for i in range(20)
+        ]
+        c_ex, c_nm, c_st = ns["cap_post_mix_abstain_pools"](pos_only_ex, all_abs_nm, 0.01, seed=7)
+        self.assertEqual(c_st["pre_cap_abstain"], 20)
+        self.assertEqual(c_st["post_cap_abstain"], 1)
+        self.assertEqual(c_st["dropped_abstain"], 19)
+        self.assertEqual(len(c_ex), 100)
+        self.assertEqual(len(c_nm), 1)
+        self.assertLessEqual(Fraction(c_st["post_cap_abstain"], c_st["post_cap_total"]), Fraction(1, 100))
+        # Joint cap with 0.0 empties an all-abstain nearmiss pool cleanly!
+        c_ex0, c_nm0, c_st0 = ns["cap_post_mix_abstain_pools"](pos_only_ex, all_abs_nm, 0.0, seed=7)
+        self.assertEqual(c_st0["post_cap_abstain"], 0)
+        self.assertEqual(len(c_nm0), 0)
+        self.assertEqual(len(c_ex0), 100)
+        # 1. Stage 1 pre-loop exact rational cap: drop priority CF -> extra -> base SFT
+        rows = (
+            [{"id": f"p{i}", "source": "sft", "answer": f"[mem:1] Answer {i}", "is_abstain": False} for i in range(100)]
+            + [{"id": f"cf{i}", "source": "cf:retire_b", "answer": "I cannot determine.", "is_abstain": True} for i in range(15)]
+            + [{"id": f"ex{i}", "source": "extra_sft", "answer": "I cannot determine.", "is_abstain": True} for i in range(5)]
+            + [{"id": f"sb{i}", "source": "sft", "answer": "I cannot determine.", "is_abstain": True} for i in range(5)]
+        )
+        capped, st = ns["cap_post_mix_abstain_rows"](rows, 0.01, seed=7)
+        self.assertEqual(st["pre_cap_total"], 125)
+        self.assertEqual(st["pre_cap_abstain"], 25)
+        self.assertEqual(st["post_cap_abstain"], 1)
+        self.assertEqual(st["dropped_abstain"], 24)
+        self.assertEqual(st["post_cap_total"], 101)
+        self.assertLessEqual(Fraction(st["post_cap_abstain"], st["post_cap_total"]), Fraction(1, 100))
+        kept_abs_rows = [r for r in capped if r.get("is_abstain")]
+        self.assertEqual(len(kept_abs_rows), 1)
+        # Base SFT abstain kept over CF & extra!
+        self.assertEqual(kept_abs_rows[0]["source"], "sft")
+
+        # Exact boundary: P=98, cap=0.01 -> max_keep MUST be 0 (since 1/99 = 0.010101 > 0.01!)
+        rows_98 = (
+            [{"id": f"p{i}", "source": "sft", "answer": f"[mem:1] {i}", "is_abstain": False} for i in range(98)]
+            + [{"id": "a0", "source": "cf:retire_b", "answer": "I cannot determine.", "is_abstain": True}]
+        )
+        capped_98, st_98 = ns["cap_post_mix_abstain_rows"](rows_98, 0.01, seed=7)
+        self.assertEqual(st_98["post_cap_abstain"], 0)
+        self.assertEqual(len(capped_98), 98)
+
+        # Fail-closed on all-abstention pool with cap < 1.0
+        with self.assertRaises(ValueError):
+            ns["cap_post_mix_abstain_rows"](
+                [{"id": "a0", "source": "sft", "answer": "I cannot determine.", "is_abstain": True}],
+                0.01,
+            )
+
+        # 2. Stage 2 runtime exact rational gate + nonfinite window rollback!
+        tracker = ns["StepWindowCommitTracker"](max_abstain_frac=0.01)
+        tracker.begin_window()
+        for _ in range(99):
+            self.assertFalse(tracker.can_accept_abstain())
+            tracker.record_microbatch("sft", is_abstain=False)
+        # 100th microbatch makes 1/100 <= 0.01 -> ACCEPTED!
+        self.assertTrue(tracker.can_accept_abstain())
+        tracker.record_microbatch("cf:retire_b", is_abstain=True)
+        # 101st abstain would make 2/101 > 0.01 -> BLOCKED!
+        self.assertFalse(tracker.can_accept_abstain())
+        tracker.commit_window()
+        self.assertEqual(tracker.committed_total, 100)
+        self.assertEqual(tracker.committed_abstain, 1)
+
+        # Simulate a nonfinite gradient window that recorded 100 microbatches (including 1 abstain) -> ROLLBACK!
+        tracker.begin_window()
+        for _ in range(99):
+            tracker.record_microbatch("sft", is_abstain=False)
+        self.assertTrue(tracker.can_accept_abstain())
+        tracker.record_microbatch("sft", is_abstain=True)
+        tracker.discard_window()
+        self.assertEqual(tracker.discarded_windows, 1)
+        self.assertEqual(tracker.committed_total, 100)
+        self.assertEqual(tracker.committed_abstain, 1)
+        self.assertEqual(tracker.window_total, 0)
+        self.assertEqual(tracker.window_abstain, 0)
+
+        # Final telemetry check fails closed if ratio exceeds max_abstain_frac
+        with self.assertRaises(RuntimeError):
+            ns["compute_training_mix_telemetry"](
+                kept_by_source={"sft": 99},
+                kept_abstain=1,
+                skip_reasons={},
+                total_sampled=99,
+                completed_steps=6,
+                requested_cf_mix_ratio=0.0,
+                max_abstain_frac=0.01,
+            )
+
+    def test_step2_copy_supervision_1digit_fact_spans_sibling_ul_and_per_block_retention(self) -> None:
+        import train_approach1_lora as t1
+
+        # 1. `_compute_symbol_token_weights`: 1-digit "3" & named entities weighted, [mem:301] & "23" untouched!
+        ans = "[mem:301] You bought 3 tickets at Xfinity Center (order 23)."
+        # Character-level token offsets for unambiguous unit testing
+        toks = []
+        offsets = []
+        for m in re.finditer(r"\[mem:\d+\]|[A-Za-z0-9]+|[^\sA-Za-z0-9]", ans):
+            toks.append(m.group(0))
+            offsets.append((m.start(), m.end()))
+        labels = [100 + i for i in range(len(toks))]
+        weights = t1._compute_symbol_token_weights(
+            ans, labels, offsets, ["3", "Xfinity Center"], symbol_loss_weight=2.5
+        )
+        w_by_tok = list(zip(toks, weights))
+        self.assertEqual(dict(w_by_tok)["[mem:301]"], 1.0)
+        self.assertEqual(dict(w_by_tok)["3"], 2.5)
+        self.assertEqual(dict(w_by_tok)["Xfinity"], 2.5)
+        self.assertEqual(dict(w_by_tok)["Center"], 2.5)
+        self.assertEqual(dict(w_by_tok)["23"], 1.0)
+
+        import eval_approach1 as _ea1
+
+        # 2. Pure-stdlib helpers from train_approach2_mongrel_kv_lora
+        ns = TestHotfix756PureStdlib._load_lora_helpers(
+            {
+                "MEM_HIT_BLOCK_RE",
+                "_MEM_CITE_ID_RE",
+                "_MEM_TAG_RE",
+                "_MEM_LINE_ATTR_OPEN_RE",
+                "_MEM_LINE_CLOSE_RE",
+                "_MEM_FENCE_RE",
+                "_T3_BLOCK_BODY_OPEN_RE",
+                "_T3_BLOCK_BODY_CLOSE_RE",
+                "_TRAIN_PASCAL_SYMBOL_RE",
+                "_NUMERIC_LITERAL_RE",
+                "_SIBLING_PROPER_NOUN_RE",
+                "_SIBLING_STOPWORDS",
+                "BOLT_SHARED_READOUT_LAYERS",
+                "ANTI_REFUSAL_BASE_PHRASE",
+                "ANTI_REFUSAL_ACCESS_PHRASES",
+            },
+            {
+                "_split_mem_result_blocks",
+                "extract_train_exact_symbols",
+                "_is_symbol_substring_collision",
+                "_extract_named_entity_candidates",
+                "_extract_within_gold_sibling_literals",
+                "_extract_gold_factual_tokens",
+                "_gold_factual_spans_retained",
+                "_extract_copied_symbols",
+                "build_anti_refusal_prefix_id_lists",
+                "resolve_shared_readout_layer_indices",
+                "resolve_global_only_lora_target_regex",
+                "resolve_cf_forbidden_targets_by_pos",
+            },
+            extra_ns={"extract_expected_symbols": _ea1.extract_expected_symbols},
+        )
+        doc_txt = (
+            '<mem_result op="query" mode="hybrid" count="2">\n'
+            '[mem:101 kind="session" state="active"]\n'
+            "Session S4 (2024-05-12):\n"
+            "User: Instead of TD Garden and Triple Sec, I bought 3 bottles of Absinthe at Xfinity Center (2 were gifts).\n"
+            "[/mem:101]\n"
+            '[mem:102 kind="session" state="active"]\n'
+            "Session S5 (2024-06-01):\n"
+            "User: Unrelated note mentioning 3 and Xfinity Center.\n"
+            "[/mem:102]\n"
+            "</mem_result>"
+        )
+        ans_s = "[mem:101] You bought 3 bottles of Absinthe at Xfinity Center."
+        copied = ns["_extract_copied_symbols"](
+            doc_txt, ans_s, extra_fact_spans=["3", "Absinthe", "Xfinity Center"]
+        )
+        self.assertIn("3", copied)
+        self.assertIn("Absinthe", copied)
+        self.assertIn("Xfinity Center", copied)
+
+        # Within-gold sibling literals: MUST extract 1-digit "2" AND named entities "TD Garden", "Triple Sec"!
+        sibs = ns["_extract_within_gold_sibling_literals"](
+            doc_txt, ans_s, extra_fact_spans=["3", "Absinthe", "Xfinity Center"]
+        )
+        self.assertIn("2", sibs)
+        self.assertIn("TD Garden", sibs)
+        self.assertIn("Triple Sec", sibs)
+        self.assertNotIn("3", sibs)
+        self.assertNotIn("Absinthe", sibs)
+        self.assertNotIn("Xfinity Center", sibs)
+
+        # Per-cited-block retention: cited [mem:101] loses "3" & "Xfinity Center", distractor [mem:102] has them -> MUST return False!
+        compacted_bad = (
+            '<mem_result op="query" mode="hybrid" count="2">\n'
+            '[mem:101 kind="session" state="active"]\n'
+            "Session S4 (2024-05-12): User: Instead of TD Garden...\n"
+            "[/mem:101]\n"
+            '[mem:102 kind="session" state="active"]\n'
+            "Session S5 (2024-06-01): User: Unrelated note mentioning 3 and Xfinity Center and Absinthe.\n"
+            "[/mem:102]\n"
+            "</mem_result>"
+        )
+        req_hits = [
+            {
+                "id": 101,
+                "content": "Session S4 (2024-05-12): User: Instead of TD Garden, I bought 3 bottles of Absinthe at Xfinity Center.",
+            }
+        ]
+        self.assertFalse(
+            ns["_gold_factual_spans_retained"](
+                compacted_bad, req_hits, ans_s, fact_spans=["3", "Xfinity Center"]
+            )
+        )
+        self.assertTrue(
+            ns["_gold_factual_spans_retained"](
+                doc_txt, req_hits, ans_s, fact_spans=["3", "Xfinity Center"]
+            )
+        )
+
+        # Shared readout layers (29, 35, 41) opt-in targeting
+        class _FakeAttn:
+            def __init__(self, is_sliding: bool, is_shared: bool = False) -> None:
+                self.is_sliding = is_sliding
+                self.is_kv_shared_layer = is_shared
+
+        class _FakeLayer:
+            def __init__(self, is_sliding: bool, is_shared: bool = False) -> None:
+                self.self_attn = _FakeAttn(is_sliding, is_shared)
+
+        class _FakeModel:
+            def named_parameters(self):
+                return [("model.language_model.layers.29.self_attn.q_proj.weight", None)]
+
+        fake_layers = [
+            _FakeLayer(is_sliding=(i not in (5, 11, 17, 23, 29, 35, 41)), is_shared=False)
+            for i in range(42)
+        ]
+        self.assertEqual(
+            ns["resolve_shared_readout_layer_indices"](
+                fake_layers, (5, 11, 17, 23), include_shared_readout_layers=False
+            ),
+            [],
+        )
+        self.assertEqual(
+            ns["resolve_shared_readout_layer_indices"](
+                fake_layers, (5, 11, 17, 23), include_shared_readout_layers=True
+            ),
+            [29, 35, 41],
+        )
+        rx = ns["resolve_global_only_lora_target_regex"](
+            _FakeModel(), fake_layers, (5, 11, 17, 23), include_shared_readout_layers=True
+        )
+        self.assertRegex("model.language_model.layers.29.self_attn.q_proj", rx)
+        self.assertRegex("model.language_model.layers.35.self_attn.o_proj", rx)
+        self.assertRegex("model.language_model.layers.41.self_attn.q_proj", rx)
+        self.assertNotRegex("model.language_model.layers.29.self_attn.k_proj", rx)
+        self.assertNotRegex("model.language_model.layers.29.self_attn.v_proj", rx)
+
+        # Access refusal phrases in both trainers (`#1465` P1-2: NO benign "As" added to single-token hybrid_refusal_ids!)
+        class _StubTok:
+            def __call__(self, text, add_special_tokens=False):
+                class _O:
+                    input_ids = [10 + (abs(hash(w)) % 500) for w in str(text).split()]
+                return _O()
+
+        base_lists = ns["build_anti_refusal_prefix_id_lists"](_StubTok(), include_access_phrases=False)
+        ext_lists = ns["build_anti_refusal_prefix_id_lists"](_StubTok(), include_access_phrases=True)
+        self.assertEqual(len(base_lists), 1)
+        self.assertGreaterEqual(len(ext_lists), 4)
+        self.assertEqual(
+            t1.resolve_hybrid_refusal_opening_strings(include_access_phrases=True),
+            t1.resolve_hybrid_refusal_opening_strings(include_access_phrases=False),
+        )
+        self.assertNotIn("As an AI", t1.resolve_hybrid_refusal_opening_strings(include_access_phrases=True))
+        self.assertGreaterEqual(len(t1.build_hybrid_access_refusal_prefix_id_lists(_StubTok())), 4)
+
+        # `#1465` P1-3: Per-position CF forbidden UL under 1-digit SentencePiece tokenization!
+        class _CharDigitTok:
+            def __call__(self, text, add_special_tokens=False):
+                class _O:
+                    input_ids = [ord(ch) for ch in str(text)]
+                return _O()
+
+        # q_ids = [1, 2], answer = "83013" -> qa_ids = [1, 2, ord('8'), ord('3'), ord('0'), ord('1'), ord('3')]
+        qa_ood = [1, 2] + [ord(c) for c in "83013"]
+        cf_map = ns["resolve_cf_forbidden_targets_by_pos"](
+            _CharDigitTok(),
+            ["389", "82818", "67136"],
+            qa_ood,
+            2,
+            ans_text="83013",
+            eos_ids=[2],
+        )
+        # At onset pos=1 (predicting '8'), '3' (from prior_default "389") & '6' ("67136") MUST be penalized
+        # even though '3' appears later in "83013", while gold next '8' is strictly protected!
+        self.assertIn(1, cf_map)
+        self.assertIn(ord("3"), cf_map[1])
+        self.assertIn(ord("6"), cf_map[1])
+        self.assertNotIn(ord("8"), cf_map[1])
+        # At pos=2 (after shared prefix '8', predicting '3'), first divergent '2' from "82818" MUST be penalized!
+        self.assertIn(2, cf_map)
+        self.assertIn(ord("2"), cf_map[2])
+        self.assertNotIn(ord("3"), cf_map[2])
+
+    def test_step2_dataset_builder_zero_leakage_0pct_abstain_and_invariants(self) -> None:
+        import build_step2_reading_distill_sft as b2
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # `#1465` P1-1: Seed eval manifest with EXACT verbatim questions that the builder would
+            # otherwise emit (FTP-trn001 + ss-a herb question), proving live generation-time filtering!
+            ev_man = td_p / "eval_manifest.jsonl"
+            ev_man.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "question": "What is the current default control port for FTP-trn001?",
+                                "haystack_sessions": [[{"content": "Synthetic trap passage for leakage filter."}]],
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "question": "Which herb did you suggest finishing the pasta sauce with (in our checklist chat)?",
+                                "haystack_sessions": [],
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_p = td_p / "step2.jsonl"
+            summary = b2.build_step2_reading_distill_dataset(
+                output_path=out_p,
+                eval_manifest_paths=[ev_man],
+                n_ss_user=40,
+                n_ss_assistant=20,
+                n_ss_preference=20,
+                n_ood_prior_override=56,
+                n_retention_multisession=12,
+                n_retention_temporal=24,
+                n_retention_code_symbol=12,
+                chunks_per_row=6,
+                seed=20261228,
+            )
+            rows = [json.loads(line) for line in out_p.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(rows), 184)
+            self.assertEqual(summary["audit"]["abstain_rows"], 0)
+            self.assertEqual(summary["audit"]["abstain_frac"], 0.0)
+            self.assertTrue(summary["audit"]["zero_eval_leakage"])
+            self.assertEqual(summary["audit"]["source_counts"]["step2_ss_user_qa"], 40)
+            self.assertEqual(summary["audit"]["source_counts"]["step2_ss_assistant_qa"], 20)
+            self.assertEqual(summary["audit"]["source_counts"]["step2_ss_preference_qa"], 20)
+            self.assertEqual(summary["audit"]["source_counts"]["step2_ood_prior_override"], 56)
+            self.assertEqual(summary["audit"]["source_counts"]["step2_retention_multisession_qa"], 12)
+            self.assertEqual(summary["audit"]["source_counts"]["step2_retention_temporal_qa"], 24)
+            self.assertEqual(summary["audit"]["source_counts"]["step2_retention_code_symbol_qa"], 12)
+            self.assertGreaterEqual(summary["audit"]["ss_user_twin_rows"], 20)
+            # Colliding eval questions MUST have been skipped cleanly during generation!
+            emitted_qs = {r["question"] for r in rows}
+            self.assertNotIn("What is the current default control port for FTP-trn001?", emitted_qs)
+            self.assertNotIn(
+                "Which herb did you suggest finishing the pasta sauce with (in our checklist chat)?",
+                emitted_qs,
+            )
+
+            # `#1465` P1-4: Verify zero temporal shortcuts (both earlier & later, both option orders, no date leak in interval Q!)
+            tmp_rows = [r for r in rows if r["source"] == "step2_retention_temporal_qa"]
+            tmp_ord = [r for r in tmp_rows if r["sub_category"] == "temporal_order"]
+            tmp_int = [r for r in tmp_rows if r["sub_category"] == "temporal_interval"]
+            self.assertTrue(any("happened earlier" in r["question"] for r in tmp_ord))
+            self.assertTrue(any("happened later" in r["question"] for r in tmp_ord))
+            opt1_wins = sum(
+                1
+                for r in tmp_ord
+                if r["fact_spans"][0].lower() in r["question"].split(":", 1)[1].split(" or ", 1)[0].lower()
+            )
+            self.assertGreater(opt1_wins, 0)
+            self.assertLess(opt1_wins, len(tmp_ord))
+            for r in tmp_int:
+                self.assertIsNone(re.search(r"\b\d{4}-\d{2}-\d{2}\b", r["question"]), r["question"])
+
+            # `#1465` P2-1: Neutral Assistant acks on competing_entities/intra_session_update + pure code distractors!
+            for r in rows:
+                if r["source"] == "step2_ss_user_qa" and r["sub_category"] in ("competing_entities", "intra_session_update"):
+                    asst_lines = [ln for ln in r["doc_txt"].splitlines() if ln.startswith("Assistant:")]
+                    gold_ent = r["fact_spans"][0].lower()
+                    self.assertFalse(any(gold_ent in ln.lower() for ln in asst_lines))
+                if r["source"] == "step2_retention_code_symbol_qa":
+                    self.assertNotIn("User:", r["doc_txt"])
+                    self.assertNotIn("Assistant:", r["doc_txt"])
+
+            # Verify fail-closed audit rejects abstention rows, eval-leaked rows, and MongoDB-ev091 OOD rows!
+            eq_h, ep_h, _ = b2.load_eval_leakage_hashes([ev_man])
+            bad_abs = dict(rows[0], is_abstain=True)
+            with self.assertRaises(ValueError):
+                b2.audit_step2_dataset([bad_abs], eval_q_hashes=eq_h, eval_p_hashes=ep_h)
+
+            bad_leak = dict(rows[0], question="What is the current default control port for FTP-trn001?")
+            with self.assertRaises(ValueError):
+                b2.audit_step2_dataset([bad_leak], eval_q_hashes=eq_h, eval_p_hashes=ep_h)
+
+            ood_row = next(r for r in rows if r["source"] == "step2_ood_prior_override")
+            bad_ood = dict(
+                ood_row,
+                question="What is the current default TCP port for MongoDB-ev091?",
+                doc_txt="Service MongoDB-ev091 (default TCP port) is configured to 77324 in environment prod-eu.",
+                answer="77324",
+                fact_spans=["77324"],
+            )
+            with self.assertRaises(ValueError):
+                b2.audit_step2_dataset([bad_ood], eval_q_hashes=eq_h, eval_p_hashes=ep_h)
+
+        # Live PyTorch CLI & weighted-CE 1-digit + fact_spans verification when torch is installed
+        if HAS_TORCH:
+            import torch
+            import train_approach2_mongrel_kv_lora as t2
+
+            p_args = t2.build_arg_parser().parse_args(
+                [
+                    "--output-dir",
+                    "/tmp/s2_out",
+                    "--max-abstain-frac",
+                    "0.01",
+                    "--cf-unlikelihood-weight",
+                    "0.2",
+                    "--include-shared-readout-layers",
+                    "--anti-refusal-include-access-phrases",
+                ]
+            )
+            self.assertAlmostEqual(p_args.max_abstain_frac, 0.01)
+            self.assertAlmostEqual(p_args.cf_unlikelihood_weight, 0.2)
+            self.assertTrue(p_args.include_shared_readout_layers)
+            self.assertTrue(p_args.anti_refusal_include_access_phrases)
+
+            # Weighted CE puts 3.0x weight on 1-digit "3" vs 1.0x on non-symbol "a"
+            qa_ids = [1, 2, 5, 6]  # q_len=2, ans tokens [5 ("a"), 6 ("3")]
+            logits = torch.zeros((1, 4, 16), dtype=torch.float32)
+            logits[0, 1, 5] = 2.0  # low loss on "a"
+            logits[0, 2, 6] = -2.0  # high loss on "3"
+            loss_unw, _ = t2._compute_weighted_ce_loss_with_offsets(
+                torch, logits, qa_ids, "a 3", [(0, 2), (2, 3)], 2, [], 3.0
+            )
+            loss_w, _ = t2._compute_weighted_ce_loss_with_offsets(
+                torch, logits, qa_ids, "a 3", [(0, 2), (2, 3)], 2, ["3"], 3.0
+            )
+            self.assertGreater(float(loss_w.item()), float(loss_unw.item()) + 0.3)
 
 
 if __name__ == "__main__":

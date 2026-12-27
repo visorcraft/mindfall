@@ -1353,6 +1353,9 @@ def verify_mem_result_masking(
                 )
 
 
+_MEM_CITE_TAG_SPAN_RE = re.compile(r"\[/?mem:[^\]]*\]")
+
+
 def _compute_symbol_token_weights(
     text: str,
     labels: Sequence[int],
@@ -1361,21 +1364,47 @@ def _compute_symbol_token_weights(
     symbol_loss_weight: float,
     ignore_index: int = -100,
 ) -> List[float]:
-    """Up-weight supervised answer tokens overlapping exact copied symbols (never unmasking -100)."""
+    """Up-weight supervised answer tokens overlapping exact copied symbols (never unmasking -100).
+
+    Supports 1-digit numeric literals (e.g. ``"3"``) using non-alphanumeric word boundaries while
+    excluding ``[mem:ID]`` citation tag spans so digits inside ``[mem:301]`` are never mis-weighted,
+    and supports multi-char code symbols and explicit ``fact_spans`` named entities (e.g.
+    ``"Xfinity Center"``, ``"Absinthe"``).
+    """
     weights = [1.0] * len(labels)
     if symbol_loss_weight <= 1.0 or not copied_symbols:
         return weights
+    cite_spans = [(m.start(), m.end()) for m in _MEM_CITE_TAG_SPAN_RE.finditer(text)]
+
+    def _overlaps_cite(s_pos: int, e_pos: int) -> bool:
+        for cs, ce in cite_spans:
+            if s_pos < ce and e_pos > cs:
+                return True
+        return False
+
     sym_char_spans: List[Tuple[int, int]] = []
-    for sym in copied_symbols:
-        if not sym or len(sym) < 2:
+    for raw_sym in copied_symbols:
+        sym = str(raw_sym or "")
+        if not sym:
             continue
+        if len(sym) < 2 and not sym.isdigit():
+            continue
+        if sym.isdigit():
+            pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(sym)}(?![A-Za-z0-9_])")
+            for m in pat.finditer(text):
+                if not _overlaps_cite(m.start(), m.end()):
+                    sym_char_spans.append((m.start(), m.end()))
+            continue
+        allow_cite_overlap = "[mem:" in sym.lower()
         start = 0
         while True:
             pos = text.find(sym, start)
             if pos < 0:
                 break
-            sym_char_spans.append((pos, pos + len(sym)))
-            start = pos + len(sym)
+            end = pos + len(sym)
+            if allow_cite_overlap or not _overlaps_cite(pos, end):
+                sym_char_spans.append((pos, end))
+            start = end
     if not sym_char_spans:
         return weights
     for idx, (t_start, t_end) in enumerate(offsets):
@@ -1713,6 +1742,41 @@ HYBRID_REFUSAL_OPENING_STRINGS: Tuple[str, ...] = HYBRID_CANONICAL_ABSTAIN_OPENI
     "cannot",
     "unable",
 )
+
+# Opt-in access/privacy refusal continuation templates (`--anti-refusal-include-access-phrases`).
+# `#1465` P1-2: Kept strictly in multi-token conditional prefix UL (skipping token 0) so benign
+# factual single-token openings like `"As of 2024..."` are NEVER penalized in `hybrid_refusal_ids`!
+HYBRID_ACCESS_REFUSAL_PREFIX_TEMPLATES: Tuple[str, ...] = (
+    "I do not have access to personal information",
+    "I don't have access to your personal information",
+    "I cannot access your personal information",
+    "As an AI, I do not have access to personal information",
+)
+
+
+def resolve_hybrid_refusal_opening_strings(
+    *,
+    include_access_phrases: bool = False,
+) -> Tuple[str, ...]:
+    """Return single-token refusal opening strings (unchanged by `include_access_phrases` so
+    ambiguous openings like `"As"` are never added to single-token `hybrid_refusal_ids`; access
+    refusals are penalized strictly via conditional multi-token `HYBRID_ACCESS_REFUSAL_PREFIX_TEMPLATES`)."""
+    _ = include_access_phrases
+    return HYBRID_REFUSAL_OPENING_STRINGS
+
+
+def build_hybrid_access_refusal_prefix_id_lists(tokenizer: Any) -> List[List[int]]:
+    """Resolve deduplicated multi-token refusal prefix ID lists (len >= 2) for access-refusal UL."""
+    out: List[List[int]] = []
+    seen: set[Tuple[int, ...]] = set()
+    for phrase in HYBRID_ACCESS_REFUSAL_PREFIX_TEMPLATES:
+        ids = _encode_ids_no_special(tokenizer, phrase)[:12]
+        if len(ids) >= 2:
+            key = tuple(ids)
+            if key not in seen:
+                seen.add(key)
+                out.append(ids)
+    return out
 
 # First-token strings that MUST NEVER be suppressed on `y=0` answerable rows (protects HotpotQA
 # yes/no `"No"` answers, `"Not ..."`, and `"Based on ..."` grounded factual openings; `#1212`/`#1216`).
@@ -3200,14 +3264,27 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         or anti_bare_cite_eos_w > 0.0
     )
     need_refusal_ids = hard_pos_brier_w > 0.0 or hard_pos_anti_refusal_ul_w > 0.0
+    anti_refusal_include_access = bool(getattr(args, "anti_refusal_include_access_phrases", False))
+    refusal_openings = resolve_hybrid_refusal_opening_strings(
+        include_access_phrases=anti_refusal_include_access
+    )
     hybrid_refusal_ids: List[int] = (
-        resolve_hybrid_refusal_token_ids(tokenizer, include_space_prefixed=False)
+        resolve_hybrid_refusal_token_ids(
+            tokenizer, opening_strings=refusal_openings, include_space_prefixed=False
+        )
         if need_refusal_ids
         else []
     )
     hybrid_post_cite_refusal_ids: List[int] = (
-        resolve_hybrid_refusal_token_ids(tokenizer, include_space_prefixed=True)
+        resolve_hybrid_refusal_token_ids(
+            tokenizer, opening_strings=refusal_openings, include_space_prefixed=True
+        )
         if need_refusal_ids
+        else []
+    )
+    hybrid_access_refusal_prefixes: List[List[int]] = (
+        build_hybrid_access_refusal_prefix_id_lists(tokenizer)
+        if (hard_pos_anti_refusal_ul_w > 0.0 and anti_refusal_include_access)
         else []
     )
     hybrid_canon_abstain_ids: List[int] = (
@@ -3253,12 +3330,17 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                 else preset.get("reasoning_effort")
             ),
         )
+        rec_copied = list(rec.get("copied_symbols") or ())
+        for _fs in (rec.get("fact_spans") or ()):
+            _fs_s = str(_fs or "").strip()
+            if _fs_s and _fs_s not in rec_copied:
+                rec_copied.append(_fs_s)
         item, st = tokenize_and_mask_example(
             text=text,
             prompt_end_char=prompt_end,
             tokenizer=tokenizer,
             max_seq_len=cfg.max_seq_len,
-            copied_symbols=rec.get("copied_symbols") or (),
+            copied_symbols=rec_copied,
             symbol_loss_weight=sym_w,
             add_special_tokens=bool(token_policy["add_special_tokens"]),
         )
@@ -3508,6 +3590,33 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                         if ul_l is not None and ul_v is not None and math.isfinite(ul_v):
                             loss = loss + (hard_pos_anti_refusal_ul_w * b_scale) * ul_l.to(loss.dtype)
                             aux_counts["hard_pos_anti_refusal_ul_applied"] += 1
+                        if hybrid_access_refusal_prefixes and ans_s > 0:
+                            pref_ids = hybrid_access_refusal_prefixes[
+                                (aux_counts["hard_pos_anti_refusal_ul_applied"] + b_i)
+                                % len(hybrid_access_refusal_prefixes)
+                            ]
+                            prompt_ids = [int(t) for t in row_ids[:ans_s]]
+                            ref_seq = prompt_ids + pref_ids[:-1]
+                            if len(ref_seq) <= max_seq_len and len(pref_ids) >= 2:
+                                ref_in = torch.tensor([ref_seq], dtype=torch.long, device=device)
+                                ref_mask = torch.ones_like(ref_in)
+                                if cfg.bf16 and device == "cuda":
+                                    with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                                        ref_logits = model(input_ids=ref_in, attention_mask=ref_mask).logits
+                                else:
+                                    ref_logits = model(input_ids=ref_in, attention_mask=ref_mask).logits
+                                p_terms = [
+                                    _combined_event_unlikelihood_from_logits_1d(
+                                        ref_logits[0, len(prompt_ids) + k, :],
+                                        [int(pref_ids[k + 1])],
+                                        torch,
+                                    )
+                                    for k in range(len(pref_ids) - 1)
+                                ]
+                                p_ul = torch.stack(p_terms).mean()
+                                if math.isfinite(float(p_ul.detach())):
+                                    loss = loss + (hard_pos_anti_refusal_ul_w * b_scale) * p_ul.to(loss.dtype)
+                                del ref_in, ref_mask, ref_logits, p_terms, p_ul
 
                     if abstain_brier_w > 0.0 and is_abs_row:
                         a_l, a_v, _ = compute_hybrid_anti_fa_brier_loss(
@@ -4042,6 +4151,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--hard-pos-brier-weight", type=float, default=0.0, help="Batch 10 (#1187/#1210): opt-in anti-FA hard-positive Brier loss (normalized weighted average in [0,1] across answer onset & optional post-[mem:ID] onset; default 0.0)")
     p.add_argument("--hard-pos-brier-post-cite-weight", type=float, default=0.5, help="Batch 10 (#1209/#1210): relative weight of post-[mem:ID] body onset inside normalized y=0 Brier & anti-refusal UL (default 0.5; pass 0.0 for pos0-only)")
     p.add_argument("--hard-pos-anti-refusal-ul-weight", type=float, default=0.0, help="Batch 10 (#1190): opt-in T1 anti-refusal unlikelihood penalizing refusal-onset tokens on answerable rows (e.g. 0.15 for Cascade 3; default 0.0)")
+    p.add_argument("--anti-refusal-include-access-phrases", action="store_true", default=False, help="Step 2 (#1432): extend anti-refusal openings and multi-token prefix UL to suppress generic 'I do not have access to personal information' / 'As an AI' privacy refusals on answerable rows (default False)")
     p.add_argument("--abstain-brier-weight", type=float, default=0.0, help="Batch 10 (#1187/#1210): opt-in true-abstain Brier loss (p_abstain_canonical - 1)^2 on abstain=True rows to hold locked_120 abs >= 0.90 (on <=4%% abstain mixes, set >= 6-8x --hard-pos-brier-weight; default 0.0)")
     p.add_argument("--abstain-token2-margin-weight", type=float, default=0.0, help="Batch 10 (#1187): opt-in 2nd-token canonical abstention margin softplus(1.0 - (z_cannot - z_do)) on abstain rows starting with 'I cannot' (default 0.0)")
     p.add_argument("--concise-prose-onset-weight", type=float, default=0.0, help="Batch 10 (#1187): opt-in extra CE on first 2 factual body tokens strictly on CONCISE_PROSE_LOSS_SOURCES (skips pure-numeral/bracket bodies; default 0.0)")

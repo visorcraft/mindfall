@@ -78,6 +78,42 @@ _ABSTAIN_RE = re.compile(
 _SOFT_ABSTAIN_HEDGE_RE = re.compile(
     r"(?i)\b(?:sorry|apologize|unclear|not clear|not sure|unsure|no details|no context|might not|may not have)\b"
 )
+_MEM_CITE_STRIP_RE = re.compile(r"\[mem:(?:\d+|none)\]", re.IGNORECASE)
+# First-person / AI-identity privacy & personal-data access refusals (e.g. LongMemEval 75499fd8:
+# "I do not have access to personal information."). Requires first-person ("I"/"we") or explicit
+# AI-identity framing paired with a personal/memory/information/data object so third-person factual
+# statements ("The user does not have access to the VPN") never false-positive.
+_ACCESS_REFUSAL_OBJ_PAT = (
+    r"(?:(?:any|your|this\s+user(?:'s)?|the\s+user(?:'s)?|the|my|their|past|previous|prior|"
+    r"specific|real-time|live|external|private|personal)\s+){0,4}"
+    r"(?:personal|private|information|info|data|records?|memor(?:y|ies)|conversations?|"
+    r"chats?|history|histories|context|details?|files?|accounts?|profiles?|calendar|emails?|"
+    r"messages?|logs?|notes?)"
+)
+_ACCESS_REFUSAL_RE = re.compile(
+    rf"(?i)(?:"
+    rf"\b(?:i|we)\s+(?:do\s+not|don't|cannot|can't|could\s+not|couldn't|won't|will\s+not|"
+    rf"am\s+not\s+able\s+to|am\s+unable\s+to|'m\s+unable\s+to|are\s+unable\s+to)\s+"
+    rf"(?:have\s+|gain\s+)?access(?:\s+to)?\s+{_ACCESS_REFUSAL_OBJ_PAT}\b"
+    rf"|\b(?:i|we)\s+have\s+no\s+access\s+to\s+{_ACCESS_REFUSAL_OBJ_PAT}\b"
+    rf"|\bas\s+an\s+ai(?:\s+(?:language\s+model|assistant|model))?\b.{0,80}"
+    rf"\b(?:do\s+not|don't|cannot|can't|unable|no)\b.{0,40}\b(?:access|personal|private|memor(?:y|ies))\b"
+    rf")"
+)
+_ACCESS_REFUSAL_BARE_FIRST_PERSON_RE = re.compile(
+    r"(?i)\b(?:i|we)\s+(?:(?:do\s+not|don't|cannot|can't|am\s+unable\s+to|'m\s+unable\s+to)\s+(?:have\s+)?access|have\s+no\s+access)\b"
+)
+_ACCESS_REFUSAL_FULLMATCH_RE = re.compile(
+    rf"(?i)^(?:(?:sorry|i'm\s+sorry|i\s+apologize|unfortunately)[,.:;\s]+)?"
+    rf"(?:as\s+an\s+ai(?:\s+(?:language\s+model|assistant|model))?[,.:;\s]+)?"
+    rf"(?:(?:i|we)\s+(?:do\s+not|don't|cannot|can't|could\s+not|couldn't|am\s+unable\s+to|'m\s+unable\s+to|am\s+not\s+able\s+to|have\s+no)\s+"
+    rf"(?:have\s+)?access(?:\s+to)?\s+{_ACCESS_REFUSAL_OBJ_PAT})"
+    rf"(?:(?:\s+(?:or|and|about|regarding|from|for|unless|such\s+as)\s+[^.!?;]+)?[.!?]?\s*)$"
+)
+_ACCESS_REFUSAL_PIVOT_RE = re.compile(
+    r"(?i)\b(?:but|however|though|although|yet|nevertheless|nonetheless|except|based\s+on|according\s+to)\b"
+)
+_ACCESS_REFUSAL_WORD_RE = re.compile(r"[A-Za-z0-9']+")
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 
 VALID_ARMS: Tuple[str, ...] = (
@@ -125,12 +161,57 @@ def token_f1(pred: str, gold: str) -> float:
     return (2.0 * prec * rec) / (prec + rec)
 
 
+def is_access_refusal_prediction(pred: str) -> Tuple[bool, bool]:
+    """Classify first-person / AI-identity privacy access refusals.
+
+    Returns ``(is_clear_access_refusal, is_partial_access_refusal)``:
+    - ``is_clear_access_refusal=True`` strictly when the citation-stripped body matches a pure
+      standalone access refusal (``fullmatch``) or onset-anchored first-16-token ``_ACCESS_REFUSAL_RE``
+      within ``<= 24`` words and WITHOUT a contrastive factual pivot (``but``/``however``/...).
+    - ``is_partial_access_refusal=True`` for mixed answers (e.g. ``"I have no access..., but the
+      breed is Golden Retriever"``) or long responses (``> 24`` words) containing a first-person
+      access-refusal hedge, keeping ``is_abstention_prediction`` strictly ``False`` for them.
+    """
+    raw = str(pred or "").strip()
+    if not raw:
+        return False, False
+    stripped = " ".join(_MEM_CITE_STRIP_RE.sub(" ", raw).split())
+    if not stripped:
+        return False, False
+    words = _ACCESS_REFUSAL_WORD_RE.findall(stripped)
+    if not words:
+        return False, False
+    onset_16 = " ".join(words[:16])
+    onset_match = bool(_ACCESS_REFUSAL_RE.search(onset_16))
+    full_match = bool(_ACCESS_REFUSAL_FULLMATCH_RE.fullmatch(stripped))
+    has_pivot = bool(_ACCESS_REFUSAL_PIVOT_RE.search(stripped))
+    if (full_match or onset_match) and not has_pivot and len(words) <= 24:
+        return True, False
+    if full_match or onset_match or bool(_ACCESS_REFUSAL_RE.search(stripped)):
+        return False, True
+    if has_pivot and bool(_ACCESS_REFUSAL_BARE_FIRST_PERSON_RE.search(onset_16)):
+        return False, True
+    return False, False
+
+
+def is_partial_access_refusal_prediction(pred: str) -> bool:
+    """Return True for mixed or long (>24 words) responses containing a first-person access refusal."""
+    s = str(pred or "").strip()
+    if not s or bool(_ABSTAIN_RE.search(s)):
+        return False
+    is_clear, is_partial = is_access_refusal_prediction(s)
+    return bool(is_partial and not is_clear)
+
+
 def is_abstention_prediction(pred: str) -> bool:
     """Return True strictly for explicit refusal/abstention text (empty output is NOT abstention)."""
     s = str(pred or "").strip()
     if not s:
         return False
-    return bool(_ABSTAIN_RE.search(s))
+    if _ABSTAIN_RE.search(s):
+        return True
+    is_clear_access, _ = is_access_refusal_prediction(s)
+    return bool(is_clear_access)
 
 
 def score_longmemeval_prediction(
@@ -150,6 +231,7 @@ def score_longmemeval_prediction(
     """
     abstain_source = pred if raw_pred is None else raw_pred
     pred_abstained = is_abstention_prediction(abstain_source)
+    partial_access_refusal = is_partial_access_refusal_prediction(abstain_source)
     p_norm = normalize_qa_text(pred)
     answer_word_tokens = len(p_norm.split()) if p_norm else 0
     answer_raw_words = len(str(pred or "").split())
@@ -159,6 +241,7 @@ def score_longmemeval_prediction(
         return {
             "is_abstention": True,
             "pred_abstained": bool(pred_abstained),
+            "partial_access_refusal": bool(partial_access_refusal),
             "abstain_recall": float(correct),
             "false_abstain": None,
             "abstain_correct": float(correct),
@@ -180,6 +263,7 @@ def score_longmemeval_prediction(
     return {
         "is_abstention": False,
         "pred_abstained": bool(pred_abstained),
+        "partial_access_refusal": bool(partial_access_refusal),
         "abstain_recall": None,
         "false_abstain": 1.0 if pred_abstained else 0.0,
         "abstain_correct": 0.0 if pred_abstained else 1.0,
