@@ -642,14 +642,50 @@ def validate_serving_contract(
     )
 
 
-def load_serving_contract(path: Path) -> ServingContract:
+def load_serving_contract(
+    path: Path,
+    *,
+    require_system_prompt: bool = False,
+) -> ServingContract:
     try:
         raw = json.loads(Path(path).read_text(encoding='utf-8'))
     except FileNotFoundError as exc:
         raise ContractError('serving contract not found: ' + str(path)) from exc
     except json.JSONDecodeError as exc:
         raise ContractError('serving contract is not valid JSON: ' + str(exc)) from exc
-    return validate_serving_contract(raw, contract_path=path)
+    contract = validate_serving_contract(raw, contract_path=path)
+    validate_serving_contract_system_prompt(
+        contract,
+        require_system_prompt=require_system_prompt,
+        context=str(path),
+    )
+    return contract
+
+
+def validate_serving_contract_system_prompt(
+    contract: ServingContract,
+    *,
+    require_system_prompt: bool = False,
+    context: str = 'eval_hybrid_state',
+) -> Optional[str]:
+    """Batch 10 (`#1175`/`#1187`): Warn loudly on empty/null `contract.system_prompt` and
+    fail closed (`ContractError`) when `--require-system-prompt` is set.
+    """
+    sp = contract.system_prompt
+    if isinstance(sp, str) and sp.strip():
+        return sp
+    if require_system_prompt:
+        raise ContractError(
+            f'{context}: serving contract has empty/null system_prompt while --require-system-prompt is set; '
+            'refusing to evaluate with silent system-prompt drift'
+        )
+    print(
+        f'[WARN] {context}: serving contract has empty/null system_prompt — train/eval system prompt '
+        'may silently drift (pass --require-system-prompt to fail closed).',
+        file=sys.stderr,
+        flush=True,
+    )
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -3494,6 +3530,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument('--tmax', type=int, default=8192, help='Target tmax passed to /v1/hybridstate/*/capture')
     eval_parser.add_argument('--http-timeout', type=float, default=120.0, help='HTTP timeout in seconds')
     eval_parser.add_argument('--require-promotion', action='store_true')
+    eval_parser.add_argument(
+        '--require-system-prompt',
+        action='store_true',
+        default=False,
+        help='Batch 10 (#1175/#1187): fail closed if serving contract has empty/null system_prompt (default False; warns loudly otherwise)',
+    )
     eval_parser.add_argument('--out', type=Path, default=None)
     eval_parser.add_argument('--indent', type=int, default=2)
 
@@ -3579,7 +3621,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.command == 'eval':
             if args.backend and args.tripi_server:
                 raise ContractError('--backend and --tripi-server cannot be combined')
-            contract = load_serving_contract(args.contract)
+            contract = load_serving_contract(
+                args.contract,
+                require_system_prompt=bool(getattr(args, 'require_system_prompt', False)),
+            )
             if contract.family != args.family:
                 raise ContractError(
                     'contract family ' + contract.family + ' does not match --family ' + args.family

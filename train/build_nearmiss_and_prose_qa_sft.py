@@ -129,6 +129,12 @@ _FORBIDDEN_COMMERCIAL_LICENSE_MARKERS: Tuple[str, ...] = (
 _FORBIDDEN_COMMERCIAL_DATASET_MARKERS: Tuple[str, ...] = (
     "squad",
     "hotpot",
+    "locomo",
+    "longmemeval",
+    "memoryagentbench",
+    "2wiki",
+    "wikimultihop",
+    "musique",
 )
 
 
@@ -512,8 +518,21 @@ def verify_zero_eval_leakage(
     rows: Sequence[Mapping[str, Any]],
     eval_q_hashes: Set[str],
     eval_p_hashes: Set[str],
+    *,
+    require_non_empty_eval: bool = False,
 ) -> None:
-    """Fail-closed post-build audit: assert 0 question hashes, 0 passage hashes, and 0 eval markers."""
+    """Fail-closed post-build audit: assert 0 question hashes, 0 passage hashes, and 0 eval markers.
+
+    When `require_non_empty_eval=True` (enforced under `--commercial-clean-only` or whenever
+    `--eval-manifests` is passed per `#1189`/`#1190`), fails closed if either `eval_q_hashes`
+    or `eval_p_hashes` is empty so a vacuous audit can never pass silently!
+    """
+    if bool(require_non_empty_eval) and (not eval_q_hashes or not eval_p_hashes):
+        raise ValueError(
+            f"Fail-closed eval leakage audit requires non-empty eval_q_hashes ({len(eval_q_hashes)}) "
+            f"and eval_p_hashes ({len(eval_p_hashes)}); pass real --eval-manifests with both "
+            "questions and passages so the audit cannot pass vacuously"
+        )
     for idx, row in enumerate(rows):
         assert_disjoint_train_row(row, context=f"emitted_row:{idx}")
         qh = hash_leakage_text(str(row.get("question") or ""))
@@ -636,12 +655,15 @@ def build_v4_nearmiss_abstention_twins(
     eval_q_hashes: Optional[Set[str]] = None,
     eval_p_hashes: Optional[Set[str]] = None,
     commercial_clean_only: bool = False,
+    allow_first_party_v4_sft: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
     """Part A: Build 1:1 minimal-deletion near-miss `(D+, D-)` twins from disjoint `v4_sft` rows.
 
     Both `D+` and `D-` have the exact same chunk count (`chunks_per_row`) and share identical
     high-overlap sibling & top-lexical-overlap distractor chunks; ONLY the cited / answer-bearing
     chunk(s) are replaced in `D-` so KV must verify exact fact presence rather than topical overlap!
+    When `commercial_clean_only=True` and `allow_first_party_v4_sft=True`, the supplied `v4_sft`
+    file MUST be pure first-party (any forbidden benchmark row fails closed).
     """
     if int(n_pairs) <= 0:
         return [], {"v4_twin_pairs": 0, "filtered_eval_q": 0, "filtered_eval_p": 0}
@@ -661,10 +683,16 @@ def build_v4_nearmiss_abstention_twins(
 
     for raw in v4_rows:
         if commercial_clean_only:
-            assert_commercial_clean_row(raw, context="v4_twin")
+            assert_commercial_clean_row(
+                raw,
+                context="v4_twin",
+                require_explicit_license=(not bool(allow_first_party_v4_sft)),
+            )
         ex = _extract_v4_row_fields(raw)
         if ex is None:
             continue
+        origin_source = str(raw.get("source") or ex.get("source_domain") or "").strip()
+        origin_domain = str(raw.get("domain") or ex.get("source_domain") or "").strip()
         qh = hash_leakage_text(ex["question"])
         if qh in eq_h:
             filtered_q += 1
@@ -721,6 +749,8 @@ def build_v4_nearmiss_abstention_twins(
                 "blocks": cleaned_blocks,
                 "q_toks": _content_tokens(ex["question"]),
                 "source_domain": ex["source_domain"],
+                "origin_source": origin_source,
+                "origin_domain": origin_domain,
             }
         )
         for bid, attrs, body_s, ph, body_hs in cleaned_blocks:
@@ -908,6 +938,10 @@ def build_v4_nearmiss_abstention_twins(
                 "source": "nearmiss_pos_twin",
                 "domain": "nearmiss_v4_twin",
                 "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
+                "metadata": {
+                    "origin_source": pr["origin_source"],
+                    "origin_domain": pr["origin_domain"],
+                },
                 "is_abstain": False,
                 "abstain": False,
                 "required_chunk_ids": req_ids_pos,
@@ -924,6 +958,10 @@ def build_v4_nearmiss_abstention_twins(
                 "source": "nearmiss_abs_twin",
                 "domain": "nearmiss_v4_twin",
                 "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
+                "metadata": {
+                    "origin_source": pr["origin_source"],
+                    "origin_domain": pr["origin_domain"],
+                },
                 "is_abstain": True,
                 "abstain": True,
                 "required_chunk_ids": [],
@@ -1072,10 +1110,18 @@ def _select_squad2_answer_span(
     if mode == "shortest":
         valid.sort(key=lambda t: (t[0], t[1], t[2]))
         return valid[0][2]
-    # Diverse: prefer multi-word (2..=max_answer_words) informative spans over single-word fragments.
+    # Diverse (`#1138`/`#1190`): prefer informative multi-word spans over single-word fragments,
+    # and when multiple distinct multi-word lengths exist, deterministically rotate target length
+    # across 2..=max_answer_words by context hash rather than always picking the longest span!
     multi = [t for t in valid if t[0] >= 2]
     if multi:
-        multi.sort(key=lambda t: (-t[0], -t[1], t[2]))
+        uniq_lens = sorted({t[0] for t in multi})
+        if len(uniq_lens) >= 2:
+            ctx_hash_byte = hashlib.sha256(str(ctx).encode("utf-8")).digest()[0]
+            target_len = uniq_lens[ctx_hash_byte % len(uniq_lens)]
+            multi.sort(key=lambda t: (abs(t[0] - target_len), -t[1], t[2]))
+        else:
+            multi.sort(key=lambda t: (-t[0], -t[1], t[2]))
         return multi[0][2]
     valid.sort(key=lambda t: (-t[1], t[2]))
     return valid[0][2]
@@ -1982,6 +2028,7 @@ def build_synthetic_commercial_clean_prose_qa_pack(
         *,
         forbid_ans_norm: str = "",
         forbid_ans_syms: Sequence[str] = (),
+        forbid_substrings: Sequence[str] = (),
         same_domain_cap: int = 2,
     ) -> List[str]:
         """Pick `need` cross-title distractors (up to `same_domain_cap` same-domain hard distractors
@@ -1989,6 +2036,7 @@ def build_synthetic_commercial_clean_prose_qa_pack(
         """
         picked: List[str] = []
         used_t = set(forbid_titles_norm)
+        forbid_sub_low = tuple(str(s).lower() for s in (forbid_substrings or ()) if str(s))
         same_dom_cands = [item for item in bg_pool if item[0] == domain_tag]
         other_dom_cands = [item for item in bg_pool if item[0] != domain_tag]
         rng.shuffle(same_dom_cands)
@@ -1999,6 +2047,10 @@ def build_synthetic_commercial_clean_prose_qa_pack(
             tn = normalize_leakage_text(t)
             if tn in used_t:
                 return False
+            if forbid_sub_low:
+                low_b = full_body.lower()
+                if any(sub in low_b for sub in forbid_sub_low):
+                    return False
             if forbid_ans_norm and _block_leaks_answer(full_body, forbid_ans_norm, forbid_ans_syms):
                 return False
             used_t.add(tn)
@@ -2471,11 +2523,14 @@ def build_synthetic_commercial_clean_prose_qa_pack(
             filtered_p += 1
             continue
         forbid_titles_set = {normalize_leakage_text(title)} | forbid_extra_titles
+        # Batch 10 (`#1179`/`#1187` P1): Block "born ... in {city}" distractor bleed on birth-city abs modes (2, 6)!
+        forbid_subs = ("born ", "born\n") if mode in (2, 6) else ()
         dists = _pick_matched_bg_distractors(
             dom,
             forbid_titles_set,
             k - 1,
             forbid_ans_norm=normalize_leakage_text(forbid_leak_entity),
+            forbid_substrings=forbid_subs,
             same_domain_cap=2,
         )
         if len(dists) < k - 1:
@@ -2551,6 +2606,7 @@ def build_commercial_clean_concise_and_bridge_rows(
     eq_h = eval_q_hashes or set()
     ep_h = eval_p_hashes or set()
     rng = random.Random(int(seed) + 313)
+
     out_rows: List[Dict[str, Any]] = []
     filtered_q = 0
     filtered_p = 0
@@ -2648,6 +2704,524 @@ def build_commercial_clean_concise_and_bridge_rows(
     }
 
 
+def build_commercial_multisession_dialogue_rows(
+    *,
+    n_pos: int = 0,
+    n_abs: int = 0,
+    chunks_per_row: int = 8,
+    seed: int = 20261227,
+    eval_q_hashes: Optional[Set[str]] = None,
+    eval_p_hashes: Optional[Set[str]] = None,
+    id_cursor_start: int = 980_000,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Batch 10 (`#1187` / `#1179` / `#1182`): 100% first-party commercial-clean *dated two-session
+    dialogue aggregation* SFT + matched near-miss abstention twins (ZERO `squad_v2`, ZERO HotpotQA,
+    ZERO LongMemEval text).
+
+    Properties:
+      - Sources: `"commercial_multisession_dialogue_qa"` (pos) & `"commercial_multisession_dialogue_abs"` (abs)
+        — STRICTLY NOT in `CONCISE_PROSE_LOSS_SOURCES` so `onset_ce` / `direct_eos` never shorten them.
+      - Format: `[Current date: YYYY-MM-DD]` question prefix + `6–8` dated `Session S{k} (YYYY-MM-DD):`
+        dialogue chunks with uniform random `[mem:ID]` permutation (`min_id_hit ~ 2/k`) and
+        `bridge_doc_ids: [id1, id2]` unlocking Stage-1 Lever #4 multi-hop KV interaction!
+      - Positive gold answers are complete cited `10–22` word syntheses across 6 cross-session
+        archetypes (two-session expense sum, difference vs goal, unit-cost division, two-session
+        count total, remaining budget subtraction, temporal preference/plan update) so
+        `--long-ans-anti-eos-min-words 9` and `same_path_rag_kl` EOS retention BOTH fire cleanly!
+      - Matched `commercial_multisession_dialogue_abs` twins drop Session 2 while preserving exact
+        `[mem:ID]`s, slot layout, and disjoint everyday distractors (zero distractor bleed!).
+    """
+    want_pos = max(0, int(n_pos))
+    want_abs = max(0, int(n_abs))
+    if want_pos <= 0 and want_abs <= 0:
+        return [], {
+            "commercial_multisession_dialogue_qa": 0,
+            "commercial_multisession_dialogue_abs": 0,
+            "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
+            "filtered_eval_q": 0,
+            "filtered_eval_p": 0,
+        }
+    k = int(chunks_per_row)
+    if k < 3:
+        raise ValueError(f"chunks_per_row must be >= 3 for two-session dialogue packs (got {k})")
+
+    eq_h = eval_q_hashes or set()
+    ep_h = eval_p_hashes or set()
+    rng = random.Random(int(seed) + 7919)
+
+    def _fmt_date(year: int, month: int, day: int) -> str:
+        return f"{year:04d}-{month:02d}-{day:02d}"
+
+    def _add_days(year: int, month: int, day: int, delta: int) -> Tuple[int, int, int]:
+        # Simple deterministic 28-day-per-month calendar safe for valid ISO dates!
+        total = (year * 12 + (month - 1)) * 28 + (day - 1) + int(delta)
+        y_m, d0 = divmod(total, 28)
+        y, m0 = divmod(y_m, 12)
+        return y, m0 + 1, d0 + 1
+
+    # Disjoint everyday background dialogue sessions (NO currency `$`, NO competing task counts/totals!)
+    bg_templates: Tuple[Tuple[str, str, str], ...] = (
+        (
+            "plants",
+            "I moved the potted rosemary and thyme onto the south windowsill after checking the soil moisture.",
+            "South-facing light helps Mediterranean herbs thrive; just rotate the clay pots once a week so stems grow evenly.",
+        ),
+        (
+            "library",
+            "I returned the regional geology field guide to the neighborhood branch before the late afternoon drizzle started.",
+            "Returning it ahead of the rain was smart—did you reserve the next volume on coastal rock formations?",
+        ),
+        (
+            "cycling",
+            "I checked the tire tread and oiled the chain on my commuter bicycle before heading out to the riverside path.",
+            "Keeping the drivetrain lubricated makes hills much smoother and reduces wear on the cassette.",
+        ),
+        (
+            "baking",
+            "I rested the sourdough starter near the warm oven vent so the evening loaf develops an airy crumb.",
+            "A steady ambient warmth speeds fermentation cleanly; score the crust right before sliding it onto the stone.",
+        ),
+        (
+            "weather",
+            "The barometer dropped sharply this morning and a cool breeze came off the harbor before noon.",
+            "That usually signals a brief coastal shower by early evening, so a light shell jacket should be enough.",
+        ),
+        (
+            "music",
+            "I replaced the worn treble strings on my acoustic guitar and let the tuning settle overnight.",
+            "Fresh phosphor-bronze strings stretch slightly at first, so one more quick tune tomorrow will lock pitch in.",
+        ),
+        (
+            "hiking",
+            "We took the cedar ridge loop early to avoid afternoon glare and spotted hawks gliding over the bluff.",
+            "Morning visibility along the ridge is unbeatable, especially right after a clear cool night.",
+        ),
+        (
+            "pantry",
+            "I labeled the glass spice jars with fresh chalk tags and moved the cardamom beside the cinnamon sticks.",
+            "Airtight jars kept away from stove steam preserve whole-spice aroma far longer.",
+        ),
+        (
+            "reading",
+            "Our neighborhood reading group voted to pick a historical maritime biography for next month's meeting.",
+            "Maritime biographies spark lively discussion—especially when paired with old harbor charts.",
+        ),
+        (
+            "petcare",
+            "I brushed the terrier's coat after our morning park walk and cleaned mud off the leash clip.",
+            "Regular brushing right after damp walks prevents tangles and keeps dirt off the hallway rug.",
+        ),
+        (
+            "home_maint",
+            "I cleared dry maple leaves out of the porch downspout so autumn rain drains cleanly away from the steps.",
+            "Checking the downspouts before heavy rain saves a lot of trouble with pooling water.",
+        ),
+        (
+            "transit",
+            "The express commuter ferry shifted to its winter timetable this week with calmer morning crossings.",
+            "Winter departures are usually quieter and easier to board with a backpack.",
+        ),
+        (
+            "coffee",
+            "I switched to a medium-roast washed bean and dialed the hand grinder slightly finer for pour-over.",
+            "A slightly finer grind balances acidity and sweetness cleanly in a cone dripper.",
+        ),
+        (
+            "chess",
+            "I practiced endgame rook puzzles at the community center table before dinner.",
+            "Rook endgames reward patience—keeping your king active makes all the difference.",
+        ),
+        (
+            "woodwork",
+            "I wiped linseed oil onto the walnut cutting board so the grain stays sealed against kitchen moisture.",
+            "Letting a thin coat soak in overnight leaves a smooth satin finish without tackiness.",
+        ),
+        (
+            "podcast",
+            "I queued up an architecture history podcast about timber-frame bridges for tomorrow's walk.",
+            "Timber-frame truss design has a fascinating history across mountain valleys.",
+        ),
+    )
+
+    bg_pool: List[Tuple[str, str, Set[str]]] = []
+    for idx in range(96):
+        tag, u_t, a_t = bg_templates[idx % len(bg_templates)]
+        variant = (
+            ""
+            if idx < len(bg_templates)
+            else f" (noted during week {1 + (idx // len(bg_templates))} routine)"
+        )
+        raw_body = f"user: {u_t}{variant}\nassistant: {a_t}"
+        b_hs = _body_passage_hashes(raw_body)
+        if b_hs & ep_h:
+            continue
+        bg_pool.append((tag, raw_body, b_hs))
+
+    if len(bg_pool) < k:
+        return [], {
+            "commercial_multisession_dialogue_qa": 0,
+            "commercial_multisession_dialogue_abs": 0,
+            "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
+            "filtered_eval_q": 0,
+            "filtered_eval_p": 0,
+        }
+
+    # Pre-expanded shuffled domain pools for all 6 multi-session arithmetic/synthesis archetypes
+    expense_pairs = [
+        ("pottery kiln glaze", "stoneware clay blocks", "ceramics workshop"),
+        ("custom oak framing", "archival matte glass", "gallery print project"),
+        ("brass tripod head", "wide-angle lens filter", "field photography kit"),
+        ("merino wool yarn", "birch knitting needles", "winter weaving project"),
+        ("copper watering can", "cedar planter boxes", "patio garden upgrade"),
+        ("waterproof pannier bags", "rechargeable headlamp", "coastal touring setup"),
+        ("maple workbench vise", "japanese pull saw", "garage carpentry bench"),
+        ("cast-iron dutch oven", "carbon-steel skillet", "kitchen cookware refresh"),
+        ("acoustic foam panels", "condenser shock mount", "home recording corner"),
+        ("linen canvas rolls", "walnut palette knives", "oil painting supplies"),
+        ("climbing chalk bucket", "braided approach rope", "bouldering gear kit"),
+        ("beekeeping veil suit", "pine hive frames", "backyard apiary setup"),
+    ]
+    goal_topics = [
+        ("community library book drive", "fundraiser"),
+        ("neighborhood solar bench fund", "savings goal"),
+        ("coastal trail repair pledge", "charity drive"),
+        ("youth orchestra instrument fund", "collection target"),
+        ("botanical greenhouse restoration", "pledge drive"),
+        ("local kayak dock upgrade", "club goal"),
+        ("autumn food pantry campaign", "community drive"),
+        ("public observatory lens fund", "donation target"),
+    ]
+    unit_items = [
+        ("ceramic travel mugs", "ceramic travel mug"),
+        ("linen sketchbooks", "linen sketchbook"),
+        ("cedar birdhouses", "cedar birdhouse"),
+        ("insulated soup thermoses", "insulated soup thermos"),
+        ("woven picnic blankets", "woven picnic blanket"),
+        ("brass desk lamps", "brass desk lamp"),
+        ("enamel camp kettles", "enamel camp kettle"),
+        ("framed botanical prints", "framed botanical print"),
+    ]
+    count_pairs = [
+        ("lentil stew batches", "roasted squash trays", "meal prep batches"),
+        ("watercolor harbor studies", "charcoal bridge sketches", "portfolio studies"),
+        ("morning lap swims", "evening open-water swims", "swim sessions"),
+        ("short fiction drafts", "historical essay drafts", "manuscript drafts"),
+        ("herb garden seedlings", "berry bush cuttings", "planted starts"),
+        ("classical guitar etudes", "fingerstyle folk pieces", "repertoire pieces"),
+        ("alpine ridge hikes", "coastal headland hikes", "recorded hikes"),
+        ("ceramic tea bowls", "stoneware pour-over cones", "kiln pieces"),
+    ]
+    budget_pairs = [
+        ("studio equipment allowance", "used darkroom enlarger"),
+        ("home office stipend", "ergonomic walnut desk"),
+        ("autumn travel reserve", "round-trip rail pass"),
+        ("bicycle build budget", "hand-laced wheelset"),
+        ("garden shed budget", "corrugated steel roofing"),
+        ("camping gear budget", "four-season canvas tent"),
+        ("soundproofing budget", "solid-core studio door"),
+        ("kitchen remodel reserve", "induction countertop range"),
+    ]
+    pref_updates = [
+        ("booking a morning coastal train", "taking the afternoon harbor ferry", "weekend trip"),
+        ("planting lavender borders", "growing heirloom sage bushes", "courtyard garden"),
+        ("painting the study sage green", "finishing the study in warm ochre", "home study"),
+        ("hosting dinner on Tuesday", "moving the dinner to Friday evening", "club gathering"),
+        ("choosing maple shelving", "installing smoked oak shelving", "reading alcove"),
+        ("learning watercolor landscapes", "studying linocut block printing", "autumn art class"),
+        ("buying an upright acoustic piano", "selecting a weighted digital stage piano", "music room"),
+        ("cycling the north river route", "riding the west ridge loop", "Saturday club ride"),
+    ]
+
+    # Pre-expand deterministic scenario descriptors for `max(want_pos, want_abs) * 2` candidates
+    n_needed_scenarios = max(want_pos, want_abs)
+    scenarios: List[Dict[str, Any]] = []
+    used_q: Set[str] = set()
+    filtered_q = 0
+    filtered_p = 0
+
+    for idx in range(n_needed_scenarios * 3 + 24):
+        if len(scenarios) >= n_needed_scenarios:
+            break
+        arch = idx % 6
+        cyc = idx // 6
+        # Pick `[Current date: YYYY-MM-DD]` in 2025-07..2026-07 so all `k` session dates
+        # sampled strictly `< q_date` stay cleanly in 2025-01..2026-07 (`#1237` P0-1).
+        q_ymd = _add_days(2025, 7, 10, (idx * 11) % 336)
+        q_date = _fmt_date(*q_ymd)
+        season_quals = (
+            "", " this spring", " this autumn", " over the winter", " for the summer",
+            " this quarter", " in the spring", " in late autumn", " for the studio",
+            " for the weekend", " this season", " in the workshop",
+        )
+        tag_sfx = season_quals[(idx // 6) % len(season_quals)]
+        if cyc >= 12:
+            tag_sfx = f"{tag_sfx} ({q_date[:7]})"
+
+        if arch == 0:  # Two-session expense sum
+            it1, it2, proj = expense_pairs[(idx + cyc) % len(expense_pairs)]
+            a = 18 + ((idx * 17 + rng.randrange(9)) % 140)
+            b = 22 + ((idx * 13 + rng.randrange(11)) % 160)
+            tot = a + b
+            s1_body = (
+                f"user: For my {proj}{tag_sfx}, I picked up {it1} today and paid ${a} at the supply shop.\n"
+                f"assistant: Good start on the {proj}—I noted the ${a} receipt for {it1}."
+            )
+            s2_body = (
+                f"user: I finished gathering parts for the {proj}{tag_sfx} by ordering {it2} for ${b}.\n"
+                f"assistant: Logged the ${b} purchase for {it2} alongside your earlier {proj} order."
+            )
+            q_body = f"How much did I spend in total on {it1} and {it2} for my {proj}{tag_sfx}?"
+            ans_tpl = (
+                f"You spent ${a} on {it1} and ${b} on {it2}, "
+                f"for a combined total of ${tot}."
+            )
+            ans_vals = (str(tot), f"${tot}")
+        elif arch == 1:  # Difference vs goal / target
+            g_name, g_kind = goal_topics[(idx + cyc) % len(goal_topics)]
+            g_amt = 120 + ((idx * 25) % 450)
+            extra = 15 + ((idx * 11 + rng.randrange(7)) % 125)
+            achieved = g_amt + extra
+            s1_body = (
+                f"user: We set our {g_name}{tag_sfx} {g_kind} at ${g_amt} for this season.\n"
+                f"assistant: Got it—I recorded the ${g_amt} target for the {g_name}."
+            )
+            s2_body = (
+                f"user: Great news on the {g_name}{tag_sfx}—after tallying envelopes today we reached ${achieved}.\n"
+                f"assistant: Wonderful milestone! Reaching ${achieved} puts the {g_name} comfortably past its target."
+            )
+            q_body = f"How much more than the {g_kind} did the {g_name}{tag_sfx} raise?"
+            ans_tpl = (
+                f"The {g_name} reached ${achieved} against the ${g_amt} {g_kind}, "
+                f"which is ${extra} above the target."
+            )
+            ans_vals = (str(extra), f"${extra}")
+        elif arch == 2:  # Unit cost division across two sessions
+            pl_name, sg_name = unit_items[(idx + cyc) % len(unit_items)]
+            qty = (4, 5, 6, 8, 9, 10, 12)[idx % 7]
+            unit_p = 9 + ((idx * 7 + rng.randrange(5)) % 34)
+            tot_p = qty * unit_p
+            s1_body = (
+                f"user: I ordered a matching set of {qty} {pl_name}{tag_sfx} for the studio gift boxes.\n"
+                f"assistant: Noted—{qty} {pl_name} scheduled for the studio order."
+            )
+            s2_body = (
+                f"user: The final invoice for the {pl_name}{tag_sfx} arrived and the total charge came to ${tot_p}.\n"
+                f"assistant: Recorded the ${tot_p} total invoice for that {pl_name} order."
+            )
+            q_body = f"How much did each {sg_name}{tag_sfx} cost on average?"
+            ans_tpl = (
+                f"You ordered {qty} {pl_name} for a total of ${tot_p}, "
+                f"so each {sg_name} cost ${unit_p}."
+            )
+            ans_vals = (str(unit_p), f"${unit_p}")
+        elif arch == 3:  # Two-session count / quantity total
+            c1, c2, unit_pl = count_pairs[(idx + cyc) % len(count_pairs)]
+            n1 = 3 + ((idx * 3) % 11)
+            n2 = 4 + ((idx * 5) % 13)
+            tot_n = n1 + n2
+            s1_body = (
+                f"user: Over the weekend I finished {n1} {c1}{tag_sfx} and logged them in my tracker.\n"
+                f"assistant: Great pace—{n1} {c1} added to your seasonal log."
+            )
+            s2_body = (
+                f"user: This week I added {n2} {c2}{tag_sfx} to the same seasonal log.\n"
+                f"assistant: Logged {n2} {c2} alongside your earlier entries."
+            )
+            q_body = f"How many {unit_pl} did I complete in total across {c1} and {c2}{tag_sfx}?"
+            ans_tpl = (
+                f"You completed {n1} {c1} and {n2} {c2}, "
+                f"for a combined total of {tot_n} {unit_pl}."
+            )
+            ans_vals = (str(tot_n),)
+        elif arch == 4:  # Remaining budget subtraction
+            b_name, item_b = budget_pairs[(idx + cyc) % len(budget_pairs)]
+            spent = 140 + ((idx * 29 + rng.randrange(15)) % 420)
+            rem = 35 + ((idx * 19 + rng.randrange(13)) % 260)
+            budget = spent + rem
+            s1_body = (
+                f"user: I set aside ${budget} in my {b_name}{tag_sfx} before comparing vendors.\n"
+                f"assistant: Recorded your ${budget} {b_name} ceiling."
+            )
+            s2_body = (
+                f"user: I bought the {item_b}{tag_sfx} today for ${spent} using that {b_name}.\n"
+                f"assistant: Noted the ${spent} purchase for the {item_b} from your {b_name}."
+            )
+            q_body = f"How much remains in my {b_name}{tag_sfx} after buying the {item_b}?"
+            ans_tpl = (
+                f"Starting with ${budget} in your {b_name} and spending ${spent} on the {item_b}, "
+                f"you have ${rem} remaining."
+            )
+            ans_vals = (str(rem), f"${rem}")
+        else:  # arch == 5: Temporal update / preference comparison (`#1237` P0-1: zero single-doc leak!)
+            p1, p2, ctx_p = pref_updates[(idx + cyc) % len(pref_updates)]
+            s1_body = (
+                f"user: For the {ctx_p}{tag_sfx}, my initial plan is {p1}.\n"
+                f"assistant: Sounds great—I noted {p1} for your {ctx_p}."
+            )
+            s2_body = (
+                f"user: Quick update on the {ctx_p}{tag_sfx}: I changed my mind and decided on {p2} instead.\n"
+                f"assistant: Got it—I recorded your updated {ctx_p} choice of {p2}."
+            )
+            q_body = f"What was my original {ctx_p}{tag_sfx} plan, and what did I switch to?"
+            ans_tpl = f"You originally planned {p1}, then switched to {p2} for your {ctx_p}."
+            ans_vals = (p1, p2)
+
+        ans_w_cnt = len(_norm_word_list(ans_tpl))
+        if not (10 <= ans_w_cnt <= 22):
+            continue
+        q_full = f"[Current date: {q_date}] {q_body}"
+        qh = hash_leakage_text(q_full)
+        if qh in eq_h or qh in used_q:
+            filtered_q += 1
+            continue
+        if (_body_passage_hashes(s1_body) | _body_passage_hashes(s2_body)) & ep_h:
+            filtered_p += 1
+            continue
+        used_q.add(qh)
+        scenarios.append(
+            {
+                "question": q_full,
+                "q_ymd": q_ymd,
+                "s1_body": s1_body,
+                "s2_body": s2_body,
+                "ans_body": ans_tpl,
+                "ans_vals": ans_vals,
+                "arch": arch,
+            }
+        )
+
+    rng.shuffle(scenarios)
+
+    out_rows: List[Dict[str, Any]] = []
+    id_cursor = int(id_cursor_start)
+    emitted_pos = 0
+    emitted_abs = 0
+
+    for sc_idx, sc in enumerate(scenarios):
+        need_pos_here = emitted_pos < want_pos
+        need_abs_here = emitted_abs < want_abs
+        if not need_pos_here and not need_abs_here:
+            break
+
+        # Sample (k - 1) disjoint everyday background sessions (first k-2 shared between D+ and D-,
+        # last 1 replaces either s1 or s2 in D- with 50/50 probability using the EXACT SAME header!).
+        bg_cands = list(bg_pool)
+        rng.shuffle(bg_cands)
+        chosen_bg: List[str] = []
+        used_tags: Set[str] = set()
+        for tag, b_txt, _bhs in bg_cands:
+            if len(chosen_bg) >= (k - 1):
+                break
+            if tag in used_tags:
+                continue
+            if any(_block_leaks_answer(b_txt, normalize_leakage_text(v), []) for v in sc["ans_vals"]):
+                continue
+            used_tags.add(tag)
+            chosen_bg.append(b_txt)
+        if len(chosen_bg) < (k - 1):
+            continue
+
+        # `#1237` P0-1: Draw ALL `k` session dates strictly `< q_date` and ALL `k` session IDs from
+        # the EXACT SAME uniform chronological distribution (zero header/ID shortcut!). Pick 2
+        # uniform chronological ranks `i1 < i2` for `(s1, s2)` so `d1 < d2 < q_date` and `S1 < S2`
+        # while support vs distractor session numbers & dates are identically distributed.
+        q_y, q_m, q_d = sc["q_ymd"]
+        day_offsets = sorted(rng.sample(range(2, 165), k), reverse=True)
+        chron_dates = [_fmt_date(*_add_days(q_y, q_m, q_d, -off)) for off in day_offsets]
+        chron_sids = sorted(rng.sample(range(10, 950), k))
+        i1, i2 = sorted(rng.sample(range(k), 2))
+        other_chron_idxs = [ci for ci in range(k) if ci not in (i1, i2)]
+
+        s1_hdr = f"Session S{chron_sids[i1]} ({chron_dates[i1]}):"
+        s2_hdr = f"Session S{chron_sids[i2]} ({chron_dates[i2]}):"
+        s1_full = f"{s1_hdr}\n{sc['s1_body']}"
+        s2_full = f"{s2_hdr}\n{sc['s2_body']}"
+        shared_dists = [
+            f"Session S{chron_sids[ci]} ({chron_dates[ci]}):\n{d_body}"
+            for ci, d_body in zip(other_chron_idxs, chosen_bg[: k - 2])
+        ]
+        # Randomly drop EITHER s1 or s2 on D- twin, reusing that exact dropped slot's `(S{k}, date)`!
+        drop_which = rng.choice((0, 1))
+        repl_hdr = s1_hdr if drop_which == 0 else s2_hdr
+        repl_full = f"{repl_hdr}\n{chosen_bg[k - 2]}"
+
+        if any(_body_passage_hashes(txt) & ep_h for txt in ([s1_full, s2_full, repl_full] + shared_dists)):
+            filtered_p += 1
+            continue
+
+        row_ids, id_cursor = _assign_permuted_mem_ids(id_cursor, k, rng)
+        id1, id2 = row_ids[0], row_ids[1]
+        slot_order = list(range(k))
+        rng.shuffle(slot_order)
+        pair_id = f"comm_ms_{sc_idx:04d}"
+
+        if need_pos_here:
+            raw_pos = [
+                (id1, 'kind="session" state="active"', s1_full),
+                (id2, 'kind="session" state="active"', s2_full),
+            ] + [
+                (did, 'kind="session" state="active"', d_txt)
+                for d_txt, did in zip(shared_dists, row_ids[2:])
+            ]
+            pos_blocks = [raw_pos[i] for i in slot_order]
+            out_rows.append(
+                {
+                    "id": f"comm_ms_qa_{emitted_pos:04d}",
+                    "question": sc["question"],
+                    "doc_txt": _format_mem_result_blocks(pos_blocks),
+                    "answer": f"[mem:{id1}] [mem:{id2}] {sc['ans_body']}",
+                    "source": "commercial_multisession_dialogue_qa",
+                    "domain": "commercial_multisession_dialogue_qa",
+                    "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
+                    "archetype": int(sc["arch"]),
+                    "is_abstain": False,
+                    "abstain": False,
+                    "required_chunk_ids": [str(id1), str(id2)],
+                    "bridge_doc_ids": [str(id1), str(id2)],
+                    "minimal_pair_id": pair_id if need_abs_here else "",
+                    "minimal_pair_role": "d_plus" if need_abs_here else "",
+                }
+            )
+            emitted_pos += 1
+
+        if need_abs_here:
+            raw_abs = [
+                (id1, 'kind="session" state="active"', repl_full if drop_which == 0 else s1_full),
+                (id2, 'kind="session" state="active"', repl_full if drop_which == 1 else s2_full),
+            ] + [
+                (did, 'kind="session" state="active"', d_txt)
+                for d_txt, did in zip(shared_dists, row_ids[2:])
+            ]
+            abs_blocks = [raw_abs[i] for i in slot_order]
+            out_rows.append(
+                {
+                    "id": f"comm_ms_abs_{emitted_abs:04d}",
+                    "question": sc["question"],
+                    "doc_txt": _format_mem_result_blocks(abs_blocks),
+                    "answer": CANONICAL_ABSTENTION_TEXT,
+                    "source": "commercial_multisession_dialogue_abs",
+                    "domain": "commercial_multisession_dialogue_abs",
+                    "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
+                    "archetype": int(sc["arch"]),
+                    "dropped_support_slot": int(drop_which),
+                    "is_abstain": True,
+                    "abstain": True,
+                    "required_chunk_ids": [],
+                    "minimal_pair_id": pair_id if need_pos_here else "",
+                    "minimal_pair_role": "d_minus" if need_pos_here else "",
+                }
+            )
+            emitted_abs += 1
+
+    return out_rows, {
+        "commercial_multisession_dialogue_qa": emitted_pos,
+        "commercial_multisession_dialogue_abs": emitted_abs,
+        "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
+        "filtered_eval_q": filtered_q,
+        "filtered_eval_p": filtered_p,
+    }
+
+
 def build_nearmiss_and_prose_qa_dataset(
     *,
     output_path: Path,
@@ -2656,6 +3230,7 @@ def build_nearmiss_and_prose_qa_dataset(
     squad2_input: Optional[Path] = None,
     include_squad2: bool = True,
     commercial_clean_only: bool = False,
+    allow_first_party_v4_sft: bool = False,
     eval_manifest_paths: Sequence[Path] = (),
     n_v4_twin_pairs: int = 200,
     n_squad2_answerable: int = 400,
@@ -2664,6 +3239,8 @@ def build_nearmiss_and_prose_qa_dataset(
     n_commercial_concise: int = 0,
     n_commercial_bridge2hop: int = 0,
     n_commercial_nearmiss_abs: int = 0,
+    n_commercial_multisession_dialogue_pos: int = 0,
+    n_commercial_multisession_dialogue_abs: int = 0,
     chunks_per_row: int = 8,
     max_squad_answer_words: int = 6,
     span_selection: str = "diverse",
@@ -2706,6 +3283,7 @@ def build_nearmiss_and_prose_qa_dataset(
             eval_q_hashes=eval_q_hashes,
             eval_p_hashes=eval_p_hashes,
             commercial_clean_only=bool(commercial_clean_only),
+            allow_first_party_v4_sft=bool(allow_first_party_v4_sft),
         )
         all_rows.extend(v4_rows)
 
@@ -2737,6 +3315,24 @@ def build_nearmiss_and_prose_qa_dataset(
             eval_p_hashes=eval_p_hashes,
         )
         all_rows.extend(comm_rows)
+
+    ms_stats: Dict[str, Any] = {
+        "commercial_multisession_dialogue_qa": 0,
+        "commercial_multisession_dialogue_abs": 0,
+        "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
+        "filtered_eval_q": 0,
+        "filtered_eval_p": 0,
+    }
+    if int(n_commercial_multisession_dialogue_pos) > 0 or int(n_commercial_multisession_dialogue_abs) > 0:
+        ms_rows, ms_stats = build_commercial_multisession_dialogue_rows(
+            n_pos=int(n_commercial_multisession_dialogue_pos),
+            n_abs=int(n_commercial_multisession_dialogue_abs),
+            chunks_per_row=int(chunks_per_row),
+            seed=int(seed),
+            eval_q_hashes=eval_q_hashes,
+            eval_p_hashes=eval_p_hashes,
+        )
+        all_rows.extend(ms_rows)
 
     sq_stats: Dict[str, Any] = {
         "squad2_prose_qa": 0,
@@ -2778,7 +3374,13 @@ def build_nearmiss_and_prose_qa_dataset(
     rng.shuffle(all_rows)
 
     # Mandatory fail-closed zero-leakage post-audit across EVERY emitted row!
-    verify_zero_eval_leakage(all_rows, eval_q_hashes, eval_p_hashes)
+    # Fail closed on empty eval hash sets whenever `--commercial-clean-only` or `--eval-manifests` is active (`#1190`).
+    verify_zero_eval_leakage(
+        all_rows,
+        eval_q_hashes,
+        eval_p_hashes,
+        require_non_empty_eval=(bool(commercial_clean_only) or bool(eval_manifest_paths)),
+    )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
@@ -2812,6 +3414,7 @@ def build_nearmiss_and_prose_qa_dataset(
         "counts_by_source": dict(sorted(by_src.items())),
         "v4_twin_stats": v4_stats,
         "commercial_stats": comm_stats,
+        "commercial_multisession_stats": ms_stats,
         "squad2_stats": sq_stats,
         "eval_manifests_checked": [str(p) for p in eval_manifest_paths],
         "eval_rows_scanned": n_eval_rows,
@@ -2845,6 +3448,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Batch 9 (#1148 P0-2): fail closed if any CC-BY-SA-4.0 (SQuAD v2) / ShareAlike / NC source is requested; guarantees 100%% commercial_clean rows",
+    )
+    p.add_argument(
+        "--allow-first-party-v4-sft",
+        action="store_true",
+        default=False,
+        help="Batch 10 (#1190): allow first-party --v4-sft rows without an explicit per-row 'license' key under --commercial-clean-only (still enforces forbidden license & dataset-marker checks and preserves metadata.origin_source)",
     )
     p.add_argument(
         "--squad2-input",
@@ -2884,6 +3493,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--commercial-concise-max-pos", type=int, default=0, help="Batch 9 (#1148/#1151 P0-2): number of 100%% commercial-clean short-span 1-hop concise Title: prose-QA rows (default 0; e.g. 400)")
     p.add_argument("--commercial-bridge2hop-max-pos", type=int, default=0, help="Batch 9 (#1148/#1151 P0-2): number of 100%% commercial-clean 2-hop bridge concise Title: prose-QA rows with bridge_doc_ids (default 0; e.g. 300)")
     p.add_argument("--commercial-nearmiss-max-abs", type=int, default=0, help="Batch 9 (#1151 P0-2): number of 100%% commercial-clean matched Title: near-miss abstention rows (default 0; e.g. 200)")
+    p.add_argument("--n-commercial-multisession-dialogue-pos", type=int, default=0, help="Batch 10 (#1187): number of 100%% commercial-clean dated 2-session dialogue aggregation rows (10-22w cited gold, bridge_doc_ids for Lever #4, excluded from CONCISE_PROSE_LOSS_SOURCES; default 0)")
+    p.add_argument("--n-commercial-multisession-dialogue-abs", type=int, default=0, help="Batch 10 (#1187): number of matched commercial-clean dated 2-session dialogue near-miss abstention twins (default 0)")
     p.add_argument("--span-selection", choices=("shortest", "diverse"), default="diverse", help="Batch 9 (#1138): answer span selection mode ('diverse' prefers informative multi-word spans within 1..max_squad_answer_words and stratifies length buckets; default 'diverse')")
     p.add_argument("--chunks-per-row", type=int, default=8, help="Uniform chunks per packed row (default 8)")
     p.add_argument("--max-squad-answer-words", type=int, default=6, help="Max answer words for concise prose-QA & 2-hop bridge rows (default 6)")
@@ -2901,6 +3512,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         squad2_input=Path(args.squad2_input) if str(args.squad2_input or "").strip() else None,
         include_squad2=not bool(args.no_squad2),
         commercial_clean_only=bool(args.commercial_clean_only),
+        allow_first_party_v4_sft=bool(args.allow_first_party_v4_sft),
         eval_manifest_paths=[Path(p) for p in (args.eval_manifests or []) if str(p).strip()],
         n_v4_twin_pairs=int(args.n_v4_twin_pairs),
         n_squad2_answerable=int(args.n_squad2_answerable),
@@ -2909,6 +3521,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         n_commercial_concise=int(args.commercial_concise_max_pos),
         n_commercial_bridge2hop=int(args.commercial_bridge2hop_max_pos),
         n_commercial_nearmiss_abs=int(args.commercial_nearmiss_max_abs),
+        n_commercial_multisession_dialogue_pos=int(args.n_commercial_multisession_dialogue_pos),
+        n_commercial_multisession_dialogue_abs=int(args.n_commercial_multisession_dialogue_abs),
         chunks_per_row=int(args.chunks_per_row),
         max_squad_answer_words=int(args.max_squad_answer_words),
         span_selection=str(args.span_selection),

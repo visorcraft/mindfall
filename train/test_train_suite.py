@@ -19116,46 +19116,99 @@ class TestIncrementDFeatures(unittest.TestCase):
         self.assertNotIn("[mem:10]", doc_b)
         self.assertIsNone(t2.extract_multihop_bridge_doc_pair(doc_xml, "[mem:10] single doc only"))
 
-        # 3. Direct tensor helper exact formula + gradient check + detach_empty + active/inactive margin
+        # Batch 10 (#1212/#1216): keep_distractors=True preserves same-domain distractors in all 3 conditions
+        # (true single-doc deletion so doc_b cannot trivially copy without bridge doc_a).
+        pair_kd = t2.extract_multihop_bridge_doc_pair(
+            doc_xml, "[mem:10] [mem:30] port=8443", keep_distractors=True
+        )
+        self.assertIsNotNone(pair_kd)
+        kd_ab, kd_a, kd_b, _ = pair_kd
+        self.assertIn("[mem:10]", kd_ab)
+        self.assertIn("[mem:20]", kd_ab)
+        self.assertIn("[mem:30]", kd_ab)
+        self.assertIn("[mem:10]", kd_a)
+        self.assertIn("[mem:20]", kd_a)
+        self.assertNotIn("[mem:30]", kd_a)
+        self.assertIn("[mem:20]", kd_b)
+        self.assertIn("[mem:30]", kd_b)
+        self.assertNotIn("[mem:10]", kd_b)
+
+        # 3. Direct tensor helper exact locked stop-grad deletion margin (#1212/#1213/#1216):
+        #    margin = l_body(AB) - max(l_body(A).detach(), l_body(B).detach()), loss = relu(tau - margin),
+        #    dropping empty completely and NEVER backpropagating into z_a, z_b, or z_e!
         torch.manual_seed(77)
-        qa_ids = [1, 2, 3, 4]  # q_len=2, 2 answer tokens: [3, 4] at pred pos [1, 2]
-        z_ab = torch.randn(1, 4, 8, requires_grad=True)
-        z_a = torch.randn(1, 4, 8, requires_grad=True)
-        z_b = torch.randn(1, 4, 8, requires_grad=True)
-        z_e = torch.randn(1, 4, 8, requires_grad=True)
+        qa_ids = [1, 2, 3, 4, 7]  # q_len=2; ans_ids=[3, 4, 7]; with offset=1 & eos=[7] -> body=[4] only
+        z_ab = torch.randn(1, 5, 8, requires_grad=True)
+        z_a = torch.randn(1, 5, 8, requires_grad=True)
+        z_b = torch.randn(1, 5, 8, requires_grad=True)
+        z_e = torch.randn(1, 5, 8, requires_grad=True)
 
         def _manual_lp(z: torch.Tensor) -> torch.Tensor:
-            lp = torch.nn.functional.log_softmax(z[0, 1:3, :].float(), dim=-1)
-            return 0.5 * (lp[0, 3] + lp[1, 4])
+            lp = torch.nn.functional.log_softmax(z[0, 1:4, :].float(), dim=-1)
+            return (lp[0, 3] + lp[1, 4] + lp[2, 7]) / 3.0
 
         tau = 5.0
-        ref_i = _manual_lp(z_ab) - _manual_lp(z_a) - _manual_lp(z_b) + _manual_lp(z_e)
-        ref_loss = torch.relu(tau - ref_i)
-        ref_grads = torch.autograd.grad(ref_loss, (z_ab, z_a, z_b, z_e))
+        b_det = torch.maximum(_manual_lp(z_a).detach(), _manual_lp(z_b).detach())
+        tau_eff = min(tau, max(0.0, 0.5 * (-float(b_det.item()))))
+        ref_i = _manual_lp(z_ab) - b_det
+        ref_loss = torch.relu(tau_eff - ref_i)
+        ref_grad_ab = torch.autograd.grad(ref_loss, (z_ab,))[0]
 
         loss_t, loss_f, stats = t2.compute_w20_multihop_interaction_margin_loss(
-            torch, z_ab, z_a, z_b, z_e, qa_ids, q_len_ab=2, tau=tau, detach_empty=False
+            torch, z_ab, z_a, z_b, z_e, qa_ids, q_len_ab=2, tau=tau
         )
         self.assertAlmostEqual(loss_f, float(ref_loss.item()), places=6)
+        self.assertAlmostEqual(stats["tau_eff"], tau_eff, places=6)
         self.assertAlmostEqual(stats["interaction_i_ab"], float(ref_i.item()), places=6)
         self.assertEqual(stats["active_fraction"], 1.0)
-        act_grads = torch.autograd.grad(loss_t, (z_ab, z_a, z_b, z_e))
-        for rg, ag in zip(ref_grads, act_grads):
-            self.assertLess(float((rg - ag).abs().max().item()), 1e-6)
+        self.assertEqual(stats["skipped_sufficient_single_doc"], 0.0)
+        act_grads = torch.autograd.grad(loss_t, (z_ab, z_a, z_b, z_e), allow_unused=True)
+        self.assertLess(float((ref_grad_ab - act_grads[0]).abs().max().item()), 1e-6)
+        self.assertIsNone(act_grads[1])
+        self.assertIsNone(act_grads[2])
+        self.assertIsNone(act_grads[3])
 
-        # detach_empty=True must zero gradient into z_e while keeping ab/a/b exact!
-        loss_det, _, _ = t2.compute_w20_multihop_interaction_margin_loss(
-            torch, z_ab, z_a, z_b, z_e, qa_ids, q_len_ab=2, tau=tau, detach_empty=True
+        # `#1237` P0-2: When single doc is already sufficient (max(l_a, l_b) > -0.2), skip with zero loss/grad!
+        z_suff = torch.full((1, 5, 8), -5.0, requires_grad=True)
+        z_suff_data = z_suff.detach().clone()
+        z_suff_data[0, 1, 3] = 5.0
+        z_suff_data[0, 2, 4] = 5.0
+        z_suff_data[0, 3, 7] = 5.0
+        z_suff2 = z_suff_data.requires_grad_(True)
+        sl_t, sl_f, sl_st = t2.compute_w20_multihop_interaction_margin_loss(
+            torch, z_ab, z_a, z_suff2, None, qa_ids, q_len_ab=2, tau=0.5
         )
-        det_grads = torch.autograd.grad(loss_det, (z_ab, z_a, z_b, z_e), allow_unused=True)
-        self.assertIsNone(det_grads[3])
-        for i in range(3):
-            self.assertLess(float((ref_grads[i] - det_grads[i]).abs().max().item()), 1e-6)
+        self.assertEqual(sl_f, 0.0)
+        self.assertEqual(sl_st["skipped_sufficient_single_doc"], 1.0)
+        self.assertEqual(sl_st["active_fraction"], 0.0)
+
+        # Body-only slicing (ans_token_offset=1 skips leading cite token `3`, eos_token_ids=[7] skips EOS)
+        def _manual_body_lp(z: torch.Tensor) -> torch.Tensor:
+            lp = torch.nn.functional.log_softmax(z[0, 2:3, :].float(), dim=-1)
+            return lp[0, 4]
+
+        ref_body_i = _manual_body_lp(z_ab) - torch.maximum(
+            _manual_body_lp(z_a).detach(), _manual_body_lp(z_b).detach()
+        )
+        _, _, body_st = t2.compute_w20_multihop_interaction_margin_loss(
+            torch,
+            z_ab,
+            z_a,
+            z_b,
+            None,
+            qa_ids,
+            q_len_ab=2,
+            tau=tau,
+            ans_token_offset=1,
+            eos_token_ids=[7],
+        )
+        self.assertEqual(body_st["n_answer_tokens"], 1.0)
+        self.assertAlmostEqual(body_st["interaction_i_ab"], float(ref_body_i.item()), places=6)
 
         # Mismatched answer length across conditions fails closed
         with self.assertRaises(ValueError):
             t2.compute_w20_multihop_interaction_margin_loss(
-                torch, z_ab, z_a, z_b, z_e, qa_ids, q_len_ab=2, qa_ids_a=[1, 2, 3], q_len_a=2, tau=tau
+                torch, z_ab, z_a, z_b, None, qa_ids, q_len_ab=2, qa_ids_a=[1, 2, 3], q_len_a=2, tau=tau
             )
 
         # 4. P1-1 regression check: `run_w20_multihop_interaction_step` with gradient_checkpointing=True
@@ -19261,7 +19314,7 @@ class TestIncrementDFeatures(unittest.TestCase):
             weight = 0.75
             tau_run = 4.0
 
-            # Joint non-checkpointed reference:
+            # Joint non-checkpointed reference (stop-grad deletion margin, no empty pass):
             inp = torch.tensor([qa], dtype=torch.long)
             ctrl_ref.set_concat_kv(kv_ab, [1], target_device=torch.device("cpu"))
             out_ab = m_ref(input_ids=inp).logits
@@ -19269,10 +19322,8 @@ class TestIncrementDFeatures(unittest.TestCase):
             out_a = m_ref(input_ids=inp).logits
             ctrl_ref.set_concat_kv(kv_b, [1], target_device=torch.device("cpu"))
             out_b = m_ref(input_ids=inp).logits
-            ctrl_ref.set_off()
-            out_e = m_ref(input_ids=inp).logits
             ref_l, ref_f, _ = t2.compute_w20_multihop_interaction_margin_loss(
-                torch, out_ab, out_a, out_b, out_e, qa, q_len_ab=q_len, tau=tau_run
+                torch, out_ab, out_a, out_b, None, qa, q_len_ab=q_len, tau=tau_run
             )
             (weight * ref_l).backward()
 
@@ -19293,7 +19344,6 @@ class TestIncrementDFeatures(unittest.TestCase):
                 q_len=q_len,
                 weight=weight,
                 tau=tau_run,
-                detach_empty=False,
             )
             self.assertIsNotNone(act_f)
             self.assertAlmostEqual(act_f, ref_f, places=5)
@@ -21892,8 +21942,10 @@ class TestIncrementF1CodexR4Fixes(unittest.TestCase):
             replay_vjp_fn=_fake_replay,
         )
         self.assertGreater(mh_val, 0.0)
-        self.assertEqual(mh_st["vjp_replayed_conditions"], 3.0)
-        self.assertEqual(replayed_docs, [[10, 20], [10], [20]])
+        # Batch 10 (#1212/#1213/#1216): Stop-grad deletion margin replays VJP ONLY on "ab" (3x faster,
+        # never pushes single-doc recall down on "a" or "b").
+        self.assertEqual(mh_st["vjp_replayed_conditions"], 1.0)
+        self.assertEqual(replayed_docs, [[10, 20]])
 
         # 6. cache_position=pos_ids[0] verified in extract_doc_kv_pages_from_ids.
         seen_cp = []
@@ -22786,6 +22838,11 @@ class TestBatch2FixesPureStdlib(unittest.TestCase):
 
             def __rmul__(self, s):
                 return self.__mul__(s)
+
+            def __neg__(self):
+                if isinstance(self.data, list):
+                    return _T([-v for v in self.data])
+                return _T(-self.data)
 
             def __add__(self, o):
                 return _Mat([[a + b for a, b in zip(r1, r2)] for r1, r2 in zip(self.rows, o.rows)])
@@ -26980,7 +27037,19 @@ class TestBatch9FourAIPanelFixes(unittest.TestCase):
             sq_p.write_text("\n".join(_json.dumps(r) for r in sq_rows) + "\n", encoding="utf-8")
             eval_p = td / "hotpotqa_500_eval.jsonl"
             eval_p.write_text(
-                _json.dumps({"question_id": "hp1", "question": "Unrelated eval Q?", "chunks": []}) + "\n",
+                _json.dumps(
+                    {
+                        "question_id": "hp1",
+                        "question": "Unrelated eval Q?",
+                        "chunks": [
+                            {
+                                "id": 1,
+                                "content": "Unrelated eval passage for leakage hash verification with plenty of distinct words to clear the minimum passage length filter.",
+                            }
+                        ],
+                    }
+                )
+                + "\n",
                 encoding="utf-8",
             )
             out_p = td / "b9_slice.jsonl"
@@ -27106,7 +27175,19 @@ class TestBatch9FourAIPanelFixes(unittest.TestCase):
             td = _P(tmp)
             eval_p = td / "eval_manifest.jsonl"
             eval_p.write_text(
-                _json.dumps({"question_id": "eval_0", "question": "Unrelated eval question?", "chunks": []}) + "\n",
+                _json.dumps(
+                    {
+                        "question_id": "eval_0",
+                        "question": "Unrelated eval question?",
+                        "chunks": [
+                            {
+                                "id": 1,
+                                "content": "Unrelated eval passage for leakage audit verification with sufficient words to populate the passage hash set cleanly.",
+                            }
+                        ],
+                    }
+                )
+                + "\n",
                 encoding="utf-8",
             )
 
@@ -27179,11 +27260,25 @@ class TestBatch9FourAIPanelFixes(unittest.TestCase):
             v4_p.write_text("\n".join(_json.dumps(r) for r in v4_rows) + "\n", encoding="utf-8")
 
             comm_out = td / "commercial_clean_slice.jsonl"
+            # Batch 10 (#1190 P0): Unlabeled v4_sft rows fail closed under commercial_clean_only=True
+            # unless explicit `license` is present OR `allow_first_party_v4_sft=True` is passed!
+            with self.assertRaises(ValueError):
+                bnm.build_nearmiss_and_prose_qa_dataset(
+                    output_path=comm_out,
+                    v4_sft_paths=[v4_p],
+                    include_squad2=False,
+                    commercial_clean_only=True,
+                    eval_manifest_paths=[eval_p],
+                    n_v4_twin_pairs=4,
+                    n_squad2_answerable=0,
+                    n_squad2_unanswerable=0,
+                )
             comm_manifest = bnm.build_nearmiss_and_prose_qa_dataset(
                 output_path=comm_out,
                 v4_sft_paths=[v4_p],
                 include_squad2=False,
                 commercial_clean_only=True,
+                allow_first_party_v4_sft=True,
                 eval_manifest_paths=[eval_p],
                 n_v4_twin_pairs=36,
                 n_squad2_answerable=0,
@@ -27317,6 +27412,1105 @@ class TestBatch9FourAIPanelFixes(unittest.TestCase):
                 self.assertEqual(r["license_tier"], bnm.LICENSE_TIER_RESEARCH_ONLY_CC_BY_SA)
             self.assertLess(_min_id_hit_rate(sq_emitted), 0.35, "squad2_prose_qa min-ID gold rate must be ~1/k")
             _assert_unique_titles(sq_emitted, 8)
+
+
+class TestBatch10HybridBrierConciseAndMultisession(unittest.TestCase):
+    """Batch 10 (`#1187` + `#1190`):
+    - Hybrid Anti-FA Hard-Positive Brier, T1 Anti-Refusal UL, Canonical Abstain Brier & Token-2 Margin,
+      Scoped Concise-Prose Onset/Direct-EOS, Long-Ans Anti-EOS, Base-KL Anchor, and `--require-system-prompt`.
+    - Stage-1 `short_qa_eos_weight` prose-only gating & multi-session pool stratification.
+    - Commercial-Clean Dated Two-Session Dialogue Aggregation SFT + `#1179` distractor-city bleed fix
+      + `#1190` P0 provenance & non-empty eval audit hardening.
+    """
+
+    @staticmethod
+    def _make_mini_torch():
+        """Lightweight pure-Python float tensor stub matching the exact torch ops used by hybrid losses."""
+        import math as _m
+
+        class _T:
+            def __init__(self, data):
+                self.data = data
+                self.device = "cpu"
+
+            @property
+            def shape(self):
+                s = []
+                cur = self.data
+                while isinstance(cur, list):
+                    s.append(len(cur))
+                    cur = cur[0] if cur else None
+                return tuple(s)
+
+            def numel(self):
+                n = 1
+                for d in self.shape:
+                    n *= d
+                return n
+
+            def float(self):
+                return self
+
+            def detach(self):
+                return self
+
+            def item(self):
+                if isinstance(self.data, list):
+                    raise TypeError("not a scalar")
+                return float(self.data)
+
+            def to(self, *_a, **_kw):
+                return self
+
+            def __getitem__(self, idx):
+                def _slice_nd(arr, parts):
+                    if not parts:
+                        return arr
+                    p0, rest = parts[0], parts[1:]
+                    if isinstance(p0, slice):
+                        return [_slice_nd(x, rest) for x in arr[p0]]
+                    if isinstance(p0, int):
+                        return _slice_nd(arr[p0], rest)
+                    raise TypeError(f"unsupported index {p0!r}")
+
+                if isinstance(idx, tuple):
+                    return _T(_slice_nd(self.data, idx))
+                if isinstance(idx, _T):
+                    # Boolean mask indexing `[B, T]` -> list of rows
+                    out = []
+                    for row_d, row_m in zip(self.data, idx.data):
+                        for item_d, flag in zip(row_d, row_m):
+                            if flag:
+                                out.append(item_d)
+                    return _T(out)
+                return _T(self.data[idx])
+
+            def __ne__(self, other):
+                def _rec(x):
+                    return [_rec(v) for v in x] if isinstance(x, list) else (x != other)
+
+                return _T(_rec(self.data))
+
+            def any(self):
+                def _rec(x):
+                    return any(_rec(v) for v in x) if isinstance(x, list) else bool(x)
+
+                return _rec(self.data)
+
+            def index_select(self, dim, idx):
+                assert dim in (0, -1) and not isinstance(self.data[0], list)
+                return _T([self.data[i] for i in idx.data])
+
+            def scatter_(self, dim, idx, val):
+                assert dim == 0
+                for i in idx.data:
+                    self.data[i] = val
+                return self
+
+            def masked_fill(self, mask, val):
+                return _T([val if m else v for v, m in zip(self.data, mask.data)])
+
+            def clamp_max(self, hi):
+                def _rec(x):
+                    return [_rec(v) for v in x] if isinstance(x, list) else min(float(x), float(hi))
+
+                return _T(_rec(self.data))
+
+            def sum(self, dim=None):
+                if dim == -1:
+                    return _T([sum(row) for row in self.data])
+                return _T(sum(self.data))
+
+            def unsqueeze(self, dim):
+                assert dim in (1, -1)
+                return _T([[v] for v in self.data])
+
+            def squeeze(self, dim):
+                assert dim in (1, -1)
+                return _T([row[0] for row in self.data])
+
+            def gather(self, dim, index):
+                assert dim == 1
+                return _T([[row[int(i)] for i in idx_row] for row, idx_row in zip(self.data, index.data)])
+
+            def mean(self):
+                if not isinstance(self.data, list):
+                    return self
+                return _T(sum(self.data) / float(len(self.data)))
+
+            def __neg__(self):
+                if isinstance(self.data, list):
+                    return _T([-v for v in self.data])
+                return _T(-self.data)
+
+            def __add__(self, o):
+                ov = o.data if isinstance(o, _T) else o
+                if isinstance(self.data, list) and isinstance(ov, list):
+                    return _T([a + b for a, b in zip(self.data, ov)])
+                return _T(self.data + ov)
+
+            def __radd__(self, o):
+                return self.__add__(o)
+
+            def __sub__(self, o):
+                ov = o.data if isinstance(o, _T) else o
+                if isinstance(self.data, list) and isinstance(ov, list):
+                    if self.data and isinstance(self.data[0], list):
+                        return _T([[a - b for a, b in zip(r1, r2)] for r1, r2 in zip(self.data, ov)])
+                    return _T([a - b for a, b in zip(self.data, ov)])
+                return _T(self.data - ov)
+
+            def __rsub__(self, o):
+                if isinstance(self.data, list):
+                    return _T([o - a for a in self.data])
+                return _T(o - self.data)
+
+            def __mul__(self, o):
+                ov = o.data if isinstance(o, _T) else o
+                if isinstance(self.data, list) and isinstance(ov, list):
+                    if self.data and isinstance(self.data[0], list):
+                        return _T([[a * b for a, b in zip(r1, r2)] for r1, r2 in zip(self.data, ov)])
+                    return _T([a * b for a, b in zip(self.data, ov)])
+                if isinstance(self.data, list):
+                    return _T([a * ov for a in self.data])
+                return _T(self.data * ov)
+
+            def __rmul__(self, o):
+                return self.__mul__(o)
+
+            def __truediv__(self, o):
+                ov = o.data if isinstance(o, _T) else o
+                if isinstance(self.data, list):
+                    if self.data and isinstance(self.data[0], list):
+                        return _T([[a / ov for a in r] for r in self.data])
+                    return _T([a / ov for a in self.data])
+                return _T(self.data / ov)
+
+        def _lse_1d(vals):
+            finite = [v for v in vals if _m.isfinite(v)]
+            mx = max(finite)
+            return mx + _m.log(sum(_m.exp(v - mx) for v in finite))
+
+        def _softmax_1d(vals):
+            lse = _lse_1d(vals)
+            return [_m.exp(v - lse) for v in vals]
+
+        class _F:
+            @staticmethod
+            def relu(x):
+                v = float(x.data) if isinstance(x, _T) else float(x)
+                return _T(max(0.0, v))
+
+            @staticmethod
+            def softplus(x):
+                v = float(x.data) if isinstance(x, _T) else float(x)
+                return _T(v + _m.log1p(_m.exp(-v)) if v > 0 else _m.log1p(_m.exp(v)))
+
+            @staticmethod
+            def log_softmax(t, dim=-1):
+                if isinstance(t.data[0], list):
+                    out = []
+                    for row in t.data:
+                        lse = _lse_1d(row)
+                        out.append([v - lse for v in row])
+                    return _T(out)
+                lse = _lse_1d(t.data)
+                return _T([v - lse for v in t.data])
+
+            @staticmethod
+            def softmax(t, dim=-1):
+                if isinstance(t.data[0], list):
+                    return _T([_softmax_1d(row) for row in t.data])
+                return _T(_softmax_1d(t.data))
+
+            @staticmethod
+            def cross_entropy(logits_2d, targets_1d, reduction="mean"):
+                ls = _F.log_softmax(logits_2d, dim=-1).data
+                losses = [-ls[i][int(tgt)] for i, tgt in enumerate(targets_1d.data)]
+                return _T(sum(losses) / float(len(losses)))
+
+        class _NN:
+            functional = _F
+
+        class _MiniTorch:
+            long = int
+            bool = bool
+            nn = _NN
+
+            @staticmethod
+            def tensor(data, dtype=None, device=None):
+                return _T(data)
+
+            @staticmethod
+            def zeros(n, dtype=None, device=None):
+                val = False if dtype is bool else 0.0
+                return _T([val] * int(n))
+
+            @staticmethod
+            def logsumexp(t, dim=0):
+                return _T(_lse_1d(t.data))
+
+            @staticmethod
+            def exp(t):
+                return _T(_m.exp(float(t.data)))
+
+            @staticmethod
+            def log(t):
+                if isinstance(t.data, list):
+                    return _T([_m.log(float(v)) for v in t.data])
+                return _T(_m.log(float(t.data)))
+
+            @staticmethod
+            def clamp(t, min=None):
+                if isinstance(t.data, list):
+                    return _T([max(float(min), float(v)) for v in t.data])
+                return _T(max(float(min), float(t.data)))
+
+            @staticmethod
+            def softmax(t, dim=-1):
+                return _F.softmax(t, dim=dim)
+
+            @staticmethod
+            def maximum(a, b):
+                av = float(a.data) if isinstance(a, _T) else float(a)
+                bv = float(b.data) if isinstance(b, _T) else float(b)
+                return _T(max(av, bv))
+
+            @staticmethod
+            def stack(items):
+                return _T([float(x.data) for x in items])
+
+        return _MiniTorch
+
+    def test_hybrid_brier_anti_refusal_concise_anti_eos_base_kl_and_system_prompt(self) -> None:
+        import io as _io
+        from contextlib import redirect_stderr as _red_err
+        import train_approach1_lora as t1
+        import eval_hybrid_state as ehs
+
+        mt = self._make_mini_torch()
+
+        class _WordTok:
+            eos_token_id = 1
+            unk_token_id = 0
+
+            def __init__(self) -> None:
+                self.vocab = {
+                    "<unk>": 0, "<eos>": 1, "[": 2, "I": 3, "I'm": 4, "Sorry": 5,
+                    "Based": 6, "cannot": 7, "do": 8, "Unable": 9, "Insufficient": 10,
+                    "25": 11, "Bergen": 12, "Harbor": 13, "Cannot": 14, "Not": 15, "No": 16,
+                    " I": 17, " Sorry": 18, " Based": 19, " cannot": 20, " can't": 21,
+                    " unable": 22, " ": 23, "can't": 24,
+                }
+
+            def __call__(self, text: str, add_special_tokens: bool = False):
+                if text in self.vocab:
+                    return {"input_ids": [self.vocab[text]]}
+                ids = []
+                if text.startswith(" "):
+                    head = " " + text.lstrip().split()[0] if text.strip() else " "
+                    if head in self.vocab:
+                        ids.append(self.vocab[head])
+                        rest = text.lstrip().split()[1:]
+                    else:
+                        rest = text.split()
+                else:
+                    rest = text.split()
+                for w in rest:
+                    if w.startswith("["):
+                        ids.append(self.vocab["["])
+                    else:
+                        ids.append(self.vocab.get(w, 12))
+                return {"input_ids": ids}
+
+        tok = _WordTok()
+
+        # 1. Refusal token resolution excludes citation '[', whitespace, AND ambiguous factual
+        #    openings (`No`, `Not`, `Based`; #1212/#1216), and rejects '[' openings fail-closed!
+        ref_ids = t1.resolve_hybrid_refusal_token_ids(tok, include_space_prefixed=False)
+        self.assertNotIn(2, ref_ids)   # [
+        self.assertNotIn(6, ref_ids)   # Based MUST NOT be suppressed!
+        self.assertNotIn(15, ref_ids)  # Not MUST NOT be suppressed!
+        self.assertNotIn(16, ref_ids)  # No MUST NOT be suppressed!
+        self.assertNotIn("can't", t1.HYBRID_REFUSAL_OPENING_STRINGS)
+        self.assertIn(4, ref_ids)      # I'm
+        self.assertIn(5, ref_ids)      # Sorry
+        pc_ref_ids = t1.resolve_hybrid_refusal_token_ids(tok, include_space_prefixed=True)
+        self.assertNotIn(2, pc_ref_ids)
+        self.assertNotIn(23, pc_ref_ids)
+        self.assertNotIn(6, pc_ref_ids)
+        self.assertNotIn(19, pc_ref_ids)  # " Based"
+        self.assertIn(17, pc_ref_ids)     # " I"
+        # Even if a caller includes "No information" or "Based on ...", default guard excludes No/Based!
+        guarded_ids = t1.resolve_hybrid_refusal_token_ids(
+            tok, opening_strings=("No information", "Based on context", "Sorry")
+        )
+        self.assertEqual(guarded_ids, [5])
+        # Optional exclude_first_person_i drops bare "I" cleanly
+        no_i_ids = t1.resolve_hybrid_refusal_token_ids(tok, exclude_first_person_i=True)
+        self.assertNotIn(3, no_i_ids)
+        with self.assertRaises(ValueError):
+            t1.resolve_hybrid_refusal_token_ids(tok, opening_strings=("[mem:1] refused",))
+
+        # 2. Hard-positive Brier (y=0) + post-cite suppression + [0,1] weighted-avg normalization
+        #    (#1209/#1210 P1) + collision skip + Abstain Brier (y=1)!
+        # Seq len 6, vocab 25; ans_start=2 (pos0=1), post_cite=4 (pc_pos=3).
+        base_row = [0.0] * 25
+        hi_ref = list(base_row)
+        hi_ref[4] = 4.0  # high "I'm" refusal logit
+        hi_ref[3] = 3.0  # high "I" canonical abstain logit
+        lo_ref = list(base_row)
+        lo_ref[11] = 4.0  # high "25" factual logit
+
+        logits_hi = mt.tensor([[base_row, hi_ref, base_row, hi_ref, base_row, base_row]])
+        logits_lo = mt.tensor([[base_row, lo_ref, base_row, lo_ref, base_row, base_row]])
+
+        # Answerable (y=0): high refusal logit produces much larger Brier loss than factual logit,
+        # fires at BOTH pos0 (gold='[') and post_cite_pos (gold='25'), AND stays strictly <= 1.0!
+        _, b_hi, st_hi = t1.compute_hybrid_anti_fa_brier_loss(
+            logits_hi, 2, is_abstain=False, refusal_token_ids=ref_ids,
+            gold_first_token_id=2, post_cite_tok_idx=4,
+            post_cite_refusal_token_ids=pc_ref_ids, post_cite_gold_token_id=11,
+            post_cite_weight=0.5, torch_mod=mt,
+        )
+        _, b_lo, _ = t1.compute_hybrid_anti_fa_brier_loss(
+            logits_lo, 2, is_abstain=False, refusal_token_ids=ref_ids,
+            gold_first_token_id=2, post_cite_tok_idx=4,
+            post_cite_refusal_token_ids=pc_ref_ids, post_cite_gold_token_id=11,
+            post_cite_weight=0.5, torch_mod=mt,
+        )
+        self.assertGreater(b_hi, b_lo)
+        self.assertLessEqual(b_hi, 1.0)
+        self.assertEqual(st_hi["pos0_applied"], 1.0)
+        self.assertEqual(st_hi["post_cite_applied"], 1.0)
+
+        # Positive gold collision (gold_first_token_id=5 "Sorry" in ref_ids) cleanly skips pos0!
+        l_col, _, st_col = t1.compute_hybrid_anti_fa_brier_loss(
+            logits_hi, 2, is_abstain=False, refusal_token_ids=ref_ids,
+            gold_first_token_id=5, torch_mod=mt,
+        )
+        self.assertIsNone(l_col)
+        self.assertEqual(st_col["skipped_token_collision"], 1.0)
+
+        # True abstain (y=1): high canonical abstain logit produces MUCH LOWER Brier loss!
+        canon_ids = t1.resolve_hybrid_refusal_token_ids(
+            tok, opening_strings=t1.HYBRID_CANONICAL_ABSTAIN_OPENINGS
+        )
+        _, abs_hi, _ = t1.compute_hybrid_anti_fa_brier_loss(
+            logits_hi, 2, is_abstain=True, refusal_token_ids=ref_ids,
+            canonical_abstain_token_ids=canon_ids, gold_first_token_id=3, torch_mod=mt,
+        )
+        _, abs_lo, _ = t1.compute_hybrid_anti_fa_brier_loss(
+            logits_lo, 2, is_abstain=True, refusal_token_ids=ref_ids,
+            canonical_abstain_token_ids=canon_ids, gold_first_token_id=3, torch_mod=mt,
+        )
+        self.assertLess(abs_hi, abs_lo)
+
+        # 3. T1 Anti-Refusal UL excludes gold token and penalizes refusal logits cleanly!
+        _, ul_hi, st_ul = t1.compute_hybrid_anti_refusal_ul_loss(
+            logits_hi, 2, refusal_token_ids=ref_ids, gold_first_token_id=2,
+            post_cite_tok_idx=4, post_cite_refusal_token_ids=pc_ref_ids,
+            post_cite_gold_token_id=11, torch_mod=mt,
+        )
+        _, ul_lo, _ = t1.compute_hybrid_anti_refusal_ul_loss(
+            logits_lo, 2, refusal_token_ids=ref_ids, gold_first_token_id=2,
+            post_cite_tok_idx=4, post_cite_refusal_token_ids=pc_ref_ids,
+            post_cite_gold_token_id=11, torch_mod=mt,
+        )
+        self.assertGreater(ul_hi, ul_lo)
+        self.assertEqual(st_ul["pos0_applied"], 1.0)
+        self.assertEqual(st_ul["post_cite_applied"], 1.0)
+
+        # 4. Token-2 abstain margin (`I cannot` vs `I do`): higher z_cannot lowers loss!
+        c_id, d_id = t1.resolve_hybrid_abstain_token2_pair(tok)
+        self.assertEqual((c_id, d_id), (7, 8))
+        good_t2 = list(base_row)
+        good_t2[7] = 3.0
+        good_t2[8] = -2.0
+        bad_t2 = list(base_row)
+        bad_t2[7] = -2.0
+        bad_t2[8] = 3.0
+        _, m_good, _ = t1.compute_hybrid_abstain_token2_margin_loss(
+            mt.tensor([[base_row, base_row, good_t2, base_row]]), 2, [0, 0, 3, 7],
+            answer_text="I cannot determine the answer.", cannot_token_id=7, do_token_id=8, torch_mod=mt,
+        )
+        _, m_bad, _ = t1.compute_hybrid_abstain_token2_margin_loss(
+            mt.tensor([[base_row, base_row, bad_t2, base_row]]), 2, [0, 0, 3, 7],
+            answer_text="I cannot determine the answer.", cannot_token_id=7, do_token_id=8, torch_mod=mt,
+        )
+        self.assertLess(m_good, m_bad)
+
+        # 5. Scoped concise-prose gates (Qwen4 Q1B <=8w!) & strict exclusion of multi-session dialogue!
+        self.assertTrue(
+            t1.should_apply_hybrid_concise_onset(
+                concise_prose_onset_weight=0.2, is_abstain=False,
+                source="commercial_concise_prose_qa", gold_body_words=6, max_body_words=8,
+                answer_text="[mem:7] Royal Meridian Observatory",
+            )
+        )
+        self.assertFalse(
+            t1.should_apply_hybrid_concise_onset(
+                concise_prose_onset_weight=0.2, is_abstain=False,
+                source="commercial_multisession_dialogue_qa", gold_body_words=6, max_body_words=8,
+                answer_text="[mem:7] Bergen Harbor",
+            )
+        )
+        self.assertFalse(
+            t1.should_apply_hybrid_concise_onset(
+                concise_prose_onset_weight=0.2, is_abstain=False,
+                source="commercial_concise_prose_qa", gold_body_words=1, max_body_words=8,
+                answer_text="[mem:7] 1984",
+            )
+        )
+        self.assertTrue(
+            t1.should_apply_hybrid_concise_direct_eos(
+                concise_prose_direct_eos_weight=0.1, is_abstain=False,
+                source="commercial_bridge2hop_prose_qa", gold_body_words=7, max_body_words=8,
+                answer_text="[mem:5] [mem:7] Northern Alpine Ridge",
+            )
+        )
+        self.assertFalse(
+            t1.should_apply_hybrid_concise_direct_eos(
+                concise_prose_direct_eos_weight=0.1, is_abstain=False,
+                source="commercial_concise_prose_qa", gold_body_words=2, max_body_words=8,
+                answer_text="[mem:7] [4, 16]",
+            )
+        )
+        self.assertFalse(
+            t1.should_apply_hybrid_concise_direct_eos(
+                concise_prose_direct_eos_weight=0.1, is_abstain=False,
+                source="commercial_multisession_dialogue_qa", gold_body_words=5, max_body_words=8,
+                answer_text="[mem:5] [mem:7] Bergen Harbor",
+            )
+        )
+        self.assertTrue(
+            t1.should_apply_hybrid_long_ans_anti_eos(
+                long_ans_anti_eos_weight=0.2, is_abstain=False, gold_body_words=12, min_words=9
+            )
+        )
+        self.assertFalse(
+            t1.should_apply_hybrid_long_ans_anti_eos(
+                long_ans_anti_eos_weight=0.2, is_abstain=False, gold_body_words=8, min_words=9
+            )
+        )
+
+        # 6. Direct-EOS, onset CE, long-ans anti-EOS, and base-KL exact numerical checks!
+        hi_eos = list(base_row)
+        hi_eos[1] = 5.0
+        lo_eos = list(base_row)
+        lo_eos[1] = -3.0
+        lo_eos[12] = 4.0
+        _, de_hi = t1.compute_hybrid_direct_eos_margin_loss(
+            mt.tensor([[base_row, base_row, hi_eos]]), 2, [1], should_stop=True, torch_mod=mt
+        )
+        _, de_lo = t1.compute_hybrid_direct_eos_margin_loss(
+            mt.tensor([[base_row, base_row, lo_eos]]), 2, [1], should_stop=True, torch_mod=mt
+        )
+        self.assertLess(de_hi, de_lo)
+
+        _, la_hi = t1.compute_hybrid_long_ans_anti_eos_loss(
+            mt.tensor([[base_row, hi_eos, hi_eos, base_row]]), 1, 3, [-100, 12, 13, 1], [1], torch_mod=mt
+        )
+        _, la_lo = t1.compute_hybrid_long_ans_anti_eos_loss(
+            mt.tensor([[base_row, lo_eos, lo_eos, base_row]]), 1, 3, [-100, 12, 13, 1], [1], torch_mod=mt
+        )
+        self.assertGreater(la_hi, la_lo)
+
+        _, on_v, on_st = t1.compute_hybrid_concise_onset_ce_loss(
+            mt.tensor([[base_row, lo_eos, base_row, base_row]]),
+            [0, 2, 12, 1],
+            [-100, 2, 12, 1],
+            2,
+            eos_token_ids=[1],
+            n_onset_tokens=2,
+            torch_mod=mt,
+        )
+        self.assertEqual(on_st["n_tokens"], 1.0)
+        self.assertGreater(on_v, 0.0)
+
+        _, kl_zero = t1.compute_hybrid_base_kl_loss(
+            logits_lo, logits_lo, mt.tensor([[-100, -100, 11, 12, 13, 1]]), temp=1.0, torch_mod=mt
+        )
+        _, kl_pos = t1.compute_hybrid_base_kl_loss(
+            logits_hi, logits_lo, mt.tensor([[-100, -100, 11, 12, 13, 1]]), temp=1.0, torch_mod=mt
+        )
+        self.assertAlmostEqual(kl_zero, 0.0, places=5)
+        self.assertGreater(kl_pos, 0.1)
+
+        # 6b. #1215/#1216/#1237 P0-2 & P0-5: Anti-bare-cite EOS + conjunction multi-cite + exact logsumexp!
+        # Conjunction multi-cite "[mem:1] and [mem:5] Bergen" -> BOTH closing `]` tokens protected,
+        # AND bare "[mem:1] and [mem:5]" has 0 body words (not 2)!
+        self.assertEqual(t1.count_answer_body_words_without_leading_cites("[mem:1] and [mem:5]"), 0)
+        self.assertEqual(t1.count_answer_body_words_without_leading_cites("[mem:1] and [mem:5] Bergen"), 1)
+        self.assertEqual(t1.count_answer_body_words_without_leading_cites("[mem:1], [mem:5] Bergen"), 1)
+        self.assertEqual(t1.count_answer_body_words_without_leading_cites("[mem:1] & [mem:5] Bergen"), 1)
+        t_mc = "Q: ?\nA: [mem:1] and [mem:5] Bergen"
+        pe_mc = t_mc.index("[mem:1]")
+        offs_mc = [(0, 8), (8, 14), (14, 15), (15, 20), (20, 26), (26, 27), (27, 34)]
+        lbl_mc = [-100, 2, 2, 23, 2, 2, 12]
+        cpos_mc = t1.find_leading_cite_close_pred_positions(
+            t_mc, pe_mc, lbl_mc, offs_mc, post_cite_tok_idx=6
+        )
+        self.assertEqual(cpos_mc, [2, 5])
+        # Trailing cite "Bergen [mem:1]" -> [] (never touches trailing citation EOS!)
+        t_tr = "Q: ?\nA: Bergen [mem:1]"
+        self.assertEqual(
+            t1.find_leading_cite_close_pred_positions(
+                t_tr, t_tr.index("Bergen"), [-100, 12, 2, 2], [(0, 8), (8, 15), (15, 21), (21, 22)], post_cite_tok_idx=None
+            ),
+            [],
+        )
+        # High EOS logit at leading-cite close position yields high UL; invariant to extra inactive EOS token
+        # AND exact logsumexp stays strictly above clamp cliff even at extreme logit +30.0!
+        _, bc_hi, bc_st = t1.compute_hybrid_anti_bare_cite_eos_loss(
+            mt.tensor([[base_row, hi_eos, base_row, hi_eos, base_row]]),
+            [1],
+            cite_close_pred_positions=[1, 3],
+            input_ids=[0, 2, 2, 2, 12],
+            labels=[-100, 2, 2, 2, 12],
+            torch_mod=mt,
+        )
+        _, bc_hi_2eos, _ = t1.compute_hybrid_anti_bare_cite_eos_loss(
+            mt.tensor([[base_row, hi_eos, base_row, hi_eos, base_row]]),
+            [1, 23],
+            cite_close_pred_positions=[1, 3],
+            input_ids=[0, 2, 2, 2, 12],
+            labels=[-100, 2, 2, 2, 12],
+            torch_mod=mt,
+        )
+        _, bc_lo, _ = t1.compute_hybrid_anti_bare_cite_eos_loss(
+            mt.tensor([[base_row, lo_eos, base_row, lo_eos, base_row]]),
+            [1],
+            cite_close_pred_positions=[1, 3],
+            input_ids=[0, 2, 2, 2, 12],
+            labels=[-100, 2, 2, 2, 12],
+            torch_mod=mt,
+        )
+        self.assertEqual(bc_st["n_positions"], 2.0)
+        self.assertGreater(bc_hi, bc_lo)
+        # Adding inactive EOS token does NOT dilute UL (actually increases slightly because p_23 > 0)!
+        self.assertGreaterEqual(bc_hi_2eos, bc_hi)
+        # Extreme EOS logit (+30.0) stays strictly > -log(1e-6) ≈ 13.8 (no flat-grad clamp cliff!)
+        ext_eos = list(base_row)
+        ext_eos[1] = 30.0
+        _, bc_ext, _ = t1.compute_hybrid_anti_bare_cite_eos_loss(
+            mt.tensor([[base_row, ext_eos, base_row]]),
+            [1],
+            cite_close_pred_positions=[1],
+            input_ids=[0, 2, 12],
+            labels=[-100, 2, 12],
+            torch_mod=mt,
+        )
+        self.assertGreater(bc_ext, 20.0)
+        # `max_positions == 1` in compute_hybrid_long_ans_anti_eos_loss must NOT divide by zero!
+        _, la_m1 = t1.compute_hybrid_long_ans_anti_eos_loss(
+            mt.tensor([[base_row, hi_eos, hi_eos, hi_eos, base_row]]),
+            1, 4, [-100, 12, 13, 11, 1], [1], max_positions=1, torch_mod=mt,
+        )
+        self.assertGreater(la_m1, 0.0)
+        # Never fights gold EOS when input_ids[p + 1] IS eos!
+        bc_skip, _, bc_skip_st = t1.compute_hybrid_anti_bare_cite_eos_loss(
+            mt.tensor([[base_row, hi_eos, base_row]]),
+            [1],
+            cite_close_pred_positions=[1],
+            input_ids=[0, 2, 1],
+            labels=[-100, 2, 1],
+            torch_mod=mt,
+        )
+        self.assertIsNone(bc_skip)
+        self.assertEqual(bc_skip_st["skipped"], 1.0)
+
+        # 6c. #1237 P0-3, P0-4, #1239 Extra #1, #1242 Guards:
+        # - `--empty-anchor-base-teacher` fails closed when `--base-kl-anchor-weight == 0.0`!
+        with self.assertRaises(ValueError):
+            t1.validate_hybrid_base_kl_args(base_kl_anchor_weight=0.0, empty_anchor_base_teacher=True)
+        t1.validate_hybrid_base_kl_args(base_kl_anchor_weight=0.1, empty_anchor_base_teacher=True)
+        # - `build_empty_memory_anchor_record` strips <mem_result>, <mem_query>, <mem_noop/>, and cites!
+        e_rec = t1.build_empty_memory_anchor_record(
+            {
+                "messages": [
+                    {"role": "system", "content": "Be concise."},
+                    {"role": "user", "content": "Where is the harbor?"},
+                    {
+                        "role": "assistant",
+                        "content": '<mem_query>harbor</mem_query>\n<mem_result>[mem:7] Bergen Harbor [/mem:7]</mem_result>\n[mem:7] Bergen Harbor\n<mem_noop/>',
+                    },
+                ]
+            }
+        )
+        self.assertIsNotNone(e_rec)
+        self.assertEqual(e_rec["messages"][-1]["content"], "Bergen Harbor")
+        self.assertNotIn("<mem_result", str(e_rec))
+        # - `mask_abstain_rows_for_base_kl` masks is_abstain=True rows to -100 while preserving positives!
+        masked_lbl = t1.mask_abstain_rows_for_base_kl(
+            mt.tensor([[-100, 11, 12], [-100, 3, 7]]), [False, True]
+        )
+        self.assertEqual(masked_lbl.data[0], [-100, 11, 12])
+        self.assertEqual(masked_lbl.data[1], [-100, -100, -100])
+        # - Compound " and " guard for Qwen4 direct-EOS (#1237 P0-4)!
+        self.assertTrue(t1.is_compound_or_multisymbol_answer_body("[mem:1] Paris and Berlin"))
+        self.assertFalse(
+            t1.is_compound_or_multisymbol_answer_body("[mem:1] Paris and Berlin", skip_conjunction_and=False)
+        )
+        # - Explicit `abstain=False` is honored over text regex (#1240/#1242)!
+        self.assertFalse(t1._resolve_record_is_abstain({"abstain": False}, "I cannot determine the answer."))
+        self.assertTrue(t1._resolve_record_is_abstain({}, "I cannot determine the answer."))
+        # - `render_sft_example` aligns Qwen4 `<think>\n\n</think>\n\n` stub cleanly and fails closed on mismatch!
+        class _QwenStubTok:
+            chat_template = "stub"
+
+            def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, **kw):
+                out = ""
+                for m in msgs:
+                    out += f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n"
+                if add_generation_prompt:
+                    out += "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                return out
+
+        q_txt, q_pe = t1.render_sft_example(
+            {
+                "messages": [
+                    {"role": "user", "content": "City?"},
+                    {"role": "assistant", "content": "[mem:1] Bergen"},
+                ]
+            },
+            tokenizer=_QwenStubTok(),
+            enable_thinking=False,
+            family="qwen4",
+        )
+        self.assertTrue(q_txt[q_pe:].startswith("[mem:1] Bergen"))
+
+        class _BrokenPrefixTok:
+            chat_template = "broken"
+
+            def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, **kw):
+                return "DIFFERENT_HEADER\n" if add_generation_prompt else "FULL_TEXT_ONLY\n"
+
+        with self.assertRaises(ValueError):
+            t1.render_sft_example(
+                {"messages": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A"}]},
+                tokenizer=_BrokenPrefixTok(),
+                enable_thinking=False,
+                family="qwen4",
+            )
+
+        # 7. System-prompt warn vs fail-closed in BOTH train_approach1_lora AND eval_hybrid_state!
+        buf = _io.StringIO()
+        with _red_err(buf):
+            self.assertIsNone(
+                t1.validate_contract_system_prompt({"system_prompt": None}, require_system_prompt=False)
+            )
+        self.assertIn("WARN", buf.getvalue())
+        with self.assertRaises(ValueError):
+            t1.validate_contract_system_prompt({"system_prompt": ""}, require_system_prompt=True)
+        with self.assertRaises(ValueError):
+            t1.validate_contract_system_prompt(None, require_system_prompt=True)
+        self.assertEqual(
+            t1.validate_contract_system_prompt({"system_prompt": "Answer concisely."}, require_system_prompt=True),
+            "Answer concisely.",
+        )
+
+        # eval_hybrid_state system-prompt guard
+        fake_sc = ehs.ServingContract(
+            family="cascade3", arch="nemotron_h_moe", separator="\n---\n", enable_thinking=False,
+            reasoning_effort=None, stop=("</mem_query>", "<|im_end|>"), add_generation_prompt=True,
+            system_prompt=None, model_fingerprint="fp", tokenizer_fingerprint="tfp",
+            renderer_digest="rd", tripi_model_fp="tmfp", add_special=False,
+            user_content_verbatim=True, max_hybrid_page_bytes=1024, prompt_matrix=("m1",),
+            chat_template_sha256=None, position_contract="explicit_position_ids",
+            rope_dim=0, position_contract_reconciled=True,
+        )
+        buf2 = _io.StringIO()
+        with _red_err(buf2):
+            self.assertIsNone(ehs.validate_serving_contract_system_prompt(fake_sc, require_system_prompt=False))
+        self.assertIn("WARN", buf2.getvalue())
+        with self.assertRaises(ehs.ContractError):
+            ehs.validate_serving_contract_system_prompt(fake_sc, require_system_prompt=True)
+
+        # 8. CLI defaults remain 0.0/False (100% backward compat) & new flags parse cleanly!
+        p1 = t1.build_arg_parser()
+        a_def = p1.parse_args(["--output-dir", "/tmp/b10"])
+        self.assertEqual(a_def.hard_pos_brier_weight, 0.0)
+        self.assertEqual(a_def.hard_pos_anti_refusal_ul_weight, 0.0)
+        self.assertEqual(a_def.abstain_brier_weight, 0.0)
+        self.assertEqual(a_def.concise_prose_onset_weight, 0.0)
+        self.assertEqual(a_def.concise_prose_direct_eos_weight, 0.0)
+        self.assertEqual(t1.resolve_concise_prose_word_cutoffs(a_def), (4, 8))
+        self.assertEqual(a_def.long_ans_anti_eos_weight, 0.0)
+        self.assertEqual(a_def.long_ans_anti_eos_min_words, 9)
+        self.assertEqual(a_def.anti_bare_cite_eos_weight, 0.0)
+        self.assertEqual(a_def.hard_pos_brier_post_cite_weight, 0.5)
+        self.assertEqual(a_def.base_kl_anchor_weight, 0.0)
+        self.assertFalse(a_def.require_system_prompt)
+        a_on = p1.parse_args(
+            [
+                "--output-dir", "/tmp/b10",
+                "--hard-pos-brier-weight", "0.20",
+                "--hard-pos-brier-post-cite-weight", "0.25",
+                "--hard-pos-anti-refusal-ul-weight", "0.15",
+                "--abstain-brier-weight", "0.25",
+                "--abstain-token2-margin-weight", "0.40",
+                "--concise-prose-onset-weight", "0.25",
+                "--concise-prose-direct-eos-weight", "0.15",
+                "--concise-prose-onset-max-body-words", "4",
+                "--concise-prose-direct-eos-max-body-words", "8",
+                "--long-ans-anti-eos-weight", "0.20",
+                "--long-ans-anti-eos-min-words", "9",
+                "--anti-bare-cite-eos-weight", "0.35",
+                "--base-kl-anchor-weight", "0.10",
+                "--empty-anchor-base-teacher",
+                "--require-system-prompt",
+            ]
+        )
+        self.assertEqual(t1.resolve_concise_prose_word_cutoffs(a_on), (4, 8))
+        a_legacy = p1.parse_args(["--output-dir", "/tmp/b10", "--concise-prose-max-body-words", "6"])
+        self.assertEqual(t1.resolve_concise_prose_word_cutoffs(a_legacy), (6, 6))
+        self.assertEqual(a_on.hard_pos_brier_post_cite_weight, 0.25)
+        self.assertEqual(a_on.hard_pos_anti_refusal_ul_weight, 0.15)
+        self.assertEqual(a_on.anti_bare_cite_eos_weight, 0.35)
+        self.assertTrue(a_on.empty_anchor_base_teacher)
+        self.assertTrue(a_on.require_system_prompt)
+
+        ehs_args = ehs.build_arg_parser().parse_args(
+            ["eval", "--family", "cascade3", "--contract", "/tmp/c.json", "--fixtures", "/tmp/f.jsonl", "--require-system-prompt"]
+        )
+        self.assertTrue(ehs_args.require_system_prompt)
+        vjp_src = (TRAIN_DIR / "hybrid_state_vjp.py").read_text(encoding="utf-8")
+        self.assertIn("compute_hybrid_anti_fa_brier_loss", vjp_src)
+        self.assertIn("compute_hybrid_anti_refusal_ul_loss", vjp_src)
+        self.assertIn("compute_hybrid_anti_bare_cite_eos_loss", vjp_src)
+        self.assertIn("find_leading_cite_close_pred_positions", vjp_src)
+        self.assertIn("compute_hybrid_base_kl_loss", vjp_src)
+        self.assertIn("build_empty_memory_anchor_record", vjp_src)
+        self.assertIn("mask_abstain_rows_for_base_kl", vjp_src)
+
+    def test_commercial_multisession_dialogue_distractor_bleed_provenance_and_short_eos_gate(self) -> None:
+        import json as _json
+        import re as _re
+        import tempfile as _tf
+        from pathlib import Path as _P
+        import build_nearmiss_and_prose_qa_sft as bnm
+        import run_onpolicy_boundary_dpo as bdpo
+
+        # 1. Stage-1 short_qa_eos_weight gating & CONCISE_PROSE_LOSS_SOURCES exclusion!
+        ns = TestHotfix756PureStdlib._load_lora_helpers(
+            {
+                "_LEADING_MEM_CITES_STRIP_RE",
+                "CONCISE_PROSE_LOSS_SOURCES",
+                "_COMPOUND_PUNCT_CHARS",
+            },
+            {
+                "is_compound_or_multisymbol_answer_body",
+                "should_apply_short_qa_eos",
+                "build_stratified_nearmiss_prose_qa_pool",
+                "_split_mem_result_blocks",
+                "extract_multihop_bridge_doc_pair",
+                "_mean_answer_logprob_from_logits",
+                "compute_w20_multihop_interaction_margin_loss",
+                "validate_p10b_distill_args",
+                "_find_anchored_leading_cite_close_token_pos",
+                "_count_answer_body_words_without_leading_cites",
+            },
+            extra_ns={
+                "_MEM_CITE_ID_RE": _re.compile(r"\[mem:(\d+)\]"),
+                "_MEM_TAG_RE": _re.compile(r"\[mem:(\d+)\b[^\]]*\](.*?)\[/mem:\1\]", _re.DOTALL),
+                "_MEM_LINE_ATTR_OPEN_RE": _re.compile(r"^[ \t]*\[mem:(\d+)\b[^\]]*\](.*)$"),
+                "_MEM_LINE_CLOSE_RE": _re.compile(r"^[ \t]*\[/mem:(\d+)\][ \t]*$"),
+                "_MEM_FENCE_RE": _re.compile(r"^[ \t]*(`{3,}|~{3,})"),
+            },
+        )
+        self.assertNotIn("commercial_multisession_dialogue_qa", ns["CONCISE_PROSE_LOSS_SOURCES"])
+        self.assertNotIn("commercial_multisession_dialogue_abs", ns["CONCISE_PROSE_LOSS_SOURCES"])
+        self.assertFalse(
+            ns["should_apply_short_qa_eos"](
+                short_qa_eos_weight=0.2, has_doc=True, is_abstain_ex=False, gold_words=14,
+                max_body_words=20, source="commercial_multisession_dialogue_qa", prose_only=True,
+                answer_text="[mem:1] [mem:2] You spent $40 and $25, totaling $65.",
+            )
+        )
+        self.assertTrue(
+            ns["should_apply_short_qa_eos"](
+                short_qa_eos_weight=0.2, has_doc=True, is_abstain_ex=False, gold_words=3,
+                max_body_words=8, source="commercial_concise_prose_qa", prose_only=True,
+                answer_text="[mem:1] Bergen Harbor",
+            )
+        )
+        fn_l4 = ns["extract_multihop_bridge_doc_pair"]
+
+        # 1b. Pure-stdlib verification of Batch 10 Lever #4 stop-grad deletion margin & Bolt Brier ins_weight!
+        mt_l4 = self._make_mini_torch()
+        # Verify keep_distractors=True preserves distractor blocks while deleting only id_b / id_a:
+        xml3 = (
+            "<mem_result>\n"
+            "[mem:10] Bridge A [/mem:10]\n\n"
+            "[mem:20] Same-domain distractor [/mem:20]\n\n"
+            "[mem:30] Answer B [/mem:30]\n"
+            "</mem_result>"
+        )
+        kd_ab, kd_a, kd_b, kd_ids = fn_l4(xml3, "[mem:10] [mem:30] Oslo", keep_distractors=True)
+        self.assertEqual(kd_ids, ("10", "30"))
+        self.assertIn("[mem:20]", kd_ab)
+        self.assertIn("[mem:20]", kd_a)
+        self.assertNotIn("[mem:30]", kd_a)
+        self.assertIn("[mem:20]", kd_b)
+        self.assertNotIn("[mem:10]", kd_b)
+
+        # Verify answer-body-only stop-grad margin ignores leading citation (tok 2) & trailing EOS (tok 1):
+        # qa_ids = [0, 0, 2(cite), 4(body), 1(eos)], q_len=2, ans_token_offset=1, eos=[1] -> ONLY pred pos 2 -> tok 4!
+        z_row_lo = [0.0, 0.0, 0.0, 0.0, 0.0]
+        z_row_hi_body = [0.0, 0.0, 0.0, 0.0, 4.0]
+        z_row_hi_cite = [0.0, 0.0, 4.0, 0.0, 0.0]
+        # Under AB, body token 4 is high; under A, cite token 2 is high (must NOT distort body margin!); under B, flat.
+        lg_ab = mt_l4.tensor([[z_row_lo, z_row_lo, z_row_hi_body, z_row_lo, z_row_lo]])
+        lg_a = mt_l4.tensor([[z_row_lo, z_row_hi_cite, z_row_lo, z_row_lo, z_row_lo]])
+        lg_b = mt_l4.tensor([[z_row_lo, z_row_lo, z_row_lo, z_row_lo, z_row_lo]])
+        _, mh_loss_f, mh_st = ns["compute_w20_multihop_interaction_margin_loss"](
+            mt_l4, lg_ab, lg_a, lg_b, None, [0, 0, 2, 4, 1], 2, tau=0.5, ans_token_offset=1, eos_token_ids=[1]
+        )
+        self.assertEqual(mh_st["n_answer_tokens"], 1.0)
+        self.assertGreater(mh_st["interaction_i_ab"], 1.0)
+        self.assertEqual(mh_loss_f, 0.0)  # margin > tau_eff -> zero hinge loss!
+
+        # `#1237` P0-2: Verify feasible `tau_eff = min(tau, 0.5 * (-b))` AND skip when `b > -0.2`!
+        # Single doc already very confident (logit=4.0 -> log_softmax ≈ -0.072 > -0.2): skipped!
+        _, mh_suff_f, mh_suff_st = ns["compute_w20_multihop_interaction_margin_loss"](
+            mt_l4, lg_ab, lg_ab, lg_b, None, [0, 0, 2, 4, 1], 2, tau=0.5, ans_token_offset=1, eos_token_ids=[1]
+        )
+        self.assertEqual(mh_suff_f, 0.0)
+        self.assertEqual(mh_suff_st["skipped_sufficient_single_doc"], 1.0)
+        # Single doc moderately confident (-0.6 in (-1.0, -0.2]): tau_eff capped to 0.5 * (-b) < 0.5!
+        z_row_mod = [0.0, 0.0, 0.0, 0.0, 1.5]  # log_softmax[4] ≈ -0.638
+        lg_mod = mt_l4.tensor([[z_row_lo, z_row_lo, z_row_mod, z_row_lo, z_row_lo]])
+        _, _, mh_mod_st = ns["compute_w20_multihop_interaction_margin_loss"](
+            mt_l4, lg_b, lg_mod, lg_b, None, [0, 0, 2, 4, 1], 2, tau=0.5, ans_token_offset=1, eos_token_ids=[1]
+        )
+        self.assertEqual(mh_mod_st["skipped_sufficient_single_doc"], 0.0)
+        self.assertLess(mh_mod_st["tau_eff"], 0.5)
+        self.assertAlmostEqual(mh_mod_st["tau_eff"], 0.5 * (-mh_mod_st["l_max_single"]), places=5)
+
+        # `#1237` P0-2: Bolt conjunction/comma leading multi-cite parser & word counter!
+        self.assertEqual(ns["_count_answer_body_words_without_leading_cites"]("[mem:1] and [mem:5]"), 0)
+        self.assertEqual(ns["_count_answer_body_words_without_leading_cites"]("[mem:1] and [mem:5] Paris"), 1)
+        self.assertEqual(ns["_count_answer_body_words_without_leading_cites"]("[mem:1], [mem:5] Oslo"), 1)
+        self.assertEqual(ns["_count_answer_body_words_without_leading_cites"]("[mem:1] & [mem:5] Paris"), 1)
+        ans_conj = "[mem:1] and [mem:5] Paris"
+        offs_conj = [(0, 6), (6, 7), (7, 12), (12, 18), (18, 19), (19, 25)]
+        self.assertEqual(
+            ns["_find_anchored_leading_cite_close_token_pos"](ans_conj, offs_conj, ["1", "5"]),
+            4,
+        )
+
+        # `#1237` P1: Proportional stratified pool NEVER oversamples rare 4% abstain buckets to 40%!
+        import random as _rnd_s
+
+        imb_rows = (
+            [{"id": f"p1_{i}", "source": "commercial_concise_prose_qa", "is_abstain": False} for i in range(480)]
+            + [{"id": f"p2_{i}", "source": "commercial_bridge2hop_prose_qa", "is_abstain": False} for i in range(480)]
+            + [{"id": f"a1_{i}", "source": "commercial_nearmiss_abs", "is_abstain": True} for i in range(20)]
+            + [{"id": f"a2_{i}", "source": "commercial_multisession_dialogue_abs", "is_abstain": True} for i in range(20)]
+        )
+        strat_imb = ns["build_stratified_nearmiss_prose_qa_pool"](imb_rows, rng=_rnd_s.Random(11))
+        self.assertEqual(len(strat_imb), 1000)
+        early_abs = sum(1 for r in strat_imb[:80] if r["is_abstain"])
+        self.assertLessEqual(early_abs, 6, f"4% abstain file oversampled in first 80 rows: {early_abs}/80")
+        self.assertGreaterEqual(early_abs, 2, f"4% abstain file starved in first 80 rows: {early_abs}/80")
+
+        # Verify Bolt --w20-abstention-brier-ins-weight validation (> 0) & source wiring!
+        ns["validate_p10b_distill_args"](w20_abstention_brier_ins_weight=8.0)
+        with self.assertRaises(ValueError):
+            ns["validate_p10b_distill_args"](w20_abstention_brier_ins_weight=0.0)
+        with self.assertRaises(ValueError):
+            ns["validate_p10b_distill_args"](w20_abstention_brier_ins_weight=-2.0)
+        t2_src = (TRAIN_DIR / "train_approach2_mongrel_kv_lora.py").read_text(encoding="utf-8")
+        self.assertIn("--w20-abstention-brier-ins-weight", t2_src)
+        self.assertIn("w20_abstention_brier_skipped_opening_mismatch", t2_src)
+        self.assertIn("w20_multihop_skipped_sufficient_single_doc", t2_src)
+        self.assertIn("mean_w20_multihop_l_ab", t2_src)
+
+        # 2. #1190 P0 provenance hardening: expanded forbidden markers, empty eval fail-closed, diverse spans!
+        for bad_ds in ("locomo", "longmemeval", "memoryagentbench", "2wiki", "wikimultihop", "musique"):
+            with self.assertRaises(ValueError):
+                bnm.assert_commercial_clean_row({"id": "x1", "source": f"{bad_ds}_train"})
+        with self.assertRaises(ValueError):
+            bnm.verify_zero_eval_leakage([], set(), {"abc"}, require_non_empty_eval=True)
+        with self.assertRaises(ValueError):
+            bnm.verify_zero_eval_leakage([], {"abc"}, set(), require_non_empty_eval=True)
+
+        # Diverse span selection rotates across multiple multi-word span lengths (not always longest)!
+        picked_lens = set()
+        for k in range(24):
+            ctx_d = f"Variant {k}: The Alpine Ridge and Northern Alpine Ridge Station sit in Europe."
+            sp = bnm._select_squad2_answer_span(
+                ["Alpine Ridge", "Northern Alpine Ridge Station"],
+                ctx_d,
+                max_answer_words=6,
+                span_selection="diverse",
+            )
+            picked_lens.add(len(bnm._norm_word_list(sp or "")))
+        self.assertEqual(picked_lens, {2, 4}, f"diverse mode must rotate lengths, got {picked_lens}")
+
+        # 3. #1179 P1: commercial_nearmiss_abs birth-city modes (2, 6) have ZERO "born " distractor bleed!
+        synth_rows, _ = bnm.build_synthetic_commercial_clean_prose_qa_pack(
+            n_concise_pos=0, n_bridge2hop_pos=0, n_nearmiss_abs=48, chunks_per_row=8, seed=17
+        )
+        birth_abs = [r for r in synth_rows if " born?" in r["question"]]
+        self.assertGreaterEqual(len(birth_abs), 8)
+        for br in birth_abs:
+            for _bid, _attrs, body in bnm._parse_mem_blocks_with_unclosed(br["doc_txt"]):
+                self.assertNotIn("born ", body.lower(), f"birth-city distractor bleed in {br['id']}: {body!r}")
+
+        # 4. #1187 Dated Two-Session Dialogue Aggregation SFT + Matched Twins + Lever #4!
+        with _tf.TemporaryDirectory() as tmp:
+            td = _P(tmp)
+            eval_p = td / "eval_manifest.jsonl"
+            eval_p.write_text(
+                _json.dumps(
+                    {
+                        "question_id": "lme_eval_1",
+                        "question": "Unrelated eval question?",
+                        "chunks": [
+                            {
+                                "id": 1,
+                                "content": "Unrelated eval session text containing enough characters to populate the fail-closed eval passage hash table cleanly.",
+                            }
+                        ],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            # `#1239` Extra #2: v4_twin with commercial_clean_only + allow_first_party_v4_sft STILL
+            # fails closed on any mixed forbidden benchmark row (e.g. longmemeval_dev)!
+            with self.assertRaises(ValueError):
+                bnm.build_v4_nearmiss_abstention_twins(
+                    [{"id": "lme_bad", "domain": "longmemeval_dev", "messages": []}],
+                    n_pairs=1,
+                    commercial_clean_only=True,
+                    allow_first_party_v4_sft=True,
+                )
+
+            out_p = td / "b10_multisession.jsonl"
+            manifest = bnm.build_nearmiss_and_prose_qa_dataset(
+                output_path=out_p,
+                include_squad2=False,
+                commercial_clean_only=True,
+                eval_manifest_paths=[eval_p],
+                n_v4_twin_pairs=0,
+                n_squad2_answerable=0,
+                n_squad2_unanswerable=0,
+                n_commercial_multisession_dialogue_pos=60,
+                n_commercial_multisession_dialogue_abs=60,
+                chunks_per_row=8,
+                seed=77,
+            )
+            self.assertEqual(manifest["license_tier"], bnm.LICENSE_TIER_COMMERCIAL_CLEAN)
+            self.assertEqual(manifest["counts_by_source"]["commercial_multisession_dialogue_qa"], 60)
+            self.assertEqual(manifest["counts_by_source"]["commercial_multisession_dialogue_abs"], 60)
+
+            rows = [_json.loads(ln) for ln in out_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            pos_rows = [r for r in rows if r["source"] == "commercial_multisession_dialogue_qa"]
+            abs_rows = [r for r in rows if r["source"] == "commercial_multisession_dialogue_abs"]
+            abs_by_pair = {r["minimal_pair_id"]: r for r in abs_rows}
+
+            min_hits = 0
+            b_lt_a = 0
+            arch_counts: dict[int, int] = {}
+            drop_slot_counts = {0: 0, 1: 0}
+            supp_sids: list[int] = []
+            dist_sids: list[int] = []
+            hdr_re = _re.compile(r"^Session S(\d+) \((\d{4}-\d{2}-\d{2})\):\nuser: ")
+            qdate_re = _re.compile(r"^\[Current date: (\d{4}-\d{2}-\d{2})\] ")
+            for rp in pos_rows:
+                self.assertEqual(rp["license_tier"], bnm.LICENSE_TIER_COMMERCIAL_CLEAN)
+                bdpo.assert_disjoint_train_row(rp, context="b10_ms_pos")
+                qm = qdate_re.match(rp["question"])
+                self.assertIsNotNone(qm)
+                cur_date = qm.group(1)
+                arch_i = int(rp["archetype"])
+                arch_counts[arch_i] = arch_counts.get(arch_i, 0) + 1
+                blks = bnm._parse_mem_blocks_with_unclosed(rp["doc_txt"])
+                self.assertEqual(len(blks), 8)
+                ids = [int(b[0]) for b in blks]
+                b1, b2 = rp["bridge_doc_ids"]
+                self.assertEqual(rp["required_chunk_ids"], [b1, b2])
+                pos_hdrs: list[tuple[str, int, str]] = []
+                body_by_bid = {}
+                for bid, _attrs, body in blks:
+                    hm = hdr_re.match(body)
+                    self.assertIsNotNone(hm, f"bad session header in {rp['id']}: {body!r}")
+                    s_num, s_date = int(hm.group(1)), hm.group(2)
+                    # `#1237` P0-1: ZERO future-dated chunks! Every chunk strictly < current_date!
+                    self.assertLess(s_date, cur_date, f"future chunk date {s_date} >= {cur_date} in {rp['id']}")
+                    pos_hdrs.append((bid, s_num, s_date))
+                    body_by_bid[bid] = body
+                    if bid in (b1, b2):
+                        supp_sids.append(s_num)
+                    else:
+                        dist_sids.append(s_num)
+                # `#1237` P0-1: Preference-update archetype (arch==5) has ZERO single-doc leak!
+                if arch_i == 5:
+                    m_p1 = _re.search(r"initial plan is ([^.]+)\.", body_by_bid[b1])
+                    self.assertIsNotNone(m_p1)
+                    self.assertNotIn(m_p1.group(1), body_by_bid[b2], f"arch==5 s2 leaked p1: {body_by_bid[b2]!r}")
+                if str(min(ids)) in {b1, b2}:
+                    min_hits += 1
+                if int(b1) < int(b2):
+                    b_lt_a += 1
+                # Complete cited 10..22 word answer body!
+                self.assertTrue(rp["answer"].startswith(f"[mem:{b1}] [mem:{b2}] "))
+                body_words = len(bnm._norm_word_list(bnm._LEAD_CITES_RE.sub("", rp["answer"]).strip()))
+                self.assertGreaterEqual(body_words, 10, f"answer too short ({body_words}w): {rp['answer']!r}")
+                self.assertLessEqual(body_words, 22, f"answer too long ({body_words}w): {rp['answer']!r}")
+                # Unlocks Stage-1 Lever #4!
+                l4 = fn_l4(rp["doc_txt"], rp["answer"], bridge_doc_ids=rp["bridge_doc_ids"])
+                self.assertIsNotNone(l4)
+                self.assertEqual(l4[3], (b1, b2))
+                # Matched D- twin shares EXACT `(mem_id, Session S{k}, date)` headers in ALL 8 slots
+                # (0-bit header shortcut!), randomizes dropped support (s1 vs s2), and has zero '$' bleed!
+                ra = abs_by_pair[rp["minimal_pair_id"]]
+                self.assertEqual(ra["question"], rp["question"])
+                self.assertTrue(ra["is_abstain"])
+                self.assertEqual(ra["answer"], bdpo.CANONICAL_ABSTENTION_TEXT)
+                d_slot = int(ra["dropped_support_slot"])
+                drop_slot_counts[d_slot] += 1
+                kept_bid = b2 if d_slot == 0 else b1
+                abs_blks = bnm._parse_mem_blocks_with_unclosed(ra["doc_txt"])
+                abs_hdrs = []
+                for bid, _attrs, body in abs_blks:
+                    hm_a = hdr_re.match(body)
+                    self.assertIsNotNone(hm_a)
+                    self.assertLess(hm_a.group(2), cur_date)
+                    abs_hdrs.append((bid, int(hm_a.group(1)), hm_a.group(2)))
+                    if bid != kept_bid:
+                        self.assertNotIn("$", body, f"distractor currency bleed in {ra['id']}: {body!r}")
+                # Identical (mem_id, S{k}, date) headers across EVERY slot -> header classifier = 50% exact chance!
+                self.assertEqual(abs_hdrs, pos_hdrs)
+
+            # `#1237` P0-1 regression checks:
+            # 1) ALL 6 archetypes (0..5) must have nonzero balanced emission!
+            self.assertEqual(set(arch_counts.keys()), {0, 1, 2, 3, 4, 5}, f"missing archetypes: {arch_counts}")
+            for ak in range(6):
+                self.assertGreaterEqual(arch_counts[ak], 5, f"archetype {ak} starved: {arch_counts}")
+            # 2) Both support slots (s1 and s2) dropped randomly on abs twins!
+            self.assertGreater(drop_slot_counts[0], 10, f"drop slot 0 starved: {drop_slot_counts}")
+            self.assertGreater(drop_slot_counts[1], 10, f"drop slot 1 starved: {drop_slot_counts}")
+            # 3) Best single threshold on Session S{k} numbers CANNOT separate supports from distractors!
+            best_thr_acc = 0.0
+            for thr in range(0, 1000, 25):
+                tpr = sum(1 for x in supp_sids if x >= thr) / len(supp_sids)
+                tnr = sum(1 for x in dist_sids if x < thr) / len(dist_sids)
+                bal = 0.5 * (tpr + tnr)
+                best_thr_acc = max(best_thr_acc, bal, 1.0 - bal)
+            self.assertLess(best_thr_acc, 0.62, f"Session S{{k}} threshold leaked supports: bal_acc={best_thr_acc:.3f}")
+            self.assertLess(min_hits / len(pos_rows), 0.45, "multisession min-ID support rate must be ~2/k")
+            self.assertGreater(b_lt_a, 8)
+            self.assertLess(b_lt_a, len(pos_rows) - 8)
+
+            # CLI parser accepts new Batch 10 flags with 0/False defaults
+            b10_def = bnm.build_arg_parser().parse_args(["--out", "/tmp/o.jsonl"])
+            self.assertEqual(b10_def.n_commercial_multisession_dialogue_pos, 0)
+            self.assertEqual(b10_def.n_commercial_multisession_dialogue_abs, 0)
+            self.assertFalse(b10_def.allow_first_party_v4_sft)
 
 
 if __name__ == "__main__":

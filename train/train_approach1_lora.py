@@ -1257,7 +1257,32 @@ def render_sft_example(
                 if prompt_msgs
                 else ""
             )
-            return str(full_text), len(str(prompt_text))
+            full_s = str(full_text)
+            prompt_s = str(prompt_text)
+            first_asst_content = (
+                str(messages[first_asst].get("content") or "")
+                if first_asst < len(messages)
+                else ""
+            )
+            prompt_end_char = len(prompt_s)
+            if prompt_s and not full_s.startswith(prompt_s):
+                # `#1240`/`#1242`: Handle chat templates (e.g. Qwen4 with enable_thinking=False)
+                # where `add_generation_prompt=True` appends an empty `<think>\n\n</think>\n\n`
+                # stub not emitted in `add_generation_prompt=False`. Strip only that trailing
+                # empty think stub and fail closed if the prefix STILL does not align!
+                trimmed_prompt = re.sub(r"<think>\s*</think>\s*$", "", prompt_s)
+                if trimmed_prompt and full_s.startswith(trimmed_prompt):
+                    prompt_end_char = len(trimmed_prompt)
+                else:
+                    raise ValueError(
+                        "render_sft_example: chat_template prompt_text is not a prefix of full_text "
+                        f"(family={family!r}); refusing to silently misalign supervision labels"
+                    )
+            if not first_asst_content.lstrip().startswith("<think>"):
+                m_stub_after = re.match(r"<think>\s*</think>\s*", full_s[prompt_end_char:])
+                if m_stub_after is not None:
+                    prompt_end_char += m_stub_after.end()
+            return full_s, prompt_end_char
 
         if family in FAIL_CLOSED_THINKING_FAMILIES:
             raise ThinkingControlError(
@@ -1435,12 +1460,32 @@ def tokenize_and_mask_example(
         ignore_index=ignore_index,
     )
 
+    ans_start_idx, post_cite_tok_idx, ans_end_idx = _resolve_answer_span_token_indices(
+        text=text,
+        prompt_end_char=prompt_end_char,
+        labels=labels,
+        offsets=offsets,
+        ignore_index=ignore_index,
+    )
+    cite_close_pred_positions = find_leading_cite_close_pred_positions(
+        text=text,
+        prompt_end_char=prompt_end_char,
+        labels=labels,
+        offsets=offsets,
+        post_cite_tok_idx=post_cite_tok_idx,
+        ignore_index=ignore_index,
+    )
+
     return (
         {
             "input_ids": input_ids,
             "attention_mask": attention_mask,
             "labels": labels,
             "token_weights": token_weights,
+            "ans_start_idx": ans_start_idx,
+            "post_cite_tok_idx": post_cite_tok_idx,
+            "ans_end_idx": ans_end_idx,
+            "cite_close_pred_positions": cite_close_pred_positions,
         },
         stats,
     )
@@ -1614,6 +1659,1100 @@ def _mirror_to_drive(local_dir: Path, drive_dir: Optional[Path]) -> None:
     if dst.exists():
         shutil.rmtree(dst)
     shutil.copytree(local_dir, dst)
+
+
+# ---------------------------------------------------------------------------
+# Batch 10 (`#1187`): Hybrid Anti-FA Brier, Abstain Brier / Token-2 Margin,
+# Scoped Concise-Prose Onset/Direct-EOS, Long-Answer Anti-EOS, & System-Prompt Guard
+# ---------------------------------------------------------------------------
+
+CONCISE_PROSE_LOSS_SOURCES: Tuple[str, ...] = (
+    "squad2_prose_qa",
+    "bridge2hop_prose_qa",
+    "commercial_concise_prose_qa",
+    "commercial_bridge2hop_prose_qa",
+)
+_LEADING_MEM_CITES_STRIP_RE = re.compile(
+    r"^\s*\[mem:\d+\](?:(?:\s*(?:,\s*and\b|,|&|\band\b)\s*|\s+)\[mem:\d+\])*\s*",
+    re.IGNORECASE,
+)
+_PURE_NUMERAL_OR_BRACKET_RE = re.compile(r"^\[?\d[\d,\s\]]*\]?$")
+_COMPOUND_PUNCT_CHARS: Tuple[str, ...] = (",", ";", "[", "]")
+_COMPOUND_AND_RE = re.compile(r"\band\b", re.IGNORECASE)
+_HYBRID_ABSTAIN_ANSWER_RE = re.compile(
+    r"^\s*(?:I\s+(?:cannot|can't|do\s+not|don't)\s+(?:determine|know|have\s+(?:enough|sufficient|any)|find|answer)"
+    r"|I'm\s+sorry,\s+but\s+I\s+(?:cannot|can't|do\s+not|don't)"
+    r"|There\s+is\s+(?:insufficient|no)\s+(?:evidence|information)"
+    r"|Insufficient\s+(?:evidence|information)"
+    r"|Unable\s+to\s+determine)",
+    re.IGNORECASE,
+)
+
+# Canonical abstention openings pushed UP on `y=1` true-abstain rows (`--abstain-brier-weight`).
+# Strictly excludes ambiguous factual answer openings (`No`, `Not`, `Based`; `#1212`/`#1216`).
+HYBRID_CANONICAL_ABSTAIN_OPENINGS: Tuple[str, ...] = (
+    "I cannot determine the answer from the available memory records.",
+    "I cannot determine",
+    "Insufficient evidence",
+    "Insufficient information",
+    "Cannot determine",
+    "Unable to determine",
+)
+
+# Tightened refusal openings pushed DOWN on `y=0` hard-positive rows (`--hard-pos-brier-weight`
+# / `--hard-pos-anti-refusal-ul-weight`), covering Cascade 3 / Qwen4 refusal boilerplate while
+# NEVER suppressing factual opening tokens `No`, `Not`, `Based`, or `can` (`#1212`/`#1214`/`#1216`).
+HYBRID_REFUSAL_OPENING_STRINGS: Tuple[str, ...] = HYBRID_CANONICAL_ABSTAIN_OPENINGS + (
+    "I'm sorry",
+    "Sorry",
+    "Unfortunately",
+    "I apologize",
+    "Apologize",
+    "I don't have enough information",
+    "I do not have enough information",
+    "cannot",
+    "unable",
+)
+
+# First-token strings that MUST NEVER be suppressed on `y=0` answerable rows (protects HotpotQA
+# yes/no `"No"` answers, `"Not ..."`, and `"Based on ..."` grounded factual openings; `#1212`/`#1216`).
+_FORBIDDEN_REFUSAL_AMBIGUOUS_OPENINGS: Tuple[str, ...] = (
+    "No",
+    "Not",
+    "Based",
+)
+
+
+def validate_contract_system_prompt(
+    contract: Optional[Dict[str, Any]],
+    *,
+    require_system_prompt: bool = False,
+    context: str = "train_approach1_lora",
+) -> Optional[str]:
+    """Batch 10 (`#1175`/`#1187`): Warn loudly when `contract.system_prompt` is empty/null,
+    and fail closed (`ValueError`) when `--require-system-prompt` is enabled.
+    """
+    if contract is None:
+        if require_system_prompt:
+            raise ValueError(
+                f"{context}: --require-system-prompt requires --family-contract with a non-empty system_prompt"
+            )
+        return None
+    sp = contract.get("system_prompt")
+    if isinstance(sp, str) and sp.strip():
+        return sp
+    if require_system_prompt:
+        raise ValueError(
+            f"{context}: family contract has empty/null 'system_prompt' while --require-system-prompt is set; "
+            "refusing to run with silent system-prompt drift"
+        )
+    print(
+        f"[WARN] {context}: family contract has empty/null 'system_prompt' — train/eval system prompt "
+        "may silently drift (pass --require-system-prompt to fail closed).",
+        file=sys.stderr,
+        flush=True,
+    )
+    return None
+
+
+def _encode_ids_no_special(tokenizer: Any, text: str) -> List[int]:
+    try:
+        enc = tokenizer(str(text), add_special_tokens=False)
+        raw = enc.input_ids if hasattr(enc, "input_ids") else enc["input_ids"]
+        return [int(x) for x in raw]
+    except Exception:
+        if hasattr(tokenizer, "encode"):
+            try:
+                return [int(x) for x in tokenizer.encode(str(text), add_special_tokens=False)]
+            except Exception:
+                return []
+        return []
+
+
+def resolve_hybrid_refusal_token_ids(
+    tokenizer: Any,
+    *,
+    opening_strings: Optional[Sequence[str]] = None,
+    include_space_prefixed: bool = False,
+    reject_citation_prefix_collision: bool = True,
+    allow_ambiguous_openings: bool = False,
+    exclude_first_person_i: bool = False,
+) -> List[int]:
+    """Resolve deduplicated first-token IDs for hybrid refusal/abstention openings.
+
+    Strictly excludes citation-prefix tokens (`[` from `[mem:<id>]`), bare whitespace, and
+    ambiguous factual first tokens (`No`, `Not`, `Based`; `#1212`/`#1216`) so positive
+    `[mem:<id>]` or yes/no answers never collide with refusal mass `p_refuse`.
+    """
+    cite_forbidden_ids: set[int] = set()
+    for cite_probe in ("[mem:1]", "[mem:", "["):
+        c_ids = _encode_ids_no_special(tokenizer, cite_probe)
+        if c_ids:
+            cite_forbidden_ids.add(int(c_ids[0]))
+    soft_forbidden_ids: set[int] = set()
+    if include_space_prefixed:
+        for ws_probe in (" ", "\n", "\t"):
+            w_ids = _encode_ids_no_special(tokenizer, ws_probe)
+            if len(w_ids) == 1:
+                soft_forbidden_ids.add(int(w_ids[0]))
+    if not allow_ambiguous_openings:
+        for amb in _FORBIDDEN_REFUSAL_AMBIGUOUS_OPENINGS:
+            amb_vars = (amb, " " + amb) if include_space_prefixed else (amb,)
+            for av in amb_vars:
+                a_ids = _encode_ids_no_special(tokenizer, av)
+                if a_ids:
+                    soft_forbidden_ids.add(int(a_ids[0]))
+    if exclude_first_person_i:
+        for ip in (("I", " I") if include_space_prefixed else ("I",)):
+            i_ids = _encode_ids_no_special(tokenizer, ip)
+            if i_ids:
+                soft_forbidden_ids.add(int(i_ids[0]))
+
+    phrases = HYBRID_REFUSAL_OPENING_STRINGS if opening_strings is None else opening_strings
+    tok_ids: List[int] = []
+    seen: set[int] = set()
+    for phrase in phrases:
+        p_s = str(phrase or "").strip()
+        if not p_s:
+            continue
+        variants = (p_s, " " + p_s) if include_space_prefixed else (p_s,)
+        for var in variants:
+            ids = _encode_ids_no_special(tokenizer, var)
+            if not ids:
+                continue
+            tid = int(ids[0])
+            if tid in cite_forbidden_ids:
+                if reject_citation_prefix_collision and var == p_s:
+                    raise ValueError(
+                        f"Refusal/abstention opening {p_s!r} starts with forbidden citation prefix token id={tid}"
+                    )
+                continue
+            if tid in soft_forbidden_ids:
+                continue
+            if tid >= 0 and tid not in seen:
+                seen.add(tid)
+                tok_ids.append(tid)
+    if not tok_ids:
+        raise ValueError("resolve_hybrid_refusal_token_ids resolved zero valid token IDs")
+    return sorted(tok_ids)
+
+
+def resolve_hybrid_abstain_token2_pair(tokenizer: Any) -> Tuple[Optional[int], Optional[int]]:
+    """Resolve `(cannot_tok_id, do_tok_id)` separating `'I cannot'` vs `'I do'`."""
+    c_ids = _encode_ids_no_special(tokenizer, "I cannot")
+    d_ids = _encode_ids_no_special(tokenizer, "I do")
+    if len(c_ids) >= 2 and len(d_ids) >= 2 and c_ids[0] == d_ids[0] and c_ids[1] != d_ids[1]:
+        return c_ids[1], d_ids[1]
+    c_sp = _encode_ids_no_special(tokenizer, " cannot")
+    d_sp = _encode_ids_no_special(tokenizer, " do")
+    if len(c_sp) == 1 and len(d_sp) == 1 and c_sp[0] != d_sp[0]:
+        return c_sp[0], d_sp[0]
+    return None, None
+
+
+def resolve_hybrid_eos_token_ids(
+    tokenizer: Any,
+    *,
+    family_contract: Optional[Dict[str, Any]] = None,
+    token_policy: Optional[Dict[str, Any]] = None,
+) -> List[int]:
+    """Resolve clean EOS / turn-closer token IDs, dropping `<unk>` and `</mem_query>`."""
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    eos_set: set[int] = set()
+    for cand in (
+        getattr(tokenizer, "eos_token_id", None),
+        (token_policy or {}).get("eos_token_id"),
+    ):
+        if isinstance(cand, int) and cand >= 0 and cand != unk_id:
+            eos_set.add(int(cand))
+    if family_contract:
+        for s_tok in list(family_contract.get("stop") or ()):
+            s_str = str(s_tok or "")
+            if not s_str or s_str == MEM_QUERY_STOP:
+                continue
+            ids = _encode_ids_no_special(tokenizer, s_str)
+            if len(ids) == 1 and ids[0] >= 0 and ids[0] != unk_id:
+                eos_set.add(int(ids[0]))
+    return sorted(eos_set)
+
+
+def count_answer_body_words_without_leading_cites(answer_text: str) -> int:
+    """Count answer body words after stripping leading `[mem:ID]` citation tokens."""
+    body = _LEADING_MEM_CITES_STRIP_RE.sub("", str(answer_text or "").strip()).strip()
+    return len(body.split()) if body else 0
+
+
+def is_compound_or_multisymbol_answer_body(
+    answer_text: str,
+    copied_symbols: Sequence[str] = (),
+    *,
+    skip_conjunction_and: bool = True,
+) -> bool:
+    """Batch 10 (`#1187`/`#1237` P0-4): True when post-citation body contains compound/list
+    punctuation (`,`, `;`, `[`, `]`), conjunction `'and'` (when `skip_conjunction_and=True`),
+    or `>= 2` distinct copied symbols.
+    """
+    body = _LEADING_MEM_CITES_STRIP_RE.sub("", str(answer_text or "")).strip()
+    if not body:
+        return False
+    if any(ch in body for ch in _COMPOUND_PUNCT_CHARS):
+        return True
+    if bool(skip_conjunction_and) and _COMPOUND_AND_RE.search(body):
+        return True
+    return len({str(s) for s in (copied_symbols or ()) if str(s)}) >= 2
+
+
+def resolve_concise_prose_word_cutoffs(args: Any) -> Tuple[int, int]:
+    """Batch 10 (`#1237` P0-4): Resolve independent `(onset_max_body_words, direct_eos_max_body_words)`
+    cutoffs (defaults `4` and `8` for Qwen4 Q1B), honoring legacy `--concise-prose-max-body-words`
+    as a fallback alias only for whichever cutoff was not explicitly set.
+    """
+    fallback = getattr(args, "concise_prose_max_body_words", None)
+    onset_raw = getattr(args, "concise_prose_onset_max_body_words", None)
+    direct_raw = getattr(args, "concise_prose_direct_eos_max_body_words", None)
+    onset_max = int(onset_raw) if onset_raw is not None else (int(fallback) if fallback is not None else 4)
+    direct_max = int(direct_raw) if direct_raw is not None else (int(fallback) if fallback is not None else 8)
+    if onset_max < 1:
+        raise ValueError(f"--concise-prose-onset-max-body-words must be >= 1 (got {onset_max!r})")
+    if direct_max < 1:
+        raise ValueError(f"--concise-prose-direct-eos-max-body-words must be >= 1 (got {direct_max!r})")
+    return onset_max, direct_max
+
+
+def validate_hybrid_base_kl_args(
+    *,
+    base_kl_anchor_weight: float,
+    base_kl_temp: float = 1.0,
+    empty_anchor_base_teacher: bool = False,
+) -> None:
+    """Batch 10 (`#1237` P0-3): Fail closed if `--empty-anchor-base-teacher` is set while
+    `--base-kl-anchor-weight <= 0` (preventing a silent no-op flag).
+    """
+    w = float(base_kl_anchor_weight)
+    t = float(base_kl_temp)
+    if not math.isfinite(w) or w < 0.0:
+        raise ValueError(f"--base-kl-anchor-weight must be finite >= 0 (got {base_kl_anchor_weight!r})")
+    if not math.isfinite(t) or t <= 0.0:
+        raise ValueError(f"--base-kl-temp must be finite > 0 (got {base_kl_temp!r})")
+    if bool(empty_anchor_base_teacher) and w <= 0.0:
+        raise ValueError(
+            "--empty-anchor-base-teacher requires --base-kl-anchor-weight > 0 "
+            "(refusing silent no-op)"
+        )
+
+
+def _resolve_record_is_abstain(rec: Dict[str, Any], ans_txt: str) -> bool:
+    """Batch 10 (`#1240`/`#1242`): Honor explicit `abstain` / `is_abstain` booleans on a record
+    before falling back to text-regex abstention detection (prevents flipping `abstain=False` rows).
+    """
+    if "abstain" in rec and rec["abstain"] is not None:
+        return bool(rec["abstain"])
+    if "is_abstain" in rec and rec["is_abstain"] is not None:
+        return bool(rec["is_abstain"])
+    return bool(_HYBRID_ABSTAIN_ANSWER_RE.match(str(ans_txt or "")))
+
+
+def build_empty_memory_anchor_record(rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Batch 10 (`#1237` P0-3): Build a memory-stripped (empty-memory) view of a non-abstain SFT
+    record for `--empty-anchor-base-teacher` KL anchoring (`KL(base(empty) || student(empty))`).
+    Strips `<mem_query>...</mem_query>`, `<mem_result>...</mem_result>`, `<mem_noop/>`, and leading
+    `[mem:ID]` citations from the assistant answer so neither base nor student sees retrieved memory.
+    """
+    ans_clean = _LEADING_MEM_CITES_STRIP_RE.sub("", _extract_record_final_answer_text(rec)).strip()
+    if not ans_clean:
+        return None
+    if "messages" in rec and isinstance(rec["messages"], list):
+        kept_msgs: List[Dict[str, Any]] = []
+        for m in rec["messages"]:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role", "")).strip().lower()
+            if role in ("system", "user"):
+                content = re.sub(
+                    r"<mem_result\b[^>]*>.*?</mem_result>", "", str(m.get("content") or ""), flags=re.S | re.I
+                ).strip()
+                kept_msgs.append({"role": role, "content": content})
+        if not any(m["role"] == "user" and m["content"] for m in kept_msgs):
+            return None
+        kept_msgs.append({"role": "assistant", "content": ans_clean})
+        return {"messages": kept_msgs}
+    if "prompt" in rec:
+        prompt_clean = re.sub(
+            r"<mem_result\b[^>]*>.*?</mem_result>", "", str(rec.get("prompt") or ""), flags=re.S | re.I
+        ).strip()
+        if not prompt_clean:
+            return None
+        return {"prompt": prompt_clean, "completion": ans_clean}
+    return None
+
+
+def mask_abstain_rows_for_base_kl(
+    labels: Any,
+    is_abstain_flags: Sequence[bool],
+    *,
+    ignore_index: int = -100,
+) -> Any:
+    """Batch 10 (`#1239` Extra #1): Return a copy of `labels` with all `is_abstain=True` rows
+    masked to `ignore_index` (`-100`) so frozen-base KL never fights abstention calibration.
+    """
+    if hasattr(labels, "clone"):
+        masked = labels.clone()
+        for idx, is_abs in enumerate(is_abstain_flags):
+            if bool(is_abs):
+                masked[idx, :] = int(ignore_index)
+        return masked
+    # Pure-Python / mini-torch fallback for CPU tests
+    rows = []
+    for row, is_abs in zip(labels.data, is_abstain_flags):
+        rows.append([int(ignore_index)] * len(row) if bool(is_abs) else list(row))
+    return type(labels)(rows)
+
+
+def _combined_event_unlikelihood_from_logits_1d(
+    z_1d: Any,
+    banned_ids: Sequence[int],
+    torch_mod: Any,
+) -> Optional[Any]:
+    """Batch 10 (`#1237` P0-5): Exact numerically stable combined-event unlikelihood
+    `-log(1 - sum_{i in S} p_i)` computed in FP32 as `logsumexp(z) - logsumexp(z_{not in S})`.
+    Never hits a flat-gradient clamp cliff and is strictly invariant to inactive aliases in `S`.
+    """
+    z = z_1d.float()
+    vocab = int(z.numel())
+    valid = sorted({int(t) for t in banned_ids if 0 <= int(t) < vocab})
+    if not valid or len(valid) >= vocab:
+        return None
+    idx = torch_mod.tensor(valid, dtype=torch_mod.long, device=z.device)
+    ban_mask = torch_mod.zeros(vocab, dtype=torch_mod.bool, device=z.device)
+    ban_mask.scatter_(0, idx, True)
+    lse_all = torch_mod.logsumexp(z, dim=0)
+    lse_non = torch_mod.logsumexp(z.masked_fill(ban_mask, float("-inf")), dim=0)
+    return torch_mod.clamp(lse_all - lse_non, min=0.0)
+
+
+def is_pure_numeral_or_bracket_body(answer_text: str) -> bool:
+    """Batch 10 (`#1187`, parity with `07d582e`): True when post-citation body matches
+    `^\\[?\\d[\\d,\\s\\]]*\\]?$`, preventing onset CE from reinforcing `digit -> ]`.
+    """
+    body = _LEADING_MEM_CITES_STRIP_RE.sub("", str(answer_text or "")).strip()
+    if not body:
+        return False
+    return bool(_PURE_NUMERAL_OR_BRACKET_RE.fullmatch(body))
+
+
+def should_apply_hybrid_concise_onset(
+    *,
+    concise_prose_onset_weight: float,
+    is_abstain: bool,
+    source: str,
+    gold_body_words: int,
+    max_body_words: int = 4,
+    answer_text: str = "",
+) -> bool:
+    """Eligibility gate for hybrid `--concise-prose-onset-weight` (default `max_body_words=4`,
+    strictly prose sources, skips pure-numeral/bracket bodies).
+    """
+    if float(concise_prose_onset_weight) <= 0.0 or bool(is_abstain):
+        return False
+    if str(source or "").strip() not in CONCISE_PROSE_LOSS_SOURCES:
+        return False
+    if not (1 <= int(gold_body_words) <= max(1, int(max_body_words))):
+        return False
+    if is_pure_numeral_or_bracket_body(answer_text):
+        return False
+    return True
+
+
+def should_apply_hybrid_concise_direct_eos(
+    *,
+    concise_prose_direct_eos_weight: float,
+    is_abstain: bool,
+    source: str,
+    gold_body_words: int,
+    max_body_words: int = 8,
+    answer_text: str = "",
+    copied_symbols: Sequence[str] = (),
+    skip_conjunction_and: bool = True,
+) -> bool:
+    """Eligibility gate for hybrid `--concise-prose-direct-eos-weight` (default `max_body_words=8`,
+    strictly prose sources, skips compound/list/multi-symbol answers).
+    """
+    if float(concise_prose_direct_eos_weight) <= 0.0 or bool(is_abstain):
+        return False
+    if str(source or "").strip() not in CONCISE_PROSE_LOSS_SOURCES:
+        return False
+    if not (1 <= int(gold_body_words) <= max(1, int(max_body_words))):
+        return False
+    if is_compound_or_multisymbol_answer_body(
+        answer_text, copied_symbols, skip_conjunction_and=skip_conjunction_and
+    ):
+        return False
+    return True
+
+
+def should_apply_hybrid_long_ans_anti_eos(
+    *,
+    long_ans_anti_eos_weight: float,
+    is_abstain: bool,
+    gold_body_words: int,
+    min_words: int = 9,
+) -> bool:
+    """Eligibility gate for hybrid `--long-ans-anti-eos-weight` (default `min_words=9`)."""
+    if float(long_ans_anti_eos_weight) <= 0.0 or bool(is_abstain):
+        return False
+    return int(gold_body_words) >= max(1, int(min_words))
+
+
+def compute_hybrid_anti_fa_brier_loss(
+    logits: Any,
+    ans_start_idx: int,
+    *,
+    is_abstain: bool,
+    refusal_token_ids: Sequence[int],
+    canonical_abstain_token_ids: Optional[Sequence[int]] = None,
+    gold_first_token_id: Optional[int] = None,
+    post_cite_tok_idx: Optional[int] = None,
+    post_cite_refusal_token_ids: Optional[Sequence[int]] = None,
+    post_cite_gold_token_id: Optional[int] = None,
+    post_cite_weight: float = 0.5,
+    skip_on_positive_token_collision: bool = True,
+    torch_mod: Any = None,
+) -> Tuple[Optional[Any], Optional[float], Dict[str, float]]:
+    """Batch 10 (`#1187`/`#1209`/`#1210`): Hybrid Anti-FA Hard-Positive + True-Abstain Brier loss.
+
+    - On answerable rows (`is_abstain=False`, `y=0.0`): computes `p_refuse` over `refusal_token_ids`
+      at `pos0 = ans_start_idx - 1` (and `post_cite_pos = post_cite_tok_idx - 1` when a leading
+      `[mem:ID]` citation prefix is present) and applies a **weighted average** normalized strictly
+      into `[0, 1]` (exact `1x` per-row scale matching `y=1`, preventing `2x` double-penalty on
+      cited rows!). Skips any position whose gold token collides with the refusal set.
+    - On abstention rows (`is_abstain=True`, `y=1.0`): computes `p_abstain` over
+      `canonical_abstain_token_ids` (defaulting to `refusal_token_ids`) at `pos0` and applies
+      `(p_abstain - 1.0)^2`, skipping if `gold_first_token_id` lies outside the canonical set.
+      On `<= 4%` abstain mixes, pass `--abstain-brier-weight >= 6-8x --hard-pos-brier-weight`
+      for balanced class pressure.
+    """
+    if torch_mod is None:
+        import torch as torch_mod  # type: ignore[no-redef]
+
+    seq_len = int(logits.shape[1])
+    vocab_size = int(logits.shape[2])
+    pos0 = int(ans_start_idx) - 1
+    if pos0 < 0 or pos0 >= seq_len:
+        return None, None, {"skipped": 1.0, "reason_oob": 1.0}
+
+    def _clean_ids(raw_ids: Sequence[int]) -> Tuple[List[int], set[int]]:
+        out: List[int] = []
+        seen: set[int] = set()
+        for tid_raw in raw_ids:
+            tid = int(tid_raw)
+            if 0 <= tid < vocab_size and tid not in seen:
+                seen.add(tid)
+                out.append(tid)
+        return out, seen
+
+    target_raw = (
+        canonical_abstain_token_ids
+        if (bool(is_abstain) and canonical_abstain_token_ids is not None)
+        else refusal_token_ids
+    )
+    u_ids, s_ids = _clean_ids(target_raw)
+    if not u_ids:
+        return None, None, {"skipped": 1.0, "reason_empty_ids": 1.0}
+
+    y_f = 1.0 if bool(is_abstain) else 0.0
+
+    def _prob_mass(pos: int, id_list: Sequence[int]) -> Any:
+        z = logits[0, pos, :].float()
+        idx_t = torch_mod.tensor(list(id_list), dtype=torch_mod.long, device=z.device)
+        log_p = torch_mod.logsumexp(z.index_select(0, idx_t), dim=0) - torch_mod.logsumexp(z, dim=0)
+        return torch_mod.exp(log_p.clamp_max(0.0))
+
+    if bool(is_abstain):
+        if gold_first_token_id is not None and int(gold_first_token_id) not in s_ids:
+            return None, None, {"skipped": 1.0, "skipped_abstain_opening_mismatch": 1.0}
+        p_abs = _prob_mass(pos0, u_ids)
+        loss = (p_abs - 1.0) * (p_abs - 1.0)
+        loss_f = float(loss.detach().item())
+        if not math.isfinite(loss_f):
+            return None, None, {"skipped": 1.0}
+        return loss, loss_f, {
+            "skipped": 0.0,
+            "y_abstain": 1.0,
+            "p_abstain": float(p_abs.detach().item()),
+            "brier": loss_f,
+            "post_cite_applied": 0.0,
+        }
+
+    # Answerable (`y = 0.0`): suppress refusal probability at pos0 and (when present) post-cite body onset,
+    # normalized by total position weight so every positive row stays strictly in [0, 1] (`#1209`/`#1210` P1)!
+    loss_terms: List[Tuple[float, Any]] = []
+    p0_val = 0.0
+    pos0_applied = 0.0
+    pos0_collided = bool(
+        skip_on_positive_token_collision
+        and gold_first_token_id is not None
+        and int(gold_first_token_id) in s_ids
+    )
+    if not pos0_collided:
+        p0 = _prob_mass(pos0, u_ids)
+        loss_terms.append((1.0, p0 * p0))
+        p0_val = float(p0.detach().item())
+        pos0_applied = 1.0
+
+    pc_applied = 0.0
+    p_pc_val = 0.0
+    pc_w = float(post_cite_weight)
+    if (
+        pc_w > 0.0
+        and post_cite_tok_idx is not None
+        and int(post_cite_tok_idx) > int(ans_start_idx)
+    ):
+        pc_pos = int(post_cite_tok_idx) - 1
+        if 0 <= pc_pos < seq_len:
+            pc_ids, pc_seen = _clean_ids(
+                post_cite_refusal_token_ids
+                if post_cite_refusal_token_ids is not None
+                else refusal_token_ids
+            )
+            pc_collided = bool(
+                skip_on_positive_token_collision
+                and post_cite_gold_token_id is not None
+                and int(post_cite_gold_token_id) in pc_seen
+            )
+            if pc_ids and not pc_collided:
+                p_pc = _prob_mass(pc_pos, pc_ids)
+                loss_terms.append((pc_w, p_pc * p_pc))
+                p_pc_val = float(p_pc.detach().item())
+                pc_applied = 1.0
+
+    if not loss_terms:
+        return None, None, {
+            "skipped": 1.0,
+            "skipped_token_collision": 1.0,
+            "y_abstain": y_f,
+        }
+    w_sum = sum(w for w, _ in loss_terms)
+    total_brier = loss_terms[0][0] * loss_terms[0][1]
+    for w_i, t_i in loss_terms[1:]:
+        total_brier = total_brier + w_i * t_i
+    total_brier = total_brier / float(w_sum)
+    loss_f = float(total_brier.detach().item())
+    if not math.isfinite(loss_f):
+        return None, None, {"skipped": 1.0}
+    return total_brier, loss_f, {
+        "skipped": 0.0,
+        "y_abstain": 0.0,
+        "p_refuse": p0_val,
+        "p_refuse_post_cite": p_pc_val,
+        "pos0_applied": pos0_applied,
+        "post_cite_applied": pc_applied,
+        "brier": loss_f,
+    }
+
+
+def compute_hybrid_anti_refusal_ul_loss(
+    logits: Any,
+    ans_start_idx: int,
+    *,
+    refusal_token_ids: Sequence[int],
+    gold_first_token_id: Optional[int] = None,
+    post_cite_tok_idx: Optional[int] = None,
+    post_cite_refusal_token_ids: Optional[Sequence[int]] = None,
+    post_cite_gold_token_id: Optional[int] = None,
+    post_cite_weight: float = 0.5,
+    torch_mod: Any = None,
+) -> Tuple[Optional[Any], Optional[float], Dict[str, float]]:
+    """Batch 10 (`#1189`/`#1190`/`#1210`): T1 Anti-Refusal Unlikelihood `-log(clamp(1 - p_tok, min=1e-6))`
+    on answerable rows at answer onset `pos0 = ans_start_idx - 1` and (when leading `[mem:ID]` is
+    present) post-citation body onset `post_cite_tok_idx - 1`, weighted-average normalized across
+    active positions so cited rows do not get 2x weight. Strictly excludes the gold target token.
+    """
+    if torch_mod is None:
+        import torch as torch_mod  # type: ignore[no-redef]
+
+    seq_len = int(logits.shape[1])
+    vocab_size = int(logits.shape[2])
+    pos0 = int(ans_start_idx) - 1
+    if pos0 < 0 or pos0 >= seq_len:
+        return None, None, {"skipped": 1.0}
+
+    def _ul_at(pos: int, raw_ids: Sequence[int], forbid_gold: Optional[int]) -> Optional[Any]:
+        valid = sorted(
+            {
+                int(t)
+                for t in raw_ids
+                if 0 <= int(t) < vocab_size and (forbid_gold is None or int(t) != int(forbid_gold))
+            }
+        )
+        if not valid:
+            return None
+        return _combined_event_unlikelihood_from_logits_1d(
+            logits[0, pos, :], valid, torch_mod
+        )
+
+    terms: List[Tuple[float, Any]] = []
+    pos0_applied = 0.0
+    ul0 = _ul_at(pos0, refusal_token_ids, gold_first_token_id)
+    if ul0 is not None:
+        terms.append((1.0, ul0))
+        pos0_applied = 1.0
+
+    pc_applied = 0.0
+    pc_w = float(post_cite_weight)
+    if pc_w > 0.0 and post_cite_tok_idx is not None and int(post_cite_tok_idx) > int(ans_start_idx):
+        pc_pos = int(post_cite_tok_idx) - 1
+        if 0 <= pc_pos < seq_len:
+            pc_src = (
+                post_cite_refusal_token_ids
+                if post_cite_refusal_token_ids is not None
+                else refusal_token_ids
+            )
+            ul_pc = _ul_at(pc_pos, pc_src, post_cite_gold_token_id)
+            if ul_pc is not None:
+                terms.append((pc_w, ul_pc))
+                pc_applied = 1.0
+
+    if not terms:
+        return None, None, {"skipped": 1.0}
+    w_sum = sum(w for w, _ in terms)
+    total = terms[0][0] * terms[0][1]
+    for w_i, t_i in terms[1:]:
+        total = total + w_i * t_i
+    total = total / float(w_sum)
+    val = float(total.detach().item())
+    if not math.isfinite(val):
+        return None, None, {"skipped": 1.0}
+    return total, val, {
+        "skipped": 0.0,
+        "pos0_applied": pos0_applied,
+        "post_cite_applied": pc_applied,
+        "ul": val,
+    }
+
+
+def compute_hybrid_base_kl_loss(
+    student_logits: Any,
+    base_logits: Any,
+    labels: Any,
+    *,
+    temp: float = 1.0,
+    torch_mod: Any = None,
+) -> Tuple[Optional[Any], Optional[float]]:
+    """Batch 10 (`#1190`): Selected-row FP32 KL(base || student) * T^2 on active supervised
+    positions (`labels[:, 1:] != -100`) to protect general capability (`gencap`) without
+    allocating full `[B, T, V]` FP32 tensors on large-vocab hybrid models like Qwen4.
+    """
+    if torch_mod is None:
+        import torch as torch_mod  # type: ignore[no-redef]
+    t_f = float(temp)
+    if not math.isfinite(t_f) or t_f <= 0.0:
+        raise ValueError(f"temp must be finite > 0 (got {temp!r})")
+    shift_s = student_logits[:, :-1, :]
+    shift_b = base_logits[:, :-1, :]
+    shift_l = labels[:, 1:]
+    valid = shift_l != -100
+    if not bool(valid.any()):
+        return None, None
+    sel_s = shift_s[valid].float() / t_f
+    sel_b = shift_b[valid].detach().float() / t_f
+    log_p_s = torch_mod.nn.functional.log_softmax(sel_s, dim=-1)
+    p_b = torch_mod.nn.functional.softmax(sel_b, dim=-1)
+    log_p_b = torch_mod.nn.functional.log_softmax(sel_b, dim=-1)
+    kl = (p_b * (log_p_b - log_p_s)).sum(dim=-1).mean() * (t_f * t_f)
+    val = float(kl.detach().item())
+    if not math.isfinite(val):
+        return None, None
+    return kl, val
+
+
+def compute_hybrid_abstain_token2_margin_loss(
+    logits: Any,
+    ans_start_idx: int,
+    input_ids: Sequence[int],
+    *,
+    answer_text: str,
+    cannot_token_id: Optional[int],
+    do_token_id: Optional[int],
+    gamma: float = 1.0,
+    torch_mod: Any = None,
+) -> Tuple[Optional[Any], Optional[float], Dict[str, float]]:
+    """2nd-token canonical abstention margin `softplus(gamma - (z_cannot - z_do))` after `'I'`."""
+    if torch_mod is None:
+        import torch as torch_mod  # type: ignore[no-redef]
+    if cannot_token_id is None or do_token_id is None or int(cannot_token_id) == int(do_token_id):
+        return None, None, {"skipped": 1.0}
+    if not str(answer_text or "").lstrip().lower().startswith("i cannot"):
+        return None, None, {"skipped": 1.0}
+    pos1 = int(ans_start_idx)  # predicts input_ids[ans_start_idx + 1]
+    if pos1 < 0 or pos1 >= int(logits.shape[1]) or (pos1 + 1) >= len(input_ids):
+        return None, None, {"skipped": 1.0}
+    if int(input_ids[pos1 + 1]) != int(cannot_token_id):
+        return None, None, {"skipped": 1.0}
+    vocab_size = int(logits.shape[-1])
+    c_id, d_id = int(cannot_token_id), int(do_token_id)
+    if not (0 <= c_id < vocab_size and 0 <= d_id < vocab_size):
+        return None, None, {"skipped": 1.0}
+    z = logits[0, pos1, :].float()
+    margin = z[c_id] - z[d_id]
+    loss = torch_mod.nn.functional.softplus(float(gamma) - margin)
+    loss_f = float(loss.detach().item())
+    if not math.isfinite(loss_f):
+        return None, None, {"skipped": 1.0}
+    return loss, loss_f, {"skipped": 0.0, "margin": float(margin.detach().item())}
+
+
+def compute_hybrid_concise_onset_ce_loss(
+    logits: Any,
+    input_ids: Sequence[int],
+    labels: Sequence[int],
+    onset_start_idx: int,
+    *,
+    eos_token_ids: Sequence[int] = (),
+    n_onset_tokens: int = 2,
+    torch_mod: Any = None,
+) -> Tuple[Optional[Any], Optional[float], Dict[str, float]]:
+    """Extra CE on the first `n_onset_tokens` factual body tokens of a scoped concise prose answer."""
+    if torch_mod is None:
+        import torch as torch_mod  # type: ignore[no-redef]
+    if int(n_onset_tokens) <= 0:
+        return None, None, {"skipped": 1.0}
+    eos_set = {int(e) for e in eos_token_ids if isinstance(e, int) and e >= 0}
+    seq_len = int(logits.shape[1])
+    pred_positions: List[int] = []
+    target_ids: List[int] = []
+    for k in range(int(n_onset_tokens)):
+        tgt_idx = int(onset_start_idx) + k
+        pred_pos = tgt_idx - 1
+        if pred_pos < 0 or pred_pos >= seq_len or tgt_idx >= len(input_ids) or tgt_idx >= len(labels):
+            break
+        if int(labels[tgt_idx]) == -100:
+            break
+        tid = int(input_ids[tgt_idx])
+        if tid in eos_set:
+            break
+        pred_positions.append(pred_pos)
+        target_ids.append(tid)
+    if not pred_positions:
+        return None, None, {"skipped": 1.0, "n_tokens": 0.0}
+    sel_logits = logits[0, pred_positions[0] : pred_positions[-1] + 1, :].float()
+    tgt_t = torch_mod.tensor(target_ids, dtype=torch_mod.long, device=sel_logits.device)
+    loss = torch_mod.nn.functional.cross_entropy(sel_logits, tgt_t, reduction="mean")
+    loss_f = float(loss.detach().item())
+    if not math.isfinite(loss_f):
+        return None, None, {"skipped": 1.0}
+    return loss, loss_f, {"skipped": 0.0, "n_tokens": float(len(pred_positions))}
+
+
+def compute_hybrid_direct_eos_margin_loss(
+    logits: Any,
+    eos_pred_pos: int,
+    eos_token_ids: Sequence[int],
+    *,
+    should_stop: bool = True,
+    gamma: float = 1.0,
+    torch_mod: Any = None,
+) -> Tuple[Optional[Any], Optional[float]]:
+    """Direct stop-vs-continue log-odds margin `softplus(gamma -/+ (LSE_eos - LSE_non_eos))`."""
+    if torch_mod is None:
+        import torch as torch_mod  # type: ignore[no-redef]
+    seq_len = int(logits.shape[1])
+    if int(eos_pred_pos) < 0 or int(eos_pred_pos) >= seq_len or not eos_token_ids:
+        return None, None
+    z = logits[0, int(eos_pred_pos), :].float()
+    vocab = int(z.numel())
+    valid_eos = sorted({int(e) for e in eos_token_ids if 0 <= int(e) < vocab})
+    if not valid_eos or len(valid_eos) >= vocab:
+        return None, None
+    eos_idx = torch_mod.tensor(valid_eos, dtype=torch_mod.long, device=z.device)
+    lse_eos = torch_mod.logsumexp(z.index_select(0, eos_idx), dim=0)
+    eos_mask = torch_mod.zeros(vocab, dtype=torch_mod.bool, device=z.device)
+    eos_mask.scatter_(0, eos_idx, True)
+    z_non = z.masked_fill(eos_mask, float("-inf"))
+    lse_non = torch_mod.logsumexp(z_non, dim=0)
+    margin = lse_eos - lse_non
+    arg = (float(gamma) - margin) if should_stop else (float(gamma) + margin)
+    loss = torch_mod.nn.functional.softplus(arg)
+    val = float(loss.detach().item())
+    if not math.isfinite(val):
+        return None, None
+    return loss, val
+
+
+def compute_hybrid_long_ans_anti_eos_loss(
+    logits: Any,
+    ans_start_idx: int,
+    eos_pred_pos: int,
+    labels: Sequence[int],
+    eos_token_ids: Sequence[int],
+    *,
+    max_positions: int = 8,
+    torch_mod: Any = None,
+) -> Tuple[Optional[Any], Optional[float]]:
+    """Interior combined-event FP32 EOS unlikelihood `logsumexp(z) - logsumexp(z_non_eos)`
+    on long answers (`>= min_words`; `#1237` P0-5).
+    """
+    if torch_mod is None:
+        import torch as torch_mod  # type: ignore[no-redef]
+    m = int(max_positions)
+    if m <= 0:
+        return None, None
+    seq_len = int(logits.shape[1])
+    vocab = int(logits.shape[2])
+    valid_eos = sorted({int(e) for e in eos_token_ids if 0 <= int(e) < vocab})
+    if not valid_eos or len(valid_eos) >= vocab:
+        return None, None
+    eos_set = set(valid_eos)
+    # Candidate prediction positions strictly inside the factual answer body (before final EOS pred pos)
+    cand_pos = [
+        p
+        for p in range(max(0, int(ans_start_idx)), min(int(eos_pred_pos), seq_len))
+        if (p + 1) < len(labels) and int(labels[p + 1]) != -100 and int(labels[p + 1]) not in eos_set
+    ]
+    if not cand_pos:
+        return None, None
+    if len(cand_pos) > m:
+        if m == 1:
+            pos_list = [cand_pos[len(cand_pos) // 2]]
+        else:
+            n_c = len(cand_pos)
+            pos_list = [cand_pos[int(round(i * (n_c - 1) / float(m - 1)))] for i in range(m)]
+    else:
+        pos_list = cand_pos
+    terms: List[Any] = []
+    for p in pos_list:
+        t_ul = _combined_event_unlikelihood_from_logits_1d(logits[0, p, :], valid_eos, torch_mod)
+        if t_ul is not None:
+            terms.append(t_ul)
+    if not terms:
+        return None, None
+    ul = torch_mod.stack(terms).mean()
+    val = float(ul.detach().item())
+    if not math.isfinite(val):
+        return None, None
+    return ul, val
+
+
+def compute_hybrid_anti_bare_cite_eos_loss(
+    logits: Any,
+    eos_token_ids: Sequence[int],
+    *,
+    post_cite_tok_idx: Optional[int] = None,
+    cite_close_pred_positions: Optional[Sequence[int]] = None,
+    input_ids: Optional[Sequence[int]] = None,
+    labels: Optional[Sequence[int]] = None,
+    torch_mod: Any = None,
+) -> Tuple[Optional[Any], Optional[float], Dict[str, float]]:
+    """Batch 10 (`#1215`/`#1216`/`#1237` P0-5): Port of Bolt's `--anti-bare-cite-eos-weight`
+    using exact FP32 combined-event unlikelihood `logsumexp(z) - logsumexp(z_non_eos)` at the
+    closing `]` of leading `[mem:ID]` citation(s) whenever non-EOS answer text follows,
+    preventing bare-cite EOS collapse (`"[mem:1]<eos>"` / `"[mem:62822]<eos>"`).
+
+    Never penalizes EOS at any position whose gold next token is itself in `eos_token_ids` or
+    masked (`labels[pos + 1] == -100`).
+    """
+    if torch_mod is None:
+        import torch as torch_mod  # type: ignore[no-redef]
+    seq_len = int(logits.shape[1])
+    vocab = int(logits.shape[2])
+    valid_eos = sorted({int(e) for e in eos_token_ids if 0 <= int(e) < vocab})
+    if not valid_eos or len(valid_eos) >= vocab:
+        return None, None, {"skipped": 1.0, "n_positions": 0.0}
+    eos_set = set(valid_eos)
+
+    if cite_close_pred_positions is not None:
+        raw_pos = sorted({int(p) for p in cite_close_pred_positions})
+    elif post_cite_tok_idx is not None:
+        raw_pos = [int(post_cite_tok_idx) - 1]
+    else:
+        return None, None, {"skipped": 1.0, "n_positions": 0.0}
+
+    active_pos: List[int] = []
+    for p in raw_pos:
+        if p < 0 or p >= seq_len:
+            continue
+        if labels is not None:
+            if (p + 1) >= len(labels) or int(labels[p + 1]) == -100:
+                continue
+        if input_ids is not None:
+            if (p + 1) >= len(input_ids) or int(input_ids[p + 1]) in eos_set:
+                continue
+        active_pos.append(p)
+    if not active_pos:
+        return None, None, {"skipped": 1.0, "n_positions": 0.0}
+
+    terms: List[Any] = []
+    p_eos_sum_acc = 0.0
+    for p in active_pos:
+        t_ul = _combined_event_unlikelihood_from_logits_1d(logits[0, p, :], valid_eos, torch_mod)
+        if t_ul is None:
+            continue
+        terms.append(t_ul)
+        ul_f = float(t_ul.detach().item())
+        p_eos_sum_acc += max(0.0, min(1.0, 1.0 - math.exp(-max(0.0, ul_f))))
+    if not terms:
+        return None, None, {"skipped": 1.0, "n_positions": 0.0}
+    ul = torch_mod.stack(terms).mean()
+    val = float(ul.detach().item())
+    if not math.isfinite(val):
+        return None, None, {"skipped": 1.0, "n_positions": 0.0}
+    return ul, val, {
+        "skipped": 0.0,
+        "n_positions": float(len(terms)),
+        "mean_p_eos": p_eos_sum_acc / float(len(terms)),
+        "ul": val,
+    }
+
+
+def find_leading_cite_close_pred_positions(
+    text: str,
+    prompt_end_char: int,
+    labels: Sequence[int],
+    offsets: Sequence[Tuple[int, int]],
+    *,
+    post_cite_tok_idx: Optional[int] = None,
+    ignore_index: int = -100,
+) -> List[int]:
+    """Return sorted token indices covering the closing `]` of each leading `[mem:ID]` citation
+    (including conjunction/comma-separated chains like `"[mem:1] and [mem:5] Paris"`,
+    `"[mem:1], [mem:5] Oslo"`, `"[mem:1] & [mem:5] Paris"`, plus `post_cite_tok_idx - 1` when
+    separated by whitespace) when non-empty body text follows (`#1215`/`#1216`/`#1237` P0-2).
+    Returns `[]` on trailing citations.
+    """
+    if post_cite_tok_idx is None:
+        return []
+    mem_spans = find_mem_result_char_spans(text)
+    char_start = int(prompt_end_char)
+    if mem_spans:
+        char_start = max(char_start, int(mem_spans[-1][1]))
+    while char_start < len(text) and text[char_start] in " \t\r\n":
+        char_start += 1
+    if char_start >= len(text):
+        return []
+
+    close_chars: List[int] = []
+    pos_char = char_start
+    first = True
+    while pos_char < len(text):
+        pat = (
+            r"\s*\[mem:(\d+)\]"
+            if first
+            else r"(?:\s*(?:,\s*and\b|,|&|\band\b)\s*|\s+)\[mem:(\d+)\]"
+        )
+        m = re.match(pat, text[pos_char:], re.IGNORECASE)
+        if m is None:
+            break
+        close_chars.append(pos_char + m.end() - 1)
+        pos_char += m.end()
+        first = False
+    if not close_chars:
+        return []
+
+    out: List[int] = []
+    seen: set[int] = set()
+    pc_lim = int(post_cite_tok_idx)
+    for c_ch in close_chars:
+        for idx, (t_start, t_end) in enumerate(offsets):
+            if idx >= pc_lim:
+                break
+            if int(labels[idx]) == ignore_index:
+                continue
+            if t_start <= c_ch < t_end:
+                if idx not in seen:
+                    seen.add(idx)
+                    out.append(idx)
+                break
+            if t_start > c_ch:
+                break
+    # Also include the token immediately preceding the first body token (handles standalone
+    # whitespace token between `]` and body text).
+    if pc_lim > 0 and (pc_lim - 1) not in seen and int(labels[pc_lim - 1]) != ignore_index:
+        out.append(pc_lim - 1)
+    return sorted(out)
+
+
+def _extract_record_final_answer_text(rec: Dict[str, Any]) -> str:
+    """Extract raw final assistant answer text (tail after last `</mem_result>`) for auxiliary gating."""
+    raw_asst = ""
+    if "messages" in rec and isinstance(rec["messages"], list):
+        for m in reversed(rec["messages"]):
+            if isinstance(m, dict) and str(m.get("role", "")).lower() == "assistant":
+                raw_asst = str(m.get("content") or "")
+                break
+    elif "completion" in rec or "response" in rec or "target" in rec or "answer" in rec:
+        raw_asst = str(
+            rec.get("completion")
+            or rec.get("response")
+            or rec.get("target")
+            or rec.get("answer")
+            or ""
+        )
+    if not raw_asst:
+        return ""
+    m_last = None
+    for m_end in re.finditer(r"</mem_result>", raw_asst, re.IGNORECASE):
+        m_last = m_end
+    tail = raw_asst[m_last.end() :] if m_last is not None else raw_asst
+    tail = re.sub(r"<mem_noop\s*/?>", "", tail, flags=re.IGNORECASE).strip()
+    return tail
+
+
+def _resolve_answer_span_token_indices(
+    text: str,
+    prompt_end_char: int,
+    labels: Sequence[int],
+    offsets: Sequence[Tuple[int, int]],
+    *,
+    ignore_index: int = -100,
+) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+    """Return `(ans_start_idx, post_cite_tok_idx, ans_end_idx)` for the final supervised answer span."""
+    mem_spans = find_mem_result_char_spans(text)
+    char_start = int(prompt_end_char)
+    if mem_spans:
+        char_start = max(char_start, int(mem_spans[-1][1]))
+    while char_start < len(text) and text[char_start] in " \t\r\n":
+        char_start += 1
+
+    ans_start_idx: Optional[int] = None
+    ans_end_idx: Optional[int] = None
+    for idx, (t_start, t_end) in enumerate(offsets):
+        if labels[idx] == ignore_index:
+            continue
+        if t_end > char_start:
+            if ans_start_idx is None:
+                ans_start_idx = idx
+            ans_end_idx = idx
+
+    post_cite_tok_idx: Optional[int] = None
+    if ans_start_idx is not None and char_start < len(text):
+        m_cite = _LEADING_MEM_CITES_STRIP_RE.match(text[char_start:])
+        if m_cite is not None and m_cite.end() > 0:
+            body_char_start = char_start + m_cite.end()
+            for idx in range(ans_start_idx, len(offsets)):
+                if labels[idx] == ignore_index:
+                    continue
+                if offsets[idx][1] > body_char_start:
+                    post_cite_tok_idx = idx
+                    break
+    return ans_start_idx, post_cite_tok_idx, ans_end_idx
+
+
+def _find_final_eos_pred_pos(
+    input_ids: Sequence[int],
+    labels: Sequence[int],
+    ans_start_idx: Optional[int],
+    ans_end_idx: Optional[int],
+    eos_token_ids: Sequence[int],
+) -> Optional[int]:
+    """Find prediction index `eos_tgt_idx - 1` for the trailing EOS / turn-closer token."""
+    if ans_start_idx is None or ans_end_idx is None or not eos_token_ids:
+        return None
+    eos_set = {int(e) for e in eos_token_ids}
+    # Check up to 3 trailing supervised tokens (handles `<|im_end|>\n` / `<end_of_turn>\n`).
+    lo = max(int(ans_start_idx) + 1, int(ans_end_idx) - 2)
+    for idx in range(int(ans_end_idx), lo - 1, -1):
+        if int(labels[idx]) != -100 and int(input_ids[idx]) in eos_set:
+            return idx - 1
+    return None
 
 
 def compute_selected_row_ce_loss(
@@ -1805,6 +2944,11 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         else None
     )
     assert_contract_matches_family(family_contract, family)
+    validate_contract_system_prompt(
+        family_contract,
+        require_system_prompt=bool(getattr(args, "require_system_prompt", False)),
+        context="train_approach1_lora",
+    )
     token_policy = resolve_contract_token_policy(family_contract)
     cfg = LoRATrainConfig(
         model_preset=preset_name,
@@ -2005,6 +3149,96 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
 
     # Pre-tokenize and verify <mem_result> masking on every example
     sym_w = float(getattr(args, "symbol_loss_weight", 1.0))
+    hard_pos_brier_w = float(getattr(args, "hard_pos_brier_weight", 0.0) or 0.0)
+    hard_pos_brier_pc_w = float(
+        0.5 if getattr(args, "hard_pos_brier_post_cite_weight", None) is None else args.hard_pos_brier_post_cite_weight
+    )
+    hard_pos_anti_refusal_ul_w = float(getattr(args, "hard_pos_anti_refusal_ul_weight", 0.0) or 0.0)
+    abstain_brier_w = float(getattr(args, "abstain_brier_weight", 0.0) or 0.0)
+    abstain_tok2_w = float(getattr(args, "abstain_token2_margin_weight", 0.0) or 0.0)
+    concise_onset_w = float(getattr(args, "concise_prose_onset_weight", 0.0) or 0.0)
+    concise_direct_eos_w = float(getattr(args, "concise_prose_direct_eos_weight", 0.0) or 0.0)
+    concise_direct_eos_gamma = float(getattr(args, "concise_prose_direct_eos_gamma", 1.0) or 1.0)
+    concise_onset_max_body_words, concise_direct_eos_max_body_words = (
+        resolve_concise_prose_word_cutoffs(args)
+    )
+    long_ans_anti_eos_w = float(getattr(args, "long_ans_anti_eos_weight", 0.0) or 0.0)
+    long_ans_anti_eos_min_words = int(getattr(args, "long_ans_anti_eos_min_words", 9) or 9)
+    anti_bare_cite_eos_w = float(getattr(args, "anti_bare_cite_eos_weight", 0.0) or 0.0)
+    base_kl_anchor_w = float(getattr(args, "base_kl_anchor_weight", 0.0) or 0.0)
+    base_kl_temp = float(getattr(args, "base_kl_temp", 1.0) or 1.0)
+    empty_anchor_base_teacher = bool(getattr(args, "empty_anchor_base_teacher", False))
+    validate_hybrid_base_kl_args(
+        base_kl_anchor_weight=base_kl_anchor_w,
+        base_kl_temp=base_kl_temp,
+        empty_anchor_base_teacher=empty_anchor_base_teacher,
+    )
+    for w_name, w_val in (
+        ("--hard-pos-brier-weight", hard_pos_brier_w),
+        ("--hard-pos-brier-post-cite-weight", hard_pos_brier_pc_w),
+        ("--hard-pos-anti-refusal-ul-weight", hard_pos_anti_refusal_ul_w),
+        ("--abstain-brier-weight", abstain_brier_w),
+        ("--abstain-token2-margin-weight", abstain_tok2_w),
+        ("--concise-prose-onset-weight", concise_onset_w),
+        ("--concise-prose-direct-eos-weight", concise_direct_eos_w),
+        ("--long-ans-anti-eos-weight", long_ans_anti_eos_w),
+        ("--anti-bare-cite-eos-weight", anti_bare_cite_eos_w),
+    ):
+        if not math.isfinite(w_val) or w_val < 0.0:
+            raise ValueError(f"{w_name} must be finite >= 0 (got {w_val!r})")
+    if long_ans_anti_eos_min_words < 1:
+        raise ValueError(f"--long-ans-anti-eos-min-words must be >= 1 (got {long_ans_anti_eos_min_words!r})")
+
+    any_aux_loss = (
+        hard_pos_brier_w > 0.0
+        or hard_pos_anti_refusal_ul_w > 0.0
+        or abstain_brier_w > 0.0
+        or abstain_tok2_w > 0.0
+        or concise_onset_w > 0.0
+        or concise_direct_eos_w > 0.0
+        or long_ans_anti_eos_w > 0.0
+        or anti_bare_cite_eos_w > 0.0
+    )
+    need_refusal_ids = hard_pos_brier_w > 0.0 or hard_pos_anti_refusal_ul_w > 0.0
+    hybrid_refusal_ids: List[int] = (
+        resolve_hybrid_refusal_token_ids(tokenizer, include_space_prefixed=False)
+        if need_refusal_ids
+        else []
+    )
+    hybrid_post_cite_refusal_ids: List[int] = (
+        resolve_hybrid_refusal_token_ids(tokenizer, include_space_prefixed=True)
+        if need_refusal_ids
+        else []
+    )
+    hybrid_canon_abstain_ids: List[int] = (
+        resolve_hybrid_refusal_token_ids(
+            tokenizer,
+            opening_strings=HYBRID_CANONICAL_ABSTAIN_OPENINGS,
+            include_space_prefixed=False,
+        )
+        if abstain_brier_w > 0.0
+        else []
+    )
+    hybrid_tok2_cannot_id, hybrid_tok2_do_id = (
+        resolve_hybrid_abstain_token2_pair(tokenizer) if abstain_tok2_w > 0.0 else (None, None)
+    )
+    if abstain_tok2_w > 0.0 and (hybrid_tok2_cannot_id is None or hybrid_tok2_do_id is None):
+        raise ValueError(
+            "--abstain-token2-margin-weight > 0 failed to resolve distinct 'I cannot' vs 'I do' 2nd-token IDs"
+        )
+    hybrid_eos_ids: List[int] = (
+        resolve_hybrid_eos_token_ids(
+            tokenizer, family_contract=family_contract, token_policy=token_policy
+        )
+        if (
+            concise_onset_w > 0.0
+            or concise_direct_eos_w > 0.0
+            or long_ans_anti_eos_w > 0.0
+            or anti_bare_cite_eos_w > 0.0
+        )
+        else []
+    )
+
     tokenized: List[Dict[str, Any]] = []
     agg_stats = MaskingStats()
     for rec in raw_records:
@@ -2030,6 +3264,39 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         )
         if st.supervised_tokens == 0:
             continue
+        ans_txt = _extract_record_final_answer_text(rec)
+        item["source"] = str(rec.get("source") or rec.get("domain") or "").strip()
+        item["answer_text"] = ans_txt
+        item["gold_body_words"] = count_answer_body_words_without_leading_cites(ans_txt)
+        item["copied_symbols"] = [str(s) for s in (rec.get("copied_symbols") or ()) if str(s)]
+        item["is_abstain"] = _resolve_record_is_abstain(rec, ans_txt)
+        if base_kl_anchor_w > 0.0 and empty_anchor_base_teacher and not item["is_abstain"]:
+            empty_rec = build_empty_memory_anchor_record(rec)
+            if empty_rec is not None:
+                e_text, e_pe = render_sft_example(
+                    empty_rec,
+                    tokenizer=tokenizer,
+                    enable_thinking=cfg.enable_thinking,
+                    family=family,
+                    reasoning_effort=(
+                        family_contract.get("reasoning_effort")
+                        if family_contract is not None
+                        else preset.get("reasoning_effort")
+                    ),
+                )
+                e_item, e_st = tokenize_and_mask_example(
+                    text=e_text,
+                    prompt_end_char=e_pe,
+                    tokenizer=tokenizer,
+                    max_seq_len=cfg.max_seq_len,
+                    add_special_tokens=bool(token_policy["add_special_tokens"]),
+                )
+                if e_st.supervised_tokens > 0:
+                    item["empty_anchor_item"] = {
+                        "input_ids": e_item["input_ids"],
+                        "attention_mask": e_item["attention_mask"],
+                        "labels": e_item["labels"],
+                    }
         tokenized.append(item)
         agg_stats.total_tokens += st.total_tokens
         agg_stats.supervised_tokens += st.supervised_tokens
@@ -2090,23 +3357,53 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
 
     pad_id = resolve_generation_pad_token_id(tokenizer, token_policy)
     losses: List[float] = []
+    aux_counts: Dict[str, int] = {
+        "hard_pos_brier_applied": 0,
+        "hard_pos_anti_refusal_ul_applied": 0,
+        "abstain_brier_applied": 0,
+        "abstain_tok2_applied": 0,
+        "concise_onset_applied": 0,
+        "concise_direct_eos_applied": 0,
+        "long_ans_anti_eos_applied": 0,
+        "anti_bare_cite_eos_applied": 0,
+        "base_kl_anchor_applied": 0,
+        "base_kl_anchor_skipped_abstain": 0,
+    }
     t0 = time.time()
     model.train()
 
     def collate(batch_items: List[Dict[str, Any]]) -> Dict[str, Any]:
         max_len = max(len(x["input_ids"]) for x in batch_items)
         b_ids, b_mask, b_lbl, b_w = [], [], [], []
+        b_meta: List[Dict[str, Any]] = []
         for x in batch_items:
             pad = max_len - len(x["input_ids"])
             b_ids.append(x["input_ids"] + [pad_id] * pad)
             b_mask.append(x["attention_mask"] + [0] * pad)
             b_lbl.append(x["labels"] + [-100] * pad)
             b_w.append(list(x.get("token_weights") or [1.0] * len(x["input_ids"])) + [0.0] * pad)
+            b_meta.append(
+                {
+                    "input_ids": x["input_ids"],
+                    "labels": x["labels"],
+                    "ans_start_idx": x.get("ans_start_idx"),
+                    "post_cite_tok_idx": x.get("post_cite_tok_idx"),
+                    "ans_end_idx": x.get("ans_end_idx"),
+                    "cite_close_pred_positions": x.get("cite_close_pred_positions") or (),
+                    "source": x.get("source", ""),
+                    "answer_text": x.get("answer_text", ""),
+                    "gold_body_words": int(x.get("gold_body_words", 0)),
+                    "copied_symbols": x.get("copied_symbols") or (),
+                    "is_abstain": bool(x.get("is_abstain", False)),
+                    "empty_anchor_item": x.get("empty_anchor_item"),
+                }
+            )
         return {
             "input_ids": torch.tensor(b_ids, dtype=torch.long, device=device),
             "attention_mask": torch.tensor(b_mask, dtype=torch.long, device=device),
             "labels": torch.tensor(b_lbl, dtype=torch.long, device=device),
             "token_weights": torch.tensor(b_w, dtype=torch.float32, device=device),
+            "meta": b_meta,
         }
 
     def save_step_ckpt(ckpt_dir: Path, step: int, epoch: int) -> None:
@@ -2143,6 +3440,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             eff_accum = max(1, min(cfg.grad_accum_steps, num_microbatches - win_start_mb))
             batch = collate([tokenized[i] for i in order[start : start + cfg.batch_size]])
             token_weights = batch.pop("token_weights")
+            batch_meta = batch.pop("meta")
             # P1-2(b): Always omit `labels` from `model(...)` and compute selected-row FP32 CE
             # for ALL `sym_w` (including default `sym_w == 1.0`) so HF `ForCausalLMLoss` never
             # materializes a full-sequence `[B, T, 248320]` FP32 logits tensor on Blackwell.
@@ -2162,6 +3460,251 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                 batch["labels"],
                 token_weights=token_weights if sym_w > 1.0 else None,
             )
+            if any_aux_loss and batch_meta:
+                b_scale = 1.0 / float(max(1, len(batch_meta)))
+                for b_i, bm in enumerate(batch_meta):
+                    ans_s = bm["ans_start_idx"]
+                    if ans_s is None:
+                        continue
+                    row_logits = logits[b_i : b_i + 1]
+                    row_ids = bm["input_ids"]
+                    row_lbl = bm["labels"]
+                    is_abs_row = bool(bm["is_abstain"])
+                    g_words = int(bm["gold_body_words"])
+                    ans_txt_row = str(bm["answer_text"])
+                    pc_idx = bm["post_cite_tok_idx"]
+                    gold_t0 = int(row_ids[ans_s]) if ans_s < len(row_ids) else None
+                    pc_gold_t = int(row_ids[pc_idx]) if (pc_idx is not None and pc_idx < len(row_ids)) else None
+
+                    if hard_pos_brier_w > 0.0 and not is_abs_row:
+                        b_l, b_v, _ = compute_hybrid_anti_fa_brier_loss(
+                            row_logits,
+                            ans_s,
+                            is_abstain=False,
+                            refusal_token_ids=hybrid_refusal_ids,
+                            gold_first_token_id=gold_t0,
+                            post_cite_tok_idx=pc_idx,
+                            post_cite_refusal_token_ids=hybrid_post_cite_refusal_ids,
+                            post_cite_gold_token_id=pc_gold_t,
+                            post_cite_weight=hard_pos_brier_pc_w,
+                            torch_mod=torch,
+                        )
+                        if b_l is not None and b_v is not None and math.isfinite(b_v):
+                            loss = loss + (hard_pos_brier_w * b_scale) * b_l.to(loss.dtype)
+                            aux_counts["hard_pos_brier_applied"] += 1
+
+                    if hard_pos_anti_refusal_ul_w > 0.0 and not is_abs_row:
+                        ul_l, ul_v, _ = compute_hybrid_anti_refusal_ul_loss(
+                            row_logits,
+                            ans_s,
+                            refusal_token_ids=hybrid_refusal_ids,
+                            gold_first_token_id=gold_t0,
+                            post_cite_tok_idx=pc_idx,
+                            post_cite_refusal_token_ids=hybrid_post_cite_refusal_ids,
+                            post_cite_gold_token_id=pc_gold_t,
+                            post_cite_weight=hard_pos_brier_pc_w,
+                            torch_mod=torch,
+                        )
+                        if ul_l is not None and ul_v is not None and math.isfinite(ul_v):
+                            loss = loss + (hard_pos_anti_refusal_ul_w * b_scale) * ul_l.to(loss.dtype)
+                            aux_counts["hard_pos_anti_refusal_ul_applied"] += 1
+
+                    if abstain_brier_w > 0.0 and is_abs_row:
+                        a_l, a_v, _ = compute_hybrid_anti_fa_brier_loss(
+                            row_logits,
+                            ans_s,
+                            is_abstain=True,
+                            refusal_token_ids=hybrid_canon_abstain_ids,
+                            canonical_abstain_token_ids=hybrid_canon_abstain_ids,
+                            gold_first_token_id=gold_t0,
+                            torch_mod=torch,
+                        )
+                        if a_l is not None and a_v is not None and math.isfinite(a_v):
+                            loss = loss + (abstain_brier_w * b_scale) * a_l.to(loss.dtype)
+                            aux_counts["abstain_brier_applied"] += 1
+
+                    if abstain_tok2_w > 0.0 and is_abs_row:
+                        t2_l, t2_v, _ = compute_hybrid_abstain_token2_margin_loss(
+                            row_logits,
+                            ans_s,
+                            row_ids,
+                            answer_text=ans_txt_row,
+                            cannot_token_id=hybrid_tok2_cannot_id,
+                            do_token_id=hybrid_tok2_do_id,
+                            torch_mod=torch,
+                        )
+                        if t2_l is not None and t2_v is not None and math.isfinite(t2_v):
+                            loss = loss + (abstain_tok2_w * b_scale) * t2_l.to(loss.dtype)
+                            aux_counts["abstain_tok2_applied"] += 1
+
+                    if should_apply_hybrid_concise_onset(
+                        concise_prose_onset_weight=concise_onset_w,
+                        is_abstain=is_abs_row,
+                        source=bm["source"],
+                        gold_body_words=g_words,
+                        max_body_words=concise_onset_max_body_words,
+                        answer_text=ans_txt_row,
+                    ):
+                        onset_s = pc_idx if pc_idx is not None else ans_s
+                        on_l, on_v, _ = compute_hybrid_concise_onset_ce_loss(
+                            row_logits,
+                            row_ids,
+                            row_lbl,
+                            onset_s,
+                            eos_token_ids=hybrid_eos_ids,
+                            n_onset_tokens=2,
+                            torch_mod=torch,
+                        )
+                        if on_l is not None and on_v is not None and math.isfinite(on_v):
+                            loss = loss + (concise_onset_w * b_scale) * on_l.to(loss.dtype)
+                            aux_counts["concise_onset_applied"] += 1
+
+                    eos_pred = _find_final_eos_pred_pos(
+                        row_ids, row_lbl, ans_s, bm["ans_end_idx"], hybrid_eos_ids
+                    )
+                    if eos_pred is not None and should_apply_hybrid_concise_direct_eos(
+                        concise_prose_direct_eos_weight=concise_direct_eos_w,
+                        is_abstain=is_abs_row,
+                        source=bm["source"],
+                        gold_body_words=g_words,
+                        max_body_words=concise_direct_eos_max_body_words,
+                        answer_text=ans_txt_row,
+                        copied_symbols=bm["copied_symbols"],
+                    ):
+                        de_l, de_v = compute_hybrid_direct_eos_margin_loss(
+                            row_logits,
+                            eos_pred,
+                            hybrid_eos_ids,
+                            should_stop=True,
+                            gamma=concise_direct_eos_gamma,
+                            torch_mod=torch,
+                        )
+                        if de_l is not None and de_v is not None and math.isfinite(de_v):
+                            loss = loss + (concise_direct_eos_w * b_scale) * de_l.to(loss.dtype)
+                            aux_counts["concise_direct_eos_applied"] += 1
+
+                    if anti_bare_cite_eos_w > 0.0 and not is_abs_row and g_words >= 1:
+                        bc_l, bc_v, _ = compute_hybrid_anti_bare_cite_eos_loss(
+                            row_logits,
+                            hybrid_eos_ids,
+                            post_cite_tok_idx=pc_idx,
+                            cite_close_pred_positions=bm.get("cite_close_pred_positions") or None,
+                            input_ids=row_ids,
+                            labels=row_lbl,
+                            torch_mod=torch,
+                        )
+                        if bc_l is not None and bc_v is not None and math.isfinite(bc_v):
+                            loss = loss + (anti_bare_cite_eos_w * b_scale) * bc_l.to(loss.dtype)
+                            aux_counts["anti_bare_cite_eos_applied"] += 1
+
+                    if should_apply_hybrid_long_ans_anti_eos(
+                        long_ans_anti_eos_weight=long_ans_anti_eos_w,
+                        is_abstain=is_abs_row,
+                        gold_body_words=g_words,
+                        min_words=long_ans_anti_eos_min_words,
+                    ):
+                        # `#1237` P0-5: start interval at factual body `pc_idx` (never waste limited
+                        # sampled positions on leading `[mem:ID]` citation tokens!).
+                        body_start_p = pc_idx if pc_idx is not None else ans_s
+                        end_p = (
+                            eos_pred
+                            if eos_pred is not None
+                            else (int(bm["ans_end_idx"]) if bm["ans_end_idx"] is not None else body_start_p)
+                        )
+                        la_l, la_v = compute_hybrid_long_ans_anti_eos_loss(
+                            row_logits,
+                            body_start_p,
+                            end_p,
+                            row_lbl,
+                            hybrid_eos_ids,
+                            torch_mod=torch,
+                        )
+                        if la_l is not None and la_v is not None and math.isfinite(la_v):
+                            loss = loss + (long_ans_anti_eos_w * b_scale) * la_l.to(loss.dtype)
+                            aux_counts["long_ans_anti_eos_applied"] += 1
+            if base_kl_anchor_w > 0.0 and hasattr(model, "disable_adapter"):
+                abs_flags = [bool(bm.get("is_abstain", False)) for bm in batch_meta]
+                aux_counts["base_kl_anchor_skipped_abstain"] += sum(1 for f in abs_flags if f)
+                if empty_anchor_base_teacher:
+                    # `#1237` P0-3 + `#1239` Extra #1: True empty-memory KL(base(empty) || student(empty))
+                    # strictly on non-abstain rows!
+                    e_items = [
+                        bm["empty_anchor_item"]
+                        for bm in batch_meta
+                        if (not bool(bm.get("is_abstain", False))) and bm.get("empty_anchor_item") is not None
+                    ]
+                    if e_items:
+                        e_max_len = max(len(ei["input_ids"]) for ei in e_items)
+                        e_ids_t = torch.tensor(
+                            [ei["input_ids"] + [pad_id] * (e_max_len - len(ei["input_ids"])) for ei in e_items],
+                            dtype=torch.long,
+                            device=device,
+                        )
+                        e_mask_t = torch.tensor(
+                            [ei["attention_mask"] + [0] * (e_max_len - len(ei["attention_mask"])) for ei in e_items],
+                            dtype=torch.long,
+                            device=device,
+                        )
+                        e_lbl_t = torch.tensor(
+                            [ei["labels"] + [-100] * (e_max_len - len(ei["labels"])) for ei in e_items],
+                            dtype=torch.long,
+                            device=device,
+                        )
+                        if cfg.bf16 and device == "cuda":
+                            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                                e_student_logits = model(input_ids=e_ids_t, attention_mask=e_mask_t).logits
+                        else:
+                            e_student_logits = model(input_ids=e_ids_t, attention_mask=e_mask_t).logits
+                        model.eval()
+                        try:
+                            with torch.no_grad():
+                                with model.disable_adapter():
+                                    if cfg.bf16 and device == "cuda":
+                                        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                                            e_base_logits = model(
+                                                input_ids=e_ids_t, attention_mask=e_mask_t
+                                            ).logits
+                                    else:
+                                        e_base_logits = model(
+                                            input_ids=e_ids_t, attention_mask=e_mask_t
+                                        ).logits
+                        finally:
+                            model.train()
+                        bkl_l, bkl_v = compute_hybrid_base_kl_loss(
+                            e_student_logits, e_base_logits, e_lbl_t, temp=base_kl_temp, torch_mod=torch
+                        )
+                        del e_student_logits, e_base_logits
+                        if bkl_l is not None and bkl_v is not None and math.isfinite(bkl_v):
+                            loss = loss + base_kl_anchor_w * bkl_l.to(loss.dtype)
+                            aux_counts["base_kl_anchor_applied"] += 1
+                else:
+                    # Same-input frozen-base anchor with all `is_abstain=True` rows masked to `-100` (`#1239`).
+                    bkl_labels = mask_abstain_rows_for_base_kl(batch["labels"], abs_flags)
+                    if bool((bkl_labels[:, 1:] != -100).any()):
+                        model.eval()
+                        try:
+                            with torch.no_grad():
+                                with model.disable_adapter():
+                                    if cfg.bf16 and device == "cuda":
+                                        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                                            base_logits = model(
+                                                input_ids=batch["input_ids"],
+                                                attention_mask=batch["attention_mask"],
+                                            ).logits
+                                    else:
+                                        base_logits = model(
+                                            input_ids=batch["input_ids"],
+                                            attention_mask=batch["attention_mask"],
+                                        ).logits
+                        finally:
+                            model.train()
+                        bkl_l, bkl_v = compute_hybrid_base_kl_loss(
+                            logits, base_logits, bkl_labels, temp=base_kl_temp, torch_mod=torch
+                        )
+                        del base_logits
+                        if bkl_l is not None and bkl_v is not None and math.isfinite(bkl_v):
+                            loss = loss + base_kl_anchor_w * bkl_l.to(loss.dtype)
+                            aux_counts["base_kl_anchor_applied"] += 1
             if loss is None or not torch.isfinite(loss):
                 raise RuntimeError(f"Non-finite SFT loss at step {global_step}: {loss}")
             (loss / eff_accum).backward()
@@ -2393,6 +3936,26 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         "steps": global_step,
         "final_loss": losses[-1] if losses else None,
         "dpo_metrics": dpo_metrics,
+        "aux_loss_config": {
+            "hard_pos_brier_weight": hard_pos_brier_w,
+            "hard_pos_brier_post_cite_weight": hard_pos_brier_pc_w,
+            "hard_pos_anti_refusal_ul_weight": hard_pos_anti_refusal_ul_w,
+            "abstain_brier_weight": abstain_brier_w,
+            "abstain_token2_margin_weight": abstain_tok2_w,
+            "concise_prose_onset_weight": concise_onset_w,
+            "concise_prose_direct_eos_weight": concise_direct_eos_w,
+            "concise_prose_direct_eos_gamma": concise_direct_eos_gamma,
+            "concise_prose_onset_max_body_words": concise_onset_max_body_words,
+            "concise_prose_direct_eos_max_body_words": concise_direct_eos_max_body_words,
+            "long_ans_anti_eos_weight": long_ans_anti_eos_w,
+            "long_ans_anti_eos_min_words": long_ans_anti_eos_min_words,
+            "anti_bare_cite_eos_weight": anti_bare_cite_eos_w,
+            "base_kl_anchor_weight": base_kl_anchor_w,
+            "base_kl_temp": base_kl_temp,
+            "empty_anchor_base_teacher": empty_anchor_base_teacher,
+            "require_system_prompt": bool(getattr(args, "require_system_prompt", False)),
+        },
+        "aux_loss_counts": aux_counts,
         "masking_stats": asdict(agg_stats),
         "init_adapter": str(init_adapter) if init_adapter is not None else None,
         "init_adapter_sha256": init_adapter_sha256,
@@ -2476,6 +4039,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--merge-lora", action="store_true", help="Merge LoRA weights after training")
     p.add_argument("--gguf-quant", type=str, default="Q4_K_M")
     p.add_argument("--symbol-loss-weight", type=float, default=1.0, help="Exact-copy symbol token loss multiplier during SFT (e.g. 2.5 for v3)")
+    p.add_argument("--hard-pos-brier-weight", type=float, default=0.0, help="Batch 10 (#1187/#1210): opt-in anti-FA hard-positive Brier loss (normalized weighted average in [0,1] across answer onset & optional post-[mem:ID] onset; default 0.0)")
+    p.add_argument("--hard-pos-brier-post-cite-weight", type=float, default=0.5, help="Batch 10 (#1209/#1210): relative weight of post-[mem:ID] body onset inside normalized y=0 Brier & anti-refusal UL (default 0.5; pass 0.0 for pos0-only)")
+    p.add_argument("--hard-pos-anti-refusal-ul-weight", type=float, default=0.0, help="Batch 10 (#1190): opt-in T1 anti-refusal unlikelihood penalizing refusal-onset tokens on answerable rows (e.g. 0.15 for Cascade 3; default 0.0)")
+    p.add_argument("--abstain-brier-weight", type=float, default=0.0, help="Batch 10 (#1187/#1210): opt-in true-abstain Brier loss (p_abstain_canonical - 1)^2 on abstain=True rows to hold locked_120 abs >= 0.90 (on <=4%% abstain mixes, set >= 6-8x --hard-pos-brier-weight; default 0.0)")
+    p.add_argument("--abstain-token2-margin-weight", type=float, default=0.0, help="Batch 10 (#1187): opt-in 2nd-token canonical abstention margin softplus(1.0 - (z_cannot - z_do)) on abstain rows starting with 'I cannot' (default 0.0)")
+    p.add_argument("--concise-prose-onset-weight", type=float, default=0.0, help="Batch 10 (#1187): opt-in extra CE on first 2 factual body tokens strictly on CONCISE_PROSE_LOSS_SOURCES (skips pure-numeral/bracket bodies; default 0.0)")
+    p.add_argument("--concise-prose-direct-eos-weight", type=float, default=0.0, help="Batch 10 (#1187): opt-in direct stop-vs-continue EOS margin strictly on CONCISE_PROSE_LOSS_SOURCES (skips compound/multi-symbol bodies; default 0.0)")
+    p.add_argument("--concise-prose-direct-eos-gamma", type=float, default=1.0, help="Batch 10 (#1187): target margin gamma for --concise-prose-direct-eos-weight (default 1.0)")
+    p.add_argument("--concise-prose-onset-max-body-words", type=int, default=None, help="Batch 10 (#1237 P0-4): max post-citation body words eligible for concise prose onset CE (default 4; falls back to --concise-prose-max-body-words if unset)")
+    p.add_argument("--concise-prose-direct-eos-max-body-words", type=int, default=None, help="Batch 10 (#1237 P0-4): max post-citation body words eligible for concise prose direct-EOS margin (default 8; falls back to --concise-prose-max-body-words if unset)")
+    p.add_argument("--concise-prose-max-body-words", type=int, default=None, help="Batch 10 (#1187/#1237): legacy fallback alias for --concise-prose-onset-max-body-words and --concise-prose-direct-eos-max-body-words when those flags are omitted")
+    p.add_argument("--long-ans-anti-eos-weight", type=float, default=0.0, help="Batch 10 (#1187): opt-in interior EOS unlikelihood protecting longer non-abstain answers >= --long-ans-anti-eos-min-words (default 0.0)")
+    p.add_argument("--long-ans-anti-eos-min-words", type=int, default=9, help="Batch 10 (#1187): minimum post-citation body words eligible for --long-ans-anti-eos-weight (default 9)")
+    p.add_argument("--anti-bare-cite-eos-weight", type=float, default=0.0, help="Batch 10 (#1215/#1216): opt-in unlikelihood suppressing EOS immediately after leading [mem:ID] citations when answer body follows (e.g. 0.35 for Cascade 3 C1C_clean; default 0.0)")
+    p.add_argument("--base-kl-anchor-weight", type=float, default=0.0, help="Batch 10 (#1190): opt-in selected-row FP32 KL(base||student) anchor via disable_adapter() on non-abstain rows protecting general capability on Qwen4/Cascade 3 (default 0.0)")
+    p.add_argument("--base-kl-temp", type=float, default=1.0, help="Batch 10 (#1190): temperature for --base-kl-anchor-weight (default 1.0)")
+    p.add_argument("--empty-anchor-base-teacher", action="store_true", default=False, help="Batch 10 (#1190/#1237 P0-3): evaluate --base-kl-anchor-weight on memory-stripped (empty-memory) prompts against frozen base via disable_adapter() (requires --base-kl-anchor-weight > 0)")
+    p.add_argument("--require-system-prompt", action="store_true", default=False, help="Batch 10 (#1175/#1187): fail closed if --family-contract is missing or has empty/null system_prompt (default False; warns loudly otherwise)")
     p.add_argument("--dpo-data", type=str, default=None, help="Optional RPO/DPO preference JSONL for post-SFT alignment")
     p.add_argument("--dpo-ref-mode", choices=["frozen_sft", "disable_adapter"], default="frozen_sft", help="Reference policy for post-SFT RPO/DPO")
     p.add_argument("--rpo-alpha", type=float, default=0.1, help="SFT NLL anchor weight added to DPO loss (RPO)")

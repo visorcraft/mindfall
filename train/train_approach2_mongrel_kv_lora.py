@@ -172,10 +172,15 @@ def _leading_cite_close_token_pos(
     answer_text: str,
     ans_offsets: Sequence[Tuple[int, int]],
 ) -> Optional[int]:
-    """Return the token index of the end of a leading `[mem:ID]` citation when substantial answer text follows."""
+    """Return the token index of the end of leading `[mem:ID]` citation(s) (including conjunction-
+    or comma-separated multi-citations like `[mem:1] and [mem:5]`) when substantial answer text follows."""
     if not answer_text or not ans_offsets:
         return None
-    m = re.match(r"^\s*\[mem:\d+\]", answer_text)
+    m = re.match(
+        r"^\s*\[mem:\d+\](?:(?:\s*(?:,\s*and\b|,|&|\band\b)\s*|\s+)\[mem:\d+\])*",
+        answer_text,
+        re.IGNORECASE,
+    )
     if not m:
         return None
     tail = answer_text[m.end() :].strip()
@@ -757,9 +762,12 @@ def build_stratified_nearmiss_prose_qa_pool(
     *,
     rng: Optional[random.Random] = None,
 ) -> List[Dict[str, Any]]:
-    """Interleave `--nearmiss-prose-qa-jsonl` rows round-robin across source buckets
-    (`squad2_prose_qa`, `nearmiss_abs_twin`, `nearmiss_pos_twin`, `squad2_nearmiss_abs`, ...)
-    so every short-run step sees balanced short-entity prose-QA + high-overlap near-miss abstentions.
+    """Proportional deficit-weighted stratification across source buckets (`#1237` P1 fix).
+
+    Preserves EVERY source bucket's exact file-level frequency across EVERY prefix of the
+    emitted pool (within +/-1 row per bucket via exact integer Bresenham deficit scheduling),
+    preventing rare abstain buckets from being 10x oversampled in early steps while reducing to
+    exact 1:1 round-robin (in `preferred_order`) whenever buckets have equal size!
     """
     if not rows:
         return []
@@ -769,6 +777,8 @@ def build_stratified_nearmiss_prose_qa_pool(
         src = str(item.get("source") or "nearmiss_prose_qa").strip() or "nearmiss_prose_qa"
         by_src.setdefault(src, []).append(dict(item))
     preferred_order = (
+        "commercial_multisession_dialogue_qa",
+        "commercial_multisession_dialogue_abs",
         "commercial_bridge2hop_prose_qa",
         "bridge2hop_prose_qa",
         "commercial_concise_prose_qa",
@@ -784,19 +794,25 @@ def build_stratified_nearmiss_prose_qa_pool(
             keys.append(k)
     for k in keys:
         r.shuffle(by_src[k])
-    out: List[Dict[str, Any]] = []
+    total = len(rows)
+    sizes = {k: len(by_src[k]) for k in keys}
     cursors = {k: 0 for k in keys}
-    while len(out) < len(rows):
-        prog = False
+    out: List[Dict[str, Any]] = []
+    for step in range(total):
+        best_k: Optional[str] = None
+        best_def: Optional[int] = None
+        step1 = step + 1
         for k in keys:
-            lst = by_src[k]
-            c = cursors[k]
-            if c < len(lst):
-                out.append(lst[c])
-                cursors[k] = c + 1
-                prog = True
-        if not prog:
+            if cursors[k] >= sizes[k]:
+                continue
+            deficit = step1 * sizes[k] - cursors[k] * total
+            if best_def is None or deficit > best_def:
+                best_def = deficit
+                best_k = k
+        if best_k is None:
             break
+        out.append(by_src[best_k][cursors[best_k]])
+        cursors[best_k] += 1
     return out
 
 
@@ -1932,6 +1948,7 @@ def validate_p10b_distill_args(
     w20_multihop_interaction_tau: float = 0.5,
     w20_multihop_interaction_prob: float = 1.0,
     w20_abstention_brier_weight: float = 0.0,
+    w20_abstention_brier_ins_weight: float = 1.0,
     w20_brier_post_cite_weight: float = 0.0,
     w20_v_hidden_kd_weight: float = 0.0,
     privileged_clean_support_kl_weight: float = 0.0,
@@ -1986,6 +2003,10 @@ def validate_p10b_distill_args(
     if not math.isfinite(w20_abstention_brier_weight) or w20_abstention_brier_weight < 0.0:
         raise ValueError(
             f"--w20-abstention-brier-weight must be finite >= 0 (got {w20_abstention_brier_weight!r})"
+        )
+    if not math.isfinite(w20_abstention_brier_ins_weight) or w20_abstention_brier_ins_weight <= 0.0:
+        raise ValueError(
+            f"--w20-abstention-brier-ins-weight must be finite > 0 (got {w20_abstention_brier_ins_weight!r})"
         )
     if not math.isfinite(w20_brier_post_cite_weight) or w20_brier_post_cite_weight < 0.0:
         raise ValueError(
@@ -2557,12 +2578,21 @@ def extract_multihop_bridge_doc_pair(
     answer: str,
     *,
     bridge_doc_ids: Optional[Sequence[str]] = None,
+    keep_distractors: bool = False,
 ) -> Optional[Tuple[str, str, str, Tuple[str, str]]]:
     """Extract `(doc_ab, doc_a, doc_b, (id_a, id_b))` for a 2-doc bridge example.
 
     Prefers explicit `bridge_doc_ids` (2 distinct IDs present in `doc_txt`), else takes the
     first 2 distinct `[mem:ID]` citations in `answer` that both exist in `doc_txt`. Preserves
-    the original `<mem_result>...</mem_result>` wrapping and relative order of A and B in `doc_ab`.
+    the original `<mem_result>...</mem_result>` wrapping and relative block order.
+
+    When `keep_distractors=True` (Batch 10 `#1212`/`#1216` P0 fix), performs true single-doc
+    deletion preserving all same-domain distractor blocks in original order:
+    - `doc_ab`: all blocks (both bridge docs `id_a`, `id_b` + distractors)
+    - `doc_a`:  all blocks EXCEPT `id_b`
+    - `doc_b`:  all blocks EXCEPT `id_a`
+    so removing the bridge doc leaves `id_b` mixed among same-domain distractors rather than
+    a trivially copyable 1-doc prompt.
     """
     blocks = _split_mem_result_blocks(doc_txt)
     if len(blocks) < 2:
@@ -2596,7 +2626,6 @@ def extract_multihop_bridge_doc_pair(
         return None
 
     id_a, id_b = pair[0], pair[1]
-    ab_ids = [mid for mid in order_ids if mid in (id_a, id_b)]
     use_xml = "<mem_result" in (doc_txt or "").lower()
 
     def _wrap(blks: Sequence[str]) -> str:
@@ -2605,9 +2634,15 @@ def extract_multihop_bridge_doc_pair(
             return f"<mem_result>\n{body}\n</mem_result>"
         return body
 
-    doc_ab = _wrap([by_id[mid] for mid in ab_ids])
-    doc_a = _wrap([by_id[id_a]])
-    doc_b = _wrap([by_id[id_b]])
+    if keep_distractors:
+        doc_ab = _wrap([by_id[mid] for mid in order_ids])
+        doc_a = _wrap([by_id[mid] for mid in order_ids if mid != id_b])
+        doc_b = _wrap([by_id[mid] for mid in order_ids if mid != id_a])
+    else:
+        ab_ids = [mid for mid in order_ids if mid in (id_a, id_b)]
+        doc_ab = _wrap([by_id[mid] for mid in ab_ids])
+        doc_a = _wrap([by_id[id_a]])
+        doc_b = _wrap([by_id[id_b]])
     return doc_ab, doc_a, doc_b, (id_a, id_b)
 
 
@@ -2616,14 +2651,31 @@ def _mean_answer_logprob_from_logits(
     logits: Any,
     qa_ids: Sequence[int],
     q_len: int,
+    *,
+    ans_token_offset: int = 0,
+    exclude_trailing_eos_ids: Sequence[int] = (),
 ) -> Tuple[Any, int]:
-    """Length-normalized gold answer log-probability `mean_t log P(y_t | cond, Q, y_{<t})`."""
+    """Length-normalized gold answer (or answer-body) log-probability
+    `mean_t log P(y_t | cond, Q, y_{<t})`.
+
+    When `ans_token_offset > 0` (e.g. skipping leading `[mem:ID]` citations) and/or
+    `exclude_trailing_eos_ids` is provided, restricts scoring strictly to answer-body tokens
+    (`#1209`/`#1212`/`#1213`/`#1216`).
+    """
+    off = int(ans_token_offset)
+    if off < 0:
+        raise ValueError(f"ans_token_offset must be >= 0 (got {ans_token_offset!r})")
     seq_len = int(logits.shape[1])
-    ans_start = max(0, int(q_len) - 1)
+    ans_start = max(0, int(q_len) - 1 + off)
     ans_end = min(len(qa_ids) - 1, seq_len)
+    if exclude_trailing_eos_ids:
+        eos_set = {int(e) for e in exclude_trailing_eos_ids if isinstance(e, int) and e >= 0}
+        while ans_end > ans_start and int(qa_ids[ans_end]) in eos_set:
+            ans_end -= 1
     if ans_end <= ans_start:
         raise ValueError(
-            f"Empty answer token span for log-prob calculation (q_len={q_len}, qa_len={len(qa_ids)}, seq_len={seq_len})"
+            f"Empty answer token span for log-prob calculation "
+            f"(q_len={q_len}, ans_token_offset={off}, qa_len={len(qa_ids)}, seq_len={seq_len})"
         )
     dev = logits.device
     tgt = torch_mod.tensor(
@@ -2643,9 +2695,9 @@ def compute_w20_multihop_interaction_margin_loss(
     logits_ab: Any,
     logits_a: Any,
     logits_b: Any,
-    logits_empty: Any,
-    qa_ids_ab: Sequence[int],
-    q_len_ab: int,
+    logits_empty: Any = None,
+    qa_ids_ab: Sequence[int] = (),
+    q_len_ab: int = 0,
     *,
     qa_ids_a: Optional[Sequence[int]] = None,
     q_len_a: Optional[int] = None,
@@ -2654,55 +2706,96 @@ def compute_w20_multihop_interaction_margin_loss(
     qa_ids_empty: Optional[Sequence[int]] = None,
     q_len_empty: Optional[int] = None,
     tau: float = 0.5,
-    detach_empty: bool = False,
+    detach_empty: bool = True,
+    ans_token_offset: int = 0,
+    eos_token_ids: Sequence[int] = (),
+    single_doc_sufficient_thresh: float = -0.2,
+    feasible_tau_frac: float = 0.5,
 ) -> Tuple[Any, float, Dict[str, float]]:
-    """Pure-Weights Lever #4 (`#557` Idea 4): Deletion-Based Multi-Hop Interaction Margin.
+    """Pure-Weights Lever #4 (`#1209`/`#1212`/`#1213`/`#1216`/`#1237` P0 fix): Feasible
+    Stop-Grad Deletion Margin over answer-body tokens ONLY.
 
-    Computes the super-additive 2-doc bridge interaction effect over length-normalized
-    answer log-probabilities:
-        I_AB = l(A, B) - l(A) - l(B) + l(empty)
-        L_interaction = relu(tau - I_AB)
+    Computes `b = max(l_body(A).detach(), l_body(B).detach())`. Because `l_body(A, B) <= 0`,
+    `margin = l_body(A, B) - b <= -b`, so a fixed `tau` is infeasible whenever `b > -tau`:
+    - Skips rows where `b > single_doc_sufficient_thresh` (default `-0.2`, i.e., a single doc
+      is already `>82%` confident -> not genuinely multi-hop; returns 0 loss with zero grad).
+    - Caps target margin to the strictly feasible `tau_eff = min(tau, feasible_tau_frac * (-b))`
+      (`min(tau, 0.5 * (-b))`), and computes `loss = relu(tau_eff - (l_body(A, B) - b))`.
+
+    Drops `empty` completely and detaches `l_body(A)` / `l_body(B)` so gradients flow ONLY
+    upward into `l_body(A, B)`.
     """
+    _ = (logits_empty, qa_ids_empty, q_len_empty, detach_empty)
     tau_f = float(tau)
     if not math.isfinite(tau_f) or tau_f < 0.0:
         raise ValueError(f"tau must be finite >= 0 (got {tau!r})")
+    suff_th = float(single_doc_sufficient_thresh)
+    feas_frac = float(feasible_tau_frac)
+    if not math.isfinite(feas_frac) or not (0.0 < feas_frac <= 1.0):
+        raise ValueError(f"feasible_tau_frac must be in (0, 1] (got {feasible_tau_frac!r})")
 
-    l_ab, n_ab = _mean_answer_logprob_from_logits(torch_mod, logits_ab, qa_ids_ab, q_len_ab)
+    l_ab, n_ab = _mean_answer_logprob_from_logits(
+        torch_mod,
+        logits_ab,
+        qa_ids_ab,
+        q_len_ab,
+        ans_token_offset=ans_token_offset,
+        exclude_trailing_eos_ids=eos_token_ids,
+    )
     l_a, n_a = _mean_answer_logprob_from_logits(
         torch_mod,
         logits_a,
         qa_ids_ab if qa_ids_a is None else qa_ids_a,
         q_len_ab if q_len_a is None else int(q_len_a),
+        ans_token_offset=ans_token_offset,
+        exclude_trailing_eos_ids=eos_token_ids,
     )
     l_b, n_b = _mean_answer_logprob_from_logits(
         torch_mod,
         logits_b,
         qa_ids_ab if qa_ids_b is None else qa_ids_b,
         q_len_ab if q_len_b is None else int(q_len_b),
+        ans_token_offset=ans_token_offset,
+        exclude_trailing_eos_ids=eos_token_ids,
     )
-    l_empty, n_e = _mean_answer_logprob_from_logits(
-        torch_mod,
-        logits_empty,
-        qa_ids_ab if qa_ids_empty is None else qa_ids_empty,
-        q_len_ab if q_len_empty is None else int(q_len_empty),
-    )
-    if not (n_ab == n_a == n_b == n_e):
+    if not (n_ab == n_a == n_b):
         raise ValueError(
-            f"Answer token length mismatch across 4 interaction conditions: "
-            f"ab={n_ab}, a={n_a}, b={n_b}, empty={n_e}"
+            f"Answer-body token length mismatch across 3 deletion conditions: "
+            f"ab={n_ab}, a={n_a}, b={n_b}"
         )
 
-    l_empty_eff = l_empty.detach() if detach_empty else l_empty
-    interaction = l_ab - l_a - l_b + l_empty_eff
-    loss = torch_mod.nn.functional.relu(tau_f - interaction)
+    l_max_single_det = torch_mod.maximum(l_a.detach(), l_b.detach())
+    b_val = float(l_max_single_det.item())
+    interaction = l_ab - l_max_single_det
+    i_val = float(interaction.detach().item())
+    if math.isfinite(b_val) and b_val > suff_th:
+        zero_loss = l_ab.detach() * 0.0
+        return zero_loss, 0.0, {
+            "l_ab": float(l_ab.detach().item()),
+            "l_a": float(l_a.detach().item()),
+            "l_b": float(l_b.detach().item()),
+            "l_max_single": b_val,
+            "l_empty": 0.0,
+            "tau_eff": 0.0,
+            "interaction_i_ab": i_val,
+            "active_fraction": 0.0,
+            "skipped_sufficient_single_doc": 1.0,
+            "n_answer_tokens": float(n_ab),
+        }
+
+    tau_eff = min(tau_f, max(0.0, feas_frac * (-b_val))) if math.isfinite(b_val) else tau_f
+    loss = torch_mod.nn.functional.relu(tau_eff - interaction)
     loss_f = float(loss.detach().item())
     stats = {
         "l_ab": float(l_ab.detach().item()),
         "l_a": float(l_a.detach().item()),
         "l_b": float(l_b.detach().item()),
-        "l_empty": float(l_empty.detach().item()),
-        "interaction_i_ab": float(interaction.detach().item()),
+        "l_max_single": b_val,
+        "l_empty": 0.0,
+        "tau_eff": float(tau_eff),
+        "interaction_i_ab": i_val,
         "active_fraction": 1.0 if loss_f > 0.0 else 0.0,
+        "skipped_sufficient_single_doc": 0.0,
         "n_answer_tokens": float(n_ab),
     }
     return loss, loss_f, stats
@@ -2737,41 +2830,42 @@ def run_w20_multihop_interaction_step(
     doc_ids_a: Optional[Sequence[int]] = None,
     doc_ids_b: Optional[Sequence[int]] = None,
     replay_vjp_fn: Optional[Callable[..., int]] = None,
+    ans_token_offset: int = 0,
+    eos_token_ids: Sequence[int] = (),
+    single_doc_sufficient_thresh: float = -0.2,
+    feasible_tau_frac: float = 0.5,
 ) -> Tuple[Optional[float], Dict[str, float]]:
-    """P1-1-immune 4-condition Lever #4 execution via exact per-condition chain-rule backward.
+    """P1-1-immune Lever #4 feasible stop-grad deletion margin execution (`#1212`/`#1216`/`#1237`).
 
-    Evaluates `I_AB = l(A,B) - l(A) - l(B) + l(empty)` first under `torch.no_grad()` while
-    capturing exact per-condition RNG states (so dropout masks match bit-for-bit). When
-    `I_AB < tau`, runs each active condition's forward + immediate `.backward()` while
-    `controller` holds ONLY that condition's exact KV — producing exact gradients even under
-    `gradient_checkpointing=True` with unequal KV lengths across `(AB, A, B, empty)` and
-    holding only 1 forward graph in VRAM at a time.
-
-    When `two_pass_doc_vjp=True` (`grok` #2 + `kimi` #4), enables `requires_kv_grad=True` on
-    each active document condition `(AB, A, B)` (preserving `detach_empty=True` and RNG parity)
-    and immediately replays `replay_doc_kv_vjp` so `k_proj`/`v_proj` and layers `0..max(scope)`
-    receive exact multi-hop doc-writer gradients.
+    Evaluates `margin = l_body(A, B) - max(l_body(A), l_body(B))` over answer-body tokens ONLY
+    under `torch.no_grad()` (dropping `empty` completely). Skips rows where a single doc is
+    already sufficient (`max(l_a, l_b) > single_doc_sufficient_thresh`, default `-0.2`), and
+    caps the target margin to the feasible `tau_eff = min(tau, feasible_tau_frac * (-b))`.
+    When `margin < tau_eff`, runs forward + `.backward()` ONLY on `"ab"` with coeff `-w_f`.
     """
+    _ = (detach_empty, qa_ids_empty, q_len_empty, doc_ids_a, doc_ids_b)
     w_f = float(weight)
     tau_f = float(tau)
+    suff_th = float(single_doc_sufficient_thresh)
+    feas_frac = float(feasible_tau_frac)
     if not math.isfinite(w_f) or w_f < 0.0:
         raise ValueError(f"weight must be finite >= 0 (got {weight!r})")
     if not math.isfinite(tau_f) or tau_f < 0.0:
         raise ValueError(f"tau must be finite >= 0 (got {tau!r})")
+    if not math.isfinite(feas_frac) or not (0.0 < feas_frac <= 1.0):
+        raise ValueError(f"feasible_tau_frac must be in (0, 1] (got {feasible_tau_frac!r})")
     if w_f == 0.0:
-        return 0.0, {"interaction_i_ab": 0.0, "active_fraction": 0.0}
-    if two_pass_doc_vjp and (not doc_ids_ab or not doc_ids_a or not doc_ids_b):
+        return 0.0, {"interaction_i_ab": 0.0, "active_fraction": 0.0, "skipped_sufficient_single_doc": 0.0}
+    if two_pass_doc_vjp and not doc_ids_ab:
         raise ValueError(
             "run_w20_multihop_interaction_step(two_pass_doc_vjp=True) requires non-empty "
-            "doc_ids_ab, doc_ids_a, and doc_ids_b"
+            "doc_ids_ab"
         )
 
     a_qa = list(qa_ids) if qa_ids_a is None else list(qa_ids_a)
     a_qlen = int(q_len) if q_len_a is None else int(q_len_a)
     b_qa = list(qa_ids) if qa_ids_b is None else list(qa_ids_b)
     b_qlen = int(q_len) if q_len_b is None else int(q_len_b)
-    e_qa = list(qa_ids) if qa_ids_empty is None else list(qa_ids_empty)
-    e_qlen = int(q_len) if q_len_empty is None else int(q_len_empty)
 
     def _capture_rng() -> Tuple[Any, Optional[Any]]:
         cpu_st = torch_mod.get_rng_state()
@@ -2786,7 +2880,7 @@ def run_w20_multihop_interaction_step(
             torch_mod.cuda.set_rng_state(st[1], device)
 
     def _forward_logp(
-        kv_pages: Optional[Dict[int, Tuple[Any, Any]]],
+        kv_pages: Dict[int, Tuple[Any, Any]],
         d_len_c: int,
         c_qa: Sequence[int],
         c_qlen: int,
@@ -2794,28 +2888,32 @@ def run_w20_multihop_interaction_step(
         requires_kv_grad: bool = False,
     ) -> Tuple[Any, int]:
         inp = torch_mod.tensor([list(c_qa)], dtype=torch_mod.long, device=device)
-        if kv_pages is not None:
-            controller.set_concat_kv(
-                kv_pages,
-                scope_layers,
-                target_device=device,
-                requires_kv_grad=bool(requires_kv_grad),
-            )
-            pos = torch_mod.arange(
-                int(d_len_c), int(d_len_c) + len(c_qa), dtype=torch_mod.long, device=device
-            ).unsqueeze(0)
-            cp = torch_mod.arange(0, len(c_qa), dtype=torch_mod.long, device=device)
-            out = model(input_ids=inp, position_ids=pos, cache_position=cp, use_cache=False)
-        else:
-            controller.set_off()
-            out = model(input_ids=inp, use_cache=False)
-        return _mean_answer_logprob_from_logits(torch_mod, out.logits, c_qa, c_qlen)
+        controller.set_concat_kv(
+            kv_pages,
+            scope_layers,
+            target_device=device,
+            requires_kv_grad=bool(requires_kv_grad),
+        )
+        pos = torch_mod.arange(
+            int(d_len_c), int(d_len_c) + len(c_qa), dtype=torch_mod.long, device=device
+        ).unsqueeze(0)
+        cp = torch_mod.arange(0, len(c_qa), dtype=torch_mod.long, device=device)
+        out = model(input_ids=inp, position_ids=pos, cache_position=cp, use_cache=False)
+        return _mean_answer_logprob_from_logits(
+            torch_mod,
+            out.logits,
+            c_qa,
+            c_qlen,
+            ans_token_offset=ans_token_offset,
+            exclude_trailing_eos_ids=eos_token_ids,
+        )
 
+    # Stop-grad deletion margin: ONLY "ab" receives backward gradient (-w_f); "a" and "b" are
+    # evaluated strictly under torch.no_grad() (coeff 0.0) so single-doc recall is never pushed down.
     conds = [
         ("ab", kv_ab, int(d_len_ab), list(qa_ids), int(q_len), -w_f, doc_ids_ab),
-        ("a", kv_a, int(d_len_a), a_qa, a_qlen, +w_f, doc_ids_a),
-        ("b", kv_b, int(d_len_b), b_qa, b_qlen, +w_f, doc_ids_b),
-        ("empty", None, 0, e_qa, e_qlen, 0.0 if detach_empty else -w_f, None),
+        ("a", kv_a, int(d_len_a), a_qa, a_qlen, 0.0, None),
+        ("b", kv_b, int(d_len_b), b_qa, b_qlen, 0.0, None),
     ]
 
     rng_states: Dict[str, Tuple[Any, Optional[Any]]] = {}
@@ -2830,33 +2928,58 @@ def run_w20_multihop_interaction_step(
                 n_toks[cname] = int(n_t)
 
         if len(set(n_toks.values())) != 1:
-            raise ValueError(f"Answer token length mismatch across 4 interaction conditions: {n_toks}")
+            raise ValueError(f"Answer-body token length mismatch across 3 deletion conditions: {n_toks}")
 
-        # P1-07: Validate finiteness BEFORE `max(0.0, tau_f - i_ab)` so NaN cannot become 0.0!
+        # P1-07: Validate finiteness BEFORE `max(0.0, tau_eff - i_ab)` so NaN cannot become 0.0!
         all_finite_vals = all(math.isfinite(v) for v in vals.values())
-        i_ab = (vals["ab"] - vals["a"] - vals["b"] + vals["empty"]) if all_finite_vals else float("nan")
+        l_max_single = max(vals["a"], vals["b"]) if all_finite_vals else float("nan")
+        i_ab = (vals["ab"] - l_max_single) if all_finite_vals else float("nan")
         if not (all_finite_vals and math.isfinite(i_ab)):
             return None, {
                 "l_ab": vals["ab"],
                 "l_a": vals["a"],
                 "l_b": vals["b"],
-                "l_empty": vals["empty"],
+                "l_max_single": l_max_single,
+                "l_empty": 0.0,
+                "tau_eff": 0.0,
                 "interaction_i_ab": i_ab,
                 "active_fraction": 0.0,
+                "skipped_sufficient_single_doc": 0.0,
                 "nonfinite_skipped": 1.0,
                 "n_answer_tokens": float(n_toks["ab"]),
                 "vjp_replayed_conditions": 0.0,
                 "vjp_replayed_layers": 0.0,
             }
 
-        hinge_val = max(0.0, tau_f - i_ab)
+        if l_max_single > suff_th:
+            return 0.0, {
+                "l_ab": vals["ab"],
+                "l_a": vals["a"],
+                "l_b": vals["b"],
+                "l_max_single": l_max_single,
+                "l_empty": 0.0,
+                "tau_eff": 0.0,
+                "interaction_i_ab": i_ab,
+                "active_fraction": 0.0,
+                "skipped_sufficient_single_doc": 1.0,
+                "nonfinite_skipped": 0.0,
+                "n_answer_tokens": float(n_toks["ab"]),
+                "vjp_replayed_conditions": 0.0,
+                "vjp_replayed_layers": 0.0,
+            }
+
+        tau_eff = min(tau_f, max(0.0, feas_frac * (-l_max_single)))
+        hinge_val = max(0.0, tau_eff - i_ab)
         stats = {
             "l_ab": vals["ab"],
             "l_a": vals["a"],
             "l_b": vals["b"],
-            "l_empty": vals["empty"],
+            "l_max_single": l_max_single,
+            "l_empty": 0.0,
+            "tau_eff": float(tau_eff),
             "interaction_i_ab": i_ab,
             "active_fraction": 1.0 if hinge_val > 0.0 else 0.0,
+            "skipped_sufficient_single_doc": 0.0,
             "nonfinite_skipped": 0.0,
             "n_answer_tokens": float(n_toks["ab"]),
             "vjp_replayed_conditions": 0.0,
@@ -3197,19 +3320,27 @@ def _find_anchored_leading_cite_close_token_pos(
 
     Returns `None` when `answer_text` does not begin with a valid `[mem:ID]` citation
     (e.g. trailing citation `"Oslo [mem:20]"`), and skips past ALL contiguous leading
-    citations (e.g. `"[mem:10] [mem:20] Oslo"` returns the closing `]` of `[mem:20]`).
+    citations including conjunction/comma-separated chains (`"[mem:10] [mem:20] Oslo"`,
+    `"[mem:10] and [mem:20] Paris"`, `"[mem:10], [mem:20] Oslo"`, `"[mem:10] & [mem:20] Paris"`).
     """
     if not answer_text or not ans_offsets or not valid_chunk_ids:
         return None
     valid_set = {str(c) for c in valid_chunk_ids}
     pos_char = 0
     last_close_char = -1
+    first = True
     while pos_char < len(answer_text):
-        m_lead = re.match(r"\s*\[mem:(\d+)\]", answer_text[pos_char:])
+        pat = (
+            r"\s*\[mem:(\d+)\]"
+            if first
+            else r"(?:\s*(?:,\s*and\b|,|&|\band\b)\s*|\s+)\[mem:(\d+)\]"
+        )
+        m_lead = re.match(pat, answer_text[pos_char:], re.IGNORECASE)
         if m_lead is None or m_lead.group(1) not in valid_set:
             break
         last_close_char = pos_char + m_lead.end() - 1
         pos_char += m_lead.end()
+        first = False
     if last_close_char < 0:
         return None
     for tok_i, (st, en) in enumerate(ans_offsets):
@@ -3220,7 +3351,10 @@ def _find_anchored_leading_cite_close_token_pos(
     return None
 
 
-_LEADING_MEM_CITES_STRIP_RE = re.compile(r"^(?:\s*\[mem:\d+\])+\s*")
+_LEADING_MEM_CITES_STRIP_RE = re.compile(
+    r"^\s*\[mem:\d+\](?:(?:\s*(?:,\s*and\b|,|&|\band\b)\s*|\s+)\[mem:\d+\])*\s*",
+    re.IGNORECASE,
+)
 
 
 def _build_same_path_rag_kl_labels(
@@ -5112,6 +5246,33 @@ def is_pure_numeral_or_bracket_body(answer_text: str) -> bool:
     return bool(_PURE_NUMERAL_OR_BRACKET_RE.fullmatch(body))
 
 
+def should_apply_short_qa_eos(
+    *,
+    short_qa_eos_weight: float,
+    has_doc: bool,
+    is_abstain_ex: bool,
+    gold_words: int,
+    max_body_words: int = 20,
+    source: str = "",
+    prose_only: bool = False,
+    skip_compound: bool = False,
+    answer_text: str = "",
+    copied_symbols: Sequence[str] = (),
+) -> bool:
+    """Batch 10 (`#1189`/`#1190` P1): Gate `--short-qa-eos-weight` by `--w20-concise-losses-prose-only`
+    and `--w20-direct-eos-skip-compound` so re-enabling it never truncates multi-session answers.
+    """
+    if float(short_qa_eos_weight) <= 0.0 or not has_doc or is_abstain_ex:
+        return False
+    if not (1 <= int(gold_words) <= max(1, int(max_body_words))):
+        return False
+    if bool(prose_only) and str(source or "").strip() not in CONCISE_PROSE_LOSS_SOURCES:
+        return False
+    if bool(skip_compound) and is_compound_or_multisymbol_answer_body(answer_text, copied_symbols):
+        return False
+    return True
+
+
 def should_apply_w20_direct_eos(
     *,
     w20_direct_eos_margin_weight: float,
@@ -6137,6 +6298,15 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         if getattr(args, "w20_abstention_brier_weight", None) is None
         else args.w20_abstention_brier_weight
     )
+    w20_abstention_brier_ins_weight = float(
+        1.0
+        if getattr(args, "w20_abstention_brier_ins_weight", None) is None
+        else args.w20_abstention_brier_ins_weight
+    )
+    if not math.isfinite(w20_abstention_brier_ins_weight) or w20_abstention_brier_ins_weight <= 0.0:
+        raise ValueError(
+            f"--w20-abstention-brier-ins-weight must be finite > 0 (got {w20_abstention_brier_ins_weight!r})"
+        )
     w20_abstention_brier_all_positives = bool(
         getattr(args, "w20_abstention_brier_all_positives", False)
     )
@@ -6224,6 +6394,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         w20_multihop_interaction_tau=w20_multihop_interaction_tau,
         w20_multihop_interaction_prob=w20_multihop_interaction_prob,
         w20_abstention_brier_weight=w20_abstention_brier_weight,
+        w20_abstention_brier_ins_weight=w20_abstention_brier_ins_weight,
         w20_brier_post_cite_weight=w20_brier_post_cite_weight,
         w20_v_hidden_kd_weight=w20_v_hidden_kd_weight,
         privileged_clean_support_kl_weight=privileged_clean_support_kl_weight,
@@ -6656,16 +6827,21 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     step_w20_quant_margin_losses: List[float] = []
     step_w20_multihop_losses: List[float] = []
     step_w20_multihop_i_abs: List[float] = []
+    step_w20_multihop_l_abs: List[float] = []
+    step_w20_multihop_l_as: List[float] = []
+    step_w20_multihop_l_bs: List[float] = []
     step_w20_abstain_brier_losses: List[float] = []
     step_w20_v_hidden_kd_losses: List[float] = []
     step_priv_clean_kl_losses: List[float] = []
     step_same_path_rag_kls: List[float] = []
     w20_multihop_interaction_applied = 0
     w20_multihop_vjp_replayed_conds = 0
+    w20_multihop_skipped_sufficient_single_doc = 0
     w20_abstain_brier_insufficient_applied = 0
     w20_abstain_brier_hard_pos_applied = 0
     w20_abstain_brier_post_cite_applied = 0
     w20_abstain_brier_skipped_collision = 0
+    w20_abstain_brier_skipped_opening_mismatch = 0
     w20_abstain_brier_insufficient_loss_sum = 0.0
     w20_abstain_brier_hard_pos_loss_sum = 0.0
     w20_abstain_p_insufficient_sum = 0.0
@@ -7616,7 +7792,18 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             bare_cite_direct_hit = True
                 gold_words = _count_answer_body_words_without_leading_cites(ex.get("answer") or "")
                 raw_gold_words = len(str(ex.get("answer") or "").split())
-                if short_qa_eos_weight > 0.0 and d_ids and not is_abstain_ex and 1 <= gold_words <= 20:
+                if should_apply_short_qa_eos(
+                    short_qa_eos_weight=short_qa_eos_weight,
+                    has_doc=bool(d_ids),
+                    is_abstain_ex=is_abstain_ex,
+                    gold_words=gold_words,
+                    max_body_words=w20_direct_eos_max_body_words,
+                    source=str(ex.get("source") or ""),
+                    prose_only=w20_concise_losses_prose_only,
+                    skip_compound=w20_direct_eos_skip_compound,
+                    answer_text=ex["answer"],
+                    copied_symbols=copied_syms,
+                ):
                     eos_pred_pos = len(qa_ids) - 2
                     if eos_pred_pos >= len(q_ids) - 1 and eos_pred_pos < int(student_logits.shape[1]):
                         logits_eos = student_logits[0, eos_pred_pos, :].float()
@@ -7920,8 +8107,13 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         )
                         if brier_stats.get("skipped_token_collision", 0.0) > 0.0:
                             w20_abstain_brier_skipped_collision += 1
+                        elif brier_stats.get("skipped_abstain_opening_mismatch", 0.0) > 0.0:
+                            w20_abstain_brier_skipped_opening_mismatch += 1
                         elif brier_loss is not None and brier_val is not None and math.isfinite(brier_val):
-                            loss = loss + float(w20_abstention_brier_weight) * brier_loss.to(loss.dtype)
+                            eff_brier_w = float(w20_abstention_brier_weight) * (
+                                float(w20_abstention_brier_ins_weight) if is_abstain_ex else 1.0
+                            )
+                            loss = loss + eff_brier_w * brier_loss.to(loss.dtype)
                             accum_w20_abstain_brier_val += brier_val
                             accum_w20_abstain_brier_count += 1
                             if brier_stats.get("post_cite_applied", 0.0) > 0.0:
@@ -8203,7 +8395,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                         controller.set_off()
                                         del neg_kv, shuf_kv, b_in_p, b_pos_p, b_cp_p, b_in_n, b_cp_n
 
-                # Opt-in W20 Lever #4: Deletion-based multi-hop interaction margin over 2-doc bridges.
+                # Opt-in W20 Lever #4: Stop-grad deletion margin over answer-body tokens ONLY
+                # (`#1212`/`#1213`/`#1216`: true single-doc deletion keeping distractors + strip
+                # leading `[mem:ID]` citations & trailing EOS + drop `empty`, backprop ONLY on AB).
                 if (
                     w20_multihop_interaction_weight > 0.0
                     and d_ids
@@ -8215,102 +8409,113 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         safe_doc,
                         ex["answer"],
                         bridge_doc_ids=ex.get("bridge_doc_ids"),
+                        keep_distractors=True,
                     )
                     if mh_pair is not None:
                         doc_ab_s, doc_a_s, doc_b_s, _mh_ids = mh_pair
-                        ab_d_ids, ab_q_ids = build_paired_chat_token_ids(tokenizer, doc_ab_s, ex["question"])
-                        a_d_ids, a_q_ids = build_paired_chat_token_ids(tokenizer, doc_a_s, ex["question"])
-                        b_d_ids, b_q_ids = build_paired_chat_token_ids(tokenizer, doc_b_s, ex["question"])
-                        ep_m1, ep_m2 = build_paired_chat_token_ids(tokenizer, "", ex["question"])
-                        mh_empty_q = ep_m1 + ep_m2
-                        mh_qa = ab_q_ids + ans_ids
-                        mh_qa_a = a_q_ids + ans_ids
-                        mh_qa_b = b_q_ids + ans_ids
-                        mh_empty_qa = mh_empty_q + ans_ids
-                        if (
-                            ab_d_ids
-                            and a_d_ids
-                            and b_d_ids
-                            and len(ab_d_ids) <= args.max_doc_tokens
-                            and len(a_d_ids) <= args.max_doc_tokens
-                            and len(b_d_ids) <= args.max_doc_tokens
-                            and len(mh_qa) <= args.max_qa_tokens
-                            and len(mh_qa_a) <= args.max_qa_tokens
-                            and len(mh_qa_b) <= args.max_qa_tokens
-                            and len(mh_empty_qa) <= args.max_qa_tokens
-                        ):
-                            kv_ab = kv_a = kv_b = None
-                            try:
-                                peft_model.eval()
-                                with torch.no_grad():
-                                    kv_ab, mh_dl_ab = extract_doc_kv_pages_from_ids(
-                                        peft_model, controller, ab_d_ids, str(device), scope_layers
-                                    )
-                                    kv_a, mh_dl_a = extract_doc_kv_pages_from_ids(
-                                        peft_model, controller, a_d_ids, str(device), scope_layers
-                                    )
-                                    kv_b, mh_dl_b = extract_doc_kv_pages_from_ids(
-                                        peft_model, controller, b_d_ids, str(device), scope_layers
-                                    )
-                                peft_model.train()
-                                q_kind_m, q_val_m = doc_kv_quant_mode
-
-                                def _apply_mh_q(pages_d: Dict[int, Tuple[Any, Any]]) -> Dict[int, Tuple[Any, Any]]:
-                                    if q_kind_m == "profile":
-                                        return quantize_pages_per_layer(
-                                            pages_d, scope_layers, default_bits=8, layer_bits_override=q_val_m[1]
+                        mh_valid_cids = [str(mid) for mid, _ in _split_mem_result_blocks(safe_doc)]
+                        mh_lead_cite_tok = _find_anchored_leading_cite_close_token_pos(
+                            ex["answer"], ans_offsets, mh_valid_cids
+                        )
+                        mh_body_offset = (int(mh_lead_cite_tok) + 1) if mh_lead_cite_tok is not None else 0
+                        mh_eos_set = {int(e) for e in eos_ids if isinstance(e, int) and e >= 0}
+                        mh_body_tail = list(ans_ids[mh_body_offset:])
+                        while mh_body_tail and int(mh_body_tail[-1]) in mh_eos_set:
+                            mh_body_tail.pop()
+                        if mh_body_tail:
+                            ab_d_ids, ab_q_ids = build_paired_chat_token_ids(tokenizer, doc_ab_s, ex["question"])
+                            a_d_ids, a_q_ids = build_paired_chat_token_ids(tokenizer, doc_a_s, ex["question"])
+                            b_d_ids, b_q_ids = build_paired_chat_token_ids(tokenizer, doc_b_s, ex["question"])
+                            mh_qa = ab_q_ids + ans_ids
+                            mh_qa_a = a_q_ids + ans_ids
+                            mh_qa_b = b_q_ids + ans_ids
+                            if (
+                                ab_d_ids
+                                and a_d_ids
+                                and b_d_ids
+                                and len(ab_d_ids) <= args.max_doc_tokens
+                                and len(a_d_ids) <= args.max_doc_tokens
+                                and len(b_d_ids) <= args.max_doc_tokens
+                                and len(mh_qa) <= args.max_qa_tokens
+                                and len(mh_qa_a) <= args.max_qa_tokens
+                                and len(mh_qa_b) <= args.max_qa_tokens
+                            ):
+                                kv_ab = kv_a = kv_b = None
+                                try:
+                                    peft_model.eval()
+                                    with torch.no_grad():
+                                        kv_ab, mh_dl_ab = extract_doc_kv_pages_from_ids(
+                                            peft_model, controller, ab_d_ids, str(device), scope_layers
                                         )
-                                    if q_kind_m == "mixed_explicit":
-                                        return quantize_pages_per_layer(
-                                            pages_d, scope_layers, default_bits=8, layer_bits_override=q_val_m
+                                        kv_a, mh_dl_a = extract_doc_kv_pages_from_ids(
+                                            peft_model, controller, a_d_ids, str(device), scope_layers
                                         )
-                                    if q_kind_m == "bits":
-                                        return _quantize_pages(pages_d, scope_layers, q_val_m)
-                                    return pages_d
+                                        kv_b, mh_dl_b = extract_doc_kv_pages_from_ids(
+                                            peft_model, controller, b_d_ids, str(device), scope_layers
+                                        )
+                                    peft_model.train()
+                                    q_kind_m, q_val_m = doc_kv_quant_mode
 
-                                kv_ab = _apply_mh_q(kv_ab)
-                                kv_a = _apply_mh_q(kv_a)
-                                kv_b = _apply_mh_q(kv_b)
-                                mh_val, mh_stats = run_w20_multihop_interaction_step(
-                                    torch,
-                                    peft_model,
-                                    controller,
-                                    scope_layers=scope_layers,
-                                    device=device,
-                                    kv_ab=kv_ab,
-                                    d_len_ab=mh_dl_ab,
-                                    kv_a=kv_a,
-                                    d_len_a=mh_dl_a,
-                                    kv_b=kv_b,
-                                    d_len_b=mh_dl_b,
-                                    qa_ids=mh_qa,
-                                    q_len=len(ab_q_ids),
-                                    weight=w20_multihop_interaction_weight,
-                                    tau=w20_multihop_interaction_tau,
-                                    detach_empty=w20_multihop_detach_empty,
-                                    qa_ids_a=mh_qa_a,
-                                    q_len_a=len(a_q_ids),
-                                    qa_ids_b=mh_qa_b,
-                                    q_len_b=len(b_q_ids),
-                                    qa_ids_empty=mh_empty_qa,
-                                    q_len_empty=len(mh_empty_q),
-                                    two_pass_doc_vjp=use_two_pass_vjp_here,
-                                    doc_ids_ab=ab_d_ids,
-                                    doc_ids_a=a_d_ids,
-                                    doc_ids_b=b_d_ids,
-                                )
-                                if mh_val is not None and math.isfinite(mh_val):
-                                    accum_w20_multihop_val += mh_val
-                                    accum_w20_multihop_i_ab_val += float(mh_stats.get("interaction_i_ab", 0.0))
-                                    accum_w20_multihop_count += 1
-                                    w20_multihop_interaction_applied += 1
-                                    w20_multihop_vjp_replayed_conds += int(
-                                        mh_stats.get("vjp_replayed_conditions", 0.0)
+                                    def _apply_mh_q(pages_d: Dict[int, Tuple[Any, Any]]) -> Dict[int, Tuple[Any, Any]]:
+                                        if q_kind_m == "profile":
+                                            return quantize_pages_per_layer(
+                                                pages_d, scope_layers, default_bits=8, layer_bits_override=q_val_m[1]
+                                            )
+                                        if q_kind_m == "mixed_explicit":
+                                            return quantize_pages_per_layer(
+                                                pages_d, scope_layers, default_bits=8, layer_bits_override=q_val_m
+                                            )
+                                        if q_kind_m == "bits":
+                                            return _quantize_pages(pages_d, scope_layers, q_val_m)
+                                        return pages_d
+
+                                    kv_ab = _apply_mh_q(kv_ab)
+                                    kv_a = _apply_mh_q(kv_a)
+                                    kv_b = _apply_mh_q(kv_b)
+                                    mh_val, mh_stats = run_w20_multihop_interaction_step(
+                                        torch,
+                                        peft_model,
+                                        controller,
+                                        scope_layers=scope_layers,
+                                        device=device,
+                                        kv_ab=kv_ab,
+                                        d_len_ab=mh_dl_ab,
+                                        kv_a=kv_a,
+                                        d_len_a=mh_dl_a,
+                                        kv_b=kv_b,
+                                        d_len_b=mh_dl_b,
+                                        qa_ids=mh_qa,
+                                        q_len=len(ab_q_ids),
+                                        weight=w20_multihop_interaction_weight,
+                                        tau=w20_multihop_interaction_tau,
+                                        qa_ids_a=mh_qa_a,
+                                        q_len_a=len(a_q_ids),
+                                        qa_ids_b=mh_qa_b,
+                                        q_len_b=len(b_q_ids),
+                                        two_pass_doc_vjp=use_two_pass_vjp_here,
+                                        doc_ids_ab=ab_d_ids,
+                                        ans_token_offset=mh_body_offset,
+                                        eos_token_ids=eos_ids,
                                     )
-                            finally:
-                                peft_model.train()
-                                controller.set_off()
-                                del kv_ab, kv_a, kv_b
+                                    if mh_val is not None and math.isfinite(mh_val):
+                                        if mh_stats.get("skipped_sufficient_single_doc", 0.0) > 0.0:
+                                            w20_multihop_skipped_sufficient_single_doc += 1
+                                        else:
+                                            accum_w20_multihop_val += mh_val
+                                            accum_w20_multihop_i_ab_val += float(mh_stats.get("interaction_i_ab", 0.0))
+                                            accum_w20_multihop_count += 1
+                                            w20_multihop_interaction_applied += 1
+                                            w20_multihop_vjp_replayed_conds += int(
+                                                mh_stats.get("vjp_replayed_conditions", 0.0)
+                                            )
+                                        if math.isfinite(float(mh_stats.get("l_ab", float("nan")))):
+                                            step_w20_multihop_l_abs.append(float(mh_stats["l_ab"]))
+                                            step_w20_multihop_l_as.append(float(mh_stats["l_a"]))
+                                            step_w20_multihop_l_bs.append(float(mh_stats["l_b"]))
+                                finally:
+                                    peft_model.train()
+                                    controller.set_off()
+                                    del kv_ab, kv_a, kv_b
 
                 # Opt-in FWEM Eq. 11 dual prior anchoring (empty-memory + irrelevant-authorized-memory KL).
                 # NEVER apply no-memory anchoring to abstention/CF rows (avoids teaching hallucination; #739 P1).
@@ -8683,13 +8888,31 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "w20_multihop_detach_empty": w20_multihop_detach_empty,
         "w20_multihop_interaction_applied": w20_multihop_interaction_applied,
         "w20_multihop_vjp_replayed_conds": w20_multihop_vjp_replayed_conds,
+        "w20_multihop_skipped_sufficient_single_doc": w20_multihop_skipped_sufficient_single_doc,
+        "mean_w20_multihop_l_ab": (
+            round(sum(step_w20_multihop_l_abs) / len(step_w20_multihop_l_abs), 6)
+            if step_w20_multihop_l_abs
+            else None
+        ),
+        "mean_w20_multihop_l_a": (
+            round(sum(step_w20_multihop_l_as) / len(step_w20_multihop_l_as), 6)
+            if step_w20_multihop_l_as
+            else None
+        ),
+        "mean_w20_multihop_l_b": (
+            round(sum(step_w20_multihop_l_bs) / len(step_w20_multihop_l_bs), 6)
+            if step_w20_multihop_l_bs
+            else None
+        ),
         "w20_abstention_brier_weight": w20_abstention_brier_weight,
+        "w20_abstention_brier_ins_weight": w20_abstention_brier_ins_weight,
         "w20_abstention_brier_all_positives": w20_abstention_brier_all_positives,
         "w20_brier_post_cite_weight": w20_brier_post_cite_weight,
         "w20_abstention_brier_post_cite_applied": w20_abstain_brier_post_cite_applied,
         "w20_abstention_brier_insufficient_applied": w20_abstain_brier_insufficient_applied,
         "w20_abstention_brier_hard_pos_applied": w20_abstain_brier_hard_pos_applied,
         "w20_abstention_brier_skipped_collision": w20_abstain_brier_skipped_collision,
+        "w20_abstention_brier_skipped_opening_mismatch": w20_abstain_brier_skipped_opening_mismatch,
         "w20_v_hidden_kd_weight": w20_v_hidden_kd_weight,
         "w20_v_hidden_kd_applied": w20_v_hidden_kd_applied,
         "mean_w20_v_hidden_kd_loss": (
@@ -9181,6 +9404,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--w20-multihop-interaction-prob", type=float, default=1.0, help="W20 Lever #4 probability of applying multi-hop interaction step on eligible 2-doc bridge rows (default 1.0)")
     p.add_argument("--w20-multihop-detach-empty", action=argparse.BooleanOptionalAction, default=True, help="W20 Lever #4 safety toggle (default True): detach l(empty) baseline so interaction margin cannot train mem_off hallucination shortcuts")
     p.add_argument("--w20-abstention-brier-weight", type=float, default=0.0, help="W20 Lever #5 opt-in: proper-scoring abstention Brier calibration (p_abstain - y_abstain)^2 over matched insufficient vs hard-positive rows (default 0.0)")
+    p.add_argument("--w20-abstention-brier-ins-weight", type=float, default=1.0, help="Batch 10 (#1209/#1210 P1): class-balance multiplier applied to y=1 (insufficient/abstain) Brier rows relative to y=0 hard-positives (default 1.0; e.g. 6.0-10.0 to counter 1:17 class imbalance)")
     p.add_argument("--w20-abstention-brier-all-positives", action="store_true", default=False, help="W20 Lever #5 opt-in: apply Brier y=0 calibration to all non-abstain rows instead of restricting to matched hard-positive sparse-needle rows")
     p.add_argument("--w20-brier-post-cite-weight", type=float, default=0.0, help="W20H opt-in: post-']' citation-conditioned Brier penalty weight on positive rows suppressing refusal openings immediately after [mem:ID] (default 0.0)")
     p.add_argument("--w20-v-hidden-kd-weight", type=float, default=0.0, help="W20H opt-in: answer-aligned normalized hidden-state / V-readout MSE KD weight across global layers {5,11,17,23,29,35,41} from frozen CleanRAG/privileged teacher (default 0.0)")

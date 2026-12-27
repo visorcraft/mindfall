@@ -1922,3 +1922,37 @@ class HybridStateVjpController:
                 setattr(layer_mod, "gradient_checkpointing", orig_gc)
             for mod, _ in saved_dropout_modes:
                 mod.train(True)
+
+
+# Batch 10 (`#1187`): Re-export hybrid anti-FA Brier, canonical abstain Brier/token-2 margin,
+# scoped concise-prose onset/direct-EOS, and long-answer anti-EOS helpers from
+# `train_approach1_lora` so remote hybrid VJP runners (Cascade 3 C1B / Qwen4 Q1B) can import
+# them directly alongside `HybridStateVjpController`!
+from train_approach1_lora import (  # noqa: E402
+    CONCISE_PROSE_LOSS_SOURCES,
+    HYBRID_CANONICAL_ABSTAIN_OPENINGS,
+    HYBRID_REFUSAL_OPENING_STRINGS,
+    build_empty_memory_anchor_record,
+    compute_hybrid_abstain_token2_margin_loss,
+    compute_hybrid_anti_bare_cite_eos_loss,
+    compute_hybrid_anti_fa_brier_loss,
+    compute_hybrid_anti_refusal_ul_loss,
+    compute_hybrid_base_kl_loss,
+    compute_hybrid_concise_onset_ce_loss,
+    compute_hybrid_direct_eos_margin_loss,
+    compute_hybrid_long_ans_anti_eos_loss,
+    count_answer_body_words_without_leading_cites,
+    find_leading_cite_close_pred_positions,
+    is_compound_or_multisymbol_answer_body,
+    is_pure_numeral_or_bracket_body,
+    mask_abstain_rows_for_base_kl,
+    resolve_concise_prose_word_cutoffs,
+    resolve_hybrid_abstain_token2_pair,
+    resolve_hybrid_eos_token_ids,
+    resolve_hybrid_refusal_token_ids,
+    should_apply_hybrid_concise_direct_eos,
+    should_apply_hybrid_concise_onset,
+    should_apply_hybrid_long_ans_anti_eos,
+    validate_contract_system_prompt,
+    validate_hybrid_base_kl_args,
+)
