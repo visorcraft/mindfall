@@ -1287,6 +1287,26 @@ def cap_post_mix_abstain_pools(
     }
 
 
+def should_apply_cf_unlikelihood(
+    cf_unlikelihood_weight: float,
+    *,
+    has_doc: bool,
+    is_abstain_ex: bool,
+    is_raw_qa_row: bool,
+    forbidden_values: Any,
+) -> bool:
+    """Step 2.1 (`#1503`): Restrict `--cf-unlikelihood-weight` strictly to `raw_qa_format=True`
+    counterfactual OOD rows so non-OOD dialogue/code rows carrying `forbidden_values` never have
+    digit/prose onset logits distorted against `locked_120`."""
+    return bool(
+        float(cf_unlikelihood_weight) > 0.0
+        and bool(has_doc)
+        and not bool(is_abstain_ex)
+        and bool(is_raw_qa_row)
+        and bool(forbidden_values)
+    )
+
+
 def resolve_cf_forbidden_targets_by_pos(
     tokenizer: Any,
     forbidden_values: Sequence[str],
@@ -8864,11 +8884,12 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                 if math.isfinite(float(ul_sib.detach())):
                                     loss = loss + within_gold_sibling_ul_weight * ul_sib
                                     within_gold_sibling_ul_applied += 1
-                if (
-                    cf_unlikelihood_weight > 0.0
-                    and d_ids
-                    and not is_abstain_ex
-                    and ex.get("forbidden_values")
+                if should_apply_cf_unlikelihood(
+                    cf_unlikelihood_weight,
+                    has_doc=bool(d_ids),
+                    is_abstain_ex=bool(is_abstain_ex),
+                    is_raw_qa_row=bool(is_raw_qa_row),
+                    forbidden_values=ex.get("forbidden_values"),
                 ):
                     cf_targets_by_pos = resolve_cf_forbidden_targets_by_pos(
                         tokenizer,

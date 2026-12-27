@@ -126,14 +126,65 @@ DISJOINT_OOD_PRIOR_FACTS: Tuple[Tuple[str, str, str], ...] = (
     ("Milvus", "default gRPC port", "19530"),
 )
 
+# Exact 4 DOC_TEMPLATES_STANDARD strings aligned with Suite 1 (`build_v5_counterfactual_dataset.py:74-78`)!
 _OOD_TEMPLATES: Tuple[str, ...] = (
     "Service {entity} ({attr}) is configured to {val} in environment {env}.",
-    "| Entity | Attribute | Active Value | Environment |\n| --- | --- | --- | --- |\n| {entity} | {attr} | {val} | {env} |",
-    '{{"entity": "{entity}", "attribute": "{attr}", "active_value": "{val}", "environment": "{env}"}}',
-    "- [ACTIVE] {entity} :: {attr} = {val} (env={env}, owner={owner})",
-    "service: {entity}\nattribute: {attr}\nactive_value: {val}\nenvironment: {env}\nowner: {owner}",
-    "[TENANT=1 STATUS=ACTIVE] Service {entity} ({attr}) is configured to {val} in environment {env}.",
-    "[TENANT=1 STATUS=ACTIVE] Ops manifest: {entity} -> {attr}: {val}; region={env}; maintainer={owner}.",
+    "Deployment note for {env}: set {attr} of {entity} = {val} (owner: {owner}).",
+    "Record [{env}]: {entity} uses {val} as its {attr}; verified by {owner}.",
+    "Under {owner}'s configuration for {entity}, {val} is the assigned {attr} ({env}).",
+)
+
+# Disjoint commercial-clean service stems & attributes for config / api / policy OOD families
+# (strictly disjoint from all 24 v5 PRIOR_FACTS entities and all `-ev`/`ev_`/`POLICY_EV_` eval markers).
+_OOD_CONFIG_SERVICES: Tuple[Tuple[str, str], ...] = (
+    ("LedgerNode", "listen TCP port"),
+    ("RouterMesh", "metrics port"),
+    ("IngestBus", "control port"),
+    ("PlannerCore", "admin TCP port"),
+    ("WorkerRing", "heartbeat port"),
+    ("CodecGate", "stream port"),
+    ("BridgeHub", "sync port"),
+    ("RelayPipe", "telemetry port"),
+)
+_OOD_API_SERVICES: Tuple[Tuple[str, str], ...] = (
+    ("LedgerNode", "handler symbol"),
+    ("RouterMesh", "dispatch entrypoint"),
+    ("IngestBus", "callback symbol"),
+    ("PlannerCore", "rpc handler"),
+    ("WorkerRing", "queue handler"),
+    ("CodecGate", "decode symbol"),
+    ("BridgeHub", "sync handler"),
+    ("RelayPipe", "flush callback"),
+)
+_OOD_POLICY_SERVICES: Tuple[Tuple[str, str], ...] = (
+    ("LedgerNode", "access policy"),
+    ("RouterMesh", "quota policy"),
+    ("IngestBus", "rate policy"),
+    ("PlannerCore", "audit policy"),
+    ("WorkerRing", "retention policy"),
+    ("CodecGate", "isolation policy"),
+    ("BridgeHub", "failover policy"),
+    ("RelayPipe", "egress policy"),
+)
+_OOD_API_STEMS: Tuple[str, ...] = (
+    "amber",
+    "cedar",
+    "cobalt",
+    "flint",
+    "jasper",
+    "linden",
+    "onyx",
+    "quartz",
+)
+_OOD_POLICY_TAGS: Tuple[str, ...] = (
+    "ALLOW",
+    "BUDGET",
+    "GUARD",
+    "LIMIT",
+    "LEASE",
+    "SCOPE",
+    "SHARD",
+    "TRUST",
 )
 
 _OOD_ENVS: Tuple[str, ...] = (
@@ -1168,28 +1219,80 @@ def build_step2_ood_prior_override_rows(
     eval_q_hashes: Set[str],
     eval_p_hashes: Set[str],
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Build pure-weights Suite 1 OOD `prior`/`override_b` positive-only exact-literal rows (`#1430`).
+    """Build pure-weights Suite 1 OOD `override_b`/`alt_c` positive-only exact-literal rows (`#1503`).
 
-    Strictly 0% abstention (`is_abstain=False`), `raw_qa_format=True` (exact raw
-    `Question: ... / Answer:` formatting matching Suite 1), `forbidden_values` populated with
-    the overridden parametric prior default + sibling decoy for `--cf-unlikelihood-weight`, and
-    100% disjoint from ALL 24 v5 `PRIOR_FACTS` entities and `-ev` eval identifiers.
+    Covers ALL 4 Suite 1 families (`prior`, `config`, `api`, `policy`) using all 4 aligned
+    `DOC_TEMPLATES_STANDARD` strings and exact `ood_format` numeric ranges (`65536..99900` for
+    `prior`, `60100..99900` for `config`, disjoint `fn_trn_*` / `POL_TRN_*` tokens for `api` &
+    `policy`), strictly 0% abstention (`is_abstain=False`), `raw_qa_format=True`, and 100%
+    disjoint from ALL 24 v5 `PRIOR_FACTS` entities and `-ev`/`ev_`/`POLICY_EV_` eval markers.
     """
     rng = random.Random(seed)
     out: List[Dict[str, Any]] = []
     used_vals: Set[str] = set()
     used_q: Set[str] = set()
+    family_counts: Counter[str] = Counter()
+    # Balanced rotation: 50% prior (3/6) + 16.7% config + 16.7% api + 16.7% policy.
+    fam_cycle = ("prior", "config", "prior", "api", "prior", "policy")
+    prior_idx = 0
+    cfg_idx = 0
+    api_idx = 0
+    pol_idx = 0
     pair_idx = 0
     attempts = 0
-    max_attempts = max(200, n_rows * 20)
+    max_attempts = max(400, n_rows * 25)
+
+    def _sample_family_values(fam: str, prior_def: Optional[str]) -> List[str]:
+        vals_out: List[str] = []
+        for _ in range(3):
+            for _try in range(300):
+                if fam == "prior":
+                    cand = str(rng.randint(65536, 99900))
+                elif fam == "config":
+                    cand = str(rng.randint(60100, 99900))
+                elif fam == "api":
+                    stem = rng.choice(_OOD_API_STEMS)
+                    cand = f"fn_trn_{stem}_{rng.randint(100, 999)}"
+                else:
+                    tag = rng.choice(_OOD_POLICY_TAGS)
+                    cand = f"POL_TRN_{tag}_{rng.randint(100, 999)}"
+                if (
+                    cand != prior_def
+                    and cand not in used_vals
+                    and cand not in vals_out
+                ):
+                    used_vals.add(cand)
+                    vals_out.append(cand)
+                    break
+        return vals_out
 
     while len(out) < n_rows and attempts < max_attempts:
         attempts += 1
-        svc_base, attr, prior_default = DISJOINT_OOD_PRIOR_FACTS[
-            (attempts - 1) % len(DISJOINT_OOD_PRIOR_FACTS)
-        ]
-        # Disjoint training-only suffix (NEVER `-ev`!).
-        tag = f"trn{attempts:03d}"
+        fam = fam_cycle[pair_idx % len(fam_cycle)]
+        prior_default: Optional[str] = None
+        if fam == "prior":
+            fam_local_idx = prior_idx
+            svc_base, attr, prior_default = DISJOINT_OOD_PRIOR_FACTS[
+                prior_idx % len(DISJOINT_OOD_PRIOR_FACTS)
+            ]
+            prior_idx += 1
+            tag = f"trn{prior_idx:03d}"
+        elif fam == "config":
+            fam_local_idx = cfg_idx
+            svc_base, attr = _OOD_CONFIG_SERVICES[cfg_idx % len(_OOD_CONFIG_SERVICES)]
+            cfg_idx += 1
+            tag = f"ctrn{cfg_idx:03d}"
+        elif fam == "api":
+            fam_local_idx = api_idx
+            svc_base, attr = _OOD_API_SERVICES[api_idx % len(_OOD_API_SERVICES)]
+            api_idx += 1
+            tag = f"atrn{api_idx:03d}"
+        else:
+            fam_local_idx = pol_idx
+            svc_base, attr = _OOD_POLICY_SERVICES[pol_idx % len(_OOD_POLICY_SERVICES)]
+            pol_idx += 1
+            tag = f"ptrn{pol_idx:03d}"
+
         entity = f"{svc_base}-{tag}"
         if svc_base.lower() in FORBIDDEN_V5_PRIOR_ENTITIES or "-ev" in entity.lower():
             raise AssertionError(f"Forbidden OOD entity generated: {entity}")
@@ -1198,25 +1301,21 @@ def build_step2_ood_prior_override_rows(
         if hash_leakage_text(q) in eval_q_hashes or qh in used_q:
             continue
 
-        # Sample two disjoint override values (in both valid TCP & high OOD ranges) for paired twins!
-        vals: List[str] = []
-        for _ in range(3):
-            for _try in range(200):
-                lo, hi = (12000, 64000) if (attempts % 2 == 0) else (66000, 98900)
-                cand = str(rng.randint(lo, hi))
-                if cand != prior_default and cand not in used_vals and cand not in vals:
-                    vals.append(cand)
-                    used_vals.add(cand)
-                    break
+        vals = _sample_family_values(fam, prior_default)
         if len(vals) < 3:
             continue
         val_b, val_c, decoy_v = vals[0], vals[1], vals[2]
         env = _OOD_ENVS[(attempts + pair_idx) % len(_OOD_ENVS)]
         owner = _OOD_OWNERS[(attempts + pair_idx) % len(_OOD_OWNERS)]
-        tmpl = _OOD_TEMPLATES[attempts % len(_OOD_TEMPLATES)]
+        # Rotate per-family so EVERY family (`prior`, `config`, `api`, `policy`) covers all 4 templates uniformly!
+        tmpl = _OOD_TEMPLATES[fam_local_idx % len(_OOD_TEMPLATES)]
 
         want_pair = (len(out) + 2) <= n_rows
-        pair_vals = ((val_b, val_c, "override_b"), (val_c, val_b, "alt_c")) if want_pair else ((val_b, val_c, "override_b"),)
+        pair_vals = (
+            ((val_b, val_c, "override_b"), (val_c, val_b, "alt_c"))
+            if want_pair
+            else ((val_b, val_c, "override_b"),)
+        )
         tid = f"step2_ood_twin_{pair_idx:04d}" if len(pair_vals) == 2 else None
         built: List[Dict[str, Any]] = []
         for r_i, (active_v, other_v, cond_lbl) in enumerate(pair_vals):
@@ -1224,6 +1323,7 @@ def build_step2_ood_prior_override_rows(
             if _body_passage_hashes(doc_txt) & eval_p_hashes:
                 built = []
                 break
+            forb_list = ([prior_default] if prior_default is not None else []) + [other_v, decoy_v]
             row: Dict[str, Any] = {
                 "id": f"step2_ood_{len(out) + len(built):04d}",
                 "question": q,
@@ -1231,13 +1331,13 @@ def build_step2_ood_prior_override_rows(
                 "answer": active_v,
                 "expected_value": active_v,
                 "fact_spans": [active_v],
-                "forbidden_values": [prior_default, other_v, decoy_v],
+                "forbidden_values": forb_list,
                 "condition": cond_lbl,
-                "family": "prior",
+                "family": fam,
                 "raw_qa_format": True,
                 "source": "step2_ood_prior_override",
                 "domain": "step2_ood_prior_override",
-                "sub_category": "ood_prior_override",
+                "sub_category": f"ood_{fam}_override",
                 "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
                 "is_abstain": False,
                 "abstain": False,
@@ -1249,10 +1349,15 @@ def build_step2_ood_prior_override_rows(
         if len(built) == len(pair_vals):
             used_q.add(qh)
             out.extend(built)
+            family_counts[fam] += len(built)
             if tid is not None:
                 pair_idx += 1
 
-    return out, {"n_rows": len(out), "twin_pairs": pair_idx}
+    return out, {
+        "n_rows": len(out),
+        "twin_pairs": pair_idx,
+        "by_family": dict(family_counts),
+    }
 
 
 def build_step2_retention_rows(
@@ -1492,6 +1597,7 @@ def audit_step2_dataset(
     ssu_total = 0
     ssu_twins_by_id: Dict[str, List[str]] = {}
     ood_count = 0
+    ood_families: Counter[str] = Counter()
 
     for i, r in enumerate(rows):
         if bool(r.get("is_abstain")) or bool(r.get("abstain")):
@@ -1543,18 +1649,39 @@ def audit_step2_dataset(
                 ssu_twins_by_id.setdefault(tid, []).append(str(r.get("answer") or ""))
         if src == "step2_ood_prior_override":
             ood_count += 1
+            fam = str(r.get("family") or "")
+            ood_families[fam] += 1
             if not bool(r.get("raw_qa_format")):
                 raise ValueError(f"OOD row[{i}] id={r.get('id')} must set raw_qa_format=True")
             if not r.get("forbidden_values"):
                 raise ValueError(f"OOD row[{i}] id={r.get('id')} missing forbidden_values")
-            combined_ood = f"{r.get('question', '')} {r.get('doc_txt', '')}".lower()
-            if "-ev" in combined_ood:
-                raise ValueError(f"OOD row[{i}] id={r.get('id')} contains forbidden '-ev' eval marker")
+            forb_txt = " ".join(str(x) for x in (r.get("forbidden_values") or []))
+            combined_ood = f"{r.get('question', '')} {r.get('doc_txt', '')} {r.get('answer', '')} {forb_txt}"
+            combined_ood_low = combined_ood.lower()
+            if "-ev" in combined_ood_low or "ev_" in combined_ood_low or "policy_ev_" in combined_ood_low:
+                raise ValueError(f"OOD row[{i}] id={r.get('id')} contains forbidden eval marker")
             for bad_ent in FORBIDDEN_V5_PRIOR_ENTITIES:
-                if re.search(rf"\b{re.escape(bad_ent)}\b", combined_ood):
+                if re.search(rf"\b{re.escape(bad_ent)}\b", combined_ood_low):
                     raise ValueError(
                         f"OOD row[{i}] id={r.get('id')} overlaps forbidden v5 prior entity {bad_ent!r}"
                     )
+            ans_raw = str(r.get("answer") or "").strip()
+            if fam == "prior":
+                if not ans_raw.isdigit() or not (65536 <= int(ans_raw) <= 99900):
+                    raise ValueError(
+                        f"OOD prior row[{i}] answer={ans_raw!r} outside ood_format range [65536, 99900]"
+                    )
+            elif fam == "config":
+                if not ans_raw.isdigit() or not (60100 <= int(ans_raw) <= 99900):
+                    raise ValueError(
+                        f"OOD config row[{i}] answer={ans_raw!r} outside ood_format range [60100, 99900]"
+                    )
+            elif fam == "api":
+                if not ans_raw.startswith("fn_trn_"):
+                    raise ValueError(f"OOD api row[{i}] answer={ans_raw!r} must use disjoint 'fn_trn_' prefix")
+            elif fam == "policy":
+                if not ans_raw.startswith("POL_TRN_"):
+                    raise ValueError(f"OOD policy row[{i}] answer={ans_raw!r} must use disjoint 'POL_TRN_' prefix")
 
     ssu_twin_rows = 0
     for tid, ans_list in ssu_twins_by_id.items():
@@ -1569,6 +1696,11 @@ def audit_step2_dataset(
             f"ss-u counterfactual twin ratio {ssu_twin_rows}/{ssu_total} < 50%"
         )
 
+    if ood_count >= 16:
+        for req_fam in ("prior", "config", "api", "policy"):
+            if ood_families.get(req_fam, 0) <= 0:
+                raise ValueError(f"OOD slice missing required family {req_fam!r}: {dict(ood_families)}")
+
     return {
         "total_rows": len(rows),
         "abstain_rows": 0,
@@ -1579,6 +1711,7 @@ def audit_step2_dataset(
         "ss_user_twin_rows": ssu_twin_rows,
         "ss_user_total": ssu_total,
         "ood_prior_override_rows": ood_count,
+        "ood_families": dict(ood_families),
     }
 
 

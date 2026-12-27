@@ -29320,6 +29320,7 @@ class TestStep2PureWeightsPatch1432(unittest.TestCase):
                 "build_anti_refusal_prefix_id_lists",
                 "resolve_shared_readout_layer_indices",
                 "resolve_global_only_lora_target_regex",
+                "should_apply_cf_unlikelihood",
                 "resolve_cf_forbidden_targets_by_pos",
             },
             extra_ns={"extract_expected_symbols": _ea1.extract_expected_symbols},
@@ -29440,6 +29441,21 @@ class TestStep2PureWeightsPatch1432(unittest.TestCase):
         self.assertNotIn("As an AI", t1.resolve_hybrid_refusal_opening_strings(include_access_phrases=True))
         self.assertGreaterEqual(len(t1.build_hybrid_access_refusal_prefix_id_lists(_StubTok())), 4)
 
+        # `#1503` Step 2.1: `--cf-unlikelihood-weight` MUST fire strictly on `is_raw_qa_row=True` OOD rows!
+        fn_cf_gate = ns["should_apply_cf_unlikelihood"]
+        self.assertFalse(
+            fn_cf_gate(0.10, has_doc=True, is_abstain_ex=False, is_raw_qa_row=False, forbidden_values=["2", "TD Garden"])
+        )
+        self.assertTrue(
+            fn_cf_gate(0.10, has_doc=True, is_abstain_ex=False, is_raw_qa_row=True, forbidden_values=["389"])
+        )
+        self.assertFalse(
+            fn_cf_gate(0.10, has_doc=True, is_abstain_ex=True, is_raw_qa_row=True, forbidden_values=["389"])
+        )
+        self.assertFalse(
+            fn_cf_gate(0.0, has_doc=True, is_abstain_ex=False, is_raw_qa_row=True, forbidden_values=["389"])
+        )
+
         # `#1465` P1-3: Per-position CF forbidden UL under 1-digit SentencePiece tokenization!
         class _CharDigitTok:
             def __call__(self, text, add_special_tokens=False):
@@ -29503,7 +29519,7 @@ class TestStep2PureWeightsPatch1432(unittest.TestCase):
                 n_ss_user=40,
                 n_ss_assistant=20,
                 n_ss_preference=20,
-                n_ood_prior_override=56,
+                n_ood_prior_override=112,
                 n_retention_multisession=12,
                 n_retention_temporal=24,
                 n_retention_code_symbol=12,
@@ -29511,14 +29527,24 @@ class TestStep2PureWeightsPatch1432(unittest.TestCase):
                 seed=20261228,
             )
             rows = [json.loads(line) for line in out_p.read_text(encoding="utf-8").splitlines() if line.strip()]
-            self.assertEqual(len(rows), 184)
+            self.assertEqual(len(rows), 240)
             self.assertEqual(summary["audit"]["abstain_rows"], 0)
             self.assertEqual(summary["audit"]["abstain_frac"], 0.0)
             self.assertTrue(summary["audit"]["zero_eval_leakage"])
             self.assertEqual(summary["audit"]["source_counts"]["step2_ss_user_qa"], 40)
             self.assertEqual(summary["audit"]["source_counts"]["step2_ss_assistant_qa"], 20)
             self.assertEqual(summary["audit"]["source_counts"]["step2_ss_preference_qa"], 20)
-            self.assertEqual(summary["audit"]["source_counts"]["step2_ood_prior_override"], 56)
+            self.assertEqual(summary["audit"]["source_counts"]["step2_ood_prior_override"], 112)
+            # `#1503` Step 2.1: ALL 4 OOD families + ALL 4 DOC_TEMPLATES_STANDARD strings per family!
+            ood_rows = [r for r in rows if r["source"] == "step2_ood_prior_override"]
+            self.assertEqual(set(summary["audit"]["ood_families"].keys()), {"prior", "config", "api", "policy"})
+            self.assertGreaterEqual(summary["audit"]["ood_families"]["prior"], 56)
+            for req_fam in ("prior", "config", "api", "policy"):
+                fam_docs = [r["doc_txt"] for r in ood_rows if r.get("family") == req_fam]
+                self.assertTrue(any(d.startswith("Service ") for d in fam_docs), req_fam)
+                self.assertTrue(any(d.startswith("Deployment note for ") for d in fam_docs), req_fam)
+                self.assertTrue(any(d.startswith("Record [") for d in fam_docs), req_fam)
+                self.assertTrue(any(d.startswith("Under ") for d in fam_docs), req_fam)
             self.assertEqual(summary["audit"]["source_counts"]["step2_retention_multisession_qa"], 12)
             self.assertEqual(summary["audit"]["source_counts"]["step2_retention_temporal_qa"], 24)
             self.assertEqual(summary["audit"]["source_counts"]["step2_retention_code_symbol_qa"], 12)
