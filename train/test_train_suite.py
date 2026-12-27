@@ -28512,6 +28512,568 @@ class TestBatch10HybridBrierConciseAndMultisession(unittest.TestCase):
             self.assertEqual(b10_def.n_commercial_multisession_dialogue_abs, 0)
             self.assertFalse(b10_def.allow_first_party_v4_sft)
 
+    def test_batch11_singlesession_dialogue_and_drop_both_supports(self) -> None:
+        """Batch 11 (`#1357` / `#1367` / `grok #1352`):
+        - Fix A (`--n-commercial-singlesession-dialogue-pos`): 100% commercial-clean dated
+          single-session `ss-u` (50%) + real-Gregorian `tm` (50%) dialogue QA with `future_dates==0`,
+          0-bit header/date shortcut, exact calendar math, strictly NOT in `CONCISE_PROSE_LOSS_SOURCES`,
+          prioritized in `build_stratified_nearmiss_prose_qa_pool`, zero eval leakage.
+        - Fix B (`--commercial-multisession-abs-drop-both`): replaces BOTH `s1` AND `s2` with
+          non-leaking distractors (0 relevant sessions, 0 leaked `s1`/`s2` utterances, 0 `$` bleed)
+          while preserving 100% identical `(mem_id, Session S{k}, date)` headers across all 8 slots,
+          and default `False` remains backward-compatible.
+        """
+        import datetime as _dt
+        import json as _json
+        import random as _random
+        import re as _re
+        import tempfile as _tf
+        from pathlib import Path as _Path
+
+        import build_nearmiss_and_prose_qa_sft as bnm
+        import run_onpolicy_boundary_dpo as bdpo
+
+        ns = TestHotfix756PureStdlib._load_lora_helpers(
+            {"CONCISE_PROSE_LOSS_SOURCES"},
+            {
+                "build_stratified_nearmiss_prose_qa_pool",
+                "_split_mem_result_blocks",
+                "extract_multihop_bridge_doc_pair",
+            },
+            extra_ns={
+                "_MEM_CITE_ID_RE": _re.compile(r"\[mem:(\d+)\]"),
+                "_MEM_TAG_RE": _re.compile(r"\[mem:(\d+)\b[^\]]*\](.*?)\[/mem:\1\]", _re.DOTALL),
+                "_MEM_LINE_ATTR_OPEN_RE": _re.compile(r"^[ \t]*\[mem:(\d+)\b[^\]]*\](.*)$"),
+                "_MEM_LINE_CLOSE_RE": _re.compile(r"^[ \t]*\[/mem:(\d+)\][ \t]*$"),
+                "_MEM_FENCE_RE": _re.compile(r"^[ \t]*(`{3,}|~{3,})"),
+            },
+        )
+        fn_l4 = ns["extract_multihop_bridge_doc_pair"]
+
+        # Commercial single-session dialogue source MUST NEVER enter CONCISE_PROSE_LOSS_SOURCES!
+        self.assertNotIn("commercial_singlesession_dialogue_qa", ns["CONCISE_PROSE_LOSS_SOURCES"])
+        self.assertNotIn("commercial_multisession_dialogue_qa", ns["CONCISE_PROSE_LOSS_SOURCES"])
+        self.assertNotIn("commercial_multisession_dialogue_abs", ns["CONCISE_PROSE_LOSS_SOURCES"])
+
+        # CLI defaults remain 100% backward-compatible (0 / False)
+        cli_def = bnm.build_arg_parser().parse_args(["--out", "/tmp/o.jsonl"])
+        self.assertEqual(cli_def.n_commercial_singlesession_dialogue_pos, 0)
+        self.assertFalse(cli_def.commercial_multisession_abs_drop_both)
+
+        with _tf.TemporaryDirectory() as td_raw:
+            td = _Path(td_raw)
+            eval_p = td / "eval_manifest.jsonl"
+            eval_p.write_text(
+                _json.dumps(
+                    {
+                        "question": "Held-out eval sentinel question about Mars rover?",
+                        "doc_txt": "Held-out eval sentinel passage about Jezero Crater.",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # Fix A + Fix B combined commercial-clean build
+            out_p = td / "b11_dialogue.jsonl"
+            manifest = bnm.build_nearmiss_and_prose_qa_dataset(
+                output_path=out_p,
+                include_squad2=False,
+                commercial_clean_only=True,
+                eval_manifest_paths=[eval_p],
+                n_v4_twin_pairs=0,
+                n_squad2_answerable=0,
+                n_squad2_unanswerable=0,
+                n_commercial_multisession_dialogue_pos=48,
+                n_commercial_multisession_dialogue_abs=48,
+                commercial_multisession_abs_drop_both=True,
+                n_commercial_singlesession_dialogue_pos=60,
+                chunks_per_row=8,
+                seed=111,
+            )
+            self.assertEqual(manifest["license_tier"], bnm.LICENSE_TIER_COMMERCIAL_CLEAN)
+            self.assertEqual(manifest["counts_by_source"]["commercial_singlesession_dialogue_qa"], 60)
+            self.assertEqual(manifest["counts_by_source"]["commercial_multisession_dialogue_qa"], 48)
+            self.assertEqual(manifest["counts_by_source"]["commercial_multisession_dialogue_abs"], 48)
+            self.assertEqual(
+                manifest["commercial_singlesession_stats"]["commercial_singlesession_dialogue_qa"], 60
+            )
+            self.assertTrue(manifest["commercial_multisession_stats"]["drop_both_supports"])
+
+            rows = [_json.loads(ln) for ln in out_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            ss_rows = [r for r in rows if r["source"] == "commercial_singlesession_dialogue_qa"]
+            ms_pos = [r for r in rows if r["source"] == "commercial_multisession_dialogue_qa"]
+            ms_abs = [r for r in rows if r["source"] == "commercial_multisession_dialogue_abs"]
+            self.assertEqual(len(ss_rows), 60)
+            self.assertEqual(len(ms_pos), 48)
+            self.assertEqual(len(ms_abs), 48)
+
+            hdr_re = _re.compile(r"^Session S(\d+) \((\d{4}-\d{2}-\d{2})\):\nuser: ")
+            qdate_re = _re.compile(r"^\[Current date: (\d{4}-\d{2}-\d{2})\] ")
+
+            # Audit Fix A rows: 50% ss-u + 50% tm, exact Gregorian math, 0 future dates, 0-bit shortcut
+            arch_counts: dict[int, int] = {}
+            sub_counts: dict[str, int] = {}
+            supp_sids: list[int] = []
+            dist_sids: list[int] = []
+            supp_offs: list[int] = []
+            dist_offs: list[int] = []
+            min_hits_1 = 0
+            n_single_support = 0
+            for rs in ss_rows:
+                self.assertEqual(rs["license_tier"], bnm.LICENSE_TIER_COMMERCIAL_CLEAN)
+                self.assertFalse(rs["is_abstain"])
+                self.assertFalse(rs["abstain"])
+                bdpo.assert_disjoint_train_row(rs, context="b11_ss_pos")
+                qm = qdate_re.match(rs["question"])
+                self.assertIsNotNone(qm)
+                q_dt = _dt.date.fromisoformat(qm.group(1))
+                ai = int(rs["archetype"])
+                arch_counts[ai] = arch_counts.get(ai, 0) + 1
+                sc_name = str(rs["sub_category"])
+                sub_counts[sc_name] = sub_counts.get(sc_name, 0) + 1
+                blks = bnm._parse_mem_blocks_with_unclosed(rs["doc_txt"])
+                self.assertEqual(len(blks), 8)
+                ids = [int(b[0]) for b in blks]
+                req = list(rs["required_chunk_ids"])
+                req_set = set(req)
+                if ai in (0, 1, 2, 3, 4):
+                    self.assertEqual(len(req), 1)
+                    self.assertTrue(rs["answer"].startswith(f"[mem:{req[0]}] "))
+                    n_single_support += 1
+                    if str(min(ids)) == req[0]:
+                        min_hits_1 += 1
+                else:
+                    self.assertEqual(len(req), 2)
+                    self.assertEqual(rs["bridge_doc_ids"], req)
+                    l4 = fn_l4(
+                        rs["doc_txt"], rs["answer"], bridge_doc_ids=rs["bridge_doc_ids"]
+                    )
+                    self.assertIsNotNone(l4)
+
+                date_by_id: dict[str, _dt.date] = {}
+                for bid, _attrs, body in blks:
+                    hm = hdr_re.match(body)
+                    self.assertIsNotNone(hm, f"bad header in {rs['id']}: {body!r}")
+                    s_num, s_date = int(hm.group(1)), hm.group(2)
+                    s_dt = _dt.date.fromisoformat(s_date)
+                    self.assertLess(s_dt, q_dt, f"future chunk date {s_date} >= {qm.group(1)}")
+                    date_by_id[bid] = s_dt
+                    if bid in req_set:
+                        supp_sids.append(s_num)
+                        supp_offs.append((q_dt - s_dt).days)
+                    else:
+                        dist_sids.append(s_num)
+                        dist_offs.append((q_dt - s_dt).days)
+                        self.assertNotIn("$", body, f"distractor currency bleed in {rs['id']}: {body!r}")
+
+                if sc_name == "tm_days_elapsed":
+                    exp_d = (q_dt - date_by_id[req[0]]).days
+                    self.assertIn(f"which was {exp_d} days ago", rs["answer"])
+                elif sc_name == "tm_weeks_elapsed":
+                    exp_d = (q_dt - date_by_id[req[0]]).days
+                    self.assertEqual(exp_d % 7, 0)
+                    self.assertIn(f"which was {exp_d // 7} weeks ({exp_d} days) ago", rs["answer"])
+                elif sc_name == "tm_months_elapsed":
+                    s_dt = date_by_id[req[0]]
+                    self.assertEqual(s_dt.day, q_dt.day)
+                    exp_m = (q_dt.year - s_dt.year) * 12 + (q_dt.month - s_dt.month)
+                    mw = "month" if exp_m == 1 else "months"
+                    self.assertIn(f"which was {exp_m} {mw} ago", rs["answer"])
+                elif sc_name == "tm_exact_date":
+                    self.assertIn(date_by_id[req[0]].isoformat(), rs["answer"])
+                elif sc_name == "tm_order":
+                    self.assertLess(date_by_id[req[0]], date_by_id[req[1]])
+
+            self.assertEqual(set(arch_counts.keys()), {0, 1, 2, 3, 4, 5})
+            for ak in range(6):
+                self.assertEqual(arch_counts[ak], 10, f"unbalanced arch {ak}: {arch_counts}")
+            n_ss_u = sum(v for k_sc, v in sub_counts.items() if k_sc.startswith("ss_u_"))
+            n_tm = sum(v for k_sc, v in sub_counts.items() if k_sc.startswith("tm_"))
+            self.assertEqual(n_ss_u, 30)
+            self.assertEqual(n_tm, 30)
+            self.assertEqual(n_single_support, 50)
+            self.assertLess(min_hits_1 / n_single_support, 0.35)
+
+            for pos_v, neg_v, lbl in (
+                (supp_sids, dist_sids, "sid"),
+                (supp_offs, dist_offs, "offset"),
+            ):
+                best_acc = 0.0
+                for thr in sorted(set(pos_v + neg_v)):
+                    tpr = sum(1 for x in pos_v if x >= thr) / len(pos_v)
+                    tnr = sum(1 for x in neg_v if x < thr) / len(neg_v)
+                    bal = 0.5 * (tpr + tnr)
+                    best_acc = max(best_acc, bal, 1.0 - bal)
+                self.assertLess(best_acc, 0.62, f"{lbl} leaked supports: bal_acc={best_acc:.3f}")
+
+            # `#1382` regression checks at scale (n_pos=300):
+            # 1) ZERO q_date[:7] leakage into ANY session body!
+            # 2) ZERO "You ... my " pronoun bugs in answers or assistant replies!
+            # 3) arch==5 (tm_order) has BOTH event-pair orderings (~50/50) & ZERO fixed wording bias!
+            # 4) "Today I " appears in distractors too and is NOT a 100% support-only cue!
+            ss_large, _ = bnm.build_commercial_singlesession_dialogue_rows(
+                n_pos=300, chunks_per_row=8, seed=20261227
+            )
+            self.assertEqual(len(ss_large), 300)
+            today_supp = 0
+            today_dist = 0
+            total_tm_supp = 0
+            pair_canon_first = 0
+            pair_canon_second = 0
+            canon_first_phrases = {
+                "got my passport renewed",
+                "attended the symphony rehearsal",
+                "replaced the study desk chair",
+                "took the sourdough baking class",
+                "framed the harbor charcoal print",
+                "volunteered at the tool library",
+                "bought my binoculars tripod adapter",
+                "scheduled the annual chimney sweep",
+                "finished the knit wool scarf",
+                "planted the raised strawberry bed",
+            }
+            for rs in ss_large:
+                qm_l = qdate_re.match(rs["question"])
+                self.assertIsNotNone(qm_l)
+                q_ym = qm_l.group(1)[:7]
+                # No "You ... my " pronoun mismatch in answer!
+                self.assertIsNone(
+                    _re.search(r"\bYou\b[^.]*\bmy\b", rs["answer"]),
+                    f"pronoun bug in answer: {rs['answer']!r}",
+                )
+                req_l = list(rs["required_chunk_ids"])
+                req_l_set = set(req_l)
+                blks_l = bnm._parse_mem_blocks_with_unclosed(rs["doc_txt"])
+                body_by_bid_l = {}
+                for bid, _attrs, body in blks_l:
+                    body_lines = body.splitlines()
+                    utter_body = "\n".join(body_lines[1:])
+                    body_by_bid_l[bid] = utter_body
+                    self.assertNotIn(
+                        f"({q_ym})",
+                        utter_body,
+                        f"future q_date month ({q_ym}) leaked into session body: {utter_body!r}",
+                    )
+                    asst_lines = [ln for ln in body_lines[1:] if ln.startswith("assistant:")]
+                    for aln in asst_lines:
+                        self.assertIsNone(
+                            _re.search(r"\byou\b[^.]*\bmy\b", aln, _re.IGNORECASE),
+                            f"pronoun bug in assistant line: {aln!r}",
+                        )
+                    if bid in req_l_set:
+                        self.assertNotIn("morning errands", utter_body)
+                        self.assertNotIn("before dinner", utter_body)
+                        if int(rs["archetype"]) in (3, 4, 5):
+                            total_tm_supp += 1
+                            if utter_body.startswith("user: Today I "):
+                                today_supp += 1
+                    else:
+                        if utter_body.startswith("user: Today I "):
+                            today_dist += 1
+                if int(rs["archetype"]) == 5:
+                    s1_u = body_by_bid_l[req_l[0]]
+                    if any(ph in s1_u for ph in canon_first_phrases):
+                        pair_canon_first += 1
+                    else:
+                        pair_canon_second += 1
+            self.assertGreater(today_dist, 50, "distractors must include 'Today I ' lead-ins")
+            self.assertLess(today_supp / max(1, total_tm_supp), 0.35, "'Today I ' must not dominate tm supports")
+            self.assertGreater(pair_canon_first, 12, f"arch==5 missing forward order: {pair_canon_first}/{pair_canon_second}")
+            self.assertGreater(pair_canon_second, 12, f"arch==5 missing flipped order: {pair_canon_first}/{pair_canon_second}")
+
+            # Verify stratified pool recognizes & prioritizes commercial_singlesession_dialogue_qa!
+            strat_rows = [
+                {"id": "ms1", "source": "commercial_multisession_dialogue_qa"},
+                {"id": "ss1", "source": "commercial_singlesession_dialogue_qa"},
+                {"id": "ab1", "source": "commercial_multisession_dialogue_abs"},
+                {"id": "pr1", "source": "commercial_concise_prose_qa"},
+            ]
+            pooled = ns["build_stratified_nearmiss_prose_qa_pool"](strat_rows, rng=_random.Random(7))
+            self.assertEqual(
+                [r["source"] for r in pooled],
+                [
+                    "commercial_multisession_dialogue_qa",
+                    "commercial_singlesession_dialogue_qa",
+                    "commercial_multisession_dialogue_abs",
+                    "commercial_concise_prose_qa",
+                ],
+            )
+
+            # Audit Fix B rows: BOTH s1 and s2 dropped with 0 leaked facts & exact 8-slot header parity!
+            abs_by_pair = {r["minimal_pair_id"]: r for r in ms_abs}
+            for rp in ms_pos:
+                ra = abs_by_pair[rp["minimal_pair_id"]]
+                self.assertEqual(ra["question"], rp["question"])
+                self.assertTrue(ra["is_abstain"])
+                self.assertEqual(ra["answer"], bdpo.CANONICAL_ABSTENTION_TEXT)
+                self.assertEqual(ra["dropped_support_slot"], "both")
+                self.assertEqual(ra["dropped_support_slots"], [0, 1])
+                self.assertTrue(ra["drop_both_supports"])
+                self.assertEqual(ra["required_chunk_ids"], [])
+                b1, b2 = rp["bridge_doc_ids"]
+                p_blks = bnm._parse_mem_blocks_with_unclosed(rp["doc_txt"])
+                a_blks = bnm._parse_mem_blocks_with_unclosed(ra["doc_txt"])
+                self.assertEqual(len(a_blks), 8)
+                p_map = {bid: body for bid, _attrs, body in p_blks}
+                p_hdrs = [(bid, body.splitlines()[0]) for bid, _attrs, body in p_blks]
+                a_hdrs = [(bid, body.splitlines()[0]) for bid, _attrs, body in a_blks]
+                self.assertEqual(a_hdrs, p_hdrs)
+                s1_utt = "\n".join(p_map[b1].splitlines()[1:])
+                s2_utt = "\n".join(p_map[b2].splitlines()[1:])
+                for bid, _attrs, body in a_blks:
+                    self.assertNotIn(s1_utt, body, f"s1 leaked into D- slot {bid} of {ra['id']}")
+                    self.assertNotIn(s2_utt, body, f"s2 leaked into D- slot {bid} of {ra['id']}")
+                    self.assertNotIn("$", body, f"currency leaked into D- slot {bid} of {ra['id']}")
+
+            # Verify default drop_both_supports=False preserves backward-compatible single-slot dropping
+            ms_def_rows, ms_def_stats = bnm.build_commercial_multisession_dialogue_rows(
+                n_pos=8, n_abs=8, chunks_per_row=8, seed=111
+            )
+            self.assertFalse(ms_def_stats["drop_both_supports"])
+            for r_def in (r for r in ms_def_rows if r["is_abstain"]):
+                self.assertIn(r_def["dropped_support_slot"], (0, 1))
+                self.assertNotIn("drop_both_supports", r_def)
+
+            # Verify verify_zero_eval_leakage fails closed if an eval question overlaps single-session!
+            leak_eval_p = td / "leak_eval.jsonl"
+            leak_eval_p.write_text(
+                _json.dumps({"question": ss_rows[0]["question"], "doc_txt": "unrelated"}) + "\n",
+                encoding="utf-8",
+            )
+            eq_h, ep_h, _ = bnm.load_eval_leakage_hashes([leak_eval_p])
+            with self.assertRaises(ValueError):
+                bnm.verify_zero_eval_leakage(ss_rows, eq_h, ep_h, require_non_empty_eval=True)
+
+    def test_batch11_teacher_kl_and_source_gated_brier(self) -> None:
+        """Batch 11 (`#1357` / `mcode #1348` / `opencode #1351` / `grok #1352`):
+        - `--w20-teacher-kl-eos-prose-only` strips EOS strictly from `teacher_kl` on non-prose rows
+          while keeping CE EOS supervision untouched and keeping teacher EOS on `CONCISE_PROSE_LOSS_SOURCES`.
+        - `--w20-teacher-kl-skip-abstain` gates full-doc `teacher_kl` off on abstention rows.
+        - `--w20-brier-dialogue-ins-weight` validates finite > 0 and overrides
+          `--w20-abstention-brier-ins-weight` ONLY on `source == "commercial_multisession_dialogue_abs"`.
+        """
+        import argparse as _argparse
+
+        ns = TestHotfix756PureStdlib._load_lora_helpers(
+            {"CONCISE_PROSE_LOSS_SOURCES"},
+            {
+                "should_apply_teacher_kl",
+                "should_exclude_eos_from_teacher_kl",
+                "resolve_w20_brier_ins_weight",
+                "validate_p10b_distill_args",
+                "build_arg_parser",
+            },
+            extra_ns={
+                "argparse": _argparse,
+                "DEFAULT_PRIMARY_MODEL": "gemma-4-e4b-it",
+                "SCOPE_LAYERS": {"fa_plus_22": (5, 11, 17, 22, 23)},
+            },
+        )
+
+        # 1. Backward-compatible CLI defaults
+        args_def = ns["build_arg_parser"]().parse_args(["--output-dir", "/tmp/b11_out"])
+        self.assertFalse(args_def.w20_teacher_kl_eos_prose_only)
+        self.assertFalse(args_def.w20_teacher_kl_skip_abstain)
+        self.assertIsNone(args_def.w20_brier_dialogue_ins_weight)
+
+        # 2. Validation for --w20-brier-dialogue-ins-weight
+        ns["validate_p10b_distill_args"](w20_brier_dialogue_ins_weight=None)
+        ns["validate_p10b_distill_args"](w20_brier_dialogue_ins_weight=1.5)
+        for bad_w in (0.0, -0.5, float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {bad_w!r}"):
+                ns["validate_p10b_distill_args"](w20_brier_dialogue_ins_weight=bad_w)
+
+        # 3. Helper contracts
+        self.assertFalse(
+            ns["should_apply_teacher_kl"](teacher_kl_weight=0.0, is_abstain_ex=False, skip_abstain=False)
+        )
+        self.assertTrue(
+            ns["should_apply_teacher_kl"](teacher_kl_weight=0.3, is_abstain_ex=True, skip_abstain=False)
+        )
+        self.assertFalse(
+            ns["should_apply_teacher_kl"](teacher_kl_weight=0.3, is_abstain_ex=True, skip_abstain=True)
+        )
+        self.assertTrue(
+            ns["should_apply_teacher_kl"](teacher_kl_weight=0.3, is_abstain_ex=False, skip_abstain=True)
+        )
+
+        # EOS prose-only gating: concise prose keeps EOS; dialogue & v4_sft/L120 strip EOS!
+        for prose_src in ns["CONCISE_PROSE_LOSS_SOURCES"]:
+            self.assertFalse(
+                ns["should_exclude_eos_from_teacher_kl"](source=prose_src, eos_prose_only=False)
+            )
+            self.assertFalse(
+                ns["should_exclude_eos_from_teacher_kl"](source=prose_src, eos_prose_only=True)
+            )
+        for non_prose_src in (
+            "commercial_multisession_dialogue_qa",
+            "commercial_singlesession_dialogue_qa",
+            "commercial_multisession_dialogue_abs",
+            "v4_sft",
+            "nearmiss_pos_twin",
+            "L120",
+            "",
+        ):
+            self.assertFalse(
+                ns["should_exclude_eos_from_teacher_kl"](source=non_prose_src, eos_prose_only=False)
+            )
+            self.assertTrue(
+                ns["should_exclude_eos_from_teacher_kl"](source=non_prose_src, eos_prose_only=True)
+            )
+
+        # Source-gated Brier ins weight: applies override ONLY to commercial_multisession_dialogue_abs!
+        self.assertAlmostEqual(
+            ns["resolve_w20_brier_ins_weight"](
+                source="commercial_multisession_dialogue_abs",
+                is_abstain_ex=True,
+                default_ins_weight=4.0,
+                dialogue_ins_weight=1.25,
+            ),
+            1.25,
+        )
+        self.assertAlmostEqual(
+            ns["resolve_w20_brier_ins_weight"](
+                source="commercial_multisession_dialogue_abs",
+                is_abstain_ex=True,
+                default_ins_weight=4.0,
+                dialogue_ins_weight=None,
+            ),
+            4.0,
+        )
+        for other_abs_src in (
+            "commercial_nearmiss_abs",
+            "nearmiss_abs_twin",
+            "squad2_nearmiss_abs",
+            "cf:insufficient",
+        ):
+            self.assertAlmostEqual(
+                ns["resolve_w20_brier_ins_weight"](
+                    source=other_abs_src,
+                    is_abstain_ex=True,
+                    default_ins_weight=4.0,
+                    dialogue_ins_weight=1.25,
+                ),
+                4.0,
+            )
+        self.assertAlmostEqual(
+            ns["resolve_w20_brier_ins_weight"](
+                source="commercial_multisession_dialogue_abs",
+                is_abstain_ex=False,
+                default_ins_weight=4.0,
+                dialogue_ins_weight=1.25,
+            ),
+            1.0,
+        )
+
+        # 4. PyTorch numerical verification of teacher_kl_exclude_eos_ids in _compute_weighted_ce_loss_with_offsets
+        if HAS_TORCH:
+            import torch
+            import train_approach2_mongrel_kv_lora as t2
+
+            # Verify live module CLI defaults too
+            live_args = t2.build_arg_parser().parse_args(["--output-dir", "/tmp/b11_out"])
+            self.assertFalse(live_args.w20_teacher_kl_eos_prose_only)
+            self.assertFalse(live_args.w20_teacher_kl_skip_abstain)
+            self.assertIsNone(live_args.w20_brier_dialogue_ins_weight)
+
+            vocab = 16
+            eos_id = 15
+            # q_len=2, ans = [5, 6, 15(EOS)] -> qa_ids len = 5, shifted positions 1, 2, 3 correspond to targets 5, 6, 15
+            qa_ids = [1, 2, 5, 6, eos_id]
+            ans_text = "ab"
+            ans_offsets = [(0, 1), (1, 2)]
+            q_len = 2
+
+            s_logits = torch.zeros((1, len(qa_ids), vocab), dtype=torch.float32)
+            s_logits[0, 1, 5] = 2.0
+            s_logits[0, 2, 6] = 2.0
+            s_logits[0, 3, eos_id] = 2.0
+            # Teacher matches student identically on non-EOS tokens (pos 1, 2), diverges strongly on EOS (pos 3)
+            t_logits = s_logits.clone()
+            t_logits[0, 3, eos_id] = -4.0
+            t_logits[0, 3, 7] = 5.0
+
+            loss_ce_only, kl_none = t2._compute_weighted_ce_loss_with_offsets(
+                torch, s_logits, qa_ids, ans_text, ans_offsets, q_len, (), 1.0
+            )
+            self.assertIsNone(kl_none)
+
+            loss_with_eos_kl, kl_with_eos = t2._compute_weighted_ce_loss_with_offsets(
+                torch,
+                s_logits,
+                qa_ids,
+                ans_text,
+                ans_offsets,
+                q_len,
+                (),
+                1.0,
+                teacher_logits=t_logits,
+                teacher_kl_weight=0.5,
+                teacher_kl_temp=1.0,
+                teacher_kl_exclude_eos_ids=None,
+            )
+            self.assertIsNotNone(kl_with_eos)
+            self.assertGreater(float(kl_with_eos), 0.5)
+            self.assertGreater(float(loss_with_eos_kl.item()), float(loss_ce_only.item()) + 0.25)
+
+            # Stripping EOS from teacher_kl drops KL to ~0 while keeping CE loss (including EOS CE!) exact!
+            loss_no_eos_kl, kl_no_eos = t2._compute_weighted_ce_loss_with_offsets(
+                torch,
+                s_logits,
+                qa_ids,
+                ans_text,
+                ans_offsets,
+                q_len,
+                (),
+                1.0,
+                teacher_logits=t_logits,
+                teacher_kl_weight=0.5,
+                teacher_kl_temp=1.0,
+                teacher_kl_exclude_eos_ids=[eos_id],
+            )
+            self.assertIsNotNone(kl_no_eos)
+            self.assertLess(float(kl_no_eos), 1e-6)
+            self.assertAlmostEqual(float(loss_no_eos_kl.item()), float(loss_ce_only.item()), places=5)
+
+            # Verify CE still supervises EOS even when teacher_kl strips EOS!
+            s_logits_bad_eos = s_logits.clone()
+            s_logits_bad_eos[0, 3, eos_id] = -3.0
+            loss_bad_eos, kl_bad_eos = t2._compute_weighted_ce_loss_with_offsets(
+                torch,
+                s_logits_bad_eos,
+                qa_ids,
+                ans_text,
+                ans_offsets,
+                q_len,
+                (),
+                1.0,
+                teacher_logits=t_logits,
+                teacher_kl_weight=0.5,
+                teacher_kl_temp=1.0,
+                teacher_kl_exclude_eos_ids=[eos_id],
+            )
+            self.assertLess(float(kl_bad_eos), 1e-6)
+            self.assertGreater(float(loss_bad_eos.item()), float(loss_no_eos_kl.item()) + 0.5)
+
+            # Edge case: EOS-only answer with teacher_kl_exclude_eos_ids=[eos_id] skips KL cleanly (no NaN)
+            loss_eos_only, kl_eos_only = t2._compute_weighted_ce_loss_with_offsets(
+                torch,
+                s_logits[:, :3, :],
+                [1, 2, eos_id],
+                "",
+                [],
+                2,
+                (),
+                1.0,
+                teacher_logits=t_logits[:, :3, :],
+                teacher_kl_weight=0.5,
+                teacher_kl_temp=1.0,
+                teacher_kl_exclude_eos_ids=[eos_id],
+            )
+            self.assertIsNone(kl_eos_only)
+            self.assertTrue(torch.isfinite(loss_eos_only))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -31,6 +31,7 @@ Directly closes the two Batch-7 residual gaps (`#1075`/`#1076`) with 100% eval-d
 from __future__ import annotations
 
 import argparse
+import datetime
 import gzip
 import hashlib
 import json
@@ -2704,6 +2705,117 @@ def build_commercial_clean_concise_and_bridge_rows(
     }
 
 
+def _fmt_iso_date(year: int, month: int, day: int) -> str:
+    return f"{year:04d}-{month:02d}-{day:02d}"
+
+
+def _add_calendar_days(year: int, month: int, day: int, delta: int) -> Tuple[int, int, int]:
+    # Simple deterministic 28-day-per-month calendar safe for valid ISO dates!
+    total = (year * 12 + (month - 1)) * 28 + (day - 1) + int(delta)
+    y_m, d0 = divmod(total, 28)
+    y, m0 = divmod(y_m, 12)
+    return y, m0 + 1, d0 + 1
+
+
+# Disjoint everyday background dialogue sessions (NO currency `$`, NO competing task counts/totals!)
+_COMMERCIAL_DIALOGUE_BG_TEMPLATES: Tuple[Tuple[str, str, str], ...] = (
+    (
+        "plants",
+        "I moved the potted rosemary and thyme onto the south windowsill after checking the soil moisture.",
+        "South-facing light helps Mediterranean herbs thrive; just rotate the clay pots once a week so stems grow evenly.",
+    ),
+    (
+        "library",
+        "I returned the regional geology field guide to the neighborhood branch before the late afternoon drizzle started.",
+        "Returning it ahead of the rain was smart—did you reserve the next volume on coastal rock formations?",
+    ),
+    (
+        "cycling",
+        "I checked the tire tread and oiled the chain on my commuter bicycle before heading out to the riverside path.",
+        "Keeping the drivetrain lubricated makes hills much smoother and reduces wear on the cassette.",
+    ),
+    (
+        "baking",
+        "I rested the sourdough starter near the warm oven vent so the evening loaf develops an airy crumb.",
+        "A steady ambient warmth speeds fermentation cleanly; score the crust right before sliding it onto the stone.",
+    ),
+    (
+        "weather",
+        "The barometer dropped sharply this morning and a cool breeze came off the harbor before noon.",
+        "That usually signals a brief coastal shower by early evening, so a light shell jacket should be enough.",
+    ),
+    (
+        "music",
+        "I replaced the worn treble strings on my acoustic guitar and let the tuning settle overnight.",
+        "Fresh phosphor-bronze strings stretch slightly at first, so one more quick tune tomorrow will lock pitch in.",
+    ),
+    (
+        "hiking",
+        "We took the cedar ridge loop early to avoid afternoon glare and spotted hawks gliding over the bluff.",
+        "Morning visibility along the ridge is unbeatable, especially right after a clear cool night.",
+    ),
+    (
+        "pantry",
+        "I labeled the glass spice jars with fresh chalk tags and moved the cardamom beside the cinnamon sticks.",
+        "Airtight jars kept away from stove steam preserve whole-spice aroma far longer.",
+    ),
+    (
+        "reading",
+        "Our neighborhood reading group voted to pick a historical maritime biography for next month's meeting.",
+        "Maritime biographies spark lively discussion—especially when paired with old harbor charts.",
+    ),
+    (
+        "petcare",
+        "I brushed the terrier's coat after our morning park walk and cleaned mud off the leash clip.",
+        "Regular brushing right after damp walks prevents tangles and keeps dirt off the hallway rug.",
+    ),
+    (
+        "home_maint",
+        "I cleared dry maple leaves out of the porch downspout so autumn rain drains cleanly away from the steps.",
+        "Checking the downspouts before heavy rain saves a lot of trouble with pooling water.",
+    ),
+    (
+        "transit",
+        "The express commuter ferry shifted to its winter timetable this week with calmer morning crossings.",
+        "Winter departures are usually quieter and easier to board with a backpack.",
+    ),
+    (
+        "coffee",
+        "I switched to a medium-roast washed bean and dialed the hand grinder slightly finer for pour-over.",
+        "A slightly finer grind balances acidity and sweetness cleanly in a cone dripper.",
+    ),
+    (
+        "chess",
+        "I practiced endgame rook puzzles at the community center table before dinner.",
+        "Rook endgames reward patience—keeping your king active makes all the difference.",
+    ),
+    (
+        "woodwork",
+        "I wiped linseed oil onto the walnut cutting board so the grain stays sealed against kitchen moisture.",
+        "Letting a thin coat soak in overnight leaves a smooth satin finish without tackiness.",
+    ),
+    (
+        "podcast",
+        "I queued up an architecture history podcast about timber-frame bridges for tomorrow's walk.",
+        "Timber-frame truss design has a fascinating history across mountain valleys.",
+    ),
+)
+
+
+def _build_commercial_dialogue_bg_pool(ep_h: Set[str]) -> List[Tuple[str, str, Set[str]]]:
+    bg_pool: List[Tuple[str, str, Set[str]]] = []
+    n_tpl = len(_COMMERCIAL_DIALOGUE_BG_TEMPLATES)
+    for idx in range(96):
+        tag, u_t, a_t = _COMMERCIAL_DIALOGUE_BG_TEMPLATES[idx % n_tpl]
+        variant = "" if idx < n_tpl else f" (noted during week {1 + (idx // n_tpl)} routine)"
+        raw_body = f"user: {u_t}{variant}\nassistant: {a_t}"
+        b_hs = _body_passage_hashes(raw_body)
+        if b_hs & ep_h:
+            continue
+        bg_pool.append((tag, raw_body, b_hs))
+    return bg_pool
+
+
 def build_commercial_multisession_dialogue_rows(
     *,
     n_pos: int = 0,
@@ -2713,10 +2825,11 @@ def build_commercial_multisession_dialogue_rows(
     eval_q_hashes: Optional[Set[str]] = None,
     eval_p_hashes: Optional[Set[str]] = None,
     id_cursor_start: int = 980_000,
+    drop_both_supports: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Batch 10 (`#1187` / `#1179` / `#1182`): 100% first-party commercial-clean *dated two-session
-    dialogue aggregation* SFT + matched near-miss abstention twins (ZERO `squad_v2`, ZERO HotpotQA,
-    ZERO LongMemEval text).
+    """Batch 10 (`#1187` / `#1179` / `#1182`) + Batch 11 (`#1357`): 100% first-party commercial-clean
+    *dated two-session dialogue aggregation* SFT + matched near-miss abstention twins (ZERO `squad_v2`,
+    ZERO HotpotQA, ZERO LongMemEval text).
 
     Properties:
       - Sources: `"commercial_multisession_dialogue_qa"` (pos) & `"commercial_multisession_dialogue_abs"` (abs)
@@ -2728,8 +2841,11 @@ def build_commercial_multisession_dialogue_rows(
         archetypes (two-session expense sum, difference vs goal, unit-cost division, two-session
         count total, remaining budget subtraction, temporal preference/plan update) so
         `--long-ans-anti-eos-min-words 9` and `same_path_rag_kl` EOS retention BOTH fire cleanly!
-      - Matched `commercial_multisession_dialogue_abs` twins drop Session 2 while preserving exact
-        `[mem:ID]`s, slot layout, and disjoint everyday distractors (zero distractor bleed!).
+      - Matched `commercial_multisession_dialogue_abs` twins drop either 1 support session
+        (`drop_both_supports=False`, default) or BOTH `s1` and `s2` (`drop_both_supports=True`,
+        leaving 0 relevant sessions to match true LongMemEval-S `_abs` empty support!) while
+        preserving exact `(mem_id, Session S{k}, date)` headers across all `k` slots and disjoint
+        everyday distractors (zero header shortcut, zero distractor bleed!).
     """
     want_pos = max(0, int(n_pos))
     want_abs = max(0, int(n_abs))
@@ -2737,6 +2853,7 @@ def build_commercial_multisession_dialogue_rows(
         return [], {
             "commercial_multisession_dialogue_qa": 0,
             "commercial_multisession_dialogue_abs": 0,
+            "drop_both_supports": bool(drop_both_supports),
             "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
             "filtered_eval_q": 0,
             "filtered_eval_p": 0,
@@ -2748,119 +2865,16 @@ def build_commercial_multisession_dialogue_rows(
     eq_h = eval_q_hashes or set()
     ep_h = eval_p_hashes or set()
     rng = random.Random(int(seed) + 7919)
+    _fmt_date = _fmt_iso_date
+    _add_days = _add_calendar_days
 
-    def _fmt_date(year: int, month: int, day: int) -> str:
-        return f"{year:04d}-{month:02d}-{day:02d}"
-
-    def _add_days(year: int, month: int, day: int, delta: int) -> Tuple[int, int, int]:
-        # Simple deterministic 28-day-per-month calendar safe for valid ISO dates!
-        total = (year * 12 + (month - 1)) * 28 + (day - 1) + int(delta)
-        y_m, d0 = divmod(total, 28)
-        y, m0 = divmod(y_m, 12)
-        return y, m0 + 1, d0 + 1
-
-    # Disjoint everyday background dialogue sessions (NO currency `$`, NO competing task counts/totals!)
-    bg_templates: Tuple[Tuple[str, str, str], ...] = (
-        (
-            "plants",
-            "I moved the potted rosemary and thyme onto the south windowsill after checking the soil moisture.",
-            "South-facing light helps Mediterranean herbs thrive; just rotate the clay pots once a week so stems grow evenly.",
-        ),
-        (
-            "library",
-            "I returned the regional geology field guide to the neighborhood branch before the late afternoon drizzle started.",
-            "Returning it ahead of the rain was smart—did you reserve the next volume on coastal rock formations?",
-        ),
-        (
-            "cycling",
-            "I checked the tire tread and oiled the chain on my commuter bicycle before heading out to the riverside path.",
-            "Keeping the drivetrain lubricated makes hills much smoother and reduces wear on the cassette.",
-        ),
-        (
-            "baking",
-            "I rested the sourdough starter near the warm oven vent so the evening loaf develops an airy crumb.",
-            "A steady ambient warmth speeds fermentation cleanly; score the crust right before sliding it onto the stone.",
-        ),
-        (
-            "weather",
-            "The barometer dropped sharply this morning and a cool breeze came off the harbor before noon.",
-            "That usually signals a brief coastal shower by early evening, so a light shell jacket should be enough.",
-        ),
-        (
-            "music",
-            "I replaced the worn treble strings on my acoustic guitar and let the tuning settle overnight.",
-            "Fresh phosphor-bronze strings stretch slightly at first, so one more quick tune tomorrow will lock pitch in.",
-        ),
-        (
-            "hiking",
-            "We took the cedar ridge loop early to avoid afternoon glare and spotted hawks gliding over the bluff.",
-            "Morning visibility along the ridge is unbeatable, especially right after a clear cool night.",
-        ),
-        (
-            "pantry",
-            "I labeled the glass spice jars with fresh chalk tags and moved the cardamom beside the cinnamon sticks.",
-            "Airtight jars kept away from stove steam preserve whole-spice aroma far longer.",
-        ),
-        (
-            "reading",
-            "Our neighborhood reading group voted to pick a historical maritime biography for next month's meeting.",
-            "Maritime biographies spark lively discussion—especially when paired with old harbor charts.",
-        ),
-        (
-            "petcare",
-            "I brushed the terrier's coat after our morning park walk and cleaned mud off the leash clip.",
-            "Regular brushing right after damp walks prevents tangles and keeps dirt off the hallway rug.",
-        ),
-        (
-            "home_maint",
-            "I cleared dry maple leaves out of the porch downspout so autumn rain drains cleanly away from the steps.",
-            "Checking the downspouts before heavy rain saves a lot of trouble with pooling water.",
-        ),
-        (
-            "transit",
-            "The express commuter ferry shifted to its winter timetable this week with calmer morning crossings.",
-            "Winter departures are usually quieter and easier to board with a backpack.",
-        ),
-        (
-            "coffee",
-            "I switched to a medium-roast washed bean and dialed the hand grinder slightly finer for pour-over.",
-            "A slightly finer grind balances acidity and sweetness cleanly in a cone dripper.",
-        ),
-        (
-            "chess",
-            "I practiced endgame rook puzzles at the community center table before dinner.",
-            "Rook endgames reward patience—keeping your king active makes all the difference.",
-        ),
-        (
-            "woodwork",
-            "I wiped linseed oil onto the walnut cutting board so the grain stays sealed against kitchen moisture.",
-            "Letting a thin coat soak in overnight leaves a smooth satin finish without tackiness.",
-        ),
-        (
-            "podcast",
-            "I queued up an architecture history podcast about timber-frame bridges for tomorrow's walk.",
-            "Timber-frame truss design has a fascinating history across mountain valleys.",
-        ),
-    )
-
-    bg_pool: List[Tuple[str, str, Set[str]]] = []
-    for idx in range(96):
-        tag, u_t, a_t = bg_templates[idx % len(bg_templates)]
-        variant = (
-            ""
-            if idx < len(bg_templates)
-            else f" (noted during week {1 + (idx // len(bg_templates))} routine)"
-        )
-        raw_body = f"user: {u_t}{variant}\nassistant: {a_t}"
-        b_hs = _body_passage_hashes(raw_body)
-        if b_hs & ep_h:
-            continue
-        bg_pool.append((tag, raw_body, b_hs))
+    bg_pool = _build_commercial_dialogue_bg_pool(ep_h)
 
     if len(bg_pool) < k:
         return [], {
             "commercial_multisession_dialogue_qa": 0,
             "commercial_multisession_dialogue_abs": 0,
+            "drop_both_supports": bool(drop_both_supports),
             "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
             "filtered_eval_q": 0,
             "filtered_eval_p": 0,
@@ -3103,14 +3117,19 @@ def build_commercial_multisession_dialogue_rows(
         if not need_pos_here and not need_abs_here:
             break
 
-        # Sample (k - 1) disjoint everyday background sessions (first k-2 shared between D+ and D-,
-        # last 1 replaces either s1 or s2 in D- with 50/50 probability using the EXACT SAME header!).
+        # Sample disjoint everyday background sessions:
+        # - drop_both_supports=False: need (k - 1) sessions (first k-2 shared between D+ and D-,
+        #   last 1 replaces either s1 or s2 in D- with 50/50 probability using the EXACT SAME header!).
+        # - drop_both_supports=True: need k sessions (first k-2 shared, plus 2 distinct replacements
+        #   for BOTH s1 AND s2 reusing s1_hdr and s2_hdr -> 0 relevant sessions in D- while keeping
+        #   100% identical `(mem_id, Session S{k}, date)` headers across all k slots!).
+        need_bg = k if bool(drop_both_supports) else (k - 1)
         bg_cands = list(bg_pool)
         rng.shuffle(bg_cands)
         chosen_bg: List[str] = []
         used_tags: Set[str] = set()
         for tag, b_txt, _bhs in bg_cands:
-            if len(chosen_bg) >= (k - 1):
+            if len(chosen_bg) >= need_bg:
                 break
             if tag in used_tags:
                 continue
@@ -3118,7 +3137,7 @@ def build_commercial_multisession_dialogue_rows(
                 continue
             used_tags.add(tag)
             chosen_bg.append(b_txt)
-        if len(chosen_bg) < (k - 1):
+        if len(chosen_bg) < need_bg:
             continue
 
         # `#1237` P0-1: Draw ALL `k` session dates strictly `< q_date` and ALL `k` session IDs from
@@ -3140,12 +3159,21 @@ def build_commercial_multisession_dialogue_rows(
             f"Session S{chron_sids[ci]} ({chron_dates[ci]}):\n{d_body}"
             for ci, d_body in zip(other_chron_idxs, chosen_bg[: k - 2])
         ]
-        # Randomly drop EITHER s1 or s2 on D- twin, reusing that exact dropped slot's `(S{k}, date)`!
-        drop_which = rng.choice((0, 1))
-        repl_hdr = s1_hdr if drop_which == 0 else s2_hdr
-        repl_full = f"{repl_hdr}\n{chosen_bg[k - 2]}"
+        if bool(drop_both_supports):
+            drop_which = -1
+            repl1_full = f"{s1_hdr}\n{chosen_bg[k - 2]}"
+            repl2_full = f"{s2_hdr}\n{chosen_bg[k - 1]}"
+            check_passages = [s1_full, s2_full, repl1_full, repl2_full] + shared_dists
+        else:
+            # Randomly drop EITHER s1 or s2 on D- twin, reusing that exact dropped slot's `(S{k}, date)`!
+            drop_which = rng.choice((0, 1))
+            repl_hdr = s1_hdr if drop_which == 0 else s2_hdr
+            repl_full = f"{repl_hdr}\n{chosen_bg[k - 2]}"
+            repl1_full = repl_full if drop_which == 0 else s1_full
+            repl2_full = repl_full if drop_which == 1 else s2_full
+            check_passages = [s1_full, s2_full, repl_full] + shared_dists
 
-        if any(_body_passage_hashes(txt) & ep_h for txt in ([s1_full, s2_full, repl_full] + shared_dists)):
+        if any(_body_passage_hashes(txt) & ep_h for txt in check_passages):
             filtered_p += 1
             continue
 
@@ -3186,36 +3214,518 @@ def build_commercial_multisession_dialogue_rows(
 
         if need_abs_here:
             raw_abs = [
-                (id1, 'kind="session" state="active"', repl_full if drop_which == 0 else s1_full),
-                (id2, 'kind="session" state="active"', repl_full if drop_which == 1 else s2_full),
+                (id1, 'kind="session" state="active"', repl1_full),
+                (id2, 'kind="session" state="active"', repl2_full),
             ] + [
                 (did, 'kind="session" state="active"', d_txt)
                 for d_txt, did in zip(shared_dists, row_ids[2:])
             ]
             abs_blocks = [raw_abs[i] for i in slot_order]
-            out_rows.append(
-                {
-                    "id": f"comm_ms_abs_{emitted_abs:04d}",
-                    "question": sc["question"],
-                    "doc_txt": _format_mem_result_blocks(abs_blocks),
-                    "answer": CANONICAL_ABSTENTION_TEXT,
-                    "source": "commercial_multisession_dialogue_abs",
-                    "domain": "commercial_multisession_dialogue_abs",
-                    "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
-                    "archetype": int(sc["arch"]),
-                    "dropped_support_slot": int(drop_which),
-                    "is_abstain": True,
-                    "abstain": True,
-                    "required_chunk_ids": [],
-                    "minimal_pair_id": pair_id if need_pos_here else "",
-                    "minimal_pair_role": "d_minus" if need_pos_here else "",
-                }
-            )
+            abs_row: Dict[str, Any] = {
+                "id": f"comm_ms_abs_{emitted_abs:04d}",
+                "question": sc["question"],
+                "doc_txt": _format_mem_result_blocks(abs_blocks),
+                "answer": CANONICAL_ABSTENTION_TEXT,
+                "source": "commercial_multisession_dialogue_abs",
+                "domain": "commercial_multisession_dialogue_abs",
+                "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
+                "archetype": int(sc["arch"]),
+                "dropped_support_slot": "both" if bool(drop_both_supports) else int(drop_which),
+                "is_abstain": True,
+                "abstain": True,
+                "required_chunk_ids": [],
+                "minimal_pair_id": pair_id if need_pos_here else "",
+                "minimal_pair_role": "d_minus" if need_pos_here else "",
+            }
+            if bool(drop_both_supports):
+                abs_row["dropped_support_slots"] = [0, 1]
+                abs_row["drop_both_supports"] = True
+            out_rows.append(abs_row)
             emitted_abs += 1
 
     return out_rows, {
         "commercial_multisession_dialogue_qa": emitted_pos,
         "commercial_multisession_dialogue_abs": emitted_abs,
+        "drop_both_supports": bool(drop_both_supports),
+        "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
+        "filtered_eval_q": filtered_q,
+        "filtered_eval_p": filtered_p,
+    }
+
+
+def build_commercial_singlesession_dialogue_rows(
+    *,
+    n_pos: int = 0,
+    chunks_per_row: int = 8,
+    seed: int = 20261227,
+    eval_q_hashes: Optional[Set[str]] = None,
+    eval_p_hashes: Optional[Set[str]] = None,
+    id_cursor_start: int = 1_080_000,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Batch 11 (`#1357` / `#1367` / `grok #1352`): 100% first-party commercial-clean *dated
+    single-session user-fact (`ss-u`) & temporal-reasoning (`tm`) dialogue QA* positive rows
+    (ZERO `squad_v2`, ZERO HotpotQA, ZERO LongMemEval text).
+
+    Properties:
+      - Source: `"commercial_singlesession_dialogue_qa"` — STRICTLY NOT in
+        `CONCISE_PROSE_LOSS_SOURCES` so dialogue answers retain natural cited completeness!
+      - Format: `[Current date: YYYY-MM-DD]` question prefix + `k` (`8`) dated
+        `Session S{k} (YYYY-MM-DD):` dialogue chunks (`sdate < q_date`, uniform shuffled `S{k}`
+        IDs & permuted `[mem:ID]`s, 0-bit header/date shortcut!).
+      - Balanced 50% `ss-u` (`arch 0,1,2`: 1 support session + `k-1` non-leaking everyday
+        distractors covering specific `User:` facts/names/preferences, single-session user
+        numbers/costs/quantities, and within-session user updates) + 50% `tm` (`arch 3,4,5`:
+        real Gregorian calendar `datetime.date` arithmetic for exact days/weeks elapsed,
+        exact session-header date lookup & exact months elapsed [1 support + `k-1` distractors],
+        and two-session earlier/more-recently temporal ordering [2 supports + `k-2` distractors])!
+    """
+    want_pos = max(0, int(n_pos))
+    if want_pos <= 0:
+        return [], {
+            "commercial_singlesession_dialogue_qa": 0,
+            "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
+            "filtered_eval_q": 0,
+            "filtered_eval_p": 0,
+        }
+    k = int(chunks_per_row)
+    if k < 2:
+        raise ValueError(f"chunks_per_row must be >= 2 for single-session dialogue packs (got {k})")
+
+    eq_h = eval_q_hashes or set()
+    ep_h = eval_p_hashes or set()
+    rng = random.Random(int(seed) + 104729)
+
+    def _sub_exact_months(dt: datetime.date, months: int) -> datetime.date:
+        # Caller keeps dt.day in 1..28 so (year, month, day) is always a valid Gregorian date.
+        total_m = dt.year * 12 + (dt.month - 1) - int(months)
+        y, m0 = divmod(total_m, 12)
+        return datetime.date(y, m0 + 1, dt.day)
+
+    def _to_second_person(phrase: str) -> str:
+        return re.sub(r"\bmy\b", "your", phrase)
+
+    raw_bg_pool = _build_commercial_dialogue_bg_pool(ep_h)
+    # Vary lead-ins on a subset of single-session distractors so temporal phrasing ("Today I ...",
+    # "Earlier today ...") is never a support-only cue (`#1382` P1-2).
+    bg_pool: List[Tuple[str, str, Set[str]]] = []
+    for b_idx, (tag, raw_body, b_hs) in enumerate(raw_bg_pool):
+        if b_idx % 4 == 0 and raw_body.startswith("user: I "):
+            alt_body = "user: Today I " + raw_body[len("user: I ") :]
+            alt_hs = _body_passage_hashes(alt_body)
+            if not (alt_hs & ep_h):
+                bg_pool.append((tag, alt_body, alt_hs))
+                continue
+        elif b_idx % 4 == 1 and raw_body.startswith("user: I "):
+            alt_body = "user: Earlier today I " + raw_body[len("user: I ") :]
+            alt_hs = _body_passage_hashes(alt_body)
+            if not (alt_hs & ep_h):
+                bg_pool.append((tag, alt_body, alt_hs))
+                continue
+        bg_pool.append((tag, raw_body, b_hs))
+    if len(bg_pool) < (k - 1):
+        return [], {
+            "commercial_singlesession_dialogue_qa": 0,
+            "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
+            "filtered_eval_q": 0,
+            "filtered_eval_p": 0,
+        }
+
+    # arch == 0 (`ss-u`): specific detail/name/preference stated by `user:` in ONE dated session
+    user_detail_facts = (
+        ("portrait camera lens", "an 85mm prime lens", "camera bag"),
+        ("neighborhood picture framer", "Alder Street Frames", "gallery prints"),
+        ("touring kayak hull", "a 14-foot fiberglass touring kayak", "boathouse rack"),
+        ("vintage portable typewriter", "an Olivetti Lettera 32", "writing desk"),
+        ("community ceramics studio", "Kilnworks Cooperative", "pottery membership"),
+        ("afternoon tea blend", "roasted hojicha", "tea shelf"),
+        ("veterinary clinic", "Harborview Animal Care", "pet records"),
+        ("cello instructor", "Elena Morales", "weekly lessons"),
+        ("favorite coastal lighthouse", "Point Caldera Light", "shoreline walks"),
+        ("choir rehearsal hall", "St. Jude Parish Annex", "choral group"),
+        ("backyard telescope", "an 8-inch Dobsonian reflector", "stargazing log"),
+        ("favorite neighborhood bakery", "Marrowstone Hearth Bakery", "Saturday errands"),
+        ("fountain pen ink", "midnight blue-black", "daily journaling"),
+        ("winter soup broth", "roasted mushroom miso", "weeknight dinners"),
+    )
+    # arch == 1 (`ss-u`): specific single-session user cost/quantity/duration fact
+    single_cost_or_qty = (
+        ("cost", "merino hiking socks", 48, "outdoor outfitter"),
+        ("cost", "winter chimney inspection", 135, "hearth service"),
+        ("cost", "vintage binoculars calibration", 62, "optics bench"),
+        ("cost", "car battery replacement", 215, "local mechanic"),
+        ("cost", "temperature-controlled soldering iron", 54, "electronics shop"),
+        ("cost", "hand-planed cedar bench", 178, "neighborhood woodshop"),
+        ("qty", "archival storage boxes", 6, "print closet"),
+        ("qty", "jars of apricot jam", 14, "summer canning"),
+        ("qty", "hardcover novels", 18, "charity book bin"),
+        ("qty", "cardamom buns", 24, "neighbor potluck"),
+        ("qty", "indoor pool laps", 32, "morning workout"),
+        ("qty", "rolls of black-and-white film", 9, "darkroom tray"),
+    )
+    # arch == 2 (`ss-u`): specific single-session user knowledge update / schedule fact
+    knowledge_updates = (
+        ("spare house key", "the brass hallway bowl", "the cedar entryway box"),
+        ("weekly piano lesson", "Monday evenings", "Thursday afternoons"),
+        ("backup photo drive", "the study desk drawer", "the fireproof closet safe"),
+        ("volunteer shoreline shift", "Saturday mornings", "Sunday afternoons"),
+        ("book club hosting rotation", "Nadia", "Owen"),
+        ("dental clinic", "Oak Street Dental", "Riverfront Dental Care"),
+        ("workshop night thermostat setting", "64 degrees", "60 degrees"),
+        ("studio newsletter schedule", "every Friday", "the first Monday of each month"),
+        ("extra camping lantern", "the garage pegboard", "the attic gear trunk"),
+        ("emergency contact on file", "my cousin Marcus", "my sister Hannah"),
+        ("weekly swim lane reservation", "6:30 a.m.", "7:45 a.m."),
+        ("primary bike repair shop", "Northside Cyclery", "Harbor Spoke Works"),
+    )
+    # arch == 3 & 4 (`tm`): user activities anchored ONLY to the `Session S{k} (YYYY-MM-DD):` date!
+    temporal_activities = (
+        ("renew my regional park pass", "renewed my regional park pass"),
+        ("finish restoring the cedar canoe", "finished restoring the cedar canoe"),
+        ("submit my community garden application", "submitted my community garden application"),
+        ("adopt my rescue greyhound", "adopted my rescue greyhound"),
+        ("complete the coastal half marathon", "completed the coastal half marathon"),
+        ("install the basement dehumidifier", "installed the basement dehumidifier"),
+        ("pass my amateur radio exam", "passed my amateur radio exam"),
+        ("host the autumn watercolor workshop", "hosted the autumn watercolor workshop"),
+        ("pick up my custom eyeglasses", "picked up my custom eyeglasses"),
+        ("tune the upright parlor piano", "tuned the upright parlor piano"),
+        ("donate my extra camping stove", "donated my extra camping stove"),
+        ("replace the kitchen skylight seal", "replaced the kitchen skylight seal"),
+    )
+    event_items = (
+        ("botanical illustration lecture", "Port Townsend", "marine science hall"),
+        ("winter chamber recital", "Bellingham", "historic brick conservatory"),
+        ("maritime navigation exhibit", "Astoria", "riverfront heritage museum"),
+        ("neighborhood hand-tool swap", "Tacoma", "old timber freight depot"),
+        ("regional ceramics market", "Olympia", "waterfront pavilion"),
+        ("glassblowing demonstration", "Anacortes", "harbor craft foundry"),
+        ("public astronomy star party", "Ellensburg", "highland meadow overlook"),
+        ("wooden boat showcase", "Poulsbo", "marina boardwalk"),
+        ("coastal birding count", "Bandon", "estuary wildlife refuge"),
+        ("relief printmaking open studio", "Eugene", "courtyard print shop"),
+    )
+    # arch == 5 (`tm`): pairs of distinct dated user events for earlier / more-recently ordering
+    temporal_order_pairs = (
+        ("getting my passport renewed", "got my passport renewed", "painting the front porch railing", "painted the front porch railing"),
+        ("attending the symphony rehearsal", "attended the symphony rehearsal", "visiting the maritime lighthouse", "visited the maritime lighthouse"),
+        ("replacing the study desk chair", "replaced the study desk chair", "cleaning the greenhouse glass", "cleaned the greenhouse glass"),
+        ("taking the sourdough baking class", "took the sourdough baking class", "joining the kayak safety clinic", "joined the kayak safety clinic"),
+        ("framing the harbor charcoal print", "framed the harbor charcoal print", "repairing the patio cedar gate", "repaired the patio cedar gate"),
+        ("volunteering at the tool library", "volunteered at the tool library", "touring the botanical conservatory", "toured the botanical conservatory"),
+        ("buying my binoculars tripod adapter", "bought my binoculars tripod adapter", "donating my old winter coats", "donated my old winter coats"),
+        ("scheduling the annual chimney sweep", "scheduled the annual chimney sweep", "ordering the new canvas tent fly", "ordered the new canvas tent fly"),
+        ("finishing the knit wool scarf", "finished the knit wool scarf", "attending the timber bridge lecture", "attended the timber bridge lecture"),
+        ("planting the raised strawberry bed", "planted the raised strawberry bed", "tuning my acoustic mandolin", "tuned my acoustic mandolin"),
+    )
+
+    # Non-date context qualifiers ONLY — NEVER embed `q_date[:7]` or any future date in session bodies!
+    season_quals = (
+        "", " this spring", " this autumn", " over the winter", " for the summer",
+        " this quarter", " recently", " this season", " for the studio",
+        " at home", " this year", " during the week",
+        " on the weekend", " for the workshop", " in the neighborhood", " for the club",
+    )
+    extra_non_date_quals = (
+        "",
+        " in my personal log",
+        " for my household checklist",
+        " for my project notes",
+        " for my weekend list",
+        " in my studio notebook",
+        " for my annual tracker",
+        " for my local group",
+    )
+    # Shared neutral user/assistant templates drawn independently so phrasing NEVER leaks chronology!
+    tm_session_templates = (
+        ("user: I {past}{sfx} earlier today and checked it off my list.\nassistant: Good progress—I noted that you {past_you}."),
+        ("user: Earlier today I {past}{sfx} as planned.\nassistant: Got it—I recorded that you {past_you}."),
+        ("user: Quick note from today: I {past}{sfx}.\nassistant: Thanks for sharing—I logged that you {past_you}."),
+        ("user: I just {past}{sfx} today.\nassistant: Nice milestone—I noted that you {past_you}."),
+        ("user: Today I {past}{sfx} and wrapped things up.\nassistant: Sounds productive—I recorded that you {past_you}."),
+        ("user: I managed to get this done today—I {past}{sfx}.\nassistant: Glad that is handled—I logged that you {past_you}."),
+    )
+
+    # Pre-build candidate descriptors and shuffle so emitted row order is uniform across archetypes.
+    cand_indices = list(range(want_pos * 3 + 36))
+    # Keep deterministic balanced archetype progression across scenarios before shuffling output!
+    out_rows: List[Dict[str, Any]] = []
+    used_q: Set[str] = set()
+    filtered_q = 0
+    filtered_p = 0
+    id_cursor = int(id_cursor_start)
+    emitted_pos = 0
+    base_q_date = datetime.date(2025, 8, 5)
+
+    for idx in cand_indices:
+        if emitted_pos >= want_pos:
+            break
+        arch = idx % 6
+        cyc = idx // 6
+        # Keep `q_dt.day` in 1..28 so exact calendar-month subtraction is always a valid Gregorian date.
+        raw_q = base_q_date + datetime.timedelta(days=(idx * 13) % 320)
+        q_dt = datetime.date(raw_q.year, raw_q.month, min(raw_q.day, 28))
+        q_date = q_dt.isoformat()
+        sq_i = cyc % len(season_quals)
+        ex_i = (cyc // len(season_quals)) % len(extra_non_date_quals)
+        tag_sfx = f"{season_quals[sq_i]}{extra_non_date_quals[ex_i]}"
+
+        # Draw ALL `k` session dates strictly `< q_date` and ALL `k` session IDs from the EXACT
+        # SAME uniform chronological distribution per row -> 0-bit header/date shortcut!
+        chron_sids = sorted(rng.sample(range(10, 950), k))
+        use_two_supports = arch == 5
+        if arch == 3 and (cyc % 2 == 1):
+            # Exact whole-weeks elapsed: ALL k sessions in this row are exact multiples of 7 days < q_dt!
+            week_offsets = sorted(rng.sample(range(2, max(24, k + 4)), k), reverse=True)
+            day_offsets = [w * 7 for w in week_offsets]
+            chron_dts = [q_dt - datetime.timedelta(days=off) for off in day_offsets]
+            month_offsets: List[int] = []
+        elif arch == 4 and (cyc % 2 == 1):
+            # Exact whole-months elapsed: ALL k sessions in this row sit on exact calendar months < q_dt!
+            month_offsets = sorted(rng.sample(range(1, max(13, k + 3)), k), reverse=True)
+            chron_dts = [_sub_exact_months(q_dt, m) for m in month_offsets]
+            day_offsets = [(q_dt - d).days for d in chron_dts]
+        else:
+            day_offsets = sorted(rng.sample(range(3, 165), k), reverse=True)
+            chron_dts = [q_dt - datetime.timedelta(days=off) for off in day_offsets]
+            month_offsets = []
+        chron_dates = [d.isoformat() for d in chron_dts]
+
+        if use_two_supports:
+            i1, i2 = sorted(rng.sample(range(k), 2))
+            other_chron_idxs = [ci for ci in range(k) if ci not in (i1, i2)]
+            s1_date = chron_dates[i1]
+            s2_date = chron_dates[i2]
+            s1_hdr = f"Session S{chron_sids[i1]} ({s1_date}):"
+            s2_hdr = f"Session S{chron_sids[i2]} ({s2_date}):"
+        else:
+            i1 = rng.randrange(k)
+            i2 = -1
+            other_chron_idxs = [ci for ci in range(k) if ci != i1]
+            s1_date = chron_dates[i1]
+            s2_date = ""
+            s1_hdr = f"Session S{chron_sids[i1]} ({s1_date}):"
+            s2_hdr = ""
+
+        s2_body = ""
+        cite_order_second_first = False
+        if arch == 0:  # `ss-u`: User personal fact / name / preference recall (1 support)
+            subj, val, ctx = user_detail_facts[(idx + cyc) % len(user_detail_facts)]
+            val_you = _to_second_person(val)
+            s1_body = (
+                f"user: Quick note for my {ctx}{tag_sfx}: my {subj} is {val}.\n"
+                f"assistant: Got it—I recorded that your {subj} is {val_you}."
+            )
+            q_body = f"What did I mention my {subj} is for my {ctx}{tag_sfx}?"
+            ans_body = f"You mentioned that your {subj} is {val_you} for your {ctx}."
+            ans_vals: Tuple[str, ...] = (val,)
+            sub_category = "ss_u_fact"
+        elif arch == 1:  # `ss-u`: Single-session user cost or quantity fact (1 support)
+            kind_cq, item_cq, base_num, place_cq = single_cost_or_qty[(idx + cyc) % len(single_cost_or_qty)]
+            val_num = base_num + ((idx * 3 + rng.randrange(7)) % 25)
+            if kind_cq == "cost":
+                s1_body = (
+                    f"user: I stopped by the {place_cq}{tag_sfx} and paid ${val_num} for the {item_cq}.\n"
+                    f"assistant: Recorded—${val_num} at the {place_cq} for the {item_cq}."
+                )
+                q_body = f"How much did I pay for the {item_cq} at the {place_cq}{tag_sfx}?"
+                ans_body = f"You paid ${val_num} for the {item_cq} at the {place_cq}."
+                ans_vals = (str(val_num), f"${val_num}")
+            else:
+                s1_body = (
+                    f"user: For my {place_cq}{tag_sfx}, I wrapped up {val_num} {item_cq} today.\n"
+                    f"assistant: Nicely done—I logged {val_num} {item_cq} for your {place_cq}."
+                )
+                q_body = f"How many {item_cq} did I finish for my {place_cq}{tag_sfx}?"
+                ans_body = f"You finished {val_num} {item_cq} for your {place_cq}."
+                ans_vals = (str(val_num),)
+            sub_category = "ss_u_num"
+        elif arch == 2:  # `ss-u`: Single-session within-session knowledge update (1 support)
+            item_u, old_v, new_v = knowledge_updates[(idx + cyc) % len(knowledge_updates)]
+            old_v_you = _to_second_person(old_v)
+            new_v_you = _to_second_person(new_v)
+            s1_body = (
+                f"user: Small update{tag_sfx}: my {item_u} used to be {old_v}, but I switched it to {new_v}.\n"
+                f"assistant: Thanks for updating me—I now have {new_v_you} recorded for your {item_u}."
+            )
+            q_body = f"Where or what did I update my {item_u} to{tag_sfx}?"
+            ans_body = f"You updated your {item_u} from {old_v_you} to {new_v_you}."
+            ans_vals = (new_v, new_v_you)
+            sub_category = "ss_u_update"
+        elif arch == 3:  # `tm`: Exact days or exact whole weeks elapsed relative to `[Current date]` (1 support)
+            act_base, act_past = temporal_activities[(idx + cyc) % len(temporal_activities)]
+            act_past_you = _to_second_person(act_past)
+            elapsed_days = (q_dt - chron_dts[i1]).days
+            tpl = rng.choice(tm_session_templates)
+            s1_body = tpl.format(past=act_past, past_you=act_past_you, sfx=tag_sfx)
+            if cyc % 2 == 1:
+                n_weeks = elapsed_days // 7
+                q_body = f"How many weeks ago did I {act_base}{tag_sfx}?"
+                ans_body = (
+                    f"You {act_past_you} on {s1_date}, which was {n_weeks} weeks "
+                    f"({elapsed_days} days) ago relative to {q_date}."
+                )
+                ans_vals = (str(n_weeks), str(elapsed_days), s1_date)
+                sub_category = "tm_weeks_elapsed"
+            else:
+                q_body = f"How many days ago did I {act_base}{tag_sfx}?"
+                ans_body = (
+                    f"You {act_past_you} on {s1_date}, which was {elapsed_days} days ago "
+                    f"relative to {q_date}."
+                )
+                ans_vals = (str(elapsed_days), s1_date)
+                sub_category = "tm_days_elapsed"
+        elif arch == 4:  # `tm`: Exact session-header date lookup OR exact months elapsed (1 support)
+            if cyc % 2 == 1:
+                act_base, act_past = temporal_activities[(idx + cyc + 3) % len(temporal_activities)]
+                act_past_you = _to_second_person(act_past)
+                n_months = month_offsets[i1]
+                m_word = "month" if n_months == 1 else "months"
+                tpl = rng.choice(tm_session_templates)
+                s1_body = tpl.format(past=act_past, past_you=act_past_you, sfx=tag_sfx)
+                q_body = f"How many months ago did I {act_base}{tag_sfx}?"
+                ans_body = (
+                    f"You {act_past_you} on {s1_date}, which was {n_months} {m_word} ago "
+                    f"relative to {q_date}."
+                )
+                ans_vals = (str(n_months), s1_date)
+                sub_category = "tm_months_elapsed"
+            else:
+                ev_name, city, venue = event_items[(idx + cyc) % len(event_items)]
+                ev_past = f"attended the {ev_name} at the {venue} in {city}"
+                tpl = rng.choice(tm_session_templates)
+                s1_body = tpl.format(past=ev_past, past_you=ev_past, sfx=tag_sfx)
+                q_body = f"On what exact date did I attend the {ev_name}{tag_sfx}?"
+                ans_body = f"You attended the {ev_name} at the {venue} in {city} on {s1_date}."
+                ans_vals = (s1_date, city, venue)
+                sub_category = "tm_exact_date"
+        else:  # arch == 5 (`tm`): Ordering which of two dated sessions happened earlier vs more recently
+            raw_a_g, raw_a_past, raw_b_g, raw_b_past = temporal_order_pairs[(idx + cyc) % len(temporal_order_pairs)]
+            # `#1382` P1-1: Randomly flip pair order (p=0.5) before assigning to (s1 [earlier], s2 [later])
+            # and draw session templates independently from the shared neutral pool (0-bit wording shortcut!).
+            if bool(rng.choice((False, True))):
+                ev_a_g, ev_a_past, ev_b_g, ev_b_past = raw_b_g, raw_b_past, raw_a_g, raw_a_past
+            else:
+                ev_a_g, ev_a_past, ev_b_g, ev_b_past = raw_a_g, raw_a_past, raw_b_g, raw_b_past
+            ev_a_past_you = _to_second_person(ev_a_past)
+            ev_b_past_you = _to_second_person(ev_b_past)
+            ev_a_g_you = _to_second_person(ev_a_g)
+            ev_b_g_you = _to_second_person(ev_b_g)
+            s1_body = rng.choice(tm_session_templates).format(
+                past=ev_a_past, past_you=ev_a_past_you, sfx=tag_sfx
+            )
+            s2_body = rng.choice(tm_session_templates).format(
+                past=ev_b_past, past_you=ev_b_past_you, sfx=tag_sfx
+            )
+            swap_q = bool(rng.choice((False, True)))
+            ask_earlier = bool(rng.choice((False, True)))
+            opt1, opt2 = (ev_b_g, ev_a_g) if swap_q else (ev_a_g, ev_b_g)
+            if ask_earlier:
+                q_body = f"Which happened earlier{tag_sfx}: {opt1} or {opt2}?"
+                ans_body = (
+                    f"You {ev_a_past_you} on {s1_date}, which happened earlier than "
+                    f"{ev_b_g_you} on {s2_date}."
+                )
+                cite_order_second_first = False
+            else:
+                q_body = f"Which happened more recently{tag_sfx}: {opt1} or {opt2}?"
+                ans_body = (
+                    f"You {ev_b_past_you} on {s2_date}, which happened more recently than "
+                    f"{ev_a_g_you} on {s1_date}."
+                )
+                cite_order_second_first = True
+            ans_vals = (s1_date, s2_date, ev_a_g, ev_b_g)
+            sub_category = "tm_order"
+
+        q_full = f"[Current date: {q_date}] {q_body}"
+        qh = hash_leakage_text(q_full)
+        if qh in eq_h or qh in used_q:
+            filtered_q += 1
+            continue
+        if _body_passage_hashes(s1_body) & ep_h:
+            filtered_p += 1
+            continue
+        if use_two_supports and (_body_passage_hashes(s2_body) & ep_h):
+            filtered_p += 1
+            continue
+
+        # Sample disjoint everyday background distractors with zero answer leak.
+        need_bg = (k - 2) if use_two_supports else (k - 1)
+        bg_cands = list(bg_pool)
+        rng.shuffle(bg_cands)
+        chosen_bg: List[str] = []
+        used_tags: Set[str] = set()
+        for tag, b_txt, _bhs in bg_cands:
+            if len(chosen_bg) >= need_bg:
+                break
+            if tag in used_tags:
+                continue
+            if any(_block_leaks_answer(b_txt, normalize_leakage_text(v), []) for v in ans_vals):
+                continue
+            used_tags.add(tag)
+            chosen_bg.append(b_txt)
+        if len(chosen_bg) < need_bg:
+            continue
+
+        s1_full = f"{s1_hdr}\n{s1_body}"
+        s2_full = f"{s2_hdr}\n{s2_body}" if use_two_supports else ""
+        dists = [
+            f"Session S{chron_sids[ci]} ({chron_dates[ci]}):\n{d_body}"
+            for ci, d_body in zip(other_chron_idxs, chosen_bg)
+        ]
+        check_passages = ([s1_full, s2_full] if use_two_supports else [s1_full]) + dists
+        if any(_body_passage_hashes(txt) & ep_h for txt in check_passages):
+            filtered_p += 1
+            continue
+
+        used_q.add(qh)
+        row_ids, id_cursor = _assign_permuted_mem_ids(id_cursor, k, rng)
+        if use_two_supports:
+            id1, id2 = row_ids[0], row_ids[1]
+            raw_blocks = [
+                (id1, 'kind="session" state="active"', s1_full),
+                (id2, 'kind="session" state="active"', s2_full),
+            ] + [
+                (did, 'kind="session" state="active"', d_txt)
+                for d_txt, did in zip(dists, row_ids[2:])
+            ]
+            c_first, c_second = (id2, id1) if cite_order_second_first else (id1, id2)
+            answer_str = f"[mem:{c_first}] [mem:{c_second}] {ans_body}"
+            req_ids = [str(id1), str(id2)]
+        else:
+            id1 = row_ids[0]
+            raw_blocks = [(id1, 'kind="session" state="active"', s1_full)] + [
+                (did, 'kind="session" state="active"', d_txt)
+                for d_txt, did in zip(dists, row_ids[1:])
+            ]
+            answer_str = f"[mem:{id1}] {ans_body}"
+            req_ids = [str(id1)]
+
+        slot_order = list(range(k))
+        rng.shuffle(slot_order)
+        packed_blocks = [raw_blocks[i] for i in slot_order]
+
+        row_dict: Dict[str, Any] = {
+            "id": f"comm_ss_qa_{emitted_pos:04d}",
+            "question": q_full,
+            "doc_txt": _format_mem_result_blocks(packed_blocks),
+            "answer": answer_str,
+            "source": "commercial_singlesession_dialogue_qa",
+            "domain": "commercial_singlesession_dialogue_qa",
+            "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
+            "archetype": int(arch),
+            "sub_category": sub_category,
+            "is_abstain": False,
+            "abstain": False,
+            "required_chunk_ids": req_ids,
+        }
+        if use_two_supports:
+            row_dict["bridge_doc_ids"] = list(req_ids)
+        out_rows.append(row_dict)
+        emitted_pos += 1
+
+    rng.shuffle(out_rows)
+    return out_rows, {
+        "commercial_singlesession_dialogue_qa": emitted_pos,
         "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
         "filtered_eval_q": filtered_q,
         "filtered_eval_p": filtered_p,
@@ -3241,6 +3751,8 @@ def build_nearmiss_and_prose_qa_dataset(
     n_commercial_nearmiss_abs: int = 0,
     n_commercial_multisession_dialogue_pos: int = 0,
     n_commercial_multisession_dialogue_abs: int = 0,
+    commercial_multisession_abs_drop_both: bool = False,
+    n_commercial_singlesession_dialogue_pos: int = 0,
     chunks_per_row: int = 8,
     max_squad_answer_words: int = 6,
     span_selection: str = "diverse",
@@ -3319,6 +3831,7 @@ def build_nearmiss_and_prose_qa_dataset(
     ms_stats: Dict[str, Any] = {
         "commercial_multisession_dialogue_qa": 0,
         "commercial_multisession_dialogue_abs": 0,
+        "drop_both_supports": bool(commercial_multisession_abs_drop_both),
         "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
         "filtered_eval_q": 0,
         "filtered_eval_p": 0,
@@ -3331,8 +3844,25 @@ def build_nearmiss_and_prose_qa_dataset(
             seed=int(seed),
             eval_q_hashes=eval_q_hashes,
             eval_p_hashes=eval_p_hashes,
+            drop_both_supports=bool(commercial_multisession_abs_drop_both),
         )
         all_rows.extend(ms_rows)
+
+    ss_stats: Dict[str, Any] = {
+        "commercial_singlesession_dialogue_qa": 0,
+        "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
+        "filtered_eval_q": 0,
+        "filtered_eval_p": 0,
+    }
+    if int(n_commercial_singlesession_dialogue_pos) > 0:
+        ss_rows, ss_stats = build_commercial_singlesession_dialogue_rows(
+            n_pos=int(n_commercial_singlesession_dialogue_pos),
+            chunks_per_row=int(chunks_per_row),
+            seed=int(seed),
+            eval_q_hashes=eval_q_hashes,
+            eval_p_hashes=eval_p_hashes,
+        )
+        all_rows.extend(ss_rows)
 
     sq_stats: Dict[str, Any] = {
         "squad2_prose_qa": 0,
@@ -3415,6 +3945,7 @@ def build_nearmiss_and_prose_qa_dataset(
         "v4_twin_stats": v4_stats,
         "commercial_stats": comm_stats,
         "commercial_multisession_stats": ms_stats,
+        "commercial_singlesession_stats": ss_stats,
         "squad2_stats": sq_stats,
         "eval_manifests_checked": [str(p) for p in eval_manifest_paths],
         "eval_rows_scanned": n_eval_rows,
@@ -3495,6 +4026,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--commercial-nearmiss-max-abs", type=int, default=0, help="Batch 9 (#1151 P0-2): number of 100%% commercial-clean matched Title: near-miss abstention rows (default 0; e.g. 200)")
     p.add_argument("--n-commercial-multisession-dialogue-pos", type=int, default=0, help="Batch 10 (#1187): number of 100%% commercial-clean dated 2-session dialogue aggregation rows (10-22w cited gold, bridge_doc_ids for Lever #4, excluded from CONCISE_PROSE_LOSS_SOURCES; default 0)")
     p.add_argument("--n-commercial-multisession-dialogue-abs", type=int, default=0, help="Batch 10 (#1187): number of matched commercial-clean dated 2-session dialogue near-miss abstention twins (default 0)")
+    p.add_argument("--commercial-multisession-abs-drop-both", action="store_true", default=False, help="Batch 11 (#1357): replace BOTH support sessions (s1 AND s2) with non-leaking distractors on commercial_multisession_dialogue_abs while keeping exact (mem_id, Session S{k}, date) headers (0 relevant sessions; default False)")
+    p.add_argument("--n-commercial-singlesession-dialogue-pos", type=int, default=0, help="Batch 11 (#1357): number of 100%% commercial-clean dated single-session dialogue QA rows (1 relevant session + k-1 distractors -> concise cited answer, excluded from CONCISE_PROSE_LOSS_SOURCES; default 0)")
     p.add_argument("--span-selection", choices=("shortest", "diverse"), default="diverse", help="Batch 9 (#1138): answer span selection mode ('diverse' prefers informative multi-word spans within 1..max_squad_answer_words and stratifies length buckets; default 'diverse')")
     p.add_argument("--chunks-per-row", type=int, default=8, help="Uniform chunks per packed row (default 8)")
     p.add_argument("--max-squad-answer-words", type=int, default=6, help="Max answer words for concise prose-QA & 2-hop bridge rows (default 6)")
@@ -3523,6 +4056,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         n_commercial_nearmiss_abs=int(args.commercial_nearmiss_max_abs),
         n_commercial_multisession_dialogue_pos=int(args.n_commercial_multisession_dialogue_pos),
         n_commercial_multisession_dialogue_abs=int(args.n_commercial_multisession_dialogue_abs),
+        commercial_multisession_abs_drop_both=bool(args.commercial_multisession_abs_drop_both),
+        n_commercial_singlesession_dialogue_pos=int(args.n_commercial_singlesession_dialogue_pos),
         chunks_per_row=int(args.chunks_per_row),
         max_squad_answer_words=int(args.max_squad_answer_words),
         span_selection=str(args.span_selection),

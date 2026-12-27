@@ -778,6 +778,7 @@ def build_stratified_nearmiss_prose_qa_pool(
         by_src.setdefault(src, []).append(dict(item))
     preferred_order = (
         "commercial_multisession_dialogue_qa",
+        "commercial_singlesession_dialogue_qa",
         "commercial_multisession_dialogue_abs",
         "commercial_bridge2hop_prose_qa",
         "bridge2hop_prose_qa",
@@ -1718,6 +1719,7 @@ def _compute_weighted_ce_loss_with_offsets(
     teacher_logits: Any = None,
     teacher_kl_weight: float = 0.0,
     teacher_kl_temp: float = 1.0,
+    teacher_kl_exclude_eos_ids: Optional[Sequence[int]] = None,
 ) -> Tuple[Any, Optional[float]]:
     """Next-token CE using exact offset-based copied-symbol weights (P2-10),
     plus optional cross-scope frozen-teacher KL distillation (Codex R11 Idea #3).
@@ -1762,8 +1764,18 @@ def _compute_weighted_ce_loss_with_offsets(
         temp = max(1e-3, float(teacher_kl_temp))
         t_shift = teacher_logits[:, :-1, :].float()
         s_shift = shift_logits.float()
+        kl_mask = active_mask
+        if teacher_kl_exclude_eos_ids:
+            eos_set = {
+                int(e) for e in teacher_kl_exclude_eos_ids if isinstance(e, int) and e >= 0
+            }
+            if eos_set:
+                eos_hit = torch_mod.zeros_like(active_mask, dtype=torch_mod.bool)
+                for eid in eos_set:
+                    eos_hit = eos_hit | (shift_labels == int(eid))
+                kl_mask = active_mask & (~eos_hit)
         # Only compute KL on supervised answer positions (avoid full-vocab softmax on question tokens).
-        ans_idx = active_mask[0].nonzero(as_tuple=False).squeeze(-1)
+        ans_idx = kl_mask[0].nonzero(as_tuple=False).squeeze(-1)
         if ans_idx.numel() > 0:
             s_log_p = torch_mod.nn.functional.log_softmax(s_shift[0, ans_idx, :] / temp, dim=-1)
             t_p = torch_mod.nn.functional.softmax(t_shift[0, ans_idx, :] / temp, dim=-1)
@@ -1949,6 +1961,7 @@ def validate_p10b_distill_args(
     w20_multihop_interaction_prob: float = 1.0,
     w20_abstention_brier_weight: float = 0.0,
     w20_abstention_brier_ins_weight: float = 1.0,
+    w20_brier_dialogue_ins_weight: Optional[float] = None,
     w20_brier_post_cite_weight: float = 0.0,
     w20_v_hidden_kd_weight: float = 0.0,
     privileged_clean_support_kl_weight: float = 0.0,
@@ -2007,6 +2020,13 @@ def validate_p10b_distill_args(
     if not math.isfinite(w20_abstention_brier_ins_weight) or w20_abstention_brier_ins_weight <= 0.0:
         raise ValueError(
             f"--w20-abstention-brier-ins-weight must be finite > 0 (got {w20_abstention_brier_ins_weight!r})"
+        )
+    if w20_brier_dialogue_ins_weight is not None and (
+        not math.isfinite(w20_brier_dialogue_ins_weight)
+        or w20_brier_dialogue_ins_weight <= 0.0
+    ):
+        raise ValueError(
+            f"--w20-brier-dialogue-ins-weight must be finite > 0 when set (got {w20_brier_dialogue_ins_weight!r})"
         )
     if not math.isfinite(w20_brier_post_cite_weight) or w20_brier_post_cite_weight < 0.0:
         raise ValueError(
@@ -5215,6 +5235,61 @@ CONCISE_PROSE_LOSS_SOURCES: Tuple[str, ...] = (
     "commercial_concise_prose_qa",
     "commercial_bridge2hop_prose_qa",
 )
+
+
+def should_apply_teacher_kl(
+    *,
+    teacher_kl_weight: float,
+    is_abstain_ex: bool,
+    skip_abstain: bool = False,
+) -> bool:
+    """Batch 11 (`#1357`): Gate full-doc `teacher_kl` off on abstention rows when
+    `--w20-teacher-kl-skip-abstain` is enabled so noisy full-doc teacher abstention logits are
+    never distilled into the student.
+    """
+    if float(teacher_kl_weight) <= 0.0:
+        return False
+    if bool(skip_abstain) and bool(is_abstain_ex):
+        return False
+    return True
+
+
+def should_exclude_eos_from_teacher_kl(
+    *,
+    source: str,
+    eos_prose_only: bool = False,
+) -> bool:
+    """Batch 11 (`#1357`): When `--w20-teacher-kl-eos-prose-only` is enabled, strip EOS from
+    `teacher_kl` on every row whose `source` is NOT in `CONCISE_PROSE_LOSS_SOURCES`, so concise
+    prose rows retain the concise Own-RAG teacher's EOS stop while dialogue and `v4_sft`/`L120`
+    rows strip EOS from `teacher_kl`.
+    """
+    if not bool(eos_prose_only):
+        return False
+    return str(source or "").strip() not in CONCISE_PROSE_LOSS_SOURCES
+
+
+def resolve_w20_brier_ins_weight(
+    *,
+    source: str,
+    is_abstain_ex: bool,
+    default_ins_weight: float,
+    dialogue_ins_weight: Optional[float] = None,
+) -> float:
+    """Batch 11 (`#1357`): Resolve per-row abstention Brier class multiplier.
+
+    Returns `1.0` for positive rows (`not is_abstain_ex`), `dialogue_ins_weight` for
+    `source == "commercial_multisession_dialogue_abs"` when set, and `default_ins_weight` for all
+    other abstention rows.
+    """
+    if not bool(is_abstain_ex):
+        return 1.0
+    if (
+        dialogue_ins_weight is not None
+        and str(source or "").strip() == "commercial_multisession_dialogue_abs"
+    ):
+        return float(dialogue_ins_weight)
+    return float(default_ins_weight)
 _PURE_NUMERAL_OR_BRACKET_RE = re.compile(r"^\[?\d[\d,\s\]]*\]?$")
 _COMPOUND_PUNCT_CHARS: Tuple[str, ...] = (",", ";", "[", "]")
 _MLP_LORA_PROJ_NAMES: Tuple[str, ...] = ("gate_proj", "up_proj", "down_proj")
@@ -6169,6 +6244,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         }
     teacher_kl_weight = float(getattr(args, "teacher_kl_weight", 0.0) or 0.0)
     teacher_kl_temp = float(getattr(args, "teacher_kl_temp", 1.0) or 1.0)
+    w20_teacher_kl_eos_prose_only = bool(getattr(args, "w20_teacher_kl_eos_prose_only", False))
+    w20_teacher_kl_skip_abstain = bool(getattr(args, "w20_teacher_kl_skip_abstain", False))
     empty_anchor_weight = float(getattr(args, "empty_anchor_weight", 0.0) or 0.0)
     irrel_anchor_weight = float(getattr(args, "irrel_anchor_weight", 0.0) or 0.0)
     anchor_prob = float(getattr(args, "anchor_prob", 0.25))
@@ -6307,6 +6384,19 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         raise ValueError(
             f"--w20-abstention-brier-ins-weight must be finite > 0 (got {w20_abstention_brier_ins_weight!r})"
         )
+    raw_w20_brier_dialogue_ins_weight = getattr(args, "w20_brier_dialogue_ins_weight", None)
+    w20_brier_dialogue_ins_weight: Optional[float] = (
+        None
+        if raw_w20_brier_dialogue_ins_weight is None
+        else float(raw_w20_brier_dialogue_ins_weight)
+    )
+    if w20_brier_dialogue_ins_weight is not None and (
+        not math.isfinite(w20_brier_dialogue_ins_weight)
+        or w20_brier_dialogue_ins_weight <= 0.0
+    ):
+        raise ValueError(
+            f"--w20-brier-dialogue-ins-weight must be finite > 0 when set (got {w20_brier_dialogue_ins_weight!r})"
+        )
     w20_abstention_brier_all_positives = bool(
         getattr(args, "w20_abstention_brier_all_positives", False)
     )
@@ -6395,6 +6485,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         w20_multihop_interaction_prob=w20_multihop_interaction_prob,
         w20_abstention_brier_weight=w20_abstention_brier_weight,
         w20_abstention_brier_ins_weight=w20_abstention_brier_ins_weight,
+        w20_brier_dialogue_ins_weight=w20_brier_dialogue_ins_weight,
         w20_brier_post_cite_weight=w20_brier_post_cite_weight,
         w20_v_hidden_kd_weight=w20_v_hidden_kd_weight,
         privileged_clean_support_kl_weight=privileged_clean_support_kl_weight,
@@ -6851,6 +6942,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     priv_clean_kl_ce_fallback = 0
     priv_clean_distractors_removed_sum = 0
     same_path_rag_kl_applied = 0
+    teacher_kl_abstain_skipped = 0
+    teacher_kl_eos_stripped_rows = 0
     w20_abstain_first_token_ids: List[int] = (
         resolve_abstention_first_token_ids(tokenizer)
         if w20_abstention_brier_weight > 0.0
@@ -7040,6 +7133,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 ex_idx += 1
 
             is_abstain_ex_pre = _is_abstention_example(ex)
+            want_teacher_kl_here = should_apply_teacher_kl(
+                teacher_kl_weight=teacher_kl_weight,
+                is_abstain_ex=is_abstain_ex_pre,
+                skip_abstain=w20_teacher_kl_skip_abstain,
+            )
             req_doc_ids = sorted(
                 _collect_required_doc_ids(
                     ex["answer"],
@@ -7145,7 +7243,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             plain_doc_draws += 1
                             use_plain_doc = True
                     d_ids, q_ids = build_paired_chat_token_ids(tokenizer, doc_for_prompt, ex["question"])
-                    if teacher_gold_first and teacher_kl_weight > 0.0:
+                    if teacher_gold_first and want_teacher_kl_here:
                         t_doc = _move_cited_block_first(pre_reorder_doc, ex["answer"])
                         if use_plain_doc:
                             t_stripped = _strip_mem_result_envelope(t_doc)
@@ -7514,10 +7612,12 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                 requires_kv_grad=(use_two_pass_vjp_here or w20_quant_margin_weight > 0.0),
                             )
 
+                if d_ids and teacher_kl_weight > 0.0 and not want_teacher_kl_here:
+                    teacher_kl_abstain_skipped += 1
                 want_full_rag_teacher = bool(
                     d_ids
                     and (
-                        teacher_kl_weight > 0.0
+                        want_teacher_kl_here
                         or (
                             w20_v_hidden_kd_weight > 0.0
                             and not text_rag_only
@@ -7554,8 +7654,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                             else:
                                 with peft_model.disable_adapter():
                                     t_out = peft_model(input_ids=full_ids, use_cache=False)
-                            if teacher_kl_weight > 0.0 or (
-                                same_path_rag_kl_weight > 0.0 and not teacher_gold_first
+                            if want_teacher_kl_here or (
+                                same_path_rag_kl_weight > 0.0
+                                and not teacher_gold_first
+                                and not is_abstain_ex_pre
                             ):
                                 teacher_logits = t_out.logits[:, -len(qa_ids) :, :].detach().clone()
                             del t_out, full_ids
@@ -7615,6 +7717,17 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         for _hk in s_v_hooks:
                             _hk.remove()
                     student_logits = out.logits
+                eff_teacher_kl_weight_here = teacher_kl_weight if want_teacher_kl_here else 0.0
+                tkl_strip_eos_here = bool(
+                    want_teacher_kl_here
+                    and teacher_logits is not None
+                    and should_exclude_eos_from_teacher_kl(
+                        source=str(ex.get("source") or ""),
+                        eos_prose_only=w20_teacher_kl_eos_prose_only,
+                    )
+                )
+                if tkl_strip_eos_here:
+                    teacher_kl_eos_stripped_rows += 1
                 loss, kl_val = _compute_weighted_ce_loss_with_offsets(
                     torch,
                     student_logits,
@@ -7624,9 +7737,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     len(q_ids),
                     copied_syms,
                     args.symbol_loss_weight,
-                    teacher_logits=teacher_logits,
-                    teacher_kl_weight=teacher_kl_weight,
+                    teacher_logits=teacher_logits if want_teacher_kl_here else None,
+                    teacher_kl_weight=eff_teacher_kl_weight_here,
                     teacher_kl_temp=teacher_kl_temp,
+                    teacher_kl_exclude_eos_ids=eos_ids if tkl_strip_eos_here else None,
                 )
                 if loss is None or not math.isfinite(float(loss.detach())):
                     skip_reasons["non_finite_or_empty_loss"] += 1
@@ -8110,8 +8224,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         elif brier_stats.get("skipped_abstain_opening_mismatch", 0.0) > 0.0:
                             w20_abstain_brier_skipped_opening_mismatch += 1
                         elif brier_loss is not None and brier_val is not None and math.isfinite(brier_val):
-                            eff_brier_w = float(w20_abstention_brier_weight) * (
-                                float(w20_abstention_brier_ins_weight) if is_abstain_ex else 1.0
+                            eff_brier_w = float(w20_abstention_brier_weight) * resolve_w20_brier_ins_weight(
+                                source=str(ex.get("source") or ""),
+                                is_abstain_ex=is_abstain_ex,
+                                default_ins_weight=w20_abstention_brier_ins_weight,
+                                dialogue_ins_weight=w20_brier_dialogue_ins_weight,
                             )
                             loss = loss + eff_brier_w * brier_loss.to(loss.dtype)
                             accum_w20_abstain_brier_val += brier_val
@@ -8868,6 +8985,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "symbol_loss_weight": args.symbol_loss_weight,
         "teacher_kl_weight": teacher_kl_weight,
         "teacher_kl_temp": teacher_kl_temp,
+        "w20_teacher_kl_eos_prose_only": w20_teacher_kl_eos_prose_only,
+        "w20_teacher_kl_skip_abstain": w20_teacher_kl_skip_abstain,
+        "teacher_kl_abstain_skipped": teacher_kl_abstain_skipped,
+        "teacher_kl_eos_stripped_rows": teacher_kl_eos_stripped_rows,
         "mean_kl_loss": round(sum(step_kl_losses) / len(step_kl_losses), 6) if step_kl_losses else None,
         "p10b_distill_logit_weight": p10b_distill_logit_weight,
         "p10b_distill_attn_weight": p10b_distill_attn_weight,
@@ -8906,6 +9027,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         ),
         "w20_abstention_brier_weight": w20_abstention_brier_weight,
         "w20_abstention_brier_ins_weight": w20_abstention_brier_ins_weight,
+        "w20_brier_dialogue_ins_weight": w20_brier_dialogue_ins_weight,
         "w20_abstention_brier_all_positives": w20_abstention_brier_all_positives,
         "w20_brier_post_cite_weight": w20_brier_post_cite_weight,
         "w20_abstention_brier_post_cite_applied": w20_abstain_brier_post_cite_applied,
@@ -9338,6 +9460,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--symbol-loss-weight", type=float, default=2.5)
     p.add_argument("--teacher-kl-weight", type=float, default=0.0, help="Optional cross-scope text-RAG teacher KL distillation weight (Codex R11 Idea #3)")
     p.add_argument("--teacher-kl-temp", type=float, default=1.0, help="Temperature for teacher KL distillation")
+    p.add_argument("--w20-teacher-kl-eos-prose-only", action="store_true", default=False, help="Batch 11 (#1357): strip EOS tokens from teacher_kl on every row whose source is NOT in CONCISE_PROSE_LOSS_SOURCES (keeps concise Own-RAG teacher EOS stop on concise prose rows while stripping EOS on dialogue and v4_sft/L120 rows; default False)")
+    p.add_argument("--w20-teacher-kl-skip-abstain", action="store_true", default=False, help="Batch 11 (#1357): skip full-doc teacher_kl (and its teacher_logits capture) on abstention rows so noisy full-doc teacher abstention logits are never distilled (default False)")
     p.add_argument("--teacher-adapter", default="", help="Optional explicit frozen teacher adapter dir for --teacher-kl-weight > 0 (defaults to --init-adapter)")
     p.add_argument("--empty-anchor-weight", type=float, default=0.0, help="Optional FWEM Eq. 11 empty-memory prior anchor KL weight (default 0.0)")
     p.add_argument("--irrel-anchor-weight", type=float, default=0.0, help="Optional FWEM Eq. 11 irrelevant-authorized-memory prior anchor KL weight (default 0.0)")
@@ -9405,6 +9529,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--w20-multihop-detach-empty", action=argparse.BooleanOptionalAction, default=True, help="W20 Lever #4 safety toggle (default True): detach l(empty) baseline so interaction margin cannot train mem_off hallucination shortcuts")
     p.add_argument("--w20-abstention-brier-weight", type=float, default=0.0, help="W20 Lever #5 opt-in: proper-scoring abstention Brier calibration (p_abstain - y_abstain)^2 over matched insufficient vs hard-positive rows (default 0.0)")
     p.add_argument("--w20-abstention-brier-ins-weight", type=float, default=1.0, help="Batch 10 (#1209/#1210 P1): class-balance multiplier applied to y=1 (insufficient/abstain) Brier rows relative to y=0 hard-positives (default 1.0; e.g. 6.0-10.0 to counter 1:17 class imbalance)")
+    p.add_argument("--w20-brier-dialogue-ins-weight", type=float, default=None, help="Batch 11 (#1357): optional class-balance multiplier overriding --w20-abstention-brier-ins-weight strictly on source == 'commercial_multisession_dialogue_abs' (default None -> inherit --w20-abstention-brier-ins-weight; must be finite > 0 if set)")
     p.add_argument("--w20-abstention-brier-all-positives", action="store_true", default=False, help="W20 Lever #5 opt-in: apply Brier y=0 calibration to all non-abstain rows instead of restricting to matched hard-positive sparse-needle rows")
     p.add_argument("--w20-brier-post-cite-weight", type=float, default=0.0, help="W20H opt-in: post-']' citation-conditioned Brier penalty weight on positive rows suppressing refusal openings immediately after [mem:ID] (default 0.0)")
     p.add_argument("--w20-v-hidden-kd-weight", type=float, default=0.0, help="W20H opt-in: answer-aligned normalized hidden-state / V-readout MSE KD weight across global layers {5,11,17,23,29,35,41} from frozen CleanRAG/privileged teacher (default 0.0)")
