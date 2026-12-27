@@ -52,11 +52,22 @@ def _norm(s: str) -> str:
     return " ".join(str(s).strip().lower().split())
 
 
-def _extract_final(text: str) -> str:
+def _extract_final_legacy(text: str) -> str:
     m = re.findall(r"FINAL\s*:\s*([^\n]+)", text, flags=re.IGNORECASE)
     if m:
         return m[-1].strip().strip("`").strip(".").strip()
     return text.strip().splitlines()[-1].strip().strip("`").strip(".") if text.strip() else ""
+
+
+def _extract_final(text: str) -> str:
+    raw = _extract_final_legacy(text)
+    s = raw.strip()
+    while True:
+        ns = s.strip().strip("*_`.").strip()
+        if ns == s:
+            break
+        s = ns
+    return s
 
 
 def _grade_exact_final(expected: str) -> Callable[[str], bool]:
@@ -628,22 +639,36 @@ def enforce_family_contract(args: argparse.Namespace, family: str, tokenizer: An
 
 
 def score_outputs(items: List[Dict[str, Any]], outputs_by_id: Dict[str, str]) -> Dict[str, Any]:
+    global _extract_final
     per_item: List[Dict[str, Any]] = []
     cat_hits: Counter = Counter()
     cat_tot: Counter = Counter()
+    legacy_passed = 0
+    md_corrected_ids: List[str] = []
     for it in items:
         iid = it["id"]
         cat = it["category"]
         out = str(outputs_by_id.get(iid, ""))
         passed = bool(it["grader"](out))
+        orig_extract = _extract_final
+        _extract_final = _extract_final_legacy
+        try:
+            passed_legacy = bool(it["grader"](out))
+        finally:
+            _extract_final = orig_extract
         cat_tot[cat] += 1
         if passed:
             cat_hits[cat] += 1
+        if passed_legacy:
+            legacy_passed += 1
+        if passed and not passed_legacy:
+            md_corrected_ids.append(iid)
         per_item.append(
             {
                 "id": iid,
                 "category": cat,
                 "passed": passed,
+                "passed_legacy": passed_legacy,
                 "output": out,
             }
         )
@@ -651,13 +676,18 @@ def score_outputs(items: List[Dict[str, Any]], outputs_by_id: Dict[str, str]) ->
     by_category = {
         c: round(cat_hits[c] / cat_tot[c], 6) for c in sorted(cat_tot.keys())
     }
+    diag = analyze_format_only_misses(items, per_item)
+    diag["legacy_strict_passed"] = legacy_passed
+    diag["markdown_wrapper_corrected_count"] = len(md_corrected_ids)
+    diag["markdown_wrapper_corrected_ids"] = md_corrected_ids
     return {
         "overall": bootstrap_ci(overall_vals),
         "passed": int(sum(overall_vals)),
+        "legacy_strict_passed": legacy_passed,
         "total": len(per_item),
         "by_category": by_category,
         "by_category_counts": {c: f"{cat_hits[c]}/{cat_tot[c]}" for c in sorted(cat_tot.keys())},
-        "diagnostic_format_only_misses": analyze_format_only_misses(items, per_item),
+        "diagnostic_format_only_misses": diag,
         "per_item": per_item,
     }
 

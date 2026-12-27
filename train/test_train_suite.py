@@ -9552,6 +9552,20 @@ class TestApproach2V6LiteralChannel(unittest.TestCase):
         self.assertEqual(diag["strict_passed"], 38)
         self.assertEqual(diag["strict_plus_xml_wrapper_passed"], 39)
 
+    def test_gencap_strips_markdown_emphasis_and_reports_legacy_score(self) -> None:
+        import eval_general_capability as egc
+
+        items = egc.build_benchmark_items()
+        outputs = {it["id"]: it["sample_good"] for it in items}
+        outputs["code_06"] = "Use HAVING for grouped rows.\n\n**FINAL: HAVING**"
+        res = egc.score_outputs(items, outputs)
+        self.assertEqual(res["passed"], 40)
+        self.assertEqual(res["legacy_strict_passed"], 39)
+        diag = res["diagnostic_format_only_misses"]
+        self.assertEqual(diag["legacy_strict_passed"], 39)
+        self.assertEqual(diag["markdown_wrapper_corrected_count"], 1)
+        self.assertEqual(diag["markdown_wrapper_corrected_ids"], ["code_06"])
+
     @unittest.skipUnless(HAS_TORCH, "requires torch")
     def test_plain_anchor_disjoint_from_gencap_and_rejects_leak(self) -> None:
         import train_approach2_mongrel_kv_lora as t2
@@ -14034,6 +14048,1086 @@ class TestTextRagOnlyControl(unittest.TestCase):
         sibs = mkv._extract_within_gold_sibling_literals(doc_sub, ans_sub)
         self.assertIn("SiblingTailHelper_v2", sibs)
         self.assertNotIn("DenoTargetPlugin", sibs)
+
+
+class TestMixedRouteTraining(unittest.TestCase):
+    """Tests for --text-rag-mix-ratio and --require-document-memory mixed MongrelKV / plain-text routing."""
+
+    @staticmethod
+    def _load_mixed_route_helpers() -> dict:
+        import argparse as _argparse
+        from collections import Counter as _Counter
+        from fractions import Fraction as _Fraction
+        import hashlib as _hashlib
+        import random as _random
+        from typing import Mapping as _Mapping
+
+        return TestHotfix756PureStdlib._load_lora_helpers(
+            set(),
+            {
+                "parse_max_abstain_frac",
+                "StepWindowCommitTracker",
+                "validate_text_rag_only_args",
+                "validate_text_rag_mix_args",
+                "build_step_route_schedule",
+                "validate_examples_require_document_memory",
+                "_sample_qat_kv_decision",
+                "_assert_controller_matches_route",
+                "_sha256_file",
+                "_compute_input_data_hashes",
+                "build_arg_parser",
+            },
+            extra_ns={
+                "argparse": _argparse,
+                "Counter": _Counter,
+                "Fraction": _Fraction,
+                "hashlib": _hashlib,
+                "random": _random,
+                "Mapping": _Mapping,
+                "Path": Path,
+                "DEFAULT_PRIMARY_MODEL": "dummy-model",
+                "SCOPE_LAYERS": {"fa_5_11_17_23": (5, 11, 17, 23), "fa_plus_22": (5, 11, 17, 22, 23)},
+            },
+        )
+
+    @staticmethod
+    def _build_tiny_torch_mixed_harness(
+        tmp_dir: Path,
+        rows: list,
+        *,
+        on_student_forward=None,
+    ):
+        """Construct a tiny 24-layer CPU Bolt-compatible model + PEFT student/teacher wrapper + tokenizer."""
+        import contextlib
+        import math
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+
+        class _TinyTok:
+            eos_token_id = 1
+            pad_token_id = 0
+            bos_token_id = 2
+
+            def __init__(self) -> None:
+                self._vocab: dict[str, int] = {"<pad>": 0, "<eos>": 1, "<bos>": 2}
+                self._next_id = 3
+
+            def _tok_id(self, tok: str) -> int:
+                if tok not in self._vocab:
+                    self._vocab[tok] = 3 + (abs(hash(tok)) % 240)
+                return self._vocab[tok]
+
+            def apply_chat_template(
+                self,
+                messages,
+                tokenize: bool = False,
+                add_generation_prompt: bool = False,
+                **_kw,
+            ) -> str:
+                parts = []
+                for m in messages:
+                    parts.append(f"<{m['role']}>\n{m['content']}\n</{m['role']}>")
+                if add_generation_prompt:
+                    parts.append("<assistant>\n")
+                return "\n".join(parts)
+
+            def __call__(
+                self,
+                text: str,
+                add_special_tokens: bool = False,
+                return_offsets_mapping: bool = False,
+                return_tensors: str | None = None,
+                **_kw,
+            ):
+                ids: list[int] = []
+                offsets: list[tuple[int, int]] = []
+                for m in re.finditer(r"\[/?mem:\d+[^\]]*\]|</?[a-zA-Z_]+[^>]*>|[A-Za-z0-9_]+|[^\sA-Za-z0-9_]", str(text)):
+                    ids.append(self._tok_id(m.group(0)))
+                    offsets.append((m.start(), m.end()))
+                if not ids and str(text):
+                    ids = [3]
+                    offsets = [(0, len(str(text)))]
+
+                class _Enc(dict):
+                    def __init__(self, input_ids_val, offsets_val):
+                        super().__init__(input_ids=input_ids_val, offset_mapping=offsets_val)
+                        self.input_ids = input_ids_val
+
+                if return_tensors == "pt":
+                    t = torch.tensor([ids], dtype=torch.long)
+                    return _Enc(t, offsets if return_offsets_mapping else [])
+                return _Enc(ids, offsets if return_offsets_mapping else [])
+
+            def save_pretrained(self, dst: str) -> None:
+                Path(dst).mkdir(parents=True, exist_ok=True)
+                (Path(dst) / "tokenizer_config.json").write_text("{}\n", encoding="utf-8")
+
+        class _TinyAdapterLinear(nn.Module):
+            def __init__(self, in_f: int, out_f: int) -> None:
+                super().__init__()
+                self.weight = nn.Parameter(torch.randn(out_f, in_f) * 0.05, requires_grad=False)
+                self.lora_A = nn.ModuleDict(
+                    {
+                        "default": nn.Linear(in_f, 4, bias=False),
+                        "teacher": nn.Linear(in_f, 4, bias=False),
+                    }
+                )
+                self.lora_B = nn.ModuleDict(
+                    {
+                        "default": nn.Linear(4, out_f, bias=False),
+                        "teacher": nn.Linear(4, out_f, bias=False),
+                    }
+                )
+                with torch.no_grad():
+                    for k in ("default", "teacher"):
+                        self.lora_A[k].weight.mul_(0.05)
+                        self.lora_B[k].weight.mul_(0.05)
+                self.lora_A["teacher"].weight.requires_grad_(False)
+                self.lora_B["teacher"].weight.requires_grad_(False)
+                self._active = "default"
+                self._disabled = False
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                base = F.linear(x, self.weight)
+                if self._disabled:
+                    return base
+                return base + self.lora_B[self._active](self.lora_A[self._active](x))
+
+        class _TinyAttn(nn.Module):
+            def __init__(self, d_model: int, head_dim: int, is_sliding: bool) -> None:
+                super().__init__()
+                self.head_dim = head_dim
+                self.is_sliding = is_sliding
+                self.layer_type = "sliding_attention" if is_sliding else "full_attention"
+                self.sliding_window = 512 if is_sliding else None
+                self.is_kv_shared_layer = False
+                self.store_full_length_kv = True
+                self.num_key_value_groups = 1
+                self.scaling = 1.0 / math.sqrt(float(head_dim))
+                self.q_proj = _TinyAdapterLinear(d_model, head_dim)
+                self.k_proj = _TinyAdapterLinear(d_model, head_dim)
+                self.v_proj = _TinyAdapterLinear(d_model, head_dim)
+                self.o_proj = _TinyAdapterLinear(head_dim, d_model)
+                self.q_norm = nn.Identity()
+                self.k_norm = nn.Identity()
+                self.v_norm = nn.Identity()
+
+            def forward(
+                self,
+                hidden_states: torch.Tensor,
+                position_embeddings,
+                attention_mask=None,
+                shared_kv_states=None,
+                cache=None,
+                **_kw,
+            ):
+                q = self.q_proj(hidden_states).unsqueeze(1)
+                k = self.k_proj(hidden_states).unsqueeze(1)
+                v = self.v_proj(hidden_states).unsqueeze(1)
+                if self.store_full_length_kv and shared_kv_states is not None:
+                    shared_kv_states[self.layer_type] = (k, v)
+                out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+                return self.o_proj(out.squeeze(1)), None
+
+        class _TinyLayer(nn.Module):
+            def __init__(self, d_model: int, head_dim: int, is_sliding: bool) -> None:
+                super().__init__()
+                self.self_attn = _TinyAttn(d_model, head_dim, is_sliding)
+
+            def forward(self, x: torch.Tensor, pos_emb, shared_kv: dict) -> torch.Tensor:
+                out, _ = self.self_attn(x, pos_emb, None, shared_kv)
+                return x + out
+
+        class _TinyPeftModel(nn.Module):
+            def __init__(self, vocab: int = 256, d_model: int = 32, head_dim: int = 32) -> None:
+                super().__init__()
+                self.embed = nn.Embedding(vocab, d_model)
+                self.embed.weight.requires_grad_(False)
+                self.layers = nn.ModuleList(
+                    [_TinyLayer(d_model, head_dim, is_sliding=(i not in (5, 11, 17, 23))) for i in range(24)]
+                )
+                self.lm_head = nn.Linear(d_model, vocab, bias=False)
+                self.lm_head.weight.requires_grad_(False)
+                self.head_dim = head_dim
+                self.active_adapter = "default"
+                self.config = type("_Cfg", (), {"use_cache": False, "_name_or_path": "tiny-bolt", "eos_token_id": 1})()
+                self.peft_config = {
+                    "default": type("_PCfg", (), {"r": 4, "lora_alpha": 8, "base_model_name_or_path": "tiny-bolt"})()
+                }
+                self.name_or_path = "tiny-bolt"
+
+            def _iter_adapter_linears(self):
+                for m in self.modules():
+                    if isinstance(m, _TinyAdapterLinear):
+                        yield m
+
+            def set_adapter(self, name: str) -> None:
+                self.active_adapter = name
+                for m in self._iter_adapter_linears():
+                    m._active = name
+
+            @contextlib.contextmanager
+            def disable_adapter(self):
+                for m in self._iter_adapter_linears():
+                    m._disabled = True
+                try:
+                    yield
+                finally:
+                    for m in self._iter_adapter_linears():
+                        m._disabled = False
+
+            def load_adapter(self, _path: str, adapter_name: str = "teacher", is_trainable: bool = False) -> None:
+                for m in self._iter_adapter_linears():
+                    m.lora_A[adapter_name].weight.requires_grad_(bool(is_trainable))
+                    m.lora_B[adapter_name].weight.requires_grad_(bool(is_trainable))
+
+            def print_trainable_parameters(self) -> None:
+                pass
+
+            def save_pretrained(self, dst: str, **_kw) -> None:
+                p = Path(dst)
+                p.mkdir(parents=True, exist_ok=True)
+                (p / "adapter_config.json").write_text('{"r": 4, "lora_alpha": 8}\n', encoding="utf-8")
+                (p / "adapter_model.safetensors").write_bytes(b"tiny_safetensors_stub")
+
+            def forward(
+                self,
+                input_ids: torch.Tensor,
+                position_ids=None,
+                cache_position=None,
+                use_cache: bool = False,
+                **_kw,
+            ):
+                if on_student_forward is not None:
+                    on_student_forward(self, input_ids, position_ids, cache_position)
+                h = self.embed(input_ids)
+                bsz, seq, _ = h.shape
+                cos = torch.ones(bsz, seq, self.head_dim, device=h.device, dtype=h.dtype)
+                sin = torch.zeros(bsz, seq, self.head_dim, device=h.device, dtype=h.dtype)
+                shared: dict = {}
+                for layer in self.layers:
+                    h = layer(h, (cos, sin), shared)
+                logits = self.lm_head(h)
+                o = type("_Out", (), {})()
+                o.logits = logits
+                return o
+
+        train_path = tmp_dir / "train_docs.jsonl"
+        with train_path.open("w", encoding="utf-8") as fh:
+            for r in rows:
+                fh.write(json.dumps(r) + "\n")
+        teacher_dir = tmp_dir / "teacher_adapter"
+        teacher_dir.mkdir(parents=True, exist_ok=True)
+        (teacher_dir / "adapter_config.json").write_text('{"r": 4, "lora_alpha": 8}\n', encoding="utf-8")
+        (teacher_dir / "adapter_model.safetensors").write_bytes(b"teacher_stub_bytes")
+
+        torch.manual_seed(123)
+        model = _TinyPeftModel()
+        tok = _TinyTok()
+        return model, tok, train_path, teacher_dir
+
+    @staticmethod
+    def _run_patched_train(model, tok, args, *, extra_patches=None):
+        """Invoke real `train_mongrel_kv_lora(args)` with only HF model/checkpoint loaders patched."""
+        import contextlib
+        import io
+        import types
+        from unittest import mock
+        import torch
+        import torch.nn.functional as F
+        import train_approach2_mongrel_kv_lora as mkv
+
+        def _dummy_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int = 2) -> torch.Tensor:
+            return x
+
+        def _dummy_attn_fn(module, query, key, value, attention_mask, scaling: float = 1.0, **_kw):
+            out = F.scaled_dot_product_attention(query, key, value, attn_mask=attention_mask, scale=scaling)
+            return out.transpose(1, 2).contiguous(), None
+
+        fake_mg4 = types.SimpleNamespace(
+            apply_rotary_pos_emb=_dummy_rope,
+            eager_attention_forward=_dummy_attn_fn,
+        )
+        fake_cfg = types.SimpleNamespace(architectures=["LlamaForCausalLM"])
+        created_controllers: list = []
+        orig_ctrl_cls = mkv.MongrelKvController
+
+        class _TrackingCtrl(orig_ctrl_cls):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                created_controllers.append(self)
+
+        def _fake_validate_adapter(ap):
+            p = Path(ap)
+            return (p, "a" * 64, "b" * 64)
+
+        def _fake_equiv(*_a, **_kw):
+            return {
+                "long_doc_tokens": 576,
+                "concat_full_0_23_long_cosine": 0.99999,
+                "short_suffixes": [1],
+                "cached_decode_continuation": {"steps": 1},
+            }
+
+        buf = io.StringIO()
+        stack = contextlib.ExitStack()
+        with stack:
+            stack.enter_context(contextlib.redirect_stdout(buf))
+            stack.enter_context(mock.patch("transformers.AutoTokenizer.from_pretrained", return_value=tok))
+            stack.enter_context(mock.patch("transformers.AutoConfig.from_pretrained", return_value=fake_cfg))
+            stack.enter_context(mock.patch("transformers.AutoModelForCausalLM.from_pretrained", return_value=model))
+            stack.enter_context(mock.patch("peft.get_peft_model", return_value=model))
+            stack.enter_context(
+                mock.patch.dict(
+                    sys.modules,
+                    {
+                        "transformers.models.gemma4": types.SimpleNamespace(modeling_gemma4=fake_mg4),
+                        "transformers.models.gemma4.modeling_gemma4": fake_mg4,
+                    },
+                )
+            )
+            stack.enter_context(mock.patch.object(mkv, "MongrelKvController", _TrackingCtrl))
+            stack.enter_context(mock.patch.object(mkv, "verify_startup_concat_kv_equivalence", _fake_equiv))
+            stack.enter_context(mock.patch.object(mkv, "validate_and_hash_adapter_dir", _fake_validate_adapter))
+            stack.enter_context(
+                mock.patch("approach2_p57_dual_channel.validate_and_hash_adapter_dir", _fake_validate_adapter)
+            )
+            if extra_patches:
+                for p_cm in extra_patches:
+                    stack.enter_context(p_cm)
+            summary = mkv.train_mongrel_kv_lora(args)
+        return summary, buf.getvalue(), created_controllers
+
+    @staticmethod
+    def _sample_doc_rows(n: int = 24, *, with_leading_cite: bool = True) -> list:
+        rows = []
+        for i in range(n):
+            mid = 100 + i
+            ans = (
+                f"[mem:{mid}] ServiceAlpha_{i} uses port {8000 + i}."
+                if with_leading_cite
+                else f"ServiceAlpha_{i} uses port {8000 + i}."
+            )
+            rows.append(
+                {
+                    "id": f"row_{i}",
+                    "source": "v4_sft",
+                    "question": f"What port does ServiceAlpha_{i} use?",
+                    "doc_txt": (
+                        f'<mem_result op="query" count="2">\n'
+                        f'[mem:{mid} kind="note" state="active"]\n'
+                        f"ServiceAlpha_{i} listens on port {8000 + i} in prod.\n"
+                        f"[/mem:{mid}]\n"
+                        f'[mem:{mid + 500} kind="note" state="active"]\n'
+                        f"ServiceBeta_{i} listens on port {9000 + i}.\n"
+                        f"[/mem:{mid + 500}]\n"
+                        f"</mem_result>"
+                    ),
+                    "answer": ans,
+                }
+            )
+        return rows
+
+    def test_mixed_route_cli_defaults_and_validation_guards(self) -> None:
+        ns = self._load_mixed_route_helpers()
+        parser = ns["build_arg_parser"]()
+
+        # Defaults preserve current behavior
+        a_def = parser.parse_args(["--output-dir", "/tmp/mr_def"])
+        self.assertEqual(a_def.text_rag_mix_ratio, 0.0)
+        self.assertFalse(a_def.require_document_memory)
+        self.assertFalse(a_def.text_rag_only)
+
+        a_mix = parser.parse_args(
+            [
+                "--output-dir", "/tmp/mr_mix",
+                "--text-rag-mix-ratio", "0.25",
+                "--require-document-memory",
+                "--fill-grad-accum",
+            ]
+        )
+        self.assertAlmostEqual(a_mix.text_rag_mix_ratio, 0.25)
+        self.assertTrue(a_mix.require_document_memory)
+
+        v_mix = ns["validate_text_rag_mix_args"]
+        self.assertEqual(v_mix(0.0, text_rag_only=False, grad_accum_steps=16, fill_grad_accum=False), 0)
+        self.assertEqual(v_mix(0.0, text_rag_only=True, grad_accum_steps=16, fill_grad_accum=False), 0)
+        self.assertEqual(v_mix(0.25, text_rag_only=False, grad_accum_steps=16, fill_grad_accum=True), 4)
+        self.assertEqual(v_mix(0.5, text_rag_only=False, grad_accum_steps=4, fill_grad_accum=True), 2)
+
+        # Reject out-of-range, non-finite, boolean, text_rag_only combo, non-integer slot count, missing fill_grad_accum
+        for bad_ratio in (-0.01, -1.0, 1.0, 1.5, float("nan"), float("inf"), float("-inf"), True):
+            with self.assertRaises(ValueError, msg=f"ratio={bad_ratio!r} must fail"):
+                v_mix(bad_ratio, text_rag_only=False, grad_accum_steps=16, fill_grad_accum=True)
+        with self.assertRaises(ValueError):
+            v_mix(0.25, text_rag_only=True, grad_accum_steps=16, fill_grad_accum=True)
+        with self.assertRaises(ValueError):
+            v_mix(0.2, text_rag_only=False, grad_accum_steps=16, fill_grad_accum=True)
+        with self.assertRaises(ValueError):
+            v_mix(0.25, text_rag_only=False, grad_accum_steps=16, fill_grad_accum=False)
+        with self.assertRaises(ValueError):
+            v_mix(0.0, text_rag_only=False, grad_accum_steps=0, fill_grad_accum=True)
+
+        # Existing global --text-rag-only guard remains unchanged
+        v_only = ns["validate_text_rag_only_args"]
+        v_only(False, 0.5, 0.0, p10b_distill_attn_weight=8.0, w20_two_pass_doc_vjp=True)
+        with self.assertRaises(ValueError):
+            v_only(True, 0.0, 0.0, p10b_distill_attn_weight=8.0)
+
+    def test_mixed_route_schedule_16_step_counts_and_rng_parity(self) -> None:
+        import random as _rnd
+
+        ns = self._load_mixed_route_helpers()
+        sched_fn = ns["build_step_route_schedule"]
+
+        # Ratio 0.0 -> 16 MongrelKV, 0 plain-text
+        r0 = sched_fn(16, 0.0, text_rag_only=False)
+        self.assertEqual(len(r0), 16)
+        self.assertEqual(sum(1 for x in r0 if not x), 16)
+        self.assertEqual(sum(1 for x in r0 if x), 0)
+
+        # Ratio 0.25 -> 12 MongrelKV, 4 plain-text at 1-indexed slots 4, 8, 12, 16 (0-indexed 3, 7, 11, 15)
+        r25 = sched_fn(16, 0.25, text_rag_only=False)
+        self.assertEqual(len(r25), 16)
+        self.assertEqual(sum(1 for x in r25 if not x), 12)
+        self.assertEqual(sum(1 for x in r25 if x), 4)
+        self.assertEqual([i for i, is_txt in enumerate(r25) if is_txt], [3, 7, 11, 15])
+
+        # General evenly spaced schedules
+        r50 = sched_fn(4, 0.5, text_rag_only=False)
+        self.assertEqual(r50, [False, True, False, True])
+        r_only = sched_fn(16, 0.0, text_rag_only=True)
+        self.assertEqual(r_only, [True] * 16)
+
+        # RNG parity: Run A (kv-only) and Run B (mixed) consume identical qat_rng draws on every slot
+        qat_a = _rnd.Random(44 ^ 0x51A7BEEF)
+        qat_b = _rnd.Random(44 ^ 0x51A7BEEF)
+        sample_qat = ns["_sample_qat_kv_decision"]
+        for _ in range(16):
+            d_a = sample_qat(
+                qat_a,
+                quantize_kv_prob=1.0,
+                q_profile_menu=[],
+                q_layer_bits_override={23: 8, 5: 4, 11: 4, 17: 4},
+                q_bits_pool=(8,),
+            )
+            d_b = sample_qat(
+                qat_b,
+                quantize_kv_prob=1.0,
+                q_profile_menu=[],
+                q_layer_bits_override={23: 8, 5: 4, 11: 4, 17: 4},
+                q_bits_pool=(8,),
+            )
+            self.assertEqual(d_a, d_b)
+        self.assertEqual(qat_a.random(), qat_b.random())
+
+    def test_mixed_route_require_document_memory_post_load_guard(self) -> None:
+        ns = self._load_mixed_route_helpers()
+        v_req = ns["validate_examples_require_document_memory"]
+
+        good = [{"id": "1", "source": "sft", "doc_txt": "<mem_result>[mem:1] hi [/mem:1]</mem_result>"}]
+        bad = [{"id": "2", "source": "sft", "doc_txt": "   "}]
+        v_req(good, [], require_document_memory=True)
+        v_req(good + bad, [], require_document_memory=False)
+        with self.assertRaises(ValueError):
+            v_req(good + bad, [], require_document_memory=True)
+        with self.assertRaises(ValueError):
+            v_req(good, bad, require_document_memory=True)
+
+    def test_mixed_route_tracker_skip_nonfinite_and_incomplete_rollback(self) -> None:
+        ns = self._load_mixed_route_helpers()
+        tracker = ns["StepWindowCommitTracker"]()
+        routes = ns["build_step_route_schedule"](16, 0.25)
+
+        # Incomplete window (only 10/16 valid) discards cleanly with zero committed counts
+        tracker.begin_window()
+        for slot in range(10):
+            tracker.record_microbatch(
+                "v4_sft",
+                is_abstain=False,
+                route=("text" if routes[slot] else "kv"),
+                loss_val=2.0,
+            )
+        tracker.discard_window(incomplete=True)
+        self.assertEqual(tracker.discarded_incomplete_windows, 1)
+        self.assertEqual(tracker.discarded_windows, 0)
+        self.assertEqual(tracker.committed_route_counts, {"kv": 0, "text": 0})
+        self.assertIsNone(tracker.mean_kv_loss)
+        self.assertIsNone(tracker.mean_text_rag_loss)
+
+        # Non-finite gradient norm window (full 16/16) rolls back route counts & loss sums
+        tracker.begin_window()
+        for slot in range(16):
+            tracker.record_microbatch(
+                "v4_sft",
+                is_abstain=False,
+                route=("text" if routes[slot] else "kv"),
+                loss_val=(1.5 if routes[slot] else 2.5),
+            )
+        tracker.discard_window(incomplete=False)
+        self.assertEqual(tracker.discarded_windows, 1)
+        self.assertEqual(tracker.committed_route_counts, {"kv": 0, "text": 0})
+
+        # Committed complete window yields exact 12 KV / 4 text and exact per-route mean losses
+        tracker.begin_window()
+        for slot in range(16):
+            tracker.record_microbatch(
+                "v4_sft",
+                is_abstain=False,
+                route=("text" if routes[slot] else "kv"),
+                loss_val=(1.0 if routes[slot] else 3.0),
+            )
+        tracker.commit_window()
+        self.assertEqual(tracker.committed_route_counts, {"kv": 12, "text": 4})
+        self.assertAlmostEqual(tracker.mean_kv_loss, 3.0, places=6)
+        self.assertAlmostEqual(tracker.mean_text_rag_loss, 1.0, places=6)
+
+    def test_mixed_route_e2e_16_step_counts_logs_and_summaries(self) -> None:
+        try:
+            import torch  # noqa: F401
+            import peft  # noqa: F401
+            import transformers  # noqa: F401
+        except ImportError:
+            self.skipTest("torch/peft/transformers not installed")
+        import train_approach2_mongrel_kv_lora as mkv
+
+        rows = self._sample_doc_rows(24, with_leading_cite=True)
+        for ratio, exp_kv_step, exp_txt_step in ((0.0, 16, 0), (0.25, 12, 4)):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_p = Path(tmp)
+                out_dir = tmp_p / f"run_{str(ratio).replace('.', '_')}"
+                model, tok, train_path, _tdir = self._build_tiny_torch_mixed_harness(tmp_p, rows)
+                expected_sha = mkv._sha256_file(train_path)
+                args = mkv.build_arg_parser().parse_args(
+                    [
+                        "--model", "tiny-bolt",
+                        "--train-data", str(train_path),
+                        "--scope", "fa_5_11_17_23",
+                        "--quantize-kv-prob", "1.0",
+                        "--quantize-kv-layer-bits", "23:8,5:4,11:4,17:4",
+                        "--max-steps", "2",
+                        "--save-steps", "1",
+                        "--log-steps", "1",
+                        "--grad-accum-steps", "16",
+                        "--fill-grad-accum",
+                        "--text-rag-mix-ratio", str(ratio),
+                        "--require-document-memory",
+                        "--lr", "1e-3",
+                        "--seed", "44",
+                        "--cpu",
+                        "--output-dir", str(out_dir),
+                    ]
+                )
+                summary, logs, _ctrls = self._run_patched_train(model, tok, args)
+
+                # Step logs contain per-step and cumulative route counts + losses
+                self.assertIn(f"routes(kv={exp_kv_step},text={exp_txt_step},", logs)
+                self.assertIn(f"cum_kv={exp_kv_step},cum_text={exp_txt_step})", logs)
+                self.assertIn(f"cum_kv={2 * exp_kv_step},cum_text={2 * exp_txt_step})", logs)
+
+                # Both checkpoint_summary.json and train_summary.json carry exact route & hash metadata
+                ckpt1 = json.loads((out_dir / "checkpoint-1" / "checkpoint_summary.json").read_text(encoding="utf-8"))
+                final = json.loads((out_dir / "train_summary.json").read_text(encoding="utf-8"))
+                for doc, mult in ((ckpt1, 1), (final, 2)):
+                    self.assertAlmostEqual(doc["text_rag_mix_ratio"], ratio)
+                    self.assertTrue(doc["require_document_memory"])
+                    self.assertTrue(doc["quantize_kv_effective"])
+                    self.assertEqual(doc["quantize_kv_layer_bits"], "23:8,5:4,11:4,17:4")
+                    self.assertEqual(doc["committed_kv_microbatches"], mult * exp_kv_step)
+                    self.assertEqual(doc["committed_text_rag_microbatches"], mult * exp_txt_step)
+                    self.assertEqual(
+                        doc["committed_route_counts"],
+                        {"kv": mult * exp_kv_step, "text": mult * exp_txt_step},
+                    )
+                    self.assertIsNotNone(doc["mean_kv_loss"])
+                    if exp_txt_step > 0:
+                        self.assertIsNotNone(doc["mean_text_rag_loss"])
+                    else:
+                        self.assertIsNone(doc["mean_text_rag_loss"])
+                    self.assertEqual(doc["data_file_sha256"]["train_data"][str(train_path)], expected_sha)
+                    # Text examples MUST NOT increment quantize_kv_bit_counts!
+                    self.assertEqual(doc["quantize_kv_bit_counts"].get("mixed_explicit", 0), mult * exp_kv_step)
+                    self.assertEqual(doc["quantize_kv_bit_counts"].get("bf16", 0), 0)
+                self.assertEqual(summary["committed_route_counts"], {"kv": 2 * exp_kv_step, "text": 2 * exp_txt_step})
+
+    def test_mixed_route_e2e_alternating_kv_text_kv_no_controller_leak(self) -> None:
+        try:
+            import torch  # noqa: F401
+            import peft  # noqa: F401
+            import transformers  # noqa: F401
+        except ImportError:
+            self.skipTest("torch/peft/transformers not installed")
+        import train_approach2_mongrel_kv_lora as mkv
+
+        rows = self._sample_doc_rows(12, with_leading_cite=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            out_dir = tmp_p / "alt_run"
+            fwd_events: list[tuple[str, bool, int]] = []
+            ctrl_ref: list = []
+
+            def _on_fwd(m, input_ids, position_ids, cache_position):
+                if not ctrl_ref or not m.training:
+                    return
+                c = ctrl_ref[0]
+                if c.mode in ("off", "concat_kv"):
+                    fwd_events.append((str(c.mode), bool(c.doc_kv), int(input_ids.shape[1])))
+
+            model, tok, train_path, _tdir = self._build_tiny_torch_mixed_harness(
+                tmp_p, rows, on_student_forward=_on_fwd
+            )
+            args = mkv.build_arg_parser().parse_args(
+                [
+                    "--model", "tiny-bolt",
+                    "--train-data", str(train_path),
+                    "--scope", "fa_5_11_17_23",
+                    "--quantize-kv-prob", "1.0",
+                    "--quantize-kv-layer-bits", "23:8,5:4,11:4,17:4",
+                    "--max-steps", "1",
+                    "--grad-accum-steps", "4",
+                    "--fill-grad-accum",
+                    "--text-rag-mix-ratio", "0.5",
+                    "--require-document-memory",
+                    "--lr", "1e-3",
+                    "--seed", "44",
+                    "--cpu",
+                    "--output-dir", str(out_dir),
+                ]
+            )
+            # Capture controller reference as soon as MongrelKvController is instantiated
+            orig_cls = mkv.MongrelKvController
+
+            class _GrabCtrl(orig_cls):
+                def __init__(self, *a, **kw):
+                    super().__init__(*a, **kw)
+                    ctrl_ref.append(self)
+
+            from unittest import mock
+
+            summary, _logs, ctrls = self._run_patched_train(
+                model, tok, args, extra_patches=[mock.patch.object(mkv, "MongrelKvController", _GrabCtrl)]
+            )
+            # Schedule for (4, 0.5) is [KV, text, KV, text] -> strictly alternating concat_kv / off / concat_kv / off!
+            self.assertEqual(len(fwd_events), 4)
+            self.assertEqual([e[0] for e in fwd_events], ["concat_kv", "off", "concat_kv", "off"])
+            self.assertEqual([e[1] for e in fwd_events], [True, False, True, False])
+            # Text-route student forwards receive full d_ids + qa_ids (strictly longer than KV qa-only inputs!)
+            self.assertGreater(fwd_events[1][2], fwd_events[0][2])
+            self.assertGreater(fwd_events[3][2], fwd_events[2][2])
+            # Final controller state is cleanly off with empty doc_kv
+            self.assertEqual(ctrl_ref[-1].mode, "off")
+            self.assertEqual(ctrl_ref[-1].doc_kv, {})
+            self.assertEqual(summary["committed_route_counts"], {"kv": 2, "text": 2})
+
+    def test_mixed_route_e2e_replay_vjp_gradients_and_frozen_teacher(self) -> None:
+        try:
+            import torch
+            import peft  # noqa: F401
+            import transformers  # noqa: F401
+        except ImportError:
+            self.skipTest("torch/peft/transformers not installed")
+        from unittest import mock
+        import train_approach2_mongrel_kv_lora as mkv
+
+        rows = self._sample_doc_rows(12, with_leading_cite=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            out_dir = tmp_p / "vjp_run"
+            model, tok, train_path, teacher_dir = self._build_tiny_torch_mixed_harness(tmp_p, rows)
+
+            # Snapshot frozen teacher parameters before training
+            teacher_before = {
+                n: p.detach().clone()
+                for n, p in model.named_parameters()
+                if ".teacher." in n
+            }
+            self.assertGreater(len(teacher_before), 0)
+            student_before = {
+                n: p.detach().clone()
+                for n, p in model.named_parameters()
+                if ".default." in n
+            }
+
+            student_extract_calls = 0
+            replay_calls = 0
+            orig_extract = mkv.extract_doc_kv_pages_from_ids
+            orig_replay = mkv.replay_doc_kv_vjp
+
+            def _spy_extract(m, ctrl, *a, **kw):
+                nonlocal student_extract_calls
+                if getattr(m, "active_adapter", "default") == "default":
+                    student_extract_calls += 1
+                return orig_extract(m, ctrl, *a, **kw)
+
+            def _spy_replay(*a, **kw):
+                nonlocal replay_calls
+                replay_calls += 1
+                return orig_replay(*a, **kw)
+
+            args = mkv.build_arg_parser().parse_args(
+                [
+                    "--model", "tiny-bolt",
+                    "--teacher-adapter", str(teacher_dir),
+                    "--train-data", str(train_path),
+                    "--scope", "fa_5_11_17_23",
+                    "--quantize-kv-prob", "1.0",
+                    "--quantize-kv-layer-bits", "23:8,5:4,11:4,17:4",
+                    "--w20-two-pass-doc-vjp",
+                    "--p10b-distill-attn-weight", "1.0",
+                    "--p10b-distill-teacher", "adapter",
+                    "--p10b-decode-pos-shift", "0",
+                    "--w20-v-hidden-kd-weight", "0.25",
+                    "--privileged-clean-support-kl-weight", "0.5",
+                    "--w20-abstention-brier-weight", "0.1",
+                    "--w20-abstention-brier-all-positives",
+                    "--max-steps", "1",
+                    "--grad-accum-steps", "4",
+                    "--fill-grad-accum",
+                    "--text-rag-mix-ratio", "0.25",
+                    "--require-document-memory",
+                    "--lr", "5e-3",
+                    "--seed", "44",
+                    "--cpu",
+                    "--output-dir", str(out_dir),
+                ]
+            )
+            summary, _logs, _ctrls = self._run_patched_train(
+                model,
+                tok,
+                args,
+                extra_patches=[
+                    mock.patch.object(mkv, "extract_doc_kv_pages_from_ids", _spy_extract),
+                    mock.patch.object(mkv, "replay_doc_kv_vjp", _spy_replay),
+                ],
+            )
+            # 3 KV examples run extraction + two-pass replay; the 1 plain-text example skips BOTH!
+            self.assertEqual(summary["committed_route_counts"], {"kv": 3, "text": 1})
+            self.assertEqual(student_extract_calls, 3)
+            self.assertEqual(replay_calls, 3)
+            self.assertEqual(summary["quantize_kv_bit_counts"].get("mixed_explicit", 0), 3)
+
+            # Student weights updated with finite values; frozen teacher weights strictly untouched!
+            moved_student = 0
+            for n, p in model.named_parameters():
+                if ".default." in n:
+                    self.assertTrue(torch.isfinite(p.detach()).all(), f"Non-finite student param {n}")
+                    if float((p.detach() - student_before[n]).abs().max().item()) > 0.0:
+                        moved_student += 1
+                elif ".teacher." in n:
+                    self.assertFalse(p.requires_grad, f"Teacher param {n} became trainable")
+                    self.assertIsNone(p.grad, f"Teacher param {n} received gradient")
+                    self.assertTrue(
+                        torch.equal(p.detach(), teacher_before[n]),
+                        f"Teacher param {n} changed during training",
+                    )
+            self.assertGreater(moved_student, 0)
+
+            # Verify plain-text route ALSO produces finite non-zero student gradients on its own
+            out_txt = tmp_p / "txt_grad_check"
+            model_t, tok_t, train_t, _ = self._build_tiny_torch_mixed_harness(tmp_p, rows)
+            before_t = {n: p.detach().clone() for n, p in model_t.named_parameters() if ".default." in n}
+            args_t = mkv.build_arg_parser().parse_args(
+                [
+                    "--model", "tiny-bolt",
+                    "--train-data", str(train_t),
+                    "--scope", "fa_5_11_17_23",
+                    "--text-rag-only",
+                    "--max-steps", "1",
+                    "--grad-accum-steps", "2",
+                    "--lr", "5e-3",
+                    "--seed", "44",
+                    "--cpu",
+                    "--output-dir", str(out_txt),
+                ]
+            )
+            self._run_patched_train(model_t, tok_t, args_t)
+            moved_t = sum(
+                1
+                for n, p in model_t.named_parameters()
+                if ".default." in n and float((p.detach() - before_t[n]).abs().max().item()) > 0.0
+            )
+            self.assertGreater(moved_t, 0)
+
+    def test_mixed_route_e2e_aux_cite_and_refusal_follow_main_route(self) -> None:
+        try:
+            import torch  # noqa: F401
+            import peft  # noqa: F401
+            import transformers  # noqa: F401
+        except ImportError:
+            self.skipTest("torch/peft/transformers not installed")
+        from unittest import mock
+        import train_approach2_mongrel_kv_lora as mkv
+
+        # Omit leading [mem:ID] so counterfactual bare-cite UL fires alongside anti-refusal UL!
+        rows = self._sample_doc_rows(12, with_leading_cite=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            out_dir = tmp_p / "aux_run"
+            train_fwds: list[tuple[str, bool, int]] = []
+            ctrl_ref: list = []
+
+            def _on_fwd(m, input_ids, position_ids, cache_position):
+                if not ctrl_ref or not m.training:
+                    return
+                c = ctrl_ref[0]
+                if c.mode in ("off", "concat_kv"):
+                    train_fwds.append((str(c.mode), bool(c.doc_kv), int(input_ids.shape[1])))
+
+            model, tok, train_path, _tdir = self._build_tiny_torch_mixed_harness(
+                tmp_p, rows, on_student_forward=_on_fwd
+            )
+            orig_cls = mkv.MongrelKvController
+
+            class _GrabCtrl(orig_cls):
+                def __init__(self, *a, **kw):
+                    super().__init__(*a, **kw)
+                    ctrl_ref.append(self)
+
+            args = mkv.build_arg_parser().parse_args(
+                [
+                    "--model", "tiny-bolt",
+                    "--train-data", str(train_path),
+                    "--scope", "fa_5_11_17_23",
+                    "--quantize-kv-prob", "1.0",
+                    "--quantize-kv-layer-bits", "23:8,5:4,11:4,17:4",
+                    "--anti-bare-cite-eos-weight", "0.35",
+                    "--anti-bare-cite-cf-prob", "1.0",
+                    "--anti-refusal-weight", "0.1",
+                    "--anti-refusal-prob", "1.0",
+                    "--max-steps", "1",
+                    "--grad-accum-steps", "4",
+                    "--fill-grad-accum",
+                    "--text-rag-mix-ratio", "0.5",
+                    "--require-document-memory",
+                    "--lr", "1e-3",
+                    "--seed", "44",
+                    "--cpu",
+                    "--output-dir", str(out_dir),
+                ]
+            )
+            summary, _logs, _ctrls = self._run_patched_train(
+                model, tok, args, extra_patches=[mock.patch.object(mkv, "MongrelKvController", _GrabCtrl)]
+            )
+            self.assertEqual(summary["anti_bare_cite_cf_applied"], 4)
+            self.assertEqual(summary["anti_refusal_applied"], 4)
+            # 4 examples * 3 student forwards (main + anti_bare_cite_cf + anti_refusal) = 12 forwards!
+            self.assertEqual(len(train_fwds), 12)
+            # Slot 0 (KV): all 3 forwards use concat_kv; Slot 1 (text): all 3 use off; Slot 2 (KV): concat_kv; Slot 3 (text): off!
+            self.assertEqual([e[0] for e in train_fwds[0:3]], ["concat_kv", "concat_kv", "concat_kv"])
+            self.assertEqual([e[0] for e in train_fwds[3:6]], ["off", "off", "off"])
+            self.assertEqual([e[0] for e in train_fwds[6:9]], ["concat_kv", "concat_kv", "concat_kv"])
+            self.assertEqual([e[0] for e in train_fwds[9:12]], ["off", "off", "off"])
+            # Aux forwards on text route also pass d_ids + aux_qa_ids (strictly longer than KV aux forwards!)
+            self.assertGreater(train_fwds[4][2], train_fwds[1][2])
+            self.assertGreater(train_fwds[5][2], train_fwds[2][2])
+
+    def test_mixed_route_e2e_skip_nonfinite_and_incomplete_window(self) -> None:
+        try:
+            import torch
+            import peft  # noqa: F401
+            import transformers  # noqa: F401
+        except ImportError:
+            self.skipTest("torch/peft/transformers not installed")
+        from unittest import mock
+        import train_approach2_mongrel_kv_lora as mkv
+
+        rows = self._sample_doc_rows(16, with_leading_cite=True)
+
+        # (a) Non-finite loss on text slot (slot 3 of grad_accum=4, ratio=0.25) keeps slot 3 as text for next example!
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            out_a = tmp_p / "nan_loss_slot"
+            model_a, tok_a, train_a, _ = self._build_tiny_torch_mixed_harness(tmp_p, rows)
+            orig_ce = mkv._compute_weighted_ce_loss_with_offsets
+            ce_calls = 0
+
+            def _nan_on_4th(*a, **kw):
+                nonlocal ce_calls
+                ce_calls += 1
+                if ce_calls == 4:
+                    return torch.tensor(float("nan")), None
+                return orig_ce(*a, **kw)
+
+            args_a = mkv.build_arg_parser().parse_args(
+                [
+                    "--model", "tiny-bolt",
+                    "--train-data", str(train_a),
+                    "--scope", "fa_5_11_17_23",
+                    "--quantize-kv-prob", "1.0",
+                    "--quantize-kv-layer-bits", "23:8,5:4,11:4,17:4",
+                    "--max-steps", "1",
+                    "--grad-accum-steps", "4",
+                    "--fill-grad-accum",
+                    "--text-rag-mix-ratio", "0.25",
+                    "--require-document-memory",
+                    "--lr", "1e-3",
+                    "--seed", "44",
+                    "--cpu",
+                    "--output-dir", str(out_a),
+                ]
+            )
+            sum_a, _logs, _ = self._run_patched_train(
+                model_a, tok_a, args_a,
+                extra_patches=[mock.patch.object(mkv, "_compute_weighted_ce_loss_with_offsets", _nan_on_4th)],
+            )
+            self.assertEqual(ce_calls, 5)
+            self.assertEqual(sum_a["skip_reasons"].get("non_finite_or_empty_loss", 0), 1)
+            self.assertEqual(sum_a["committed_route_counts"], {"kv": 3, "text": 1})
+            self.assertEqual(sum_a["quantize_kv_bit_counts"].get("mixed_explicit", 0), 3)
+
+        # (b) Incomplete window (attempt limit reached after only 2 valid of 4) discards gradients & retries without committing!
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            out_b = tmp_p / "incomplete_win"
+            model_b, tok_b, train_b, _ = self._build_tiny_torch_mixed_harness(tmp_p, rows)
+            orig_ce = mkv._compute_weighted_ce_loss_with_offsets
+            win1_calls = 0
+
+            def _incomplete_first_window(*a, **kw):
+                nonlocal win1_calls
+                win1_calls += 1
+                # max_attempts_per_window = 4 * 8 = 32; allow only 2 valid in first 32 calls -> incomplete window!
+                if 3 <= win1_calls <= 32:
+                    return torch.tensor(float("nan")), None
+                return orig_ce(*a, **kw)
+
+            args_b = mkv.build_arg_parser().parse_args(
+                [
+                    "--model", "tiny-bolt",
+                    "--train-data", str(train_b),
+                    "--scope", "fa_5_11_17_23",
+                    "--quantize-kv-prob", "1.0",
+                    "--quantize-kv-layer-bits", "23:8,5:4,11:4,17:4",
+                    "--max-steps", "1",
+                    "--grad-accum-steps", "4",
+                    "--fill-grad-accum",
+                    "--text-rag-mix-ratio", "0.25",
+                    "--require-document-memory",
+                    "--lr", "1e-3",
+                    "--seed", "44",
+                    "--cpu",
+                    "--output-dir", str(out_b),
+                ]
+            )
+            sum_b, _logs, _ = self._run_patched_train(
+                model_b, tok_b, args_b,
+                extra_patches=[mock.patch.object(mkv, "_compute_weighted_ce_loss_with_offsets", _incomplete_first_window)],
+            )
+            self.assertEqual(sum_b["discarded_incomplete_windows"], 1)
+            self.assertEqual(sum_b["skip_reasons"].get("incomplete_window_discarded", 0), 1)
+            self.assertEqual(sum_b["committed_route_counts"], {"kv": 3, "text": 1})
+            self.assertEqual(sum_b["quantize_kv_bit_counts"].get("mixed_explicit", 0), 3)
+
+        # (c) Non-finite grad norm discards full window & route counts, then retries with identical schedule!
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            out_c = tmp_p / "nonfinite_grad_win"
+            model_c, tok_c, train_c, _ = self._build_tiny_torch_mixed_harness(tmp_p, rows)
+            orig_clip = torch.nn.utils.clip_grad_norm_
+            clip_calls = 0
+
+            def _fail_first_clip(*a, **kw):
+                nonlocal clip_calls
+                clip_calls += 1
+                if clip_calls == 1:
+                    raise RuntimeError("The total norm of order 2.0 for gradients is non-finite")
+                return orig_clip(*a, **kw)
+
+            args_c = mkv.build_arg_parser().parse_args(
+                [
+                    "--model", "tiny-bolt",
+                    "--train-data", str(train_c),
+                    "--scope", "fa_5_11_17_23",
+                    "--quantize-kv-prob", "1.0",
+                    "--quantize-kv-layer-bits", "23:8,5:4,11:4,17:4",
+                    "--max-steps", "1",
+                    "--grad-accum-steps", "4",
+                    "--fill-grad-accum",
+                    "--text-rag-mix-ratio", "0.25",
+                    "--require-document-memory",
+                    "--lr", "1e-3",
+                    "--seed", "44",
+                    "--cpu",
+                    "--output-dir", str(out_c),
+                ]
+            )
+            sum_c, _logs, _ = self._run_patched_train(
+                model_c, tok_c, args_c,
+                extra_patches=[mock.patch("torch.nn.utils.clip_grad_norm_", _fail_first_clip)],
+            )
+            self.assertEqual(clip_calls, 2)
+            self.assertEqual(sum_c["discarded_nonfinite_windows"], 1)
+            self.assertEqual(sum_c["committed_route_counts"], {"kv": 3, "text": 1})
+            self.assertEqual(sum_c["quantize_kv_bit_counts"].get("mixed_explicit", 0), 3)
+
+    def test_mixed_route_e2e_require_document_memory_runtime_and_load(self) -> None:
+        try:
+            import torch  # noqa: F401
+            import peft  # noqa: F401
+            import transformers  # noqa: F401
+        except ImportError:
+            self.skipTest("torch/peft/transformers not installed")
+        from unittest import mock
+        import train_approach2_mongrel_kv_lora as mkv
+
+        # (a) Post-load check rejects any chat SFT row with empty doc_txt
+        rows_bad = self._sample_doc_rows(4, with_leading_cite=True) + [
+            {
+                "id": "nodoc",
+                "source": "v4_sft",
+                "messages": [
+                    {"role": "user", "content": "What is 2+2?"},
+                    {"role": "assistant", "content": "4"},
+                ],
+            }
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            model_1, tok_1, train_1, _ = self._build_tiny_torch_mixed_harness(tmp_p, rows_bad)
+            args_1 = mkv.build_arg_parser().parse_args(
+                [
+                    "--model", "tiny-bolt",
+                    "--train-data", str(train_1),
+                    "--scope", "fa_5_11_17_23",
+                    "--max-steps", "1",
+                    "--grad-accum-steps", "4",
+                    "--require-document-memory",
+                    "--cpu",
+                    "--output-dir", str(tmp_p / "out1"),
+                ]
+            )
+            with self.assertRaises(ValueError):
+                self._run_patched_train(model_1, tok_1, args_1)
+
+        # (b) Runtime check fails closed if tokenization produces 0 document tokens
+        rows_ok = self._sample_doc_rows(4, with_leading_cite=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            model_2, tok_2, train_2, _ = self._build_tiny_torch_mixed_harness(tmp_p, rows_ok)
+            args_2 = mkv.build_arg_parser().parse_args(
+                [
+                    "--model", "tiny-bolt",
+                    "--train-data", str(train_2),
+                    "--scope", "fa_5_11_17_23",
+                    "--max-steps", "1",
+                    "--grad-accum-steps", "4",
+                    "--require-document-memory",
+                    "--cpu",
+                    "--output-dir", str(tmp_p / "out2"),
+                ]
+            )
+            with self.assertRaises(RuntimeError):
+                self._run_patched_train(
+                    model_2,
+                    tok_2,
+                    args_2,
+                    extra_patches=[
+                        mock.patch.object(
+                            mkv, "build_paired_chat_token_ids", return_value=([], [10, 11, 12])
+                        )
+                    ],
+                )
 
 
 class TestKvReuseBaselines(unittest.TestCase):

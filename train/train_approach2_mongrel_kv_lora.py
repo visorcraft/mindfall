@@ -1391,8 +1391,9 @@ class StepWindowCommitTracker:
     """Stage 2 runtime exact-rational abstention gate + transactional window counters (`#1432`).
 
     Enforces ``Fraction(next_abs, next_total) <= cap`` strictly BEFORE forward passes and buffers
-    per-window counts (`window_total`, `window_abstain`, `window_nearmiss`, `window_by_source`) so
-    discarded non-finite gradient windows roll back cleanly without polluting committed totals.
+    per-window counts (`window_total`, `window_abstain`, `window_nearmiss`, `window_by_source`,
+    per-route `kv`/`text` counts and loss sums) so discarded incomplete or non-finite gradient
+    windows roll back cleanly without polluting committed totals.
     """
 
     def __init__(self, max_abstain_frac: Optional[float] = None) -> None:
@@ -1401,17 +1402,30 @@ class StepWindowCommitTracker:
         self.committed_abstain: int = 0
         self.committed_nearmiss: int = 0
         self.committed_by_source: Counter[str] = Counter()
+        self.committed_kv_count: int = 0
+        self.committed_text_count: int = 0
+        self.committed_kv_loss_sum: float = 0.0
+        self.committed_text_loss_sum: float = 0.0
         self.window_total: int = 0
         self.window_abstain: int = 0
         self.window_nearmiss: int = 0
         self.window_by_source: Counter[str] = Counter()
+        self.window_kv_count: int = 0
+        self.window_text_count: int = 0
+        self.window_kv_loss_sum: float = 0.0
+        self.window_text_loss_sum: float = 0.0
         self.discarded_windows: int = 0
+        self.discarded_incomplete_windows: int = 0
 
     def begin_window(self) -> None:
         self.window_total = 0
         self.window_abstain = 0
         self.window_nearmiss = 0
         self.window_by_source = Counter()
+        self.window_kv_count = 0
+        self.window_text_count = 0
+        self.window_kv_loss_sum = 0.0
+        self.window_text_loss_sum = 0.0
 
     def can_accept_abstain(self) -> bool:
         if self.cap is None:
@@ -1426,17 +1440,32 @@ class StepWindowCommitTracker:
         *,
         is_abstain: bool,
         is_nearmiss: bool = False,
+        route: str = "kv",
+        loss_val: Optional[float] = None,
     ) -> None:
+        if route not in ("kv", "text"):
+            raise ValueError(f"Unknown training route {route!r}; expected 'kv' or 'text'")
         self.window_total += 1
         if is_abstain:
             self.window_abstain += 1
         if is_nearmiss:
             self.window_nearmiss += 1
         self.window_by_source[str(source or "sft")] += 1
+        if route == "text":
+            self.window_text_count += 1
+            if loss_val is not None and math.isfinite(float(loss_val)):
+                self.window_text_loss_sum += float(loss_val)
+        else:
+            self.window_kv_count += 1
+            if loss_val is not None and math.isfinite(float(loss_val)):
+                self.window_kv_loss_sum += float(loss_val)
 
-    def discard_window(self) -> None:
+    def discard_window(self, *, incomplete: bool = False) -> None:
         if self.window_total > 0:
-            self.discarded_windows += 1
+            if incomplete:
+                self.discarded_incomplete_windows += 1
+            else:
+                self.discarded_windows += 1
         self.begin_window()
 
     def commit_window(self) -> None:
@@ -1444,6 +1473,10 @@ class StepWindowCommitTracker:
         self.committed_abstain += self.window_abstain
         self.committed_nearmiss += self.window_nearmiss
         self.committed_by_source.update(self.window_by_source)
+        self.committed_kv_count += self.window_kv_count
+        self.committed_text_count += self.window_text_count
+        self.committed_kv_loss_sum += self.window_kv_loss_sum
+        self.committed_text_loss_sum += self.window_text_loss_sum
         self.begin_window()
         if (
             self.cap is not None
@@ -1454,6 +1487,22 @@ class StepWindowCommitTracker:
                 f"Committed abstention ratio {self.committed_abstain}/{self.committed_total} "
                 f"exceeded --max-abstain-frac={self.cap}"
             )
+
+    @property
+    def committed_route_counts(self) -> Dict[str, int]:
+        return {"kv": int(self.committed_kv_count), "text": int(self.committed_text_count)}
+
+    @property
+    def mean_kv_loss(self) -> Optional[float]:
+        if self.committed_kv_count <= 0:
+            return None
+        return round(self.committed_kv_loss_sum / float(self.committed_kv_count), 6)
+
+    @property
+    def mean_text_rag_loss(self) -> Optional[float]:
+        if self.committed_text_count <= 0:
+            return None
+        return round(self.committed_text_loss_sum / float(self.committed_text_count), 6)
 
 
 _MEM_CITE_ID_RE = re.compile(r"\[mem:(\d+)\]")
@@ -6441,6 +6490,22 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         raise ValueError(f"Unknown --scope {args.scope!r}; expected one of {sorted(SCOPE_LAYERS)}")
     scope_layers = SCOPE_LAYERS[args.scope]
 
+    text_rag_only = bool(getattr(args, "text_rag_only", False))
+    text_rag_mix_ratio = float(
+        0.0
+        if getattr(args, "text_rag_mix_ratio", None) is None
+        else args.text_rag_mix_ratio
+    )
+    require_document_memory = bool(getattr(args, "require_document_memory", False))
+    grad_accum_pre = int(getattr(args, "grad_accum_steps", 16))
+    fill_grad_accum_pre = bool(getattr(args, "fill_grad_accum", False))
+    validate_text_rag_mix_args(
+        text_rag_mix_ratio,
+        text_rag_only=text_rag_only,
+        grad_accum_steps=grad_accum_pre,
+        fill_grad_accum=fill_grad_accum_pre,
+    )
+
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
@@ -6551,6 +6616,18 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         nearmiss_examples,
         max_abstain_frac_val,
         seed=int(args.seed) + 193,
+    )
+    validate_examples_require_document_memory(
+        examples,
+        nearmiss_examples,
+        require_document_memory=require_document_memory,
+    )
+    data_file_sha256 = _compute_input_data_hashes(
+        sft_paths=sft_paths,
+        cf_train=cf_train,
+        cf_bank=cf_bank,
+        extra_sft_paths=extra_sft_paths,
+        nearmiss_prose_qa_paths=nearmiss_prose_qa_paths,
     )
     if max_abstain_frac_val is not None:
         if nearmiss_examples:
@@ -7076,7 +7153,6 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         if w20_quant_margin_deploy_bits_raw
         else None
     )
-    text_rag_only = bool(getattr(args, "text_rag_only", False))
     w20_abstention_brier_weight = float(
         0.0
         if getattr(args, "w20_abstention_brier_weight", None) is None
@@ -7829,6 +7905,12 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         step_base_quota = grad_accum - step_nearmiss_quota
         step_nearmiss_valid = 0
         step_base_valid = 0
+        step_routes = build_step_route_schedule(
+            grad_accum,
+            text_rag_mix_ratio,
+            text_rag_only=text_rag_only,
+        )
+        window_quantize_kv_bit_counts: Counter[str] = Counter()
         window_tracker.begin_window()
 
         while window_attempts < max_attempts_per_window and valid_count < grad_accum:
@@ -7887,6 +7969,11 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 if is_raw_qa_row:
                     raw_d = str(ex.get("doc_txt") or "").strip()
                     if not raw_d:
+                        if require_document_memory:
+                            raise RuntimeError(
+                                "--require-document-memory: sampled raw_qa row has empty doc_txt "
+                                f"(source={ex.get('source')!r}, id={ex.get('id')!r})"
+                            )
                         skip_reasons["doc_unfit"] += 1
                         continue
                     if (
@@ -8009,12 +8096,25 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                 t_doc = t_stripped
                         teacher_d_ids, _ = build_paired_chat_token_ids(tokenizer, t_doc, ex["question"])
                 else:
+                    if require_document_memory:
+                        raise RuntimeError(
+                            "--require-document-memory: sampled example produced empty safe_doc "
+                            f"(source={ex.get('source')!r}, id={ex.get('id')!r})"
+                        )
                     # Codex R16 P1: Preserve full no-memory chat prefix (system prompt + BOS + turn tags).
                     p1, p2 = build_paired_chat_token_ids(tokenizer, "", ex["question"])
                     d_ids, q_ids = [], p1 + p2
+            except RuntimeError:
+                raise
             except Exception as exc:
                 skip_reasons[f"tok_err:{type(exc).__name__}"] += 1
                 continue
+
+            if require_document_memory and not d_ids:
+                raise RuntimeError(
+                    "--require-document-memory: sampled example produced 0 document tokens "
+                    f"(source={ex.get('source')!r}, id={ex.get('id')!r})"
+                )
 
             if len(q_ids) + 17 > args.max_qa_tokens:
                 skip_reasons["question_too_long"] += 1
@@ -8034,6 +8134,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             ans_ids = ans_ids + [int(eos_tok)]
             qa_ids = q_ids + ans_ids
 
+            ex_text_rag = bool(step_routes[valid_count])
+            doc_kv = None
+            d_len = 0
+            ex_quant_bit_key: Optional[str] = None
             student_doc_inputs: Optional[Dict[int, Any]] = None
             student_quant_bits_by_layer: Dict[int, Any] = {}
             want_p10b_attn_terms = bool(
@@ -8041,24 +8145,41 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 or w20_attn_gate_kl_weight > 0.0
                 or w20_attn_pairwise_odds_weight > 0.0
             )
-            use_p10b_distill_here = bool(
-                p10b_distill_active and d_ids and not text_rag_only and (p10b_rng.random() < p10b_distill_prob)
+            # Consume identical p10b_rng & qat_rng draws on plain-text route so matched-seed
+            # KV-only vs mixed-route runs stay RNG-aligned without applying quant/distill.
+            p10b_distill_draw = bool(
+                p10b_distill_active and d_ids and (p10b_rng.random() < p10b_distill_prob)
             )
-            use_two_pass_vjp_here = bool(w20_two_pass_doc_vjp and d_ids and not text_rag_only)
+            use_p10b_distill_here = bool((not ex_text_rag) and p10b_distill_draw)
+            use_two_pass_vjp_here = bool(w20_two_pass_doc_vjp and d_ids and not ex_text_rag)
             # When Two-Pass Full-Doc VJP Replay is active, Pass 2 already backprops exact gradients
             # through layers 0..23 including k_proj/v_proj, so disable single-layer live STE recompute
             # to prevent double-counting target-layer K/V gradients.
             want_live_doc_k = bool(
                 d_ids
-                and not text_rag_only
+                and not ex_text_rag
                 and not use_two_pass_vjp_here
                 and (live_doc_kv_grad or (use_p10b_distill_here and p10b_distill_live_doc_k))
             )
-            if d_ids and text_rag_only:
+            qat_kv_decision: Tuple[str, Any] = (
+                _sample_qat_kv_decision(
+                    qat_rng,
+                    quantize_kv_prob=args.quantize_kv_prob,
+                    q_profile_menu=q_profile_menu,
+                    q_layer_bits_override=q_layer_bits_override,
+                    q_bits_pool=q_bits_pool,
+                )
+                if (d_ids and not text_rag_only)
+                else ("none", None)
+            )
+            if d_ids and ex_text_rag:
                 controller.set_off()
                 doc_kv = None
                 d_len = len(d_ids)
-                doc_kv_quant_mode: Tuple[str, Any] = ("text_rag_only", None)
+                doc_kv_quant_mode: Tuple[str, Any] = (
+                    ("text_rag_only" if text_rag_only else "text_rag_route"),
+                    None,
+                )
                 copied_syms = _extract_copied_symbols(
                     safe_doc, ex["answer"], extra_fact_spans=ex.get("fact_spans")
                 )
@@ -8080,37 +8201,34 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         )
                 peft_model.train()
                 # Record the exact quantization mode applied to K+ so contrastive K- and live STE match it.
-                doc_kv_quant_mode: Tuple[str, Any] = ("none", None)
-                if args.quantize_kv_prob > 0.0 and qat_rng.random() < args.quantize_kv_prob:
-                    if q_profile_menu:
-                        prof_name, prof_map = qat_rng.choice(q_profile_menu)
-                        doc_kv = quantize_pages_per_layer(
-                            doc_kv, scope_layers, default_bits=8, layer_bits_override=prof_map
-                        )
-                        student_quant_bits_by_layer = {
-                            int(k): normalize_layer_kv_bits(v) for k, v in prof_map.items()
-                        }
-                        doc_kv_quant_mode = ("profile", (prof_name, prof_map))
-                        quantize_kv_bit_counts[f"profile:{prof_name}"] += 1
-                    elif q_layer_bits_override:
-                        doc_kv = quantize_pages_per_layer(
-                            doc_kv, scope_layers, default_bits=8, layer_bits_override=q_layer_bits_override
-                        )
-                        student_quant_bits_by_layer = {
-                            int(k): normalize_layer_kv_bits(v)
-                            for k, v in q_layer_bits_override.items()
-                        }
-                        doc_kv_quant_mode = ("mixed_explicit", q_layer_bits_override)
-                        quantize_kv_bit_counts["mixed_explicit"] += 1
-                    else:
-                        q_bits = qat_rng.choice(q_bits_pool)
-                        doc_kv = _quantize_pages(doc_kv, scope_layers, q_bits)
-                        student_quant_bits_by_layer = {int(li): int(q_bits) for li in scope_layers}
-                        doc_kv_quant_mode = ("bits", q_bits)
-                        quantize_kv_bit_counts[f"int{q_bits}"] += 1
+                q_dec_kind, q_dec_val = qat_kv_decision
+                doc_kv_quant_mode = qat_kv_decision
+                if q_dec_kind == "profile":
+                    prof_name, prof_map = q_dec_val
+                    doc_kv = quantize_pages_per_layer(
+                        doc_kv, scope_layers, default_bits=8, layer_bits_override=prof_map
+                    )
+                    student_quant_bits_by_layer = {
+                        int(k): normalize_layer_kv_bits(v) for k, v in prof_map.items()
+                    }
+                    ex_quant_bit_key = f"profile:{prof_name}"
+                elif q_dec_kind == "mixed_explicit":
+                    doc_kv = quantize_pages_per_layer(
+                        doc_kv, scope_layers, default_bits=8, layer_bits_override=q_dec_val
+                    )
+                    student_quant_bits_by_layer = {
+                        int(k): normalize_layer_kv_bits(v)
+                        for k, v in q_dec_val.items()
+                    }
+                    ex_quant_bit_key = "mixed_explicit"
+                elif q_dec_kind == "bits":
+                    q_bits = q_dec_val
+                    doc_kv = _quantize_pages(doc_kv, scope_layers, q_bits)
+                    student_quant_bits_by_layer = {int(li): int(q_bits) for li in scope_layers}
+                    ex_quant_bit_key = f"int{q_bits}"
                 else:
                     student_quant_bits_by_layer = {int(li): (16, 16) for li in scope_layers}
-                    quantize_kv_bit_counts["bf16"] += 1
+                    ex_quant_bit_key = "bf16"
                 controller.set_concat_kv(
                     doc_kv,
                     scope_layers,
@@ -8280,12 +8398,13 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                 _restore_default_adapter_after_teacher()
                             peft_model.train()
                             del t_p10b_out, t_p10b_kv, bias_mat, t_pos_ids
-                        controller.set_concat_kv(
-                            doc_kv,
-                            scope_layers,
-                            target_device=device,
-                            requires_kv_grad=(use_two_pass_vjp_here or w20_quant_margin_weight > 0.0),
-                        )
+                        if (not ex_text_rag) and doc_kv is not None:
+                            controller.set_concat_kv(
+                                doc_kv,
+                                scope_layers,
+                                target_device=device,
+                                requires_kv_grad=(use_two_pass_vjp_here or w20_quant_margin_weight > 0.0),
+                            )
 
                 # Rank-1 Privileged Clean-Support-Only Text-RAG Super-Teacher (#739 / #740 / #864 P1-2):
                 # Frozen teacher reads ONLY gold support blocks (S_required, zero distractors!)
@@ -8301,7 +8420,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         )
                     )
                     and d_ids
-                    and not text_rag_only
+                    and not ex_text_rag
                     and not is_abstain_ex_pre
                     and req_doc_ids
                 ):
@@ -8367,12 +8486,13 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                 if teacher_uses_adapter:
                                     _restore_default_adapter_after_teacher()
                                 peft_model.train()
-                            controller.set_concat_kv(
-                                doc_kv,
-                                scope_layers,
-                                target_device=device,
-                                requires_kv_grad=(use_two_pass_vjp_here or w20_quant_margin_weight > 0.0),
-                            )
+                            if (not ex_text_rag) and doc_kv is not None:
+                                controller.set_concat_kv(
+                                    doc_kv,
+                                    scope_layers,
+                                    target_device=device,
+                                    requires_kv_grad=(use_two_pass_vjp_here or w20_quant_margin_weight > 0.0),
+                                )
 
                 if d_ids and teacher_kl_weight > 0.0 and not want_teacher_kl_here:
                     teacher_kl_abstain_skipped += 1
@@ -8382,7 +8502,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         want_teacher_kl_here
                         or (
                             w20_v_hidden_kd_weight > 0.0
-                            and not text_rag_only
+                            and not ex_text_rag
                             and not teacher_v_hidden
                             and ans_h_end > ans_h_start
                         )
@@ -8397,7 +8517,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     try:
                         if (
                             w20_v_hidden_kd_weight > 0.0
-                            and not text_rag_only
+                            and not ex_text_rag
                             and not teacher_v_hidden
                             and ans_h_end > ans_h_start
                         ):
@@ -8429,20 +8549,29 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         if teacher_uses_adapter:
                             _restore_default_adapter_after_teacher()
                         peft_model.train()
-                    if not text_rag_only:
+                    if (not ex_text_rag) and doc_kv is not None:
                         controller.set_concat_kv(
                             doc_kv,
                             scope_layers,
                             target_device=device,
                             requires_kv_grad=(use_two_pass_vjp_here or w20_quant_margin_weight > 0.0),
                         )
-                if d_ids and text_rag_only:
+                if d_ids and ex_text_rag:
                     controller.set_off()
+                    _assert_controller_matches_route(
+                        controller, ex_text_rag=True, has_doc=True, context="student_main_forward"
+                    )
                     rag_in = torch.tensor([d_ids + qa_ids], dtype=torch.long, device=device)
                     out = peft_model(input_ids=rag_in, use_cache=False)
                     student_logits = out.logits[:, -len(qa_ids) :, :]
                     del rag_in
                 else:
+                    _assert_controller_matches_route(
+                        controller,
+                        ex_text_rag=False,
+                        has_doc=bool(d_ids),
+                        context="student_main_forward",
+                    )
                     if d_ids and want_live_doc_k and student_doc_inputs:
                         controller.set_doc_live_recompute(
                             student_doc_inputs,
@@ -8514,7 +8643,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         or (teacher_v_hidden_from_priv and w20_v_hidden_kd_weight > 0.0)
                     )
                     and priv_clean_teacher_logits is not None
-                    and not text_rag_only
+                    and not ex_text_rag
                 ):
                     priv_valid_ids = [str(mid) for mid, _ in _split_mem_result_blocks(pre_reorder_doc)]
                     p_kl, p_kl_val, p_kl_stats = compute_privileged_clean_support_kl_loss(
@@ -8553,7 +8682,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     and student_v_hidden
                     and teacher_v_hidden
                     and not (teacher_v_hidden_from_priv and priv_teacher_ce_fallback)
-                    and not text_rag_only
+                    and not ex_text_rag
                 ):
                     v_kd_loss, v_kd_val, n_v_kd_layers = compute_v_hidden_kd_loss(
                         torch,
@@ -8918,7 +9047,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 if (
                     w20_quant_margin_weight > 0.0
                     and d_ids
-                    and not text_rag_only
+                    and not ex_text_rag
                     and not is_abstain_ex
                     and has_live_doc_for_qmargin
                 ):
@@ -8964,7 +9093,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         accum_w20_quant_margin_count += 1
                 if (
                     w20_abstention_brier_weight > 0.0
-                    and not text_rag_only
+                    and not ex_text_rag
                     and w20_abstain_first_token_ids
                     and len(qa_ids) > len(q_ids)
                 ):
@@ -9036,7 +9165,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                 w20_abstain_brier_hard_pos_loss_sum += brier_val
                                 w20_abstain_p_hard_pos_sum += float(brier_stats.get("p_abstain", 0.0))
                 # P0-01: Immediate backward frees this microbatch graph before next forward!
-                accum_loss_val += float(loss.detach())
+                ex_loss_val = float(loss.detach())
+                accum_loss_val += ex_loss_val
                 if kl_val is not None and math.isfinite(kl_val):
                     accum_kl_val += kl_val
                     accum_kl_count += 1
@@ -9057,12 +9187,16 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         vjp_grads,
                     )
                     # Restore detached doc_kv for any downstream auxiliary forward passes.
-                    controller.set_concat_kv(doc_kv, scope_layers, target_device=device)
+                    if (not ex_text_rag) and doc_kv is not None:
+                        controller.set_concat_kv(doc_kv, scope_layers, target_device=device)
                 elif controller.doc_kv_leaves:
                     controller.consume_doc_kv_grads()
-                    controller.set_concat_kv(doc_kv, scope_layers, target_device=device)
+                    if (not ex_text_rag) and doc_kv is not None:
+                        controller.set_concat_kv(doc_kv, scope_layers, target_device=device)
                 del student_v_hidden, teacher_v_hidden, priv_clean_teacher_logits
                 valid_count += 1
+                if ex_quant_bit_key is not None:
+                    window_quantize_kv_bit_counts[ex_quant_bit_key] += 1
                 if draw_nearmiss:
                     step_nearmiss_valid += 1
                 else:
@@ -9071,6 +9205,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     ex["source"],
                     is_abstain=bool(is_abstain_ex),
                     is_nearmiss=bool(draw_nearmiss),
+                    route=("text" if ex_text_rag else "kv"),
+                    loss_val=ex_loss_val,
                 )
 
                 # Opt-in Same-Path Text-RAG Preservation Anchor (`opencode` #1):
@@ -9079,7 +9215,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 if (
                     same_path_rag_kl_weight > 0.0
                     and d_ids
-                    and not text_rag_only
+                    and not ex_text_rag
                     and not is_abstain_ex
                     and same_path_rag_kl_prob > 0.0
                     and rng.random() < same_path_rag_kl_prob
@@ -9133,8 +9269,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     finally:
                         del sp_full_ids
                         sp_t_logits = None
-                        if doc_kv is not None:
+                        if (not ex_text_rag) and doc_kv is not None:
                             controller.set_concat_kv(doc_kv, scope_layers, target_device=device)
+                        else:
+                            controller.set_off()
 
                 # Counterfactual `[mem:ID]` bare-cite EOS UL when gold answer does not start with `[mem:ID]`.
                 if (
@@ -9156,12 +9294,24 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         ]
                         cf_qa_ids = q_ids + cite_prefix_ids
                         if cite_prefix_ids and len(cf_qa_ids) <= args.max_qa_tokens:
-                            if text_rag_only:
+                            if ex_text_rag:
                                 controller.set_off()
+                                _assert_controller_matches_route(
+                                    controller,
+                                    ex_text_rag=True,
+                                    has_doc=True,
+                                    context="anti_bare_cite_cf",
+                                )
                                 cf_in = torch.tensor([d_ids + cf_qa_ids], dtype=torch.long, device=device)
                                 cf_out = peft_model(input_ids=cf_in, use_cache=False)
                                 cf_pos = cf_cp = None
                             else:
+                                _assert_controller_matches_route(
+                                    controller,
+                                    ex_text_rag=False,
+                                    has_doc=True,
+                                    context="anti_bare_cite_cf",
+                                )
                                 cf_in = torch.tensor([cf_qa_ids], dtype=torch.long, device=device)
                                 cf_pos = torch.arange(d_len, d_len + len(cf_qa_ids), dtype=torch.long, device=device).unsqueeze(0)
                                 cf_cp = torch.arange(0, len(cf_qa_ids), dtype=torch.long, device=device)
@@ -9196,13 +9346,25 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     )
                     ref_qa_ids = q_ids + refusal_prefix_ids[:-1]
                     if len(ref_qa_ids) <= args.max_qa_tokens:
-                        if text_rag_only:
+                        if ex_text_rag:
                             controller.set_off()
+                            _assert_controller_matches_route(
+                                controller,
+                                ex_text_rag=True,
+                                has_doc=True,
+                                context="anti_refusal",
+                            )
                             ref_in = torch.tensor([d_ids + ref_qa_ids], dtype=torch.long, device=device)
                             ref_out = peft_model(input_ids=ref_in, use_cache=False)
                             ref_logits = ref_out.logits[:, -len(ref_qa_ids) :, :]
                             ref_pos = ref_cp = None
                         else:
+                            _assert_controller_matches_route(
+                                controller,
+                                ex_text_rag=False,
+                                has_doc=True,
+                                context="anti_refusal",
+                            )
                             ref_in = torch.tensor([ref_qa_ids], dtype=torch.long, device=device)
                             ref_pos = torch.arange(d_len, d_len + len(ref_qa_ids), dtype=torch.long, device=device).unsqueeze(0)
                             ref_cp = torch.arange(0, len(ref_qa_ids), dtype=torch.long, device=device)
@@ -9231,6 +9393,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 if (
                     contrastive_binding_weight > 0.0
                     and d_ids
+                    and not ex_text_rag
+                    and doc_kv is not None
                     and not is_abstain_ex
                     and rng.random() < contrastive_binding_prob
                 ):
@@ -9270,7 +9434,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                             neg_kv = quantize_pages_per_layer(
                                                 neg_kv, scope_layers, default_bits=8, layer_bits_override=bprof_map
                                             )
-                                            quantize_kv_bit_counts[f"neg_profile:{bprof_name}"] += 1
+                                            window_quantize_kv_bit_counts[f"neg_profile:{bprof_name}"] += 1
                                         elif q_kind == "mixed_explicit":
                                             neg_kv = quantize_pages_per_layer(
                                                 neg_kv, scope_layers, default_bits=8, layer_bits_override=q_val
@@ -9312,13 +9476,13 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 # Opt-in W20 Lever #4: Stop-grad deletion margin over answer-body tokens ONLY
                 # (`#1212`/`#1213`/`#1216`: true single-doc deletion keeping distractors + strip
                 # leading `[mem:ID]` citations & trailing EOS + drop `empty`, backprop ONLY on AB).
-                if (
+                mh_interaction_draw = bool(
                     w20_multihop_interaction_weight > 0.0
                     and d_ids
-                    and not text_rag_only
                     and not is_abstain_ex
-                    and p10b_rng.random() < w20_multihop_interaction_prob
-                ):
+                    and (p10b_rng.random() < w20_multihop_interaction_prob)
+                )
+                if (not ex_text_rag) and mh_interaction_draw:
                     mh_pair = extract_multihop_bridge_doc_pair(
                         safe_doc,
                         ex["answer"],
@@ -9469,6 +9633,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
 
                             if empty_anchor_weight > 0.0:
                                 controller.set_off()
+                                _assert_controller_matches_route(
+                                    controller, ex_text_rag=True, has_doc=False, context="empty_anchor"
+                                )
                                 s_empty_out = peft_model(input_ids=e_input_ids, use_cache=False)
                                 ek_loss, ek_val = _compute_prior_anchor_kl(
                                     torch, s_empty_out.logits, t_empty_logits, e_active_mask, temp=teacher_kl_temp
@@ -9501,8 +9668,14 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                             ir_active = torch.tensor([ir_labels], dtype=torch.long, device=device)[:, 1:] != -100
                                             ir_kv = None
                                             ir_pos = ir_cpos = None
-                                            if text_rag_only:
+                                            if ex_text_rag:
                                                 controller.set_off()
+                                                _assert_controller_matches_route(
+                                                    controller,
+                                                    ex_text_rag=True,
+                                                    has_doc=True,
+                                                    context="irrel_anchor",
+                                                )
                                                 ir_in = torch.tensor([ir_d_ids + ir_qa_ids], dtype=torch.long, device=device)
                                                 s_ir_out = peft_model(input_ids=ir_in, use_cache=False)
                                             else:
@@ -9518,7 +9691,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                                         ir_kv = quantize_pages_per_layer(
                                                             ir_kv, scope_layers, default_bits=8, layer_bits_override=iprof_map
                                                         )
-                                                        quantize_kv_bit_counts[f"irrel_profile:{iprof_name}"] += 1
+                                                        window_quantize_kv_bit_counts[f"irrel_profile:{iprof_name}"] += 1
                                                     elif q_layer_bits_override:
                                                         iq_bits = rng.choice(q_bits_pool)
                                                         ir_kv = quantize_pages_per_layer(
@@ -9528,6 +9701,12 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                                         iq_bits = rng.choice(q_bits_pool)
                                                         ir_kv = _quantize_pages(ir_kv, scope_layers, iq_bits)
                                                 controller.set_concat_kv(ir_kv, scope_layers, target_device=device)
+                                                _assert_controller_matches_route(
+                                                    controller,
+                                                    ex_text_rag=False,
+                                                    has_doc=True,
+                                                    context="irrel_anchor",
+                                                )
                                                 ir_in = torch.tensor([ir_qa_ids], dtype=torch.long, device=device)
                                                 ir_pos = torch.arange(ir_d_len, ir_d_len + len(ir_qa_ids), dtype=torch.long, device=device).unsqueeze(0)
                                                 ir_cpos = torch.arange(0, len(ir_qa_ids), dtype=torch.long, device=device)
@@ -9592,6 +9771,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                 _restore_default_adapter_after_teacher()
                         peft_model.train()
                         controller.set_off()
+                        _assert_controller_matches_route(
+                            controller, ex_text_rag=True, has_doc=False, context="plain_anchor"
+                        )
                         s_plain_out = peft_model(input_ids=pa_in, use_cache=False)
                         pk_loss, pk_val = _compute_prior_anchor_kl(
                             torch, s_plain_out.logits, t_plain_logits, pa_active, temp=teacher_kl_temp
@@ -9609,12 +9791,18 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 controller.set_off()
                 del out, loss, teacher_logits, p10b_teacher_logits, p10b_teacher_attn, student_doc_inputs
 
-        if valid_count == 0:
-            window_tracker.discard_window()
+        require_full_window = bool(fill_grad_accum or text_rag_mix_ratio > 0.0)
+        if valid_count == 0 or (require_full_window and valid_count < grad_accum):
+            is_incomplete_window = valid_count > 0
+            if is_incomplete_window:
+                skip_reasons["incomplete_window_discarded"] += 1
+            window_tracker.discard_window(incomplete=is_incomplete_window)
+            optimizer.zero_grad(set_to_none=True)
             consecutive_empty_windows += 1
             if consecutive_empty_windows >= 32:
                 raise RuntimeError(
-                    f"[mkv-lora] {consecutive_empty_windows} consecutive empty accumulation windows! skip_reasons={dict(skip_reasons)}"
+                    f"[mkv-lora] {consecutive_empty_windows} consecutive empty/incomplete accumulation windows! "
+                    f"valid_count={valid_count}/{grad_accum} skip_reasons={dict(skip_reasons)}"
                 )
             continue
         consecutive_empty_windows = 0
@@ -9642,8 +9830,21 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     ) from exc
                 continue
             raise
+        step_kv_count = int(window_tracker.window_kv_count)
+        step_text_count = int(window_tracker.window_text_count)
+        step_kv_mean_loss = (
+            window_tracker.window_kv_loss_sum / float(step_kv_count)
+            if step_kv_count > 0
+            else None
+        )
+        step_text_mean_loss = (
+            window_tracker.window_text_loss_sum / float(step_text_count)
+            if step_text_count > 0
+            else None
+        )
         optimizer.step()
         window_tracker.commit_window()
+        quantize_kv_bit_counts.update(window_quantize_kv_bit_counts)
         total_valid_microbatches = window_tracker.committed_total
         kept_by_source = Counter(window_tracker.committed_by_source)
         kept_abstain = window_tracker.committed_abstain
@@ -9708,9 +9909,17 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 gk_s = f",gkl={step_w20_gate_kls[-1]:.4f}" if step_w20_gate_kls else ""
                 od_s = f",odds={step_w20_odds_losses[-1]:.4f}" if step_w20_odds_losses else ""
                 p10b_log = f" p10b(n={p10b_distill_applied},lock={p10b_distill_cite_lock_rows},lkl={lk_s},akl={ak_s}{gk_s}{od_s})"
+            kv_loss_s = f"{step_kv_mean_loss:.4f}" if step_kv_mean_loss is not None else "n/a"
+            text_loss_s = f"{step_text_mean_loss:.4f}" if step_text_mean_loss is not None else "n/a"
+            routes_log = (
+                f" routes(kv={step_kv_count},text={step_text_count},"
+                f"kv_loss={kv_loss_s},text_loss={text_loss_s},"
+                f"cum_kv={window_tracker.committed_kv_count},"
+                f"cum_text={window_tracker.committed_text_count})"
+            )
             print(
                 f"[mkv-lora] step {completed_steps}/{max_steps} loss={mean_loss:.4f} "
-                f"lr={cur_lr:.2e} valid={valid_count}/{grad_accum} spmb={spmb:.2f}s{p10b_log} "
+                f"lr={cur_lr:.2e} valid={valid_count}/{grad_accum}{routes_log} spmb={spmb:.2f}s{p10b_log} "
                 f"anc(e={empty_anchor_applied},i={irrel_anchor_applied},p={plain_anchor_applied},miss={irrel_sample_misses}) "
                 f"bind={binding_applied_count} skips={dict(skip_reasons.most_common(3))} elapsed={elapsed:.1f}s"
             )
@@ -9728,11 +9937,21 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     "layers": list(scope_layers),
                     "step": completed_steps,
                     "loss": mean_loss,
-                    "quantize_kv_prob": args.quantize_kv_prob,
-                    "quantize_kv_bits": list(q_bits_pool),
-                    "quantize_kv_layer_bits": raw_q_layer_bits or None,
-                    "quantize_kv_profile_menu": raw_q_profile_menu or None,
-                    "quantize_kv_resolved_profiles": resolved_q_profiles or None,
+                    "text_rag_only": bool(text_rag_only),
+                    "text_rag_mix_ratio": float(text_rag_mix_ratio),
+                    "require_document_memory": bool(require_document_memory),
+                    "data_file_sha256": data_file_sha256,
+                    "committed_kv_microbatches": int(window_tracker.committed_kv_count),
+                    "committed_text_rag_microbatches": int(window_tracker.committed_text_count),
+                    "committed_route_counts": window_tracker.committed_route_counts,
+                    "mean_kv_loss": window_tracker.mean_kv_loss,
+                    "mean_text_rag_loss": window_tracker.mean_text_rag_loss,
+                    "quantize_kv_effective": not bool(text_rag_only),
+                    "quantize_kv_prob": 0.0 if text_rag_only else args.quantize_kv_prob,
+                    "quantize_kv_bits": [] if text_rag_only else list(q_bits_pool),
+                    "quantize_kv_layer_bits": None if text_rag_only else (raw_q_layer_bits or None),
+                    "quantize_kv_profile_menu": None if text_rag_only else (raw_q_profile_menu or None),
+                    "quantize_kv_resolved_profiles": None if text_rag_only else (resolved_q_profiles or None),
                     "quantize_kv_bit_counts": dict(quantize_kv_bit_counts),
                     "symbol_loss_weight": args.symbol_loss_weight,
                     "teacher_kl_weight": teacher_kl_weight,
@@ -9745,6 +9964,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     "kept_abstain": kept_abstain,
                     "total_valid_microbatches": total_valid_microbatches,
                     "discarded_nonfinite_windows": window_tracker.discarded_windows,
+                    "discarded_incomplete_windows": window_tracker.discarded_incomplete_windows,
                     "include_shared_readout_layers": include_shared_readout_layers,
                     "shared_readout_layers": list(shared_readout_layers),
                 },
@@ -10016,6 +10236,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "post_cap_total": abstain_cap_stats["post_cap_total"],
         "post_cap_abstain": abstain_cap_stats["post_cap_abstain"],
         "discarded_nonfinite_windows": window_tracker.discarded_windows,
+        "discarded_incomplete_windows": window_tracker.discarded_incomplete_windows,
         "short_qa_eos_weight": short_qa_eos_weight,
         "long_ans_anti_eos_weight": long_ans_anti_eos_weight,
         "distractor_page_dropout_prob": distractor_page_dropout_prob,
@@ -10067,6 +10288,14 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "odd_rank_upsample": odd_rank_upsample,
         "slot0_distractor_ul_weight": slot0_distractor_ul_weight,
         "text_rag_only": bool(text_rag_only),
+        "text_rag_mix_ratio": float(text_rag_mix_ratio),
+        "require_document_memory": bool(require_document_memory),
+        "data_file_sha256": data_file_sha256,
+        "committed_kv_microbatches": int(window_tracker.committed_kv_count),
+        "committed_text_rag_microbatches": int(window_tracker.committed_text_count),
+        "committed_route_counts": window_tracker.committed_route_counts,
+        "mean_kv_loss": window_tracker.mean_kv_loss,
+        "mean_text_rag_loss": window_tracker.mean_text_rag_loss,
         "distractor_dropout_applied": distractor_dropout_applied,
         "distractor_blocks_dropped": distractor_blocks_dropped,
         "doc_pack_order_applied": doc_pack_order_applied,
@@ -10269,6 +10498,188 @@ def validate_text_rag_only_args(
         raise ValueError("--text-rag-only cannot be combined with --w20-two-pass-doc-vjp")
 
 
+def validate_text_rag_mix_args(
+    text_rag_mix_ratio: float,
+    *,
+    text_rag_only: bool = False,
+    grad_accum_steps: int = 16,
+    fill_grad_accum: bool = False,
+) -> int:
+    """Validate --text-rag-mix-ratio and return integer plain-text slots per optimizer window."""
+    if not isinstance(text_rag_mix_ratio, (int, float)) or isinstance(text_rag_mix_ratio, bool):
+        raise ValueError(
+            f"--text-rag-mix-ratio must be a finite float in [0.0, 1.0) (got {text_rag_mix_ratio!r})"
+        )
+    ratio = float(text_rag_mix_ratio)
+    if not math.isfinite(ratio) or ratio < 0.0 or ratio >= 1.0:
+        raise ValueError(
+            f"--text-rag-mix-ratio must be finite in [0.0, 1.0) (got {text_rag_mix_ratio!r})"
+        )
+    if int(grad_accum_steps) < 1:
+        raise ValueError(f"--grad-accum-steps must be >= 1 (got {grad_accum_steps!r})")
+    if ratio > 0.0 and text_rag_only:
+        raise ValueError("--text-rag-mix-ratio > 0 cannot be combined with --text-rag-only")
+    raw_slots = ratio * float(int(grad_accum_steps))
+    n_text = int(round(raw_slots))
+    if abs(raw_slots - float(n_text)) > 1e-9:
+        raise ValueError(
+            f"--text-rag-mix-ratio ({ratio}) * --grad-accum-steps ({grad_accum_steps}) = {raw_slots} "
+            "must be an exact integer"
+        )
+    if ratio > 0.0 and (n_text <= 0 or n_text >= int(grad_accum_steps)):
+        raise ValueError(
+            f"--text-rag-mix-ratio ({ratio}) yields {n_text}/{grad_accum_steps} plain-text slots; "
+            "mixed routing requires strictly between 0 and grad_accum_steps plain-text slots"
+        )
+    if ratio > 0.0 and not fill_grad_accum:
+        raise ValueError(
+            "--text-rag-mix-ratio > 0 requires --fill-grad-accum so every committed optimizer step "
+            "contains exact route counts"
+        )
+    return n_text
+
+
+def build_step_route_schedule(
+    grad_accum_steps: int,
+    text_rag_mix_ratio: float,
+    *,
+    text_rag_only: bool = False,
+) -> List[bool]:
+    """Build deterministic per-window boolean route schedule (`True` = plain-text RAG, `False` = MongrelKV).
+
+    For `grad_accum_steps=16, text_rag_mix_ratio=0.25`, valid 1-indexed slots 4, 8, 12, 16
+    (0-indexed 3, 7, 11, 15) are routed to plain-text RAG and the other 12 to MongrelKV.
+    """
+    n_slots = int(grad_accum_steps)
+    n_text = validate_text_rag_mix_args(
+        text_rag_mix_ratio,
+        text_rag_only=text_rag_only,
+        grad_accum_steps=n_slots,
+        fill_grad_accum=True,
+    )
+    if text_rag_only:
+        return [True] * n_slots
+    if n_text == 0:
+        return [False] * n_slots
+    routes = [False] * n_slots
+    for j in range(1, n_text + 1):
+        slot_0idx = ((j * n_slots) // n_text) - 1
+        routes[slot_0idx] = True
+    if sum(1 for r in routes if r) != n_text:
+        raise RuntimeError(
+            f"Internal error building route schedule: expected {n_text} text slots in {n_slots}, got {routes}"
+        )
+    return routes
+
+
+def validate_examples_require_document_memory(
+    examples: Sequence[Mapping[str, Any]],
+    nearmiss_examples: Sequence[Mapping[str, Any]],
+    *,
+    require_document_memory: bool,
+) -> None:
+    """Fail closed if --require-document-memory is enabled and any training example lacks doc_txt."""
+    if not require_document_memory:
+        return
+    bad_hits: List[str] = []
+    for pool_name, pool in (("examples", examples), ("nearmiss_examples", nearmiss_examples)):
+        for idx, ex in enumerate(pool):
+            if not str(ex.get("doc_txt") or "").strip():
+                if len(bad_hits) < 5:
+                    bad_hits.append(
+                        f"{pool_name}[{idx}](source={ex.get('source')!r},id={ex.get('id')!r})"
+                    )
+                else:
+                    bad_hits.append("")
+    if bad_hits:
+        sample = ", ".join(h for h in bad_hits if h)
+        raise ValueError(
+            f"--require-document-memory rejected {len(bad_hits)} training example(s) with empty doc_txt "
+            f"(first examples: {sample})"
+        )
+
+
+def _sample_qat_kv_decision(
+    qat_rng: random.Random,
+    *,
+    quantize_kv_prob: float,
+    q_profile_menu: Sequence[Tuple[str, Dict[int, Any]]],
+    q_layer_bits_override: Mapping[int, Any],
+    q_bits_pool: Sequence[int],
+) -> Tuple[str, Any]:
+    """Consume the exact QAT RNG draws for one document example and return `(kind, payload)`."""
+    if quantize_kv_prob > 0.0 and qat_rng.random() < quantize_kv_prob:
+        if q_profile_menu:
+            prof_name, prof_map = qat_rng.choice(q_profile_menu)
+            return ("profile", (prof_name, prof_map))
+        if q_layer_bits_override:
+            return ("mixed_explicit", q_layer_bits_override)
+        q_bits = qat_rng.choice(q_bits_pool)
+        return ("bits", q_bits)
+    return ("none", None)
+
+
+def _assert_controller_matches_route(
+    controller: Any,
+    *,
+    ex_text_rag: bool,
+    has_doc: bool,
+    context: str,
+) -> None:
+    """Assert before each student forward that MongrelKvController state matches the active route."""
+    mode = getattr(controller, "mode", None)
+    doc_kv_map = getattr(controller, "doc_kv", None)
+    if ex_text_rag or not has_doc:
+        if mode != "off" or bool(doc_kv_map):
+            raise AssertionError(
+                f"[{context}] Expected controller mode='off' with empty doc_kv for "
+                f"ex_text_rag={ex_text_rag}, has_doc={has_doc}; got mode={mode!r}, "
+                f"doc_kv_layers={sorted(doc_kv_map.keys()) if isinstance(doc_kv_map, Mapping) else bool(doc_kv_map)}"
+            )
+    else:
+        if mode != "concat_kv" or not bool(doc_kv_map):
+            raise AssertionError(
+                f"[{context}] Expected controller mode='concat_kv' with active doc_kv for "
+                f"MongrelKV route; got mode={mode!r}, "
+                f"doc_kv_layers={sorted(doc_kv_map.keys()) if isinstance(doc_kv_map, Mapping) else bool(doc_kv_map)}"
+            )
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _compute_input_data_hashes(
+    *,
+    sft_paths: Sequence[Path],
+    cf_train: Optional[Path],
+    cf_bank: Optional[Path],
+    extra_sft_paths: Sequence[Path],
+    nearmiss_prose_qa_paths: Sequence[Path],
+) -> Dict[str, Any]:
+    return {
+        "train_data": {str(p): _sha256_file(p) for p in sft_paths if p.is_file()},
+        "cf_train_data": (
+            {str(cf_train): _sha256_file(cf_train)}
+            if (cf_train is not None and cf_train.is_file())
+            else None
+        ),
+        "cf_bank_data": (
+            {str(cf_bank): _sha256_file(cf_bank)}
+            if (cf_bank is not None and cf_bank.is_file())
+            else None
+        ),
+        "extra_sft_jsonl": {str(p): _sha256_file(p) for p in extra_sft_paths if p.is_file()},
+        "nearmiss_prose_qa_jsonl": {
+            str(p): _sha256_file(p) for p in nearmiss_prose_qa_paths if p.is_file()
+        },
+    }
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Train MongrelKV-native QAT LoRA adapter.")
     p.add_argument("--model", default=DEFAULT_PRIMARY_MODEL)
@@ -10404,6 +10815,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--u-shape-pad-gold-rank0-prob", type=float, default=0.80, help="Probability of placing gold block at retrieval rank 0 (Slot N-1 under u_shape) vs non-0 rank when padding (default 0.80)")
     p.add_argument("--global-attn-lr-mult", type=float, default=1.0, help="LR multiplier applied exclusively to global attention projections (q/k/v/o_proj on global layers) to preserve gencap on local SWA/MLP layers (default 1.0)")
     p.add_argument("--text-rag-only", action="store_true", default=False, help="Control mode: run full [doc + query + answer] prompt-text RAG forward with KV injection off using the identical loss/data recipe")
+    p.add_argument("--text-rag-mix-ratio", type=float, default=0.0, help="Fraction in [0.0, 1.0) of valid main examples per optimizer step routed to plain-text RAG (requires exact integer ratio*grad_accum_steps and --fill-grad-accum when > 0; incompatible with --text-rag-only)")
+    p.add_argument("--require-document-memory", action="store_true", default=False, help="Fail closed after loading/mixing if any training row has empty doc_txt, and fail during training if any sampled example produces 0 document tokens")
     p.add_argument("--lora-r", type=int, default=16)
     p.add_argument("--lora-alpha", type=int, default=32)
     p.add_argument("--lora-dropout", type=float, default=0.05)
